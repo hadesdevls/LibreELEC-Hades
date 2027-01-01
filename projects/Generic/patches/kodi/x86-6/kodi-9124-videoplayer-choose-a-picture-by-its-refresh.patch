@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:18:49 +0000
+Subject: [PATCH] VideoPlayer: choose a picture by its refresh
+
+The picture to show was chosen by the clock at the moment in which it
+was asked for. When a busy PC asked some milliseconds late, at 50 or
+60 Hz, one picture could stay a refresh less and another one more. Each
+choice now counts as made at the usual moment of its refresh on that PC.
+Where there is no usual one, nothing changes. The idea is from Kodi pull
+request 31270 (Snuffpig). A pause no longer spoils what was measured of
+the refreshes.
+---
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |   1 +
+ .../VideoPlayer/VideoRenderers/ChoiceTime.h   | 133 ++++++++++++++++++
+ .../VideoRenderers/RenderManager.cpp          |  66 ++++++---
+ .../VideoRenderers/RenderManager.h            |   3 +
+ 4 files changed, 186 insertions(+), 17 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/ChoiceTime.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index a52a9c0ea168c67851473290f52804e5767cb7eb..f69dc690ff4c5f7fff940c8435158c8ebf9dd82c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -27,6 +27,7 @@ set(HEADERS ActiveAreaZoom.h
+             RenderQueueOrder.h
+             SceneAhead.h
+             ClockAlign.h
++            ChoiceTime.h
+             StartSkips.h
+             SubtitleBars.h
+             SubtitleKeptPosition.h
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ChoiceTime.h b/xbmc/cores/VideoPlayer/VideoRenderers/ChoiceTime.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3a40e9ef72163b4404e51608716818dfb270756
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ChoiceTime.h
+@@ -0,0 +1,133 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdio>
++#include <string>
++
++namespace KODI::RENDERQUEUE
++{
++
++/*!
++ * \brief Hades: how much later in its refresh a picture is chosen than the pictures before it
++ *
++ * The render manager chooses the picture for a refresh by the player's clock at the moment it is
++ * asked (CRenderManager::PrepareNextRender()). It is asked once the pass before has ended, a
++ * little after the refresh; when that pass took longer, or the computer was busy, some
++ * milliseconds later. The picture goes out at the same refresh all the same, but the clock has
++ * moved on, and at 50 or 60 Hz a few milliseconds are enough for the next picture to count as due:
++ * one stays a refresh less, and the one after it a refresh more. At 24 Hz the half period between
++ * the two has room for it. On the computers measured, the middle half of the choices lies within
++ * 1 to 10 ms.
++ *
++ * Here each choice is told as the time since a refresh, whichever is known (CRefreshGrid): a whole
++ * number of periods more is the same moment. The usual one is the median of the last KEPT, and a
++ * choice is late by what it is after it, up to three quarters of a period, or early by a quarter
++ * at most: the choices of a computer that are made right at the refresh fall on both sides of it,
++ * and are one moment, not two a period apart. The clock is then read as it was at the usual
++ * moment. What is usual stays as it is, so the picture against its sound does too.
++ *
++ * Nothing is said (0) until KEPT choices were made at a refresh rate, nor where a quarter of them
++ * lies more than an eighth of a period before the usual one: choices made anywhere in a refresh
++ * tell no usual moment. Late ones do not count for that, however many come together.
++ *
++ * Kodi counts from the last refresh itself since its pull request 31270 (Snuffpig), where the idea
++ * comes from. This class only counts; a test builds it on the host.
++ */
++class CChoiceTime
++{
++public:
++  static constexpr size_t KEPT = 31;
++  static constexpr double EARLY = 0.25; //!< of a period, before the usual moment at most
++  static constexpr double SPREAD = 0.125; //!< of a period, from the first quartile to the median
++
++  /*!
++   * \param sinceRefresh the time of the choice since a refresh, any before it
++   * \param period of the refreshes, in the same unit
++   * \return how much later than usual it is; negative: sooner
++   */
++  double Late(double sinceRefresh, double period)
++  {
++    if (!(period > 0.0) || !std::isfinite(period) || !std::isfinite(sinceRefresh) ||
++        sinceRefresh < 0.0)
++      return 0.0;
++    if (std::abs(period - m_period) > period * 1e-3)
++    {
++      m_period = period;
++      m_count = 0;
++      m_next = 0;
++    }
++    const double moment = std::fmod(sinceRefresh, period);
++    if (m_count == 0)
++      m_usual = moment;
++    m_moments[m_next] = moment;
++    m_next = (m_next + 1) % KEPT;
++    m_count = std::min(m_count + 1, KEPT);
++
++    std::array<double, KEPT> off;
++    for (size_t i = 0; i < m_count; ++i)
++      off[i] = After(m_moments[i]);
++    std::sort(off.begin(), off.begin() + m_count);
++    const double median = off[m_count / 2];
++    m_usual += median;
++    m_usual -= period * std::floor(m_usual / period);
++    if (m_count < KEPT || median - off[KEPT / 4] > SPREAD * period)
++      return 0.0;
++
++    const double late = After(moment);
++    m_chosen++;
++    if (late > EARLY * period)
++    {
++      m_late++;
++      m_latest = std::max(m_latest, late / period);
++    }
++    return late;
++  }
++
++  //! What to say of the video that ends (empty: nothing), and the count starts again
++  std::string Finish()
++  {
++    std::string said;
++    if (m_late > 0)
++    {
++      char text[200];
++      std::snprintf(text, sizeof(text),
++                    "%llu of %llu choices of a picture came more than a quarter of a refresh later "
++                    "than usual (up to %.2f of one): each counted as made on time",
++                    m_late, m_chosen, m_latest);
++      said = text;
++    }
++    m_chosen = m_late = 0;
++    m_latest = 0.0;
++    return said;
++  }
++
++private:
++  //! How long after the usual moment one is: from EARLY of a period before it to the rest after it
++  double After(double moment) const
++  {
++    const double after = moment - m_usual;
++    return after - m_period * std::floor(after / m_period + EARLY);
++  }
++
++  std::array<double, KEPT> m_moments{};
++  size_t m_count = 0;
++  size_t m_next = 0;
++  double m_period = 0.0;
++  double m_usual = 0.0;
++  unsigned long long m_chosen = 0;
++  unsigned long long m_late = 0;
++  double m_latest = 0.0;
++};
++
++} // namespace KODI::RENDERQUEUE
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index a28a1d555f6599d9e01dd3320ea23a71f4951131..ea8b0f5f5fadc4fe54ac18d7920ecaca141a7b32 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -757,12 +757,16 @@ void CRenderManager::UnInit()
+   std::unique_lock lock(m_statelock);
+ 
+   std::string skips;
++  std::string late;
+   {
+     std::unique_lock lock2(m_presentlock);
+     skips = m_skipsTold.Finish();
++    late = m_choiceTime.Finish();
+   }
+   if (!skips.empty())
+     CLog::Log(LOGINFO, "CRenderManager: {}", skips);
++  if (!late.empty())
++    CLog::Log(LOGINFO, "CRenderManager: {}", late);
+ 
+   m_overlays.UnInit();
+   m_debugRenderer.Dispose();
+@@ -2272,7 +2276,10 @@ void CRenderManager::PrepareNextRender()
+   if (beforeSync && !m_forceNext)
+     return;
+ 
+-  const double frameOnScreen = m_dvdClock.GetClock();
++  const double clockNow = m_dvdClock.GetClock();
++  [[maybe_unused]] const int64_t choiceNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                               std::chrono::steady_clock::now().time_since_epoch())
++                               .count();
+   const double frametime =
+       1.0 / static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()) *
+       DVD_TIME_BASE;
+@@ -2289,6 +2296,22 @@ void CRenderManager::PrepareNextRender()
+     measuredMs = gbmWindow->MeasuredLatencyMs(m_clockSync.m_enabled);
+ #endif
+ 
++  // Hades: a choice made later in its refresh than the ones before it is still of that refresh:
++  // the clock counts as it was at the usual moment (ChoiceTime.h)
++  double lateNs = 0.0;
++#ifdef HAVE_DVBRIDGE
++  if (const double speed = m_dvdClock.GetClockSpeed();
++      gbmWindow && !m_dvdClock.IsPaused() && speed > 0.0 && speed <= 2.0)
++  {
++    if (const auto refresh = gbmWindow->LastRefresh(); refresh && refresh->ns <= choiceNs)
++      lateNs = m_choiceTime.Late(static_cast<double>(choiceNs - refresh->ns),
++                                 static_cast<double>(refresh->period));
++  }
++#endif
++  const double frameOnScreen =
++      lateNs == 0.0 ? clockNow
++                    : clockNow - lateNs * m_dvdClock.GetClockSpeed() * DVD_TIME_BASE / 1e9;
++
+   m_displayLatency = DVD_MSEC_TO_TIME(
+       m_latencyTweak +
+       static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetDisplayLatency()) -
+@@ -2334,11 +2357,10 @@ void CRenderManager::PrepareNextRender()
+ 
+   if (m_clockSync.m_enabled)
+   {
+-    // Hades: the samples taken on one branch, so that their mean is the offset of the frames from
+-    // the refreshes and not a mixture of two branches a period apart (CVsyncPhase); none while the
+-    // clock stands, when the latency is not in renderPts and the offset is not shown
++    // A direct video plane still needs its delivery lead during a pause.
++    // It cannot use a stopped clock to measure the phase of the refreshes.
+     double average = 0.0;
+-    if (!isPaused &&
++    if (!clockPaused &&
+         m_clockSync.m_phase.Add(fmod(renderPts - nextFramePts, frametime), frametime, average))
+     {
+       m_clockSync.m_syncOffset = average;
+@@ -2379,9 +2401,7 @@ void CRenderManager::PrepareNextRender()
+     {
+       // (Hades: how the pictures keep up, for the clock of the GPU: GPUPOWER::CPaceWindow)
+       dvWindow->VideoPictureChosen(skipped, static_cast<int>(m_queued.size()));
+-      const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                                std::chrono::steady_clock::now().time_since_epoch())
+-                                .count();
++      const int64_t nowNs = choiceNs - static_cast<int64_t>(lateNs); // (when it was frameOnScreen)
+       const int64_t dueNs =
+           nowNs + static_cast<int64_t>((pts - frameOnScreen) / DVD_TIME_BASE * 1e9);
+       // (Hades: the audio engine is to play the sound of pts when the clock with its adjustment to
+@@ -2471,7 +2491,7 @@ void CRenderManager::PrepareNextRender()
+                                              m_QueueSkip - skippedBefore,
+                                              renderPts - m_Queue[idx].pts, frametime / 1000.0,
+                                              m_fps > 0.0f ? 1000.0 / static_cast<double>(m_fps) : 0.0, m_QueueSkip,
+-                                             frameOnScreen, m_dvdClock.GetClockSpeed(),
++                                             clockNow, m_dvdClock.GetClockSpeed(),
+                                              m_Queue[firstQueued].delivery, m_Queue[idx].delivery,
+                                              m_Queue[idx].pts - m_Queue[firstQueued].pts);
+         !told.empty())
+@@ -2492,25 +2512,37 @@ void CRenderManager::PrepareNextRender()
+   }
+   else if (!combined && renderPts > (nextFramePts - frametime))
+   {
+-    // This early choice is for blending. After a held picture, a renderer
+-    // that only draws the new one would show the first moving frame for
+-    // two refreshes. With one frame per refresh, keep the previous picture
+-    // until the usual deadline. Do not compare across a queue reset.
++    // A renderer that draws only the new picture cannot interpolate.
++    // After a hold at one frame per refresh, wait for the normal deadline.
++    // At a slower cadence the same applies to each ordinary frame when
++    // its timestamps agree with the whole number of refreshes per picture.
+     const auto& current = m_Queue[m_presentsource];
+     if (m_ignoresPastPicture && m_clockSync.m_enabled && !clockPaused &&
+         current.serial > m_queueBoundary &&
+         current.pts != DVD_NOPTS_VALUE && nextFramePts - current.pts >= 1.5 * frametime &&
+         current.presentmethod == PRESENT_METHOD_SINGLE &&
+-        m_Queue[m_queued.front()].presentmethod == PRESENT_METHOD_SINGLE &&
+-        std::abs(m_dvdClock.GetClockSpeed() * m_fps * frametime / DVD_TIME_BASE - 1.0) < 0.0005)
+-      return;
++        m_Queue[m_queued.front()].presentmethod == PRESENT_METHOD_SINGLE)
++    {
++      const double rate =
++          m_dvdClock.GetClockSpeed() * static_cast<double>(m_fps) * frametime / DVD_TIME_BASE;
++      if (std::abs(rate - 1.0) < 0.0005)
++        return;
++      if (rate > 0.0 && rate < 1.0)
++      {
++        const double refreshes = 1.0 / rate;
++        const double nearest = std::round(refreshes);
++        if (nearest >= 2.0 && std::abs(refreshes - nearest) < 0.0005 &&
++            std::abs((nextFramePts - current.pts) / frametime - nearest) < 0.5)
++          return;
++      }
++    }
+ 
+     m_lateframes = 0;
+     m_presentstep = PRESENT_FLIP;
+     if (const auto said = m_startSkips.Shown(renderPts - m_Queue[m_queued.front()].pts); !said.empty())
+       CLog::Log(LOGINFO, "CRenderManager: {}", said);
+     m_skipsTold.Chosen(std::chrono::steady_clock::now(), 0, 0.0, frametime / 1000.0,
+-                       m_fps > 0.0f ? 1000.0 / static_cast<double>(m_fps) : 0.0, m_QueueSkip, frameOnScreen,
++                       m_fps > 0.0f ? 1000.0 / static_cast<double>(m_fps) : 0.0, m_QueueSkip, clockNow,
+                        m_dvdClock.GetClockSpeed());
+     m_presentsourcePast = m_presentsource;
+     m_presentsource = m_queued.front();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index ec60fc209beec7b589f1f9e21bff6d39419a71b2..cf14b02cabee2b94d5663d3e3151f09744aeb88a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -17,6 +17,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h"
+ #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+ #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
++#include "cores/VideoPlayer/VideoRenderers/ChoiceTime.h"
+ #include "cores/VideoPlayer/VideoRenderers/StartSkips.h"
+ #include "cores/VideoPlayer/VideoRenderers/StereoDepthMeter.h"
+ #include "cores/VideoPlayer/VideoRenderers/VsyncPhase.h"
+@@ -495,4 +496,6 @@ protected:
+     bool m_enabled;
+   };
+   CClockSync m_clockSync;
++  //! Hades: how much later in its refresh than usual a picture is chosen. Under m_presentlock
++  KODI::RENDERQUEUE::CChoiceTime m_choiceTime;
+ };

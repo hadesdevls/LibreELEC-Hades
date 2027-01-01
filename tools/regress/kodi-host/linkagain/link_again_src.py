@@ -63,6 +63,27 @@ for what, head in (('native Dolby Vision', 'bool CWinSystemGbmGLESContext::Rende
     hold = text.find('if (m_dvNativeRelink.Holds(SteadyNowNs() / 1000000, m_dispReset) ||')
     check('no frame of %s begins it again before its time' % what, 0 <= hold < text.find('!BeginDVBridge('))
 
+check('... and the form that replaces Standard, with it', '\n  LookForOtherForm();' in
+      body(gles, 'void CWinSystemGbmGLESContext::PresentRender('))
+gbm = read('xbmc/windowing/gbm/WinSystemGbm.cpp')
+check('the other form is that of one video', '\n    m_dvOtherForm = false;\n' in body(gbm, 'bool CWinSystemGbm::DVNewVideo('))
+check('... and Low-Latency, whatever the settings say',
+      body(gbm, 'bool CWinSystemGbm::DVLowLatencyOn(').startswith('\n{\n  if (m_dvOtherForm)\n    return true;\n') and
+      'return DVLowLatencyOn() && (m_dvOtherForm || m_dvLowLatencyOn == 2);' in
+      body(gbm, 'bool CWinSystemGbm::DVLowLatencyAlways('))
+player = read('xbmc/cores/VideoPlayer/VideoPlayer.cpp')
+renderer = read('xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp')
+check('... for which the video stream is opened again', 'm_dvChoiceOpened != DVBRIDGE::OutputAsked()' in
+      body(player, 'bool CVideoPlayer::DVChoiceChanged(') and 'm_dvChoiceOpened = DVBRIDGE::OutputAsked();' in player and
+      'player->SetVideoStream(player->GetVideoStream());' in body(gles, 'bool CWinSystemGbmGLESContext::OtherForm('))
+check('... and its renderer set up again', 'window->DVOtherForm() != m_dvOtherForm' in
+      body(renderer, 'bool CLinuxRendererGLES::DVBridgeConfigChanged(') and
+      renderer.count('m_dvOtherForm = dvWindow->DVOtherForm();') == 1)
+asks = body(gles, 'void CWinSystemGbmGLESContext::AskOtherForm(')
+kept = asks.find('SETTING_VIDEOSCREEN_HADESDVLLALWAYS, true')
+check('only a yes keeps it for the next ones', 0 < asks.find('if (!yes)\n    return LeaveOtherForm();') < kept and
+      asks.count('SetBool(') == 2 and 'm_otherForm.Over();' in asks[:kept])
+
 dialog = read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')
 check('the video settings of the player have a button for it', re.search(
     r'settingId == SETTING_VIDEO_HADES_RESEND_SIGNAL\)\s*CServiceBroker::GetWinSystem\(\)->ResendSignal\(\);', dialog) and

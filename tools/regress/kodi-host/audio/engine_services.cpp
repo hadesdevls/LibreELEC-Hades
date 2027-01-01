@@ -47,8 +47,25 @@ CActiveAESettings::~CActiveAESettings() = default;
 void CActiveAESettings::OnSettingChanged(const std::shared_ptr<const CSetting>&)
 {
 }
-void CActiveAESettings::SetAutomaticOutput(const std::string&, const std::string&, const std::string&)
+// (set by a test that needs what the engine puts in the settings by itself to stay there; none by default)
+bool g_testAutomaticOutputs = false;
+void CActiveAESettings::SetAutomaticOutput(const std::string& id, const std::string& automaticId, const std::string& device)
 {
+  if (!g_testAutomaticOutputs)
+    return;
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  settings->SetString(automaticId, device);
+  settings->SetString(id, device);
+}
+void CActiveAESettings::SetChosenOutput(bool passthrough, const std::string& device, const std::string& remembered)
+{
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  settings->SetString(passthrough ? CSettings::SETTING_AUDIOOUTPUT_HADESAUTOPASSTHROUGHDEVICE
+                                  : CSettings::SETTING_AUDIOOUTPUT_HADESAUTODEVICE, "");
+  settings->SetString(passthrough ? CSettings::SETTING_AUDIOOUTPUT_HADESPASSTHROUGHDISPLAY
+                                  : CSettings::SETTING_AUDIOOUTPUT_HADESDEVICEDISPLAY, remembered);
+  settings->SetString(passthrough ? CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE
+                                  : CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE, device);
 }
 } // namespace ActiveAE
 

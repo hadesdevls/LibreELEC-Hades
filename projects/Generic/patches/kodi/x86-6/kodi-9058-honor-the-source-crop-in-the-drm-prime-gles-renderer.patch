@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garrett Brown <themagnificentmrb@gmail.com>
+Date: Sat, 5 Dec 2026 00:53:40 -0800
+Subject: [PATCH] [VideoPlayer] Honor the source crop in the DRM PRIME GLES
+ renderer
+
+Zoom clips the destination to the video window. The whole picture was
+still drawn into what was left, so a zoomed video was squeezed instead
+of cut on both the external and the per-plane texture paths.
+
+Sample the matching part of the imported texture. The capture of a video
+plane keeps drawing the whole picture.
+
+(cherry picked from commit 1732bfa2fa, adapted to the paths here)
+---
+ .../HwDecRender/DRMPRIMECaptureGLES.cpp       |  3 +-
+ .../HwDecRender/RendererDRMPRIMEGLES.cpp      | 47 +++++++++++--------
+ .../HwDecRender/RendererDRMPRIMEGLES.h        | 11 +++--
+ 3 files changed, 36 insertions(+), 25 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMECaptureGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMECaptureGLES.cpp
+index 7c62cdca688d69855340fb0362e20f24878e1cd6..1982a14fa68dabbaf9435fe130892be08417b845 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMECaptureGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMECaptureGLES.cpp
+@@ -110,7 +110,8 @@ bool CaptureDRMPRIMEVideo(CVideoBufferDRMPRIME* buffer,
+                             {static_cast<float>(width), 0.0f},
+                             {static_cast<float>(width), static_cast<float>(height)},
+                             {0.0f, static_cast<float>(height)}};
+-    CRendererDRMPRIMEGLES::DrawTexture(*renderSystem, texture.GetTexture(), dest);
++    CRendererDRMPRIMEGLES::DrawTexture(*renderSystem, texture.GetTexture(),
++                                       {0.0f, 0.0f, 1.0f, 1.0f}, dest);
+ 
+     glMatrixProject.PopLoad();
+     glMatrixModview.PopLoad();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+index b215cad8fc49c18a3c9a7d36095051555f57a8e1..0a450a715e12fcc0239bb1ce475a0e7262b40c56 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+@@ -490,6 +490,12 @@ bool CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
+   if (!renderSystem)
+     return false;
+ 
++  // Zoom clips the destination to the window: the part of the picture that is left is drawn
++  const float width = buffer->GetWidth();
++  const float height = buffer->GetHeight();
++  const CRect source{m_sourceRect.x1 / width, m_sourceRect.y1 / height, m_sourceRect.x2 / width,
++                     m_sourceRect.y2 / height};
++
+   // Per-frame path selection. m_yuvShader is only alive if the source
+   // fourcc was importable; UseLimitedColor() is checked every frame so
+   // the user can toggle the setting at runtime and the next frame picks
+@@ -564,18 +570,18 @@ bool CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
+       vert[i][2] = 0.0f;
+     }
+ 
+-    // Per-plane texcoords are 0..1; each EGL-imported texture covers the
+-    // whole plane regardless of chroma subsampling.
++    // Each EGL-imported texture covers its whole plane, so the same part of
++    // each is taken regardless of chroma subsampling.
+     for (int p = 0; p < 3; p++)
+     {
+-      tex[p][0][0] = 0.0f;
+-      tex[p][0][1] = 0.0f;
+-      tex[p][1][0] = 1.0f;
+-      tex[p][1][1] = 0.0f;
+-      tex[p][2][0] = 1.0f;
+-      tex[p][2][1] = 1.0f;
+-      tex[p][3][0] = 0.0f;
+-      tex[p][3][1] = 1.0f;
++      tex[p][0][0] = source.x1;
++      tex[p][0][1] = source.y1;
++      tex[p][1][0] = source.x2;
++      tex[p][1][1] = source.y1;
++      tex[p][2][0] = source.x2;
++      tex[p][2][1] = source.y2;
++      tex[p][3][0] = source.x1;
++      tex[p][3][1] = source.y2;
+     }
+ 
+     glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
+@@ -599,12 +605,12 @@ bool CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
+     return true;
+   }
+ 
+-  // Full-range OES path (unchanged).
++  // Full-range OES path.
+   CDRMPRIMETexture* texture = m_texturePool.GetOES(buffer);
+   if (!texture)
+     return false;
+ 
+-  DrawTexture(*renderSystem, texture->GetTexture(), m_rotatedDestCoords);
++  DrawTexture(*renderSystem, texture->GetTexture(), source, m_rotatedDestCoords);
+ 
+   buf.fence->DestroyFence();
+   buf.fence->CreateFence();
+@@ -613,6 +619,7 @@ bool CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
+ 
+ void CRendererDRMPRIMEGLES::DrawTexture(CRenderSystemGLES& renderSystem,
+                                         GLuint texture,
++                                        const CRect& source,
+                                         const CPoint dest[4])
+ {
+   glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+@@ -638,29 +645,29 @@ void CRendererDRMPRIMEGLES::DrawTexture(CRenderSystemGLES& renderSystem,
+   vertex[0].x = dest[0].x;
+   vertex[0].y = dest[0].y;
+   vertex[0].z = 0.0f;
+-  vertex[0].u1 = 0.0f;
+-  vertex[0].v1 = 0.0f;
++  vertex[0].u1 = source.x1;
++  vertex[0].v1 = source.y1;
+ 
+   // top right
+   vertex[1].x = dest[1].x;
+   vertex[1].y = dest[1].y;
+   vertex[1].z = 0.0f;
+-  vertex[1].u1 = 1.0f;
+-  vertex[1].v1 = 0.0f;
++  vertex[1].u1 = source.x2;
++  vertex[1].v1 = source.y1;
+ 
+   // bottom right
+   vertex[2].x = dest[2].x;
+   vertex[2].y = dest[2].y;
+   vertex[2].z = 0.0f;
+-  vertex[2].u1 = 1.0f;
+-  vertex[2].v1 = 1.0f;
++  vertex[2].u1 = source.x2;
++  vertex[2].v1 = source.y2;
+ 
+   // bottom left
+   vertex[3].x = dest[3].x;
+   vertex[3].y = dest[3].y;
+   vertex[3].z = 0.0f;
+-  vertex[3].u1 = 0.0f;
+-  vertex[3].v1 = 1.0f;
++  vertex[3].u1 = source.x1;
++  vertex[3].v1 = source.y2;
+ 
+   glGenBuffers(1, &vertexVBO);
+   glBindBuffer(GL_ARRAY_BUFFER, vertexVBO);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+index 96c4bfe416ad69f10b3a544038a9a08a5037b6cf..cc0a2f2ed5a057b73343e0a607c729f75654c3df 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+@@ -48,10 +48,13 @@ public:
+   static CBaseRenderer* Create(CVideoBuffer* buffer);
+   static void Register();
+ 
+-  //! Draw an imported DRMPRIME OES texture as a quad at dest (4 points,
+-  //! full-frame texcoords) with SM_TEXTURE_RGBA_OES; sets no contrast or
+-  //! brightness. Shared by Render() and direct-to-plane screencap.
+-  static void DrawTexture(CRenderSystemGLES& renderSystem, GLuint texture, const CPoint dest[4]);
++  //! Draw an imported DRMPRIME OES texture as a quad at dest (4 points)
++  //! with SM_TEXTURE_RGBA_OES, or the part of it that source gives in
++  //! texture coordinates; sets no contrast or brightness. Shared by Render() and direct-to-plane screencap.
++  static void DrawTexture(CRenderSystemGLES& renderSystem,
++                          GLuint texture,
++                          const CRect& source,
++                          const CPoint dest[4]);
+ 
+   // Player functions
+   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;

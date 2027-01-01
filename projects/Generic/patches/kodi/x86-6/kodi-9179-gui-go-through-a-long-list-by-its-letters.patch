@@ -1,0 +1,1179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:13:49 +0000
+Subject: [PATCH] GUI: go through a long list by its letters
+
+The letters with which the names of a list begin are shown beside its
+scroll bar. The arrows on the bar go from one letter to the next, and a
+click goes to any of them.
+---
+ xbmc/GUIUserMessages.h                 |   4 +
+ xbmc/guilib/CMakeLists.txt             |   4 +
+ xbmc/guilib/GUIBaseContainer.cpp       |  34 ++++
+ xbmc/guilib/GUIBaseContainer.h         |   6 +
+ xbmc/guilib/GUIControl.h               |   1 +
+ xbmc/guilib/GUIControlFactory.cpp      |  12 ++
+ xbmc/guilib/GUIControlGroup.cpp        |  12 ++
+ xbmc/guilib/GUIHadesLettersControl.cpp | 272 +++++++++++++++++++++++++
+ xbmc/guilib/GUIHadesLettersControl.h   |  73 +++++++
+ xbmc/guilib/GUIIncludes.cpp            |   1 +
+ xbmc/guilib/GUIListContainer.cpp       |   9 +
+ xbmc/guilib/GUIListContainer.h         |   1 +
+ xbmc/guilib/GUIPanelContainer.cpp      |  10 +
+ xbmc/guilib/GUIPanelContainer.h        |   1 +
+ xbmc/guilib/GUIScrollBarControl.cpp    |  53 ++++-
+ xbmc/guilib/GUIScrollBarControl.h      |   7 +
+ xbmc/guilib/GUIWindow.cpp              |  11 +
+ xbmc/guilib/HadesLetters.cpp           | 159 +++++++++++++++
+ xbmc/guilib/HadesLetters.h             |  58 ++++++
+ xbmc/utils/CMakeLists.txt              |   1 +
+ xbmc/utils/HadesCollation.h            |  19 ++
+ xbmc/utils/StringUtils.cpp             |   6 +
+ 22 files changed, 749 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/guilib/GUIHadesLettersControl.cpp
+ create mode 100644 xbmc/guilib/GUIHadesLettersControl.h
+ create mode 100644 xbmc/guilib/HadesLetters.cpp
+ create mode 100644 xbmc/guilib/HadesLetters.h
+ create mode 100644 xbmc/utils/HadesCollation.h
+
+diff --git a/xbmc/GUIUserMessages.h b/xbmc/GUIUserMessages.h
+index 874c73c9572992c81c86a7e900a09a05566fd1a9..3fa1fc83c8dbd7995fe65e23d4f37e27adab682e 100644
+--- a/xbmc/GUIUserMessages.h
++++ b/xbmc/GUIUserMessages.h
+@@ -161,3 +161,7 @@ constexpr const int GUI_MSG_VIDEO_ITEMS_READY = GUI_MSG_USER + 52;
+ 
+ // List a plug-in or busy share after opening its window. Parameter 1 identifies the opening.
+ constexpr const int GUI_MSG_LIST_MEDIA_DIRECTORY = GUI_MSG_USER + 53;
++
++// The letters of the list that has the sender as its scroll bar. The pointer, which can be null, is a
++// KODI::GUILIB::LETTERS::Told to fill in. Parameter 1 is the letter to go to, counted from 1, or 0.
++constexpr const int GUI_MSG_HADES_LETTERS = GUI_MSG_USER + 54;
+diff --git a/xbmc/guilib/CMakeLists.txt b/xbmc/guilib/CMakeLists.txt
+index a93be04b9ca974e0653d434d3b6a7e8f98d6a532..72307b2a2a2f600dec04e26ab3ced8bcdc78f313 100644
+--- a/xbmc/guilib/CMakeLists.txt
++++ b/xbmc/guilib/CMakeLists.txt
+@@ -20,6 +20,7 @@ set(SOURCES DDSImage.cpp
+             GUIEditControl.cpp
+             GUIFadeLabelControl.cpp
+             GUIFixedListContainer.cpp
++            GUIHadesLettersControl.cpp
+             GUIFont.cpp
+             GUIFontCache.cpp
+             GUIFontManager.cpp
+@@ -60,6 +61,7 @@ set(SOURCES DDSImage.cpp
+             GUIVisualisationControl.cpp
+             GUIWindow.cpp
+             GUIWindowManager.cpp
++            HadesLetters.cpp
+             HadesLook.cpp
+             HadesSkinPages.cpp
+             GUIWrappingListContainer.cpp
+@@ -107,6 +109,7 @@ set(HEADERS AspectRatio.h
+             GUIEditControl.h
+             GUIFadeLabelControl.h
+             GUIFixedListContainer.h
++            GUIHadesLettersControl.h
+             GUIFont.h
+             GUIFontCache.h
+             GUIFontManager.h
+@@ -154,6 +157,7 @@ set(HEADERS AspectRatio.h
+             WindowPreload.h
+             GUIWrappingListContainer.h
+             HadesEclipse.h
++            HadesLetters.h
+             HadesLook.h
+             HadesPalette.h
+             HadesSkinPages.h
+diff --git a/xbmc/guilib/GUIBaseContainer.cpp b/xbmc/guilib/GUIBaseContainer.cpp
+index 88c315f22baaf0e442bd1f9b4c719b6f42c8c8db..9302fb93a524b2919c0cdaafa5d2266cf62a6058 100644
+--- a/xbmc/guilib/GUIBaseContainer.cpp
++++ b/xbmc/guilib/GUIBaseContainer.cpp
+@@ -13,6 +13,7 @@
+ #include "GUIInfoManager.h"
+ #include "GUIListItemLayout.h"
+ #include "GUIMessage.h"
++#include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "guilib/GUIListItem.h"
+@@ -27,6 +28,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/CharsetConverter.h"
++#include "utils/HadesCollation.h"
+ #include "utils/MathUtils.h"
+ #include "utils/SortUtils.h"
+ #include "utils/StringUtils.h"
+@@ -630,6 +632,12 @@ bool CGUIBaseContainer::OnMessage(CGUIMessage& message)
+         return true;
+       }
+     }
++    else if (message.GetMessage() == GUI_MSG_HADES_LETTERS)
++    {
++      if (message.GetSenderId() == m_pageControl && IsVisible())
++        OnLetters(message);
++      return true;
++    }
+     else if (message.GetMessage() == GUI_MSG_REFRESH_LIST)
+     { // update our list contents
+       for (unsigned int i = 0; i < m_items.size(); ++i)
+@@ -731,6 +739,30 @@ void CGUIBaseContainer::OnPrevLetter()
+     SelectItem((--it)->first);
+ }
+ 
++void CGUIBaseContainer::OnLetters(const CGUIMessage& message)
++{
++  if (!m_letters)
++  {
++    // (what goes back to the folder above is no name of the list)
++    static const std::wstring NONE;
++    m_letters = GUILIB::LETTERS::Of(
++        m_items.size(),
++        [this](size_t i) -> const std::wstring&
++        {
++          const CGUIListItem& item = *m_items[i];
++          const bool up = item.IsFileItem() && static_cast<const CFileItem&>(item).IsParentFolder();
++          return up ? NONE : item.GetSortLabel();
++        },
++        UTILS::CollationWeight);
++    if (m_letters->size() < 2)
++      m_letters->clear();
++  }
++  if (message.GetParam1() > 0 && message.GetParam1() <= static_cast<int>(m_letters->size()))
++    SelectAtTop((*m_letters)[message.GetParam1() - 1].row);
++  if (message.GetPointer())
++    *static_cast<GUILIB::LETTERS::Told*>(message.GetPointer()) = {*m_letters, GetSelectedItem()};
++}
++
+ void CGUIBaseContainer::OnJumpLetter(const std::string& letter, bool skip /*=false*/)
+ {
+   if (m_matchTimer.GetElapsedMilliseconds() < letter_match_timeout)
+@@ -1321,6 +1353,7 @@ void CGUIBaseContainer::CalculateLayout()
+ 
+ void CGUIBaseContainer::UpdateScrollByLetter()
+ {
++  m_letters.reset();
+   m_letterOffsets.clear();
+   m_letterOffsets.reserve(30); // Pre-allocate for typical alphabet size
+ 
+@@ -1477,6 +1510,7 @@ void CGUIBaseContainer::Reset()
+   m_releasedItems.insert(m_items.begin(), m_items.end());
+ 
+   m_items.clear();
++  m_letters.reset();
+   m_lastItem.reset();
+   ResetAutoScrolling();
+   m_lastPageControlOffset.reset();
+diff --git a/xbmc/guilib/GUIBaseContainer.h b/xbmc/guilib/GUIBaseContainer.h
+index 79121f1d20c5b61eb28db8cb095b06c124a8b51c..9b671f06d7b0fa0488ce85b66a7349f936a932e8 100644
+--- a/xbmc/guilib/GUIBaseContainer.h
++++ b/xbmc/guilib/GUIBaseContainer.h
+@@ -14,6 +14,7 @@
+ */
+ 
+ #include "GUIAction.h"
++#include "HadesLetters.h"
+ #include "IGUIContainer.h"
+ #include "input/HeldActionSound.h"
+ #include "utils/Stopwatch.h"
+@@ -232,7 +233,12 @@ protected:
+   void OnPrevLetter();
+   void OnJumpLetter(const std::string& letter, bool skip = false);
+   void OnJumpSMS(int letter);
++  //! Hades: tells its scroll bar the letters that it has, and goes to the one that it is asked for
++  void OnLetters(const CGUIMessage& message);
++  //! Hades: selects an item and puts it as far up as the list lets it, for what follows to be seen
++  virtual void SelectAtTop(int item) { SelectItem(item); }
+   std::vector< std::pair<int, std::string> > m_letterOffsets;
++  std::optional<std::vector<KODI::GUILIB::LETTERS::Letter>> m_letters; //!< Hades: once it is asked
+ 
+   /*! \brief Set the cursor position
+    Should be used by all base classes rather than directly setting it, as
+diff --git a/xbmc/guilib/GUIControl.h b/xbmc/guilib/GUIControl.h
+index c4e8a323282947509d52dfb2bdef1a74919d280c..3f1578d0ce6df46a3424232c14d293b996268c9b 100644
+--- a/xbmc/guilib/GUIControl.h
++++ b/xbmc/guilib/GUIControl.h
+@@ -291,6 +291,7 @@ public:
+     GUICONTROL_GAMECONTROLLERLIST,
+     GUICONTROL_GROUP,
+     GUICONTROL_GROUPLIST,
++    GUICONTROL_HADES_LETTERS,
+     GUICONTROL_HADES_ROOM,
+     GUICONTROL_IMAGE,
+     GUICONTROL_LABEL,
+diff --git a/xbmc/guilib/GUIControlFactory.cpp b/xbmc/guilib/GUIControlFactory.cpp
+index e29f63f6bd789ff6ff0bcb6564347463690b9bda..68690336a3984594cf77686e71cf55fffde70d43 100644
+--- a/xbmc/guilib/GUIControlFactory.cpp
++++ b/xbmc/guilib/GUIControlFactory.cpp
+@@ -20,6 +20,7 @@
+ #include "GUIFixedListContainer.h"
+ #include "GUIFontManager.h"
+ #if defined(HAS_GLES)
++#include "GUIHadesLettersControl.h"
+ #include "GUIHadesRoomControl.h"
+ #endif
+ #include "GUIImage.h"
+@@ -90,6 +91,7 @@ static const ControlMapping controls[] = {
+     {"group", CGUIControl::GUICONTROL_GROUP},
+     {"group", CGUIControl::GUICONTROL_LISTGROUP},
+     {"grouplist", CGUIControl::GUICONTROL_GROUPLIST},
++    {"hadesletters", CGUIControl::GUICONTROL_HADES_LETTERS},
+     {"hadesroom", CGUIControl::GUICONTROL_HADES_ROOM},
+     {"image", CGUIControl::GUICONTROL_IMAGE},
+     {"image", CGUIControl::GUICONTROL_BORDEREDIMAGE},
+@@ -1550,6 +1552,16 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+       control = new GUIScrollBarControl(parentID, id, posX, posY, width, height, textureBackground,
+                                         textureBar, textureBarFocus, textureNib, textureNibFocus,
+                                         orientation, showOnePage);
++      std::string letters;
++      XMLUtils::GetString(pControlNode, "letters", letters);
++      static_cast<GUIScrollBarControl*>(control)->SetLetters(letters);
++      break;
++    }
++    case CGUIControl::GUICONTROL_HADES_LETTERS:
++    {
++      control = new CGUIHadesLettersControl(parentID, id, posX, posY, width, height, labelInfo,
++                                            textureBackground, textureBarFocus, orientation,
++                                            pageControl);
+       break;
+     }
+     case CGUIControl::GUICONTROL_PROGRESS:
+diff --git a/xbmc/guilib/GUIControlGroup.cpp b/xbmc/guilib/GUIControlGroup.cpp
+index 8586964eef1d0647f0cf72cb6c5138eb81b3baa5..e8606603d4096e93f7674479d8d9b05f1d56f584 100644
+--- a/xbmc/guilib/GUIControlGroup.cpp
++++ b/xbmc/guilib/GUIControlGroup.cpp
+@@ -9,6 +9,7 @@
+ #include "GUIControlGroup.h"
+ 
+ #include "GUIMessage.h"
++#include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
+ #include "input/mouse/MouseEvent.h"
+ #include "windowing/WinSystem.h"
+@@ -263,6 +264,17 @@ bool CGUIControlGroup::OnMessage(CGUIMessage& message)
+       return true;
+     }
+     break;
++  case GUI_MSG_HADES_LETTERS:
++    if (!IsVisible())
++      return true;
++    for (CGUIControl* control : m_children)
++    {
++      CGUIMessage msg(GUI_MSG_HADES_LETTERS, message.GetSenderId(), control->GetID(),
++                      message.GetParam1());
++      msg.SetPointer(message.GetPointer());
++      control->OnMessage(msg);
++    }
++    return true;
+   case GUI_MSG_REFRESH_TIMER:
+     if (!IsVisible() || !IsVisibleFromSkin())
+       return true;
+diff --git a/xbmc/guilib/GUIHadesLettersControl.cpp b/xbmc/guilib/GUIHadesLettersControl.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..35546e8a461664fa85321374eeb4c2eb43627248
+--- /dev/null
++++ b/xbmc/guilib/GUIHadesLettersControl.cpp
+@@ -0,0 +1,272 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "GUIHadesLettersControl.h"
++
++#include "GUIUserMessages.h"
++#include "guilib/GUIFont.h"
++#include "guilib/GUIMessage.h"
++#include "input/actions/ActionIDs.h"
++#include "input/mouse/MouseEvent.h"
++#include "input/mouse/MouseStat.h"
++
++#include <algorithm>
++#include <string>
++#include <utility>
++
++using namespace KODI;
++using namespace KODI::GUILIB;
++
++namespace
++{
++// What each letter takes, in lines of its font. They are capitals, with nothing below them, and a few
++// stay together instead of spreading over the whole height of the list
++constexpr float LEAST_DOWN = 0.75f;
++constexpr float MOST_DOWN = 1.35f;
++constexpr float LEAST_ACROSS = 1.0f;
++constexpr float MOST_ACROSS = 1.6f;
++} // namespace
++
++CGUIHadesLettersControl::CGUIHadesLettersControl(int parentID,
++                                                 int controlID,
++                                                 float posX,
++                                                 float posY,
++                                                 float width,
++                                                 float height,
++                                                 const CLabelInfo& label,
++                                                 const CTextureInfo& background,
++                                                 const CTextureInfo& now,
++                                                 ORIENTATION orientation,
++                                                 int bar)
++  : CGUIControl(parentID, controlID, posX, posY, width, height),
++    m_label(label),
++    m_background(CGUITexture::CreateTexture(posX, posY, width, height, background)),
++    m_now(CGUITexture::CreateTexture(posX, posY, width, height, now)),
++    m_orientation(orientation),
++    m_bar(bar)
++{
++  m_label.align = XBFONT_CENTER_X | XBFONT_CENTER_Y;
++  ControlType = GUICONTROL_HADES_LETTERS;
++}
++
++CGUIHadesLettersControl::CGUIHadesLettersControl(const CGUIHadesLettersControl& control)
++  : CGUIControl(control),
++    m_label(control.m_label),
++    m_background(control.m_background->Clone()),
++    m_now(control.m_now->Clone()),
++    m_orientation(control.m_orientation),
++    m_bar(control.m_bar)
++{
++}
++
++// Where each one goes. Of those that do not fit, the ones around the one of now
++bool CGUIHadesLettersControl::Place()
++{
++  const bool down = m_orientation == VERTICAL;
++  const float room = down ? GetHeight() : GetWidth();
++  const float line = std::max(1.0f, m_label.font ? m_label.font->GetLineHeight() : 0.0f);
++  const int count = static_cast<int>(m_told.letters.size());
++  const int seen =
++      std::min(count, std::max(1, static_cast<int>(room / (line * (down ? LEAST_DOWN : LEAST_ACROSS)))));
++  if (seen == 0)
++    return false;
++  m_each = std::min(room / seen, line * (down ? MOST_DOWN : MOST_ACROSS));
++  m_current = LETTERS::At(m_told.letters, m_told.item);
++  m_first = LETTERS::First(count, m_current, seen);
++  const float all = m_each * seen;
++  m_from = (down ? GetYPosition() : GetXPosition()) + (room - all) / 2.0f;
++
++  bool changed = false;
++  while (static_cast<int>(m_labels.size()) > seen)
++    m_labels.pop_back();
++  while (static_cast<int>(m_labels.size()) < seen)
++    m_labels.push_back(std::make_unique<CGUILabel>(0.0f, 0.0f, 0.0f, 0.0f, m_label,
++                                                   CGUILabel::OVER_FLOW_CLIP));
++  for (int i = 0; i < seen; ++i)
++  {
++    CGUILabel& label = *m_labels[i];
++    const float at = m_from + m_each * i;
++    changed |= down ? label.SetMaxRect(GetXPosition(), at, GetWidth(), m_each)
++                    : label.SetMaxRect(at, GetYPosition(), m_each, GetHeight());
++    changed |= label.SetTextW(std::wstring(1, m_told.letters[m_first + i].shown));
++    changed |= label.SetColor(m_first + i == m_current ? CGUILabel::COLOR_FOCUSED
++                                                            : CGUILabel::COLOR_TEXT);
++  }
++
++  // (a square, for the skin to make it round, in the middle of what the letter has)
++  const float side = down ? GetWidth() : GetHeight();
++  const float square = std::min(side, std::max(line, m_each));
++  const float at = m_from + m_each * (m_current - m_first) + (m_each - square) / 2.0f;
++  changed |= m_now->SetPosition(down ? GetXPosition() + (side - square) / 2.0f : at,
++                                down ? at : GetYPosition() + (side - square) / 2.0f);
++  changed |= m_now->SetWidth(square);
++  changed |= m_now->SetHeight(square);
++  const float edge = side / 4.0f;
++  changed |= down ? m_background->SetPosition(GetXPosition(), m_from - edge)
++                  : m_background->SetPosition(m_from - edge, GetYPosition());
++  changed |= m_background->SetWidth(down ? GetWidth() : all + 2.0f * edge);
++  changed |= m_background->SetHeight(down ? all + 2.0f * edge : GetHeight());
++  return changed;
++}
++
++void CGUIHadesLettersControl::Process(unsigned int currentTime, CDirtyRegionList& dirtyregions)
++{
++  bool changed = false;
++  LETTERS::Told told;
++  CGUIMessage message(GUI_MSG_NOTIFY_ALL, GetParentID(), m_bar, GUI_MSG_HADES_LETTERS);
++  message.SetPointer(&told);
++  SendWindowMessage(message);
++  if (told != m_told || m_bInvalidated)
++  {
++    m_told = std::move(told);
++    if (m_told.letters.empty())
++      m_labels.clear();
++    changed |= Place() || m_labels.empty();
++  }
++  if (!m_labels.empty())
++  {
++    changed |= m_background->Process(currentTime);
++    changed |= m_now->Process(currentTime);
++    for (const auto& label : m_labels)
++      changed |= label->Process(currentTime);
++  }
++  if (changed)
++    MarkDirtyRegion();
++  CGUIControl::Process(currentTime, dirtyregions);
++}
++
++void CGUIHadesLettersControl::Render()
++{
++  if (!m_labels.empty())
++  {
++    m_background->Render();
++    if (m_current >= 0)
++      m_now->Render();
++    for (const auto& label : m_labels)
++      label->Render();
++  }
++  CGUIControl::Render();
++}
++
++int CGUIHadesLettersControl::LetterAt(const CPoint& point) const
++{
++  if (m_labels.empty() || m_each <= 0.0f)
++    return -1;
++  const float at = (m_orientation == VERTICAL ? point.y : point.x) - m_from;
++  const int seen = static_cast<int>(m_labels.size());
++  return m_first + std::clamp(static_cast<int>(at / m_each), 0, seen - 1);
++}
++
++bool CGUIHadesLettersControl::CanFocusFromPoint(const CPoint& point) const
++{
++  return IsVisible() && !m_labels.empty() && HitTest(point);
++}
++
++void CGUIHadesLettersControl::GoTo(int letter)
++{
++  CGUIMessage message(GUI_MSG_NOTIFY_ALL, GetParentID(), m_bar, GUI_MSG_HADES_LETTERS, letter + 1);
++  SendWindowMessage(message);
++}
++
++// The letters are there while the bar has the focus, and a pointer that goes off its few pixels takes it away
++void CGUIHadesLettersControl::HoldBar()
++{
++  CGUIMessage message(GUI_MSG_SETFOCUS, GetParentID(), m_bar);
++  SendWindowMessage(message);
++}
++
++bool CGUIHadesLettersControl::OnMouseOver(const CPoint& point)
++{
++  HoldBar();
++  return true;
++}
++
++EVENT_RESULT CGUIHadesLettersControl::OnMouseEvent(const CPoint& point,
++                                                   const MOUSE::CMouseEvent& event)
++{
++  HoldBar();
++  if (event.m_id == ACTION_GESTURE_NOTIFY)
++    return m_orientation == VERTICAL ? EVENT_RESULT_PAN_VERTICAL_WITHOUT_INERTIA
++                                     : EVENT_RESULT_PAN_HORIZONTAL_WITHOUT_INERTIA;
++  if (event.m_id == ACTION_GESTURE_BEGIN || event.m_id == ACTION_GESTURE_END ||
++      event.m_id == ACTION_GESTURE_ABORT)
++  { // a finger that goes along them
++    CGUIMessage message(GUI_MSG_EXCLUSIVE_MOUSE, event.m_id == ACTION_GESTURE_BEGIN ? GetID() : 0,
++                        GetParentID());
++    SendWindowMessage(message);
++    return EVENT_RESULT_HANDLED;
++  }
++  if (event.m_id == ACTION_MOUSE_DRAG || event.m_id == ACTION_MOUSE_DRAG_END)
++  { // the same with a button down: it is all for this one until it is let go
++    const HoldAction hold = static_cast<HoldAction>(event.m_state);
++    if (hold == HoldAction::DRAG || hold == HoldAction::DRAG_END)
++    {
++      CGUIMessage message(GUI_MSG_EXCLUSIVE_MOUSE, hold == HoldAction::DRAG ? GetID() : 0,
++                          GetParentID());
++      SendWindowMessage(message);
++    }
++  }
++  if (event.m_id == ACTION_MOUSE_LEFT_CLICK || event.m_id == ACTION_MOUSE_DRAG ||
++      event.m_id == ACTION_MOUSE_DRAG_END || event.m_id == ACTION_GESTURE_PAN)
++  {
++    GoTo(LetterAt(point));
++    return EVENT_RESULT_HANDLED;
++  }
++  if (event.m_id == ACTION_MOUSE_WHEEL_UP || event.m_id == ACTION_MOUSE_WHEEL_DOWN)
++  {
++    const int letter = LETTERS::Beside(m_told.letters, m_told.item,
++                                       event.m_id == ACTION_MOUSE_WHEEL_UP ? -1 : 1);
++    if (letter >= 0)
++      GoTo(letter);
++    return EVENT_RESULT_HANDLED;
++  }
++  return EVENT_RESULT_UNHANDLED;
++}
++
++void CGUIHadesLettersControl::AllocResources()
++{
++  CGUIControl::AllocResources();
++  m_background->AllocResources();
++  m_now->AllocResources();
++}
++
++void CGUIHadesLettersControl::FreeResources(bool immediately)
++{
++  CGUIControl::FreeResources(immediately);
++  m_background->FreeResources(immediately);
++  m_now->FreeResources(immediately);
++  m_labels.clear();
++  m_told = {};
++}
++
++void CGUIHadesLettersControl::DynamicResourceAlloc(bool onOff)
++{
++  CGUIControl::DynamicResourceAlloc(onOff);
++  m_background->DynamicResourceAlloc(onOff);
++  m_now->DynamicResourceAlloc(onOff);
++}
++
++void CGUIHadesLettersControl::SetInvalid()
++{
++  CGUIControl::SetInvalid();
++  m_background->SetInvalid();
++  m_now->SetInvalid();
++  for (const auto& label : m_labels)
++    label->SetInvalid();
++}
++
++bool CGUIHadesLettersControl::UpdateColors(const CGUIListItem* item)
++{
++  bool changed = CGUIControl::UpdateColors(nullptr);
++  changed |= m_label.UpdateColors();
++  changed |= m_background->SetDiffuseColor(m_diffuseColor);
++  changed |= m_now->SetDiffuseColor(m_diffuseColor);
++  for (const auto& label : m_labels)
++    changed |= label->UpdateColors();
++  return changed;
++}
+diff --git a/xbmc/guilib/GUIHadesLettersControl.h b/xbmc/guilib/GUIHadesLettersControl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..989e884a9b07e3526ed660742a4f3856447a5363
+--- /dev/null
++++ b/xbmc/guilib/GUIHadesLettersControl.h
+@@ -0,0 +1,73 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "guilib/GUIControl.h"
++#include "guilib/GUILabel.h"
++#include "guilib/GUITexture.h"
++#include "guilib/HadesLetters.h"
++
++#include <memory>
++#include <vector>
++
++/*!
++ \brief The letters that a list has, beside its scroll bar (<pagecontrol>), with the one of now lit.
++ It draws them, and a click on one goes to it; the arrows are of the bar (GUIScrollBarControl.h).
++ Where they do not all fit, those around the one of now.
++ */
++class CGUIHadesLettersControl : public CGUIControl
++{
++public:
++  CGUIHadesLettersControl(int parentID,
++                          int controlID,
++                          float posX,
++                          float posY,
++                          float width,
++                          float height,
++                          const CLabelInfo& label,
++                          const CTextureInfo& background,
++                          const CTextureInfo& now,
++                          ORIENTATION orientation,
++                          int bar);
++  CGUIHadesLettersControl(const CGUIHadesLettersControl& control);
++  ~CGUIHadesLettersControl() override = default;
++  CGUIHadesLettersControl* Clone() const override { return new CGUIHadesLettersControl(*this); }
++
++  void Process(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
++  void Render() override;
++  void AllocResources() override;
++  void FreeResources(bool immediately = false) override;
++  void DynamicResourceAlloc(bool onOff) override;
++  void SetInvalid() override;
++  bool CanFocus() const override { return false; }
++
++protected:
++  bool CanFocusFromPoint(const CPoint& point) const override;
++  bool OnMouseOver(const CPoint& point) override;
++  EVENT_RESULT OnMouseEvent(const CPoint& point, const KODI::MOUSE::CMouseEvent& event) override;
++  bool UpdateColors(const CGUIListItem* item) override;
++
++private:
++  bool Place();
++  int LetterAt(const CPoint& point) const;
++  void GoTo(int letter);
++  void HoldBar();
++
++  KODI::GUILIB::LETTERS::Told m_told;
++  std::vector<std::unique_ptr<CGUILabel>> m_labels;
++  CLabelInfo m_label;
++  std::unique_ptr<CGUITexture> m_background;
++  std::unique_ptr<CGUITexture> m_now;
++  ORIENTATION m_orientation;
++  int m_bar;
++  int m_current{-1};
++  int m_first{0};
++  float m_from{0.0f}; //!< where the first of those that are seen is
++  float m_each{0.0f};
++};
+diff --git a/xbmc/guilib/GUIIncludes.cpp b/xbmc/guilib/GUIIncludes.cpp
+index 84377cbbde746b7b5c6dbed53fe4e4c2febe6378..457f23db7c0298e51047f5f0ee5c926369818ba6 100644
+--- a/xbmc/guilib/GUIIncludes.cpp
++++ b/xbmc/guilib/GUIIncludes.cpp
+@@ -60,6 +60,7 @@ constexpr std::string_view EXPRESSION_ATTRIBUTE = "condition";
+ 
+ constexpr auto EXPRESSION_NODES = make_set<std::string_view>({
+     "enable",
++    "letters",
+     "selected",
+     "usealttexture",
+     "visible",
+diff --git a/xbmc/guilib/GUIListContainer.cpp b/xbmc/guilib/GUIListContainer.cpp
+index 4f2e514828aee819e610de266aac72bedcb5acf9..efdc66a9defc2c21de9bef41fbfa4a7b878d695d 100644
+--- a/xbmc/guilib/GUIListContainer.cpp
++++ b/xbmc/guilib/GUIListContainer.cpp
+@@ -257,6 +257,15 @@ int CGUIListContainer::GetCursorFromPoint(const CPoint &point, CPoint *itemPoint
+   return -1;
+ }
+ 
++void CGUIListContainer::SelectAtTop(int item)
++{
++  if (item < 0 || item >= static_cast<int>(m_items.size()))
++    return;
++  const int top = std::clamp(static_cast<int>(m_items.size()) - m_itemsPerPage, 0, item);
++  SetCursor(item - top);
++  ScrollToOffset(top);
++}
++
+ bool CGUIListContainer::SelectItemFromPoint(const CPoint &point)
+ {
+   CPoint itemPoint;
+diff --git a/xbmc/guilib/GUIListContainer.h b/xbmc/guilib/GUIListContainer.h
+index d16aa65bea65cf8a1f7c3c9fc6f6bf3ad7665621..acd27e2a050f84872b4c41090aec686240e0b368 100644
+--- a/xbmc/guilib/GUIListContainer.h
++++ b/xbmc/guilib/GUIListContainer.h
+@@ -49,6 +49,7 @@ protected:
+   bool MoveUp(bool wrapAround) override;
+   void ValidateOffset() override;
+   void SelectItem(int item) override;
++  void SelectAtTop(int item) override;
+   bool SelectItemFromPoint(const CPoint &point) override;
+   int GetCursorFromPoint(const CPoint &point, CPoint *itemPoint = NULL) const override;
+ };
+diff --git a/xbmc/guilib/GUIPanelContainer.cpp b/xbmc/guilib/GUIPanelContainer.cpp
+index 1b96de857a87c62a7ca48d1a483a56830237ab7f..a629f16e73b0f77d67543cc1cafa555435d248a6 100644
+--- a/xbmc/guilib/GUIPanelContainer.cpp
++++ b/xbmc/guilib/GUIPanelContainer.cpp
+@@ -536,6 +536,16 @@ int CGUIPanelContainer::GetCursorFromPoint(const CPoint &point, CPoint *itemPoin
+   return -1;
+ }
+ 
++void CGUIPanelContainer::SelectAtTop(int item)
++{
++  if (item < 0 || item >= static_cast<int>(m_items.size()))
++    return;
++  const int row = item / m_itemsPerRow;
++  const int top = std::clamp(static_cast<int>(GetRows()) - m_itemsPerPage, 0, row);
++  SetCursor(item - top * m_itemsPerRow);
++  ScrollToOffset(top);
++}
++
+ bool CGUIPanelContainer::SelectItemFromPoint(const CPoint &point)
+ {
+   int cursor = GetCursorFromPoint(point);
+diff --git a/xbmc/guilib/GUIPanelContainer.h b/xbmc/guilib/GUIPanelContainer.h
+index 9a3c805605c0e14a9d0115dbd4404543cf0b33a4..495b53df26c5ab9407772b92a466deb1b88b4a52 100644
+--- a/xbmc/guilib/GUIPanelContainer.h
++++ b/xbmc/guilib/GUIPanelContainer.h
+@@ -51,6 +51,7 @@ protected:
+   int GetCursorFromPoint(const CPoint &point, CPoint *itemPoint = NULL) const override;
+   void SetCursor(int cursor) override;
+   void SelectItem(int item) override;
++  void SelectAtTop(int item) override;
+   bool HasPreviousPage() const override;
+   bool HasNextPage() const override;
+   void ScrollToOffset(int offset) override;
+diff --git a/xbmc/guilib/GUIScrollBarControl.cpp b/xbmc/guilib/GUIScrollBarControl.cpp
+index 8a2b0aed3a190e9d8ca78f589bfcbff081a9c838..442716b14d0b13a3a4f1ec205df2eebac167a153 100644
+--- a/xbmc/guilib/GUIScrollBarControl.cpp
++++ b/xbmc/guilib/GUIScrollBarControl.cpp
+@@ -8,11 +8,16 @@
+ 
+ #include "GUIScrollBarControl.h"
+ 
++#include "GUIComponent.h"
++#include "GUIInfoManager.h"
+ #include "GUIMessage.h"
++#include "GUIUserMessages.h"
++#include "ServiceBroker.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "input/mouse/MouseEvent.h"
+ #include "input/mouse/MouseStat.h"
++#include "utils/CharsetConverter.h"
+ #include "utils/StringUtils.h"
+ 
+ using namespace KODI;
+@@ -60,7 +65,8 @@ GUIScrollBarControl::GUIScrollBarControl(const GUIScrollBarControl& control)
+     m_pageSize(control.m_pageSize),
+     m_offset(control.m_offset),
+     m_showOnePage(control.m_showOnePage),
+-    m_orientation(control.m_orientation)
++    m_orientation(control.m_orientation),
++    m_letters(control.m_letters)
+ {
+ }
+ 
+@@ -135,7 +141,7 @@ bool GUIScrollBarControl::OnAction(const CAction &action)
+   case ACTION_MOVE_LEFT:
+     if (m_orientation == HORIZONTAL)
+     {
+-      if(Move( -1))
++      if (MoveByLetter(-1) || Move(-1))
+         return true;
+     }
+     break;
+@@ -143,14 +149,14 @@ bool GUIScrollBarControl::OnAction(const CAction &action)
+   case ACTION_MOVE_RIGHT:
+     if (m_orientation == HORIZONTAL)
+     {
+-      if(Move(1))
++      if (MoveByLetter(1) || Move(1))
+         return true;
+     }
+     break;
+   case ACTION_MOVE_UP:
+     if (m_orientation == VERTICAL)
+     {
+-      if(Move(-1))
++      if (MoveByLetter(-1) || Move(-1))
+         return true;
+     }
+     break;
+@@ -158,7 +164,7 @@ bool GUIScrollBarControl::OnAction(const CAction &action)
+   case ACTION_MOVE_DOWN:
+     if (m_orientation == VERTICAL)
+     {
+-      if(Move(1))
++      if (MoveByLetter(1) || Move(1))
+         return true;
+     }
+     break;
+@@ -182,6 +188,36 @@ bool GUIScrollBarControl::Move(int numSteps)
+   return true;
+ }
+ 
++void GUIScrollBarControl::SetLetters(const std::string& condition)
++{
++  m_letters = condition.empty() ? nullptr
++                                : CServiceBroker::GetGUI()->GetInfoManager().Register(condition, GetParentID());
++}
++
++GUILIB::LETTERS::Told GUIScrollBarControl::Letters() const
++{
++  GUILIB::LETTERS::Told told;
++  if (m_letters && m_letters->Get(INFO::DEFAULT_CONTEXT))
++  {
++    CGUIMessage message(GUI_MSG_NOTIFY_ALL, GetParentID(), GetID(), GUI_MSG_HADES_LETTERS);
++    message.SetPointer(&told);
++    SendWindowMessage(message);
++  }
++  return told;
++}
++
++// Past the last letter, and where there are none, the bar goes by pages as ever
++bool GUIScrollBarControl::MoveByLetter(int way)
++{
++  const GUILIB::LETTERS::Told told = Letters();
++  const int letter = GUILIB::LETTERS::Beside(told.letters, told.item, way);
++  if (letter < 0)
++    return false;
++  CGUIMessage message(GUI_MSG_NOTIFY_ALL, GetParentID(), GetID(), GUI_MSG_HADES_LETTERS, letter + 1);
++  SendWindowMessage(message);
++  return true;
++}
++
+ void GUIScrollBarControl::SetRange(int pageSize, int numItems)
+ {
+   if (m_pageSize != pageSize || m_numItems != numItems)
+@@ -398,6 +434,13 @@ EVENT_RESULT GUIScrollBarControl::OnMouseEvent(const CPoint& point, const MOUSE:
+ 
+ std::string GUIScrollBarControl::GetDescription() const
+ {
++  const GUILIB::LETTERS::Told told = Letters();
++  if (const int at = GUILIB::LETTERS::At(told.letters, told.item); at >= 0)
++  {
++    std::string letter;
++    g_charsetConverter.wToUTF8(std::wstring(1, told.letters[at].shown), letter);
++    return letter;
++  }
+   return StringUtils::Format("{}/{}", m_offset, m_numItems);
+ }
+ 
+diff --git a/xbmc/guilib/GUIScrollBarControl.h b/xbmc/guilib/GUIScrollBarControl.h
+index 581ea595f6aa46a2e8d6501a156ea3743948fd14..0e6cd9f6a42eccc59db1b371488ab56da3486d18 100644
+--- a/xbmc/guilib/GUIScrollBarControl.h
++++ b/xbmc/guilib/GUIScrollBarControl.h
+@@ -15,6 +15,7 @@
+ 
+ #include "GUIControl.h"
+ #include "GUITexture.h"
++#include "HadesLetters.h"
+ 
+ #include <optional>
+ 
+@@ -46,6 +47,9 @@ public:
+   bool OnMessage(CGUIMessage& message) override;
+   void SetValue(int value);
+   int GetValue() const;
++  //! \brief Hades: while this is true the arrows go from one letter of the list to the next one, where
++  //! there is another, and not by pages
++  void SetLetters(const std::string& condition);
+   std::string GetDescription() const override;
+   bool IsVisible() const override;
+ protected:
+@@ -53,6 +57,8 @@ protected:
+   bool UpdateColors(const CGUIListItem* item) override;
+   bool UpdateBarSize();
+   bool Move(int iNumSteps);
++  bool MoveByLetter(int way);
++  KODI::GUILIB::LETTERS::Told Letters() const;
+   virtual void SetFromPosition(const CPoint &point);
+ 
+   std::unique_ptr<CGUITexture> m_guiBackground;
+@@ -67,6 +73,7 @@ protected:
+ 
+   bool m_showOnePage;
+   ORIENTATION m_orientation;
++  INFO::InfoPtr m_letters;
+ 
+   // Cached values for UpdateBarSize() optimization
+   std::optional<int> m_lastOffset;
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index 4c89baa61a6479d5bfba33bcb07be2ca1821e070..7a5bab4163390cd2d3146d2cc8e525ff4369d80e 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -14,6 +14,7 @@
+ #include "GUIControlGroup.h"
+ #include "GUIControlProfiler.h"
+ #include "GUIInfoManager.h"
++#include "GUIUserMessages.h"
+ #include "GUIWindowManager.h"
+ #include "ServiceBroker.h"
+ #include "WideScreen.h"
+@@ -964,6 +965,16 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
+             control->OnMessage(msg);
+           }
+         }
++        else if (message.GetParam1() == GUI_MSG_HADES_LETTERS)
++        {
++          for (CGUIControl* control : m_children)
++          {
++            CGUIMessage msg(GUI_MSG_HADES_LETTERS, message.GetControlId(), control->GetID(),
++                            message.GetParam2());
++            msg.SetPointer(message.GetPointer());
++            control->OnMessage(msg);
++          }
++        }
+         else if (message.GetParam1() == GUI_MSG_STATE_CHANGED)
+           MarkDirtyRegion(DIRTY_STATE_CHILD); //Don't force an dirtyRect, we don't know if / what has changed.
+       }
+diff --git a/xbmc/guilib/HadesLetters.cpp b/xbmc/guilib/HadesLetters.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f63df05acb08bf78a2363d44fcb21276d2d3629d
+--- /dev/null
++++ b/xbmc/guilib/HadesLetters.cpp
+@@ -0,0 +1,159 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HadesLetters.h"
++
++#include "utils/StringUtils.h"
++
++#include <algorithm>
++#include <string_view>
++#include <unordered_set>
++
++namespace KODI::GUILIB::LETTERS
++{
++namespace
++{
++constexpr wchar_t SIGN = L'#'; // numbers, signs, and whatever is no letter
++constexpr wchar_t HAN = L'漢';
++
++bool Between(wchar_t letter, wchar_t first, wchar_t last)
++{
++  return letter >= first && letter <= last;
++}
++
++bool IsSign(wchar_t letter)
++{
++  return (letter < 0x80 && !Between(letter, L'A', L'Z') && !Between(letter, L'a', L'z')) ||
++         Between(letter, 0x80, 0xBF) || // of Latin: « ¡ ¿ °
++         Between(letter, 0x0660, 0x0669) || Between(letter, 0x06F0, 0x06F9) || // Arabic numbers
++         Between(letter, 0x2000, 0x2BFF) || // of all: dashes, quotes, arrows, stars
++         Between(letter, 0x3000, 0x303F) || // of Chinese and Japanese
++         Between(letter, 0xFF01, 0xFF20); // and as wide as their letters
++}
++
++// The characters of Chinese and Japanese are thousands, and each would be a letter
++bool IsHan(wchar_t letter)
++{
++  return Between(letter, 0x3400, 0x9FFF) || Between(letter, 0xF900, 0xFAFF) ||
++         Between(letter, 0x20000, 0x3FFFF);
++}
++
++// The rows in which Japanese puts its syllables, by the one with which each of them begins
++wchar_t RowOfKana(wchar_t kana)
++{
++  constexpr std::wstring_view ROWS = L"あかさたなはまやらわ";
++  constexpr std::wstring_view FROM = L"ぁかさたなはまゃらゎ";
++  const auto next = std::ranges::upper_bound(FROM, kana);
++  return next == FROM.begin() ? ROWS.front() : ROWS[next - FROM.begin() - 1];
++}
++
++// The consonant of a syllable of Korean. The doubled ones go with their own
++wchar_t ConsonantOf(wchar_t syllable)
++{
++  constexpr std::wstring_view CONSONANTS = L"ㄱㄱㄴㄷㄷㄹㅁㅂㅂㅅㅅㅇㅈㅈㅊㅋㅌㅍㅎ";
++  return CONSONANTS[(syllable - 0xAC00) / 588];
++}
++
++wchar_t Upper(wchar_t letter)
++{
++  // (Georgian writes no word with the capitals that the table has for it)
++  if (Between(letter, 0x10D0, 0x10FF))
++    return letter;
++  return StringUtils::ToUpper(std::wstring_view(&letter, 1)).front();
++}
++
++struct Name
++{
++  wchar_t key;
++  wchar_t shown;
++  bool accent{false}; //!< of a letter that some languages put in a place of its own
++};
++
++Name NameOf(wchar_t letter, const std::function<wchar_t(wchar_t)>& weight)
++{
++  constexpr wchar_t KATAKANA = 0x60; // from hiragana
++
++  if (IsSign(letter))
++    return {SIGN, SIGN};
++  if (letter < 0x80)
++    return {Upper(letter), Upper(letter)};
++  if (Between(letter, 0x3041, 0x3096))
++    return {RowOfKana(letter), RowOfKana(letter)};
++  if (Between(letter, 0x30A1, 0x30FA))
++  {
++    const auto row = static_cast<wchar_t>(RowOfKana(letter - KATAKANA) + KATAKANA);
++    return {row, row};
++  }
++  if (IsHan(letter))
++    return {HAN, HAN};
++  if (Between(letter, 0xAC00, 0xD7A3))
++    return {ConsonantOf(letter), ConsonantOf(letter)};
++  if (letter == 0x0622 || letter == 0x0623 || letter == 0x0625 || letter == 0x0671)
++    return {0x0627, 0x0627}; // the alef of Arabic, with and without its hamza
++
++  const wchar_t as = weight(letter);
++  if (as == 0xFFFD) // outside what is weighed
++    return {letter, letter};
++  // the last letters of a Nordic alphabet are sorted as signs that come after Z
++  if (as > L'z' && as < 0x80)
++    return {as, Upper(letter)};
++  return {as, as, as != Upper(letter)};
++}
++} // unnamed namespace
++
++std::vector<Letter> Of(size_t items,
++                       const std::function<const std::wstring&(size_t)>& name,
++                       const std::function<wchar_t(wchar_t)>& weight)
++{
++  std::vector<Letter> letters;
++  std::unordered_set<wchar_t> had;
++  for (size_t item = 0; item < items; ++item)
++  {
++    const std::wstring& text = name(item);
++    if (text.empty())
++      continue;
++    const wchar_t first = text.front();
++    Name of = NameOf(first, weight);
++    if (!letters.empty() && letters.back().key == of.key)
++      continue;
++    if (of.accent && had.contains(of.key))
++    { // far from its letter, the language gives it a place of its own: Å after Z
++      const wchar_t own = Upper(first);
++      if (letters.back().key == own)
++        continue;
++      of = {own, own};
++    }
++    else if (had.contains(of.key))
++      had.clear(); // the alphabet again: the folders came first
++    had.insert(of.key);
++    letters.push_back({static_cast<int>(item), of.key, of.shown});
++  }
++  return letters;
++}
++
++int At(const std::vector<Letter>& letters, int item)
++{
++  const auto next = std::ranges::upper_bound(letters, item, {}, &Letter::row);
++  return static_cast<int>(next - letters.begin()) - 1;
++}
++
++int Beside(const std::vector<Letter>& letters, int item, int way)
++{
++  const int at = At(letters, item);
++  if (way > 0)
++    return at + 1 < static_cast<int>(letters.size()) ? at + 1 : -1;
++  if (at >= 0 && item > letters[at].row)
++    return at;
++  return std::max(at - 1, -1);
++}
++
++int First(int letters, int current, int fit)
++{
++  return std::max(0, std::min(current - fit / 2, letters - fit));
++}
++} // namespace KODI::GUILIB::LETTERS
+diff --git a/xbmc/guilib/HadesLetters.h b/xbmc/guilib/HadesLetters.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f217559c0dd33a323aacf1b45ff174ab6b46cbc8
+--- /dev/null
++++ b/xbmc/guilib/HadesLetters.h
+@@ -0,0 +1,58 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <functional>
++#include <string>
++#include <vector>
++
++/*!
++ \brief The letters with which the names of a list begin, to go from one to the next with the
++ scroll bar (GUIScrollBarControl.h) while they are seen beside it (GUIHadesLettersControl.h). Only
++ those that the list has, in the order in which it has them, and of any alphabet.
++ */
++namespace KODI::GUILIB::LETTERS
++{
++struct Letter
++{
++  int row{0}; //!< the first item that begins with it
++  wchar_t key{0}; //!< what the names of a letter have in common: E, É and è are one
++  wchar_t shown{0};
++
++  bool operator==(const Letter&) const = default;
++};
++
++//! \param name: what the list is sorted by of each item, which may be nothing
++//! \param weight: as what a letter with an accent is sorted (utils/HadesCollation.h)
++std::vector<Letter> Of(size_t items,
++                       const std::function<const std::wstring&(size_t)>& name,
++                       const std::function<wchar_t(wchar_t)>& weight);
++
++//! \brief The letter of an item, or -1 before the first one
++int At(const std::vector<Letter>& letters, int item);
++
++/*!
++ \brief The letter to go to from an item, up (-1) or down (1), or -1 where there is no other. Up goes
++ first to where the letter of the item begins
++ */
++int Beside(const std::vector<Letter>& letters, int item, int way);
++
++//! \brief The first letter that is seen where only some of them fit: the one of now in the middle
++int First(int letters, int current, int fit);
++
++//! \brief What a list tells to its scroll bar, and to what is beside it (GUI_MSG_HADES_LETTERS)
++struct Told
++{
++  std::vector<Letter> letters; //!< none where they are fewer than two: there is nowhere to go
++  int item{0}; //!< the one that is chosen
++
++  bool operator==(const Told&) const = default;
++};
++} // namespace KODI::GUILIB::LETTERS
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index b638eaa549cbc98c9a89b855fbce4f20aa38f370..af550fce0dd82af499f135384cef774a3392f2f8 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -140,6 +140,7 @@ set(HEADERS ActorProtocol.h
+             GlobalsHandling.h
+             GpuInfo.h
+             GroupUtils.h
++            HadesCollation.h
+             HDRCapabilities.h
+             HDRUtils.h
+             HdrColour.h
+diff --git a/xbmc/utils/HadesCollation.h b/xbmc/utils/HadesCollation.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0081fe480d195650515fa44d86a002c2e6afe84d
+--- /dev/null
++++ b/xbmc/utils/HadesCollation.h
+@@ -0,0 +1,19 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::UTILS
++{
++/*!
++ \brief As what the lists sort a letter (StringUtils::AlphaNumericCompare): one with an accent as the
++ same without it, or after z where the language of the interface puts it there. It is defined beside
++ its table, in StringUtils.cpp
++ */
++wchar_t CollationWeight(wchar_t letter);
++} // namespace KODI::UTILS
+diff --git a/xbmc/utils/StringUtils.cpp b/xbmc/utils/StringUtils.cpp
+index 2c9d96d00370740d7490bbe555c95984cb7fc158..2800eeb612cd079335a83c63999c842685f54b73 100644
+--- a/xbmc/utils/StringUtils.cpp
++++ b/xbmc/utils/StringUtils.cpp
+@@ -35,6 +35,7 @@
+ #include "XBDateTime.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/HadesCollation.h"
+ #include "utils/RegExp.h"
+ 
+ #include <algorithm>
+@@ -1124,6 +1125,11 @@ static wchar_t GetCollationWeight(const wchar_t& r)
+   return static_cast<wchar_t>(plane[r & 0xFF]);
+ }
+ 
++wchar_t CollationWeight(wchar_t letter)
++{
++  return GetCollationWeight(letter);
++}
++
+ // Compares separately the numeric and alphabetic parts of a wide string.
+ // returns negative if left < right, positive if left > right
+ // and 0 if they are identical.

@@ -23,10 +23,17 @@
 # source of each scenario of one reader must be the same (of a quick one: the same seeks and requests, each where it
 # was before and as much read, up to two chunks either way), and the numbers are printed for both.
 # Prints FAIL lines and "NETCACHE PASSED: n of n" last.
+# --probe source target: put the turn assertion in a private translation unit.
+# --verify log name expected out: check the transcript against the individual records.
+import contextlib
+import io
+import math
 import os
+import re
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 # The seeks and reads of the source with one reader: (where it was asked from, a new HTTP request, reads, bytes) for
 # each seek of the source. Kodi's double cache as it was (the code before the turns) gives these; also with two
@@ -129,6 +136,7 @@ MB = 1e6
 # 9.4, 2123; 0.5, 1.2, 1015; 0.3, 0.25, 912; 3.1, 16.2; 3.2, 14.2. A source that is not three times as fast as the
 # film (slow, edge) has a full queue waited for each time (early).
 LIMITS = {
+    'tracks-smb-return': {'start': 2, 'seekwait': 3, 'stalls': 0, 'seeks': 1500, 'requests': 3500},
     'jumps-smb-four': {'start': 2.9, 'seekwait': 12.5, 'stalls': 0, 'requests': 5000},
     'jumps-smb-four-ff': {'start': 2.9, 'seekwait': 14, 'stalls': 0, 'requests': 5000},
     'jumps-smb-blocks': {'start': 0.84, 'seekwait': 3, 'stalls': 0, 'requests': 3000},
@@ -188,6 +196,70 @@ def parse(text):
     return r
 
 
+# A missing turn can strand both sides of a read. Check the decision before
+# the worker can wait, using the same snapshot as the decision itself.
+TURN_ERROR = 'CACHE ERROR: active turns ignored by the file cache'
+TURN_EXIT = 42
+
+
+def probe(source, target):
+    text = Path(source).read_text()
+    marker = '      m_zones->SetStreamRate(writeRate);\n'
+    anchor = marker + '      byTurns = '
+    if text.count(anchor) != 1 or text.count('#include <cstdlib>') != 1:
+        raise ValueError('missing or repeated turn decision')
+    before, rest = text.split(anchor)
+    expression, after = rest.split(';\n', 1)
+    if expression not in ('m_zones->InTurns()', 'false') or not after.startswith('    }\n    if (byTurns)\n'):
+        raise ValueError('unknown turn decision')
+    decision = expression.replace('m_zones->InTurns()', 'activeTurns')
+    guard = f'''      const bool activeTurns = m_zones->InTurns();
+      byTurns = {decision};
+      if (activeTurns && !byTurns)
+      {{
+        std::puts("{TURN_ERROR}");
+        std::fflush(stdout);
+        std::_Exit({TURN_EXIT});
+      }}
+'''
+    text = before + marker + guard + after
+    text = text.replace('#include <cstdlib>', '#include <cstdio>\n#include <cstdlib>')
+    # The private translation unit is outside xbmc/filesystem.
+    for header in ('FileCache', 'CircularCache', 'File', 'ReadCoverage', 'ReadSize'):
+        text = text.replace(f'#include "{header}.h"', f'#include "filesystem/{header}.h"')
+    with Path(target).open('x') as output:
+        output.write(text)
+
+
+def payload(name, text, stopped=False):
+    lines = text.splitlines()
+    if (len(lines) < 3 or lines[0] != 'SCENARIO ' + name or
+            not re.fullmatch(r'FILE size=\d+ rate=\d+ tracks=\d+', lines[1])):
+        raise ValueError(f'{name}: missing scenario or file')
+    start = 2
+    if name.endswith('-ff') or name == 'tracks-smb-return':
+        if not re.fullmatch(r'AVIO buffer=[1-9]\d* shortseek=[1-9]\d*', lines[start]):
+            raise ValueError(f'{name}: missing read buffer settings')
+        start += 1
+    if name == 'jumps-smb-edge':
+        edge = r'EDGE the cache holds \d+\.\d s after the queues, at \d+\.\d s'
+        for _ in range(4):
+            if start >= len(lines) or not re.fullmatch(edge, lines[start]):
+                if stopped:
+                    break
+                raise ValueError(f'{name}: missing edge seek')
+            start += 1
+    return lines[start:]
+
+
+def result(name, text, code):
+    r = parse(text)
+    r['exit'] = code
+    if code == TURN_EXIT and payload(name, text, stopped=True) == [TURN_ERROR]:
+        r['ignored'] = True
+    return r
+
+
 def run(binary, name, out, label):
     env = dict(os.environ)
     env.setdefault('ASAN_OPTIONS', 'detect_leaks=0:quarantine_size_mb=16')
@@ -200,16 +272,15 @@ def run(binary, name, out, label):
     if out:
         with open(os.path.join(out, '%s.%s.out' % (name, label)), 'w') as f:
             f.write(text)
-    r = parse(text)
-    r['exit'] = code
-    return r
+            f.write(f'PROCESS {code}\n')
+    return result(name, text, code)
 
 
 def main():
     args = sys.argv[1:]
     new = args.pop(0)
     old = only = out = None
-    jobs = 6
+    jobs = 3
     while args:
         a = args.pop(0)
         if a == '--old':
@@ -255,18 +326,98 @@ def main():
     for t in threads:
         t.join()
 
+    return judge(names, results, old, [])
+
+
+def coverage(r):
+    # The source logs requests before it waits, so its last read can be
+    # canceled at Close(). Check only the bytes actually given to the cache.
+    prefix = 'Source reads: '
+    traces = [line[len(prefix):].split() for line in r['log'] if line.startswith(prefix)]
+    if len(traces) != 1:
+        return False, False
+    reads = traces[0]
+    if len(reads) + 1 != r.get('requests') or len(r['segments']) != r.get('seeks', -1) + 1:
+        return False, False
+
+    # Independent of the interval index, use a list in last-access order.
+    # Also check the upper limit from the exact union at every report.
+    recent, spans, expected = [], [], []
+    seen = returned = repeated = requested = 0
+    threshold = 128
+
+    def within_union():
+        end = unique = 0
+        for lo, hi in sorted(spans):
+            unique += max(0, hi - max(lo, end))
+            end = max(end, hi)
+        return repeated <= returned - unique
+
+    for seek, (pos, request, count, size) in enumerate(r['segments']):
+        if pos < 0 or request != int(seek == 0) or count < 0 or seen + count > len(reads):
+            return False, False
+        start = pos
+        for token in reads[seen:seen + count]:
+            if not re.fullmatch(r'[RX][1-9]\d{0,6}', token):
+                return False, False
+            seen += 1
+            step = int(token[1:])
+            if step > 8 * CHUNK:
+                return False, False
+            pos += step
+            requested += step
+            if token[0] == 'X':
+                if seen != len(reads):
+                    return False, False
+                continue
+            returned += step
+            lo, hi = pos - step, pos
+            spans.append((lo, hi))
+            keep = []
+            for a, b in recent:
+                if b < pos - step or a > pos:
+                    keep.append((a, b))
+                else:
+                    repeated += min(b, pos) - max(a, pos - step)
+                    lo, hi = min(lo, a), max(hi, b)
+            recent = keep[-127:] + [(lo, hi)]
+            if seek >= threshold:
+                if not within_union():
+                    return False, False
+                expected.append((repeated, returned))
+                threshold *= 2
+        if pos - start != size:
+            return False, False
+    if seen != len(reads) or requested != r.get('bytes') or not within_union():
+        return False, False
+
+    messages = [s for s in r['log'] if s.startswith(('CFileCache: read ', 'CFileCache: so far '))]
+    end = 'before in this session (including playback seeks)'
+    final = (f'CFileCache: read {returned} bytes from the source, including at least '
+             f'{repeated} bytes at positions read {end}')
+    notices = [f'CFileCache: so far at least {part} of {total} bytes read from the source were read {end}'
+               for part, total in expected]
+    return repeated > 0 and messages[-1:] == [final], bool(expected) and messages == notices + [final]
+
+
+def judge(names, results, old, faults):
     checks = fails = 0
 
-    def need(ok, what):
+    def need(ok, what, reason=None):
         nonlocal checks, fails
         checks += 1
         if not ok:
+            faults.append((name, reason))
             fails += 1
             print('FAIL: ' + what)
 
     for name in names:
         r = results[name]['new']
         o = results[name]['old'] if old else None
+        if r.get('ignored'):
+            need(False, f'{name}: {TURN_ERROR}', 'ignored')
+            print('STOPPED ' + name)
+            continue
         need(r['data'] == 'ok' and r['exit'] == 0 and r.get('timeout', 1) == 0 and r['gaps'] == 0,
              '%s: read whole and right, in time (data %s, exit %s, timeout %s, gaps %d%s)' %
              (name, r['data'], r['exit'], r.get('timeout'), r['gaps'], ', ' + r['error'] if r['error'] else ''))
@@ -277,6 +428,14 @@ def main():
         if name in GOLDEN:
             need(r.get('fillseeks') == 0 and r.get('sourceseeks') == r.get('seeks'),
                  '%s: all seeks after settling came from the reader' % name)
+        if name == 'tracks-smb-return':
+            need(r.get('seekwaits') == 2 and r.get('played', 0) >= 29,
+                 '%s: resume after both jumps and finish playback' % name)
+            need(any('6 zones in the same memory' in line for line in r['log']),
+                 '%s: retain all six regions' % name, 'regions')
+            closed, progress = coverage(r)
+            need(closed, '%s: count only returned bytes and check repeated reads against their union' % name)
+            need(progress, '%s: verify every playback update against its returned prefix' % name)
         if name.startswith('jumps-'):
             jumps = 3 if name == 'jumps-smb-words-ff' else 4
             need(r.get('seekwaits') == jumps, '%s: the video went on after each of the %d jumps' % (name, jumps))
@@ -284,15 +443,15 @@ def main():
             if name in ('jumps-smb-slow', 'jumps-smb-edge'):
                 need(early == 0, '%s: a full queue was waited for each time (%d times not)' % (name, early))
             elif name in ('jumps-smb-blocks', 'jumps-smb-usual'):
-                need(early > 0, '%s: the video went on before its queue was full' % name)
+                need(early > 0, '%s: the video went on before its queue was full' % name, 'early')
         if name == 'many-smb-4reg-1024':
             need(r.get('seekwaits') == 1 and any('to 4 places of the file' in l for l in turns),
-                 '%s: one playback seek and all four places active' % name)
+                 '%s: one playback seek and all four places active' % name, 'active')
             need(any('4 zones, 201326592 bytes ahead' in l for l in r['log']),
                  '%s: four zones with 192 MiB ahead each' % name)
         if name in ('many-smb-3reg-256', 'many-http-3reg-256', 'many-smb-4reg-1024'):
             need(0 < r.get('fillseeks', 0) < r.get('sourceseeks', 0),
-                 '%s: both reader and refill seeks counted' % name)
+                 '%s: both reader and refill seeks counted' % name, 'refills')
         if name.startswith('one-'):
             need(not turns, '%s: one reader, the turns never begin (%s)' % (name, turns[:1]))
             need(r.get('settled') == 1, '%s: the cache settled before each seek of the user' % name)
@@ -303,7 +462,7 @@ def main():
                 print('  %s: the opening race, a read %s before the first seek' %
                       (name, 'more' if r['segments'][0][2] > GOLDEN[name][0][2] else 'less'))
         for key, most in LIMITS.get(name, {}).items():
-            need(r.get(key, 1e18) <= most, '%s: %s %.3f, at most %s' % (name, key, r.get(key, -1), most))
+            need(r.get(key, 1e18) <= most, '%s: %s %.3f, at most %s' % (name, key, r.get(key, -1), most), key)
         if o is not None:
             need(o['data'] == 'ok' and o['exit'] == 0 and o.get('timeout', 1) == 0 and o['gaps'] == 0,
                  '%s: reference run failed' % name)
@@ -343,5 +502,103 @@ def main():
     return 0
 
 
+# Recheck the raw records so a killed child, a missing scenario or even
+# a plausible-looking FAIL with the wrong measurement cannot kill a mutant.
+FIELDS = ('wall start played stalls stalled seekwaits seekwait requests link thrown bytes seeks '
+          'cachereads cacheseeks settled sourceseeks fillseeks early timeout').split()
+
+
+def recorded(path, name):
+    raw = path.read_text()
+    text, separator, status = raw.rpartition('PROCESS ')
+    if not separator or status not in ('0\n', f'{TURN_EXIT}\n') or not text.endswith('\n'):
+        raise ValueError(f'{name}: missing or abnormal process exit')
+    r = result(name, text, int(status))
+    if r.get('ignored'):
+        return r
+    lines = payload(name, text)
+    if (r['exit'] or len(lines) < 3 or not lines[0].startswith('RESULT ') or lines[-1] != 'DATA ok' or
+            not r['segments'] or any(not s.startswith(('SEGMENT ', 'LOG ')) for s in lines[1:-1]) or
+            re.search(r'Sanitizer|runtime error:|Traceback', text)):
+        raise ValueError(f'{name}: invalid scenario transcript')
+    fields = lines[0].split()[1:]
+    if ([kv.split('=')[0] for kv in fields] != FIELDS or r['timeout'] != 0 or
+            any(not math.isfinite(r[k]) or r[k] < 0 for k in FIELDS)):
+        raise ValueError(f'{name}: invalid metrics or timeout')
+    if (len(r['segments']) != r['seeks'] + 1 or
+            sum(s[3] for s in r['segments']) != r['bytes']):
+        raise ValueError(f'{name}: incomplete source read history')
+    return r
+
+
+def own_failures(mutant, faults):
+    # The timing of a seek varies. Require a symptom of the particular
+    # regression, allow only related failures, and keep every limit.
+    if mutant == 'reference':
+        return not faults
+    refill = {'many-smb-4reg-1024', 'many-http-3reg-256', 'many-smb-3reg-256'}
+    if mutant == 'filecache-turns-not-followed':
+        return (refill <= {n for n, _ in faults} and
+                all(k == 'ignored' and n not in GOLDEN and not n.startswith('one-') for n, k in faults))
+    limits = {(n, k) for n, k in faults if k in LIMITS.get(n, {})}
+    other = set(faults) - limits
+    if any(n.startswith('one-') or n in GOLDEN for n, _ in faults):
+        return False
+    if mutant == 'cache-turns-before':
+        required = {(n, 'refills') for n in refill} | {('many-smb-4reg-1024', 'active')}
+        return required <= other <= required | {('tracks-smb-return', 'regions')}
+    if mutant == 'source-rate-whole-queue':
+        return (other == {('jumps-smb-blocks', 'early'), ('jumps-smb-usual', 'early')} and
+                all(n.startswith('jumps-') and k in ('start', 'seekwait') for n, k in limits))
+    if other:
+        return False
+    if mutant == 'cache-lead-never':
+        return (all(n.endswith('-ff') or n == 'tracks-smb-return' for n, _ in limits) and
+                any('-3reg-' in n and k in ('requests', 'link') for n, k in limits))
+    if not all(n.startswith('jumps-smb-') or n == 'tracks-smb-return' for n, _ in limits):
+        return False
+    if mutant == 'reads-never-grow':
+        return {('jumps-smb-four', 'requests'), ('jumps-smb-four-ff', 'requests')} <= limits
+    words = 'jumps-smb-words-ff'
+    if mutant == 'cache-turns-free-move-not-taken':
+        return (any(n in ('jumps-smb-four', 'jumps-smb-blocks') and k in ('stalls', 'seekwait')
+                    for n, k in limits) or (words, 'seekwait') in limits)
+    if mutant == 'cache-turns-worth-whatever-the-network':
+        return (words, 'stalls') in limits and all(n in (words, 'tracks-smb-return') for n, _ in limits)
+    return False
+
+
+def verify(log, mutant, want, out):
+    expected = set(GOLDEN) | set(LIMITS)
+    raw = Path(log).read_text()
+    names = re.findall(r'^(?:RESULT|STOPPED) (\S+)', raw, re.M)
+    if (len(names) != 40 or len(set(names)) != 40 or set(names) != expected or
+            set(Path(out).iterdir()) != {Path(out) / (n + '.new.out') for n in expected}):
+        raise ValueError('missing, repeated or unexpected network scenario')
+    results = {n: {'new': recorded(Path(out) / (n + '.new.out'), n)} for n in names}
+    faults = []
+    with contextlib.redirect_stdout(io.StringIO()) as replay:
+        code = judge(names, results, None, faults)
+    if (want != ('0' if mutant == 'reference' else '-') or code != int(mutant != 'reference') or
+            not raw.startswith(replay.getvalue()) or
+            not re.fullmatch(rf'== exit {code} after \d+ s\n', raw[len(replay.getvalue()):])):
+        raise ValueError('inconsistent network measurements, summary or exit')
+    summary = replay.getvalue().splitlines()[-1]
+    if mutant != 'filecache-turns-not-followed' and not summary.endswith(' of 293'):
+        raise ValueError('incomplete network checks')
+    if not own_failures(mutant, faults):
+        raise ValueError(f'unexpected failures for {mutant}: {faults[:3]}')
+    stopped = sum(k == 'ignored' for _, k in faults)
+    print(f'{summary}, {len(names) - stopped} completed, {stopped} stopped on ignored turns')
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        if sys.argv[1] == '--probe':
+            probe(*sys.argv[2:])
+        elif sys.argv[1] == '--verify':
+            verify(*sys.argv[2:])
+        else:
+            sys.exit(main())
+    except (OSError, ValueError, KeyError) as error:
+        sys.exit(str(error))

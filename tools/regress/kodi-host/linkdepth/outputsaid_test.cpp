@@ -12,7 +12,8 @@
  *  5. the reader: it never reads on the thread that asks, never gives an output what another one sent, throws away a
  *     reading that a change of the output overtook, reads once for each output, and again only while the page is open; a
  *     task that ends after the reader is gone writes nothing freed (AddressSanitizer);
- *  6. the lines of the log around a video: one before it, one when it has settled, and one and five seconds after it.
+ *  6. the lines of the log around a video: one before it, one when it has settled, and one and five seconds after it;
+ *  7. (3.1) the line of a change of signal, with what comes of it.
  * Built with -I <Kodi tree>/xbmc; each failure prints FAIL; the last line says PASSED or FAILED.
  */
 #include "windowing/gbm/OutputSaid.h"
@@ -314,6 +315,47 @@ void Around()
   Is(OS::LineOf(AFTER_5S, 3, {}, "sdr", true).text, "", "nothing is said of an output that says nothing");
   Is(OS::LineOf(NONE, 3, sdr, "sdr", true).text, "", "... nor at no moment");
 }
+
+void Signals()
+{
+  const OS::Said sdr = Of("format=rgb bpc=8 colorimetry=default range=full signal=sdr avi=rgb/default");
+  const OS::Said hdr = Of("format=ycbcr422 bpc=12 colorimetry=bt2020 range=limited signal=pq avi=ycbcr422/limited");
+  OS::Signal signal{"3840x2160 at 23.976 Hz", hdr, "pq", "LG TV SSCR2", true};
+  const std::string text = "Signal: 3840x2160 at 23.976 Hz, ycbcr422, 12 bits, bt2020, limited range, pq; asked for ";
+  auto line = OS::SignalLine(signal);
+  Is(line.text, text + "HDR10; LG TV SSCR2; sound output open. As it was asked for", "a change of signal");
+  Check(!line.warning, "... is no warning");
+  signal.asked = "dv";
+  line = OS::SignalLine(signal);
+  Is(line.text,
+     text + "Dolby Vision; LG TV SSCR2; sound output open. Not what was asked for: HDR10 goes out, not Dolby Vision",
+     "another one than was asked for");
+  Check(line.warning, "... is a warning");
+  signal.sound = false;
+  Check(OS::SignalLine(signal).text.ends_with("Not what was asked for: HDR10 goes out, not Dolby Vision"),
+        "the signal is told before the sound");
+  signal.asked = "pq";
+  line = OS::SignalLine(signal);
+  Is(line.text, text + "HDR10; LG TV SSCR2; sound output closed. The sound did not come back with the picture", "without sound");
+  Check(line.warning, "... is a warning");
+  signal.asked = "dv";
+  signal.display.reset();
+  line = OS::SignalLine(signal);
+  Is(line.text,
+     text + "Dolby Vision; no EDID; sound output closed. The display cannot be asked what it takes: a cable, an adaptor, or "
+            "a receiver that is off",
+     "without an EDID that is told, and not what follows from it");
+  Check(line.warning, "... is a warning");
+  Is(OS::SignalLine({"1920x1080 at 60.000 Hz", Of("bpc=8"), "sdr", "", true}).text,
+     "Signal: 1920x1080 at 60.000 Hz, 8 bits; asked for SDR; a display without a name; sound output open. The driver does "
+     "not say which kind of signal it is",
+     "a driver that says the bits alone");
+  Is(OS::SignalLine({"1920x1080 at 60.000 Hz", {}, "sdr", "A", true}).text, "", "a driver that says nothing");
+  Is(OS::SignalLine({"1920x1080 at 60.000 Hz", sdr, "", "A", true}).text,
+     "Signal: 1920x1080 at 60.000 Hz, rgb, 8 bits, default colorimetry, full range, sdr; A; sound output open. As it was "
+     "asked for",
+     "what was asked for is not known");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -325,6 +367,7 @@ int main(int argc, char** argv)
   Differences();
   Reader(root);
   Around();
+  Signals();
   std::printf("OUTPUTSAID-TEST %s: %d checks, %d failed\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

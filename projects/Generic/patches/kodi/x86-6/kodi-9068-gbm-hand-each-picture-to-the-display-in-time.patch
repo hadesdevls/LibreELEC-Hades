@@ -1,0 +1,1319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:22:49 +0000
+Subject: [PATCH] GBM: hand each picture to the display in time
+
+With direct output, the last picture of a video stays on the screen
+until the first one of the next replaces it. Frames ahead are tried
+again after a burst of late pictures, and when they come back at
+23.976 Hz on Intel graphics the picture no longer moves by one more
+refresh. The interface is drawn whole when the driver does not say how
+old its buffer is. The log tells late waits of video alone from those
+with subtitles.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   6 +-
+ .../HwDecRender/RendererDRMPRIME.cpp          |  18 +--
+ .../HwDecRender/VideoLayerBridgeDRMPRIME.cpp  |   2 +-
+ .../VideoRenderers/OverlayRenderer.cpp        |  37 ++---
+ .../VideoRenderers/OverlayRenderer.h          |   3 +-
+ .../VideoRenderers/RenderManager.cpp          |   5 +-
+ .../VideoRenderers/StereoEyeUploadGLES.h      |   5 +
+ xbmc/utils/EGLFence.cpp                       |  17 ++-
+ xbmc/utils/EGLUtils.cpp                       |  25 +--
+ xbmc/windowing/GraphicContext.cpp             |  10 ++
+ xbmc/windowing/GraphicContext.h               |   7 +-
+ xbmc/windowing/Resolution.cpp                 |   8 +-
+ xbmc/windowing/gbm/DVAhead.h                  |  92 ++++++++++-
+ xbmc/windowing/gbm/MeasuredLatency.h          |  29 +++-
+ xbmc/windowing/gbm/VideoLayerBridge.h         |  11 ++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  82 +++++-----
+ xbmc/windowing/gbm/WinSystemGbm.h             |  20 +--
+ xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp |  11 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 144 +++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  25 ++-
+ xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp |   4 +
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  43 +++++-
+ xbmc/windowing/gbm/drm/DRMAtomic.h            |   8 +
+ 23 files changed, 481 insertions(+), 131 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 9bc045e4970977516168fcd4c69ebdc2eb1a2b6d..3fb19104d61e057c2b4a3c51d78c0feda947b16d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -7147,11 +7147,7 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+         auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+         // Not waited for past CloseFile(), as in OpenVideoStream()
+         gfx.SetFullScreenVideo(true, &GetStopEvent());
+-        const CRect view = gfx.GetViewWindow();
+-        CLog::Log(LOGDEBUG,
+-                  "CVideoPlayer::OpenStream: m_bFullScreenVideo set pre-Configure, "
+-                  "viewport {:.0f}x{:.0f}",
+-                  view.Width(), view.Height());
++
+       }
+       break;
+     case StreamType::SUBTITLE:
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+index 570bfbc667978d12ef6b8927d5a5fa2b9acf052e..6b6c3dd693ff5c2b64ed10f2d128481ec3452fc4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -88,7 +88,13 @@ CBaseRenderer* CRendererDRMPRIME::Create(CVideoBuffer* buffer)
+     if (!drm->FindVideoAndGuiPlane(format, modifier, width, height))
+       return nullptr;
+ 
+-    return new CRendererDRMPRIME();
++    // A modeset can run before the first picture. Claim the plane now,
++    // with a fresh buffer cache so rejected frames cannot evict the last
++    // picture still on screen from the preceding renderer.
++    auto renderer = std::make_unique<CRendererDRMPRIME>();
++    renderer->m_videoLayerBridge = std::make_shared<CVideoLayerBridgeDRMPRIME>(drm);
++    winSystem->RegisterVideoLayerBridge(renderer->m_videoLayerBridge, drm->GetVideoPlane()->GetId());
++    return renderer.release();
+   }
+ 
+   return nullptr;
+@@ -289,15 +295,7 @@ void CRendererDRMPRIME::RenderUpdate(
+     return;
+ 
+   if (!m_videoLayerBridge)
+-  {
+-    CWinSystemGbm* winSystem = static_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem());
+-    m_videoLayerBridge =
+-        std::dynamic_pointer_cast<CVideoLayerBridgeDRMPRIME>(winSystem->GetVideoLayerBridge());
+-    if (!m_videoLayerBridge)
+-      m_videoLayerBridge = std::make_shared<CVideoLayerBridgeDRMPRIME>(
+-          std::dynamic_pointer_cast<CDRMAtomic>(winSystem->GetDrm()));
+-    winSystem->RegisterVideoLayerBridge(m_videoLayerBridge);
+-  }
++    return;
+ 
+   if (m_iLastRenderBuffer == -1)
+     m_videoLayerBridge->Configure(buffer);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
+index 426086858c9e0df09b2796ddd02cf6c0d988244f..f8370a12ba4b5fe5aaf6f6d8bb6039328609b99c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
+@@ -32,7 +32,7 @@ CVideoLayerBridgeDRMPRIME::~CVideoLayerBridgeDRMPRIME()
+   Release(m_prev_buffer);
+   Release(m_buffer);
+ 
+-  // the plane-off commit from Disable has run by now, so these are plain frees
++  // The window retains the last bridge through the blocking scanout handoff.
+   for (uint32_t fbId : m_fbCache.TakeAll())
+     drmModeRmFB(m_DRM->GetFileDescriptor(), fbId);
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 4c3cea860709948765f84dcf417123a993efb6ea..0209b66ae337dcbd70b5486c923da2a6339835be 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -1310,8 +1310,11 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items, bool
+   applyEdge();
+ }
+ 
+-bool CRenderer::HasVisibleOverlay(int idx) const
++bool CRenderer::HasVisibleOverlay(int idx, bool* subtitlesOnly) const
+ {
++  if (subtitlesOnly)
++    *subtitlesOnly = false;
++  bool visible = false;
+   std::unique_lock lock(m_section);
+   if (idx < 0 || idx >= NUM_BUFFERS)
+     return false;
+@@ -1322,24 +1325,24 @@ bool CRenderer::HasVisibleOverlay(int idx) const
+       continue;
+ 
+     const CDVDOverlay& o = *e.overlay_dvd;
+-    // PGS/DVB and DVD SPU: ProcessOverlays inserts these into m_buffers
+-    // only at PTS values where the bitmap is on screen, so finding one
+-    // here means it is visible.
+-    if (o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) || o.IsOverlayType(DVDOVERLAY_TYPE_SPU) ||
+-        o.IsOverlayType(DVDOVERLAY_TYPE_PIP))
++    // Bitmap overlays are present only at their visible timestamps.
++    // A text container can live for the entire video.
++    const bool bitmap =
++        o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) || o.IsOverlayType(DVDOVERLAY_TYPE_SPU);
++    const bool pip = o.IsOverlayType(DVDOVERLAY_TYPE_PIP);
++    if (!bitmap && !pip &&
++        !(e.renderedImages && (o.IsOverlayType(DVDOVERLAY_TYPE_TEXT) ||
++                              o.IsOverlayType(DVDOVERLAY_TYPE_SSA))))
++      continue;
++    // Only the caller that asks about subtitles needs to check for a
++    // menu or a commentary window after the first visible subtitle.
++    if (!subtitlesOnly || pip || o.IsDiscMenu() || (bitmap && !o.IsBitmapSubtitle()))
+       return true;
+-
+-    // libass (TEXT/SSA): the container stays in m_buffers for the whole
+-    // video (iPTSStopTime=DVD_NOPTS_VALUE). Visibility means
+-    // ass_render_frame returned images for the current PTS, cached by
+-    // PrepareOverlays in e.renderedImages.
+-    if (o.IsOverlayType(DVDOVERLAY_TYPE_TEXT) || o.IsOverlayType(DVDOVERLAY_TYPE_SSA))
+-    {
+-      if (e.renderedImages != nullptr)
+-        return true;
+-    }
++    visible = true;
+   }
+-  return false;
++  if (subtitlesOnly)
++    *subtitlesOnly = visible;
++  return visible;
+ }
+ 
+ bool CRenderer::BarsApply() const
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index cfff15caeeab20b3b86020ca319523bc5bb1d75b..0391626b2f62528132e51ea7f98c6b273d46e05d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -251,7 +251,8 @@ namespace OVERLAY {
+      *  Must be called after PrepareOverlays has run this frame; before that
+      *  e.renderedImages reflects the previous frame's state.
+      */
+-    bool HasVisibleOverlay(int idx) const;
++    //! When requested, subtitlesOnly excludes an accompanying menu or commentary window.
++    bool HasVisibleOverlay(int idx, bool* subtitlesOnly = nullptr) const;
+     //! Read on the video thread as well as the render thread. No other state crosses here.
+     bool BitmapAreaWanted() const { return m_bitmapAreaWanted.load(std::memory_order_relaxed); }
+     /*!
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 13637877a4e307d78562fd2adf471f4001d13136..0c9dafa57b2ec07ecc4cff7a928e4b127dde8b6e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1167,7 +1167,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+ #ifdef HAVE_DVBRIDGE
+     if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
+     {
+-      window->SetDVBridgeOverlays(m_renderDebug || m_overlays.HasVisibleOverlay(m_presentsource));
++      bool subtitlesOnly = false;
++      const bool overlays =
++          m_renderDebug || m_overlays.HasVisibleOverlay(m_presentsource, &subtitlesOnly);
++      window->SetDVBridgeOverlays(overlays, subtitlesOnly);
+       // Hades: ... and whether the debug information is, which changes without marking the GUI
+       // dirty: the GUI pass is not left out under it (CDVGuiReuse; the subtitles mark it where they
+       // change, OVERLAY::CRenderer::PrepareOverlays())
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h
+index 3bf26caf9bed0968f3c0b6674afa36cf2fbc0533..3edbf778949e1ef73a28eaeda378ceaecda52614 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h
+@@ -209,6 +209,7 @@ public:
+     out = next;
+     m_serial = serial;
+     m_epoch = epoch;
++    ++m_transfers;
+     for (int eye = 0; eye < 2; ++eye)
+       for (int p = 0; p < 3; ++p)
+         m_textures[eye][p] = next.view[eye][p].texture;
+@@ -223,10 +224,14 @@ public:
+     m_failed = true;
+     m_rejected = serial;
+   }
++  // Completed six-plane transfers in this video and GL context. Reusing
++  // textures adds nothing. Drawing and presentation are counted separately.
++  uint64_t Transfers() const { return m_transfers; }
+   bool Failed() const { return m_failed; }
+   bool Retried(unsigned int serial) const { return serial && serial == m_rejected; }
+ 
+ private:
++  uint64_t m_transfers{0};
+   unsigned int m_serial{0};
+   unsigned int m_video{0};
+   unsigned int m_textures[2][3]{};
+diff --git a/xbmc/utils/EGLFence.cpp b/xbmc/utils/EGLFence.cpp
+index 879b79817334f5859abb07e0816c6a6920cb85d9..0107767bf8f994bec9d645d56b778b6603f85124 100644
+--- a/xbmc/utils/EGLFence.cpp
++++ b/xbmc/utils/EGLFence.cpp
+@@ -11,6 +11,8 @@
+ #include "EGLUtils.h"
+ #include "utils/log.h"
+ 
++#include <utility>
++
+ using namespace KODI::UTILS::EGL;
+ 
+ CEGLFence::CEGLFence(EGLDisplay display)
+@@ -131,16 +133,15 @@ void CEGLFence::WaitSyncGPU()
+ 
+ void CEGLFence::WaitSyncCPU()
+ {
+-  if (!m_kmsFence)
++  // Consume this flip exactly once, even if the driver rejects the wait.
++  const auto pending = std::exchange(m_kmsFence, EGL_NO_SYNC_KHR);
++  if (pending == EGL_NO_SYNC_KHR)
+     return;
+ 
+-  if (m_eglClientWaitSyncKHR(m_display, m_kmsFence, 0, EGL_FOREVER_KHR) != EGL_FALSE)
+-  {
+-    m_eglDestroySyncKHR(m_display, m_kmsFence);
+-    // The handle is gone: a frame that brings no new fence must not wait on it and destroy it
+-    // again. By then it can be the handle of another sync object.
+-    m_kmsFence = EGL_NO_SYNC_KHR;
+-  }
++  if (m_eglClientWaitSyncKHR(m_display, pending, 0, EGL_FOREVER_KHR) == EGL_FALSE)
++    CEGLUtils::Log(LOGERROR, "failed to wait for the KMS fence");
++  if (m_eglDestroySyncKHR(m_display, pending) != EGL_TRUE)
++    CEGLUtils::Log(LOGERROR, "failed to release the KMS fence");
+ }
+ 
+ bool CEGLFence::WaitSyncCPU(std::chrono::milliseconds timeout)
+diff --git a/xbmc/utils/EGLUtils.cpp b/xbmc/utils/EGLUtils.cpp
+index 815070916e5a4e5062bb5673caa55f4ad2d3d150..77c1f832ae6710b371c0789fd5e1d1b25fc73d12 100644
+--- a/xbmc/utils/EGLUtils.cpp
++++ b/xbmc/utils/EGLUtils.cpp
+@@ -17,6 +17,7 @@
+ #include "utils/Geometry.h"
+ #include "utils/Map.h"
+ 
++#include <limits>
+ #include <string_view>
+ 
+ #include <EGL/egl.h>
+@@ -693,21 +694,25 @@ void CEGLContextUtils::SetDamagedRegions(const CDirtyRegionList& dirtyRegions)
+ 
+ int CEGLContextUtils::GetBufferAge()
+ {
++#if defined(EGL_BUFFER_AGE_KHR) || defined(EGL_BUFFER_AGE_EXT)
++  const auto query = [this](EGLint attribute)
++  {
++    // A failed query says nothing about the previous contents of this buffer.
++    // Age zero requires a full redraw. Render() adds one to any reported age.
++    EGLint age{0};
++    if (eglQuerySurface(m_eglDisplay, m_eglSurface, attribute, &age) != EGL_TRUE ||
++        age < 0 || age >= std::numeric_limits<int>::max())
++      return 0;
++    return static_cast<int>(age);
++  };
++#endif
+ #ifdef EGL_BUFFER_AGE_KHR
+   if (m_partialUpdateSupport)
+-  {
+-    EGLint age;
+-    eglQuerySurface(m_eglDisplay, m_eglSurface, EGL_BUFFER_AGE_KHR, &age);
+-    return static_cast<int>(age);
+-  }
++    return query(EGL_BUFFER_AGE_KHR);
+ #endif
+ #ifdef EGL_BUFFER_AGE_EXT
+   if (m_bufferAgeSupport)
+-  {
+-    EGLint age;
+-    eglQuerySurface(m_eglDisplay, m_eglSurface, EGL_BUFFER_AGE_EXT, &age);
+-    return static_cast<int>(age);
+-  }
++    return query(EGL_BUFFER_AGE_EXT);
+ #endif
+   return 2;
+ }
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index 873f779b93afa3aaa0a47b25d6f76fbd08f7d152..4e51a5ef3dae44cbddc43768e78e99ce82800a7b 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -435,6 +435,16 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff, CEvent* abortEvent)
+   }
+   else
+     SetVideoResolution(RES_WINDOW, false, abortEvent);
++
++  // The opening thread needs the viewport for its diagnostic only. Sample
++  // it here while the graphics lock still protects the resolution.
++  if (bOnOff && abortEvent && m_bFullScreenVideo)
++  {
++    const CRect view = GetViewWindow();
++    CLog::Log(LOGDEBUG,
++              "CVideoPlayer::OpenStream: m_bFullScreenVideo set pre-Configure, viewport {:.0f}x{:.0f}",
++              view.Width(), view.Height());
++  }
+ }
+ 
+ bool CGraphicContext::IsFullScreenVideo() const
+diff --git a/xbmc/windowing/GraphicContext.h b/xbmc/windowing/GraphicContext.h
+index 5a1b49ca6e5eb24524c55c1c0d4d0e41b8a2e2cc..46207d65b161d3f6b3b909c2ef85ad364e9a30be 100644
+--- a/xbmc/windowing/GraphicContext.h
++++ b/xbmc/windowing/GraphicContext.h
+@@ -310,9 +310,10 @@ protected:
+   int m_iScreenWidth = 720;
+   std::string m_strMediaDir;
+   CRect m_videoRect;
+-  bool m_bFullScreenRoot = true;
+-  bool m_bFullScreenVideo = false;
+-  bool m_bCalibrating = false;
++  // Playback reads these flags without taking the graphics lock.
++  std::atomic<bool> m_bFullScreenRoot{true};
++  std::atomic<bool> m_bFullScreenVideo{false};
++  std::atomic<bool> m_bCalibrating{false};
+   std::atomic<uint64_t> m_screenShape{0}; //!< Hades: KODI::WINDOWING::SCREEN_SHAPE::Pack()
+   RESOLUTION m_Resolution = RES_INVALID;
+   float m_fFPSOverride = 0.0f;
+diff --git a/xbmc/windowing/Resolution.cpp b/xbmc/windowing/Resolution.cpp
+index e27f6df3e6140d498995594314343a03b328ad9a..c948307774ada28dbb10c5a4c305ee98f6d62c77 100644
+--- a/xbmc/windowing/Resolution.cpp
++++ b/xbmc/windowing/Resolution.cpp
+@@ -339,8 +339,12 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps,
+       fps, is3D, nativeDV, video != KODI::WINDOWING::WholeMultipleVideo::SDR, byOverride,
+       WholeMultipleKept() != RES_INVALID);
+ 
+-  CLog::Log(LOGINFO, "Display resolution ADJUST : {} ({}) (weight: {:.3f})",
+-            CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).strMode, res, weight);
++  // (Hades: what for, or a report cannot tell a pulldown from the video's own rate)
++  CLog::Log(LOGINFO,
++            "Display resolution ADJUST : {} ({}) (weight: {:.3f}) for a video of {}x{} at {:.3f} "
++            "fps{}",
++            CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).strMode, res, weight,
++            width, height, fps, progressive ? "" : ", interlaced");
+   return res;
+ }
+ 
+diff --git a/xbmc/windowing/gbm/DVAhead.h b/xbmc/windowing/gbm/DVAhead.h
+index 2ba1415b8c84b9009ed150cf4fa9632bcc761f86..39d4074a4d82e7887667526197c362fbdfc5f1f0 100644
+--- a/xbmc/windowing/gbm/DVAhead.h
++++ b/xbmc/windowing/gbm/DVAhead.h
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <cmath>
+ 
+ namespace KODI
+@@ -92,6 +93,31 @@ namespace GBM
+ class CDVAhead
+ {
+ public:
++  // Per-picture observations only. Neither the decision nor the flip counters
++  // use these totals. The caller resets them with the presentation window.
++  struct WaitStats
++  {
++    struct Counts
++    {
++      unsigned int total{0};
++      unsigned int late{0};
++    };
++    Counts video;
++    Counts subtitles;
++
++    constexpr void Record(bool sample, bool ahead, bool draining, bool videoOnly,
++                          bool subtitlesOnly, bool late)
++    {
++      if (!sample || ahead || draining || videoOnly == subtitlesOnly)
++        return;
++
++      auto& bucket = subtitlesOnly ? subtitles : video;
++      ++bucket.total;
++      if (late)
++        ++bucket.late;
++    }
++  };
++
+   enum class Mode
+   {
+     NEEDED, //!< where the frames take a large part of the refresh period
+@@ -144,16 +170,60 @@ public:
+     {
+       m_needed = true;
+       m_neededPeriod = periodMs;
+-      return Change::NEEDED;
++      return Recovering(periodMs) ? Change::NONE : Change::NEEDED;
+     }
+     if (byTime && !aside && m_average <= LIGHT * periodMs)
+     {
+       m_needed = false;
+-      return byMisses ? Change::NONE : Change::NOT_NEEDED;
++      return byMisses || Recovering(periodMs) ? Change::NONE : Change::NOT_NEEDED;
+     }
+     return Change::NONE;
+   }
+ 
++  // A light average can return the output to waiting just before
++  // a run of missed refreshes. Look for that burst on playing pictures,
++  // including those with subtitles alone. Keep it out of the longer
++  // history, which is for pictures alone and can outlive this video.
++  bool AfterAhead(bool eligible, bool ahead, bool drained, bool late, double periodMs)
++  {
++    if (!eligible || m_missesOnly || Off() || !(periodMs > 0.0) || MissesCallForIt(periodMs))
++    {
++      ForgetReturn();
++      return false;
++    }
++    if (!SamePeriod(periodMs, m_returnPeriod))
++    {
++      ForgetReturn();
++      m_returnPeriod = periodMs;
++    }
++    if (ahead)
++    {
++      if (m_recovery)
++        --m_recovery;
++      m_returnLeft = MISS_WINDOW;
++      m_returnLate = 0;
++      return false;
++    }
++    if (Needed(periodMs) || m_recovery)
++    {
++      // A request could not be honored. Leave the retry to the usual rule.
++      ForgetReturn();
++      return false;
++    }
++    // A frame draining the previous flip is not a sample.
++    if (!m_returnLeft || drained)
++      return false;
++    --m_returnLeft;
++    m_returnLate = ((m_returnLate << 1) | static_cast<unsigned int>(late)) &
++                   ((1u << QUICK_WINDOW) - 1u);
++    if (!late || static_cast<unsigned int>(std::popcount(m_returnLate)) < QUICK_LATE)
++      return false;
++    // React on the qualifying frame. A later burst must earn its own
++    // recovery after we try waiting again.
++    m_recovery = MISS_WINDOW;
++    return true;
++  }
++
+   //! The average that Measured() last decided with
+   double Average() const { return m_average; }
+ 
+@@ -316,6 +386,7 @@ public:
+   //! (CDVStepDown::Seeked()), and the average begins again.
+   void Seeked()
+   {
++    ForgetReturn();
+     m_count = 0;
+     m_sum = 0.0;
+     m_windowAside = false;
+@@ -361,7 +432,7 @@ public:
+   {
+     if (mode == Mode::NEVER || m_off || m_gone || !(periodMs > 0.0))
+       return false;
+-    return mode == Mode::ALWAYS || Needed(periodMs);
++    return mode == Mode::ALWAYS || Needed(periodMs) || Recovering(periodMs);
+   }
+ 
+   /*!
+@@ -405,6 +476,7 @@ public:
+    */
+   bool Ended()
+   {
++    ForgetReturn();
+     bool gone = false;
+     if (m_off && !m_gone)
+       gone = m_gone = ++m_outputsOff >= OUTPUTS;
+@@ -436,6 +508,16 @@ public:
+ private:
+   static bool SamePeriod(double a, double b) { return std::fabs(a - b) <= 0.02 * b; }
+ 
++  bool Recovering(double periodMs) const
++  {
++    return m_recovery && !m_missesOnly && SamePeriod(periodMs, m_returnPeriod);
++  }
++
++  void ForgetReturn()
++  {
++    m_returnLeft = m_returnLate = m_recovery = 0;
++  }
++
+   void ForgetQuick()
+   {
+     m_quickFrames = 0;
+@@ -513,6 +595,10 @@ public:
+ 
+ private:
+ 
++  double m_returnPeriod = 0.0;
++  unsigned int m_returnLeft = 0;
++  unsigned int m_returnLate = 0;
++  unsigned int m_recovery = 0;
+   unsigned int m_count = 0;
+   double m_sum = 0.0;
+   double m_windowPeriod = 0.0;
+diff --git a/xbmc/windowing/gbm/MeasuredLatency.h b/xbmc/windowing/gbm/MeasuredLatency.h
+index 891b79a18d58383156f361ddbe13a715cb5756f3..dbdeaf77d9072caa88e57a2259dc5d7eba917abf 100644
+--- a/xbmc/windowing/gbm/MeasuredLatency.h
++++ b/xbmc/windowing/gbm/MeasuredLatency.h
+@@ -15,6 +15,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
++#include <map>
+ #include <string>
+ #include <vector>
+ 
+@@ -202,7 +203,8 @@ private:
+  * owner's RTX 4080 SUPER, each new build put the first video at each rate a period before its sound
+  * (-38 ms of TrueHD at 23.976 Hz, -62 of E-AC-3 at 24 Hz) until it was measured, at -0.98 to -1.04
+  * periods in every mode. The frames of the video are measured as before, and what they say is kept
+- * and taken from the next video or seek on, as for a mode with nothing provisional.
++ * and taken from the next video or seek on. MatchAhead() also keeps a correction at
++ * the switch to frames ahead once both ways have measured the same one.
+  */
+ class CLatencyMemory
+ {
+@@ -268,6 +270,31 @@ public:
+     return false;
+   }
+ 
++  /*!
++   * \brief On returning to frames ahead, keep the one-period correction only if both
++   *        ways independently measured it for this exact output in the current video.
++   *
++   * When only the way that waits has a provisional correction, dropping it at the
++   * switch adds a second period to how early we choose a frame. On i915 at 23.976 Hz
++   * the two measurements were -1.02 and -0.99 periods, yet the picture went out
++   * 41 ms before its sound every time frames ahead were used until a seek.
++   * Neither a different mode nor the measurement of one way alone is sufficient.
++   */
++  static bool MatchAhead(const std::string& previous,
++                         const std::string& next,
++                         int applied,
++                         const std::map<std::string, int>& pending)
++  {
++    if (applied != 1 || previous.size() != next.size() || !Well(next + "=1") ||
++        previous.back() != 'w' || next.back() != 'a' ||
++        next.compare(0, next.size() - 1, previous, 0, previous.size() - 1) != 0)
++      return false;
++    const auto waiting = pending.find(previous);
++    const auto ahead = pending.find(next);
++    return waiting != pending.end() && waiting->second == 1 &&
++           ahead != pending.end() && ahead->second == 1;
++  }
++
+   //! Where Provisional() took the periods from
+   enum class From
+   {
+diff --git a/xbmc/windowing/gbm/VideoLayerBridge.h b/xbmc/windowing/gbm/VideoLayerBridge.h
+index e851a962db86c16eb51bea504debc3a699f562cf..7be2a3db9d9e7e880b380f351b2daa2ab0a60b08 100644
+--- a/xbmc/windowing/gbm/VideoLayerBridge.h
++++ b/xbmc/windowing/gbm/VideoLayerBridge.h
+@@ -8,6 +8,9 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
++#include <memory>
++
+ namespace KODI
+ {
+ namespace WINDOWING
+@@ -22,6 +25,14 @@ public:
+   virtual void Disable() {}
+ };
+ 
++// Only the first bridge can still be on screen if several renderer changes
++// occur before a successful handoff.
++struct RetiredVideoLayer
++{
++  uint32_t plane;
++  std::shared_ptr<CVideoLayerBridge> bridge;
++};
++
+ } // namespace GBM
+ } // namespace WINDOWING
+ } // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 62a58207deb4ba6530c61c965b4c365aeee5f265..b1ddc20cbd15d7e7c2f219d42957505bf16b6ba0 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -5579,6 +5579,44 @@ void CWinSystemGbm::TakeOutputBack(const std::string& output)
+   Show(true);
+ }
+ 
++void CWinSystemGbm::RegisterVideoLayerBridge(std::shared_ptr<CVideoLayerBridge> bridge,
++                                            uint32_t plane)
++{
++  RetireVideoLayer(true);
++  m_videoLayerPlane = plane;
++  m_videoLayerBridge = std::move(bridge);
++  m_firstVideoPending = true;
++}
++
++void CWinSystemGbm::RetireVideoLayer(bool directSuccessor)
++{
++  if (!m_videoLayerBridge)
++    return;
++
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  if (!drm)
++    return;
++
++  // The two plane roles can change before the next commit. Remember the
++  // plane that owned this buffer, not whichever plane EGL picks next.
++  if (!m_retiredVideoLayer || !m_retiredVideoLayer->bridge)
++  {
++    m_retiredVideoLayer =
++        std::make_shared<RetiredVideoLayer>(m_videoLayerPlane, std::move(m_videoLayerBridge));
++    drm->RetireVideoLayer(m_retiredVideoLayer);
++  }
++  m_videoLayerBridge.reset();
++  auto* gui = drm->GetGuiPlane();
++  auto* video = drm->GetVideoPlane();
++  if (!directSuccessor && gui && video && gui != video && video->GetId() == m_videoLayerPlane)
++  {
++    drm->ReleaseVideoPlane();
++    drm->FindGuiPlane(gui->GetFormat(), gui->GetModifier());
++  }
++  m_videoLayerPlane = 0;
++  m_firstVideoPending = false;
++}
++
+ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+ {
+   // Hades: what the commits before this one did with a change of the HDR signalling
+@@ -5601,8 +5639,10 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+ 
+   if (m_videoLayerBridge && !videoLayer)
+   {
+-    // disable video plane when video layer no longer is active
+-    m_videoLayerBridge->Disable();
++    if (m_videoLayerBridge.use_count() == 1)
++      RetireVideoLayer();
++    else if (!m_firstVideoPending && m_DRM->GetGuiPlane())
++      m_videoLayerBridge->Disable();
+   }
+ 
+   struct gbm_bo* bo = nullptr;
+@@ -5631,12 +5671,10 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+   // waits for its flip
+   StageVrrMediaMode();
+   const auto vrrAsked = PaceVrrVideo();
++  const bool firstPicture =
++      m_firstVideoPending && videoLayer && atomicForCta && atomicForCta->VideoBufferQueued();
+   m_DRM->FlipPage(bo, rendered, videoLayer, async && !vrrAsked);
+   VrrVideoFlipped(vrrAsked);
+-
+-  // the commit switched its video plane off
+-  m_releasedVideoLayerBridge.reset();
+-
+   // Hades: a buffer whose commit the driver refused never reached the screen: given back now, so that
+   // the one the screen shows is never given back for drawing (CGBMSurface::GiveBackRefused())
+   if (bo && !m_DRM->LastBufferTaken())
+@@ -5655,34 +5693,8 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+   // ... and the commit that a hold of the change of mode released, if any, went out
+   m_hdr10Plus.HeldModeCommitted();
+ 
+-  // !videoLayer alone cannot gate teardown: FlipPage also runs with videoLayer
+-  // false during a mode switch or renderer swap. use_count reaches 1 only when
+-  // CRendererDRMPRIME drops its bridge reference, which happens at video stop.
+-  if (m_videoLayerBridge && !videoLayer && m_videoLayerBridge.use_count() == 1)
+-  {
+-    // delete video layer bridge when video layer no longer is active
+-    m_videoLayerBridge.reset();
+-    ReturnPlanesToGui();
+-  }
+-}
+-
+-void CWinSystemGbm::ReturnPlanesToGui()
+-{
+-  //! @todo unify D2P and single-plane teardown behind one winsystem plane API
+-  m_DRM->ReleaseVideoPlane();
+-  auto* gui = m_DRM->GetGuiPlane();
+-  m_DRM->FindGuiPlane(gui->GetFormat(), gui->GetModifier());
+-}
+-
+-void CWinSystemGbm::ReleaseUnheldVideoLayerBridge()
+-{
+-  if (!m_videoLayerBridge || m_videoLayerBridge.use_count() != 1)
+-    return;
+-
+-  // the framebuffer on screen has to outlive the commit that switches the plane off
+-  m_videoLayerBridge->Disable();
+-  m_releasedVideoLayerBridge = std::move(m_videoLayerBridge);
+-  ReturnPlanesToGui();
++  if (firstPicture && !atomicForCta->LastCommitRefused())
++    m_firstVideoPending = false;
+ }
+ 
+ namespace
+@@ -6874,6 +6886,8 @@ void CWinSystemGbm::VideoSeen()
+ bool CWinSystemGbm::SetVideoOutput(const VideoPicture* videoPicture)
+ {
+   VideoSeen();
++  if (m_videoLayerBridge.use_count() == 1)
++    RetireVideoLayer();
+ 
+   // Base: flip the gui/video plane role for the single shared output
+   // plane on GBM. videoPicture set means a video is starting and the
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 2ccdf603b01bd1c24393f85bb97181c4f0e22f9e..a421e380677dade4396c6041c0bc6c92735352c5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -453,12 +453,8 @@ public:
+   bool SupportsDVDisplay() const override;
+   bool TakesDVTiming(const RESOLUTION_INFO& res) const override;
+ 
+-  // holding the returned reference defers video plane teardown until it is released
+   std::shared_ptr<CVideoLayerBridge> GetVideoLayerBridge() const { return m_videoLayerBridge; }
+-  void RegisterVideoLayerBridge(std::shared_ptr<CVideoLayerBridge> bridge)
+-  {
+-    m_videoLayerBridge = std::move(bridge);
+-  };
++  void RegisterVideoLayerBridge(std::shared_ptr<CVideoLayerBridge> bridge, uint32_t plane);
+ 
+   CGBMUtils::CGBMDevice& GetGBMDevice() const { return m_GBM->GetDevice(); }
+   std::shared_ptr<CDRMUtils> GetDrm() const { return m_DRM; }
+@@ -527,13 +523,6 @@ public:
+   STEREO::Shown StereoOutputShown();
+ 
+ protected:
+-  /*!
+-   * \brief Tear down a video layer bridge nobody holds any more without waiting for FlipPage:
+-   * queue the video plane off and give the planes back to the gui. The bridge is freed after
+-   * the next commit.
+-   */
+-  void ReleaseUnheldVideoLayerBridge();
+-
+   void OnLostDevice();
+   //! Hades: what the EDID of the display says of 3D, as SetStereoEdid() keeps it (under its lock)
+   STEREO::Edid3D StereoEdid() const
+@@ -1005,7 +994,10 @@ protected:
+   std::shared_ptr<CDRMUtils> m_DRM;
+   std::unique_ptr<CGBMUtils> m_GBM;
+   std::shared_ptr<CVideoLayerBridge> m_videoLayerBridge;
+-  std::shared_ptr<CVideoLayerBridge> m_releasedVideoLayerBridge;
++  uint32_t m_videoLayerPlane{0};
++  bool m_firstVideoPending{false};
++  std::shared_ptr<RetiredVideoLayer> m_retiredVideoLayer;
++  void RetireVideoLayer(bool directSuccessor = false);
+ 
+   //! the display is lost: a change of mode is on, and the resources were told of it (Hades: read
+   //! from the thread of the reference clock too, as it registers)
+@@ -1471,8 +1463,6 @@ protected:
+   std::unique_ptr<CDRMDisplayWatch> m_displayWatch;
+ 
+ private:
+-  void ReturnPlanesToGui();
+-
+   enum class OutputMoved
+   {
+     MOVED, //!< Kodi shows itself on that output now
+diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+index 3bda1fac9e519547041b2d8ec49b0798431f2888..a710f9e813311cc3ec43b676e90cb0ce5bbcc513 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+@@ -726,6 +726,10 @@ bool CWinSystemGbmEGLContext::VideoOutputKeepsSurface(const VideoPicture* pictur
+ 
+ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+ {
++  // A surface rebuild can change the selected planes even before the base call.
++  if (m_videoLayerBridge.use_count() == 1)
++    RetireVideoLayer();
++
+   // Override: the base only flips the gui/video plane role. On EGL
+   // backends we additionally rebuild the GBM and EGL output surface
+   // to a wider format (e.g. AR24 -> AR30) when the video needs more
+@@ -734,13 +738,6 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+   // across the rebuild, no shader-rebuild. The next flip forces a modeset
+   // when needed (amdgpu), on other drivers it is a fast flip."
+   const int bitDepth = VideoOutputBitDepth(videoPicture);
+-
+-  // a direct to plane video directly followed by one rendered with EGL, which shows gui and video
+-  // on a single plane: the previous video's plane has to be released to the gui before the output
+-  // surface and the plane roles change
+-  if (videoPicture)
+-    ReleaseUnheldVideoLayerBridge();
+-
+   // (Hades, 2.0: for DeepRgbFollow())
+   m_videoBits = bitDepth;
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index f59f115db188b84566f5b12fb4e56f67ba6d108b..1198cf3513e1c01d1c1645cf432f145da98335cc 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -416,6 +416,14 @@ int64_t SteadyNowNs()
+       .count();
+ }
+ #endif
++
++// Hades: match these entries in kodi.log to the kernel and systemd monotonic timeline.
++int64_t StartupDisplayMs()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
+ } // namespace
+ 
+ CWinSystemGbmGLESContext::CWinSystemGbmGLESContext()
+@@ -508,14 +516,14 @@ bool CWinSystemGbmGLESContext::InitWindowSystem()
+     };
+     m_gpuPower = std::make_unique<GPUPOWER::CGPUPowerProfile>(std::move(config), node.st_rdev);
+     // Hades: (and what an earlier Kodi left held of an NVIDIA card is let go now)
+-    if (const auto card = AE::GPUHOLD::NvidiaGpuOfNode("", major(node.st_rdev), minor(node.st_rdev)))
++    if (const auto card = ::AE::GPUHOLD::NvidiaGpuOfNode("", major(node.st_rdev), minor(node.st_rdev)))
+     {
+       m_gpuClockCard = *card;
+-      m_gpuClock = std::make_unique<AE::GPUHOLD::CAsyncHold>(
+-          [](const std::string& pci) -> std::unique_ptr<AE::GPUHOLD::IClocks>
+-          { return std::make_unique<AE::GPUHOLD::CNvmlClocks>(pci, GPU_FLOOR_MARKER, AE::GPUHOLD::Kind::FLOOR); },
++      m_gpuClock = std::make_unique<::AE::GPUHOLD::CAsyncHold>(
++          [](const std::string& pci) -> std::unique_ptr<::AE::GPUHOLD::IClocks>
++          { return std::make_unique<::AE::GPUHOLD::CNvmlClocks>(pci, GPU_FLOOR_MARKER, ::AE::GPUHOLD::Kind::FLOOR); },
+           [](const std::string& said) { CLog::Log(LOGINFO, "GPU clock hold: {}", said); });
+-      if (AE::GPUHOLD::StaleLockMarked(GPU_FLOOR_MARKER))
++      if (::AE::GPUHOLD::StaleLockMarked(GPU_FLOOR_MARKER))
+         m_gpuClock->Recover(GPU_FLOOR_MARKER);
+     }
+   }
+@@ -680,12 +688,14 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
+   // it: undefined in a new window, and in the window of before an older frame, of the GUI or of a
+   // video in the colours of its output. It goes out black, finished before its commit, which has no
+   // fence of it. Not where the mode is the one on the output already: the picture goes on there.
++  bool blackRequested = false;
+   if (newWindow || OtherThanOnOutput(*output))
+   {
+     CRenderSystemGLES::ResetRenderSystem(output->iWidth, output->iHeight);
+     glBindFramebuffer(GL_FRAMEBUFFER, KODI::RENDERING::OutputFramebuffer());
+     CRenderSystemGLES::ClearBuffers(KODI::UTILS::COLOR::BLACK);
+     glFinish();
++    blackRequested = true;
+   }
+ 
+   if (!SwapOutputBuffers())
+@@ -694,7 +704,15 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
+     throw std::runtime_error("eglSwapBuffers failed");
+   }
+ 
+-  CWinSystemGbm::SetFullScreen(fullScreen, *output, blankOtherDisplays);
++  const bool setup = CWinSystemGbm::SetFullScreen(fullScreen, *output, blankOtherDisplays);
++  if (std::exchange(m_startupModePending, false))
++  {
++    // The setup result is not a verdict on the commit or the screen.
++    CLog::Log(LOGINFO,
++              "Startup display: monotonic_ms={} mode={}x{}@{:.3f} setup={} black_requested={}",
++              StartupDisplayMs(), output->iScreenWidth, output->iScreenHeight, output->fRefreshRate,
++              setup, blackRequested);
++  }
+   CRenderSystemGLES::ResetRenderSystem(output->iWidth, output->iHeight);
+ 
+   return true;
+@@ -783,6 +801,53 @@ std::optional<CRefreshGrid::Refresh> CWinSystemGbmGLESContext::LastRefresh() con
+ }
+ #endif
+ 
++void CWinSystemGbmGLESContext::ShowSplash(const std::string& message)
++{
++  // May return without a flip, and may run repeatedly while databases are updated.
++  m_startupModePending = false;
++  struct Restore
++  {
++    bool& flag;
++    bool saved;
++    ~Restore() { flag = saved; }
++  } restore{m_inSplash, std::exchange(m_inSplash, true)};
++  CRenderSystemGLES::ShowSplash(message);
++}
++
++void CWinSystemGbmGLESContext::RecordStartupFrame(const CDRMAtomic* drm, bool refused)
++{
++  m_startupModePending = false;
++  auto& frame = m_inSplash ? m_startupSplash : m_startupGui;
++  if (frame.finished || (frame.attempted && (refused || m_flipOutputOff)))
++    return;
++
++  // LastBufferTaken alone can describe a new buffer attached to the old request.
++  // This records acceptance by DRM, not scanout or visible light from the display.
++  const char* stage = m_inSplash ? "splash" : "GUI";
++  if (!drm)
++  {
++    frame.finished = true;
++    CLog::Log(LOGINFO, "Startup display: monotonic_ms={} {} non-atomic, result unknown",
++              StartupDisplayMs(), stage);
++    return;
++  }
++  const bool active = drm->IsActive() && !m_flipOutputOff;
++  if (frame.attempted && !active)
++    return;
++  const bool mode = !drm->ModesetRetryPending() && drm->IsSelectedModeCommitted();
++  if (frame.attempted && !mode)
++    return;
++  const bool taken = drm->LastBufferTaken();
++  frame.finished = active && mode && taken && !refused;
++  if (!frame.attempted || frame.finished)
++    CLog::Log(LOGINFO,
++              "Startup display: monotonic_ms={} {} {} active={} mode_committed={} buffer_taken={} "
++              "request_refused={}",
++              StartupDisplayMs(), stage, frame.finished ? "accepted" : "unconfirmed", active, mode,
++              taken, refused);
++  frame.attempted = true;
++}
++
+ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+ {
+   if (!m_bRenderCreated)
+@@ -808,6 +873,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   MeasurePresented();
+   // Hades: a picture of Kodi's renderer in this pass whose refresh is counted (KodiPictureDrawn()); -1: none
+   const int kodiDrawn = std::exchange(m_kodiFlipDrawn, -1);
++  const bool guiDrawn = rendered;
+   // Hades: a frame whose GUI pass was left out (CDVGuiReuse) where the picture and the GUI over it
+   // were drawn into the window's buffer (the HDR10/HLG composite: EndGuiComposite()) is a whole
+   // frame, swapped as one whose GUI pass drew. Kodi's Render() says rendered of its GUI pass
+@@ -1212,6 +1278,12 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       // (Hades: not the first frame after a seek: what came before it is the seek's, CSeekTrace)
+       if (late && m_passSeekNs == 0)
+         m_dvStats.late++;
++      // Count the overlay and wait on the same picture. The first frame after
++      // a seek and the wait for a previous flip do not measure this picture.
++      m_dvStats.waited.Record(presented && plainFrame && m_passSeekNs == 0 &&
++                                  periodMs > 0 && m_dvStepFrame.valid,
++                              presentedAhead, drainFlipNs != 0, m_dvStepFrame.measured,
++                              m_dvStepFrame.subtitlesOnly, late);
+       // Hades: a frame that was taken and whose flip did not come; the output ends when they do
+       // not reach the display (the ordinary output, restored, is told from here on)
+       if (presented && DVPresentStalled(plainFrame, presentMs, presentedAhead))
+@@ -1236,6 +1308,16 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       if (presented && !presentedAhead && plainFrame && drainFlipNs == 0 && periodMs > 0 &&
+           m_dvStepFrame.valid && m_dvStepFrame.measured)
+         DVAheadWaited(late, periodMs);
++      // Keep the ordinary decision first. A burst on returning to
++      // waiting only earns a bounded retry in this stretch of video.
++      if (m_dvAheadModeRead && m_dvAheadMode == CDVAhead::Mode::NEEDED &&
++          m_dvAhead.AfterAhead(presented && plainFrame && m_passSeekNs == 0 &&
++                                   m_dvStepFrame.valid &&
++                                   (m_dvStepFrame.measured || m_dvStepFrame.subtitlesOnly),
++                               presentedAhead, drainFlipNs != 0, late, periodMs))
++        CLog::Log(LOGINFO,
++                  "DVBridge: missed refreshes after returning to waiting, presenting up to {} "
++                  "more pictures a frame ahead", CDVAhead::MISS_WINDOW);
+       if (presented)
+       {
+         // Hades: the first frame after a seek: the time since the seek was asked for, not a gap
+@@ -1619,6 +1701,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       const auto atomic = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+       const bool fellBack = atomic && atomic->LastCommitRefused();
+       count.accepted = !fellBack;
++      if (!m_startupGui.finished && guiDrawn && rendered && !videoLayer)
++        RecordStartupFrame(atomic.get(), fellBack);
+       HeldModeChangeCommitted(!fellBack, false, fellBack);
+     }
+     // Hades: the depth and the format at which HDR leaves (and a Dolby Vision picture rebuilt
+@@ -1654,6 +1738,12 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     // Hades (2.0): ... and Kodi's dither into the 8 bits of an Intel link, for the renderer's
+     // next picture (LinkDither.h)
+     LinkDitherDecide(hdrOut);
++#else
++    if (!m_startupGui.finished && guiDrawn && rendered && !videoLayer)
++    {
++      const auto* drm = dynamic_cast<const CDRMAtomic*>(m_DRM.get());
++      RecordStartupFrame(drm, drm && drm->LastCommitRefused());
++    }
+ #endif
+   }
+   else
+@@ -12107,6 +12197,10 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+     // Hades: (not when work that is not the frame's own went to the GPU before it: when it is
+     // presented says nothing of whether the frames keep up)
+     m_dvStepFrame.measured = measured && !m_dvExtraWork && !m_dvVerifyPending;
++    m_dvStepFrame.subtitlesOnly =
++        m_dvSubtitlesOnly && (m_guiWillRender || m_guiReusing) && !guiElements && !m_guiPassDebug &&
++        !captured && !m_dvMenus && !still && !reused && !upscaling && !m_dvExtraWork &&
++        !m_dvVerifyPending;
+     m_dvStepFrame.gui = guiMeasured && !m_dvExtraWork && !m_dvVerifyPending;
+     m_dvStepFrame.base = m_dvStepBase;
+     m_dvStepFrame.guiStep = guiStepMeasured && !m_dvExtraWork && !m_dvVerifyPending;
+@@ -17788,9 +17882,26 @@ double CWinSystemGbmGLESContext::MeasuredLatencyMs(bool clockSync)
+       !known && !name.empty() && period > 0.0
+           ? CLatencyMemory::Provisional(LatencyMemory(), name, provisional)
+           : CLatencyMemory::From::NOTHING;
++  // The queue already changes its depth on this transition. Only then can a
++  // correction already in use be kept without moving the picture during a run.
++  if (known || from != CLatencyMemory::From::NOTHING || !LatencyOn() ||
++      way != CMeasuredLatency::Way::AHEAD || name.empty() || !(period > 0.0))
++    m_latencyMatched = false;
++  else if (name != m_latencyAppliedName)
++  {
++    constexpr auto w = static_cast<size_t>(CMeasuredLatency::Way::WAITING);
++    constexpr auto a = static_cast<size_t>(CMeasuredLatency::Way::AHEAD);
++    m_latencyMatched =
++        clockSync && m_measuredName[w] == m_latencyAppliedName && m_measuredName[a] == name &&
++        m_measuredJudged[w] >= CMeasuredLatency::SAMPLES &&
++        m_measuredJudged[a] >= CMeasuredLatency::SAMPLES &&
++        !m_measuredUnclear[w] && !m_measuredUnclear[a] &&
++        CLatencyMemory::MatchAhead(m_latencyAppliedName, name, m_latencyApplied, m_latencyPending);
++  }
+   const int applied = known ? CLatencyMemory::Taken(LatencyOn(), LatencyMemory(), name)
+                       : from != CLatencyMemory::From::NOTHING && LatencyOn() ? provisional
+-                                                                             : 0;
++                      : m_latencyMatched ? 1
++                                         : 0;
+   // (a refresh rate that is no whole multiple of the frame rate: the render manager's clock sync is off,
+   // and the frames are put around their sound, CMeasuredLatency::Later(), where there is a measurement)
+   const bool around =
+@@ -17813,7 +17924,12 @@ double CWinSystemGbmGLESContext::MeasuredLatencyMs(bool clockSync)
+     const char* const fromWhat = from == CLatencyMemory::From::THIS_KEY
+                                      ? "with this GPU, driver and build at its other display modes"
+                                      : "with the drivers or builds before at this display mode";
+-    if (applied != 0 && !known)
++    if (m_latencyMatched)
++      CLog::Log(LOGINFO,
++                "Video: keeping the correction of one refresh period ({:.1f} ms) at {}: both "
++                "ways of presenting this video measured it independently",
++                period, MeasuredWhere(way));
++    else if (applied != 0 && !known)
+       CLog::Log(LOGINFO,
+                 "Video: frames are chosen {} refresh period{} ({:.1f} ms) {} than Kodi's display "
+                 "latency of {:.1f} ms says, at {}: nothing is measured there with this GPU, driver "
+@@ -17925,6 +18041,9 @@ void CWinSystemGbmGLESContext::MeasuredJudge(bool now)
+                                  "GPU, driver and build",
+                                  std::abs(v.periods), std::abs(v.periods) == 1 ? "" : "s",
+                                  v.periods > 0 ? "later" : "sooner");
++    else if (way == CMeasuredLatency::Way::AHEAD && v.periods == 1 && !known)
++      then = "the frames can keep the one-period correction when returning to frames ahead "
++             "if both ways measured it; otherwise it applies on the next video or seek";
+     else
+       then = StringUtils::Format("the frames are chosen {} refresh period{} {} than it says from "
+                                  "the next video or seek on, and so with this GPU, driver and "
+@@ -17974,6 +18093,7 @@ void CWinSystemGbmGLESContext::VideoLatencyCommit(bool newVideo)
+       memory = CLatencyMemory::Put(memory, name, periods);
+   }
+   m_latencyPending.clear();
++  m_latencyMatched = false;
+   if (memory != m_latencyMemory)
+   {
+     m_latencyMemory = memory;
+@@ -18463,6 +18583,14 @@ void CWinSystemGbmGLESContext::LogDVStats(const char* period)
+   // Hades: the A/V offset of each way, a line of its own (CPresentLag::AvText())
+   if (const std::string av = m_dvAv.AvText(); !av.empty())
+     CLog::Log(LOGINFO, "DVBridge: A/V in the {}: {}", period, av);
++  if (m_dvStats.late)
++  {
++    const auto& waited = m_dvStats.waited;
++    CLog::Log(LOGINFO,
++              "DVBridge: timed waits in the {} (late/total), video alone {}/{}, "
++              "subtitles only {}/{}", period, waited.video.late, waited.video.total,
++              waited.subtitles.late, waited.subtitles.total);
++  }
+   KeepAvOffset(m_dvAv);
+   m_dvAv.Reset();
+   if (const std::string lag = m_dvLag.Text(LagLatencyMs()); !lag.empty())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 1b98b9a355338d7c82f262f1fd7bd42ac80e032f..e1de7e1935947cd4b7432aada3e54ee5e0178c26 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -167,6 +167,7 @@ public:
+   //! Hades: ... and not where native Dolby Vision output has a change of its own that goes with the
+   //! next change of mode (SetFullScreen())
+   bool SetStereoModeInPlace(RESOLUTION_INFO& res) override;
++  void ShowSplash(const std::string& message) override;
+   void PresentRender(bool rendered, bool videoLayer) override;
+   //! Hades: the frame is drawn into the buffer that is free for it, where the frames go into
+   //! buffers of Kodi's own (BindOwnBack())
+@@ -307,7 +308,11 @@ public:
+   //! rejected, where it has one of its own ("capture": the output state could not be captured,
+   //! COutputHandover::TakeOverFailure() says why in the log); "" otherwise
+   const char* DVBeginRejectedCode() const { return m_dvBeginCode; }
+-  void SetDVBridgeOverlays(bool visible) { m_dvOverlays = visible; }
++  void SetDVBridgeOverlays(bool visible, bool subtitlesOnly)
++  {
++    m_dvOverlays = visible;
++    m_dvSubtitlesOnly = subtitlesOnly;
++  }
+   //! Hades: the debug information of the player is over the picture (CDVGuiReuse::Facts::overlays)
+   void SetGuiPassDebug(bool on) { m_guiPassDebug = on; }
+   bool DVBridgeCaptured() const { return m_outputHandover.HoldsOutput(); }
+@@ -955,6 +960,18 @@ protected:
+   bool OutputMoveBlocked() const override;
+ 
+ private:
++  // Hades: only an ordinary frame submitted by the GUI or the splash counts here.
++  struct StartupFrame
++  {
++    bool attempted{false};
++    bool finished{false};
++  };
++  bool m_startupModePending{true};
++  bool m_inSplash{false};
++  StartupFrame m_startupSplash;
++  StartupFrame m_startupGui;
++  void RecordStartupFrame(const CDRMAtomic* drm, bool refused);
++
+   //! Hades: videoscreen.hades3dcolour as it was when the video started (Stereo3DChoice())
+   std::atomic<int> m_stereo3dChoice{0};
+   //! Hades: ... and what Check this setup found of HDR in 3D on the display then (Stereo3DHdr()),
+@@ -1301,7 +1318,7 @@ private:
+   std::unique_ptr<GPUPOWER::CGPUPowerProfile> m_gpuPower;
+   //! Hades: the memory clock of an NVIDIA card kept above those of rest while a video plays (GpuClockHold.h)
+   void HoldGpuClock(bool video);
+-  std::unique_ptr<AE::GPUHOLD::CAsyncHold> m_gpuClock;
++  std::unique_ptr<::AE::GPUHOLD::CAsyncHold> m_gpuClock;
+   bool m_gpuClockHeld{false};
+   std::string m_gpuClockCard; //!< its PCI address; empty: Kodi does not draw with one
+   unsigned int m_gpuPowerSerial{0}; //!< the last converted picture told to it as drawn
+@@ -2240,6 +2257,7 @@ private:
+   std::optional<std::array<uint8_t, 27>> m_tunnelPacket;
+   std::optional<KODI::WINDOWING::HDRLight> m_tunnelLight;
+   bool m_dvOverlays = true;
++  bool m_dvSubtitlesOnly = false;
+   //! Hades: the debug information of the player was over the picture of the last frame drawn
+   //! (SetGuiPassDebug()), taken to be until a frame says otherwise
+   bool m_guiPassDebug = true;
+@@ -2277,6 +2295,7 @@ private:
+     unsigned int coverSupposed = 0;
+     unsigned int prepared = 0;
+     unsigned int flushes = 0;
++    CDVAhead::WaitStats waited;
+     unsigned int late = 0; //!< presentations that took more than 1.5 refresh periods
+     //! of the frames shown, the refreshes that kept the picture on the screen instead of drawing
+     //! it again (KeepDVBridgeFrame())
+@@ -2550,6 +2569,7 @@ private:
+   bool LatencyOn();
+   std::string m_latencyAppliedName; //!< what the correction taken last was for ...
+   int m_latencyApplied = 0; //!< ... and how many periods
++  bool m_latencyMatched = false; //!< the two native ways agreed when frames ahead resumed
+   bool m_latencyAround = false; //!< ... without the clock sync: half a period less (told)
+   //! ... and, for the render manager's call at every frame, the mode and way it last asked for and
+   //! their name
+@@ -2633,6 +2653,7 @@ private:
+     //! transport it went out in): what it counts for (CDVStepDown::Presented())
+     unsigned int ladder = 0;
+     bool measured = false; //!< without GUI elements, its picture not standing still
++    bool subtitlesOnly = false; //!< a playing picture with only subtitles over it
+     //! Hades: with GUI elements, as DVGpuTimer::gui, and the level of the conversion under the GUI
+     //! it was drawn at: what CDVGuiLevel::Presented() is told
+     bool gui = false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+index 238f5932e3f47d114a78c103046ca2b0fcf939fa..c8e8b153e2779a826b5d4aa61d68d7ea0195cfd1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+@@ -225,8 +225,12 @@ bool CWinSystemGbmGLESContext::UploadStereoEyes(const VideoHalves& halves,
+ {
+   if (!m_stereoPartsHeld || m_stereoRole != S::Role::NONE || !PartCopyAvailable())
+     return false;
++  const uint64_t before = m_stereoUpload.Transfers();
+   const bool failed = m_stereoUpload.Failed();
+   const bool ready = m_stereoUpload.Prepare(m_stereoParts, halves, serial, epoch, video, eyes);
++  const uint64_t transfers = m_stereoUpload.Transfers();
++  if (ready && transfers != before && (transfers == 1 || transfers % 480 == 0))
++    CLog::Log(LOGINFO, "3D video: {} stereo pairs uploaded directly", transfers);
+   if (!failed && m_stereoUpload.Failed())
+     CLog::Log(LOGWARNING,
+               "3D video: could not upload both views directly, using the packed picture for this "
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index 191897b96b2a42ac2d437cb15285a739c72b1dd8..069dbc5e3d94574f94e6222d997fe63c4cded869 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -132,6 +132,11 @@ void CDRMAtomic::LogDVFailure(const char* stage, int error)
+   }
+ }
+ 
++bool CDRMAtomic::VideoBufferQueued() const
++{
++  return m_video_plane && RequestValue(m_video_plane, "FB_ID").value_or(0) != 0;
++}
++
+ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool videoLayer, bool strict)
+ {
+   CDRMCrtc* oldCrtc = m_old_crtc;
+@@ -252,6 +257,7 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+                                        m_moveLeftKept, true,
+                                        m_moveKeepMode.value_or(KEEP_OUTPUTS::KeepMode::UNTOUCHED));
+ 
++  const auto retiring = m_retiredVideoLayer.lock();
+   if (m_old_crtc != nullptr)
+   {
+     if (m_old_crtc->GetId() != m_crtc->GetId() && !leftStays)
+@@ -267,6 +273,8 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+         continue;
+       if (m_video_plane != nullptr && m_video_plane->GetId() == plane->GetId())
+         continue;
++      if (retiring && retiring->plane == plane->GetId())
++        continue;
+ 
+       uint64_t planeid = plane->GetPropertyValue("CRTC_ID").value_or(0);
+       if (planeid == m_crtc->GetId() || planeid == m_old_crtc->GetId())
+@@ -409,6 +417,28 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+     AddProperty(m_gui_plane, "CRTC_ID", 0);
+   }
+ 
++  // Hand off old direct scanout in the commit that actually replaces it.
++  // A menu redraw while waiting for another direct picture does not count.
++  bool replaced = false;
++  if (retiring)
++  {
++    const bool direct = videoLayer && VideoBufferQueued();
++    replaced = direct || !m_active || (rendered && (!m_gui_plane || !m_video_plane));
++    if (replaced)
++    {
++      if (rendered && !RequestValue(outputPlane, "FB_ID").value_or(0))
++        return reject();
++      for (const auto& plane : m_planes)
++      {
++        if (retiring->plane != plane->GetId() || (rendered && plane.get() == outputPlane) ||
++            (direct && plane.get() == m_video_plane))
++          continue;
++        if (!AddProperty(plane.get(), "FB_ID", 0) || !AddProperty(plane.get(), "CRTC_ID", 0))
++          return reject();
++      }
++    }
++  }
++
+   // Hades: an output of this device whose sound is in use now, which Kodi turned off before, is lit
+   // again in a commit that changes a mode anyway, never in one of its own: not one of native Dolby
+   // Vision (strict), nor a move, nor one whose request could not be made whole
+@@ -807,6 +837,11 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   if (!fellBack && m_req->Value(m_connector, "Colorspace"))
+     m_bt2020RefusalSaid = false;
+   FinishRequest(true);
++  if (replaced && !fellBack)
++  {
++    m_retiredVideoLayer.reset();
++    retiring->bridge.reset();
++  }
+   return true;
+ }
+ 
+@@ -1379,7 +1414,7 @@ bool CDRMAtomic::FlipPageTransactional(struct gbm_bo* bo, bool modeset, bool* ah
+   // amdgpu before DCN 3.2 resets every plane of a commit that allows a modeset
+   // (should_reset_plane()), a full update that takes a second refresh period.
+   int flags = modeset || m_need_modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0;
+-  if (wanted && !flags)
++  if (wanted && !flags && m_retiredVideoLayer.expired())
+   {
+     flags = DRM_MODE_ATOMIC_NONBLOCK;
+     *ahead = true;
+@@ -1704,7 +1739,7 @@ void CDRMAtomic::FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, boo
+       return;
+     }
+ 
+-    if (async && !modeset)
++    if (async && !modeset && m_retiredVideoLayer.expired())
+       flags |= DRM_MODE_ATOMIC_NONBLOCK;
+   }
+ 
+@@ -1724,7 +1759,9 @@ void CDRMAtomic::FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, boo
+ bool CDRMAtomic::CommitDue() const
+ {
+   const auto now = std::chrono::steady_clock::now();
+-  return (m_active && m_modesetRetry.Due(now)) || (m_otherOutputsOff && now >= *m_otherOutputsOff);
++  const bool waiting = !m_retiredVideoLayer.expired() && (!m_gui_plane || !m_video_plane);
++  return (m_active && (m_modesetRetry.Due(now) || waiting)) ||
++         (m_otherOutputsOff && now >= *m_otherOutputsOff);
+ }
+ 
+ void CDRMAtomic::SettleModeset(bool accepted, CModesetRetry::Clock::time_point now)
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index 24277ac14e59f7e94ddb36c6af937a33be125feb..ab0c629fc5ecb6067656ab416dda0bcd4c7fbd3e 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -16,6 +16,7 @@
+ #include "utils/log.h"
+ #include "utils/DVBridgeDiagnosticState.h"
+ #include "windowing/gbm/RefreshGrid.h"
++#include "windowing/gbm/VideoLayerBridge.h"
+ 
+ #include <chrono>
+ #include <cstdint>
+@@ -42,6 +43,12 @@ public:
+   CDRMAtomic() = default;
+   ~CDRMAtomic() override;
+   void FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async) override;
++  //! The window owns the bridge and the bridge owns DRM. Do not create a cycle.
++  void RetireVideoLayer(const std::shared_ptr<RetiredVideoLayer>& layer)
++  {
++    m_retiredVideoLayer = layer;
++  }
++  bool VideoBufferQueued() const;
+   bool SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo) override;
+   bool SetActive(bool active) override;
+   //! The CRTC is meant to be on (false while DPMS keeps the display off).
+@@ -359,6 +366,7 @@ private:
+   KODI::WINDOWING::GBM::CRefreshGrid m_refreshGrid;
+   int m_refreshFence{-1};
+   bool m_bufferTaken = true; //!< Hades: see LastBufferTaken()
++  std::weak_ptr<RetiredVideoLayer> m_retiredVideoLayer;
+   std::optional<int> m_hdr10PlusTestError; //!< Hades: see TakeHDR10PlusTestError()
+   //! Hades: a request that changes the colour tag of the output to BT.2020 (Colorspace
+   //! BT2020_RGB), refused: kodi.log says so, and whether the same request with the tag that the

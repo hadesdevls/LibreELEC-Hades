@@ -12,8 +12,13 @@ FILES = ['addons/skin.estuary/xml/DialogPlayerProcessInfo.xml', 'addons/skin.est
          'addons/resource.language.en_gb/resources/strings.po',
          'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', 'xbmc/windowing/gbm/WinSystem' + 'Gbm.cpp',
          'xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp',
-         'xbmc/utils/PlaybackWatch.cpp', 'xbmc/dialogs/HadesPanelActions.cpp'] + \
+         'xbmc/utils/PlaybackWatch.cpp', 'xbmc/dialogs/HadesPanelActions.cpp',
+         'xbmc/guilib/GUIHadesRoomControl.cpp', 'xbmc/utils/EngineNowText.cpp', 'xbmc/dialogs/GUIDialogHadesNext.cpp'] + \
         ['addons/skin.estuary/language/resource.language.%s/strings.po' % l for l in ('en_gb', 'es_es', 'es_ar', 'es_mx')]
+# the variables of the skin of Hades, which has the same pages
+HADES = os.path.join(os.path.dirname(os.path.abspath(VAL[:-1] if VAL.endswith('/') else VAL)),
+                     '../../../packages/mediacenter/kodi-theme-Hades/overlay/xml/Variables.xml')
+H = 'hades-variables.xml'
 
 
 def fresh():
@@ -22,6 +27,7 @@ def fresh():
     for f in FILES:
         os.makedirs(os.path.dirname(TMP + f), exist_ok=True)
         shutil.copy(SRC + f, TMP + f)
+    shutil.copy(HADES, TMP + H)
 
 
 def edit(f, old, new, count=1):
@@ -32,7 +38,7 @@ def edit(f, old, new, count=1):
 
 
 def run():
-    r = subprocess.run([sys.executable, VAL, TMP], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, VAL, TMP], capture_output=True, text=True, env={**os.environ, 'HADES_SKIN_VARIABLES': TMP + H})
     return r.returncode, r.stdout
 
 
@@ -44,6 +50,9 @@ rc, out = run()
 print('unbroken copy: rc=%d %s' % (rc, out.strip().splitlines()[-1] if out.strip() else ''))
 bad = 0 if rc == 0 else 1
 mutants = [
+    ('a file without its FEL layer told as a frame that waits for it',
+     lambda: edit(V, 'fel_gone)">$LOCALIZE[67563]', 'fel_gone)">$ADDON[skin.estuary 52716]'),
+     'Estuary does not explain a file without its FEL layer'),
     ('a decoded MEL with no residual counted as reconstructed',
      lambda: edit(V, 'MEL)">BL (MEL, $ADDON[skin.estuary 51962])', 'MEL)">BL + EL (MEL)'),
      "Estuary HadesDVLayersVar for 'MEL'"),
@@ -107,7 +116,7 @@ mutants = [
     ('a broken XML', lambda: edit(D, '</window>', '</windo>')),
     ('an include that does not exist', lambda: edit(D, '<include content="HadesPanelNote">', '<include content="HadesPanelNoNote">')),
     ('a Spanish string left out', lambda: edit('addons/skin.estuary/language/resource.language.es_es/strings.po', 'msgstr "Altavoces"', 'msgstr ""')),
-    ('a Spanish string that writes vídeo for a Latin American one', lambda: edit('addons/skin.estuary/language/resource.language.es_mx/strings.po', 'msgstr "Altavoces"', 'msgstr "Altavoces del vídeo"')),
+    ('a Spanish string that writes vídeo for a Latin American one', lambda: edit('addons/skin.estuary/language/resource.language.es_mx/strings.po', 'msgstr "Bocinas"', 'msgstr "Bocinas del vídeo"')),
     ('English with a translation', lambda: edit('addons/skin.estuary/language/resource.language.en_gb/strings.po', 'msgid "Speakers"\nmsgstr ""', 'msgid "Speakers"\nmsgstr "x"')),
     ('a string that no file uses', lambda: edit(V, '$ADDON[skin.estuary 52811]', '$ADDON[skin.estuary 52810]')),
     # (issue #25: native Dolby Vision Low-Latency shown as TV-led; each must fail for that reason)
@@ -122,6 +131,12 @@ mutants = [
     ('the bitrate of the video of now without its row', lambda: edit(D, 'Property(hades.video.bitrate)', 'Property(hades.video.avgbitrate)', 100), 'Estuary: page 5557 does not show hades.video.bitrate'),
     ('the bitrate of the sound of now without its row', lambda: edit(D, 'Property(hades.audio.bitrate)', 'Property(hades.audio.rate)', 100), 'Estuary: page 5558 does not show hades.audio.bitrate'),
     ('the Output row of Standard without TV-led', lambda: edit(V, '<value condition="String.IsEqual(Window(Home).Property(hades.dv.state),native)">$ADDON[skin.estuary 52780]</value>', '<value condition="String.IsEqual(Window(Home).Property(hades.dv.state),native)">$ADDON[skin.estuary 52781]</value>'), 'the check of Low-Latency sees nothing'),
+    # (the panel over Home: the codec of what a list has in focus, or nothing before the comma)
+    ('the codec of what a list has in focus', lambda: edit(V, '<value>$VAR[HadesFilmCodecVar]$INFO', '<value>$VAR[VideoCodecVar]$INFO'), '$VAR[VideoCodecVar] asks ListItem.'),
+    ('the codec of the subtitles over the video alone', lambda: edit(V, '$VAR[HadesFilmSubtitleCodecVar, (,)]', '$VAR[SubtitleCodecVar, (,)]', 2), '$VAR[SubtitleCodecVar] asks Window.IsActive(fullscreenvideo)'),
+    ('the codec of what a list has in focus, in the skin of Hades', lambda: edit(H, '<value>$VAR[HadesFilmSoundCodecVar]</value>', '<value>$VAR[AudioCodecVar]</value>'), 'the skin of Hades: $VAR[AudioCodecVar] asks ListItem.'),
+    ('the resolution of what a list has in focus, in the skin of Hades', lambda: edit(H, '$VAR[HadesFilmResolutionVar]', '$VAR[VideoResolutionTypeVar]', 2), 'the skin of Hades: $VAR[VideoResolutionTypeVar] asks'),
+    ('the line of the film that begins with a comma', lambda: edit(V, 'VideoPlayer.VideoCodec)">$INFO[Window(Home).Property(hades.video.bitrate),, Mb/s]', 'VideoPlayer.VideoCodec)">$INFO[Window(Home).Property(hades.video.bitrate),$COMMA , Mb/s]'), 'begins with a comma'),
 ]
 # (a mutant may name a text that its failure must have: it fails for that reason, not for another)
 for name, fn, *reason in mutants:

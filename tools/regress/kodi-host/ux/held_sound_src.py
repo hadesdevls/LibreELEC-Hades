@@ -68,7 +68,25 @@ for name in ('GUIBaseContainer', 'GUIPanelContainer'):
     render = body(source, 'void C' + name + '::Render()')
     need(ordered(render, 'SetClipRegion(', 'RenderItem(', 'enderItems.empty())' if name == 'GUIBaseContainer' else
                  'renderitems.empty())', 'DrawHeldSound();', 'RestoreClipRegion()'), name + ' samples a drawn row')
+    if name == 'GUIPanelContainer':
+        need(ordered(render, 'm_heldSound.Pending() && !renderitems.empty()', 'DrawHeldSound();',
+                     'focusedItem ? focusedItem->GetFocusedLayout() : nullptr;',
+                     'bool rendered = layout != nullptr;',
+                     'if (layout && !layout->GetRenderRegion().IsEmpty())',
+                     'rendered = layout->GetRenderRegion().Intersects(gfx.GenerateAABB(gfx.GetClipRegion()));',
+                     'm_heldSound.PanelFocus(rendered, begin,',
+                     'begin + m_focusedLayout->Size(m_orientation)', 'vertical ? m_height : m_width',
+                     'if (!m_scroller.IsScrolling())',
+                     'm_heldSound.LimitFocusWait(CTimeUtils::GetFrameTime(), m_scroller.GetDuration());',
+                     'RestoreClipRegion()'), 'only one focused tile inside the panel')
     if name == 'GUIBaseContainer':
+        need(ordered(render, 'DrawHeldSound();',
+                     'ControlType == GUICONTAINER_LIST && m_heldSound.MovesCursorAndOffset()',
+                     'm_heldSound.PanelFocus(focusedItem && focusedItem->GetFocusedLayout(), begin,',
+                     'begin + m_focusedLayout->Size(m_orientation)', 'vertical ? m_height : m_width',
+                     'if (!m_scroller.IsScrolling())',
+                     'm_heldSound.LimitFocusWait(CTimeUtils::GetFrameTime(), m_scroller.GetDuration());',
+                     'RestoreClipRegion()'), 'combined cursor and offset changes in a normal list')
         # the row there will be when the click is heard, behind what the audio engine has queued
         need(ordered(body(source, 'void CGUIBaseContainer::DrawHeldSound()'), 'if (!m_heldSound.Pending())',
                      'ae->GetSoundDelay()', 'm_heldSound.Draw(SoundPosition(),', 'm_scroller.GetValueAhead(',

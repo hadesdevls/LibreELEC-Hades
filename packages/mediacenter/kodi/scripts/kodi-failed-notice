@@ -27,8 +27,10 @@
 # The diagnostics are turned on by this, at the first such notice (hades-diag, switch.sh on by-itself): what happened
 # is saved without taking the drive to another computer to rename a file on it. Nothing leaves the drive, and the
 # notice says so. They are turned off again by the first Kodi that runs for a minute, unless a person asked for them
-# meanwhile. Whoever does not want that deletes DIAG-OFF.TXT from the boot partition: without that file they are only
-# turned on by a person.
+# meanwhile. In a version that has just been installed and never showed its interface (hades-trial), the notice says that
+# the version before comes back, and the computer starts again by itself, once or twice, until it does.
+# Whoever does not want the diagnostics on by themselves deletes DIAG-OFF.TXT from the boot partition: without that file
+# they are only turned on by a person.
 #   kodi-failed-notice start   (ExecStartPre: when Kodi starts)
 #   kodi-failed-notice note    (ExecStartPost: next to Kodi, which does not wait for it)
 #   kodi-failed-notice stop    (ExecStopPost: reads SERVICE_RESULT, EXIT_CODE and EXIT_STATUS from systemd)
@@ -37,6 +39,7 @@ TTY=/dev/tty1
 FUNCTIONS=/usr/lib/libreelec/functions
 DIAG=/usr/lib/hades-diag/switch.sh
 DIAG_MINE=/storage/.cache/hades-diag/on-by-itself
+TRIAL=/usr/lib/libreelec/hades-trial
 FLASH=/flash
 # (these two in a folder of their own: hades-rescue.service sees it, and nothing else of /run)
 STARTED=/run/kodi-failed-notice/start
@@ -131,7 +134,7 @@ if drive_gone; then
         printf '%s\n' "${line}"
       done <${DRIVE}.text
     else
-      printf '    LibreELEC Hades cannot go on: its drive stopped answering\n%s\n' "${name:+    ${name}
+      printf '    LibreELEC Hades cannot continue: its drive stopped responding\n%s\n' "${name:+    ${name}
 }"
       printf '    Check how it is connected. For a USB drive, another USB port may help.\n'
       printf '    Then restart the PC with Ctrl+Alt+Del or with its power button.\n'
@@ -187,14 +190,30 @@ elif [ ${n} = ${SHOW_AT} ]; then
   fi
 fi
 
+# a version on trial: the one before is on its way back (asked once in a start), and Kodi is not tried again in this one
+back=""
+if [ ${n} = ${SHOW_AT} ] && [ -f ${TRIAL} ] && said="$(sh ${TRIAL} failed 2>&1)"; then
+  back=yes
+  echo "kodi-failed-notice: ${said}"
+  systemctl --no-block stop kodi.service
+  systemctl --no-block start hades-trial-restart.service
+fi
+
 . ${FUNCTIONS}
 lang=$(screen_lang)
 screen_new side "${lang}"
 screen_line title 34757
-screen_line line 34758
-screen_line card again plain
-screen_line cardtitle 34759
-screen_line cardline 34760
+if [ -n "${back}" ]; then
+  screen_line line 35209
+  screen_line card again on
+  screen_line cardtitle 35208
+  screen_line cardline 35210
+else
+  screen_line line 34758
+  screen_line card again plain
+  screen_line cardtitle 34759
+  screen_line cardline 34760
+fi
 if [ ${diag} = on ]; then
   screen_line card report plain
   screen_line cardtitle 34761
@@ -227,10 +246,17 @@ told=$(screen_told)
 {
   printf '\033[2J\033[H\n\n'
   screen_say "${told}" 34757
-  screen_say "${told}" 34758
-  printf '\n'
-  screen_say "${told}" 34759
-  screen_say "${told}" 34760
+  if [ -n "${back}" ]; then
+    screen_say "${told}" 35209
+    printf '\n'
+    screen_say "${told}" 35208
+    screen_say "${told}" 35210
+  else
+    screen_say "${told}" 34758
+    printf '\n'
+    screen_say "${told}" 34759
+    screen_say "${told}" 34760
+  fi
   printf '\n'
   if [ ${diag} = on ]; then
     screen_say "${told}" 34761

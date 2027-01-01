@@ -19,6 +19,12 @@ case $kind in
   tsan) san="-fsanitize=thread" ;;
   *) echo "engine_build.sh: no sanitizer $kind"; exit 2 ;;
 esac
+# Linking compressed objects alone expands their debug sections again.
+case ${REGRESS_AUDIO_COMPRESS_DEBUG-0} in
+  0) compile_debug=-g; link_debug=() ;;
+  1) compile_debug="-g -gz=zlib"; link_debug=(-Wl,--compress-debug-sections=zlib) ;;
+  *) echo "engine_build.sh: REGRESS_AUDIO_COMPRESS_DEBUG must be 0 or 1" >&2; exit 2 ;;
+esac
 [ -f "${GTO:-}/main.o" ] && [ -f "$GTO/gtest-all.o" ] || { echo "engine_build.sh: no googletest objects in GTO"; exit 2; }
 [ -f "${FMT:-}/fmt/format.h" ] || { echo "engine_build.sh: no fmt headers in FMT"; exit 2; }
 mkdir -p "$D/o" "$D/gen/settings"
@@ -62,8 +68,8 @@ for s in Engines/ActiveAE/ActiveAE.cpp Engines/ActiveAE/ActiveAESink.cpp Engines
   Sinks/AESinkNULL.cpp Utils/AEUtil.cpp Utils/AEChannelInfo.cpp Utils/AEStreamInfo.cpp Utils/AEBitstreamPacker.cpp \
   Utils/AEPeqControl.cpp Utils/AEPeqDesign.cpp Utils/AEPeqImport.cpp Utils/AEPeqProcessor.cpp \
   Utils/AEPeqStore.cpp Utils/AEPcmChain.cpp Utils/AEPcmFile.cpp Utils/AERoomConvolver.cpp \
-  Utils/AERoomDesign.cpp Utils/AERoomFile.cpp Utils/AERoomProcessor.cpp Utils/AESpeakers.cpp \
-  Utils/AEPackIEC61937.cpp Utils/AELimiter.cpp Utils/AEDeviceInfo.cpp Utils/PackerMAT.cpp; do
+  Utils/AEHead.cpp Utils/AERoomDesign.cpp Utils/AERoomFile.cpp Utils/AERoomProcessor.cpp Utils/AESoundMeter.cpp \
+  Utils/AESpeakers.cpp Utils/AEPackIEC61937.cpp Utils/AELimiter.cpp Utils/AEDeviceInfo.cpp Utils/PackerMAT.cpp; do
   echo "$AE/$s" >> "$list"
 done
 for s in commons/Exception.cpp utils/EndianSwap.cpp platform/linux/MemUtils.cpp utils/BitstreamReader.cpp \
@@ -86,12 +92,12 @@ I="$incs -I$gen -I$A/estubs -I$A/stubs -I$A -I$X -I$X/platform/linux -I$X/platfo
 cat > "$D/o/one.sh" << EOF
 #!/bin/bash
 n=\$(grep -n -x -F "\$1" "$list" | head -n 1 | cut -d: -f1)
-nice -n 19 \${RG_AUDIO_CCACHE:+"\$RG_AUDIO_CCACHE"} g++ -std=c++20 -O1 -g -w $san $defs -D__STDC_CONSTANT_MACROS -DFMT_HEADER_ONLY -DTARGET_POSIX -DTARGET_LINUX \
+nice -n 19 \${RG_AUDIO_CCACHE:+"\$RG_AUDIO_CCACHE"} g++ -std=c++20 -O1 $compile_debug -w $san $defs -D__STDC_CONSTANT_MACROS -DFMT_HEADER_ONLY -DTARGET_POSIX -DTARGET_LINUX \
   -D_LARGEFILE64_SOURCE -pthread $I -c "\$1" -o "$D/o/\$n.o" > "$D/o/\$n.log" 2>&1 || { echo "FAILED \$1"; cat "$D/o/\$n.log"; exit 1; }
 EOF
 ( cd "$cwd" && xargs -r -a "$list" -d '\n' -P "${RG_JOBS:-8}" -n 1 bash "$D/o/one.sh" ) || { echo "engine_build.sh: an object of the engine failed"; exit 1; }
 objs=$(seq 1 "$(wc -l < "$list")" | sed "s#.*#$D/o/&.o#")
 # shellcheck disable=SC2086
-g++ $san $objs "$GTO/main.o" "$GTO/gtest-all.o" -L"$FF/lib" -lavfilter -lavformat -lavcodec -lswresample -lavutil -lm \
+g++ $san "${link_debug[@]}" $objs "$GTO/main.o" "$GTO/gtest-all.o" -L"$FF/lib" -lavfilter -lavformat -lavcodec -lswresample -lavutil -lm \
   -lpthread -o "$D/t" || { echo "engine_build.sh: the link failed"; exit 1; }
 echo "engine_build.sh: $(wc -l < "$list") sources, $kind${defs:+,$defs}: $D/t"

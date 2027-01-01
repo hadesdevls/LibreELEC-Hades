@@ -75,7 +75,7 @@ def build(root, work, edits={}):
         declarations(root / 'utils/ExecString.h') +
         expression[expression.index('CExecString::CExecString('):] +
         'template<bool Replace>\n' +
-        extract((root / 'interfaces/builtins/GUIBuiltins.cpp').read_text(),
+        extract(read(root / 'interfaces/builtins/GUIBuiltins.cpp'),
                 'static int ActivateWindow('))
 
     provider = root / 'guilib/listproviders/DirectoryProvider.cpp'
@@ -109,9 +109,10 @@ def build(root, work, edits={}):
         extract(source, 'class CDirectoryJob : public CJob', '};') +
         (extract(source, 'bool ExecuteVideoRowAction(')
          if 'bool ExecuteVideoRowAction(' in source else '') +
+        extract(source, 'bool GoOn(') +
         ''.join(extract(source, name) for name in methods))
     binary = work / 'home_video_row'
-    subprocess.run(['g++', '-std=c++20', '-O1', '-pthread', '-Wall', '-Wextra',
+    subprocess.run(['g++', '-std=c++20', '-O0' if edits else '-O1', '-pthread', '-Wall', '-Wextra',
                     '-w' if edits else '-Werror',
                     '-Wno-unused-parameter', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=all', '-I', work,

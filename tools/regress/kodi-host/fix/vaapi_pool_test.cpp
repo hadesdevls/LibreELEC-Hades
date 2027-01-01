@@ -270,6 +270,7 @@ public:
   void* vadsp = nullptr;
   struct { unsigned videoSurface = 0; } procPic;
   struct { int iWidth = 1919, iHeight = 1079; } DVDPic;
+  uint64_t surfaces = 1;
 };
 } // namespace VAAPI
 
@@ -459,6 +460,25 @@ int main()
           "an overfull cache preserves every pin");
     Check(p.get(40) == extra && !d.layer && d.images == pins.size() * 2,
           "a hit retires overflow after the pins go away");
+  }
+  {
+    // The next episode, over the same renderer, in 17 surfaces of its own: nothing is left of the 17 before.
+    Pool p;
+    for (unsigned i = 0; i < 17; ++i)
+      p.get(i);
+    p.pins[0] = p.get(16);
+    p.picture.surfaces = 2;
+    auto* next = p.get(40);
+    Check(next && next != p.pins[0] && d.images == 4 && p.pins[0]->GetTextureY(),
+          "another video drops the textures of the one before, but for the picture shown");
+    p.pins[0] = next;
+    Check(p.get(40) == next && !d.layer && d.images == 2, "and that one too once the new one is shown");
+    for (unsigned i = 41; i < 57; ++i)
+      p.get(i);
+    bool good = d.images == 34;
+    for (unsigned i = 40; i < 57; ++i)
+      good &= p.get(i) && !d.layer;
+    Check(good && d.images == 34, "its own surfaces are imported once");
   }
   std::printf("VA pool: %u checks, %u failed\n", checks, errors);
   return errors ? 1 : 0;

@@ -12,11 +12,11 @@
  *    the nearest size and then the nearest rate;
  *  - nothing with the setting off, with a whitelist of the user, for native Dolby Vision, or without a size;
  *  - OfVideoSize() is Kodi's MatchesMode() (Resolution.cpp calls it): its tolerances;
- *  - (crash) with "Video at its own rate with VRR" the size wins (ChooseForVrr()): 1080p on the LG C5 at 1920x1080
+ *  - (crash) with "Match VRR to the video frame rate" the size wins (ChooseForVrr()): 1080p on the LG C5 at 1920x1080
  *    at 120 Hz, the G60SD at 359.986 Hz over FRL and 120 Hz over TMDS (no change to FRL for a video), 720p over FRL
  *    with none (its modes are under FRL_KEEP::MIN_KEPT_KHZ and would go over TMDS: no VRR), a 4K film and an
  *    unknown VRR range in the menus, NVKMS's 50 Hz, with the pixel clocks of the LG C5 and the G60SD;
- *  - (crash3) the G60SD with "Where the display has no mode at the video's rate": the decision asked twice (from the
+ *  - (crash3) the G60SD with "Only if no display mode matches": the decision asked twice (from the
  *    menus, then from 1920x1080 at 359.986 Hz, where Kodi's whitelist takes 1920x1080 at 59.940 Hz) stays VRR in
  *    1920x1080 at 359.986 Hz (VRR_VIDEO::KodiStays()); with VRR off, no change of size.
  *   g++ -std=c++20 -Wall -Wextra -Werror -I <kodi>/xbmc -o t video_size_test.cpp && ./t
@@ -164,7 +164,7 @@ int main()
   };
   const auto lgAt = [&lg](int w, int h, double hz, unsigned int kind = 0) { return Find(lg, w, h, hz, kind); };
   const auto lgMode = [&lg](int place) { return lg[static_cast<size_t>(place)]; };
-  // (crash, 1.1) "Adjust display resolution" with "Video at its own rate with VRR": the size wins (ChooseForVrr())
+  // (crash, 1.1) "Adjust display resolution" with "Match VRR to the video frame rate": the size wins (ChooseForVrr())
   {
     VrrLink frl; // the LG C5 (HDMI VRR 40 to 120 Hz), NVKMS, the menus at 4K 120 Hz over FRL
     frl.vrrMin = 40;
@@ -219,7 +219,7 @@ int main()
     Check(!VrrModeOk(noClock, frl), "a clock that is not known is not over the floor");
     Check(VrrModeOk(lgMode(lgAt(1920, 1080, 120.0)), frl), "1080p at 120 Hz carries VRR on the LG C5 over FRL");
   }
-  // (crash3) the Samsung Odyssey G60SD, "Adjust display resolution" with "Video at its own rate with VRR" at "Where the
+  // (crash3) the Samsung Odyssey G60SD, "Adjust display resolution" with "Match VRR to the video frame rate" at "Where the
   // display has no mode at the video's rate", the menus at 2560x1440 at 359.999 Hz over FRL, a 1080p film at 23.976 fps:
   // the decision of CResolutionUtils::ChooseBestResolution() asked twice, as Kodi asks it (when the video opens, from
   // the menus; once its first picture comes, from the mode on the output), with the modes of the display (modetest)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
-"""The clip of the frame packing card of "Check this setup" (hades-check-3d-sbs.mkv): a short 3D video at 1080p
+"""The clip of the frame packing card of "Check picture and sound" (hades-check-3d-sbs.mkv): a short 3D video at 1080p
 and 24000/1001 pictures a second, the format of a 3D Blu-ray, that Kodi plays as 3D and that LibreELEC Hades sends
 in HDMI frame packing where the display says it takes 3D (the HDMI vendor block of its EDID): every HDMI 1.4 display
 with 3D takes frame packing at 1080p24, so the card shows whether the driver took it, or what it went out as.

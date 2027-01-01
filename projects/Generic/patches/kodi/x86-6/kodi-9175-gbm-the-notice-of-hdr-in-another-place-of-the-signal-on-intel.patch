@@ -1,0 +1,633 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:09:49 +0000
+Subject: [PATCH] GBM: the notice of HDR in another place of the signal, on
+ Intel
+
+Some Sony TVs go back and forth between SDR and HDR during an HDR10 or
+HLG video while Intel graphics send the sound over the same HDMI port
+(issue 98). "Stop HDR from coming and going with sound (Intel)", off by
+default, offers three other places in the signal for the packet that
+announces HDR. The cause is not known, and no such TV has tried it yet.
+---
+ .../resources/strings.po                      |  30 ++++
+ system/settings/settings.xml                  |  32 ++++
+ xbmc/settings/DisplaySettings.cpp             |   5 +-
+ xbmc/settings/SettingConditions.cpp           |  10 ++
+ xbmc/windowing/WinSystem.h                    |   3 +
+ xbmc/windowing/gbm/CMakeLists.txt             |   1 +
+ xbmc/windowing/gbm/DisplayValues.h            |  13 +-
+ xbmc/windowing/gbm/HdrSlot.h                  | 141 ++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  13 ++
+ xbmc/windowing/gbm/WinSystemGbm.h             |   3 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 125 ++++++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   6 +
+ 12 files changed, 325 insertions(+), 57 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/HdrSlot.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 65a6f6b47b869dbad3f276dccd6953efe82d7802..25f439693405eb1e37d8abe88fe506231a0f0e48 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -37505,6 +37505,36 @@ msgctxt "#67564"
+ msgid "Waiting: frames are late, so nothing is measured yet."
+ msgstr ""
+ 
++#. Hades (3.1): setting (System > HDR), only on Intel graphics over HDMI: what to try on a TV that goes back and forth between SDR and HDR during HDR10 and HLG videos while the sound goes out over the same HDMI cable. Its values are #571 "Default" and #67567 to #67569
++#: system/settings/settings.xml
++msgctxt "#67565"
++msgid "Stop HDR from coming and going with sound (Intel)"
++msgstr ""
++
++#. Hades (3.1): help of setting #67565. "Way 1", "2" and "3" are its values #67567 to #67569
++#: system/settings/settings.xml
++msgctxt "#67566"
++msgid "For a TV that keeps switching between SDR and HDR during an HDR10 or HLG video, and stays in HDR when the sound is not sent over HDMI. It has been seen on some Sony TVs. Hades can place the packet that tells the TV that the video is HDR elsewhere in the HDMI signal; the picture is the same. Try method 1, then 2 and 3, during such a video: each one is applied at once, and the screen goes black for a moment. It is saved for each display. The first option changes nothing."
++msgstr ""
++
++#. Hades (3.1): a value of setting #67565: the first of three ways to try
++#: system/settings/settings.xml
++msgctxt "#67567"
++msgid "Method 1"
++msgstr ""
++
++#. Hades (3.1): a value of setting #67565: the second of three ways to try
++#: system/settings/settings.xml
++msgctxt "#67568"
++msgid "Method 2"
++msgstr ""
++
++#. Hades (3.1): a value of setting #67565: the third of three ways to try
++#: system/settings/settings.xml
++msgctxt "#67569"
++msgid "Method 3"
++msgstr ""
++
+ #. Hades (3.1): the sound in the analyser
+ #: xbmc/dialogs/GUIDialogHadesScopesSound.cpp
+ msgctxt "#67570"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index bca7162b95692cf9c1c9fa83d4d7131cd82ac761..45dffedea77cce8f9c4ea5ccc2a1f857cd7212b9 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6713,6 +6713,38 @@
+         <default>false</default>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: the slot of the HDR metadata over the HDMI port of Intel graphics (HdrSlot.h, hdmi_hdr_slot of
++           i915 and xe), for a TV that goes back and forth between SDR and HDR while sound goes out over HDMI:
++           shown where the driver has the choice and the display takes HDR; kept for each display -->
++      <setting id="videoscreen.hadeshdrslot" type="integer" label="67565" help="67566">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <dependencies>
++          <dependency type="visible">
++            <and>
++              <condition on="property" name="supportshdrslot"/>
++              <condition on="property" name="ishdrdisplay"/>
++            </and>
++          </dependency>
++        </dependencies>
++        <level>2</level>
++        <default>0</default>
++        <constraints>
++          <options>
++            <option label="571">0</option>
++            <option label="67567">1</option>
++            <option label="67568">2</option>
++            <option label="67569">3</option>
++          </options>
++        </constraints>
++        <control type="list" format="string">
++          <heading>67565</heading>
++        </control>
++      </setting>
+       <!-- Hades: the displays that the questions about it were answered for (never shown) -->
+       <setting id="videoscreen.hadeshdrgmpasked" type="string">
+         <requirement>HAVE_GBM</requirement>
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 88c0d82d52b143dbae461f712e64eadb644b2b31..4b9c3012b8ffb776b7affd3ba04413bee7ff5402 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -543,6 +543,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeshdrdeepcolour",
+     "videoscreen.hadesaviunderscan",
+     "videoscreen.hadeshdrgmp",
++    "videoscreen.hadeshdrslot",
+     // System > Television: what goes with each kind of film and with the PC (not the connection: below)
+     "videoscreen.hadestvmodesdr",
+     "videoscreen.hadestvmodehdr",
+@@ -710,8 +711,8 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     "videoscreen.hadestv",
+     "videoscreen.hadestvcontrols",
+     "videoscreen.hadestvcode",
+-    // (the head that the headphones play with, chosen by ear: an action, and it is kept as the equalizer is. The headphones
+-    // are off after the reset, above)
++    // (the head that the headphones play with, chosen by ear: an action, and it is kept as the equalizer is. The
++    // headphones are off after the reset, above)
+     "audiooutput.hadesears",
+     "videoscreen.hadesprojectortest",
+     "videoscreen.hadesprojectorcontrols",
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index a1a7a5e80c55abce8ae8cd6de287456f0db8d52f..942a7bd5af821ce770edabda7b579114953ea758 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -419,6 +419,15 @@ bool SupportsAviUnderscan(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsAviUnderscan();
+ }
+ 
++// Hades: the slot of the HDR metadata over HDMI on Intel graphics (windowing/gbm/HdrSlot.h)
++bool SupportsHdrSlot(const std::string& /*condition*/,
++                     const std::string& /*value*/,
++                     const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsHdrSlot();
++}
++
+ // Hades: an NVIDIA graphics card that the driver "nvidia" runs, for "Keep the graphics card at full
+ // speed while HD audio plays through" (GpuClockHold.h)
+ bool SupportsGpuClockHold(const std::string& /*condition*/,
+@@ -775,6 +784,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("supportshdrmorebits", SupportsHDRMoreBits);
+   m_complexConditions.try_emplace("supportshdrdeepcolour", SupportsHDRDeepColour);
+   m_complexConditions.try_emplace("supportsaviunderscan", SupportsAviUnderscan);
++  m_complexConditions.try_emplace("supportshdrslot", SupportsHdrSlot);
+   m_complexConditions.try_emplace("supportsgpuclockhold", SupportsGpuClockHold);
+   m_complexConditions.try_emplace("supportsdvhdmi14b", SupportsDVHdmi14bChoice);
+   m_complexConditions.try_emplace("supportsdvconverter", SupportsDVConverterChoice);
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index a039976977ee0d05d6f838333399d5cd9a1e4845..225337a219563b3a6550b3ecb05f74a0c3bb9d7c 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -223,6 +223,9 @@ public:
+   //! Hades: "underscanned" in the AVI InfoFrame of every picture can be asked of the driver
+   //! (nvidia-modeset.hades_avi_underscan)
+   virtual bool SupportsAviUnderscan() const { return false; }
++  //! Hades: the slot of the HDR metadata over HDMI can be asked of the driver (i915 and xe:
++  //! hdmi_hdr_slot)
++  virtual bool SupportsHdrSlot() const { return false; }
+   //! \brief Hades: the display asks for the older Dolby Vision signalling, the HDMI 1.4b vendor
+   //! InfoFrame, which native output sends only where the user turns it on: the setting for it is
+   //! shown.
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index 33cd78ef05439d4de705db136f514e124cf9db50..b9b2898674fcf5a112c12bc91cb6a8c8e02f7418 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -55,6 +55,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       SdrAsHdr10.h
+                       EdidReturn.h
+                       HdrMoreBits.h
++                      HdrSlot.h
+                       DVEngineSettings.h
+                       DVPathChoice.h
+                       ProfileMapping.h
+diff --git a/xbmc/windowing/gbm/DisplayValues.h b/xbmc/windowing/gbm/DisplayValues.h
+index 5621272d229367848219357ce9aba9e79a4ba89b..9e185a0366d99fdd0aa111a90335a7d051b9893b 100644
+--- a/xbmc/windowing/gbm/DisplayValues.h
++++ b/xbmc/windowing/gbm/DisplayValues.h
+@@ -24,10 +24,10 @@
+  *        and the fine adjustment of each.
+  *
+  * The settings show those of the display that is connected. For one not seen before, what is made by hand for one display
+- * alone (the fine adjustment, its greys, its colours, its shape) starts at nothing, and what the user declares of a display (its
+- * light, its black...) stays as the settings have it, which is what they did before; from then on it is its own. The first
+- * time, with nothing kept, all of it is of the display in use: nothing changes for who has one. Pure logic: a host test
+- * runs it (tools/regress of LibreELEC, kodi-host: display_values_test.cpp).
++ * alone (the fine adjustment, its greys, its colours, its shape, the slot of its HDR metadata) starts at nothing, and what
++ * the user declares of a display (its light, its black...) stays as the settings have it, which is what they did before;
++ * from then on it is its own. The first time, with nothing kept, all of it is of the display in use: nothing changes for
++ * who has one. Pure logic: a host test runs it (tools/regress of LibreELEC, kodi-host: display_values_test.cpp).
+  */
+ namespace KODI::WINDOWING::GBM::DISPLAY_VALUES
+ {
+@@ -42,9 +42,9 @@ struct Entry
+   bool own;
+ };
+ 
+-inline const std::array<Entry, 22>& Entries()
++inline const std::array<Entry, 23>& Entries()
+ {
+-  static constexpr std::array<Entry, 22> entries{{
++  static constexpr std::array<Entry, 23> entries{{
+       {"videoscreen.hadesfinesdr", true},
+       {"videoscreen.hadesfinehdr", true},
+       {"videoscreen.hadesgreysdr", true},
+@@ -57,6 +57,7 @@ inline const std::array<Entry, 22>& Entries()
+       {"videoscreen.hadesedgeleft", true},
+       {"videoscreen.hadesedgeright", true},
+       {"videoscreen.hadesscreendv", true},
++      {"videoscreen.hadeshdrslot", true},
+       {"videoscreen.hadesdvhdr10peak", false},
+       {"videoscreen.hadesdvhdr10black", false},
+       {"videoscreen.hadesdvhdr10gamut", false},
+diff --git a/xbmc/windowing/gbm/HdrSlot.h b/xbmc/windowing/gbm/HdrSlot.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..35e8453710ede9a085714956fbea895226f0e8bf
+--- /dev/null
++++ b/xbmc/windowing/gbm/HdrSlot.h
+@@ -0,0 +1,141 @@
++/*
++ *  Copyright (C) 2026-present Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: the slot of the HDMI port in which Intel graphics send the HDR metadata of HDR10 and HLG
++// (videoscreen.hadeshdrslot, as the driver does it by default; kept for each display,
++// DisplayValues.h). Some Sony TVs go back and forth between SDR and HDR for as long as sound goes
++// out over the same HDMI port, on Alder Lake, Arrow Lake and Lunar Lake, although the registers hold
++// the packet all that time; the packet of Dolby Vision, which goes in another slot, does reach them
++// with the same sound (issue 98). Why is not known, nor which slot helps: that is for the person in
++// front of such a TV to see.
++//
++// i915 and xe have the choice as a parameter of their own, hdmi_hdr_slot, which counts from the next
++// start of HDR or the next mode. This writes it a moment after Kodi's start (the module starts with
++// it at 0 at each boot) and after each change of the setting; where HDR goes out over HDMI then, the
++// output is turned off and on so that it goes out in that slot now. Display version 9 (HD and UHD
++// 6xx) has no slot of its own for it, and its own setting (videoscreen.hadeshdrgmp).
++//
++// The decision is pure: a test runs it on the host.
++
++#include <fstream>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include <unistd.h>
++
++namespace KODI::WINDOWING::GBM::HDR_SLOT
++{
++//! The setting (here, not in Settings.h: only the window system of GBM reads it)
++inline constexpr const char* SETTING = "videoscreen.hadeshdrslot";
++
++//! The values of the setting and of the parameter: the slot of its own, that of the gamut metadata,
++//! that of the name of the source, that of the vendor's packet (the driver takes the second where
++//! something else needs this one)
++inline constexpr int OWN = 0;
++inline constexpr int LAST = 3;
++
++//! How long after Kodi's first frame, or the first frame after a change of the setting, the output
++//! is set again for it: what was changing has settled
++inline constexpr int LOOK_AFTER_MS = 1000;
++
++//! The parameter of the driver of the output; empty for one that has no such choice
++inline std::string Parameter(std::string_view driver)
++{
++  if (driver != "i915" && driver != "xe")
++    return "";
++  return "/sys/module/" + std::string(driver) + "/parameters/hdmi_hdr_slot";
++}
++
++//! The value of the parameter as the kernel prints it; nothing for any other text
++constexpr std::optional<int> ValueOf(std::string_view text)
++{
++  if (text.size() != 1 || text[0] < '0' || text[0] > '0' + LAST)
++    return std::nullopt;
++  return text[0] - '0';
++}
++
++//! An HDMI connector ("HDMI-A"): over DisplayPort the packet is another one
++constexpr bool IsHdmi(std::string_view connector)
++{
++  return connector.starts_with("HDMI");
++}
++
++/*!
++ * \brief The setting is shown
++ * \param writable the driver in use has the parameter, writable
++ * \param connector the type of the connector of the output
++ * \param displayVersion9 the connector names the choice of display version 9 (i915.hdmi_hdr_gmp)
++ */
++constexpr bool Offered(bool writable, std::string_view connector, bool displayVersion9)
++{
++  return writable && IsHdmi(connector) && !displayVersion9;
++}
++
++enum class Act
++{
++  NOTHING, //!< the parameter is as the setting wants it, or the driver in use has none
++  WRITE, //!< written; it goes out with the next start of HDR
++  WRITE_AND_SET_AGAIN, //!< written, and the output turned off and on so that it goes out now
++};
++
++/*!
++ * \param parameter the parameter now; nothing where the driver in use has none, or it says another
++ *        value
++ * \param wanted the setting
++ * \param hdrOut HDR metadata go out over HDMI now
++ */
++constexpr Act Decide(std::optional<int> parameter, int wanted, bool hdrOut)
++{
++  if (!parameter || *parameter == wanted || wanted < OWN || wanted > LAST)
++    return Act::NOTHING;
++  return hdrOut ? Act::WRITE_AND_SET_AGAIN : Act::WRITE;
++}
++
++//! What the log calls a slot
++constexpr const char* Name(int slot)
++{
++  switch (slot)
++  {
++    case 1:
++      return "that of the gamut metadata";
++    case 2:
++      return "that of the name of the source";
++    case 3:
++      return "that of the vendor's packet, where it is free";
++    default:
++      return "their own";
++  }
++}
++
++inline bool Writable(const std::string& parameter)
++{
++  return !parameter.empty() && access(parameter.c_str(), W_OK) == 0;
++}
++
++//! The parameter now: nothing where the driver in use has none
++inline std::optional<int> Read(const std::string& parameter)
++{
++  if (!Writable(parameter))
++    return std::nullopt;
++  std::ifstream in(parameter);
++  std::string text;
++  in >> text;
++  return ValueOf(text);
++}
++
++inline bool Write(const std::string& parameter, int slot)
++{
++  std::ofstream out(parameter);
++  out << slot;
++  out.close();
++  return static_cast<bool>(out);
++}
++} // namespace KODI::WINDOWING::GBM::HDR_SLOT
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 24891e69bad0e20986fa6c270bf167c5e8ce8406..be9db8d22655e00ceda05c298a2e58773298c46f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -11,6 +11,7 @@
+ #include "AviUnderscan.h" // (Hades)
+ #include "EdidReturn.h" // (Hades)
+ #include "HdrMoreBits.h" // (Hades)
++#include "HdrSlot.h" // (Hades)
+ 
+ #include "GBMDPMSSupport.h"
+ #include "ModeListRefresh.h"
+@@ -750,6 +751,10 @@ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& sett
+     m_displayLutsShown = key;
+     return;
+   }
++  // Hades: the slot of the HDR metadata over HDMI on Intel graphics, as the setting now says: written to the driver and
++  // sent from a frame a moment later (CWinSystemGbmGLESContext::LookForHdrSlot()), and noted for the display (below)
++  if (setting && setting->GetId() == HDR_SLOT::SETTING)
++    m_hdrSlotLook = true;
+   // Hades (3.0): what the settings say of the display is that of the display in use (DisplayValues.h), and the picture by
+   // hand goes on the picture of now
+   if (setting && (DISPLAY_VALUES::EntryOf(setting->GetId()) || IsPictureByHand(setting->GetId())))
+@@ -10475,6 +10480,14 @@ bool CWinSystemGbm::SupportsAviUnderscan() const
+   return AVI_UNDERSCAN::Supported();
+ }
+ 
++bool CWinSystemGbm::SupportsHdrSlot() const
++{
++  CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  return connector &&
++         HDR_SLOT::Offered(HDR_SLOT::Writable(HDR_SLOT::Parameter(m_rgbRangeDriver)),
++                           connector->GetType(), OffersBootOption("videoscreen.hadeshdrgmp"));
++}
++
+ void CWinSystemGbm::ApplyHdrMoreBits()
+ {
+   using namespace HDR_MORE_BITS;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 454cc4f13574eb1643677551bd8866309ebb98e9..775d4e7c9f13a537efdb4c8344db2a3dbf376858 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -432,6 +432,7 @@ public:
+   bool SupportsHDRMoreBits() const override; // (Hades: HdrMoreBits.h)
+   bool SupportsHDRDeepColour() const override; // (Hades: HdrMoreBits.h)
+   bool SupportsAviUnderscan() const override; // (Hades: AviUnderscan.h)
++  bool SupportsHdrSlot() const override; // (Hades: HdrSlot.h)
+   //! Hades: what is known with certainty of the depth of the link with HDR10 on in the mode of
+   //! this resolution, on this display, with the settings as they are now (WholeMultiple.h): for
+   //! the whole-number multiples of the frame rate in the whitelist. Any thread.
+@@ -717,6 +718,8 @@ protected:
+   //! from PresentRender(), at Kodi's start and after each change of the setting (OnSettingChanged(),
+   //! which can run on another thread)
+   std::atomic<bool> m_aviUnderscanLook{true};
++  //! ... and, likewise, the slot of the HDR metadata over HDMI on Intel graphics (HdrSlot.h)
++  std::atomic<bool> m_hdrSlotLook{true};
+   bool m_hdmiVrrOffWanted = false;
+   std::optional<uint64_t> m_hdmiVrrOffStaged;
+   //! ... and, in every mode set that Kodi makes, while "HDMI variable refresh rate (VRR)" is off
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index f4d4a2485d77aefdd47063ec4e22000fc329dbaf..db34f0755f1f2203b8e7187b789f56eb6ba1fa9b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -14,6 +14,7 @@
+ #include "GPUPowerProfile.h"
+ #include "GPUSensors.h"
+ #include "HDR10Tunnel.h"
++#include "HdrSlot.h"
+ #include "LangInfo.h"
+ #include "LinkDither.h"
+ #include "OptionalsReg.h"
+@@ -955,6 +956,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   // Hades: ... and underscanned in the AVI InfoFrame of every picture, as the setting says
+   // (AviUnderscan.h)
+   LookForAviUnderscan();
++  // Hades: ... and the slot of the HDR metadata over HDMI on Intel graphics (HdrSlot.h)
++  LookForHdrSlot();
+   // Hades: ... and the second screen (SecondScreen.h; nothing while its setting is off)
+   TickSecondScreen();
+   m_secondFrame = true;
+@@ -3418,29 +3421,7 @@ void CWinSystemGbmGLESContext::LookForDeepLock()
+   // (the request that turns the output on again carries the depth asked for last,
+   // RequeueOutputProperties(): 8 now)
+   m_linkBpc = 8;
+-  // (as LookForHdrLock() does: the display's answer to it is taken as an echo of it)
+-  const auto active = [&drm]
+-  { return drm->GetCrtc() && drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0; };
+-  Hide();
+-  const bool off = !drm->LastCommitRefused() && drm->GetCrtc() &&
+-                   drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;
+-  RelinkOffResult(off);
+-  Show(true);
+-  // (the depth is asked again, and what goes out now looked at again)
+-  ResetOutputDepth();
+-  if (!off)
+-  {
+-    CLog::Log(LOGWARNING, "Output depth: turning the output off was refused: 8 bits go out with "
+-                          "the next change of mode");
+-    return;
+-  }
+-  if (!active())
+-  {
+-    CLog::Log(LOGERROR, "Output depth: the output could not be turned on again: it is asked to "
+-                        "again, after 1 s and then less often");
+-    drm->AllowModeset();
+-    OutputLeftOff();
+-  }
++  SetOutputUpAgain("Output depth", "8 bits go");
+ }
+ 
+ namespace
+@@ -3787,9 +3768,18 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+             what, where, said, Name(below));
+   m_hdrCheck.Set(m_hdrLockEpoch, Made::NOTHING);
+   ApplyHdrMoreBits();
+-  // As RelinkDecide() does: the display's answer to it is taken as an echo of it
+-  const auto active = [&drm]
+-  { return drm->GetCrtc() && drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0; };
++  SetOutputUpAgain("HDR output", std::string(Name(below)) + " goes");
++}
++
++// Hades: the output turned off and on in the mode it has, so that the driver sets it up from the
++// start with what was just asked of it (the depth, a parameter); what names it in the log ("... out
++// with the next change of mode"). As RelinkDecide() does, the display's answer to it is taken as an
++// echo of it.
++void CWinSystemGbmGLESContext::SetOutputUpAgain(std::string_view area, std::string_view what)
++{
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  if (!drm)
++    return;
+   Hide();
+   const bool off = !drm->LastCommitRefused() && drm->GetCrtc() &&
+                    drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;
+@@ -3800,15 +3790,16 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+   if (!off)
+   {
+     CLog::Log(LOGWARNING,
+-              "HDR output: turning the output off was refused: {} goes out with the next change of "
+-              "mode",
+-              Name(below));
++              "{}: turning the output off was refused: {} out with the next change of mode", area,
++              what);
+     return;
+   }
+-  if (!active())
++  if (!drm->GetCrtc() || drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) == 0)
+   {
+-    CLog::Log(LOGERROR, "HDR output: the output could not be turned on again: it is asked to "
+-                        "again, after 1 s and then less often");
++    CLog::Log(LOGERROR,
++              "{}: the output could not be turned on again: it is asked to again, after 1 s and "
++              "then less often",
++              area);
+     drm->AllowModeset();
+     OutputLeftOff();
+   }
+@@ -3883,32 +3874,68 @@ void CWinSystemGbmGLESContext::LookForAviUnderscan()
+                         : "Dolby Vision says underscanned either way, and its end sends it");
+     return;
+   }
+-  // Act::WRITE_AND_SET_AGAIN, as LookForHdrLock() does: the display's answer to it is taken as an
+-  // echo of it
++  // Act::WRITE_AND_SET_AGAIN
+   CLog::Log(LOGINFO,
+             "Output: the AVI InfoFrame says underscanned {} (videoscreen.hadesaviunderscan): {} set "
+             "to {}, and the output is turned off and on so that the driver sends it now",
+             with, AVI_UNDERSCAN::PARAMETER, wanted ? "Y" : "N");
+-  Hide();
+-  const bool off = !drm->LastCommitRefused() && drm->GetCrtc() &&
+-                   drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;
+-  RelinkOffResult(off);
+-  Show(true);
+-  // (what goes out now is looked at again)
+-  ResetOutputDepth();
+-  if (!off)
++  SetOutputUpAgain("Output", "the AVI InfoFrame goes");
++}
++
++// Hades: the slot of the HDR metadata over HDMI on Intel graphics, as videoscreen.hadeshdrslot says
++// (HdrSlot.h): the parameter of the driver written with the first frame of Kodi's start (the module
++// starts with it at 0 at each boot) and with the first one after each change of the setting. It
++// counts from the next start of HDR: where HDR goes out over HDMI now, LOOK_AFTER_MS later, the
++// output is turned off and on so that it goes out in that slot now.
++void CWinSystemGbmGLESContext::LookForHdrSlot()
++{
++  if (!m_hdrSlotLook.load())
++    return;
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
++  const std::string parameter = HDR_SLOT::Parameter(DriverName());
++  if (!settings || !connector || !HDR_SLOT::Writable(parameter))
+   {
+-    CLog::Log(LOGWARNING, "Output: turning the output off was refused: the AVI InfoFrame goes out "
+-                          "with the next change of mode");
++    // (no such parameter: not i915 or xe with the patches of Hades)
++    m_hdrSlotLook = !settings || !connector;
+     return;
+   }
+-  if (!active())
++  const bool on = drm->IsActive() && drm->GetCrtc() &&
++                  drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0;
++  const bool hdrOut = on && HDR_SLOT::IsHdmi(connector->GetType()) &&
++                      connector->ReadPropertyValue("HDR_OUTPUT_METADATA").value_or(0) != 0;
++  const int wanted = settings->GetInt(HDR_SLOT::SETTING);
++  const HDR_SLOT::Act act = HDR_SLOT::Decide(HDR_SLOT::Read(parameter), wanted, hdrOut);
++  if (act == HDR_SLOT::Act::WRITE_AND_SET_AGAIN)
+   {
+-    CLog::Log(LOGERROR, "Output: the output could not be turned on again: it is asked to again, "
+-                        "after 1 s and then less often");
+-    drm->AllowModeset();
+-    OutputLeftOff();
++    const auto now = std::chrono::steady_clock::now();
++    if (!m_hdrSlotSince)
++      m_hdrSlotSince = now;
++    if (now - *m_hdrSlotSince < std::chrono::milliseconds(HDR_SLOT::LOOK_AFTER_MS))
++      return;
+   }
++  m_hdrSlotSince.reset();
++  m_hdrSlotLook = false;
++  if (act == HDR_SLOT::Act::NOTHING)
++    return;
++  if (!HDR_SLOT::Write(parameter, wanted))
++  {
++    CLog::Log(LOGWARNING,
++              "HDR output: {} could not be set to {}: the HDR metadata go in the slot they went in",
++              parameter, wanted);
++    return;
++  }
++  CLog::Log(
++      LOGINFO,
++      "HDR output: the slot of the HDR metadata over HDMI is {} (videoscreen.hadeshdrslot): {} "
++      "set to {}, {}",
++      HDR_SLOT::Name(wanted), parameter, wanted,
++      act == HDR_SLOT::Act::WRITE ? "from the next start of HDR"
++                                  : "and the output is turned off and on so that it is now");
++  if (act == HDR_SLOT::Act::WRITE_AND_SET_AGAIN)
++    SetOutputUpAgain("HDR output", "the HDR metadata go");
+ }
+ 
+ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 23f269b22a1f0697c5ba2c7fdfd27c7ad8118364..224cc6a152005820ac8e0c24611d1b8038dfd762 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1229,6 +1229,12 @@ private:
+   //! turned off and on where it has to go out now; the time of that first frame
+   void LookForAviUnderscan();
+   std::optional<std::chrono::steady_clock::time_point> m_aviUnderscanSince;
++  //! Hades: the slot of the HDR metadata over HDMI on Intel graphics (HdrSlot.h), likewise
++  //! (m_hdrSlotLook)
++  void LookForHdrSlot();
++  std::optional<std::chrono::steady_clock::time_point> m_hdrSlotSince;
++  //! Hades: the output turned off and on in the mode it has, for something just asked of the driver
++  void SetOutputUpAgain(std::string_view area, std::string_view what);
+   //! Hades: the plan of the speakers of the player information (SpeakerPlan.h): what the stream
+   //! uses (streamLit, as Speakers() gives it), what Hades sends, what the display or receiver
+   //! declares, the objects that it renders and what a downmix folds

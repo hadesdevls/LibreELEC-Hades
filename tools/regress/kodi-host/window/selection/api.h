@@ -3,6 +3,7 @@
 // Host fixture. No player, filesystem access, GUI server, profile files or network.
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -52,13 +53,22 @@ struct URIUtils
     if (!x.ends_with('/'))
       x += '/';
   }
-  static bool PathEquals(const string& a, const string& b) { return a == b; }
+  static bool PathEquals(string a, string b, bool ignoreSlash = false)
+  {
+    if (ignoreSlash)
+    {
+      RemoveSlashAtEnd(a);
+      RemoveSlashAtEnd(b);
+    }
+    return a == b;
+  }
   static bool IsProtocol(const string& path, const string& type) { return path.starts_with(type + "://"); }
 };
 struct CURL
 {
   string path;
   explicit CURL(const string& x) : path(x) {}
+  bool operator==(const CURL&) const = default;
   bool HasOption(const string& s) const { return path.find("?" + s + "=") != string::npos; }
   string GetRedacted() const { return ""; }
 };

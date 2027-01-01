@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades: the frame packing card of "Check this setup" (LibreELEC-settings-9074): hades_check.py (whether an EDID says
+# Hades: the frame packing card of "Check picture and sound" (LibreELEC-settings-9074): hades_check.py (whether an EDID says
 # that the display takes HDMI 3D, which 3D settings of Kodi the card sets and their journal, what became of the 3D
 # output, why frame packing was not used as Kodi's log and the driver's kernel lines say it, the lines and the facts)
 # and the flow of hades_check_ui.py with stand-ins for Kodi (xbmc, xbmcgui, xbmcaddon, oe, log): skipped where no

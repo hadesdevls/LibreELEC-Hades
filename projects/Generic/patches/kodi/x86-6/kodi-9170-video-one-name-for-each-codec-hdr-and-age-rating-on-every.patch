@@ -1,0 +1,1882 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:04:49 +0000
+Subject: [PATCH] Video: one name for each codec, HDR and age rating, on every
+ screen
+
+The player, the menus, the lists and the phone each had their own list
+of codec names, so the same sound had several. A single table gives them
+now. VideoPlayer.HdrType goes by what the pictures say, so HDR10+ is
+named in a stream labeled HDR10. ListItem.ContentRating gives the age
+rating without the words around it, such as "PG-13".
+---
+ .../resources/strings.po                      |   6 +
+ .../xml/DialogPlayerProcessInfoKodi.xml       |   4 +-
+ addons/skin.estuary/xml/DialogVideoInfo.xml   |   6 +-
+ addons/skin.estuary/xml/Includes_Maps.xml     | 107 +------
+ addons/skin.estuary/xml/MyPics.xml            |   2 +-
+ addons/skin.estuary/xml/Variables.xml         |  35 +--
+ system/hades/HadesIncludes.xml                | 102 +------
+ xbmc/GUIInfoManager.cpp                       |  11 +-
+ xbmc/cores/DataCacheCore.cpp                  |   5 +-
+ .../VideoPlayer/DVDDemuxers/DVDDemux.cpp      | 189 +++----------
+ .../DVDInputStreamNavigator.cpp               |  11 +-
+ xbmc/cores/VideoPlayer/HadesSound.cpp         |   5 +-
+ xbmc/cores/VideoPlayer/Interface/StreamInfo.h |   4 +
+ .../cores/VideoPlayer/Process/ProcessInfo.cpp |  29 +-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   8 +-
+ xbmc/dialogs/GUIDialogHadesFilm.cpp           |   6 +-
+ xbmc/dialogs/HadesPanelActions.cpp            |   3 +-
+ xbmc/guilib/SkinMapManager.cpp                |  27 +-
+ xbmc/guilib/SkinMapManager.h                  |  10 +
+ xbmc/guilib/SkinMaps.dox                      |  14 +-
+ xbmc/guilib/guiinfo/GUIInfoLabels.h           |   2 +
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp          |  18 +-
+ xbmc/network/hadesweb/WebFilm.cpp             |   5 +-
+ xbmc/utils/CMakeLists.txt                     |   1 +
+ xbmc/utils/CodecNames.h                       | 263 ++++++++++++++++++
+ xbmc/utils/HadesPlayerInfo.h                  |  69 ++---
+ xbmc/utils/LibraryHdr.h                       |   2 +-
+ xbmc/utils/PlaybackReport.h                   |   2 +-
+ xbmc/utils/PlaybackSummary.h                  |   3 +-
+ xbmc/video/CMakeLists.txt                     |   1 +
+ xbmc/video/ContentRating.h                    | 100 +++++++
+ xbmc/video/PlayerController.cpp               |   6 +-
+ xbmc/video/guilib/VideoStreamSelectHelper.cpp |   2 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  37 ++-
+ 34 files changed, 638 insertions(+), 457 deletions(-)
+ create mode 100644 xbmc/utils/CodecNames.h
+ create mode 100644 xbmc/video/ContentRating.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 145a00a0b173770d47e49bf0320b4c29f5afe0b7..e254364e47a67a4aa59090555c605f8736f0c358 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -31726,6 +31726,12 @@ msgctxt "#66051"
+ msgid "Many phones save a clip of a few seconds with a photo (Live Photo, Motion Photo). When you look at your photos one by one, the clip plays once, with its sound. A slideshow shows the photo only. When disabled, the clip never plays, and the video of a Live Photo is listed beside its photo."
+ msgstr ""
+ 
++#. Hades (3.1): the sound of a film that is decoded here, so that its objects are lost. {0} is the sound that is heard and {1} what it does not have, both names: "TrueHD 7.1, no Atmos", "DTS-HD MA 7.1, no DTS:X"
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66052"
++msgid "{0}, no {1}"
++msgstr ""
++
+ #. Hades (3.1): the light on the front of a Steam Machine (System > Display): the name of the group and of its setting
+ #: system/settings/settings.xml
+ msgctxt "#66054"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfoKodi.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfoKodi.xml
+index ab10f00a01fdf2d0a971bc7271572e86d2de156e..57750d30b0332275c57721648fe7982acdce823b 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfoKodi.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfoKodi.xml
+@@ -230,7 +230,7 @@
+ 					<width>885</width>
+ 					<height>50</height>
+ 					<aligny>bottom</aligny>
+-					<label>$INFO[VideoPlayer.SubtitleCodec,[COLOR button_focus]$LOCALIZE[31614]:[/COLOR] ]</label>
++					<label>$MAP[DefaultCodecMap, VideoPlayer.SubtitleCodec,[COLOR button_focus]$LOCALIZE[31614]:[/COLOR] ]</label>
+ 					<font>font14</font>
+ 					<shadowcolor>black</shadowcolor>
+ 					<visible>VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitleCodec)</visible>
+@@ -239,7 +239,7 @@
+ 					<width>885</width>
+ 					<height>50</height>
+ 					<aligny>bottom</aligny>
+-					<label>$INFO[VideoPlayer.SubtitlesLanguageEx,[COLOR button_focus]$LOCALIZE[31615]:[/COLOR] ]</label>
++					<label>$INFO[VideoPlayer.SubtitleLanguageEx,[COLOR button_focus]$LOCALIZE[31615]:[/COLOR] ]</label>
+ 					<font>font14</font>
+ 					<shadowcolor>black</shadowcolor>
+ 					<visible>VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitlesLanguage)</visible>
+diff --git a/addons/skin.estuary/xml/DialogVideoInfo.xml b/addons/skin.estuary/xml/DialogVideoInfo.xml
+index a53b735e31bc131378bd58f955a175f58d0ca21c..b5f426d002755eeff930510496f82750aeda7dae 100644
+--- a/addons/skin.estuary/xml/DialogVideoInfo.xml
++++ b/addons/skin.estuary/xml/DialogVideoInfo.xml
+@@ -249,9 +249,9 @@
+ 					</include>
+ 					<include content="InfoDialogMetadata">
+ 						<param name="control_id" value="157" />
+-						<param name="label" value="[COLOR button_focus]$LOCALIZE[31017]: [/COLOR]$INFO[ListItem.Mpaa]" />
+-						<param name="altlabel" value="$LOCALIZE[31017]: $INFO[ListItem.Mpaa]" />
+-						<param name="visible" value="!String.IsEmpty(ListItem.Mpaa)" />
++						<param name="label" value="[COLOR button_focus]$LOCALIZE[31017]: [/COLOR]$INFO[ListItem.ContentRating]" />
++						<param name="altlabel" value="$LOCALIZE[31017]: $INFO[ListItem.ContentRating]" />
++						<param name="visible" value="!String.IsEmpty(ListItem.ContentRating)" />
+ 					</include>
+ 					<include content="InfoDialogMetadata">
+ 						<param name="control_id" value="158" />
+diff --git a/addons/skin.estuary/xml/Includes_Maps.xml b/addons/skin.estuary/xml/Includes_Maps.xml
+index af24a55e51397a01e8cbe23c45805ed0ac1492ae..d2ad64051dd7a83145307e5030642bdca36b689d 100644
+--- a/addons/skin.estuary/xml/Includes_Maps.xml
++++ b/addons/skin.estuary/xml/Includes_Maps.xml
+@@ -1,99 +1,7 @@
+ <includes>
+-	<map name="DefaultCodecMap">
+-		<!-- Audio codec lookup -->
+-		<entry key="aac">AAC</entry>
+-		<entry key="aac_lc">AAC-LC</entry>
+-		<entry key="aac_ssr">AAC-SSR</entry>
+-		<entry key="aac_ltp">AAC-LTP</entry>
+-		<entry key="he_aac_v2">HE-AACv2</entry>
+-		<entry key="he_aac">HE-AAC</entry>
+-		<entry key="aac_latm">AAC</entry>
+-		<entry key="ac3">Dolby Digital</entry>
+-		<entry key="aif">AIFF</entry>
+-		<entry key="aifc">AIFF</entry>
+-		<entry key="aiff">AIFF</entry>
+-		<entry key="alac">ALAC</entry>
+-		<entry key="ape">APE</entry>
+-		<entry key="avc">AVC</entry>
+-		<entry key="cdda">CDDA</entry>
+-		<entry key="dolbydigital">Dolby Digital</entry>
+-		<entry key="dts">DTS</entry>
+-		<entry key="dtshd_hra">DTS-HD HRA</entry>
+-		<entry key="dtshd_ma">DTS-HD MA</entry>
+-		<entry key="dtsma">DTS-HD MA</entry>
+-		<entry key="dtshd_ma_x">DTS-HD MA [COLOR border_alpha]&#8226;[/COLOR] DTS:X</entry>
+-		<entry key="dtshd_ma_x_imax">DTS-HD MA [COLOR border_alpha]&#8226;[/COLOR] DTS:X IMAX</entry>
+-		<entry key="eac3">Dolby Digital+</entry>
+-		<entry key="eac3_ddp_atmos">Dolby Digital+ [COLOR border_alpha]&#8226;[/COLOR] Atmos</entry>
+-		<entry key="flac">FLAC</entry>
+-		<entry key="mp1">MP1</entry>
+-		<entry key="mp2">MP2</entry>
+-		<entry key="mp3">MP3</entry>
+-		<entry key="mp3float">MP3</entry>
+-		<entry key="ogg">OGG</entry>
+-		<entry key="opus">OPUS</entry>
+-		<entry key="pcm">PCM</entry>
+-		<entry key="pcm_bluray">PCM</entry>
+-		<entry key="pcm_s16le">PCM</entry>
+-		<entry key="pcm_s24le">PCM</entry>
+-		<entry key="truehd">TrueHD</entry>
+-		<entry key="truehd_atmos">TrueHD [COLOR border_alpha]&#8226;[/COLOR] Atmos</entry>
+-		<entry key="vorbis">Vorbis</entry>
+-		<entry key="wav">WAV</entry>
+-		<entry key="wavpack">WAVP</entry>
+-		<entry key="wmapro">WMA-PRO</entry>
+-		<entry key="wmav2">WMA</entry>
+-		<!-- Video codec lookup -->
+-		<entry key="av1">AV1</entry>
+-		<entry key="avc1">AVC1</entry>
+-		<entry key="div3">DivX</entry>
+-		<entry key="divx">DivX</entry>
+-		<entry key="dx50">DivX</entry>
+-		<entry key="flv">FLV</entry>
+-		<entry key="h264">H.264</entry>
+-		<entry key="hev1">H.265</entry>
+-		<entry key="hevc">H.265</entry>
+-		<entry key="hvc1">H.265</entry>
+-		<entry key="mpeg1">MPEG-1</entry>
+-		<entry key="mpeg2">MPEG-2</entry>
+-		<entry key="mpeg2video">MPEG-2</entry>
+-		<entry key="mp4v">MPEG-4</entry>
+-		<entry key="mpeg4">MPEG-4</entry>
+-		<entry key="theora">Theora</entry>
+-		<entry key="vc1">VC-1</entry>
+-		<entry key="vc-1">VC-1</entry>
+-		<entry key="vp8">VP8</entry>
+-		<entry key="vp9">VP9</entry>
+-		<entry key="wmv">WMV</entry>
+-		<entry key="wmv3">WMV</entry>
+-		<entry key="wvc1">VC-1</entry>
+-		<entry key="xvid">XviD</entry>
+-		<!-- Subtitle codec lookup -->
+-		<entry key="ass">ASS</entry>
+-		<entry key="dvb_subtitle">DVB-SUB</entry>
+-		<entry key="dvb_teletext">DVB-Text</entry>
+-		<entry key="dvd_subtitle">VobSub</entry>
+-		<entry key="hdmv_pgs_subtitle">PGS</entry>
+-		<entry key="microdvd">MicroDVD</entry>
+-		<entry key="mov_text">Timed Text</entry>
+-		<entry key="mpl2">MPL2</entry>
+-		<entry key="realtext">RealText</entry>
+-		<entry key="sami">SAMI</entry>
+-		<entry key="srt">SubRip</entry>
+-		<entry key="ssa">SSA</entry>
+-		<entry key="subrip">Subrip</entry>
+-		<entry key="text">Text</entry>
+-		<entry key="ttml">TTML</entry>
+-		<entry key="vplayer">VPlayer</entry>
+-		<entry key="webvtt">WebVTT</entry>
+-		<entry key="xsub">XSUB</entry>
+-	</map>
+-	<map name="DefaultAltAudioMap" ref="DefaultCodecMap">
+-		<entry key="dtshd_ma_x">DTS-HD MA / DTS:X</entry>
+-		<entry key="dtshd_ma_x_imax">DTS-HD MA / DTS:X IMAX</entry>
+-		<entry key="eac3_ddp_atmos">Dolby Digital+ / Atmos</entry>
+-		<entry key="truehd_atmos">Dolby TrueHD / Atmos</entry>
+-	</map>
++	<!-- Hades: Kodi has the name of every codec (xbmc/utils/CodecNames.h): only what is said otherwise here has an entry -->
++	<map name="DefaultCodecMap" names="codecs" />
++	<map name="DefaultAltAudioMap" ref="DefaultCodecMap" />
+ 	<map name="DefaultResolutionMap">
+ 		<entry key="480">SD</entry>
+ 		<entry key="540">SD</entry>
+@@ -110,12 +18,7 @@
+ 		<entry key="hlg">HLG</entry>
+ 	</map>
+ 	<map name="DefaultAudioTrackMap" ref="DefaultCodecMap">
+-		<entry key="aac_latm">AAC LATM</entry>
+-		<entry key="mp3float">MP3 Float</entry>
+-		<entry key="pcm_bluray">PCM Bluray</entry>
+-		<entry key="pcm_s16le">PCM S16LE</entry>
+-		<entry key="pcm_s24le">PCM S24LE</entry>
+-		<entry key="wavpack">WAVPACK</entry>
+-		<entry key="wmav2">WMAv2</entry>
++		<entry key="pcm_s16le">PCM 16 bit</entry>
++		<entry key="pcm_s24le">PCM 24 bit</entry>
+ 	</map>
+ </includes>
+diff --git a/addons/skin.estuary/xml/MyPics.xml b/addons/skin.estuary/xml/MyPics.xml
+index a64d5f02e4dc6d4bfca59e76147b7d77d4b8f1cf..bae6ecb38050224ffd80a32f03ffc87e559deea2 100644
+--- a/addons/skin.estuary/xml/MyPics.xml
++++ b/addons/skin.estuary/xml/MyPics.xml
+@@ -97,7 +97,7 @@
+ 						<param name="value" value="ListItem.PictureColour" />
+ 					</include>
+ 					<include content="PicsInfoLine">
+-						<param name="label" value="$LOCALIZE[21839]"/>
++						<param name="label" value="$LOCALIZE[21806]"/>
+ 						<param name="value" value="ListItem.PictureComment" />
+ 					</include>
+ 					<include content="PicsInfoLine">
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 6531c39b6ccec8516576ab0690d1955a1ef43035..6769c000684b7773830ea84343316710f9f17bd3 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -763,7 +763,7 @@
+ 	</variable>
+ 	<variable name="ActiveVideoPlayerSubtitleLanguage">
+ 		<value condition="Window.IsActive(Custom_1101_SettingsDialog.xml) + VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + [String.IsEmpty(VideoPlayer.SubtitlesLanguage) | String.IsEqual(VideoPlayer.SubtitlesLanguage,und)]">$LOCALIZE[13205]</value>
+-		<value condition="Window.IsActive(Custom_1101_SettingsDialog.xml) + VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitlesLanguage)">$INFO[VideoPlayer.SubtitlesLanguageEx]</value>
++		<value condition="Window.IsActive(Custom_1101_SettingsDialog.xml) + VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitlesLanguage)">$INFO[VideoPlayer.SubtitleLanguageEx]</value>
+ 	</variable>
+ 	<variable name="ActiveVideoPlayerAudioLanguage">
+ 		<value condition="String.IsEmpty(VideoPlayer.AudioLanguage) | String.IsEqual(VideoPlayer.AudioLanguage,und)">$LOCALIZE[13205]</value>
+@@ -895,16 +895,10 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.display),none)">$ADDON[skin.estuary 51670]</value>
+ 	</variable>
+ 	<!-- Hades: the overview page of the player information (fed by WinSystemGbmGLESContext) -->
+-	<!-- (Hades: an HDR10 stream whose frames carry HDR10+ metadata, hades.video.hdr10plus, is HDR10+:
+-	     VideoPlayer.HdrType is the stream's, as the demuxer says it) -->
+-	<!-- (Hades: a stream that says nothing of HDR, whose decoded picture is HLG or PQ, as an add-on's
+-	     HLG stream may be: hades.src.hdrtype, from its picture) -->
++	<!-- (VideoPlayer.HdrType is what the pictures say too, once they are decoded: HDR10+ for a stream of HDR10 that
++	     carries it, and HLG or HDR10 for one that says nothing) -->
+ 	<variable name="HadesSourceFormatVar">
+-		<value condition="String.IsEqual(VideoPlayer.HdrType,hdr10) + String.IsEqual(Window(Home).Property(hades.video.hdr10plus),yes)">HDR10+</value>
+-		<value condition="!String.IsEmpty(VideoPlayer.HdrType)">$MAP[DefaultHdrMap, VideoPlayer.HdrType]</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.src.hdrtype),hlg)">HLG</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.src.hdrtype),hdr10plus)">HDR10+</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.src.hdrtype),hdr10)">HDR10</value>
++		<value>$MAP[DefaultHdrMap, VideoPlayer.HdrType]</value>
+ 		<value>SDR</value>
+ 	</variable>
+ 	<!-- (Hades: the colour of the film, hades.video.color; Dolby Vision coded in IPT-PQ-c2, profile 5,
+@@ -1331,7 +1325,7 @@
+ 	</variable>
+ 	<variable name="SubtitleStreamDescriptionVar">
+ 		<value condition="!String.IsEmpty(ListItem.Property(stream.codecdesc))">$INFO[ListItem.Property(stream.codecdesc)]$INFO[ListItem.Property(stream.description), | ]</value>
+-		<value condition="!String.IsEmpty(ListItem.Property(stream.codec))">$INFO[ListItem.Property(stream.codec)]$INFO[ListItem.Property(stream.description), | ]</value>
++		<value condition="!String.IsEmpty(ListItem.Property(stream.codec))">$MAP[DefaultCodecMap, ListItem.Property(stream.codec)]$INFO[ListItem.Property(stream.description), | ]</value>
+ 		<value>$INFO[ListItem.Property(stream.description)]</value>
+ 	</variable>
+ 	<variable name="FirstAudioCodecVar">
+@@ -1381,22 +1375,21 @@
+ 	</variable>
+ 	<variable name="MediaSubtitlePropVar">
+ 		<value condition="Window.IsActive(fullscreenvideo) + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitleCodec) + [String.IsEmpty(VideoPlayer.SubtitlesLanguage) | String.IsEqual(VideoPlayer.SubtitlesLanguage,und)] ">$VAR[SubtitleCodecVar]</value>
+-		<value condition="Window.IsActive(fullscreenvideo) + VideoPlayer.SubtitlesEnabled + String.IsEmpty(VideoPlayer.SubtitleCodec) + ![String.IsEmpty(VideoPlayer.SubtitlesLanguage) | String.IsEqual(VideoPlayer.SubtitlesLanguage,und)]">$INFO[VideoPlayer.SubtitlesLanguageEx]</value>
+-		<value condition="Window.IsActive(fullscreenvideo) + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitleCodec) + ![String.IsEmpty(VideoPlayer.SubtitlesLanguage) | String.IsEqual(VideoPlayer.SubtitlesLanguage,und)]">$VAR[SubtitleCodecVar]$INFO[VideoPlayer.SubtitlesLanguageEx, [COLOR border_alpha]&#8226;[/COLOR] ]</value>
++		<value condition="Window.IsActive(fullscreenvideo) + VideoPlayer.SubtitlesEnabled + String.IsEmpty(VideoPlayer.SubtitleCodec) + ![String.IsEmpty(VideoPlayer.SubtitlesLanguage) | String.IsEqual(VideoPlayer.SubtitlesLanguage,und)]">$INFO[VideoPlayer.SubtitleLanguageEx]</value>
++		<value condition="Window.IsActive(fullscreenvideo) + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitleCodec) + ![String.IsEmpty(VideoPlayer.SubtitlesLanguage) | String.IsEqual(VideoPlayer.SubtitlesLanguage,und)]">$VAR[SubtitleCodecVar]$INFO[VideoPlayer.SubtitleLanguageEx, [COLOR border_alpha]&#8226;[/COLOR] ]</value>
+ 		<value condition="!String.IsEqual(ListItem.SubtitleLanguage,und)">$INFO[System.LanguageName(ListItem.SubtitleLanguage)]</value>
+ 	</variable>
+ 	<variable name="MediaMusicPropVar">
+-		<value condition="RDS.HasRDS + Window.IsActive(visualisation)">RDS$VAR[AudioCodecFlagVar, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[AudioChannelsVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[MusicPlayer.SampleRate, [COLOR border_alpha]&#8226;[/COLOR] ,kHz]$INFO[MusicPlayer.BitRate, [COLOR border_alpha]&#8226;[/COLOR] ,kbps]$VAR[MusicBitsPerSampleVar, [COLOR border_alpha]&#8226;[/COLOR] ,bit]$VAR[MusicBMPVar, [COLOR border_alpha]&#8226;[/COLOR] ,bmp]</value>
+-		<value condition="Window.IsActive(visualisation)">$VAR[AudioCodecFlagVar]$VAR[AudioChannelsVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[MusicPlayer.SampleRate, [COLOR border_alpha]&#8226;[/COLOR] ,kHz]$INFO[MusicPlayer.BitRate, [COLOR border_alpha]&#8226;[/COLOR] ,kbps]$VAR[MusicBitsPerSampleVar, [COLOR border_alpha]&#8226;[/COLOR] , bit]$VAR[MusicBMPVar, [COLOR border_alpha]&#8226;[/COLOR] ,bmp]</value>
+-		<value>$INFO[ListItem.FileExtension]$VAR[AudioChannelsVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[ListItem.Samplerate, [COLOR border_alpha]&#8226;[/COLOR] ,kHz]$INFO[ListItem.BitRate, [COLOR border_alpha]&#8226;[/COLOR] ,kbps]$VAR[MusicBitsPerSampleVar, [COLOR border_alpha]&#8226;[/COLOR] ,bit]$VAR[MusicBMPVar, [COLOR border_alpha]&#8226;[/COLOR] ,bmp]</value>
++		<value condition="RDS.HasRDS + Window.IsActive(visualisation)">RDS$VAR[AudioCodecFlagVar, [COLOR border_alpha]&#8226;[/COLOR] ]$VAR[AudioChannelsVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[MusicPlayer.SampleRate, [COLOR border_alpha]&#8226;[/COLOR] ,kHz]$INFO[MusicPlayer.BitRate, [COLOR border_alpha]&#8226;[/COLOR] ,kbps]$VAR[MusicBitsPerSampleVar, [COLOR border_alpha]&#8226;[/COLOR] ,bit]$VAR[MusicBPMVar, [COLOR border_alpha]&#8226;[/COLOR] , bpm]</value>
++		<value condition="Window.IsActive(visualisation)">$VAR[AudioCodecFlagVar]$VAR[AudioChannelsVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[MusicPlayer.SampleRate, [COLOR border_alpha]&#8226;[/COLOR] ,kHz]$INFO[MusicPlayer.BitRate, [COLOR border_alpha]&#8226;[/COLOR] ,kbps]$VAR[MusicBitsPerSampleVar, [COLOR border_alpha]&#8226;[/COLOR] , bit]$VAR[MusicBPMVar, [COLOR border_alpha]&#8226;[/COLOR] , bpm]</value>
++		<value>$MAP[DefaultCodecMap, ListItem.FileExtension]$VAR[AudioChannelsVar, [COLOR border_alpha]&#8226;[/COLOR] ]$INFO[ListItem.Samplerate, [COLOR border_alpha]&#8226;[/COLOR] ,kHz]$INFO[ListItem.BitRate, [COLOR border_alpha]&#8226;[/COLOR] ,kbps]$VAR[MusicBitsPerSampleVar, [COLOR border_alpha]&#8226;[/COLOR] ,bit]$VAR[MusicBPMVar, [COLOR border_alpha]&#8226;[/COLOR] , bpm]</value>
+ 	</variable>
+ 	<variable name="MusicBitsPerSampleVar">
+ 		<value condition="Window.IsActive(visualisation) + !String.IsEmpty(MusicPlayer.BitsPerSample)">$INFO[MusicPlayer.BitsPerSample]</value>
+-		<value condition="!String.IsEmpty(ListItem.MusicBitsPerSample)">$INFO[ListItem.MusicBitsPerSample]</value>
+ 	</variable>
+-	<variable name="MusicBMPVar">
+-		<value condition="Window.IsActive(visualisation) + !String.IsEmpty(MusicPlayer.BMP)">$INFO[MusicPlayer.BMP]</value>
+-		<value condition="!String.IsEmpty(ListItem.BMP)">$INFO[ListItem.BMP]</value>
++	<variable name="MusicBPMVar">
++		<value condition="Window.IsActive(visualisation) + !String.IsEmpty(MusicPlayer.BPM)">$INFO[MusicPlayer.BPM]</value>
++		<value condition="!String.IsEmpty(ListItem.BPM)">$INFO[ListItem.BPM]</value>
+ 	</variable>
+ 	<!-- Hades: the state of the connection of the video that plays (hades.conn.code), in words and as a bar -->
+ 	<variable name="HadesConnColorVar">
+@@ -1697,7 +1690,7 @@
+ 		<value>$ADDON[skin.estuary 52784]</value>
+ 	</variable>
+ 	<variable name="HadesOvSubtitlesVar">
+-		<value condition="VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitlesLanguageEx) + !String.IsEqual(VideoPlayer.SubtitlesLanguage,und)">$INFO[VideoPlayer.SubtitlesLanguageEx]$VAR[HadesFilmSubtitleCodecVar, (,)]</value>
++		<value condition="VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitleLanguageEx) + !String.IsEqual(VideoPlayer.SubtitlesLanguage,und)">$INFO[VideoPlayer.SubtitleLanguageEx]$VAR[HadesFilmSubtitleCodecVar, (,)]</value>
+ 		<value condition="VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled">$LOCALIZE[305]$VAR[HadesFilmSubtitleCodecVar, (,)]</value>
+ 		<value>$ADDON[skin.estuary 52796]</value>
+ 	</variable>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index a68e067ce15e18bb8b54243aa69616e36dfca15e..e7f4a1522ef230f1a82161940abddeb2a191a3ce 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -466,7 +466,7 @@
+ 		<value>PCM, $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz]$INFO[Window(Home).Property(hades.audio.bits),$COMMA , bits]</value>
+ 	</variable>
+ 	<variable name="HadesOvSubtitlesVar">
+-		<value condition="VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitlesLanguageEx) + !String.IsEqual(VideoPlayer.SubtitlesLanguage,und)">$INFO[VideoPlayer.SubtitlesLanguageEx]$VAR[HadesFilmSubtitleCodecVar, (,)]</value>
++		<value condition="VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(VideoPlayer.SubtitleLanguageEx) + !String.IsEqual(VideoPlayer.SubtitlesLanguage,und)">$INFO[VideoPlayer.SubtitleLanguageEx]$VAR[HadesFilmSubtitleCodecVar, (,)]</value>
+ 		<value condition="VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled">$LOCALIZE[305]$VAR[HadesFilmSubtitleCodecVar, (,)]</value>
+ 		<value>$ADDON[skin.estuary 52796]</value>
+ 	</variable>
+@@ -517,11 +517,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),notdeclared)">$LOCALIZE[67553]</value>
+ 	</variable>
+ 	<variable name="HadesSourceFormatVar">
+-		<value condition="String.IsEqual(VideoPlayer.HdrType,hdr10) + String.IsEqual(Window(Home).Property(hades.video.hdr10plus),yes)">HDR10+</value>
+-		<value condition="!String.IsEmpty(VideoPlayer.HdrType)">$MAP[HadesHdrMap, VideoPlayer.HdrType]</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.src.hdrtype),hlg)">HLG</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.src.hdrtype),hdr10plus)">HDR10+</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.src.hdrtype),hdr10)">HDR10</value>
++		<value>$MAP[HadesHdrMap, VideoPlayer.HdrType]</value>
+ 		<value>SDR</value>
+ 	</variable>
+ 	<variable name="HadesSrcCllVar">
+@@ -755,98 +751,8 @@
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.video.size))">$INFO[Window(Home).Property(hades.video.size)]$INFO[Player.Process(videoscantype)]$INFO[Player.Process(videofps),$COMMA , fps]$INFO[VideoPlayer.VideoResolution, (]$VAR[HadesFilmResolutionVar, ,)]</value>
+ 		<value>$INFO[VideoPlayer.VideoResolution] $VAR[HadesFilmResolutionVar]</value>
+ 	</variable>
+-	<map name="HadesAltAudioMap" ref="HadesCodecMap">
+-		<entry key="dtshd_ma_x">DTS-HD MA / DTS:X</entry>
+-		<entry key="dtshd_ma_x_imax">DTS-HD MA / DTS:X IMAX</entry>
+-		<entry key="eac3_ddp_atmos">Dolby Digital+ / Atmos</entry>
+-		<entry key="truehd_atmos">Dolby TrueHD / Atmos</entry>
+-	</map>
+-	<map name="HadesCodecMap">
+-		<entry key="aac">AAC</entry>
+-		<entry key="aac_lc">AAC-LC</entry>
+-		<entry key="aac_ssr">AAC-SSR</entry>
+-		<entry key="aac_ltp">AAC-LTP</entry>
+-		<entry key="he_aac_v2">HE-AACv2</entry>
+-		<entry key="he_aac">HE-AAC</entry>
+-		<entry key="aac_latm">AAC</entry>
+-		<entry key="ac3">Dolby Digital</entry>
+-		<entry key="aif">AIFF</entry>
+-		<entry key="aifc">AIFF</entry>
+-		<entry key="aiff">AIFF</entry>
+-		<entry key="alac">ALAC</entry>
+-		<entry key="ape">APE</entry>
+-		<entry key="avc">AVC</entry>
+-		<entry key="cdda">CDDA</entry>
+-		<entry key="dolbydigital">Dolby Digital</entry>
+-		<entry key="dts">DTS</entry>
+-		<entry key="dtshd_hra">DTS-HD HRA</entry>
+-		<entry key="dtshd_ma">DTS-HD MA</entry>
+-		<entry key="dtsma">DTS-HD MA</entry>
+-		<entry key="dtshd_ma_x">DTS-HD MA [COLOR 60FFFFFF]•[/COLOR] DTS:X</entry>
+-		<entry key="dtshd_ma_x_imax">DTS-HD MA [COLOR 60FFFFFF]•[/COLOR] DTS:X IMAX</entry>
+-		<entry key="eac3">Dolby Digital+</entry>
+-		<entry key="eac3_ddp_atmos">Dolby Digital+ [COLOR 60FFFFFF]•[/COLOR] Atmos</entry>
+-		<entry key="flac">FLAC</entry>
+-		<entry key="mp1">MP1</entry>
+-		<entry key="mp2">MP2</entry>
+-		<entry key="mp3">MP3</entry>
+-		<entry key="mp3float">MP3</entry>
+-		<entry key="ogg">OGG</entry>
+-		<entry key="opus">OPUS</entry>
+-		<entry key="pcm">PCM</entry>
+-		<entry key="pcm_bluray">PCM</entry>
+-		<entry key="pcm_s16le">PCM</entry>
+-		<entry key="pcm_s24le">PCM</entry>
+-		<entry key="truehd">TrueHD</entry>
+-		<entry key="truehd_atmos">TrueHD [COLOR 60FFFFFF]•[/COLOR] Atmos</entry>
+-		<entry key="vorbis">Vorbis</entry>
+-		<entry key="wav">WAV</entry>
+-		<entry key="wavpack">WAVP</entry>
+-		<entry key="wmapro">WMA-PRO</entry>
+-		<entry key="wmav2">WMA</entry>
+-		<entry key="av1">AV1</entry>
+-		<entry key="avc1">AVC1</entry>
+-		<entry key="div3">DivX</entry>
+-		<entry key="divx">DivX</entry>
+-		<entry key="dx50">DivX</entry>
+-		<entry key="flv">FLV</entry>
+-		<entry key="h264">H.264</entry>
+-		<entry key="hev1">H.265</entry>
+-		<entry key="hevc">H.265</entry>
+-		<entry key="hvc1">H.265</entry>
+-		<entry key="mpeg1">MPEG-1</entry>
+-		<entry key="mpeg2">MPEG-2</entry>
+-		<entry key="mpeg2video">MPEG-2</entry>
+-		<entry key="mp4v">MPEG-4</entry>
+-		<entry key="mpeg4">MPEG-4</entry>
+-		<entry key="theora">Theora</entry>
+-		<entry key="vc1">VC-1</entry>
+-		<entry key="vc-1">VC-1</entry>
+-		<entry key="vp8">VP8</entry>
+-		<entry key="vp9">VP9</entry>
+-		<entry key="wmv">WMV</entry>
+-		<entry key="wmv3">WMV</entry>
+-		<entry key="wvc1">VC-1</entry>
+-		<entry key="xvid">XviD</entry>
+-		<entry key="ass">ASS</entry>
+-		<entry key="dvb_subtitle">DVB-SUB</entry>
+-		<entry key="dvb_teletext">DVB-Text</entry>
+-		<entry key="dvd_subtitle">VobSub</entry>
+-		<entry key="hdmv_pgs_subtitle">PGS</entry>
+-		<entry key="microdvd">MicroDVD</entry>
+-		<entry key="mov_text">Timed Text</entry>
+-		<entry key="mpl2">MPL2</entry>
+-		<entry key="realtext">RealText</entry>
+-		<entry key="sami">SAMI</entry>
+-		<entry key="srt">SubRip</entry>
+-		<entry key="ssa">SSA</entry>
+-		<entry key="subrip">Subrip</entry>
+-		<entry key="text">Text</entry>
+-		<entry key="ttml">TTML</entry>
+-		<entry key="vplayer">VPlayer</entry>
+-		<entry key="webvtt">WebVTT</entry>
+-		<entry key="xsub">XSUB</entry>
+-	</map>
++	<map name="HadesAltAudioMap" ref="HadesCodecMap" />
++	<map name="HadesCodecMap" names="codecs" />
+ 	<map name="HadesHdrMap">
+ 		<entry key="dolbyvision">Dolby Vision</entry>
+ 		<entry key="hdr10plus">HDR10+</entry>
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index e763b3cecab810f5b9f4358788884bb8c8f3a7cf..fcb6438c1a654dcdd0c4dbc936a2424f014443af 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -6879,6 +6879,14 @@ constexpr std::array<InfoMap, 3> container_str = {{
+ ///     @return The MPAA rating of the currently selected movie in a container.
+ ///     <p>
+ ///   }
++///   \table_row3{   <b>`ListItem.ContentRating`</b>,
++///                  \anchor ListItem_ContentRating
++///                  _string_,
++///     @return The age rating of ListItem.Mpaa without what says nothing of it: "PG-13" for "Rated PG-13"\, "R" for "US:R".
++///     <p><hr>
++///     (Hades) **[New Infolabel]** \link ListItem_ContentRating `ListItem.ContentRating`\endlink
++///     <p>
++///   }
+ ///   \table_row3{   <b>`ListItem.ProgramCount`</b>,
+ ///                  \anchor ListItem_ProgramCount
+ ///                  _string_,
+@@ -8343,7 +8351,7 @@ constexpr std::array<InfoMap, 3> container_str = {{
+ ///
+ /// -----------------------------------------------------------------------------
+ // clang-format off
+-constexpr std::array<InfoMap, 240> listitem_labels = {{
++constexpr std::array<InfoMap, 241> listitem_labels = {{
+     {"thumb",                         LISTITEM_THUMB},
+     {"icon",                          LISTITEM_ICON},
+     {"actualicon",                    LISTITEM_ACTUAL_ICON},
+@@ -8445,6 +8453,7 @@ constexpr std::array<InfoMap, 240> listitem_labels = {{
+     {"studio",                        LISTITEM_STUDIO},
+     {"country",                       LISTITEM_COUNTRY},
+     {"mpaa",                          LISTITEM_MPAA},
++    {"contentrating",                 LISTITEM_CONTENT_RATING}, // Hades
+     {"cast",                          LISTITEM_CAST},
+     {"castandrole",                   LISTITEM_CAST_AND_ROLE},
+     {"writer",                        LISTITEM_WRITER},
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index 78e68183ae99c31e60274a2e11c82592f54dcdff..10e663d102e789ba9005d5fe3c174916918e6a66 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -114,9 +114,8 @@ void CDataCacheCore::ResetAudioCache()
+ 
+ bool CDataCacheCore::HasAVInfoChanges()
+ {
+-  bool ret = m_hasAVInfoChanges;
+-  m_hasAVInfoChanges = false;
+-  return ret;
++  // (Hades: at once, so that a change that another thread tells now is not lost)
++  return m_hasAVInfoChanges.exchange(false);
+ }
+ 
+ void CDataCacheCore::SignalVideoInfoChange()
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.cpp
+index 8df1706f7926840db6563de0df49786d5edc10b6..8da5a023a9e3aaa27553183da4eaba65bbb9e0ef 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.cpp
+@@ -11,172 +11,63 @@
+ #include "ServiceBroker.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+-#include "utils/Map.h"
++#include "utils/CodecNames.h"
+ #include "utils/StreamUtils.h"
+ #include "utils/StringUtils.h"
+ 
+ #include <string_view>
+ 
+-std::string CDemuxStreamAudio::GetStreamType() const
++namespace
+ {
+-  std::string strInfo;
+-  switch (codec)
+-  {
+-    case AV_CODEC_ID_AC3:
+-      strInfo = "AC3";
+-      break;
+-    case AV_CODEC_ID_AC4:
+-      strInfo = "AC4";
+-      break;
+-    case AV_CODEC_ID_EAC3:
+-    {
+-      if (profile == AV_PROFILE_EAC3_DDP_ATMOS)
+-        strInfo = "DD+ ATMOS";
+-      else
+-        strInfo = "DD+";
+-      break;
+-    }
+-    case AV_CODEC_ID_DTS:
+-    {
+-      switch (profile)
+-      {
+-        case AV_PROFILE_DTS_96_24:
+-          strInfo = "DTS 96/24";
+-          break;
+-        case AV_PROFILE_DTS_ES:
+-          strInfo = "DTS ES";
+-          break;
+-        case AV_PROFILE_DTS_EXPRESS:
+-          strInfo = "DTS EXPRESS";
+-          break;
+-        case AV_PROFILE_DTS_HD_MA:
+-          strInfo = "DTS-HD MA";
+-          break;
+-        case AV_PROFILE_DTS_HD_HRA:
+-          strInfo = "DTS-HD HRA";
+-          break;
+-        case AV_PROFILE_DTS_HD_MA_X:
+-          strInfo = "DTS-HD MA X";
+-          break;
+-        case AV_PROFILE_DTS_HD_MA_X_IMAX:
+-          strInfo = "DTS-HD MA X (IMAX)";
+-          break;
+-        default:
+-          strInfo = "DTS";
+-          break;
+-      }
+-      break;
+-    }
+-    case AV_CODEC_ID_MP2:
+-      strInfo = "MP2";
+-      break;
+-    case AV_CODEC_ID_MP3:
+-      strInfo = "MP3";
+-      break;
+-    case AV_CODEC_ID_TRUEHD:
+-      if (profile == AV_PROFILE_TRUEHD_ATMOS)
+-        strInfo = "TrueHD ATMOS";
+-      else
+-        strInfo = "TrueHD";
+-      break;
+-    case AV_CODEC_ID_AAC:
+-    {
+-      switch (profile)
+-      {
+-        case AV_PROFILE_AAC_LOW:
+-        case AV_PROFILE_MPEG2_AAC_LOW:
+-          strInfo = "AAC-LC";
+-          break;
+-        case AV_PROFILE_AAC_HE:
+-        case AV_PROFILE_MPEG2_AAC_HE:
+-          strInfo = "HE-AAC";
+-          break;
+-        case AV_PROFILE_AAC_HE_V2:
+-          strInfo = "HE-AACv2";
+-          break;
+-        case AV_PROFILE_AAC_SSR:
+-          strInfo = "AAC-SSR";
+-          break;
+-        case AV_PROFILE_AAC_LTP:
+-          strInfo = "AAC-LTP";
+-          break;
+-        default:
+-        {
+-          // Try check by codec full string according to RFC 6381
+-          if (codecName == "mp4a.40.2" || codecName == "mp4a.40.17")
+-            strInfo = "AAC-LC";
+-          else if (codecName == "mp4a.40.3")
+-            strInfo = "AAC-SSR";
+-          else if (codecName == "mp4a.40.4" || codecName == "mp4a.40.19")
+-            strInfo = "AAC-LTP";
+-          else if (codecName == "mp4a.40.5")
+-            strInfo = "HE-AAC";
+-          else if (codecName == "mp4a.40.29")
+-            strInfo = "HE-AACv2";
+-          else
+-            strInfo = "AAC";
+-          break;
+-        }
+-      }
+-      break;
+-    }
+-    case AV_CODEC_ID_ALAC:
+-      strInfo = "ALAC";
+-      break;
+-    case AV_CODEC_ID_FLAC:
+-      strInfo = "FLAC";
+-      break;
+-    case AV_CODEC_ID_OPUS:
+-      strInfo = "Opus";
+-      break;
+-    case AV_CODEC_ID_VORBIS:
+-      strInfo = "Vorbis";
+-      break;
+-    default:
+-      break;
+-  }
++// Hades: the name of a codec as everywhere on the screen (utils/CodecNames.h), or empty for one
++// that nobody knows. A codec that FFmpeg knows and cannot decode has a name too
++std::string NameOf(AVCodecID codec, const std::string& name)
++{
++  if (codec == AV_CODEC_ID_NONE)
++    return {};
++  return KODI::UTILS::CODEC_NAMES::Name(name.empty() ? avcodec_get_name(codec) : name);
++}
++
++// The kind of an AAC that an add-on tells in the string of its codec, according to RFC 6381
++std::string_view AacOf(std::string_view codec)
++{
++  if (codec == "mp4a.40.2" || codec == "mp4a.40.17")
++    return "aac_lc";
++  if (codec == "mp4a.40.3")
++    return "aac_ssr";
++  if (codec == "mp4a.40.4" || codec == "mp4a.40.19")
++    return "aac_ltp";
++  if (codec == "mp4a.40.5")
++    return "he_aac";
++  if (codec == "mp4a.40.29")
++    return "he_aac_v2";
++  return "aac";
++}
++} // unnamed namespace
+ 
+-  if (codec >= AV_CODEC_ID_PCM_S16LE && codec <= AV_CODEC_ID_PCM_SGA)
+-    strInfo = "PCM";
++std::string CDemuxStreamAudio::GetStreamType() const
++{
++  std::string name = StreamUtils::GetCodecName(codec, profile);
++  if (name == "aac")
++    name = AacOf(codecName);
+ 
++  std::string strInfo = NameOf(codec, name);
+   if (strInfo.empty())
+     strInfo = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13205); // "Unknown"
+ 
+-  strInfo.append(" ");
+-  strInfo.append(StreamUtils::GetLayout(iChannels));
++  // Hades: the layout that the stream says, not the usual one of its number of channels
++  if (iChannels > 0)
++  {
++    strInfo.append(" ");
++    strInfo.append(StreamUtils::GetLayout(iChannels, iChannelLayout));
++  }
+ 
+   return strInfo;
+ }
+ 
+-constexpr auto subtitleTypes = make_map<int, std::string_view>({
+-    {AV_CODEC_ID_DVD_SUBTITLE, "VobSub"},
+-    {AV_CODEC_ID_DVB_SUBTITLE, "DVB-SUB"},
+-    {AV_CODEC_ID_SSA, "SSA"},
+-    {AV_CODEC_ID_MOV_TEXT, "TTXT"}, // mov-text, timed text
+-    {AV_CODEC_ID_TEXT, "Text"},
+-    {AV_CODEC_ID_XSUB, "XSUB"},
+-    {AV_CODEC_ID_HDMV_PGS_SUBTITLE, "PGS"},
+-    {AV_CODEC_ID_DVB_TELETEXT, "DVB-TXT"},
+-    {AV_CODEC_ID_SRT, "SubRip"},
+-    {AV_CODEC_ID_MICRODVD, "MicroDVD"},
+-    {AV_CODEC_ID_SAMI, "SAMI"},
+-    {AV_CODEC_ID_REALTEXT, "RealText"},
+-    {AV_CODEC_ID_SUBRIP, "SubRip"},
+-    {AV_CODEC_ID_WEBVTT, "WebVTT"},
+-    {AV_CODEC_ID_MPL2, "MPL2"},
+-    {AV_CODEC_ID_VPLAYER, "VPlayer"},
+-    {AV_CODEC_ID_ASS, "ASS"},
+-    {AV_CODEC_ID_TTML, "TTML"},
+-});
+-
+ std::string CDemuxStreamSubtitle::GetStreamType() const
+ {
+-  std::string strInfo;
+-
+-  if (auto it = subtitleTypes.find(codec); it != subtitleTypes.cend())
+-    strInfo = it->second;
+-
+-  return strInfo;
++  return NameOf(codec, {});
+ }
+ 
+ int CDVDDemux::GetNrOfStreams(StreamType streamType) const
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp
+index a6e3b6658394aa1d0965d3da54a41fcf589c97ff..c211e2361c1b911a2d3a411e11e08ef911c04c7b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp
+@@ -22,6 +22,7 @@
+ #endif
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/CodecNames.h"
+ #include "utils/Geometry.h"
+ #include "utils/LanguageTag.h"
+ #include "utils/StreamUtils.h"
+@@ -1150,7 +1151,6 @@ void CDVDInputStreamNavigator::SetAudioStreamName(AudioStreamInfo &info, const a
+   switch(audio_attributes.audio_format)
+   {
+   case DVD_AUDIO_FORMAT_AC3:
+-    info.codecDesc = "AC3";
+     info.codecName = "ac3";
+     break;
+   case DVD_AUDIO_FORMAT_UNKNOWN_1:
+@@ -1159,15 +1159,13 @@ void CDVDInputStreamNavigator::SetAudioStreamName(AudioStreamInfo &info, const a
+     CLog::LogF(LOGINFO, "unknown dvd audio codec DVD_AUDIO_FORMAT_UNKNOWN_1");
+     break;
+   case DVD_AUDIO_FORMAT_MPEG:
+-    info.codecDesc = "MPEG-1";
++    info.codecDesc = "MP2"; // (the MPEG-1 sound of a DVD is Layer II)
+     info.codecName = "mp1";
+     break;
+   case DVD_AUDIO_FORMAT_MPEG2_EXT:
+-    info.codecDesc = "MPEG-2";
+     info.codecName = "mp2";
+     break;
+   case DVD_AUDIO_FORMAT_LPCM:
+-    info.codecDesc = "LPCM";
+     info.codecName = "pcm";
+     break;
+   case DVD_AUDIO_FORMAT_UNKNOWN_5:
+@@ -1176,7 +1174,6 @@ void CDVDInputStreamNavigator::SetAudioStreamName(AudioStreamInfo &info, const a
+     CLog::LogF(LOGINFO, "unknown dvd audio codec DVD_AUDIO_FORMAT_UNKNOWN_5");
+     break;
+   case DVD_AUDIO_FORMAT_DTS:
+-    info.codecDesc = "DTS";
+     info.codecName = "dts";
+     break;
+   case DVD_AUDIO_FORMAT_SDDS:
+@@ -1189,6 +1186,10 @@ void CDVDInputStreamNavigator::SetAudioStreamName(AudioStreamInfo &info, const a
+     break;
+   }
+ 
++  // Hades: the names that these codecs have everywhere on the screen
++  if (info.codecDesc.empty())
++    info.codecDesc = KODI::UTILS::CODEC_NAMES::Name(info.codecName);
++
+   const int channels{audio_attributes.channels + 1};
+   info.channels = channels;
+ 
+diff --git a/xbmc/cores/VideoPlayer/HadesSound.cpp b/xbmc/cores/VideoPlayer/HadesSound.cpp
+index d225164e381fa8dc9f02c567f41954045ad36911..28844c23e58fbf35765ed4174105574530e29e90 100644
+--- a/xbmc/cores/VideoPlayer/HadesSound.cpp
++++ b/xbmc/cores/VideoPlayer/HadesSound.cpp
+@@ -14,6 +14,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/HadesScopesService.h"
+ #include "threads/Event.h"
+ #include "threads/Thread.h"
++#include "utils/CodecNames.h"
+ #include "utils/log.h"
+ 
+ extern "C"
+@@ -376,7 +377,9 @@ public:
+     m_shown.why = m_shown.from != From::NOTHING ? Why::NONE
+                   : unread != AV_CODEC_ID_NONE  ? Why::UNREAD
+                                                 : Why::WAITING;
+-    m_shown.codec = m_shown.why == Why::UNREAD ? avcodec_get_name(unread) : "";
++    m_shown.codec = m_shown.why == Why::UNREAD
++                        ? KODI::UTILS::CODEC_NAMES::Name(avcodec_get_name(unread))
++                        : "";
+     m_shown.film = m_video;
+     return m_shown;
+   }
+diff --git a/xbmc/cores/VideoPlayer/Interface/StreamInfo.h b/xbmc/cores/VideoPlayer/Interface/StreamInfo.h
+index a5eba1f4f8ba8bf40288436e91adf9f84bff1fcd..2cc93c116a78e38693ba5eb3a3376aaad1329161 100644
+--- a/xbmc/cores/VideoPlayer/Interface/StreamInfo.h
++++ b/xbmc/cores/VideoPlayer/Interface/StreamInfo.h
+@@ -86,6 +86,10 @@ struct VideoStreamInfo : StreamInfo
+   int angles = 0;
+   StreamHdrType hdrType = StreamHdrType::HDR_TYPE_NONE;
+   StreamHdrType hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
++  //! Hades: what its decoded pictures say, for what is shown of it: hdrType stays as the stream says
++  //! it, and is what decides how it is played (utils/LibraryHdr.h, OfPlayback())
++  bool hdr10Plus = false; //!< one of them carried HDR10+ metadata
++  int transfer = -1; //!< the transfer function of the first one (AVCOL_TRC_*); -1 before it
+   std::string hdrDetail;
+   uint32_t fpsRate{0};
+   uint32_t fpsScale{0};
+diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp b/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
+index 8f720867d35b7b8e2cb25247e5b9b6341471b425..14c4859b6050a2f608017395f184e14b5779e4a1 100644
+--- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
++++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
+@@ -276,9 +276,15 @@ void CProcessInfo::NoteVideoDVELType(const std::string& elType)
+ {
+   if (elType.empty())
+     return;
+-  std::unique_lock lock(m_videoCodecSection);
+-  if (m_videoDVELType != "FEL")
++  {
++    std::unique_lock lock(m_videoCodecSection);
++    if (m_videoDVELType == "FEL" || m_videoDVELType == elType)
++      return;
+     m_videoDVELType = elType;
++  }
++  // (what is shown of the stream is read again)
++  if (m_dataCache)
++    m_dataCache->SignalVideoInfoChange();
+ }
+ 
+ std::string CProcessInfo::GetVideoDVELType() const
+@@ -289,8 +295,14 @@ std::string CProcessInfo::GetVideoDVELType() const
+ 
+ void CProcessInfo::NoteVideoHdr10Plus()
+ {
+-  std::unique_lock lock(m_videoCodecSection);
+-  m_videoHdr10Plus = true;
++  {
++    std::unique_lock lock(m_videoCodecSection);
++    if (m_videoHdr10Plus)
++      return;
++    m_videoHdr10Plus = true;
++  }
++  if (m_dataCache)
++    m_dataCache->SignalVideoInfoChange();
+ }
+ 
+ bool CProcessInfo::GetVideoHdr10Plus() const
+@@ -301,9 +313,14 @@ bool CProcessInfo::GetVideoHdr10Plus() const
+ 
+ void CProcessInfo::NoteVideoTransfer(int transfer)
+ {
+-  std::unique_lock lock(m_videoCodecSection);
+-  if (m_videoTransfer < 0)
++  {
++    std::unique_lock lock(m_videoCodecSection);
++    if (m_videoTransfer >= 0 || transfer < 0)
++      return;
+     m_videoTransfer = transfer;
++  }
++  if (m_dataCache)
++    m_dataCache->SignalVideoInfoChange();
+ }
+ 
+ int CProcessInfo::GetVideoTransfer() const
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 9d9b16dd491a5062640046387ca084dc6a209b6c..6036b221c13e3195c48f43136440f0e14f6f9e5d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -10837,8 +10837,7 @@ void CVideoPlayer::AttachPlayedVideo(CFileItem& item) const
+   played.height = info.height;
+   played.hdr = KODI::UTILS::LIBRARYHDR::OfPlayback(
+       CStreamDetails::HdrTypeToString(info.hdrType), info.hdrDetail,
+-      info.hdrTypeAlt == StreamHdrType::HDR_TYPE_HLG, m_processInfo->GetVideoHdr10Plus(),
+-      m_processInfo->GetVideoTransfer());
++      info.hdrTypeAlt == StreamHdrType::HDR_TYPE_HLG, info.hdr10Plus, info.transfer);
+   KODI::VIDEO::PLAYEDHDR::Attach(item, played);
+ }
+ 
+@@ -10997,6 +10996,11 @@ void CVideoPlayer::ReadVideoStream(int streamId, VideoStreamInfo& info, bool inc
+   const SelectionStream& s = m_content.m_selectionStreams.Get(StreamType::VIDEO, streamId);
+   if (!s.language.IsEmpty())
+     info.language = s.language;
++  if (streamId == m_content.m_videoIndex)
++  {
++    info.hdr10Plus = m_processInfo->GetVideoHdr10Plus();
++    info.transfer = m_processInfo->GetVideoTransfer();
++  }
+ 
+   if (!s.name.empty())
+     info.name = s.name;
+diff --git a/xbmc/dialogs/GUIDialogHadesFilm.cpp b/xbmc/dialogs/GUIDialogHadesFilm.cpp
+index 07f5bed9fe219715e3585475539b06b531902d17..7c527a1c0d87b7237f3f54fb5747fe62c73435dc 100644
+--- a/xbmc/dialogs/GUIDialogHadesFilm.cpp
++++ b/xbmc/dialogs/GUIDialogHadesFilm.cpp
+@@ -29,7 +29,9 @@
+ #include "settings/HadesProfilesKodi.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/CodecNames.h"
+ #include "utils/PlayerInfoPublishing.h"
++#include "utils/StreamUtils.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+@@ -124,10 +126,10 @@ Option TrackOf(const Info& info, uint32_t kind, size_t number, int now)
+   std::string codec = info.codecDesc;
+   if (codec.empty())
+   {
+-    codec = StringUtils::ToUpper(info.codecName);
++    codec = KODI::UTILS::CODEC_NAMES::Name(info.codecName);
+     if constexpr (requires { info.channels; })
+       if (info.channels > 0) // (which the description says already)
+-        codec = Join({codec, StringUtils::Format("{} {}", info.channels, Text(10127))});
++        codec = Join({codec, StreamUtils::GetLayout(info.channels, info.channelLayout)});
+   }
+   std::string name = TrackName(info.languageDesc, Text(13205), info.name, Text(kind), number);
+   const std::string own = info.name == info.languageDesc || info.name == name ? "" : info.name;
+diff --git a/xbmc/dialogs/HadesPanelActions.cpp b/xbmc/dialogs/HadesPanelActions.cpp
+index 5c7a9552087368c85c6f605417bd5869133701e2..741d6a44b1223a5f67711774b184d9029fe31568 100644
+--- a/xbmc/dialogs/HadesPanelActions.cpp
++++ b/xbmc/dialogs/HadesPanelActions.cpp
+@@ -37,6 +37,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "settings/dialogs/GUIDialogSettingsBase.h"
+ #include "settings/lib/Setting.h"
++#include "utils/CodecNames.h"
+ #include "utils/HadesPlayerInfo.h"
+ #include "utils/PlaybackReport.h"
+ #include "utils/PlaybackWatch.h"
+@@ -236,7 +237,7 @@ std::string Report(const CGUIWindow& home)
+       return cache.GetVideoFps() > 0.0f ? StringUtils::Format("{:.3f} fps", cache.GetVideoFps())
+                                         : "";
+     if (key == "codec")
+-      return stream.codecName;
++      return KODI::UTILS::CODEC_NAMES::Name(stream.codecName);
+     if (key == "origin")
+       return watch.OriginInEnglish();
+     if (key == "average")
+diff --git a/xbmc/guilib/SkinMapManager.cpp b/xbmc/guilib/SkinMapManager.cpp
+index ed732a7eed04bdf7332c09977ea5d588a6c1333f..dedb9bfa7e5ea1f6220d65db055340483d9c3422 100644
+--- a/xbmc/guilib/SkinMapManager.cpp
++++ b/xbmc/guilib/SkinMapManager.cpp
+@@ -8,9 +8,11 @@
+ 
+ #include "SkinMapManager.h"
+ 
++#include "utils/CodecNames.h"
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <string_view>
+ 
+ #include <tinyxml.h>
+ 
+@@ -20,6 +22,7 @@ void CSkinMapManager::Clear()
+ {
+   m_maps.clear();
+   m_refs.clear();
++  m_codecs.clear();
+ }
+ 
+ namespace
+@@ -55,14 +58,16 @@ void CSkinMapManager::LoadMaps(const TiXmlElement* node)
+     const char* name = mapElement->Attribute("name");
+     if (name && *name)
+     {
+-      const bool hadOldDefinition =
+-          m_maps.find(name) != m_maps.end() || m_refs.find(name) != m_refs.end();
++      const bool hadOldDefinition = m_maps.find(name) != m_maps.end() ||
++                                    m_refs.find(name) != m_refs.end() ||
++                                    m_codecs.find(name) != m_codecs.end();
+       if (hadOldDefinition)
+       {
+         CLog::LogF(LOGWARNING, "Skin map '{}' is defined more than once, last definition wins",
+                    name);
+         m_maps.erase(name);
+         m_refs.erase(name);
++        m_codecs.erase(name);
+       }
+ 
+       const char* ref = mapElement->Attribute("ref");
+@@ -73,13 +78,22 @@ void CSkinMapManager::LoadMaps(const TiXmlElement* node)
+         CLog::LogF(LOGDEBUG, "Skin map '{}' references map '{}'", name, ref);
+       }
+ 
++      // Hades: the names of the codecs, which Kodi has
++      const char* names = mapElement->Attribute("names");
++      const bool codecs = names && std::string_view(names) == "codecs";
++      if (codecs)
++        m_codecs.emplace(name);
++      else if (names)
++        CLog::LogF(LOGWARNING, "Skin map '{}' asks for names '{}', which are not known", name,
++                   names);
++
+       SkinMap entries = LoadEntries(mapElement);
+       if (!entries.empty())
+       {
+         CLog::LogF(LOGDEBUG, "Skin map '{}' loaded {} entries", name, entries.size());
+         m_maps.insert_or_assign(name, std::move(entries));
+       }
+-      else if (!hasRef)
++      else if (!hasRef && !codecs)
+       {
+         CLog::LogF(LOGWARNING, "Skin map '{}' has no valid entries, skipping", name);
+       }
+@@ -90,7 +104,8 @@ void CSkinMapManager::LoadMaps(const TiXmlElement* node)
+   // Validate refs — all referenced maps must be defined
+   for (const auto& [refName, target] : m_refs)
+   {
+-    if (m_maps.find(target) == m_maps.end() && m_refs.find(target) == m_refs.end())
++    if (m_maps.find(target) == m_maps.end() && m_refs.find(target) == m_refs.end() &&
++        m_codecs.find(target) == m_codecs.end())
+       CLog::LogF(LOGWARNING, "Skin map '{}' references unknown map '{}'", refName, target);
+   }
+ }
+@@ -115,6 +130,10 @@ std::string CSkinMapManager::Lookup(std::string_view mapName,
+       return entryIt->second;
+   }
+ 
++  // Hades: every codec has a name
++  if (m_codecs.find(mapName) != m_codecs.end())
++    return UTILS::CODEC_NAMES::Name(key);
++
+   // Not found -- follow ref if one exists
+   const auto refIt = m_refs.find(mapName);
+   if (refIt != m_refs.end())
+diff --git a/xbmc/guilib/SkinMapManager.h b/xbmc/guilib/SkinMapManager.h
+index d8edbe009ff5e6ba9647000464ee24fb8ec8bd87..aabc8743579065770bd10a531c410d7f3f02b8e3 100644
+--- a/xbmc/guilib/SkinMapManager.h
++++ b/xbmc/guilib/SkinMapManager.h
+@@ -11,6 +11,7 @@
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ class TiXmlElement;
+@@ -42,6 +43,12 @@ namespace KODI::GUILIB
+  </map>
+  \endcode
+ 
++ (Hades) A map with names="codecs" gives every codec that it has no entry for the name that
++ LibreELEC Hades has for it (utils/CodecNames.h), so that a skin does not list them:
++ \code{.xml}
++ <map name="DefaultCodecMap" names="codecs" />
++ \endcode
++
+  \since v22
+ */
+ class CSkinMapManager
+@@ -85,8 +92,11 @@ private:
+   using SkinMapsMap = std::unordered_map<std::string, SkinMap, StringHash, std::equal_to<>>;
+   using RefMap = SkinMap;
+ 
++  using NameSet = std::unordered_set<std::string, StringHash, std::equal_to<>>;
++
+   SkinMapsMap m_maps;
+   RefMap m_refs;
++  NameSet m_codecs; //!< (Hades) the maps that know every codec: names="codecs"
+ };
+ 
+ } // namespace KODI::GUILIB
+diff --git a/xbmc/guilib/SkinMaps.dox b/xbmc/guilib/SkinMaps.dox
+index 14b40d33b9976172acd27e90487974d43710c143..1aed114814437ba2cec7c7b2886957f297e6a94b 100644
+--- a/xbmc/guilib/SkinMaps.dox
++++ b/xbmc/guilib/SkinMaps.dox
+@@ -118,6 +118,16 @@ define, or override ones it does:
+ Here `$MAP[AudioCodecsVerbose, ListItem.AudioCodec]` gives `Dolby Digital Plus with Atmos` for
+ `eac3_ddp_atmos`, and `Dolby Digital` for `ac3`, the latter coming from the referenced map.
+ 
++In LibreELEC Hades a map can also take the names of the codecs from the system, with
++`names="codecs"`: every codec of sound, picture and subtitles that it has no entry for gets the name
++that the player information and the lists of tracks give it. Entries go first, as always:
++
++~~~~~~~~~~~~~{.xml}
++<map name="AudioCodecs" names="codecs">
++    <entry key="flac">Lossless</entry>
++</map>
++~~~~~~~~~~~~~
++
+ --------------------------------------------------------------------------------
+ \section Skin_Maps_sect4 Available tags
+ 
+@@ -125,12 +135,12 @@ Skin maps have the following available tags:
+ 
+ | Tag           | Description                                                   |
+ |--------------:|:--------------------------------------------------------------|
+-| map           | A single lookup table. Requires a `name` attribute; a map without one is ignored. Accepts an optional `ref` attribute naming another map to fall back to.
++| map           | A single lookup table. Requires a `name` attribute; a map without one is ignored. Accepts an optional `ref` attribute naming another map to fall back to, and in LibreELEC Hades `names="codecs"`.
+ | entry         | One key/value pair, written as `<entry key="rawvalue">Display value</entry>`. Requires a non-empty `key` attribute and non-empty text; an entry missing either is ignored. <b>(can be repeated)</b>
+ 
+ @note A map defining the same key twice keeps the first entry and logs a warning.
+ @note Two maps sharing a name are not merged: the last definition replaces the earlier one and a warning is logged.
+-@note A map with no usable entries and no `ref` is skipped entirely.
++@note A map with no usable entries, no `ref` and no `names` is skipped entirely.
+ @note A `ref` naming a map that is never defined is reported at load time, and lookups through it return the raw value.
+ @note A `ref` chain that loops back on itself is detected, aborted, and the raw value returned.
+ 
+diff --git a/xbmc/guilib/guiinfo/GUIInfoLabels.h b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+index 23180f16586ae2598b48c4b6ba65466c45ab3478..84b9acc0e7ce555fb36f2124adfa1181bd72f910 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoLabels.h
++++ b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+@@ -1136,6 +1136,8 @@ constexpr uint32_t LISTITEM_AGERATING                = LISTITEM_START + 237;
+ // Hades: the names of p3i's CoreELEC (KODI::UTILS::DOLBYVISION::ProfileName())
+ constexpr uint32_t LISTITEM_VIDEO_DV_PROFILE         = LISTITEM_START + 260;
+ constexpr uint32_t LISTITEM_VIDEO_HDR_TYPE_ALT       = LISTITEM_START + 261;
++// Hades: the age rating as it is read (video/ContentRating.h)
++constexpr uint32_t LISTITEM_CONTENT_RATING           = LISTITEM_START + 262;
+ constexpr int      LISTITEM_END                      = LISTITEM_START + 2500;
+ 
+ constexpr int      CONDITIONAL_LABEL_START           = LISTITEM_END + 1; // 37501
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index e2509d1535823e2a78d54f21ab519b91ad969256..27df95dde360c2663a0cc82d0956f2924e7bb18e 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -46,10 +46,12 @@
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/Setting.h"
+ #include "utils/DolbyVisionLibrary.h"
++#include "utils/LibraryHdr.h"
+ #include "utils/StreamDetails.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
++#include "video/ContentRating.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoManagerTypes.h"
+@@ -414,6 +416,9 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+       case LISTITEM_MPAA:
+         value = tag->m_strMPAARating;
+         return true;
++      case LISTITEM_CONTENT_RATING:
++        value = KODI::VIDEO::CONTENTRATING::Clean(tag->m_strMPAARating);
++        return true;
+       case VIDEOPLAYER_TOP250:
+       case LISTITEM_TOP250:
+         if (tag->m_iTop250 > 0)
+@@ -838,8 +843,17 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+           });
+       return true;
+     case VIDEOPLAYER_HDR_TYPE:
+-      value = ReadAVInfo([](const AVStreamsInfo& av)
+-                         { return CStreamDetails::HdrTypeToString(av.video.hdrType); });
++      // Hades: with what its pictures say, as the library keeps it when the film ends: HDR10+ is
++      // in the pictures, and the stream says HDR10
++      value = ReadAVInfo(
++          [](const AVStreamsInfo& av)
++          {
++            return KODI::UTILS::LIBRARYHDR::OfPlayback(
++                       CStreamDetails::HdrTypeToString(av.video.hdrType), av.video.hdrDetail,
++                       av.video.hdrTypeAlt == StreamHdrType::HDR_TYPE_HLG, av.video.hdr10Plus,
++                       av.video.transfer)
++                .type;
++          });
+       return true;
+     case VIDEOPLAYER_HDR_DETAIL:
+       ReadAVInfo(
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index 2e41835773cd89666ad69449ad467ed562a8eb6e..b3fdec77194c14c4f24e5456061d4e25feaf6e57 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -29,6 +29,7 @@
+ #include "powermanagement/SleepTimer.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/CodecNames.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+@@ -235,7 +236,9 @@ CVariant Tracks()
+     track["g"] = info.language.WithoutExtlangPrefix();
+     if (!info.name.empty())
+       track["n"] = info.name;
+-    if (const std::string& codec = info.codecDesc.empty() ? info.codecName : info.codecDesc; !codec.empty())
++    if (const std::string codec = info.codecDesc.empty() ? KODI::UTILS::CODEC_NAMES::Name(info.codecName)
++                                                         : info.codecDesc;
++        !codec.empty())
+       track["c"] = codec;
+     CVariant flags(CVariant::VariantTypeArray);
+     const auto flag = [&](StreamFlags is, const char* name)
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index 45bab9dcca516fc4a26f8fea31b7cffbee8e3421..a761de2b4dd3a46a41715cd508a1c03c5aac36d2 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -106,6 +106,7 @@ set(HEADERS ActorProtocol.h
+             CharArrayParser.h
+             CharsetConverter.h
+             CharsetDetection.h
++            CodecNames.h
+             CPUInfo.h
+             ColorUtils.h
+             ComponentContainer.h
+diff --git a/xbmc/utils/CodecNames.h b/xbmc/utils/CodecNames.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8daf894a41ceab50a8830e078d0065973a82b05c
+--- /dev/null
++++ b/xbmc/utils/CodecNames.h
+@@ -0,0 +1,263 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <string>
++#include <string_view>
++
++/*!
++ * \brief What a codec is called on the screen: "Dolby Digital+" for eac3, "H.265" for hevc,
++ *        "Timed Text" for mov_text
++ *
++ * The one place where these names are. Kodi knows a codec by the name that FFmpeg gives it
++ * (StreamUtils::GetCodecName()), and so do the library, JSON-RPC and the labels of the skins
++ * (VideoPlayer.AudioCodec, ListItem.VideoCodec), which stay as they are. The player information,
++ * the tracks of the player, the phones and the maps of the skins say it with this.
++ */
++namespace KODI::UTILS::CODEC_NAMES
++{
++
++struct Entry
++{
++  std::string_view codec;
++  std::string_view name;
++};
++
++//! By what FFmpeg, Kodi, an .nfo file or an add-on call it, in small letters and in order
++inline constexpr auto TABLE = std::to_array<Entry>({
++    {"aac_fixed", "AAC"},
++    {"aac_latm", "AAC"},
++    {"aac_lc", "AAC-LC"},
++    {"aac_ltp", "AAC-LTP"},
++    {"aac_ssr", "AAC-SSR"},
++    {"ac-3", "Dolby Digital"},
++    {"ac-4", "Dolby AC-4"},
++    {"ac3", "Dolby Digital"},
++    {"ac3_fixed", "Dolby Digital"},
++    {"ac4", "Dolby AC-4"},
++    {"aif", "AIFF"},
++    {"aifc", "AIFF"},
++    {"amr_nb", "AMR"},
++    {"amr_wb", "AMR-WB"},
++    {"amrnb", "AMR"},
++    {"amrwb", "AMR-WB"},
++    {"aptx", "aptX"},
++    {"aptx_hd", "aptX HD"},
++    {"arib_caption", "ARIB"},
++    {"atrac3p", "ATRAC3+"},
++    {"atrac3pal", "ATRAC3+"},
++    {"av01", "AV1"},
++    {"avc", "H.264"},
++    {"avc1", "H.264"},
++    {"avc3", "H.264"},
++    {"cavs", "AVS"},
++    {"cfhd", "CineForm"},
++    {"cinepak", "Cinepak"},
++    {"dav1", "AV1"},
++    {"dca", "DTS"},
++    {"ddp", "Dolby Digital+"},
++    {"dirac", "Dirac"},
++    {"div3", "DivX"},
++    {"div4", "DivX"},
++    {"div5", "DivX"},
++    {"divx", "DivX"},
++    {"dnxhd", "DNxHD"},
++    {"dolby_e", "Dolby E"},
++    {"dolbydigital", "Dolby Digital"},
++    {"dolbydigitalplus", "Dolby Digital+"},
++    {"dts-ex", "DTS-ES"},
++    {"dts-x", "DTS:X"},
++    {"dts_96_24", "DTS 96/24"},
++    {"dts_es", "DTS-ES"},
++    {"dts_express", "DTS Express"},
++    {"dtshd", "DTS-HD"},
++    {"dtshd_hra", "DTS-HD HRA"},
++    {"dtshd_ma", "DTS-HD MA"},
++    {"dtshd_ma_x", "DTS:X"},
++    {"dtshd_ma_x_imax", "DTS:X IMAX"},
++    {"dtsma", "DTS-HD MA"},
++    {"dtsx", "DTS:X"},
++    {"dvaudio", "DV"},
++    {"dvb_subtitle", "DVB-SUB"},
++    {"dvb_teletext", "Teletext"},
++    {"dvd_subtitle", "VobSub"},
++    {"dvh1", "H.265"},
++    {"dvhe", "H.265"},
++    {"dvvideo", "DV"},
++    {"dx50", "DivX"},
++    {"e-ac-3", "Dolby Digital+"},
++    {"eac3", "Dolby Digital+"},
++    {"eac3_ddp_atmos", "DD+ Atmos"},
++    {"ec-3", "Dolby Digital+"},
++    {"eia_608", "CEA-608"},
++    {"ffvhuff", "HuffYUV"},
++    {"flv1", "FLV"},
++    {"g723_1", "G.723.1"},
++    {"g728", "G.728"},
++    {"g729", "G.729"},
++    {"h261", "H.261"},
++    {"h263", "H.263"},
++    {"h263i", "H.263"},
++    {"h263p", "H.263+"},
++    {"h264", "H.264"},
++    {"h265", "H.265"},
++    {"h266", "H.266"},
++    {"hdmv_pgs_subtitle", "PGS"},
++    {"hdmv_text_subtitle", "TextST"},
++    {"he_aac", "HE-AAC"},
++    {"he_aac_v2", "HE-AACv2"},
++    {"hev1", "H.265"},
++    {"hevc", "H.265"},
++    {"huffyuv", "HuffYUV"},
++    {"hvc1", "H.265"},
++    {"iac", "Indeo Audio"},
++    {"ilbc", "iLBC"},
++    {"imc", "Indeo Audio"},
++    {"indeo2", "Indeo 2"},
++    {"indeo3", "Indeo 3"},
++    {"indeo4", "Indeo 4"},
++    {"indeo5", "Indeo 5"},
++    {"jacosub", "JACOsub"},
++    {"jpeg2000", "JPEG 2000"},
++    {"mace3", "MACE 3:1"},
++    {"mace6", "MACE 6:1"},
++    {"magicyuv", "MagicYUV"},
++    {"microdvd", "MicroDVD"},
++    {"mjpeg", "Motion JPEG"},
++    {"mjpegb", "Motion JPEG"},
++    {"mov_text", "Timed Text"},
++    {"mp1float", "MP1"},
++    {"mp2float", "MP2"},
++    {"mp3adu", "MP3"},
++    {"mp3adufloat", "MP3"},
++    {"mp3float", "MP3"},
++    {"mp3on4", "MP3"},
++    {"mp3on4float", "MP3"},
++    {"mp4a", "AAC"},
++    {"mp4als", "MPEG-4 ALS"},
++    {"mp4v", "MPEG-4"},
++    {"mpeg1", "MPEG-1"},
++    {"mpeg1video", "MPEG-1"},
++    {"mpeg2", "MPEG-2"},
++    {"mpeg2video", "MPEG-2"},
++    {"mpeg4", "MPEG-4"},
++    {"mpegh_3d_audio", "MPEG-H 3D Audio"},
++    {"msmpeg4v1", "MS-MPEG-4"},
++    {"msmpeg4v2", "MS-MPEG-4"},
++    {"msmpeg4v3", "DivX 3"},
++    {"musepack7", "Musepack"},
++    {"musepack8", "Musepack"},
++    {"mvc1", "Silicon Graphics MVC"},
++    {"mvc2", "Silicon Graphics MVC"},
++    {"nellymoser", "Nellymoser"},
++    {"ogg", "Ogg"},
++    {"opus", "Opus"},
++    {"prores", "ProRes"},
++    {"prores_raw", "ProRes RAW"},
++    {"qdm2", "QDesign"},
++    {"qdmc", "QDesign"},
++    {"ra_144", "RealAudio"},
++    {"ra_288", "RealAudio"},
++    {"ralf", "RealAudio Lossless"},
++    {"rawvideo", "RAW"},
++    {"realtext", "RealText"},
++    {"rv10", "RealVideo"},
++    {"rv20", "RealVideo"},
++    {"rv30", "RealVideo"},
++    {"rv40", "RealVideo"},
++    {"rv60", "RealVideo"},
++    {"shorten", "Shorten"},
++    {"sipr", "RealAudio"},
++    {"speex", "Speex"},
++    {"srt", "SubRip"},
++    {"subrip", "SubRip"},
++    {"subviewer", "SubViewer"},
++    {"subviewer1", "SubViewer"},
++    {"svq1", "Sorenson Video"},
++    {"svq3", "Sorenson Video 3"},
++    {"text", "Text"},
++    {"theora", "Theora"},
++    {"truehd", "Dolby TrueHD"},
++    {"truehd_atmos", "TrueHD Atmos"},
++    {"truespeech", "TrueSpeech"},
++    {"twinvq", "TwinVQ"},
++    {"usac", "xHE-AAC"},
++    {"utvideo", "Ut Video"},
++    {"vc1", "VC-1"},
++    {"vc1image", "VC-1"},
++    {"vobsub", "VobSub"},
++    {"vorbis", "Vorbis"},
++    {"vp6a", "VP6"},
++    {"vp6f", "VP6"},
++    {"vplayer", "VPlayer"},
++    {"vtt", "WebVTT"},
++    {"vvc", "H.266"},
++    {"wavpack", "WavPack"},
++    {"webvtt", "WebVTT"},
++    {"wmalossless", "WMA Lossless"},
++    {"wmapro", "WMA Pro"},
++    {"wmav1", "WMA"},
++    {"wmav2", "WMA"},
++    {"wmavoice", "WMA Voice"},
++    {"wmv1", "WMV"},
++    {"wmv2", "WMV"},
++    {"wmv3", "WMV"},
++    {"wmv3image", "WMV"},
++    {"wv", "WavPack"},
++    {"wvc1", "VC-1"},
++    {"x264", "H.264"},
++    {"x265", "H.265"},
++    {"xhe-aac", "xHE-AAC"},
++    {"xma1", "XMA"},
++    {"xma2", "XMA"},
++    {"xvid", "XviD"},
++});
++
++static_assert(std::ranges::is_sorted(TABLE, {}, &Entry::codec));
++
++/*!
++ * \brief The name of a codec
++ * \param codec what it is known by ("truehd_atmos", "hevc", "mp4a.40.2"), in any letters
++ * \return its name. One that is not in the table is written as names are: "adpcm_ima_qt" is
++ *         "ADPCM IMA QT", and one that has large letters already and nothing to separate
++ *         ("Dolby Digital") is left as it is. Empty for nothing
++ */
++inline std::string Name(std::string_view codec)
++{
++  const auto small = [](char c)
++  { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
++  const auto find = [](std::string_view key) -> std::string_view
++  {
++    const auto at = std::ranges::lower_bound(TABLE, key, {}, &Entry::codec);
++    return at != TABLE.end() && at->codec == key ? at->name : std::string_view{};
++  };
++
++  std::string key(codec);
++  std::ranges::transform(key, key.begin(), small);
++  if (const std::string_view name = find(key); !name.empty())
++    return std::string(name);
++  // (every form of it is the same sound: its bits and their order are said elsewhere)
++  if (key.starts_with("pcm_") || key == "lpcm" || key == "s302m")
++    return "PCM";
++  if (key.starts_with("dsd_"))
++    return "DSD";
++  // (as a playlist has it, with its profile after a point: RFC 6381)
++  if (const size_t point = key.find('.'); point != std::string::npos)
++    if (const std::string_view name = find(std::string_view(key).substr(0, point)); !name.empty())
++      return std::string(name);
++  if (key != codec && codec.find('_') == std::string_view::npos)
++    return std::string(codec);
++  for (char& c : key)
++    c = c == '_' ? ' ' : c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
++  return key;
++}
++
++} // namespace KODI::UTILS::CODEC_NAMES
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index 8fa519ff3bb723b77a84cb27a49e48b615e17b88..7d3173f28d699ca50b89f1b7646a73fcb857b190 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "utils/CodecNames.h"
++
+ #include <algorithm>
+ #include <cctype>
+ #include <chrono>
+@@ -18,6 +20,7 @@
+ #include <map>
+ #include <set>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ /*!
+@@ -801,6 +804,13 @@ inline std::string BedLayout(const std::string& bed)
+   return bed;
+ }
+ 
++//! What the badge of a sound says besides its names, in the language of the interface
++struct SoundWords
++{
++  std::string without{"{0}, no {1}"}; //!< "TrueHD 7.1, no Atmos"
++  std::string objects{"objects"}; //!< "TrueHD Atmos 7.1 + objects"
++};
++
+ /*!
+  * \brief "TrueHD Atmos 7.1.2", "DTS-HD MA 5.1", "Dolby Digital+ 5.1"
+  * \param codec the codec of the stream as VideoPlayer.AudioCodec has it (truehd_atmos, ...)
+@@ -810,56 +820,47 @@ inline std::string BedLayout(const std::string& bed)
+  * \param decoded (Hades) the sound is decoded to PCM here, not passed through to the receiver
+  * \param said the layout that the stream says it has ("3.0", StreamUtils::GetLayout()); empty where only the
+  *        number of its channels is known, whose usual layout is said
++ * \param words what is not a name; in English where they are not given
+  *
+  * Dolby Atmos is a bed or core of channels and objects that the receiver renders to its speakers,
+  * its heights included: passed through, the badge says so ("DD+ Atmos 5.1 + objects": E-AC-3 with
+  * Atmos names no bed, and its 5.1 are the channels of its core). Decoded here, FFmpeg decodes the
+  * core alone, without the objects, and the badge says that too ("DD+ 5.1, no Atmos"), so that a
+- * receiver of heights that shows none is explained.
++ * receiver of heights that shows none is explained. DTS:X is the same over DTS-HD Master Audio
++ * ("DTS-HD MA 7.1, no DTS:X").
+  */
+ inline std::string AudioBadge(const std::string& codec,
+                               const std::string& bed,
+                               int channels,
+                               bool decoded = false,
+-                              const std::string& said = {})
++                              const std::string& said = {},
++                              const SoundWords& words = {})
+ {
+   const std::string ofChannels = said.empty() ? ChannelsName(channels) : said;
+-  // (Hades) Atmos decoded here: the channels of the core, without its objects
+-  const bool atmos = codec == "truehd_atmos" || codec == "eac3_ddp_atmos";
+-  if (atmos && decoded)
+-  {
+-    const std::string core = codec == "truehd_atmos" ? "TrueHD" : "DD+";
+-    return (ofChannels.empty() ? core : core + " " + ofChannels) + ", no Atmos";
+-  }
+-  static const std::map<std::string, std::string> names{
+-      {"truehd_atmos", "TrueHD Atmos"}, {"truehd", "Dolby TrueHD"},
+-      {"eac3_ddp_atmos", "DD+ Atmos"},  {"eac3", "Dolby Digital+"},
+-      {"ac3", "Dolby Digital"},         {"dtshd_ma_x", "DTS:X"},
+-      {"dtshd_ma_x_imax", "DTS:X"},     {"dtshd_ma", "DTS-HD MA"},
+-      {"dtshd_hra", "DTS-HD HRA"},      {"dtshd", "DTS-HD"},
+-      {"dts", "DTS"},                   {"mlp", "MLP"},
+-      {"aac", "AAC"},                   {"flac", "FLAC"},
+-      {"opus", "Opus"},                 {"vorbis", "Vorbis"},
+-      {"mp3", "MP3"},                   {"alac", "ALAC"},
+-  };
+-  if (codec.empty())
++  const auto with = [](const std::string& name, const std::string& layout)
++  { return layout.empty() ? name : name + " " + layout; };
++  const std::string name = CODEC_NAMES::Name(codec);
++  if (name.empty())
+     return "";
+-  std::string name;
+-  const auto it = names.find(codec);
+-  if (it != names.end())
+-    name = it->second;
+-  else if (codec.compare(0, 4, "pcm_") == 0 || codec == "pcm")
+-    name = "PCM";
+-  else
++
++  // (Hades) Atmos or DTS:X decoded here: the channels of the core, without its objects
++  const bool atmos = codec == "truehd_atmos" || codec == "eac3_ddp_atmos";
++  const bool dtsx = codec == "dtshd_ma_x" || codec == "dtshd_ma_x_imax";
++  if (decoded && (atmos || dtsx))
+   {
+-    name = codec;
+-    for (auto& c : name)
+-      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
++    const std::string core = atmos ? name.substr(0, name.find(" Atmos"))
++                                   : CODEC_NAMES::Name("dtshd_ma");
++    std::string text = words.without;
++    for (const auto& [mark, value] :
++         {std::pair<std::string, std::string>{"{0}", with(core, ofChannels)},
++          {"{1}", atmos ? "Atmos" : "DTS:X"}})
++      if (const size_t at = text.find(mark); at != std::string::npos)
++        text.replace(at, mark.size(), value);
++    return text;
+   }
+   const std::string bedLayout = BedLayout(bed);
+-  const std::string layout = !bedLayout.empty() ? bedLayout : ofChannels;
+-  const std::string badge = layout.empty() ? name : name + " " + layout;
+-  return atmos ? badge + " + objects" : badge;
++  const std::string badge = with(name, !bedLayout.empty() ? bedLayout : ofChannels);
++  return atmos ? badge + " + " + words.objects : badge;
+ }
+ 
+ // ---- the speakers
+diff --git a/xbmc/utils/LibraryHdr.h b/xbmc/utils/LibraryHdr.h
+index 7811ee5de9aa41146ea6f4e4d779b7f7ced686a4..7fd091884979e94e5b68d1303c27aca5abd070a0 100644
+--- a/xbmc/utils/LibraryHdr.h
++++ b/xbmc/utils/LibraryHdr.h
+@@ -107,7 +107,7 @@ inline Hdr OfPlayback(std::string_view streamType,
+     if (transfer == TRANSFER_HLG)
+       hdr.type = HLG;
+     else if (transfer == TRANSFER_PQ)
+-      hdr.type = HDR10;
++      hdr.type = hdr10Plus ? HDR10_PLUS : HDR10;
+   }
+   else
+     hdr.type = streamType;
+diff --git a/xbmc/utils/PlaybackReport.h b/xbmc/utils/PlaybackReport.h
+index 1ab7c908fd270bbe9411057ca981ea10afde0c83..b7b5030765666b5224e59336f0889cc63200e290 100644
+--- a/xbmc/utils/PlaybackReport.h
++++ b/xbmc/utils/PlaybackReport.h
+@@ -62,7 +62,7 @@ inline std::string Compose(const std::function<std::string(std::string_view)>& g
+   line("Output", {"hades.out.said"});
+   line("Dolby Vision", {"hades.dv.state", "hades.dv.reason", "hades.dv.layers", "hades.dv.signal",
+                         "hades.dv.path", "step:hades.dv.step", "GPU ms:hades.dv.gpu"});
+-  line("Sound", {"hades.sum.abadge", "hades.audio.path", "hades.audio.format",
++  line("Sound", {"hades.sum.abadge.en", "hades.audio.path", "hades.audio.format",
+                  "hades.audio.channels", "hades.audio.rate", "hades.audio.why"});
+   line("Receiver", {"hades.audio.receivercode"});
+   line("Verdict", {"hades.sum.state", "hades.sum.code", "hades.sum.arg"});
+diff --git a/xbmc/utils/PlaybackSummary.h b/xbmc/utils/PlaybackSummary.h
+index 9a63d2ffd4d9c523ebd31b6d2d1c69bbf2a207b1..af571a8e8ecb48d96466f389324c660e7d1678cd 100644
+--- a/xbmc/utils/PlaybackSummary.h
++++ b/xbmc/utils/PlaybackSummary.h
+@@ -25,7 +25,7 @@ namespace KODI::UTILS::PLAYBACK_SUMMARY
+ 
+ //! The keys of the summary (hades.src.*, hades.dv.*, hades.out.hdrtype and hades.out.eotf are
+ //! published all the time already)
+-inline constexpr std::array<std::string_view, 23> KEYS{
++inline constexpr std::array<std::string_view, 24> KEYS{
+     // the video
+     "hades.sum.vbadge",
+     "hades.video.size",
+@@ -43,6 +43,7 @@ inline constexpr std::array<std::string_view, 23> KEYS{
+     "hades.out.adaptpeaks",
+     // the sound
+     "hades.sum.abadge",
++    "hades.sum.abadge.en",
+     "hades.audio.path",
+     "hades.audio.format",
+     "hades.audio.channels",
+diff --git a/xbmc/video/CMakeLists.txt b/xbmc/video/CMakeLists.txt
+index 8ba1c43eafbffc1074ec0082b2fa20fdb25a24cc..55a069a73039df562f900fb2fe65fd19bae445ef 100644
+--- a/xbmc/video/CMakeLists.txt
++++ b/xbmc/video/CMakeLists.txt
+@@ -29,6 +29,7 @@ set(SOURCES Bookmark.cpp
+             ViewModeSettings.cpp)
+ 
+ set(HEADERS Bookmark.h
++            ContentRating.h
+             ContextMenus.h
+             DiscImageProbe.h
+             Episode.h
+diff --git a/xbmc/video/ContentRating.h b/xbmc/video/ContentRating.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b321d515b25e0bc45f631884aad218e0f4b74eb
+--- /dev/null
++++ b/xbmc/video/ContentRating.h
+@@ -0,0 +1,100 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \brief The age rating of a film as people say it: "PG-13" of "Rated PG-13 for violence", "R" of
++ *        "US:R"
++ *
++ * Every service writes it in its own way, and it is kept as it came (CVideoInfoTag::m_strMPAARating,
++ * ListItem.Mpaa): smart playlists and the order of the library go by it. This is only for reading
++ * (ListItem.ContentRating). What is taken away says nothing of the rating; a rating is never
++ * changed for that of another country, and what is not understood stays as it is.
++ */
++
++#include "utils/i18n/Iso3166_1_Table.h"
++
++#include <algorithm>
++#include <array>
++#include <string>
++#include <string_view>
++
++namespace KODI::VIDEO::CONTENTRATING
++{
++namespace DETAIL
++{
++constexpr std::string_view SPACE = " \t";
++
++constexpr char Small(char c)
++{
++  return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
++}
++
++constexpr bool Same(std::string_view a, std::string_view b)
++{
++  return std::ranges::equal(a, b, {}, Small, Small);
++}
++
++constexpr std::string_view Trim(std::string_view text)
++{
++  const size_t start = text.find_first_not_of(SPACE);
++  return start == std::string_view::npos
++             ? std::string_view{}
++             : text.substr(start, text.find_last_not_of(SPACE) - start + 1);
++}
++
++//! A country, by its codes or by its name: "FSK:16" and "BBFC:15" name who gives the rating
++constexpr bool Country(std::string_view text)
++{
++  // (the names that are said, where the one of the table is the official one)
++  constexpr std::array<std::string_view, 8> SAID{
++      "uk",     "united states", "united kingdom", "great britain",
++      "russia", "south korea",   "czech republic", "vietnam"};
++  const auto same = [text](std::string_view name) { return Same(text, name); };
++  return std::ranges::any_of(SAID, same) ||
++         std::ranges::any_of(KODI::UTILS::I18N::TableISO3166_1,
++                             [&same](const auto& country)
++                             {
++                               const std::string_view name = country.name;
++                               return same(country.alpha2) || same(country.alpha3) ||
++                                      same(name.substr(0, name.find(" (")));
++                             });
++}
++} // namespace DETAIL
++
++/*!
++ * \param rating as the service, the .nfo file or the add-on gave it
++ * \return the rating alone; of several countries ("US:R / GB:15"), the first one. Empty for one that
++ *         says nothing ("Rated")
++ */
++inline std::string Clean(std::string_view rating)
++{
++  using namespace DETAIL;
++  constexpr std::string_view RATED = "rated";
++  constexpr std::string_view AFTER = " \t:";
++  rating = Trim(rating);
++  if (const size_t colon = rating.find(':');
++      colon != std::string_view::npos && Country(Trim(rating.substr(0, colon))))
++  {
++    rating.remove_prefix(colon + 1);
++    rating = Trim(rating.substr(0, rating.find('/')));
++  }
++  if (rating.size() >= RATED.size() && Same(rating.substr(0, RATED.size()), RATED) &&
++      (rating.size() == RATED.size() || AFTER.find(rating[RATED.size()]) != std::string_view::npos))
++  {
++    rating.remove_prefix(std::min(rating.size(), RATED.size() + 1));
++    rating = Trim(rating);
++    // (and why: "Rated R for strong violence")
++    for (size_t at = 0; at + 5 <= rating.size(); ++at)
++      if (at > 0 && Same(rating.substr(at, 5), " for "))
++        rating = Trim(rating.substr(0, at));
++  }
++  return std::string(rating);
++}
++} // namespace KODI::VIDEO::CONTENTRATING
+diff --git a/xbmc/video/PlayerController.cpp b/xbmc/video/PlayerController.cpp
+index 2a9358adb858a048172a2b31579a9a13e84391f3..760a99367ac375308097b0d04f91ed1ebcad0647 100644
+--- a/xbmc/video/PlayerController.cpp
++++ b/xbmc/video/PlayerController.cpp
+@@ -30,6 +30,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "settings/SubtitlesSettings.h"
+ #include "settings/lib/Setting.h"
++#include "utils/CodecNames.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "video/PlayerControllerActions.h"
+@@ -109,7 +110,8 @@ bool CPlayerController::OnAction(const CAction &action)
+           if (!info.codecDesc.empty())
+             sub.append(StringUtils::Format(" ({})", info.codecDesc));
+           else if (!info.codecName.empty())
+-            sub.append(StringUtils::Format(" ({})", info.codecName));
++            sub.append(
++                StringUtils::Format(" ({})", KODI::UTILS::CODEC_NAMES::Name(info.codecName)));
+         }
+         else
+           sub = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(1223);
+@@ -173,7 +175,7 @@ bool CPlayerController::OnAction(const CAction &action)
+           if (!it->codecDesc.empty())
+             sub += " (" + it->codecDesc + ")";
+           else if (!it->codecName.empty())
+-            sub += " (" + it->codecName + ")";
++            sub += " (" + KODI::UTILS::CODEC_NAMES::Name(it->codecName) + ")";
+         }
+         else
+         {
+diff --git a/xbmc/video/guilib/VideoStreamSelectHelper.cpp b/xbmc/video/guilib/VideoStreamSelectHelper.cpp
+index 5d226908a320268314dde9705bd825fa7ce39b62..bda5d9c5cd58ad38e869cf35374c2ab8e0126240 100644
+--- a/xbmc/video/guilib/VideoStreamSelectHelper.cpp
++++ b/xbmc/video/guilib/VideoStreamSelectHelper.cpp
+@@ -219,7 +219,7 @@ void KODI::VIDEO::GUILIB::OpenDialogSelectAudioStream()
+     fileItem->SetProperty("stream.description", info.name);
+     fileItem->SetProperty("stream.codec", info.codecName);
+     fileItem->SetProperty("stream.codecdesc", info.codecDesc);
+-    fileItem->SetProperty("stream.channels", StreamUtils::GetLayout(info.channels));
++    fileItem->SetProperty("stream.channels", StreamUtils::GetLayout(info.channels, info.channelLayout));
+ 
+     fileItem->SetProperty("stream.isdefault", info.isDefault);
+     fileItem->SetProperty("stream.isforced", info.isForced);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 465e9f0d77ec2aa249e0fd1337f5627a1e14943b..4e30ce52d15648e0aef4856ad4946c4dbb5f6f4d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -237,11 +237,11 @@ struct PlayingSound
+ // (the kind of a bitstream: defined with the player information, below)
+ const char* BitstreamName(CAEStreamInfo::DataType type);
+ 
+-// The layout that a sound says it has ("3.0"), or nothing where only the number of its channels is known
++// The layout that a sound says it has ("3.0"), or the usual one of its number of channels; nothing where that is not known
+ std::string LayoutSaid(int channels, uint64_t layout)
+ {
+-  return layout ? StreamUtils::GetLayout(static_cast<unsigned int>(std::max(channels, 0)), layout)
+-                : std::string{};
++  return channels > 0 ? StreamUtils::GetLayout(static_cast<unsigned int>(channels), layout)
++                      : std::string{};
+ }
+ 
+ PlayingSound ReadPlayingSound(const CApplicationPlayer& player)
+@@ -17492,7 +17492,7 @@ void CWinSystemGbmGLESContext::PublishPlaybackSummary(const std::map<std::string
+                 "Playback summary of video {}: {}; the display is sent {} ({} bits); the sound "
+                 "{}, {} {}",
+                 id, published("hades.sum.vbadge"), published("hades.out.signal"),
+-                published("hades.out.depth"), published("hades.sum.abadge"),
++                published("hades.out.depth"), published("hades.sum.abadge.en"),
+                 published("hades.audio.path"), published("hades.audio.format"));
+     }
+   }
+@@ -21011,6 +21011,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+       {"hades.sum.head", ""},
+       {"hades.sum.vbadge", ""},
+       {"hades.sum.abadge", ""},
++      {"hades.sum.abadge.en", ""},
+       {"hades.audio.spk", ""},
+       {"hades.audio.spkfrom", ""},
+       {"hades.video.upscaler", ""},
+@@ -21790,11 +21791,21 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+     // Hades: (Atmos passed through to the receiver, which renders its objects, or decoded here,
+     // which leaves them out: AudioBadge())
+     const auto& audio = sound.track;
++    const auto badge = [&](const SoundWords& words)
++    {
++      return AudioBadge(audio.codecName,
++                        sound.presentation.objects ? sound.presentation.bedName : "",
++                        audio.channels, info["hades.audio.path"] == "pcm",
++                        LayoutSaid(audio.channels, audio.channelLayout), words);
++    };
+     if (sound.ready)
++    {
+       info["hades.sum.abadge"] =
+-          AudioBadge(audio.codecName, sound.presentation.objects ? sound.presentation.bedName : "",
+-                     audio.channels, info["hades.audio.path"] == "pcm",
+-                     LayoutSaid(audio.channels, audio.channelLayout));
++          badge({CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66052),
++                 EstuaryWord(52243, "objects")});
++      // (for the log, and for the report that is given to somebody else)
++      info["hades.sum.abadge.en"] = badge({});
++    }
+     // Hades: ... and how the picture and its sound leave this device, one against the other, without what
+     // the user's own settings of it move (CPresentLag)
+     if (const auto offset = AvOffsetMs(); offset && sound.ready)
+@@ -21817,9 +21828,13 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+     const std::string hdrType = dv("hades.src.hdrtype");
+     int profile = 0, level = 0, compat = 0;
+     std::sscanf(dv("hades.src.dv").c_str(), "%d %d %d", &profile, &level, &compat);
++    // (HDR10+ is of the film also where the display is not sent it, as one of SDR: as VideoPlayer.HdrType says it)
++    VideoStreamInfo stream;
++    player->GetVideoStreamInfo(CURRENT_STREAM, stream);
++    const bool hdr10Plus = stream.hdr10Plus || info["hades.video.hdr10plus"] == "yes";
+     if (!hdrType.empty())
+-      info["hades.sum.vbadge"] = VideoBadge(hdrType, info["hades.video.hdr10plus"] == "yes",
+-                                            profile, compat, dv("hades.dv.layers"));
++      info["hades.sum.vbadge"] =
++          VideoBadge(hdrType, hdr10Plus, profile, compat, dv("hades.dv.layers"));
+     SummaryInput input;
+     input.video = true;
+     input.source = hdrType;
+@@ -21962,8 +21977,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+       // processing of this picture. A summary or a page alone needs no copy.
+       if (checking && publishing.values)
+         readerPicture = PictureDetails(
+-            hdrType, info["hades.video.hdr10plus"] == "yes", profile, compat, dv("hades.dv.layers"),
+-            videoWidth, videoHeight, videoFps, processing, input.signal, modeHz, decision.get());
++            hdrType, hdr10Plus, profile, compat, dv("hades.dv.layers"), videoWidth, videoHeight,
++            videoFps, processing, input.signal, modeHz, decision.get());
+ #endif
+       info["hades.pic.profile"] = decision && decision->profile >= 0 ? decision->name : "";
+       if (decision)

@@ -552,6 +552,28 @@ void TestFolders()
   options = P::ManualChoices({right, left}, first, P::VariantOf, video, second, &target);
   Check(options.size() == 2 && video == 1 && target == 0,
         "reordering namesakes preserves both selections");
+
+  const auto beforeRows = P::saved;
+  auto third = right;
+  third.sets.front().value = 3;
+  const P::Chosen last{false, third.name, P::VariantOf(third)};
+  P::saved = {left, left, right, third};
+  std::optional<P::Chosen> selected;
+  const auto picks = [&](int at, const std::optional<P::Chosen>& expected)
+  {
+    return P::ChoiceForRow(at, revision, selected) && selected == expected;
+  };
+  Check(picks(0, first) && picks(1, first) && picks(2, second) && picks(3, last),
+        "the browser counts full rows even when the menu folds identical copies");
+  Check(!P::ChoiceForRow(4, revision, selected) && !selected &&
+            !P::ChoiceForRow(-3, revision, selected) && !selected,
+        "an invalid browser row must not select the last namesake");
+  Check(picks(-2, P::Chosen{true, {}}) && picks(-1, std::nullopt),
+        "browser choices without a profile and without an override stay distinct");
+  P::saved = {third, right, left, right};
+  Check(picks(0, last) && picks(1, second) && picks(2, first) && picks(3, second),
+        "an identical copy at the end still selects that rule");
+  P::saved = beforeRows;
 }
 
 // Two profiles compared in the video that plays: nothing of it is kept, and what the video had comes back
@@ -824,13 +846,13 @@ int main()
   if (checks != 67)
     return 2;
   TestFolders();
-  if (checks != 122)
+  if (checks != 126)
     return 2;
   TestCompare();
-  if (checks != 139)
+  if (checks != 143)
     return 2;
   TestViews();
-  if (checks != 154)
+  if (checks != 158)
     return 2;
   std::printf("FILM CHOICES %s (%d failed)\n", failed ? "FAILED" : "PASSED", failed);
   return failed ? 1 : 0;

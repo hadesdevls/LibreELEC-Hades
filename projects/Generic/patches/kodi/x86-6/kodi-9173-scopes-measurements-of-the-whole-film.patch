@@ -1,0 +1,1576 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:07:49 +0000
+Subject: [PATCH] Scopes: measurements of the whole film
+
+What the film has beyond BT.709, P3 and 1,000 nits so far, the true peak
+of its sound, the samples that are clipped and how deep its bass goes.
+The page for a phone gets these numbers too.
+---
+ .../resources/strings.po                      |  36 ++
+ system/hades/scopes/DialogHadesScopes.xml     | 376 +++++++++++++++++-
+ xbmc/cores/AudioEngine/Utils/AESoundMeter.cpp | 317 ++++++++++++++-
+ xbmc/cores/AudioEngine/Utils/AESoundMeter.h   |  83 +++-
+ xbmc/cores/VideoPlayer/HadesSound.cpp         |  47 ++-
+ xbmc/cores/VideoPlayer/HadesSound.h           |  13 +-
+ xbmc/cores/VideoPlayer/HadesSoundPlan.h       |  28 ++
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  |   1 +
+ .../VideoRenderers/HadesScopesDraw.h          | 107 ++++-
+ .../VideoRenderers/HadesScopesService.cpp     |   2 +
+ .../VideoRenderers/HadesScopesService.h       |   1 +
+ xbmc/dialogs/GUIDialogHadesScopes.cpp         |  33 +-
+ xbmc/dialogs/GUIDialogHadesScopesSound.cpp    |  19 +-
+ xbmc/network/hadesweb/WebHeard.cpp            |  26 +-
+ xbmc/network/hadesweb/WebPicture.cpp          |  14 +-
+ 15 files changed, 1063 insertions(+), 40 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 8268be29c8b45973f4091901dc8fba1a62241b0d..4d5c29c323ee5a0cf74154794bdef1713121dd34 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32401,6 +32401,12 @@ msgctxt "#66281"
+ msgid "For Dolby Vision here, turn on 'Adjust display refresh rate' in the player settings."
+ msgstr ""
+ 
++#. Hades (3.1): the view of the sound of the analyser: samples of the film so far that are cut flat at full scale. {0:s} is how many, 3 at least
++#: xbmc/dialogs/GUIDialogHadesScopesSound.cpp
++msgctxt "#66282"
++msgid "{0:s} clipped samples"
++msgstr ""
++
+ #. Hades: the test of a display converter, a display that takes only Low-Latency, with that setting off
+ #: xbmc/windowing/gbm/WinSystemGbm.cpp
+ msgctxt "#66290"
+@@ -32413,6 +32419,36 @@ msgctxt "#66291"
+ msgid "this display converter does not carry the DV form the TV needs"
+ msgstr ""
+ 
++#. Hades (3.1): the view of the colours of the analyser: of the film as far as it was seen. BT.709 and P3 are not translated
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#66295"
++msgid "So far, {0:s} % of the picture goes beyond BT.709, the colour of HD TV, and {1:s} % beyond P3 too, the colour of digital cinema."
++msgstr ""
++
++#. Hades (3.1): the same, of a film that stays in P3
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#66296"
++msgid "So far, {0:s} % of the picture goes beyond BT.709, the colour of HD TV, and practically nothing beyond P3, the colour of digital cinema."
++msgstr ""
++
++#. Hades (3.1): the same, of a film that stays in BT.709
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#66297"
++msgid "So far, practically all of the picture fits in BT.709, the colour of HD TV."
++msgstr ""
++
++#. Hades (3.1): the view of the film of the analyser: in how much of the time that was seen the picture has light of more than 1,000 nits
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#66298"
++msgid "So far, highlights pass 1,000 nits {0:s} % of the time."
++msgstr ""
++
++#. Hades (3.1): the view of the sound of the analyser: the lowest frequency of the bass that was heard so far
++#: xbmc/dialogs/GUIDialogHadesScopesSound.cpp
++msgctxt "#66299"
++msgid "Bass down to {0:s} Hz"
++msgstr ""
++
+ #. Hades: the name of the function: a phone, tablet or computer controls the TV with its browser
+ #: system/settings/settings.xml
+ msgctxt "#66300"
+diff --git a/system/hades/scopes/DialogHadesScopes.xml b/system/hades/scopes/DialogHadesScopes.xml
+index 18374b851fc8f9a311ac752be9a7b0b45a4ed300..b59f539d67b4adb4f8dff464df0883327dae8fcb 100644
+--- a/system/hades/scopes/DialogHadesScopes.xml
++++ b/system/hades/scopes/DialogHadesScopes.xml
+@@ -642,7 +642,7 @@
+ 					<left>36</left>
+ 					<top>72</top>
+ 					<width>400</width>
+-					<height>220</height>
++					<height>296</height>
+ 					<font>HadesScopeSay</font>
+ 					<textcolor>FFA9AEB8</textcolor>
+ 					<aligny>top</aligny>
+@@ -1612,6 +1612,380 @@
+ 					<aligny>center</aligny>
+ 					<label></label>
+ 				</control>
++				<control type="grouplist">
++					<left>1160</left>
++					<top>84</top>
++					<width>628</width>
++					<height>26</height>
++					<orientation>horizontal</orientation>
++					<itemgap>10</itemgap>
++					<control type="label">
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.in))</visible>
++						<width min="1" max="300">auto</width>
++						<font>HadesScopeTick</font>
++						<textcolor>FF8D97AB</textcolor>
++						<aligny>center</aligny>
++						<label>$INFO[Window.Property(hades.scopes.sound.in)]</label>
++					</control>
++					<control type="label">
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.both))</visible>
++						<width min="1" max="300">auto</width>
++						<font>HadesScopeTick</font>
++						<textcolor>FFA9AEB8</textcolor>
++						<aligny>center</aligny>
++						<label>→</label>
++					</control>
++					<control type="label">
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.out))</visible>
++						<width min="1" max="300">auto</width>
++						<font>HadesScopeTick</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<label>$INFO[Window.Property(hades.scopes.sound.out)]</label>
++					</control>
++				</control>
++				<control type="label">
++					<left>1160</left>
++					<top>110</top>
++					<width>628</width>
++					<height>24</height>
++					<font>HadesScopeTick</font>
++					<textcolor>=FFFFDEB3</textcolor>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$INFO[Window.Property(hades.scopes.sound.lowered)]</label>
++				</control>
++				<control type="label">
++					<left>1160</left>
++					<top>110</top>
++					<width>628</width>
++					<height>24</height>
++					<visible>String.IsEmpty(Window.Property(hades.scopes.sound.lowered))</visible>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$INFO[Window.Property(hades.scopes.sound.source)]</label>
++				</control>
++				<control type="image" id="5010">
++					<left>1160</left>
++					<top>142</top>
++					<width>628</width>
++					<height>184</height>
++					<texture colordiffuse="00FFFFFF">special://xbmc/system/hades/colors-white.png</texture>
++				</control>
++				<control type="label" id="5011">
++					<left>1160</left>
++					<top>142</top>
++					<width>50</width>
++					<height>24</height>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<aligny>center</aligny>
++					<label></label>
++				</control>
++				<control type="label" id="5012">
++					<left>1160</left>
++					<top>142</top>
++					<width>50</width>
++					<height>24</height>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<align>right</align>
++					<aligny>center</aligny>
++					<label></label>
++				</control>
++			</control>
++			<control type="group">
++				<left>0</left>
++				<top>0</top>
++				<width>1824</width>
++				<height>580</height>
++				<visible>String.IsEqual(Window.Property(hades.scopes.view),sound) + String.IsEqual(Window.Property(hades.scopes.size),large)</visible>
++				<control type="image">
++					<left>500</left>
++					<top>84</top>
++					<width>760</width>
++					<height>376</height>
++					<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.inroom))</visible>
++					<texture border="37" colordiffuse="0AFFFFFF">special://xbmc/system/hades/shapes/r37.png</texture>
++				</control>
++				<control type="image">
++					<left>500</left>
++					<top>84</top>
++					<width>760</width>
++					<height>376</height>
++					<visible>String.IsEqual(Window(Home).Property(hades.room),plan)</visible>
++					<texture border="37" colordiffuse="0CFFFFFF">special://xbmc/system/hades/shapes/r37.png</texture>
++				</control>
++				<control type="hadesroom" id="5100">
++					<left>500</left>
++					<top>84</top>
++					<width>760</width>
++					<height>376</height>
++					<font>HadesScopeLabel</font>
++					<textcolor>FFF7F6F2</textcolor>
++				</control>
++				<control type="grouplist">
++					<left>1310</left>
++					<top>84</top>
++					<width>478</width>
++					<height>376</height>
++					<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.why))</visible>
++					<orientation>vertical</orientation>
++					<align>center</align>
++					<itemgap>12</itemgap>
++					<control type="textbox">
++						<width>478</width>
++						<height min="30" max="140">auto</height>
++						<font>HadesScopeTitle</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<label>$INFO[Window.Property(hades.scopes.sound.why)]</label>
++					</control>
++					<control type="textbox">
++						<width>478</width>
++						<height min="30" max="68">auto</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.todo))</visible>
++						<font>HadesScopeSay</font>
++						<textcolor>FFA9AEB8</textcolor>
++						<label>$INFO[Window.Property(hades.scopes.sound.todo)]</label>
++					</control>
++				</control>
++				<control type="label" id="5101">
++					<left>500</left>
++					<top>84</top>
++					<width>56</width>
++					<height>24</height>
++					<font>HadesScopeLabel</font>
++					<textcolor>FFF7F6F2</textcolor>
++					<align>center</align>
++					<aligny>center</aligny>
++					<label></label>
++				</control>
++				<control type="grouplist">
++					<left>1310</left>
++					<top>84</top>
++					<width>478</width>
++					<height>26</height>
++					<orientation>horizontal</orientation>
++					<itemgap>10</itemgap>
++					<control type="label">
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.in))</visible>
++						<width min="1" max="300">auto</width>
++						<font>HadesScopeTick</font>
++						<textcolor>FF8D97AB</textcolor>
++						<aligny>center</aligny>
++						<label>$INFO[Window.Property(hades.scopes.sound.in)]</label>
++					</control>
++					<control type="label">
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.both))</visible>
++						<width min="1" max="300">auto</width>
++						<font>HadesScopeTick</font>
++						<textcolor>FFA9AEB8</textcolor>
++						<aligny>center</aligny>
++						<label>→</label>
++					</control>
++					<control type="label">
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.out))</visible>
++						<width min="1" max="300">auto</width>
++						<font>HadesScopeTick</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<label>$INFO[Window.Property(hades.scopes.sound.out)]</label>
++					</control>
++				</control>
++				<control type="label">
++					<left>1310</left>
++					<top>110</top>
++					<width>478</width>
++					<height>24</height>
++					<font>HadesScopeTick</font>
++					<textcolor>=FFFFDEB3</textcolor>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$INFO[Window.Property(hades.scopes.sound.lowered)]</label>
++				</control>
++				<control type="label">
++					<left>1310</left>
++					<top>110</top>
++					<width>478</width>
++					<height>24</height>
++					<visible>String.IsEmpty(Window.Property(hades.scopes.sound.lowered))</visible>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$INFO[Window.Property(hades.scopes.sound.changed)]</label>
++				</control>
++				<control type="image" id="5110">
++					<left>1310</left>
++					<top>146</top>
++					<width>478</width>
++					<height>308</height>
++					<texture colordiffuse="00FFFFFF">special://xbmc/system/hades/colors-white.png</texture>
++				</control>
++				<control type="label" id="5111">
++					<left>1310</left>
++					<top>146</top>
++					<width>50</width>
++					<height>24</height>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<aligny>center</aligny>
++					<label></label>
++				</control>
++				<control type="label" id="5112">
++					<left>1310</left>
++					<top>146</top>
++					<width>50</width>
++					<height>24</height>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<align>right</align>
++					<aligny>center</aligny>
++					<label></label>
++				</control>
++				<control type="grouplist">
++					<left>36</left>
++					<top>352</top>
++					<width>440</width>
++					<height>130</height>
++					<visible>String.IsEmpty(Window.Property(hades.scopes.sound.speaker))</visible>
++					<orientation>vertical</orientation>
++					<itemgap>2</itemgap>
++					<control type="label">
++						<width>440</width>
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.range))</visible>
++						<font>HadesScopeLabel</font>
++						<textcolor>FFF7F6F2</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<label>$INFO[Window.Property(hades.scopes.sound.range)]</label>
++					</control>
++					<control type="label">
++						<width>440</width>
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.peak))</visible>
++						<font>HadesScopeLabel</font>
++						<textcolor>FFA9AEB8</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<label>$INFO[Window.Property(hades.scopes.sound.peak)]</label>
++					</control>
++					<control type="label">
++						<width>440</width>
++						<height>26</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.clipped))</visible>
++						<font>HadesScopeLabel</font>
++						<textcolor>=FFFFDEB3</textcolor>
++						<aligny>center</aligny>
++						<scroll>true</scroll>
++						<label>$INFO[Window.Property(hades.scopes.sound.clipped)]</label>
++					</control>
++					<control type="label">
++						<width>440</width>
++						<height>44</height>
++						<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.source))</visible>
++						<font>HadesScopeTick</font>
++						<textcolor>FFA9AEB8</textcolor>
++						<aligny>top</aligny>
++						<wrapmultiline>true</wrapmultiline>
++						<label>$INFO[Window.Property(hades.scopes.sound.source)]</label>
++					</control>
++				</control>
++				<control type="label">
++					<left>36</left>
++					<top>360</top>
++					<width>340</width>
++					<height>30</height>
++					<font>HadesScopeSay</font>
++					<textcolor>=FFFFDEB3</textcolor>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$INFO[Window.Property(hades.scopes.sound.speaker)]</label>
++				</control>
++				<control type="label">
++					<left>376</left>
++					<top>360</top>
++					<width>100</width>
++					<height>30</height>
++					<font>HadesScopeSay</font>
++					<textcolor>FFF7F6F2</textcolor>
++					<align>right</align>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$INFO[Window.Property(hades.scopes.sound.speakerlevel)]</label>
++				</control>
++				<control type="label">
++					<left>36</left>
++					<top>394</top>
++					<width>440</width>
++					<height>74</height>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<aligny>top</aligny>
++					<wrapmultiline>true</wrapmultiline>
++					<label>$INFO[Window.Property(hades.scopes.sound.speakermore)]</label>
++				</control>
++				<control type="label">
++					<left>36</left>
++					<top>484</top>
++					<width>440</width>
++					<height>26</height>
++					<visible>!String.IsEmpty(Window.Property(hades.scopes.sound.film))</visible>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$LOCALIZE[67596]</label>
++				</control>
++				<control type="image" id="5120">
++					<left>500</left>
++					<top>478</top>
++					<width>1288</width>
++					<height>40</height>
++					<texture colordiffuse="00FFFFFF">special://xbmc/system/hades/colors-white.png</texture>
++				</control>
++				<control type="label" id="5121">
++					<left>500</left>
++					<top>522</top>
++					<width>110</width>
++					<height>24</height>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<align>center</align>
++					<aligny>center</aligny>
++					<label></label>
++				</control>
++				<control type="label">
++					<left>36</left>
++					<top>546</top>
++					<width>440</width>
++					<height>22</height>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$INFO[Window.Property(hades.scopes.sound.receiver)]</label>
++				</control>
++				<control type="label">
++					<left>500</left>
++					<top>546</top>
++					<width>1288</width>
++					<height>22</height>
++					<font>HadesScopeTick</font>
++					<textcolor>FFA9AEB8</textcolor>
++					<aligny>center</aligny>
++					<scroll>true</scroll>
++					<label>$INFO[Window.Property(hades.scopes.sound.quiet)]</label>
++				</control>
+ 			</control>
+ 		</control>
+ 		<control type="group" id="950">
+diff --git a/xbmc/cores/AudioEngine/Utils/AESoundMeter.cpp b/xbmc/cores/AudioEngine/Utils/AESoundMeter.cpp
+index 3706d581567be98f7a1524d9032388d86b1c8371..c564f45a653b33e373bb12ffdf896d0236a43b26 100644
+--- a/xbmc/cores/AudioEngine/Utils/AESoundMeter.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AESoundMeter.cpp
+@@ -102,6 +102,57 @@ constexpr double UNDER = 0.35; // The index: under this one the voices are cover
+ constexpr double OVER = 0.55; // ... and over this one they are clear.
+ constexpr double MARGIN = 0.05;
+ constexpr size_t PATIENCE = 20; // One second, so that the words do not blink.
++
++// Full scale, as whole numbers of 16 bits have it, which are the coarsest that come.
++constexpr float FULL = 32767.0f / 32768.0f - 1e-6f;
++constexpr float OVER_FULL = 1.0f + 1e-6f; // (past it nothing was cut: it is a decoder's, and has room)
++constexpr size_t FLAT = 3; // One sample or two there are a peak that just fits.
++// How far down the sound comes from there where it was cut. The top of a deep bass at full scale
++// has a few samples in a row there too, and the next one is a tenth of this away.
++constexpr float STEP_DOWN = 0.0003f;
++
++// The bass. A cinema plays the full scale of a speaker at 105 dB, and the subwoofer 10 dB louder.
++constexpr double CINEMA = 105;
++constexpr float SUBWOOFER = 3.16227766f;
++constexpr double FEW = 375; // Samples per second, for a bass up to 125 Hz.
++constexpr double LOWEST_BASS = 8; // Hz: under it there is what moves a microphone, and no film.
++constexpr double FAR_UNDER = 0.1; // 10 dB: how far under the loudest a speaker is said to reach.
++constexpr double LASTS = 0.1; // ... and how much of it there has to be from one moment to the next.
++// From where a tone is heard, in dB: ISO 226 from 20 Hz up, and measurements of the same under it.
++constexpr std::array<std::array<double, 2>, 12> HEARD{{{8, 100},
++                                                       {10, 97},
++                                                       {12.5, 92},
++                                                       {16, 88},
++                                                       {20, 78.5},
++                                                       {25, 68.7},
++                                                       {31.5, 59.5},
++                                                       {40, 51.1},
++                                                       {50, 44},
++                                                       {63, 37.5},
++                                                       {80, 31.5},
++                                                       {125, 22.1}}};
++double HeardFrom(double hertz)
++{
++  for (size_t i = 1; i < HEARD.size(); ++i)
++    if (hertz <= HEARD[i][0])
++    {
++      const double part = std::log(std::max(hertz, HEARD[0][0]) / HEARD[i - 1][0]) /
++                          std::log(HEARD[i][0] / HEARD[i - 1][0]);
++      return std::lerp(HEARD[i - 1][1], HEARD[i][1], part);
++    }
++  return HEARD.back()[1];
++}
++
++double Sinc(double x)
++{
++  return x == 0 ? 1 : std::sin(std::numbers::pi * x) / (std::numbers::pi * x);
++}
++// The window of Blackman, 0 at both ends and 1 in the middle. `at`: from 0 to 1.
++double Blackman(double at)
++{
++  return 0.42 - 0.5 * std::cos(2 * std::numbers::pi * at) +
++         0.08 * std::cos(4 * std::numbers::pi * at);
++}
+ } // namespace
+ 
+ // ---- the gates
+@@ -225,18 +276,259 @@ private:
+   std::unique_ptr<float[], Free> m_out;
+ };
+ 
++// ---- the peaks
++
++Peaks::Peaks(double rate)
++{
++  // BS.1770-5, annex 2: four places for each sample at 48 kHz, and as close to each other at more.
++  const size_t places = rate < 64000 ? 4 : rate < 128000 ? 2 : 1;
++  for (size_t place = 1; place < places; ++place)
++  {
++    Way& way = m_ways.emplace_back();
++    const double part = static_cast<double>(place) / static_cast<double>(places);
++    double sum = 0;
++    for (size_t k = 0; k < TAPS; ++k)
++    {
++      const double away = static_cast<double>(k) - (TAPS / 2 - 1) - part;
++      const double window = std::cos(std::numbers::pi * away / (TAPS + 1));
++      way[k] = static_cast<float>(Sinc(away) * window * window);
++      sum += static_cast<double>(way[k]);
++    }
++    float all = 0;
++    for (float& tap : way)
++    {
++      tap = static_cast<float>(static_cast<double>(tap) / sum);
++      all += std::abs(tap);
++    }
++    m_most = std::max(m_most, all);
++  }
++}
++
++float Peaks::Highest(const float* samples, size_t count, size_t apart)
++{
++  m_clipped = 0;
++  m_line.resize(m_known + count);
++  float highest = 0;
++  for (size_t i = 0; i < count; ++i)
++  {
++    const float sample = samples[i * apart];
++    m_line[m_known + i] = sample;
++    highest = std::max(highest, std::abs(sample));
++    Cut(sample);
++  }
++  if (!m_ways.empty())
++    for (size_t at = 0; at + TAPS <= m_line.size(); at += BLOCK)
++    {
++      std::array<float, BLOCK + TAPS - 1> near{};
++      std::copy_n(m_line.begin() + static_cast<ptrdiff_t>(at),
++                  std::min(near.size(), m_line.size() - at), near.begin());
++      // (only where there can be more between the samples than what was found so far)
++      float around = 0;
++      for (const float sample : near)
++        around = std::max(around, std::abs(sample));
++      if (around * m_most <= highest)
++        continue;
++      for (const Way& way : m_ways)
++      {
++        std::array<float, BLOCK> between{};
++        for (size_t k = 0; k < TAPS; ++k)
++          for (size_t i = 0; i < BLOCK; ++i)
++            between[i] += way[k] * near[i + k];
++        // (after the last samples come others, and not the silence that is here)
++        const size_t places = std::min(BLOCK, m_line.size() - TAPS + 1 - at);
++        for (size_t i = 0; i < places; ++i)
++          highest = std::max(highest, std::abs(between[i]));
++      }
++    }
++  const size_t keep = std::min(m_line.size(), TAPS - 1);
++  std::copy(m_line.end() - static_cast<ptrdiff_t>(keep), m_line.end(), m_line.begin());
++  m_known = keep;
++  return highest;
++}
++
++void Peaks::Cut(float sample)
++{
++  const float level = std::abs(sample);
++  const bool full = level >= FULL && level <= OVER_FULL;
++  if (m_flat > 0 && (!full || (sample > 0) != (m_side > 0)))
++  {
++    if (m_flat >= FLAT && std::min(m_before, m_side > 0 ? sample : -sample) < 1 - STEP_DOWN)
++      m_clipped += static_cast<uint32_t>(m_flat);
++    m_flat = 0;
++  }
++  if (full && ++m_flat == 1)
++  {
++    m_side = sample;
++    m_before = sample > 0 ? m_last : -m_last;
++  }
++  m_last = sample;
++}
++
++void Peaks::Reset()
++{
++  m_known = 0;
++  m_flat = 0;
++  m_last = 0;
++}
++
++// ---- the bass
++
++Bass::Fewer::Fewer(size_t by, size_t taps) : m_by(by), m_taps(taps), m_line(taps, 0.0f)
++{
++  // Half of the new rate goes 6 dB down, and what would come back under 125 Hz is not there.
++  double sum = 0;
++  for (size_t i = 0; i < taps; ++i)
++  {
++    const double at = static_cast<double>(i) + 0.5;
++    const double away = (at - static_cast<double>(taps) / 2) / static_cast<double>(by);
++    const double tap = Sinc(away) * Blackman(at / static_cast<double>(taps));
++    m_taps[i] = static_cast<float>(tap);
++    sum += tap;
++  }
++  for (float& tap : m_taps)
++    tap = static_cast<float>(static_cast<double>(tap) / sum);
++}
++
++void Bass::Fewer::Add(std::span<const float> samples, std::vector<float>& to)
++{
++  const size_t before = m_line.size();
++  m_line.insert(m_line.end(), samples.begin(), samples.end());
++  const size_t taps = m_taps.size();
++  size_t first = m_next;
++  for (; first + taps <= m_line.size(); first += m_by)
++    to.push_back(std::inner_product(m_taps.begin(), m_taps.end(),
++                                    m_line.begin() + static_cast<ptrdiff_t>(first), 0.0f));
++  const size_t done = std::min(first, before + samples.size());
++  m_line.erase(m_line.begin(), m_line.begin() + static_cast<ptrdiff_t>(done));
++  m_next = first - done;
++}
++
++void Bass::Fewer::Reset()
++{
++  m_line.assign(m_taps.size(), 0.0f);
++  m_next = 0;
++}
++
++namespace
++{
++size_t FirstOf(double rate)
++{
++  return std::max<size_t>(1, static_cast<size_t>(std::llround(rate / (4 * FEW))));
++}
++} // namespace
++
++Bass::Bass(double rate)
++  : m_fewer{Fewer(FirstOf(rate), 7 * FirstOf(rate)), Fewer(4, 64)},
++    m_width(rate / static_cast<double>(4 * FirstOf(rate) * LONG))
++{
++  for (size_t i = 0; i < LONG; ++i)
++    m_turn[i] = static_cast<float>(std::cos(2 * std::numbers::pi * static_cast<double>(i) / LONG));
++}
++
++void Bass::Add(std::span<const float> samples)
++{
++  m_half.clear();
++  m_fewer[0].Add(samples, m_half);
++  m_fewer[1].Add(m_half, m_few);
++  while (m_few.size() >= LENGTH)
++  {
++    // (in two looks in a row: where a tone begins or ends there is some of all that is around it,
++    // and a drum would seem to go deeper than it does)
++    const float now = Look();
++    m_deepest = m_last > 0 && now > 0 ? std::max(m_last, now) : 0;
++    m_last = now;
++    m_few.erase(m_few.begin(), m_few.begin() + LENGTH / 4);
++  }
++}
++
++// N samples from `first` on, in a window of Hann. The power of a sine is that of its line and of
++// the two beside it.
++template<size_t N>
++Bass::Lines<N> Bass::Spectrum(size_t first) const
++{
++  constexpr size_t EACH = LONG / N;
++  const auto from = m_few.begin() + static_cast<ptrdiff_t>(first);
++  const float mean = std::accumulate(from, from + N, 0.0f) / static_cast<float>(N);
++  std::array<float, N> piece;
++  for (size_t i = 0; i < N; ++i)
++    piece[i] = (m_few[first + i] - mean) * (0.5f - 0.5f * m_turn[i * EACH]);
++  Lines<N> lines{};
++  for (size_t k = 0; k < lines.size(); ++k)
++  {
++    double real = 0, other = 0;
++    for (size_t i = 0; i < N; ++i)
++    {
++      real += static_cast<double>(piece[i] * m_turn[k * i * EACH % LONG]);
++      other += static_cast<double>(piece[i] * m_turn[(k * i * EACH + LONG / 4) % LONG]);
++    }
++    lines[k] = 2 / (0.375 * N * N) * (real * real + other * other);
++  }
++  return lines;
++}
++
++float Bass::Look() const
++{
++  const auto around = [](const auto& lines, size_t k)
++  { return lines[k - 1] + lines[k] + lines[std::min(k + 1, lines.size() - 1)]; };
++  Lines<LONG> mean{};
++  for (const size_t first : {0u, 1u, 2u})
++  {
++    const Lines<LONG> one = Spectrum<LONG>(first * LONG / 2);
++    for (size_t k = 0; k < mean.size(); ++k)
++      mean[k] += one[k] / 3;
++  }
++  std::array<Lines<SHORT>, 7> moments;
++  for (size_t i = 0; i < moments.size(); ++i)
++    moments[i] = Spectrum<SHORT>(i * SHORT / 2);
++
++  const auto first = std::max<size_t>(1, static_cast<size_t>(std::ceil(LOWEST_BASS / m_width)));
++  double most = 0;
++  for (size_t k = first; k + 1 < mean.size(); ++k)
++    most = std::max(most, around(mean, k));
++  for (size_t k = first; k + 1 < mean.size(); ++k)
++  {
++    const double power = around(mean, k);
++    // (the foot of a tone is not another one)
++    if (power < FAR_UNDER * most || mean[k] < mean[k + 1] / 2)
++      continue;
++    const double hertz = (static_cast<double>(k) + (mean[k + 1] - mean[k - 1]) / power) * m_width;
++    if (CINEMA + Db(power) < HeardFrom(hertz))
++      continue;
++    // It lasts: it is in a moment and in the next one, which have no sample in common. A click, or
++    // a step from one level to another, is only in one.
++    bool lasts = false;
++    const size_t line = std::max<size_t>((k * SHORT + LONG / 2) / LONG, 1);
++    for (size_t i = 0; i + 2 < moments.size() && !lasts; ++i)
++      lasts = std::min(around(moments[i], line), around(moments[i + 2], line)) >= LASTS * power;
++    if (lasts)
++      return static_cast<float>(hertz);
++  }
++  return 0;
++}
++
++void Bass::Reset()
++{
++  for (Fewer& fewer : m_fewer)
++    fewer.Reset();
++  m_few.clear();
++  m_last = m_deepest = 0;
++}
++
+ // ---- the meter
+ 
+ Meter::Meter(std::vector<AEChannel> speakers, unsigned int sampleRate)
+   : m_speakers(std::move(speakers)),
+     m_rate(sampleRate),
+     m_step(std::max(1u, sampleRate / 20)),
+-    m_filters(Weighting(sampleRate))
++    m_filters(Weighting(sampleRate)),
++    m_bass(sampleRate)
+ {
+   m_speakers.resize(std::min(m_speakers.size(), MOST_SPEAKERS));
+   m_samples.resize(m_step * m_speakers.size());
++  m_together.resize(m_step);
+   for (const AEChannel speaker : m_speakers)
+     m_weighted.push_back({WeightOf(speaker, m_speakers)});
++  m_peaks.assign(m_speakers.size(), Peaks(sampleRate));
+   const auto centre = std::ranges::find(m_speakers, AE_CH_FC);
+   // (alone, there is nothing to compare it with)
+   const auto others = std::ranges::count_if(m_speakers, [](AEChannel speaker)
+@@ -277,19 +569,20 @@ Reading Meter::Measure()
+   for (size_t s = 0; s < m_speakers.size(); ++s)
+   {
+     double power = 0;
+-    float peak = 0;
+     for (size_t i = s; i < m_samples.size(); i += m_speakers.size())
+     {
+       if (!std::isfinite(m_samples[i]))
+         m_samples[i] = 0;
+       power += Square(m_samples[i]);
+-      peak = std::max(peak, std::abs(m_samples[i]));
+     }
+     reading.level[s] = static_cast<float>(Db(power / static_cast<double>(m_step)));
+-    reading.peak[s] = static_cast<float>(Db(Square(peak)));
++    reading.peak[s] = static_cast<float>(
++        Db(Square(m_peaks[s].Highest(m_samples.data() + s, m_step, m_speakers.size()))));
++    reading.clipped += m_peaks[s].Clipped();
+   }
+   Loudness(reading);
+   Speech(reading);
++  Depth(reading);
+   return reading;
+ }
+ 
+@@ -434,11 +727,27 @@ void Meter::Speech(Reading& reading)
+   reading.voices = m_voices;
+ }
+ 
++void Meter::Depth(Reading& reading)
++{
++  std::ranges::fill(m_together, 0.0f);
++  for (size_t s = 0; s < m_speakers.size(); ++s)
++  {
++    const float louder = IsBass(m_speakers[s]) ? SUBWOOFER : 1.0f;
++    for (size_t i = 0; i < m_step; ++i)
++      m_together[i] += louder * m_samples[i * m_speakers.size() + s];
++  }
++  m_bass.Add(m_together);
++  reading.deepest = m_bass.Deepest();
++}
++
+ void Meter::Discontinuity()
+ {
+   m_filled = 0;
+   m_steps = 0;
+   m_heard = 0;
++  m_bass.Reset();
++  for (Peaks& peaks : m_peaks)
++    peaks.Reset();
+   for (Weighted& w : m_weighted)
+     for (auto& state : w.states)
+       state[0] = state[1] = 0;
+diff --git a/xbmc/cores/AudioEngine/Utils/AESoundMeter.h b/xbmc/cores/AudioEngine/Utils/AESoundMeter.h
+index 98f6f2f94de75ff92da7ea51019a13ce96933e5c..3aaac4f18cd29ff4636f86d6af36dd59106416ca 100644
+--- a/xbmc/cores/AudioEngine/Utils/AESoundMeter.h
++++ b/xbmc/cores/AudioEngine/Utils/AESoundMeter.h
+@@ -60,7 +60,13 @@ struct Reading
+   double at{0}; // When the end of it is heard, in seconds of the steady clock.
+   size_t speakers{0};
+   std::array<float, MOST_SPEAKERS> level{}; // dB under full scale, RMS.
+-  std::array<float, MOST_SPEAKERS> peak{}; // The highest sample, the same.
++  // Its highest peak, the same: the true one of BS.1770-5, annex 2, that can be between two samples
++  // and past full scale.
++  std::array<float, MOST_SPEAKERS> peak{};
++  uint32_t clipped{0}; // Samples of all of them that were cut flat at full scale.
++  // How deep the bass of the last second goes, in Hz: that of all the speakers together, as they
++  // add up in a room. 0: there is none that anybody would hear.
++  float deepest{0};
+   // ITU-R BS.1770-5 and EBU R 128, in LUFS and LU: over 0.4 s, over 3 s, of everything since
+   // the start, and how far apart its quiet and loud parts are.
+   float momentary{UNKNOWN};
+@@ -97,6 +103,77 @@ private:
+   double m_power{0};
+ };
+ 
++// The highest point of the curve that goes through the samples of one speaker, which can be
++// between two of them, and how many of them were cut.
++class Peaks
++{
++public:
++  explicit Peaks(double rate);
++  // The samples of a step, each one `apart` places from the last. The absolute value.
++  float Highest(const float* samples, size_t count, size_t apart);
++  uint32_t Clipped() const { return m_clipped; } // In the last step.
++  void Reset();
++
++private:
++  static constexpr size_t TAPS = 16;
++  static constexpr size_t BLOCK = 16; // How many samples are looked at together.
++  using Way = std::array<float, TAPS>;
++  void Cut(float sample);
++
++  std::vector<Way> m_ways; // To each place between two samples.
++  float m_most{0}; // By how much a place between them can be over all that are around it.
++  std::vector<float> m_line; // The last samples of the step before, and those of this one.
++  size_t m_known{0}; // How many of the step before there are.
++  uint32_t m_clipped{0};
++  size_t m_flat{0}; // Samples in a row at full scale, on the same side.
++  float m_side{0};
++  float m_last{0};
++  float m_before{0}; // The one before them.
++};
++
++// How deep the bass goes: the lowest frequency that lasts for a moment, is not far under the
++// loudest of the bass of that same moment, and is loud enough to be heard in a cinema.
++class Bass
++{
++public:
++  explicit Bass(double rate);
++  // What all the speakers play together.
++  void Add(std::span<const float> samples);
++  float Deepest() const { return m_deepest; }
++  void Reset();
++
++private:
++  // One of so many samples, without what does not fit between them.
++  class Fewer
++  {
++  public:
++    Fewer(size_t by, size_t taps);
++    void Add(std::span<const float> samples, std::vector<float>& to);
++    void Reset();
++
++  private:
++    size_t m_by;
++    std::vector<float> m_taps;
++    std::vector<float> m_line;
++    size_t m_next{0};
++  };
++  static constexpr size_t LENGTH = 512; // 1.4 s, a quarter of them new each time.
++  static constexpr size_t LONG = LENGTH / 2; // Of a spectrum with lines that are 1.5 Hz apart...
++  static constexpr size_t SHORT = LENGTH / 4; // ... and of one of a third of a second.
++  template<size_t N>
++  using Lines = std::array<double, N * 88 / LONG + 2>; // Up to 125 Hz.
++  template<size_t N>
++  Lines<N> Spectrum(size_t first) const;
++  float Look() const;
++
++  std::array<Fewer, 2> m_fewer;
++  std::vector<float> m_half, m_few;
++  double m_width; // Of a line of the long one, in Hz.
++  std::array<float, LONG> m_turn{}; // A cosine.
++  float m_last{0}; // What the last look found.
++  float m_deepest{0};
++};
++
+ // Measures what comes out of an output. It is not for the audio thread.
+ class Meter
+ {
+@@ -132,6 +209,7 @@ private:
+   Reading Measure();
+   void Loudness(Reading& reading);
+   void Speech(Reading& reading);
++  void Depth(Reading& reading);
+ 
+   std::vector<AEChannel> m_speakers;
+   unsigned int m_rate;
+@@ -147,6 +225,9 @@ private:
+   };
+   std::array<PEQ::Biquad, 2> m_filters;
+   std::vector<Weighted> m_weighted;
++  std::vector<Peaks> m_peaks;
++  Bass m_bass;
++  std::vector<float> m_together;
+   std::array<double, STEPS> m_powers{};
+   size_t m_steps{0}; // Since the last discontinuity.
+   uint64_t m_gated{0};
+diff --git a/xbmc/cores/VideoPlayer/HadesSound.cpp b/xbmc/cores/VideoPlayer/HadesSound.cpp
+index 28844c23e58fbf35765ed4174105574530e29e90..694878845565def960f9a866f55ce12f839ef598 100644
+--- a/xbmc/cores/VideoPlayer/HadesSound.cpp
++++ b/xbmc/cores/VideoPlayer/HadesSound.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "HadesSound.h"
+ 
++#include "HadesSoundPlan.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/DataCacheCore.h"
+@@ -78,24 +79,39 @@ public:
+       peak = std::max(peak, reading.peak[s]);
+     std::lock_guard lock(m_lock);
+     OfThis();
+-    const auto at = static_cast<size_t>(second);
++    // (the player says where it is a few times a second, and from one time to the next it can seem to
++    // go back a little: that is still the second that began, which would lose what it had)
++    const bool still = m_last != NONE && second < static_cast<double>(m_last) &&
++                       second > static_cast<double>(m_last) - 0.5;
++    const size_t at = still ? m_last : static_cast<size_t>(second);
+     if (m_film.size() <= at)
+       m_film.resize(at + 1);
+     Second& one = m_film[at];
+     // (one that is heard again is what it is now)
+     if (at != m_last)
++    {
++      m_sum = SumOf(m_film);
+       one = {};
++    }
+     m_last = at;
+     if (std::isfinite(reading.momentary))
+       one.loud =
+           std::isfinite(one.loud) ? std::max(one.loud, reading.momentary) : reading.momentary;
+     one.peak = std::max(one.peak, peak);
++    one.clipped += reading.clipped;
++    if (reading.deepest > 0)
++      one.deepest = one.deepest > 0 ? std::min(one.deepest, reading.deepest) : reading.deepest;
+   }
+   void Clear()
+   {
+     std::lock_guard lock(m_lock);
+-    m_film.clear();
+-    m_last = NONE;
++    Nothing();
++  }
++  SoFar Sum()
++  {
++    std::lock_guard lock(m_lock);
++    OfThis();
++    return m_sum;
+   }
+   std::vector<Second> Take()
+   {
+@@ -112,13 +128,19 @@ private:
+     if (video == m_video)
+       return;
+     m_video = video;
++    Nothing();
++  }
++  void Nothing()
++  {
+     m_film.clear();
+     m_last = NONE;
++    m_sum = {};
+   }
+   static constexpr size_t NONE = static_cast<size_t>(-1);
+   std::mutex m_lock;
+   std::vector<Second> m_film;
+   size_t m_last{NONE};
++  SoFar m_sum; // Worked out as each second begins.
+   unsigned int m_video{0};
+ };
+ Heard g_heard;
+@@ -336,18 +358,23 @@ public:
+       m_video = video;
+       m_readings.clear();
+       m_carried.clear();
++      m_cut = 0;
+       m_shown = {};
+     }
+     const double now = Now();
+     while (!m_carried.empty() && m_carried.front().reading.at <= now)
+     {
+       Brought(m_carried.front());
++      m_cut += m_carried.front().reading.clipped;
+       m_carried.pop_front();
+     }
+     while (!m_readings.empty() && m_readings.front().reading.at <= now)
+     {
+-      const Told& told = m_readings.front();
++      Told& told = m_readings.front();
+       Heard(told);
++      // (a sample is cut in the track, and once Hades has done something with it nobody would know)
++      if (!m_shown.carried.speakers.empty())
++        told.reading.clipped = std::exchange(m_cut, 0);
+       g_heard.Add(playing - (now - told.reading.at), told.reading);
+       m_readings.pop_front();
+     }
+@@ -381,6 +408,7 @@ public:
+                         ? KODI::UTILS::CODEC_NAMES::Name(avcodec_get_name(unread))
+                         : "";
+     m_shown.film = m_video;
++    m_shown.soFar = g_heard.Sum();
+     return m_shown;
+   }
+ 
+@@ -471,6 +499,7 @@ private:
+   {
+     std::unique_ptr<Meter> meter;
+     double next{0}; // When the next frame should be heard.
++    bool jumped{false}; // Nothing has been measured since its last gap.
+   };
+ 
+   void Measure(Source& source,
+@@ -485,6 +514,7 @@ private:
+   {
+     if (speakers.empty() || rate == 0)
+       return;
++    source.jumped = source.jumped || !follows;
+     if (!source.meter || source.meter->Speakers() != speakers || source.meter->SampleRate() != rate)
+       source.meter = std::make_unique<Meter>(speakers, rate);
+     else if (!follows)
+@@ -494,8 +524,14 @@ private:
+                       {
+                         std::lock_guard lock(m_lock);
+                         // (what was to be heard after this one was thrown away by a seek)
+-                        while (!readings.empty() && readings.back().reading.at >= reading.at)
++                        const bool jumped = std::exchange(source.jumped, false);
++                        while (jumped && !readings.empty() &&
++                               readings.back().reading.at >= reading.at)
+                           readings.pop_back();
++                        // (without one, the output told its delay better: all of it is heard, before this one)
++                        for (auto told = readings.rbegin();
++                             told != readings.rend() && told->reading.at > reading.at; ++told)
++                          told->reading.at = reading.at;
+                         if (readings.size() < MOST_READINGS)
+                           readings.push_back({reading, from, speakers, loweredDb});
+                       });
+@@ -617,6 +653,7 @@ private:
+   std::mutex m_lock;
+   std::deque<Told> m_readings; // Measured, and not heard yet.
+   std::deque<Told> m_carried; // The same of what the track has.
++  uint32_t m_cut{0}; // Of its samples, since the last reading that was heard.
+   Shown m_shown;
+   unsigned int m_video{HADES_SCOPES::VideoNow()};
+   std::array<double, MOST_SPEAKERS> m_heldAt{};
+diff --git a/xbmc/cores/VideoPlayer/HadesSound.h b/xbmc/cores/VideoPlayer/HadesSound.h
+index 755713a586f71eaf5bb554fbcdebd71d3848ba0d..14a78f47005836aac57702883de5dfe5da4d0b52 100644
+--- a/xbmc/cores/VideoPlayer/HadesSound.h
++++ b/xbmc/cores/VideoPlayer/HadesSound.h
+@@ -74,10 +74,20 @@ struct Second
+ {
+   float loud = std::numeric_limits<
+       float>::quiet_NaN(); //!< the loudest 0.4 s of it, in LUFS; or it has not been heard
+-  float peak = AE::SOUND::SILENT_DB;
++  float peak = AE::SOUND::SILENT_DB; //!< its highest, between the samples too
++  float deepest = 0; //!< how deep its bass went, in Hz; 0: there was none
++  uint32_t clipped = 0; //!< samples cut at full scale
+   bool operator==(const Second&) const = default;
+ };
+ 
++//! All of those together
++struct SoFar
++{
++  float highest = AE::SOUND::SILENT_DB;
++  float deepest = 0;
++  uint64_t clipped = 0;
++};
++
+ struct Shown
+ {
+   unsigned int film = 0; //!< the video that it is of: another number is another one
+@@ -94,6 +104,7 @@ struct Shown
+       false; //!< binaural: `speakers` are two ears, and what is heard around them are those of `carried`
+   Carried carried;
+   std::vector<Moment> past; //!< the last REMEMBERS seconds, the oldest first
++  SoFar soFar; //!< of the film, but for the second that is heard now
+ };
+ inline constexpr double REMEMBERS = 2;
+ 
+diff --git a/xbmc/cores/VideoPlayer/HadesSoundPlan.h b/xbmc/cores/VideoPlayer/HadesSoundPlan.h
+index 25ba21c40543988caf0ac9517b94cec6b08506a3..5ce13eb0d4e522d637f804691c28013a556dbbf2 100644
+--- a/xbmc/cores/VideoPlayer/HadesSoundPlan.h
++++ b/xbmc/cores/VideoPlayer/HadesSoundPlan.h
+@@ -355,6 +355,34 @@ inline std::vector<size_t> Loudest(std::span<const Second> film, size_t most = 3
+   return found;
+ }
+ 
++/*!
++ * \brief The highest peak of the film, how many of its samples were cut, and how deep its bass goes
++ *
++ * That is the frequency that some seconds of it have or go under: three at least, and one in a thousand of a long one. A
++ * single one can be anything, and the deepest of thousands is not what the film has, but how much a rumble varies.
++ */
++inline SoFar SumOf(std::span<const Second> film)
++{
++  SoFar sum;
++  size_t heard = 0;
++  std::vector<float> bass;
++  for (const Second& second : film)
++  {
++    sum.highest = std::max(sum.highest, second.peak);
++    sum.clipped += second.clipped;
++    heard += std::isfinite(second.loud);
++    if (second.deepest > 0.0f)
++      bass.push_back(second.deepest);
++  }
++  const size_t enough = std::max<size_t>(3, heard / 1000);
++  if (bass.size() >= enough)
++  {
++    std::ranges::nth_element(bass, bass.begin() + static_cast<ptrdiff_t>(enough - 1));
++    sum.deepest = bass[enough - 1];
++  }
++  return sum;
++}
++
+ //! Of a loudness, for the height of a graph: from -50 LUFS, which is a room at rest in a film, to -5
+ inline float Loudness(float lufs)
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 3e9b926bbfdfa1152f2d5305e8fcbb17e68af204..96ad2ebdb4297ebbc6ceab9d98a3a2a3a6dbccfb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -674,6 +674,7 @@ struct HistoryPoint
+   float inPeak = -1.0f; //!< -1: no input measured
+   float inAverage = -1.0f;
+   double second = -1.0; //!< whole second of video, or -1 when there is no timestamp
++  std::array<float, 3> past{-1.0f, -1.0f, -1.0f}; //!< PastOf()
+ };
+ 
+ /*!
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+index 078aaae811f0227a73bda4809ba3aefb3966af29..9a355b0e63cc06d1a5134dc507d0a8bc652bc79e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+@@ -29,6 +29,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <numbers>
++#include <numeric>
+ #include <utility>
+ #include <vector>
+ 
+@@ -797,17 +798,13 @@ inline void DrawCells(Image& img, const uint32_t* out, const uint32_t* in)
+     }
+ }
+ 
+-//! How much of the picture's colour is inside these primaries, in percent; -1 where the picture has no colour to look at
+-//! (near black there is none). To a cell of the chart: what lies on the edge is inside
+-inline double InsidePercent(const uint32_t* acc, Primaries gamut)
++//! The samples of the chart that are outside of these primaries, by more than so many cells of it
++inline double OutsideOf(const uint32_t* acc, Primaries gamut, double cells)
+ {
+-  const double all = acc[W_CIE_TOTAL];
+-  if (all < 1.0)
+-    return -1.0;
+   const auto c = ChromaticitiesOf(gamut);
+   const double turn = (c[2] - c[0]) * (c[5] - c[1]) - (c[3] - c[1]) * (c[4] - c[0]) > 0.0 ? 1.0 : -1.0;
+-  const double edge = 0.5 * std::hypot(CIE_X_SPAN / CIE_BINS, CIE_Y_SPAN / CIE_BINS);
+-  double inside = 0.0;
++  const double edge = cells * std::hypot(CIE_X_SPAN / CIE_BINS, CIE_Y_SPAN / CIE_BINS);
++  double outside = 0.0;
+   for (int by = 0; by < CIE_BINS; ++by)
+     for (int bx = 0; bx < CIE_BINS; ++bx)
+     {
+@@ -822,10 +819,44 @@ inline double InsidePercent(const uint32_t* acc, Primaries gamut)
+         const double dx = c[2 * j] - c[2 * i], dy = c[2 * j + 1] - c[2 * i + 1];
+         in = turn * (dx * (y - c[2 * i + 1]) - dy * (x - c[2 * i])) / std::hypot(dx, dy) >= -edge;
+       }
+-      if (in)
+-        inside += n;
++      if (!in)
++        outside += n;
+     }
+-  return 100.0 * inside / all;
++  return outside;
++}
++
++//! How much of the picture's colour is inside these primaries, in percent; -1 where the picture has no colour to look at
++//! (near black there is none). To a cell of the chart: what lies on the edge is inside
++inline double InsidePercent(const uint32_t* acc, Primaries gamut)
++{
++  const double all = acc[W_CIE_TOTAL];
++  return all < 1.0 ? -1.0 : 100.0 * (all - OutsideOf(acc, gamut, 0.5)) / all;
++}
++
++/*!
++ * \brief What a picture has past BT.709 and past P3, in percent of all of it, and whether it has light past 1000 cd/m2 (100;
++ *        else 0). -1: of a signal that has no room for it
++ *
++ * Of all the picture, and not of its colour as the bars of the chart have it: five words in red on black are not a film
++ * that has nine tenths of itself past BT.709. And a cell of the chart past the edge, not half of one: what a codec leaves in
++ * a colour that is on the edge moves it to the other side. In 58 pictures of an open film, brought into BT.709 and with the
++ * noise of a codec put to them, half a cell takes 0.5 to 2.4 % of the picture for colours past BT.709 that nobody put
++ * there, and one cell 0.3 to 1.0 %; of what was there before, 6.1 % instead of 7.5 % (3.1).
++ *
++ * The light: in one part of a thousand of the picture at least, as a spark is not a scene, and by a twentieth, as a film
++ * that was made for 1000 cd/m2 goes a step or two over it once it is coded.
++ */
++inline std::array<float, 3> PastOf(const uint32_t* acc, const Signal& s)
++{
++  const double all = acc[W_TOTAL];
++  if (all < 1.0 || (s.primaries != Primaries::BT2020 && s.primaries != Primaries::P3D65))
++    return {-1.0f, -1.0f, -1.0f};
++  const auto part = [&](Primaries gamut)
++  { return static_cast<float>(std::min(100.0 * CIE_EVERY * OutsideOf(acc, gamut, 1.0) / all, 100.0)); };
++  double bright = 0.0;
++  if (const int from = CodeOfNits(s, 1050.0); NitsOfCode(s, from) > 1000.0)
++    bright = std::accumulate(acc + OFF_HIST_MAX + from, acc + OFF_HIST_MAX + CODES, 0.0);
++  return {part(Primaries::BT709), part(Primaries::P3D65), bright >= 0.001 * all ? 100.0f : 0.0f};
+ }
+ 
+ // ---- how much is in shadow, in between and in the highlights
+@@ -989,6 +1020,8 @@ struct FilmSecond
+   float inAverage = -1.0f;
+   int passes = 0; //!< that these come from
+   int inPasses = 0;
++  std::array<float, 3> past{-1.0f, -1.0f, -1.0f}; //!< the mean of PastOf() in its pictures
++  int pastPasses = 0;
+ };
+ 
+ //! The average of a picture, as a light: the mean of its lights; of a signal in SDR, whose average is said in percent of
+@@ -1019,12 +1052,34 @@ inline void Settle(const Stats& film, Stats& shown)
+   }
+ }
+ 
++/*!
++ * \brief What is said of the colours of a film (FilmLight::Past())
++ *
++ * From one part of a hundred of the picture on: under it there is what a codec leaves round a colour that is on the edge
++ * (PastOf()), and not a film that uses them.
++ */
++enum class PastTold
++{
++  NOTHING, //!< it is not known, or there is no room for them
++  INSIDE, //!< all of it fits in BT.709
++  PAST_709, //!< ... or in P3
++  PAST_P3,
++};
++inline PastTold ToldOf(const std::array<double, 3>& past)
++{
++  return past[0] < 0.0   ? PastTold::NOTHING
++         : past[0] < 1.0 ? PastTold::INSIDE
++         : past[1] < 1.0 ? PastTold::PAST_709
++                         : PastTold::PAST_P3;
++}
++
+ //! What was seen of a film, by the second. A second that is seen again is measured again: the peak is the most that it
+ //! had, the average the mean of its pictures
+ class FilmLight
+ {
+ public:
+   static constexpr size_t MOST = 36000; //!< ten hours: a channel that never ends keeps its last ones
++  static constexpr int ENOUGH = 10; //!< seconds, from which Past() says something
+ 
+   void Add(const HistoryPoint& p)
+   {
+@@ -1052,6 +1107,12 @@ public:
+       it->inPeak = std::max(it->inPeak, p.inPeak);
+       mean(it->inAverage, p.inAverage, ++it->inPasses);
+     }
++    if (p.past[0] >= 0.0f)
++    {
++      ++it->pastPasses;
++      for (size_t i = 0; i < p.past.size(); ++i)
++        mean(it->past[i], p.past[i], it->pastPasses);
++    }
+     ++m_changes;
+   }
+   //! The white or the gamma that a picture in SDR goes out with changed: what went out before was the same percent of it
+@@ -1084,6 +1145,30 @@ public:
+       most = std::max(most, film ? s.inPeak : s.outPeak);
+     return static_cast<double>(most);
+   }
++  /*!
++   * \brief Of what was seen, the part of the picture past BT.709 and past P3, and the part of the time that it has light
++   *        past 1000 cd/m2: in percent (PastOf()), or -1
++   *
++   * Each second counts the same, however many of its pictures were measured, and once, however many times it was seen: a
++   * PC that measures less, a film that jumps, stops or goes back, say the same. Nothing before there are a few of them
++   */
++  std::array<double, 3> Past() const
++  {
++    std::array<double, 3> sum{};
++    int count = 0;
++    for (const FilmSecond& s : m_seconds)
++      if (s.pastPasses > 0)
++      {
++        for (size_t i = 0; i < sum.size(); ++i)
++          sum[i] += static_cast<double>(s.past[i]);
++        ++count;
++      }
++    if (count < ENOUGH)
++      return {-1.0, -1.0, -1.0};
++    for (double& one : sum)
++      one /= count;
++    return sum;
++  }
+   //! The mean of its seconds (cd/m2; -1: none), each as AverageOf() has it for that signal
+   double Average(bool film, const Signal& signal) const
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 841a91cdfbfc6dc1fd4e841a9b66765af81bb579..87e29b1d36de0a5c4b2e73ccf01864a790651e2e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -436,6 +436,7 @@ private:
+           point.inPeak = static_cast<float>(s.inStats.peakNits);
+           point.inAverage = static_cast<float>(AverageOf(c.input, s.inStats));
+         }
++        point.past = film ? PastOf(in, c.input) : PastOf(out, c.output);
+         point.second = c.seconds;
+         std::unique_lock lock(m_mutex);
+         // (in percent, where nothing of it is in HDR: the past stays where it was drawn)
+@@ -451,6 +452,7 @@ private:
+       s.filmAverage = m_film.Average(true, c.input);
+       s.shownPeak = m_film.Peak(false);
+       s.shownAverage = m_film.Average(false, c.output);
++      s.past = m_film.Past();
+       s.seenSeconds = static_cast<int>(m_film.Seconds().size());
+       s.lastSecond = m_film.Seconds().back().at;
+     }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 5f6068c710f453be2833fe33095067fd877548a2..0ad4e493a881c2b88c2383de22950cfbbbdb7acd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -156,6 +156,7 @@ struct Shown
+   Scale filmScale;
+   double filmPeak = -1.0, filmAverage = -1.0; //!< cd/m2 in the film (-1: never measured)
+   double shownPeak = -1.0, shownAverage = -1.0; //!< ... and as it went out
++  std::array<double, 3> past{-1.0, -1.0, -1.0}; //!< FilmLight::Past(): of the film, or of what goes out where it was not measured
+   int seenSeconds = 0;
+   int lastSecond = -1; //!< the furthest that was seen
+   double plotSeconds = 0.0; //!< span used to draw the current history texture
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index 3f600f331afdecfb5b9fd94f1ddbd91b06736d59..72315e10895f305325bef607be170a28f16725f1 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -224,6 +224,29 @@ std::string SignalName(const Signal& s)
+   return StringUtils::Format("{} {}, {}", transfer, primaries, Text(s.limited ? 60777 : 60776));
+ }
+ 
++//! What was measured, beside what only explains it
++std::string Bright(const std::string& words)
++{
++  return "[COLOR FFF7F6F2]" + words + "[/COLOR]";
++}
++
++//! How much of the picture is past BT.709 and past P3, as far as the film was seen
++std::string PastWords(const std::array<double, 3>& past)
++{
++  switch (ToldOf(past))
++  {
++    case PastTold::NOTHING:
++      return {};
++    case PastTold::INSIDE:
++      return Text(66297);
++    case PastTold::PAST_709:
++      return StringUtils::Format(Text(66296), Number(past[0], 0));
++    case PastTold::PAST_P3:
++      break;
++  }
++  return StringUtils::Format(Text(66295), Number(past[0], 0), Number(past[1], 0));
++}
++
+ float WideOf(CGUIFont* font, const std::string& text)
+ {
+   if (!font)
+@@ -889,9 +912,15 @@ std::string CGUIDialogHadesScopes::Sentence() const
+     case 1:
+       return Text(67207);
+     case 2:
+-      return Text(67231);
++    {
++      // (of the film as far as it was seen; what the graph is, after it)
++      const std::string past = PastWords(m_shown.past);
++      return (past.empty() ? past : Bright(past) + "[CR][CR]") + Text(67231);
++    }
+     case 3:
+-      return Text(67227);
++      return m_shown.past[2] < 1.0
++                 ? Text(67227)
++                 : Bright(StringUtils::Format(Text(66298), Number(m_shown.past[2], 0)));
+     default:
+       break;
+   }
+diff --git a/xbmc/dialogs/GUIDialogHadesScopesSound.cpp b/xbmc/dialogs/GUIDialogHadesScopesSound.cpp
+index ecef41ee15d8dfb7bad98b0a5517ca79f8355bb0..75573986fd860ee5a59186a2cefdb4b0fa907050 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopesSound.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopesSound.cpp
+@@ -427,18 +427,23 @@ void CGUIDialogHadesScopes::SoundWords()
+   };
+   Set("hades.scopes.sound.othernow", other(m_other ? m_other->sound.now.shortTerm : 0.0f, 0));
+   Set("hades.scopes.sound.otherwhole", other(m_other ? m_other->sound.now.whole : 0.0f, 1));
++  // of all that was heard: how deep its bass goes and its range, its highest peak, and what was cut, where something was
++  const auto& [highest, deepest, clipped] = m_sound.soFar;
++  std::string range;
++  if (any && deepest > 0.0f)
++    range = StringUtils::Format(Text(66299), Number(static_cast<double>(deepest)));
+   // (of a minute at least: before that it says more of the scene than of the film)
+-  Set("hades.scopes.sound.range",
+-      any && now.measured >= 60.0 && std::isfinite(now.range)
+-          ? StringUtils::Format(Text(67485), Number(static_cast<double>(now.range)))
+-          : "");
+-  float highest = AE::SOUND::SILENT_DB;
+-  for (size_t s = 0; s < std::min(m_sound.speakers.size(), m_sound.held.size()); ++s)
+-    highest = std::max(highest, m_sound.held[s]);
++  if (any && now.measured >= 60.0 && std::isfinite(now.range))
++    range += (range.empty() ? "" : "    ") +
++             StringUtils::Format(Text(67485), Number(static_cast<double>(now.range)));
++  Set("hades.scopes.sound.range", range);
+   Set("hades.scopes.sound.peak",
+       any && highest > -70.0f
+           ? StringUtils::Format(Text(67486), Number(static_cast<double>(highest), 1))
+           : "");
++  Set("hades.scopes.sound.clipped",
++      any && clipped > 0 ? StringUtils::Format(Text(66282), Number(static_cast<double>(clipped)))
++                         : "");
+   // (in the place of the levels, large, where there is one)
+   Set("hades.scopes.sound.why",
+       m_soundNothing.empty() || Shape() == Size::SMALL ? "" : SoundWhy(todo));
+diff --git a/xbmc/network/hadesweb/WebHeard.cpp b/xbmc/network/hadesweb/WebHeard.cpp
+index 3bcab98ab6cb5146ab48f3e4173e3d13620c94db..e5acf82f14c4773f991112e9b838673d37e8841c 100644
+--- a/xbmc/network/hadesweb/WebHeard.cpp
++++ b/xbmc/network/hadesweb/WebHeard.cpp
+@@ -187,6 +187,11 @@ CVariant Now()
+   out["whole"] = Db(static_cast<double>(shown.now.whole));
+   out["range"] = Db(static_cast<double>(shown.now.range));
+   out["measured"] = std::floor(shown.now.measured);
++  // (of all that was heard: its highest peak, how deep its bass goes and how many samples were cut)
++  out["peak"] = Db(static_cast<double>(shown.soFar.highest));
++  if (shown.soFar.deepest > 0.0f)
++    out["deep"] = std::round(static_cast<double>(shown.soFar.deepest));
++  out["cut"] = shown.soFar.clipped;
+   out["lowered"] = Db(static_cast<double>(shown.loweredDb));
+   if (const auto voices = shown.from == From::OUTPUT ? VoicesNow() : std::nullopt)
+   {
+@@ -203,15 +208,32 @@ CVariant Now()
+   return out;
+ }
+ 
+-//! Each second from `from` on, in LUFS. One that nobody heard is null
++//! Each second from `from` on, in LUFS. One that nobody heard is null. And its highest peak, how deep its bass goes (0: it has
++//! none) and how many samples were cut
+ CVariant Film(int from)
+ {
+-  CVariant out(CVariant::VariantTypeObject), loud(CVariant::VariantTypeArray);
++  CVariant out(CVariant::VariantTypeObject), loud(CVariant::VariantTypeArray),
++      peak(CVariant::VariantTypeArray), deep(CVariant::VariantTypeArray),
++      cut(CVariant::VariantTypeArray);
+   const std::vector<Second> film = HADES_SOUND::Film();
+   for (size_t s = static_cast<size_t>(from); s < film.size(); ++s)
++  {
+     loud.push_back(Db(static_cast<double>(film[s].loud)));
++    peak.push_back(Db(static_cast<double>(film[s].peak)));
++    deep.push_back(std::round(static_cast<double>(film[s].deepest)));
++    cut.push_back(film[s].clipped);
++  }
+   out["from"] = from;
+   out["l"] = std::move(loud);
++  out["p"] = std::move(peak);
++  out["b"] = std::move(deep);
++  out["c"] = std::move(cut);
++  // (and of all of it, from its start)
++  const SoFar sum = SumOf(film);
++  out["peak"] = Db(static_cast<double>(sum.highest));
++  if (sum.deepest > 0.0f)
++    out["deep"] = std::round(static_cast<double>(sum.deepest));
++  out["cut"] = sum.clipped;
+   out["d"] =
+       CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->GetTotalTime() / 1000;
+   return out;
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 38be7d3793e88559d8c49731bb894c4f46ca9122..ddcd5f9ed5eec3a44f8e77d400e0bbbd6ac55382 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -710,6 +710,10 @@ CVariant Past(int from)
+     one.push_back(second.at);
+     for (const float light : {second.outPeak, second.outAverage, second.inPeak, second.inAverage})
+       one.push_back(light < 0 ? -1.0 : std::round(static_cast<double>(light) * 10.0) / 10.0);
++    // (... and in percent, what goes past BT.709, past P3 and past 1000 cd/m2, where the film has room for it)
++    if (second.past[0] >= 0.0f)
++      for (const float part : second.past)
++        one.push_back(std::round(static_cast<double>(part) * 10.0) / 10.0);
+     points.push_back(std::move(one));
+   }
+   out["p"] = std::move(points);
+@@ -865,6 +869,10 @@ void Figures(CVariant& out, const HADES_SCOPES::Afar& afar, int which, const Put
+     out["zones"]["film"] = std::move(film);
+   }
+   out["pending"] = s.clippingPending;
++  // (of the film as far as it was seen: past BT.709, past P3 and past 1000 cd/m2, in percent)
++  if (s.past[0] >= 0.0)
++    for (const double part : s.past)
++      out["past"].push_back(std::round(part * 10.0) / 10.0);
+   out["limit"] = s.limitNits;
+   out["tvmaps"] = s.displayMaps && !s.lowLatency;
+   out["gpu"] = std::round(s.gpuMs * 100.0) / 100.0;
+@@ -1105,12 +1113,6 @@ CVariant Signal()
+         "fix.setting",      "now.what",        "now.why",         "now.since",        "now.code"})
+     if (const std::string value = home->GetProperty(std::string("hades.") + key).asString(); !value.empty())
+       facts[key] = value;
+-  // What has happened since the video began, the last first: each line with its minute and its reason
+-  for (int line = 1; line <= 8; ++line)
+-    for (const char* key : {"time", "text", "why"})
+-      if (const std::string name = "ev." + std::to_string(line) + '.' + key, value = home->GetProperty("hades." + name).asString();
+-          !value.empty())
+-        facts[name] = value;
+   // A request renews the reader, not the data. Never pair details from a
+   // previous video with the live transport, even on the first poll after a stop.
+   bool pending = (plays && !active) || playback != player->PlaybackGeneration() ||

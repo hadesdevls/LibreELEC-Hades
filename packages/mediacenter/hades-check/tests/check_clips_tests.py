@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
-"""Host tests of the picture clips of "Check this setup" (packages/mediacenter/hades-check/clips).
+"""Host tests of the picture clips of "Check picture and sound" (packages/mediacenter/hades-check/clips).
 
 usage: check_clips_tests.py --clips <clips dir> --x265 <x265> --ffmpeg <ffmpeg> --ffprobe <ffprobe>
                             --dovi-compare <program> --dovi-blocks <program> --kodi <Kodi tree> --work <dir>

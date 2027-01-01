@@ -10,6 +10,7 @@
 //     refused, HDR10 after CHDR10PlusOutput::REFUSED_AFTER; with CDVPlusModeStart: HDR10+ from the commit of the mode
 //     on, nothing refused; nvidia-drm and amdgpu (any flip takes HDR10+): the same requests as 1.0 RC4
 //  R  CHdmiVrrOff::Wanted(), Stage(), Without(), RefreshMilliHz()
+//  C  SignalCommitted(), ColoursHad() and Next(): over DisplayPort of i915 and xe the colorimetry goes out first
 // usage: hdr10plus_kodi_test. (The I part also models the decisions of 1.0 RC4, which had no mode start, and
 // checks that they fail where the new ones do not.)
 #include "i915_model.h"
@@ -520,9 +521,77 @@ static void TestVrrOff()
   CHECK(std::string(CHdmiVrrOff::PROPERTY) == "NV_HDMI_VRR_OFF", "R5 the property of nvidia-open-kernel-modules-9051");
 }
 
+// ---------------------------------------------------------------- C
+static void TestColoursFirst()
+{
+  using namespace std::chrono_literals;
+  using Step = CHDR10PlusOutput::Step;
+  const CHDR10PlusOutput::Clock::time_point t0{};
+  // a video of 24 frames a second over such a connector, whose mode goes out with its first frame; at frame 100 a commit
+  // sets the mode again. What the driver has after each commit
+  CHDR10PlusOutput out;
+  out.SignalCommitted(t0 - 1h);
+  out.NewVideo();
+  out.HeldModeReleased(true);
+  uint64_t kernel = 0, blob = 1;
+  int first = -1, again = -1, wrong = 0, cleared = 0;
+  for (int f = 0; f < 200; ++f)
+  {
+    const auto now = t0 + f * 41708us;
+    const bool modeset = f == 0 || f == 100;
+    const Payload p = MakePayload(1, static_cast<uint8_t>(f / 24));
+    CHDR10PlusOutput::Output o;
+    o.pq = o.display = o.driver = true;
+    o.receiverVersion = 1;
+    o.alone = !modeset;
+    o.withMode = out.WithMode(modeset, 1);
+    o.coloursHad = !modeset && out.ColoursHad(now);
+    switch (out.Next(o, p))
+    {
+      case Step::SEND:
+        kernel = blob++;
+        out.Queued(kernel, p);
+        break;
+      case Step::CLEAR:
+        kernel = 0;
+        ++cleared;
+        out.Queued(0, std::nullopt);
+        break;
+      case Step::NOTHING:
+        break;
+    }
+    CHECK(!out.Committed(kernel), "C1 frame %d: taken as refused", f);
+    if (modeset)
+      out.SignalCommitted(now);
+    out.HeldModeCommitted();
+    const auto since = now - (t0 + (f < 100 ? 0 : 100) * 41708us);
+    wrong += (kernel != 0) != (since >= CHDR10PlusOutput::COLOURS_FIRST);
+    if (kernel && first < 0)
+      first = f;
+    if (kernel && again < 0 && f > 100)
+      again = f;
+  }
+  CHECK(wrong == 0 && first == 48 && again == 148 && cleared == 1,
+        "C2 HDR10 for two seconds after each mode, then HDR10+: %d wrong, first %d, again %d, taken away %d", wrong, first,
+        again, cleared);
+  // the connectors that send it by themselves: with the mode, as before
+  CHDR10PlusOutput::Output hdmi;
+  hdmi.pq = hdmi.display = hdmi.driver = hdmi.withMode = true;
+  hdmi.alone = false;
+  hdmi.receiverVersion = 1;
+  CHECK(CHDR10PlusOutput().Next(hdmi, MakePayload(1, 1)) == Step::SEND, "C3 over HDMI it goes with the mode");
+  // where no commit was seen there is nothing to wait for; a new video does not forget the last one
+  CHDR10PlusOutput kept;
+  CHECK(kept.ColoursHad(t0), "C4 no commit seen");
+  kept.SignalCommitted(t0);
+  kept.NewVideo();
+  CHECK(!kept.ColoursHad(t0 + 1999ms) && kept.ColoursHad(t0 + 2000ms), "C5 two seconds, across videos of the same mode");
+}
+
 int main()
 {
   TestVersion();
+  TestColoursFirst();
   TestEdid();
   TestModeStart();
   TestModeStartNvidia();

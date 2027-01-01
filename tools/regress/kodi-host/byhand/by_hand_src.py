@@ -108,9 +108,9 @@ hand = read('xbmc/windowing/gbm/PictureByHand.h')
 values = re.findall(r'^      \{"([a-z]+)", -?[\d.]+f', body(hand, 'inline const std::array<FineValue, 11>& FineValues()'), re.M)
 words = re.findall(r'\{(\d+), (\d+), "[^"]*"\}', body(read('xbmc/windowing/gbm/PictureByHandKodi.h'), 'constexpr std::array<FineWord, 11> FINE_WORDS'))
 need(len(values) == 11 and [int(w[0]) for w in words] == list(range(66785, 66796)), 'the fine adjustment has other sliders than values')
-EXPECT = {'black': 'Black', 'white': 'White', 'gamma': 'Gamma', 'red': 'Red, in the light', 'green': 'Green, in the light',
-          'blue': 'Blue, in the light', 'redlow': 'Red, in the dark', 'greenlow': 'Green, in the dark', 'bluelow': 'Blue, in the dark',
-          'temperature': 'Temperature of the white', 'tint': 'Tint of the white'}
+EXPECT = {'black': 'Black', 'white': 'White', 'gamma': 'Gamma', 'red': 'Red, bright tones', 'green': 'Green, bright tones',
+          'blue': 'Blue, bright tones', 'redlow': 'Red, dark tones', 'greenlow': 'Green, dark tones', 'bluelow': 'Blue, dark tones',
+          'temperature': 'White temperature', 'tint': 'White tint'}
 for value, (label, _) in zip(values, words):
     need(en.get(int(label), ('',))[0] == EXPECT.get(value), f'the slider of {value} says "{en.get(int(label), ("",))[0]}"')
 for entry in re.findall(r'\{"(videoscreen\.[a-z0-9]+)", (?:true|false)\}', read('xbmc/windowing/gbm/DisplayValues.h')):
@@ -149,8 +149,15 @@ for name, place, layout in (('Estuary', os.path.join(K, 'addons/skin.estuary/xml
     aside = re.findall(r'<include condition="\$EXP\[(\w+)\]">%s</include>' % layout, pages['DialogSettings.xml'])
     need(len(aside) == 1 and 'Window.IsActive(hadespicture)' in named.get(aside[0], '').split(' | '), f'{name}: the window is not always at the side')
     need('| Window.IsVisible(hadespicture) |' in pages['VideoOSD.xml'], f'{name}: the player controls stay over the window')
-timers = read('addons/skin.estuary/xml/Timers.xml')
-need(timers.count('!Window.IsActive(hadespicture)') == 1 and timers.count('| Window.IsActive(hadespicture) |') == 1, 'the player controls go by themselves under it')
+# (they only count the time while nothing else over them takes the keys, and this window is one that does)
+for name, place in (('Estuary', os.path.join(K, 'addons/skin.estuary/xml')), ('Hades', THEME)):
+    timer = open(os.path.join(place, 'Timers.xml'), encoding='utf-8').read().split('<name>autoclosevideoosd</name>')[1].split('</timer>')[0]
+    start, reset = (re.search(f'<{part}[^>]*>(.*?)</{part}>', timer).group(1) for part in ('start', 'reset'))
+    need(' + Window.IsModalDialogTopmost(videoosd)' in start and '|' not in start and
+         ('[!Window.IsModalDialogTopmost(videoosd) |' in reset or '[![Window.IsModalDialogTopmost(videoosd) +' in reset),
+         f'{name}: the player controls go by themselves under it')
+need('MODELESS' not in read('xbmc/settings/dialogs/GUIDialogSettingsBase.cpp') + read('xbmc/dialogs/GUIDialogHadesPicture.cpp'),
+     'the window does not take the keys')
 need(re.search(r'settingId == SETTING_VIDEO_HADES_DISPLAY\)\s*\{\s*Close\(\);\s*CGUIDialogHadesPicture::ShowNext\(', read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')) is not None,
      'from the player it opens over its video settings')
 
@@ -199,12 +206,12 @@ need('if (CDVFrameLoad::IsSmaller(format))\n    return 0;' in level, 'a film mad
 need('if (!m_dvSmaller.Found(format, step.why))' in body(context, 'void CWinSystemGbmGLESContext::DVStepReport('),
      'what is found of a film made smaller is not told')
 need(context.count('CNativeFit::Ladder(') == 3, 'the frames of a film made smaller are not timed by their two rungs')
-# (what the window of the shape shows, "Back to normal" takes back: the edges by their list, and the others by their name)
+# (what the window of the shape shows, "Reset to defaults" takes back: the edges by their list, and the others by their name)
 names = lambda text: set(re.findall(r'SETTING_VIDEOSCREEN_HADES[A-Z]+|\bEDGES\b|\bTYPED\b', text))
 back = body(dialog, 'void CGUIDialogHadesPicture::BackToNormal(')
 back = back[back.index('m_what == What::SCREEN'):back.index('m_what == What::COLOURS')]
 left = names(body(dialog, 'void CGUIDialogHadesPicture::InitializeScreen(')) - names(back)
-need(not left, f'"Back to normal" leaves something of the shape as it was: {sorted(left)}')
+need(not left, f'"Reset to defaults" leaves something of the shape as it was: {sorted(left)}')
 
 # the words that the code asks for
 used = set()

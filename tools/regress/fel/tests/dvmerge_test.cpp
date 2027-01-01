@@ -1126,14 +1126,17 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
     expect("lengths-el", find("mpegts", {bts, at(e1080, 0x1015)}), R::NONE, false, -1);
     expect("same-size", find("mpegts", {bts, at(T{3840, 2160, false}, 0x1015)}), R::NONE, false, -1);
     expect("unknown-size", find("mpegts", {bts, at(T{0, 0, false}, 0x1015)}), R::NONE, false, -1);
-    expect("three", find("mpegts", {bts, elts, at(e1080ab, 0x1012)}), R::NONE, false, -1);
+    expect("three", find("mpegts", {bts, elts, at(e1080ab, 0x1012)}), R::JOINED, true, 0);
+    expect("another-first", find("mpegts", {at(e1080ab, 0x1b00), bts, elts}), R::JOINED, true, 1);
+    expect("no-layer-of-three", find("mpegts", {bts, at(e1080ab, 0x1012), at(e1080ab, 0x1013)}), R::NONE, false, -1);
+    expect("two-bases", find("mpegts", {bts, bts, elts}), R::NONE, false, -1);
     expect("base-no-bl", find("mpegts", {at(T{3840, 2160, false, 7, false, true, true}, 0x1011), elts}), R::NONE, false,
            -1);
     expect("p5-el", find("mpegts", {bts, at(T{1920, 1080, false, 5, true, false, true}, 0x1015)}), R::NONE, false, -1);
     expect("el-no-rpu", find("mpegts", {bts, at(T{1920, 1080, false, 7, false, true, false}, 0x1015)}), R::NONE, false,
            -1);
-    Check("Find() on tracks of a transport stream made here, without a group: two HEVC tracks at the stream numbers "
-          "of a disc (0x1011 the base, 0x1015 its enhancement layer), of the sizes of a pair, with start codes and no "
+    Check("Find() on tracks of a transport stream made here, without a group: an HEVC track at each of the stream numbers "
+          "of a disc (0x1011 the base, 0x1015 its enhancement layer), whatever others there are, of the sizes of a pair, with start codes and no "
           "record that speaks against it, found unverified; anything else, nothing (" + got + " )",
           ok);
   }

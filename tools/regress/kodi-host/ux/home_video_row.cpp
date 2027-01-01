@@ -90,6 +90,7 @@ struct Trace
   Source source{Source::VIDEO};
   int script{40}, plugin{}, unknown{}, install{}, scripts{}, cache{}, labels{}, thumbs{}, copies{}, batches{};
   bool cancelled{}, success{true}, nothing{};
+  int films{}, sorted{}; //!< of a list that says how many of them are for a row
   std::string path;
   std::function<void()> onLookup, onScript, onThumb;
 } trace;
@@ -104,6 +105,7 @@ struct CURL
 {
   std::string url;
   const std::string& Get() const { return url; }
+  std::string GetWithoutOptions() const { std::abort(); }
   static std::string Decode(const std::string&) { std::abort(); }
   size_t FileStart() const { return url.find('/', url.find("://") + 3) + 1; }
   std::string GetFileName() const
@@ -122,6 +124,8 @@ struct CVariant
 {
   std::string value;
   const std::string& asString() const { return value; }
+  bool asBoolean() const { return value == "true"; }
+  int asInteger32() const { return std::stoi(value); }
 };
 struct Properties
 {
@@ -139,6 +143,10 @@ struct CGUIListItem : Properties
   const std::string& GetPath() const;
   void SetLabel(const std::string&) {}
   void SetArt(const std::string&, const std::string&) {}
+};
+struct MusicTag
+{
+  const std::string& GetURL() const { std::abort(); }
 };
 struct CFileItem : CGUIListItem
 {
@@ -164,8 +172,9 @@ struct CFileItem : CGUIListItem
   bool HasVideoInfoTag() const { return tagged; }
   bool HasMusicInfoTag() const { return false; }
   const CFileItem* GetVideoInfoTag() const { std::abort(); }
-  const CFileItem* GetMusicInfoTag() const { std::abort(); }
-  const std::string& GetURL() const { std::abort(); }
+  const MusicTag* GetMusicInfoTag() const { std::abort(); }
+  CURL GetURL() const { return {m_strPath}; }
+  bool IsSamePath(const CFileItem* other) const { return other->m_strPath == m_strPath; }
   std::string m_strFileNameAndPath;
   bool IsPVRChannelGroup() const { return false; }
 };
@@ -182,7 +191,7 @@ struct CFileItemList : Properties
   void SetLabel(const std::string&) {}
   void Add(const CFileItemPtr& item) { items.emplace_back(item); }
   void Clear() { items.clear(); values.clear(); }
-  void Sort(SortDescription) { std::abort(); }
+  void Sort(SortDescription) { ++trace.sorted; }
   int Size() const { return static_cast<int>(items.size()); }
   bool IsEmpty() const { return items.empty(); }
   CFileItemPtr operator[](int i) { return items.at(i); }
@@ -306,21 +315,37 @@ struct ActionTrace
   std::string action;
   std::vector<std::string> params;
   const CGUIListItem* item{};
+  std::vector<std::string> home; //!< what Home itself was asked, one after the other
 } action;
-struct CGUIWindow { bool IsMediaWindow() const { return false; } };
+// What is on the screen before a click
+struct Shown
+{
+  int active{10000};
+  std::string playing, page, use, goesOn; //!< the address of what plays, of what has a page and so on
+} shown;
+struct CGUIWindow
+{
+  bool IsMediaWindow() const { return false; }
+  int GetID() const { return shown.active; }
+};
 struct CGUIMediaWindow : CGUIWindow
 {
   bool IsSameStartFolder(const std::string&) { std::abort(); }
 };
-constexpr int WINDOW_INVALID = -1;
+constexpr int WINDOW_INVALID = -1, WINDOW_HADES_PAGE = 10208;
 struct CWindowTranslator
 {
   static int TranslateWindow(const std::string& s)
   {
-    return s == "videos" ? 10025 : s == "music" ? 10502 : WINDOW_INVALID;
+    return s == "videos" ? 10025 : s == "music" ? 10502 : s == "hadespage" ? WINDOW_HADES_PAGE : WINDOW_INVALID;
   }
 };
 struct CApplicationPowerHandling {};
+struct CApplicationPlayer {};
+struct Application
+{
+  CFileItem CurrentFileItem() const { return CFileItem{shown.playing}; }
+} g_application;
 struct CServiceBroker
 {
   bool m_playlistAsFolders{};
@@ -331,8 +356,9 @@ struct CServiceBroker
   CFileItemPtr ResolveFavourite(const CFileItem&) { std::abort(); }
   template<class T> CServiceBroker* GetComponent() { return this; }
   void WakeUpScreenSaverAndDPMS() { ++action.wake; }
+  bool IsPlayingVideo() const { return !shown.playing.empty(); }
   CServiceBroker& GetWindowManager() { return *this; }
-  int GetActiveWindow() { return 10000; }
+  int GetActiveWindow() { return shown.active; }
   CGUIWindow* GetWindow(int) { static CGUIWindow window; return &window; }
   void ActivateWindow(int id, const std::vector<std::string>& params, bool replace)
   {
@@ -376,6 +402,11 @@ template<class T> struct CRunningScriptsHandler
 #include "ScriptText.cpp"
 #include "PluginRequest.h"
 #include "plugin.inc"
+bool CPluginDirectory::RunScriptWithParams(const CURL& url, bool resume)
+{
+  action.home.push_back("run " + url.Get() + (resume ? " resume" : ""));
+  return true;
+}
 
 struct CDirectory
 {
@@ -387,6 +418,10 @@ struct CDirectory
       return true;
     items.Add(std::make_shared<CFileItem>(Entry("standard")));
     items.SetProperty("node.target", "music");
+    for (int i = 1; i < trace.films; ++i)
+      items.Add(std::make_shared<CFileItem>(Entry(std::to_string(i))));
+    if (trace.films)
+      items.SetProperty("node.row", "2");
     return true;
   }
 };
@@ -459,12 +494,50 @@ struct CVideoSelectActionProcessor
 {
   CFileItemPtr item;
   bool ProcessDefaultAction() { ++action.select; return true; }
+  // (a film of several versions, too: library/filmversions_gen.py)
+  static bool IsFor(const CFileItem& item) { return !item.IsFolder(); }
 };
 struct CVideoPlayActionProcessor
 {
   CFileItemPtr item;
   bool ProcessDefaultAction() { ++action.play; return true; }
 };
+}
+// The pages, the search and "Continue watching" have tests of their own. Here: which of them is asked, and when.
+namespace KODI::HOME
+{
+using Page = std::string;
+Page PageOfUrl(const std::string& url) { return url == shown.page ? url : ""; }
+bool OpenPage(const Page& page)
+{
+  if (page.empty())
+    return false;
+  action.home.push_back("page " + page);
+  return true;
+}
+bool OpenPage(const CFileItem& item) { return OpenPage(PageOfUrl(item.GetPath())); }
+bool IsToUse(const CFileItem& item) { return item.GetPath() == shown.use; }
+bool Use(const CFileItem& item)
+{
+  action.home.push_back("use " + item.GetPath());
+  return true;
+}
+bool IsContinue(const CFileItem& item) { return item.GetPath() == shown.goesOn; }
+// (HomeNotes.h and HomeFolder.cpp)
+bool IsOwnFolder(std::string_view path) { return path.starts_with('/'); }
+bool ListFolder(const std::string& path, CFileItemList& items)
+{
+  trace.path = path;
+  if (trace.onScript)
+    trace.onScript();
+  for (int i = 0; i < trace.films; ++i)
+    items.Add(std::make_shared<CFileItem>(Entry(std::to_string(i))));
+  return trace.success;
+}
+void Launched(const CFileItem& item, const std::string& folder)
+{
+  action.home.push_back("launched " + item.GetPath() + " of " + folder);
+}
 }
 using CGUIInfoLabel = KODI::GUILIB::GUIINFO::CGUIInfoLabel;
 #include "actions.inc"
@@ -474,7 +547,7 @@ using CGUIInfoLabel = KODI::GUILIB::GUIINFO::CGUIInfoLabel;
 struct CBuiltins
 {
   static CBuiltins& GetInstance() { static CBuiltins b; return b; }
-  int Execute(const std::string& command, const std::shared_ptr<CGUIListItem>& item)
+  int Execute(const std::string& command, const std::shared_ptr<CGUIListItem>& item = {})
   {
     ++action.calls;
     const CExecString parsed{command};
@@ -524,7 +597,7 @@ struct Checks
       std::fprintf(stderr, "Home video row: %s\n", label);
     }
   }
-} sources, rows, answers, cancellation, standard, library, clicks;
+} sources, rows, answers, cancellation, standard, library, clicks, first, own;
 
 CDirectoryJob& Last()
 {
@@ -730,6 +803,78 @@ void Actions()
            action.action == "playmedia" && action.params == Params{local->GetPath()});
 }
 
+// What Home does with a thing before it is a folder or a video as any other.
+void First()
+{
+  using Said = std::vector<std::string>;
+  trace = {};
+  const std::string one = "plugin://plugin.video.test/a?title=$COMMA&tag=$LBRACKET", root = "videodb://inprogress/";
+  TiXmlElement element{root};
+  Row row(&element, home);
+  row.Update(true); // (its address is known from here on)
+  auto video = std::make_shared<CFileItem>(one);
+  video->tagged = true;
+  const auto click = [&](bool play)
+  {
+    action = {};
+    return play ? row.OnPlay(video) : row.OnClick(video);
+  };
+  const Said launched{"launched " + one + " of " + root};
+
+  shown.page = shown.use = one;
+  first("a suggestion of the search is used, and nothing else",
+        click(false) && action.home == Said{"use " + one} && !action.calls && !action.select);
+  shown.use.clear();
+  first("the page of a series, and nothing else",
+        click(false) && action.home == Said{"page " + one} && !action.calls && !action.select);
+  first("the play key plays it", click(true) && action.home == launched && action.play == 1);
+  shown = {};
+  first("any other is noted with its row, and is as always", click(false) && action.home == launched && action.select == 1);
+
+  for (const bool play : {false, true})
+  {
+    shown.goesOn = one;
+    first("what goes on goes on, without a question",
+          click(play) && action.home == launched && !action.select && !action.play && !action.eval &&
+              action.action == "playmedia" && action.params == Said{one, "resume"} && action.item == video.get());
+    shown.playing = "/another.mkv";
+    first("also while another one plays", click(play) && action.action == "playmedia");
+    shown.playing = one;
+    first("the one that plays is shown, and not begun again",
+          click(play) && action.calls == 1 && action.action == "fullscreen");
+    shown.playing.clear();
+    video->SetProperty("Continue.Runs", "true");
+    first("an add-on that plays by itself is only run",
+          click(play) && !action.calls && action.home == Said{launched[0], "run " + one});
+    video->m_strPath = shown.goesOn = "/video/sample.mkv";
+    first("a file is never run", click(play) && action.action == "playmedia");
+    video->m_strPath = one;
+    video->ClearProperty("Continue.Runs");
+  }
+
+  // From one page to the next: the window is open already, and has to come back.
+  const auto open = [](const std::string& window, const std::string& url)
+  {
+    action = {};
+    CBuiltins::GetInstance().Execute("ActivateWindow(" + window + "," + url + ",return)", {});
+  };
+  const std::string series = "videodb://tvshows/titles/3/";
+  shown = {};
+  shown.active = WINDOW_HADES_PAGE;
+  shown.page = series;
+  open("hadespage", series);
+  first("a page from a page", action.home == Said{"page " + series} && !action.window);
+  open("videos", series);
+  first("another window from a page", action.home.empty() && action.window == 10025);
+  open("hadespage", "videodb://tvshows/");
+  first("what is no page leaves the one that is open", action.home.empty() && !action.window);
+  shown.active = home;
+  open("hadespage", series);
+  first("a page from Home opens the window", action.home.empty() && action.window == WINDOW_HADES_PAGE &&
+        action.params == Said{series, "return"});
+  shown = {};
+}
+
 void Answers()
 {
   using State = CPluginRequest::State;
@@ -898,6 +1043,70 @@ void Answers()
   reply = {};
   CPluginDirectory().GetDirectory(CURL{path}, items);
   answers("not twice", reply == CScriptText::Reply::KEYBOARD && !CScriptText::Waiting());
+}
+
+// A list that says how many of it are for a row: that of what goes on
+void LongLists()
+{
+  // Three ways to the same list: a row, one in another order, and that of an add-on that says so
+  const auto job = [](std::string url, SortBy by, Token token = {})
+  { return CDirectoryJob(std::move(url), "videos", {by}, 15, Row::BrowseMode::AUTO, home, std::move(token)); };
+  trace = {};
+  trace.films = 5;
+  auto row = job("videodb://continuewatching/", SortBy::NONE);
+  first("as many as the list says, and the way to the others", row.DoWork() && row.GetItems().size() == 3 && !trace.sorted &&
+      row.GetItems()[1]->GetPath() == "1" && row.GetItems()[2]->GetPath() == "videodb://continuewatching/");
+  auto other = job("videodb://continuewatching/", SortBy::DATE_ADDED);
+  first("in another order, all of them", other.DoWork() && other.GetItems().size() == 5 && trace.sorted == 1);
+  trace.onScript = []
+  {
+    CPluginDirectory::SetProperty(1, "node.row", "1");
+    for (int i = 0; i < 3; ++i)
+    {
+      const auto item = Entry(std::to_string(i));
+      CPluginDirectory::AddItem(1, &item, 3);
+    }
+  };
+  auto addon = job(path, SortBy::NONE, std::make_shared<CPluginRequest>());
+  first("an add-on does not say it", addon.DoWork() && addon.GetItems().size() == 3);
+  trace = {};
+}
+
+// A row of a folder of Kodi itself
+void OwnFolder()
+{
+  using State = CPluginRequest::State;
+  const std::string folder = "/storage/videos/";
+  const auto finish = [](Row& row)
+  {
+    auto& job = Last();
+    row.OnJobComplete(queue.jobs.size(), job.DoWork(), &job);
+    row.Update(false);
+  };
+  trace = {};
+  trace.films = 20;
+  auto request = std::make_shared<CPluginRequest>();
+  {
+    Row row(folder, home, request, {});
+    row.Update(false);
+    finish(row);
+    const auto shown = Fetch(row);
+    own("no add-on, script or cache", !trace.plugin && !trace.scripts && !trace.cache && trace.path == folder);
+    own("the first ones, and all of it", request->state == State::READY && shown.size() == 16 && shown.front()->GetPath() == "0" &&
+        shown.back()->GetPath() == folder && shown.back()->GetProperty("node.target").asString() == "videos");
+  }
+  for (const bool late : {false, true})
+  {
+    request = std::make_shared<CPluginRequest>();
+    Row row(folder, home, request, {});
+    row.Update(false);
+    trace.success = late;
+    if (late)
+      trace.onScript = [&] { request->deadline = CPluginRequest::Clock::now(); };
+    finish(row);
+    own(late ? "too late" : "one that is not there", request->state == State::FAILED && Fetch(row).empty());
+  }
+  trace = {};
 }
 
 void Cancellation()
@@ -1074,16 +1283,19 @@ int main()
   Access();
   RowTests();
   Answers();
+  OwnFolder();
+  LongLists();
   Cancellation();
   Legacy();
   Library();
   Actions();
+  First();
   std::printf("Video row failures: sources %d/%d, rows %d/%d, answers %d/%d, cancellation %d/%d, regular %d/%d, "
-              "library %d/%d, clicks %d/%d\n",
+              "library %d/%d, clicks %d/%d, first %d/%d, own %d/%d\n",
               sources.failed, sources.total, rows.failed, rows.total,
               answers.failed, answers.total, cancellation.failed,
               cancellation.total, standard.failed, standard.total, library.failed, library.total, clicks.failed,
-              clicks.total);
+              clicks.total, first.failed, first.total, own.failed, own.total);
   return sources.failed || rows.failed || answers.failed || cancellation.failed || standard.failed || library.failed ||
-         clicks.failed;
+         clicks.failed || first.failed || own.failed;
 }

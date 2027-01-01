@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:18:49 +0000
+Subject: [PATCH] Threads: a wait of no time does not put the thread to sleep
+
+A wait of zero still put the thread to sleep for some 50 microseconds,
+or for several milliseconds without high-resolution timers, and VAAPI
+made eight such waits for each picture. It now only looks at whether the
+event is set.
+---
+ xbmc/threads/Event.h            |  6 ++++++
+ xbmc/threads/test/TestEvent.cpp | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/xbmc/threads/Event.h b/xbmc/threads/Event.h
+index 565d21df6cc5895cd04b3e47bf66ecee72904f71..8476b25317119ffd9232fbb519e3de991a7c0f70 100644
+--- a/xbmc/threads/Event.h
++++ b/xbmc/threads/Event.h
+@@ -89,11 +89,17 @@ public:
+    *        triggered. The method will return 'true' if the Event
+    *        was triggered. Otherwise it will return false.
+    *
++   * With no time to wait it only asks, and takes the signal as any wait does. A condition variable
++   * would put the thread to sleep all the same: until a deadline that has passed, but the kernel
++   * wakes it some 50 us later (its timer slack), and a tick later without high resolution timers.
+    */
+   template<typename Rep, typename Period>
+   inline bool Wait(std::chrono::duration<Rep, Period> duration)
+   {
+     std::unique_lock lock(mutex);
++    if (duration <= duration.zero())
++      return prepReturn();
++
+     numWaits++;
+     actualCv.wait(mutex, duration, std::bind(&CEvent::Signaled, this));
+     numWaits--;
+diff --git a/xbmc/threads/test/TestEvent.cpp b/xbmc/threads/test/TestEvent.cpp
+index 5bf6280e943b2bbfcb22e3a1adaff1a1a6383447..c2f12ffda758cf898b973d4901ee613d11da590c 100644
+--- a/xbmc/threads/test/TestEvent.cpp
++++ b/xbmc/threads/test/TestEvent.cpp
+@@ -354,6 +354,38 @@ TEST(TestEvent, ManualReset)
+   EXPECT_TRUE(!event.Wait(1ms));
+ }
+ 
++TEST(TestEvent, NoTimeToWait)
++{
++  // it asks, and takes the signal as a wait does
++  CEvent event;
++  EXPECT_FALSE(event.Wait(0ms));
++  event.Set();
++  EXPECT_TRUE(event.Wait(0ms));
++  EXPECT_FALSE(event.Wait(0ms));
++  event.Set();
++  EXPECT_TRUE(event.Wait(-1ms));
++  EXPECT_FALSE(event.Wait(1ms));
++
++  // one that stays signaled stays so
++  CEvent manual(true);
++  EXPECT_FALSE(manual.Wait(0ms));
++  manual.Set();
++  EXPECT_TRUE(manual.Wait(0ms));
++  EXPECT_TRUE(manual.Wait(0ms));
++
++  // and asking does not disturb a thread that waits
++  CEvent shared;
++  bool result = false;
++  waiter w1(shared, result);
++  thread waitThread(w1);
++  EXPECT_TRUE(waitForWaiters(shared, 1, 10000ms));
++  EXPECT_FALSE(shared.Wait(0ms));
++  EXPECT_EQ(shared.getNumWaits(), 1);
++  shared.Set();
++  EXPECT_TRUE(waitThread.timed_join(10000ms));
++  EXPECT_TRUE(result);
++}
++
+ TEST(TestEvent, InitVal)
+ {
+   CEvent event(false,true);

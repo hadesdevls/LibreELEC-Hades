@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades: the A/B comparison of native Dolby Vision of "Check this setup" (LibreELEC-settings-9073):
+# Hades: the A/B comparison of native Dolby Vision of "Check picture and sound" (LibreELEC-settings-9073):
 # hades_check.py (which values each variant sets, the order by chance, the offer, the journal of the settings of
 # the form of Dolby Vision and how it is put back into guisettings.xml, the name of the TV from its EDID, the file
 # of the answers) and the flow of hades_check_ui.py with stand-ins for Kodi (xbmc, xbmcgui, xbmcaddon, oe, log):

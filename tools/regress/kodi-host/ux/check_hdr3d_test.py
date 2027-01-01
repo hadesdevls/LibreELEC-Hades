@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades: the card "3D: HDR" of "Check this setup" (LibreELEC-settings-9097): hades_check.py (the settings it sets and
+# Hades: the card "3D: HDR" of "Check picture and sound" (LibreELEC-settings-9097): hades_check.py (the settings it sets and
 # their journal, what went out, what is kept and for which display, the file of each display's answer as Kodi reads
 # it, the lines and the facts) and the flow of hades_check_ui.py with stand-ins for Kodi (xbmc, xbmcgui, xbmcaddon, oe,
 # log): skipped where no display takes 3D or the 3D output of Hades is off, the clip played in HDR with the settings it
@@ -160,7 +160,7 @@ try:
     check(hc.hdr3d_changes({P: 1, F: 100, R: 2, C: None}) == {}, 'a setting that cannot be read is left alone')
     j = os.path.join(work, 'restore.json')
     hc.write_journal(j, {C: 0, P: 0})
-    check(hc.read_journal(j) == {C: 0, P: 0}, 'the journal takes "How 3D video goes out" as an integer')
+    check(hc.read_journal(j) == {C: 0, P: 0}, 'the journal takes "3D video output" as an integer')
     try:
         hc.write_journal(j, {C: True})
         check(False, 'a boolean for it is refused')

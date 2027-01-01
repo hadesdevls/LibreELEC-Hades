@@ -66,8 +66,8 @@ stalls = len(re.findall(r'SetCaching\(CACHESTATE_FULL\); m_sourceRead\.outOfData
 stalls += len(re.findall(r'"Stream stalled, start buffering.*?m_sourceRead\.outOfData\+\+;', speed))
 need(stalls == 3 and code(PLAYER).count('m_sourceRead.outOfData++') == 3,
      'the player counts that it ran out of data in its three places, where it stops for it')
-need(re.search(r'mode\.audioResync = true; m_sourceRead\.resyncs\+\+; m_messenger\.Put\(', speed) is not None and
-     code(PLAYER).count('m_sourceRead.resyncs++') == 1, 'and a new synchronisation where it asks for one')
+need(re.search(r'mode\.audioResync = true; if \(m_messenger\.PutOwnSeek\(mode\)\) m_sourceRead\.resyncs\+\+;', speed) is not None and
+     code(PLAYER).count('m_sourceRead.resyncs++') == 1, 'and a new synchronisation where it asks for one and gets it')
 need('PublishSourceRead(cached ? &status : nullptr, queueTime);' in state and
      state.index('PublishSourceRead(') < state.index('if (cached)'),
      'what the cache counted is given with each state of the playback, with a cache or without one')
@@ -109,9 +109,11 @@ published = set(re.findall(r'"(hades\.(?:conn|ev)\.[a-z0-9.]+)"', WATCH))
 drawn = set()
 for f in glob.glob(os.path.join(K, 'addons/skin.estuary/xml/*.xml')) + glob.glob(os.path.join(K, 'system/hades/*.xml')):
     drawn |= set(re.findall(r'Property\((hades\.(?:conn|ev)\.[a-z0-9.]+)\)', open(f, encoding='utf-8').read()))
-need(len(declared) == 32 and declared == published == drawn,
+# (the reason of each event is there for the windows that have the room for it)
+free = {'hades.ev.%d.why' % n for n in range(1, 9)}
+need(len(declared) == 48 and declared == published and free < declared and declared - drawn <= free and drawn <= declared,
      'the %d keys that are declared are those published and those drawn%s' % (
-         len(declared), ''.join(' ' + k for k in sorted(declared ^ published | declared ^ drawn))))
+         len(declared), ''.join(' ' + k for k in sorted(declared ^ published | (declared ^ drawn) - free))))
 
 # ---- the buttons
 usable = body(ACTIONS, 'std::shared_ptr<CSetting> Usable(')
@@ -119,8 +121,14 @@ remedy = body(ACTIONS, 'void CHadesPanelActions::Remedy()')
 need('!setting->IsVisible()' in usable and '!setting->IsEnabled()' in usable and
      'setting->GetLevel() > CViewStateSettings::GetInstance().GetSettingLevel()' in usable,
      'a setting is offered where it can be changed and the chosen level shows it')
-need(0 < remedy.find('Usable(') < remedy.find('CheckSettingLevelLock(setting->GetLevel(), true)') <
-     remedy.find('Change(setting)'), 'and changed under the lock of the settings')
+to = body(ACTIONS, 'void CHadesPanelActions::ChangeSetting(')
+enter = body(ACTIONS, 'bool EnterPeak(')
+need('SETTING_VIDEOSCREEN_HADESDVLLMANUAL)' in body(ACTIONS, 'bool Change(') and '!peak->CheckValidity(value)' in enter and
+     'return peak->SetValue(value) && manual.SetValue(true);' in enter,
+     'the peak of a display that gives none is asked for as a number, and only a good one is used')
+need('ChangeSetting(home->GetProperty("hades.fix.setting").asString());' in remedy and
+     0 < to.find('Usable(') < to.find('CheckSettingLevelLock(setting->GetLevel(), true)') < to.find('Change(setting)'),
+     'and changed under the lock of the settings')
 change = body(ACTIONS, 'bool Change(')
 need('CGUIDialogYesNo::ShowAndGetInput(' in change and 'toggle->SetValue(!on)' in change and
      'chosen >= 0 && chosen != current && number->SetValue(options[chosen].value)' in change,
@@ -191,16 +199,22 @@ known = set(re.findall(r'(?m)^msgctxt "#(\d+)"', read('addons/resource.language.
 english = dict(re.findall(r'(?m)^msgctxt "#(661\d\d)"\nmsgid "(.*)"$',
                           read('addons/resource.language.en_gb/resources/strings.po')))
 used = set()
-for text in [WATCH, ACTIONS, GBM, read('system/settings/settings.xml')] + [
+for text in [WATCH, ACTIONS, GBM, read('system/settings/settings.xml'), read('xbmc/settings/HadesEars.cpp'),
+             read('xbmc/dialogs/GUIDialogHadesEars.cpp')] + [
         open(f, encoding='utf-8').read() for f in
-        glob.glob(os.path.join(K, 'addons/skin.estuary/xml/*.xml')) + glob.glob(os.path.join(K, 'system/hades/*.xml'))]:
+        glob.glob(os.path.join(K, 'addons/skin.estuary/xml/*.xml')) + glob.glob(os.path.join(K, 'system/hades/*.xml')) +
+        glob.glob(os.path.join(K, 'system/hades/overlays/*.xml'))]:
     used |= set(re.findall(r'\b(661\d\d)\b', text))
+# (the PC that turns off by itself has some of them, over what plays and in the power menu)
+used |= set(re.findall(r'\b(661\d\d)\b', read('xbmc/powermanagement/SleepTimer.cpp') + read('xbmc/dialogs/GUIDialogHadesFilm.cpp')))
 need(used == set(english) and len(used) > 50, '%d texts, each one used%s' % (
     len(english), ''.join(' ' + n for n in sorted(used ^ set(english)))))
 bad = []
 overlays = sorted(glob.glob(os.path.join(K, 'system/language-overlay/*/strings.po')))
 for f in overlays:
     said = dict(re.findall(r'(?m)^msgctxt "#(661\d\d)"\nmsgid ".*"\nmsgstr "(.+)"$', open(f, encoding='utf-8').read()))
+    if os.path.basename(os.path.dirname(f)) == 'resource.language.en_us':  # (what is not written otherwise there is read from en_gb)
+        said = {**english, **said}
     for n, words in english.items():
         if n not in said or sorted(re.findall(r'\{\d:?\w*\}', words)) != sorted(re.findall(r'\{\d:?\w*\}', said[n])):
             bad.append('%s %s' % (os.path.basename(os.path.dirname(f)), n))

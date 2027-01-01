@@ -159,6 +159,64 @@ struct Picture : CRenderer
   }
 };
 
+void Bounds()
+{
+  CDVDOverlayImage o;
+  o.width = 9;
+  o.height = 5;
+  o.linesize = 13;
+  o.palette = {0x00ffffff, 0x01000000};
+  o.pixels.assign(o.height * o.linesize, 1);
+  for (int y = 0; y < o.height; ++y)
+    std::fill_n(o.pixels.begin() + y * o.linesize, o.width, 0);
+  o.pixels[0] = 255;
+  o.pixels[o.linesize + 4] = 1;
+  o.pixels[2 * o.linesize + 1] = 1;
+  o.pixels[2 * o.linesize + 6] = 1;
+  o.pixels[3 * o.linesize + 4] = 1;
+  const auto indexed = MeasureContentInset(o);
+  Check(Near(indexed.left, 1.0f / 9) && Near(indexed.right, 2.0f / 9) &&
+            Near(indexed.top, 0.2f) && Near(indexed.bottom, 0.2f),
+        "middle rows extend both edges without counting padding or missing colors");
+
+  o.palette.clear();
+  o.linesize = o.width * 4 + 1;
+  o.pixels.assign((o.height - 1) * o.linesize + o.width * 4, 0);
+  const uint32_t faint = 0x01000000;
+  std::memcpy(o.pixels.data() + 3 * o.linesize + 8, &faint, sizeof(faint));
+  const auto single = MeasureContentInset(o);
+  Check(Near(single.left, 2.0f / 9) && Near(single.right, 6.0f / 9) &&
+            Near(single.top, 0.6f) && Near(single.bottom, 0.2f),
+        "a single faint pixel on an unaligned row counts without trailing padding");
+
+  const auto untrimmed = [&o]
+  {
+    const auto inset = MeasureContentInset(o);
+    return inset.left == 0 && inset.right == 0 && inset.top == 0 && inset.bottom == 0;
+  };
+  o.pixels.pop_back();
+  Check(untrimmed(), "a partial last row provides no bounds");
+  o.linesize = o.width * 4 - 1;
+  Check(untrimmed(), "overlapping rows provide no bounds");
+  o.linesize = o.width * 4;
+  std::fill(o.pixels.begin(), o.pixels.end(), 0);
+  Check(untrimmed(), "an empty image has no bounds");
+
+  Picture p;
+  auto line = p.Line(860);
+  display.hdr = true;
+  const auto gui = p.ResolveRenderItems(0, false);
+  const auto area = p.m_subtitleArea;
+  const auto hdr = p.ResolveRenderItems(0, true);
+  Check(gui.size() == 1 && area && hdr.empty() && hdr.capacity() == 0 &&
+            p.m_subtitleArea == area,
+        "an empty HDR pass preserves GUI geometry without reserving items");
+  line->m_isHDROverlay = true;
+  const auto other = p.ResolveRenderItems(0, false);
+  Check(other.empty() && other.capacity() == 0 && p.ResolveRenderItems(0, true).size() == 1,
+        "an empty GUI pass leaves the HDR subtitle for its own plane");
+}
+
 void Inside()
 {
   // 1080 rows with 138 on either side of the picture. The ordinary
@@ -607,6 +665,7 @@ void Controls()
 
 int main()
 {
+  Bounds();
   Inside();
   Coordinates();
   OtherPlacements();

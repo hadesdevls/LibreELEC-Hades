@@ -32,9 +32,14 @@ class HistClock : public IAEClockCallback
 public:
   double GetClock() override
   {
+    if (m_heldMs > 0 && SoundGiven(m_heldFrom) >= m_heldAfter)
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(m_heldMs.exchange(0)));
     std::lock_guard<std::mutex> l(m_lock);
     return Value(NowMs());
   }
+  // The engine is held up for ms, once, as it reads this clock with that much sound (ms) given to the output since from
+  void HoldReader(double from, double after, double ms) { m_heldFrom = from, m_heldAfter = after, m_heldMs = ms; }
+  bool HoldsReader() const { return m_heldMs > 0; }
   double GetClockSpeed() override { return 1.0; }
   void Set(double v, bool run)
   {
@@ -79,8 +84,17 @@ private:
       return m_seg.empty() ? 0 : m_seg.front().v;
     return s->run ? s->v + t - s->t : s->v;
   }
+  static double SoundGiven(double from)
+  {
+    double ms = 0;
+    for (const Piece& p : Device::Get().Pieces())
+      if (p.writtenAt >= from && Sounds(p))
+        ms += p.ms;
+    return ms;
+  }
   std::mutex m_lock;
   std::vector<Seg> m_seg;
+  std::atomic<double> m_heldFrom{0}, m_heldAfter{0}, m_heldMs{0};
 };
 
 // the player: its audio thread feeds the stream 10 ms at a time, and takes the orders between them
@@ -523,7 +537,8 @@ struct PausePcm : EngineTest
   // a seek while paused, the sink's first write after the flush that late (ms)
   void Seeks(const Case& c, double sinkLateMs = 0, SinkAtThePause sink = SinkAtThePause::ANY);
   void RapidPauses(const Case& c);
-  void Stepped(const Case& c, int frames, double within = START_MS);
+  void Stepped(const Case& c, int frames, double engineHeldMs = 0, double thenMs = 0, const char* at = "below threshold of",
+               double sinkHeldMs = 0, double soundMs = 0);
   void RapidSeeks(const Case& c);
   void Rebuffered(const Case& c, double leftMs, double engineHeldMs = 0, double thenMs = 0);
   void Overtaken(const Case& c, int times, double mostMs);
@@ -1062,10 +1077,16 @@ TEST_F(PausePcm, RapidPausesResampledTo48k)
   RapidPauses(c);
 }
 
+// how long a loaded host keeps the thread of the engine, ms
+constexpr double ENGINE_HELD_MS = 120;
+
 // Paused, the picture moved on a frame at a time (CVideoPlayer, PLAYER_FRAME_ADVANCE), and resumed: the sound
 // goes on where the picture is by then, and not where it stopped, which would play that much late until the
 // player moved the picture back to it.
-void PausePcm::Stepped(const Case& c, int frames, double within)
+// (sinkHeldMs: the sink is busy for that long as the resume comes; soundMs: the engine is held up once the output has got
+// that much of the sound)
+void PausePcm::Stepped(const Case& c, int frames, double engineHeldMs, double thenMs, const char* at, double sinkHeldMs,
+                       double soundMs)
 {
   Fresh(c);
   HistClock& clock = NewClock();
@@ -1083,8 +1104,17 @@ void PausePcm::Stepped(const Case& c, int frames, double within)
     clock.Move(1001.0 / 24);
     std::this_thread::sleep_for(20ms);
   }
+  if (engineHeldMs > 0)
+    TestLogStop::At(at, engineHeldMs, thenMs);
+  if (sinkHeldMs > 0)
+    KeepSinkBusy(sinkHeldMs);
+  if (soundMs > 0)
+    clock.HoldReader(NowMs(), soundMs, 2 * ENGINE_HELD_MS);
   const double tResume = player.Resume();
   std::this_thread::sleep_for(1700ms);
+  if (engineHeldMs > 0)
+    EXPECT_TRUE(TestLogStop::Done()) << "nothing was left out at the resume";
+  EXPECT_FALSE(clock.HoldsReader()) << "the engine was not held up";
   unsigned int outRate = 0;
   const auto f = Played(Device::Get().Pieces(), outRate);
   ASSERT_GT(outRate, 0u);
@@ -1110,9 +1140,8 @@ void PausePcm::Stepped(const Case& c, int frames, double within)
       printf("PCMSTEP   log %s\n", line.c_str());
   }
   ASSERT_GE(first, 0) << "no sound after the resume";
-  EXPECT_LE(worst, within * SLOWER);
-  if (within == START_MS)
-    EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
+  EXPECT_LE(worst, START_MS * SLOWER);
+  EXPECT_EQ(player.Moves().size(), moves) << "the clock of the picture moved";
 }
 // The film runs out of data and the player pauses to fill its cache (CVideoPlayer, CACHESTATE_FULL) with leftMs of the
 // sound still to play (less than none: it ended that long before) and none to come. At the resume the sound goes on
@@ -1404,7 +1433,6 @@ TEST_F(PausePcm, RebufferedOnAnOutputThatCannotGiveBack)
 // The engine held up between the measure of the packet that it places and the packet, for longer than what the output has:
 // the period of silence that went out meanwhile went before the packet, and it was 50 ms late, 100 in some, for good
 // (the limit of the player is 50). It is taken back, or left out of the sound where the output gives nothing back
-constexpr double ENGINE_HELD_MS = 120;
 TEST_F(PausePcm, RebufferedWithTheEngineHeldUp)
 {
   Rebuffered({"PCM 48 kHz, the engine held up", 48000, 1}, 20, ENGINE_HELD_MS);
@@ -1425,9 +1453,31 @@ TEST_F(PausePcm, SteppedAFrame) { Stepped({"PCM 48 kHz", 48000, 1}, 1); }
 TEST_F(PausePcm, SteppedFourFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 4); }
 TEST_F(PausePcm, SteppedTwelveFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 12); }
 // past all that is kept, 0.4 s, and into what the stream has queued, and past that as well: the stream takes
-// some ms to leave out each 50 ms of it, and what that makes the sound late by is left to the player's clock
-TEST_F(PausePcm, SteppedTwentyFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 20, 80); }
-TEST_F(PausePcm, SteppedThirtyFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 30, 130); }
+// some ms to leave out each 50 ms of it, and the silence that the output has to put meanwhile is made up for
+TEST_F(PausePcm, SteppedTwentyFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 20); }
+TEST_F(PausePcm, SteppedThirtyFrames) { Stepped({"PCM 48 kHz", 48000, 1}, 30); }
+// What is left of the buffer that the picture has reached can be some ms, and the engine be held up before it sends
+// that, or before it sends the next one: the output puts silence of its own there, and what comes is late by it
+TEST_F(PausePcm, SteppedWithTheEngineHeldUp)
+{
+  Stepped({"PCM 48 kHz, the engine held up", 48000, 1}, 12, ENGINE_HELD_MS);
+  Stepped({"PCM 48 kHz, the engine held up twice", 48000, 1}, 12, 20, ENGINE_HELD_MS);
+  // (some ms of what was kept are left, and are the first to go)
+  Stepped({"PCM 48 kHz, the engine held up after the first", 48000, 1}, 9, ENGINE_HELD_MS, 0,
+          "go first, where the picture reaches them");
+}
+// The engine is held up a little later: the output holds some of the sound by then, but not enough
+TEST_F(PausePcm, SteppedWithTheEngineHeldUpLater)
+{
+  Stepped({"PCM 48 kHz, the engine held up with 100 ms given", 48000, 1}, 12, 0, 0, "", 0, 100);
+  Stepped({"PCM 48 kHz, the engine held up with 100 ms given", 48000, 1}, 30, 0, 0, "", 0, 100);
+}
+// The output hears of the resume late: what it is late by is left out once, by it, and not by the engine as well
+TEST_F(PausePcm, SteppedWithTheSinkHeldUp)
+{
+  Stepped({"PCM 48 kHz, the sink held up", 48000, 1}, 30, 0, 0, "", 140);
+  Stepped({"PCM 48 kHz, the sink held up", 48000, 1}, 12, 0, 0, "", 140);
+}
 TEST_F(PausePcm, SteppedFourFramesOnAnOutputThatCannotGiveBack)
 {
   Case c{"PCM 48 kHz, output that cannot give back", 48000, 1};

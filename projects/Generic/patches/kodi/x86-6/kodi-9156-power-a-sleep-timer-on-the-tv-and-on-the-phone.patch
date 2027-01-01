@@ -1,0 +1,1150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:50:49 +0000
+Subject: [PATCH] Power: a sleep timer on the TV and on the phone
+
+The PC turns off after some minutes, at the end of the chapter, or when
+the film or the episode ends. It does what the shutdown function of Kodi
+is set to do, such as sleep. A notice comes a minute before, and any key
+then cancels it. After the last film nothing else is offered or started.
+Until now only a phone could ask for this.
+---
+ .../resources/strings.po                      |  42 +++
+ system/hades/overlays/DialogHadesFilm.xml     |  15 +
+ xbmc/GUIInfoManager.cpp                       |  10 +-
+ xbmc/application/Application.cpp              |   3 +
+ .../ApplicationMessageHandling.cpp            |  12 +-
+ xbmc/dialogs/GUIDialogHadesFilm.cpp           |  23 +-
+ xbmc/dialogs/GUIDialogHadesFilm.h             |   3 +-
+ xbmc/guilib/guiinfo/GUIInfoLabels.h           |   1 +
+ xbmc/guilib/guiinfo/SystemGUIInfo.cpp         |   4 +
+ xbmc/interfaces/builtins/SystemBuiltins.cpp   |  19 +-
+ xbmc/network/hadesweb/Parts.h                 |   2 +-
+ xbmc/network/hadesweb/WebFilm.cpp             | 107 +------
+ xbmc/powermanagement/CMakeLists.txt           |   7 +-
+ xbmc/powermanagement/SleepPlan.h              | 193 ++++++++++++
+ xbmc/powermanagement/SleepTimer.cpp           | 278 ++++++++++++++++++
+ xbmc/powermanagement/SleepTimer.h             |  62 ++++
+ xbmc/windows/HomeFollows.cpp                  |   7 +-
+ 17 files changed, 676 insertions(+), 112 deletions(-)
+ create mode 100644 xbmc/powermanagement/SleepPlan.h
+ create mode 100644 xbmc/powermanagement/SleepTimer.cpp
+ create mode 100644 xbmc/powermanagement/SleepTimer.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index ae0eeb2673cc8bcfde7e5a181e6060fce2fe5161..cd046270c120547b96b64dbc039926ad8cb40eb9 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -31858,6 +31858,24 @@ msgctxt "#66124"
+ msgid "Enhancement layer briefly missing"
+ msgstr ""
+ 
++#. Hades: the PC turns off by itself, at a time or after what plays: entry of the power menu, row of the page "This film" and heading of the list. The page of the phone has the same text (sleep)
++#: xbmc/powermanagement/SleepTimer.cpp
++msgctxt "#66125"
++msgid "Sleep timer"
++msgstr ""
++
++#. Hades: what "Turn off by itself" does, in the page "This film". The page of the phone has the same text (sleep.why)
++#: xbmc/dialogs/GUIDialogHadesFilm.cpp
++msgctxt "#66126"
++msgid "The TV warns you a minute before. Press any key on the remote to keep watching."
++msgstr ""
++
++#. Hades: when the PC turns off by itself: once the chapter of the film that plays now ends (a chapter of a file, not an episode)
++#: xbmc/powermanagement/SleepTimer.cpp
++msgctxt "#66127"
++msgid "After this chapter"
++msgstr ""
++
+ #. Hades: label of setting "videoscreen.hadesminiline" and button of the player information. A line of text over the video
+ #: system/settings/settings.xml
+ msgctxt "#66128"
+@@ -31966,6 +31984,30 @@ msgctxt "#66145"
+ msgid "Change it here"
+ msgstr ""
+ 
++#. Hades: when the PC turns off by itself: once the film ends
++#: xbmc/powermanagement/SleepTimer.cpp
++msgctxt "#66146"
++msgid "After the film"
++msgstr ""
++
++#. Hades: when the PC turns off by itself. {0:s} is the hour, 23:40
++#: xbmc/powermanagement/SleepTimer.cpp
++msgctxt "#66147"
++msgid "At {0:s}"
++msgstr ""
++
++#. Hades: when the PC turns off by itself: once the episode of the series ends (see 66127, which is of a chapter of the file)
++#: xbmc/powermanagement/SleepTimer.cpp
++msgctxt "#66148"
++msgid "After this episode"
++msgstr ""
++
++#. Hades: notification a minute before the PC turns off by itself, where the shutdown function is to power off. 66346 is the same where it suspends
++#: xbmc/powermanagement/SleepTimer.cpp
++msgctxt "#66149"
++msgid "The PC turns off in a minute. Press any key to keep watching."
++msgstr ""
++
+ #. Hades: the player information, the row Picture area explained in a sentence or two (up to two lines). Keep the names of formats
+ #: addons/skin.estuary/xml/Variables.xml
+ msgctxt "#66150"
+diff --git a/system/hades/overlays/DialogHadesFilm.xml b/system/hades/overlays/DialogHadesFilm.xml
+index e6be6e1e10383de934862091ecc4c7539e34a864..d35e32ce3ef87d34691593beb6b727438fa668bb 100644
+--- a/system/hades/overlays/DialogHadesFilm.xml
++++ b/system/hades/overlays/DialogHadesFilm.xml
+@@ -176,6 +176,7 @@
+ 				<width>724</width>
+ 				<height>680</height>
+ 				<orientation>vertical</orientation>
++				<pagecontrol>101</pagecontrol>
+ 				<onup>100</onup>
+ 				<ondown condition="Control.IsVisible(300) | Control.IsVisible(301)">310</ondown>
+ 				<onleft>noop</onleft>
+@@ -424,6 +425,20 @@
+ 					</control>
+ 				</focusedlayout>
+ 			</control>
++			<control type="scrollbar" id="101">
++				<left>760</left>
++				<top>290</top>
++				<width>6</width>
++				<height>656</height>
++				<texturesliderbackground />
++				<texturesliderbar border="3" colordiffuse="26FFFFFF">special://xbmc/system/hades/shapes/thin.png</texturesliderbar>
++				<texturesliderbarfocus border="3" colordiffuse="26FFFFFF">special://xbmc/system/hades/shapes/thin.png</texturesliderbarfocus>
++				<textureslidernib />
++				<textureslidernibfocus />
++				<showonepage>false</showonepage>
++				<orientation>vertical</orientation>
++				<visible>Control.IsVisible(100) + Integer.IsGreater(Container(100).NumItems,5)</visible>
++			</control>
+ 			<control type="scrollbar" id="201">
+ 				<left>760</left>
+ 				<top>290</top>
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index 1157eedc357d34ac749d569a0a181af22452115e..fb26971cd714ad7baebade0fd7bcc26c4b53d25b 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -1894,6 +1894,13 @@ constexpr std::array<InfoMap, 10> weather = {{
+ ///     does until it is asked again or Kodi ends (LibreELEC Hades).
+ ///     <p>
+ ///   }
++///   \table_row3{   <b>`System.TurnsOff`</b>,
++///                  \anchor System_TurnsOff
++///                  _string_,
++///     @return When the system turns off by itself\, as somebody asked at the TV (the builtin TurnOffLater) or on a
++///     phone: at a time or after what plays; empty when nobody did (LibreELEC Hades).
++///     <p>
++///   }
+ ///   \table_row3{   <b>`System.SwitchDisplayLabel`</b>,
+ ///                  \anchor System_SwitchDisplayLabel
+ ///                  _string_,
+@@ -2381,7 +2388,7 @@ constexpr std::array<InfoMap, 10> weather = {{
+ ///     <p>
+ ///   }
+ // clang-format off
+-constexpr std::array<InfoMap, 84> system_labels = {{
++constexpr std::array<InfoMap, 85> system_labels = {{
+     {"hasnetwork",              SYSTEM_ETHERNET_LINK_ACTIVE},
+     {"hasmediadvd",             SYSTEM_MEDIA_DVD},
+     {"hasmediaaudiocd",         SYSTEM_MEDIA_AUDIO_CD},
+@@ -2466,6 +2473,7 @@ constexpr std::array<InfoMap, 84> system_labels = {{
+     {"secondscreenlabel",       SYSTEM_SECOND_SCREEN_LABEL}, // Hades
+     {"secondscreen",            SYSTEM_SECOND_SCREEN}, // Hades
+     {"menusonsecondscreen",     SYSTEM_MENUS_ON_SECOND_SCREEN}, // Hades
++    {"turnsoff",                SYSTEM_TURNS_OFF}, // Hades
+ }};
+ // clang-format on
+ 
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index cc117d4b8233b00fc07bed8123f7c80b5d98f85f..a0c0b6f369e50d25b3f6985f4f65b275644d9e67 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -134,6 +134,7 @@
+ #include "playlists/PlayListFactory.h"
+ #include "playlists/SmartPlayList.h"
+ #include "powermanagement/PowerManager.h"
++#include "powermanagement/SleepTimer.h"
+ #include "profiles/ProfileManager.h"
+ #include "pvr/PVRManager.h"
+ #include "pvr/guilib/PVRGUIActionsPlayback.h"
+@@ -3284,6 +3285,8 @@ void CApplication::ProcessSlow()
+   {
+     appPower->CheckShutdown();
+   }
++  // Hades: ... or to turn off by itself, as somebody asked
++  KODI::SLEEP::Look();
+ 
+ #if defined(TARGET_POSIX)
+   if (CPlatformPosix::TestQuitFlag())
+diff --git a/xbmc/application/ApplicationMessageHandling.cpp b/xbmc/application/ApplicationMessageHandling.cpp
+index 5c9ab56f21789bfee204bad89c7f658f785b1ebc..715492181bba45c962058ba9161fb2f4a29a80c3 100644
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -53,6 +53,7 @@
+ #include "playlists/PlayListFileItemClassify.h"
+ #include "playlists/PlayListTypes.h"
+ #include "powermanagement/PowerManager.h"
++#include "powermanagement/SleepTimer.h"
+ #include "profiles/Profile.h"
+ #include "profiles/ProfileManager.h"
+ #include "pvr/PVRManager.h"
+@@ -883,8 +884,15 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
+ 
+       if (!isEpgPlaylistItem)
+       {
+-        // Hades: ... or to the next episode, for whoever chose that (videoplayer.hadesnextepisode)
+-        if (!CServiceBroker::GetPlaylistPlayer().PlayNext(1, true) && !KODI::HOME::GoOn())
++        // Hades: ... or to the next episode, for whoever chose that (videoplayer.hadesnextepisode);
++        // to nothing when the PC turns off by itself after this one, and then the list ends here
++        const bool last = KODI::SLEEP::Ended();
++        if (last)
++        {
++          CServiceBroker::GetPlaylistPlayer().Reset();
++          CServiceBroker::GetPlaylistPlayer().SetCurrentPlaylist(PLAYLIST::Id::TYPE_NONE);
++        }
++        if (last || (!CServiceBroker::GetPlaylistPlayer().PlayNext(1, true) && !KODI::HOME::GoOn()))
+           m_app.GetComponent<CApplicationPlayer>()->ClosePlayer();
+ 
+         m_app.PlaybackCleanup();
+diff --git a/xbmc/dialogs/GUIDialogHadesFilm.cpp b/xbmc/dialogs/GUIDialogHadesFilm.cpp
+index 7706a75a4c6143c094ba3b03f09beb27659cc21f..7a0e9ede6eca8c8e67ed42c6154f4164908d81be 100644
+--- a/xbmc/dialogs/GUIDialogHadesFilm.cpp
++++ b/xbmc/dialogs/GUIDialogHadesFilm.cpp
+@@ -23,6 +23,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
+ #include "input/actions/ActionIDs.h"
++#include "powermanagement/SleepTimer.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/HadesProfilesKodi.h"
+@@ -173,6 +174,8 @@ const char* CGUIDialogHadesFilm::NameOf(Part part)
+       return "sound";
+     case Part::SUBTITLES:
+       return "subtitles";
++    case Part::SLEEP:
++      return "sleep";
+     case Part::NONE:
+       break;
+   }
+@@ -193,6 +196,8 @@ uint32_t CGUIDialogHadesFilm::HeadingOf(Part part)
+       return 292;
+     case Part::SUBTITLES:
+       return 287;
++    case Part::SLEEP:
++      return 66125;
+     case Part::NONE:
+       break;
+   }
+@@ -206,8 +211,8 @@ void CGUIDialogHadesFilm::OnInitWindow()
+   m_options.clear();
+   m_changing.End();
+   Remember();
+-  for (const Part part :
+-       {Part::OUTPUT, Part::PROFILE, Part::SHARPNESS, Part::SOUND, Part::SUBTITLES})
++  for (const Part part : {Part::OUTPUT, Part::PROFILE, Part::SHARPNESS, Part::SOUND,
++                          Part::SUBTITLES, Part::SLEEP})
+     if (m_first == NameOf(part))
+       m_part = part;
+   Look();
+@@ -357,6 +362,8 @@ std::vector<CGUIDialogHadesFilm::Row> CGUIDialogHadesFilm::Rows()
+     const Option subtitle = on(subtitles);
+     rows.push_back({Part::SUBTITLES, subtitle.name, subtitle.text});
+   }
++  const std::string later = KODI::SLEEP::Said();
++  rows.push_back({Part::SLEEP, later.empty() ? Text(351) : later, Text(66126)});
+   return rows;
+ }
+ 
+@@ -449,6 +456,11 @@ CGUIDialogHadesFilm::Options CGUIDialogHadesFilm::OptionsOf(Part part)
+                                FlagsOf(info.flags)}),
+                          "", shown && info.streamId == now, false});
+   }
++  else if (part == Part::SLEEP)
++  {
++    for (const auto& choice : KODI::SLEEP::Choices())
++      options.push_back({choice.value, choice.name, choice.text, "", choice.on, false});
++  }
+   return options;
+ }
+ 
+@@ -609,6 +621,13 @@ void CGUIDialogHadesFilm::Choose(int index)
+       player->SetSubtitle(option.value);
+     player->SetSubtitleVisible(option.value != NO_SUBTITLES);
+   }
++  else if (m_part == Part::SLEEP)
++  {
++    KODI::SLEEP::Take({option.value, option.name, option.text, option.on});
++    // What it is set to is said in the page of all of them.
++    if (m_first.empty())
++      return Go(Part::NONE);
++  }
+   Look();
+ }
+ 
+diff --git a/xbmc/dialogs/GUIDialogHadesFilm.h b/xbmc/dialogs/GUIDialogHadesFilm.h
+index c47d814fef6cd74aa63d316a1474bb2f3ca27450..2f6807b314dd97680bcb5b11278e1202df86ec4a 100644
+--- a/xbmc/dialogs/GUIDialogHadesFilm.h
++++ b/xbmc/dialogs/GUIDialogHadesFilm.h
+@@ -52,7 +52,8 @@ private:
+     PROFILE,
+     SHARPNESS,
+     SOUND,
+-    SUBTITLES
++    SUBTITLES,
++    SLEEP
+   };
+   struct Row
+   {
+diff --git a/xbmc/guilib/guiinfo/GUIInfoLabels.h b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+index 4f1fe7aaa09e761caae21e395ef12705c0b39f6c..23180f16586ae2598b48c4b6ba65466c45ab3478 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoLabels.h
++++ b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+@@ -569,6 +569,7 @@ constexpr uint32_t SYSTEM_SUPPORTED_HDR_TYPES        = 756;
+ constexpr uint32_t SYSTEM_PLATFORM_WEBOS             = 757;
+ constexpr uint32_t SYSTEM_MEDIA_BLURAY_PLAYLIST      = 758;
+ // Hades: at the end of the block, away from the numbers that Kodi gives next
++constexpr uint32_t SYSTEM_TURNS_OFF                  = 789;
+ constexpr uint32_t SYSTEM_MENUS_ON_SECOND_SCREEN     = 790;
+ constexpr uint32_t SYSTEM_SECOND_SCREEN_LABEL        = 791;
+ constexpr uint32_t SYSTEM_SECOND_SCREEN              = 792;
+diff --git a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+index 69459634842d41b565f65120a798756c069ba42f..1ebf11321bde77b2996caddaa94e3992c09d862a 100644
+--- a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+@@ -30,6 +30,7 @@
+ #include "jobs/JobManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "powermanagement/PowerManager.h"
++#include "powermanagement/SleepTimer.h"
+ #include "profiles/ProfileManager.h"
+ #include "rendering/RenderSystem.h"
+ #include "resources/LocalizeStrings.h"
+@@ -459,6 +460,9 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
+       value = g_langInfo.GetRegionLocale();
+       return true;
+     }
++    case SYSTEM_TURNS_OFF: // Hades
++      value = KODI::SLEEP::Said();
++      return true;
+     case SYSTEM_SWITCH_DISPLAY_LABEL:
+     {
+       // Hades: the entry of the power menu for the action switchdisplay
+diff --git a/xbmc/interfaces/builtins/SystemBuiltins.cpp b/xbmc/interfaces/builtins/SystemBuiltins.cpp
+index 75f38e3f76eb1d1287cadf64ac43480f20a88616..5fbe02ed4b7fb659b1880dd988ab57397250c15d 100644
+--- a/xbmc/interfaces/builtins/SystemBuiltins.cpp
++++ b/xbmc/interfaces/builtins/SystemBuiltins.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ServiceBroker.h"
+ #include "messaging/ApplicationMessenger.h"
++#include "powermanagement/SleepTimer.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
+@@ -115,6 +116,15 @@ static int Reboot(const std::vector<std::string>& params)
+   return 0;
+ }
+ 
++/*! \brief Hades: ask when the PC turns off by itself: at a time, or after what plays.
++ *  \param params (ignored)
++ */
++static int TurnOffLater(const std::vector<std::string>& params)
++{
++  KODI::SLEEP::Choose();
++  return 0;
++}
++
+ /*! \brief Hades: restart into Windows, for the next start only.
+  *  \param params (ignored)
+  *  \details Sets BootNext of the UEFI firmware to its entry of Windows (no entry is made, and the boot order stays
+@@ -433,6 +443,12 @@ static int Suspend(const std::vector<std::string>& params)
+ ///     Suspends (S3 / S1 depending on bios setting) the System
+ ///   }
+ ///   \table_row2_l{
++///     <b>`TurnOffLater`</b>
++///     ,
++///     Asks when the system is turned off by itself: at a time, after the chapter or after the film\, with a warning a
++///     minute before (LibreELEC Hades). \link System_TurnsOff `System.TurnsOff`\endlink says what it is set to.
++///   }
++///   \table_row2_l{
+ ///     <b>`System.Exec(exec)`</b>
+ ///     ,
+ ///     Execute shell commands
+@@ -469,5 +485,6 @@ CBuiltins::CommandMap CSystemBuiltins::GetOperations() const
+           {"suspend", {"Suspends the system", 0, Suspend}},
+           {"system.exec", {"Execute shell commands", 1, Exec<0>}},
+           {"system.execwait",
+-           {"Execute shell commands and freezes Kodi until shell is closed", 1, Exec<1>}}};
++           {"Execute shell commands and freezes Kodi until shell is closed", 1, Exec<1>}},
++          {"turnofflater", {"Ask when the system turns off by itself (Hades)", 0, TurnOffLater}}};
+ }
+diff --git a/xbmc/network/hadesweb/Parts.h b/xbmc/network/hadesweb/Parts.h
+index dfe58f9bb91cf4bf18bcbba20a935ada54b11569..c42fbcf34efe05c48fe3fd5eae5af57e759d183c 100644
+--- a/xbmc/network/hadesweb/Parts.h
++++ b/xbmc/network/hadesweb/Parts.h
+@@ -116,7 +116,7 @@ bool OnTrial();
+ //! They were changed by another part: the page reads them again, and they are saved
+ void SettingsChanged();
+ 
+-// ---- the film that plays: its tracks, its subtitles, and when it all goes to sleep (WebFilm.cpp)
++// ---- the film that plays: its tracks, its subtitles, and when the PC turns off (WebFilm.cpp)
+ void Film(const Order& order, const CAnswer& answer);
+ void TellFilm(const Tell& tell);
+ void StopFilm();
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index 2ebf04fed4b59d564231a8c8c40b9b96866d93f8..bd9933e06c62a1849be82171cfd6b5e27979e942 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -26,6 +26,7 @@
+ #include "messaging/ApplicationMessenger.h"
+ #include "platform/linux/HadesFirmwareBoot.h"
+ #include "powermanagement/PowerManager.h"
++#include "powermanagement/SleepTimer.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+@@ -54,7 +55,6 @@ namespace
+ constexpr int MOST_TRACKS = 256;
+ //! Subtitles that came from a phone: of this start only, where nothing else is
+ constexpr const char* SUBTITLES = "/run/hades-subtitles";
+-constexpr int64_t WARN_MS = 60 * 1000;
+ constexpr int64_t SEARCH_MS = 60 * 1000; //!< a search that somebody else asked for is waited for so long
+ 
+ std::shared_ptr<CApplicationPlayer> Player()
+@@ -62,96 +62,6 @@ std::shared_ptr<CApplicationPlayer> Player()
+   return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+ }
+ 
+-// ---- going to sleep
+-
+-struct Sleep
+-{
+-  enum class At
+-  {
+-    NEVER,
+-    TIME,
+-    CHAPTER,
+-    FILM
+-  };
+-  At at{At::NEVER};
+-  int64_t time{0}; //!< TIME: when, in ms of the steady clock
+-  int chapter{0}; //!< CHAPTER: the one that it is in
+-  std::string film;
+-  int64_t warned{0}; //!< the TV said it: when
+-};
+-Sleep g_sleep;
+-std::unique_ptr<CTimer> g_tick;
+-
+-void SleepTick();
+-
+-void Wake()
+-{
+-  g_sleep = {};
+-  // (until it has stopped: SetSleep() starts it again, and one that still runs does not start)
+-  if (g_tick)
+-    g_tick->Stop(true);
+-}
+-
+-void SetSleep(int minutes)
+-{
+-  Wake();
+-  if (!minutes)
+-    return;
+-  const auto player = Player();
+-  g_sleep.at = minutes > 0 ? Sleep::At::TIME : minutes == -1 ? Sleep::At::CHAPTER : Sleep::At::FILM;
+-  g_sleep.time = Clock() + int64_t{minutes} * 60000;
+-  g_sleep.chapter = player->GetChapter();
+-  g_sleep.film = g_application.CurrentFileItem().GetPath();
+-  // (it goes on without the phone: a timer of its own, and only while it is set)
+-  if (!g_tick)
+-    g_tick = std::make_unique<CTimer>([] { OnApplication(SleepTick); });
+-  g_tick->Start(1000ms, true);
+-}
+-
+-//! How long is left, in ms; 0: now
+-int64_t SleepLeft()
+-{
+-  const auto player = Player();
+-  if (g_sleep.at == Sleep::At::TIME)
+-    return std::max<int64_t>(0, g_sleep.time - Clock());
+-  if (!player->IsPlaying() || g_application.CurrentFileItem().GetPath() != g_sleep.film)
+-    return 0;
+-  const int64_t end = g_sleep.at == Sleep::At::CHAPTER && g_sleep.chapter < player->GetChapterCount()
+-                          ? player->GetChapterPos(g_sleep.chapter + 1) * 1000
+-                          : player->GetTotalTime();
+-  if (g_sleep.at == Sleep::At::CHAPTER && player->GetChapter() > g_sleep.chapter)
+-    return 0;
+-  // (what has no end that is known only ends when it ends)
+-  return end > 0 ? std::max<int64_t>(1, end - player->GetTime()) : INT64_MAX / 4;
+-}
+-
+-void SleepTick()
+-{
+-  if (g_sleep.at == Sleep::At::NEVER)
+-    return;
+-  const auto power = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
+-  // Said at the TV a minute before. Whoever touches the remote control after that wants to go on
+-  if (g_sleep.warned && power->GlobalIdleTime() * 1000LL < Clock() - g_sleep.warned - 1500)
+-  {
+-    Wake();
+-    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, Text(66300), Text(66347));
+-    return;
+-  }
+-  const int64_t left = SleepLeft();
+-  if (left <= WARN_MS && !g_sleep.warned && left > 0)
+-  {
+-    g_sleep.warned = Clock();
+-    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, Text(66300), Text(66346), 15000);
+-    return;
+-  }
+-  if (left > 0)
+-    return;
+-  Wake();
+-  CLog::Log(LOGINFO, "Hades in the browser: it goes to sleep, as a phone asked before");
+-  auto& manager = CServiceBroker::GetPowerManager();
+-  CServiceBroker::GetAppMessenger()->PostMsg(manager.CanSuspend() ? TMSG_SUSPEND : TMSG_POWERDOWN);
+-}
+-
+ // ---- subtitles that are not in the film
+ 
+ struct Found
+@@ -415,10 +325,7 @@ void Film(const Order& order, const CAnswer& answer)
+     case Op::SUBTITLE_ADD:
+       return AddSubtitle(order, answer);
+     case Op::SLEEP:
+-      if (order.number < 0 && !plays)
+-        return answer(Result::NOTHING);
+-      SetSleep(order.number);
+-      return answer(Result::DONE);
++      return answer(KODI::SLEEP::Ask(order.number) ? Result::DONE : Result::NOTHING);
+     case Op::REST:
+       if (!(order.number == 1 ? power.CanSuspend() : power.CanPowerdown()))
+         return answer(Result::NOTHING);
+@@ -479,11 +386,11 @@ void TellFilm(const Tell& tell)
+   tell("subs", Level::REMOTE, subs);
+ 
+   CVariant sleep(CVariant::VariantTypeObject);
+-  if (g_sleep.at != Sleep::At::NEVER)
++  if (const auto at = KODI::SLEEP::When(); at != KODI::SLEEP::At::NEVER)
+   {
+-    sleep["at"] = g_sleep.at == Sleep::At::TIME ? "time" : g_sleep.at == Sleep::At::CHAPTER ? "chapter" : "film";
+-    if (g_sleep.at == Sleep::At::TIME)
+-      sleep["until"] = g_sleep.time;
++    sleep["at"] = at == KODI::SLEEP::At::TIME ? "time" : at == KODI::SLEEP::At::CHAPTER ? "chapter" : "film";
++    if (at == KODI::SLEEP::At::TIME)
++      sleep["until"] = KODI::SLEEP::Until();
+   }
+   tell("sleep", Level::REMOTE, sleep);
+ 
+@@ -508,8 +415,6 @@ void TellFilm(const Tell& tell)
+ 
+ void StopFilm()
+ {
+-  Wake();
+-  g_tick.reset();
+   g_search = {g_search.serial + 1, 0, "", 0, false, {}, -1};
+ }
+ 
+diff --git a/xbmc/powermanagement/CMakeLists.txt b/xbmc/powermanagement/CMakeLists.txt
+index a14398cee0c84453bc3b82a60647e57e4c347bf9..f972f9d4801162d80e5d298927572652e912a527 100644
+--- a/xbmc/powermanagement/CMakeLists.txt
++++ b/xbmc/powermanagement/CMakeLists.txt
+@@ -1,12 +1,15 @@
+ set(SOURCES DPMSSupport.cpp
+             IPowerSyscall.cpp
+-            PowerManager.cpp)
++            PowerManager.cpp
++            SleepTimer.cpp)
+ 
+ set(HEADERS DPMSSupport.h
+             IPowerSyscall.h
+             PowerManager.h
+             PowerState.h
+-            PowerTypes.h)
++            PowerTypes.h
++            SleepPlan.h
++            SleepTimer.h)
+ 
+ if(CORE_SYSTEM_NAME MATCHES windows)
+   list(APPEND HEADERS WinIdleTimer.h)
+diff --git a/xbmc/powermanagement/SleepPlan.h b/xbmc/powermanagement/SleepPlan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..626fe4c4606bdc69dee140e0eb7842070d01a56c
+--- /dev/null
++++ b/xbmc/powermanagement/SleepPlan.h
+@@ -0,0 +1,193 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <string>
++
++/*!
++ \brief Hades: when the PC turns off by itself, as somebody asked at the TV or on a phone: at a time,
++ when the chapter ends or when the film ends.
++
++ It never does without a warning on the TV a minute before, and whoever touches the remote control
++ after that goes on. A film also ends when it stops for any other reason. When somebody is there (a
++ key a moment before), that somebody may be about to choose another one, and then it is that one
++ which has to end.
++
++ Nothing of Kodi here: SleepTimer.cpp asks and does what this says. The times are in milliseconds.
++ */
++namespace KODI::SLEEP
++{
++enum class At
++{
++  NEVER,
++  TIME,
++  CHAPTER,
++  FILM
++};
++
++enum class Say
++{
++  NOTHING,
++  WARN, //!< it turns off in a minute
++  STAYS, //!< somebody goes on: not any longer
++  SLEEP //!< now
++};
++
++//! \brief What plays now.
++struct Film
++{
++  std::string name; //!< empty: nothing plays
++  int64_t left{-1}; //!< to its end, or less than 0: not known, as in a channel or in the menu of a disc
++  int64_t chapterLeft{-1}; //!< to the end of its chapter, or less than 0
++  int chapter{0}; //!< from 1, or 0
++  int chapters{0};
++};
++
++class CPlan
++{
++public:
++  static constexpr int64_t WARNING = 60 * 1000;
++  //! \brief The time without a key is told in whole seconds.
++  static constexpr int64_t SETTLE = 1500;
++  //! \brief The keys that lead to a warning are not an answer to it.
++  static constexpr int64_t QUIET = 3 * 1000;
++  //! \brief With a key as near as this, somebody is there ...
++  static constexpr int64_t HANDS = 10 * 1000;
++  //! \brief ... who has this long to choose another film, and to have it open.
++  static constexpr int64_t CHOOSING = 30 * 1000;
++
++  //! \param until for At::TIME
++  void Ask(At at, int64_t until, const Film& film)
++  {
++    *this = {};
++    m_at = at;
++    m_until = until;
++    m_film = film.name;
++    m_chapter = film.chapter;
++    m_chapters = film.chapters;
++  }
++
++  void Forget() { *this = {}; }
++  At When() const { return m_at; }
++  int64_t Until() const { return m_until; }
++
++  /*!
++   \brief Every now and then.
++   \param idle how long nobody has touched anything
++   */
++  Say Look(const Film& film, int64_t idle, int64_t now)
++  {
++    if (m_at == At::NEVER)
++      return Say::NOTHING;
++    if (IsAnswered(idle, now))
++      return Off();
++    if (m_at != At::TIME && !Follow(film, idle))
++      return Off();
++    const int64_t left = Left(film, now);
++    if (m_warned >= 0)
++    {
++      // (a disc that goes back to its menu has no end any more, and neither has what an add-on
++      // plays next)
++      const bool ends = left >= 0 && left <= WARNING;
++      if (now - m_warned < WARNING || (ends && left > 0))
++        return Say::NOTHING;
++      Forget();
++      return Say::SLEEP;
++    }
++    if (left < 0 || left > WARNING || idle < (m_gone == Gone::BY_HAND ? CHOOSING : QUIET))
++      return Say::NOTHING;
++    m_warned = now;
++    return Say::WARN;
++  }
++
++  /*!
++   \brief The film came to its end.
++   \return whether nothing is to follow it
++   */
++  bool Ended(int64_t idle, int64_t now)
++  {
++    if (m_at == At::NEVER || m_at == At::TIME || IsAnswered(idle, now))
++      return false;
++    m_gone = idle < HANDS ? Gone::BY_HAND : Gone::BY_ITSELF;
++    return true;
++  }
++
++  //! \brief Whether nothing is to follow the film that plays: what comes next is not offered.
++  bool IsLast() const
++  {
++    return m_at == At::FILM || (m_at == At::CHAPTER && m_chapter >= m_chapters);
++  }
++
++private:
++  enum class Gone
++  {
++    NO,
++    BY_HAND,
++    BY_ITSELF
++  };
++
++  bool IsAnswered(int64_t idle, int64_t now) const
++  {
++    return m_warned >= 0 && idle < now - m_warned - SETTLE;
++  }
++
++  Say Off()
++  {
++    Forget();
++    return Say::STAYS;
++  }
++
++  //! \return false when what was asked for is not there any more
++  bool Follow(const Film& film, int64_t idle)
++  {
++    const bool hands = idle < HANDS;
++    if (!film.name.empty() && film.name == m_film)
++    {
++      m_gone = Gone::NO;
++      m_chapters = film.chapters;
++      // Whoever goes to another chapter means that one.
++      if (hands && m_warned < 0)
++        m_chapter = film.chapter;
++      return true;
++    }
++    if (hands)
++      m_gone = Gone::BY_HAND;
++    else if (m_gone == Gone::NO)
++      m_gone = Gone::BY_ITSELF;
++    if (film.name.empty() || m_gone != Gone::BY_HAND)
++      return true;
++    // Another film, that somebody chose
++    if (m_at == At::CHAPTER)
++      return false;
++    m_film = film.name;
++    m_gone = Gone::NO;
++    m_warned = -1;
++    return true;
++  }
++
++  int64_t Left(const Film& film, int64_t now) const
++  {
++    if (m_at == At::TIME)
++      return std::max<int64_t>(0, m_until - now);
++    if (m_gone != Gone::NO || (m_at == At::CHAPTER && film.chapter > m_chapter))
++      return 0;
++    return m_at == At::CHAPTER && m_chapter < m_chapters ? film.chapterLeft : film.left;
++  }
++
++  At m_at{At::NEVER};
++  int64_t m_until{0};
++  std::string m_film;
++  int m_chapter{0};
++  int m_chapters{0};
++  int64_t m_warned{-1}; //!< when the TV said it, or less than 0
++  Gone m_gone{Gone::NO}; //!< the film
++};
++} // namespace KODI::SLEEP
+diff --git a/xbmc/powermanagement/SleepTimer.cpp b/xbmc/powermanagement/SleepTimer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..078f105d5072c710151ed73daafde25c736d3eb4
+--- /dev/null
++++ b/xbmc/powermanagement/SleepTimer.cpp
+@@ -0,0 +1,278 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "SleepTimer.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "ServiceBroker.h"
++#include "XBDateTime.h"
++#include "application/Application.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "application/ApplicationPowerHandling.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "dialogs/GUIDialogNumeric.h"
++#include "dialogs/GUIDialogSelect.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "messaging/ApplicationMessenger.h"
++#include "powermanagement/PowerTypes.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/StringUtils.h"
++#include "utils/Variant.h"
++#include "utils/log.h"
++#include "video/VideoInfoTag.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++
++namespace KODI::SLEEP
++{
++namespace
++{
++constexpr int MINUTES[] = {15, 30, 45, 60, 90};
++constexpr int LONGEST = 600;
++//! In a list: the time that it is set to, and one that is asked for
++constexpr int AS_IT_IS = -3;
++constexpr int ANOTHER_TIME = -4;
++//! The film of a disc is not one of the short pieces around its menu
++constexpr int64_t PIECE = 120 * 1000;
++
++CPlan g_plan;
++std::mutex g_saidSection;
++std::string g_said;
++
++int64_t Clock()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++std::string Text(uint32_t id)
++{
++  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id);
++}
++
++std::shared_ptr<CApplicationPlayer> Player()
++{
++  return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++}
++
++int64_t Idle()
++{
++  return CServiceBroker::GetAppComponents()
++             .GetComponent<CApplicationPowerHandling>()
++             ->GlobalIdleTime() *
++         int64_t{1000};
++}
++
++Film Now()
++{
++  const auto player = Player();
++  Film film;
++  if (!player->IsPlaying())
++    return film;
++  const CFileItem& item = g_application.CurrentFileItem();
++  film.name = item.GetPath();
++  // (the times of the application, as those of the player are of one part of a film in several)
++  const auto total = static_cast<int64_t>(g_application.GetTotalTime() * 1000);
++  const auto time = static_cast<int64_t>(g_application.GetTime() * 1000);
++  if (item.IsLiveTV() || total <= 0 || player->IsInMenu() ||
++      (total < PIECE && player->GetSupportedMenuType() != MenuType::NONE))
++    return film;
++  film.left = std::max<int64_t>(1, total - time);
++  film.chapters = player->GetChapterCount();
++  film.chapter = film.chapters > 0 ? player->GetChapter() : 0;
++  if (film.chapter > 0 && film.chapter < film.chapters)
++    film.chapterLeft = std::max<int64_t>(1, player->GetChapterPos(film.chapter + 1) * 1000 - time);
++  return film;
++}
++
++std::string HourOf(int64_t clock)
++{
++  const auto seconds = static_cast<int>((clock - Clock()) / 1000);
++  return StringUtils::Format(
++      Text(66147), (CDateTime::GetCurrentDateTime() + CDateTimeSpan(0, 0, 0, std::max(0, seconds)))
++                       .GetAsLocalizedTime("", false));
++}
++
++std::string AfterFilm()
++{
++  const CFileItem& item = g_application.CurrentFileItem();
++  const bool episode =
++      item.HasVideoInfoTag() && item.GetVideoInfoTag()->m_type == MediaTypeEpisode;
++  return Text(episode ? 66148 : 66146);
++}
++
++//! What Said() says
++void Write()
++{
++  std::string said;
++  if (g_plan.When() == At::TIME)
++    said = HourOf(g_plan.Until());
++  else if (g_plan.When() != At::NEVER)
++    said = g_plan.When() == At::CHAPTER ? Text(66127) : AfterFilm();
++  std::lock_guard hold(g_saidSection);
++  g_said = said;
++}
++
++void Tell(const std::string& what, unsigned int shown = TOAST_DISPLAY_TIME)
++{
++  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, Text(66125), what, shown);
++}
++
++int ShutdownState()
++{
++  return CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++      CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNSTATE);
++}
++} // namespace
++
++bool Ask(int minutes)
++{
++  const Film film = Now();
++  if (minutes < 0 && film.name.empty())
++    return false;
++  if (minutes == NEVER)
++    g_plan.Forget();
++  else
++    g_plan.Ask(minutes > 0                  ? At::TIME
++               : minutes == AFTER_CHAPTER ? At::CHAPTER
++                                            : At::FILM,
++               Clock() + int64_t{std::min(minutes, LONGEST)} * 60000, film);
++  Write();
++  CLog::Log(LOGINFO, "Power: it turns off by itself: {}", minutes == NEVER ? "no" : Said());
++  return true;
++}
++
++At When()
++{
++  return g_plan.When();
++}
++
++int64_t Until()
++{
++  return g_plan.Until();
++}
++
++std::string Said()
++{
++  std::lock_guard hold(g_saidSection);
++  return g_said;
++}
++
++std::vector<Choice> Choices()
++{
++  const At now = g_plan.When();
++  std::vector<Choice> choices{{NEVER, Text(351), "", now == At::NEVER}};
++  if (now == At::TIME)
++    choices.push_back({AS_IT_IS, Said(), "", true});
++  if (Player()->IsPlayingVideo())
++  {
++    const Film film = Now();
++    if (film.chapters > 1 || now == At::CHAPTER)
++      choices.push_back({AFTER_CHAPTER, Text(66127), "", now == At::CHAPTER});
++    // (not of a channel, which has no end)
++    if (film.left >= 0 || Player()->IsInMenu() || now == At::FILM)
++      choices.push_back({AFTER_FILM, AfterFilm(), "", now == At::FILM});
++  }
++  for (const int minutes : MINUTES)
++    choices.push_back({minutes, StringUtils::Format(Text(14044), minutes),
++                       HourOf(Clock() + int64_t{minutes} * 60000), false});
++  choices.push_back({ANOTHER_TIME, Text(20150), "", false});
++  return choices;
++}
++
++void Take(const Choice& choice)
++{
++  if (choice.value == AS_IT_IS)
++    return;
++  int minutes = choice.value;
++  if (choice.value == ANOTHER_TIME)
++  {
++    std::string written;
++    if (!CGUIDialogNumeric::ShowAndGetNumber(written, Text(20145)))
++      return;
++    minutes = static_cast<int>(std::clamp<long>(std::strtol(written.c_str(), nullptr, 10), 0, LONGEST));
++    if (minutes == 0)
++      return;
++  }
++  Ask(minutes);
++}
++
++void Choose()
++{
++  auto* dialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(
++      WINDOW_DIALOG_SELECT);
++  if (!dialog)
++    return;
++  const auto choices = Choices();
++  CFileItemList items;
++  int on = 0;
++  for (const auto& choice : choices)
++  {
++    auto item = std::make_shared<CFileItem>(choice.name);
++    item->SetLabel2(choice.text);
++    if (choice.on)
++      on = items.Size();
++    items.Add(std::move(item));
++  }
++  dialog->Reset();
++  dialog->SetHeading(CVariant{66125});
++  dialog->SetItems(items);
++  dialog->SetSelected(on);
++  dialog->Open();
++  const int chosen = dialog->GetSelectedItem();
++  if (!dialog->IsConfirmed() || chosen < 0 || static_cast<size_t>(chosen) >= choices.size())
++    return;
++  const std::string before = Said();
++  Take(choices[static_cast<size_t>(chosen)]);
++  if (const std::string said = Said(); said != before)
++    Tell(said.empty() ? Text(66347) : said);
++}
++
++void Look()
++{
++  if (g_plan.When() == At::NEVER)
++    return;
++  const Say say = g_plan.Look(Now(), Idle(), Clock());
++  // (a film may have given way to an episode, and what ended is still what it was; the time is the
++  // one that was said)
++  if (g_plan.When() != At::TIME && (g_plan.When() != At::FILM || Player()->IsPlaying()))
++    Write();
++  if (say == Say::NOTHING)
++    return;
++  if (say == Say::STAYS)
++    return Tell(Text(66347));
++  const int state = ShutdownState();
++  if (say == Say::WARN)
++    return Tell(Text(state == POWERSTATE_SUSPEND || state == POWERSTATE_HIBERNATE ? 66346 : 66149),
++                15000);
++  CLog::Log(LOGINFO, "Power: it turns off by itself, as it was asked to");
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SHUTDOWN);
++}
++
++bool Ended()
++{
++  return g_plan.Ended(Idle(), Clock());
++}
++
++bool IsLast()
++{
++  return g_plan.IsLast();
++}
++} // namespace KODI::SLEEP
+diff --git a/xbmc/powermanagement/SleepTimer.h b/xbmc/powermanagement/SleepTimer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..00697afe9cbd6aee81090211a31c2bb8701947c5
+--- /dev/null
++++ b/xbmc/powermanagement/SleepTimer.h
+@@ -0,0 +1,62 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "powermanagement/SleepPlan.h"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++/*!
++ \brief Hades: the PC turns off by itself at a time, or when what plays ends. There is one timer: what
++ a phone asks for is seen, changed and taken away at the TV, and the other way round.
++
++ What it does is what the PC does when it is turned off from Kodi (powermanagement.shutdownstate).
++ Everything runs on the application's thread, except Said().
++ */
++namespace KODI::SLEEP
++{
++//! \brief For Ask(), in place of the minutes.
++constexpr int NEVER = 0;
++constexpr int AFTER_CHAPTER = -1;
++constexpr int AFTER_FILM = -2;
++
++//! \brief Later, in so many minutes, or one of those.
++//! \return false when nothing plays that has an end
++bool Ask(int minutes);
++At When();
++//! \brief For At::TIME, in milliseconds of the steady clock.
++int64_t Until();
++
++//! \brief What it is set to, in words, or empty. On any thread.
++std::string Said();
++
++//! \brief What can be asked for now, for a list.
++struct Choice
++{
++  int value{0};
++  std::string name;
++  std::string text; //!< at what time that is
++  bool on{false};
++};
++std::vector<Choice> Choices();
++//! \brief One of them. Another time is asked for.
++void Take(const Choice& choice);
++//! \brief All of them, in a list over what is on the screen.
++void Choose();
++
++//! \brief Every now and then.
++void Look();
++//! \brief What plays came to its end.
++//! \return whether nothing is to follow it
++bool Ended();
++//! \brief Whether nothing is to follow what plays, so that nothing is offered either.
++bool IsLast();
++} // namespace KODI::SLEEP
+diff --git a/xbmc/windows/HomeFollows.cpp b/xbmc/windows/HomeFollows.cpp
+index 193e7d0a256c44d7fb755f1284002958e4ce4387..738349401f9c9540dc9bfa0269243c33ef5d8a38 100644
+--- a/xbmc/windows/HomeFollows.cpp
++++ b/xbmc/windows/HomeFollows.cpp
+@@ -27,6 +27,7 @@
+ #include "jobs/JobManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "playlists/PlayList.h"
++#include "powermanagement/SleepTimer.h"
+ #include "settings/SettingUtils.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -552,7 +553,11 @@ Offer LookAtEnding(bool free)
+   const Other other = *g_playing.other;
+   facts.other = other == Other::OFFERS ||
+                 (asks && (g_ending.AtTheEnd(facts.time) || g_ending.Intro().Holds(facts.time)));
+-  g_follows = WhatFollows(facts.mode != Mode::NO && other == Other::NOBODY && g_ending.IsNear(facts.time));
++  // (after the last one the PC turns off by itself: nothing is looked for, offered or played)
++  const bool last = KODI::SLEEP::IsLast();
++  g_follows = last ? Follows{}
++                   : WhatFollows(facts.mode != Mode::NO && other == Other::NOBODY &&
++                                 g_ending.IsNear(facts.time));
+   facts.follows = g_follows.item != nullptr;
+   facts.listed = g_follows.place >= 0;
+   facts.free = free && !asks && other == Other::NOBODY;

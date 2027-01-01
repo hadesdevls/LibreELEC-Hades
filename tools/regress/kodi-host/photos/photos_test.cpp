@@ -33,6 +33,7 @@ namespace KODI::MUSIC
 static bool IsAudio(const CFileItem&) { return false; }
 } // namespace KODI::MUSIC
 using namespace KODI::VIDEO;
+static bool IsDiscStub(const CFileItem& i) { return URIUtils::HasExtension(i.GetPath(), ".disc"); }
 static bool IsVideoSlide(const CFileItem& i) { return IsVideo(i) || i.GetPath().find("hdr") != std::string::npos; }
 static bool IsPartlyTimedDiscStack(const CFileItem&, const std::shared_ptr<CApplicationStackHelper>&) { return false; }
 static void UpdateStackAndItem(const CFileItem&, CFileItem&, CBookmark&, const std::shared_ptr<CApplicationStackHelper>&) {}
@@ -50,6 +51,12 @@ struct CGUIWindowSlideShow
 {
   bool PlayVideo();
   bool PlayMotion();
+  void VideoStopped();
+  int redraws{0};
+  void MarkDirtyRegion() { ++redraws; }
+  CFileItemPtr GetCurrentSlide() const { return m_slides.at(m_iCurrentSlide); }
+  bool m_openingVideo{false};
+  std::string m_videoPath;
   void EndMotion() { m_bPlayingMotion = m_bPlayingVideo = false; }
   std::string GetMotionClip(const CFileItem& i) const { return i.GetProperty("motionclip").asString(); }
   std::vector<CFileItemPtr> m_slides;
@@ -85,6 +92,7 @@ protected:
     CSettings::motion = true;
     CGUIDialogBusy::cancelAfter = -1;
     CSaveFileState::kept.clear();
+    KODI::HOME::g_leftOff.clear();
     g_application = {};
     g_dvOutputChoice = 0;
     g_dvChoiceKept = false;
@@ -194,6 +202,20 @@ TEST_F(Photos, NothingOfAPhotoStaysInTheLibrary)
   EXPECT_EQ(CSaveFileState::kept, std::vector<std::string>{FOLDER + "film.mp4"});
 }
 
+// A scene that repeats while its picture is set does not move where the film was left
+TEST_F(Photos, ASceneLeavesTheFilmWhereItWas)
+{
+  CApplicationPlayerCallback callback;
+  CFileItem film(FOLDER + "film.mp4", false);
+  callback.OnPlayerCloseFile(film, {3.0, 3.0});
+  ASSERT_EQ(CSaveFileState::kept.size(), 1u);
+  EXPECT_EQ(KODI::HOME::g_leftOff.size(), 1u);
+  film.SetProperty("test.scene", true);
+  callback.OnPlayerCloseFile(film, {3.0, 3.0});
+  EXPECT_EQ(CSaveFileState::kept.size(), 1u);
+  EXPECT_EQ(KODI::HOME::g_leftOff.size(), 1u);
+}
+
 TEST_F(Photos, TheClipGoesOutAsItsPhotoDoes)
 {
   CGUIWindowSlideShow show;
@@ -212,6 +234,28 @@ TEST_F(Photos, TheClipGoesOutAsItsPhotoDoes)
                             DVBRIDGE::ChoiceSource::DOLBY_VISION})
     EXPECT_TRUE(DVBRIDGE::KeptChoiceHolds(DVBRIDGE::OutputChoice::SDR, source, 8, 4)) << static_cast<int>(source);
   EXPECT_FALSE(DVBRIDGE::KeptChoiceHolds(DVBRIDGE::OutputChoice::SDR, DVBRIDGE::ChoiceSource::NONE, 0, 0));
+}
+
+TEST_F(Photos, ReturningFromVideoRequestsAnotherFrame)
+{
+  for (int path = 0; path < 3; ++path)
+  {
+    SCOPED_TRACE(path);
+    CGUIWindowSlideShow show;
+    show.m_slides.push_back(std::make_shared<CFileItem>(FOLDER + "short.mp4", false));
+    g_application.opens = path != 0;
+    g_application.cancelled = path == 1;
+    EXPECT_EQ(path != 0, show.PlayVideo());
+    if (path == 2)
+    {
+      ASSERT_TRUE(show.m_bPlayingVideo);
+      show.redraws = 0;
+      show.VideoStopped();
+    }
+    EXPECT_FALSE(show.m_bPlayingVideo);
+    EXPECT_EQ(0, show.m_iVideoSlide);
+    EXPECT_EQ(1, show.redraws);
+  }
 }
 
 int main(int argc, char** argv)

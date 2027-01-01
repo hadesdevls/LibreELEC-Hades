@@ -1,0 +1,1488 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:17:49 +0000
+Subject: [PATCH] File cache: keep tracks that are far apart in one file
+
+On SMB and NFS shares, a file whose video, sound and subtitles are far
+apart made the cache read the same bytes again and again. The cache now
+recognizes the turns in which they are read, and gives each one a part
+of the buffer. A jump or a stop is attended to before a read that was
+held back, and the log says how many bytes were read twice, at least.
+---
+ xbmc/cores/VideoPlayer/SourceRate.h    |  18 ++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp |  37 ++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |   4 +-
+ xbmc/filesystem/CacheStrategy.cpp      |  91 +++++++++-
+ xbmc/filesystem/CacheStrategy.h        |  18 +-
+ xbmc/filesystem/CircularCache.cpp      |  32 +++-
+ xbmc/filesystem/CircularCache.h        |   4 +
+ xbmc/filesystem/FileCache.cpp          | 189 +++++++++++---------
+ xbmc/filesystem/FileCache.h            |  81 ++++++++-
+ xbmc/filesystem/IFileTypes.h           |   4 +
+ xbmc/filesystem/ReadCoverage.h         | 194 ++++++++++++++++++++
+ xbmc/filesystem/test/TestFileCache.cpp | 236 +++++++++++++++++++++++++
+ 12 files changed, 794 insertions(+), 114 deletions(-)
+ create mode 100644 xbmc/filesystem/ReadCoverage.h
+
+diff --git a/xbmc/cores/VideoPlayer/SourceRate.h b/xbmc/cores/VideoPlayer/SourceRate.h
+index 877ef9ffdb419bd17552bd033eb8af67c8296887..3e765aaebaa18bc3d4e992001b2e7412c569d79a 100644
+--- a/xbmc/cores/VideoPlayer/SourceRate.h
++++ b/xbmc/cores/VideoPlayer/SourceRate.h
+@@ -42,6 +42,24 @@
+ namespace SOURCE_RATE
+ {
+ 
++//! The file average shown in player information, converted to the byte rate used here.
++//! Unknown, live or unrepresentable rates cannot justify a slow-source warning.
++constexpr uint32_t FileBytesPerSecond(int64_t bitsPerSecond)
++{
++  if (bitsPerSecond <= 0 || bitsPerSecond / 8 > UINT32_MAX)
++    return 0;
++  return static_cast<uint32_t>(bitsPerSecond / 8);
++}
++
++//! Lower bound on bytes reread during this wait, including positions visited before the wait.
++//! Suppress unavailable samples and intervals crossing a counter reset.
++constexpr int64_t RepeatedDuring(uint64_t start, uint64_t end, int64_t sent)
++{
++  if (sent < 0 || end == UINT64_MAX || end < start || end - start > static_cast<uint64_t>(sent))
++    return -1;
++  return static_cast<int64_t>(end - start);
++}
++
+ //! Megabits a second of `bytes` in `ms` milliseconds (0 without a time)
+ constexpr double Mbits(int64_t bytes, int64_t ms)
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 08031ba627dcbfb4dda6d26cf6063e50c753e2c6..d10849e7ef7569e8820c5ae040365e1f95ff8419 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1575,8 +1575,11 @@ bool CVideoPlayer::OpenDemuxStream()
+     m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
+   // Hades: ... and the average bitrate of the whole file, for the player information, where both are
+   // known (FileBitRate()); set with each demuxer, also to "not known"
+-  CServiceBroker::GetDataCacheCore().SetFileBitRate(
+-      KODI::VIDEOPLAYER::FileBitRate(len, tim, m_pInputStream->IsRealtime()));
++  const int64_t fileBitRate =
++      KODI::VIDEOPLAYER::FileBitRate(len, tim, m_pInputStream->IsRealtime());
++  CServiceBroker::GetDataCacheCore().SetFileBitRate(fileBitRate);
++  // The cache target includes extra read-ahead headroom. Only the file rate describes the movie.
++  m_buffering.fileRate = SOURCE_RATE::FileBytesPerSecond(fileBitRate);
+ 
+   m_offset_pts = 0;
+   m_timeline.Reset(); // (Hades)
+@@ -3752,6 +3755,7 @@ void CVideoPlayer::WatchBuffering(bool ends)
+       m_buffering.startWaitMs = static_cast<int64_t>(status.sourceWaitMs);
+       m_buffering.startSeeks = status.sourceSeeks;
+       m_buffering.startFillSeeks = status.sourceFillSeeks;
++      m_buffering.startRepeated = status.sourceRepeated;
+       m_buffering.counted = counted;
+     }
+     return;
+@@ -3762,7 +3766,7 @@ void CVideoPlayer::WatchBuffering(bool ends)
+   const int64_t waited =
+       counted ? static_cast<int64_t>(status.sourceWaitMs) - m_buffering.startWaitMs : -1;
+   const bool limited = SOURCE_RATE::SourceLimited(ms, waited);
+-  const double needed = SOURCE_RATE::Mbits(status.maxrate, 1000);
++  const double needed = SOURCE_RATE::Mbits(m_buffering.fileRate, 1000);
+   if (ends)
+   {
+     m_buffering.since.reset();
+@@ -3771,10 +3775,19 @@ void CVideoPlayer::WatchBuffering(bool ends)
+     const uint32_t seeks = counted ? status.sourceSeeks - m_buffering.startSeeks : 0;
+     const uint32_t fills = counted ? status.sourceFillSeeks - m_buffering.startFillSeeks : 0;
+     if (ms >= 1000 && sent >= 0)
++    {
++      std::string comparison;
++      if (m_buffering.fileRate > 0)
++        comparison = StringUtils::Format(
++            ", and this video takes {:.1f} Mbit/s on average{}", needed,
++            rate >= needed ? ""
++            : limited      ? ": the source is slower than the video"
++                           : ": the cache did not wait for the source most of that time, so the "
++                             "source is not what the player waited for");
+       CLog::Log(LOGINFO,
+                 "VideoPlayer: the player buffered for {} ms (its queues hold {:.1f} s); its source "
+                 "sent {:.1f} MB meanwhile "
+-                "({:.1f} Mbit/s{}){}, and this video takes {:.1f} Mbit/s on average{}",
++                "({:.1f} Mbit/s{}){}{}",
+                 ms, m_messageQueueTimeSize, static_cast<double>(sent) / 1e6, rate,
+                 counted ? StringUtils::Format(
+                               "; the cache waited for the source {} ms of it, {:.1f} Mbit/s while it "
+@@ -3785,14 +3798,18 @@ void CVideoPlayer::WatchBuffering(bool ends)
+                             "; source seeks: {} for the reader, {} to refill cache zones",
+                             seeks - fills, fills)
+                       : std::string(),
+-                needed,
+-                rate >= needed ? ""
+-                : limited      ? ": the source is slower than the video"
+-                               : ": the cache did not wait for the source most of that time, so the "
+-                                 "source is not what the player waited for");
++                comparison);
++      const int64_t repeated =
++          SOURCE_RATE::RepeatedDuring(m_buffering.startRepeated, status.sourceRepeated, sent);
++      if (counted && sent > 0 && repeated >= 0)
++        CLog::Log(LOGINFO,
++                  "VideoPlayer: during this wait at least {} of {} source bytes came from positions "
++                  "read earlier in this session (including playback seeks)",
++                  repeated, sent);
++    }
+     return;
+   }
+-  if (m_buffering.told || !limited || !SOURCE_RATE::Slower(ms, sent, status.maxrate))
++  if (m_buffering.told || !limited || !SOURCE_RATE::Slower(ms, sent, m_buffering.fileRate))
+     return;
+   m_buffering.told = true;
+   const double rate = SOURCE_RATE::Mbits(sent, ms);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 0948c8200c05eedd44908c2c0887b01ca1eeffaf..4c140ead49d70293593313b7a59cbae2b6ae9018 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -1032,10 +1032,12 @@ protected:
+     int64_t startWaitMs{0};
+     uint32_t startSeeks{0};
+     uint32_t startFillSeeks{0};
++    uint64_t startRepeated{UINT64_MAX};
+     bool counted{false};
+     bool told{false}; // the user was told that the source is slower than the video (once a file)
+     int64_t sourceBytes{-1}; // what the cache took from its source, at the last pass (-1: not counted)
+-    uint32_t needed{0}; // and the bytes a second that it was told that the video takes
++    uint32_t needed{0}; // cache target including headroom, for the refill policy
++    uint32_t fileRate{0}; // actual file average in bytes per second, for diagnostics
+     SOURCE_RATE::CRefill refill; // when the video goes on, and what the skin shows until then
+   } m_buffering;
+   //! Hades: the queues got what the video needs to go on, on each pass of a buffering (SourceRate.h)
+diff --git a/xbmc/filesystem/CacheStrategy.cpp b/xbmc/filesystem/CacheStrategy.cpp
+index a00533505b901d476b4a10dddaa558d9d3e41669..9a80e50770a672c4d2a4308afa9420f982b371d9 100644
+--- a/xbmc/filesystem/CacheStrategy.cpp
++++ b/xbmc/filesystem/CacheStrategy.cpp
+@@ -25,6 +25,7 @@
+ #define CacheLocalFile CWin32File
+ #endif // TARGET_WINDOWS
+ 
++#include <bit>
+ #include <cassert>
+ #include <algorithm>
+ #include <limits>
+@@ -387,7 +388,10 @@ void CDoubleCache::Close()
+   if (m_shared)
+     cache->ShareMemory(1);
+   m_shared = false;
++  m_spare.reset();
++  m_returns = 0;
+   m_maxZones = 2;
++  m_dropAge = m_dropRun = 0;
+   m_dropped.fill({-1, -1});
+   m_missesInDropped = 0;
+   m_droppedAt = 0;
+@@ -878,7 +882,7 @@ bool CDoubleCache::ShareAmongMoreZones()
+       return false;
+   }
+   m_shared = true;
+-  m_maxZones = MAX_ZONES;
++  m_maxZones = SHARED_ZONES;
+   {
+     // (Hades: the zones were emptied: they hold no place, and the reader shows the turns again)
+     std::unique_lock lock(m_turnsLock);
+@@ -889,7 +893,7 @@ bool CDoubleCache::ShareAmongMoreZones()
+   CLog::Log(LOGINFO,
+             "CDoubleCache::{} - ({}) the file is read in three places or more by turns: its memory "
+             "goes to {} zones, {} bytes ahead of the reader in each",
+-            __FUNCTION__, fmt::ptr(this), MAX_ZONES, m_pCache.load()->GetForwardSize());
++            __FUNCTION__, fmt::ptr(this), SHARED_ZONES, m_pCache.load()->GetForwardSize());
+   return true;
+ }
+ 
+@@ -923,6 +927,7 @@ bool CDoubleCache::Reset(int64_t iSourcePosition)
+   {
+     if (!m_turns)
+       m_missesInDropped = 0; // (Hades: a zone had it)
++    m_dropAge = m_dropRun = 0;
+     CCacheStrategy* back = Zone(m_order[found]);
+     bool begin = false;
+     if (back != Reading())
+@@ -957,8 +962,43 @@ bool CDoubleCache::Reset(int64_t iSourcePosition)
+   // never in what they dropped; a seek of the user may, once for each place, and the next jump
+   // finds its place in a zone.
+   bool inDropped = false;
+-  for (const auto& [start, end] : m_dropped)
++  for (size_t i = 0; i < RECENT_DROPS; ++i)
++  {
++    const auto [start, end] = m_dropped[i];
+     inDropped = inDropped || (start >= 0 && iSourcePosition >= start && iSourcePosition <= end);
++  }
++
++  // With six tracks, two buffers evict each track four
++  // misses before its next sample. Only count older data on a share
++  // when the same cycle keeps advancing inside the discarded ranges.
++  // A seek can also take a four-track reader to eight tracks. With
++  // four zones already in use, the next sample is four evictions away.
++  // A failed read can end turns just before that seek. Waiting for a
++  // hit to restart them would miss every sample in the new cycle.
++  // Require the same repeated, advancing cycle as at the start.
++  uint8_t age = 0;
++  if (!inDropped && m_freeMoves && readBefore < QuickRead() &&
++      (m_count == 2 || m_count == SHARED_ZONES) &&
++      GetForwardSize() / static_cast<int64_t>(MAX_ZONES / m_count) >=
++          std::max<int64_t>(m_minForward, 32 << 20))
++  {
++    for (size_t i = RECENT_DROPS; i < MAX_ZONES - m_count; ++i)
++    {
++      const auto [start, end] = m_dropped[i];
++      if (start < iSourcePosition && iSourcePosition < end)
++      {
++        age = static_cast<uint8_t>(i + 1);
++        break;
++      }
++    }
++  }
++  if (!age || m_dropAge != age)
++    m_dropRun = 0;
++  m_dropAge = age;
++  if (age && m_dropRun < 4)
++    ++m_dropRun;
++  if (m_dropRun == 4)
++    inDropped = true;
+   // By turns, the reader finds what the zones hold without coming here, and the third place may be one
+   // read now and then that goes on far from where it was: the subtitles of an MP4, a sample every few
+   // seconds. Each of its reads misses, in no zone that was dropped, and takes the zone of the video or
+@@ -984,7 +1024,18 @@ bool CDoubleCache::Reset(int64_t iSourcePosition)
+ 
+   CCacheStrategy* previous = m_pCache;
+   size_t index = m_count;
+-  if (m_count < m_maxZones)
++  const bool added = m_spare != nullptr;
++  if (added)
++  {
++    const size_t slot = m_count;
++    m_zones[slot] = m_spare.release();
++    m_order[m_count] = slot;
++    index = m_count++;
++    CLog::Log(LOGINFO,
++              "CDoubleCache::{} - repeated reads of evicted data: {} zones in the same memory",
++              __FUNCTION__, m_count);
++  }
++  else if (m_count < m_maxZones)
+   {
+     // Need to swap caches
+     CCacheStrategy* pCacheTmp = previous->CreateNew();
+@@ -1044,9 +1095,29 @@ bool CDoubleCache::Reset(int64_t iSourcePosition)
+     CCacheStrategy* zone = Zone(m_order[index]);
+     if (zone->CachedDataEndPos() > zone->CachedDataStartPos())
+     {
+-      for (size_t i = m_dropped.size() - 1; i > 0; --i)
++      // Four zones can pause and resume taking turns. Keep the fourth
++      // eviction current even in between, until a fifth zone makes a
++      // lookback of three sufficient. Close clears the history.
++      const bool longer = m_freeMoves && m_count <= SHARED_ZONES;
++      for (size_t i = (longer ? m_dropped.size() : RECENT_DROPS) - 1; i > 0; --i)
+         m_dropped[i] = m_dropped[i - 1];
+       m_dropped[0] = {zone->CachedDataStartPos(), zone->CachedDataEndPos()};
++      // A fifth track can make every read displace the next one. This also
++      // happens before there are enough cache hits to start taking turns.
++      // Look for actual returns to evicted data. Do not split on a run of
++      // unrelated seeks. Only the buffer already selected for eviction
++      // loses any data. All other tracks keep their buffered pictures.
++      if (m_freeMoves && m_count >= SHARED_ZONES && m_count < MAX_ZONES && iSourcePosition > 0)
++      {
++        m_returns = static_cast<uint16_t>((m_returns << 1) | (inDropped ? 1 : 0));
++        if (inDropped && std::popcount(m_returns) >= 4 && m_order[index] != m_readSlot)
++        {
++          const int64_t reserve = std::max<int64_t>(m_minForward, 32 << 20);
++          m_spare = zone->Split(reserve);
++          if (m_spare)
++            m_returns = 0;
++        }
++      }
+     }
+   }
+ 
+@@ -1064,7 +1135,7 @@ bool CDoubleCache::Reset(int64_t iSourcePosition)
+               previous->CachedDataEndPos());
+   }
+ 
+-  const bool completeReset = cache->Reset(iSourcePosition);
++  const bool completeReset = cache->Reset(iSourcePosition) || added;
+   if (completeReset)
+     cache->ClearEndOfInput();
+   if (m_turns)
+@@ -1167,6 +1238,8 @@ CDoubleCache::STurnPlan CDoubleCache::PlanTurns(const std::vector<STurnZone>& zo
+     time[i] = ahead / rate;
+     target[i] = std::min(static_cast<double>(zone.capacity - chunk), TURN_FULL * rate);
+     fillable[i] = !zone.complete && zone.capacity - zone.ahead >= chunk;
++    if (zone.defer && !zone.reading)
++      fillable[i] = false;
+     if (zone.writing)
+       writing = static_cast<int>(i);
+     plan.need += rate;
+@@ -1456,6 +1529,12 @@ CDoubleCache::STurn CDoubleCache::PlanTurn(size_t chunk, int64_t fileSize)
+     z.writing = w == m_writeSlot;
+     z.reading = w == reading;
+     z.waiting = z.reading && m_readerWaits;
++    // On a fast share each distant track can pull a copy of the whole
++    // stream. Prefer the current request over filling idle tracks. Let
++    // the reader get ahead, and keep the actual room visible.
++    if (m_count > SHARED_ZONES && places > SHARED_ZONES && m_freeMoves && Lead() > 0 &&
++        m_streamRate > 0 && m_sourceRate >= 4.0 * m_streamRate)
++      z.defer = z.ahead >= TURN_WORTH;
+     // (where a move is free, going back is one like any other: each has to be worth it)
+     z.back = !m_freeMoves && w == m_backSlot;
+     z.worth = m_freeMoves && z.writing && zones[w].end - m_turnFrom >= worth;
+diff --git a/xbmc/filesystem/CacheStrategy.h b/xbmc/filesystem/CacheStrategy.h
+index 732692d8f1a6f1d988fa91ce24666a9839d7c971..a59a89a798a5697fd50f09e828c09a3f02c50c92 100644
+--- a/xbmc/filesystem/CacheStrategy.h
++++ b/xbmc/filesystem/CacheStrategy.h
+@@ -14,6 +14,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <memory>
+ #include <stdint.h>
+ #include <string>
+ #include <utility>
+@@ -70,6 +71,9 @@ public:
+    */
+   virtual bool ShareMemory(unsigned int /* parts */) { return false; }
+ 
++  //! Split an evicted buffer in place. Return the second empty half ready to use, or leave it alone.
++  virtual std::unique_ptr<CCacheStrategy> Split(int64_t /* minForward */) { return {}; }
++
+   //! Hades: the room for data ahead of the reader, in bytes; 0 where it has no bound (on disk)
+   virtual int64_t GetForwardSize() { return 0; }
+   //! Hades: what the cache keeps behind the reader at least, in bytes; 0 where it has no bound
+@@ -213,6 +217,7 @@ public:
+                        // host allows two)
+     bool worth = false; // where a move of the source is free (FreeMoves()): the zone written got
+                         // enough in this turn for the source to go to the one the reader waits in
++    bool defer = false; // avoid pulling another request for an idle track
+   };
+   struct STurnPlan
+   {
+@@ -254,7 +259,11 @@ protected:
+   // places or more by turns, where two zones drop at each jump what is asked next, four, each with a
+   // quarter of the same memory (Reset()). A zone keeps its slot until Close(): the reader asks the
+   // zones while the cache thread changes the one in use (Seek(), IsCachedPosition()).
+-  static constexpr size_t MAX_ZONES = 4;
++  // SMB and NFS only: a repeatedly evicted quarter can become two eighths.
++  static constexpr size_t SHARED_ZONES = 4;
++  static constexpr size_t MAX_ZONES = 2 * SHARED_ZONES;
++  std::unique_ptr<CCacheStrategy> m_spare;
++  uint16_t m_returns = 0; // one bit per recent eviction, set if the request was in a dropped range
+   CCacheStrategy* Zone(size_t slot) const { return m_zones[slot].load(); }
+   void Use(size_t index);
+   bool ShareAmongMoreZones();
+@@ -265,13 +274,16 @@ protected:
+   std::array<size_t, MAX_ZONES> m_order{};
+   size_t m_count = 1;
+   size_t m_maxZones = 2;
+-  bool m_shared = false; // the memory is shared among four zones
++  bool m_shared = false; // the memory is shared among four or more zones
+   bool m_shareRefused = false; // the zones cannot share it (a cache on disk)
+   int64_t m_minForward = 0;
+   // the part of the file that each of the last zones given to another place held (start, end), the
+   // latest first; and how many misses in a row were in one of them (by turns, how many lately, and
+   // what the reader had read in all at the last)
+-  std::array<std::pair<int64_t, int64_t>, 3> m_dropped{
++  static constexpr size_t RECENT_DROPS = 3;
++  uint8_t m_dropAge = 0;
++  uint8_t m_dropRun = 0;
++  std::array<std::pair<int64_t, int64_t>, MAX_ZONES - 2> m_dropped{
+       {{-1, -1}, {-1, -1}, {-1, -1}}};
+   int m_missesInDropped = 0;
+   uint64_t m_droppedAt = 0;
+diff --git a/xbmc/filesystem/CircularCache.cpp b/xbmc/filesystem/CircularCache.cpp
+index 28f2cdeafc6ac23e6ca6b4b15f499d2d69ab8c57..96534e75d100f226374ae8a4ff3c1faf4409e537 100644
+--- a/xbmc/filesystem/CircularCache.cpp
++++ b/xbmc/filesystem/CircularCache.cpp
+@@ -45,7 +45,8 @@ int CCircularCache::Open()
+     return CACHE_RC_ERROR;
+   m_buf = (uint8_t*)MapViewOfFile(m_handle, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+ #else
+-  m_buf = new uint8_t[m_size];
++  m_storage.reset(new uint8_t[m_size]);
++  m_buf = m_storage.get();
+ #endif
+   if (m_buf == NULL)
+     return CACHE_RC_ERROR;
+@@ -66,7 +67,7 @@ void CCircularCache::Close()
+     CloseHandle(m_handle);
+   m_handle = NULL;
+ #else
+-  delete[] m_buf;
++  m_storage.reset();
+ #endif
+   m_buf = NULL;
+ }
+@@ -336,6 +337,33 @@ bool CCircularCache::ShareMemory(unsigned int parts)
+   return true;
+ }
+ 
++std::unique_ptr<CCacheStrategy> CCircularCache::Split(int64_t minForward)
++{
++#ifdef TARGET_WINDOWS
++  (void)minForward;
++  return {}; // a mapped view must be released at its original address
++#else
++  std::unique_lock lock(m_sync);
++  // Only split a quarter, once. Both cursors get a disjoint slice and
++  // either one can be closed first. No allocation of another data buffer.
++  const size_t size = m_size / 2;
++  const size_t back = m_size_back / 2;
++  if (!m_buf || m_size != m_sizeMade / 2 ||
++      static_cast<int64_t>(size - back) < std::max<int64_t>(minForward, 1))
++    return {};
++  auto other = std::make_unique<CCircularCache>(m_sizeMade - m_backMade, m_backMade);
++  other->m_storage = m_storage;
++  other->m_buf = m_buf + size;
++  other->m_size = m_size = size;
++  other->m_size_back = m_size_back = back;
++  m_hold = -1;
++  m_beg = m_cur = m_end = 0;
++  m_curValid = true;
++  ClearEndOfInput();
++  return other;
++#endif
++}
++
+ int64_t CCircularCache::GetForwardSize()
+ {
+   return static_cast<int64_t>(m_size - m_size_back);
+diff --git a/xbmc/filesystem/CircularCache.h b/xbmc/filesystem/CircularCache.h
+index 0275f888c90c4929222f6a63713191f1d1e46ed1..11875a599f5b54a5a9910ad17330bb9c24978e23 100644
+--- a/xbmc/filesystem/CircularCache.h
++++ b/xbmc/filesystem/CircularCache.h
+@@ -38,6 +38,7 @@ public:
+     bool IsCachedPosition(int64_t iFilePosition) override;
+ 
+     CCacheStrategy *CreateNew() override;
++    std::unique_ptr<CCacheStrategy> Split(int64_t minForward) override;
+     bool ShareMemory(unsigned int parts) override; // (Hades)
+     int64_t GetForwardSize() override; // (Hades)
+     int64_t GetBackSize() override; // (Hades)
+@@ -48,6 +49,9 @@ protected:
+   int64_t m_beg = 0; /**< index in file (not buffer) of beginning of valid data */
+   int64_t m_end = 0; /**< index in file (not buffer) of end of valid data */
+   int64_t m_cur = 0; /**< current reading index in file */
++#ifndef TARGET_WINDOWS
++    std::shared_ptr<uint8_t[]> m_storage;
++#endif
+     uint8_t          *m_buf;       /**< buffer holding data */
+     size_t            m_size;      /**< size of data buffer used (m_buf) */
+     size_t            m_size_back; /**< guaranteed size of back buffer (actual size can be smaller, or larger if front buffer doesn't need it) */
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index a3f86bc8847337f80bdc037a7c8677c3d8deee3c..5b1e1e6d2bba376a784ecfb180a9bc01630b2bbe 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "CircularCache.h"
+ #include "File.h"
++#include "ReadCoverage.h"
+ #include "ReadSize.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+@@ -82,6 +83,13 @@ SourceAnswer ClassifyAnswer(const std::string& protoLine, int& code)
+   return SourceAnswer::NONE;
+ }
+ 
++// The delay and the limit must refer to the same rate, even as playback sets a new one.
++std::chrono::milliseconds ReadDelay(uint32_t rate)
++{
++  const double mBits = rate / 1024.0 / 1024.0 * 8.0;
++  return std::chrono::milliseconds{std::clamp(static_cast<int>(110.0 - mBits), 30, 100)};
++}
++
+ class CFileCacheSource final : public IFileCacheSource
+ {
+ public:
+@@ -107,56 +115,39 @@ private:
+ };
+ } // namespace
+ 
+-class CWriteRate
++void CFileCache::CWriteRate::Reset(int64_t pos, bool resetAll, Clock::time_point now)
+ {
+-public:
+-  CWriteRate() : m_stamp(std::chrono::steady_clock::now()), m_time(std::chrono::milliseconds(0))
++  m_stamp = now;
++  m_pos = pos;
++  if (resetAll)
+   {
+-    m_pos   = 0;
+     m_size = 0;
++    m_time = Clock::duration::zero();
+   }
++}
+ 
+-  void Reset(int64_t pos, bool bResetAll = true)
+-  {
+-    m_stamp = std::chrono::steady_clock::now();
+-    m_pos   = pos;
+-
+-    if (bResetAll)
+-    {
+-      m_size  = 0;
+-      m_time = std::chrono::milliseconds(0);
+-    }
+-  }
+-
+-  uint32_t Rate(int64_t pos, uint32_t time_bias = 0)
+-  {
+-    auto ts = std::chrono::steady_clock::now();
+-
+-    m_size += (pos - m_pos);
+-    m_time += std::chrono::duration_cast<std::chrono::milliseconds>(ts - m_stamp);
+-    m_pos = pos;
+-    m_stamp = ts;
+-
+-    if (m_time == std::chrono::milliseconds(0))
+-      return 0;
++uint32_t CFileCache::CWriteRate::Rate(int64_t pos, uint32_t timeBias, Clock::time_point now)
++{
++  m_size += pos - m_pos;
++  // Rounding each interval to milliseconds can make a whole run of short reads take zero time.
++  m_time += now - m_stamp;
++  m_pos = pos;
++  m_stamp = now;
+ 
+-    return static_cast<uint32_t>(1000 * (m_size / (m_time.count() + time_bias)));
+-  }
++  if (m_time <= Clock::duration::zero() || m_size <= 0)
++    return 0;
+ 
+-  // Hades: what was written up to from counts, and the writes go on at to (the source moved to fill
+-  // another zone): the time goes on, the move included
+-  void Move(int64_t from, int64_t to)
+-  {
+-    Rate(from);
+-    m_pos = to;
+-  }
++  const std::chrono::duration<double> elapsed = m_time + std::chrono::milliseconds{timeBias};
++  const double rate = static_cast<double>(m_size) / elapsed.count();
++  return static_cast<uint32_t>(std::min<double>(rate, std::numeric_limits<uint32_t>::max()));
++}
+ 
+-private:
+-  std::chrono::time_point<std::chrono::steady_clock> m_stamp;
+-  int64_t  m_pos;
+-  std::chrono::milliseconds m_time;
+-  int64_t  m_size;
+-};
++void CFileCache::CWriteRate::Move(int64_t from, int64_t to, Clock::time_point now)
++{
++  // A move between zones takes time but the gap between them is not data we read.
++  Rate(from, 0, now);
++  m_pos = to;
++}
+ 
+ CFileCache::CFileCache(const unsigned int flags)
+   : CFileCache(flags, std::make_unique<CFileCacheSource>())
+@@ -326,6 +317,12 @@ bool CFileCache::Open(const CURL& url)
+ 
+   m_readPos = 0;
+   m_writePos = 0;
++  m_sourceBytes = 0;
++  m_sourceRepeated = m_zones ? 0 : UINT64_MAX;
++  m_coveredBytes = 0;
++  m_sourceWait.Reset();
++  m_sourceSeeks = 0;
++  m_fillSeeks = 0;
+   m_writeRate = 1024 * 1024;
+   m_writeRateActual = 0;
+   m_writeRateLowSpeed = 0;
+@@ -377,20 +374,19 @@ void CFileCache::Process()
+   // Hades: how fast the source sends while it is read, over its last reads (SetSourceRate())
+   double sentBytes = 0;
+   double sentSeconds = 0;
++  CReadCoverage coverage;
++  uint64_t nextReport = 128;
+ 
+   // Hades: by turns, the source goes to the end of the zone filled next (#51). false where it stops or
+   // fails: then the turns end and, as after a seek that failed, the reader reads what is left where it
+   // reads and is given the error.
+   const auto moveSource = [&](int64_t position)
+   {
+-    const auto seekStart = std::chrono::steady_clock::now();
++    m_sourceWait.Begin();
+     const int64_t result = m_source->Seek(position, SEEK_SET);
+     m_fillSeeks.fetch_add(1);
+-    m_sourceWaitUs.fetch_add(static_cast<uint64_t>(
+-        std::chrono::duration_cast<std::chrono::microseconds>(
+-            std::chrono::steady_clock::now() - seekStart)
+-            .count()));
+     const DWORD error = GetLastError();
++    m_sourceWait.Finish();
+     if (m_bStop)
+       return false;
+     if (result != position)
+@@ -400,6 +396,7 @@ void CFileCache::Process()
+       m_seekError = error != 0 ? error : EIO;
+       m_seekPossible = m_source->IoControl(IOControl::SEEK_POSSIBLE, NULL);
+       m_zones->LeaveTurns();
++      FollowForwardSize();
+       m_pCache->EndOfInput();
+       m_sourcePositionValid = false;
+       return false;
+@@ -443,14 +440,11 @@ void CFileCache::Process()
+       if (!cacheReachEOF || !m_sourcePositionValid)
+       {
+         // Hades: a seek of the source, and how long the cache waited for it (SCacheStatus)
+-        const auto seekStart = std::chrono::steady_clock::now();
++        m_sourceWait.Begin();
+         const int64_t sourceSeekResult = m_source->Seek(cacheMaxPos, SEEK_SET);
+         m_sourceSeeks.fetch_add(1);
+-        m_sourceWaitUs.fetch_add(static_cast<uint64_t>(
+-            std::chrono::duration_cast<std::chrono::microseconds>(
+-                std::chrono::steady_clock::now() - seekStart)
+-                .count()));
+         const DWORD sourceSeekError = GetLastError();
++        m_sourceWait.Finish();
+         // a seek that StopThread() ended is no error (OnExit() releases whoever waits for it)
+         if (m_bStop)
+           break; // while (!m_bStop)
+@@ -519,16 +513,19 @@ void CFileCache::Process()
+     // Hades: a video read in several places by turns has its zones filled by turns, one at a time,
+     // each in a long run (CDoubleCache::PlanTurn()), and the reads of the source follow the rate of the
+     // stream by what the zones hold for the reader, not by the distance between two places (#51)
++    const uint32_t writeRate = m_writeRate.load();
+     bool byTurns = false;
+     int64_t room = std::numeric_limits<int64_t>::max(); // what the zone has, by turns
+     if (m_zones)
+     {
+-      m_zones->SetStreamRate(m_writeRate);
++      m_zones->SetStreamRate(writeRate);
+       byTurns = m_zones->InTurns();
+     }
+     if (byTurns)
+     {
+       const CDoubleCache::STurn turn = m_zones->PlanTurn(m_chunkSize, m_fileSize);
++      if (!m_zones->InTurns())
++        FollowForwardSize();
+       if (turn.action == CDoubleCache::STurn::Action::MOVE)
+       {
+         if (!moveSource(turn.position) && m_bStop)
+@@ -537,7 +534,7 @@ void CFileCache::Process()
+       }
+       if (turn.action == CDoubleCache::STurn::Action::WAIT)
+       {
+-        if (m_seekEvent.Wait(m_processWait) && !m_bStop)
++        if (m_seekEvent.Wait(ReadDelay(writeRate)) && !m_bStop)
+           m_seekEvent.Set();
+         continue;
+       }
+@@ -551,11 +548,11 @@ void CFileCache::Process()
+       }
+       // (the zones read together need turn.need bytes a second: more than the stream's own rate
+       // where each place holds all of its tracks)
+-      if (m_writeRate && turn.forward >= m_writeRate * readFactor)
++      if (writeRate && turn.forward >= writeRate * readFactor)
+       {
+         if (limiter.Rate(m_writePos) >= turn.need * static_cast<double>(readFactor))
+         {
+-          if (m_seekEvent.Wait(m_processWait) && !m_bStop)
++          if (m_seekEvent.Wait(ReadDelay(writeRate)) && !m_bStop)
+             m_seekEvent.Set();
+           continue;
+         }
+@@ -573,25 +570,34 @@ void CFileCache::Process()
+       readFactor = static_cast<float>(level * -2.5 + 4.0); // read factor [4.0x - 1.5x]
+     }
+ 
+-    while (m_writeRate && !byTurns)
++    bool interrupted = false;
++    while (!byTurns)
+     {
+-      if (m_writePos - m_readPos < m_writeRate * readFactor)
++      const uint32_t limit = m_writeRate.load();
++      if (!limit)
++        break;
++      if (m_writePos - m_readPos < limit * readFactor)
+       {
+         limiter.Reset(m_writePos);
+         break;
+       }
+ 
+-      if (limiter.Rate(m_writePos) < m_writeRate * readFactor)
++      if (limiter.Rate(m_writePos) < limit * readFactor)
+         break;
+ 
+-      if (m_seekEvent.Wait(m_processWait))
++      if (m_seekEvent.Wait(ReadDelay(limit)))
+       {
+         if (!m_bStop)
+           m_seekEvent.Set();
++        interrupted = true;
+         break;
+       }
+     }
+ 
++    // A seek or stop woke the rate limiter. Do not start another read at the old position.
++    if (interrupted)
++      continue;
++
+     // (Hades: a long read only where there is room for it)
+     const auto roomFor = static_cast<size_t>(readSize.Size());
+     const int64_t reads =
+@@ -616,12 +622,9 @@ void CFileCache::Process()
+     if (maxSourceRead > 0)
+     {
+       // Hades: what the source sends, and how long the cache waits for it (SCacheStatus)
+-      const auto readStart = std::chrono::steady_clock::now();
++      const auto readStart = m_sourceWait.Begin();
+       iRead = m_source->Read(buffer.get(), maxSourceRead);
+-      m_sourceWaitUs.fetch_add(static_cast<uint64_t>(
+-          std::chrono::duration_cast<std::chrono::microseconds>(
+-              std::chrono::steady_clock::now() - readStart)
+-              .count()));
++      m_sourceWait.Finish();
+       if (iRead > 0)
+         m_sourceBytes.fetch_add(static_cast<uint64_t>(iRead));
+       const auto readTime = std::chrono::steady_clock::now() - readStart;
+@@ -633,6 +636,19 @@ void CFileCache::Process()
+         sentSeconds = sentSeconds * 0.94 + std::chrono::duration<double>(readTime).count();
+         if (sentSeconds > 0)
+           m_zones->SetSourceRate(sentBytes / sentSeconds);
++        if (m_writePos >= 0)
++          coverage.Add(static_cast<uint64_t>(m_writePos), static_cast<uint64_t>(iRead));
++        // Publish after m_sourceBytes. A status query can tell if it crossed a read.
++        m_sourceRepeated.store(coverage.Repeated(), std::memory_order_release);
++        m_coveredBytes.store(coverage.Total(), std::memory_order_release);
++        if (static_cast<uint64_t>(m_sourceSeeks.load()) + m_fillSeeks.load() >= nextReport)
++        {
++          CLog::Log(LOGINFO,
++                    "CFileCache: so far at least {} of {} bytes read from the source were read "
++                    "before in this session (including playback seeks)",
++                    coverage.Repeated(), coverage.Total());
++          nextReport *= 2;
++        }
+       }
+     }
+     if (iRead <= 0)
+@@ -649,6 +665,7 @@ void CFileCache::Process()
+         if (m_fileSize <= 0 || m_writePos < m_fileSize)
+         {
+           const int64_t end = m_zones->LeaveTurns();
++          FollowForwardSize();
+           if (end != m_writePos && !moveSource(end) && m_bStop)
+             break; // while (!m_bStop)
+         }
+@@ -768,7 +785,8 @@ void CFileCache::Process()
+ 
+     // under estimate write rate by a second, to
+     // avoid uncertainty at start of caching
+-    m_writeRateActual = average.Rate(m_writePos, 1000);
++    const uint32_t measured = average.Rate(m_writePos, 1000);
++    m_writeRateActual = measured;
+ 
+    /* NOTE: We can only reliably test for low speed condition, when the cache is *really*
+     * filling. This is because as soon as it's full the average-
+@@ -782,8 +800,8 @@ void CFileCache::Process()
+       // Hades: by turns, what the zones hold for the reader, against what they can hold
+       if (turnForward + m_chunkSize >= turnMaxForward)
+       {
+-        if (m_writeRateActual < m_writeRate)
+-          m_writeRateLowSpeed = m_writeRateActual;
++        if (measured < m_writeRate.load())
++          m_writeRateLowSpeed = measured;
+ 
+         m_bFilling = false;
+       }
+@@ -793,13 +811,18 @@ void CFileCache::Process()
+       const int64_t forward = m_pCache->WaitForData(0, 0ms);
+       if (forward + m_chunkSize >= m_forwardCacheSize)
+       {
+-        if (m_writeRateActual < m_writeRate)
+-          m_writeRateLowSpeed = m_writeRateActual;
++        if (measured < m_writeRate.load())
++          m_writeRateLowSpeed = measured;
+ 
+         m_bFilling = false;
+       }
+     }
+   }
++  if (m_zones && (m_sourceSeeks.load() || m_fillSeeks.load()) && coverage.Total() > 0)
++    CLog::Log(LOGINFO,
++              "CFileCache: read {} bytes from the source, including at least {} bytes at positions "
++              "read before in this session (including playback seeks)",
++              coverage.Total(), coverage.Repeated());
+ }
+ 
+ // Hades: the room ahead of the reader of the cache in use, which a CDoubleCache halves once it shares
+@@ -818,6 +841,7 @@ void CFileCache::FollowForwardSize()
+ void CFileCache::OnExit()
+ {
+   m_bStop = true;
++  m_sourceWait.Finish(); // Also stop the clock if the source threw an exception.
+ 
+   // make sure cache is set to mark end of file (read may be waiting).
+   if (m_pCache)
+@@ -1260,10 +1284,14 @@ int CFileCache::IoControl(IOControl request, void* param)
+     }
+     status->maxrate = m_writeRate;
+     status->currate = m_writeRateActual;
+-    status->lowrate = m_writeRateLowSpeed;
+-    m_writeRateLowSpeed = 0; // Reset low speed condition
++    status->lowrate = m_writeRateLowSpeed.exchange(0);
++    // Read in reverse publication order. A newer count of repeats implies a newer source
++    // total too. Skip an inconsistent sample rather than attributing bytes to the wrong wait.
++    const uint64_t covered = m_coveredBytes.load(std::memory_order_acquire);
++    const uint64_t repeated = m_sourceRepeated.load(std::memory_order_acquire);
+     status->sourceBytes = m_sourceBytes.load();
+-    status->sourceWaitMs = m_sourceWaitUs.load() / 1000;
++    status->sourceRepeated = covered == status->sourceBytes ? repeated : UINT64_MAX;
++    status->sourceWaitMs = m_sourceWait.Milliseconds();
+     status->sourceFillSeeks = m_fillSeeks.load();
+     status->sourceSeeks = m_sourceSeeks.load() + status->sourceFillSeeks;
+     status->sourceCounted = true;
+@@ -1272,19 +1300,12 @@ int CFileCache::IoControl(IOControl request, void* param)
+ 
+   if (request == IOControl::CACHE_SETRATE)
+   {
+-    m_writeRate = *static_cast<uint32_t*>(param);
+-
+-    const double mBits = m_writeRate / 1024.0 / 1024.0 * 8.0; // Mbit/s
+-
+-    // calculates wait time inversely proportional to the bitrate
+-    // and limited between 30 - 100 ms
+-    const int wait = std::clamp(static_cast<int>(110.0 - mBits), 30, 100);
+-
+-    m_processWait = std::chrono::milliseconds(wait);
+-
++    const uint32_t limit = *static_cast<uint32_t*>(param);
++    m_writeRate = limit;
++    const double mBits = limit / 1024.0 / 1024.0 * 8.0;
+     CLog::Log(LOGDEBUG,
+               "CFileCache::IoControl - setting maxRate to {:.2f} Mbit/s with processWait of {} ms",
+-              mBits, wait);
++              mBits, ReadDelay(limit).count());
+     return 0;
+   }
+ 
+diff --git a/xbmc/filesystem/FileCache.h b/xbmc/filesystem/FileCache.h
+index 1663a074340a1dfeff835e499ce4a2aab8699c57..086a21d57438312b05fec21c575c1cb9e62da169 100644
+--- a/xbmc/filesystem/FileCache.h
++++ b/xbmc/filesystem/FileCache.h
+@@ -17,6 +17,8 @@
+ #include <chrono>
+ #include <functional>
+ #include <memory>
++#include <mutex>
++#include <optional>
+ 
+ class TestFileCache;
+ 
+@@ -116,10 +118,70 @@ public:
+     CFileCache(unsigned int flags, std::unique_ptr<IFileCacheSource> source);
+ 
+   private:
+-    // Allow the EOF regression test to observe seek waiters without exposing
+-    // the events
+     friend class ::TestFileCache;
+ 
++    // The cache has one worker. A status sample may fall inside a read or seek,
++    // so include the time spent in that call up to the sample, on both sides of
++    // a buffering interval. Only the timestamps share a lock, never the I/O.
++    template<typename Clock = std::chrono::steady_clock>
++    class CSourceWait
++    {
++    public:
++      void Reset()
++      {
++        std::lock_guard lock(m_guard);
++        m_elapsed = {};
++        m_since.reset();
++      }
++
++      typename Clock::time_point Begin()
++      {
++        std::lock_guard lock(m_guard);
++        m_since = Clock::now();
++        return *m_since;
++      }
++
++      void Finish()
++      {
++        std::lock_guard lock(m_guard);
++        if (m_since)
++        {
++          m_elapsed += Clock::now() - *m_since;
++          m_since.reset();
++        }
++      }
++
++      uint64_t Milliseconds() const
++      {
++        std::lock_guard lock(m_guard);
++        auto elapsed = m_elapsed;
++        if (m_since)
++          elapsed += Clock::now() - *m_since;
++        return std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
++      }
++
++    private:
++      mutable std::mutex m_guard;
++      typename Clock::duration m_elapsed{};
++      std::optional<typename Clock::time_point> m_since;
++    };
++
++    class CWriteRate
++    {
++    public:
++      using Clock = std::chrono::steady_clock;
++
++      void Reset(int64_t pos, bool resetAll = true, Clock::time_point now = Clock::now());
++      uint32_t Rate(int64_t pos, uint32_t timeBias = 0, Clock::time_point now = Clock::now());
++      void Move(int64_t from, int64_t to, Clock::time_point now = Clock::now());
++
++    private:
++      Clock::time_point m_stamp{Clock::now()};
++      Clock::duration m_time{};
++      int64_t m_pos{0};
++      int64_t m_size{0};
++    };
++
+     //! true once the reader has aborted its reads (IOControl::READ_ABORT)
+     bool ReadAborted() const { return m_readAbort && *m_readAbort; }
+     //! m_pCache->WaitForData(), ended early (aborted = true) when the reader aborts its reads
+@@ -152,9 +214,10 @@ public:
+     unsigned m_chunkSize = 0;
+     //! Hades: what the reads of the source grow to while they go on and on (IFile::GetLongChunkSize())
+     unsigned m_longChunkSize = 0;
+-    uint32_t m_writeRate = 0;
+-    uint32_t m_writeRateActual = 0;
+-    uint32_t m_writeRateLowSpeed = 0;
++    // The player sets the limit, the cache thread publishes its measurements.
++    std::atomic<uint32_t> m_writeRate{0};
++    std::atomic<uint32_t> m_writeRateActual{0};
++    std::atomic<uint32_t> m_writeRateLowSpeed{0};
+     int64_t m_forwardCacheSize = 0;
+     //! (Hades: atomic: the cache thread follows the room ahead of the zones, IoControl() reads it)
+     std::atomic<int64_t> m_maxForward{0};
+@@ -163,7 +226,6 @@ public:
+     std::atomic<int64_t> m_fileSize;
+     unsigned int m_flags;
+     CCriticalSection m_sync;
+-    std::chrono::milliseconds m_processWait{100ms};
+     //! IOControl::READ_ABORT of the reader (a player sets it when it closes)
+     const std::atomic<bool>* m_readAbort = nullptr;
+     //! IOControl::READ_WAIT of the reader, while it reads (the reader's thread only)
+@@ -174,10 +236,13 @@ public:
+     //! the cache thread gave up on the source before the end of the file: a read that finds
+     //! nothing more fails (an error), it is not the end of the file
+     std::atomic<bool> m_sourceFailed{false};
+-    //! Hades: what the cache thread took from the source, the microseconds that its reads and seeks
++    //! Hades: what the cache thread took from the source, the time that its reads and seeks
+     //! of it took, and its seeks of it, since the cache was opened (SCacheStatus::sourceBytes)
+     std::atomic<uint64_t> m_sourceBytes{0};
+-    std::atomic<uint64_t> m_sourceWaitUs{0};
++    //! Hades: lower bound on repeated bytes and the total to which the bound applies.
++    std::atomic<uint64_t> m_sourceRepeated{UINT64_MAX};
++    std::atomic<uint64_t> m_coveredBytes{0};
++    CSourceWait<> m_sourceWait;
+     std::atomic<uint32_t> m_sourceSeeks{0}; // source seeks requested by the reader
+     std::atomic<uint32_t> m_fillSeeks{0}; // repositioning the source for the cache's own turns
+     //! the cache thread's: when the source last gave data, and the lines of a stall
+diff --git a/xbmc/filesystem/IFileTypes.h b/xbmc/filesystem/IFileTypes.h
+index d71a567007ab48ef026e7ee5c29e59dab892c2ee..184bdffc2ee7b7cd2a00dbee91c67ceeaf7e2a04 100644
+--- a/xbmc/filesystem/IFileTypes.h
++++ b/xbmc/filesystem/IFileTypes.h
+@@ -63,9 +63,13 @@ struct SCacheStatus
+   //! counts them (CFileCache); the player measures what a source sends with them
+   //! (VideoPlayer/SourceRate.h)
+   uint64_t sourceBytes{0};
++  //! Includes the elapsed part of a read or seek still in progress at this sample.
+   uint64_t sourceWaitMs{0};
+   uint32_t sourceSeeks{0};
+   bool sourceCounted{false};
++  //! Hades: bytes read at least twice, counted once per repeat. UINT64_MAX if not measured
++  //! for this sourceBytes sample. The cache can forget older ranges, so this is a lower bound.
++  uint64_t sourceRepeated{UINT64_MAX};
+ };
+ 
+ enum class CacheBufferMode
+diff --git a/xbmc/filesystem/ReadCoverage.h b/xbmc/filesystem/ReadCoverage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f822d96911437317aa2d2f8ce7931c34a4414dde
+--- /dev/null
++++ b/xbmc/filesystem/ReadCoverage.h
+@@ -0,0 +1,194 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++namespace XFILE
++{
++// Local to the cache thread. Count source bytes at offsets already
++// delivered in this session. The retained ranges never overlap. Losing
++// one can only lower the reported count. No addresses leave the cache.
++class CReadCoverage
++{
++public:
++  void Add(uint64_t begin, uint64_t bytes)
++  {
++    if (bytes > UINT64_MAX - begin)
++      return;
++    // The counters describe the same representable prefix, even at their limit.
++    bytes = std::min(bytes, UINT64_MAX - m_total);
++    if (bytes == 0)
++      return;
++
++    const uint64_t end = begin + bytes;
++    m_total += bytes;
++    // Sequential reads and a reader taking turns between tracks often
++    // extend either the current range or the following one in file order.
++    if (m_count)
++    {
++      size_t pos = m_current;
++      if (At(pos).end != begin)
++        pos = pos + 1 == m_count ? 0 : pos + 1;
++      if (At(pos).end == begin && (pos + 1 == m_count || end < At(pos + 1).begin))
++      {
++        At(pos).end = end;
++        if (pos != m_current)
++        {
++          const Slot id = m_order[pos];
++          if (id == m_oldest)
++            m_oldest = m_links[id].next;
++          else
++          {
++            Unlink(id);
++            Touch(id);
++          }
++          m_current = pos;
++        }
++        return;
++      }
++    }
++    Record(begin, end);
++  }
++
++  uint64_t Total() const { return m_total; }
++  uint64_t Repeated() const { return m_repeated; }
++
++private:
++  using Slot = uint8_t;
++  static constexpr Slot LIMIT = 128;
++  struct Range
++  {
++    uint64_t begin;
++    uint64_t end;
++  };
++  struct Link
++  {
++    Slot previous;
++    Slot next;
++  };
++
++  Range& At(size_t i) { return m_ranges[m_order[i]]; }
++
++  // The slots form a ring from the least to the most recently read.
++  void Unlink(Slot id)
++  {
++    const Link link = m_links[id];
++    if (id == m_oldest)
++      m_oldest = link.next == id ? LIMIT : link.next;
++    m_links[link.previous].next = link.next;
++    m_links[link.next].previous = link.previous;
++  }
++
++  void Touch(Slot id)
++  {
++    if (m_oldest == LIMIT)
++    {
++      m_oldest = id;
++      m_links[id] = {id, id};
++      return;
++    }
++    const Slot tail = m_links[m_oldest].previous;
++    m_links[id] = {tail, m_oldest};
++    m_links[tail].next = id;
++    m_links[m_oldest].previous = id;
++  }
++
++  size_t LowerBound(uint64_t pos)
++  {
++    if (m_count == 0 || At(m_count - 1).end < pos)
++      return m_count;
++    const auto it = std::lower_bound(m_order.begin(), m_order.begin() + m_count, pos,
++                                     [this](Slot id, uint64_t p) { return m_ranges[id].end < p; });
++    return it - m_order.begin();
++  }
++
++  // Only compact indices move, never the ranges themselves. Reuse a slot
++  // released by a merge, then any unused slot, then the oldest active one.
++  Slot Insert(size_t& pos)
++  {
++    auto it = m_order.begin();
++    Slot id;
++    if (m_count < LIMIT)
++    {
++      id = static_cast<Slot>(m_count);
++      if (m_free != LIMIT)
++      {
++        id = m_free;
++        m_free = m_links[id].next;
++      }
++      std::move_backward(it + pos, it + m_count, it + m_count + 1);
++      ++m_count;
++    }
++    else
++    {
++      id = m_oldest;
++      Unlink(id);
++      const size_t old = m_order[0] == id ? 0 : LowerBound(m_ranges[id].begin);
++      if (old < pos)
++      {
++        std::move(it + old + 1, it + pos, it + old);
++        --pos;
++      }
++      else if (old > pos)
++        std::move_backward(it + pos, it + old, it + old + 1);
++    }
++    m_order[pos] = id;
++    return id;
++  }
++
++  void Record(uint64_t begin, uint64_t end)
++  {
++    size_t first = LowerBound(begin);
++    size_t after = first;
++    Range next{begin, end};
++    while (after < m_count && At(after).begin <= end)
++    {
++      const Range& r = At(after);
++      m_repeated += std::min(end, r.end) - std::max(begin, r.begin);
++      next.begin = std::min(next.begin, r.begin);
++      next.end = std::max(next.end, r.end);
++      const Slot id = m_order[after];
++      Unlink(id);
++      if (after != first)
++      {
++        m_links[id].next = m_free;
++        m_free = id;
++      }
++      ++after;
++    }
++    Slot id;
++    if (first == after)
++      id = Insert(first);
++    else
++    {
++      id = m_order[first];
++      if (after != first + 1)
++      {
++        auto it = m_order.begin();
++        std::move(it + after, it + m_count, it + first + 1);
++        m_count -= after - first - 1;
++      }
++    }
++    m_ranges[id] = next;
++    Touch(id);
++    m_current = first;
++  }
++
++  std::array<Range, LIMIT> m_ranges{};
++  std::array<Slot, LIMIT> m_order{};
++  std::array<Link, LIMIT> m_links{};
++  Slot m_oldest{LIMIT};
++  Slot m_free{LIMIT};
++  size_t m_count{0};
++  size_t m_current{0};
++  uint64_t m_total{0};
++  uint64_t m_repeated{0};
++};
++} // namespace XFILE
+diff --git a/xbmc/filesystem/test/TestFileCache.cpp b/xbmc/filesystem/test/TestFileCache.cpp
+index ee8010faeff1c00f8137a0a66f19807671f49b05..a1c4afc1057fb4a877ddd4609ccc036df42631ce 100644
+--- a/xbmc/filesystem/test/TestFileCache.cpp
++++ b/xbmc/filesystem/test/TestFileCache.cpp
+@@ -21,6 +21,7 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <future>
++#include <limits>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -49,7 +50,9 @@ public:
+   bool Open(const CURL& url, unsigned int flags) override
+   {
+     m_firstRead = true;
++    m_firstReadEntered.Reset();
+     m_allowFirstRead.Reset();
++    m_position = 0;
+     return true;
+   }
+ 
+@@ -107,6 +110,8 @@ public:
+ 
+     m_position = position;
+     m_positionUncertain = false;
++    if (m_readAfterSeek)
++      m_firstRead = true;
+     SetLastError(0);
+     return position;
+   }
+@@ -138,9 +143,12 @@ public:
+   }
+   bool WaitForSeek(std::chrono::milliseconds timeout) { return m_seekEntered.Wait(timeout); }
+   void AllowFirstRead() { m_allowFirstRead.Set(); }
++  void RecordNextOperation() { m_recordNextOperation = true; }
++  void ReadBlockAfterEachSeek() { m_readAfterSeek = true; }
+ 
+ private:
+   bool m_firstRead{true};
++  bool m_readAfterSeek{false};
+   bool m_positionUncertain{false};
+   bool m_operationRecorded{false};
+   int64_t m_position{0};
+@@ -160,6 +168,10 @@ private:
+ class TestFileCache : public CFileCache
+ {
+ public:
++  using WriteRate = CFileCache::CWriteRate;
++  template<typename Clock>
++  using SourceWait = CFileCache::CSourceWait<Clock>;
++
+   TestFileCache(unsigned int flags, std::unique_ptr<IFileCacheSource> source)
+     : CFileCache(flags, std::move(source))
+   {
+@@ -193,6 +205,230 @@ SeekResult SeekWithError(CFileCache& cache, int64_t position)
+ }
+ } // namespace
+ 
++namespace
++{
++struct WaitClock : std::chrono::steady_clock
++{
++  static time_point now() { return time; }
++  static inline time_point time{};
++};
++} // namespace
++
++TEST(TestFileCache, SourceWaitCountsOnlyTheOverlapWithBuffering)
++{
++  using namespace std::chrono_literals;
++  TestFileCache::SourceWait<WaitClock> wait;
++  WaitClock::time = {};
++  wait.Begin();
++  WaitClock::time += 2500ms;
++  const auto start = wait.Milliseconds();
++  WaitClock::time += 100ms;
++  wait.Finish();
++  WaitClock::time += 2900ms;
++  EXPECT_EQ(100u, wait.Milliseconds() - start);
++
++  const auto next = wait.Milliseconds();
++  WaitClock::time += 600ms;
++  wait.Begin();
++  WaitClock::time += 2399ms;
++  EXPECT_EQ(2399u, wait.Milliseconds() - next);
++  WaitClock::time += 1ms;
++  EXPECT_EQ(2400u, wait.Milliseconds() - next);
++  wait.Finish();
++  EXPECT_EQ(2400u, wait.Milliseconds() - next);
++
++  wait.Reset();
++  EXPECT_EQ(0u, wait.Milliseconds());
++  for (int call = 0; call < 8; ++call)
++  {
++    wait.Begin();
++    WaitClock::time += 125us;
++    wait.Finish();
++  }
++  EXPECT_EQ(1u, wait.Milliseconds());
++}
++
++TEST(TestFileCache, CacheRateCountsShortReadsAndFractionsOfAMillisecond)
++{
++  using namespace std::chrono_literals;
++  TestFileCache::WriteRate rate;
++  const auto start = TestFileCache::WriteRate::Clock::time_point{};
++  rate.Reset(0, true, start);
++
++  EXPECT_EQ(0u, rate.Rate(0, 0, start));
++  EXPECT_EQ(32000000u, rate.Rate(4000, 0, start + 125us));
++  EXPECT_EQ(32000000u, rate.Rate(32000, 0, start + 1ms));
++  EXPECT_EQ(32000000u, rate.Rate(88000, 0, start + 2750us));
++  EXPECT_EQ(16000000u, rate.Rate(32000000, 1000, start + 1s));
++}
++
++TEST(TestFileCache, CacheRateExcludesSeekGapsButCountsTimeMovingBetweenZones)
++{
++  using namespace std::chrono_literals;
++  TestFileCache::WriteRate rate;
++  const auto start = TestFileCache::WriteRate::Clock::time_point{};
++  constexpr int64_t far = int64_t{8} << 30;
++  rate.Reset(0, true, start);
++  rate.Move(8192, far, start + 500us);
++  EXPECT_EQ(16384000u, rate.Rate(far + 8192, 0, start + 1ms));
++
++  // A seek within retained data keeps the average without counting the seek itself.
++  rate.Reset(0, false, start + 2s);
++  EXPECT_EQ(12288000u, rate.Rate(8192, 0, start + 2s + 1ms));
++  rate.Reset(far, true, start + 3s);
++  EXPECT_EQ(4096000u, rate.Rate(far + 4096, 0, start + 3s + 1ms));
++}
++
++TEST(TestFileCache, CacheRateSaturatesAndRecovers)
++{
++  using namespace std::chrono_literals;
++  TestFileCache::WriteRate rate;
++  const auto start = TestFileCache::WriteRate::Clock::time_point{};
++  rate.Reset(0, true, start);
++
++  EXPECT_EQ(std::numeric_limits<uint32_t>::max(), rate.Rate(1048576, 0, start + 100us));
++  EXPECT_EQ(1048576u, rate.Rate(1048576, 0, start + 1s));
++}
++
++TEST(TestFileCache, SeekOrStopInterruptsRateLimitBeforeAnotherSourceRead)
++{
++  using namespace std::chrono_literals;
++  for (const bool stop : {false, true})
++  {
++    auto source = std::make_unique<CGatedFileCacheSource>();
++    auto* sourcePtr = source.get();
++    sourcePtr->SetFirstReadSize(64 * 1024);
++    sourcePtr->SetLength(64 * 1024 * 1024);
++    auto operation = sourcePtr->GetNextOperation();
++    TestFileCache cache{READ_AUDIO_VIDEO, std::move(source)};
++
++    ASSERT_TRUE(cache.Open(CURL{"mock://server/movie.mp4"}));
++    const bool entered = sourcePtr->WaitForFirstRead(5s);
++    // Keep the worker in its rate limiter after the first block.
++    uint32_t rate{1};
++    const int result = cache.IoControl(IOControl::CACHE_SETRATE, &rate);
++    sourcePtr->RecordNextOperation();
++    sourcePtr->AllowFirstRead();
++    const bool waiting = cache.WaitForDirectSeekWait(5s);
++    constexpr int64_t target = 16 * 1024 * 1024;
++    if (!stop && waiting)
++    {
++      auto seek = std::async(std::launch::async, [&]() { return cache.Seek(target, SEEK_SET); });
++      const bool ready = seek.wait_for(5s) == std::future_status::ready;
++      cache.Close();
++      ASSERT_TRUE(ready);
++      EXPECT_EQ(target, seek.get());
++    }
++    else
++      cache.Close();
++
++    ASSERT_TRUE(entered);
++    ASSERT_EQ(0, result);
++    ASSERT_TRUE(waiting);
++    if (stop)
++      EXPECT_EQ(std::future_status::timeout, operation.wait_for(0ms));
++    else
++    {
++      ASSERT_EQ(std::future_status::ready, operation.wait_for(0ms));
++      EXPECT_EQ(CGatedFileCacheSource::Operation::SEEK, operation.get());
++    }
++  }
++}
++
++TEST(TestFileCache, CacheStatusFollowsRateChangesDuringFilling)
++{
++  using namespace std::chrono_literals;
++  auto source = std::make_unique<CGatedFileCacheSource>();
++  auto* sourcePtr = source.get();
++  sourcePtr->SetFirstReadSize(64 * 1024);
++  TestFileCache cache{READ_AUDIO_VIDEO, std::move(source)};
++
++  ASSERT_TRUE(cache.Open(CURL{"mock://server/movie.mp4"}));
++  const bool entered = sourcePtr->WaitForFirstRead(5s);
++  sourcePtr->AllowFirstRead();
++
++  // The worker publishes its measured rate concurrently. Exercise both directions under TSan.
++  for (uint32_t limit = 1; limit <= 4096; ++limit)
++  {
++    ASSERT_EQ(0, cache.IoControl(IOControl::CACHE_SETRATE, &limit));
++    SCacheStatus status;
++    ASSERT_EQ(0, cache.IoControl(IOControl::CACHE_STATUS, &status));
++    EXPECT_EQ(limit, status.maxrate);
++  }
++  cache.Close();
++  ASSERT_TRUE(entered);
++}
++
++TEST(TestFileCache, CountOnlyBytesFetchedAgainFromTheSource)
++{
++  using namespace std::chrono_literals;
++  constexpr int64_t block = 64 * 1024;
++  constexpr int64_t far = 16 * 1024 * 1024;
++  auto source = std::make_unique<CGatedFileCacheSource>();
++  auto* sourcePtr = source.get();
++  sourcePtr->SetFirstReadSize(block);
++  sourcePtr->SetLength(0);
++  sourcePtr->ReadBlockAfterEachSeek();
++  TestFileCache cache{READ_AUDIO_VIDEO | READ_MULTI_STREAM, std::move(source)};
++
++  const CURL url{"mock://server/video.mp4"};
++  ASSERT_TRUE(cache.Open(url));
++  sourcePtr->AllowFirstRead();
++  unsigned char value = 0;
++  ASSERT_EQ(1, cache.Read(&value, 1));
++  ASSERT_EQ(far, cache.Seek(far, SEEK_SET));
++  ASSERT_EQ(1, cache.Read(&value, 1));
++  SCacheStatus status;
++  ASSERT_EQ(0, cache.IoControl(IOControl::CACHE_STATUS, &status));
++  EXPECT_EQ(2 * block, status.sourceBytes);
++  EXPECT_EQ(0u, status.sourceRepeated);
++
++  // A new source block overlaps half of the preceding read.
++  ASSERT_EQ(far - block / 2, cache.Seek(far - block / 2, SEEK_SET));
++  ASSERT_EQ(1, cache.Read(&value, 1));
++  ASSERT_EQ(0, cache.IoControl(IOControl::CACHE_STATUS, &status));
++  EXPECT_EQ(3 * block, status.sourceBytes);
++  EXPECT_EQ(block / 2, status.sourceRepeated);
++
++  // A seek within that block stays in the cache.
++  ASSERT_EQ(far - 1, cache.Seek(far - 1, SEEK_SET));
++  ASSERT_EQ(1, cache.Read(&value, 1));
++  ASSERT_EQ(0, cache.IoControl(IOControl::CACHE_STATUS, &status));
++  EXPECT_EQ(3 * block, status.sourceBytes);
++  EXPECT_EQ(block / 2, status.sourceRepeated);
++  cache.Close();
++
++  // A new open on the same object starts its own measurements.
++  ASSERT_TRUE(cache.Open(url));
++  const bool entered = sourcePtr->WaitForFirstRead(5s);
++  const int result = cache.IoControl(IOControl::CACHE_STATUS, &status);
++  sourcePtr->AllowFirstRead();
++  cache.Close();
++  ASSERT_TRUE(entered);
++  ASSERT_EQ(0, result);
++  EXPECT_EQ(0u, status.sourceBytes);
++  EXPECT_EQ(0u, status.sourceRepeated);
++  EXPECT_EQ(0u, status.sourceSeeks);
++  EXPECT_EQ(0u, status.sourceFillSeeks);
++}
++
++TEST(TestFileCache, UntrackedReadsDoNotReportZeroRepeats)
++{
++  auto source = std::make_unique<CGatedFileCacheSource>();
++  auto* sourcePtr = source.get();
++  sourcePtr->SetLength(0);
++  TestFileCache cache{READ_AUDIO_VIDEO, std::move(source)};
++  ASSERT_TRUE(cache.Open(CURL{"mock://server/movie.mkv"}));
++  sourcePtr->AllowFirstRead();
++  unsigned char value = 0;
++  ASSERT_EQ(1, cache.Read(&value, 1));
++  SCacheStatus status;
++  status.sourceRepeated = 42;
++  ASSERT_EQ(0, cache.IoControl(IOControl::CACHE_STATUS, &status));
++  EXPECT_EQ(UINT64_MAX, status.sourceRepeated);
++  cache.Close();
++}
++
+ TEST(TestFileCache, NormalSourceSeekReturnsRequestedPosition)
+ {
+   using namespace std::chrono_literals;

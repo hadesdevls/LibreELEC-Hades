@@ -127,11 +127,14 @@ pr = body(c, 'void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool v
 need('  Hdr10MenusPresented(rendered);\n' in pr, 'a frame of theirs presented is noted (for the question)')
 
 dvs = body(c, 'CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart, bool forSdr)')
-need('  s.busy = (hdr10Menus ? m_modeHold.Holding() != CModeChangeHold::Kind::NONE || NativeDVOutputInUse()\n'
-     '                       : CWinSystemGbm::OutputMoveBlocked()) ||\n'
-     '           m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits || m_flipOutputOff ||\n'
-     '           (m_guiCompositing && !hdr10Menus) || DisplaySwitching();\n' in dvs,
+need('  if (!forSdr)\n'
+     '    s.busy = (hdr10Menus ? m_modeHold.Holding() != CModeChangeHold::Kind::NONE || NativeDVOutputInUse()\n'
+     '                         : CWinSystemGbm::OutputMoveBlocked()) ||\n'
+     '             m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits || m_flipOutputOff ||\n'
+     '             (m_guiCompositing && !hdr10Menus) || DisplaySwitching();\n' in dvs,
      'Dolby Vision for the menus counts as busy what it did, but their HDR signalling and composite')
+need(dvs.count('s.busy = ') == 3 and dvs.count('    s.busy = OutputCarriesHdr() || ') == 2,
+     'an SDR video in Dolby Vision by itself waits for their HDR signalling to be off the output')
 
 dvu = body(c, 'void CWinSystemGbmGLESContext::DVMenusUpdate()')
 need('    m_dvMenusLetHdr10 = true;\n    return;\n' in dvu, 'Dolby Vision for the menus turned off gives way')
@@ -148,9 +151,10 @@ need('  Hdr10MenusEnd(why, false);\n' in leave, 'they end for a move to another 
 dws = [body(c[i:], 'bool CWinSystemGbmGLESContext::DestroyWindowSystem()')
        for i in [mm.start() for mm in re.finditer(r'bool CWinSystemGbmGLESContext::DestroyWindowSystem\(\)', c)]]
 need(any(d.startswith('bool CWinSystemGbmGLESContext::DestroyWindowSystem()\n{\n'
+                      '  EndSecondScreen();\n'
                       '  // Hades: the menus in HDR10 end with the window system (CHdr10Menus)\n'
                       '  Hdr10MenusEnd("Kodi\'s window system ends", false);\n') for d in dws),
-     'they end first where the window system ends')
+     'they end first where the window system ends, once the second screen has let go of its own')
 
 st = body(c, 'CHdr10Menus::State CWinSystemGbmGLESContext::Hdr10MenusState(bool forStart)')
 need('  s.dolbyVision = m_dvMenus || !m_dvMenusLetHdr10;\n' in st,

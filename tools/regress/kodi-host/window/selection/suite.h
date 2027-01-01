@@ -482,9 +482,12 @@ int main()
     t.select(4);
     t.nav.m_videoShare = std::make_shared<CGUIMediaWindow::Pending>();
     t.nav.m_videoShare->path = MOVIES;
+    t.nav.m_mediaOpening = 17;
+    t.nav.m_listingPending = true;
     CGUIMessage reset(GUI_MSG_WINDOW_RESET, 0, 0, GUI_MSG_WINDOW_RESET);
     t.nav.ResetForProfile(reset);
-    r.expect(!t.nav.m_videoShare, "forget-pending-folder-on-profile-change", t);
+    r.expect(!t.nav.m_videoShare && !t.nav.m_mediaOpening && !t.nav.m_listingPending,
+             "forget-pending-folder-on-profile-change", t);
   }
   {
     Library t;

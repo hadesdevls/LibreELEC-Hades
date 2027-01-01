@@ -33,6 +33,36 @@
 using KODI::WINDOWING::GBM::CDVAhead;
 using KODI::WINDOWING::GBM::CDVPresentStall;
 
+// A ten-second window can mix waiting, queued flips and overlays. The late
+// presentation must be paired with its own picture, never a neighboring one.
+static_assert([] {
+  for (unsigned int bits = 0; bits < 64; ++bits)
+  {
+    const bool sample = bits & 1;
+    const bool ahead = bits & 2;
+    const bool draining = bits & 4;
+    const bool video = bits & 8;
+    const bool subtitles = bits & 16;
+    const bool late = bits & 32;
+    CDVAhead::WaitStats stats;
+    stats.Record(sample, ahead, draining, video, subtitles, late);
+    const unsigned int clean = (bits & 31) == 9;
+    const unsigned int captioned = (bits & 31) == 17;
+    if (stats.video.total != clean || stats.video.late != clean * late ||
+        stats.subtitles.total != captioned || stats.subtitles.late != captioned * late)
+      return false;
+  }
+  CDVAhead::WaitStats stats;
+  stats.Record(true, false, false, true, false, true);
+  stats.Record(true, false, false, false, true, false);
+  stats.Record(true, false, false, false, true, true);
+  if (stats.video.total != 1 || stats.video.late != 1 ||
+      stats.subtitles.total != 2 || stats.subtitles.late != 1)
+    return false;
+  stats = {};
+  return !stats.video.total && !stats.video.late && !stats.subtitles.total && !stats.subtitles.late;
+}());
+
 static int g_failures = 0;
 static void Check(bool ok, const std::string& what)
 {

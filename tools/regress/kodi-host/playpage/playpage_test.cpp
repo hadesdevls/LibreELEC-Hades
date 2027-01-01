@@ -17,6 +17,7 @@
 #include "utils/QrCode.h"
 #include "utils/SourceOrigin.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -347,6 +348,257 @@ void LedgerTests()
   }
 }
 
+// ... and why
+// ---- the shape of the film
+struct Shapes
+{
+  L::CShapes shapes;
+  L::Shaped s;
+  Shapes()
+  {
+    s.video = 1;
+    s.now = 50.0;
+  }
+  //! seconds of a film of that ratio, that is known since `late` seconds after it began
+  void Run(double seconds, double ratio, double late = 0.0)
+  {
+    const double began = s.now;
+    for (double t = 0; t < seconds; t += 0.5)
+    {
+      s.now += 0.5;
+      s.film += 500;
+      if (s.now - began > late)
+      {
+        s.ratio = ratio;
+        s.since = began;
+      }
+      shapes.Take(s);
+    }
+  }
+  std::vector<int> Told() const
+  {
+    std::vector<int> all;
+    for (const L::Entry& e : shapes.Entries())
+      all.push_back(e.count);
+    return all;
+  }
+};
+
+void ShapeTests()
+{
+  using V = std::vector<int>;
+  {
+    Shapes f;
+    f.Run(60, 2.39);
+    Check(f.Told().empty(), "the shape that a film begins with is no change");
+    f.Run(120, 1.90, 2.0);
+    Check(f.Told() == V{190} && f.shapes.Entries()[0].what == L::What::SHAPE &&
+              std::llabs(f.shapes.Entries()[0].film - 60'000) <= 500 && std::fabs(f.shapes.Entries()[0].at - 110.0) <= 0.5,
+          "the film opens its picture: told at the time that it does, and not when it was known");
+    f.Run(20, 2.39);
+    Check(f.Told() == V{190, 239} && std::llabs(f.shapes.Entries()[1].film - 180'000) <= 500, "and that it closes it again");
+    f.Run(60, 2.40);
+    Check(f.Told().size() == 2, "a row more or less is the same shape");
+    f.s.video = 2;
+    f.Run(20, 1.85);
+    Check(f.Told().empty(), "another video begins again");
+  }
+  {
+    Shapes f;
+    f.Run(30, 2.39);
+    f.Run(5, 1.90);
+    f.Run(30, 2.39);
+    Check(f.Told().empty(), "a cut of a few seconds is not told");
+    f.Run(4, 1.90);
+    f.Run(2, 2.39);
+    f.Run(4, 1.90);
+    f.Run(2, 2.39);
+    f.Run(30, 1.90);
+    Check(f.Told() == V{190} && std::llabs(f.shapes.Entries()[0].film - 65'000) <= 500,
+          "one that goes back and forth is one, from its beginning");
+    for (int i = 0; i < 20; ++i)
+    {
+      f.Run(4, 2.39);
+      f.Run(4, 1.90);
+    }
+    Check(f.Told() == V{190}, "and does not fill the list");
+  }
+  {
+    Shapes f;
+    f.Run(30, 2.39);
+    f.s.film += 600'000;
+    f.Run(60, 1.90);
+    Check(f.Told().empty(), "after a jump it is another place of the film, and no change");
+    f.Run(20, 2.39);
+    Check(f.Told() == V{239}, "a change from there on is one");
+    f.s.film -= 40'000;
+    f.Run(20, 1.90);
+    f.Run(20, 2.39);
+    Check(f.Told() == V{239}, "a scene that is seen again is not told twice");
+    f.Run(20, 0.0);
+    f.Run(20, 1.90);
+    Check(f.Told() == V{239}, "nor what changed while nobody looked");
+  }
+  {
+    Shapes f;
+    f.Run(30, 2.39);
+    const double began = f.s.now;
+    f.Run(12, -1.0);
+    Check(f.Told().empty(), "while it is found out nothing is told");
+    for (int i = 0; i < 4; ++i)
+    {
+      f.s.now += 0.5;
+      f.s.film += 500;
+      f.s.ratio = 1.33;
+      f.s.since = began;
+      f.shapes.Take(f.s);
+    }
+    Check(f.Told() == V{133} && std::llabs(f.shapes.Entries()[0].film - 30'000) <= 500,
+          "and then with the time that it began");
+  }
+  {
+    Shapes f;
+    for (int i = 0; i < 400; ++i)
+      f.Run(10, i % 2 ? 1.90 : 2.39);
+    Check(f.Told().size() == L::CShapes::MOST && f.shapes.Entries().back().film > 3'900'000,
+          "a list with an end, and the last ones are kept");
+  }
+  {
+    const auto at = [](L::What what, double when) { return L::Entry{what, 0, 1, {}, {}, when}; };
+    const std::vector<L::Entry> faults{at(L::What::LOST, 5), at(L::What::LOST, 20), at(L::What::LOST, 40)};
+    std::vector<L::Entry> shapes;
+    for (int i = 0; i < 50; ++i)
+      shapes.push_back(at(L::What::SHAPE, 10 + i));
+    const std::vector<L::Entry> told = L::Told(faults, shapes, 8);
+    Check(told.size() == 8 && std::ranges::count(told, L::What::LOST, &L::Entry::what) == 3 &&
+              std::ranges::is_sorted(told, {}, &L::Entry::at) && told.front().at == 5 && told.back().at == 59,
+          "what the film does with its picture takes no place from a fault");
+    Check(L::Told(faults, shapes, 2).back().at == 40 && L::Told(faults, {}, 8).size() == 3 &&
+              L::Told({}, shapes, 8).size() == 8,
+          "with room for a few, the last faults; with none of the ones, the others");
+  }
+}
+
+void LedgerWhyTests()
+{
+  {
+    Film f;
+    f.s.step = 0;
+    f.Run(60);
+    f.s.step = 1;
+    f.s.cause.lowered = "step";
+    f.s.cause.drawMs = 47;
+    f.s.cause.periodMs = 41.7;
+    const int64_t film = f.s.film + 500;
+    f.Run(20);
+    Check(f.ledger.Entries().size() == 1 && f.ledger.Entries()[0].what == L::What::STEP &&
+              f.ledger.Entries()[0].count == 1 && f.ledger.Entries()[0].film == film &&
+              f.ledger.Entries()[0].cause.lowered == "step" && f.ledger.Entries()[0].cause.drawMs == 47,
+          "a drawing that is simplified is told, when, and with its reason");
+    f.s.step = 2;
+    f.s.layerMissing = true;
+    f.s.cause.lowered = "felgap";
+    f.Run(20);
+    Check(f.ledger.Entries().size() == 3 && f.ledger.Entries()[1].what == L::What::LAYER &&
+              f.ledger.Entries()[1].cause.lowered == "felgap" && f.ledger.Entries()[2].what == L::What::STEP &&
+              f.ledger.Entries()[2].cause.lowered == "step",
+          "a layer that is missing meanwhile has its own");
+    f.s.step = 0;
+    f.s.layerMissing = false;
+    f.s.cause = {};
+    f.Run(20);
+    Check(f.ledger.Entries().size() == 4 && f.ledger.Entries()[3].count == 0 &&
+              f.ledger.Entries()[3].cause.Empty(),
+          "and that it is faithful again, which needs none");
+    f.s.step = 1;
+    f.Run(2);
+    f.s.step = 0;
+    f.Run(20);
+    f.s.step = -1;
+    f.Run(20);
+    f.s.step = 0;
+    f.Run(20);
+    Check(f.ledger.Entries().size() == 4, "a moment is none, nor what is not known");
+  }
+  {
+    // the drawing is simplified because pictures are lost, and is told once it stays: its place is where it began
+    Film f;
+    f.s.step = 0;
+    f.s.output = "HDR10";
+    f.Run(60);
+    f.s.skipped += 3;
+    f.Run(20);
+    f.s.step = 1;
+    f.s.cause.lowered = "step";
+    f.Run(2);
+    f.s.skipped += 5;
+    f.Run(1);
+    f.s.skipped += 2;
+    f.Run(20);
+    const auto& e = f.ledger.Entries();
+    Check(e.size() == 3 && e[0].what == L::What::LOST && e[1].what == L::What::STEP && e[2].what == L::What::LOST && e[2].count == 7 &&
+              e[0].film < e[1].film && e[1].film < e[2].film && e[2].cause.other == "late",
+          "the list is in the order in which things happened, and what is lost together stays together");
+    f.s.output = "SDR";
+    f.Run(1);
+    f.s.outOfData++;
+    f.Run(20);
+    Check(e.size() == 5 && e[3].what == L::What::OUTPUT && e[4].what == L::What::OUT_OF_DATA && e[3].film < e[4].film,
+          "... also a change of what goes out");
+  }
+  {
+    Film f;
+    f.s.step = 1;
+    f.s.cause.lowered = "step";
+    f.Run(60);
+    Check(f.ledger.Entries().empty(), "a video that begins so has not changed");
+    f.s.output = "HDR10";
+    f.s.step = 0;
+    f.s.cause = {};
+    f.s.cause.other = "rpu";
+    f.Run(60);
+    Check(f.ledger.Entries().size() == 1 && f.ledger.Entries()[0].what == L::What::OUTPUT &&
+              f.ledger.Entries()[0].cause.other == "rpu",
+          "another output is told with its reason, and the level that comes with it is no other change");
+    f.s.output = "Dolby Vision";
+    f.s.cause.other = "display";
+    f.s.cause.lowered = "step";
+    f.Run(60);
+    Check(f.ledger.Entries().size() == 2 && f.ledger.Entries()[1].cause.lowered.empty(),
+          "nor what its drawing was lowered to");
+  }
+  {
+    Film f;
+    f.Run(60);
+    f.s.outOfData++;
+    f.s.sourceShort = true;
+    f.Step();
+    f.s.sourceShort = false;
+    f.s.outOfData++;
+    f.Step();
+    Check(f.ledger.Entries().size() == 2 && f.ledger.Entries()[0].cause.other == "slow" &&
+              f.ledger.Entries()[1].cause.Empty(),
+          "it ran out of data: of a slow source, where that was seen");
+    f.Run(20);
+    f.s.dropped += 3;
+    f.Step();
+    Check(f.ledger.Entries()[2].cause.other == "behind", "what the player drops was not ready");
+    f.s.skipped += 4;
+    f.Step();
+    Check(f.ledger.Entries()[2].count == 7 && f.ledger.Entries()[2].cause.other == "late",
+          "what is left out later came late, and the most of them say why");
+    f.Run(20);
+    f.s.dropped += 1;
+    f.Step();
+    f.Run(20);
+    f.s.skipped += 1;
+    f.Step();
+    Check(f.ledger.Entries().size() == 5 && f.ledger.Entries()[3].cause.other == "behind" &&
+              f.ledger.Entries()[4].cause.other == "late",
+          "each event has its own");
+  }
+}
+
 // ---- what can be changed
 namespace R = KODI::UTILS::REMEDY;
 void RemedyTests()
@@ -355,6 +607,7 @@ void RemedyTests()
   Check(is(R::For("dv_not_native", "settings", "choice", "", false), "videoscreen.hadesdvnative"), "Dolby Vision off");
   Check(is(R::For("dv_not_native", "lloff", "tv", "", false), "videoscreen.hadesdvlowlatency"), "Low-Latency off");
   Check(is(R::For("dv_not_native", "legacy", "tv", "", false), "videoscreen.hadesdvhdmi14b"), "HDMI 1.4b");
+  Check(is(R::For("dv_not_native", "lltarget", "llpeak", "", false), "videoscreen.hadesdvllmanual"), "a display that gives no peak for Low-Latency");
   Check(is(R::For("dv_not_native", "converteroff", "converteron", "", false), "videoscreen.hadesdvconverter"), "converter");
   Check(is(R::For("rate_mismatch", "", "rate", "", false), "videoplayer.adjustrefreshrate"), "refresh rate");
   Check(is(R::For("audio_decoded", "syncdisplay", "sync", "truehd", false), "videoplayer.usedisplayasclock"), "sync");
@@ -420,7 +673,7 @@ void LineTests()
   line.Look(0.0, 0, parts);
   Check(!line.Shows() && line.Text().empty(), "nothing plays: no line");
   line.Look(0.5, 1, parts);
-  Check(line.Shows() && line.Text() == "Dolby Vision FEL  ·  TrueHD Atmos  ·  62 Mb/s  ·  0 lost", "the line");
+  Check(line.Shows() && line.Text() == "Dolby Vision FEL    TrueHD Atmos    62 Mb/s    0 lost", "the line");
   // what it draws: the rate at its own pace, the rest at once
   int drawn = 0;
   std::string before = line.Text();
@@ -439,7 +692,7 @@ void LineTests()
   p.mbits.reset();
   p.sound.clear();
   line.Look(61.5, 1, p);
-  Check(line.Text() == "Dolby Vision FEL  ·  1 lost", "what is not known is not in it");
+  Check(line.Text() == "Dolby Vision FEL    1 lost", "what is not known is not in it");
   // inside the picture
   const auto at = [&line](M::Corner corner) { return line.Place(corner, 1920.0f, 1080.0f, 40.0f, 24.0f); };
   Check(at(M::Corner::TOP_LEFT) == std::array{24.0f, 24.0f} && at(M::Corner::BOTTOM_RIGHT) == std::array{1896.0f, 1016.0f},
@@ -699,6 +952,8 @@ int main()
 {
   SourceTests();
   LedgerTests();
+  LedgerWhyTests();
+  ShapeTests();
   RemedyTests();
   OriginTests();
   LineTests();

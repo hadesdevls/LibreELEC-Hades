@@ -1,0 +1,2511 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:01:49 +0000
+Subject: [PATCH] Music: the queue beside the cover, and every picture of the
+ artist
+
+The window of the music shows what comes next, the pictures of the
+artist one after another, and the lyrics that the file of the song
+carries.
+---
+ .../resources/strings.po                      |   6 +
+ xbmc/GUIInfoManager.h                         |   6 +
+ xbmc/guilib/GUIScrollBarControl.cpp           |   5 +
+ xbmc/guilib/GUIWindowManager.cpp              |   6 +
+ xbmc/guilib/WindowIDs.h                       |   4 +
+ xbmc/guilib/guiinfo/MusicGUIInfo.cpp          |   4 +-
+ xbmc/input/WindowTranslator.cpp               |   2 +
+ xbmc/music/CMakeLists.txt                     |   6 +
+ xbmc/music/HadesLyrics.cpp                    | 293 ++++++
+ xbmc/music/HadesLyrics.h                      |  64 ++
+ xbmc/music/HadesMusicGround.cpp               | 100 ++
+ xbmc/music/HadesMusicGround.h                 |  43 +
+ xbmc/music/HadesQueue.cpp                     | 111 +++
+ xbmc/music/HadesQueue.h                       |  75 ++
+ xbmc/music/dialogs/CMakeLists.txt             |   8 +-
+ xbmc/music/dialogs/GUIDialogHadesLyrics.cpp   | 286 ++++++
+ xbmc/music/dialogs/GUIDialogHadesLyrics.h     |  59 ++
+ xbmc/music/dialogs/GUIDialogHadesQueue.cpp    | 866 ++++++++++++++++++
+ xbmc/music/dialogs/GUIDialogHadesQueue.h      |  92 ++
+ xbmc/music/tags/MatroskaTagMapping.cpp        |   2 +
+ xbmc/music/tags/TagLoaderTagLib.cpp           |  58 +-
+ xbmc/music/windows/GUIWindowVisualisation.cpp |  23 +
+ xbmc/music/windows/GUIWindowVisualisation.h   |   5 +
+ xbmc/network/hadesweb/Windows.h               |   2 +
+ 24 files changed, 2118 insertions(+), 8 deletions(-)
+ create mode 100644 xbmc/music/HadesLyrics.cpp
+ create mode 100644 xbmc/music/HadesLyrics.h
+ create mode 100644 xbmc/music/HadesMusicGround.cpp
+ create mode 100644 xbmc/music/HadesMusicGround.h
+ create mode 100644 xbmc/music/HadesQueue.cpp
+ create mode 100644 xbmc/music/HadesQueue.h
+ create mode 100644 xbmc/music/dialogs/GUIDialogHadesLyrics.cpp
+ create mode 100644 xbmc/music/dialogs/GUIDialogHadesLyrics.h
+ create mode 100644 xbmc/music/dialogs/GUIDialogHadesQueue.cpp
+ create mode 100644 xbmc/music/dialogs/GUIDialogHadesQueue.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 490f63f010da1c534b7842d1addb5d497682a00b..145a00a0b173770d47e49bf0320b4c29f5afe0b7 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -33281,6 +33281,12 @@ msgctxt "#66449"
+ msgid "Hades applies this automatically when a film of this type starts. Anything set to \"Keep as is\" stays as it is on the projector."
+ msgstr ""
+ 
++#. Hades, the queue of the music: how many songs come after the one that plays, as in "Songs left: 12"
++#: skin.hades/xml/Includes_HadesPlayback.xml
++msgctxt "#66450"
++msgid "Songs left"
++msgstr ""
++
+ #. Hades: help of the setting "Play GUI sounds" (34120). The names in quotes are the choices of that setting (34121 and 34123)
+ #: system/settings/settings.xml
+ msgctxt "#66480"
+diff --git a/xbmc/GUIInfoManager.h b/xbmc/GUIInfoManager.h
+index a8987dcdb2e3e2d3c54047e3e8d466bb41f1e94a..28bb7a1f5a4e0b81eef3e801c509b26ae9e8b96c 100644
+--- a/xbmc/GUIInfoManager.h
++++ b/xbmc/GUIInfoManager.h
+@@ -159,6 +159,12 @@ public:
+    */
+   const MUSIC_INFO::CMusicInfoTag* GetCurrentSongTag(std::shared_ptr<const CFileItem>& hold) const;
+ 
++  //! \brief Hades: the playing item itself, with the art and the texts found for it (GetCurrentSongTag())
++  const CFileItem* GetCurrentItem(std::shared_ptr<const CFileItem>& hold) const
++  {
++    return m_currentFile.Get(hold);
++  }
++
+   // Current video stuff
+   const CVideoInfoTag* GetCurrentMovieTag(std::shared_ptr<const CFileItem>& hold) const;
+ 
+diff --git a/xbmc/guilib/GUIScrollBarControl.cpp b/xbmc/guilib/GUIScrollBarControl.cpp
+index 6dc9e0a6753738cf29f0bb6175626aacd9233848..8a2b0aed3a190e9d8ca78f589bfcbff081a9c838 100644
+--- a/xbmc/guilib/GUIScrollBarControl.cpp
++++ b/xbmc/guilib/GUIScrollBarControl.cpp
+@@ -193,6 +193,11 @@ void GUIScrollBarControl::SetRange(int pageSize, int numItems)
+   }
+ }
+ 
++int GUIScrollBarControl::GetValue() const
++{
++  return m_offset;
++}
++
+ void GUIScrollBarControl::SetValue(int value)
+ {
+   if (m_offset != value)
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 473f19b844cf428b6ebec419b74986fb2df9ccc6..3ee16f535e773ea22f040a630e4b23da8a363f26 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -117,6 +117,8 @@ void DiscardPayload(KODI::MESSAGING::ThreadMessage& msg)
+ } // namespace
+ 
+ // Dialog includes
++#include "music/dialogs/GUIDialogHadesLyrics.h"
++#include "music/dialogs/GUIDialogHadesQueue.h"
+ #include "music/dialogs/GUIDialogMusicOSD.h"
+ #include "music/dialogs/GUIDialogVisualisationPresetList.h"
+ #include "dialogs/GUIDialogTextViewer.h"
+@@ -352,6 +354,8 @@ void CGUIWindowManager::CreateWindows()
+ #endif
+   Add(new CGUIDialogSlider);
+   Add(new CGUIDialogMusicOSD);
++  Add(new CGUIDialogHadesLyrics);
++  Add(new CGUIDialogHadesQueue);
+   Add(new CGUIDialogHadesViews);
+   Add(new CGUIDialogVisualisationPresetList);
+ #if defined(HAS_GL) || defined(HAS_DX)
+@@ -515,6 +519,8 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_DIALOG_HADES_PICTURE);
+ #endif
+     DestroyWindow(WINDOW_DIALOG_MUSIC_OSD);
++    DestroyWindow(WINDOW_DIALOG_HADES_LYRICS);
++    DestroyWindow(WINDOW_DIALOG_HADES_QUEUE);
+     DestroyWindow(WINDOW_DIALOG_HADES_VIEWS);
+     DestroyWindow(WINDOW_DIALOG_VIS_PRESET_LIST);
+     DestroyWindow(WINDOW_DIALOG_SELECT);
+diff --git a/xbmc/guilib/WindowIDs.h b/xbmc/guilib/WindowIDs.h
+index 209d4334aed4f3fb0d0c8752ef28062c15ade12e..3732531b36b998c9e6a4a9b0b96746729bc87e4c 100644
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -75,6 +75,10 @@
+ #define WINDOW_HADES_PAGE 10208
+ //! Hades: which folders of the add-ons Home shows, and where (CGUIWindowHadesRows)
+ #define WINDOW_HADES_ROWS 10209
++//! Hades: the lyrics that the song carries, over the music screen (CGUIDialogHadesLyrics)
++#define WINDOW_DIALOG_HADES_LYRICS 10188
++//! Hades: the queue of the music, more of who sings and what is told of him, over the music screen (CGUIDialogHadesQueue)
++#define WINDOW_DIALOG_HADES_QUEUE 10204
+ //! Hades: the views of a list, each one with its drawing (CGUIDialogHadesViews)
+ #define WINDOW_DIALOG_HADES_VIEWS 10189
+ //! Hades: two picture profiles compared over the video (CGUIDialogHadesCompare)
+diff --git a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
+index 33f80088c2fc79ca9b58bc701bfac29c8d1794fd..75c3d7ba562628bb770fb2a315d1b4e1e27c339d 100644
+--- a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
+@@ -22,6 +22,7 @@
+ #include "guilib/guiinfo/GUIInfoHelper.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/guiinfo/GUIInfoUtils.h"
++#include "music/HadesLyrics.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "music/MusicInfoLoader.h"
+ #include "music/MusicThumbLoader.h"
+@@ -206,7 +207,8 @@ bool CMusicGUIInfo::GetLabel(std::string& value,
+         return true;
+       }
+       case MUSICPLAYER_LYRICS:
+-        value = tag->GetLyrics();
++        // Hades: also those of a song of the library, that does not keep them
++        value = MUSIC::LYRICS::Of(*item);
+         return true;
+       case MUSICPLAYER_RATING:
+       case LISTITEM_RATING:
+diff --git a/xbmc/input/WindowTranslator.cpp b/xbmc/input/WindowTranslator.cpp
+index ca3f91148f4ce21f81cf84fa09ba20094d5a1cce..02daec3b484f9ff37f83f0936bdedbd557378d73 100644
+--- a/xbmc/input/WindowTranslator.cpp
++++ b/xbmc/input/WindowTranslator.cpp
+@@ -100,6 +100,8 @@ const CWindowTranslator::WindowMapByName CWindowTranslator::WindowMappingByName
+     {"hadessearch", WINDOW_HADES_SEARCH},
+     {"hadespage", WINDOW_HADES_PAGE},
+     {"hadesrows", WINDOW_HADES_ROWS},
++    {"hadeslyrics", WINDOW_DIALOG_HADES_LYRICS},
++    {"hadesqueue", WINDOW_DIALOG_HADES_QUEUE},
+     {"hadesviews", WINDOW_DIALOG_HADES_VIEWS},
+     {"seekbar", WINDOW_DIALOG_SEEK_BAR},
+     {"musicosd", WINDOW_DIALOG_MUSIC_OSD},
+diff --git a/xbmc/music/CMakeLists.txt b/xbmc/music/CMakeLists.txt
+index 7c53c1b9964149b3b41886258a02b14b06d24d6c..f18893839a799791fa5acfc8d6bd3888c5696d13 100644
+--- a/xbmc/music/CMakeLists.txt
++++ b/xbmc/music/CMakeLists.txt
+@@ -2,6 +2,9 @@ set(SOURCES Album.cpp
+             Artist.cpp
+             ContextMenus.cpp
+             GUIViewStateMusic.cpp
++            HadesLyrics.cpp
++            HadesMusicGround.cpp
++            HadesQueue.cpp
+             MusicDatabase.cpp
+             MusicDbUrl.cpp
+             MusicEmbeddedCoverLoaderFFmpeg.cpp
+@@ -18,6 +21,9 @@ set(HEADERS Album.h
+             AudioType.h
+             ContextMenus.h
+             GUIViewStateMusic.h
++            HadesLyrics.h
++            HadesMusicGround.h
++            HadesQueue.h
+             MusicDatabase.h
+             MusicDbUrl.h
+             MusicEmbeddedCoverLoaderFFmpeg.h
+diff --git a/xbmc/music/HadesLyrics.cpp b/xbmc/music/HadesLyrics.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8ab2f48c1b0124463a26962a4730484d456746b
+--- /dev/null
++++ b/xbmc/music/HadesLyrics.cpp
+@@ -0,0 +1,293 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "HadesLyrics.h"
++
++#include "FileItem.h"
++#include "ServiceBroker.h"
++#include "URL.h"
++#include "filesystem/File.h"
++#include "jobs/JobManager.h"
++#include "music/tags/ImusicInfoTagLoader.h"
++#include "music/tags/MusicInfoTag.h"
++#include "music/tags/MusicInfoTagLoaderFactory.h"
++#include "utils/CharsetConverter.h"
++#include "utils/URIUtils.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++
++namespace KODI::MUSIC::LYRICS
++{
++namespace
++{
++constexpr size_t LONGEST = 256 * 1024;
++
++std::string_view Trim(std::string_view text)
++{
++  constexpr std::string_view BLANK = " \t\r\n\v\f";
++  const size_t first = text.find_first_not_of(BLANK);
++  if (first == std::string_view::npos)
++    return {};
++  return text.substr(first, text.find_last_not_of(BLANK) - first + 1);
++}
++
++// "1:23", "01:23.4", "01:23.45" or "01:23:450", in milliseconds. -1 for anything else
++int Time(std::string_view text)
++{
++  int parts[3]{0, 0, 0};
++  int digits = 0;
++  size_t part = 0;
++  for (const char letter : text)
++  {
++    if (letter >= '0' && letter <= '9')
++    {
++      if (++digits > 4)
++        return -1;
++      parts[part] = parts[part] * 10 + letter - '0';
++      continue;
++    }
++    if (!digits || (part == 0 ? letter != ':' : letter != '.' && letter != ':') || part == 2)
++      return -1;
++    ++part;
++    digits = 0;
++  }
++  if (part == 0 || !digits || digits > 3)
++    return -1;
++  if (part == 2)
++    for (; digits < 3; ++digits)
++      parts[2] *= 10;
++  return parts[1] < 60 ? (parts[0] * 60 + parts[1]) * 1000 + parts[2] : -1;
++}
++
++// "<01:23.45>", when each word is sung, in some files: only the words are of use here
++std::string WithoutWordTimes(std::string_view text)
++{
++  std::string words;
++  for (size_t at = 0; at < text.size();)
++  {
++    if (text[at] == '<')
++      if (const size_t end = text.find('>', at);
++          end != std::string_view::npos && Time(text.substr(at + 1, end - at - 1)) >= 0)
++      {
++        at = end + 1;
++        continue;
++      }
++    words += text[at++];
++  }
++  return words;
++}
++
++std::string TextOf(const std::string& path)
++{
++  XFILE::CFile file;
++  std::vector<uint8_t> data;
++  const std::string lines = URIUtils::ReplaceExtension(path, ".lrc");
++  if (!XFILE::CFile::Exists(lines) || file.LoadFile(CURL(lines), data) <= 0 ||
++      data.size() > LONGEST)
++    return {};
++  std::string text(data.begin(), data.end());
++  if (text.starts_with("\xFF\xFE"))
++  {
++    std::u16string wide;
++    for (size_t i = 2; i + 1 < data.size(); i += 2)
++      wide += static_cast<char16_t>(data[i] | data[i + 1] << 8);
++    text.clear();
++    CCharsetConverter::utf16LEtoUTF8(wide, text);
++  }
++  else if (text.starts_with("\xEF\xBB\xBF"))
++    text.erase(0, 3);
++  else
++    CCharsetConverter::unknownToUTF8(text);
++  return text;
++}
++
++// Of a stream there is no file to read, and in a disc in one file with its .cue the lyrics would be of
++// all the songs.
++std::string FileOf(const CFileItem& song)
++{
++  if (!song.HasMusicInfoTag() || song.HasPVRChannelInfoTag() || song.GetStartOffset() > 0 ||
++      song.GetEndOffset() > 0)
++    return {};
++  const std::string& known = song.GetMusicInfoTag()->GetURL();
++  const std::string path = known.empty() ? song.GetDynPath() : known;
++  return URIUtils::IsMusicDb(path) || URIUtils::IsPlugin(path) || URIUtils::IsPVR(path) ||
++                 URIUtils::IsCDDA(path) || URIUtils::IsInternetStream(path)
++             ? std::string{}
++             : path;
++}
++
++struct Known
++{
++  std::mutex lock;
++  std::string path;
++  std::string text;
++};
++} // namespace
++
++Lyrics Read(std::string_view text)
++{
++  Lyrics lyrics;
++  std::vector<Line> plain;
++  std::vector<Line> timed;
++  int offset = 0;
++  if (text.size() > LONGEST)
++    return lyrics;
++  while (!text.empty())
++  {
++    // Files of every system: \n, \r\n and \r alone
++    const size_t end = text.find_first_of("\r\n");
++    std::string_view line = text.substr(0, end);
++    text.remove_prefix(end == std::string_view::npos ? text.size()
++                       : text.substr(end).starts_with("\r\n") ? end + 2
++                                                              : end + 1);
++    std::vector<int> times;
++    bool said = false;
++    for (line = Trim(line); line.starts_with('[');)
++    {
++      const size_t close = line.find(']');
++      if (close == std::string_view::npos)
++        break;
++      const std::string_view inside = line.substr(1, close - 1);
++      const size_t colon = inside.find(':');
++      if (const int at = Time(inside); at >= 0)
++        times.push_back(at);
++      else if (inside.starts_with("offset:"))
++      {
++        const std::string number(Trim(inside.substr(7)));
++        offset = std::clamp(std::atoi(number.c_str()), -60000, 60000);
++        said = true;
++      }
++      // [ar:who sings], [ti:the title]... and not [Chorus: the two], that is sung
++      else if (colon == 2 && close + 1 == line.size() &&
++               std::islower(static_cast<unsigned char>(inside[0])))
++        said = true;
++      else
++        break;
++      line = Trim(line.substr(close + 1));
++    }
++    if (said && times.empty() && line.empty())
++      continue;
++    const std::string words(Trim(WithoutWordTimes(line)));
++    for (const int at : times)
++      timed.push_back({at, words});
++    if (times.empty())
++      plain.push_back({-1, words});
++  }
++  lyrics.timed = timed.size() > 1;
++  if (lyrics.timed)
++  {
++    // The chorus is written once with all the times when it is sung. A positive offset is sooner.
++    for (auto& line : timed)
++      line.at = std::max(0, line.at - offset);
++    std::ranges::stable_sort(timed, {}, &Line::at);
++    lyrics.lines = std::move(timed);
++  }
++  else
++  {
++    for (auto& line : timed)
++      plain.push_back({-1, std::move(line.text)});
++    lyrics.lines = std::move(plain);
++  }
++  // One blank line is a pause between verses. More, or at the ends, are only blank.
++  std::vector<Line> lines;
++  for (auto& line : lyrics.lines)
++    if (!line.text.empty() || (!lines.empty() && !lines.back().text.empty()))
++      lines.push_back(std::move(line));
++  while (!lines.empty() && lines.back().text.empty())
++    lines.pop_back();
++  lyrics.lines = std::move(lines);
++  return lyrics;
++}
++
++int LineAt(const Lyrics& lyrics, int time)
++{
++  if (!lyrics.timed)
++    return -1;
++  const auto after = std::ranges::upper_bound(lyrics.lines, time, {}, &Line::at);
++  return static_cast<int>(after - lyrics.lines.begin()) - 1;
++}
++
++std::vector<Row> Rows(const Lyrics& lyrics,
++                      float width,
++                      const std::function<float(const std::string&)>& measure)
++{
++  std::vector<Row> rows;
++  for (int i = 0; i < static_cast<int>(lyrics.lines.size()); ++i)
++  {
++    const std::string& text = lyrics.lines[i].text;
++    std::string row;
++    size_t at = 0;
++    while (at < text.size() && measure(text) > width)
++    {
++      // As many words as there is room for. A longer word is left whole: the screen moves it.
++      size_t end = text.find(' ', at);
++      if (end == std::string::npos)
++        end = text.size();
++      const std::string word = text.substr(at, end - at);
++      const std::string more = row.empty() ? word : row + " " + word;
++      if (!row.empty() && measure(more) > width)
++      {
++        rows.push_back({i, row});
++        row = word;
++      }
++      else
++        row = more;
++      at = text.find_first_not_of(' ', end);
++    }
++    rows.push_back({i, at == 0 ? text : row});
++  }
++  return rows;
++}
++
++int NextRow(const std::vector<Row>& rows, int from, int way)
++{
++  for (int row = from + way; row >= 0 && row < static_cast<int>(rows.size()); row += way)
++    if (!rows[row].text.empty())
++      return row;
++  return from;
++}
++
++std::string Of(const CFileItem& song)
++{
++  static const auto known = std::make_shared<Known>();
++  const std::string path = FileOf(song);
++  const std::string own = song.HasMusicInfoTag() ? song.GetMusicInfoTag()->GetLyrics() : "";
++  if (path.empty())
++    return own;
++  {
++    std::scoped_lock lock(known->lock);
++    if (known->path == path)
++      return known->text;
++    known->path = path;
++    known->text = own;
++  }
++  CServiceBroker::GetJobManager()->Submit(
++      [path, own]
++      {
++        std::string text = TextOf(path);
++        if (text.empty() || (!own.empty() && Read(own).timed))
++          text = own;
++        if (text.empty())
++        {
++          CFileItem file(path, false);
++          MUSIC_INFO::CMusicInfoTag tag;
++          const std::unique_ptr<MUSIC_INFO::IMusicInfoTagLoader> loader{
++              MUSIC_INFO::CMusicInfoTagLoaderFactory::CreateLoader(file)};
++          if (loader && loader->Load(path, tag, nullptr))
++            text = tag.GetLyrics();
++        }
++        std::scoped_lock lock(known->lock);
++        if (known->path == path)
++          known->text = std::move(text);
++      },
++      CJob::PRIORITY_NORMAL);
++  return own;
++}
++} // namespace KODI::MUSIC::LYRICS
+diff --git a/xbmc/music/HadesLyrics.h b/xbmc/music/HadesLyrics.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a52e69d2b7f02798fafd85ca185bb9d4a5e48b3e
+--- /dev/null
++++ b/xbmc/music/HadesLyrics.h
+@@ -0,0 +1,64 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <functional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++class CFileItem;
++
++/*!
++ \brief The lyrics that a song carries: those written in its file, or those of a .lrc file of the
++ same name beside it. Nothing is asked to the internet.
++
++ They may say when each line is sung, as "[01:23.45]the line".
++ */
++namespace KODI::MUSIC::LYRICS
++{
++struct Line
++{
++  int at{-1}; //!< milliseconds from the start of the song, or -1 where they do not say when
++  std::string text;
++
++  bool operator==(const Line&) const = default;
++};
++
++struct Lyrics
++{
++  std::vector<Line> lines;
++  bool timed{false};
++};
++
++//! \brief The lines of a text, in the order in which they are sung
++Lyrics Read(std::string_view text);
++
++//! \brief The line that is sung at a time, or -1 before the first one
++int LineAt(const Lyrics& lyrics, int time);
++
++//! \brief A line of the screen: a long line of the song takes several
++struct Row
++{
++  int line{0};
++  std::string text;
++
++  bool operator==(const Row&) const = default;
++};
++std::vector<Row> Rows(const Lyrics& lyrics,
++                      float width,
++                      const std::function<float(const std::string&)>& measure);
++
++//! \brief The next row with words, up (-1) or down (1), or the same one where there is no other
++int NextRow(const std::vector<Row>& rows, int from, int way);
++
++/*!
++ \brief The text of what plays, or nothing while it is not known. The library does not keep the
++ lyrics, so the file is read again, once, in the background and only when somebody asks for them.
++ The application's thread.
++ */
++std::string Of(const CFileItem& song);
++} // namespace KODI::MUSIC::LYRICS
+diff --git a/xbmc/music/HadesMusicGround.cpp b/xbmc/music/HadesMusicGround.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2379f2fcf146a2effbeff08cb0dd94b799f167bd
+--- /dev/null
++++ b/xbmc/music/HadesMusicGround.cpp
+@@ -0,0 +1,100 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "HadesMusicGround.h"
++
++#include <algorithm>
++#include <string_view>
++
++namespace KODI::MUSIC
++{
++namespace
++{
++using namespace std::chrono_literals;
++
++constexpr auto EACH = 120s; // a picture, while the song goes on
++constexpr auto WAIT = 2s; // for those of the next song to be known, before the last one goes
++
++// "artist.fanart", "artist.fanart1", and "artist1.fanart" of the second one who sings
++bool IsGroundOf(std::string_view name, std::string_view who)
++{
++  const auto number = [&name]
++  { name.remove_prefix(std::min(name.find_first_not_of("0123456789"), name.size())); };
++
++  if (!name.starts_with(who))
++    return false;
++  name.remove_prefix(who.size());
++  number();
++  constexpr std::string_view KIND{".fanart"};
++  if (!name.starts_with(KIND))
++    return false;
++  name.remove_prefix(KIND.size());
++  number();
++  return name.empty();
++}
++} // unnamed namespace
++
++std::vector<std::string> GroundsOf(const std::map<std::string, std::string, std::less<>>& art,
++                                   const std::string& first)
++{
++  std::vector<std::string> pictures;
++  const auto add = [&pictures](const std::string& picture)
++  {
++    if (!picture.empty() && std::ranges::find(pictures, picture) == pictures.end())
++      pictures.push_back(picture);
++  };
++
++  // of a record of several, those of who sings and not those of whose record it is
++  for (const std::string_view who : {"artist", "albumartist"})
++  {
++    for (const auto& [name, picture] : art)
++      if (IsGroundOf(name, who))
++        add(picture);
++    if (!pictures.empty())
++      break;
++  }
++
++  if (!first.empty())
++  {
++    std::erase(pictures, first);
++    pictures.insert(pictures.begin(), first);
++  }
++  return pictures;
++}
++
++const std::string& CMusicGround::Picture(const std::string& song,
++                                         const std::vector<std::string>& pictures,
++                                         bool still,
++                                         Clock::time_point now)
++{
++  if (song != m_song)
++  {
++    m_song = song;
++    m_due = true;
++    m_since = now;
++  }
++
++  if (pictures.empty())
++  {
++    if (!m_due || now - m_since >= WAIT)
++      m_picture.clear();
++    return m_picture;
++  }
++
++  const auto seen = std::ranges::find(pictures, m_picture);
++  if (seen == pictures.end())
++  {
++    m_picture = pictures.front();
++    m_since = now;
++  }
++  else if (m_due || (!still && now - m_since >= EACH))
++  {
++    m_picture = seen + 1 == pictures.end() ? pictures.front() : *(seen + 1);
++    m_since = now;
++  }
++  m_due = false;
++  return m_picture;
++}
++} // namespace KODI::MUSIC
+diff --git a/xbmc/music/HadesMusicGround.h b/xbmc/music/HadesMusicGround.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d3d8d1111fc4ccdd611e40127a526bbe765a426
+--- /dev/null
++++ b/xbmc/music/HadesMusicGround.h
+@@ -0,0 +1,43 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <chrono>
++#include <map>
++#include <string>
++#include <vector>
++
++/*!
++ \brief The pictures behind the music. The library can keep several of an artist (fanart, fanart1,
++ fanart2...), and only the first one was ever seen.
++ */
++namespace KODI::MUSIC
++{
++using Clock = std::chrono::steady_clock;
++
++//! \brief The pictures of who sings: the one that Kodi takes by itself, and the others that there are
++std::vector<std::string> GroundsOf(const std::map<std::string, std::string, std::less<>>& art,
++                                   const std::string& first);
++
++//! \brief The one that is seen: another with each song, and while a song goes on
++class CMusicGround
++{
++public:
++  //! \param still: only with the song, for whom wants less to move
++  const std::string& Picture(const std::string& song,
++                             const std::vector<std::string>& pictures,
++                             bool still,
++                             Clock::time_point now);
++  //! \brief The screen of the music was opened: the one that there is stays its whole time
++  void Rest(Clock::time_point now) { m_since = now; }
++
++private:
++  std::string m_song;
++  std::string m_picture;
++  bool m_due{false}; //!< the song is another, and so has to be the picture
++  Clock::time_point m_since;
++};
++} // namespace KODI::MUSIC
+diff --git a/xbmc/music/HadesQueue.cpp b/xbmc/music/HadesQueue.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d56a9a30fad90d3f782bb7dc6e15af74ead03404
+--- /dev/null
++++ b/xbmc/music/HadesQueue.cpp
+@@ -0,0 +1,111 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "HadesQueue.h"
++
++#include <algorithm>
++
++namespace KODI::MUSIC::QUEUE
++{
++namespace
++{
++// At once: few enough for the rows that are seen to come first after each step
++constexpr size_t EACH = 12;
++// To say when it ends, the file of each song of a folder has to be read: not those of a whole disk
++constexpr int LONGEST = 500;
++} // unnamed namespace
++
++Part Beside(const Parts& parts, Part from, int way)
++{
++  const auto at = std::ranges::find(parts, from);
++  if (at == parts.end())
++    return Nearest(parts, from);
++  if (way < 0)
++    return at == parts.begin() ? from : *(at - 1);
++  return at + 1 == parts.end() ? from : *(at + 1);
++}
++
++Part Nearest(const Parts& parts, Part wanted)
++{
++  if (parts.empty() || std::ranges::find(parts, wanted) != parts.end())
++    return wanted;
++  // the queue is what is always there while something plays
++  return std::ranges::find(parts, Part::SONGS) != parts.end() ? Part::SONGS : parts.front();
++}
++
++Left LeftAfter(const std::vector<int>& seconds, int playing)
++{
++  Left left;
++  for (size_t row = playing < 0 ? 0 : playing + 1; row < seconds.size(); ++row)
++  {
++    ++left.songs;
++    if (seconds[row] <= 0)
++      left.seconds = -1;
++    else if (left.seconds >= 0)
++      left.seconds += seconds[row];
++  }
++  return left;
++}
++
++Can CanDo(int row, int playing, int count)
++{
++  if (row < 0 || row >= count)
++    return {};
++  return {.next = playing >= 0 && row != playing && row != playing + 1,
++          .up = row > 0,
++          .down = row + 1 < count,
++          .remove = row != playing};
++}
++
++std::vector<std::pair<int, int>> ToNext(int row, int playing)
++{
++  std::vector<std::pair<int, int>> swaps;
++  if (playing < 0)
++    return swaps;
++  // from before it, the one that plays goes up a place and leaves its own
++  for (; row < playing; ++row)
++    swaps.emplace_back(row, row + 1);
++  for (; row > playing + 1; --row)
++    swaps.emplace_back(row, row - 1);
++  return swaps;
++}
++
++std::vector<int> ToAsk(int top,
++                       int page,
++                       int count,
++                       int playing,
++                       const std::function<bool(int)>& known,
++                       const std::function<bool(int)>& timed)
++{
++  std::vector<int> rows;
++  for (const int from : {top, top + page, top - page})
++    for (int row = std::max(0, from); row < std::min(count, from + page); ++row)
++      if (rows.size() < EACH && !known(row))
++        rows.push_back(row);
++  if (!rows.empty())
++    return rows;
++
++  for (int row = playing + 1; row < count && row <= playing + LONGEST; ++row)
++    if (rows.size() < EACH && !known(row) && !timed(row))
++      rows.push_back(row);
++  return rows;
++}
++
++std::string Told(const std::vector<std::pair<std::string, std::string>>& paragraphs)
++{
++  std::string text;
++  for (const auto& [heading, told] : paragraphs)
++  {
++    if (told.empty())
++      continue;
++    if (!text.empty())
++      text += "[CR][CR]";
++    if (!heading.empty())
++      text += "[COLOR white]" + heading + "[/COLOR][CR]";
++    text += told;
++  }
++  return text;
++}
++} // namespace KODI::MUSIC::QUEUE
+diff --git a/xbmc/music/HadesQueue.h b/xbmc/music/HadesQueue.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fabc108c56db38dc66da1f80550cd5622b3a4db2
+--- /dev/null
++++ b/xbmc/music/HadesQueue.h
+@@ -0,0 +1,75 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <functional>
++#include <string>
++#include <utility>
++#include <vector>
++
++/*!
++ \brief The sheet beside the cover of the song that plays: what is in it, and what its queue says
++ (music/dialogs/GUIDialogHadesQueue.h). Nothing here knows of Kodi.
++ */
++namespace KODI::MUSIC::QUEUE
++{
++//! \brief The parts of the sheet, in the order in which the arrows go through them
++enum class Part
++{
++  LYRICS,
++  SONGS, //!< the queue
++  ARTIST, //!< more of who sings, of the library
++  ABOUT, //!< what the library tells of the record and of who sings
++};
++//! \brief Those that have something, in their order
++using Parts = std::vector<Part>;
++
++//! \brief The part beside one, or the same one at the ends
++Part Beside(const Parts& parts, Part from, int way);
++//! \brief The part to show where the one that was asked for may have nothing
++Part Nearest(const Parts& parts, Part wanted);
++
++struct Left
++{
++  int songs{0}; //!< after the one that plays
++  int seconds{0}; //!< what they last, or -1 while the length of one of them is not known
++
++  bool operator==(const Left&) const = default;
++};
++//! \param playing: the row of the song that plays, or -1
++Left LeftAfter(const std::vector<int>& seconds, int playing);
++
++//! \brief What can be done with a song of the queue
++struct Can
++{
++  bool next{false};
++  bool up{false};
++  bool down{false};
++  bool remove{false};
++
++  bool operator==(const Can&) const = default;
++};
++Can CanDo(int row, int playing, int count);
++
++//! \brief The songs that change places, two by two, for one to be the next that plays
++std::vector<std::pair<int, int>> ToNext(int row, int playing);
++
++/*!
++ \brief The rows whose picture and texts are asked for next: those that are seen, the page that
++ comes, the one before, and then the songs whose length is still to be known
++ \param known: whether nothing has to be asked of a row
++ \param timed: whether the length of a song is known
++ */
++std::vector<int> ToAsk(int top,
++                       int page,
++                       int count,
++                       int playing,
++                       const std::function<bool(int)>& known,
++                       const std::function<bool(int)>& timed);
++
++//! \brief A text of paragraphs, each with its heading, and without those that have nothing to tell
++std::string Told(const std::vector<std::pair<std::string, std::string>>& paragraphs);
++} // namespace KODI::MUSIC::QUEUE
+diff --git a/xbmc/music/dialogs/CMakeLists.txt b/xbmc/music/dialogs/CMakeLists.txt
+index 40b6e90399453b9a8dbbcf754940332308c2ca7a..aa9440eeb08b49d1286fd8bf9188332e63e818d2 100644
+--- a/xbmc/music/dialogs/CMakeLists.txt
++++ b/xbmc/music/dialogs/CMakeLists.txt
+@@ -1,10 +1,14 @@
+-set(SOURCES GUIDialogInfoProviderSettings.cpp
++set(SOURCES GUIDialogHadesLyrics.cpp
++            GUIDialogHadesQueue.cpp
++            GUIDialogInfoProviderSettings.cpp
+             GUIDialogMusicInfo.cpp
+             GUIDialogMusicOSD.cpp
+             GUIDialogSongInfo.cpp
+             GUIDialogVisualisationPresetList.cpp)
+ 
+-set(HEADERS GUIDialogInfoProviderSettings.h
++set(HEADERS GUIDialogHadesLyrics.h
++            GUIDialogHadesQueue.h
++            GUIDialogInfoProviderSettings.h
+             GUIDialogMusicInfo.h
+             GUIDialogMusicOSD.h
+             GUIDialogSongInfo.h
+diff --git a/xbmc/music/dialogs/GUIDialogHadesLyrics.cpp b/xbmc/music/dialogs/GUIDialogHadesLyrics.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c5416635f062b09cc7026facccaae74e34d348a
+--- /dev/null
++++ b/xbmc/music/dialogs/GUIDialogHadesLyrics.cpp
+@@ -0,0 +1,286 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "GUIDialogHadesLyrics.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "GUIInfoManager.h"
++#include "ServiceBroker.h"
++#include "application/Application.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUILabelControl.h"
++#include "guilib/GUIMessage.h"
++#include "guilib/GUIScrollBarControl.h"
++#include "guilib/GUITextLayout.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "guilib/guiinfo/GUIInfoLabels.h"
++#include "input/actions/Action.h"
++#include "input/actions/ActionIDs.h"
++#include "input/mouse/MouseEvent.h"
++#include "music/dialogs/GUIDialogHadesQueue.h"
++#include "utils/CharsetConverter.h"
++#include "utils/Variant.h"
++
++#include <algorithm>
++#include <functional>
++
++using namespace KODI::MUSIC;
++
++namespace
++{
++constexpr int ID_LINES = 50;
++constexpr int ID_PAGE = 60;
++constexpr int ID_MEASURE = 52;
++constexpr int ID_OUTSIDE = 53;
++// How many lines are seen before the one that is sung
++constexpr int BEFORE = 3;
++// A line is read before it is sung
++constexpr int AHEAD_MS = 200;
++constexpr auto BACK_TO_IT = std::chrono::seconds(5);
++constexpr auto LOOK = std::chrono::milliseconds(500);
++} // namespace
++
++CGUIDialogHadesLyrics::CGUIDialogHadesLyrics()
++  : CGUIDialog(WINDOW_DIALOG_HADES_LYRICS, "DialogHadesLyrics.xml"),
++    m_items(std::make_unique<CFileItemList>())
++{
++  m_loadType = KEEP_IN_MEMORY;
++}
++
++CGUIDialogHadesLyrics::~CGUIDialogHadesLyrics() = default;
++
++void CGUIDialogHadesLyrics::OnInitWindow()
++{
++  m_song.clear();
++  m_text.clear();
++  Fill({});
++  m_looked = {};
++  SetProperty("Hades.Sheet.Part", "lyrics");
++  if (auto* queue =
++          CServiceBroker::GetGUI()->GetWindowManager().GetDialog(WINDOW_DIALOG_HADES_QUEUE))
++    queue->Close();
++  CGUIDialog::OnInitWindow();
++}
++
++void CGUIDialogHadesLyrics::OnDeinitWindow(int nextWindowID)
++{
++  CGUIDialog::OnDeinitWindow(nextWindowID);
++  Fill({});
++}
++
++void CGUIDialogHadesLyrics::Fill(const std::string& text)
++{
++  m_text = text;
++  m_lyrics = LYRICS::Read(text);
++  m_line = -2;
++  Browse(false);
++  float width = 0.0f;
++  std::function<float(const std::string&)> measure = [](const std::string&) { return 0.0f; };
++  if (auto* control = dynamic_cast<CGUILabelControl*>(GetControl(ID_MEASURE)))
++  {
++    width = control->GetWidth();
++    measure = [font = control->GetLabelInfo().font](const std::string& line)
++    {
++      std::wstring wide;
++      CCharsetConverter::utf8ToW(line, wide, false);
++      return CGUITextLayout(font, false).GetTextWidth(wide);
++    };
++  }
++  m_rows = LYRICS::Rows(m_lyrics, width, measure);
++  m_items->Clear();
++  for (const auto& row : m_rows)
++    m_items->Add(std::make_shared<CFileItem>(row.text));
++  SetProperty("Hades.Lyrics.Any", m_rows.empty() ? "" : "true");
++  SetProperty("Hades.Lyrics.Timed", m_lyrics.timed ? "true" : "");
++  CGUIMessage message(GUI_MSG_LABEL_BIND, GetID(), ID_LINES, 0, 0, m_items.get());
++  OnMessage(message);
++}
++
++int CGUIDialogHadesLyrics::RowOf(int line) const
++{
++  for (size_t i = 0; i < m_rows.size(); ++i)
++    if (m_rows[i].line == line)
++      return static_cast<int>(i);
++  return 0;
++}
++
++int CGUIDialogHadesLyrics::Selected()
++{
++  CGUIMessage message(GUI_MSG_ITEM_SELECTED, GetID(), ID_LINES);
++  OnMessage(message);
++  return message.GetParam1();
++}
++
++// Its bar knows where the list is, also after a finger or the wheel moved it.
++int CGUIDialogHadesLyrics::Top()
++{
++  const auto* bar = dynamic_cast<GUIScrollBarControl*>(GetControl(ID_PAGE));
++  return bar ? bar->GetValue() : 0;
++}
++
++void CGUIDialogHadesLyrics::ScrollTo(int row)
++{
++  CGUIMessage message(GUI_MSG_PAGE_CHANGE, ID_PAGE, ID_LINES, std::max(0, row));
++  OnMessage(message);
++}
++
++void CGUIDialogHadesLyrics::Browse(bool browse)
++{
++  m_browse = browse;
++  m_moved = Clock::now();
++  SetProperty("Hades.Lyrics.Browse", browse && m_lyrics.timed ? "true" : "");
++}
++
++void CGUIDialogHadesLyrics::Follow(int line)
++{
++  if (line != m_line)
++  {
++    m_line = line;
++    for (size_t i = 0; i < m_rows.size(); ++i)
++      m_items->Get(static_cast<int>(i))
++          ->SetProperty("Lyrics.Now", m_rows[i].line == line ? "true" : "");
++    if (!m_browse)
++      ScrollTo(RowOf(line) - BEFORE);
++  }
++  if (m_browse && Clock::now() - m_moved > BACK_TO_IT)
++  {
++    Browse(false);
++    ScrollTo(RowOf(line) - BEFORE);
++  }
++}
++
++void CGUIDialogHadesLyrics::FrameMove()
++{
++  // The music screen leaves when the music ends. Between two songs there is a moment without any.
++  if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() != WINDOW_VISUALISATION)
++  {
++    Close();
++    return;
++  }
++  if (!CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlayingAudio())
++  {
++    CGUIDialog::FrameMove();
++    return;
++  }
++  // The other parts of the sheet
++  if (const auto now = Clock::now(); now - m_looked >= LOOK)
++  {
++    m_looked = now;
++    CGUIDialogHadesQueue::Parts();
++  }
++  // (those of a file beside it come a moment later)
++  const std::string text =
++      CServiceBroker::GetGUI()->GetInfoManager().GetLabel(MUSICPLAYER_LYRICS, GetID());
++  if (const std::string song = g_application.CurrentFileItem().GetDynPath();
++      song != m_song || text != m_text)
++  {
++    m_song = song;
++    Fill(text);
++  }
++  if (m_lyrics.timed)
++    Follow(LYRICS::LineAt(m_lyrics, static_cast<int>(g_application.GetTime() * 1000) + AHEAD_MS));
++  CGUIDialog::FrameMove();
++}
++
++// The song goes on from a line.
++bool CGUIDialogHadesLyrics::GoTo(int row)
++{
++  if (!m_lyrics.timed || row < 0 || row >= static_cast<int>(m_rows.size()))
++    return false;
++  g_application.SeekTime(m_lyrics.lines[m_rows[row].line].at / 1000.0);
++  Browse(false);
++  return true;
++}
++
++bool CGUIDialogHadesLyrics::OnAction(const CAction& action)
++{
++  const int id = action.GetID();
++  switch (id)
++  {
++    case ACTION_MOVE_UP:
++    case ACTION_MOVE_DOWN:
++      if (m_rows.empty())
++        // As on the music screen, that is what is seen
++        return g_application.OnAction(
++            CAction(id == ACTION_MOVE_UP ? ACTION_NEXT_ITEM : ACTION_PREV_ITEM));
++      if (!m_lyrics.timed)
++      {
++        ScrollTo(Top() + (id == ACTION_MOVE_UP ? -1 : 1));
++        return true;
++      }
++      if (!m_browse)
++      {
++        // From the line that is sung on
++        CGUIMessage message(GUI_MSG_ITEM_SELECT, GetID(), ID_LINES, RowOf(m_line));
++        OnMessage(message);
++        SET_CONTROL_FOCUS(ID_LINES, 0);
++      }
++      Browse(true);
++      {
++        // There is nothing to choose between two verses
++        const int way = id == ACTION_MOVE_UP ? -1 : 1;
++        const int from = Selected();
++        for (int row = LYRICS::NextRow(m_rows, from, way); row != from; row -= way)
++          CGUIDialog::OnAction(action);
++      }
++      return true;
++    case ACTION_PAGE_UP:
++    case ACTION_PAGE_DOWN:
++      Browse(true);
++      break;
++    case ACTION_MOVE_LEFT:
++    case ACTION_MOVE_RIGHT:
++      if (!m_rows.empty() &&
++          CGUIDialogHadesQueue::Turn(QUEUE::Part::LYRICS, id == ACTION_MOVE_LEFT ? -1 : 1))
++        return true;
++      // As on the music screen: it is what is seen, or the skin has only the lyrics
++      return g_application.OnAction(
++          CAction(id == ACTION_MOVE_LEFT ? ACTION_STEP_BACK : ACTION_STEP_FORWARD));
++    case ACTION_SELECT_ITEM:
++      if (!m_browse || !m_lyrics.timed)
++      {
++        CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_DIALOG_MUSIC_OSD);
++        return true;
++      }
++      break;
++    default:
++      break;
++  }
++  return CGUIDialog::OnAction(action);
++}
++
++EVENT_RESULT CGUIDialogHadesLyrics::SendMouseEvent(const CPoint& point,
++                                                   const KODI::MOUSE::CMouseEvent& event)
++{
++  // The wheel and a finger that drags them: they are being read by hand
++  if (event.m_id == ACTION_MOUSE_WHEEL_UP || event.m_id == ACTION_MOUSE_WHEEL_DOWN ||
++      event.m_id == ACTION_GESTURE_PAN)
++    Browse(true);
++  return CGUIDialog::SendMouseEvent(point, event);
++}
++
++bool CGUIDialogHadesLyrics::OnMessage(CGUIMessage& message)
++{
++  if (message.GetMessage() == GUI_MSG_CLICKED)
++  {
++    if (message.GetSenderId() == ID_OUTSIDE)
++    {
++      CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_DIALOG_MUSIC_OSD);
++      return true;
++    }
++    if (message.GetSenderId() == ID_LINES && (message.GetParam1() == ACTION_SELECT_ITEM ||
++                                              message.GetParam1() == ACTION_MOUSE_LEFT_CLICK))
++    {
++      return GoTo(Selected());
++    }
++    if (CGUIDialogHadesQueue::Clicked(QUEUE::Part::LYRICS, message.GetSenderId()))
++      return true;
++  }
++  return CGUIDialog::OnMessage(message);
++}
+diff --git a/xbmc/music/dialogs/GUIDialogHadesLyrics.h b/xbmc/music/dialogs/GUIDialogHadesLyrics.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9418d1199581a6e94c0f35f23ec5c2bcc6963577
+--- /dev/null
++++ b/xbmc/music/dialogs/GUIDialogHadesLyrics.h
+@@ -0,0 +1,59 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "guilib/GUIDialog.h"
++#include "music/HadesLyrics.h"
++
++#include <chrono>
++#include <memory>
++#include <string>
++#include <vector>
++
++class CFileItemList;
++
++/*!
++ \brief The lyrics that the song carries (music/HadesLyrics.h), over the music screen. With the time
++ of each line they go with the song, and a line that is chosen is where the song goes on; without
++ it, they are read by hand.
++ */
++class CGUIDialogHadesLyrics : public CGUIDialog
++{
++public:
++  CGUIDialogHadesLyrics();
++  ~CGUIDialogHadesLyrics() override;
++
++  bool OnAction(const CAction& action) override;
++  bool OnMessage(CGUIMessage& message) override;
++  void FrameMove() override;
++
++protected:
++  void OnInitWindow() override;
++  void OnDeinitWindow(int nextWindowID) override;
++  EVENT_RESULT SendMouseEvent(const CPoint& point, const KODI::MOUSE::CMouseEvent& event) override;
++
++private:
++  using Clock = std::chrono::steady_clock;
++
++  void Fill(const std::string& text);
++  void Follow(int line);
++  int Top();
++  void ScrollTo(int row);
++  void Browse(bool browse);
++  bool GoTo(int row);
++  int RowOf(int line) const;
++  int Selected();
++
++  std::string m_song;
++  std::string m_text;
++  KODI::MUSIC::LYRICS::Lyrics m_lyrics;
++  std::vector<KODI::MUSIC::LYRICS::Row> m_rows;
++  std::unique_ptr<CFileItemList> m_items;
++  int m_line{-2}; //!< the one that is sung
++  bool m_browse{false}; //!< it is being read by hand
++  Clock::time_point m_moved;
++  Clock::time_point m_looked;
++};
+diff --git a/xbmc/music/dialogs/GUIDialogHadesQueue.cpp b/xbmc/music/dialogs/GUIDialogHadesQueue.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ecbd993657d4604d3f1096927c5725d0b83b8aa
+--- /dev/null
++++ b/xbmc/music/dialogs/GUIDialogHadesQueue.cpp
+@@ -0,0 +1,866 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "GUIDialogHadesQueue.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "GUIInfoManager.h"
++#include "GUIUserMessages.h"
++#include "PartyModeManager.h"
++#include "PlayListPlayer.h"
++#include "ServiceBroker.h"
++#include "XBDateTime.h"
++#include "addons/Skin.h"
++#include "application/Application.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "dialogs/GUIDialogContextMenu.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIMessage.h"
++#include "guilib/GUIScrollBarControl.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "guilib/guiinfo/GUIInfoLabels.h"
++#include "input/actions/Action.h"
++#include "input/actions/ActionIDs.h"
++#include "jobs/JobManager.h"
++#include "music/Artist.h"
++#include "music/MusicDatabase.h"
++#include "music/MusicThumbLoader.h"
++#include "music/MusicUtils.h"
++#include "music/tags/MusicInfoTag.h"
++#include "playlists/PlayList.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/SortUtils.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/Variant.h"
++
++#include <algorithm>
++#include <atomic>
++#include <optional>
++#include <unordered_map>
++
++using namespace KODI;
++using namespace KODI::MUSIC;
++using QUEUE::Part;
++
++// What a list shows of a song or a record: light, and drawn from the one that it is of
++struct CGUIDialogHadesQueue::Row
++{
++  std::shared_ptr<CFileItem> song; //!< of the queue or of the library, which is not touched
++  std::shared_ptr<CFileItem> item;
++  bool ofArtist{false}; //!< in the list of an artist, where nobody needs his name
++  int seconds{0};
++  bool known{false}; //!< there is nothing else to look for
++};
++
++// The rows that are being looked for. The job has copies of its own, and is read when it is done
++struct CGUIDialogHadesQueue::Asked
++{
++  std::atomic<bool> done{false};
++  std::vector<std::pair<std::shared_ptr<Row>, std::shared_ptr<CFileItem>>> songs;
++};
++
++struct CGUIDialogHadesQueue::Artist
++{
++  std::atomic<bool> done{false};
++  int id{-1};
++  std::string name;
++  CFileItemList items; //!< the records, and then the songs
++};
++
++namespace
++{
++constexpr int ID_SONGS = 50;
++constexpr int ID_MORE = 51;
++constexpr int ID_OUTSIDE = 53;
++constexpr int ID_ABOUT = 54;
++constexpr int ID_PAGE_SONGS = 60;
++constexpr int ID_PAGE_MORE = 65;
++constexpr int ID_PAGE_ABOUT = 66;
++// The row of the parts, in the order of QUEUE::Part, in the window of the lyrics as well
++constexpr int ID_PARTS = 71;
++constexpr int PARTS = 4;
++constexpr const char* NAMES[PARTS] = {"lyrics", "queue", "artist", "about"};
++
++constexpr int PAGE = 6;
++constexpr int MOST_SONGS = 500;
++constexpr auto LOOK = std::chrono::milliseconds(500);
++
++// More of who sings: asked for once for each one, and kept for the next time that the sheet is opened
++std::shared_ptr<CGUIDialogHadesQueue::Artist> g_artist;
++std::shared_ptr<CGUIDialogHadesQueue::Artist> g_asked;
++std::string g_who; //!< of whom it was asked last
++// What is being read stays there until it is left, also when the next song is of somebody else
++std::optional<Part> g_reading;
++
++std::string Localized(uint32_t code)
++{
++  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(code);
++}
++
++// On the thread that changes it, for as long as that thread does nothing else
++const CFileItem* Song()
++{
++  std::shared_ptr<const CFileItem> hold;
++  const CFileItem* song = CServiceBroker::GetGUI()->GetInfoManager().GetCurrentItem(hold);
++  return song && song->HasMusicInfoTag() ? song : nullptr;
++}
++
++// Of the row of the queue that plays, or -1 for what plays without it
++int Playing()
++{
++  const auto& player = CServiceBroker::GetPlaylistPlayer();
++  return player.GetCurrentPlaylist() == PLAYLIST::Id::TYPE_MUSIC ? player.GetCurrentItemIdx() : -1;
++}
++
++void Look(CGUIDialogHadesQueue::Artist& artist, int song, const std::string& name)
++{
++  CMusicDatabase library;
++  if (!library.Open())
++    return;
++  CArtist who;
++  if (song > 0)
++  {
++    if (!library.GetArtistFromSong(song, who))
++      return;
++  }
++  else if (const int id = library.GetArtistByName(name);
++           id <= 0 || !library.GetArtist(id, who, false))
++    return;
++
++  const auto articles = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++                            CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING)
++                            ? SortAttributeIgnoreArticle
++                            : SortAttributeNone;
++  SortDescription newest;
++  newest.sortBy = SortBy::YEAR;
++  newest.sortOrder = SortOrder::DESCENDING;
++  SortDescription byName;
++  byName.sortBy = SortBy::TITLE;
++  byName.sortOrder = SortOrder::ASCENDING;
++  byName.sortAttributes = articles;
++  byName.limitEnd = MOST_SONGS;
++
++  CFileItemList songs;
++  library.GetSongsNav("musicdb://songs/", songs, byName, -1, who.idArtist, -1);
++  // the one that plays is no more of anybody
++  if (songs.Size() < 2)
++    return;
++  library.GetAlbumsNav("musicdb://albums/", artist.items, newest, -1, who.idArtist);
++  artist.items.Append(songs);
++  artist.id = who.idArtist;
++  artist.name = who.strArtist;
++}
++
++// The song may be of another artist, and then what there is of him is asked for
++void AskArtist(const CFileItem& song)
++{
++  if (g_asked && g_asked->done)
++  {
++    // (the library may have more of the same one than before)
++    if (!g_artist || g_artist->id != g_asked->id || g_artist->items.Size() != g_asked->items.Size())
++      g_artist = g_asked;
++    g_asked.reset();
++  }
++
++  const auto* tag = song.GetMusicInfoTag();
++  const int id = tag->GetType() == MediaTypeSong ? tag->GetDatabaseId() : -1;
++  const std::string name = tag->GetArtist().empty() ? "" : tag->GetArtist().front();
++  const std::string who = id > 0 ? "#" + std::to_string(id) : name;
++  if (who == g_who || g_asked)
++    return;
++  g_who = who;
++  g_asked = std::make_shared<CGUIDialogHadesQueue::Artist>();
++  CServiceBroker::GetJobManager()->Submit(
++      [asked = g_asked, id, name]
++      {
++        if (id > 0 || !name.empty())
++          Look(*asked, id, name);
++        asked->done = true;
++      },
++      CJob::PRIORITY_NORMAL);
++}
++
++std::string About(const CFileItem& song)
++{
++  const auto* tag = song.GetMusicInfoTag();
++  const auto text = [&song](const char* name) { return song.GetProperty(name).asString(); };
++  std::string record = tag->GetAlbum();
++  if (!tag->GetYearString().empty() && !record.empty())
++    record += "    " + tag->GetYearString();
++  return QUEUE::Told({{record, text("album_description")},
++                      {tag->GetArtistString(), text("artist_description")}});
++}
++
++// What a row says of a song or of a record
++void Draw(CGUIDialogHadesQueue::Row& row, const CFileItem& from)
++{
++  std::string title = from.GetLabel();
++  std::string second;
++  std::string right;
++  const bool record = from.IsFolder();
++  const auto* tag = from.HasMusicInfoTag() ? from.GetMusicInfoTag() : nullptr;
++  if (tag && !record)
++  {
++    if (!tag->GetTitle().empty())
++      title = tag->GetTitle();
++    second = row.ofArtist ? tag->GetAlbum() : tag->GetArtistString();
++    if (second.empty())
++      second = tag->GetAlbum();
++    row.seconds = tag->GetDuration();
++    if (row.seconds > 0)
++      right = StringUtils::SecondsToTimeString(row.seconds);
++  }
++  else if (record)
++  {
++    second = Localized(558); // "Album"
++    right = tag ? tag->GetYearString() : "";
++  }
++  if (title.empty())
++    title = URIUtils::GetFileName(from.GetPath());
++
++  row.item->SetLabel(title);
++  row.item->SetLabel2(right);
++  row.item->SetProperty("Hades.Second", second);
++  row.item->SetArt("thumb", from.GetArt("thumb"));
++  row.known = tag && (tag->Loaded() || record) && from.HasArt("thumb");
++}
++
++// What a menu says at its top, as those of the lists: whose it is, with its cover
++std::shared_ptr<CFileItem> Named(const CGUIDialogHadesQueue::Row& row)
++{
++  auto named = std::make_shared<CFileItem>(*row.song);
++  named->SetLabel(row.item->GetLabel());
++  named->SetArt("thumb", row.item->GetArt("thumb"));
++  return named;
++}
++} // unnamed namespace
++
++CGUIDialogHadesQueue::CGUIDialogHadesQueue()
++  : CGUIDialog(WINDOW_DIALOG_HADES_QUEUE, "DialogHadesQueue.xml"),
++    m_songs{ID_SONGS, ID_PAGE_SONGS, {}, std::make_unique<CFileItemList>()},
++    m_more{ID_MORE, ID_PAGE_MORE, {}, std::make_unique<CFileItemList>()}
++{
++  m_loadType = KEEP_IN_MEMORY;
++}
++
++CGUIDialogHadesQueue::~CGUIDialogHadesQueue() = default;
++
++QUEUE::Parts CGUIDialogHadesQueue::Parts()
++{
++  QUEUE::Parts parts;
++  std::string about;
++  if (const CFileItem* song = Song())
++  {
++    AskArtist(*song);
++    auto& info = CServiceBroker::GetGUI()->GetInfoManager();
++    if (!info.GetLabel(MUSICPLAYER_LYRICS, WINDOW_DIALOG_HADES_QUEUE).empty())
++      parts.push_back(Part::LYRICS);
++    about = !song->GetProperty("artist_description").asString().empty()  ? "artist"
++            : !song->GetProperty("album_description").asString().empty() ? "album"
++                                                                         : "";
++  }
++  if (CServiceBroker::GetPlaylistPlayer().GetPlaylist(PLAYLIST::Id::TYPE_MUSIC).size() > 0)
++    parts.push_back(Part::SONGS);
++  if ((g_artist && g_artist->id > 0) || g_reading == Part::ARTIST)
++    parts.push_back(Part::ARTIST);
++  if (!about.empty() || g_reading == Part::ABOUT)
++    parts.push_back(Part::ABOUT);
++
++  if (auto* screen = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_VISUALISATION))
++  {
++    for (int i = 0; i < PARTS; ++i)
++    {
++      const std::string name = std::string("Hades.Music.") + NAMES[i];
++      const bool there = std::ranges::find(parts, static_cast<Part>(i)) != parts.end();
++      if (there && static_cast<Part>(i) == Part::ABOUT && about.empty())
++        continue;
++      const std::string value = !there ? "" : static_cast<Part>(i) == Part::ABOUT ? about : "true";
++      if (screen->GetProperty(name).asString() != value)
++        screen->SetProperty(name, value);
++    }
++  }
++  return parts;
++}
++
++bool CGUIDialogHadesQueue::Show(Part from, Part to)
++{
++  if (from == to)
++    return true;
++  auto* gui = CServiceBroker::GetGUI();
++  auto& windows = gui->GetWindowManager();
++  if (from != Part::LYRICS && to != Part::LYRICS)
++  {
++    if (auto* sheet = windows.GetWindow<CGUIDialogHadesQueue>(WINDOW_DIALOG_HADES_QUEUE))
++      sheet->Set(to);
++    return true;
++  }
++
++  const bool lyrics = to == Part::LYRICS;
++  auto* window =
++      windows.GetDialog(lyrics ? WINDOW_DIALOG_HADES_LYRICS : WINDOW_DIALOG_HADES_QUEUE);
++  const auto skin = gui->GetSkinInfo();
++  if (!window || !skin ||
++      !skin->HasSkinFile(lyrics ? "DialogHadesLyrics.xml" : "DialogHadesQueue.xml"))
++    return false;
++  // It closes this one as it opens. ActivateWindow() would only come back when it is closed itself,
++  // and going from one part to another would leave one inside the other each time.
++  window->Open(false, NAMES[static_cast<int>(to)]);
++  return true;
++}
++
++bool CGUIDialogHadesQueue::Turn(Part from, int way)
++{
++  return Show(from, QUEUE::Beside(Parts(), from, way));
++}
++
++bool CGUIDialogHadesQueue::Clicked(Part from, int control)
++{
++  const int part = control - ID_PARTS;
++  if (part < 0 || part >= PARTS)
++    return false;
++  Show(from, static_cast<Part>(part));
++  return true;
++}
++
++void CGUIDialogHadesQueue::Tell(const std::string& name, const std::string& value)
++{
++  if (GetProperty(name).asString() != value)
++    SetProperty(name, value);
++}
++
++void CGUIDialogHadesQueue::OnInitWindow()
++{
++  m_playing = -2;
++  m_told = {};
++  m_looked = Clock::now();
++  g_who.clear();
++  if (auto* lyrics =
++          CServiceBroker::GetGUI()->GetWindowManager().GetDialog(WINDOW_DIALOG_HADES_LYRICS))
++    lyrics->Close();
++  Set(QUEUE::Nearest(Parts(), m_part));
++  CGUIDialog::OnInitWindow();
++  FillSongs();
++}
++
++void CGUIDialogHadesQueue::OnDeinitWindow(int nextWindowID)
++{
++  CGUIDialog::OnDeinitWindow(nextWindowID);
++  g_reading.reset();
++  m_asked.reset();
++  m_artist.reset();
++  for (List* list : {&m_songs, &m_more})
++  {
++    list->rows.clear();
++    Bind(*list, 0);
++  }
++}
++
++void CGUIDialogHadesQueue::Set(Part part)
++{
++  m_part = part;
++  g_reading.reset();
++  if (part == Part::ARTIST || part == Part::ABOUT)
++    g_reading = part;
++  if (part == Part::ARTIST)
++    FillArtist();
++  if (part == Part::ABOUT)
++  {
++    const CFileItem* song = Song();
++    Tell("Hades.Sheet.Text", song ? About(*song) : "");
++  }
++  Tell("Hades.Sheet.Artist", m_artist ? m_artist->name : "");
++  Tell("Hades.Sheet.Part", NAMES[static_cast<int>(part)]);
++}
++
++// The list keeps its place and the row that has the focus
++void CGUIDialogHadesQueue::Bind(List& list, int row)
++{
++  list.items->Clear();
++  for (const auto& each : list.rows)
++    list.items->Add(each->item);
++  CGUIMessage message(GUI_MSG_LABEL_BIND, GetID(), list.control, row, 0, list.items.get());
++  OnMessage(message);
++}
++
++int CGUIDialogHadesQueue::Selected(const List& list)
++{
++  CGUIMessage message(GUI_MSG_ITEM_SELECTED, GetID(), list.control);
++  OnMessage(message);
++  return message.GetParam1();
++}
++
++void CGUIDialogHadesQueue::Select(const List& list, int row)
++{
++  CGUIMessage message(GUI_MSG_ITEM_SELECT, GetID(), list.control, row);
++  OnMessage(message);
++}
++
++int CGUIDialogHadesQueue::Top(const List& list)
++{
++  const auto* bar = dynamic_cast<GUIScrollBarControl*>(GetControl(list.page));
++  return bar ? bar->GetValue() : 0;
++}
++
++int CGUIDialogHadesQueue::RowOf(const List& list, const std::shared_ptr<Row>& row) const
++{
++  const auto at = std::ranges::find(list.rows, row);
++  return at == list.rows.end() ? -1 : static_cast<int>(at - list.rows.begin());
++}
++
++/*
++ The queue as it is now. What was already known of a song stays, so that thousands of them cost
++ nothing when one is moved, and the focus stays on its song.
++ */
++void CGUIDialogHadesQueue::FillSongs()
++{
++  const auto songs =
++      CServiceBroker::GetPlaylistPlayer().GetPlaylist(PLAYLIST::Id::TYPE_MUSIC).GetItems();
++  if (std::ranges::equal(songs, m_songs.rows, {}, {}, [](const auto& row) { return row->song; }))
++    return;
++
++  const int before = Selected(m_songs);
++  std::shared_ptr<Row> focused;
++  if (before >= 0 && before < static_cast<int>(m_songs.rows.size()) && before != m_playing)
++    focused = m_songs.rows[before];
++
++  std::unordered_map<const CFileItem*, std::shared_ptr<Row>> known;
++  for (const auto& row : m_songs.rows)
++    known.emplace(row->song.get(), row);
++  m_songs.rows.clear();
++  m_songs.rows.reserve(songs.size());
++  for (const auto& song : songs)
++  {
++    // (the same song may be there twice, and each time is a row)
++    if (const auto at = known.extract(song.get()); !at.empty())
++    {
++      m_songs.rows.push_back(at.mapped());
++      continue;
++    }
++    auto row = std::make_shared<Row>();
++    row->song = song;
++    row->item = std::make_shared<CFileItem>();
++    Draw(*row, *song);
++    m_songs.rows.push_back(std::move(row));
++  }
++
++  // what plays may be another row, and all of them say whether they were heard
++  const bool follow = !focused;
++  m_playing = -2;
++  Bind(m_songs, 0);
++  Mark(Playing());
++  int row = follow ? std::max(0, m_playing) : RowOf(m_songs, focused);
++  if (row < 0) // it is gone: the one that came into its place
++    row = std::min(before, static_cast<int>(m_songs.rows.size()) - 1);
++  Select(m_songs, row);
++}
++
++void CGUIDialogHadesQueue::FillArtist()
++{
++  if (!g_artist || m_artist == g_artist)
++    return;
++  m_artist = g_artist;
++  m_more.rows.clear();
++  for (int i = 0; i < m_artist->items.Size(); ++i)
++  {
++    auto row = std::make_shared<Row>();
++    row->song = m_artist->items[i];
++    row->item = std::make_shared<CFileItem>();
++    row->ofArtist = true;
++    Draw(*row, *row->song);
++    m_more.rows.push_back(std::move(row));
++  }
++  Bind(m_more, 0);
++  Select(m_more, 0);
++}
++
++// Which one plays, and which were heard
++void CGUIDialogHadesQueue::Mark(int playing)
++{
++  if (playing == m_playing)
++    return;
++  const bool follow = Selected(m_songs) == m_playing;
++  m_playing = playing;
++  for (int i = 0; i < static_cast<int>(m_songs.rows.size()); ++i)
++  {
++    const char* state = i == playing ? "now" : i < playing ? "past" : "";
++    if (auto& item = *m_songs.rows[i]->item; item.GetProperty("Hades.State").asString() != state)
++      item.SetProperty("Hades.State", state);
++  }
++  if (follow && playing >= 0)
++    Select(m_songs, playing);
++  m_told = {};
++}
++
++// How many songs are left, and when the last one ends. A queue that starts again has neither
++void CGUIDialogHadesQueue::TellLeft(int playing)
++{
++  const auto now = Clock::now();
++  if (now - m_told < std::chrono::seconds(1))
++    return;
++  m_told = now;
++
++  std::string songs;
++  std::string ends;
++  if (playing >= 0 && !g_partyModeManager.IsEnabled() &&
++      CServiceBroker::GetPlaylistPlayer().GetRepeat(PLAYLIST::Id::TYPE_MUSIC) ==
++          PLAYLIST::RepeatState::NONE)
++  {
++    std::vector<int> seconds;
++    seconds.reserve(m_songs.rows.size());
++    for (const auto& row : m_songs.rows)
++      seconds.push_back(row->seconds);
++    const auto left = QUEUE::LeftAfter(seconds, playing);
++    if (left.songs > 0)
++      songs = std::to_string(left.songs);
++    if (const double total = g_application.GetTotalTime(); left.seconds >= 0 && total > 0.0)
++    {
++      const int rest = left.seconds + std::max(0, static_cast<int>(total - g_application.GetTime()));
++      ends = (CDateTime::GetCurrentDateTime() + CDateTimeSpan(0, 0, 0, rest))
++                 .GetAsLocalizedTime("", false);
++    }
++  }
++  Tell("Hades.Queue.Left", songs);
++  Tell("Hades.Queue.Ends", ends);
++}
++
++// The covers and the texts of the rows that are seen come first, and nothing waits for them
++void CGUIDialogHadesQueue::Ask(List& list)
++{
++  if (m_asked)
++  {
++    if (!m_asked->done)
++      return;
++    for (const auto& [row, found] : m_asked->songs)
++    {
++      Draw(*row, *found);
++      row->known = true;
++    }
++    m_asked.reset();
++  }
++
++  const auto known = [&list](int row) { return list.rows[row]->known; };
++  const auto timed = [&list](int row) { return list.rows[row]->seconds > 0; };
++  const auto rows = QUEUE::ToAsk(Top(list), PAGE, static_cast<int>(list.rows.size()),
++                                 &list == &m_songs ? m_playing : static_cast<int>(list.rows.size()),
++                                 known, timed);
++  if (rows.empty())
++    return;
++  m_asked = std::make_shared<Asked>();
++  for (const int row : rows)
++    m_asked->songs.emplace_back(list.rows[row], std::make_shared<CFileItem>(*list.rows[row]->song));
++  CServiceBroker::GetJobManager()->Submit(
++      [asked = m_asked]
++      {
++        CMusicThumbLoader covers;
++        for (const auto& [row, song] : asked->songs)
++        {
++          if (!song->IsFolder())
++            song->LoadMusicTag();
++          covers.LoadItem(song.get());
++        }
++        asked->done = true;
++      },
++      CJob::PRIORITY_NORMAL);
++}
++
++// What has the arrows is the part that is seen, and it is seen a moment after it is chosen
++bool CGUIDialogHadesQueue::Focus()
++{
++  const int wanted = m_part == Part::ARTIST  ? ID_MORE
++                     : m_part == Part::ABOUT ? ID_ABOUT
++                                             : ID_SONGS;
++  if (wanted == ID_ABOUT || GetFocusedControlID() == wanted)
++    return true;
++  const auto* control = GetControl(wanted);
++  if (!control || !control->IsVisible())
++    return false;
++  SET_CONTROL_FOCUS(wanted, 0);
++  return true;
++}
++
++void CGUIDialogHadesQueue::FrameMove()
++{
++  // The music screen leaves when the music ends
++  if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() != WINDOW_VISUALISATION)
++  {
++    Close();
++    return;
++  }
++
++  const auto now = Clock::now();
++  if (now - m_looked >= LOOK)
++  {
++    m_looked = now;
++    // between two songs there is a moment without any
++    const auto parts = Parts();
++    if (const Part part = QUEUE::Nearest(parts, m_part); part == Part::LYRICS)
++      Show(m_part, part);
++    else if (part != m_part && Song())
++      Set(part);
++    FillSongs();
++  }
++  Mark(Playing());
++  TellLeft(m_playing);
++  if (m_part != Part::ABOUT)
++  {
++    Ask(m_part == Part::ARTIST ? m_more : m_songs);
++    // (not from a button of the row above, which a pointer is on)
++    if (GetFocusedControlID() < ID_PARTS || GetFocusedControlID() >= ID_PARTS + PARTS)
++      Focus();
++  }
++  CGUIDialog::FrameMove();
++}
++
++void CGUIDialogHadesQueue::Controls()
++{
++  CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_DIALOG_MUSIC_OSD);
++}
++
++bool CGUIDialogHadesQueue::OnAction(const CAction& action)
++{
++  switch (const int id = action.GetID())
++  {
++    case ACTION_MOVE_LEFT:
++    case ACTION_MOVE_RIGHT:
++      Turn(m_part, id == ACTION_MOVE_LEFT ? -1 : 1);
++      return true;
++    case ACTION_MOVE_UP:
++    case ACTION_MOVE_DOWN:
++    case ACTION_PAGE_UP:
++    case ACTION_PAGE_DOWN:
++      if (m_part == Part::ABOUT)
++      {
++        const auto* bar = dynamic_cast<GUIScrollBarControl*>(GetControl(ID_PAGE_ABOUT));
++        const int lines = id == ACTION_PAGE_UP || id == ACTION_PAGE_DOWN ? 8 : 1;
++        const int way = id == ACTION_MOVE_UP || id == ACTION_PAGE_UP ? -lines : lines;
++        CGUIMessage message(GUI_MSG_PAGE_CHANGE, ID_PAGE_ABOUT, ID_ABOUT,
++                            std::max(0, (bar ? bar->GetValue() : 0) + way));
++        OnMessage(message);
++        return true;
++      }
++      Focus();
++      break;
++    case ACTION_SELECT_ITEM:
++      if (m_part == Part::ABOUT)
++      {
++        Controls();
++        return true;
++      }
++      break;
++    default:
++      break;
++  }
++  return CGUIDialog::OnAction(action);
++}
++
++bool CGUIDialogHadesQueue::OnMessage(CGUIMessage& message)
++{
++  switch (message.GetMessage())
++  {
++    case GUI_MSG_WINDOW_INIT:
++    {
++      const auto* const name = std::ranges::find(NAMES, message.GetStringParam());
++      m_part = name == std::end(NAMES) ? Part::SONGS : static_cast<Part>(name - std::begin(NAMES));
++      break;
++    }
++    case GUI_MSG_CLICKED:
++      if (message.GetSenderId() == ID_OUTSIDE)
++      {
++        Controls();
++        return true;
++      }
++      if (message.GetSenderId() == ID_SONGS)
++        return OnSong(message.GetParam1(), Selected(m_songs));
++      if (message.GetSenderId() == ID_MORE)
++        return OnMore(message.GetParam1(), Selected(m_more));
++      if (Clicked(m_part, message.GetSenderId()))
++        return true;
++      break;
++    default:
++      break;
++  }
++  return CGUIDialog::OnMessage(message);
++}
++
++bool CGUIDialogHadesQueue::OnSong(int action, int row)
++{
++  if (row < 0 || row >= static_cast<int>(m_songs.rows.size()))
++    return false;
++  switch (action)
++  {
++    case ACTION_SELECT_ITEM:
++    case ACTION_MOUSE_LEFT_CLICK:
++      if (row == m_playing)
++        Controls();
++      else
++      {
++        auto& player = CServiceBroker::GetPlaylistPlayer();
++        if (player.GetCurrentPlaylist() != PLAYLIST::Id::TYPE_MUSIC)
++          player.SetCurrentPlaylist(PLAYLIST::Id::TYPE_MUSIC);
++        player.Play(row, "");
++      }
++      return true;
++    case ACTION_CONTEXT_MENU:
++    case ACTION_MOUSE_RIGHT_CLICK:
++      SongMenu(row);
++      return true;
++    case ACTION_DELETE_ITEM:
++      Remove(row);
++      return true;
++    case ACTION_MOVE_ITEM_UP:
++      Move(row, row - 1);
++      return true;
++    case ACTION_MOVE_ITEM_DOWN:
++      Move(row, row + 1);
++      return true;
++    default:
++      return false;
++  }
++}
++
++void CGUIDialogHadesQueue::Remove(int row)
++{
++  if (!QUEUE::CanDo(row, m_playing, static_cast<int>(m_songs.rows.size())).remove)
++    return;
++  CServiceBroker::GetPlaylistPlayer().Remove(PLAYLIST::Id::TYPE_MUSIC, row);
++  g_partyModeManager.OnSongChange();
++  FillSongs();
++}
++
++void CGUIDialogHadesQueue::Move(int row, int to)
++{
++  const int count = static_cast<int>(m_songs.rows.size());
++  if (row < 0 || row >= count || to < 0 || to >= count)
++    return;
++  CServiceBroker::GetPlaylistPlayer().Swap(PLAYLIST::Id::TYPE_MUSIC, row, to);
++  FillSongs();
++  Select(m_songs, to);
++}
++
++void CGUIDialogHadesQueue::SongMenu(int row)
++{
++  enum : unsigned int
++  {
++    NEXT = 1,
++    UP,
++    DOWN,
++    REMOVE,
++    WHOLE,
++  };
++  const auto song = m_songs.rows[row];
++  const auto can = QUEUE::CanDo(row, m_playing, static_cast<int>(m_songs.rows.size()));
++  CContextButtons menu;
++  if (can.next)
++    menu.Add(NEXT, 10008); // "Play next"
++  if (can.up)
++    menu.Add(UP, 13332);
++  if (can.down)
++    menu.Add(DOWN, 13333);
++  if (can.remove)
++    menu.Add(REMOVE, 15015);
++  menu.Add(WHOLE, 13350); // "Current playlist"
++  const int chosen = CGUIDialogContextMenu::ShowAndGetChoice(menu, Named(*song));
++  if (chosen == WHOLE)
++  {
++    // (no window opens while there is a dialog)
++    Close(true);
++    CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_MUSIC_PLAYLIST);
++    return;
++  }
++
++  // the music went on meanwhile, and the queue may be another
++  FillSongs();
++  Mark(Playing());
++  row = RowOf(m_songs, song);
++  if (row < 0)
++    return;
++  if (chosen == NEXT)
++  {
++    auto& player = CServiceBroker::GetPlaylistPlayer();
++    auto& songs = player.GetPlaylist(PLAYLIST::Id::TYPE_MUSIC);
++    int playing = m_playing;
++    for (const auto& [from, to] : QUEUE::ToNext(row, playing))
++    {
++      songs.Swap(from, to);
++      if (to == playing)
++        player.SetCurrentItemIdx(playing = from);
++    }
++    CGUIMessage changed(GUI_MSG_PLAYLIST_CHANGED, 0, 0);
++    CServiceBroker::GetGUI()->GetWindowManager().SendMessage(changed);
++    FillSongs();
++    Select(m_songs, RowOf(m_songs, song));
++  }
++  else if (chosen == UP || chosen == DOWN)
++    Move(row, chosen == UP ? row - 1 : row + 1);
++  else if (chosen == REMOVE)
++    Remove(row);
++}
++
++bool CGUIDialogHadesQueue::OnMore(int action, int row)
++{
++  if (row < 0 || row >= static_cast<int>(m_more.rows.size()))
++    return false;
++  switch (action)
++  {
++    case ACTION_SELECT_ITEM:
++    case ACTION_MOUSE_LEFT_CLICK:
++    case ACTION_CONTEXT_MENU:
++    case ACTION_MOUSE_RIGHT_CLICK:
++      MoreMenu(row);
++      return true;
++    case ACTION_QUEUE_ITEM:
++      MUSIC_UTILS::QueueItem(m_more.rows[row]->song, MUSIC_UTILS::QueuePosition::POSITION_END);
++      return true;
++    case ACTION_QUEUE_ITEM_NEXT:
++      MUSIC_UTILS::QueueItem(m_more.rows[row]->song, MUSIC_UTILS::QueuePosition::POSITION_BEGIN);
++      return true;
++    default:
++      return false;
++  }
++}
++
++// None of these throws away the queue, nor cuts what plays but the one that says so
++void CGUIDialogHadesQueue::MoreMenu(int row)
++{
++  enum : unsigned int
++  {
++    NEXT = 1,
++    LAST,
++    NOW,
++  };
++  const auto song = m_more.rows[row]->song;
++  CContextButtons menu;
++  menu.Add(NEXT, 10008); // "Play next"
++  menu.Add(LAST, 13347); // "Queue item"
++  menu.Add(NOW, 208); // "Play"
++  const int chosen = CGUIDialogContextMenu::ShowAndGetChoice(menu, Named(*m_more.rows[row]));
++  if (chosen == NEXT)
++    MUSIC_UTILS::QueueItem(song, MUSIC_UTILS::QueuePosition::POSITION_BEGIN);
++  else if (chosen == LAST)
++    MUSIC_UTILS::QueueItem(song, MUSIC_UTILS::QueuePosition::POSITION_END);
++  else if (chosen == NOW)
++  {
++    CFileItemList songs;
++    if (!MUSIC_UTILS::GetItemsForPlayList(song, songs) || songs.IsEmpty())
++      return;
++    auto& player = CServiceBroker::GetPlaylistPlayer();
++    if (g_partyModeManager.IsEnabled())
++      g_partyModeManager.AddUserSongs(songs, true);
++    else
++    {
++      const int next = Playing() + 1;
++      player.Insert(PLAYLIST::Id::TYPE_MUSIC, songs, next);
++      player.SetCurrentPlaylist(PLAYLIST::Id::TYPE_MUSIC);
++      player.Play(next, "");
++    }
++  }
++}
+diff --git a/xbmc/music/dialogs/GUIDialogHadesQueue.h b/xbmc/music/dialogs/GUIDialogHadesQueue.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5435ca3ccb07ff18aa22659c2d3a0f5f21d3fc0f
+--- /dev/null
++++ b/xbmc/music/dialogs/GUIDialogHadesQueue.h
+@@ -0,0 +1,92 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "guilib/GUIDialog.h"
++#include "music/HadesQueue.h"
++
++#include <chrono>
++#include <memory>
++#include <string>
++#include <vector>
++
++class CFileItem;
++class CFileItemList;
++
++/*!
++ \brief The sheet beside the cover of the song that plays: its queue, more of the same artist, and
++ what the library tells of the record and of who sings. The music goes on behind it. The lyrics are
++ one more of its parts, in a window of their own (GUIDialogHadesLyrics.h).
++ */
++class CGUIDialogHadesQueue : public CGUIDialog
++{
++public:
++  CGUIDialogHadesQueue();
++  ~CGUIDialogHadesQueue() override;
++
++  bool OnAction(const CAction& action) override;
++  bool OnMessage(CGUIMessage& message) override;
++  void FrameMove() override;
++
++  // For both windows of the sheet
++  using Part = KODI::MUSIC::QUEUE::Part;
++  //! \brief The parts that have something for the song that plays, told to the skin as well
++  static KODI::MUSIC::QUEUE::Parts Parts();
++  //! \brief The part beside the one that is seen, or that of a button of the row above the sheet
++  //! \return false where the skin has no file for the window of that part
++  static bool Turn(Part from, int way);
++  static bool Clicked(Part from, int control);
++
++  struct Row;
++  struct Asked;
++  struct Artist;
++
++protected:
++  void OnInitWindow() override;
++  void OnDeinitWindow(int nextWindowID) override;
++
++private:
++  using Clock = std::chrono::steady_clock;
++  using Rows = std::vector<std::shared_ptr<Row>>;
++  struct List
++  {
++    int control;
++    int page;
++    Rows rows;
++    std::unique_ptr<CFileItemList> items;
++  };
++
++  static bool Show(Part from, Part to);
++  void Set(Part part);
++  void Tell(const std::string& name, const std::string& value);
++  void FillSongs();
++  void FillArtist();
++  void Bind(List& list, int row);
++  void Mark(int playing);
++  void TellLeft(int playing);
++  void Ask(List& list);
++  int Selected(const List& list);
++  int Top(const List& list);
++  void Select(const List& list, int row);
++  int RowOf(const List& list, const std::shared_ptr<Row>& row) const;
++  bool Focus();
++  bool OnSong(int action, int row);
++  bool OnMore(int action, int row);
++  void SongMenu(int row);
++  void Remove(int row);
++  void Move(int row, int to);
++  void MoreMenu(int row);
++  void Controls();
++
++  Part m_part{Part::SONGS};
++  List m_songs;
++  List m_more;
++  int m_playing{-2}; //!< the row of the song that plays, -1 where none of them does
++  std::shared_ptr<Artist> m_artist; //!< whose songs are in the list
++  std::shared_ptr<Asked> m_asked; //!< the rows that are being looked for
++  Clock::time_point m_looked;
++  Clock::time_point m_told;
++};
+diff --git a/xbmc/music/tags/MatroskaTagMapping.cpp b/xbmc/music/tags/MatroskaTagMapping.cpp
+index 024a82adc0c3be9e6cec56ac140297ab590ca83c..4f6d2283fefa35be5d467dcf59bf170cd82b8317 100644
+--- a/xbmc/music/tags/MatroskaTagMapping.cpp
++++ b/xbmc/music/tags/MatroskaTagMapping.cpp
+@@ -243,6 +243,8 @@ bool Map(const std::string& key,
+   // true trims any whitespace around the genre(s)
+   else if (key == "COMMENT")
+     tag.SetComment(value);
++  else if (key == "LYRICS")
++    tag.SetLyrics(value);
+   else if (key == "ARTIST-SORT" || key == "ARTISTSORT" || key == "ARTIST SORT")
+     tag.SetArtistSort(JoinNames(value, separators, musicsep));
+   else if (key == "ALBUMARTISTSORT" || key == "SORT_ALBUM_ARTIST" || key == "ALBUM ARTIST SORT")
+diff --git a/xbmc/music/tags/TagLoaderTagLib.cpp b/xbmc/music/tags/TagLoaderTagLib.cpp
+index 60a6564d138da1e185baaf690f1e10541580b073..a1afa12d638c7f46e975eb38da2948258c9473ce 100644
+--- a/xbmc/music/tags/TagLoaderTagLib.cpp
++++ b/xbmc/music/tags/TagLoaderTagLib.cpp
+@@ -12,6 +12,7 @@
+ #include "ReplayGain.h"
+ #include "ServiceBroker.h"
+ #include "TagLibVFSStream.h"
++#include "music/HadesLyrics.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/RegExp.h"
+@@ -19,6 +20,7 @@
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <ranges>
+ #include <vector>
+ 
+@@ -47,6 +49,7 @@
+ #include <taglib/rifffile.h>
+ #include <taglib/s3mfile.h>
+ #include <taglib/speexfile.h>
++#include <taglib/synchronizedlyricsframe.h>
+ #include <taglib/tbytevector.h>
+ #include <taglib/textidentificationframe.h>
+ #include <taglib/tpropertymap.h>
+@@ -69,6 +72,37 @@ using namespace MUSIC_INFO;
+ 
+ namespace
+ {
++// Hades: a file may carry its lyrics more than once: those that say when each line is sung are better.
++void AddLyrics(CMusicInfoTag& tag, const std::string& lyrics)
++{
++  using KODI::MUSIC::LYRICS::Read;
++  if (!lyrics.empty() && (tag.GetLyrics().empty() ||
++                          (Read(lyrics).timed && !Read(tag.GetLyrics()).timed)))
++    tag.SetLyrics(lyrics);
++}
++
++void AddLyrics(CMusicInfoTag& tag, const ID3v2::SynchronizedLyricsFrame& frame)
++{
++  if (frame.type() != ID3v2::SynchronizedLyricsFrame::Lyrics ||
++      frame.timestampFormat() != ID3v2::SynchronizedLyricsFrame::AbsoluteMilliseconds)
++    return;
++  // Each piece is a line, or a word, and then those that start a line say so.
++  const auto pieces = frame.synchedText();
++  const bool words = std::ranges::any_of(pieces, [](const auto& piece)
++                                         { return piece.text.startsWith("\n"); });
++  std::string lyrics;
++  for (const auto& piece : pieces)
++  {
++    std::string text = piece.text.to8Bit(true);
++    if (lyrics.empty() || !words || text.starts_with('\n'))
++      lyrics += StringUtils::Format("\n[{:02}:{:02}.{:03}]", piece.time / 60000,
++                                    piece.time / 1000 % 60, piece.time % 1000);
++    std::erase(text, '\n');
++    lyrics += text;
++  }
++  AddLyrics(tag, lyrics);
++}
++
+ std::vector<std::string> StringListToVectorString(const StringList& stringList)
+ {
+   std::vector<std::string> values;
+@@ -208,6 +242,8 @@ bool CTagLoaderTagLib::ParseTag(ASF::Tag* asf,
+       SetReleaseType(tag, GetASFStringList(it->second));
+     else if (it->first == "MusicIP/PUID")
+     {}
++    else if (it->first == "WM/Lyrics")
++      AddLyrics(tag, it->second.front().toString().to8Bit(true));
+     else if (it->first == "WM/BeatsPerMinute")
+       tag.SetBPM(atoi(it->second.front().toString().toCString(true)));
+     else if (it->first == "replaygain_track_gain" || it->first == "REPLAYGAIN_TRACK_GAIN")
+@@ -342,8 +378,14 @@ bool CTagLoaderTagLib::ParseTag(ID3v2::Tag* id3v2,
+       {
+         auto lyricsFrame = dynamic_cast<ID3v2::UnsynchronizedLyricsFrame *> (*lt);
+         if (lyricsFrame)
+-          tag.SetLyrics(lyricsFrame->text().to8Bit(true));
++          AddLyrics(tag, lyricsFrame->text().to8Bit(true));
+       }
++    else if (it->first == "SYLT")
++    {
++      for (const auto* frame : it->second)
++        if (const auto* lyrics = dynamic_cast<const ID3v2::SynchronizedLyricsFrame*>(frame))
++          AddLyrics(tag, *lyrics);
++    }
+     else if (it->first == "COMM")
+       // Loop through and look for the main (no description) comment
+       for (ID3v2::FrameList::ConstIterator ct = it->second.begin(); ct != it->second.end(); ++ct)
+@@ -622,8 +664,9 @@ bool CTagLoaderTagLib::ParseTag(APE::Tag* ape,
+       tag.SetRecordLabel(it->second.toString().to8Bit(true));
+     else if (it->first == "COMPILATION")
+       tag.SetCompilation(it->second.toString().toInt() == 1);
+-    else if (it->first == "LYRICS")
+-      tag.SetLyrics(it->second.toString().to8Bit(true));
++    else if (it->first == "LYRICS" || it->first == "UNSYNCEDLYRICS" ||
++             it->first == "SYNCEDLYRICS")
++      AddLyrics(tag, it->second.toString().to8Bit(true));
+     else if (it->first == "REPLAYGAIN_TRACK_GAIN")
+       replayGainInfo.ParseGain(ReplayGain::TRACK, it->second.toString().toCString(true));
+     else if (it->first == "REPLAYGAIN_ALBUM_GAIN")
+@@ -767,8 +810,9 @@ bool CTagLoaderTagLib::ParseTag(Ogg::XiphComment* xiph,
+       tag.SetRecordLabel(it->second.front().to8Bit(true));
+     else if (it->first == "COMPILATION")
+       tag.SetCompilation(it->second.front().toInt() == 1);
+-    else if (it->first == "LYRICS")
+-      tag.SetLyrics(it->second.front().to8Bit(true));
++    else if (it->first == "LYRICS" || it->first == "UNSYNCEDLYRICS" ||
++             it->first == "UNSYNCED LYRICS" || it->first == "SYNCEDLYRICS")
++      AddLyrics(tag, it->second.front().to8Bit(true));
+     else if (it->first == "REPLAYGAIN_TRACK_GAIN")
+       replayGainInfo.ParseGain(ReplayGain::TRACK, it->second.front().toCString(true));
+     else if (it->first == "REPLAYGAIN_ALBUM_GAIN")
+@@ -926,6 +970,10 @@ bool CTagLoaderTagLib::ParseTag(MP4::Tag* mp4,
+       tag.SetMood(it->second.toStringList().front().to8Bit(true));
+     else if (it->first == "\251cmt")
+       tag.SetComment(it->second.toStringList().front().to8Bit(true));
++    else if (it->first == "\251lyr" || it->first == "----:com.apple.iTunes:LYRICS" ||
++             it->first == "----:com.apple.iTunes:UNSYNCEDLYRICS" ||
++             it->first == "----:com.apple.iTunes:SYNCEDLYRICS")
++      AddLyrics(tag, it->second.toStringList().toString("\n").to8Bit(true));
+     else if (it->first == "\251wrt")
+       AddArtistRole(tag, "Composer", StringListToVectorString(it->second.toStringList()));
+     else if (it->first == "----:com.apple.iTunes:CONDUCTOR")
+diff --git a/xbmc/music/windows/GUIWindowVisualisation.cpp b/xbmc/music/windows/GUIWindowVisualisation.cpp
+index c4eb269d3d3c497d6ef02312f07d3fd9239c3f24..9b91ba75c489ccfbf1ca63e4222ab508ff7451b3 100644
+--- a/xbmc/music/windows/GUIWindowVisualisation.cpp
++++ b/xbmc/music/windows/GUIWindowVisualisation.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "GUIWindowVisualisation.h"
+ 
++#include "FileItem.h"
+ #include "GUIInfoManager.h"
+ #include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
+@@ -16,6 +17,7 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIDialog.h"
+ #include "guilib/GUIWindowManager.h"
++#include "guilib/HadesLook.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "input/mouse/MouseEvent.h"
+@@ -171,6 +173,8 @@ bool CGUIWindowVisualisation::OnMessage(CGUIMessage& message)
+       // hide or show the preset button(s)
+       CGUIInfoManager& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+       infoMgr.GetInfoProviders().GetPlayerInfoProvider().SetShowInfo(true);  // always show the info initially.
++      m_ground.Rest(MUSIC::Clock::now());
++      m_looked = {};
+       CGUIWindow::OnMessage(message);
+       std::shared_ptr<const CFileItem> playingItem;
+       if (const CMusicInfoTag* tag = infoMgr.GetCurrentSongTag(playingItem))
+@@ -214,6 +218,24 @@ EVENT_RESULT CGUIWindowVisualisation::OnMouseEvent(const CPoint& point,
+   return EVENT_RESULT_UNHANDLED;
+ }
+ 
++void CGUIWindowVisualisation::ShowGround(const CFileItem* song)
++{
++  // Hades: the pictures of the artist that the library has, one after another. The art of a song
++  // comes a moment after it, and nobody sees half a second here
++  const auto now = MUSIC::Clock::now();
++  if (now - m_looked < std::chrono::milliseconds(500))
++    return;
++  m_looked = now;
++
++  std::string picture;
++  if (song)
++    picture = m_ground.Picture(song->GetPath() + '#' + std::to_string(song->GetStartOffset()),
++                               MUSIC::GroundsOf(song->GetArt(), song->GetArt("fanart")),
++                               CHadesLook::Motion() != HADES_STYLE::Motion::FULL, now);
++  if (GetProperty("Hades.Music.Ground").asString() != picture)
++    SetProperty("Hades.Music.Ground", picture);
++}
++
+ void CGUIWindowVisualisation::FrameMove()
+ {
+   CGUIInfoManager& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+@@ -228,6 +250,7 @@ void CGUIWindowVisualisation::FrameMove()
+     m_initTimer.StartZero();
+     infoMgr.GetInfoProviders().GetPlayerInfoProvider().SetShowInfo(true);
+   }
++  ShowGround(tag ? infoMgr.GetCurrentItem(playingItem) : nullptr);
+   if (m_initTimer.IsRunning() && m_initTimer.GetElapsedSeconds() > (float)CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_songInfoDuration)
+   {
+     m_initTimer.Stop();
+diff --git a/xbmc/music/windows/GUIWindowVisualisation.h b/xbmc/music/windows/GUIWindowVisualisation.h
+index 0e1201189d879866cfcc30ebeb140853cc0678ac..eea21816b543267583ebbc4ae787ddf113668dc7 100644
+--- a/xbmc/music/windows/GUIWindowVisualisation.h
++++ b/xbmc/music/windows/GUIWindowVisualisation.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "guilib/GUIWindow.h"
++#include "music/HadesMusicGround.h"
+ #include "music/tags/MusicInfoTag.h"
+ #include "utils/Stopwatch.h"
+ 
+@@ -23,9 +24,13 @@ public:
+ protected:
+   EVENT_RESULT OnMouseEvent(const CPoint& point, const KODI::MOUSE::CMouseEvent& event) override;
+ 
++  void ShowGround(const CFileItem* song);
++
+   CStopWatch m_initTimer;
+   CStopWatch m_lockedTimer;
+   bool m_bShowPreset;
+   MUSIC_INFO::CMusicInfoTag m_tag;    // current tag info, for finding when the info manager updates
++  KODI::MUSIC::CMusicGround m_ground; // Hades: the picture behind the music
++  KODI::MUSIC::Clock::time_point m_looked;
+ };
+ 
+diff --git a/xbmc/network/hadesweb/Windows.h b/xbmc/network/hadesweb/Windows.h
+index b4604d1c0cea2117d5614260714ab254a4ad7ad1..d1ab44a273e47fad915d3f32c28b3ea4c9ddf0ec 100644
+--- a/xbmc/network/hadesweb/Windows.h
++++ b/xbmc/network/hadesweb/Windows.h
+@@ -61,6 +61,8 @@ inline constexpr std::array WINDOWS{
+     Window{WINDOW_VIDEO_TIME_SEEK, Place::REMOTE},
+     Window{WINDOW_DIALOG_VIDEO_OSD, Place::REMOTE},
+     Window{WINDOW_DIALOG_MUSIC_OSD, Place::REMOTE},
++    Window{WINDOW_DIALOG_HADES_LYRICS, Place::REMOTE},
++    Window{WINDOW_DIALOG_HADES_QUEUE, Place::REMOTE},
+     Window{WINDOW_DIALOG_PLAYER_CONTROLS, Place::REMOTE},
+     Window{WINDOW_DIALOG_PLAYER_PROCESS_INFO, Place::REMOTE},
+     Window{WINDOW_DIALOG_HADES_PLAYER_INFO, Place::REMOTE},

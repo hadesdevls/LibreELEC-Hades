@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:57:49 +0000
+Subject: [PATCH] ActiveAE: stop at once as the output closes
+
+The end of a stream could wait for a second while the output closed.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 37 ++++++++-------
+ xbmc/utils/ActorProtocol.cpp                  | 20 ++++++++
+ xbmc/utils/ActorProtocol.h                    |  7 +++
+ xbmc/utils/test/TestActorProtocol.cpp         | 46 +++++++++++++++++++
+ 4 files changed, 93 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 0e2508a6f09dfa28081f33a3fc4543cca97d0f14..59468953a104ce5770f8017f4a4d4ded02b79a76 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -1985,6 +1985,9 @@ void CActiveAE::Process()
+         }
+       }
+     }
++    // Hades: a stream that was being freed when the engine was suspended (FreeStream())
++    else if (m_stats.IsSuspended())
++      m_dataPort.EndWaitsOut(CActiveAEDataProtocol::FREESTREAM);
+ 
+     if (gotMsg)
+     {
+@@ -8602,28 +8605,28 @@ bool CActiveAE::FreeStream(IAEStream *stream, bool finish)
+   // its streams until it is back (m_extDeferData), and the caller waited the whole second for an
+   // answer that could not come: the interface, when it closes a video while the display is reset.
+   // The stream is freed when the engine is back, in its order after its packets, as it was after
+-  // that second.
++  // that second. The engine can be suspended just after it is asked here, too: with its output
++  // closing, or with the message for that before this one. It ends the wait then (Process()).
++  Message* reply;
+   if (m_stats.IsSuspended())
+-  {
+     m_dataPort.SendOutMessage(CActiveAEDataProtocol::FREESTREAM, &msg, sizeof(MsgStreamFree));
+-    CLog::Log(LOGINFO, "CActiveAE::FreeStream - the engine is suspended: the stream is freed "
+-                       "when it is back");
+-    return true;
+-  }
+-
+-  Message *reply;
+-  if (m_dataPort.SendOutMessageSync(CActiveAEDataProtocol::FREESTREAM, &reply, 1s, &msg,
+-                                    sizeof(MsgStreamFree)))
++  else if (m_dataPort.SendOutMessageSync(CActiveAEDataProtocol::FREESTREAM, &reply, 1s, &msg,
++                                         sizeof(MsgStreamFree)))
+   {
+-    bool success = reply->signal == CActiveAEControlProtocol::ACC;
++    const bool success = reply->signal == CActiveAEControlProtocol::ACC;
+     reply->Release();
+-    if (success)
+-    {
+-      return true;
+-    }
++    if (!success)
++      CLog::Log(LOGERROR, "CActiveAE::FreeStream - failed");
++    return success;
+   }
+-  CLog::Log(LOGERROR, "CActiveAE::FreeStream - failed");
+-  return false;
++  else if (!m_stats.IsSuspended())
++  {
++    CLog::Log(LOGERROR, "CActiveAE::FreeStream - failed");
++    return false;
++  }
++  CLog::Log(LOGINFO, "CActiveAE::FreeStream - the engine is suspended: the stream is freed "
++                     "when it is back");
++  return true;
+ }
+ 
+ bool CActiveAE::FlushStream(CActiveAEStream* stream, bool again)
+diff --git a/xbmc/utils/ActorProtocol.cpp b/xbmc/utils/ActorProtocol.cpp
+index 50240d95dd2071e7bb1e457bd8c50469c5f9eb4b..06ce027f92abd892fa903c23b107b7ae550aa5d7 100644
+--- a/xbmc/utils/ActorProtocol.cpp
++++ b/xbmc/utils/ActorProtocol.cpp
+@@ -415,3 +415,23 @@ size_t Protocol::PurgeOut(int signal, const std::function<void(const Message&)>&
+ 
+   return count;
+ }
++
++size_t Protocol::EndWaitsOut(int signal)
++{
++  std::unique_lock lock(criticalSection);
++
++  size_t ended{0};
++  for (size_t left = outMessages.size(); left > 0; --left)
++  {
++    Message* msg = outMessages.front();
++    outMessages.pop();
++    outMessages.push(msg);
++    if (msg->signal != signal || !msg->isSync || msg->isSyncFini || msg->isSyncTimeout)
++      continue;
++
++    msg->isSyncTimeout = true;
++    msg->event->Set();
++    ++ended;
++  }
++  return ended;
++}
+diff --git a/xbmc/utils/ActorProtocol.h b/xbmc/utils/ActorProtocol.h
+index 23cf4f1f4b5c495fc3d661c6253e848baff8935d..71c42ad996b772df46526a12face58739e1bec35 100644
+--- a/xbmc/utils/ActorProtocol.h
++++ b/xbmc/utils/ActorProtocol.h
+@@ -116,6 +116,13 @@ public:
+    * \return number of messages removed
+    */
+   size_t PurgeOut(int signal, const std::function<void(const Message&)>& onPurged = {});
++  /*!
++   * \brief End the wait of the senders of queued synchronous outgoing messages with this signal, as
++   *        when their time is over (Hades). For a receiver that will not read them for a while. The
++   *        messages stay in the queue and are read in their order.
++   * \return number of senders that were waiting
++   */
++  size_t EndWaitsOut(int signal);
+   void DeferIn(bool value) { inDefered = value; }
+   void DeferOut(bool value) { outDefered = value; }
+   void Lock() { criticalSection.lock(); }
+diff --git a/xbmc/utils/test/TestActorProtocol.cpp b/xbmc/utils/test/TestActorProtocol.cpp
+index 0bec51fdd9a46d09944463fce77d8c6b9e6b03eb..1cd8fe9c7bfb53857b8e58630d42f2761bb4d975 100644
+--- a/xbmc/utils/test/TestActorProtocol.cpp
++++ b/xbmc/utils/test/TestActorProtocol.cpp
+@@ -6,6 +6,7 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "threads/Event.h"
+ #include "utils/ActorProtocol.h"
+ 
+ #include <atomic>
+@@ -159,3 +160,48 @@ TEST(TestActorProtocol, ReplyToAWaitingSenderIsDelivered)
+   reply->Release();
+   EXPECT_TRUE(delivered);
+ }
++
++TEST(TestActorProtocol, EndWaitsOutKeepsTheMessages)
++{
++  using namespace std::chrono_literals;
++
++  CEvent sent;
++  Protocol protocol("test", nullptr, &sent);
++  SendOut(protocol, SIGNAL_B, "before");
++
++  std::atomic<bool> answered{true};
++  std::chrono::steady_clock::duration waited{};
++  std::thread sender(
++      [&]
++      {
++        const auto start = std::chrono::steady_clock::now();
++        Message* reply;
++        answered = protocol.SendOutMessageSync(SIGNAL_A, &reply, 10s, "sync", 5);
++        waited = std::chrono::steady_clock::now() - start;
++      });
++  // (the event is of the message before, too)
++  while (protocol.EndWaitsOut(SIGNAL_A) == 0)
++    sent.Wait(10ms);
++  sender.join();
++  EXPECT_FALSE(answered);
++  EXPECT_LT(waited, 5s);
++
++  // nobody waits now, and who reads the message knows that its answer goes nowhere
++  EXPECT_EQ(0u, protocol.EndWaitsOut(SIGNAL_A));
++  EXPECT_EQ(0u, protocol.EndWaitsOut(SIGNAL_B));
++  SendOut(protocol, SIGNAL_C, "after");
++  std::vector<int> order;
++  Message* msg;
++  while (protocol.ReceiveOutMessage(&msg))
++  {
++    order.push_back(msg->signal);
++    if (msg->signal == SIGNAL_A)
++    {
++      EXPECT_STREQ("sync", reinterpret_cast<const char*>(msg->data));
++      EXPECT_FALSE(msg->Reply(SIGNAL_C));
++    }
++    msg->Release();
++  }
++  const std::vector<int> expected{SIGNAL_B, SIGNAL_A, SIGNAL_C};
++  EXPECT_EQ(expected, order);
++}

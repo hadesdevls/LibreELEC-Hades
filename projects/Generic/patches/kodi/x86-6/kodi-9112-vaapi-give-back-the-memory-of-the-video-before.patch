@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:06:49 +0000
+Subject: [PATCH] VAAPI: give back the memory of the video before
+
+When the next episode had the same parameters, the renderer kept the
+textures of the old surfaces, and their memory, until it ended. They are
+now freed as soon as none is on the screen. With nvidia-vaapi-driver, a
+picture that did not reach its surface was shown as an older one. The
+picture before now stays instead, and after thirty in a row the decoder
+is made again.
+---
+ .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     | 41 ++++++++++++++++++-
+ .../cores/VideoPlayer/DVDCodecs/Video/VAAPI.h |  7 ++++
+ .../VideoRenderers/HwDecRender/VaapiEGL.cpp   | 10 +++++
+ .../VideoRenderers/HwDecRender/VaapiEGL.h     |  1 +
+ 4 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index 926749ffb98eeb020c769f96545cb1308b054917..0062105a6e0d74974ee0b4caf0bb0dcb6b75e7d6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -1567,6 +1567,7 @@ bool CDecoder::ConfigVAAPI()
+   const char* vendor = vaQueryVendorString(m_vaapiConfig.dpy);
+   m_reuseLast = vendor && std::string_view(vendor).find("NVDEC") != std::string_view::npos;
+   m_videoSurfaces.SetReuseLast(m_reuseLast);
++  m_vaapiConfig.missingPictures = m_reuseLast;
+ 
+   // initialize output
+   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+@@ -1855,10 +1856,14 @@ CVaapiRenderPicture* CVaapiBufferPool::ProcessSyncPicture()
+ 
+ void CVaapiBufferPool::Init()
+ {
++  // (Hades: the surfaces of this configuration are new: CVaapiTexturePool::Get())
++  static std::atomic<uint64_t> configured{0};
++  const uint64_t surfaces = ++configured;
+   for (auto &pic : allRenderPics)
+   {
+     pic->avFrame = av_frame_alloc();
+     pic->valid = false;
++    pic->surfaces = surfaces;
+   }
+   procPicId = 0;
+ }
+@@ -1941,6 +1946,12 @@ void COutput::OnExit()
+   CLog::Log(LOGINFO, "COutput::OnExit: Output Thread terminated");
+ }
+ 
++// Hades: a picture that the driver decoded and could not copy to its surface (no memory left in the
++// card, an error of CUDA) is not shown: the surface holds an older one, or nothing. The one before stays
++// on the screen until the next that is there. When none is for a second, the decoder starts again, which
++// gives back all the memory it has.
++constexpr unsigned int MISSING_PICTURES_LIMIT = 30;
++
+ enum OUTPUT_STATES
+ {
+   O_TOP = 0,                      // 0
+@@ -2261,6 +2272,19 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
+               m_dataPort.SendInMessage(COutputDataProtocol::PICTURE, &outPic, sizeof(outPic));
+             }
+             m_config.stats->DecProcessed();
++            if (!outPic)
++            {
++              if (m_missingInRow >= MISSING_PICTURES_LIMIT)
++              {
++                CLog::Log(LOGERROR, "VAAPI: {} pictures in a row did not reach their surface: "
++                                    "the decoder is opened again", m_missingInRow);
++                m_state = O_TOP_ERROR;
++                m_controlPort.SendInMessage(COutputControlProtocol::ERROR);
++                return;
++              }
++              // (nothing comes out of this one: whoever waits for it counts again)
++              m_controlPort.SendInMessage(COutputControlProtocol::STATS);
++            }
+           }
+           m_state = O_TOP_CONFIGURED_IDLE;
+           m_extTimeout = 0ms;
+@@ -2371,6 +2395,8 @@ bool COutput::Init()
+   m_config.processInfo->SetDeinterlacingMethodDefault(EINTERLACEMETHOD::VS_INTERLACEMETHOD_VAAPI_BOB);
+ 
+   m_seenInterlaced = false;
++  m_missingInRow = 0;
++  m_missingTold = false;
+ 
+   return true;
+ }
+@@ -2606,7 +2632,20 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
+ 
+   if (pic.source->UseVideoSurface())
+   {
+-    m_outputSync.Record(vaSyncSurface(m_config.dpy, pic.videoSurface));
++    const VAStatus synced = vaSyncSurface(m_config.dpy, pic.videoSurface);
++    m_outputSync.Record(synced);
++    if (m_config.missingPictures && synced == VA_STATUS_ERROR_DECODING_ERROR)
++    {
++      ++m_missingInRow;
++      if (!m_missingTold)
++        CLog::Log(LOGWARNING, "VAAPI: a picture did not reach its surface and is not shown, the one "
++                              "before stays. How many: when the decoder closes");
++      m_missingTold = true;
++      ReleaseProcessedPicture(pic);
++      retPic->Release();
++      return nullptr;
++    }
++    m_missingInRow = 0;
+     pic.id = m_bufferPool->procPicId++;
+     m_bufferPool->processedPicsAway.push_back(pic);
+     retPic->procPic = pic;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index 4044ba311506dc5d53236a56fa150f1bf79afc63..0a7f8f42b6f47fad0dc8a61d1f9650f1f49b7a27 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -208,6 +208,9 @@ struct CVaapiConfig
+   std::int32_t pixelFormat{};
+   // owned by CDecoder; a plain pointer as the config is passed as a raw message payload
+   CVaapiDeintLabelGate* deintLabelGate{nullptr};
++  //! Hades: VA_STATUS_ERROR_DECODING_ERROR means that the picture is not in its surface
++  //! (nvidia-vaapi-driver). Another driver says it of a picture that is there with a damaged part.
++  bool missingPictures{false};
+ };
+ 
+ /**
+@@ -278,6 +281,8 @@ public:
+ 
+   bool valid = false;
+   VADisplay vadsp;
++  // (Hades: which allocation of surfaces it shows: each configuration of a decoder has its own)
++  uint64_t surfaces = 0;
+ };
+ 
+ //-----------------------------------------------------------------------------
+@@ -422,6 +427,8 @@ protected:
+   std::list<std::shared_ptr<CPostproc>> m_discardedPostprocs;
+   SDiMethods m_diMethods;
+   SurfaceSyncErrors m_outputSync;
++  unsigned int m_missingInRow{0};
++  bool m_missingTold{false};
+ };
+ 
+ //-----------------------------------------------------------------------------
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.cpp
+index 84c7267470e2062e4534264b7be383ff7d28f0f1..aae71e8a6324355af9451ed40ee5fa2c76710f3a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.cpp
+@@ -380,6 +380,16 @@ CVaapi2Texture* CVaapiTexturePool::Get(CVaapiRenderPicture* pic,
+                            (surface.num_layers == 2
+                                 ? static_cast<uint64_t>(surface.layers[1].drm_format) << 32
+                                 : 0);
++  // (Hades: a video that opens over another with the same parameters, as the next episode does, keeps
++  // the renderer and this pool, but comes in surfaces of its own. The textures of the one before hold
++  // the memory of its surfaces, and only MAX_ENTRIES of the new ones would push them out: fewer come,
++  // so in 4K hundreds of MB would stay for the whole video. They go here, once no slot shows them)
++  if (pic->surfaces != m_surfaces)
++  {
++    m_surfaces = pic->surfaces;
++    m_cache.InvalidateAll();
++  }
++
+   uint32_t handle = m_cache.Lookup(*identity, formats);
+   if (handle)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.h
+index ba0ff45429638c1cfff03d28c6e2b843d85f1b9c..428aa1cbd1fe4ddf3a4637238dacc7a0e314d2ec 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VaapiEGL.h
+@@ -106,6 +106,7 @@ public:
+ private:
+   InteropInfo m_interop{};
+   DRMPRIME::CDmaBufIdentityCache m_cache{MAX_ENTRIES, "vaapi"};
++  uint64_t m_surfaces{0}; // (Hades: the allocation that the entries of m_cache are from)
+   // cache handle = entry index + 1; freed slots are recycled
+   std::vector<std::unique_ptr<CVaapi2Texture>> m_entries;
+   std::vector<size_t> m_free;

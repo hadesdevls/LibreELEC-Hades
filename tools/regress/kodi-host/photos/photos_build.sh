@@ -20,6 +20,7 @@ cp "$T/xbmc/pictures/MotionPhoto.h" "$D/src/"
 fn() { sed -n "/^$2(/,/^}/p" "$T/$1" | tee -a "$D/src/taken.inc" | grep -q '^}'; }
 : > "$D/src/taken.inc"
 fn xbmc/pictures/GUIWindowSlideShow.cpp 'bool CGUIWindowSlideShow::PlayVideo'
+fn xbmc/pictures/GUIWindowSlideShow.cpp 'void CGUIWindowSlideShow::VideoStopped'
 fn xbmc/pictures/GUIWindowSlideShow.cpp 'bool CGUIWindowSlideShow::PlayMotion'
 fn xbmc/application/ApplicationPlayerCallback.cpp 'void CApplicationPlayerCallback::OnPlayerCloseFile'
 fn xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp 'void DVBRIDGE::PlayFileAsSdr'

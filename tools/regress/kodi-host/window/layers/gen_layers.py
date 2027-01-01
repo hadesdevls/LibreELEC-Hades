@@ -183,8 +183,13 @@ struct Screen {
     yield cut(publication, '  if (native && m_dvBridge && m_dvBridge->GetPresentedDetail().valid)',
               '    info["hades.dv.cm"] =')
     yield '  }\n'
-    yield cut(publication, '  if (converted)\n  {\n    info["hades.dv.layers"] =',
-              '    // (Hades: the levels of the RPU')
+    # End at the assignment itself. The following metadata code can change
+    # without affecting layer selection. Reject missing or extra writers.
+    layers = '  if (converted)\n  {\n    info["hades.dv.layers"] = m_dvConvertBridge->ConversionLayers();\n'
+    if publication.count(layers) != 1 or publication.count('info["hades.dv.layers"] =') != 2:
+        raise ValueError('Review the layer assignments in PublishDVInfo')
+    start = publication.index(layers)
+    yield publication[start:start + len(layers)]
     yield r'''  }
     const std::string& layers = info.at("hades.dv.layers");
     auto badge = VideoBadge("dolbyvision", false, 7, 0, layers);

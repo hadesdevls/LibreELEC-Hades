@@ -21,6 +21,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -56,7 +57,9 @@ enum
   INFOFLAG_LISTITEM_ABSOLUTE, WINDOW_PREVIOUS, WINDOW_NEXT, WINDOW_FULLSCREEN_VIDEO,
   WINDOW_HADES_SEARCH, GUI_MSG_CLICKED, WINDOW_HADES_ROWS, GUI_MSG_LABEL_BIND, GUI_MSG_ITEM_SELECTED,
   ACTION_SELECT_ITEM, ACTION_MOUSE_LEFT_CLICK, ACTION_MOVE_UP, ACTION_MOVE_DOWN, ACTION_CONTEXT_MENU,
-  TMSG_GUI_ACTION,
+  WINDOW_HADES_PAGE, WINDOW_VISUALISATION, WINDOW_SETTINGS_SYSTEM, WINDOW_SETTINGS_SERVICE, WINDOW_SETTINGS_MYPVR,
+  WINDOW_SETTINGS_PLAYER, WINDOW_SETTINGS_MEDIA, WINDOW_SETTINGS_INTERFACE, WINDOW_SETTINGS_MYGAMES, WINDOW_ADDON_BROWSER,
+  TMSG_GUI_ACTION, GUI_MSG_WINDOW_RESIZE, ANIM_TYPE_WINDOW_OPEN, LIBRARY_HAS_MOVIES, LIBRARY_HAS_TVSHOWS,
   Video = 1, Audio = 2, Totals = 4
 };
 
@@ -92,6 +95,16 @@ struct CURL
   std::string path;
   std::string Get() const { return path; }
   void SetOptions(const std::string& options) { path = path.substr(0, path.find('?')) + options; }
+  void SetOption(const std::string& name, const std::string& value) { path += "?" + name + "=" + value; }
+  // enough for the name of a genre
+  static std::string Encode(const std::string& text) { return Replaced(text, " ", "%20"); }
+  static std::string Decode(const std::string& text) { return Replaced(text, "%20", " "); }
+  static std::string Replaced(std::string text, const std::string& from, const std::string& to)
+  {
+    for (size_t at = 0; (at = text.find(from, at)) != std::string::npos; at += to.size())
+      text.replace(at, from.size(), to);
+    return text;
+  }
   std::string Authority() const
   {
     const auto start = path.find("://") + 3;
@@ -129,6 +142,21 @@ struct
     }
     return true;
   }
+  bool wToUTF8(const std::wstring& wide, std::string& text)
+  {
+    text.clear();
+    for (const auto c : wide)
+    {
+      const auto code = static_cast<uint32_t>(c);
+      if (code < 0x80)
+        text += static_cast<char>(code);
+      else if (code < 0x800)
+        text += {static_cast<char>(0xC0 | code >> 6), static_cast<char>(0x80 | (code & 63))};
+      else
+        text += {static_cast<char>(0xE0 | code >> 12), static_cast<char>(0x80 | (code >> 6 & 63)), static_cast<char>(0x80 | (code & 63))};
+    }
+    return true;
+  }
 } g_charsetConverter;
 namespace StringUtils
 {
@@ -138,7 +166,10 @@ void ToLower(std::string& s)
   for (char& c : s)
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 }
-bool EqualsNoCase(const std::string& a, const std::string& b) { return a == b; }
+bool EqualsNoCase(const std::string& a, const std::string& b)
+{
+  return std::ranges::equal(a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
 void ToLower(std::wstring& s)
 {
   // The capitals of Latin-1 and Cyrillic
@@ -243,12 +274,22 @@ struct CPluginSource : Addon
   bool ProvidesSeveral() const { return multiple; }
 };
 enum class AddonType { PLUGIN };
+enum class OnlyEnabled { CHOICE_YES };
 using VECADDONS = std::vector<std::shared_ptr<Addon>>;
 struct Manager
 {
   VECADDONS installed;
   EventsFor<AddonEvent> events;
   auto& Events() { return events; }
+  Strings off; //!< installed, and disabled
+  bool GetAddon(const std::string& id, std::shared_ptr<Addon>& addon, AddonType, OnlyEnabled)
+  {
+    const auto it = std::ranges::find_if(installed, [&id](const auto& one) { return one->ID() == id; });
+    if (it == installed.end() || std::ranges::count(off, id))
+      return false;
+    addon = *it;
+    return true;
+  }
   bool GetAddons(VECADDONS& sources, AddonType)
   {
     ++trace.extensions;
@@ -277,7 +318,8 @@ struct CSkinInfo
   {
     return (page && name == "HadesSearch.xml") || (rows && name == "HadesRows.xml");
   }
-  std::map<std::string, bool> flags;
+  // The page of Home of before 3.1, but in the checks of the new one (home_page.cpp).
+  std::map<std::string, bool> flags{{"hades_classic_home", true}};
   int TranslateBool(const std::string& name) { return TranslateString(name); }
   bool GetBool(int id) { return flags[names.at(id)]; }
   void SetBool(int id, bool value) { flags[names.at(id)] = value; }
@@ -313,14 +355,16 @@ struct CFavouritesURL
   int GetWindowID() const { return path.starts_with("music:") ? WINDOW_MUSIC_NAV : WINDOW_VIDEO_NAV; }
   std::string GetTarget() const { return path.substr(path.find(':') + 1); }
 };
+struct CBookmark
+{
+  double timeInSeconds{}, totalTimeInSeconds{};
+  bool IsPartWay() const { return timeInSeconds > 0 && totalTimeInSeconds > 0; }
+};
+inline const std::string MediaTypeEpisode = "episode";
 struct CVideoInfoTag
 {
   struct Rating { float rating{}; };
-  struct Resume
-  {
-    double timeInSeconds{}, totalTimeInSeconds{};
-    bool IsPartWay() const { return timeInSeconds > 0 && totalTimeInSeconds > 0; }
-  };
+  using Resume = CBookmark;
   std::string m_type, m_strTitle, m_strShowTitle, m_strPlot;
   Strings m_genre;
   int m_iSeason{-1}, m_iEpisode{-1}, year{}, seconds{}, plays{-1};
@@ -342,10 +386,12 @@ struct CVideoInfoTag
   void SetPlayCount(int count) { plays = count; }
   Resume GetResumePoint() const { return resume; }
   void SetResumePoint(double at, double of, const std::string&) { resume = {at, of}; }
+  void SetResumePoint(const Resume& mark) { resume = mark; }
 };
 struct CGUIListItem
 {
   virtual ~CGUIListItem() = default;
+  virtual void SetLabel(const std::string&) { STOP(); }
   virtual CVariant GetProperty(const std::string&) const { return {}; }
 };
 struct CFileItem : CGUIListItem
@@ -380,7 +426,12 @@ struct CFileItem : CGUIListItem
     return it == properties.end() ? CVariant{} : it->second;
   }
   void SetProperty(const std::string& name, const CVariant& value) { properties[Lower(name)] = value; }
+  bool HasProperty(const std::string& name) const { return properties.contains(Lower(name)); }
+  void ClearProperty(const std::string& name) { properties.erase(Lower(name)); }
   std::string Get(const std::string& name) const { return GetProperty(name).asString(); }
+  bool live{};
+  bool IsLiveTV() const { return live; }
+  const std::map<std::string, std::string>& GetArt() const { return art; }
   bool HasArt(const std::string& type) const { return art.contains(type); }
   std::string GetArt(const std::string& type) const { return HasArt(type) ? art.at(type) : ""; }
   void SetArt(const std::string& type, const std::string& image) { art[type] = image; }
@@ -389,22 +440,33 @@ struct CFileItem : CGUIListItem
   const std::string& GetPath() const { return path; }
   void SetPath(std::string p) { path = std::move(p); }
   std::string GetLabel() const { return label; }
+  void SetLabel(const std::string& text) override { label = text; }
   void SetLabel2(std::string text) { label2 = std::move(text); }
 };
+enum class SortBy { LABEL };
+enum class SortOrder { ASCENDING };
 struct CFileItemList : std::vector<std::shared_ptr<CFileItem>>
 {
   using vector::vector;
   std::string path, content;
+  std::map<std::string, CVariant> properties; //!< of the list itself
+  void SetProperty(const std::string& name, const CVariant& value) { properties[name] = value; }
   int Size() const { return static_cast<int>(size()); }
   bool IsEmpty() const { return empty(); }
   void Add(std::shared_ptr<CFileItem> item) { push_back(std::move(item)); }
   void Append(const CFileItemList& others) { insert(end(), others.begin(), others.end()); }
   void ClearItems() { clear(); }
+  void Sort(SortBy, SortOrder) { std::ranges::sort(*this, {}, [](const auto& item) { return item->label; }); }
   void SetPath(std::string p) { path = std::move(p); }
   const std::string& GetPath() const { return path; }
   const std::string& GetContent() const { return content; }
 };
 
+namespace KODI::VIDEO
+{
+inline bool IsFilmOfVersions(const CFileItem& item) { return item.Get("Versions") == "yes"; }
+} // namespace KODI::VIDEO
+#include "HomeNotes.h"
 #include "ScriptText.cpp"
 #include "PluginRequest.h"
 
@@ -448,8 +510,9 @@ struct Password
 } g_passwordManager;
 struct CMediaSource
 {
-  std::string folder;
+  std::string strPath;
   bool locked;
+  std::string strName{};
   const CMediaSource& GetLockInfo() const { return *this; }
   bool IsLocked() const { return locked; }
 };
@@ -468,7 +531,7 @@ struct CUtil
   static int GetMatchingSource(const std::string& path, std::vector<CMediaSource>& shares, bool&)
   {
     trace.matched.push_back(path);
-    const auto it = std::ranges::find(shares, path, &CMediaSource::folder);
+    const auto it = std::ranges::find(shares, path, &CMediaSource::strPath);
     return it == shares.end() ? -1 : static_cast<int>(it - shares.begin());
   }
 };
@@ -529,9 +592,14 @@ struct Windows
 {
   int previous{WINDOW_INVALID}, next{WINDOW_INVALID};
   bool modal{};
+  int side{}, dirty{}, geometryReads{};
+  void MarkDirty() { ++dirty; }
   bool HasModalDialog(bool) const { return modal; }
   auto& GetInfoProviders() { return *this; }
   auto& GetGUIControlsInfoProvider() { return *this; }
+  auto& GetLibraryInfoProvider() { return *this; }
+  std::set<int> library; //!< what the video library has
+  bool GetLibraryBool(int what) const { return library.contains(what); }
   bool GetBool(bool& value, const CGUIListItem*, int context,
                const KODI::GUILIB::GUIINFO::CGUIInfo& info) const
   {
@@ -562,6 +630,8 @@ struct Windows
   {
     trace.opened.emplace_back(window, params);
   }
+  std::vector<int> posted; //!< the controls whose press waits for its turn
+  template<class Message> void SendThreadMessage(const Message& message, int) { posted.push_back(message.sender); }
 };
 struct CGUIComponent
 {
@@ -796,14 +866,20 @@ struct CFile
   void Flush() {}
   void Close() {}
 };
-enum { DIR_FLAG_BYPASS_CACHE };
+enum { DIR_FLAG_BYPASS_CACHE, DIR_FLAG_DEFAULTS };
 struct CDirectory
 {
   inline static std::set<std::string> made;
+  inline static CFileItemList playlists; //!< of videos, of the profile
   static bool Exists(const std::string& path) { return made.contains(path); }
   static bool Create(const std::string& path) { return made.insert(path).second; }
   static bool GetDirectory(const std::string& path, CFileItemList& items, const char*, int)
   {
+    if (path == "special://videoplaylists/")
+    {
+      items = playlists;
+      return true;
+    }
     for (const auto& [name, text] : CFile::disk)
       if (name.starts_with(path))
         items.push_back(std::make_shared<CFileItem>(name, ""));
@@ -821,6 +897,10 @@ struct CSpecialProtocol
 struct URIUtils
 {
   static std::string GetFileName(const std::string& path) { return path.substr(path.rfind('/') + 1); }
+  static bool IsLibraryContent(const std::string& path)
+  {
+    return path.starts_with("library://") || path.starts_with("videodb://");
+  }
 };
 // What a text of these holds is what was written, by its number. JSON itself is not checked here.
 struct Written
@@ -845,8 +925,10 @@ struct CJSONVariantWriter
 };
 struct CJSONVariantParser
 {
-  static bool Parse(const std::string& text, CVariant& value)
+  static bool Parse(std::string text, CVariant& value)
   {
+    if (text.starts_with('{'))
+      text.erase(0, 1);
     if (!text.starts_with("json ") || std::stoul(text.substr(5)) >= Written::all.size())
       return false;
     value = Written::all[std::stoul(text.substr(5))];
@@ -854,10 +936,39 @@ struct CJSONVariantParser
   }
 };
 // What was seen, by address: how many times, or how far with a minus sign.
+enum class VideoDbContentType { MOVIES };
 struct CVideoDatabase
 {
+  inline static Strings genres;
+  bool GetGenresNav(const std::string& path, CFileItemList& items, VideoDbContentType)
+  {
+    if (path != "videodb://movies/genres/")
+      STOP();
+    for (const auto& genre : genres)
+      items.push_back(std::make_shared<CFileItem>(genre));
+    return true;
+  }
   inline static std::map<std::string, int> seen;
   bool Open() { return true; }
+  // What it says of one address, and what happens meanwhile: it can be on another machine.
+  inline static std::map<std::string, CBookmark> marks;
+  inline static std::function<void()> meanwhile;
+  inline static CFileItemList going; //!< of the library
+  bool GetResumeBookMark(const std::string& url, CBookmark& mark)
+  {
+    if (meanwhile)
+      std::exchange(meanwhile, nullptr)();
+    if (marks.contains(url))
+      mark = marks[url];
+    return marks.contains(url);
+  }
+  int GetPlayCount(const std::string& url) { return seen.contains(url) ? seen[url] : -1; }
+  bool GetContinueWatching(CFileItemList& items, size_t, int)
+  {
+    for (const auto& item : going)
+      items.push_back(std::make_shared<CFileItem>(*item));
+    return true;
+  }
   void GetPlayCounts(const std::string&, CFileItemList& items)
   {
     for (const auto& item : items)
@@ -937,8 +1048,39 @@ struct CGUIMessage
   int GetParam2() const { return second; }
 };
 using Known = std::vector<std::shared_ptr<const CFileItem>>;
+struct TiXmlText
+{
+  std::string text;
+};
+struct TiXmlElement
+{
+  std::string name, text;
+  std::map<std::string, std::string> attributes;
+  explicit TiXmlElement(std::string n = {}) : name(std::move(n)) {}
+  void SetAttribute(const std::string& key, const std::string& value) { attributes[key] = value; }
+  void SetAttribute(const std::string& key, int value) { attributes[key] = std::to_string(value); }
+  void InsertEndChild(const TiXmlText& child) { text = child.text; }
+};
+namespace IMAGE_FILES
+{
+struct CTitleLogoImageFileLoader
+{
+  inline static std::vector<std::string> asked;
+  static std::string Of(const CFileItem& item) { asked.push_back(item.label); return {}; }
+};
+} // namespace IMAGE_FILES
 struct CDirectoryProvider
 {
+  // The lists of the library, as a skin has them: by their address, once the database answers.
+  inline static std::map<std::string, CFileItemList> library;
+  inline static bool answers{true};
+  inline static std::string late; // but for this one
+  std::map<std::string, std::string> attributes;
+  CDirectoryProvider(const TiXmlElement* content, int parent) : attributes(content->attributes), url(content->text)
+  {
+    if ((parent != WINDOW_HOME && parent != WINDOW_HADES_SEARCH) || content->name != "content")
+      STOP();
+  }
   std::string url;
   std::shared_ptr<CPluginRequest> request;
   Known shown;
@@ -964,7 +1106,14 @@ struct CDirectoryProvider
     CFileItemList items;
     items.path = url;
     items.content = addons.pages[url].content;
-    if (!addons.Run(url, request->text, &items) || !request->Wanted())
+    // A folder of Kodi itself runs nothing (HomeFolder.cpp).
+    bool listed = addons.pages[url].ok;
+    if (!KODI::HOME::IsOwnFolder(url))
+      listed = addons.Run(url, request->text, &items);
+    else if (listed)
+      for (const auto& item : addons.pages[url].items)
+        items.push_back(std::make_shared<CFileItem>(item));
+    if (!listed || !request->Wanted())
     {
       request->state = CPluginRequest::State::FAILED;
       return;
@@ -1001,12 +1150,63 @@ struct CGUIControl
   int GetID() const { return id; }
   virtual bool CanFocus() const { return focusable; }
 };
+using CGUIStaticItemPtr = std::shared_ptr<CFileItem>;
+struct CStaticListProvider
+{
+  std::vector<CGUIStaticItemPtr> m_items;
+  bool Reorder(std::span<const std::string_view> ids);
+};
+#include "static_order.inc"
+
 struct CGUIBaseContainer : CGUIControl
 {
   std::unique_ptr<CDirectoryProvider> provider;
   bool canFocus{}, updating{};
   int selected{};
   CFileItemList items;
+  CStaticListProvider categories;
+  int orderUpdates{};
+  std::set<std::string> hidden;
+  // As it is done each time that a list is drawn
+  void UpdateListProvider()
+  {
+    if (!provider || provider->attributes.empty())
+      return;
+    updating = !CDirectoryProvider::answers || provider->url == CDirectoryProvider::late;
+    if (updating)
+      return;
+    const auto chosen = Chosen();
+    items = CDirectoryProvider::library[provider->url];
+    selected = std::max(0, std::min(selected, items.Size() - 1));
+    Find(chosen);
+    canFocus = !items.empty();
+  }
+  void UpdateListProvider(bool force)
+  {
+    if (!force || categories.m_items.empty())
+      return;
+    items.clear();
+    for (const auto& item : categories.m_items)
+      if (!hidden.contains(item->Get("id")))
+        items.push_back(item);
+  }
+  void SetStaticItemOrder(std::span<const std::string_view> ids)
+  {
+    ++orderUpdates;
+    if (categories.Reorder(ids))
+      UpdateListProvider(true);
+  }
+  // As a container does: the card that was chosen is so in its new place.
+  std::string Chosen() const { return selected >= 0 && selected < static_cast<int>(items.size()) ? items[selected]->GetPath() : ""; }
+  void Find(const std::string& chosen)
+  {
+    for (int i = 0; i < static_cast<int>(items.size()); ++i)
+      if (!chosen.empty() && items[i]->GetPath() == chosen)
+      {
+        selected = i;
+        return;
+      }
+  }
   void SetListProvider(std::unique_ptr<CDirectoryProvider> next)
   {
     provider = std::move(next);
@@ -1014,9 +1214,11 @@ struct CGUIBaseContainer : CGUIControl
     canFocus = false;
     if (provider && !provider->shown.empty())
     {
+      const auto chosen = Chosen();
       items.clear();
       for (const auto& item : provider->shown)
         items.push_back(std::make_shared<CFileItem>(*item));
+      Find(chosen);
       canFocus = true;
     }
   }
@@ -1075,14 +1277,49 @@ struct CGUIBaseContainer : CGUIControl
 };
 struct CGUIListContainer : CGUIBaseContainer {};
 constexpr int ID_LINES = 28300; //!< the list of the page of the rows
+// No rendering here. Simulate the current screen and the resolved Home setting.
+inline int SideOfScreen(std::string* label = nullptr)
+{
+  ++state.gui.windows.geometryReads;
+  const int side = state.gui.windows.side;
+  if (side && label)
+    *label = side == 310 ? "2.35:1" : "2.40:1";
+  return side;
+}
+
 struct CGUIWindow
 {
-  CGUIWindow() { row.id = 28113; }
+  bool m_windowLoaded{};
+  int m_exclusiveMouseControl{};
+  virtual std::unique_ptr<TiXmlElement> Prepare(const std::unique_ptr<TiXmlElement>&)
+  {
+    return {};
+  }
+  bool animating{};
+  bool IsAnimating(int) const { return animating; }
+  void FreeResources(bool force)
+  {
+    if (!force)
+      STOP();
+    OnWindowUnload();
+    m_windowLoaded = false;
+  }
+  // The file of the window, read again when a condition of its includes changed.
+  virtual void AllocResources(bool forceLoad = false)
+  {
+    if (forceLoad)
+      FreeResources(true);
+    m_windowLoaded = true;
+  }
+  CGUIWindow() { row.id = 28113; unseen.shown = false; }
+  virtual int ScopeSide() const { return 0; }
   CGUIWindow(int window, const char*) : CGUIWindow() { id = window; }
   enum { KEEP_IN_MEMORY } m_loadType{};
   int id{WINDOW_HOME};
   std::map<int, CGUIListContainer> lists;
   CGUIListContainer row;
+  CGUIListContainer unseen;
+  std::set<int> hidden; //!< what can have the focus without being seen, as a skin can say
   CGUIBaseContainer* source{&row};
   CGUIListContainer menu;
   std::set<int> places; //!< the lists that the skin file has for the rows of the sections
@@ -1119,13 +1356,23 @@ struct CGUIWindow
   }
   virtual ~CGUIWindow() = default;
   int m_lastControlID{}, savedIndex{}, inits{};
-  virtual void OnInitWindow()
+  struct State { int m_id, m_data; };
+  std::vector<State> m_controlStates;
+  virtual void RestoreControlStates()
   {
+    for (const auto& control : m_controlStates)
+      menu.OnMessage(CGUIMessage{GUI_MSG_ITEM_SELECT, id, control.m_id, control.m_data});
     row.OnMessage(CGUIMessage{GUI_MSG_ITEM_SELECT, id, 28113, savedIndex});
     focused = m_lastControlID ? m_lastControlID : 9000;
   }
+  virtual void OnInitWindow()
+  {
+    menu.UpdateListProvider(true);
+    RestoreControlStates();
+  }
   virtual void OnDeinitWindow(int)
   {
+    m_controlStates = {{9000, menu.GetSelectedItem()}};
     m_lastControlID = focused;
     savedIndex = row.GetSelectedItem();
     focused = 0;
@@ -1134,6 +1381,13 @@ struct CGUIWindow
   void Unload() { OnWindowUnload(); }
   virtual void FrameMove() {}
   virtual bool OnAction(const CAction&) { return false; }
+  int before{WINDOW_HOME}; //!< the window that it goes back to
+  virtual bool OnBack(int)
+  {
+    OnDeinitWindow(before);
+    state.gui.windows.active = before;
+    return true;
+  }
   virtual bool OnMessage(CGUIMessage& msg)
   {
     if (msg.message == GUI_MSG_ITEM_SELECTED)
@@ -1150,6 +1404,11 @@ struct CGUIWindow
     if (msg.message == GUI_MSG_WINDOW_INIT)
     {
       ++inits;
+      if (!m_windowLoaded)
+      {
+        Prepare({});
+        m_windowLoaded = true;
+      }
       OnInitWindow();
       return true;
     }
@@ -1177,13 +1436,15 @@ struct CGUIWindow
   int GetFocusedControlID() const { return focused; }
   CGUIControl* GetFirstFocusableControl(int id)
   {
+    if (hidden.contains(id))
+      return &unseen;
     return visible.contains(id) || (places.contains(id) && lists[id].canFocus) ? &row : nullptr;
   }
   CGUIControl* GetControl(int id)
   {
     if (id == 9000)
       return &menu;
-    if ((id > 28200 && id <= 28212) || places.contains(id))
+    if ((id > 28200 && id <= 28218) || (id > 28318 && id <= 28322) || places.contains(id))
     {
       lists[id].id = id;
       return &lists[id];
@@ -1200,9 +1461,10 @@ struct CGUIWindow
 };
 namespace ANNOUNCEMENT
 {
-enum AnnouncementFlag { AudioLibrary, VideoLibrary };
+enum AnnouncementFlag { AudioLibrary, VideoLibrary, Other };
 struct IAnnouncer
 {
+  virtual ~IAnnouncer() = default;
   virtual void Announce(AnnouncementFlag, const std::string&, const std::string&, const CVariant&) = 0;
 };
 }
@@ -1215,12 +1477,98 @@ struct IJobCallback { virtual void OnJobComplete(unsigned int, bool, CJob*) = 0;
     OnMessage(msg); \
   } while (0)
 #include "SmallFile.h"
+#include "HomeContinue.h"
+#ifndef HADES_CONTINUE
+// What goes on, which has checks of its own (home_first.py, home_continue.py). Here only that it is asked, and with what.
+namespace KODI::HOME
+{
+struct GoesOn
+{
+  std::vector<Finished> finished;
+  std::vector<std::string> found;
+  int forgotten{}, renewed{}, heard{};
+  bool known{};
+} going;
+bool HasFinished() { return !going.finished.empty(); }
+std::optional<Finished> NextFinished()
+{
+  auto first = going.finished.front();
+  going.finished.erase(going.finished.begin());
+  return first;
+}
+void FoundNext(const Finished& finished, const std::shared_ptr<const CFileItem>& next)
+{
+  going.found.push_back(finished.url + " > " + (next ? next->path : "nothing"));
+}
+void NotFoundNow(const Finished& finished) { going.found.push_back(finished.url + " > not now"); }
+void ForgetContinue() { ++going.forgotten; going.known = false; }
+void RenewContinue() { ++going.renewed; }
+bool KnowsAddons() { return going.known; }
+std::shared_ptr<void> ListenForNext() { ++going.heard; return {}; }
+} // namespace KODI::HOME
+#endif
+#include "FoldText.h"
+#include "FoldText.cpp"
+#include "HomeFind.h"
+// What there is here for some words, which has checks of its own (home_find.py). Here the answer is given.
+namespace KODI::HOME
+{
+struct Here
+{
+  bool library{}, known{true}, phone{true};
+  std::vector<std::string> has; //!< the groups with something
+  Strings asked, writing;
+  int phones{};
+} here;
+bool HasLibrary() { return here.library; }
+std::string FindUrl(std::string_view group, const std::string& words)
+{
+  return "videodb://search/?for=" + std::string(group) + "&words=" + words;
+}
+Inquiry::Inquiry(const std::string& words)
+  : m_answer(std::make_shared<Arrivals<FindGroup>>()), m_start(TestClock::now())
+{
+  here.asked.push_back(words);
+}
+// Each group is found when the check says, in the order of the page
+bool Inquiry::Ended() const
+{
+  for (const auto& group : FIND_GROUPS)
+    if (const auto it = std::ranges::find(here.has, group.name); it != here.has.end())
+    {
+      m_answer->Add(group);
+      here.has.erase(it);
+    }
+  if (here.known)
+    m_answer->End();
+  return m_answer->Ended();
+}
+std::optional<std::vector<FindGroup>> Inquiry::Take()
+{
+  return m_answer->Take(TestClock::now() - m_start < LIMIT);
+}
+Writing::Writing(const std::string& words) { here.writing.push_back("+" + words); }
+Writing::~Writing() { here.writing.push_back("-"); }
+bool OpenPhone()
+{
+  ++here.phones;
+  return here.phone;
+}
+} // namespace KODI::HOME
 #include "HomeShelves.cpp"
 #include "HomeSources.cpp"
 #include "HomeEditor.cpp"
 #include "GUIWindowHadesSearch.cpp"
 #include "GUIWindowHadesRows.cpp"
 #include "callbacks.inc"
+
+std::unique_ptr<TiXmlElement> CGUIWindowHome::Prepare(const std::unique_ptr<TiXmlElement>&)
+{
+  m_scopeAvailable = true;
+  m_scopeRequested = ScopeEnabled();
+  m_scopeSide = m_scopeRequested ? SideOfScreen() : 0;
+  return {};
+}
 
 CGUIWindowHome::CGUIWindowHome() : m_updateRA(0) {}
 CGUIWindowHome::~CGUIWindowHome() = default;
@@ -1277,9 +1625,19 @@ struct Home : CGUIWindowHome
     textures = {};
     opened.reset();
     CVideoDatabase::seen.clear();
+    CVideoDatabase::genres.clear();
+    CDirectoryProvider::library.clear();
+    CDirectoryProvider::answers = true;
+    CDirectoryProvider::late.clear();
+    IMAGE_FILES::CTitleLogoImageFileLoader::asked.clear();
+#ifndef HADES_CONTINUE
+    KODI::HOME::going = {};
+#endif
+    KODI::HOME::here = {};
     CDirectoryProvider::asking.clear();
     CDirectoryProvider::held = CApplicationPlayer::playing = false;
     XFILE::CDirectory::made.clear();
+    XFILE::CDirectory::playlists.clear();
     XFILE::CFile::disk.clear();
     XFILE::CFile::full = false;
     CGUIKeyboardFactory::shown = 0;

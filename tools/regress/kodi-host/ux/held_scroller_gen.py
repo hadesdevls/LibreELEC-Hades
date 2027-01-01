@@ -12,6 +12,9 @@ head = (guilib / 'VisibleEffect.h').read_text()
 source = (guilib / 'VisibleEffect.cpp').read_text()
 start = head.index('class CScroller\n')
 out = ['#pragma once\n#include "guilib/Tween.h"\n#include <memory>\n#include <utility>\n',
+       # (3.1: how long the movements of the look last, and whether there are any: HadesLook.h)
+       'struct CHadesLook\n{\n  inline static bool still = false;\n'
+       '  static unsigned int FadeTime(unsigned int asked) { return still ? 0 : asked; }\n};\n',
        head[start:head.index('\n};\n', start) + 4]]
 parts = re.findall(r'^(?:\w[\w&: ]* )?CScroller(?:&\s+CScroller)?::.*?^}\n|^CScroller::~CScroller\(\) = default;\n', source,
                    re.M | re.S)

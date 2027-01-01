@@ -65,9 +65,12 @@ need(re.search(r'struct\s*\{\s*int source = STREAM_SOURCE_NONE;\s*int64_t demuxe
 # the start, default settings
 ods = body(vp, 'void CVideoPlayer::OpenDefaultStreams(bool reset)')
 need(ordered(ods, '  m_subtitleStandInFor = {};\n',
-             'PredicateSubtitlePriority psp(as.language, m_processInfo->GetVideoSettings().m_SubtitleStream);'),
+             'const int subtitleIndex = trackIndex(',
+             'StreamType::SUBTITLE, m_processInfo->GetVideoSettings().m_SubtitleStream, subtitlePid);',
+             'PredicateSubtitlePriority psp(as.language, subtitleIndex);'),
      'OpenDefaultStreams(): chosen anew, nothing stood in for, before the subtitles are chosen')
-need(ordered(ods, 'if (isDefaultVideosettings)', 'if (!psp.relevant(stream))\n          visible = false;',
+need(ordered(ods, 'if (isDefaultVideosettings)',
+             'if (!psp.relevant(stream) && !(forcedOnly >= 0 && &stream == &subtitles.front()))\n          visible = false;',
              'const bool forcedRead{!visible && ReadForcedInAudioLanguage(stream)};',
              'if (!forcedRead && !visible && StreamUtils::IsCodecSupportForcedOverlay(stream.codecId) &&\n'
              '            !stream.language.Matches(as.language))\n        {\n          KeepHiddenChoice(stream);\n          valid = false;'),
@@ -106,8 +109,7 @@ need(vp.count('AdaptForcedSubtitles();') == 1 and
 
 # the stand-in
 rf = body(vp, 'bool CVideoPlayer::ReadForcedInAudioLanguage(const SelectionStream& chosen)')
-need(ordered(rf, 'if (!m_pInputStream || m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) ||\n'
-                 '      (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && m_State.menuType != MenuType::NONE))\n'
+need(ordered(rf, 'if (!m_pInputStream || m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) || PlaysBlurayMenus())\n'
                  '    return false;', 'StandIn('),
      'the stand-in: neither on a DVD nor with a Blu-ray\'s menus, before anything is chosen')
 need(ordered(rf, 'const SelectionStream as{m_SelectionStreams.Get(StreamType::AUDIO, GetAudioStream())};',
@@ -136,7 +138,8 @@ need(ordered(ef, 'if (m_subtitleStandInFor.source == STREAM_SOURCE_NONE)\n    re
              'm_SelectionStreams.TypeIndexOf(StreamType::SUBTITLE, m_subtitleStandInFor.source,',
              'm_subtitleStandInFor = {};', 'if (index < 0)', 'UpdateContentState();',
              'if (!chosen.IsCurrent(m_CurrentSubtitle))',
-             'TellDiscStreamChoice(StreamType::SUBTITLE, chosen.demuxerId, chosen.id, chosen.source, true);',
+             'TellDiscStreamChoice(StreamType::SUBTITLE, chosen.demuxerId, chosen.id, chosen.source,\n'
+             '                         !m_subtitlesForNow);',
              'ReopenSubtitleStream(chosen);', 'else\n    UpdateContentState();'),
      'shown again: the stream chosen opened again and the disc told (shown), the stand-in forgotten first')
 fg = body(vp, 'void CVideoPlayer::ForgetForcedStandIn()')
@@ -151,7 +154,8 @@ need(ordered(ucs, 'm_content.m_subtitleIndex =\n      m_SelectionStreams.TypeInd
      'the player reports the stream chosen while another stands in (before the DVD\'s own)')
 code = re.sub(r'//[^\n]*', '', vp)
 need(code.count('ReadForcedInAudioLanguage(') == 4 and code.count('EndForcedStandIn()') == 2 and
-     code.count('ForgetForcedStandIn()') == 3,
+     code.count('ForgetForcedStandIn()') == 4 and
+     ordered(body(vp, 'bool CVideoPlayer::ShowForcedOnly()'), 'ForgetForcedStandIn();', 'OpenStream(m_CurrentSubtitle,'),
      'the stand-in read at the start, on hiding and on an audio change only; ended and forgotten where above only')
 
 # A forced object is evidence about the decoded stream, including a hidden

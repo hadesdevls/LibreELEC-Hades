@@ -2,7 +2,7 @@
  * Copyright (C) 2026 Hades
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Host test of the clip of the A/B comparison of "Check this setup" (packages/mediacenter/hades-check,
+ * Host test of the clip of the A/B comparison of "Check picture and sound" (packages/mediacenter/hades-check,
  * clips/abclip.py): the extension blocks of the RPU of every picture as FFmpeg's HEVC decoder exports them
  * (AV_FRAME_DATA_DOVI_METADATA), one line a picture, for check_clips_tests.py to compare with clips.json:
  *   frame <n> refresh <scene_refresh_flag> blocks <count>

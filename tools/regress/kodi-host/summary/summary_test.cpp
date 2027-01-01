@@ -161,7 +161,7 @@ int main()
       prefixed = prefixed && k.compare(0, 6, "hades.") == 0 && k.size() > 6;
     }
     Need(keys.size() == S::KEYS.size() && prefixed, "the keys of the summary: distinct, hades.*");
-    for (const char* k : {"hades.sum.vbadge", "hades.sum.abadge", "hades.audio.path", "hades.audio.format",
+    for (const char* k : {"hades.sum.vbadge", "hades.sum.abadge", "hades.sum.abadge.en", "hades.audio.path", "hades.audio.format",
                           "hades.audio.channels", "hades.audio.objects", "hades.out.mode", "hades.out.signal",
                           "hades.out.depth"})
       Need(S::IsKey(k), std::string("asked for, and a key of the summary: ") + k);

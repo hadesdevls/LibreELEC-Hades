@@ -165,6 +165,35 @@ int main()
           "a native frame that is not drawn at once has something over it");
   }
   {
+    CNativeDirect way;
+    Check(!way.Failed() && !way.Failed() && way.Usable(), "two pictures that only the composed way draws");
+    way.Made();
+    Check(!way.Failed() && !way.Failed() && way.Usable(), "one drawn at once between them: from the start again");
+    Check(way.Failed() && !way.Usable() && !way.ForGood(), "three in a row: composed, for this video");
+    Check(!way.Failed(), "said once");
+    way.Made();
+    Check(!way.Usable(), "no way back within the video");
+    way.Restart();
+    Check(way.Usable(), "tried again in the next");
+    Check(!way.Failed() && !way.Failed(), "with its own count");
+    way.Restart();
+    Check(!way.Failed() && !way.Failed() && way.Usable(), "failures of a video that ended are not of the next");
+    Check(way.Failed() && way.ForGood(), "given up in a second video: until Kodi starts again");
+    way.Restart();
+    Check(!way.Usable(), "and not tried in the third");
+    const std::string bridge = Source("cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp"),
+                      header = Source("cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h");
+    Check(Times(bridge, "void CDVBridgeGLES::Reset()") == 1 && Times(bridge, "m_nativeDirect.Restart();") == 1 &&
+              bridge.find("m_nativeDirect.Restart();") > bridge.find("void CDVBridgeGLES::Reset()") &&
+              bridge.find("m_nativeDirect.Restart();") - bridge.find("void CDVBridgeGLES::Reset()") < 1500,
+          "the end of a native output is told");
+    Check(Times(bridge, "if (packedFailed && m_prepared && m_nativeDirect.Failed())") == 1 &&
+              Times(bridge, "else if (m_direct) m_nativeDirect.Made();") == 1,
+          "only a picture that the composed way drew counts");
+    Check(Times(bridge, "m_nativeDirect.Usable()") == 2 && Times(header, "m_nativeDirect.Usable()") == 1,
+          "drawn, asked for and foretold by the same answer");
+  }
+  {
     const std::string renderer = Source("cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp"),
                       window = Source("windowing/gbm/WinSystemGbmGLESContext.cpp");
     Check(Times(renderer, "if (m_dvConvert && dvbridge_map_color_refused(picture.doviMetadata.Data(), "

@@ -89,7 +89,7 @@ def text_mask(text, px, weight, tracking=0.0, ss=4):
     return a / 255.0
 
 
-def mark(w, h, cx, cy, radius, wide=True, streak=(1.8, 3.2), floor=0.10, ss=2):
+def mark(w, h, cx, cy, radius, wide=True, streak=(1.8, 3.2), floor=0.10, ss=2, first=1.0, point=1.0):
     """The light of the mark, in colour, on a canvas of w by h: (h, w, 3).
 
     (cx, cy) is the centre of the dark disc and radius its radius. A sharp rim just outside the disc,
@@ -97,7 +97,9 @@ def mark(w, h, cx, cy, radius, wide=True, streak=(1.8, 3.2), floor=0.10, ss=2):
     the far side; the point where the light breaks through; and, through that point, the thin line
     that a camera lens draws from a light so much brighter than the rest. streak: between which two
     distances from the point, in radii, that line fades out (None: no line). On a tile it has to end
-    inside the tile: a line that the edge cuts reads as a scratch.
+    inside the tile: a line that the edge cuts reads as a scratch. first and point: how much there is
+    of the light on that side, and of the point with its line (1: the mark; less, an eclipse on its
+    way to it, which only the motion of the public page draws).
     """
     W, H, R = w * ss, h * ss, radius * ss
     y, x = np.mgrid[0:H, 0:W].astype(np.float64)
@@ -111,10 +113,10 @@ def mark(w, h, cx, cy, radius, wide=True, streak=(1.8, 3.2), floor=0.10, ss=2):
     edge_out = max(0.020 * R, 0.90 * ss)
     rim = np.where(d >= 0.0, np.exp(-((d / edge_out) ** 2)), np.exp(-((d / edge_in) ** 2)))
     near = 0.60 * np.exp(-out / (0.075 * R)) * (d >= 0.0)
-    light = (floor + (1.0 - floor) * side**1.7) * (1.6 * rim + near)
+    light = (floor + first * (1.0 - floor) * side**1.7) * (1.6 * rim + near)
     if wide:
         far = 0.22 * np.exp(-out / (0.40 * R)) * (d >= 0.0)
-        light += (0.30 + 0.70 * side) * far * (1.0 - smoothstep(2.0 * R, 3.6 * R, r))
+        light += (0.30 + first * 0.70 * side) * far * (1.0 - smoothstep(2.0 * R, 3.6 * R, r))
     px = x - R * np.cos(FIRST_LIGHT)
     py = y - R * np.sin(FIRST_LIGHT)
     q = np.hypot(px, py)
@@ -123,12 +125,12 @@ def mark(w, h, cx, cy, radius, wide=True, streak=(1.8, 3.2), floor=0.10, ss=2):
     # mark from a plain ring)
     bead = max(0.055 * R, 0.85 * ss)
     halo = max(0.22 * R, 2.2 * ss)
-    light += (2.8 * np.exp(-((q / bead) ** 2)) + 0.75 * np.exp(-q / halo)) * behind
+    light += point * (2.8 * np.exp(-((q / bead) ** 2)) + 0.75 * np.exp(-q / halo)) * behind
     if streak:
         thin = max(0.011 * R, 0.5 * ss)
         line = np.exp(-((py / thin) ** 2)) * np.exp(-np.abs(px) / (0.85 * R))
-        light += 0.40 * line * (1.0 - smoothstep(streak[0] * R, streak[1] * R, np.abs(px))) * behind
-    k = (0.8 * np.exp(-q / (0.6 * R)))[..., None]
+        light += point * 0.40 * line * (1.0 - smoothstep(streak[0] * R, streak[1] * R, np.abs(px))) * behind
+    k = (0.8 * min(first, 1.0) * np.exp(-q / (0.6 * R)))[..., None]
     tint = SILVER * (1.0 - k) + WARM * k
     img = 1.0 - np.exp(-1.6 * light[..., None] * tint)
     img = np.clip(img - 0.4 / 255.0, 0.0, None) / (1.0 - 0.4 / 255.0)  # ends in exact black

@@ -6,7 +6,8 @@
  * window system itself (link_again_gen.py), on an output that only remembers when it was off, with a clock of the test.
  * What it has to be: the output off for half a second, once, with any driver; the film told of it as of a change of mode;
  * native output left and entered around it, two seconds apart, with its last entry after half a second off too where the
- * driver sets the output up again for it anyway; and nothing at all while nobody asks.
+ * driver sets the output up again for it anyway; and nothing at all while nobody asks. Asked for twice in a minute, Dolby
+ * Vision Standard gives way to Low-Latency where the display takes both, for that video, until somebody says that it shows.
  */
 #define HAVE_DVBRIDGE 1
 #include <chrono>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 struct TestClock
@@ -41,6 +43,7 @@ static void Sleep(std::chrono::milliseconds time) { TestClock::at += time; }
 #include "windowing/gbm/HotplugRelink.h"
 #include "windowing/gbm/drm/NvidiaDualMode.h"
 #include "LinkAgain.inc"
+namespace DVBRIDGE { constexpr int TRANSPORT_WIDTH = 3840; }
 
 using namespace KODI::WINDOWING::GBM;
 using namespace std::chrono_literals;
@@ -63,24 +66,33 @@ struct StringUtils
 {
   static std::string Format(std::string_view text, const auto&...) { return std::string(text); }
 };
-namespace HDR_MORE_BITS { enum class Made { NOTHING, SOMETHING }; }
+#include "HdrMoreBits.inc"
 struct CModeChangeHold { enum class Kind { NONE, START }; Kind kind = Kind::NONE; Kind Holding() const { return kind; } };
 
 struct drmModeModeInfo { int hdisplay = 3840, vdisplay = 2160, vrefresh = 24, clock = 297000; };
-struct CDRMConnector { std::string GetName() const { return "HDMI-A-1"; } };
+struct CDRMConnector
+{
+  uint32_t id = 55;
+  const uint32_t* GetConnectorId() const { return &id; }
+  std::string GetName() const { return "HDMI-A-1"; }
+};
 struct CDRMAtomic;
 struct CDRMCrtc
 {
   bool on = true;
   std::optional<uint64_t> ReadPropertyValue(std::string_view) const { return on; }
 };
-struct CDRMUtils { virtual ~CDRMUtils() = default; };
+struct CDRMUtils
+{
+  virtual ~CDRMUtils() = default;
+  CDRMConnector connector;
+  CDRMConnector* GetConnector() { return &connector; }
+};
 struct CDRMLegacy : CDRMUtils {};
 // The output: when it went off and came on, and what it carried
 struct CDRMAtomic : CDRMUtils
 {
   CDRMCrtc crtc;
-  CDRMConnector connector;
   drmModeModeInfo mode;
   bool active = true, transport = false, staged = false, pending = false, refusedLast = false;
   int refuseOff = 0, refuseOn = 0, refuseAll = 0, modesetsAllowed = 0;
@@ -94,7 +106,6 @@ struct CDRMAtomic : CDRMUtils
   bool ModesetPending() const { return pending; }
   std::optional<TestClock::time_point> LastModesetAt() const { return modesetAt; }
   const drmModeModeInfo* GetSelectedMode() const { return &mode; }
-  CDRMConnector* GetConnector() { return &connector; }
   CDRMCrtc* GetCrtc() { return &crtc; }
   bool LastCommitRefused() const { return refusedLast; }
   void AllowModeset() { ++modesetsAllowed; }
@@ -123,7 +134,9 @@ struct COutputHandover
 {
   enum class Driver { NVIDIA_DRM, KMS_PROPERTIES };
   Driver driver = Driver::KMS_PROPERTIES;
-  bool holds = false, on = false, tunnel = false;
+  bool holds = false, on = false, tunnel = false, low = false, hdmi14b = false;
+  bool HeldLowLatency() const { return low; }
+  bool HeldHdmi14b() const { return hdmi14b; }
   Driver HeldDriver() const { return driver; }
   bool HoldsOutput() const { return holds; }
   bool TransportOn() const { return holds && on; }
@@ -146,14 +159,45 @@ struct CWinSystemGbmGLESContext
   struct { bool retry = false; bool RetryNeeded() const { return retry; } } m_hdr10Plus;
   bool m_dvEndDeferred = false, m_dvMovePending = false, m_dvHandOver = false, m_dvStartWaits = false;
   bool m_dvRendererNative = false, m_dvMenus = false, m_flipOutputOff = false, m_dispReset = false;
-  bool m_relinkDone = false, m_hdrLockArmed = false, switching = false;
-  HDR_MORE_BITS::Made m_hdrOnOutput = HDR_MORE_BITS::Made::NOTHING;
+  bool m_relinkDone = false, switching = false;
+  uint64_t m_hdrLockEpoch = 0;
+  HDR_MORE_BITS::COutputCheck m_hdrCheck;
   TestClock::time_point m_relinkAt{}, m_hdrLockAt{}, m_wokeAt{};
   int64_t backAt = 0, retryAt = 0;
   unsigned lost = 0, back = 0, menusEnded = 0, leftOff = 0, frames = 0;
+  LINK_AGAIN::COtherForm m_otherForm;
+  bool m_dvOtherForm = false, both = false, playing = true, lowRefused = false, lowChosen = false;
+  int m_nWidth = 3840;
+  int64_t reopenAt = 0; // the video stream is opened again then
+  unsigned asked = 0;
+  std::vector<void (CWinSystemGbmGLESContext::*)()> posted;
+
+  void LookForOtherForm();
+  void TakeOtherForm();
+  void LeaveOtherForm();
+  void AskOtherForm() { ++asked; }
+  void BetweenFrames(void (CWinSystemGbmGLESContext::*step)()) { posted.push_back(step); }
+  bool DVTakesBothForms() const { return both; }
+  bool OtherForm(bool on)
+  {
+    if (on && !playing)
+      return false;
+    if (m_dvOtherForm != on)
+      reopenAt = Ms() + 300;
+    m_dvOtherForm = on;
+    return true;
+  }
+  // What nobody saw is over: another video starts (DVNewVideo())
+  void AnotherVideo()
+  {
+    m_dvOtherForm = false;
+    reopenAt = Ms() + 300;
+  }
 
   void ResendSignal();
   void LookForLinkAgain();
+  HOTPLUG_RELINK::CRefusals<TestClock> m_relinkRefusals;
+  void RelinkOffResult(bool off);
   bool LinkAgainBusy() const;
 
   std::string DriverName() { return "driver"; }
@@ -209,16 +253,27 @@ struct CWinSystemGbmGLESContext
   void Frame()
   {
     LookForLinkAgain();
+    LookForOtherForm();
+    for (const auto step : std::exchange(posted, {}))
+      (this->*step)();
+    if (reopenAt && Ms() >= reopenAt)
+    {
+      reopenAt = 0;
+      EndDVBridge();
+    }
     if (m_outputHandover.holds && m_dvNativeRelink.Leaves() && Ms() >= retryAt)
     {
       retryAt = Ms() + 1000;
       if (EndDVBridge())
         DVRelinkTried(true);
     }
-    if (m_dvRendererNative && !m_dvNativeRelink.Holds(Ms(), m_dispReset))
+    if (m_dvRendererNative && !m_dvNativeRelink.Holds(Ms(), m_dispReset) && !(m_dvOtherForm && lowRefused))
     {
       if (!m_outputHandover.holds)
+      {
         m_outputHandover.holds = true;
+        m_outputHandover.low = m_dvOtherForm || lowChosen;
+      }
       const bool entry = !m_outputHandover.on;
       if (entry)
       {
@@ -280,10 +335,32 @@ int main()
     Check(w.D().offs.size() == 1 && Half(w.D().offs[0]), "an ordinary picture: off once, for half a second:" + Offs(w));
     Check(w.D().crtc.on && w.lost == 1 && w.back == 1, "... on again, and the film told that the display was lost and is back");
     Check(!w.m_linkAgain.Asked() && w.m_relinkDone, "... the request ends with it, and the display's hot-plug is its answer");
-    w.m_hdrOnOutput = HDR_MORE_BITS::Made::SOMETHING;
+    using HDR_MORE_BITS::Made;
+    auto& hdr = w.m_hdrCheck;
+    hdr.Set(w.m_hdrLockEpoch, Made::RGB_DEEP);
+    hdr.Reading();
     w.ResendSignal();
     w.Run(1s);
-    Check(w.D().offs.size() == 2 && w.m_hdrLockArmed, "... and again when it is asked again, with HDR looked at after it");
+    Check(w.D().offs.size() == 2 && hdr.Pending(w.m_hdrLockEpoch) == Made::RGB_DEEP,
+          "... and again when it is asked again, with HDR looked at after it");
+    Check(!hdr.Accept(w.m_hdrLockEpoch), "a read from before the resend cannot lower the new output");
+    hdr.Reading();
+    Check(hdr.Accept(w.m_hdrLockEpoch), "a read after the resend counts");
+    ++w.m_hdrLockEpoch;
+    Check(!hdr.Accept(w.m_hdrLockEpoch) && hdr.Pending(w.m_hdrLockEpoch) == Made::NOTHING,
+          "starting another video cancels a read still in flight");
+    Check(!hdr.Rearm(w.m_hdrLockEpoch), "a resend cannot rearm the previous video");
+    hdr.Set(w.m_hdrLockEpoch, Made::YCBCR422);
+    Check(!hdr.Accept(w.m_hdrLockEpoch), "a fresh probe cannot adopt an old answer");
+    hdr.Reading();
+    Check(hdr.Accept(w.m_hdrLockEpoch), "a fresh probe can read the new output");
+    hdr.Finish();
+    Check(!hdr.Accept(w.m_hdrLockEpoch) && hdr.Rearm(w.m_hdrLockEpoch),
+          "the check ends and can still be repeated");
+    hdr.Reading();
+    hdr.Set(w.m_hdrLockEpoch, Made::NOTHING);
+    Check(!hdr.Accept(w.m_hdrLockEpoch) && !hdr.Rearm(w.m_hdrLockEpoch),
+          "a mode without the deep HDR request never steps down");
   }
   {
     auto w = Film(Driver::KMS_PROPERTIES, false);
@@ -399,6 +476,10 @@ int main()
     w.ResendSignal();
     w.Run(3s);
     Check(w.D().crtc.on && w.D().offs.empty() && !w.lost, "the driver refuses to turn the output off: nothing changed, nobody told");
+    Check(!w.m_relinkDone && w.m_relinkRefusals.Due(TestClock::now()),
+          "a rejected manual OFF leaves the next link check available");
+    Check(w.m_relinkRefusals.SameConnector(55) && !w.m_relinkRefusals.SameConnector(72),
+          "a rejected manual OFF applies only to the connector in use");
   }
   {
     auto w = Film(Driver::KMS_PROPERTIES, false);
@@ -406,6 +487,107 @@ int main()
     w.ResendSignal();
     w.Run(1s);
     Check(!w.D().crtc.on && w.leftOff == 1 && w.D().modesetsAllowed == 1, "it refuses to turn it on: that is asked again (FlipOutputOn())");
+  }
+  // Twice in a minute: Standard did not bring the picture back
+  const auto twice = [](std::chrono::milliseconds apart, const auto& before)
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, true);
+    w.both = true;
+    before(w);
+    w.ResendSignal();
+    w.Run(apart);
+    w.ResendSignal();
+    w.Run(7s);
+    return w;
+  };
+  const auto asIs = [](CWinSystemGbmGLESContext&) {};
+  {
+    auto w = twice(10s, asIs);
+    const auto& offs = w.D().offs;
+    Check(w.m_dvOtherForm && w.m_outputHandover.low && w.D().transport,
+          "asked for again 10 s later: Dolby Vision Standard goes out as Low-Latency");
+    Check(offs.size() == 4 && Half(offs[2]) && !offs[2].transportAfter && Half(offs[3]) && offs[3].transportAfter,
+          "... with the output off for half a second as Standard leaves, and before Low-Latency enters:" + Offs(w));
+    Check(w.asked == 1, "... and the question whether it shows comes once, when the display has had it for a while");
+    w.Run(30s);
+    Check(w.asked == 1 && w.m_dvOtherForm, "... and waits for its answer");
+    w.m_otherForm.Over();
+    w.ResendSignal();
+    w.Run(8s);
+    Check(w.m_outputHandover.low && w.D().offs.size() == 6 && w.asked == 1, "... asked for once more, that form is sent again");
+    w.ResendSignal();
+    w.Run(8s);
+    Check(w.m_outputHandover.low && w.D().offs.size() == 8 && w.asked == 1, "... and again: it never changes back by itself");
+    w.LeaveOtherForm();
+    w.Run(8s);
+    Check(!w.m_dvOtherForm && !w.m_outputHandover.low && w.D().transport, "nobody sees it: Standard goes out again");
+  }
+  {
+    auto w = twice(20ms, asIs);
+    Check(!w.m_dvOtherForm && w.D().offs.size() == 2, "two presses in one are one:" + Offs(w));
+    w = twice(61s, asIs);
+    Check(!w.m_dvOtherForm && !w.asked && w.D().offs.size() == 4, "asked for again after more than a minute: Standard again:" + Offs(w));
+    w = twice(10s, [](auto& w) { w.both = false; });
+    Check(!w.m_dvOtherForm && !w.asked && w.D().offs.size() == 4, "a display that takes one form keeps it:" + Offs(w));
+    w = twice(10s, [](auto& w) { w.m_nWidth = 1920; });
+    Check(!w.m_dvOtherForm && w.D().offs.size() == 4, "... and so does Dolby Vision in 1920x1080, which has only one");
+    w = twice(10s, [](auto& w) { w.m_outputHandover.hdmi14b = true; });
+    Check(!w.m_dvOtherForm, "... and that of a television of 2016");
+    w = twice(10s, [](auto& w) { w.m_outputHandover.tunnel = true; });
+    Check(!w.m_dvOtherForm, "... and HDR over the tunnel");
+    w = twice(10s, [](auto& w) { w.m_outputHandover.low = true; });
+    Check(!w.m_dvOtherForm, "... and what goes out as Low-Latency already");
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, true);
+    w.both = true;
+    for (int i = 0; i < 500; ++i) // (a key held for 20 s)
+    {
+      w.ResendSignal();
+      w.Frame();
+    }
+    w.Run(5s);
+    Check(!w.m_dvOtherForm && w.D().offs.size() == 2, "a key that is held for long asks once too, and changes no form:" + Offs(w));
+  }
+  {
+    auto w = twice(10s, [](auto& w) { w.lowRefused = true; });
+    Check(w.m_dvOtherForm && !w.asked && !w.D().transport, "Low-Latency that does not go out: nothing is asked");
+    w.Run(12s);
+    Check(!w.m_dvOtherForm && !w.asked && w.D().transport && !w.m_outputHandover.low, "... and Standard comes back in 15 s");
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, true);
+    w.both = true;
+    w.ResendSignal();
+    w.Run(10s);
+    w.ResendSignal();
+    w.Run(4s);
+    const bool low = w.m_outputHandover.low && !w.asked;
+    w.AnotherVideo();
+    w.Run(20s);
+    Check(low && !w.asked && !w.m_outputHandover.low && w.D().transport, "another video starts before the question: as the settings say, and nothing is asked");
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, true);
+    w.both = true;
+    w.ResendSignal();
+    w.Run(10s);
+    w.ResendSignal();
+    w.Run(2s);
+    w.lowChosen = true; // (that one goes out as Low-Latency by itself)
+    w.AnotherVideo();
+    w.Run(20s);
+    Check(w.m_outputHandover.low && w.D().transport && !w.asked, "... also where that one is Low-Latency too: the question was about the other");
+  }
+  {
+    auto w = Film(Driver::KMS_PROPERTIES, true);
+    w.both = true;
+    w.ResendSignal();
+    w.Run(10s);
+    w.playing = false;
+    w.ResendSignal();
+    w.Run(20s);
+    Check(!w.m_dvOtherForm && !w.asked, "nothing plays by then: nothing changes");
   }
   {
     CWinSystemGbmGLESContext w;

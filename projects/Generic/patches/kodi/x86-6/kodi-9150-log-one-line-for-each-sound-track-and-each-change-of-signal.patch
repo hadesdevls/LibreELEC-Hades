@@ -1,0 +1,495 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:44:49 +0000
+Subject: [PATCH] Log: one line for each sound track and each change of signal
+
+Reports of no sound or of a wrong picture often lack the same facts. For
+each sound track, a line of the log now gives its format, whether it is
+sent or decoded, what the display declares, and why. For each change of
+signal, another gives the mode, what the driver says that goes out, what
+Kodi asked for, the display and its sound output. A missing EDID,
+another signal than the one asked for and a sound that did not come back
+are warnings.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  47 +++++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |   2 +
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |   6 +
+ xbmc/cores/AudioEngine/Utils/SoundTrackLine.h | 117 ++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  75 +++++++++--
+ xbmc/windowing/gbm/OutputSaid.h               |  33 +++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  43 ++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   5 +
+ 8 files changed, 317 insertions(+), 11 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/SoundTrackLine.h
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 24990a5921c90f52f11ef37deb1bad9791daf8b1..0fb99870f47618e34b656c2f24878f73d9195a17 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -6712,6 +6712,47 @@ void CActiveAE::LoadSettings()
+   m_settings.wakeReceiver = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESWAKERECEIVER);
+ }
+ 
++// Hades: what the display of the passthrough device says of DTS (AE::PCM::DtsOfEld()). A stream that plays asks again
++// whether it passes through where the answer is another one: a receiver that is turned on, or off, behind the TV.
++void CActiveAE::TakeDtsOfDisplay()
++{
++  using AE::PCM::Takes;
++  const AE::PCM::DisplayDts dts = DisplayAudioOf(m_settings.passthroughdevice).dts;
++  const AESinkDevice dev = CAESinkFactory::ParseDevice(m_settings.passthroughdevice);
++  const std::string key = dev.driver + ':' + dev.name;
++  std::string display;
++  std::vector<uint8_t> eld;
++  for (const auto& [name, info] : m_sink.ListedOutputs())
++  {
++    if (name != key)
++      continue;
++    eld = info.m_eld;
++    if (info.m_displayIdentity.Known())
++      display = info.m_displayIdentity.Describe();
++  }
++  bool changed;
++  {
++    std::unique_lock lock(m_passthroughInUseLock);
++    changed = (dts.core == Takes::NO) != (m_passthroughDts.core == Takes::NO) ||
++              (dts.hd == Takes::NO) != (m_passthroughDts.hd == Takes::NO);
++    m_passthroughDts = dts;
++    // (the display that is away has no name: the one that the kept audio data are of)
++    if (!display.empty() || dts == AE::PCM::DisplayDts{})
++      m_passthroughDisplay = display;
++    display = m_passthroughDisplay;
++    if (!eld.empty() || dts == AE::PCM::DisplayDts{})
++      m_passthroughEld = std::move(eld);
++  }
++  if (!changed)
++    return;
++  CLog::Log(LOGINFO, "ActiveAE - what the display of '{}' ({}) declares: {}", key,
++            display.empty() ? "not named" : display,
++            dts.core == Takes::NO ? "other formats that are passed through, and no DTS"
++            : dts.hd == Takes::NO ? "DTS, and no DTS-HD"
++                                  : "nothing against DTS");
++  LIVEAUDIO::SETTINGS::CWatch::Get().OutputChanged();
++}
++
+ // Hades: the settings whose effect depends on the output in use (m_settings.device): the channels and the rates that its
+ // display takes, and what the headphone mode puts aside. They are loaded again when another output takes the place of one
+ // that is not there (ValidateOutputDevices()).
+@@ -7799,6 +7840,12 @@ bool CActiveAE::DisplayRefuses(CAEStreamInfo::DataType type, std::string* displa
+   return (hd ? m_passthroughDts.hd : m_passthroughDts.core) == AE::PCM::Takes::NO;
+ }
+ 
++std::pair<std::string, std::vector<uint8_t>> CActiveAE::PassthroughDisplay() const
++{
++  std::unique_lock lock(m_passthroughInUseLock);
++  return {m_passthroughDisplay, m_passthroughEld};
++}
++
+ bool CActiveAE::SupportsSilenceTimeout()
+ {
+   return true;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 4904920840742790509eb1e76f54ec1e15edcd07..ece06150a16e6e431f6bc1b02a10ec2929f99ad8 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -428,6 +428,7 @@ public:
+   bool SupportsSilenceTimeout() override;
+   bool UsesDtsCoreFallback() override;
+   bool DisplayRefuses(CAEStreamInfo::DataType type, std::string* display = nullptr) const override;
++  std::pair<std::string, std::vector<uint8_t>> PassthroughDisplay() const override;
+   bool HasStereoAudioChannelCount() override;
+   bool IsBinauralActive() const override { return m_binauralActive; }
+   bool HasHDAudioChannelCount() override;
+@@ -781,6 +782,7 @@ protected:
+   //! Hades: what its display says of DTS, and who that is (TakeDtsOfDisplay(), DisplayRefuses())
+   AE::PCM::DisplayDts m_passthroughDts;
+   std::string m_passthroughDisplay;
++  std::vector<uint8_t> m_passthroughEld;
+   mutable CCriticalSection m_passthroughInUseLock;
+   //! Hades: what KeptOnByUser() last logged for each output ("driver:name"); it runs from const
+   //! methods, on more than one thread
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index dc731546fd893a49fc73453770e8214144321493..dd4e77edf274bdfc60eac0e8bd2a593b2b28f340 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -281,6 +281,12 @@ public:
+     return false;
+   }
+ 
++  /*!
++   * \brief Hades: who the display or receiver of the passthrough output is, and its audio data (ELD),
++   *        for the log; both are empty where they are not known
++   */
++  virtual std::pair<std::string, std::vector<uint8_t>> PassthroughDisplay() const { return {}; }
++
+   /*!
+    * \brief Returns true if the AudioEngine is currently configured for stereo audio
+    *
+diff --git a/xbmc/cores/AudioEngine/Utils/SoundTrackLine.h b/xbmc/cores/AudioEngine/Utils/SoundTrackLine.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c60070588645da405f73c359575564a3839e0d6
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/SoundTrackLine.h
+@@ -0,0 +1,117 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPcmChannels.h"
++
++#include <cstdint>
++#include <span>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++/*!
++ * \brief Hades: one line of the log with all that decides how a sound track goes out
++ *
++ * "There is no sound" is answered with four things together: what the track is, what the settings
++ * say, what the display or receiver declares and what Kodi did. They were in lines of different
++ * parts of the log, and one of them, a format sent to a display that does not declare it, in none:
++ * HDMI tells the PC nothing of it, so only the person in front of it knows that it is silent.
++ */
++namespace AE::TRACK_LINE
++{
++//! CTA-861 audio format codes of what goes out as it is, with those of AEPcmChannels.h
++constexpr unsigned int FORMAT_TRUEHD = 12;
++
++inline const char* FormatName(unsigned int format)
++{
++  switch (format)
++  {
++    case PCM::FORMAT_LPCM:
++      return "PCM";
++    case PCM::FORMAT_AC3:
++      return "Dolby Digital";
++    case PCM::FORMAT_DTS:
++      return "DTS";
++    case PCM::FORMAT_EAC3:
++      return "Dolby Digital Plus";
++    case PCM::FORMAT_DTS_HD:
++      return "DTS-HD";
++    case FORMAT_TRUEHD:
++      return "TrueHD";
++    default:
++      return nullptr;
++  }
++}
++
++//! What an ELD declares, in words: "PCM 2 ch, Dolby Digital 6 ch, TrueHD 8 ch with Atmos"; empty for
++//! one that is not there or cannot be read
++inline std::string Declared(std::span<const uint8_t> eld)
++{
++  size_t count = 0;
++  const uint8_t* sads = PCM::SadsOfEld(eld.data(), eld.size(), count);
++  std::string text;
++  for (const unsigned int format : {PCM::FORMAT_LPCM, PCM::FORMAT_AC3, PCM::FORMAT_EAC3,
++                                    FORMAT_TRUEHD, PCM::FORMAT_DTS, PCM::FORMAT_DTS_HD})
++  {
++    const unsigned int channels = PCM::MaxChannelsOfFormat(sads, count, format);
++    if (!channels)
++      continue;
++    bool atmos = false;
++    for (size_t i = 0; i < count; ++i)
++      atmos |= (format == PCM::FORMAT_EAC3 || format == FORMAT_TRUEHD) &&
++               ((sads[3 * i] >> 3) & 0xFu) == format && (sads[3 * i + 2] & 1);
++    text += (text.empty() ? "" : ", ") + std::string(FormatName(format)) + ' ' +
++            std::to_string(channels) + " ch" + (atmos ? " with Atmos" : "");
++  }
++  return text;
++}
++
++struct Facts
++{
++  std::string track; //!< "TrueHD, 8 ch, 48000 Hz"
++  unsigned int format = 0; //!< its CTA-861 code; 0: a format that is always decoded
++  bool passes = false; //!< it goes out as it is
++  std::string why; //!< why it does not
++  std::vector<std::pair<std::string_view, bool>>
++      settings; //!< those that were asked, by their names
++  std::string display; //!< who the display or receiver is; empty: it has no name
++  std::span<const uint8_t> eld;
++};
++
++inline std::string LineOf(const Facts& facts)
++{
++  std::string line =
++      "Sound track: " + facts.track + "; " + (facts.passes ? "sent as it is" : "decoded to PCM");
++  for (size_t i = 0; i < facts.settings.size(); ++i)
++    line += (i ? ", \"" : "; settings: \"") + std::string(facts.settings[i].first) + "\" " +
++            (facts.settings[i].second ? "on" : "off");
++  const std::string declared = Declared(facts.eld);
++  const std::string display = facts.display.empty() ? "the display" : facts.display;
++  if (!declared.empty())
++    line += "; " + display + " declares " + declared;
++  line += ". ";
++  if (!facts.format)
++    return line + "This format is always decoded";
++  if (!facts.passes)
++    return line + "Decoded because " + facts.why;
++  if (declared.empty())
++    return line + "What the display takes is not known";
++  size_t count = 0;
++  const uint8_t* sads = PCM::SadsOfEld(facts.eld.data(), facts.eld.size(), count);
++  // (what decodes the newer of two formats decodes the one inside it)
++  const bool takes = PCM::MaxChannelsOfFormat(sads, count, facts.format) ||
++                     (facts.format == PCM::FORMAT_DTS &&
++                      PCM::MaxChannelsOfFormat(sads, count, PCM::FORMAT_DTS_HD));
++  return line + (takes ? "The display declares it"
++                       : "The display does not declare " + std::string(FormatName(facts.format)) +
++                             ": if there is no sound, turn it off in Settings > System > Audio");
++}
++} // namespace AE::TRACK_LINE
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 7ea782f2b4a3bbd3ddf140ba6ef56453781624de..6ddcd3e65e23ca8e4da0de358b155cd54b4fc8ab 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -21,6 +21,7 @@
+ #include "cores/AudioEngine/Utils/AudioSettingsWatch.h"
+ #include "cores/AudioEngine/Utils/DTSFirstFrame.h"
+ #include "cores/AudioEngine/Utils/DownmixLevels.h"
++#include "cores/AudioEngine/Utils/SoundTrackLine.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+@@ -244,8 +245,7 @@ std::string PassthroughRefusal(AVCodecID codec, int profile)
+                            CServiceBroker::GetActiveAE()->DisplayRefuses(
+                                CAEStreamInfo::STREAM_TYPE_DTSHD_CORE, &display))
+     return StringUtils::Format("the display or receiver ({}) declares other formats that are "
+-                               "passed through, and not DTS (\"Send DTS to a display that does not "
+-                               "declare it\" is off)",
++                               "passed through, and not DTS (\"Send DTS even if not declared\" is off)",
+                                display.empty() ? "not named" : display);
+   return "the output does not take it (the passthrough device, or what the display or receiver "
+          "on it says it takes)";
+@@ -281,6 +281,56 @@ void TellDtsRefused(int profile, bool allowPassthrough, bool passes)
+   CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, strings.Get(core ? 67551 : 67549),
+                                         strings.Get(core ? 67552 : 67550), 15000, false);
+ }
++// Hades: all that decides how the track goes out, in one line (SoundTrackLine.h)
++void LogSoundTrack(const CDVDStreamInfo& hints, bool passes, const std::string& why)
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  AE::TRACK_LINE::Facts facts;
++  const char* name = PassthroughCodecName(hints.codec, hints.profile);
++  facts.track = fmt::format("{}, {} ch, {} Hz", name ? name : avcodec_get_name(hints.codec),
++                            hints.channels, hints.samplerate);
++  facts.passes = passes;
++  facts.why = why;
++  const auto asked = [&](const char* setting, std::string_view called)
++  { facts.settings.emplace_back(called, settings->GetBool(setting)); };
++  if (name)
++    asked(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH, "Allow passthrough");
++  switch (hints.codec)
++  {
++    case AV_CODEC_ID_AC3:
++      facts.format = AE::PCM::FORMAT_AC3;
++      asked(CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH, "Dolby Digital");
++      break;
++    case AV_CODEC_ID_EAC3:
++      facts.format = AE::PCM::FORMAT_EAC3;
++      asked(CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH, "Dolby Digital Plus");
++      break;
++    case AV_CODEC_ID_TRUEHD:
++      facts.format = AE::TRACK_LINE::FORMAT_TRUEHD;
++      asked(CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH, "TrueHD");
++      break;
++    case AV_CODEC_ID_DTS:
++      facts.format = AE::PCM::FORMAT_DTS;
++      asked(CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH, "DTS");
++      if (IsDtsHd(hints.profile))
++      {
++        if (settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH))
++          facts.format = AE::PCM::FORMAT_DTS_HD;
++        asked(CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH, "DTS-HD");
++        asked(CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK, "DTS-HD as its core");
++      }
++      asked(CSettings::SETTING_AUDIOOUTPUT_HADESDTSANYWAY, "DTS even if not declared");
++      break;
++    default:
++      break;
++  }
++  if (name)
++    asked(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK, "Sync playback to display");
++  std::vector<uint8_t> eld;
++  std::tie(facts.display, eld) = CServiceBroker::GetActiveAE()->PassthroughDisplay();
++  facts.eld = eld;
++  CLog::Log(LOGINFO, "{}", AE::TRACK_LINE::LineOf(facts));
++}
+ } // namespace
+ 
+ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+@@ -325,21 +375,26 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+     return false;
+   }
+   // Hades: whether this audio passes through, and why not (once for each stream that is opened)
++  std::string why;
+   if (const char* name = PassthroughCodecName(hints.codec, hints.profile))
+   {
+     if (codec->NeedPassthrough())
+       CLog::Log(LOGINFO, "CVideoPlayerAudio: {} at {} Hz passes through", name, hints.samplerate);
+     else
++    {
++      why = streamType == CAEStreamInfo::STREAM_TYPE_NULL
++                ? PassthroughRefusal(hints.codec, hints.profile)
++            : decodeForDiscPip  ? "the commentary of the disc is added to it"
++            : syncKeeps         ? "\"Sync playback to display\" is on"
++            : !allowpassthrough ? "the sound of live streams is decoded, by its setting"
++                                : "the passthrough decoder could not open it";
+       CLog::Log(LOGINFO, "CVideoPlayerAudio: {} at {} Hz is decoded to PCM: {}", name,
+-                hints.samplerate,
+-                streamType == CAEStreamInfo::STREAM_TYPE_NULL
+-                    ? PassthroughRefusal(hints.codec, hints.profile)
+-                : !allowpassthrough ? std::string("the player does not allow it for this stream "
+-                                                  "(the lines above say why)")
+-                                    : std::string("the passthrough decoder could not open it"));
++                hints.samplerate, why);
++    }
+     if (hints.codec == AV_CODEC_ID_DTS)
+       TellDtsRefused(hints.profile, allowpassthrough, codec->NeedPassthrough());
+   }
++  LogSoundTrack(hints, codec->NeedPassthrough(), why);
+ 
+   // Retire the previous stream now. Frames still in its queue cannot claim the new output.
+   const uint64_t ticket = CServiceBroker::GetDataCacheCore().BeginPlayerAudio(syncKeeps);
+@@ -1529,6 +1584,10 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded(LIVEAUDIO::SETTINGS::CodecCheck chec
+   m_hasAudioTimestamp = false;
+   if (info.codec == AV_CODEC_ID_DTS)
+     TellDtsRefused(info.profile, allowpassthrough, m_pAudioCodec->NeedPassthrough());
++  LogSoundTrack(info, m_pAudioCodec->NeedPassthrough(),
++                streamType == CAEStreamInfo::STREAM_TYPE_NULL
++                    ? PassthroughRefusal(info.codec, info.profile)
++                    : "a setting of the sound was changed");
+ 
+   return true;
+ }
+diff --git a/xbmc/windowing/gbm/OutputSaid.h b/xbmc/windowing/gbm/OutputSaid.h
+index 59283b59cd61480fb1e8dfe58523e84cab63400e..40fef3a6b264430396a58eccf02dd540912dce96 100644
+--- a/xbmc/windowing/gbm/OutputSaid.h
++++ b/xbmc/windowing/gbm/OutputSaid.h
+@@ -445,4 +445,37 @@ inline Line LineOf(Moment moment, unsigned int video, const Said& said, const st
+   const std::string still = stayed ? "still " + SignalName(said.signal) + " with the menus in SDR: " : "";
+   return {"Output 5 s after" + of + still + text, stayed};
+ }
++
++//! What goes with the output for the line of a change of signal
++struct Signal
++{
++  std::string mode; //!< "3840x2160 at 23.976 Hz"
++  Said said;
++  std::string asked; //!< what Kodi asks for, in the names of hades.out.signal
++  std::optional<std::string> display; //!< who the display is, by its EDID; nullopt: there is none
++  bool sound = true; //!< the output of the sound is open
++};
++
++/*!
++ * \brief A change of signal in one line, with what comes of it: what is wrong is told first by the part that explains the
++ *        rest (without an EDID nothing that follows is what the display takes)
++ */
++inline Line SignalLine(const Signal& signal)
++{
++  if (!signal.said.Known())
++    return {};
++  const std::string text = "Signal: " + signal.mode + ", " + LogText(signal.said) +
++                           (signal.asked.empty() ? "" : "; asked for " + SignalName(signal.asked)) + "; " +
++                           (!signal.display           ? "no EDID"
++                            : signal.display->empty() ? "a display without a name"
++                                                      : *signal.display) +
++                           "; sound output " + (signal.sound ? "open" : "closed") + ". ";
++  if (!signal.display)
++    return {text + "The display cannot be asked what it takes: a cable, an adaptor, or a receiver that is off", true};
++  if (const auto differs = Compare(signal.said, {.signal = signal.asked, .colorspace = {}, .link = {}}, ""))
++    return {text + "Not what was asked for: " + differs->said + " goes out, not " + differs->asked, true};
++  if (!signal.sound)
++    return {text + "The sound did not come back with the picture", true};
++  return {text + (signal.said.signal.empty() ? "The driver does not say which kind of signal it is" : "As it was asked for")};
++}
+ } // namespace KODI::WINDOWING::GBM::OUTPUT_SAID
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index eec5cd2e854a6dd3f1ec802b7c8da26522b74c38..b6ec795b7d5f9f11aac402f16d21de4679db01f0 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -20450,8 +20450,47 @@ OUTPUT_SAID::Said CWinSystemGbmGLESContext::OutputSaid(bool again)
+   return said;
+ }
+ 
++std::string CWinSystemGbmGLESContext::AskedSignal()
++{
++#ifdef HAVE_DVBRIDGE
++  if (NativeDVOutputInUse())
++    return "dv";
++#endif
++  const std::string signal = CHDROutputRead::Label(ReadOutputEotf());
++  return signal == "pq" && HDR10PlusSent() ? "hdr10plus" : signal;
++}
++
++void CWinSystemGbmGLESContext::LogSignal(std::chrono::steady_clock::time_point now)
++{
++  const auto* mode = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
++  const auto said = OutputSaid(false);
++  if (!mode || !said.Known())
++    return;
++  OUTPUT_SAID::Signal signal;
++  signal.mode = fmt::format("{}x{} at {:.3f} Hz", mode->hdisplay, mode->vdisplay,
++                            mode->htotal && mode->vtotal
++                                ? mode->clock * 1000.0 / mode->htotal / mode->vtotal
++                                : static_cast<double>(mode->vrefresh));
++  signal.said = said;
++  signal.asked = AskedSignal();
++  if (const auto display = DeclaredDisplay())
++    signal.display = display->GetMake() + (display->GetMake().empty() ? "" : " ") + display->GetModel();
++  if (!m_signalStays)
++    m_signalStays = std::make_unique<OUTPUT_SAID::CHold>();
++  // (the sound is looked at once, after the change: it is closed at other times for other reasons)
++  const std::string change = OUTPUT_SAID::SignalLine(signal).text;
++  if (!m_signalStays->Holds(change, now) || change == m_signalLogged)
++    return;
++  m_signalLogged = change;
++  if (auto* sound = CServiceBroker::GetActiveAE())
++    signal.sound = !sound->IsSuspended();
++  const auto line = OUTPUT_SAID::SignalLine(signal);
++  CLog::Log(line.warning ? LOGWARNING : LOGINFO, "{}", line.text);
++}
++
+ void CWinSystemGbmGLESContext::LogOutputAround(std::chrono::steady_clock::time_point now)
+ {
++  LogSignal(now);
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   const auto video =
+       player && player->IsPlayingVideo() ? std::optional(DVBRIDGE::VideoNumber()) : std::nullopt;
+@@ -20470,11 +20509,9 @@ void CWinSystemGbmGLESContext::LogOutputAround(std::chrono::steady_clock::time_p
+   auto reading = OutputReading();
+   if (!reading)
+     return;
+-  std::string asked = CHDROutputRead::Label(ReadOutputEotf());
++  const std::string asked = AskedSignal();
+   bool sdrMenus = !m_hdr10Menus;
+ #ifdef HAVE_DVBRIDGE
+-  if (NativeDVOutputInUse())
+-    asked = "dv";
+   sdrMenus = sdrMenus && !m_dvMenus;
+ #endif
+   CServiceBroker::GetJobManager()->Submit(
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 643b7ffd06a764a69abbe9870cb68b7672e249c7..99e0244d18f8b5cfe03ffbf50d6c3b1ba0e861ea 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1453,6 +1453,11 @@ private:
+   std::unique_ptr<OUTPUT_SAID::CHold> m_outputDiffers; //!< the difference that the player information tells
+   std::string m_outputSaidLine; //!< as last written to the log
+   std::string m_outputSaidInMenus; //!< as last read while no video played
++  //! Hades: a change of signal in one line of the log, once it has stayed (OUTPUT_SAID::SignalLine())
++  void LogSignal(std::chrono::steady_clock::time_point now);
++  std::string AskedSignal();
++  std::unique_ptr<OUTPUT_SAID::CHold> m_signalStays;
++  std::string m_signalLogged;
+   //! Hades: amdgpu's power profile while the Dolby Vision bridge draws, and its clock for the log
+   //! (GPUPOWER::CGPUPowerProfile: made with the window system, for the GPU that Kodi draws with)
+   std::unique_ptr<GPUPOWER::CGPUPowerProfile> m_gpuPower;

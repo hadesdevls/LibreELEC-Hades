@@ -7,7 +7,8 @@
  *     a slow ramp rounded to 8 bits comes out nearer to the ramp, no sample ever more than half a code from its own (so
  *     that rounding gives the video back), and a flat plane, an edge, a texture, grain and an ordered dither of one code
  *     come out as they went in, to the last of 16 bits; planes of another size are refused; nothing of the GL state is
- *     changed; a picture asked for again is not drawn again;
+ *     changed; a picture asked for again is not drawn again; and what is drawn a strip at a time for its time (Try())
+ *     is the same, sample for sample, while nothing says that a picture is there;
  *  2. the sharpness (Begin(), End()) against a model computed here in double precision: each pixel away from the mean of
  *     the 3 x 3 around it by its luma, under the level of grain not at all, never past the lightest and the darkest of the
  *     nine, the three channels by the same amount; nothing outside the picture is read or written; it is refused while
@@ -178,7 +179,7 @@ enum class Layout
 const char* const LAYOUTS[] = {"YV12", "NV12", "R8 and RG8"};
 
 // what comes out of a picture of these planes, as Kodi's shaders read it: Y, Cb, Cr in codes of 65535
-bool Smoothed(CExtrasGLES& extras, Layout l, const Plane (&in)[3], std::vector<float> (&out)[3], uint64_t picture = 0)
+bool Smoothed(CExtrasGLES& extras, Layout l, const Plane (&in)[3], std::vector<float> (&out)[3], uint64_t picture = 0, unsigned int parts = 0)
 {
   std::array<CExtrasGLES::Plane, 3> planes{};
   std::vector<uint8_t> both;
@@ -205,7 +206,9 @@ bool Smoothed(CExtrasGLES& extras, Layout l, const Plane (&in)[3], std::vector<f
   planes[0] = {t[0], W, H};
   planes[1] = {t[1], CW, CH};
   planes[2] = {t[2], CW, CH};
-  const bool ok = extras.Smooth(picture, W, H, planes, planar, l != Layout::RG);
+  bool ok = parts != 0 || extras.Smooth(picture, W, H, planes, planar, l != Layout::RG);
+  for (unsigned int part = 0; ok && part < parts; ++part)
+    ok = extras.Try(W, H, planes, planar, l != Layout::RG, parts, part, 1);
   for (int p = 0; ok && p < 3; ++p)
   {
     const auto& plane = extras.Smoothed(p);
@@ -286,6 +289,44 @@ void TestBands()
         else
           Check(moved == 0, which + ": " + std::to_string(moved) + " samples changed");
       }
+      // the same a strip at a time, with every lookup made (no lookup of these pictures is followed by one that a stop
+      // would have left out: only then are the random numbers after it others)
+      const Plane none[3] = {Plane(W * H, 9), Plane(CW * CH, 9), Plane(CW * CH, 9)};
+      std::vector<float> strips[3];
+      for (const unsigned int parts : {1u, 32u})
+      {
+        Check(Smoothed(extras, l, none, strips, 5) && Smoothed(extras, l, in, strips, 0, parts) && !extras.Has(5) &&
+                  strips[0] == out[0] && strips[1] == out[1] && strips[2] == out[2],
+              what + "in " + std::to_string(parts) + " strips, the same samples");
+      }
+    }
+
+  // the two channels of one texture with nothing in common: what ends in one goes on in the other
+  for (const Layout l : {Layout::YV12, Layout::NV12, Layout::RG})
+    for (const int ramp : {1, 2})
+    {
+      const Code slow = [&cases](int x, int y) { return cases[1].code(2 * x, 2 * y); };
+      const Plane bands = Rounded(slow, CW, CH), grain = Rounded(cases[5].code, CW, CH);
+      const Plane in[3] = {Rounded(cases[2].code, W, H), ramp == 1 ? bands : grain, ramp == 2 ? bands : grain};
+      const std::string what = std::string(LAYOUTS[static_cast<int>(l)]) + ", a ramp in " + (ramp == 1 ? "Cb" : "Cr") + " only: ";
+      std::vector<float> out[3];
+      if (!Smoothed(extras, l, in, out))
+      {
+        Check(false, what + "not drawn");
+        continue;
+      }
+      double before = 0, after = 0;
+      size_t moved = 0;
+      for (size_t i = 0; i < bands.size(); ++i)
+      {
+        const double truth = slow(static_cast<int>(i % CW), static_cast<int>(i / CW));
+        const double now = static_cast<double>(out[ramp][i]) / 257.0;
+        before += (bands[i] - truth) * (bands[i] - truth);
+        after += (now - truth) * (now - truth);
+        moved += out[3 - ramp][i] != grain[i] * 257.0f ? 1 : 0;
+      }
+      Check(std::sqrt(after / before) < 0.75, what + std::to_string(std::sqrt(after / before)) + " times as far from it as before");
+      Check(moved == 0, what + std::to_string(moved) + " samples of the grain changed");
     }
 
   // a picture asked for again; planes of another size; the state
@@ -309,7 +350,8 @@ void TestBands()
                             Texture(GL_LUMINANCE_ALPHA, GL_LUMINANCE_ALPHA, CW, CH / 2, in[0].data())};
   glBindTexture(GL_TEXTURE_2D, small);
   const std::array<CExtrasGLES::Plane, 3> given{{{planes[0], W, H}, {planes[1], CW, CH}, {}}};
-  Check(extras.Smooth(9, W, H, given, false, true), "drawn with a state of its own set");
+  Check(extras.Smooth(9, W, H, given, false, true) && extras.Try(W, H, given, false, true, 32, 29, 3),
+        "drawn, and tried, with a state of its own set");
   GLint v[4], value = 0;
   GLboolean mask[4];
   glGetIntegerv(GL_VIEWPORT, v);

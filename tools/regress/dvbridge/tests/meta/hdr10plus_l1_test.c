@@ -15,7 +15,10 @@
  *   below         every MaxSCL below the last percentile: the maximum is PQ of the last percentile
  *   no brightest  every MaxSCL and every percentile 0, the average above 0: no block
  *   black         every statistic 0: the block of a black picture (2081 and 819)
+ * Also check consecutive generated frames, including static metadata replacements and gaps in the
+ * statistics, with the same decoder entry point used for playback.
  * usage: hdr10plus_l1_test      prints "ok:" and "FAIL:" lines, then "<n> checks, <f> failed" */
+#include <libavutil/mem.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -66,8 +69,111 @@ static void fate(AVDynamicHDRPlus *m, int s0, int s1, int s2)
     w->fraction_bright_pixels = (AVRational){1, 1000};
 }
 
+/* A stream can replace static metadata at a sequence boundary without changing its HDR10+ statistics.
+ * Compare the actual metadata of each picture, not just the decoder's classification. */
+static void scene_cache(void)
+{
+    struct dvbridge_hdr10plus_scene *s = dvbridge_hdr10plus_scene_create();
+    if (!s) {
+        check(0, "scene", "allocation", 0, 1);
+        return;
+    }
+    AVDynamicHDRPlus a;
+    fate(&a, 3340, 2870, 2720);
+    AVMasteringDisplayMetadata display = {.has_luminance = 1, .min_luminance = {1, 10000}, .max_luminance = {1000, 1}};
+    AVContentLightMetadata light = {.MaxCLL = 800, .MaxFALL = 300};
+    size_t bytes = 0;
+    bool repeated = false;
+    unsigned of = 0;
+    const AVDOVIMetadata *m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    if (!m || m->num_ext_blocks != 3) {
+        check(0, "scene", "initial metadata", 0, 1);
+        dvbridge_hdr10plus_scene_destroy(s);
+        return;
+    }
+    const unsigned cut = DVBRIDGE_HDR10PLUS_OWN | DVBRIDGE_HDR10PLUS_CUT;
+    check(of == cut && !repeated &&
+              av_dovi_get_color(m)->scene_refresh_flag, "scene", "one initial refresh", of, cut);
+    const unsigned l1 = av_dovi_get_ext(m, 0)->l1.max_pq;
+    display.max_luminance = (AVRational){10000000, 10000};
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && of == DVBRIDGE_HDR10PLUS_OWN && !repeated && !av_dovi_get_color(m)->scene_refresh_flag,
+          "scene", "equivalent fractions continue", of, DVBRIDGE_HDR10PLUS_OWN);
+    const AVDOVIMetadata *cached = m;
+    display.max_luminance = (AVRational){4000, 1};
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && av_dovi_get_color(m)->source_max_pq == pq12(0.4) &&
+              av_dovi_get_ext(m, 2)->l6.max_luminance == 4000, "scene", "new mastering white",
+          m ? av_dovi_get_color(m)->source_max_pq : 0, pq12(0.4));
+    display.min_luminance.num = 50;
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && av_dovi_get_color(m)->source_min_pq == pq12(0.005 / 10000) &&
+              av_dovi_get_ext(m, 2)->l6.min_luminance == 50, "scene", "new mastering black",
+          m ? av_dovi_get_color(m)->source_min_pq : 0, pq12(0.005 / 10000));
+    light.MaxCLL = 2000;
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && av_dovi_get_ext(m, 2)->l6.max_cll == 2000, "scene", "new MaxCLL",
+          m ? av_dovi_get_ext(m, 2)->l6.max_cll : 0, 2000);
+    light.MaxFALL = 500;
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && av_dovi_get_ext(m, 2)->l6.max_fall == 500, "scene", "new MaxFALL",
+          m ? av_dovi_get_ext(m, 2)->l6.max_fall : 0, 500);
+    check(m && !repeated && of == DVBRIDGE_HDR10PLUS_OWN && !av_dovi_get_color(m)->scene_refresh_flag &&
+              av_dovi_get_ext(m, 0)->l1.max_pq == l1, "scene", "same level 1 without another cut", of,
+          DVBRIDGE_HDR10PLUS_OWN);
+
+    check(m && m == cached, "scene", "reuse the same allocation", m == cached, 1);
+    display.max_luminance.den = 0;
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && repeated && of == DVBRIDGE_HDR10PLUS_INCOMPLETE &&
+              av_dovi_get_color(m)->source_max_pq == pq12(0.4), "scene", "invalid mastering cannot replace a source",
+          m ? av_dovi_get_color(m)->source_max_pq : 0, pq12(0.4));
+    display.max_luminance.den = 1;
+    display.max_luminance.num = 2000;
+    m = dvbridge_hdr10plus_next_of(s, NULL, &display, &light, &bytes, &repeated, &of);
+    check(m && repeated && of == DVBRIDGE_HDR10PLUS_NONE && av_dovi_get_color(m)->source_max_pq == pq12(0.2),
+          "gap", "new source range even without HDR10+", m ? av_dovi_get_color(m)->source_max_pq : 0, pq12(0.2));
+    m = dvbridge_hdr10plus_next_of(s, &a, NULL, NULL, &bytes, &repeated, &of);
+    check(m && repeated && of == DVBRIDGE_HDR10PLUS_INCOMPLETE && av_dovi_get_color(m)->source_max_pq == pq12(0.2),
+          "gap", "absent mastering keeps the last range", m ? av_dovi_get_color(m)->source_max_pq : 0, pq12(0.2));
+    a.application_version = 0; /* Entries 5 and 10 now describe a decreasing distribution. */
+    display.max_luminance.num = 1000;
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && repeated && of == (DVBRIDGE_HDR10PLUS_INCOMPLETE | DVBRIDGE_HDR10PLUS_CUT),
+          "version", "invalid distribution starts an incomplete scene", of,
+          DVBRIDGE_HDR10PLUS_INCOMPLETE | DVBRIDGE_HDR10PLUS_CUT);
+    check(m && av_dovi_get_color(m)->source_max_pq == pq12(0.1),
+          "version", "incomplete scene uses current range", m ? av_dovi_get_color(m)->source_max_pq : 0, pq12(0.1));
+    a.application_version = 1;
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && !repeated && of == DVBRIDGE_HDR10PLUS_OWN && av_dovi_get_ext(m, 0)->l1.max_pq == l1,
+          "scene", "statistics return", of, DVBRIDGE_HDR10PLUS_OWN);
+    a.params[0].maxscl[1].num = 0;
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && !repeated && of == (DVBRIDGE_HDR10PLUS_OWN | DVBRIDGE_HDR10PLUS_CUT),
+          "scene", "changed statistics refresh once", of, DVBRIDGE_HDR10PLUS_OWN | DVBRIDGE_HDR10PLUS_CUT);
+    a.params[0].maxscl[1].den = 0;
+    m = dvbridge_hdr10plus_next_of(s, &a, &display, &light, &bytes, &repeated, &of);
+    check(m && repeated && of == (DVBRIDGE_HDR10PLUS_INCOMPLETE | DVBRIDGE_HDR10PLUS_CUT),
+          "scene", "invalid fraction is not zero", of, DVBRIDGE_HDR10PLUS_INCOMPLETE | DVBRIDGE_HDR10PLUS_CUT);
+    dvbridge_hdr10plus_scene_reset(s);
+    m = dvbridge_hdr10plus_next_of(s, NULL, &display, &light, &bytes, &repeated, &of);
+    check(!m && !repeated && of == DVBRIDGE_HDR10PLUS_NONE, "seek", "no frame retained", of,
+          DVBRIDGE_HDR10PLUS_NONE);
+    display.min_luminance = (AVRational){7, 1};
+    size_t len = 0;
+    AVDOVIMetadata *wide = dvbridge_profile81_metadata(0, 3079, 819, NULL, &display, NULL, false, &len);
+    const AVDOVIDmData *level = wide ? av_dovi_find_level(wide, 6) : NULL;
+    check(level && level->l6.min_luminance == UINT16_MAX &&
+              av_dovi_get_color(wide)->source_min_pq == pq12(7.0 / 10000),
+          "source", "black level fits level 6 without changing PQ", level ? level->l6.min_luminance : 0, UINT16_MAX);
+    av_free(wide);
+    dvbridge_hdr10plus_scene_destroy(s);
+}
+
 int main(void)
 {
+    scene_cache();
     AVDynamicHDRPlus m;
     struct dvbridge_hdr10plus_l1 l1, ref;
     const unsigned top = pq12(0.0334), last = pq12(0.0294);

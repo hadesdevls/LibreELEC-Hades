@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
-"""Tests of make_audio.py, the sounds of "Check this setup".
+"""Tests of make_audio.py, the sounds of "Check picture and sound".
 
 Makes the sounds twice (the two runs must be the same bytes), then checks every file against
 sounds.json, against a reference made here independently (numpy), and against Kodi's own

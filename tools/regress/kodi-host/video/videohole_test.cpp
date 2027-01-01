@@ -33,11 +33,12 @@ bool Has(const std::string& t, const std::string& w)
 {
   return t.find(w) != std::string::npos;
 }
-// CWinSystemGbmGLESContext: IsHdrComposite() = compositing && !sdrWide; IsGuiComposite() = compositing
-bool Hole(bool videoLayer, bool compositing, bool sdrWide)
+// CWinSystemGbmGLESContext: IsHdrComposite() = compositing && !sdrWide, IsGuiComposite() = compositing; and while the
+// menus of a second display are drawn (menus), into an FBO of their own in SDR: no HDR composite, and a composite
+bool Hole(bool videoLayer, bool compositing, bool sdrWide, bool menus = false)
 {
-  const bool hdr = compositing && !sdrWide;
-  const bool gui = compositing;
+  const bool hdr = compositing && !sdrWide && !menus;
+  const bool gui = compositing || menus;
 #ifdef OLD_RULE
   (void)gui;
   return videoLayer || hdr;
@@ -54,14 +55,16 @@ int main()
   check(Hole(false, true, true), "SDR of BT.2020 (also a 3D HDR video sent so by Automatic): a hole");
   check(!Hole(false, false, false), "no composite (SDR of BT.709, the video drawn first): no hole, as before");
   check(Hole(true, false, false), "a video layer of its own: a hole, as before");
+  check(Hole(false, false, false, true) && Hole(false, true, false, true),
+        "the menus of a second display, which the film is not in: a hole, whatever the first one shows");
 
   const std::string c = Read("xbmc/guilib/GUIVideoControl.cpp");
   check(Has(c, "if (appPlayer->IsRenderingVideoLayer() || CServiceBroker::GetWinSystem()->IsGuiComposite())") &&
             !Has(c, "IsHdrComposite()"),
         "GUIVideoControl.cpp: the hole for every composite");
   const std::string h = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.h");
-  check(Has(h, "bool IsHdrComposite() const override { return m_guiCompositing && !m_compositeSdrWide; }") &&
-            Has(h, "bool IsGuiComposite() const override { return m_guiCompositing; }"),
+  check(Has(h, "bool IsHdrComposite() const override { return m_guiCompositing && !m_compositeSdrWide && !m_menusDrawing; }") &&
+            Has(h, "bool IsGuiComposite() const override { return m_guiCompositing || m_menusDrawing; }"),
         "the window system's two answers are those of the model");
   std::printf("%s (%d failed)\n", failures ? "VIDEO-HOLE FAILED" : "VIDEO-HOLE PASSED", failures);
   return failures != 0;

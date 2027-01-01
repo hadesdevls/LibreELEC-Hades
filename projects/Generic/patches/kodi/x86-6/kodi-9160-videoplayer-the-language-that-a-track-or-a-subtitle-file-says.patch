@@ -1,0 +1,622 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:54:49 +0000
+Subject: [PATCH] VideoPlayer: the language that a track or a subtitle file
+ says in full
+
+The exact language of a Matroska track is read, with its region and its
+script. A region in the name of a subtitle file is no language of its
+own, and the files for the hard of hearing are known by their name. A
+track without a language has a name.
+---
+ xbmc/Util.cpp                                 | 134 +++++++++++++++++-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  18 ++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  13 +-
+ xbmc/dialogs/GUIDialogHadesFilm.cpp           |  42 ++++--
+ xbmc/dialogs/HadesFilm.h                      |  19 +++
+ xbmc/guilib/guiinfo/GUIInfoUtils.cpp          |   8 +-
+ xbmc/network/hadesweb/WebFilm.cpp             |   2 +-
+ xbmc/test/TestUtil.cpp                        |  34 +++++
+ xbmc/utils/LanguageTag.cpp                    |  27 ++++
+ xbmc/utils/LanguageTag.h                      |  16 +++
+ xbmc/utils/LanguageVariety.cpp                |   7 +-
+ xbmc/utils/i18n/Bcp47.cpp                     |  15 ++
+ xbmc/utils/i18n/Bcp47.h                       |   7 +
+ xbmc/utils/test/TestLanguageTag.cpp           |  21 +++
+ 14 files changed, 333 insertions(+), 30 deletions(-)
+
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index e900341bd1871ea97cc7871d8ce23781109c7d11..2f531e6170165550dd2c239dbe95fe2bdab0cc8c 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -91,6 +91,8 @@
+ #include "storage/MediaManager.h"
+ #include "utils/Digest.h"
+ #include "utils/FileExtensionProvider.h"
++#include "utils/LanguageTag.h"
++#include "utils/LanguageVariety.h"
+ #include "utils/RegExp.h"
+ #include "utils/StringUtils.h"
+ #include "video/FilenameAttributes.h"
+@@ -2476,6 +2478,10 @@ constexpr auto EXTERNAL_STREAM_FLAG_WORDS = std::array{
+     std::pair{std::string_view{"forced"}, StreamFlags::FLAG_FORCED},
+     std::pair{std::string_view{"original"}, StreamFlags::FLAG_ORIGINAL},
+     std::pair{std::string_view{"impaired"}, StreamFlags::FLAG_HEARING_IMPAIRED},
++    // Hades: what most files say it with. "sdh" is the code of a language too, Southern Kurdish,
++    // which a subtitle can still say with its region (sdh-IR)
++    std::pair{std::string_view{"sdh"}, StreamFlags::FLAG_HEARING_IMPAIRED},
++    std::pair{std::string_view{"cc"}, StreamFlags::FLAG_HEARING_IMPAIRED},
+ };
+ 
+ /*!
+@@ -2508,6 +2514,105 @@ std::optional<KODI::UTILS::CLanguageTag> ExternalStreamLanguageFromToken(const s
+ 
+   return KODI::UTILS::CLanguageTag::TryParse(langCode);
+ }
++
++/*!
++ * \brief Whether tokens joined by - are a language with its region rather than two languages.
++ * \note A region of two letters can be the code of a language too: BR is Brazil and Breton, CA is
++ *       Canada and Catalan. en-es is taken for a subtitle in two languages, as it always was, and
++ *       en-ES, with the capitals that BCP 47 gives a region, for a tag.
++ * \param[in] tag The tokens as the filename has them, joined by -.
++ * \param[in] region The last of them, a region of two letters.
++ */
++bool ExternalStreamNamesRegion(const std::string& tag, const std::string& region)
++{
++  if (!ExternalStreamLanguageFromToken(region).has_value())
++    return true;
++
++  if (std::ranges::all_of(tag.substr(0, tag.find('-')), StringUtils::isasciilowercaseletter) &&
++      std::ranges::all_of(region, StringUtils::isasciiuppercaseletter))
++    return true;
++
++  // Written in any case: the varieties that Kodi tells apart, and those with a name of their own
++  constexpr auto NAMED = std::array{std::string_view{"en-ca"}, std::string_view{"de-ch"},
++                                    std::string_view{"nl-be"}};
++  return KODI::UTILS::CLanguageVariety::OfTagText(tag) != KODI::UTILS::LanguageVariety::UNKNOWN ||
++         std::ranges::any_of(NAMED, [&tag](std::string_view named)
++                             { return StringUtils::EqualsNoCase(tag, named); });
++}
++
++/*!
++ * \brief The language tag that the last tokens of a filename are, where they are joined by the - of
++ *        BCP 47, which separates the filename's own tokens too: pt-BR, es-419, zh-Hant-TW.
++ * \param[in] tokens The tokens of the filename.
++ * \param[in] joined For each, whether what goes before it is one - and nothing else.
++ * \param[in] count How many of the tokens are left, of which the last ones are read.
++ * \param[out] used How many of them are the tag.
++ * \return The language, or nullopt where they are no tag of more than one subtag.
++ */
++std::optional<KODI::UTILS::CLanguageTag> ExternalStreamLanguageFromTokens(
++    const std::vector<std::string>& tokens,
++    const std::vector<bool>& joined,
++    std::size_t count,
++    std::size_t& used)
++{
++  // Language, script, region and a variant
++  constexpr std::size_t MOST{4};
++
++  std::size_t run{1};
++  while (run < std::min(count, MOST) && joined[count - run])
++    ++run;
++
++  for (; run > 1; --run)
++  {
++    const std::string& first = tokens[count - run];
++    if (first.size() < 2 || first.size() > 3)
++      continue;
++
++    std::string text{first};
++    for (std::size_t i = count - run + 1; i < count; ++i)
++      text += '-' + tokens[i];
++
++    const auto tag = KODI::UTILS::CLanguageTag::TryParse(text);
++    if (!tag.has_value() || tag->AsBcp47().find('-') == std::string::npos)
++      continue;
++
++    if (const std::string& last = tokens[count - 1];
++        last.size() == 2 && !ExternalStreamNamesRegion(text, last))
++      continue;
++
++    used = run;
++    return tag;
++  }
++
++  return std::nullopt;
++}
++
++/*!
++ * \brief Hades: whether the last token is the "hi" that says that a subtitle is for the hard of
++ *        hearing: film.en.hi.srt, as those who download subtitles name them.
++ * \note It is Hindi where no language goes before it (film.hi.srt), after a word of a release, which
++ *       is a code of a language now and then but has capitals (film.AAC.hi.srt), and joined by - to
++ *       the one before it (film.en-hi.srt, in two languages).
++ * \param[in] tokens The tokens of the filename.
++ * \param[in] joined For each, whether what goes before it is one - and nothing else.
++ * \param[in] count How many of the tokens are left, of which the last one is read.
++ */
++bool ExternalStreamSaysHearingImpaired(const std::vector<std::string>& tokens,
++                                       const std::vector<bool>& joined,
++                                       std::size_t count)
++{
++  if (count < 2 || tokens[count - 1] != "hi" || joined[count - 1])
++    return false;
++
++  std::size_t used{1};
++  if (!ExternalStreamLanguageFromTokens(tokens, joined, count - 1, used).has_value() &&
++      !ExternalStreamLanguageFromToken(tokens[count - 2]).has_value())
++    return false;
++
++  const std::string& language = tokens[count - 1 - used];
++  return language.size() >= 2 && language.size() <= 3 &&
++         std::ranges::all_of(language, StringUtils::isasciilowercaseletter);
++}
+ } // namespace
+ 
+ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(
+@@ -2553,13 +2658,23 @@ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(
+     std::string inputString(result, toParse.end());
+     std::string delimiters(" .-");
+     std::vector<std::string> tokens;
+-    StringUtils::Tokenize(inputString, tokens, delimiters);
++    std::vector<bool> joined;
++    for (std::size_t end = 0, begin = inputString.find_first_not_of(delimiters);
++         begin != std::string::npos; begin = inputString.find_first_not_of(delimiters, end))
++    {
++      joined.push_back(!tokens.empty() && begin == end + 1 && inputString[end] == '-');
++      end = std::min(inputString.find_first_of(delimiters, begin), inputString.size());
++      tokens.push_back(inputString.substr(begin, end - begin));
++    }
+ 
+     // The tokens are read from the end of the filename towards the front, so of several languages
+     // the one nearest the extension is the stream's and the rest belong to its name
+-    for (auto it = tokens.rbegin(); it != tokens.rend(); ++it)
++    std::size_t used{1};
++    for (std::size_t count = tokens.size(); count > 0; count -= used)
+     {
+-      if (const auto flag = ExternalStreamFlagFromToken(*it); flag.has_value())
++      const std::string& token = tokens[count - 1];
++      used = 1;
++      if (const auto flag = ExternalStreamFlagFromToken(token); flag.has_value())
+       {
+         info.flag |= *flag;
+         continue;
+@@ -2567,14 +2682,23 @@ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(
+ 
+       if (info.language.IsEmpty())
+       {
+-        if (const auto tag = ExternalStreamLanguageFromToken(*it); tag.has_value())
++        if (ExternalStreamSaysHearingImpaired(tokens, joined, count))
++        {
++          info.flag |= StreamFlags::FLAG_HEARING_IMPAIRED;
++          continue;
++        }
++
++        auto tag = ExternalStreamLanguageFromTokens(tokens, joined, count, used);
++        if (!tag.has_value())
++          tag = ExternalStreamLanguageFromToken(token);
++        if (tag.has_value())
+         {
+           info.language = *tag;
+           continue;
+         }
+       }
+ 
+-      name = (*it) + " " + name;
++      name = token + " " + name;
+     }
+   }
+   name += " ";
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index a66db322cfd3faa2f5a4b8289bbb05d964cc1629..630dbf5bb27c7ee37b8a15f73e567ab6ee9c7f4a 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -5124,9 +5124,21 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+       // ffmpeg joins with commas ("deu,eng" for dual mono, or one entry per DVB subtitle page)
+       const std::string_view language{langTag->value};
+       stream->language = CLanguageTag::Parse(std::string{language.substr(0, language.find(','))});
+-      //! @todo ffmpeg does not read the Matroska v4 LanguageBCP47 element, which takes priority
+-      //! over Language when present, so every track is reported with the value of Language. The
+-      //! curly-brace tag in the title field is the interim way to state a track's real language.
++    }
++    // The LanguageBCP47 of Matroska has the region or the script of the language too, and
++    // takes priority over Language (RFC 9559, section 12). Who asks for Chinese still finds
++    // a track in Cantonese (yue), whose code in Language is the one of Chinese.
++    const AVDictionaryEntry* bcp47Tag =
++        av_dict_get(pStream->metadata, "language_bcp47", nullptr, 0);
++    if (bcp47Tag)
++    {
++      if (const auto language = CLanguageTag::TryParse(bcp47Tag->value); language.has_value())
++        stream->language = language->ExtlangForm();
++    }
++    if (langTag || bcp47Tag)
++    {
++      // What somebody wrote in the title between curly braces goes before both: it is there
++      // because the container could not say it, or to correct it
+       AVDictionaryEntry* title = av_dict_get(pStream->metadata, "title", NULL, 0);
+       if (title && title->value)
+       {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 5e11383f070195e02148895bf91e66cc79113dfe..d3b1937e1675ee209cf748f50c39ab8b17b6211f 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -400,8 +400,11 @@ public:
+ 
+     // can fall here only when "forced" and "impaired" are disabled,
+     // it always enable subs if language is unknown for external and CC
++    // Hades: nor is a file in the language hidden for being for the hard of hearing: somebody put
++    // it beside the film, and it is reached only where there is no other one (see the order)
+     if ((isSameSubLang || (isCC && !IsKnownLanguage(ss.language))) &&
+-        (ss.flags & FLAG_FORCED) == 0 && (ss.flags & FLAG_HEARING_IMPAIRED) == 0)
++        (ss.flags & FLAG_FORCED) == 0 &&
++        ((ss.flags & FLAG_HEARING_IMPAIRED) == 0 || (isExternal && isSameSubLang)))
+     {
+       return false;
+     }
+@@ -588,6 +591,14 @@ public:
+     {
+       PREDICATE_RETURN(isLincluded && !IsKnownLanguage(lh.language),
+                        isRincluded && !IsKnownLanguage(rh.language));
++
++      // Hades: then a file for the hard of hearing in the language
++      const auto file = [](const SelectionStream& ss, bool external, bool same)
++      { return external && same && (ss.flags & FLAG_FORCED) == 0; };
++      PREDICATE_RETURN(variety(lh, file(lh, isLexternal, isLSameSubLang)),
++                       variety(rh, file(rh, isRexternal, isRSameSubLang)));
++      PREDICATE_RETURN(file(lh, isLexternal, isLSameSubLang),
++                       file(rh, isRexternal, isRSameSubLang));
+     }
+ 
+     return false;
+diff --git a/xbmc/dialogs/GUIDialogHadesFilm.cpp b/xbmc/dialogs/GUIDialogHadesFilm.cpp
+index 7a0e9ede6eca8c8e67ed42c6154f4164908d81be..07f5bed9fe219715e3585475539b06b531902d17 100644
+--- a/xbmc/dialogs/GUIDialogHadesFilm.cpp
++++ b/xbmc/dialogs/GUIDialogHadesFilm.cpp
+@@ -113,9 +113,28 @@ std::string FlagsOf(StreamFlags flags)
+   return Join(names);
+ }
+ 
+-std::string CodecOf(const StreamInfo& info)
++/*!
++ * \brief A track to choose
++ * \param kind "Audio" or "Subtitles"
++ * \param number its place among them, from 1; 0: it is the only one
++ */
++template<class Info>
++Option TrackOf(const Info& info, uint32_t kind, size_t number, int now)
+ {
+-  return info.codecDesc.empty() ? StringUtils::ToUpper(info.codecName) : info.codecDesc;
++  std::string codec = info.codecDesc;
++  if (codec.empty())
++  {
++    codec = StringUtils::ToUpper(info.codecName);
++    if constexpr (requires { info.channels; })
++      if (info.channels > 0) // (which the description says already)
++        codec = Join({codec, StringUtils::Format("{} {}", info.channels, Text(10127))});
++  }
++  std::string name = TrackName(info.languageDesc, Text(13205), info.name, Text(kind), number);
++  const std::string own = info.name == info.languageDesc || info.name == name ? "" : info.name;
++  if (name.empty())
++    name = std::exchange(codec, "");
++  return {info.streamId,        name, Join({own, codec, FlagsOf(info.flags)}), "",
++          info.streamId == now, false};
+ }
+ 
+ //! Why the sound that is decoded here does not go out as it is
+@@ -434,13 +453,9 @@ CGUIDialogHadesFilm::Options CGUIDialogHadesFilm::OptionsOf(Part part)
+   else if (part == Part::SOUND)
+   {
+     const int now = player->GetAudioStream();
+-    for (const auto& info : KODI::VIDEO::CVideoStreamSelect::GetAudioStreams(player.get()))
+-      options.push_back(
+-          {info.streamId, info.languageDesc.empty() ? Text(13205) : info.languageDesc,
+-           Join({info.name == info.languageDesc ? "" : info.name, CodecOf(info),
+-                 info.channels > 0 ? StringUtils::Format("{} {}", info.channels, Text(10127)) : "",
+-                 FlagsOf(info.flags)}),
+-           "", info.streamId == now, false});
++    const auto streams = KODI::VIDEO::CVideoStreamSelect::GetAudioStreams(player.get());
++    for (size_t i = 0; i < streams.size(); ++i)
++      options.push_back(TrackOf(streams[i], 292, streams.size() > 1 ? i + 1 : 0, now));
+   }
+   else if (part == Part::SUBTITLES)
+   {
+@@ -448,13 +463,10 @@ CGUIDialogHadesFilm::Options CGUIDialogHadesFilm::OptionsOf(Part part)
+     if (streams.empty())
+       return options;
+     const bool shown = player->GetSubtitleVisible();
+-    const int now = player->GetSubtitle();
++    const int now = shown ? player->GetSubtitle() : -1;
+     options.push_back({NO_SUBTITLES, Text(1223), "", "", !shown, false});
+-    for (const auto& info : streams)
+-      options.push_back({info.streamId, info.languageDesc.empty() ? Text(13205) : info.languageDesc,
+-                         Join({info.name == info.languageDesc ? "" : info.name, CodecOf(info),
+-                               FlagsOf(info.flags)}),
+-                         "", shown && info.streamId == now, false});
++    for (size_t i = 0; i < streams.size(); ++i)
++      options.push_back(TrackOf(streams[i], 287, streams.size() > 1 ? i + 1 : 0, now));
+   }
+   else if (part == Part::SLEEP)
+   {
+diff --git a/xbmc/dialogs/HadesFilm.h b/xbmc/dialogs/HadesFilm.h
+index af677f9bd97184d65eac21eca1905e8a6b4fccc8..a4cdaca70ed177a6bbfd4394c5fe11700a878fbb 100644
+--- a/xbmc/dialogs/HadesFilm.h
++++ b/xbmc/dialogs/HadesFilm.h
+@@ -52,6 +52,25 @@ inline int PlaceOf(const std::vector<Option>& options)
+   return on == options.end() ? 0 : static_cast<int>(on - options.begin());
+ }
+ 
++/*!
++ * \brief What a track is called: its language; where it says none, its own name; without either, its
++ * number among those of its kind ("Audio 2")
++ * \param unknown what Kodi calls a language that is not said, which tells nobody anything
++ * \param number from 1; 0: it is the only one of its kind, and needs no name
++ */
++inline std::string TrackName(const std::string& language,
++                             const std::string& unknown,
++                             const std::string& name,
++                             const std::string& kind,
++                             size_t number)
++{
++  if (!language.empty() && language != unknown)
++    return language;
++  if (!name.empty() && name != unknown)
++    return name;
++  return number ? kind + " " + std::to_string(number) : std::string();
++}
++
+ //! The sentence of an output (a string of Kodi), for what the film is
+ constexpr uint32_t TextOf(DVBRIDGE::OutputChoice choice, DVBRIDGE::ChoiceSource source)
+ {
+diff --git a/xbmc/guilib/guiinfo/GUIInfoUtils.cpp b/xbmc/guilib/guiinfo/GUIInfoUtils.cpp
+index d040b2ab2f05aef18ca154f48a2211c4817b8053..7d447ed225d587a0e863a4fc7c6a046f988bd237 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoUtils.cpp
++++ b/xbmc/guilib/guiinfo/GUIInfoUtils.cpp
+@@ -26,8 +26,12 @@ std::string NameOf(const KODI::UTILS::CLanguageTag& language)
+ {
+   if (std::string code; !CLangCodeExpander::LookupUserCode(language.AsBcp47(), code))
+   {
+-    std::string name{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().GetLanguageName(
+-        language.AsBcp47())};
++    // (zh-yue is Cantonese by its own name, and Chinese where the interface has none for it)
++    const CLocalizeStrings& strings =
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++    std::string name{strings.GetLanguageName(language.WithoutExtlangPrefix())};
++    if (name.empty())
++      name = strings.GetLanguageName(language.AsBcp47());
+     if (!name.empty())
+       return name;
+   }
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index bd9933e06c62a1849be82171cfd6b5e27979e942..2e41835773cd89666ad69449ad467ed562a8eb6e 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -232,7 +232,7 @@ CVariant Tracks()
+     CVariant track(CVariant::VariantTypeObject);
+     track["l"] = info.language.GetEnglishName();
+     // (the page says its name in the language of the phone where it knows it)
+-    track["g"] = info.language.AsBcp47();
++    track["g"] = info.language.WithoutExtlangPrefix();
+     if (!info.name.empty())
+       track["n"] = info.name;
+     if (const std::string& codec = info.codecDesc.empty() ? info.codecName : info.codecDesc; !codec.empty())
+diff --git a/xbmc/test/TestUtil.cpp b/xbmc/test/TestUtil.cpp
+index 325c44f1dfa556885662e9e8559501fb4d900b75..86dd5f15fe1ff37ba75955e31fc4f5df9346256b 100644
+--- a/xbmc/test/TestUtil.cpp
++++ b/xbmc/test/TestUtil.cpp
+@@ -956,12 +956,46 @@ const TestExternalStreamData ExternalStreams[] = {
+     // _ stands in for the BCP 47 - subtag separator, since - separates filename tokens
+     {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en_AU.srt", "en-AU", StreamFlags::FLAG_NONE},
+     {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.pt_BR.srt", "pt-BR", StreamFlags::FLAG_NONE},
++    // and so does -, where the tokens it separates are a language with its region or its script
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.pt-BR.srt", "pt-BR", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.pt-br.srt", "pt-BR", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny-es-419.srt", "es-419", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.es-AR.forced.srt", "es-AR", StreamFlags::FLAG_FORCED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.forced.fr-CA.srt", "fr-CA", StreamFlags::FLAG_FORCED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.zh-Hant.srt", "zh-Hant", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.zh-hant-tw.srt", "zh-Hant-TW", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en-gb.srt", "en-GB", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en-ca.srt", "en-CA", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.1080p-WEB-de-CH.srt", "de-CH", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.sv-FI.srt", "sv-FI", StreamFlags::FLAG_NONE},
++    // Two languages, of which the second is no region of the first, or not written as one
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en-es.srt", "es", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.EN-ES.srt", "es", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.sv-fi.srt", "fi", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en-eng.srt", "en", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.pt.BR.srt", "br", StreamFlags::FLAG_NONE},
+     // Flags, before and after the language
+     {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.forced.en.srt", "en", StreamFlags::FLAG_FORCED},
+     {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en.forced.srt", "en", StreamFlags::FLAG_FORCED},
+     {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en.default.srt", "en", StreamFlags::FLAG_DEFAULT},
+     {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en.original.srt", "en", StreamFlags::FLAG_ORIGINAL},
+     {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en.impaired.srt", "en", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en.sdh.srt", "en", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.SDH.en.srt", "en", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.es-419.cc.srt", "es-419", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.sdh.srt", "", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.sdh-IR.srt", "sdh-IR", StreamFlags::FLAG_NONE},
++    // "hi" after a language is no language
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en.hi.srt", "en", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.eng.hi.srt", "en", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.pt-BR.hi.srt", "pt-BR", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.es-419.hi.srt", "es-419", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.hi.hi.srt", "hi", StreamFlags::FLAG_HEARING_IMPAIRED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.hi.srt", "hi", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.hi.forced.srt", "hi", StreamFlags::FLAG_FORCED},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.WEB-DL.AAC.hi.srt", "hi", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.director.hi.srt", "hi", StreamFlags::FLAG_NONE},
++    {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.en-hi.srt", "hi", StreamFlags::FLAG_NONE},
+     // No language in the filename
+     {"/movies/BigBuckBunny.mkv", "/movies/BigBuckBunny.srt", "", StreamFlags::FLAG_NONE},
+     // The language nearest the extension is the stream's, and anything before it is its name
+diff --git a/xbmc/utils/LanguageTag.cpp b/xbmc/utils/LanguageTag.cpp
+index 6bd8a69a5a2381c7fecdff8c698fdb8e34b4726b..c8a80f7610d407b263508cb181b4c16d3c4921f9 100644
+--- a/xbmc/utils/LanguageTag.cpp
++++ b/xbmc/utils/LanguageTag.cpp
+@@ -10,9 +10,11 @@
+ 
+ #include "utils/LangCodeExpander.h"
+ #include "utils/StringUtils.h"
++#include "utils/i18n/Bcp47.h"
+ #include "utils/i18n/Iso639.h"
+ #include "utils/i18n/Iso639_2.h"
+ 
++#include <algorithm>
+ #include <string_view>
+ 
+ using namespace KODI::UTILS;
+@@ -63,6 +65,31 @@ std::optional<CLanguageTag> CLanguageTag::FindInText(const std::string& text)
+   return TryParse(text.substr(begin + 1, end - begin - 1));
+ }
+ 
++CLanguageTag CLanguageTag::ExtlangForm() const
++{
++  auto tag = CBcp47::ParseTag(m_tag);
++  if (!tag.has_value() || !tag->IsValid())
++    return *this;
++
++  tag->ToExtlangForm();
++  return CLanguageTag(tag->Format());
++}
++
++std::string CLanguageTag::WithoutExtlangPrefix() const
++{
++  // Of the subtags that can follow a language only an extlang has three letters
++  const std::size_t prefix = m_tag.find('-');
++  if (prefix == std::string::npos)
++    return m_tag;
++
++  const std::string_view rest = std::string_view{m_tag}.substr(prefix + 1);
++  const std::string_view next = rest.substr(0, rest.find('-'));
++  if (next.size() != 3 || !std::ranges::all_of(next, StringUtils::isasciiletter))
++    return m_tag;
++
++  return std::string{rest};
++}
++
+ std::string CLanguageTag::AsIso6392B() const
+ {
+   if (m_tag.empty())
+diff --git a/xbmc/utils/LanguageTag.h b/xbmc/utils/LanguageTag.h
+index ec42e3d9159175c4894f30fa0d85af82c446eac8..ff3bf8ea8c02ae7c701192446ce9a678bcfcd729 100644
+--- a/xbmc/utils/LanguageTag.h
++++ b/xbmc/utils/LanguageTag.h
+@@ -79,6 +79,22 @@ public:
+    */
+   const std::string& AsBcp47() const { return m_tag; }
+ 
++  /*!
++   * \brief The tag in the extlang form of RFC 5646 4.5, which keeps what a language is a kind of:
++   *        zh-yue for yue, zh-cmn-Hant for cmn-Hant. Any other tag is returned as it is.
++   *
++   * Cantonese has no ISO 639 code but that of Chinese: yue narrows to itself and matches nothing
++   * else, where zh-yue narrows to chi and matches zh. Suitable for a stream whose container tells
++   * its exact language, so that it is still found by who asks for Chinese.
++   */
++  CLanguageTag ExtlangForm() const;
++
++  /*!
++   * \brief The tag as ExtlangForm() found it: yue for zh-yue. It is the canonical form of RFC 5646,
++   *        the one that the names of languages go by.
++   */
++  std::string WithoutExtlangPrefix() const;
++
+   /*!
+    * \brief The 3-Char ISO 639-2/B code.
+    *
+diff --git a/xbmc/utils/LanguageVariety.cpp b/xbmc/utils/LanguageVariety.cpp
+index 5f5dcf271770afb510af937b16c738b889185e24..bfd99b58ae1852bfb704fa56047c34defe1ce1dc 100644
+--- a/xbmc/utils/LanguageVariety.cpp
++++ b/xbmc/utils/LanguageVariety.cpp
+@@ -81,9 +81,10 @@ LanguageVariety OfSubTag(std::string_view lang, const std::string& sub)
+ {
+   using enum LanguageVariety;
+   // clang-format off
+-  static constexpr std::array<std::string_view, 25> latinAmerica{
+-      "419", "013", "005", "029", "021", "mx", "ar", "bo", "cl", "co", "cr", "cu", "do",
+-      "ec",  "sv",  "gt",  "hn",  "ni",  "pa", "py", "pe", "pr", "uy", "ve", "us"};
++  // (019, the Americas, is in files too)
++  static constexpr std::array<std::string_view, 27> latinAmerica{
++      "419", "019", "003", "013", "005", "029", "021", "mx", "ar", "bo", "cl", "co", "cr", "cu",
++      "do",  "ec",  "sv",  "gt",  "hn",  "ni",  "pa",  "py", "pe", "pr", "uy", "ve", "us"};
+   // clang-format on
+   static constexpr std::array<std::string_view, 3> spain{"es", "ea", "ic"};
+   // clang-format off
+diff --git a/xbmc/utils/i18n/Bcp47.cpp b/xbmc/utils/i18n/Bcp47.cpp
+index 8a8da1cdea6b453f7a89f795d82cdb20d1b08092..71ef3f7222202837322aba72321c7694174bac2b 100644
+--- a/xbmc/utils/i18n/Bcp47.cpp
++++ b/xbmc/utils/i18n/Bcp47.cpp
+@@ -257,6 +257,21 @@ void CBcp47::Canonicalize()
+   //! RFC does not count as canonicalization at all
+ }
+ 
++void CBcp47::ToExtlangForm()
++{
++  if (m_type != Bcp47TagType::WELL_FORMED || !m_extLangs.empty() || m_registry == nullptr)
++    return;
++
++  const auto extLang = m_registry->GetExtLangSubTags().Lookup(m_language);
++  if (!extLang.has_value() || extLang->m_prefix.empty())
++    return;
++
++  m_extLangs.push_back(std::move(m_language));
++  m_language = StringUtils::ToLower(extLang->m_prefix);
++  m_registrySubTags.reset();
++  LoadRegistrySubTags(m_registry);
++}
++
+ void CBcp47::LoadRegistrySubTags(const CSubTagRegistryManager* registry)
+ {
+   // Skip when already populated
+diff --git a/xbmc/utils/i18n/Bcp47.h b/xbmc/utils/i18n/Bcp47.h
+index 370276e26ea34e59c98629e24a28978c0a9924d7..20b1dc9d2c5d8069d71e8c83e5f3695c4b72f5c9 100644
+--- a/xbmc/utils/i18n/Bcp47.h
++++ b/xbmc/utils/i18n/Bcp47.h
+@@ -54,6 +54,13 @@ public:
+    */
+   void Canonicalize();
+ 
++  /*!
++   * \brief Transform the tag into the extlang form of RFC 5646 4.5: a language that is registered as
++   *        an extlang too is written after the language that the registry gives as its prefix, so yue
++   *        becomes zh-yue and cmn-Hant zh-cmn-Hant. Any other tag stays as it is.
++   */
++  void ToExtlangForm();
++
+   /*!
+    * \brief Format the tag to text according to the provided format
+    * \param[in] style Format of the output
+diff --git a/xbmc/utils/test/TestLanguageTag.cpp b/xbmc/utils/test/TestLanguageTag.cpp
+index 8fa9830724b72e7b978252a57916a74f5cf54042..53ace358a8830a52a5a5346aed4a123255d214b3 100644
+--- a/xbmc/utils/test/TestLanguageTag.cpp
++++ b/xbmc/utils/test/TestLanguageTag.cpp
+@@ -211,6 +211,27 @@ TEST(TestLanguageTag, NamesTheLanguageInEnglish)
+   EXPECT_EQ(CLanguageTag::Parse("not a language").GetEnglishName(), "");
+ }
+ 
++TEST(TestLanguageTag, ExtlangForm)
++{
++  // Of a language that is a kind of another, what it is a kind of comes first
++  EXPECT_EQ(CLanguageTag::Parse("yue").ExtlangForm().AsBcp47(), "zh-yue");
++  EXPECT_EQ(CLanguageTag::Parse("yue-HK").ExtlangForm().AsBcp47(), "zh-yue-HK");
++  EXPECT_EQ(CLanguageTag::Parse("cmn-Hant").ExtlangForm().AsBcp47(), "zh-cmn-Hant");
++  EXPECT_EQ(CLanguageTag::Parse("arz").ExtlangForm().AsBcp47(), "ar-arz");
++  EXPECT_TRUE(CLanguageTag::Parse("yue-HK").ExtlangForm().Matches(CLanguageTag::Parse("zh")));
++  EXPECT_EQ(CLanguageTag::Parse("yue-HK").ExtlangForm().AsIso6392B(), "chi");
++
++  // Any other is as it was, and so is one that has that form already
++  for (const char* tag : {"en", "es-419", "zh-Hant-TW", "sr-Latn", "zyg", "zh-yue", "und", ""})
++    EXPECT_EQ(CLanguageTag::Parse(tag).ExtlangForm(), CLanguageTag::Parse(tag)) << tag;
++  EXPECT_EQ(CLanguageTag::Parse("English Dub").ExtlangForm().AsBcp47(), "English Dub");
++
++  EXPECT_EQ(CLanguageTag::Parse("zh-yue").WithoutExtlangPrefix(), "yue");
++  EXPECT_EQ(CLanguageTag::Parse("zh-cmn-Hant").WithoutExtlangPrefix(), "cmn-Hant");
++  for (const char* tag : {"en", "es-419", "zh-Hant-TW", "de-CH", ""})
++    EXPECT_EQ(CLanguageTag::Parse(tag).WithoutExtlangPrefix(), tag) << tag;
++}
++
+ struct TestFindInText
+ {
+   std::string input;

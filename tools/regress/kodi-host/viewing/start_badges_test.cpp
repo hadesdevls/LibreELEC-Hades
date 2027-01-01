@@ -67,6 +67,7 @@ int main()
   Says("19 a kind that has no name", PassedThrough("", "truehd_atmos"), "");
   Says("20 decoded, by the channels sent", Decoded(8), "PCM / 7.1");
   Says("21 decoded, a layout without a name", Decoded(0), "");
+  Says("21b decoded, the layout that it was opened with", Decoded(3, "3.0"), "PCM / 3.0");
 
   // when
   const Badges film{{"Dolby Vision", "FEL"}, {"Dolby Atmos", "TrueHD"}};

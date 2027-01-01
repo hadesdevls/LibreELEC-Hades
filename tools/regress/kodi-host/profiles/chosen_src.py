@@ -164,7 +164,8 @@ need(re.search(r'if \(m_outputHandover\.HoldsOutput\(\)\)\n\s*\{\n'
 reread = body(ws, 'void CWinSystemGbmGLESContext::DVProfileReread(')
 need('DVProfileEngineRead(SettingsNow(), read);' in reread and
      'CDVEngineSettings::Resolve(read, CDVEngineSettings::Advanced{})' in reread and
-     'm_dvBridge->SendTrims(m_dvEngine.trims);' in reread and 'm_dvBridge->SetBlackLift(m_dvEngine.blackLift);' in reread and
+     'm_dvBridge->SendTrims(m_dvEngine.trims);' in reread and 'm_dvBridge->SetBlackLift(m_dvEngine.blackLift, m_dvEngine.blackLiftEven);' in reread and
+     'm_dvEngine.blackLiftEven = resolved.blackLiftEven;' in reread and
      'm_dvEngine.brighter = resolved.brighter;' in reread and 'm_dvBridge->SetBrighter(m_dvEngine.brighter);' in reread and
      'DVContentMappingRead();' in reread and
      'DVProfileEngineRead(settings, read);' in body(ws, 'void CWinSystemGbmGLESContext::DVEngineRead(') and

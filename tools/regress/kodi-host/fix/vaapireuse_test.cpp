@@ -59,6 +59,8 @@ std::string Body(const std::string& text, const std::string& head)
 } // namespace
 
 #include "vaapi_output_test.h"
+#include "vaapi_vpp_test.h"
+#include "vaapi_copy_test.h"
 
 int main()
 {
@@ -101,8 +103,12 @@ int main()
            open.find("m_streamKind = VAAPI::StreamSurfaceKind(*avctx);") != std::string::npos,
        "VAAPI.cpp: Open() keeps the kind of the stream, its depth the one the surfaces are made for");
 
+  SurfaceCopyTest::CheckCopy();
   OutputTest::CheckSurfaces();
   OutputTest::CheckReturns();
+  OutputTest::VppTest::CheckFields();
+  OutputTest::VppTest::CheckEnd();
+  OutputTest::VppTest::CheckSwitch();
 
   if (g_failed)
     std::printf("NOT ALL PASSED: %d of %d failed\n", g_failed, g_checks);

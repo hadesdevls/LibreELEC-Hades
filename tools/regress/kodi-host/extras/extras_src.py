@@ -98,6 +98,29 @@ need('else if (method != 0 && m_bridgeExtras.Any() &&' in body(w, 'void CWinSyst
      body(w, 'void CWinSystemGbmGLESContext::UpscaleStatsLog(').find('m_bridgeExtras.Any()') <
      body(w, 'void CWinSystemGbmGLESContext::UpscaleStatsLog(').find('DisableUpscaler('), 'they go before the upscaler')
 
+# ---- the bands only where the GPU is known to have the time for them (BandsTrial.h)
+fit = body(r, 'KODI::PICTURE_EXTRAS::CBandsTrial::State CLinuxRendererGLES::BandsFit(')
+need(re.search(r"if \(PE::Decide\(facts\) == PE::BandsWhy::USE\)\s+\{\s+const auto fits = BandsFit\(upscaled\);", take) is not None and
+     take.find('BandsFit(') < take.find('m_bandsOn = bands;'), 'the bands: asked of the GPU before they are smoothed')
+need('facts.trying = fits == PE::CBandsTrial::State::TRYING;' in take, '... and not smoothed until it is found')
+need(re.search(r'if \(known \|\| m_extras\.HowMeasured\(\) != PE::CMeter::Measure::GPU_TIME\)\s+m_bandsTrial\.Known\('
+               r'known\.value_or\(true\)\);\s+else\s+m_bandsTrial\.Start\(\);', fit) is not None,
+     '... tried where it is not known and there is a timer')
+beside = body(r, 'void CLinuxRendererGLES::BandsTry(')
+need('m_bandsWhy != PE::BandsWhy::TRYING || !m_extrasIn' in beside and r.count('->Try(') == 1 and '->Try(' in beside,
+     '... a strip only while it is tried, and in no capture')
+drawn = body(r, 'bool CLinuxRendererGLES::Render(')
+need(drawn.count('BandsTry(index);') == 2 and
+     re.search(r'else\s+BandsTry\(index\);\s+AfterRenderHook\(index\);', drawn) is not None and
+     drawn.rfind('ChromaTimerMark(false);') < drawn.rfind('BandsTry(index);') < drawn.rfind('AfterRenderHook(index);'),
+     '... after the picture, whose time is not its own, and before its planes are given back')
+need('m_bandsTrial.Now() == PE::CBandsTrial::State::FITS)\n      BandsRemember(false);' in take and
+     'if (fits)\n    BandsRemember(true);' in body(r, 'void CLinuxRendererGLES::BandsTried('),
+     '... kept that it fits, and that it was taken back')
+need(re.search(r'if \(facts\.setting == 0 && [^{]*GetInt\(CSettings::SETTING_VIDEOSCREEN_HADESDEBAND\) == 0\)\s+\{[^}]*Forget\(', take)
+     is not None, '... and forgotten when it is turned off')
+need('m_bandsCase.reset();' in body(r, 'bool CLinuxRendererGLES::Configure('), '... looked up again with each video')
+
 # ---- the clock of the GPU goes before any of it (GPUPOWER::CGPUPowerProfile::Waits(): amdgpu alone)
 conf = body(r, 'bool CLinuxRendererGLES::Configure(')
 need(0 < conf.find('m_chroma.AskBefore(window->ClockBefore(From::CHROMA));') < conf.find('m_chroma.Start(') and
@@ -150,6 +173,9 @@ for id_, default, level in (('videoscreen.hadesdeband', '1', '2'), ('videoscreen
 need('"videoplayer.stretch43"' in read('xbmc/settings/HadesProfiles.h') and
      'PROFILES::Override(CSettings::SETTING_VIDEOPLAYER_STRETCH43' in body(r, 'int CLinuxRendererGLES::Stretch43()'),
      'and how a 4:3 video fills the screen, read through the profile')
+hidden = found.get('videoscreen.hadesbandsfit')
+need(hidden is not None and hidden.findtext('visible') == 'false' and not hidden.findtext('default'),
+     'what was found with each GPU is kept, and is not shown')
 dialog = read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')
 need('0.0f, 0.02f, 1.0f, 66524, usePopup' in dialog, 'the sharpness of a video goes from none to 1')
 

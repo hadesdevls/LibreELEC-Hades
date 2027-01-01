@@ -6,4 +6,5 @@
 FILE = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp'
 PAIRS = [
     ('  if (transport)\n  {\n    // a remux of a disc', '  if (false)\n  {\n    // a remux of a disc'),
+    ('    if (transport && stream->id != DISC_BASE_LAYER', '    if (false && stream->id != DISC_BASE_LAYER'),
 ]

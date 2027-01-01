@@ -5,7 +5,8 @@
 # add-ons, with made-up add-ons that behave well or badly (addon/, and shelves/ with its catalogues of films and
 # series), driven with the keys of a remote in QEMU/KVM (vm.sh) against a given image.
 # Usage: home_addons.sh <image.img.gz> [<kernel file>]        (kernel: <image without .img.gz>.kernel)
-# One VM, no network; about 12 minutes. Files: GUI_W (the work folder), its out/ kept: result.txt, the pictures and the
+# The first page has one folder at a time in the older of its two shapes, and most of this is looked at there.
+# One VM, no network; about 13 minutes. Files: GUI_W (the work folder), its out/ kept: result.txt, the pictures and the
 # logs. The add-ons, the script and the plain search page of this folder are never part of an image.
 # HOME_KODI=<folder>: its kodi.bin and its share/ go over the ones of the image (a tree that has no image yet).
 # HOME_SKIN=<folder>: the skin of a tree, assembled, instead of the one of the image.
@@ -16,7 +17,7 @@ KERNEL=${2:-${IMGGZ%.img.gz}.kernel}
 W=${GUI_W:-${HADES_REGRESS:-$HOME/hades-regress}/gui-home-addons}
 HERE=$(cd "$(dirname "$0")" && pwd)
 KIT=$(cd "$HERE/.." && pwd)
-PARTS=${HOME_PARTS:-film folders hostile trouble search rows}
+PARTS=${HOME_PARTS:-film folders hostile trouble asks search rows first}
 export LC_ALL=C PATH=$PATH:/usr/sbin:/sbin
 mkdir -p "$W" && cd "$W" || exit 2
 W=$(pwd)
@@ -32,9 +33,10 @@ cp -r "$HERE/addon" pay/addons/plugin.video.hades.other
 sed -i 's/plugin\.video\.hades\.catalog/plugin.video.hades.other/; s/\[B\]Test\[\/B\] Catalogue/Other Catalogue/' \
   pay/addons/plugin.video.hades.other/addon.xml
 cp -r "$HERE/shelves" pay/addons/plugin.video.hades.shelves
+cp -r "$HERE/asks" pay/addons/script.hades.asks
 python3 -I "$HERE/shelves/make_art.py" pay/addons/plugin.video.hades.shelves \
   "$HERE/../../../../packages/mediacenter/kodi/brand/src/Jost-VariableFont_wght.ttf" &&
-  python3 -I "$KIT/gen_clip.py" pay/addons/plugin.video.hades.shelves/clip.avi 60 > /dev/null || vm_fail "cannot make the pictures"
+  python3 -I "$KIT/gen_clip.py" pay/addons/plugin.video.hades.shelves/clip.avi 66 > /dev/null || vm_fail "cannot make the pictures"
 if [ -n "${HOME_KODI:-}" ]; then
   cp "$HOME_KODI/kodi.bin" pay/kodi.bin && cp -r "$HOME_KODI/share/." pay/share/ || vm_fail "cannot copy $HOME_KODI"
   echo "# Kodi $(sha256sum pay/kodi.bin | cut -c1-16)... over the one of the image"
@@ -75,12 +77,13 @@ guest() { # <seconds> <parts>: until its last line is there
   echo "# no result of: $2"
   return 1
 }
-guest 60 setup
-guest 1300 "$PARTS"
-if [ -z "${HOME_PARTS:-}" ]; then
-  vm_g "rm -f /storage/.kodi/temp/plugin.video.hades.*.log; cp /storage/.kodi/temp/kodi.log /storage/shots/kodi-1.log; systemctl restart --no-block kodi" > /dev/null
-  sleep 5
-  guest 400 started
+again() { # <number of the log that is kept>: Kodi starts again, and nothing of what ran before counts
+  vm_g "rm -f /storage/.kodi/temp/plugin.video.hades.*.log; cp /storage/.kodi/temp/kodi.log /storage/shots/kodi-$1.log; old=\$(pidof kodi.bin); systemctl restart --no-block kodi; for i in \$(seq 40); do sleep 1; [ -d /proc/\$old ] || break; done" > /dev/null
+}
+if ! guest 180 setup || ! guest 1300 "$PARTS"; then
+  echo "# The earlier part did not finish. Skipping the restart that depends on its Home entries."
+elif [ -z "${HOME_PARTS:-}" ]; then
+  again 1; guest 120 waits; again 2; guest 400 started
 fi
 vm_g "cp /storage/.kodi/temp/*.log /storage/shots/; ls /storage/.kodi/temp | grep -c crashlog > /storage/shots/crashes; cp /storage/.kodi/userdata/hades-home.txt /storage/shots/" > /dev/null
 vm_off_and_read /shots out || vm_fail "the VM did not turn off"
@@ -88,7 +91,7 @@ mv out/shots/* out/; rmdir out/shots
 cat out/result.txt
 bad=$(grep -c '^FAIL ' out/result.txt)
 done=$(grep -c '^HOME-ADDONS ' out/result.txt)
-want=$([ -z "${HOME_PARTS:-}" ] && echo 3 || echo 2)
+want=$([ -z "${HOME_PARTS:-}" ] && echo 4 || echo 2)
 [ "$(cat out/crashes)" = 0 ] || vm_fail "Kodi crashed"
 [ "$bad" = 0 ] && [ "$done" = "$want" ] && ! grep -q '^Traceback' out/result.txt ||
   vm_fail "$bad checks failed, $done of $want parts to the end"

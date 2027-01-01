@@ -247,6 +247,8 @@ for d in sorted(os.listdir(est)):
         continue
     langs.append(d)
     lab, hlp = entry(text, '57804'), entry(text, '57805')
+    if d == 'resource.language.en_us':  # (it has what is written otherwise there, and reads the rest from en_gb)
+        lab, hlp = lab or (label[0], label[0]), hlp or (help_[0], help_[0])
     english = d == 'resource.language.en_gb'
     if not (lab and hlp and label and help_ and lab[0] == label[0] and hlp[0] == help_[0] and
             bool(lab[1]) != english and bool(hlp[1]) != english):

@@ -8,9 +8,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "AudioDecoder.h"
+#include "cores/AudioEngine/Utils/DialnormChange.h"
 
 namespace
 {
@@ -46,10 +48,16 @@ struct IAEStream
 };
 
 int started = 0;
+std::optional<KODI::AE::DialnormChange> published;
 struct CServiceBroker
 {
   static CServiceBroker GetDataCacheCore() { return {}; }
   void SetPlayerAudioStarted(int ticket, bool yes) { started += ticket == 8 && yes; }
+  void SetAudioDialnormSent(int ticket, std::optional<KODI::AE::DialnormChange> change)
+  {
+    if (ticket == 8)
+      published = change;
+  }
 };
 struct AudioTime
 {
@@ -91,6 +99,10 @@ public:
     return true;
   }
   int ReadRaw(uint8_t**, int*) { return READ_ERROR; }
+  std::optional<KODI::AE::DialnormChange> RawDialnorm() const
+  {
+    return KODI::AE::DialnormChange{-25, -31};
+  }
   int ReadPCM(uint8_t* dest, size_t size, size_t* got)
   {
     requested = size;
@@ -117,6 +129,7 @@ struct StreamInfo
   int64_t m_pcmFramesLeft = -1;
   bool m_outputAccepted = false, m_started = true;
   int m_outputTicket = 8;
+  std::optional<KODI::AE::DialnormChange> m_rawDialnorm;
 };
 struct PAPlayer
 {
@@ -338,6 +351,25 @@ bool firstTwo(unsigned int channels, unsigned int width, bool wrap)
 
 int main()
 {
+  for (bool playing : {false, true})
+    for (unsigned int writable : {2u, 4u})
+    {
+      Playback p(1, 1, 4);
+      p.si.m_audioFormat.m_dataFormat = AE_FMT_RAW;
+      p.si.m_started = playing;
+      p.decoder.m_rawBuffer = p.src->input.data();
+      p.decoder.m_rawBufferSize = 4;
+      published.reset();
+      if (p.send(writable) != (writable == 4) ||
+          p.si.m_rawDialnorm.has_value() != (writable == 4) ||
+          published.has_value() != (playing && writable == 4) ||
+          (published && published != p.src->RawDialnorm()))
+      {
+        std::printf("FAIL raw audio priming or short write\n");
+        return 1;
+      }
+    }
+
   unsigned int large = 0, shortTrack = 0, retry = 0, jump = 0, track = 0;
   for (unsigned int channels : {1, 2, 3, 4, 5, 6, 7, 8})
     for (unsigned int width : {1, 2, 3, 4, 8})

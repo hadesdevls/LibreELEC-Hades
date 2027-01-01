@@ -183,7 +183,7 @@ class CWorldWinSystem : public KODI::WINDOWING::GBM::CWinSystemGbm
 public:
   // A stand-in of VRR_VIDEO (VRR is not what is tested here; that it never takes a mode made for a video, and that
   // the setting does nothing where it took the video, are): "Always" (1) takes each 2D video that is not for native
-  // Dolby Vision before Kodi's choice, "Where the display has no mode at the video's rate" (2) after it, where the
+  // Dolby Vision before Kodi's choice, "Only if no display mode matches" (2) after it, where the
   // display has none at its rate or twice it
   bool TakeVideoAtOwnRate(float fps,
                           bool is3D,

@@ -32,17 +32,47 @@ command_exists()
   command -v $1 &>/dev/null
 }
 
+# The stack belongs to the crash report, not to the next Kodi process. Give
+# the entire report one allowance, even if more than one core was written.
 single_stacktrace()
 {
-  # core filename is "core.*kodi.bin.*"
-  find "$1" -name 'core.*kodi.bin.*' | while read core; do
-    echo "=====>  Core file: "$core"" >> $FILE
-    echo "        =========================================" >> $FILE
-    if [ -f /storage/.config/debug.enhanced ]; then
-      gdb /usr/lib/kodi/kodi.bin --core="$core" --batch -ex "thread apply all bt full" -ex "info registers" -ex "set print asm-demangle on" -ex "disassemble" 2>/dev/null >> $FILE
+  local dir core rest start now left offset result
+  dir=$1
+  if [ -f /storage/.config/debug.enhanced ]; then
+    set -- -ex "thread apply all bt full" -ex "info registers" \
+      -ex "set print asm-demangle on" -ex "disassemble"
+  else
+    set -- -ex "thread apply all bt"
+  fi
+  IFS=' ' read -r start rest < /proc/uptime || start=0
+  start=${start%%.*}
+  for core in "$dir"/core.*kodi.bin.*; do
+    [ -f "$core" ] && [ ! -L "$core" ] || continue
+    printf '=====>  Core file: %s\n' "$core" >> "$FILE"
+    IFS=' ' read -r now rest < /proc/uptime || now=$((start + 18))
+    left=$((18 + start - ${now%%.*}))
+    if [ "$left" -gt 0 ] && [ "$left" -le 18 ]; then
+      offset=$(wc -c < "$FILE")
+      # Opening an ALSA mapping in the dump can wait for another player.
+      # Keep the debugger away from hardware, even on the way to shutdown.
+      result=0
+      SYSTEMD_BUS_TIMEOUT=3s /usr/bin/systemd-run --quiet --wait --pipe --collect \
+        --service-type=exec --expand-environment=no --setenv=DEBUGINFOD_URLS= \
+        -p DefaultDependencies=no -p PrivateDevices=yes -p PrivateNetwork=yes \
+        -p ProtectSystem=strict -p NoNewPrivileges=yes -p LimitCORE=0 \
+        -p TimeoutStartSec=3s -p "RuntimeMaxSec=${left}s" -p TimeoutStopSec=2s \
+        /usr/bin/gdb -nx --batch -iex 'set auto-load off' /usr/lib/kodi/kodi.bin \
+        --core="$core" -ex bt "$@" </dev/null >> "$FILE" 2>/dev/null || result=$?
+      if [ "$result" -ne 0 ]; then
+        printf 'Stack collection stopped (status %s).\n' "$result" >> "$FILE"
+      fi
+      if ! tail -c "+$((offset + 1))" "$FILE" | grep -q '^#[0-9]'; then
+        echo "No stack frames were returned for this core." >> "$FILE"
+      fi
     else
-      gdb /usr/lib/kodi/kodi.bin --core="$core" --batch -ex "thread apply all bt" 2>/dev/null >> $FILE
+      echo "Stack collection reached its time limit." >> "$FILE"
     fi
+    # A raw dump can contain private data. Keep only the existing local log.
     rm -f "$core"
   done
 }

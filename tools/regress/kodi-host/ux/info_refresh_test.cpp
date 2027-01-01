@@ -63,29 +63,88 @@ struct Control
   bool changed = false;
   bool visible = true;
   bool group = false;
-  bool IsAnimating(Anim type) { return type != A_NONE && type == running; }
-  bool ConditionsChanged() const { return changed; }
+  unsigned int visits{0};
+  mutable unsigned int conditions{0};
+  virtual ~Control() = default;
+  virtual bool IsAnimating(Anim type)
+  {
+    ++visits;
+    return type != A_NONE && type == running;
+  }
+  bool ConditionsChanged() const
+  {
+    ++conditions;
+    return changed;
+  }
   bool IsVisible() const { return visible; }
   bool IsGroup() const { return group; }
 };
 struct Group : Control
 {
-  std::vector<Control*> children;
+  std::vector<Control*> m_children;
   Group() { group = true; }
-  const std::vector<Control*>& Children() const { return children; }
+  const std::vector<Control*>& Children() const { return m_children; }
+  bool IsAnimating(Anim type) override;
 };
+
+// The group walk must be the same one that Kodi performs on the panel.
+using ANIMATION_TYPE = Anim;
+using CGUIControl = Control;
+using CGUIControlGroup = Group;
+#include "info_group.inc"
+
 static bool Busy(const Group& g)
 {
   return CPlayerInfoRefresh::Animates<Group, Control>(g, TYPES);
+}
+
+static void TestVisits()
+{
+  Group window, tab, card;
+  Control title, value;
+  window.m_children = {&tab};
+  tab.m_children = {&title, &card};
+  card.m_children = {&value};
+  expect(!Busy(window) && tab.visits == TYPES.size() && title.visits == TYPES.size() &&
+             card.visits == TYPES.size() && value.visits == TYPES.size(),
+         "an idle panel asks each control only once per animation type");
+  expect(tab.conditions == 1 && title.conditions == 1 && card.conditions == 1 && value.conditions == 1,
+         "each condition is still checked on the same pass");
+  tab.visible = false;
+  value.running = A_FOCUS;
+  value.changed = true;
+  const auto inspect = [&]()
+  {
+    value.visits = value.conditions = 0;
+    return Busy(window);
+  };
+  expect(!inspect() && value.visits == 0 && value.conditions == 0,
+         "a hidden tab hides both the focus and the condition of its child");
+  tab.visible = true;
+  value.changed = false;
+  expect(inspect() && value.conditions == 0, "focus alone wakes the returning tab");
+  value.running = A_UNFOCUS;
+  expect(inspect() && value.conditions == 0, "loss of focus alone also wakes it");
+  value.running = A_NONE;
+  expect(!inspect() && value.conditions == 1, "conditions resume once the animation stops");
+  value.changed = true;
+  expect(inspect() && value.conditions == 1, "a condition alone in the deepest control wakes it");
+  value.changed = false;
+  card.visible = false;
+  card.changed = true;
+  expect(inspect() && value.conditions == 0, "the hidden card itself can ask to be shown");
+  card.changed = false;
+  card.visible = true;
+  expect(!inspect() && value.conditions == 1, "the card is checked again when shown");
 }
 
 static void TestAnimates()
 {
   Group window, rows, inner;
   Control label, image, bar;
-  window.children = {&rows, &label, nullptr};
-  rows.children = {&image, &inner};
-  inner.children = {&bar};
+  window.m_children = {&rows, &label, nullptr};
+  rows.m_children = {&image, &inner};
+  inner.m_children = {&bar};
   expect(!Busy(window), "nothing animates and nothing changed: not busy (the panel is processed 4 times a second)");
   for (Anim a : TYPES)
   {
@@ -140,6 +199,7 @@ static void TestAnimates()
 
 int main()
 {
+  TestVisits();
   TestAnimates();
   {
     CPlayerInfoRefresh r;

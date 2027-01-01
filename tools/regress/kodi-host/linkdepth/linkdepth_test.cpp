@@ -23,10 +23,12 @@
  *     bpc" (amdgpu_dm_convert_color_depth_from_display_info(),
  *     adjust_colour_depth_from_display_info(), link_validate_mode_timing(), RGB): the MV-HEVC now at 8
  *     bits and 148352 kHz, the link of the Blu-ray that played; before, 12 bits at 222528 kHz.
+ *  4. (3.1) What goes back as Kodi ends, for the program that has the display next (OutputGivenBack.h).
  * Built with -I <Kodi tree>/xbmc; each failure prints FAIL; the last line says PASSED or FAILED.
  */
 #include "windowing/gbm/LinkDepth.h"
 #include "windowing/gbm/ModeChangeHold.h"
+#include "windowing/gbm/OutputGivenBack.h"
 
 #include <algorithm>
 #include <cmath>
@@ -765,6 +767,41 @@ void PassiveAdaptorTests()
   Check(AmdgpuBpc(AMD_MAX, 297000, 12, 300000, 300000, tmds) == 8 && tmds == 297000,
         "issue 26: 4K30 only at 8 bits, 297000 kHz, which did");
 }
+
+void GivenBackTests()
+{
+  using GIVEN_BACK::Changes;
+  using GIVEN_BACK::Values;
+  const Values kernel{{"max bpc", 12}, {"color format", 0}, {"Broadcast RGB", 0}, {"Colorspace", 0},
+                      {"HDR_OUTPUT_METADATA", 0}};
+  Check(Changes(kernel, kernel, 12).empty(), "given back: nothing where nothing changed, so no request");
+  Values now = kernel;
+  now["max bpc"] = 8;
+  Check(Changes(kernel, now, 12) == Values{{"max bpc", 12}}, "given back: the depth after SDR at 8 bits");
+  // Kodi started after a program that had left it at 8: the kernel's own value goes back, not that one
+  Values found = kernel;
+  found["max bpc"] = 8;
+  Check(Changes(found, now, I915_MAX) == Values{{"max bpc", 12}}, "given back: the depth of the kernel");
+  // nvidia-drm: what it is by itself is not known, what was found is
+  Check(Changes(kernel, now, {}) == Values{{"max bpc", 12}}, "given back: the depth that was found");
+  Check(Changes(found, now, {}).empty(), "given back: which can be the same");
+  now = {{"max bpc", 12}, {"color format", 3}, {"Broadcast RGB", 2}, {"Colorspace", 9},
+         {"HDR_OUTPUT_METADATA", 77}};
+  Check(Changes(kernel, now, 12) == Values{{"color format", 0}, {"Broadcast RGB", 0}, {"Colorspace", 0},
+                                           {"HDR_OUTPUT_METADATA", 0}},
+        "given back: the format, the range, the colours and the HDR");
+  // the metadata of a program that ended is not put back: its number is another thing's by now
+  found["HDR_OUTPUT_METADATA"] = 55;
+  found["Colorspace"] = 9;
+  found["color format"] = 2;
+  Check(Changes(found, now, 12) == Values{{"color format", 2}, {"Broadcast RGB", 0}, {"Colorspace", 0},
+                                          {"HDR_OUTPUT_METADATA", 0}},
+        "given back: never the HDR of another program");
+  // a connector without some of them, and one that has more than when it was found
+  Check(Changes({{"max bpc", 16}}, {{"max bpc", 8}, {"color format", 1}}, AMD_MAX) == Values{{"max bpc", 16}},
+        "given back: only what is known");
+  Check(Changes({}, {}, {}).empty(), "given back: nothing of nothing");
+}
 } // namespace
 
 
@@ -773,6 +810,7 @@ int main()
   DecisionTests();
   ModelTests();
   PassiveAdaptorTests();
+  GivenBackTests();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   std::printf("%s\n", g_failures ? "LINKDEPTH-TEST FAILED" : "LINKDEPTH-TEST PASSED");
   return g_failures ? 1 : 0;

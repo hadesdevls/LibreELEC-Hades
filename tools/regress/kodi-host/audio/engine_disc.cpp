@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <numeric>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 struct DiscSounds : EngineTest
 {
   DiscSounds() { m_hdmi = true; }
@@ -303,4 +306,29 @@ TEST_F(DiscSounds, NothingToPlay)
   EXPECT_FALSE(m_ae->MakeContentSound({}, 2, 48000));
   EXPECT_FALSE(m_ae->MakeContentSound(samples, 1, 10)); // (96 seconds)
   EXPECT_TRUE(m_ae->MakeContentSound(samples, 2, 48000));
+}
+
+// A sound of the interface or of an add-on (playSFX()) whose file is damaged, or is something else (the page of an
+// error with the name of a sound): there is none, and Kodi goes on. FFmpeg took the reader of ours for one of its own
+// and closed it. In a process of its own, that a crash ends alone, and with an engine that no thread serves: nothing
+// is asked of one before the sound is read
+TEST(SoundFiles, WhatIsNoSound)
+{
+  struct Engine : ActiveAE::CActiveAE
+  {
+  } engine;
+  const std::string path = TestFile("nosound.wav");
+  for (const size_t size : {size_t{1}, size_t{100}, size_t{5000}, size_t{40000}})
+  {
+    FILE* f = fopen(path.c_str(), "wb");
+    ASSERT_TRUE(f);
+    const std::string line = "this is not a sound\n";
+    for (size_t i = 0; i < size; ++i)
+      fputc(line[i % line.size()], f);
+    fclose(f);
+    // (its crash is told by how it ends: the bench takes a report of the sanitizer in the log for one of the test)
+    EXPECT_EXIT({ _exit(dup2(open("/dev/null", O_WRONLY), 2) == 2 && !engine.MakeSound(path) ? 0 : 1); },
+                testing::ExitedWithCode(0), "")
+        << size << " bytes";
+  }
 }

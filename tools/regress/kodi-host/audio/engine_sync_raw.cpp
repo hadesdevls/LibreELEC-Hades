@@ -29,9 +29,12 @@ struct RawFormat
   int channels;
   size_t size; // bytes of a packet
   double ms; // its time
+  double step = 0; // what its pauses are a whole number of, ms (CAEStreamInfo::GetPauseStep())
+  // what it may be off the video for that: half of one, and a half ms of the measure
+  double Within() const { return step / 2 + 0.5; }
 };
 const RawFormat TRUEHD{"TrueHD", CAEStreamInfo::STREAM_TYPE_TRUEHD, 8, 61440, 20};
-const RawFormat EAC3{"E-AC-3", CAEStreamInfo::STREAM_TYPE_EAC3, 2, 1792, 32};
+const RawFormat EAC3{"E-AC-3", CAEStreamInfo::STREAM_TYPE_EAC3, 2, 1792, 32, 256.0 / 48};
 
 // what a landed stream may be off the video (the corrections of the user's kodi.log land within 5 ms)
 constexpr double LANDED_MS = 5.0;
@@ -394,7 +397,7 @@ struct SyncRaw : EngineTest
 
   // "Keep audio device alive" for these minutes, 0: "Off"
   void RapidPauses(const RawFormat& f, int keepAlive);
-  void Stepped(const RawFormat& f, int frames);
+  void Stepped(const RawFormat& f, int frames, double engineHeldMs = 0, double thenMs = 0, double sinkHeldMs = 0);
   void RapidSeeks(const RawFormat& f, int keepAlive);
   void SeeksWithAStoppedOutputThatIsLate(const RawFormat& f);
   void SeeksWithTheOutputFull(const RawFormat& f);
@@ -407,6 +410,7 @@ struct SyncRaw : EngineTest
     BEFORE, // the output is opened again in the pause
     AFTER, // the pause comes as it has been opened
   };
+  static constexpr int BY_ITSELF = -1; // (IAE::StartAgain(), while the film waits with its clock)
   void Reopened(const RawFormat& f, int playedMs, int closedMs, Paused paused = Paused::NOT, int keepAlive = 1);
   void AheadFor(const RawFormat& f, double aheadMs, bool atTheStart);
   // the engine: in the measure of a placed start, between two of them, or after it
@@ -592,12 +596,13 @@ void SyncRaw::RapidPauses(const RawFormat& f, int keepAlive)
   EXPECT_LE(lost, behind > REACTION_MAX_MS ? out : 0u) << "the engine was " << behind << " ms behind the player";
   EXPECT_EQ(0u, again);
   EXPECT_LE(latest, REACTION_MAX_MS) << "a resume reached the sink late";
-  EXPECT_LE(worst, 2.0 * SLOWER + late) << "the sound against the video";
+  // (what the pauses leave does not add up: AE::SYNC::RawPauseAfter())
+  EXPECT_LE(worst, std::max(2.0, f.Within()) * SLOWER + late) << "the sound against the video";
   EXPECT_EQ(opens, Device::Get().Opens());
 }
 // Paused, the picture moved on a frame at a time (CVideoPlayer, PLAYER_FRAME_ADVANCE), and resumed: the sound goes
 // on where the picture is by then, from its first packet
-void SyncRaw::Stepped(const RawFormat& f, int frames)
+void SyncRaw::Stepped(const RawFormat& f, int frames, double engineHeldMs, double thenMs, double sinkHeldMs)
 {
   Make(f);
   Start(10000);
@@ -610,11 +615,17 @@ void SyncRaw::Stepped(const RawFormat& f, int frames)
     m_clock.Set(m_clock.GetClock() + 1001.0 / 24, false);
     std::this_thread::sleep_for(20ms);
   }
+  if (engineHeldMs > 0)
+    TestLogStop::At("is in sync with the video again", engineHeldMs, thenMs);
+  if (sinkHeldMs > 0)
+    KeepSinkBusy(sinkHeldMs);
   const double tResume = NowMs();
   m_clock.Run(true);
   m_stream->Resume();
   Feed(2000);
   std::this_thread::sleep_for(100ms);
+  if (engineHeldMs > 0)
+    EXPECT_TRUE(TestLogStop::Done()) << "nothing was left out at the resume";
   double first = -1, firstError = 0, worst = 0;
   uint32_t holes = 0, last = 0;
   for (const PlayedPacket& h : PlayedPackets())
@@ -871,7 +882,7 @@ void SyncRaw::SeeksWithTheOutputFull(const RawFormat& f)
 }
 namespace
 {
-const RawFormat AC3{"AC-3", CAEStreamInfo::STREAM_TYPE_AC3, 2, 2560, 32};
+const RawFormat AC3{"AC-3", CAEStreamInfo::STREAM_TYPE_AC3, 2, 2560, 32, 256.0 / 48};
 const RawFormat DTS{"DTS", CAEStreamInfo::STREAM_TYPE_DTS_512, 2, 2012, 512 / 48.0};
 } // namespace
 TEST_F(SyncRaw, RapidPausesTrueHD) { RapidPauses(TRUEHD, 1); }
@@ -890,6 +901,13 @@ TEST_F(SyncRaw, SteppedThirtyFramesEAc3) { Stepped(EAC3, 30); }
 TEST_F(SyncRaw, SteppedTwelveFramesEAc3) { Stepped(EAC3, 12); }
 TEST_F(SyncRaw, SteppedTwelveFramesAc3) { Stepped(AC3, 12); }
 TEST_F(SyncRaw, SteppedTwelveFramesDts) { Stepped(DTS, 12); }
+// (engine_pause_pcm.cpp, SteppedWithTheEngineHeldUp)
+TEST_F(SyncRaw, SteppedWithTheEngineHeldUpTrueHD) { Stepped(TRUEHD, 30, 120); }
+TEST_F(SyncRaw, SteppedWithTheEngineHeldUpTwiceTrueHD) { Stepped(TRUEHD, 30, 20, 120); }
+TEST_F(SyncRaw, SteppedWithTheEngineHeldUpEAc3) { Stepped(EAC3, 30, 120); }
+TEST_F(SyncRaw, SteppedWithTheEngineHeldUpTwiceEAc3) { Stepped(EAC3, 30, 20, 120); }
+TEST_F(SyncRaw, SteppedWithTheSinkHeldUpTrueHD) { Stepped(TRUEHD, 30, 0, 0, 140); }
+TEST_F(SyncRaw, SteppedWithTheSinkHeldUpEAc3) { Stepped(EAC3, 30, 0, 0, 140); }
 TEST_F(SyncRaw, OvertakenResumesTrueHD) { Overtaken(TRUEHD); }
 TEST_F(SyncRaw, RebufferedWithSomeLeftTrueHD) { Rebuffered(TRUEHD, 90); }
 TEST_F(SyncRaw, RebufferedWithNoneLeftTrueHD) { Rebuffered(TRUEHD, -20); }
@@ -928,11 +946,26 @@ void SyncRaw::Reopened(const RawFormat& f, int playedMs, int closedMs, Paused pa
     m_stream->Pause();
     std::this_thread::sleep_for(300ms);
   }
-  m_ae->OnLostDisplay();
+  if (closedMs == BY_ITSELF)
+  {
+    m_clock.Run(false);
+    ASSERT_TRUE(m_ae->StartAgain());
+  }
+  else
+    m_ae->OnLostDisplay();
   ASSERT_TRUE(WaitFor([&] { return m_ae->IsSuspended(); }, 2000));
   Device::Get().Clear();
-  std::this_thread::sleep_for(std::chrono::milliseconds(closedMs));
-  m_ae->OnResetDisplay();
+  if (closedMs == BY_ITSELF)
+  {
+    ASSERT_TRUE(WaitFor([&] { return !m_ae->IsSuspended(); }, 3000));
+    if (paused != Paused::BEFORE)
+      m_clock.Run(true);
+  }
+  else
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(closedMs));
+    m_ae->OnResetDisplay();
+  }
   if (paused != Paused::NOT)
   {
     ASSERT_TRUE(WaitFor([&] { return Device::Get().Opens() > opens; }, 2000));
@@ -1050,6 +1083,90 @@ void SyncRaw::AheadFor(const RawFormat& f, double aheadMs, bool atTheStart)
   EXPECT_LE(std::fabs(end), LANDED_MS) << "the sound was moved off its place again";
 }
 
+// Seeks and a pause that each put the sound another time ahead of the video: what is between the last packet of a place
+// and the first of the next one, silence of the output and pauses of the engine, is a whole number of audio blocks (256
+// samples), as SMPTE ST 340 (4.10 and 5.10) recommends for a gap in AC-3 and E-AC-3, which a decoder conceals best. Up to
+// 3.0.1 it was of any length: a receiver took some of them for another stream and put the voices in another speaker
+// (issue #75). Counted in frames of the output: all that is written is one row of them
+TEST_F(SyncRaw, GapsOfEAc3AreWholeBlocks)
+{
+  Device::Get().keepsAtFlush = true;
+  Make(EAC3);
+  Start(10000);
+  Feed(1000);
+  double pts = 50000;
+  for (const double ahead : {6.3, 13.0, 21.7, 38.2, 70.24, 29.1}) // (the last one leaves the most: 2.4 ms)
+  {
+    m_places.back().leftAt = NowMs();
+    m_clock.Run(false);
+    m_stream->Flush();
+    m_stream->Pause();
+    std::this_thread::sleep_for(60ms);
+    Start(pts, ahead);
+    Feed(600);
+    pts += 40000;
+  }
+  // (what the device holds goes on playing with the picture stopped: the place is over here, and looked at again below)
+  m_places.back().leftAt = NowMs();
+  // each pause is a fifth of a block longer than whole ones: with what the seek left, and what each one leaves to the
+  // next, the sound is never farther off than half a block
+  std::vector<std::pair<double, double>> plays;
+  for (int i = 0; i < 6; ++i)
+  {
+    m_clock.Run(false);
+    m_stream->Pause();
+    std::this_thread::sleep_for(102400us);
+    plays.emplace_back(NowMs(), 0);
+    m_clock.Run(true);
+    m_stream->Resume();
+    Feed(400);
+    plays.back().second = NowMs();
+  }
+  Feed(300);
+  std::this_thread::sleep_for(100ms);
+  // (the bursts in the order that the device got them, and where in the row of its frames)
+  constexpr long PACKET = 6144, BLOCK = 1024; // frames at 192 kHz
+  long row = 0, last = -1, gaps = 0, odd = 0;
+  for (const Piece& p : Device::Get().Pieces())
+  {
+    for (size_t i = 0; p.raw && i + 16 <= p.data.size(); i += p.frameSize)
+      if (p.data[i] == 0x72 && p.data[i + 1] == 0xF8 && p.data[i + 2] == 0x1F && p.data[i + 3] == 0x4E &&
+          (p.data[i + 4] & 0x1F) != 3)
+      {
+        const long at = row + static_cast<long>(i / p.frameSize);
+        if (last >= 0 && at - last != PACKET)
+        {
+          ++gaps;
+          odd += (at - last) % BLOCK != 0;
+          printf("GAP %.2f ms, %.3f blocks\n", (at - last - PACKET) / 192.0, static_cast<double>(at - last - PACKET) / BLOCK);
+        }
+        last = at;
+      }
+    row += static_cast<long>(p.data.size() / p.frameSize);
+  }
+  const auto ls = Landings(300);
+  Report(ls);
+  EXPECT_GE(gaps, 6);
+  EXPECT_EQ(0, odd) << "gaps that are no whole number of blocks";
+  for (const Landing& l : ls)
+    EXPECT_LT(l.worst, LANDED_MS);
+  const std::vector<PlayedPacket> heard = PlayedPackets();
+  for (const auto& [from, to] : plays)
+  {
+    double worst = 0;
+    size_t resumed = 0;
+    for (const PlayedPacket& h : heard)
+      if (h.at > from + 150 && h.at < to)
+      {
+        worst = std::max(worst, std::fabs(m_ptsOf[h.n] - m_clock.At(h.at)));
+        ++resumed;
+      }
+    printf("GAP after a pause: %zu packets, %.2f ms off at most\n", resumed, worst);
+    EXPECT_GE(resumed, 3u);
+    EXPECT_LE(worst, EAC3.Within() * SLOWER);
+  }
+}
+
 TEST_F(SyncRaw, SeeksWithTheOutputFullTrueHD) { SeeksWithTheOutputFull(TRUEHD); }
 TEST_F(SyncRaw, SeeksWithTheOutputFullEAc3) { SeeksWithTheOutputFull(EAC3); }
 TEST_F(SyncRaw, SeeksWithTheOutputFullDts) { SeeksWithTheOutputFull(DTS); }
@@ -1064,6 +1181,10 @@ TEST_F(SyncRaw, ReopenedForAMomentDts) { Reopened(DTS, 1500, 0); }
 TEST_F(SyncRaw, ReopenedAndPausedTrueHD) { Reopened(TRUEHD, 1500, 150, Paused::AFTER); }
 TEST_F(SyncRaw, ReopenedAndPausedEAc3) { Reopened(EAC3, 1500, 150, Paused::AFTER); }
 TEST_F(SyncRaw, ReopenedInAPauseTrueHD) { Reopened(TRUEHD, 1500, 150, Paused::BEFORE); }
+TEST_F(SyncRaw, StartedAgainTrueHD) { Reopened(TRUEHD, 1500, BY_ITSELF); }
+TEST_F(SyncRaw, StartedAgainEAc3) { Reopened(EAC3, 1500, BY_ITSELF); }
+TEST_F(SyncRaw, StartedAgainDts) { Reopened(DTS, 1500, BY_ITSELF); }
+TEST_F(SyncRaw, StartedAgainInAPauseTrueHD) { Reopened(TRUEHD, 1500, BY_ITSELF, Paused::BEFORE); }
 TEST_F(SyncRaw, ReopenedInAPauseNotKeptAliveEAc3) { Reopened(EAC3, 1500, 150, Paused::BEFORE, 0); }
 TEST_F(SyncRaw, StartsAheadForLongTrueHD)
 {

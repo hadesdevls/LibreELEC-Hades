@@ -3,7 +3,7 @@
 #
 # signal_src.py <Kodi tree>: in the source (the window system of the player information needs a display), what the
 # player information says the display is told (hades.out.signal, the Signal row of "Your TV") where the connector has
-# no HDR_OUTPUT_METADATA (issue #55: the HDMI port of an HD 630 with "HDR over HDMI on this Intel graphics" off). Such
+# no HDR_OUTPUT_METADATA (issue #55: the HDMI port of an HD 630 with "HDR over HDMI on Intel graphics" off). Such
 # a connector cannot send the HDR InfoFrame at all, so the display is told SDR, as the projector is fed; it said "not
 # known". Native Dolby Vision keeps "dv". The sentence is given whether the connector names the kernel option of that
 # setting (SummaryInput::hdrGmpOffered). Prints FAIL lines and SIGNAL-SRC PASSED or FAILED (n) last.
@@ -36,6 +36,14 @@ need('      {"hades.out.signal", ""},' in src and
 before = src[max(0, at - 900):at]
 need(re.search(r'if \(native\)\n\s+info\["hades\.out\.signal"\] = "dv";', before) is not None,
      'native Dolby Vision is said first, as before')
+# (3.1) an SDR video that goes out in Dolby Vision: the connector has no HDR metadata in the transport either
+tail = src[at:at + 9000]
+own = re.search(r'const bool sdrInDV = !native && !tunnel && m_dvMenusSdr;\n\s+if \(sdrInDV\)\n\s+\{\n\s+info\["hades\.out\.signal"\] = "dv";', tail)
+need(own is not None and own.start() > tail.find('else if (!native)\n        info["hades.out.signal"] = "sdr";') and
+     own.start() < tail.find('asked.signal = info["hades.out.signal"];'),
+     'an SDR video in Dolby Vision: the display is told Dolby Vision, before it is held against what the driver says')
+need('const bool ordinary = !native && !tunnel && !sdrInDV;' in tail,
+     '... and the colour and the range that the driver says there are those of what carries it')
 need('elsewhere\n      // it is not known' not in before and 'elsewhere it is not known' not in before,
      'no "not known" for a connector without that property (the rule before)')
 need(re.search(r'input\.hdrGmpOffered = OffersBootOption\(CSettings::SETTING_VIDEOSCREEN_HADESHDRGMP\);', src)

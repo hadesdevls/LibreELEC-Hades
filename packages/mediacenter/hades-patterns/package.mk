@@ -9,7 +9,7 @@ PKG_URL=""
 PKG_DEPENDS_TARGET="toolchain Python3:host x265:host"
 PKG_LONGDESC="The test patterns of Kodi (System > Picture calibration > Test patterns) in SDR, HDR10, Dolby Vision and 3D, made at build time."
 PKG_TOOLCHAIN="manual"
-# the clips of "Check this setup" give the colour maths, the HEVC and Matroska writers and the RPU writer
+# the clips of "Check picture and sound" give the colour maths, the HEVC and Matroska writers and the RPU writer
 # (their files, not their build): a change in them makes these patterns again
 PKG_NEED_UNPACK="$(get_pkg_directory hades-check)/clips"
 

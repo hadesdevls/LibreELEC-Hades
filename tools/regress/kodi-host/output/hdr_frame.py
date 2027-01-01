@@ -187,7 +187,8 @@ print(r'''
   {
     const bool testLight = TestLight(frame);
 ''')
-print(indent(between(atomic, '  // Test the same picture and dynamic packet', '  // Hades: an HDR10+ InfoFrame'), '  '))
+# (the shorter lines of a mode, right after it, have their own test: shorterlines_test.cpp)
+print(indent(between(atomic, '  // Test the same picture and dynamic packet', '  // Hades: shorter lines that the driver refuses'), '  '))
 print('    return ret;\n  }\n};')
 print(method(atomic, 'bool CDRMAtomic::TryFrameLight('))
 print(r'''
@@ -456,6 +457,7 @@ struct EndDrm
 namespace end_of_video
 {
 using CDRMAtomic = EndDrm;
+constexpr int LOGINFO = 1;
 struct CWinSystemGbm
 {
   CHDR10PlusOutput m_hdr10Plus;
@@ -466,6 +468,10 @@ struct CWinSystemGbm
   struct { uint64_t next = 0; } m_frameLight;
   bool NativeDVOutputInUse() const { return native; }
   bool HDR10PlusExpected() const { return expected; }
+  // (3.1) DisplayPort of i915 and xe, where the packet takes the place of the one of the colorimetry
+  bool onRequest = false, coloursHad = false;
+  bool HDR10PlusOnRequest(CDRMConnector&) const { return onRequest; }
+  static constexpr unsigned int TOLD_COLOURS_FIRST = 1u << 20;
   void ResetHDR10Plus();
   void Flip()
   {
@@ -485,10 +491,12 @@ print(r'''
     auto drm = m_DRM;
     auto* connector = drm->GetConnector();
     CHDR10PlusOutput::Output output;
+    output.pq = output.display = output.driver = true;
+    const std::optional<Packet> payload = Make(3);
 ''')
 print(indent(between(method(win, 'void CWinSystemGbm::SetHDR10Plus('), '  const bool modeset = drm->',
               '  // Hades: HDMI VRR left off in that commit'), '  '))
-print('    return output.alone;\n  }\n};')
+print('    coloursHad = output.coloursHad;\n    return output.alone;\n  }\n};')
 print(method(win, 'void CWinSystemGbm::ResetHDR10Plus('))
 print(r'''
 void Stop()
@@ -540,6 +548,18 @@ void Stop()
   d.color.reset();
   d.modeset = true;
   Check(!w.Alone(), "pending mode still held");
+  // (3.1) ... and over DisplayPort of i915 and xe, once the display has had the colorimetry
+  Check(w.coloursHad && !(w.m_hdr10PlusTold & w.TOLD_COLOURS_FIRST), "any other output does not wait for the colours");
+  w.onRequest = true;
+  w.Alone();
+  Check(!w.coloursHad && (w.m_hdr10PlusTold & w.TOLD_COLOURS_FIRST), "nothing in the commit of a mode, and it is said");
+  d.modeset = false;
+  w.m_hdr10PlusTold = 0;
+  Check(w.Alone() && w.coloursHad && !w.m_hdr10PlusTold, "an output whose signal did not change has the colours");
+  w.m_hdr10Plus.SignalCommitted(CHDR10PlusOutput::Clock::now());
+  Check(w.Alone() && !w.coloursHad, "a signal of just now has not told them yet");
+  w.m_hdr10Plus.SignalCommitted(CHDR10PlusOutput::Clock::now() - CHDR10PlusOutput::COLOURS_FIRST);
+  Check(w.Alone() && w.coloursHad, "and has, once its time went by");
 }
 } // namespace end_of_video
 
@@ -835,10 +855,11 @@ struct Rebuilt
   KODI::UTILS::STEREO3D::Role m_stereoRole{};
   struct Layer { double pts; } layer{0.0};
   int calls = 0, measured = 0;
-  std::optional<Packet> DVConversionHDR10Plus(double pts, int)
+  unsigned int serial = 27;
+  std::optional<Packet> DVConversionHDR10Plus(double pts, unsigned int picture, int)
   {
     ++calls;
-    if (pts == DVD_NOPTS_VALUE)
+    if (pts == DVD_NOPTS_VALUE || picture != serial)
       return std::nullopt;
     return Make(7);
   }
@@ -1251,9 +1272,17 @@ for code, reason in [
 for kind in ('measured', 'provisional'):
     code = f'm_dvPlusCopied = {kind};\n      SetHDR10Plus({kind});'
     print(f'  Check({str(code in context).lower()}, "{kind} packet retained for repeated DV");')
-for src, route in [(gles, 'CPU'), ((hw / 'RendererVAAPIGLES.cpp').read_text(), 'VAAPI')]:
-    code = 'buffer.doviEpoch, DVConversionShowsBase(idx), timed);'
-    print(f'  Check({str(code in src).lower()}, "{route} passes timestamp validity");')
+for src, route, signature in [
+        (gles, 'CPU', 'int CLinuxRendererGLES::RenderCpuConversion('),
+        ((hw / 'RendererVAAPIGLES.cpp').read_text(), 'VAAPI', 'int CRendererVAAPIGLES::RenderDVConversion(')]:
+    body = ' '.join(method(src, signature).split())
+    call = ('window->RenderDVConversion(layer, timed ? buffer.doviEnhancement.get() : nullptr, '
+            'buffer.doviMetadata, m_sourceRect, m_destRect, buffer.doviSerial, '
+            'timed && buffer.doviLayerNotDecoded, buffer.doviEpoch, DVConversionShowsBase(idx), timed);')
+    body = body.replace('RenderDVConversion( ', 'RenderDVConversion(')
+    passed = ('const bool timed = buffer.doviPts != DVD_NOPTS_VALUE;' in body and
+              'layer.pts = timed ? buffer.doviPts : 0.0;' in body and body.count(call) == 1)
+    print(f'  Check({str(passed).lower()}, "{route} passes timestamp validity");')
 for src, code, reason in [
         (win, 'm_frameLight.limit = limit;', 'retain the projector limit'),
         (win, 'm_frameLight = {};\n  NoteOutputHdrMetadata(nullptr, false);', 'reset on stop'),

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 LibreELEC Hades
  *
- * LibreELEC Hades: host test of "Video at its own rate with VRR (no change of mode)"
+ * LibreELEC Hades: host test of "Match VRR to the video frame rate"
  * (windowing/gbm/VrrVideo.h): the choice (Decide()), the target of Media VRR, the times of the flips
  * (CSchedule), the measure of how exact they came out (CIntervals), which flips are paced (Paced(): Kodi's GLES
  * renderer included, which 1.1 left at a fixed refresh) and whether VRR came on at all (CStartCheck: from the
@@ -800,7 +800,7 @@ int main()
       Check(!AskedAfterKodi(true, false) && !AskedAfterKodi(false, true) && AskedAfterKodi(false, false),
             "native Dolby Vision and 3D are not asked again after Kodi's choice");
       Check(!Paced(true, true, true, true, true), "native Dolby Vision: no flip of it is paced");
-      // with the setting at "Where the display has no mode at the video's rate" too
+      // with the setting at "Only if no display mode matches" too
       Query q = C5On4080(24000.0f / 1001.0f);
       q.video = WholeMultipleVideo::DOLBY_VISION;
       q.nativeDV = true;

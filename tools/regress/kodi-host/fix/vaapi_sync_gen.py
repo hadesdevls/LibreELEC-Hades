@@ -50,10 +50,14 @@ write('va_sync_log',
 get_buffer = take(source, 'int CDecoder::FFGetBuffer(')
 # The callback's flags are required by FFmpeg and unused by Kodi.
 get_buffer = get_buffer.replace('int flags)', '[[maybe_unused]] int flags)')
+# What the output does with a picture, as the state machine does it: a function of its own here.
+step = take(source, '    case O_TOP_CONFIGURED_OUTPUT:\n', '        default:\n', False)
+step = 'void COutput::OutputStep()\n{\n' + take(step, '          if (!m_bufferPool->processedPics.empty())', '          m_extTimeout = 0ms;\n') + '}\n'
 clock = 'std::chrono::steady_clock::now()'
 if get_buffer.count(clock) != 2:
     raise ValueError('Expected both timestamps around decoder reuse')
 write('va_sync_methods',
+      take(source, 'constexpr unsigned int MISSING_PICTURES_LIMIT', ';\n'), step,
       take(source, '#define SURFACE_USED_FOR_REFERENCE', 'bool CVideoSurfaces::HasRefs()', False),
       get_buffer.replace(clock, 'TestNow()'),
       *(take(source, name) for name in (

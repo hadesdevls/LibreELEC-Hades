@@ -1,0 +1,1046 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:27:49 +0000
+Subject: [PATCH] Audio: tell speaker positions, channels and sample depth
+ apart
+
+The width of the packets of a passthrough stream was shown as the depth
+of the sound, 8 bits even for TrueHD, and the speaker positions that a
+display declares were added up as if they were a layout. No depth is
+shown there now, and the positions are listed as what they are.
+
+Stereo stays in two channels when only the center or the surrounds have
+a crossover. A silent subwoofer channel was opened for it, which ruled
+out rates such as 176.4 kHz. JSON-RPC gives the sample rate and the
+depth of the sound of a video.
+---
+ .../xml/DialogPlayerProcessInfo.xml           | 12 +++----
+ .../xml/DialogPlayerProcessInfoKodi.xml       |  9 +++++
+ addons/skin.estuary/xml/Variables.xml         |  7 +++-
+ system/hades/DialogHadesPlayerInfo.xml        | 26 +++++++-------
+ system/hades/HadesIncludes.xml                |  7 +++-
+ tools/hades-playerinfo/explain-rows.py        |  2 +-
+ xbmc/cores/AudioEngine/CMakeLists.txt         |  1 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 22 +++++++++---
+ xbmc/cores/AudioEngine/Utils/DialnormChange.h | 21 +++++++++++
+ .../AudioEngine/Utils/DialnormOverride.h      |  9 +++++
+ xbmc/cores/AudioEngine/Utils/EAC3Burst.h      | 13 ++++++-
+ xbmc/cores/DataCacheCore.cpp                  | 35 ++++++++++++++++---
+ xbmc/cores/DataCacheCore.h                    | 10 +++---
+ .../DVDCodecs/Audio/DVDAudioCodec.h           |  4 +++
+ .../Audio/DVDAudioCodecPassthrough.cpp        | 26 +++++---------
+ .../Audio/DVDAudioCodecPassthrough.h          |  3 +-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 17 +++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  2 ++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   | 15 +++++++-
+ xbmc/cores/paplayer/ICodec.h                  |  4 +++
+ xbmc/cores/paplayer/PAPlayer.cpp              | 20 ++++++++++-
+ xbmc/cores/paplayer/PAPlayer.h                |  3 ++
+ xbmc/cores/paplayer/VideoPlayerCodec.h        |  4 +++
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp         |  7 ++--
+ xbmc/utils/SpeakerPlan.h                      | 17 +++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 22 ++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  3 +-
+ 27 files changed, 247 insertions(+), 74 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/DialnormChange.h
+
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index f299943260a6f2a57af4ae892ad6e7779a9769fe..f2908d042e2fe9d0ff3de1d80dd887208bd6cce6 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -2490,16 +2490,16 @@
+ 					     the speakers it has are not said: up to six lines, here, where the column has the room) -->
+ 					<include content="HadesPanelRowText">
+ 						<param name="explained" value="true"/><param name="id" value="5913"/><param name="term" value="speakers"/><param name="up" value="5912"/><param name="down" value="5600"/><param name="before" value="0"/><param name="after" value="5742"/>
+-						<param name="name" value="$ADDON[skin.estuary 54935]"/>
++						<param name="name" value="$VAR[HadesAudioDeclTitleVar]"/>
+ 						<param name="value" value="$VAR[HadesAudioDeclVar]"/>
+ 						<param name="visible" value="![String.IsEmpty(VideoPlayer.AudioCodec) + String.IsEmpty(MusicPlayer.Codec)] + [!String.IsEmpty(Window(Home).Property(hades.audio.decl)) | !String.IsEmpty(Window(Home).Property(hades.audio.declwhy)) | !String.IsEmpty(Window(Home).Property(hades.audio.objects))]"/>
+-						<param name="font" value="HadesPanel"/>
++						<param name="font" value="HadesPanelSmall"/>
+ 						<param name="width" value="560"/>
+-						<param name="namewidth" value="153"/>
+-						<param name="valuewidth" value="407"/>
++						<param name="namewidth" value="136"/>
++						<param name="valuewidth" value="424"/>
+ 						<param name="rowheight" value="36"/>
+-						<param name="valuetop" value="-0.5"/>
+-						<param name="ruletop" value="-1.5"/>
++						<param name="valuetop" value="1.5"/>
++						<param name="ruletop" value="0.5"/>
+ 						<param name="valuemax" value="232"/>
+ 					</include>
+ 				</control>
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfoKodi.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfoKodi.xml
+index 8e63dd688016c6b4c1c61d44b88f51485e900a57..ab10f00a01fdf2d0a971bc7271572e86d2de156e 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfoKodi.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfoKodi.xml
+@@ -325,6 +325,15 @@
+ 					<shadowcolor>black</shadowcolor>
+ 					<visible>!String.IsEmpty(Player.Process(audiobitspersample))</visible>
+ 				</control>
++				<control type="label">
++					<width>885</width>
++					<height>50</height>
++					<aligny>bottom</aligny>
++					<label>$INFO[Player.Process(audiosamplerate),[COLOR button_focus]$LOCALIZE[460]:[/COLOR] , Hz]</label>
++					<font>font14</font>
++					<shadowcolor>black</shadowcolor>
++					<visible>String.IsEmpty(Player.Process(audiobitspersample)) + !String.IsEmpty(Player.Process(audiosamplerate))</visible>
++				</control>
+ 			</control>
+ 			<control type="grouplist">
+ 				<left>985</left>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index ce662830f8071dd157bae1fada0a5af3586faaaf..4c8023c4fa8c8b60233f411b34a1a9c4feee9126 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1044,8 +1044,13 @@
+ 	<variable name="HadesAudioSentVar">
+ 		<value>$INFO[Window(Home).Property(hades.audio.sent)]$INFO[Window(Home).Property(hades.audio.fold),; ,]$INFO[Window(Home).Property(hades.audio.folddrop),; , $ADDON[skin.estuary 54948]]</value>
+ 	</variable>
++	<variable name="HadesAudioDeclTitleVar">
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.declpositions))">$ADDON[skin.estuary 61914]</value>
++		<value>$ADDON[skin.estuary 54935]</value>
++	</variable>
+ 	<variable name="HadesAudioDeclVar">
+-		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.decl))">$ADDON[skin.estuary 54961] $INFO[Window(Home).Property(hades.audio.decl)]$VAR[HadesAudioDeclByVar]$VAR[HadesAudioDeclRoomVar]$VAR[HadesAudioObjectsSaidVar]</value>
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.declpositions))">$INFO[Window(Home).Property(hades.audio.declpositions)]$VAR[HadesAudioDeclByVar]$VAR[HadesAudioDeclRoomVar]$VAR[HadesAudioObjectsSaidVar]</value>
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.decl))">$ADDON[skin.estuary 61914]  $INFO[Window(Home).Property(hades.audio.decl)]$VAR[HadesAudioDeclByVar]$VAR[HadesAudioDeclRoomVar]$VAR[HadesAudioObjectsSaidVar]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.declwhy),none)">$ADDON[skin.estuary 54937]$VAR[HadesAudioObjectsSaidVar]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.declwhy),other)">$ADDON[skin.estuary 54938]$VAR[HadesAudioObjectsSaidVar]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.declwhy),otherdisplay)">$ADDON[skin.estuary 54939]$VAR[HadesAudioObjectsSaidVar]</value>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 9c27edba9d640854ce6742cfc5c4642109640a1c..1c9f9a3ee7a61399d6fa41852cdc14a3868a5e46 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -10991,17 +10991,17 @@
+ 						<control type="group">
+ 							<left>0</left>
+ 							<top>0</top>
+-							<width>153</width>
++							<width>136</width>
+ 							<height>0</height>
+ 							<control type="label">
+ 								<left>0</left>
+ 								<top>0</top>
+-								<width>153</width>
++								<width>136</width>
+ 								<height>36</height>
+ 								<aligny>center</aligny>
+ 								<font>HadesPanel</font>
+ 								<textcolor>FFA3A8B2</textcolor>
+-								<label>$ADDON[skin.estuary 54935]</label>
++								<label>$VAR[HadesAudioDeclTitleVar]</label>
+ 								<scroll>true</scroll>
+ 								<align>left</align>
+ 								<disabledcolor>40FFFFFF</disabledcolor>
+@@ -11019,7 +11019,7 @@
+ 								<aligny>center</aligny>
+ 								<textcolor>00FFFFFF</textcolor>
+ 								<focusedcolor>FF0B0B0D</focusedcolor>
+-								<label>$ADDON[skin.estuary 54935]</label>
++								<label>$VAR[HadesAudioDeclTitleVar]</label>
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,speakers,Home)</onfocus>
+@@ -11032,30 +11032,30 @@
+ 							</control>
+ 						</control>
+ 						<control type="textbox">
+-							<left>153</left>
+-							<top>-0.5</top>
+-							<width>407</width>
++							<left>136</left>
++							<top>1.5</top>
++							<width>424</width>
+ 							<height min="1" max="232">auto</height>
+ 							<align>right</align>
+-							<font>HadesPanel</font>
++							<font>HadesPanelSmall</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$VAR[HadesAudioDeclVar]</label>
+ 							<visible>!String.IsEqual(Window(Home).Property(hades.f.),1)</visible>
+ 						</control>
+ 						<control type="textbox">
+-							<left>153</left>
+-							<top>-0.5</top>
+-							<width>407</width>
++							<left>136</left>
++							<top>1.5</top>
++							<width>424</width>
+ 							<height min="1" max="232">auto</height>
+ 							<align>right</align>
+-							<font>HadesPanel</font>
++							<font>HadesPanelSmall</font>
+ 							<textcolor>FFFFDEB3</textcolor>
+ 							<label>$VAR[HadesAudioDeclVar]</label>
+ 							<visible>String.IsEqual(Window(Home).Property(hades.f.),1)</visible>
+ 						</control>
+ 						<control type="image">
+ 							<left>0</left>
+-							<top>-1.5</top>
++							<top>0.5</top>
+ 							<width>560</width>
+ 							<height>1</height>
+ 							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 8560c998fc4705c0463d506ccea6b806a96b35d8..1d72515bb0ce145e40a1d31d4879efc815b0ff66 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -49,8 +49,13 @@
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.declroom))">; $ADDON[skin.estuary 54966] $INFO[Window(Home).Property(hades.audio.declroom)]</value>
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.declnoroom))">; $ADDON[skin.estuary 54967]</value>
+ 	</variable>
++	<variable name="HadesAudioDeclTitleVar">
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.declpositions))">$ADDON[skin.estuary 61914]</value>
++		<value>$ADDON[skin.estuary 54935]</value>
++	</variable>
+ 	<variable name="HadesAudioDeclVar">
+-		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.decl))">$ADDON[skin.estuary 54961] $INFO[Window(Home).Property(hades.audio.decl)]$VAR[HadesAudioDeclByVar]$VAR[HadesAudioDeclRoomVar]$VAR[HadesAudioObjectsSaidVar]</value>
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.declpositions))">$INFO[Window(Home).Property(hades.audio.declpositions)]$VAR[HadesAudioDeclByVar]$VAR[HadesAudioDeclRoomVar]$VAR[HadesAudioObjectsSaidVar]</value>
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.decl))">$ADDON[skin.estuary 61914]  $INFO[Window(Home).Property(hades.audio.decl)]$VAR[HadesAudioDeclByVar]$VAR[HadesAudioDeclRoomVar]$VAR[HadesAudioObjectsSaidVar]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.declwhy),none)">$ADDON[skin.estuary 54937]$VAR[HadesAudioObjectsSaidVar]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.declwhy),other)">$ADDON[skin.estuary 54938]$VAR[HadesAudioObjectsSaidVar]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.declwhy),otherdisplay)">$ADDON[skin.estuary 54939]$VAR[HadesAudioObjectsSaidVar]</value>
+diff --git a/tools/hades-playerinfo/explain-rows.py b/tools/hades-playerinfo/explain-rows.py
+index be6362b59a56bde1de255434dc1db10a1d8021f3..9f3187fec50405c062c56f043ffcc3b2ec09455c 100644
+--- a/tools/hades-playerinfo/explain-rows.py
++++ b/tools/hades-playerinfo/explain-rows.py
+@@ -75,7 +75,7 @@ TERMS = terms(
+     sent=(E % 52777, E % 51816),
+     objects=(E % 52241,),
+     dialogue=(E % 52244, E % 52364),
+-    speakers=(E % 52812, E % 54935, E % 54946),
++    speakers=(E % 52812, E % 54935, E % 54946, "$VAR[HadesAudioDeclTitleVar]"),
+     sync=(E % 65753,),
+     # ---- a 3D video: what each eye has of it
+     eyes=(E % 65758,),
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 367746817b5c3e6f326ef6654dd7c5c0a19bd67e..ae455b37664dad30aaadf73a4febc0ffcff19546 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -91,6 +91,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AudioPresentation.h
+             Utils/AudioSettingsLive.h
+             Utils/AudioSettingsWatch.h
++            Utils/DialnormChange.h
+             Utils/DialnormOverride.h
+             Utils/DTSFirstFrame.h
+             Utils/DownmixLevels.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 6333f603711f94ecc50de7fb7df377c29c417cf4..45750bcabfa7e1221ea5ad2d60fb73e971c2c37f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3982,12 +3982,24 @@ void CActiveAE::AddSubwoofer(CAEChannelInfo& layout, const AudioSettings& settin
+       m_sink.GetDeviceType(settings.device) == AE_DEVTYPE_IEC958)
+     return;
+   const auto speakers = m_chain.Speakers().For(PlaceOfOutput(KeyOfOutput(settings.device)).key);
+-  if (!speakers.on || !speakers.filters || !speakers.filters->MovesBass())
++  if (!speakers.on || !speakers.filters)
+     return;
+-  if (layout.Count() == 1)
+-    layout = AE_CH_LAYOUT_2_0;
+-  layout += AE_CH_LFE;
+-  layout = CAEUtil::GetAEChannelLayout(CAEUtil::GetAVChannelLayout(layout));
++
++  // Only speakers in the mix can send bass to the subwoofer. A crossover
++  // on the surrounds must not turn stereo into 2.1 or limit its PCM rates.
++  CAEChannelInfo mix = layout;
++  if (mix.Count() == 1)
++    mix = AE_CH_LAYOUT_2_0;
++  for (unsigned int i = 0; i < mix.Count(); ++i)
++  {
++    const auto group = AE::SPEAKERS::GroupOf(mix[i]);
++    if (group && speakers.filters->cuts[static_cast<size_t>(*group)] != 0)
++    {
++      mix += AE_CH_LFE;
++      layout = CAEUtil::GetAEChannelLayout(CAEUtil::GetAVChannelLayout(mix));
++      return;
++    }
++  }
+ }
+ 
+ bool CActiveAE::NeedReconfigureBuffers()
+diff --git a/xbmc/cores/AudioEngine/Utils/DialnormChange.h b/xbmc/cores/AudioEngine/Utils/DialnormChange.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f6be8abdcec5c306c3984e6954b47b9e32240f1
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/DialnormChange.h
+@@ -0,0 +1,21 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::AE
++{
++// One change to the main program of a passthrough packet. Dolby uses
++// dialogue level in dBFS, DTS uses gain in dB.
++struct DialnormChange
++{
++  int source;
++  int target;
++  bool operator==(const DialnormChange&) const = default;
++};
++} // namespace KODI::AE
+diff --git a/xbmc/cores/AudioEngine/Utils/DialnormOverride.h b/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
+index 6d12953907bc176cece3133e96b3f06a41a726ee..e0cb4a129f154449c3c1ac7e4146d9aa5a206298 100644
+--- a/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
++++ b/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
+@@ -50,6 +50,7 @@
+ // receiver play it instead of concealing it.
+ 
+ #include "AudioPresentation.h"
++#include "DialnormChange.h"
+ 
+ #include <cstdint>
+ #include <cstring>
+@@ -691,6 +692,14 @@ public:
+     return m_last.codec == Codec::DTS ? 0 : -31;
+   }
+ 
++  std::optional<DialnormChange> LastChange() const
++  {
++    if (const auto target = Sent())
++      return DialnormChange{m_last.codec == Codec::DTS ? -m_last.attenuation : m_last.dialogueLevel,
++                            *target};
++    return {};
++  }
++
+   //! A frame as the passthrough codec has it; returns a line for the log when there is something
+   //! new to say
+   std::optional<std::string> Apply(uint8_t* data, size_t size)
+diff --git a/xbmc/cores/AudioEngine/Utils/EAC3Burst.h b/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+index 2b9f88663700f26698ee7ee2623bbd5f10679807..16df43dd1d12e67a5b2750ab7e559a7a9c216b3f 100644
+--- a/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
++++ b/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "DialnormChange.h"
++
+ #include <cstdint>
+ #include <optional>
+ #include <vector>
+@@ -70,13 +72,15 @@ public:
+    * \param time its time, if it has one
+    * \param frameTime what it lasts, in the unit of \p time
+    * \param beginsSet whether it is the first frame of a set of six blocks (asked while SeeksSet())
++   * \param change the dialogue normalization applied to the main program of this frame
+    */
+   Result Add(const uint8_t* frame,
+              unsigned int size,
+              unsigned int perBurst,
+              std::optional<double> time,
+              double frameTime,
+-             bool beginsSet = true)
++             bool beginsSet = true,
++             std::optional<KODI::AE::DialnormChange> change = std::nullopt)
+   {
+     if (perBurst != m_perBurst)
+     {
+@@ -99,7 +103,10 @@ public:
+       m_data.clear();
+       m_time.reset();
+       m_tooLarge = false;
++      m_change = change;
+     }
++    else if (m_change != change)
++      m_change.reset(); // A single value cannot describe this burst.
+     if (!m_time && time)
+       m_time = *time - m_frames * frameTime;
+     if (m_data.size() + size > MAX_SIZE)
+@@ -124,6 +131,7 @@ public:
+     m_data.clear();
+     m_time.reset();
+     m_tooLarge = false;
++    m_change.reset();
+   }
+ 
+   //! The first six-block frame after shorter ones still has to close the old set.
+@@ -139,6 +147,8 @@ public:
+   unsigned int Size() const { return static_cast<unsigned int>(m_data.size()); }
+   //! \brief The time of the first frame of the burst, if any of its frames had one
+   std::optional<double> Time() const { return m_time; }
++  //! Valid with Result::BURST, like Time().
++  std::optional<KODI::AE::DialnormChange> Change() const { return m_change; }
+ 
+ private:
+   std::vector<uint8_t> m_data;
+@@ -146,6 +156,7 @@ private:
+   unsigned int m_perBurst{0};
+   bool m_seeking{false}; //!< the first frame of a set is sought: what is kept may be before it
+   std::optional<double> m_time;
++  std::optional<KODI::AE::DialnormChange> m_change;
+   bool m_tooLarge{false};
+ };
+ 
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index 0ef8fa366e7cc83d096fc925633d04d87872d228..5da2fd180a1f101ad983007e771521f882812798 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -76,6 +76,7 @@ uint64_t CDataCacheCore::BeginPlayerAudio(bool syncToDisplay)
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+   m_audioStarted = false;
++  m_playerAudioInfo.dialnormChange.reset();
+   m_audioSyncToDisplay = syncToDisplay;
+   if (++m_audioTicket == 0)
+     ++m_audioTicket; // zero always means that no stream owns the output
+@@ -86,7 +87,11 @@ void CDataCacheCore::SetPlayerAudioStarted(uint64_t ticket, bool started)
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+   if (ticket == m_audioTicket)
++  {
+     m_audioStarted = started;
++    if (!started)
++      m_playerAudioInfo.dialnormChange.reset();
++  }
+ }
+ 
+ uint64_t CDataCacheCore::StartedPlayerAudio(bool* syncToDisplay)
+@@ -468,6 +473,7 @@ void CDataCacheCore::SetAudioPresentation(SAudioPresentation presentation)
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+ 
++  presentation.dialnormSent.reset();
+   m_playerAudioInfo.presentation = std::move(presentation);
+ }
+ 
+@@ -475,21 +481,42 @@ CDataCacheCore::SAudioPresentation CDataCacheCore::GetAudioPresentation()
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+ 
+-  return m_playerAudioInfo.presentation;
++  // Parsing may already have advanced to the next packet. Keep both
++  // numbers from the same accepted packet, under the same lock.
++  auto presentation = m_playerAudioInfo.presentation;
++  if (const auto& change = m_playerAudioInfo.dialnormChange)
++  {
++    presentation.dialnormSent = change->target;
++    if (change->target == 0) // DTS gain
++    {
++      presentation.dialogueLevel.reset();
++      presentation.dialnormGain = change->source;
++    }
++    else
++    {
++      presentation.dialnormGain.reset();
++      presentation.dialogueLevel = change->source;
++    }
++  }
++  return presentation;
+ }
+ 
+-void CDataCacheCore::SetAudioDialnormSent(std::optional<int> sent)
++void CDataCacheCore::SetAudioDialnormSent(uint64_t ticket,
++                                         std::optional<KODI::AE::DialnormChange> change)
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+ 
+-  m_playerAudioInfo.dialnormSent = sent;
++  if (ticket == m_audioTicket && m_audioStarted)
++    m_playerAudioInfo.dialnormChange = change;
+ }
+ 
+ std::optional<int> CDataCacheCore::GetAudioDialnormSent()
+ {
+   std::unique_lock lock(m_audioPlayerSection);
+ 
+-  return m_playerAudioInfo.dialnormSent;
++  if (const auto& change = m_playerAudioInfo.dialnormChange)
++    return change->target;
++  return {};
+ }
+ 
+ void CDataCacheCore::SetAudioLiveBitRate(int bitRate)
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index 8de3eb14d36b618bc19f715d220100765377cfd6..0b033508b898efc8317db16ebf983d8ddb56f12d 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "EdlEdit.h"
++#include "cores/AudioEngine/Utils/DialnormChange.h"
+ #include "threads/CriticalSection.h"
+ #include "utils/SourceOrigin.h"
+ 
+@@ -168,13 +169,12 @@ public:
+     int dynamicObjects = 0; //!< ... and its dynamic objects
+     std::optional<int> dialogueLevel; //!< AC-3, E-AC-3: the level of its dialogue, dBFS
+     std::optional<int> dialnormGain; //!< DTS: its dialogue normalisation gain, dB
++    std::optional<int> dialnormSent; //!< only with the original level or gain of that packet
+   };
+   void SetAudioPresentation(SAudioPresentation presentation);
+   SAudioPresentation GetAudioPresentation();
+-  //! Hades: what passthrough sends in place of the dialogue normalisation of the stream
+-  //! (audiooutput.hadesdialnorm, cores/AudioEngine/Utils/DialnormOverride.h), in the unit of the
+-  //! stream's own; nothing while it sends what the stream says
+-  void SetAudioDialnormSent(std::optional<int> sent);
++  //! The change on the last complete packet accepted for this output, if uniform.
++  void SetAudioDialnormSent(uint64_t ticket, std::optional<KODI::AE::DialnormChange> change);
+   std::optional<int> GetAudioDialnormSent();
+ 
+   // player subtitle info
+@@ -367,7 +367,7 @@ protected:
+     int queueLevel;
+     int queueDataLevel;
+     SAudioPresentation presentation;
+-    std::optional<int> dialnormSent;
++    std::optional<KODI::AE::DialnormChange> dialnormChange;
+   } m_playerAudioInfo;
+ 
+   CCriticalSection m_subtitlePlayerSection;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+index e19d90b43e005884a31bb171cd50b4d0aeeb657d..9ebc82252f284b89b016e250997b02454a07a13a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+@@ -9,9 +9,11 @@
+ #pragma once
+ 
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
++#include "cores/AudioEngine/Utils/DialnormChange.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+ #include "cores/VideoPlayer/Process/ProcessInfo.h"
+ 
++#include <optional>
+ #include <vector>
+ 
+ extern "C" {
+@@ -48,6 +50,8 @@ typedef struct stDVDAudioFrame
+   double centerMixLevel;
+   //! Hades: the level of the surround channels in a downmix, as a gain (with hasDownmix)
+   double surroundMixLevel;
++  //! Hades: carried with the packet until the audio engine accepts the whole packet.
++  std::optional<KODI::AE::DialnormChange> dialnormChange;
+ } DVDAudioFrame;
+ 
+ class CDVDAudioCodec
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index a3ee03123505bf5dce7258d6852a29185da2957e..476efceb836dad54d17f25279fc8ea37374344ee 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -12,7 +12,6 @@
+ #include "DVDStreamInfo.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Utils/PackerMAT.h"
+-#include "cores/DataCacheCore.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/log.h"
+@@ -454,7 +453,8 @@ void CDVDAudioCodecPassthrough::JoinEAC3()
+   // the first burst after a start, a seek or a change of the stream begins a set of six blocks
+   const bool beginsSet = !m_eac3Burst.SeeksSet(perBurst) ||
+                          KODI::AE::DIALNORM::DETAIL::EAC3BeginsSet(m_buffer, m_dataSize);
+-  switch (m_eac3Burst.Add(m_buffer, m_dataSize, perBurst, time, frameTime, beginsSet))
++  switch (m_eac3Burst.Add(m_buffer, m_dataSize, perBurst, time, frameTime, beginsSet,
++                          m_frameDialnorm))
+   {
+     case AE::CEAC3Burst::Result::FRAME:
+       return;
+@@ -478,6 +478,7 @@ void CDVDAudioCodecPassthrough::JoinEAC3()
+       m_dataSize = m_eac3Burst.Size();
+       m_format.m_streamInfo.m_frameSize = m_dataSize;
+       m_currentPts = m_eac3Burst.Time().value_or(DVD_NOPTS_VALUE);
++      m_frameDialnorm = m_eac3Burst.Change();
+       return;
+   }
+   // (the time that comes is that of the next frame)
+@@ -509,18 +510,7 @@ void CDVDAudioCodecPassthrough::Dialnorm()
+   if (on && !trueHD)
+     if (const auto line = m_dialnorm.Apply(m_buffer, m_dataSize))
+       CLog::Log(LOGINFO, "CDVDAudioCodecPassthrough: {}", *line);
+-  // what the player information says is sent in place of the stream's own
+-  PublishDialnormSent(on && !trueHD ? m_dialnorm.Sent() : std::nullopt);
+-}
+-
+-void CDVDAudioCodecPassthrough::PublishDialnormSent(std::optional<int> sent)
+-{
+-  // (told again where the audio engine cleared it when its format changed: ActiveAE::Configure(),
+-  // CDataCacheCore::ResetAudioCache())
+-  if (sent == m_dialnormSent && CServiceBroker::GetDataCacheCore().GetAudioDialnormSent() == sent)
+-    return;
+-  m_dialnormSent = sent;
+-  CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(sent);
++  m_frameDialnorm = on && !trueHD ? m_dialnorm.LastChange() : std::nullopt;
+ }
+ 
+ void CDVDAudioCodecPassthrough::DialnormSummary()
+@@ -528,12 +518,12 @@ void CDVDAudioCodecPassthrough::DialnormSummary()
+   if (m_dialnorm.Frames())
+     CLog::Log(
+         LOGINFO,
+-        "CDVDAudioCodecPassthrough: dialogue normalisation sent as 0 dB in {} of the {} frames "
+-        "passed through with the setting on",
++        "CDVDAudioCodecPassthrough: dialogue normalization rewritten in {} of {} parsed frames "
++        "with the setting on",
+         m_dialnorm.Rewritten(), m_dialnorm.Frames());
+   m_dialnorm.Reset();
+   m_dialnormOn.reset();
+-  PublishDialnormSent(std::nullopt);
++  m_frameDialnorm.reset();
+ }
+ 
+ void CDVDAudioCodecPassthrough::SetTrueHDPts(int64_t unit,
+@@ -618,6 +608,7 @@ void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
+     return;
+ 
+   frame.passthrough = true;
++  frame.dialnormChange = m_frameDialnorm;
+   frame.format = m_format;
+   frame.planes = 1;
+   frame.bits_per_sample = 8;
+@@ -690,6 +681,7 @@ void CDVDAudioCodecPassthrough::Reset()
+   m_shortUnitSize = 0;
+   m_extendingEAC3 = false;
+   m_eac3Burst.Reset();
++  m_frameDialnorm.reset();
+ }
+ 
+ int CDVDAudioCodecPassthrough::GetBufferSize()
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+index 9cf8f88f05b44d0fba8166452c570a784ab6f366..4593a6719ca2a5e6d7dbe423310f2d763ac262ac 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+@@ -59,7 +59,6 @@ private:
+   bool FinishEAC3Source();
+   void Dialnorm();
+   void DialnormSummary();
+-  void PublishDialnormSent(std::optional<int> sent);
+   CAEStreamParser m_parser;
+   uint64_t m_parsedBytes{0}; //!< Byte position after the input accepted by the parser
+   struct PacketTime
+@@ -113,5 +112,5 @@ private:
+   // every frame so that a change applies at once; what was done is in the log
+   KODI::AE::DIALNORM::CStream m_dialnorm;
+   std::optional<bool> m_dialnormOn;
+-  std::optional<int> m_dialnormSent; //!< what the player information was told is sent
++  std::optional<KODI::AE::DialnormChange> m_frameDialnorm;
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index bea797d9b489ae7b298bbbba0d28d7cabcae55b4..a003edeb759aa3d73c657b6388b8d05317d2cd55 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -871,12 +871,16 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
+       {
+         s.codecDesc = aStream->GetStreamType();
+         s.channels = aStream->iChannels;
++        s.samplerate = aStream->iSampleRate;
++        s.bitspersample = aStream->iBitsPerSample;
+         s.bitrate = aStream->iBitRate;
+       }
+       else
+       {
+         s.codecDesc = info.codecDesc;
+         s.channels = info.channels;
++        s.samplerate = info.samplerate;
++        s.bitspersample = info.bitspersample;
+       }
+       s.language = info.language;
+       s.flags = info.flags;
+@@ -969,9 +973,12 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
+       }
+       if (stream->type == StreamType::AUDIO)
+       {
+-        s.codecDesc = static_cast<CDemuxStreamAudio*>(stream)->GetStreamType();
+-        s.channels = static_cast<CDemuxStreamAudio*>(stream)->iChannels;
+-        s.bitrate = static_cast<CDemuxStreamAudio*>(stream)->iBitRate;
++        const auto* astream = static_cast<CDemuxStreamAudio*>(stream);
++        s.codecDesc = astream->GetStreamType();
++        s.channels = astream->iChannels;
++        s.samplerate = astream->iSampleRate;
++        s.bitspersample = astream->iBitsPerSample;
++        s.bitrate = astream->iBitRate;
+       }
+       if (stream->type == StreamType::SUBTITLE)
+       {
+@@ -10628,6 +10635,8 @@ void CVideoPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
+   info.valid = true;
+   info.bitrate = s.bitrate;
+   info.channels = s.channels;
++  info.samplerate = s.samplerate;
++  info.bitspersample = s.bitspersample;
+   info.codecName = s.codec;
+   info.codecDesc = s.codecDesc;
+   info.flags = s.flags;
+@@ -10797,6 +10806,8 @@ void CVideoPlayer::NotifyAudioUpdate()
+   contentEntry["isoriginal"] = (info.flags & StreamFlags::FLAG_ORIGINAL) != 0;
+   contentEntry["language"] = info.language.AsBcp47();
+   contentEntry["name"] = info.name;
++  contentEntry["samplerate"] = info.samplerate;
++  contentEntry["bitspersample"] = info.bitspersample;
+   data["property"]["currentaudiostream"] = contentEntry;
+   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPropertyChanged",
+                                                      data);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index aa31d31b2d251ae59bff7e34363f796b2894b378..eb03ebf18eb3ded3a817b5dffe1e46cf0483cab0 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -236,6 +236,8 @@ struct SelectionStream
+   bool hasForcedPgs{false}; // Observed on this stream, independent of FLAG_FORCED.
+   int profile = AV_PROFILE_UNKNOWN;
+   int channels = 0;
++  int samplerate = 0;
++  int bitspersample = 0;
+   int bitrate = 0;
+   int width = 0;
+   int height = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index cb720270c725836f95bb7a25ea2879c433f4e34b..e36386f9577a02710c8dd437a5ac280c0f13980b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -645,6 +645,7 @@ void CVideoPlayerAudio::Process()
+       if (m_pAudioCodec)
+         m_pAudioCodec->Reset();
+       m_audioSink.Flush();
++      CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(m_outputTicket, std::nullopt);
+       m_stalled.store(true, std::memory_order_relaxed);
+       m_audioClock = 0;
+       m_hasAudioTimestamp = false;
+@@ -659,6 +660,7 @@ void CVideoPlayerAudio::Process()
+       if (m_dtsFirstFrame)
+         m_dtsFirstFrame->Reset();
+       m_audioSink.Flush();
++      CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(m_outputTicket, std::nullopt);
+       m_stalled.store(true, std::memory_order_relaxed);
+       m_audioClock = 0;
+       m_hasAudioTimestamp = false;
+@@ -749,6 +751,7 @@ void CVideoPlayerAudio::Process()
+ 
+       if (bPacketDrop)
+       {
++        CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(m_outputTicket, std::nullopt);
+         if (m_syncState != IDVDStreamPlayer::SYNC_STARTING)
+         {
+           m_audioSink.Drain();
+@@ -813,6 +816,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+   if (audioframe.nb_frames <= audioframe.framesOut)
+   {
+     audioframe.hasDownmix = false;
++    audioframe.dialnormChange.reset();
+ 
+     m_pAudioCodec->GetData(audioframe);
+ 
+@@ -1053,6 +1057,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+       return true;
+     }
+     framesOutput = audioframe.nb_frames - audioframe.framesOut;
++    if (audioframe.passthrough)
++      CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(m_outputTicket, std::nullopt);
+   }
+   else
+   {
+@@ -1061,6 +1067,10 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+     if (framesOutput > 0)
+     {
+       ReportOutput(true);
++      if (audioframe.passthrough &&
++          static_cast<unsigned int>(framesOutput) == audioframe.nb_frames - audioframe.framesOut)
++        CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(m_outputTicket,
++                                                               audioframe.dialnormChange);
+       m_outputWorks = true;
+       m_outputAccepted = false;
+       m_outputFailingSince.reset();
+@@ -1123,7 +1133,10 @@ void CVideoPlayerAudio::PublishStreamInfo(const DVDAudioFrame& audioframe)
+   else
+     m_processInfo.SetAudioChannels(audioframe.format.m_channelLayout);
+   m_processInfo.SetAudioSampleRate(audioframe.format.m_sampleRate);
+-  m_processInfo.SetAudioBitsPerSample(audioframe.bits_per_sample);
++  // A passthrough frame counts bytes for transport. Its eight bits do not
++  // describe the precision of a sample in the compressed stream.
++  m_processInfo.SetAudioBitsPerSample(
++      audioframe.format.m_dataFormat == AE_FMT_RAW ? 0 : audioframe.bits_per_sample);
+   m_processInfo.SetAudioDecoderName(m_pAudioCodec->GetName());
+   m_streamInfoSaid = true;
+   m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
+diff --git a/xbmc/cores/paplayer/ICodec.h b/xbmc/cores/paplayer/ICodec.h
+index 0fd1eff5bdde86f9779ac635ad3b521ec57fff2b..d45c601fd428c84f69dc4c0823788c7f2a5457ba 100644
+--- a/xbmc/cores/paplayer/ICodec.h
++++ b/xbmc/cores/paplayer/ICodec.h
+@@ -9,11 +9,13 @@
+ #pragma once
+ 
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
++#include "cores/AudioEngine/Utils/DialnormChange.h"
+ #include "cores/VideoPlayer/Interface/StreamInfo.h"
+ #include "filesystem/File.h"
+ #include "music/tags/MusicInfoTag.h"
+ 
+ #include <atomic>
++#include <optional>
+ #include <string>
+ 
+ #define READ_EOF      -1
+@@ -67,6 +69,8 @@ public:
+   virtual int ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize) = 0;
+ 
+   virtual int ReadRaw(uint8_t **pBuffer, int *bufferSize) { return READ_ERROR; }
++  //! Hades: the change in the packet returned by ReadRaw(), if any.
++  virtual std::optional<KODI::AE::DialnormChange> RawDialnorm() const { return {}; }
+ 
+   // CanInit()
+   // Should return true if the codec can be initialized
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 25537d44337d0149b26f73a07dff5306d3f7af13..f25a0b1ee6cf857d2a9a292ced658a3d9df4242a 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -966,7 +966,12 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+     if (!si->m_isSlaved)
+       si->m_stream->Resume();
+     if (si->m_outputAccepted)
++    {
+       CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(si->m_outputTicket, true);
++      if (si->m_rawDialnorm)
++        CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(si->m_outputTicket,
++                                                               si->m_rawDialnorm);
++    }
+     if (m_playbackSpeed == 0)
+       si->m_stream->FadeOutForPause(FAST_XFADE_TIME);
+     else
+@@ -1043,7 +1048,11 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+     }
+ 
+     if (si->m_decoder.Seek(time))
++    {
+       si->m_decoder.PrepareCue(*si->m_fileItem, time);
++      si->m_rawDialnorm.reset();
++      CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(si->m_outputTicket, std::nullopt);
++    }
+     si->SetPcmInterval(time);
+     if (si->m_pausedSeek >= 0)
+     {
+@@ -1212,6 +1221,8 @@ bool PAPlayer::QueueData(StreamInfo *si)
+       }
+ 
+       accepted = added > 0;
++      const auto* codec = si->m_decoder.GetCodec();
++      si->m_rawDialnorm = codec ? codec->RawDialnorm() : std::nullopt;
+       const auto& info = si->m_audioFormat.m_streamInfo;
+       si->m_framesSent += AudioTime::PacketFrames(info.GetDuration(), info.m_sampleRate);
+     }
+@@ -1225,6 +1236,9 @@ bool PAPlayer::QueueData(StreamInfo *si)
+     if (si->m_started && si->m_outputTicket)
+       CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(si->m_outputTicket, true);
+   }
++  if (accepted && si->m_audioFormat.m_dataFormat == AE_FMT_RAW && si->m_started &&
++      si->m_outputTicket)
++    CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(si->m_outputTicket, si->m_rawDialnorm);
+ 
+   const ICodec* codec = si->m_decoder.GetCodec();
+   m_playerGUIData.m_cacheLevel.store(codec ? codec->GetCacheLevel() : 0, std::memory_order_relaxed);
+@@ -1572,9 +1586,12 @@ void PAPlayer::UpdateGUIData(StreamInfo* si, bool sameStream)
+   dataCache.SetAudioQueueLevel(0);
+   dataCache.SetAudioQueueDataLevel(0);
+   dataCache.SetAudioPresentation({});
+-  dataCache.SetAudioDialnormSent(std::nullopt);
+   if (!sameStream && si->m_started && si->m_outputAccepted)
++  {
+     dataCache.SetPlayerAudioStarted(si->m_outputTicket, true);
++    if (si->m_rawDialnorm)
++      dataCache.SetAudioDialnormSent(si->m_outputTicket, si->m_rawDialnorm);
++  }
+ 
+   CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
+ }
+@@ -1945,6 +1962,7 @@ void PAPlayer::ProcessAudioStreamChange(std::unique_lock<CCriticalSection>& lock
+   CServiceBroker::GetDataCacheCore().SetPlayerAudioStarted(si->m_outputTicket, false);
+   si->m_outputTicket = 0;
+   si->m_outputAccepted = false;
++  si->m_rawDialnorm.reset();
+   si->m_audioStream = iStream;
+   m_preferredAudioStream = iStream;
+ 
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 626ea6de3969f529beb8d0176067ed6e730a8401..9eab26716ae32353b7c97a9e04fe600708549466 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -11,6 +11,7 @@
+ #include "AudioDecoder.h"
+ #include "PendingJobs.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
++#include "cores/AudioEngine/Utils/DialnormChange.h"
+ #include "cores/IPlayer.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/Thread.h"
+@@ -18,6 +19,7 @@
+ #include <atomic>
+ #include <list>
+ #include <mutex>
++#include <optional>
+ #include <vector>
+ 
+ class IAEStream;
+@@ -92,6 +94,7 @@ private:
+     int64_t m_decoderTotal = 0;
+     uint64_t m_outputTicket{0};
+     bool m_outputAccepted{false};
++    std::optional<KODI::AE::DialnormChange> m_rawDialnorm;
+     int m_audioStream = 0; /* the audio stream being decoded */
+     AEAudioFormat m_audioFormat;
+     unsigned int m_bytesPerSample;       /* number of bytes per audio sample */
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.h b/xbmc/cores/paplayer/VideoPlayerCodec.h
+index 007a418a945be1510c86431fd89df8a5978a4bf5..34ef698579ec002e22529a91ae26aff967cb21c2 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.h
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.h
+@@ -39,6 +39,10 @@ public:
+                   unsigned int capacity);
+   int ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize) override;
+   int ReadRaw(uint8_t **pBuffer, int *bufferSize) override;
++  std::optional<KODI::AE::DialnormChange> RawDialnorm() const override
++  {
++    return m_audioFrame.dialnormChange;
++  }
+   bool CanInit() override;
+   bool CanSeek() override;
+ 
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index d4a98ae53dbffe1b138ffb4f1728ae005a60f446..3bc5ddbc32bf311ea8362bde713a8d830a1f5617 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -514,7 +514,7 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
+         value = dialnorm->Text();
+       else if (id == PLAYER_PROCESS_AUDIO_DIALNORM_SENT)
+       {
+-        const auto sent = CServiceBroker::GetDataCacheCore().GetAudioDialnormSent();
++        const auto sent = presentation.dialnormSent;
+         if (sent && *sent != dialnorm->value)
+           value = dialnorm->Text(*sent);
+       }
+@@ -524,7 +524,10 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
+       value = StringUtils::FormatNumber(CServiceBroker::GetDataCacheCore().GetAudioSampleRate());
+       return true;
+     case PLAYER_PROCESS_AUDIOBITSPERSAMPLE:
+-      value = StringUtils::FormatNumber(CServiceBroker::GetDataCacheCore().GetAudioBitsPerSample());
++      if (const int bits = CServiceBroker::GetDataCacheCore().GetAudioBitsPerSample(); bits > 0)
++        value = StringUtils::FormatNumber(bits);
++      else
++        value.clear();
+       return true;
+     case PLAYER_PROCESS_SUBTITLEDECODER:
+       value = CServiceBroker::GetDataCacheCore().GetSubtitleDecoderName();
+diff --git a/xbmc/utils/SpeakerPlan.h b/xbmc/utils/SpeakerPlan.h
+index f3052e9da3e9fbdeb2378d0bdfb7b2866699f2d6..d75c64ab8c92b25a146b5ecd53364d92c15b93e5 100644
+--- a/xbmc/utils/SpeakerPlan.h
++++ b/xbmc/utils/SpeakerPlan.h
+@@ -599,6 +599,23 @@ inline Places Positions(const Places& names)
+   return p;
+ }
+ 
++//! An allocation can include both a rear center and a rear pair even
++//! when no audio format accepts all those positions at the same time.
++inline std::string PositionNames(const Places& places)
++{
++  std::string text;
++  for (const auto* label : {"FL", "FR", "FC", "LFE", "FLOC", "FROC", "SL", "SR", "BL", "BR",
++                            "BC", "TFL", "TFR", "TFC", "TC", "TSL", "TSR", "TBL", "TBR", "TBC"})
++  {
++    if (!places.count(label))
++      continue;
++    if (!text.empty())
++      text += ' ';
++    text += label;
++  }
++  return text;
++}
++
+ //! Two names of a left and right pair (BL and BR, TFL and TFR, FLOC and FROC)
+ inline bool IsPair(const std::string& a, const std::string& b)
+ {
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 8aab899dcb57591a4fb9d31bda7b2228c170025f..5710b6673a5d6d6d99c49949cce60d5f2a40d42d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -3149,7 +3149,7 @@ void CWinSystemGbmGLESContext::SpeakerPlanInfo(std::map<std::string, std::string
+                                                const std::string& streamLit,
+                                                const std::string& streamChannels,
+                                                const std::string& codec,
+-                                               bool sound) const
++                                               const CAEChannelInfo* sound) const
+ {
+   namespace SP = KODI::UTILS::SPEAKER_PLAN;
+   const std::string& kind = info["hades.audio.path"];
+@@ -3159,13 +3159,12 @@ void CWinSystemGbmGLESContext::SpeakerPlanInfo(std::map<std::string, std::string
+                         : kind == "bitstream" ? SP::Path::PASSTHROUGH
+                         : kind == "pcm"       ? SP::Path::DECODED
+                                               : SP::Path::NOT_KNOWN;
+-  // what Hades sends, where it decodes: the layout that the sink was opened with
++  // A track change can reopen the sink while the page is being built. Use the layout
++  // that ReadPlayingSound validated for the channel count on this same page.
+   std::vector<std::string> sentNames;
+-  AEAudioFormat sink;
+-  IAE* ae = CServiceBroker::GetActiveAE();
+-  if (path == SP::Path::DECODED && ae && ae->GetCurrentSinkFormat(sink))
+-    for (unsigned int i = 0; i < sink.m_channelLayout.Count(); ++i)
+-      sentNames.emplace_back(CAEChannelInfo::GetChName(sink.m_channelLayout[i]));
++  if (path == SP::Path::DECODED)
++    for (unsigned int i = 0; i < sound->Count(); ++i)
++      sentNames.emplace_back(CAEChannelInfo::GetChName((*sound)[i]));
+   SP::Places sent;
+   for (const std::string& name : sentNames)
+     if (SP::IsKnownChannel(name))
+@@ -3255,8 +3254,8 @@ void CWinSystemGbmGLESContext::SpeakerPlanInfo(std::map<std::string, std::string
+     const std::string said =
+         declared.places
+             ? StringUtils::Format(
+-                  "accepts up to {}, declared by {} ({}){}; {}",
+-                  SP::LayoutName(*declared.places), by,
++                  "speaker positions {}, declared by {} ({}){}; {}",
++                  SP::PositionNames(*declared.places), by,
+                   declared.from == "edid"        ? "the EDID of the display shown"
+                   : declared.from == "edidother" ? "the EDID of its own output"
+                                                  : "its ELD: no heights",
+@@ -3282,6 +3281,7 @@ void CWinSystemGbmGLESContext::SpeakerPlanInfo(std::map<std::string, std::string
+   info["hades.audio.spkdecl"] = plan.declared;
+   info["hades.audio.objects"] = plan.objectsSaid;
+   info["hades.audio.decl"] = declared.places ? SP::LayoutName(*declared.places) : "";
++  info["hades.audio.declpositions"] = declared.places ? SP::PositionNames(*declared.places) : "";
+   info["hades.audio.declwhy"] = declared.places ? "" : declared.why;
+   if (path != SP::Path::DECODED || sentNames.empty())
+     return;
+@@ -19496,6 +19496,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+       {"hades.audio.spkdecl", ""},
+       {"hades.audio.objects", ""},
+       {"hades.audio.decl", ""},
++      {"hades.audio.declpositions", ""},
+       {"hades.audio.declby", ""},
+       {"hades.audio.declwhy", ""},
+       {"hades.audio.declmore", ""},
+@@ -20210,7 +20211,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+     const SpeakersShown speakers = SpeakersOrUsual(channels, bed, audio.channels);
+     // (Hades: ... with what Hades sends, what the display or receiver declares and the objects it
+     // renders, and what a downmix folds: SpeakerPlan.h)
+-    SpeakerPlanInfo(info, speakers.lit, channels, audio.codecName, sound.ready);
++    SpeakerPlanInfo(info, speakers.lit, channels, audio.codecName,
++                    sound.ready ? &sound.sink.m_channelLayout : nullptr);
+     info["hades.audio.spkfrom"] = speakers.fromCount ? "count" : "";
+     info["hades.audio.changed"] = SoundChangedLine(sound, *player);
+     // ... and kodi.log says what the player said, once a video, where that named no speaker for 3 s
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 0491fc5185063a2fb12962f90da621b6a5326997..acccf26485ebddb638bf42a4e3241b8f5e85c582 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -112,6 +112,7 @@ struct OutputSource;
+ }
+ #endif
+ 
++class CAEChannelInfo;
+ class CGuiCompositeShaderGLES;
+ 
+ class CVaapiProxy;
+@@ -1115,7 +1116,7 @@ private:
+                        const std::string& streamLit,
+                        const std::string& streamChannels,
+                        const std::string& codec,
+-                       bool sound) const;
++                       const CAEChannelInfo* sound) const;
+   std::future<HOTPLUG_RELINK::ScdcRead> m_deepLockRead;
+   HDR_MORE_BITS::Made m_hdrOnOutput{HDR_MORE_BITS::Made::NOTHING};
+   bool m_hdrLockArmed{false};

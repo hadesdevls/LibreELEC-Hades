@@ -86,6 +86,7 @@ struct Window
   int g_dvStreamProfile = 7, g_dvStreamCompatibility = 6;
   bool m_videoOutputUp = false, m_guiCompositing = false;
   bool m_dvEndDeferred = false, m_dvMovePending = false, m_dvHandOver = false;
+  bool m_dvStartRefreshAsked = true;
   bool m_dvStartWaits = false, m_dvStartFirstFrame = false, m_dvStartReset = false;
   bool m_dvEndOfStreamSent = false;
   std::chrono::steady_clock::time_point m_dvStartAt{}, m_dvRestoreRetry{};
@@ -200,7 +201,8 @@ int main()
     const bool handled = start.DVStartSignal({});
     const std::string expected = std::string(c.calls) + (ok ? "" : draw ? "L" : "R");
     Check(handled == !draw && start.calls == expected && start.accepted == (ok ? 1 : -1) &&
-              start.m_dvStartWaits == ok && start.m_dvStart.Off() == !ok &&
+              start.m_dvStartWaits == ok && start.m_dvStartRefreshAsked == !ok &&
+              start.m_dvStart.Off() == !ok &&
               CLog::reason == c.reason && CLog::warnings == !ok,
           "start", c.name);
 

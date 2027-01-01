@@ -1,0 +1,1055 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:33:49 +0000
+Subject: [PATCH] Audio: one click of the menus for each step of a held key
+
+The silence that keeps the output open could fill the device, so the
+clicks of a held key came out close together and then stopped. There is
+now room for the next one. Each step that is seen has one click, also in
+a grid and at the ends of a list, and a step out of view has none.
+
+A click keeps its speed when the format of the output changes. A key
+that is still held, on a keyboard or on the page of the phone, no longer
+accepts the window that has just opened.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  26 ++--
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |   1 +
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 116 ++++++++++++++++--
+ .../Engines/ActiveAE/ActiveAESink.h           |  15 ++-
+ xbmc/guilib/GUIBaseContainer.cpp              |  14 +++
+ xbmc/guilib/GUIPanelContainer.cpp             |  21 +++-
+ xbmc/guilib/GUIWindowManager.cpp              |  14 ++-
+ xbmc/guilib/GUIWindowManager.h                |   4 +
+ xbmc/input/HeldActionSound.h                  |  42 +++++++
+ xbmc/input/InputManager.cpp                   |  86 +++++++++++--
+ xbmc/input/InputManager.h                     |  11 +-
+ xbmc/network/hadesweb/HadesWeb.cpp            |  31 ++++-
+ xbmc/network/hadesweb/Orders.h                |   4 +
+ xbmc/platform/linux/input/LibInputHandler.cpp |   4 +
+ .../platform/linux/input/LibInputKeyboard.cpp |  82 ++++++++++---
+ xbmc/platform/linux/input/LibInputKeyboard.h  |   9 +-
+ xbmc/windowing/XBMC_events.h                  |  17 +++
+ 17 files changed, 438 insertions(+), 59 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 45750bcabfa7e1221ea5ad2d60fb73e971c2c37f..16a94acc259cfd1eb2fc971db8a1f0d67f9916d8 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2371,17 +2371,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+ 
+   ConfigureLowLatency();
+ 
+-  // reset gui sounds
+-  if (!CompareFormat(oldInternalFormat, m_internalFormat))
+-  {
+-    CServiceBroker::GetDataCacheCore().ResetAudioCache();
+-    std::vector<CActiveAESound*>::iterator it;
+-    for (it = m_sounds.begin(); it != m_sounds.end(); ++it)
+-    {
+-      (*it)->SetConverted(false);
+-    }
+-    m_sounds_playing.clear();
+-  }
++  ResetSoundsForFormat(oldInternalFormat);
+ 
+   ClearDiscardedBuffers();
+   m_extDrain = false;
+@@ -8190,6 +8180,20 @@ void CActiveAE::StopSound(CActiveAESound *sound)
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::STOPSOUND, &sound, sizeof(CActiveAESound*));
+ }
+ 
++void CActiveAE::ResetSoundsForFormat(const AEAudioFormat& previous)
++{
++  if (CompareFormat(previous, m_internalFormat))
++    return;
++
++  CServiceBroker::GetDataCacheCore().ResetAudioCache();
++  // Disc and menu sounds share the output format even when only the disc can be
++  // heard. Invalidate both now. ResampleSounds() can wait for the menu to be
++  // audible again. The original samples are kept.
++  for (auto* sound : m_sounds)
++    sound->SetConverted(false);
++  m_sounds_playing.clear();
++}
++
+ /**
+  * resample sounds to destination format for mixing
+  * destination format is either format of stream or
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index ad8a4411959a64dc00642357b511f05d69f42c38..e29ebabc7ce738dde37d7ec4eca3f8035bcffe91 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -684,6 +684,7 @@ protected:
+   void PlayContentSound(CActiveAESound* sound);
+   //! Hades: whether the sounds go out over silence: no stream has anything to mix them with
+   bool SoundsGoOutAlone();
++  void ResetSoundsForFormat(const AEAudioFormat& previous);
+   void ResampleSounds();
+   bool ResampleSound(CActiveAESound *sound);
+   void MixSounds(CSoundPacket &dstSample);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 30a016f1a5b66ccd700417d0ae8e9577f0b9b9d9..4a1fd3a850d70ce8e1cea3cf423179cdfa0b4f25 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -407,6 +407,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         case CSinkControlProtocol::FLUSH:
+           m_extHeldPause = false; // (Hades)
+           m_extPlaceWait = false; // (Hades)
++          ResetMenuTiming();
+           m_holdWanted = false; // (Hades: CActiveAE::FlushEngine())
+           m_orderWake.Reset();
+           m_resumeGap.reset();
+@@ -758,8 +759,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           else
+           {
+             m_state = S_TOP_CONFIGURED_PLAY;
+-            m_extTimeout = std::chrono::milliseconds(delay / 2);
+             m_extSilenceTimer.Set(m_extSilenceTimeout);
++            m_extTimeout = MenuSilenceWait(delay, std::chrono::milliseconds(delay / 2));
+           }
+           return;
+         default:
+@@ -877,6 +878,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+       if (port == nullptr) // timeout
+       {
+         unsigned int silenceDelay;
++        unsigned int silenceFrames;
+         switch (signal)
+         {
+         case CSinkControlProtocol::TIMEOUT:
+@@ -889,13 +891,16 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             return;
+           }
+           // Hades: not between the measure of a placed start and its packet
+-          if (const auto wait = PlacedStartWait())
++          // Count exactly what the device will get, even if GetSoundDelay()
++          // runs between reserving the silence and writing it.
++          silenceFrames = SilenceFrames();
++          if (const auto wait = PlacedStartWait(silenceFrames))
+           {
+             m_state = S_TOP_CONFIGURED_PLAY;
+             m_extTimeout = *wait;
+             return;
+           }
+-          silenceDelay = OutputSamples(&m_sampleOfSilence);
++          silenceDelay = OutputSamples(&m_sampleOfSilence, 0.0, silenceFrames);
+           if (m_extError)
+           {
+             CloseSink(false);
+@@ -908,6 +913,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           // stream is on its way (STREAMING)
+           if (std::exchange(m_firstPacketDue, false) && !m_extError)
+             m_extTimeout = std::chrono::milliseconds(silenceDelay / 2);
++          else if (!m_extError)
++            m_extTimeout = MenuSilenceWait(silenceDelay, 0ms);
+           return;
+         default:
+           break;
+@@ -1773,6 +1780,7 @@ void CActiveAESink::OpenSink(bool drain)
+ 
+   // Hades: what the device can give back of what was written to it (PcmPause.h): the newest frames
+   // written are kept, as many as it holds and a period more
++  ResetMenuTiming();
+   m_canTakeBack = !passthrough && m_sinkFormat.m_sampleRate > 0 && m_sinkFormat.m_frameSize > 0 &&
+                   m_sink->CanTakeBack();
+   if (m_canTakeBack)
+@@ -1880,6 +1888,8 @@ void CActiveAESink::ReturnBuffers(bool unwritten)
+ 
+ void CActiveAESink::SetStreaming(bool streaming, bool paused)
+ {
++  if (streaming || paused)
++    ResetMenuTiming();
+   m_extStreaming = streaming;
+   m_extPaused = paused;
+   // (Hades: a stream that waited for its new place after a seek waits no more, PLACEWAIT)
+@@ -1967,7 +1977,7 @@ std::optional<std::chrono::milliseconds> CActiveAESink::HeldSilenceWait()
+ // so that the device does not run dry (the engine stalled for that long), and the packet makes up for
+ // it as it comes (MakeUpForSilence()). The choice and the count are one step under the lock of the
+ // measure.
+-std::optional<std::chrono::milliseconds> CActiveAESink::PlacedStartWait()
++std::optional<std::chrono::milliseconds> CActiveAESink::PlacedStartWait(unsigned int silenceFrames)
+ {
+   if (!m_stats || !m_sink || !m_sampleOfSilence.pkt || m_sinkFormat.m_sampleRate == 0)
+     return std::nullopt;
+@@ -1975,7 +1985,7 @@ std::optional<std::chrono::milliseconds> CActiveAESink::PlacedStartWait()
+   // pauses to the device, AddPause(), and they are not counted)
+   double seconds{0.0};
+   if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+-    seconds = static_cast<double>(m_sampleOfSilence.pkt->nb_samples) / m_sinkFormat.m_sampleRate;
++    seconds = static_cast<double>(silenceFrames) / m_sinkFormat.m_sampleRate;
+   else if (m_needIecPack)
+     seconds = m_sampleOfSilence.pkt->pause_burst_ms / 1000;
+   else
+@@ -2288,11 +2298,80 @@ bool CActiveAESink::WaitForRoom(unsigned int frames, bool own)
+   }
+ }
+ 
+-unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double leaveOut)
++void CActiveAESink::ResetMenuTiming()
++{
++  m_menuEnd = {};
++  m_menuDue = {};
++  m_menuReserveUntil = {};
++}
++
++// Hades: while the player is idle, leave space ahead of the next key
++// sound on a PCM device that reports its queue (ALSA).
++bool CActiveAESink::MenuPcm() const
++{
++  return !m_extStreaming && !m_extPaused && m_canTakeBack && m_sink && m_extAppFocused &&
++         m_silenceTimeOut != std::chrono::minutes::zero() &&
++         !m_extHeldPause && !m_extPlaceWait && !m_firstPacketDue && !m_resumeGap &&
++         m_requestedFormat.m_dataFormat != AE_FMT_RAW;
++}
++
++double CActiveAESink::MenuReserveMs() const
++{
++  if (!MenuPcm() || m_extSilenceTimer.IsTimePast())
++    return 0;
++  const double period = 1000.0 * m_sinkFormat.m_frames / m_sinkFormat.m_sampleRate;
++  const double reserve = std::max(period, AE::PTPAUSE::LEAST_SILENCE_MS);
++  const double capacity = m_sink->GetCacheTotal() * 1000;
++  if (!(period > 0 && capacity >= reserve + 2 * period))
++    return 0;
++  // Give a slow output one more interval of cover. Leave at least one
++  // full period free for the next sound and return to short waits on its own.
++  if (std::chrono::steady_clock::now() < m_menuReserveUntil)
++    return std::min(2 * reserve, capacity - period);
++  return reserve;
++}
++
++unsigned int CActiveAESink::SilenceFrames() const
++{
++  const unsigned int frames = m_sampleOfSilence.pkt->nb_samples;
++  // A 125 ms key repeat falls between 50 ms periods. For half a second
++  // after a sound, write at most 12.5 ms of filler at a time. The sound
++  // itself and the negotiated period stay intact. Use full periods at rest.
++  const auto slice = m_sinkFormat.m_sampleRate / 80;
++  if (slice && slice < frames && MenuReserveMs() > 0 &&
++      m_sound.Holds(std::chrono::steady_clock::now() - 500ms))
++    return slice;
++  return frames;
++}
++
++// Control messages and data wake this timeout as usual.
++std::chrono::milliseconds CActiveAESink::MenuSilenceWait(unsigned int delay,
++                                                         std::chrono::milliseconds normal)
++{
++  using namespace std::chrono;
++  m_menuDue = {};
++  const double reserve = MenuReserveMs();
++  if (reserve == 0 || m_menuEnd == steady_clock::time_point{} || !delay ||
++      delay > m_sink->GetCacheTotal() * 1000)
++    return normal;
++
++  // A device can report its position in whole periods. Even if its delay
++  // rounds up, never wait longer than the queued samples can cover.
++  const auto now = steady_clock::now();
++  const duration<double, std::milli> queued = m_menuEnd - now;
++  const double wait = std::min<double>(delay, queued.count()) - reserve;
++  const milliseconds timeout(static_cast<unsigned int>(std::max(0.0, wait)));
++  m_menuDue = now + timeout;
++  return timeout;
++}
++
++unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples,
++                                          double leaveOut,
++                                          std::optional<unsigned int> silenceFrames)
+ {
+   uint8_t **buffer = samples->pkt->data;
+   uint8_t *packBuffer;
+-  unsigned int frames = samples->pkt->nb_samples;
++  unsigned int frames = silenceFrames.value_or(samples->pkt->nb_samples);
+   double pauseMs = samples->pkt->pause_burst_ms;
+   unsigned int totalFrames = frames;
+   unsigned int maxFrames;
+@@ -2416,6 +2495,9 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double leaveOu
+       stopped = true;
+       break;
+     }
++    const bool menu = MenuPcm();
++    using Clock = std::chrono::steady_clock;
++    const auto start = menu ? Clock::now() : Clock::time_point{};
+     written = m_sink->AddPackets(buffer, maxFrames, totalFrames - frames);
+     if (written == 0)
+     {
+@@ -2452,6 +2534,26 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples, double leaveOu
+     frames -= written;
+ 
+     m_sink->GetDelay(status);
++    if (menu)
++    {
++      using Seconds = std::chrono::duration<double>;
++      // The wake or the write itself can be late. If at least half of
++      // the 50 ms floor was used up, cover a second slow write as well.
++      const auto now = Clock::now();
++      if (m_menuDue != Clock::time_point{} && now - m_menuDue >= 25ms)
++        m_menuReserveUntil = now + 2s;
++      m_menuDue = {};
++      const Seconds added(static_cast<double>(written) / m_sinkFormat.m_sampleRate);
++      m_menuEnd = std::max(start, m_menuEnd) + std::chrono::duration_cast<Clock::duration>(added);
++      // A flush or a shorter queue reported by the device wins.
++      const Seconds left(std::max(0.0, status.delay));
++      const Seconds known = m_menuEnd - start;
++      if (left < known)
++      {
++        const auto end = now + std::chrono::duration_cast<Clock::duration>(left);
++        m_menuEnd = std::min(m_menuEnd, end);
++      }
++    }
+ 
+     if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+       m_stats->UpdateSinkDelay(status, samples->pool ? written : 0, ownLeft(frames));
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index cbfb5e01842fa9491a97550af88e5c0f588975ae..65d5e080ec80d9a9160a8a3f84d723a2d3ca9d94 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -291,7 +291,7 @@ protected:
+   void LetHeldPcmGo();
+   //! Hades: while a placed start waits for its packet, how long the period of the sink's own
+   //! silence waits (CEngineStats::SinkSilenceMayStart()); nullopt: now, counted
+-  std::optional<std::chrono::milliseconds> PlacedStartWait();
++  std::optional<std::chrono::milliseconds> PlacedStartWait(unsigned int silenceFrames);
+   //! Hades: where some of that silence had to go out before the packet that was measured, takes it
+   //! back from the device
+   //! \return what of this packet of the engine is left out for the rest of it, s
+@@ -301,7 +301,9 @@ protected:
+ 
+   //! \param leaveOut Hades: what of the packet is not written, s, from its start: of PCM, frames; of
+   //!        passthrough, some of a pause, or the packet (MakeUpForSilence())
+-  unsigned int OutputSamples(CSampleBuffer* samples, double leaveOut = 0.0);
++  unsigned int OutputSamples(CSampleBuffer* samples,
++                             double leaveOut = 0.0,
++                             std::optional<unsigned int> silenceFrames = std::nullopt);
+   void SwapInit(CSampleBuffer* samples);
+ 
+   void GenerateNoise();
+@@ -356,6 +358,15 @@ protected:
+   //! back, which played out (ms)
+   AE::PCMPAUSE::CWrittenTail m_written;
+   bool m_canTakeBack{false};
++  // Bound the wait for more idle PCM by the samples the device actually accepted.
++  std::chrono::steady_clock::time_point m_menuEnd{};
++  std::chrono::steady_clock::time_point m_menuDue{};
++  std::chrono::steady_clock::time_point m_menuReserveUntil{};
++  void ResetMenuTiming();
++  bool MenuPcm() const;
++  double MenuReserveMs() const;
++  unsigned int SilenceFrames() const;
++  std::chrono::milliseconds MenuSilenceWait(unsigned int delay, std::chrono::milliseconds normal);
+   std::vector<uint8_t> m_unwrittenHead;
+   std::optional<double> m_heldPcmMs;
+   //! Hades: set by the engine (WantHold(), WakeForOrder())
+diff --git a/xbmc/guilib/GUIBaseContainer.cpp b/xbmc/guilib/GUIBaseContainer.cpp
+index 5d82d99c5b6520cb26815557d494808f20d9b3dc..278affc7d2504d202606fcda3d8720085c0a3cf4 100644
+--- a/xbmc/guilib/GUIBaseContainer.cpp
++++ b/xbmc/guilib/GUIBaseContainer.cpp
+@@ -402,7 +402,21 @@ void CGUIBaseContainer::Render()
+     }
+ 
+     if (!m_renderItems.empty())
++    {
+       DrawHeldSound();
++      // Only the final selection gets the focused layout. Do not combine
++      // the new cursor with the old offset at the edge of a page.
++      if (ControlType == GUICONTAINER_LIST && m_heldSound.MovesCursorAndOffset())
++      {
++        const bool vertical = m_orientation == VERTICAL;
++        const float begin = focusedPos - (vertical ? m_posY : m_posX);
++        m_heldSound.PanelFocus(focusedItem && focusedItem->GetFocusedLayout(), begin,
++                               begin + m_focusedLayout->Size(m_orientation),
++                               vertical ? m_height : m_width);
++        if (!m_scroller.IsScrolling())
++          m_heldSound.LimitFocusWait(CTimeUtils::GetFrameTime(), m_scroller.GetDuration());
++      }
++    }
+ 
+     CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
+   }
+diff --git a/xbmc/guilib/GUIPanelContainer.cpp b/xbmc/guilib/GUIPanelContainer.cpp
+index 782ba99f9304179fe813962d8d376ff6aa9c7072..1b96de857a87c62a7ca48d1a483a56830237ab7f 100644
+--- a/xbmc/guilib/GUIPanelContainer.cpp
++++ b/xbmc/guilib/GUIPanelContainer.cpp
+@@ -15,6 +15,7 @@
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "utils/StringUtils.h"
++#include "utils/TimeUtils.h"
+ #include "windowing/WinSystem.h"
+ 
+ #include <cassert>
+@@ -176,8 +177,26 @@ void CGUIPanelContainer::Render()
+       }
+     }
+ 
+-    if (!renderitems.empty())
++    if (m_heldSound.Pending() && !renderitems.empty())
++    {
+       DrawHeldSound();
++      const bool vertical = m_orientation == VERTICAL;
++      const float begin = focusedPos - (vertical ? m_posY : m_posX);
++      // A parent can clip the panel, and a tile can enter the panel
++      // before any of its contents do. Compare both in screen space.
++      const auto* layout = focusedItem ? focusedItem->GetFocusedLayout() : nullptr;
++      bool rendered = layout != nullptr;
++      if (layout && !layout->GetRenderRegion().IsEmpty())
++      {
++        auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++        rendered = layout->GetRenderRegion().Intersects(gfx.GenerateAABB(gfx.GetClipRegion()));
++      }
++      m_heldSound.PanelFocus(rendered, begin,
++                             begin + m_focusedLayout->Size(m_orientation),
++                             vertical ? m_height : m_width);
++      if (!m_scroller.IsScrolling())
++        m_heldSound.LimitFocusWait(CTimeUtils::GetFrameTime(), m_scroller.GetDuration());
++    }
+ 
+     CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
+   }
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index e5e6a0a1d92cb0ca65ca6aa833349d0dd3329938..3a0955d4a7d4073ffb52b1306c05d7c295541960 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -800,7 +800,10 @@ void CGUIWindowManager::AddCustomWindow(CGUIWindow* pWindow)
+ void CGUIWindowManager::RegisterDialog(CGUIWindow* dialog)
+ {
+   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+-  // only add the window if it does not exists
++  // Reopening a closing modal can reuse the entry already in this list.
++  if (dialog->IsModalDialog() && m_mapWindows.contains(dialog->GetID()))
++    ++m_inputActivation;
++
+   for (const auto& window : m_activeDialogs)
+   {
+     if (window->GetID() == dialog->GetID())
+@@ -819,6 +822,9 @@ void CGUIWindowManager::Remove(int id)
+   if (it != m_mapWindows.end())
+   {
+     CGUIWindow* window = it->second.get();
++    const int modal = GetTopmostModalDialog();
++    if (id == (modal == WINDOW_INVALID ? GetActiveWindow() : modal))
++      ++m_inputActivation;
+     m_windowHistory.erase(std::remove_if(m_windowHistory.begin(),
+                                          m_windowHistory.end(),
+                                          [id](int winId){ return winId == id; }),
+@@ -943,6 +949,8 @@ void CGUIWindowManager::PreviousWindow()
+   // remove the current window off our window stack
+   m_windowHistory.pop_back();
+ 
++  if (!HasModalDialog(false))
++    ++m_inputActivation;
+   // ok, initialize the new window
+   CLog::Log(LOGDEBUG,"CGUIWindowManager::PreviousWindow: Activate new");
+   CGUIMessage msg2(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_INVALID, GetActiveWindow());
+@@ -1082,6 +1090,8 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
+   if (swappingWindows && !m_windowHistory.empty())
+     m_windowHistory.pop_back();
+   AddToWindowHistory(iWindowID);
++  if (!HasModalDialog(false))
++    ++m_inputActivation;
+ 
+   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetPreviousWindow(currentWindow);
+   // Send the init message
+@@ -1943,6 +1953,8 @@ void CGUIWindowManager::DeInitialize()
+ void CGUIWindowManager::RemoveDialog(int id)
+ {
+   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
++  if (id != WINDOW_INVALID && id == GetTopmostModalDialog())
++    ++m_inputActivation;
+   m_activeDialogs.erase(std::remove_if(m_activeDialogs.begin(), m_activeDialogs.end(),
+                                        [id](const std::shared_ptr<CGUIWindow>& dialog)
+                                        { return dialog->GetID() == id; }),
+diff --git a/xbmc/guilib/GUIWindowManager.h b/xbmc/guilib/GUIWindowManager.h
+index 14496228f1c0323d9fa95d3b6cdad1c97924787d..5c4d57f4e1424834fc4e2c186a8586c812281f82 100644
+--- a/xbmc/guilib/GUIWindowManager.h
++++ b/xbmc/guilib/GUIWindowManager.h
+@@ -17,6 +17,7 @@
+ #include "messaging/IMessageTarget.h"
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <list>
+ #include <memory>
+ #include <unordered_map>
+@@ -244,6 +245,8 @@ public:
+   void RemoveMsgTarget(IMsgTargetCallback* pMsgTarget);
+   int GetActiveWindow() const;
+   int GetActiveWindowOrDialog() const;
++  //! Distinguish two activations of the same input window, even with the same ID.
++  uint64_t GetInputActivation() const { return m_inputActivation.load(); }
+   bool HasModalDialog(bool ignoreClosing) const;
+   bool HasVisibleModalDialog() const;
+   bool IsDialogTopmost(int id, bool modal = false) const;
+@@ -321,6 +324,7 @@ private:
+   std::vector<std::shared_ptr<CGUIWindow>> m_deleteWindows;
+ 
+   std::deque<int> m_windowHistory;
++  std::atomic<uint64_t> m_inputActivation{1};
+   std::atomic_bool m_switchingProfile{false};
+ 
+   IWindowManagerCallback* m_pCallback;
+diff --git a/xbmc/input/HeldActionSound.h b/xbmc/input/HeldActionSound.h
+index 7193d1a4f124a7f3c280cec7a9b766ff82d71620..df335940a936f345997d5bc6ae95d71bf0f72a6a 100644
+--- a/xbmc/input/HeldActionSound.h
++++ b/xbmc/input/HeldActionSound.h
+@@ -76,6 +76,7 @@ public:
+     m_ticket = ticket;
+     m_target = to;
+     m_action = action;
++    m_waitingForFocus = false;
+     m_drawn = false;
+   }
+ 
+@@ -106,6 +107,45 @@ public:
+     m_drawn = true;
+   }
+ 
++  // A single accelerated repeat can move the cursor to the end of a
++  // normal list's page and start scrolling before anything is drawn.
++  bool MovesCursorAndOffset() const
++  {
++    return Pending() && m_last.slot != m_target.slot && m_last.row != m_target.row;
++  }
++
++  // A panel draws only the selected tile with focus. A projected row
++  // paired with the destination column can name a different tile, for
++  // example when the last row is short. Never click for that combination.
++  void PanelFocus(bool rendered, float begin, float end, float extent)
++  {
++    if (!m_drawn || m_visible == m_last)
++      return;
++
++    // The sound projection can already reach the destination while the
++    // focused tile is still outside the clip rectangle. Another repeat can
++    // replace that tile before it ever appears, even with preloading on.
++    m_visible = rendered && begin < extent && end > 0 ? m_target : m_last;
++  }
++
++  // Once scrolling stops, a parent can still bring the selection into
++  // view. Give it one scroll duration, then discard the stale request.
++  void LimitFocusWait(unsigned int now, unsigned int duration)
++  {
++    if (!Pending() || !m_drawn)
++      return;
++    if (m_waitingForFocus)
++    {
++      if (now - m_hiddenSince >= duration)
++        Cancel();
++    }
++    else if (m_visible == m_last && m_target != m_last)
++    {
++      m_waitingForFocus = true;
++      m_hiddenSince = now;
++    }
++  }
++
+   int Presented(uint64_t ticket)
+   {
+     if (!m_ticket || ticket != m_ticket || !m_drawn)
+@@ -128,6 +168,8 @@ private:
+   ListPosition m_last{};
+   ListPosition m_target{};
+   ListPosition m_visible{};
++  unsigned int m_hiddenSince{0};
++  bool m_waitingForFocus{false};
+   bool m_drawn{false};
+ };
+ 
+diff --git a/xbmc/input/InputManager.cpp b/xbmc/input/InputManager.cpp
+index 256a25c5480c91ed52042250c1ced330df0edaab..a774a4d34fc69344507477833ee748fa9b690474 100644
+--- a/xbmc/input/InputManager.cpp
++++ b/xbmc/input/InputManager.cpp
+@@ -395,6 +395,9 @@ bool CInputManager::OnEvent(XBMC_Event& newEvent)
+ {
+   switch (newEvent.type)
+   {
++    case XBMC_KEYSTROKE:
++      OnKeyStroke(newEvent.stroke);
++      break;
+     case XBMC_KEYDOWN:
+     {
+       m_Keyboard.ProcessKeyDown(newEvent.key.keysym);
+@@ -519,12 +522,53 @@ bool CInputManager::OnEvent(XBMC_Event& newEvent)
+   return true;
+ }
+ 
++void CInputManager::OnKeyStroke(XBMC_KeyStroke& stroke)
++{
++  using Phase = XBMC_KeyStroke::Phase;
++  if (stroke.phase == Phase::DOWN)
++  {
++    // A real press starts a new hold even if a previous release was lost.
++    m_Keyboard.ProcessKeyUp();
++    m_pendingKey.Reset();
++    m_pressId = stroke.id;
++    m_pressActivation = CServiceBroker::GetGUI()->GetWindowManager().GetInputActivation();
++  }
++  if (stroke.phase == Phase::DOWN || stroke.phase == Phase::REPEAT)
++  {
++    if (stroke.id && stroke.id == m_pressId)
++    {
++      m_Keyboard.ProcessKeyDown(stroke.keysym);
++      OnKey(m_Keyboard.TranslateKey(stroke.keysym), stroke.id);
++    }
++    return;
++  }
++
++  // A different device or a released modifier still needs its notification.
++  // Detach the pending action before calling any handler that can open a dialog.
++  const bool matches = stroke.id && stroke.id == m_pressId;
++  const uint64_t activation = m_pressActivation;
++  const CKey pending = m_pendingKey;
++  if (matches)
++  {
++    m_pressId = 0;
++    m_pendingKey.Reset();
++    m_Keyboard.ProcessKeyUp();
++  }
++  const CKey released = m_Keyboard.TranslateKey(stroke.keysym);
++  for (auto handler : m_keyboardHandlers)
++    handler->OnKeyRelease(released);
++
++  if (matches && stroke.phase == Phase::UP && pending.GetButtonCode() != KEY_INVALID &&
++      !(pending.GetButtonCode() & CKey::MODIFIER_LONG))
++    HandleKey(pending, activation);
++}
++
+ // OnKey() translates the key into a CAction which is sent on to our Window Manager.
+ // The window manager will return true if the event is processed, false otherwise.
+ // If not already processed, this routine handles global keypresses.  It returns
+ // true if the key has been processed, false otherwise.
+ 
+-bool CInputManager::OnKey(const CKey& key)
++bool CInputManager::OnKey(const CKey& key, uint32_t press)
+ {
+   bool bHandled = false;
+ 
+@@ -537,14 +581,19 @@ bool CInputManager::OnKey(const CKey& key)
+     }
+   }
+ 
++  if (press && press != m_pressId)
++    return bHandled;
++
++  CKey& lastKey = press ? m_pendingKey : m_LastKey;
++  const uint64_t activation = press ? m_pressActivation : 0;
+   if (bHandled)
+   {
+-    m_LastKey.Reset();
++    lastKey.Reset();
+   }
+   else
+   {
+-    if (key.GetButtonCode() == m_LastKey.GetButtonCode() &&
+-        (m_LastKey.GetButtonCode() & CKey::MODIFIER_LONG))
++    if (key.GetButtonCode() == lastKey.GetButtonCode() &&
++        (lastKey.GetButtonCode() & CKey::MODIFIER_LONG))
+     {
+       // Do not repeat long presses
+     }
+@@ -556,19 +605,21 @@ bool CInputManager::OnKey(const CKey& key)
+           !m_buttonTranslator->HasLongpressMapping(
+               CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindowOrDialog(), key))
+       {
+-        m_LastKey.Reset();
+-        bHandled = HandleKey(key);
++        lastKey.Reset();
++        bHandled = HandleKey(key, activation);
+       }
+       else
+       {
+-        if (key.GetButtonCode() != m_LastKey.GetButtonCode() &&
++        if (key.GetButtonCode() != lastKey.GetButtonCode() &&
+             (key.GetButtonCode() & CKey::MODIFIER_LONG))
+         {
+-          m_LastKey = key; // OnKey is reentrant; need to do this before entering
+-          bHandled = HandleKey(key);
++          lastKey = key; // OnKey is reentrant; need to do this before entering
++          bHandled = HandleKey(key, activation);
++          if (press)
++            return bHandled; // The nested loop may already have released or replaced this key.
+         }
+ 
+-        m_LastKey = key;
++        lastKey = key;
+       }
+     }
+   }
+@@ -576,8 +627,17 @@ bool CInputManager::OnKey(const CKey& key)
+   return bHandled;
+ }
+ 
+-bool CInputManager::HandleKey(const CKey& key)
++bool CInputManager::HandleKey(const CKey& key, uint64_t activation)
+ {
++  // Keep navigation and user keymaps. A confirmation, including a remapped
++  // one, must belong to the window that received the initial press.
++  const auto staleConfirmation = [activation](const CAction& mapped)
++  {
++    return activation &&
++           (mapped.GetID() == ACTION_SELECT_ITEM || mapped.GetID() == ACTION_ENTER) &&
++           activation != CServiceBroker::GetGUI()->GetWindowManager().GetInputActivation();
++  };
++
+   // Turn the mouse off, as we've just got a keypress from controller or remote
+   // (Hades: unless the pointer is asked to stay, MousePointerStays.h; unasked, as before)
+   const MOUSE::PointerStays stays = PointerStaysAsked();
+@@ -714,7 +774,7 @@ bool CInputManager::HandleKey(const CKey& key)
+       CLog::LogF(LOGDEBUG, "{} pressed, trying keyboard action {:x}",
+                  m_Keyboard.GetKeyName(key.GetButtonCode()), action.GetID());
+ 
+-      if (g_application.OnAction(action))
++      if (staleConfirmation(action) || g_application.OnAction(action))
+         return true;
+       // failed to handle the keyboard action, drop down through to standard action
+     }
+@@ -730,7 +790,7 @@ bool CInputManager::HandleKey(const CKey& key)
+     CLog::LogF(LOGDEBUG, "{} pressed, window {}, action is {}",
+                m_Keyboard.GetKeyName(key.GetButtonCode()), iWin, action.GetName());
+ 
+-  return ExecuteInputAction(action);
++  return staleConfirmation(action) || ExecuteInputAction(action);
+ }
+ 
+ void CInputManager::OnKeyUp(const CKey& key)
+diff --git a/xbmc/input/InputManager.h b/xbmc/input/InputManager.h
+index 67e59d223ea7c80a3969d601b297e054cb3bc35a..c3c83b220fd3c0ec6f81bf35b0d53da86b17c7c5 100644
+--- a/xbmc/input/InputManager.h
++++ b/xbmc/input/InputManager.h
+@@ -253,13 +253,15 @@ public:
+ private:
+   friend class TestInputManager;
+ 
++  void OnKeyStroke(XBMC_KeyStroke& stroke);
++
+   /*! \brief Process keyboard event and translate into an action
+    *
+    * \param key keypress details
+    * \return true on successfully handled event
+    * \sa CKey
+    */
+-  bool OnKey(const CKey& key);
++  bool OnKey(const CKey& key, uint32_t press = 0);
+ 
+   /*! \brief Process key up event
+    *
+@@ -273,7 +275,7 @@ private:
+    * \param key keypress details
+    * \return true on successfully handled event
+    */
+-  bool HandleKey(const CKey& key);
++  bool HandleKey(const CKey& key, uint64_t activation = 0);
+ 
+   /*!
+    * \brief Queue CEC key to be processed on the next call to Process()
+@@ -307,6 +309,11 @@ private:
+   CMouseStat m_Mouse;
+   CKey m_LastKey;
+ 
++  // Keep a physical key separate from sources without paired releases.
++  uint32_t m_pressId{0};
++  uint64_t m_pressActivation{0};
++  CKey m_pendingKey;
++
+   std::map<std::string, std::map<int, float>> m_lastAxisMap;
+ 
+   // A pending click belongs to the control that holds this ticket.
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 2d2d44c2e9aac47381dbd5348db22ed16a30029e..a040d54956de876b19013a3f5773c14c51536dbd 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -255,6 +255,27 @@ int NavigationAction(Op op)
+   }
+ }
+ 
++// The low two bits of a held arrow identify the direction. The rest of the
++// nonnegative int32 echoes the activation the page saw before its first press.
++constexpr int ArrowActivation(uint64_t activation)
++{
++  return static_cast<int>(activation & 0x1FFFFFFF);
++}
++
++constexpr Op ArrowDirection(int number)
++{
++  constexpr std::array arrows{Op::UP, Op::DOWN, Op::LEFT, Op::RIGHT};
++  return arrows[number & 3];
++}
++
++constexpr bool RepeatArrow(int number, int action, uint64_t activation)
++{
++  // Keep repeats in the same list and let a directional mapping keep moving.
++  // A list opened by this press needs a fresh press to confirm anything.
++  return (action != ACTION_SELECT_ITEM && action != ACTION_ENTER) ||
++         number / 4 == ArrowActivation(activation);
++}
++
+ const char* KeyOf(Op op)
+ {
+   switch (op)
+@@ -719,7 +740,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return player->IsPlaying() ? PARTS::GiveCover(g_application.CurrentFileItem(), answer) : answer(Result::NOTHING);
+ 
+   const auto power = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
+-  const char* key = KeyOf(order.op);
++  const char* key = KeyOf(order.op == Op::HELD_ARROW ? ArrowDirection(order.number) : order.op);
+   const int navigation = NavigationAction(order.op);
+   if (!OnlyLooks(order.op))
+   {
+@@ -849,6 +870,13 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     case Op::TYPED:
+     case Op::TEXT_DONE:
+       return Done(ticket, Write(order));
++    case Op::HELD_ARROW:
++    {
++      const CAction action = OfKey(key);
++      if (!RepeatArrow(order.number, action.GetID(), gui->GetWindowManager().GetInputActivation()))
++        return Done(ticket, Result::DONE);
++      return act(true, action);
++    }
+     default:
+       return act(key != nullptr, OfKey(key ? key : ""));
+   }
+@@ -1056,6 +1084,7 @@ void CHadesWeb::Gather()
+   const HADESWEB::Front asks{front, CInputLevel::SystemAsks(), AsksForText(), CInputLevel::TvAsks()};
+   CVariant focus(CVariant::VariantTypeObject);
+   focus["window"] = InWords(*gui);
++  focus["activation"] = ArrowActivation(gui->GetWindowManager().GetInputActivation());
+   const int active = gui->GetWindowManager().GetActiveWindow() & WINDOW_ID_MASK;
+   focus["full"] = gui->GetWindowManager().GetTopmostModalDialog() == WINDOW_INVALID && !player->IsInMenu() &&
+                   (active == WINDOW_FULLSCREEN_VIDEO || active == WINDOW_FULLSCREEN_LIVETV || active == WINDOW_VISUALISATION);
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index eef56e3aa0713f6fc350f78d33731c64799db746..18823898b40ec99dc855f4116e4a3e7d50b29b39 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -216,6 +216,9 @@ enum class Op : uint8_t
+ 
+   // the analyser as it goes, after Op::LOOK
+   LIVE = 216, //!< what it has that is newer than what the page has, as soon as there is: LiveAsk
++
++  HELD_ARROW = 217, //!< The original window activation and the direction of an arrow on repeat
++
+ };
+ 
+ enum class Arg : uint8_t
+@@ -264,6 +267,7 @@ inline constexpr std::array RULES{
+     Rule{Op::DOWN, Level::REMOTE, Arg::NONE, Needs::PLACE},
+     Rule{Op::LEFT, Level::REMOTE, Arg::NONE, Needs::PLACE},
+     Rule{Op::RIGHT, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::HELD_ARROW, Level::REMOTE, Arg::NUMBER, Needs::PLACE, 0, INT32_MAX},
+     Rule{Op::OK, Level::REMOTE, Arg::NONE, Needs::PLACE},
+     Rule{Op::BACK, Level::REMOTE, Arg::NONE, Needs::WAY_OUT},
+     Rule{Op::HOME, Level::REMOTE, Arg::NONE, Needs::WAY_OUT},
+diff --git a/xbmc/platform/linux/input/LibInputHandler.cpp b/xbmc/platform/linux/input/LibInputHandler.cpp
+index 61dda75b6324424dccbbe054fd517039cb6f9087..b93fd04d5437f9867159de39e7c71f9385095ad9 100644
+--- a/xbmc/platform/linux/input/LibInputHandler.cpp
++++ b/xbmc/platform/linux/input/LibInputHandler.cpp
+@@ -159,7 +159,10 @@ void CLibInputHandler::ProcessPowerEvents()
+   for (const bool sleep : requests)
+   {
+     if (sleep)
++    {
++      m_keyboard->CancelKey();
+       libinput_suspend(m_li);
++    }
+     else if (libinput_resume(m_li) < 0)
+       CLog::Log(LOGERROR, "CLibInputHandler::{} - failed to resume monitoring", __FUNCTION__);
+   }
+@@ -349,6 +352,7 @@ void CLibInputHandler::DeviceRemoved(libinput_device *dev)
+   {
+     CLog::Log(LOGDEBUG, "CLibInputHandler::{} - keyboard type device removed: {} ({})",
+               __FUNCTION__, name, sysname);
++    m_keyboard->RemoveDevice(dev);
+     auto device = std::ranges::find(m_devices, libinput_device_unref(dev));
+     m_devices.erase(device);
+   }
+diff --git a/xbmc/platform/linux/input/LibInputKeyboard.cpp b/xbmc/platform/linux/input/LibInputKeyboard.cpp
+index a710e5d6eaceba12883f4306f88fe05d60f3d98e..252fe66694df54bda72d44a5f2b14cdba6595175 100644
+--- a/xbmc/platform/linux/input/LibInputKeyboard.cpp
++++ b/xbmc/platform/linux/input/LibInputKeyboard.cpp
+@@ -484,33 +484,63 @@ void CLibInputKeyboard::ProcessKey(libinput_event_keyboard *e)
+     xkb_compose_state_reset(m_composedState.get());
+   }
+ 
+-  XBMC_Event event = {};
+-  event.type = pressed ? XBMC_KEYDOWN : XBMC_KEYUP;
+-  event.key.keysym.mod = XBMCMod(mod);
+-  event.key.keysym.sym = XBMCKeyForKeysym(keysym, scancode);
+-  event.key.keysym.scancode = scancode;
+-  event.key.keysym.unicode = unicode;
++  XBMC_keysym key{};
++  key.mod = XBMCMod(mod);
++  key.sym = XBMCKeyForKeysym(keysym, scancode);
++  key.scancode = scancode;
++  key.unicode = unicode;
+ 
+   bool haveEvdevMapping = false;
+-  if (event.key.keysym.sym == XBMCK_UNKNOWN && event.key.keysym.unicode == 0)
++  if (key.sym == XBMCK_UNKNOWN && key.unicode == 0)
+   {
+     auto evdevKey = CEvdevKeyMapping::XBMCKeyForEvdevCode(scancode);
+     if (evdevKey)
+     {
+       haveEvdevMapping = true;
+-      event.key.keysym.sym = evdevKey.value();
++      key.sym = evdevKey.value();
+       CLog::LogF(LOGDEBUG, "mapped evdev code {:#02x} to key {:#02x}", scancode, evdevKey.value());
+     }
+   }
+ 
+-  std::shared_ptr<CAppInboundProtocol> appPort = CServiceBroker::GetAppPort();
+-  if (appPort)
++  auto* dev = libinput_event_get_device(libinput_event_keyboard_get_base_event(e));
++  SendKey(dev, key, pressed, pressed && (xkb_keymap_key_repeats(m_keymap.get(), xkbkey) ||
++                                        haveEvdevMapping));
++}
++
++void CLibInputKeyboard::SendKey(libinput_device* dev,
++                                const XBMC_keysym& key,
++                                bool pressed,
++                                bool repeatable)
++{
++  using Phase = XBMC_KeyStroke::Phase;
++  XBMC_Event event{};
++  event.type = XBMC_KEYSTROKE;
++  event.stroke = {key, 0, pressed ? Phase::DOWN : Phase::UP};
++
++  // Only one key can repeat. Drain the timer before publishing its release
++  // or changing the event copied by the timer thread.
++  if (pressed)
++  {
++    m_repeatTimer.Stop(true);
++    if (++m_nextPress == 0)
++      ++m_nextPress;
++    event.stroke.id = m_nextPress;
++    m_pressedDevice = dev;
++    m_repeatEvent = event;
++    m_repeatEvent.stroke.phase = Phase::REPEAT;
++  }
++  else if (dev == m_pressedDevice && key.scancode == m_repeatEvent.stroke.keysym.scancode)
++  {
++    m_repeatTimer.Stop(true);
++    event.stroke.id = m_repeatEvent.stroke.id;
++    m_pressedDevice = nullptr;
++  }
++
++  if (auto appPort = CServiceBroker::GetAppPort())
+     appPort->OnEvent(event);
+ 
+-  if (pressed && (xkb_keymap_key_repeats(m_keymap.get(), xkbkey) || haveEvdevMapping))
++  if (pressed && repeatable)
+   {
+-    libinput_event* ev = libinput_event_keyboard_get_base_event(e);
+-    libinput_device* dev = libinput_event_get_device(ev);
+     auto data = m_repeatData.find(dev);
+     if (data != m_repeatData.end())
+     {
+@@ -518,15 +548,29 @@ void CLibInputKeyboard::ProcessKey(libinput_event_keyboard *e)
+                 data->second.at(0), data->second.at(1));
+ 
+       m_repeatRate = data->second.at(1);
+-      m_repeatTimer.Stop(true);
+-      m_repeatEvent = event;
+       m_repeatTimer.Start(std::chrono::milliseconds(data->second.at(0)), false);
+     }
+   }
+-  else
+-  {
+-    m_repeatTimer.Stop();
+-  }
++}
++
++void CLibInputKeyboard::CancelKey()
++{
++  if (!m_pressedDevice)
++    return;
++
++  m_repeatTimer.Stop(true);
++  m_pressedDevice = nullptr;
++  XBMC_Event event = m_repeatEvent;
++  event.stroke.phase = XBMC_KeyStroke::Phase::CANCEL;
++  if (auto appPort = CServiceBroker::GetAppPort())
++    appPort->OnEvent(event);
++}
++
++void CLibInputKeyboard::RemoveDevice(libinput_device* dev)
++{
++  if (dev == m_pressedDevice)
++    CancelKey();
++  m_repeatData.erase(dev);
+ }
+ 
+ XBMCKey CLibInputKeyboard::XBMCKeyForKeysym(xkb_keysym_t sym, uint32_t scancode)
+diff --git a/xbmc/platform/linux/input/LibInputKeyboard.h b/xbmc/platform/linux/input/LibInputKeyboard.h
+index 913d9b94a2be8e79bb369dca0252943b2c1d3def..c6ade3e093c9b82e1d9eb10cad84ae1bbbef31ca 100644
+--- a/xbmc/platform/linux/input/LibInputKeyboard.h
++++ b/xbmc/platform/linux/input/LibInputKeyboard.h
+@@ -28,11 +28,14 @@ public:
+   void ProcessKey(libinput_event_keyboard *e);
+   void UpdateLeds(libinput_device *dev);
+   void GetRepeat(libinput_device *dev);
++  void RemoveDevice(libinput_device* dev);
++  void CancelKey();
+ 
+   bool SetKeymap(const std::string& layout);
+ 
+ private:
+   XBMCKey XBMCKeyForKeysym(xkb_keysym_t sym, uint32_t scancode);
++  void SendKey(libinput_device* dev, const XBMC_keysym& key, bool pressed, bool repeatable);
+   void KeyRepeatTimeout();
+   /**
+    * Check if the system supports key composition
+@@ -85,8 +88,10 @@ private:
+ 
+   int m_leds;
+ 
+-  XBMC_Event m_repeatEvent;
++  uint32_t m_nextPress{0};
++  libinput_device* m_pressedDevice{nullptr};
++  XBMC_Event m_repeatEvent{};
+   std::map<libinput_device*, std::vector<int>> m_repeatData;
++  int m_repeatRate{0};
+   CTimer m_repeatTimer;
+-  int m_repeatRate;
+ };
+diff --git a/xbmc/windowing/XBMC_events.h b/xbmc/windowing/XBMC_events.h
+index 70a1999093801d141a9a26865ffd5fe81ae8588e..76c048d6e6a988e628eea4781b8cdaf76b16c8ea 100644
+--- a/xbmc/windowing/XBMC_events.h
++++ b/xbmc/windowing/XBMC_events.h
+@@ -32,6 +32,7 @@ typedef enum
+   XBMC_BUTTON, /* Button (remote) pressed */
+   XBMC_SETFOCUS,
+   XBMC_USEREVENT,
++  XBMC_KEYSTROKE, /* A key with a known press and release */
+ 
+   XBMC_MAXEVENT = 256 /* XBMC_EventType is represented as uchar */
+ } XBMC_EventType;
+@@ -41,6 +42,21 @@ typedef struct XBMC_KeyboardEvent {
+ 	XBMC_keysym keysym;
+ } XBMC_KeyboardEvent;
+ 
++// A libinput repeat is a copy of a press. Keep the two distinguishable
++// even when the GUI processes a backlog of events in the same millisecond.
++struct XBMC_KeyStroke
++{
++  XBMC_keysym keysym;
++  uint32_t id;
++  enum class Phase : uint8_t
++  {
++    DOWN,
++    REPEAT,
++    UP,
++    CANCEL
++  } phase;
++};
++
+ /* Mouse motion event structure */
+ typedef struct XBMC_MouseMotionEvent {
+ 	uint16_t x, y;	/* The X/Y coordinates of the mouse */
+@@ -120,6 +136,7 @@ typedef struct XBMC_Event {
+   union
+   {
+     XBMC_KeyboardEvent key;
++    XBMC_KeyStroke stroke;
+     XBMC_MouseMotionEvent motion;
+     XBMC_MouseButtonEvent button;
+     XBMC_ResizeEvent resize;

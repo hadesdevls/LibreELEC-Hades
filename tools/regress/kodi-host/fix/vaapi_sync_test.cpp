@@ -154,6 +154,13 @@ struct Config
   CVAAPIContext* context = nullptr;
   int vidWidth = 1920, vidHeight = 1080;
   int pixelFormat = 17;
+  bool missingPictures = false;
+  struct Stats
+  {
+    int render = 0, processed = 0;
+    void IncRender() { ++render; }
+    void DecProcessed() { --processed; }
+  }* stats = nullptr;
 };
 struct CDecoder : IHardwareDecoder
 {
@@ -215,14 +222,29 @@ struct Pool
 {
   CVaapiRenderPicture picture;
   int procPicId = 0;
-  std::deque<CVaapiProcessedPicture> processedPicsAway;
+  std::deque<CVaapiProcessedPicture> processedPicsAway, processedPics;
   CVaapiRenderPicture* GetVaapi() { return &picture; }
+};
+struct COutputControlProtocol { enum { STATS, ERROR }; };
+struct COutputDataProtocol { enum { PICTURE }; };
+enum { O_TOP_ERROR, O_TOP_CONFIGURED_IDLE, O_TOP_CONFIGURED_OUTPUT };
+using namespace std::chrono_literals;
+struct Port
+{
+  std::vector<int> sent;
+  void SendInMessage(int signal, void* = nullptr, size_t = 0) { sent.push_back(signal); }
 };
 struct COutput
 {
   Config m_config;
   Pool* m_bufferPool;
   SurfaceSyncErrors m_outputSync{};
+  unsigned int m_missingInRow = 0;
+  bool m_missingTold = false;
+  int m_state = O_TOP_CONFIGURED_OUTPUT;
+  std::chrono::milliseconds m_extTimeout{};
+  Port m_controlPort, m_dataPort;
+  void OutputStep();
   void OnExit();
   CVaapiRenderPicture* ProcessPicture(CVaapiProcessedPicture&);
   void ReleaseProcessedPicture(CVaapiProcessedPicture&);
@@ -321,7 +343,8 @@ static void OutputChecks()
   waits.clear();
   lines.clear();
   Pool p;
-  COutput output{{}, &p};
+  COutput output{};
+  output.m_bufferPool = &p;
   CPostproc gpu, cpu;
   cpu.hardware = false;
   CVaapiProcessedPicture pic;
@@ -357,11 +380,72 @@ static void OutputChecks()
   Check(!output.ProcessPicture(pic) && p.picture.released && waits.size() == 4, "missing source does not wait");
 }
 
+// A driver that says that the picture is not in its surface: it is not shown, its surface goes back and
+// whoever waits for it is told to count again. The next that is there is shown as always.
+static void MissingChecks()
+{
+  waits.clear();
+  lines.clear();
+  Pool p;
+  Config::Stats stats;
+  COutput output{};
+  output.m_bufferPool = &p;
+  output.m_config.missingPictures = true;
+  output.m_config.stats = &stats;
+  CPostproc gpu;
+  auto step = [&](VAStatus status, VASurfaceID surface)
+  {
+    CVaapiProcessedPicture pic;
+    pic.source = &gpu;
+    pic.videoSurface = surface;
+    p.processedPics.push_back(pic);
+    ++stats.processed;
+    driver_status = status;
+    p.picture = {};
+    output.m_controlPort.sent.clear();
+    output.m_dataPort.sent.clear();
+    output.m_state = O_TOP_CONFIGURED_OUTPUT;
+    output.OutputStep();
+    return !output.m_dataPort.sent.empty();
+  };
+  Check(step(VA_STATUS_SUCCESS, 5) && stats.render == 1 && gpu.released == 0 && p.processedPicsAway.size() == 1 &&
+            output.m_controlPort.sent.empty() && output.m_state == O_TOP_CONFIGURED_IDLE,
+        "a picture that is there goes to the renderer");
+  Check(!step(VA_STATUS_ERROR_DECODING_ERROR, 6) && stats.render == 1 && gpu.released == 1 && p.picture.released &&
+            p.processedPicsAway.size() == 1 && !stats.processed,
+        "one that is not stays out, and its surface and its slot go back");
+  Check(output.m_controlPort.sent == std::vector<int>{COutputControlProtocol::STATS} &&
+            output.m_state == O_TOP_CONFIGURED_IDLE,
+        "the decoder that waits for it counts again");
+  Check(Has({"is not shown", "before stays"}) && lines.size() == 1, "the log says it");
+  Check(step(-4, 7) && gpu.released == 1, "another error is of the wait: the picture is shown as before");
+  bool idle = true;
+  lines.clear();
+  for (unsigned i = 1; i < MISSING_PICTURES_LIMIT; ++i)
+    idle &= !step(VA_STATUS_ERROR_DECODING_ERROR, 8) && output.m_state == O_TOP_CONFIGURED_IDLE;
+  Check(idle && lines.empty(), "it is said once, and the decoder goes on");
+  Check(step(VA_STATUS_SUCCESS, 9), "a picture in between");
+  for (unsigned i = 1; i < MISSING_PICTURES_LIMIT; ++i)
+    idle &= !step(VA_STATUS_ERROR_DECODING_ERROR, 8) && output.m_state == O_TOP_CONFIGURED_IDLE;
+  Check(idle, "starts the count again");
+  Check(!step(VA_STATUS_ERROR_DECODING_ERROR, 8) && output.m_state == O_TOP_ERROR &&
+            output.m_controlPort.sent == std::vector<int>{COutputControlProtocol::ERROR} && Has({"30 pictures in a row"}),
+        "none for a second: the decoder is opened again");
+  Check(waits.size() == 63 && !stats.processed, "each one waited for once and counted");
+  // a driver that means a damaged picture by it
+  output.m_config.missingPictures = false;
+  output.m_missingInRow = 0;
+  const auto before = gpu.released;
+  Check(step(VA_STATUS_ERROR_DECODING_ERROR, 10) && gpu.released == before,
+        "with another driver a damaged picture is shown");
+}
+
 int main()
 {
   DecoderChecks();
   OutputChecks();
   TestFel();
+  MissingChecks();
   std::printf("VA sync: %u checks, %u failed\n", checks, errors);
   return errors ? 1 : 0;
 }

@@ -1,0 +1,1260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:51:49 +0000
+Subject: [PATCH] Dolby Vision: read faulty and unusual metadata for what it
+ means
+
+Pictures with two level 1 or two level 5 blocks, or a level 1 with its
+minimum above its maximum, were refused, and two seconds of them sent
+the film as HDR10. The first of two is sent now, and a level 1 that
+contradicts itself counts as none. Two equal trims no longer cancel each
+other, and trims that cross zero keep the precision of PQ.
+
+An active area that is measured late is kept, "Send L5 with zero
+margins" is a new choice for experts, and the grey ramp of the
+Low-Latency test stays on its 12-bit codes.
+---
+ .../resources/strings.po                      |   6 +
+ .../resource.language.en_gb/strings.po        |   5 +
+ system/settings/settings.xml                  |   1 +
+ tools/dvbridge/dvbridge_core.c                |  32 +++-
+ tools/dvbridge/dvbridge_core.h                |  18 ++-
+ tools/dvbridge/dvbridge_l5area.h              |   2 +-
+ tools/dvbridge/dvbridge_metadata.h            | 153 ++++++++++--------
+ tools/dvbridge/dvbridge_placebo.c             |  63 +++++++-
+ tools/dvbridge/dvbridge_render.c              | 107 +++++++++---
+ tools/dvbridge/dvbridge_trims.h               |  87 +++++++---
+ tools/dvbridge/mpv_dvbridge_cm4.h             |   5 +-
+ .../VideoRenderers/DVBridgeGLES.cpp           |  96 +++++------
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   3 +-
+ .../VideoRenderers/DVBridgeLayers.h           |   3 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   2 +-
+ xbmc/windowing/gbm/DVEngineSettings.h         |   4 +-
+ 16 files changed, 424 insertions(+), 163 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 733e080244f89383d1547b7a3deb7b3db606ac79..f0b1d28dca400f837ebb3030a17fe03294849744 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29202,6 +29202,12 @@ msgctxt "#62363"
+ msgid "Hades' own, none where the video has none"
+ msgstr ""
+ 
++#. Hades: value of setting "videoscreen.hadesdvl5form": keep L5 with zero offsets; translated in Estuary (#54384)
++#: system/settings/settings.xml
++msgctxt "#62364"
++msgid "Send L5 with zero margins"
++msgstr ""
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: heading of the question before the settings that change the picture from the film go back to their defaults; translated in Estuary (#54446)
+ msgctxt "#62420"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 157874b9416091b11a0f063696d8dc628b0ae750..e85bfedf2201d920b4da8dbba92c02808bde8a96 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -6440,6 +6440,11 @@ msgctxt "#54383"
+ msgid "Hades' own, none where the video has none"
+ msgstr ""
+ 
++#. Hades, value of setting "videoscreen.hadesdvl5form": keep L5 with zero offsets; the core string #62364
++msgctxt "#54384"
++msgid "Send L5 with zero margins"
++msgstr ""
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvnotrims on. A few words, the line has two
+ msgctxt "#54420"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 7553b3ae30352374f5119695f0cad275512ebb78..4ef497b1d01d319f171a7e9dfef3efb570223908 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5413,6 +5413,7 @@
+               <option label="62363">3</option> <!-- Hades' own, none made where the video has none -->
+               <option label="62353">1</option> <!-- the video's block as it is -->
+               <option label="62354">2</option> <!-- none, as licensed players send Dolby Vision TV-led -->
++              <option label="62364">4</option> <!-- send the usual blocks with zero offsets -->
+             </options>
+           </constraints>
+           <control type="spinner" format="string" />
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index da381b136687444cf18740db7bff9f466b7c4474..750326186b065e869e3168a97b3ea000dfd8cda5 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -122,16 +122,18 @@ _Static_assert(DVBRIDGE_BRIGHTER_OFF == DVBRIDGE_DV_BRIGHTER_OFF &&
+                    DVBRIDGE_BRIGHTER_MIDTONES == DVBRIDGE_DV_BRIGHTER_MIDTONES,
+                "the modes of more brightness");
+ _Static_assert(DVBRIDGE_L5_PLACED == DVBRIDGE_DV_L5_PLACED && DVBRIDGE_L5_AS_GIVEN == DVBRIDGE_DV_L5_AS_GIVEN &&
+-                   DVBRIDGE_L5_NONE == DVBRIDGE_DV_L5_NONE && DVBRIDGE_L5_UNMADE == DVBRIDGE_DV_L5_UNMADE,
++                   DVBRIDGE_L5_NONE == DVBRIDGE_DV_L5_NONE && DVBRIDGE_L5_UNMADE == DVBRIDGE_DV_L5_UNMADE &&
++                   DVBRIDGE_L5_ZERO == DVBRIDGE_DV_L5_ZERO,
+                "the forms of the level 5 block");
+ 
+ void dvbridge_set_form(struct dvbridge_context *context, int l5, unsigned form)
+ {
+     if (!context)
+         return;
+-    context->state.l5_form = l5 == DVBRIDGE_L5_AS_GIVEN || l5 == DVBRIDGE_L5_NONE || l5 == DVBRIDGE_L5_UNMADE
+-                                 ? (unsigned)l5
+-                                 : DVBRIDGE_DV_L5_PLACED;
++    context->state.l5_form =
++        l5 == DVBRIDGE_L5_AS_GIVEN || l5 == DVBRIDGE_L5_NONE || l5 == DVBRIDGE_L5_UNMADE || l5 == DVBRIDGE_L5_ZERO
++            ? (unsigned)l5
++            : DVBRIDGE_DV_L5_PLACED;
+     context->state.level_order = (form & DVBRIDGE_FORM_LEVEL_ORDER) != 0;
+     context->state.l254_zero = (form & DVBRIDGE_FORM_L254_ZERO) != 0;
+     context->state.l3_neutral = (form & DVBRIDGE_FORM_L3_NEUTRAL) != 0;
+@@ -365,7 +367,11 @@ bool dvbridge_commit(struct dvbridge_context *context, const struct dvbridge_can
+         candidate->revision != context->revision) return false;
+     /* Hades: a seek told after the candidate was prepared (dvbridge_seeked()) stays for the frames after it */
+     const bool seek = context->state.sub_seek && !candidate->before.sub_seek;
++    /* A readback can change or revoke either decision after prepare. Commit the frame's
++     * payload and history, but keep the latest measurements for subsequent frames. */
++    const struct dvbridge_l5_measurement measured = context->state.measured;
+     context->state = candidate->state;
++    context->state.measured = measured;
+     context->state.sub_seek = context->state.sub_seek || seek;
+     ++context->revision;
+     return true;
+@@ -385,6 +391,21 @@ bool dvbridge_active_area(const struct dvbridge_candidate *candidate, unsigned m
+     return true;
+ }
+ 
++bool dvbridge_l5_expanded(const struct dvbridge_candidate *candidate, const unsigned offsets[4])
++{
++    if (!candidate || !offsets || offsets[0] == DVBRIDGE_SENT_NO_L5 ||
++        candidate->state.l5_form == DVBRIDGE_DV_L5_ZERO || candidate->state.reading.l5_as_given)
++        return false;
++    /* The working raster includes padding to the right and below a 1080p output. */
++    unsigned placed[4];
++    memcpy(placed, candidate->state.margins, sizeof(placed));
++    dvbridge_dv_sent(&candidate->state, placed);
++    for (int i = 0; i < 4; i++)
++        if (offsets[i] < placed[i])
++            return true;
++    return false;
++}
++
+ unsigned dvbridge_cover_edges(const unsigned margins[4], const int box[4])
+ {
+     if (!margins || !box || box[2] <= box[0] || box[3] <= box[1])
+@@ -457,6 +478,9 @@ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+     reading->bright_l3 = r->bright_l3;
+     reading->bright_none = r->bright_none;
+     reading->l2_repeated = r->l2_repeated;
++    reading->l1_repeated = r->l1_repeated;
++    reading->l5_repeated = r->l5_repeated;
++    reading->l1_impossible = r->l1_impossible;
+     reading->cm40_auto = candidate->state.cm40_auto && candidate->state.cm40_auto_on;
+     reading->cm40_auto_source = candidate->state.cm40_auto_source;
+     reading->cm40_auto_revoked = candidate->state.cm40_auto_revoked;
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 86d5b9478af29be4562e47ec1adf44eeea912817..64fe4686f2d69f6db05056793ac96126cf5e9b52 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -157,7 +157,9 @@ void dvbridge_set_cm40(struct dvbridge_context *context, int mode, unsigned disp
+  * the RPU's active area where the picture is placed, edges taken out for what is drawn over the bars, a block of the
+  * place where the player adds bars), the same without that made block (DVBRIDGE_L5_UNMADE: none where the RPU has
+  * none, as the TV's own player), the RPU's as it is (DVBRIDGE_L5_AS_GIVEN), or none (DVBRIDGE_L5_NONE, as a
+- * licensed core sends in TV-led). form: DVBRIDGE_FORM_LEVEL_ORDER, the blocks in the order of their level;
++ * licensed core sends in TV-led). DVBRIDGE_L5_ZERO keeps the same blocks as PLACED and sends
++ * four zero offsets in each level 5 block. It never changes which rows or columns are blanked.
++ * form: DVBRIDGE_FORM_LEVEL_ORDER, the blocks in the order of their level;
+  * DVBRIDGE_FORM_L254_ZERO, level 254 with its dm_version_index 0; DVBRIDGE_FORM_L3_NEUTRAL, a level 3 block of no
+  * offsets added to an RPU of content mapping v2.9 for a display that reads v4.0. 0 and 0: as Hades sends them. Set and
+  * kept as dvbridge_set_trims(). */
+@@ -166,6 +168,7 @@ void dvbridge_set_cm40(struct dvbridge_context *context, int mode, unsigned disp
+ #define DVBRIDGE_L5_AS_GIVEN 1
+ #define DVBRIDGE_L5_NONE 2
+ #define DVBRIDGE_L5_UNMADE 3
++#define DVBRIDGE_L5_ZERO 4
+ #define DVBRIDGE_FORM_LEVEL_ORDER 1u
+ #define DVBRIDGE_FORM_L254_ZERO 2u
+ #define DVBRIDGE_FORM_L3_NEUTRAL 4u
+@@ -297,9 +300,16 @@ int dvbridge_sent_blocks(const struct dvbridge_candidate *candidate, uint8_t *le
+ int dvbridge_sent_detail(const struct dvbridge_candidate *candidate, uint8_t *levels,
+                          unsigned max, unsigned l5[4], int l1[3]);
+ 
++/* True if the serialized level 5 covers more of the output than the placed film
++ * because something was drawn over a bar, including a held subtitle area. */
++bool dvbridge_l5_expanded(const struct dvbridge_candidate *candidate, const unsigned offsets[4]);
++
+ /* Hades: a level 2 block for a target that one before it is for is left out, the first sent (l2_repeated below);
+  * before, the frame was refused */
+ #define DVBRIDGE_L2_REPEATED 1
++/* Hades: so are a second level 1 block and a second level 5 block; and a level 1 block that contradicts itself is as
++ * none (l1_repeated, l5_repeated and l1_impossible below) */
++#define DVBRIDGE_L1_L5_FIRST 1
+ /* Hades: how the metadata of the candidate was read, for the log. */
+ struct dvbridge_reading {
+     /* The level 5 offsets were read as those of a 3840x2160 master that the picture was cropped
+@@ -312,7 +322,7 @@ struct dvbridge_reading {
+     unsigned l5[4];       /* left, right, top, bottom offsets of the level 5 block (0: none) */
+     unsigned as_given[4]; /* ... as offsets of the picture, in the raster; 0 when they do not fit */
+     unsigned margins[4];  /* the margins taken */
+-    /* Hades: the level 5 offsets were left aside for the video, and why (dvbridge_dv_l5() in dvbridge_metadata.h);
++    /* Hades: the level 5 offsets were left aside for this frame, and why (dvbridge_dv_l5() in dvbridge_metadata.h);
+      * NULL when they were not */
+     const char *l5_ignored;
+     /* Hades: the metadata have no level 5 block and the picture fills the raster: the display is sent none
+@@ -370,6 +380,10 @@ struct dvbridge_reading {
+     /* Hades: level 2 blocks left out of this frame because one before them is for the same target (ETSI TS 103 572
+      * 4.3 allows no two): the first of them is sent, as a licensed decoder applies it */
+     unsigned l2_repeated;
++    /* Hades: level 1 and level 5 blocks left out of this frame because one of their level goes before them; and its
++     * level 1 block has its minimum above its maximum: none was sent, as if the metadata had none (6.2.2; l1_made) */
++    unsigned l1_repeated, l5_repeated;
++    bool l1_impossible;
+     unsigned packets;     /* transport packets of the payload */
+     bool scene_refresh;   /* the frame refreshes the scene */
+     unsigned metadata_id;
+diff --git a/tools/dvbridge/dvbridge_l5area.h b/tools/dvbridge/dvbridge_l5area.h
+index c29d1f65deb3e4dc57ee40581a97b9751d1fdf2c..63c007bbf5b8a4f9926f381683c270956578d7fa 100644
+--- a/tools/dvbridge/dvbridge_l5area.h
++++ b/tools/dvbridge/dvbridge_l5area.h
+@@ -23,7 +23,7 @@ extern "C" {
+  * metadata, bytes: the AVDOVIMetadata of the picture as FFmpeg gives it (checked by dvbridge_dv_readable() before
+  * anything is read); width, height: the picture's size in samples.
+  * of_picture: the offsets are read as offsets of the picture wherever they fit it, as the serializer reads them for a
+- * video whose pictures a measurement found that way (dvbridge_dv::l5_picture in dvbridge_metadata.h); false: the
++ * video whose pictures a measurement found that way (dvbridge_l5_measurement::l5_picture); false: the
+  * smaller of the two margins, as for any other video.
+  * Returns NULL, with area holding the active area (left, top, right, bottom, in samples of the picture, right and
+  * bottom excluded), or why there is none, a fixed text: the metadata cannot be read, the picture is of a size the
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 44ac0a27c7b0028b0b9185a45d86f58fe4da276d..d5981c3baa1b1f4b10752a486ef357331b1e3f6b 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -37,11 +37,11 @@ struct dvbridge_dv_reading {
+     bool l5_master;
+     /* Hades: the level 5 offsets were read as offsets of the picture where the reading of a 3840x2160 master would
+      * have made smaller margins: a measurement of the video's pictures found the band between the two readings black
+-     * (dvbridge_dv::l5_picture) */
++     * (dvbridge_l5_measurement::l5_picture) */
+     bool l5_picture;
+     unsigned l5[4];       /* the offsets of the level 5 block: left, right, top, bottom */
+     unsigned as_given[4]; /* the margins they make as offsets of the picture; 0 when they do not fit it */
+-    /* Hades: the level 5 offsets were left aside for the video, and why (dvbridge_dv_l5()); NULL when not */
++    /* Hades: the level 5 offsets were left aside for this frame, and why (dvbridge_dv_l5()); NULL when not */
+     const char *l5_ignored;
+     /* Hades: the metadata have no level 5 block and the picture fills the raster: none is sent
+      * (dvbridge_dv_made_area()) */
+@@ -86,6 +86,30 @@ struct dvbridge_dv_reading {
+     /* Hades: level 2 blocks for a target that a level 2 block before them is for, which ETSI TS 103 572 4.3 does not
+      * allow: left out, the first sent (dvbridge_dv_metadata()); how many in this frame */
+     unsigned l2_repeated;
++    /* Hades: ... and level 1 and level 5 blocks after the first of their level, which every reader of the metadata
++     * takes: left out; and a level 1 block whose minimum is above its maximum, which describes no scene: the frame
++     * goes as one without a level 1 block (6.2.2) */
++    unsigned l1_repeated, l5_repeated;
++    bool l1_impossible;
++};
++
++/* A measurement applies to a video. A prepared frame sees a snapshot of it. */
++struct dvbridge_l5_measurement {
++    /* Hades: the level 5 offsets of the video l5_ignored_video (cm40_video when it was decided) are left aside, and
++     * why (a fixed text): they cannot describe its pictures (dvbridge_dv_l5()). Kept through dvbridge_dv_restart(),
++     * as the decision of the content mapping v4.0 is: it is of the video. */
++    bool l5_ignored;
++    unsigned l5_ignored_video;
++    unsigned l5_ignored_offsets[4]; /* (Hades: the value of the offsets left aside) */
++    const char *l5_ignored_why;
++    /* Hades: the level 5 offsets of the video l5_picture_video (cm40_video when it was decided) are read as offsets of
++     * its picture, as ETSI GS CCM 001 V1.1.1 has them (6.2.2: the active area "in terms of a rectangular region" of the
++     * picture), where the reading of a 3840x2160 master (dvbridge_dv_margins()) would make smaller margins: a
++     * measurement found the band between the two readings black in the video's pictures, with picture next to it, and
++     * never picture across it (dvbridge_l5check.h). What the offsets are counted in is the RPU's, so the decision is of
++     * the video, for every value of its offsets, and kept through dvbridge_dv_restart(). */
++    bool l5_picture;
++    unsigned l5_picture_video;
+ };
+ 
+ /* The state of the serializer of one output: the payload of 6.2 and the packets of 6.3 made from it. */
+@@ -248,21 +272,7 @@ struct dvbridge_dv {
+      * Vision for the menus), which make no decision and take back none. */
+     unsigned cm40_video;
+     bool cm40_menus;
+-    /* Hades: the level 5 offsets of the video l5_ignored_video (cm40_video when it was decided) are left aside, and
+-     * why (a fixed text): they cannot describe its pictures (dvbridge_dv_l5()). Kept through dvbridge_dv_restart(),
+-     * as the decision of the content mapping v4.0 is: it is of the video. */
+-    bool l5_ignored;
+-    unsigned l5_ignored_video;
+-    unsigned l5_ignored_offsets[4]; /* (Hades: the value of the offsets left aside) */
+-    const char *l5_ignored_why;
+-    /* Hades: the level 5 offsets of the video l5_picture_video (cm40_video when it was decided) are read as offsets of
+-     * its picture, as ETSI GS CCM 001 V1.1.1 has them (6.2.2: the active area "in terms of a rectangular region" of the
+-     * picture), where the reading of a 3840x2160 master (dvbridge_dv_margins()) would make smaller margins: a
+-     * measurement found the band between the two readings black in the video's pictures, with picture next to it, and
+-     * never picture across it (dvbridge_l5check.h). What the offsets are counted in is the RPU's, so the decision is of
+-     * the video, for every value of its offsets, and kept through dvbridge_dv_restart(). */
+-    bool l5_picture;
+-    unsigned l5_picture_video;
++    struct dvbridge_l5_measurement measured;
+     /* Hades: the form of the metadata, to compare on a display with what a licensed player sends (dvbridge_set_form();
+      * what a licensed core sends was read on an Amlogic player with Dolby's own core, IDK 2.6, in TV-led output, five
+      * films, read on 2026-11-24). All 0, the default of the serializer: as Hades sends them. Kept
+@@ -279,7 +289,8 @@ struct dvbridge_dv {
+      *    the TV's own player and the patched OPPO send for such an RPU; fandangos measured on an LG C1 and a Hisense
+      *    that without a level 5 block a TV leaves a positive lift of the level 2 trims aside, and with one applies it
+      *    inside the area (CroqueMr/libreelec-CB1#212). The blanking margins of the transport, what the renderer
+-     *    paints black, are the same with the four.
++     *    paints black, stay the same with every form. DVBRIDGE_DV_L5_ZERO follows PLACED when deciding
++     *    whether to send the block, but always signals the whole picture when it does.
+      *  - level_order: the blocks in the order of their level (1, 2, 3, 4, 5, 8, 9, 10, 11, 254, those of one level
+      *    in the RPU's order), as the licensed core sent them, in place of the order of an RPU (the v2.9 part, then the
+      *    v4.0 part). ETSI GS CCM 001 V1.1.1 6.2.2 orders levels 1, 2 and 5 only (a level 5 block after at least one
+@@ -342,6 +353,7 @@ struct dvbridge_dv {
+ #define DVBRIDGE_DV_L5_AS_GIVEN 1
+ #define DVBRIDGE_DV_L5_NONE 2
+ #define DVBRIDGE_DV_L5_UNMADE 3
++#define DVBRIDGE_DV_L5_ZERO 4
+ /* Hades: how long an edge of the active area sent stays taken out after the last frame that had
+  * something drawn over the bars beyond it: 2 s of the video. The lines of subtitles in a bar, and an
+  * OSD that is shown again, come and go within it: the area sent changes once when they come and once
+@@ -558,7 +570,7 @@ static inline bool dvbridge_dv_margins(struct dvbridge_dv *d, unsigned l, unsign
+     const bool master = l < 3840 && r < 3840 - l && t < 2160 && b < 2160 - t;
+     DV_REFUSE(fits || master, none);
+     /* Hades: offsets of the picture, as measured for its video (l5_picture), where they fit it */
+-    const bool picture = fits && d->l5_picture && d->l5_picture_video == d->cm40_video;
++    const bool picture = fits && d->measured.l5_picture && d->measured.l5_picture_video == d->cm40_video;
+     unsigned m[4];
+     if (master) {
+         const double s = fmin(3840.0 / w, 2160.0 / h);
+@@ -594,17 +606,17 @@ static inline bool dvbridge_dv_margins(struct dvbridge_dv *d, unsigned l, unsign
+ static inline void dvbridge_dv_l5_of_picture(struct dvbridge_dv *d, unsigned video, bool on)
+ {
+     if (on) {
+-        d->l5_picture = true;
+-        d->l5_picture_video = video;
+-    } else if (d->l5_picture && d->l5_picture_video == video)
+-        d->l5_picture = false;
++        d->measured.l5_picture = true;
++        d->measured.l5_picture_video = video;
++    } else if (d->measured.l5_picture && d->measured.l5_picture_video == video)
++        d->measured.l5_picture = false;
+ }
+ /* Hades: the level 5 offsets offsets (left, right, top, bottom, as the RPU gives them) of the video that a frame is of
+  * (cm40_video) are left aside */
+ static inline bool dvbridge_dv_l5_ignored(const struct dvbridge_dv *d, const unsigned offsets[4])
+ {
+-    return d->l5_ignored && d->l5_ignored_video == d->cm40_video &&
+-           !memcmp(d->l5_ignored_offsets, offsets, sizeof(d->l5_ignored_offsets));
++    return d->measured.l5_ignored && d->measured.l5_ignored_video == d->cm40_video &&
++           !memcmp(d->measured.l5_ignored_offsets, offsets, sizeof(d->measured.l5_ignored_offsets));
+ }
+ /* Hades: these level 5 offsets of video (dvbridge_cm40_video_of()) are left aside from the next frame on, while they
+  * come; why: a fixed text, for the log; NULL: they are taken again (where they are the ones left aside). Where a level 5
+@@ -618,15 +630,15 @@ static inline void dvbridge_dv_ignore_l5_of(struct dvbridge_dv *d, unsigned vide
+                                             const char *why)
+ {
+     if (!why) {
+-        if (d->l5_ignored && d->l5_ignored_video == video &&
+-            !memcmp(d->l5_ignored_offsets, offsets, sizeof(d->l5_ignored_offsets)))
+-            d->l5_ignored = false;
++        if (d->measured.l5_ignored && d->measured.l5_ignored_video == video &&
++            !memcmp(d->measured.l5_ignored_offsets, offsets, sizeof(d->measured.l5_ignored_offsets)))
++            d->measured.l5_ignored = false;
+         return;
+     }
+-    d->l5_ignored = true;
+-    d->l5_ignored_video = video;
+-    memcpy(d->l5_ignored_offsets, offsets, sizeof(d->l5_ignored_offsets));
+-    d->l5_ignored_why = why;
++    d->measured.l5_ignored = true;
++    d->measured.l5_ignored_video = video;
++    memcpy(d->measured.l5_ignored_offsets, offsets, sizeof(d->measured.l5_ignored_offsets));
++    d->measured.l5_ignored_why = why;
+ }
+ /* Hades: the blanking margins of a frame and the level 5 values sent from its level 5 offsets, as
+  * dvbridge_dv_margins() reads them; or, where they are left aside for its video (dvbridge_dv_l5_ignored()), from the
+@@ -640,21 +652,24 @@ static inline bool dvbridge_dv_l5(struct dvbridge_dv *d, unsigned l, unsigned r,
+ {
+     d->reading.l5_ignored = NULL;
+     const unsigned offsets[4] = {l, r, t, b};
++    const char *ignored = d->measured.l5_ignored_why;
+     if (!dvbridge_dv_l5_ignored(d, offsets)) {
+         if (dvbridge_dv_margins(d, l, r, t, b, v))
+             return true;
+         /* (any other refusal stands) */
+         if (!d->refused || strcmp(d->refused, DVBRIDGE_DV_L5_NO_PICTURE))
+             return false;
+-        dvbridge_dv_ignore_l5_of(d, d->cm40_video, offsets,
+-                                 "they fit no reading of the picture: more bars than it has, as offsets of the "
+-                                 "picture and as those of a 3840x2160 master");
++        /* A view can miss the entire active area. Use the place for this frame only.
++         * A geometry failure is not evidence about the bars of the video. */
++        ignored = d->has_view ? "the active area does not fit the current view" :
++                  "they fit no reading of the picture: more bars than it has, as offsets of the "
++                  "picture and as those of a 3840x2160 master";
+     }
+     if (!dvbridge_dv_margins(d, 0, 0, 0, 0, v))
+         return false; /* (d->refused says why) */
+     memcpy(d->reading.l5, offsets, sizeof(offsets));
+     d->reading.l5_master = false;
+-    d->reading.l5_ignored = d->l5_ignored_why;
++    d->reading.l5_ignored = ignored;
+     d->refused = NULL;
+     return true;
+ }
+@@ -734,15 +749,7 @@ static inline void dvbridge_dv_restart(struct dvbridge_dv *d)
+     const bool cm40_auto_decided = d->cm40_auto_decided, cm40_auto_on = d->cm40_auto_on,
+                cm40_auto_revoked = d->cm40_auto_revoked, cm40_menus = d->cm40_menus;
+     const unsigned cm40_auto_source = d->cm40_auto_source, cm40_video = d->cm40_video;
+-    /* (Hades: and the level 5 offsets left aside for a video: dvbridge_dv_l5()) */
+-    const bool l5_ignored = d->l5_ignored;
+-    const unsigned l5_ignored_video = d->l5_ignored_video;
+-    unsigned l5_ignored_offsets[4];
+-    memcpy(l5_ignored_offsets, d->l5_ignored_offsets, sizeof(l5_ignored_offsets));
+-    const char *l5_ignored_why = d->l5_ignored_why;
+-    /* (Hades: and the reading of the offsets measured for a video: dvbridge_dv_l5_of_picture()) */
+-    const bool l5_picture = d->l5_picture;
+-    const unsigned l5_picture_video = d->l5_picture_video;
++    const struct dvbridge_l5_measurement measured = d->measured;
+     /* (Hades: and the form of the metadata, which is the user's) */
+     const unsigned l5_form = d->l5_form;
+     const bool level_order = d->level_order, l254_zero = d->l254_zero, l3_neutral = d->l3_neutral;
+@@ -758,12 +765,7 @@ static inline void dvbridge_dv_restart(struct dvbridge_dv *d)
+     d->l254_zero = l254_zero;
+     d->l3_neutral = l3_neutral;
+     d->black_step = black_step;
+-    d->l5_picture = l5_picture;
+-    d->l5_picture_video = l5_picture_video;
+-    d->l5_ignored = l5_ignored;
+-    d->l5_ignored_video = l5_ignored_video;
+-    memcpy(d->l5_ignored_offsets, l5_ignored_offsets, sizeof(l5_ignored_offsets));
+-    d->l5_ignored_why = l5_ignored_why;
++    d->measured = measured;
+     d->cm40_auto_decided = cm40_auto_decided;
+     d->cm40_auto_on = cm40_auto_on;
+     d->cm40_auto_revoked = cm40_auto_revoked;
+@@ -851,6 +853,13 @@ static inline void dvbridge_dv_sent(const struct dvbridge_dv *d, unsigned v[4])
+     for (int i = 0; i < 2; i++)
+         v[2 * i + 1] -= v[2 * i + 1] < d->beyond[i] ? v[2 * i + 1] : d->beyond[i];
+ }
++/* Apply the display's preference only to outgoing offsets. The physical margins and
++ * the choice to send a block have already been made from the unmodified area. */
++static inline void dvbridge_dv_wire_area(const struct dvbridge_dv *d, unsigned v[4], const unsigned taken[4])
++{
++    for (int j = 0; j < 4; j++)
++        v[j] = d->l5_form == DVBRIDGE_DV_L5_ZERO ? 0u : dvbridge_dv_reached(v[j], taken[j]);
++}
+ /* Hades: the level 5 block made for the raster, where the metadata have none: the place of the
+  * picture (dvbridge_dv_margins() of no offsets), each edge drawn over beyond taken out over its
+  * bar as far as taken says (dvbridge_dv_reached()).
+@@ -881,12 +890,11 @@ static inline bool dvbridge_dv_made_area(struct dvbridge_dv *d, const unsigned t
+     }
+     /* Hades: a block of the place is Hades' own (l5_form): the RPU has none to send as it is, none is made, or none
+      * is sent */
+-    if (d->l5_form != DVBRIDGE_DV_L5_PLACED) {
++    if (d->l5_form != DVBRIDGE_DV_L5_PLACED && d->l5_form != DVBRIDGE_DV_L5_ZERO) {
+         d->reading.l5_left_out = true;
+         return true;
+     }
+-    for (int j = 0; j < 4; j++)
+-        v[j] = dvbridge_dv_reached(v[j], taken[j]); /* Hades: taken out to what is drawn over the bars */
++    dvbridge_dv_wire_area(d, v, taken);
+     DV_REFUSE(d->size + 13 <= DVBRIDGE_DV_MAX_PAYLOAD,
+               "the content mapping v2.9 part alone is over 512 bytes");
+     /* Hades: a level 5 block follows a level 1 or 2 block (6.2.2): one of the inferred values where there is none */
+@@ -1065,8 +1073,12 @@ static inline bool dvbridge_dv_brighter(struct dvbridge_dv *d, const AVDOVIMetad
+         return false;
+     }
+     unsigned mn = b1->l1.min_pq, mx = b1->l1.max_pq, av = b1->l1.avg_pq;
+-    if (mn > 4095u || mx > 4095u || av > 4095u || mn > mx)
++    if (mn > 4095u || mx > 4095u || av > 4095u)
+         return false; /* (refused by the serializer) */
++    if (mn > mx) { /* (sent as none) */
++        d->reading.bright_none = "the frame's level 1 block has its minimum above its maximum";
++        return false;
++    }
+     /* (as the level 1 block is sent: Hades' own metadata at most the source display) */
+     if (d->own_metadata) {
+         const unsigned top = c->source_max_pq < 2081 ? 2081 : c->source_max_pq;
+@@ -1257,7 +1269,8 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     d->reading.bright_left_out = 0;
+     d->reading.bright_l3 = false;
+     d->reading.bright_none = NULL;
+-    d->reading.l2_repeated = 0;
++    d->reading.l2_repeated = d->reading.l1_repeated = d->reading.l5_repeated = 0;
++    d->reading.l1_impossible = false;
+     /* 6.2.1 table 3: dm_metadata() */
+     d->size = 0;
+     d->payload[d->size++] = 0; /* reserved_0x00_8bits */
+@@ -1377,7 +1390,6 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+          * RPU's own goes: at the end of the v2.9 part, before the first block of the v4.0 part. (It
+          * went after the v4.0 part, an order that no RPU has.) */
+         if (!area && order[i] >= 256) {
+-            DV_REFUSE(l1 <= 1, "two level 1 blocks");
+             if (!dvbridge_dv_made_area(d, taken, count_pos, l12 ? NULL : c))
+                 return false; /* (d->refused says why) */
+             area++;
+@@ -1395,9 +1407,20 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+         }
+         switch (e->level) {
+         case 1: /* 6.2.1 table 5: content range */
+-            DV_REFUSE(!area, "a level 1 block after the level 5 one"); l1++; l12++; n = 3;
++            DV_REFUSE(!area, "a level 1 block after the level 5 one");
++            /* Hades: the first is the one that counts, as av_dovi_find_level() has it for every other reader, and
++             * one that contradicts itself is none. The frame was refused, and two seconds of such frames ended
++             * native output for the video. */
++            if (l1 || d->reading.l1_impossible) {
++                d->reading.l1_repeated++;
++                continue;
++            }
++            if (e->l1.min_pq > e->l1.max_pq) {
++                d->reading.l1_impossible = true;
++                continue;
++            }
++            l1++; l12++; n = 3;
+             v[0] = e->l1.min_pq; v[1] = e->l1.max_pq; v[2] = e->l1.avg_pq;
+-            DV_REFUSE(v[0] <= v[1], "a level 1 block whose minimum is above its maximum");
+             /* Hades: Hades' own metadata, at most the source display (dvbridge_dv::own_metadata) */
+             if (d->own_metadata) {
+                 const unsigned top = c->source_max_pq < 2081 ? 2081 : c->source_max_pq;
+@@ -1447,16 +1470,17 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             break;
+         }
+         case 5: /* active area */
++            if (area) { /* Hades: the first counts, as with level 1 */
++                d->reading.l5_repeated++;
++                continue;
++            }
+             area++; n = 4;
+-            DV_REFUSE(area == 1, "two level 5 blocks");
+-            DV_REFUSE(l1 <= 1, "two level 1 blocks");
+             if (!dvbridge_dv_l5(d, e->l5.left_offset, e->l5.right_offset, e->l5.top_offset,
+                                 e->l5.bottom_offset, v))
+                 return false; /* (d->refused says why) */
+             memcpy(d->margins, v, sizeof(d->margins));
+             dvbridge_dv_sent(d, v);
+-            for (int j = 0; j < 4; j++)
+-                v[j] = dvbridge_dv_reached(v[j], taken[j]); /* Hades: taken out to what is drawn over the bars */
++            dvbridge_dv_wire_area(d, v, taken);
+             /* Hades: the form of the level 5 block (l5_form): none, or the RPU's as it is (the margins stay those
+              * above) */
+             if (d->l5_form == DVBRIDGE_DV_L5_NONE) {
+@@ -1584,8 +1608,7 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             dvbridge_dv_u16(d, v[j]);
+         d->payload[count_pos]++;
+     }
+-    DV_REFUSE(l1 <= 1, "two level 1 blocks");
+-    d->reading.l1_none = !l1;
++    d->reading.l1_none = !l1 && !d->reading.l1_impossible;
+     if (black_l2 && l1 == 1 && !area)
+         dvbridge_dv_black_l2(d, count_pos);
+     /* Hades: a black step that moved nothing and added nothing: why (kodi.log says it) */
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index c151e767fe2ef63ad073fbeea676fb17a1bb1786..df3cdf85ee510c34213beff6e94bc692f384b5ce 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -813,6 +813,62 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+     return true;
+ }
+ 
++/* Hades: the original CM v4.0 fields let us compare a pair without losing the
++ * optional vectors, the white point or any bit of an explicit primary. Reject
++ * incomplete records and disagreements with the fields used for mapping. */
++static int clip_fields(const AVDOVIDmData *e, uint8_t fields[32])
++{
++    if (e->dvbridge_raw_magic != 0x41424456)
++        return 0;
++    const int n = dvbridge_cm4_wire(e->level, e->dvbridge_original_bytes, e->dvbridge_original_length, fields);
++    if (e->level == 10) {
++        if (n < 6 || fields[0] != e->l10.target_display_index ||
++            (fields[1] * 256u + fields[2]) != e->l10.target_max_pq ||
++            (fields[3] * 256u + fields[4]) != e->l10.target_min_pq ||
++            fields[5] != e->l10.target_primary_index || e->l10.target_max_pq <= e->l10.target_min_pq)
++            return 0;
++    } else {
++        if (e->level != 8 || n < 17 || fields[0] != e->l8.target_display_index)
++            return 0;
++        const unsigned codes[] = {e->l8.trim_slope, e->l8.trim_offset, e->l8.trim_power, e->l8.trim_chroma_weight,
++                                  e->l8.trim_saturation_gain, e->l8.ms_weight, e->l8.target_mid_contrast, e->l8.clip_trim};
++        for (unsigned i = 0; i < 8; ++i)
++            if (fields[1 + 2*i] * 256u + fields[2 + 2*i] != codes[i])
++                return 0;
++    }
++    return n;
++}
++
++/* The index names the destination. Only skip it where all the other fields
++ * agree and every definition of those indices gives the same destination.
++ * A preset on its own can only match itself. Never touch the transmitted blocks. */
++static bool same_clip(const AVDOVIMetadata *m, const AVDOVIDmData *a, const AVDOVIDmData *b)
++{
++    uint8_t first[32], other[32];
++    const int n = clip_fields(a, first);
++    if (!n || clip_fields(b, other) != n || memcmp(first + 1, other + 1, n - 1))
++        return false;
++
++    const unsigned x = a->l8.target_display_index, y = b->l8.target_display_index;
++    bool have_x = false, have_y = false;
++    int known = 0;
++    for (int i = 0; i < m->num_ext_blocks; ++i) {
++        const AVDOVIDmData *t = av_dovi_get_ext(m, i);
++        if (t->level != 10 || (t->l10.target_display_index != x && t->l10.target_display_index != y))
++            continue;
++        const int size = clip_fields(t, other);
++        if (!size || (known && (size != known || memcmp(first + 1, other + 1, size - 1))))
++            return false;
++        if (!known) {
++            known = size;
++            memcpy(first, other, size);
++        }
++        have_x |= t->l10.target_display_index == x;
++        have_y |= t->l10.target_display_index == y;
++    }
++    return known ? have_x && have_y : x == y;
++}
++
+ /* Hades: the level 8 blocks whose clip trims a display of the peak `peak` (cd/m2) takes, and the share of each that
+  * it takes, as dvbridge_trims.h says, in metadata of content mapping v4.0 (a level 254 block); targets are compared
+  * as 12-bit PQ codes, as the trims compare them, T the display's:
+@@ -821,7 +877,7 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+  *   (Tu - T) / (Tu - Tb) of the block below and (T - Tb) / (Tu - Tb) of the block above; with no block above, the
+  *   source's peak S (source_max_pq) is the top of the blend and has no clip of its own: (S - T) / (S - Tb) of the
+  *   block below; with no block below, the block above whole.
+- * None (0) where it was not measured: a level 8 block whose target is not known, two blocks of the nearest target
++ * None (0) where it was not measured: a level 8 block whose target is not known, distinct blocks tied for nearest
+  * on one side, a source no brighter than the display or than the block above. The blocks taken in block[], their
+  * shares in weight[]; returns how many (0 to 2), and the picture is mapped as without it where none. */
+ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *block[2],
+@@ -848,6 +904,11 @@ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *
+             unknown = true;
+             continue;
+         }
++        /* A second copy of the same neighbor adds no choice. Keep a real tie,
++         * including a one-code difference, for the ambiguity check below. */
++        if ((below && target == below_target && same_clip(m, below, e)) ||
++            (above && target == above_target && same_clip(m, above, e)))
++            continue;
+         const unsigned distance = target > want ? target - want : want - target;
+         if (distance <= 1) {
+             if (!own) {
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 6b713701984cce37c3b023f2d221c5f0a1fecb67..ce8a1233a264392e0a3ba10aa31ff3bb0bf23711 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -532,7 +532,7 @@ struct active_mask {
+      * has written what is outside the active picture; and a picture that fills the raster packed the same way */
+     bool packed, whole;
+     float peak;
+-    uint32_t pattern;
++    const struct dvbridge_hdr10_mapping *pattern;
+     float black;
+     /* Hades: Low-Latency: the 3D LUT of the display after that (NULL: none), the GPU object of its table, and
+      * whether it was put in the shader (dvbridge_render_set_lut()) */
+@@ -710,11 +710,14 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+      * (a) When skip_inactive_area() ran in this shader, the packet words and
+      * their count are those that it declared here when it wrote the
+      * bars (bars_written_in_this_shader() makes sure of that), not uploaded a
+-     * second time: then only the active area is declared.
++     * second time. The bars stay black, so the early hook never declares
++     * dv_lift. The active picture still needs it when lift is enabled.
+      */
+     const struct pl_shader_var vars[5] = {
+         /* The active picture on the raster: x0, y0, x1, y1. */
+         { .var = pl_var_vec4("active_area"), .data = mask->rect, .dynamic = true },
++        /* Hades: the black lifted, in luma codes (0: not). */
++        { .var = pl_var_uint("dv_lift"), .data = &mask->lift, .dynamic = true },
+         /* The 512 packet words (16 packets of 32), as uvec4 dv_words[128]. */
+         {
+             .var = {
+@@ -729,8 +732,6 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         },
+         /* The number of packets. */
+         { .var = pl_var_uint("dv_count"), .data = &mask->count, .dynamic = true },
+-        /* Hades: the black lifted, in luma codes (0: not). */
+-        { .var = pl_var_uint("dv_lift"), .data = &mask->lift, .dynamic = true },
+         /* Hades: more brightness, its curve in luma codes (0 0 0: none). */
+         {
+             .var = {.name = "dv_bright", .type = PL_VAR_UINT, .dim_v = 3, .dim_m = 1, .dim_a = 1},
+@@ -870,7 +871,7 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         .input = PL_SHADER_SIG_COLOR,
+         .output = PL_SHADER_SIG_COLOR,
+         .variables = vars,
+-        .num_variables = mask->early_mask ? 1 : 5,
++        .num_variables = mask->early_mask ? (mask->lift ? 2 : 1) : 5,
+     };
+ 
+     mask->failed = mask->failed ||
+@@ -893,7 +894,7 @@ static void trim_variables(struct trim_pass *t, struct pl_shader_var *v)
+     v[6] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from0"), .data = &t->v.from[0], .dynamic = true};
+     v[7] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from1"), .data = &t->v.from[3], .dynamic = true};
+     v[8] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from2"), .data = &t->v.from[6], .dynamic = true};
+-    v[9] = (struct pl_shader_var){.var = pl_var_vec2("dvbridge_trim_c"), .data = t->v.c, .dynamic = true};
++    v[9] = (struct pl_shader_var){.var = pl_var_vec4("dvbridge_trim_c"), .data = t->v.c, .dynamic = true};
+     v[10] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms0"), .data = &t->v.lms[0], .dynamic = true};
+     v[11] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms1"), .data = &t->v.lms[3], .dynamic = true};
+     v[12] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms2"), .data = &t->v.lms[6], .dynamic = true};
+@@ -955,6 +956,31 @@ static const char ll_pattern_header[] =
+     "    color.rgb = (e + rise) * dvbridge_peak;\n"                                        \
+     "}\n"
+ 
++/* A reference ramp for the display's own 12-bit input. Generate the prescribed levels once
++ * per column from the luminances, without the intermediate rounding of the peak, the black
++ * and the lift in the shader. A 3D LUT needs the continuous input instead.
++ *
++ * The slope of t * peak + black * (1 - t)^p is between zero and peak (p = min(4, peak/black)).
++ * Even at PQ 1 that is less than a code per column (3504 / 3839). Store the first code of
++ * each 16 columns and one bit per increment: 60 uvec4s for the whole row. */
++static void ll_ramp(const struct dvbridge_hdr10_mapping *mapping, uint32_t words[240])
++{
++    const double peak = dvbridge_trim_nits_to_pq(mapping->peak);
++    const double black = mapping->black > 0.0f ? dvbridge_trim_nits_to_pq(mapping->black) : 0.0;
++    const double power = black > 0.25 * peak ? peak / black : 4.0;
++    unsigned previous = 0;
++    for (unsigned x = 0; x < 3840; ++x) {
++        const double t = x / 3839.0, f = 1.0 - t;
++        const double level = peak * t + black * (power == 4.0 ? f * f * f * f : pow(f, power));
++        const unsigned code = (unsigned)(3504.0 * level + 0.5);
++        if (!(x & 15u))
++            words[x / 16] = code << 16;
++        else if (code > previous)
++            words[x / 16] |= 1u << ((x & 15u) - 1u);
++        previous = code;
++    }
++}
++
+ /* Hades: the output hook of a Low-Latency render (dvbridge_render_set_low_latency()): the area outside
+  * the active picture black, as mask_active_area() writes it; the test pattern in place of the picture
+  * where it is asked for; and nothing above the peak of the display (in PQ), as the picture that goes out
+@@ -977,7 +1003,7 @@ static const char ll_pattern_header[] =
+  * composed way, and in a target written directly the rows of a window, the last one first. */
+ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struct pl_hook_params *p)
+ {
+-    struct pl_shader_var vars[] = {
++    struct pl_shader_var vars[4] = {
+         {.var = pl_var_vec4("dvbridge_active"), .data = mask->rect, .dynamic = true},
+         {.var = pl_var_float("dvbridge_peak"), .data = &mask->peak, .dynamic = true},
+         {.var = pl_var_float("dvbridge_black"), .data = &mask->black, .dynamic = true}};
+@@ -989,13 +1015,45 @@ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struc
+                                         : NULL;
+     /* Hades: the steps that are on, no other: the pattern and the lift are not asked for at a pixel while they are
+      * off */
+-    const bool pattern = mask->pattern != 0u, lift = mask->black > 0.0f;
+-    char body[2048];
+-    snprintf(body, sizeof body, "vec2 dvbridge_at = DVBRIDGE_LL_AT;\nbool dvbridge_bar = %s;\n%s%s%s%s%s",
+-             bar ? bar : "false", bar ? "if(dvbridge_bar) color = vec4(0.0, 0.0, 0.0, 1.0);\n" : "",
+-             pattern ? "color.rgb = dvbridge_ll_pattern(dvbridge_at, dvbridge_peak);\n" : "",
+-             lift && !pattern && bar ? "if(!dvbridge_bar)\n" : "", lift ? DISPLAY_BLACK_LIFT : "",
+-             "color = vec4(min(clamp(color.rgb, 0.0, 1.0), vec3(dvbridge_peak)), " PICTURE_ALPHA ");");
++    const bool pattern = mask->pattern != NULL, lift = mask->black > 0.0f;
++    const bool ramp = pattern && !mask->lut;
++    uint32_t levels[240];
++    if (ramp) {
++        ll_ramp(mask->pattern, levels);
++        vars[3] = (struct pl_shader_var){
++            .var = {.name = "dvbridge_ramp", .type = PL_VAR_UINT, .dim_v = 4, .dim_m = 1, .dim_a = 60},
++            .data = levels, .dynamic = true};
++    }
++    /* Keep the continuous grey for GUI blending, inside the interval of its reference
++     * code. Leave 16 binary32 unit roundoffs at full 12-bit scale (4096 * 16 * 2^-24)
++     * between either edge and a half code for conversion, the dot product and packing.
++     * The guard is symmetric. Count the low bits in pairs on GLSL ES 3.0. */
++    static const char reference[] =
++        "if (dvbridge_at.y >= 540.0 && dvbridge_at.y < 1080.0) {\n"
++        "    uint x = uint(dvbridge_at.x);\n"
++        "    uint word = dvbridge_ramp[x >> 6u][(x >> 4u) & 3u];\n"
++        "    uint steps = word & ((1u << (x & 15u)) - 1u);\n"
++        "#if (defined(GL_ES) && __VERSION__ >= 310) || __VERSION__ >= 400\n"
++        "    uint count = uint(bitCount(steps));\n"
++        "#else\n"
++        "    steps = (steps & 0x5555u) + ((steps >> 1u) & 0x5555u);\n"
++        "    steps = (steps & 0x3333u) + ((steps >> 2u) & 0x3333u);\n"
++        "    steps = (steps & 0x0f0fu) + ((steps >> 4u) & 0x0f0fu);\n"
++        "    uint count = (steps & 255u) + (steps >> 8u);\n"
++        "#endif\n"
++        "    float center = float((word >> 16u) + count) / 3504.0;\n"
++        "    float radius = (0.5 - 16.0 * 4096.0 / 16777216.0) / 3504.0;\n"
++        "    color.rgb = clamp(color.rgb, center - radius, center + radius);\n"
++        "}\n";
++    char body[2048 + sizeof reference];
++    const int length = snprintf(
++        body, sizeof body, "vec2 dvbridge_at = DVBRIDGE_LL_AT;\nbool dvbridge_bar = %s;\n%s%s%s%s%s%s",
++        bar ? bar : "false", bar ? "if(dvbridge_bar) color = vec4(0.0, 0.0, 0.0, 1.0);\n" : "",
++        pattern ? "color.rgb = dvbridge_ll_pattern(dvbridge_at, dvbridge_peak);\n" : "",
++        lift && !pattern && bar ? "if(!dvbridge_bar)\n" : "", lift ? DISPLAY_BLACK_LIFT : "",
++        "color = vec4(min(clamp(color.rgb, 0.0, 1.0), vec3(dvbridge_peak)), " PICTURE_ALPHA ");",
++        ramp ? reference : "");
++    mask->failed = mask->failed || length < 0 || (size_t)length >= sizeof body;
+     struct pl_custom_shader shader = {
+         .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+         .prelude = mask->packed && mask->flip
+@@ -1003,7 +1061,7 @@ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struc
+                        : "#define DVBRIDGE_LL_AT gl_FragCoord.xy\n",
+         .header = pattern ? ll_pattern_header : NULL,
+         .body = body,
+-        .variables = vars, .num_variables = 3,
++        .variables = vars, .num_variables = ramp ? 4 : 3,
+         .description = "DV Low-Latency picture within the display's peak"};
+     mask->failed = mask->failed || p->stage != PL_HOOK_OUTPUT ||
+                    !bars_written_in_this_shader(mask, p) || !pl_shader_custom(p->sh, &shader);
+@@ -2779,7 +2837,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         mask.black = r->ll_mapping.black > 0.0f
+                          ? pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, r->ll_mapping.black) / mask.peak
+                          : 0.0f;
+-        mask.pattern = r->ll_pattern;
++        mask.pattern = r->ll_pattern ? &r->ll_mapping : NULL;
+         r->from.trims = trim_prepare(r, &r->ll_mapping, metadata, bytes, &trim);
+     }
+     /* Hades: the 3D LUT of the display (dvbridge_render_set_lut()): Low-Latency only, the picture that is mapped
+@@ -5475,6 +5533,8 @@ const struct dvbridge_candidate *dvbridge_render_candidate(const struct dvbridge
+     return r && r->ready ? r->pending : NULL;
+ }
+ 
++static void subtitles_gone(struct dvbridge_renderer *r);
++
+ bool dvbridge_render_commit(struct dvbridge_renderer *r)
+ {
+     /* Hades: a frame of HDR over the tunnel has no metadata to commit: it is shown or not */
+@@ -5484,7 +5544,13 @@ bool dvbridge_render_commit(struct dvbridge_renderer *r)
+      * Low-Latency that no metadata are behind */
+     if (r && r->low_latency && !r->pending)
+         return r->ready;
+-    return r && r->ready && r->pending && dvbridge_commit(r->context, r->pending);
++    if (!r || !r->ready || !r->pending || !dvbridge_commit(r->context, r->pending))
++        return false;
++    /* A direct frame skipped dvbridge_render_pack(). Its candidate still had the old stream when it
++     * was packed. Keep the bytes of that frame and release the hold for the next one. */
++    if (r->packed && !r->low_latency && r->sub_gone)
++        subtitles_gone(r);
++    return true;
+ }
+ 
+ bool dvbridge_render_signal(struct dvbridge_renderer *r, const void *metadata, size_t bytes,
+@@ -6557,8 +6623,13 @@ void dvbridge_render_set_subtitles(struct dvbridge_renderer *r, const int box[4]
+     r->sub_has = box != NULL;
+     for (int i = 0; i < 4; i++)
+         r->sub_box[i] = box ? box[i] : 0;
+-    if (r->sub_stream_known && stream != r->sub_stream)
++    if (r->sub_stream_known && stream != r->sub_stream) {
+         r->sub_gone = true;
++        /* A direct frame was already packed by the time the player told us the stream. Release the
++         * old stream's hold even if the frame is dropped. Keep the notice for the commit as well. */
++        if (r->ready && r->packed && r->pending && !r->low_latency && !r->serializer)
++            dvbridge_subtitles_gone(r->context);
++    }
+     r->sub_stream = stream;
+     r->sub_stream_known = true;
+ }
+diff --git a/tools/dvbridge/dvbridge_trims.h b/tools/dvbridge/dvbridge_trims.h
+index f6a7c1bafa40e29dea025dffdcb4186372b2496a..2ce0e37ff98e9af3732c319d4b7c28802b528135 100644
+--- a/tools/dvbridge/dvbridge_trims.h
++++ b/tools/dvbridge/dvbridge_trims.h
+@@ -162,11 +162,12 @@
+  * the trims are drawn (on by default for an HDR display, off for SDR: the decoder's curve to SDR is not the
+  * bridge's, and the rule of the block for the target took 5 of 10 scenes of two films further from the decoder's
+  * picture there, by 0.5 to 2.5 codes), from the first block for the display's target, or else from the blend; a
+- * block whose target is not known, two blocks of the nearest target, a source no brighter than the display or than
+- * the block above, and a code below 2048 were not measured or went further, and nothing is taken. Of several
+- * level 8
+- * blocks for the display's peak (to
+- * within the one code), the first in the order of the metadata is taken, whatever primaries its level 10 block or
++ * block whose target is not known, distinct blocks tied for nearest, a source no brighter than the display or than
++ * the block above, and a code below 2048 were not measured or went further, and nothing is taken. A repeated
++ * neighbor counts once if the original level 8 and level 10 fields agree apart from the index (same_clip), or if
++ * the level 8 fields repeat for the same preset. This preserves the single block's result.
++ * Of several level 8 blocks for the display's peak (to within the one code), the first in the order of the
++ * metadata is taken, whatever primaries its level 10 block or
+  * its preset gives, and not the nearest to the peak: what the decoder took (measured in 2.0: of two blocks of one
+  * target, indices 20 and 21 with level 10 blocks of DCI-P3, BT.2020 or BT.709 primaries, or the presets 48 and 49 of
+  * 1000 cd/m2, P3 and BT.2020, in either order, its tables were those of the first block alone, bit for bit, at 100,
+@@ -376,6 +377,7 @@ struct dvbridge_trim_space {
+     double to_display[9], from_display[9], luma[3];
+     /* Hades: the display's RGB into the LMS of IPT-PQ (dvbridge_trim_lms()), and back */
+     double to_lms[9], from_lms[9];
++    bool same_white, same_rgb;
+ };
+ 
+ /* Hades: the matrix from linear RGB, whose matrix to XYZ is d, to the LMS that IPT-PQ takes: the cone
+@@ -398,6 +400,10 @@ static inline bool dvbridge_trim_space(const float container_xy[8], const float
+                                        struct dvbridge_trim_space *s)
+ {
+     double c[9], d[9], di[9];
++    s->same_white = container_xy[6] == display_xy[6] && container_xy[7] == display_xy[7];
++    s->same_rgb = s->same_white;
++    for (int i = 0; i < 6; ++i)
++        s->same_rgb = s->same_rgb && container_xy[i] == display_xy[i];
+     if (!dvbridge_trim_rgb2xyz(container_xy, c) || !dvbridge_trim_rgb2xyz(display_xy, d) ||
+         !dvbridge_trim_inverse(d, di))
+         return false;
+@@ -495,8 +501,8 @@ static inline void dvbridge_trim_apply(const struct dvbridge_trim *t, const stru
+ /* GLSL of the pass, as a body of a libplacebo custom shader over the signal in color.rgb (encoded: PQ, or for an SDR
+  * output the power law of its EOTF). Variables, all dynamic (dvbridge_trim_variables_of()): vec4 dvbridge_trim_a =
+  * (S, O, P, 1 / y3 with y3 in cd/m2), vec4 dvbridge_trim_b = (CW, SG, the power of an SDR output's EOTF or 0 for PQ,
+- * the enum dvbridge_trim_color of the output), vec2 dvbridge_trim_c = the range of PQ that S, O and P act over
+- * (range_lo, range_hi), vec3 dvbridge_trim_luma, and the rows of the matrices, vec3 dvbridge_trim_to0..2 (the
++ * the enum dvbridge_trim_color of the output), vec4 dvbridge_trim_c = the range of PQ that S, O and P act over
++ * (range_lo, range_hi, same white, same RGB), vec3 dvbridge_trim_luma, and the rows of the matrices, vec3 dvbridge_trim_to0..2 (the
+  * container's linear RGB into the display's), dvbridge_trim_from0..2 (back), dvbridge_trim_lms0..2 (the display's
+  * linear RGB into the LMS of IPT-PQ) and dvbridge_trim_rgb0..2 (back). CW and SG act on an SDR or a Low-Latency
+  * output, not on an HDR10 one. The way back from a moved L'M'S' is written as its change from the one that came
+@@ -505,27 +511,67 @@ static inline void dvbridge_trim_apply(const struct dvbridge_trim *t, const stru
+  * of the display: what a gain or a saturation gain can push above it is clipped there, as the display clamp that
+  * follows does for everything else); a component is taken to PQ within PQ's range, 0 to 10000 cd/m2, as
+  * dvbridge_trim_nits_to_pq() takes it. */
++/* On PQ output with neutral slope, offset and power, processing the tone
++ * only limits light to the PQ domain. Keep the gamut transforms and
++ * the display peak clamp, even for a block that adjusts chroma alone.
++ * Evaluate s^(1/m2) - 1 directly. Rounding s^(1/m2) near one
++ * loses the low bits needed by both differences in the inverse PQ
++ * curve. With s in [5e-7, 1], |log(s)/m2| < 0.185. The omitted term
++ * is less than 1.5e-9. The floor for log is below PQ black.
++ * With no saturation gain, transform only the change from clipping
++ * back to the container. Multiplying a bright color by two inverse
++ * matrices in float can otherwise bury a near-black component.
++ *
++ * With a negative offset followed by a power below one, an error of a
++ * few millionths in PQ can become several 12-bit codes at the zero
++ * crossing. Use the same accurate inverse there. On the way back to PQ
++ * evaluate log(1 - z), with z = (1 - c1) * (1 - y) / (1 + c3 * y)
++ * since c2 - c3 = 1 - c1. Avoid rounding a ratio close to one before
++ * raising it to m2. For 0 <= z <= 1 - c1 the log series remainder is
++ * at most z^7 / (7 * (1 - z)). Keep the original PQ exactly where
++ * the conversion is the identity, including gray with the same white.
++ * The lower bound is PQ(0) = c1^m2. */
+ #define DVBRIDGE_TRIM_VARIABLES 16
+ #define DVBRIDGE_TRIM_GLSL \
+     "{\n" \
+     "    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;\n" \
+     "    bool pq = dvbridge_trim_b.z == 0.0;\n" \
+     "    vec3 s = clamp(color.rgb, 0.0, 1.0);\n" \
++    "    bool neutral = pq && all(equal(dvbridge_trim_a.xyz, vec3(1.0, 0.0, 1.0)));\n" \
++    "    bool toe = pq && dvbridge_trim_a.y < 0.0 && dvbridge_trim_a.z < 1.0;\n" \
+     "    vec3 lin;\n" \
+-    "    if (pq) {\n" \
++    "    if (neutral || toe) {\n" \
++    "        vec3 a = log(max(s, 5e-7)) / m2;\n" \
++    "        vec3 v = a * (1.0 + a * (0.5 + a * (1.0 / 6.0 + a * (1.0 / 24.0 + a * (1.0 / 120.0 + a / 720.0)))));\n" \
++    "        lin = pow(max((1.0 - c1) + v, 0.0) / ((c2 - c3) - c3 * v), vec3(1.0 / m1)) * (10000.0 * dvbridge_trim_a.w);\n" \
++    "    } else if (pq) {\n" \
+     "        vec3 p = pow(s, vec3(1.0 / m2));\n" \
+     "        lin = pow(max(p - c1, 0.0) / (c2 - c3 * p), vec3(1.0 / m1)) * (10000.0 * dvbridge_trim_a.w);\n" \
+     "    } else {\n" \
+     "        lin = pow(s, vec3(dvbridge_trim_b.z));\n" \
+     "    }\n" \
+     "    vec3 e = vec3(dot(dvbridge_trim_to0, lin), dot(dvbridge_trim_to1, lin), dot(dvbridge_trim_to2, lin));\n" \
+-    "    vec3 y1 = pow(clamp(e * (1.0 / (10000.0 * dvbridge_trim_a.w)), 0.0, 1.0), vec3(m1));\n" \
+-    "    vec3 q = pow((c1 + c2 * y1) / (1.0 + c3 * y1), vec3(m2));\n" \
+-    "    float lo = dvbridge_trim_c.x, w = dvbridge_trim_c.y - dvbridge_trim_c.x;\n" \
+-    "    vec3 u = clamp((q - lo) / w * dvbridge_trim_a.x + dvbridge_trim_a.y, 0.0, (1.0 - lo) / w);\n" \
+-    "    q = clamp(lo + w * pow(u, vec3(dvbridge_trim_a.z)), 0.0, 1.0);\n" \
+-    "    vec3 p2 = pow(q, vec3(1.0 / m2));\n" \
+-    "    vec3 f = pow(max(p2 - c1, 0.0) / (c2 - c3 * p2), vec3(1.0 / m1)) * (10000.0 * dvbridge_trim_a.w);\n" \
++    "    vec3 f;\n" \
++    "    if (neutral) {\n" \
++    "        f = clamp(e, 0.0, 10000.0 * dvbridge_trim_a.w);\n" \
++    "    } else {\n" \
++    "        vec3 y1 = pow(clamp(e * (1.0 / (10000.0 * dvbridge_trim_a.w)), 0.0, 1.0), vec3(m1));\n" \
++    "        vec3 q;\n" \
++    "        if (toe && (dvbridge_trim_c.w > 0.0 || (dvbridge_trim_c.z > 0.0 && all(equal(s, s.rrr))))) {\n" \
++    "            q = max(s, vec3(7.309559e-7));\n" \
++    "        } else if (toe) {\n" \
++    "            vec3 z = (1.0 - c1) * (1.0 - y1) / (1.0 + c3 * y1);\n" \
++    "            vec3 h = 1.0 + z * (0.5 + z * (1.0 / 3.0 + z * (0.25 + z * (0.2 + z / 6.0))));\n" \
++    "            q = exp((-m2 * z) * h);\n" \
++    "        } else {\n" \
++    "            q = pow((c1 + c2 * y1) / (1.0 + c3 * y1), vec3(m2));\n" \
++    "        }\n" \
++    "        float lo = dvbridge_trim_c.x, w = dvbridge_trim_c.y - dvbridge_trim_c.x;\n" \
++    "        vec3 u = clamp((q - lo) / w * dvbridge_trim_a.x + dvbridge_trim_a.y, 0.0, (1.0 - lo) / w);\n" \
++    "        q = clamp(lo + w * pow(u, vec3(dvbridge_trim_a.z)), 0.0, 1.0);\n" \
++    "        vec3 p2 = pow(q, vec3(1.0 / m2));\n" \
++    "        f = pow(max(p2 - c1, 0.0) / (c2 - c3 * p2), vec3(1.0 / m1)) * (10000.0 * dvbridge_trim_a.w);\n" \
++    "    }\n" \
+     "    bool ipt = dvbridge_trim_b.w > 1.5;\n" \
+     "    if (ipt && dvbridge_trim_b.x != 0.0) {\n" \
+     "        const float c4 = 3.22998046875;\n" \
+@@ -559,9 +605,12 @@ static inline void dvbridge_trim_apply(const struct dvbridge_trim *t, const stru
+     "    float y = dot(dvbridge_trim_luma, f);\n" \
+     "    float w9 = ipt ? 1.0 : 1.0 + dvbridge_trim_b.x;\n" \
+     "    vec3 g = f;\n" \
+-    "    if (dvbridge_trim_b.w > 0.0 && y > 0.0)\n" \
++    "    if (dvbridge_trim_b.w > 0.0 && (!pq || dvbridge_trim_b.y != 0.0) && y > 0.0)\n" \
+     "        g = mix(f, f * pow(w9 * f / y, vec3(dvbridge_trim_b.y)), greaterThan(f, vec3(0.0)));\n" \
+-    "    lin = clamp(vec3(dot(dvbridge_trim_from0, g), dot(dvbridge_trim_from1, g), dot(dvbridge_trim_from2, g)), 0.0, 1.0);\n" \
++    "    bool delta = neutral && (dvbridge_trim_b.w == 0.0 || dvbridge_trim_b.y == 0.0);\n" \
++    "    if (delta) g -= e;\n" \
++    "    vec3 back = vec3(dot(dvbridge_trim_from0, g), dot(dvbridge_trim_from1, g), dot(dvbridge_trim_from2, g));\n" \
++    "    lin = clamp(delta ? lin + back : back, 0.0, 1.0);\n" \
+     "    if (pq) {\n" \
+     "        vec3 y2 = pow(lin * (1.0 / (10000.0 * dvbridge_trim_a.w)), vec3(m1));\n" \
+     "        color.rgb = pow((c1 + c2 * y2) / (1.0 + c3 * y2), vec3(m2));\n" \
+@@ -575,7 +624,7 @@ static inline void dvbridge_trim_apply(const struct dvbridge_trim *t, const stru
+  * shader and the tests to theirs. Chroma weight and saturation gain act on an SDR or a Low-Latency output, not on an
+  * HDR10 one: where the licensed decoder measured above changed its chroma tables for them. */
+ struct dvbridge_trim_variables {
+-    float a[4], b[4], c[2], luma[3], to[9], from[9], lms[9], rgb[9]; /* the matrices by rows */
++    float a[4], b[4], c[4], luma[3], to[9], from[9], lms[9], rgb[9]; /* the matrices by rows */
+ };
+ static inline void dvbridge_trim_variables_of(const struct dvbridge_trim *t, const struct dvbridge_trim_space *s,
+                                               float sdr_power, bool low_latency,
+@@ -591,6 +640,8 @@ static inline void dvbridge_trim_variables_of(const struct dvbridge_trim *t, con
+     v->b[3] = (float)dvbridge_trim_color_of(sdr_power, low_latency);
+     v->c[0] = t->range_lo;
+     v->c[1] = t->range_hi;
++    v->c[2] = s->same_white ? 1.0f : 0.0f;
++    v->c[3] = s->same_rgb ? 1.0f : 0.0f;
+     for (int i = 0; i < 3; ++i)
+         v->luma[i] = (float)s->luma[i];
+     for (int i = 0; i < 9; ++i) {
+diff --git a/tools/dvbridge/mpv_dvbridge_cm4.h b/tools/dvbridge/mpv_dvbridge_cm4.h
+index cc87012648c5da1878c437a230c17a3585630097..842f6c7a4e06bf1d7091dc4afe682c398146e844 100644
+--- a/tools/dvbridge/mpv_dvbridge_cm4.h
++++ b/tools/dvbridge/mpv_dvbridge_cm4.h
+@@ -125,9 +125,8 @@ static int dvbridge_cm4_wire(unsigned level, const uint8_t *raw, size_t length,
+          * of old public parsers. Hades: checked as dovi_tool (main, 2026-10) checks a level 11 block:
+          * the content type (byte 0) is at most 15 and byte 3 is 0. Byte 1 holds the whitepoint (bits
+          * 0-3) and the reference mode flag (bit 4) there, and any value of it is taken: FFmpeg reads
+-         * the whitepoint from bits 4-7 and calls bits 0-2 reserved, and refusing those (as this did)
+-         * refused every frame of a title with a whitepoint of 1 to 7, which then lost native output.
+-         * Byte 2 is free in both. The bytes go to the display as they are. */
++         * the same fields for the player information. Keep the original bytes for HDMI, including
++         * bits 5-7 and byte 2, which the decoded fields cannot reproduce. */
+         if (length != 4 || raw[0] > 15 || raw[3] != 0)
+             return -1;
+         memcpy(out, raw, 4);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 61ddcbc62a74cda04364ae03c26b706b958cdba1..d5423bf79e4084c0da66d683f4b35f3d6c8e48bc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1001,7 +1001,7 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+         m_pendingDetail.levels[m_pendingDetail.levelCount++] = level;
+       if (level == 3 || level == 8 || level == 9 || level == 10 || level == 11 || level == 254)
+         m_pendingInfo |= CDVPlaybackInfo::CM4;
+-      if (level == 1)
++      if (level == 1 && m_pendingDetail.l1[0] < 0) // (the first counts)
+       {
+         m_pendingDetail.l1[0] = ext->l1.min_pq;
+         m_pendingDetail.l1[1] = ext->l1.avg_pq;
+@@ -1049,22 +1049,10 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+     const AVDOVIColorMetadata* source = av_dovi_get_color(parsed);
+     m_pendingDetail.source[0] = source->source_min_pq;
+     m_pendingDetail.source[1] = source->source_max_pq;
+-    unsigned int area[4];
+-    // (Hades: Low-Latency sends no metadata: nothing of it is shown as sent)
+-    const int sent = m_lowLatencyOn ? -1
+-                                    : dvbridge_sent_detail(dvbridge_render_candidate(m_renderer),
+-                                                           m_pendingDetail.sent,
+-                                                           PresentedDetail::MAX_BLOCKS, area,
+-                                                           m_pendingDetail.sentL1);
+-    if (sent >= 0 && sent <= static_cast<int>(PresentedDetail::MAX_BLOCKS))
+-    {
+-      m_pendingDetail.sentCount = sent;
+-      // (Hades: -1 where no level 5 block is sent: dvbridge_dv_made_area())
+-      if (area[0] != DVBRIDGE_SENT_NO_L5)
+-        std::copy(std::begin(area), std::end(area), std::begin(m_pendingDetail.sentL5));
+-      else
+-        std::fill(std::begin(m_pendingDetail.sentL5), std::end(m_pendingDetail.sentL5), -1);
+-    }
++    // Direct frames are already packed. On other frames only the first log
++    // needs a preview. A track change can still alter L5 during packing.
++    if (!m_lowLatencyOn && (m_direct || !m_reportedFrame))
++      ReadSentDetail();
+     // Hades: the v4.0 part of the content mapping, left out for an older display management
+     dvbridge_reading reading{};
+     if (dvbridge_candidate_reading(dvbridge_render_candidate(m_renderer), &reading))
+@@ -1095,6 +1083,13 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+         LogWhy(SENT_IN_PART, "two level 2 blocks of the metadata are for one target display, which ETSI TS 103 "
+                              "572 does not allow: the first is sent and the other left out, as a licensed "
+                              "decoder applies the first");
++      // Hades: ... and what of levels 1 and 5 contradicts itself, for which the frame was refused
++      if (reading.l1_impossible)
++        LogWhy(SENT_IN_PART, "the level 1 block (the range of the scene) has its minimum above its maximum: it is "
++                             "left out, and the display takes the range of the source display in its place");
++      if (reading.l1_repeated || reading.l5_repeated)
++        LogWhy(SENT_IN_PART, "the metadata have two level 1 blocks or two level 5 blocks: the first is sent and the "
++                             "other left out");
+       if (reading.cm40_auto_revoked && !m_cm40Revoked)
+         CLog::Log(LOGINFO,
+                   "DVBridge: content mapping v4.0, automatic: a frame of this stream brings {}, so the "
+@@ -1164,7 +1159,7 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+                                            : "converted to BT.2020");
+       // Hades: the blocks of metadata that the display is sent, in their order, and the form of
+       // them where it is not Hades' own (SetMetadataForm(): to compare with licensed players)
+-      if (!m_lowLatencyOn && reading.packets)
++      if (!m_lowLatencyOn && reading.packets && m_pendingDetail.sentCount >= 0)
+       {
+         std::string levels;
+         for (unsigned int i = 0; i < static_cast<unsigned int>(m_pendingDetail.sentCount) &&
+@@ -1179,6 +1174,8 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+                       ? "; no level 5 block: the video has none, and none is made for the bars that the "
+                         "player puts around the picture (the setting)"
+                       : "; no level 5 block: the video has none to send as it is (the setting)";
++        if (m_l5Form == DVBRIDGE_L5_ZERO && m_pendingDetail.sentL5[0] >= 0)
++          form += "; level 5 sent with four zero offsets (the setting)";
+         if (reading.l5_as_given)
+           form += "; the level 5 block as the video has it, nothing taken out for what is drawn "
+                   "over the bars (the setting)";
+@@ -2174,8 +2171,8 @@ bool CDVBridgeGLES::Pack(unsigned int framebuffer,
+   if (!m_packed)
+     return Fail("transport-packing");
+   // Hades: a bar held in the level 5 area for subtitles that keep coming over it (issue #40): a line
+-  // when that changes
+-  if (!m_lowLatencyOn)
++  // when that changes. A fixed full frame never varies with subtitles.
++  if (!m_lowLatencyOn && m_l5Form != DVBRIDGE_L5_ZERO)
+   {
+     const char* why = nullptr;
+     const unsigned int held =
+@@ -2230,34 +2227,30 @@ bool CDVBridgeGLES::Pack(unsigned int framebuffer,
+       m_guiCacheTiles[0] = m_guiCacheTiles[1] = m_guiCacheTiles[2] = 0;
+     }
+   }
+-  // Hades: what of the metadata the display is sent, read back again: the level 5 block may have
+-  // been taken out to what was drawn over the bars. (Low-Latency sends no metadata, as Prepare()
+-  // says: nothing of it is shown as sent, also while something is drawn over the picture, such
+-  // as the player information itself)
+-  if (cover != Cover::NONE && m_pendingDetail.valid && !m_lowLatencyOn)
+-  {
+-    const auto* candidate = dvbridge_render_candidate(m_renderer);
+-    unsigned int area[4], margins[4];
+-    const int sent = dvbridge_sent_detail(candidate, m_pendingDetail.sent,
+-                                          PresentedDetail::MAX_BLOCKS, area,
+-                                          m_pendingDetail.sentL1);
+-    if (sent >= 0 && sent <= static_cast<int>(PresentedDetail::MAX_BLOCKS))
+-    {
+-      const bool areaSent = area[0] != DVBRIDGE_SENT_NO_L5;
+-      m_pendingDetail.sentCount = sent;
+-      // (Hades: no level 5 block sent, dvbridge_dv_made_area(): nothing of it taken out either)
+-      if (areaSent)
+-        std::copy(std::begin(area), std::end(area), std::begin(m_pendingDetail.sentL5));
+-      else
+-        std::fill(std::begin(m_pendingDetail.sentL5), std::end(m_pendingDetail.sentL5), -1);
+-      m_pendingDetail.sentL5Drawn =
+-          areaSent && dvbridge_active_area(candidate, margins) &&
+-          !std::equal(std::begin(area), std::end(area), std::begin(margins));
+-    }
+-  }
++  // Read the final packet even if the last overlay has just disappeared.
++  if (m_pendingDetail.valid && !m_lowLatencyOn)
++    ReadSentDetail();
+   return m_packed;
+ }
+ 
++void CDVBridgeGLES::ReadSentDetail()
++{
++  const auto* candidate = dvbridge_render_candidate(m_renderer);
++  unsigned int area[4];
++  const int sent = dvbridge_sent_detail(candidate, m_pendingDetail.sent,
++                                         PresentedDetail::MAX_BLOCKS, area, m_pendingDetail.sentL1);
++  m_pendingDetail.sentCount =
++      sent >= 0 && sent <= static_cast<int>(PresentedDetail::MAX_BLOCKS) ? sent : -1;
++  m_pendingDetail.sentL5Drawn = false;
++  if (m_pendingDetail.sentCount >= 0 && area[0] != DVBRIDGE_SENT_NO_L5)
++  {
++    std::copy(std::begin(area), std::end(area), std::begin(m_pendingDetail.sentL5));
++    m_pendingDetail.sentL5Drawn = dvbridge_l5_expanded(candidate, area);
++  }
++  else
++    std::fill(std::begin(m_pendingDetail.sentL5), std::end(m_pendingDetail.sentL5), -1);
++}
++
+ void CDVBridgeGLES::SetCoverBox(const int box[4], bool supposed)
+ {
+   dvbridge_render_set_cover_box(m_renderer, box, supposed);
+@@ -2741,9 +2734,16 @@ DVBRIDGE_LAYERS::Surface SurfaceOf(const AVFrame& frame, const AVFrame* mapping)
+     const AVDRMPlaneDescriptor& plane = layer.planes[0];
+     surface.fourcc[i] = layer.format;
+     surface.pitch[i] = static_cast<long long>(plane.pitch);
+-    surface.modifier[i] = plane.object_index >= 0 && plane.object_index < descriptor->nb_objects
+-                              ? descriptor->objects[plane.object_index].format_modifier
+-                              : DVBRIDGE_LAYERS::MOD_INVALID;
++    if (plane.object_index >= 0 && plane.object_index < descriptor->nb_objects)
++    {
++      const auto& object = descriptor->objects[plane.object_index];
++      surface.modifier[i] = object.format_modifier;
++      if (plane.offset >= 0 && plane.offset <= std::numeric_limits<int>::max() &&
++          static_cast<uint64_t>(plane.offset) < object.size)
++        surface.offset[i] = static_cast<int>(plane.offset);
++    }
++    else
++      surface.modifier[i] = DVBRIDGE_LAYERS::MOD_INVALID;
+   }
+   surface.objects = descriptor->nb_objects;
+   surface.planes = descriptor->nb_layers;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 5fc74a800af9997347f1cbaec90fdcdc5dfa6cc8..98ec8a62a7a8b11c5ba9013f567c5eb5fcfcf483 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -333,7 +333,7 @@ public:
+     //! is sent, read back from it, in the order sent; sentCount -1 when it could not be read
+     uint8_t sent[MAX_BLOCKS] = {};
+     int sentCount = -1;
+-    //! ... and its level 5 block: the active area on the 3840x2160 raster (left, right, top,
++    //! ... and its level 5 block: the active area on the output raster (left, right, top,
+     //! bottom), from the RPU's L5 or, when it has none, made from the picture's place
+     int sentL5[4] = {-1, -1, -1, -1};
+     int sentL1[3] = {-1, -1, -1}; //!< HDMI payload in display order (min, average, max)
+@@ -851,6 +851,7 @@ private:
+   //! Hades: what the renderer noticed of the stream (its level 5 offsets read as those of a
+   //! master, reserved levels left out, layers of another bit depth than their RPU), once each
+   void LogNotes();
++  void ReadSentDetail();
+   //! Hades: why the metadata of a frame cannot be sent natively (dvbridge_render_refused()), once
+   //! for each reason in a stream
+   void LogRefusal(const char* why);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeLayers.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeLayers.h
+index f1808a6d752216fcf672ddfdf044a5f5d117f66c..a936403a449c7e4e70ebcf2cfd5dc50ae618d311 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeLayers.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeLayers.h
+@@ -71,6 +71,7 @@ struct Surface
+   uint32_t fourcc[2] = {0, 0};
+   uint64_t modifier[2] = {0, 0}; //!< of the object of each plane
+   long long pitch[2] = {0, 0};
++  int offset[2] = {-1, -1}; //!< byte offset within the object used by each plane
+ };
+ 
+ //! Where the picture has no enhancement layer given with it: why (as the renderer tells the bridge)
+@@ -201,6 +202,8 @@ inline std::string DescribeSurface(const Surface& s)
+       text += " and " + Modifier(s.modifier[1]);
+     text += Format(", pitches %lld and %lld bytes, %d object%s)", s.pitch[0], s.pitch[1], s.objects,
+                    s.objects == 1 ? "" : "s");
++    if (s.offset[0] >= 0 && s.offset[1] >= 0)
++      text += Format(", plane offsets %d and %d bytes", s.offset[0], s.offset[1]);
+   }
+   return text;
+ }
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index a54cd64fa9d2596c985f59c31abf727df4e29f17..6be9bd0dcd0f67109aa8cdbe9e272281b3ad172d 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -784,7 +784,7 @@ std::string CGUIDialogSettingsBase::SettingText(uint32_t labelId)
+     return CGUIUtils::GetHadesString(59898, 52006);
+   // the form of the metadata of native Dolby Vision (System > Display, "Dolby Vision engine"):
+   // labels, help, values
+-  if (labelId >= 62350 && labelId <= 62363)
++  if (labelId >= 62350 && labelId <= 62364)
+     return CGUIUtils::GetHadesString(labelId, 54370 + (labelId - 62350));
+   if (labelId == 59960 || labelId == 59961)
+     return CGUIUtils::GetHadesString(labelId, 51721 + (labelId - 59960));
+diff --git a/xbmc/windowing/gbm/DVEngineSettings.h b/xbmc/windowing/gbm/DVEngineSettings.h
+index fc4cf20600c645435ee6e7654de1f890819e689e..4f50126fd65df5962847990582767f6325e02ee0 100644
+--- a/xbmc/windowing/gbm/DVEngineSettings.h
++++ b/xbmc/windowing/gbm/DVEngineSettings.h
+@@ -96,6 +96,7 @@ struct CDVEngineSettings
+     AS_GIVEN = 1, //!< the video's block as it is, none where it has none
+     NONE = 2, //!< none, as licensed set-top boxes send Dolby Vision TV-led
+     UNMADE = 3, //!< Hades' own, but none where the video has none (as the TV's own player)
++    ZERO = 4, //!< the blocks PLACED would send, each with four zero offsets
+   };
+ 
+   static constexpr int STEP_LEVELS = 4; //!< CDVStepDown::LEVELS, DVBRIDGE_STEP_LEVELS
+@@ -219,7 +220,7 @@ struct CDVEngineSettings
+     s.keepRepeatsByAdvanced = !advanced.keepRepeats;
+     s.trims = read.trims;
+     s.fineGamut = read.fineGamut;
+-    s.l5Form = read.l5Form >= 0 && read.l5Form <= static_cast<int>(L5Form::UNMADE)
++    s.l5Form = read.l5Form >= 0 && read.l5Form <= static_cast<int>(L5Form::ZERO)
+                    ? static_cast<L5Form>(read.l5Form)
+                    : L5Form::PLACED;
+     s.levelOrder = read.levelOrder;
+@@ -286,6 +287,7 @@ struct CDVEngineSettings
+       text += "; the finer gamut mapping table where a picture is mapped (Low-Latency)";
+     text += "; metadata: level 5 ";
+     text += l5Form == L5Form::NONE       ? "not sent (as licensed set-top boxes)"
++            : l5Form == L5Form::ZERO     ? "zero margins when sent"
+             : l5Form == L5Form::AS_GIVEN ? "as in the video"
+             : l5Form == L5Form::UNMADE   ? "Hades' own, none made where the video has none"
+                                          : "Hades' own";

@@ -69,7 +69,8 @@ need('  if (generation == m_declaresPublishedGen && display == m_declaresPublish
 need('home->SetProperty(key, it == keys.end() ? std::string() : it->second);' in pd,
      'every key set, empty where it does not apply (nothing stale)')
 need('keys["hades.tv.converter"] = converter;' in pd and 'keys["hades.tv.converterdv"] = converterUse;' in pd and
-     'DVConverterSeen()' in pd, 'the converter\'s two keys from the window system')
+     'DVConverterSeen(display && display->SupportsLowLatencyDolbyVisionOnly())' in re.sub(r'\(\s+', '(', pd),
+     'the converter\'s two keys from the window system, of the form that the display would get')
 pi = body(gc, 'void CWinSystemGbmGLESContext::PublishPlayerInfo(')
 need(pi != '' and '"hades.tv.' not in pi, 'the player information neither sets nor clears hades.tv.*')
 
@@ -156,15 +157,27 @@ for lang in ('es_es', 'es_ar', 'es_mx'):
     need(all(es.get(i - 3000, ('', ''))[0] == core.get(i, ('x', ''))[0] and es.get(i - 3000, ('', ''))[1]
              for i in range(60700, 60713)), 'Estuary in Spanish (%s): the thirteen, translated' % lang)
 
-# ---- Low-Latency, the HDMI 1.4b signalling and HDR over the tunnel through a converter (issue #57): never asked for
-# where the kernel refuses them (DV_CONVERTER::Behind(), HdrTunnelThrough()), and the player information says why
+# ---- the HDMI 1.4b signalling and HDR over the tunnel through a converter (issue #57): never asked for where the
+# kernel refuses them (DV_CONVERTER::Behind(), HdrTunnelThrough()), and the player information says why. Low-Latency
+# (3.1): by its own offer, where the driver has it, and in the form that a converter takes, checked again as the output
+# is taken and while it is held
 oh = read(G + 'drm/OutputHandover.cpp')
 BEHIND = ('  const auto converter = ReadConverter(connector);\n'
           '  if (converter.unreadable || DV_CONVERTER::Behind(converter.value))\n'
           '    return false;\n  switch (DriverFor(connector, &converter))\n')
-for f in ('SupportsLowLatency', 'SupportsHdmi14b'):
-    need(BEHIND in body(oh, 'bool COutputHandover::%s(CDRMConnector& connector)' % f),
-         '%s(): reject a converter or an unread status before asking the driver with the same reading' % f)
+need(BEHIND in body(oh, 'bool COutputHandover::SupportsHdmi14b(CDRMConnector& connector)'),
+     'SupportsHdmi14b(): reject a converter or an unread status before asking the driver with the same reading')
+need('  const auto converter = ReadConverter(connector);\n  if (converter.unreadable)\n    return false;\n'
+     '  switch (DriverFor(connector, &converter, true))\n'
+     in body(oh, 'bool COutputHandover::SupportsLowLatency(CDRMConnector& connector)'),
+     'SupportsLowLatency(): an unread status is refused, and a converter by its offer of that form, one reading for both')
+to = oh[oh.find('bool COutputHandover::TakeOver('):]
+to = to[:to.find('\n}\n')]
+drv = to.find('  const Driver driver = DriverOf(*connector, lowLatency);\n')
+frm = to.find('  if (lowLatency && LowLatencyAsRgb(*connector) != lowLatencyRgb)\n    return fail(')
+need(0 < drv < frm < to.find('m_snapshot.Capture('),
+     'TakeOver(): the driver for the form that goes out, and refused where the frames were made in the other form, '
+     'before anything of the output is captured')
 hdr = body(oh, 'bool COutputHandover::SupportsHdr10Tunnel(CDRMConnector& connector)')
 need('  const auto converter = ReadConverter(connector);\n'
      '  return !converter.unreadable && DriverFor(connector, &converter) == Driver::KMS_PROPERTIES &&\n' in hdr and
@@ -172,11 +185,19 @@ need('  const auto converter = ReadConverter(connector);\n'
      'SupportsHdr10Tunnel(): through a display converter only where it is the LSPCON of the board')
 ws = read(G + 'WinSystemGbm.cpp')
 sn = body(ws, 'bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const')
-sc = sn.find('  else if ((lowLatency || hdmi14b) &&\n           DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)))\n')
+sc = sn.find('  else if (hdmi14b && DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)))\n')
 need(sc >= 0 and sn.find('code = "signalconverter";', sc) > sc and
      sn.find('code = "lldriver";') > sc and sn.find('code = "hdmi14bdriver";') > sc,
-     'SupportsNativeDVOutput(): Low-Latency or the HDMI 1.4b signalling through a converter: "signalconverter", before '
-     'the driver is asked')
+     'SupportsNativeDVOutput(): the HDMI 1.4b signalling through a converter: "signalconverter", before the driver is '
+     'asked')
+sl = sn.find('  else if (lowLatency && !COutputHandover::HasLowLatency(*connector) &&\n'
+             '           DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)))\n')
+of = sn.find('  else if ((backend = COutputHandover::DriverOf(*connector, lowLatency)) ==\n')
+need(0 < sl < sn.find('code = "signalconverter";', sl) < of < sc and
+     of < sn.find('COutputHandover::ConverterOffer(*connector, lowLatency)') < sc and
+     'COutputHandover::ConverterWay(*connector, lowLatency)' in sn,
+     'SupportsNativeDVOutput(): Low-Latency through a converter: "signalconverter" where the driver has none there, and '
+     'then what the offer of that form says')
 ll = body(ws, 'bool CWinSystemGbm::NativeDVLowLatencyOverStandard() const')
 lw = ll.find('  if (way == DV_DISPLAY::LowLatencyWay::LOW_LATENCY && connector &&\n'
              '      !COutputHandover::SupportsLowLatency(*connector))\n')
@@ -184,14 +205,41 @@ need(lw >= 0 and ll.find('    return false;\n', lw) > lw and
      ll.find('  if (way != DV_DISPLAY::LowLatencyWay::STANDARD)\n') > lw,
      'Low-Latency over Standard: Standard where the output cannot send Low-Latency')
 MAP = ('<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),signalconverter)">'
-       '$ADDON[skin.estuary 57860]</value>')
+       '$LOCALIZE[66291]</value>')
 for rel in ('addons/skin.estuary/xml/Variables.xml', 'system/hades/HadesIncludes.xml'):
-    need(MAP in read(rel), '%s: the reason "signalconverter" says Estuary 57860' % rel)
-need(en.get(57860, ('', ''))[0] != '', 'Estuary in English: 57860')
-for lang in ('es_es', 'es_ar', 'es_mx'):
-    es = po(E % lang)
-    need(es.get(57860, ('', ''))[0] == en.get(57860, ('x', ''))[0] and es.get(57860, ('', ''))[1] != '',
-         'Estuary in Spanish (%s): 57860, translated' % lang)
+    text = read(rel)
+    need(MAP in text, '%s: the reason "signalconverter" says 66291' % rel)
+    # Low-Latency through a converter goes out as RGB of 8 bits: wherever the form of the signal is said
+    ll = [i for i, line in enumerate(text.split('\n')) if 'hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits<' in line]
+    lines = text.split('\n')
+    need(len(ll) == 4 and all(lines[i - 1] == lines[i].replace(
+        ',lowlatency)">YCbCr 4:2:2, 12 bits<', ',lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">'
+                                               'RGB, 8 bits<') for i in ll),
+         '%s: ... and Low-Latency through a converter as RGB, 8 bits, before each of its four YCbCr 4:2:2' % rel)
+need('{"signalconverter", 66291}' in read('xbmc/utils/EngineNowText.cpp'), 'the panel says 66291 as well')
+es = po('system/language-overlay/resource.language.es_es/strings.po')
+need(all(core.get(i, ('', ''))[0] != '' and es.get(i, ('', ''))[0] == core[i][0] and es[i][1] != '' for i in (66290, 66291)),
+     'the two texts of a form that does not go through, or is off, in English and in Spanish')
+need('CVariant{refused == "lloff" ? CGUIUtils::GetHadesString(66290, 66290)' in tb,
+     'the test on a display of Low-Latency only, with it off: 66290')
+
+# ---- the form of Low-Latency (3.1), from the connector to the frames and to what is told
+bb = body(gc, 'bool CWinSystemGbmGLESContext::BeginDVBridge(')
+rgb = bb.find('COutputHandover::LowLatencyAsRgb(*connector)')
+bad = bb.find('    if (!rgb)\n      return DVBridgeBeginRejected("low-latency-form");\n')
+st1 = bb.find('m_dvBridge->SetLowLatency(lowLatency ? &m_dvLowLatencyMapping : nullptr, lowLatencyRgb)')
+tk = bb.find('m_outputHandover.TakeOver(')
+need(0 < rgb < bad < st1 < tk and re.search(r'TakeOver\([^;]*?lowLatencyRgb\)', bb[tk:]) is not None,
+     'BeginDVBridge(): the form that the connector takes, no native output where it cannot be read, and the same for the '
+     'renderer and for the output')
+need(len(re.findall(r'SetLowLatency\(&\w+, m_outputHandover\.HeldLowLatencyRgb\(\)\)', gc)) == 2 and
+     len(re.findall(r'm_dvBridge->SetLowLatency\(', gc)) == 3, 'a mapping set again while it plays keeps the form')
+hs = body(gc, 'bool CWinSystemGbmGLESContext::HeldSignalIsNow() const')
+need('COutputHandover::LowLatencyAsRgb(*connector)' in hs and '.value_or(m_outputHandover.HeldLowLatencyRgb())' in hs,
+     'HeldSignalIsNow(): another signal where the output takes the other form now')
+need('    if (d.transport == 3 && m_outputHandover.HeldLowLatencyRgb())\n      info["hades.dv.signal"] = "rgb";\n' in pv,
+     'the player information says that it goes out as RGB')
+need('NoteDVTrial(true, {}, m_outputHandover.HeldLowLatency());' in gc, 'the test is told the form that went out')
 
 print('DECLARES-SRC PASSED' if not fails else 'DECLARES-SRC FAILED (%d)' % len(fails))
 sys.exit(1 if fails else 0)

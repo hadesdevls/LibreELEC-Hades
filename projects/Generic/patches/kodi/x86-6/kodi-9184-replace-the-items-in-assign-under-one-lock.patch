@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Sun, 6 Dec 2026 12:15:16 +1000
+Subject: [PATCH] [FileItemList] Replace the items in Assign() under one lock
+
+Since 63eca06bf5 Assign() clears the list before it takes the lock, so
+another thread can see it empty or part filled until the append, and
+freeing the old items can wait for the graphics context in between.
+
+Swap out the old items and append the new ones under one lock, then free
+the old items after it, as ClearItems() does.
+
+Assisted-by: Claude
+(cherry picked from commit 14db26c1c5e59ab9f3da31688488745560a767c9)
+---
+ xbmc/FileItemList.cpp | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/FileItemList.cpp b/xbmc/FileItemList.cpp
+index 02c1785b58c863ff6b80d72bc4691d6b0d230ded..69cba8f0d62aa015fd34ab4d23eadaa8edb3cbc1 100644
+--- a/xbmc/FileItemList.cpp
++++ b/xbmc/FileItemList.cpp
+@@ -240,10 +240,14 @@ void CFileItemList::Append(const CFileItemList& itemlist)
+ 
+ void CFileItemList::Assign(const CFileItemList& itemlist, bool append)
+ {
+-  if (!append)
+-    Clear();
+-
++  decltype(m_items) items;
+   std::unique_lock lock(m_lock);
++  if (!append)
++  {
++    items.swap(m_items);
++    m_map.clear();
++    m_sortIgnoreFolders = false;
++  }
+   Append(itemlist);
+ 
+   //! @todo Is it intentional not to copy CFileItem properties, except path, label, art and property map?
+@@ -260,6 +264,14 @@ void CFileItemList::Assign(const CFileItemList& itemlist, bool append)
+   m_replaceListing = itemlist.m_replaceListing;
+   m_content = itemlist.m_content;
+   m_cacheToDisc = itemlist.m_cacheToDisc;
++  lock.unlock();
++
++  // free the replaced items outside the lock, as ClearItems() does
++  if (!append)
++  {
++    FreeMemory();
++    std::ranges::for_each(items, [](const auto& item) { item->FreeMemory(); });
++  }
+ }
+ 
+ bool CFileItemList::Copy(const CFileItemList& items, bool copyItems /* = true */)

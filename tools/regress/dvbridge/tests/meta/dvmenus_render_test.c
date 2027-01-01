@@ -8,10 +8,9 @@
 // native output, and dvbridge_render_pack() packs it in the converted transport. The output is read back and decoded:
 //   - every pixel that the GUI does not cover is the black of the transport (Y 256, Cb and Cr 2048);
 //   - the metadata in the low bits of the chroma are the candidate's packets, bit for bit;
-//   - each patch of a known GUI colour (opaque and translucent) has the codes that a model of the same pipeline gives
-//     (the LUTs in half floats, sampled as GL samples them, and the packer's formula), and the codes of the exact
-//     conversion (sRGB, BT.709 to BT.2020, PQ at the GUI's white, BT.2020 YCbCr in limited range) are reported next to
-//     them: the difference is that of Kodi's LUTs, the same as for the GUI over any HDR video.
+//   - each color patch must match the exact conversion within one code. Recover the original color from
+//     premultiplied sRGB, convert to linear BT.2020, encode PQ, blend over black, then pack limited-range
+//     YCbCr. The older LUT model is printed only for comparison.
 // Hades: then in Dolby Vision Low-Latency (the menus in Low-Latency): a frame of graphics with metadata is refused;
 // one without is prepared, the GUI drawn into it as above and packed with no metadata: byte for byte the picture
 // packed by dvbridge_gl_pack_no_metadata(), every pixel that the GUI does not cover exactly the black of the
@@ -172,7 +171,7 @@ static struct codes Pack(const double pq[3])
   return c;
 }
 
-// the model of Kodi's pipeline: the LUTs as stored and sampled, the matrix, the blend over black (alpha a^2)
+// Historical LUT model for comparison only, including its treatment of premultiplied RGB.
 static struct codes Model(const uint8_t px[4], const float* degamma, const float* tf)
 {
   double lin[3], bt[3], pq[3];
@@ -186,13 +185,18 @@ static struct codes Model(const uint8_t px[4], const float* degamma, const float
   return Pack(pq);
 }
 
-// the exact conversion of the same GUI pixel (double precision), its blending as the shader blends it
+// Reference for the sRGB setting. Use the BT.2087 coefficients before rounding to shader precision.
 static struct codes Exact(const uint8_t px[4], double white)
 {
+  static const double matrix[3][3] = {
+      {0.627403895934699, 0.329283038377884, 0.0433130656874169},
+      {0.0690972893582956, 0.919540395075459, 0.0113623155662454},
+      {0.0163914388751503, 0.0880133078772257, 0.895595253247624}};
   double lin[3], bt[3], pq[3];
   for (int i = 0; i < 3; i++)
   {
-    const double v = px[i] / 255.0;
+    // The GUI buffer already includes coverage. Apply it only in the PQ blend below.
+    const double v = px[3] ? fmin(1.0, (double)px[i] / px[3]) : 0.0;
     lin[i] = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
   }
   const double m1 = 2610.0 / 16384, m2 = 2523.0 / 4096 * 128, c1 = 3424.0 / 4096, c2 = 2413.0 / 4096 * 32,
@@ -200,7 +204,7 @@ static struct codes Exact(const uint8_t px[4], double white)
   const double a = px[3] / 255.0;
   for (int i = 0; i < 3; i++)
   {
-    bt[i] = BT709_TO_BT2020[i][0] * lin[0] + BT709_TO_BT2020[i][1] * lin[1] + BT709_TO_BT2020[i][2] * lin[2];
+    bt[i] = matrix[i][0] * lin[0] + matrix[i][1] * lin[1] + matrix[i][2] * lin[2];
     const double y = pow(fmax(bt[i], 0) * white / 10000.0, m1);
     pq[i] = pow((c1 + c2 * y) / (1 + c3 * y), m2) * a * a;
   }
@@ -226,7 +230,8 @@ static const struct patch PATCHES[] = {
     {"green", {0, 255, 0, 255}},             {"blue", {0, 0, 255, 255}},
     {"Estuary blue", {18, 160, 199, 255}},   {"Estuary dark", {28, 32, 40, 255}},
     {"yellow", {255, 255, 0, 255}},          {"white 50 % (FBO a 128)", {128, 128, 128, 128}},
-    {"grey a 64", {64, 64, 64, 64}},         {"skin shade a 192", {20, 24, 30, 192}},
+    {"white a 64", {64, 64, 64, 64}},        {"skin shade a 192", {20, 24, 30, 192}},
+    {"Estuary tint", {14, 89, 126, 255}},    {"Hades tint", {8, 8, 10, 255}},
 };
 #define NPATCH (sizeof(PATCHES) / sizeof(PATCHES[0]))
 // each patch: 128 x 64 pixels at x = 200 + 160 * (i % 16), y = 200 + 100 * (i / 16), rows from the top
@@ -359,6 +364,7 @@ int main(int argc, char** argv)
   glUniform1i(glGetUniformLocation(prog, "u_lutDegamma"), 1);
   glUniform1i(glGetUniformLocation(prog, "u_lutTF"), 2);
   glUniform1f(glGetUniformLocation(prog, "u_ootfGamma"), 0.0f);
+  glUniform1f(glGetUniformLocation(prog, "u_guiGamma"), 0.0f); // sRGB
   const GLint uProj = glGetUniformLocation(prog, "u_proj");
   glUseProgram(0);
 

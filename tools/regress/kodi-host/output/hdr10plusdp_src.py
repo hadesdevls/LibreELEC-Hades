@@ -64,6 +64,13 @@ need(all(n == 1 for n in alone.values()) and
      len(re.findall(r'SupportsProperty\(CHDR10PlusOutput::PROPERTY\)', ws)) == 10 and
      'HDR10PlusSends(*connector)' in body(ws, 'std::string CWinSystemGbm::HDR10PlusNotSentWhy() const') and
      'SupportsProperty(CHDR10PlusOutput::PROPERTY)' not in gc, 'nothing else goes by the property alone')
+send = body(ws, 'void CWinSystemGbm::SetHDR10Plus(')
+need('  output.coloursHad =\n      !HDR10PlusOnRequest(*connector) ||\n'
+     '      (!modeset && m_hdr10Plus.ColoursHad(CHDR10PlusOutput::Clock::now()));\n' in send and
+     0 < send.find('output.coloursHad =') < send.find('switch (m_hdr10Plus.Next(output, payload))'),
+     'over DisplayPort the display is told the colorimetry before HDR10+ takes the place of its packet')
+need('  if (mayModeset)\n    m_hdr10Plus.SignalCommitted(CHDR10PlusOutput::Clock::now());\n' in ws and
+     ws.count('m_hdr10Plus.SignalCommitted(') == 1, '... since the last commit that could set a mode')
 modes = [ws[max(0, m.start() - 90):m.start()] for m in re.finditer(r'CDVPlusModeStart::NeededFor\(', ws)] + \
         [gc[max(0, m.start() - 90):m.start()] for m in re.finditer(r'CDVPlusModeStart::NeededFor\(', gc)]
 need(len(modes) == 3 and all('!HDR10PlusOnRequest(' in m for m in modes),

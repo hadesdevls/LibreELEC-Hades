@@ -1,0 +1,1949 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:43:49 +0000
+Subject: [PATCH] HDR: give each picture its own measurement, also after a jump
+
+The first picture of a video, and the first after a jump, went out
+without a measurement and the next one with it, so the brightness could
+change between the two. The first one now waits for its own, 20 ms at
+the most. Each measurement is tied to its picture, and none of a scene
+before is used. A paused one is measured again when the setting that
+leaves burnt-in text out changes. The automatic level of fidelity for
+slow GPUs compares levels only by frames of the same work.
+---
+ tools/dvbridge/dvbridge_hdr10plus.c           |  79 ++--
+ tools/dvbridge/dvbridge_hdr10plus.h           |  16 +-
+ tools/dvbridge/dvbridge_measure.c             |  24 ++
+ tools/dvbridge/dvbridge_measure.h             |   8 +-
+ tools/dvbridge/dvbridge_measured.c            |   9 +-
+ .../DVDCodecs/Video/DVDVideoCodec.h           |   5 +-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  67 ++--
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   9 +-
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |   3 +-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |   5 +-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |   3 +
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  67 +++-
+ .../HwDecRender/RendererVAAPIGLES.h           |   4 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      |   2 +
+ .../VideoRenderers/LinuxRendererGLES.h        |   4 +
+ .../VideoRenderers/RenderManager.cpp          |  20 +-
+ .../VideoRenderers/RenderManager.h            |  33 ++
+ xbmc/windowing/gbm/DVGuiStep.h                |  63 +++-
+ xbmc/windowing/gbm/DVHdr10PlusFill.h          |  19 +-
+ xbmc/windowing/gbm/DVStepDown.h               | 113 ++++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 338 +++++++++++++++---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  33 +-
+ 22 files changed, 755 insertions(+), 169 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_hdr10plus.c b/tools/dvbridge/dvbridge_hdr10plus.c
+index f4adaa15b217eadce588dd236fb84f357dfd2fec..59600ab8fcac01153d86aec4616a26059fa9efbb 100644
+--- a/tools/dvbridge/dvbridge_hdr10plus.c
++++ b/tools/dvbridge/dvbridge_hdr10plus.c
+@@ -198,12 +198,15 @@ bool dvbridge_hdr10plus_level1(const AVDynamicHDRPlus *m, struct dvbridge_hdr10p
+ 
+ static bool same_q(AVRational a, AVRational b)
+ {
+-    return av_cmp_q(a, b) == 0 || (a.num == 0 && b.num == 0);
++    /* A valid zero is not an absent or malformed fraction. Identical unset fields still match. */
++    if (a.num == b.num && a.den == b.den)
++        return true;
++    return a.den > 0 && b.den > 0 && av_cmp_q(a, b) == 0;
+ }
+ 
+ bool dvbridge_hdr10plus_same_scene(const AVDynamicHDRPlus *a, const AVDynamicHDRPlus *b)
+ {
+-    if (!a || !b || a->num_windows != b->num_windows ||
++    if (!a || !b || a->application_version != b->application_version || a->num_windows != b->num_windows ||
+         !same_q(a->targeted_system_display_maximum_luminance, b->targeted_system_display_maximum_luminance))
+         return false;
+     const int windows = a->num_windows < 1 ? 1 : a->num_windows > 3 ? 3 : a->num_windows;
+@@ -244,15 +247,45 @@ AVDOVIMetadata *dvbridge_hdr10plus_metadata(const struct dvbridge_hdr10plus_l1 *
+               : NULL;
+ }
+ 
++bool dvbridge_profile81_same_source(const AVMasteringDisplayMetadata *previous, const AVContentLightMetadata *old_light,
++                                    const AVMasteringDisplayMetadata *mastering, const AVContentLightMetadata *light)
++{
++    return previous && previous->has_luminance && mastering && mastering->has_luminance &&
++           same_q(previous->min_luminance, mastering->min_luminance) &&
++           same_q(previous->max_luminance, mastering->max_luminance) &&
++           (old_light ? old_light->MaxCLL : 0) == (light ? light->MaxCLL : 0) &&
++           (old_light ? old_light->MaxFALL : 0) == (light ? light->MaxFALL : 0);
++}
++
++static bool valid_mastering(const AVMasteringDisplayMetadata *mastering)
++{
++    if (!mastering || !mastering->has_luminance || mastering->max_luminance.den <= 0 ||
++        mastering->min_luminance.den <= 0)
++        return false;
++    const double max_nits = av_q2d(mastering->max_luminance), min_nits = av_q2d(mastering->min_luminance);
++    return max_nits > 0 && max_nits <= 10000 && min_nits >= 0 && min_nits < max_nits;
++}
++
++static void set_source(AVDOVIMetadata *m, AVDOVIDmData *e, const AVMasteringDisplayMetadata *mastering,
++                       const AVContentLightMetadata *light)
++{
++    AVDOVIColorMetadata *col = av_dovi_get_color(m);
++    const double max_nits = av_q2d(mastering->max_luminance), min_nits = av_q2d(mastering->min_luminance);
++    /* the mastering display, as PQ codes (dovi_tool's table, Level6::source_meta_from_l6(), is these codes for
++     * 1000, 2000, 4000 and 10000 cd/m2 and 0.005; a minimum of at most 0.001 is 7 there) */
++    col->source_min_pq = min_nits <= 0.001 ? 7 : code12(pq_from_linear(min_nits / 10000));
++    col->source_max_pq = code12(pq_from_linear(max_nits / 10000));
++    e->l6.max_luminance = (uint16_t)floor(max_nits + 0.5);
++    e->l6.min_luminance = (uint16_t)fmin(UINT16_MAX, floor(min_nits * 10000 + 0.5));
++    e->l6.max_cll = light ? (uint16_t)(light->MaxCLL > 65535 ? 65535 : light->MaxCLL) : 0;
++    e->l6.max_fall = light ? (uint16_t)(light->MaxFALL > 65535 ? 65535 : light->MaxFALL) : 0;
++}
++
+ AVDOVIMetadata *dvbridge_profile81_metadata(unsigned min_pq, unsigned max_pq, unsigned avg_pq, const unsigned area[4],
+                                             const AVMasteringDisplayMetadata *mastering,
+                                             const AVContentLightMetadata *light, bool scene_refresh, size_t *size)
+ {
+-    if (min_pq > max_pq || max_pq > 4095 || avg_pq > 4095 || !mastering || !mastering->has_luminance || !size || mastering->max_luminance.den <= 0 ||
+-        mastering->min_luminance.den <= 0)
+-        return NULL;
+-    const double max_nits = av_q2d(mastering->max_luminance), min_nits = av_q2d(mastering->min_luminance);
+-    if (!(max_nits > 0 && max_nits <= 10000 && min_nits >= 0 && min_nits < max_nits))
++    if (min_pq > max_pq || max_pq > 4095 || avg_pq > 4095 || !size || !valid_mastering(mastering))
+         return NULL;
+     AVDOVIMetadata *m = av_dovi_metadata_alloc(size);
+     if (!m)
+@@ -313,10 +346,6 @@ AVDOVIMetadata *dvbridge_profile81_metadata(unsigned min_pq, unsigned max_pq, un
+     col->signal_color_space = 0;
+     col->signal_chroma_format = 0;
+     col->signal_full_range_flag = 1;
+-    /* the mastering display, as PQ codes (dovi_tool's table, Level6::source_meta_from_l6(), is these codes for
+-     * 1000, 2000, 4000 and 10000 cd/m2 and 0.005; a minimum of at most 0.001 is 7 there) */
+-    col->source_min_pq = min_nits <= 0.001 ? 7 : code12(pq_from_linear(min_nits / 10000));
+-    col->source_max_pq = code12(pq_from_linear(max_nits / 10000));
+     col->source_diagonal = 42;
+ 
+     m->num_ext_blocks = 0;
+@@ -336,10 +365,7 @@ AVDOVIMetadata *dvbridge_profile81_metadata(unsigned min_pq, unsigned max_pq, un
+     e->l5.bottom_offset = area ? area[3] : 0;
+     e = av_dovi_get_ext(m, m->num_ext_blocks++);
+     e->level = 6;
+-    e->l6.max_luminance = (uint16_t)floor(max_nits + 0.5);
+-    e->l6.min_luminance = (uint16_t)floor(min_nits * 10000 + 0.5);
+-    e->l6.max_cll = light ? (uint16_t)(light->MaxCLL > 65535 ? 65535 : light->MaxCLL) : 0;
+-    e->l6.max_fall = light ? (uint16_t)(light->MaxFALL > 65535 ? 65535 : light->MaxFALL) : 0;
++    set_source(m, e, mastering, light);
+     return m;
+ }
+ 
+@@ -348,6 +374,8 @@ struct dvbridge_hdr10plus_scene {
+     AVDOVIMetadata *first; /* those metadata, with a scene refresh: what the first picture of the scene gets */
+     AVDOVIMetadata *made;  /* ... and without one: what the next pictures get */
+     size_t size;
++    AVMasteringDisplayMetadata mastering;
++    AVContentLightMetadata light;
+     /* the HDR10+ metadata of the last picture that had any, whether metadata could be made of them or not
+      * (dvbridge_hdr10plus_next_of()) */
+     AVDynamicHDRPlus seen;
+@@ -383,11 +411,10 @@ const AVDOVIMetadata *dvbridge_hdr10plus_next(struct dvbridge_hdr10plus_scene *s
+     if (!s || !size || !repeated)
+         return NULL;
+     *repeated = false;
+-    if (hdr10plus && mastering && mastering->has_luminance) {
+-        if (s->made && dvbridge_hdr10plus_same_scene(&s->from, hdr10plus)) {
+-            *size = s->size;
+-            return s->made;
+-        }
++    const bool same_source = s->made && dvbridge_profile81_same_source(&s->mastering, &s->light, mastering, light);
++    const bool have_source = same_source || valid_mastering(mastering);
++    const bool same_scene = hdr10plus && have_source && s->made && dvbridge_hdr10plus_same_scene(&s->from, hdr10plus);
++    if (hdr10plus && have_source && !same_scene) {
+         struct dvbridge_hdr10plus_l1 l1;
+         size_t bytes = 0;
+         AVDOVIMetadata *first = dvbridge_hdr10plus_level1(hdr10plus, &l1)
+@@ -403,6 +430,8 @@ const AVDOVIMetadata *dvbridge_hdr10plus_next(struct dvbridge_hdr10plus_scene *s
+             s->made = made;
+             s->size = bytes;
+             s->from = *hdr10plus;
++            s->mastering = *mastering;
++            s->light = light ? *light : (AVContentLightMetadata){0};
+             *size = bytes;
+             return s->first;
+         }
+@@ -410,7 +439,15 @@ const AVDOVIMetadata *dvbridge_hdr10plus_next(struct dvbridge_hdr10plus_scene *s
+     }
+     if (!s->made)
+         return NULL;
+-    *repeated = true;
++    /* The static metadata can change without a cut, even on a picture without statistics.
++     * Update only the reusable copy. The decoder already copied the first picture of the scene.
++     * A missing or invalid display cannot replace the last valid range. */
++    if (have_source && !same_source) {
++        set_source(s->made, av_dovi_find_level(s->made, 6), mastering, light);
++        s->mastering = *mastering;
++        s->light = light ? *light : (AVContentLightMetadata){0};
++    }
++    *repeated = !same_scene;
+     *size = s->size;
+     return s->made;
+ }
+diff --git a/tools/dvbridge/dvbridge_hdr10plus.h b/tools/dvbridge/dvbridge_hdr10plus.h
+index 39aff66dc0435dbed46890153695b5f8e5b887da..936fc2cdc8c34d7282c3c558bce14edfd26e60bd 100644
+--- a/tools/dvbridge/dvbridge_hdr10plus.h
++++ b/tools/dvbridge/dvbridge_hdr10plus.h
+@@ -63,9 +63,9 @@ struct dvbridge_hdr10plus_l1 {
+  * statistics are all 0 is black: its block is that of a black picture (the clamp's 2081 and 819). */
+ bool dvbridge_hdr10plus_level1(const AVDynamicHDRPlus *metadata, struct dvbridge_hdr10plus_l1 *l1);
+ 
+-/* Whether a picture's HDR10+ metadata are of the scene of the one before, as hdr10plus_tool tells its scenes:
+- * the same luminance parameters (MaxSCL, AverageMaxRGB and the distribution of each window), number of
+- * windows and targeted system display maximum luminance, and, where a curve is carried, the same curve. */
++/* Whether two pictures belong to the same HDR10+ scene. Compare the application version (it changes
++ * the meaning of the distribution) and the fields used by hdr10plus_tool: number of windows, MaxSCL,
++ * AverageMaxRGB, distribution and tone curve of each window, and targeted display peak. */
+ bool dvbridge_hdr10plus_same_scene(const AVDynamicHDRPlus *a, const AVDynamicHDRPlus *b);
+ 
+ /* The Dolby Vision metadata of the picture (av_free() it; *size its bytes): profile 8.1 over a 10-bit base layer,
+@@ -77,6 +77,11 @@ AVDOVIMetadata *dvbridge_hdr10plus_metadata(const struct dvbridge_hdr10plus_l1 *
+                                             const AVContentLightMetadata *light, bool scene_refresh,
+                                             size_t *size);
+ 
++/* Compare just the static inputs that make the source range and level 6 of a generated profile 8.1 picture.
++ * Missing content light levels have zero values. */
++bool dvbridge_profile81_same_source(const AVMasteringDisplayMetadata *previous, const AVContentLightMetadata *old_light,
++                                    const AVMasteringDisplayMetadata *mastering, const AVContentLightMetadata *light);
++
+ /* The same with a level 1 block given (12-bit PQ codes) and a level 5 block of area (the offsets left, right, top,
+  * bottom, in pixels of the picture; NULL: the whole picture, all four 0): for HDR10 measured as Dolby Vision
+  * (dvbridge_measured.h). (Hades: the level 5 block is there without area too: these are Hades' own metadata, and the
+@@ -94,8 +99,9 @@ void dvbridge_hdr10plus_scene_destroy(struct dvbridge_hdr10plus_scene *scene);
+ void dvbridge_hdr10plus_scene_reset(struct dvbridge_hdr10plus_scene *scene);
+ /* The metadata of the next picture (NULL: none), owned by scene until the next call (the caller copies them), from
+  * its own HDR10+ metadata and the static metadata of the stream (the luminance of the mastering display is needed):
+- * made when its scene is another than the last one made (with a scene refresh), the same bytes as for the picture
+- * before when it is of that scene (without one). A picture without HDR10+ metadata of its own, or with metadata
++ * made with a scene refresh when its scene changes, the same levels without another refresh otherwise.
++ * A replacement mastering display or content light level updates the static fields
++ * even across gaps in the statistics. A picture without HDR10+ metadata of its own, or with metadata
+  * from which no level 1 block can be made (dvbridge_hdr10plus_level1()), or without the mastering display, gets the
+  * last metadata made, *repeated: as FFmpeg's HEVC decoder gives the last RPU to a picture without one, so that it
+  * counts as a picture without metadata of its own. NULL when nothing was made yet. */
+diff --git a/tools/dvbridge/dvbridge_measure.c b/tools/dvbridge/dvbridge_measure.c
+index af1ffa2ec4c12cd8164c6eb8cb0991cc56deddae..b3107aec830ea0a63f880968fead5886fd0037dc 100644
+--- a/tools/dvbridge/dvbridge_measure.c
++++ b/tools/dvbridge/dvbridge_measure.c
+@@ -252,6 +252,16 @@ static bool slot_make(struct slot *s, int bw, int bh)
+     return glGetError() == GL_NO_ERROR;
+ }
+ 
++bool dvbridge_measure_full(const struct dvbridge_measure *m)
++{
++    if (!m)
++        return false;
++    for (int i = 0; i < SLOTS; ++i)
++        if (!m->slots[i].busy)
++            return false;
++    return true;
++}
++
+ bool dvbridge_measure_submit(struct dvbridge_measure *m, unsigned luma, unsigned chroma, int width, int height,
+                              const int window[2], double pts, uint64_t tag)
+ {
+@@ -331,6 +341,20 @@ bool dvbridge_measure_submit_ex(struct dvbridge_measure *m, unsigned luma, unsig
+     return true;
+ }
+ 
++bool dvbridge_measure_wait(struct dvbridge_measure *m, double pts, uint64_t tag, uint64_t ns)
++{
++    if (!m)
++        return false;
++    for (int i = 0; i < SLOTS; ++i) {
++        const struct slot *s = &m->slots[i];
++        if (!s->busy || s->pts != pts || s->tag != tag)
++            continue;
++        const GLenum wait = glClientWaitSync(s->fence, GL_SYNC_FLUSH_COMMANDS_BIT, ns);
++        return wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED;
++    }
++    return false;
++}
++
+ unsigned dvbridge_measure_collect(struct dvbridge_measure *m,
+                                   void (*done)(const struct dvbridge_measured_raw *raw, uint64_t tag, void *context),
+                                   void *context)
+diff --git a/tools/dvbridge/dvbridge_measure.h b/tools/dvbridge/dvbridge_measure.h
+index 3b7f166d5ec02b6d8b89b5cf35ac12d20c97d518..46e43d138c99099a2a8b4c3ca1cbe712ec4f0ae1 100644
+--- a/tools/dvbridge/dvbridge_measure.h
++++ b/tools/dvbridge/dvbridge_measure.h
+@@ -11,7 +11,7 @@
+  * two passes over the reduced pixel set of ST 2094-10:2021 6.1 (2x2 means of R'G'B', from the 10-bit 4:2:0 BT.2020
+  * picture as decoded, limited range), into two small float targets that are read back without waiting: the read
+  * back of a picture is taken when its fence has passed (dvbridge_measure_collect()), a frame or more later, which
+- * is why Kodi measures the pictures queued ahead of their presentation. Nothing waits for the GPU here. The GL
++ * is why Kodi measures the pictures queued ahead of their presentation. Only dvbridge_measure_wait() waits. The GL
+  * state of the caller is kept. */
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -26,6 +26,8 @@ struct dvbridge_measure;
+ /* (a GL ES 3 context with float render targets current, as the bridge's) */
+ struct dvbridge_measure *dvbridge_measure_create(void);
+ void dvbridge_measure_destroy(struct dvbridge_measure *m);
++/* True only when a new submission would need a slot retired first. No GL calls. */
++bool dvbridge_measure_full(const struct dvbridge_measure *m);
+ /* Queues the measurement of a picture: the GL textures of its luma (R16, the 10 bits at the top) and chroma (RG16,
+  * half size), width x height, over the block columns window (dvbridge_measured_window()); tag is given back with it.
+  * false: not queued (every slot is in flight, or GL failed: the picture is not measured). */
+@@ -43,6 +45,10 @@ bool dvbridge_measure_submit(struct dvbridge_measure *m, unsigned luma, unsigned
+  *  */
+ bool dvbridge_measure_submit_ex(struct dvbridge_measure *m, unsigned luma, unsigned chroma, int width, int height,
+                                 const int window[2], double pts, uint64_t tag, bool hlg);
++/* Waits until the GPU has finished the measurement of the picture of pts and tag, for ns nanoseconds at the most. For
++ * the first picture after a seek alone, before which there is no picture whose reading could serve: any other is
++ * collected without waiting. True: dvbridge_measure_collect() has it. */
++bool dvbridge_measure_wait(struct dvbridge_measure *m, double pts, uint64_t tag, uint64_t ns);
+ /* The measurements that the GPU has finished, in the order they were queued, each to done(); one not finished stops
+  * it (so that they come in order). Returns how many are still in flight. */
+ unsigned dvbridge_measure_collect(struct dvbridge_measure *m,
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index 3138491a43fc9960bf2b89fffcef4d2598b98afa..5f9f95c4a7f389da3e30f3597bad0f50d9bb6d5a 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -475,7 +475,7 @@ static bool step(struct dvbridge_measured *m, unsigned i, bool scene_only)
+      * picture before may be of long ago, so its difference is no motion. A picture before the time of a cut
+      * given, measured late, goes in without it.) */
+     bool given = false;
+-    while (m->given_n && m->given[0] <= p->pts + 1e-6 * fabs(p->pts) + 1e-9) {
++    while (m->given_n && m->given[0] <= p->pts) {
+         given = true;
+         --m->given_n;
+         memmove(&m->given[0], &m->given[1], m->given_n * sizeof(m->given[0]));
+@@ -576,9 +576,12 @@ static bool take_picture(struct dvbridge_measured *m, double pts, struct dvbridg
+         return false;
+     /* (pictures given before it and not presented, or measured after their presentation: into the scene as they
+      * were; a cut among them is signalled now, on the first picture presented after it) */
+-    while (m->count && m->kept[0].pts < pts - 1e-6 * fabs(pts) - 1e-9)
++    /* The GPU job carries a copy of the exact presentation timestamp,
++     * as does measured_add(). A relative tolerance grows with the time
++     * origin and can consume the next picture on a long timeline. */
++    while (m->count && m->kept[0].pts < pts)
+         m->late_cut = step(m, 0, scene_only) || m->late_cut;
+-    bool found = m->count && fabs(m->kept[0].pts - pts) <= 1e-6 * fabs(pts) + 1e-9;
++    bool found = m->count && m->kept[0].pts == pts;
+     bool cut = false;
+     if (found)
+         cut = step(m, 0, scene_only);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 4ac4dca2e9c9a1bb956652f64dd2dee2be220eef..9f6c1a3740a43e4b6bb9e27e65c193f36de38f3a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -158,8 +158,9 @@ public:
+   //! doviMetadata are made when it is presented, from what the window system measures of it
+   bool doviMeasured = false;
+   //! Hades: the picture is of HDR10+ sent as Dolby Vision where the stream's statistics may be
+-  //! missing (CDVHdr10PlusFill): what it is (dvbridge_hdr10plus_next_of(): DVBRIDGE_HDR10PLUS_*);
+-  //! 0 for any other. One that is not of its own statistics is measured (doviMeasured).
++  //! missing (CDVHdr10PlusFill): DVBRIDGE_HDR10PLUS_KIND and _CUT in the low bits, the decoder's
++  //! incomplete scene number above them. Zero outside this path. A picture without statistics
++  //! of its own is measured (doviMeasured).
+   unsigned int doviHdr10Plus = 0;
+   //! Hades: the picture was decoded by the processor (it is in system memory, not a VAAPI surface),
+   //! of single-layer Dolby Vision with its own RPU, in 10-bit 4:2:0 as the decoder gave it
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index b0349877aceb36beee63d1edfa8bbe5144b14770..b7b6843aca134cc8f7d3eee46d6af322a0b42d3e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -608,6 +608,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+       m_dvHdr10PlusScene = dvbridge_hdr10plus_scene_create();
+   }
+   dvbridge_hdr10plus_scene_reset(m_dvHdr10PlusScene);
++  m_dvHdr10PlusCut = 0;
+   // Hades: single-layer Dolby Vision with its own RPU, decoded for native output or for the
+   // reconstruction: where the processor decodes it, its pictures go to the bridge all the same
+   m_dvCpuPictures = (m_dvNativeOutput || m_dvConvert) &&
+@@ -2108,6 +2109,23 @@ void CDVDVideoCodecFFmpeg::MakeHdr10PlusMetadata(VideoPicture* picture)
+       m_dvHdr10PlusScene, hdr10plus, picture->hasDisplayMetadata ? &picture->displayMetadata : nullptr,
+       picture->hasLightMetadata ? &picture->lightMetadata : nullptr, &size, &repeated, &of);
+   const bool own = (of & DVBRIDGE_HDR10PLUS_KIND) == DVBRIDGE_HDR10PLUS_OWN;
++  // A late picture may be skipped before presentation, including the one with CUT. Tag the
++  // incomplete pictures of that scene until the stream supplies its own statistics again.
++  // A missing mastering display in the same scene is not a cut. A gap carries no tag.
++  if (own)
++    m_dvHdr10PlusCut = 0;
++  else if ((of & DVBRIDGE_HDR10PLUS_KIND) == DVBRIDGE_HDR10PLUS_INCOMPLETE)
++  {
++    if (of & DVBRIDGE_HDR10PLUS_CUT)
++    {
++      constexpr unsigned int step = DVBRIDGE_HDR10PLUS_CUT << 1;
++      m_dvHdr10PlusSequence += step;
++      if (!m_dvHdr10PlusSequence)
++        m_dvHdr10PlusSequence = step;
++      m_dvHdr10PlusCut = m_dvHdr10PlusSequence;
++    }
++    of |= m_dvHdr10PlusCut;
++  }
+   // Hades: not where the measurement cannot be had (asked for each picture: it is known only once
+   // the window system tried to set it up): then as before the filling
+   const bool fillOn =
+@@ -2120,17 +2138,7 @@ void CDVDVideoCodecFFmpeg::MakeHdr10PlusMetadata(VideoPicture* picture)
+   else if (fill)
+   {
+     // (nothing made of HDR10+ statistics yet: the metadata of its static metadata, measured)
+-    if (m_dvMeasuredPlaceholder.empty() && picture->hasDisplayMetadata &&
+-        picture->displayMetadata.has_luminance)
+-    {
+-      AVDOVIMetadata* placeholder = dvbridge_measured_placeholder(
+-          &picture->displayMetadata, picture->hasLightMetadata ? &picture->lightMetadata : nullptr,
+-          &size);
+-      if (placeholder)
+-        m_dvMeasuredPlaceholder.assign(reinterpret_cast<const uint8_t*>(placeholder),
+-                                       reinterpret_cast<const uint8_t*>(placeholder) + size);
+-      av_free(placeholder);
+-    }
++    UpdateMeasuredPlaceholder(picture);
+     if (!m_dvMeasuredPlaceholder.empty())
+       picture->doviMetadata.Assign(m_dvMeasuredPlaceholder.data(), m_dvMeasuredPlaceholder.size());
+   }
+@@ -2141,6 +2149,29 @@ void CDVDVideoCodecFFmpeg::MakeHdr10PlusMetadata(VideoPicture* picture)
+   }
+ }
+ 
++// Both measured HDR10 and the opening pictures of HDR10+ without statistics use this fallback.
++// Keep the last usable placeholder if a replacement is missing or cannot be made.
++void CDVDVideoCodecFFmpeg::UpdateMeasuredPlaceholder(const VideoPicture* picture)
++{
++  if (!picture->hasDisplayMetadata || !picture->displayMetadata.has_luminance)
++    return;
++  const auto* light = picture->hasLightMetadata ? &picture->lightMetadata : nullptr;
++  if (!m_dvMeasuredPlaceholder.empty() &&
++      dvbridge_profile81_same_source(&m_dvMeasuredDisplay, &m_dvMeasuredLight,
++                                     &picture->displayMetadata, light))
++    return;
++
++  size_t size = 0;
++  AVDOVIMetadata* made = dvbridge_measured_placeholder(&picture->displayMetadata, light, &size);
++  if (!made)
++    return;
++  const auto* data = reinterpret_cast<const uint8_t*>(made);
++  m_dvMeasuredPlaceholder.assign(data, data + size);
++  av_free(made);
++  m_dvMeasuredDisplay = picture->displayMetadata;
++  m_dvMeasuredLight = light ? *light : AVContentLightMetadata{};
++}
++
+ // Hades: the metadata of a picture of HDR10 measured as Dolby Vision as it leaves the decoder: profile
+ // 8.1 over the picture, the mastering display as the source range, level 1 from the static metadata
+ // (dvbridge_measured_placeholder()). The window system makes its level 1, level 5 and scene refresh
+@@ -2159,17 +2190,8 @@ void CDVDVideoCodecFFmpeg::MakeMeasuredMetadata(VideoPicture* picture)
+                                      reinterpret_cast<const uint8_t*>(made) + size);
+     av_free(made);
+   }
+-  else if (m_dvMeasuredPlaceholder.empty() && picture->hasDisplayMetadata &&
+-           picture->displayMetadata.has_luminance)
+-  {
+-    size_t size = 0;
+-    AVDOVIMetadata* made = dvbridge_measured_placeholder(
+-        &picture->displayMetadata, picture->hasLightMetadata ? &picture->lightMetadata : nullptr, &size);
+-    if (made)
+-      m_dvMeasuredPlaceholder.assign(reinterpret_cast<const uint8_t*>(made),
+-                                     reinterpret_cast<const uint8_t*>(made) + size);
+-    av_free(made);
+-  }
++  else if (!m_dvHlg)
++    UpdateMeasuredPlaceholder(picture);
+   if (!m_dvMeasuredPlaceholder.empty() &&
+       picture->doviMetadata.Assign(m_dvMeasuredPlaceholder.data(), m_dvMeasuredPlaceholder.size()))
+     picture->doviMeasured = true;
+@@ -3117,6 +3139,7 @@ void CDVDVideoCodecFFmpeg::Reset()
+   m_dvLateInRow = 0;
+   // (Hades: the first picture after it refreshes the scene, and none gets metadata from before)
+   dvbridge_hdr10plus_scene_reset(m_dvHdr10PlusScene);
++  m_dvHdr10PlusCut = 0;
+ #endif
+   m_hdr10PlusGap.Flush(); // Hades
+   m_hdr10PlusHold.Flush(); // Hades
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index a82538fd77c13d10d986ff6d89e730e29308e106..c269eedaeadeb97e898a96aa8b4cd91d4419fa9c 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -203,9 +203,12 @@ protected:
+   //! system (CDVHdr10PlusFill; advancedsettings.xml <video><dvhdr10plusfill>, on by default)
+   bool m_dvHdr10PlusFill{false};
+   dvbridge_hdr10plus_scene* m_dvHdr10PlusScene{nullptr};
++  //! The last number assigned and the incomplete scene still in effect (zero if none).
++  unsigned int m_dvHdr10PlusSequence{0};
++  unsigned int m_dvHdr10PlusCut{0};
+   void MakeHdr10PlusMetadata(VideoPicture* picture);
+   //! Hades: HDR10 measured as Dolby Vision (CDVDStreamInfo::doviMeasured): the metadata that each
+-  //! picture carries until the window system measures it (dvbridge_measured_placeholder()), made once
++  //! picture carries until the window system measures it (dvbridge_measured_placeholder())
+   bool m_dvMeasured{false};
+   //! Hades: ... of an HLG stream (CDVDStreamInfo::doviFromHlg, HLG as Dolby Vision): its pictures
+   //! go
+@@ -223,6 +226,10 @@ protected:
+   bool m_dvMeasuredInPlace{false};
+   //! ... and it was said that it cannot be (MakeMeasuredMetadata())
+   bool m_dvMeasuredPlaceholderTold{false};
++  //! Regenerate the unmeasured picture only when its static inputs change.
++  void UpdateMeasuredPlaceholder(const VideoPicture* picture);
++  AVMasteringDisplayMetadata m_dvMeasuredDisplay{};
++  AVContentLightMetadata m_dvMeasuredLight{};
+   std::vector<uint8_t> m_dvMeasuredPlaceholder;
+   void MakeMeasuredMetadata(VideoPicture* picture);
+ #endif
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index b5fb4368e1389c391bc37c9b31b6a6d013d0760f..428fb274fb369a339729283cb38cfc68efca0c84 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -2379,7 +2379,8 @@ inline bool Hdr10PlusModeToOld(int mode)
+ //! output for the video, the display takes native Dolby Vision in a mode that carries it, and, unless
+ //! the setting is ALWAYS, the display is not sent HDR10+ (CHDRCapabilities::SupportsHDR10Plus()).
+ //! Asked by the demuxer when a stream's packets bring HDR10+ metadata and no RPU (CDVHdr10Plus).
+-bool Hdr10PlusAsDolbyVision();
++//! Pass false for a policy query before the stream has been identified.
++bool Hdr10PlusAsDolbyVision(bool detected = true);
+ //! Hades: what Hdr10PlusAsDolbyVision() decides on what it reads: with NO_HDR10PLUS never for a
+ //! display that takes HDR10+ (it declares HDR10+ and its driver sends the metadata of each frame,
+ //! CWinSystemGbm::GetDisplayHDRCapabilities()), which keeps the video's own dynamic metadata; with
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 724e3c244ce39cd0ab29ccb95e08768a161fc008..bf375ddbe32865f280d74ca6e8d02db21d030e9f 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -2157,7 +2157,7 @@ void CDVDDemuxFFmpeg::DVOutputChoiceChanged()
+   if (!m_pFormatContext)
+     return;
+   const bool measured = DVBRIDGE::Hdr10AsDolbyVision();
+-  const bool fromHdr10Plus = DVBRIDGE::Hdr10PlusAsDolbyVision();
++  const bool fromHdr10Plus = DVBRIDGE::Hdr10PlusAsDolbyVision(false);
+   const bool fromHlg = DVBRIDGE::HlgAsDolbyVision();
+   for (unsigned int i = 0; i < m_pFormatContext->nb_streams; ++i)
+   {
+@@ -2187,7 +2187,8 @@ void CDVDDemuxFFmpeg::DVOutputChoiceChanged()
+     }
+     if (m_dvFromHdr10Plus.count(streamIdx))
+     {
+-      if (!fromHdr10Plus)
++      // This stream has supplied HDR10+ metadata. Update the player information too.
++      if (!DVBRIDGE::Hdr10PlusAsDolbyVision())
+       {
+         UnmakeFromHdr10Plus(stream, streamIdx, "the user chose another output for this video");
+         m_dvProbed[streamIdx] = std::numeric_limits<unsigned int>::max();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 1491b92cf08b1a97a54a912dcfc4504fae16f3e3..9e578fb924af26bdad8cfa97ecc12dd0f5312a71 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -298,6 +298,9 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+   ResetSeekDrop();
+   m_pairPace = {}; // (Hades)
+   m_renderManager.ShowVideo(false);
++#ifdef HAVE_DVBRIDGE
++  m_renderManager.StartVideoMeasurements();
++#endif
+ }
+ 
+ void CVideoPlayerVideo::ResetSeekDrop()
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 07cd385dc608c958600243fee3dfc90dddf4afda..25f836fa34b3923796b67980ae92d25b9c7555bb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -357,8 +357,25 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+                          !plain.hdr10plus.present && !DVBRIDGE::UsablePeak(plain.max_luma);
+   if (needsPeak)
+   {
++    // Include redraws even when they bypass SceneOf. Count the decision
++    // to return control to Kodi, not the shader or the eventual scanout.
++    if (m_peakWindow.video != layer.video)
++      m_peakWindow = {layer.video};
++    const auto decision = [&](bool returned)
++    {
++      m_peakWindow.returned += returned;
++      if (++m_peakWindow.decisions == 240)
++      {
++        CLog::Log(LOGINFO,
++                  "DVBridge: HDR10 without a peak: {} of 240 draws returned to Kodi, "
++                  "{} decisions reused across both paths",
++                  m_peakWindow.returned, m_peakWindow.reused);
++        m_peakWindow = {layer.video};
++      }
++    };
+     const auto fallback = [&]()
+     {
++      decision(true);
+       window->DiscardScenePicture();
+       return DVBRIDGE::CONVERSION_NOT_ASKED;
+     };
+@@ -373,8 +390,10 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+                                  layer.pts))
+     {
+       case Choice::FALLBACK:
++        ++m_peakWindow.reused;
+         return fallback();
+       case Choice::REUSE:
++        ++m_peakWindow.reused;
+         plain.scene.present = true;
+         plain.scene.max_pq = m_measuredPeak.Peak();
+         plain.scene.avg_pq = m_measuredPeak.Average();
+@@ -390,9 +409,11 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+         break;
+       }
+     }
++    decision(false);
+   }
+   else
+   {
++    m_peakWindow = {};
+     m_measuredPeak = {};
+     if (buffer.sceneMeasured && !plain.hdr10plus.present)
+     {
+@@ -509,14 +530,26 @@ void CRendererVAAPIGLES::MeasureAhead(int idx)
+   // same measurement, its own pictures (CWinSystemGbmGLESContext::SceneMeasurePicture())
+   if (buffer.sceneMeasured)
+   {
+-    if (buffer.sceneMeasureQueued || !buffer.videoBuffer || !m_isVAAPIBuffer ||
++    if (!buffer.videoBuffer || !m_isVAAPIBuffer ||
+         m_vaapiFourcc != VA_FOURCC_P010 || m_textureTarget != GL_TEXTURE_2D ||
+         buffer.scenePts == DVD_NOPTS_VALUE)
+       return;
+-    buffer.sceneMeasureQueued = true;
+     auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+         CServiceBroker::GetWinSystem());
+-    if (!window || !UploadTexture(idx))
++    if (!window)
++      return;
++    // A seek can discard measurements after we submitted the rest of the queue.
++    const uint64_t epoch = window->SceneMeasurementEpoch();
++    if (buffer.sceneMeasureEpoch != epoch)
++    {
++      buffer.sceneMeasureEpoch = epoch;
++      buffer.sceneMeasureQueued = false;
++      buffer.sceneMeasureAttempts = 0;
++    }
++    if (buffer.sceneMeasureQueued || buffer.sceneMeasureAttempts >= 2)
++      return;
++    ++buffer.sceneMeasureAttempts;
++    if (!UploadTexture(idx))
+       return;
+     CDVBridgeGLES::Layer layer{};
+     layer.layout = DVBRIDGE_P010;
+@@ -531,7 +564,9 @@ void CRendererVAAPIGLES::MeasureAhead(int idx)
+       layer.planes[p] = {plane.id, static_cast<int>(plane.texwidth),
+                          static_cast<int>(plane.texheight)};
+     }
+-    window->SceneMeasurePicture(layer);
++    buffer.sceneMeasureQueued = window->SceneMeasurePicture(layer);
++    // The first submission can consume a pending restart.
++    buffer.sceneMeasureEpoch = window->SceneMeasurementEpoch();
+     // (its surface is kept until the GPU has read it, as for the measurement below)
+     AfterRenderHook(idx);
+     return;
+@@ -539,17 +574,30 @@ void CRendererVAAPIGLES::MeasureAhead(int idx)
+   // (Hades: or an 8-bit picture of HLG sent as Dolby Vision, measured widened: WidenForBridge())
+   const bool hlg8 =
+       m_vaapiFourcc == VA_FOURCC_NV12 && buffer.doviBaseTransfer == DVBRIDGE::BASE_LAYER_HLG_TO_PQ;
+-  if (!buffer.doviMeasured || buffer.doviMeasureQueued || !buffer.videoBuffer || !m_isVAAPIBuffer ||
++  if (!buffer.doviMeasured || !buffer.videoBuffer || !m_isVAAPIBuffer ||
+       (m_vaapiFourcc != VA_FOURCC_P010 && !hlg8) || m_textureTarget != GL_TEXTURE_2D ||
+       buffer.doviPts == DVD_NOPTS_VALUE)
+     return;
+-  buffer.doviMeasureQueued = true;
+   auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+       CServiceBroker::GetWinSystem());
+-  if (!window || !UploadTexture(idx))
++  if (!window)
++    return;
++  if (buffer.doviMeasureEpoch != window->DVMeasurementEpoch())
++  {
++    buffer.doviMeasureEpoch = window->DVMeasurementEpoch();
++    buffer.doviMeasureQueued = false;
++    buffer.doviMeasureAttempts = 0;
++  }
++  if (buffer.doviMeasureQueued || buffer.doviMeasureAttempts >= 2)
++    return;
++  ++buffer.doviMeasureAttempts;
++  if (!UploadTexture(idx))
+     return;
+   CDVBridgeGLES::Layer layer{};
+   layer.layout = hlg8 ? DVBRIDGE_NV12 : DVBRIDGE_P010;
++  // The measurement must see the same transfer as RenderDVBridge(), including widened HLG.
++  layer.baseTransfer = buffer.doviBaseTransfer;
++  layer.video = buffer.doviVideo;
+   layer.width = m_sourceWidth;
+   layer.height = m_sourceHeight;
+   layer.chroma = buffer.doviChroma;
+@@ -563,7 +611,10 @@ void CRendererVAAPIGLES::MeasureAhead(int idx)
+   }
+   if (!WidenForBridge(idx, layer))
+     return;
+-  window->DVMeasurePicture(layer);
++  buffer.doviMeasureQueued = window->DVMeasurePicture(layer);
++  buffer.doviMeasureEpoch = window->DVMeasurementEpoch();
++  // A transient refusal may be retried by the next pass. Always fence a
++  // widened plane, including on failure. Presentation keeps its own try.
+   // Hades: the GPU reads its planes for the measurement after this, whether or not the picture
+   // is drawn: one let go without being drawn (late) keeps its buffer, and so its surface, until
+   // that read is done (NeedBuffer()), as a drawn one does until its frame is (AfterRenderHook()
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+index f211bc85722f3911cf45137f25635c9cf7acbce7..a4015f7a98a89f4f5ff1e2ff174a3f4e4bdbd840 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+@@ -95,6 +95,10 @@ protected:
+   std::int32_t m_vaapiFourcc{};
+ #ifdef HAVE_DVBRIDGE
+   DVBRIDGE::MeasuredFilmPeak m_measuredPeak;
++  struct
++  {
++    unsigned int video{}, decisions{}, returned{}, reused{};
++  } m_peakWindow;
+   bool DVFrameRejected(const char* stage);
+   DVBRIDGE::DiagnosticFailures m_dvRejected;
+   //! Hades: an 8-bit picture (NV12) of HLG sent as Dolby Vision given to the bridge as the same
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index db8c0a44e79828af9202923d66b89d718be94820..d901e23c894b7d2954aa4b4eadf2a82fd3837af9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -2945,6 +2945,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   buf.doviDuration = picture.iDuration > 0 ? picture.iDuration : 0.0;
+   buf.doviMeasured = picture.doviMeasured;
+   buf.doviMeasureQueued = false;
++  buf.doviMeasureAttempts = 0;
+   buf.doviHdr10Plus = picture.doviHdr10Plus;
+   buf.doviFromCpu = picture.doviFromCpu;
+   buf.hdr10PlusDynamic = picture.hdr10PlusDynamic;
+@@ -2953,6 +2954,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   // not one with HDR10+ statistics, which guide its mapping instead
+   buf.scenePts = picture.pts;
+   buf.sceneMeasureQueued = false;
++  buf.sceneMeasureAttempts = 0;
+   {
+     const auto* window = m_plainMap ? dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+                                           CServiceBroker::GetWinSystem())
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index ee08b81fde77bbd369c35f178f182afaa5f15065..8d3be4afcc850ba5ed99e30e54f9e207de99001b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -746,6 +746,8 @@ protected:
+     //! was given to the measurement ahead of its presentation (CRendererVAAPIGLES::MeasureAhead())
+     bool doviMeasured = false;
+     bool doviMeasureQueued = false;
++    unsigned int doviMeasureAttempts = 0;
++    uint64_t doviMeasureEpoch = 0;
+     //! Hades: what the picture is, of HDR10+ sent as Dolby Vision (VideoPicture::doviHdr10Plus)
+     unsigned int doviHdr10Plus = 0;
+     //! Hades: VideoPicture::doviFromCpu
+@@ -760,6 +762,8 @@ protected:
+     double scenePts = DVD_NOPTS_VALUE;
+     bool sceneMeasured = false;
+     bool sceneMeasureQueued = false;
++    unsigned int sceneMeasureAttempts = 0;
++    uint64_t sceneMeasureEpoch = 0;
+ #endif
+   };
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 63206f6e81b1e8b810e95a1cebe05f5c14932373..125e8e88d0c60121d9601e39962224f6ff162d3c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1313,11 +1313,25 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     {
+       int ahead[NUM_BUFFERS];
+       int count = 0;
++      MeasurementQueue queue;
+       {
+         std::unique_lock lock(m_presentlock);
+-        for (const int idx : m_queued)
+-          if (count < NUM_BUFFERS)
+-            ahead[count++] = idx;
++        queue = TakeMeasurementQueue();
++        if (queue != MeasurementQueue::HELD)
++        {
++          for (const int idx : m_queued)
++            if (count < NUM_BUFFERS)
++              ahead[count++] = idx;
++        }
++      }
++      // Retire only measurements of the old queue, before issuing any new GPU work.
++      if (queue == MeasurementQueue::SEEK || queue == MeasurementQueue::STREAM)
++      {
++        if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
++                CServiceBroker::GetWinSystem()))
++          window->ResetVideoMeasurements(queue == MeasurementQueue::SEEK);
++        // The one that is shown now goes first: it is waited for, and not behind the others.
++        m_pRenderer->MeasureAhead(m_presentsource);
+       }
+       for (int i = 0; i < count; ++i)
+         m_pRenderer->MeasureAhead(ahead[i]);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index 3543647da7bf093235b007a991f0ade9e5983f7c..09e52c136b44bb014e79af8f2bd9bb06b8edc734 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -202,6 +202,14 @@ public:
+    */
+   void SetDiscMenuWithoutPicture(std::shared_ptr<CDVDOverlay> group);
+   void ShowVideo(bool enable);
++#ifdef HAVE_DVBRIDGE
++  //! Called after the decoder discards the previous stream, before it adds any new pictures.
++  void StartVideoMeasurements()
++  {
++    std::unique_lock lock(m_presentlock);
++    m_measureNewStream = true;
++  }
++#endif
+   /*!
+    * \brief Hades: how far to set the player's clock back so that the pictures come due with the
+    *        refreshes of the output (ClockAlign.h). Called by the player just before the clock runs
+@@ -456,6 +464,31 @@ protected:
+   //! Scheduling runs under m_presentlock. The analyzer reads the same boundary outside
+   //! that lock, so only its published copy needs an atomic load.
+   uint64_t m_queueBoundary = 0;
++#ifdef HAVE_DVBRIDGE
++  enum class MeasurementQueue
++  {
++    HELD,
++    SAME,
++    SEEK,
++    STREAM
++  };
++  uint64_t m_measureBoundary = 0;
++  bool m_measureNewStream = false;
++
++  // m_presentlock. A discard may leave the old picture on screen while
++  // its successor is queued. Never measure across that boundary.
++  MeasurementQueue TakeMeasurementQueue()
++  {
++    if (m_Queue[m_presentsource].serial <= m_queueBoundary)
++      return MeasurementQueue::HELD;
++    if (!m_measureNewStream && m_measureBoundary == m_queueBoundary)
++      return MeasurementQueue::SAME;
++    m_measureBoundary = m_queueBoundary;
++    const bool stream = m_measureNewStream;
++    m_measureNewStream = false;
++    return stream ? MeasurementQueue::STREAM : MeasurementQueue::SEEK;
++  }
++#endif
+   //! Hades: last serial before a queue reset. Written under m_presentlock, read on the render
+   //! thread only while the analyzer is open. The old picture may stay visible through a seek.
+   std::atomic<uint64_t> m_discardedThrough{0};
+diff --git a/xbmc/windowing/gbm/DVGuiStep.h b/xbmc/windowing/gbm/DVGuiStep.h
+index 51ff5f1aa7ff70db96b31f3d72c1b9b18de9e0b9..842644cdd849e355b4ab6375b9e53f8f52e0b564 100644
+--- a/xbmc/windowing/gbm/DVGuiStep.h
++++ b/xbmc/windowing/gbm/DVGuiStep.h
+@@ -62,7 +62,8 @@ namespace GBM
+  * the level in use takes, times what the level above took for what this one took, measured in two
+  * windows next to each other) fits with RELEASE_AHEAD or RELEASE_WAITING of the period, and only
+  * RELEASE_WAIT measured frames after the format last went down; where the level it went up to does
+- * not keep up after all, it goes down again, and the wait doubles. Nothing goes up on a guess.
++ * not keep up for as long as it had waited, it goes down again, and the wait doubles, until the next
++ * video. Nothing goes up on a guess.
+  *
+  * What is found stays from one video to the next (Restart()), not from one session to the next:
+  * the frames without GUI elements of a format that needs a level are drawn at it from the first
+@@ -156,6 +157,7 @@ public:
+     w.sum += ms;
+     w.squares += ms * ms;
+     w.max = std::max(w.max, ms);
++    w.halves.Add(ms);
+     w.over += ms > LOADED_WAITING * periodMs ? 1 : 0;
+     if (++w.count < WINDOW)
+       return Step();
+@@ -200,7 +202,16 @@ public:
+   }
+ 
+   //! Native output ended: what is found stays, the windows begin again with the next video
+-  void Restart() { Seeked(); }
++  void Restart()
++  {
++    Seeked();
++    for (Format& f : m_formats)
++    {
++      f.releaseWait = RELEASE_WAIT;
++      f.retryWait = RETRY_WAIT;
++      f.upToKeep = false;
++    }
++  }
+ 
+ private:
+   static constexpr unsigned int SKIP = 6; //!< frames left out after a change
+@@ -217,9 +228,11 @@ private:
+   static constexpr unsigned int KNOWN_MIN = WINDOW / 2;
+   static constexpr double GAIN = 0.95;
+   //! measured frames after a format went down before it goes up again (a minute of film), doubled
+-  //! when the level it went up to did not keep up, up to about an hour of film
++  //! when the level it went up to did not keep up for as long, up to about an hour of film
+   static constexpr unsigned int RELEASE_WAIT = 1440;
+   static constexpr unsigned int RELEASE_MAX_WAIT = 64 * RELEASE_WAIT;
++  static constexpr double MOST_RATIO = 2; //!< as in CDVStepDown
++  static constexpr unsigned int RETRY_WAIT = 4 * RELEASE_WAIT; //!< likewise
+ 
+   struct Window
+   {
+@@ -227,6 +240,7 @@ private:
+     double sum = 0;
+     double squares = 0;
+     double max = 0;
++    CDVStepDown::Halves halves;
+     unsigned int over = 0; //!< frames over LOADED_WAITING of the period
+     Pace pace = Pace::PENDING;
+     unsigned int presented = 0;
+@@ -247,7 +261,8 @@ private:
+     //! to each other (0: not known)
+     std::array<double, LEVELS> ratio{};
+     int cameFrom = -1; //!< the level of before its last change, until a window at the new one ...
+-    double leftMs = 0; //!< ... and what it took
++    double leftMs = 0; //!< ... and what it took (0: its frames were not of the same work)
++    bool alike = false; //!< the frames of its last window were of the same work
+     Window window;
+     unsigned int skip = SKIP;
+     unsigned int behind = 0; //!< windows in a row that were behind, at its level
+@@ -255,9 +270,11 @@ private:
+     //! no level keeps up, at the pace of then: it is at the fastest
+     bool exhausted = false;
+     Pace exhaustedPace = Pace::PENDING;
++    unsigned int retryWait = RETRY_WAIT; //!< ... until it has been behind for so many frames
+     unsigned int sinceDown = 0; //!< measured frames since it last went down
+     unsigned int releaseWait = RELEASE_WAIT;
+-    bool upToKeep = false; //!< it went up, and no window has kept up there yet
++    bool upToKeep = false; //!< it went up, and has not kept up there for releaseWait yet
++    unsigned int sinceUp = 0; //!< ... measured frames since then
+ 
+     void Drop()
+     {
+@@ -378,7 +395,7 @@ private:
+     step.from = f.level;
+     step.to = to;
+     f.cameFrom = f.level;
+-    f.leftMs = f.ms[static_cast<size_t>(f.level)];
++    f.leftMs = f.alike ? f.ms[static_cast<size_t>(f.level)] : 0;
+     f.level = to;
+     f.Drop();
+     f.skip = std::max(f.skip, SKIP);
+@@ -396,15 +413,21 @@ private:
+     const double average = (w.sum - w.max) / n;
+     f.ms[at] = average;
+     f.error[at] = std::sqrt(std::max(0.0, (w.squares - w.max * w.max) / n - average * average) / n);
++    f.alike = w.halves.Alike();
+     // the first window after a change between two levels next to each other in the ladder: how
+-    // they compare
++    // they compare, where both were of the same work (as CDVStepDown)
+     if (f.cameFrom >= 0)
+     {
+       const int lower = std::max(f.cameFrom, f.level);
+-      if (CDVStepDown::Above(f.ladder, lower) == std::min(f.cameFrom, f.level) && f.leftMs > 0)
++      const int upper = std::min(f.cameFrom, f.level);
++      if (CDVStepDown::Above(f.ladder, lower) == upper)
+       {
+         const bool down = f.cameFrom < f.level;
+-        f.ratio[static_cast<size_t>(lower)] = down ? f.leftMs / average : average / f.leftMs;
++        if (f.leftMs > 0 && f.alike)
++          f.ratio[static_cast<size_t>(lower)] =
++              std::min(MOST_RATIO, down ? f.leftMs / average : average / f.leftMs);
++        else if (down && !(f.ratio[static_cast<size_t>(lower)] > 0))
++          f.ms[static_cast<size_t>(upper)] = 0;
+       }
+       f.cameFrom = -1;
+     }
+@@ -445,6 +468,15 @@ private:
+     step.behind = behind;
+     if (behind)
+     {
++      // what was found when no level kept up may have been of other scenes (as CDVStepDown)
++      if (f.exhausted && f.sinceDown >= f.retryWait)
++      {
++        f.exhausted = false;
++        f.retryWait = std::min(2 * f.retryWait, RELEASE_MAX_WAIT);
++        f.ratio.fill(0);
++        f.ms.fill(0);
++        f.ms[at] = average;
++      }
+       // frame ahead comes first; one window could have been slow for another reason
+       if (w.pace == Pace::PENDING || f.exhausted)
+         return step;
+@@ -490,8 +522,8 @@ private:
+     f.held = 0;
+     if (!known)
+       return step;
+-    // it keeps up here
+-    if (f.upToKeep)
++    // it keeps up here, and has for as long as it had waited
++    if (f.upToKeep && f.sinceUp >= f.releaseWait)
+     {
+       f.upToKeep = false;
+       f.releaseWait = RELEASE_WAIT;
+@@ -499,14 +531,17 @@ private:
+     const int above = Up(f, f.level);
+     if (above < 0 || f.sinceDown < f.releaseWait)
+       return step;
+-    // up: what the level above would take now, by what it took for what this one took
++    // up: what the level above would take now, by what it took for what this one took; where that
++    // is not known, once this one leaves that room itself (as CDVStepDown)
+     const double estimate = Now(f)[static_cast<size_t>(above)];
+-    if (estimate > 0 && estimate <= Release(w.pace) * f.periodMs)
++    const bool untried = !(estimate > 0);
++    if ((untried ? average : estimate) <= Release(w.pace) * f.periodMs)
+     {
+       step.estimateMs = estimate;
+       f.exhausted = false;
+       f.upToKeep = true;
+-      return Change(f, above, Why::FITS, step);
++      f.sinceUp = 0;
++      return Change(f, above, untried ? Why::UNTRIED : Why::FITS, step);
+     }
+     return step;
+   }
+diff --git a/xbmc/windowing/gbm/DVHdr10PlusFill.h b/xbmc/windowing/gbm/DVHdr10PlusFill.h
+index 7bff44ea2e9b22415f966b809fbf22347e030973..8a961f288492c37834cce92073c362b19f750846 100644
+--- a/xbmc/windowing/gbm/DVHdr10PlusFill.h
++++ b/xbmc/windowing/gbm/DVHdr10PlusFill.h
+@@ -137,9 +137,7 @@ public:
+     // starts a scene of the measurement; so does a cut of HDR10+ metadata without statistics)
+     const bool start = !m_stretch;
+     m_stretch = true;
+-    m_take = start || (k == INCOMPLETE && (kind & CUT))
+-                 ? Take::CUT
+-                 : Take::DETECT;
++    m_take = start || IncompleteCut(kind) ? Take::CUT : Take::DETECT;
+     return m_take;
+   }
+ 
+@@ -156,6 +154,7 @@ public:
+       // of its own statistics: as the decoder made them; a scene refresh where the display was
+       // sent another source before
+       const bool back = m_source != Source::HDR10PLUS;
++      m_incompleteScene = 0;
+       m_noneRun = 0;
+       if (cut || back)
+         ++m_counts.hdr10PlusScenes;
+@@ -182,7 +181,9 @@ public:
+       m_givenPending = false;
+     const bool foundCut =
+         m_take == Take::DETECT && !given && measured.measured && measured.refresh;
+-    const bool incompleteCut = k == INCOMPLETE && cut;
++    const bool incompleteCut = IncompleteCut(kind);
++    if (k == INCOMPLETE)
++      m_incompleteScene = kind & ~(KIND | CUT);
+     // (b) GAP_MAX pictures without HDR10+ metadata in a row in a scene of HDR10+: measured once
+     m_noneRun = k == NONE && m_source == Source::HDR10PLUS ? m_noneRun + 1 : 0;
+     const bool longGap = k == NONE && m_source == Source::HDR10PLUS && m_noneRun >= GAP_MAX;
+@@ -260,6 +261,7 @@ public:
+   void Reset()
+   {
+     m_source = Source::NONE;
++    m_incompleteScene = 0;
+     m_stretch = false;
+     m_take = Take::NONE;
+     m_givenPending = false;
+@@ -272,6 +274,14 @@ public:
+   Source GetSource() const { return m_source; }
+ 
+ private:
++  // The decoder numbers only incomplete scenes with a known cut. Accept that cut on the first
++  // picture presented, even if the picture with CUT was skipped. Never infer one from timing.
++  bool IncompleteCut(unsigned int kind) const
++  {
++    const unsigned int scene = kind & ~(KIND | CUT);
++    return (kind & KIND) == INCOMPLETE && ((kind & CUT) || (scene && scene != m_incompleteScene));
++  }
++
+   void Keep(bool valid, const unsigned int l1[3])
+   {
+     if (!valid)
+@@ -283,6 +293,7 @@ private:
+   }
+ 
+   Source m_source = Source::NONE;
++  unsigned int m_incompleteScene = 0;
+   bool m_stretch = false; //!< the picture before was measured (not of its own statistics)
+   Take m_take = Take::NONE; //!< what Before() asked for the picture of now
+   //! a start asked of the measurement for a picture that was not measured in time: its next
+diff --git a/xbmc/windowing/gbm/DVStepDown.h b/xbmc/windowing/gbm/DVStepDown.h
+index 8abc7f4a5d7dff51a9326920c34cf9191832c0fb..b510f8411ae7df5ba5af216af29025749ed815bd 100644
+--- a/xbmc/windowing/gbm/DVStepDown.h
++++ b/xbmc/windowing/gbm/DVStepDown.h
+@@ -81,7 +81,14 @@ namespace GBM
+  * more than the two measurements could be apart by chance) is passed over. When none keeps up, the
+  * format goes to the fastest level measured, the lowest of those that are not measured to save
+  * time on each other (with no level that saves time, the faithful one), and stays there until the
+- * refresh rate or the pace changes.
++ * refresh rate or the pace changes. Hades: or until it has been behind there for long enough
++ * (RETRY_WAIT, twice as long each time): then the levels are measured again.
++ *
++ * Hades: two levels are compared by two windows next to each other, so by frames that need the same
++ * work. Where the scene changed between them, they are not: each half of the two windows takes about
++ * as long as the other (Halves), or what was known of the two levels stays. (A lighter scene that
++ * began as a format went back up was taken for the time that the level had cost. The levels then
++ * seemed to save nothing, and the rest of the film was drawn at one that did not keep up.)
+  *
+  * Back up: the level above in the ladder is taken again when what it would take now fits with
+  * room to spare (RELEASE_AHEAD, RELEASE_WAITING of the period: the room between them and the marks
+@@ -92,8 +99,11 @@ namespace GBM
+  * the video). Nothing is tried on a guess or after a while: on a GPU whose frames have not become
+  * faster nothing goes up, and the frames do not stutter now and then for a trial. A format goes up
+  * only RELEASE_WAIT measured frames after it last went down; when the level it went up to does not
+- * keep up after all, it goes down again with that measurement, and the wait doubles. A format of
+- * less work is a format of its own, at level 0 until it is found not to keep up.
++ * keep up after all, it goes down again with that measurement, and the wait doubles. Hades: it
++ * stays doubled until the next video. (It began again at a minute once the level above had kept up
++ * for one window, so in a film whose light and heavy scenes take turns the format went up into
++ * every heavy scene.) A format of less work is a format of its own, at level 0 until it is found
++ * not to keep up.
+  *
+  * Hades: the clock of the GPU before the fidelity. Where a higher clock may still make the frames
+  * keep up (GPUPOWER::CClockRaise, amdgpu alone), Measured() is told to hold: a format that would go
+@@ -167,6 +177,35 @@ public:
+     bool held = false; //!< ... and the format would have gone down, but was told to hold
+   };
+ 
++  //! The frames of a window in two halves, each without its slowest frame: whether they were of the
++  //! same work
++  class Halves
++  {
++  public:
++    void Add(double ms)
++    {
++      Half& half = m_halves[m_count++ < WINDOW / 2 ? 0 : 1];
++      half.sum += ms;
++      half.max = std::max(half.max, ms);
++    }
++    bool Alike() const
++    {
++      const double first = m_halves[0].sum - m_halves[0].max;
++      const double second = m_halves[1].sum - m_halves[1].max;
++      return std::fabs(first - second) <= ALIKE * std::min(first, second);
++    }
++
++  private:
++    static constexpr double ALIKE = 0.1;
++    struct Half
++    {
++      double sum = 0;
++      double max = 0;
++    };
++    std::array<Half, 2> m_halves{};
++    unsigned int m_count = 0;
++  };
++
+   //! A ladder as the renderer gives it (bit n: level n draws another picture than the level of the
+   //! ladder above it), with the faithful picture in it and no level that does not exist
+   static unsigned int Ladder(unsigned int ladder) { return (ladder | 1u) & ((1u << LEVELS) - 1u); }
+@@ -357,6 +396,7 @@ public:
+     w.sum += ms;
+     w.squares += ms * ms;
+     w.max = std::max(w.max, ms);
++    w.halves.Add(ms);
+     w.over += ms > LOADED_WAITING * periodMs ? 1 : 0;
+     if (++w.count < WINDOW)
+       return Step();
+@@ -399,7 +439,16 @@ public:
+ 
+   //! Native output ended (the video, or a change of the display mode): the levels and what they
+   //! took stay, the windows begin again with the next video
+-  void Restart() { Seeked(); }
++  void Restart()
++  {
++    Seeked();
++    for (Format& f : m_formats)
++    {
++      f.releaseWait = RELEASE_WAIT;
++      f.retryWait = RETRY_WAIT;
++      f.wentUp = false;
++    }
++  }
+ 
+   /*!
+    * \brief What is known, as text, for Recall() in a later session
+@@ -497,7 +546,8 @@ public:
+         const int above = Above(f.ladder, n);
+         if (In(f.ladder, n) && above >= 0 && f.ms[static_cast<size_t>(above)] > 0 &&
+             f.ms[static_cast<size_t>(n)] > 0)
+-          f.ratio[static_cast<size_t>(n)] = f.ms[static_cast<size_t>(above)] / f.ms[static_cast<size_t>(n)];
++          f.ratio[static_cast<size_t>(n)] = std::min(
++              MOST_RATIO, f.ms[static_cast<size_t>(above)] / f.ms[static_cast<size_t>(n)]);
+       }
+       f.sinceDown = RELEASE_WAIT;
+     }
+@@ -561,9 +611,17 @@ private:
+   //! a level saves time when it takes less than this part of the other (as CDVPathChoice::GAIN)
+   static constexpr double GAIN = 0.95;
+   //! measured frames after a format went down before it goes up again (a minute of film), doubled
+-  //! when the level it went up to did not keep up, up to about an hour of film
++  //! each time it goes down again in a video, up to about an hour of film
+   static constexpr unsigned int RELEASE_WAIT = 1440;
+   static constexpr unsigned int RELEASE_MAX_WAIT = 64 * RELEASE_WAIT;
++  //! Hades: the most that a level is taken to take for the next one of the ladder. More than that is
++  //! a scene that changed between the two windows that compared them, and as a format goes up by
++  //! that measurement alone, it would stay down for good. Where it is true, the level above is
++  //! tried after the wait, and that doubles.
++  static constexpr double MOST_RATIO = 2;
++  //! Hades: measured frames after which the levels are measured again where none kept up and it still
++  //! does not (four minutes of film), doubled each time, up to RELEASE_MAX_WAIT
++  static constexpr unsigned int RETRY_WAIT = 4 * RELEASE_WAIT;
+   //! the most that Known() writes for a time, in hundredths of a millisecond (a second)
+   static constexpr uint64_t MAX_HUNDREDTHS = 100000;
+ 
+@@ -573,6 +631,7 @@ private:
+     double sum = 0;
+     double squares = 0;
+     double max = 0;
++    Halves halves;
+     unsigned int over = 0; //!< frames over LOADED_WAITING of the period
+     Pace pace = Pace::PENDING;
+     double periodMs = 0;
+@@ -592,7 +651,8 @@ private:
+     //! to each other (0: not known)
+     std::array<double, LEVELS> ratio{};
+     int cameFrom = -1; //!< the level of before its last change, until a window at the new one ...
+-    double leftMs = 0; //!< ... and what it took
++    double leftMs = 0; //!< ... and what it took (0: its frames were not of the same work)
++    bool alike = false; //!< the frames of its last window were of the same work
+     bool wayKnown = false;
+     bool way = true; //!< the way of drawing that the times are of (true: directly)
+     Window window;
+@@ -603,9 +663,10 @@ private:
+     bool exhausted = false;
+     double exhaustedPeriodMs = 0;
+     Pace exhaustedPace = Pace::PENDING;
++    unsigned int retryWait = RETRY_WAIT; //!< ... until it has been behind for so many frames
+     unsigned int sinceDown = 0; //!< measured frames since it last went down
+     unsigned int releaseWait = RELEASE_WAIT;
+-    bool upToKeep = false; //!< it went up, and no window has kept up there yet
++    bool wentUp = false; //!< it went up since it last went down
+ 
+     //! What its window had gathered: it begins again
+     void Drop()
+@@ -692,7 +753,7 @@ private:
+     step.from = f.level;
+     step.to = to;
+     f.cameFrom = f.level;
+-    f.leftMs = f.ms[static_cast<size_t>(f.level)];
++    f.leftMs = f.alike ? f.ms[static_cast<size_t>(f.level)] : 0;
+     f.level = to;
+     f.Drop();
+     f.skip = std::max(f.skip, SKIP);
+@@ -759,15 +820,22 @@ private:
+     const double average = (w.sum - w.max) / n;
+     f.ms[at] = average;
+     f.error[at] = std::sqrt(std::max(0.0, (w.squares - w.max * w.max) / n - average * average) / n);
++    f.alike = w.halves.Alike();
+     // the first window after a change between two levels next to each other in the ladder: how
+-    // they compare
++    // they compare. Hades: where the two were not of the same work, that is known from before or
++    // not at all, and the level above is then one that was never measured (below).
+     if (f.cameFrom >= 0)
+     {
+       const int lower = std::max(f.cameFrom, f.level);
+-      if (Above(f.ladder, lower) == std::min(f.cameFrom, f.level) && f.leftMs > 0)
++      const int upper = std::min(f.cameFrom, f.level);
++      if (Above(f.ladder, lower) == upper)
+       {
+         const bool down = f.cameFrom < f.level;
+-        f.ratio[static_cast<size_t>(lower)] = down ? f.leftMs / average : average / f.leftMs;
++        if (f.leftMs > 0 && f.alike)
++          f.ratio[static_cast<size_t>(lower)] =
++              std::min(MOST_RATIO, down ? f.leftMs / average : average / f.leftMs);
++        else if (down && !(f.ratio[static_cast<size_t>(lower)] > 0))
++          f.ms[static_cast<size_t>(upper)] = 0;
+       }
+       f.cameFrom = -1;
+     }
+@@ -808,6 +876,15 @@ private:
+     step.behind = behind;
+     if (behind)
+     {
++      // Hades: what was found when no level kept up may have been of other scenes
++      if (f.exhausted && f.sinceDown >= f.retryWait)
++      {
++        f.exhausted = false;
++        f.retryWait = std::min(2 * f.retryWait, RELEASE_MAX_WAIT);
++        f.ratio.fill(0);
++        f.ms.fill(0);
++        f.ms[at] = average;
++      }
+       // Frame ahead can still be had: it comes first. (Frames that keep up the way that waits can
+       // go up all the same: what fits that way fits a frame ahead.)
+       if (w.pace == Pace::PENDING || f.exhausted)
+@@ -827,9 +904,9 @@ private:
+       f.behind = 0;
+       // A level it went up to that does not keep up after all: it waits longer before it goes up
+       // again
+-      if (f.upToKeep)
++      if (f.wentUp)
+       {
+-        f.upToKeep = false;
++        f.wentUp = false;
+         f.releaseWait = std::min(2 * f.releaseWait, RELEASE_MAX_WAIT);
+       }
+       f.sinceDown = 0;
+@@ -855,12 +932,6 @@ private:
+     f.held = 0;
+     if (!known)
+       return step;
+-    // it keeps up here
+-    if (f.upToKeep)
+-    {
+-      f.upToKeep = false;
+-      f.releaseWait = RELEASE_WAIT;
+-    }
+     const int above = Above(f.ladder, f.level);
+     if (above < 0 || f.sinceDown < f.releaseWait)
+       return step;
+@@ -874,7 +945,7 @@ private:
+     {
+       step.estimateMs = estimate;
+       f.exhausted = false;
+-      f.upToKeep = true;
++      f.wentUp = true;
+       return Change(f, above, untried ? Why::UNTRIED : Why::FITS, step);
+     }
+     return step;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index d4a3c19d2f82ac4fd93084b9aea3fcb20b3bb2f9..eec5cd2e854a6dd3f1ec802b7c8da26522b74c38 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -5791,7 +5791,7 @@ bool DVBRIDGE::HlgAsDolbyVision()
+   return on;
+ }
+ 
+-bool DVBRIDGE::Hdr10PlusAsDolbyVision()
++bool DVBRIDGE::Hdr10PlusAsDolbyVision(bool detected)
+ {
+   // (the setting and the choice of the video first: the display is not asked about where they say
+   // no. Hades: the user's choice for the video, DOLBY_VISION, stands for the setting, also where the
+@@ -5815,6 +5815,8 @@ bool DVBRIDGE::Hdr10PlusAsDolbyVision()
+   // player information and once a video in kodi.log (the demuxer asks when it has looked at the
+   // stream, not for each picture)
+   const std::string why = Hdr10PlusAsDolbyVisionWhy(mode, choice, native, takesHdr10Plus);
++  if (!detected)
++    return why.empty();
+   const std::string over = Hdr10PlusAsDolbyVisionOver(mode, choice, native, takesHdr10Plus);
+   {
+     std::unique_lock lock(g_dvHdr10PlusWhyLock);
+@@ -5933,7 +5935,7 @@ bool DVBRIDGE::ConversionHdr10WasRefused()
+   return window && window->DVConversionHdr10Refused();
+ }
+ 
+-bool DVBRIDGE::WantsPlainMapping(const VideoPicture* picture, int toneMapMethod)
++bool DVBRIDGE::WantsPlainMapping(const VideoPicture* picture, int toneMapMethod, bool canMeasure)
+ {
+   const auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+   if (!window || !picture)
+@@ -5943,16 +5945,28 @@ bool DVBRIDGE::WantsPlainMapping(const VideoPicture* picture, int toneMapMethod)
+        picture->displayMetadata.max_luminance.den &&
+        UsablePeak(av_q2d(picture->displayMetadata.max_luminance))) ||
+       (picture->hasLightMetadata && UsablePeak(picture->lightMetadata.MaxCLL));
++  // Plain HDR10 without a mastering or content peak. A per-film setting is
++  // explicit. With scene measurement enabled, the renderer must verify
++  // a sample for this picture before asking the bridge to map it.
++  const bool sdrOutput = window->SupportsPlainMapping() || window->PlainMappingChosen(*picture);
++  const bool otherPeak =
++      canMeasure && IsReferenceToneMapMethod(toneMapMethod) &&
++      !picture->hdr10PlusDynamic && !picture->doviMetadata.Data() &&
++      sdrOutput &&
++      picture->color_transfer == AVCOL_TRC_SMPTE2084 &&
++      !KODI::UTILS::STEREO3D::IsStereo(picture->stereoMode) &&
++      ((window->SceneMappingWanted() && picture->pts != DVD_NOPTS_VALUE && std::isfinite(picture->pts)) ||
++       UsablePeak(KODI::WINDOWING::GBM::BY_HAND::FilmPeak(picture->doviVideo)));
+   // (Hades: on an output that takes no HDR, or, where it does, for a picture that the user chose to
+   // send as SDR: CWinSystemGbmGLESContext::HdrAsSdr())
+   return PlainMappingEligible(
+-      window->SupportsPlainMapping() || window->PlainMappingChosen(*picture),
++      sdrOutput,
+       IsReferenceToneMapMethod(toneMapMethod),
+       picture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && !picture->doviBaseIsPicture,
+       picture->color_transfer == AVCOL_TRC_SMPTE2084,
+       picture->color_transfer == AVCOL_TRC_ARIB_STD_B67,
+       picture->color_primaries == AVCOL_PRI_BT2020, picture->color_space == AVCOL_SPC_BT2020_NCL,
+-      peak, (picture->iFlags & DVP_FLAG_INTERLACED) != 0,
++      peak || otherPeak, (picture->iFlags & DVP_FLAG_INTERLACED) != 0,
+       // (Hades: a picture of a 3D video where the bridge draws it a view at a time: StereoPictureTaken())
+       KODI::UTILS::STEREO3D::IsStereo(picture->stereoMode) &&
+           !window->StereoPictureTaken(*picture, false));
+@@ -7246,6 +7260,8 @@ void CWinSystemGbmGLESContext::DVPlusEnd()
+   if (m_dvPlusGl)
+     dvbridge_dvplus_gl_reset(m_dvPlusGl.get());
+   m_dvPlusOn = -1;
++  m_dvPlusPresentedPts = DVD_NOPTS_VALUE;
++  m_dvPlusSerial = 0;
+   m_dvPlusMeasuredPts = DVD_NOPTS_VALUE;
+   m_dvPlusFrames = 0;
+   m_dvPlusStartPts = DVD_NOPTS_VALUE;
+@@ -7332,6 +7348,36 @@ std::string CWinSystemGbmGLESContext::DVPlusValues(const dvbridge_dvplus_stats&
+   return values;
+ }
+ 
++void CWinSystemGbmGLESContext::DVPlusResetMeasurements()
++{
++  // Readbacks are matched by timestamp. Retire both the pending GPU results
++  // and the CPU scene before a new picture can reuse a timestamp. Keep the
++  // packet of the last good copy in case reconstruction fails after a seek.
++  dvbridge_dvplus_gl_reset(m_dvPlusGl.get());
++  dvbridge_dvplus_reset(m_dvPlus.get());
++  m_dvPlusPresentedPts = DVD_NOPTS_VALUE;
++  m_dvPlusSerial = 0;
++  m_dvPlusMeasuredPts = DVD_NOPTS_VALUE;
++  m_dvPlusStartPts = DVD_NOPTS_VALUE;
++  m_dvPlusProvisional.reset();
++  m_dvPlusProvisionalFrames = 0;
++}
++
++bool CWinSystemGbmGLESContext::DVPlusBeginPicture(double pts, unsigned int serial)
++{
++  // A timestamp can recur even without a queue flush. Never treat a redraw
++  // of the same decoded picture as a cut.
++  if (m_dvPlusPresentedPts != DVD_NOPTS_VALUE &&
++      (pts < m_dvPlusPresentedPts ||
++       (pts == m_dvPlusPresentedPts && serial && m_dvPlusSerial && serial != m_dvPlusSerial)))
++    DVPlusResetMeasurements();
++
++  const bool resume = m_dvPlusPresentedPts == DVD_NOPTS_VALUE && m_dvPlusCopied.has_value();
++  m_dvPlusPresentedPts = pts;
++  m_dvPlusSerial = serial;
++  return resume;
++}
++
+ void CWinSystemGbmGLESContext::DVPlusCollect()
+ {
+   // the samples that the GPU has finished, into the scenes of their pictures
+@@ -7388,7 +7434,7 @@ int64_t CWinSystemGbmGLESContext::DVPlusLastVBlankNs() const
+ }
+ 
+ std::optional<std::array<uint8_t, 27>> CWinSystemGbmGLESContext::DVConversionHDR10Plus(
+-    double pts, const CDVMetadataBuffer& metadata)
++    double pts, unsigned int serial, const CDVMetadataBuffer& metadata)
+ {
+   bool wasSending = false;
+   bool byChoice = false;
+@@ -7458,12 +7504,22 @@ std::optional<std::array<uint8_t, 27>> CWinSystemGbmGLESContext::DVConversionHDR
+       PublishDVInfo(true);
+     return std::nullopt;
+   }
++  const bool repeat = pts == m_dvPlusPresentedPts && serial == m_dvPlusSerial;
++  const bool resume = DVPlusBeginPicture(pts, serial);
+   DVPlusCollect();
+   dvbridge_dvplus_rpu rpu{};
+   dvbridge_dvplus_rpu_of(metadata.Data(), metadata.Size(), &rpu);
+   dvbridge_dvplus_stats stats{};
+   bool refresh = false;
+-  const bool send = dvbridge_dvplus_present(m_dvPlus.get(), pts, &rpu, &stats, &refresh);
++  bool send = dvbridge_dvplus_present(m_dvPlus.get(), pts, &rpu, &stats, &refresh);
++  if (!send && repeat && m_dvPlusProvisional)
++  {
++    // A paused picture does not age provisional metadata. A late result
++    // can still replace it without waiting for playback to resume.
++    if (!dvbridge_dvplus_present_again(m_dvPlus.get(), pts, &stats))
++      return m_dvPlusProvisional;
++    send = true;
++  }
+   // (the first picture of a scene waits for its own measurement once it is drawn, where it can)
+   m_dvPlusStartPts = refresh ? pts : DVD_NOPTS_VALUE;
+   if (++m_dvPlusFrames % 240 == 0)
+@@ -7483,7 +7539,16 @@ std::optional<std::array<uint8_t, 27>> CWinSystemGbmGLESContext::DVConversionHDR
+   }
+   if (!send)
+   {
+-    // (Hades: the provisional metadata of the commit of the mode, until the first measurement)
++    // Keep an active HDR10+ output supplied while the new readback is pending.
++    // Use only this picture's level 1, never the packet of the old scene.
++    if (resume && dvbridge_dvplus_provisional(&rpu, &stats))
++    {
++      AVDynamicHDRPlus provisional{};
++      dvbridge_dvplus_metadata_version(&stats, HDR10PlusOutputVersion(), &provisional);
++      m_dvPlusProvisional = KODI::UTILS::HDR10PLUS::MakeVsif(provisional);
++      if (m_dvPlusProvisional)
++        return m_dvPlusProvisional;
++    }
+     if (CDVPlusModeStart::KeepProvisional(m_dvPlusProvisional.has_value(), false,
+                                           m_dvPlusProvisionalFrames,
+                                           dvbridge_dvplus_default_params.lost))
+@@ -8025,7 +8090,7 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+       m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
+   {
+     if (reconstructed)
+-      m_dvPlusCopied = DVConversionHDR10Plus(timed ? layer.pts : DVD_NOPTS_VALUE, metadata);
++      m_dvPlusCopied = DVConversionHDR10Plus(timed ? layer.pts : DVD_NOPTS_VALUE, serial, metadata);
+     else if (m_dvPlusRestart.load())
+       m_dvPlusCopied.reset();
+     SetHDR10Plus(m_dvPlusCopied);
+@@ -9742,6 +9807,42 @@ void CWinSystemGbmGLESContext::SceneTrades(dvbridge_hdr10_mapping& mapping,
+       highlights > 0 && highlights < static_cast<int>(std::size(detail)) ? detail[highlights] : 0.0f;
+ }
+ 
++namespace
++{
++// The most that the first picture of a video, or after a seek, waits for its own measurement: about
++// half a picture at 24 Hz, while the picture before it is still on the screen. A GPU that takes
++// longer shows it as before, without its scene.
++constexpr uint64_t FIRST_MEASUREMENT_NS = 20'000'000;
++} // namespace
++
++void CWinSystemGbmGLESContext::ResetVideoMeasurements(bool keepArea)
++{
++  // A new track may reuse the timestamps of the previous one, including
++  // pictures already measured ahead. Keep the output and its scanout intact.
++  if (m_dvPlusOn == 1 && !m_dvPlusRestart.load())
++    DVPlusResetMeasurements();
++  if (m_sceneMeasure && !m_sceneRestart.load())
++  {
++    ++m_sceneEpoch;
++    m_sceneSubmitted.clear();
++    m_scenePts = DVD_NOPTS_VALUE;
++    dvbridge_measure_reset(m_sceneMeasure.get());
++    dvbridge_measured_reset(m_sceneMeasured.get(), keepArea);
++    dvbridge_scene_map_reset(&m_sceneMap);
++  }
++  if (m_dvMeasure && !m_dvMeasureRestart.load())
++  {
++    ++m_dvMeasureEpoch;
++    m_dvMeasureSubmitted.clear();
++    m_dvMeasuredPts = DVD_NOPTS_VALUE;
++    dvbridge_measure_reset(m_dvMeasure.get());
++    dvbridge_measured_reset(m_dvMeasured.get(), keepArea);
++  }
++  m_dvFill.Reset();
++  m_dvFillHaveLast = false;
++  m_dvFillPts = DVD_NOPTS_VALUE;
++}
++
+ bool CWinSystemGbmGLESContext::SceneMeasureReady()
+ {
+   if (m_sceneRestart.exchange(false))
+@@ -9757,6 +9858,7 @@ bool CWinSystemGbmGLESContext::SceneMeasureReady()
+     m_sceneSubmitted.clear();
+     m_scenePts = DVD_NOPTS_VALUE;
+     m_sceneFrames = m_sceneLate = 0;
++    m_sceneTiming = {};
+     m_sceneTold = false;
+     if (m_sceneMeasure)
+       dvbridge_measure_reset(m_sceneMeasure.get());
+@@ -9771,7 +9873,17 @@ bool CWinSystemGbmGLESContext::SceneMeasureReady()
+   // (what is laid over the film, left out or not, also where that is changed while it plays: its scene starts again)
+   const bool leaveBurnt = FilmNow(DVBRIDGE::VideoNumber()).leaveBurnt;
+   if (m_sceneMeasured && m_sceneMeasuredBurnt != leaveBurnt)
++  {
++    // Replacing the reducer drops completed measurements. A queued timestamp
++    // must no longer suppress a new sample, even for the paused picture.
++    if (!m_sceneSubmitted.empty())
++    {
++      ++m_sceneEpoch;
++      m_sceneSubmitted.clear();
++      dvbridge_measure_reset(m_sceneMeasure.get());
++    }
+     m_sceneMeasured.reset();
++  }
+   if (!m_sceneMeasured)
+   {
+     // the average as measured: dovi_tool's floor is for the metadata of a Dolby Vision stream, not
+@@ -9801,25 +9913,58 @@ bool CWinSystemGbmGLESContext::SceneMeasureReady()
+   return m_sceneMeasure && m_sceneMeasured;
+ }
+ 
+-void CWinSystemGbmGLESContext::SceneMeasurePicture(const CDVBridgeGLES::Layer& layer)
++void CWinSystemGbmGLESContext::SceneCollectMeasurements()
++{
++  m_sceneTiming.pending = dvbridge_measure_collect(
++      m_sceneMeasure.get(),
++      [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
++      {
++        auto* self = static_cast<CWinSystemGbmGLESContext*>(context);
++        dvbridge_measured_picture picture;
++        if (tag == self->m_sceneEpoch &&
++            dvbridge_measured_reduce(self->m_sceneMeasured.get(), raw, &picture))
++        {
++          ++self->m_sceneTiming.reduced;
++          dvbridge_measured_add(self->m_sceneMeasured.get(), &picture);
++        }
++      },
++      this);
++}
++
++bool CWinSystemGbmGLESContext::SceneMeasurePicture(const CDVBridgeGLES::Layer& layer,
++                                                   bool atDraw)
+ {
+   if (layer.layout != DVBRIDGE_P010 || !SceneMeasureReady())
+-    return;
++    return false;
+   if (std::find(m_sceneSubmitted.begin(), m_sceneSubmitted.end(), layer.pts) !=
+       m_sceneSubmitted.end())
+-    return;
++    return true;
++  // The decoder can refill the queue after a batch of late pictures
++  // is skipped while the full ring still holds completed results.
++  // Give the whole queue one nonblocking drain, not one per submission.
++  if (m_sceneDrainEpoch != m_sceneEpoch && dvbridge_measure_full(m_sceneMeasure.get()))
++  {
++    m_sceneDrainEpoch = m_sceneEpoch;
++    SceneCollectMeasurements();
++  }
+   int window[2];
+   dvbridge_measured_window(m_sceneMeasured.get(), layer.width / 2, window);
++  auto& requests = atDraw ? m_sceneTiming.atDraw : m_sceneTiming.ahead;
++  ++requests.attempted;
+   if (!dvbridge_measure_submit(m_sceneMeasure.get(), layer.planes[0].texture,
+                                layer.planes[1].texture, layer.width, layer.height, window,
+                                layer.pts, m_sceneEpoch))
+-    return;
++    return false;
++  ++requests.accepted;
+   m_sceneSubmitted.push_back(layer.pts);
+   if (m_sceneSubmitted.size() > 64)
+     m_sceneSubmitted.pop_front();
++  return true;
+ }
+ 
+-void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbridge_plain& plain)
++void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer,
++                                        dvbridge_plain& plain,
++                                        bool* sceneCut)
+ {
+   if (layer.layout != DVBRIDGE_P010 || !SceneMeasureReady())
+     return;
+@@ -9837,22 +9982,57 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+   }
+   // (the time since the picture before, for a mapping that the user asked to ease within a scene)
+   const double since = m_scenePts != DVD_NOPTS_VALUE && layer.pts > m_scenePts ? layer.pts - m_scenePts : 0;
++  m_sceneTiming.samePts += m_scenePts == layer.pts;
+   m_scenePts = layer.pts;
+-  // (this picture, where it was not measured ahead)
+-  SceneMeasurePicture(layer);
+-  dvbridge_measure_collect(
+-      m_sceneMeasure.get(),
+-      [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
+-      {
+-        auto* self = static_cast<CWinSystemGbmGLESContext*>(context);
+-        dvbridge_measured_picture picture;
+-        if (tag == self->m_sceneEpoch &&
+-            dvbridge_measured_reduce(self->m_sceneMeasured.get(), raw, &picture))
+-          dvbridge_measured_add(self->m_sceneMeasured.get(), &picture);
+-      },
+-      this);
++  // Keep the presentation poll after an earlier look-ahead attempt. If
++  // this call itself drained the ring, do not poll the same fence twice.
++  const bool checkedAhead = m_sceneDrainEpoch == m_sceneEpoch;
++  const bool submitted = SceneMeasurePicture(layer, true);
++  // Before the first picture of a video, or after a seek, there is no reading to go on with: without
++  // its own it would be shown as the static metadata say, and the next one as its scene does.
++  if (submitted && m_sceneWaitedEpoch != m_sceneEpoch)
++  {
++    m_sceneWaitedEpoch = m_sceneEpoch;
++    dvbridge_measure_wait(m_sceneMeasure.get(), layer.pts, m_sceneEpoch, FIRST_MEASUREMENT_NS);
++  }
++  if (checkedAhead || m_sceneDrainEpoch != m_sceneEpoch)
++    SceneCollectMeasurements();
++  else if (submitted)
++    ++m_sceneTiming.pending; // Submitted just after the only poll of this draw.
++  m_sceneDrainEpoch.reset();
+   dvbridge_measured_l1 l1;
+-  const bool measured = dvbridge_measured_take(m_sceneMeasured.get(), layer.pts, &l1);
++  const bool measured = sceneCut ? dvbridge_measured_take_scene(m_sceneMeasured.get(), layer.pts, &l1)
++                                 : dvbridge_measured_take(m_sceneMeasured.get(), layer.pts, &l1);
++  // A matching black picture can have no usable scene peak. In the
++  // static-peak path only a missing timestamp gives a negative own_light.
++  const bool missing = sceneCut ? !measured : l1.own_light < 0.0f;
++  m_sceneLate += missing;
++  m_sceneTiming.missingWithWork += missing && m_sceneTiming.pending != 0;
++  if (++m_sceneFrames % 240 == 0)
++  {
++    const auto& t = m_sceneTiming;
++    CLog::Log(LOGINFO,
++              "DVBridge: HDR10 scene sampling in 240 draws: {} repeated timestamps, "
++              "submitted/rejected ahead {}/{}, at draw {}/{}, {} reduced, "
++              "{} without a matching result ({} with work pending)",
++              t.samePts, t.ahead.accepted, t.ahead.attempted - t.ahead.accepted,
++              t.atDraw.accepted, t.atDraw.attempted - t.atDraw.accepted, t.reduced,
++              m_sceneLate, t.missingWithWork);
++    m_sceneTiming = {};
++  }
++  if (sceneCut)
++    *sceneCut = measured && l1.refresh;
++  if (sceneCut && (!measured || !l1.measured))
++  {
++    // take() also consumes late cuts. Do not let a previous scene's
++    // brightness cross a missed cut, even if the next result is on time.
++    dvbridge_scene_map_reset(&m_sceneMap);
++    m_sceneOwnLight = -1.0f;
++    m_handMeasured = 0;
++    if (m_sceneFrames % 240 == 0)
++      m_sceneLate = 0;
++    return;
++  }
+   // (bounded by what the static metadata map from, as libplacebo takes them: the mastering
+   // display's white, or MaxCLL without it)
+   dvbridge_scene_map_picture now{};
+@@ -9889,8 +10069,12 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+       plain.scene.present && m_sceneMap.avg > 0 ? static_cast<float>(m_sceneMap.avg) / 4095.0f : 0.0f;
+   // (held at the static peak: mapped by the static metadata themselves, byte for byte)
+   plain.scene.at_peak = plain.scene.present && m_sceneMap.at_peak;
+-  ++m_sceneFrames;
+-  m_sceneLate += measured ? 0 : 1;
++  if (sceneCut && plain.scene.present && !m_sceneTold)
++  {
++    m_sceneTold = true;
++    CLog::Log(LOGINFO, "DVBridge: HDR10 to SDR without a declared peak, first measured scene {:.0f} cd/m2",
++              PqToNits(max));
++  }
+   if (plain.scene.present && !m_sceneTold)
+   {
+     m_sceneTold = true;
+@@ -11754,9 +11938,11 @@ void CWinSystemGbmGLESContext::DVMeasuredFree::operator()(dvbridge_measured* m)
+ 
+ bool CWinSystemGbmGLESContext::DVMeasureReady()
+ {
+-  if (m_dvMeasureRestart)
++  if (m_dvMeasureRestart.exchange(false))
+   {
+-    m_dvMeasureRestart = false;
++    m_dvMeasureFrames = m_dvMeasureLate = m_dvMeasureCuts = 0;
++    m_dvMeasureRepeats = m_dvMeasureRepeatLate = 0;
++    m_dvMeasureOnDemand = m_dvMeasureRejected = 0;
+     ++m_dvMeasureEpoch;
+     m_dvMeasureSubmitted.clear();
+     m_dvMeasuredPts = DVD_NOPTS_VALUE;
+@@ -12118,6 +12304,21 @@ void CWinSystemGbmGLESContext::DVL5Measured(const dvbridge_measured_raw* raw, ui
+                                   : nullptr);
+ }
+ 
++unsigned int CWinSystemGbmGLESContext::DVCollectMeasurements()
++{
++  return dvbridge_measure_collect(
++             m_dvMeasure.get(),
++             [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
++             {
++               auto* self = static_cast<CWinSystemGbmGLESContext*>(context);
++               dvbridge_measured_picture picture;
++               if (tag == self->m_dvMeasureEpoch &&
++                   dvbridge_measured_reduce(self->m_dvMeasured.get(), raw, &picture))
++                 dvbridge_measured_add(self->m_dvMeasured.get(), &picture);
++             },
++             this);
++}
++
+ bool CWinSystemGbmGLESContext::DVMeasurePicture(const CDVBridgeGLES::Layer& layer)
+ {
+   if (!m_dvBridge || !m_outputHandover.HoldsOutput() || layer.layout != DVBRIDGE_P010 ||
+@@ -12134,7 +12335,11 @@ bool CWinSystemGbmGLESContext::DVMeasurePicture(const CDVBridgeGLES::Layer& laye
+                                   layer.planes[1].texture, layer.width, layer.height, window,
+                                   layer.pts, m_dvMeasureEpoch,
+                                   layer.baseTransfer == DVBRIDGE_BASE_HLG_TO_PQ))
++  {
++    // Retire completed slots without waiting. The next attempt can use them.
++    DVCollectMeasurements();
+     return false;
++  }
+   m_dvMeasureSubmitted.push_back(layer.pts);
+   if (m_dvMeasureSubmitted.size() > 64)
+     m_dvMeasureSubmitted.pop_front();
+@@ -12157,24 +12362,26 @@ void CWinSystemGbmGLESContext::DVMeasuredMetadata(const CDVBridgeGLES::Layer& la
+     dvbridge_measure_reset(m_dvMeasure.get());
+     dvbridge_measured_reset(m_dvMeasured.get(), true);
+   }
++  const bool repeat = m_dvMeasuredPts == layer.pts;
+   m_dvMeasuredPts = layer.pts;
+-  // (this picture, where it was not measured ahead: what it shows comes with the pictures after it)
+-  DVMeasurePicture(layer);
+-  dvbridge_measure_collect(
+-      m_dvMeasure.get(),
+-      [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
+-      {
+-        auto* self = static_cast<CWinSystemGbmGLESContext*>(context);
+-        dvbridge_measured_picture picture;
+-        if (tag == self->m_dvMeasureEpoch &&
+-            dvbridge_measured_reduce(self->m_dvMeasured.get(), raw, &picture))
+-          dvbridge_measured_add(self->m_dvMeasured.get(), &picture);
+-      },
+-      this);
++  const bool ahead = std::find(m_dvMeasureSubmitted.begin(), m_dvMeasureSubmitted.end(),
++                               layer.pts) != m_dvMeasureSubmitted.end();
++  const bool submitted = ahead || DVMeasurePicture(layer);
++  // (as SceneOf(): the first one goes out with its own metadata too)
++  if (submitted && m_dvMeasureWaitedEpoch != m_dvMeasureEpoch)
++  {
++    m_dvMeasureWaitedEpoch = m_dvMeasureEpoch;
++    dvbridge_measure_wait(m_dvMeasure.get(), layer.pts, m_dvMeasureEpoch, FIRST_MEASUREMENT_NS);
++  }
++  const unsigned int pending = DVCollectMeasurements();
+   dvbridge_measured_l1 l1;
+   const bool measured = dvbridge_measured_take(m_dvMeasured.get(), layer.pts, &l1);
+   ++m_dvMeasureFrames;
+   m_dvMeasureLate += !measured;
++  m_dvMeasureRepeats += repeat;
++  m_dvMeasureRepeatLate += repeat && !measured;
++  m_dvMeasureOnDemand += !repeat && !ahead;
++  m_dvMeasureRejected += !repeat && !submitted;
+   m_dvMeasureCuts += measured && l1.refresh;
+   if (NativeDVLowLatency())
+     FilmBlackSeen(DVBRIDGE::VideoNumber(), layer.pts, l1.own_dark, l1.refresh);
+@@ -12185,7 +12392,20 @@ void CWinSystemGbmGLESContext::DVMeasuredMetadata(const CDVBridgeGLES::Layer& la
+               m_dvMeasureLate, m_dvMeasureCuts, l1.min_pq, l1.avg_pq, l1.max_pq, l1.area[0], l1.area[1],
+               l1.area[2], l1.area[3]);
+   if (m_dvMeasureFrames % 240 == 0)
++  {
++    // Retain the original 240-pass counter. A repeat can consume an
++    // outstanding measurement but cannot miss a new picture's deadline.
++    CLog::Log(LOGINFO,
++              "DVBridge: measurement timing: {} of {} new pictures late, {} without advance submission at "
++              "presentation, {} not submitted, {} repeated passes ({} without a fresh result), "
++              "{} GPU jobs pending now",
++              m_dvMeasureLate - m_dvMeasureRepeatLate, 240 - m_dvMeasureRepeats,
++              m_dvMeasureOnDemand, m_dvMeasureRejected, m_dvMeasureRepeats,
++              m_dvMeasureRepeatLate, pending);
+     m_dvMeasureLate = m_dvMeasureCuts = 0;
++    m_dvMeasureRepeats = m_dvMeasureRepeatLate = 0;
++    m_dvMeasureOnDemand = m_dvMeasureRejected = 0;
++  }
+   if (!l1.measured || !metadata.Data())
+     return;
+   std::vector<uint8_t> copy(metadata.Data(), metadata.Data() + metadata.Size());
+@@ -12306,17 +12526,7 @@ void CWinSystemGbmGLESContext::DVHdr10PlusMetadata(const CDVBridgeGLES::Layer& l
+     {
+       // (this picture, where it was not measured ahead)
+       DVMeasurePicture(layer);
+-      dvbridge_measure_collect(
+-          m_dvMeasure.get(),
+-          [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
+-          {
+-            auto* self = static_cast<CWinSystemGbmGLESContext*>(context);
+-            dvbridge_measured_picture picture;
+-            if (tag == self->m_dvMeasureEpoch &&
+-                dvbridge_measured_reduce(self->m_dvMeasured.get(), raw, &picture))
+-              dvbridge_measured_add(self->m_dvMeasured.get(), &picture);
+-          },
+-          this);
++      DVCollectMeasurements();
+       dvbridge_measured_l1 l1{};
+       measured.found = take == CDVHdr10PlusFill::Take::CUT
+                            ? dvbridge_measured_take_cut(m_dvMeasured.get(), layer.pts, &l1)
+@@ -17613,6 +17823,13 @@ void CWinSystemGbmGLESContext::DVGuiStepReport(const CDVGuiStep::Step& step, uin
+                 step.to, step.estimateMs, step.periodMs, step.to, DVStepWhat(step.to, ccm),
+                 step.from, which, window, known);
+       break;
++    case Why::UNTRIED:
++      CLog::Log(LOGINFO,
++                "DVBridge: frames with GUI elements over the picture: level {} leaves room to spare "
++                "here, and what level {} takes with frames like these is not known: they are drawn "
++                "at level {} ({}) from now on ({}; {}; {})",
++                step.from, step.to, step.to, DVStepWhat(step.to, ccm), which, window, known);
++      break;
+     default:
+       break;
+   }
+@@ -17866,6 +18083,13 @@ void CWinSystemGbmGLESContext::ConvStepReport(const CDVStepDown::Step& step, uin
+                 step.to, step.estimateMs, step.periodMs, step.to, DVStepWhat(step.to, ccm),
+                 step.from, which, window, known);
+       break;
++    case Why::UNTRIED:
++      CLog::Log(LOGINFO,
++                "DVBridge: Dolby Vision rebuilt for output as HDR10 or SDR: level {} leaves room to "
++                "spare here, and what level {} takes with frames like these is not known: drawn at "
++                "level {} ({}) from now on ({}; {}; {})",
++                step.from, step.to, step.to, DVStepWhat(step.to, ccm), which, window, known);
++      break;
+     case Why::LADDER:
+       CLog::Log(LOGINFO,
+                 "DVBridge: Dolby Vision rebuilt for output as HDR10 or SDR: {} have other levels "
+@@ -17955,8 +18179,8 @@ void CWinSystemGbmGLESContext::DVStepReport(const CDVStepDown::Step& step,
+       break;
+     case Why::UNTRIED:
+       why =
+-          StringUtils::Format("level {} was found with another driver or build and leaves room to "
+-                              "spare here, and level {} has not been measured with these ({})",
++          StringUtils::Format("level {} leaves room to spare here, and what level {} takes with "
++                              "frames like these is not known ({})",
+                               step.from, step.to, window);
+       break;
+     default:
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 04b488eee633e241d5e07d069e570916c0a7bde8..643b7ffd06a764a69abbe9870cb68b7672e249c7 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -385,9 +385,12 @@ public:
+                        bool layerNotDecoded = false,
+                        bool measuredPicture = false,
+                        unsigned int hdr10Plus = 0);
++  //! Start a new set of measurements on the render thread. A seek keeps the active area.
++  void ResetVideoMeasurements(bool keepArea);
+   //! Hades: HDR10 measured as Dolby Vision: a picture queued for presentation is measured on the
+   //! GPU ahead of it (render thread; only while native output is on). false: not measured.
+   bool DVMeasurePicture(const CDVBridgeGLES::Layer& layer);
++  uint64_t DVMeasurementEpoch() const { return m_dvMeasureEpoch + m_dvMeasureRestart.load(); }
+   //! \param tellModeset (Hades) the other subsystems are told of the modeset that leaving the
+   //!        transport is (not while the window or the window system goes)
+   //! \param withMode (Hades) the restoration goes out with the mode that the caller selected, in
+@@ -774,7 +777,8 @@ public:
+   //! (videoscreen.hadeshdr10specks; 0: none)
+   float SceneLeaveOut() const;
+   //! Hades: ... a picture queued for presentation measured ahead of it (render thread)
+-  void SceneMeasurePicture(const CDVBridgeGLES::Layer& layer);
++  bool SceneMeasurePicture(const CDVBridgeGLES::Layer& layer, bool atDraw = false);
++  uint64_t SceneMeasurementEpoch() const { return m_sceneEpoch; }
+   //! Hades: ... and, as it is presented, its scene into plain.scene (render thread): nothing where
+   //! nothing is measured yet, and the picture is mapped by its static metadata
+   void SceneOf(const CDVBridgeGLES::Layer& layer, dvbridge_plain& plain, bool* sceneCut = nullptr);
+@@ -821,10 +825,11 @@ public:
+    * DVBRIDGE::RebuiltHdr10PlusOf()), the picture has no time, or nothing of the video is measured
+    * yet; the frame then goes out as HDR10.
+    * \param pts the time of the picture (VideoPicture::doviPts)
++   * \param serial renderer identity, unchanged while redrawing a paused picture
+    * \param metadata its Dolby Vision metadata, which give its scene
+    */
+-  std::optional<std::array<uint8_t, 27>> DVConversionHDR10Plus(double pts,
+-                                                              const CDVMetadataBuffer& metadata);
++  std::optional<std::array<uint8_t, 27>> DVConversionHDR10Plus(
++      double pts, unsigned int serial, const CDVMetadataBuffer& metadata);
+   //! Hades: Dolby Vision may go out as HDR10+ in a video that starts now: the setting is on and the
+   //! display takes HDR10+ (any thread): DVBRIDGE::ConversionEligibleForHDR10Plus()
+   bool DVPlusPossible() const;
+@@ -1491,6 +1496,9 @@ private:
+   std::deque<double> m_dvMeasureSubmitted;
+   double m_dvMeasuredPts = DVD_NOPTS_VALUE;
+   unsigned int m_dvMeasureFrames = 0, m_dvMeasureLate = 0, m_dvMeasureCuts = 0;
++  unsigned int m_dvMeasureRepeats = 0, m_dvMeasureRepeatLate = 0;
++  unsigned int m_dvMeasureOnDemand = 0, m_dvMeasureRejected = 0;
++  unsigned int DVCollectMeasurements();
+   bool DVMeasureReady();
+   void DVMeasuredMetadata(const CDVBridgeGLES::Layer& layer, CDVMetadataBuffer& metadata);
+   //! Hades: level 5 offsets of a Dolby Vision video that say bars where its picture has content
+@@ -1892,6 +1900,10 @@ private:
+   std::unique_ptr<dvbridge_measured, DVMeasuredFree> m_sceneMeasured;
+   bool m_sceneMeasureFailed = false;
+   uint64_t m_sceneEpoch = 0;
++  std::optional<uint64_t> m_sceneWaitedEpoch; //!< whose first picture was waited for (FIRST_MEASUREMENT_NS)
++  std::optional<uint64_t> m_dvMeasureWaitedEpoch; //!< the same, for HDR10 measured as Dolby Vision
++  std::optional<uint64_t> m_sceneDrainEpoch; //!< One early drain per presentation and epoch.
++  void SceneCollectMeasurements();
+   std::deque<double> m_sceneSubmitted;
+   double m_scenePts = DVD_NOPTS_VALUE;
+   // Hades (3.0): what the user set by hand of the film's peak and of the times of its scenes (render thread), read again
+@@ -1924,6 +1936,15 @@ private:
+   static void HandTell(const char* what, const dvbridge_hdr10_mapping& mapping);
+   dvbridge_scene_map m_sceneMap{};
+   unsigned int m_sceneFrames = 0, m_sceneLate = 0;
++  // Render thread only. Jobs may cross the boundary of a 240-draw window.
++  struct
++  {
++    struct Requests
++    {
++      unsigned int attempted{}, accepted{};
++    } ahead, atDraw;
++    unsigned int samePts{}, reduced{}, pending{}, missingWithWork{};
++  } m_sceneTiming;
+   bool m_sceneTold = false;
+   bool SceneMeasureReady();
+   //! Hades: Dolby Vision sent as HDR10+ (DVConversionHDR10Plus()): what decides and what samples,
+@@ -1940,6 +1961,8 @@ private:
+   std::unique_ptr<dvbridge_dvplus_gl, DVPlusFree> m_dvPlusGl;
+   std::unique_ptr<dvbridge_dvplus_picture, DVPlusFree> m_dvPlusPicture;
+   int m_dvPlusOn = -1;
++  double m_dvPlusPresentedPts = DVD_NOPTS_VALUE;
++  unsigned int m_dvPlusSerial = 0;
+   double m_dvPlusMeasuredPts = DVD_NOPTS_VALUE;
+   unsigned int m_dvPlusFrames = 0;
+   //! Hades: the first picture of a scene, presented now (DVConversionHDR10Plus()), waits for its own
+@@ -2014,6 +2037,8 @@ private:
+   int64_t DVPlusPeriodNs() const;
+   //! Hades: the values that go out, for the log
+   std::string DVPlusValues(const dvbridge_dvplus_stats& stats) const;
++  void DVPlusResetMeasurements();
++  bool DVPlusBeginPicture(double pts, unsigned int serial);
+   void DVPlusCollect();
+   //! the time of the last vblank of the output (CLOCK_MONOTONIC, ns), 0 where it cannot be had
+   int64_t DVPlusLastVBlankNs() const;
+@@ -2030,7 +2055,7 @@ private:
+   //! this picture was that one.
+   bool DVPlusModeStart(const CDVBridgeGLES::Layer& layer, const CDVMetadataBuffer& metadata);
+   bool m_dvPlusModeStartDone = false; //!< ... looked at in this video already
+-  //! ... the provisional metadata sent with it, kept until the first measurement
++  //! Provisional metadata at a mode or queue change, kept until the first measurement
+   //! (CDVPlusModeStart::KeepProvisional()), and the pictures sent with them since
+   std::optional<std::array<uint8_t, 27>> m_dvPlusProvisional;
+   //! Packet of the last reconstruction, before the overlay bit. A fallback can copy that picture again.

@@ -3,6 +3,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 """Drives the Kodi of the virtual machine as a person does, and says what it finds (home_addons.sh)."""
 
+import codecs
 import json
 import os
 import re
@@ -15,14 +16,54 @@ LOGS = '/storage/.kodi/temp'
 CATALOG = 'plugin.video.hades.catalog'
 OTHER = 'plugin.video.hades.other'
 SHELVES = 'plugin.video.hades.shelves'
+ASKS = 'script.hades.asks'
 HOME = 'Window(Home).Property(Hades.Home.%s)'
 PAGE = 'Window(hadessearch).Property(Hades.Search.%s)'
 ROWS = 'Window(hadesrows).Property(Hades.Rows.%s)'
 LINE = 'Container(28300).ListItem.%s'
 DIALOG = 'System.HasActiveModalDialog'
-FIRST = 'Home · Row of titles'
+FIRST = 'Home / Row of titles'
 slowest = 0.0
 failed = total = 0
+
+
+def reply(link, method):
+    """One TCP read can end in the middle of a character or contain several replies."""
+    text = codecs.getincrementaldecoder('utf-8')()
+    decoder = json.JSONDecoder()
+    start = time.monotonic()
+    deadline = start + 20
+    data = ''
+    received = skipped = 0
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(method)
+            link.settimeout(left)
+            chunk = link.recv(65536)
+            if not chunk:
+                raise EOFError(method)
+            received += len(chunk)
+            data += text.decode(chunk)
+            data = data.lstrip()
+            while data:
+                try:
+                    message, end = decoder.raw_decode(data)
+                except json.JSONDecodeError:
+                    break
+                if not isinstance(message, dict):
+                    raise ValueError('Expected a JSON-RPC object')
+                data = data[end:].lstrip()
+                if message.get('id') == 1:
+                    if 'error' in message or 'result' not in message:
+                        raise ValueError(f'{method} failed, code {message.get("error", {}).get("code")}')
+                    return message['result']
+                skipped += 1
+    finally:
+        if skipped or method == 'Player.SetRepeat' or sys.exc_info()[0]:
+            print(f'# {method} id=1 bytes={received} skipped={skipped} '
+                  f'time={time.monotonic() - start:.3f}s', flush=True)
 
 
 def rpc(method, **params):
@@ -39,18 +80,9 @@ def rpc(method, **params):
     with link:
         link.sendall(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method,
                                  'params': params}).encode())
-        data = b''
-        while True:
-            data += link.recv(65536)
-            try:
-                answer = json.loads(data)
-            except ValueError:
-                continue
-            if answer.get('id') == 1:
-                break
-            data = b''
+        result = reply(link, method)
     slowest = max(slowest, time.monotonic() - start)
-    return answer.get('result', answer)
+    return result
 
 
 def info(*labels):
@@ -263,14 +295,99 @@ def reaches(state, seconds):
     return until(lambda: info(HOME % 'State') == state, seconds)
 
 
+def shape(classic):
+    """The first page of Home: the one of before 3.1, with one folder at a time, or the one with every row."""
+    do('ActivateWindow(skinsettings)', 0.7)
+    do('Skin.SetBool(hades_classic_home)' if classic else 'Skin.Reset(hades_classic_home)')
+    do('ActivateWindow(home)', 1)
+    home()
+
+
 def setup():
-    for addon in (CATALOG, OTHER, SHELVES, 'skin.hades'):
+    for addon in (CATALOG, OTHER, SHELVES, ASKS, 'skin.hades'):
         rpc('Addons.SetAddonEnabled', addonid=addon, enabled=True)
     with open(f'{LOGS}/kodi.log', encoding='utf-8', errors='replace') as file:
         skins = re.findall(r'load skin from: \S*/(skin\.\w+)/', file.read())
     check('the skin', skins[-1:] == ['skin.hades'] and rpc(
         'Settings.GetSettingValue', setting='lookandfeel.skin').get('value') == 'skin.hades', skins)
     check('the add-ons', all(true(f'System.AddonIsEnabled({addon})') for addon in (CATALOG, OTHER, SHELVES)))
+    check('a page with nothing yet', until(lambda: info(HOME % 'first.Shows') == 'nothing', 10))
+    shape(classic=True)
+
+
+def lower_source():
+    """Use the only pinned row, then leave it on its first action for the rest of folders()."""
+    setting = 'Skin.HasSetting(hades_lower_menu)'
+    skin = 'Window.IsActive(skinsettings) + !System.HasActiveModalDialog'
+    local = ('Window.IsActive(home) + !System.HasActiveModalDialog + '
+             'String.IsEqual(Container(9000).ListItem.Property(id),hades)')
+    props = [HOME % name for name in ('Count', 'Index', 'State', 'Label')]
+    films = ['1', '1', 'ready', 'Test Catalogue / Films']
+
+    def require(label, good):
+        check(label, good)
+        if not good:
+            raise SystemExit  # Do not keep sending keys to an unexpected window.
+
+    def at(control):
+        if not true(f'{local} + Control.HasFocus({control})'):
+            return False
+        if control in (28112, 28113):
+            return info(*props, 'Container(28113).NumItems') == films + ['16']
+        return info(*props) == ['1', '', '', '']
+
+    def move(button, control):
+        key(button)
+        require(f'{button} reaches {control} on Home', until(lambda: at(control)))
+
+    def position(lower):
+        do('ActivateWindow(skinsettings)', 0.7)
+        require('skin settings opened', until(lambda: true(skin)))
+        do('SetFocus(9000,3,absolute)')
+        require('General', until(lambda: true(f'{skin} + Container(9000).HasFocus(1)')))
+        do('SetFocus(710)')
+        require('plot switch', until(lambda: true(f'{skin} + Control.HasFocus(710)')))
+        switch = f'{skin} + Control.HasFocus(711)'
+        for _ in range(4):  # (there can be others of the plot between them)
+            key('Down')
+            if true(switch):
+                break
+        require('menu position after Plot', until(lambda: true(switch)) and true(setting) != lower)
+        key('Select')
+        require('menu position changed', until(lambda: true(switch) and true(setting) == lower))
+        move('Back', 9000)
+        require('menu position on return', true(setting) == lower)
+
+    def picture(name):
+        shot(name)
+        path = f'/storage/shots/{name}.png'
+        require(name, os.path.isfile(path) and os.path.getsize(path) > 4096)
+
+    def enter(button):
+        move(button, 28102)
+        move('Down', 28105)
+        move('Down', 28112)
+        move('Right', 28113)
+
+    require('the only row starts with the menu on top', until(lambda: at(28112)) and not true(setting))
+    runs = log()
+    first = info('Container(28113).ListItem.Label')
+    move('Back', 28105)
+    move('Back', 9000)
+    position(True)
+    enter('Up')
+    picture('18-lower-source')
+    move('Down', 9000)
+    picture('19-lower-return')
+    enter('Up')
+    move('Back', 28105)
+    move('Back', 9000)
+    position(False)
+    enter('Down')
+    move('Down', 28105)
+    move('Down', 28112)
+    require('the same row without another request', first.startswith('Film ') and
+            info('Container(28113).ListItem.Label') == first and log() == runs and not true(setting))
 
 
 def folders():
@@ -287,6 +404,7 @@ def folders():
     check('a recent answer is shown again', info('Container(28113).NumItems') == '16' and
           len(log()) == runs)
     check('labels are plain text', info(HOME % 'Label') == 'Test Catalogue / Films')
+    lower_source()
     key('Right')
     key('Right')
     key('Right')
@@ -313,7 +431,7 @@ def trouble():
     home()
     slowest = 0.0
     check('broken', show('Broken') and reaches('failed', 10) and
-          info(HOME % 'Message') == 'The add-on did not answer')
+          info(HOME % 'Message') == 'The add-on is not responding')
     shot('02-failed')
     runs = len(log())
     do('Skin.HadesHome(retry)', 2)
@@ -338,6 +456,22 @@ def trouble():
     print(f'# the slowest answer of Kodi in all that: {slowest:.2f} s')
 
 
+def asks():
+    """(3.1) An add-on that waits for Kodi lets the one that Kodi waits for work. Where it does not, both wait for
+    ever and so does everything else: nothing more is asked then."""
+    do(f'ActivateWindow(Videos,plugin://{CATALOG}/?go=soon,return)', 1)
+    check('the folder that takes two seconds',
+          until(lambda: true('Integer.IsEqual(Container.NumItems,3) + !Container.IsUpdating'), 15))
+    runs = log().count('run soon')
+    do(f'RunScript({ASKS})', 0)
+    good = until(lambda: log(ASKS) == ['done'], 25)
+    check('a script has it read again, and waits for it', good, log(ASKS) + log()[-2:])
+    if not good:
+        raise SystemExit
+    check('and it was read', log().count('run soon') == runs + 1, log()[-3:])
+    home()
+
+
 def search():
     # One add-on, never searched: it opens there, with the words written.
     home()
@@ -351,6 +485,9 @@ def search():
           log()[-1] == "words 'matrix'" and info('Container.NumItems') == '6')
     check('no second keyboard', not true('Window.IsActive(virtualkeyboard)'))
     shot('04-first-search')
+    key('Back', 1.5)
+    check('back to the page of the search', true('Window.IsActive(hadessearch)') and
+          until(lambda: info(PAGE % 'Last.1') == 'matrix', 4) and not true('Window.IsActive(virtualkeyboard)'))
     key('Back', 1.5)
     check('back to Home', true('Window.IsActive(home)'))
 
@@ -442,6 +579,17 @@ def search():
     home()
 
 
+def waits():
+    """(3.1) After Kodi starts again, on the page with every row: no add-on runs until somebody is there."""
+    until(lambda: info(HOME % 'first.Shows') == 'rows', 60)
+    time.sleep(12)
+    check('no add-on starts with the page of every row', not log() and not log(OTHER) and not log(SHELVES),
+          log() + log(OTHER) + log(SHELVES))
+    key('Down')
+    check('they are asked once somebody is there', until(lambda: 'run films' in log(), 10), log())
+    shape(classic=True)
+
+
 def started():
     """After Kodi starts again: no add-on runs until its folder is on screen."""
     until(lambda: info(HOME % 'Count'), 60)
@@ -472,6 +620,140 @@ def started():
     check('and stay', until(lambda: 'run films trending' in log(SHELVES), 8) and time.sleep(2) is None and
           row(1, 'State') == 'ready' and count(1) == '21')
     shot('16-from-the-copy')
+    category_order()
+
+
+def category_order():
+    """Use the settings buttons, then return to Home without setting its focus by hand."""
+    bar = 'Window.IsActive(home) + Control.HasFocus(9000)'
+    item = 'Container(9000).ListItem.'
+    slot = 'Container(9000).ListItemAbsolute(3).'
+    reset = 'Restore default order'
+
+    def require(label, good, more=''):
+        check(label, good, more)
+        if not good:
+            raise SystemExit  # Never send the next key to an unexpected window.
+
+    def tabs():
+        labels = (f'Container(9000).ListItemAbsolute({i}).Property(id)' for i in range(17))
+        count, *names = info('Container(9000).NumItems', *labels)
+        return names[:int(count or 0)]
+
+    def settings(button=6142):
+        do('ActivateWindow(skinsettings)', 0.7)
+        do('SetFocus(9000,4,absolute)', 0.3)
+        require('Main menu items', true('Container(9000).HasFocus(2)'))
+        do(f'SetFocus({button})', 0.4)
+        require(f'skin settings button {button}',
+                true(f'Window.IsActive(skinsettings) + Control.HasFocus({button})'))
+        key('Select')
+
+    def back(label, expected, selected):
+        require('back in skin settings', until(lambda: true(f'Window.IsActive(skinsettings) + !{DIALOG}')))
+        key('Back', 0.7)
+        require('the menu has focus', until(lambda: true(bar)))
+        now = (tabs(), info(item + 'Property(id)'))
+        require(label, now == (expected, selected), now)
+
+    def pins():
+        return info(HOME % 'Count', HOME % 'Search', HOME % 'movies.Count', HOME % 'movies.1.Label')
+
+    section(2)
+    original, sources = tabs(), pins()
+    require('the default categories', true(bar) and original[:4] == ['hades', 'movies', 'tvshows', 'music'] and
+            info(item + 'Property(id)') == 'tvshows', original)
+    settings()
+    pick('Movies')
+    require('the second list is open', true('Window.IsActive(selectdialog)'))
+    key('Back')
+    back('cancel a move', original, 'tvshows')
+
+    moved = ['hades', 'tvshows', 'movies', *original[3:]]
+    settings()
+    pick('Movies')
+    pick('Before Music')
+    back('TV shows keeps focus at its new position', moved, 'tvshows')
+    key('Right')
+    require('Right goes to Movies with the same rows and search', true(bar) and
+            info(item + 'Property(id)', item + 'Label', item + 'Property(menu_id)') ==
+            ['movies', 'Movies', '5000'] and pins() == sources)
+    shot('17-reordered')
+    settings(612)
+    back('hide the previous category', ['hades', *moved[2:]], 'movies')
+    settings(611)
+    back('hide the selected category', ['hades', *moved[3:]], 'music')
+    settings(611)
+    back('show Movies without taking focus', ['hades', *moved[2:]], 'music')
+    settings(612)
+    back('both return to their new positions', moved, 'music')
+
+    settings()
+    pick(reset)
+    pick('Cancel')
+    back('cancel restoring the order', moved, 'music')
+    settings()
+    pick(reset)
+    pick(reset)
+    back('restore the entire default order', original, 'music')
+    restored = pins()
+    require('the rows and search are still in place', restored == sources, restored)
+
+    # Two different add-ons offer a folder called Films. The tabs are named after the add-ons.
+    first, second = 'Test Catalogue', 'Other Catalogue'
+    a, b = f'plugin://{CATALOG}/', f'plugin://{OTHER}/'
+    for name in (first, second):
+        add('Films', addon=name, kind=f'In its own menu entry: {name}')
+    require('two add-on tabs', until(lambda: true('Window.IsActive(home)') and
+            tabs() == [*original[:3], 'own1', 'own2', *original[3:]]))
+    do('SetFocus(9000,4,absolute)', 0.25)
+    fields = (item + 'Property(id)', item + 'Label', slot + 'Property(id)', slot + 'Label',
+              HOME % 'own1.Label', HOME % 'own1.Path', HOME % 'own2.Label', HOME % 'own2.Path')
+    now = info(*fields)
+    require('the second add-on is selected', true(bar) and
+            now == ['own2', second, 'own1', first, first, a, second, b], now)
+
+    def change(addon, enabled, label, expected):
+        # Take the first sample with the new path. Waiting for the label as well would hide a stale label.
+        start = time.monotonic()
+        rpc('Addons.SetAddonEnabled', addonid=addon, enabled=enabled)
+        while True:
+            sample = info(*fields)
+            elapsed = time.monotonic() - start
+            if (sample[5] == expected[5] and sample[2]) or elapsed >= 10:
+                break
+            time.sleep(0.04)
+        print(f'# {label} after {elapsed:.3f}s: {sample}', flush=True)
+        require(label, sample == expected and true(bar), sample)
+
+    def open_tab(addon):
+        runs = len(log(addon))
+        key('Select', 0.1)
+        root = [addon, f'plugin://{addon}/']
+        require(f'OK opens {addon}', until(lambda: info('Container.PluginName', 'Container.FolderPath') == root and
+                'run root' in log(addon)[runs:], 15))
+        key('Back', 0.8)
+        require('back on the same add-on', until(lambda: true(bar) and
+                info(item + 'Property(id)', HOME % 'own1.Path') == ['own1', root[1]]))
+
+    try:
+        change(CATALOG, False, 'the name follows the new path in the first slot',
+               ['own1', second, 'own1', second, second, b, '', ''])
+        open_tab(OTHER)
+        change(OTHER, False, 'the last add-on leaves and focus falls to Music',
+               ['music', 'Music', 'music', 'Music', '', '', '', ''])
+        change(CATALOG, True, 'the hidden slot returns with its new name and path',
+               ['music', 'Music', 'own1', first, first, a, '', ''])
+        key('Left')
+        require('Left reaches the returning add-on', true(bar) and
+                info(item + 'Property(id)', item + 'Label') == ['own1', first])
+        open_tab(CATALOG)
+    finally:
+        for addon in (CATALOG, OTHER):
+            if not true(f'System.AddonIsEnabled({addon})'):
+                rpc('Addons.SetAddonEnabled', addonid=addon, enabled=True)
+    require('both add-ons return in their original order', until(lambda: info(*fields) ==
+            ['own1', first, 'own1', first, first, a, second, b]))
 
 
 def mode(name):
@@ -510,7 +792,7 @@ def rows():
     key('Select', 0.6)
     check('as tiles', info(LINE % 'Label') == 'All of these, as tiles' and info(LINE % 'Property(Mark)') == 'on')
     check('one that wants to sign in opens nothing', press('Only for members') and not true(DIALOG) and
-          info(LINE % 'Label2') == 'The add-on has a question' and true('Window.IsActive(hadesrows)') and
+          info(LINE % 'Label2') == 'The add-on needs your input' and true('Window.IsActive(hadesrows)') and
           log(SHELVES)[-1] == 'members end', log(SHELVES)[-6:])
     shot('11-choose')
     save()
@@ -586,12 +868,67 @@ def rows():
     mode('fail')
 
 
+def first():
+    """(3.1) The first page with every row: those of the add-ons, and what goes on."""
+    global slowest
+    slowest = 0.0
+    mode('')
+    shape(classic=False)
+    do('SetFocus(9000,0,absolute)', 1)
+    until(lambda: info(HOME % 'first.Shows') == 'rows', 10)
+    places = {row(n, 'Label', 'first'): n for n in range(1, 16)}
+    films = places.get('Films', 1)
+    # Its twenty films and the card for all. (The list of a row that is ready gets them in the next frame.)
+    cards = f'Container({37001 + films * 10}).NumItems'
+    check('the rows of the add-ons', 'Broken' in places and until(lambda: row(films, 'State', 'first') == 'ready', 20) and
+          until(lambda: info(cards) == '21', 3), [places, row(films, 'State', 'first'), info(cards)])
+    check('with what the one in focus is at the top', until(lambda: info('Container(28210).ListItem.Label').startswith('Film '), 5),
+          info('Container(28210).ListItem.Label'))
+    shot('20-first')
+
+    # An episode seen to the end: the next one is looked for in its folder, once.
+    do(f'ActivateWindow(Videos,"plugin://{SHELVES}/?go=episodes&show=2",return)', 2)
+    for _ in range(10):
+        if info('ListItem.Title') == 'Chapter 2':
+            break
+        key('Down', 0.2)
+    key('Select', 1)
+    check('an episode plays', until(lambda: true('Player.HasVideo'), 15) and log(SHELVES)[-1] == 'run play 2 1', log(SHELVES)[-2:])
+    until(lambda: rpc('Player.GetProperties', playerid=1, properties=['percentage']).get('percentage', 0) > 1, 10)
+    rpc('Player.Seek', playerid=1, value={'percentage': 95})
+    until(lambda: rpc('Player.GetProperties', playerid=1, properties=['percentage']).get('percentage', 0) > 94, 10)
+    time.sleep(1)
+    do('PlayerControl(Stop)', 1.5)
+    runs = len(log(SHELVES))
+    home()
+    do('SetFocus(9000,0,absolute)', 1)
+    card = 'Container(37012).ListItemAbsolute(0).'
+    fields = (card + 'Property(Continue.Why)', card + 'TVShowTitle', card + 'Season', card + 'Episode', card + 'Title')
+    check('and the next one goes on', until(lambda: info(*fields) == ['next', 'Cold Orbit', '3', '3', 'Chapter 3'], 20),
+          info(*fields))
+    check('looked for once', log(SHELVES)[runs:].count('run episodes 2') == 1, log(SHELVES)[runs:])
+    do('SetFocus(37012)', 1)
+    check('it is what the page tells', until(lambda: info('Container(28210).ListItem.Title') == 'Chapter 3', 5))
+    shot('21-goes-on')
+    key('Select', 1)
+    check('OK plays it', until(lambda: true('Player.HasVideo'), 15) and log(SHELVES)[-1] == 'run play 2 2', log(SHELVES)[-2:])
+    do('PlayerControl(Stop)', 1.5)
+    home()
+    do('SetFocus(37012)', 1)
+    check('it can be taken out', true('Control.HasFocus(37012)') and menu('Remove from this row') and
+          until(lambda: row(1, 'State', 'first') == 'hidden', 5), row(1, 'State', 'first'))
+    check('and the focus is still seen', until(lambda: info('System.CurrentControlID') not in ('', '0', '37012'), 3))
+    check('Kodi never stopped with this page', slowest < 1.0, f'{slowest:.2f} s')
+
+
 def film():
     """(3.0.1) The button of the film goes with it: the one that takes the focus then is the menu."""
     home()
     rpc('Player.Open', item={'file': '/storage/.kodi/addons/plugin.video.hades.shelves/clip.avi'})
-    until(lambda: true('Player.HasVideo'), 10)
-    rpc('Player.SetRepeat', playerid=1, repeat='one')
+    check('the clip started', until(lambda: true('Player.HasVideo'), 10))
+    check('Kodi accepted repeat', rpc('Player.SetRepeat', playerid=1, repeat='one') == 'OK')
+    check('repeat is set', rpc('Player.GetProperties', playerid=1,
+                                properties=['repeat']).get('repeat') == 'one')
     do('ActivateWindow(home)', 1)
     do('SetFocus(803)', 0.5)
     check('the button of the film', true('Control.HasFocus(803)'))

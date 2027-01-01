@@ -3,6 +3,7 @@
 // Real panel methods, picture metadata, geometry thresholds, curve IDs and shader names.
 #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
 #include "settings/HadesProfiles.h"
+#include "utils/HadesPlayerInfo.h"
 #include "utils/PlaybackSummary.h"
 #include "utils/PlayerInfoPicture.h"
 #include <limits>
@@ -49,7 +50,7 @@ struct CWinSystemGbmGLESContext {
   std::string hdrType, layers;
   int profile{}, compat{}, videoWidth{}, videoHeight{};
   double videoFps{}, modeHz{};
-  bool checking{}, plus{};
+  bool checking{}, plus{}, streamPlus{};
   struct { std::string signal; } input;
   std::shared_ptr<const Profiles::Decision> decision;
   std::string dv(std::string_view key) const {
@@ -76,6 +77,8 @@ struct CWinSystemGbmGLESContext {
     const struct { bool values, flash; } publishing{open, false};
 #include "processing_call.inc"
     info["hades.video.hdr10plus"]=plus?"yes":"";
+    [[maybe_unused]] const struct { bool hdr10Plus; } stream{streamPlus};
+#include "picture_plus.inc"
     std::string readerPicture;
 #include "picture_call.inc"
 #include "picture_epoch.inc"
@@ -284,6 +287,13 @@ static void pictureDetails() {
   b.picture.mapped=true;
   b.picture.hdr10plus=true;
   assert(details()=="1|hdr10plus:0:0:-:1920:1080:23976|64566:0:64577:0|pq:0:47952|-");
+  // (a display that is not sent HDR10+: the player's stream alone says it)
+  w.plus=false;
+  w.streamPlus=true;
+  assert(details()=="1|hdr10plus:0:0:-:1920:1080:23976|64566:0:64577:0|pq:0:47952|-");
+  w.streamPlus=false;
+  assert(details()=="1|hdr10:0:0:-:1920:1080:23976|64566:0:64577:0|pq:0:47952|-");
+  w.plus=true;
   w.hdrType="dolbyvision";
   w.profile=8;
   w.compat=1;
@@ -300,7 +310,34 @@ static void pictureDetails() {
   assert(details().empty());
 }
 
+static void level_table()
+{
+  using namespace KODI::UTILS::PLAYERINFO;
+  const unsigned l1 = 1u << 1, l2 = 1u << 2, l8 = 1u << 8, l10 = 1u << 10;
+  const auto row = [](LevelPath path, bool nativeTrims, unsigned levels) {
+    const auto table = LevelTable(MetadataLevels(), {1, 2, 5, 8}, true, path, nativeTrims, levels);
+    std::vector<int> used;
+    for (size_t i = 0; i < MetadataLevels().size(); ++i)
+      if (table.at(2).at(5 * i) == '+')
+        used.push_back(MetadataLevels().at(i));
+    return used;
+  };
+  assert(row(LevelPath::LOW_LATENCY, true, l1 | l8) == std::vector<int>({1, 5, 8}));
+  assert(row(LevelPath::LOW_LATENCY, false, l2) == std::vector<int>({2, 5}));
+  assert(row(LevelPath::LOW_LATENCY_HLG, true, 0) == std::vector<int>({5}));
+  assert(row(LevelPath::MAPPED_SDR, false, l8 | l10) == std::vector<int>({8, 10}));
+  assert(row(LevelPath::MAPPED_HDR10, true, 0) == std::vector<int>({6}));
+  assert(row(LevelPath::AS_MASTERED, true, l2) == std::vector<int>({6}));
+  assert(row(LevelPath::NONE, true, ~0u).empty());
+  assert(row(LevelPath::NATIVE, true, l8 | l10) == std::vector<int>({1, 2, 5}));
+  assert(row(LevelPath::NATIVE, false, l2) == std::vector<int>({1, 5}));
+  const auto table = LevelTable({2, 8, 8, 254}, {}, false, LevelPath::LOW_LATENCY, true, l1 | l8);
+  assert(table[1][5] == '+' && table[2][5] == '-' && table[2][30] == '+');
+  assert(table[2][0] == '-' && table[3].find('+') == std::string::npos);
+}
+
 int main() {
+  level_table();
   CWinSystemGbmGLESContext w;
   auto verify = [&](int s,int t,const char* name="") {
     const auto v=w.labels();

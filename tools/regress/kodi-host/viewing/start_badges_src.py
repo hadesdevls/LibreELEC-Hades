@@ -38,6 +38,12 @@ check("sound.ready && !sound.track.codecName.empty()" in publish and
       "BitstreamName(format.m_streamInfo.m_type)" in publish and "Decoded(" in publish and
       "format.m_channelLayout.Count()" in publish[publish.index("Decoded("):],
       "the sound is what the sink was opened with")
+check(re.search(r"Decoded\(\s*static_cast<int>\(format\.m_channelLayout\.Count\(\)\),\s*"
+                r"LayoutSaid\(static_cast<int>\(format\.m_channelLayout\.Count\(\)\),\s*"
+                r"CAEUtil::GetAVChannelLayout\(format\.m_channelLayout\)\)\);", publish) is not None and
+      re.search(r"std::string LayoutSaid\(int channels, uint64_t layout\)\n\{\n  return channels > 0 \? StreamUtils::GetLayout\(",
+                gles) is not None,
+      "... and the layout that it was opened with, not the usual one of its number (3.1)")
 check("step.state == SUM::State::READY, badges)" in publish, "only once what goes out has settled")
 
 at = gles.index("\nconst char* BitstreamName(CAEStreamInfo::DataType type)\n{")

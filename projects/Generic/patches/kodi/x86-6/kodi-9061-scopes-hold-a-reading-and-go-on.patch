@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:15:49 +0000
+Subject: [PATCH] Scopes: hold a reading and go on
+
+A reading of the analyzer can be held while the film goes on, with the
+time that it belongs to. OK marks the limits, OK again holds the
+reading, and once more all is as it was. Ctrl+Shift+V holds it and lets
+it go at any time. A reading is published only for a picture that the
+display accepted.
+---
+ .../resources/strings.po                      | 10 +++
+ system/keymaps/keyboard.xml                   |  1 +
+ .../VideoRenderers/HadesScopesService.cpp     | 44 ++++++++++--
+ .../VideoRenderers/HadesScopesService.h       | 11 ++-
+ xbmc/dialogs/GUIDialogHadesScopes.cpp         | 69 ++++++++++++++++---
+ xbmc/dialogs/GUIDialogHadesScopes.h           |  9 ++-
+ xbmc/interfaces/builtins/PlayerBuiltins.cpp   |  2 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  8 ++-
+ 8 files changed, 131 insertions(+), 23 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index d93d6c8105b69b2a3c31a3ea4fb912b62e7d08aa..d5a1a97b161f3b7c5b48e5835da31c684b8a6b2c 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36443,6 +36443,16 @@ msgctxt "#67441"
+ msgid "It shows the light and the colours of the film over the video, and does not change the picture. It is off now. Turn it on?"
+ msgstr ""
+ 
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#67444"
++msgid "Reading held"
++msgstr ""
++
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#67452"
++msgid "OK: hold the reading"
++msgstr ""
++
+ #. reset the settings of Hades, asked for while something plays
+ #: xbmc/settings/DisplaySettings.cpp
+ msgctxt "#67500"
+diff --git a/system/keymaps/keyboard.xml b/system/keymaps/keyboard.xml
+index e14b1fe9135926fcca555b67630b034bb8c383e5..f207f8ac0abab2fc55c7dccaef024fc579382e8e 100644
+--- a/system/keymaps/keyboard.xml
++++ b/system/keymaps/keyboard.xml
+@@ -455,6 +455,7 @@
+       <v mod="ctrl">DialogSelectVideo</v>
+       <!-- Hades: the video analyser; while its setting is off (videoplayer.hadesscopes) it asks to turn it on -->
+       <v mod="shift">PlayerControl(HadesScopes)</v>
++      <v mod="ctrl,shift">PlayerControl(HadesScopesHold)</v>
+       <!-- Hades: 3D seen with the eyes the wrong way round (glasses that take one eye for the other as they are
+            turned on): each eye is given the picture of the other one, until pressed again or Kodi ends -->
+       <e mod="ctrl,shift">StereoSwapEyes</e>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 5f8fab5f1248e0d7196258d01fead2d2edf35c7c..3bd9f770a40283e8b01d4948fe65f32d90ae6534 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -299,6 +299,8 @@ private:
+     const uint32_t* in = p.hasInput ? p.inputCounts.data() : nullptr;
+     Shown s;
+     s.state = State::MEASURED;
++    s.measuredVideo = c.video;
++    s.measuredSeconds = c.seconds;
+     s.output = c.output;
+     s.input = c.input;
+     s.hasInput = p.hasInput;
+@@ -336,8 +338,9 @@ private:
+     s.place = c.place;
+     // Never join different signals. A picture that is held is measured again, and is the same one.
+     const Context* old = m_last ? &m_last->second : nullptr;
+-    const bool same = old && old->output == c.output && old->displayMaps == c.displayMaps &&
+-                      old->lowLatency == c.lowLatency && old->input == c.input && m_last->first.hasInput == p.hasInput;
++    const bool same = old && old->video == c.video && old->output == c.output &&
++                      old->displayMaps == c.displayMaps && old->lowLatency == c.lowLatency &&
++                      old->input == c.input && m_last->first.hasInput == p.hasInput;
+     const bool held = same && c.serial != 0 && c.serial == old->serial && !old->clippingPending;
+     if (!same)
+     {
+@@ -664,6 +667,7 @@ struct Service
+   {
+     Context context;
+     double cpuUs = 0.0;
++    std::optional<uint64_t> counted{};
+   };
+   std::optional<Taken> taken;
+   CDrawer drawer;
+@@ -1094,6 +1098,11 @@ bool Take(Shown& shown, uint64_t generation)
+   return Get().drawer.Take(shown, generation);
+ }
+ 
++bool IsCurrentVideo(const Shown& shown)
++{
++  return shown.measuredVideo == VideoNow();
++}
++
+ void Prepare()
+ {
+   Service& s = Get();
+@@ -1399,21 +1408,42 @@ void Leaves()
+   Keep(false);
+ }
+ 
+-void Delivered()
++void CountForCommit()
+ {
+   if (!IsActive())
+     return;
+   Service& s = Get();
+-  const auto taken = std::exchange(s.taken, std::nullopt);
+-  if (!taken || !s.engine)
++  if (!s.taken || s.taken->counted || !s.engine)
+     return;
+   const int64_t start = NowUs();
+   const uint64_t id = s.engine->Id();
+-  if (s.engine->Count(taken->cpuUs))
+-    s.contexts[id] = taken->context;
++  if (s.engine->Count(s.taken->cpuUs))
++    s.taken->counted = id;
++  else
++    s.taken.reset();
+   s.cpuSum += static_cast<double>(NowUs() - start);
+ }
+ 
++void Delivered(bool accepted)
++{
++  if (!IsActive())
++    return;
++  Service& s = Get();
++  if (!s.taken)
++    return;
++  // Never publish this context before the commit returns. A rejected pass
++  // can still return its timings, but Collect() cannot post it to the drawer.
++  if (accepted)
++  {
++    CountForCommit();
++    if (s.taken && s.taken->counted)
++      s.contexts[*s.taken->counted] = std::move(s.taken->context);
++  }
++  else if (!s.taken->counted && s.engine)
++    s.engine->Abandon();
++  s.taken.reset();
++}
++
+ #ifdef HAVE_DVBRIDGE
+ void TapInput(const CDVBridgeGLES::Layer& layer,
+               const dvbridge_plain& plain,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 15b9be390ee42cfd248ae6d54f4511f375c0144d..23d75c8744f24fb92b3098472d83e94c38234781 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -118,6 +118,8 @@ enum class State
+ 
+ struct Shown
+ {
++  unsigned int measuredVideo{0}; //!< playback session, never a title or a path
++  double measuredSeconds{-1.0}; //!< time of the measurement in the player's timeline
+   uint64_t generation = 0;
+   State state = State::WAITING;
+   std::string why;
+@@ -225,6 +227,9 @@ void Show(const Want& want);
+ //! The newest of what is shown, if newer than generation
+ bool Take(Shown& shown, uint64_t generation);
+ 
++//! A reading must not follow the viewer into a different film.
++bool IsCurrentVideo(const Shown& shown);
++
+ //! Before the first picture of a video (the render thread): what the GPU has to have ready for the analyser is made
+ //! here, where nothing waits for it, if the analyser was ever used on this system
+ void Prepare();
+@@ -242,8 +247,10 @@ void Drawing(uint64_t serial);
+ void DrawnOver();
+ //! It is ready, and its framebuffer is about to be swapped
+ void Leaves();
+-//! It is on its way to the display: the GPU has nothing else to do for it
+-void Delivered();
++//! Submit GPU work while the display commit waits. Its result is still provisional.
++void CountForCommit();
++//! Only a frame accepted by the output can supply a graph.
++void Delivered(bool accepted);
+ 
+ struct InputSource;
+ /*!
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index 1563afde7fce57cd604e0d9e376c6179b3ca8eed..64384e62f07d232dcf9274775d24b18bb5f686d4 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -406,6 +406,33 @@ void CGUIDialogHadesScopes::Toggle()
+     CHadesPanelActions::Analyser();
+ }
+ 
++void CGUIDialogHadesScopes::Hold()
++{
++  auto* dialog = Current();
++  if (!dialog || !dialog->IsDialogRunning() || dialog->m_closing || !Allowed())
++    return;
++  const auto player = Player();
++  if (!player || player->IsInMenu() || CServiceBroker::GetGUI()->GetWindowManager().HasModalDialog(false))
++    return;
++
++  if (dialog->m_heldAt >= 0)
++    dialog->m_heldAt = -1;
++  else
++  {
++    const auto& shown = dialog->m_shown;
++    if (shown.state != State::MEASURED || !shown.outStats.valid ||
++        !HADES_SCOPES::IsCurrentVideo(shown) || !(shown.measuredSeconds >= 0.0) ||
++        !(shown.measuredSeconds < static_cast<double>(INT64_MAX) / 1000.0))
++      return;
++    dialog->m_heldAt = static_cast<int64_t>(shown.measuredSeconds * 1000.0);
++    dialog->m_heldLength = player->GetTotalTime();
++    // A clipping mask belongs to its own frame. Never paint it onto a moving picture.
++    dialog->m_marks.texture.reset();
++  }
++  dialog->m_hintUntil = 0;
++  dialog->Changed();
++}
++
+ bool CGUIDialogHadesScopes::CanBeActivated() const
+ {
+   return Allowed();
+@@ -490,6 +517,7 @@ void CGUIDialogHadesScopes::OnInitWindow()
+     return;
+   }
+   m_generation = 0;
++  m_heldAt = -1;
+   m_shown = {};
+   m_arranged = false;
+   m_wordsAt = 0;
+@@ -505,7 +533,6 @@ void CGUIDialogHadesScopes::OnInitWindow()
+   Set("hades.scopes.red", Text(67238));
+   Set("hades.scopes.green", Text(67239));
+   Set("hades.scopes.blue", Text(67240));
+-  Set("hades.scopes.waveheading", Text(67206));
+   Set("hades.scopes.filmheading", Text(67227));
+   Set("hades.scopes.coloursheading", Text(67202));
+   HADES_SCOPES::Open();
+@@ -517,6 +544,7 @@ void CGUIDialogHadesScopes::OnDeinitWindow(int nextWindowID)
+ {
+   m_asked = false;
+   HADES_SCOPES::Close();
++  m_heldAt = -1;
+   Remember();
+   Set("hades.scopes.view", "");
+   SetMeasurement("");
+@@ -547,6 +575,7 @@ void CGUIDialogHadesScopes::SetView(View view)
+ {
+   if (view == m_view || view == View::KEEP)
+     return;
++  m_heldAt = -1;
+   m_view = view;
+   Changed();
+ }
+@@ -567,6 +596,7 @@ void CGUIDialogHadesScopes::Resize(int by)
+                        : std::clamp(static_cast<int>(m_size) + by, 0, 2);
+   if (size == static_cast<int>(m_size))
+     return;
++  m_heldAt = -1;
+   m_size = static_cast<Size>(size);
+   Changed();
+ }
+@@ -630,6 +660,7 @@ bool CGUIDialogHadesScopes::Key(const CAction& action)
+     case ACTION_SELECT_ITEM:
+       if (corner)
+         return false;
++      m_heldAt = -1;
+       m_paint = !m_paint;
+       m_hintUntil = 0;
+       Changed();
+@@ -667,7 +698,13 @@ void CGUIDialogHadesScopes::FrameMove()
+   MakeWay();
+   const unsigned int now = Now();
+   Shown shown;
+-  if (HADES_SCOPES::Take(shown, m_generation))
++  if (m_heldAt >= 0 && !HADES_SCOPES::IsCurrentVideo(m_shown))
++  {
++    m_heldAt = -1;
++    Take(Shown{});
++    Changed();
++  }
++  if (m_heldAt < 0 && HADES_SCOPES::Take(shown, m_generation))
+   {
+     const bool other = shown.state != m_shown.state || shown.late != m_shown.late || shown.output != m_shown.output;
+     m_generation = shown.generation;
+@@ -683,7 +720,7 @@ void CGUIDialogHadesScopes::FrameMove()
+     Words();
+   }
+   // (the place in the film goes on, also while nothing is measured)
+-  if (const auto player = Player(); player && (TabOf(m_view) == 3 || m_view == View::ALL))
++  if (const auto player = Player(); m_heldAt < 0 && player && (TabOf(m_view) == 3 || m_view == View::ALL))
+     if (const int64_t second = player->GetTime() / 1000; second != m_second)
+     {
+       m_second = second;
+@@ -839,7 +876,10 @@ void CGUIDialogHadesScopes::Words()
+                                                : "measured");
+   constexpr std::array<uint32_t, 5> TITLES{67205, 67206, 67208, 67209, 67205};
+   const auto player = Player();
+-  Set("hades.scopes.title", Text(TITLES[static_cast<size_t>(TabOf(m_view))]));
++  const std::string unit = !measured ? "" : s.scale.percent ? "  ·  %" : "  ·  nits";
++  Set("hades.scopes.waveheading", Text(67206) + unit);
++  const int tab = TabOf(m_view);
++  Set("hades.scopes.title", Text(TITLES[static_cast<size_t>(tab)]) + (tab <= 1 ? unit : ""));
+   Set("hades.scopes.paused", player && player->IsPausedPlayback() ? "yes" : "");
+   Set("hades.scopes.say", Sentence());
+   Set("hades.scopes.onscreen", Text(OnScreen(s)));
+@@ -855,10 +895,16 @@ void CGUIDialogHadesScopes::Words()
+   }
+   Set("hades.scopes.limit", limit);
+   Set("hades.scopes.lost", lost);
+-  Set("hades.scopes.painted", m_paint && measured && !limit.empty() ? "yes" : "");
++  Set("hades.scopes.painted",
++      m_heldAt < 0 && m_paint && m_marks.texture && measured && !limit.empty() ? "yes" : "");
+   // (the views that have no room for the sentence: why nothing is measured, here)
+   const bool untold = (m_view == View::ALL || Shape() == Size::SMALL) && (!measured || s.late);
+-  Set("hades.scopes.pill", m_paint && measured
++  Set("hades.scopes.pill", m_heldAt >= 0
++                               ? CGUIUtils::GetLocalizedString(67444) + "  ·  " +
++                                     StringUtils::SecondsToTimeString(static_cast<long>(m_heldAt / 1000),
++                                                                      TIME_FORMAT_HH_MM_SS) +
++                                     "  ·  Ctrl+Shift+V"
++                           : m_paint && measured
+                                ? (limit.empty()  ? Text(60780)
+                                   : lost.empty() ? limit
+                                                  : limit + "   [COLOR FFFFDEB3]·[/COLOR]   " + lost)
+@@ -1206,8 +1252,9 @@ void CGUIDialogHadesScopes::ArrangeWords()
+   const Shown& s = m_shown;
+   const bool measured = s.state == State::MEASURED && s.outStats.valid;
+   const auto player = Player();
+-  const double length = player ? std::max(static_cast<double>(player->GetTotalTime()) / 1000.0, s.lastSecond + 1.0) : 0.0;
+-  const double now = player ? static_cast<double>(player->GetTime()) / 1000.0 : 0.0;
++  const double total = m_heldAt >= 0 ? m_heldLength : player ? player->GetTotalTime() : 0;
++  const double length = std::max(total / 1000.0, s.lastSecond + 1.0);
++  const double now = (m_heldAt >= 0 ? m_heldAt : player ? player->GetTime() : 0) / 1000.0;
+   const auto format = length >= 3600.0 ? TIME_FORMAT_HH_MM : TIME_FORMAT_MM_SS;
+   // (each unit goes right after its number)
+   for (const auto& [control, name] : {std::pair{NUMBER_BIG, "hades.scopes.peak.film"},
+@@ -1290,7 +1337,7 @@ void CGUIDialogHadesScopes::ArrangeWords()
+     {
+       const auto level = [&](double value) { return y + h * (1.0f - placeOf(value)); };
+       if (limit && room(level(reaches) - 13.0f, level(reaches) + 13.0f))
+-        accent(s.output.Hdr() ? name(reaches) : "100 %", place.accent ? place.accent->GetXPosition() : 0.0f,
++        accent(name(reaches), place.accent ? place.accent->GetXPosition() : 0.0f,
+                level(reaches) - tickTall / 2.0f);
+       else
+         accent({}, 0.0f, 0.0f);
+@@ -1496,7 +1543,7 @@ void CGUIDialogHadesScopes::DrawColours(int control, uint32_t alpha)
+ void CGUIDialogHadesScopes::DrawFilm(const CRect& where, uint32_t alpha)
+ {
+   const auto player = Player();
+-  const double total = player ? static_cast<double>(player->GetTotalTime()) / 1000.0 : 0.0;
++  const double total = (m_heldAt >= 0 ? m_heldLength : player ? player->GetTotalTime() : 0) / 1000.0;
+   const double length = std::max(total, m_shown.lastSecond + 1.0);
+   const float line = std::max(1.0f, std::round(where.Height() / 200.0f));
+   CGUITexture::DrawQuad(CRect(where.x1, where.y2 - 2.0f * line, where.x2, where.y2), Faded(FAINT, alpha));
+@@ -1514,7 +1561,7 @@ void CGUIDialogHadesScopes::DrawFilm(const CRect& where, uint32_t alpha)
+       CGUITexture::DrawQuad(CRect(across(static_cast<double>(at)), where.y2 + line, across(static_cast<double>(at)) + line,
+                                   where.y2 + 6.0f * line),
+                             Faded(0x90A9AEB8, alpha));
+-  const float x = across(static_cast<double>(player->GetTime()) / 1000.0), half = 5.0f * line;
++  const float x = across((m_heldAt >= 0 ? m_heldAt : player->GetTime()) / 1000.0), half = 5.0f * line;
+   CGUITexture::DrawQuad(CRect(x - line, where.y1, x + line, where.y2), Faded(WARM, alpha));
+   m_dot.Draw(CRect(x - half, where.y1 - half, x + half, where.y1 + half), Faded(WARM, alpha));
+ }
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.h b/xbmc/dialogs/GUIDialogHadesScopes.h
+index 7eb0031a44c3ff52033bdcd2ce5da4c2624e93e6..b2759543ee3246e902a50e0b454d60cd8d32f4c5 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.h
++++ b/xbmc/dialogs/GUIDialogHadesScopes.h
+@@ -65,6 +65,8 @@ public:
+   //! Opens it as it was last, or closes it (PlayerControl(HadesScopes)); where the setting is off it asks
+   //! (CHadesPanelActions::Analyser())
+   static void Toggle();
++  //! Hold the displayed measurements without pausing the video or the sampling engine.
++  static void Hold();
+ 
+   enum class View
+   {
+@@ -135,6 +137,7 @@ private:
+   void Resize(int by);
+   void NextCorner();
+   bool Key(const CAction& action);
++  void SetPaused(bool paused);
+   void SetMeasurement(const char* value);
+   void Set(const char* name, const std::string& value);
+ 
+@@ -153,7 +156,7 @@ private:
+   void ArrangeWords();
+   const Place* Shows(HADES_SCOPES::Graph graph);
+   CRect RegionOf(int control);
+-  bool Paints() const { return m_paint && m_aside != Aside::HIDDEN && !m_video.IsEmpty(); }
++  bool Paints() const { return m_heldAt < 0 && m_paint && m_aside != Aside::HIDDEN && !m_video.IsEmpty(); }
+   void AskFor();
+   void Move(int control, float x, float y);
+ 
+@@ -197,6 +200,10 @@ private:
+   uint64_t m_generation = 0;
+   bool m_changed = false;
+   bool m_arranged = false;
++  bool m_paused = false;
++  bool HoldReading(int64_t length); //!< \return there was one to hold
++  int64_t m_heldAt{-1}; //!< playback position of the held measurement
++  int64_t m_heldLength{0};
+   int64_t m_second = -1; //!< of the film, that its graph was last drawn at
+   std::array<float, 4> m_placed{}; //!< what Arrange() placed the plate by
+   unsigned int m_hintUntil = 0;
+diff --git a/xbmc/interfaces/builtins/PlayerBuiltins.cpp b/xbmc/interfaces/builtins/PlayerBuiltins.cpp
+index 3b628ec7e45d529ea886ed3e61977be86ffd9a3d..43ef85ad7bbe0071a82713a5b088fe87dbe73b6a 100644
+--- a/xbmc/interfaces/builtins/PlayerBuiltins.cpp
++++ b/xbmc/interfaces/builtins/PlayerBuiltins.cpp
+@@ -326,6 +326,8 @@ static int PlayerControl(const std::vector<std::string>& params)
+   {
+     CGUIDialogHadesScopes::Toggle();
+   }
++  else if (paramlow == "hadesscopeshold")
++    CGUIDialogHadesScopes::Hold();
+   else if (paramlow == "hadesscopesopen")
+     CGUIDialogHadesScopes::Select(CGUIDialogHadesScopes::View::KEEP);
+   // (a view of it: the light, the colours, the whole film, all of them, and the waveform of the light, of red,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 4ac3e684327b0753e287ecde1d7011e5169ac455..b3ee1dfb76870fccde62456657dbe66e21483f16 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -792,7 +792,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   // way it went (nothing while it is closed)
+   struct CCount
+   {
+-    ~CCount() { HADES_SCOPES::Delivered(); }
++    bool accepted{false};
++    ~CCount() { HADES_SCOPES::Delivered(accepted); }
+   } count;
+   // Hades (3.0.1): ... and when the output refreshed last, for the player's clock (RefreshGrid.h)
+   struct CRefreshed
+@@ -1004,7 +1005,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       {
+         glFinish();
+         // Hades (3.0.1): and while the commit waits for the flip, the GPU counts for the video analyser
+-        HADES_SCOPES::Delivered();
++        HADES_SCOPES::CountForCommit();
+       }
+       // Hades: the refresh with which the commit of the last picture kept on the screen in place
+       // of a frame presented a frame ahead would have been flipped (KeepDVBridgeFrame()): waited
+@@ -1075,6 +1076,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+           m_modeAnnounce.Modeset();
+         AnnounceHeldModeChange(true);
+         presented = FlipDVBridgePage(m_outputHandover, false, &flip);
++        count.accepted = presented;
+         presentedAhead = presented && flip.ahead;
+         refused = flip.rejected;
+         // Hades: a frame ahead that is the first after a seek: the time between its flip and the
+@@ -1432,6 +1434,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       glFinish();
+       if (FlipHeldGui())
+       {
++        count.accepted = true;
+         SendDisplayReset();
+         return;
+       }
+@@ -1615,6 +1618,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     {
+       const auto atomic = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+       const bool fellBack = atomic && atomic->LastCommitRefused();
++      count.accepted = !fellBack;
+       HeldModeChangeCommitted(!fellBack, false, fellBack);
+     }
+     // Hades: the depth and the format at which HDR leaves (and a Dolby Vision picture rebuilt

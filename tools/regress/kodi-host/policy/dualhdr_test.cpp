@@ -136,7 +136,7 @@ int main()
     Check("the defaults (Dolby Vision as HDR10 when needed, its enhancement layer, \"Send it as HDR10+\" "
           "off): profile 8.1 is not rebuilt",
           !Rebuilt(true, true, false, false) && !Rebuilt(true, false, false, false));
-    Check("\"Send it as HDR10+ where the display takes it\" on, on a display with HDR10+: rebuilt",
+    Check("\"Send as HDR10+ if the display supports it\" on, on a display with HDR10+: rebuilt",
           Rebuilt(true, true, false, true) && Rebuilt(true, false, false, true));
     Check("mapped to the display: rebuilt (EVERY), and the verdict is MAPPED",
           Rebuilt(true, true, true, false) &&

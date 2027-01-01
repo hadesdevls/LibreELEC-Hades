@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:16:49 +0000
+Subject: [PATCH] Blu-ray: no sound lost where the parts of a disc join
+
+The libbluray of LibreELEC Hades no longer drops sound at a join, where
+one part of a disc goes on in the next. With the menus of a disc the
+player may have to open its streams again there. Nothing plays before
+the new part then, so the demuxer leaves out the sound and the subtitles
+from before its start.
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 51 ++++++++++++-------
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |  6 +++
+ .../DVDInputStreams/BlurayPreroll.h           | 17 +++++++
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  8 +++
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  7 +++
+ 5 files changed, 71 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 52cdb2158f94a83a827c057cfecdd277f980f607..e70dd8253c5d48ef297acbe9207684696a076bc9 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -2854,15 +2854,20 @@ int CDVDDemuxFFmpeg::ReadFrame(AVPacket* packet)
+ }
+ 
+ #ifdef HAVE_LIBBLURAY
+-void CDVDDemuxFFmpeg::ConvertBlurayTimestamps(DemuxPacket* packet, const AVStream* stream)
++uint64_t CDVDDemuxFFmpeg::BlurayPacketPos(const CDVDInputStreamBluray& input)
+ {
+-  // a packet without a position is of the play item of its stream's last packet
+   const auto readPos =
+-      m_blurayReadPos.try_emplace(m_pkt.pkt.stream_index, m_blurayTitleInput->GetReadPos()).first;
++      m_blurayReadPos.try_emplace(m_pkt.pkt.stream_index, input.GetReadPos()).first;
+   if (m_pkt.pkt.pos >= 0)
+     readPos->second = m_blurayReadBase + static_cast<uint64_t>(m_pkt.pkt.pos);
++  return readPos->second;
++}
++
++void CDVDDemuxFFmpeg::ConvertBlurayTimestamps(DemuxPacket* packet, const AVStream* stream)
++{
++  const uint64_t readPos = BlurayPacketPos(*m_blurayTitleInput);
+ 
+-  const auto clip = m_blurayTitleInput->GetClipTime(readPos->second);
++  const auto clip = m_blurayTitleInput->GetClipTime(readPos);
+   if (!clip)
+   {
+     // with the disc's menus, a play item not kept at a join keeps the clock of its clip
+@@ -2874,7 +2879,7 @@ void CDVDDemuxFFmpeg::ConvertBlurayTimestamps(DemuxPacket* packet, const AVStrea
+       CLog::Log(LOGWARNING,
+                 "CDVDDemuxFFmpeg - a packet of the playlist (byte {}) was read with no play item "
+                 "known: its timestamps are its clip's, not the playlist's",
+-                readPos->second);
++                readPos);
+     }
+     return;
+   }
+@@ -2989,13 +2994,9 @@ void CDVDDemuxFFmpeg::SetBlurayTitleShift(DemuxPacket* packet, const AVStream* s
+   if (timestamp == AV_NOPTS_VALUE || given == DVD_NOPTS_VALUE)
+     return;
+ 
+-  // a packet without a position is of the play item of its stream's last packet
+-  const auto readPos =
+-      m_blurayReadPos.try_emplace(m_pkt.pkt.stream_index, m_blurayItemInput->GetReadPos()).first;
+-  if (m_pkt.pkt.pos >= 0)
+-    readPos->second = m_blurayReadBase + static_cast<uint64_t>(m_pkt.pkt.pos);
++  const uint64_t readPos = BlurayPacketPos(*m_blurayItemInput);
+ 
+-  const auto item = m_blurayItemInput->GetPlayItemTime(readPos->second);
++  const auto item = m_blurayItemInput->GetPlayItemTime(readPos);
+   if (!item)
+     return;
+ 
+@@ -3012,6 +3013,19 @@ void CDVDDemuxFFmpeg::SetBlurayTitleShift(DemuxPacket* packet, const AVStream* s
+       stream->pts_wrap_bits, DVD_TIME_BASE);
+ }
+ 
++bool CDVDDemuxFFmpeg::IsBeforeBlurayStart(const AVStream* stream)
++{
++  if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
++    return false;
++
++  constexpr AVRational CLIP_TIME_BASE = {1, 90000};
++  std::optional<int64_t> pts;
++  if (m_pkt.pkt.pts != AV_NOPTS_VALUE)
++    pts = av_rescale_q(m_pkt.pkt.pts, stream->time_base, CLIP_TIME_BASE);
++  return KODI::BLURAYPREROLL::OutsideOpened(
++      pts, m_blurayItemInput->GetOpenedStart(BlurayPacketPos(*m_blurayItemInput)));
++}
++
+ void CDVDDemuxFFmpeg::MarkBlurayPreroll(DemuxPacket* packet, const AVStream* stream)
+ {
+   // the primary video (PIDs 0x1011 to 0x101f, the streams libbluray gives from before IN), with
+@@ -3020,14 +3034,9 @@ void CDVDDemuxFFmpeg::MarkBlurayPreroll(DemuxPacket* packet, const AVStream* str
+       stream->id > 0x101f || m_pkt.pkt.pts == AV_NOPTS_VALUE)
+     return;
+ 
+-  // a packet without a position is of the play item of its stream's last packet
+-  const auto readPos =
+-      m_blurayReadPos.try_emplace(m_pkt.pkt.stream_index, m_blurayPrerollInput->GetReadPos()).first;
+-  if (m_pkt.pkt.pos >= 0)
+-    readPos->second = m_blurayReadBase + static_cast<uint64_t>(m_pkt.pkt.pos);
++  const uint64_t readPos = BlurayPacketPos(*m_blurayPrerollInput);
+ 
+-  const std::optional<uint64_t> inTime =
+-      m_blurayPrerollInput->GetPresentationStart(readPos->second);
++  const std::optional<uint64_t> inTime = m_blurayPrerollInput->GetPresentationStart(readPos);
+   if (!inTime)
+     return;
+   constexpr AVRational CLIP_TIME_BASE = {1, 90000};
+@@ -3147,6 +3156,12 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+ 
+         AVStream* stream = m_pFormatContext->streams[m_pkt.pkt.stream_index];
+ 
++#ifdef HAVE_LIBBLURAY
++        // Hades: what is before the play item that the streams were opened for has no place
++        if (m_blurayItemInput && IsBeforeBlurayStart(stream))
++          bReturnEmpty = true;
++        else
++#endif
+         if (IsTransportStreamReady())
+         {
+           if (m_program != UINT_MAX)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 50ce2b9e2641d65e907be4663a3ad9b66fba7bf3..f38c203ddc0f9252d652bcd43b9510995b21167a 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -289,6 +289,12 @@ protected:
+   //! Hades: a packet of the primary video presented before the IN time of its play item, which
+   //! libbluray gave for the pictures after it, is decoded and not presented (BlurayPreroll.h)
+   void MarkBlurayPreroll(DemuxPacket* packet, const AVStream* stream);
++  //! Hades: the packet read is not video and is presented before the play item that the player
++  //! opened its streams for (BlurayPreroll.h)
++  bool IsBeforeBlurayStart(const AVStream* stream);
++  //! Hades: where the packet read begins in what the input returned; one without a position is of
++  //! the play item of its stream's last packet
++  uint64_t BlurayPacketPos(const CDVDInputStreamBluray& input);
+   //! Hades: the time of a packet of a Blu-ray on the title's timeline, from the play item it was
+   //! read in, whatever timeline the packet is on (DemuxPacket::titleShift)
+   void SetBlurayTitleShift(DemuxPacket* packet, const AVStream* stream);
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPreroll.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPreroll.h
+index 414a5e4de31c0b3195b3992fedc446ad0633aaf4..67ab6a2856899b7009b439a7505cd511967cc4a1 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPreroll.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPreroll.h
+@@ -20,6 +20,13 @@
+ // by the time each one is presented, on the clock of its clip, against the IN time of the play item
+ // its bytes were read for; the decoder leaves their pictures out.
+ //
++// And its sound before IN. Two clips joined with connection condition 6 are one transport stream cut
++// in two, and libbluray leaves out nothing at the cut (libbluray-9143): the second one begins with
++// the sound of the last pictures of the first. Where the streams go on at the join (BlurayJoin.h, and
++// every join of a playlist played directly) that sound comes in its place. Where the player opens
++// its streams again for the play item there is nothing before it, and it begins at IN: the
++// demuxer leaves out what is before (OutsideOpened()).
++//
+ // Pure, for the tests.
+ 
+ #include <algorithm>
+@@ -90,4 +97,14 @@ inline bool BeforeIn(int64_t pts, uint64_t inTime)
+   return difference >= WRAP / 2;
+ }
+ 
++/*!
++ * \brief Whether a packet that is not video is left out: presented (\p pts, 90 kHz, nothing when
++ *        not known) before \p opened, the IN time of its play item where the player opened its streams
++ *        for that one, nothing where they went on into it
++ */
++inline bool OutsideOpened(std::optional<int64_t> pts, std::optional<uint64_t> opened)
++{
++  return pts && opened && BeforeIn(*pts, *opened);
++}
++
+ } // namespace KODI::BLURAYPREROLL
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index c909e43b2c3ffb65abf5c139ef9939df7ee9dd7b..d8331423272fdb4a951dd4d56baa69e8b519be5e 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -1591,6 +1591,14 @@ std::optional<uint64_t> CDVDInputStreamBluray::GetPresentationStart(uint64_t rea
+   return m_presentationStarts.At(readPos);
+ }
+ 
++std::optional<uint64_t> CDVDInputStreamBluray::GetOpenedStart(uint64_t readPos) const
++{
++  if (!m_navmode)
++    return {};
++  std::unique_lock lock(m_navTimelineLock);
++  return m_clipSpans.At(readPos) ? std::nullopt : m_presentationStarts.At(readPos);
++}
++
+ std::optional<KODI::BLURAYTIMELINE::ClipTime> CDVDInputStreamBluray::GetPlayItemTime(
+     uint64_t readPos) const
+ {
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 7889285a229fa1865b1702a8921da765b6063a8a..8db3186393cf083031113c66e9423ca941620736 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -300,6 +300,13 @@ public:
+    */
+   std::optional<uint64_t> GetPresentationStart(uint64_t readPos) const;
+ 
++  /*!
++   * \brief Hades: that IN time where the player opened its streams for the play item (with the disc's
++   *        menus, one that no join kept): nothing is presented before it. Nothing where the streams
++   *        went on into the play item, as in every playlist played directly.
++   */
++  std::optional<uint64_t> GetOpenedStart(uint64_t readPos) const;
++
+   /*!
+    * \brief Hades: the play item that a byte returned by Read() was read for, in both modes and
+    *        whatever timeline its packets go on: its IN time and where it starts in the title

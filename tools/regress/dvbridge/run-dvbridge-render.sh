@@ -29,14 +29,15 @@
 # with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), the upscaler ACNet f8b8 read
 # strictly as text and drawn against its reference (stage acnet), what the bridge says of an
 # HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
-# output picture (stage greyramp), the black lifted in the pixels of standard output (stage blacklift), what SDR and HLG
+# output picture (stage greyramp), Low-Latency as the plain RGB that a display converter takes (stage llrgb), the black lifted in the pixels of standard output (stage blacklift), what SDR and HLG
 # have above white and below black with an upscaler (stage headroom), brighter than
 # mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
 # trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside), a look
 # at the picture of a frame that goes out natively, composed or drawn aside (stage preview), how many passes draw a
 # frame of Dolby Vision, and that those left out change no byte (stage passes), a picture for output as HDR10 or SDR
 # drawn at once into the window (stage atonce), the mapping to a display against the same mapping in double precision
-# (stage tonelight), and Dolby Vision at 1920x1080 for an output that has no 3840x2160 (stage raster1080).
+# (stage tonelight), Dolby Vision at 1920x1080 for an output that has no 3840x2160 (stage raster1080), and a GPU that
+# refuses a pass of the renderer (stage refused).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -59,7 +60,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui sent p84gpu lut3d lutsdr hand meter stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold guisource blacklift headroom brighter dtm scopeaside preview passes atonce plainchroma tonelight raster1080 inshape"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui sent p84gpu lut3d lutsdr hand meter stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits darkbars llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llrgb llhdr10plus trims p5cover guifold guisource blacklift headroom brighter dtm scopeaside preview passes atonce plainchroma tonelight raster1080 inshape refused"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -503,6 +504,16 @@ stage_stereo3d() {
   rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
   O=$RG_W/stereo3d; rg_fresh "$O"
   s3() { # <tree> <tag>
+    local glinc EXTRA_CF=${EXTRA_CF:-} LDEXTRA=${LDEXTRA:-}
+    if [ "$2" = tree ]; then
+      glinc=$(rg_glinc) || return 1
+      g++ -std=c++20 -O1 -Wall -Wextra -Wno-unused-parameter -Werror -DTARGET_POSIX -DTARGET_LINUX -DHAS_GLES=3 \
+        -DGL_GLEXT_PROTOTYPES -DEGL_EGLEXT_PROTOTYPES -DEGL_NO_X11 -DMESA_EGL_NO_X11_HEADERS -isystem "$glinc" \
+        -I"$1/xbmc" -I"$1/tools/dvbridge" -I"$F/include" -I"$L/include" \
+        -c "$TS/stereo3d_upload.cpp" -o "$O/eyes.o" || return 1
+      EXTRA_CF="$EXTRA_CF -DHADES_TEST_EYE_UPLOAD"
+      LDEXTRA="$O/eyes.o $LDEXTRA"
+    fi
     rg_bridge "$1" "$L" "$F" "$TS/stereo3d_test.c" "$O/t-$2" || { echo "$2: BUILD FAILED"; tail -n 5 "$O/t-$2.build.log"; return 1; }
     rg_log "$O/$2.log" gpu nice -n 19 timeout 2400 "$O/t-$2" "$IN/p5-51.meta" "$IN/p5-51-bl.yuv" "$IN/p5-96-bl.yuv"       "$IN/chart-pq.yuv" "$IN/hdr10bl-96.yuv"
     rg_rm "$O/t-$2"
@@ -617,8 +628,8 @@ stage_gui() {
       echo "MUTATIONS: $caught of $total caught"
     else echo "$names"; fi; } > "$L" 2>&1
   rg_rm "$O/mut"
-  if grep -q '^ALL PASSED: 86180 of 86180 checks' "$L" && grep -q '^MUTATIONS: 14 of 15 caught' "$L" && grep -q '^M1-up-above-base: NOT CAUGHT' "$L"; then
-    rg_item gui-step PASSED "86180 of 86180 checks; mutants 14 of 15 caught (M1-up-above-base not: equivalent)"
+  if grep -q '^ALL PASSED: 6121978 of 6121978 checks' "$L" && grep -q '^MUTATIONS: 21 of 21 caught' "$L"; then
+    rg_item gui-step PASSED "6121978 of 6121978 checks, those of scenes that change also for the frames without GUI elements; mutants 21 of 21 caught"
   else
     rg_item gui-step FAILED "$(grep -E '^(ALL PASSED|FAIL|MUTANTS|MUTATIONS|M[0-9]+-.*NOT CAUGHT)' "$L" | head -n 4 | tr '\n' ' ' | cut -c1-200)"
   fi
@@ -1398,7 +1409,7 @@ stage_sent() {
     else rg_item "sent-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
     rg_rm "$O/$m" "$RG_W/mut/sent-$m"
   done <<'M'
-lift;lifted: ;the lift that is packed after the planes, not told
+lift;: lifted;the lift that is packed after the planes, not told
 matrix;drawn at once;the matrix of the metadata taken for one of R'G'B'
 M
 }
@@ -1860,6 +1871,51 @@ stage_llnits() {
     else rg_item llnits-mutant-expand FAILED "brighter than mastered without its gate: $n checks of its cases fail, $o others; the scene under 100 cd/m2 $(grep -a -c '^FAIL: ll1000-dim-st2094-expand2: every sample' "$O/me.log")"; fi
   else rg_item llnits-mutant-expand FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/llnits-expand" "$O/me"
+}
+
+# The black bars inside a picture whose metadata do not say them, on a display with a black of its own
+# (darkbars_test.c, dvbridge_darkbars.h): Low-Latency and HDR10 mapped to the display, their bars at the display's black
+# without the answer and at code 256 with it, the film the same to the bit, scaled, through a view, after a 3D LUT and in
+# a picture drawn again; and the bars found on the GPU from a few pictures, or not. In standard output, the bars sent as
+# the active area of a film that has none: the picture the same to the bit, and an edge that is drawn over taken out.
+# Thirteen mutants, each caught by the checks that name it.
+stage_darkbars() {
+  local K L F O v name file want what log
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/darkbars; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/darkbars_test.c" "$O/t" ||
+    { rg_item darkbars FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/darkbars.log" gpu nice -n 19 timeout 1800 "$O/t" "$IN/profile8.meta"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/darkbars.log" '^PASSED: 0 failed$')
+  rg_item darkbars "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/darkbars.log") checks; $(grep -a -m1 '^bars without' "$O/darkbars.log")"
+  while IFS='|' read -r name file want what; do
+    [ -n "$name" ] || continue
+    if mutant "darkbars-$name" "$TS/mut-darkbars-$name.py" "$file" &&
+      rg_bridge "$RG_W/mut/darkbars-$name" "$L" "$F" "$TS/darkbars_test.c" "$O/m"; then
+      log=$O/m-$name.log
+      rg_log "$log" gpu nice -n 19 timeout 1800 "$O/m" "$IN/profile8.meta"
+      if grep -a -q "^FAIL: .*$want" "$log"; then
+        rg_item "darkbars-mutant-$name" PASSED "$what: caught, $(grep -a -c '^FAIL:' "$log") checks fail"
+      else rg_item "darkbars-mutant-$name" FAILED "$what: not caught ($(grep -a -c '^FAIL:' "$log") other checks fail)"; fi
+    else rg_item "darkbars-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/darkbars-$name" "$O/m"
+  done << 'MUTANTS'
+lifted|dvbridge_render.c|bars told: black, also in a picture drawn again|the black of the bars lifted
+painted|dvbridge_render.c|nothing of its picture is lost|everything in the bars painted black
+lut|dvbridge_render.c|told, black after it|the bars lit by a 3D LUT
+paused|dvbridge_render.c|drawn again for them|a paused picture keeps its bars
+flipped|dvbridge_render.c|from the bottom up|a target written from the bottom up
+hdr10|dvbridge_render.c|bars told: black, the film the same|HDR10 lifts the black of the bars
+view|dvbridge_render.c|through a view|the bars of a zoomed picture out of place
+kept|dvbridge_darkbars.h|over the whole frame takes them back|bars kept in a scene of the whole frame
+dark|dvbridge_darkbars.h|not lit across|bars taken from a dark scene
+middle|dvbridge_darkbars.h|a line of text and black say nothing|bars taken from a line of text
+again|dvbridge_darkbars.h|do not widen them|bars that flicker with the format
+often|dvbridge_darkbars.h|film without bars|measured every second
+edge|dvbridge_render.c|takes its edge out|text over measured bars left outside the area
+MUTANTS
 }
 
 # The tone curve that Low-Latency takes from its setting (llcurve_test.c, 2.0): the default and each option of
@@ -2466,6 +2522,40 @@ stage_greyramp() {
   done
 }
 
+# Dolby Vision Low-Latency through a DisplayPort to HDMI converter, which goes out as plain RGB of 8 bits (llrgb_test.c,
+# 3.1): every pixel a level beside the picture's own value, no colour moved, the same picture as the bytes of the other
+# form, and nothing else changed by it; fail closed. Seven mutants, each caught by the check that it is about.
+stage_llrgb() {
+  local K L F O v m n want text file
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/llrgb; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/llrgb_test.c" "$O/t" ||
+    { rg_item llrgb FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/llrgb.log" gpu nice -n 19 timeout 1200 "$O/t" "$IN/profile8.meta"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/llrgb.log" '^PASSED: 0 failed$')
+  rg_item llrgb "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/llrgb.log") checks; $(grep -a -m1 'both forms are the same picture' "$O/llrgb.log" | cut -c7-)"
+  while IFS=';' read -r m want text; do
+    if ! { mutant "llrgb-$m" "$TS/mut-llrgb-$m.py" dvbridge_render.c &&
+           rg_bridge "$RG_W/mut/llrgb-$m" "$L" "$F" "$TS/llrgb_test.c" "$O/$m"; }; then
+      rg_item "llrgb-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; fi
+    rg_log "$O/$m.log" gpu nice -n 19 timeout 1200 "$O/$m" "$IN/profile8.meta"
+    if grep -a -q "^FAIL: $want" "$O/$m.log"; then
+      rg_item "llrgb-mutant-$m" PASSED "$text: caught by \"$want\", $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
+    else rg_item "llrgb-mutant-$m" FAILED "$text: NOT CAUGHT by \"$want\": $(rg_last "$O/$m.log")"; fi
+    rg_rm "$O/$m" "$RG_W/mut/llrgb-$m"
+  done <<'M'
+bytes;every pixel the level below or above;the bytes of the other form
+limited;every pixel the level below or above;RGB in limited range
+upside-down;every pixel the level below or above;the first row at the bottom
+any-depth;a framebuffer of 10 bits refused;a framebuffer of any depth
+stale;the frame prepared as RGB is not packed as the bytes;a frame of the form before
+gui;as RGB the GUI is left to the caller;the GUI left to the packer
+at-once;no way that draws into the framebuffer at once;the way that draws into the framebuffer at once
+M
+}
+
 # HDR10+ sent as Dolby Vision Low-Latency, mapped by the tone curve of its metadata (llhdr10plus_test.c): HDR10+
 # metadata made as FFmpeg gives them and taken by the bridge's own readers (what the mapping takes,
 # dvbridge_hdr10plus_plain(); the profile 8.1 metadata made from them, dvbridge_hdr10plus_metadata()), over the grey
@@ -2548,6 +2638,32 @@ stage_trims() {
     v=$(rg_pass "$O/trims-gpu.log" '^PASSED: 0 failed$')
     rg_item trims-gpu "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/trims-gpu.log") checks"
   else rg_item trims-gpu FAILED "not built: $(tail -n 3 "$O/g.build.log" | tr '\n' ' ' | cut -c1-200)"; fi
+  # (3.1) a trim made from those either side of the display's peak: which ones and how much of each, and drawn or not
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  if rg_bridge "$K" "$L" "$F" "$TS/trimbetween_test.c" "$O/b"; then
+    rg_log "$O/trims-between.log" gpu nice -n 19 timeout 600 "$O/b" "$IN/profile8.meta"
+    rg_rm "$O/b"
+    v=$(rg_pass "$O/trims-between.log" '^PASSED: 0 failed$')
+    rg_item trims-between "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/trims-between.log") checks"
+  else rg_item trims-between FAILED "not built: $(tail -n 3 "$O/b.build.log" | tr '\n' ' ' | cut -c1-200)"; fi
+  # <mutant>;<file under tools/dvbridge>;<the checks that must fail, and no other>;<what>
+  while IFS=';' read -r name file test g; do
+    if mutant "trimbetween-$name" "$TS/mut-trimbetween-$name.py" "$file" &&
+      rg_bridge "$RG_W/mut/trimbetween-$name" "$L" "$F" "$TS/trimbetween_test.c" "$O/m-b$name"; then
+      rg_log "$O/m-b$name.log" gpu nice -n 19 timeout 600 "$O/m-b$name" "$IN/profile8.meta"
+      n=$(grep -a '^FAIL:' "$O/m-b$name.log" | grep -a -c -E "^FAIL: ($test):")
+      m=$(grep -a -c '^FAIL:' "$O/m-b$name.log")
+      if [ "$n" -gt 0 ] && [ "$n" = "$m" ]; then rg_item "trims-between-mutant-$name" PASSED "$g: caught, $n checks of it fail and no other"
+      else rg_item "trims-between-mutant-$name" FAILED "$g: $n checks of it fail, of $m"; fi
+    else rg_item "trims-between-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/trimbetween-$name" "$O/m-b$name"
+  done <<'M'
+always;dvbridge_render.c;drawn-off|ll-off;the setting not asked
+never;dvbridge_render.c;drawn-between|ll-between;the trim made and not drawn
+nearest;dvbridge_placebo.c;both|both-l8|three|three-turned|below|below-sdr|l8-l10|at-source|first-of-two|cm40-l2-too|drawn-between|ll-between;the nearest block taken whole
+level;dvbridge_placebo.c;cm40-l2-too|cm40-only-l2;level 2 taken in content mapping v4.0
+range;dvbridge_placebo.c;both|both-l8|three|three-turned|below|below-sdr|above|l8-l10|at-source|over-source|first-of-two|cm40-l2-too|drawn-between|ll-between;read over the range of the nearest block and not the display's
+M
   # <mutant>:<file under tools/dvbridge>:<test (t: trims_test, g: trims_gpu_test)>
   for m in no-l8:dvbridge_placebo.c:t l8-first:dvbridge_placebo.c:t no-l10:dvbridge_placebo.c:t \
            cm40-l2:dvbridge_placebo.c:t l8-tie-none:dvbridge_placebo.c:t l8-nearest:dvbridge_placebo.c:t \
@@ -2640,6 +2756,34 @@ stage_guifold() {
 # it draws over the bars from its texture (p5gui_test.c, foldsource): every byte of the frame as with Kodi's composite,
 # under the GUI too, the metadata and the level 5 block. Its parts at the same time. Mutants: the edges taken from a picture
 # that was not made, and the GUI of the frame before measured.
+# Count each path separately. Threshold and reuse check their own pixels
+# and level 5, without sending frames through the main comparison loop.
+source_fold_counts() {
+  local part=$1 log=$2 frames packed count id summary
+  case $part in
+    bytes) frames=102; packed=54; count=104 ;;
+    l5)    frames=45;  packed=45; count=47 ;;
+    seq)   frames=28;  packed=28; count=36 ;;
+    lift)  frames=6;   packed=6;  count=8 ;;
+    threshold)
+      frames=0; packed=0; count=4
+      for id in 0 1; do
+        grep -aEq "^ok:   fold: threshold $id: [1-9][0-9]* blocks; .*; 0 where the composite and the bounds differ; level 5 measured .* [(]the same[)], packer's composite 1$" "$log" || return 1
+      done ;;
+    reuse)
+      frames=0; packed=0; count=5
+      for id in "the packer's composite in every frame" "the packer's composite, PQ subtitles in the second frame" "Kodi's composite (as before: a copy kept)"; do
+        grep -aFq "ok:   fold: reuse, $id: the same bytes and level 5 as with the reuse off 1;" "$log" || return 1
+      done ;;
+    *) return 1 ;;
+  esac
+  [ "$(grep -ac '^ok:   fold:' "$log")" = "$count" ] || return 1
+  [ "$(grep -ac '^fold: ' "$log")" = 1 ] || return 1
+  summary="^fold: $frames frames compared, $packed with the packer's composite; not under the GUI ([0-9]+) pixels, 0 differ; under it ([0-9]+), 0 differ, luma 0 and chroma 0 codes apart at most$"
+  [[ $(grep -a '^fold: ' "$log") =~ $summary ]] || return 1
+  (( BASH_REMATCH[1] + BASH_REMATCH[2] == frames * 3840 * 2160 ))
+}
+
 stage_guisource() {
   local K L F O p v n=0 ok=0 checks=0 bad="" m edit part
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -2647,14 +2791,18 @@ stage_guisource() {
   O=$RG_W/guisource; rg_fresh "$O"
   rg_bridge "$K" "$L" "$F" "$TS/p5gui_test.c" "$O/p" ||
     { rg_item guisource FAILED "not built: $(tail -n 3 "$O/p.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  # Each renderer keeps both pictures and the GUI. Six at once exceed a 6 GiB test scope.
+  local pending=0
   for p in bytes l5 seq threshold reuse lift; do
     rg_log "$O/$p.log" gpu P5GUI_FOLD_PARTS=$p nice -n 19 timeout 3600 "$O/p" "$IN/bl_el.mkv" foldsource "$K/system/shaders/GLES/2.0" "$IN" "$IN" &
+    pending=$((pending + 1))
+    if [ "$pending" -ge 2 ] || [ "$pending" -ge "$RG_JOBS" ]; then wait; pending=0; fi
   done
   wait
   for p in bytes l5 seq threshold reuse lift; do
     n=$((n + 1)); v=$(rg_pass "$O/$p.log" '^ALL PASSED$'); checks=$((checks + $(grep -a -c '^ok:   fold' "$O/$p.log")))
     # (not only within a code: no byte apart)
-    if [ "$(rg_say "$v")" = PASSED ] && ! grep -a '^fold: [0-9]* frames compared' "$O/$p.log" | grep -a -v ' 0 differ; under it [0-9]*, 0 differ,' | grep -q .; then ok=$((ok + 1))
+    if [ "$(rg_say "$v")" = PASSED ] && source_fold_counts "$p" "$O/$p.log"; then ok=$((ok + 1))
     else bad="$bad $p: $(grep -a -m1 -E '^(FAIL|fold: [0-9]* frames)' "$O/$p.log" | cut -c1-200);"; fi
   done
   if [ $ok = $n ]; then rg_item guisource PASSED "$n of $n parts, $checks checks; $(grep -a -m1 '^fold: [0-9]* frames compared' "$O/bytes.log" | cut -c7-)"
@@ -2671,6 +2819,7 @@ stage_guisource() {
   done
 }
 
+# (3.1: on each of its two curves, 65568 being a lift of 32 in a straight line: DVBRIDGE_BLACK_LIFT_EVEN)
 # The black lifted in the pixels of standard output (issue #37; a choice that is not the most faithful,
 # dvbridge_render_set_black_lift()): the fidelity bench draws two pictures in the source transport, in the converted
 # one (its packer, and the direct way with the bars written first) and in the source transport with a GUI over the
@@ -2682,17 +2831,30 @@ stage_guisource() {
 # the second one is drawn once more without its bars (FB_NOBARS), which puts them in the pixels that carry the metadata.
 BL_PICS="3 27"
 stage_blacklift() {
-  local f K L F O c tag envs v p ok=1 detail="" args n
+  local f K L F O c tag envs v p ok=1 detail="" args n early lift
   f=$(bin fidbench) || { rg_item blacklift FAILED "no fidbench (stage build)"; return 1; }
   [ -f "$DATA/p3/meta.bin" ] || { rg_item blacklift FAILED "no pictures (stage data)"; return 1; }
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
   O=$RG_W/blacklift; rg_fresh "$O"
   for c in src0:FB_SOURCE=1,FB_STEP=0 cnv0:FB_SOURCE=0 gui:FB_SOURCE=1,FB_GUI=1; do
     tag=${c%%:*}; envs=${c#*:}
-    for v in 0 32; do
+    for v in 0 32 65568; do
       rg_fresh "$O/$tag-$v"
+      # A fallback can produce the right bytes even if compilation of the first shader failed.
+      early=0
+      if [ "$tag" = cnv0 ]; then early=1; fi
       # shellcheck disable=SC2086
-      rg_log "$O/$tag-$v.log" gpu ${envs//,/ } FB_LIFT=$v nice -n 19 timeout 3000 "$f" "$DATA" "$O/$tag-$v" "$tag" $BL_PICS
+      rg_log "$O/$tag-$v.log" gpu ${envs//,/ } FB_REQUIRE_EARLY_PACK=$early FB_LIFT=$v nice -n 19 timeout 3000 "$f" "$DATA" "$O/$tag-$v" "$tag" $BL_PICS
+      if [ "$early" = 1 ]; then
+        for p in $BL_PICS; do
+          if ! grep -Fqx "picture $p: direct conversion wrote bars first" "$O/$tag-$v.log"; then
+            ok=0; detail="$detail $tag lift $v: no direct conversion with bars first for picture $p;"
+          fi
+        done
+        if grep -aEq '^libplacebo\[[12]\]:' "$O/$tag-$v.log"; then
+          ok=0; detail="$detail $tag lift $v: renderer error;"
+        fi
+      fi
       rg_fresh "$O/$tag-w$v"
       # shellcheck disable=SC2086
       rg_log "$O/$tag-w$v.log" gpu ${envs//,/ } FB_NOBARS=1 FB_LIFT=$v nice -n 19 timeout 3000 "$f" "$DATA" "$O/$tag-w$v" whole 27
@@ -2704,22 +2866,25 @@ stage_blacklift() {
     if grep -q "^FIDBENCH-OK: 2 of 2 pictures drawn, 0 failures" "$O/$tag-0.log" && [ "$n" = "$(wc -l < "$O/$tag-0.sums")" ]; then
       detail="$detail $tag: without the lift $n files as the reference;"
     else ok=0; detail="$detail $tag: without the lift $n of $(wc -l < "$O/$tag-0.sums") files as the reference, $(grep -a -m1 -E '^(FIDBENCH|FAIL)' "$O/$tag-0.log" | cut -c1-80);"; fi
-    # with it: the check of every pixel
-    args=""
-    for p in $BL_PICS; do
-      for v in direct composed; do args="$args $O/$tag-0/$tag-p$p-$v.rgba $O/$tag-32/$tag-p$p-$v.rgba"; done
+    # with it: the check of every pixel, on each curve
+    for lift in 32 65568; do
+      args=""
+      for p in $BL_PICS; do
+        for v in direct composed; do args="$args $O/$tag-0/$tag-p$p-$v.rgba $O/$tag-$lift/$tag-p$p-$v.rgba"; done
+      done
+      for v in direct composed; do args="$args $O/$tag-w0/whole-p27-$v.rgba $O/$tag-w$lift/whole-p27-$v.rgba"; done
+      # shellcheck disable=SC2086
+      $RG_PY "$TS/blacklift_check.py" $lift 256 $args > "$O/$tag-check-$lift.log" 2>&1
+      if grep -q "^FIDBENCH-OK: 2 of 2 pictures drawn, 0 failures" "$O/$tag-$lift.log" &&
+         [ "$(cat "$O/$tag-w0.log" "$O/$tag-w$lift.log" | grep -c "^FIDBENCH-OK: 1 of 1 pictures drawn, 0 failures")" = 2 ] && grep -a -q '^PASSED: 0 failed$' "$O/$tag-check-$lift.log"; then
+        detail="$detail with $lift $(grep -a -c ' with the luma lifted' "$O/$tag-check-$lift.log") transports on the curve, metadata as without;"
+      else ok=0; detail="$detail with $lift: $(grep -a -m2 -E '^(FAIL|FIDBENCH)' "$O/$tag-check-$lift.log" "$O/$tag-$lift.log" | cut -c1-160 | tr '\n' ' ');"; fi
+      rg_rm "$O/$tag-$lift" "$O/$tag-w$lift"
     done
-    for v in direct composed; do args="$args $O/$tag-w0/whole-p27-$v.rgba $O/$tag-w32/whole-p27-$v.rgba"; done
-    # shellcheck disable=SC2086
-    $RG_PY "$TS/blacklift_check.py" 32 256 $args > "$O/$tag-check.log" 2>&1
-    if grep -q "^FIDBENCH-OK: 2 of 2 pictures drawn, 0 failures" "$O/$tag-32.log" &&
-       [ "$(cat "$O/$tag-w0.log" "$O/$tag-w32.log" | grep -c "^FIDBENCH-OK: 1 of 1 pictures drawn, 0 failures")" = 2 ] && grep -a -q '^PASSED: 0 failed$' "$O/$tag-check.log"; then
-      detail="$detail with it $(grep -a -c ' with the luma lifted' "$O/$tag-check.log") transports on the curve, metadata as without;"
-    else ok=0; detail="$detail with it: $(grep -a -m2 -E '^(FAIL|FIDBENCH)' "$O/$tag-check.log" "$O/$tag-32.log" | cut -c1-160 | tr '\n' ' ');"; fi
-    [ "$tag" = src0 ] || rg_rm "$O/$tag-w0"
-    rg_rm "$O/$tag-0" "$O/$tag-32" "$O/$tag-w32"
+    [ "$tag" = gui ] && rg_rm "$O/$tag-w0"
+    rg_rm "$O/$tag-0"
   done
-  rg_item blacklift "$([ $ok = 1 ] && echo PASSED || echo FAILED)" "pictures $BL_PICS, lift 32:$detail"
+  rg_item blacklift "$([ $ok = 1 ] && echo PASSED || echo FAILED)" "pictures $BL_PICS, lift 32 on each curve:$detail"
   # the other direction: the lift after the metadata bit (mutant of dvbridge_source.c)
   if mutant blacklift "$TS/mut-blacklift-after-bit.py" dvbridge_source.c && rg_bridge "$RG_W/mut/blacklift" "$L" "$F" "$SRC/fidbench.c" "$O/fb-mut" "$SRC"; then
     rg_fresh "$O/mut"
@@ -2731,7 +2896,28 @@ stage_blacklift() {
       rg_item blacklift-mutant PASSED "the lift after the metadata bit: caught in both transports (metadata bits not those without the lift), no other check failed"
     else rg_item blacklift-mutant FAILED "not caught as it must be: $(grep -a -E '^(FAIL|PASSED)' "$O/mut-check.log" | head -n 3 | tr '\n' ' ' | cut -c1-240)"; fi
   else rg_item blacklift-mutant FAILED "the mutant no longer applies or does not build: bring tests/render/mut-blacklift-after-bit.py up to date"; fi
-  rg_rm "$RG_W/mut/blacklift" "$O/fb-mut" "$O/mut" "$O/src0-w0"
+  rg_rm "$RG_W/mut/blacklift" "$O/fb-mut" "$O/mut"
+  # (3.1) and the straight line not read by the three shaders that lift (mutant): each transport on the other curve
+  if mutant blacklift-curve "$TS/mut-blacklift-curve.py" dvbridge_source.c &&
+     rg_edit "$RG_W/mut/blacklift-curve/tools/dvbridge/dvbridge_render.c" "$TS/mut-blacklift-curve.py" > /dev/null 2>&1 &&
+     rg_edit "$RG_W/mut/blacklift-curve/tools/dvbridge/pack_gles300.frag" "$TS/mut-blacklift-curve.py" > /dev/null 2>&1 &&
+     rg_bridge "$RG_W/mut/blacklift-curve" "$L" "$F" "$SRC/fidbench.c" "$O/fb-mut" "$SRC"; then
+    n=0; args=""
+    for c in src0:FB_SOURCE=1,FB_STEP=0 cnv0:FB_SOURCE=0; do
+      tag=${c%%:*}; envs=${c#*:}
+      rg_fresh "$O/mut"
+      # shellcheck disable=SC2086
+      rg_log "$O/mut-curve-$tag.log" gpu ${envs//,/ } FB_NOBARS=1 FB_LIFT=65568 nice -n 19 timeout 3000 "$O/fb-mut" "$DATA" "$O/mut" whole 27
+      for v in direct composed; do
+        $RG_PY "$TS/blacklift_check.py" 65568 256 "$O/$tag-w0/whole-p27-$v.rgba" "$O/mut/whole-p27-$v.rgba" > "$O/mut-curve-$tag-$v.log" 2>&1
+        if grep -a -q '^FAIL: .* lumas off the curve$' "$O/mut-curve-$tag-$v.log" && [ "$(grep -a -c '^FAIL:' "$O/mut-curve-$tag-$v.log")" = 1 ]; then n=$((n + 1))
+        else args="$args $tag $v: $(grep -a -m1 -E '^(FAIL|PASSED)' "$O/mut-curve-$tag-$v.log" | cut -c1-120);"; fi
+      done
+    done
+    if [ "$n" = 4 ]; then rg_item blacklift-mutant-curve PASSED "the straight line taken for the other curve: caught in the 4 transports, no other check failed"
+    else rg_item blacklift-mutant-curve FAILED "caught in $n of 4 transports:$args"; fi
+  else rg_item blacklift-mutant-curve FAILED "the mutant no longer applies or does not build: bring tests/render/mut-blacklift-curve.py up to date"; fi
+  rg_rm "$RG_W/mut/blacklift-curve" "$O/fb-mut" "$O/mut" "$O/src0-w0" "$O/cnv0-w0"
 }
 
 # What an SDR or HLG picture has above its white and below its black (the codes of 10 bits over 940 and under 64), drawn
@@ -3483,6 +3669,34 @@ stale;the table of a scene kept for the next ones
 kept;a scene that nothing maps to light and back, as before
 gamut;the gamut of a scene that the display holds left out
 end;the last entry of the table as the memory was found
+M
+}
+
+# A GPU that refuses the passes of libplacebo's renderer (refused_pass_test.c, libplacebo-9998): it says so and goes on,
+# with nothing kept of the frame. Three mutants must each fail: an image left with a texture and a shader, the shaders of
+# the planes never given back, and the picture between the two passes of a scaler never given back.
+stage_refused() {
+  local L O v m want text
+  L=$(lp) || rg_fail "libplacebo"
+  O=$RG_W/refused; rg_fresh "$O"
+  refused() { gcc -std=gnu11 -O1 -Wall -Wextra -I"$1/include" "$TS/refused_pass_test.c" "$1/lib/libplacebo.a" -lstdc++ -lm -lpthread -ldl -o "$2" > "$2.build.log" 2>&1; }
+  refused "$L" "$O/t" || { rg_item refused FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  timeout 300 "$O/t" > "$O/refused.log" 2> /dev/null
+  if grep -q '^PASSED: 0 failed$' "$O/refused.log" && [ "$(grep -c '^ok: ' "$O/refused.log")" = 4 ]; then
+    rg_item refused PASSED "a picture as it is, deinterlaced, debanded and with film grain: 1100 frames of each refused, and it goes on"
+  else rg_item refused FAILED "$(grep '^FAIL' "$O/refused.log" | tr '\n' ' ' | cut -c1-300)"; fi
+  while IFS=';' read -r m want text; do
+    if ! { v=$(lpvar "refused-$m" "$TS/lp-mut-refused-$m.py") && refused "$v" "$O/$m"; }; then
+      rg_item "refused-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; fi
+    timeout 300 "$O/$m" > "$O/$m.log" 2> /dev/null
+    if [ "$(sed -n 's/^FAIL: \([a-z-]*\): .*/\1/p' "$O/$m.log" | tr '\n' ' ')" = "$want " ]; then
+      rg_item "refused-mutant-$m" PASSED "$text: caught ($want)"
+    else rg_item "refused-mutant-$m" FAILED "$text: $(grep '^FAIL' "$O/$m.log" | tr '\n' ' ' | cut -c1-200)"; fi
+    rg_rm "$O/$m" "$RG_W/lp-refused-$m"
+  done <<'M'
+both;deinterlaced;an image left with a texture and a shader
+planes;as-it-is debanded grain;the shaders of the planes never given back
+between;deinterlaced;the picture between the two passes of a scaler never given back
 M
 }
 

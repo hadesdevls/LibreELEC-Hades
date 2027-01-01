@@ -1,0 +1,1427 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:38:49 +0000
+Subject: [PATCH] GBM: check a refused link again, on its own connector
+
+When the driver refuses to turn off an HDMI port that lost its picture,
+the same port is read again before another try. A check of HDR or deep
+color that answers late no longer decides for the next signal, and a
+failure of deep color counts only for its connector and exact mode.
+Dolby Vision is not confirmed where the driver reports another signal,
+and SDR in 10 bits plays where only an 8-bit window can be had.
+
+On an AMD laptop whose display glasses are unplugged from USB-C, Kodi
+starts again on the panel once two readings agree (issue 61).
+---
+ xbmc/utils/HadesPlayerInfo.h                  |  15 +-
+ xbmc/utils/Stereo3DVideo.h                    |   6 +
+ xbmc/windowing/gbm/DVPathChoice.h             |  14 +-
+ xbmc/windowing/gbm/DeepColourLock.h           |  31 +++
+ xbmc/windowing/gbm/HdrMoreBits.h              |  41 ++++
+ xbmc/windowing/gbm/HotplugRelink.h            | 112 +++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  13 +-
+ xbmc/windowing/gbm/WinSystemGbm.h             |  11 +-
+ xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp |  29 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 201 ++++++++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   8 +-
+ xbmc/windowing/gbm/drm/DRMConnector.h         |   1 +
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp    |  52 ++++-
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.h      |   1 +
+ xbmc/windowing/gbm/drm/DRMOutputChoice.h      | 115 +++++++++-
+ xbmc/windowing/gbm/drm/DRMUtils.cpp           |   1 +
+ 16 files changed, 562 insertions(+), 89 deletions(-)
+
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index ee185a1ddc3c9c595beda320004eb97339ea6185..05ffa733ad4b9a24a1407a08fdaa44c3ddb23ab4 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -291,6 +291,13 @@ inline std::string PassthroughOffWhy(const std::string& codec,
+   return formatOn ? "" : "codecoff";
+ }
+ 
++// A missing driver reading says nothing against native output. A different signal
++// reaches the summary only after the output check has held the discrepancy.
++inline bool NativeSignalDiffers(const SummaryInput& in)
++{
++  return in.dvState == "native" && !in.signal.empty() && in.signal != "dv";
++}
++
+ /*!
+  * \brief The heading of the overview page: what the display is told, and, where it is not what
+  *        the file is, that it is not
+@@ -298,12 +305,14 @@ inline std::string PassthroughOffWhy(const std::string& codec,
+  *         HDR10), hdr10, hdr10_adapted (Hades: ... with its light fitted to the display), hlg, sdr,
+  *         sdr_as_hdr10 (Hades: an SDR file whose display is told it is HDR10: "SDR videos in HDR10"),
+  *         hdr_lost (an HDR file whose display is told it is not HDR),
+- *         hdr_as_sdr (Hades: ... because the user chose so), or empty (not known)
++ *         hdr_as_sdr (Hades: ... because the user chose so), else (neutral heading), or empty (not known)
+  */
+ inline std::string HeadCode(const SummaryInput& in)
+ {
+   if (!in.video)
+     return "";
++  if (NativeSignalDiffers(in))
++    return "else";
+   if (in.dvState == "native" || in.signal == "dv")
+     return "dv";
+   if (in.source == "dolbyvision" && in.dvState == "hdr10")
+@@ -412,6 +421,8 @@ inline std::vector<Note> Notes(const SummaryInput& in)
+   // (with the rate following the video already, what is missing is the mode: ratemode)
+   if (in.rateFit == "mismatch")
+     warn.push_back({Severity::WARN, "rate_mismatch", "", in.rateFollows ? "ratemode" : "rate"});
++  if (NativeSignalDiffers(in))
++    note.push_back({Severity::NOTE, "unknown_output", "", ""});
+   if (in.felGap)
+     note.push_back({Severity::NOTE, "fel_resync", "", ""});
+   // Hades: frames lost while the stream buffers: the network or the source, not the PC
+@@ -441,7 +452,7 @@ inline std::vector<Note> Notes(const SummaryInput& in)
+   // the video's own HDR10+ is the more faithful picture there (Dolby Vision chosen for the video is
+   // not said: the page shows that choice on its button)
+   if (in.source == "hdr10plus" && (in.dvState == "native" || in.signal == "dv") &&
+-      in.hdr10PlusOver == "always")
++      in.hdr10PlusOver == "always" && !NativeSignalDiffers(in))
+     note.push_back({Severity::NOTE, "hdr10plus_as_dv", in.hdr10PlusOver, "hdr10plusmode"});
+   if (!in.audioWhy.empty())
+     note.push_back({Severity::NOTE, "audio_decoded", in.audioWhy, AudioTodo(in.audioWhy)});
+diff --git a/xbmc/utils/Stereo3DVideo.h b/xbmc/utils/Stereo3DVideo.h
+index b4cdc368862430308751fd994b79f18aa71d371d..7523871c731e5a6eae2df130c3490866895f24eb 100644
+--- a/xbmc/utils/Stereo3DVideo.h
++++ b/xbmc/utils/Stereo3DVideo.h
+@@ -492,6 +492,12 @@ constexpr Role RoleOf(RenderStereoMode mode, RenderStereoView view, int part, in
+   return first && last ? Role::ALONE : first ? Role::FIRST : last ? Role::LAST : Role::MIDDLE;
+ }
+ 
++//! Whether the GPU timer spans more than one view. All draws of that frame share a load.
++constexpr bool MultipleViews(Role role)
++{
++  return role == Role::FIRST || role == Role::MIDDLE || role == Role::LAST;
++}
++
+ constexpr bool TimerBegins(Role role)
+ {
+   return role == Role::NONE || role == Role::ALONE || role == Role::FIRST;
+diff --git a/xbmc/windowing/gbm/DVPathChoice.h b/xbmc/windowing/gbm/DVPathChoice.h
+index 7fa43cd2dec2245b6ab39387cdf96c915ee33d3f..8baad87006a3f526bf920c9830920e6e43d3e9d0 100644
+--- a/xbmc/windowing/gbm/DVPathChoice.h
++++ b/xbmc/windowing/gbm/DVPathChoice.h
+@@ -847,15 +847,24 @@ public:
+    * \param left,right,top,bottom what is not active picture at each side (the level 5 offsets
+    *        of its metadata); negative: none given
+    * \param residual the residual of its enhancement layer is drawn
++   * \param multipleViews the GPU time covers several views of this size
+    * \return never 0
+    */
+-  uint64_t Take(int width, int height, int left, int right, int top, int bottom, bool residual)
++  uint64_t Take(int width,
++                int height,
++                int left,
++                int right,
++                int top,
++                int bottom,
++                bool residual,
++                bool multipleViews = false)
+   {
+     const auto active = [](int size, int first, int second)
+     { return static_cast<uint64_t>(std::max(size - std::max(first, 0) - std::max(second, 0), 0)); };
+     const uint64_t whole = active(width, 0, 0) * active(height, 0, 0);
+     const uint64_t pixels = active(width, left, right) * active(height, top, bottom);
+     const uint64_t kind = UINT64_C(1) << 63 | (residual ? RESIDUAL : 0) |
++                          (multipleViews ? MULTIPLE_VIEWS : 0) |
+                           (static_cast<uint64_t>(std::max(width, 0)) & 0x3fff) << 48 |
+                           (static_cast<uint64_t>(std::max(height, 0)) & 0xffff) << 32;
+     const uint64_t apart = pixels > m_pixels ? pixels - m_pixels : m_pixels - pixels;
+@@ -882,6 +891,8 @@ public:
+   static uint64_t Smaller(uint64_t load) { return load != 0 ? load | SMALLER : 0; }
+   static bool IsSmaller(uint64_t load) { return (load & SMALLER) != 0; }
+ 
++  static bool HasMultipleViews(uint64_t load) { return (load & MULTIPLE_VIEWS) != 0; }
++
+   //! For the log: how many 64ths of the picture of a load are active
+   static unsigned int Active64ths(uint64_t load) { return static_cast<unsigned int>(load & 0x7f); }
+ 
+@@ -890,6 +901,7 @@ public:
+ private:
+   static constexpr uint64_t RESIDUAL = UINT64_C(1) << 62;
+   static constexpr uint64_t SMALLER = UINT64_C(1) << 31;
++  static constexpr uint64_t MULTIPLE_VIEWS = UINT64_C(1) << 30;
+   uint64_t m_kind = 0;
+   uint64_t m_pixels = 0; //!< the active picture of the frame with which m_load began
+   uint64_t m_load = 0;
+diff --git a/xbmc/windowing/gbm/DeepColourLock.h b/xbmc/windowing/gbm/DeepColourLock.h
+index c044bf3b5e77fb6e38aa1ab4527a05d27efd4782..5063a6abfa4be33c4e7104fcd28724cf43110772 100644
+--- a/xbmc/windowing/gbm/DeepColourLock.h
++++ b/xbmc/windowing/gbm/DeepColourLock.h
+@@ -12,6 +12,7 @@
+ 
+ #include <cstdint>
+ #include <optional>
++#include <string>
+ 
+ /*!
+  * \brief Hades: a link of more than 8 bits per component that only deep colour takes above
+@@ -39,6 +40,36 @@
+ namespace KODI::WINDOWING::GBM::DEEP_LOCK
+ {
+ 
++// 2160p24 and 2160p30 share a pixel clock. Identify the signal by its DRM
++// timing and flags, leaving out the mode name, type and rounded refresh rate.
++template<typename Mode>
++std::string TimingKey(std::string key, const Mode* mode)
++{
++  if (!mode)
++    return {};
++
++  // Ten 16-bit fields, two 32-bit fields and their separators.
++  key.reserve(key.size() + 82);
++  const auto append = [&key](char separator, uint32_t value)
++  {
++    key += separator;
++    key += std::to_string(value);
++  };
++  append('/', mode->hdisplay);
++  append('x', mode->vdisplay);
++  append('@', mode->clock);
++  append(':', mode->hsync_start);
++  append(':', mode->hsync_end);
++  append(':', mode->htotal);
++  append(':', mode->hskew);
++  append(':', mode->vsync_start);
++  append(':', mode->vsync_end);
++  append(':', mode->vtotal);
++  append(':', mode->vscan);
++  append(':', mode->flags);
++  return key;
++}
++
+ //! The TMDS clock of 10 bits of a mode (5/4 of its pixel clock), in kHz
+ constexpr int64_t TmdsOf10Bits(int clockKHz)
+ {
+diff --git a/xbmc/windowing/gbm/HdrMoreBits.h b/xbmc/windowing/gbm/HdrMoreBits.h
+index 0e80fd4edf7c4b6f62380a1a60c625bf126315ea..61eeabb2f0cde13e2b65bf55bb5456c38360e78d 100644
+--- a/xbmc/windowing/gbm/HdrMoreBits.h
++++ b/xbmc/windowing/gbm/HdrMoreBits.h
+@@ -97,6 +97,47 @@ enum class Made
+   RGB_DEEP, //!< RGB at 12 bits, asked for (NVKMS's own top is 10 unless max_output_color_depth=12)
+ };
+ 
++//! Only the render thread owns the output and its read. The player can
++//! invalidate both by advancing the epoch while a new video starts.
++class COutputCheck
++{
++public:
++  void Set(uint64_t epoch, Made made)
++  {
++    m_epoch = epoch;
++    m_made = made;
++    Rearm(epoch);
++  }
++
++  bool Rearm(uint64_t epoch)
++  {
++    // Even when the mode stays the same, an older read cannot confirm
++    // the link after it was turned off and on again.
++    m_acceptRead = false;
++    m_armed = m_epoch == epoch && m_made != Made::NOTHING;
++    return m_armed;
++  }
++
++  Made Pending(uint64_t epoch) const
++  {
++    return m_armed && m_epoch == epoch ? m_made : Made::NOTHING;
++  }
++
++  void Reading() { m_acceptRead = true; }
++  bool Accept(uint64_t epoch) const { return m_acceptRead && Pending(epoch) != Made::NOTHING; }
++  void Finish()
++  {
++    m_armed = false;
++    m_acceptRead = false;
++  }
++
++private:
++  uint64_t m_epoch{0};
++  Made m_made{Made::NOTHING};
++  bool m_armed{false};
++  bool m_acceptRead{false};
++};
++
+ constexpr Made MadeOf(Level asked, std::optional<unsigned int> format, unsigned int bpc)
+ {
+   if (!format)
+diff --git a/xbmc/windowing/gbm/HotplugRelink.h b/xbmc/windowing/gbm/HotplugRelink.h
+index b4befa53fca084c740a5d85b5b79a9a469a66a9d..50a923fce205ff347bbbcc37b770a2880765f2cb 100644
+--- a/xbmc/windowing/gbm/HotplugRelink.h
++++ b/xbmc/windowing/gbm/HotplugRelink.h
+@@ -330,6 +330,7 @@ struct ScdcRead
+   std::optional<uint8_t> config; //!< TMDS_Config, where it was read
+   std::optional<uint8_t> flags; //!< Status_Flags_0, where it was read (HDR_MORE_BITS::LockOf())
+   bool confirmed = false; //!< a second read, CONFIRM_MS after the first, says SinkLost() too
++  std::optional<uint8_t> frl; //!< Config_1, including the negotiated rate
+ };
+ 
+ /*!
+@@ -347,12 +348,92 @@ ScdcRead ReadConfirmed(Read&& read, Wait&& wait)
+     return first;
+   wait(CONFIRM_MS);
+   ScdcRead second = read();
+-  second.confirmed = SinkLost(second.sink);
++  second.confirmed = SinkLost(second.sink) &&
++                     (!first.frl || !second.frl || (*first.frl & 15) == (*second.frl & 15));
+   second.said = first.said + "; read again " + std::to_string(CONFIRM_MS) + " ms later: " +
+                 second.said;
+   return second;
+ }
+ 
++// A rate in Config_1 shows configuration, not lane lock. Only consider a
++// second setup of the idle GUI after a refused OFF. Require the same rate
++// at both ends, FLT_READY and *all* the expected lanes unlocked. A missing
++// register, reserved rate or partial lock is inconclusive.
++inline bool FrlWithoutLock(const ScdcRead& read, unsigned int expected)
++{
++  const unsigned int lanes = FrlLanesAndGbps(expected).first;
++  if (!lanes || !read.frl || !read.flags || (*read.frl & 0x0f) != expected)
++    return false;
++  const uint8_t mask = lanes == 4 ? 0x1e : 0x0e;
++  return (*read.flags & 0x40) && !(*read.flags & mask);
++}
++
++inline ScdcRead ForRetry(ScdcRead read, unsigned int checkRate)
++{
++  if (read.sink == Sink::KEPT && FrlWithoutLock(read, checkRate))
++  {
++    read.sink = Sink::NOT_LOCKED;
++    read.said += " but reports no locked FRL lanes";
++  }
++  return read;
++}
++
++// A refused OFF did not start an echo window. Check once after settling
++// even without a new pulse. Further pulses may supply missing evidence,
++// but only one confirmed retry is allowed in the window.
++enum class Retry
++{
++  NONE,
++  VERIFY,
++  BLOCKED
++};
++
++template<class Clock = std::chrono::steady_clock>
++class CRefusals
++{
++public:
++  using Time = typename Clock::time_point;
++
++  Retry State(Time now) const
++  {
++    if (!m_at || now - *m_at >= std::chrono::milliseconds(SPACING_MS))
++      return Retry::NONE;
++    return m_blocked ? Retry::BLOCKED : Retry::VERIFY;
++  }
++  // Keep the retry limit on the card. Only the connector that could not
++  // turn off can trigger an extra check or use the idle FRL lane test.
++  bool SameConnector(uint32_t connector) const
++  {
++    return connector != 0 && connector == m_connector;
++  }
++  void Off(bool accepted, Time now, uint32_t connector)
++  {
++    m_connector = accepted ? 0 : connector;
++    if (accepted)
++    {
++      m_at.reset();
++      m_pending = false;
++      return;
++    }
++    m_blocked = State(now) != Retry::NONE;
++    m_at = now;
++    m_pending = !m_blocked && connector != 0;
++  }
++  bool Due(Time now) const
++  {
++    return m_pending && State(now) == Retry::VERIFY &&
++           now - *m_at >= std::chrono::milliseconds(SETTLE_MS);
++  }
++  bool Pending() const { return m_pending; }
++  void Checked() { m_pending = false; }
++
++private:
++  std::optional<Time> m_at;
++  uint32_t m_connector{0};
++  bool m_blocked{false};
++  bool m_pending{false};
++};
++
+ enum class Verdict
+ {
+   NOT_DUE, //!< no hot-plug event since the last look
+@@ -367,6 +448,8 @@ enum class Verdict
+   ECHO, //!< within AFTER_OWN_MS of the last time: the sink's answer to it
+   OTHER_OUTPUT, //!< another output of the device changed and the one in use did not
+   TOO_SOON, //!< within SPACING_MS of the last time
++  VERIFY_LOSS, //!< the last OFF failed, so only two fresh loss readings justify a retry
++  RETRY_LIMIT, //!< two refused OFF requests in the same window
+   NATIVE_DV, //!< native Dolby Vision is on, and the display was not found twice without the link
+   NATIVE_ENDED, //!< native Dolby Vision was on when the display was read, and ended meanwhile
+   RELINK, //!< the output is turned off and on again
+@@ -390,8 +473,21 @@ struct Facts
+   bool nativeDV = false; //!< native Dolby Vision is on (not the menus in Dolby Vision)
+   bool readInNative = false; //!< native Dolby Vision was on when that read of the display began
+   bool lossConfirmed = false; //!< ScdcRead::confirmed of the read that sink comes from
++  Retry retry = Retry::NONE;
++  uint32_t connector = 0;
++  std::optional<uint64_t> outputLink;
++  unsigned int checkRate = 0; //!< idle GUI only, after a refused OFF
++  std::optional<std::chrono::steady_clock::time_point> modeset;
+ };
+ 
++// Never apply a worker's answer to a different output or mode.
++inline bool SameOutput(const Facts& a, const Facts& b)
++{
++  return a.connector == b.connector && a.outputLink == b.outputLink &&
++         a.modeset == b.modeset && a.tmdsKHz == b.tmdsKHz && a.nativeDV == b.nativeDV &&
++         a.checkRate == b.checkRate && a.retry == b.retry && a.on == b.on;
++}
++
+ //! Whether the link has something written to the display that a display switched off and on loses
+ inline bool SetUpLink(const Facts& f)
+ {
+@@ -434,6 +530,10 @@ inline Verdict Decide(const Facts& f)
+     return Verdict::OTHER_OUTPUT;
+   if (f.sinceRelinkMs >= 0 && f.sinceRelinkMs < SPACING_MS)
+     return Verdict::TOO_SOON;
++  if (f.retry == Retry::BLOCKED)
++    return Verdict::RETRY_LIMIT;
++  if (f.retry == Retry::VERIFY && (!SinkLost(f.sink) || !f.lossConfirmed))
++    return Verdict::VERIFY_LOSS;
+   if (f.nativeDV)
+     return SinkLost(f.sink) && f.lossConfirmed ? Verdict::RELINK_NATIVE : Verdict::NATIVE_DV;
+   // (what was read is of the link before the one that the end of native output set up)
+@@ -445,7 +545,8 @@ inline Verdict Decide(const Facts& f)
+ //! Whether the display's SCDC is read for this verdict: only where what it says can change it
+ inline bool ScdcWanted(Verdict v)
+ {
+-  return v == Verdict::RELINK || v == Verdict::OTHER_OUTPUT || v == Verdict::NATIVE_DV;
++  return v == Verdict::RELINK || v == Verdict::OTHER_OUTPUT || v == Verdict::NATIVE_DV ||
++         v == Verdict::VERIFY_LOSS;
+ }
+ 
+ //! What the look after an event begins with (nvidia-drm)
+@@ -566,6 +667,10 @@ inline const char* Why(Verdict v)
+              "taken as that output's";
+     case Verdict::TOO_SOON:
+       return "the output was turned off and on for this less than 30 s ago";
++    case Verdict::VERIFY_LOSS:
++      return "the previous OFF was refused and two new readings have not confirmed link loss";
++    case Verdict::RETRY_LIMIT:
++      return "the driver refused both OFF requests within 30 seconds";
+     case Verdict::NATIVE_DV:
+       return "native Dolby Vision is on, and the display did not say twice that it lost the link";
+     case Verdict::NATIVE_ENDED:
+@@ -596,7 +701,8 @@ inline bool TellsAtInfo(Verdict v)
+  */
+ inline bool TellsAtInfoOnChange(Verdict v)
+ {
+-  return v == Verdict::NOT_HDMI || v == Verdict::NOT_CONNECTED || v == Verdict::OFF ||
++  return v == Verdict::VERIFY_LOSS || v == Verdict::RETRY_LIMIT ||
++         v == Verdict::NOT_HDMI || v == Verdict::NOT_CONNECTED || v == Verdict::OFF ||
+          v == Verdict::NOT_SCRAMBLED;
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index b1ddc20cbd15d7e7c2f219d42957505bf16b6ba0..b444affd1274bb9f23ab60e42eb8f3fdc178b35e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -9916,6 +9916,8 @@ bool PassiveDeepChosen()
+ // the output, as m_hdrDepthChoice is
+ void CWinSystemGbm::ReadLinkDepthOutput(CDRMConnector& connector)
+ {
++  m_deepLockArmed = false;
++  m_deepLockReadCurrent = false;
+   m_linkDepth = {};
+   m_linkBpc.reset();
+   m_linkHeldForHdr = false;
+@@ -10065,6 +10067,7 @@ void CWinSystemGbm::QueueLinkDepth(LinkContent content,
+                                 : 0;
+     if (wanted)
+     {
++      m_deepLockArmed = false;
+       if (NativeDVOutputInUse() && !transportEnds)
+         return;
+       const bool firstCommit = std::exchange(m_linkNewOutput, false);
+@@ -10139,7 +10142,9 @@ void CWinSystemGbm::QueueLinkDepth(LinkContent content,
+           .value_or(connector->GetPropertyValue("max bpc").value_or(m_linkDepth.maximum));
+   // Hades: a mode whose deep colour above 340 MHz the display did not lock onto in this session goes
+   // out at 8 bits (DeepColourLock.h)
+-  const bool deepCapped = m_deepCapped.count(OutputModeKey()) > 0;
++  const bool deepCapped =
++      !m_deepCapped.empty() &&
++      m_deepCapped.count(DEEP_LOCK::TimingKey(connector->GetName(), m_DRM->GetSelectedMode())) > 0;
+   LinkDepthOutput linkDepth = m_linkDepth;
+   if (deepCapped && content != LinkContent::DV && linkDepth.maximum > 8)
+     linkDepth.maximum = 8;
+@@ -10233,8 +10238,8 @@ void CWinSystemGbm::QueueLinkDepth(LinkContent content,
+                                         mode ? static_cast<int>(mode->clock) : 0, deepCapped);
+     if (m_deepLockArmed)
+     {
+-      m_deepLockAt = std::chrono::steady_clock::now();
+-      m_deepLockKey = OutputModeKey();
++      RestartDeepLock();
++      m_deepLockKey = DEEP_LOCK::TimingKey(connector->GetName(), mode);
+       m_deepLockBpc = bpc;
+     }
+     else if (deepCapped && content != LinkContent::DV && content != LinkContent::SDR)
+@@ -10266,6 +10271,8 @@ void CWinSystemGbm::RequeueOutputProperties()
+   // (Hades: ... and the depth of the link that Kodi asked for last, LinkDepth.h. Not while native
+   // Dolby Vision has the output: its transport stages its own with each frame, and its end puts the
+   // depth after it, QueueLinkDepth().)
++  if (m_deepLockArmed && !NativeDVOutputInUse())
++    RestartDeepLock();
+   if (m_linkBpc && !NativeDVOutputInUse())
+     drm->AddProperty(connector, "max bpc", *m_linkBpc);
+   drm->AllowModeset();
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index a421e380677dade4396c6041c0bc6c92735352c5..8bc700bf77b10d97c83d29b664b834c33737b8ac 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -1410,12 +1410,19 @@ protected:
+   //! ... (1.3) what the picture of the video asked for last (QueuePictureLinkDepth()); nothing once
+   //! the video goes (a request without a picture)
+   std::optional<LinkContent> m_pictureLinkContent;
+-  //! Hades: the modes (OutputModeKey()) whose deep colour above 340 MHz the display did not lock
+-  //! onto in this session: 8 bits there (DeepColourLock.h)
++  //! Deep color above 340 MHz failed on this connector at this timing (DeepColourLock.h).
+   std::set<std::string> m_deepCapped;
+   //! Hades: ... a link of deep colour above 340 MHz went out, and the display is looked at a moment
+   //! later (CWinSystemGbmGLESContext::LookForDeepLock())
+   bool m_deepLockArmed{false};
++  // One read can be in flight. A new mode or a resend retires that read
++  // without waiting for I2C on the render thread, even for the same timing.
++  bool m_deepLockReadCurrent{false};
++  void RestartDeepLock()
++  {
++    m_deepLockReadCurrent = false;
++    m_deepLockAt = std::chrono::steady_clock::now();
++  }
+   std::chrono::steady_clock::time_point m_deepLockAt;
+   std::string m_deepLockKey;
+   uint64_t m_deepLockBpc{0};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+index a710f9e813311cc3ec43b676e90cb0ce5bbcc513..dc730a784e4823e0951b074d489a123ea0973113 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+@@ -804,8 +804,21 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+   // the surface only if that pick changed the native visual ID.
+   uint32_t currentFormat = m_eglContext.GetConfigAttrib(EGL_NATIVE_VISUAL_ID);
+ 
++  // The SDR conversion keeps the source depth for processing. Prefer the deep
++  // window or our own buffers above, but an ordinary BT.709 picture can also
++  // use the 8-bit window. A missing deep config leaves the live one in place.
++  const bool sdr = bitDepth > 8 && videoPicture && videoPicture->color_transfer == AVCOL_TRC_BT709 &&
++                   videoPicture->color_primaries == AVCOL_PRI_BT709 &&
++                   videoPicture->color_space == AVCOL_SPC_BT709;
+   if (!ChooseEGLConfig(m_renderableType, bitDepth))
+   {
++    if (sdr && m_eglContext.GetEGLSurface() != EGL_NO_SURFACE && GetOutputBitDepth() == 8 &&
++        currentFormat != 0 &&
++        static_cast<uint32_t>(m_eglContext.GetConfigAttrib(EGL_NATIVE_VISUAL_ID)) == currentFormat)
++    {
++      CLog::LogF(LOGINFO, "Keeping the 8-bit window for BT.709 video");
++      return CWinSystemGbm::SetVideoOutput(videoPicture);
++    }
+     CLog::LogF(LOGERROR, "failed to choose EGL config for {}-bit", bitDepth);
+     return false;
+   }
+@@ -842,12 +855,13 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+ 
+     if (!created)
+     {
+-      if (!floating)
++      if (floating)
++        FloatOutputFailed(failure);
++      else if (!sdr)
+         return false;
+ 
+-      // Back to a fixed-point output: the video plays through it as it did before there was a
+-      // half-float one.
+-      FloatOutputFailed(failure);
++      // Creating a surface destroys the old one even on failure. Rebuild
++      // and bind it before telling the plane which format it will see.
+       if (!ChooseEGLConfig(m_renderableType, 8))
+         return false;
+       format = m_eglContext.GetConfigAttrib(EGL_NATIVE_VISUAL_ID);
+@@ -875,9 +889,12 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+     // before chaining to the base
+     SetOutputPlaneFormat(bo);
+ 
+-    // as when no output of that depth could be chosen at all
+     if (!created)
+-      return false;
++    {
++      if (!sdr)
++        return false;
++      CLog::LogF(LOGINFO, "Restored an 8-bit window for BT.709 video");
++    }
+   }
+ 
+   // Chain to base for the fine-plane part: routes through FindVideoPlane
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 64556e9d27f8881e0a9c9ed0d1e167852c4a26e7..91212c5440931dc02f892e18e2e840df4a44659f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -2329,14 +2329,25 @@ HOTPLUG_RELINK::ScdcRead ReadScdcOf(std::string device,
+                                     std::vector<uint8_t> edid,
+                                     HOTPLUG_RELINK::Link link);
+ 
+-// Hades: ... while native Dolby Vision is on: a display that does not read the link is read twice
++// Native output and a retry after a refused OFF both require confirmation.
++HOTPLUG_RELINK::ScdcRead ReadRelink(std::string device,
++                                    unsigned int port,
++                                    std::vector<uint8_t> edid,
++                                    HOTPLUG_RELINK::Link link,
++                                    unsigned int checkRate)
++{
++  return HOTPLUG_RELINK::ForRetry(ReadScdcOf(std::move(device), port, std::move(edid), link),
++                                  checkRate);
++}
++
+ HOTPLUG_RELINK::ScdcRead ReadScdcTwiceOf(std::string device,
+                                          unsigned int port,
+                                          std::vector<uint8_t> edid,
+-                                         HOTPLUG_RELINK::Link link)
++                                         HOTPLUG_RELINK::Link link,
++                                         unsigned int checkRate)
+ {
+   return HOTPLUG_RELINK::ReadConfirmed(
+-      [&] { return ReadScdcOf(device, port, edid, link); },
++      [&] { return ReadRelink(device, port, edid, link, checkRate); },
+       [](int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
+ }
+ 
+@@ -2424,8 +2435,11 @@ HOTPLUG_RELINK::ScdcRead ReadScdcThrough(int adapter,
+   const bool frlRead = i2c.Byte(SCDC_ADDRESS, SCDC_CONFIG_1, frl);
+   uint8_t status = 0;
+   uint8_t flags = 0;
+-  const bool more = i2c.Byte(SCDC_ADDRESS, SCDC_SCRAMBLER_STATUS, status) &&
++  const bool statusRead = i2c.Byte(SCDC_ADDRESS, SCDC_SCRAMBLER_STATUS, status);
++  const bool more = (statusRead || link == Link::FRL) &&
+                     i2c.Byte(SCDC_ADDRESS, SCDC_STATUS_FLAGS_0, flags);
++  if (frlRead)
++    read.frl = frl;
+   read.sink = SinkOf(link, configRead ? std::optional<uint8_t>(config) : std::nullopt,
+                      frlRead ? std::optional<uint8_t>(frl) : std::nullopt,
+                      more ? std::optional<uint8_t>(flags) : std::nullopt);
+@@ -2441,7 +2455,7 @@ HOTPLUG_RELINK::ScdcRead ReadScdcThrough(int adapter,
+   read.said = StringUtils::Format(
+       "SCDC of the display, read through i2c-{} ({}), the link {}: "
+       "TMDS_Config {}, Config_1 {}, Scrambler_Status {}, Status_Flags_0 {}: the display {}",
+-      adapter, named, Name(link), hex(configRead, config), hex(frlRead, frl), hex(more, status),
++      adapter, named, Name(link), hex(configRead, config), hex(frlRead, frl), hex(statusRead, status),
+       hex(more, flags),
+       read.sink == Sink::KEPT   ? "has the setup of the link"
+       : read.sink == Sink::LOST ? "lost the setup of the link"
+@@ -2495,6 +2509,10 @@ void CWinSystemGbmGLESContext::RelinkOutputFacts(HOTPLUG_RELINK::Facts& facts, i
+                         ? connector->ReadPropertyValue("NV_OUTPUT_LINK")
+                         : std::optional<uint64_t>{};
+   facts.link = HOTPLUG_RELINK::LinkOf(link);
++  facts.connector = *connector->GetConnectorId();
++  facts.outputLink = link;
++  facts.modeset = drm->LastModesetAt();
++  facts.retry = m_relinkRefusals.State(std::chrono::steady_clock::now());
+   const drmModeModeInfo* mode = drm->GetSelectedMode();
+   facts.tmdsKHz =
+       mode ? HOTPLUG_RELINK::TmdsKHz(mode->clock, bpc, HOTPLUG_RELINK::FormatOf(link)) : 0;
+@@ -2505,6 +2523,26 @@ void CWinSystemGbmGLESContext::RelinkOutputFacts(HOTPLUG_RELINK::Facts& facts, i
+ #ifdef HAVE_DVBRIDGE
+   facts.nativeDV = m_outputHandover.HoldsOutput() && !m_dvMenus;
+ #endif
++  facts.checkRate = 0;
++  if (facts.retry == HOTPLUG_RELINK::Retry::VERIFY && facts.link == HOTPLUG_RELINK::Link::FRL &&
++      !facts.nativeDV && m_relinkRefusals.SameConnector(facts.connector))
++  {
++    const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++    if (player && !player->IsPlaying())
++      facts.checkRate = HOTPLUG_RELINK::FrlRateOf(link);
++  }
++}
++
++void CWinSystemGbmGLESContext::RelinkOffResult(bool off)
++{
++  const auto now = std::chrono::steady_clock::now();
++  const auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  m_relinkRefusals.Off(off, now, connector ? *connector->GetConnectorId() : 0);
++  if (off)
++  {
++    m_relinkDone = true;
++    m_relinkAt = now;
++  }
+ }
+ 
+ void CWinSystemGbmGLESContext::LookForRelink()
+@@ -2538,14 +2576,20 @@ void CWinSystemGbmGLESContext::LookForRelink()
+     // (the first look of an event, made before anything is probed: the display kept the link, and
+     // that is all; or it did not say so, and the outputs are probed and it is read again)
+     const bool first = std::exchange(m_relinkReadFirst, false);
++    HOTPLUG_RELINK::Facts facts = m_relinkFacts;
++    int bpc = 8;
++    RelinkOutputFacts(facts, bpc);
++    if (m_displayWatch->Hotplugs() != m_relinkHotplugs || drm->ModesetPending() ||
++        DisplaySwitching() || !HOTPLUG_RELINK::SameOutput(m_relinkFacts, facts))
++    {
++      CLog::Log(LOGDEBUG, "Hot-plug: discarding an SCDC answer for a previous output state");
++      return;
++    }
+     if (first && !HOTPLUG_RELINK::ReadIsEnough(read.sink))
+     {
+       RelinkProbe(m_relinkFacts, false);
+       return;
+     }
+-    HOTPLUG_RELINK::Facts facts = m_relinkFacts;
+-    int bpc = 8;
+-    RelinkOutputFacts(facts, bpc);
+     if (first)
+     {
+       facts.connected = true; // (it answered)
+@@ -2584,7 +2628,19 @@ void CWinSystemGbmGLESContext::LookForRelink()
+     return;
+   }
+   const unsigned int hotplugs = m_displayWatch->Hotplugs();
+-  if (hotplugs == m_relinkHotplugs)
++  bool due = hotplugs != m_relinkHotplugs;
++  if (m_relinkRefusals.Pending())
++  {
++    const auto now = std::chrono::steady_clock::now();
++    if (!m_relinkRefusals.SameConnector(*connector->GetConnectorId()) ||
++        m_relinkRefusals.State(now) == HOTPLUG_RELINK::Retry::NONE)
++      m_relinkRefusals.Checked();
++    else if (!m_relinkRefusals.Due(now))
++      return;
++    else
++      due = true;
++  }
++  if (!due)
+   {
+     if (m_relinkNotProbed)
+     {
+@@ -2597,8 +2653,10 @@ void CWinSystemGbmGLESContext::LookForRelink()
+     }
+     return;
+   }
+-  if (m_displayWatch->SinceHotplugMs() < HOTPLUG_RELINK::SETTLE_MS)
++  if (m_displayWatch->SinceHotplugMs() < HOTPLUG_RELINK::SETTLE_MS || drm->ModesetPending() ||
++      DisplaySwitching())
+     return;
++  m_relinkRefusals.Checked();
+   m_relinkHotplugs = hotplugs;
+ 
+   HOTPLUG_RELINK::Facts facts;
+@@ -2640,8 +2698,8 @@ void CWinSystemGbmGLESContext::LookForRelink()
+         m_relinkFacts = facts;
+         m_relinkReadAt = std::chrono::steady_clock::now();
+         m_relinkRead =
+-            std::async(std::launch::async, ReadScdcOf, device, static_cast<unsigned int>(*port),
+-                       own->second.second, facts.link);
++            std::async(std::launch::async, ReadRelink, device, static_cast<unsigned int>(*port),
++                       own->second.second, facts.link, facts.checkRate);
+         m_relinkReadFirst = true;
+         return;
+       }
+@@ -2720,6 +2778,10 @@ void CWinSystemGbmGLESContext::RelinkWithOutputs(HOTPLUG_RELINK::Facts facts,
+   const uint32_t own = *connector->GetConnectorId();
+   if (probed)
+   {
++    if (!m_displayWatch || m_displayWatch->Hotplugs() != m_relinkHotplugs ||
++        drm->ModesetPending() || DisplaySwitching() || own != facts.connector ||
++        facts.modeset != drm->LastModesetAt())
++      return;
+     RelinkOutputs& outputs = *probed;
+     const auto ownNow = outputs.find(own);
+     const auto ownBefore = m_relinkOutputs.find(own);
+@@ -2776,10 +2838,10 @@ void CWinSystemGbmGLESContext::RelinkWithOutputs(HOTPLUG_RELINK::Facts facts,
+       {
+         m_relinkFacts = facts;
+         m_relinkReadAt = std::chrono::steady_clock::now();
+-        m_relinkRead = std::async(std::launch::async,
+-                                  facts.nativeDV ? ReadScdcTwiceOf : ReadScdcOf, device,
+-                                  static_cast<unsigned int>(*port), ownNow->second.second,
+-                                  facts.link);
++        const bool confirm = facts.retry == HOTPLUG_RELINK::Retry::VERIFY || facts.nativeDV;
++        m_relinkRead = std::async(std::launch::async, confirm ? ReadScdcTwiceOf : ReadRelink,
++                                  device, static_cast<unsigned int>(*port), ownNow->second.second,
++                                  facts.link, facts.checkRate);
+         return;
+       }
+       catch (const std::system_error& error)
+@@ -2847,8 +2909,6 @@ void CWinSystemGbmGLESContext::RelinkDecide(HOTPLUG_RELINK::Facts facts,
+             "advancedsettings.xml: hotplugrelink)",
+             name, mode ? mode->hdisplay : 0, mode ? mode->vdisplay : 0, mode ? mode->vrefresh : 0,
+             HOTPLUG_RELINK::Name(facts.link), mode ? mode->clock : 0, bpc, scdc);
+-  m_relinkDone = true;
+-  m_relinkAt = std::chrono::steady_clock::now();
+   const auto active = [&drm]
+   { return drm->GetCrtc() && drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0; };
+   // As when the screen is blanked and woken (and as FlipStalled() does): Hide() ends the menus in
+@@ -2856,23 +2916,22 @@ void CWinSystemGbmGLESContext::RelinkDecide(HOTPLUG_RELINK::Facts facts,
+   // it on in the mode it had. A refusal of the first falls back to the request before it (the
+   // output on): nothing changed then.
+   Hide();
+-  const bool off = !drm->LastCommitRefused() && !active();
++  const bool off = !drm->LastCommitRefused() && drm->GetCrtc() &&
++                   drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;
++  RelinkOffResult(off);
+   Show(true);
+   if (!off)
+   {
+     CLog::Log(LOGWARNING,
+-              "Hot-plug: turning the output of {} off was refused: it stays as it was", name);
++              "Hot-plug: the driver did not confirm OFF for {}. No echo window was started", name);
+     return;
+   }
+   if (active())
+   {
+     CLog::Log(LOGINFO, "Hot-plug: the output of {} is on again, set up from scratch", name);
+     // (Hades: HDR of more than 8 bits that the parameters made is looked at again: HdrMoreBits.h)
+-    if (m_hdrOnOutput != HDR_MORE_BITS::Made::NOTHING)
+-    {
+-      m_hdrLockArmed = true;
++    if (m_hdrCheck.Rearm(m_hdrLockEpoch))
+       m_hdrLockAt = std::chrono::steady_clock::now();
+-    }
+     return;
+   }
+   // The driver can refuse to turn it on: it is asked again with the frames after it, after 1 s
+@@ -2942,11 +3001,11 @@ void CWinSystemGbmGLESContext::LookForLinkAgain()
+             LINK_AGAIN::OFF.count(),
+             step == Step::NATIVE ? ": native output leaves for it, and enters again after it" : "");
+   // (the display's hot-plug that may follow is its answer to this: LookForRelink())
+-  m_relinkDone = true;
+-  m_relinkAt = now;
+ #ifdef HAVE_DVBRIDGE
+   if (step == Step::NATIVE)
+   {
++    m_relinkDone = true;
++    m_relinkAt = now;
+     // The one of a video goes on as after a display that lost the link (CNativeRelink). The menus
+     // in Dolby Vision start again by themselves, a few seconds later, as after a sleep
+     if (m_dvMenus)
+@@ -2969,7 +3028,9 @@ void CWinSystemGbmGLESContext::LookForLinkAgain()
+   const auto active = [&drm]
+   { return drm->GetCrtc() && drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0; };
+   Hide();
+-  const bool off = !drm->LastCommitRefused() && !active();
++  const bool off = !drm->LastCommitRefused() && drm->GetCrtc() &&
++                   drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;
++  RelinkOffResult(off);
+   if (off)
+   {
+     OnLostDevice();
+@@ -2987,11 +3048,8 @@ void CWinSystemGbmGLESContext::LookForLinkAgain()
+   if (active())
+   {
+     // (HDR of more than 8 bits that the parameters made is looked at again: HdrMoreBits.h)
+-    if (m_hdrOnOutput != HDR_MORE_BITS::Made::NOTHING)
+-    {
+-      m_hdrLockArmed = true;
++    if (m_hdrCheck.Rearm(m_hdrLockEpoch))
+       m_hdrLockAt = std::chrono::steady_clock::now();
+-    }
+     return;
+   }
+   // (as in RelinkDecide(): it is asked again with the frames after it, after 1 s and less often then)
+@@ -3004,12 +3062,14 @@ void CWinSystemGbmGLESContext::LookForLinkAgain()
+ // Hades: what went out of HDR, as the depth question found it (ProbeOutputDepth()): where the
+ // parameters of nvidia-modeset made it (a format of more than 8 bits that NVKMS would not have
+ // chosen), the display is looked at a moment later (LookForHdrLock())
+-void CWinSystemGbmGLESContext::HdrMoreBitsWentOut(std::optional<uint64_t> link, unsigned int bpc)
++void CWinSystemGbmGLESContext::HdrMoreBitsWentOut(uint64_t epoch,
++                                                std::optional<uint64_t> link,
++                                                unsigned int bpc)
+ {
+   using namespace HDR_MORE_BITS;
+   const auto format = HOTPLUG_RELINK::FormatOf(link);
+   const std::string key = OutputModeKey();
+-  m_hdrOnOutput =
++  const Made made =
+       key == m_hdrMoreBitsKey
+           ? MadeOf(m_hdrMoreBitsAsked,
+                    format ? std::optional<unsigned int>(static_cast<unsigned int>(*format))
+@@ -3018,7 +3078,7 @@ void CWinSystemGbmGLESContext::HdrMoreBitsWentOut(std::optional<uint64_t> link,
+           : Made::NOTHING;
+   m_hdrLockKey = key;
+   m_hdrLockLink = HOTPLUG_RELINK::LinkOf(link);
+-  m_hdrLockArmed = m_hdrOnOutput != Made::NOTHING;
++  m_hdrCheck.Set(epoch, made);
+   m_hdrLockAt = std::chrono::steady_clock::now();
+ }
+ 
+@@ -3036,7 +3096,13 @@ void CWinSystemGbmGLESContext::LookForDeepLock()
+   const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+   CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
+   Check check;
+-  check.armed = m_deepLockArmed && OutputModeKey() == m_deepLockKey;
++  // The native transport now owns the link. Its 8-bit carrier must never be
++  // tested as if it were the preceding scrambled deep-color output.
++  if (m_deepLockArmed &&
++      (NativeDVOutputInUse() || !connector ||
++       TimingKey(connector->GetName(), drm->GetSelectedMode()) != m_deepLockKey))
++    m_deepLockArmed = false;
++  check.armed = m_deepLockArmed;
+   check.sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - m_deepLockAt)
+                       .count();
+@@ -3052,8 +3118,8 @@ void CWinSystemGbmGLESContext::LookForDeepLock()
+     if (m_deepLockRead.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+       return;
+     const HOTPLUG_RELINK::ScdcRead read = m_deepLockRead.get();
+-    if (!check.armed)
+-      return; // (the output changed while it was read)
++    if (!std::exchange(m_deepLockReadCurrent, false) || !check.armed)
++      return; // Keep any newer check armed for its own read.
+     check.readInFlight = false;
+     check.lock = HDR_MORE_BITS::LockOf(read.flags, read.config, true);
+     said = read.said;
+@@ -3086,6 +3152,7 @@ void CWinSystemGbmGLESContext::LookForDeepLock()
+         m_deepLockRead = std::async(std::launch::async, ReadScdcThrough, adapter,
+                                     StringUtils::Format("the DDC of {}", connector->GetName()),
+                                     own->second.second, HOTPLUG_RELINK::Link::TMDS_SCRAMBLED);
++        m_deepLockReadCurrent = true;
+         return;
+       }
+       catch (const std::system_error& error)
+@@ -3124,12 +3191,12 @@ void CWinSystemGbmGLESContext::LookForDeepLock()
+   // RequeueOutputProperties(): 8 now)
+   m_linkBpc = 8;
+   // (as LookForHdrLock() does: the display's answer to it is taken as an echo of it)
+-  m_relinkDone = true;
+-  m_relinkAt = std::chrono::steady_clock::now();
+   const auto active = [&drm]
+   { return drm->GetCrtc() && drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0; };
+   Hide();
+-  const bool off = !drm->LastCommitRefused() && !active();
++  const bool off = !drm->LastCommitRefused() && drm->GetCrtc() &&
++                   drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;
++  RelinkOffResult(off);
+   Show(true);
+   // (the depth is asked again, and what goes out now looked at again)
+   ResetOutputDepth();
+@@ -3390,12 +3457,13 @@ void CWinSystemGbmGLESContext::SpeakerPlanInfo(std::map<std::string, std::string
+ void CWinSystemGbmGLESContext::LookForHdrLock()
+ {
+   using namespace HDR_MORE_BITS;
+-  if (!m_hdrLockArmed && !m_hdrLockRead.valid())
++  const Made made = m_hdrCheck.Pending(m_hdrLockEpoch);
++  if (made == Made::NOTHING && !m_hdrLockRead.valid())
+     return;
+   const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+   CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
+   Check check;
+-  check.made = m_hdrLockArmed ? m_hdrOnOutput : Made::NOTHING;
++  check.made = made;
+   check.sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - m_hdrLockAt)
+                       .count();
+@@ -3412,8 +3480,8 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+     if (m_hdrLockRead.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+       return;
+     const HOTPLUG_RELINK::ScdcRead read = m_hdrLockRead.get();
+-    if (check.made == Made::NOTHING)
+-      return; // (the output changed while it was read)
++    if (!m_hdrCheck.Accept(m_hdrLockEpoch))
++      return; // The read belongs to the previous output.
+     check.readInFlight = false;
+     check.lock = LockOf(read.flags, read.config,
+                         m_hdrLockLink == HOTPLUG_RELINK::Link::TMDS_SCRAMBLED);
+@@ -3422,11 +3490,11 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+   const Step step = Next(check);
+   if (step == Step::WAIT)
+     return;
+-  const std::string what = std::string(Name(m_hdrOnOutput));
++  const std::string what = std::string(Name(made));
+   const std::string where = m_hdrLockKey;
+   if (step == Step::DROP)
+   {
+-    m_hdrLockArmed = false;
++    m_hdrCheck.Finish();
+     return;
+   }
+   if (step == Step::READ)
+@@ -3450,6 +3518,7 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+         m_hdrLockRead = std::async(std::launch::async, ReadScdcOf, device,
+                                    static_cast<unsigned int>(*port), own->second.second,
+                                    m_hdrLockLink);
++        m_hdrCheck.Reading();
+         return;
+       }
+       catch (const std::system_error& error)
+@@ -3461,7 +3530,7 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+               "HDR output: whether the display locked onto HDR in {} in {} is not known: its SCDC "
+               "could not be read ({}); it stays so",
+               what, where, why);
+-    m_hdrLockArmed = false;
++    m_hdrCheck.Finish();
+     return;
+   }
+   if (step == Step::KEEP || step == Step::UNKNOWN)
+@@ -3470,28 +3539,29 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+               step == Step::KEEP ? ": the display locked onto it"
+                                  : ": what the display locked onto cannot be told from it; it "
+                                    "stays so");
+-    m_hdrLockArmed = false;
++    m_hdrCheck.Finish();
+     return;
+   }
+ 
+   // Step::STEP_DOWN
+-  const Level below = Below(m_hdrOnOutput);
++  if (!m_hdrCheck.Accept(m_hdrLockEpoch))
++    return;
++  const Level below = Below(made);
+   m_hdrMoreBitsCap[where] = below;
+   CLog::Log(LOGWARNING,
+             "HDR output: the display did not lock onto HDR in {} in {} ({}): for the rest of the "
+             "session this mode goes out with {}, and the output is turned off and on so that the "
+             "driver sets it so now (HdrMoreBits.h)",
+             what, where, said, Name(below));
+-  m_hdrLockArmed = false;
+-  m_hdrOnOutput = Made::NOTHING;
++  m_hdrCheck.Set(m_hdrLockEpoch, Made::NOTHING);
+   ApplyHdrMoreBits();
+   // As RelinkDecide() does: the display's answer to it is taken as an echo of it
+-  m_relinkDone = true;
+-  m_relinkAt = std::chrono::steady_clock::now();
+   const auto active = [&drm]
+   { return drm->GetCrtc() && drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0; };
+   Hide();
+-  const bool off = !drm->LastCommitRefused() && !active();
++  const bool off = !drm->LastCommitRefused() && drm->GetCrtc() &&
++                   drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;
++  RelinkOffResult(off);
+   Show(true);
+   // (the depth is asked again, and what goes out now looked at again)
+   ResetOutputDepth();
+@@ -3587,10 +3657,10 @@ void CWinSystemGbmGLESContext::LookForAviUnderscan()
+             "Output: the AVI InfoFrame says underscanned {} (videoscreen.hadesaviunderscan): {} set "
+             "to {}, and the output is turned off and on so that the driver sends it now",
+             with, AVI_UNDERSCAN::PARAMETER, wanted ? "Y" : "N");
+-  m_relinkDone = true;
+-  m_relinkAt = now;
+   Hide();
+-  const bool off = !drm->LastCommitRefused() && !active();
++  const bool off = !drm->LastCommitRefused() && drm->GetCrtc() &&
++                   drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;
++  RelinkOffResult(off);
+   Show(true);
+   // (what goes out now is looked at again)
+   ResetOutputDepth();
+@@ -6359,12 +6429,12 @@ void CWinSystemGbmGLESContext::LinkDitherDecide(bool hdrOut)
+ 
+ void CWinSystemGbmGLESContext::ResetOutputDepth()
+ {
++  // NewVideo can run on the player thread. Leave the check and its
++  // future on the render thread and invalidate their observations.
++  ++m_hdrLockEpoch;
+   m_deepRgbAsked = false;
+   m_outDepth = DVDepth::UNKNOWN;
+   m_outNvidiaBpc = 0;
+-  // (Hades: nothing made by the parameters is known on the output until it is asked again)
+-  m_hdrOnOutput = HDR_MORE_BITS::Made::NOTHING;
+-  m_hdrLockArmed = false;
+   std::unique_lock lock(m_outLinkLock);
+   m_outLink = {};
+ }
+@@ -6531,6 +6601,7 @@ void CWinSystemGbmGLESContext::ProbeOutputDepth()
+   // that brings the HDR signalling does there. That depth exactly; the format is not said.
+   if (connector && connector->SupportsProperty("NV_OUTPUT_BPC"))
+   {
++    const uint64_t epoch = m_hdrLockEpoch;
+     const auto hdr = connector->ReadPropertyValue("HDR_OUTPUT_METADATA");
+     const auto bpc =
+         hdr && *hdr ? connector->ReadPropertyValue("NV_OUTPUT_BPC") : std::optional<uint64_t>{};
+@@ -6552,7 +6623,7 @@ void CWinSystemGbmGLESContext::ProbeOutputDepth()
+     const auto outputLink = connector->SupportsProperty("NV_OUTPUT_LINK")
+                                 ? connector->ReadPropertyValue("NV_OUTPUT_LINK")
+                                 : std::optional<uint64_t>{};
+-    HdrMoreBitsWentOut(outputLink, static_cast<unsigned int>(*bpc));
++    HdrMoreBitsWentOut(epoch, outputLink, static_cast<unsigned int>(*bpc));
+     const auto linkFormat = HOTPLUG_RELINK::FormatOf(outputLink);
+     const std::string inFormat =
+         linkFormat == HOTPLUG_RELINK::Format::YCBCR422   ? ", YCbCr 4:2:2,"
+@@ -7494,8 +7565,11 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // the faithful picture, where it keeps up); the GPU times of the pictures before it taken first
+   ConvTimerCollect();
+   const bool layerAsked = enhancement != nullptr && !layerNotDecoded;
++  // The dimensions are those of one eye. The timer spans both eyes in split output,
++  // so keep its level and measurements separate from a 2D picture of the same size.
+   const uint64_t format = m_convLoad.Take(
+-      static_cast<int>(layer.width), static_cast<int>(layer.height), -1, -1, -1, -1, layerAsked);
++      static_cast<int>(layer.width), static_cast<int>(layer.height), -1, -1, -1, -1, layerAsked,
++      KODI::UTILS::STEREO3D::MultipleViews(m_stereoRole));
+   // (Hades: the views of a 3D picture after the first of its frame at the level of the first: KODI::UTILS::STEREO3D::Role)
+   int stepLevel = KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole)
+                       ? ConvStepLevel(format, m_dvConvertBridge->StepLevels(layerAsked))
+@@ -17087,7 +17161,8 @@ void CWinSystemGbmGLESContext::ConvStepReport(const CDVStepDown::Step& step, uin
+   if (!step.changed && step.why != Why::NOTHING_KEEPS_UP)
+     return;
+   const std::string which =
+-      StringUtils::Format("pictures {} the residual of an enhancement layer",
++      StringUtils::Format("{} {} the residual of an enhancement layer",
++                          CDVFrameLoad::HasMultipleViews(format) ? "stereo pairs" : "pictures",
+                           CDVFrameLoad::WithResidual(format) ? "with" : "without");
+   const std::string window =
+       StringUtils::Format("{} of {} pictures took more than the {:.1f} ms that a picture can take "
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 223355d666a5f85bc13fa04e9f260f76b5aed428..953641dcac1aa16d457c5957e493b8109d7ee1c8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1079,6 +1079,8 @@ private:
+   std::string m_relinkDriver;
+   //! ... when the output was last turned off and on for it
+   bool m_relinkDone{false};
++  HOTPLUG_RELINK::CRefusals<> m_relinkRefusals;
++  void RelinkOffResult(bool off);
+   std::chrono::steady_clock::time_point m_relinkAt{};
+   //! ... the facts of the output now: on, its link, its depth, native Dolby Vision (for the look
+   //! after an event, and again when the read of the display's SCDC answers)
+@@ -1101,7 +1103,7 @@ private:
+   //! what went out in the mode of the last depth question (ProbeOutputDepth()), and whether the
+   //! display locked onto it, read from its SCDC a moment after (LookForHdrLock(), from
+   //! PresentRender(), after LookForRelink()); a mode that it did not lock onto steps down a level
+-  void HdrMoreBitsWentOut(std::optional<uint64_t> link, unsigned int bpc);
++  void HdrMoreBitsWentOut(uint64_t epoch, std::optional<uint64_t> link, unsigned int bpc);
+   void LookForHdrLock();
+   //! Hades: whether the display locked onto deep colour above 340 MHz (DeepColourLock.h)
+   void LookForDeepLock();
+@@ -1120,8 +1122,8 @@ private:
+                        const std::string& codec,
+                        const CAEChannelInfo* sound) const;
+   std::future<HOTPLUG_RELINK::ScdcRead> m_deepLockRead;
+-  HDR_MORE_BITS::Made m_hdrOnOutput{HDR_MORE_BITS::Made::NOTHING};
+-  bool m_hdrLockArmed{false};
++  std::atomic<uint64_t> m_hdrLockEpoch{0};
++  HDR_MORE_BITS::COutputCheck m_hdrCheck;
+   std::string m_hdrLockKey;
+   HOTPLUG_RELINK::Link m_hdrLockLink{HOTPLUG_RELINK::Link::UNKNOWN};
+   std::chrono::steady_clock::time_point m_hdrLockAt{};
+diff --git a/xbmc/windowing/gbm/drm/DRMConnector.h b/xbmc/windowing/gbm/drm/DRMConnector.h
+index 3ca2d4b55435884965810aae173dbe0f19309568..7c09fa19b2565a0a68413ee21303f97ef0214508 100644
+--- a/xbmc/windowing/gbm/drm/DRMConnector.h
++++ b/xbmc/windowing/gbm/drm/DRMConnector.h
+@@ -38,6 +38,7 @@ public:
+   drmModeModeInfoPtr GetModeForIndex(int index) const { return &m_connector->modes[index]; }
+ 
+   bool IsConnected() { return m_connector->connection == DRM_MODE_CONNECTED; }
++  bool IsDisconnected() const { return m_connector->connection == DRM_MODE_DISCONNECTED; }
+   //! Waits for a display that is not connected, 7 s at most, reading the connector again once a
+   //! second as Refresh() does (Hades: what was read before is kept); whether one is connected
+   bool CheckConnector();
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+index 255f41105a7956e8c34617f3596fcc244b0fd607..8423c2a74275f83690692d7bbfeab6bedb4d7677 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+@@ -1379,7 +1379,10 @@ void CDRMDisplayWatch::ForgetGoneNote(const char* why)
+ 
+ bool CDRMDisplayWatch::GoneToPanel()
+ {
+-  const int64_t goneAt = m_goneAt.load(std::memory_order_acquire);
++  const int64_t released = m_goneAt.load(std::memory_order_acquire);
++  const int64_t removal = released ? 0 : m_amdPanel.Since(Now());
++  const bool amd = removal != 0;
++  const int64_t goneAt = amd ? removal : released;
+   if (goneAt != m_goneFor)
+   {
+     // (it went again, or it is back: what was decided for the time before is of no use)
+@@ -1388,7 +1391,7 @@ bool CDRMDisplayWatch::GoneToPanel()
+     m_goneQuietFrom = goneAt;
+     m_goneCheckAt = goneAt + GONE_PANEL_MS;
+     m_goneWaitTold.clear();
+-    if (goneAt != 0)
++    if (goneAt != 0 && !amd)
+       CLog::LogF(LOGINFO,
+                  "the display of {} has gone ({}): where it stays away {} s with nothing played and "
+                  "the lid of the machine open, Kodi shows itself on the panel of the machine",
+@@ -1405,6 +1408,7 @@ bool CDRMDisplayWatch::GoneToPanel()
+   facts.driver = DriverOfDevice(m_inUse.device);
+   facts.type = m_inUse.type;
+   facts.knownDisplay = !m_inUseEdid.empty();
++  facts.amdRemoval = amd;
+ 
+   // What Kodi does (on the application thread)
+   const int state = CallApp([] { return StateNow(); }, 5s);
+@@ -1443,6 +1447,23 @@ bool CDRMDisplayWatch::GoneToPanel()
+   {
+     const DRMLook look = CDRMUtils::LookAtOutputs();
+     const int connected = ConnectedInLook(look, m_node, m_inUse.name);
++    if (amd)
++    {
++      // Use the raw survey. KeepWhatWasNotRead can still describe the old display.
++      const auto result = m_amdPanel.Check(Now(), m_inUse, m_inUseEdid, look, m_node);
++      if (result == CAmdPanelCheck::Result::STOP)
++      {
++        CLog::LogF(LOGINFO, "USB removal did not confirm loss of {} on AMD (connection {})",
++                   m_inUse.name, connected);
++        return false;
++      }
++      if (result == CAmdPanelCheck::Result::AGAIN)
++      {
++        m_goneCheckAt = Now() + GONE_RETRY_MS;
++        return false;
++      }
++      facts.amdConfirmed = true;
++    }
+     if (connected < 0)
+     {
+       why = "the outputs of the graphics device in use could not be looked at";
+@@ -1467,7 +1488,7 @@ bool CDRMDisplayWatch::GoneToPanel()
+   {
+     case DRMGoneStep::WAIT:
+     case DRMGoneStep::LOOK:
+-      if (why && m_goneWaitTold != why)
++      if (!amd && why && m_goneWaitTold != why)
+       {
+         m_goneWaitTold = why;
+         CLog::LogF(LOGINFO,
+@@ -1483,6 +1504,11 @@ bool CDRMDisplayWatch::GoneToPanel()
+       return false;
+     case DRMGoneStep::STAY:
+       m_goneSettled = true;
++      if (amd)
++      {
++        m_amdPanel.Cancel();
++        return false;
++      }
+       CLog::LogF(LOGINFO, "the display of {} has gone: Kodi stays on it, off, until it is back: {}",
+                  m_inUse.name, why ? why : "no reason was given");
+       return false;
+@@ -1490,6 +1516,16 @@ bool CDRMDisplayWatch::GoneToPanel()
+       break;
+   }
+ 
++  if (amd)
++  {
++    // The application thread could have moved the window during either survey.
++    std::unique_lock lock(m_section);
++    if (!m_movedTo.name.empty())
++    {
++      m_amdPanel.Cancel();
++      return false;
++    }
++  }
+   const DRMGoneNote note{QualifiedOutputName(panel), QualifiedOutputName(inUse), m_inUseEdid};
+   const bool dialog = facts.dialog;
+   const int result = CallApp([note, dialog] { return MoveToPanel(note, dialog); }, 5s);
+@@ -1499,6 +1535,13 @@ bool CDRMDisplayWatch::GoneToPanel()
+   switch (result)
+   {
+     case GONE_MOVED:
++      if (amd)
++      {
++        CLog::LogF(LOGINFO,
++                   "AMD reported {} disconnected twice after USB removal. Restarting Kodi on {}",
++                   m_inUse.name, panel.name);
++        return true;
++      }
+       CLog::LogF(LOGINFO,
+                  "the display of {} has been away {} s with nothing played, and the lid of the "
+                  "machine is {} ({}): Kodi is started again, which shows it on {}, the panel of the "
+@@ -1695,6 +1738,8 @@ void CDRMDisplayWatch::Watch()
+             subsystem && strcmp(subsystem, "usb") == 0)
+         {
+           const char* action = udev_device_get_action(device);
++          if (action && strcmp(action, "remove") == 0)
++            m_amdPanel.Removed(Now(), m_inUse, m_inUseEdid, m_seen, m_node);
+           if (action && (strcmp(action, "add") == 0 || strcmp(action, "remove") == 0) &&
+               CUsbLook::Applies(DriverOfDevice(m_inUse.device), m_inUse.type))
+             m_usbLook.Usb(Now());
+@@ -1746,6 +1791,7 @@ void CDRMDisplayWatch::Watch()
+         // Hades: ... whose display is the one to tell from another now; what was known of a
+         // display that Kodi was started on the panel for is of no use any more
+         m_inUseEdid = m_inUse.edid;
++        m_amdPanel.Cancel();
+         m_goneAt.store(0, std::memory_order_release);
+         ForgetGoneNote("Kodi moved to another output");
+       }
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.h b/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
+index 3400138bfe60df118f6a86f4074954aa9252cb72..ea95e07e342f553dc9faba47e75b57790453f186 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
+@@ -227,6 +227,7 @@ private:
+   std::atomic<int> m_inUseDolbyVision{-1}; //!< see SetInUseDolbyVision(); -1: nothing new
+   //! Hades: see InUseGone(); when the display went, 0 while it is not away
+   std::atomic<int64_t> m_goneAt{0};
++  CAmdPanelCheck m_amdPanel; //!< only used on the display watch thread
+   CUsbLook m_usbLook; //!< see LookForUsb()
+   int64_t m_goneFor{0}; //!< the m_goneAt that the following are of
+   int64_t m_goneQuietFrom{0}; //!< what its time away counts from (nothing played, awake)
+diff --git a/xbmc/windowing/gbm/drm/DRMOutputChoice.h b/xbmc/windowing/gbm/drm/DRMOutputChoice.h
+index 28225f19a1b8355c1b92625bbf04e462297d7138..294da59adb2c090451cb440a1e59c9edfc99618f 100644
+--- a/xbmc/windowing/gbm/drm/DRMOutputChoice.h
++++ b/xbmc/windowing/gbm/drm/DRMOutputChoice.h
+@@ -61,6 +61,8 @@ struct DRMOutput
+   //! one; empty when nothing of it was read
+   std::string edid;
+ 
++  bool disconnected{false}; //!< the driver explicitly reported a disconnect
++
+   bool operator==(const DRMOutput&) const = default;
+ };
+ 
+@@ -1055,6 +1057,104 @@ inline DRMOutput PanelOfDevice(const DRMLook& look, const std::string& node)
+   return {};
+ }
+ 
++//! A USB removal can precede a DisplayPort disconnect on AMD laptops. It never
++//! establishes loss of signal. Check twice, on the original device, without
++//! turning off the port or treating a dialog as invisible in the meantime.
++class CAmdPanelCheck
++{
++public:
++  enum class Result
++  {
++    STOP,
++    AGAIN,
++    CONFIRMED
++  };
++
++  void Removed(int64_t now,
++               const DRMOutput& current,
++               const std::string& display,
++               const DRMLook& seen,
++               const std::string& node)
++  {
++    if (current.type != "DP" || DriverOfDevice(current.device) != "amdgpu" ||
++        display.empty() || current.name.empty())
++      return;
++    const auto panel = PanelOfDevice(seen, node);
++    if (panel.name.empty() || panel.device != current.device || panel.edid.empty() ||
++        ConnectedInLook(seen, node, current.name) != 1)
++      return;
++    m_since = now;
++    m_first = 0;
++    m_device = current.device;
++    m_port = current.name;
++    m_display = display;
++    m_panel = panel.name;
++    m_identity = panel.edid;
++  }
++
++  void Cancel() { m_since = 0; }
++
++  int64_t Since(int64_t now)
++  {
++    // A USB peripheral removed long ago cannot explain a later display change.
++    if (m_since && now - m_since > 60000)
++      Cancel();
++    return m_since;
++  }
++
++  Result Check(int64_t now,
++               const DRMOutput& current,
++               const std::string& display,
++               const DRMLook& look,
++               const std::string& node)
++  {
++    if (!Since(now) || current.name != m_port || current.device != m_device ||
++        current.type != "DP" || display != m_display || look.outputs.size() != look.nodes.size() ||
++        look.read.size() != look.nodes.size())
++      return Stop();
++
++    bool absent = false;
++    bool panel = false;
++    for (std::size_t i = 0; i < look.nodes.size(); ++i)
++    {
++      if (!look.read[i])
++        return Stop();
++      for (const auto& output : look.outputs[i])
++      {
++        const bool here = look.nodes[i] == node && output.device == m_device;
++        if (here && output.name == m_port && output.type == "DP" && output.disconnected)
++          absent = true;
++        if (!output.connected)
++          continue;
++        // A restart could otherwise select a different external display.
++        if (!here || output.name != m_panel || output.edid != m_identity || output.nonDesktop)
++          return Stop();
++        panel = true;
++      }
++    }
++    if (!absent || !panel || PanelOfDevice(look, node).name != m_panel)
++      return Stop();
++    if (!m_first)
++      m_first = now;
++    return now - m_first < 2000 ? Result::AGAIN : Result::CONFIRMED;
++  }
++
++private:
++  Result Stop()
++  {
++    Cancel();
++    return Result::STOP;
++  }
++
++  int64_t m_since{0};
++  int64_t m_first{0};
++  std::string m_device;
++  std::string m_port;
++  std::string m_display;
++  std::string m_panel;
++  std::string m_identity;
++};
++
+ /*!
+  * \brief Hades: how long the display of the output in use stays away before Kodi shows itself on
+  *        the panel of the machine (WhenInUseGone())
+@@ -1088,6 +1188,8 @@ struct DRMGoneFacts
+   bool gone{false}; //!< nothing is connected to the output in use
+   bool panel{false}; //!< a panel of the machine with its display, on the device in use
+   bool budget{false}; //!< RoomToPanelAndBack()
++  bool amdRemoval{false}; //!< USB removal on an AMD laptop, pending confirmation
++  bool amdConfirmed{false}; //!< two explicit disconnects, with the same panel available
+ };
+ 
+ /*!
+@@ -1114,7 +1216,8 @@ enum class DRMGoneStep
+  * turned off for the night lights the panel, and has Kodi back once it is turned on.
+  *
+  * Only where nothing is lost by it:
+- * - i915 or xe, a DisplayPort output, and a panel with its display on the same device;
++ * - DisplayPort and a panel on the same device. AMD also needs a USB removal and two
++ *   independent reads of a disconnected port, without powering down the output.
+  * - the lid of the machine open: closed, nobody sees the panel (where nothing tells, it counts as
+  *   open);
+  * - away for GONE_PANEL_MS with nothing played: never while something plays, the time counting
+@@ -1130,9 +1233,10 @@ enum class DRMGoneStep
+ inline DRMGoneStep WhenInUseGone(const DRMGoneFacts& f, const char*& why)
+ {
+   why = nullptr;
+-  if (f.driver != "i915" && f.driver != "xe")
++  const bool amd = f.driver == "amdgpu" && f.amdRemoval;
++  if (f.driver != "i915" && f.driver != "xe" && !amd)
+   {
+-    why = "the graphics device is not one of i915 or xe";
++    why = "no display recovery applies to this graphics device";
+     return DRMGoneStep::STAY;
+   }
+   if (f.type != "DP")
+@@ -1181,6 +1285,11 @@ inline DRMGoneStep WhenInUseGone(const DRMGoneFacts& f, const char*& why)
+   }
+   if (!f.looked)
+     return DRMGoneStep::LOOK;
++  if (amd && !f.amdConfirmed)
++  {
++    why = "the DisplayPort disconnect has not been confirmed twice";
++    return DRMGoneStep::WAIT;
++  }
+   if (!f.gone)
+   {
+     why = "the display is there again";
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+index 521c6097f2cd39481af207c45b01faf11fc9b7c4..805cf0013d5ae67deefea6f48da6eaafa9821c3c 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -154,6 +154,7 @@ DRMOutput Describe(CDRMConnector& connector,
+   output.type = connector.GetType();
+   output.device = device;
+   output.connected = connector.IsConnected();
++  output.disconnected = connector.IsDisconnected();
+   output.usable = output.connected && connector.GetEncoderId() > 0;
+   output.nonDesktop = connector.GetPropertyValue("non-desktop").value_or(0) != 0;
+   // Hades: the name of its display, which the settings show it by (read without the rest of

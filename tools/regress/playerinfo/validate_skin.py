@@ -145,8 +145,11 @@ cpp_all = cpp + open(ROOT + 'xbmc/windowing/gbm/WinSystemGbm.cpp', encoding='utf
 # film, hades.l1graph*, by its reader)
 # (3.0: what arrives and what has happened, hades.conn.* and hades.ev.*, by what watches the playback; the report of it,
 # hades.share.*, by what writes it)
+# (3.1: whether the graphics card draws the room of the speakers, hades.room, by its control; what the engine does now and why,
+# hades.now.*, by its text; what the card over the end of an episode offers, that the subtitles go above, hades.next.*, by its window)
 for f in ('xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp',
-          'xbmc/utils/PlaybackWatch.cpp', 'xbmc/dialogs/HadesPanelActions.cpp'):
+          'xbmc/utils/PlaybackWatch.cpp', 'xbmc/dialogs/HadesPanelActions.cpp', 'xbmc/guilib/GUIHadesRoomControl.cpp',
+          'xbmc/utils/EngineNowText.cpp', 'xbmc/dialogs/GUIDialogHadesNext.cpp'):
     cpp_all += open(ROOT + f, encoding='utf-8').read()
 prefixes = re.search(r'static const char\* const prefixes\[\] = \{(.*?)\};', cpp, re.S).group(1)
 prefixes = re.findall(r'"([^"]+)"', prefixes)
@@ -212,6 +215,8 @@ equivalent = {
     'hades.tv.allm': 'hades.tv.features',
     'hades.tv.qms': 'hades.tv.features',
     'hades.tv.freesync': 'hades.tv.features',
+    # HDR10+ of the pictures of a stream that says HDR10: Kodi's own label has it since 3.1
+    'hades.src.hdrtype': 'VideoPlayer.HdrType',
 }
 for old_label, new_text in equivalent.items():
     if old_label in old_labels and new_text in texts:
@@ -399,12 +404,47 @@ def check_layers(where, defs, page):
     if var_text(defs, 'HadesSumSubVar', state) != (
             'This frame shows the base picture without the extra detail from FEL.'):
         fail(where + ' does not explain the missing FEL detail')
+    # (a file converted without its layer is not a frame that waits for it)
+    if var_text(defs, 'HadesSumSubVar', {'Window(Home).Property(hades.sum.code)': 'fel_gone'}) != '$LOCALIZE[67563]':
+        fail(where + ' does not explain a file without its FEL layer')
 
 
 check_layers('Estuary', own_vars, dialog)
 if os.path.exists(gen_inc) and os.path.exists(gen_dlg) and g_inc is not None and g_dlg is not None:
     check_layers('system/hades', g_defs, g_dlg)
 notes.append('Dolby Vision layers: BL, MEL, FEL, skipped MEL, missing FEL detail, empty and unknown')
+
+
+# The panel opens over any window while something plays (Home, a list): a text that asks what a list has in focus, or that has
+# a value over the full screen video alone, tells the codec of another film there, or none.
+def check_player_only(where, defs, shown_text):
+    shown = used_vars(defs, shown_text)
+    for n in sorted(shown):
+        text = ET.tostring(defs[n], encoding='unicode')
+        for bad in ('ListItem.', 'Window.IsActive(fullscreenvideo)', 'Window.IsActive(visualisation)'):
+            if bad in text:
+                fail('%s: $VAR[%s] asks %s, and the panel can be over another window' % (where, n, bad))
+    # (a line whose first fact is not known does not begin with the comma of the second)
+    line = next(((v.text or '') for v in defs['HadesOvFilmLineVar'].findall('value')
+                 if v.get('condition') is None or cond_true(v.get('condition'), {})), '')
+    if 'hades.video.bitrate' not in line or '$COMMA' in line:
+        fail('%s: the line of the film without its codec begins with a comma: %r' % (where, line))
+    return len(shown)
+
+
+n_po = check_player_only('Estuary', own_vars, texts)
+if os.path.exists(gen_inc) and os.path.exists(gen_dlg) and g_inc is not None and g_dlg is not None:
+    check_player_only('system/hades', g_defs, alltext(g_dlg) + ' ' + alltext(g_inc))
+# (the skin of Hades has those pages with variables of its own, and what it does not have is that of system/hades)
+hades_skin = os.environ.get('HADES_SKIN_VARIABLES') or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '../../../packages/mediacenter/kodi-theme-Hades/overlay/xml/Variables.xml')
+h_root = parse(hades_skin)
+h_vars = {} if h_root is None else {v.get('name'): v for v in h_root.iter('variable')}
+if len(h_vars) < 100:
+    fail('the skin of Hades has %d variables: this looks at the wrong file' % len(h_vars))
+else:
+    check_player_only('the skin of Hades', {**own_vars, **h_vars}, texts)
+notes.append('Over any window: %d variables that the panel shows, all of what plays' % n_po)
 
 
 def check_bitrate(where, defs, visible, value):

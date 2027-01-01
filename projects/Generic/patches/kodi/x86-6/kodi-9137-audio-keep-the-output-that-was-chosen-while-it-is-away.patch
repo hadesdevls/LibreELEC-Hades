@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:31:49 +0000
+Subject: [PATCH] Audio: keep the output that was chosen while it is away
+
+With the chosen output away, opening the audio settings could save the
+first one of the list in its place, and so could a start with the HDMI
+display off. The choice now stays in the settings, shown as not
+available, and the sound goes back to it when it returns.
+
+An HDMI output that could not be opened when it was first looked at, as
+with the receiver off, is watched and listed once the receiver answers.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 18 +++++--
+ .../Engines/ActiveAE/ActiveAESettings.cpp     | 49 ++++++++-----------
+ xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp   | 42 +++++++++-------
+ .../Sinks/alsa/ALSAHControlMonitor.cpp        | 42 ++++++++++++++++
+ .../Sinks/alsa/ALSAHControlMonitor.h          |  3 ++
+ 5 files changed, 102 insertions(+), 52 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 9354f905807592a986f0e4e212452c83068e2dfa..24990a5921c90f52f11ef37deb1bad9791daf8b1 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -6997,6 +6997,14 @@ CAEStreamInfo::DataType CActiveAE::DolbyForDisplay()
+   sent.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+   c.ac3OutputTakes = m_sink.SupportsFormat(m_settings.passthroughdevice, sent);
+ 
++  // Kodi falls back to AC-3 when it cannot transcode to E-AC-3. A temporary
++  // output may take neither. Keep PCM for this load and leave the setting alone.
++  if (m_settings.ac3transcode && !c.ac3OutputTakes &&
++      !(c.eac3Passthrough && c.eac3OutputTakes) && settings &&
++      settings->GetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE) !=
++          m_settings.passthroughdevice)
++    m_settings.ac3transcode = false;
++
+   // the encoders are tried only where one would be used
+   bool eac3Opens = true;
+   AE::PCM::DolbyChoice choice = AE::PCM::DolbyForStereoDisplay(c, true, true);
+@@ -7516,12 +7524,14 @@ void CActiveAE::ValidateOutputDevices(bool saveChanges)
+     const AESinkDevice oldDevice = CAESinkFactory::ParseDevice(m_settings.device);
+     const AESinkDevice newDevice = CAESinkFactory::ParseDevice(device);
+ 
+-    m_settings.device = device;
++    // Keep the input to validation in device. A temporary output and its replacement
++    // can share a card name even when neither is the configured output.
++    m_settings.device.swap(device);
+ 
+     if (saveChanges && newDevice.IsSameDeviceAs(oldDevice))
+     {
+       const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-      if (settings)
++      if (settings && settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE) == device)
+       {
+         // Hades: the same output under its name now, still put there without the user when it
+         // was (INTERNAL::ChosenByUser())
+@@ -7551,12 +7561,12 @@ void CActiveAE::ValidateOutputDevices(bool saveChanges)
+     const AESinkDevice oldDevice = CAESinkFactory::ParseDevice(m_settings.passthroughdevice);
+     const AESinkDevice newDevice = CAESinkFactory::ParseDevice(device);
+ 
+-    m_settings.passthroughdevice = device;
++    m_settings.passthroughdevice.swap(device);
+ 
+     if (saveChanges && newDevice.IsSameDeviceAs(oldDevice))
+     {
+       const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-      if (settings)
++      if (settings && settings->GetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE) == device)
+       {
+         if (!INTERNAL::ChosenByUser(
+                 settings->GetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE),
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+index 9cd2225af5790d66593dea8c3b0d76d02728284a..2c442e5f67d93b456f1b701c4a4acedd65d96674 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+@@ -282,7 +282,6 @@ void CActiveAESettings::SettingOptionsAudioDevicesFillerGeneral(
+     bool passthrough)
+ {
+   current = std::static_pointer_cast<const CSettingString>(setting)->GetValue();
+-  std::string firstDevice;
+   t_automatic = {};
+ 
+   std::unique_lock lock(m_instance->m_cs);
+@@ -290,38 +289,30 @@ void CActiveAESettings::SettingOptionsAudioDevicesFillerGeneral(
+   bool foundValue = false;
+   AEDeviceList sinkList;
+   m_instance->m_audioEngine.EnumerateOutputDevices(sinkList, passthrough);
+-  if (sinkList.empty())
+-    list.emplace_back("Error - no devices found", "error");
+-  else
++  for (const auto& [label, device] : sinkList)
+   {
+-    for (AEDeviceList::const_iterator sink = sinkList.begin(); sink != sinkList.end(); ++sink)
+-    {
+-      if (sink == sinkList.begin())
+-        firstDevice = sink->second;
+-
+-      list.emplace_back(sink->first, sink->second);
+-
+-      if (StringUtils::EqualsNoCase(current, sink->second))
+-        foundValue = true;
+-    }
++    list.emplace_back(label, device);
++    if (StringUtils::EqualsNoCase(current, device))
++      foundValue = true;
+   }
+ 
+-  if (!foundValue)
++  if (foundValue)
++    return;
++
++  // UpdateDynamicOptions writes a changed value back even when a client
++  // only lists the options. Leave temporary fallback to the audio engine.
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const char* automaticId = AutomaticIdOf(setting->GetId());
++  if (sinkList.empty() || !settings || !automaticId ||
++      INTERNAL::ChosenByUser(current, settings->GetString(automaticId)))
+   {
+-    // Hades: in a setting that the user has not chosen, the output of the display that Kodi uses,
+-    // and that change is not the user's (OnSettingChanged()); else Kodi's first output, as before
+-    const std::shared_ptr<CSettings> settings =
+-        CServiceBroker::GetSettingsComponent()->GetSettings();
+-    const char* automaticId = AutomaticIdOf(setting->GetId());
+-    if (settings && automaticId &&
+-        !INTERNAL::ChosenByUser(current, settings->GetString(automaticId)))
+-    {
+-      const std::string output = m_instance->m_audioEngine.OutputOfTheDisplay(passthrough);
+-      current = output.empty() ? firstDevice : output;
+-      t_automatic = {setting->GetId(), current, false};
+-    }
+-    else
+-      current = firstDevice;
++    list.emplace_back(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10005),
++                      current);
++    return;
+   }
++
++  const std::string output = m_instance->m_audioEngine.OutputOfTheDisplay(passthrough);
++  current = output.empty() ? sinkList.front().second : output;
++  t_automatic = {setting->GetId(), current, false};
+ }
+ }
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index b4dfcd2274f1c175e4be4479d42ab82e2364eb10..c08c299ec784bc0959513c1ed9fdc3e048c5b400 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -1802,19 +1802,28 @@ std::string CAESinkALSA::GetParamFromName(const std::string &name, const std::st
+ 
+ void CAESinkALSA::EnumerateDevice(AEDeviceInfoList &list, const std::string &device, const std::string &description, snd_config_t *config)
+ {
+-  snd_pcm_t *pcmhandle = NULL;
+-  if (!OpenPCMDevice(device, "", ALSA_MAX_CHANNELS, &pcmhandle, config))
+-    return;
+-
+-  snd_pcm_info_t *pcminfo;
++  snd_pcm_info_t* pcminfo;
+   snd_pcm_info_alloca(&pcminfo);
+   memset(pcminfo, 0, snd_pcm_info_sizeof());
+ 
+-  int err = snd_pcm_info(pcmhandle, pcminfo);
+-  if (err < 0)
++  snd_pcm_t* pcmhandle = nullptr;
++  const bool opened = OpenPCMDevice(device, "", ALSA_MAX_CHANNELS, &pcmhandle, config);
++  if (!opened || snd_pcm_info(pcmhandle, pcminfo) < 0)
+   {
+-    CLog::Log(LOGINFO, "CAESinkALSA - Unable to get pcm_info for \"{}\"", device);
+-    snd_pcm_close(pcmhandle);
++    if (opened)
++    {
++      CLog::Log(LOGINFO, "CAESinkALSA - Unable to get pcm_info for \"{}\"", device);
++      snd_pcm_close(pcmhandle);
++    }
++#if !defined(HAVE_X11)
++    // The receiver can be off while the card and its display controls are already there.
++    if (device.starts_with("hdmi:CARD="))
++    {
++      const auto monitor = CServiceBroker::GetPlatform().GetService<CALSAHControlMonitor>();
++      monitor->WatchUnavailableHdmi(GetParamFromName(device, "CARD"));
++    }
++#endif
++    return;
+   }
+ 
+   int cardNr = snd_pcm_info_get_card(pcminfo);
+@@ -1825,16 +1834,11 @@ void CAESinkALSA::EnumerateDevice(AEDeviceInfoList &list, const std::string &dev
+ 
+   if (cardNr >= 0)
+   {
+-    // Hades: where the card is, and whether the PCM of an output not named as an HDMI one plays
+-    // to a graphics output (for the windowing system: KODI::UTILS::CSoundOutputsInUse); not from
+-    // a pcm_info that could not be read
+-    if (err >= 0)
+-    {
+-      CardDeviceOf(cardNr, info.m_cardDevice, info.m_cardSuppliers, info.m_cardOnUsb);
+-      const int pcmDevice = snd_pcm_info_get_device(pcminfo);
+-      if (info.m_deviceType != AE_DEVTYPE_HDMI && pcmDevice >= 0)
+-        AskDisplayPcm(cardNr, pcmDevice, info, config);
+-    }
++    // Hades: the sound card and the display controls of outputs with non-HDMI names.
++    CardDeviceOf(cardNr, info.m_cardDevice, info.m_cardSuppliers, info.m_cardOnUsb);
++    const int pcmDevice = snd_pcm_info_get_device(pcminfo);
++    if (info.m_deviceType != AE_DEVTYPE_HDMI && pcmDevice >= 0)
++      AskDisplayPcm(cardNr, pcmDevice, info, config);
+ 
+     /* "HDA NVidia", "HDA Intel", "HDA ATI HDMI", "SB Live! 24-bit External", ... */
+     char *cardName;
+diff --git a/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.cpp b/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.cpp
+index c6dacf723e38301a3c0279bece6e8241e7027226..14ef1448981ec9ea50f7763cd65972d6aab43877 100644
+--- a/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.cpp
+@@ -67,6 +67,40 @@ bool CALSAHControlMonitor::Add(const std::string& ctlHandleName,
+   return true;
+ }
+ 
++void CALSAHControlMonitor::WatchUnavailableHdmi(const std::string& card)
++{
++  // Only pass a card ID or number from an ALSA hint, never a path or a device expression.
++  constexpr const char* allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
++  if (card.empty() || card.find_first_not_of(allowed) != std::string::npos)
++    return;
++  const int index = snd_card_get_index(card.c_str());
++  if (index < 0)
++    return;
++
++  const std::string hw = "hw:" + std::to_string(index);
++  const bool alreadyOpen = m_ctlHandles.contains(hw);
++  snd_hctl_t* hctl = GetHandle(hw);
++  if (!hctl)
++    return;
++
++  // DEV in an HDMI hint is not a hardware PCM number. Watch the card's unlisted ELDs.
++  // Add() owns the controls of listed PCMs, in either order of enumeration.
++  bool watched = false;
++  for (auto* elem = snd_hctl_first_elem(hctl); elem; elem = snd_hctl_elem_next(elem))
++  {
++    const char* name = snd_hctl_elem_get_name(elem);
++    if (snd_hctl_elem_get_interface(elem) != SND_CTL_ELEM_IFACE_PCM ||
++        snd_hctl_elem_get_index(elem) != 0 || snd_hctl_elem_get_subdevice(elem) != 0 ||
++        !name || std::string(name) != "ELD" || snd_hctl_elem_get_callback_private(elem))
++      continue;
++
++    snd_hctl_elem_set_callback(elem, HCTLCallback);
++    watched = true;
++  }
++  if (alreadyOpen || !watched)
++    PutHandle(hw);
++}
++
+ void CALSAHControlMonitor::Clear()
+ {
+   Stop();
+@@ -159,6 +193,14 @@ int CALSAHControlMonitor::HCTLCallback(snd_hctl_elem_t *elem, unsigned int mask)
+         engine->EldChange(asListed, !asListed && read && bytes.empty());
+       return 0;
+     }
++    // An ELD without a listed PCM cannot be compared with the last listing. A return
++    // with data needs a full device change, even if another display kept its own ELD.
++    if (!monitor && name && std::string(name) == "ELD")
++    {
++      std::vector<uint8_t> bytes;
++      if (!ReadEld(elem, bytes) || bytes.empty())
++        return 0;
++    }
+     CLog::Log(LOGINFO,
+               "CALSAHControlMonitor - the control \"{}\" (device {}) of {} changed: the outputs "
+               "are listed again",
+diff --git a/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.h b/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.h
+index a856a9cef3a0eeec936d3d76cb92dfdfbd75dced..11ee4c260d032fc80bf1f75472ad9f8d3e747f36 100644
+--- a/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.h
++++ b/xbmc/cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.h
+@@ -29,6 +29,9 @@ public:
+            unsigned int device,
+            const std::string& name);
+ 
++  //! Keep listening for the display even if the HDMI PCM could not be opened.
++  void WatchUnavailableHdmi(const std::string& card);
++
+   void Clear();
+ 
+   void Start();

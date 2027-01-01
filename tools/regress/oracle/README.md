@@ -73,7 +73,7 @@ of pictures is drawn again without the enhancement layer (`FB_NOEL=1`) and with 
   of the RPU's level 5 block (a row or column inside it is compared as it is, and fails).
 - **Not compared:** clause 5.5 (BT.1886 base layers; the samples are PQ), 8-bit layers, partitions,
   `coef_data_type` 1 (floating point coefficients), the step-down levels 1-3 (they replace annex B.3
-  filters on purpose), what happens after the composer (chroma up-sampling, colour conversion, the
+  filters on purpose), what happens after the composer (chroma up-sampling, color conversion, the
   transport). Annex B.3 is informative: an EL resampled otherwise is not a fault of clause 5.4.
 - **The RPU:** `ref_dump`'s FFmpeg parses the RPU of each dumped picture; the harness checks that it
   is the composer set that FFmpeg with the image's DV patches parsed for that picture number.

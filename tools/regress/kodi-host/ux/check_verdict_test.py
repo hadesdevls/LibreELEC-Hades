@@ -2,19 +2,21 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 """check_verdict_test.py <resources/lib of the LibreELEC settings add-on> <Kodi tree>: the sentence of the player
-information as Check this setup says it (hades_check.picture_lines(), with stand-ins for Kodi): every code of the
+information as Check picture and sound says it (hades_check.picture_lines(), with stand-ins for Kodi): every code of the
 sentence that Estuary's Variables.xml has is in the table SUM of hades_check.py with the same string of Estuary, and
 the frames that Kodi lost in steady playback (frames_dropped, frames_skipped: their number first; frames_gpu: the
 percent after; frames_buffering) are said, never taken for "as intended"; (2.0) every code of what to do that
 Variables.xml has (HadesSumTodoVar) is in the table TODO with the same string, and is said (LibreELEC-settings-9250);
 every sentence of HadesSumSubVar, also those Estuary chooses by the argument of the code (second_view,
-hdr10plus_not_dv), is what Check this setup says for that code and argument, and a code that is not "as intended" is
+hdr10plus_not_dv), is what Check picture and sound says for that code and argument, and a code that is not "as intended" is
 never said as "as intended" (LibreELEC-settings-9440); the words that are Kodi's own strings ($LOCALIZE) are said with
 them, those of a connection that brings less than the video needs (LibreELEC-settings-9920), and those of an HDR10+
 video that goes out as HDR10, its heading too (LibreELEC-settings-9942); every heading of HadesSumHeadVar is that of
 the page (LibreELEC-settings-9994); Estuary's sentence of what to do for HDR played as SDR
-(#52597) names Settings > System > HDR, where the setting is, in every language of the skin.
+(#52597) names Settings > System > HDR, where the setting is, in every language of the skin; (3.1) every text that the
+add-on asks for by its number is there, in the add-on, in Kodi or in Estuary.
 Prints ok:/FAIL: lines and ALL PASSED last."""
+import ast
 import glob
 import importlib
 import os
@@ -116,8 +118,8 @@ check(('e', hc.SUM['hdr_not_sent']) in s and ('e', 64550) in s,
       f'an HDR video on a connector without HDR property, the Intel setting offered: it is what to do ({s})')
 
 # (2.0) every value of HadesSumSubVar, as the page chooses it (the code, and the argument where its condition names
-# one): Check this setup says the same first string of Estuary, and "as intended" only where that is the string; the
-# reason of Dolby Vision, where the sentence has it, from hades.dv.reason (here: edid)
+# one): Check picture and sound says the same first string of Estuary, and "as intended" only where that is the string;
+# the reason of Dolby Vision, where the sentence has it, from hades.dv.reason (here: edid)
 sub = re.search(r'<variable name="HadesSumSubVar">(.*?)</variable>', variables, re.S)
 values = re.findall(r'<value condition="String\.IsEqual\(Window\(Home\)\.Property\(hades\.sum\.code\),(\w+)\)'
                     r'(?: \+ String\.IsEqual\(Window\(Home\)\.Property\(hades\.sum\.arg\),(\w+)\))?">'
@@ -134,7 +136,7 @@ for code, arg, whose, sid, rest in values:
         # (a clip of the check has no sound: its sound is not said, on purpose)
         check(('e', int(sid)) not in s, f'{told}: not said, the clips of the check have no sound ({s})')
         continue
-    check((kind, int(sid)) in s, f'{told}: Check this setup says string {sid}, as the page ({s})')
+    check((kind, int(sid)) in s, f'{told}: Check picture and sound says string {sid}, as the page ({s})')
     if int(sid) != hc.SUM['ok']:
         check(('e', hc.SUM['ok']) not in s, f'{told}: never said as "as intended" ({s})')
     if 'HadesDVReasonVar' in rest:
@@ -203,5 +205,24 @@ for po in pos:
 check(msgid is not None and '(Settings > System > HDR, Advanced level)' in msgid,
       f'#52597 in English: "Settings > System > HDR, Advanced level" ({msgid})')
 check(said_in >= 60 and not wrong, f'#52597 in {said_in} languages names System > HDR (not so: {wrong[:8]})')
+
+# (3.1) a string that is gone leaves a window without words, and nothing else says so: every number of the code that can
+# be one of a string (30000 to 69999) is one, but these: actions of the remote (oe.py, oeWindows.py), 14 hours in seconds
+# (hades_clock.py) and sizes of reads
+NOT_TEXTS = {32768, 50400, 61448, 61453, 61467, 65535, 65536}
+pos = [glob.glob(os.path.join(LIB, '../language/resource.language.en_gb/strings.po')) or
+       glob.glob(os.path.join(LIB, '../../resources/language/resource.language.en_gb/strings.po')),
+       [os.path.join(KODI, 'addons/resource.language.en_gb/resources/strings.po')],
+       [os.path.join(KODI, 'addons/skin.estuary/language/resource.language.en_gb/strings.po')]]
+texts = [{int(n) for po in p for n in re.findall(r'^msgctxt "#(\d+)"', open(po, encoding='utf-8').read(), re.M)} for p in pos]
+asked = {}
+for folder, _, files in os.walk(LIB):
+    for name in files:
+        if name.endswith('.py'):
+            for node in ast.walk(ast.parse(open(os.path.join(folder, name), encoding='utf-8').read())):
+                if isinstance(node, ast.Constant) and type(node.value) is int and 30000 <= node.value < 70000:
+                    asked.setdefault(node.value, f'{name}:{node.lineno}')
+gone = {n: where for n, where in asked.items() if n not in NOT_TEXTS and not any(n in t for t in texts)}
+check(all(texts) and len(asked) >= 900 and not gone, f'every text that the add-on asks for is there: {len(asked)} ({gone})')
 print('ALL PASSED' if not fails else f'FAILED ({fails})')
 sys.exit(1 if fails else 0)

@@ -18,6 +18,8 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <utility>
 #include <set>
 #include <string>
 #include <string_view>
@@ -286,8 +288,13 @@ struct Messenger
 };
 struct CApplicationStackHelper
 {
-  std::shared_ptr<CFileItem> GetStack(const CFileItem&) { return nullptr; }
-  void SetStackFileIds(int) {}
+  std::mutex lock;
+  auto Lock() { return std::unique_lock{lock}; }
+  uint64_t Generation() const { return 1; }
+  bool IsInStack(const CFileItem&) const { return false; }
+  bool WasPlayingDiscStack() const { return false; }
+  bool UpdateDiscStackAndTimes(const CFileItem&, uint64_t) { return false; }
+  void SetStackFileIds(int, uint64_t) { ADD_FAILURE() << "Unexpected stack update"; }
 };
 struct Components
 {
@@ -297,8 +304,22 @@ struct Components
     return std::make_shared<T>();
   }
 };
+namespace PLAYLIST
+{
+enum class Id { TYPE_NONE };
+}
+struct PlaylistPlayer
+{
+  void Reset() {}
+  void SetCurrentPlaylist(PLAYLIST::Id) {}
+};
 struct CServiceBroker
 {
+  static PlaylistPlayer& GetPlaylistPlayer()
+  {
+    static PlaylistPlayer player;
+    return player;
+  }
   static inline bool gui{true};
   static bool GetGUI() { return gui; }
   static Messenger* GetAppMessenger()
@@ -317,6 +338,26 @@ struct CServiceBroker
     return c;
   }
 };
+
+// a scene that repeats while its picture is set (video/HadesScenes.h)
+namespace HADES_SCENES
+{
+inline bool IsOnlyAScene(const CFileItem& item)
+{
+  return item.GetProperty("test.scene").asBoolean(false);
+}
+} // namespace HADES_SCENES
+
+// what "Continue watching" of Home is told
+namespace KODI::HOME
+{
+inline std::vector<std::string> g_leftOff;
+inline void LeftOff(const CFileItem& item, const CBookmark&, bool)
+{
+  g_leftOff.push_back(item.GetPath());
+}
+inline bool WasLeftAtTheEnd(const CFileItem&, double) { return false; }
+} // namespace KODI::HOME
 
 // ---- the player and the library
 struct CSaveFileState
@@ -339,11 +380,14 @@ struct Application
 {
   std::vector<CFileItem> played;
   bool windowed{false};
+  bool opens{true};
+  bool cancelled{false};
+  bool WasPlaybackCancelled() const { return cancelled; }
   bool PlayFile(const CFileItem& item, const std::string&)
   {
     played.push_back(item);
     windowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
-    return true;
+    return opens;
   }
 };
 inline Application g_application;

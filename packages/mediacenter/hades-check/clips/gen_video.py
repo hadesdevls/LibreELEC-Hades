@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
-"""Makes the picture clips of "Check this setup": the Hades check card (card.py) in SDR, HDR10, HLG,
+"""Makes the picture clips of "Check picture and sound": the Hades check card (card.py) in SDR, HDR10, HLG,
 Dolby Vision 8.1 and Dolby Vision 5, as Matroska files, with clips.json (what each clip is and what it
 must show); the clip of the A/B comparison of native Dolby Vision (abclip.py: clips.json "ab", apart
 from the card's list); the 3D clip of the frame packing card (fpclip.py: clips.json "fp"); and the HDR 3D clip of

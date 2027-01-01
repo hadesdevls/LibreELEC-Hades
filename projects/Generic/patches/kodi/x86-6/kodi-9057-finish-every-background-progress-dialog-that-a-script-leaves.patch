@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Thu, 24 Dec 2026 14:04:11 +1000
+Subject: [PATCH] [dialogs] Finish every background progress dialog that a
+ script leaves
+
+A DialogProgressBG dropped without close(), or made again with create(),
+left its handle unfinished: the dialog showed it again and never closed.
+After close(), update(), isFinished() or a second close() used memory
+that the dialog had already freed, as could two threads of a script.
+With smartredraw on, a finished handle kept the dialog open, and a text
+box in it showed no text.
+
+Finish the handle that a script drops or replaces, use it only under the
+lock of the object, and look at the handles ahead of the skip of a clean
+window. A run in the background still shows no dialog.
+
+(cherry picked from commits cbcbd472ff, 96b08d237f, 86c1a7652d,
+2c85956f78, d4ca66cada, 48568b13f1 and 30be5499a9)
+---
+ xbmc/dialogs/GUIDialogExtendedProgressBar.cpp |   9 +-
+ xbmc/dialogs/GUIDialogExtendedProgressBar.h   |   5 +-
+ xbmc/interfaces/legacy/Dialog.cpp             |  37 ++-
+ xbmc/interfaces/legacy/Dialog.h               |   3 +-
+ xbmc/interfaces/python/test/CMakeLists.txt    |   3 +-
+ .../python/test/TestDialogProgressBG.cpp      | 219 ++++++++++++++++++
+ 6 files changed, 257 insertions(+), 19 deletions(-)
+ create mode 100644 xbmc/interfaces/python/test/TestDialogProgressBG.cpp
+
+diff --git a/xbmc/dialogs/GUIDialogExtendedProgressBar.cpp b/xbmc/dialogs/GUIDialogExtendedProgressBar.cpp
+index e49f0767856d28c3add5d60adcfba7ff06394a69..c2e78d27a936a42fa9812b8ed1ade01e9ec2eb05 100644
+--- a/xbmc/dialogs/GUIDialogExtendedProgressBar.cpp
++++ b/xbmc/dialogs/GUIDialogExtendedProgressBar.cpp
+@@ -107,12 +107,17 @@ void CGUIDialogExtendedProgressBar::OnWindowLoaded()
+     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_DIALOG_OPEN, GetID());
+ }
+ 
+-void CGUIDialogExtendedProgressBar::Process(unsigned int currentTime, CDirtyRegionList &dirtyregions)
++void CGUIDialogExtendedProgressBar::DoProcess(unsigned int currentTime,
++                                              CDirtyRegionList& dirtyregions)
+ {
++  // ahead of the dirty check, so a finished handle is seen with smartredraw too
+   if (m_active)
++  {
+     UpdateState(currentTime);
++    MarkDirtyRegion(DIRTY_STATE_CHILD);
++  }
+ 
+-  CGUIDialog::Process(currentTime, dirtyregions);
++  CGUIDialog::DoProcess(currentTime, dirtyregions);
+ }
+ 
+ void CGUIDialogExtendedProgressBar::UpdateState(unsigned int currentTime)
+diff --git a/xbmc/dialogs/GUIDialogExtendedProgressBar.h b/xbmc/dialogs/GUIDialogExtendedProgressBar.h
+index 41240eaddcace2035fe2d9bb31f23948cf4bd683..45a84a1b90b80a4bbacc7761be2c85ef28b91a8d 100644
+--- a/xbmc/dialogs/GUIDialogExtendedProgressBar.h
++++ b/xbmc/dialogs/GUIDialogExtendedProgressBar.h
+@@ -10,6 +10,7 @@
+ 
+ #include "guilib/GUIDialog.h"
+ 
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -37,7 +38,7 @@ private:
+   float m_fPercentage = 0;
+   std::string       m_strTitle;
+   std::string       m_strText;
+-  bool m_bFinished = false;
++  std::atomic<bool> m_bFinished{false};
+ };
+ 
+ class CGUIDialogExtendedProgressBar : public CGUIDialog
+@@ -46,7 +47,7 @@ public:
+   CGUIDialogExtendedProgressBar(void);
+   ~CGUIDialogExtendedProgressBar(void) override = default;
+   bool OnMessage(CGUIMessage& message) override;
+-  void Process(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
++  void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
+ 
+   CGUIDialogProgressBarHandle *GetHandle(const std::string &strTitle);
+ 
+diff --git a/xbmc/interfaces/legacy/Dialog.cpp b/xbmc/interfaces/legacy/Dialog.cpp
+index 8ae4cf4e53f41e612f47593dae969dc7e59a964a..2792352d980f83d85fd1a4b7a3f83529c11b0efb 100644
+--- a/xbmc/interfaces/legacy/Dialog.cpp
++++ b/xbmc/interfaces/legacy/Dialog.cpp
+@@ -648,10 +648,11 @@ namespace XBMCAddon
+     {
+       XBMC_TRACE;
+ 
+-      if (dlg && open)
++      std::unique_lock lock(*this);
++      if (handle)
+       {
+-        DelayedCallGuard dg;
+-        dlg->Close();
++        handle->MarkFinished();
++        handle = nullptr;
+       }
+     }
+ 
+@@ -669,13 +670,15 @@ namespace XBMCAddon
+ 
+       CGUIDialogProgressBarHandle* pHandle = pDialog->GetHandle(heading);
+ 
+-      dlg = pDialog;
+-      handle = pHandle;
+-      open = true;
+-
+       pHandle->SetTitle(heading);
+       if (!message.empty())
+         pHandle->SetText(message);
++
++      std::unique_lock lock(*this);
++      if (handle)
++        handle->MarkFinished();
++      handle = pHandle;
++      created = true;
+     }
+ 
+     void DialogProgressBG::update(int percent, const String& heading, const String& message)
+@@ -683,10 +686,13 @@ namespace XBMCAddon
+       if (quiet)
+         return;
+       DelayedCallGuard dcguard(languageHook);
++      std::unique_lock lock(*this);
+       CGUIDialogProgressBarHandle* pHandle = handle;
+ 
+-      if (pHandle == NULL)
++      if (!created)
+         throw WindowException("Dialog not created.");
++      if (pHandle == NULL)
++        return;
+ 
+       if (percent >= 0 && percent <= 100)
+         pHandle->SetPercentage((float)percent);
+@@ -701,19 +707,26 @@ namespace XBMCAddon
+       if (quiet)
+         return;
+       DelayedCallGuard dcguard(languageHook);
+-      if (handle == NULL)
++      std::unique_lock lock(*this);
++
++      if (!created)
+         throw WindowException("Dialog not created.");
++      if (!handle)
++        return;
++
+       handle->MarkFinished();
+-      open = false;
++      handle = nullptr;
+     }
+ 
+     bool DialogProgressBG::isFinished()
+     {
+       if (quiet)
+         return false;
+-      if (handle == NULL)
++      std::unique_lock lock(*this);
++
++      if (!created)
+         throw WindowException("Dialog not created.");
+-      return handle->IsFinished();
++      return !handle || handle->IsFinished();
+     }
+ 
+   }
+diff --git a/xbmc/interfaces/legacy/Dialog.h b/xbmc/interfaces/legacy/Dialog.h
+index 3450138368567b5a3b0e2bdad5c1a4342cc31e2b..8a3a9ba75e94fa5d42acd5bfea43b52a50925e63 100644
+--- a/xbmc/interfaces/legacy/Dialog.h
++++ b/xbmc/interfaces/legacy/Dialog.h
+@@ -849,9 +849,8 @@ constexpr int ALPHANUM_HIDE_INPUT{2};
+     ///
+     class DialogProgressBG : public AddonClass
+     {
+-      CGUIDialogExtendedProgressBar* dlg = nullptr;
+       CGUIDialogProgressBarHandle* handle = nullptr;
+-      bool open = false;
++      bool created = false;
+       bool quiet = false; // Hades: a run in the background shows none (QuietRun.h)
+ 
+     protected:
+diff --git a/xbmc/interfaces/python/test/CMakeLists.txt b/xbmc/interfaces/python/test/CMakeLists.txt
+index 835bae2d16dd962a85ee9ad0eba05eebb2423219..af8e212fed0acb3c7c8f483cb04db69b86efbe85 100644
+--- a/xbmc/interfaces/python/test/CMakeLists.txt
++++ b/xbmc/interfaces/python/test/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ if(TARGET ${APP_NAME_LC}::Python)
+-  set(SOURCES TestPythonBindings.cpp
++  set(SOURCES TestDialogProgressBG.cpp
++              TestPythonBindings.cpp
+               TestWindowControls.cpp
+               TestWindowGetControl.cpp)
+ 
+diff --git a/xbmc/interfaces/python/test/TestDialogProgressBG.cpp b/xbmc/interfaces/python/test/TestDialogProgressBG.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..331cc6d5894ca0a7d6965500639926bf6c38bfe4
+--- /dev/null
++++ b/xbmc/interfaces/python/test/TestDialogProgressBG.cpp
+@@ -0,0 +1,219 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ServiceBroker.h"
++#include "dialogs/GUIDialogExtendedProgressBar.h"
++#include "guilib/DirtyRegion.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIControl.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "guilib/test/TestGUIStubs.h"
++#include "interfaces/legacy/Dialog.h"
++#include "interfaces/legacy/WindowException.h"
++#include "messaging/ApplicationMessenger.h"
++#include "messaging/IMessageTarget.h"
++#include "messaging/ThreadMessage.h"
++#include "settings/AdvancedSettings.h"
++#include "settings/SettingsComponent.h"
++
++#include <cstdint>
++#include <memory>
++#include <thread>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace KODI::MESSAGING;
++
++namespace
++{
++using KODI::GUILIB::TEST::CTestGUIComponent;
++using KODI::GUILIB::TEST::CTestWinSystem;
++using XBMCAddon::AddonClass;
++using XBMCAddon::xbmcgui::DialogProgressBG;
++using XBMCAddon::xbmcgui::WindowException;
++
++//! \brief Records the messages the window manager would receive on the GUI thread
++class CRecordingTarget : public IMessageTarget
++{
++public:
++  int GetMessageMask() override { return TMSG_MASK_WINDOWMANAGER; }
++  void OnApplicationMessage(ThreadMessage* msg) override { m_messages.push_back(*msg); }
++
++  std::vector<ThreadMessage> m_messages;
++};
++
++//! \brief Lets the test call the hook a skin load runs and see the dialog's state
++class CLoadableProgressBar : public CGUIDialogExtendedProgressBar
++{
++public:
++  using CGUIDialogExtendedProgressBar::m_active;
++  using CGUIDialogExtendedProgressBar::m_handles;
++  using CGUIDialogExtendedProgressBar::OnWindowLoaded;
++  using CGUIDialogExtendedProgressBar::UpdateState;
++};
++
++//! \brief Counts how often the window processes it
++class CCountingControl : public CGUIControl
++{
++public:
++  CCountingControl() : CGUIControl(0, 1, 0, 0, 10, 10) {}
++  CCountingControl* Clone() const override { return new CCountingControl(*this); }
++  void Process(unsigned int currentTime, CDirtyRegionList& dirtyregions) override { ++m_processed; }
++
++  int m_processed{0};
++};
++
++class TestDialogProgressBG : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    CServiceBroker::RegisterWinSystem(&m_winSystem);
++    m_gui = std::make_unique<CTestGUIComponent>();
++    // the window manager owns the dialog
++    m_dialog = new CLoadableProgressBar();
++    CServiceBroker::GetGUI()->GetWindowManager().Add(m_dialog);
++
++    m_previousMessenger = CServiceBroker::GetAppMessenger();
++    m_messenger = std::make_shared<CApplicationMessenger>();
++    m_messenger->RegisterReceiver(&m_target);
++    // CGUIWindow::Close() then closes inline instead of waiting for the GUI thread
++    m_messenger->SetProcessThread(std::this_thread::get_id());
++    CServiceBroker::RegisterAppMessenger(m_messenger);
++
++    m_previousSmartRedraw = AdvancedSettings().m_guiSmartRedraw;
++  }
++
++  void TearDown() override
++  {
++    AdvancedSettings().m_guiSmartRedraw = m_previousSmartRedraw;
++    if (m_previousMessenger)
++      CServiceBroker::RegisterAppMessenger(m_previousMessenger);
++    else
++      CServiceBroker::UnregisterAppMessenger();
++    m_gui.reset();
++    CServiceBroker::UnregisterWinSystem();
++  }
++
++  //! \brief Whether a skin load would open the dialog again
++  bool SkinLoadOpensTheDialog()
++  {
++    m_messenger->ProcessMessages();
++    m_target.m_messages.clear();
++    m_dialog->OnWindowLoaded();
++    m_messenger->ProcessMessages();
++    return !m_target.m_messages.empty() &&
++           m_target.m_messages.front().dwMessage == static_cast<uint32_t>(TMSG_GUI_DIALOG_OPEN);
++  }
++
++  //! \brief Frees the finished handles, as the GUI thread does
++  void FreeFinishedHandles() { m_dialog->UpdateState(0); }
++
++  static CAdvancedSettings& AdvancedSettings()
++  {
++    return *CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
++  }
++
++  CLoadableProgressBar* m_dialog{nullptr};
++
++private:
++  CTestWinSystem m_winSystem;
++  std::unique_ptr<CTestGUIComponent> m_gui;
++  CRecordingTarget m_target;
++  std::shared_ptr<CApplicationMessenger> m_previousMessenger;
++  std::shared_ptr<CApplicationMessenger> m_messenger;
++  bool m_previousSmartRedraw{false};
++};
++} // unnamed namespace
++
++TEST_F(TestDialogProgressBG, DroppedDialogIsNotShownAgain)
++{
++  AddonClass::Ref<DialogProgressBG> progress(new DialogProgressBG());
++  progress->create("title", "text");
++  ASSERT_TRUE(SkinLoadOpensTheDialog());
++
++  // as when the script ends without close()
++  progress = AddonClass::Ref<DialogProgressBG>();
++  EXPECT_FALSE(SkinLoadOpensTheDialog());
++}
++
++TEST_F(TestDialogProgressBG, ReplacedDialogIsNotShownAgain)
++{
++  AddonClass::Ref<DialogProgressBG> progress(new DialogProgressBG());
++  progress->create("first", "text");
++  progress->create("second", "text");
++
++  progress = AddonClass::Ref<DialogProgressBG>();
++  EXPECT_FALSE(SkinLoadOpensTheDialog());
++}
++
++TEST_F(TestDialogProgressBG, ClosedDialogIsLeftAlone)
++{
++  AddonClass::Ref<DialogProgressBG> progress(new DialogProgressBG());
++  EXPECT_THROW(progress->update(50, "title", "text"), WindowException);
++  EXPECT_THROW(progress->isFinished(), WindowException);
++
++  progress->create("title", "text");
++  EXPECT_FALSE(progress->isFinished());
++  progress->close();
++
++  // the dialog still holds the finished handle, so a write to it would show
++  progress->update(50, "title", "text");
++  ASSERT_EQ(1u, m_dialog->m_handles.size());
++  EXPECT_EQ(0.0f, m_dialog->m_handles.front()->Percentage());
++
++  FreeFinishedHandles();
++
++  EXPECT_NO_THROW(progress->update(50, "title", "text"));
++  EXPECT_TRUE(progress->isFinished());
++  EXPECT_NO_THROW(progress->close());
++
++  progress->create("again", "text");
++  EXPECT_FALSE(progress->isFinished());
++}
++
++TEST_F(TestDialogProgressBG, SmartRedrawClosesTheDialogOnceFinished)
++{
++  AdvancedSettings().m_guiSmartRedraw = true;
++
++  AddonClass::Ref<DialogProgressBG> progress(new DialogProgressBG());
++  progress->create("title", "text");
++  m_dialog->m_active = true;
++
++  // once clean, the window skips Process()
++  CDirtyRegionList regions;
++  m_dialog->DoProcess(0, regions);
++  m_dialog->DoProcess(0, regions);
++  EXPECT_FALSE(m_dialog->IsControlDirty());
++  EXPECT_TRUE(m_dialog->IsDialogRunning());
++
++  progress->close();
++  m_dialog->DoProcess(0, regions);
++  EXPECT_FALSE(m_dialog->IsDialogRunning());
++}
++
++TEST_F(TestDialogProgressBG, SmartRedrawProcessesTheControlsEveryFrame)
++{
++  AdvancedSettings().m_guiSmartRedraw = true;
++
++  AddonClass::Ref<DialogProgressBG> progress(new DialogProgressBG());
++  progress->create("title", "text");
++  // the dialog owns the control
++  auto* control = new CCountingControl();
++  m_dialog->AddControl(control);
++  m_dialog->m_active = true;
++
++  CDirtyRegionList regions;
++  for (int frame = 1; frame <= 3; ++frame)
++  {
++    m_dialog->DoProcess(0, regions);
++    EXPECT_EQ(frame, control->m_processed);
++  }
++}

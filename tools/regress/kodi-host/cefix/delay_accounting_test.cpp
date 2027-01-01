@@ -145,9 +145,20 @@ int main()
   expect(ae.find("  return static_cast<double>(m_bufferedSamples) * m_sinkFormat.m_streamInfo.GetDuration() / 1000 -\n"
                  "         std::accumulate(m_rawShort.begin(), m_rawShort.end(), 0.0);") != std::string::npos,
          "ActiveAE.cpp: a passthrough packet on its way to the device is counted as its duration");
-  expect(ae.find("          delay += static_cast<float>(m_sinkFormat.m_streamInfo.GetDuration() / 1000.0);") !=
-             std::string::npos,
-         "ActiveAE.cpp: a passthrough packet the stream holds is counted as its duration");
+  const auto buffer = Read(K + "/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h");
+  expect(ae.find("        if (buf->pkt->nb_samples > 0)\n"
+                 "          delay += buf->pkt->Seconds(stream->m_format);") != std::string::npos &&
+             buffer.find("if (format.m_dataFormat != AE_FMT_RAW)\n"
+                         "      return static_cast<float>(nb_samples) / config.sample_rate;") !=
+                 std::string::npos &&
+             buffer.find("nb_samples > 0 ? format.m_streamInfo.GetDuration() : pause_burst_ms") !=
+                 std::string::npos,
+         "ActiveAE: count filled input buffers by stream format before any transcoding");
+  expect(ae.find("        int samples = out->pkt->nb_samples;\n"
+                 "        if (m_mode == MODE_TRANSCODE)\n"
+                 "          samples = samples > 0 ? 1 : 0;") != std::string::npos &&
+             ae.find("m_stats.AddSamples(samples, m_streams, 0.0, ChainDelay());") != std::string::npos,
+         "ActiveAE: count only packets the encoder produced");
   const std::string sink = Read(K + "/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp");
   const size_t pack = sink.find("        m_packer->Pack(m_sinkFormat.m_streamInfo, buffer[0], frames);");
   const size_t write = sink.find("    written = m_sink->AddPackets(buffer, maxFrames, totalFrames - frames);");

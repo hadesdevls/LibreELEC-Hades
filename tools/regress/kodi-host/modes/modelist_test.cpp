@@ -903,6 +903,97 @@ OC::DRMOutput OutputOf(const char* name, const char* type, bool connected)
   return output;
 }
 
+void TestAmdPanel()
+{
+  using OC::CAmdPanelCheck;
+  using Result = CAmdPanelCheck::Result;
+  const std::string node = "/dev/dri/card0";
+  auto panel = OutputOf("eDP-1", "eDP", true);
+  auto glasses = OutputOf("DP-1", "DP", true);
+  panel.device = glasses.device = "amdgpu";
+  panel.edid = "panel";
+  glasses.edid = "glasses";
+  const OC::DRMLook seen{{node, "/dev/dri/card1"}, {{panel, glasses}, {}}, {true, true}};
+  auto away = seen;
+  auto& port = away.outputs[0][1];
+  port.connected = port.usable = false;
+  port.disconnected = true;
+  port.edid.clear();
+
+  constexpr int64_t start = 1000;
+  constexpr int64_t first = start + OC::GONE_PANEL_MS;
+  constexpr int64_t next = first + 2000;
+  CAmdPanelCheck check;
+  Check(check.Check(first, glasses, glasses.edid, away, node) == Result::STOP,
+        "AMD: no USB removal, no change");
+  check.Removed(start, glasses, glasses.edid, seen, node);
+  Check(check.Check(first, glasses, glasses.edid, away, node) == Result::AGAIN &&
+            check.Check(next - 1, glasses, glasses.edid, away, node) == Result::AGAIN &&
+            check.Check(next, glasses, glasses.edid, away, node) == Result::CONFIRMED,
+        "AMD: two explicit disconnects two seconds apart");
+  const auto reject = [&](const OC::DRMLook& survey, const char* why)
+  {
+    check.Removed(start, glasses, glasses.edid, seen, node);
+    Check(check.Check(first, glasses, glasses.edid, away, node) == Result::AGAIN &&
+              check.Check(next, glasses, glasses.edid, survey, node) == Result::STOP &&
+              !check.Since(next),
+          why);
+  };
+  reject(seen, "AMD: glasses still connected or back, including unrelated USB removal");
+  auto survey = away;
+  survey.outputs[0][1].disconnected = false;
+  reject(survey, "AMD: unknown is not a disconnect");
+  survey = away;
+  survey.read[0] = false;
+  reject(survey, "AMD: failed survey cannot confirm a disconnect");
+  survey = away;
+  survey.read[1] = false;
+  reject(survey, "AMD: an unread second GPU could have a connected display");
+  survey = away;
+  survey.outputs[0].pop_back();
+  reject(survey, "AMD: no connector is not a disconnect");
+  survey = away;
+  survey.outputs[0][0].edid = "different panel";
+  reject(survey, "AMD: the panel changed");
+  survey = away;
+  survey.outputs[0][0].connected = false;
+  reject(survey, "AMD: the panel is no longer available");
+  survey = away;
+  survey.outputs[1].push_back(OutputOf("HDMI-A-1", "HDMI-A", true));
+  reject(survey, "AMD: another graphics card with a screen");
+  survey = away;
+  survey.outputs[1].swap(survey.outputs[0]);
+  reject(survey, "AMD: same output names on another device");
+  check.Removed(start, glasses, glasses.edid, seen, node);
+  Check(check.Check(first, glasses, "different glasses", away, node) == Result::STOP,
+        "AMD: display changed during the wait");
+  check.Removed(start, glasses, glasses.edid, seen, node);
+  Check(!check.Since(start + 60001), "AMD: an old USB event expires");
+  check.Removed(start, glasses, glasses.edid, seen, node);
+  check.Cancel();
+  Check(!check.Since(first), "AMD: a manual move cancels recovery");
+  check.Removed(start, glasses, "", seen, node);
+  Check(!check.Since(first), "AMD: missing EDID of the old display");
+  auto other = glasses;
+  other.type = "HDMI-A";
+  check.Removed(start, other, other.edid, seen, node);
+  Check(!check.Since(first), "AMD: no recovery for HDMI");
+  other = glasses;
+  other.device = "nvidia-drm";
+  check.Removed(start, other, other.edid, seen, node);
+  Check(!check.Since(first), "AMD: the other GPU is outside this policy");
+
+  auto facts = GoneReady();
+  facts.driver = "amdgpu";
+  facts.amdRemoval = true;
+  facts.looked = false;
+  Check(GoneStep(facts) == OC::DRMGoneStep::LOOK, "AMD: require a fresh survey");
+  facts.looked = true;
+  Check(GoneStep(facts) == OC::DRMGoneStep::WAIT, "AMD: no move on a single reading");
+  facts.amdConfirmed = true;
+  Check(GoneStep(facts) == OC::DRMGoneStep::PANEL, "AMD: confirmed loss permits recovery");
+}
+
 void TestGoneToPanel()
 {
   using OC::DRMGoneStep;
@@ -1222,6 +1313,7 @@ int main(int argc, char** argv)
   TestDialog();
   TestGone();
   TestGoneToPanel();
+  TestAmdPanel();
 
   const auto count = [](Policy policy, const char* label)
   {

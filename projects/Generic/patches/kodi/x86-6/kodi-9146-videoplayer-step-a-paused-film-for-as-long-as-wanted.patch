@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:40:49 +0000
+Subject: [PATCH] VideoPlayer: step a paused film for as long as wanted
+
+A paused film could be stepped only for some seconds: the sound of those
+steps filled its queue, and the player reads nothing while a queue is
+full. That sound is now let go, and the sound joins at the picture when
+the film goes on. The analyzer measures each picture as it comes.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |  1 +
+ xbmc/cores/VideoPlayer/SoundInSteps.h         | 68 +++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   | 43 ++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h     |  2 +
+ .../VideoPlayer/VideoRenderers/HadesScopes.h  |  7 +-
+ 5 files changed, 119 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/SoundInSteps.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 5ce312305ad82f9c497ae97adab21fb90a39d1d0..1389b742b8b67d3683d4807d4374252284889023 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -97,6 +97,7 @@ set(HEADERS AudioResync.h
+             SeekLeftOut.h
+             SharedPacketTime.h
+             SoundDelay.h
++            SoundInSteps.h
+             SourceRate.h
+             StereoEyeSize.h
+             SubtitleFileTime.h
+diff --git a/xbmc/cores/VideoPlayer/SoundInSteps.h b/xbmc/cores/VideoPlayer/SoundInSteps.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a321e27317da138feae639b353a77587f3190b7d
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SoundInSteps.h
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++#include <utility>
++
++/*!
++ * \brief Hades: the sound of a paused video that goes on picture by picture (FrameAdvance)
++ *
++ * Each step moves the clock, and the picture follows it. The sound of a pause does not: its packets
++ * stayed in the queue, and with the queue full the player reads nothing more of the file, for the
++ * picture either. After about five seconds of steps the picture stopped, while the time went on. And
++ * the video that plays again had its sound from where it was paused, as long behind as the steps were.
++ *
++ * So the packets that the clock has passed are let go, one after another, and those ahead of it stay
++ * where they are. While the clock is within what the output was given before the pause nothing is
++ * done: a step or two change nothing. Once some were let go, the video that plays again starts its
++ * sound at the clock, as another track does. The thread of the audio player only.
++ */
++class CSoundInSteps
++{
++public:
++  /*!
++   * \brief Whether the clock is past what was looked at so far
++   * \param given the time of what follows what the output was given (m_audioClock)
++   */
++  bool Looks(double clock, double given) const
++  {
++    return clock > (m_until == DVD_NOPTS_VALUE ? given : m_until);
++  }
++  /*!
++   * \brief A packet, in the order of the queue
++   * \param duration 0 where it is not known
++   * \return whether the clock has passed it: it is let go. Else it stays, and the next look is once the
++   *         clock is past its end
++   */
++  bool Passes(double pts, double duration, double clock)
++  {
++    if (pts != DVD_NOPTS_VALUE)
++    {
++      m_until = pts + (duration > 0.0 ? duration : 0.0);
++      if (pts >= clock || m_until > clock)
++        return false;
++    }
++    m_letGo = true;
++    return true;
++  }
++  //! The video plays again. \return whether its sound is to start at the clock
++  bool PlaysAgain()
++  {
++    m_until = DVD_NOPTS_VALUE;
++    return std::exchange(m_letGo, false);
++  }
++  //! The queue was emptied, or the stream starts again: nothing is behind the clock
++  void Reset() { PlaysAgain(); }
++
++private:
++  double m_until{DVD_NOPTS_VALUE}; //!< the end of the packet that was looked at last
++  bool m_letGo{false};
++};
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index e306640f8fff6af9d68f43b858accc05ffe9023d..7ea782f2b4a3bbd3ddf140ba6ef56453781624de 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -587,6 +587,18 @@ void CVideoPlayerAudio::Process()
+         (currentSpeed > DVD_PLAYSPEED_NORMAL && m_audioClock < m_pClock->GetClock()))
+       priority = 0;
+ 
++    // Hades: a pause that goes on picture by picture: what its clock has passed is let go
++    // (SoundInSteps.h)
++    const bool steps = currentSpeed == DVD_PLAYSPEED_PAUSE && m_processInfo.IsFrameAdvance() &&
++                       m_syncState == IDVDStreamPlayer::SYNC_INSYNC &&
++                       m_steps.Looks(m_pClock->GetClock(), m_audioClock);
++    if (steps)
++    {
++      priority = 0;
++      // (an output with nothing in it gives no time to wait)
++      timeout = std::max(timeout, 10ms);
++    }
++
+     const bool waiting = m_paused || m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC;
+     if (waiting)
+       priority = 1;
+@@ -694,11 +706,13 @@ void CVideoPlayerAudio::Process()
+       m_audioClock = 0;
+       m_hasAudioTimestamp = false;
+       audioframe.nb_frames = 0;
++      m_steps.Reset(); // (Hades)
+       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+     }
+     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
+     {
+       bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
++      m_steps.Reset(); // (Hades)
+       // (Hades: see m_dtsFirstFrame)
+       m_dtsHeld.clear();
+       if (m_dtsFirstFrame)
+@@ -740,6 +754,20 @@ void CVideoPlayerAudio::Process()
+       {
+         if (speed != m_speed)
+         {
++          // Hades: the pause went on picture by picture for longer than the output had sound: what it
++          // has is of the past. The sound starts at the clock, as another track does: the player
++          // says when (GENERAL_RESYNC), and the picture goes on meanwhile
++          if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC && m_steps.PlaysAgain())
++          {
++            CLog::Log(LOGINFO, "CVideoPlayerAudio: the pause went on picture by picture: the sound "
++                               "starts at the picture");
++            m_audioSink.Flush();
++            m_audioSink.Pause();
++            HADES_SOUND::Flush();
++            CServiceBroker::GetDataCacheCore().SetAudioDialnormSent(m_outputTicket, std::nullopt);
++            m_hasAudioTimestamp = false;
++            m_syncState = IDVDStreamPlayer::SYNC_STARTING;
++          }
+           if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+           {
+             m_audioSink.Resume();
+@@ -802,6 +830,21 @@ void CVideoPlayerAudio::Process()
+       DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
+       bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
+ 
++      // Hades: one of a pause that goes on picture by picture (SoundInSteps.h)
++      if (steps && !bPacketDrop)
++      {
++        if (!m_steps.Passes(pPacket->pts, pPacket->duration, m_pClock->GetClock()))
++        {
++          m_messageQueue.PutBack(pMsg);
++          continue;
++        }
++        // (the frame in hand is older still, and the decoder starts again after a gap)
++        audioframe.nb_frames = 0;
++        if (m_pAudioCodec)
++          m_pAudioCodec->Reset();
++        continue;
++      }
++
+       const bool skipAudio =
+           !m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
+           m_syncState == IDVDStreamPlayer::SYNC_INSYNC;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index 1c0b9e83d3904fecf3b1ba8d14d470b2473d6bfe..9287c666d577790241663c3ead2535d5af2317c3 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -15,6 +15,7 @@
+ #include "DiscPipFilm.h"
+ #include "IVideoPlayer.h"
+ #include "LiveBitrateGap.h"
++#include "SoundInSteps.h"
+ #include "cores/AudioEngine/Utils/AudioPresentation.h"
+ #include "cores/AudioEngine/Utils/AudioSettingsLive.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+@@ -156,6 +157,7 @@ protected:
+   bool m_paused;
+   IDVDStreamPlayer::ESyncState m_syncState;
+   XbmcThreads::EndTime<> m_syncTimer;
++  CSoundInSteps m_steps; //!< Hades: while a pause goes on picture by picture
+ 
+   int m_synctype;
+   int m_prevsynctype;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+index 3bc616922dbb0a99f180fafb6626982157602724..3e9b926bbfdfa1152f2d5305e8fcbb17e68af204 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h
+@@ -699,7 +699,7 @@ struct HistoryPoint
+  *
+  * In pause no frame comes late and the GPU has nothing else to do: the picture is measured at once with all the samples
+  * that fit in a refresh, and then once a second (it is the same, but the settings that draw it may change), also where
+- * the passes were stopped.
++ * the passes were stopped. Another picture, as when it goes on one at a time, is measured at once too.
+  */
+ class Cadence
+ {
+@@ -822,7 +822,8 @@ public:
+     if (t.paused)
+     {
+       density = PausedDensity(t.periodUs);
+-      if (density <= m_pausedDensity && t.now - m_lastPass < PAUSED_US)
++      if (density <= m_pausedDensity && t.now - m_lastPass < PAUSED_US &&
++          (t.picture == 0 || t.picture == m_measured))
+         return Count(Skip::WAIT, t.now);
+     }
+     else
+@@ -846,6 +847,7 @@ public:
+     m_interval = m_lastPass >= 0 ? t.now - m_lastPass : 0;
+     m_lastPass = t.now;
+     m_passPicture = m_pictures;
++    m_measured = t.picture;
+     m_framesSincePass = 0;
+     m_passes++;
+     return Skip::NONE;
+@@ -1034,6 +1036,7 @@ private:
+   uint64_t m_picture = 0; //!< the number of the last one
+   uint64_t m_pictures = 0;
+   uint64_t m_passPicture = 0; //!< how many there were at the last pass
++  uint64_t m_measured = 0; //!< the number of the one that was measured last
+   uint64_t m_passes = 0;
+   uint64_t m_frames = 0;
+   uint64_t m_lates = 0;

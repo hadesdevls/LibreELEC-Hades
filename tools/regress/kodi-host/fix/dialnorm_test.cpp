@@ -18,6 +18,7 @@
  * little-endian words or without a core. Prints FAIL lines and "ALL PASSED: n of n" last.
  */
 #include "cores/AudioEngine/Utils/DialnormOverride.h"
+#include "cores/AudioEngine/Utils/EAC3Burst.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -548,6 +549,34 @@ std::string Name(const Core& c)
 int main()
 {
   DolbyFrames();
+
+  for (unsigned int count : {2u, 3u, 6u})
+  {
+    using Burst = ::AE::CEAC3Burst;
+    Burst burst;
+    DIALNORM::CStream stream;
+    auto feed = [&](unsigned int level, bool starts) {
+      Dolby settings;
+      settings.numblkscod = count == 2 ? 2 : count == 3 ? 1 : 0;
+      settings.dialnorm = level;
+      Bytes frame = MakeEAC3(settings).d;
+      stream.Apply(frame.data(), frame.size());
+      return burst.Add(frame.data(), frame.size(), count, std::nullopt, 32.0 / count,
+                       starts, stream.LastChange());
+    };
+    for (unsigned int first : {25u, 27u, 31u})
+    {
+      burst.Reset();
+      Need(feed(20, false) == Burst::Result::BEFORE_SET, "keep a candidate before the first set");
+      for (unsigned int frame = 0; frame < count; ++frame)
+        Need(feed(frame ? 27 : first, frame == 0) ==
+                 (frame + 1 == count ? Burst::Result::BURST : Burst::Result::PART),
+             "only the frames of the set contribute");
+      Need(burst.Size() == 128 * count &&
+               (first == 27 ? burst.Change() == DialnormChange{-27, -31} : !burst.Change()),
+           "report only a uniform change, ignoring the abandoned candidate");
+    }
+  }
 
   // ---- VERNUM 6 and 7, every DIALNORM: 0 dB out, nothing else changed, the same again leaves it
   for (unsigned int vernum : {6u, 7u})

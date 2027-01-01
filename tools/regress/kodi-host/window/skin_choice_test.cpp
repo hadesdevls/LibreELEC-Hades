@@ -52,7 +52,7 @@ enum
   GUI_MSG_LOSTFOCUS, WINDOW_OPTIONS, DIR_FLAG_NO_FILE_DIRS, GUI_MSG_WINDOW_RESET,
   GUI_MSG_UI_READY, WINDOW_SETTINGS_PROFILES, WINDOW_SETTINGS_INTERFACE, WINDOW_SPLASH,
   WINDOW_LOGIN_SCREEN, ACTION_NAV_BACK, ACTION_BUILT_IN_FUNCTION, ACTION_GESTURE_BEGIN,
-  ACTION_GESTURE_END, ACTION_GESTURE_ABORT, TMSG_GUI_ACTION, TMSG_LOADPROFILE
+  ACTION_GESTURE_END, ACTION_GESTURE_ABORT, TMSG_GUI_ACTION, TMSG_LOADPROFILE, ANIM_TYPE_WINDOW_CLOSE
 };
 
 struct CLog
@@ -618,8 +618,32 @@ struct CGUIControlGroup : CGUIControl
     return nullptr;
   }
 };
+// (3.1) the look of the skin of Hades, which goes with the skin, and its windows on a wide screen (wide_window.cpp)
+struct CHadesLook
+{
+  static inline string worn;
+  static inline int themes{};
+  static CHadesLook& Get()
+  {
+    static CHadesLook look;
+    return look;
+  }
+  void Start(const string& skin) { worn = skin; }
+  void Stop() { worn.clear(); }
+  static bool Active() { return worn == "skin.hades"; }
+  static void SettingsChanged() {}
+  static void ThemeChanged() { ++themes; }
+};
+namespace KODI::GUILIB
+{
+int WideNow() { return 0; }
+bool WidenWindow(TiXmlElement&, int, bool) { return false; }
+} // namespace KODI::GUILIB
 struct CGUIWindow : CGUIControlGroup
 {
+  int m_wide{0};
+  static bool CanBeWide(const string&) { return true; }
+  static bool IsDialog() { return false; }
   unique_ptr<TiXmlElement> m_windowXMLRootElement;
   string body;
   struct Property
@@ -667,7 +691,8 @@ struct CGUIWindow : CGUIControlGroup
   bool IsWindowOpen() const { return opened; }
   vector<int> GetIDRange() const { return {numberId}; }
   int GetPreviousWindow() const { return WINDOW_INVALID; }
-  bool modalTarget{}, running{};
+  bool modalTarget{}, running{}, closing{};
+  bool IsAnimating(int animation) const { return animation == ANIM_TYPE_WINDOW_CLOSE && closing; }
   int actions{};
   bool IsModalDialog() const { return modalTarget; }
   bool IsDialogRunning() const { return running; }
@@ -690,7 +715,10 @@ struct WindowManager
 {
   mutable CGUIWindow surface;
   bool removed{false}, opened{false};
-  bool modal{}, modalHandled{};
+  bool modalHandled{};
+  std::atomic<uint64_t> m_inputActivation{1};
+  int GetTopmostDialog(bool modal, bool ignoreClosing) const;
+  int GetTopmostModalDialog(bool ignoreClosing = false) const;
   mutable bool m_touchGestureActive{}, m_inhibitTouchGestureEvents{};
   std::atomic_bool m_switchingProfile{false};
   map<int, shared_ptr<CGUIWindow>> m_mapWindows;
@@ -1162,7 +1190,7 @@ void start(const string& id = "skin.estuary", const Style& saved = first)
   display.wm.previousCloses = display.wm.dirty = display.wm.prematureHome = 0;
   display.wm.lastSender = -1;
   display.wm.m_switchingProfile = false;
-  display.wm.modal = display.wm.modalHandled = false;
+  display.wm.modalHandled = false;
   viewed.clear();
   profile = 0;
   display.skin.reset();
@@ -1666,6 +1694,40 @@ void checkProfileEdgeCases()
         all_of(viewed.begin(), viewed.end(), [](const auto& item) { return item == "master"; }));
 }
 
+void checkInputRemoval()
+{
+  WindowManager windows;
+  const int saved = exchange(active, WINDOW_OPTIONS);
+  auto add = [&](int id, bool dialog, bool blocksInput)
+  {
+    auto window = make_shared<CGUIWindow>();
+    window->numberId = id;
+    window->modalTarget = blocksInput;
+    windows.m_mapWindows.emplace(id, window);
+    if (dialog)
+      windows.m_activeDialogs.emplace_back(window);
+  };
+  auto remove = [&](int id, bool changed, const char* label)
+  {
+    const auto before = windows.m_inputActivation.load();
+    windows.Remove(id);
+    check(label, !windows.m_mapWindows.contains(id) &&
+                     windows.m_inputActivation == before + (changed ? 1 : 0));
+  };
+
+  add(WINDOW_OPTIONS, false, false);
+  add(WINDOW_SETTINGS_PROFILES, true, true);
+  add(WINDOW_LOGIN_SCREEN, true, true);
+  add(WINDOW_DIALOG_FULLSCREEN_INFO, true, false);
+  remove(WINDOW_OPTIONS, false, "removing the covered window keeps dialog input");
+  add(WINDOW_OPTIONS, false, false);
+  remove(WINDOW_LOGIN_SCREEN, true, "removing the top modal ends its input");
+  remove(WINDOW_DIALOG_FULLSCREEN_INFO, false, "removing an overlay keeps modal input");
+  remove(WINDOW_SETTINGS_PROFILES, true, "removing the last modal ends its input");
+  remove(WINDOW_OPTIONS, true, "removing the active window ends its input");
+  active = saved;
+}
+
 void checkProfileHandoff()
 {
   auto& windows = display.wm;
@@ -1703,13 +1765,16 @@ void checkProfileHandoff()
         !windows.previousCloses && viewed.empty() && active == WINDOW_SPLASH);
   check("window actions and global shortcuts cannot fall through during login",
         windows.OnAction({ACTION_NAV_BACK}) && app->OnAction({ACTION_BUILT_IN_FUNCTION}));
-  windows.modal = true;
+  const auto loginDialog = make_shared<CGUIWindow>();
+  loginDialog->numberId = WINDOW_LOGIN_SCREEN;
+  loginDialog->modalTarget = true;
+  windows.m_activeDialogs.emplace_back(loginDialog);
   windows.modalHandled = true;
   check("a modal dialog can still handle input during startup", windows.OnAction({ACTION_NAV_BACK}));
   windows.modalHandled = false;
   check("a declined modal action cannot escape to a shortcut",
         app->OnAction({ACTION_BUILT_IN_FUNCTION}));
-  windows.modal = false;
+  windows.m_activeDialogs.pop_back();
   windows.ActivateWindow(WINDOW_HOME, {}, false, true);
   windows.ChangeActiveWindow(WINDOW_OPTIONS);
   check("direct activation cannot replace the wait window even when forced",
@@ -2774,6 +2839,19 @@ int main()
         display.skin && display.skin->ID() == "skin.preview" && display.wm.opened &&
         active == WINDOW_HOME && prompts == 1 && errors == 2 && queue.empty());
 
+  for (const string id : {"skin.hades", "skin.previous"})
+  {
+    const bool own = id == "skin.hades";
+    start(id);
+    ReloadSkin({});
+    check(own ? "the look is told of its skin" : "the look is told of another skin", CHadesLook::worn == id && display.skin->ID() == id);
+    CHadesLook::themes = 0;
+    current()->entries.at(S::SETTING_LOOKANDFEEL_SKINCOLORS)->SetValue("teal");
+    check(own ? "another theme of the skin of Hades needs no other window" : "another theme of any other skin loads it again",
+          queue.size() == (own ? 0u : 1u) && CHadesLook::themes == (own ? 1 : 0));
+    drain();
+  }
+
   start();
   options(Layout::SHARED);
   ReloadSkin({});
@@ -2885,6 +2963,7 @@ int main()
   checkPendingDocuments();
   checkProfileSession();
   checkProfileEdgeCases();
+  checkInputRemoval();
   checkProfileHandoff();
   checkProfileTarget();
   checkProfileTiming();

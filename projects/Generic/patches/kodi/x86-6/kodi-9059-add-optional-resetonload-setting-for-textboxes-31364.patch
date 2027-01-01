@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hitcher <HitcherUK@gmail.com>
+Date: Mon, 28 Dec 2026 11:47:19 +0000
+Subject: [PATCH] [GUI] Add optional resetonload setting for textboxes (#31364)
+
+Allow skins to reset textbox scrolling and autoscroll timing when a
+window or dialog opens, even when the text is unchanged. Default to false
+to preserve existing skin behaviour.
+
+(cherry picked from commit fa318b491a6a7fb1fb8b71f8db7e942dcae2c8ec)
+---
+ xbmc/guilib/GUIControlFactory.cpp   |   3 +
+ xbmc/guilib/GUITextBox.cpp          |  15 +++
+ xbmc/guilib/GUITextBox.dox          |   2 +
+ xbmc/guilib/GUITextBox.h            |   3 +
+ xbmc/guilib/test/CMakeLists.txt     |   1 +
+ xbmc/guilib/test/TestGUITextBox.cpp | 189 ++++++++++++++++++++++++++++
+ 6 files changed, 213 insertions(+)
+ create mode 100644 xbmc/guilib/test/TestGUITextBox.cpp
+
+diff --git a/xbmc/guilib/GUIControlFactory.cpp b/xbmc/guilib/GUIControlFactory.cpp
+index 3cb4852b8c6e0e5b411de5d67cbd119f12e976b5..4c53cf2d42de948cb279ce5240e39bc6c67d1af8 100644
+--- a/xbmc/guilib/GUIControlFactory.cpp
++++ b/xbmc/guilib/GUIControlFactory.cpp
+@@ -1675,6 +1675,9 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+ 
+       CGUITextBox* tcontrol = static_cast<CGUITextBox*>(control);
+ 
++      bool resetOnLoad = false;
++      XMLUtils::GetBoolean(pControlNode, "resetonload", resetOnLoad);
++      tcontrol->SetResetOnLoad(resetOnLoad);
+       tcontrol->SetPageControl(pageControl);
+       if (!infoLabels.empty())
+         tcontrol->SetInfo(infoLabels[0]);
+diff --git a/xbmc/guilib/GUITextBox.cpp b/xbmc/guilib/GUITextBox.cpp
+index b730e5659dacc82eeaec845958b8e53c4700c604..6caf59aef7f1f5c889404da88e7cdaca43c7ae3b 100644
+--- a/xbmc/guilib/GUITextBox.cpp
++++ b/xbmc/guilib/GUITextBox.cpp
+@@ -52,6 +52,7 @@ CGUITextBox::CGUITextBox(const CGUITextBox& from)
+   : CGUIControl(from), CGUITextLayout(from), m_autoScrollCondition(from.m_autoScrollCondition)
+ {
+   m_pageControl = from.m_pageControl;
++  m_resetOnLoad = from.m_resetOnLoad;
+   m_scrollTime = from.m_scrollTime;
+   m_autoScrollTime = from.m_autoScrollTime;
+   m_autoScrollDelay = from.m_autoScrollDelay;
+@@ -543,6 +544,20 @@ std::string CGUITextBox::GetDescription() const
+   return GetText();
+ }
+ 
++void CGUITextBox::QueueAnimation(ANIMATION_TYPE animType)
++{
++  CGUIControl::QueueAnimation(animType);
++  // Window-open is queued once per opening, after visibility and focus initialization.
++  if (animType != ANIM_TYPE_WINDOW_OPEN || !m_resetOnLoad)
++    return;
++
++  m_offset = 0;
++  m_scrollOffset = 0;
++  m_scrollSpeed = 0;
++  m_lastRenderTime = 0;
++  ResetAutoScrolling();
++}
++
+ void CGUITextBox::UpdateVisibility(const CGUIListItem *item)
+ {
+   // we have to update the page control when we become visible
+diff --git a/xbmc/guilib/GUITextBox.dox b/xbmc/guilib/GUITextBox.dox
+index aba63cae839fd626c81e2d23f26c5f7e27715231..417afd55a16a732e9e4ced7fd300950dd0cc083f 100644
+--- a/xbmc/guilib/GUITextBox.dox
++++ b/xbmc/guilib/GUITextBox.dox
+@@ -26,6 +26,7 @@ can choose the position, size, and look of the text.
+    <pulseonselect></pulseonselect>
+    <pagecontrol>13</pagecontrol>
+    <scrolltime>200</scrolltime>
++   <resetonload>true</resetonload>
+    <autoscroll delay="3000" time="1000" repeat="10000">!Control.HasFocus(13)</autoscroll>
+    <label>Text to display goes here [CR] next line...</label>
+    <align>center</align>
+@@ -48,6 +49,7 @@ important, as xml tags are case-sensitive.
+ | shadowcolor   | Specifies the color of the drop shadow on the text. In **AARRGGBB** format, or a name from the [colour theme](http://kodi.wiki/view/Colour_Themes).
+ | pagecontrol   | Specifies the <b>`<id>`</b> of the page control used to control this textbox. The page control can either be a \ref Spin_Control "Spin Control" or a \ref Scroll_Bar_Control "Scroll Bar Control".
+ | scrolltime    | The time (in ms) to scroll from one item to another. By default, this is *200ms*. The list will scroll smoothly from one item to another as needed. Set it to zero to disable the smooth scrolling.
++| resetonload   | When `true`, resets the text to the top whenever its window or dialog opens, even if the text is unchanged. Also stops any scrolling in progress and restarts the autoscroll delay and repeat animation. Applies to both manual scrolling and autoscrolling, with or without a page control. Defaults to `false`, preserving existing behaviour. This is a literal boolean, not a condition. This setting has no effect on textboxes inside a container's item layouts: `itemlayout`, `focusedlayout`, and in the EPG grid also `channellayout`, `focusedchannellayout`, `rulerlayout` and `rulerdatelayout`.
+ | align	        | possible values for text alignment: left, right, center, justify
+ | autoscroll    | Specifies the timing and conditions of any autoscrolling this textbox should have. Times are in milliseconds. The content is delayed for the given delay, then scrolls at a rate of one line per time interval until the end. If the repeat tag is present, it then delays for the repeat time, fades out over 1 second, and repeats. It does not wrap or reset to the top at the end of the scroll. You can use any [bool condition](http://kodi.wiki/view/List_of_Boolean_Conditions) to specify when autoscrolling should be allowed.
+ 
+diff --git a/xbmc/guilib/GUITextBox.h b/xbmc/guilib/GUITextBox.h
+index b0bae1fda9e88288cb6eecf9790698536af5b58b..eaa398ea12fd5dad066c959e304d85b785584efe 100644
+--- a/xbmc/guilib/GUITextBox.h
++++ b/xbmc/guilib/GUITextBox.h
+@@ -39,6 +39,7 @@ public:
+   void Process(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
+   void Render() override;
+   bool OnMessage(CGUIMessage& message) override;
++  void QueueAnimation(ANIMATION_TYPE animType) override;
+   float GetHeight() const override;
+   void SetMinHeight(float minHeight);
+ 
+@@ -48,6 +49,7 @@ public:
+   void SetWholeLines(bool wholeLines) { m_wholeLines = wholeLines; }
+ 
+   void SetPageControl(int pageControl);
++  void SetResetOnLoad(bool resetOnLoad) { m_resetOnLoad = resetOnLoad; }
+ 
+   bool CanFocus() const override;
+   void SetInfo(const KODI::GUILIB::GUIINFO::CGUIInfoLabel &info);
+@@ -109,6 +111,7 @@ protected:
+   CAnimation *m_autoScrollRepeatAnim;
+ 
+   int m_pageControl;
++  bool m_resetOnLoad{false};
+ 
+   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_info;
+ };
+diff --git a/xbmc/guilib/test/CMakeLists.txt b/xbmc/guilib/test/CMakeLists.txt
+index 20b300857c7ad1a6f78871a16c497bc335f12441..3987c295c042118c77f23c727b1ac8031b28d675 100644
+--- a/xbmc/guilib/test/CMakeLists.txt
++++ b/xbmc/guilib/test/CMakeLists.txt
+@@ -10,6 +10,7 @@ set(SOURCES TestFFmpegImage.cpp
+             TestGUIPanelContainer.cpp
+             TestGUILabel.cpp
+             TestGUIListItemLayout.cpp
++            TestGUITextBox.cpp
+             TestGUITextLayout.cpp
+             TestGUITexture.cpp
+             TestGUIWindowOnAction.cpp
+diff --git a/xbmc/guilib/test/TestGUITextBox.cpp b/xbmc/guilib/test/TestGUITextBox.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4823a9b2b0dc84615175fb303a62d48735cedb34
+--- /dev/null
++++ b/xbmc/guilib/test/TestGUITextBox.cpp
+@@ -0,0 +1,189 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ServiceBroker.h"
++#include "guilib/GUIControlGroup.h"
++#include "guilib/GUIMessage.h"
++#include "guilib/GUITextBox.h"
++#include "guilib/GUIWindow.h"
++#include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/test/TestGUIStubs.h"
++
++#include <memory>
++#include <tuple>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++class TestTextBox : public CGUITextBox
++{
++public:
++  explicit TestTextBox(int parentID = 0) : CGUITextBox(parentID, 1, 0, 0, 100, 100, CLabelInfo{}) {}
++
++  void SetLongText()
++  {
++    const vecText line{'t', 'e', 'x', 't'};
++    m_lines.assign(40, CGUIString(line.begin(), line.end(), true));
++  }
++
++  void SetScrolledState()
++  {
++    m_offset = 5;
++    m_scrollOffset = 45;
++    m_scrollSpeed = 0.05f;
++    m_lastRenderTime = 1000;
++    m_autoScrollDelayTime = 4000;
++    if (m_autoScrollRepeatAnim)
++      m_autoScrollRepeatAnim->QueueAnimation(ANIM_PROCESS_NORMAL);
++  }
++
++  void ExpectReset() const
++  {
++    EXPECT_EQ(0u, m_offset);
++    EXPECT_FLOAT_EQ(0, m_scrollOffset);
++    EXPECT_FLOAT_EQ(0, m_scrollSpeed);
++    EXPECT_EQ(0u, m_lastRenderTime);
++    EXPECT_EQ(0u, m_autoScrollDelayTime);
++    if (m_autoScrollRepeatAnim)
++    {
++      EXPECT_EQ(ANIM_PROCESS_NONE, m_autoScrollRepeatAnim->GetProcess());
++      EXPECT_EQ(ANIM_PROCESS_NONE, m_autoScrollRepeatAnim->GetQueuedProcess());
++    }
++  }
++
++  void ExpectScrolledState() const
++  {
++    EXPECT_EQ(5u, m_offset);
++    EXPECT_FLOAT_EQ(45, m_scrollOffset);
++    EXPECT_FLOAT_EQ(0.05f, m_scrollSpeed);
++    EXPECT_EQ(1000u, m_lastRenderTime);
++    EXPECT_EQ(4000u, m_autoScrollDelayTime);
++    if (m_autoScrollRepeatAnim)
++      EXPECT_EQ(ANIM_PROCESS_NORMAL, m_autoScrollRepeatAnim->GetQueuedProcess());
++  }
++};
++
++class TestWindow : public CGUIWindow
++{
++public:
++  TestWindow() : CGUIWindow(5000, "") { DynamicResourceAlloc(false); }
++  bool IsSoundEnabled() const override { return false; }
++};
++
++class TestGUITextBoxWindow : public testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    m_previousWinSystem = CServiceBroker::GetWinSystem();
++    m_previousGUI = CServiceBroker::GetGUI();
++    CServiceBroker::RegisterWinSystem(&m_winSystem);
++    m_gui = std::make_unique<KODI::GUILIB::TEST::CTestGUIComponent>(
++        KODI::GUILIB::TEST::CTestGUIComponent::InfoManager::WITH);
++  }
++
++  void TearDown() override
++  {
++    m_gui.reset();
++    CServiceBroker::RegisterGUI(m_previousGUI);
++    CServiceBroker::RegisterWinSystem(m_previousWinSystem);
++  }
++
++private:
++  KODI::GUILIB::TEST::CTestWinSystem m_winSystem;
++  CWinSystemBase* m_previousWinSystem{nullptr};
++  CGUIComponent* m_previousGUI{nullptr};
++  std::unique_ptr<KODI::GUILIB::TEST::CTestGUIComponent> m_gui;
++};
++
++enum class ResetOnLoad
++{
++  Default,
++  Disabled,
++  Enabled,
++};
++
++class TestGUITextBox : public testing::TestWithParam<std::tuple<ResetOnLoad, bool>>
++{
++protected:
++  void Configure(CGUITextBox& textbox) const
++  {
++    const auto [resetOnLoad, autoScroll] = GetParam();
++    if (resetOnLoad != ResetOnLoad::Default)
++      textbox.SetResetOnLoad(resetOnLoad == ResetOnLoad::Enabled);
++    if (autoScroll)
++      textbox.SetAutoScrolling(3000, 200, 5000);
++  }
++};
++} // namespace
++
++TEST_P(TestGUITextBox, ReopeningCachedWindowResetsScrollingOnlyWhenEnabled)
++{
++  CGUIControlGroup group;
++  auto* textbox = new TestTextBox;
++  group.AddControl(textbox);
++  Configure(*textbox);
++
++  // Reuse the same control without changing its text or freeing resources.
++  for (int open = 0; open < 2; ++open)
++  {
++    textbox->SetScrolledState();
++    group.SetInitialVisibility();
++    group.QueueAnimation(ANIM_TYPE_WINDOW_OPEN);
++    if (std::get<0>(GetParam()) == ResetOnLoad::Enabled)
++      textbox->ExpectReset();
++    else
++      textbox->ExpectScrolledState();
++  }
++}
++
++TEST_P(TestGUITextBox, ClonePreservesResetOnLoadSetting)
++{
++  TestTextBox original;
++  Configure(original);
++  original.SetLongText();
++  std::unique_ptr<CGUITextBox> clone(original.Clone());
++
++  clone->Scroll(20);
++  ASSERT_TRUE(clone->GetCondition(CONTAINER_HAS_PREVIOUS, 0));
++  clone->SetInitialVisibility();
++  clone->QueueAnimation(ANIM_TYPE_WINDOW_OPEN);
++  EXPECT_EQ(std::get<0>(GetParam()) != ResetOnLoad::Enabled,
++            clone->GetCondition(CONTAINER_HAS_PREVIOUS, 0));
++}
++
++INSTANTIATE_TEST_SUITE_P(ManualAndAutoScroll,
++                         TestGUITextBox,
++                         testing::Combine(testing::Values(ResetOnLoad::Default,
++                                                          ResetOnLoad::Disabled,
++                                                          ResetOnLoad::Enabled),
++                                          testing::Bool()));
++
++TEST_F(TestGUITextBoxWindow, VisibilityRefreshPreservesScrollingButReopeningResets)
++{
++  auto* window = new TestWindow;
++  ASSERT_TRUE(CServiceBroker::GetGUI()->GetWindowManager().Add(window));
++  auto* textbox = new TestTextBox(5000);
++  textbox->SetResetOnLoad(true);
++  textbox->SetAutoScrolling(3000, 200, 5000);
++  window->AddControl(textbox);
++  CGUIMessage init(GUI_MSG_WINDOW_INIT, 0, 0);
++  ASSERT_TRUE(window->OnMessage(init));
++  textbox->SetScrolledState();
++
++  // Plugin refresh repeats visibility initialization without reopening the window.
++  window->SetInitialVisibility();
++  window->SetInitialVisibility();
++  textbox->ExpectScrolledState();
++
++  CGUIMessage deinit(GUI_MSG_WINDOW_DEINIT, 0, 0);
++  ASSERT_TRUE(window->OnMessage(deinit));
++  ASSERT_TRUE(window->OnMessage(init));
++  textbox->ExpectReset();
++}

@@ -50,7 +50,7 @@ struct libinput
   int fd;
   std::thread::id owner;
   std::atomic<bool> wrongThread{false};
-  unsigned ready=0, delivered=0;
+  unsigned ready=0, delivered=0, cancelled=0;
   libinput_event item;
   std::vector<int> transitions;
   std::binary_semaphore entered{0}, proceed{0}, resumed{0}, complete{0};
@@ -78,7 +78,11 @@ libinput_event* libinput_get_event(libinput* li)
   return &li->item;
 }
 void libinput_event_destroy(libinput_event* ev) { ev->id=0; }
-void libinput_suspend(libinput* li) { li->record(1); }
+void libinput_suspend(libinput* li)
+{
+  assert(li->cancelled==li->transitions.size()/2+1);
+  li->record(1);
+}
 int libinput_resume(libinput* li) { li->record(0); return 0; }
 
 class CLibInputHandler
@@ -86,6 +90,8 @@ class CLibInputHandler
 public:
   libinput* m_li;
   @MEMBERS@
+  CLibInputHandler* m_keyboard=this;
+  void CancelKey() { assert(m_li->owner==std::this_thread::get_id()); ++m_li->cancelled; }
   std::atomic<bool> m_bStop{false};
   void Process();
   @EXTRA@
@@ -138,6 +144,7 @@ int main()
     assert(li.complete.try_acquire_for(2s));
     owner.join();
     assert(locks.load()==before);
+    assert(li.cancelled==32);
     assert(li.delivered==4097 && li.item.id==0 && li.transitions.size()==64);
     for (unsigned i=0;i<64;++i) assert(li.transitions[i]==int(1-i%2));
     close(li.fd);

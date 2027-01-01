@@ -39,6 +39,25 @@ static double next(struct dvbridge_scene_map *s, bool cut, unsigned scene, unsig
 int main(void)
 {
     const unsigned bound = dvbridge_scene_map_peak_code(1000.0f);
+    /* A measured peak can reach the end of PQ even when there is no static peak to use. */
+    {
+        struct dvbridge_scene_map s;
+        dvbridge_scene_map_reset(&s);
+        struct dvbridge_scene_map_picture p = {.measured = true, .refresh = true, .max_pq = 4095,
+                                               .shown_max_pq = 4095, .own_max_pq = 4095};
+        float out = 0.0f;
+        check(dvbridge_scene_map_next(&s, &p, &out) && out == 1.0f && !s.at_peak,
+              "the top PQ code keeps its measurement without a static peak");
+        p.static_peak = 10000.0f;
+        check(dvbridge_scene_map_next(&s, &p, &out) && out == 1.0f && s.at_peak,
+              "the top PQ code uses a declared peak of 10000 cd/m2");
+        p.static_peak = 0.0f;
+        p.max_pq = p.shown_max_pq = p.own_max_pq = 2400;
+        p.rise = p.fall = 1.0f;
+        p.seconds = 1.0f / 60.0f;
+        check(dvbridge_scene_map_next(&s, &p, &out) && out == 2400.0f / 4095.0f && !s.at_peak,
+              "a cut to a measured scene drops the old peak immediately");
+    }
     /* nothing set: the same bytes, whatever the brightest of the picture and the time since the one before */
     {
         struct dvbridge_scene_map a, b;

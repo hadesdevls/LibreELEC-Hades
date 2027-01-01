@@ -103,9 +103,15 @@ check('suspended-eld-kept-as-said', re.search(
       r'm_extSuspendedChanges\.Eld\(msg->data\[0\] == DEVICE_CHANGE_ELD_AS_LISTED\);\s+else\s+'
       r'm_extSuspendedChanges\.Device\(\);', reset) is not None,
       'while suspended, an ELD event is not kept with whether it is as listed, or another change not as a device change')
+# (3.1: the same is done for a display that is back, for Kodi's own INIT, which always lists, and for "Start the sound
+# again", which closes the output for a moment)
+opened = block(ae, ae.index('void CActiveAE::OpenSuspended(bool listed)'))
 check('reset-lists-again-only-where-changed', re.search(
-      r'if \(!displayReset \|\| m_extSuspendedChanges\.ListAgain\(\)\)\s+\{\s+m_controlPort\.PurgeOut\(CActiveAEControl'
-      r'Protocol::DEVICECHANGE\);', reset) is not None and 'm_extSuspendedChanges.Reset();' in reset,
+      r'if \(!listed \|\| m_extSuspendedChanges\.ListAgain\(\)\)\s+\{\s+m_controlPort\.PurgeOut\(CActiveAEControl'
+      r'Protocol::DEVICECHANGE\);', opened) is not None and 'm_extSuspendedChanges.Reset();' in opened and
+      re.search(r'case CActiveAEControlProtocol::DISPLAYRESET:\s+if \(m_extSuspended\)\s+return;\s+CLog::[^;]+;\s+'
+                r'OpenSuspended\(true\);\s+return;\s+case CActiveAEControlProtocol::INIT:\s+m_extSuspended = false;\s+'
+                r'OpenSuspended\(false\);', reset) is not None,
       'the display back does not list the outputs exactly where something changed')
 check('eld-event-elsewhere-a-device-change', 'void CActiveAE::EldChange(bool asListed, bool away)' in ae and re.search(
       r'm_controlPort\.SendOutMessage\(CActiveAEControlProtocol::DEVICECHANGE, &mark, sizeof\(mark\)\);', ae) is not None,
@@ -127,10 +133,11 @@ check('kept-events-listed-all-the-same', re.search(
       r'const bool list =\s+then == INTERNAL::CEldAway::Then::LIST_AGAIN \|\| m_extDeviceChangePace\.Due\(\);\s+'
       r'switch \(m_extDeviceChangePace\.Event', play) is not None,
       'an output opened again alone covers the events that were kept for a listing')
-check('waited-eld-told-to-the-loss', re.search(
-      r'if \(m_extEldAway\.Waiting\(\)\)\s+m_extSuspendedChanges\.Eld\(false\);\s+m_extEldAway\.End\(\);', play) is not None and
+waited = r'if \(m_extEldAway\.Waiting\(\)\)\s+m_extSuspendedChanges\.Eld\(false\);\s+m_extEldAway\.End\(\);'
+lost, again = (play[play.rindex('CActiveAEControlProtocol::%s:' % c):][:900] for c in ('DISPLAYLOST', 'STARTAGAIN'))
+check('waited-eld-told-to-the-loss', all(re.search(waited, one.split('UnconfigureSink();')[0]) for one in (lost, again)) and
       re.search(r'msg->data\[0\] == DEVICE_CHANGE_ELD_WAIT_OVER\)\s+return;', reset) is not None,
-      'a display lost during the wait for an ELD forgets that it is away, or the end of the wait is taken for a change')
+      'a display lost during the wait for an ELD, or the sound started again, forgets that it is away, or the end of the wait is taken for a change')
 
 print('DEVCHANGE-SRC PASSED' if fails == 0 else 'DEVCHANGE-SRC FAILED')
 sys.exit(1 if fails else 0)

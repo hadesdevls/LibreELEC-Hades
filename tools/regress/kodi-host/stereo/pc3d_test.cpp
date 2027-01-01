@@ -21,7 +21,7 @@
 //    what the display's SCDC says, and where QueueLinkDepth() and LookForDeepLock() hold the mode at 8 bits
 //  - a 3D Dolby Vision video in the player information: no choice of native output, the reason "stereo", the label
 //    of the choice as the settings say, the line of the log (in the source)
-//  - "How 3D video goes out" at Automatic for each display (Stereo3DVideo.h): SDR until Check this setup found HDR in
+//  - "3D video output" at Automatic for each display (Stereo3DVideo.h): SDR until Check picture and sound found HDR in
 //    3D on the display, HDR where it did; BT.2020 asked for; told once a display; the three states in the player
 //    information; each display by its own key (DisplayModeMemory.h), another's never taken; where Kodi reads and
 //    keeps it (in the source)
@@ -155,8 +155,27 @@ void Atmos()
             AudioBadge("dtshd_ma", "", 8) == "DTS-HD MA 7.1",
         "no Atmos: as before, passed through or decoded");
   const std::string win = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
-  check(Has(win, "AudioBadge(audio.codecName, bed, audio.channels, info[\"hades.audio.path\"] == \"pcm\");"),
-        "the player information: decoded where the sound goes out as PCM");
+  const std::string publish = Body(win, "void CWinSystemGbmGLESContext::PublishPlayerInfo(");
+  check(Has(publish, "const auto& audio = sound.track;\n"
+                     "    const auto badge = [&](const SoundWords& words)\n"
+                     "    {\n"
+                     "      return AudioBadge(audio.codecName,\n"
+                     "                        sound.presentation.objects ? sound.presentation.bedName : \"\",\n"
+                     "                        audio.channels, info[\"hades.audio.path\"] == \"pcm\",\n"
+                     "                        LayoutSaid(audio.channels, audio.channelLayout), words);\n"
+                     "    };\n"
+                     "    if (sound.ready)\n"
+                     "    {\n"
+                     "      info[\"hades.sum.abadge\"] =\n"
+                     "          badge({CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66052),\n"
+                     "                 EstuaryWord(52243, \"objects\")});\n") &&
+            Has(publish, "      info[\"hades.sum.abadge.en\"] = badge({});\n    }\n"),
+        "the player information: ready track, bed only with objects, decoded when the output is PCM");
+  // (3.1) the layout that the stream says, not the usual one of its number
+  check(AudioBadge("pcm_s16le", "", 3, true, "3.0") == "PCM 3.0" && AudioBadge("dtshd_ma", "", 6, false, "6.0") == "DTS-HD MA 6.0" &&
+            AudioBadge("truehd_atmos", "", 7, true, "7.0") == "TrueHD 7.0, no Atmos" && AudioBadge("pcm_s16le", "", 3) == "PCM 2.1",
+        "the layout is the one that the stream says; by the number where it says none");
+  check(AudioBadge("truehd_atmos", "7.1.2", 8, false, "7.1") == "TrueHD Atmos 7.1.2 + objects", "the bed goes first");
 }
 
 void Gamepad()
@@ -182,8 +201,14 @@ void Info3D()
 {
   const std::string win = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
   const std::string available = Body(win, "bool DVBRIDGE::OutputChoiceAvailable(OutputChoice choice)");
-  check(Has(available, "return choice == OutputChoice::AUTOMATIC || (!StreamIs3D() && NativeOutputAvailable());") &&
-            Has(available, "if (StreamIs3D() && (NativeChoice(choice) || choice == OutputChoice::HDR10PLUS))\n    return false;"),
+  const std::string why = Body(win, "DVBRIDGE::OutputDenied DVBRIDGE::WhyNoOutput(OutputChoice choice)");
+  const std::string denied = Body(Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"),
+                                  "constexpr OutputDenied OutputDeniedBy(OutputChoice choice, const OutputFacts& f)");
+  check(Has(available, "return WhyNoOutput(choice) == OutputDenied::NONE;") && Has(why, "facts.stereo = StreamIs3D();") &&
+            Has(why, "return OutputDeniedBy(choice, facts);") &&
+            Has(denied, "if (choice == OutputChoice::AUTOMATIC || (!f.stereo && f.native))\n      return OutputDenied::NONE;") &&
+            Has(denied, "if (f.stereo && (choice == OutputChoice::DOLBY_VISION || choice == OutputChoice::MEASURED ||\n"
+                        "                   choice == OutputChoice::HDR10PLUS))\n    return OutputDenied::STEREO;"),
         "OutputChoiceAvailable(): no choice of native output for a 3D video");
   const std::string opened = Body(win, "void DVBRIDGE::VideoStreamOpened(const CDVDStreamInfo& stream)");
   check(Has(opened, "g_dvStreamStereo = KODI::UTILS::STEREO3D::IsStereo(stream.stereo_mode);"),

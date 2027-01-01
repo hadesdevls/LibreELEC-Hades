@@ -6,7 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
-// sdr_gamut_test: an SDR video in the gamut that "SDR videos: gamut of the output" asks for
+// sdr_gamut_test: an SDR video in the gamut that "SDR videos: output gamut" asks for
 // (videoscreen.hadessdrgamut, KODI::UTILS::SDRWIDE of utils/SdrWide.h), and the conversion that Kodi's shaders draw it
 // into that container with (CConvertMatrix of ConversionMatrix.cpp, with the exponent of
 // SDRWIDE::ConversionAloneGamma() that YUV2RGBShaderGLES takes): which pictures it is about, which container each value

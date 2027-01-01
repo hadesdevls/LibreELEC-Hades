@@ -41,7 +41,7 @@ MUTANTS = [
        '            m->sent.ahead_max_pq[m->sent.ahead_n++] = code(m->kept[j].max) < 2081 ? 2081 : code(m->kept[j].max);')],
      'scenes', '-', 'each picture measured ahead told by its own brightest, not by the brightest of the scene up to it'),
     ('cuts-given-next-picture', 'tools/dvbridge/dvbridge_measured.c',
-     [('    while (m->given_n && m->given[0] <= p->pts + 1e-6 * fabs(p->pts) + 1e-9) {',
+     [('    while (m->given_n && m->given[0] <= p->pts) {',
        '    while (m->given_n) {')],
      'cuts', '-', 'a cut given starts its scene on the next picture that goes into one, whatever its time (as before)'),
     ('cuts-one-kept', 'tools/dvbridge/dvbridge_measured.c',

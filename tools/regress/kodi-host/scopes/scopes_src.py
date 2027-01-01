@@ -70,6 +70,7 @@ GL = code(read(VR + 'HadesScopesGL.cpp'))
 RM = read(VR + 'RenderManager.cpp')
 WS = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
 DLG = read('xbmc/dialogs/GUIDialogHadesScopes.cpp')
+SOUND = read('xbmc/dialogs/GUIDialogHadesScopesSound.cpp')
 HPK = read('xbmc/settings/HadesProfilesKodi.cpp')
 PANEL = read('addons/skin.estuary/xml/DialogPlayerProcessInfo.xml')
 # (the words that the dialog draws itself, or offers to the window of a skin)
@@ -115,8 +116,12 @@ need(len(taps_out) == 1 and re.search(
     r'  if \(presented\)\n    ServiceVideoCaptures\(\);\n#ifdef HAVE_DVBRIDGE\n(?:  //[^\n]*\n)*'
     r'  if \(presented && HADES_SCOPES::IsActive\(\)\)\n  \{\n'
     r'    const SPresent& frame = m_Queue\[m_presentsource\];\n'
-    r'    HADES_SCOPES::TapOutput\(\*m_pRenderer, frame\.serial, m_discardedThrough\.load\(std::memory_order_relaxed\),\n'
-    r' +frame\.pts == DVD_NOPTS_VALUE \? -1\.0 : frame\.pts / DVD_TIME_BASE\);\n  \}\n#endif\n',
+    r'    const auto measure = \[renderer = m_pRenderer, serial = frame\.serial,\n'
+    r' +boundary = m_discardedThrough\.load\(std::memory_order_relaxed\),\n'
+    r' +seconds = frame\.pts == DVD_NOPTS_VALUE \? -1\.0 : frame\.pts / DVD_TIME_BASE\]\n'
+    r'    \{ HADES_SCOPES::TapOutput\(\*renderer, serial, boundary, seconds\); \};\n(?:    //[^\n]*\n)*'
+    r'    auto\* window = dynamic_cast<[^\n]*\n'
+    r'    if \(!window \|\| !window->MeasureWithMenus\(measure\)\)\n      measure\(\);\n  \}\n#endif\n',
     RM) is not None,
      'the output measured after the captures of the video, before anything is drawn over it, behind IsActive()')
 TAP_IN = (r'  if \(HADES_SCOPES::IsActive\(\) && layer\.stereo == 0 &&\n'
@@ -135,7 +140,7 @@ ALLOWED = {
     'RenderManager.cpp': {'IsActive', 'Drawing', 'Prepare', 'TapOutput'},
     'WinSystemGbmGLESContext.cpp': {'IsActive', 'TapInput', 'TapAside', 'AsideAsk', 'AsidePicture', 'Compare', 'Signal', 'Transfer',
                                     'Primaries', 'CurveLight', 'FrameTimed', 'FramesForgotten', 'FilmFrame', 'OutputSource',
-                                    'Due', 'DrawnOver', 'Leaves', 'Delivered'},
+                                    'Due', 'DrawnOver', 'Leaves', 'CountForCommit', 'Delivered'},
     'LinuxRendererGLES.cpp': {'IsActive', 'TapKodiInput', 'InputSource'},
 }
 LR = read(VR + 'LinuxRendererGLES.cpp')
@@ -153,11 +158,22 @@ for top, _, files in os.walk(os.path.join(K, 'xbmc')):
                 others.append(f + ' (' + ' '.join(sorted(taps)) + ')')
 need(not others, 'no other caller of the measures: ' + ' '.join(others))
 OPEN = body(SERVICE, 'static void OpenFor(Holder who)')
-need(SERVICE.count('g_active = true;') == 1 and 'g_active = true;' in OPEN and SERVICE.count('OpenFor(') == 3 and
-     'OpenFor(DIALOG);' in body(SERVICE, 'void Open()') and 'OpenFor(AFAR);' in body(SERVICE, 'void OpenAfar()'),
-     'the atomic set only where the dialog opens it, or a phone that looks at it (3.0)')
+need(SERVICE.count('g_active = true;') == 1 and 'g_active = true;' in OPEN and SERVICE.count('OpenFor(') == 5 and
+     'OpenFor(DIALOG);' in body(SERVICE, 'void Open()') and 'OpenFor(AFAR);' in body(SERVICE, 'void OpenAfar()') and
+     '  if (s_rooms++ == 0)\n    OpenFor(ROOM);\n' in body(SERVICE, 'void OpenRoom()') and
+     '  OpenFor(SCENE);\n' in body(SERVICE, 'void OpenForScene()'),
+     'the atomic set only where the dialog opens it, a phone that looks at it (3.0), the screen of the room of the '
+     'speakers or the picture of a scene (3.1)')
 tap = body(SERVICE, 'void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, double seconds)')
 store = 'm_discardedThrough.store(m_addSerial, std::memory_order_relaxed);'
+# The scheduler already owns the queue lock. Only the analyzer needs the atomic snapshot.
+reset = re.compile(r'^( +)m_queueBoundary = m_addSerial;\n\1' + re.escape(store), re.M)
+move = body(RM, 'void CRenderManager::FrameMove()')
+need(RM.count('m_queueBoundary') == 4 and len(reset.findall(RM)) == 3 and
+     'uint64_t m_queueBoundary = 0;' in read(VR + 'RenderManager.h') and
+     'current.serial > m_queueBoundary &&' in body(RM, 'void CRenderManager::PrepareNextRender()') and
+     0 <= move.find('std::unique_lock lock2(m_presentlock);') < move.find('PrepareNextRender();'),
+     'the locked scheduler and the analyzer see the same three queue boundaries')
 need(RM.count('m_discardedThrough') == 4 and
      'std::atomic<uint64_t> m_discardedThrough{0};' in read(VR + 'RenderManager.h') and
      all(store in body(RM, sig) for sig in ('bool CRenderManager::Configure()',
@@ -174,8 +190,10 @@ need(re.search(r'  if \(!s\.open\)\n  \{\n(?:    //[^\n]*\n)*    LetGo\(s\);\n  
                r'    s\.asideRelease = nullptr;\n  \}\n  g_active = false;\n\}', SERVICE) is not None,
      'closed: the next frame lets go of all of it (the pictures drawn aside too), and the atomic goes back to false')
 close = body(SERVICE, 'static void CloseFor(Holder who)')
-need(SERVICE.count('CloseFor(') == 3 and 'CloseFor(DIALOG);' in body(SERVICE, 'void Close()') and
+need(SERVICE.count('CloseFor(') == 5 and 'CloseFor(DIALOG);' in body(SERVICE, 'void Close()') and
      'CloseFor(AFAR);' in body(SERVICE, 'void CloseAfar()') and
+     '  if (s_rooms > 0 && --s_rooms == 0)\n    CloseFor(ROOM);\n' in body(SERVICE, 'void CloseRoom()') and
+     '  CloseFor(SCENE);\n' in body(SERVICE, 'void CloseForScene()') and
      's.drawer.Stop();' in close and re.search(r'IsProcessThread\(\)\)\n    LetGo\(s\);', close) is not None,
      'Close(): its thread stopped, its GL objects let go on the render thread')
 need(SERVICE.count('std::thread(') == 1, 'one thread of its own')
@@ -287,7 +305,9 @@ need(0 <= fsw.find('CGUIDialogHadesScopes::Dismiss(true)') <
      '... and the full screen video asks it before it does anything with one')
 need(re.search(r'DVBridge|RenderManager|WinSystemGbm|SetHDR|SetVideoSettings|SetRenderViewMode|dvbridge_', code(DLG))
      is None, 'the dialog has nothing of the bridge, the renderer or the signal')
-need('texture->UploadFromMemory(' in DLG and 'CGUITexture::DrawQuad(' in DLG and re.search(r'\bgl[A-Z]\w*\(', code(DLG)) is None,
+PICTURES = read('xbmc/dialogs/HadesPictures.h')
+need('m_texture->UploadFromMemory(' in PICTURES and 'CGUITexture::DrawQuad(' in PICTURES and 'CGUITexture::DrawQuad(' in DLG and
+     re.search(r'\bgl[A-Z]\w*\(', code(DLG + PICTURES)) is None,
      'the dialog draws its pictures with the GUI')
 render = body(DLG, 'void CGUIDialogHadesScopes::Render()')
 need(0 <= render.find('m_marks.Draw(m_video,') < render.find('CGUIDialog::Render();') < render.find('DrawLight('),
@@ -295,20 +315,53 @@ need(0 <= render.find('m_marks.Draw(m_video,') < render.find('CGUIDialog::Render
 light = ' '.join(body(DLG, 'void CGUIDialogHadesScopes::DrawLight(').split())
 drawer = ' '.join(body(SERVICE, 'void Draw(const std::pair<Pass, Context>& item').split())
 need('if (!BothLights()) { m_film.Draw(where, Faded(FILM, alpha)); m_display.Draw(where, Faded(SCREEN, alpha)); return; }' in light and
-     'return m_film.texture && m_display.texture;' in read('xbmc/dialogs/GUIDialogHadesScopes.h') and
+     'return m_film.Made() && m_display.Made();' in read('xbmc/dialogs/GUIDialogHadesScopes.h') and
      'RowsOfLight(h, in != nullptr);' in drawer and 'DrawShape(made->display, ShapeOf(out, c.output, s.scale, w), !in,' in drawer and
      'BothLights() ? static_cast<float>(LIGHT_SIDE) : 1.0f' in body(DLG, 'void CGUIDialogHadesScopes::DrawTicks('),
      '(3.0) a light that is alone stands on the foot of its graph, and has all of it')
 words = ' '.join(body(DLG, 'void CGUIDialogHadesScopes::Words()').split())
-need('const bool untold = (m_view == View::ALL || Shape() == Size::SMALL) && (!measured || s.late);' in words and
-     0 < words.find(': untold ? Sentence()') < words.find('m_hintUntil && Shape() != Size::SMALL ?'),
+need('const bool untold = waiting || ((m_view == View::ALL || Shape() == Size::SMALL) && !measured);' in words and
+     0 < words.find(': untold ? Sentence()') < words.find(': m_paint && measured') <
+     words.find('m_hintUntil && Shape() != Size::SMALL ?') and
+     'if (measured && !waiting && !s.clippingPending)' in words and
+     'Set("hades.scopes.say", waiting ? std::string() : Sentence());' in words and
+     'm_shown.outStats.valid && !m_shown.late && !m_shown.clippingPending)' in render,
      '(3.0) also the views without its sentence say that nothing is measured')
 heads = re.findall(r'<control type="label">((?:(?!</control>).)*?INFO\[Window\.Property\(hades\.scopes\.(?:brightest|averages)\)\](?:(?!</control>).)*?)</control>',
                    read('system/hades/scopes/DialogHadesScopes.xml'), re.S)
-need(sum('<itemgap>' not in h and 'IsEmpty(Window.Property(hades.scopes.figures))' in h for h in heads) == 2 and
+FIGURES = '!String.IsEmpty(Window.Property(hades.scopes.figures))'
+need(len(heads) == 3 and all('<itemgap>' not in h and FIGURES in h for h in heads) and
      'filmPeak >= 0.0' in body(DLG, 'void CGUIDialogHadesScopes::Numbers()'), '(3.0) no heading without its figure')
-need('player->GetSubtitleVisible()' in body(DLG, 'bool CGUIDialogHadesScopes::MakesRoom() const'),
-     'it leaves the place of the subtitles free')
+
+
+def alone(control, shown):
+    """The words written in the window itself (a colour space, a channel, the average) that are seen with no graph."""
+    found = []
+    for one in control.findall('control'):
+        here = shown + [v.text for v in one.findall('visible')]
+        words_here = ''.join(v.text or '' for v in one.findall('label'))
+        if (words_here in ('BT.709', 'P3', 'BT.2020') or re.search(r'scopes\.(light|red|green|blue|averages)\)', words_here)) and \
+                not any(FIGURES in v for v in here):
+            found.append(words_here)
+        found += alone(one, here)
+    return found
+
+
+window = ET.fromstring(read('system/hades/scopes/DialogHadesScopes.xml'))
+need('P3' in read('system/hades/scopes/DialogHadesScopes.xml') and alone(window.find('controls'), []) == [],
+     f'(3.1) no names of a graph before there is one: {alone(window.find("controls"), [])}')
+need('s.filmPeak = m_film.Peak(true);' in code(SERVICE) and code(SERVICE).count('m_film.Peak(true)') == 1,
+     'the film peak is read once, including a measured zero')
+room = ' '.join(code(body(DLG, 'bool CGUIDialogHadesScopes::MakesRoom(const CRect& gui) const')).split())
+around = ' '.join(code(body(DLG, 'CGUIDialogHadesScopes::Area CGUIDialogHadesScopes::Around() const')).split())
+need('{ const auto player = Player(); if (player && player->GetSubtitleCount() > 0 && player->GetSubtitleVisible()) '
+     'return true;' in room, 'it leaves the place of the subtitles free')
+need('if (windows.IsWindowActive(WINDOW_DIALOG_VIDEO_OSD)) return true;' in room and
+     'const auto* bar = windows.GetDialog(WINDOW_DIALOG_SEEK_BAR); '
+     'return bar && bar->IsDialogRunning() && bar->IsVisible() && '
+     'bar->GetRenderRegion().y2 > gui.y1 + 0.6f * gui.Height();' in room and
+     'const Canvas canvas = CanvasOf(); return canvas.Rows(m_video, inset, MakesRoom(canvas.gui));' in around,
+     'the video controls and subtitles reserve space on the same fitted screen as the graphs')
 
 # ---- its window, key and button
 ids = read('xbmc/guilib/WindowIDs.h')
@@ -354,7 +407,7 @@ graphs = [int(i) for i in re.findall(r'\d+', re.search(r'PLACES\{\{(.*?)\}\};', 
 need(fb != '' and len(graphs) == 16 and all('id="%d"' % i in fb for i in graphs),
      'the window of every skin, with its four graphs, each in its four places')
 shown_words = set(re.findall(r'Window\.Property\(hades\.scopes\.([\w.]+)\)', fb))
-set_words = set(re.findall(r'(?:Set|SetProperty|say)\("hades\.scopes\.([\w.]+)"', DLG))
+set_words = set(re.findall(r'(?:Set|SetProperty|say)\("hades\.scopes\.([\w.]+)"', DLG + SOUND))
 set_words |= {'inside.%s.%s' % (g, whose) for whose in ('film', 'screen') for g in re.findall(r'"(\w+)"', re.search(r'GAMUTS\{([^}]*)\}', DLG).group(1))}
 controls = {'mode', 'measurement'}
 need(shown_words and not shown_words - set_words and set_words - shown_words <= controls | OWN_DRAWN,
@@ -430,15 +483,21 @@ need(re.search(r'if \(s\.cadence\.Late\(tick\.now\) != s\.saidLate\)\n\s*\{\n\s*
                r'\s*s\.drawer\.Late\(s\.saidLate\);\n\s*\}', dec) is not None and
      's.cadence.Frame(tick)' in dec and 's.saidLate = false;' in OPEN,
      'the service tells the drawer when frames are late for more than a second, and when no longer')
-need('s.late = m_late;\n    s.generation = m_shown.generation + 1;' in SERVICE and
-     re.search(r'void Late\(bool late\)\n\s*\{\n\s*std::unique_lock lock\(m_mutex\);\n\s*m_late = late;\n'
+need('  c.recovery = s.drawer.Recovery();' in SERVICE and
+     'afar.shown.late = m_late || c.recovery != Recovery();' in SERVICE and
+     's.late = m_late || c.recovery != Recovery();\n    s.generation = m_shown.generation + 1;' in SERVICE and
+     re.search(r'void Late\(bool late\)\n\s*\{\n\s*std::unique_lock lock\(m_mutex\);\n\s*if \(m_late == late\)\n\s*return;\n'
+               r'    m_late = late;\n    if \(!late\)\n    \{\n'
+               r'      m_recovery\.fetch_add\(1, std::memory_order_relaxed\);\n      return;\n    \}\n'
                r'    if \(m_afar\.shown\.late != late\)\n    \{\n      m_afar\.shown\.late = late;\n'
                r'      m_afar\.generation\+\+;\n    \}\n'
                r'\s*if \(m_shown\.late == late\)\n\s*return;\n\s*m_shown\.late = late;\n\s*m_shown\.generation\+\+;', SERVICE)
      is not None, 'the drawer keeps it in what it shows, also in a pass drawn after it')
 said = body(DLG, 'std::string CGUIDialogHadesScopes::Sentence() const')
-need(0 <= said.find('if (m_shown.late)\n    return CGUIUtils::GetHadesString(63100, 57750);') < said.find('switch (TabOf(m_view))'),
+need(0 <= said.find('if (m_shown.late && m_heldAt < 0)\n    return CGUIUtils::GetHadesString(63100, 57750);') < said.find('switch (TabOf(m_view))'),
      'the dialog says it before anything else of the picture')
+need('    case State::WAITING:\n      // (or the frames have been late since it was opened)\n      return Text(m_shown.late ? 67564 : 60780);\n' in said,
+     '... and where nothing was measured before them, that nothing is yet')
 # (3.0) one sentence of what is measured, and never of what it is worth
 need(re.search(r'if \(m_shown\.displayMaps && !m_shown\.lowLatency\)\n    return Text\(67225\);\n  if \(!m_shown\.hasInput\)\n'
                r'    return Text\(67226\);\n', said) is not None and
@@ -494,24 +553,55 @@ need('  const bool alone = PictureAlone(FrameCaptured());\n'
      '... and so is one of HDR10 over the tunnel')
 sent = code(body(WS, 'bool CWinSystemGbmGLESContext::SentPicture('))
 need('!m_dvFrame' in sent and '!m_dvBridge->Sent(sent)' in sent and 'sent.raster[0] != width' in sent and
-     sent.find('out.kind = Kind::PACKED;') < sent.find('out.kind = Kind::PLANES;') < sent.find('out.kind = Kind::PICTURE;') and
+     sent.find('out.kind = Kind::PACKED;') < sent.find('out.kind = Kind::PLANES;') < sent.rfind('out.kind = Kind::PICTURE;') and
      re.search(r'\bgl[A-Z]\w*\(', sent) is None, '... said by the window system, with no call of GL')
 # ... what is about to be lost is copied before it is, and counted only once the frame is on its way
 present = code(body(WS, 'void CWinSystemGbmGLESContext::PresentRender('))
 need(re.search(r'if \(!m_bRenderCreated\)\s+return;\n#ifdef HAVE_DVBRIDGE\n\s*struct CCount\n\s*\{\n'
-               r'\s*~CCount\(\) \{ HADES_SCOPES::Delivered\(\); \}\n\s*\} count;\n\s*struct CRefreshed\n\s*\{\n\s*CWinSystemGbmGLESContext& window;\n'
-               r'\s*~CRefreshed\(\) \{ window\.NoteRefresh\(\); \}\n\s*\} refreshed\{\*this\};\n#endif', present) is not None and
+               r'\s*bool accepted\{false\};\n\s*~CCount\(\) \{ HADES_SCOPES::Delivered\(accepted\); \}\n\s*\} count;\n\s*struct CRefreshed\n\s*\{\n\s*CWinSystemGbmGLESContext& window;\n'
+               r'\s*~CRefreshed\(\) \{ window\.NoteRefresh\(\); \}\n\s*\} refreshed\{\*this\};\n[^#]*#endif', present) is not None and
      re.search(r'HADES_SCOPES::Leaves\(\);\n\s*const bool swapped = SwapOutputBuffers\(\);', present) is not None and
-     re.search(r'if \(!ahead && swapped\)\n\s*\{\n\s*glFinish\(\);\n\s*HADES_SCOPES::Delivered\(\);\n\s*\}', present) is not None and
-     WSC.count('HADES_SCOPES::Leaves(') == 1 and WSC.count('HADES_SCOPES::Delivered(') == 2,
-     'counted once the frame is on its way, whatever way it goes; copied before the swap, and no other work before it')
+     re.search(r'if \(!ahead && swapped\)\n\s*\{\n\s*glFinish\(\);\n\s*HADES_SCOPES::CountForCommit\(\);\n\s*\}', present) is not None and
+     WSC.count('HADES_SCOPES::Leaves(') == 1 and WSC.count('HADES_SCOPES::Delivered(') == 1 and
+     WSC.count('HADES_SCOPES::CountForCommit(') == 2,
+     'one provisional GPU pass after the swap, with publication gated by acceptance')
+submit = code(body(SERVICE, 'void CountForCommit()'))
+delivery = code(body(SERVICE, 'void Delivered(bool accepted)'))
+need('s.contexts' not in submit and 's.taken->counted = id;' in submit and
+     'if (!s.taken || s.taken->counted || !s.engine)' in submit and
+     re.search(r'if \(accepted\)\s*\{\s*CountForCommit\(\);\s*if \(s.taken && s.taken->counted\)\s*'
+               r's.contexts\[\*s.taken->counted\] = std::move\(s.taken->context\);\s*\}', delivery) and
+     'else if (!s.taken->counted && s.engine)' in delivery and 's.engine->Abandon();' in delivery and
+     's.taken.reset();' in delivery and
+     re.search(r'presented = FlipDVBridgePage\(m_outputHandover, false, &flip\);\s*count.accepted = presented;', present) and
+     'count.accepted = !fellBack;' in present and 'count.accepted = PresentDVMenus(rendered);' in present and
+     present.count('count.accepted =') == 4,
+     'a rejected frame cannot reach the graph or erase an older accepted pass')
+# (3.1) an SDR video under the menus in Dolby Vision is in the picture sent only as the menus are composited: measured
+# there, over nothing but itself, and published only if the display took the frame
+menus = code(body(WS, 'bool CWinSystemGbmGLESContext::PresentDVMenus('))
+under = code(body(WS, 'void CWinSystemGbmGLESContext::DVMenusDrawSdrVideo('))
+later = code(body(WS, 'bool CWinSystemGbmGLESContext::MeasureWithMenus('))
+need('if (!m_dvMenus || !m_dvMenusSdr || m_dvMenusSdrDrawn != m_dvMenusSdrPass)\n    return false;' in later and
+     0 <= under.find('DrawSdrVideoInto(') < under.find('std::exchange(m_dvMenusMeasure, nullptr)') < under.find('measure();') and
+     re.search(r'm_dvMenusMeasuring = true;\s+measure\(\);\s+m_dvMenusMeasuring = false;', under) is not None and
+     re.search(r'if \(m_dvMenusMeasuring\)\s*\{\s*out\.kind = Kind::PICTURE;\s*'
+               r'out\.framebuffer = m_dvBridge->GetPQFramebuffer\(\);\s*out\.topFirst = true;', sent) is not None and
+     '++m_dvMenusSdrPass;\n  m_dvMenusMeasure = nullptr;' in code(body(WS, 'void CWinSystemGbmGLESContext::DVMenusUpdate()')),
+     'an SDR video under the menus in Dolby Vision measured in the picture sent, before the interface goes over it')
+need(re.search(r'glFinish\(\);\s*HADES_SCOPES::CountForCommit\(\);', menus) is not None and
+     re.fullmatch(r'(?s).*DVMenusEnd\("a frame of them could not be packed or was refused by the driver", true\);\s*'
+                  r'return false;.*return true;\s*\}?\s*', menus) is not None and menus.count('return true;') == 1,
+     '... and shown only where the display took that frame')
+need('c.lowLatency = c.displayMaps && gbm->SentLowLatency();' in code(tap),
+     'Low-Latency said from the output itself, also where nothing is drawn aside')
 need(re.search(r'HADES_SCOPES::DrawnOver\(\);\n\s*const auto target = m_dvBridge->GetPQFramebuffer\(\);',
                code(body(WS, 'bool CWinSystemGbmGLESContext::BeginDVBridgeHDROverlays('))) is not None and
      re.search(r'HADES_SCOPES::DrawnOver\(\);\n\s*glGetIntegerv\(GL_FRAMEBUFFER_BINDING, &previousFramebuffer\);',
                code(body(WS, 'void CWinSystemGbmGLESContext::CompositeGui('))) is not None,
      'the film copied before the menus are drawn over it, in the two places where they are')
 need(all(re.search(r'\{\n  if \(!IsActive\(\)\)\n    return(?: false)?;\n', body(SERVICE, sig))
-         for sig in ('bool Due()', 'static void Keep(bool over)', 'void Delivered()')) and
+         for sig in ('bool Due()', 'static void Keep(bool over)', 'void CountForCommit()', 'void Delivered(bool accepted)')) and
      '  return s.open && Decide(s);\n' in body(SERVICE, 'bool Due()') and
      'Keep(true);' in body(SERVICE, 'void DrawnOver()') and 'Keep(false);' in body(SERVICE, 'void Leaves()'),
      'each of them nothing while it is closed')
@@ -522,8 +612,9 @@ decides = body(SERVICE, 'bool Decide(Service& s)')
 need(all('  tick.%s;\n' % x in decides for x in
          ('now = NowUs()', 'periodUs = PeriodUs()', 'paused = Paused()', 'ready = s.engine->Ready()', 'picture = s.serial', 'afar = afar',
           'busy = s.engine->Busy() || s.drawer.Behind()', 'filmUs = FilmUs()', 'ahead = g_room.Ahead()',
-          'wanted = !afar || tick.now - s.passAt >= (s.drawer.AfarWants() ? AFAR_LEAST_US : AFAR_EVERY_US)')) and
-     '  const bool afar = s.drawer.m_for == AFAR;\n  if (afar && s.stoppedIn == VideoNow())\n    s.cadence.Wary();\n'
+          'wanted = !afar || tick.now - s.passAt >= (more ? AFAR_LEAST_US : AFAR_EVERY_US)')) and
+     '  const bool afar = !(who & DIALOG);\n  // (as many as a phone takes; the room of the speakers alone, one now and then)\n'
+     '  const bool more = (who & AFAR) && s.drawer.AfarWants();\n  if (afar && s.stoppedIn == VideoNow())\n    s.cadence.Wary();\n'
      in decides and '    if (afar && s.cadence.StoppedNow())\n      s.stoppedIn = VideoNow();\n' in decides and
      re.search(r'(?<!!s\.engine \|\| s\.failed\)\n    )return false;', decides[:decides.find('s.cadence.Frame(tick)')]) is None,
      'every frame told to the cadence, whoever looks: one that is not is taken for a late one; the video where it was '
@@ -732,8 +823,9 @@ need('m_pRenderer->Update(); if (!m_startSkips.FirstShown()) HADES_SCOPES::Prepa
 need('if (!s.used && !XFILE::CFile::Exists(USED_FILE)) return;' in SVC, '... only where the analyser was used once')
 need('const bool first = s.back == 1;' in SVC and 'if (!forSize && !first) s.cadence.Cost(' in SVC,
      'the first pass does not say what a pass takes')
-need(0 < SVC.find('if (s.drawer.m_for & AFAR) s.engine->WantSmall();') < SVC.find('tick.ready = s.engine->Ready();'),
+need(0 < SVC.find('if (who & AWAY) s.engine->WantSmall();') < SVC.find('tick.ready = s.engine->Ready();'),
      'the small picture has its program before a pass is made for somebody afar')
+need('constexpr unsigned AWAY = AFAR | ROOM | SCENE;' in SERVICE, '... a phone, the room of the speakers and a scene')
 
 print('SCOPES-SRC ' + ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))
 sys.exit(1 if fails else 0)

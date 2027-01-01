@@ -1,0 +1,1199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:08:49 +0000
+Subject: [PATCH] Library: tell the versions of a film by what sets them apart
+
+The list of versions says where each file comes from (UHD Blu-ray Remux,
+WEB-DL), its picture, HDR, sound, languages, length and size. What is of
+one version alone is marked apart from what all of them share.
+ListItem.VideoSource gives the source of any video, and nothing where
+the name of its file is not clear.
+---
+ .../resources/strings.po                      |   5 +
+ .../xml/DialogPlayerProcessInfo.xml           |  14 +-
+ system/hades/DialogHadesPlayerInfo.xml        |  18 +-
+ xbmc/GUIInfoManager.cpp                       |  22 +-
+ xbmc/guilib/guiinfo/GUIInfoLabels.h           |   3 +
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp          |   5 +
+ xbmc/video/CMakeLists.txt                     |   7 +-
+ xbmc/video/FileOrigin.cpp                     |  83 ++++
+ xbmc/video/FileOrigin.h                       | 404 ++++++++++++++++++
+ xbmc/video/VersionFacts.cpp                   | 156 +++++++
+ xbmc/video/VersionFacts.h                     | 125 ++++++
+ xbmc/video/dialogs/GUIDialogVideoManager.cpp  |  64 +++
+ xbmc/video/dialogs/GUIDialogVideoManager.h    |   6 +
+ 13 files changed, 907 insertions(+), 5 deletions(-)
+ create mode 100644 xbmc/video/FileOrigin.cpp
+ create mode 100644 xbmc/video/FileOrigin.h
+ create mode 100644 xbmc/video/VersionFacts.cpp
+ create mode 100644 xbmc/video/VersionFacts.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 4d5c29c323ee5a0cf74154794bdef1713121dd34..65a6f6b47b869dbad3f276dccd6953efe82d7802 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -31732,6 +31732,11 @@ msgctxt "#66052"
+ msgid "{0}, no {1}"
+ msgstr ""
+ 
++#. Where a video comes from: the disc itself, and not a copy of it. {0} is UHD Blu-ray, Blu-ray, HD DVD or DVD
++msgctxt "#66053"
++msgid "{0} disc"
++msgstr ""
++
+ #. Hades (3.1): the light on the front of a Steam Machine (System > Display): the name of the group and of its setting
+ #: system/settings/settings.xml
+ msgctxt "#66054"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index f4e8977a65b74db7ad4b3381b06a9e72b8e3f56f..f81859dedbad5aeaaea3ec26c5032a72104f0230 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -3619,10 +3619,22 @@
+ 							<aligny>center</aligny>
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFC6C9D0</textcolor>
+-							<label>$INFO[Window(Home).Property(hades.conn.from)]</label>
++							<label>$INFO[Window(Home).Property(hades.conn.from)]$INFO[VideoPlayer.VideoSource,    ]</label>
+ 							<scroll>true</scroll>
+ 							<visible>!String.IsEmpty(Window(Home).Property(hades.conn.state)) + !String.IsEmpty(Window(Home).Property(hades.conn.from))</visible>
+ 						</control>
++						<control type="label">
++							<left>24</left>
++							<top>84</top>
++							<width>520</width>
++							<height>32</height>
++							<aligny>center</aligny>
++							<font>HadesPanel</font>
++							<textcolor>FFC6C9D0</textcolor>
++							<label>$INFO[VideoPlayer.VideoSource]</label>
++							<scroll>true</scroll>
++							<visible>String.IsEmpty(Window(Home).Property(hades.conn.state)) + String.IsEmpty(Window(Home).Property(hades.conn.note)) + !String.IsEmpty(VideoPlayer.VideoSource)</visible>
++						</control>
+ 						<control type="textbox">
+ 							<left>24</left>
+ 							<top>82</top>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 2d37f7dc11eff85945a82d376d7f69d4e8f65513..e532db6bb37929a18d615a13a5b60ca17c5dae0c 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -17545,7 +17545,7 @@
+ 							<aligny>center</aligny>
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFC6C9D0</textcolor>
+-							<label>$INFO[Window(Home).Property(hades.conn.from)]</label>
++							<label>$INFO[Window(Home).Property(hades.conn.from)]$INFO[VideoPlayer.VideoSource,    ]</label>
+ 							<scroll>true</scroll>
+ 							<visible>!String.IsEmpty(Window(Home).Property(hades.conn.state)) + !String.IsEmpty(Window(Home).Property(hades.conn.from))</visible>
+ 							<align>left</align>
+@@ -17553,6 +17553,22 @@
+ 							<selectedcolor>FFFFB70F</selectedcolor>
+ 							<scrollspeed>40</scrollspeed>
+ 						</control>
++						<control type="label">
++							<left>24</left>
++							<top>84</top>
++							<width>520</width>
++							<height>32</height>
++							<aligny>center</aligny>
++							<font>HadesPanel</font>
++							<textcolor>FFC6C9D0</textcolor>
++							<label>$INFO[VideoPlayer.VideoSource]</label>
++							<scroll>true</scroll>
++							<visible>String.IsEmpty(Window(Home).Property(hades.conn.state)) + String.IsEmpty(Window(Home).Property(hades.conn.note)) + !String.IsEmpty(VideoPlayer.VideoSource)</visible>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
+ 						<control type="textbox">
+ 							<left>24</left>
+ 							<top>82</top>
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index fcb6438c1a654dcdd0c4dbc936a2424f014443af..e15f28702022fd809fb85628d256c1ab99d54bc8 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -4668,6 +4668,14 @@ constexpr std::array<InfoMap, 46> musicplayer = {{
+ ///     <p><hr>
+ ///     @skinning_v21 **[New Infolabel]** \link VideoPlayer_VideoVersionName `VideoPlayer.VideoVersionName`\endlink
+ ///   }
++///   \table_row3{   <b>`VideoPlayer.VideoSource`</b>,
++///                  \anchor VideoPlayer_VideoSource
++///                  _string_,
++///     @return Where the file that plays comes from: "UHD Blu-ray Remux"\, "Blu-ray disc"\, "WEB-DL" - empty where neither the structure of a disc nor the technical part of its name says it
++///     <p><hr>
++///     (Hades) **[New Infolabel]** \link VideoPlayer_VideoSource `VideoPlayer.VideoSource`\endlink
++///     <p>
++///   }
+ ///   \table_row3{   <b>`VideoPlayer.EpisodePart`</b>,
+ ///                  \anchor VideoPlayer_EpisodePart
+ ///                  _string_,
+@@ -4697,7 +4705,7 @@ constexpr std::array<InfoMap, 46> musicplayer = {{
+ ///
+ /// -----------------------------------------------------------------------------
+ // clang-format off
+-constexpr std::array<InfoMap, 88> videoplayer = {{
++constexpr std::array<InfoMap, 89> videoplayer = {{
+     {"title",                 VIDEOPLAYER_TITLE},
+     {"genre",                 VIDEOPLAYER_GENRE},
+     {"country",               VIDEOPLAYER_COUNTRY},
+@@ -4781,6 +4789,7 @@ constexpr std::array<InfoMap, 88> videoplayer = {{
+     {"hdrtype",               VIDEOPLAYER_HDR_TYPE},
+     {"art",                   VIDEOPLAYER_ART},
+     {"videoversionname",      VIDEOPLAYER_VIDEOVERSION_NAME},
++    {"videosource",           VIDEOPLAYER_VIDEO_SOURCE}, // Hades
+     {"hasvideoversions",      VIDEOPLAYER_HAS_VIDEOVERSIONS},
+     {"episodepart",           VIDEOPLAYER_EPISODEPART},
+     {"mediaproviders",        VIDEOPLAYER_MEDIAPROVIDERS},
+@@ -6887,6 +6896,14 @@ constexpr std::array<InfoMap, 3> container_str = {{
+ ///     (Hades) **[New Infolabel]** \link ListItem_ContentRating `ListItem.ContentRating`\endlink
+ ///     <p>
+ ///   }
++///   \table_row3{   <b>`ListItem.VideoSource`</b>,
++///                  \anchor ListItem_VideoSource
++///                  _string_,
++///     @return Where the file of the item comes from: "UHD Blu-ray Remux"\, "Blu-ray disc"\, "WEB-DL" - empty where neither the structure of a disc nor the technical part of its name says it
++///     <p><hr>
++///     (Hades) **[New Infolabel]** \link ListItem_VideoSource `ListItem.VideoSource`\endlink
++///     <p>
++///   }
+ ///   \table_row3{   <b>`ListItem.ProgramCount`</b>,
+ ///                  \anchor ListItem_ProgramCount
+ ///                  _string_,
+@@ -8351,7 +8368,7 @@ constexpr std::array<InfoMap, 3> container_str = {{
+ ///
+ /// -----------------------------------------------------------------------------
+ // clang-format off
+-constexpr std::array<InfoMap, 241> listitem_labels = {{
++constexpr std::array<InfoMap, 242> listitem_labels = {{
+     {"thumb",                         LISTITEM_THUMB},
+     {"icon",                          LISTITEM_ICON},
+     {"actualicon",                    LISTITEM_ACTUAL_ICON},
+@@ -8584,6 +8601,7 @@ constexpr std::array<InfoMap, 241> listitem_labels = {{
+     {"hasvideoversions",              LISTITEM_HASVIDEOVERSIONS},
+     {"isvideoextra",                  LISTITEM_ISVIDEOEXTRA},
+     {"videoversionname",              LISTITEM_VIDEOVERSION_NAME},
++    {"videosource",                   LISTITEM_VIDEO_SOURCE}, // Hades
+     {"hasvideoextras",                LISTITEM_HASVIDEOEXTRAS},
+     {"isdefaultvideoversionname",     LISTITEM_ISDEFAULTVIDEOVERSION_NAME},
+     {"pvrclientname",                 LISTITEM_PVR_CLIENT_NAME},
+diff --git a/xbmc/guilib/guiinfo/GUIInfoLabels.h b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+index 84b9acc0e7ce555fb36f2124adfa1181bd72f910..84a938189416486919ba221b9ebb0bd9f618a16e 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoLabels.h
++++ b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+@@ -302,6 +302,7 @@ constexpr uint32_t VIDEOPLAYER_AUDIOSTREAMCOUNT      = 295;
+ constexpr uint32_t VIDEOPLAYER_VIDEOVERSION_NAME     = 296;
+ constexpr uint32_t VIDEOPLAYER_VIDEOSTREAMCOUNT      = 297;
+ constexpr uint32_t VIDEOPLAYER_HDR_DETAIL            = 298;
++constexpr uint32_t VIDEOPLAYER_VIDEO_SOURCE          = 299; // Hades
+ 
+ // Videoplayer infobools
+ constexpr uint32_t VIDEOPLAYER_HASSUBTITLES          = 300;
+@@ -1138,6 +1139,8 @@ constexpr uint32_t LISTITEM_VIDEO_DV_PROFILE         = LISTITEM_START + 260;
+ constexpr uint32_t LISTITEM_VIDEO_HDR_TYPE_ALT       = LISTITEM_START + 261;
+ // Hades: the age rating as it is read (video/ContentRating.h)
+ constexpr uint32_t LISTITEM_CONTENT_RATING           = LISTITEM_START + 262;
++// Hades: where the file comes from (video/FileOrigin.h)
++constexpr uint32_t LISTITEM_VIDEO_SOURCE             = LISTITEM_START + 263;
+ constexpr int      LISTITEM_END                      = LISTITEM_START + 2500;
+ 
+ constexpr int      CONDITIONAL_LABEL_START           = LISTITEM_END + 1; // 37501
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index 27df95dde360c2663a0cc82d0956f2924e7bb18e..beeb7ee7eecf3fcc42b889d26ffa6c0ae7371c49 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -52,6 +52,7 @@
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ #include "video/ContentRating.h"
++#include "video/FileOrigin.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoManagerTypes.h"
+@@ -465,6 +466,10 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+                     ? tag->GetAssetInfo().GetTitle()
+                     : "";
+         return true;
++      case VIDEOPLAYER_VIDEO_SOURCE:
++      case LISTITEM_VIDEO_SOURCE:
++        value = KODI::VIDEO::ORIGIN::OfItem(*item);
++        return true;
+       case VIDEOPLAYER_LASTPLAYED:
+       case LISTITEM_LASTPLAYED:
+       {
+diff --git a/xbmc/video/CMakeLists.txt b/xbmc/video/CMakeLists.txt
+index 55a069a73039df562f900fb2fe65fd19bae445ef..be4f92aaf9e21ecc83f36885c2012e5610992a7c 100644
+--- a/xbmc/video/CMakeLists.txt
++++ b/xbmc/video/CMakeLists.txt
+@@ -4,11 +4,13 @@ set(SOURCES Bookmark.cpp
+             FilenameAttributes.cpp
+             GUIViewStateVideo.cpp
+             HadesScenes.cpp
++            FileOrigin.cpp
+             PlayerController.cpp
+             PlayerControllerActions.cpp
+             SetInfoTag.cpp
+             Teletext.cpp
+             UnwatchedInfo.cpp
++            VersionFacts.cpp
+             VideoDatabase.cpp
+             VideoDatabaseDDL.cpp
+             VideoDatabaseMigration.cpp
+@@ -28,11 +30,13 @@ set(SOURCES Bookmark.cpp
+             VideoUtils.cpp
+             ViewModeSettings.cpp)
+ 
+-set(HEADERS Bookmark.h
++set(HEADERS BackStops.h
++            Bookmark.h
+             ContentRating.h
+             ContextMenus.h
+             DiscImageProbe.h
+             Episode.h
++            FileOrigin.h
+             FilenameAttributes.h
+             GUIViewStateVideo.h
+             HadesSceneLoop.h
+@@ -45,6 +49,7 @@ set(HEADERS Bookmark.h
+             Teletext.h
+             TeletextDefines.h
+             UnwatchedInfo.h
++            VersionFacts.h
+             VideoDatabase.h
+             VideoDatabaseColumns.h
+             VideoDatabaseDDL.h
+diff --git a/xbmc/video/FileOrigin.cpp b/xbmc/video/FileOrigin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..38246198ab06c48b0f2c7cab646b6adc5ab17080
+--- /dev/null
++++ b/xbmc/video/FileOrigin.cpp
+@@ -0,0 +1,83 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "FileOrigin.h"
++
++#include "FileItem.h"
++#include "ServiceBroker.h"
++#include "URL.h"
++#include "filesystem/StackDirectory.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "utils/StreamDetails.h"
++#include "utils/URIUtils.h"
++#include "video/VideoInfoTag.h"
++
++namespace KODI::VIDEO::ORIGIN
++{
++namespace
++{
++// The file that is played: that of the library, or the one that an address was given for
++std::string PathOf(const CFileItem& item)
++{
++  std::string path = item.GetDynPath();
++  if ((path.empty() || URIUtils::IsVideoDb(path)) && item.HasVideoInfoTag())
++    path = item.GetVideoInfoTag()->m_strFileNameAndPath;
++  return URIUtils::IsStack(path) ? XFILE::CStackDirectory::GetFirstStackedFile(path) : path;
++}
++
++Video Read(const CFileItem& item)
++{
++  Video video;
++  if (!item.HasVideoInfoTag())
++    return video;
++  const CStreamDetails& details = item.GetVideoInfoTag()->m_streamDetails;
++  video.width = details.GetVideoWidth();
++  video.height = details.GetVideoHeight();
++  video.codec = details.GetVideoCodec();
++  for (int track = 1; track <= details.GetAudioStreamCount(); ++track)
++  {
++    const std::string codec = details.GetAudioCodec(track);
++    video.soundOfDvd = video.soundOfDvd && (codec == "ac3" || codec == "dts" || codec == "dca" ||
++                                            codec == "mp2" || codec.starts_with("pcm"));
++  }
++  return video;
++}
++} // unnamed namespace
++
++std::string OfItem(const CFileItem& item)
++{
++  std::string path = PathOf(item);
++  Structure structure = Structure::FILE;
++  if (URIUtils::IsBlurayPath(path))
++  {
++    structure = Structure::BLURAY;
++    path = URIUtils::GetDiscFile(path);
++  }
++  else if (URIUtils::IsDiscImage(path))
++    structure = Structure::IMAGE;
++
++  const CURL url(path);
++  if (url.IsProtocol("dvd"))
++    structure = Structure::DVD;
++  else if (URIUtils::IsPlugin(path) || URIUtils::IsPVR(path) || URIUtils::HasExtension(path, ".strm"))
++    return {}; // (an address of an add-on is no file, and a .strm plays another one)
++  if (!url.GetProtocol().empty())
++  {
++    path = url.GetFileName();
++    if (url.IsProtocol("http") || url.IsProtocol("https") || url.IsProtocol("dav") ||
++        url.IsProtocol("davs"))
++      path = CURL::Decode(path);
++  }
++
++  const Origin origin = Of(path, structure, Read(item));
++  if (origin == Origin{})
++    return {};
++  return Name(origin, CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66053));
++}
++} // namespace KODI::VIDEO::ORIGIN
+diff --git a/xbmc/video/FileOrigin.h b/xbmc/video/FileOrigin.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..aaa5f6e56cb7dbf2c9cbe56f32c680ee3c8d1b23
+--- /dev/null
++++ b/xbmc/video/FileOrigin.h
+@@ -0,0 +1,404 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \brief Where the file of a video comes from: a disc as it is, a remux of it, a copy of it, the
++ *        web, a broadcast (ListItem.VideoSource, VideoPlayer.VideoSource)
++ *
++ * First what is certain, the structure of a disc and what was read of its image. Then the name of
++ * the file, and of it only the technical part: whole words that come after the year or the
++ * resolution, so that "Charlotte's Web (2006)" is no download. A remux is not the same as a copy of
++ * a Blu-ray, and is said apart. Where a name says two things, or nothing, nothing is said; and of
++ * the picture and the sound nothing is ever said by a name: Kodi reads those in the file.
++ */
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++class CFileItem;
++
++namespace KODI::VIDEO::ORIGIN
++{
++enum class Medium
++{
++  UNKNOWN,
++  UHD_BLURAY,
++  BLURAY,
++  HD_DVD,
++  DVD,
++  WEB_DL,
++  WEBRIP,
++  WEB,
++  HDTV,
++  TV,
++  VHS,
++  LASERDISC
++};
++
++struct Origin
++{
++  Medium medium{Medium::UNKNOWN};
++  bool remux{false};
++  bool disc{false}; //!< the disc itself, with its structure, or an image of it
++
++  bool operator==(const Origin&) const = default;
++};
++
++//! What was read of the video, 0 and empty where it was not
++struct Video
++{
++  int width{0};
++  int height{0};
++  std::string codec;
++  bool soundOfDvd{true}; //!< no track that a DVD cannot have
++};
++
++namespace DETAIL
++{
++struct Word
++{
++  std::string_view word;
++  Medium medium;
++  bool remux{false};
++  bool plain{false}; //!< a word that the title of an episode can have too
++};
++
++constexpr std::array WORDS{
++    Word{"bluray", Medium::BLURAY},
++    Word{"blurayrip", Medium::BLURAY},
++    Word{"bdrip", Medium::BLURAY},
++    Word{"brrip", Medium::BLURAY},
++    Word{"bdremux", Medium::BLURAY, true},
++    Word{"blurayremux", Medium::BLURAY, true},
++    Word{"bd", Medium::BLURAY, false, true},
++    Word{"bd25", Medium::BLURAY},
++    Word{"bd50", Medium::BLURAY},
++    Word{"bd66", Medium::UHD_BLURAY},
++    Word{"bd100", Medium::UHD_BLURAY},
++    Word{"uhdbd", Medium::UHD_BLURAY},
++    Word{"uhdbluray", Medium::UHD_BLURAY},
++    Word{"uhdrip", Medium::UHD_BLURAY},
++    Word{"uhdbdrip", Medium::UHD_BLURAY},
++    Word{"uhdremux", Medium::UHD_BLURAY, true},
++    Word{"uhdbdremux", Medium::UHD_BLURAY, true},
++    Word{"hddvd", Medium::HD_DVD},
++    Word{"hddvdrip", Medium::HD_DVD},
++    Word{"dvd", Medium::DVD, false, true},
++    Word{"dvd5", Medium::DVD},
++    Word{"dvd9", Medium::DVD},
++    Word{"dvdr", Medium::DVD},
++    Word{"dvdrip", Medium::DVD},
++    Word{"dvdremux", Medium::DVD, true},
++    Word{"webdl", Medium::WEB_DL},
++    Word{"webrip", Medium::WEBRIP},
++    Word{"web", Medium::WEB, false, true},
++    Word{"hdtv", Medium::HDTV},
++    Word{"hdtvrip", Medium::HDTV},
++    Word{"uhdtv", Medium::TV},
++    Word{"sdtv", Medium::TV},
++    Word{"pdtv", Medium::TV},
++    Word{"tvrip", Medium::TV},
++    Word{"satrip", Medium::TV},
++    Word{"dvbrip", Medium::TV},
++    Word{"vhs", Medium::VHS, false, true},
++    Word{"vhsrip", Medium::VHS},
++    Word{"laserdisc", Medium::LASERDISC, false, true},
++    Word{"ldrip", Medium::LASERDISC},
++    Word{"remux", Medium::UNKNOWN, true},
++};
++
++//! Two words that are one: "Blu-ray", "WEB-DL", "HD DVD"
++constexpr std::array<std::array<std::string_view, 2>, 12> PAIRS{{{"blu", "ray"},
++                                                                 {"web", "dl"},
++                                                                 {"web", "rip"},
++                                                                 {"hd", "dvd"},
++                                                                 {"bd", "rip"},
++                                                                 {"br", "rip"},
++                                                                 {"dvd", "rip"},
++                                                                 {"dvd", "r"},
++                                                                 {"tv", "rip"},
++                                                                 {"vhs", "rip"},
++                                                                 {"laser", "disc"},
++                                                                 {"ld", "rip"}}};
++
++constexpr bool Digit(char c)
++{
++  return c >= '0' && c <= '9';
++}
++
++constexpr char Small(char c)
++{
++  return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
++}
++
++inline std::string Small(std::string_view text)
++{
++  std::string small(text);
++  std::ranges::transform(small, small.begin(), [](char c) { return Small(c); });
++  return small;
++}
++
++//! The words of a name in small letters. A letter of another alphabet is part of its word
++inline std::vector<std::string> Words(std::string_view name)
++{
++  std::vector<std::string> words(1);
++  for (const char c : Small(name))
++    if ((c >= 'a' && c <= 'z') || Digit(c) || static_cast<unsigned char>(c) >= 0x80)
++      words.back() += c;
++    else if (!words.back().empty())
++      words.emplace_back();
++  if (words.back().empty())
++    words.pop_back();
++  for (size_t i = 0; i + 1 < words.size(); ++i)
++    for (const auto& [first, second] : PAIRS)
++      if (words[i] == first && words[i + 1] == second)
++      {
++        words[i] += words[i + 1];
++        words.erase(words.begin() + static_cast<std::ptrdiff_t>(i) + 1);
++        break;
++      }
++  return words;
++}
++
++//! How many digits `text` starts with
++constexpr size_t Digits(std::string_view text)
++{
++  return std::min(text.find_first_not_of("0123456789"), text.size());
++}
++
++constexpr bool Year(std::string_view word)
++{
++  return word.size() == 4 && Digits(word) == 4 && (word.starts_with("19") || word.starts_with("20"));
++}
++
++//! The lines of a word that says a resolution ("1080p", "3840x2160", "4k", "uhd"), 0 of any other
++constexpr int Lines(std::string_view word)
++{
++  if (word == "uhd" || word == "4k")
++    return 2160;
++  if (word == "8k")
++    return 4320;
++  std::string_view lines = word;
++  if (const size_t cross = word.find('x');
++      cross != std::string_view::npos && cross >= 3 && Digits(word) == cross)
++    lines = word.substr(cross + 1);
++  else if (word.ends_with('p') || word.ends_with('i'))
++    lines.remove_suffix(1);
++  else
++    return 0;
++  if (lines.size() < 3 || lines.size() > 4 || Digits(lines) != lines.size())
++    return 0;
++  int number = 0;
++  for (const char c : lines)
++    number = number * 10 + (c - '0');
++  return number >= 360 && number <= 4320 ? number : 0;
++}
++
++//! "s01e02", "s01", "1x02"
++constexpr bool Episode(std::string_view word)
++{
++  if (word.starts_with('s'))
++  {
++    const size_t season = Digits(word.substr(1));
++    const std::string_view rest = word.substr(1 + season);
++    return season >= 1 && season <= 2 &&
++           (rest.empty() || (rest.starts_with('e') && Digits(rest.substr(1)) >= 1));
++  }
++  const size_t season = Digits(word);
++  return season >= 1 && season <= 2 && word.size() >= season + 3 && word[season] == 'x' &&
++         Digits(word.substr(season + 1)) == word.size() - season - 1;
++}
++
++//! What the technical part of a name says; nothing where it says nothing of it
++struct Said
++{
++  Origin origin;
++  bool technical{false}; //!< there is a technical part: a folder would say it of another file
++  bool uhd{false};
++};
++
++inline Said OfName(std::string_view name)
++{
++  const std::vector<std::string> words = Words(name);
++  constexpr size_t NONE = static_cast<size_t>(-1);
++  size_t picture = NONE;
++  size_t year = NONE;
++  size_t episode = NONE;
++  Said said;
++  bool larger = false;
++  // (the first word is always of the title: "2012", "4K77")
++  for (size_t i = 1; i < words.size(); ++i)
++  {
++    const int lines = Lines(words[i]);
++    if (lines > 0 && picture == NONE)
++      picture = i;
++    said.uhd = said.uhd || lines >= 2160;
++    if (picture == NONE && Year(words[i]))
++      year = i;
++    if (episode == NONE && Episode(words[i]))
++      episode = i;
++    larger = larger || words[i].starts_with("upscale");
++  }
++  said.uhd = said.uhd && !larger;
++  said.technical = picture != NONE;
++
++  Medium medium = Medium::UNKNOWN;
++  bool remux = false;
++  for (size_t i = 1; i < words.size(); ++i)
++  {
++    const auto word = std::ranges::find(WORDS, words[i], &Word::word);
++    if (word == WORDS.end())
++      continue;
++    const bool afterPicture = picture != NONE && i > picture;
++    const bool afterYear = year != NONE && i > year;
++    const bool afterEpisode = episode != NONE && i > episode;
++    if (!(afterPicture || (word->plain ? afterYear && !afterEpisode : afterYear || afterEpisode)))
++      continue;
++    said.technical = true;
++    remux = remux || word->remux;
++    if (word->medium == Medium::UNKNOWN || word->medium == medium)
++      continue;
++    const auto both = [&](Medium a, Medium b)
++    { return (medium == a && word->medium == b) || (medium == b && word->medium == a); };
++    if (medium == Medium::UNKNOWN)
++      medium = word->medium;
++    else if (both(Medium::UHD_BLURAY, Medium::BLURAY))
++      medium = Medium::UHD_BLURAY;
++    else if (both(Medium::WEB, Medium::WEB_DL))
++      medium = Medium::WEB_DL;
++    else if (both(Medium::WEB, Medium::WEBRIP))
++      medium = Medium::WEBRIP;
++    else
++      return said; // two of them: nothing is known
++  }
++  if (medium == Medium::BLURAY && said.uhd)
++    medium = Medium::UHD_BLURAY;
++  else if (medium == Medium::UHD_BLURAY && larger)
++    medium = Medium::BLURAY;
++  said.origin = {medium, remux, false};
++  return said;
++}
++
++//! The disc that an image was made of, by what was read of it
++inline Medium OfPicture(const Video& video)
++{
++  if (video.width > 2048)
++    return Medium::UHD_BLURAY;
++  if (video.height > 576)
++    return Medium::BLURAY;
++  if (video.height > 0 && video.codec == "mpeg2video" && video.soundOfDvd)
++    return Medium::DVD;
++  return Medium::UNKNOWN;
++}
++} // namespace DETAIL
++
++//! What a path says of a disc
++enum class Structure
++{
++  FILE,
++  IMAGE, //!< the image of a disc, of which nobody said yet which one it is
++  BLURAY,
++  DVD
++};
++
++/*!
++ * \param path of the file, decoded, or of the disc that it is in: that of the image, or that of a
++ *        file of its folders ("…/BDMV/index.bdmv")
++ * \param structure what is known of it otherwise (bluray://, dvd://)
++ * \param video what was read of it
++ */
++inline Origin Of(std::string_view path, Structure structure, const Video& video)
++{
++  using namespace DETAIL;
++  std::vector<std::string_view> parts;
++  for (size_t at = 0; at <= path.size();)
++  {
++    const size_t end = std::min(path.find_first_of("/\\", at), path.size());
++    if (end > at)
++      parts.push_back(path.substr(at, end - at));
++    at = end + 1;
++  }
++  if (parts.empty())
++    return {};
++
++  // the folders of a disc, and what it is called: the folder that they are in
++  std::optional<Medium> folder;
++  for (size_t i = 0; i < parts.size() && !folder; ++i)
++  {
++    const std::string name = Small(parts[i]);
++    const bool last = i + 1 == parts.size();
++    if ((name == "bdmv" && !last) || (last && name.ends_with(".bdmv")))
++      folder = Medium::BLURAY;
++    else if ((name == "video_ts" && !last) || (last && name == "video_ts.ifo"))
++      folder = Medium::DVD;
++    else if (name == "hvdvd_ts" && !last)
++      folder = Medium::HD_DVD;
++    if (folder)
++      parts.resize(i);
++  }
++  const std::string_view name = parts.empty() ? std::string_view{} : parts.back();
++  if (!folder && structure == Structure::BLURAY)
++    folder = Medium::BLURAY;
++  if (!folder && structure == Structure::DVD)
++    folder = Medium::DVD;
++  if (folder)
++  {
++    const bool uhd = video.width > 0 ? video.width > 2048 : OfName(name).uhd;
++    return {*folder == Medium::BLURAY && uhd ? Medium::UHD_BLURAY : *folder, false, true};
++  }
++
++  // (the extension is not of the name: "…1080p.web")
++  const Said file = OfName(name.substr(0, std::min(name.rfind('.'), name.size())));
++  if (structure == Structure::IMAGE)
++  {
++    Medium medium = OfPicture(video);
++    if (medium == Medium::UNKNOWN && video.width == 0)
++      medium = file.origin.medium;
++    const bool disc = medium == Medium::UHD_BLURAY || medium == Medium::BLURAY ||
++                      medium == Medium::HD_DVD || medium == Medium::DVD;
++    return disc ? Origin{medium, false, true} : Origin{};
++  }
++  // the folder of a film has the name that its file may not have
++  if (!file.technical && parts.size() > 1)
++    return OfName(parts[parts.size() - 2]).origin;
++  return file.origin;
++}
++
++/*!
++ * \brief "UHD Blu-ray Remux", "WEB-DL"; empty for one that is not known
++ * \param disc how the disc itself is said, in the language of the interface
++ */
++inline std::string Name(const Origin& origin, const std::string& disc = "{0} disc")
++{
++  constexpr std::array<std::string_view, 12> NAMES{
++      "",       "UHD Blu-ray", "Blu-ray", "HD DVD", "DVD", "WEB-DL",
++      "WEBRip", "Web",         "HDTV",    "TV",     "VHS", "LaserDisc"};
++  const std::string name(NAMES[static_cast<size_t>(origin.medium)]);
++  if (origin.disc && !name.empty())
++  {
++    std::string text = disc;
++    if (const size_t at = text.find("{0}"); at != std::string::npos)
++      text.replace(at, 3, name);
++    return text;
++  }
++  const bool ofDisc = origin.medium <= Medium::DVD;
++  if (!origin.remux || !ofDisc)
++    return name;
++  return name.empty() ? "Remux" : name + " Remux";
++}
++
++//! What is known of the file that an item plays, as the interface says it
++std::string OfItem(const CFileItem& item);
++} // namespace KODI::VIDEO::ORIGIN
+diff --git a/xbmc/video/VersionFacts.cpp b/xbmc/video/VersionFacts.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd0b04b13782cd0c16f6a127e730a82fec541eae
+--- /dev/null
++++ b/xbmc/video/VersionFacts.cpp
+@@ -0,0 +1,156 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "VersionFacts.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "ServiceBroker.h"
++#include "URL.h"
++#include "filesystem/File.h"
++#include "filesystem/StackDirectory.h"
++#include "guilib/guiinfo/GUIInfoUtils.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/CodecNames.h"
++#include "utils/DolbyVisionLibrary.h"
++#include "utils/StreamDetails.h"
++#include "utils/StreamUtils.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "video/FileOrigin.h"
++#include "video/VideoInfoTag.h"
++
++namespace KODI::VIDEO::VERSIONS
++{
++namespace
++{
++std::string Picture(const CStreamDetails& details)
++{
++  // (as in the badges of the skin)
++  const std::string size = CStreamDetails::VideoDimsToResolutionDescription(details.GetVideoWidth(),
++                                                                      details.GetVideoHeight());
++  if (size.empty())
++    return {};
++  if (size.ends_with('K'))
++    return size;
++  return (size == "720" || size == "1080" ? "HD " : "SD ") + size;
++}
++
++std::string HdrOf(const CStreamDetails& details)
++{
++  std::string first = details.GetVideoHdrType();
++  std::string profile = details.GetVideoHdrDetail();
++  // (a file of two HDR has the second one as another stream: CDVDFileInfo::DemuxerToStreamDetails())
++  std::string second = details.GetVideoHdrType(0, true);
++  if (second.empty() && details.GetStreamCount(CStreamDetail::VIDEO) > 1)
++    second = details.GetVideoHdrType(2);
++  if (second == "dolbyvision" && first != second)
++  {
++    std::swap(first, second);
++    profile = details.GetVideoHdrDetail(2);
++  }
++  return VERSIONS::Hdr(first, UTILS::DOLBYVISION::ProfileName(profile), second);
++}
++
++Facts Of(const CFileItem& item)
++{
++  Facts facts;
++  if (!item.HasVideoInfoTag())
++    return facts;
++  const CVideoInfoTag& tag = *item.GetVideoInfoTag();
++  const CStreamDetails& details = tag.m_streamDetails;
++  facts[SOURCE] = ORIGIN::OfItem(item);
++  if (details.HasItems())
++  {
++    facts[PICTURE] = Picture(details);
++    facts[HDR] = HdrOf(details);
++    facts[CODEC] = UTILS::CODEC_NAMES::Name(details.GetVideoCodec());
++    if (const std::string aspect =
++            CStreamDetails::VideoAspectToAspectDescription(details.GetVideoAspect());
++        !aspect.empty())
++      facts[ASPECT] = aspect + ":1";
++    facts[SOUND] = UTILS::CODEC_NAMES::Name(details.GetAudioCodec());
++    if (const int channels = details.GetAudioChannels(); channels > 0 && !facts[SOUND].empty())
++      facts[SOUND] += " " + StreamUtils::GetLayout(channels);
++    std::vector<std::string> tracks;
++    for (int track = 1; track <= details.GetAudioStreamCount(); ++track)
++    {
++      const std::string language = details.GetAudioLanguage(track);
++      tracks.push_back(language.empty() || language == "und"
++                           ? std::string{}
++                           : GUILIB::GUIINFO::CGUIInfoUtils::LanguageName(language));
++    }
++    facts[LANGUAGES] = Languages(tracks);
++  }
++  facts[LENGTH] = Length(static_cast<int>(tag.GetDuration()));
++  if (item.GetSize() > 0)
++    facts[SIZE] = StringUtils::SizeToString(item.GetSize());
++  return facts;
++}
++
++int64_t Size(const std::string& path)
++{
++  if (path.empty() || URIUtils::IsInternetStream(path) || URIUtils::IsPlugin(path) ||
++      URIUtils::HasExtension(path, ".strm|.bdmv|.ifo"))
++    return 0;
++  // (no host is woken up, with its window of progress, for this)
++  if (URIUtils::IsRemote(path) && CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++                                      CSettings::SETTING_POWERMANAGEMENT_WAKEONACCESS))
++    return 0;
++  if (URIUtils::IsStack(path))
++  {
++    std::vector<std::string> parts;
++    int64_t all = 0;
++    if (XFILE::CStackDirectory::GetPaths(path, parts))
++      for (const std::string& part : parts)
++      {
++        const int64_t one = Size(part);
++        if (one == 0)
++          return 0;
++        all += one;
++      }
++    return all;
++  }
++  if (URIUtils::IsBlurayPath(path))
++  {
++    // (of the image of a disc, the image; a folder has no size)
++    const std::string disc = URIUtils::GetDiscFile(path);
++    return URIUtils::IsDiscImage(disc) ? Size(disc) : 0;
++  }
++  struct __stat64 file = {};
++  return XFILE::CFile::Stat(path, &file) == 0 && file.st_size > 0 ? file.st_size : 0;
++}
++} // unnamed namespace
++
++void Tell(CFileItemList& versions, bool compare)
++{
++  std::vector<Facts> all;
++  for (const auto& item : versions)
++    all.push_back(Of(*item));
++  compare = compare && all.size() > 1;
++  const std::array<bool, FACTS> same = Same(all);
++  for (size_t i = 0; i < all.size(); ++i)
++    for (size_t fact = 0; fact < FACTS; ++fact)
++    {
++      CFileItem& item = *versions[static_cast<int>(i)];
++      const std::string name = "version." + std::string(NAMES[fact]);
++      item.SetProperty(name, compare ? "" : all[i][fact]);
++      item.SetProperty(name + ".own", compare && !same[fact] ? all[i][fact] : "");
++      item.SetProperty(name + ".same", compare && same[fact] ? all[i][fact] : "");
++    }
++}
++
++std::vector<int64_t> Sizes(const std::vector<std::string>& paths)
++{
++  std::vector<int64_t> sizes;
++  for (const std::string& path : paths)
++    sizes.push_back(Size(path));
++  return sizes;
++}
++} // namespace KODI::VIDEO::VERSIONS
+diff --git a/xbmc/video/VersionFacts.h b/xbmc/video/VersionFacts.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..499949bd4ed9c5a902ab2974b09bae268a66c848
+--- /dev/null
++++ b/xbmc/video/VersionFacts.h
+@@ -0,0 +1,125 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \brief What tells one version of a film from another: where it comes from, its picture, its sound and the languages of
++ *        it, how long it is and how large its file is, and which of that is the same in all of them
++ *
++ * The list of versions of a skin has each fact as a property of its item, with one of three names:
++ * "version.sound.own" where it is not the same in every version and "version.sound.same" where it
++ * is, so that what is worth reading is seen first, and "version.sound" with nothing to compare with.
++ */
++
++#include <array>
++#include <cstdint>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++class CFileItemList;
++
++namespace KODI::VIDEO::VERSIONS
++{
++enum Fact : size_t
++{
++  SOURCE, //!< "UHD Blu-ray Remux" (video/FileOrigin.h)
++  PICTURE, //!< "4K", "HD 1080"
++  HDR, //!< "Dolby Vision 7.6 FEL", "Dolby Vision 8.1    HDR10+"
++  ASPECT, //!< "2.39:1"
++  CODEC, //!< "H.265"
++  SOUND, //!< the best one: "TrueHD Atmos 7.1"
++  LANGUAGES, //!< of all its sound: "English, Spanish, French"
++  LENGTH, //!< "2 h 46 min"
++  SIZE, //!< of its file: "68.40 GB"
++  FACTS
++};
++
++constexpr std::array<std::string_view, FACTS> NAMES{"source", "picture",   "hdr",    "aspect", "codec",
++                                                    "sound",  "languages", "length", "size"};
++
++using Facts = std::array<std::string, FACTS>;
++
++//! Which facts say the same of every version. What one of them does not say is not the same
++inline std::array<bool, FACTS> Same(std::span<const Facts> versions)
++{
++  std::array<bool, FACTS> same;
++  for (size_t fact = 0; fact < FACTS; ++fact)
++  {
++    same[fact] = true;
++    for (const Facts& version : versions)
++      same[fact] = same[fact] && version[fact] == versions.front()[fact];
++  }
++  return same;
++}
++
++//! "2 h 06 min", as everywhere in the skin of Hades ($VAR[HadesLengthVar]); nothing below a minute
++inline std::string Length(int seconds)
++{
++  const int minutes = seconds / 60;
++  if (minutes < 1)
++    return {};
++  if (minutes < 60)
++    return std::to_string(minutes) + " min";
++  const std::string rest = std::to_string(minutes % 60);
++  return std::to_string(minutes / 60) + (rest.size() < 2 ? " h 0" : " h ") + rest + " min";
++}
++
++//! The languages in the order of the file, each one once
++inline std::string Languages(std::span<const std::string> tracks)
++{
++  std::string all;
++  for (size_t i = 0; i < tracks.size(); ++i)
++  {
++    bool said = tracks[i].empty();
++    for (size_t before = 0; before < i; ++before)
++      said = said || tracks[before] == tracks[i];
++    if (!said)
++      all += (all.empty() ? "" : ", ") + tracks[i];
++  }
++  return all;
++}
++
++//! Dolby Vision first, with its profile, and what else the same video has
++inline std::string Hdr(std::string_view first, const std::string& profile, std::string_view second)
++{
++  constexpr auto name = [](std::string_view type)
++  {
++    return type == "dolbyvision" ? "Dolby Vision"
++           : type == "hdr10plus" ? "HDR10+"
++           : type == "hdr10"     ? "HDR10"
++           : type == "hlg"       ? "HLG"
++                                 : "";
++  };
++  std::string said = name(first);
++  if (first == "dolbyvision" && !profile.empty())
++    said += " " + profile;
++  // (HDR10 under Dolby Vision is no news: every profile but 5 and 8.4 has it)
++  if (const std::string other = name(second);
++      !other.empty() && second != first && !(first == "dolbyvision" && second == "hdr10"))
++    said += (said.empty() ? "" : "    ") + other;
++  return said;
++}
++
++/*!
++ * \brief Give the items of a list their facts
++ * \param compare the items are versions of one film; else (its extras) there is nothing to compare
++ */
++void Tell(CFileItemList& versions, bool compare);
++
++/*!
++ * \brief The size of the files that the items play, for those that do not have it
++ * \param paths of the items (CFileItem::GetDynPath())
++ * \return in their order; 0 where a file does not say it (a disc, a stream of the internet)
++ *
++ * A server that sleeps takes seconds to answer: not on the thread of the interface.
++ */
++std::vector<int64_t> Sizes(const std::vector<std::string>& paths);
++} // namespace KODI::VIDEO::VERSIONS
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManager.cpp b/xbmc/video/dialogs/GUIDialogVideoManager.cpp
+index d7df57d9ceda73c3d16ca2981a805e63b5789e3b..d6b2ab7f06ecf20ad3675bb2bd440c25d93e72af 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManager.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManager.cpp
+@@ -24,11 +24,13 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
++#include "jobs/JobManager.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
++#include "video/VersionFacts.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoManagerTypes.h"
+@@ -40,9 +42,12 @@
+ #include "video/guilib/VideoPlayActionProcessor.h"
+ 
+ #include <algorithm>
++#include <cstdint>
++#include <map>
+ #include <optional>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ using namespace KODI;
+ 
+@@ -54,6 +59,9 @@ static constexpr unsigned int CONTROL_BUTTON_CHOOSE_ART = 27;
+ 
+ static constexpr unsigned int CONTROL_LIST_ASSETS = 50;
+ 
++// Hades: the size of files of the list, as pairs of path and size
++static constexpr int GUI_MSG_FILE_SIZES = GUI_MSG_USER + 0x7a4;
++
+ CGUIDialogVideoManager::CGUIDialogVideoManager(int windowId)
+   : CGUIDialog(windowId, "DialogVideoManager.xml"),
+     m_videoAsset(std::make_shared<CFileItem>()),
+@@ -73,6 +81,22 @@ bool CGUIDialogVideoManager::OnMessage(CGUIMessage& message)
+       break;
+     }
+ 
++    case GUI_MSG_FILE_SIZES:
++    {
++      bool any{false};
++      for (size_t i = 0; i + 1 < message.GetNumStringParams(); i += 2)
++        for (const auto& item : *m_videoAssetsList)
++          if (item->GetDynPath() == message.GetStringParam(i))
++          {
++            item->SetSize(std::stoll(message.GetStringParam(i + 1)));
++            any = true;
++          }
++      if (any)
++        KODI::VIDEO::VERSIONS::Tell(*m_videoAssetsList,
++                                    GetVideoAssetType() == VideoAssetType::VERSION);
++      return true;
++    }
++
+     case GUI_MSG_CLICKED:
+     {
+       const int control{message.GetSenderId()};
+@@ -219,6 +243,11 @@ void CGUIDialogVideoManager::Refresh()
+   if (!m_database.IsOpen() && !m_database.Open())
+     CLog::LogF(LOGERROR, "Failed to open video database!");
+ 
++  // (Hades: what is known of the files stays known)
++  std::map<std::string, int64_t> sizes;
++  for (const auto& item : *m_videoAssetsList)
++    sizes[item->GetDynPath()] = item->GetSize();
++
+   Clear();
+ 
+   const int dbId{m_videoAsset->GetVideoInfoTag()->m_iDbId};
+@@ -236,6 +265,8 @@ void CGUIDialogVideoManager::Refresh()
+   for (auto& item : *m_videoAssetsList)
+   {
+     loader.LoadItem(item.get());
++    if (const auto known = sizes.find(item->GetDynPath()); known != sizes.end())
++      item->SetSize(known->second);
+ 
+     if (selectedId != -1 && item.get()->GetVideoInfoTag()->m_iDbId == selectedId)
+       m_selectedVideoAsset = item;
+@@ -245,10 +276,43 @@ void CGUIDialogVideoManager::Refresh()
+   if ((!m_selectedVideoAsset || selectedId == -1) && !m_videoAssetsList->IsEmpty())
+     m_selectedVideoAsset = m_videoAssetsList->Get(0);
+ 
++  TellFacts();
++
+   CGUIMessage msg{GUI_MSG_LABEL_BIND, GetID(), CONTROL_LIST_ASSETS, 0, 0, m_videoAssetsList.get()};
+   OnMessage(msg);
+ }
+ 
++void CGUIDialogVideoManager::TellFacts()
++{
++  KODI::VIDEO::VERSIONS::Tell(*m_videoAssetsList, GetVideoAssetType() == VideoAssetType::VERSION);
++
++  std::vector<std::string> paths;
++  for (const auto& item : *m_videoAssetsList)
++    if (item->GetSize() <= 0)
++      paths.push_back(item->GetDynPath());
++  if (paths.empty())
++    return;
++  CServiceBroker::GetJobManager()->Submit(
++      [window = GetID(), paths = std::move(paths)]
++      {
++        const std::vector<int64_t> sizes = KODI::VIDEO::VERSIONS::Sizes(paths);
++        std::vector<std::string> said;
++        for (size_t i = 0; i < paths.size(); ++i)
++          if (sizes[i] > 0)
++          {
++            said.push_back(paths[i]);
++            said.push_back(std::to_string(sizes[i]));
++          }
++        if (said.empty())
++          return;
++        CGUIMessage message{GUI_MSG_FILE_SIZES, window, 0};
++        message.SetStringParams(said);
++        if (CGUIComponent* gui = CServiceBroker::GetGUI(); gui)
++          gui->GetWindowManager().SendThreadMessage(message, window);
++      },
++      CJob::PRIORITY_NORMAL);
++}
++
+ void CGUIDialogVideoManager::SetVideoAsset(const std::shared_ptr<CFileItem>& item)
+ {
+   if (!item || !item->HasVideoInfoTag() || item->GetVideoInfoTag()->m_type != MediaTypeMovie)
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManager.h b/xbmc/video/dialogs/GUIDialogVideoManager.h
+index 2565d328159fd965fcfc8bfd635c7e8c7eafdd02..010ec903751ae32c9044c16c731aefb9c3202710 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManager.h
++++ b/xbmc/video/dialogs/GUIDialogVideoManager.h
+@@ -86,4 +86,10 @@ private:
+ 
+   void CloseAll();
+   bool UpdateSelectedAsset();
++
++  /*!
++   * \brief Hades: what each of the videos is, and which of it is the same in all the versions, for the
++   *        list (video/VersionFacts.h); the size of the files that are not known yet is asked for
++   */
++  void TellFacts();
+ };

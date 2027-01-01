@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:32:49 +0000
+Subject: [PATCH] GBM: Dolby Vision through a display converter on NVIDIA
+
+Native Dolby Vision is offered through a DisplayPort to HDMI converter
+on NVIDIA cards by the same rule as on Intel and AMD graphics: where the
+converter is known to work, or where the user turns it on or says Yes in
+its test. It needs the NVIDIA driver of LibreELEC Hades, which says what
+converter it found, and a GeForce RTX 40 or 50.
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp       | 17 +++++----
+ xbmc/windowing/gbm/drm/DVConverter.h      | 26 +++++++-------
+ xbmc/windowing/gbm/drm/NvidiaDualMode.h   |  2 +-
+ xbmc/windowing/gbm/drm/OutputHandover.cpp | 44 ++++++++++++++++++-----
+ xbmc/windowing/gbm/drm/OutputHandover.h   | 15 +++++---
+ 5 files changed, 70 insertions(+), 34 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index b07362d634b87d8aff9b4008c0c5268b62b2323b..7e084791711e0558a42409aba5f4a9f3c7bce692 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2613,15 +2613,13 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+           : std::string("available with the ") +
+                 (backend == COutputHandover::Driver::NVIDIA_DRM ? "NVIDIA" : "kernel property") +
+                 " backend" +
+-                // Hades: ... through the converter of the board (DV_CONVERTER::Way())
+-                (backend == COutputHandover::Driver::KMS_PROPERTIES
+-                     ? DV_CONVERTER::Way(DV_CONVERTER::UseOf(DVConverterUse()),
+-                                         COutputHandover::ConverterVerdict(*connector))
+-                     : std::string()) +
++                // Hades: ... through a converter, on the board or outside (DV_CONVERTER::Way())
++                COutputHandover::ConverterWay(*connector) +
+                 // Hades: ... through a passive dual-mode adaptor (DV_DUAL_MODE::Way())
+                 std::string(dualModeWay) +
+                 // Hades: the TMDS output of a dual-mode DP connector (NvidiaDualMode.h)
+-                (backend == COutputHandover::Driver::NVIDIA_DRM && connector->GetType() == "DP"
++                (backend == COutputHandover::Driver::NVIDIA_DRM &&
++                         COutputHandover::NvidiaDrivenAsHdmi(*connector)
+                      ? ", on a dual-mode DisplayPort connector that the graphics card drives "
+                        "as HDMI (NV_DUAL_MODE_TMDS is 1)" +
+                            // Hades: ... and what is behind it (NV_DUAL_MODE_ADAPTOR)
+@@ -2918,7 +2916,7 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+       return;
+     m_dvConverterSaid = state;
+   }
+-  if (connector.GetType() == "DP")
++  if (connector.GetType() == "DP" && !COutputHandover::NvidiaDrivenAsHdmi(connector))
+   {
+     if (const char* reason = DV_CONVERTER::TestUnavailable(
+             connector.SupportsProperty(DV_CONVERTER::PROPERTY), verdict,
+@@ -2942,8 +2940,9 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+             *verdict == 0   ? "no eligible converter was identified: the setting is not shown"
+             : *verdict == 2 ? "the board or the converter is on a list of those where it was seen "
+                               "working: offered by default"
+-            : *verdict == 3 ? "the kernel takes every converter as verified (i915.dv_pcon=1 or "
+-                              "amdgpu.dvbridge_pcon=1): offered by default"
++            : *verdict == 3 ? "the kernel takes every converter as verified (i915.dv_pcon=1, "
++                              "amdgpu.dvbridge_pcon=1 or nvidia-drm.dvbridge_pcon=1): offered by "
++                              "default"
+                             : "offered only where \"Dolby Vision through a display converter\" is "
+                               "On, as nobody has seen this converter carry Dolby Vision",
+             who, found);
+diff --git a/xbmc/windowing/gbm/drm/DVConverter.h b/xbmc/windowing/gbm/drm/DVConverter.h
+index efd667bef76c3474e542dd51346ee4b22ae8dfa7..ecb5aaffffa815d54f14e9bc5ee9c9877d316fa6 100644
+--- a/xbmc/windowing/gbm/drm/DVConverter.h
++++ b/xbmc/windowing/gbm/drm/DVConverter.h
+@@ -24,20 +24,21 @@ namespace KODI::WINDOWING::GBM
+  * \brief Hades: Dolby Vision through a DisplayPort to HDMI converter: the one that some boards have
+  *        between the graphics port and their HDMI socket, or the one of an adapter or a USB-C hub
+  *        (i915 and xe: linux-9976 to 9978, linux-9890, which finds it by the port's DPCD, and
+- *        linux-9900 and 9901, the LSPCON; amdgpu: linux-9831; the identity of the converter, the
+- *        same in every driver: linux-9830)
++ *        linux-9900 and 9901, the LSPCON; amdgpu: linux-9831; nvidia-drm, on AD10x and Blackwell:
++ *        nvidia-open-kernel-modules-9098; the identity of the converter, the same in every driver:
++ *        linux-9830)
+  *
+  * Such a port is a DisplayPort connector for the driver, not an HDMI one, and native output was
+  * offered on HDMI connectors only. The kernel gives a DisplayPort connector of a port that can
+- * carry the tunnel through a converter the tunnel property (DVBRIDGE_DV_STANDARD_LAB) and
+- * DVBRIDGE_DV_CONVERTER, read only, with what it found behind the port: no converter that it
+- * takes, a converter that nobody has seen carry the Dolby vendor InfoFrame, a board or a converter
+- * that is on its lists of those where that was seen working, or every converter taken as verified
+- * on the command line (i915.dv_pcon=1, amdgpu.dvbridge_pcon=1). A converter that does not carry
+- * the vendor InfoFrame leaves the display without Dolby Vision, or without a picture, so the
+- * default is to offer it only where somebody has seen it work (the list is the kernel's); the user
+- * can ask for it anywhere (videoscreen.hadesdvconverter) or turn it off where the board is on the
+- * list.
++ * carry the tunnel through a converter the tunnel property (DVBRIDGE_DV_STANDARD_LAB;
++ * NV_HDMI_VSIF_METADATA on nvidia-drm) and DVBRIDGE_DV_CONVERTER, read only, with what it found
++ * behind the port: no converter that it takes, a converter that nobody has seen carry the Dolby
++ * vendor InfoFrame, a board or a converter that is on its lists of those where that was seen
++ * working, or every converter taken as verified on the command line (i915.dv_pcon=1,
++ * amdgpu.dvbridge_pcon=1, nvidia-drm.dvbridge_pcon=1). A converter that does not carry the vendor
++ * InfoFrame leaves the display without Dolby Vision, or without a picture, so the default is to
++ * offer it only where somebody has seen it work (the list is the kernel's); the user can ask for it
++ * anywhere (videoscreen.hadesdvconverter) or turn it off where the board is on the list.
+  *
+  * The kernel also gives who the converter is (DVBRIDGE_DV_CONVERTER_ID: where it is, its maker's
+  * OUI, its device identification, its hardware and firmware revisions, and the capabilities that
+@@ -174,7 +175,8 @@ inline std::string Way(Use use,
+       return ", through a DisplayPort to HDMI converter (one that it was seen working through)";
+     case Verdict::FORCED:
+       return ", through a DisplayPort to HDMI converter (the kernel takes every converter as "
+-             "verified: i915.dv_pcon=1 or amdgpu.dvbridge_pcon=1; not tried with this one)";
++             "verified: i915.dv_pcon=1, amdgpu.dvbridge_pcon=1 or nvidia-drm.dvbridge_pcon=1; not "
++             "tried with this one)";
+     case Verdict::UNLISTED:
+       if (use == Use::ON)
+         return ", through a DisplayPort to HDMI converter (nobody has seen it carry Dolby Vision; "
+diff --git a/xbmc/windowing/gbm/drm/NvidiaDualMode.h b/xbmc/windowing/gbm/drm/NvidiaDualMode.h
+index b6512696211d0a857253f33994d8d7a25c91c868..1a20a890e9c05e0a7fb73df8bf00d037f53f2da4 100644
+--- a/xbmc/windowing/gbm/drm/NvidiaDualMode.h
++++ b/xbmc/windowing/gbm/drm/NvidiaDualMode.h
+@@ -21,7 +21,7 @@
+  * NV_DUAL_MODE_TMDS, read-only, which the kernel sets on detection: 1 while the display there is
+  * driven through the TMDS output of the card (the card sends HDMI, bit for bit as on an HDMI
+  * connector), 0 while it is driven through the DisplayPort output (a DisplayPort display, or an
+- * active converter, which is not known to pass the tunnel bit for bit) or there is none.
++ * active converter, whose own rule is in DVConverter.h) or there is none.
+  * Pure: a test builds it on the host.
+  */
+ namespace NVIDIA_DUAL_MODE
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index abbe643624bea67244702eaf338e8d74fc346efe..f6eeabc591c076665860917526abff83334bcfc5 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -175,23 +175,40 @@ LinkStatus ReadLink(CDRMConnector& connector, std::string_view name, CDetectedPr
+ 
+ LinkStatus ReadConverter(CDRMConnector& connector)
+ {
++  // Hades: no converter is in the way of a DisplayPort connector that nvidia-drm drives as HDMI:
++  // its passive adapter, or none, is all there is, and "no converter" is the reason of nothing
++  if (COutputHandover::NvidiaDrivenAsHdmi(connector))
++    return {};
+   return ReadLink(connector, DV_CONVERTER::PROPERTY, ConverterKept());
+ }
+ 
++//! (the test of a converter takes it as On while it runs)
++DV_CONVERTER::Use ConverterUseNow()
++{
++  return g_converterTrial ? DV_CONVERTER::Use::ON : DV_CONVERTER::UseOf(g_converterUse);
++}
++
++DV_CONVERTER::Tested ConverterTestedNow()
++{
++  return static_cast<DV_CONVERTER::Tested>(g_converterTested.load());
++}
++
+ DV_CONVERTER::Offer ConverterPolicy(const LinkStatus& converter)
+ {
+   if (converter.unreadable)
+     return {true, false, "converter", "could not read the display converter status"};
+   if (!converter.value)
+     return {};
+-  // (the test of a converter takes it as On while it runs)
+-  const auto use =
+-      g_converterTrial ? DV_CONVERTER::Use::ON : DV_CONVERTER::UseOf(g_converterUse);
+-  return DV_CONVERTER::Decide(use, true, converter.value,
+-                              static_cast<DV_CONVERTER::Tested>(g_converterTested.load()));
++  return DV_CONVERTER::Decide(ConverterUseNow(), true, converter.value, ConverterTestedNow());
+ }
+ } // namespace
+ 
++bool COutputHandover::NvidiaDrivenAsHdmi(CDRMConnector& connector)
++{
++  return connector.GetType() == "DP" &&
++         NVIDIA_DUAL_MODE::DrivenAsHdmi("DP", NvidiaDualModeTmds(connector));
++}
++
+ std::optional<uint64_t> COutputHandover::ConverterVerdict(CDRMConnector& connector)
+ {
+   return ReadConverter(connector).value;
+@@ -209,6 +226,11 @@ DV_CONVERTER::Offer COutputHandover::ConverterOffer(CDRMConnector& connector)
+   return ConverterPolicy(ReadConverter(connector));
+ }
+ 
++std::string COutputHandover::ConverterWay(CDRMConnector& connector)
++{
++  return DV_CONVERTER::Way(ConverterUseNow(), ReadConverter(connector).value, ConverterTestedNow());
++}
++
+ std::optional<uint64_t> COutputHandover::DualModeVerdict(CDRMConnector& connector)
+ {
+   return ReadLink(connector, DV_DUAL_MODE::PROPERTY, KernelDualModeKept()).value;
+@@ -257,6 +279,8 @@ COutputHandover::Driver DriverFor(CDRMConnector& connector, const LinkStatus* co
+                ? Driver::KMS_PROPERTIES
+                : Driver::NONE;
+   }
++  const bool complete = std::ranges::all_of(NVIDIA_NEEDS, [&connector](const char* name)
++                                            { return connector.SupportsProperty(name); });
+   // nvidia-drm: an HDMI connector, or DisplayPort driven as HDMI through a passive adapter.
+   const std::string type = connector.GetType();
+   std::optional<uint64_t> dualMode;
+@@ -264,13 +288,17 @@ COutputHandover::Driver DriverFor(CDRMConnector& connector, const LinkStatus* co
+     dualMode = DualModeKept().Get(connector.GetId(), [&connector]
+                                   { return connector.ReadPropertyValue(NVIDIA_DUAL_MODE::PROPERTY); });
+   if (!NVIDIA_DUAL_MODE::DrivenAsHdmi(type, dualMode))
+-    return Driver::NONE;
++  {
++    // Hades: ... or a converter to HDMI behind its DisplayPort output, by the policy of the other
++    // drivers (nvidia-open-kernel-modules-9098; a driver without it says nothing of a converter)
++    const auto offer = converter ? ConverterPolicy(*converter)
++                                 : COutputHandover::ConverterOffer(connector);
++    return offer.applies && offer.offered && complete ? Driver::NVIDIA_DRM : Driver::NONE;
++  }
+   const auto adapter =
+       ReadLink(connector, NVIDIA_DUAL_MODE::ADAPTOR_PROPERTY, NvidiaAdaptorKept());
+   if (adapter.unreadable || NVIDIA_DUAL_MODE::AdaptorRefusesDV(type, dualMode, adapter.value))
+     return Driver::NONE;
+-  const bool complete = std::ranges::all_of(NVIDIA_NEEDS, [&connector](const char* name)
+-                                            { return connector.SupportsProperty(name); });
+   return complete ? Driver::NVIDIA_DRM : Driver::NONE;
+ }
+ } // namespace
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.h b/xbmc/windowing/gbm/drm/OutputHandover.h
+index d797bc3f3e2e033038655d1b8eaae8e1a128ade1..32f559fd7a479a709ca16a29bbd72d01a70b8b17 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.h
++++ b/xbmc/windowing/gbm/drm/OutputHandover.h
+@@ -46,9 +46,10 @@ public:
+     //! amdgpu with the Hades patches): the kernel builds the Dolby VSIF and the AVI InfoFrame and
+     //! rejects any scanout that is not bit exact.
+     KMS_PROPERTIES,
+-    //! nvidia-drm 615.71.09 or later with the "max bpc" property, on HDMI: user space supplies
+-    //! the Dolby VSIF through NV_HDMI_VSIF_METADATA, and the scanout is kept bit exact by
+-    //! neutral colour settings, 8 bpc and no dithering.
++    //! nvidia-drm 615.71.09 or later with the "max bpc" property, on HDMI or through a
++    //! DisplayPort to HDMI converter (nvidia-open-kernel-modules-9098): user space supplies the
++    //! Dolby VSIF through NV_HDMI_VSIF_METADATA, and the scanout is kept bit exact by neutral
++    //! colour settings, 8 bpc and no dithering.
+     NVIDIA_DRM,
+   };
+   static Driver DriverOf(CDRMConnector& connector);
+@@ -57,8 +58,12 @@ public:
+   static void SetConverterUse(DV_CONVERTER::Use use);
+   //! What DV_CONVERTER::Decide() says of this connector (read from the kernel now)
+   static DV_CONVERTER::Offer ConverterOffer(CDRMConnector& connector);
+-  //! DVBRIDGE_DV_CONVERTER of a DisplayPort connector that has it (nothing otherwise)
++  //! DVBRIDGE_DV_CONVERTER of a DisplayPort connector that has it (nothing otherwise, nor where
++  //! nvidia-drm drives it as HDMI: NvidiaDrivenAsHdmi())
+   static std::optional<uint64_t> ConverterVerdict(CDRMConnector& connector);
++  //! Hades: what kodi.log says of a converter that native output goes through (DV_CONVERTER::Way()),
++  //! by the setting, the test and its trial as they are now
++  static std::string ConverterWay(CDRMConnector& connector);
+   //! Hades: DVBRIDGE_DV_CONVERTER_ID of a DisplayPort connector that has it, as the kernel has it
+   //! now (not valid otherwise)
+   static DV_CONVERTER::Identity ConverterIdentity(CDRMConnector& connector);
+@@ -74,6 +79,8 @@ public:
+   static DV_DUAL_MODE::Offer DualModeOffer(CDRMConnector& connector);
+   //! Hades: DVBRIDGE_DUAL_MODE of a DisplayPort connector that has it (nothing otherwise)
+   static std::optional<uint64_t> DualModeVerdict(CDRMConnector& connector);
++  //! Hades: a DisplayPort connector that nvidia-drm drives as HDMI now (NV_DUAL_MODE_TMDS is 1)
++  static bool NvidiaDrivenAsHdmi(CDRMConnector& connector);
+   //! Hades: NV_DUAL_MODE_ADAPTOR of a DisplayPort connector of nvidia-drm that has it (nothing
+   //! otherwise): the passive dual-mode adaptor behind it (NvidiaDualMode.h)
+   static std::optional<uint64_t> NvidiaAdaptorVerdict(CDRMConnector& connector);

@@ -393,8 +393,10 @@ int main(void)
              "to the brightest %.1f",
              c->what, l1.clip_code[0], l1.clip_code[1], (double)l1.clip_weight[0], (double)l1.clip_weight[1], code0,
              code1, w0, w1, (double)l1.clip, expect, expect * 4095.0, (double)l1.max * 4095.0);
+    const bool from_l10 = b0->l10 || (b1 && b1->l10);
     Check(read && l1.clip_code[0] == code0 && l1.clip_code[1] == code1 && fabs(l1.clip_weight[0] - w0) < 1e-6 &&
-              fabs(l1.clip_weight[1] - w1) < 1e-6 && fabs(l1.clip - expect) < 2e-7 && l1.clip > 0.0f,
+              fabs(l1.clip_weight[1] - w1) < 1e-6 && fabs(l1.clip - expect) < 2e-7 && l1.clip > 0.0f &&
+              l1.clip_l10 == from_l10,
           id, what);
     // the mapping reads the brightest moved, and its table is that of a scene whose brightest is there
     Make(&m, s->max, s->avg, read ? &l1 : NULL, &with);
@@ -442,7 +444,7 @@ int main(void)
              l1.clip_code[0], l1.clip_code[1], (double)l1.clip_weight[0], (double)l1.clip_weight[1],
              (double)l1.clip);
     Check(read && l1.clip_code[0] == 0 && l1.clip_code[1] == 0 && l1.clip_weight[0] == 0.0f &&
-              l1.clip_weight[1] == 0.0f && l1.clip == 0.0f,
+              l1.clip_weight[1] == 0.0f && l1.clip == 0.0f && !l1.clip_l10,
           id, what);
     Make(&m, c->s.max, c->s.avg, &l1, &with);
     Make(&m, c->s.max, c->s.avg, &l1_plain, &without);
@@ -492,7 +494,7 @@ int main(void)
         snprintf(what, sizeof(what), "targets %u %u %u: %.5f PQ codes, wanted %.5f",
                  s.block[0].l10, s.block[1].l10, s.block[2].l10,
                  (double)l1.clip * 4095, expected * 4095);
-        Check(read && fabs(l1.clip - expected) < 2e-7 &&
+        Check(read && fabs(l1.clip - expected) < 2e-7 && l1.clip_l10 == !ambiguous &&
                   l1.clip_code[0] == (ambiguous ? 0 : code) && l1.clip_code[1] == 0 &&
                   fabs(l1.clip_weight[0] - (ambiguous ? 0.0 : share)) < 1e-6 &&
                   l1.clip_weight[1] == 0.0f, id, what);
@@ -509,13 +511,84 @@ int main(void)
     }
   }
 
+  // Compare a repeated neighbor to the original block alone, and a conflicting pair to a known tie
+  // (same target, different clip). Keep the original order, weights and tone table in both directions.
+  for (int side = 0; side < 2; ++side)
+  {
+    const struct Display* d = side ? &hdr : &ll;
+    const struct dvbridge_hdr10_mapping m = MappingOf(d);
+    const unsigned pq = side ? 3388 : 2851;
+    const char* cases[] = {"single", "different-clip", "alias", "repeat", "vector", "white", "unknown", "minimum"};
+    struct dvbridge_level1 ref[2] = {{0}};
+    struct Made table[2] = {0};
+    for (size_t k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
+    {
+      const struct Scene s = {"repeat", 3388, 1227, 3696, 1, k ? 2 : 1,
+                              {{20, 2176, pq}, {k == 3 ? 20u : 21u, k == 1 ? 2304u : 2176u, pq}}, 0};
+      size_t len = 0;
+      AVDOVIMetadata* md = Metadata(&s, &len);
+      struct dvbridge_level1 l1 = {0};
+      snprintf(id, sizeof(id), "neighbor-%s-%s", d->name, cases[k]);
+      if (!md || !dvbridge_level1_effective(md, len, &l1))
+      {
+        Check(0, id, "cannot read the scene");
+        av_free(md);
+        break;
+      }
+      for (int i = 0; i < s.blocks; ++i)
+      {
+        AVDOVIDmData* a = av_dovi_get_ext(md, 1 + i * 2);
+        AVDOVIDmData* b = av_dovi_get_ext(md, 2 + i * 2);
+        // Seven neutral 12-bit controls and a clip code, then six saturation and six hue fields.
+        const unsigned int clip = a->l8.clip_trim;
+        const uint8_t l8[25] = {a->l8.target_display_index, 128, 8, 0, 128, 8, 0, 128, 8, 0, 128,
+                                clip >> 8, clip & 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128};
+        b->l10.target_primary_index = 255;
+        const uint8_t l10[21] = {b->l10.target_display_index, pq >> 4, (pq & 15) << 4, 0, 255,
+                                 132, 208, 64, 16, 51, 36, 120, 89, 34, 49, 16, 84, 61, 9, 64, 66};
+        a->dvbridge_raw_magic = b->dvbridge_raw_magic = 0x41424456;
+        a->dvbridge_original_length = sizeof(l8);
+        b->dvbridge_original_length = sizeof(l10);
+        memcpy(a->dvbridge_original_bytes, l8, sizeof(l8));
+        memcpy(b->dvbridge_original_bytes, l10, sizeof(l10));
+        if (i && k == 4)
+          a->dvbridge_original_bytes[24] ^= 1;
+        if (i && k == 5)
+          b->dvbridge_original_bytes[20] ^= 1;
+        if (i && k == 6)
+          a->dvbridge_raw_magic = 0;
+        if (i && k == 7)
+          b->l10.target_min_pq = b->dvbridge_original_bytes[3] = 1;
+      }
+      dvbridge_level1_clip(md, len, &m, &l1);
+      Make(&m, s.max, s.avg, &l1, &with);
+      av_free(md);
+      if (k < 2)
+      {
+        ref[k] = l1;
+        table[k] = with;
+        if (!k)
+          Check(l1.clip > 0 && l1.clip_code[0] == 2176 && l1.clip_l10, id, "the single neighbor moves the peak");
+        continue;
+      }
+      const int tie = k >= 4;
+      const struct dvbridge_level1* expected = &ref[tie];
+      Check(l1.clip == expected->clip && l1.clip_l10 == expected->clip_l10 &&
+                !memcmp(l1.clip_code, expected->clip_code, sizeof(l1.clip_code)) &&
+                !memcmp(l1.clip_weight, expected->clip_weight, sizeof(l1.clip_weight)) &&
+                with.max_pq_y == table[tie].max_pq_y && !memcmp(with.lut, table[tie].lut, sizeof(with.lut)),
+            id, tie ? "the same mapping as a real tie" : "the same mapping as the single neighbor");
+    }
+  }
+
   // no mapping, no metadata: nothing set, nothing read
   {
-    struct dvbridge_level1 l1 = {.clip_code = {7, 7}, .clip_weight = {1.0f, 1.0f}, .clip = 0.5f};
+    struct dvbridge_level1 l1 = {.clip_l10 = true, .clip_code = {7, 7},
+                                 .clip_weight = {1.0f, 1.0f}, .clip = 0.5f};
     const struct dvbridge_hdr10_mapping m = MappingOf(&hdr);
     dvbridge_level1_clip(NULL, 0, &m, &l1);
     Check(l1.clip_code[0] == 0 && l1.clip_code[1] == 0 && l1.clip_weight[0] == 0.0f && l1.clip_weight[1] == 0.0f &&
-              l1.clip == 0.0f,
+              l1.clip == 0.0f && !l1.clip_l10,
           "none-no-metadata", "no metadata: the clip of level 1 is cleared to none");
   }
 

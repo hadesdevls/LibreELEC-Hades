@@ -178,6 +178,45 @@ int main(void)
     l1 = take(m, 5, 0, NULL);
     check(!l1.refresh, c, "no cut on picture 5 after the seek (refresh)", l1.refresh, 0);
 
+    /* The timestamp is copied, with no conversion. A change of time origin must not
+     * change which picture goes into a scene. One part per million at six hours
+     * exceeds one picture at 60 Hz. Include late and early GPU completion. */
+    const double rates[] = {24000.0 / 1001, 24, 48, 60000.0 / 1001, 60, 120};
+    const double hours[] = {0, 3, 6, 13, -13};
+    for (unsigned r = 0; r < sizeof(rates) / sizeof(rates[0]); ++r) {
+        for (unsigned h = 0; h < sizeof(hours) / sizeof(hours[0]); ++h) {
+            const double now = hours[h] * 3600.0 * 1000000.0;
+            const double step = 1000000.0 / rates[r];
+            char label[64];
+            snprintf(label, sizeof(label), "offset %.0f h at %.3f Hz", hours[h], rates[r]);
+            dvbridge_measured_reset(m, false);
+            add(m, now + step, BRIGHT);
+            take(m, now, 0, &found);
+            check(!found, label, "future reading stays queued", found, 0);
+            l1 = take(m, now + step, 0, &found);
+            check(found && l1.own_light == (float)BRIGHT, label, "next picture owns its reading",
+                  found, 1);
+
+            dvbridge_measured_reset(m, false);
+            add(m, now - 2 * step, DIM);
+            take(m, now - 2 * step, 0, NULL);
+            add(m, now - step, BRIGHTEST);
+            add(m, now, DIM);
+            l1 = take(m, now, 1, &found);
+            check(found && l1.own_light == (float)DIM, label, "cut owns its reading",
+                  l1.own_max_pq, code(DIM));
+            check(l1.refresh && l1.max_pq == code(DIM), label, "late highlight precedes the cut",
+                  l1.max_pq, code(DIM));
+
+            dvbridge_measured_reset(m, false);
+            add(m, now + step, BRIGHT);
+            found = dvbridge_measured_take_scene(m, now, &l1);
+            check(!found, label, "no static peak, no future reading", found, 0);
+            found = dvbridge_measured_take_scene(m, now + step, &l1);
+            check(found && l1.own_light == (float)BRIGHT, label, "next scene reading kept", found, 1);
+        }
+    }
+
     dvbridge_measured_destroy(m);
     printf("CUTS: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

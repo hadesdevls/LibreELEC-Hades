@@ -241,7 +241,12 @@ need('  if (!FramePackedByOffsets() || !m_mode)\n    return std::nullopt;\n  ret
 need('  if (STEREO::LayoutOf(mode.flags) != STEREO::Layout::FRAME_PACKING)\n    return std::nullopt;' in mode_test and
      'return AskFramePacked(mode, mode.hdisplay, static_cast<uint32_t>(mode.vdisplay + mode.vtotal), bo,' in mode_test,
      'TestFramePackedMode(): only a frame-packed mode, the plane over its whole frame')
-need('DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0)' in ask and ask.count('drmModeAtomicCommit(m_fd') == 1,
+second = read('xbmc/windowing/gbm/SecondOutput.cpp')
+asks = second[second.index('int TestOf('):second.index('\n}\n', second.index('int TestOf('))]
+need('  if (Ask(request.get(), DRM_MODE_ATOMIC_ALLOW_MODESET) == 0)\n    return true;' in ask and 'drmModeAtomicCommit(m_fd' not in ask and
+     'return SECOND_SCREEN::Ask(m_fd, ' in body(ATOMIC, 'int CDRMAtomic::Ask(') and
+     asks.count('drmModeAtomicCommit(') == 1 and '| DRM_MODE_ATOMIC_TEST_ONLY' in asks and
+     'drmModeAtomicCommit(' not in body(second, '\nint Ask('),
      'AskFramePacked(): only a test commit (nothing changes on the output)')
 need('CDRMPropertyBlob mode(m_fd, &asked, sizeof(asked));' in ask and 'add(m_crtc, "MODE_ID", mode.Get());' in ask and
      'add(m_connector, "CRTC_ID", m_crtc->GetCrtcId());' in ask,
@@ -256,7 +261,7 @@ need(before(commit, 'm_req = oldRequest;', 'if (!FALLBACK_FRAME::GoesOut(source,
      'DrmAtomicCommit(): the frame goes into the request before only where its plane can show it')
 need('const bool fenced = rendered && !notMade && m_inFenceFd != -1;' in commit,
      'DrmAtomicCommit(): no fence of the frame in a request before that is not committed')
-need('  if (notMade)\n  {\n    ret = -1;\n    errno = ENOSPC;\n  }\n  else\n    ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags, nullptr);' in commit,
+need('  if (notMade)\n  {\n    ret = -1;\n    errno = ENOSPC;\n  }\n  else\n  {\n    ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags, nullptr);' in commit,
      'DrmAtomicCommit(): such a request is not committed; what follows is as for the answer of the kernel')
 need('      if (!notMade)\n        CLog::LogF(LOGERROR, "atomic commit failed: {}", strerror(error));' in commit,
      'DrmAtomicCommit(): a commit not made is not said as "atomic commit failed"')

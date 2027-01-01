@@ -25,15 +25,20 @@ struct dvbridge_renderer {
     struct dvbridge_hdr10_mapping hdr10_mapping;
     bool hdr10_whole, upscaled, curve_given, curve_fits, direct_drawn;
     int hdr10_shown;
+    bool low_latency, ready, tunnel_frame;
+    const void *pending;
+    unsigned ll_levels, next_levels;
 };
 struct upscaler { int method; };
 static const void *direct; // the framebuffer of the window, for a picture that is drawn into it at once
 #include "cache_get.inc"
+#include "cache_levels.inc"
 static void draw(struct dvbridge_renderer *r, int into, int kept, bool sdr, int method)
 {
     struct dvbridge_view view = {0,0,1920,1080,0,0,3840,2160};
     const struct upscaler shader = {method};
     const struct upscaler *up = method ? &shader : NULL;
+    const unsigned levels = r->next_levels;
 #include "cache_write.inc"
 }
 static void target(struct dvbridge_renderer *r, struct dvbridge_hdr10_mapping m,
@@ -94,8 +99,62 @@ static void targets(struct dvbridge_renderer *r)
     assert(p->mapped && p->hdr && !p->sdr_white && !p->sdr_gamma);
 }
 
+static void used_levels(void)
+{
+    const unsigned l1 = 1u << 1, l2 = 1u << 2, l3 = 1u << 3, l8 = 1u << 8, l10 = 1u << 10;
+    struct dvbridge_hdr10_mapping m = {.target = DVBRIDGE_HDR10_TARGET_HDR10};
+    struct dvbridge_level1 s = {.level3 = true, .offset = {0, 42, 0}};
+    struct trim_pass pass = {.on = true, .trim = {.level = 2, .gain = 1.125f, .power = 1.0f}};
+    assert(mapped_levels(NULL, &m, &pass) == 0); // No hook call.
+    assert(mapped_levels(&s, &m, &pass) == l1); // Rejected offsets.
+    pass.called = true;
+    assert(mapped_levels(&s, &m, &pass) == (l1 | l2));
+    pass.trim.level = 8;
+    s.applied = true;
+    assert(mapped_levels(&s, &m, &pass) == (l1 | l3 | l8));
+    pass.trim.target_l10 = true;
+    assert(mapped_levels(NULL, &m, &pass) == (l8 | l10));
+    pass.trim.gain = 1.0f;
+    assert(mapped_levels(NULL, &m, &pass) == 0); // Identity, even with a known target.
+    pass.trim.chroma = 0.125f;
+    assert(mapped_levels(NULL, &m, &pass) == 0);
+    pass.v.b[3] = DVBRIDGE_TRIM_COLOR_B3;
+    assert(mapped_levels(NULL, &m, &pass) == 0); // No saturation gain in B.3.
+    pass.trim.saturation = 0.125f;
+    assert(mapped_levels(NULL, &m, &pass) == (l8 | l10));
+    pass.v.b[3] = DVBRIDGE_TRIM_COLOR_NONE;
+    assert(mapped_levels(NULL, &m, &pass) == 0); // HDR10 omits both color controls.
+    pass.v.b[3] = DVBRIDGE_TRIM_COLOR_IPT;
+    pass.trim.saturation = 0.0f;
+    assert(mapped_levels(NULL, &m, &pass) == (l8 | l10));
+    pass.on = false;
+    s.offset[1] = 0;
+    s.offset[0] = 42;
+    s.min = 0.02f;
+    s.clip = 0.03f;
+    assert(mapped_levels(&s, &m, &pass) == (l1 | l8)); // Retry with only a clip from a preset.
+    s.clip_l10 = true;
+    assert(mapped_levels(&s, &m, &pass) == (l1 | l8 | l10));
+    m.target = DVBRIDGE_HDR10_TARGET_SDR;
+    m.curve = DVBRIDGE_HDR10_CURVE_BT2390;
+    assert(mapped_levels(&s, &m, &pass) == (l1 | l3 | l8 | l10));
+    struct dvbridge_renderer r = {.ready = true, .low_latency = true, .pending = &s, .ll_levels = l8};
+    assert(dvbridge_render_ll_levels(&r) == l8);
+    r.ready = false;
+    assert(!dvbridge_render_ll_levels(&r));
+    r.ready = true;
+    r.pending = NULL;
+    assert(!dvbridge_render_ll_levels(&r));
+    r.pending = &s;
+    r.low_latency = false;
+    assert(!dvbridge_render_ll_levels(&r));
+    r.low_latency = r.tunnel_frame = true;
+    assert(!dvbridge_render_ll_levels(&r));
+}
+
 int main(void)
 {
+    used_levels();
     struct dvbridge_renderer r = {0};
     assert(!dvbridge_render_picture_info(NULL));
     assert(!dvbridge_render_picture_info(&r));
@@ -106,17 +165,22 @@ int main(void)
     r.hdr10_mapping.enabled = r.curve_given = true;
     r.hdr10_mapping.curve = 2;
     r.upscaled = false;
+    r.next_levels = 1u << 8;
     draw(&r,1,-1,false,7);
     const struct dvbridge_picture_info *q = dvbridge_render_picture_info(&r);
     assert(q != p && q->hdr && q->mapped && q->hdr10plus && !q->fits && q->curve==2 && !q->upscaler);
     r.curve_given = false;
+    r.next_levels = 1u << 2;
     draw(&r,0,0,false,7);
     assert(dvbridge_render_picture_info(&r)==p && p->upscaler==3 && !p->hdr && !p->mapped);
+    assert(p->mapped_levels == 0);
     draw(&r,1,1,true,7);
     assert(dvbridge_render_picture_info(&r)==q && q->hdr10plus && q->hdr);
+    assert(q->mapped_levels == (1u << 8));
     r.curve_given = r.curve_fits = true;
     draw(&r,0,-1,false,0);
     assert(dvbridge_render_picture_info(&r)->fits);
+    assert(dvbridge_render_picture_info(&r)->mapped_levels == (1u << 2));
     r.hdr10_whole = false;
     assert(!dvbridge_render_picture_info(&r));
     // (3.0) drawn at once: its own facts, those of the textures as they were, and none of them the last picture
@@ -124,15 +188,18 @@ int main(void)
     r.hdr10_mapping.enabled = r.curve_given = false;
     r.upscaled = true;
     direct = &r;
+    r.next_levels = 0;
     draw(&r,0,-1,true,5);
     direct = NULL;
     p = dvbridge_render_picture_info(&r);
     assert(p && p != &r.picture_info[0] && p != &r.picture_info[1] && p->upscaler==5 && !p->hdr && !p->mapped);
     assert(r.picture_info[0].hdr==kept[0].hdr && r.picture_info[0].fits==kept[0].fits && !r.hdr10_whole);
+    assert(!p->mapped_levels && r.picture_info[0].mapped_levels == (1u << 2));
     draw(&r,1,1,true,7);
     p = dvbridge_render_picture_info(&r);
     assert(p==&r.picture_info[1] && p->hdr10plus==kept[1].hdr10plus);
+    assert(p->mapped_levels == (1u << 8));
     r.upscaled = false;
     targets(&r);
-    puts("ok: mapped SDR whites, transfers and gamuts, no picture, active and failed shader, two cached views, HDR10+ retained, fitting scene, lost texture, drawn at once");
+    puts("ok: mapped Dolby Vision levels, mapped SDR whites, transfers and gamuts, no picture, active and failed shader, two cached views, HDR10+ retained, fitting scene, lost texture, drawn at once");
 }

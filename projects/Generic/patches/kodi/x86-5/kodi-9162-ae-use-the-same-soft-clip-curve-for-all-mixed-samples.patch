@@ -1,26 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 09:24:40 +0000
-Subject: [PATCH] [AE] Use the same soft clip curve for all mixed samples
+Subject: [PATCH] [AE] Keep the soft clip curve consistent across vector widths
 
-The SIMD denominator used 36 + x^2 instead of 27 + 9x^2. Mixing
-two samples of 0.75 could produce 1.147 instead of 0.929, and even
-the gain of quieter channels depended on the buffer alignment.
-
-Limit the input before squaring it and bound rounding at full scale.
-Use unaligned loads and the scalar curve for the tail. On x86-64,
-use AVX for longer blocks only when supported at runtime.
-
-Fixes: 369984f6fcba ("[AE] core: add base files and support for ALSA/OSS")
+Piers corrects the SSE formula and the tail. Also handle non-finite
+values and bound rounding at full scale. Keep the unaligned loads,
+the AVX path on supported processors and the alignment tests.
 ---
- xbmc/cores/AudioEngine/Utils/AEUtil.cpp       | 167 +++++++-----------
+ xbmc/cores/AudioEngine/Utils/AEUtil.cpp       | 116 ++++++++++--------
  .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
- .../Utils/test/TestAESoftClamp.cpp            |  95 ++++++++++
- 3 files changed, 161 insertions(+), 102 deletions(-)
+ .../Utils/test/TestAESoftClamp.cpp            |  95 ++++++++++++++
+ 3 files changed, 160 insertions(+), 52 deletions(-)
  create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAESoftClamp.cpp
 
 diff --git a/xbmc/cores/AudioEngine/Utils/AEUtil.cpp b/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
-index c8ff20006642d8144cc7e0224fa2fae93678641f..6833a5cf8ffae32f34cca24799a546a06f5c80f9 100644
+index 9d557dda30c4fc7f3e6623ff26f38b65ef23cb64..6833a5cf8ffae32f34cca24799a546a06f5c80f9 100644
 --- a/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
 +++ b/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
 @@ -14,11 +14,13 @@
@@ -38,7 +32,7 @@ index c8ff20006642d8144cc7e0224fa2fae93678641f..6833a5cf8ffae32f34cca24799a546a0
  #endif
  
  void AEDelayStatus::SetDelay(double d)
-@@ -317,118 +319,79 @@ void CAEUtil::SSEMulAddArray(float *data, float *add, const float mul, uint32_t
+@@ -317,69 +319,79 @@ void CAEUtil::SSEMulAddArray(float *data, float *add, const float mul, uint32_t
  
  inline float CAEUtil::SoftClamp(const float x)
  {
@@ -89,13 +83,11 @@ index c8ff20006642d8144cc7e0224fa2fae93678641f..6833a5cf8ffae32f34cca24799a546a0
 +#if defined(HAVE_SSE) && defined(__SSE__) && defined(__x86_64__) && defined(__GNUC__)
 +namespace
  {
--#if !defined(HAVE_SSE) || !defined(__SSE__)
--  for (uint32_t i = 0; i < count; ++i)
--    data[i] = SoftClamp(data[i]);
--
--#else
+-#if defined(HAVE_SSE) && defined(__SSE__)
+-  const __m128 lower = _mm_set_ps1(-3.0f);
+-  const __m128 upper = _mm_set_ps1(3.0f);
 -  const __m128 c1 = _mm_set_ps1(27.0f);
--  const __m128 c2 = _mm_set_ps1(27.0f + 9.0f);
+-  const __m128 c2 = _mm_set_ps1(9.0f);
 -
 -  /* work around invalid alignment */
 -  while (((uintptr_t)data & 0xF) && count > 0)
@@ -127,81 +119,31 @@ index c8ff20006642d8144cc7e0224fa2fae93678641f..6833a5cf8ffae32f34cca24799a546a0
 +} // namespace
 +#endif
  
--  uint32_t even = count & ~0x3;
--  for (uint32_t i = 0; i < even; i+=4, data+=4)
 +void CAEUtil::ClampArray(float* data, uint32_t count)
 +{
 +#if defined(HAVE_SSE) && defined(__SSE__)
 +#if defined(__x86_64__) && defined(__GNUC__)
 +  // Small or per-channel blocks do not amortize the wider loop.
 +  if (count >= 128 && __builtin_cpu_supports("avx"))
-   {
--    /* tanh approx clamp */
--    __m128 dt = _mm_load_ps(data);
--    __m128 tmp     = _mm_mul_ps(dt, dt);
--    *(__m128*)data = _mm_div_ps(
--      _mm_mul_ps(
--        dt,
--        _mm_add_ps(c1, tmp)
--      ),
--      _mm_add_ps(c2, tmp)
--    );
++  {
 +    ClampBlocks(data, count);
 +    data += count & ~7u;
 +    count &= 7u;
-   }
--
--  if (even != count)
++  }
 +#endif
 +  // Run the same curve for all channels, including unaligned planes and
 +  // the scalar tail. Bound the input before squaring it.
 +  const __m128 a = _mm_set1_ps(27.0f);
 +  const __m128 b = _mm_set1_ps(9.0f);
 +  const __m128 sign = _mm_set1_ps(-0.0f);
-+  while (count >= 4)
+   while (count >= 4)
    {
--    uint32_t odd = count - even;
--    if (odd == 1)
--      data[0] = SoftClamp(data[0]);
--    else
--    {
--      __m128 dt;
--      __m128 tmp;
--      __m128 out;
--      if (odd == 2)
--      {
--        /* tanh approx clamp */
--        dt  = _mm_setr_ps(data[0], data[1], 0, 0);
--        tmp = _mm_mul_ps(dt, dt);
--        out = _mm_div_ps(
--          _mm_mul_ps(
--            dt,
--            _mm_add_ps(c1, tmp)
--          ),
--          _mm_add_ps(c2, tmp)
--        );
--
--        data[0] = ((float*)&out)[0];
--        data[1] = ((float*)&out)[1];
--      }
--      else
--      {
--        /* tanh approx clamp */
--        dt  = _mm_setr_ps(data[0], data[1], data[2], 0);
--        tmp = _mm_mul_ps(dt, dt);
--        out = _mm_div_ps(
--          _mm_mul_ps(
--            dt,
--            _mm_add_ps(c1, tmp)
--          ),
--          _mm_add_ps(c2, tmp)
--        );
--
--        data[0] = ((float*)&out)[0];
--        data[1] = ((float*)&out)[1];
--        data[2] = ((float*)&out)[2];
--      }
--    }
+-    /* tanh approx clamp */
+-    const __m128 samples = _mm_max_ps(lower, _mm_min_ps(upper, _mm_load_ps(data)));
+-    const __m128 squared = _mm_mul_ps(samples, samples);
+-    const __m128 numerator = _mm_mul_ps(samples, _mm_add_ps(c1, squared));
+-    const __m128 denominator = _mm_add_ps(c1, _mm_mul_ps(c2, squared));
+-    _mm_store_ps(data, _mm_div_ps(numerator, denominator));
 +    const __m128 samples = _mm_loadu_ps(data);
 +    const __m128 magnitude = _mm_andnot_ps(sign, samples);
 +    const __m128 v = _mm_min_ps(_mm_max_ps(magnitude, _mm_setzero_ps()), _mm_set1_ps(3.0f));
@@ -210,10 +152,12 @@ index c8ff20006642d8144cc7e0224fa2fae93678641f..6833a5cf8ffae32f34cca24799a546a0
 +    const __m128 denominator = _mm_add_ps(a, _mm_mul_ps(b, square));
 +    const __m128 limited = _mm_min_ps(_mm_div_ps(numerator, denominator), _mm_set1_ps(1.0f));
 +    _mm_storeu_ps(data, _mm_or_ps(_mm_and_ps(samples, sign), limited));
-+    data += 4;
-+    count -= 4;
+     data += 4;
+     count -= 4;
    }
  #endif
+-  for (uint32_t index = 0; index < count; ++index)
+-    data[index] = SoftClamp(data[index]);
 +  for (uint32_t i = 0; i < count; ++i)
 +    data[i] = SoftClamp(data[i]);
  }

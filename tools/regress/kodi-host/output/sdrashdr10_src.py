@@ -154,6 +154,8 @@ langs = sorted(d for d in os.listdir(over) if os.path.isdir(os.path.join(over, d
 bad = []
 for d in langs:
     s = strings('system/language-overlay/%s/strings.po' % d)
+    if d == 'resource.language.en_us':  # (what is not written otherwise there is read from en_gb)
+        s = {**{i: (en[i][0], en[i][0]) for i in IDS if i in en}, **s}
     if not all(s.get(i, ('', ''))[0] == en.get(i, ('-',))[0] and s[i][1] for i in IDS):
         bad.append(d + ' lacks one')
         continue
@@ -161,7 +163,7 @@ for d in langs:
             66234: ('SDR > HDR10',)}
     bad += ['%s #%d without %s' % (d, i, w) for i, words in keep.items() for w in words
             if w not in s[i][1].replace('cd/m²', 'cd/m2')]
-need(len(langs) == 71 and not bad, 'and in the 71 languages of the overlay' + (': ' + '; '.join(bad[:6]) if bad else ''))
+need(len(langs) == 72 and not bad, 'and in the 72 languages of the overlay' + (': ' + '; '.join(bad[:6]) if bad else ''))
 
 print('SDRASHDR10-SRC ' + ('FAILED (%d)' % len(fails) if fails else 'PASSED'))
 sys.exit(1 if fails else 0)

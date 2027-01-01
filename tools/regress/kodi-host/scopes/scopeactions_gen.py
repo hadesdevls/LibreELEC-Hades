@@ -13,6 +13,7 @@ import sys
 root = Path(sys.argv[1]) / 'xbmc'
 out = Path(sys.argv[2])
 dialog = (root / 'dialogs/GUIDialogHadesScopes.cpp').read_text()
+sound = (root / 'dialogs/GUIDialogHadesScopesSound.cpp').read_text()
 header = (root / 'dialogs/GUIDialogHadesScopes.h').read_text()
 player = (root / 'interfaces/builtins/PlayerBuiltins.cpp').read_text()
 panel = (root / 'dialogs/HadesPanelActions.cpp').read_text()
@@ -35,11 +36,15 @@ def between(src, a, b):
 
 code = ['namespace HADES_SCOPES {', between(service, 'enum Holder', 'constexpr int64_t AFAR_EVERY_US')]
 for signature in ('static void OpenFor(Holder who)', 'static void CloseFor(Holder who)', 'void OpenAfar()',
-                  'void CloseAfar()', 'bool IsOpenAfar()', 'void Open()', 'void Close()'):
+                  'void CloseAfar()', 'void OpenRoom()', 'void CloseRoom()', 'bool IsOpenAfar()', 'void Open()', 'void Close()',
+                  'bool IsCurrentVideo(const Shown& shown)'):
     code.append(method(service, signature))
+    if signature == 'void CloseAfar()':
+        code.append('static int s_rooms = 0;')
 code.append('}')
+code.append(between(dialog, 'constexpr int TABS = ', ';') + ';')
 code.append(between(dialog, 'constexpr unsigned int HINT_MS', '\n//! In milliseconds'))
-code.append(between(dialog, 'constexpr std::array<const char*, 7> VIEW_NAMES', '\n} // namespace'))
+code.append(between(dialog, 'constexpr std::array<const char*, 8> VIEW_NAMES', '\n} // namespace'))
 for line in ('constexpr int PLATE = ', 'constexpr int CORNER = ', 'constexpr int PILL = ', 'constexpr float PLATE_LEFT = ',
              'constexpr float CORNER_WIDE = ', 'constexpr float MARGIN = ', 'constexpr float PLATE_COLOURS = '):
     code.append(between(dialog, '\n' + line, ';') + ';')
@@ -51,6 +56,16 @@ code.append(between(dialog, '//! The setting that keeps how the window was', '//
 code.append(between(dialog, '//! Another view, size, corner or paint', '// ---- what is shown'))
 for name in ('Set(', 'SetMeasurement(', 'FrameMove('):
     code.append(method(dialog, 'void CGUIDialogHadesScopes::' + name))
+# (3.1) the keys of the room of the speakers, and its readings
+code.append(between(sound, 'constexpr std::array HEIGHTS{', ';') + ';')
+code.append(between(sound, 'constexpr double WAITS =', ';') + ';')
+for name in ('void CGUIDialogHadesScopes::SoundMove()', 'bool CGUIDialogHadesScopes::SoundHold()',
+             'void CGUIDialogHadesScopes::SoundGoesOn()', 'bool CGUIDialogHadesScopes::SoundKey(',
+             'void CGUIDialogHadesScopes::SoundRoom(bool in)', 'void CGUIDialogHadesScopes::SoundOk()',
+             'std::string_view CGUIDialogHadesScopes::SoundNothing('):
+    code.append(method(sound, name).replace('RoomAt(PLANS[1])', 'RoomAt(1)')
+                .replace('  Shown shown = HADES_SOUND', '  HADES_SOUND::Shown shown = HADES_SOUND').replace('(const Shown& shown)', '(const HADES_SOUND::Shown& shown)')
+                .replace('=\n      WhyNothing(', '= HADES_SOUND::WhyNothing(').replace('Clock() -', 'HADES_SOUND::Clock() -'))
 words = method(dialog, 'void CGUIDialogHadesScopes::Words(')
 code.append(words[:words.index('  constexpr std::array<uint32_t, 5> TITLES')] + '  WordsBelow();\n}')
 code.append(method(panel, 'void CHadesPanelActions::Analyser()'))
@@ -70,5 +85,6 @@ code.append(full[:full.index('  case ACTION_SHOW_OSD_TIME:')] + full[full.rindex
     '\n' + between(header, '  void Remember() const;', '\n  void Arrange();') +
     '\n' + between(header, '  void MakeWay();', '\n  void ArrangeTabs();') +
     '\n' + between(header, '  bool Paints() const', '\n  void AskFor();') +
+    '\n' + between(header, '  bool m_soundOpen = false;', '\n  std::shared_ptr<const HADES_SOUND::Shown> m_still;') +
     '\n' + between(header, '  static inline bool m_asked', '\n  std::vector<Place> m_places;') +
     '\n' + between(header, '  uint64_t m_generation = 0;', '\n};') + '\n')

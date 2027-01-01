@@ -81,10 +81,10 @@ void Keep()
   Goes();
   Check(W().asked == 1 && W().closes == 25000 && W().settings[OUTPUT] == "2" && W().settings[LINES].empty() && W().set == 1 && W().saves == 1,
         "keep: the setting, and the mode is chosen again");
-  Check(W().heading == "Switch the display to 3D (HDMI)" && W().yes == "Keep 2160p" && W().no == "Stay at 1080p" &&
-            W().text == "This display takes 3D only up to 1080p: it goes out there, and the display switches to 3D by itself. Each eye has "
-                        "960x1080.[CR]At 2160p each eye would have 1920x2160. You then switch the display to 3D yourself, with its remote "
-                        "control, at the start and at the end of each film.",
+  Check(W().heading == "Switch the display to 3D (HDMI)" && W().yes == "Use 2160p" && W().no == "Stay at 1080p" &&
+            W().text == "This display accepts 3D only up to 1080p. The film is sent that way and the display switches to 3D automatically, with "
+                        "960x1080 for each eye.[CR]At 2160p, each eye would have 1920x2160. You would have to switch the display to 3D "
+                        "yourself, with its remote control, at the start and at the end of each film.",
         "what is asked: " + W().text);
 }
 void Stay()
@@ -136,7 +136,7 @@ void Another()
   Check(W().asked == 0, "another question is open: this one waits for the next film");
   W().open = false;
   Goes({false, 1280, 720, 3840, 2160});
-  Check(W().asked == 1 && W().text.find("Each eye has 1280x360.") != std::string::npos && W().text.find("3840x1080") != std::string::npos,
+  Check(W().asked == 1 && W().text.find("with 1280x360 for each eye.") != std::string::npos && W().text.find("3840x1080") != std::string::npos,
         "which has its own numbers: " + W().text);
 }
 void ProjectorOfHades()
@@ -145,7 +145,7 @@ void ProjectorOfHades()
   std::thread later([] { std::this_thread::sleep_for(6s); W().can = PROJECTOR::CanStereo::YES; });
   Goes();
   later.join();
-  Check(W().asked == 1 && W().text.find("Hades then switches the projector to 3D over the network") != std::string::npos &&
+  Check(W().asked == 1 && W().text.find("Hades would switch the projector to 3D over the network") != std::string::npos &&
             W().text.find("remote control") == std::string::npos,
         "a projector that Hades switches: waited for, and said so: " + W().text);
 }
@@ -171,7 +171,7 @@ void Languages()
     if (child == 0)
     {
       Goes();
-      Check(W().asked == 1 && W().text.size() > 100 && W().text.find('{') == std::string::npos && W().yes == "Mantener 2160p" &&
+      Check(W().asked == 1 && W().text.size() > 100 && W().text.find('{') == std::string::npos && W().yes == "Usar 2160p" &&
                 W().no == "Seguir a 1080p",
             std::string(language) + ": " + W().text);
       _exit(g_failed);

@@ -46,6 +46,23 @@ static_assert(!ConversionEligible(Setting::NEEDED, 7, 6, true, false, false, fal
 
 int main()
 {
+  // ---- (3.1) a record that says 6, the base layer of a disc, in a profile of one layer
+  {
+    using DVBRIDGE::CompatibilityOfOneLayer;
+    bool ok = true;
+    for (int profile : {8, 10})
+      ok &= CompatibilityOfOneLayer(profile, 6, true) == 1 && CompatibilityOfOneLayer(profile, 6, false) == 6 &&
+            DVBRIDGE::BaseLayerIsHdr10(profile, CompatibilityOfOneLayer(profile, 6, true)) &&
+            !DVBRIDGE::BaseLayerIsHdr10(profile, 6);
+    Check("8.6 and 10.6 are 8.1 and 10.1 where the stream is HDR10, and as they say where it is not", ok);
+    ok = true;
+    for (int profile : {0, 4, 5, 7, 8, 9, 10, 20})
+      for (int compatible : {0, 1, 2, 4, 6})
+        for (bool hdr10 : {false, true})
+          ok &= (compatible == 6 && hdr10 && (profile == 8 || profile == 10)) ||
+                CompatibilityOfOneLayer(profile, compatible, hdr10) == compatible;
+    Check("every other record is as it says: that of a disc too (7.6)", ok);
+  }
   // ---- which streams
   {
     bool ok = true;
@@ -295,6 +312,12 @@ int main()
           I::Detail("dvhe.05.06", I::HDR10) == "dvhe.05.06, HDR10" &&
               I::Detail("dvhe.07.06", I::HDR10 | I::FEL) == "dvhe.07.06 FEL, HDR10" &&
               I::Detail("dvhe.07.06 FEL", I::HDR10 | I::FEL) == "dvhe.07.06 FEL, HDR10");
+    // what the player gives of a profile 7 stream, as the library keeps it
+    Check("the profile and its layer are two words",
+          I::Detail("7FEL", I::HDMI | I::FEL | I::CM4) == "7 FEL, CM4, HDMI DV" &&
+              I::Detail("7MEL", I::HDR10) == "7 MEL, HDR10" && I::Detail("7FEL", I::SDR | I::FEL) == "7 FEL, SDR" &&
+              I::Detail("7", I::HDMI | I::FEL) == "7 FEL, CM2.9, HDMI DV" && I::Detail("8.1", I::HDMI) == "8.1, CM2.9, HDMI DV");
+    Check("the detail is as it is kept while nothing has gone out", I::Detail("7FEL", 0) == "7FEL");
   }
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
   return failures != 0;

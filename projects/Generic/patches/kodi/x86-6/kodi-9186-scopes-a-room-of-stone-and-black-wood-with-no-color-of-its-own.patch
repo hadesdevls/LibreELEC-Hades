@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:10:13 +0000
+Subject: [PATCH] Scopes: a room of stone and black wood, with no color of its
+ own
+
+The room of the speakers was of boxes with one flat color each. It has now
+a floor of stone that shows what plays, a wall of slats behind the screen,
+speakers of stained wood with drivers that have a shape, and a lower sofa.
+Nothing in it has a color of its own, so that the light of the theme that is
+worn and that of the film are what gives it one.
+
+Detail that would be smaller than a pixel goes out by itself, and each
+speaker stands where it stood.
+---
+ system/hades/room.glsl                  | 205 +++++++++++++++++++-----
+ xbmc/cores/VideoPlayer/HadesSoundRoom.h |  37 +++--
+ 2 files changed, 188 insertions(+), 54 deletions(-)
+
+diff --git a/system/hades/room.glsl b/system/hades/room.glsl
+index b9984c8251b761d9290b4b6b34a761fc74596313..2b7c1d4a627eb27550a642312fe97192d45d9fd8 100644
+--- a/system/hades/room.glsl
++++ b/system/hades/room.glsl
+@@ -58,7 +58,9 @@ vec3 light(int s, vec3 at, vec3 normal, float rough)
+   float level = heard(s, far / WAVE);
+   // (a wave is brightest where it begins)
+   float front = max(level - heard(s, far / WAVE + 0.075), 0.0);
+-  return uTint[s] * uWorn * uSource[s].w * (level * (0.10 + 0.95 * level) + front * 1.7) * lit * spread / (0.05 + far * far * 1.65);
++  vec3 own = uTint[s] * uWorn;
++  own = mix(own, vec3(dot(own, vec3(0.26, 0.60, 0.14))), 0.32);
++  return own * uSource[s].w * (level * (0.10 + 0.95 * level) + front * 1.7) * lit * spread / (0.05 + far * far * 1.65);
+ }
+ 
+ // The light of the screen, as from three parts of it
+@@ -152,6 +154,22 @@ float past(vec3 at, vec3 from, int who)
+   return open;
+ }
+ 
++// The same for a whole texel, and from the whole of a speaker: with one point of each, the edge of a shadow that goes
++// across the floor would be a stair of texels
++float around_(vec3 at, vec3 normal, vec3 from, int who)
++{
++  vec3 along = normal.z > 0.5 ? vec3(1.0, 0.0, 0.0) : vec3(abs(normal.yx), 0.0);
++  vec3 up = normal.z > 0.5 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
++  vec2 texel = 2.0 * uRoom / (ON_FLOOR - 1.0);
++  float open = 0.0;
++  for (int k = 0; k < 9; ++k)
++  {
++    vec2 o = vec2(float(k % 3), float(k / 3)) - 1.0, much = 2.0 - abs(o);
++    open += past(at + (along * o.x + up * o.y) * texel.x, from + vec3(o.y, -o.x, o.y) * 0.025, who) * much.x * much.y;
++  }
++  return open / 16.0;
++}
++
+ // How much of the light from everywhere is kept by what stands near
+ float near_(vec3 at, vec3 normal)
+ {
+@@ -185,7 +203,7 @@ void main()
+   {
+     int s = uLayer * 4 + i;
+     if (s < uCount && uSource[s].w > 0.0)
+-      open[i] = past(at + normal * 0.004, uSource[s].xyz, s);
++      open[i] = around_(at + normal * 0.004, normal, uSource[s].xyz, s);
+   }
+   oColour = open;
+ }
+@@ -218,7 +236,7 @@ void main()
+     if (part == 1)
+     {
+       float near = length(max(abs(at.xz - uScreen.xz) - vec2(uScreen.w, uScreenTall), 0.0));
+-      falling += mix(uGlow[0], uGlow[2], clamp((at.x - uScreen.x) / uScreen.w * 0.5 + 0.5, 0.0, 1.0)) * 0.42 * exp(-near * 6.5);
++      falling += mix(uGlow[0], uGlow[2], clamp((at.x - uScreen.x) / uScreen.w * 0.5 + 0.5, 0.0, 1.0)) * 0.52 * exp(-near * 6.0);
+     }
+   }
+   oColour = vec4(sqrt(min(falling / MOST, 1.0)), 1.0);
+@@ -304,6 +322,29 @@ float noise(vec2 p) // for the last bit of the eight, so that no band is seen in
+   return fract((q.x + q.y) * q.z);
+ }
+ 
++float smooth_(vec2 p)
++{
++  vec2 i = floor(p), f = p - i;
++  f = f * f * (3.0 - 2.0 * f);
++  return mix(mix(noise(i), noise(i + vec2(1.0, 0.0)), f.x), mix(noise(i + vec2(0.0, 1.0)), noise(i + vec2(1.0, 1.0)), f.x), f.y);
++}
++
++// How much of a detail so fine is seen here: none where it is under two pixels
++float fine_(float size) { return smoothstep(0.55, 0.18, size); }
++
++// The grain of a board, along x: from 0 to 1. px: how much of the room a pixel is there
++float grain(vec2 p, float who, float px)
++{
++  vec2 q = p * vec2(5.0, 74.0) + who * vec2(17.3, 41.7);
++  float rings = sin((p.y * 26.0 + smooth_(p * vec2(2.4, 9.0) + who * 7.0) * 3.4 + who * 19.0) * 3.1416) * fine_(px * 13.0);
++  float pores = mix(0.5, smooth_(q) * 0.6 + smooth_(q * vec2(2.1, 2.3)) * 0.4, fine_(px * 74.0));
++  return clamp(0.5 + rings * 0.17 + (pores - 0.5) * 0.75, 0.0, 1.0);
++}
++vec3 ash(vec2 p, float who, float px) // wood, stained black
++{
++  return mix(vec3(0.0074, 0.0074, 0.0077), vec3(0.0212, 0.0209, 0.0210), grain(p, who, px)) * (0.84 + 0.32 * noise(vec2(who, 5.0)));
++}
++
+ vec3 falling(vec3 at, int part)
+ {
+   vec3 light = texture(uFalling, mapped(at, part, 1.0)).rgb;
+@@ -317,23 +358,32 @@ vec3 shown(vec3 light)
+   return pow(clamp(light, 0.0, 1.0), vec3(1.0 / 2.2));
+ }
+ 
+-// A driver of a speaker: the cone, its edge and the light in it. p from its middle, r its radius, both in the front
++// A driver of a speaker: a ring of metal, the roll around the cone, the cone, and its cap, each lit as it bends; and the light
++// in it. p from its middle, r its radius, both in the front
+ vec4 driver(vec2 p, float r, float level, vec3 tint, float kind)
+ {
+-  float d = length(p), soft = max(fwidth(d), 1e-4);
+-  float in_ = smoothstep(r + soft, r - soft, d);
+-  float t = clamp(d / r, 0.0, 1.0);
+-  float ring = smoothstep(soft * 1.5, 0.0, abs(d - r * 0.94) - r * 0.035);
+-  float cap = smoothstep(r * 0.34 + soft, r * 0.34 - soft, d);
+-  float slope = mix(0.30, 1.0, t * t);
+-  vec3 paper = vec3(0.012, 0.0125, 0.014) * slope * (1.0 + 0.7 * p.y / r);
+-  paper = mix(paper, vec3(0.020, 0.021, 0.024) * (1.0 + 1.6 * p.y / r), cap);
+-  paper += vec3(0.10, 0.102, 0.11) * ring * (0.65 + 0.35 * p.y / r);
++  float d = length(p), soft = max(fwidth(d), 1e-4), t = d / r;
++  float in_ = smoothstep(r + soft, r - soft, d), thin = soft / r;
++  vec2 out_ = p / max(d, 1e-4);
++  const vec3 FROM = vec3(-0.42, 0.72, 0.55);
++  float cap = smoothstep(0.32 + thin, 0.32 - thin, t), roll = smoothstep(0.74 - thin, 0.74 + thin, t) * smoothstep(0.90 + thin, 0.90 - thin, t);
++  float ring = smoothstep(0.90 - thin, 0.90 + thin, t);
++  float bend = mix(-0.85, t / 0.32 * 1.1, cap);
++  bend = mix(bend, (t - 0.82) / 0.08 * 1.5, roll);
++  vec3 n = normalize(vec3(out_ * bend, 1.0));
++  float lit = max(dot(n, FROM), 0.0), glint = pow(max(dot(n, normalize(FROM + vec3(0.0, 0.0, 1.0))), 0.0), 26.0);
++  vec3 all = vec3(0.0105, 0.0108, 0.0120) * (0.35 + 1.5 * lit) * (1.0 - 0.45 * smoothstep(0.50, 0.33, t) * (1.0 - cap));
++  all = mix(all, vec3(0.0070) * (0.4 + 1.8 * lit) + vec3(0.030) * glint, roll);
++  all = mix(all, vec3(0.034, 0.034, 0.035) * (0.35 + 1.4 * lit) + vec3(0.19, 0.19, 0.19) * glint, cap);
++  // (turned metal: two bright places, across from one another)
++  float turn = abs(dot(out_, normalize(FROM.xy)));
++  all = mix(all, vec3(0.108, 0.107, 0.106) * (0.16 + 1.35 * pow(turn, 5.0)), ring);
+   float glow = kind > 0.5 ? 0.0 : level;
+-  paper += tint * glow * glow * (1.5 * exp(-t * t * 3.2) + 0.42 * (1.0 - t) + 0.9 * ring);
++  all += tint * glow * glow * ((0.75 * exp(-t * t * 4.0) + 0.16) * (0.30 + 1.1 * lit) * (1.0 - 0.75 * roll) * (1.0 - 0.80 * ring) + 0.55 * cap * (0.4 + lit) + 0.40 * ring);
+   if (kind > 0.5)
+-    paper += tint * ring * (kind > 1.5 ? 0.10 : 0.62);
+-  return vec4(paper, in_);
++    all += tint * ring * (kind > 1.5 ? 0.10 : 0.62);
++  // (a little shade where it goes into the wood)
++  return vec4(all * (1.0 - 0.5 * smoothstep(0.97, 1.0, t)), in_);
+ }
+ 
+ vec3 front(float made, int who, float level, vec3 tint, float kind, vec3 light)
+@@ -378,19 +428,22 @@ void main()
+   {
+     float d = box2(at.xy, uRoom, 0.05), soft = max(fwidth(d), 1e-4);
+     alpha = smoothstep(soft, -soft, d);
+-    // (boards, each a little of its own; and a round carpet under who listens)
+-    float board = at.x / 0.128, one = floor(board), seam = fwidth(board);
+-    float other = noise(vec2(one, 3.0)), end = at.y / 0.9 + other * 7.0, cut = fwidth(end);
+-    float shade = 0.90 + 0.20 * noise(vec2(one, floor(end) + 11.0));
+-    float between = smoothstep(0.5 - seam * 0.9 - 0.008, 0.5 - 0.003, abs(fract(board) - 0.5));
+-    between = max(between, smoothstep(0.5 - cut * 0.9 - 0.002, 0.5 - 0.0006, abs(fract(end) - 0.5)));
+-    vec3 base = vec3(0.0275, 0.0262, 0.0262) * shade * (1.0 - 0.30 * between * smoothstep(0.35, 0.10, seam));
++    // (stone, in large slabs with hardly a joint; and a round carpet under who listens)
++    const vec2 SLAB = vec2(0.56, 0.50);
++    float px = max(length(dFdx(at)), length(dFdy(at)));
++    vec2 on_ = at.xy / SLAB, slab = floor(on_), in1 = (0.5 - abs(fract(on_) - 0.5)) * SLAB;
++    float g = smooth_(at.xy * 3.1 + slab * 5.0) * 0.55 + smooth_(at.xy * 8.3 + slab * 9.0) * 0.30 + smooth_(at.xy * 27.0) * 0.15;
++    float joint = smoothstep(0.0016 + px * 0.7, 0.0004, min(in1.x, in1.y)) * smoothstep(0.014, 0.003, px);
++    vec3 base = vec3(0.0186, 0.0187, 0.0194) * (0.84 + 0.30 * g) * (0.97 + 0.06 * noise(slab)) * (1.0 - 0.42 * joint);
+     vec2 from = at.xy - uListener.xy;
+     float r = length(from), thin = max(fwidth(r), 1e-4), on = smoothstep(thin, -thin, r - RIM);
+-    base = mix(base, vec3(0.0370, 0.0366, 0.0392) * (1.0 - 0.10 * smoothstep(0.30, 0.02, RIM - r)), on);
++    // (wool, a little higher and a little lower)
++    float tuft = mix(0.5, smooth_(at.xy * 240.0), fine_(px * 240.0));
++    vec3 wool = vec3(0.0262, 0.0263, 0.0270) * (1.0 + 0.30 * (tuft - 0.5));
++    base = mix(base * (1.0 - 0.45 * smoothstep(0.035, 0.0, r - RIM)), wool * (1.0 - 0.35 * smoothstep(0.022, 0.0, RIM - r)), on);
+     vec3 all = falling(at, 0) + vec3(0.62, 0.575, 0.52) * uLamp * (0.10 + 1.25 * exp(-dot(from, from) * 1.7));
+-    light = base * all * 3.1;
+-    // (what plays, seen in the boards: soft, and the more the lower one looks)
++    light = base * all * 3.0;
++    // (what plays, seen in the stone: soft, and the more the lower one looks)
+     vec3 back = vec3(-see.xy, see.z);
+     float to = (uScreen.y - at.y) / max(back.y, 1e-3);
+     vec2 there = vec2(at.x + back.x * to - uScreen.x, back.z * to - uScreen.z);
+@@ -398,7 +451,7 @@ void main()
+     float in_ = smoothstep(blur, -blur, abs(there.x) - uScreen.w) * smoothstep(blur, -blur, abs(there.y) - uScreenTall) * step(0.0, back.y);
+     float grazing = pow(1.0 - max(see.z, 0.0), 3.0);
+     vec3 film = mix(mix(uGlow[0], uGlow[1], clamp(there.x / uScreen.w + 1.0, 0.0, 1.0)), uGlow[2], clamp(there.x / uScreen.w, 0.0, 1.0));
+-    light += film * in_ * (0.030 + 0.42 * grazing) * (1.0 - 0.85 * on) * texture(uOpen, mapped(at, 0, FINE)).r;
++    light += film * in_ * (0.050 + 0.80 * grazing) * (0.85 + 0.3 * g) * (1.0 - 0.94 * on) * texture(uOpen, mapped(at, 0, FINE)).r;
+     light += vec3(0.030, 0.0303, 0.033) * smoothstep(0.016, 0.0, -d);
+     // the edge of the carpet: a thin ring, and light around it from the side that the sound comes from, as around the sun
+     // when it is covered
+@@ -419,20 +472,44 @@ void main()
+     }
+     // (it lets a little of its mirror through)
+     float slant = 1.0 - max(see.z, 0.0);
+-    alpha *= 0.93 - 0.22 * slant * slant * slant;
++    alpha *= mix(0.84 - 0.34 * slant * slant * slant, 0.985, on);
+   }
+   else if (made == WALL)
+   {
+     // (seen from inside, and fading out upwards: a room that is cut to be looked into)
+     int part = normal.y < -0.5 ? 1 : normal.y > 0.5 ? 2 : normal.x > 0.5 ? 3 : 4;
+-    light = vec3(0.024, 0.0243, 0.027) * falling(at, part) * 2.7;
++    vec3 stuff;
++    if (part == 1)
++    {
++      const float STEP = 0.028;
++      float size = max(length(dFdx(at)), length(dFdy(at))), x = at.x / STEP, px = size / STEP, which = floor(x), on = abs(fract(x) - 0.5);
++      float open_ = smoothstep(0.33 - px * 0.5 - 0.01, 0.33 + px * 0.5 + 0.01, on), round_ = smoothstep(0.33, 0.20, on);
++      vec3 slat = ash(vec2(at.z, (fract(x) - 0.5) * STEP), which * 0.73, size) * (0.55 + 0.45 * round_);
++      stuff = mix(mix(slat, vec3(0.0030), open_), vec3(0.0090, 0.0090, 0.0092), smoothstep(0.35, 0.9, px));
++    }
++    else
++    {
++      // (smooth, in tall panels with hardly a joint, and a shade where it comes to the floor)
++      float along = part < 3 ? at.x : at.y, wide = part < 3 ? 0.56 : 0.50, to = (0.5 - abs(fract(along / wide + 0.5) - 0.5)) * wide;
++      float px = max(length(dFdx(at)), length(dFdy(at)));
++      stuff = vec3(0.0146, 0.0147, 0.0153) * (0.95 + 0.10 * smooth_(vec2(along, at.z) * 4.0 + float(part) * 7.0));
++      stuff *= 1.0 - 0.45 * smoothstep(0.0018 + px * 0.7, 0.0004, to) * smoothstep(0.014, 0.003, px);
++      stuff *= 1.0 - 0.80 * smoothstep(0.016 + px, 0.014, at.z);
++    }
++    light = stuff * falling(at, part) * 3.0;
+     float edge = smoothstep(uRoom.x, uRoom.x - 0.05, abs(part < 3 ? at.x : at.y * uRoom.x / uRoom.y));
+     alpha = (1.0 - smoothstep(0.52, 1.0, clamp(at.z / uTall, 0.0, 1.0))) * mix(0.75, 1.0, edge) * vTurn.w;
+   }
+   else if (made == SCREEN)
+   {
+-    light = vec3(0.010);
+-    if (vInNormal.y > 0.7)
++    light = vec3(0.0085) * (0.7 + 0.6 * max(normal.z, 0.0));
++    if (vInNormal.y < -0.7)
++    {
++      // (behind: a flat back, and what is thicker below)
++      float d = box2(vIn.xz + vec2(0.0, 0.075), vec2(vHalf.x * 0.66, vHalf.z * 0.58), 0.02), px = max(length(dFdx(vIn)), length(dFdy(vIn)));
++      light *= 1.0 + 0.45 * smoothstep(px, -px, d) + 1.3 * smoothstep(px + 0.004, 0.0, abs(d + 0.002)) * smoothstep(-0.10, 0.20, vIn.z);
++    }
++    else if (vInNormal.y > 0.7)
+     {
+       vec2 on = vec2(-vIn.x / vHalf.x, vIn.z / vHalf.z) * 0.5 + 0.5;
+       vec3 film = pow(texture(uPicture, vec2(on.x, 1.0 - on.y)).rgb, vec3(2.2));
+@@ -448,7 +525,56 @@ void main()
+   else
+   {
+     bool speaker = made == SPEAKER || made == SUB || made == ABOVE, cloth = made == CLOTH;
+-    vec3 base = cloth ? vec3(0.040, 0.0395, 0.042) : made == WOOD ? vec3(0.030, 0.0270, 0.0250) : vec3(0.020, 0.0204, 0.0225);
++    vec3 flat0 = abs(vInNormal);
++    float side = max(flat0.x, max(flat0.y, flat0.z));
++    vec3 base = vec3(0.0165, 0.0168, 0.0185);
++    float sheen = 0.055, tight = 48.0;
++    // (seen from the front, a board of a speaker stands; that of the piece under the screen lies)
++    vec2 across_ = flat0.x > 0.7 ? vIn.yz : flat0.z > 0.7 ? vIn.xy : vIn.xz;
++    float px = max(length(dFdx(vIn)), length(dFdy(vIn)));
++    if (cloth)
++    {
++      vec2 p = across_ * 300.0;
++      float knot = mix(0.5, smooth_(p) * 0.6 + smooth_(p * 0.43 + 7.0) * 0.4, fine_(px * 260.0));
++      // (a cushion darker than the rest, or the sofa itself)
++      base = (vTurn.w > 0.5 ? vec3(0.0125, 0.0126, 0.0132) : vec3(0.0500, 0.0500, 0.0508)) * (0.91 + 0.18 * knot);
++      // (a seam goes along each edge)
++      float seam = smoothstep(0.045, 0.0, abs(side - 0.90));
++      base *= 1.0 - 0.22 * seam;
++      sheen = 0.020; tight = 6.0;
++    }
++    else if (made == WOOD)
++    {
++      base = ash(across_, 3.0 + floor(vInNormal.z * 2.0), px) * 1.10;
++      // (three doors)
++      if (flat0.y > 0.8)
++      {
++        float door = abs(fract(vIn.x / vHalf.x * 1.5) - 0.5), wide = px / vHalf.x * 1.5;
++        base *= 1.0 - 0.80 * smoothstep(0.5 - 0.006 - wide, 0.5 - 0.002, door);
++      }
++    }
++    else if (speaker && (made == ABOVE ? vInNormal.y < -0.8 : flat0.x > 0.35))
++    {
++      // (the sides of one that stands; and of one that hangs, what is seen from above, in a frame)
++      base = made == ABOVE ? ash(vIn.xz, float(who) + 2.0, px) : ash(vIn.zy, float(who) + 2.0, px);
++      base *= 1.15;
++      if (made == ABOVE)
++        base = mix(base, vec3(0.0165, 0.0168, 0.0185), smoothstep(-px, px, box2(vIn.xz, vHalf.xz - 0.014, 0.008)));
++      sheen = 0.075; tight = 60.0;
++    }
++    else if (speaker && vInNormal.y < -0.8 && vHalf.x < vHalf.z * 1.3)
++    {
++      // (behind: the mouth of its port)
++      vec2 p = vIn.xz;
++      float r = min(vHalf.x, vHalf.z), port = length(p - vec2(0.0, vHalf.z * 0.42)) - r * 0.36;
++      base = mix(base, vec3(0.0012), smoothstep(px, -px, port));
++      base = mix(base, vec3(0.0420, 0.0400, 0.0380), smoothstep(px, -px, abs(port - 0.004) - 0.0022));
++    }
++    else if (made == METAL)
++    {
++      base = vec3(0.0290, 0.0290, 0.0296);
++      sheen = 0.16; tight = 22.0;
++    }
+     float kind = speaker ? uFacing[who].w : 0.0;
+     vec3 tint = speaker ? uTint[who] * uWorn : vec3(1.0);
+     float level = speaker ? heard(who, 0.0) : 0.0;
+@@ -457,20 +583,21 @@ void main()
+     // a light from high on the left, so that the edges are seen
+     const vec3 KEY = vec3(-0.40, -0.31, 0.86);
+     sum += vec3(0.62, 0.63, 0.67) * max(dot(normal, KEY), 0.0) + vec3(0.62, 0.59, 0.55) * uLamp * (0.25 + 1.5 * max(normal.z, 0.0));
+-    light = base * sum * 1.55 * (0.55 + 0.45 * smoothstep(0.0, 0.16, at.z));
++    light = base * sum * 1.55 * (0.42 + 0.58 * smoothstep(0.0, 0.18, at.z));
+     // the edge towards whoever looks
+     float rim = pow(1.0 - max(dot(normal, see), 0.0), 3.0);
+-    light += vec3(0.075, 0.077, 0.086) * rim * (0.35 + 0.65 * sky);
++    light += vec3(0.066, 0.067, 0.072) * rim * (0.30 + 0.70 * sky) * (cloth ? 1.25 : 1.0);
+     float glint = max(dot(normal, normalize(KEY + see)), 0.0);
+-    light += vec3(0.055) * (cloth ? 0.35 * pow(glint, 9.0) : pow(glint, 48.0));
++    light += sheen * pow(glint, tight);
+     if (speaker && vInNormal.y > 0.8)
+       light = front(made, who, level, tint, kind, light);
+     if (speaker)
+     {
+       // (its edges: lit by its sound; by themselves where only the receiver knows it; and one only declared is hardly there)
+       vec3 flat_ = abs(vInNormal);
+-      float edge = smoothstep(0.985, 0.80, max(flat_.x, max(flat_.y, flat_.z)));
+-      float own = made == ABOVE ? 1.0 : 0.22;
++      // (around its front, and no more)
++      float edge = smoothstep(0.965, 0.90, max(flat_.x, max(flat_.y, flat_.z))) * smoothstep(0.30, 0.55, vInNormal.y);
++      float own = made == ABOVE ? 1.0 : 0.11;
+       light += tint * edge * (kind < 0.5 ? level * level * own : kind < 1.5 ? 0.20 : 0.0);
+       if (kind > 1.5)
+         alpha = 0.38;
+@@ -484,9 +611,9 @@ void main()
+     if (vAt.z < 0.0)
+       discard;
+     vec2 on = uEye.xy + (vAt.xy - uEye.xy) * uEye.z / (uEye.z + vAt.z);
+-    alpha *= exp(-vAt.z * 5.5) * smoothstep(0.0, -0.05, box2(on, uRoom, 0.05));
++    alpha *= exp(-vAt.z * (made == CLOTH ? 15.0 : 6.5)) * smoothstep(0.0, -0.05, box2(on, uRoom, 0.05));
+   }
+-  vec3 colour = shown(light * 1.5);
++  vec3 colour = shown(light * 1.66);
+   colour += (noise(gl_FragCoord.xy + fract(uTime) * 61.0) + noise(gl_FragCoord.yx + 17.0 + fract(uTime) * 37.0) - 1.0) / 255.0;
+   alpha *= uFade;
+   oColour = vec4(clamp(colour, 0.0, 1.0) * alpha, alpha);
+diff --git a/xbmc/cores/VideoPlayer/HadesSoundRoom.h b/xbmc/cores/VideoPlayer/HadesSoundRoom.h
+index 55ae64fdabd5cbcde829c59e824a35e3f41bd4b2..67b2a323d046708fdcfb4400428ba02a9b3f3d45 100644
+--- a/xbmc/cores/VideoPlayer/HadesSoundRoom.h
++++ b/xbmc/cores/VideoPlayer/HadesSoundRoom.h
+@@ -227,24 +227,31 @@ inline std::vector<Solid> Solids(std::span<const Standing> speakers)
+ {
+   std::vector<Solid> all;
+   const auto add = [&all](Vec3 at, Vec3 half, float round, Made made, float yaw = 0.0f,
+-                          float down = 0.0f, size_t who = 0)
++                          float down = 0.0f, size_t who = 0, float free = 0.0f)
+   {
+     all.push_back(
+-        {at, round, half, static_cast<float>(made), yaw, down, static_cast<float>(who), 0.0f});
++        {at, round, half, static_cast<float>(made), yaw, down, static_cast<float>(who), free});
+   };
+   add(SCREEN, {SCREEN_HALF[0], 0.012f, SCREEN_HALF[1]}, 0.008f, SCREEN_, std::numbers::pi_v<float>);
+-  add({0.0f, 0.89f, 0.046f}, {0.47f, 0.075f, 0.046f}, 0.010f, WOOD);
+-  // a sofa for three
++  add({0.0f, 0.89f, 0.058f}, {0.47f, 0.075f, 0.034f}, 0.005f, WOOD);
++  add({0.0f, 0.895f, 0.012f}, {0.40f, 0.050f, 0.012f}, 0.003f, METAL);
++  // a sofa for three, low, on feet of metal: a base, three seats, three backs, two arms, and one cushion of another
++  // colour
+   constexpr float Y = -0.20f, W = 0.33f;
+-  add({0.0f, Y, 0.075f}, {W, 0.135f, 0.045f}, 0.03f, CLOTH);
++  for (const float x : {-1.0f, 1.0f})
++    for (const float y : {-1.0f, 1.0f})
++      add({x * (W - 0.01f), Y + y * 0.10f, 0.016f}, {0.007f, 0.007f, 0.016f}, 0.003f, METAL);
++  add({0.0f, Y, 0.062f}, {W + 0.055f, 0.145f, 0.030f}, 0.014f, CLOTH);
+   for (const float s : {-1.0f, 0.0f, 1.0f})
+-    add({s * W * 0.60f, Y + 0.018f, 0.128f}, {W * 0.292f, 0.118f, 0.034f}, 0.028f, CLOTH);
+-  add({0.0f, Y - 0.125f, 0.165f}, {W, 0.042f, 0.135f}, 0.036f, CLOTH);
++    add({s * W * 0.655f, Y + 0.022f, 0.118f}, {W * 0.322f, 0.122f, 0.034f}, 0.022f, CLOTH);
++  add({0.0f, Y - 0.122f, 0.160f}, {W + 0.055f, 0.030f, 0.088f}, 0.020f, CLOTH);
+   for (const float s : {-1.0f, 0.0f, 1.0f})
+-    add({s * W * 0.60f, Y - 0.075f, 0.215f}, {W * 0.292f, 0.034f, 0.075f}, 0.03f, CLOTH, 0.0f,
+-        0.16f);
++    add({s * W * 0.655f, Y - 0.070f, 0.205f}, {W * 0.316f, 0.036f, 0.070f}, 0.028f, CLOTH, 0.0f,
++        0.18f);
+   for (const float s : {-1.0f, 1.0f})
+-    add({s * (W + 0.035f), Y - 0.01f, 0.12f}, {0.042f, 0.155f, 0.095f}, 0.038f, CLOTH);
++    add({s * (W + 0.030f), Y + 0.004f, 0.128f}, {0.034f, 0.146f, 0.054f}, 0.018f, CLOTH);
++  add({-W * 0.74f, Y - 0.018f, 0.195f}, {0.062f, 0.022f, 0.060f}, 0.020f, CLOTH, 0.22f, 0.42f, 0,
++      1.0f);
+   for (size_t i = 0; i < speakers.size(); ++i)
+   {
+     const Standing& s = speakers[i];
+@@ -252,8 +259,8 @@ inline std::vector<Solid> Solids(std::span<const Standing> speakers)
+     if (s.stands)
+     {
+       const float half = (s.at[2] - s.half[2]) / 2.0f;
+-      add({s.at[0], s.at[1], half}, {0.010f, 0.010f, half}, 0.008f, METAL, s.yaw);
+-      add({s.at[0], s.at[1], 0.008f}, {0.062f, 0.062f, 0.008f}, 0.007f, METAL, s.yaw);
++      add({s.at[0], s.at[1], half}, {0.0065f, 0.0065f, half}, 0.005f, METAL, s.yaw);
++      add({s.at[0], s.at[1], 0.005f}, {0.056f, 0.056f, 0.005f}, 0.004f, METAL, s.yaw);
+     }
+     if (s.made == ABOVE)
+       add({s.at[0], s.at[1], s.at[2] / 2.0f}, {0.0022f, 0.0022f, s.at[2] / 2.0f}, 0.001f, STEM,
+@@ -265,9 +272,9 @@ inline std::vector<Solid> Solids(std::span<const Standing> speakers)
+ inline std::vector<Thing> Things(std::span<const Standing> speakers)
+ {
+   constexpr auto NOBODY = static_cast<float>(SPEAKERS);
+-  std::vector<Thing> all{{{0.0f, -0.215f, 0.375f, 0.155f}, 0.0f, 0.02f, 0.215f, NOBODY},
+-                         {{0.0f, -0.325f, 0.33f, 0.045f}, 0.0f, 0.02f, 0.30f, NOBODY},
+-                         {{0.0f, 0.89f, 0.47f, 0.075f}, 0.0f, 0.0f, 0.092f, NOBODY}};
++  std::vector<Thing> all{{{0.0f, -0.20f, 0.394f, 0.146f}, 0.0f, 0.03f, 0.18f, NOBODY},
++                         {{0.0f, -0.322f, 0.385f, 0.030f}, 0.0f, 0.03f, 0.262f, NOBODY},
++                         {{0.0f, 0.89f, 0.47f, 0.075f}, 0.0f, 0.012f, 0.092f, NOBODY}};
+   for (size_t i = 0; i < speakers.size() && all.size() < THINGS; ++i)
+     if (const Standing& s = speakers[i]; s.made != ABOVE)
+       all.push_back({{s.at[0], s.at[1], s.half[0], s.half[1]},

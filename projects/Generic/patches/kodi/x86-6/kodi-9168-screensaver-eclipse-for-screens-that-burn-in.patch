@@ -1,0 +1,798 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:02:49 +0000
+Subject: [PATCH] Screensaver: Eclipse, for screens that burn in
+
+A small eclipse that moves over black.
+---
+ addons/screensaver.hades.eclipse/addon.xml    |  18 ++
+ cmake/installdata/common/addons.txt           |   1 +
+ system/addon-manifest.xml                     |   1 +
+ .../shaders/GLES/2.0/gles_hades_eclipse.frag  |  73 ++++++++
+ xbmc/application/ApplicationPowerHandling.cpp |   4 +-
+ xbmc/guilib/CMakeLists.txt                    |   1 +
+ xbmc/guilib/GUIFontManager.cpp                |  11 +-
+ xbmc/guilib/GUIWindowManager.cpp              |  12 ++
+ xbmc/guilib/HadesEclipse.h                    |  53 ++++++
+ xbmc/guilib/WindowIDs.h                       |   2 +
+ xbmc/network/hadesweb/Windows.h               |   1 +
+ xbmc/rendering/gles/CMakeLists.txt            |   1 +
+ xbmc/rendering/gles/HadesEclipseShader.h      |  60 +++++++
+ xbmc/rendering/gles/RenderSystemGLES.cpp      |  52 +++++-
+ xbmc/rendering/gles/RenderSystemGLES.h        |  15 ++
+ xbmc/windows/CMakeLists.txt                   |   2 +
+ xbmc/windows/GUIWindowHadesSaver.cpp          | 166 ++++++++++++++++++
+ xbmc/windows/GUIWindowHadesSaver.h            |  48 +++++
+ 18 files changed, 516 insertions(+), 5 deletions(-)
+ create mode 100644 addons/screensaver.hades.eclipse/addon.xml
+ create mode 100644 system/shaders/GLES/2.0/gles_hades_eclipse.frag
+ create mode 100644 xbmc/guilib/HadesEclipse.h
+ create mode 100644 xbmc/rendering/gles/HadesEclipseShader.h
+ create mode 100644 xbmc/windows/GUIWindowHadesSaver.cpp
+ create mode 100644 xbmc/windows/GUIWindowHadesSaver.h
+
+diff --git a/addons/screensaver.hades.eclipse/addon.xml b/addons/screensaver.hades.eclipse/addon.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..1475edde044255b5e2b7248f2071580b04d685a9
+--- /dev/null
++++ b/addons/screensaver.hades.eclipse/addon.xml
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<addon id="screensaver.hades.eclipse"
++       name="Eclipse"
++       version="1.0.0"
++       provider-name="LibreELEC Hades">
++  <extension point="xbmc.ui.screensaver" library="dummy.so"/>
++  <extension point="xbmc.addon.metadata">
++    <platform>all</platform>
++    <license>GPL-2.0-or-later</license>
++    <assets>
++      <icon>icon.png</icon>
++    </assets>
++    <summary lang="en_GB">An eclipse that crosses a black screen, with the time</summary>
++    <summary lang="es_ES">Un eclipse que cruza una pantalla en negro, con la hora</summary>
++    <description lang="en_GB">A faint eclipse moves slowly over a screen that is black, with the time inside the moon, and nothing stays in the same place. The light at its edge goes round once an hour, with the minutes. Made for OLED TVs.</description>
++    <description lang="es_ES">Un eclipse tenue se mueve despacio por una pantalla en negro, con la hora dentro de la luna, y nada se queda en el mismo sitio. La luz de su borde da una vuelta cada hora, con los minutos. Pensado para televisores OLED.</description>
++  </extension>
++</addon>
+diff --git a/cmake/installdata/common/addons.txt b/cmake/installdata/common/addons.txt
+index 263e57bb66cbd9cfdd41bfb3371841b6e9f66ded..4033320b05b41a081574c580a8f24a2785a279e6 100644
+--- a/cmake/installdata/common/addons.txt
++++ b/cmake/installdata/common/addons.txt
+@@ -27,6 +27,7 @@ addons/repository.xbmc.org/*
+ addons/resource.images.weathericons.default/*
+ addons/resource.language.en_gb/*
+ addons/resource.uisounds.kodi/*
++addons/screensaver.hades.eclipse/*
+ addons/screensaver.xbmc.builtin.black/*
+ addons/screensaver.xbmc.builtin.dim/*
+ addons/script.module.pil/*
+diff --git a/system/addon-manifest.xml b/system/addon-manifest.xml
+index 314548d46cbd56bc81ccf9e0c80d237c56fe159c..8508de56188c9be5a97f282449243f176e9ca2f7 100644
+--- a/system/addon-manifest.xml
++++ b/system/addon-manifest.xml
+@@ -40,6 +40,7 @@
+   <addon>resource.images.weathericons.default</addon>
+   <addon>resource.language.en_gb</addon>
+   <addon>resource.uisounds.kodi</addon>
++  <addon>screensaver.hades.eclipse</addon>
+   <addon>screensaver.xbmc.builtin.black</addon>
+   <addon>screensaver.xbmc.builtin.dim</addon>
+   <addon>script.module.pil</addon>
+diff --git a/system/shaders/GLES/2.0/gles_hades_eclipse.frag b/system/shaders/GLES/2.0/gles_hades_eclipse.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bcd3fbd58bb2d62fe35a68e62fbaebd564b4064
+--- /dev/null
++++ b/system/shaders/GLES/2.0/gles_hades_eclipse.frag
+@@ -0,0 +1,73 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#version 100
++
++// The eclipse of the screensaver (guilib/HadesEclipse.h): the light around the moon, faint, on black that is black.
++
++#if defined(GL_FRAGMENT_PRECISION_HIGH)
++precision highp float;
++#else
++precision mediump float;
++#endif
++
++uniform lowp vec4 m_unicol;
++uniform vec4 m_shape; // where its light ends and how much a pixel is, in radii of the moon; a step of what is drawn on; the time
++uniform vec2 m_spark; // where the light comes out
++uniform vec3 m_light;
++uniform vec3 m_second;
++uniform float m_sdrPeak;
++varying vec4 m_cord0;
++
++void main()
++{
++  float reach = m_shape.x;
++  float time = m_shape.w;
++  vec2 p = (m_cord0.xy - 0.5) * 2.0 * reach;
++  float r = length(p);
++  vec2 to = p / max(r, 0.001);
++  float edge = smoothstep(1.0 - m_shape.y, 1.0 + m_shape.y, r);
++  float away = max(r - 1.0, 0.0);
++
++  // The crown: rays that grow and go out, slowly. (Of the direction and not of its angle, that has a seam)
++  float two = 2.0 * to.x * to.y;
++  float three = to.x * (4.0 * to.x * to.x - 3.0);
++  float five = to.y * (5.0 - 20.0 * to.y * to.y + 16.0 * to.y * to.y * to.y * to.y);
++  float ray = 0.5 + 0.22 * sin(3.0 * three + time * 0.071 + 1.0) + 0.16 * sin(4.0 * two - time * 0.053) +
++              0.12 * sin(5.0 * five + time * 0.037 + 2.4);
++  ray = clamp(ray, 0.0, 1.0);
++  float end = 1.0 - smoothstep(0.45, 1.0, r / reach);
++  float crown = (0.05 + 0.15 * ray * ray) * exp(-away * mix(3.6, 1.5, ray)) * end;
++
++  // The line of the moon, and the light that comes out at one side
++  float side = max(dot(to, m_spark), 0.0);
++  float line = (0.13 + 0.17 * pow(side, 5.0)) * exp(-away * 52.0);
++  float spark = 0.42 * pow(side, 900.0) * exp(-away * 13.0) + 0.16 * pow(side, 44.0) * exp(-away * 7.0);
++
++  float near = edge * (line + spark);
++  vec3 colour = m_light * near + mix(m_second, m_light, exp(-away * 2.2)) * edge * crown;
++
++  vec4 rgb = vec4(min(colour, vec3(1.0)), 1.0) * m_unicol;
++
++#if defined(KODI_LIMITED_RANGE)
++  rgb.rgb *= KODI_LIMITED_SCALE;
++  rgb.rgb += KODI_LIMITED_BLACK;
++#endif
++#if defined(KODI_TRANSFER_PQ)
++  rgb.rgb *= m_sdrPeak;
++#endif
++
++  // An even pattern hides the steps of something this dark, as in the background (gles_hades_ground.frag). Not where
++  // there is no light: there black is black.
++  vec2 at = floor(gl_FragCoord.xy);
++  float even = fract(52.9829189 * fract(dot(at, vec2(0.06711056, 0.00583715))));
++  float lit = smoothstep(0.0, 0.006, near + edge * crown);
++  rgb.rgb += (fract(vec3(even) + vec3(0.0, 0.3333, 0.6667)) - 0.5) * m_shape.z * lit;
++
++  gl_FragColor = rgb;
++}
+diff --git a/xbmc/application/ApplicationPowerHandling.cpp b/xbmc/application/ApplicationPowerHandling.cpp
+index 1345a2d46d92135c080bfa90a4b11fda4c528b40..367180ac901a9510ab561f30e6ef3bd824b9f6d5 100644
+--- a/xbmc/application/ApplicationPowerHandling.cpp
++++ b/xbmc/application/ApplicationPowerHandling.cpp
+@@ -19,6 +19,7 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIMessage.h"
+ #include "guilib/GUIWindowManager.h"
++#include "guilib/HadesEclipse.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "interfaces/AnnouncementManager.h"
+@@ -399,7 +400,8 @@ void CApplicationPowerHandling::ActivateScreenSaver(bool forceType /*= false */)
+   }
+ 
+   if (m_screensaverIdInUse == "screensaver.xbmc.builtin.dim" ||
+-      m_screensaverIdInUse == "screensaver.xbmc.builtin.black" || m_screensaverIdInUse.empty())
++      m_screensaverIdInUse == "screensaver.xbmc.builtin.black" ||
++      m_screensaverIdInUse == KODI::GUILIB::ECLIPSE::ADDON || m_screensaverIdInUse.empty())
+   {
+     return;
+   }
+diff --git a/xbmc/guilib/CMakeLists.txt b/xbmc/guilib/CMakeLists.txt
+index 2eb5241838bc60a3f83ba42ff4f157f7b360f955..a93be04b9ca974e0653d434d3b6a7e8f98d6a532 100644
+--- a/xbmc/guilib/CMakeLists.txt
++++ b/xbmc/guilib/CMakeLists.txt
+@@ -153,6 +153,7 @@ set(HEADERS AspectRatio.h
+             GUIWindowManager.h
+             WindowPreload.h
+             GUIWrappingListContainer.h
++            HadesEclipse.h
+             HadesLook.h
+             HadesPalette.h
+             HadesSkinPages.h
+diff --git a/xbmc/guilib/GUIFontManager.cpp b/xbmc/guilib/GUIFontManager.cpp
+index 70cec521af7f2a7fe319946d3df192d21f77c730..a1d2556073893ae64ab4b939d9c14faaeb8f3a89 100644
+--- a/xbmc/guilib/GUIFontManager.cpp
++++ b/xbmc/guilib/GUIFontManager.cpp
+@@ -117,7 +117,9 @@ constexpr std::array HADES_FONTS{
+     HadesFont{"HadesMeta", 29, FONT_STYLE_NORMAL, 400},
+     HadesFont{"HadesSay", 30, FONT_STYLE_NORMAL, 400, 0.91f},
+     HadesFont{"HadesTrail", 24, FONT_STYLE_NORMAL, 400},
+-    HadesFont{"HadesKicker", 25, FONT_STYLE_NORMAL, 400}};
++    HadesFont{"HadesKicker", 25, FONT_STYLE_NORMAL, 400},
++    // the time in the eclipse of the screensaver (windows/GUIWindowHadesSaver.cpp)
++    HadesFont{"HadesSaver", 58, FONT_STYLE_NORMAL, 300}};
+ } // unnamed namespace
+ 
+ 
+@@ -726,14 +728,17 @@ void GUIFontManager::LoadFonts(const TiXmlNode* fontNode)
+     if (!fontName.empty() && URIUtils::HasExtension(fileName, ".ttf"))
+     {
+       const size_t before = m_vecFonts.size();
+-      LoadTTF(fontName, fileName, textColor, shadowColor, iSize, iStyle, false, lineSpacing,
+-              aspect, nullptr, false, weight);
++      auto* font = LoadTTF(fontName, fileName, textColor, shadowColor, iSize, iStyle, false,
++                           lineSpacing, aspect, nullptr, false, weight);
+       // Hades: its skin has them larger too. Not those of the scopes: their words are part of the measure
+       if (m_vecFonts.size() > before && CHadesLook::Active() && !fontName.starts_with("HadesScope"))
+       {
+         m_vecFontInfo.back().large = true;
+         MakeLarge(m_vecFonts.size() - 1);
+       }
++      std::string smaller;
++      if (font && XMLUtils::GetString(fontNode, "smaller", smaller))
++        font->SetSmaller(smaller);
+     }
+     fontNode = fontNode->NextSibling("font");
+   }
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 3ee16f535e773ea22f040a630e4b23da8a363f26..0936e524ed277510936217b0198e6b48a240f8c7 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -72,6 +72,7 @@
+ #include "windows/GUIWindowDebugInfo.h"
+ #include "windows/GUIWindowFileManager.h"
+ #include "windows/GUIWindowHadesRows.h"
++#include "windows/GUIWindowHadesSaver.h"
+ #include "windows/GUIWindowSkinSettings.h"
+ #include "windows/GUIWindowHadesPage.h"
+ #include "windows/GUIWindowHadesSearch.h"
+@@ -317,6 +318,7 @@ void CGUIWindowManager::CreateWindows()
+   Add(new CGUIWindowSkinSettings);
+   Add(new CGUIWindowAddonBrowser);
+   Add(new CGUIWindowScreensaverDim);
++  Add(new CGUIWindowHadesSaver);
+   Add(new CGUIWindowDebugInfo);
+   Add(new CGUIWindowPointer);
+   Add(new CGUIDialogYesNo);
+@@ -599,6 +601,7 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_SCREEN_CALIBRATION);
+     DestroyWindow(WINDOW_SYSTEM_INFORMATION);
+     DestroyWindow(WINDOW_SCREENSAVER);
++    DestroyWindow(WINDOW_HADES_SAVER);
+     DestroyWindow(WINDOW_DIALOG_VIDEO_OSD);
+     DestroyWindow(WINDOW_SLIDESHOW);
+     DestroyWindow(WINDOW_ADDON_BROWSER);
+@@ -1683,6 +1686,15 @@ void DrawWindow(CGUIWindow* window)
+ 
+ void CGUIWindowManager::RenderPass() const
+ {
++  // Hades: under its screensaver, that is black, there is nothing to draw
++  if (auto* saver = GetWindow<CGUIWindowHadesSaver>(WINDOW_HADES_SAVER);
++      saver && saver->Covers())
++  {
++    CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderOrder(
++        RENDER_ORDER_ALL_BACK_TO_FRONT);
++    saver->DoRender();
++    return;
++  }
+   if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiFrontToBackRendering)
+     RenderPassDual();
+   else
+diff --git a/xbmc/guilib/HadesEclipse.h b/xbmc/guilib/HadesEclipse.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..949ce387eb80eb6b6de52187d09afd34d2185d5b
+--- /dev/null
++++ b/xbmc/guilib/HadesEclipse.h
+@@ -0,0 +1,53 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <cmath>
++#include <numbers>
++
++/*!
++ \brief Where the eclipse of the screensaver is, and how it is lit (GUIWindowHadesSaver). In pixels of
++ a screen of 1920 x 1080.
++
++ It goes over the screen without ever standing still, and as long over each part of it: across and
++ down it takes times that do not fit one in the other, so that it does not go twice over the same way
++ in days.
++ */
++namespace KODI::GUILIB::ECLIPSE
++{
++constexpr const char* ADDON = "screensaver.hades.eclipse";
++
++constexpr float RADIUS = 150.0f; //!< of the moon
++constexpr float REACH = 2.9f; //!< where its light ends, in radii of the moon
++
++struct Point
++{
++  float x{0.0f};
++  float y{0.0f};
++};
++
++//! \brief From one side to the other and back, always as fast and turning softly: -1 to 1
++inline double Sway(double turns)
++{
++  constexpr double SOFT = 0.985;
++  return std::asin(SOFT * std::sin(2 * std::numbers::pi * turns)) / std::asin(SOFT);
++}
++
++//! \param seconds since it began \param from another place each time, 0 to 1
++inline Point At(double seconds, double from)
++{
++  return {static_cast<float>(960 + 610 * Sway(seconds / 541 + from)),
++          static_cast<float>(540 + 205 * Sway(seconds / 353 + from * 1.618))};
++}
++
++//! \brief The light that comes out at one side of the moon goes round once an hour, with the minutes:
++//! where it is, from the middle. Up at the hour.
++inline Point Spark(double minutes)
++{
++  const double turn = 2 * std::numbers::pi * minutes / 60;
++  return {static_cast<float>(std::sin(turn)), static_cast<float>(-std::cos(turn))};
++}
++} // namespace KODI::GUILIB::ECLIPSE
+diff --git a/xbmc/guilib/WindowIDs.h b/xbmc/guilib/WindowIDs.h
+index 3732531b36b998c9e6a4a9b0b96746729bc87e4c..34d1a297e860e8db01c77fe615d23a715bd73408 100644
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -47,6 +47,8 @@
+ #define WINDOW_FAVOURITES 10060
+ 
+ #define WINDOW_SCREENSAVER_DIM               97
++//! Hades: its own screensaver (CGUIWindowHadesSaver)
++#define WINDOW_HADES_SAVER                   94
+ #define WINDOW_DEBUG_INFO                    98
+ #define WINDOW_DIALOG_POINTER             10099
+ #define WINDOW_DIALOG_YES_NO              10100
+diff --git a/xbmc/network/hadesweb/Windows.h b/xbmc/network/hadesweb/Windows.h
+index d1ab44a273e47fad915d3f32c28b3ea4c9ddf0ec..239887cdd7edddac5a79b84fc913910cf117bdef 100644
+--- a/xbmc/network/hadesweb/Windows.h
++++ b/xbmc/network/hadesweb/Windows.h
+@@ -216,6 +216,7 @@ inline constexpr std::array WINDOWS{
+     Window{WINDOW_DIALOG_GAME_INDICATORS, Place::PASSIVE},
+     Window{WINDOW_SCREENSAVER, Place::PASSIVE},
+     Window{WINDOW_SCREENSAVER_DIM, Place::PASSIVE},
++    Window{WINDOW_HADES_SAVER, Place::PASSIVE},
+     Window{WINDOW_DEBUG_INFO, Place::PASSIVE},
+     Window{WINDOW_SPLASH, Place::PASSIVE},
+     Window{WINDOW_START, Place::PASSIVE},
+diff --git a/xbmc/rendering/gles/CMakeLists.txt b/xbmc/rendering/gles/CMakeLists.txt
+index 7297f7d78cd7c10f04de1050346fe2ab8eea3763..00cb0314fb32eb658b2511c6bd99332579ec20dd 100644
+--- a/xbmc/rendering/gles/CMakeLists.txt
++++ b/xbmc/rendering/gles/CMakeLists.txt
+@@ -9,6 +9,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+               GLESShader.h
+               GuiCompositeClear.h
+               GuiCompositeShaderGLES.h
++              HadesEclipseShader.h
+               HadesGroundShader.h)
+ 
+ if("webos" IN_LIST CORE_PLATFORM_NAME_LC)
+diff --git a/xbmc/rendering/gles/HadesEclipseShader.h b/xbmc/rendering/gles/HadesEclipseShader.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..969c58a678d9dcbdc99a591ecc35d07588843264
+--- /dev/null
++++ b/xbmc/rendering/gles/HadesEclipseShader.h
+@@ -0,0 +1,60 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "GLESShader.h"
++#include "utils/ColorUtils.h"
++
++#include <string>
++
++//! \brief The eclipse of the screensaver (gles_hades_eclipse.frag)
++class CHadesEclipseShader : public CGLESShader
++{
++public:
++  explicit CHadesEclipseShader(const std::string& defines)
++    : CGLESShader("gles_shader.vert", "gles_hades_eclipse.frag", defines)
++  {
++  }
++
++  //! While it is enabled. \param pixel how much one is, in radii of the moon \param sparkX where the light comes out
++  void Set(float reach,
++           float pixel,
++           float time,
++           float sparkX,
++           float sparkY,
++           KODI::UTILS::COLOR::Color light,
++           KODI::UTILS::COLOR::Color second) const
++  {
++    GLint bits = 8;
++    glGetIntegerv(GL_RED_BITS, &bits);
++    glUniform4f(m_shape, reach, pixel,
++                1.0f / static_cast<float>((1 << (bits > 0 && bits <= 16 ? bits : 8)) - 1), time);
++    glUniform2f(m_spark, sparkX, sparkY);
++    const auto part = [](KODI::UTILS::COLOR::Color color, int shift)
++    { return (color >> shift & 0xFF) / 255.0f; };
++    glUniform3f(m_light, part(light, 16), part(light, 8), part(light, 0));
++    glUniform3f(m_second, part(second, 16), part(second, 8), part(second, 0));
++  }
++
++protected:
++  void OnCompiledAndLinked() override
++  {
++    CGLESShader::OnCompiledAndLinked();
++    m_shape = glGetUniformLocation(ProgramHandle(), "m_shape");
++    m_spark = glGetUniformLocation(ProgramHandle(), "m_spark");
++    m_light = glGetUniformLocation(ProgramHandle(), "m_light");
++    m_second = glGetUniformLocation(ProgramHandle(), "m_second");
++  }
++
++private:
++  GLint m_shape{-1};
++  GLint m_spark{-1};
++  GLint m_light{-1};
++  GLint m_second{-1};
++};
+diff --git a/xbmc/rendering/gles/RenderSystemGLES.cpp b/xbmc/rendering/gles/RenderSystemGLES.cpp
+index 3b783f362646bcac019fad85c747f8ebf42c4181..394a1fab216ec6da5c3da9cf789ccc9d688fa27a 100644
+--- a/xbmc/rendering/gles/RenderSystemGLES.cpp
++++ b/xbmc/rendering/gles/RenderSystemGLES.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "RenderSystemGLES.h"
+ 
++#include "HadesEclipseShader.h"
+ #include "HadesGroundShader.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+@@ -726,7 +727,8 @@ void CRenderSystemGLES::ReleaseShaders()
+     m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP]->Free();
+   m_pShader[ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP].reset();
+ 
+-  for (const auto method : {ShaderMethodGLES::SM_HADES_GROUND, ShaderMethodGLES::SM_HADES_GROUND_MASK})
++  for (const auto method : {ShaderMethodGLES::SM_HADES_GROUND, ShaderMethodGLES::SM_HADES_GROUND_MASK,
++                            ShaderMethodGLES::SM_HADES_ECLIPSE})
+   {
+     if (m_pShader[method])
+       m_pShader[method]->Free();
+@@ -777,6 +779,54 @@ CHadesGroundShader* CRenderSystemGLES::EnableGround(int ground, bool pattern, bo
+   return static_cast<CHadesGroundShader*>(m_pShader[method].get());
+ }
+ 
++void CRenderSystemGLES::DrawEclipse(const CRect& where,
++                                    float reach,
++                                    float time,
++                                    float sparkX,
++                                    float sparkY,
++                                    KODI::UTILS::COLOR::Color light,
++                                    KODI::UTILS::COLOR::Color second,
++                                    KODI::UTILS::COLOR::Color color)
++{
++  auto& made = m_pShader[ShaderMethodGLES::SM_HADES_ECLIPSE];
++  if (!made)
++  {
++    std::string defines;
++    if (m_limitedColorRange)
++      defines += KODI::UTILS::LIMITED_RANGE::Defines(m_limitedCodeBits);
++    if (m_transferPQ)
++      defines += "#define KODI_TRANSFER_PQ 1\n";
++    auto shader = std::make_unique<CHadesEclipseShader>(defines);
++    // (one that fails is kept: it is not tried again in each frame)
++    if (!shader->CompileAndLink())
++      CLog::Log(LOGERROR, "GUI Shader gles_hades_eclipse.frag - compile and link failed");
++    made = std::move(shader);
++  }
++  if (!made->OK() || where.IsEmpty())
++    return;
++  EnableGUIShader(ShaderMethodGLES::SM_HADES_ECLIPSE);
++  static_cast<const CHadesEclipseShader*>(made.get())
++      ->Set(reach, 2 * reach / where.Width(), time, sparkX, sparkY, light, second);
++  const auto part = [color](int shift) { return (color >> shift & 0xFF) / 255.0f; };
++  glUniform4f(GUIShaderGetUniCol(), part(16), part(8), part(0), part(24));
++  glUniform1f(GUIShaderGetDepth(), 1.0f);
++  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_ONE);
++  glEnable(GL_BLEND);
++  const GLfloat corners[4][3] = {
++      {where.x1, where.y1, 0}, {where.x2, where.y1, 0}, {where.x1, where.y2, 0}, {where.x2, where.y2, 0}};
++  constexpr GLfloat coords[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
++  const GLint pos = GUIShaderGetPos();
++  const GLint tex = GUIShaderGetCoord0();
++  glVertexAttribPointer(pos, 3, GL_FLOAT, 0, 0, corners);
++  glVertexAttribPointer(tex, 2, GL_FLOAT, 0, 0, coords);
++  glEnableVertexAttribArray(pos);
++  glEnableVertexAttribArray(tex);
++  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++  glDisableVertexAttribArray(pos);
++  glDisableVertexAttribArray(tex);
++  DisableGUIShader();
++}
++
+ void CRenderSystemGLES::DisableGUIShader()
+ {
+   if (m_pShader[m_method])
+diff --git a/xbmc/rendering/gles/RenderSystemGLES.h b/xbmc/rendering/gles/RenderSystemGLES.h
+index 27dcd6865ae1b82d1236381699f39edd6b1abfa3..1d72775f6d6c9162b2d534a0ec038735d47cdb0c 100644
+--- a/xbmc/rendering/gles/RenderSystemGLES.h
++++ b/xbmc/rendering/gles/RenderSystemGLES.h
+@@ -42,6 +42,7 @@ enum class ShaderMethodGLES
+   SM_FONTS_RGBA_SHADER_CLIP,
+   SM_HADES_GROUND,
+   SM_HADES_GROUND_MASK,
++  SM_HADES_ECLIPSE,
+   SM_MAX
+ };
+ 
+@@ -83,6 +84,7 @@ private:
+       {ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP, "fonts rgba with vertex shader based clipping"},
+       {ShaderMethodGLES::SM_HADES_GROUND, "Hades background"},
+       {ShaderMethodGLES::SM_HADES_GROUND_MASK, "Hades background in a card"},
++      {ShaderMethodGLES::SM_HADES_ECLIPSE, "Hades eclipse"},
+   });
+ 
+   static_assert(static_cast<size_t>(ShaderMethodGLES::SM_MAX) == ShaderMethodGLESMap.size(),
+@@ -145,6 +147,19 @@ public:
+    * the others work as with EnableGUIShader(). \return nullptr: there is none, and nothing was enabled
+    */
+   CHadesGroundShader* EnableGround(int ground, bool pattern, bool mask);
++  /*!
++   * \brief Hades: the eclipse of the screensaver (guilib/HadesEclipse.h) in a square of the screen, in pixels. \param
++   * reach where its light ends, in radii of the moon: the sides of the square \param sparkX where the light comes out,
++   * from the middle \param color white, with how much of it is seen
++   */
++  void DrawEclipse(const CRect& where,
++                   float reach,
++                   float time,
++                   float sparkX,
++                   float sparkY,
++                   KODI::UTILS::COLOR::Color light,
++                   KODI::UTILS::COLOR::Color second,
++                   KODI::UTILS::COLOR::Color color);
+ 
+   GLint GUIShaderGetPos();
+   GLint GUIShaderGetCol();
+diff --git a/xbmc/windows/CMakeLists.txt b/xbmc/windows/CMakeLists.txt
+index e843c4218000e558536e54dc660a43030f8a7753..66fd93b4736e17a69fda3444d0a8e22c910d574a 100644
+--- a/xbmc/windows/CMakeLists.txt
++++ b/xbmc/windows/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES GUIDialogHadesViews.cpp
+             GUIWindowDebugInfo.cpp
+             GUIWindowFileManager.cpp
+             GUIWindowHadesRows.cpp
++            GUIWindowHadesSaver.cpp
+             GUIWindowSkinSettings.cpp
+             GUIWindowHadesSearch.cpp
+             GUIWindowHadesPage.cpp
+@@ -32,6 +33,7 @@ set(HEADERS GUIDialogHadesViews.h
+             GUIWindowDebugInfo.h
+             GUIWindowFileManager.h
+             GUIWindowHadesRows.h
++            GUIWindowHadesSaver.h
+             GUIWindowSkinSettings.h
+             GUIWindowHadesSearch.h
+             GUIWindowHadesPage.h
+diff --git a/xbmc/windows/GUIWindowHadesSaver.cpp b/xbmc/windows/GUIWindowHadesSaver.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..95a6a3c6c349c77f3134ee9b2b1091671a332b00
+--- /dev/null
++++ b/xbmc/windows/GUIWindowHadesSaver.cpp
+@@ -0,0 +1,166 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "GUIWindowHadesSaver.h"
++
++#include "ServiceBroker.h"
++#include "XBDateTime.h"
++#include "addons/Skin.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "application/ApplicationPowerHandling.h"
++#include "guilib/GUIFont.h"
++#include "guilib/GUIFontManager.h"
++#include "guilib/GUITextLayout.h"
++#include "guilib/GUITexture.h"
++#include "guilib/HadesEclipse.h"
++#include "guilib/HadesLook.h"
++#include "guilib/WindowIDs.h"
++#include "utils/ColorUtils.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#if defined(HAS_GLES)
++#include "rendering/gles/RenderSystemGLES.h"
++#endif
++
++#include <algorithm>
++#include <cmath>
++#include <random>
++
++using namespace KODI::GUILIB;
++using KODI::UTILS::COLOR::Color;
++
++namespace
++{
++// Something this slow does not need more, and the graphics card rests in between
++constexpr auto BETWEEN = std::chrono::milliseconds(50);
++constexpr Color TIME_COLOR = 0x60FFFFFF;
++
++//! The same colour, with all the light that it can have
++Color Bright(Color color)
++{
++  const int most = std::max({color >> 16 & 0xFF, color >> 8 & 0xFF, color & 0xFF, Color{1}});
++  const auto part = [&](int shift)
++  { return static_cast<Color>((color >> shift & 0xFF) * 255 / most) << shift; };
++  return 0xFF000000 | part(16) | part(8) | part(0);
++}
++} // namespace
++
++CGUIWindowHadesSaver::CGUIWindowHadesSaver()
++  : CGUIDialog(WINDOW_HADES_SAVER, "", DialogModalityType::MODELESS)
++{
++  RESOLUTION_INFO res;
++  ADDON::CSkinInfo::TranslateResolution("1080i", res);
++  SetCoordsRes(res);
++  m_needsScaling = true;
++  m_animations.push_back(CAnimation::CreateFader(0, 100, 0, 1200, ANIM_TYPE_WINDOW_OPEN));
++  m_animations.push_back(CAnimation::CreateFader(100, 0, 0, 400, ANIM_TYPE_WINDOW_CLOSE));
++  m_renderOrder = RENDER_ORDER_WINDOW_SCREENSAVER;
++}
++
++CGUIWindowHadesSaver::~CGUIWindowHadesSaver() = default;
++
++void CGUIWindowHadesSaver::UpdateVisibility()
++{
++  const auto power = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
++  const bool wanted = power->IsInScreenSaver() && power->ScreensaverIdInUse() == ECLIPSE::ADDON;
++  if (wanted == m_shown)
++    return;
++  m_shown = wanted;
++  if (wanted)
++    Open();
++  else
++    Close();
++}
++
++void CGUIWindowHadesSaver::OnInitWindow()
++{
++  CGUIDialog::OnInitWindow();
++  m_began = Clock::now();
++  m_drawn = {};
++  // Not always from the same place
++  std::random_device chance;
++  m_from = std::uniform_real_distribution<double>(0.0, 1.0)(chance);
++  m_layout.reset();
++}
++
++bool CGUIWindowHadesSaver::Covers()
++{
++  // (a video, also one that is paused, is not only what is drawn here)
++  return IsDialogRunning() && !IsAnimating(ANIM_TYPE_WINDOW_OPEN) &&
++         !IsAnimating(ANIM_TYPE_WINDOW_CLOSE) &&
++         !CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlayingVideo();
++}
++
++void CGUIWindowHadesSaver::Process(unsigned int currentTime, CDirtyRegionList& dirtyregions)
++{
++  if (const auto now = Clock::now(); now - m_drawn >= BETWEEN)
++  {
++    m_drawn = now;
++    MarkDirtyRegion();
++  }
++  CGUIDialog::Process(currentTime, dirtyregions);
++  const auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
++  m_renderRegion.SetRect(0, 0, static_cast<float>(context.GetWidth()),
++                         static_cast<float>(context.GetHeight()));
++}
++
++void CGUIWindowHadesSaver::Render()
++{
++  auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const RENDER_ORDER order = context.GetRenderOrder();
++  if (order == RENDER_ORDER_FRONT_TO_BACK)
++    return;
++  if (order == RENDER_ORDER_BACK_TO_FRONT)
++    context.SetRenderOrder(RENDER_ORDER_ALL_BACK_TO_FRONT);
++
++  CGUITexture::DrawQuad(CRect(0, 0, static_cast<float>(context.GetWidth()),
++                              static_cast<float>(context.GetHeight())),
++                        context.MergeAlpha(0xFF000000));
++
++  const double seconds = std::chrono::duration<double>(m_drawn - m_began).count();
++  const auto [x, y] = ECLIPSE::At(seconds, m_from);
++#if defined(HAS_GLES)
++  if (auto* render = dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem()))
++  {
++    const float reach = ECLIPSE::RADIUS * ECLIPSE::REACH;
++    const CRect where(context.ScaleFinalXCoord(x - reach, y), context.ScaleFinalYCoord(x, y - reach),
++                      context.ScaleFinalXCoord(x + reach, y), context.ScaleFinalYCoord(x, y + reach));
++    const CDateTime now = CDateTime::GetCurrentDateTime();
++    const auto spark = ECLIPSE::Spark(now.GetMinute() + now.GetSecond() / 60.0);
++    const auto& look = CHadesLook::Get();
++    render->DrawEclipse(where, ECLIPSE::REACH, static_cast<float>(seconds), spark.x, spark.y,
++                        Bright(look.WarmColor()), Bright(look.Lights().light),
++                        context.MergeAlpha(0xFFFFFFFF));
++  }
++#endif
++  DrawTime(x, y);
++
++  CGUIDialog::Render();
++  context.SetRenderOrder(order);
++}
++
++void CGUIWindowHadesSaver::DrawTime(float x, float y)
++{
++  const std::string time = CDateTime::GetCurrentDateTime().GetAsLocalizedTime("", false);
++  if (!m_layout || time != m_time)
++  {
++    // Inside the moon, also where the hour is long
++    for (const char* name : {"HadesSaver", "HadesHeading", "HadesPanel"})
++    {
++      CGUIFont* font = g_fontManager.GetFont(name);
++      if (!font)
++        continue;
++      m_layout = std::make_unique<CGUITextLayout>(font, false);
++      m_layout->Update(time);
++      if (m_layout->GetTextWidth() < ECLIPSE::RADIUS * 1.7f)
++        break;
++    }
++    m_time = time;
++  }
++  if (m_layout)
++    m_layout->Render(x, y, 0, TIME_COLOR, 0, XBFONT_CENTER_X | XBFONT_CENTER_Y, 0);
++}
+diff --git a/xbmc/windows/GUIWindowHadesSaver.h b/xbmc/windows/GUIWindowHadesSaver.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c0ab42ea5efd1211f650b5520625a8d2cb48a83
+--- /dev/null
++++ b/xbmc/windows/GUIWindowHadesSaver.h
+@@ -0,0 +1,48 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "guilib/GUIDialog.h"
++
++#include <chrono>
++#include <memory>
++#include <string>
++
++class CGUITextLayout;
++
++/*!
++ \brief The screensaver of Hades: an eclipse, with the time inside the moon, that goes over a black
++ screen (guilib/HadesEclipse.h). It is chosen as any other one (screensaver.hades.eclipse), and drawn
++ here and in any skin, as Kodi does with the two that it has.
++ */
++class CGUIWindowHadesSaver : public CGUIDialog
++{
++public:
++  CGUIWindowHadesSaver();
++  ~CGUIWindowHadesSaver() override;
++
++  void Process(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
++  void Render() override;
++
++  //! \brief There is nothing to draw under it
++  bool Covers();
++
++protected:
++  void UpdateVisibility() override;
++  void OnInitWindow() override;
++
++private:
++  using Clock = std::chrono::steady_clock;
++
++  void DrawTime(float x, float y);
++
++  Clock::time_point m_began;
++  Clock::time_point m_drawn;
++  double m_from{0.0};
++  bool m_shown{false};
++  std::string m_time;
++  std::unique_ptr<CGUITextLayout> m_layout;
++};

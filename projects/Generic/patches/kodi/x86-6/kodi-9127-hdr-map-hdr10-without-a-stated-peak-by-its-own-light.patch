@@ -1,0 +1,576 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:21:49 +0000
+Subject: [PATCH] HDR: map HDR10 without a stated peak by its own light
+
+HDR10 whose metadata say no peak went through Kodi's own curve, also
+with the reference one chosen, because that one needs a peak to start
+from. It now takes the peak that is measured in the picture, where the
+measurement of scenes is on, or the one that was typed for the film.
+When no reading comes in time, the picture is mapped as before.
+
+kodi.log says why HDR10 is not sent as Dolby Vision measured from the
+picture where that output was chosen and cannot be had.
+---
+ tools/dvbridge/dvbridge_measured.c            | 26 ++++--
+ tools/dvbridge/dvbridge_measured.h            |  4 +
+ tools/dvbridge/dvbridge_scene_map.c           |  3 +-
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 86 ++++++++++++++++++-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 17 +++-
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |  1 +
+ .../VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp   | 17 ++++
+ .../VideoPlayer/DVDDemuxers/DVHdr10Plus.h     |  5 ++
+ .../DVDDemuxers/test/TestDVHdr10Plus.cpp      | 24 ++++++
+ .../HwDecRender/RendererVAAPIGLES.cpp         | 54 +++++++++++-
+ .../HwDecRender/RendererVAAPIGLES.h           |  3 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  6 +-
+ .../VideoRenderers/LinuxRendererGLES.h        |  1 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 13 +++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  9 +-
+ 15 files changed, 253 insertions(+), 16 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index e24aee2dfaddf0c6f36aed10beade0c48eb005d3..3138491a43fc9960bf2b89fffcef4d2598b98afa 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -467,7 +467,7 @@ static bool is_cut(const struct dvbridge_measured *m, const float *before, const
+ }
+ 
+ /* the picture at kept[i] (the oldest) goes into the scene: a cut, or not; returns whether it starts one */
+-static bool step(struct dvbridge_measured *m, unsigned i)
++static bool step(struct dvbridge_measured *m, unsigned i, bool scene_only)
+ {
+     const struct dvbridge_measured_picture *p = &m->kept[i];
+     const struct dvbridge_measured_picture *next = i + 1 < m->count ? &m->kept[i + 1] : NULL;
+@@ -526,6 +526,10 @@ static bool step(struct dvbridge_measured *m, unsigned i)
+         if (!other)
+             before = m->kept[j].grid;
+     }
++    /* A black cut without lookahead has no content yet. In the absence of a static peak the
++     * next nonblack picture must start a new range, even if its grid is close to black. */
++    if (scene_only && cut && !known.n)
++        m->sent.measured = false;
+     if (known.n) {
+         unsigned c[3];
+         codes(&known, m->p.avg_floor, c);
+@@ -566,18 +570,18 @@ static bool step(struct dvbridge_measured *m, unsigned i)
+     return cut;
+ }
+ 
+-bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1)
++static bool take_picture(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1, bool scene_only)
+ {
+     if (!m || !l1)
+         return false;
+     /* (pictures given before it and not presented, or measured after their presentation: into the scene as they
+      * were; a cut among them is signalled now, on the first picture presented after it) */
+     while (m->count && m->kept[0].pts < pts - 1e-6 * fabs(pts) - 1e-9)
+-        m->late_cut = step(m, 0) || m->late_cut;
++        m->late_cut = step(m, 0, scene_only) || m->late_cut;
+     bool found = m->count && fabs(m->kept[0].pts - pts) <= 1e-6 * fabs(pts) + 1e-9;
+     bool cut = false;
+     if (found)
+-        cut = step(m, 0);
++        cut = step(m, 0, scene_only);
+     *l1 = m->sent;
+     /* (Hades: what is ahead is told of a picture that was measured: else it is of another one) */
+     if (!found) {
+@@ -591,7 +595,19 @@ bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbr
+     l1->refresh = m->sent.measured && (cut || m->late_cut);
+     if (m->sent.measured)
+         m->late_cut = false;
+-    return found && m->sent.measured;
++    if (scene_only && found && !l1->measured)
++        l1->refresh = cut || m->late_cut;
++    return found && (scene_only || m->sent.measured);
++}
++
++bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1)
++{
++    return take_picture(m, pts, l1, false);
++}
++
++bool dvbridge_measured_take_scene(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1)
++{
++    return take_picture(m, pts, l1, true);
+ }
+ 
+ bool dvbridge_measured_take_cut(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1)
+diff --git a/tools/dvbridge/dvbridge_measured.h b/tools/dvbridge/dvbridge_measured.h
+index 43dcb8a5d015e9951ee0650a027c347dfe5ff7fe..91762d04d12100d4696ea9549ed60f98dc7c52c8 100644
+--- a/tools/dvbridge/dvbridge_measured.h
++++ b/tools/dvbridge/dvbridge_measured.h
+@@ -156,6 +156,10 @@ void dvbridge_measured_add(struct dvbridge_measured *m, const struct dvbridge_me
+  * them refreshes the scene on this picture (a cut found late). false: it was not measured; *l1 then holds what
+  * was sent last (measured false when nothing was), with a refresh only for such a cut. */
+ bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1);
++/* For HDR10 without a static peak only. Returns whether the requested picture arrived in time.
++ * l1->measured additionally requires usable light in its own scene. A cut to black can have
++ * refresh set but no measurement. Do not carry the previous peak through that cut. */
++bool dvbridge_measured_take_scene(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1);
+ /* The same where the caller knows that the picture of pts starts a scene (HDR10+ sent as Dolby Vision, at a cut of
+  * its HDR10+ metadata or where the measurement takes over from them: CDVHdr10PlusFill): it starts one, whatever the
+  * measurement says, and the pictures given before it and not taken go into the scene before. Hades: the cut is
+diff --git a/tools/dvbridge/dvbridge_scene_map.c b/tools/dvbridge/dvbridge_scene_map.c
+index 4cb3f359cc45471cbf178026802cc64ba5230765..a19f6961b55f619c2d718f370ad016a4b78f3b32 100644
+--- a/tools/dvbridge/dvbridge_scene_map.c
++++ b/tools/dvbridge/dvbridge_scene_map.c
+@@ -129,7 +129,8 @@ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge
+     }
+     /* (held at the static peak: mapped by the static metadata themselves, not from the code under the peak nor from
+      * the peak converted again: a picture at the film's white is mapped as without the setting, byte for byte) */
+-    s->at_peak = s->max >= bound;
++    /* Keep the measured value at code 4095 when the stream declares no static peak. */
++    s->at_peak = picture->static_peak > 0.0f && picture->static_peak <= 10000.0f && s->max >= bound;
+     *max_out = s->at_peak ? (float)peak_pq(picture->static_peak) : (float)s->max / 4095.0f;
+     return true;
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 1e83234257346af4792814ef9c19e42ef4d04de1..cddfc23c8326cda240768526eda3ffc40ab4691f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -1975,8 +1975,8 @@ constexpr ConversionTarget ConversionTargetOf(bool hdr10Output,
+  * perceptual gamut mapping into BT.709, HDR reference white at the display's white
+  * (dvbridge_sdr_mapping()). Kodi's own methods stay as they were. Only a picture whose colour the
+  * bridge takes: BT.2020 primaries, the matrix of BT.2020 for non-constant luminance, and HLG, or PQ
+- * with a peak that the metadata gives (the mastering display's white or the content's light level:
+- * without either, the curve would have to guess); not interlaced, not stereoscopic, and never the
++ * with a known peak (static metadata, a user override or a verified measurement).
++ * Never interlaced, never stereoscopic, and never the
+  * base layer of a stream whose base layer is no picture by itself (profile 5, which is
+  * reconstructed instead).
+  * \param sdrOutput the output takes no HDR (SupportsPlainMapping() of the window system), or
+@@ -1985,7 +1985,7 @@ constexpr ConversionTarget ConversionTargetOf(bool hdr10Output,
+  * \param reference the method of the video is that of a reference display
+  * \param baseNoPicture a Dolby Vision stream whose base layer is not known to be a picture by
+  *        itself
+- * \param peakKnown PQ: the HDR10 metadata gives a peak (UsablePeak())
++ * \param peakKnown PQ: a peak is available or the renderer verifies one before drawing
+  */
+ constexpr bool PlainMappingEligible(bool sdrOutput,
+                                     bool reference,
+@@ -2049,6 +2049,81 @@ constexpr bool UsablePeak(double nits)
+   return nits > 0 && nits <= 10000;
+ }
+ 
++// No static peak: use only a measurement of this picture. A redraw reuses
++// the same decision, even if a late result has arrived in the meantime.
++// After losing a measurement, resume only at a measured cut or after
++// a seek. Switching curves on each late result would cause flicker.
++class MeasuredFilmPeak
++{
++public:
++  enum class Choice { SAMPLE, REUSE, FALLBACK };
++
++  Choice Begin(uint64_t epoch, unsigned int video, unsigned int serial, double pts)
++  {
++    if (m_epoch != epoch || m_video != video)
++    {
++      *this = {};
++      m_epoch = epoch;
++      m_video = video;
++    }
++    if (m_seen && m_serial == serial && m_pts == pts)
++      return m_active ? Choice::REUSE : Choice::FALLBACK;
++
++    m_seen = true;
++    m_serial = serial;
++    m_pts = pts;
++    return Choice::SAMPLE;
++  }
++
++  bool Accept(uint64_t epoch, bool cut, bool present, float peak, float average)
++  {
++    // Collecting a picture can consume a restart or detect a seek.
++    if (m_epoch != epoch)
++    {
++      m_epoch = epoch;
++      m_active = false;
++      m_recovering = false;
++      m_waitForCut = false;
++    }
++    else if (cut && m_recovering)
++      m_waitForCut = false;
++    if (!present || !(peak > 0.0f && peak <= 1.0f) || !(average >= 0.0f && average <= 1.0f))
++    {
++      m_recovering = false;
++      if (m_active && !cut)
++        m_waitForCut = true;
++      m_active = false;
++      return false;
++    }
++    if (m_waitForCut)
++    {
++      // A cut on every other frame must not defeat the hold. Require
++      // at least one on-time reading immediately before the cut too.
++      m_recovering = true;
++      return false;
++    }
++    m_active = true;
++    m_max = peak;
++    m_avg = average;
++    return true;
++  }
++
++  float Peak() const { return m_max; }
++  float Average() const { return m_avg; }
++
++private:
++  uint64_t m_epoch{0};
++  unsigned int m_video{0};
++  unsigned int m_serial{0};
++  double m_pts{0.0};
++  bool m_seen{false};
++  bool m_active{false};
++  bool m_waitForCut{false};
++  bool m_recovering{false};
++  float m_max{0.0f};
++  float m_avg{0.0f};
++};
++
+ //! Where such a picture goes in the window
+ struct ConversionPlace
+ {
+@@ -2162,7 +2237,7 @@ constexpr const char* RendererFailureReason(bool field, const char* otherwise)
+ }
+ //! Hades: the renderer's question for a picture that is not reconstructed (PlainMappingEligible()),
+ //! by the tone mapping method of its video (ETONEMAPMETHOD) and the output as it is now
+-bool WantsPlainMapping(const VideoPicture* picture, int toneMapMethod);
++bool WantsPlainMapping(const VideoPicture* picture, int toneMapMethod, bool canMeasure = false);
+ //! Such pictures could not be mapped (the renderer says so): not tried again in this video.
+ void PlainMappingFailed(const char* reason);
+ //! Hades: an HDR10 or HDR10+ picture that is not reconstructed is adapted to the display by the
+@@ -2347,6 +2422,9 @@ std::string MadeDolbyVisionFromNow();
+ //! (videoscreen.hadesdvfromhdr10, dvbridge_measured.h): the setting is on, the user chose no other
+ //! output for the video, and the display takes native Dolby Vision in a mode that carries it.
+ bool Hdr10AsDolbyVision();
++//! Hades: ... and whether the user asked for that, by the choice of the video or the setting,
++//! whatever the output can do
++bool Hdr10MeasuredAsked();
+ //! Hades: whether an HLG stream is sent as native Dolby Vision, converted to PQ and measured from
+ //! the
+ //! picture (videoscreen.hadeshlgasdv, HlgAsDolbyVisionFor()): the setting says on, or says
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index e70dd8253c5d48ef297acbe9207684696a076bc9..640ec02c92412e9b8e57a6aea42649c5449bdd1f 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -998,6 +998,7 @@ void CDVDDemuxFFmpeg::Dispose()
+   m_dvFromHdr10Plus.clear();
+   m_dvHdrBefore.clear();
+   m_dvMeasured.clear();
++  m_dvMeasurable.clear();
+   m_dvMeasuredHlg.clear();
+   m_hlgIneligibleTold.clear();
+   m_dvWithoutStatistics.clear(); // (Hades: as the other maps of ProbeHdr10Plus())
+@@ -1951,9 +1952,21 @@ void CDVDDemuxFFmpeg::ProbeHdr10Plus(CDemuxStream* stream,
+   }
+   else if (unit.t35.empty())
+   {
+-    if (!CDVHdr10Plus::Measurable(unit, avStream->codecpar, containerMastering) ||
+-        !DVBRIDGE::Hdr10AsDolbyVision())
++    const char* why = CDVHdr10Plus::WhyNotMeasurable(unit, avStream->codecpar, containerMastering);
++    const bool measurable = (m_dvMeasurable[streamIdx] |= !why);
++    if (why || !DVBRIDGE::Hdr10AsDolbyVision())
++    {
++      // Hades: asked for (the choice of the video, or the setting) and not done: why, once the last
++      // access unit was looked at (nothing of a video that is not HDR10)
++      if (probed >= done && avStream->codecpar->color_trc == AVCOL_TRC_SMPTE2084 &&
++          DVBRIDGE::Hdr10MeasuredAsked())
++        CLog::Log(LOGWARNING,
++                  "DVBridge: this HDR10 video is not sent as Dolby Vision measured from its "
++                  "picture, although it was asked for: {} (stream {}, {} access units looked at)",
++                  measurable ? "native Dolby Vision output cannot be had now" : why, streamIdx,
++                  probed);
+       return;
++    }
+     AVDOVIDecoderConfigurationRecord record{};
+     const AVRational rate =
+         av_guess_frame_rate(m_pFormatContext, const_cast<AVStream*>(avStream), nullptr);
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index f38c203ddc0f9252d652bcd43b9510995b21167a..03184cbe661c411ac411c8fb7d5165cdd97bf2cf 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -472,6 +472,7 @@ protected:
+   //! Hades: ... or measured from the picture (HDR10 measured as Dolby Vision): the streams made so,
+   //! which the probe goes on looking at (their HDR10+ metadata or Dolby Vision give them back)
+   std::map<int, bool> m_dvMeasured;
++  std::map<int, bool> m_dvMeasurable; //!< Hades: one of its access units could be measured
+   //! Hades: ... of which the streams that are HLG, sent as Dolby Vision with their picture
+   //! converted
+   //! to PQ (ProbeHlg(), videoscreen.hadeshlgasdv): given back as HLG, not as HDR10
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp
+index 16e45a85a5061c3b83befb6c0ac914390ff23cbe..23bd1b8c66273cc834a0f5cf9c3416afe03bc6df 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp
+@@ -163,6 +163,23 @@ bool CDVHdr10Plus::Measurable(const AccessUnit& unit,
+          (containerMastering || unit.mastering);
+ }
+ 
++const char* CDVHdr10Plus::WhyNotMeasurable(const AccessUnit& unit,
++                                           const AVCodecParameters* parameters,
++                                           bool containerMastering)
++{
++  if (Measurable(unit, parameters, containerMastering))
++    return nullptr;
++  if (!Pq(parameters))
++    return "its colour is not PQ in the BT.2020 primaries";
++  if (unit.dolbyVision)
++    return "its packets carry units of Dolby Vision";
++  if (!unit.t35.empty())
++    return "it has HDR10+ metadata of its own, which measured ones never replace";
++  if (!unit.picture)
++    return "no picture was found in its packets";
++  return "neither the file nor its pictures say the luminance of the display it was mastered on";
++}
++
+ bool CDVHdr10Plus::Hlg(const AVCodecParameters* parameters, int alternativeTransfer)
+ {
+   return parameters &&
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h
+index b89a1ab8ded3c789eb4c7ed08f31788728bc81e6..c48bd275979d5419ca495359126be78d2790377e 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h
+@@ -107,6 +107,11 @@ public:
+                          const AVCodecParameters* parameters,
+                          bool containerMastering);
+ 
++  //! Hades: why an access unit is not Measurable(), for the log; nullptr where it is
++  static const char* WhyNotMeasurable(const AccessUnit& unit,
++                                      const AVCodecParameters* parameters,
++                                      bool containerMastering);
++
+   //! Hades: the stream is coded as an HLG video: the ARIB STD-B67 transfer in BT.2020 (whether or
+   //! not
+   //! it is one that can be sent as Dolby Vision, HlgMeasurable())
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVHdr10Plus.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVHdr10Plus.cpp
+index 5f09c4636823d20fefc3dfaaf658be3bf68542f8..9eaad189b5804520149618e9019b0d3a37e70bf0 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVHdr10Plus.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVHdr10Plus.cpp
+@@ -9,6 +9,7 @@
+ #include "cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h"
+ 
+ #include <cstdint>
++#include <string>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -97,6 +98,29 @@ TEST(TestDVHdr10Plus, HevcAsBefore)
+   EXPECT_EQ(before.t35, now.t35);
+ }
+ 
++TEST(TestDVHdr10Plus, WhyNotMeasurable)
++{
++  const auto pq = Stream(AV_CODEC_ID_AV1, AVCOL_TRC_SMPTE2084);
++  const auto hlg = Stream(AV_CODEC_ID_AV1, AVCOL_TRC_ARIB_STD_B67);
++  auto narrow = pq;
++  narrow.color_primaries = AVCOL_PRI_BT709;
++  const auto why = [](const Bytes& data, const AVCodecParameters& stream, bool container)
++  {
++    const auto unit = CDVHdr10Plus::Read(AV_CODEC_ID_AV1, data.data(), data.size(), 0);
++    const char* text = CDVHdr10Plus::WhyNotMeasurable(unit, &stream, container);
++    EXPECT_EQ(text == nullptr, CDVHdr10Plus::Measurable(unit, &stream, container));
++    return std::string(text ? text : "");
++  };
++  EXPECT_EQ(why(Av1({Mdcv()}), pq, false), "");
++  EXPECT_EQ(why(Av1({}), pq, true), "");
++  EXPECT_NE(why(Av1({}), pq, false).find("mastered on"), std::string::npos);
++  EXPECT_NE(why(Av1({Mdcv()}, false), pq, false).find("no picture"), std::string::npos);
++  EXPECT_NE(why(Av1({Mdcv(), HDR10PLUS_T35}), pq, true).find("HDR10+"), std::string::npos);
++  EXPECT_NE(why(Av1({Mdcv(), DOLBY_T35}), pq, true).find("Dolby Vision"), std::string::npos);
++  EXPECT_NE(why(Av1({Mdcv()}), hlg, true).find("PQ"), std::string::npos);
++  EXPECT_NE(why(Av1({Mdcv()}), narrow, true).find("PQ"), std::string::npos);
++}
++
+ TEST(TestDVHdr10Plus, Av1Hdr10Measured)
+ {
+   const AVCodecParameters pq = Stream(AV_CODEC_ID_AV1, AVCOL_TRC_SMPTE2084);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index be9c709133812e6eb23f6f6a1b5e8f0b63871015..07cd385dc608c958600243fee3dfc90dddf4afda 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -321,6 +321,12 @@ dvbridge_plain PlainColourOf(const Buffer& buffer)
+ }
+ } // namespace
+ 
++bool CRendererVAAPIGLES::CanMeasureScene(const VideoPicture& picture) const
++{
++  const auto* pic = dynamic_cast<const CVaapiRenderPicture*>(picture.videoBuffer);
++  return pic && pic->procPic.fourcc == VA_FOURCC_P010 && !picture.color_range;
++}
++
+ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+ {
+   // its planes and its colour (PlanesOf(), PlainColourOf())
+@@ -345,11 +351,55 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+   // Hades (3.0): ... and the peak that the user typed for the film, where one is
+   window->FilmPeakInto(buffer.doviVideo, plain);
+   // Hades: ... and its own scene, measured, where it is mapped by it (videoscreen.hadeshdr10scenes)
+-  if (buffer.sceneMeasured && !plain.hdr10plus.present)
++  const bool needsPeak = m_plainMap && !m_plainAdapt && !plain.hlg &&
++                         (!buffer.hasDisplayMetadata || !buffer.displayMetadata.has_luminance) &&
++                         !buffer.hasLightMetadata &&
++                         !plain.hdr10plus.present && !DVBRIDGE::UsablePeak(plain.max_luma);
++  if (needsPeak)
+   {
++    const auto fallback = [&]()
++    {
++      window->DiscardScenePicture();
++      return DVBRIDGE::CONVERSION_NOT_ASKED;
++    };
++    if (!buffer.sceneMeasured || !window->SceneMappingWanted() || layer.layout != DVBRIDGE_P010 ||
++        plain.full_range || layer.stereo != 0 || !std::isfinite(buffer.scenePts))
++      return fallback();
++
+     layer.pts = buffer.scenePts;
+     layer.duration = buffer.doviDuration;
+-    window->SceneOf(layer, plain);
++    using Choice = DVBRIDGE::MeasuredFilmPeak::Choice;
++    switch (m_measuredPeak.Begin(window->SceneMeasurementEpoch(), layer.video, buffer.doviSerial,
++                                 layer.pts))
++    {
++      case Choice::FALLBACK:
++        return fallback();
++      case Choice::REUSE:
++        plain.scene.present = true;
++        plain.scene.max_pq = m_measuredPeak.Peak();
++        plain.scene.avg_pq = m_measuredPeak.Average();
++        break;
++      case Choice::SAMPLE:
++      {
++        bool cut = false;
++        window->SceneOf(layer, plain, &cut);
++        if (!m_measuredPeak.Accept(window->SceneMeasurementEpoch(), cut,
++                                   plain.scene.present && !plain.scene.at_peak,
++                                   plain.scene.max_pq, plain.scene.avg_pq))
++          return fallback();
++        break;
++      }
++    }
++  }
++  else
++  {
++    m_measuredPeak = {};
++    if (buffer.sceneMeasured && !plain.hdr10plus.present)
++    {
++      layer.pts = buffer.scenePts;
++      layer.duration = buffer.doviDuration;
++      window->SceneOf(layer, plain);
++    }
+   }
+   return window->RenderPlainMapping(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial);
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+index c86c81624694c501ef84834248dfc6fd2f5d9c96..f211bc85722f3911cf45137f25635c9cf7acbce7 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.h
+@@ -11,6 +11,7 @@
+ #include "VaapiEGL.h"
+ #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
+ #ifdef HAVE_DVBRIDGE
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h"
+ #include "utils/DVBridgeDiagnosticState.h"
+ extern "C"
+@@ -69,6 +70,7 @@ protected:
+   int RenderPlainMapping(int idx) override;
+   int RenderHdr10Tunnel(int idx) override;
+   bool CanConvertDV(const VideoPicture& picture) const override;
++  bool CanMeasureScene(const VideoPicture& picture) const override;
+   //! Hades: the upscalers: a VAAPI surface of 4:2:0 (CanConvertDV() without its limits of size, which
+   //! the bridge takes as it takes any picture it maps)
+   bool CanUpscale(const VideoPicture& picture) const override;
+@@ -92,6 +94,7 @@ protected:
+   // GetShaderFormat to pick the matching sampling path.
+   std::int32_t m_vaapiFourcc{};
+ #ifdef HAVE_DVBRIDGE
++  DVBRIDGE::MeasuredFilmPeak m_measuredPeak;
+   bool DVFrameRejected(const char* stage);
+   DVBRIDGE::DiagnosticFailures m_dvRejected;
+   //! Hades: an 8-bit picture (NV12) of HLG sent as Dolby Vision given to the bridge as the same
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index c3fbfa50883932d6dc89858998d4d66c52786779..d395967f0429144e3ecc4f93d9d86a9a02298c72 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1276,7 +1276,11 @@ bool CLinuxRendererGLES::LibplaceboKneeWanted() const
+ bool CLinuxRendererGLES::WantsPlainMapping(const VideoPicture& picture) const
+ {
+   // (not a picture that is reconstructed: WantsDVConversion())
+-  return DVBRIDGE::WantsPlainMapping(&picture, m_videoSettings.m_ToneMapMethod) &&
++  return DVBRIDGE::WantsPlainMapping(
++             &picture, m_videoSettings.m_ToneMapMethod,
++             (!picture.hasDisplayMetadata || !picture.displayMetadata.has_luminance) &&
++                 (!picture.hasLightMetadata || picture.lightMetadata.MaxCLL == 0) &&
++                 picture.hdrType == StreamHdrType::HDR_TYPE_HDR10 && CanMeasureScene(picture)) &&
+          CanConvertDV(picture) && !WantsDVConversion(picture);
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index d13eaf34eb28be768b9748e3972c3dd5131498c1..a65c11bee3c97e8637ecb7d442273171eaac11df 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -272,6 +272,7 @@ protected:
+   //! the base renderer, one that the processor decoded of single-layer Dolby Vision:
+   //! DVCpuPicture().)
+   virtual bool CanConvertDV(const VideoPicture& picture) const;
++  virtual bool CanMeasureScene(const VideoPicture&) const { return false; }
+   //! The picture is not drawn natively, is one that is reconstructed and sent as HDR10, and
+   //! this renderer can draw it so.
+   bool WantsDVConversion(const VideoPicture& picture) const;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 5828c161f4bfd6ad110199bf721b633fade46b5d..43b2f885819c7a15c28824ad3e94b0eef76e3cac 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -5545,6 +5545,13 @@ bool DVBRIDGE::Hdr10AsDolbyVision()
+   return needed;
+ }
+ 
++bool DVBRIDGE::Hdr10MeasuredAsked()
++{
++  return Hdr10AsDolbyVisionFor(
++      BoolSetting(SettingsNow(), CSettings::SETTING_VIDEOSCREEN_HADESDVFROMHDR10, false),
++      GetOutputChoice(), true);
++}
++
+ bool DVBRIDGE::HlgAsDolbyVision()
+ {
+   // (the setting first: the display is not asked about where it says off)
+@@ -5651,6 +5658,12 @@ bool DVBRIDGE::Hdr10PlusAsDolbyVision()
+     if (why == "off")
+       CLog::Log(LOGINFO, "DVBridge: an HDR10+ video is not sent as Dolby Vision: \"Play HDR10+ "
+                          "videos as Dolby Vision\" is off (videoscreen.hadesdvfromhdr10plusmode)");
++    else if (why == "choice" && choice == OutputChoice::MEASURED)
++      CLog::Log(LOGWARNING,
++                "DVBridge: this video has HDR10+ metadata of its own: \"Dolby Vision measured from "
++                "the HDR10 picture\", chosen for it, is not for such a video, which goes out with "
++                "its own metadata (\"Dolby Vision made from its HDR10+ metadata\" in the same "
++                "list sends it as Dolby Vision)");
+     else if (why == "choice")
+       CLog::Log(LOGINFO, "DVBridge: an HDR10+ video is not sent as Dolby Vision: another output "
+                          "was chosen for this video");
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 0b5a587b53d58abe1b3a85821e5b2ec2fd58c320..76e432fb20b71ba4fdbe344578a6114565da1422 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -619,6 +619,13 @@ public:
+   bool UpscalerUsable() const { return !m_upscaleDisabled.load(std::memory_order_relaxed); }
+   //! The renderer discarded its picture and packet together. Render thread only.
+   void DiscardConvertedPicture();
++  //! No measured peak was used for this draw. Do not report the previous light in the analyzer.
++  void DiscardScenePicture()
++  {
++    m_handMeasured = 0;
++    m_sceneOwnLight = -1.0f;
++    DiscardConvertedPicture();
++  }
+   //! The renderer fell back to Kodi for the current picture.
+   void ClearConversionInfo()
+   {
+@@ -767,7 +774,7 @@ public:
+   void SceneMeasurePicture(const CDVBridgeGLES::Layer& layer);
+   //! Hades: ... and, as it is presented, its scene into plain.scene (render thread): nothing where
+   //! nothing is measured yet, and the picture is mapped by its static metadata
+-  void SceneOf(const CDVBridgeGLES::Layer& layer, dvbridge_plain& plain);
++  void SceneOf(const CDVBridgeGLES::Layer& layer, dvbridge_plain& plain, bool* sceneCut = nullptr);
+   //! Hades (3.0): the peak of an HDR10 film that the user typed (videoscreen.hadesfilmpeak), instead of the one that its
+   //! static metadata say, before SceneOf() (render thread); nothing where none is typed
+   void FilmPeakInto(unsigned int video, dvbridge_plain& plain);

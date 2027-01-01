@@ -6,7 +6,262 @@
 
 namespace
 {
-Checks editor, profiles, availability, searches, focus, returns, notes, words, browse, rows, page, recent, place;
+Checks editor, profiles, availability, searches, focus, returns, notes, words, browse, rows, page, recent, place, own;
+
+Checks order;
+
+void MenuOrderAndFocus()
+{
+  Home h;
+  const auto original = MenuOrder{}.Ids();
+  auto& bar = h.menu;
+  bar.id = 9000;
+  for (const auto id : original)
+  {
+    auto item = std::make_shared<CFileItem>(std::string{id});
+    item->SetProperty("id", std::string{id});
+    bar.categories.m_items.push_back(item);
+  }
+  const auto unmodified = bar.categories.m_items;
+  const auto current = [&] { return bar.items.at(bar.selected)->Get("id"); };
+  const auto select = [&](const auto& id)
+  {
+    const auto it = std::ranges::find_if(bar.items, [&](const auto& item) { return item->Get("id") == id; });
+    if (it == bar.items.end())
+      STOP();
+    bar.selected = static_cast<int>(it - bar.items.begin());
+  };
+  auto& setting = state.gui.skin->values["hades.home.order.7"];
+  bar.hidden = {"own1", "own2", "own3", "disc", "folder1", "folder2", "folder3", "folder4"};
+  h.Init(WINDOW_INVALID, WINDOW_INVALID);
+  order("unchanged at startup", current() == "hades" && bar.categories.m_items == unmodified && trace.Quiet());
+  auto bad = original;
+  bad.back() = bad[1];
+  order("a repeated entry changes nothing", !bar.categories.Reorder(bad) && bar.categories.m_items == unmodified);
+  bad.pop_back();
+  order("a missing entry changes nothing", !bar.categories.Reorder(bad) && bar.categories.m_items == unmodified);
+  h.Act("order");
+  order("settings only", dialog.history.empty());
+  select("tvshows");
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  g_passwordManager.allowEdit = false;
+  h.Act("order");
+  g_passwordManager.allowEdit = true;
+  order("settings lock", dialog.history.empty());
+  h.Act("order", {{""}});
+  h.Act("order", {{"342"}, {""}});
+  h.Act("order", {{"342"}, {"66025, 20343"}});
+  order("cancel and keep the same position", !trace.writes && setting.empty());
+  h.Act("order", {{"342"}, {"66027", [] { ++state.profile.id; }}});
+  state.profile.id = 7;
+  h.Act("order", {{"342"}, {"66027", [] { windows.switching = true; }}});
+  windows.switching = false;
+  h.Act("order", {{"342"}, {"66027", [] { windows.active = WINDOW_HOME; }}});
+  windows.active = WINDOW_SKIN_SETTINGS;
+  order("the profile or window changed", !trace.writes && setting.empty());
+  h.Act("order", {{"342"}, {"66027", [&] { setting = "changed"; }}});
+  order("a concurrent edit wins", !trace.writes && setting == "changed");
+  setting.clear();
+  h.Act("order", {{"342"}, {"66027"}});
+  auto moved = setting;
+  h.Back();
+  order("the category survives a move", !moved.empty() && bar.selected == 1 && current() == "tvshows" &&
+        bar.items.back() == unmodified.at(1) && bar.items.front() == unmodified.front());
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  h.Back();
+  order("an unchanged menu is not sorted again", bar.orderUpdates == 1 && current() == "tvshows");
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  h.Act("order", {{"66028"}, {"222"}});
+  order("cancel reset", setting == moved && trace.writes == 1);
+  h.Act("order", {{"66028"}, {"66028"}});
+  h.Back();
+  order("restore", setting.empty() && current() == "tvshows" && bar.categories.m_items == unmodified);
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  bar.hidden.insert("movies");
+  state.gui.skin->flags["HomeMenuNoMovieButton"] = true;
+  h.Act("order", {{"66029, 342"}, {"66027"}});
+  h.Back();
+  order("keep the hidden entry", bar.selected == 1 && current() == "tvshows" && setting == moved);
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  bar.hidden.insert("tvshows");
+  h.Back();
+  order("the selected category was hidden", current() == "music");
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  bar.hidden.erase("movies");
+  bar.hidden.erase("tvshows");
+  state.gui.skin->flags["HomeMenuNoMovieButton"] = false;
+  h.Back();
+  order("show it again without stealing focus", bar.items.back() == unmodified.at(1) && current() == "music");
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  state.profile.id = 19;
+  h.Back();
+  order("a separate order and focus per profile", current() == "hades" && bar.categories.m_items == unmodified);
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  state.profile.id = 7;
+  h.Back();
+  order("the order survives", bar.items.back() == unmodified.at(1) && setting == moved && Saved().empty() &&
+        trace.Quiet());
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  h.Add(alpha, Where::OWN);
+  h.Add(mixed, Where::OWN);
+  bar.hidden.erase("own1");
+  bar.hidden.erase("own2");
+  h.Back();
+  select("own2");
+  bar.hidden.insert("own2");
+  h.Remove(alpha);
+  order("the same add-on after reassignment", current() == "own1" && h.Prop("own1.Label") == "Mix" &&
+        bar.items.at(bar.selected)->GetLabel() == "Mix");
+  bar.hidden.insert("own1");
+  h.Remove(mixed);
+  order("the last add-on left", current() == "music" && trace.opened.empty());
+}
+
+void VideoFolderTabs()
+{
+  Home h;
+  const std::string local{"/media/Downloads, (2026) & more/"};
+  const std::string remote{"smb://example.invalid/Foreign films/"};
+  const std::string label{"Cine, acción & más"};
+  h.menu.id = 9000;
+  for (const auto id : MenuOrder{}.Ids())
+  {
+    auto item = std::make_shared<CFileItem>(std::string{id});
+    item->SetProperty("id", std::string{id});
+    h.menu.categories.m_items.push_back(item);
+  }
+  shares.shares = {{local, false, "Downloads"},
+                   {remote, false, "NAS"},
+                   {"nfs://example.invalid/Concerts/", false, "Concerts"},
+                   {"/media/Animation/", false, "Animation"},
+                   {"/media/Locked/", true, "Locked"},
+                   {"smb://user@example.invalid/Movies/", false, "Credentials"},
+                   {"smb://example.invalid/Movies/?query=1", false, "Query"},
+                   {"nfs://example.invalid/", false, "Missing share"},
+                   {"http://example.invalid/Files/", false, "Web"},
+                   {"plugin://plugin.video.alpha/", false, "Add-on"},
+                   {"special://profile/", false, "Profile"},
+                   {"relative/", false, "Relative"},
+                   {"/media/../hidden/", false, "Parent"},
+                   {"/media/Control\r/", false, "Control"},
+                   {"SCRIPT://script.alpha/", false, "Script"},
+                   {"videodb://movies/", false, "Library"},
+                   {"multipath://%2fmedia%2fa%2f/smb%3a%2f%2fexample.invalid%2fb%2f/", false, "Two folders"},
+                   {"davs://user:word@example.invalid/films/", false, "davs://example.invalid/" + std::string(130, 'b') + "/Films at home/"},
+                   {"sftp://example.invalid/x/", false, std::string(119, 'a') + "\u00f1o"},
+                   {"upnp://a-server/1/", false, "://"}};
+  auto& first = state.gui.skin->values["hades.home.folder1.7"];
+  h.Init(WINDOW_INVALID, WINDOW_INVALID);
+  h.Act("folders");
+  h.Act("folder1");
+  order("no folder configured", first.empty() && trace.Quiet() && dialog.history.empty() &&
+                                h.Prop("folder1.Label").empty());
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  g_passwordManager.allowEdit = false;
+  h.Act("folders");
+  g_passwordManager.allowEdit = true;
+  order("folder editor needs the settings lock", !trace.writes && dialog.history.empty());
+  h.Act("folders", {{"66031"}, {""}});
+  // (a source of the user is theirs to open, whatever kind of server it is on)
+  Strings every{"Downloads",     "NAS", "Concerts", "Animation",   "Credentials",   "Query",
+                "Missing share", "Web", "Profile",  "Two folders", "Films at home", std::string(119, 'a'), "3"};
+  order("video sources only", dialog.history.back() == every);
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"", false}});
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"   "}});
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"[B]Bold[/B]"}});
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"$INFO[Player.Title]"}});
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"One\nTwo"}});
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{std::string(121, 'X')}});
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"Mine", true, [] { ++state.profile.id; }}});
+  state.profile.id = 7;
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"Mine", true, [] { shares.shares[0].locked = true; }}});
+  shares.shares[0].locked = false;
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"Mine", true, [&] { first = "changed"; }}});
+  order("reject invalid names and interrupted selection", !trace.writes && first == "changed");
+  first.clear();
+  h.Act("folders", {{"66031"}, {"Downloads"}}, {{"  " + label + "  "}});
+  order("alias with punctuation and no path", trace.writes == 1 && first == "v1:" + Key(local) + label &&
+                                             first.find(local) == std::string::npos);
+  h.Act("folders", {{"66031"}, {"NAS"}}, {{label}});
+  order("no duplicate names or sources", trace.writes == 1 &&
+                                         dialog.history.back() == Strings(every.begin() + 1, every.end()));
+  h.Act("folders", {{"66031"}, {"NAS"}}, {{"Foreign films"}});
+  h.Act("folders", {{"66031"}, {"Concerts"}}, {{"Music"}});
+  h.Act("folders", {{"66031"}, {"Animation"}}, {{"Animation"}});
+  h.Act("folders", {{""}});
+  order("four named tabs and no empty slot", trace.writes == 4 &&
+        dialog.history.back() == Strings{label, "Foreign films", "Music", "Animation"});
+  h.Act("folder1");
+  h.Back();
+  order("Home does not open a source or query an add-on", trace.Quiet() &&
+            h.Prop("folder1.Label") == label && h.Prop("folder2.Label") == "Foreign films" &&
+            h.Prop("folder3.Label") == "Music" && h.Prop("folder4.Label") == "Animation" &&
+            h.Prop("folder1.Path").empty());
+  h.Act("folder1");
+  order("one literal folder argument and return", WentTo(local));
+  trace.opened.clear();
+  h.Act("folder2");
+  order("network source", WentTo(remote));
+  trace.opened.clear();
+  h.Act("folder0");
+  h.Act("folder5");
+  h.Act("folder1,return");
+  state.profile.id = 8;
+  h.Act("folder1");
+  h.Pass();
+  order("no stale label or access after profile change", trace.opened.empty() &&
+                                                        h.Prop("folder1.Label").empty());
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  h.Back();
+  order("another profile has no folders", h.Prop("folder1.Label").empty());
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  state.profile.id = 7;
+  h.Act("folders", {{label}, {"66035"}}, {{"Downloads"}});
+  h.Act("order", {{"Downloads"}, {"66025, 342"}});
+  h.Back();
+  const auto& setting = state.gui.skin->values["hades.home.order.7"];
+  order("renamed and moved before movies", h.Prop("folder1.Label") == "Downloads" &&
+        MenuOrder::Read(setting).Ids()[1] == "folder1");
+  order("a rename refreshes the visible tab immediately", h.menu.items.at(1)->GetLabel() == "Downloads");
+  const auto saved = first;
+  first = "v1:" + Key(remote) + "Downloads";
+  h.Act("folder1");
+  order("a matching label cannot redirect an old tab", trace.opened.empty());
+  first = saved;
+  shares.shares[0].locked = true;
+  h.Act("folder1");
+  h.Notify(GUI_MSG_UPDATE_SOURCES);
+  order("a newly locked source is not opened or shown", trace.opened.empty() &&
+                                                        h.Prop("folder1.Label").empty());
+  shares.shares[0].locked = false;
+  h.Notify(GUI_MSG_UPDATE_SOURCES);
+  order("the same source returns on unlock", h.Prop("folder1.Label") == "Downloads");
+  shares.shares[0].strPath = "/media/Other/";
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  h.Back();
+  h.Act("folder1");
+  order("no retargeting on source replacement", trace.opened.empty() && h.Prop("folder1.Label").empty());
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  h.Act("folders", {{"66037"}, {"66036"}, {"222"}});
+  order("cancel removal", !first.empty());
+  h.Act("folders", {{"66037"}, {"66036"}, {"66036"}});
+  h.Act("folders", {{"Foreign films"}, {"66036"}, {"66036"}});
+  h.Back();
+  order("remove live and missing entries without deleting sources",
+        first.empty() && h.Prop("folder1.Label").empty() && h.Prop("folder2.Label").empty() &&
+        h.Prop("folder3.Label") == "Music" && shares.shares[1].strPath == remote);
+
+  h.Leave(WINDOW_SKIN_SETTINGS);
+  first = "v1:" + Key(remote) + "\nname";
+  h.Back();
+  h.Act("folder1");
+  order("invalid setting does not grant access", trace.opened.empty() && h.Prop("folder1.Label").empty());
+  state.profile.files = true;
+  h.Act("folder3");
+  h.Pass();
+  order("profile lock clears all remaining labels", trace.opened.empty() &&
+        h.Prop("folder3.Label").empty() && h.Prop("folder4.Label").empty());
+}
 
 void Configure()
 {
@@ -22,7 +277,7 @@ void Configure()
                            "plugin://plugin.video.alpha/f|opt", "plugin://plugin.video.alpha/\r\n"})
     favourites.Add("Rejected", path);
   h.OnInitWindow();
-  for (const auto* action : {"next", "previous", "open", "search", "back", "clear", "unknown"})
+  for (const auto* action : {"next", "previous", "open", "back", "clear", "unknown"})
     h.Act(action);
   editor("unconfigured Home", trace.Quiet() && dialog.history.empty() && h.Prop("Count").empty());
 
@@ -131,7 +386,7 @@ void Profiles()
   {
     Home h;
     h.OnInitWindow();
-    dialog.plan = {{"10000 · 66007", close}};
+    dialog.plan = {{"10000 / 66007", close}};
     TogglePlace(Item(trending, "Trending"), alpha, Place::HOME);
     profiles("modal context changed", !trace.writes && trace.opened.empty() && trace.notices.empty());
   }
@@ -186,11 +441,11 @@ void Availability()
     // What is chosen can go while its place is asked for.
     Home h;
     h.OnInitWindow();
-    dialog.plan = {{"10000 · 66007", [] { state.extensions.installed.clear(); }}};
+    dialog.plan = {{"10000 / 66007", [] { state.extensions.installed.clear(); }}};
     TogglePlace(Item(trending, "Trending"), alpha, Place::HOME);
     availability("removed before add", trace.writes == 0 && Saved().empty());
     state.extensions.Install("plugin.video.alpha", "Alpha", "", true, false);
-    dialog.plan = {{"10000 · 66007", [] { shares.shares = {{alpha + "list", true}}; }}};
+    dialog.plan = {{"10000 / 66007", [] { shares.shares = {{alpha + "list", true}}; }}};
     TogglePlace(Item(trending, "Trending"), alpha, Place::HOME);
     availability("locked before add", trace.writes == 0 && Saved().empty());
   }
@@ -247,8 +502,9 @@ void Search()
     h.OnInitWindow();
     h.Add(folder, Where::SHORTCUT);
     trace = {};
-    h.Act("search");
-    searches("explicit only", trace.Quiet() && h.Prop("Search").empty());
+    h.Act("search", {{""}});
+    searches("nothing to search in, and no page for it", dialog.entries == Strings{"10005"} &&
+             trace.opened.empty() && h.Prop("Search").empty());
     h.Add(folder, Where::SEARCH);
     dialog.history.clear();
     h.Act("search", {}, {{"matrix", false}});
@@ -353,6 +609,88 @@ void SelectCard(Home& h, const Strings& paths = {first, second, third})
   h.row.selected = 1;
   h.Focus(28113);
   trace = {};
+}
+
+void ResizeHome()
+{
+  {
+    Home h;
+    windows.side = 310;
+    h.Init(WINDOW_INVALID, WINDOW_INVALID);
+    h.Notify(GUI_MSG_WINDOW_RESIZE);
+    h.Pass();
+    const bool unchanged = h.ScopeSide() == 0 && !windows.dirty && h.inits == 1 &&
+                           !windows.geometryReads;
+    h.Leave(WINDOW_SKIN_SETTINGS);
+    h.Act("scope");
+    const bool offered = h.Prop("Scope") == "2.35:1";
+    state.gui.skin->flags["hades_scope_home"] = true;
+    h.Back();
+    const bool enabled = h.ScopeSide() == 310 && windows.dirty == 1;
+    h.Leave(WINDOW_SKIN_SETTINGS);
+    windows.side = 336;
+    h.Notify(GUI_MSG_WINDOW_RESIZE);
+    const bool changed = h.Prop("Scope") == "2.40:1";
+    state.gui.skin->flags["hades_scope_home"] = false;
+    h.Back();
+    const bool disabled = h.ScopeSide() == 0 && windows.dirty == 2;
+    h.Leave(WINDOW_SKIN_SETTINGS);
+    windows.side = 0;
+    h.Act("scope");
+    focus("opt in, out and show the switch only for supported shapes",
+          unchanged && offered && enabled && changed && disabled && h.Prop("Scope").empty() &&
+              trace.opened.empty() && !trace.writes);
+  }
+  {
+    Home h;
+    state.gui.skin->flags["hades_scope_home"] = true;
+    h.Init(WINDOW_INVALID, WINDOW_INVALID);
+    SelectCard(h);
+    windows.side = 310;
+    h.Notify(GUI_MSG_WINDOW_RESIZE);
+    h.Notify(GUI_MSG_WINDOW_RESIZE);
+    windows.modal = true;
+    h.Pass();
+    windows.modal = false;
+    h.m_exclusiveMouseControl = 28113;
+    h.Pass();
+    h.m_exclusiveMouseControl = 0;
+    focus("no reload over a modal or drag", h.inits == 1 && !windows.dirty &&
+                                           h.Listing(folder) && h.focused == 28113);
+    h.Pass();
+    focus("one reload with the same source", windows.dirty == 1 && h.inits == 2 &&
+                                            h.ScopeSide() == 310 && h.focused == 28112 &&
+                                            h.Listing(folder));
+    h.row.Fetch({third, first, second});
+    h.Pass();
+    focus("same card after the layout and list change", h.focused == 28113 &&
+                                                       h.row.selected == 2 &&
+                                                       trace.opened.empty() && !trace.writes);
+    h.Notify(GUI_MSG_WINDOW_RESIZE);
+    h.Pass();
+    const int reads = windows.geometryReads;
+    for (int i = 0; i < 100; ++i)
+      h.Pass();
+    focus("same shape is not a reload or a poll", h.inits == 2 && windows.dirty == 1 &&
+                                                 reads == windows.geometryReads);
+    h.Leave();
+    windows.side = 336;
+    h.Back();
+    focus("restore on return at the other width", h.inits == 3 && windows.dirty == 2 &&
+                                                 h.Listing(folder) && h.ScopeSide() == 336);
+    windows.side = 0;
+    h.Notify(GUI_MSG_WINDOW_RESIZE);
+    windows.switching = true;
+    h.Pass();
+    const bool detached = !h.row.provider && h.Prop("Index").empty() && h.inits == 3 &&
+                          h.ScopeSide() == 336;
+    ++state.profile.id;
+    windows.switching = false;
+    h.Pass();
+    focus("hide the old row immediately, reflow after the switch",
+          detached && !h.row.provider && h.Prop("Index").empty() && h.ScopeSide() == 0 &&
+              h.inits == 4 && windows.dirty == 3);
+  }
 }
 
 void SourceTransitions()
@@ -902,6 +1240,93 @@ void Words()
   words("offered too long ago", !CScriptText::Take("x"));
 }
 
+// The folders of Kodi itself: a disk, a server, the library and the playlists
+void OwnFolders()
+{
+  using KODI::HOME::CanPlace;
+  const std::string disk = "/storage/videos/Films/";
+  const std::string server = "smb://user:secret@nas/films/";
+  for (const char* path : {"/storage/videos/", "/", "smb://nas/films/", "nfs://nas/films/", "davs://user@nas/x/", "upnp://x/",
+                           "special://videoplaylists/", "special://profile/playlists/video/Best.xsp",
+                           "videodb://movies/genres/7/", "library://video/movies/", "library://video_flat/x.xml/",
+                           "multipath://%2fa%2f/%2fb%2f/", "SMB://nas/films/"})
+    own("a folder of Kodi", IsOwnFolder(path));
+  for (const char* path : {"", "films", "//nas/films", "://x/", "smb://", "file:///etc", "File:///etc", "plugin://plugin.video.alpha/", "script://x/",
+                           "addons://user/", "favourites://", "sources://video/", "musicdb://albums/", "library://music/",
+                           "pvr://channels/tv/", "androidapp://sources/apps/", "newtag://movies", "newplaylist://", "newsmartplaylist://",
+                           "/storage/../etc/", "/storage/..", "/storage/a\tb/", "/storage/a\nb/", "RunScript(x)"})
+    own("none", !IsOwnFolder(path));
+  own("one that is too long", !IsOwnFolder("/" + std::string(8192, 'x')) && IsOwnFolder("/" + std::string(8191, 'x')));
+  own("each answers for itself", KODI::HOME::Owner(disk) == disk && KODI::HOME::Owner(alpha + "x") == "plugin.video.alpha");
+
+  Notes notes;
+  own("its note", notes.Set({Note::Kind::FOLDER, disk, "", "Films", ""}) && notes.Set({Note::Kind::NAME, server, "", "NAS", ""}));
+  own("read as written", Notes::Parse(notes.Save()).All().size() == 2 && Notes::Parse(notes.Save()).Find(disk)->name == "Films");
+  own("no more than a folder", !notes.Set({Note::Kind::ACTION, disk, disk, "x", ""}) && !notes.Set({Note::Kind::FOLDER, disk, menu, "x", ""}) &&
+      !notes.Set({Note::Kind::FOLDER, disk, "", "x", "plugin://plugin.video.alpha/%1A"}));
+
+  own("names", FolderName("smb://nas/films/New ones/") == "New ones" && FolderName("/storage/videos/") == "videos" &&
+      FolderName("[B]My[/B] films") == "My films" && FolderName("/") == "3" && FolderName(std::string(300, 'x')).size() <= 120);
+
+  Home h;
+  h.OnInitWindow();
+  const auto folders = []
+  {
+    Strings all;
+    for (const auto& source : FolderSources())
+      all.push_back(source.label + " " + source.url);
+    return all;
+  };
+  own("no folders", folders().empty());
+  shares.shares = {{disk, false, "Films"}, {server, false, "smb://nas/films/"}, {"/storage/locked/", true, "Locked"},
+                   {"plugin://plugin.video.alpha/", false, "Add-on"}, {"pvr://recordings/", false, "TV"}};
+  own("the sources that are not behind a code", folders() == Strings{"Films " + disk, "films " + server});
+  XFILE::CDirectory::playlists.push_back(std::make_shared<CFileItem>("special://profile/playlists/video/Best.xsp", "Best"));
+  own("and the playlists, where there are any", folders().back() == "136 special://videoplaylists/" && folders().size() == 3);
+
+  // A favourite of one is offered as that of an add-on, and nobody searches in it.
+  state.favourites.Add("My films", disk);
+  state.favourites.Add("Songs", "/storage/music/", "music");
+  state.favourites.Add("Locked", "/storage/locked/");
+  Strings labels;
+  for (const auto& source : Sources({}))
+    if (IsOwnFolder(source.url))
+      labels.push_back(source.label + " " + source.icon);
+  own("a favourite", labels == Strings{"My films DefaultFolder.png"});
+  dialog.plan = {{""}};
+  if (const auto config = ReadConfig(7))
+    AddSearch(7, *config);
+  own("nothing to search in it", std::ranges::find(dialog.entries, "My films") == dialog.entries.end() && !dialog.entries.empty());
+
+  // From the menu of a folder in the Videos window
+  auto item = Item(disk, "Films");
+  own("it can be placed, and not searched", CanPlace(item, "/storage/videos/", Place::HOME) && !CanPlace(item, "/storage/videos/", Place::SEARCH));
+  item.SetProperty("Versions", "yes");
+  own("not the versions of a film", !CanPlace(item, "/storage/videos/", Place::HOME));
+  item = Item(disk, "Films");
+  for (const auto& other : {Item("/storage/locked/", "Locked"), Movie("/storage/videos/One.mkv", "One"), Item("pvr://x/", "TV")})
+    own("nor these", !CanPlace(other, "", Place::HOME));
+  auto& pages = addons.pages;
+  pages[disk].items = {Movie("/storage/videos/Films/One.mkv", "One"), Movie("/storage/videos/Films/Two.mkv", "Two")};
+  dialog.plan = {{"342"}};
+  TogglePlace(item, "/storage/videos/", Place::HOME);
+  own("where it can go", dialog.entries == Strings{"342", "20343", "3", "10000 / 66007", "10000 / 66008"} && dialog.heading == "Films" &&
+      dialog.focused == 0);
+  own("on Home, and no script runs", IsPlaced(item, Place::HOME) && Saved() == "v1:m" + Key(disk) && h.Prop("movies.1.Label") == "Films" &&
+      h.Prop("movies.1.AddOn").empty() && !trace.scripts && trace.notices.back() == "Films: 66021");
+  jobs.Run();
+  own("nothing of it is written but its address", std::ranges::none_of(XFILE::CFile::disk, [](const auto& file)
+      { return file.first.find("hades-home/") != std::string::npos; }));
+  const auto config = ReadConfig(7);
+  own("no entry of its own in the menu", !KODI::HOME::HasRoom(*config, server, Where::OWN) &&
+      KODI::HOME::HasRoom(*config, server, Where::ROW) && KODI::HOME::SearchSources(*config).empty());
+  shares.shares = {{disk, true, "Films"}};
+  own("behind a code, it is not shown", !std::ranges::any_of(Sources(config->notes), [&](const auto& source) { return source.url == disk; }));
+  shares.shares.clear();
+  TogglePlace(item, "/storage/videos/", Place::HOME);
+  own("and off", Saved().find(Key(disk)) == std::string::npos && !IsPlaced(item, Place::HOME) && trace.notices.back() == "Films: 66012");
+}
+
 // The walk through an add-on to what it searches with, and the names that the user gives.
 void Folders()
 {
@@ -999,7 +1424,7 @@ void Folders()
   const auto file = XFILE::CFile::disk;
   const auto setting = Saved();
   XFILE::CFile::full = true;
-  dialog.plan = {{"10000 · 66007"}};
+  dialog.plan = {{"10000 / 66007"}};
   TogglePlace(Item(trending, "Trending"), alpha, Place::HOME);
   browse("a full disk changes nothing", Saved() == setting && XFILE::CFile::disk == file &&
          trace.notices.back() == "257: 66020");
@@ -1082,6 +1507,12 @@ void RowStates()
   h.Act("clear");
   h.Act("next");
   rows("kept otherwise", h.row.items.size() == 1);
+  // A setting that changes how Home is drawn has its file read again, and that asks no add-on.
+  const int asked = trace.asked;
+  h.AllocResources(true);
+  h.OnInitWindow();
+  h.Act("next");
+  rows("kept when only its file is read again", h.row.items.size() == 1 && trace.asked == asked);
   state.extensions.events.Publish(ADDON::AddonEvents::ReInstalled("plugin.video.alpha"));
   h.FrameMove();
   h.Act("next");
@@ -1292,6 +1723,7 @@ void Answers()
 
 struct Results : CGUIWindowHadesSearch
 {
+  using CGUIWindowHadesSearch::OnBack;
   using CGUIWindowHadesSearch::OnDeinitWindow;
   using CGUIWindowHadesSearch::OnInitWindow;
   Results() { windows.search = static_cast<CGUIWindowHadesSearch*>(this); }
@@ -1299,15 +1731,46 @@ struct Results : CGUIWindowHadesSearch
   {
     if (trace.opened.empty() || trace.opened.back().first != WINDOW_HADES_SEARCH)
       STOP();
+    trace.opened.clear();
     windows.active = WINDOW_HADES_SEARCH;
     OnInitWindow();
     focused = 28200;
     FrameMove();
+    Press();
+    FrameMove();
+  }
+  // The first search: the page, and the keyboard over it
+  void Search(Home& home, const char* text)
+  {
+    trace.opened.clear();
+    home.Act("search");
+    if (CGUIKeyboardFactory::shown || trace.opened.size() != 1)
+      STOP();
+    CGUIKeyboardFactory::plan = {{text}};
+    Open();
+  }
+  // What was pressed for the user, in its turn
+  void Press()
+  {
+    for (const int control : std::exchange(windows.posted, {}))
+      Click(control);
   }
   void Leave(int next)
   {
     OnDeinitWindow(next);
     windows.active = next;
+  }
+  // Its file is read again: other lists
+  void Read()
+  {
+    Unload();
+    lists.clear();
+  }
+  void Again()
+  {
+    windows.active = WINDOW_HADES_SEARCH;
+    OnInitWindow();
+    FrameMove();
   }
   std::string Get(const std::string& name) { return properties["Hades.Search." + name]; }
   void Click(int control)
@@ -1335,7 +1798,7 @@ void SearchPage()
     state.gui.skin->page = true;
     h.OnInitWindow();
     SearchIn(lookup);
-    h.Act("search", {}, {{"matrix"}});
+    p.Search(h, "matrix");
     page("the first search of the only add-on opens there", WentTo(lookup, true));
   }
   {
@@ -1346,9 +1809,71 @@ void SearchPage()
     h.OnInitWindow();
     for (const auto& url : {lookup, mix, std::string("plugin://plugin.video.third/find")})
       SearchIn(url, "", "*");
-    h.Act("search", {}, {{"matrix"}});
-    p.Open();
+    p.Search(h, "matrix");
     page("no more than two at once", p.States() == "loading loading waiting");
+    p.Leave(WINDOW_HOME);
+  }
+  {
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    SearchIn(lookup, "", "*");
+    trace = {};
+    CGUIKeyboardFactory::shown = 0;
+    CGUIKeyboardFactory::plan = {{"matrix"}};
+    windows.active = WINDOW_HADES_SEARCH;
+    p.OnInitWindow();
+    page("opened by its name", p.Get("Start") == "1" && p.Get("1.In.Label") == "Alpha / search?type=movie");
+    p.FrameMove();
+    p.Press();
+    p.FrameMove();
+    page("asks for the first words by itself", CGUIKeyboardFactory::shown == 1 && p.Get("Text") == "matrix");
+    p.Leave(WINDOW_HOME);
+    windows.active = WINDOW_HADES_SEARCH;
+    p.OnInitWindow();
+    p.FrameMove();
+    p.Press();
+    page("come back to, the last searches", CGUIKeyboardFactory::shown == 1 && p.Get("Last.1") == "matrix");
+    p.Leave(WINDOW_HOME);
+  }
+  {
+    // The file of the page is read again, for another shape of the screen: as it opens, while it is there, and on
+    // the way back from a film.
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    SearchIn(lookup, "", "*");
+    SearchIn(mix, "", "*");
+    trace.opened.clear();
+    p.Show(7, KODI::HOME::SearchSources(*KODI::HOME::ReadConfig(7)), "matrix");
+    p.Read();
+    p.Again();
+    const auto there = [&] { return p.Get("Text") == "matrix" && p.Get("Count") == "2" && p.States() == "loading loading" &&
+                                    p.lists[28201].provider && p.lists[28201].provider->url == lookup && !CGUIKeyboardFactory::shown; };
+    CGUIKeyboardFactory::shown = 0;
+    page("read as it opens: with its words", there());
+    p.focused = 28200;
+    p.lists[28201].Fetch({first}, false);
+    p.lists[28201].canFocus = true;
+    p.FrameMove();
+    page("and with the focus on what is found", p.focused == 28201);
+    p.OnDeinitWindow(p.GetID());
+    p.Read();
+    p.Again();
+    page("read while it is there: the same words", there() && p.Get("1.Label") == "Alpha / search?type=movie" && !p.lists[28201].canFocus);
+    p.Leave(WINDOW_VIDEO_NAV);
+    p.Read();
+    page("nothing is asked while it is not there", p.States().empty() && p.Get("Text").empty() && p.Get("1.Label").empty());
+    p.Again();
+    page("read on the way back: the same words", there());
+    p.Leave(WINDOW_VIDEO_NAV);
+    p.Read();
+    CGUIMessage reset(GUI_MSG_NOTIFY_ALL, 0, p.GetID(), GUI_MSG_WINDOW_RESET);
+    p.OnMessage(reset);
+    p.Again();
+    page("not after another profile came", p.Get("Text").empty() && p.States().empty());
     p.Leave(WINDOW_HOME);
   }
   {
@@ -1359,8 +1884,7 @@ void SearchPage()
     h.OnInitWindow();
     SearchIn(lookup, "", blank);
     SearchIn(mix, "", "*");
-    h.Act("search", {}, {{"matrix"}});
-    p.Open();
+    p.Search(h, "matrix");
     addons.pages[alpha + "?q=matrix"] = {{}, Page::TEXT};
     auto& request = *p.lists[28201].provider->request;
     addons.Run(alpha + "?q=matrix", request.text, nullptr);
@@ -1381,9 +1905,8 @@ void SearchPage()
   SearchIn(alpha + "plain", "", "-");
   SearchIn(alpha + "last", "", "*");
   trace = {};
-  h.Act("search", {}, {{"matrix"}});
-  page("one question", CGUIKeyboardFactory::shown == 1 && trace.opened.size() == 1 && !trace.asked);
-  p.Open();
+  p.Search(h, "matrix");
+  page("one question", CGUIKeyboardFactory::shown == 1 && trace.opened.empty());
   page("two at a time, one for each add-on", p.States() == "loading waiting loading open open waiting" &&
        trace.asked == 2 && p.lists[28201].provider->url == lookup &&
        p.lists[28203].provider->url == mix);
@@ -1527,6 +2050,298 @@ void SearchPage()
   page("cleared when locked", !p.lists[28201].provider && p.States().empty() && p.Get("Text").empty());
 }
 
+std::shared_ptr<CFileItem> Film(const std::string& path, const char* title) { return std::make_shared<CFileItem>(path, title); }
+
+void WhatIsHere()
+{
+  const std::string mix = "plugin://plugin.video.mix/find";
+  const auto url = [](const char* group, const char* words) { return KODI::HOME::FindUrl(group, words); };
+  {
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    SearchIn(lookup, "", "*");
+    SearchIn(mix, "", "*");
+    auto& here = KODI::HOME::here;
+    here.library = true;
+    here.known = false;
+    here.has = {"settings", "films", "people"};
+    h.Act("search");
+    CGUIKeyboardFactory::plan = {{"rain"}};
+    p.Open();
+    p.FrameMove();
+    page("nothing yet, that would move later", p.States().empty() && here.asked == Strings{"rain"} && !trace.asked &&
+         p.Get("Nothing").empty());
+    here.known = true;
+    CDirectoryProvider::answers = false;
+    p.FrameMove();
+    page("what is here goes first, in its order", p.States() == "loading loading loading loading loading" &&
+         p.Get("1.Group") == "films" && p.Get("1.Label") == "342" && p.Get("2.Group") == "people" &&
+         p.Get("3.Group") == "settings" && p.Get("4.Group").empty() && p.Get("4.Label") == "Alpha / search?type=movie");
+    page("each by its address", p.lists[28201].provider->url == url("films", "rain") &&
+         p.lists[28203].provider->url == url("settings", "rain") && p.lists[28204].provider->url == lookup);
+    auto& library = CDirectoryProvider::library;
+    CDirectoryProvider::answers = true;
+    library[url("films", "rain")] = {Film(first, "Rain"), Film(second, "After the rain")};
+    library[url("people", "rain")] = {Film(third, "Raina")};
+    library[url("settings", "rain")] = {Film(third, "Rainbow")};
+    p.FrameMove();
+    page("the focus on it", p.focused == 28201 && p.Get("1.State") == "ready" && p.Get("1.Action").empty());
+
+    // From one to the next that can be gone to: over a row without cards, and from the button of an add-on to its list
+    p.visible = {28200, 28201, 28202, 28203, 28224, 28225, 28205};
+    p.hidden = {28222};
+    p.lists[28204].Fetch({}, false);
+    p.lists[28205].Fetch({third}, false);
+    p.FrameMove();
+    std::string way;
+    const auto go = [&](int action, int steps)
+    {
+      way.clear();
+      for (int i = 0; i < steps; ++i)
+      {
+        p.OnAction(CAction{action});
+        way += " " + std::to_string(p.focused);
+      }
+    };
+    go(ACTION_MOVE_DOWN, 6);
+    page("down, over what has nothing", way == " 28202 28203 28224 28225 28205 28205");
+    go(ACTION_MOVE_UP, 6);
+    page("and up, to the words", way == " 28225 28224 28203 28202 28201 28200");
+    trace.opened.clear();
+    p.Click(28221);
+    page("no button for what is here", trace.opened.empty());
+    library[url("people", "rain")].clear();
+    library[url("settings", "rain")].clear();
+    p.FrameMove();
+    page("what went leaves no row", p.Get("2.State") == "none" && p.Get("3.State") == "none" && p.Get("3.Message").empty());
+
+    // To a film and back
+    const auto asked = trace.asked;
+    p.Leave(WINDOW_VIDEO_NAV);
+    p.OnInitWindow();
+    windows.active = WINDOW_HADES_SEARCH;
+    p.FrameMove();
+    page("back without looking again", trace.asked == asked && here.asked.size() == 1 && p.Get("1.State") == "ready");
+    // And so from all that a result opens: its page, music, or the window of a setting; and from the add-ons, where
+    // the same words are looked for
+    for (const int window : {WINDOW_HADES_PAGE, WINDOW_MUSIC_NAV, WINDOW_VISUALISATION, WINDOW_SETTINGS_SYSTEM,
+                             WINDOW_SETTINGS_SERVICE, WINDOW_SETTINGS_MYPVR, WINDOW_SETTINGS_PLAYER,
+                             WINDOW_SETTINGS_MEDIA, WINDOW_SETTINGS_INTERFACE, WINDOW_SETTINGS_MYGAMES,
+                             WINDOW_SKIN_SETTINGS, WINDOW_ADDON_BROWSER})
+      for (const bool animated : {false, true})
+      {
+        windows.next = animated ? window : WINDOW_INVALID; // the end of its animation tells no window
+        p.Leave(animated ? 0 : window);
+        windows.next = WINDOW_INVALID;
+        p.OnInitWindow();
+        windows.active = WINDOW_HADES_SEARCH;
+        p.FrameMove();
+        page("there again, as it was left", trace.asked == asked && here.asked.size() == 1 && p.Get("1.State") == "ready" &&
+             p.Get("Text") == "rain");
+      }
+    p.Leave(WINDOW_SETTINGS_MENU);
+    page("nothing left of it", p.Get("1.Group").empty() && p.Get("1.Label").empty() && !p.lists[28201].provider);
+  }
+  for (const int before : {WINDOW_HOME, WINDOW_VIDEO_NAV, WINDOW_MUSIC_NAV})
+  {
+    // Going back is no result that was opened, wherever it goes back to
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    auto& here = KODI::HOME::here;
+    here.library = here.known = true;
+    here.has = {"films"};
+    CDirectoryProvider::library[url("films", "rain")] = {Film(first, "Rain")};
+    p.Search(h, "rain");
+    const bool found = p.Get("1.State") == "ready";
+    p.before = before;
+    p.OnBack(0);
+    page("forgotten once it is left", found && p.Get("Text").empty() && p.States().empty() && !p.lists[28201].provider);
+    here.has = {"films"};
+    p.Show(7, {}, "rain");
+    p.Again();
+    p.FrameMove();
+    p.Leave(WINDOW_VIDEO_NAV);
+    p.Again();
+    page("and only that time", p.Get("Text") == "rain" && p.Get("1.State") == "ready");
+    p.Leave(WINDOW_HOME);
+  }
+  {
+    // Every kind there is, and as many add-ons as there is room for: the ids of the last ones are of another hundred
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    for (int i = 0; i < 13; ++i)
+      SearchIn(alpha + std::to_string(i), "", "*");
+    auto& here = KODI::HOME::here;
+    here.library = here.known = true;
+    Strings groups;
+    for (const auto& group : KODI::HOME::FIND_GROUPS)
+    {
+      here.has.push_back(std::string(group.name));
+      groups.push_back(std::string(group.name));
+    }
+    p.Search(h, "rain");
+    Strings got;
+    for (size_t i = 1; i <= groups.size(); ++i)
+      got.push_back(p.Get(std::to_string(i) + ".Group"));
+    page("every kind, in its order", got == groups && groups.size() == 13 && p.Get("14.Group").empty() && p.Get("25.State") == "waiting" &&
+         p.Get("26.State").empty());
+    p.visible = {28200, 28218, 28319, 28338, 28339, 28340, 28345, 28325};
+    p.lists[28218].Fetch({}, false);
+    p.focused = 28218;
+    std::string way;
+    for (const int action : {ACTION_MOVE_DOWN, ACTION_MOVE_DOWN, ACTION_MOVE_DOWN, ACTION_MOVE_DOWN, ACTION_MOVE_DOWN,
+                             ACTION_MOVE_UP, ACTION_MOVE_UP, ACTION_MOVE_UP, ACTION_MOVE_UP})
+    {
+      p.OnAction(CAction{action});
+      way += " " + std::to_string(p.focused);
+    }
+    page("from one hundred to the next, and back", way == " 28339 28319 28340 28345 28325 28345 28340 28319 28339");
+    // (one after the other: all of them are of the same add-on)
+    for (int list = 28214; list <= 28218; ++list)
+    {
+      p.lists[list].Fetch({}, false);
+      p.FrameMove(); // it has nothing
+      p.FrameMove(); // and the next one is asked
+    }
+    page("the turn of the first of them", p.Get("19.State") == "loading" && p.lists[28319].provider && !p.lists[28219].provider);
+    trace.opened.clear();
+    p.Click(28338);
+    p.Click(28346);
+    page("a button of no row", trace.opened.empty());
+    p.Leave(WINDOW_HOME);
+    page("the last rows, forgotten", p.Get("25.State").empty() && p.Get("25.Label").empty());
+  }
+  for (const bool addon : {true, false})
+  {
+    // A library that is far away: what it has in time, and the rest below, when it comes
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    if (addon)
+      SearchIn(mix, "", "*");
+    auto& here = KODI::HOME::here;
+    auto& library = CDirectoryProvider::library;
+    library[url("films", "rain")] = {Film(first, "Rain")};
+    library[url("people", "rain")] = {Film(second, "Raina")};
+    here.library = true;
+    here.known = false;
+    p.Search(h, "rain");
+    page("still looking", p.Get("Looking") == "1" && p.Get("Nothing").empty() && p.States().empty());
+    TestClock::Pass(5s);
+    p.FrameMove();
+    page("no longer than it takes to be tired of it", p.States() == (addon ? "loading" : "") &&
+         p.Get("Looking") == (addon ? "" : "1") && p.Get("Nothing").empty());
+    here.has = {"films"};
+    p.FrameMove();
+    const std::string row = addon ? "2" : "1";
+    page("below what there was", p.Get(row + ".Group") == "films" && p.Get(row + ".State") == "ready" &&
+         p.Get("Looking").empty() && p.Get("1.Label") == (addon ? "Alpha / find" : "342"));
+    if (addon)
+      p.lists[28201].Fetch({}, false);
+    p.FrameMove();
+    page("and the focus stays where it was", p.focused == (addon ? 28200 : 28201));
+    here.has = {"people"};
+    here.known = true;
+    p.FrameMove();
+    p.FrameMove();
+    page("the last of it", p.States() == (addon ? "empty ready ready" : "ready ready") && here.asked.size() == 1);
+    p.Leave(WINDOW_HOME);
+    page("a slow one, forgotten", p.Get("1.Group").empty() && p.Get("3.State").empty());
+
+    h.Init(WINDOW_HADES_SEARCH, WINDOW_HADES_SEARCH);
+    here = {};
+    here.library = true;
+    here.known = false;
+    h.Act("search");
+    p.Open();
+    p.Click(28261);
+    p.FrameMove();
+    CGUIKeyboardFactory::plan = {{"dune"}};
+    p.Click(28200);
+    TestClock::Pass(5s);
+    p.FrameMove();
+    here.has = {"films"};
+    p.FrameMove();
+    page("only for the words that are there now", here.asked == Strings{"rain", "dune"} &&
+         p.lists[28200 + (addon ? 2 : 1)].provider->url == url("films", "dune"));
+    p.Leave(WINDOW_HOME);
+  }
+  for (const bool addon : {false, true})
+  {
+    // The only add-on was never searched, or there is none: with a library, the page all the same
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    if (addon)
+      SearchIn(lookup);
+    KODI::HOME::here.library = true;
+    h.Act("search");
+    CGUIKeyboardFactory::plan = {{"rain"}};
+    p.Open();
+    page("the page wherever there is a library", trace.opened.empty() && p.Get("Text") == "rain" &&
+         p.Get("Nothing") == (addon ? "" : "1") && p.Get("1.State") == (addon ? "open" : ""));
+    if (!addon)
+    {
+      state.favourites.Add("Look", alpha + "look");
+      dialog.plan = {{"Alpha / Look"}};
+      p.Click(28271);
+      p.FrameMove();
+      page("an add-on more, with the same words", p.Get("Text") == "rain" && p.Get("1.Label") == "Alpha / Look" &&
+           p.Get("Nothing").empty() && p.Get("Start").empty());
+    }
+    p.Leave(WINDOW_HOME);
+    page("nothing, forgotten", p.Get("Nothing").empty());
+  }
+  {
+    // Without a library or an add-on: the settings, and how to add an add-on, from there
+    Home h;
+    Results p;
+    state.gui.skin->page = true;
+    h.OnInitWindow();
+    h.Act("search");
+    CGUIKeyboardFactory::plan = {{"nothing", false}};
+    p.Open();
+    page("where nothing is chosen yet", p.Get("Start") == "1" && p.Get("Text").empty() && p.Get("1.In.Label").empty());
+    const int shown = CGUIKeyboardFactory::shown;
+    p.Click(28272);
+    p.FrameMove();
+    page("the phone, and then the keyboard", KODI::HOME::here.phones == 1 && windows.posted == std::vector{28200});
+    CGUIKeyboardFactory::plan = {{"nothing", false}};
+    p.Press();
+    KODI::HOME::here.phone = false;
+    p.Click(28272);
+    p.FrameMove();
+    page("no keyboard where the phone was not shown", windows.posted.empty() && CGUIKeyboardFactory::shown == shown + 1);
+    dialog.plan = {{""}};
+    p.Click(28271);
+    page("no add-on after all", p.Get("1.In.Label").empty());
+    state.favourites.Add("Look", alpha + "look");
+    dialog.plan = {{"Alpha / Look"}};
+    p.Click(28271);
+    page("an add-on more", !p.Get("1.In.Label").empty() && p.Get("Start") == "1" && p.focused == 28200);
+    for (const char* name : {"a", "b", "c", "d", "e", "f", "g"})
+      SearchIn(alpha + name, "", "*");
+    page("the first ones by their names, and how many more", p.Get("More").empty());
+    p.Leave(WINDOW_HOME);
+    KODI::HOME::here.asked.clear();
+    XFILE::CFile::disk["7:special://profile/hades-searches.txt"] = "dune\n";
+    windows.active = WINDOW_HOME;
+    trace.opened.clear();
+    h.Act("search");
+    p.Open();
+    page("more than it names", p.Get("More") == "2" && p.Get("8.In.Label") == "Alpha / g" && windows.posted.empty());
+    p.Leave(WINDOW_HOME);
+  }
+}
+
 void LastSearches()
 {
   const std::string file = "7:special://profile/hades-searches.txt";
@@ -1541,14 +2356,25 @@ void LastSearches()
     trace = {};
   };
   {
-    // Nothing to offer: the keyboard at once, as always. What is typed is the first of them.
+    // Nothing to offer: the keyboard at once, over the page. What is typed is the first of them.
     Home h;
     Results p;
     start(h);
-    h.Act("search", {}, {{" The Matrix "}});
-    recent("the keyboard while there are none", CGUIKeyboardFactory::shown == 1 && disk[file] == "The Matrix\n");
+    h.Act("search");
+    recent("the page first", CGUIKeyboardFactory::shown == 0);
+    p.animating = true;
+    windows.active = WINDOW_HADES_SEARCH;
+    p.OnInitWindow();
+    p.FrameMove();
+    recent("the keyboard waits for the page", windows.posted.empty() && p.Get("Start") == "1");
+    p.animating = false;
+    CGUIKeyboardFactory::plan = {{" The Matrix "}};
     p.Open();
+    recent("the keyboard while there are none", CGUIKeyboardFactory::shown == 1 && disk[file] == "The Matrix\n" &&
+           KODI::HOME::here.writing == Strings{"+", "-"});
     recent("straight to the results", p.Get("Start").empty() && p.States() == "loading loading");
+    p.FrameMove();
+    recent("and it is asked for once", windows.posted.empty());
     // The same words in another case are the same search, as they were typed last, and go first.
     for (const char* text : {"dune", "alien", "THE MATRIX", "THE MATRIX"})
     {
@@ -1593,7 +2419,7 @@ void LastSearches()
            p.Get("1.In.Icon") == "special://skin/icon.png" && p.Get("2.In.Label") == "Alpha / find" &&
            p.Get("3.In.Label").empty() && p.Get("1.Label").empty());
     p.Click(28263);
-    recent("nothing behind an empty place", p.Get("Start") == "1" && trace.opened.size() == 1);
+    recent("nothing behind an empty place", p.Get("Start") == "1" && trace.opened.empty());
     CGUIKeyboardFactory::plan = {{"nothing", false}};
     p.Click(28200);
     recent("the keyboard closed: as it was", p.Get("Start") == "1" && p.Get("Last.2") == "dune" &&
@@ -1721,7 +2547,7 @@ void Menu()
         CanPlace(Item(entry, "New", false), menu, Place::SEARCH) &&
         !CanPlace(Item(entry, "New", false), "", Place::SEARCH) &&
         !CanPlace(Item(entry, "New", false), "plugin://plugin.video.mix/", Place::SEARCH));
-  for (const auto& other : {playable, up, Movie(alpha + "play", "Film"), Item("/media/x", "Folder"),
+  for (const auto& other : {playable, up, Movie(alpha + "play", "Film"), Item("musicdb://albums/", "Folder"),
                             Item("plugin://plugin.audio/x", "Audio"), Item("plugin://gone/x", "Gone")})
     place("not for others", !CanPlace(other, alpha, Place::HOME) && !CanPlace(other, alpha, Place::SEARCH));
   shares.shares = {{alpha + "list", true}};
@@ -1743,8 +2569,8 @@ void Menu()
   TogglePlace(item, alpha, Place::HOME);
   place("changed their mind", !trace.writes && trace.notices.empty());
   place("every place of Home", dialog.heading == "Alpha / Trending" && dialog.focused == 2 &&
-        dialog.entries == Strings{"342", "20343", "3", "65964, Alpha", "10000 · 66007", "10000 · 66008"});
-  dialog.plan = {{"10000 · 66007"}};
+        dialog.entries == Strings{"342", "20343", "3", "65964, Alpha", "10000 / 66007", "10000 / 66008"});
+  dialog.plan = {{"10000 / 66007"}};
   TogglePlace(item, alpha, Place::HOME);
   place("on Home", IsPlaced(item, Place::HOME) && !IsPlaced(item, Place::SEARCH) &&
         trace.notices.back() == "Alpha / Trending: 66021" && h.Prop("Count") == "1" &&
@@ -1753,7 +2579,7 @@ void Menu()
   h.row.Fetch({first, second});
   h.row.selected = 1;
   h.FrameMove();
-  dialog.plan = {{"10000 · 66008"}};
+  dialog.plan = {{"10000 / 66008"}};
   TogglePlace(Item(alpha + "movies", "Movies"), alpha, Place::HOME);
   place("the row on screen stays", h.row.selected == 1 && h.Listing(trending) && h.Prop("Count") == "2");
   TogglePlace(item, alpha, Place::HOME);
@@ -1787,9 +2613,9 @@ void Menu()
   auto writes = trace.writes;
   dialog.plan = {{""}};
   TogglePlace(Item(lookup, "Films"), alpha, Place::HOME);
-  place("not a row", trace.writes == writes && dialog.entries == Strings{"66002", "10000 · 66008"} &&
+  place("not a row", trace.writes == writes && dialog.entries == Strings{"66002", "10000 / 66008"} &&
         addons.given == Strings{""});
-  dialog.plan = {{"10000 · 66008"}};
+  dialog.plan = {{"10000 / 66008"}};
   TogglePlace(Item(lookup, "Films"), alpha, Place::HOME);
   place("but a shortcut", IsPlaced(Item(lookup, "Films"), Place::HOME) && addons.given.size() == 2);
   TogglePlace(Item(lookup, "Films"), alpha, Place::HOME);
@@ -1827,7 +2653,7 @@ void Menu()
         dialog.entries.front() == "20343");
   for (int i = MAX_ROWS; i < 60; ++i)
   {
-    dialog.plan = {{"10000 · 66008"}};
+    dialog.plan = {{"10000 / 66008"}};
     if (ReadPins(7)->Count() == Pins::MAX_PINS)
       dialog.plan = {};
     TogglePlace(Item(alpha + std::to_string(i), "N"), alpha, Place::HOME);
@@ -1849,7 +2675,7 @@ void Menu()
   TogglePlace(Item(last, "N"), alpha, Place::SEARCH);
   place("a place already taken", IsPlaced(Item(last, "N"), Place::SEARCH) &&
         ReadPins(7)->Count() == Pins::MAX_PINS && trace.notices.back() == "Alpha / N: 66022");
-  dialog.plan = {{"10000 · 66008"}};
+  dialog.plan = {{"10000 / 66008"}};
   TogglePlace(Item(last, "N"), alpha, Place::HOME);
   place("and back", Saved() == setting && trace.notices.back() == "Alpha / N: 66021");
 }
@@ -1857,12 +2683,16 @@ void Menu()
 
 int main()
 {
+  MenuOrderAndFocus();
+  VideoFolderTabs();
   NoteFile();
   Words();
   Folders();
+  OwnFolders();
   RowStates();
   Answers();
   SearchPage();
+  WhatIsHere();
   LastSearches();
   Menu();
   Configure();
@@ -1870,6 +2700,7 @@ int main()
   Availability();
   Search();
   RestoreFocus();
+  ResizeHome();
   SourceTransitions();
   ReturnToSource();
   int failed = 0;
@@ -1877,7 +2708,8 @@ int main()
   for (const auto& [name, checks] : std::initializer_list<std::pair<const char*, const Checks&>>{
            {"editor", editor}, {"profiles", profiles}, {"availability", availability},
            {"search", searches}, {"focus", focus}, {"return", returns}, {"notes", notes},
-           {"words", words}, {"folders", browse}, {"rows", rows}, {"page", page}, {"recent", recent}, {"menu", place}})
+           {"words", words}, {"folders", browse}, {"rows", rows}, {"page", page}, {"recent", recent}, {"menu", place}, {"own", own},
+           {"order", order}})
   {
     std::printf(" %s %d/%d", name, checks.failed, checks.total);
     failed += checks.failed;

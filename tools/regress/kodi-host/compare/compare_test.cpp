@@ -113,6 +113,27 @@ int main()
         "... and is seen where it is on");
   Check(!Same(Route::DV_STANDARD, {{"hadesdvbrighter", 1}, {"hadesdvbrighteramount", 50}}, {{"hadesdvbrighter", 1}}),
         "... also where the TV maps, by its own setting");
+  Check(Same(Route::DV_STANDARD, {{"hadesdvblackliftcurve", 1}}, {}) &&
+            !Same(Route::DV_STANDARD, {{"hadesdvblacklift", 32}, {"hadesdvblackliftcurve", 1}}, {{"hadesdvblacklift", 32}}) &&
+            !Same(Route::UNKNOWN, {{"hadesdvblackliftcurve", 1}}, {}),
+        "how the lift of the black falls: nothing while there is none, a picture of its own with one");
+  // (one with the trims of other displays adapted and one without: the trims for an HDR display, for SDR, all left out)
+  const auto between = [](Route r, int hdr, int sdr, int none)
+  {
+    std::map<std::string, int> v{{"hadesdvtrimpasshdr", hdr}, {"hadesdvtrimpass", sdr}, {"hadesdvnotrims", none}};
+    std::map<std::string, int> w = v;
+    v["hadesdvtrimbetween"] = 1;
+    w["hadesdvtrimbetween"] = 0;
+    return !Same(r, std::move(v), std::move(w));
+  };
+  Check(between(Route::DV_LOW_LATENCY, 1, 0, 0) && between(Route::DV_AS_HDR10, 1, 0, 0) &&
+            !between(Route::DV_STANDARD, 1, 1, 0) && !between(Route::HDR10_ADAPTED, 1, 1, 0),
+        "the trims of other displays adapted: seen where Hades maps Dolby Vision, not where the TV does");
+  Check(!between(Route::DV_LOW_LATENCY, 0, 1, 0) && !between(Route::DV_AS_HDR10, 1, 1, 1) &&
+            between(Route::UNKNOWN, 0, 0, 1),
+        "... and nothing while no trim is applied");
+  Check(between(Route::DV_AS_SDR, 0, 1, 0) && !between(Route::DV_AS_SDR, 1, 0, 0),
+        "... as SDR by the trims of SDR, not by those of an HDR display");
   Check(!Same(Route::UNKNOWN, {{"hadesdvbrighterstart", 100}}, {}), "nothing is called the same in an output not known");
   Check(Same(Route::AS_IT_IS, {{"hadeshdr10brightness", 1}}, {{"hadeshdr10brightness", 2}}),
         "a picture that goes out as it is is the same with any two");

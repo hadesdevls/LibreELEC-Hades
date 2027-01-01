@@ -74,6 +74,7 @@ class State:
 
     def __init__(self, seed, page):
         self.draw, self.page, self.known, self.running = random.Random(seed), page, {}, set()
+        self.retained = ()
         self.share = self.draw.choice((0.1, 0.5, 0.9, 1.0))  # (how much of it is there)
 
     def drawn(self, key):
@@ -93,6 +94,8 @@ class State:
         m = re.fullmatch(r"Control\.IsVisible\((\d+)\)", a)
         if m:
             # (the control's own condition, not that of the groups it is in: CGUIControl::IsVisible())
+            if m.group(1) in self.retained:
+                return True
             c = IDS.get(m.group(1))
             return c is not None and own_visible(c, self)
         if a in ("true", "false"):
@@ -181,6 +184,54 @@ def move(c, direction, state):
     return None, ran
 
 
+def check_page_changes(tabs):
+    # A hidden group stops processing its children. Control.IsVisible can
+    # still see their last local flags, even though focus cannot enter it.
+    playback = "5554"
+    controls = ("5701", "5703", "5702")
+    prior = State(0, playback)
+    held = {i for i in controls if visible(IDS[i], prior)}
+    if len(held) != len(controls):
+        fail("Playback did not show its three buttons before changing tabs")
+        return
+    checked = 0
+    for page in tabs:
+        for mask in range(8):
+            state = State(mask, page)
+            state.known.update({
+                "Window(Home).Property(hades.fix.name)": bool(mask & 1),
+                "Player.Process(videodvoutputchoice)": bool(mask & 2),
+                "Window(Home).Property(hades.video.upscaler)": bool(mask & 4),
+                "Window(Home).Property(hades.pic.changed)": bool(mask & 4),
+                "VideoPlayer.Content(livetv)": page == LIVE_TV,
+                "String.IsEqual(VideoPlayer.HdrType,dolbyvision)": page == "5555",
+                "Window(Home).Property(hades.dv.transport)": page == "5555",
+            })
+            if not visible(IDS[page], state):
+                fail(f"tab {page} unavailable after Playback, mask {mask}")
+                continue
+            if page != playback:
+                state.retained = held
+            order = [page]
+            order.extend(i for i in ("5564", "5562", "5563", "5565", *controls, OUTPUT)
+                         if visible(IDS[i], state))
+            if order[-1] != OUTPUT:
+                order.append(HELP)
+            for start, end in zip(order, order[1:]):
+                for source, direction, goal in ((start, "ondown", end), (end, "onup", start)):
+                    if source == HELP:
+                        continue  # Help goes up through the rows.
+                    target, ran = move(IDS[source], direction, state)
+                    actual = target.get("id") if target is not None else None
+                    if actual != goal or ran:
+                        fail(f"after Playback on {page}, {direction} from {source}: "
+                             f"expected {goal}, got {actual}, actions {ran}")
+                    checked += 1
+    print(f"focus after Playback: {checked} moves")
+    if not checked or playback not in tabs or "5557" not in tabs:
+        fail("missing tab changes for Playback or Video")
+
+
 def main():
     global CONTROLS, IDS, PARENT
     if len(sys.argv) < 2:
@@ -202,6 +253,7 @@ def main():
         fail('there is no "?", no tabs, or no row with a term')
         return 0
     tabs = [t.get("id") for t in IDS[TABS].findall("control")]
+    check_page_changes(tabs)
     moves = 0
     for number in range(STATES):
         page = tabs[number % len(tabs)]

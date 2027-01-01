@@ -45,6 +45,7 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -188,7 +189,7 @@ uint8_t ByteAt(int64_t pos)
 struct Op
 {
   double t;
-  char kind; // 'S' seek, 'R' read
+  char kind; // 'S' seek, 'R' read, 'X' read canceled before delivery
   int64_t pos;
   int64_t size;
   bool request; // HTTP: a new request (a connection opened at pos)
@@ -264,12 +265,17 @@ public:
       m_link += n;
       m_pos = pos + n;
     }
+    const size_t read = m_ops.size();
     m_ops.push_back({now, 'R', pos, n, false});
     m_bytes += n;
     m_lastOp = until;
     lock.unlock();
     if (!SleepUntil(until))
+    {
+      lock.lock();
+      m_ops[read].kind = 'X';
       return -1;
+    }
     auto* out = static_cast<uint8_t*>(buffer);
     for (int64_t i = 0; i < n; ++i)
       out[i] = ByteAt(pos + i);
@@ -487,14 +493,23 @@ struct Sample
   int64_t size;
   double dts;
   double dur;
+  bool selected;
 };
+enum class TrackKind
+{
+  VIDEO,
+  AUDIO,
+  SUBTITLE
+};
+
 struct TrackSpec
 {
   double rate; // bytes a second
   double frame; // seconds a sample
   double lag; // seconds: where its samples lie in the file, against their time
-  bool video; // a key frame of four times the others every 24 samples; audio is steady
+  TrackKind kind;
   double block = 0; // seconds: its samples of each such stretch lie together, after those of the track before it
+  double selectedFrom = 0; // keep the bytes in the file before this track is selected
 };
 struct Layout
 {
@@ -505,6 +520,22 @@ struct Layout
   double duration = 0;
   double rate = 0; // bytes a second of the file
   std::vector<std::vector<Sample>> tracks;
+  std::vector<TrackKind> kinds;
+
+  // The sample duration does not identify the stream. A 48 Hz picture
+  // lasts less than a 32 ms audio packet. Keep both heads independent.
+  std::array<double, 2> QueueTimes(const std::vector<double>& ends, double clock, double limit) const
+  {
+    std::array<double, 2> queue{limit, limit};
+    for (size_t k = 0; k < kinds.size(); ++k)
+    {
+      if (kinds[k] == TrackKind::SUBTITLE)
+        continue;
+      double& level = queue[kinds[k] == TrackKind::VIDEO ? 0 : 1];
+      level = std::min(level, ends[k] - clock);
+    }
+    return queue;
+  }
 };
 
 Layout MakeLayout(const std::vector<TrackSpec>& specs, double duration, bool moovAtEnd)
@@ -522,15 +553,16 @@ Layout MakeLayout(const std::vector<TrackSpec>& specs, double duration, bool moo
   for (size_t k = 0; k < specs.size(); ++k)
   {
     const TrackSpec& s = specs[k];
+    l.kinds.push_back(s.kind);
     const size_t count = static_cast<size_t>(std::llround(duration / s.frame));
     for (size_t i = 0; i < count; ++i)
     {
-      const bool video = s.video;
+      const bool video = s.kind == TrackKind::VIDEO;
       const double unit = video ? s.rate * s.frame * 24.0 / 27.0 : s.rate * s.frame;
       const double scale = video && i % 24 == 0 ? 4.0 : 1.0;
       const int64_t size = std::max<int64_t>(64, static_cast<int64_t>(unit * scale) + static_cast<int64_t>(i % 7) * 97);
       const double dts = static_cast<double>(i) * s.frame;
-      l.tracks[k].push_back({0, size, dts, s.frame});
+      l.tracks[k].push_back({0, size, dts, s.frame, dts >= s.selectedFrom});
       placed.push_back({s.block > 0 ? std::floor(dts / s.block) * s.block + s.lag : dts + s.lag, k, i});
     }
   }
@@ -683,7 +715,7 @@ private:
   {
     double low = std::numeric_limits<double>::infinity();
     for (size_t k = 0; k < m_l.tracks.size(); ++k)
-      if (m_l.tracks[k].front().dur < 0.5) // (Kodi waits for no subtitles)
+      if (m_l.kinds[k] != TrackKind::SUBTITLE) // (Kodi waits for no subtitles)
         low = std::min(low, m_next[k] < m_l.tracks[k].size() ? m_demuxed[k] : std::numeric_limits<double>::infinity());
     return low;
   }
@@ -695,14 +727,7 @@ private:
   {
     SCacheStatus status;
     m_file.IoControl(IOControl::CACHE_STATUS, &status);
-    double queue[2] = {m_queue, m_queue}; // the video, the audio
-    for (size_t k = 0; k < m_l.tracks.size(); ++k)
-    {
-      if (m_l.tracks[k].front().dur >= 0.5) // (subtitles)
-        continue;
-      double& q = queue[m_l.tracks[k].front().dur > 0.035 ? 0 : 1];
-      q = std::min(q, m_demuxed[k] - m_clockAt);
-    }
+    const auto queue = m_l.QueueTimes(m_demuxed, m_clockAt, m_queue);
     // (its first pass after a jump comes before the first read there: what the cache held ahead of the place that was
     // left counts then, as in Kodi)
     if (status.currate > 0 && static_cast<double>(status.forward) / status.currate +
@@ -793,7 +818,7 @@ private:
     if (k < 0)
       return false;
     const Sample& s = m_l.tracks[k][m_next[k]];
-    if (!ReadAt(s.pos, s.size))
+    if (s.selected && !ReadAt(s.pos, s.size))
       return false;
     if (CLogStub::Debug() && std::floor(s.dts + s.dur) > std::floor(m_demuxed[k]))
       std::printf("PLAYER demuxed %.4f track %d to %.0f s at %lld\n", Now() - opened, k, std::floor(s.dts + s.dur),
@@ -1063,10 +1088,10 @@ std::vector<TrackSpec> Tracks(const std::vector<double>& lags, bool twoVideo)
 {
   const double audio = 48000;
   if (twoVideo)
-    return {{1.6e6, 1.0 / 24, lags.at(0), true},
-            {1.6e6, 1.0 / 24, lags.at(1), true},
-            {audio, 0.032, lags.at(2), false}};
-  return {{3.2e6, 1.0 / 24, lags.at(0), true}, {audio, 0.032, lags.at(1), false}};
+    return {{1.6e6, 1.0 / 24, lags.at(0), TrackKind::VIDEO},
+            {1.6e6, 1.0 / 24, lags.at(1), TrackKind::VIDEO},
+            {audio, 0.032, lags.at(2), TrackKind::AUDIO}};
+  return {{3.2e6, 1.0 / 24, lags.at(0), TrackKind::VIDEO}, {audio, 0.032, lags.at(1), TrackKind::AUDIO}};
 }
 
 std::vector<Scenario> Scenarios()
@@ -1147,10 +1172,10 @@ std::vector<Scenario> Scenarios()
   // The report in #51 shows four places and 192 MiB ahead per zone. The track layout
   // is synthetic. At about 38 Mbit/s the sample needs far less than this source sends.
   // Play a short stretch, seek to 20 minutes, then play another 25 seconds.
-  const std::vector<TrackSpec> four = {{2.16e6, 1.0 / 24, 0, true},
-                                        {2.16e6, 1.0 / 24, 6, true},
-                                        {352000, 0.032, 12, false},
-                                        {48000, 0.032, 18, false}};
+  const std::vector<TrackSpec> four = {{2.16e6, 1.0 / 24, 0, TrackKind::VIDEO},
+                                        {2.16e6, 1.0 / 24, 6, TrackKind::VIDEO},
+                                        {352000, 0.032, 12, TrackKind::AUDIO},
+                                        {48000, 0.032, 18, TrackKind::AUDIO}};
   s.push_back({"many-smb-4reg-1024", false, 1024, true, four, 7200, false,
                {play(8), seek(1200), play(25)}, 95, 0, 0.0008, 46e6});
   // The user of that report jumps about, on his network: a jump took 1.3 to 5.1 s, and up to 187 MB were read for it.
@@ -1159,10 +1184,10 @@ std::vector<Scenario> Scenarios()
   // 5 MB/s needs and stops 1.5 s each 7
   const std::vector<Step> jumps = {play(8), seek(1204), play(6), seek(2407), play(6), seek(902), play(6),
                                    seek(3005), play(25)};
-  const std::vector<TrackSpec> blocks = {{4.32e6, 1.0 / 24, 0, true, 10},
-                                         {352000, 0.032, 0, false, 10},
-                                         {80000, 0.032, 0, false, 10}};
-  const std::vector<TrackSpec> usual = {{4.32e6, 1.0 / 24, 0, true}, {352000, 0.032, 0, false}};
+  const std::vector<TrackSpec> blocks = {{4.32e6, 1.0 / 24, 0, TrackKind::VIDEO, 10},
+                                         {352000, 0.032, 0, TrackKind::AUDIO, 10},
+                                         {80000, 0.032, 0, TrackKind::AUDIO, 10}};
+  const std::vector<TrackSpec> usual = {{4.32e6, 1.0 / 24, 0, TrackKind::VIDEO}, {352000, 0.032, 0, TrackKind::AUDIO}};
   constexpr int64_t FF_LARGEST = 16700000;
   s.push_back({"jumps-smb-four", false, 1024, true, four, 7200, false, jumps, 150, 0, 0.0008, 46e6, true});
   s.push_back({"jumps-smb-four-ff", false, 1024, true, four, 7200, false, jumps, 150, FF_LARGEST, 0.0008, 46e6, true});
@@ -1177,11 +1202,37 @@ std::vector<Scenario> Scenarios()
   // (3.0.1) the file of the next report of #51: three places, of the video, the sound and the subtitles (a sample a
   // second), in blocks of half a second and a second; three jumps close together, on a network 1.5 times as fast as
   // the film. With 3.0 it stopped four times in 15 s
-  const std::vector<TrackSpec> words = {{5.8e6, 1.0 / 24, 0, true, 0.5},
-                                        {96000, 0.032, 9, false, 0.5},
-                                        {100, 1.0, 15, false, 1}};
+  const std::vector<TrackSpec> words = {{5.8e6, 1.0 / 24, 0, TrackKind::VIDEO, 0.5},
+                                        {96000, 0.032, 9, TrackKind::AUDIO, 0.5},
+                                        {100, 1.0, 15, TrackKind::SUBTITLE, 1}};
   s.push_back({"jumps-smb-words-ff", false, 1024, true, words, 1800, false,
                {play(4), seek(64), play(3), seek(367), play(1), seek(547), play(30)}, 120, FF_LARGEST, 0.005, 9e6, true});
+  // Synthetic stress case for #51, not a reconstruction of the reported file.
+  // Four regions at first, six after the first jump. A three-minute jump
+  // back keeps all six active. Each track is read through a large AVIO buffer.
+  const std::vector<TrackSpec> distant = {{5.315e6, 1.0 / 48, 0, TrackKind::VIDEO, 0.5},
+                                          {168000, 0.032, 9, TrackKind::AUDIO, 0.5},
+                                          {96000, 0.032, 18, TrackKind::AUDIO, 0.5},
+                                          {88000, 0.032, 27, TrackKind::AUDIO, 0.5},
+                                          {88000, 0.032, 36, TrackKind::AUDIO, 0.5, 532},
+                                          {88000, 0.032, 45, TrackKind::AUDIO, 0.5, 532}};
+  s.push_back({"tracks-smb-return", false, 1024, true, distant, 1100, false,
+               {play(4), seek(710), play(2), seek(532), play(23)}, 88, FF_LARGEST, 0.0025, 43e6, true});
+  // Equal durations, high frame rates and short subtitle cues must not
+  // leave a full video queue in the simulation before the first picture.
+  for (const double fps : {24.0, 31.25, 48000.0 / 1001.0, 48.0, 60.0})
+  {
+    const Layout l = MakeLayout({{5e6, 1.0 / fps, 0, TrackKind::VIDEO},
+                                  {96000, 0.032, 0, TrackKind::AUDIO},
+                                  {100, 0.02, 0, TrackKind::SUBTITLE}},
+                                2.0, false);
+    if (l.QueueTimes({1.0, 1.5, 1.0}, 1.0, 4.0) != std::array<double, 2>{0.0, 0.5} ||
+        l.QueueTimes({1.5, 1.25, 1.0}, 1.0, 4.0) != std::array<double, 2>{0.5, 0.25})
+    {
+      std::fprintf(stderr, "Invalid video or audio queue at %.3f fps\n", fps);
+      std::exit(1);
+    }
+  }
   // one reader
   s.push_back({"one-http-linear", true, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
   s.push_back({"one-smb-linear", false, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
@@ -1321,6 +1372,21 @@ int RunScenario(const Scenario& sc)
     }
   }
   flush();
+  if (sc.name == "tracks-smb-return")
+  {
+    // Emit the synthetic read sizes after Close(), outside the timed run.
+    std::string trace;
+    for (const Op& op : ops)
+    {
+      if (op.kind != 'S')
+      {
+        trace += ' ';
+        trace += op.kind;
+        trace += std::to_string(op.size);
+      }
+    }
+    std::printf("LOG %.3f Source reads:%s\n", end - begin, trace.c_str());
+  }
   if (CLogStub::Debug())
   {
     for (const Op& op : ops)

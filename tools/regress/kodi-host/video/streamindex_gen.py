@@ -40,7 +40,8 @@ def main(tree, output):
         f.write(extract(settings, 'void CVideoSettingsLocked::SetSubtitleStream('))
         f.write(extract(settings, 'void CVideoSettingsLocked::MoveSubtitleStream('))
         for signature in ('int CSelectionStreams::SubtitlePosition(',
-                          'void CVideoPlayer::SetSubtitle(int iStream)', 'void CVideoPlayer::UpdateContent()',
+                          'void CVideoPlayer::SetSubtitle(int iStream)', 'void CVideoPlayer::AskForSubtitle(int iStream, bool forNow)',
+                          'void CVideoPlayer::UpdateContent()',
                           'void CSelectionStreams::Clear(', '\nSelectionStream& CSelectionStreams::Get(',
                           'const SelectionStream& CSelectionStreams::Get(StreamType type, int index) const',
                           'int CSelectionStreams::TypeIndexOf(', 'int CSelectionStreams::CountType(',

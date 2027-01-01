@@ -1,0 +1,565 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:09:49 +0000
+Subject: [PATCH] Dolby Vision: adapt the trims of other displays to yours
+
+A film whose trims are for displays of other peaks was mapped with none
+of them. The nearest ones are adapted to the peak of the display.
+---
+ .../resources/strings.po                      | 18 ++++
+ system/settings/settings.xml                  | 26 +++++
+ tools/dvbridge/dvbridge_placebo.c             | 99 +++++++++++++++----
+ tools/dvbridge/dvbridge_placebo.h             | 16 ++-
+ tools/dvbridge/dvbridge_render.c              |  3 +
+ tools/dvbridge/dvbridge_trims.h               | 31 +++++-
+ .../VideoRenderers/DVBridgeGLES.cpp           | 22 ++++-
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/HadesProfileCompare.h           | 21 +++-
+ xbmc/settings/HadesProfiles.h                 |  6 +-
+ xbmc/settings/PictureDefaults.h               |  1 +
+ xbmc/settings/Settings.h                      |  4 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 12 ++-
+ 13 files changed, 226 insertions(+), 34 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index fc4c9b74af61f3f30a3b5a73e83df26ad09b0144..52824dfd91768bc6ca894ac93792cf1e5d8277e2 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -37240,6 +37240,24 @@ msgctxt "#67763"
+ msgid "All shadows evenly"
+ msgstr ""
+ 
++#. Hades (3.1): label of setting "videoscreen.hadesdvtrimbetween" (group "Dolby Vision")
++#: system/settings/settings.xml
++msgctxt "#67764"
++msgid "Dolby Vision: adapt the trims of other displays to yours"
++msgstr ""
++
++#. Hades (3.1): help of setting "videoscreen.hadesdvtrimbetween"
++#: system/settings/settings.xml
++msgctxt "#67765"
++msgid "Dolby Vision films carry trims for a few brightnesses, often 100, 600 and 1000 cd/m², and few displays have exactly one of those. If a film has none for your display's peak, this calculates one from the nearest trims above and below it, with more weight for the closer one. Above the brightest of them, the trim fades out towards the brightness the film was mastered at. On (the default): in a film whose studio published its own HDR10 version, every shot without a trim for that display came closer to it. Off: only trims made for exactly your display are applied. It works where LibreELEC Hades adjusts the picture itself and applies the trims (the two settings above). A TV that does Dolby Vision itself is not affected. Applies from the next video."
++msgstr ""
++
++#. Hades (3.1): the player information, a few words: "Dolby Vision: adapt the trims of other displays to yours" is off
++#: xbmc/settings/PictureDefaults.h
++msgctxt "#67766"
++msgid "only trims made for your peak"
++msgstr ""
++
+ #. Hades (3.1): the player information: what is done with the film now
+ #: xbmc/utils/EngineNowText.cpp
+ msgctxt "#67770"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 16080a7a69a2eb3a1e3020c3ace31ba34daa1cd1..2caacda6a0542ee5f57dff461b4023a20408e728 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4850,6 +4850,32 @@
+         </dependencies>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades (3.1): and, for both, a trim made from those for the peaks either side of the display's where the video
++           has none for it (dvbridge_trim_between() in tools/dvbridge/dvbridge_placebo.c): on by default, measured
++           nearer to a studio's own version in every shot without one (DVBRIDGE_TRIM_BETWEEN_DEFAULT). Native output
++           is not changed by it -->
++      <setting id="videoscreen.hadesdvtrimbetween" type="boolean" label="67764" help="67765">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>true</default>
++        <dependencies>
++          <dependency type="enable">
++            <and>
++              <condition setting="videoscreen.hadesdvnotrims" operator="is">false</condition>
++              <or>
++                <condition setting="videoscreen.hadesdvtrimpasshdr" operator="is">true</condition>
++                <condition setting="videoscreen.hadesdvtrimpass" operator="is">true</condition>
++              </or>
++            </and>
++          </dependency>
++        </dependencies>
++        <control type="toggle" />
++      </setting>
+       <!-- Hades: brighter than mastered, a choice that is not the most faithful: where the player maps Dolby Vision
+            to the display itself (Low-Latency, Dolby Vision as HDR10 mapped to the display), a scene whose brightest
+            is below the display's peak is taken up towards it (tools/dvbridge/dvbridge_placebo.c, expand_inverse());
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index df3cdf85ee510c34213beff6e94bc692f384b5ce..b98ccfaf0e893aa6fdae5692ef1fa6ea4001c0a0 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -869,25 +869,22 @@ static bool same_clip(const AVDOVIMetadata *m, const AVDOVIDmData *a, const AVDO
+     return known ? have_x && have_y : x == y;
+ }
+ 
+-/* Hades: the level 8 blocks whose clip trims a display of the peak `peak` (cd/m2) takes, and the share of each that
+- * it takes, as dvbridge_trims.h says, in metadata of content mapping v4.0 (a level 254 block); targets are compared
+- * as 12-bit PQ codes, as the trims compare them, T the display's:
++/* Hades: the blocks of a level (2 or 8) whose trims a display of the peak `peak` (cd/m2) takes, and the share of each
++ * that it takes, as dvbridge_trims.h says; targets are compared as 12-bit PQ codes, T the display's:
+  * - the first block for the display's target (to within one code), whole, and no other;
+  * - where none is, a blend of the nearest target below T (Tb) and the nearest above it (Tu):
+  *   (Tu - T) / (Tu - Tb) of the block below and (T - Tb) / (Tu - Tb) of the block above; with no block above, the
+  *   source's peak S (source_max_pq) is the top of the blend and has no clip of its own: (S - T) / (S - Tb) of the
+  *   block below; with no block below, the block above whole.
+  * None (0) where it was not measured: a level 8 block whose target is not known, distinct blocks tied for nearest
+- * on one side, a source no brighter than the display or than the block above. The blocks taken in block[], their
+- * shares in weight[]; returns how many (0 to 2), and the picture is mapped as without it where none. */
+-static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *block[2],
+-                       double weight[2], bool *from_l10)
++ * on one side, a source no brighter than the display or than the block above. The trims (trims) were measured further
++ * than the clip: of blocks of one same target, the first in the order of the metadata, as for the display's own; a
++ * block at the source's peak goes before the neutral one there; and with a source dimmer than the display, a block at
++ * the source's peak or over it whole, and no other. The blocks taken in block[], their shares in weight[]; returns
++ * how many (0 to 2), and the picture is mapped as without it where none. */
++static int nearest_blocks(const AVDOVIMetadata *m, int level, bool trims, float peak, const AVDOVIDmData *block[2],
++                          double weight[2], bool *from_l10)
+ {
+-    bool cm40 = false;
+-    for (int i = 0; i < m->num_ext_blocks && !cm40; ++i)
+-        cm40 = av_dovi_get_ext(m, i)->level == 254;
+-    if (!cm40)
+-        return 0;
+     const unsigned want = dvbridge_trim_pq12(peak);
+     const AVDOVIDmData *own = NULL, *below = NULL, *above = NULL;
+     bool own_l10 = false, below_l10 = false, above_l10 = false;
+@@ -896,14 +893,16 @@ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *
+     bool unknown = false;
+     for (int i = 0; i < m->num_ext_blocks; ++i) {
+         const AVDOVIDmData *e = av_dovi_get_ext(m, i);
+-        if (e->level != 8)
++        if (e->level != level)
+             continue;
+-        bool target_l10;
+-        const unsigned target = l8_target(m, e, &target_l10);
++        bool target_l10 = false;
++        const unsigned target = level == 2 ? e->l2.target_max_pq : l8_target(m, e, &target_l10);
+         if (!target) {
+             unknown = true;
+             continue;
+         }
++        if (trims && ((below && target == below_target) || (above && target == above_target)))
++            continue;
+         /* A second copy of the same neighbor adds no choice. Keep a real tie,
+          * including a one-code difference, for the ambiguity check below. */
+         if ((below && target == below_target && same_clip(m, below, e)) ||
+@@ -950,7 +949,7 @@ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *
+     if (!(s <= 1.0))
+         return 0;
+     if (below && above) {
+-        if (!(u < s))
++        if (!(u < s || (trims && u == s)))
+             return 0;
+         block[0] = below;
+         weight[0] = (u - t) / (u - b);
+@@ -960,15 +959,16 @@ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *
+         return 2;
+     }
+     if (below) {
+-        if (!(t < s))
++        const bool over = trims && t > s && b >= s;
++        if (!(t < s || over))
+             return 0;
+         *from_l10 = below_l10;
+         block[0] = below;
+-        weight[0] = (s - t) / (s - b);
++        weight[0] = over ? 1.0 : (s - t) / (s - b);
+         return 1;
+     }
+     if (above) {
+-        if (!(u < s))
++        if (!(u < s || (trims && u == s)))
+             return 0;
+         *from_l10 = above_l10;
+         block[0] = above;
+@@ -978,6 +978,67 @@ static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *
+     return 0;
+ }
+ 
++static bool content_mapping_4(const AVDOVIMetadata *m)
++{
++    for (int i = 0; i < m->num_ext_blocks; ++i)
++        if (av_dovi_get_ext(m, i)->level == 254)
++            return true;
++    return false;
++}
++
++/* Hades: those whose clip trims it takes: of level 8, in metadata of content mapping v4.0 (a level 254 block) */
++static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *block[2],
++                       double weight[2], bool *from_l10)
++{
++    return content_mapping_4(m) ? nearest_blocks(m, 8, false, peak, block, weight, from_l10) : 0;
++}
++
++bool dvbridge_trim_between(const void *metadata, size_t bytes, float peak, struct dvbridge_trim *out)
++{
++    if (!out || out->found || !out->blocks || !metadata || (uintptr_t)metadata % _Alignof(AVDOVIMetadata) ||
++        !dvbridge_dv_readable(metadata, bytes) || !(peak >= 1.0f) || peak > 10000.0f)
++        return false;
++    const AVDOVIMetadata *m = metadata;
++    /* (as for the display's own block: level 2 where there is any, but not in content mapping v4.0) */
++    int level = 8;
++    for (int i = 0; i < m->num_ext_blocks && level == 8 && !content_mapping_4(m); ++i)
++        if (av_dovi_get_ext(m, i)->level == 2)
++            level = 2;
++    const AVDOVIDmData *block[2] = {NULL, NULL};
++    double weight[2] = {0.0, 0.0}, sum[5] = {0};
++    bool from_l10 = false;
++    const int n = nearest_blocks(m, level, true, peak, block, weight, &from_l10);
++    struct dvbridge_trim made = *out;
++    for (int i = 0; i < n; ++i) {
++        const AVDOVIDmData *e = block[i];
++        const unsigned code[5] = {level == 2 ? e->l2.trim_slope : e->l8.trim_slope,
++                                  level == 2 ? e->l2.trim_offset : e->l8.trim_offset,
++                                  level == 2 ? e->l2.trim_power : e->l8.trim_power,
++                                  level == 2 ? e->l2.trim_chroma_weight : e->l8.trim_chroma_weight,
++                                  level == 2 ? e->l2.trim_saturation_gain : e->l8.trim_saturation_gain};
++        bool l10;
++        made.between_pq[i] = level == 2 ? e->l2.target_max_pq : l8_target(m, e, &l10);
++        made.between_share[i] = (float)weight[i];
++        /* (a block that would not be taken for its own display is not taken for another) */
++        struct dvbridge_trim own = {0};
++        if (!dvbridge_trim_decode(&own, (unsigned)level, made.between_pq[i], code))
++            return false;
++        for (int c = 0; c < 5; ++c)
++            sum[c] += weight[i] * ((double)code[c] - DVBRIDGE_TRIM_NEUTRAL);
++    }
++    if (n <= 0)
++        return false;
++    unsigned code[5];
++    for (int c = 0; c < 5; ++c)
++        code[c] = (unsigned)floor(DVBRIDGE_TRIM_NEUTRAL + sum[c] + 0.5);
++    if (!dvbridge_trim_decode(&made, (unsigned)level, dvbridge_trim_pq12(peak), code))
++        return false;
++    made.target_l10 = from_l10;
++    made.between = (unsigned)n;
++    *out = made;
++    return true;
++}
++
+ void dvbridge_level1_clip(const void *metadata, size_t bytes, const struct dvbridge_hdr10_mapping *m,
+                           struct dvbridge_level1 *level1)
+ {
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index 0655cf88866cb2068eb928b340a2c63757580f4c..b1e4c0b41ae5dcf67b2e51b8da7ade05eb2a9102 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -236,6 +236,10 @@ struct dvbridge_hdr10_mapping {
+      * value of the picture. DVBRIDGE_TRIMS_OFF_UNSAID where nothing sets it: nothing looked for,
+      * nothing said, as before, bit for bit. */
+     int trims_off;
++    /* Hades (3.1): and, where the metadata have no block for the display's peak, one made from those for the peaks
++     * either side of it (dvbridge_trim_between(), dvbridge_trims.h: "between two targets"). Only with trims. false
++     * where nothing sets it: as before, bit for bit. */
++    bool trims_between;
+     /* Hades: brighter than mastered (DVBRIDGE_EXPAND_*), a choice that is not the most faithful: a scene whose
+      * brightest is below the display's peak is taken up towards it (dvbridge_display_mapping()), for an HDR10
+      * target. DVBRIDGE_EXPAND_OFF where nothing sets it: as before, bit for bit; another value counts as it. */
+@@ -308,7 +312,8 @@ static inline bool dvbridge_hdr10_mapping_same(const struct dvbridge_hdr10_mappi
+     if (a->peak != b->peak || a->gamut != b->gamut || a->curve != b->curve ||
+         a->target != b->target || a->source_known != b->source_known || a->black != b->black ||
+         a->gamma22 != b->gamma22 || a->gamma != b->gamma || a->trims != b->trims ||
+-        a->trims_off != b->trims_off || a->expand != b->expand || a->brightness != b->brightness ||
++        a->trims_off != b->trims_off || a->trims_between != b->trims_between || a->expand != b->expand ||
++        a->brightness != b->brightness ||
+         a->highlight_detail != b->highlight_detail || a->sdr_own != b->sdr_own ||
+         memcmp(&a->shape, &b->shape, sizeof(a->shape)))
+         return false;
+@@ -335,6 +340,10 @@ static inline bool dvbridge_hdr10_mapping_same(const struct dvbridge_hdr10_mappi
+  * curve by default there) */
+ #define DVBRIDGE_TRIM_PASS_HDR_DEFAULT true
+ #define DVBRIDGE_TRIM_PASS_SDR_DEFAULT false
++/* Hades (3.1): and a block made from its neighbours where the metadata have none for the display, by default
++ * (videoscreen.hadesdvtrimbetween): what the studio's own tool was seen to do, and nearer to its version of the film in
++ * each shot without a block (dvbridge_trims.h, "between two targets") */
++#define DVBRIDGE_TRIM_BETWEEN_DEFAULT true
+ /* Hades: the trim pass of a mapping (trims, trims_off) from what the user set: drawn where it is asked
+  * for (asked: videoscreen.hadesdvtrimpasshdr for an HDR display, videoscreen.hadesdvtrimpass for SDR)
+  * and the trims are not left out (left_out: videoscreen.hadesdvnotrims); where it is not drawn, why:
+@@ -521,6 +530,11 @@ bool dvbridge_level1_bound(const void *metadata, size_t bytes, struct dvbridge_l
+  * out->active
+  * whether it changes the picture (a block of all codes 2048 does not). */
+ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct dvbridge_trim *out);
++/* Hades (3.1): where dvbridge_trim_select() found no block for that peak (out, as it left it, of the same metadata), the
++ * one that the blocks either side of it make (dvbridge_trims.h, "between two targets"): out->found, the blend as if it
++ * were a block for the display, and out->between, between_pq and between_share: what it was made from. false: none, and
++ * out as it was: a block for the peak was found, or it is not one of the cases that were measured. */
++bool dvbridge_trim_between(const void *metadata, size_t bytes, float peak, struct dvbridge_trim *out);
+ /* Hades: the clip trim of level 8 in the mapping m of a picture to a display, into level1 (the one that
+  * dvbridge_level1_effective() filled from the same metadata): clip_code, clip_weight and clip, where the trims of
+  * the mapping are on (m->trims) and the metadata are one of the cases that dvbridge_trims.h says are applied; else
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 9086e64a56ed944a170b1015c1e236bc1389cbce..fcd43dc5ba78780a590371d7948cc9c8649b9f06 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -4254,6 +4254,9 @@ static bool trim_prepare(struct dvbridge_renderer *r, const struct dvbridge_hdr1
+     if (r->trim_failed || !metadata || !dvbridge_trim_select(metadata, bytes, m->peak, &t->trim) ||
+         !t->trim.blocks)
+         return false;
++    /* Hades (3.1): none for this display: the one that those either side of it make */
++    if (!t->trim.found && m->trims_between)
++        dvbridge_trim_between(metadata, bytes, m->peak, &t->trim);
+     if (!t->trim.found) {
+         if (note(r, NOTE_TRIM_NONE)) {
+             r->notes.trim = t->trim;
+diff --git a/tools/dvbridge/dvbridge_trims.h b/tools/dvbridge/dvbridge_trims.h
+index 2ce0e37ff98e9af3732c319d4b7c28802b528135..499bbad2bbc5e49bcc51842d7a7cbacb681d06bc 100644
+--- a/tools/dvbridge/dvbridge_trims.h
++++ b/tools/dvbridge/dvbridge_trims.h
+@@ -103,9 +103,9 @@
+  * it, was measured against the colourist's own blocks of two streams (each block of a target left
+  * out and made from its neighbours): worse than no trim on the neutral ramp in 11 of 11 scenes, by up
+  * to 588 codes of 12-bit PQ (a blended offset crushes the shadows to black), and the colourist's
+- * in-between blocks are no blend of their neighbours; the nearest block is the same as none there. The licensed
+- * decoder's blend of two blocks is of that kind. Its blend toward a neutral block at the source's maximum is not
+- * measured against a grade: no open film at hand has a grade for a target between its trims and its master.
++ * in-between blocks are no blend of their neighbours; the nearest block is the same as none there. That is what a
++ * blend makes of a target the colourist did trim, and there the block itself is at hand and is used. "Between two
++ * targets", below, is what was measured where there is none.
+  * ms_weight is reserved in TS 103 572 (a decoder ignores it; the streams at hand carry 2048 there,
+  * not the -1 that its text says).
+  *
+@@ -177,6 +177,25 @@
+  * for the target, with no level 8 block, changed nothing at any of the three targets), and nor does this pass: there
+  * only level 8 gives it. Elsewhere a level 2 block for the display goes first.
+  *
++ * Hades (3.1): between two targets (dvbridge_hdr10_mapping::trims_between, dvbridge_trim_between();
++ * videoscreen.hadesdvtrimbetween). Where the metadata have no block for the display's peak T, one is made from the
++ * others with the shares that the licensed decoder was measured to take, those of clip_trim above: of the nearest
++ * block under T and the nearest over it, linear in 12-bit PQ, with the source's peak S as a neutral block where none
++ * is over it, (S - T) / (S - Tb); the nearest over it whole where none is under it; from a source dimmer than the
++ * display, a block at the source's peak or over it, whole, and no other; and nothing where it was not measured (a
++ * block over the source's peak with one under the display's, a target not known, two of a code apart on one side). The
++ * codes are blended (level 2 with level 2, level 8 with level 8), to the whole code, and read over the
++ * display's own range. The open film above says that it is also what the studio's tool does: 13 of its 39 shots with
++ * trims have one for 600 cd/m2 and none for 1000, and in the studio's own version for 1000 cd/m2 the light of the
++ * nine of them that are titles moved by 0.73 to 0.76 of what the 600 block does whole; the share is
++ * (3696 - 3079) / (3696 - 2851) = 0.730. Against that version (Delta E ITP on average, one figure a shot, the
++ * spline), those 13 shots go from 5.60 to 3.67, all 13 nearer. The 26 shots that have a block for 1000 cd/m2 say
++ * what a display a little brighter than a block gets: with 0.87 of it (a display of 1200 cd/m2), 8.92 to 7.97, and
++ * with half of it (2000 cd/m2) to 8.19, against 7.97 with all of it. With that block hidden and one made from the
++ * one for 600, they go from 8.92 to 9.36, 15 nearer and 11 further: where the colourist wrote a trim it was because
++ * he did not want what the tool made, and his is then the one that is drawn. From the block for SDR (100 cd/m2)
++ * alone, 9.41 to 9.31. On by default for these.
++ *
+  * On by default where the picture is mapped to an HDR display, off where it is mapped to SDR
+  * (dvbridge_hdr10_mapping_set_trims(); DVBRIDGE_TRIM_PASS_HDR_DEFAULT and _SDR_DEFAULT, for
+  * videoscreen.hadesdvtrimpasshdr and videoscreen.hadesdvtrimpass, say why). The curve the trims are drawn on is the
+@@ -195,7 +214,7 @@
+  * (trim_off of dvbridge_render_notes).
+  *
+  * Header-only, no libplacebo or FFmpeg, so that the host tests include it; the metadata are read in
+- * dvbridge_placebo.c (dvbridge_trim_select()), the pass is drawn in dvbridge_render.c.
++ * dvbridge_placebo.c (dvbridge_trim_select(), dvbridge_trim_between()), the pass is drawn in dvbridge_render.c.
+  */
+ #include <math.h>
+ #include <stdbool.h>
+@@ -212,6 +231,10 @@ struct dvbridge_trim {
+     /* Hades: the level of the block found: 2, or 8 (content mapping v4.0) where no level 2 block is for the
+      * display (dvbridge_trim_select() says why); 0 where none was found */
+     unsigned level;
++    /* Hades (3.1): how many blocks this one was made from (1 or 2; 0: it is a block of the metadata, for the display),
++     * their targets (12-bit PQ) and the share of each (dvbridge_trim_between()) */
++    unsigned between, between_pq[2];
++    float between_share[2];
+     unsigned target_pq;   /* 12-bit PQ code of the block's target_max_PQ */
+     unsigned code[5];     /* slope, offset, power, chroma weight, saturation gain: as in the block */
+     float target_nits;    /* y3: the block's target_max_PQ as luminance */
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 79671992e6e9826fa5f774ed1f0cfc92aa0ca9c0..c0663bc0152e27409cc5dd5d5bfb6fc70e96c6cc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1492,7 +1492,25 @@ void CDVBridgeGLES::LogNotes()
+     for (unsigned i = 0; i < t.blocks && i < 8; ++i)
+       targets += StringUtils::Format("{}{:.0f}", i ? " " : "",
+                                      dvbridge_trim_pq_to_nits(t.targets[i] / 4095.0));
+-    if (notes.trim_used)
++    // Hades (3.1): no block for the display: what the one it has was made from (dvbridge_trim_between())
++    std::string from;
++    for (unsigned i = 0; i < t.between && i < 2; ++i)
++      from += StringUtils::Format("{}{:.3f} of the block for {:.0f} cd/m2 (target_max_PQ {})",
++                                  i ? " and " : "", static_cast<double>(t.between_share[i]),
++                                  dvbridge_trim_pq_to_nits(t.between_pq[i] / 4095.0), t.between_pq[i]);
++    if (t.between && (notes.trim_used || notes.trim_identity))
++      CLog::Log(LOGINFO,
++                "DVBridge: the metadata of this stream have trim blocks for {} cd/m2 and none for the "
++                "display's peak ({:.0f} cd/m2): one is made for it from {}, in 12-bit PQ, the rest "
++                "neutral, as a licensed decoder was measured to do (videoscreen.hadesdvtrimbetween; "
++                "the first picture that has it): level {}, slope {:.4f}, offset {:+.4f}, power {:.4f}, "
++                "chroma weight {:+.4f}, saturation gain {:+.4f} (codes {} {} {} {} {}){}",
++                targets, static_cast<double>(notes.trim_peak), from, t.level,
++                static_cast<double>(t.gain), static_cast<double>(t.offset),
++                static_cast<double>(t.power), static_cast<double>(t.chroma),
++                static_cast<double>(t.saturation), t.code[0], t.code[1], t.code[2], t.code[3],
++                t.code[4], notes.trim_identity ? ": it changes nothing in this picture" : "");
++    if (notes.trim_used && !t.between)
+       CLog::Log(LOGINFO,
+                 "DVBridge: the trim pass (level {}) of the block for {:.0f} cd/m2 (target_max_PQ "
+                 "{}) is applied to this stream's pictures mapped to the display (its peak {:.0f} "
+@@ -1510,7 +1528,7 @@ void CDVBridgeGLES::LogNotes()
+                                "over the range from black to the target's peak"
+                              : "ETSI TS 103 572 4.3, over the whole range of PQ",
+                 targets);
+-    if (notes.trim_identity)
++    if (notes.trim_identity && !t.between)
+       CLog::Log(LOGINFO,
+                 "DVBridge: the block of level {} for the display's peak ({:.0f} cd/m2, "
+                 "target_max_PQ {}) has neutral slope, offset, power, chroma weight and saturation "
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 261553f34061e113832b43ba5ca05b27182218e5..f62d7441f1bcfb9849e5f3291077358965cc43ed 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -450,6 +450,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvnotrims",
+     "videoscreen.hadesdvtrimpasshdr",
+     "videoscreen.hadesdvtrimpass",
++    "videoscreen.hadesdvtrimbetween",
+     "videoscreen.hadesdvexpand",
+     "videoscreen.hadesdvcm40",
+     "videoscreen.hadesdvcm40manual",
+diff --git a/xbmc/settings/HadesProfileCompare.h b/xbmc/settings/HadesProfileCompare.h
+index 42d6926df0c77860a3deb95f11bfac350b73f341..62f1a8d87d93ffe6e064e46dffca484be24cafce 100644
+--- a/xbmc/settings/HadesProfileCompare.h
++++ b/xbmc/settings/HadesProfileCompare.h
+@@ -91,13 +91,16 @@ inline bool Reaches(Route route, std::string_view setting)
+       return one({"hadesdvcm40", "hadesdvnotrims", "hadesdvblacklift", "hadesdvblackliftcurve",
+                   "hadesdvbrighter", "hadesdvbrighterstart", "hadesdvbrighteramount"});
+     case Route::DV_LOW_LATENCY:
+-      return one({"hadesdvcm40", "hadesdvnotrims", "hadesdvtrimpasshdr", "hadesdvexpand",
+-                  "hadesdvbrighterstart", "hadesdvbrighteramount", "hadesdvllcurve"});
++      return one({"hadesdvcm40", "hadesdvnotrims", "hadesdvtrimpasshdr", "hadesdvtrimbetween",
++                  "hadesdvexpand", "hadesdvbrighterstart", "hadesdvbrighteramount",
++                  "hadesdvllcurve"});
+     case Route::DV_AS_HDR10:
+-      return one({"hadesdvnotrims", "hadesdvtrimpasshdr", "hadesdvexpand", "hadesdvbrighterstart",
+-                  "hadesdvbrighteramount", "hadesdvhdr10curve", "hadessharpness"});
++      return one({"hadesdvnotrims", "hadesdvtrimpasshdr", "hadesdvtrimbetween", "hadesdvexpand",
++                  "hadesdvbrighterstart", "hadesdvbrighteramount", "hadesdvhdr10curve",
++                  "hadessharpness"});
+     case Route::DV_AS_SDR:
+-      return one({"hadesdvnotrims", "hadesdvtrimpass", "hadesdvsdrcurve", "hadessharpness"});
++      return one({"hadesdvnotrims", "hadesdvtrimpass", "hadesdvtrimbetween", "hadesdvsdrcurve",
++                  "hadessharpness"});
+     case Route::HDR10_ADAPTED:
+       return one({"hadesdvhdr10curve", "hadeshdr10brightness", "hadeshdr10highlights",
+                   "hadeshdr10specks", "hadeschromaedges", "hadessharpness"});
+@@ -130,10 +133,18 @@ inline bool SamePicture(Route route,
+                                                                  : "videoscreen.hadesdvexpand");
+   // (nor how the lift of the black falls while there is none)
+   const bool unlifted = route != Route::UNKNOWN && off("videoscreen.hadesdvblacklift");
++  // (nor a trim made from those of other displays while none is applied)
++  const char* pass = route == Route::DV_AS_SDR ? "videoscreen.hadesdvtrimpass"
++                                               : "videoscreen.hadesdvtrimpasshdr";
++  const auto on = [&](const Decision& d)
++  { return value(d, pass).value_or(1) && !value(d, "videoscreen.hadesdvnotrims").value_or(0); };
++  const bool untrimmed = route != Route::UNKNOWN && !on(a) && !on(b);
+   for (const std::string& id : Settings())
+   {
+     if (!Reaches(route, id) || value(a, id) == value(b, id))
+       continue;
++    if (untrimmed && id == "videoscreen.hadesdvtrimbetween")
++      continue;
+     if (unlifted && id == "videoscreen.hadesdvblackliftcurve")
+       continue;
+     if (shapeless &&
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index 8ea2ed48bc26763f020037f1b428538031f929a6..81c1bd593252d17b37c765999e0835c4e33c2f48 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -48,7 +48,7 @@ constexpr std::string_view PICTURE_VERSION = "v2";
+ constexpr std::string_view STEREO_VERSION = "v3";
+ //! At most this many profiles, settings in a profile, bytes of a name and bytes of the text
+ constexpr size_t MAX_PROFILES = 16;
+-constexpr size_t MAX_SETTINGS = 51; // (every one of Settings(), once)
++constexpr size_t MAX_SETTINGS = 52; // (every one of Settings(), once)
+ constexpr size_t MAX_NAME = 40;
+ constexpr size_t MAX_TEXT = 49152; // (3.0: 16384 before it; sixteen profiles with every setting are some 40000)
+ //! Decide(): no profile for the video, chosen for it by hand ("None" in the video settings of the
+@@ -73,7 +73,8 @@ constexpr int NO_PROFILE = -2;
+  * and SDR videos in Dolby Vision): it changes how a video goes out, not how it looks. (3.0) And the picture by hand
+  * (windowing/gbm/PictureByHand.h): the shape of the curve, the times of the scenes, the peak of the film, a curve that the
+  * user drew (by its number) and the colour. And the light that a video has more of while it is shown in 3D, for the
+- * glasses. (3.1) And how the lift of the black falls. The list only grows, at its end: every profile that was kept is still read.
++ * glasses. (3.1) And how the lift of the black falls, and the trims made from those of other displays. The list only
++ * grows, at its end: every profile that was kept is still read.
+  */
+ inline const std::vector<std::string>& Settings()
+ {
+@@ -117,6 +118,7 @@ inline const std::vector<std::string>& Settings()
+       "videoscreen.hadesburntsubs",
+       "videoplayer.hades3dbrighter",
+       "videoscreen.hadesdvblackliftcurve",
++      "videoscreen.hadesdvtrimbetween",
+   };
+   return settings;
+ }
+diff --git a/xbmc/settings/PictureDefaults.h b/xbmc/settings/PictureDefaults.h
+index 496da6d83562883c14ba0ecbf4d9ed23da367e87..d7105470482cd733103cf6956f767510b01249ec 100644
+--- a/xbmc/settings/PictureDefaults.h
++++ b/xbmc/settings/PictureDefaults.h
+@@ -113,6 +113,7 @@ inline const std::vector<Entry>& Entries()
+       // the tone mapping of Hades in place of the display's, and conversions
+       {"videoscreen.hadesdvhdr10map", DV_HDR10, 1, 54438, "mapped to your peak"},
+       {"videoscreen.hadesdvtrimpasshdr", DV_NATIVE | DV_HDR10, 0, 54439, "no trims in the mapping"},
++      {"videoscreen.hadesdvtrimbetween", DV_LOW_LATENCY | DV_HDR10, 0, 67766, "only trims made for your peak"},
+       {"videoscreen.hadesdvexpand", DV_NATIVE | DV_HDR10, ANY_VALUE, 64211, "brighter than mastered"},
+       {"videoscreen.hadeshdr10adapt", HDR10, ANY_VALUE, 54440, "adapted to your TV"},
+       {"videoscreen.hadeshdr10scenes", HDR10, 1, 54441, "mapped scene by scene"},
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 0f694c6c665bbfda3af64d9d4a0ba9dd4061e28d..33387abaa37e136c3ceaeab1c9b7714f285dd5f8 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -680,6 +680,10 @@ public:
+   //! Hades: ... and where it maps it to SDR; off by default (DVBRIDGE_TRIM_PASS_SDR_DEFAULT). Before
+   //! LibreELEC Hades 2.0 it was for every output that Hades maps: a value set then stays, for SDR
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRIMPASS = "videoscreen.hadesdvtrimpass";
++  //! Hades (3.1): ... and, for both, a trim made from those for the peaks either side of the display's
++  //! where the video has none for it (dvbridge_trim_between()); on by default
++  //! (DVBRIDGE_TRIM_BETWEEN_DEFAULT says why), nothing where they do not apply the trims
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRIMBETWEEN = "videoscreen.hadesdvtrimbetween";
+   //! Hades: the content mapping v4.0 of native output (DVBRIDGE_CM40_*: 0 as in the video, 1 added where
+   //! there is none, 2 automatic, 3 version 2.9 only)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVCM40 = "videoscreen.hadesdvcm40";
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 5b96f6df2d2a18ba7732804dfdb56813ca5e79ae..39835dab638e0107644d8a83ec54bad36aab0df5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9879,6 +9879,11 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::DVConversionMappingOf(const Vid
+                           DVBRIDGE_TRIM_PASS_HDR_DEFAULT, profiled),
+         ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false, profiled),
+         sdr ? DVBRIDGE_TRIM_PASS_SDR_DEFAULT : DVBRIDGE_TRIM_PASS_HDR_DEFAULT);
++  // Hades (3.1): ... and one made from its neighbours where the metadata have none for that peak
++  // (videoscreen.hadesdvtrimbetween, on by default)
++  mapping.trims_between =
++      mapping.trims && ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMBETWEEN, video,
++                                   DVBRIDGE_TRIM_BETWEEN_DEFAULT, profiled);
+   // Hades: and, of a plain HDR10 picture, the trades of its mapping that the user asked for
+   if (mapping.enabled && plain)
+     SceneTrades(mapping,
+@@ -9965,10 +9970,11 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+       if (mapping.trims && !plain)
+         CLog::Log(LOGINFO,
+                   "DVBridge: the trim pass (level 2 or 8) of the metadata is applied to pictures "
+-                  "mapped to a display of {} cd/m2 where a block of its metadata is for that peak "
++                  "mapped to a display of {} cd/m2 where a block of its metadata is for that peak{} "
+                   "(in PQ, as a licensed decoder applies it), as {}; videoscreen.hadesdvnotrims "
+                   "turns it off",
+                   mapping.peak,
++                  mapping.trims_between ? ", or one is made from those either side of it" : "",
+                   sdr ? "videoscreen.hadesdvtrimpass asks (off by default for SDR)"
+                       : "videoscreen.hadesdvtrimpasshdr has it (on by default for an HDR display)");
+       if (mapping.expand != DVBRIDGE_EXPAND_OFF && !plain)
+@@ -10027,6 +10033,10 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::DVLowLatencyTarget(
+                     DVBRIDGE_TRIM_PASS_HDR_DEFAULT, profiled),
+         ProfileBool(now, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false, profiled),
+         DVBRIDGE_TRIM_PASS_HDR_DEFAULT);
++    // Hades (3.1): ... and one made from its neighbours where there is none for this peak
++    mapping.trims_between =
++        mapping.trims && ProfileBool(now, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMBETWEEN, video,
++                                     DVBRIDGE_TRIM_BETWEEN_DEFAULT, profiled);
+     // Hades: brighter than mastered (videoscreen.hadesdvexpand: 1 the highlights, 2 the mid-tones too), a choice
+     // that is not the most faithful; off by default, as mastered
+     mapping.expand = std::clamp(

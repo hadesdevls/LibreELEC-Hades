@@ -541,13 +541,16 @@ static void Callers()
   check(app.find("KODI::RENDERING::STEREO_VIEWS::ForEachView(gfx.GetStereoMode(),setView,[&hasRendered]{hasRendered|="
                  "CServiceBroker::GetGUI()->GetWindowManager().Render();});") != std::string::npos,
         "CApplication::Render(): the GUI pass in each view (ForEachView())");
-  check(app.find("if(compositing&&CServiceBroker::GetWinSystem()->VideoLayerInEachEye())KODI::RENDERING::STEREO_VIEWS::"
-                 "ForEachView(gfx.GetStereoMode(),setView,[]{CServiceBroker::GetGUI()->GetWindowManager().RenderEx();}"
-                 ");elseCServiceBroker::GetGUI()->GetWindowManager().RenderEx();") != std::string::npos,
+  // (or the film alone, where a second display has the menus, by its own window: in each view all the same)
+  check(app.find("constautorenderEx=[filmAlone]{if(filmAlone)CGUIWindowFullScreen::DrawFilmEx();else"
+                 "CServiceBroker::GetGUI()->GetWindowManager().RenderEx();};if(compositing&&CServiceBroker::"
+                 "GetWinSystem()->VideoLayerInEachEye())KODI::RENDERING::STEREO_VIEWS::ForEachView("
+                 "gfx.GetStereoMode(),setView,renderEx);elserenderEx();") != std::string::npos,
         "CApplication::Render(): the video after the composited GUI in each view, where it is drawn into the window");
   const std::string gles = Read(tree + "/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
-  const std::string end = NoSpace(Body(gles, "void CWinSystemGbmGLESContext::EndGuiComposite()"));
-  check(end.find("constCWholeBufferwhole(m_nWidth,m_nHeight);glClearColor(black,black,black,0.0f);glClear(GL_COLOR_"
+  const std::string end = NoSpace(Body(gles, "void CWinSystemGbmGLESContext::ClearBack()"));
+  check(NoSpace(Body(gles, "void CWinSystemGbmGLESContext::EndGuiComposite()")).ends_with("ClearBack();") &&
+        end.find("constCWholeBufferwhole(m_nWidth,m_nHeight);glClearColor(black,black,black,0.0f);glClear(GL_COLOR_"
                  "BUFFER_BIT);") != std::string::npos,
         "EndGuiComposite(): the black under the video over the whole buffer (CWholeBuffer)");
   const std::string comp = NoSpace(Body(gles, "void CWinSystemGbmGLESContext::CompositeGui()"));

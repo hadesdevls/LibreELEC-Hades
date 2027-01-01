@@ -80,6 +80,16 @@ need(logs_before(into, 'TMSG_RESTART', ['another system', 'builtin {}()']) and r
 for name in ('RebootToOtherSystem', 'AskWhichSystem'):
     need(re.search(rf'RestartInto\([^;]*, "{name}"\);', body(blt, f'static int {name}(')),
          f'the builtin {name}() does not give its own name to the restart')
+ask = body(blt, 'static int AskWhichSystem(')
+need(re.search(r'if \(settings->GetBool\(CSettings::SETTING_POWERMANAGEMENT_HADESASKSYSTEM\)\s*&&\s*settings->GetBool\(CSettings::SETTING_POWERMANAGEMENT_HADESWAITFORSYSTEM\)\)'
+               r'\s*request->heading = strings\.Get\(66264\);\s*else\s*\{\s*request->countdown = strings\.Get\(66262\);'
+               r'\s*request->heading = StringUtils::Format\(request->countdown, ASK_SECONDS\);'
+               r'\s*request->autoClose = ASK_SECONDS \* 1000;\s*\}', ask) and ask.count('request->autoClose') == 1,
+     'the manual system choice must be opt-in and leave the timed choice alone')
+need('int autoClose{0}' in read('xbmc/dialogs/GUIDialogSelect.h') and
+     'if (request.autoClose > 0)' in read('xbmc/dialogs/GUIDialogSelect.cpp') and
+     'shown == 1 && !request->selected.empty() ? request->selected.front() : 0' in ask and
+     'if (chosen <= 0)' in ask, 'a closed or unanswered dialog must stay in Hades')
 ops = read('xbmc/interfaces/json-rpc/SystemOperations.cpp')
 for name, post in (('Shutdown', 'TMSG_POWERDOWN'), ('Suspend', 'TMSG_SUSPEND'), ('Hibernate', 'TMSG_HIBERNATE'),
                    ('Reboot', 'TMSG_RESTART')):

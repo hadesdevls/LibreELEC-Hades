@@ -1,0 +1,961 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:25:49 +0000
+Subject: [PATCH] Web: give what a phone asks to the playback and the keyboard
+ it saw
+
+A jump or a chapter chosen on the phone could reach the next film. It
+now carries the playback that it was chosen for, and is refused in any
+other. A chapter is also checked against the list that the disc has now.
+Text goes to the keyboard that is open on the TV, and a search of the
+library goes on past the first 40 results of each kind. As an option of
+the page, the arrows, OK and Back act by themselves in a window whose
+keys were changed.
+---
+ xbmc/application/ApplicationPlayer.cpp        |   1 +
+ xbmc/application/ApplicationPlayer.h          |   5 +
+ .../application/ApplicationPlayerCallback.cpp |   1 +
+ xbmc/network/hadesweb/CMakeLists.txt          |   2 +
+ xbmc/network/hadesweb/ChapterList.h           | 163 ++++++++++++++++++
+ xbmc/network/hadesweb/HadesWeb.cpp            |  97 ++++++++---
+ xbmc/network/hadesweb/HadesWeb.h              |   3 +-
+ xbmc/network/hadesweb/LibraryPage.h           |  85 +++++++++
+ xbmc/network/hadesweb/Orders.h                |  58 +++++++
+ xbmc/network/hadesweb/WebLibrary.cpp          | 144 +++++++++++++---
+ 10 files changed, 508 insertions(+), 51 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/ChapterList.h
+ create mode 100644 xbmc/network/hadesweb/LibraryPage.h
+
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 32cc6781b29a30814f14a152f01bca91c29ec9f2..3677ea8dd0bf737a9a54792d496b463086355d8e 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -224,6 +224,7 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
+     const auto lock = LockOpens();
+     m_openId = m_openId + 1 == 0 ? 1 : m_openId + 1;
+     openOptions.openId = m_openId;
++    AdvancePlayback();
+     if (CGUIComponent* gui = CServiceBroker::GetGUI(); gui)
+     {
+       static constexpr int EARLIER_OPENS[] = {GUI_MSG_PLAYBACK_STARTED, GUI_MSG_PLAYBACK_AVSTARTED,
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index 6c0f55a2bd34f497f84ea45569083b8d6035595c..bd874ab049efcde227b127d3192ba3733a82f155 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -16,6 +16,7 @@
+ #include "threads/CriticalSection.h"
+ #include "threads/SystemClock.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <memory>
+ #include <mutex>
+@@ -64,6 +65,9 @@ public:
+   }
+   //! Hades: with LockOpens() held: openId is the latest open handed to a player (0: not known)
+   bool IsLatestOpen(unsigned int openId) const { return openId == 0 || openId == m_openId; }
++  //! Hades: retire pending seeks at open and at each accepted start, including a queued item.
++  void AdvancePlayback() { m_playbackGeneration.fetch_add(1, std::memory_order_relaxed); }
++  uint64_t PlaybackGeneration() const { return m_playbackGeneration.load(std::memory_order_relaxed); }
+   void SetPlaySpeed(float speed);
+   void SetTempo(float tempo);
+   void FrameAdvance(int frames);
+@@ -251,6 +255,7 @@ private:
+   //! Hades: LockOpens(), and the latest open handed to a player (OpenFile(), under that lock)
+   mutable CCriticalSection m_openSection;
+   unsigned int m_openId{0};
++  std::atomic<uint64_t> m_playbackGeneration{0};
+   CSeekHandler m_seekHandler;
+ 
+   // cache player state
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index 3d0ecc906a2ca785d6eb74040e307faccee81da8..48301d0a1ffe611e479120c02ab37e4665b02daf 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -136,6 +136,7 @@ void CApplicationPlayerCallback::OnPlayBackStartedOf(unsigned int openId, const
+   const auto lock{appPlayer->LockOpens()};
+   if (!OfLatestOpen(*appPlayer, openId, "start"))
+     return;
++  appPlayer->AdvancePlayback();
+ 
+   // check if VideoPlayer should set file item stream details from its current streams
+   if (ShouldUpdateStreamDetails(file))
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index fd7879d5e0ba348a42a9b50f4798e80b5d43f224..1479b009738c929584e5578a5f5188bbbce00dcb 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -24,10 +24,12 @@ set(SOURCES Channel.cpp
+ set(HEADERS Actions.h
+             CalibrationFiles.h
+             Channel.h
++            ChapterList.h
+             Displays.h
+             HadesWeb.h
+             History.h
+             InputLevel.h
++            LibraryPage.h
+             Live.h
+             Moments.h
+             NextUp.h
+diff --git a/xbmc/network/hadesweb/ChapterList.h b/xbmc/network/hadesweb/ChapterList.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4d75aa042bd63772755c9d904f5b800ce7cedf3
+--- /dev/null
++++ b/xbmc/network/hadesweb/ChapterList.h
+@@ -0,0 +1,163 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "Orders.h"
++
++#include <algorithm>
++#include <charconv>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace HADESWEB
++{
++//! The chapter list that the phones saw. A playlist may replace all the
++//! chapters on a disc without a new open or a change in their number.
++class CChapterList
++{
++public:
++  using Row = std::pair<std::string, int64_t>;
++  using Rows = std::vector<Row>;
++  using Snapshot = std::shared_ptr<const Rows>;
++
++  const Rows& Shown() const { return m_rows; }
++
++  // The third item follows the start time and label. Earlier phones use the first two.
++  std::string Token(size_t index) const
++  {
++    return std::to_string(m_revision) + "." + std::to_string(index);
++  }
++
++  template<typename Player>
++  bool Update(const Player& player,
++              uint64_t playback,
++              const std::string& title,
++              int count,
++              int64_t now,
++              Snapshot source)
++  {
++    const bool same = m_playback == playback && m_title == title && m_count == count;
++    const bool available = source && std::cmp_equal(source->size(), count);
++
++    // The player publishes the visible list before replacing its own state.
++    // Use that list to notice changes, but confirm them with the player.
++    if (same)
++    {
++      const bool waiting = m_seen.lock() == source && (m_matched ? available : now < m_nextProbe);
++      if (count < 2 || waiting)
++        return false;
++      if (available && Matches(*source))
++      {
++        m_seen = source;
++        m_matched = true;
++        m_published = true;
++        return false;
++      }
++    }
++
++    Rows rows;
++    for (int i = 1; count > 1 && i <= std::min(count, MOST_CHAPTERS); ++i)
++      rows.push_back(Read(player, i));
++
++    // A player with no snapshot still supplies chapters. Without a
++    // new snapshot, check that player once every two seconds.
++    const bool changed = !same || m_rows != rows;
++    if (changed)
++    {
++      m_rows = std::move(rows);
++      m_title = title;
++      m_count = count;
++      m_playback = playback;
++      ++m_revision;
++    }
++    // A new snapshot may briefly be ahead of the player. Check again
++    // on the very next update. A persistent mismatch uses the player.
++    const bool ahead = !changed && available && m_matched;
++    m_seen = source;
++    m_matched = available && Matches(*source);
++    m_published = m_matched || ahead;
++    m_nextProbe = ahead ? now : now + 2000;
++    return changed;
++  }
++
++  // Only a chapter selected by name carries the row token. Keep ordinary
++  // seeks, next/previous and earlier remotes on the original path.
++  template<typename Player, typename Source>
++  std::optional<Jump> Resolve(const Order& order, const Player& player, Source source) const
++  {
++    const uint64_t playback = player.PlaybackGeneration();
++    constexpr std::string_view prefix = "seekto/";
++    const auto split = order.text.find('/', prefix.size());
++    if (order.op != Op::JUMP || !order.text.starts_with(prefix) || split == std::string::npos)
++      return JumpFor(order, playback);
++
++    Order seek;
++    seek.op = order.op;
++    seek.name = order.name;
++    seek.text = order.text.substr(0, split);
++    const auto jump = JumpFor(seek, playback);
++    if (!jump || playback != m_playback)
++      return std::nullopt;
++    const std::string_view token = std::string_view(order.text).substr(split + 1);
++    const auto dot = token.find('.');
++    if (dot == std::string_view::npos)
++      return std::nullopt;
++    size_t i = 0;
++    const auto end = token.data() + token.size();
++    const auto [last, error] = std::from_chars(token.data() + dot + 1, end, i);
++    if (error != std::errc{} || last != end || i == 0 || i > m_rows.size() || token != Token(i))
++      return std::nullopt;
++
++    // Test patterns seek one second into the chapter. A change may
++    // already be in the cache or in the player, before the next update.
++    const auto& row = m_rows[i - 1];
++    const auto published = source();
++    if (row.second < 0 || (row.second != jump->number && row.second != int64_t{jump->number} - 1) ||
++        player.GetChapterCount() != m_count ||
++        (published && m_published && std::cmp_not_equal(published->size(), m_count)) ||
++        (published && std::cmp_equal(published->size(), m_count) &&
++         (m_published || published != m_seen.lock()) && !Matches(*published)) ||
++        Read(player, static_cast<int>(i)) != row || player.PlaybackGeneration() != playback)
++      return std::nullopt;
++    return jump;
++  }
++
++private:
++  static constexpr int MOST_CHAPTERS = 64;
++
++  bool Matches(const Rows& source) const
++  {
++    return m_rows.size() <= source.size() &&
++           std::equal(m_rows.begin(), m_rows.end(), source.begin());
++  }
++
++  template<typename Player>
++  static Row Read(const Player& player, int i)
++  {
++    std::string name;
++    player.GetChapterName(name, i);
++    return {std::move(name), player.GetChapterPos(i)};
++  }
++
++  Rows m_rows;
++  std::string m_title;
++  std::weak_ptr<const Rows> m_seen;
++  uint64_t m_playback{0};
++  uint64_t m_revision{0};
++  int m_count{-1};
++  bool m_matched{false};
++  bool m_published{false};
++  int64_t m_nextProbe{0};
++};
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 8db4f2f41011e60e78d63e2b6c908a2b895baac2..2d2d44c2e9aac47381dbd5348db22ed16a30029e 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -20,6 +20,7 @@
+ #include "application/ApplicationPlayer.h"
+ #include "application/ApplicationPowerHandling.h"
+ #include "application/ApplicationVolumeHandling.h"
++#include "cores/DataCacheCore.h"
+ #include "dialogs/GUIDialogBoxBase.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogKeyboardGeneric.h"
+@@ -27,6 +28,7 @@
+ #include "guilib/GUIAudioManager.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
++#include "guilib/GUIMessage.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/guiinfo/GUIInfoLabel.h"
+ #include "input/InputManager.h"
+@@ -87,8 +89,6 @@ constexpr int64_t AFTER_FAILING_MS = 60 * 1000;
+ constexpr int PORT = 8420;
+ //! How far the time of what plays may be from what a phone works out before it is told again
+ constexpr int64_t TIME_MAY_DIFFER = 700;
+-//! The chapters of what plays that the phones are told: with more, the pieces of the bar would be too thin to see
+-constexpr int MOST_CHAPTERS = 64;
+ 
+ //! Where the phones are kept: not in the profile, that a shared folder could show
+ std::string Folder()
+@@ -233,6 +233,28 @@ std::string InWords(CGUIComponent& gui)
+   return CGUIInfoLabel::GetLabel("$INFO[System.CurrentWindow]", INFO::DEFAULT_CONTEXT);
+ }
+ 
++//! Only these six navigation actions can be requested directly, never a caller-supplied action ID.
++int NavigationAction(Op op)
++{
++  switch (op)
++  {
++    case Op::NAV_UP:
++      return ACTION_MOVE_UP;
++    case Op::NAV_DOWN:
++      return ACTION_MOVE_DOWN;
++    case Op::NAV_LEFT:
++      return ACTION_MOVE_LEFT;
++    case Op::NAV_RIGHT:
++      return ACTION_MOVE_RIGHT;
++    case Op::NAV_OK:
++      return ACTION_SELECT_ITEM;
++    case Op::NAV_BACK:
++      return ACTION_NAV_BACK;
++    default:
++      return ACTION_NONE;
++  }
++}
++
+ const char* KeyOf(Op op)
+ {
+   switch (op)
+@@ -697,10 +719,12 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return player->IsPlaying() ? PARTS::GiveCover(g_application.CurrentFileItem(), answer) : answer(Result::NOTHING);
+ 
+   const auto power = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
++  const char* key = KeyOf(order.op);
++  const int navigation = NavigationAction(order.op);
+   if (!OnlyLooks(order.op))
+   {
+     power->ResetSystemIdleTimer();
+-    if (!KeyOf(order.op))
++    if (!key && navigation == ACTION_NONE)
+     {
+       // (what the TV asks because of it is of this phone: an action of a remote control says so by itself)
+       CInputLevel::Next(level);
+@@ -728,7 +752,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+   { return op >= static_cast<int>(first) && op <= static_cast<int>(last); };
+   if (in(Op::AUDIO_TRACK, Op::RESTART))
+     return PARTS::Film(order, answer);
+-  if (in(Op::ROWS, Op::CARD_ART) || order.op == Op::QUEUE_MOVE)
++  if (in(Op::ROWS, Op::FIND_PAGE) || order.op == Op::QUEUE_MOVE)
+     return PARTS::Library(order, answer);
+   if (in(Op::METERS, Op::PAST) || order.op == Op::PROFILE_PUT)
+     return PARTS::Picture(order, answer);
+@@ -756,8 +780,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return PARTS::Meter(order, answer);
+   if (in(Op::MOMENTS, Op::MOMENT_OUT))
+     return PARTS::Moments(order, answer);
+-  const char* key = KeyOf(order.op);
+-  if (key || order.op == Op::HOME)
++  if (key || navigation != ACTION_NONE || order.op == Op::HOME)
+   {
+     // (as with any remote control, the first press only wakes the screen)
+     power->ResetScreenSaver();
+@@ -773,6 +796,8 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     if (can)
+       Act(level, action);
+   };
++  if (navigation != ACTION_NONE)
++    return act(true, CAction(navigation));
+   switch (order.op)
+   {
+     case Op::HOME:
+@@ -793,18 +818,25 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     }
+     case Op::STOP:
+       return act(plays, CAction(ACTION_STOP));
++    case Op::JUMP:
+     case Op::CHAPTER:
+-      return act(plays && player->GetChapterCount() > 0,
+-                 CAction(order.number < 0 ? ACTION_CHAPTER_OR_BIG_STEP_BACK : ACTION_CHAPTER_OR_BIG_STEP_FORWARD));
+     case Op::SEEK_BY:
+     case Op::SEEK_TO:
+     {
+-      const bool can = plays && player->CanSeek();
++      const auto jump = m_chapters.Resolve(order, *player, [] {
++        return CServiceBroker::GetDataCacheCore().GetChapters();
++      });
++      if (!plays || !jump)
++        return Done(ticket, Result::NOTHING);
++      if (jump->op == Op::CHAPTER)
++        return act(player->GetChapterCount() > 0,
++                   CAction(jump->number < 0 ? ACTION_CHAPTER_OR_BIG_STEP_BACK : ACTION_CHAPTER_OR_BIG_STEP_FORWARD));
++      const bool can = player->CanSeek();
+       Done(ticket, can ? Result::DONE : Result::NOTHING);
+-      if (can && order.op == Op::SEEK_BY)
+-        player->GetSeekHandler().SeekSeconds(order.number);
++      if (can && jump->op == Op::SEEK_BY)
++        player->GetSeekHandler().SeekSeconds(jump->number);
+       else if (can)
+-        player->SeekTime(std::min<int64_t>(order.number * int64_t{1000}, player->GetTotalTime()));
++        player->SeekTime(std::min<int64_t>(jump->number * int64_t{1000}, player->GetTotalTime()));
+       return;
+     }
+     case Op::VOLUME_BY:
+@@ -850,7 +882,18 @@ Result CHadesWeb::Write(const Order& order)
+ {
+   const bool whole = order.op == Op::TEXT_DONE;
+   if (CGUIKeyboardFactory::isKeyboardActivated())
+-    return CGUIKeyboardFactory::SendTextToActiveKeyboard(order.text, whole) ? Result::DONE : Result::NOTHING;
++  {
++    // The generic keyboard takes GUI_MSG_SET_TEXT, even with the focus on a letter. Send it
++    // synchronously, and only to that dialog while it is still the one asking. In particular,
++    // never fall through to a focused control in the window underneath it.
++    auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++    if (windows.GetTopmostModalDialog() != WINDOW_DIALOG_KEYBOARD ||
++        !windows.IsWindowActive(WINDOW_DIALOG_KEYBOARD))
++      return Result::NOTHING;
++    CGUIMessage text(GUI_MSG_SET_TEXT, 0, 0, whole ? 1 : 0);
++    text.SetLabel(order.text);
++    return windows.SendMessage(text, WINDOW_DIALOG_KEYBOARD) ? Result::DONE : Result::NOTHING;
++  }
+   CGUIDialogNumeric* numeric = Numeric();
+   if (!numeric)
+     return Result::NOTHING;
+@@ -892,9 +935,13 @@ void CHadesWeb::Gather()
+   // what plays
+   CVariant now(CVariant::VariantTypeObject);
+   const bool plays = player->IsPlaying();
++  const uint64_t generation = plays ? player->PlaybackGeneration() : 0;
++  const int chapters = plays ? player->GetChapterCount() : 0;
+   now["s"] = !plays ? "none" : player->IsPaused() ? "pause" : "play";
+   if (plays)
+   {
++    const auto playback = std::to_string(generation);
++    now["playback"] = playback;
+     const CFileItem& item = g_application.CurrentFileItem();
+     std::string title, more;
+     if (item.HasPVRChannelInfoTag())
+@@ -929,7 +976,7 @@ void CHadesWeb::Gather()
+     const int64_t time = player->GetTime();
+     const float speed = player->IsPaused() ? 0.0f : player->GetPlaySpeed();
+     const int64_t expected = m_toldTime + static_cast<int64_t>(static_cast<float>(clock - m_toldAt) * m_toldSpeed);
+-    const std::string what = item.GetPath();
++    const std::string what = playback + "/" + item.GetPath();
+     if (what != m_toldWhat || speed != m_toldSpeed || std::abs(expected - time) > TIME_MAY_DIFFER)
+     {
+       m_toldWhat = what;
+@@ -942,7 +989,7 @@ void CHadesWeb::Gather()
+     now["speed"] = static_cast<double>(m_toldSpeed);
+     now["d"] = player->GetTotalTime();
+     now["seek"] = player->CanSeek();
+-    if (const int chapters = player->GetChapterCount(); chapters > 1)
++    if (chapters > 1)
+     {
+       now["chapters"] = chapters;
+       now["chapter"] = player->GetChapter();
+@@ -952,19 +999,18 @@ void CHadesWeb::Gather()
+   }
+   sections.emplace_back("now", Level::GUEST, JsonToTell(now));
+ 
+-  // ... and its chapters, for the bar of its time: where each one begins, in seconds, and its name
+-  const int chapters = plays ? player->GetChapterCount() : 0;
+-  if (const std::string of = std::to_string(chapters) + (chapters ? m_toldWhat : ""); of != m_marksOf)
++  // ... and its chapters, including a new playlist on the same disc.
++  if (m_chapters.Update(*player, generation, m_toldWhat, chapters, clock,
++                        chapters > 1 ? CServiceBroker::GetDataCacheCore().GetChapters() : nullptr))
+   {
+-    m_marksOf = of;
+     CVariant marks(CVariant::VariantTypeArray);
+-    for (int i = 1; chapters > 1 && i <= std::min(chapters, MOST_CHAPTERS); ++i)
++    size_t index = 0;
++    for (const auto& [name, start] : m_chapters.Shown())
+     {
+-      std::string name;
+-      player->GetChapterName(name, i);
+       CVariant mark(CVariant::VariantTypeArray);
+-      mark.push_back(player->GetChapterPos(i));
++      mark.push_back(start);
+       mark.push_back(HADESWEB::CleanName(name));
++      mark.push_back(m_chapters.Token(++index));
+       marks.push_back(std::move(mark));
+     }
+     m_marks = JsonToTell(marks);
+@@ -1045,7 +1091,12 @@ void CHadesWeb::Gather()
+     ask["head"] = CGUIInfoLabel::GetLabel(numeric ? "$INFO[Control.GetLabel(1)]" : "$INFO[Control.GetLabel(311)]",
+                                           numeric ? WINDOW_DIALOG_NUMERIC : WINDOW_DIALOG_KEYBOARD);
+     if (shown && !hidden)
++    {
++      const auto heading = ask["head"].asString();
++      if (!heading.empty() && heading == Text(137))
++        ask["search"] = true;
+       ask["text"] = generic->GetText();
++    }
+   }
+   m_asked = keyboard || numeric;
+   // (who may not write there is not told what it is about either)
+diff --git a/xbmc/network/hadesweb/HadesWeb.h b/xbmc/network/hadesweb/HadesWeb.h
+index 18d89668ada1900d2c0dd5ea0887ccc603acca97..17e35bd72f40bc7c8547eceee82968a8aa9f3061 100644
+--- a/xbmc/network/hadesweb/HadesWeb.h
++++ b/xbmc/network/hadesweb/HadesWeb.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "ChapterList.h"
+ #include "Orders.h"
+ #include "Service.h"
+ #include "interfaces/IAnnouncer.h"
+@@ -140,6 +141,6 @@ private:
+   int64_t m_toldAt{0};
+   float m_toldSpeed{0.0f};
+   std::string m_toldWhat;
+-  std::string m_marksOf; //!< whose m_marks are: what plays, and how many chapters it has
++  HADESWEB::CChapterList m_chapters;
+   std::string m_marks;
+ };
+diff --git a/xbmc/network/hadesweb/LibraryPage.h b/xbmc/network/hadesweb/LibraryPage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..142fddcbac5abddcbb9773938e0bfe4d40741560
+--- /dev/null
++++ b/xbmc/network/hadesweb/LibraryPage.h
+@@ -0,0 +1,85 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace HADESWEB
++{
++// Each position is a row count, never a path or a database identifier. The five searches
++// can fill a page at different rates. Resume each of them at its own first unconsumed row.
++struct LibraryPage
++{
++  enum Source
++  {
++    MOVIE,
++    SHOW,
++    EPISODE,
++    PLOT,
++    HOME,
++    SOURCES
++  };
++
++  static constexpr int ROW = 40;
++  static constexpr int CARDS = 2 * ROW;
++  static constexpr int LAST = 6000;
++  std::array<int, SOURCES> start{};
++
++  static std::optional<LibraryPage> Read(std::string_view name)
++  {
++    LibraryPage page;
++    if (name.empty())
++      return std::nullopt;
++    if (name == "0")
++      return page;
++    for (int& offset : page.start)
++    {
++      const auto size = name.find('.');
++      const auto part = name.substr(0, size);
++      const auto* end = part.data() + part.size();
++      const auto [last, error] = std::from_chars(part.data(), end, offset);
++      if (error != std::errc{} || last != end || offset < 0 || offset > LAST)
++        return std::nullopt;
++      if ((size == std::string_view::npos) != (&offset == &page.start.back()))
++        return std::nullopt;
++      name.remove_prefix(part.size() + (size != std::string_view::npos));
++    }
++    return page;
++  }
++
++  int Take(Source source, int shown) const
++  {
++    return std::max(0, std::min({ROW, LAST - start[source], CARDS - shown}));
++  }
++
++  void Advance(Source source, int taken, int asked)
++  {
++    start[source] = taken < asked ? LAST : start[source] + asked;
++  }
++
++  std::string Next() const
++  {
++    if (std::ranges::all_of(start, [](int n) { return n == LAST; }))
++      return {};
++    std::string next;
++    for (int n : start)
++    {
++      if (!next.empty())
++        next += '.';
++      next += std::to_string(n);
++    }
++    return next;
++  }
++};
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 4ed5ad3afa7489d881926008c413924be0916e96..eef56e3aa0713f6fc350f78d33731c64799db746 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -12,6 +12,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <charconv>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+@@ -58,12 +59,20 @@ enum class Op : uint8_t
+   HOME = 7,
+   OPTIONS = 8,
+   INFO = 9,
++  // Navigation without key translation. These have the same window rules as the remote keys.
++  NAV_UP = 10,
++  NAV_DOWN = 11,
++  NAV_LEFT = 12,
++  NAV_RIGHT = 13,
++  NAV_OK = 14,
++  NAV_BACK = 15,
+   PLAY_PAUSE = 16,
+   STOP = 17,
+   SEEK_BY = 18, //!< seconds, signed
+   SEEK_TO = 19, //!< the second
+   CHAPTER = 20, //!< 1: the next one; -1: the one before
+   PAUSE_TO = 21, //!< 1 paused, 0 playing: what the button of the page said, which is as good twice as once
++  JUMP = 22, //!< name: the playback generation, text: seekby, seekto or chapter followed by '/' and the number
+   VOLUME_BY = 32, //!< steps, signed
+   VOLUME_TO = 33, //!< in hundredths
+   MUTE = 34,
+@@ -109,6 +118,7 @@ enum class Op : uint8_t
+   FIND = 121,
+   FIND_THERE = 122, //!< in the add-ons, on the TV
+   CARD_ART = 123, //!< the wide picture of one
++  FIND_PAGE = 124, //!< search words and the positions returned by the previous search (LibraryPage.h)
+ 
+   // the picture
+   METERS = 128, //!< what the analyser measured: which graphs, in the last four bits, and the one that the page has
+@@ -259,12 +269,19 @@ inline constexpr std::array RULES{
+     Rule{Op::HOME, Level::REMOTE, Arg::NONE, Needs::WAY_OUT},
+     Rule{Op::OPTIONS, Level::REMOTE, Arg::NONE, Needs::PLACE},
+     Rule{Op::INFO, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::NAV_UP, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::NAV_DOWN, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::NAV_LEFT, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::NAV_RIGHT, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::NAV_OK, Level::REMOTE, Arg::NONE, Needs::PLACE},
++    Rule{Op::NAV_BACK, Level::REMOTE, Arg::NONE, Needs::WAY_OUT},
+     Rule{Op::PLAY_PAUSE, Level::GUEST, Arg::NONE, Needs::NOTHING},
+     Rule{Op::STOP, Level::REMOTE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::SEEK_BY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -DAY, DAY},
+     Rule{Op::SEEK_TO, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 7 * DAY},
+     Rule{Op::CHAPTER, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -1, 1},
+     Rule{Op::PAUSE_TO, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::JUMP, Level::REMOTE, Arg::NAMED, Needs::NOTHING},
+     Rule{Op::VOLUME_BY, Level::GUEST, Arg::NUMBER, Needs::NOTHING, -20, 20},
+     Rule{Op::VOLUME_TO, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, 100},
+     Rule{Op::MUTE, Level::GUEST, Arg::NONE, Needs::NOTHING},
+@@ -305,6 +322,7 @@ inline constexpr std::array RULES{
+     Rule{Op::QUEUE_PLAY, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+     Rule{Op::PROPOSAL, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -INT32_MAX, INT32_MAX},
+     Rule{Op::FIND, Level::GUEST, Arg::WORDS, Needs::NOTHING},
++    Rule{Op::FIND_PAGE, Level::GUEST, Arg::NAMED, Needs::NOTHING},
+     Rule{Op::FIND_THERE, Level::REMOTE, Arg::WORDS, Needs::PLACE},
+     Rule{Op::CARD_ART, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX}, // (0: what plays)
+ 
+@@ -523,6 +541,46 @@ inline std::optional<Order> ParseOrder(View message)
+   return order;
+ }
+ 
++struct Jump
++{
++  Op op;
++  int32_t number;
++};
++
++// The application thread checks the playback that the phone saw, even if no update has reached it yet.
++// Keep the original numeric orders for earlier remotes. A named jump cannot turn into another action.
++inline std::optional<Jump> JumpFor(const Order& order, uint64_t playback)
++{
++  if (order.op == Op::SEEK_TO || order.op == Op::SEEK_BY || order.op == Op::CHAPTER)
++    return Jump{order.op, order.number};
++  if (order.op != Op::JUMP || order.name != std::to_string(playback))
++    return std::nullopt;
++
++  const std::string_view text = order.text;
++  const size_t split = text.find('/');
++  if (split == std::string_view::npos)
++    return std::nullopt;
++  const auto kind = text.substr(0, split);
++  Op op;
++  if (kind == "seekby")
++    op = Op::SEEK_BY;
++  else if (kind == "seekto")
++    op = Op::SEEK_TO;
++  else if (kind == "chapter")
++    op = Op::CHAPTER;
++  else
++    return std::nullopt;
++
++  int32_t number = 0;
++  const auto* end = text.data() + text.size();
++  const auto [last, error] = std::from_chars(text.data() + split + 1, end, number);
++  const auto* rule = FindRule(static_cast<uint8_t>(op));
++  if (error != std::errc{} || last != end || !rule || number < rule->least || number > rule->most ||
++      (op == Op::CHAPTER && number == 0))
++    return std::nullopt;
++  return Jump{op, number};
++}
++
+ //! What Op::LIVE asks for, in its number
+ struct LiveAsk
+ {
+diff --git a/xbmc/network/hadesweb/WebLibrary.cpp b/xbmc/network/hadesweb/WebLibrary.cpp
+index 1d1009ecb99175dfb9b278cc90c63c94de8573ff..27e4bf18c72735da5e80f8858dede458eccb7952 100644
+--- a/xbmc/network/hadesweb/WebLibrary.cpp
++++ b/xbmc/network/hadesweb/WebLibrary.cpp
+@@ -9,6 +9,7 @@
+ #include "FileItem.h"
+ #include "FileItemList.h"
+ #include "GUIPassword.h"
++#include "LibraryPage.h"
+ #include "NextUp.h"
+ #include "Parts.h"
+ #include "PlayListPlayer.h"
+@@ -45,6 +46,7 @@
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
++#include "video/VideoDatabase.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoTag.h"
+ #include "video/VideoThumbLoader.h"
+@@ -70,8 +72,8 @@ namespace HADESWEB::PARTS
+ namespace
+ {
+ constexpr int MOST_ROWS = 24;
+-constexpr int MOST_IN_A_ROW = 40;
+-constexpr size_t MOST_KNOWN = 6000;
++constexpr int MOST_IN_A_ROW = LibraryPage::ROW;
++constexpr size_t MOST_KNOWN = LibraryPage::LAST;
+ constexpr size_t MOST_PROPOSALS = 10;
+ constexpr size_t MOST_OF_A_PHONE = 3;
+ 
+@@ -456,10 +458,19 @@ std::vector<Item> Favourites()
+   return out;
+ }
+ 
++//! The videos of who is signed in are behind the code of the TV, and nobody gave it there: nothing of them is told, as
++//! the Home of Hades does it. (Which sources are locked, the library of Kodi knows; playing one asks for the code)
++bool Locked()
++{
++  const auto profiles = CServiceBroker::GetSettingsComponent()->GetProfileManager();
++  return profiles->GetCurrentProfile().videoLocked() && !g_passwordManager.IsMasterLockUnlocked(false);
++}
++
+ void Rows(const CAnswer& answer)
+ {
++  const int profile = KODI::HOME::ActiveProfile();
+   CServiceBroker::GetJobManager()->Submit(
+-      [answer]
++      [answer, profile]
+       {
+         auto rows = std::make_shared<std::vector<Row>>();
+         Row going{Text(66348), List(Listed(MOVIES, Rules("movies", "inprogress", "true", "")))};
+@@ -471,8 +482,10 @@ void Rows(const CAnswer& answer)
+         rows->push_back({Text(20386), List("videodb://recentlyaddedmovies/")});
+         rows->push_back({Text(20387), List("videodb://recentlyaddedepisodes/")});
+         OnApplication(
+-            [rows, answer]
++            [rows, answer, profile]
+             {
++              if (Locked() || KODI::HOME::ActiveProfile() != profile)
++                return answer(CVariant(CVariant::VariantTypeArray));
+               LookAtHome();
+               rows->insert(rows->begin() + 1, g_home.begin(), g_home.end());
+               rows->insert(rows->begin() + 1, {Text(1036), Favourites()});
+@@ -494,39 +507,116 @@ void Rows(const CAnswer& answer)
+       CJob::PRIORITY_NORMAL);
+ }
+ 
+-void Look(const std::string& words, const CAnswer& answer)
++void Look(const std::string& words, const CAnswer& answer, std::optional<LibraryPage> page = std::nullopt)
+ {
+   if (words.size() < 2)
+     return answer(CVariant(CVariant::VariantTypeArray));
++  const int profile = KODI::HOME::ActiveProfile();
+   CServiceBroker::GetJobManager()->Submit(
+-      [answer, words]
++      [answer, words, profile, page]() mutable
+       {
+         auto found = std::make_shared<std::vector<Item>>();
+         std::set<std::string> have;
+-        const auto add = [&](const std::string& path)
++        const auto add = [&](const Item& item)
+         {
+-          for (const Item& item : List(path))
+-            if (have.insert(NameOf(*item)).second)
+-              found->push_back(item);
++          if (have.insert(NameOf(*item)).second)
++            found->push_back(item);
+         };
+-        add(Listed(MOVIES, Rules("movies", "title", "contains", words)));
+-        add(Listed(SHOWS, Rules("tvshows", "title", "contains", words)));
+-        add(Listed(EPISODES, Rules("episodes", "title", "contains", words)));
+-        add(Listed(MOVIES, Rules("movies", "plot", "contains", words)));
++        CVideoDatabase db;
++        const bool opened = page && db.Open();
++        if (page && !opened && std::ranges::any_of(page->start, [](int n) { return n != 0; }))
++          return answer(Result::BUSY);
++        bool failed = false;
++        int queries = 4; // A hidden page may use another of the four reads, never an unbounded scan.
++        const auto search = [&](LibraryPage::Source source, const char* path, const char* type,
++                                const char* field, const char* sort)
++        {
++          const std::string url = Listed(path, Rules(type, field, "contains", words));
++          if (!opened)
++          {
++            for (const Item& item : List(url))
++              add(item);
++            return;
++          }
++          while (queries > 0 && !failed)
++          {
++            const int take = page->Take(source, static_cast<int>(found->size()));
++            if (!take)
++              return;
++
++            // Keep Kodi's smart playlist matching, profile checks and movie version handling.
++            // Only these fixed sort columns and bounded integers enter the database filter.
++            CDatabase::Filter filter;
++            filter.order = sort;
++            filter.limit = StringUtils::Format("{},{}", page->start[source], take);
++            CFileItemList items;
++            --queries;
++            if (!db.GetItems(url, items, filter))
++            {
++              failed = true;
++              return;
++            }
++            // With an explicit Filter::limit, "total" counts this SQL page before source locks.
++            // Only the items left by Kodi may be shown. Advance over the hidden rows as well.
++            const int scanned = items.GetProperty("total").asInteger32(-1);
++            if (scanned < items.Size() || scanned > take)
++            {
++              failed = true;
++              return;
++            }
++            for (int i = 0; i < items.Size(); ++i)
++              add(items[i]);
++            page->Advance(source, scanned, take);
++            if (items.Size() || scanned < take)
++              return;
++          }
++        };
++        constexpr const char* movieOrder = "movie_view.idMovie, movie_view.videoVersionIdFile";
++        search(LibraryPage::MOVIE, MOVIES, "movies", "title", movieOrder);
++        search(LibraryPage::SHOW, SHOWS, "tvshows", "title", "tvshow_view.idShow");
++        search(LibraryPage::EPISODE, EPISODES, "episodes", "title", "episode_view.idEpisode");
++        search(LibraryPage::PLOT, MOVIES, "movies", "plot", movieOrder);
++        if (opened)
++          db.Close();
++        else
++          page.reset();
++        if (failed)
++          return answer(Result::BUSY);
+         OnApplication(
+-            [found, answer, words]
++            [found, answer, words, profile, page]() mutable
+             {
++              if (Locked() || KODI::HOME::ActiveProfile() != profile)
++                return answer(CVariant(CVariant::VariantTypeArray));
+               LookAtHome();
++              int skip = page ? page->start[LibraryPage::HOME] : 0;
++              const int take = page ? page->Take(LibraryPage::HOME, static_cast<int>(found->size()))
++                                    : MOST_ROWS * MOST_IN_A_ROW;
++              int taken = 0;
+               for (const Row& row : g_home)
+                 for (const Item& item : row.items)
+-                  if (StringUtils::Contains(Title(*item), words))
++                  if (taken < take && StringUtils::Contains(Title(*item), words))
++                  {
++                    if (skip > 0)
++                    {
++                      --skip;
++                      continue;
++                    }
+                     found->push_back(item);
++                    ++taken;
++                  }
+               CVariant out(CVariant::VariantTypeArray);
+               std::set<int> told;
+               for (const Item& item : *found)
+-                if (CVariant one = Brief(item); told.insert(static_cast<int>(one["id"].asInteger())).second && told.size() <= 80)
++                if (CVariant one = Brief(item); told.insert(static_cast<int>(one["id"].asInteger())).second &&
++                    told.size() <= LibraryPage::CARDS)
+                   out.push_back(std::move(one));
+-              answer(out);
++              if (!page)
++                return answer(out);
++              page->Advance(LibraryPage::HOME, taken, take);
++              CVariant result(CVariant::VariantTypeObject);
++              result["items"] = std::move(out);
++              result["next"] = page->Next();
++              answer(result);
+             });
+       },
+       CJob::PRIORITY_NORMAL);
+@@ -552,14 +642,6 @@ struct Played
+ };
+ Played g_played;
+ 
+-//! The videos of who is signed in are behind the code of the TV, and nobody gave it there: nothing of them is told, as
+-//! the Home of Hades does it. (Which sources are locked, the library of Kodi knows; playing one asks for the code)
+-bool Locked()
+-{
+-  const auto profiles = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+-  return profiles->GetCurrentProfile().videoLocked() && !g_passwordManager.IsMasterLockUnlocked(false);
+-}
+-
+ KODI::PLAYLIST::CPlayList& Queue()
+ {
+   return CServiceBroker::GetPlaylistPlayer().GetPlaylist(KODI::PLAYLIST::Id::TYPE_VIDEO);
+@@ -762,13 +844,19 @@ std::string CoverName(const CFileItem& item)
+ void Library(const Order& order, const CAnswer& answer)
+ {
+   if (Locked())
+-    return order.op == Op::ROWS || order.op == Op::FIND ? answer(CVariant(CVariant::VariantTypeArray)) : answer(Result::NOTHING);
++    return order.op == Op::ROWS || order.op == Op::FIND || order.op == Op::FIND_PAGE
++               ? answer(CVariant(CVariant::VariantTypeArray))
++               : answer(Result::NOTHING);
+   switch (order.op)
+   {
+     case Op::ROWS:
+       return Rows(answer);
+     case Op::FIND:
+       return Look(order.text, answer);
++    case Op::FIND_PAGE:
++      if (const auto page = LibraryPage::Read(order.name))
++        return Look(order.text, answer, page);
++      return answer(Result::NOTHING);
+     case Op::FIND_THERE:
+     {
+       // (in the add-ons that the profile chose for the search of Hades, on the TV)
+@@ -841,8 +929,10 @@ void TellLibrary(const Tell& tell)
+ {
+   LookAtHome();
+   CVariant next(CVariant::VariantTypeObject), items(CVariant::VariantTypeArray), asks(CVariant::VariantTypeArray);
++  next["pages"] = false;
+   if (!Locked())
+   {
++    next["pages"] = true;
+     auto& queue = Queue();
+     for (int i = NextAt(); i < queue.size() && static_cast<int>(items.size()) < MOST_IN_A_ROW; ++i)
+       items.push_back(Brief(queue[i]));

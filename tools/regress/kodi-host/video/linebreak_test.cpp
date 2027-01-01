@@ -15,7 +15,9 @@
 //   it has a single letter;
 // - a line with no letter written from right to left is measured as stored, never through VisualText(); a line with
 //   Hebrew is measured through it, and with this font, as wide in either order, wraps where the same line with Latin
-//   letters in place of the Hebrew ones does (the most letters that fit, found by halving).
+//   letters in place of the Hebrew ones does (the most letters that fit, found by halving);
+// - Thai, which has no spaces between its words: a line longer than the width ends where a syllable begins with one of
+//   the five leading vowels, if that fills half of it; without one, a vowel or a tone stays with its letter.
 #include "wrap_pieces.h"
 
 #include <cstdio>
@@ -220,6 +222,17 @@ int main(int argc, char** argv)
   Expect("Latin, at its spaces", U"hello world", 7, {U"hello", U"world"});
   Expect("Korean, at its spaces", U"한국어 텍스트", 8, {U"한국어", U"텍스트"});
   Expect("Japanese that fits stays on one line", U"今日は良い天気です。", 20, {U"今日は良い天気です。"});
+  Expect("Thai, cut where a syllable begins", U"จอหลักมีแต่ภาพยนตร์", 14, {U"จอหลักมี", U"แต่ภาพยนตร์"});
+  Expect("Thai, a leading vowel that is the first that does not fit", U"กำลังเล่น", 5, {U"กำลัง", U"เล่น"});
+  Expect("Thai, a leading vowel that would leave most of the line empty", U"กกเบราว์กนนนนนนน", 10,
+         {U"กกเบราว์กน", U"นนนนนน"});
+  Expect("Thai, a tone stays with its letter", U"กนนที่นนน", 5, {U"กนน", U"ที่นน", U"น"});
+  Expect("Thai, a leading vowel does not end a line", U"นเนนนน", 2, {U"น", U"เน", U"นน", U"น"});
+  Expect("Thai, leading vowels alone still make progress", U"เเเเเ", 3, {U"เเเ", U"เเ"});
+  Expect("Thai, the sign that repeats a word stays with it", U"นนนๆนน", 3, {U"นน", U"นๆน", U"น"});
+  Expect("Thai that fits is not cut", U"แต่ภาพยนตร์ แต่", 11, {U"แต่ภาพยนตร์", U"แต่"});
+  Expect("Thai, marks alone still make progress", U"่่่่", 2, {U"่่", U"่่"});
+  Expect("Latin, a word longer than the line, as before", U"abcdefgh", 3, {U"abc", U"def", U"gh"});
   Expect("Japanese, five letters a line", U"今日は良い天気です。", 10, {U"今日は良い", U"天気です。"});
 
   // a text with no letter of CJK wraps where it did before
@@ -247,7 +260,7 @@ int main(int argc, char** argv)
     Check(differ == 0, "a text without CJK wraps at its spaces only (" + std::to_string(differ) + " places differ)");
   }
   {
-    const std::u32string mixed = U"あいう。、「」ーっ字用ab ,()한1　";
+    const std::u32string mixed = U"あいう。、「」ーっ字用ab ,()한1　เแกนำี่ๆ";
     size_t lost = 0;
     size_t wide = 0;
     for (int n = 0; n < 20000; ++n)

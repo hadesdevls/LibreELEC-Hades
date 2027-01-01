@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades: "Your display" (the page of the first-start wizard and its button in System > Check this setup) and "Share my
-# results" of the LibreELEC settings add-on: hades_display.py (what an EDID says, where the TV's remote reaches the PC
-# over HDMI-CEC, what a projector or a choice of HDR sets and how another answer puts it back, the line to share and
-# that it holds no serial number, address or name of a network or of the PC) and the flow of hades_display_ui.py and
-# modules/display.py with stand-ins for Kodi (xbmc, xbmcgui, xbmcaddon, oe, log), on the EDIDs of an LG C5 read
-# direct and through a sound bar.
+# Hades: "Your display" (the page of the first-start wizard and its button in System > Check picture and sound) and
+# "Share my results" of the LibreELEC settings add-on: hades_display.py (what an EDID says, where the TV's remote
+# reaches the PC over HDMI-CEC, what a projector or a choice of HDR sets and how another answer puts it back, the line
+# to share and that it holds no serial number, address or name of a network or of the PC) and the flow of
+# hades_display_ui.py and modules/display.py with stand-ins for Kodi (xbmc, xbmcgui, xbmcaddon, oe, log), on the EDIDs
+# of an LG C5 read direct and through a sound bar.
 # usage: check_display_test.py <resources/lib of the add-on> <c5 direct EDID> <c5 through a sound bar EDID>
 import importlib
 import json

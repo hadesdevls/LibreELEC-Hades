@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <memory>
+#include <numbers>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -46,6 +48,11 @@ struct Environment
   bool video = true, full = true, discMenu = false, modal = false, modalClosing = false;
   int previous = 0, osd = 0, opens = 0, closes = 0, starts = 0, stops = 0, redraws = 0;
   int writes = 0, deinit = 0, frames = 0;
+  bool paused = false;
+  int raised = 0; //!< the voices, by a decibel
+  int tracks = 1; //!< of sound, that the video has
+  bool plays = true; //!< ... and one of them can be played
+  int changed = 0; //!< a setting, as the remedy says
   unsigned int now = 1000;
   int64_t at = 5000; //!< the place in the film, ms
   int wide = 1920; //!< the interface, in pixels
@@ -81,7 +88,78 @@ std::map<int, OverTheVideo*> others; //!< the other windows that are open, by th
 
 class CGUIDialogHadesScopes;
 struct CGUIDialog;
-struct CHadesPanelActions { static void Analyser(); };
+// (3.1) the sound: what HadesSound.h, its room and the remedies say, as the test has it
+namespace AE::SOUND
+{
+constexpr float SILENT_DB = -200.0f;
+constexpr size_t MOST_SPEAKERS = 2;
+} // namespace AE::SOUND
+namespace KODI::UTILS::REMEDY { enum class Kind { NONE, SETTING }; }
+namespace HADES_SOUND
+{
+enum class From { NOTHING, OUTPUT, COPY };
+enum class Told { NOTHING, COVERED, CLEAR };
+using Levels = std::array<float, 2>;
+struct Reading
+{
+  double at = 0.0;
+  Levels level{};
+};
+struct Shown
+{
+  From from = From::NOTHING;
+  int why = 0;
+  Reading now;
+  std::vector<int> speakers;
+  bool headphones = false;
+  struct Carried
+  {
+    std::vector<int> speakers;
+    Reading now;
+  };
+  Carried carried = {};
+} heard; //!< what is heard now
+Told told = Told::CLEAR; //!< ... and what is to be said of it
+double clock = 100.0;
+bool mixes = true; //!< Kodi has the voices in its hands
+Shown Take() { return heard; }
+Told Tell(const Shown&) { return told; }
+double Clock() { return clock; }
+struct Sentence { Told Next(Told now, double) { return now; } };
+std::string_view WhyNothing(int, int tracks, bool plays, bool paused)
+{
+  return !tracks ? "none" : !plays ? "unplayed" : paused ? "paused" : "waiting";
+}
+bool RaiseVoices()
+{
+  env.raised += mixes;
+  return mixes;
+}
+} // namespace HADES_SOUND
+struct Remedy
+{
+  KODI::UTILS::REMEDY::Kind kind;
+  std::string setting;
+} theRemedy{};
+struct CHadesPanelActions
+{
+  static void Analyser();
+  static Remedy SoundRemedy(const HADES_SOUND::Shown&) { return theRemedy; }
+  static void ChangeSetting(const std::string&) { ++env.changed; }
+};
+struct CGUIHadesRoomControl
+{
+  static constexpr float YAW = -0.55f, PITCH = 0.6f;
+  std::vector<int> seats{0, 1, 2};
+  std::optional<size_t> chosen;
+  float yaw = YAW, pitch = PITCH;
+  const std::vector<int>& Seats() const { return seats; }
+  std::optional<size_t> Chosen() const { return chosen; }
+  void Choose(std::optional<size_t> seat) { chosen = seat; }
+  float Yaw() const { return yaw; }
+  float Pitch() const { return pitch; }
+  void Turn(float aside, float down, float) { yaw = aside, pitch = down; }
+};
 struct CVariant
 {
   std::string text;
@@ -109,8 +187,13 @@ struct CSettings
 struct CApplicationPlayer
 {
   bool IsPlayingVideo() const { return env.video; }
+  bool IsPausedPlayback() const { return env.paused; }
+  bool IsPlaying() const { return env.video; }
+  int GetAudioStreamCount() const { return env.tracks; }
+  bool HasAudio() const { return env.tracks > 0 && env.plays; }
   bool IsInMenu() const { return env.discMenu; }
   int64_t GetTime() const { return env.at; }
+  int64_t GetTotalTime() const { return 123000; }
 };
 struct Services
 {
@@ -162,14 +245,22 @@ Services* GetWinSystem() { return &services; }
 namespace HADES_SCOPES
 {
 enum class State { WAITING, MEASURED, NO_COMPUTE, OWN_PLANE, STOPPED };
+struct Scale { bool percent = false; double topNits = 1000.0; };
 struct Shown
 {
   State state = State::WAITING;
   bool late = false;
-  struct Signal { bool operator==(const Signal&) const = default; } output;
-  struct Stats { bool valid = false; } outStats;
+  struct Signal { bool hdr = false; bool operator==(const Signal&) const = default; } input, output;
+  struct Stats { bool valid = false; } inStats, outStats;
+  Scale scale;
+  bool hasInput = false, displayMaps = false, lowLatency = false;
+  double limitNits = 0.0;
+  unsigned int measuredVideo = 0;
+  double measuredSeconds = -1.0;
   uint64_t generation = 0;
 } newest;
+unsigned int videoNumber = 1;
+unsigned int VideoNow() { return videoNumber; }
 struct Drawer
 {
   std::atomic<unsigned> m_for{0};
@@ -219,6 +310,7 @@ using namespace HADES_SCOPES;
 Services* Settings() { return &services; }
 CApplicationPlayer* Player() { return services.GetComponent<CApplicationPlayer>(); }
 unsigned int Now() { return env.now; }
+enum { TIME_FORMAT_H_MM_SS, TIME_FORMAT_MM_SS };
 namespace StringUtils
 {
 std::string Said(const std::string& s) { return s; }
@@ -226,9 +318,17 @@ std::string Said(const char* s) { return s; }
 std::string Said(int n) { return std::to_string(n); }
 std::string Format(std::string text, auto... args)
 {
+  // (a text of the interface is its number here, and has no place for them)
   for (const std::string& arg : {Said(args)...})
-    text.replace(text.find("{}"), 2, arg);
+    if (const size_t at = text.find("{}"); at != std::string::npos)
+      text.replace(at, 2, arg);
+    else
+      text += " " + arg;
   return text;
+}
+std::string SecondsToTimeString(long seconds, int form)
+{
+  return std::to_string(form) + ":" + std::to_string(seconds);
 }
 std::vector<std::string> Split(const std::string& text, char at)
 {
@@ -263,8 +363,8 @@ public:
 #include <scopedecl.inc>
   bool CanBeActivated() const;
   static constexpr const char* SETTING = "videoplayer.hadesscopes";
-  struct Picture { struct { void reset() {} } texture; } m_film, m_display, m_moved, m_stay, m_wave, m_cells, m_frame,
-      m_filmPeak, m_displayPeak, m_average, m_marks, m_arrow, m_dot;
+  struct Picture { int clears = 0; void Drop() { ++clears; } } m_film, m_display, m_moved, m_stay, m_wave, m_cells, m_frame,
+      m_filmPeak, m_displayPeak, m_average, m_marks, m_arrow, m_dot, m_disc, m_glow, m_heard;
   std::pair<int, int> m_frameSize;
   uint64_t m_wholeSerial = 0;
   Shown m_shown;
@@ -284,8 +384,33 @@ public:
   CGUIControl* GetControl(int id) { return &controls[id]; }
   CRect m_video{0.0f, 138.0f, 1920.0f, 942.0f};
   int words = 0;
-  void WordsBelow() { ++words; }
+  uint64_t wordsGeneration = 0;
+  void WordsBelow() { ++words; wordsGeneration = m_shown.generation; }
   void Take(const Shown& shown) { m_shown = shown; }
+  // (the sound: GUIDialogHadesScopesSound.cpp, its keys and its readings; what it draws is seen on the screen)
+  using From = HADES_SOUND::From;
+  using Told = HADES_SOUND::Told;
+  int soundWords = 0, bars = 0;
+  CGUIHadesRoomControl theRoom;
+  bool hasRoom = true;
+  CGUIHadesRoomControl* RoomNow() { return hasRoom ? &theRoom : nullptr; }
+  CGUIHadesRoomControl* RoomAt(int) { return RoomNow(); }
+  void SoundOpen(bool on)
+  {
+    if (std::exchange(m_soundOpen, on) != on)
+      m_sound = {};
+  }
+  void SoundMove();
+  void SoundStill() {}
+  void SoundBars() { ++bars; }
+  void SoundWords() { ++soundWords; }
+  bool SoundHold();
+  std::string_view SoundNothing(const HADES_SOUND::Shown& shown) const;
+  void SoundGoesOn();
+  bool SoundKey(const CAction& action);
+  void SoundOk();
+  void SoundRoom(bool in);
+  std::unique_ptr<int> m_still;
   void Words();
   void OnInitWindow();
   void OnDeinitWindow(int);
@@ -316,19 +441,90 @@ public:
   }
 #include <scopefields.inc>
 };
+using HADES_SOUND::From;
+using HADES_SOUND::Levels;
+using HADES_SOUND::Told;
 struct CGUIWindow
 {
   bool OnAction(const CAction&);
   bool OnBack(int);
 };
+// The card of the next episode and what is said of a paused video: neither is there while the analyser is
+struct CGUIDialogHadesNext { static bool OnPlayerAction(const CAction&) { return false; } };
+struct CGUIDialogHadesPause { static bool OnPlayerAction(const CAction&) { return false; } };
 struct CGUIWindowFullScreen : CGUIWindow
 {
   bool OnAction(const CAction&);
+  //! What Back does to the film, when the user asks for that (VideoBack.h): not while the analyser is there
+  bool Back(const CAction& what)
+  {
+    if (!stops || what.GetID() != ACTION_NAV_BACK)
+      return false;
+    ++stopped;
+    return true;
+  }
+  bool stops = false;
+  int stopped = 0;
   void ToggleOSD() { ++env.osd; }
   void TriggerOSD() { ++env.osd; }
 };
 
-std::array<float, 4> CGUIDialogHadesScopes::Around() const { return {env.bar, 0.0f, 138.0f, 942.0f}; }
+CGUIDialogHadesScopes::Canvas CGUIDialogHadesScopes::CanvasOf() const
+{
+  const float width = static_cast<float>(services.GetWidth());
+  const float height = static_cast<float>(services.GetHeight());
+  return {{0.0f, 0.0f, width, height}, height, 0.0f, height};
+}
+CGUIDialogHadesScopes::Area CGUIDialogHadesScopes::Around() const
+{
+  return {env.bar > 0.0f, 0.0f, 1080.0f, 138.0f, 942.0f};
+}
+// The projector already masks 140 rows on each side of a 2.40 screen. What
+// remains depends on its anchor and on the actual picture inside that screen.
+namespace
+{
+using Canvas = CGUIDialogHadesScopes::Canvas;
+constexpr Canvas CENTRED{{249, 140, 1671, 940}, 1080, 140, 940, true};
+constexpr Canvas TOP{{249, 0, 1671, 800}, 1080, 0, 800, true};
+constexpr Canvas BOTTOM{{249, 280, 1671, 1080}, 1080, 280, 1080, true};
+constexpr CRect FILM{0, 180, 1920, 900};
+using Area = CGUIDialogHadesScopes::Area;
+static_assert(CENTRED.Rows(FILM, 140, true) == Area{true, 0, 1080, 54, 1026});
+static_assert(CENTRED.Rows(FILM, 140, false).bottom == 1080);
+static_assert(TOP.Rows({}, 140, true).top == 189 && TOP.Rows({}, 140, false).bottom == 1080);
+static_assert(BOTTOM.Rows({}, 140, true).top == 0 && BOTTOM.Rows({}, 140, false).bottom == 891);
+constexpr Area NARROW{true, 252, 828, 252, 828};
+constexpr Area WARNING = NARROW.ForPlate(580, true);
+static_assert(NARROW.ForPlate(580, false) == NARROW);
+static_assert(WARNING.scale == 576.0f / 598.0f && Area::INNER + WARNING.extra == 48.0f);
+static_assert(WARNING.Plate(580, 48, 48, 1824).Height() >= 598.0f);
+static_assert(Area{false, 567, 1080, 567, 1080}.ForPlate(580, true).scale == 513.0f / 598.0f);
+static_assert(Area{true, 0, 652, 0, 652}.ForPlate(580, true).extra == 0.0f);
+constexpr auto PLATE_FIT = NARROW.Plate(580, 48, 48, 1824);
+static_assert(NARROW.Together(580) && PLATE_FIT.y1 == 252 && PLATE_FIT.y2 == 828);
+static_assert(Area::CONTENT - PLATE_FIT.Height() == 20 && Area::INNER == 26);
+static_assert(!NARROW.Together(400) && NARROW.Plate(400, 48, 48, 1824).y1 == 300);
+// A top plate starts below 210 on this 2.40 screen. Its midpoint crosses
+// 540, but a separate message still belongs below the plate.
+constexpr Area ANCHORED = TOP.Rows({}, 156, true);
+constexpr auto HIGH_PLATE = ANCHORED.Plate(580, 48, 48, 1824);
+static_assert(HIGH_PLATE.y1 > 258 && HIGH_PLATE.y2 < 839);
+static_assert(ANCHORED.Status(HIGH_PLATE.y1, HIGH_PLATE.Height(), false) == HIGH_PLATE.y2 + 14);
+constexpr Area LOW = BOTTOM.Rows({}, 156, false);
+constexpr auto LOW_PLATE = LOW.Plate(580, 48, 48, 1824);
+static_assert(LOW.Status(LOW_PLATE.y1, LOW_PLATE.Height(), false) == LOW_PLATE.y1 - 72);
+static_assert(LOW.Status(LOW_PLATE.y1, LOW_PLATE.Height(), true) == 32);
+constexpr Area CUSTOM = Area{true, 567, 1080, 567, 1080}.Fit(Area::MINIMUM);
+constexpr auto VISIBLE = CUSTOM.Seen(CUSTOM.Plate(580, 48, 48, 1824));
+static_assert(CUSTOM.scale == 513.0f / 576.0f && VISIBLE.y1 == 567 && VISIBLE.y2 == 1080);
+static_assert(NARROW.Fit(Area::MINIMUM).scale == 1 && ANCHORED.Fit(Area::MINIMUM).scale == 1);
+static_assert(Canvas::Across(100, 104, 1824) == 1);
+constexpr float ACROSS = Canvas::Across(100, 110, 1824);
+static_assert(ACROSS > 0.956f && ACROSS < 0.958f);
+constexpr Area ZOOMED = Area{true, 0, 1080, 0, 1080, 1, ACROSS}.Fit(Area::MINIMUM);
+static_assert(ZOOMED.scale == ACROSS && ZOOMED.bottom - ZOOMED.top > 1080);
+static_assert(Area{true, 567, 1080, 567, 1080, 1, ACROSS}.Fit(Area::MINIMUM).scale == CUSTOM.scale);
+} // namespace
 #include <scopeactions.inc>
 
 static int failures = 0;
@@ -337,6 +533,156 @@ void Check(bool cond, const char* label)
   std::printf("%s: %s\n", cond ? "ok" : "FAIL", label);
   if (!cond)
     ++failures;
+}
+
+// (3.1) The view of the sound, from where the film plays, a reading of it was taken and OK has raised the voices once: what
+// the keys do with its room, and the readings that are held
+template<class Act>
+void Sound(Act&& action)
+{
+  auto& d = *services.GetWindow<CGUIDialogHadesScopes>(WINDOW_DIALOG_HADES_SCOPES);
+  auto& now = HADES_SOUND::heard;
+  auto& room = d.theRoom;
+  const auto hear = [&](double at, float level)
+  {
+    now.now = {at, {level, level}};
+    d.FrameMove();
+  };
+  // what OK is for, while it plays
+  theRemedy = {KODI::UTILS::REMEDY::Kind::SETTING, "a setting"};
+  Check(action(ACTION_SELECT_ITEM) && env.changed == 1 && env.raised == 1, "where a setting is what helps, OK is of that one");
+  HADES_SOUND::told = Told::COVERED;
+  d.FrameMove();
+  hear(1.5, -20.0f);
+  Check(action(ACTION_SELECT_ITEM) && env.changed == 1 && env.raised == 2, "... unless the voices are covered now: those first");
+  HADES_SOUND::told = Told::CLEAR;
+  theRemedy = {};
+  now.from = From::COPY;
+  hear(1.6, -20.0f);
+  Check(action(ACTION_SELECT_ITEM) && env.raised == 2 && d.m_heldAt < 0, "what goes to a receiver is not in the hands of Kodi");
+  now.from = From::OUTPUT;
+  hear(1.7, -20.0f);
+
+  // a level goes up at once and comes down as an eye can follow
+  hear(2.0, -10.0f);
+  Check(d.m_fall[0] == -10.0f, "louder: at once");
+  hear(2.2, -60.0f);
+  Check(std::abs(d.m_fall[0] + 19.0f) < 0.01f, "softer: 45 dB in a second");
+  now.speakers = {1, 2, 3};
+  hear(2.4, -60.0f);
+  Check(d.m_fall[0] == -60.0f, "... and what fell of other speakers is not of these");
+
+  // one reading, what goes on against it, and the two of them, with the action for it
+  const int bars = d.bars;
+  CGUIDialogHadesScopes::Hold();
+  Check(d.m_heldAt == env.at && d.m_heldLength == 123000 && d.m_soundHeld && d.m_soundHeld->now.at == 2.4, "what is heard now is held");
+  hear(5.0, -5.0f);
+  Check(d.m_sound.now.at == 2.4 && d.m_fall[0] == -60.0f && d.m_soundNext.now.at == 5.0, "... and what comes after it waits");
+  env.at = 8000;
+  CGUIDialogHadesScopes::Hold();
+  Check(d.m_heldAt < 0 && !d.m_soundHeld && d.m_other && d.m_other->at == 5000 && d.m_other->sound.now.at == 2.4 && d.m_other->heard[0] == -60.0f,
+        "what goes on is seen against it");
+  Check(d.m_sound.now.at == 5.0 && d.m_fall[0] == -5.0f && d.bars > bars, "... from what was heard last, at once");
+  hear(6.0, -7.0f);
+  Check(d.m_sound.now.at == 6.0 && d.m_other && d.m_other->sound.now.at == 2.4, "... and it goes on");
+  CGUIDialogHadesScopes::Hold();
+  hear(7.0, -8.0f);
+  Check(d.m_heldAt == 8000 && d.m_other && d.m_sound.now.at == 6.0 && d.m_other->sound.now.at == 2.4, "the two of them");
+  ++videoNumber;
+  d.FrameMove();
+  Check(d.m_heldAt == 8000 && d.m_other, "that nothing of the picture lets go");
+  --videoNumber;
+  CGUIDialogHadesScopes::Hold();
+  Check(d.m_heldAt < 0 && !d.m_other && !d.m_soundHeld && d.m_sound.now.at == 7.0, "none again");
+
+  // paused, OK is of the readings, and nothing new is heard: what the film says after it is what is seen against the first one
+  env.paused = true;
+  d.FrameMove();
+  hear(7.1, -9.0f);
+  Check(d.m_sound.now.at == 7.0, "what is heard last stays while the film is paused");
+  const int before = env.raised;
+  Check(action(ACTION_SELECT_ITEM) && d.m_soundHeld && env.raised == before, "paused, OK holds it");
+  hear(7.1, -9.0f);
+  hear(30.0, -11.0f); // (a step, or a seek, while it is paused)
+  Check(d.m_soundNext.now.at == 7.1, "... and the first that is heard after it is the one that comes next");
+  Check(action(ACTION_SELECT_ITEM) && d.m_other && d.m_other->sound.now.at == 7.0 && d.m_sound.now.at == 7.1, "... against it");
+  Check(action(ACTION_SELECT_ITEM) && d.m_soundHeld && d.m_other && action(ACTION_SELECT_ITEM) && !d.m_other && d.m_heldAt < 0, "and as it was");
+  env.paused = false;
+  d.FrameMove();
+  // while there is a reading, OK is of it as the film plays too, and says so: a remote control has no other key for it
+  CGUIDialogHadesScopes::Hold();
+  const auto ok = [&d] { return d.ReadingPill().find("    OK: ") != std::string::npos; };
+  Check(d.m_soundHeld && ok() && action(ACTION_SELECT_ITEM) && d.m_other && d.m_heldAt < 0 && ok(), "it plays, one is held: OK goes to what is heard against it");
+  Check(action(ACTION_SELECT_ITEM) && d.m_soundHeld && d.m_other && ok() && action(ACTION_SELECT_ITEM) && !d.m_other && d.m_heldAt < 0 && env.raised == before &&
+            d.ReadingPill().empty(),
+        "... to the two of them, and to none, and the voices are as they were");
+  now = {};
+  d.FrameMove();
+  CGUIDialogHadesScopes::Hold();
+  Check(d.m_heldAt < 0 && !d.m_soundHeld, "where nothing is heard there is nothing to hold");
+  // and why nothing is heard is said again when it is another thing, though what is measured is the same: nothing
+  const auto says = [&d](const char* why)
+  {
+    HADES_SOUND::clock += 0.1;
+    d.m_wordsAt = env.now;
+    d.m_wordsDue = false;
+    const int told = d.soundWords;
+    d.FrameMove();
+    return std::pair(d.m_soundNothing == why, d.soundWords != told);
+  };
+  d.m_soundSince = HADES_SOUND::clock;
+  Check(says("").first, "the first of it takes a moment: nobody is told to wait");
+  HADES_SOUND::clock += 2.0;
+  Check(says("waiting") == std::pair(true, true), "... until it takes more than that");
+  Check(!says("waiting").second, "... and says it once");
+  env.paused = true;
+  d.FrameMove();
+  Check(says("paused") == std::pair(true, true), "the film is paused");
+  env.paused = false;
+  d.FrameMove();
+  env.plays = false;
+  Check(says("unplayed") == std::pair(true, true), "another film, whose track cannot be played");
+  env.tracks = 0;
+  Check(says("none") == std::pair(true, true), "another one, without sound");
+  env.tracks = 1;
+  env.plays = true;
+  now = {From::OUTPUT, 0, {9.0, {-20.0f, -20.0f}}, {1, 2}};
+  d.FrameMove();
+
+  // the room, that is large: up goes into it; its arrows turn it and OK goes round its speakers; back and down come out
+  const auto keep = d.m_size;
+  d.m_size = CGUIDialogHadesScopes::Size::NORMAL;
+  Check(action(ACTION_MOVE_UP) && d.m_size == CGUIDialogHadesScopes::Size::LARGE && !d.m_inRoom, "larger first");
+  Check(action(ACTION_MOVE_UP) && d.m_inRoom && room.yaw == room.YAW, "then in the room");
+  Check(action(ACTION_MOVE_RIGHT) && room.yaw > room.YAW && d.m_view == CGUIDialogHadesScopes::View::SOUND, "aside turns it");
+  Check(action(ACTION_MOVE_LEFT) && std::abs(room.yaw - room.YAW) < 1e-5f, "... and back");
+  Check(action(ACTION_MOVE_UP) && room.pitch > 0.9f && action(ACTION_MOVE_UP) && room.pitch > 1.5f && room.yaw == 0.0f, "up looks from higher, until it is from above, with the screen at the top");
+  Check(action(ACTION_MOVE_UP) && room.pitch > 1.5f, "... and no further");
+  const int voices = env.raised;
+  Check(action(ACTION_SELECT_ITEM) && room.chosen == 0u && action(ACTION_SELECT_ITEM) && room.chosen == 1u && env.raised == voices, "OK goes to the next speaker");
+  Check(action(ACTION_SELECT_ITEM) && room.chosen == 2u && action(ACTION_SELECT_ITEM) && !room.chosen, "... round them");
+  action(ACTION_SELECT_ITEM);
+  Check(CGUIDialogHadesScopes::Dismiss(true) && !d.m_inRoom && !d.m_closing && !room.chosen && room.yaw == room.YAW && room.pitch == room.PITCH,
+        "back comes out of the room, that is as it was, and closes nothing");
+  action(ACTION_MOVE_UP);
+  for (int i = 0; i < 3 && d.m_inRoom; ++i)
+    action(ACTION_MOVE_DOWN);
+  Check(!d.m_inRoom && d.m_size == CGUIDialogHadesScopes::Size::LARGE, "down from the lowest comes out too");
+  Check(action(ACTION_MOVE_DOWN) && d.m_size == CGUIDialogHadesScopes::Size::NORMAL, "... and then it is smaller");
+  d.m_size = CGUIDialogHadesScopes::Size::LARGE;
+  d.hasRoom = false;
+  Check(action(ACTION_MOVE_UP) && !d.m_inRoom, "where it cannot be drawn there is none to go into");
+  d.hasRoom = true;
+  action(ACTION_MOVE_UP);
+  room.seats.clear();
+  Check(action(ACTION_MOVE_LEFT) && !d.m_inRoom && d.m_view != CGUIDialogHadesScopes::View::SOUND, "... nor to stay in with nobody there");
+  room.seats = {0, 1, 2};
+  d.SetView(CGUIDialogHadesScopes::View::SOUND);
+  d.m_size = keep;
+  d.FrameMove();
+  CGUIDialogHadesScopes::Hold();
+  Check(d.m_soundHeld.has_value(), "held once more");
+  env.raised = 0;
 }
 
 int main()
@@ -385,6 +731,11 @@ int main()
     return taken && env.previous == 0 && d.m_closing && env.closes == 1;
   };
   Check(back(ACTION_NAV_BACK), "back dismisses without leaving video");
+  full.stops = true;
+  Check(back(ACTION_NAV_BACK) && full.stopped == 0, "a Back that stops the film closes the analyser first");
+  d.Finish();
+  Check(action(ACTION_NAV_BACK) && full.stopped == 1, "the next one stops the film");
+  full.stops = false;
   Check(back(ACTION_PREVIOUS_MENU), "previous menu dismisses without leaving video");
   Check(back(ACTION_SHOW_GUI), "escape dismisses without leaving video");
   Check(action(ACTION_SHOW_GUI) && !env.previous && env.closes == 1, "repeat during fade stays in video");
@@ -427,19 +778,19 @@ int main()
         "closed, every key is the video's");
   toggle();
   std::string seen;
-  for (int i = 0; i < 6; ++i)
+  for (int i = 0; i < 7; ++i)
   {
     Check(action(i % 2 ? ACTION_MOVE_RIGHT : ACTION_STEP_FORWARD), "right: the next view");
     seen += view() + (view() == "wave" ? "/" + mode() : "") + " ";
   }
-  Check(seen == "wave/rgb wave/apart colours film all light ", "right goes round the views");
+  Check(seen == "wave/rgb wave/apart colours film all sound light ", "right goes round the views");
   seen.clear();
-  for (int i = 0; i < 6; ++i)
+  for (int i = 0; i < 7; ++i)
   {
     Check(action(i % 2 ? ACTION_MOVE_LEFT : ACTION_STEP_BACK), "left: the view before");
     seen += view() + (view() == "wave" ? "/" + mode() : "") + " ";
   }
-  Check(seen == "all film colours wave/apart wave/rgb light ", "left goes round them the other way");
+  Check(seen == "sound all film colours wave/apart wave/rgb light ", "left goes round them the other way");
   Check(action(ACTION_BIG_STEP_FORWARD) && size() == "large" && action(ACTION_MOVE_UP) && size() == "large",
         "up: larger, up to the largest");
   Check(action(ACTION_BIG_STEP_BACK) && size() == "normal" && action(ACTION_CHAPTER_OR_SCENE_OR_BIG_STEP_BACK) &&
@@ -468,6 +819,7 @@ int main()
   toggle();
   action(ACTION_STEP_BACK);
   action(ACTION_STEP_BACK);
+  action(ACTION_STEP_BACK);
   action(ACTION_BIG_STEP_FORWARD);
   action(ACTION_SELECT_ITEM);
   d.Close(true);
@@ -490,7 +842,7 @@ int main()
   // ---- the commands
   reset();
   auto attempt = [&]() {
-    for (const char* key : {"", "open", "light", "colours", "film", "all", "luma", "rgb", "parade", "close"})
+    for (const char* key : {"", "open", "light", "colours", "film", "all", "luma", "rgb", "parade", "sound", "close"})
       command(key);
     return off() && env.starts == 0 && env.redraws == 0 && env.closes == 0;
   };
@@ -523,7 +875,7 @@ int main()
   command("light");
   Check(env.opens == 1 && env.starts == 1 && !env.redraws && env.writes == before, "open and same view have no extra work");
   for (const auto& [name, shows, how] : {std::array{"rgb", "wave", "rgb"}, {"luma", "wave", "luma"}, {"parade", "wave", "apart"},
-                                         {"colours", "colours", "rgb"}, {"film", "film", "rgb"}, {"all", "all", "rgb"}})
+                                         {"colours", "colours", "rgb"}, {"film", "film", "rgb"}, {"all", "all", "rgb"}, {"sound", "sound", "rgb"}})
   {
     command(name);
     Check(view() == shows && mode() == how && env.opens == 1, "a command goes to its view");
@@ -560,6 +912,11 @@ int main()
   Check(state() == "separate-plane", "video on another plane has nothing measured");
   measure(State::STOPPED, false, false);
   Check(state() == "stopped", "cost stop differs from a closed dialog");
+  env.paused = true;
+  d.FrameMove();
+  Check(d.props["hades.scopes.paused"] == "yes" && state() == "stopped", "pause is visible even after sampling stops");
+  env.paused = false;
+  d.FrameMove();
   measure(State::MEASURED, false, false);
   Check(state() == "waiting", "a pass without a picture is not a measurement");
   env.modal = true;
@@ -610,6 +967,147 @@ int main()
   command("light");
   d.FrameMove();
   Check(view() == "light" && !arranged(9000), "a view without the film is not arranged for its place");
+
+  reset();
+  env.paused = true;
+  command("light");
+  Check(d.props["hades.scopes.paused"] == "yes", "opening on a paused video needs no measurement");
+  d.Close(true);
+  Check(d.props["hades.scopes.paused"].empty(), "closing releases the pause indicator");
+
+  // Hold a measured position, not the player clock. Sampling must still run.
+  reset();
+  command("film");
+  newest.measuredVideo = videoNumber;
+  const auto hold = [&] { command("hold"); };
+  measure(State::MEASURED, true, false);
+  hold();
+  Check(d.m_heldAt < 0, "an untimed reading cannot be held");
+  newest.measuredSeconds = 3.125;
+  measure(State::MEASURED, true, false);
+  env.discMenu = true;
+  hold();
+  Check(d.m_heldAt < 0, "disc menu keeps the hold action");
+  env.discMenu = false;
+  if (d.m_heldAt >= 0)
+    hold();
+  env.modal = env.modalClosing = true;
+  hold();
+  Check(d.m_heldAt < 0, "closing modal keeps the hold action");
+  env.modal = env.modalClosing = false;
+  if (d.m_heldAt >= 0)
+    hold();
+  const auto clears = d.m_marks.clears;
+  d.m_paint = true;
+  hold();
+  Check(d.m_heldAt == 3125 && d.m_heldLength == 123000 && !d.Paints() && d.m_marks.clears == clears + 1,
+        "hold follows the measurement and drops its clipping mask");
+  newest.measuredSeconds = 6.75;
+  measure(State::MEASURED, true, false);
+  Check(d.m_shown.measuredSeconds == 3.125 && running() && env.starts == 1 && !env.stops,
+        "new readings leave the held graph intact");
+  before = env.writes;
+  said = d.words;
+  env.paused = true;
+  d.m_changed = false;
+  d.FrameMove();
+  Check(d.props["hades.scopes.paused"] == "yes" && d.m_changed && d.m_heldAt == 3125,
+        "pause updates the icon without releasing the graph");
+  d.m_changed = false;
+  d.FrameMove();
+  Check(!d.m_changed && d.words == said && env.writes == before + 1,
+        "an unchanged pause adds no redraw, text or property write");
+  env.paused = false;
+  d.FrameMove();
+  Check(d.props["hades.scopes.paused"].empty() && d.m_changed && d.m_heldAt == 3125 &&
+            d.m_shown.measuredSeconds == 3.125 && !d.Paints() && d.words == said && env.writes == before + 2,
+        "resuming clears the icon but keeps the held reading");
+  hold();
+  d.FrameMove();
+  Check(d.m_heldAt < 0 && d.m_other && d.m_other->at == 3125 && d.m_shown.measuredSeconds == 6.75 && !d.Paints(),
+        "the next one is the latest sample, against the one that was held");
+  hold();
+  hold();
+  Check(d.m_heldAt < 0 && !d.m_other && d.Paints(), "and none is held in the end");
+  hold();
+  ++videoNumber;
+  d.FrameMove();
+  Check(d.m_heldAt < 0 && d.m_shown.state == State::WAITING, "a new film releases the previous graph");
+  newest.measuredSeconds = 7.0;
+  measure(State::MEASURED, true, false);
+  hold();
+  Check(d.m_heldAt < 0, "a stale reading cannot be held");
+  // (3.1) OK, that every remote control has: the limits marked, the reading held, and as before
+  reset();
+  toggle();
+  newest.measuredVideo = videoNumber;
+  newest.measuredSeconds = 9.5;
+  d.m_paint = false;
+  d.m_size = Size::NORMAL;
+  measure(State::MEASURED, true, false);
+  Check(action(ACTION_SELECT_ITEM) && d.m_paint && d.m_heldAt < 0, "OK marks the limits first");
+  Check(action(ACTION_SELECT_ITEM) && !d.m_paint && d.m_heldAt == 9500 && !d.Paints(), "OK again holds the reading, with no marks");
+  // (3.1) ... then what goes on against it, then the two of them held, and as before
+  newest.measuredSeconds = 12.0;
+  measure(State::MEASURED, true, false);
+  Check(d.m_shown.measuredSeconds == 9.5, "the one that is held stays");
+  Check(action(ACTION_SELECT_ITEM) && d.m_heldAt < 0 && d.m_other && d.m_other->at == 9500 && d.m_other->shown.measuredSeconds == 9.5,
+        "OK once more: it is the other one, and the film goes on against it");
+  newest.measuredSeconds = 12.5;
+  measure(State::MEASURED, true, false);
+  Check(d.m_shown.measuredSeconds == 12.5 && !d.Paints(), "... with no marks over the picture");
+  d.m_paint = true;
+  Check(!d.Paints(), "... whatever was chosen of them");
+  d.m_paint = false;
+  Check(action(ACTION_SELECT_ITEM) && d.m_heldAt == 12500 && d.m_other && d.m_other->at == 9500, "again: the two of them stand still");
+  newest.measuredSeconds = 14.0;
+  measure(State::MEASURED, true, false);
+  Check(d.m_shown.measuredSeconds == 12.5, "... both");
+  Check(action(ACTION_SELECT_ITEM) && !d.m_paint && d.m_heldAt < 0 && !d.m_other, "and once more: as it was");
+  action(ACTION_SELECT_ITEM), action(ACTION_SELECT_ITEM), action(ACTION_SELECT_ITEM);
+  Check(d.m_other != nullptr, "compared again");
+  command("colours");
+  Check(!d.m_other && d.m_heldAt < 0, "another view begins without them");
+  command("light");
+  action(ACTION_SELECT_ITEM), action(ACTION_SELECT_ITEM), action(ACTION_SELECT_ITEM);
+  ++videoNumber;
+  d.FrameMove();
+  Check(!d.m_other && d.m_heldAt < 0, "... and so does another film");
+  newest.measuredVideo = videoNumber;
+  newest.measuredSeconds = 9.5;
+  measure(State::MEASURED, true, false);
+  d.m_paint = true;
+  ++videoNumber;
+  Check(action(ACTION_SELECT_ITEM) && !d.m_paint && d.m_heldAt < 0, "with nothing to hold, OK takes the marks off");
+  d.m_paint = false;
+
+  // (3.1) The sound: OK makes the voices louder, and nothing of the picture is marked or held
+  newest.measuredVideo = videoNumber;
+  measure(State::MEASURED, true, false);
+  command("sound");
+  d.FrameMove();
+  Check(view() == "sound" && d.m_soundOpen, "the view of the sound listens");
+  int told = d.words, heard = d.soundWords;
+  d.Words();
+  Check(d.words == told && d.soundWords == heard + 1, "... and says the words of the sound, not those of the picture");
+  d.m_paint = true;
+  env.raised = 0;
+  HADES_SOUND::heard = {From::OUTPUT, 0, {1.0, {-20.0f, -30.0f}}, {1, 2}};
+  d.FrameMove();
+  Check(action(ACTION_SELECT_ITEM) && env.raised == 1 && d.m_paint && d.m_heldAt < 0 && !d.Paints(),
+        "OK there is of the voices: no mark over the picture, and none is lost");
+  Sound(action);
+  d.m_paint = true;
+  command("light");
+  d.FrameMove();
+  Check(!d.m_soundHeld && !d.m_other && d.Paints(), "what was held of the sound is let go with its view");
+  Check(!env.raised && action(ACTION_SELECT_ITEM) && !env.raised, "back at the light, OK is of the picture");
+  d.m_paint = false;
+  d.m_heldAt = -1;
+  command("sound");
+  d.FrameMove();
+  d.Close(true);
+  Check(!d.m_soundOpen, "closed, nothing listens any more");
 
   // (3.0) A phone can look at it too, with the dialog or without it: one engine, let go with the last of them.
   reset();
@@ -789,6 +1287,66 @@ int main()
   d.Finish();
   toggle();
   Check(size() == "small" && d.Corner() == 1 && drawn(), "opened beside the settings, it has its corner from the start");
+  reset();
+
+  // A held reading owns its labels until the first live plot replaces it.
+  command("light");
+  newest.measuredVideo = videoNumber;
+  newest.measuredSeconds = 10.125;
+  measure(State::MEASURED, true, false);
+  hold();
+  env.now += 100;
+  env.at = 93000;
+  newest.measuredSeconds = 93.0;
+  measure(State::MEASURED, true, false);
+  Check(d.m_heldAt == 10125 && d.wordsGeneration == 1 && d.m_shown.generation == 1,
+        "the held time and labels stay with their plot across a seek");
+  hold();
+  d.FrameMove();
+  Check(d.m_heldAt < 0 && d.m_shown.generation == 2 && d.wordsGeneration == 2,
+        "the first live plot after hold takes its own labels immediately");
+
+  // Check one difference at a time, well inside the interval between numeric updates.
+  const auto relabels = [&](Shown from, Shown to)
+  {
+    reset();
+    command("light");
+    newest = from;
+    newest.generation = 0;
+    measure(State::MEASURED, true, false);
+    env.now += 100;
+    newest = to;
+    newest.generation = 1;
+    measure(State::MEASURED, true, false);
+    return d.m_shown.generation == 2 && d.wordsGeneration == 2;
+  };
+  const Shown plain;
+  Shown raised;
+  raised.scale.topNits = 4000.0;
+  Check(relabels(plain, raised), "a taller scale moves its labels with its ticks");
+  Shown percent;
+  percent.scale.percent = true;
+  Check(relabels(percent, plain), "a change of scale unit updates the title with the plot");
+  Shown tvLed;
+  tvLed.displayMaps = true;
+  Check(relabels(plain, tvLed), "TV-led output removes screen figures with the first plot");
+  Shown lowLatency = tvLed;
+  lowLatency.lowLatency = true;
+  Check(relabels(tvLed, lowLatency), "low-latency output labels its own readings right away");
+  Shown target;
+  target.limitNits = 650.0;
+  Check(relabels(plain, target), "a new display limit moves its label with the line");
+  Shown source;
+  source.hasInput = source.inStats.valid = true;
+  Check(relabels(plain, source), "input figures appear with a measured input");
+  Shown hdr = source;
+  hdr.input.hdr = true;
+  Check(relabels(source, hdr), "a new film transfer keeps the right unit with the same output");
+  Shown next;
+  next.measuredVideo = 2;
+  Check(relabels(plain, next), "a new video does not inherit labels from the previous one");
+  measure(State::MEASURED, false, false);
+  Check(state() == "waiting", "an invalid sample removes the measured label at once");
   reset();
   std::printf("SCOPEACTIONS %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;

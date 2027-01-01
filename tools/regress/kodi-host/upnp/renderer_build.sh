@@ -4,6 +4,7 @@
 #
 # renderer_build.sh lib <kodi tree> <archive> <jobs>: Kodi's Neptune and Platinum, but Platinum's controller
 # renderer_build.sh test <kodi tree> <folder> <archive> <g++ and its options...>: renderer_test.cpp with Kodi's player
+# renderer_build.sh subscription <the same>: subscription_test.cpp with the control point of the tree, not the archive's
 set -e
 H=$(cd "$(dirname "$0")" && pwd) what=$1 T=$2
 U=${UPNP:-$T/lib/libUPnP}
@@ -23,6 +24,14 @@ if [ "$what" = lib ]; then
 fi
 D=$3 A=$4
 shift 4
+if [ "$what" = subscription ]; then
+  # (the archive has no sanitizers, and what is freed is read in these two; a mutant's tree has only the one it changes)
+  C=lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp
+  if [ -f "$T/$C" ]; then C=$T/$C; else C=$U/Platinum/Source/Core/PltCtrlPoint.cpp; fi
+  "$@" -Wno-unused-parameter -fno-access-control -DTARGET_POSIX -DTARGET_LINUX -DNPT_CONFIG_ENABLE_LOGGING $I "$H/subscription_test.cpp" \
+    -w "$C" "$U/Platinum/Source/Core/PltEvent.cpp" "$A" -pthread -o "$D/t"
+  exit
+fi
 mkdir -p "$D/inc" "$D/src"
 # (beside each other, without the headers of their folder, which these stand for)
 cp "$T"/xbmc/network/upnp/UPnPPlayer.{cpp,h} "$T/xbmc/network/upnp/UPnPPlayerController.h" "$D/src/"

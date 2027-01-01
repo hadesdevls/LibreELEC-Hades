@@ -57,10 +57,11 @@ Want Views(WaveMode mode = WaveMode::LUMA)
   return want;
 }
 
-auto Frame(int level, double second = 1.0, unsigned int video = 1)
+auto Frame(const CDrawer& drawer, int level, double second = 1.0, unsigned int video = 1)
 {
   auto job = std::make_unique<std::pair<Pass, Context>>();
   auto& frame = job->first;
+  job->second.recovery = drawer.Recovery();
   job->second.seconds = second;
   job->second.video = video;
   frame.output = ParamsOf(job->second.output, 1, 1, 0.0);
@@ -108,6 +109,7 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
     }
     auto job = std::make_unique<std::pair<Pass, Context>>();
     auto& c = job->second;
+    c.recovery = drawer.Recovery();
     c.seconds = 100.0 + sample;
     c.video = 7;
     c.clippingPending = edges.Pending(upper.Now(), lower.Now(), full, full, full);
@@ -147,8 +149,8 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
     else
       Check(!shown.clippingPending && shown.anyMarks && shown.videoY1 == bars &&
                 shown.videoY2 == height - bars && shown.outStats.lowPercent == 12.5 &&
-                shown.outStats.highPercent == 6.25 && Marked(shown.drawn->marks, 6) && !Marked(shown.drawn->marks, 128) && Marked(shown.drawn->marks, 252),
-            "real shadows and highlights in the confirmed picture");
+                shown.outStats.highPercent == 6.25 && !Marked(shown.drawn->marks, 6) && !Marked(shown.drawn->marks, 128) && Marked(shown.drawn->marks, 252),
+            "the highlights of the confirmed picture marked, and not its shadows");
   }
   const BARS::Rect zoomed{0, bars, 3840, height - bars};
   const BARS::Rect enlarged{0, -500, 3840, 2660};
@@ -181,13 +183,13 @@ void CheckEdges(CDrawer& drawer, Shown& shown)
 // (3.0) Somebody afar looks: numbers for them, and nothing drawn for a dialog that is not there
 template<class Told> void expectWants(CDrawer& drawer, const Told& told)
 {
-  drawer.Post(Frame(690));
+  drawer.Post(Frame(drawer, 690));
   Await(idle);
   told();
   int started = 0;
   for (; drawer.AfarWants() && started < 10; ++started)
     drawer.AfarStarted();
-  drawer.Post(Frame(691));
+  drawer.Post(Frame(drawer, 691));
   Await(idle);
   const bool before = drawer.AfarWants();
   Check(started == 3 && !before && told() && drawer.AfarWants(), "three on their way at most, until one is taken");
@@ -202,7 +204,7 @@ void CheckAfar(Service& service, Shown& shown)
   const auto changed = [&] { return drawer.Take(shown, shown.generation); };
   const auto run = [&](int code, bool small)
   {
-    auto job = Frame(code);
+    auto job = Frame(drawer, code);
     if (small)
       job->first.small[0] = {2, 1, {0xFF000000, 0xFFFFFFFF}};
     job->second.y1 = 138.0f;
@@ -232,7 +234,7 @@ void CheckAfar(Service& service, Shown& shown)
         "the small picture, once");
   const auto limits = [&](bool pending, bool mapped, bool lowLatency)
   {
-    auto job = Frame(CODES - 1);
+    auto job = Frame(drawer, CODES - 1);
     job->first.small[0] = {2, 1, {0xFF000000, 0xFFFFFFFF}};
     job->second.clippingPending = pending;
     job->second.displayMaps = mapped;
@@ -249,12 +251,21 @@ void CheckAfar(Service& service, Shown& shown)
   Check(limits(true, false, false).empty(), "and nothing of it while the black bars are looked for");
   Check(limits(false, true, false).empty() && !limits(false, true, true).empty(),
         "nor where the display maps the picture; but in Low-Latency, that Hades maps");
+  auto delayed = Frame(drawer, 700);
   drawer.Late(true);
   Check(told() && afar.shown.late && afar.shown.state == State::MEASURED, "late frames are said afar too");
   drawer.Late(false);
-  told();
+  Check(!told() && afar.shown.late, "the browser still has the earlier measurement");
+  drawer.Post(std::move(delayed));
+  Await(idle);
+  Check(told() && afar.shown.late && afar.shown.outStats.maxCode == 700,
+        "late readback stays marked in the browser");
+  drawer.Post(Frame(drawer, 701));
+  Await(idle);
+  Check(told() && !afar.shown.late && afar.shown.outStats.maxCode == 701,
+        "the first current browser reading clears the warning");
   holdDrawing = true;
-  drawer.Post(Frame(720));
+  drawer.Post(Frame(drawer, 720));
   Await(drawn);
   service.Unavailable(State::OWN_PLANE, "");
   Check(told() && afar.shown.state == State::OWN_PLANE && afar.numbers.wave.empty() &&
@@ -268,7 +279,7 @@ void CheckAfar(Service& service, Shown& shown)
   // ... and the light of each picture, where it is asked for and the curve does not say it
   const auto light = [&](bool asked, bool pending, double seconds)
   {
-    auto job = Frame(700, seconds);
+    auto job = Frame(drawer, 700, seconds);
     job->second.lightAsked = asked;
     job->second.clippingPending = pending;
     drawer.Post(std::move(job));
@@ -288,20 +299,123 @@ void CheckAfar(Service& service, Shown& shown)
         "both at once: the numbers and the drawings");
 }
 
-//! (3.0) A film in HDR that goes out as it comes: what is said of it, by how far the display reaches
+struct History
+{
+  Service service;
+  unsigned int video{31};
+  Service& Get() { return service; }
+  unsigned int VideoNow() const { return video; }
+#include <scopehistory.inc>
+};
+
+void CheckHistory()
+{
+  History history;
+  Service& service = history.service;
+  CDrawer& drawer = service.drawer;
+  // Stop one result just before it would take the lock that protects the last pictures.
+  std::binary_semaphore counted{0}, resume{0};
+  const auto record = drawer.m_light;
+  drawer.m_light = [&](double seconds, const CurveLight& light, uint64_t epoch)
+  {
+    if (seconds == 2.0)
+    {
+      counted.release();
+      Await(resume);
+    }
+    record(seconds, light, epoch);
+  };
+  const auto post = [&](double seconds, uint64_t serial)
+  {
+    auto job = Frame(drawer, 700, seconds, history.video);
+    job->second.serial = serial;
+    job->second.lightAsked = true;
+    job->first.small[0] = {2, 1, {0xFF000000, 0xFFFFFFFF}};
+    drawer.Post(std::move(job));
+  };
+  const auto recent = [&]()
+  {
+    double from = 0.0;
+    std::vector<uint8_t> bytes;
+    return history.TakeLastPictures(CLastPictures::SECONDS, from, bytes) ? from : -1.0;
+  };
+  const auto at = [&](int second)
+  {
+    const auto film = history.FilmSeen(0);
+    return !film.empty() && film.back().at == second && recent() == second;
+  };
+
+  Afar figures;
+  AfarPicture photo;
+  const auto waiting = [&](uint64_t number)
+  {
+    return drawer.TakeAfar(figures, number, history.video) && !figures.generation &&
+           figures.shown.state == State::WAITING && figures.numbers.histogram.empty();
+  };
+  const auto fresh = [&]()
+  {
+    return drawer.TakePicture(photo, 0) && history.IsCurrentPicture(photo.origin);
+  };
+  drawer.m_for = DIALOG | AFAR;
+  drawer.Start();
+  Await(idle);
+  service.Current(history.video, 1, 0);
+  Check(waiting(0), "a polling page starts with an explicit wait");
+  post(1.0, 1);
+  Await(idle);
+  Check(at(1), "the first measured picture reaches both histories");
+  Check(drawer.TakeAfar(figures, 0, history.video) && figures.shown.state == State::MEASURED &&
+            fresh() && photo.generation == figures.generation,
+        "the first photo belongs to the current measurement");
+  const uint64_t number = figures.generation;
+  Check(!drawer.TakeAfar(figures, number, history.video), "no duplicate figures within one playback");
+  // Playback can restart before the render thread measures another picture.
+  ++history.video;
+  Check(waiting(number), "a restart retires the previous graph even if its number was repeated");
+  Check(waiting(0), "a new viewer cannot receive figures from the previous playback");
+  Check(!history.IsCurrentPicture(photo.origin), "a restart retires the previous photo before the next pass");
+  Check(history.FilmSeen(0).empty(), "a restart cannot read the previous film graph");
+  Check(recent() < 0.0, "a restart cannot read the previous recent pictures");
+  service.Current(history.video, 2, 0);
+  post(1.0, 2);
+  Await(idle);
+  Check(at(1), "the same time in a new playback has its own readings");
+
+  Check(fresh(), "new playback accepts its first photo at the same position");
+  post(2.0, 3);
+  Await(counted);
+  service.Current(history.video, 3, 3);
+  resume.release();
+  Await(idle);
+  Check(recent() < 0.0, "a result counted before a seek cannot refill the cleared list");
+  Check(!history.IsCurrentPicture(photo.origin), "a seek retires the previous photo within the same playback");
+  service.Current(history.video, 4, 3);
+  post(9.0, 4);
+  Await(idle);
+  Check(at(9), "both histories accept the first picture after the seek");
+  Check(fresh(), "the first photo after the seek has the current origin");
+  drawer.Stop();
+}
+
+//! A film in HDR that goes out as it comes, with and without an advertised peak.
 void CheckReach(CDrawer& drawer, Shown& shown)
 {
-  const auto told = [&](double limit, bool measured)
+  const auto told = [&](double limit, bool measured, bool restart = true)
   {
-    drawer.Stop();
-    drawer.Start();
-    Await(idle);
+    if (restart)
+    {
+      drawer.Stop();
+      drawer.Start();
+      Await(idle);
+    }
     shown = {};
     auto job = std::make_unique<std::pair<Pass, Context>>();
     auto& [frame, c] = *job;
     c.output.transfer = c.input.transfer = Transfer::PQ;
     c.limitNits = limit;
     c.video = 9;
+    c.recovery = drawer.Recovery();
+    c.serial = 42;
     frame.output = ParamsOf(c.output, 1, 4, limit);
     frame.outputCounts.resize(WORDS);
     for (int x = 0; x < frame.output.width; ++x)
@@ -316,13 +430,18 @@ void CheckReach(CDrawer& drawer, Shown& shown)
     Check(drawer.Take(shown, 0) && shown.outStats.peakNits > 500.0 && shown.outStats.peakNits < 700.0, "a scene of 600 cd/m2");
     return shown.verdict;
   };
-  Check(told(1000.0, true).told == Told::SAME, "a display that reaches it all: as in the film");
+  Check(told(1000.0, true).told == Told::SAME, "the scene fits below the advertised peak");
   const Verdict beyond = told(250.0, true);
   Check(beyond.told == Told::BEYOND && beyond.from == 250.0,
-        "a display that does not: what is above it, the display adapts itself");
+        "the output has highlights above the advertised peak");
   const Mask& light = shown.drawn->display;
   const auto at = [&](double nits) { return light.At(static_cast<int>(shown.scale.Of(shown.output, nits) * light.width), 0); };
   Check(at(200.0) > 200 && at(450.0) > 0 && at(450.0) < 100, "and drawn faint, as it only goes to it");
+  // Reuse the same frame. Time alone cannot retire an old warning while playback is paused.
+  Check(told(0.0, true, false).told == Told::SAME, "no peak advertised, no warning about the previous one");
+  const Verdict again = told(250.0, true, false);
+  Check(again.told == beyond.told && again.from == beyond.from, "the reference returns on the same frame");
+  Check(told(1000.0, true, false).told == Told::SAME, "a higher reference also retires the warning");
   Check(told(250.0, false).told == Told::NOTHING, "without the light of the film, nothing said of it");
 }
 } // namespace
@@ -335,14 +454,14 @@ int main()
   auto changed = [&] { return drawer.Take(shown, shown.generation); };
   auto run = [&](int code)
   {
-    drawer.Post(Frame(code));
+    drawer.Post(Frame(drawer, code));
     Await(idle);
     return changed() && shown.state == State::MEASURED && shown.outStats.maxCode == code;
   };
   auto hold = [&](int code)
   {
     holdDrawing = true;
-    drawer.Post(Frame(code));
+    drawer.Post(Frame(drawer, code));
     Await(drawn);
   };
   auto release = [&]
@@ -368,6 +487,7 @@ int main()
             shown.drawn->display.width == 320 && shown.drawn->whole->displayPeak.width == 200,
         "draws a measured pass, at the size that each view has");
   const auto first = film();
+  auto delayed = Frame(drawer, 639);
   drawer.Late(true);
   Check(changed() && shown.late && shown.state == State::MEASURED, "late keeps the current plot");
   Check(show(Views(WaveMode::RGB)) && shown.drawn->mode == WaveMode::RGB && shown.late && film() == first,
@@ -375,7 +495,16 @@ int main()
   drawer.Show(Views(WaveMode::RGB));
   Check(!changed(), "the same view again is no work");
   drawer.Late(false);
-  Check(changed() && !shown.late, "late indication clears");
+  Check(!changed() && shown.late, "recovery alone is not a measurement");
+  Want resized = Views();
+  resized.Of(Graph::LIGHT) = {336, 64};
+  Check(show(resized) && shown.late && shown.drawn->display.width == 336 && film() == first,
+        "resizing cannot refresh old marks");
+  drawer.Post(std::move(delayed));
+  Await(idle);
+  Check(changed() && shown.late && shown.outStats.maxCode == 639,
+        "a GPU pass from before recovery is still late");
+  Check(run(640) && !shown.late, "late indication clears");
   service.contexts[7] = Context{};
   service.taken = 1;
   service.Unavailable(State::OWN_PLANE, "");
@@ -394,7 +523,7 @@ int main()
   service.Unavailable(State::NO_COMPUTE, "link");
   changed();
   hold(512);
-  drawer.Post(Frame(300));
+  drawer.Post(Frame(drawer, 300));
   drawer.Redraw();
   service.Unavailable(State::NO_COMPUTE, "link");
   release();
@@ -405,15 +534,15 @@ int main()
   hold(300);
   service.Unavailable(State::OWN_PLANE, "");
   changed();
-  drawer.Post(Frame(640));
+  drawer.Post(Frame(drawer, 640));
   release();
   Check(changed() && shown.state == State::MEASURED && shown.outStats.maxCode == 640,
         "new pass after invalidation survives the previous draw");
   hold(128);
   Check(!drawer.Behind(), "one that is being drawn: another can be measured");
-  drawer.Post(Frame(256));
+  drawer.Post(Frame(drawer, 256));
   Check(drawer.Behind(), "... but one that waits says that the drawing is behind");
-  drawer.Post(Frame(384, 2.0));
+  drawer.Post(Frame(drawer, 384, 2.0));
   release();
   Check(changed() && shown.outStats.maxCode == 384 && film() != first && drawer.FilmSeen(0).size() == 2 &&
             drawer.FilmSeen(2).size() == 1,
@@ -428,7 +557,7 @@ int main()
   Await(idle);
   Check(changed() && shown.generation == 0 && shown.state == State::WAITING, "restart clears state");
   Check(run(640) && drawer.FilmSeen(0).size() == 2, "a window opened again finds what was seen of the film");
-  drawer.Post(Frame(640, 1.0, 2));
+  drawer.Post(Frame(drawer, 640, 1.0, 2));
   Await(idle);
   Check(changed() && film() == first && drawer.FilmSeen(0).size() == 1 && shown.seenSeconds == 1,
         "another film starts with nothing seen");
@@ -439,7 +568,7 @@ int main()
   const auto serial = [&] { return shown.drawn->whole->serial; };
   const uint64_t before = serial();
   const auto drawnOnce = film();
-  drawer.Post(Frame(900));
+  drawer.Post(Frame(drawer, 900));
   Await(idle);
   Check(changed() && (std::chrono::steady_clock::now() - at >= std::chrono::milliseconds(250) ||
                       (serial() == before && film() == drawnOnce)),
@@ -461,6 +590,7 @@ int main()
   drawer.m_for = DIALOG;
   CheckReach(drawer, shown);
   drawer.Stop();
+  CheckHistory();
   std::printf("SCOPEDRAWER %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;
 }

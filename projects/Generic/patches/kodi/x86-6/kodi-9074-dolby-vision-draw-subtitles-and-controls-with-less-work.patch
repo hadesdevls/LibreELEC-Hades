@@ -1,0 +1,1579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:28:49 +0000
+Subject: [PATCH] Dolby Vision: draw subtitles and controls with less work
+
+SDR subtitles go into the picture in the pass that packs the signal,
+where that is possible, and the search for the edges of a bitmap
+subtitle no longer reads its inside. On a slow GPU, the controls call
+for frames ahead after a few late ones, and not after seconds. When the
+fast way of drawing fails, the next video tries it again, and only a
+second failure ends it until a restart. A paused picture can be reused
+while nothing over it changes, with "dvkeepstaticgui" in
+advancedsettings.xml, off by default.
+
+Thanks to Mykyta Bozhenko for the idea of keeping the text patterns of
+subtitles (xbmc/xbmc#31669).
+---
+ tools/dvbridge/dvbridge_gl_pack.c             |  25 +++-
+ tools/dvbridge/dvbridge_gl_pack.h             |   4 +
+ tools/dvbridge/dvbridge_render.c              |   8 +-
+ tools/dvbridge/dvbridge_render.h              |   6 +-
+ tools/dvbridge/dvbridge_source.c              |   7 +-
+ .../Overlay/DVDOverlayCodecCCText.cpp         |   9 +-
+ .../DVDCodecs/Overlay/DVDOverlayCodecCCText.h |   2 +
+ .../DVDCodecs/Overlay/DVDOverlayCodecText.cpp |  10 +-
+ .../DVDCodecs/Overlay/DVDOverlayCodecText.h   |   2 +
+ .../DVDSubtitles/DVDSubtitleTagSami.cpp       |  17 +++
+ .../DVDSubtitles/DVDSubtitleTagSami.h         |  12 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           |  73 +++++++----
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  14 +-
+ .../VideoRenderers/DVConversionWay.h          |  44 +++++++
+ .../VideoRenderers/OverlayRenderer.cpp        | 110 ++++++++++------
+ .../VideoRenderers/OverlayRenderer.h          |   3 +-
+ .../VideoRenderers/RenderManager.cpp          |  22 +++-
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |   1 +
+ .../test/TestSamiPacketConverter.cpp          |  68 ++++++++++
+ xbmc/settings/AdvancedSettings.cpp            |   2 +
+ xbmc/settings/AdvancedSettings.h              |   2 +
+ xbmc/utils/HTMLUtil.cpp                       |  13 +-
+ xbmc/utils/test/TestHTMLUtil.cpp              |  18 +++
+ xbmc/windowing/gbm/DVAhead.h                  | 100 +++++++++++++-
+ xbmc/windowing/gbm/DVRepeatKeep.h             |  19 +++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 124 ++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 ++
+ 27 files changed, 601 insertions(+), 124 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestSamiPacketConverter.cpp
+
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 8b2e7069a03d81cf03fc7793fff57f18d52265c9..8384fd5aee26e7a5b58237dc9e97ab8a1b06af25 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -37,7 +37,7 @@ struct dvbridge_gl_packer {
+      * (dvbridge_gl_pack_no_metadata_gui(), dvbridge_gl_pack_gui()); gui_failed: a pack with it failed on this GPU (never
+      * used again) */
+     struct pack_program gui;
+-    bool gui_failed;
++    bool gui_failed, gui_retry;
+     /* Hades: the black lifted by dvbridge_gl_pack() (dvbridge_gl_packer_black_lift()) */
+     unsigned lift;
+     /* Hades: the curve of more brightness of dvbridge_gl_pack() (dvbridge_gl_packer_brighter()) */
+@@ -261,6 +261,14 @@ bool dvbridge_gl_packer_gui(const struct dvbridge_gl_packer *p)
+     return p && p->gui.program && !p->gui_failed;
+ }
+ 
++bool dvbridge_gl_take_gui_retry(struct dvbridge_gl_packer *p)
++{
++    if (!p || !p->gui_failed || !p->gui_retry)
++        return false;
++    p->gui_retry = false;
++    return true;
++}
++
+ struct dvbridge_gl_copier {
+     GLuint vao, sampler;
+     /* Hades: the thresholds of the dither into 255 levels (dvbridge_gl_blue_noise()); 0: none, rounded */
+@@ -614,6 +622,19 @@ void dvbridge_gl_state_restore(const struct dvbridge_gl_state *s)
+     glUseProgram(s->program);
+ }
+ 
++bool dvbridge_gl_gui_restore(const struct dvbridge_gl_state *state, bool *retry)
++{
++    const GLenum draw = glGetError();
++    dvbridge_gl_state_restore(state);
++    /* Only one rejected command on a usable context may be retried. A second
++     * error (including a failed restore), resource exhaustion or context loss
++     * must reject the frame before any new drawing. */
++    const bool restored = glGetError() == GL_NO_ERROR;
++    *retry = restored && (draw == GL_INVALID_ENUM || draw == GL_INVALID_VALUE ||
++                          draw == GL_INVALID_OPERATION);
++    return restored && draw == GL_NO_ERROR;
++}
++
+ bool dvbridge_gl_copy(struct dvbridge_gl_copier *c, unsigned texture, unsigned framebuffer,
+                      int width, int height, int x, int y, int w, int h, bool flip, bool limited)
+ {
+@@ -1008,6 +1029,8 @@ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned frameb
+         glActiveTexture(GL_TEXTURE0);
+     }
+     glDrawArrays(GL_TRIANGLES, 0, 3);
++    if (gui)
++        return dvbridge_gl_gui_restore(&state, &p->gui_retry);
+     ok = glGetError() == GL_NO_ERROR;
+ restore:
+     dvbridge_gl_state_restore(&state);
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index c10da9b70f62e3143b7d4932b4f933529aba10dc..335bd2af06b029bdb46fccf8135f48626dd58bde 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -246,6 +246,8 @@ bool dvbridge_gl_pack_no_metadata_gui(struct dvbridge_gl_packer *packer, unsigne
+                                       unsigned gui, float peak, float gamma, unsigned framebuffer,
+                                       int width, int height, bool flip_y);
+ bool dvbridge_gl_packer_gui(const struct dvbridge_gl_packer *packer);
++/* Consume permission for one ordinary pack after the GUI draw failed. */
++bool dvbridge_gl_take_gui_retry(struct dvbridge_gl_packer *packer);
+ bool dvbridge_gl_pack_gui_curve(float peak, float gamma);
+ /* Hades: standard (TV-led) Dolby Vision: dvbridge_gl_pack() with Kodi's GUI composited over the
+  * picture as it is packed, as dvbridge_gl_pack_no_metadata_gui() composites it, before the black is
+@@ -406,6 +408,8 @@ struct dvbridge_gl_state {
+ };
+ void dvbridge_gl_state_save(struct dvbridge_gl_state *state);
+ void dvbridge_gl_state_restore(const struct dvbridge_gl_state *state);
++/* Check the GUI draw and restore state. On failure, retry says whether it is safe to redraw. */
++bool dvbridge_gl_gui_restore(const struct dvbridge_gl_state *state, bool *retry);
+ /* Hades: a transport frame of black with metadata (dvbridge_eos.h: the end of the signal, video/
+  * dveos): every pixel the codes black gives (luma, and the chroma of the even and of the odd pixel
+  * of a pair: Cb and Cr), the bits of the packets in the chroma LSBs where every packer puts them.
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 57411d85cab4ee6a0723ac2c6742cb6c4cf744b0..a2cf6fce227082b8d47e952049d2e4e76f6cb331 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -101,6 +101,7 @@ struct gamut_ahead {
+  * composed planes, their rows, the codes of the IPT tunnel or the converted picture. Made whole with
+  * memset, so that two keys of the same values compare equal byte for byte. */
+ struct reuse_key {
++    uint64_t native_picture;
+     double pts, el_pts;
+     unsigned textures[8];
+     float shifts[16];
+@@ -2568,6 +2569,10 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+                                                  flip, early, &key_store)
+                                 ? &key_store
+                                 : NULL;
++    /* A decoder can refill both surfaces at the same PTS after a seek. Their GL names and even
++     * the RPU may match the previous picture while the enhancement layer contains new pixels. */
++    if (key)
++        key->native_picture = r->picture;
+     bool paired = source->enhancement_layer && isfinite(el_pts) && fabs(pts - el_pts) < 0.00001;
+     /* Hades: HLG sent as Dolby Vision is a single layer: one with an enhancement layer is not drawn
+         */
+@@ -3033,8 +3038,9 @@ bool dvbridge_render_rgb(struct dvbridge_renderer *r, const struct pl_frame *sou
+         r->std_gui_peak = r->std_inplace_peak;
+         r->std_gui_gamma = r->std_inplace_gamma;
+     }
+-    /* Hades: what was to be drawn over this frame (dvbridge_render_set_drawn()) is this frame's */
++    /* The picture identity and overlay belong to this draw, including its retries. */
+     if (r) {
++        r->picture = 0;
+         r->drawn_gui = 0;
+         r->inplace_peak = 0.0f;
+         r->std_inplace_peak = 0.0f;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 0e712d064e8681fac3f08cd06be91a4b05db5885..5abf663ae8602b6ee5db545ea71db0ba65adb766 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -340,7 +340,9 @@ pl_tex dvbridge_render_hdr10_last(const struct dvbridge_renderer *renderer);
+  * 24p video in a 60 Hz mode, the pause). Anything that differs draws it again; a texture drawn into, made again or
+  * given another form holds nothing. dvbridge_render_reused() then says that the render took it. For that render
+  * only: 0 after it. Over the HDR tunnel the same nonzero identity is required for the last picture to be
+- * reused (dvbridge_render_allow_reuse()). Nothing is reused where reuse is turned off. */
++ * reused (dvbridge_render_allow_reuse()). For dvbridge_render_rgb() with overlays this identity is
++ * also part of the reuse key. Callers recycling GL surfaces must name each picture on every draw.
++ * Nothing is reused where reuse is turned off. */
+ #define DVBRIDGE_RENDER_PICTURE 1
+ void dvbridge_render_set_picture(struct dvbridge_renderer *renderer, uint64_t picture);
+ /* Hades: what the pictures of dvbridge_render_hdr10() and dvbridge_render_plain() are copied to: the
+@@ -581,7 +583,7 @@ void dvbridge_render_allow_identity_planes(struct dvbridge_renderer *renderer, b
+ bool dvbridge_render_identity_planes(const struct dvbridge_renderer *renderer);
+ /* Hades: a render of a frame with something drawn over it (dvbridge_render_set_drawn()) that draws
+  * the picture of the render before it again, the same way (the same GL textures of its planes and of
+- * its layer, the same times, metadata, place, part of the picture, active area, settings and
++ * its layer, the same picture identity, times, metadata, place, part of the picture, active area, settings and
+  * target), takes what that render made instead of making it again: in
+  * the source transport its composed planes, their rows of 4:2:2 and the codes of the IPT tunnel
+  * (the picture under the GUI is made again from them, and packed); converted (Low-Latency too),
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index 66b81034759009da9537b5f9954acb55fb783937..34b38b77a0a904ada2a92254d64f507650dfdd6c 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -4961,7 +4961,6 @@ bool dvbridge_source_pack(struct dvbridge_source_packer *p,
+     /* Hades: the GUI read in place: composited here from its texture (PACK_GUI), in the tiles that it
+      * may reach (or over the whole raster where they were not made) */
+     if (p->inplace && layer && params->affine) {
+-        p->inplace = false;
+         glViewport(0, 0, 3840, 2160);
+         glUseProgram(p->pack_gui);
+         set_common(p, &p->gc, params, luma, width, height, x, y, margins);
+@@ -4983,14 +4982,16 @@ bool dvbridge_source_pack(struct dvbridge_source_packer *p,
+         glUniform1ui(p->g.lift, p->lift);
+         glUniform3ui(p->g.bright, p->bright[0], p->bright[1], p->bright[2]);
+         glDrawArrays(GL_TRIANGLES, 0, tiled_vertices(how));
+-        const bool ok = glGetError() == GL_NO_ERROR;
++        /* Only a recoverable draw failure still needs the whole picture.
++         * Keep that request until dvbridge_source_complete() draws it. */
++        const bool ok = dvbridge_gl_gui_restore(&state, &p->inplace);
+         if (!ok) {
+             dvbridge_gl_drain_errors();
+             p->inplace_failed = true;
+             fprintf(stderr, "DV source transport: the packing that reads the GUI in place failed; the "
+                             "GUI is composited over the picture from the next frame on\n");
+         }
+-        return end(&state, ok);
++        return ok;
+     }
+     p->inplace = false;
+     /* Hades: PACK_PAIRS with the codes of pass 8; PACK, as it was, for every other frame */
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecCCText.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecCCText.cpp
+index 8f7a3c293cdd3f325e9e2ab153b4613e766ea17d..9d5e54b9f2a078967ce740df5e71b9fa4c4e9964 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecCCText.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecCCText.cpp
+@@ -11,7 +11,6 @@
+ #include "DVDCodecs/DVDCodecs.h"
+ #include "DVDOverlayText.h"
+ #include "DVDStreamInfo.h"
+-#include "cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+@@ -38,6 +37,7 @@ CDVDOverlayCodecCCText::CDVDOverlayCodecCCText()
+ bool CDVDOverlayCodecCCText::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
+ {
+   m_pOverlay.reset();
++  m_cues.Reset();
+   return Initialize();
+ }
+ 
+@@ -67,15 +67,11 @@ OverlayMessage CDVDOverlayCodecCCText::Decode(DemuxPacket* pPacket)
+   double PTSStopTime = 0;
+ 
+   CDVDOverlayCodec::GetAbsoluteTimes(PTSStartTime, PTSStopTime, pPacket);
+-  CDVDSubtitleTagSami TagConv;
+ 
+   PTSStopTime = PTSStartTime + DEFAULT_DURATION;
+ 
+-  if (TagConv.Init())
++  if (m_cues.Convert(text))
+   {
+-    TagConv.ConvertLine(text);
+-    TagConv.CloseTag(text);
+-
+     if (!text.empty())
+     {
+       if (m_prevText == text)
+@@ -131,6 +127,7 @@ void CDVDOverlayCodecCCText::Flush()
+   m_prevText.clear();
+   m_changePrevStopTime = false;
+ 
++  m_cues.Reset();
+   FlushSubtitles();
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecCCText.h b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecCCText.h
+index bb07a06c4768d9d63385cf2c77f79c6a230f7117..45e9331446e23f7d9dbd03defd38e1a8fa430948 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecCCText.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecCCText.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDOverlayCodec.h"
+ #include "DVDStreamInfo.h"
++#include "DVDSubtitles/DVDSubtitleTagSami.h"
+ #include "DVDSubtitles/SubtitlesAdapter.h"
+ 
+ class CDVDOverlay;
+@@ -29,6 +30,7 @@ public:
+   void PostProcess(std::string& text) override;
+ 
+ private:
++  CSamiPacketConverter m_cues;
+   std::shared_ptr<CDVDOverlay> m_pOverlay;
+   int m_prevSubId;
+   double m_prevPTSStart;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecText.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecText.cpp
+index f31e59550ffefafcf18d106a3a73e995131e9021..e24d324cb45a235636579a69fad553c6437c8e17 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecText.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecText.cpp
+@@ -11,7 +11,6 @@
+ #include "DVDCodecs/DVDCodecs.h"
+ #include "DVDOverlayText.h"
+ #include "DVDStreamInfo.h"
+-#include "cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+@@ -41,7 +40,7 @@ bool CDVDOverlayCodecText::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
+   m_codecId = hints.codec;
+ 
+   m_pOverlay.reset();
+-
++  m_cues.Reset();
+   return Initialize();
+ }
+ 
+@@ -72,13 +71,9 @@ OverlayMessage CDVDOverlayCodecText::Decode(DemuxPacket* pPacket)
+   double PTSStopTime = 0;
+ 
+   CDVDOverlayCodec::GetAbsoluteTimes(PTSStartTime, PTSStopTime, pPacket);
+-  CDVDSubtitleTagSami TagConv;
+ 
+-  if (TagConv.Init())
++  if (m_cues.Convert(text))
+   {
+-    TagConv.ConvertLine(text);
+-    TagConv.CloseTag(text);
+-
+     // similar to CC text, if the subtitle duration is invalid (stop > start)
+     // we might want to assume the stop time will be set by the next received
+     // packet
+@@ -118,6 +113,7 @@ void CDVDOverlayCodecText::Reset()
+ void CDVDOverlayCodecText::Flush()
+ {
+   m_pOverlay.reset();
++  m_cues.Reset();
+   FlushSubtitles();
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecText.h b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecText.h
+index f3a0c448944e01aee633da571c9b238f7c38c3fc..d2684227d6fd86bca1c255ef6170590be648528e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecText.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecText.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDOverlayCodec.h"
+ #include "DVDStreamInfo.h"
++#include "DVDSubtitles/DVDSubtitleTagSami.h"
+ #include "DVDSubtitles/SubtitlesAdapter.h"
+ 
+ extern "C"
+@@ -34,6 +35,7 @@ public:
+   void PostProcess(std::string& text) override;
+ 
+ private:
++  CSamiPacketConverter m_cues;
+   std::shared_ptr<CDVDOverlay> m_pOverlay;
+   CDVDStreamInfo m_hints;
+   int m_prevSubId{-1};
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.cpp b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.cpp
+index f7858b49bf5f57848617d5cc895f916e1e0632c7..4030faa7d6833cb239c5a3d7776df7a2fa0de1ba 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.cpp
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.cpp
+@@ -16,6 +16,7 @@
+ #include "utils/StringUtils.h"
+ 
+ #include <algorithm>
++#include <utility>
+ 
+ namespace
+ {
+@@ -317,3 +318,19 @@ void CDVDSubtitleTagSami::LoadHead(CDVDSubtitleStream* samiStream)
+     }
+   }
+ }
++
++bool CSamiPacketConverter::Convert(std::string& text)
++{
++  // Keep the compiled patterns in the decoder, never a partially initialized parser.
++  if (!m_parser)
++  {
++    auto parser = std::make_unique<CDVDSubtitleTagSami>();
++    if (!parser->Init())
++      return false;
++    m_parser = std::move(parser);
++  }
++
++  m_parser->ConvertLine(text);
++  m_parser->CloseTag(text);
++  return true;
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.h b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.h
+index 433fd634f0f464accd4f1e226a5d6a79d6fbe3d1..03e1e99a7e094f1e8b1c97cbe6bd38e4cb301001 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.h
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <stdio.h>
+ #include <string>
+ #include <vector>
+@@ -63,3 +64,14 @@ private:
+   CRegExp* m_tagOptions;
+   bool m_flag[6];
+ };
++
++// A packet is a complete cue. File parsers can span lines and keep their own state.
++class CSamiPacketConverter
++{
++public:
++  bool Convert(std::string& text);
++  void Reset() { m_parser.reset(); }
++
++private:
++  std::unique_ptr<CDVDSubtitleTagSami> m_parser;
++};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index adc0ec324680d9c84df2c9d04f5b1b772f106cb0..2fd0e10613b0baaf5733059de268046a4cb1f7c5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -791,6 +791,7 @@ void CDVBridgeGLES::Reset()
+   m_direct = false;
+   m_reusedSaid = false;
+   m_layerTimeSaid = false;
++  m_nativeDirect.Restart();
+   m_sourceWhyLogged = nullptr;
+   m_refusalsCount = 0;
+   // (resetting the renderer destroys what libplacebo had cached, and it checks for errors then)
+@@ -890,7 +891,8 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+   // Hades: why the direct way failed, for the line that gives it up (the composed way that drew the
+   // frame after it has said nothing of it)
+   const char* packedWhy = nullptr;
+-  if (allowPacked && m_directUsable && m_scanout && dvbridge_render_direct_fits(m_renderer, geometry))
++  if (allowPacked && m_nativeDirect.Usable() && m_scanout &&
++      dvbridge_render_direct_fits(m_renderer, geometry))
+   {
+     m_direct = dvbridge_render_packed(m_renderer, &bl.frame, metadata.Data(), metadata.Size(),
+                                      base.pts, elPts, geometry, m_scanout, true);
+@@ -923,16 +925,16 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+   LogNotes();
+   // Give the packed path up only when it fails on frames that the full-precision path draws: a
+   // frame that neither path accepts (its metadata) says nothing about the packed path.
+-  if (packedFailed && m_prepared && ++m_directFailures >= 3)
++  if (packedFailed && m_prepared && m_nativeDirect.Failed())
+   {
+     CLog::Log(LOGINFO,
+-              "DVBridge: packed render unavailable; retaining full-precision composition path (the "
++              "DVBridge: packed render unavailable; retaining full-precision composition path {} (the "
+               "last time it failed: {})",
++              m_nativeDirect.ForGood() ? "until Kodi starts again" : "for this video",
+               packedWhy ? packedWhy : "no reason given");
+-    m_directUsable = false;
+   }
+   else if (m_direct)
+-    m_directFailures = 0;
++    m_nativeDirect.Made();
+   if (!m_direct)
+     m_menuPictures.Used();
+   else if (m_menuPictures.Idle())
+@@ -1616,11 +1618,13 @@ void CDVBridgeGLES::PQTextureDrawn()
+ void CDVBridgeGLES::SetDrawnOver(unsigned int guiTexture,
+                                  int width,
+                                  int height,
++                                 unsigned int picture,
+                                  uint64_t composite,
+                                  float inPlacePeak,
+                                  float inPlaceGamma,
+                                  float standardPeak)
+ {
++  dvbridge_render_set_picture(m_renderer, guiTexture ? picture : 0);
+   dvbridge_render_set_drawn_key(m_renderer, guiTexture ? composite : 0);
+   dvbridge_render_set_drawn(m_renderer, guiTexture, width, height);
+   // Hades: with Low-Latency the GUI is composited by the packer of the converted transport, only
+@@ -1802,7 +1806,8 @@ void CDVBridgeGLES::Warm(const Layer& base,
+   m_programsAtStart = programs;
+   dvbridge_warm_report report{};
+   dvbridge_render_warm(m_renderer, &bl.frame, metadata.Data(), metadata.Size(), base.pts, elPts,
+-                       geometry, levels, allowPacked && m_directUsable && whole ? m_scanout : nullptr,
++                       geometry, levels,
++                       allowPacked && m_nativeDirect.Usable() && whole ? m_scanout : nullptr,
+                        m_packer, 0, budgetMs, &report);
+   if (layered)
+     dvbridge_gl_frame_release(&el);
+@@ -2113,32 +2118,48 @@ bool CDVBridgeGLES::PrepareGraphics(int whitePercent, bool newScene, int expand,
+   return true;
+ }
+ 
+-bool CDVBridgeGLES::Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover)
++bool CDVBridgeGLES::Pack(unsigned int framebuffer,
++                         int width,
++                         int height,
++                         bool flipY,
++                         Cover cover,
++                         const std::function<bool()>& redrawGui)
+ {
+   m_packed = false;
+   if (!m_prepared)
+     return Fail("pack-without-prepared-frame");
+   if (m_direct)
+     return m_packed = framebuffer == 0 && width == 3840 && height == 2160 && flipY;
+-  // Hades: in the transport of the frame (dvbridge_render_pack()); with the GUI composited by the
+-  // packer of the converted transport as it packs (Low-Latency, or a frame of standard Dolby Vision
+-  // that goes out converted: SetDrawnOver())
+-  const bool packerGui = dvbridge_render_gui_in_place(m_renderer) &&
+-                         (m_lowLatencyOn || !dvbridge_render_source(m_renderer, nullptr));
+-  m_packed = dvbridge_render_pack(m_renderer, m_packer, framebuffer, width, height, flipY,
+-                                  cover == Cover::MEASURE ? DVBRIDGE_COVER_MEASURE
+-                                  : cover == Cover::BARS  ? DVBRIDGE_COVER_BARS
+-                                  : cover == Cover::BOX   ? DVBRIDGE_COVER_BOX
+-                                                          : DVBRIDGE_COVER_NONE);
+-  // Hades: a pack that composites the GUI that failed: this frame is not shown, and the packer
+-  // never packs so again (SetDrawnOver())
+-  if (!m_packed && packerGui && !dvbridge_gl_packer_gui(m_packer) &&
+-      !std::exchange(m_packerGuiFailedSaid, true))
+-    CLog::Log(LOGWARNING,
+-              "DVBridge: the packing that composites the GUI as it packs ({}) failed on this GPU: "
+-              "that frame was not shown, and the GUI is composited over the picture first from the "
+-              "next frame on",
+-              m_lowLatencyOn ? "Low-Latency" : "standard Dolby Vision");
++  const bool packerGui = dvbridge_render_gui_in_place(m_renderer);
++  const bool sourceGui = packerGui && !m_lowLatencyOn && dvbridge_render_source(m_renderer, nullptr);
++  const int mode = cover == Cover::MEASURE ? DVBRIDGE_COVER_MEASURE
++                   : cover == Cover::BARS  ? DVBRIDGE_COVER_BARS
++                   : cover == Cover::BOX   ? DVBRIDGE_COVER_BOX
++                                           : DVBRIDGE_COVER_NONE;
++  const auto pack = [&](int coverage)
++  {
++    return dvbridge_render_pack(m_renderer, m_packer, framebuffer, width, height, flipY, coverage);
++  };
++  m_packed = pack(mode);
++  if (!m_packed && packerGui &&
++      (sourceGui ? !dvbridge_render_can_gui_in_place(m_renderer) : !dvbridge_gl_packer_gui(m_packer)))
++  {
++    // Only the packer itself can retire the program. Standard Dolby Vision has already
++    // serialized this picture's level 5 and consumed the subtitle edges for this frame.
++    // Reuse that exact candidate: a second cover measurement would lose those edges.
++    // Low-Latency has no metadata. Neither retry advances the presentation clock.
++    const bool retry = sourceGui ? GuiInPlace() : dvbridge_gl_take_gui_retry(m_packer);
++    if (retry && redrawGui && CompletePicture() && !GuiInPlace() && redrawGui())
++      m_packed = pack(DVBRIDGE_COVER_NONE);
++    if (!m_packed)
++      TakeStaleGLErrors("discarding a frame after a failed GUI pack");
++    if (!std::exchange(m_packerGuiFailedSaid, true))
++      CLog::Log(LOGWARNING,
++                "DVBridge: packing with the GUI ({}) failed on this GPU. The GUI will be "
++                "composited before packing. This frame {}.",
++                m_lowLatencyOn ? "Low-Latency" : sourceGui ? "source" : "standard Dolby Vision",
++                m_packed ? "was repacked" : "could not be packed");
++  }
+   if (!m_packed)
+     return Fail("transport-packing");
+   // Hades: a bar held in the level 5 area for subtitles that keep coming over it (issue #40): a line
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 5987e67ea5b3e9a07e2343ddc1c088c8e03a0678..3dee2507ee68f40bb56fe5de88a141389364b4fd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -162,7 +162,7 @@ public:
+   {
+     // (Hades: as Prepare() decides it: a picture that fills the raster, or, with the source
+     // transport, one drawn at its own size anywhere on it, or one that it scales)
+-    return m_directUsable && m_scanout && dvbridge_render_direct_fits(m_renderer, geometry);
++    return m_nativeDirect.Usable() && m_scanout && dvbridge_render_direct_fits(m_renderer, geometry);
+   }
+   //! Hades: a picture of this geometry, not drawn at its own size, would go out in the source
+   //! transport, scaled in the composer's representation (dvbridge_render_source_scales())
+@@ -399,7 +399,12 @@ public:
+   //! after it is drawn: a bar held for subtitles that the seek lets go is armed again from the frame of
+   //! the seek (dvbridge_render_seeked())
+   void Seeked();
+-  bool Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover = Cover::NONE);
++  bool Pack(unsigned int framebuffer,
++            int width,
++            int height,
++            bool flipY,
++            Cover cover = Cover::NONE,
++            const std::function<bool()>& redrawGui = {});
+   //! Hades: a transport frame that marks the end of the signal (video/dveos): black, with the
+   //! packets of the last frame with EOS set (dvbridge_eos.h), into framebuffer as Pack() packs.
+   //! packets: how many; false, with why, where there is no frame whose packets it can take.
+@@ -448,9 +453,11 @@ public:
+   //! Hades: standardPeak, the same white where the packer of the converted transport is to composite
+   //! the GUI as it packs a frame of standard Dolby Vision that goes out converted, in any frame, also
+   //! one whose level 5 block is measured (dvbridge_render_set_gui_in_place_standard()); 0: not.
++  //! The picture serial stays the same across refreshes, even when the GUI changes.
+   void SetDrawnOver(unsigned int guiTexture,
+                     int width,
+                     int height,
++                    unsigned int picture,
+                     uint64_t composite = 0,
+                     float inPlacePeak = 0.0f,
+                     float inPlaceGamma = 0.0f,
+@@ -941,8 +948,7 @@ private:
+   bool m_packerGuiFailedSaid = false;
+   pl_tex m_scanout = nullptr;
+   bool m_direct = false;
+-  bool m_directUsable = true;
+-  unsigned int m_directFailures = 0; //!< packed-path failures on frames the float path drew
++  DVBRIDGE::CNativeDirect m_nativeDirect; //!< Hades: whether frames are drawn directly on this GPU
+   DVBRIDGE::CMenuPictures m_menuPictures; //!< Hades: what only frames with something over the picture use
+   //! the highest dvbridge_render_early_mask() seen, without and with packing, for the log
+   int m_earlyMask[2] = {0, 0};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
+index 288e5a5064b359c78c2260a4cac9d7e81ff74be5..58a085bde42343d3495e5e4a2e97467ed16f73da 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h
+@@ -132,5 +132,49 @@ public:
+ private:
+   int m_idle = 0;
+ };
++
++/*!
++ * \brief Whether native Dolby Vision draws its pictures at once as the bytes that go out, or composes them first
++ *
++ * At once is the fast way. A GPU that fails at it, on pictures that the composed way draws, gets that one. What made it
++ * fail can be gone with the video, a shortage of memory for one, so the next native output tries again; a GPU that failed
++ * in two of them cannot do it.
++ */
++class CNativeDirect
++{
++public:
++  //! Pictures in a row that only the composed way could draw, after which it draws them all
++  static constexpr int FAILURES = 3;
++  //! Native outputs in which that happened, after which it is not tried again until Kodi starts again
++  static constexpr int OUTPUTS = 2;
++
++  bool Usable() const { return m_failures < FAILURES; }
++  bool ForGood() const { return m_givenUp >= OUTPUTS; }
++  //! A picture was drawn at once
++  void Made()
++  {
++    if (Usable())
++      m_failures = 0;
++  }
++  //! A picture could not be drawn at once, and the composed way drew it. (One that neither draws says nothing of this
++  //! way: its metadata are at fault.) \return whether the way is given up with it
++  bool Failed()
++  {
++    if (!Usable() || ++m_failures < FAILURES)
++      return false;
++    ++m_givenUp;
++    return true;
++  }
++  //! The native output ended: the next one is another
++  void Restart()
++  {
++    if (!ForGood())
++      m_failures = 0;
++  }
++
++private:
++  int m_failures = 0;
++  int m_givenUp = 0;
++};
+ } // namespace DVBRIDGE
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 0209b66ae337dcbd70b5486c923da2a6339835be..fae0deaa453724ac0a6f5310a1979f4f1ad6df62 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -73,56 +73,74 @@ OVERLAY::SContentInset MeasureContentInset(const CDVDOverlayImage& o)
+   if (o.width <= 0 || o.height <= 0 || o.pixels.empty())
+     return inset;
+ 
++  const size_t rowBytes = static_cast<size_t>(o.width) * (o.palette.empty() ? 4 : 1);
++  if (o.linesize <= 0 || static_cast<size_t>(o.linesize) < rowBytes || o.pixels.size() < rowBytes ||
++      static_cast<size_t>(o.height - 1) > (o.pixels.size() - rowBytes) / o.linesize)
++    return inset;
++
+   int minX = o.width;
+   int maxX = -1;
+-  int minY = o.height;
+-  int maxY = -1;
+-
+-  std::vector<bool> opaque;
+-  opaque.reserve(o.palette.size());
+-  for (const uint32_t entry : o.palette)
+-    opaque.push_back(((entry >> PIXEL_ASHIFT) & 0xff) != 0);
++  int minY = 0;
++  int maxY = o.height - 1;
+ 
+-  for (int row = 0; row < o.height; ++row)
++  // Find the first and last occupied rows. In between, only pixels
++  // outside the horizontal extent so far can enlarge the rectangle.
++  const auto measure = [&](const auto& visible)
+   {
+-    const uint8_t* line = o.pixels.data() + static_cast<size_t>(row) * o.linesize;
+-    int first = -1;
+-    int last = -1;
+-
+-    for (int col = 0; col < o.width; ++col)
++    const auto visit = [&](int row, bool edge)
+     {
+-      bool visible;
+-      if (opaque.empty())
++      const uint8_t* line = o.pixels.data() + static_cast<size_t>(row) * o.linesize;
++      const int limit = edge ? o.width : minX;
++      int first = 0;
++      while (first < limit && !visible(line, first))
++        ++first;
++      if (first == o.width)
++        return false;
++      if (first < limit)
+       {
+-        uint32_t pixel;
+-        std::memcpy(&pixel, line + static_cast<size_t>(col) * 4, sizeof(pixel));
+-        visible = ((pixel >> PIXEL_ASHIFT) & 0xff) != 0;
++        minX = std::min(minX, first);
++        maxX = std::max(maxX, first);
+       }
+-      else
++      for (int x = o.width - 1; x > maxX; --x)
+       {
+-        const uint8_t index = line[col];
+-        visible = index < opaque.size() && opaque[index];
++        if (visible(line, x))
++        {
++          maxX = x;
++          break;
++        }
+       }
++      return true;
++    };
+ 
+-      if (!visible)
+-        continue;
+-
+-      if (first < 0)
+-        first = col;
+-      last = col;
+-    }
+-
+-    if (first < 0)
+-      continue;
++    while (minY < o.height && !visit(minY, true))
++      ++minY;
++    if (minY == o.height)
++      return;
++    while (maxY > minY && !visit(maxY, true))
++      --maxY;
++    for (int row = minY + 1; row < maxY && (minX > 0 || maxX < o.width - 1); ++row)
++      visit(row, false);
++  };
+ 
+-    minX = std::min(minX, first);
+-    maxX = std::max(maxX, last);
+-    if (minY > row)
+-      minY = row;
+-    maxY = row;
++  if (o.palette.empty())
++  {
++    measure([](const uint8_t* line, int x)
++    {
++      uint32_t pixel;
++      std::memcpy(&pixel, line + static_cast<size_t>(x) * 4, sizeof(pixel));
++      return ((pixel >> PIXEL_ASHIFT) & 0xff) != 0;
++    });
++  }
++  else
++  {
++    // Any missing palette entry is transparent. An index is one byte.
++    std::array<bool, 256> opaque{};
++    for (size_t i = 0; i < std::min(opaque.size(), o.palette.size()); ++i)
++      opaque[i] = ((o.palette[i] >> PIXEL_ASHIFT) & 0xff) != 0;
++    measure([&opaque](const uint8_t* line, int x) { return opaque[line[x]]; });
+   }
+ 
+-  if (maxY < 0)
++  if (minY == o.height)
+     return inset;
+ 
+   const float width = static_cast<float>(o.width);
+@@ -603,7 +621,7 @@ void CRenderer::Render(int idx, float depth)
+ 
+ // drawn onto the back buffer right after the video, bypassing the GUI
+ // FBO's sRGB->HDR conversion
+-std::optional<CRect> CRenderer::RenderHDROverlays(int idx)
++std::optional<CRect> CRenderer::RenderHDROverlays(int idx, const std::function<void()>& beforeDraw)
+ {
+   if (!CServiceBroker::GetWinSystem()->IsHdrComposite())
+     return std::nullopt;
+@@ -614,7 +632,12 @@ std::optional<CRect> CRenderer::RenderHDROverlays(int idx)
+   // a native Dolby Vision frame presented a frame ahead (CWinSystemGbmGLESContext::DVCoverBox()); a
+   // subtitle above the controls of the player with its own place, so that the bars do not follow them
+   std::optional<CRect> drawn;
+-  for (auto& item : ResolveRenderItems(idx, true))
++  // Prepare the PQ target only if this pass has an overlay. Use the same resolved list
++  // for both decisions, including whether a bitmap belongs to the GUI or the picture.
++  auto items = ResolveRenderItems(idx, true);
++  if (!items.empty() && beforeDraw)
++    beforeDraw();
++  for (auto& item : items)
+   {
+     if (!item.covered)
+       item.overlay->Render(item.state);
+@@ -644,7 +667,6 @@ std::vector<CRenderer::SRenderItem> CRenderer::ResolveRenderItems(int idx, bool
+       CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView();
+ 
+   std::vector<SRenderItem> items;
+-  items.reserve(m_buffers[idx].size());
+ 
+   for (auto& e : m_buffers[idx])
+   {
+@@ -659,6 +681,9 @@ std::vector<CRenderer::SRenderItem> CRenderer::ResolveRenderItems(int idx, bool
+                                                            m_stereomode))
+       continue;
+ 
++    // The other plane or stereo view may own every overlay in this buffer.
++    if (items.empty())
++      items.reserve(m_buffers[idx].size());
+     auto& item = items.emplace_back();
+     GetRenderState(o.get(), item.state);
+     item.covered = m_covered && (o->m_isBitmapSubtitle ||
+@@ -667,9 +692,12 @@ std::vector<CRenderer::SRenderItem> CRenderer::ResolveRenderItems(int idx, bool
+     item.overlay = std::move(o);
+   }
+ 
++  if (items.empty())
++    return items;
++
+   // No layout work for images without text or when the authored position is final.
+   const bool bars = BarsApply();
+-  if (!items.empty() && (m_bitmapPosition || m_bitmapsInView || bars) && IsLineOfText())
++  if ((m_bitmapPosition || m_bitmapsInView || bars) && IsLineOfText())
+     RepositionBitmapSubtitles(items, bars);
+ 
+   if (!m_lift.Idle())
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index 0391626b2f62528132e51ea7f98c6b273d46e05d..4a1d886eeab5e7b6769f2f2c0e656edc4b628e12 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -21,6 +21,7 @@
+ #include "utils/Observer.h"
+ 
+ #include <atomic>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <optional>
+@@ -203,7 +204,7 @@ namespace OVERLAY {
+ 
+     // render overlays already in HDR (not sRGB)
+     // Hades: returns the rectangle that bounds the quads drawn (screen coordinates; none: nothing drawn)
+-    std::optional<CRect> RenderHDROverlays(int idx);
++    std::optional<CRect> RenderHDROverlays(int idx, const std::function<void()>& beforeDraw = {});
+     //! Hades: the rectangle that bounds the text subtitles of the frame prepared last
+     //! (PrepareOverlays(): what libass draws, in screen coordinates; none: no text drawn), which the
+     //! GUI pass draws (for the bars of native Dolby Vision, issue #40)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 0331cf0b8645b7523ece9a5b7ba202ba67a92c25..adce3c13f387d696c727ef7a25400d1e59fdeebb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -47,6 +47,7 @@
+ #include "windowing/WinSystem.h"
+ 
+ #include <chrono>
++#include <functional>
+ #include <memory>
+ #include <mutex>
+ #include <vector>
+@@ -1309,11 +1310,20 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     // with native Dolby Vision output these overlays go into the DV picture
+     auto* dvWindow =
+         dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+-    const bool dvOverlays = dvWindow && m_overlays.HasVisibleOverlay(m_presentsource) &&
+-                            dvWindow->BeginDVBridgeHDROverlays();
+-#endif
+-    const std::optional<CRect> hdrDrawn = m_overlays.RenderHDROverlays(m_presentsource);
+-#ifdef HAVE_DVBRIDGE
++    bool dvOverlays = false;
++    std::function<void()> beforeDraw;
++    if (dvWindow && m_overlays.HasVisibleOverlay(m_presentsource))
++    {
++      const auto begin = [dvWindow, &dvOverlays]
++      {
++        dvOverlays = dvWindow->BeginDVBridgeHDROverlays();
++      };
++      if (dvWindow->DeferDVBridgeHDROverlays())
++        beforeDraw = begin;
++      else
++        begin();
++    }
++    const std::optional<CRect> hdrDrawn = m_overlays.RenderHDROverlays(m_presentsource, beforeDraw);
+     if (dvOverlays)
+       dvWindow->EndDVBridgeHDROverlays(
+           hdrDrawn ? std::optional<std::array<float, 4>>(
+@@ -1341,6 +1351,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+                : std::nullopt,
+           stream);
+     }
++#else
++    m_overlays.RenderHDROverlays(m_presentsource);
+ #endif
+   }
+ 
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index e91a5e75d4b3c65e322112d431d874f16e05ab23..dbbde051c4406b1b8877c9a7c9f511c00d71fc21 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -8,6 +8,7 @@ set(SOURCES TestActiveAreaZoom.cpp
+             TestFieldShader.cpp
+             TestFilmMemory.cpp
+             TestOverlayRendererUtil.cpp
++            TestSamiPacketConverter.cpp
+             TestStereoEyeSize.cpp
+             TestSubtitleReplayBoundary.cpp
+             TestVideoCodecPictureFormat.cpp
+diff --git a/xbmc/cores/VideoPlayer/test/TestSamiPacketConverter.cpp b/xbmc/cores/VideoPlayer/test/TestSamiPacketConverter.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..858568063828f374ca8599352c8472dee518b9ce
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestSamiPacketConverter.cpp
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/DVDSubtitles/DVDSubtitleTagSami.h"
++#include "utils/CharsetConverter.h"
++
++#include <string>
++
++#include <gtest/gtest.h>
++
++TEST(TestSamiPacketConverter, StylesCloseWithinEachPacket)
++{
++  CSamiPacketConverter parser;
++  std::string cue{"<i>first"};
++  ASSERT_TRUE(parser.Convert(cue));
++  EXPECT_EQ("{\\i1}first{\\i0}", cue);
++
++  cue = "</i>second &amp; third";
++  ASSERT_TRUE(parser.Convert(cue));
++  EXPECT_EQ("second & third", cue);
++
++  cue = "<font color='#112233'>fourth";
++  ASSERT_TRUE(parser.Convert(cue));
++  EXPECT_EQ("{\\c&H332211&}fourth{\\c}", cue);
++
++  cue = "&nbsp;";
++  ASSERT_TRUE(parser.Convert(cue));
++  EXPECT_TRUE(cue.empty());
++
++  parser.Reset();
++  cue = "  fifth & sixth  ";
++  ASSERT_TRUE(parser.Convert(cue));
++  EXPECT_EQ("fifth & sixth", cue);
++}
++
++TEST(TestSamiPacketConverter, LimitKeepsOnlyCompleteCharacters)
++{
++  CSamiPacketConverter parser;
++  const std::string face{"\xF0\x9F\x98\x80"};
++  const std::string fits = std::string(4092, 'x') + face;
++  std::string cue = fits + "more";
++  ASSERT_TRUE(parser.Convert(cue));
++  EXPECT_EQ(fits, cue);
++
++  const std::string prefix(4095, 'x');
++  cue = prefix + face + "more";
++  ASSERT_TRUE(parser.Convert(cue));
++  EXPECT_EQ(prefix, cue);
++}
++
++TEST(TestSamiPacketConverter, PlainTextStillUsesTheCharacterConverter)
++{
++  std::string cue{"left\xFFright"};
++  std::wstring wide;
++  std::string normalized;
++  g_charsetConverter.utf8ToW(cue, wide, false);
++  g_charsetConverter.wToUTF8(wide, normalized);
++  ASSERT_NE(cue, normalized);
++
++  CSamiPacketConverter parser;
++  ASSERT_TRUE(parser.Convert(cue));
++  EXPECT_EQ(normalized, cue);
++}
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index d7fef3aa0176e9c304854d30ec6926b371ca01f9..34e8b4da397868c70fec018f7314cb2a3974c789 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -289,6 +289,7 @@ void CAdvancedSettings::Initialize()
+   m_cacheChunkSize.reset();
+   m_videoChromaStep = -1;
+   m_videoDVKeepRepeats = true;
++  m_videoDVKeepStaticGui = false;
+   m_videoDVKeepByCommit = false;
+   m_videoDVVerify = 0;
+   m_videoDVPassTimes = false;
+@@ -847,6 +848,7 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+     XMLUtils::GetInt(pElement, "dvstepdown", m_videoDVStepDown, 0, 3);
+     XMLUtils::GetInt(pElement, "chromastep", m_videoChromaStep, 0, 3);
+     XMLUtils::GetBoolean(pElement, "dvkeeprepeats", m_videoDVKeepRepeats);
++    XMLUtils::GetBoolean(pElement, "dvkeepstaticgui", m_videoDVKeepStaticGui);
+     XMLUtils::GetBoolean(pElement, "dvkeepbycommit", m_videoDVKeepByCommit);
+     XMLUtils::GetInt(pElement, "dvverify", m_videoDVVerify, 0, 1000000);
+     XMLUtils::GetBoolean(pElement, "dvpasstimes", m_videoDVPassTimes);
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index 6e3318379d55dbce36ddde6c7e55af6a8897b9b9..4320f7ba2b9018528a0118b29c6a83a22aac6b68 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -245,6 +245,8 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     //! same way (paused, or a film at a higher refresh rate) is kept there instead
+     //! (video/dvkeeprepeats). Off to have every refresh drawn, as before
+     bool m_videoDVKeepRepeats;
++    //! Keep a paused frame with a previously reused GUI (video/dvkeepstaticgui).
++    bool m_videoDVKeepStaticGui;
+     //! Hades: ... and such a picture is committed again, its commit waiting for its flip, instead
+     //! of the vblanks pacing it (video/dvkeepbycommit; CDVRepeatKeep): a picture can be kept where
+     //! the driver has no vblank (nvidia-drm). Off, the default, until it is measured on a GPU
+diff --git a/xbmc/utils/HTMLUtil.cpp b/xbmc/utils/HTMLUtil.cpp
+index 8687ffe1474b94f23ec4e08b02b857f12734ef06..68b238c5c7c82868fc92543a763b6396b4aad6d1 100644
+--- a/xbmc/utils/HTMLUtil.cpp
++++ b/xbmc/utils/HTMLUtil.cpp
+@@ -183,14 +183,13 @@ static const HTMLMapping mappings[] =
+ 
+ void CHTMLUtil::ConvertHTMLToW(const std::wstring& strHTML, std::wstring& strStripped)
+ {
+-  //! @todo STRING_CLEANUP
+-  if (strHTML.empty())
+-  {
+-    strStripped.clear();
+-    return ;
+-  }
+-  size_t iPos = 0;
+   strStripped = strHTML;
++  // Skip only entity expansion. The caller still normalizes the subtitle text.
++  const auto first = strStripped.find(L'&');
++  if (first == std::wstring::npos || strStripped.find(L';', first) == std::wstring::npos)
++    return;
++
++  size_t iPos = 0;
+   while (mappings[iPos].html)
+   {
+     StringUtils::Replace(strStripped, mappings[iPos].html,std::wstring(1, mappings[iPos].w));
+diff --git a/xbmc/utils/test/TestHTMLUtil.cpp b/xbmc/utils/test/TestHTMLUtil.cpp
+index 7d0e515c101241eb01b187bcace71aa7dec8d3c0..39ce656622354e7f30dbfae6db3cd82280244b1a 100644
+--- a/xbmc/utils/test/TestHTMLUtil.cpp
++++ b/xbmc/utils/test/TestHTMLUtil.cpp
+@@ -34,3 +34,21 @@ TEST(TestHTMLUtil, ConvertHTMLToW)
+   HTML::CHTMLUtil::ConvertHTMLToW(inw, varstrw);
+   EXPECT_STREQ(refstrw.c_str(), varstrw.c_str());
+ }
++
++TEST(TestHTMLUtil, ReusingTheDestinationWithAndWithoutEntities)
++{
++  std::wstring output;
++  HTML::CHTMLUtil::ConvertHTMLToW(L"A &amp; B &#65; &#x42;", output);
++  EXPECT_EQ(L"A & B A B", output);
++
++  HTML::CHTMLUtil::ConvertHTMLToW(L"A & B", output);
++  EXPECT_EQ(L"A & B", output);
++  HTML::CHTMLUtil::ConvertHTMLToW(L"plain", output);
++  EXPECT_EQ(L"plain", output);
++  HTML::CHTMLUtil::ConvertHTMLToW(L"", output);
++  EXPECT_TRUE(output.empty());
++
++  output = L"x &lt; y";
++  HTML::CHTMLUtil::ConvertHTMLToW(output, output);
++  EXPECT_EQ(L"x < y", output);
++}
+diff --git a/xbmc/windowing/gbm/DVAhead.h b/xbmc/windowing/gbm/DVAhead.h
+index 39d4074a4d82e7887667526197c362fbdfc5f1f0..b82eaaff3b7d251debab967d6489c168e4b3617e 100644
+--- a/xbmc/windowing/gbm/DVAhead.h
++++ b/xbmc/windowing/gbm/DVAhead.h
+@@ -89,6 +89,16 @@ namespace GBM
+  * TimedWithoutGui()) took more than a refresh period of GPU time; SUSTAIN_HITS marked runs call for
+  * frames ahead (SustainedRuns()). An RTX 4080 SUPER, in every log of it at hand (1.0: 1 142 windows
+  * without GUI elements), had one window with both; its misses come without such frames.
++ *
++ * Hades: frames with something drawn over the picture are a matter of their own. On a UHD Graphics
++ * 630 a profile 7 film takes 14 ms of the 41.7 of its refresh, and 36 to 42 with the controls over
++ * it: frames ahead were called for by the second average after the controls came (a frame every
++ * other refresh until then, some four seconds of it), were given up a second after they went, and
++ * all of that came again with the next press of a key (981 pictures skipped in an evening). So what
++ * the frames with something over them call for is kept until such frames are light, whatever the
++ * frames without them take: the GUI, a refresh later that way, is over the picture only in the
++ * former. And they call for it as soon as a quarter of a second's worth of them missed their
++ * refresh (PresentedOver()), not when their average is known.
+  */
+ class CDVAhead
+ {
+@@ -134,9 +144,10 @@ public:
+ 
+   /*!
+    * \brief The GPU time of a frame of a video that is playing
++   * \param over something was drawn over the picture of the frame (Hades)
+    * \return what the average of the last frames changed, to be logged
+    */
+-  Change Measured(double ms, double periodMs)
++  Change Measured(double ms, double periodMs, bool over = false)
+   {
+     if (!(ms > 0.0) || !(periodMs > 0.0))
+       return Change::NONE;
+@@ -166,20 +177,67 @@ public:
+     // end the other)
+     const bool byTime = m_needed && SamePeriod(periodMs, m_neededPeriod);
+     const bool byMisses = MissesCallForIt(periodMs);
+-    if (!m_missesOnly && !byTime && !byMisses && m_average >= (aside ? 1.0 : HEAVY) * periodMs)
++    const bool byOver = OverCallsForIt(periodMs);
++    if (!m_missesOnly && m_average >= (aside ? 1.0 : HEAVY) * periodMs)
+     {
++      // (what the frames with something over them call for outlasts them, but not by an average
++      // of the time set aside, which tells little of the ones that follow)
++      if (over && !aside)
++        OverCalls(periodMs);
++      if (byTime || byMisses)
++        return Change::NONE;
+       m_needed = true;
+       m_neededPeriod = periodMs;
+-      return Recovering(periodMs) ? Change::NONE : Change::NEEDED;
++      return byOver || Recovering(periodMs) ? Change::NONE : Change::NEEDED;
+     }
+-    if (byTime && !aside && m_average <= LIGHT * periodMs)
++    if ((byTime || byOver) && !aside && m_average <= LIGHT * periodMs)
+     {
+-      m_needed = false;
+-      return byMisses || Recovering(periodMs) ? Change::NONE : Change::NOT_NEEDED;
++      if (byTime)
++        m_needed = false;
++      // (light on average and late all the same, twice: their average does not end it again)
++      if (over && !m_missesOnly && m_overBursts < OVER_BURSTS)
++        m_overNeeded = false;
++      return Needed(periodMs) || Recovering(periodMs) ? Change::NONE : Change::NOT_NEEDED;
+     }
+     return Change::NONE;
+   }
+ 
++  /*!
++   * \brief Hades: a frame of the video playing with something drawn over its picture, presented the
++   *        way that waits, with nothing but the picture in its commit, and whether it missed its
++   *        refresh
++   * \param over false for any other frame: the frames counted are those since the last of them
++   * \return NEEDED when such frames now call for frames ahead (told once), else NONE
++   */
++  Change PresentedOver(bool over, bool late, double periodMs)
++  {
++    if (!over || !(periodMs > 0.0) || !SamePeriod(periodMs, m_overPeriod))
++    {
++      m_overLate = 0;
++      m_overPeriod = periodMs;
++      if (!over || !(periodMs > 0.0))
++        return Change::NONE;
++    }
++    m_overLate = (m_overLate << 1) | (late ? 1u : 0u);
++    // Where the way that waits is the one tried (SetMissesOnly()), twice as long, as the short runs
++    // of the frames without anything over them (QUICK_RUNS)
++    const unsigned int runs = m_missesOnly ? QUICK_RUNS : 1;
++    const unsigned long long window = (1ULL << (runs * QUICK_WINDOW)) - 1;
++    m_overLast = static_cast<unsigned int>(std::popcount(m_overLate & window));
++    if (!late || m_overLast < runs * QUICK_LATE || Needed(periodMs))
++      return Change::NONE;
++    m_overLate = 0;
++    if (m_overBursts < OVER_BURSTS)
++      ++m_overBursts;
++    OverCalls(periodMs);
++    return Recovering(periodMs) ? Change::NONE : Change::NEEDED;
++  }
++
++  //! Hades: the frames that missed their refresh when PresentedOver() was last told of one, and of
++  //! how many, for the log
++  unsigned int OverMissed() const { return m_overLast; }
++  unsigned int OverOf() const { return (m_missesOnly ? QUICK_RUNS : 1) * QUICK_WINDOW; }
++
+   // A light average can return the output to waiting just before
+   // a run of missed refreshes. Look for that burst on playing pictures,
+   // including those with subtitles alone. Keep it out of the longer
+@@ -387,6 +445,7 @@ public:
+   void Seeked()
+   {
+     ForgetReturn();
++    m_overLate = 0;
+     m_count = 0;
+     m_sum = 0.0;
+     m_windowAside = false;
+@@ -418,7 +477,14 @@ public:
+   bool Needed(double periodMs) const
+   {
+     return (!m_missesOnly && m_needed && SamePeriod(periodMs, m_neededPeriod)) ||
+-           MissesCallForIt(periodMs);
++           MissesCallForIt(periodMs) || OverCallsForIt(periodMs);
++  }
++
++  //! Hades: ... because frames with something drawn over the picture did (Measured(),
++  //! PresentedOver())
++  bool OverCallsForIt(double periodMs) const
++  {
++    return m_overNeeded && SamePeriod(periodMs, m_overNeededPeriod);
+   }
+ 
+   //! Hades: ... because frames presented the way that waits missed their refreshes
+@@ -477,6 +543,7 @@ public:
+   bool Ended()
+   {
+     ForgetReturn();
++    m_overLate = 0; // Hades: (what such frames called for is kept, as the rest)
+     bool gone = false;
+     if (m_off && !m_gone)
+       gone = m_gone = ++m_outputsOff >= OUTPUTS;
+@@ -513,6 +580,15 @@ private:
+     return m_recovery && !m_missesOnly && SamePeriod(periodMs, m_returnPeriod);
+   }
+ 
++  //! Hades: frames with something drawn over the picture call for frames ahead at this rate
++  void OverCalls(double periodMs)
++  {
++    if (!SamePeriod(periodMs, m_overNeededPeriod))
++      m_overBursts = std::min(m_overBursts, 1u); // (at another rate: what was seen there)
++    m_overNeeded = true;
++    m_overNeededPeriod = periodMs;
++  }
++
+   void ForgetReturn()
+   {
+     m_returnLeft = m_returnLate = m_recovery = 0;
+@@ -592,9 +668,19 @@ public:
+   //! 4080 SUPER or RTX 5090 log does)
+   static constexpr unsigned int SUSTAIN_HITS = 7;
+   static constexpr double SUSTAIN_OVER = 1.0;
++  //! Hades: PresentedOver(): the times that it called for frames ahead from which an average of
++  //! light frames no longer ends that
++  static constexpr unsigned int OVER_BURSTS = 2;
+ 
+ private:
+ 
++  // Hades: frames with something drawn over the picture (PresentedOver(), Measured())
++  unsigned long long m_overLate = 0; //!< the last ones: 1 for one that missed, the newest lowest
++  double m_overPeriod = 0.0;
++  unsigned int m_overLast = 0;
++  unsigned int m_overBursts = 0;
++  bool m_overNeeded = false;
++  double m_overNeededPeriod = 0.0;
+   double m_returnPeriod = 0.0;
+   unsigned int m_returnLeft = 0;
+   unsigned int m_returnLate = 0;
+diff --git a/xbmc/windowing/gbm/DVRepeatKeep.h b/xbmc/windowing/gbm/DVRepeatKeep.h
+index f0a624b24dc6dc15df04a6eea2d6214659186fc9..8b4264e6fbab452e96a4881521c14c5954fa442d 100644
+--- a/xbmc/windowing/gbm/DVRepeatKeep.h
++++ b/xbmc/windowing/gbm/DVRepeatKeep.h
+@@ -11,6 +11,7 @@
+ #include <array>
+ #include <cerrno>
+ #include <cstddef>
++#include <cstdint>
+ #include <string>
+ 
+ namespace KODI
+@@ -53,6 +54,24 @@ namespace GBM
+ class CDVRepeatKeep
+ {
+ public:
++  // An optional, paused GUI repeat needs a previously accepted composite.
++  // Zero is never a reusable revision, even when both sides say zero.
++  struct Gui
++  {
++    uint64_t revision{0};
++    unsigned int texture{0};
++    int level{0};
++    bool lowLatency{false};
++    unsigned int generation{0};
++
++    bool Matches(const Gui& other) const
++    {
++      return revision != 0 && texture != 0 && revision == other.revision &&
++             generation != 0 && generation == other.generation &&
++             texture == other.texture && level == other.level && lowLatency == other.lowLatency;
++    }
++  };
++
+   //! Why a picture that was on the screen, and that a frame would draw again, was drawn again
+   enum class Reason
+   {
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 5710b6673a5d6d6d99c49949cce60d5f2a40d42d..64556e9d27f8881e0a9c9ed0d1e167852c4a26e7 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1000,6 +1000,27 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         cover = CDVBridgeGLES::Cover::BOX;
+       }
+     }
++    // A failed GUI pack may need a plain pack of the same picture. Redraw only a GUI
++    // the packer was actually asked to composite. Do not advance the reuse state twice.
++    const auto redrawGui = [this, gui = m_dvGuiOver]
++    {
++      if (!gui || !m_dvFrame || !m_dvBridge || !m_outputHandover.HoldsOutput() ||
++          m_dvBridge->GuiInPlace())
++        return false;
++      // The packer already checked the draw and restored GL state.
++      if (glGetError() != GL_NO_ERROR)
++        return false;
++      if (m_dvStats.guiInPlace)
++        --m_dvStats.guiInPlace;
++      m_dvPrepared.gui = {};
++      m_dvGuiRetry = true;
++      CompositeGui();
++      m_dvDrawnOver = false;
++      const bool drawn = std::exchange(m_dvGuiOver, false);
++      return drawn && m_dvFrame && glGetError() == GL_NO_ERROR;
++    };
++    if (!m_dvGuiOver || m_dvOverlaysOver || m_dvOverlaysEmpty)
++      m_dvPrepared.gui = {};
+     m_dvDrawnOver = false;
+     m_dvGuiOver = false;
+     m_dvOverlaysOver = false;
+@@ -1009,11 +1030,13 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       m_dvGuiDrawn = 0;
+     // EGL's window framebuffer has a bottom-left GL origin, while transport
+     // metadata is indexed from the top-left of the HDMI raster.
+-    if (m_dvFrame && m_dvBridge && m_dvBridge->Pack(0, m_nWidth, m_nHeight, true, cover))
++    if (m_dvFrame && m_dvBridge && m_dvBridge->Pack(0, m_nWidth, m_nHeight, true, cover, redrawGui))
+     {
+       // Hades: the level its pixels drawn over were converted at (CDVGuiLevel): its time and its
+       // presentation count for that level
+       m_dvGuiDrawn = m_dvBridge->GuiDrawn();
++      if (m_dvGuiDrawn != m_dvPrepared.gui.level)
++        m_dvPrepared.gui = {};
+       m_dvStepFrame.drawn = m_dvGuiDrawn;
+       // Hades: the line over the video gives way where something over the picture makes it be drawn
+       // simpler, and follows the active area of the picture (utils/MiniInfo.h)
+@@ -1239,6 +1262,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       m_dvBridge->Presented(presented);
+     // Hades: what the next frames can keep on the screen instead of drawing it again
+     m_dvShown = presented ? m_dvPrepared : DVPicture{};
++    if (presentedAhead)
++      m_dvShown.gui = {};
+     // ... and whether what the screen shows is what the check copied last
+     m_dvVerifyShownCopied = presented && copied && m_dvPrepared.clean;
+     m_dvVerifyShownDirect = shownDirect;
+@@ -1308,6 +1333,11 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       if (presented && !presentedAhead && plainFrame && drainFlipNs == 0 && periodMs > 0 &&
+           m_dvStepFrame.valid && m_dvStepFrame.measured)
+         DVAheadWaited(late, periodMs);
++      // Hades: ... and the same of the frames with something drawn over the picture, as soon as a
++      // few of them close together do (CDVAhead::PresentedOver())
++      DVAheadOver(presented && !presentedAhead && plainFrame && drainFlipNs == 0 &&
++                      m_passSeekNs == 0 && m_dvStepFrame.valid && m_dvStepFrame.over,
++                  late, periodMs);
+       // Keep the ordinary decision first. A burst on returning to
+       // waiting only earns a bounded retry in this stretch of video.
+       if (m_dvAheadModeRead && m_dvAheadMode == CDVAhead::Mode::NEEDED &&
+@@ -4146,8 +4176,14 @@ void CWinSystemGbmGLESContext::EndGuiComposite()
+ void CWinSystemGbmGLESContext::CompositeGui()
+ {
+   // Hades: whether the picture's pass ran in this frame is what the next frame may rely on
+-  m_guiVideoLast = m_guiVideoNow;
+-  m_guiVideoNow = false;
++#ifdef HAVE_DVBRIDGE
++  const bool retry = std::exchange(m_dvGuiRetry, false);
++  if (!retry)
++#endif
++  {
++    m_guiVideoLast = m_guiVideoNow;
++    m_guiVideoNow = false;
++  }
+ 
+   if (!m_guiFbo.IsValid() || !m_guiFbo.IsBound() || !m_compositeShader)
+     return;
+@@ -4207,7 +4243,9 @@ void CWinSystemGbmGLESContext::CompositeGui()
+                               "picture of the frame has no framebuffer to draw into): it is not "
+                               "shown");
+       m_dvFrame = false;
+-      DVBridgeFrameShown(false, m_dvFramePts, m_tunnelSerial);
++      // PresentRender() has already recorded its attempt when it asks for a redraw.
++      if (!retry)
++        DVBridgeFrameShown(false, m_dvFramePts, m_tunnelSerial);
+       return;
+     }
+     // Hades: the packer composites the GUI itself, from this texture (RenderDVBridge(),
+@@ -10980,6 +11018,7 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+   }
+   m_dvEngine = CDVEngineSettings::Resolve(read, fromFile);
+   m_dvKeepRepeats = m_dvEngine.keepRepeats;
++  m_dvKeepStaticGui = advanced && advanced->m_videoDVKeepStaticGui;
+   // Hades: how a kept picture is paced in this native output: by the vblanks, or, where
+   // advancedsettings.xml asks for it (video/dvkeepbycommit), by a commit of the same picture
+   const bool keepByCommit = advanced && advanced->m_videoDVKeepByCommit;
+@@ -11838,6 +11877,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+       seeks != m_dvStepSeeksSeen)
+   {
+     m_dvStepSeeksSeen = seeks;
++    m_dvShown.gui = {};
+     for (auto& step : m_dvStep.Now())
+       step.Seeked();
+     m_dvGuiLevel.Seeked();
+@@ -11882,9 +11922,10 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // other frame at level 0, the conversion as it was. The bridge draws a level only for a picture
+   // of profile 5 in the source transport, with its programs and its target made, else the highest
+   // below it.
+-  m_dvBridge->SetGuiLevel(guiFrame && !upscaling && m_dvStepForced < 0 && m_dvStepAuto && foreseen != 0
+-                              ? m_dvGuiLevel.Level(foreseen, m_dvStepBase, DVRefreshPeriodMs())
+-                              : 0);
++  const int guiLevel = guiFrame && !upscaling && m_dvStepForced < 0 && m_dvStepAuto && foreseen != 0
++                           ? m_dvGuiLevel.Level(foreseen, m_dvStepBase, DVRefreshPeriodMs())
++                           : 0;
++  m_dvBridge->SetGuiLevel(guiLevel);
+   // (as the setting gives it, or as measured for its load). Hades: a picture that goes out in the
+   // source transport is drawn directly whenever nothing is over it (unless the
+   // setting asks for the composed way): that way is the composition of its planes and their
+@@ -11918,6 +11959,21 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // (the metadata gives the picture bars, which are written first where the picture fills the
+   // raster: another kind of render, for the check)
+   const bool bars = foresaw && (l5[0] > 0 || l5[1] > 0 || l5[2] > 0 || l5[3] > 0);
++  // Only a native, unmodified picture whose composed GUI is already
++  // stable. A moving active area or a new measurement can change the
++  // payload even though the source and GUI texture have not changed.
++  if (m_dvKeepStaticGui && m_dvKeepRepeats && guiFrame && !m_guiWillRender && m_guiReusing &&
++      !m_guiFboClean && !m_dvOverlays && !m_guiPassDebug && !verifying && !comparing &&
++      !upscaling && !measuredPicture && !hdr10Plus && !layered && !residual && foresaw &&
++      !layerNotDecoded && !enhancement &&
++      !bars && !m_dvMenus && !layer.stereo && !m_dvAheadShown && !m_dvMovePending &&
++      !m_dvHandOver && m_compositeShader && !HADES_SCOPES::IsActive())
++  {
++    const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++    if (player && player->IsPausedPlayback())
++      frame.gui = {m_compositeRevision, m_guiFbo.Texture(), guiLevel, m_dvBridge->LowLatency(),
++                   m_guiGen};
++  }
+   const auto prepareStart = std::chrono::steady_clock::now();
+   // Hades: what is not the preparation of the frame itself (the warm-up, the reference of a
+   // check), left out of its time
+@@ -12092,12 +12148,12 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   }
+   // (Hades: with the composite's tone curve, which the packer draws the same way)
+   if (!overlayFree && !captured && drawnTiles && m_guiFbo.IsValid())
+-    m_dvBridge->SetDrawnOver(m_guiFbo.Texture(), m_guiFboWidth, m_guiFboHeight,
++    m_dvBridge->SetDrawnOver(m_guiFbo.Texture(), m_guiFboWidth, m_guiFboHeight, serial,
+                              m_compositeShader ? m_compositeRevision : 0, guiInPlace,
+                              m_compositeShader ? m_compositeShader->GetGamma() : 0.0f,
+                              guiInPlaceStandard);
+   else
+-    m_dvBridge->SetDrawnOver(0, 0, 0);
++    m_dvBridge->SetDrawnOver(0, 0, 0, 0);
+   DVGpuTimerMark(true);
+   // Hades: the 3D LUT of the display (DisplayLut.h): Low-Latency, which the bridge maps to the display, takes the
+   // display's LUT for HDR; native Dolby Vision that the TV maps takes none (the bridge never applies one to it)
+@@ -12172,6 +12228,8 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // neither for the levels of the frames with GUI elements nor for presenting a frame ahead
+   const bool reused = m_dvFrame && m_dvBridge->Reused();
+   // (Hades: and one of the two ways that the choice of the way compares)
++  if (!reused)
++    m_dvPrepared.gui = {};
+   const bool pathMeasured = measured && !sourceWay;
+   if (overlayFree && still)
+     m_dvStats.still++;
+@@ -12220,6 +12278,8 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+         m_dvSubtitlesOnly && (m_guiWillRender || m_guiReusing) && !guiElements && !m_guiPassDebug &&
+         !captured && !m_dvMenus && !still && !reused && !upscaling && !m_dvExtraWork &&
+         !m_dvVerifyPending;
++    m_dvStepFrame.over = !overlayFree && !captured && !m_dvMenus && !still && !reused &&
++                         !upscaling && !m_dvExtraWork && !m_dvVerifyPending;
+     m_dvStepFrame.gui = guiMeasured && !m_dvExtraWork && !m_dvVerifyPending;
+     m_dvStepFrame.base = m_dvStepBase;
+     m_dvStepFrame.guiStep = guiStepMeasured && !m_dvExtraWork && !m_dvVerifyPending;
+@@ -12237,6 +12297,23 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   return m_dvFrame;
+ }
+ 
++bool CWinSystemGbmGLESContext::DeferDVBridgeHDROverlays() const
++{
++  // Text and SDR bitmaps are already in the GUI. Opening the PQ target for an empty
++  // pass would force a second composite and invalidate the clean picture on pause.
++  if (!m_outputHandover.HoldsOutput() || !m_dvFrame || !m_dvBridge || m_dvMenus ||
++      !m_dvBridge->GuiInPlace())
++    return false;
++  if (m_dvBridge->LowLatency())
++    return true;
++  // Standard Dolby Vision measures the part of the GUI that extends into the bars.
++  // Keep the ordinary pass unless the GUI will be shown and the packer can measure it.
++  return m_dvBridge->CanCoverInPlace() && m_guiFbo.IsValid() && m_guiFbo.IsBound() &&
++         (m_guiWillRender ? m_guiPassElements != 0
++                          : m_guiReusing && !m_guiFboClean &&
++                                !(m_DRM && m_DRM->GetVideoPlane() && m_DRM->GetGuiPlane()));
++}
++
+ bool CWinSystemGbmGLESContext::BeginDVBridgeHDROverlays()
+ {
+   // Kodi draws PQ bitmap subtitles (overlays with m_isHDROverlay, e.g. the PGS of a PQ stream)
+@@ -17478,15 +17555,18 @@ void CWinSystemGbmGLESContext::DVGpuTimerCollect()
+       // the edge of its time makes all along (CDVAhead::SustainedRuns())
+       if (!gui)
+         m_dvAhead.TimedWithoutGui(ms, period);
+-      const auto change = m_dvAhead.Measured(ms, period);
++      const auto change = m_dvAhead.Measured(ms, period, gui != 0 && !timer.upscaled);
+       if (change != CDVAhead::Change::NONE && m_dvAheadModeRead &&
+           m_dvAheadMode == CDVAhead::Mode::NEEDED)
+         CLog::Log(LOGINFO,
+                   "DVBridge: the frames take {:.1f} ms of GPU time on average (fidelity step-down "
+                   "level {}), of the {:.1f} ms of a refresh: presenting them a frame ahead is {} "
+-                  "called for",
++                  "called for{}",
+                   m_dvAhead.Average(), timer.step, period,
+-                  change == CDVAhead::Change::NEEDED ? "now" : "no longer");
++                  change == CDVAhead::Change::NEEDED ? "now" : "no longer",
++                  change == CDVAhead::Change::NEEDED && m_dvAhead.OverCallsForIt(period)
++                      ? ", until frames with something drawn over the picture are light again"
++                      : "");
+     }
+     // Hades (V11): a frame drawn with the upscaler: its GPU time is the upscaler's (UpscaleStatsLog()); for the
+     // step-down and the levels under the GUI it is no measure (DVGpuTimerTag(): not measured, below)
+@@ -18228,6 +18308,23 @@ void CWinSystemGbmGLESContext::DVAheadWaited(bool late, double periodMs)
+ #endif
+ }
+ 
++void CWinSystemGbmGLESContext::DVAheadOver(bool over, bool late, double periodMs)
++{
++#if defined(EGL_ANDROID_native_fence_sync) && defined(EGL_KHR_fence_sync)
++  // (as DVAheadWaited())
++  if (!m_eglFence || !m_dvAheadModeRead || m_dvAheadMode != CDVAhead::Mode::NEEDED ||
++      m_dvAhead.Off())
++    return;
++  if (m_dvAhead.PresentedOver(over, late, periodMs) != CDVAhead::Change::NEEDED)
++    return;
++  CLog::Log(LOGINFO,
++            "DVBridge: frames with something drawn over the picture, presented the way that waits, "
++            "missed their refresh ({} of the last {}, or fewer since it came): presenting the "
++            "frames of this video a frame ahead is now called for",
++            m_dvAhead.OverMissed(), m_dvAhead.OverOf());
++#endif
++}
++
+ void CWinSystemGbmGLESContext::FinishDVBridgeRendering()
+ {
+   glFinish();
+@@ -18288,7 +18385,8 @@ bool CWinSystemGbmGLESContext::DVKeepsPicture(const DVPicture& frame) const
+   { return DVBRIDGE::SameGeometry(a, b); };
+   // (Hades: and only while something can pace it: CDVRepeatKeep)
+   return m_dvKeepRepeats && m_dvKeep.Way(m_dvAheadShown) != CDVRepeatKeep::Pace::NONE &&
+-         frame.valid && frame.serial != 0 && frame.clean && m_dvShown.valid && m_dvShown.clean &&
++         frame.valid && frame.serial != 0 && m_dvShown.valid &&
++         ((frame.clean && m_dvShown.clean) || frame.gui.Matches(m_dvShown.gui)) &&
+          m_dvShown.serial == frame.serial && m_dvShown.layered == frame.layered &&
+          m_dvShown.allowPacked == frame.allowPacked && m_dvShown.step == frame.step &&
+          same(m_dvShown.geometry, frame.geometry) && m_dvSignalling && !m_dvEndDeferred &&
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index acccf26485ebddb638bf42a4e3241b8f5e85c582..223355d666a5f85bc13fa04e9f260f76b5aed428 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -336,6 +336,8 @@ public:
+   //! composed as the RPU says (its source display and its L6), or in Low-Latency the one mapped to
+   //! the display (its peak); HDR over the tunnel and the ordinary output: the window system's
+   bool FillCaptureHdrMetadata(KODI::RENDERING::CAPTURE::CaptureResult& result) override;
++  //! Keep the GUI in the packer until a subtitle needs the PQ target.
++  bool DeferDVBridgeHDROverlays() const;
+   //! Route the HDR overlays that Kodi draws right after the video into the Dolby Vision PQ
+   //! picture. Returns false (nothing changed) when there is no such picture this frame.
+   bool BeginDVBridgeHDROverlays();
+@@ -2479,6 +2481,7 @@ private:
+     //! directly when it was (allowPacked)
+     bool clean = false;
+     bool allowPacked = false;
++    CDVRepeatKeep::Gui gui{};
+     //! the fidelity step-down level it is drawn at (m_dvStepLevel): another level draws other
+     //! bytes
+     int step = 0;
+@@ -2488,6 +2491,7 @@ private:
+   bool m_dvRepeat = false; //!< this pass keeps the picture on the screen (RenderDVBridge())
+   //! videoscreen.hadesdvkeeprepeats with video/dvkeeprepeats, read for each native output
+   bool m_dvKeepRepeats = true;
++  bool m_dvKeepStaticGui = false;
+   //! Hades: how a kept picture is paced (vblanks, or a commit), and what is known of the vblanks
+   CDVRepeatKeep m_dvKeep;
+   //! ... a picture on the screen is drawn again: why, for the log
+@@ -2519,6 +2523,9 @@ private:
+   //! Hades: a frame presented the way that waits that tells whether such frames miss their refresh
+   //! (CDVAhead::PresentedWaiting()), and whether it missed its own
+   void DVAheadWaited(bool late, double periodMs);
++  //! Hades: a frame was presented: over, one with something drawn over the picture that says
++  //! whether such frames come with their refresh the way that waits (CDVAhead::PresentedOver())
++  void DVAheadOver(bool over, bool late, double periodMs);
+   //! Hades: when the flips of the frames come against the player's clock, per way (CPresentLag):
+   //! the frame chosen last (VideoFrameChosen()) ...
+   std::atomic<int64_t> m_lagChosenNs{0};
+@@ -2663,6 +2670,7 @@ private:
+     unsigned int ladder = 0;
+     bool measured = false; //!< without GUI elements, its picture not standing still
+     bool subtitlesOnly = false; //!< a playing picture with only subtitles over it
++    bool over = false; //!< Hades: a playing picture with anything drawn over it (CDVAhead)
+     //! Hades: with GUI elements, as DVGpuTimer::gui, and the level of the conversion under the GUI
+     //! it was drawn at: what CDVGuiLevel::Presented() is told
+     bool gui = false;
+@@ -2762,6 +2770,8 @@ private:
+   //! texture was composited over it (by Kodi or by the packer); PQ subtitles were drawn into it, within
+   //! m_dvOverlayBox of the raster; none were (the call drew nothing)
+   bool m_dvGuiOver = false;
++  //! A single call to CompositeGui() from PresentRender(), which accounts for this frame.
++  bool m_dvGuiRetry = false;
+   bool m_dvOverlaysOver = false;
+   bool m_dvOverlaysEmpty = false;
+   std::array<int, 4> m_dvOverlayBox{};

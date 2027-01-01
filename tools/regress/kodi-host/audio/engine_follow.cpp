@@ -7,6 +7,12 @@
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h"
 #include "engine.h"
 #include "utils/DisplayIdentity.h"
+#include "utils/SoundDisplays.h"
+
+namespace ActiveAE
+{
+extern bool g_testAutomaticOutputs; // (engine_services.cpp)
+}
 
 namespace
 {
@@ -24,13 +30,19 @@ const KODI::UTILS::DisplayIdentity XGIMI = Id(0x60ED, 0x0002, "XGIMI TV");
 const char* DEV1 = "hdmi:CARD=HDMI,DEV=1";
 const char* DEV3 = "hdmi:CARD=HDMI,DEV=3";
 bool g_receiverThere = true;
+bool g_projectorSounds = true; //!< false: it has no sound by its EDID, and so no output of its own
+bool g_secondReceiver = false; //!< another one of the same model, on DEV=5
+const char* DEV5 = "hdmi:CARD=HDMI,DEV=5";
 
 void TwoOutputs(AEDeviceInfoList& list, bool)
 {
-  for (const bool receiver : {true, false})
+  for (const char* const name : {DEV1, DEV3, DEV5})
   {
+    const bool receiver = name != DEV3;
+    if (name == DEV5 && !g_secondReceiver)
+      continue;
     CAEDeviceInfo info;
-    info.m_deviceName = receiver ? DEV1 : DEV3;
+    info.m_deviceName = name;
     info.m_displayName = "HDA ATI HDMI";
     info.m_deviceType = AE_DEVTYPE_HDMI;
     info.m_channels = CAEChannelInfo(AE_CH_LAYOUT_7_1);
@@ -39,7 +51,7 @@ void TwoOutputs(AEDeviceInfoList& list, bool)
     info.m_streamTypes = {CAEStreamInfo::STREAM_TYPE_AC3, CAEStreamInfo::STREAM_TYPE_EAC3,
                           CAEStreamInfo::STREAM_TYPE_TRUEHD};
     info.m_wantsIECPassthrough = true;
-    const bool there = receiver ? g_receiverThere : true;
+    const bool there = name == DEV1 ? g_receiverThere : receiver || g_projectorSounds;
     info.m_display = there ? CAEDeviceInfo::Display::PRESENT : CAEDeviceInfo::Display::ABSENT;
     if (there)
       info.m_displayIdentity = receiver ? MARANTZ : XGIMI;
@@ -179,4 +191,133 @@ TEST_F(Follow, PassthroughStaysWhileTheReceiverIsAway)
   Ac3(600);
   printf("FOLLOW receiver away: passthrough opened '%s'\n", Opened().c_str());
   EXPECT_EQ(DEV1, Opened());
+}
+
+// Issue #100: a projector with the picture and a receiver on an output of its own, which is off, so that the driver
+// gives no sound output for it. The user chooses it in the settings (CActiveAESettings::TakesChoice() asks for it), the
+// graphics output comes on, and the driver lists the sound output of the receiver.
+struct Lit : Follow
+{
+  void SetUp() override
+  {
+    Follow::SetUp();
+    // (nothing was chosen before: the sound is where Hades put it, on the projector)
+    m_stream.reset();
+    m_ae->Shutdown();
+    m_ae.reset();
+    const std::string name = testing::UnitTest::GetInstance()->current_test_info()->name();
+    g_receiverThere = false;
+    g_projectorSounds = name.find("WithoutSound") == std::string::npos;
+    ActiveAE::g_testAutomaticOutputs = true;
+    const std::string dev3 = std::string("ALSA:") + DEV3;
+    for (auto id : {CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE, CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE,
+                    CSettings::SETTING_AUDIOOUTPUT_HADESAUTODEVICE, CSettings::SETTING_AUDIOOUTPUT_HADESAUTOPASSTHROUGHDEVICE})
+      Set()->SetString(id, dev3);
+    for (auto id : {CSettings::SETTING_AUDIOOUTPUT_HADESDEVICEDISPLAY, CSettings::SETTING_AUDIOOUTPUT_HADESPASSTHROUGHDISPLAY})
+      Set()->SetString(id, "");
+    Set()->SetBool(CSettings::SETTING_AUDIOOUTPUT_HADESLIGHTFORSOUND, false);
+    {
+      std::lock_guard<std::mutex> l(TestLogLock());
+      TestLog().clear();
+    }
+    m_ae = std::make_unique<ActiveAE::CActiveAE>();
+    m_ae->Start();
+    std::this_thread::sleep_for(300ms);
+  }
+  void TearDown() override
+  {
+    for (const auto& asked : KODI::UTILS::CSoundDisplays::Asked())
+      KODI::UTILS::CSoundDisplays::End(asked.number);
+    ActiveAE::g_testAutomaticOutputs = false;
+    g_projectorSounds = true;
+    g_secondReceiver = false;
+    Follow::TearDown();
+  }
+  static std::shared_ptr<CSettings> Set() { return CServiceBroker::GetSettingsComponent()->GetSettings(); }
+  static std::string Audio() { return Set()->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE); }
+  static std::string Passed() { return Set()->GetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE); }
+  uint64_t Choose(bool passthrough)
+  {
+    KODI::UTILS::SoundRequest r;
+    r.node = "/dev/dri/card1";
+    r.output = "HDMI-A-2";
+    r.identity = MARANTZ;
+    r.passthrough = passthrough;
+    r.before = m_ae->OutputsWithDisplay(MARANTZ);
+    return KODI::UTILS::CSoundDisplays::Ask(std::move(r));
+  }
+  static bool Is(const std::string& setting, const char* device)
+  {
+    return setting.starts_with(std::string("ALSA:") + device);
+  }
+};
+
+TEST_F(Lit, TheSoundGoesToTheReceiverOnceItsOutputIsOn)
+{
+  MakePcm(false);
+  FeedPcm(300);
+  EXPECT_EQ(DEV3, Opened());
+  const uint64_t asked = Choose(false);
+  m_ae->DeviceChange(); // (the output came on, and its sound output is not there yet)
+  FeedPcm(500);
+  EXPECT_EQ(DEV3, Opened()) << "the sound stays where it was meanwhile";
+  EXPECT_TRUE(Is(Audio(), DEV3));
+  EXPECT_TRUE(KODI::UTILS::CSoundDisplays::Waits(asked));
+  g_receiverThere = true;
+  m_ae->DeviceChange(); // (the ELD)
+  EXPECT_TRUE(WaitFor([] { return Opened() == DEV1; }, 3000));
+  FeedPcm(200);
+  EXPECT_TRUE(Is(Audio(), DEV1)) << Audio();
+  EXPECT_FALSE(KODI::UTILS::CSoundDisplays::Waits(asked));
+  EXPECT_EQ("", Set()->GetString(CSettings::SETTING_AUDIOOUTPUT_HADESAUTODEVICE)) << "a choice of the user's";
+  const auto kept = ActiveAE::INTERNAL::ParseRemembered(Set()->GetString(CSettings::SETTING_AUDIOOUTPUT_HADESDEVICEDISPLAY));
+  ASSERT_TRUE(kept);
+  EXPECT_TRUE(kept->chosen);
+  EXPECT_TRUE(KODI::UTILS::SameDisplay(MARANTZ, kept->identity));
+  // the projector has sound of its own: what is passed through, which nobody chose, stays with the picture
+  EXPECT_TRUE(Is(Passed(), DEV3)) << Passed();
+}
+
+TEST_F(Lit, WithAProjectorWithoutSoundWhatIsPassedThroughGoesToTheReceiverToo)
+{
+  Choose(false);
+  g_receiverThere = true;
+  m_ae->DeviceChange();
+  EXPECT_TRUE(WaitFor([] { return Is(Audio(), DEV1) && Is(Passed(), DEV1); }, 3000)) << Audio() << " " << Passed();
+  Ac3(600);
+  EXPECT_EQ(DEV1, Opened());
+}
+
+TEST_F(Lit, ChosenForPassthroughAlone)
+{
+  const uint64_t asked = Choose(true);
+  g_receiverThere = true;
+  m_ae->DeviceChange();
+  EXPECT_TRUE(WaitFor([] { return Is(Passed(), DEV1); }, 3000));
+  EXPECT_FALSE(KODI::UTILS::CSoundDisplays::Waits(asked));
+  EXPECT_TRUE(Is(Audio(), DEV3));
+}
+
+TEST_F(Lit, SomethingElseWasChosenMeanwhile)
+{
+  Choose(false);
+  KODI::UTILS::CSoundDisplays::Forget(false);
+  g_receiverThere = true;
+  m_ae->DeviceChange();
+  std::this_thread::sleep_for(500ms);
+  EXPECT_TRUE(Is(Audio(), DEV3)) << Audio();
+}
+
+TEST_F(Lit, OfTwoReceiversOfOneModelTheOneThatWasOff)
+{
+  g_receiverThere = true;
+  m_ae->DeviceChange();
+  EXPECT_TRUE(WaitFor([this] { return m_ae->OutputsWithDisplay(MARANTZ).size() == 1; }, 3000));
+  Choose(false);
+  m_ae->DeviceChange();
+  std::this_thread::sleep_for(400ms);
+  EXPECT_TRUE(Is(Audio(), DEV3)) << "the one that was there already is not the one that was chosen: " << Audio();
+  g_secondReceiver = true;
+  m_ae->DeviceChange();
+  EXPECT_TRUE(WaitFor([] { return Is(Audio(), DEV5); }, 3000)) << Audio();
 }

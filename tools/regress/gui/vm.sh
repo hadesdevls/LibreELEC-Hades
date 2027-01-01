@@ -5,7 +5,7 @@
 # (llvmpipe on the host, through QEMU's SDL display on a private Xvfb), with no network. One VM at a time.
 # The caller sets W (the work folder) and KIT (this folder), and defines vm_fail <reason>, which does not return.
 #   vm_check <image.img.gz> <kernel>       what the host needs
-#   vm_disk <image.img.gz> <folder>        $W/vm.img, with the folder as /storage/pay
+#   vm_disk <image.img.gz> <folder>        $W/vm.img, with the folder as /storage/pay, of 4G or of VM_DISK
 #   vm_start <kernel>                      starts it; vm_stop is called on the way out of the script
 #   vm_kodi_up                             0 once Kodi has written GL_RENDERER in its log (6 minutes at most)
 #   vm_off_and_read <guest folder> <dir>   turns the VM off and copies a folder of its storage out of the disk
@@ -29,7 +29,7 @@ vm_disk() {
   local s2 n2 n2new
   rm -f vm.img p2.img qm.sock sh.sock serial.log qemu.log
   gzip -dc "$1" > vm.img || vm_fail "cannot unpack the image"
-  truncate -s 4G vm.img
+  truncate -s "${VM_DISK:-4G}" vm.img
   s2=$(vm_field 2 start); n2=$(vm_field 2 size)
   [ -n "$s2" ] || vm_fail "cannot read the partition table of the image"
   sfdisk -q --relocate gpt-bak-std vm.img

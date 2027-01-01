@@ -42,7 +42,7 @@ for name in sorted(os.listdir(os.path.join(K, S))):
     named += 'KODI_LIMITED_SCALE' in code and 'KODI_LIMITED_BLACK' in code
     want(not re.search(r'(235|219|16|940|876|64)\.0\s*[-)]*\s*(16\.0\)\s*)?/\s*(255|1023)\.0', code),
          name + ' has a limited range of its own')
-want(named == 13, '%d shaders of the GUI have the limited range by name, not 13' % named)
+want(named == 15, '%d shaders of the GUI have the limited range by name, not 15' % named)
 
 gles = read('xbmc/rendering/gles/RenderSystemGLES.cpp')
 want('m_limitedCodeBits != codeBits' in gles and 'LIMITED_RANGE::Defines(m_limitedCodeBits)' in gles,

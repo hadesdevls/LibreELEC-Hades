@@ -4,7 +4,7 @@
 // LibreELEC Hades, TEST ONLY (host, software OpenGL ES): the GUI made PQ or HLG by Kodi's GUI composite shader
 // (system/shaders/GLES/2.0/gles_gui_composite.frag) with the LUTs and uniforms of GuiCompositeShaderGLES, as
 // CompositeGui() draws it over a picture, measured against the exact conversion in double precision: every code
-// 0..255 of a grey ramp and of a red, a green and a blue ramp, opaque, and greys over 128 levels of coverage, at
+// 0..255 of grey and primary ramps, opaque and premultiplied, and greys over 128 levels of coverage, at
 // GUI whites of 25, 100 and 300 %, for PQ (HDR10, Dolby Vision, the menus in Dolby Vision) and HLG. The picture
 // under the GUI is a pattern of floats with the alpha of nothing drawn over: every pixel the GUI does not cover must
 // keep its bits. The shader with its exact conversion taken out (the LUTs alone, as the shader of 1.0 RC4 drew the
@@ -28,7 +28,7 @@
 #include <string.h>
 
 #define W 64
-#define H 64
+#define H 80
 
 static int g_failures, g_checks;
 static void Check(int ok, const char* what)
@@ -158,11 +158,11 @@ static void Expand(double e[3])
     e[c] = fmin(e[c] + up, t);
 }
 
-static void Exact(const uint8_t px[3], int hlg, double white, double out[3])
+static void Exact(const uint8_t px[3], uint8_t alpha, int hlg, double white, double out[3])
 {
   double lin[3], bt[3];
   for (int i = 0; i < 3; i++)
-    lin[i] = Srgb(px[i] / 255.0) * (hlg ? white : 1.0);
+    lin[i] = Srgb(fmin(1.0, (double)px[i] / alpha)) * (hlg ? white : 1.0);
   for (int i = 0; i < 3; i++)
     bt[i] = M709TO2020[i][0] * lin[0] + M709TO2020[i][1] * lin[1] + M709TO2020[i][2] * lin[2];
   if (!hlg)
@@ -215,6 +215,16 @@ static void MakeGui(void)
       const int k = n - 1024;
       t[0] = t[1] = t[2] = greys[k / 128];
       t[3] = (uint8_t)(1 + 2 * (k % 128));
+    }
+    else if (n >= 4096)
+    {
+      // The stored color includes coverage, even for white text. Also
+      // exercise independent color components and clear pixels at edges.
+      const int a = n % 256, ramp = (n - 4096) / 256;
+      t[0] = ramp == 0 || ramp == 1 ? a : 0;
+      t[1] = ramp == 0 || ramp == 2 ? a : 0;
+      t[2] = ramp == 0 || ramp == 3 ? a : 0;
+      t[3] = a;
     }
     // the rest stays 0: nothing of the GUI, the picture under it untouched
   }
@@ -315,7 +325,7 @@ static int Run(struct gl* g, GLuint prog, int hlg, int whitePct, struct result* 
       continue;
     }
     double e[3];
-    Exact(t, hlg, white, e);
+    Exact(t, t[3], hlg, white, e);
     if (!hlg)
       Expand(e);
     const double a = t[3] / 255.0, srcA = a * a;
@@ -323,6 +333,8 @@ static int Run(struct gl* g, GLuint prog, int hlg, int whitePct, struct result* 
     for (int c = 0; c < 3; c++)
     {
       const double expect = e[c] * srcA + g_video[y][x][c] * (1 - srcA);
+      if (!isfinite(o[c]) || !isfinite(expect))
+        return 0;
       most = fmax(most, fabs(o[c] - expect) * 4095.0);
     }
     if (t[3] == 255)
@@ -424,7 +436,7 @@ int main(int argc, char** argv)
         {
           double e[3];
           const uint8_t px[3] = {shown[i], shown[i], shown[i]};
-          Exact(px, hlg, whites[w] / 100.0, e);
+          Exact(px, 255, hlg, whites[w] / 100.0, e);
           const double ey = 256.0 + 3504.0 * (0.2627 * e[0] + 0.6780 * e[1] + 0.0593 * e[2]);
           printf("%d: %.0f/%.0f (exact %.0f)  ", shown[i], before.grey[shown[i]], after.grey[shown[i]], ey);
         }
@@ -566,6 +578,7 @@ int main(int argc, char** argv)
        300},
       {"the GUI white not taken (HLG)", "    linear *= u_hlgWhite;\n", "\n", 1, 25},
       {"the LUTs (as without highp)", "#if defined(GL_FRAGMENT_PRECISION_HIGH)", "#if 0", 0, 100},
+      {"coverage applied to the color before PQ", "clamp(gui.rgb / gui.a, 0.0, 1.0)", "gui.rgb", 0, 100},
       {"the alpha not squared", "gl_FragColor = vec4(result, gui.a * gui.a);", "gl_FragColor = vec4(result, gui.a);", 0, 100},
   };
   for (unsigned m = 0; m < sizeof(mut) / sizeof(mut[0]); m++)

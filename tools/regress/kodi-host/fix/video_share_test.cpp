@@ -32,7 +32,7 @@ const string folderPath = shareRoot + "A/";
 constexpr int WINDOW_FULLSCREEN_VIDEO = 12005, WINDOW_VIDEO_NAV = 10025, WINDOW_INVALID = -1;
 constexpr int GUI_MSG_WINDOW_INIT = 1, GUI_MSG_WINDOW_DEINIT = 2, GUI_MSG_RETURN_TO_VIDEO_SHARE = 3;
 constexpr int GUI_MSG_NOTIFY_ALL = 4, GUI_MSG_UPDATE_PATH = 5;
-constexpr int PLUGIN_REFRESH_DELAY = 200, LOGINFO = 1, LOGERROR = 2;
+constexpr int GUI_MSG_LIST_MEDIA_DIRECTORY = 6, LOGINFO = 1, LOGERROR = 2;
 int checks{}, failed{};
 void Check(bool valid, const string& what)
 {
@@ -511,6 +511,7 @@ struct CGUIMediaWindow : CGUIWindow
   std::vector<string> m_deferredPathUpdates;
   void ResendDeferredPathUpdates();
   unsigned int m_profileGeneration{}, m_itemsProfile{};
+  // @opening@
   string m_strFilterPath, m_startDirectory;
   struct Filter { void Reset() {} } m_filter;
   CGUIMediaWindow()
@@ -789,6 +790,29 @@ void OtherRoutes()
     window.Return(reason == 3 ? 10000 : WINDOW_INVALID);
     Check(session.posted.empty() && !window.m_videoShare && session.direct == 1,
           "ordinary window activation");
+  }
+  // An ordinary activation on a busy share must defer the listing only.
+  // Closing or navigating elsewhere before delivery must cancel that work.
+  for (int action : {0, 1, 2})
+  {
+    session = {};
+    session.busy = true;
+    CGUIMediaWindow busy;
+    busy.Return(10000);
+    if (session.attempts || session.posted.size() != 1 ||
+        session.posted.front().msg != GUI_MSG_LIST_MEDIA_DIRECTORY ||
+        session.posted.front().first != busy.m_mediaOpening || !busy.m_listingPending)
+      throw std::logic_error("Expected one deferred listing");
+    if (action == 1)
+      busy.Leave(WINDOW_INVALID);
+    if (action == 2)
+      busy.Update(shareRoot + "B/");
+    const bool pending = busy.m_listingPending;
+    busy.Dispatch();
+    if (pending != (action == 0) || session.attempts != (action != 1) || busy.m_listingPending ||
+        (action == 1 && busy.m_mediaOpening != 0) ||
+        (action == 2 && busy.contents.GetPath() != shareRoot + "B/"))
+      throw std::logic_error("A late listing must not supersede navigation");
   }
   session = {};
   CGUIMediaWindow window;

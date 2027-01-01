@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Mon, 28 Dec 2026 23:17:09 +1000
+Subject: [PATCH] [dialogs] Keep a file named "1" when picking a writable
+ folder
+
+The dialog tests whether a folder is writable by overwriting a file
+named "1" in it and deleting that, so a file of the user's with that
+name is lost. Test with a name that no file has.
+
+On NFS the test has failed for an existing file since be02e3f696, which
+kept the file. Overwriting works there again with the next commit.
+
+Co-authored-by: 78andyp <99039295+78andyp@users.noreply.github.com>
+Assisted-by: Claude Code:claude-opus-5-6 (effort: xhigh)
+Assisted-by: Claude Code:claude-fable-5-2 (effort: high)
+(cherry picked from commit 8ae5ec0aa0828e6094f0d05c4d565e5d3177cbd3)
+---
+ xbmc/dialogs/GUIDialogFileBrowser.cpp         |  2 +-
+ xbmc/dialogs/test/CMakeLists.txt              |  3 +-
+ .../dialogs/test/TestGUIDialogFileBrowser.cpp | 97 +++++++++++++++++++
+ 3 files changed, 100 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/dialogs/test/TestGUIDialogFileBrowser.cpp
+
+diff --git a/xbmc/dialogs/GUIDialogFileBrowser.cpp b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+index 81a79ed3d6d8350d117c6591f0d0ad8dcb8784f7..6c659797a18cf985cb736a0127b6ae4676cc0be0 100644
+--- a/xbmc/dialogs/GUIDialogFileBrowser.cpp
++++ b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+@@ -269,7 +269,7 @@ bool CGUIDialogFileBrowser::OnMessage(CGUIMessage& message)
+           else
+             strPath = (*m_vecItems)[iItem]->GetPath();
+ 
+-          std::string strTest = URIUtils::AddFileToFolder(strPath, "1");
++          std::string strTest = URIUtils::AddFileToFolder(strPath, StringUtils::CreateUUID());
+           CFile file;
+           if (file.OpenForWrite(strTest,true))
+           {
+diff --git a/xbmc/dialogs/test/CMakeLists.txt b/xbmc/dialogs/test/CMakeLists.txt
+index 998b84a9943da3bff3125ba7f997465ca4413ad0..0a67016ef0494defe7db3633db01fafe7d791f95 100644
+--- a/xbmc/dialogs/test/CMakeLists.txt
++++ b/xbmc/dialogs/test/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES TestGUIDialogBusy.cpp
+-            TestGUIDialogExtendedProgressBar.cpp)
++            TestGUIDialogExtendedProgressBar.cpp
++            TestGUIDialogFileBrowser.cpp)
+ set(HEADERS)
+ 
+ core_add_test_library(dialogs_test)
+diff --git a/xbmc/dialogs/test/TestGUIDialogFileBrowser.cpp b/xbmc/dialogs/test/TestGUIDialogFileBrowser.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c33fd528ec16859390a4233d24f9b78f71a83d4
+--- /dev/null
++++ b/xbmc/dialogs/test/TestGUIDialogFileBrowser.cpp
+@@ -0,0 +1,97 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "ServiceBroker.h"
++#include "dialogs/GUIDialogFileBrowser.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "guilib/GUIMessage.h"
++#include "guilib/IGUIContainer.h"
++#include "guilib/test/TestGUIStubs.h"
++#include "messaging/ApplicationMessenger.h"
++#include "utils/URIUtils.h"
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace KODI::GUILIB::TEST;
++
++namespace
++{
++constexpr int CONTROL_LIST = 450;
++constexpr int CONTROL_OK = 413;
++
++class CTestContainer : public IGUIContainer
++{
++public:
++  CTestContainer() : IGUIContainer(0, CONTROL_LIST, 0, 0, 0, 0) {}
++  CTestContainer* Clone() const override { return new CTestContainer(*this); }
++  std::shared_ptr<CGUIListItem> GetListItem(int offset, unsigned int flag) const override
++  {
++    return {};
++  }
++  std::string GetLabel(int info) const override { return {}; }
++};
++
++//! \brief The dialog while it picks a writable folder, with the folder it is in selected
++class CTestFileBrowser : public CGUIDialogFileBrowser
++{
++public:
++  explicit CTestFileBrowser(const std::string& folder)
++  {
++    m_browsingForFolders = 2;
++    m_bConfirmed = false;
++    m_selectedPath = folder;
++    m_vecItems->Add(std::make_shared<CFileItem>(folder, true));
++    m_viewControl.SetItems(*m_vecItems);
++    m_viewControl.AddView(&m_container);
++    m_viewControl.SetCurrentView(0);
++  }
++
++private:
++  CTestContainer m_container;
++};
++} // unnamed namespace
++
++TEST(TestGUIDialogFileBrowser, PickingAWritableFolderKeepsItsFiles)
++{
++  const std::string folder{"special://temp/writable/"};
++  const std::string path{URIUtils::AddFileToFolder(folder, "1")};
++  ASSERT_TRUE(XFILE::CDirectory::Create(folder));
++  XFILE::CFile file;
++  ASSERT_TRUE(file.OpenForWrite(path, true));
++  ASSERT_EQ(4, file.Write("mine", 4));
++  file.Close();
++
++  CTestWinSystem winSystem;
++  CServiceBroker::RegisterWinSystem(&winSystem);
++  CServiceBroker::GetAppMessenger()->SetProcessThread(std::this_thread::get_id());
++  {
++    CTestGUIComponent gui{CTestGUIComponent::InfoManager::WITH};
++    CTestFileBrowser dialog{folder};
++    CGUIMessage message{GUI_MSG_CLICKED, CONTROL_OK, 0};
++    dialog.OnMessage(message);
++    EXPECT_TRUE(dialog.IsConfirmed());
++  }
++  CServiceBroker::GetAppMessenger()->SetProcessThread({});
++  CServiceBroker::UnregisterWinSystem();
++
++  std::vector<uint8_t> content;
++  EXPECT_EQ(4, file.LoadFile(path, content));
++  CFileItemList items;
++  XFILE::CDirectory::GetDirectory(folder, items, "", XFILE::DIR_FLAG_BYPASS_CACHE);
++  EXPECT_EQ(1, items.Size());
++  XFILE::CDirectory::RemoveRecursive(folder);
++}

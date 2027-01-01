@@ -41,14 +41,18 @@ struct CLog
   static void Log(A&&...) { std::abort(); }
 };
 constexpr int WINDOW_INVALID = -1, GUI_MSG_WINDOW_INIT = 1, GUI_MSG_RETURN_TO_VIDEO_SHARE = 2;
-constexpr int PLUGIN_REFRESH_DELAY = 200, ACTION_NAV_BACK = 92, ACTION_PREVIOUS_MENU = 10;
+constexpr int GUI_MSG_LIST_MEDIA_DIRECTORY = 3, ACTION_NAV_BACK = 92, ACTION_PREVIOUS_MENU = 10;
 constexpr int WINDOW_HOME = 10000, WINDOW_VIDEO_NAV = 10025, WINDOW_HADES_SEARCH = 10196;
 struct CGUIMessage
 {
-  int first, second;
+  int type;
+  int64_t first;
+  int second;
   std::vector<string> args;
-  CGUIMessage(int, int, int, int from, int to = 0) : first(from), second(to) {}
-  int GetParam1() const { return first; }
+  CGUIMessage(int msg, int, int, int64_t from, int to = 0) : type(msg), first(from), second(to) {}
+  int GetMessage() const { return type; }
+  int GetParam1() const { return static_cast<int>(first); }
+  int64_t GetParam1AsI64() const { return first; }
   int GetParam2() const { return second; }
   int GetNumStringParams() const { return static_cast<int>(args.size()); }
   const string& GetStringParam(int i) const
@@ -59,11 +63,13 @@ struct CGUIMessage
 };
 struct CGUIWindow
 {
-  int exits{};
+  int exits{}, inits{};
+  bool active{true};
+  bool IsActive() const { return active; }
   bool OnBack(int) { ++exits; return true; }
-  void OnInitWindow() {}
+  void OnInitWindow() { ++inits; }
 };
-struct App { bool IsStopping() const { return false; } } g_application;
+struct App { bool stopping{}; bool IsStopping() const { return stopping; } } g_application;
 std::optional<CGUIMessage> queued;
 struct CServiceBroker
 {
@@ -71,7 +77,8 @@ struct CServiceBroker
   CServiceBroker& GetWindowManager() { return *this; }
   void SendThreadMessage(const CGUIMessage& msg, int)
   {
-    assert(!queued && msg.GetParam2() == PLUGIN_REFRESH_DELAY);
+    assert(!queued && msg.GetMessage() == GUI_MSG_LIST_MEDIA_DIRECTORY &&
+           msg.GetParam1AsI64() != 0 && msg.GetParam2() == 0 && msg.args.empty());
     queued = msg;
   }
   static bool IsAddonInterfaceUp() { return false; }
@@ -231,8 +238,11 @@ struct CGUIMediaWindow : CGUIWindow
   void SetHistoryForPath(const string&) { ++resets; }
   int GetID() const { return WINDOW_VIDEO_NAV; }
   bool WaitForNetwork() { std::abort(); }
-  void SetInitialVisibility() {}
-  void RestoreControlStates() {}
+  int visibility{}, restores{};
+  bool closeOnUpdate{};
+  void SetInitialVisibility() { ++visibility; }
+  void RestoreControlStates() { ++restores; }
+#include "opening.inc"
   struct Share { int id{}; };
   std::optional<Share> m_videoShare;
   string m_startDirectory, m_libraryFilterNodePath, m_libraryFilterDbPath;
@@ -265,6 +275,8 @@ struct CGUIMediaWindow : CGUIWindow
   bool Update(const string& path, bool updateFilterPath)
   {
     opened.push_back(path);
+    if (closeOnUpdate)
+      active = false;
     m_vecItems->path = path;
     UpdateFilterPath(path, *m_vecItems, updateFilterPath);
     m_history.AddPath(path, m_strFilterPath);
@@ -411,7 +423,16 @@ void Deliver(CGUIMediaWindow& window)
   assert(queued);
   const CGUIMessage event = *queued;
   queued.reset();
-  assert(window.Init(event) && !queued);
+  const int inits = window.inits, visibility = window.visibility, restores = window.restores;
+  const auto reads = window.opened.size();
+  assert(window.m_listingPending && event.GetParam1AsI64() == window.m_mediaOpening);
+  auto stale = event;
+  stale.first += int64_t{1} << 32;
+  assert(window.Init(stale) && window.m_listingPending && !queued && window.opened.size() == reads);
+  assert(window.Init(event) && !queued && !window.m_listingPending);
+  assert(window.Init(event) && !queued && window.opened.size() == reads + 1);
+  assert(window.inits == inits && window.visibility == visibility + 2 &&
+         window.restores == restores + 1);
 }
 
 void Activate(CGUIMediaWindow& window, const string& path)
@@ -531,6 +552,36 @@ void HomeSearch()
   }
 }
 
+template<class Window>
+void Deferred()
+{
+  for (int action : {0, 1, 2, 3})
+  {
+    Window w;
+    w.items.SetPath(own);
+    w.OnInitWindow();
+    assert(queued && w.inits == 1);
+    const auto old = *queued;
+    queued.reset();
+    if (action == 0)
+    {
+      w.items.SetPath(repeated);
+      w.OnInitWindow();
+      assert(queued && w.m_mediaOpening != old.GetParam1AsI64());
+      assert(w.Init(old) && w.m_listingPending && w.opened.empty());
+      Deliver(w);
+      assert(w.inits == 2 && w.opened == std::vector<string>{repeated});
+      continue;
+    }
+    w.active = action != 1;
+    g_application.stopping = action == 2;
+    w.closeOnUpdate = action == 3;
+    assert(w.Init(old) && !w.m_listingPending && !queued);
+    assert(w.inits == 1 && w.opened.size() == (action == 3) && !w.visibility && !w.restores);
+    g_application.stopping = false;
+  }
+}
+
 void Navigation()
 {
   const string bare = root + "route?tag=a&tag=b";
@@ -596,6 +647,8 @@ int main()
   Back<CGUIWindowVideoBase>(own, videos, true, true);
   Back<CGUIWindowMusicBase>("musicdb://artists/", music, true, true);
   Back<CGUIWindowMusicBase>("plugin://plugin.audio.example/", own, false, false);
+  Deferred<CGUIWindowVideoBase>();
+  Deferred<CGUIWindowMusicBase>();
   Navigation();
   HomeSearch();
   std::cout << "Checks " << checks << ", failures " << errors << '\n';

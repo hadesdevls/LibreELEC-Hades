@@ -11,7 +11,9 @@
 // before it is drawn; Kodi's own planes of 8 bits, which keep Cr in the alpha of their texture (three planes with V in
 // GL_ALPHA, NV12 with CbCr in GL_LUMINANCE_ALPHA); nothing exists before Init() and after Release(), the picture read
 // is left as it was, the state of GL is put back, and no more than three passes are in flight; (3.0) the picture small
-// and in SDR, and that of the comparison, held to SmallPixel() of HadesScopesNumbers.h, and only where it is asked for.
+// and in SDR, and that of the comparison, held to SmallPixel() of HadesScopesNumbers.h, and only where it is asked for;
+// (3.1) the time of the start of a pass let go to the GPU before the work that it is of, as a driver may count in a queue
+// of its own (that of Intel does): the calls themselves, in their order.
 // Prints a line per failed check and PASSED or FAILED (n) last.
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesBars.h"
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h"
@@ -21,6 +23,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
+#include <dlfcn.h>
 
 #include <chrono>
 #include <cmath>
@@ -46,6 +49,38 @@ static void expect(bool ok, const char* what)
     std::printf("FAIL: %s\n", what);
     ++failed;
   }
+}
+
+// What the engine asks of GL, in its order: T a time, F what was asked let go to the GPU, D work that counts. The calls of
+// the program come here first, and go on to the library
+static std::string asked;
+static void (*realCounter)(GLuint, GLenum) = nullptr;
+static void Counter(GLuint id, GLenum target)
+{
+  asked += 'T';
+  realCounter(id, target);
+}
+extern "C" void GL_APIENTRY glFlush()
+{
+  static const auto real = reinterpret_cast<void (*)()>(dlsym(RTLD_NEXT, "glFlush"));
+  asked += 'F';
+  real();
+}
+extern "C" void GL_APIENTRY glDispatchCompute(GLuint x, GLuint y, GLuint z)
+{
+  static const auto real = reinterpret_cast<void (*)(GLuint, GLuint, GLuint)>(dlsym(RTLD_NEXT, "glDispatchCompute"));
+  asked += 'D';
+  real(x, y, z);
+}
+using Address = decltype(eglGetProcAddress(""));
+extern "C" Address EGLAPIENTRY eglGetProcAddress(const char* name)
+{
+  static const auto real = reinterpret_cast<Address (*)(const char*)>(dlsym(RTLD_NEXT, "eglGetProcAddress"));
+  const Address it = real(name);
+  if (!it || std::strcmp(name, "glQueryCounterEXT") != 0)
+    return it;
+  realCounter = reinterpret_cast<decltype(realCounter)>(it);
+  return reinterpret_cast<Address>(&Counter);
 }
 
 using Picture = std::function<std::array<int, 3>(int x, int y)>; // codes at (x, y), y from the top
@@ -363,10 +398,8 @@ static void Letterbox(CEngine& e)
     for (int row = 0; row < DETAIL_ROWS; ++row)
       for (int column = 0; column < DETAIL_COLUMNS; ++column)
         cells = cells && detail.cells[static_cast<size_t>(row * DETAIL_COLUMNS + column)] ==
-                             (column < DETAIL_COLUMNS / 8              ? Cell::BLACK
-                              : column >= DETAIL_COLUMNS * 15 / 16 ? Cell::TOP
-                                                                   : Cell::CLEAR);
-    expect(cells, "real shadows and highlights, nothing across the picture");
+                             (column >= DETAIL_COLUMNS * 15 / 16 ? Cell::TOP : Cell::CLEAR);
+    expect(cells, "the highlights marked, and neither the shadows nor the bars");
     std::printf("letterbox k=%d: black %.5f -> %.5f, highlights %.5f -> %.5f\n", density,
                 old.lowPercent, st.lowPercent, old.highPercent, st.highPercent);
   }
@@ -857,6 +890,51 @@ static void Preview(CEngine& e)
   glDeleteTextures(1, &tex);
 }
 
+// (3.1) the time of a start leaves before the work that it is of, and that of the end is asked for after all of it
+static void Timed(CEngine& e)
+{
+  const int w = 512, h = 288;
+  const Picture picture = [&](int x, int y) { return Synthetic(x, y, w, h); };
+  GLuint tex = 0;
+  const GLuint fbo = Framebuffer(tex, GL_RGB10_A2, w, h, true, picture);
+  const Params p = ParamsOf(Pq(), 2, h, 1000.0);
+  InputSource in;
+  in.rgb = true;
+  in.textures = {tex, 0, 0};
+  in.width = w;
+  in.height = h;
+  in.x1 = w;
+  in.y1 = h;
+  OutputSource out;
+  out.framebuffer = fbo;
+  out.texture = tex;
+  out.topFirst = true;
+  out.x1 = w;
+  out.y1 = h;
+  const auto order = [&](const std::string& timed, const std::string& untimed, const char* what)
+  {
+    std::string want = e.Timed() ? timed : untimed;
+    if (asked != want)
+      std::printf("asked %s, and %s is right\n", asked.c_str(), want.c_str());
+    expect(asked == want, what);
+    asked.clear();
+  };
+  Pass pass;
+  asked.clear();
+  expect(e.MeasureInput(in, p, false), "the input of a timed pass");
+  order("TFDDT", "DD", "the start of the input let go before its work, and its end after it");
+  e.TimeFrom(true); // (from before its picture is drawn aside)
+  expect(e.MeasureInput(in, p, true), "its comparison");
+  order("TFDDT", "DD", "... and that of the comparison, from where it was begun");
+  expect(e.Take(out, p), "its output");
+  asked.clear();
+  expect(e.Count(0.0), "... counted");
+  order("TFDDTF", "DDF", "the start of the count let go before its work, and its end after it");
+  expect(Wait(e, pass), "... and back");
+  glDeleteFramebuffers(1, &fbo);
+  glDeleteTextures(1, &tex);
+}
+
 static void InFlight(CEngine& e)
 {
   const Picture grey = [](int, int) { return std::array<int, 3>{300, 300, 300}; };
@@ -973,7 +1051,7 @@ static SentFormat Transport(bool affine)
 static void Sent(CEngine& e)
 {
   for (const bool affine : {true, false})
-    for (const bool after : {false, true})
+    for (const int after : {0, 1, 2})
     {
       SentFormat f = Transport(affine);
       const int w = 640, h = 362; // the raster
@@ -981,7 +1059,7 @@ static void Sent(CEngine& e)
       f.active = {px + 2, py + 10, px + pw - 4, py + ph - 20};
       if (after)
       {
-        f.lift = 40;
+        f.lift = after == 2 ? 40 | LIFT_EVEN : 40; // (3.1: on each of its curves)
         f.brighter = {1500, 2400, 2700};
       }
       const auto inside = [&](int x, int y) { return x >= f.active[0] && x < f.active[2] && y >= f.active[1] && y < f.active[3]; };
@@ -1004,7 +1082,9 @@ static void Sent(CEngine& e)
           return std::array<int, 3>{0, 0, 0};
         return RgbCodesOfSent(f, luma(x, y), c[0], c[1]);
       };
-      const std::string of = std::string(affine ? "narrow YCbCr" : "IPT") + (after ? ", black lifted and brighter" : "");
+      const std::string of = std::string(affine ? "narrow YCbCr" : "IPT") + (after == 2 ? ", black lifted evenly and brighter"
+                                                                                     : after    ? ", black lifted and brighter"
+                                                                                                : "");
       const Params p = ParamsOf(Pq(), 2, 300, 1000.0);
       // (the region measured begins at an odd column)
       const int x0 = 11, y0 = 5, x1 = 631, y1 = 355;
@@ -1200,6 +1280,7 @@ int main()
     Input(e);
     Aside(e);
     Preview(e);
+    Timed(e);
     InFlight(e);
     StateKept(e);
   }

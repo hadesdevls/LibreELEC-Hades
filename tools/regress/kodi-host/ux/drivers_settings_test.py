@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# drivers_settings_test.py <the add-on: its folder with resources/>: the setting "Drivers that do not start" of the
+# drivers_settings_test.py <the add-on: its folder with resources/>: the setting "Disabled drivers" of the
 # LibreELEC settings add-on (System > Drivers, LibreELEC-settings-9251; issue #14, a sound card whose driver stops the
 # start): its strings in English and the three Spanish languages, its place in defaults.py (a file of
 # /storage/.config/modprobe.d, which is /etc/modprobe.d and which every update keeps), its group in System, and with a
@@ -74,7 +74,7 @@ help_en = english.get(30202, '')
 check(help_en.startswith('For experts.') and 'after every update' in help_en and 'untick it' in help_en and
       'for that one start' in help_en and 'press e,' in help_en and 'press F10' in help_en and 'press Tab' in help_en,
       'en_gb: the help says for whom, that updates keep it, the way back, and the way in for one start in both menus')
-check(english.get(30205) == 'kept off by the boot menu, for this start only',
+check(english.get(30205) == 'disabled by the boot menu, for this start only',
       'en_gb: the boot menu keeps a driver off for that start only')
 
 
@@ -133,7 +133,7 @@ try:
     g = s.struct.get('drivers', {})
     st = g.get('settings', {}).get('drivers_off', {})
     check(g.get('name') == 30200 and st.get('action') == 'set_drivers_off' and st.get('type') == 'button' and
-          st.get('InfoText') == 30202 and st.get('name') == 30201, 'System > Drivers > Drivers that do not start: a button')
+          st.get('InfoText') == 30202 and st.get('name') == 30201, 'System > Drivers > Disabled drivers: a button')
     orders = [v.get('order') for v in s.struct.values()]
     check(len(orders) == len(set(orders)), 'the order of the group is its own')
     check('self.load_drivers_off()' in inspect.getsource(system.system.load_menu), 'shown each time the list is (load_menu)')

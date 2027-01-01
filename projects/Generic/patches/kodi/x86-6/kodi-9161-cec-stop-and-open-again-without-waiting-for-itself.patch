@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:55:49 +0000
+Subject: [PATCH] CEC: stop, and open again, without waiting for itself
+
+Kodi could freeze when the adapter was closed or opened again during a
+sleep, a wake, or the start or end of a video: it waited for the
+announcements with the lock that they need. It now waits without it. The
+connection is opened again by one thread at a time, and a setting that
+is changed meanwhile is kept. Code for the source of the TV before a
+sleep, which never worked, is removed.
+---
+ .../devices/PeripheralCecAdapter.cpp          | 288 +++++++++++-------
+ .../devices/PeripheralCecAdapter.h            |  34 ++-
+ 2 files changed, 204 insertions(+), 118 deletions(-)
+
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index 5fdb745d66f165448192a4f04dd602f0601b28ab..45fc8ca4cd727226843cc77bdf8bb744202c15ae 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -38,6 +38,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <mutex>
++#include <utility>
+ 
+ #if defined(TARGET_LINUX)
+ #include <fcntl.h>
+@@ -97,7 +98,8 @@ CPeripheralCecAdapter::CPeripheralCecAdapter(CPeripherals& manager,
+                                              const PeripheralScanResult& scanResult,
+                                              CPeripheralBus* bus)
+   : CPeripheralHID(manager, scanResult, bus),
+-    CThread("CECAdapter")
++    CThread("CECAdapter"),
++    m_reference(std::make_shared<CReference>(this))
+ {
+   ResetMembers();
+   m_features.push_back(FEATURE_CEC);
+@@ -106,16 +108,23 @@ CPeripheralCecAdapter::CPeripheralCecAdapter(CPeripherals& manager,
+ 
+ CPeripheralCecAdapter::~CPeripheralCecAdapter(void)
+ {
+-  m_manager.GetInputManager().UnregisterCecInputProvider(this);
+-
++  {
++    // a job that is reopening the connection is waited for, and one that is still to run finds
++    // that there is no adapter
++    std::unique_lock lock(m_reference->m_lock);
++    m_reference->m_adapter = nullptr;
++  }
+   {
+     std::unique_lock lock(m_critSection);
+-    CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+-    m_bStop = true;
++    m_bIsClosing = true;
+   }
++  SignalStop();
++
++  // after SignalStop(), as OnWake may have been opening the connection again until then
++  m_manager.GetInputManager().UnregisterCecInputProvider(this);
+ 
+   StopThread(true);
+-  delete m_queryThread;
++  m_queryThread.reset();
+ 
+   if (m_cecAdapter)
+   {
+@@ -127,6 +136,12 @@ CPeripheralCecAdapter::~CPeripheralCecAdapter(void)
+ 
+ void CPeripheralCecAdapter::ResetMembers(void)
+ {
++  {
++    // before the libCEC that it asks is gone
++    std::unique_lock lock(m_critSection);
++    m_queryThread.reset();
++  }
++
+   if (m_cecAdapter)
+     CECDestroy(m_cecAdapter);
+   m_cecAdapter = nullptr;
+@@ -148,10 +163,8 @@ void CPeripheralCecAdapter::ResetMembers(void)
+   m_bDeviceRemoved = false;
+   m_bActiveSourcePending = false;
+   m_bStandbyPending = false;
+-  m_bActiveSourceBeforeStandby = false;
+   m_bOnPlayReceived = false;
+   m_bPlaybackPaused = false;
+-  m_queryThread = nullptr;
+   m_bPowerOnScreensaver = false;
+   m_bUseTVMenuLanguage = false;
+   m_bSendInactiveSource = false;
+@@ -174,10 +187,7 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+   if (flag == ANNOUNCEMENT::System && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+       message == "OnQuit" && m_bIsReady)
+   {
+-    std::unique_lock lock(m_critSection);
+-    m_iExitCode = static_cast<int>(data["exitcode"].asInteger(EXITCODE_QUIT));
+-    CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+-    StopThread(false);
++    SignalStop(static_cast<int>(data["exitcode"].asInteger(EXITCODE_QUIT)));
+   }
+   else if (flag == ANNOUNCEMENT::GUI && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+            message == "OnScreensaverDeactivated" && m_bIsReady)
+@@ -231,17 +241,10 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+            message == "OnWake")
+   {
+     CLog::Log(LOGDEBUG, "{} - reconnecting to the CEC adapter after standby mode", __FUNCTION__);
+-    if (ReopenConnection())
+-    {
+-      bool bActivate(false);
+-      {
+-        std::unique_lock lock(m_critSection);
+-        bActivate = m_bActiveSourceBeforeStandby;
+-        m_bActiveSourceBeforeStandby = false;
+-      }
+-      if (bActivate)
+-        ActivateSource();
+-    }
++
++    // as at the start: whether the TV is switched to Kodi is what the setting activate_source says
++    // (SetInitialConfiguration()), and nobody who turned it off has the TV switched, or woken
++    ReopenConnection();
+   }
+   else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+            message == "OnStop")
+@@ -325,8 +328,14 @@ bool CPeripheralCecAdapter::InitialiseFeature(const PeripheralFeature feature)
+     // Hades: and whether a route to Kodi takes the TV's input through it (JudgePicture())
+     TellTakesNoTvInput();
+ 
+-    m_bStarted = true;
+-    Create();
++    {
++      // the adapter may have been removed while OnWake waited for libCEC
++      std::unique_lock lock(m_critSection);
++      if (m_bIsClosing)
++        return false;
++      m_bStarted = true;
++      Create();
++    }
+ 
+     m_manager.GetInputManager().RegisterCecInputProvider(this);
+   }
+@@ -486,13 +495,26 @@ void CPeripheralCecAdapter::Process(void)
+   if (!OpenConnection())
+     return;
+ 
++  const auto queryThread =
++      std::make_shared<CPeripheralCecAdapterUpdateThread>(this, &m_configuration);
+   {
+     std::unique_lock lock(m_critSection);
+-    m_iExitCode = EXITCODE_QUIT;
+-    m_bGoingToStandby = false;
++    // told to stop while the connection was being opened: what the stop said stays, and nothing is
++    // announced to the adapter any more (SignalStop())
++    if (!m_bStop)
++    {
++      m_iExitCode = EXITCODE_QUIT;
++      m_bGoingToStandby = false;
++      CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
++          this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player);
++    }
+     m_reportedMute.reset();
+     m_bIsRunning = true;
+-    m_bActiveSourceBeforeStandby = false;
++
++    // it runs from the moment that the adapter does, so that a setting that is changed reaches it.
++    // The one of the connection before, if there was one, goes now
++    m_queryThread = queryThread;
++    queryThread->Create(false);
+   }
+   // Hades: the keys are taken from here on (CEC_KEYS)
+   CLog::Log(LOGINFO,
+@@ -501,12 +523,6 @@ void CPeripheralCecAdapter::Process(void)
+             "once the TV says it is on",
+             m_strComPort);
+ 
+-  CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
+-      this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player);
+-
+-  m_queryThread = new CPeripheralCecAdapterUpdateThread(this, &m_configuration);
+-  m_queryThread->Create(false);
+-
+   while (!m_bStop)
+   {
+     if (!m_bStop)
+@@ -530,7 +546,7 @@ void CPeripheralCecAdapter::Process(void)
+       CThread::Sleep(5ms);
+   }
+ 
+-  m_queryThread->StopThread(true);
++  queryThread->StopThread(true);
+ 
+   bool bSendStandbyCommands(false);
+   {
+@@ -539,9 +555,6 @@ void CPeripheralCecAdapter::Process(void)
+                            !m_bDeviceRemoved &&
+                            (!m_bGoingToStandby || GetSettingBool("standby_tv_on_pc_standby")) &&
+                            GetSettingBool("enabled");
+-
+-    if (m_bGoingToStandby)
+-      m_bActiveSourceBeforeStandby = m_cecAdapter->IsLibCECActiveSource();
+   }
+ 
+   if (bSendStandbyCommands)
+@@ -1431,6 +1444,16 @@ void CPeripheralCecAdapter::ResetButton(void)
+ 
+ void CPeripheralCecAdapter::OnSettingChanged(const std::string& strChangedSetting)
+ {
++  {
++    std::unique_lock lock(m_critSection);
++    if (m_bIsReopening)
++    {
++      // another thread is opening the connection, with the old value or with the new one
++      m_bSettingsChanged = true;
++      return;
++    }
++  }
++
+   if (StringUtils::EqualsNoCase(strChangedSetting, "enabled"))
+   {
+     bool bEnabled(GetSettingBool("enabled"));
+@@ -1448,11 +1471,16 @@ void CPeripheralCecAdapter::OnSettingChanged(const std::string& strChangedSettin
+   }
+   else if (IsRunning())
+   {
+-    if (m_queryThread->IsRunning())
++    std::shared_ptr<CPeripheralCecAdapterUpdateThread> queryThread;
++    {
++      std::unique_lock lock(m_critSection);
++      queryThread = m_queryThread;
++    }
++    if (queryThread && queryThread->IsRunning())
+     {
+       CLog::Log(LOGDEBUG, "{} - sending the updated configuration to libCEC", __FUNCTION__);
+       SetConfigurationFromSettings();
+-      m_queryThread->UpdateConfiguration(&m_configuration);
++      queryThread->UpdateConfiguration(&m_configuration);
+     }
+   }
+   else
+@@ -1902,20 +1930,13 @@ void CPeripheralCecAdapterUpdateThread::Signal(void)
+ 
+ bool CPeripheralCecAdapterUpdateThread::UpdateConfiguration(libcec_configuration* configuration)
+ {
+-  std::unique_lock lock(m_critSection);
+   if (!configuration)
+     return false;
+ 
+-  if (m_bIsUpdating)
+-  {
+-    m_bNextConfigurationScheduled = true;
+-    m_nextConfiguration = *configuration;
+-  }
+-  else
+-  {
+-    m_configuration = *configuration;
+-    m_event.Set();
+-  }
++  std::unique_lock lock(m_critSection);
++  m_nextConfiguration = *configuration;
++  m_bNextConfigurationScheduled = true;
++  m_event.Set();
+   return true;
+ }
+ 
+@@ -1931,12 +1952,12 @@ bool CPeripheralCecAdapterUpdateThread::WaitReady(void)
+       (m_configuration.bActivateSource == 1) ? CECDEVICE_TV : m_configuration.wakeDevices.primary;
+ 
+   cec_power_status powerStatus(CEC_POWER_STATUS_UNKNOWN);
+-  bool bContinue(true);
+-  while (bContinue && !m_adapter->m_bStop && !m_bStop && powerStatus != CEC_POWER_STATUS_ON)
++  while (!m_adapter->m_bStop && !m_bStop && powerStatus != CEC_POWER_STATUS_ON)
+   {
+     powerStatus = m_adapter->m_cecAdapter->GetDevicePowerStatus(waitFor);
++    // (Hades: the event is of the end of the thread, and of a changed setting too)
+     if (powerStatus != CEC_POWER_STATUS_ON)
+-      bContinue = !m_event.Wait(1000ms);
++      m_event.Wait(1000ms);
+   }
+ 
+   return powerStatus == CEC_POWER_STATUS_ON;
+@@ -2077,8 +2098,6 @@ bool CPeripheralCecAdapterUpdateThread::SetInitialConfiguration(void)
+       CGUIDialogKaiToast::Info,
+       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36000), strNotification);
+ 
+-  std::unique_lock lock(m_critSection);
+-  m_bIsUpdating = false;
+   return true;
+ }
+ 
+@@ -2095,55 +2114,43 @@ void CPeripheralCecAdapterUpdateThread::Process(void)
+     return;
+ 
+   // and wait for updates
+-  bool bUpdate(false);
+   while (!m_bStop)
+   {
+-    // update received
+-    if (bUpdate || m_event.Wait(500ms))
++    // Hades: the last one that was asked for, whatever this thread was doing then. One that came
++    // while the initial configuration was being set waited for the next change of a setting, and was
++    // set after it; one that came while another was being set was lost.
++    libcec_configuration configuration;
++    bool bUpdate;
+     {
+-      if (m_bStop)
+-        return;
+-      // set the new configuration
+-      libcec_configuration configuration;
+-      {
+-        std::unique_lock lock(m_critSection);
+-        configuration = m_configuration;
+-        m_bIsUpdating = false;
+-      }
+-
+-      CLog::Log(LOGDEBUG, "{} - updating the configuration", __FUNCTION__);
+-      bool bConfigSet(m_adapter->m_cecAdapter->SetConfiguration(&configuration));
+-      // display message: config updated / failed to update
+-      if (!bConfigSet)
+-        CLog::Log(LOGERROR, "{} - libCEC couldn't set the new configuration", __FUNCTION__);
+-      else
+-      {
+-        UpdateMenuLanguage();
+-        UpdateAudioSystemStatus();
+-      }
+-
+-      CGUIDialogKaiToast::QueueNotification(
+-          CGUIDialogKaiToast::Info,
+-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36000),
+-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(bConfigSet ? 36023
+-                                                                                      : 36024));
++      std::unique_lock lock(m_critSection);
++      bUpdate = std::exchange(m_bNextConfigurationScheduled, false);
++      if (bUpdate)
++        m_configuration = m_nextConfiguration;
++      configuration = m_configuration;
++    }
++    if (!bUpdate)
++    {
++      m_event.Wait(500ms);
++      continue;
++    }
+ 
+-      {
+-        std::unique_lock lock(m_critSection);
+-        if ((bUpdate = m_bNextConfigurationScheduled) == true)
+-        {
+-          // another update is scheduled
+-          m_bNextConfigurationScheduled = false;
+-          m_configuration = m_nextConfiguration;
+-        }
+-        else
+-        {
+-          // nothing left to do, wait for updates
+-          m_bIsUpdating = false;
+-          m_event.Reset();
+-        }
+-      }
++    // set the new configuration
++    CLog::Log(LOGDEBUG, "{} - updating the configuration", __FUNCTION__);
++    bool bConfigSet(m_adapter->m_cecAdapter->SetConfiguration(&configuration));
++    // display message: config updated / failed to update
++    if (!bConfigSet)
++      CLog::Log(LOGERROR, "{} - libCEC couldn't set the new configuration", __FUNCTION__);
++    else
++    {
++      UpdateMenuLanguage();
++      UpdateAudioSystemStatus();
+     }
++
++    CGUIDialogKaiToast::QueueNotification(
++        CGUIDialogKaiToast::Info,
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36000),
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(bConfigSet ? 36023
++                                                                                    : 36024));
+   }
+ }
+ 
+@@ -2163,40 +2170,93 @@ namespace PERIPHERALS
+ class CPeripheralCecAdapterReopenJob : public CJob
+ {
+ public:
+-  CPeripheralCecAdapterReopenJob(CPeripheralCecAdapter* adapter) : m_adapter(adapter) {}
++  explicit CPeripheralCecAdapterReopenJob(
++      std::shared_ptr<CPeripheralCecAdapter::CReference> reference)
++    : m_reference(std::move(reference))
++  {
++  }
+   ~CPeripheralCecAdapterReopenJob() override = default;
+ 
+-  bool DoWork(void) override { return m_adapter->ReopenConnection(false); }
++  const char* GetType() const override { return "cecreopen"; }
++
++  // libCEC may say more than once that the connection is lost, but it is reopened once
++  bool Equals(const CJob* job) const override
++  {
++    const auto* other = dynamic_cast<const CPeripheralCecAdapterReopenJob*>(job);
++    return other && other->m_reference == m_reference;
++  }
++
++  bool DoWork(void) override
++  {
++    // held to the end, so that the adapter is not destroyed meanwhile
++    std::unique_lock lock(m_reference->m_lock);
++    return m_reference->m_adapter && m_reference->m_adapter->ReopenConnection(false);
++  }
+ 
+ private:
+-  CPeripheralCecAdapter* m_adapter;
++  std::shared_ptr<CPeripheralCecAdapter::CReference> m_reference;
+ };
+ 
+ }; // namespace PERIPHERALS
+ 
++void CPeripheralCecAdapter::SignalStop(std::optional<int> iExitCode /* = {} */)
++{
++  {
++    std::unique_lock lock(m_critSection);
++    if (iExitCode)
++      m_iExitCode = *iExitCode;
++    StopThread(false);
++  }
++
++  // Not with the lock held: this waits for an announcement that another thread is handling, and
++  // handling it takes the lock. Process() does not add the adapter again once it is told to stop.
++  CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
++}
++
+ bool CPeripheralCecAdapter::ReopenConnection(bool bAsync /* = false */)
+ {
+   if (bAsync)
+   {
+-    CServiceBroker::GetJobManager()->AddJob(new CPeripheralCecAdapterReopenJob(this), nullptr,
+-                                            CJob::PRIORITY_NORMAL);
++    CServiceBroker::GetJobManager()->AddJob(new CPeripheralCecAdapterReopenJob(m_reference),
++                                            nullptr, CJob::PRIORITY_NORMAL);
+     return true;
+   }
+ 
+-  // stop running thread
+   {
++    // one thread at a time: a job and OnWake may both want to. The second one has nothing left to
++    // do, and must not wait for the first, which may be waiting for the end of this announcement
+     std::unique_lock lock(m_critSection);
+-    m_iExitCode = EXITCODE_RESTARTAPP;
+-    CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+-    StopThread(false);
++    if (m_bIsReopening)
++      return true;
++    m_bIsReopening = true;
+   }
+-  StopThread();
+ 
+-  // reset all members to their defaults
+-  ResetMembers();
++  bool bOpened(false);
++  bool bAgain(false);
++  do
++  {
++    // stop running thread
++    SignalStop(EXITCODE_RESTARTAPP);
++    StopThread();
++
++    // reset all members to their defaults
++    ResetMembers();
++
++    {
++      std::unique_lock lock(m_critSection);
++      m_bSettingsChanged = false;
++    }
++
++    // reopen the connection
++    bOpened = InitialiseFeature(FEATURE_CEC);
++
++    // and once more if a setting was changed after it was read
++    std::unique_lock lock(m_critSection);
++    bAgain = m_bSettingsChanged && !m_bIsClosing;
++    m_bIsReopening = bAgain;
++  } while (bAgain);
+ 
+-  // reopen the connection
+-  return InitialiseFeature(FEATURE_CEC);
++  return bOpened;
+ }
+ 
+ void CPeripheralCecAdapter::ActivateSource(void)
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+index d95a7029b07ae915c7cd9fc8db33ffd1f083d500..71a8f6083263c60cab33861cfb171901c93fa17a 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+@@ -66,6 +66,7 @@ public:
+ 
+ #include <atomic>
+ #include <chrono>
++#include <memory>
+ #include <queue>
+ #include <vector>
+ 
+@@ -160,6 +161,27 @@ private:
+   void Process(void) override;
+   bool IsRunning(void) const;
+ 
++  /*!
++   * @brief Tell the thread to stop, and take the adapter out of the announcements.
++   * @param iExitCode Why, which decides whether the devices are put on standby.
++   *
++   * Never call this with m_critSection held: it waits for an announcement that is being handled.
++   */
++  void SignalStop(std::optional<int> iExitCode = {});
++
++  /*!
++   * @brief What a job has of the adapter, which may be gone when the job runs.
++   *
++   * The lock is held for as long as the job uses the adapter. It is never taken with m_critSection
++   * held.
++   */
++  struct CReference
++  {
++    explicit CReference(CPeripheralCecAdapter* adapter) : m_adapter(adapter) {}
++    CCriticalSection m_lock;
++    CPeripheralCecAdapter* m_adapter;
++  };
++
+   bool OpenConnection(void);
+   bool ReopenConnection(bool bAsync = false);
+ 
+@@ -241,6 +263,10 @@ private:
+                                  const uint8_t activated);
+   static void CecKeyPress(void* cbParam, const CEC::cec_keypress* key);
+ 
++  std::shared_ptr<CReference> m_reference;
++  bool m_bIsClosing{false}; //!< the adapter is being destroyed: nothing opens the connection
++  bool m_bIsReopening{false}; //!< a thread is in ReopenConnection()
++  bool m_bSettingsChanged{false}; //!< since that thread began to open the connection
+   CEC::ICECAdapter* m_cecAdapter{nullptr};
+   bool m_bStarted;
+   bool m_bHasButton;
+@@ -266,14 +292,15 @@ private:
+   bool m_bGoingToStandby;
+   bool m_bIsRunning;
+   bool m_bDeviceRemoved;
+-  CPeripheralCecAdapterUpdateThread* m_queryThread;
++  //! what asks the TV and the amp, one for each time that the connection is open. Set with
++  //! m_critSection held; another thread takes a copy
++  std::shared_ptr<CPeripheralCecAdapterUpdateThread> m_queryThread;
+   CEC::ICECCallbacks m_callbacks;
+   mutable CCriticalSection m_critSection;
+   CEC::libcec_configuration m_configuration;
+   bool m_bActiveSourcePending;
+   bool m_bStandbyPending;
+   CDateTime m_preventActivateSourceOnPlay;
+-  bool m_bActiveSourceBeforeStandby;
+   bool m_bOnPlayReceived;
+   bool m_bPlaybackPaused;
+   std::string m_strComPort;
+@@ -285,7 +312,7 @@ private:
+   //! (JudgePicture()); the generation of KODI::UTILS::CDrivenOutput it was judged at; what the
+   //! user's settings say of what it changes, which the settings keep; what the log said last
+   std::atomic<CEC_PICTURE::Verdict> m_picture{CEC_PICTURE::Verdict::UNKNOWN};
+-  uint64_t m_pictureGeneration{0};
++  std::atomic<uint64_t> m_pictureGeneration{0};
+   CEC_PICTURE::TvInput m_userTvInput;
+   std::string m_pictureTold;
+   //! Hades: GetSettingsNote(): the outputs of the adapter and of the picture while they differ
+@@ -336,7 +363,6 @@ protected:
+   CEC::libcec_configuration m_configuration;
+   CEC::libcec_configuration m_nextConfiguration;
+   bool m_bNextConfigurationScheduled = false;
+-  bool m_bIsUpdating = true;
+ };
+ } // namespace PERIPHERALS
+ 

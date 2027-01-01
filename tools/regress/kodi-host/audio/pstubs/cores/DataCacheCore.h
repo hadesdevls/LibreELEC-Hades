@@ -3,6 +3,7 @@
 #pragma once
 // host tests of the music player: the data cache, with what the engine and PAPlayer set of it; the speed and the
 // play times are the test's (engine_paplayer.cpp)
+#include "cores/AudioEngine/Utils/DialnormChange.h"
 #include <cstdint>
 #include <ctime>
 #include <optional>
@@ -28,7 +29,7 @@ public:
   void SetAudioQueueLevel(int) {}
   void SetAudioQueueDataLevel(int) {}
   void SetAudioPresentation(SAudioPresentation) {}
-  void SetAudioDialnormSent(std::optional<int>) {}
+  void SetAudioDialnormSent(uint64_t, std::optional<KODI::AE::DialnormChange>) {}
   void SetSpeed(float tempo, float speed);
   void SetPlayTimes(time_t start, int64_t current, int64_t min, int64_t max);
 };

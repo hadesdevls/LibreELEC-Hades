@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:42:49 +0000
+Subject: [PATCH] GUI: keep the interface over a video when nothing of it has
+ changed
+
+A pass of the interface that found nothing to draw emptied its buffer.
+Over an HDR or Dolby Vision video, an open menu took the keys but was
+not seen until something in it changed (issue 99). The buffer is now
+emptied only when something is drawn into it. The player information
+also names an SDR video that is sent as Dolby Vision.
+---
+ addons/skin.estuary/xml/Variables.xml         |   1 +
+ system/hades/HadesIncludes.xml                |   1 +
+ xbmc/guilib/GUIWindowManager.cpp              |  24 +++-
+ xbmc/utils/HadesPlayerInfo.h                  |   3 +
+ xbmc/windowing/WinSystem.h                    |   6 +
+ xbmc/windowing/gbm/DVGuiReuse.h               |   7 ++
+ xbmc/windowing/gbm/WholeBuffer.h              |   6 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 104 +++++++++++++-----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   5 +
+ 9 files changed, 123 insertions(+), 34 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 7d0fddc07dfd132086f8c9f4b35ff27a034faebb..8cb3282de7a60bcb97967536ba0dcbb5d16f707e 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1577,6 +1577,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10)">$ADDON[skin.estuary 52704]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10_adapted)">$ADDON[skin.estuary 65751]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),sdr_as_hdr10)">$ADDON[skin.estuary 65750]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),sdr_as_dv)">$LOCALIZE[67775]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hlg)">$ADDON[skin.estuary 52705]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),sdr)">$ADDON[skin.estuary 52706]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr_lost)">$ADDON[skin.estuary 52707]</value>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 5766b83acf633395cb1260ecf573bbd6b38e878d..be850fba4c39ff0badc1ccd574b81d38060af4b8 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -533,6 +533,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10)">$ADDON[skin.estuary 52704]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr10_adapted)">$ADDON[skin.estuary 65751]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),sdr_as_hdr10)">$ADDON[skin.estuary 65750]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),sdr_as_dv)">$LOCALIZE[67775]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hlg)">$ADDON[skin.estuary 52705]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),sdr)">$ADDON[skin.estuary 52706]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.head),hdr_lost)">$ADDON[skin.estuary 52707]</value>
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index f917711fd20abfc2543b23a9fb0d7704cc06bd81..520cc8f985859edac980a8382489e99886d4aa92 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1550,6 +1550,8 @@ void CGUIWindowManager::Process(unsigned int currentTime)
+   }
+ 
+   // Hades: ... and what moves by itself, between the turns of its window
++  // (a region without a size, of what has nothing on the screen, is not kept by the tracker: nothing changed)
++  m_moreChanged |= std::ranges::any_of(m_dirtyregions, [](const CDirtyRegion& region) { return !region.IsEmpty(); });
+ #if defined(HAS_GLES)
+   if (const CRect part = CGUIHadesRoomControl::Tick(); !part.IsEmpty())
+   {
+@@ -1774,6 +1776,7 @@ void CGUIWindowManager::RenderFilm() const
+   assert(CServiceBroker::GetAppMessenger()->IsProcessThread());
+   CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+   CSingleExit lock(gfx);
++  CServiceBroker::GetWinSystem()->GuiPassDraws();
+   const RENDER_ORDER order = gfx.GetRenderOrder();
+   gfx.SetRenderOrder(RENDER_ORDER_ALL_BACK_TO_FRONT);
+   CGUIWindowFullScreen::DrawFilm();
+@@ -1831,9 +1834,28 @@ bool CGUIWindowManager::Render()
+   }
+ 
+   bool hasRendered = false;
++  const CRect part = CServiceBroker::GetWinSystem()->GetGuiPart();
++  // Hades: where the GUI is drawn into a buffer of its own to go over the video, that buffer is emptied now that
++  // something is drawn, and then all of the GUI is; with nothing to draw it keeps the GUI that it has
++  // (WinSystem::GuiPassDraws())
++  const bool draws =
++      visualizeDirtyRegions || bufferAge == 0 || !part.IsEmpty() ||
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions ==
++          DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS ||
++      std::ranges::any_of(dirtyRegions, [](const CDirtyRegion& region) { return !region.IsEmpty(); });
++  const bool emptied = draws && CServiceBroker::GetWinSystem()->GuiPassDraws();
++  // Hades: the GUI goes over the video from where it was drawn the last time, and one part of it changed
++  if (!part.IsEmpty())
++  {
++    CServiceBroker::GetWinSystem()->GetGfxContext().SetScissors(part);
++    RenderPass();
++    CServiceBroker::GetWinSystem()->GetGfxContext().ResetScissors();
++    hasRendered = true;
++  }
+   // If we visualize the regions we will always render the entire viewport
+   // If the buffer age is zero, the current content is undefined and has to be rendered
+-  if (visualizeDirtyRegions || bufferAge == 0 ||
++  // (Hades: and so it is where it was emptied)
++  else if (visualizeDirtyRegions || bufferAge == 0 || emptied ||
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions ==
+           DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS)
+   {
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index 45bd9388e9be484180bd0312355b17763cfe7bb2..50c99fd474e152fee26b8c9b2ff6fdd515741876 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -310,6 +310,7 @@ inline bool NativeSignalDiffers(const SummaryInput& in)
+  * \return dv, dv_hdr10, dv_sdr, hdr10plus, hdr10plus_hdr10 (Hades: an HDR10+ file that goes out as
+  *         HDR10), hdr10, hdr10_adapted (Hades: ... with its light fitted to the display), hlg, sdr,
+  *         sdr_as_hdr10 (Hades: an SDR file whose display is told it is HDR10: "SDR videos in HDR10"),
++ *         sdr_as_dv (Hades: ... or Dolby Vision: "SDR videos in Dolby Vision too"),
+  *         hdr_lost (an HDR file whose display is told it is not HDR),
+  *         hdr_as_sdr (Hades: ... because the user chose so), else (neutral heading), or empty (not known)
+  */
+@@ -319,6 +320,8 @@ inline std::string HeadCode(const SummaryInput& in)
+     return "";
+   if (NativeSignalDiffers(in))
+     return "else";
++  if (in.signal == "dv" && in.source == "sdr" && in.dvState != "native")
++    return "sdr_as_dv";
+   if (in.dvState == "native" || in.signal == "dv")
+     return "dv";
+   if (in.source == "dolbyvision" && in.dvState == "hdr10")
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 662ecf6b81d0e1a1f4d8485fa8450b8f78b54d7c..69bbec6a566dcb27450086ae2f0c8f0b843683d5 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -726,6 +726,12 @@ public:
+   // Hades: the part of the GUI that this frame draws again, in pixels, where the FBO of the frame before has the rest of it
+   // (CGUIWindowManager::OnlyThisPart()); empty: all of it is drawn
+   virtual CRect GetGuiPart() const { return {}; }
++  // Hades: the GUI pass of this frame is about to draw something (CGUIWindowManager::Render()). Where it draws into an
++  // FBO that is composited, this is when the FBO is emptied, and not when the pass begins: a pass also runs for a
++  // control that has nothing on the screen (its region has no size), and that one finds nothing to draw. The FBO keeps
++  // the GUI that was drawn last then, and the frame goes on as one whose pass was left out.
++  // Returns whether it is emptied in this pass: all of the GUI has to be drawn, whatever part of it changed
++  virtual bool GuiPassDraws() { return false; }
+   // Hades: the GUI pass of this frame is left out and the composite reads the FBO of the frame
+   // before
+   virtual bool GuiPassSkipped() const { return false; }
+diff --git a/xbmc/windowing/gbm/DVGuiReuse.h b/xbmc/windowing/gbm/DVGuiReuse.h
+index 105bcee22cc0f70ee571c5def1f21f1dd8b7c6ef..97b280f9e1c36572591008f2fcb953cba72f7d2e 100644
+--- a/xbmc/windowing/gbm/DVGuiReuse.h
++++ b/xbmc/windowing/gbm/DVGuiReuse.h
+@@ -195,6 +195,13 @@ public:
+   //! The pass of a frame was left out
+   void Skipped() { ++m_counts.passesSkipped; }
+ 
++  //! The pass of a frame over a picture ran and found nothing to draw: the same as one left out
++  void FoundNothing(bool native)
++  {
++    ++m_counts.passesSkipped;
++    m_hdrSkipped += native ? 0 : 1;
++  }
++
+   //! The composite of a frame was drawn under that many scissor rectangles
+   void Scissored(unsigned int rects, bool native = true)
+   {
+diff --git a/xbmc/windowing/gbm/WholeBuffer.h b/xbmc/windowing/gbm/WholeBuffer.h
+index 30f3494244606e2faf6ec4e85f23c76af455e229..dc8b1815ba7777d887ff2013d43618da0ef28dfd 100644
+--- a/xbmc/windowing/gbm/WholeBuffer.h
++++ b/xbmc/windowing/gbm/WholeBuffer.h
+@@ -70,9 +70,9 @@ private:
+  * \brief Hades: the buffer that is bound, width x height, cleared whole to (red, green, blue,
+  *        alpha), whatever viewport and scissor box are set (CWholeBuffer); they are put back
+  *
+- * The GUI's FBO of the composite is cleared at the start of a frame
+- * (CWinSystemGbmGLESContext::BeginGuiComposite()), where the viewport and the scissor box are what
+- * the frame before left: in a 3D output those of the left eye's place (SetStereoView(OFF)). Cleared
++ * The GUI's FBO of the composite is cleared when a frame draws the GUI
++ * (CWinSystemGbmGLESContext::GuiPassDraws()), where the viewport and the scissor box can be those of
++ * one eye: in a 3D output, the ones of the left eye's place (SetStereoView()). Cleared
+  * there only, the right eye of the FBO kept what its memory held when it was made (on a Radeon, the
+  * menus of before the video) and all that the GUI drew there since, as the GUI pass over a video
+  * clears nothing itself (CGUIWindowFullScreen::ClearBackground() leaves that to the video, which the
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 68ec1343c6bf658fe59c78c0ddfb306fec5e1f55..d4a3c19d2f82ac4fd93084b9aea3fcb20b3bb2f9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4184,10 +4184,13 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+ #endif
+   m_guiBackDrawn = false; // (Hades: EndGuiComposite())
+   m_guiFboDrawing = false; // (Hades: CaptureStateBlock())
++  m_backClearWaits = false;
+   // (Hades: the pass 7 mask of this frame is asked for by its picture, DVTilesUpdate(): what a
+   // frame before asked says nothing of this one, of HDR over the tunnel or of another video)
+   m_packerTried = false;
+   m_guiPart = {}; // (Hades: GetGuiPart())
++  m_guiPassDrew = false; // (Hades: GuiPassDraws())
++  m_guiPassFoundNothing = false;
+   // Hades: until the composite of this frame's GUI pass is set up, below (GuiPassUncomposited())
+   m_guiPassUncomposited = guiWillRender;
+   if (!m_guiCompositing)
+@@ -4252,10 +4255,6 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+ 
+   m_guiWillRender = guiWillRender;
+   m_guiReusing = false;
+-  // Hades: a GUI that is drawn is another content of the FBO, and the tile mask of the one before
+-  // does not tell where it can reach
+-  if (guiWillRender)
+-    ++m_guiGen;
+   int width = m_nWidth;
+   int height = m_nHeight;
+ 
+@@ -4297,20 +4296,17 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+     m_guiSeen = false;
+     ++m_guiGen;
+     m_tilesUse = false;
+-    if (!guiWillRender)
++    // Hades: it holds nothing (never what the memory of the GPU had), and all of the GUI is drawn into it: by the
++    // pass of this frame, whatever it was run for, or by the next one where that was left out (a change of size
++    // between the decision and here)
++    if (m_guiFbo.BeginRender())
+     {
+-      // Hades: made after the pass was left out (a change of size between the decision and
+-      // here): it holds nothing, and the next frame draws the GUI (never what the memory of the
+-      // GPU had)
+-      if (m_guiFbo.BeginRender())
+-      {
+-        // (Hades: all of it, the right eye of a 3D output too: ClearWhole())
+-        ClearWhole(width, height, 0.0f, 0.0f, 0.0f, 0.0f);
+-        m_guiFbo.EndRender();
+-        m_guiFboClean = true;
+-      }
+-      CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
++      // (Hades: all of it, the right eye of a 3D output too: ClearWhole())
++      ClearWhole(width, height, 0.0f, 0.0f, 0.0f, 0.0f);
++      m_guiFbo.EndRender();
++      m_guiFboClean = true;
+     }
++    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+     CLog::Log(LOGDEBUG, "CWinSystemGbmGLESContext: created GUI FBO {}x{}", width, height);
+   }
+ 
+@@ -4370,9 +4366,7 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   // Hades: the GUI of this frame goes into the FBO from here (what an add-on draws: CaptureStateBlock())
+   m_guiFboDrawing = true;
+ 
+-  // Clear only when the FBO holds stale content; idle frames are already clean.
+-  // (Hades: all of it, whatever viewport and scissor box the frame before left: in a 3D output
+-  // those of the left eye's place, and the right eye of the FBO was never cleared: ClearWhole())
++  // Hades: Kodi clears it here. All of it is cleared when something is drawn into it, GuiPassDraws(); a part, now
+ #ifdef HAVE_DVBRIDGE
+   if (!part.IsEmpty())
+   {
+@@ -4382,15 +4376,6 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+     glClear(GL_COLOR_BUFFER_BIT);
+     ResetScissors();
+   }
+-  else
+-#endif
+-      if (!m_guiFboClean)
+-  {
+-    ClearWhole(width, height, 0.0f, 0.0f, 0.0f, 0.0f);
+-    m_guiFboClean = true;
+-  }
+-
+-#ifdef HAVE_DVBRIDGE
+   // Hades: (the GUI of this frame goes into the FBO, from which a frame of the menus is made)
+   m_dvMenusTarget = m_dvMenus;
+ #endif
+@@ -4398,6 +4383,29 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   return true;
+ }
+ 
++bool CWinSystemGbmGLESContext::GuiPassDraws()
++{
++  // (a pass that is not composited, or the menus for a second display: BeginMenusPass())
++  if (!m_guiFboDrawing)
++    return false;
++  // (in a 3D output each eye asks)
++  if (!std::exchange(m_guiPassDrew, true))
++  {
++    // a GUI that is drawn is another content of the FBO, and the tile mask of the one before does not tell where it
++    // can reach
++    ++m_guiGen;
++    // Clear only when the FBO holds stale content; idle frames are already clean.
++    // (all of it, whatever viewport and scissor box the frame before left: in a 3D output those of the left eye's
++    // place, and the right eye of the FBO was never cleared: ClearWhole())
++    if (m_guiPart.IsEmpty() && !m_guiFboClean)
++    {
++      ClearWhole(m_guiFboWidth, m_guiFboHeight, 0.0f, 0.0f, 0.0f, 0.0f);
++      m_guiFboClean = true;
++    }
++  }
++  return m_guiPart.IsEmpty();
++}
++
+ bool CWinSystemGbmGLESContext::GuiPassUncomposited() const
+ {
+ #ifdef HAVE_DVBRIDGE
+@@ -4437,6 +4445,16 @@ void CWinSystemGbmGLESContext::ApplyStateBlock()
+ void CWinSystemGbmGLESContext::EndGuiComposite()
+ {
+   m_guiFboDrawing = false; // (Hades: CaptureStateBlock())
++  // Hades: a pass that found nothing to draw is as one that was left out: the FBO has the GUI that was drawn last. It
++  // was emptied for every pass, and after a control that has nothing on the screen asked for a few of them, the menu
++  // was gone from over the video, open and not seen, until something else of it changed
++  m_guiPassFoundNothing = m_guiWillRender && !m_guiPassDrew;
++  if (m_guiPassFoundNothing)
++  {
++    m_guiFbo.EndRender();
++    m_guiWillRender = false;
++    m_guiReusing = true;
++  }
+   // Hades: what the GUI pass drew into the FBO, before RenderEx() draws onto the window's buffer
+   // (CompositeGui())
+   m_guiPassElements = m_guiWillRender ? GetGUIElementCount() : 0;
+@@ -4486,6 +4504,19 @@ void CWinSystemGbmGLESContext::CompositeGui()
+     m_guiVideoLast = m_guiVideoNow;
+     m_guiVideoNow = false;
+   }
++  // Hades: ... and with no picture under a GUI in which nothing changed, there is no frame to show
++  if (std::exchange(m_guiPassFoundNothing, false))
++  {
++    if (!m_guiVideoLast)
++    {
++      m_guiReusing = false;
++      m_guiBackDrawn = false;
++      return;
++    }
++#ifdef HAVE_DVBRIDGE
++    m_dvGuiReuse.FoundNothing(m_outputHandover.HoldsOutput());
++#endif
++  }
+ 
+   if (!m_guiFbo.IsValid() || !m_guiFbo.IsBound() || !m_compositeShader)
+     return;
+@@ -20848,6 +20879,19 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+                                                                  : std::to_string(shown.target);
+         info["hades.out.hdr10plus.anchors"] = std::to_string(shown.anchors);
+       }
++#ifdef HAVE_DVBRIDGE
++      // Hades (3.1): an SDR video that goes out in Dolby Vision (videoscreen.hadesdvsdrvideo) is not native, and the
++      // connector has no HDR metadata in the transport: the display is told Dolby Vision all the same
++      const bool sdrInDV = !native && !tunnel && m_dvMenusSdr;
++      if (sdrInDV)
++      {
++        info["hades.out.signal"] = "dv";
++        if (m_outputHandover.HeldLowLatency())
++          info["hades.dv.transport"] = "lowlatency";
++        if (m_outputHandover.HeldHdmi14b())
++          info["hades.dv.vsif"] = "hdmi14b";
++      }
++#endif
+       // Hades (3.0): the colorimetry and the range that the driver says; an InfoFrame that names no colorimetry leaves
+       // it to the mode (CTA-861: BT.709 for HD, BT.601 below), and that is what it is called. In the tunnel both are
+       // of the RGB that carries it, not of the picture.
+@@ -20855,7 +20899,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+         const auto* selected = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
+         const std::string byMode = selected && selected->vdisplay < 720 ? "BT.601" : "BT.709";
+ #ifdef HAVE_DVBRIDGE
+-        const bool ordinary = !native && !tunnel;
++        const bool ordinary = !native && !tunnel && !sdrInDV;
+ #else
+         const bool ordinary = true;
+ #endif
+@@ -20898,7 +20942,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+ #ifdef HAVE_DVBRIDGE
+       // A persistent mismatch can change the signal shown above. Keep the depth reported
+       // by the driver in that case. Only label the carrier as Dolby Vision for a DV signal.
+-      if (native && info["hades.out.signal"] == "dv")
++      if ((native || sdrInDV) && info["hades.out.signal"] == "dv")
+       {
+         info["hades.out.depthkind"] = "dv";
+         info["hades.out.depth"] = "8";
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index bca74cdc7e39cc8866b320be2597977198444617..04b488eee633e241d5e07d069e570916c0a7bde8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -233,6 +233,7 @@ public:
+   bool IsSdrWide() const override { return m_guiCompositing && m_compositeSdrWide; }
+   bool GuiPassReusable() const override;
+   CRect GetGuiPart() const override { return m_guiPart; }
++  bool GuiPassDraws() override;
+   bool GuiPassSkipped() const override { return m_guiReusing; }
+   bool FrameShown(bool rendered) const override
+   {
+@@ -1255,6 +1256,10 @@ private:
+   //! Hades: the GUI pass of this frame runs, and BeginGuiComposite() did not set it up to be
+   //! composited over the video (GuiPassUncomposited())
+   bool m_guiPassUncomposited{false};
++  //! Hades: the GUI pass of this frame drew something into m_guiFbo (GuiPassDraws()); and it ran and did not
++  //! (EndGuiComposite() to CompositeGui()): the GUI is the one that was drawn last
++  bool m_guiPassDrew{false};
++  bool m_guiPassFoundNothing{false};
+   //! Hades: the GUI pass of this frame is left out and its GUI is the FBO of the frame before
+   //! (CDVGuiReuse; the content of m_guiFboClean is that of the last frame drawn)
+   bool m_guiReusing{false};

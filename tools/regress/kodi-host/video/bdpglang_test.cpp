@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
 //
-// bdpglang_test.cpp (2.0): with the subtitles set to "None", the subtitle language given to libbluray is the language
+// bdpglang_test.cpp (2.0): with the subtitles set to "None" (3.1: or "Forced only"), the subtitle language given to libbluray is the language
 // of the audio it will play, so that the subtitle stream it chooses is hidden and only its forced lines show
 // (BlurayPgLanguage.h). The disc's title information comes from libbluray's own calls (bd_get_titles(),
 // bd_get_main_title(), bd_get_title_info(), bd_free_title_info()), given here by a disc of each case; what libbluray
@@ -13,7 +13,8 @@
 //  - the same with Kodi in English over a French disc (the disc of the QEMU pass): the French stream, hidden;
 //  - the normal case, audio in Kodi's language (first, or not first): the stream of that language, hidden;
 //  - the fallback, the title's first audio stream saying no language ("und", empty) or the title not known: the
-//    audio language given (the subtitles of Kodi's language, shown where the audio is another, as before);
+//    audio language given (the subtitles of Kodi's language, which this rule of languages alone would show; what
+//    hides them there is BLURAY_PLAYER_SETTING_PG_FORCED_ONLY, held to the library itself by bdj/pgforced_test.c);
 //  - the main title, not the first title of the disc; the title list read before the main title is asked for; each
 //    title information freed;
 //  - without the menus, the audio of the playlist that plays.
@@ -215,6 +216,14 @@ int main()
             KODI::BLURAYSUBTITLES::Undetermined("   ") && KODI::BLURAYSUBTITLES::Undetermined("und") &&
             !KODI::BLURAYSUBTITLES::Undetermined("zxx"),
         "the codes: three bytes; empty, blank and \"und\" say no language");
+
+  // the settings that ask for it (locale.subtitlelanguage)
+  using KODI::BLURAYSUBTITLES::ForcedLinesOnly;
+  check(ForcedLinesOnly("none") && ForcedLinesOnly("None") && ForcedLinesOnly("forced_only"),
+        "\"None\" and \"Forced only\" ask for the forced lines alone");
+  check(!ForcedLinesOnly("default") && !ForcedLinesOnly("original") && !ForcedLinesOnly("English") &&
+            !ForcedLinesOnly(""),
+        "a language, the original one and that of the interface do not");
 
   std::printf("BDPGLANG %s (%d failed)\n", failures == 0 ? "PASSED" : "FAILED", failures);
   return failures == 0 ? 0 : 1;

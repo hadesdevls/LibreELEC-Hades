@@ -1,0 +1,3126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:54:49 +0000
+Subject: [PATCH] Pictures: keep artwork, slides and captures with their own
+ list
+
+A change to a slide show from a remote could stop a film that had just
+started. Its orders now stay with their own list. A picture that failed
+to load in one view is taken from another that has it, and the artwork
+of an Emby service on the same PC is loaded.
+
+Programs that ask for captures of different sizes take turns. "Save
+screenshots for sharing", off by default, makes Print Screen save one
+SDR picture of up to 1920x1080.
+---
+ .../resources/strings.po                      |  10 +
+ system/settings/settings.xml                  |   5 +
+ xbmc/FileItem.cpp                             |  10 +-
+ xbmc/GUILargeTextureManager.cpp               |  49 ++-
+ xbmc/TextureCacheJob.cpp                      |  16 +-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   5 +
+ xbmc/guilib/GUIListItem.cpp                   | 115 +++++--
+ xbmc/guilib/GUIListItem.h                     |  10 +-
+ xbmc/guilib/GUITexture.cpp                    |  41 +--
+ xbmc/guilib/TextureManager.cpp                |  13 +-
+ xbmc/guilib/guiinfo/VideoLook.h               |  23 +-
+ xbmc/imagefiles/CMakeLists.txt                |   1 +
+ xbmc/imagefiles/LocalArtwork.h                |  61 ++++
+ xbmc/interfaces/builtins/GUIBuiltins.cpp      |  22 +-
+ xbmc/interfaces/json-rpc/PlayerOperations.cpp | 201 ++++++------
+ .../json-rpc/PlaylistOperations.cpp           | 109 +++++--
+ xbmc/interfaces/json-rpc/PlaylistOperations.h |  10 +
+ xbmc/pictures/GUIWindowSlideShow.cpp          | 179 +++++++----
+ xbmc/pictures/Picture.cpp                     |  27 +-
+ xbmc/rendering/capture/CaptureConvert.cpp     | 106 ++++++-
+ xbmc/rendering/capture/CaptureConvert.h       |  12 +
+ xbmc/rendering/capture/CaptureRequest.h       |   4 +-
+ xbmc/rendering/capture/CaptureService.cpp     |  86 +++--
+ xbmc/rendering/capture/CaptureService.h       |  27 +-
+ .../capture/test/TestCaptureConvert.cpp       | 132 ++++++++
+ .../capture/test/TestCaptureService.cpp       | 298 +++++++++++++++++-
+ xbmc/settings/DisplaySettings.cpp             |   2 +
+ xbmc/settings/Settings.h                      |   1 +
+ xbmc/test/TestTextureCacheJob.cpp             |  23 ++
+ xbmc/utils/CMakeLists.txt                     |   1 +
+ xbmc/utils/Screenshot.cpp                     |  95 +++++-
+ xbmc/utils/ScreenshotNumbers.h                |  73 +++++
+ xbmc/video/VideoThumbLoader.cpp               |   4 +-
+ xbmc/video/tags/VideoTagLoaderPlugin.cpp      |   5 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   7 +-
+ 35 files changed, 1414 insertions(+), 369 deletions(-)
+ create mode 100644 xbmc/imagefiles/LocalArtwork.h
+ create mode 100644 xbmc/utils/ScreenshotNumbers.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 65c68eec3b5c5271df09bce30258b1f1f060c855..89c21f1ff610a6ef42b09a3197579f10c1aa974a 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36490,6 +36490,16 @@ msgctxt "#67444"
+ msgid "Reading held"
+ msgstr ""
+ 
++#: system/settings/settings.xml
++msgctxt "#67445"
++msgid "Save screenshots for sharing"
++msgstr ""
++
++#: system/settings/settings.xml
++msgctxt "#67446"
++msgid "Print Screen saves a single SDR PNG up to 1920 × 1080. Shift+Print Screen stays the same."
++msgstr ""
++
+ #: xbmc/music/ContextMenus.h
+ msgctxt "#67447"
+ msgid "Go to artist"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 6558fb8c6febd9b25e6bf2ba5dd556ad3c4d7572..8d1bec226d735871f4e5faee880461dfeca374b5 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -8744,6 +8744,11 @@
+             <heading>657</heading>
+           </control>
+         </setting>
++        <setting id="debug.hadessharecapture" type="boolean" label="67445" help="67446">
++          <level>2</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
+       </group>
+       <group id="2" label="14111">
+         <setting id="eventlog.enabled" type="boolean" label="14112" help="36460">
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index d7d2ddce494a4cc6f1515627ca73a694717bdafe..297673764f664901ec19ccc033193d0b872b209c 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -1451,8 +1451,8 @@ void CFileItem::UpdateInfo(const CFileItem& item,
+ 
+   if (replaceLabels && !item.GetLabel2().empty())
+     SetLabel2(item.GetLabel2());
+-  if (!item.GetArt().empty())
+-    SetArt(item.GetArt());
++  if (const auto art = item.GetArt(); !art.empty())
++    SetArt(art);
+   AppendProperties(item);
+ 
+   SetContentLookup(item.m_doContentLookup);
+@@ -1525,12 +1525,12 @@ void CFileItem::MergeInfo(const CFileItem& item)
+     SetLabel(item.GetLabel());
+   if (!item.GetLabel2().empty())
+     SetLabel2(item.GetLabel2());
+-  if (!item.GetArt().empty())
++  if (const auto art = item.GetArt(); !art.empty())
+   {
+     if (VIDEO::IsVideo(item))
+-      AppendArt(item.GetArt());
++      AppendArt(art);
+     else
+-      SetArt(item.GetArt());
++      SetArt(art);
+   }
+   AppendProperties(item);
+ 
+diff --git a/xbmc/GUILargeTextureManager.cpp b/xbmc/GUILargeTextureManager.cpp
+index 712cbe92e17df9e1918a767d82c3c6860b205f37..a59e192bd7aa3be3e54f50f0559d3fa3adf791d0 100644
+--- a/xbmc/GUILargeTextureManager.cpp
++++ b/xbmc/GUILargeTextureManager.cpp
+@@ -133,7 +133,8 @@ bool CImageLoader::DoWork()
+     return false;
+ 
+   // Hades: (an image out of a video goes through the cache always, as its video is decoded for it)
+-  m_isVideo = IMAGE_FILES::CImageFileURL(texturePath).GetSpecialType() == "video";
++  const IMAGE_FILES::CImageFileURL image{texturePath};
++  m_isVideo = image.GetSpecialType() == "video";
+   const bool useCache = m_use_cache || m_isVideo;
+ 
+   // Hades: (a fetch of an image whose copy in the cache did not load goes on to fetch it at once, as
+@@ -151,6 +152,12 @@ bool CImageLoader::DoWork()
+     loadPath = texturePath;
+   }
+ 
++  // Report the stage and requested size, never the address or the title.
++  if (image.GetSpecialType() == "emby")
++    CLog::Log(LOGDEBUG, "Artwork: {}x{} {}", m_targetWidth, m_targetHeight,
++              !useCache ? "direct" : m_cachedFailed ? "cached file failed" :
++              !loadPath.empty() ? "cache hit" : m_fetch ? "fetch" : "cache miss");
++
+   if (!loadPath.empty())
+   {
+     // direct route - load the image
+@@ -190,6 +197,11 @@ bool CImageLoader::DoWork()
+     return false;
+   }
+ 
++  // The last reference may have gone away during the cache lookup or a
++  // failed read. Do not start decoding a video for a discarded thumbnail.
++  if (m_wanted && !m_wanted->load())
++    return false;
++
+   // not in our texture cache or it failed to load from it, so try and load directly and then cache the result
+   CServiceBroker::GetTextureCache()->CacheImage(texturePath, &m_texture, nullptr, m_targetWidth,
+                                                 m_targetHeight, m_aspectRatio);
+@@ -295,6 +307,22 @@ bool CGUILargeTextureManager::GetImage(const std::string& path,
+   NormalizeRequest(width, height, aspectRatio);
+ 
+   std::unique_lock lock(m_listSection);
++  const auto matchingDecode = [&]() -> const CLargeTexture*
++  {
++    if (aspectRatio == CAspectRatio::CENTER)
++      return nullptr;
++
++    const CLargeTexture* best = nullptr;
++    for (const CLargeTexture* image : m_allocated)
++    {
++      if (image->GetPath() == path && image->GetAspectRatio() != CAspectRatio::CENTER &&
++          MatchesRequest(image->GetTexture(), width, height, aspectRatio) &&
++          (!best || image->GetTexture().m_width < best->GetTexture().m_width))
++        best = image;
++    }
++    return best;
++  };
++
+   for (listIterator it = m_allocated.begin(); it != m_allocated.end(); ++it)
+   {
+     CLargeTexture *image = *it;
+@@ -303,6 +331,13 @@ bool CGUILargeTextureManager::GetImage(const std::string& path,
+     {
+       if (firstRequest)
+         image->AddRef();
++      // Another view may have finished loading this picture while our fetch was in flight.
++      // Use the same size check as a new request. An interim preview alone is not enough.
++      if (useCache && !image->GetTexture().size())
++      {
++        if (const auto* best = matchingDecode())
++          image->ShareTexture(best->GetTexture());
++      }
+       texture = image->GetTexture();
+       return texture.size() > 0;
+     }
+@@ -320,17 +355,9 @@ bool CGUILargeTextureManager::GetImage(const std::string& path,
+                                            image->GetTargetHeight() == height &&
+                                            image->GetAspectRatio() == aspectRatio;
+                                   });
+-  if (!queued && aspectRatio != CAspectRatio::CENTER)
++  if (!queued)
+   {
+-    const CLargeTexture* best = nullptr;
+-    for (const CLargeTexture* image : m_allocated)
+-    {
+-      if (image->GetPath() == path && image->GetAspectRatio() != CAspectRatio::CENTER &&
+-          MatchesRequest(image->GetTexture(), width, height, aspectRatio) &&
+-          (!best || image->GetTexture().m_width < best->GetTexture().m_width))
+-        best = image;
+-    }
+-    if (best)
++    if (const auto* best = matchingDecode())
+     {
+       auto* image = new CLargeTexture(path, width, height, aspectRatio);
+       image->ShareTexture(best->GetTexture());
+diff --git a/xbmc/TextureCacheJob.cpp b/xbmc/TextureCacheJob.cpp
+index 52798e90d91311e95b47a67785efceb4a68d9fef..9bbd87080de48f86f245fab1f082f5c2c8df2086 100644
+--- a/xbmc/TextureCacheJob.cpp
++++ b/xbmc/TextureCacheJob.cpp
+@@ -18,6 +18,7 @@
+ #include "filesystem/IDirectory.h"
+ #include "guilib/Texture.h"
+ #include "imagefiles/ImageFileURL.h"
++#include "imagefiles/LocalArtwork.h"
+ #include "imagefiles/SpecialImageLoaderFactory.h"
+ #include "pictures/Picture.h"
+ #include "settings/AdvancedSettings.h"
+@@ -149,7 +150,8 @@ bool CTextureCacheJob::CacheTexture()
+ 
+     CLog::Log(LOGDEBUG,
+               "{} image '{}' to '{}':", m_oldDetails.hash.empty() ? "Caching" : "Recaching",
+-              CURL::GetRedacted(image), m_details.file);
++              imageURL.GetSpecialType() == "emby" ? "local artwork" : CURL::GetRedacted(image),
++              m_details.file);
+ 
+     unsigned int cached_width = 0;
+     unsigned int cached_height = 0;
+@@ -199,7 +201,9 @@ std::unique_ptr<CTexture> CTextureCacheJob::LoadImage(const IMAGE_FILES::CImageF
+                                                       unsigned int maxWidth,
+                                                       unsigned int maxHeight)
+ {
+-  if (imageURL.IsSpecialImage() && !IsPVROwnedImage(imageURL.GetSpecialType()))
++  const auto& original = imageURL.GetTargetFile();
++  const auto local = IMAGE_FILES::LocalArtwork(imageURL.GetSpecialType(), original);
++  if (local.empty() && imageURL.IsSpecialImage() && !IsPVROwnedImage(imageURL.GetSpecialType()))
+   {
+     // The target of a generated image is a media file or a folder, not a picture
+     IMAGE_FILES::CSpecialImageLoaderFactory specialImageLoader{};
+@@ -207,7 +211,9 @@ std::unique_ptr<CTexture> CTextureCacheJob::LoadImage(const IMAGE_FILES::CImageF
+   }
+ 
+   // Validate file URL to see if it is an image
+-  CFileItem file(imageURL.GetTargetFile(), false);
++  const std::string address{local};
++  const auto& source = local.empty() ? original : address;
++  CFileItem file(source, false);
+ 
+   // An extension naming an image type says what asking the source would, so take it from there
+   // and save a round trip. Anything else - a dynamic page, no extension at all - still asks.
+@@ -221,7 +227,7 @@ std::unique_ptr<CTexture> CTextureCacheJob::LoadImage(const IMAGE_FILES::CImageF
+     return {};
+   }
+ 
+-  auto texture = CTexture::LoadFromFile(imageURL.GetTargetFile(), maxWidth, maxHeight,
++  auto texture = CTexture::LoadFromFile(source, maxWidth, maxHeight,
+                                         CAspectRatio::KEEP, file.GetMimeType());
+   if (!texture && !namedType.empty())
+   {
+@@ -232,7 +238,7 @@ std::unique_ptr<CTexture> CTextureCacheJob::LoadImage(const IMAGE_FILES::CImageF
+     file.FillInMimeType();
+     if (MayBeAnImage(file.GetMimeType()))
+     {
+-      texture = CTexture::LoadFromFile(imageURL.GetTargetFile(), maxWidth, maxHeight,
++      texture = CTexture::LoadFromFile(source, maxWidth, maxHeight,
+                                        CAspectRatio::KEEP, file.GetMimeType());
+     }
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 8622868ec46fd7a288778ba4e5c12a9414886744..088fd427a75186bb0dc70bb8a3b5e979723bb615 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -360,6 +360,11 @@ public:
+     bool trimsOff = false; //!< the Low-Latency mapping left trims out by request
+   };
+   const PresentedDetail& GetPresentedDetail() const { return m_presentedDetail; }
++  //! The native picture in the capture framebuffer, before it is packed and presented.
++  const PresentedDetail* CaptureDetail() const
++  {
++    return Composable() && m_pendingDetail.valid ? &m_pendingDetail : nullptr;
++  }
+   //! Presented frames whose L1 differed from the previous presented frame, since the last call.
+   unsigned int TakeL1Changes();
+   //! Native frames presented without their FEL residual because its import failed since the last call.
+diff --git a/xbmc/guilib/GUIListItem.cpp b/xbmc/guilib/GUIListItem.cpp
+index d3a2ec3afa087df757ecc95a05e62022e0880917..626002342926b04df108569ad94d9ff863d3759e 100644
+--- a/xbmc/guilib/GUIListItem.cpp
++++ b/xbmc/guilib/GUIListItem.cpp
+@@ -86,40 +86,65 @@ const std::wstring& CGUIListItem::GetSortLabel() const
+ 
+ void CGUIListItem::SetArt(const std::string& type, std::string_view url)
+ {
+-  const auto i = m_art.find(type);
+-  if (i == m_art.end() || i->second != url)
+   {
++    std::lock_guard lock(m_artMutex);
++    const auto it = m_art.find(type);
++    if (it != m_art.end() && it->second == url)
++      return;
+     m_art[type] = url;
+-    SetInvalid();
+   }
++  SetInvalid();
+ }
+ 
+ void CGUIListItem::SetArt(const KODI::ART::Artwork& art)
+ {
+-  m_art = art;
++  {
++    std::lock_guard lock(m_artMutex);
++    m_art = art;
++  }
+   SetInvalid();
+ }
+ 
+ void CGUIListItem::SetArtFallback(const std::string& from, std::string_view to)
+ {
++  std::lock_guard lock(m_artMutex);
+   m_artFallbacks[from] = to;
+ }
+ 
+ void CGUIListItem::ClearArt()
+ {
+-  m_art.clear();
+-  m_artFallbacks.clear();
++  {
++    std::lock_guard lock(m_artMutex);
++    m_art.clear();
++    m_artFallbacks.clear();
++  }
+   SetProperty("libraryartfilled", false);
+ }
+ 
+ void CGUIListItem::AppendArt(const KODI::ART::Artwork& art, const std::string& prefix)
+ {
+-  for (const auto& [type, url] : art)
+-    SetArt(prefix.empty() ? type : prefix + '.' + type, url);
++  bool changed = false;
++  {
++    std::lock_guard lock(m_artMutex);
++    for (const auto& [type, url] : art)
++    {
++      const auto [it, added] = m_art.try_emplace(prefix.empty() ? type : prefix + '.' + type, url);
++      if (added)
++        changed = true;
++      else if (it->second != url)
++      {
++        it->second = url;
++        changed = true;
++      }
++    }
++  }
++  if (changed)
++    SetInvalid();
+ }
+ 
+ std::string CGUIListItem::GetArt(const std::string &type) const
+ {
++  std::lock_guard lock(m_artMutex);
+   auto i = m_art.find(type);
+   if (i != m_art.end())
+     return i->second;
+@@ -134,11 +159,50 @@ std::string CGUIListItem::GetArt(const std::string &type) const
+   return "";
+ }
+ 
+-const KODI::ART::Artwork& CGUIListItem::GetArt() const
++KODI::ART::Artwork CGUIListItem::GetArt() const
+ {
++  std::lock_guard lock(m_artMutex);
+   return m_art;
+ }
+ 
++bool CGUIListItem::HasArt() const
++{
++  std::lock_guard lock(m_artMutex);
++  return !m_art.empty();
++}
++
++void CGUIListItem::ApplyArtChanges(const KODI::ART::Artwork& before,
++                                  const KODI::ART::Artwork& found)
++{
++  // Keep edits made while the loader was looking for these pictures.
++  const auto value = [](const KODI::ART::Artwork& art, const std::string& type) -> std::string_view
++  {
++    const auto it = art.find(type);
++    return it == art.end() ? std::string_view{} : std::string_view{it->second};
++  };
++  bool changed = false;
++  {
++    std::lock_guard lock(m_artMutex);
++    for (const auto& [type, url] : before)
++    {
++      if (!url.empty() && value(found, type).empty() && value(m_art, type) == url)
++      {
++        m_art.erase(type);
++        changed = true;
++      }
++    }
++    for (const auto& [type, url] : found)
++    {
++      if (url.empty() || value(m_art, type) != value(before, type) || value(m_art, type) == url)
++        continue;
++      m_art[type] = url;
++      changed = true;
++    }
++  }
++  if (changed)
++    SetInvalid();
++}
++
+ bool CGUIListItem::HasArt(const std::string &type) const
+ {
+   return !GetArt(type).empty();
+@@ -202,8 +266,11 @@ CGUIListItem& CGUIListItem::operator =(const CGUIListItem& item)
+   m_overlayIcon = item.m_overlayIcon;
+   m_bIsFolder = item.m_bIsFolder;
+   m_mapProperties = item.m_mapProperties;
+-  m_art = item.m_art;
+-  m_artFallbacks = item.m_artFallbacks;
++  {
++    std::scoped_lock lock(m_artMutex, item.m_artMutex);
++    m_art = item.m_art;
++    m_artFallbacks = item.m_artFallbacks;
++  }
+   m_currentItem = item.m_currentItem;
+   SetInvalid();
+   return *this;
+@@ -225,14 +292,20 @@ void CGUIListItem::Archive(CArchive &ar)
+       ar << name;
+       ar << value;
+     }
+-    ar << static_cast<int>(m_art.size());
+-    for (const auto& [type, url] : m_art)
++    KODI::ART::Artwork art, fallbacks;
++    {
++      std::lock_guard lock(m_artMutex);
++      art = m_art;
++      fallbacks = m_artFallbacks;
++    }
++    ar << static_cast<int>(art.size());
++    for (const auto& [type, url] : art)
+     {
+       ar << type;
+       ar << url;
+     }
+-    ar << static_cast<int>(m_artFallbacks.size());
+-    for (const auto& [type, url] : m_artFallbacks)
++    ar << static_cast<int>(fallbacks.size());
++    for (const auto& [type, url] : fallbacks)
+     {
+       ar << type;
+       ar << url;
+@@ -261,6 +334,7 @@ void CGUIListItem::Archive(CArchive &ar)
+       ar >> value;
+       SetProperty(key, value);
+     }
++    KODI::ART::Artwork art, fallbacks;
+     ar >> mapSize;
+     for (int i = 0; i < mapSize; i++)
+     {
+@@ -268,7 +342,7 @@ void CGUIListItem::Archive(CArchive &ar)
+       std::string value;
+       ar >> key;
+       ar >> value;
+-      m_art.try_emplace(key, value);
++      art.try_emplace(key, value);
+     }
+     ar >> mapSize;
+     for (int i = 0; i < mapSize; i++)
+@@ -277,7 +351,12 @@ void CGUIListItem::Archive(CArchive &ar)
+       std::string value;
+       ar >> key;
+       ar >> value;
+-      m_artFallbacks.try_emplace(key, value);
++      fallbacks.try_emplace(key, value);
++    }
++    {
++      std::lock_guard lock(m_artMutex);
++      m_art.merge(art);
++      m_artFallbacks.merge(fallbacks);
+     }
+     ar >> m_currentItem;
+     SetInvalid();
+@@ -294,7 +373,7 @@ void CGUIListItem::Serialize(CVariant& value) const
+   for (const auto& [propname, propvalue] : m_mapProperties)
+     value["properties"][propname] = propvalue;
+ 
+-  for (const auto& [type, url] : m_art)
++  for (const auto& [type, url] : GetArt())
+     value["art"][type] = url;
+ 
+   value["current"] = m_currentItem;
+diff --git a/xbmc/guilib/GUIListItem.h b/xbmc/guilib/GUIListItem.h
+index 2cd76611ab3d8b07957caf81b23f2ec0239e1064..6e8a936935ab3f0c08489025d8906f604fd80a11 100644
+--- a/xbmc/guilib/GUIListItem.h
++++ b/xbmc/guilib/GUIListItem.h
+@@ -19,6 +19,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <string_view>
+ 
+@@ -111,7 +112,13 @@ public:
+    \return a type:url map for artwork
+    \sa SetArt
+    */
+-  const KODI::ART::Artwork& GetArt() const;
++  KODI::ART::Artwork GetArt() const;
++
++  //! Check the artwork map without copying it. Fallbacks do not count.
++  bool HasArt() const;
++
++  //! Apply a background lookup only to pictures unchanged since it began.
++  void ApplyArtChanges(const KODI::ART::Artwork& before, const KODI::ART::Artwork& found);
+ 
+   /*! \brief Check whether an item has a particular piece of art
+    Equivalent to !GetArt(type).empty()
+@@ -203,6 +210,7 @@ private:
+ 
+   PropertyMap m_mapProperties;
+ 
++  mutable std::mutex m_artMutex;
+   KODI::ART::Artwork m_art;
+   KODI::ART::Artwork m_artFallbacks;
+ };
+diff --git a/xbmc/guilib/GUITexture.cpp b/xbmc/guilib/GUITexture.cpp
+index c4c2dd676e63483e78d66c38ede13e2a99b95fc6..4954fc33fc815f0ed062c7ad85465cb8981b7fe7 100644
+--- a/xbmc/guilib/GUITexture.cpp
++++ b/xbmc/guilib/GUITexture.cpp
+@@ -368,21 +368,26 @@ bool CGUITexture::AllocResources()
+   // reset our animstate
+   ResetAnimState();
+ 
++  auto loadTexture = [this](bool bundleOnly)
++  {
++    const auto& frames =
++        CServiceBroker::GetGUI()->GetTextureManager().Load(m_info.filename, bundleOnly);
++    if (!frames.size())
++      return false;
++
++    m_texture = frames;
++    m_isAllocated = NORMAL;
++    return true;
++  };
++
+   bool changed = false;
+-  bool useLarge = m_info.useLarge || !CServiceBroker::GetGUI()->GetTextureManager().CanLoad(m_info.filename);
++  const bool useLarge =
++      m_info.useLarge || !CServiceBroker::GetGUI()->GetTextureManager().CanLoad(m_info.filename);
+   if (useLarge)
+   { // we want to use the large image loader, but we first check for bundled textures
+     if (!IsAllocated())
+-    {
+-      CTextureArray texture;
+-      texture = CServiceBroker::GetGUI()->GetTextureManager().Load(m_info.filename, true);
+-      if (texture.size())
+-      {
+-        m_isAllocated = NORMAL;
+-        m_texture = texture;
+-        changed = true;
+-      }
+-    }
++      changed = loadTexture(true);
++
+     if (m_isAllocated != NORMAL)
+     { // use our large image background loader
+       CTextureArray texture;
+@@ -418,15 +423,13 @@ bool CGUITexture::AllocResources()
+   }
+   else if (!IsAllocated())
+   {
+-    CTextureArray texture = CServiceBroker::GetGUI()->GetTextureManager().Load(m_info.filename);
+-
+-    // set allocated to true even if we couldn't load the image to save
+-    // us hitting the disk every frame
+-    m_isAllocated = texture.size() ? NORMAL : NORMAL_FAILED;
+-    if (!texture.size())
++    changed = loadTexture(false);
++    if (!changed)
++    {
++      // Remember the miss instead of hitting the disk every frame.
++      m_isAllocated = NORMAL_FAILED;
+       return false;
+-    m_texture = texture;
+-    changed = true;
++    }
+   }
+   m_frameWidth = (float)m_texture.m_width;
+   m_frameHeight = (float)m_texture.m_height;
+diff --git a/xbmc/guilib/TextureManager.cpp b/xbmc/guilib/TextureManager.cpp
+index dfe313c5780922f40bbfac6a4d921b66018c2a60..0a5dd9dfbe65c2d5fdfecbe4a2f0e163ecb40b19 100644
+--- a/xbmc/guilib/TextureManager.cpp
++++ b/xbmc/guilib/TextureManager.cpp
+@@ -22,6 +22,7 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <memory>
+ #include <mutex>
+ 
+ #ifdef _DEBUG_TEXTURES
+@@ -400,7 +401,7 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
+       return emptyTexture;
+     }
+ 
+-    CTextureMap* pMap = new CTextureMap(strTextureName, 0, 0, 0);
++    auto pMap = std::make_unique<CTextureMap>(strTextureName, 0, 0, 0);
+     unsigned int maxWidth = 0;
+     unsigned int maxHeight = 0;
+     uint64_t maxMemoryUsage = 91238400;// 1920*1080*4*11 bytes, i.e, a total of approx. 12 full hd frames
+@@ -434,9 +435,13 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
+ 
+     file.Close();
+ 
++    // A readable animation header does not guarantee a frame. Only cache usable textures.
++    if (pMap->IsEmpty())
++      return emptyTexture;
++
+     std::unique_lock lockTextures(m_section);
+-    m_vecTextures.push_back(pMap);
+-    return pMap->GetTexture();
++    m_vecTextures.push_back(pMap.get());
++    return pMap.release()->GetTexture();
+   }
+ 
+   std::unique_ptr<CTexture> pTexture;
+@@ -678,6 +683,8 @@ std::string CGUITextureManager::GetTexturePath(const std::string &textureName, b
+ std::vector<std::string> CGUITextureManager::GetBundledTexturesFromPath(
+     const std::string& texturePath)
+ {
++  // Enumeration can open a bundle lazily. Keep both lookups together across a skin reload.
++  std::lock_guard guard(m_section);
+   std::vector<std::string> items = m_TexBundle[0].GetTexturesFromPath(texturePath);
+   if (items.empty())
+     items = m_TexBundle[1].GetTexturesFromPath(texturePath);
+diff --git a/xbmc/guilib/guiinfo/VideoLook.h b/xbmc/guilib/guiinfo/VideoLook.h
+index a815c3370ee7dfeb057f362e478b247918fa1355..9dbb5b8aee7d8b8a5a076b176dc7612b10936074 100644
+--- a/xbmc/guilib/guiinfo/VideoLook.h
++++ b/xbmc/guilib/guiinfo/VideoLook.h
+@@ -27,28 +27,7 @@ namespace KODI::GUILIB::GUIINFO
+  */
+ inline void TakeWhatWasFound(CFileItem& item, const CFileItem& before, const CFileItem& found)
+ {
+-  // (a picture that was known and is not there any more goes)
+-  KODI::ART::Artwork art = item.GetArt();
+-  const auto of = [](const KODI::ART::Artwork& from, const std::string& type)
+-  {
+-    const auto it = from.find(type);
+-    return it == from.end() ? std::string() : it->second;
+-  };
+-  for (const KODI::ART::Artwork* types : {&found.GetArt(), &before.GetArt()})
+-  {
+-    for (const auto& [type, url] : *types)
+-    {
+-      const std::string now = of(found.GetArt(), type);
+-      if (of(art, type) != of(before.GetArt(), type) || of(art, type) == now)
+-        continue;
+-      if (now.empty())
+-        art.erase(type);
+-      else
+-        art[type] = now;
+-    }
+-  }
+-  if (art != item.GetArt())
+-    item.SetArt(art);
++  item.ApplyArtChanges(before.GetArt(), found.GetArt());
+ 
+   if (found.HasVideoInfoTag() && found.GetVideoInfoTag()->HasStreamDetails())
+   {
+diff --git a/xbmc/imagefiles/CMakeLists.txt b/xbmc/imagefiles/CMakeLists.txt
+index 74423c335abdd9dedbe7844e5347bd28118dbe4d..54815668a11a20fc6851d6100eb166283b883bb3 100644
+--- a/xbmc/imagefiles/CMakeLists.txt
++++ b/xbmc/imagefiles/CMakeLists.txt
+@@ -5,6 +5,7 @@ set(SOURCES ImageCacheCleaner.cpp
+ 
+ set(HEADERS ImageCacheCleaner.h
+             ImageFileURL.h
++            LocalArtwork.h
+             SpecialImageFileLoader.h
+             SpecialImageLoaderFactory.h
+             TitleLogo.h
+diff --git a/xbmc/imagefiles/LocalArtwork.h b/xbmc/imagefiles/LocalArtwork.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2e2bef283052f46e6e2561fc17964c40c686f11
+--- /dev/null
++++ b/xbmc/imagefiles/LocalArtwork.h
+@@ -0,0 +1,61 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <charconv>
++#include <string_view>
++
++namespace IMAGE_FILES
++{
++// An owner can mark a picture so its wrapped name stays in the texture database.
++// Recognize only the local picture service. Never reinterpret an unknown generator,
++// a media file, or a failed extraction as an ordinary picture.
++inline std::string_view LocalArtwork(std::string_view owner, std::string_view target)
++{
++  constexpr std::string_view route{"dav://127.0.0.1:57342/picture/"};
++  if (owner != "emby" || !target.starts_with(route))
++    return {};
++
++  // Keep transport options in the cache key only. Use Kodi's own request defaults.
++  const auto address = target.substr(0, target.find('|'));
++  const auto path = address.substr(route.size());
++  if (path.empty() || path.front() == '?' || path.find_first_of("\\#") != path.npos)
++    return {};
++
++  // One unambiguous picture path, including when a file name is URL-encoded.
++  const auto query = path.find('?');
++  for (size_t i = 0; i < path.size(); ++i)
++  {
++    const auto byte = static_cast<unsigned char>(path[i]);
++    if (byte < 0x20 || byte == 0x7f)
++      return {};
++    if (byte != '%')
++      continue;
++    if (path.size() - i < 3)
++      return {};
++    unsigned int value = 0;
++    const auto* start = path.data() + i + 1;
++    const auto [end, error] = std::from_chars(start, start + 2, value, 16);
++    if (error != std::errc{} || end != start + 2 || value < 0x20 || value == 0x7f ||
++        (i < query && (value == '%' || value == '.' || value == '/' || value == '\\' ||
++                       value == '?' || value == '#' || value == '|')))
++      return {};
++    i += 2;
++  }
++
++  for (auto part = path.substr(0, query);;)
++  {
++    const auto slash = part.find('/');
++    const auto segment = part.substr(0, slash);
++    if (segment.empty() || segment == "." || segment == "..")
++      return {};
++    if (slash == part.npos)
++      break;
++    part.remove_prefix(slash + 1);
++  }
++  return address;
++}
++} // namespace IMAGE_FILES
+diff --git a/xbmc/interfaces/builtins/GUIBuiltins.cpp b/xbmc/interfaces/builtins/GUIBuiltins.cpp
+index e3908980fe6fe96786fb4004c8f6a579c34e16d1..9ef185518857f018cc8ccf09521a5d780facb67c 100644
+--- a/xbmc/interfaces/builtins/GUIBuiltins.cpp
++++ b/xbmc/interfaces/builtins/GUIBuiltins.cpp
+@@ -9,13 +9,11 @@
+ #include "GUIBuiltins.h"
+ 
+ #include "ServiceBroker.h"
+-#include "Util.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "application/ApplicationPowerHandling.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogNumeric.h"
+-#include "filesystem/Directory.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIControlGroupList.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -33,7 +31,6 @@
+ #include "utils/RssManager.h"
+ #include "utils/Screenshot.h"
+ #include "utils/StringUtils.h"
+-#include "utils/URIUtils.h"
+ #include "utils/log.h"
+ #include "windows/GUIMediaWindow.h"
+ #ifdef HAVE_DVBRIDGE
+@@ -402,24 +399,7 @@ static int Screenshot(const std::vector<std::string>& params)
+   }
+ 
+   if (!strSaveToPath.empty())
+-  {
+-    if (XFILE::CDirectory::Exists(strSaveToPath))
+-    {
+-      std::string file = CUtil::GetNextFilename(
+-          URIUtils::AddFileToFolder(strSaveToPath, "screenshot{:05}.png"), 65535);
+-
+-      if (!file.empty())
+-      {
+-        CScreenShot::TakeScreenshot(file, content);
+-      }
+-      else
+-      {
+-        CLog::Log(LOGWARNING, "Too many screen shots or invalid folder {}", strSaveToPath);
+-      }
+-    }
+-    else
+-      CScreenShot::TakeScreenshot(strSaveToPath, content);
+-  }
++    CScreenShot::TakeScreenshot(strSaveToPath, content);
+   else
+     CScreenShot::TakeScreenshot(content);
+ 
+diff --git a/xbmc/interfaces/json-rpc/PlayerOperations.cpp b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+index c1f74b6ec8307ca4485e9daca53d439f6efd6b07..662ea47c376f233bb912d2e5feb0220b68994351 100644
+--- a/xbmc/interfaces/json-rpc/PlayerOperations.cpp
++++ b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+@@ -15,6 +15,7 @@
+ #include "GUIUserMessages.h"
+ #include "PartyModeManager.h"
+ #include "PlayListPlayer.h"
++#include "PlaylistOperations.h"
+ #include "SeekHandler.h"
+ #include "ServiceBroker.h"
+ #include "Util.h"
+@@ -34,6 +35,7 @@
+ #include "music/MusicDatabase.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "music/tags/MusicInfoTag.h"
++#include "pictures/GUIWindowSlideShow.h"
+ #include "pictures/SlideShowDelegator.h"
+ #include "pvr/PVRManager.h"
+ #include "pvr/PVRPlaybackState.h"
+@@ -57,8 +59,8 @@
+ #include "video/VideoDatabase.h"
+ #include "video/VideoFileItemClassify.h"
+ 
+-#include <functional>
+ #include <map>
++#include <memory>
+ #include <tuple>
+ 
+ using namespace KODI;
+@@ -68,29 +70,6 @@ using namespace PVR;
+ namespace
+ {
+ 
+-void AppendAudioStreamFlagsAsBooleans(CVariant& list, StreamFlags flags)
+-{
+-  list["isdefault"] = ((flags & StreamFlags::FLAG_DEFAULT) != 0);
+-  list["isoriginal"] = ((flags & StreamFlags::FLAG_ORIGINAL) != 0);
+-  list["isimpaired"] = ((flags & StreamFlags::FLAG_VISUAL_IMPAIRED) != 0);
+-}
+-
+-void AppendSubtitleStreamFlagsAsBooleans(CVariant& list, StreamFlags flags)
+-{
+-  list["isdefault"] = ((flags & StreamFlags::FLAG_DEFAULT) != 0);
+-  list["isforced"] = ((flags & StreamFlags::FLAG_FORCED) != 0);
+-  list["isimpaired"] = ((flags & StreamFlags::FLAG_HEARING_IMPAIRED) != 0);
+-}
+-
+-//! Runs \p work on the application's thread and waits for it. The slideshow window changes its
+-//! slides there without a lock.
+-void RunOnAppThread(std::function<void()> work)
+-{
+-  KODI::MESSAGING::ThreadMessageCallback callback{
+-      [](void* userptr) { (*static_cast<std::function<void()>*>(userptr))(); }, &work};
+-  CServiceBroker::GetAppMessenger()->SendMsg(TMSG_CALLBACK, -1, -1, static_cast<void*>(&callback));
+-}
+-
+ bool IsReachable(const CFileItem& item)
+ {
+   const std::string& path = item.GetDynPath();
+@@ -229,22 +208,29 @@ JSONRPC_STATUS CPlayerOperations::GetProperties(const std::string &method, ITran
+ {
+   PlayerType player = GetPlayer(parameterObject["playerid"]);
+ 
+-  StackTimes stack;
+-  CVariant properties = CVariant(CVariant::VariantTypeObject);
+-  for (unsigned int index = 0; index < parameterObject["properties"].size(); index++)
++  auto getProperties = [&]
+   {
+-    std::string propertyName = parameterObject["properties"][index].asString();
+-    CVariant property;
+-    JSONRPC_STATUS ret;
+-    if ((ret = GetPropertyValue(player, propertyName, property, stack)) != OK)
+-      return ret;
++    StackTimes stack;
++    CVariant properties = CVariant(CVariant::VariantTypeObject);
++    for (unsigned int index = 0; index < parameterObject["properties"].size(); index++)
++    {
++      std::string propertyName = parameterObject["properties"][index].asString();
++      CVariant property;
++      JSONRPC_STATUS ret;
++      if ((ret = GetPropertyValue(player, propertyName, property, stack)) != OK)
++        return ret;
+ 
+-    properties[propertyName] = property;
+-  }
++      properties[propertyName] = property;
++    }
+ 
+-  result = properties;
++    result = properties;
+ 
+-  return OK;
++    return OK;
++  };
++  if (player == Picture)
++    return CPlaylistOperations::WithSlideShow(
++        [&getProperties](CGUIWindowSlideShow&) { return getProperties(); });
++  return getProperties();
+ }
+ 
+ JSONRPC_STATUS CPlayerOperations::GetItem(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+@@ -365,10 +351,17 @@ JSONRPC_STATUS CPlayerOperations::GetItem(const std::string &method, ITransportL
+ 
+     case Picture:
+     {
+-      CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-      CFileItemList slides;
+-      slideShow.GetSlideShowContents(slides);
+-      fileItem = slides[slideShow.CurrentSlide() - 1];
++      const auto status = CPlaylistOperations::WithSlideShow(
++          [&fileItem](CGUIWindowSlideShow& slideShow)
++          {
++            const auto slide = slideShow.GetCurrentSlide();
++            if (!slide)
++              return FailedToExecute;
++            fileItem = std::make_shared<CFileItem>(*slide);
++            return OK;
++          });
++      if (status != OK)
++        return status;
+       break;
+     }
+ 
+@@ -412,9 +405,8 @@ JSONRPC_STATUS CPlayerOperations::PlayPause(const std::string &method, ITranspor
+     }
+     case Picture:
+     {
+-      CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-      RunOnAppThread(
+-          [&slideShow, &play = parameterObject["play"]]
++      return CPlaylistOperations::WithSlideShow(
++          [&result, &play = parameterObject["play"]](CGUIWindowSlideShow& slideShow)
+           {
+             const std::shared_ptr<const CFileItem> slide{slideShow.GetCurrentSlide()};
+             if (slide && VIDEO::IsVideo(*slide))
+@@ -429,13 +421,12 @@ JSONRPC_STATUS CPlayerOperations::PlayPause(const std::string &method, ITranspor
+                      (play.isString() ||
+                       (play.isBoolean() && play.asBoolean() == slideShow.IsPaused())))
+               SendSlideshowAction(ACTION_PAUSE);
+-          });
+ 
+-      if (slideShow.IsPlaying() && !slideShow.IsPaused())
+-        result["speed"] = slideShow.GetDirection();
+-      else
+-        result["speed"] = 0;
+-      return OK;
++            result["speed"] = slideShow.IsPlaying() && !slideShow.IsPaused()
++                                  ? slideShow.GetDirection()
++                                  : 0;
++            return OK;
++          });
+     }
+     case None:
+     default:
+@@ -454,8 +445,7 @@ JSONRPC_STATUS CPlayerOperations::Stop(const std::string &method, ITransportLaye
+       return ACK;
+ 
+     case Picture:
+-      SendSlideshowAction(ACTION_STOP);
+-      return ACK;
++      return CPlaylistOperations::WithSlideShow(CPlaylistOperations::StopSlideShow);
+ 
+     case None:
+     default:
+@@ -949,20 +939,20 @@ JSONRPC_STATUS CPlayerOperations::Open(const std::string &method, ITransportLaye
+         break;
+ 
+       case PLAYLIST::Id::TYPE_PICTURE:
+-      {
+-        std::string firstPicturePath;
+-        if (playlistStartPosition > 0)
+-        {
+-          CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-          CFileItemList list;
+-          slideShow.GetSlideShowContents(list);
+-          if (playlistStartPosition < list.Size())
+-            firstPicturePath = list.Get(playlistStartPosition)->GetPath();
+-        }
+-
+-        return StartSlideshow("", false, optionShuffled.isBoolean() && optionShuffled.asBoolean(), firstPicturePath);
+-        break;
+-      }
++        return CPlaylistOperations::WithSlideShow(
++            [playlistStartPosition, &optionShuffled](CGUIWindowSlideShow& slideShow)
++            {
++              std::string firstPicturePath;
++              if (playlistStartPosition > 0 && playlistStartPosition < slideShow.NumSlides())
++              {
++                CFileItemList list;
++                slideShow.GetSlideShowContents(list);
++                firstPicturePath = list.Get(playlistStartPosition)->GetPath();
++              }
++              return StartSlideshow("", false,
++                                    optionShuffled.isBoolean() && optionShuffled.asBoolean(),
++                                    firstPicturePath);
++            });
+       default:
+         break;
+     }
+@@ -973,7 +963,12 @@ JSONRPC_STATUS CPlayerOperations::Open(const std::string &method, ITransportLaye
+   {
+     bool random = (optionShuffled.isBoolean() && optionShuffled.asBoolean()) ||
+                   (!optionShuffled.isBoolean() && parameterObject["item"]["random"].asBoolean());
+-    return StartSlideshow(parameterObject["item"]["path"].asString(), parameterObject["item"]["recursive"].asBoolean(), random);
++    const std::string path = parameterObject["item"]["path"].asString();
++    const bool recursive = parameterObject["item"]["recursive"].asBoolean();
++    if (path.empty())
++      return CPlaylistOperations::WithSlideShow(
++          [recursive, random](CGUIWindowSlideShow&) { return StartSlideshow("", recursive, random); });
++    return StartSlideshow(path, recursive, random);
+   }
+   else if (parameterObject["item"].isObject() && parameterObject["item"].isMember("partymode"))
+   {
+@@ -1066,15 +1061,17 @@ JSONRPC_STATUS CPlayerOperations::Open(const std::string &method, ITransportLaye
+ 
+       if (slideshow)
+       {
+-        //! @todo: This should be a delegator method instead of going via GUI!
+-        //! look into triggering stop from Reset() itself!
+-        SendSlideshowAction(ACTION_STOP);
+-        CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-        slideShow.Reset();
+-        for (int index = 0; index < list.Size(); index++)
+-          slideShow.Add(list[index].get());
+-
+-        return StartSlideshow("", false, optionShuffled.isBoolean() && optionShuffled.asBoolean());
++        return CPlaylistOperations::WithSlideShow(
++            [&list, &optionShuffled](CGUIWindowSlideShow& slideShow)
++            {
++              if (CPlaylistOperations::ResetSlideShow(slideShow) != ACK)
++                return FailedToExecute;
++              for (int index = 0; index < list.Size(); ++index)
++                slideShow.Add(list[index].get());
++
++              return StartSlideshow("", false,
++                                    optionShuffled.isBoolean() && optionShuffled.asBoolean());
++            });
+       }
+       else if (list.Size() == 1 && URIUtils::IsPVRChannel(list[0]->GetPath()))
+       {
+@@ -1270,27 +1267,19 @@ JSONRPC_STATUS CPlayerOperations::SetShuffle(const std::string &method, ITranspo
+     }
+ 
+     case Picture:
+-    {
+-      CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-      if (slideShow.NumSlides() < 0)
+-      {
+-        return FailedToExecute;
+-      }
+-
+-      if (slideShow.IsShuffled())
+-      {
+-        if ((shuffle.isBoolean() && !shuffle.asBoolean()) ||
+-            (shuffle.isString() && shuffle.asString() == "toggle"))
+-          return FailedToExecute;
+-      }
+-      else
+-      {
+-        if ((shuffle.isBoolean() && shuffle.asBoolean()) ||
+-            (shuffle.isString() && shuffle.asString() == "toggle"))
+-          RunOnAppThread([&slideShow] { slideShow.Shuffle(); });
+-      }
+-      break;
+-    }
++      return CPlaylistOperations::WithSlideShow(
++          [&shuffle](CGUIWindowSlideShow& slideShow)
++          {
++            const bool toggle = shuffle.isString() && shuffle.asString() == "toggle";
++            if (slideShow.IsShuffled())
++            {
++              if (toggle || (shuffle.isBoolean() && !shuffle.asBoolean()))
++                return FailedToExecute;
++            }
++            else if (toggle || (shuffle.isBoolean() && shuffle.asBoolean()))
++              slideShow.Shuffle();
++            return ACK;
++          });
+     default:
+       return FailedToExecute;
+   }
+@@ -1670,12 +1659,22 @@ JSONRPC_STATUS CPlayerOperations::StartSlideshow(const std::string& path, bool r
+   if (!firstPicturePath.empty())
+     params.push_back(firstPicturePath);
+ 
++  CGUIMessage msg(GUI_MSG_START_SLIDESHOW, 0, 0, flags);
++  if (path.empty())
++  {
++    // Opening the modal dialog must stay asynchronous. Hold a slide from this list so
++    // the window can discard the request if the list is cleared or replaced first.
++    const auto slide = CServiceBroker::GetSlideShowDelegator().GetCurrentSlide();
++    if (!slide)
++      return FailedToExecute;
++    msg.SetItem(std::const_pointer_cast<CFileItem>(slide));
++  }
++
+   // Reset screensaver when started from JSON only to avoid potential conflict with slideshow screensavers
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+   appPower->ResetScreenSaver();
+   appPower->WakeUpScreenSaverAndDPMS();
+-  CGUIMessage msg(GUI_MSG_START_SLIDESHOW, 0, 0, flags);
+   msg.SetStringParams(params);
+   CServiceBroker::GetAppMessenger()->SendGUIMessage(msg, WINDOW_SLIDESHOW);
+ 
+@@ -2121,7 +2120,7 @@ JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player,
+             result["channels"] = info.channels;
+             result["samplerate"] = info.samplerate;
+             result["bitspersample"] = info.bitspersample;
+-            AppendAudioStreamFlagsAsBooleans(result, info.flags);
++            CPlayerUtils::SetStreamFlags(result, info);
+           }
+         }
+         else
+@@ -2161,7 +2160,7 @@ JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player,
+             audioStream["channels"] = info.channels;
+             audioStream["samplerate"] = info.samplerate;
+             audioStream["bitspersample"] = info.bitspersample;
+-            AppendAudioStreamFlagsAsBooleans(audioStream, info.flags);
++            CPlayerUtils::SetStreamFlags(audioStream, info);
+ 
+             result.append(audioStream);
+           }
+@@ -2282,7 +2281,7 @@ JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player,
+             result["index"] = index;
+             result["name"] = info.name;
+             result["language"] = info.language.AsBcp47();
+-            AppendSubtitleStreamFlagsAsBooleans(result, info.flags);
++            CPlayerUtils::SetStreamFlags(result, info);
+           }
+         }
+         else
+@@ -2317,7 +2316,7 @@ JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player,
+             subtitle["index"] = index;
+             subtitle["name"] = info.name;
+             subtitle["language"] = info.language.AsBcp47();
+-            AppendSubtitleStreamFlagsAsBooleans(subtitle, info.flags);
++            CPlayerUtils::SetStreamFlags(subtitle, info);
+ 
+             result.append(subtitle);
+           }
+diff --git a/xbmc/interfaces/json-rpc/PlaylistOperations.cpp b/xbmc/interfaces/json-rpc/PlaylistOperations.cpp
+index f98cf46c943e60c176972c228ff28333d4223240..801d2c1c543d2cd4bb6d14018b1ef19db94abbd4 100644
+--- a/xbmc/interfaces/json-rpc/PlaylistOperations.cpp
++++ b/xbmc/interfaces/json-rpc/PlaylistOperations.cpp
+@@ -13,18 +13,75 @@
+ #include "GUIUserMessages.h"
+ #include "PlayListPlayer.h"
+ #include "ServiceBroker.h"
++#include "application/Application.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "messaging/ApplicationMessenger.h"
++#include "pictures/GUIWindowSlideShow.h"
+ #include "pictures/PictureInfoTag.h"
+-#include "pictures/SlideShowDelegator.h"
++#include "threads/Event.h"
+ #include "utils/Variant.h"
+ 
+ using namespace JSONRPC;
+ using namespace KODI;
+ 
++JSONRPC_STATUS CPlaylistOperations::WithSlideShow(
++    const std::function<JSONRPC_STATUS(CGUIWindowSlideShow&)>& work)
++{
++  JSONRPC_STATUS status = FailedToExecute;
++  CEvent* const stop = MESSAGING::CApplicationMessenger::CStopScope::Current();
++  auto run = [&]
++  {
++    auto* gui = CServiceBroker::GetGUI();
++    if (!gui || !CServiceBroker::GetWinSystem() || g_application.IsStopping() ||
++        (stop && stop->Signaled()))
++      return;
++
++    auto& windows = gui->GetWindowManager();
++    if (!windows.Initialized() || windows.IsSwitchingProfile())
++      return;
++    if (auto* slideShow = windows.GetWindow<CGUIWindowSlideShow>(WINDOW_SLIDESHOW))
++      status = work(*slideShow);
++  };
++
++  // Both the callback and its captures belong to the caller. If a server stops, drop a
++  // pending request but wait for one already taken, even during window system teardown.
++  MESSAGING::ThreadMessageCallback callback{
++      [](void* data) { (*static_cast<decltype(run)*>(data))(); }, &run};
++  CEvent abortEvent(true);
++  const auto messenger = CServiceBroker::GetAppMessenger();
++  if (!messenger ||
++      !messenger->SendMsgAbortable(TMSG_CALLBACK, -1, -1, static_cast<void*>(&callback), abortEvent))
++    return FailedToExecute;
++  return status;
++}
++
++JSONRPC_STATUS CPlaylistOperations::StopSlideShow(CGUIWindowSlideShow& slideShow)
++{
++  if (slideShow.IsDialogRunning() && !slideShow.IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
++  {
++    slideShow.OnAction(CAction(ACTION_STOP));
++    // Stop is consumed even while a video is opening. If the dialog did not start
++    // closing, leave the show intact and let the caller retry.
++    if (slideShow.IsDialogRunning() && !slideShow.IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
++      return FailedToExecute;
++  }
++  return ACK;
++}
++
++JSONRPC_STATUS CPlaylistOperations::ResetSlideShow(CGUIWindowSlideShow& slideShow)
++{
++  if (StopSlideShow(slideShow) != ACK)
++    return FailedToExecute;
++  // Finish a closing animation before replacing the slides and their background loader.
++  if (slideShow.IsDialogRunning())
++    slideShow.Close(true);
++  slideShow.Reset();
++  return ACK;
++}
++
+ JSONRPC_STATUS CPlaylistOperations::GetPlaylists(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+ {
+   result = CVariant(CVariant::VariantTypeArray);
+@@ -78,8 +135,14 @@ JSONRPC_STATUS CPlaylistOperations::GetItems(const std::string &method, ITranspo
+ 
+     case PLAYLIST::Id::TYPE_PICTURE:
+     {
+-      CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-      slideShow.GetSlideShowContents(list);
++      const auto status = WithSlideShow(
++          [&list](CGUIWindowSlideShow& slideShow)
++          {
++            slideShow.GetSlideShowContents(list);
++            return OK;
++          });
++      if (status != OK)
++        return status;
+       break;
+     }
+     default:
+@@ -130,17 +193,23 @@ JSONRPC_STATUS CPlaylistOperations::Add(const std::string &method, ITransportLay
+     }
+     case PLAYLIST::Id::TYPE_PICTURE:
+     {
+-      CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-      for (int index = 0; index < list.Size(); index++)
++      CFileItemList pictures;
++      for (int index = 0; index < list.Size(); ++index)
+       {
+-        CPictureInfoTag picture = CPictureInfoTag();
++        CPictureInfoTag picture;
+         if (!picture.Load(list[index]->GetPath()))
+           continue;
+ 
+         *list[index]->GetPictureInfoTag() = picture;
+-        slideShow.Add(list[index].get());
++        pictures.Add(list[index]);
+       }
+-      break;
++      return WithSlideShow(
++          [&pictures](CGUIWindowSlideShow& slideShow)
++          {
++            for (int index = 0; index < pictures.Size(); ++index)
++              slideShow.Add(pictures[index].get());
++            return ACK;
++          });
+     }
+     default:
+       return InvalidParams;
+@@ -197,14 +266,7 @@ JSONRPC_STATUS CPlaylistOperations::Clear(const std::string &method, ITransportL
+       break;
+ 
+     case PLAYLIST::Id::TYPE_PICTURE:
+-    {
+-      CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-      //! @todo: Stop should be a delegator method to void GUI coupling! Same goes for other player controls.
+-      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTION, WINDOW_SLIDESHOW, -1,
+-                                                 static_cast<void*>(new CAction(ACTION_STOP)));
+-      slideShow.Reset();
+-      break;
+-    }
++      return WithSlideShow(ResetSlideShow);
+     default:
+       break;
+   }
+@@ -277,15 +339,12 @@ JSONRPC_STATUS CPlaylistOperations::GetPropertyValue(PLAYLIST::Id playlistId,
+         break;
+       }
+       case PLAYLIST::Id::TYPE_PICTURE:
+-      {
+-        CSlideShowDelegator& slideShow = CServiceBroker::GetSlideShowDelegator();
+-        const int numSlides = slideShow.NumSlides();
+-        if (numSlides < 0)
+-          result = 0;
+-        else
+-          result = numSlides;
+-        break;
+-      }
++        return WithSlideShow(
++            [&result](CGUIWindowSlideShow& slideShow)
++            {
++              result = slideShow.NumSlides();
++              return OK;
++            });
+       default:
+       {
+         result = 0;
+diff --git a/xbmc/interfaces/json-rpc/PlaylistOperations.h b/xbmc/interfaces/json-rpc/PlaylistOperations.h
+index 881d5823b3ac3f168aa9560c814548775c1d404f..b5d1745b82f8cf7a66ab9a38c41ab9cf4a9ce200 100644
+--- a/xbmc/interfaces/json-rpc/PlaylistOperations.h
++++ b/xbmc/interfaces/json-rpc/PlaylistOperations.h
+@@ -11,7 +11,10 @@
+ #include "FileItemHandler.h"
+ #include "JSONRPC.h"
+ 
++#include <functional>
++
+ class CFileItemList;
++class CGUIWindowSlideShow;
+ class CVariant;
+ 
+ namespace KODI::PLAYLIST
+@@ -33,6 +36,13 @@ namespace JSONRPC
+     static JSONRPC_STATUS Insert(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result);
+     static JSONRPC_STATUS Clear(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result);
+     static JSONRPC_STATUS Swap(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result);
++
++    //! Resolve the slideshow on the application thread and wait for the whole operation.
++    static JSONRPC_STATUS WithSlideShow(
++        const std::function<JSONRPC_STATUS(CGUIWindowSlideShow&)>& work);
++    static JSONRPC_STATUS StopSlideShow(CGUIWindowSlideShow& slideShow);
++    static JSONRPC_STATUS ResetSlideShow(CGUIWindowSlideShow& slideShow);
++
+   private:
+     static KODI::PLAYLIST::Id GetPlaylist(const CVariant& playlist);
+     static JSONRPC_STATUS GetPropertyValue(KODI::PLAYLIST::Id playlistId,
+diff --git a/xbmc/pictures/GUIWindowSlideShow.cpp b/xbmc/pictures/GUIWindowSlideShow.cpp
+index fd1616971df68a4e06f66067cdc5ca54179e6676..3e0a5ba28366e95cd126258220af2378f787f8b2 100644
+--- a/xbmc/pictures/GUIWindowSlideShow.cpp
++++ b/xbmc/pictures/GUIWindowSlideShow.cpp
+@@ -97,6 +97,14 @@ static float zoomamount[10] = { 1.0f, 1.2f, 1.5f, 2.0f, 2.8f, 4.0f, 6.0f, 9.0f,
+ 
+ namespace
+ {
++// The video player is shared. Only close the file started by this slideshow, and never
++// discard a replacement waiting for the old player to close.
++bool IsPlayingSlide(const CApplicationPlayer& player, const std::string& path)
++{
++  return !path.empty() && path == g_application.CurrentFile() && !player.HasNextItem() &&
++         player.IsPlayingVideo();
++}
++
+ // Whether what the application started last, if it is still playing that, is no slide
+ // (Hades: ours: what the slide of a video plays, which for a photo of HDR is the still made of it)
+ bool IsOtherCurrentItem(const std::vector<CFileItemPtr>& slides, const std::string& ours)
+@@ -276,19 +284,20 @@ bool CGUIWindowSlideShow::IsPlaying() const
+ void CGUIWindowSlideShow::Reset()
+ {
+   CloseMotionClip();
++  // OnLoadPic can still be finishing a load after switching to fullscreen video.
++  std::unique_lock lock(m_motionClipsSection);
+   m_bSlideShow = false;
+   m_bShuffled = false;
+   m_bPause = false;
+   m_bPlayingVideo = false;
++  m_videoPath.clear();
+   m_iVideoSlide = -1;
+   m_bPlayingMotion = false;
++  m_motionClip.clear();
+   m_iMotionSlide = -1;
+   m_iMotionClipsSlide = -1;
+   m_bErrorMessage = false;
+-  {
+-    std::unique_lock lock(m_motionClipsSection);
+-    m_motionClips.clear();
+-  }
++  m_motionClips.clear();
+ 
+   if (m_Image[0])
+   {
+@@ -317,6 +326,7 @@ void CGUIWindowSlideShow::Reset()
+   m_iDirection = 1;
+   m_iLastFailedNextSlide = -1;
+   m_slides.clear();
++  lock.unlock();
+   AnnouncePlaylistClear();
+   m_Resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
+ }
+@@ -328,7 +338,8 @@ void CGUIWindowSlideShow::OnDeinitWindow(int nextWindowID)
+   {
+     auto& components = CServiceBroker::GetAppComponents();
+     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+-    if (appPlayer->IsPlayingVideo() &&
++    if (m_bPlayingVideo && !m_bPlayingMotion && !m_openingVideo &&
++        IsPlayingSlide(*appPlayer, m_videoPath) &&
+         PICTURES::HDRPICTURE::IsStill(g_application.CurrentFileItem().GetDynPath()))
+     {
+       CLog::Log(LOGINFO, "HDR picture: the slideshow is left: its still is stopped");
+@@ -396,6 +407,7 @@ void CGUIWindowSlideShow::Add(const CFileItem *picture)
+   }
+   AnnouncePlaylistAdd(item, m_slides.size());
+ 
++  std::unique_lock lock(m_motionClipsSection);
+   m_slides.emplace_back(std::move(item));
+ }
+ 
+@@ -708,7 +720,8 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+   {
+     if (m_Image[1 - m_iCurrentPic]->IsLoaded())
+     {
+-      if (appPlayer->IsPlayingVideo())
++      if (m_bPlayingVideo && !m_openingVideo &&
++          IsPlayingSlide(*appPlayer, m_bPlayingMotion ? m_motionClip : m_videoPath))
+         appPlayer->ClosePlayer();
+       m_bPlayingVideo = false;
+       m_bPlayingMotion = false;
+@@ -787,8 +800,8 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+     m_iZoomFactor = 1;
+     m_fZoom = 1.0f;
+     m_fRotate = 0.0f;
+-
+-    // The next frame loads the picture if it isn't loaded yet
++    // A slide without a thumbnail has no animation to schedule the
++    // frame that loads its successor.
+     MarkDirtyRegion();
+   }
+ 
+@@ -1018,12 +1031,22 @@ bool CGUIWindowSlideShow::OnAction(const CAction &action)
+     break;
+   case ACTION_STOP:
+   {
+-    if (!m_slides.empty())
++    // PlayFile can run an event loop while resolving a slide. Consume Stop here even
++    // then, so it cannot fall through to the player of the previous file.
++    if (!IsDialogRunning() || m_openingVideo)
++      break;
++    const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++    if (m_bPlayingVideo && (appPlayer->HasNextItem() || g_application.CurrentFile().empty()))
++      break;
++
++    if (GetCurrentSlide())
+       AnnouncePlayerStop(m_slides.at(m_iCurrentSlide));
+-    auto& components = CServiceBroker::GetAppComponents();
+-    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+-    if (appPlayer->IsPlayingVideo())
++    if (m_bPlayingVideo &&
++        IsPlayingSlide(*appPlayer, m_bPlayingMotion ? m_motionClip : m_videoPath))
+       appPlayer->ClosePlayer();
++    m_bPlayingVideo = false;
++    if (m_bPlayingMotion)
++      EndMotion();
+     Close();
+     break;
+   }
+@@ -1229,6 +1252,13 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+ 
+   case GUI_MSG_START_SLIDESHOW:
+     {
++      // A request for an existing list must not start a replacement, even when it
++      // contains a photo with the very same path. Folder opens have no such marker.
++      if (const auto slide = message.GetItem();
++          slide && (CServiceBroker::GetGUI()->GetWindowManager().IsSwitchingProfile() ||
++                    std::ranges::find(m_slides, slide) == m_slides.end()))
++        return true;
++
+       const std::string& strFolder = message.GetStringParam();
+       unsigned int iParams = message.GetParam1();
+       const std::string& beginSlidePath = message.GetStringParam(1);
+@@ -1269,7 +1299,7 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+ 
+       case GUI_MSG_PLAYBACK_STOPPED:
+       {
+-        if (m_bPlayingMotion)
++        if (m_bPlayingMotion && !m_openingVideo)
+         {
+           EndMotion();
+           break;
+@@ -1283,7 +1313,7 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+ 
+     case GUI_MSG_PLAYBACK_ENDED:
+       {
+-        if (m_bPlayingMotion)
++        if (m_bPlayingMotion && !m_openingVideo)
+         {
+           EndMotion();
+           break;
+@@ -1313,7 +1343,7 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+ 
+       case GUI_MSG_PLAYBACK_ERROR:
+         // A moving photo whose clip won't play stays in the slideshow as a photo
+-        if (m_bPlayingMotion &&
++        if (m_bPlayingMotion && !m_openingVideo &&
+             !CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying())
+         {
+           EndMotion();
+@@ -1434,6 +1464,7 @@ bool CGUIWindowSlideShow::PlayVideo()
+       PICTURES::HDRPICTURE::MarkFailed(item->GetPath());
+       m_bPlayingVideo = false;
+       m_iVideoSlide = -1;
++      MarkDirtyRegion();
+       return false;
+     }
+     play = CFileItem(still, false);
+@@ -1460,7 +1491,10 @@ bool CGUIWindowSlideShow::PlayVideo()
+       if (isLatest && GetCurrentSlide() == item)
+         VideoStopped();
+       else if (isLatest && !m_bPlayingMotion)
++      {
+         m_bPlayingVideo = false; // The slideshow has gone on to a picture
++        MarkDirtyRegion();
++      }
+       return true;
+     }
+ 
+@@ -1474,11 +1508,13 @@ bool CGUIWindowSlideShow::PlayVideo()
+   {
+     CLog::Log(LOGINFO, "set video {} unplayable", item->GetPath());
+     item->SetProperty("unplayable", true);
+-    MarkDirtyRegion();
+   }
+   // m_iVideoSlide stays set, so the video isn't retried while it's showing
+   if (isLatest && !m_bPlayingMotion)
++  {
+     m_bPlayingVideo = false;
++    MarkDirtyRegion();
++  }
+   return false;
+ }
+ 
+@@ -1486,6 +1522,7 @@ void CGUIWindowSlideShow::VideoStopped()
+ {
+   // m_iVideoSlide stays set, so the video isn't started again while it's showing
+   m_bPlayingVideo = false;
++  MarkDirtyRegion();
+   if (m_bSlideShow)
+     m_bPause = true;
+ }
+@@ -1509,7 +1546,9 @@ bool CGUIWindowSlideShow::PlayMotion()
+   CFileItem play(clip, false);
+   play.SetProperty(PICTURE::PART_OF_PHOTO, true);
+   play.SetProperty(PICTURE::PLAY_AS_SDR, true);
++  m_openingVideo = true;
+   const bool ret = g_application.PlayFile(play, "");
++  m_openingVideo = false;
+   CMediaSettings::GetInstance().SetMediaStartWindowed(startWindowed);
+   if (!ret)
+     EndMotion();
+@@ -1528,8 +1567,11 @@ void CGUIWindowSlideShow::EndMotion()
+ void CGUIWindowSlideShow::CloseMotionClip()
+ {
+   // Another video can take over the player without the clip being stopped first
+-  if (m_bPlayingMotion && g_application.CurrentFile() == m_motionClip)
+-    CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->ClosePlayer();
++  if (!m_bPlayingMotion || m_openingVideo || !IsDialogRunning())
++    return;
++  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  if (IsPlayingSlide(*appPlayer, m_motionClip))
++    appPlayer->ClosePlayer();
+ }
+ 
+ bool CGUIWindowSlideShow::IsShowingVideo() const
+@@ -1569,29 +1611,38 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
+                                     bool bFullSize,
+                                     const std::string& motionClip)
+ {
++  // The application thread can append, shuffle or replace slides during a load.
++  std::unique_lock lock(m_motionClipsSection);
++  if (iPic < 0 || iPic >= 2 || iSlideNumber < 0 ||
++      static_cast<size_t>(iSlideNumber) >= m_slides.size())
++    return;
++  const auto slide = m_slides[iSlideNumber];
++  // Looking up a thumbnail may read from disk. Check again after taking the lock.
++  lock.unlock();
++  const bool matches = GetPicturePath(slide.get()) == strFileName;
++  lock.lock();
++  if (!matches || static_cast<size_t>(iSlideNumber) >= m_slides.size() ||
++      m_slides[iSlideNumber] != slide)
++  {
++    CLog::Log(LOGDEBUG, "Ignoring an obsolete load for slide {}: {}", iSlideNumber, strFileName);
++    return;
++  }
++
+   if (pTexture)
+   {
+-    // set the pic's texture + size etc.
+-    if (iSlideNumber >= static_cast<int>(m_slides.size()) || GetPicturePath(m_slides.at(iSlideNumber).get()) != strFileName)
+-    { // throw this away - we must have cleared the slideshow while we were still loading
+-      return;
+-    }
+     CLog::Log(LOGDEBUG, "Finished background loading slot {}, {}: {}", iPic, iSlideNumber,
+-              m_slides.at(iSlideNumber)->GetPath());
++              slide->GetPath());
+     // Process() looks for the clip as soon as the picture is loaded
+     if (!motionClip.empty())
+-    {
+-      std::unique_lock lock(m_motionClipsSection);
+       m_motionClips[strFileName] = motionClip;
+-    }
+     m_Image[iPic]->SetOriginalSize(pTexture->GetOriginalWidth(), pTexture->GetOriginalHeight(),
+                                    bFullSize);
+     m_Image[iPic]->SetTexture(iSlideNumber, std::move(pTexture), GetDisplayEffect(iSlideNumber));
+ 
+     m_Image[iPic]->m_bIsComic = false;
+-    if (URIUtils::IsInRAR(m_slides.at(m_iCurrentSlide)->GetPath()) || URIUtils::IsInZIP(m_slides.at(m_iCurrentSlide)->GetPath())) // move to top for cbr/cbz
++    if (URIUtils::IsInRAR(slide->GetPath()) || URIUtils::IsInZIP(slide->GetPath()))
+     {
+-      CURL url(m_slides.at(m_iCurrentSlide)->GetPath());
++      CURL url(slide->GetPath());
+       const std::string& strHostName = url.GetHostName();
+       if (URIUtils::HasExtension(strHostName, ".cbr|.cbz"))
+       {
+@@ -1601,17 +1652,6 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
+       }
+     }
+   }
+-  else if (iSlideNumber >= static_cast<int>(m_slides.size()) || GetPicturePath(m_slides.at(iSlideNumber).get()) != strFileName)
+-  { // Failed to load image. and not match values calling LoadPic, then something is changed, ignore.
+-    CLog::Log(LOGDEBUG,
+-              "CGUIWindowSlideShow::OnLoadPic({}, {}, {}) on failure not match current state (cur "
+-              "{}, next {}, curpic {}, pic[0, 1].slidenumber={}, {}, {})",
+-              iPic, iSlideNumber, strFileName, m_iCurrentSlide, m_iNextSlide, m_iCurrentPic,
+-              m_Image[0]->SlideNumber(), m_Image[1]->SlideNumber(),
+-              iSlideNumber >= static_cast<int>(m_slides.size())
+-                  ? ""
+-                  : m_slides.at(iSlideNumber)->GetPath());
+-  }
+   else
+   { // Failed to load image.  What should be done??
+     // We should wait for the current pic to finish rendering, then transition it out,
+@@ -1625,9 +1665,12 @@ void CGUIWindowSlideShow::Shuffle()
+ {
+   const auto shown{GetCurrentSlide()};
+   const bool isVideoShown{m_iVideoSlide == m_iCurrentSlide};
+-  KODI::UTILS::RandomShuffle(m_slides.begin(), m_slides.end());
+-  m_iCurrentSlide = 0;
+-  m_iNextSlide = GetNextSlide();
++  {
++    std::unique_lock lock(m_motionClipsSection);
++    KODI::UTILS::RandomShuffle(m_slides.begin(), m_slides.end());
++    m_iCurrentSlide = 0;
++    m_iNextSlide = GetNextSlide();
++  }
+   // A video still shown plays on, or stays stopped. One that was stopped can have made way for
+   // another.
+   if (isVideoShown && GetCurrentSlide() == shown)
+@@ -1679,9 +1722,26 @@ void CGUIWindowSlideShow::RunSlideShow(const std::string& strPath,
+                                        SortAttribute sortAttributes /* = SortAttributeNone */,
+                                        const std::string& strExtensions)
+ {
+-  // stop any video
+-  const auto& components = CServiceBroker::GetAppComponents();
++  auto& components = CServiceBroker::GetAppComponents();
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++
++  // Opening an empty or unavailable folder must not interrupt a movie. AddFromPath
++  // resets the old list, so remember which video belonged to it before the reset.
++  const std::string previous = IsDialogRunning() && m_bPlayingVideo && !m_openingVideo
++                                   ? (m_bPlayingMotion ? m_motionClip : m_videoPath)
++                                   : "";
++  AddFromPath(strPath, bRecursive, method, order, sortAttributes, strExtensions);
++  if (!NumSlides())
++  {
++    if (IsDialogRunning())
++    {
++      if (IsPlayingSlide(*appPlayer, previous))
++        appPlayer->ClosePlayer();
++      Close(true);
++    }
++    return;
++  }
++
+   if (appPlayer->IsPlayingVideo())
+     g_application.StopPlaying();
+ 
+@@ -1695,11 +1755,6 @@ void CGUIWindowSlideShow::RunSlideShow(const std::string& strPath,
+   if (startSlideShow)
+     m_bPause = false;
+ 
+-  AddFromPath(strPath, bRecursive, method, order, sortAttributes, strExtensions);
+-
+-  if (!NumSlides())
+-    return;
+-
+   // mutually exclusive options
+   // if both are set, clear both and use the gui setting
+   if (bRandom && bNotRandom)
+@@ -1795,7 +1850,14 @@ std::string CGUIWindowSlideShow::GetPicturePath(CFileItem *item)
+ 
+ void CGUIWindowSlideShow::RunSlideShow(const std::vector<std::string>& paths, int start /* = 0*/)
+ {
+-  auto dialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIWindowSlideShow>(WINDOW_SLIDESHOW);
++  if (start < 0 || static_cast<size_t>(start) >= paths.size() || !std::in_range<int>(paths.size()))
++    return;
++
++  auto* gui = CServiceBroker::GetGUI();
++  if (!gui || gui->GetWindowManager().IsSwitchingProfile())
++    return;
++
++  auto* dialog = gui->GetWindowManager().GetWindow<CGUIWindowSlideShow>(WINDOW_SLIDESHOW);
+   if (dialog)
+   {
+     std::vector<CFileItemPtr> items;
+@@ -1804,12 +1866,15 @@ void CGUIWindowSlideShow::RunSlideShow(const std::vector<std::string>& paths, in
+       items.push_back(std::make_shared<CFileItem>(IMAGE_FILES::URLFromFile(path), false));
+ 
+     dialog->Reset();
+-    dialog->m_bPause = true;
+-    dialog->m_bSlideShow = false;
+-    dialog->m_iDirection = 1;
+-    dialog->m_iCurrentSlide = start;
+-    dialog->m_iNextSlide = (start + 1) % items.size();
+-    dialog->m_slides = std::move(items);
++    {
++      std::unique_lock lock(dialog->m_motionClipsSection);
++      dialog->m_bPause = true;
++      dialog->m_bSlideShow = false;
++      dialog->m_iDirection = 1;
++      dialog->m_iCurrentSlide = start;
++      dialog->m_slides = std::move(items);
++      dialog->m_iNextSlide = dialog->GetNextSlide();
++    }
+     dialog->Open();
+   }
+ }
+diff --git a/xbmc/pictures/Picture.cpp b/xbmc/pictures/Picture.cpp
+index 7017d6df17faff2428b8258bcb5bd26febf357c4..cf383acf1d9a830ba0cd471024107290d9cf9443 100644
+--- a/xbmc/pictures/Picture.cpp
++++ b/xbmc/pictures/Picture.cpp
+@@ -30,6 +30,21 @@ extern "C" {
+ 
+ using namespace XFILE;
+ 
++namespace
++{
++// A scaler may write up to 32 bytes beyond the last row. Count BGRA pixels
++// here, before any rotation, without adding to the visible width or pitch.
++constexpr size_t ScaledPixelCount(uint32_t stridePixels, uint32_t height)
++{
++  constexpr size_t paddingBytes{32};
++  return static_cast<size_t>(stridePixels) * height + paddingBytes / sizeof(uint32_t);
++}
++
++static_assert(ScaledPixelCount(1, 1) * sizeof(uint32_t) == 4 + 32);
++static_assert(ScaledPixelCount(16, 3) * sizeof(uint32_t) == 192 + 32);
++static_assert(sizeof(size_t) == 4 || ScaledPixelCount(65536, 65536) == 4294967304ULL);
++} // namespace
++
+ bool CPicture::GetThumbnailFromSurface(const unsigned char* buffer, int width, int height, int stride, const std::string &thumbFile, uint8_t* &result, size_t& result_size)
+ {
+   unsigned char *thumb = NULL;
+@@ -184,12 +199,12 @@ bool CPicture::ResizeTexture(const std::string &image, uint8_t *pixels, uint32_t
+   // create a buffer large enough for the resulting image
+   GetScale(width, height, dest_width, dest_height);
+ 
+-  // Let's align so that stride is always divisible by 16, and then add some 32 bytes more on top
++  // Align the row separately from the padding at the end of the buffer.
+   // See: https://github.com/FFmpeg/FFmpeg/blob/75638fe9402f70645bdde4d95672fa640a327300/libswscale/tests/swscale.c#L157
+   uint32_t dest_width_aligned = ((dest_width + 15) & ~0x0f);
+   uint32_t stride = dest_width_aligned * sizeof(uint32_t);
+ 
+-  uint32_t* buffer = new uint32_t[dest_width_aligned * dest_height + 4];
++  uint32_t* buffer = new uint32_t[ScaledPixelCount(dest_width_aligned, dest_height)];
+   if (!ScaleImage(pixels, width, height, pitch, AV_PIX_FMT_BGRA, (uint8_t*)buffer, dest_width,
+                   dest_height, stride, AV_PIX_FMT_BGRA, scalingAlgorithm))
+   {
+@@ -262,12 +277,12 @@ bool CPicture::CacheTexture(uint8_t *pixels, uint32_t width, uint32_t height, ui
+     // create a buffer large enough for the resulting image
+     GetScale(width, height, dest_width, dest_height);
+ 
+-    // Let's align so that stride is always divisible by 16, and then add some 32 bytes more on top
++    // Align the row separately from the padding at the end of the buffer.
+     // See: https://github.com/FFmpeg/FFmpeg/blob/75638fe9402f70645bdde4d95672fa640a327300/libswscale/tests/swscale.c#L157
+     uint32_t dest_width_aligned = ((dest_width + 15) & ~0x0f);
+     uint32_t stride = dest_width_aligned * sizeof(uint32_t);
+ 
+-    auto buffer = std::make_unique<uint32_t[]>(dest_width_aligned * dest_height + 4);
++    auto buffer = std::make_unique<uint32_t[]>(ScaledPixelCount(dest_width_aligned, dest_height));
+     if (ScaleImage(pixels, width, height, pitch, AV_PIX_FMT_BGRA,
+                    reinterpret_cast<uint8_t*>(buffer.get()), dest_width, dest_height, stride,
+                    AV_PIX_FMT_BGRA, scalingAlgorithm))
+@@ -322,7 +337,7 @@ std::unique_ptr<CTexture> CPicture::CreateTiledThumb(const std::vector<std::stri
+ 
+       // scale appropriately
+       std::unique_ptr<uint32_t[]> scaled =
+-          std::make_unique<uint32_t[]>(static_cast<size_t>(width) * height);
++          std::make_unique<uint32_t[]>(ScaledPixelCount(width, height));
+       if (ScaleImage(texture->GetPixels(), texture->GetWidth(), texture->GetHeight(),
+                      texture->GetPitch(), AV_PIX_FMT_BGRA, reinterpret_cast<uint8_t*>(scaled.get()),
+                      width, height, width * 4, AV_PIX_FMT_BGRA))
+@@ -408,7 +423,7 @@ std::unique_ptr<CTexture> CPicture::CreateMosaicThumb(const std::vector<std::str
+ 
+     const auto seen = MOSAIC::Middle(photo.GetWidth(), photo.GetHeight(), width, height);
+     unsigned int stride = (width + 15) & ~0x0fu; // (as in ResizeTexture(): what swscale asks for)
+-    auto pixels = std::make_unique<uint32_t[]>(static_cast<size_t>(stride) * height + 4);
++    auto pixels = std::make_unique<uint32_t[]>(ScaledPixelCount(stride, height));
+     if (!ScaleImage(photo.GetPixels() + static_cast<size_t>(seen.y) * photo.GetPitch() + seen.x * 4,
+                     seen.width, seen.height, photo.GetPitch(), AV_PIX_FMT_BGRA,
+                     reinterpret_cast<uint8_t*>(pixels.get()), width, height, stride * 4,
+diff --git a/xbmc/rendering/capture/CaptureConvert.cpp b/xbmc/rendering/capture/CaptureConvert.cpp
+index 65c0f242332f8b4796ca7db1c1257646bf1acf8b..574bd5d54bcd5918551041641668e958951b7d11 100644
+--- a/xbmc/rendering/capture/CaptureConvert.cpp
++++ b/xbmc/rendering/capture/CaptureConvert.cpp
+@@ -17,13 +17,16 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstring>
++#include <limits>
+ #include <system_error>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ extern "C"
+ {
+ #include <libavutil/mastering_display_metadata.h>
++#include <libavutil/imgutils.h>
+ #include <libavutil/pixdesc.h>
+ #include <libswscale/swscale.h>
+ #if defined(HAVE_DVBRIDGE)
+@@ -78,9 +81,10 @@ bool RawToBGRA8(const CaptureResult& result,
+   const int srcStride[] = {result.stride, 0, 0, 0};
+   uint8_t* dst[] = {buffer, nullptr, nullptr, nullptr};
+   const int dstStride[] = {static_cast<int>(width * 4), 0, 0, 0};
+-  sws_scale(context, src, srcStride, 0, static_cast<int>(result.height), dst, dstStride);
++  const int lines =
++      sws_scale(context, src, srcStride, 0, static_cast<int>(result.height), dst, dstStride);
+   sws_freeContext(context);
+-  return true;
++  return lines == static_cast<int>(height);
+ }
+ 
+ // swscale forces full range on RGB input, so limited-range RGB is expanded to full
+@@ -100,8 +104,11 @@ bool ExpandRange(const CaptureResult& result, const uint8_t* src0, std::vector<u
+   const int srcStride[] = {result.stride, 0, 0, 0};
+   uint8_t* dst[] = {out.data(), nullptr, nullptr, nullptr};
+   const int dstStride[] = {stride, 0, 0, 0};
+-  sws_scale(context, src, srcStride, 0, static_cast<int>(result.height), dst, dstStride);
++  const int lines =
++      sws_scale(context, src, srcStride, 0, static_cast<int>(result.height), dst, dstStride);
+   sws_freeContext(context);
++  if (lines != static_cast<int>(result.height))
++    return false;
+ 
+   // black..white of the limited range, scaled to 16-bit -> full 0..65535, alpha left alone
+   // (Hades: at the depth of the output: 16 * 257 and 235 * 257 at 8 bits)
+@@ -130,13 +137,18 @@ bool ConvertColorManaged(const CaptureResult& result,
+                          unsigned int width,
+                          unsigned int height,
+                          uint8_t* buffer,
+-                         AVColorTransferCharacteristic dstTransfer = AVCOL_TRC_BT709)
++                         AVColorTransferCharacteristic dstTransfer = AVCOL_TRC_BT709,
++                         bool requireManaged = false)
+ {
+   std::vector<uint8_t> expanded;
+   const uint8_t* srcData = src0;
+   AVPixelFormat srcFormat = result.format;
+   int srcStride = result.stride;
+-  if (result.color.range == AVCOL_RANGE_MPEG && ExpandRange(result, src0, expanded))
++  const bool limited = result.color.range == AVCOL_RANGE_MPEG;
++  const bool expandedRange = limited && ExpandRange(result, src0, expanded);
++  if (limited && !expandedRange && requireManaged)
++    return false;
++  if (expandedRange)
+   {
+     srcData = expanded.data();
+     srcFormat = AV_PIX_FMT_RGBA64LE;
+@@ -208,7 +220,7 @@ bool ConvertColorManaged(const CaptureResult& result,
+ 
+       const int res = sws_scale_frame(sws, dstFrame, srcFrame);
+       if (res < 0)
+-        CLog::LogF(LOGWARNING, "sws_scale_frame failed ({}), using legacy conversion", res);
++        CLog::LogF(LOGWARNING, "sws_scale_frame failed ({})", res);
+       else
+         converted = true;
+     }
+@@ -218,7 +230,7 @@ bool ConvertColorManaged(const CaptureResult& result,
+   }
+ #endif
+ 
+-  if (!converted)
++  if (!converted && !requireManaged)
+   {
+     // pre-CMS swscale cannot tonemap: plain-convert so the image at least has
+     // the right size and depth; the output coding stays baked in
+@@ -244,13 +256,17 @@ bool ConvertColorManaged(const CaptureResult& result,
+ // Hades: an HDR capture as PQ, BT.2020, full range, 16 bits a component (RGBA64LE), at its own size:
+ // a PQ one as it is coded, an HLG one as the light of an HLG display of DVBRIDGE_HLG_NOMINAL_PEAK
+ // (BT.2100, the peak the renderer takes HLG at)
+-bool ToPQ64(const CaptureResult& result, const uint8_t* src0, std::vector<uint16_t>& out)
++bool ToPQ64(const CaptureResult& result, const uint8_t* src0, std::vector<uint16_t>& out, bool requireManaged)
+ {
+   std::vector<uint8_t> expanded;
+   const uint8_t* srcData = src0;
+   AVPixelFormat srcFormat = result.format;
+   int srcStride = result.stride;
+-  if (result.color.range == AVCOL_RANGE_MPEG && ExpandRange(result, src0, expanded))
++  const bool limited = result.color.range == AVCOL_RANGE_MPEG;
++  const bool expandedRange = limited && ExpandRange(result, src0, expanded);
++  if (limited && !expandedRange && requireManaged)
++    return false;
++  if (expandedRange)
+   {
+     srcData = expanded.data();
+     srcFormat = AV_PIX_FMT_RGBA64LE;
+@@ -315,10 +331,11 @@ bool ConvertAsSdrOutput(const CaptureResult& result,
+                         unsigned int width,
+                         unsigned int height,
+                         uint8_t* buffer,
+-                        AVColorTransferCharacteristic dstTransfer)
++                        AVColorTransferCharacteristic dstTransfer,
++                        bool requireManaged = false)
+ {
+   std::vector<uint16_t> pq;
+-  if (!ToPQ64(result, src0, pq))
++  if (!ToPQ64(result, src0, pq, requireManaged))
+     return false;
+ 
+   const bool hlg = result.color.transfer == AVCOL_TRC_ARIB_STD_B67;
+@@ -398,7 +415,7 @@ bool ConvertAsSdrOutput(const CaptureResult& result,
+   mapped.displayMetadata.min_luminance = AVRational{0, 1};
+   mapped.displayMetadata.max_luminance = AVRational{static_cast<int>(DVBRIDGE_SDR_WHITE), 1};
+   return ConvertColorManaged(mapped, reinterpret_cast<const uint8_t*>(pq.data()), width, height,
+-                             buffer, dstTransfer);
++                             buffer, dstTransfer, requireManaged);
+ }
+ #endif
+ 
+@@ -489,6 +506,71 @@ bool CaptureToSdrCopy(const CaptureResult& result, uint8_t* buffer)
+ #endif
+ }
+ 
++bool CaptureForSharing(const CaptureResult& result, SharedScreenshot& out)
++{
++  // Only packed RGB formats delivered by the screenshot service. Keep an
++  // unrecognized color space or orientation in its original representation.
++  const unsigned int bytes = result.format == AV_PIX_FMT_RGBA64LE ? 8 : 4;
++  if (!result.pixels || !result.width || !result.height ||
++      (bytes == 4 && result.format != AV_PIX_FMT_BGRA && result.format != AV_PIX_FMT_RGBA &&
++       result.format != AV_PIX_FMT_X2BGR10LE) ||
++      (result.color.primaries != AVCOL_PRI_BT709 && result.color.primaries != AVCOL_PRI_BT2020) ||
++      (result.color.range != AVCOL_RANGE_JPEG && result.color.range != AVCOL_RANGE_MPEG) ||
++      result.stride == std::numeric_limits<int>::min() ||
++      static_cast<unsigned int>(std::abs(result.stride)) / bytes < result.width ||
++      av_image_check_size(result.width, result.height, 0, nullptr) < 0)
++    return false;
++
++  const auto transfer = result.color.transfer;
++  const bool hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67;
++  if (!hdr && transfer != AVCOL_TRC_IEC61966_2_1 && transfer != AVCOL_TRC_BT709 &&
++      transfer != AVCOL_TRC_BT2020_10 && transfer != AVCOL_TRC_BT2020_12)
++    return false;
++
++  CScopedCapturePixels lock(*result.pixels);
++  if (!lock.data())
++    return false;
++  const uint8_t* src0 = CaptureSrcRow0(lock.data(), result.stride, result.height);
++
++  // Fit inside 1920x1080 without cropping, stretching or upscaling.
++  const uint64_t w = result.width, h = result.height;
++  unsigned int width = result.width, height = result.height;
++  if (w > 1920 || h > 1080)
++  {
++    if (w * 1080 >= h * 1920)
++    {
++      width = 1920;
++      height = std::max(1u, static_cast<unsigned int>((h * width + w / 2) / w));
++    }
++    else
++    {
++      height = 1080;
++      width = std::max(1u, static_cast<unsigned int>((w * height + h / 2) / h));
++    }
++  }
++
++  SharedScreenshot image{width, height, std::vector<uint8_t>(width * height * 4)};
++  // A single-file capture must never silently tag unconverted HDR as sRGB.
++  bool ok;
++#if defined(HAVE_DVBRIDGE)
++  if (hdr)
++    ok = ConvertAsSdrOutput(result, src0, width, height, image.pixels.data(),
++                            AVCOL_TRC_IEC61966_2_1, true);
++  else
++#endif
++  if (transfer == AVCOL_TRC_IEC61966_2_1 && result.color.primaries == AVCOL_PRI_BT709 &&
++      result.color.range == AVCOL_RANGE_JPEG)
++    ok = RawToBGRA8(result, src0, width, height, image.pixels.data());
++  else
++    ok = ConvertColorManaged(result, src0, width, height, image.pixels.data(),
++                             AVCOL_TRC_IEC61966_2_1, true);
++  if (!ok)
++    return false;
++
++  out = std::move(image);
++  return true;
++}
++
+ } // namespace CAPTURE
+ } // namespace RENDERING
+ } // namespace KODI
+diff --git a/xbmc/rendering/capture/CaptureConvert.h b/xbmc/rendering/capture/CaptureConvert.h
+index 1801f368cfbb3b8dcb1c20aadc772a5954952f56..fec36d85acd37da1cbd2b0aef418f48f8103f865 100644
+--- a/xbmc/rendering/capture/CaptureConvert.h
++++ b/xbmc/rendering/capture/CaptureConvert.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <vector>
+ 
+ namespace KODI
+ {
+@@ -57,6 +58,17 @@ double CaptureSourcePeak(const CaptureResult& result, bool* assumed = nullptr);
+ //! width * height * 4 bytes. Runs on the consumer's thread, never the render thread.
+ bool CaptureToSdrCopy(const CaptureResult& result, uint8_t* buffer);
+ 
++struct SharedScreenshot
++{
++  unsigned int width{0};
++  unsigned int height{0};
++  std::vector<uint8_t> pixels;
++};
++
++//! \brief Fit a screenshot into 1920x1080, in full-range sRGB BGRA8. On
++//! failure leave out untouched so the caller can save the native capture.
++bool CaptureForSharing(const CaptureResult& result, SharedScreenshot& out);
++
+ } // namespace CAPTURE
+ } // namespace RENDERING
+ } // namespace KODI
+diff --git a/xbmc/rendering/capture/CaptureRequest.h b/xbmc/rendering/capture/CaptureRequest.h
+index b4853371389872a87040b58d958d67017a131f72..75cd6b7ea61958291ef645f90d4ea9f20c052216 100644
+--- a/xbmc/rendering/capture/CaptureRequest.h
++++ b/xbmc/rendering/capture/CaptureRequest.h
+@@ -23,8 +23,8 @@ namespace CAPTURE
+ 
+ enum class CaptureState
+ {
+-  PENDING, //!< submitted and not yet latched, or standing by below the stack top
+-  LATCHED, //!< the stack top, serviced by this frame's taps
++  PENDING, //!< waiting for a turn
++  LATCHED, //!< the request serviced by this frame's taps
+   DONE,
+   FAILED,
+   CANCELLED,
+diff --git a/xbmc/rendering/capture/CaptureService.cpp b/xbmc/rendering/capture/CaptureService.cpp
+index 54b603998986a9fa77ca03368bae56df7288bc82..fb103df363f9639ee2e9c2e449e7a0afbd20c23a 100644
+--- a/xbmc/rendering/capture/CaptureService.cpp
++++ b/xbmc/rendering/capture/CaptureService.cpp
+@@ -11,6 +11,8 @@
+ #include "rendering/capture/CaptureHandle.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
++#include <cstddef>
+ #include <mutex>
+ 
+ namespace KODI
+@@ -20,6 +22,18 @@ namespace RENDERING
+ namespace CAPTURE
+ {
+ 
++namespace
++{
++// Legacy RenderCapture readers consume independent copies of the result.
++// They can share the underlying immutable heap pixels, never a mapped surface.
++bool IsVideoReader(const CaptureRequest& request)
++{
++  return request.spec.cadence == CaptureCadence::CONTINUOUS &&
++         request.spec.content == CaptureContent::VIDEO && !request.callback &&
++         !request.spec.videoOwnSize && request.spec.format == CaptureFormat::BGRA8;
++}
++} // unnamed namespace
++
+ CCaptureService::~CCaptureService()
+ {
+   FailAll();
+@@ -69,40 +83,47 @@ bool CCaptureService::LatchFrame()
+                            request->state == CaptureState::FAILED;
+                   });
+ 
+-    // arriving requests push onto the stack top in submission order; each
+-    // forces one frame so an idle GUI still renders something to tap
++    const auto previousSize = m_stack.size();
+     for (auto& request : m_pending)
+     {
+       if (request->state != CaptureState::PENDING)
+         continue;
+       m_stack.push_back(request);
+-      needsFrame = true;
+     }
+     m_pending.clear();
+ 
+-    // one consumer per render loop: the most recent request wins whatever its
+-    // cadence, so a one-shot submitted just before a continuous is buried
+-    // until the continuous is gone (a rare late or lost screenshot, accepted)
+-    for (auto& request : m_stack)
+-    {
+-      if (request->state == CaptureState::LATCHED)
+-        request->state = CaptureState::PENDING;
+-    }
+-    std::shared_ptr<CaptureRequest> latchedRequest;
++    // Give new requests their usual first turn. If a one-shot was already
++    // waiting at the last boundary, pick the newest one-shot in the stack.
++    // A continuous capture can otherwise keep a bookmark pending forever.
+     if (!m_stack.empty())
+-      latchedRequest = m_stack.back();
+-
+-    if (latchedRequest)
+     {
+-      latchedRequest->served = false; // FrameComplete judges this at the end of the frame
+-      latchedRequest->state = CaptureState::LATCHED;
+-    }
++      auto& newest = *m_stack.back();
++      const bool firstTurn = newest.state == CaptureState::PENDING && newest.deliveries == 0;
++      CaptureRequest* waitingShot = nullptr;
++      for (std::size_t i = 0; i < m_stack.size(); ++i)
++      {
++        auto& request = *m_stack[i];
++        if (request.state == CaptureState::LATCHED)
++          request.state = CaptureState::PENDING;
++        if (request.spec.cadence == CaptureCadence::ONESHOT &&
++            (i < previousSize || waitingShot != nullptr))
++          waitingShot = &request;
++      }
++
++      auto& selected = waitingShot ? *waitingShot : newest;
++      selected.served = false;
++      selected.state = CaptureState::LATCHED;
+ 
+-    // the latched one-shot forces frames until it serves or FrameComplete fails
+-    // it; a buried one-shot waits quietly and a lone CONTINUOUS never forces,
+-    // so unchanged frames are still skipped during a steady continuous capture
+-    if (latchedRequest && latchedRequest->spec.cadence == CaptureCadence::ONESHOT)
+-      needsFrame = true;
++      // A deferred continuous capture still needs its first frame, even on
++      // an idle GUI. Once served, it waits for the next regular draw.
++      needsFrame = firstTurn || selected.spec.cadence == CaptureCadence::ONESHOT;
++
++      // Continuous captures that cannot share one readback (two add-ons that ask for
++      // different sizes) take turns: the one selected now goes behind the others.
++      // Otherwise the newest is served in every frame and the rest never again.
++      if (!waitingShot && selected.spec.cadence == CaptureCadence::CONTINUOUS)
++        std::rotate(m_stack.begin(), m_stack.end() - 1, m_stack.end());
++    }
+   }
+ 
+   return needsFrame;
+@@ -127,6 +148,7 @@ std::vector<std::shared_ptr<CaptureRequest>> CCaptureService::TakeActive(Capture
+ 
+ void CCaptureService::Complete(const std::shared_ptr<CaptureRequest>& request, CaptureResult result)
+ {
++  std::vector<std::shared_ptr<CaptureRequest>> readers;
+   bool dispatch = false;
+   bool finished = false;
+ 
+@@ -138,6 +160,22 @@ void CCaptureService::Complete(const std::shared_ptr<CaptureRequest>& request, C
+       request->deliveries++;
+       request->served = true;
+       dispatch = true;
++      if (m_stack.size() > 1 && IsVideoReader(*request) &&
++          result.content == CaptureContent::VIDEO && !result.videoOwnSize &&
++          dynamic_cast<const CHeapCapturePixels*>(result.pixels.get()))
++      {
++        for (const auto& other : m_stack)
++        {
++          if (other->state != CaptureState::PENDING || !IsVideoReader(*other) ||
++              other->spec.width != request->spec.width ||
++              other->spec.height != request->spec.height)
++            continue;
++
++          readers.emplace_back(other);
++          other->result = result;
++          ++other->deliveries;
++        }
++      }
+       if (request->spec.cadence == CaptureCadence::ONESHOT)
+       {
+         // a BOTH request keeps running after its video-only delivery so the
+@@ -159,6 +197,8 @@ void CCaptureService::Complete(const std::shared_ptr<CaptureRequest>& request, C
+   }
+ 
+   request->event.Set();
++  for (const auto& reader : readers)
++    reader->event.Set();
+ 
+   if (finished)
+     RemoveActive(request);
+diff --git a/xbmc/rendering/capture/CaptureService.h b/xbmc/rendering/capture/CaptureService.h
+index e76c8127bfe92f08a2ec99483b8f2a1cfceec91c..21ea2683e695987a4293ceda52937af00ea25b25 100644
+--- a/xbmc/rendering/capture/CaptureService.h
++++ b/xbmc/rendering/capture/CaptureService.h
+@@ -29,13 +29,13 @@ class CCaptureHandle;
+ /*!
+  \brief Registry of pixel-capture requests serviced by render-thread taps.
+ 
+- Arbitration: registered requests form a stack (last submitted on top) and
+- exactly ONE consumer is serviced per render loop, the most recent one (pure
+- LIFO). A one-shot submitted just before a continuous can be buried under it
+- and waits until the continuous is gone (a rare late/lost screenshot,
+- accepted). FrameComplete() fails any request left unserved, so an unservable
+- one cannot force frames or hold the stack top forever. Effectively one
+- continuous capture at a time.
++ Arbitration: one capture request drives the taps per render loop. The most
++ recent request wins the first turn. If a one-shot waited across a frame boundary, the newest
++ one-shot gets the next turn ahead of any continuous capture. A continuous
++ capture resumes after the one-shots finish. FrameComplete() fails a latched
++ request that could not be served. Continuous video readers asking for
++ the same BGRA8 dimensions can consume the same immutable heap pixels.
++ Requests submitted after the latch must wait for the next frame.
+ 
+  Threading contract:
+  - Submit()/Cancel(): any thread; they never touch the graphics context.
+@@ -58,13 +58,10 @@ public:
+   //! once with an empty result (null pixels) on failure; cancels never fire it
+   std::unique_ptr<CCaptureHandle> Submit(const CaptureSpec& spec, CaptureCallback callback = {});
+ 
+-  //! Render thread, frame boundary: push newly submitted requests onto the
+-  //! stack, prune cancelled ones, and latch the stack top as this frame's
+-  //! serviced consumer.
+-  //! \return true when a frame must be forced: once per arriving request, and
+-  //! while the latched consumer is a ONESHOT (until it serves or FrameComplete
+-  //! fails it); a lone CONTINUOUS request never forces one, so unchanged frames
+-  //! are still skipped. The caller owns the dirty marking.
++  //! Render thread, frame boundary: prune cancelled requests, register new
++  //! arrivals and select the request for this frame.
++  //! \return true to force a frame for a one-shot or the first turn of a
++  //! continuous request. Steady continuous capture can skip unchanged frames.
+   bool LatchFrame();
+ 
+   //! Render thread: the latched request this content's tap must service, if
+@@ -90,7 +87,7 @@ public:
+   //! requests that are working.
+   void FrameComplete();
+ 
+-  //! Any thread: abandon a request; no callback fires after this returns.
++  //! Any thread: cancel future deliveries. Already queued callbacks can still run.
+   void Cancel(const std::shared_ptr<CaptureRequest>& request);
+ 
+   CaptureState GetState(const CaptureRequest& request) const;
+diff --git a/xbmc/rendering/capture/test/TestCaptureConvert.cpp b/xbmc/rendering/capture/test/TestCaptureConvert.cpp
+index b5b68703901f783af4bfef61802c15e6148f17f8..5a7b5a71ee9beb8ceccc6959f1fe7fdce6d52953 100644
+--- a/xbmc/rendering/capture/test/TestCaptureConvert.cpp
++++ b/xbmc/rendering/capture/test/TestCaptureConvert.cpp
+@@ -389,3 +389,135 @@ TEST(TestCaptureConvert, SdrCopyOfHLG)
+   for (unsigned int y = 1; y < height; y++)
+     EXPECT_GT(grey[y], grey[y - 1]) << "row " << y;
+ }
++
++TEST(TestCaptureConvert, ShareFitsWithoutStretching)
++{
++  struct Size
++  {
++    unsigned int w, h, outW, outH;
++  };
++  for (const auto& s : {Size{3840, 2160, 1920, 1080}, Size{3840, 1608, 1920, 804},
++                        Size{1080, 1920, 608, 1080}, Size{1921, 999, 1920, 998},
++                        Size{1280, 720, 1280, 720}, Size{1920, 1080, 1920, 1080}})
++  {
++    SCOPED_TRACE(s.w);
++    auto input = MakeResult(s.w, s.h, s.w * 4, AV_PIX_FMT_BGRA,
++                            std::vector<uint8_t>(s.w * s.h * 4, 128));
++    input.color.transfer = AVCOL_TRC_IEC61966_2_1;
++    SharedScreenshot image;
++    ASSERT_TRUE(CaptureForSharing(input, image));
++    EXPECT_EQ(s.outW, image.width);
++    EXPECT_EQ(s.outH, image.height);
++    ASSERT_EQ(s.outW * s.outH * 4u, image.pixels.size());
++    EXPECT_NEAR(128, image.pixels[0], 1);
++    EXPECT_NEAR(128, image.pixels[image.pixels.size() - 2], 1);
++  }
++}
++
++TEST(TestCaptureConvert, SharePreservesSrgbOrderAndOrientation)
++{
++  auto input = MakeResult(2, 2, -12, AV_PIX_FMT_RGBA,
++                          {15, 16, 17, 18, 19, 20, 21, 22, 90, 90, 90, 90,
++                           25, 26, 27, 28, 29, 30, 31, 32, 80, 80, 80, 80});
++  input.color.transfer = AVCOL_TRC_IEC61966_2_1;
++  SharedScreenshot image;
++  ASSERT_TRUE(CaptureForSharing(input, image));
++  const std::vector<uint8_t> expected{27, 26, 25, 28, 31, 30, 29, 32,
++                                      17, 16, 15, 18, 21, 20, 19, 22};
++  EXPECT_EQ(expected, image.pixels);
++}
++
++TEST(TestCaptureConvert, ShareExpandsLimitedSrgb)
++{
++  auto input = MakeResult(4, 1, 16, AV_PIX_FMT_BGRA,
++                          {16, 16, 16, 255, 235, 235, 235, 255, 126, 126, 126, 255, 16, 235, 16, 255});
++  input.color.transfer = AVCOL_TRC_IEC61966_2_1;
++  input.color.range = AVCOL_RANGE_MPEG;
++  input.color.rangeBits = 8;
++  SharedScreenshot image;
++  ASSERT_TRUE(CaptureForSharing(input, image));
++  ASSERT_EQ(16u, image.pixels.size());
++  EXPECT_LE(image.pixels[0], 1);
++  EXPECT_GE(image.pixels[4], 254);
++  EXPECT_NEAR(image.pixels[8], 128, 2);
++  EXPECT_LE(image.pixels[12], 1);
++  EXPECT_GE(image.pixels[13], 254);
++  EXPECT_LE(image.pixels[14], 1);
++}
++
++TEST(TestCaptureConvert, ShareMatchesTheFullSizeSdrCopy)
++{
++  for (const auto trc : {AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67})
++  {
++    auto input = MakePQRamp();
++    input.color.transfer = trc;
++    SetMasteringPeak(input, 1000);
++    input.hasLightMetadata = true;
++    input.lightMetadata.MaxCLL = 97;
++    SharedScreenshot image;
++    std::vector<uint8_t> reference(input.width * input.height * 4);
++    ASSERT_TRUE(CaptureToSdrCopy(input, reference.data()));
++    ASSERT_TRUE(CaptureForSharing(input, image));
++    EXPECT_EQ(reference, image.pixels);
++    EXPECT_LT(image.pixels.front(), 4);
++    EXPECT_GE(image.pixels[image.pixels.size() - 2], 245);
++  }
++}
++
++TEST(TestCaptureConvert, ShareDeclinesUnknownOrIncompleteInput)
++{
++  SharedScreenshot image{1, 1, {1, 2, 3, 4}};
++  auto input = MakePQRamp();
++  input.color.transfer = AVCOL_TRC_UNSPECIFIED;
++  EXPECT_FALSE(CaptureForSharing(input, image));
++  input.color.transfer = AVCOL_TRC_SMPTE2084;
++  input.format = AV_PIX_FMT_YUV420P;
++  EXPECT_FALSE(CaptureForSharing(input, image));
++  input.format = AV_PIX_FMT_RGBA64LE;
++  input.stride = -1;
++  EXPECT_FALSE(CaptureForSharing(input, image));
++  input.stride = 32;
++  input.pixels.reset();
++  EXPECT_FALSE(CaptureForSharing(input, image));
++  EXPECT_EQ(1u, image.width);
++  EXPECT_EQ(1u, image.height);
++  EXPECT_EQ((std::vector<uint8_t>{1, 2, 3, 4}), image.pixels);
++}
++
++TEST(TestCaptureConvert, ShareReadsBottomUpTenBitPQ)
++{
++  constexpr unsigned int width = 32, height = 2160;
++  std::vector<uint8_t> raw(width * height * 4);
++  for (unsigned int y = 0; y < height; ++y)
++  {
++    // At the bottom, black in limited range. At the top, a 203 nit patch.
++    const uint32_t v = y < height / 2 ? 64 : 64 + (876u * PQCode(203) + 32767u) / 65535u;
++    const uint32_t grey = v | (v << 10) | (v << 20);
++    for (unsigned int x = 0; x < width; ++x)
++      std::memcpy(raw.data() + 4 * (x + y * width), &grey, 4);
++  }
++  auto input = MakeResult(width, height, -static_cast<int>(width * 4), AV_PIX_FMT_X2BGR10LE, raw);
++  input.color.transfer = AVCOL_TRC_SMPTE2084;
++  input.color.primaries = AVCOL_PRI_BT2020;
++  input.color.range = AVCOL_RANGE_MPEG;
++  input.color.rangeBits = 10;
++  SetMasteringPeak(input, 1000);
++  SharedScreenshot image;
++  ASSERT_TRUE(CaptureForSharing(input, image));
++  ASSERT_EQ(16u, image.width);
++  ASSERT_EQ(1080u, image.height);
++  ASSERT_EQ(image.width * image.height * 4, image.pixels.size());
++  // The SDR curve depends on the build. Use a full-range 16-bit reference
++  // independent of the packed layout, scaling, direction and range expansion.
++  auto ramp = MakePQRamp();
++  SetMasteringPeak(ramp, 1000);
++  const auto grey = SdrCopyGreys(ramp);
++  ASSERT_EQ(RAMP_NITS.size(), grey.size());
++  EXPECT_GT(grey[5], grey[4]);
++  EXPECT_LT(grey[5], grey[6]);
++  for (int c = 0; c < 3; ++c)
++  {
++    EXPECT_NEAR(image.pixels[c], grey[5], 2);
++    EXPECT_LE(image.pixels[image.pixels.size() - 4 + c], 3);
++  }
++}
+diff --git a/xbmc/rendering/capture/test/TestCaptureService.cpp b/xbmc/rendering/capture/test/TestCaptureService.cpp
+index 9eff2550655b4b7d6483d47a67eb404871e9bd6a..85ad1b6973760f5d653fd810954010a31cda26a5 100644
+--- a/xbmc/rendering/capture/test/TestCaptureService.cpp
++++ b/xbmc/rendering/capture/test/TestCaptureService.cpp
+@@ -14,9 +14,11 @@
+ #include "rendering/capture/CaptureTypes.h"
+ #include "test/MtTestUtils.h"
+ 
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <memory>
++#include <vector>
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -278,8 +280,7 @@ TEST_F(TestCaptureService, BothWithoutCallbackRefused)
+ 
+ TEST_F(TestCaptureService, MostRecentRequestWins)
+ {
+-  // pure LIFO: the newest request is the serviced consumer whatever its
+-  // cadence, so a continuous submitted after a one-shot buries it (accepted).
++  // The most recent request still wins the first turn regardless of cadence.
+   auto oneshot = m_service.Submit({});
+   CaptureSpec cont;
+   cont.cadence = CaptureCadence::CONTINUOUS;
+@@ -291,6 +292,133 @@ TEST_F(TestCaptureService, MostRecentRequestWins)
+   EXPECT_EQ(active[0]->spec.cadence, CaptureCadence::CONTINUOUS);
+ }
+ 
++TEST_F(TestCaptureService, DetachedBookmarkGetsNextFrame)
++{
++  CaptureSpec bookmark;
++  bookmark.content = CaptureContent::VIDEO;
++  bookmark.format = CaptureFormat::NATIVE;
++  bookmark.width = 160;
++  bookmark.height = 90;
++  auto calls = std::make_shared<std::atomic<int>>(0);
++  m_service.Submit(bookmark, [calls](const CaptureResult& result)
++                   {
++                     if (result.pixels && result.content == CaptureContent::VIDEO)
++                       ++*calls;
++                   })->Detach();
++
++  CaptureSpec stream;
++  stream.content = CaptureContent::VIDEO;
++  stream.cadence = CaptureCadence::CONTINUOUS;
++  auto live = m_service.Submit(stream);
++  ASSERT_TRUE(m_service.LatchFrame());
++  auto active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  EXPECT_EQ(active.front()->spec.cadence, CaptureCadence::CONTINUOUS);
++  m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++  m_service.FrameComplete();
++  ASSERT_TRUE(live->WaitNext(1000ms));
++
++  ASSERT_TRUE(m_service.LatchFrame());
++  active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  EXPECT_EQ(active.front()->spec.format, CaptureFormat::NATIVE);
++  EXPECT_EQ(active.front()->spec.width, 160u);
++  EXPECT_EQ(active.front()->spec.height, 90u);
++  EXPECT_TRUE(m_service.TakeActive(CaptureContent::COMPOSITE).empty());
++  m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++  m_service.FrameComplete();
++  EXPECT_TRUE(ConditionPoll::poll(10000, [calls] { return calls->load() == 1; }));
++
++  EXPECT_FALSE(m_service.LatchFrame());
++  active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  EXPECT_EQ(active.front()->spec.cadence, CaptureCadence::CONTINUOUS);
++  EXPECT_EQ(active.front()->spec.format, CaptureFormat::BGRA8);
++  m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++  EXPECT_TRUE(live->WaitNext(1000ms));
++  EXPECT_EQ(calls->load(), 1);
++}
++
++TEST_F(TestCaptureService, RenewedStreamCannotBuryWaitingShots)
++{
++  auto first = m_service.Submit({});
++  auto last = m_service.Submit({});
++  CaptureSpec stream;
++  stream.content = CaptureContent::VIDEO;
++  stream.cadence = CaptureCadence::CONTINUOUS;
++  auto live = m_service.Submit(stream);
++  ASSERT_TRUE(m_service.LatchFrame());
++  auto active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++  m_service.FrameComplete();
++
++  for (auto* shot : {last.get(), first.get()})
++  {
++    live = m_service.Submit(stream);
++    EXPECT_TRUE(m_service.LatchFrame());
++    EXPECT_TRUE(m_service.TakeActive(CaptureContent::VIDEO).empty());
++    auto still = m_service.TakeActive(CaptureContent::COMPOSITE);
++    ASSERT_EQ(still.size(), 1u);
++    m_service.Complete(still.front(), MakeResult());
++    m_service.FrameComplete();
++    EXPECT_TRUE(shot->Wait(1000ms));
++  }
++
++  // An idle GUI must still draw once for the newest unserved stream.
++  EXPECT_TRUE(m_service.LatchFrame());
++  active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++  m_service.FrameComplete();
++  EXPECT_TRUE(live->WaitNext(1000ms));
++  EXPECT_FALSE(m_service.LatchFrame());
++}
++
++TEST_F(TestCaptureService, CancelledShotDoesNotChangeNextBatch)
++{
++  auto cancelled = m_service.Submit({});
++  CaptureSpec stream;
++  stream.cadence = CaptureCadence::CONTINUOUS;
++  auto live = m_service.Submit(stream);
++  ASSERT_TRUE(m_service.LatchFrame());
++  cancelled.reset();
++
++  auto shot = m_service.Submit({});
++  live = m_service.Submit(stream);
++  EXPECT_TRUE(m_service.LatchFrame());
++  EXPECT_EQ(live->GetState(), CaptureState::LATCHED);
++  EXPECT_EQ(shot->GetState(), CaptureState::PENDING);
++  EXPECT_TRUE(m_service.LatchFrame());
++  EXPECT_EQ(shot->GetState(), CaptureState::LATCHED);
++  m_service.FrameComplete();
++  EXPECT_EQ(shot->GetState(), CaptureState::FAILED);
++  EXPECT_EQ(live->GetState(), CaptureState::PENDING);
++}
++
++TEST_F(TestCaptureService, DeferredPairUsesBothTapsOnOneFrame)
++{
++  CaptureSpec pair;
++  pair.content = CaptureContent::BOTH;
++  auto shot = m_service.Submit(pair, [](const CaptureResult&) {});
++  CaptureSpec stream;
++  stream.cadence = CaptureCadence::CONTINUOUS;
++  auto live = m_service.Submit(stream);
++  ASSERT_TRUE(m_service.LatchFrame());
++  EXPECT_EQ(live->GetState(), CaptureState::LATCHED);
++  ASSERT_TRUE(m_service.LatchFrame());
++  auto video = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(video.size(), 1u);
++  m_service.Complete(video.front(), MakeResult(CaptureContent::VIDEO));
++  auto composite = m_service.TakeActive(CaptureContent::COMPOSITE);
++  ASSERT_EQ(composite.size(), 1u);
++  EXPECT_EQ(composite.front(), video.front());
++  m_service.Complete(composite.front(), MakeResult());
++  m_service.FrameComplete();
++  EXPECT_EQ(shot->GetState(), CaptureState::DONE);
++  EXPECT_NE(live->GetState(), CaptureState::FAILED);
++}
++
+ TEST_F(TestCaptureService, WaitNextFalseOnCancel)
+ {
+   CaptureSpec spec;
+@@ -473,3 +601,169 @@ TEST_F(TestCaptureService, ServedContinuousSurvivesFrameEnd)
+   EXPECT_NE(handle->GetState(), CaptureState::FAILED);
+   EXPECT_TRUE(handle->WaitNext(1000ms));
+ }
++
++TEST_F(TestCaptureService, VideoReadersShareOneReadback)
++{
++  CaptureSpec spec;
++  spec.content = CaptureContent::VIDEO;
++  spec.cadence = CaptureCadence::CONTINUOUS;
++  spec.width = 4;
++  spec.height = 2;
++  auto first = m_service.Submit(spec);
++  auto second = m_service.Submit(spec);
++  auto third = m_service.Submit(spec);
++  for (int i = 0; i < 3; ++i)
++  {
++    EXPECT_EQ(m_service.LatchFrame(), i == 0);
++    auto active = m_service.TakeActive(CaptureContent::VIDEO);
++    ASSERT_EQ(active.size(), 1u);
++    auto result = MakeResult(CaptureContent::VIDEO);
++    result.stride = -16;
++    m_service.Complete(active.front(), result);
++    m_service.FrameComplete();
++    for (auto* reader : {first.get(), second.get(), third.get()})
++    {
++      ASSERT_TRUE(reader->WaitNext(0ms));
++      const auto copy = reader->CopyResult();
++      EXPECT_EQ(copy.pixels, result.pixels);
++      EXPECT_EQ(copy.stride, -16);
++      EXPECT_FALSE(reader->WaitNext(0ms));
++    }
++  }
++  third.reset();
++  EXPECT_FALSE(m_service.LatchFrame());
++  auto active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++  m_service.FrameComplete();
++  EXPECT_TRUE(first->WaitNext(0ms));
++  EXPECT_TRUE(second->WaitNext(0ms));
++}
++
++TEST_F(TestCaptureService, OnlyMatchingReadersAtTheBoundarySharePixels)
++{
++  CaptureSpec spec;
++  spec.content = CaptureContent::VIDEO;
++  spec.cadence = CaptureCadence::CONTINUOUS;
++  spec.width = 4;
++  spec.height = 2;
++  auto altered = spec;
++  altered.width = 2;
++  auto narrow = m_service.Submit(altered);
++  altered = spec;
++  altered.height = 1;
++  auto shortView = m_service.Submit(altered);
++  altered = spec;
++  altered.format = CaptureFormat::NATIVE;
++  auto native = m_service.Submit(altered);
++  altered = spec;
++  altered.videoOwnSize = true;
++  auto original = m_service.Submit(altered);
++  altered = spec;
++  altered.content = CaptureContent::COMPOSITE;
++  auto gui = m_service.Submit(altered);
++  auto callback = m_service.Submit(spec, [](const CaptureResult&) {});
++  auto cancelled = m_service.Submit(spec);
++  auto reader = m_service.Submit(spec);
++  auto primary = m_service.Submit(spec);
++  ASSERT_TRUE(m_service.LatchFrame());
++  auto active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  auto late = m_service.Submit(spec);
++  cancelled.reset();
++  m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++  m_service.FrameComplete();
++  EXPECT_TRUE(primary->WaitNext(0ms));
++  EXPECT_TRUE(reader->WaitNext(0ms));
++  for (auto* other : {narrow.get(), shortView.get(), native.get(), original.get(), gui.get(),
++                      callback.get(), late.get()})
++  {
++    EXPECT_FALSE(other->WaitNext(0ms));
++    EXPECT_FALSE(other->CopyResult().pixels);
++  }
++}
++
++TEST_F(TestCaptureService, ReadersOfDifferentSizesTakeTurns)
++{
++  CaptureSpec spec;
++  spec.content = CaptureContent::VIDEO;
++  spec.cadence = CaptureCadence::CONTINUOUS;
++  std::array<std::unique_ptr<CCaptureHandle>, 3> readers;
++  for (unsigned int i = 0; i < readers.size(); ++i)
++  {
++    spec.width = spec.height = 2 + i;
++    readers[i] = m_service.Submit(spec);
++  }
++  const auto frame = [&]() -> unsigned int
++  {
++    m_service.LatchFrame();
++    auto active = m_service.TakeActive(CaptureContent::VIDEO);
++    if (active.size() != 1)
++      return 0;
++    m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++    m_service.FrameComplete();
++    return active.front()->spec.width;
++  };
++
++  // The newest goes first, as ever, and nobody waits longer than the others take.
++  std::vector<unsigned int> served;
++  for (int i = 0; i < 6; ++i)
++    served.push_back(frame());
++  EXPECT_EQ(served, (std::vector<unsigned int>{4, 3, 2, 4, 3, 2}));
++  for (const auto& reader : readers)
++    EXPECT_TRUE(reader->WaitNext(0ms));
++
++  // A new one still has the first turn, and a single shot goes before them all.
++  CaptureSpec shot;
++  shot.content = CaptureContent::VIDEO;
++  shot.width = 9;
++  auto oneshot = m_service.Submit(shot);
++  EXPECT_EQ(frame(), 9u);
++  spec.width = spec.height = 7;
++  auto late = m_service.Submit(spec);
++  EXPECT_EQ(frame(), 7u);
++  EXPECT_EQ(frame(), 4u);
++
++  // One that goes leaves its turn to the next, and the last one has every frame.
++  readers[0].reset();
++  readers[1].reset();
++  late.reset();
++  EXPECT_EQ(frame(), 4u);
++  EXPECT_EQ(frame(), 4u);
++}
++
++TEST_F(TestCaptureService, MappedPixelsAndFailuresStayPrivate)
++{
++  struct Mapped : ICapturePixels
++  {
++    const uint8_t* Lock() override { return nullptr; }
++  };
++  CaptureSpec spec;
++  spec.content = CaptureContent::VIDEO;
++  spec.cadence = CaptureCadence::CONTINUOUS;
++  auto first = m_service.Submit(spec);
++  auto second = m_service.Submit(spec);
++  ASSERT_TRUE(m_service.LatchFrame());
++  auto active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  auto mapped = MakeResult(CaptureContent::VIDEO);
++  mapped.pixels = std::make_shared<Mapped>();
++  m_service.Complete(active.front(), mapped);
++  m_service.FrameComplete();
++  EXPECT_TRUE(second->WaitNext(0ms));
++  EXPECT_FALSE(first->WaitNext(0ms));
++  // The turn of the first one, which has had no frame yet
++  EXPECT_TRUE(m_service.LatchFrame());
++  active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  m_service.Fail(active.front());
++  EXPECT_EQ(first->GetState(), CaptureState::FAILED);
++  EXPECT_EQ(second->GetState(), CaptureState::PENDING);
++  EXPECT_FALSE(second->WaitNext(0ms));
++  EXPECT_FALSE(m_service.LatchFrame());
++  active = m_service.TakeActive(CaptureContent::VIDEO);
++  ASSERT_EQ(active.size(), 1u);
++  m_service.Complete(active.front(), MakeResult(CaptureContent::VIDEO));
++  m_service.FrameComplete();
++  EXPECT_TRUE(second->WaitNext(0ms));
++}
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index a4a223c0d4230279a0fcafdd5696d14fe7d93f8f..5400d9a704813d764249e5da15be9c37694a166b 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -359,6 +359,8 @@ void ShowHadesPatterns()
+    these options of Hades go back to their defaults. Every setting of Hades in settings.xml is in it or
+    in HADES_RESET_KEPT, with the reason; the tests of the build check that against settings.xml. */
+ constexpr std::string_view HADES_RESET[] = {
++    // System > Logging
++    "debug.hadessharecapture",
+     // Player > Videos
+     "videoplayer.hadesmkveditions",
+     "videoplayer.hadesfilmmemory",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 3f7cabeb028b9d59a252c98084b808c5ed68f822..20311ae14255617b80864f6a241169c55bfbffec 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -971,6 +971,7 @@ public:
+   static constexpr auto SETTING_DEBUG_EXTRALOGGING = "debug.extralogging";
+   static constexpr auto SETTING_DEBUG_SETEXTRALOGLEVEL = "debug.setextraloglevel";
+   static constexpr auto SETTING_DEBUG_SCREENSHOTPATH = "debug.screenshotpath";
++  static constexpr auto SETTING_DEBUG_HADESSHARECAPTURE = "debug.hadessharecapture";
+   static constexpr auto SETTING_DEBUG_SHARE_LOG = "debug.sharelog";
+   static constexpr auto SETTING_EVENTLOG_ENABLED = "eventlog.enabled";
+   static constexpr auto SETTING_EVENTLOG_ENABLED_NOTIFICATIONS = "eventlog.enablednotifications";
+diff --git a/xbmc/test/TestTextureCacheJob.cpp b/xbmc/test/TestTextureCacheJob.cpp
+index 24dc7935dbd56144cebf5c1471cebc53eb0e7467..cd9599082da045c4d95929a456b0758c7aaa2f72 100644
+--- a/xbmc/test/TestTextureCacheJob.cpp
++++ b/xbmc/test/TestTextureCacheJob.cpp
+@@ -7,6 +7,8 @@
+  */
+ 
+ #include "TextureCacheJob.h"
++#include "imagefiles/ImageFileURL.h"
++#include "imagefiles/LocalArtwork.h"
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -26,3 +28,24 @@ TEST(TestTextureCacheJob, MayBeAnImage)
+   // Nothing has said what it is, so there is nothing here to rule it in either
+   EXPECT_FALSE(CTextureCacheJob::MayBeAnImage(""));
+ }
++
++TEST(TestTextureCacheJob, LocalArtwork)
++{
++  using namespace IMAGE_FILES;
++  const std::string photo = "dav://127.0.0.1:57342/picture/library/poster-1";
++  auto item = CImageFileURL::FromFile(photo + "|unused=1", "emby");
++  const CImageFileURL wrapped{item.ToString()};
++  EXPECT_EQ(LocalArtwork(wrapped.GetSpecialType(), wrapped.GetTargetFile()), photo);
++  EXPECT_EQ(wrapped.ToCacheKey(), item.ToString());
++  EXPECT_NE(wrapped.ToCacheKey(), photo);
++  EXPECT_EQ(LocalArtwork("emby", photo + "%20cover.jpg"), photo + "%20cover.jpg");
++  for (const char* suffix : {"%2e%2e/one", "%2F", "%5c", "%25", "%", "%zz", "%00", "#one"})
++    EXPECT_TRUE(LocalArtwork("emby", photo + suffix).empty());
++  EXPECT_NE(wrapped.ToCacheKey(), URLFromFile(photo + "b", "emby"));
++  for (const char* type : {"", "other", "video", "video_thumb", "music", "picturefolder", "pvr"})
++    EXPECT_TRUE(LocalArtwork(type, photo).empty());
++  for (const char* target : {"file:///picture/one", "dav://example.invalid:57342/picture/one",
++                            "dav://127.0.0.1:57342/video/one", "dav://127.0.0.1:57342/picture/",
++                            "dav://127.0.0.1:57342/picture/../one"})
++    EXPECT_TRUE(LocalArtwork("emby", target).empty());
++}
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index 629927d5731c13ada9de4858df042696b26f296f..70606eb546b1ca30c77e933bbea8ccac181e8722 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -201,6 +201,7 @@ set(HEADERS ActorProtocol.h
+             ScraperParser.h
+             ScraperUrl.h
+             Screenshot.h
++            ScreenshotNumbers.h
+             SdrWide.h
+             Stereo3DVideo.h
+             Set.h
+diff --git a/xbmc/utils/Screenshot.cpp b/xbmc/utils/Screenshot.cpp
+index 929ee8dc8d395748707a2c8df1aa5cfcfc82a293..7890b7a7a46e189d4234c6137d429fd396141c98 100644
+--- a/xbmc/utils/Screenshot.cpp
++++ b/xbmc/utils/Screenshot.cpp
+@@ -8,9 +8,10 @@
+ 
+ #include "Screenshot.h"
+ 
++#include "FileItem.h"
++#include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+-#include "Util.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+@@ -31,6 +32,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/windows/GUIControlSettings.h"
++#include "utils/ScreenshotNumbers.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+@@ -74,6 +76,29 @@ unsigned int CaptureXbFormat(AVPixelFormat format)
+   }
+ }
+ 
++// Call on the capture worker, immediately before writing the first file.
++// A failed listing cannot establish that number zero is free.
++std::string NextCaptureName(const std::string& dir, const char* videoPattern = nullptr)
++{
++  CFileItemList items;
++  if (!XFILE::CDirectory::GetDirectory(dir, items, ".png",
++                                      XFILE::DIR_FLAG_NO_FILE_DIRS | XFILE::DIR_FLAG_GET_HIDDEN))
++    return {};
++
++  KODI::RENDERING::CAPTURE::CScreenshotNumbers numbers(videoPattern != nullptr);
++  for (const auto& item : items)
++    if (item)
++      numbers.Include(item->IsFolder() ? URIUtils::GetFileOrFolderName(item->GetPath())
++                                       : URIUtils::GetFileName(item->GetPath()));
++
++  const auto next = numbers.Next();
++  if (!next)
++    return {};
++  const std::string name = StringUtils::Format(videoPattern ? videoPattern : "screenshot{:05}.png",
++                                               *next);
++  return URIUtils::AddFileToFolder(dir, name);
++}
++
+ // Hades: the name of the SDR copy of a screenshot: its own with "-sdr" before its extension
+ // (screenshot00001.png: screenshot00001-sdr.png)
+ std::string SdrCopyName(const std::string& filename)
+@@ -123,6 +148,23 @@ void WriteSdrCopy(const KODI::RENDERING::CAPTURE::CaptureResult& result,
+       CURL::GetRedacted(copy));
+ }
+ 
++bool WriteSharedScreenshot(const KODI::RENDERING::CAPTURE::CaptureResult& result,
++                           const std::string& filename)
++{
++  using namespace KODI::RENDERING::CAPTURE;
++  SharedScreenshot image;
++  if (result.content != CaptureContent::COMPOSITE || !CaptureForSharing(result, image))
++    return false;
++
++  ImageColorMetadata srgb;
++  srgb.primaries = AVCOL_PRI_BT709;
++  srgb.transfer = AVCOL_TRC_IEC61966_2_1;
++  srgb.range = AVCOL_RANGE_JPEG;
++  return CPicture::CreateThumbnailFromSurface(image.pixels.data(), image.width, image.height,
++                                             image.width * 4, filename,
++                                             XB_FMT_A8R8G8B8 | XB_FMT_OPAQUE, srgb);
++}
++
+ // Encode a delivered capture to the destination file; runs on the capture
+ // service's callback worker. (Hades: whether the file was written)
+ bool WriteCapture(const KODI::RENDERING::CAPTURE::CaptureResult& result,
+@@ -203,7 +245,7 @@ void WriteVideoFrame(const KODI::RENDERING::CAPTURE::CaptureResult& result,
+       VideoFrameNotSaved("no screenshot folder is set", 62865, 54865);
+       return;
+     }
+-    file = CUtil::GetNextFilename(URIUtils::AddFileToFolder(dir, VIDEOFRAME::FILE_PATTERN), 65535);
++    file = NextCaptureName(dir, VIDEOFRAME::FILE_PATTERN);
+     if (file.empty())
+     {
+       VideoFrameNotSaved("too many files in the screenshot folder, or it cannot be read", 62865,
+@@ -249,18 +291,34 @@ void CScreenShot::TakeScreenshot(const std::string& filename,
+     return;
+   }
+ 
+-  CLog::Log(LOGDEBUG, "Saving screenshot {}", CURL::GetRedacted(filename));
+-
+   // screenshots are tagged captures whatever their content: native depth
+   // kept, the display's coding carried as cICP by the writer
+   CaptureSpec spec;
+   spec.content = content;
+   spec.format = CaptureFormat::NATIVE;
+ 
+-  // failure dispatches an empty result because some consumers must act on
+-  // it (a bookmark still writes its DB row); here WriteCapture declines it
+-  auto handle = captureService->Submit(spec, [filename](const CaptureResult& result)
+-                                       { WriteCapture(result, filename); });
++  // Choose a directory target in the same queue as other automatic captures.
++  // Explicit file names keep their meaning, including replacement on request.
++  auto handle = captureService->Submit(
++      spec,
++      [filename](const CaptureResult& result)
++      {
++        if (!result.pixels)
++        {
++          CLog::Log(LOGERROR, "Unable to write screenshot {}: no pixels",
++                    CURL::GetRedacted(filename));
++          return;
++        }
++        const std::string file =
++            XFILE::CDirectory::Exists(filename) ? NextCaptureName(filename) : filename;
++        if (file.empty())
++        {
++          CLog::Log(LOGWARNING, "No free screenshot name or unreadable folder");
++          return;
++        }
++        CLog::Log(LOGDEBUG, "Saving screenshot {}", CURL::GetRedacted(file));
++        WriteCapture(result, file);
++      });
+   handle->Detach();
+ }
+ 
+@@ -306,12 +364,15 @@ void CScreenShot::TakeScreenshot(KODI::RENDERING::CAPTURE::CaptureContent conten
+   spec.content = content;
+   spec.format = CaptureFormat::NATIVE;
+ 
++  const bool share = content == CaptureContent::COMPOSITE &&
++                     CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++                         CSettings::SETTING_DEBUG_HADESSHARECAPTURE);
+   // Submitted before any filesystem work so the readback grabs the current frame;
+   // the folder dialog (when the path is unset), naming, and write all run in the
+   // callback afterward, so none of them delay the capture.
+   auto handle =
+       captureService->Submit(spec,
+-                             [](const CaptureResult& result)
++                             [share](const CaptureResult& result)
+                              {
+                                if (!result.pixels)
+                                  return;
+@@ -321,14 +382,19 @@ void CScreenShot::TakeScreenshot(KODI::RENDERING::CAPTURE::CaptureContent conten
+                                  CLog::Log(LOGWARNING, "No screenshot path configured");
+                                  return;
+                                }
+-                               const std::string file = CUtil::GetNextFilename(
+-                                   URIUtils::AddFileToFolder(dir, "screenshot{:05}.png"), 65535);
++                               const std::string file = NextCaptureName(dir);
+                                if (file.empty())
+                                {
+-                                 CLog::Log(LOGWARNING, "Too many screen shots or invalid folder");
++                                 CLog::Log(LOGWARNING, "No free screenshot name or unreadable folder");
+                                  return;
+                                }
+                                CLog::Log(LOGDEBUG, "Saving screenshot {}", CURL::GetRedacted(file));
++                               if (share)
++                               {
++                                 if (WriteSharedScreenshot(result, file))
++                                   return;
++                                 CLog::Log(LOGWARNING, "Saving screenshot in its original format");
++                               }
+                                WriteCapture(result, file);
+                              });
+   handle->Detach();
+@@ -360,12 +426,11 @@ void CScreenShot::TakeScreenshotBoth()
+             CLog::Log(LOGWARNING, "No screenshot path configured");
+             return;
+           }
+-          *composite =
+-              CUtil::GetNextFilename(URIUtils::AddFileToFolder(dir, "screenshot{:05}.png"), 65535);
++          *composite = NextCaptureName(dir);
+         }
+         if (composite->empty())
+         {
+-          CLog::Log(LOGWARNING, "Too many screen shots or invalid folder");
++          CLog::Log(LOGWARNING, "No free screenshot name or unreadable folder");
+           return;
+         }
+         // derive the video name from the same NNNNN so the pair is obvious
+diff --git a/xbmc/utils/ScreenshotNumbers.h b/xbmc/utils/ScreenshotNumbers.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..385c1403fdde57b3ae7aab9cf34261cc41178be3
+--- /dev/null
++++ b/xbmc/utils/ScreenshotNumbers.h
+@@ -0,0 +1,73 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <bitset>
++#include <charconv>
++#include <cstddef>
++#include <optional>
++#include <string_view>
++
++namespace KODI::RENDERING::CAPTURE
++{
++//! A capture number stays occupied as long as any of its pictures remains.
++//! The folder can be on a network share. Scan its names once, without probing each file.
++class CScreenshotNumbers
++{
++public:
++  explicit CScreenshotNumbers(bool videoFrame) : m_videoFrame(videoFrame) {}
++
++  void Include(std::string_view name)
++  {
++    const std::string_view prefix = m_videoFrame ? "video" : "screenshot";
++    if (!Matches(name.substr(0, prefix.size()), prefix))
++      return;
++    name.remove_prefix(prefix.size());
++    if (name.size() < 9)
++      return;
++
++    unsigned int slot = 0;
++    const char* end = name.data() + 5;
++    const auto parsed = std::from_chars(name.data(), end, slot);
++    if (parsed.ec != std::errc{} || parsed.ptr != end || slot >= m_used.size())
++      return;
++
++    const auto suffix = name.substr(5);
++    if (Matches(suffix, ".png") || Matches(suffix, "-sdr.png") ||
++        (!m_videoFrame && (Matches(suffix, "-video.png") || Matches(suffix, "-video-sdr.png"))))
++      m_used.set(slot);
++  }
++
++  std::optional<unsigned int> Next() const
++  {
++    for (unsigned int i = 0; i < m_used.size(); ++i)
++      if (!m_used[i])
++        return i;
++    return std::nullopt;
++  }
++
++private:
++  // The same ASCII names can be returned in another case on a share.
++  static bool Matches(std::string_view name, std::string_view lower)
++  {
++    if (name.size() != lower.size())
++      return false;
++    for (std::size_t i = 0; i < name.size(); ++i)
++    {
++      const char ch = name[i];
++      if ((ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch) != lower[i])
++        return false;
++    }
++    return true;
++  }
++
++  const bool m_videoFrame;
++  std::bitset<65536> m_used;
++};
++} // namespace KODI::RENDERING::CAPTURE
+diff --git a/xbmc/video/VideoThumbLoader.cpp b/xbmc/video/VideoThumbLoader.cpp
+index 9d3fb18b893d2bf7e8ac4b63aa10fcd9ef20e6af..ec0b2ad82c2a4a425c3c784575d621682a5edb42 100644
+--- a/xbmc/video/VideoThumbLoader.cpp
++++ b/xbmc/video/VideoThumbLoader.cpp
+@@ -226,7 +226,7 @@ bool CVideoThumbLoader::LoadItemCached(CFileItem* pItem)
+   // items only get it if they have no art at all
+   const bool isLibraryItem = pItem->HasVideoInfoTag() && pItem->GetVideoInfoTag()->m_iDbId > -1 &&
+                              !pItem->GetVideoInfoTag()->m_type.empty();
+-  const bool hasNoArt = pItem->GetArt().empty();
++  const bool hasNoArt = !pItem->HasArt();
+   if (!isLibraryItem || hasNoArt)
+   {
+     std::vector<std::string> artTypes =
+@@ -574,7 +574,7 @@ bool CVideoThumbLoader::FillLibraryArt(CFileItem &item)
+     m_videoDatabase->Close();
+   }
+   item.SetProperty("libraryartfilled", true);
+-  return !item.GetArt().empty();
++  return item.HasArt();
+ }
+ 
+ bool CVideoThumbLoader::FillThumb(CFileItem &item)
+diff --git a/xbmc/video/tags/VideoTagLoaderPlugin.cpp b/xbmc/video/tags/VideoTagLoaderPlugin.cpp
+index 3bb50cf8491e7e2d134417a65c66214da31668cf..e00e14f65323a34b316aadc6be062031faf750e4 100644
+--- a/xbmc/video/tags/VideoTagLoaderPlugin.cpp
++++ b/xbmc/video/tags/VideoTagLoaderPlugin.cpp
+@@ -14,6 +14,7 @@
+ #include "filesystem/PluginDirectory.h"
+ 
+ #include <memory>
++#include <utility>
+ 
+ using namespace XFILE;
+ 
+@@ -25,9 +26,9 @@ CVideoTagLoaderPlugin::CVideoTagLoaderPlugin(const CFileItem& item, bool forceRe
+   // Preserve CFileItem video info and art to avoid info loss between creating VideoInfoTagLoaderFactory and calling Load()
+   if (m_item.HasVideoInfoTag())
+     m_tag = std::make_unique<CVideoInfoTag>(*m_item.GetVideoInfoTag());
+-  auto& art = item.GetArt();
++  auto art = item.GetArt();
+   if (!art.empty())
+-    m_art = std::make_unique<KODI::ART::Artwork>(art);
++    m_art = std::make_unique<KODI::ART::Artwork>(std::move(art));
+ }
+ 
+ bool CVideoTagLoaderPlugin::HasInfo() const
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index d39627c331ae479d3a20470516ff0ba7e382811f..df5c7cf92bedfef546f92087f550670d7a019048 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -20877,9 +20877,12 @@ bool CWinSystemGbmGLESContext::FillCaptureHdrMetadata(
+ #if defined(HAVE_DVBRIDGE)
+   if (HasCaptureFramebuffer() && !m_outputHandover.HeldHdr10Tunnel())
+   {
+-    if (!m_dvBridge || !m_dvBridge->GetPresentedDetail().valid)
++    // Both the video tap and the composite read before the page flip. The previous
++    // presentation may have different mastering data or no picture at all.
++    const auto* capture = m_dvFrame && m_dvBridge ? m_dvBridge->CaptureDetail() : nullptr;
++    if (!capture)
+       return false;
+-    const auto& d = m_dvBridge->GetPresentedDetail();
++    const auto& d = *capture;
+     const auto rational = [](double nits)
+     { return AVRational{static_cast<int>(std::lround(nits * 10000.0)), 10000}; };
+     AVMasteringDisplayMetadata display{};

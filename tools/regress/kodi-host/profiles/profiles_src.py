@@ -289,6 +289,10 @@ need(len(copy) == 1 and before == ['videoscreen.hadesdvcm40peak', 'videoscreen.h
      'videoscreen.hadespeakcopy' in reset_list('HADES_RESET_KEPT') and
      'setting->GetId() == SETTING_PEAK_COPY)\n    CopyPeak();' in act,
      'the copy of a peak brightness is a button under the peaks, expert, that the reset accounts for')
+win = body(read('xbmc/settings/windows/GUIWindowSettingsCategory.cpp'), 'void CGUIWindowSettingsCategory::OnClick(')
+need(0 <= win.find('CGUIDialogSettingsManagerBase::OnClick(pSettingControl);') < win.find('OfferPeak(setting->GetId());') and
+     win.find('setting->ToString() != before') >= 0 and 'OfferPeak' not in body(pk, 'void CProfilesSettings::OnSettingChanged('),
+     'the peak of another mode is offered by the window, once the setting has been written')
 
 # ---- the question of the button, the overview page
 vs = body(read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp'), 'void CGUIDialogVideoSettings::RestorePictureDefaults(')
@@ -298,8 +302,8 @@ need('home->GetProperty("hades.pic.profile").asString()' in vs and 'GetHadesStri
 
 
 def names_and_reasons(panel):
-    prefix = '$INFO[Window(Home).Property(hades.pic.reason),  ·  $ADDON[skin.estuary 52576]  ,]'
-    name = '$INFO[Window(Home).Property(hades.pic.profile),  ·  ,]'
+    prefix = '$INFO[Window(Home).Property(hades.pic.reason),    $ADDON[skin.estuary 52576]  ,]'
+    name = '$INFO[Window(Home).Property(hades.pic.profile),    ,]'
     changed = '$ADDON[skin.estuary 54448] $INFO[Window(Home).Property(hades.pic.changed)]'
     more = '+ $INFO[Window(Home).Property(hades.sum.more)] $ADDON[skin.estuary 52737]'
     plain = '$ADDON[skin.estuary 52576]  $INFO[Window(Home).Property(hades.pic.reason)]'
@@ -310,6 +314,11 @@ def names_and_reasons(panel):
 need('{"hades.pic.reason", ""}' in ws and
      'info["hades.pic.reason"] = KODI::SETTINGS::PROFILES::ProfileReason(*decision, word);' in ws,
      'the description uses the same decision and clears with the rest of the picture data')
+need('if (id != 413 && id != 66350) return EstuaryWord(id, english); '
+     'const auto& label = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id); '
+     'return label.empty() ? english : label; }; '
+     'info["hades.pic.reason"] = KODI::SETTINGS::PROFILES::ProfileReason(*decision, word);' in ' '.join(ws.split()),
+     'manual selection and preview use core translations while the rule uses the skin')
 
 
 def explanations(path):

@@ -22,19 +22,26 @@
  *  4. CDVMenus::LowLatencyWhite(): the GUI's white in Low-Latency within the display's peak.
  *  5. CDVMenusKeep (windowing/gbm/DVMenusKeep.h): the question for a signal that the menus were not kept in yet, and
  *     the bits of videoscreen.hadesdvmenuskept after each answer.
+ *  6. An SDR video that goes out in Dolby Vision by itself, with the menus in SDR and at any refresh rate
+ *     (windowing/gbm/DVSdrAlone.h, CDVMenus::Wanted()): when it is tried, how long the transport stays after it, what an
+ *     answer that is not yes takes back, what is told where the mode does not carry it, and in the model the changes of
+ *     the display for it and for the videos of a list.
  */
 #include "windowing/gbm/DVMenus.h"
 #include "windowing/gbm/DVMenusKeep.h"
 #include "windowing/gbm/DVModeMove.h"
+#include "windowing/gbm/DVSdrAlone.h"
 
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <vector>
 
 using KODI::WINDOWING::GBM::CDVMenus;
 using KODI::WINDOWING::GBM::CDVMenusKeep;
 using KODI::WINDOWING::GBM::CDVModeMove;
+using KODI::WINDOWING::GBM::CDVSdrAlone;
 using Why = CDVMenus::Why;
 
 static int g_failures = 0, g_checks = 0;
@@ -159,7 +166,8 @@ static void Decisions()
     s = Good();
     s.sdrVideo = true;
     s.setting = false;
-    Check(CDVMenus::Stays(s, false, false) == Why::SETTING, "the setting of the menus is told before that of SDR videos");
+    // (3.1: Wanted() is false with an SDR video only where both settings are off, and the menus' may never have been on)
+    Check(CDVMenus::Stays(s, false, false) == Why::SDR_OFF, "neither setting on during an SDR video: told of the SDR videos");
     s.setting = true;
     s.nativeOff = true;
     Check(CDVMenus::Stays(s, false, false) == Why::NATIVE_OFF, "... and native output turned off");
@@ -255,7 +263,11 @@ static void Moves()
     if (!s.menus)
     {
       all++;
-      same += CDVModeMove::Moves(s) == OldMoves(s);
+      // (an SDR video that goes out in Dolby Vision by itself takes the transport of a native one that ended as
+      // another native one does; without it, exactly what it was)
+      auto old = s;
+      old.nativeOpens = s.nativeOpens || (s.sdrOpens && s.endWaits);
+      same += CDVModeMove::Moves(s) == OldMoves(old);
     }
     // Hades: the output held in another signal than the one that the next video goes out in: never moved
     s.otherSignal = true;
@@ -269,6 +281,15 @@ static void Moves()
   s.captured = s.transportLive = s.joins = s.transportMode = true;
   s.menus = true;
   Check(CDVModeMove::Moves(s), "the menus move into another mode of the menus");
+  s.menusStay = false;
+  Check(!CDVModeMove::Moves(s), "... not where they are there for an SDR video alone, which is over");
+  s.videoOpens = s.sdrOpens = true;
+  Check(CDVModeMove::Moves(s), "... but into the mode of the next SDR video of a list");
+  s.sdrOpens = false;
+  s.nativeOpens = true;
+  Check(CDVModeMove::Moves(s), "... and into that of a native one");
+  s.videoOpens = s.nativeOpens = false;
+  s.menusStay = true;
   s.videoOpens = true;
   Check(!CDVModeMove::Moves(s), "... not into the mode of a video that does not go out natively");
   s.sdrOpens = true;
@@ -350,6 +371,7 @@ struct Model
   //! under the GUI, in the surface of the transport)
   bool sdrSetting = false, sdrTaken = true;
   bool carrying = false; //!< an SDR video goes out with the menus
+  bool over = false; //!< ... by itself (CDVSdrAlone), and it is over
   bool carried = false; //!< ... did, in this model
   //! the signal that a video would go out in now (NativeDVSignal()), and the one that native output holds the
   //! output in (the menus go out in the first, and a video takes the output from them only in the same one:
@@ -383,6 +405,7 @@ struct Model
   {
     menus = false;
     deferred = false;
+    over = false;
     if (!captured)
       return;
     if (!withMode && !movePending)
@@ -393,6 +416,11 @@ struct Model
   //! a frame of the GUI (PresentRender())
   void GuiFrame()
   {
+    if (menus && over && mode == gui && selected == gui && !needModeset)
+    {
+      EndDVBridge(false); // (no change of mode came: CDVSdrAlone::Waits() ends)
+      return;
+    }
     if (menus)
     {
       Commit(Out(heldDv));
@@ -430,10 +458,11 @@ struct Model
     s.endWaits = deferred;
     s.nativeOpens = nativeOpens;
     s.menus = menus;
+    s.menusStay = menusSetting || carrying;
     s.videoOpens = videoOpens;
     // (DVModeMoves(): the signal held is not the one of now; an SDR video that the menus carry, in their signal)
     s.otherSignal = captured && heldDv != now;
-    s.sdrOpens = menus && videoOpens && !nativeOpens && sdr && sdrSetting && heldDv == now;
+    s.sdrOpens = (menus || deferred) && videoOpens && !nativeOpens && sdr && sdrSetting && heldDv == now;
     if (CDVModeMove::Moves(s))
     {
       selected = res;
@@ -473,6 +502,22 @@ struct Model
       during = Out(heldDv);
       return;
     }
+    // an SDR video by itself (DVSdrBegins()): it takes the transport of the native one that ended, or starts its own
+    // with the change of mode that waits
+    if (!native && hdr == Signal::SDR && sdrSetting && sdrTaken && !menus && mode.size() &&
+        (captured ? (deferred || movePending) && heldDv == now : pending == Signal::SDR && signal == Signal::SDR))
+    {
+      menus = true;
+      deferred = false;
+      if (!captured)
+      {
+        captured = true;
+        heldDv = now;
+      }
+      Commit(Out(heldDv));
+      live = true;
+      movePending = false;
+    }
     // an SDR video that the menus carry (SetVideoOutput(): CDVMenus::CarriesSdr()): nothing changes
     CDVMenus::Sdr v;
     v.open = menus && sdrSetting;
@@ -484,6 +529,7 @@ struct Model
     if (CDVMenus::CarriesSdr(v))
     {
       carrying = carried = true;
+      over = false;
       during = Out(heldDv);
       return;
     }
@@ -520,17 +566,23 @@ struct Model
         EndDVBridge(false);
     }
     rendererNative = false;
+    over = carrying && !menusSetting; // (... or wait: CDVSdrAlone::Over())
     carrying = false; // (SetVideoOutput(nullptr): the menus go on alone)
     pending = Signal::SDR; // (an HDR video's end waits for the change of mode that follows: STOP)
   }
-  void PlayVideo(const std::string& rate, bool native, Signal hdr)
+  void PlayVideo(const std::string& rate, bool native, Signal hdr, bool last = true)
   {
     SetFullScreen(rate, true, native, hdr == Signal::SDR && !native);
     GuiFrame(); // the GUI while the video opens
     Configure(native, hdr);
+    // (DVSdrLook(): it went out in SDR, as another output had to leave first, and it can go out in Dolby Vision now)
+    if (!carrying && !native && hdr == Signal::SDR && sdrSetting && !captured && signal == Signal::SDR)
+      Configure(native, hdr);
     if (carrying)
       GuiFrame(); // a frame of the video with the menus
     UnInit();
+    if (!last)
+      return; // (another video of a list opens)
     SetFullScreen(gui, false, false, false);
     GuiFrame();
     GuiFrame();
@@ -565,6 +617,165 @@ static void Counts(bool setting, const char* what, const std::string& rate, bool
   std::printf("%s\n", line);
   Check(h == hdmi && p == picture && m.signal == end && m.mode == "M60" && m.carried == carried && m.during == during,
         line);
+}
+
+//! an SDR video in Dolby Vision by itself: the menus in SDR in the mode gui, and the videos one after another
+//! ("S24": SDR at 24 Hz; "D60": native Dolby Vision at 60 Hz; "H24": HDR10 at 24 Hz)
+static void Alone(const char* gui, const std::vector<std::string>& videos, int hdmi, int picture, bool taken = true)
+{
+  Model m;
+  m.sdrSetting = true;
+  m.sdrTaken = taken;
+  m.gui = m.mode = m.selected = gui;
+  m.GuiFrame();
+  std::string what = gui, out;
+  for (size_t n = 0; n < videos.size(); n++)
+  {
+    const auto& v = videos[n];
+    m.PlayVideo("M" + v.substr(1), v[0] == 'D', v[0] == 'H' ? Signal::HDR10 : v[0] == 'D' ? Signal::DV : Signal::SDR,
+                n + 1 == videos.size());
+    what += " " + v;
+    out += std::string(n ? ", " : "") + Name(m.during);
+    const Signal wanted = v[0] == 'H' ? Signal::HDR10 : v[0] == 'S' && !taken ? Signal::SDR : Signal::DV;
+    Check(m.during == wanted, "SDR menus at " + what + ": the last video goes out in " + Name(m.during));
+  }
+  char line[320];
+  std::snprintf(line, sizeof(line), "SDR menus at %-24s: %d HDMI change(s), %d of the picture mode (expected %d, %d), videos in %s%s",
+                what.c_str(), m.hdmiChanges, m.pictureChanges, hdmi, picture, out.c_str(),
+                m.signal == Signal::SDR && m.mode == gui && !m.captured ? "" : " - NOT BACK");
+  std::printf("%s\n", line);
+  Check(m.hdmiChanges == hdmi && m.pictureChanges == picture && m.signal == Signal::SDR && m.mode == gui && !m.captured, line);
+}
+
+// --- an SDR video by itself: what is decided (CDVSdrAlone, CDVMenus::Wanted(), CDVMenusKeep)
+static void SdrAlone()
+{
+  using K = CDVMenusKeep;
+  // whether anything wants the transport
+  for (int m = 0; m < 16; m++)
+  {
+    const bool menus = m & 1, video = m & 2, setting = m & 4, waits = m & 8;
+    Check(CDVMenus::Wanted(menus, video, setting, waits) == (menus || waits || (video && setting)),
+          "Wanted(): the menus, an SDR video whose setting is on, or one that is over and waits (" + std::to_string(m) + ")");
+  }
+  // why it ends, each with its own words
+  auto s = Good();
+  s.setting = false;
+  s.sdrVideo = true;
+  Check(CDVMenus::Stays(s, false, false) == Why::SDR_OFF, "its setting turned off during the video");
+  s.sdrVideo = false;
+  s.sdrEnded = true;
+  Check(CDVMenus::Stays(s, false, false) == Why::SDR_ENDED, "the video over, and the menus not in Dolby Vision");
+  s.sdrEnded = false;
+  Check(CDVMenus::Stays(s, false, false) == Why::SETTING, "the menus' setting turned off, with no SDR video");
+  Check(*CDVMenus::Text(Why::SDR_ENDED) && std::string(CDVMenus::Text(Why::SDR_ENDED)) != CDVMenus::Text(Why::SDR_OFF),
+        "the end of the video has its own line in the log");
+
+  // which videos it is tried in
+  CDVSdrAlone a;
+  Check(!a.MayStart(0) && a.MayStart(7), "it may start for a video, not for none");
+  Check(!a.Ready(7), "nothing is ready before it is looked at");
+  a.SetReady(7);
+  Check(a.Ready(7) && !a.Ready(8) && !a.Ready(0), "ready for the video looked at, not for another");
+  Check(!a.Configured(7) && !a.Ready(7), "the renderer configured: looked at again first");
+  a.Declined(7);
+  a.SetReady(7);
+  Check(!a.MayStart(7) && !a.Ready(7) && a.MayStart(8), "one that ended it is not asked again, and the next is");
+  a.Allowed(7);
+  a.SetReady(7);
+  Check(a.MayStart(7) && a.Ready(7), "... until the user asks for it");
+  a.SetReady(0);
+  Check(!a.Ready(7) && !a.Ready(0), "no longer ready");
+  // configured again and again without starting: given up
+  CDVSdrAlone t;
+  unsigned int tried = 0;
+  for (bool given = false; !given && tried < 20; tried++)
+  {
+    t.SetReady(9);
+    given = t.Configured(9);
+  }
+  Check(tried == CDVSdrAlone::TRIES + 1 && !t.MayStart(9), "an output that does not start it is given up in " +
+                                                               std::to_string(tried) + " configurations");
+  t.SetReady(10);
+  Check(!t.Configured(10) && t.MayStart(10), "... for that video only");
+  for (int n = 0; n < 20; n++)
+  {
+    t.SetReady(11);
+    Check(!t.Configured(11), "one that starts each time is never given up");
+    t.Carries();
+  }
+  Check(!t.Configured(11) && t.MayStart(11), "a configuration that nobody asked for does not count");
+  // how long the transport stays
+  CDVSdrAlone w;
+  Check(!w.IsOver() && !w.Waits(0, false) && !w.Waits(0, true), "nothing waits before a video");
+  w.Over(10000);
+  Check(w.IsOver() && w.Waits(10000 + CDVSdrAlone::END_MS - 1, false) && !w.Waits(10000 + CDVSdrAlone::END_MS, false),
+        "after the last video, a moment for the change of mode");
+  Check(w.Waits(10000 + CDVSdrAlone::NEXT_MS - 1, true) && !w.Waits(10000 + CDVSdrAlone::NEXT_MS, true),
+        "... longer while another one opens, and not for ever");
+  Check(CDVSdrAlone::END_MS >= 1000 && CDVSdrAlone::END_MS < CDVSdrAlone::NEXT_MS, "... in that order");
+  w.Carries();
+  Check(!w.IsOver() && !w.Waits(10001, true), "the next SDR video: nothing waits");
+  w.Over(20000);
+  w.GivenBack();
+  Check(!w.IsOver() && !w.Waits(20001, true), "the ordinary output back: nothing waits");
+
+  // the bits of the setting: the signals, and the mark
+  const int S = K::STANDARD, L = K::LOW_LATENCY, B = K::HDMI14B;
+  Check((K::SDR_ALONE & K::MASK_MAX) == 0 && K::VALUE_MAX == 127, "the mark is none of the bits of the signals");
+  bool bits = true, before = true;
+  for (int v = 0; v <= K::VALUE_MAX; v++)
+  {
+    bits = bits && K::SignalsOf(v) == (v & 119) && K::SignalsOf(K::WithSignals(v, L)) == L &&
+           (K::WithSignals(v, L) & K::SDR_ALONE) == (v & K::SDR_ALONE);
+    for (int m = 0; m < 4; m++)
+      before = before && K::LeftOnBefore(m & 1, m & 2, v) == ((m & 1) && !(m & 2) && !(v & 8));
+  }
+  Check(bits, "the signals and the mark do not touch each other, at every value");
+  Check(before, "LeftOnBefore(): on without the menus, and never seen on by this build, at every value");
+  Check(K::LeftOnBefore(true, false, 1) && !K::LeftOnBefore(true, true, 1) && !K::LeftOnBefore(false, false, 1) &&
+            !K::LeftOnBefore(true, false, 9),
+        "an earlier build's setting that did nothing is turned off, once");
+
+  // what an answer that is not yes takes back
+  const auto is = [](const K::NotKept& n, bool menus, bool sdr, bool signal)
+  { return n.menus == menus && n.sdrVideos == sdr && n.signal == signal; };
+  Check(is(K::WhenNotKept(true, false, false, 0), true, false, false), "the menus just turned on: they go off");
+  Check(is(K::WhenNotKept(true, false, true, 0), true, true, false),
+        "... over an SDR video that goes out in it: both go off, so that what is on the screen ends");
+  Check(is(K::WhenNotKept(false, true, true, 0), false, true, false), "the first SDR video by itself: its setting goes off");
+  Check(is(K::WhenNotKept(false, true, false, 0), false, true, false), "... also where it ended as the question was open");
+  Check(is(K::WhenNotKept(false, true, true, L << K::REFUSED_SHIFT), false, true, false),
+        "... and where only another signal was refused");
+  Check(is(K::WhenNotKept(false, true, true, S), false, false, true) &&
+            is(K::WhenNotKept(true, true, true, 0), false, false, true) &&
+            is(K::WhenNotKept(true, true, false, S | B), false, false, true),
+        "a new signal, with others kept or the menus on: not in that signal only");
+  bool ends = true;
+  for (int m = 0; m < 8; m++)
+    for (int mask = 0; mask <= K::MASK_MAX; mask++)
+    {
+      const auto n = K::WhenNotKept(m & 1, m & 2, m & 4, mask & K::MASK_MAX);
+      ends = ends && (n.signal || n.sdrVideos || !(m & 4)) && (n.signal || n.menus || !(m & 1));
+    }
+  Check(ends, "WhenNotKept(): whatever goes out in Dolby Vision ends, at every value: a black screen never stays");
+
+  // what is told as a setting is turned on
+  using N = K::Notice;
+  for (const char* rate : {"refresh", "noratemode", "mode"})
+  {
+    Check(K::NoticeOf(false, false, rate, false) == N::MODE && K::NoticeOf(false, false, rate, true) == N::MODE,
+          std::string("the menus in a rate that does not carry it: the mode, ") + rate);
+    Check(K::NoticeOf(true, false, rate, true) == N::REFRESH,
+          std::string("the SDR videos, and the rate is fixed: \"Adjust display refresh rate\", ") + rate);
+    Check(K::NoticeOf(true, false, rate, false) == N::NONE,
+          std::string("the SDR videos, each with its own rate: nothing, ") + rate);
+  }
+  Check(K::NoticeOf(false, true, "", false) == N::MODE && K::NoticeOf(true, true, "", true) == N::MODE,
+        "a size that does not carry it: the mode");
+  for (const char* other : {"", "nodv", "settings", "link", "driver"})
+    Check(K::NoticeOf(false, false, other, true) == N::NONE && K::NoticeOf(true, false, other, true) == N::NONE,
+          std::string("nothing about the mode where something else keeps it away: ") + other);
 }
 
 // --- the GUI's white in Low-Latency (CDVMenus::LowLatencyWhite())
@@ -714,6 +925,7 @@ int main()
   Moves();
   LowLatencyWhite();
   Keep();
+  SdrAlone();
   std::printf("changes of the display for one video played from the menus (GUI at 2160p60):\n");
   // a native Dolby Vision video
   Counts(false, "Dolby Vision at 23.976 Hz", "M24", true, Signal::DV, 2, 2);
@@ -735,7 +947,21 @@ int main()
   // ... nothing else changes: HDR10, native Dolby Vision, and SDR menus
   Counts(true, "HDR10 at 23.976 Hz", "M24", false, Signal::HDR10, 4, 4, true);
   Counts(true, "Dolby Vision at 23.976 Hz", "M24", true, Signal::DV, 2, 0, true);
-  Counts(false, "SDR at 23.976 Hz", "M24", false, Signal::SDR, 2, 0, true);
+  // ... but, with SDR menus, an SDR video that goes out in Dolby Vision by itself: its two changes of mode carry the
+  // signal; the menus come back as they were, at any refresh rate, and the videos of a list go on in it
+  Counts(false, "SDR at 23.976 Hz", "M24", false, Signal::SDR, 2, 2, true, true, true);
+  Counts(false, "SDR at 23.976 Hz, not taken", "M24", false, Signal::SDR, 2, 0, true, false, false);
+  Alone("M120", {"S24"}, 2, 2);
+  Alone("M120", {"S60"}, 2, 2);
+  Alone("M60", {"S60"}, 2, 2);
+  Alone("M120", {"S24", "S24", "S60"}, 3, 2);
+  Alone("M120", {"S24", "D24", "S24"}, 2, 2);
+  Alone("M120", {"D24", "S60"}, 3, 2);
+  Alone("M120", {"S24", "D60"}, 3, 2);
+  Alone("M120", {"D24"}, 2, 2);
+  Alone("M120", {"H24"}, 2, 2);
+  Alone("M120", {"S24", "H24", "S24"}, 6, 6);
+  Alone("M120", {"S24", "S60"}, 3, 0, false);
   // the menus in Dolby Vision Low-Latency (a display that takes only it, or the settings): the same as Standard
   const Dv LL = Dv::LOW_LATENCY, B14 = Dv::HDMI14B, STD = Dv::STANDARD;
   Counts(false, "Dolby Vision at 23.976 Hz, Low-Latency", "M24", true, Signal::DV, 2, 2, false, true, false, LL, LL);
@@ -759,8 +985,9 @@ int main()
   Counts(true, "Dolby Vision at 60 Hz, LL to Standard", "M60", true, Signal::DV, 2, 2, false, true, false, LL, STD);
   Counts(true, "Dolby Vision at 60 Hz, Standard to 1.4b", "M60", true, Signal::DV, 2, 2, false, true, false, STD,
          B14);
-  Counts(true, "SDR at 23.976 Hz, Standard to LL", "M24", false, Signal::SDR, 3, 2, true, true, false, STD, LL);
-  Counts(true, "SDR at 60 Hz, Standard to LL", "M60", false, Signal::SDR, 2, 2, true, true, false, STD, LL);
+  // (an SDR video starts Dolby Vision again by itself, in its own signal: with its change of mode, or a moment later)
+  Counts(true, "SDR at 23.976 Hz, Standard to LL", "M24", false, Signal::SDR, 3, 2, true, true, true, STD, LL);
+  Counts(true, "SDR at 60 Hz, Standard to LL", "M60", false, Signal::SDR, 2, 2, true, true, true, STD, LL);
   std::printf("%s: %d checks, %d failed\n", g_failures ? "FAILED" : "ALL PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

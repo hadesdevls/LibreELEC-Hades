@@ -181,13 +181,14 @@ STEPS = [
      'notification', 'draw'),
     ('fullscreenvideo', '', 'fullscreenvideo', 'play draw'),
     ('videoosd', W % 'videoosd', 'videoosd', 'play'),
-    ('playercontrols', W % 'playercontrols', 'playercontrols', 'play'),
+    ('playercontrols', [home, W % 'playercontrols'], 'playercontrols', 'play'),
     ('playerprocessinfo', 'Action(PlayerProcessInfo)', 'playerprocessinfo', 'play draw'),
     ('hadesplayerinfo', W % 'hadesplayerinfo', 'hadesplayerinfo', 'play draw'),
     ('osdvideosettings', W % 'osdvideosettings', 'osdvideosettings', 'play'),
     ('osdaudiosettings', W % 'osdaudiosettings', 'osdaudiosettings', 'play'),
     ('osdsubtitlesettings', W % 'osdsubtitlesettings', 'osdsubtitlesettings', 'play'),
     ('hadesprojector', W % 'hadesprojector', 'hadesprojector', 'play'),
+    ('hadestv', W % 'hadestv', 'hadestv', 'play'),
     ('dialogselectvideo', W % 'dialogselectvideo', 'dialogselectvideo', 'play'),
     ('dialogselectaudio', W % 'dialogselectaudio', 'dialogselectaudio', 'play'),
     ('dialogselectsubtitle', W % 'dialogselectsubtitle', 'dialogselectsubtitle', 'play'),
@@ -296,9 +297,26 @@ def walk(skin, name, how, window, flags):
             elif command:
                 do(command, 0 if isinstance(how, str) else 1200)
     shown = 'Window.IsActive(%s)' % window if 'draw' not in flags else 'Window.IsVisible(%s)' % window
+    if window == 'playercontrols':
+        # Both skins close this dialog over full-screen video. It belongs
+        # over Home with playback continuing in the background.
+        shown += ' + Player.HasVideo + Window.IsActive(home) + Window.IsModalDialogTopmost(playercontrols)'
     opened = wait(shown, 8)
     xbmc.sleep(1200)
+    if window == 'playercontrols':
+        opened = opened and xbmc.getCondVisibility(shown)
     before = focus()
+    # With no service both skins can lose focus. Compare Hades to the
+    # available actions, even when the reference has the same problem.
+    if skin == 'skin.hades' and window == 'subtitlesearch':
+        services = xbmc.getInfoLabel('Container(150).NumItems')
+        search = xbmc.getCondVisibility('Control.IsVisible(160)')
+        close = xbmc.getCondVisibility('Control.IsVisible(161)')
+        notice = xbmc.getCondVisibility('Control.IsVisible(130)')
+        tracks = xbmc.getCondVisibility('VideoPlayer.HasSubtitles')
+        if (not services.isdecimal() or search != (int(services) > 0) or close == search
+                or (close and before != '161') or notice != tracks):
+            say(error=skin + ': subtitle actions must match the services and tracks')
     do('TakeScreenshot(/storage/shots/%s/%s.png)' % (skin, name), 1500)
     lost = left = back = 0
     keys = []
@@ -322,6 +340,14 @@ def walk(skin, name, how, window, flags):
         if back == 0 and not xbmc.getCondVisibility(shown):
             back = 1
     say(skin=skin, step=name, open=opened, focus=before, keys=keys, lost=lost, left=left, back=back)
+    if skin == 'skin.hades' and window == 'subtitlesearch':
+        if not opened or not before or lost or left or len(keys) != len(KEYS) or back != 1:
+            say(error=skin + ': subtitle search must keep focus and close with one Back')
+    if window == 'playercontrols':
+        closed = 'Player.HasVideo + Window.IsActive(home) + !Window.IsActive(playercontrols)'
+        if (not opened or not before or lost or left or len(keys) != len(KEYS) or back != 1
+                or not xbmc.getCondVisibility(closed)):
+            say(error=skin + ': player controls must keep focus and return to Home with video playing')
     if thread:
         do('Dialog.Close(all,true)', 300)
         thread.join(5)
@@ -339,10 +365,14 @@ try:
     library()
     for skin in SKINS:
         os.makedirs('/storage/shots/' + skin, exist_ok=True)
-        if not change(skin):
-            continue
-        for step in STEPS:
-            walk(skin, *step)
+        xbmc.log('hades-walk-phase: %s <changing>' % skin, xbmc.LOGINFO)
+        try:
+            if not change(skin):
+                continue
+            for step in STEPS:
+                walk(skin, *step)
+        finally:
+            xbmc.log('hades-walk-phase: %s <after>' % skin, xbmc.LOGINFO)
         do('Dialog.Close(all,true)', 300)
         do('PlayerControl(Stop)', 2500)
         home()

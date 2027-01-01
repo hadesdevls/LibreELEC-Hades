@@ -1,0 +1,1426 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:52:49 +0000
+Subject: [PATCH] GUI: lay text out again when it has to be, with the right
+ edges
+
+Texts kept their old measures after a change of resolution, of the shape
+of the screen or of the large letters, and could be cut. They are laid
+out again. Text over HDR has no dark edges, one that scrolls by itself
+begins at its top each time that its window opens, and a time of the TV
+guide is drawn only where it fits whole.
+
+An OK that a list has used no longer goes on to the disc menu that it
+opened. Text that has not changed is drawn with less work.
+---
+ system/shaders/GL/1.5/gl_gui_composite.frag   | 16 ++--
+ .../shaders/GLES/2.0/gles_gui_composite.frag  |  9 +-
+ tools/dvbridge/dvbridge_source.c              |  8 +-
+ tools/dvbridge/pack_gles300.frag              |  8 +-
+ xbmc/GUIInfoManager.cpp                       | 17 ++--
+ xbmc/GUIInfoManager.h                         |  2 +-
+ xbmc/application/Application.cpp              | 26 ++++--
+ xbmc/application/Application.h                |  5 +-
+ xbmc/application/VideoPasses.h                | 57 ++++++++++++
+ xbmc/guilib/GUIControlFactory.cpp             |  8 +-
+ xbmc/guilib/GUIFont.h                         |  9 ++
+ xbmc/guilib/GUIFontManager.cpp                |  1 +
+ xbmc/guilib/GUIFontTTF.cpp                    | 77 ++++++++--------
+ xbmc/guilib/GUIFontTTF.h                      |  2 -
+ xbmc/guilib/GUIHadesRoomControl.cpp           |  5 +-
+ xbmc/guilib/GUILabel.h                        | 25 +++---
+ xbmc/guilib/GUIListItemLayout.cpp             | 17 ++++
+ xbmc/guilib/GUIListItemLayout.h               |  2 +
+ xbmc/guilib/GUIListLabel.cpp                  |  2 +-
+ xbmc/guilib/GUITextBox.cpp                    | 23 ++++-
+ xbmc/guilib/GUITextBox.dox                    |  2 +-
+ xbmc/guilib/GUITextLayout.cpp                 | 13 ++-
+ xbmc/guilib/GUITextLayout.h                   | 11 ++-
+ xbmc/guilib/GUIWindow.cpp                     | 21 +++--
+ xbmc/guilib/TextureManager.cpp                | 87 ++++++++++---------
+ xbmc/guilib/TextureManager.h                  |  7 ++
+ xbmc/guilib/test/TestGUILabel.cpp             | 22 +++++
+ xbmc/guilib/test/TestGUITextBox.cpp           | 35 ++++++++
+ xbmc/interfaces/info/SkinVariable.cpp         | 10 +--
+ xbmc/interfaces/legacy/Window.cpp             | 15 +++-
+ xbmc/pvr/guilib/GUIEPGGridContainer.cpp       | 57 +++++-------
+ xbmc/windows/GUIMediaWindow.cpp               |  7 +-
+ 32 files changed, 408 insertions(+), 198 deletions(-)
+
+diff --git a/system/shaders/GL/1.5/gl_gui_composite.frag b/system/shaders/GL/1.5/gl_gui_composite.frag
+index 9da395ffc7276d4a7d5752d7132f1822612a7ede..a72ac59eacd38de16f37963060d7754bc88508fd 100644
+--- a/system/shaders/GL/1.5/gl_gui_composite.frag
++++ b/system/shaders/GL/1.5/gl_gui_composite.frag
+@@ -24,9 +24,9 @@ const float ST2084_c3 = 18.6875;            // 2392/4096 * 32
+ 
+ // BT.709 -> BT.2020 color space conversion matrix (applied in linear light)
+ const mat3 bt709_to_bt2020 = mat3(
+-  0.6274,  0.0691,  0.0164,
+-  0.3293,  0.9195,  0.0880,
+-  0.0433,  0.0114,  0.8956
++  0.627403896, 0.069097289, 0.016391439,
++  0.329283038, 0.919540395, 0.088013308,
++  0.043313066, 0.011362316, 0.895595253
+ );
+ 
+ vec3 forwardPQ(vec3 L)
+@@ -45,10 +45,14 @@ void main()
+   if (gui.a == 0.0)
+     discard;
+ 
++  // Recover the color before changing transfer functions. The GUI buffer
++  // already contains RGB times coverage. Only the blend should fade it.
++  vec3 colour = clamp(gui.rgb / gui.a, 0.0, 1.0);
++
+   // sRGB -> linear (IEC 61966-2-1 piecewise EOTF)
+-  vec3 linear = mix(gui.rgb / 12.92,
+-                    pow((gui.rgb + 0.055) / 1.055, vec3(2.4)),
+-                    step(0.04045, gui.rgb));
++  vec3 linear = mix(colour / 12.92,
++                    pow((colour + 0.055) / 1.055, vec3(2.4)),
++                    step(0.04045, colour));
+ 
+   // BT.709 -> BT.2020 gamut mapping
+   linear = bt709_to_bt2020 * linear;
+diff --git a/system/shaders/GLES/2.0/gles_gui_composite.frag b/system/shaders/GLES/2.0/gles_gui_composite.frag
+index ee80f1a08fbeecab9c0140aa711c62cbfb8a7509..960fa49038dc95abfc330b082313364329ebac1a 100644
+--- a/system/shaders/GLES/2.0/gles_gui_composite.frag
++++ b/system/shaders/GLES/2.0/gles_gui_composite.frag
+@@ -112,13 +112,16 @@ void main()
+   if (gui.a == 0.0)
+     discard;
+ 
++  // Recover the color before changing transfer functions. The GUI buffer
++  // already contains RGB times coverage. Only the blend should fade it.
++  vec3 colour = clamp(gui.rgb / gui.a, 0.0, 1.0);
++
+ #if defined(KODI_GUI_EXACT)
+   // Hades: SDR of BT.2020 primaries (ITU-R BT.2087 case #1): the colour of the GUI, which the FBO
+   // holds premultiplied by its coverage, to linear light by the EOTF of ITU-R BT.1886 (2.40), to
+   // BT.2020 (or to DCI-P3 (D65)), and back; mixed over the picture by its coverage, as Kodi mixes the GUI in SDR
+   if (u_sdrWide > 0.5)
+   {
+-    vec3 colour = clamp(gui.rgb / gui.a, 0.0, 1.0);
+     vec3 light = pow(colour, vec3(2.4));
+     if (u_sdrWide > 1.5)
+       light = bt709_to_p3_d65 * light;
+@@ -132,12 +135,12 @@ void main()
+     return;
+   }
+ 
+-  vec3 linear = guiToLinear(clamp(gui.rgb, 0.0, 1.0));
++  vec3 linear = guiToLinear(colour);
+   if (u_ootfGamma > 0.0)
+     linear *= u_hlgWhite;
+ #else
+   // GUI -> linear via LUT (Hades: its tone curve, replaces inline pow)
+-  vec3 lutCoord = (clamp(gui.rgb, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
++  vec3 lutCoord = (colour * 255.0 + 0.5) / 256.0;
+   vec3 linear = vec3(
+     texture2D(u_lutDegamma, vec2(lutCoord.r, 0.5)).r,
+     texture2D(u_lutDegamma, vec2(lutCoord.g, 0.5)).r,
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index c9baf78721b7843b9d7af3a10361b619dd1b2fa0..6e6cd6fe57c6feeaad225c88917cbf53983b9eec 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -1308,8 +1308,10 @@ static const char PACK_ROWS_FEW[] = PACK_OWN_FROM("isampler2D",
+     "{\n"                                                                                         \
+     "    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));\n"   \
+     "}\n"                                                                                         \
+-    "vec3 gui_to_linear(vec3 c)\n"                                                                \
++    "vec3 gui_to_linear(vec4 g)\n"                                                                \
+     "{\n"                                                                                         \
++    "    // A clear lane can share a quad with a covered one.\n"                                  \
++    "    vec3 c = clamp(g.rgb / (g.a > 0.0 ? g.a : 1.0), 0.0, 1.0);\n"                            \
+     "    return gui_gamma > 0.0 ? pow(c, vec3(gui_gamma)) : srgb_to_linear(c);\n"                  \
+     "}\n"                                                                                         \
+     "vec3 gui_pq(vec3 l)\n"                                                                       \
+@@ -1333,7 +1335,7 @@ static const char PACK_ROWS_FEW[] = PACK_OWN_FROM("isampler2D",
+      * pixels too.) */                                                                            \
+     "    vec3 colour = all(equal(g.rgb, vec3(0.0)))\n"                                             \
+     "        ? vec3(gui_pq(vec3(g.r)).x)\n"                                                        \
+-    "        : gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(g.rgb, 0.0, 1.0))) * gui_peak);\n"    \
++    "        : gui_pq((bt709_to_bt2020 * gui_to_linear(g)) * gui_peak);\n"                        \
+     "    float a = g.a * g.a;\n"                                                                  \
+     /* (Hades: opaque, a = 1: the picture under it times 1 - a = 0 is nothing; not read) */       \
+     "    if (a == 1.0)\n"                                                                          \
+@@ -1354,7 +1356,7 @@ static const char PACK_ROWS_FEW[] = PACK_OWN_FROM("isampler2D",
+     "        if (black)\n"                                                                        \
+     "            colour = vec3(gui_pq(vec3(g.r)).x);\n"                                           \
+     "        else\n"                                                                              \
+-    "            colour = gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(g.rgb, 0.0, 1.0))) * gui_peak);\n" \
++    "            colour = gui_pq((bt709_to_bt2020 * gui_to_linear(g)) * gui_peak);\n"             \
+     "        float a = g.a * g.a;\n"                                                              \
+     "        bool opaque = quad_all(a == 1.0);\n"                                                 \
+     "        vec4 mixed;\n"                                                                       \
+diff --git a/tools/dvbridge/pack_gles300.frag b/tools/dvbridge/pack_gles300.frag
+index 30c30a666199dc7023ef4f2829c7c1d572f3fc28..3571ae914ec8fa25899ba0816c32b4bca22d448c 100644
+--- a/tools/dvbridge/pack_gles300.frag
++++ b/tools/dvbridge/pack_gles300.frag
+@@ -115,8 +115,10 @@ vec3 srgb_to_linear(vec3 c)
+     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+ }
+ 
+-vec3 gui_to_linear(vec3 c)
++vec3 gui_to_linear(vec4 g)
+ {
++    // A clear lane can share a quad with a covered one.
++    vec3 c = clamp(g.rgb / (g.a > 0.0 ? g.a : 1.0), 0.0, 1.0);
+     return gui_gamma > 0.0 ? pow(c, vec3(gui_gamma)) : srgb_to_linear(c);
+ }
+ 
+@@ -145,7 +147,7 @@ vec3 picture_alone(ivec2 p)
+     // white leave exactly +0: its PQ signal made once, from the texel's red)
+     vec3 colour = all(equal(g.rgb, vec3(0.0)))
+         ? vec3(gui_pq(vec3(g.r)).x)
+-        : gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(g.rgb, 0.0, 1.0))) * gui_peak);
++        : gui_pq((bt709_to_bt2020 * gui_to_linear(g)) * gui_peak);
+     float a = g.a * g.a;
+     // (opaque, a = 1: the picture under it times 1 - a = 0 is nothing; not read)
+     if (a == 1.0)
+@@ -193,7 +195,7 @@ vec3 picture_at(ivec2 p)
+         if (black)
+             colour = vec3(gui_pq(vec3(g.r)).x);
+         else
+-            colour = gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(g.rgb, 0.0, 1.0))) * gui_peak);
++            colour = gui_pq((bt709_to_bt2020 * gui_to_linear(g)) * gui_peak);
+         float a = g.a * g.a;
+         if (quad_all(a == 1.0)) {
+             r = colour;
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index fb26971cd714ad7baebade0fd7bcc26c4b53d25b..e763b3cecab810f5b9f4358788884bb8c8f3a7cf 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -13406,8 +13406,7 @@ int CGUIInfoManager::RegisterSkinVariableString(const CSkinVariableString* info)
+     return 0;
+ 
+   std::unique_lock lock(m_critInfo);
+-  m_skinVariableStrings.emplace_back(*info);
+-  delete info;
++  m_skinVariableStrings.emplace_back(info);
+   return CONDITIONAL_LABEL_START + m_skinVariableStrings.size() - 1;
+ }
+ 
+@@ -13415,11 +13414,11 @@ int CGUIInfoManager::TranslateSkinVariableString(const std::string& name, int co
+ {
+   std::unique_lock lock(m_critInfo);
+ 
+-  for (std::vector<CSkinVariableString>::const_iterator it = m_skinVariableStrings.begin();
+-       it != m_skinVariableStrings.end(); ++it)
++  for (size_t index = 0; index < m_skinVariableStrings.size(); ++index)
+   {
+-    if (StringUtils::EqualsNoCase(it->GetName(), name) && it->GetContext() == context)
+-      return it - m_skinVariableStrings.begin() + CONDITIONAL_LABEL_START;
++    const auto& variable = m_skinVariableStrings[index];
++    if (variable->GetContext() == context && StringUtils::EqualsNoCase(variable->GetName(), name))
++      return CONDITIONAL_LABEL_START + index;
+   }
+   return 0;
+ }
+@@ -13431,7 +13430,7 @@ std::string CGUIInfoManager::GetSkinVariableString(int info,
+ {
+   info -= CONDITIONAL_LABEL_START;
+ 
+-  std::optional<CSkinVariableString> variable;
++  std::shared_ptr<const CSkinVariableString> variable;
+   {
+     std::unique_lock lock(m_critInfo);
+     if (info < 0 || info >= static_cast<int>(m_skinVariableStrings.size()))
+@@ -13440,8 +13439,8 @@ std::string CGUIInfoManager::GetSkinVariableString(int info,
+     variable = m_skinVariableStrings[info];
+   }
+ 
+-  // Evaluated on the copy, with the lock let go. A skin variable may hold
+-  // another, so this reaches back into the manager before it returns.
++  // Keep this definition alive across a skin reload. Nested variables may
++  // call back into the manager, so evaluate outside the registry lock.
+   return variable->GetValue(contextWindow, preferImage, item);
+ }
+ 
+diff --git a/xbmc/GUIInfoManager.h b/xbmc/GUIInfoManager.h
+index a70e9f05c5969bcb1d66ff27baf0c5e1ba31becf..a8987dcdb2e3e2d3c54047e3e8d466bb41f1e94a 100644
+--- a/xbmc/GUIInfoManager.h
++++ b/xbmc/GUIInfoManager.h
+@@ -313,7 +313,7 @@ private:
+ 
+   INFOBOOLTYPE m_bools{&CGUIInfoManager::InfoBoolComparator};
+   unsigned int m_refreshCounter = 0;
+-  std::vector<INFO::CSkinVariableString> m_skinVariableStrings;
++  std::vector<std::shared_ptr<const INFO::CSkinVariableString>> m_skinVariableStrings;
+ 
+   mutable CCriticalSection m_critInfo;
+ 
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index a0c0b6f369e50d25b3f6985f4f65b275644d9e67..d4c2b1de641bf246de0808230b395546006d69ae 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -174,7 +174,6 @@
+ #include "utils/ModeChangeTime.h"
+ #include "utils/log.h"
+ #include "video/HadesScenes.h"
+-#include "video/windows/GUIWindowFullScreen.h"
+ #include "video/PlayerController.h"
+ #include "video/VideoLibraryQueue.h"
+ #include "video/dialogs/GUIDialogVideoBookmarks.h"
+@@ -1089,7 +1088,10 @@ void CApplication::Render()
+                                                        appPlayer->IsRenderingVideoLayer());
+ 
+   if (guiWillRender && hasRendered)
++  {
++    m_guiSubmitted = true;
+     CServiceBroker::GetInputManager().OnGuiPresented();
++  }
+ 
+   // Hades: ... and now that the first display has its frame, the menus for the second one
+   if (filmAlone)
+@@ -2037,7 +2039,8 @@ void CApplication::CountPassForFluency(std::chrono::steady_clock::time_point now
+                                        std::chrono::steady_clock::duration took,
+                                        long long processMs,
+                                        long long frameMoveMs,
+-                                       long long renderMs)
++                                       long long renderMs,
++                                       long long modeChangeMs)
+ {
+   ReportFluency(now);
+   // Hades: a pass of more than 1.5 refresh periods while a video plays is a refresh that the loop
+@@ -2047,7 +2050,10 @@ void CApplication::CountPassForFluency(std::chrono::steady_clock::time_point now
+   const float fps = winSystem ? winSystem->GetGfxContext().GetFPS() : 0.0f;
+   const double periodMs = fps > 0.0f ? 1000.0 / static_cast<double>(fps) : 0.0;
+   const long long tookMs = PassMs(took);
+-  if (took < FLUENCY_PASS &&
++  // ReportFrameGap has no render phase. Do not attribute a nested loop's draw to its caller.
++  const auto tookUs = std::chrono::duration_cast<std::chrono::microseconds>(took).count();
++  const bool slowDraw = CGuiPasses::Slow(m_guiSubmitted && renderMs >= 0, tookUs, fps);
++  if (!slowDraw && took < FLUENCY_PASS &&
+       !(periodMs > 0.0 && static_cast<double>(tookMs) > CVideoPasses::MISSED_PERIODS * periodMs))
+     return;
+   // (the loop is paced by the frames of a video that plays: they have their own figures)
+@@ -2061,6 +2067,9 @@ void CApplication::CountPassForFluency(std::chrono::steady_clock::time_point now
+       m_fluency.video.windows = PassWindows(true);
+     return;
+   }
++  if (slowDraw &&
++      m_fluency.draws.Count(tookUs, fps, processMs, frameMoveMs, renderMs, modeChangeMs))
++    m_fluency.draws.windows = PassWindows();
+   if (took < FLUENCY_PASS)
+     return;
+ 
+@@ -2090,19 +2099,21 @@ void CApplication::ReportFluency(std::chrono::steady_clock::time_point now)
+     merged = m_pMsgHandling->m_motionsMerged;
+     m_pMsgHandling->m_motionsMerged = 0;
+   }
+-  if (m_fluency.slowPasses > 0 || m_fluency.addonMs >= 250 || m_fluency.video.count > 0)
++  if (m_fluency.slowPasses > 0 || m_fluency.addonMs >= 250 || m_fluency.video.count > 0 ||
++      m_fluency.draws.count > 0)
+     CLog::Log(LOGINFO,
+               "GUI: in the last {} s, {} passes took 50 ms or more with no video playing ({} of "
+               "them 100 ms or more; the longest {} ms, window {}); the interface let add-ons call "
+               "into it {} times, for {} ms (the longest {} ms); {} motions of the mouse were left "
+-              "for the one that followed them{}",
++              "for the one that followed them{}{}",
+               std::chrono::duration_cast<std::chrono::seconds>(now - m_fluency.since).count(),
+               m_fluency.slowPasses, m_fluency.verySlowPasses, m_fluency.longestMs,
+               m_fluency.longestWindows.empty() ? "none" : m_fluency.longestWindows,
+               m_fluency.addonEntries, m_fluency.addonMs, m_fluency.addonLongestMs, merged,
+               m_fluency.video.Text(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        now.time_since_epoch())
+-                                       .count()));
++                                       .count()),
++              m_fluency.draws.Text());
+ 
+   m_fluency = {};
+   m_fluency.since = now;
+@@ -2130,6 +2141,7 @@ std::chrono::steady_clock::time_point CApplication::BeginPass(bool nested, bool
+   // (only inside a pass: a nested loop that runs before the main loop has no frame before it)
+   if (nested && render && m_passDepth > 0)
+     ReportFrameGap(now, now - m_passMark, "before a pass of a nested loop");
++  m_guiSubmitted = false;
+   m_passDepth++;
+   m_passMark = now;
+   if (m_stallWatch)
+@@ -2166,7 +2178,7 @@ void CApplication::EndPass(std::chrono::steady_clock::time_point start,
+   }
+ 
+   CountPassForFluency(now, now - start, PassMs(processed - start), PassMs(moved - processed),
+-                      PassMs(now - moved));
++                      PassMs(now - moved), modeChangeMs);
+   if (now - start < SLOW_PASS || !SlowPassReportDue(now, now - start))
+     return;
+ 
+diff --git a/xbmc/application/Application.h b/xbmc/application/Application.h
+index e03017163999ed93ab6a12966ffacbd476fd06eb..eb44f88882b2b257dc633ca03673cfd7dc273a3f 100644
+--- a/xbmc/application/Application.h
++++ b/xbmc/application/Application.h
+@@ -303,14 +303,17 @@ protected:
+     long long addonLongestMs = 0;
+     //! Hades: with a video playing, the passes over 1.5 refresh periods (VideoPasses.h)
+     CVideoPasses video;
++    CGuiPasses draws;
+   };
+   Fluency m_fluency;
++  bool m_guiSubmitted{false};
+   //! (Hades: processMs, frameMoveMs, renderMs: how the time of the pass went, -1 when not known)
+   void CountPassForFluency(std::chrono::steady_clock::time_point now,
+                            std::chrono::steady_clock::duration took,
+                            long long processMs = -1,
+                            long long frameMoveMs = -1,
+-                           long long renderMs = -1);
++                           long long renderMs = -1,
++                           long long modeChangeMs = 0);
+   void ReportFluency(std::chrono::steady_clock::time_point now);
+ 
+   std::unique_ptr<MUSIC_INFO::CMusicInfoScanner> m_musicInfoScanner;
+diff --git a/xbmc/application/VideoPasses.h b/xbmc/application/VideoPasses.h
+index 1968384c507b946131f7c1a4cd994736fa95d634..cfcf05e5a50dce942d98e23ca5a0bc1b99649c86 100644
+--- a/xbmc/application/VideoPasses.h
++++ b/xbmc/application/VideoPasses.h
+@@ -89,3 +89,60 @@ struct CVideoPasses
+     return text;
+   }
+ };
++
++// A menu can stutter well before the fixed 50 ms warning. Time only passes
++// that actually submitted a GUI frame outside video playback. A mode change
++// is part of the loop time, not an extra interval to add to it.
++struct CGuiPasses
++{
++  unsigned int count = 0;
++  unsigned int below50 = 0;
++  long long longestUs = 0;
++  double hz = 0.0;
++  long long processMs = 0;
++  long long frameMoveMs = 0;
++  long long renderMs = 0;
++  long long modeMs = 0;
++  std::string windows;
++
++  static bool Slow(bool submitted, long long tookUs, double fps)
++  {
++    return submitted && tookUs > 0 && fps > 0.0 && static_cast<double>(tookUs) * fps > 1500000.0;
++  }
++
++  // The caller has excluded nested gaps and video passes.
++  bool Count(long long tookUs,
++             double fps,
++             long long processed,
++             long long moved,
++             long long rendered,
++             long long mode)
++  {
++    ++count;
++    if (tookUs < 50000)
++      ++below50;
++    if (tookUs <= longestUs)
++      return false;
++    longestUs = tookUs;
++    hz = fps;
++    processMs = processed;
++    frameMoveMs = moved;
++    renderMs = rendered;
++    modeMs = mode;
++    return true;
++  }
++
++  std::string Text() const
++  {
++    if (!count)
++      return {};
++    char text[320];
++    std::snprintf(text, sizeof(text),
++                  ", %u GUI passes with a draw outside video playback exceeded 1.5 refresh periods "
++                  "(%u below 50 ms, longest %lld us at %.3f Hz, process %lld ms, frame move %lld ms, "
++                  "render %lld ms, mode change within this pass %lld ms, window %s)",
++                  count, below50, longestUs, hz, processMs, frameMoveMs, renderMs, modeMs,
++                  windows.empty() ? "none" : windows.c_str());
++    return text;
++  }
++};
+diff --git a/xbmc/guilib/GUIControlFactory.cpp b/xbmc/guilib/GUIControlFactory.cpp
+index bb513b33c4691ff849f1f9a454819025c7bfa9f1..33e90f6609f0f3eef01889aa5253b5faae6d1d46 100644
+--- a/xbmc/guilib/GUIControlFactory.cpp
++++ b/xbmc/guilib/GUIControlFactory.cpp
+@@ -1702,13 +1702,15 @@ CGUIControl* CGUIControlFactory::Create(int parentID,
+ 
+       CGUITextBox* tcontrol = static_cast<CGUITextBox*>(control);
+ 
+-      bool resetOnLoad = false;
+-      XMLUtils::GetBoolean(pControlNode, "resetonload", resetOnLoad);
+-      tcontrol->SetResetOnLoad(resetOnLoad);
+       tcontrol->SetPageControl(pageControl);
+       if (!infoLabels.empty())
+         tcontrol->SetInfo(infoLabels[0]);
+       tcontrol->SetAutoScrolling(pControlNode);
++      // (Hades: a text that scrolls by itself begins at the top where the skin does not say, as it
++      // does already when it was hidden)
++      bool resetOnLoad = tcontrol->AutoScrolls();
++      XMLUtils::GetBoolean(pControlNode, "resetonload", resetOnLoad);
++      tcontrol->SetResetOnLoad(resetOnLoad);
+       tcontrol->SetMinHeight(minHeight);
+       tcontrol->SetWholeLines(wholeLines);
+ 
+diff --git a/xbmc/guilib/GUIFont.h b/xbmc/guilib/GUIFont.h
+index 0469d004d50cf6e5dd3ab5c999a05eb621eac718..2d1e9d103e241fdbb0a4cd6f2b9b585e271303a1 100644
+--- a/xbmc/guilib/GUIFont.h
++++ b/xbmc/guilib/GUIFont.h
+@@ -215,6 +215,13 @@ public:
+ 
+   void SetFont(CGUIFontTTF* font);
+ 
++  /*! \brief Hades: how many times the fonts were made again: for another resolution, another shape
++   of the screen or larger letters. A text that was laid out before that is laid out again
++   (CGUITextLayout::IsStale()).
++   */
++  static unsigned int TimesMade() { return s_timesMade; }
++  static void MadeAgain() { ++s_timesMade; }
++
+   /*!
+    * \brief Hades: the same one, larger, for who asked for a large text in the look (HadesLook.h). Who draws with it sees
+    * first that the text fits: a label (GUILabel.h) and a text box do. \return nullptr: there is none
+@@ -234,6 +241,8 @@ protected:
+   std::string m_smaller;
+ 
+ private:
++  inline static unsigned int s_timesMade{0};
++
+   bool ClippedRegionIsEmpty(
+       CGraphicContext& context, float x, float y, float width, uint32_t alignment) const;
+ 
+diff --git a/xbmc/guilib/GUIFontManager.cpp b/xbmc/guilib/GUIFontManager.cpp
+index 2004b73bf62ea047f2b3c549ccdd7aee6be815f6..70cec521af7f2a7fe319946d3df192d21f77c730 100644
+--- a/xbmc/guilib/GUIFontManager.cpp
++++ b/xbmc/guilib/GUIFontManager.cpp
+@@ -376,6 +376,7 @@ void GUIFontManager::ReloadTTFFonts(void)
+     font->SetFont(pFontFile);
+     MakeLarge(i);
+   }
++  CGUIFont::MadeAgain();
+ }
+ 
+ void GUIFontManager::MakeLarge(size_t index)
+diff --git a/xbmc/guilib/GUIFontTTF.cpp b/xbmc/guilib/GUIFontTTF.cpp
+index 37849c4553417a976fa661409f2a09519965aa0b..20c64873b3f6c08a61524a0158804c7c135bf4a9 100644
+--- a/xbmc/guilib/GUIFontTTF.cpp
++++ b/xbmc/guilib/GUIFontTTF.cpp
+@@ -664,6 +664,7 @@ bool CGUIFontTTF::Load(const std::string& strFilename,
+   m_texture = nullptr;
+ 
+   m_textureHeight = 0;
++  m_glyphsBottom = 0;
+   m_textureWidth = ((m_cellHeight * CHARS_PER_TEXTURE_LINE) & ~63) + 64;
+ 
+   m_textureWidth = CTexture::PadPow2(m_textureWidth);
+@@ -739,32 +740,36 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+   // dummy positions for the time being
+   dynamicPos = CGUIFontCacheDynamicPosition(0.0f, 0.0f, 0.0f);
+ 
+-  CVertexBuffer unusedVertexBuffer;
+-  CVertexBuffer& vertexBuffer =
+-      hardwareClipping
+-          ? m_dynamicCache.Lookup(context, dynamicPos, colors, text, alignment, maxPixelWidth,
+-                                  hScrolling, shadow, std::chrono::steady_clock::now(), dirtyCache)
+-          : unusedVertexBuffer;
+-  std::shared_ptr<std::vector<SVertex>> tempVertices = std::make_shared<std::vector<SVertex>>();
+-  std::shared_ptr<std::vector<SVertex>>& vertices =
+-      hardwareClipping ? tempVertices
+-                       : static_cast<std::shared_ptr<std::vector<SVertex>>&>(m_staticCache.Lookup(
+-                             context, staticPos, colors, text, alignment, maxPixelWidth, hScrolling,
+-                             shadow, std::chrono::steady_clock::now(), dirtyCache));
+-
+-  // reserves vertex vector capacity, only the ones that are going to be used
+   if (hardwareClipping)
+   {
++    auto& buffer = m_dynamicCache.Lookup(context, dynamicPos, colors, text, alignment,
++                                         maxPixelWidth, hScrolling, shadow,
++                                         std::chrono::steady_clock::now(), dirtyCache);
+     if (m_vertexTrans.capacity() == 0)
+       m_vertexTrans.reserve(MAX_TRANSLATED_VERTEX);
++    if (!dirtyCache)
++    {
++      m_vertexTrans.emplace_back(x, y, 0.0f, &buffer, context.GetClipRegion(), dx, dy);
++      End();
++      return;
++    }
+   }
+   else
+   {
++    const auto& vertices = m_staticCache.Lookup(context, staticPos, colors, text, alignment,
++                                                maxPixelWidth, hScrolling, shadow,
++                                                std::chrono::steady_clock::now(), dirtyCache);
+     if (m_vertex.capacity() == 0)
+       m_vertex.reserve(VERTEX_PER_GLYPH * MAX_GLYPHS_PER_TEXT_LINE);
++    if (!dirtyCache)
++    {
++      m_vertex.insert(m_vertex.end(), vertices->begin(), vertices->end());
++      End();
++      return;
++    }
+   }
+ 
+-  if (dirtyCache)
++  // Shaping can grow the atlas. Reacquire the entry after generating the vertices.
+   {
+     // Try to validate any conflicting alignments
+     //! @todo: This validate is the last resort and can result in a bad rendered text
+@@ -945,8 +950,9 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+         cursorX += spacePerSpaceCharacter;
+     }
+ 
+-    // Reserve vector space: 4 vertex for each glyph
+-    tempVertices->reserve(VERTEX_PER_GLYPH * glyphs.size());
++    // A cache hit needs no temporary vertices. GPU uploads only borrow this vector.
++    std::vector<SVertex> tempVertices;
++    tempVertices.reserve(VERTEX_PER_GLYPH * glyphs.size());
+     cursorX = 0;
+ 
+     for (auto itGlyph = glyphBegin; itGlyph != glyphs.cend(); ++itGlyph)
+@@ -984,7 +990,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+           for (int i = 0; i < 3; i++)
+           {
+             RenderCharacter(context, startX + cursorX, startY, period, color, !hScrolling,
+-                            *tempVertices);
++                            tempVertices);
+             cursorX += period->m_advance;
+           }
+           break;
+@@ -1000,7 +1006,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+         for (int i = 0; i < 3; i++)
+         {
+           RenderCharacter(context, startX + cursorX, startY, period, color, !hScrolling,
+-                          *tempVertices);
++                          tempVertices);
+           cursorX += period->m_advance;
+         }
+       }
+@@ -1012,7 +1018,7 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+       offsetY = static_cast<float>(
+           MathUtils::round_int(static_cast<double>(itGlyph->m_glyphPosition.y_offset) / 64));
+       RenderCharacter(context, startX + cursorX + offsetX, startY - offsetY, ch, color, !hScrolling,
+-                      *tempVertices);
++                      tempVertices);
+       if (alignment & XBFONT_JUSTIFIED)
+       {
+         if ((text[itGlyph->m_glyphInfo.cluster] & 0xffffffff) == L' ')
+@@ -1029,27 +1035,19 @@ void CGUIFontTTF::DrawTextInternal(CGraphicContext& context,
+       CVertexBuffer& vertexBuffer =
+           m_dynamicCache.Lookup(context, dynamicPos, colors, text, rawAlignment, maxPixelWidth,
+                                 hScrolling, shadow, std::chrono::steady_clock::now(), dirtyCache);
+-      CVertexBuffer newVertexBuffer = CreateVertexBuffer(*tempVertices);
++      CVertexBuffer newVertexBuffer = CreateVertexBuffer(tempVertices);
+       vertexBuffer = newVertexBuffer;
+       m_vertexTrans.emplace_back(x, y, 0.0f, &vertexBuffer, context.GetClipRegion(), dx, dy);
+     }
+     else
+     {
+-      m_staticCache.Lookup(context, staticPos, colors, text, rawAlignment, maxPixelWidth,
+-                           hScrolling, shadow, std::chrono::steady_clock::now(), dirtyCache) =
+-          *static_cast<CGUIFontCacheStaticValue*>(&tempVertices);
+-      /* Append the new vertices to the set collected since the first Begin() call */
+-      m_vertex.insert(m_vertex.end(), tempVertices->begin(), tempVertices->end());
++      std::shared_ptr<std::vector<SVertex>>& entry =
++          m_staticCache.Lookup(context, staticPos, colors, text, rawAlignment, maxPixelWidth,
++                               hScrolling, shadow, std::chrono::steady_clock::now(), dirtyCache);
++      entry = std::make_shared<std::vector<SVertex>>(std::move(tempVertices));
++      m_vertex.insert(m_vertex.end(), entry->begin(), entry->end());
+     }
+   }
+-  else
+-  {
+-    if (hardwareClipping)
+-      m_vertexTrans.emplace_back(x, y, 0.0f, &vertexBuffer, context.GetClipRegion(), dx, dy);
+-    else
+-      /* Append the vertices from the cache to the set collected since the first Begin() call */
+-      m_vertex.insert(m_vertex.end(), vertices->begin(), vertices->end());
+-  }
+ 
+   End();
+ }
+@@ -1152,11 +1150,6 @@ unsigned int CGUIFontTTF::GetTextureLineHeight() const
+   return m_cellHeight + SPACING_BETWEEN_CHARACTERS_IN_TEXTURE;
+ }
+ 
+-unsigned int CGUIFontTTF::GetMaxFontHeight() const
+-{
+-  return m_maxFontHeight + SPACING_BETWEEN_CHARACTERS_IN_TEXTURE;
+-}
+-
+ std::vector<CGUIFontTTF::Glyph> CGUIFontTTF::GetHarfBuzzShapedGlyphs(
+     std::span<const character_t> text)
+ {
+@@ -1545,6 +1538,8 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, bool color,
+   // render the glyph
+   if (FT_Glyph_To_Bitmap(&glyph, FT_RENDER_MODE_NORMAL, nullptr, 1))
+   {
++    // FreeType keeps the source glyph on error, even when asked to destroy it.
++    FT_Done_Glyph(glyph);
+     CLog::LogF(LOGDEBUG, "Failed to render glyph {:x} to a bitmap", glyphIndex);
+     return false;
+   }
+@@ -1623,7 +1618,8 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, bool color,
+         }
+         m_texture = std::move(newTexture);
+       }
+-      m_posY = GetMaxFontHeight();
++      // Pack below the last glyph in this atlas, even after a cache reset.
++      m_posY = m_glyphsBottom + static_cast<int>(SPACING_BETWEEN_CHARACTERS_IN_TEXTURE);
+     }
+ 
+     if (!m_texture)
+@@ -1669,7 +1665,6 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, bool color,
+     unsigned int y1 = std::max(m_posY, 0);
+     unsigned int x2 = std::min(x1 + bitmap.width, m_textureWidth);
+     unsigned int y2 = std::min(y1 + bitmap.rows, m_textureHeight);
+-    m_maxFontHeight = std::max(m_maxFontHeight, y2);
+     m_glyphsBottom = std::max(m_glyphsBottom, static_cast<int>(y2));
+     CopyCharToTexture(pixels.data(), bitmap.width * 4, x1, y1, x2, y2);
+ 
+diff --git a/xbmc/guilib/GUIFontTTF.h b/xbmc/guilib/GUIFontTTF.h
+index ad79b3d361d48fe3fb77917550b0f569f29cd7bd..c4172db7185410703bf34de40031b548e0f24b33 100644
+--- a/xbmc/guilib/GUIFontTTF.h
++++ b/xbmc/guilib/GUIFontTTF.h
+@@ -230,7 +230,6 @@ protected:
+    Accounts for spacing between lines to avoid characters overlapping.
+    */
+   unsigned int GetTextureLineHeight() const;
+-  unsigned int GetMaxFontHeight() const;
+ 
+   KODI::UTILS::COLOR::Color m_color{KODI::UTILS::COLOR::NONE};
+ 
+@@ -244,7 +243,6 @@ protected:
+ 
+   unsigned int m_cellBaseLine{0};
+   unsigned int m_cellHeight{0};
+-  unsigned int m_maxFontHeight{0};
+ 
+   unsigned int m_nestedBeginCount{0}; // speedups
+ 
+diff --git a/xbmc/guilib/GUIHadesRoomControl.cpp b/xbmc/guilib/GUIHadesRoomControl.cpp
+index 6f9713fc60be354750cd05e477955dbff19ad33e..89087ebeca844ae6def48a923e1ceb1c32c5ec06 100644
+--- a/xbmc/guilib/GUIHadesRoomControl.cpp
++++ b/xbmc/guilib/GUIHadesRoomControl.cpp
+@@ -452,7 +452,10 @@ void CGUIHadesRoomControl::Furnish(const Shown& shown)
+   if (!measured && !m_another && !m_seats.empty() && !m_of.empty() && said == m_said)
+     return;
+   const std::vector<AEChannel> of = measured ? speakers : std::vector<AEChannel>{};
+-  if (of == m_of && said == m_said && m_furnished)
++  // (the names are measured again if the letters are others)
++  const bool stale = std::ranges::any_of(m_names, [](const Name& name)
++                                         { return name.text && name.text->IsStale(); });
++  if (of == m_of && said == m_said && m_furnished && !stale)
+     return;
+   std::vector<Seat> seats;
+   for (size_t s = 0; s < std::min(of.size(), SPEAKERS); ++s)
+diff --git a/xbmc/guilib/GUILabel.h b/xbmc/guilib/GUILabel.h
+index b430a004c84264b902e1f834d7554eaec72cf0e4..f52dca83e63d3d4ded7fbd4de4b169bcaf22f30c 100644
+--- a/xbmc/guilib/GUILabel.h
++++ b/xbmc/guilib/GUILabel.h
+@@ -188,12 +188,6 @@ public:
+    */
+   float GetMaxWidth() const;
+ 
+-  /*!
+-   * \brief Hades: the large letters that the user asked for where all of it is seen with them, and those of the skin
+-   * where it would not be: no text is cut that was not (HadesLook.h). \param allowed false: those of the skin
+-   */
+-  void Fit(bool allowed = true);
+-
+   /*! \brief Calculates the width of some text
+    \param text std::wstring of text whose width we want
+    \return width of the given text
+@@ -240,9 +234,15 @@ public:
+    */
+   bool SetRoom(float room);
+ 
++  //! \brief Hades: the text has the measures of other letters, and the next SetText() makes them again
++  bool IsStale() const { return m_textLayout.IsStale(); }
++
+   /*! \brief Hades: the width of the text in its own font and one line, whatever Fit() did
+    */
+-  float GetNaturalWidth() const { return m_fitted ? m_naturalWidth : GetTextWidth(); }
++  float GetNaturalWidth() const
++  {
++    return m_fitted || m_textLayout.IsLarge() ? m_naturalWidth : GetTextWidth();
++  }
+ 
+   /*! \brief Hades: whether the text scrolls, as Process() and Render() decide it: it may scroll, it is
+    wider than its place, and it is not drawn disabled
+@@ -260,12 +260,15 @@ protected:
+   void UpdateRenderRect();
+ 
+ private:
+-  /*! \brief Hades: a text that is too long for its place takes the font that the skin has one step
+-   smaller, and then two lines of it, where there is height for them. What does not fit so either is
+-   as it was, and is cut or scrolls. Only for labels that say so (CLabelInfo::fits).
++  /*! \brief Hades: the letters with which all of the text is seen: the large ones where the user asked
++   for them (HadesLook.h) and they fit, or those of the skin. A text that is too long for its place takes
++   the font that the skin has one step smaller, and then two lines of it, where there is height for them;
++   only in labels that say so (CLabelInfo::fits). What does not fit so either is as it was, and is cut or
++   scrolls.
++   \param large false: without the large ones, as they leave no room for the text beside
+    \return whether the text changed for it
+    */
+-  bool Fit();
++  bool Fit(bool large = true);
+   //! \brief Hades: the text in its own font again, laid out by the next SetText()
+   void Unfit();
+ 
+diff --git a/xbmc/guilib/GUIListItemLayout.cpp b/xbmc/guilib/GUIListItemLayout.cpp
+index d410447b0c5ff7bb38dfcf727a339cba539257af..5adbd4cebb923621784a6a203b88a106ca2a2bd5 100644
+--- a/xbmc/guilib/GUIListItemLayout.cpp
++++ b/xbmc/guilib/GUIListItemLayout.cpp
+@@ -61,6 +61,23 @@ float CGUIListItemLayout::Size(ORIENTATION orientation) const
+   return (orientation == HORIZONTAL) ? m_width : m_height;
+ }
+ 
++bool CGUIListItemLayout::IsSingleLabelClipped(ORIENTATION axis, float start, float end) const
++{
++  const auto& controls = m_group.Children();
++  if (controls.size() != 1 ||
++      controls.front()->GetControlType() != CGUIControl::GUICONTROL_LISTLABEL)
++    return false;
++
++  // A label can be much narrower than its cell. Use the measured text
++  // before the group transform, allowing for fractional scroll positions.
++  const CRect text = controls.front()->CalcRenderRegion();
++  constexpr float tolerance = 0.5f;
++  if (axis == HORIZONTAL)
++    return text.x1 < start - tolerance || text.x2 > end + tolerance;
++
++  return text.y1 < start - tolerance || text.y2 > end + tolerance;
++}
++
+ void CGUIListItemLayout::Process(CGUIListItem *item, int parentID, unsigned int currentTime, CDirtyRegionList &dirtyregions)
+ {
+   // Hades: (read before the items ask, so that what is made meanwhile is seen the next time)
+diff --git a/xbmc/guilib/GUIListItemLayout.h b/xbmc/guilib/GUIListItemLayout.h
+index 3d10afa8965b206ed2f5460d059c0ceeb2176b1a..de3c3b3ede3a7b04ab3aee95e3d5e666571ab98c 100644
+--- a/xbmc/guilib/GUIListItemLayout.h
++++ b/xbmc/guilib/GUIListItemLayout.h
+@@ -30,6 +30,8 @@ public:
+   void Process(CGUIListItem *item, int parentID, unsigned int currentTime, CDirtyRegionList &dirtyregions);
+   void Render(CGUIListItem *item, int parentID);
+   float Size(ORIENTATION orientation) const;
++  //! Whether a lone label extends outside an interval in item-local coordinates.
++  bool IsSingleLabelClipped(ORIENTATION axis, float start, float end) const;
+   const CRect& GetRenderRegion() const { return m_group.GetRenderRegion(); }
+   unsigned int GetFocusedItem() const;
+   void SetFocusedItem(unsigned int focus);
+diff --git a/xbmc/guilib/GUIListLabel.cpp b/xbmc/guilib/GUIListLabel.cpp
+index d58792da715f8d21ae28eaaed47bae6b49ecbfbd..c16c7efbf247020e424b004cda4fac34154b347e 100644
+--- a/xbmc/guilib/GUIListLabel.cpp
++++ b/xbmc/guilib/GUIListLabel.cpp
+@@ -78,7 +78,7 @@ void CGUIListLabel::Render()
+ 
+ void CGUIListLabel::UpdateInfo(const CGUIListItem *item)
+ {
+-  if (m_info.IsConstant() && !m_bInvalidated)
++  if (m_info.IsConstant() && !m_bInvalidated && !m_label.IsStale())
+     return; // nothing to do
+ 
+   if (item)
+diff --git a/xbmc/guilib/GUITextBox.cpp b/xbmc/guilib/GUITextBox.cpp
+index fc4543d37bbbe07e288933db6bd1447107f41d5e..29d6225b729de838714cee5a1eb8c3bea4ead70a 100644
+--- a/xbmc/guilib/GUITextBox.cpp
++++ b/xbmc/guilib/GUITextBox.cpp
+@@ -118,6 +118,9 @@ void CGUITextBox::UpdateInfo(const CGUIListItem *item)
+   SetInvalid();
+   m_offset = 0;
+   m_scrollOffset = 0;
++  // The new text gets its full reading time even after a long gap between frames.
++  m_scrollSpeed = 0;
++  m_lastRenderTime = 0;
+   ResetAutoScrolling();
+ 
+   m_itemHeight = m_font ? m_font->GetLineHeight() : 10;
+@@ -163,7 +166,8 @@ void CGUITextBox::Process(unsigned int currentTime, CDirtyRegionList &dirtyregio
+         m_autoScrollDelayTime += currentTime - m_lastRenderTime;
+       if (m_autoScrollDelayTime > (unsigned int)m_autoScrollDelay && m_scrollSpeed == 0)
+       { // delay is finished - start scrolling
+-        MarkDirtyRegion();
++        if (!m_autoScrollRepeatAnim || m_autoScrollRepeatAnim->GetState() != ANIM_STATE_DELAYED)
++          MarkDirtyRegion();
+         if (m_offset < (int)m_lines.size() - m_itemsPerPage)
+           ScrollToOffset(m_offset + 1, true);
+         else
+@@ -189,9 +193,15 @@ void CGUITextBox::Process(unsigned int currentTime, CDirtyRegionList &dirtyregio
+   // render the repeat anim as appropriate
+   if (m_autoScrollRepeatAnim)
+   {
+-    if (m_autoScrollRepeatAnim->GetProcess() != ANIM_PROCESS_NONE)
+-      MarkDirtyRegion();
+     m_autoScrollRepeatAnim->Animate(currentTime, true);
++    if (m_autoScrollRepeatAnim->GetProcess() != ANIM_PROCESS_NONE)
++    {
++      // Keep processing the timer without repainting the last line during the pause.
++      // Check the new state so the first fade frame is painted even after a long gap.
++      MarkDirtyRegion(m_autoScrollRepeatAnim->GetState() == ANIM_STATE_DELAYED
++                          ? DIRTY_STATE_CHILD
++                          : DIRTY_STATE_CONTROL);
++    }
+     TransformMatrix matrix;
+     m_autoScrollRepeatAnim->RenderAnimation(matrix);
+     m_cachedTextMatrix = CServiceBroker::GetWinSystem()->GetGfxContext().AddTransform(matrix);
+@@ -320,6 +330,8 @@ bool CGUITextBox::OnMessage(CGUIMessage& message)
+     {
+       m_offset = 0;
+       m_scrollOffset = 0;
++      m_scrollSpeed = 0;
++      m_lastRenderTime = 0;
+       ResetAutoScrolling();
+       // The lines are made again by UpdateInfo(), in the next frame: until then the ones of before stay,
+       // or a text that changes every second would be gone for a frame each time.
+@@ -508,7 +520,12 @@ void CGUITextBox::ResetAutoScrolling()
+ {
+   m_autoScrollDelayTime = 0;
+   if (m_autoScrollRepeatAnim)
++  {
++    // Focus or a label change can cancel the repeat while the last line is fading.
++    if (m_autoScrollRepeatAnim->GetState() != ANIM_STATE_NONE)
++      MarkDirtyRegion();
+     m_autoScrollRepeatAnim->ResetAnimation();
++  }
+ }
+ 
+ void CGUITextBox::AssignDepth()
+diff --git a/xbmc/guilib/GUITextBox.dox b/xbmc/guilib/GUITextBox.dox
+index 417afd55a16a732e9e4ced7fd300950dd0cc083f..ce1e185d99a4bed29c084d2eab243a4d1ef76d5d 100644
+--- a/xbmc/guilib/GUITextBox.dox
++++ b/xbmc/guilib/GUITextBox.dox
+@@ -49,7 +49,7 @@ important, as xml tags are case-sensitive.
+ | shadowcolor   | Specifies the color of the drop shadow on the text. In **AARRGGBB** format, or a name from the [colour theme](http://kodi.wiki/view/Colour_Themes).
+ | pagecontrol   | Specifies the <b>`<id>`</b> of the page control used to control this textbox. The page control can either be a \ref Spin_Control "Spin Control" or a \ref Scroll_Bar_Control "Scroll Bar Control".
+ | scrolltime    | The time (in ms) to scroll from one item to another. By default, this is *200ms*. The list will scroll smoothly from one item to another as needed. Set it to zero to disable the smooth scrolling.
+-| resetonload   | When `true`, resets the text to the top whenever its window or dialog opens, even if the text is unchanged. Also stops any scrolling in progress and restarts the autoscroll delay and repeat animation. Applies to both manual scrolling and autoscrolling, with or without a page control. Defaults to `false`, preserving existing behaviour. This is a literal boolean, not a condition. This setting has no effect on textboxes inside a container's item layouts: `itemlayout`, `focusedlayout`, and in the EPG grid also `channellayout`, `focusedchannellayout`, `rulerlayout` and `rulerdatelayout`.
++| resetonload   | When `true`, resets the text to the top whenever its window or dialog opens, even if the text is unchanged. Also stops any scrolling in progress and restarts the autoscroll delay and repeat animation. Applies to both manual scrolling and autoscrolling, with or without a page control. Defaults to `true` for a textbox with `autoscroll`, and to `false` for any other. This is a literal boolean, not a condition. This setting has no effect on textboxes inside a container's item layouts: `itemlayout`, `focusedlayout`, and in the EPG grid also `channellayout`, `focusedchannellayout`, `rulerlayout` and `rulerdatelayout`.
+ | align	        | possible values for text alignment: left, right, center, justify
+ | autoscroll    | Specifies the timing and conditions of any autoscrolling this textbox should have. Times are in milliseconds. The content is delayed for the given delay, then scrolls at a rate of one line per time interval until the end. If the repeat tag is present, it then delays for the repeat time, fades out over 1 second, and repeats. It does not wrap or reset to the top at the end of the scroll. You can use any [bool condition](http://kodi.wiki/view/List_of_Boolean_Conditions) to specify when autoscrolling should be allowed.
+ 
+diff --git a/xbmc/guilib/GUITextLayout.cpp b/xbmc/guilib/GUITextLayout.cpp
+index a1444dced453392663ad960ad9bd8f3c411a674a..d2c346792f61c67070bd3c7290508bcfca3d1e02 100644
+--- a/xbmc/guilib/GUITextLayout.cpp
++++ b/xbmc/guilib/GUITextLayout.cpp
+@@ -72,12 +72,13 @@ void CGUITextLayout::SetFont(CGUIFont* font)
+ void CGUITextLayout::LayOutAgain(CGUIFont* font, bool wrap, float maxWidth, float maxHeight)
+ {
+   m_varFont = m_font = font;
++  m_isLarge = false;
+   m_wrap = wrap;
+   m_maxHeight = maxHeight;
+   std::wstring text = m_lastText;
+   if (!m_lastUpdateW)
+     g_charsetConverter.utf8ToW(m_lastUtf8Text, text, false);
+-  UpdateCommon(text, maxWidth, false);
++  UpdateCommon(text, maxWidth, m_lastForceLTR);
+ }
+ 
+ void CGUITextLayout::Render(float x,
+@@ -250,9 +251,14 @@ bool CGUITextLayout::IsRecolored() const
+   return m_tagged && m_colorsSeen != CHadesLook::Colors();
+ }
+ 
++bool CGUITextLayout::IsStale() const
++{
++  return m_fontsSeen != CGUIFont::TimesMade();
++}
++
+ bool CGUITextLayout::Update(const std::string &text, float maxWidth, bool forceUpdate /*= false*/, bool forceLTRReadingOrder /*= false*/)
+ {
+-  if (text == m_lastUtf8Text && !forceUpdate && !m_lastUpdateW && !IsRecolored())
++  if (text == m_lastUtf8Text && !forceUpdate && !m_lastUpdateW && !IsRecolored() && !IsStale())
+     return false;
+ 
+   m_lastUtf8Text = text;
+@@ -265,7 +271,7 @@ bool CGUITextLayout::Update(const std::string &text, float maxWidth, bool forceU
+ 
+ bool CGUITextLayout::UpdateW(const std::wstring &text, float maxWidth /*= 0*/, bool forceUpdate /*= false*/, bool forceLTRReadingOrder /*= false*/)
+ {
+-  if (text == m_lastText && !forceUpdate && m_lastUpdateW && !IsRecolored())
++  if (text == m_lastText && !forceUpdate && m_lastUpdateW && !IsRecolored() && !IsStale())
+     return false;
+ 
+   m_lastText = text;
+@@ -322,6 +328,7 @@ void CGUITextLayout::UpdateStyled(const vecText& text,
+   // empty out our previous string
+   m_lines.clear();
+   m_colors = colors;
++  m_fontsSeen = CGUIFont::TimesMade();
+ 
+   // if we need to wrap the text, then do so
+   if (m_wrap)
+diff --git a/xbmc/guilib/GUITextLayout.h b/xbmc/guilib/GUITextLayout.h
+index 23a040e8ddf552bf1e604c91fec25aff42c238cb..bbd92a83000a43d6876cb611b9522318f40e0f86 100644
+--- a/xbmc/guilib/GUITextLayout.h
++++ b/xbmc/guilib/GUITextLayout.h
+@@ -141,6 +141,12 @@ public:
+    * \return false: it is already with them, or there are none
+    */
+   bool UseLargeFont(bool large, float maxWidth);
++  bool IsLarge() const { return m_isLarge; }
++
++  /*! \brief Hades: the fonts were made again since the text was laid out (CGUIFont::TimesMade()): its
++   lines and its size are those of the letters of before, and the next Update() makes them again
++   */
++  bool IsStale() const;
+ 
+   /*! \brief Hades: lay out the text that there is again, in another font or in more lines.
+    \param wrap whether it may take more than a line
+@@ -160,10 +166,10 @@ public:
+ protected:
+   //! Hades: the colors of the look changed, and those that it has inside have to be read again
+   bool IsRecolored() const;
+-  //! ... and nothing else: the text is the same
++  //! ... and nothing else: the text is the same, and so are its letters
+   bool IsRecolored(const std::string& text) const
+   {
+-    return IsRecolored() && !m_lastUpdateW && text == m_lastUtf8Text;
++    return IsRecolored() && !IsStale() && !m_lastUpdateW && text == m_lastUtf8Text;
+   }
+ 
+   void LineBreakText(const vecText &text, std::vector<CGUIString> &lines);
+@@ -224,6 +230,7 @@ protected:
+   bool m_lastForceLTR{false};
+   bool m_tagged{false}; ///< Hades: it has colors of its own inside, that change with those of the look
+   uint32_t m_colorsSeen{0}; ///< CHadesLook::Colors() when it was laid out
++  unsigned int m_fontsSeen{0}; ///< CGUIFont::TimesMade() when it was laid out
+   float m_textWidth;
+   float m_textHeight;
+ private:
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index e04993fb40d19261e701266e541f7195369065ac..b2c9bb02734b649135326c5ac52ffeb52aab2125 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -906,23 +906,22 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
+       return result != EVENT_RESULT_UNHANDLED;
+     }
+   case GUI_MSG_ADD_CONTROL:
++  case GUI_MSG_REMOVE_CONTROL:
+     {
+-      if (message.GetPointer())
++      auto* control = static_cast<CGUIControl*>(message.GetPointer());
++      if (!control)
++        return true;
++
++      // The add-on can look up controls from another thread. Keep the
++      // lookup and the lifetime of its entries under the same lock.
++      std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
++      if (message.GetMessage() == GUI_MSG_ADD_CONTROL)
+       {
+-        std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+-        CGUIControl *control = static_cast<CGUIControl*>(message.GetPointer());
+         control->AllocResources();
+         AddControl(control);
+       }
+-      return true;
+-    }
+-  case GUI_MSG_REMOVE_CONTROL:
+-    {
+-      if (message.GetPointer())
++      else if (RemoveControl(control))
+       {
+-        std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+-        CGUIControl *control = static_cast<CGUIControl*>(message.GetPointer());
+-        RemoveControl(control);
+         control->FreeResources(true);
+         delete control;
+       }
+diff --git a/xbmc/guilib/TextureManager.cpp b/xbmc/guilib/TextureManager.cpp
+index 0a5dd9dfbe65c2d5fdfecbe4a2f0e163ecb40b19..fbf5df8b0ddbf970adf67978330a098734d2bf95 100644
+--- a/xbmc/guilib/TextureManager.cpp
++++ b/xbmc/guilib/TextureManager.cpp
+@@ -251,46 +251,62 @@ bool CGUITextureManager::CanLoad(const std::string &texturePath)
+   return URIUtils::IsHD(texturePath);
+ }
+ 
+-bool CGUITextureManager::HasTexture(const std::string &textureName, std::string *path, int *bundle, int *size)
+-{
+-  std::unique_lock lock(m_section);
+-
+-  // default values
+-  if (bundle) *bundle = -1;
+-  if (size) *size = 0;
+-  if (path) *path = textureName;
+-
+-  if (textureName.empty())
+-    return false;
+-
+-  if (!CanLoad(textureName))
++bool CGUITextureManager::HasTexture(const std::string& textureName,
++                                    std::string* path,
++                                    int* bundle,
++                                    int* size)
++{
++  std::lock_guard lock(m_section);
++  CTextureMap* cached;
++  const bool found = ResolveTexture(textureName, cached, path, bundle);
++  if (size)
++    *size = cached ? 1 : 0;
++  if (path && cached)
++    *path = textureName;
++  return found;
++}
++
++bool CGUITextureManager::ResolveTexture(const std::string& name,
++                                        CTextureMap*& cached,
++                                        std::string* path,
++                                        int* bundle)
++{
++  cached = nullptr;
++  if (bundle)
++    *bundle = -1;
++
++  if (!CanLoad(name))
++  {
++    if (path)
++      *path = name;
+     return false;
++  }
+ 
+-  // Check our loaded and bundled textures - we store in bundles using \\.
+-  std::string bundledName = CTextureBundle::Normalize(textureName);
+-  for (int i = 0; i < (int)m_vecTextures.size(); ++i)
++  for (auto* texture : m_vecTextures)
+   {
+-    CTextureMap *pMap = m_vecTextures[i];
+-    if (pMap->GetName() == textureName)
++    if (texture->GetName() == name)
+     {
+-      if (size) *size = 1;
++      cached = texture;
+       return true;
+     }
+   }
+ 
+-  for (int i = 0; i < 2; i++)
++  // XBT normalizes the name inside HasFile, just as it does when loading.
++  for (int i = 0; i < 2; ++i)
+   {
+-    if (m_TexBundle[i].HasFile(bundledName))
++    if (m_TexBundle[i].HasFile(name))
+     {
+-      if (bundle) *bundle = i;
++      if (bundle)
++        *bundle = i;
++      if (path)
++        *path = name;
+       return true;
+     }
+   }
+ 
+-  std::string fullPath = GetTexturePath(textureName);
++  const std::string fullPath = GetTexturePath(name);
+   if (path)
+     *path = fullPath;
+-
+   return !fullPath.empty();
+ }
+ 
+@@ -299,28 +315,17 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
+   std::string strPath;
+   static CTextureArray emptyTexture;
+   int bundle = -1;
+-  int size = 0;
+ 
+   if (strTextureName.empty())
+     return emptyTexture;
+ 
+-  if (!HasTexture(strTextureName, &strPath, &bundle, &size))
+-    return emptyTexture;
+-
+-  if (size) // we found the texture
+   {
+-    std::unique_lock lockTextures(m_section);
+-    for (int i = 0; i < (int)m_vecTextures.size(); ++i)
+-    {
+-      CTextureMap *pMap = m_vecTextures[i];
+-      if (pMap->GetName() == strTextureName)
+-      {
+-        //CLog::Log(LOGDEBUG, "Total memusage {}", GetMemoryUsage());
+-        return pMap->GetTexture();
+-      }
+-    }
+-    // Whoops, not there.
+-    return emptyTexture;
++    std::lock_guard lockTextures(m_section);
++    CTextureMap* cached;
++    if (!ResolveTexture(strTextureName, cached, &strPath, &bundle))
++      return emptyTexture;
++    if (cached)
++      return cached->GetTexture();
+   }
+ 
+   //Lock here, we will do stuff that could break rendering
+diff --git a/xbmc/guilib/TextureManager.h b/xbmc/guilib/TextureManager.h
+index 2ded22cafde54912b94df2198c01ceb3f6339e41..bfa552fbbc34c32f002fb5d77de79de34cfa1c82 100644
+--- a/xbmc/guilib/TextureManager.h
++++ b/xbmc/guilib/TextureManager.h
+@@ -132,5 +132,12 @@ protected:
+ 
+   std::vector<std::string> m_texturePaths;
+   CCriticalSection m_section;
++
++private:
++  // Hold m_section through the lookup and any reference taken on a cache hit.
++  bool ResolveTexture(const std::string& name,
++                      CTextureMap*& cached,
++                      std::string* path,
++                      int* bundle);
+ };
+ 
+diff --git a/xbmc/guilib/test/TestGUILabel.cpp b/xbmc/guilib/test/TestGUILabel.cpp
+index ba095378f2b7893b3f51734a2ebd578417eb3e89..1e2c0fd96e2cbbfd26a4e542e0b463e7ad5d3345 100644
+--- a/xbmc/guilib/test/TestGUILabel.cpp
++++ b/xbmc/guilib/test/TestGUILabel.cpp
+@@ -6,6 +6,7 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "guilib/GUIFont.h"
+ #include "guilib/GUILabel.h"
+ 
+ #include <gtest/gtest.h>
+@@ -40,3 +41,24 @@ TEST(TestGUILabel, SetLabelFontForcesRelayoutOfUnchangedText)
+   // With no further font changes, the cache behaves normally again.
+   EXPECT_FALSE(label.SetText("hello"));
+ }
++
++// Hades: the lines and the size of a text are measured in pixels of its font. Once the fonts are made
++// again for another resolution, the same text has to be laid out again, also where nobody told it.
++TEST(TestGUILabel, FontsMadeAgainForceRelayoutOfUnchangedText)
++{
++  CGUILabel label(0, 0, 100, 100, CLabelInfo(), CGUILabel::OVER_FLOW_TRUNCATE);
++  EXPECT_TRUE(label.SetText("hello"));
++  EXPECT_FALSE(label.SetText("hello"));
++  EXPECT_FALSE(label.IsStale());
++
++  CGUIFont::MadeAgain();
++  EXPECT_TRUE(label.IsStale());
++  EXPECT_TRUE(label.SetText("hello"));
++  EXPECT_FALSE(label.IsStale());
++  EXPECT_FALSE(label.SetText("hello"));
++
++  EXPECT_TRUE(label.SetTextW(L"hello"));
++  CGUIFont::MadeAgain();
++  EXPECT_TRUE(label.SetTextW(L"hello"));
++  EXPECT_FALSE(label.SetTextW(L"hello"));
++}
+diff --git a/xbmc/guilib/test/TestGUITextBox.cpp b/xbmc/guilib/test/TestGUITextBox.cpp
+index 4823a9b2b0dc84615175fb303a62d48735cedb34..3f26c434802e1488601749675e8770b2feeac78e 100644
+--- a/xbmc/guilib/test/TestGUITextBox.cpp
++++ b/xbmc/guilib/test/TestGUITextBox.cpp
+@@ -7,14 +7,17 @@
+  */
+ 
+ #include "ServiceBroker.h"
++#include "guilib/GUIControlFactory.h"
+ #include "guilib/GUIControlGroup.h"
+ #include "guilib/GUIMessage.h"
+ #include "guilib/GUITextBox.h"
+ #include "guilib/GUIWindow.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/test/TestGUIStubs.h"
++#include "utils/XBMCTinyXML.h"
+ 
+ #include <memory>
++#include <string>
+ #include <tuple>
+ 
+ #include <gtest/gtest.h>
+@@ -25,6 +28,7 @@ class TestTextBox : public CGUITextBox
+ {
+ public:
+   explicit TestTextBox(int parentID = 0) : CGUITextBox(parentID, 1, 0, 0, 100, 100, CLabelInfo{}) {}
++  explicit TestTextBox(const CGUITextBox& from) : CGUITextBox(from) {}
+ 
+   void SetLongText()
+   {
+@@ -187,3 +191,34 @@ TEST_F(TestGUITextBoxWindow, VisibilityRefreshPreservesScrollingButReopeningRese
+   ASSERT_TRUE(window->OnMessage(init));
+   textbox->ExpectReset();
+ }
++
++// A text that scrolls by itself begins at the top, unless the skin says otherwise. Any other is left
++// where it was, unless the skin says otherwise
++TEST_F(TestGUITextBoxWindow, ATextThatScrollsByItselfBeginsAtTheTop)
++{
++  const std::string scrolls{"<autoscroll delay=\"3000\" time=\"200\" repeat=\"5000\" />"};
++  const std::string on{"<resetonload>true</resetonload>"};
++  const std::string off{"<resetonload>false</resetonload>"};
++  for (const auto& [tags, begins] :
++       {std::tuple{scrolls, true}, std::tuple{scrolls + on, true}, std::tuple{scrolls + off, false},
++        std::tuple{std::string{}, false}, std::tuple{on, true}, std::tuple{off, false}})
++  {
++    SCOPED_TRACE(tags);
++    CXBMCTinyXML doc;
++    doc.Parse("<control type=\"textbox\" id=\"1\"><width>100</width><height>100</height>" + tags +
++              "</control>");
++    ASSERT_TRUE(doc.RootElement());
++    CGUIControlFactory factory;
++    const std::unique_ptr<CGUIControl> control{
++        factory.Create(5000, CRect(0, 0, 100, 100), doc.RootElement())};
++    ASSERT_TRUE(dynamic_cast<CGUITextBox*>(control.get()));
++    const auto textbox = std::make_unique<TestTextBox>(static_cast<CGUITextBox&>(*control));
++    textbox->SetLongText();
++    textbox->Scroll(20);
++    ASSERT_TRUE(textbox->GetCondition(CONTAINER_HAS_PREVIOUS, 0));
++
++    textbox->QueueAnimation(ANIM_TYPE_WINDOW_OPEN);
++
++    EXPECT_EQ(!begins, textbox->GetCondition(CONTAINER_HAS_PREVIOUS, 0));
++  }
++}
+diff --git a/xbmc/interfaces/info/SkinVariable.cpp b/xbmc/interfaces/info/SkinVariable.cpp
+index 53980b90496eea8dca880f3357fcecb82063cf5f..da43aa4175458c0a27b8cb33e62915ef0800fcd3 100644
+--- a/xbmc/interfaces/info/SkinVariable.cpp
++++ b/xbmc/interfaces/info/SkinVariable.cpp
+@@ -70,12 +70,10 @@ std::string CSkinVariableString::GetValue(int contextWindow,
+     int context = m_context == INFO::DEFAULT_CONTEXT ? contextWindow : m_context;
+     if (!it.m_condition || it.m_condition->Get(context, item))
+     {
+-      if (item)
+-        return it.m_label.GetItemLabel(item, preferImage);
+-      else
+-      {
+-        return it.m_label.GetLabel(context, preferImage);
+-      }
++      // Labels cache the last result even on a const read. Give each evaluation
++      // its own cache and copy only the branch that matched.
++      auto label = it.m_label;
++      return item ? label.GetItemLabel(item, preferImage) : label.GetLabel(context, preferImage);
+     }
+   }
+   return "";
+diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
+index c1ebac84d56069fc86bbf445f342efc810e23486..8e7ff1dce467ab5d5d6bdaf615c75e725a9dc1d3 100644
+--- a/xbmc/interfaces/legacy/Window.cpp
++++ b/xbmc/interfaces/legacy/Window.cpp
+@@ -599,18 +599,25 @@ namespace XBMCAddon
+       if(pControl == NULL)
+         throw WindowException("Object should be of type Control");
+ 
++      CGUIMessage msg(GUI_MSG_REMOVE_CONTROL, 0, 0);
++      int id;
+       {
+         std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+-        if (pControl->iParentId != iWindowId || !ref(window)->GetControl(pControl->iControlId))
++        id = pControl->iControlId;
++        if (pControl->iParentId != iWindowId || !pControl->pGUIControl ||
++            ref(window)->GetControl(id) != pControl->pGUIControl)
+           throw WindowException("Control does not exist in window");
++        msg.SetPointer(pControl->pGUIControl);
+       }
+ 
+-      CGUIMessage msg(GUI_MSG_REMOVE_CONTROL, 0, 0);
+-      msg.SetPointer(pControl->pGUIControl);
+       CServiceBroker::GetAppMessenger()->SendGUIMessage(msg, iWindowId, wait);
+ 
+-      // Protect the cache for single and batch removals, without holding it across a wait.
++      // Unloading the window can detach the wrapper while the message
++      // waits. Leave a subsequent attachment alone.
+       std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
++      if (pControl->iParentId != iWindowId || pControl->iControlId != id ||
++          pControl->pGUIControl != msg.GetPointer())
++        return;
+       std::vector<AddonClass::Ref<Control>>::iterator it = vecControls.begin();
+       while (it != vecControls.end())
+       {
+diff --git a/xbmc/pvr/guilib/GUIEPGGridContainer.cpp b/xbmc/pvr/guilib/GUIEPGGridContainer.cpp
+index 74a51a9c04d80baa82d4f41c13cb3fe55304a902..96e80de67c25213b0c209c3cf3c69151cd615b15 100644
+--- a/xbmc/pvr/guilib/GUIEPGGridContainer.cpp
++++ b/xbmc/pvr/guilib/GUIEPGGridContainer.cpp
+@@ -2286,24 +2286,18 @@ void CGUIEPGGridContainer::HandleRuler(bool bRender,
+ 
+   if (bRender)
+   {
+-    if (!m_rulerDateLayout)
++    auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++    if (!m_rulerDateLayout && gfx.SetClipRegion(m_posX, m_posY, m_width, m_height))
+     {
+-      // Render single ruler item with date of selected programme
+-      CServiceBroker::GetWinSystem()->GetGfxContext().SetClipRegion(m_posX, m_posY, m_width,
+-                                                                    m_height);
+       RenderItem(m_posX, m_posY, item.get(), false);
+-      CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
++      gfx.RestoreClipRegion();
+     }
+ 
+-    // render ruler items
+     GetProgrammeCacheOffsets(cacheBeforeRuler, cacheAfterRuler);
+-
+-    if (m_orientation == VERTICAL)
+-      CServiceBroker::GetWinSystem()->GetGfxContext().SetClipRegion(m_rulerPosX, m_rulerPosY,
+-                                                                    m_gridWidth, m_rulerHeight);
+-    else
+-      CServiceBroker::GetWinSystem()->GetGfxContext().SetClipRegion(m_rulerPosX, m_rulerPosY,
+-                                                                    m_rulerWidth, m_gridHeight);
++    if (!gfx.SetClipRegion(m_rulerPosX, m_rulerPosY,
++                           m_orientation == VERTICAL ? m_gridWidth : m_rulerWidth,
++                           m_orientation == VERTICAL ? m_rulerHeight : m_gridHeight))
++      return;
+   }
+   else if (bAssignDepth)
+   {
+@@ -2367,31 +2361,26 @@ void CGUIEPGGridContainer::HandleRuler(bool bRender,
+   {
+     item = m_gridModel->GetRulerItem(rulerOffset / m_blocksPerRulerItem + 1);
+ 
+-    if (m_orientation == VERTICAL)
++    const bool across = m_orientation == VERTICAL;
++    const float x = across ? pos : originRuler.x;
++    const float y = across ? originRuler.y : pos;
++    if (bRender)
+     {
+-      if (bRender)
+-        RenderItem(pos, originRuler.y, item.get(), false);
+-      else if (bAssignDepth)
+-        AssignItemDepth(item.get(), false);
+-      else
+-        ProcessItem(pos, originRuler.y, item, lastitem, false, m_rulerLayout, m_rulerLayout,
+-                    currentTime, dirtyregions, m_rulerWidth);
+-
+-      pos += m_rulerWidth;
++      // Keep each time at its tick. A clipped hour can read as a different
++      // time. Leave composite rulers (ticks, images, etc.) to the skin.
++      const auto* layout = item->GetLayout();
++      const float start = (across ? m_rulerPosX : m_rulerPosY) - pos;
++      const float endOfGrid = start + (across ? m_gridWidth : m_gridHeight);
++      if (!layout || !layout->IsSingleLabelClipped(across ? HORIZONTAL : VERTICAL, start, endOfGrid))
++        RenderItem(x, y, item.get(), false);
+     }
++    else if (bAssignDepth)
++      AssignItemDepth(item.get(), false);
+     else
+-    {
+-      if (bRender)
+-        RenderItem(originRuler.x, pos, item.get(), false);
+-      else if (bAssignDepth)
+-        AssignItemDepth(item.get(), false);
+-      else
+-        ProcessItem(originRuler.x, pos, item, lastitem, false, m_rulerLayout, m_rulerLayout,
+-                    currentTime, dirtyregions, m_rulerHeight);
+-
+-      pos += m_rulerHeight;
+-    }
++      ProcessItem(x, y, item, lastitem, false, m_rulerLayout, m_rulerLayout, currentTime,
++                  dirtyregions, across ? m_rulerWidth : m_rulerHeight);
+ 
++    pos += across ? m_rulerWidth : m_rulerHeight;
+     rulerOffset += m_blocksPerRulerItem;
+   }
+ 
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 3c7c17e298c95655ed0a2d409d33bb94c2ddc190..9bb37dd4baf99b82fe68a89245960f694dd430f7 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -529,7 +529,12 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
+         if (iItem < 0) break;
+         if (iAction == ACTION_SELECT_ITEM || iAction == ACTION_MOUSE_LEFT_CLICK)
+         {
+-          OnSelect(iItem);
++          // A dialog can start playback and still report no change to the item.
++          // Only pass on a declined selection if the input window stayed the same.
++          const auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
++          const auto activation = windows.GetInputActivation();
++          if (OnSelect(iItem) || windows.GetInputActivation() != activation)
++            return true;
+         }
+         else if (iAction == ACTION_CONTEXT_MENU || iAction == ACTION_MOUSE_RIGHT_CLICK)
+         {

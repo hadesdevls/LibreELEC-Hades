@@ -10,6 +10,9 @@ using namespace ActiveAE;
 using Control = CSinkControlProtocol;
 using Data = CSinkDataProtocol;
 constexpr double GAP_MS = 640.0;
+// The sound that the output has to have taken after a measured start before the sink may write
+// silence of its own again: SILENCE_HELD_SOUND, in an engine whose output says no size of its own.
+constexpr double HELD_SOUND = 0.1;
 
 struct Stats : CEngineStats
 {
@@ -241,6 +244,30 @@ protected:
     EXPECT_TRUE(m_dataPort.SendOutMessage(Data::SAMPLE, &packet, sizeof(packet)));
     return packet;
   }
+  // One packet (2 ms of PCM, 32 ms of E-AC-3) is too little sound to go on with: the sink still holds
+  // its silence, up to the packet that completes what the output needs, and not one further.
+  void FillHeld(int packets)
+  {
+    const double lasts = raw ? 1536.0 / 48000 : 96.0 / 48000;
+    double taken = packets * lasts;
+    while (taken < HELD_SOUND - 1e-6)
+    {
+      ASSERT_TRUE(t.stats.Held()) << taken * 1000 << " ms of sound are not enough";
+      auto* packet = Queue(67);
+      Step(m_dataPort);
+      Answer(m_dataPort, Data::RETURNSAMPLE, packet);
+      taken += lasts;
+    }
+    // (a sum of fractions can fall short of the whole by less than any sample)
+    if (t.stats.Held())
+    {
+      ASSERT_LT(taken, HELD_SOUND + 1e-6) << "held for longer than it takes";
+      auto* packet = Queue(67);
+      Step(m_dataPort);
+      Answer(m_dataPort, Data::RETURNSAMPLE, packet);
+    }
+    EXPECT_FALSE(t.stats.Held());
+  }
   void Done(int drained)
   {
     Send(m_dataPort, Data::DRAIN);
@@ -287,7 +314,7 @@ protected:
     Step(m_dataPort);
     Answer(m_dataPort, Data::RETURNSAMPLE, first);
     EXPECT_EQ(t.stats.Pending(), raw ? 1 : 96);
-    EXPECT_FALSE(t.stats.Held());
+    EXPECT_TRUE(t.stats.Held()) << "the first packet alone does not end it";
     EXPECT_FALSE(t.stats.Stopped());
     EXPECT_EQ(t.opens, writesTo);
     EXPECT_EQ(t.closes, writesTo - 1);
@@ -304,8 +331,12 @@ protected:
       const double lost = t.failures
                               ? std::chrono::duration<double, std::milli>(t.failedAt - at).count()
                               : 0;
-      EXPECT_GE(leading + 1, (GAP_MS - elapsed) * rate);
-      EXPECT_LE(leading, (GAP_MS - lost) * rate + 1);
+      // The pauses of this stream (E-AC-3) are whole audio blocks, of 256 samples (AE::SYNC::RawPauseAfter()): the
+      // nearest number of them, so half of one more or less at most.
+      const unsigned int block = raw ? 256 * 4 : 1;
+      EXPECT_EQ(leading % block, 0u);
+      EXPECT_GE(leading + block / 2 + 1, (GAP_MS - elapsed) * rate);
+      EXPECT_LE(leading, (GAP_MS - lost) * rate + block / 2 + 1);
       EXPECT_GT(leading, raw ? 6144u : 192u);
     }
     else
@@ -313,6 +344,7 @@ protected:
     Step(m_dataPort);
     Answer(m_dataPort, Data::RETURNSAMPLE, second);
     EXPECT_EQ(t.heard, (Heard{{writesTo, 65}, {writesTo, 66}}));
+    ASSERT_NO_FATAL_FAILURE(FillHeld(2));
     Done(1);
   }
   void Stop(Fault fault, bool passthrough, bool active = false)
@@ -453,6 +485,41 @@ TEST_F(BeforeSample, PauseWhilePriming)
   Send(m_controlPort, Control::HOLDPCM);
   Answer(m_controlPort, Control::ACC);
   t.stats.Reset(48000, true); // HoldPcmStream owns the returned packet
+  Done(1);
+}
+
+// A late E-AC-3 packet is dropped whole. The following packet then
+// needs a shorter pause first. A failed write of that pause must not
+// take the still untouched packet down with the failed output.
+TEST_F(BeforeSample, CompensationPause)
+{
+  ASSERT_NO_FATAL_FAILURE(Open(true));
+  auto* start = Queue(64);
+  Step(m_dataPort);
+  Answer(m_dataPort, Data::RETURNSAMPLE, start);
+  ASSERT_EQ(t.heard, (Heard{{1, 64}}));
+
+  AEDelayStatus status;
+  t.stats.GetDelayHoldingSilence(status);
+  t.stats.SinkGap(status, 0.0, 0.014);
+  auto* skipped = Queue(65);
+  auto* next = Queue(66);
+  Step(m_dataPort);
+  Answer(m_dataPort, Data::RETURNSAMPLE, skipped);
+  ASSERT_EQ(t.stats.Pending(), 1);
+  ASSERT_EQ(t.heard, (Heard{{1, 64}}));
+  ASSERT_TRUE(t.stats.Held());
+
+  t.fault = Fault::ERROR;
+  Step(m_dataPort);
+  Answer(m_dataPort, Data::RETURNSAMPLE, next);
+  EXPECT_EQ(t.afterFailure, 0);
+  EXPECT_EQ(t.failures, 1);
+  EXPECT_EQ(t.opens, 2);
+  EXPECT_EQ(t.closes, 1);
+  EXPECT_EQ(t.heard, (Heard{{1, 64}, {2, 66}}));
+  // (it went out whole on the new device, and counts)
+  ASSERT_NO_FATAL_FAILURE(FillHeld(1));
   Done(1);
 }
 } // namespace

@@ -1,0 +1,563 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:53:49 +0000
+Subject: [PATCH] Dolby Vision: a second curve to lift the black
+
+"Raise near-black tones" gives most of its lift to the tones next to
+black, so on some displays the shadows a little above stay too dark or
+run together. With "Raise near-black tones: curve" at "All shadows
+evenly", the lift falls in a straight line to the same end: those
+shadows are raised more, and more steps stay apart next to black. The
+first curve stays as the default.
+---
+ .../resources/strings.po                      | 24 +++++++++++++++++
+ system/settings/settings.xml                  | 22 ++++++++++++++++
+ tools/dvbridge/dvbridge_gl_pack.c             |  2 +-
+ tools/dvbridge/dvbridge_gl_pack.h             | 26 +++++++++++++++----
+ tools/dvbridge/dvbridge_render.c              | 10 ++++---
+ tools/dvbridge/dvbridge_render.h              |  4 ++-
+ tools/dvbridge/dvbridge_source.c              |  9 ++++---
+ tools/dvbridge/dvbridge_source.h              |  3 ++-
+ tools/dvbridge/pack_gles300.frag              | 11 +++++---
+ .../VideoRenderers/DVBridgeGLES.cpp           |  6 ++---
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  5 +++-
+ .../VideoRenderers/HadesScopesGL.cpp          |  5 ++--
+ .../VideoRenderers/HadesScopesSent.h          | 11 +++++---
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/HadesProfileCompare.h           |  8 ++++--
+ xbmc/settings/HadesProfiles.h                 |  5 ++--
+ xbmc/settings/Settings.h                      |  3 +++
+ xbmc/windowing/gbm/DVEngineSettings.h         |  9 ++++---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 10 ++++---
+ 19 files changed, 135 insertions(+), 39 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index f0b1d28dca400f837ebb3030a17fe03294849744..65c68eec3b5c5271df09bce30258b1f1f060c855 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36635,3 +36635,27 @@ msgstr ""
+ msgctxt "#67665"
+ msgid "Show the logo of a film or series as its title"
+ msgstr ""
++
++#. Hades (3.1): label of setting "videoscreen.hadesdvblackliftcurve", after #64104
++#: system/settings/settings.xml
++msgctxt "#67760"
++msgid "Raise near-black tones: curve"
++msgstr ""
++
++#. Hades (3.1): help of setting "videoscreen.hadesdvblackliftcurve"; "Lift the black" is #64104, the two choices #67762 and #67763
++#: system/settings/settings.xml
++msgctxt "#67761"
++msgid "How quickly the effect of \"Raise near-black tones\" fades above black. Near black, the default: most of it goes to the tones just above black, and it fades quickly. All shadows evenly: it fades in a straight line, so the dark tones a little above black are raised more, and the darkest ones keep more of the difference between them; try it if the shadows stay too dark or run together with the other one. Both start with the same amount and end at the same tone: everything brighter is sent exactly as the video has it, and black and the black bars stay as they are. Takes effect from the next video."
++msgstr ""
++
++#. Hades (3.1): value of setting "videoscreen.hadesdvblackliftcurve"
++#: system/settings/settings.xml
++msgctxt "#67762"
++msgid "Near black"
++msgstr ""
++
++#. Hades (3.1): value of setting "videoscreen.hadesdvblackliftcurve"
++#: system/settings/settings.xml
++msgctxt "#67763"
++msgid "All shadows evenly"
++msgstr ""
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 4ef497b1d01d319f171a7e9dfef3efb570223908..6558fb8c6febd9b25e6bf2ba5dd556ad3c4d7572 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5495,6 +5495,28 @@
+           </constraints>
+           <control type="spinner" format="integer" />
+         </setting>
++        <!-- Hades: how what the lift adds falls (DVBRIDGE_BLACK_LIFT_EVEN of tools/dvbridge/dvbridge_gl_pack.h, issue
++             #37): the same start and the same end; 0 by default, with the square of the distance, as it always was -->
++        <setting id="videoscreen.hadesdvblackliftcurve" type="integer" label="67760" help="67761">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>3</level>
++          <default>0</default>
++          <constraints>
++            <options>
++              <option label="67762">0</option> <!-- most of it next to black -->
++              <option label="67763">1</option> <!-- in a straight line -->
++            </options>
++          </constraints>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdvblacklift" operator="gt">0</dependency>
++          </dependencies>
++          <control type="spinner" format="string" />
++        </setting>
+         <!-- Hades: brighter than mastered in standard (TV-led) output, a choice that is not the most faithful: a scene
+              whose brightest is below the display's peak is taken up towards it in the pixels of every transport and in
+              the level 1 block sent, on the curve of videoscreen.hadesdvexpand, and the trims of the video are left out
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 8384fd5aee26e7a5b58237dc9e97ab8a1b06af25..a7a8c5df05c0cb7d1f81e0dd6ae2828f38f2c8b7 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -904,7 +904,7 @@ bool dvbridge_gl_pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned f
+ void dvbridge_gl_packer_black_lift(struct dvbridge_gl_packer *p, unsigned lift)
+ {
+     if (p)
+-        p->lift = lift < DVBRIDGE_BLACK_LIFT_MAX ? lift : DVBRIDGE_BLACK_LIFT_MAX;
++        p->lift = dvbridge_black_lift_of(lift);
+ }
+ 
+ void dvbridge_gl_packer_brighter(struct dvbridge_gl_packer *p, const unsigned codes[3])
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index 335bd2af06b029bdb46fccf8135f48626dd58bde..2533e25f8b6bd951e45184ea44de64864c084e30 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -56,18 +56,34 @@ bool dvbridge_gl_pack(struct dvbridge_gl_packer *packer, unsigned pq_texture,
+  * every packer on every GPU makes the same codes: this function, the shaders of the source
+  * transport (dvbridge_source.c, CCM_HELPERS), of pack_gles300.frag and of the direct way
+  * (pack_active_area() of dvbridge_render.c, whose black is 256). Never lower (y' >= y), never
+- * decreasing: the same order of codes. lift 0: y. */
++ * decreasing: the same order of codes. lift 0: y.
++ * (3.1) With DVBRIDGE_BLACK_LIFT_EVEN in lift (videoscreen.hadesdvblackliftcurve), what is added falls in a straight
++ * line from lift, at black, to nothing 4 lift codes above it, a quarter of the distance left: the shadows in the middle
++ * of that reach are raised more, and those next to black keep three codes of every four instead of one of every two (the
++ * square of the distance is at its steepest there, and is what has been sent since 2.0). The same start, the same end,
++ * the same four codes above black. It travels in the value itself, so that no transport, no cache and no reader of what
++ * is sent can take the one without the other: dvbridge_black_lift_of() makes it. */
+ #define DVBRIDGE_BLACK_LIFT_MAX 256
++#define DVBRIDGE_BLACK_LIFT_EVEN 0x10000u
++/* lift: codes, with DVBRIDGE_BLACK_LIFT_EVEN or not; what every packer keeps of it (0: none, of either shape) */
++static inline unsigned dvbridge_black_lift_of(unsigned lift)
++{
++    const unsigned codes = lift & (DVBRIDGE_BLACK_LIFT_EVEN - 1u);
++    return !codes ? 0u
++                  : (codes < DVBRIDGE_BLACK_LIFT_MAX ? codes : DVBRIDGE_BLACK_LIFT_MAX) |
++                        (lift & DVBRIDGE_BLACK_LIFT_EVEN);
++}
+ static inline unsigned dvbridge_black_lift_code(unsigned y, unsigned black, unsigned lift)
+ {
+     if (!lift || y <= black)
+         return y;
+-    const unsigned d = y - black, span = 4u * lift, r = d < span ? span - d : 0u;
+-    const unsigned up = (r * r + 8u * lift) / (16u * lift);
++    const unsigned codes = lift & (DVBRIDGE_BLACK_LIFT_EVEN - 1u);
++    const unsigned d = y - black, span = 4u * codes, r = d < span ? span - d : 0u;
++    const unsigned up = lift & DVBRIDGE_BLACK_LIFT_EVEN ? (r + 2u) / 4u : (r * r + 8u * codes) / (16u * codes);
+     return y + (d < 4u ? (up * d + 2u) / 4u : up);
+ }
+-/* Hades: the lift of dvbridge_gl_pack() from now on (0 to DVBRIDGE_BLACK_LIFT_MAX; 0, the default: the
+- * picture's codes); never that of the packings without metadata (Low-Latency) */
++/* Hades: the lift of dvbridge_gl_pack() from now on (0 to DVBRIDGE_BLACK_LIFT_MAX, with DVBRIDGE_BLACK_LIFT_EVEN or
++ * not; 0, the default: the picture's codes); never that of the packings without metadata (Low-Latency) */
+ #define DVBRIDGE_GL_PACKER_BLACK_LIFT 1
+ void dvbridge_gl_packer_black_lift(struct dvbridge_gl_packer *packer, unsigned lift);
+ /* Hades: more brightness in the pixels of standard (TV-led) output, a choice that is not the most faithful
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index ce8a1233a264392e0a3ba10aa31ff3bb0bf23711..9086e64a56ed944a170b1015c1e236bc1389cbce 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -792,13 +792,15 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         /*
+          * Hades: step 3a, the black lifted (dv_lift, 0 by default), before the
+          * metadata bit: the codes of dvbridge_black_lift_code() (dvbridge_gl_pack.h)
+-         * with black at 256, as pack_gles300.frag makes them.
++         * with black at 256, as pack_gles300.frag makes them (0x10000 in it: in a straight line).
+          */
+         "    if (dv_lift != 0u && pk_luma > 256u) {\n"
+         "        uint pk_d = pk_luma - 256u;\n"
+-        "        uint pk_span = 4u * dv_lift;\n"
++        "        uint pk_n = dv_lift & 0xFFFFu;\n"
++        "        uint pk_span = 4u * pk_n;\n"
+         "        uint pk_r = pk_span - min(pk_d, pk_span);\n"
+-        "        uint pk_up = (pk_r * pk_r + 8u * dv_lift) / (16u * dv_lift);\n"
++        "        uint pk_up = dv_lift > 0xFFFFu ? (pk_r + 2u) / 4u\n"
++        "                                       : (pk_r * pk_r + 8u * pk_n) / (16u * pk_n);\n"
+         "        pk_luma += pk_d < 4u ? (pk_up * pk_d + 2u) / 4u : pk_up;\n"
+         "    }\n";
+     static const char chroma[] =
+@@ -6235,7 +6237,7 @@ void dvbridge_render_set_black_step(struct dvbridge_renderer *r, int step)
+ void dvbridge_render_set_black_lift(struct dvbridge_renderer *r, int lift)
+ {
+     if (r)
+-        r->black_lift = lift < 0 ? 0u : lift > DVBRIDGE_BLACK_LIFT_MAX ? DVBRIDGE_BLACK_LIFT_MAX : (unsigned)lift;
++        r->black_lift = lift < 0 ? 0u : dvbridge_black_lift_of((unsigned)lift);
+ }
+ 
+ /* Hades: more brightness as the serializer is told it: in standard output only. A picture of Low-Latency is mapped
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 9a378b4b35ba53bf4feab49ba506d3569ee94680..93ef21406bcb031faecfa3fefb983c3e2edd5a4b 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -928,6 +928,8 @@ void dvbridge_render_set_black_step(struct dvbridge_renderer *renderer, int step
+  * (dvbridge_black_lift_code() of dvbridge_gl_pack.h), in every transport of a frame with metadata: the source
+  * transport (dvbridge_source_black_lift()), the converted one (dvbridge_gl_packer_black_lift()) and the direct
+  * way (its packing and the bars it writes first); never in Low-Latency, whose picture is mapped to the display.
++ * (3.1) With DVBRIDGE_BLACK_LIFT_EVEN in it, what is added falls in a straight line instead of with the square of the
++ * distance (videoscreen.hadesdvblackliftcurve).
+  * From the next frame packed; 0, the default: the picture's codes, the same bytes as without it. */
+ #define DVBRIDGE_RENDER_BLACK_LIFT 1
+ void dvbridge_render_set_black_lift(struct dvbridge_renderer *renderer, int lift);
+@@ -994,7 +996,7 @@ struct dvbridge_sent {
+     int affine;
+     float to_rgb[9], offset[3], lms[9]; /* row-major */
+     /* what the packer does to the luma code after the picture (dvbridge_black_lift_code(), dvbridge_brighter_code()): of
+-     * a picture that is not packed; 0: nothing */
++     * a picture that is not packed; 0: nothing (the lift with DVBRIDGE_BLACK_LIFT_EVEN in it, or not) */
+     unsigned black_lift, brighter[3];
+ };
+ bool dvbridge_render_sent(const struct dvbridge_renderer *renderer, struct dvbridge_sent *sent);
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index 34b38b77a0a904ada2a92254d64f507650dfdd6c..c9baf78721b7843b9d7af3a10361b619dd1b2fa0 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -1018,7 +1018,7 @@ static const char PICTURE[] =
+     /* Hades: the black lifted (dvbridge_source_black_lift(), 0: not), a choice that is not the most */ \
+     /* faithful: the luma code y raised by about black_lift just above the code of black (black.x), */ \
+     /* which stays as it is, less and less higher up, and not at all from 4 black_lift above black */ \
+-    /* on. Integers: the codes of dvbridge_black_lift_code() (dvbridge_gl_pack.h). */ \
++    /* on. 0x10000 in it: in a straight line. Integers: dvbridge_black_lift_code() (dvbridge_gl_pack.h). */ \
+     "uniform highp uint black_lift;\n" \
+     "highp uint ccm_lift(highp uint y)\n" \
+     "{\n" \
+@@ -1026,9 +1026,10 @@ static const char PICTURE[] =
+     "    if (black_lift == 0u || y <= b)\n" \
+     "        return y;\n" \
+     "    highp uint d = y - b;\n" \
+-    "    highp uint span = 4u * black_lift;\n" \
++    "    highp uint codes = black_lift & 0xFFFFu;\n" \
++    "    highp uint span = 4u * codes;\n" \
+     "    highp uint r = span - min(d, span);\n" \
+-    "    highp uint up = (r * r + 8u * black_lift) / (16u * black_lift);\n" \
++    "    highp uint up = black_lift > 0xFFFFu ? (r + 2u) / 4u : (r * r + 8u * codes) / (16u * codes);\n" \
+     "    return y + (d < 4u ? (up * d + 2u) / 4u : up);\n" \
+     "}\n" \
+     /* Hades: more brightness (dvbridge_source_brighter(), 0 0 0: none), a choice that is not the */ \
+@@ -4338,7 +4339,7 @@ void dvbridge_source_forget(struct dvbridge_source_packer *p)
+ void dvbridge_source_black_lift(struct dvbridge_source_packer *p, unsigned lift)
+ {
+     if (p)
+-        p->lift = lift < DVBRIDGE_BLACK_LIFT_MAX ? lift : DVBRIDGE_BLACK_LIFT_MAX;
++        p->lift = dvbridge_black_lift_of(lift);
+ }
+ 
+ void dvbridge_source_brighter(struct dvbridge_source_packer *p, const unsigned codes[3])
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index 5aad1eccdbb874476ab1ccb931234a5373d4891c..24fe585125d31d61d75f976c1ac8f75fdfaeed6f 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -314,7 +314,8 @@ bool dvbridge_source_pack_own(struct dvbridge_source_packer *packer, const struc
+ /* Whether the next dvbridge_source_scale() or dvbridge_source_scale_from() leaves the rows of its luma to
+  * dvbridge_source_pack_own() (its *scaled_luma is then no luma for the other calls, only not 0); for that one only */
+ void dvbridge_source_leave_luma(struct dvbridge_source_packer *packer, bool leave);
+-/* Hades: the black lifted by dvbridge_source_pack() from the next call on (0 to DVBRIDGE_BLACK_LIFT_MAX;
++/* Hades: the black lifted by dvbridge_source_pack() from the next call on (0 to DVBRIDGE_BLACK_LIFT_MAX, with
++ * DVBRIDGE_BLACK_LIFT_EVEN or not;
+  * 0, the default: the codes of the composer), at the code of black of the picture's representation
+  * (black[0] of its parameters): dvbridge_black_lift_code() of dvbridge_gl_pack.h, on the luma of every
+  * pixel, the metadata bit put into its chroma after it. A choice that is not the most faithful
+diff --git a/tools/dvbridge/pack_gles300.frag b/tools/dvbridge/pack_gles300.frag
+index b853f0347989806bd83a2d19801a6b13d248f99a..30c30a666199dc7023ef4f2829c7c1d572f3fc28 100644
+--- a/tools/dvbridge/pack_gles300.frag
++++ b/tools/dvbridge/pack_gles300.frag
+@@ -58,7 +58,8 @@ uniform uint packet_count;
+ // Non-zero: framebuffer row r is raster row 2159 - r (1079 - r at 1920x1080).
+ uniform uint flip_y;
+ 
+-// Hades: the black lifted, in luma codes at black (0: not; Low-Latency: 0).
++// Hades: the black lifted, in luma codes at black (0: not; Low-Latency: 0),
++// and 0x10000 with them where it falls in a straight line.
+ // A choice that is not the most faithful (dvbridge_gl_packer_black_lift()).
+ uniform uint black_lift;
+ 
+@@ -293,13 +294,15 @@ void main()
+     // Hades: Step 3a: the black lifted (black_lift, 0 by default), before the
+     // metadata bit, whose scrambling takes this luma: raised by about
+     // black_lift just above black (256), which stays as it is, less and less
+-    // higher up, and not at all from 4 black_lift above black on. Integers:
++    // higher up (the square of the distance left, or a quarter of it in a
++    // straight line), and not at all from 4 black_lift above black on. Integers:
+     // the codes of dvbridge_black_lift_code() (dvbridge_gl_pack.h).
+     if (black_lift != 0u && luma > 256u) {
+         uint d = luma - 256u;
+-        uint span = 4u * black_lift;
++        uint codes = black_lift & 0xFFFFu;
++        uint span = 4u * codes;
+         uint r = span - min(d, span);
+-        uint up = (r * r + 8u * black_lift) / (16u * black_lift);
++        uint up = black_lift > 0xFFFFu ? (r + 2u) / 4u : (r * r + 8u * codes) / (16u * codes);
+         luma += d < 4u ? (up * d + 2u) / 4u : up;
+     }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index d5423bf79e4084c0da66d683f4b35f3d6c8e48bc..79671992e6e9826fa5f774ed1f0cfc92aa0ca9c0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2474,10 +2474,10 @@ void CDVBridgeGLES::SetBlackStep(int step)
+   dvbridge_render_set_black_step(m_renderer, step);
+ }
+ 
+-void CDVBridgeGLES::SetBlackLift(int codes)
++void CDVBridgeGLES::SetBlackLift(int codes, bool even)
+ {
+-  m_blackLift = codes;
+-  dvbridge_render_set_black_lift(m_renderer, codes);
++  m_blackLift = codes > 0 && even ? codes | static_cast<int>(DVBRIDGE_BLACK_LIFT_EVEN) : codes;
++  dvbridge_render_set_black_lift(m_renderer, m_blackLift);
+ }
+ 
+ void CDVBridgeGLES::SetBrighter(int mode)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 98ec8a62a7a8b11c5ba9013f567c5eb5fcfcf483..8622868ec46fd7a288778ba4e5c12a9414886744 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -556,6 +556,9 @@ public:
+   void SetBlackStep(int step);
+   //! Hades: the black lifted in the pixels of standard (TV-led) output, in luma codes of 12 bits at
+   //! black, a choice that is not the most faithful (videoscreen.hadesdvblacklift,
++  //! dvbridge_render_set_black_lift()); 0 by default, the picture's codes; even: falling in a straight
++  //! line (videoscreen.hadesdvblackliftcurve)
++  void SetBlackLift(int codes, bool even);
+   //! dvbridge_render_set_black_lift()); 0 by default, the picture's codes
+   void SetBlackLift(int codes);
+   //! Hades: brighter than mastered in standard (TV-led) output, in the pixels and the level 1 block
+@@ -1006,7 +1009,7 @@ private:
+   dvbridge_hdr10_mapping m_lowLatency{};
+   bool m_trimsWanted = true; //!< Hades: see SendTrims()
+   int m_blackStep = 0; //!< Hades: see SetBlackStep()
+-  int m_blackLift = 0; //!< Hades: see SetBlackLift()
++  int m_blackLift = 0; //!< Hades: see SetBlackLift(): the codes, with DVBRIDGE_BLACK_LIFT_EVEN or not
+   int m_brighter = 0; //!< Hades: see SetBrighter()
+   int m_brighterStart = 0; //!< Hades: see SetBrighterShape()
+   int m_brighterHeld = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index 9325ed6bc87ea3b73eaf14569c7dd110e3c44933..96cb7fcfe30172f3f0e04f687182a0f9a9590048 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -178,9 +178,10 @@ uint lumaSent(uint y)
+   if (uAfter.x == 0u || y <= black)
+     return y;
+   uint d = y - black;
+-  uint span = 4u * uAfter.x;
++  uint codes = uAfter.x & 0xFFFFu; // (LIFT_EVEN over them: in a straight line)
++  uint span = 4u * codes;
+   uint r = span - min(d, span);
+-  uint up = (r * r + 8u * uAfter.x) / (16u * uAfter.x);
++  uint up = uAfter.x > 0xFFFFu ? (r + 2u) / 4u : (r * r + 8u * codes) / (16u * codes);
+   return y + (d < 4u ? (up * d + 2u) / 4u : up);
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesSent.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesSent.h
+index 47353c651b52347fbd81b70c9aa4bdf7d185abcb..6bc839524e6a0b64b6c5d5c16031ce63234d9cf8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesSent.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesSent.h
+@@ -24,6 +24,9 @@
+ namespace HADES_SCOPES
+ {
+ 
++//! In SentFormat::lift, the lift falls in a straight line (DVBRIDGE_BLACK_LIFT_EVEN)
++constexpr unsigned int LIFT_EVEN = 0x10000u;
++
+ //! How the codes are read (dvbridge_render_sent(), whose terms these are)
+ struct SentFormat
+ {
+@@ -33,7 +36,8 @@ struct SentFormat
+   bool affine = true;
+   std::array<int, 3> black{};
+   std::array<int, 4> active{}; //!< x0, y0, x1, y1 on the raster: black outside
+-  unsigned int lift = 0; //!< what the packer does to the luma after these codes; 0: nothing, or done already
++  //! what the packer does to the luma after these codes; 0: nothing, or done already; with LIFT_EVEN or not
++  unsigned int lift = 0;
+   std::array<unsigned int, 3> brighter{};
+ 
+   bool operator==(const SentFormat&) const = default;
+@@ -56,8 +60,9 @@ inline unsigned int SentLuma(const SentFormat& f, unsigned int y)
+   const auto black = static_cast<unsigned int>(std::max(f.black[0], 0));
+   if (f.lift == 0 || y <= black)
+     return y;
+-  const unsigned int d = y - black, span = 4u * f.lift, r = span - std::min(d, span);
+-  const unsigned int up = (r * r + 8u * f.lift) / (16u * f.lift);
++  const unsigned int codes = f.lift & (LIFT_EVEN - 1u);
++  const unsigned int d = y - black, span = 4u * codes, r = span - std::min(d, span);
++  const unsigned int up = f.lift & LIFT_EVEN ? (r + 2u) / 4u : (r * r + 8u * codes) / (16u * codes);
+   return y + (d < 4u ? (up * d + 2u) / 4u : up);
+ }
+ 
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 47ef3f7d452c4ed3e073c5b36ae5d8efa158160e..a4a223c0d4230279a0fcafdd5696d14fe7d93f8f 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -479,6 +479,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvl3neutral",
+     "videoscreen.hadesdvblackstep",
+     "videoscreen.hadesdvblacklift",
++    "videoscreen.hadesdvblackliftcurve",
+     "videoscreen.hadesdvbrighter",
+     "videoscreen.hadesdvbrighterstart",
+     "videoscreen.hadesdvbrighteramount",
+diff --git a/xbmc/settings/HadesProfileCompare.h b/xbmc/settings/HadesProfileCompare.h
+index e2d394129f66f2d037aa2d61d4f47917a8e57e90..42d6926df0c77860a3deb95f11bfac350b73f341 100644
+--- a/xbmc/settings/HadesProfileCompare.h
++++ b/xbmc/settings/HadesProfileCompare.h
+@@ -88,8 +88,8 @@ inline bool Reaches(Route route, std::string_view setting)
+     case Route::HDR_TUNNEL:
+       return false;
+     case Route::DV_STANDARD:
+-      return one({"hadesdvcm40", "hadesdvnotrims", "hadesdvblacklift", "hadesdvbrighter",
+-                  "hadesdvbrighterstart", "hadesdvbrighteramount"});
++      return one({"hadesdvcm40", "hadesdvnotrims", "hadesdvblacklift", "hadesdvblackliftcurve",
++                  "hadesdvbrighter", "hadesdvbrighterstart", "hadesdvbrighteramount"});
+     case Route::DV_LOW_LATENCY:
+       return one({"hadesdvcm40", "hadesdvnotrims", "hadesdvtrimpasshdr", "hadesdvexpand",
+                   "hadesdvbrighterstart", "hadesdvbrighteramount", "hadesdvllcurve"});
+@@ -128,10 +128,14 @@ inline bool SamePicture(Route route,
+   const bool shapeless =
+       route != Route::UNKNOWN && off(route == Route::DV_STANDARD ? "videoscreen.hadesdvbrighter"
+                                                                  : "videoscreen.hadesdvexpand");
++  // (nor how the lift of the black falls while there is none)
++  const bool unlifted = route != Route::UNKNOWN && off("videoscreen.hadesdvblacklift");
+   for (const std::string& id : Settings())
+   {
+     if (!Reaches(route, id) || value(a, id) == value(b, id))
+       continue;
++    if (unlifted && id == "videoscreen.hadesdvblackliftcurve")
++      continue;
+     if (shapeless &&
+         (id == "videoscreen.hadesdvbrighterstart" || id == "videoscreen.hadesdvbrighteramount"))
+       continue;
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index 5cdb019dcc9e1eee5f9daa00bf0744519b718e1b..8ea2ed48bc26763f020037f1b428538031f929a6 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -48,7 +48,7 @@ constexpr std::string_view PICTURE_VERSION = "v2";
+ constexpr std::string_view STEREO_VERSION = "v3";
+ //! At most this many profiles, settings in a profile, bytes of a name and bytes of the text
+ constexpr size_t MAX_PROFILES = 16;
+-constexpr size_t MAX_SETTINGS = 50; // (every one of Settings(), once)
++constexpr size_t MAX_SETTINGS = 51; // (every one of Settings(), once)
+ constexpr size_t MAX_NAME = 40;
+ constexpr size_t MAX_TEXT = 49152; // (3.0: 16384 before it; sixteen profiles with every setting are some 40000)
+ //! Decide(): no profile for the video, chosen for it by hand ("None" in the video settings of the
+@@ -73,7 +73,7 @@ constexpr int NO_PROFILE = -2;
+  * and SDR videos in Dolby Vision): it changes how a video goes out, not how it looks. (3.0) And the picture by hand
+  * (windowing/gbm/PictureByHand.h): the shape of the curve, the times of the scenes, the peak of the film, a curve that the
+  * user drew (by its number) and the colour. And the light that a video has more of while it is shown in 3D, for the
+- * glasses. The list only grows, at its end: every profile that was kept is still read.
++ * glasses. (3.1) And how the lift of the black falls. The list only grows, at its end: every profile that was kept is still read.
+  */
+ inline const std::vector<std::string>& Settings()
+ {
+@@ -116,6 +116,7 @@ inline const std::vector<std::string>& Settings()
+       "videoscreen.hadesraisedblack",
+       "videoscreen.hadesburntsubs",
+       "videoplayer.hades3dbrighter",
++      "videoscreen.hadesdvblackliftcurve",
+   };
+   return settings;
+ }
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index e0e86acd878d74a8bc428896f855f5b833f15c3e..3f7cabeb028b9d59a252c98084b808c5ed68f822 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -756,6 +756,9 @@ public:
+   //! Hades: the black adjustment of standard (TV-led) Dolby Vision output (dvbridge_metadata.h, black_step)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBLACKSTEP = "videoscreen.hadesdvblackstep";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBLACKLIFT = "videoscreen.hadesdvblacklift";
++  //! ... and how what is added falls: 0 with the square of the distance to its end, 1 in a straight line
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVBLACKLIFTCURVE =
++      "videoscreen.hadesdvblackliftcurve";
+   //! Hades: brighter than mastered in standard (TV-led) Dolby Vision output (dvbridge_metadata.h, brighter)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBRIGHTER = "videoscreen.hadesdvbrighter";
+   //! Hades: where brighter than mastered starts and how much of its rise it gives, for the three settings that take a
+diff --git a/xbmc/windowing/gbm/DVEngineSettings.h b/xbmc/windowing/gbm/DVEngineSettings.h
+index 4f50126fd65df5962847990582767f6325e02ee0..1684fa1dd8e0ac9896c4a6f01073006259b1dcc1 100644
+--- a/xbmc/windowing/gbm/DVEngineSettings.h
++++ b/xbmc/windowing/gbm/DVEngineSettings.h
+@@ -123,8 +123,9 @@ struct CDVEngineSettings
+     bool aviBt2020 = false;
+     //! videoscreen.hadesdvblackstep
+     int blackStep = 0;
+-    //! videoscreen.hadesdvblacklift
++    //! videoscreen.hadesdvblacklift, videoscreen.hadesdvblackliftcurve
+     int blackLift = 0;
++    int blackLiftCurve = 0;
+     //! videoscreen.hadesdvbrighter
+     int brighter = 0;
+     //! videoscreen.hadesdvbrighterstart and videoscreen.hadesdvbrighteramount, as DVBrighterShape() reads them: where
+@@ -171,8 +172,9 @@ struct CDVEngineSettings
+   //! the black adjustment of standard output, in codes of the trim offset (CDVBridgeGLES::SetBlackStep())
+   int blackStep = 0;
+   //! the black lifted in the pixels of standard output, in luma codes at black, not the most faithful
+-  //! (CDVBridgeGLES::SetBlackLift())
++  //! (CDVBridgeGLES::SetBlackLift()), and whether it falls in a straight line (never without a lift)
+   int blackLift = 0;
++  bool blackLiftEven = false;
+   //! brighter than mastered in standard output, in the pixels and the level 1 metadata, not the most faithful
+   //! (CDVBridgeGLES::SetBrighter(): DVBRIDGE_BRIGHTER_*)
+   int brighter = 0;
+@@ -228,6 +230,7 @@ struct CDVEngineSettings
+     s.l3Neutral = read.l3Neutral;
+     s.blackStep = read.blackStep < -256 ? -256 : read.blackStep > 256 ? 256 : read.blackStep;
+     s.blackLift = read.blackLift < 0 ? 0 : read.blackLift > 256 ? 256 : read.blackLift;
++    s.blackLiftEven = s.blackLift && read.blackLiftCurve == 1;
+     s.brighter = read.brighter == 1 || read.brighter == 2 ? read.brighter : 0;
+     s.brighterStart = s.brighter && read.brighterStart > 100 ? std::min(read.brighterStart, 1000) : 0;
+     s.brighterHeld = s.brighter ? std::clamp(read.brighterHeld, 0, 100) : 0;
+@@ -302,7 +305,7 @@ struct CDVEngineSettings
+               std::to_string(blackStep) + " codes of the trim offset";
+     if (blackLift)
+       text += ", the black lifted in the pixels by " + std::to_string(blackLift) +
+-              " codes (not the most faithful)";
++              " codes" + (blackLiftEven ? ", falling in a straight line" : "") + " (not the most faithful)";
+     if (brighter)
+       text += std::string(", brighter than mastered in the pixels and the level 1 metadata, ") +
+               (brighter == 2 ? "highlights and mid-tones" : "highlights") + " (not the most faithful)" +
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index b7e3cbe89366c1ff78302a86c4593d7cdf171209..d39627c331ae479d3a20470516ff0ba7e382811f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -5303,6 +5303,8 @@ void DVProfileEngineRead(const std::shared_ptr<CSettings>& settings, CDVEngineSe
+   const unsigned int video = DVBRIDGE::VideoNumber();
+   read.trims = !ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false);
+   read.blackLift = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKLIFT, video, 0);
++  read.blackLiftCurve =
++      ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKLIFTCURVE, video, 0);
+   read.brighter = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER, video, 0);
+   DVBrighterShape(settings, video, read.brighterStart, read.brighterHeld);
+ }
+@@ -10978,22 +10980,24 @@ void CWinSystemGbmGLESContext::DVProfileReread(bool nextVideo)
+   const CDVEngineSettings resolved = CDVEngineSettings::Resolve(read, CDVEngineSettings::Advanced{});
+   m_dvEngine.trims = resolved.trims;
+   m_dvEngine.blackLift = resolved.blackLift;
++  m_dvEngine.blackLiftEven = resolved.blackLiftEven;
+   m_dvEngine.brighter = resolved.brighter;
+   m_dvEngine.brighterStart = resolved.brighterStart;
+   m_dvEngine.brighterHeld = resolved.brighterHeld;
+   if (m_dvBridge)
+   {
+     m_dvBridge->SendTrims(m_dvEngine.trims);
+-    m_dvBridge->SetBlackLift(m_dvEngine.blackLift);
++    m_dvBridge->SetBlackLift(m_dvEngine.blackLift, m_dvEngine.blackLiftEven);
+     m_dvBridge->SetBrighter(m_dvEngine.brighter);
+     m_dvBridge->SetBrighterShape(m_dvEngine.brighterStart, m_dvEngine.brighterHeld);
+   }
+   DVContentMappingRead();
+   CLog::Log(LOGINFO,
+-            "DVBridge: {}, the trims {}, the black lifted by {} and brighter than mastered {}{}",
++            "DVBridge: {}, the trims {}, the black lifted by {}{} and brighter than mastered {}{}",
+             nextVideo ? "the picture settings read for the video that takes native output over"
+                       : "a picture profile was chosen for this video: read again",
+             m_dvEngine.trims ? "sent" : "not sent", m_dvEngine.blackLift,
++            m_dvEngine.blackLiftEven ? " in a straight line" : "",
+             m_dvEngine.brighter == 2   ? "on the highlights and mid-tones"
+             : m_dvEngine.brighter == 1 ? "on the highlights"
+                                        : "off",
+@@ -11154,7 +11158,7 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+     m_dvBridge->SetMetadataForm(static_cast<int>(m_dvEngine.l5Form), m_dvEngine.levelOrder,
+                                 m_dvEngine.l254Zero, m_dvEngine.l3Neutral);
+     m_dvBridge->SetBlackStep(m_dvEngine.blackStep);
+-    m_dvBridge->SetBlackLift(m_dvEngine.blackLift);
++    m_dvBridge->SetBlackLift(m_dvEngine.blackLift, m_dvEngine.blackLiftEven);
+     m_dvBridge->SetBrighter(m_dvEngine.brighter);
+     m_dvBridge->SetBrighterShape(m_dvEngine.brighterStart, m_dvEngine.brighterHeld);
+   }

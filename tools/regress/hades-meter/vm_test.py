@@ -1,16 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present Hades
 #
-# hades-meter as it is in the image: its kernel, its systemd and udev, the package's units, rule and user, and the
-# program built with its compiler, in a virtual machine without a network or a disk of its own; a fake meter is plugged
-# into its USB (usbredir.py). Usage: vm_test.py BUILD-FOLDER PACKAGE PROGRAM WORK [short | LINE]
+# hades-meter as it is in the image: in a virtual machine (lib/image_vm.py), with a fake meter plugged into its USB
+# (usbredir.py). Usage: vm_test.py BUILD-FOLDER PACKAGE PROGRAM WORK [short | LINE]
 # (short: only who may open a meter, and what its unit lets it reach; LINE: a line of the shell to look at something)
-import json
 import os
 import re
-import shutil
-import socket
-import subprocess
 import sys
 import time
 
@@ -19,177 +14,32 @@ from bench import Checks, Screen
 from fake_meters import METERS, Faulty
 from usbredir import Plug
 
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here + '/../lib')
+import image_vm  # noqa: E402
+
 short = sys.argv[5:] == ['short']
 build, package, program, work = (os.path.abspath(a) for a in sys.argv[1:5])
-here = os.path.dirname(os.path.abspath(__file__))
-image = build + '/image/system'
 check = Checks()
-
-# ---- the machine's files: the image's, without what is large and of no use here
-HEAVY = re.compile(r'^(usr/lib/(kernel-overlays|kodi|hades-bdj|dri|firmware|gconv|pulseaudio|samba|libnvidia|libcuda|libnvcuvid|'
-                   r'libnvoptix|libLLVM|libgallium|libav|libsw|libvulkan|gbm|nvidia|python3.14/test)|usr/share|usr/cache|usr/config)')
-root = work + '/root'
-shutil.rmtree(root, ignore_errors=True)
-for folder, folders, files in os.walk(image):
-    at = os.path.relpath(folder, image)
-    at = '' if at == '.' else at + '/'
-    folders[:] = [d for d in folders if not HEAVY.match(at + d) or os.path.islink(folder + '/' + d)]
-    os.makedirs(root + '/' + at, exist_ok=True)
-    for f in files + [d for d in folders if os.path.islink(folder + '/' + d)]:
-        if not HEAVY.match(at + f):
-            shutil.copy2(folder + '/' + f, root + '/' + at + f, follow_symlinks=False)
-units = root + '/usr/lib/systemd/system'
-for wants in os.listdir(units):  # nothing of LibreELEC's own starts by itself, but what mounts and udev
-    if wants.endswith('.target.wants') and wants not in ('local-fs.target.wants', 'sockets.target.wants'):
-        shutil.rmtree(units + '/' + wants)
-for unit in ('hades-bdj.socket', 'hades-bdj-net.socket', 'hades-meter.socket'):
-    if os.path.lexists(units + '/sockets.target.wants/' + unit):
-        os.unlink(units + '/sockets.target.wants/' + unit)
-
-# what the build system does with the package
-recipe = open(package + '/package.mk').read()
-for f in os.listdir(package + '/system.d'):
-    shutil.copy(package + '/system.d/' + f, units)
-for f in os.listdir(package + '/udev.d'):
-    shutil.copy(package + '/udev.d/' + f, root + '/usr/lib/udev/rules.d')
-os.makedirs(root + '/usr/lib/hades-meter', exist_ok=True)
-shutil.copy(program, root + '/usr/lib/hades-meter/hades-meter')
-group = re.search(r'add_group (\w+) (\d+)', recipe).groups()
-user = re.search(r'add_user (\w+) x (\d+) (\d+) "([^"]*)" "([^"]*)" "([^"]*)"', recipe).groups()
-with open(root + '/etc/group', 'a') as f:
-    f.write('%s:x:%s:\n' % group)
-with open(root + '/etc/passwd', 'a') as f:
-    f.write('%s:x:%s:%s:%s:%s:%s\n' % user)
-enabled = re.findall(r'enable_service (\S+)', recipe)
-os.makedirs(units + '/sockets.target.wants', exist_ok=True)
-for one in enabled:
-    os.symlink('../' + one, units + '/sockets.target.wants/' + one)
-
-# what the first step of the image leaves in the storage: without the machine's id, systemd knows no user and no group
-for folder in ('.cache/userdb', '.config', '.kodi'):
-    os.makedirs(root + '/storage/' + folder, exist_ok=True)
-with open(root + '/storage/.cache/systemd-machine-id', 'w') as f:
-    f.write('0123456789abcdef0123456789abcdef\n')
-with open(root + '/storage/.cache/shadow', 'w') as f:
-    f.write('systemd-network:*:::::::\nroot:*:::::::\nnobody:*:::::::\n')
-
-# and what is only of this test
-os.makedirs(root + '/usr/share/hades-test')
-for f in ('guest.py', 'probe.py'):
-    shutil.copy(here + '/' + f, root + '/usr/share/hades-test/')
-with open(units + '/hades-test.service', 'w') as f:
-    f.write('[Unit]\nAfter=systemd-udev-trigger.service sockets.target\n[Service]\nStandardOutput=journal+console\n'
-            'ExecStart=/usr/bin/python3 -B /usr/share/hades-test/guest.py /dev/vport0p2\n')
-with open(units + '/hades-test.target', 'w') as f:
-    f.write('[Unit]\nRequires=basic.target\nWants=hades-test.service systemd-udevd.service systemd-udev-trigger.service\nAfter=basic.target\n'
-            'AllowIsolate=yes\n')
-service = open(package + '/system.d/hades-meter@.service').read()
-with open(units + '/hades-probe@.service', 'w') as f:
-    f.write(re.sub(r'ExecStart=.*', 'ExecStart=/usr/bin/python3 -B /usr/share/hades-test/probe.py', service)
-            .replace('MemoryMax=32M', 'MemoryMax=128M').replace('StandardError=journal', 'StandardError=null').replace('TasksMax=4', 'TasksMax=16'))
-with open(units + '/hades-probe.socket', 'w') as f:
-    f.write('[Socket]\nListenStream=/run/hades-probe.sock\nAccept=yes\n')
-
-disk = work + '/root.squashfs'
-if os.path.exists(disk):
-    os.unlink(disk)
-subprocess.run([build + '/toolchain/bin/mksquashfs', root, disk, '-comp', 'zstd', '-Xcompression-level', '1', '-all-root', '-no-progress',
-                '-processors', '4'], check=True, stdout=subprocess.DEVNULL)
-shutil.rmtree(root)
-
-# the kernel brings the image's own first step, which looks for the disk of the image: this one goes in its place
-FIRST = b"""#!/bin/sh
-/usr/bin/busybox mkdir -p /dev /proc /sys /sysroot
-/usr/bin/busybox mount -t devtmpfs none /dev
-/usr/bin/busybox mount -t squashfs -o ro /dev/vda /sysroot
-/usr/bin/busybox umount /dev
-exec /usr/bin/busybox switch_root /sysroot /usr/lib/systemd/systemd
-"""
-
-
-def cpio(name, data, mode):
-    head = b'070701' + b''.join(b'%08X' % v for v in (1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0))
-    out = head + name.encode() + b'\0'
-    out += b'\0' * (-len(out) % 4) + data
-    return out + b'\0' * (-len(out) % 4)
-
-
-with open(work + '/first.cpio', 'wb') as f:
-    f.write(cpio('hades-test-init', FIRST, 0o100755) + cpio('TRAILER!!!', b'', 0))
-
-# ---- the machine
-for name in ('usb.sock', 'test.sock'):
-    if os.path.exists(work + '/' + name):
-        os.unlink(work + '/' + name)
-plug = Plug(work + '/usb.sock')
+machine = image_vm.Machine(build, package, 'hades-meter', program, work, [here + '/probe.py'])
+run, guest, nobody = machine.run, machine.guest, machine.nobody
+user, group = machine.user, machine.group
+os.chdir(work)
+if os.path.exists('usb.sock'):
+    os.unlink('usb.sock')
+plug = Plug('usb.sock')
 plug.start()
-control = socket.socket(socket.AF_UNIX)
-control.bind(work + '/test.sock')
-control.listen(1)
-kernel = [d for d in os.listdir(build + '/build') if re.match(r'linux-\d', d)][0]
-log = open(work + '/console.log', 'wb')
-machine = subprocess.Popen(
-    ['qemu-system-x86_64', '-enable-kvm', '-machine', 'q35', '-cpu', 'host', '-m', '1024', '-smp', '2', '-nodefaults', '-no-user-config',
-     '-display', 'none', '-no-reboot', '-nic', 'none', '-name', 'hades-meter-test',
-     '-kernel', build + '/build/' + kernel + '/arch/x86/boot/bzImage',
-     '-initrd', work + '/first.cpio', '-append', 'rdinit=/hades-test-init systemd.unit=hades-test.target '
-                'console=hvc0 panic=-1 systemd.show_status=1 loglevel=4',
-     '-drive', 'file=%s,format=raw,if=virtio,readonly=on' % disk,
-     '-device', 'virtio-serial-pci,id=serial', '-chardev', 'stdio,id=console,signal=off', '-device', 'virtconsole,chardev=console',
-     '-chardev', 'socket,id=test,path=%s/test.sock' % work, '-device', 'virtserialport,chardev=test,name=hades.test,nr=2',
-     '-device', 'qemu-xhci,id=usb', '-chardev', 'socket,id=meter,path=%s/usb.sock' % work, '-device', 'usb-redir,chardev=meter,id=meter,bus=usb.0'],
-    stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 
 
-def stop(*_):
-    machine.kill()
-    machine.wait()
-    log.close()
-
-
-control.settimeout(60)
-end, _ = control.accept()
-end.settimeout(90)
-answers = end.makefile('rb')
-
-
-def guest(do, **more):
-    end.sendall(json.dumps(dict(more, do=do)).encode() + b'\n')
-    line = answers.readline()
-    if not line:
-        raise EOFError('the machine is gone')
-    return json.loads(line)
-
-
-def run(what):
-    return guest('run', what=what).get('ok', '')
-
-
-class Remote:
+class Remote(image_vm.Remote):
     """hades-meter there, as the player has it"""
-    count = 0
 
-    def __init__(self, to='/run/hades-meter/meter.sock'):
-        Remote.count += 1
-        self.name = str(Remote.count)
-        self.failed = guest('connect', name=self.name, to=to).get('failed')
-        self.greeting = self.hear() if not self.failed else ''
-
-    def hear(self):
-        got = guest('hear', name=self.name)
-        return got.get('ok', '')
-
-    def ask(self, line):
-        if guest('say', name=self.name, line=line).get('failed'):
-            return ''
-        return self.hear()
+    def __init__(self):
+        super().__init__(machine, '/run/hades-meter/meter.sock')
 
     def xyz(self, line='read'):
         answer = self.ask(line)
         return [float(v) for v in answer.split()[1:-1]] if answer.startswith(('xyz ', 'lux ')) else answer
-
-    def close(self):
-        guest('close', name=self.name)
 
 
 def there(seconds=15):
@@ -204,19 +54,8 @@ def there(seconds=15):
     return ''
 
 
-def nobody(seconds=5):
-    """waits for every instance to have ended"""
-    until = time.monotonic() + seconds
-    while time.monotonic() < until:
-        got = run("systemctl list-units --no-legend --plain 'hades-meter@*' | wc -l; pidof hades-meter")
-        if got.split() == ['0']:
-            return True
-        time.sleep(0.1)
-    return False
-
-
+machine.start(['-device', 'qemu-xhci,id=usb', '-chardev', 'socket,id=meter,path=usb.sock', '-device', 'usb-redir,chardev=meter,id=meter,bus=usb.0'])
 try:
-    json.loads(answers.readline())
     plug.ready.wait(30)
     print('  (%s)' % run('uname -r; systemctl --version | head -1').replace('\n', ' '))
 
@@ -224,7 +63,6 @@ try:
         plug.plug(METERS['i1d3-b'](Screen(physics.Display('oled', peak=100.0))))
         there()
         print(run(sys.argv[5]))
-        stop()
         sys.exit(0)
 
     # ---- nothing runs for it
@@ -357,26 +195,16 @@ try:
     screen = Screen(physics.Display('oled', peak=100.0))
     plug.plug(METERS['i1d3-b'](screen))
     there()
-    run('systemctl start hades-probe.socket')
-    probe = Remote('/run/hades-probe.sock')
-    said = {}
-    while True:
-        line = probe.hear()
-        if line in ('end', ''):
-            break
-        said[line.split('=')[0]] = line.partition('=')[2]
-    print('  (%s)' % '; '.join('%s: %s' % i for i in said.items()))
+    said = machine.probe()
     may = [k for k, v in said.items() if v.startswith('done')]
-    check('its unit lets it reach nothing but the meter', line == 'end' and may == [], may or line)
+    check('its unit lets it reach nothing but the meter', may == [], may)
     check('of what is for everybody in /dev, too', said.get('devices-for-all', '') != '', said)
     check('of the devices of USB, one', said.get('usb-may') == '1' and int(said.get('usb-may-not', '0')) >= 2, said)
     check('as its user, for ever', said.get('who', '').startswith('%s %s' % (user[1], group[1])) and
           said.get('caps') == '0000000000000000 0000000000000000 1', said)
-    probe.close()
     check('nothing was asked of USB that is not known here', plug.wrong == [], plug.wrong)
-    bad = [l for l in run('(journalctl -b --no-pager 2>/dev/null; dmesg) | grep hades-meter').splitlines() if
-           re.search('fail|error|segfault|audit|unknown', l, re.I)]
+    bad = machine.journal()
     check('the journal has nothing against it', bad == [], bad[:5])
 finally:
-    stop()
+    machine.stop()
 check.end()

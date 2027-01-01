@@ -12,6 +12,11 @@ round trip and at the rate of the link that the test sets. The control socket (U
   limit <n> <how>   how a connection to nfsd past <n> ends: close, later (closed at its first call but NULL), silent
                     (accepted, never answered), or refuse (its mount is refused with ACCES); n 0: no limit
   stall <0|1>       nothing is answered any more
+  mute <proc>       the calls of that NFS procedure aren't answered, 0: all are
+  dead              nothing is answered over the connections there are now; others are served
+  half              the next read is answered up to its middle, and then its connection is dead
+  deaf <0|1>        every connection is closed, and each new one as soon as it is made
+  gone <0|1>        ... and new ones are refused, as by a server that is starting
   hold <0|1>        the reads of files are answered once it is 0 again
   drop              every connection is closed
   stats | reset     the counts, as JSON
@@ -57,6 +62,7 @@ class Server:
         self.rtt, self.mbit, self.limit, self.how, self.stall = 0.0, 0.0, 0, 'close', False
         self.free = 0.0
         self.hold, self.held = False, []
+        self.mute, self.dead, self.half, self.deaf = 0, set(), False, False
         self.open, self.writers = 0, set()
         self.reset()
 
@@ -158,6 +164,10 @@ class Server:
                 except FileNotFoundError:
                     return u(NOENT) + self.WCC
                 return u(OK) + self.WCC
+            if proc == 14:
+                p = os.path.join(path, r.opaque().decode())
+                os.rename(p, os.path.join(self.path(r.opaque()), r.opaque().decode()))
+                return u(OK) + self.WCC + self.WCC
             if proc in (16, 17):
                 self.count['readdir'] += 1
                 cookie = r.u64()
@@ -212,6 +222,9 @@ class Server:
         writer.transport.set_write_buffer_limits(high=1 << 26)
         silent = later = False
         if nfsd:
+            if self.deaf:
+                writer.transport.abort()
+                return
             if self.limit and self.open >= self.limit:
                 self.count['refused'] += self.how != 'refuse'
                 if self.how == 'close':
@@ -238,7 +251,7 @@ class Server:
                     message += await reader.readexactly(head & 0x7fffffff)
                     if head >> 31:
                         break
-                if silent or self.stall:
+                if silent or self.stall or writer in self.dead:
                     continue
                 r = Reader(message)
                 xid, _, _, program, version, proc = (r.u32() for _ in range(6))
@@ -248,6 +261,8 @@ class Server:
                 if later and proc:
                     writer.transport.abort()
                     return
+                if program == NFS and proc and proc == self.mute:
+                    continue
                 if program == NFS:
                     body = self.nfs(proc, r)
                 elif program == MOUNT:
@@ -263,6 +278,11 @@ class Server:
                 head = struct.pack('>IIIIII', xid, 1, 0, 0, 0, 0 if body is not None else 3)
                 body = head + (body or b'')
                 data = struct.pack('>I', 0x80000000 | len(body)) + body
+                if program == NFS and proc == 6 and self.half:
+                    self.half = False
+                    self.dead.add(writer)
+                    writer.write(data[:len(data) // 2])
+                    continue
                 flying += 1
                 if program == NFS and proc == 6:
                     self.count['ahead'] = max(self.count['ahead'], flying)
@@ -282,9 +302,15 @@ class Server:
             pass
         finally:
             self.writers.discard(writer)
+            self.dead.discard(writer)
             writer.close()
             if nfsd:
                 self.open -= 1
+
+    async def listen(self, port):
+        listener = await asyncio.start_server(lambda r, w: self.serve(r, w, port), '127.0.0.1', port, limit=1 << 22)
+        if port == 2049:
+            self.listener = listener
 
     async def control(self, reader, writer):
         while line := (await reader.readline()).decode().split():
@@ -302,9 +328,23 @@ class Server:
                 for send, data in self.held if not self.hold else ():
                     send(data)
                 self.held = self.held if self.hold else []
-            elif word == 'drop':
-                for w in list(self.writers):
+            elif word == 'mute':
+                self.mute = int(line[1])
+            elif word == 'dead':
+                self.dead |= self.writers
+            elif word == 'half':
+                self.half = True
+            elif word in ('drop', 'deaf'):
+                self.deaf = word == 'deaf' and line[1] == '1'
+                for w in list(self.writers) if word == 'drop' or self.deaf else ():
                     w.transport.abort()
+            elif word == 'gone':
+                if line[1] == '1':
+                    self.listener.close()
+                    for w in list(self.writers):
+                        w.transport.abort()
+                else:
+                    await self.listen(2049)
             elif word == 'stats':
                 out = json.dumps(dict(self.count, open=self.open, held=len(self.held)))
             elif word == 'reset':
@@ -319,7 +359,7 @@ class Server:
 async def main():
     server = Server(dict(a.split('=', 1) for a in sys.argv[2:]))
     for port in (111, 2049, 2050):
-        await asyncio.start_server(lambda r, w, port=port: server.serve(r, w, port), '127.0.0.1', port, limit=1 << 22)
+        await server.listen(port)
     await asyncio.start_unix_server(server.control, sys.argv[1])
     print('READY', flush=True)
     await asyncio.Event().wait()

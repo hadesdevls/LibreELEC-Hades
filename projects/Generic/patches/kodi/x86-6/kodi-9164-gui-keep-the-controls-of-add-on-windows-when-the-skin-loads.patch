@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:58:49 +0000
+Subject: [PATCH] GUI: keep the controls of add-on windows when the skin loads
+ again
+
+A window that a script made came back without its controls.
+---
+ xbmc/guilib/GUIWindow.cpp         | 27 ++++++++++++++++++++++
+ xbmc/guilib/GUIWindow.h           | 18 +++++++++++++++
+ xbmc/interfaces/legacy/Window.cpp | 37 ++++++++++++++++++++++++++-----
+ 3 files changed, 77 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index b2c9bb02734b649135326c5ac52ffeb52aab2125..4c89baa61a6479d5bfba33bcb07be2ca1821e070 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -139,6 +139,26 @@ CGUIWindow::~CGUIWindow()
+   // Hades: not timed any further (g_opensOverVideo)
+   if (OpenOverVideo* open = OpenOverVideoOf(this))
+     *open = OpenOverVideo{};
++  // Hades: nor held by an add-on that asked for it
++  if (!m_guests.empty())
++  {
++    std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
++    for (IGuest* guest : std::exchange(m_guests, {}))
++    {
++      guest->OnControlsGo();
++      guest->OnWindowGoes();
++    }
++  }
++}
++
++void CGUIWindow::AddGuest(IGuest* guest)
++{
++  m_guests.push_back(guest);
++}
++
++void CGUIWindow::RemoveGuest(IGuest* guest)
++{
++  std::erase(m_guests, guest);
+ }
+ 
+ bool CGUIWindow::Load(const std::string& strFileName, bool bContainsPath)
+@@ -1062,6 +1082,13 @@ void CGUIWindow::ClearAll()
+ {
+   ++m_controlsGeneration;
+   OnWindowUnload();
++  // Hades: an add-on that has controls of this window has them no longer
++  if (!m_guests.empty())
++  {
++    std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
++    for (IGuest* guest : m_guests)
++      guest->OnControlsGo();
++  }
+   CGUIControlGroup::ClearAll();
+   m_windowLoaded = false;
+   m_wide.reset();
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index 64238f051d5e33fc4b4902fef7491e096672c2f3..273cf5221da884787249ab98c41036e943b0cd3c 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -238,6 +238,23 @@ public:
+   bool HasSaveLastControl() const { return !m_defaultAlways; }
+ 
+   virtual void OnDeinitWindow(int nextWindowID);
++
++  /*!
++   * \brief Hades: one that keeps controls of a window that is not its own: an add-on that asked for a
++   * window that Kodi has (xbmcgui.Window(id)). It is told, with the graphics lock taken, before those
++   * controls are deleted (the skin is loaded again) and before the window is.
++   */
++  class IGuest
++  {
++  public:
++    virtual ~IGuest() = default;
++    virtual void OnControlsGo() = 0;
++    virtual void OnWindowGoes() = 0;
++  };
++  //! Both with the graphics lock taken
++  void AddGuest(IGuest* guest);
++  void RemoveGuest(IGuest* guest);
++
+ protected:
+   //! Let a window finish a pending focus transfer when the old control disappears.
+   virtual bool DeferDefaultFocus(int /*previousControl*/) { return false; }
+@@ -300,6 +317,7 @@ protected:
+   //! bumped whenever the controls are cleared, so a control held across a call that may
+   //! destroy the tree can be told apart from one that is still alive
+   uint32_t m_controlsGeneration{0};
++  std::vector<IGuest*> m_guests; //!< Hades
+   LOAD_TYPE m_loadType;
+   std::optional<int> m_wide; //!< Hades: how much wider each side is, where the window can be wide
+   bool m_dynamicResourceAlloc;
+diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
+index 8e7ff1dce467ab5d5d6bdaf615c75e725a9dc1d3..328ae119bc63d8d3d08440b063012cbc8ad96e42 100644
+--- a/xbmc/interfaces/legacy/Window.cpp
++++ b/xbmc/interfaces/legacy/Window.cpp
+@@ -71,18 +71,42 @@ namespace XBMCAddon
+      *  for the purposes of instantiating a Window instance from
+      *  an already existing window.
+      */
+-    class ProxyExistingWindowInterceptor : public InterceptorBase
++    // Hades: and it is told before the controls that the add-on got from that window are deleted, and
++    // before the window is (another add-on's): both left the add-on with pointers to what was gone
++    class ProxyExistingWindowInterceptor : public InterceptorBase, public CGUIWindow::IGuest
+     {
+       CGUIWindow* cguiwindow;
++      Window* const m_owner;
+ 
+     public:
+-      inline ProxyExistingWindowInterceptor(CGUIWindow* window) :
+-        cguiwindow(window) { XBMC_TRACE; }
++      ProxyExistingWindowInterceptor(CGUIWindow* window, Window* owner)
++        : cguiwindow(window), m_owner(owner)
++      {
++        XBMC_TRACE;
++        cguiwindow->AddGuest(this);
++      }
++
++      //! With the graphics lock taken, before it is deleted
++      void Leave()
++      {
++        if (cguiwindow)
++          cguiwindow->RemoveGuest(this);
++        cguiwindow = nullptr;
++      }
++
++      void OnControlsGo() override { m_owner->OnWindowUnload(); }
++      void OnWindowGoes() override { cguiwindow = nullptr; }
+ 
+       CGUIWindow* get() override;
+     };
+ 
+-    CGUIWindow* ProxyExistingWindowInterceptor::get() { XBMC_TRACE; return cguiwindow; }
++    CGUIWindow* ProxyExistingWindowInterceptor::get()
++    {
++      XBMC_TRACE;
++      if (!cguiwindow)
++        throw WindowException("Window id does not exist");
++      return cguiwindow;
++    }
+ 
+     Window::Window(bool discrim):
+       window(NULL),
+@@ -119,7 +143,7 @@ namespace XBMCAddon
+         if (!pWindow)
+           throw WindowException("Window id does not exist");
+ 
+-        setWindow(new ProxyExistingWindowInterceptor(pWindow));
++        setWindow(new ProxyExistingWindowInterceptor(pWindow, this));
+       }
+     }
+ 
+@@ -190,6 +214,9 @@ namespace XBMCAddon
+           const bool lock = !CServiceBroker::GetAppMessenger()->IsProcessThread();
+           DelayedCallGuard dcguard(lock ? languageHook : nullptr);
+           MaybeLock mlock(lock ? &CServiceBroker::GetWinSystem()->GetGfxContext() : nullptr);
++          // (Hades: ... that nobody else's window tells it of any longer)
++          if (existingWindow && window)
++            static_cast<ProxyExistingWindowInterceptor*>(window)->Leave();
+           std::vector<AddonClass::Ref<Control>>::iterator it = vecControls.begin();
+           while (it != vecControls.end())
+           {

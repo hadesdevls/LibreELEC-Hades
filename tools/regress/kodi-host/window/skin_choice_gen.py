@@ -98,6 +98,8 @@ bool LangContext::SetLanguage(const string&, bool reloadServices)
         # Use the real add/remove and deferred-delete paths. A profile
         # switch happens after UI_READY has retired the initial splash.
         for signature in ('bool CGUIWindowManager::Add(CGUIWindow*',
+                          'int CGUIWindowManager::GetTopmostDialog(bool modal, bool ignoreClosing)',
+                          'int CGUIWindowManager::GetTopmostModalDialog(bool ignoreClosing',
                           'void CGUIWindowManager::Remove(int id)',
                           'void CGUIWindowManager::Delete(int id)',
                           'void CGUIWindowManager::BeginProfileSwitch()',
@@ -128,7 +130,7 @@ bool LangContext::SetLanguage(const string&, bool reloadServices)
         print('''bool CGUIWindowManager::HandleAction(const CAction& action) const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
-  if (modal)
+  if (GetTopmostModalDialog() != WINDOW_INVALID)
     return modalHandled;''' + action[start:], file=out)
         print(method(windows, 'bool CGUIWindowManager::OnAction('), file=out)
         print('#define g_application (*app)', file=out)

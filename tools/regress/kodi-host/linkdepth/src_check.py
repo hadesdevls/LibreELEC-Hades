@@ -168,8 +168,9 @@ check(re.search(r'if \(m_linkBpc && !NativeDVOutputInUse\(\)\)\s*drm->AddPropert
 # every "max bpc" written in the code of xbmc/ and tools/dvbridge (comments out, the string itself kept): the call
 # it is an argument of, or the table row it is in
 READS = {"GetRangePropertyLimits", "GetPropertyValue", "ReadPropertyValue", "RequestValue", "value",
-         "SupportsProperty", "GetPropertyEnumValue", "compare", "names"}
-WRITES = {"AddProperty", "AddSoftProperty", "put", "number", "emplace_back", "push_back", "save", "row"}
+         "SupportsProperty", "GetPropertyEnumValue", "compare", "names", "find"}
+WRITES = {"AddProperty", "AddSoftProperty", "put", "number", "emplace_back", "push_back", "save", "row", "Set", "keep",
+          "given back"}
 
 
 def callee(text, i):
@@ -191,6 +192,8 @@ def callee(text, i):
             # of the names a driver must have (NVIDIA_NEEDS[] = {..., "max bpc", ...}: read)
             if re.match(r"\s*(Role::)?(CONNECTOR|CRTC|PLANE)\s*,\s*$", text[j + 1:i]):
                 return "row"
+            if re.search(r"std::array<const char\*, \d+> PROPERTIES$", text[:j]):
+                return "given back"
             return "names" if re.search(r"\[\w*\]\s*=\s*$", text[:j]) else "{"
         elif c == ";" and depth == 0:
             return ";"
@@ -243,15 +246,32 @@ EXPECTED = sorted([
     (G + "drm/TransportSpecs.h", "TransportSpecs", "number"),               # the transport, nvidia-drm
     (G + "drm/OutputHandover.cpp", "StageDefaults", "put"),                 # the defaults after a lost record
     (G + "drm/OutputState.h", "PartOf", "row"),                             # given back as a setting
+    (G + "OutputGivenBack.h", "?", "given back"),                           # what Kodi found, as it ends (3.1)
+    (G + "SecondOutput.cpp", "Light", "Set"),                               # the second display, of its own (3.1)
+    (G + "SecondOutput.cpp", "Light", "keep"),                              # ... given back when it goes off
 ])
 check(sorted(writes) == EXPECTED and not unknown,
       'S3 the places that give "max bpc" a value in xbmc/ and tools/dvbridge are the depth\'s (QueueLinkDepth twice, '
-      'RequeueOutputProperties), the TEST_ONLY probe and the transport\'s (its two specs, its defaults, its table) '
-      'and no other: %s%s' % (
+      'RequeueOutputProperties), the TEST_ONLY probe, the transport\'s (its two specs, its defaults, its table), the '
+      'second display\'s and what goes back as Kodi ends, and no other: %s%s' % (
           "as expected" if sorted(writes) == EXPECTED else
           "more: %s; missing: %s" % ([w for w in writes if w not in EXPECTED or writes.count(w) > EXPECTED.count(w)],
                                      [e for e in EXPECTED if writes.count(e) < EXPECTED.count(e)]),
           "; not read nor written by a known call: %s" % unknown if unknown else ""))
+# (3.1) what goes back as Kodi ends (OutputGivenBack.h): what each output had is noted where Kodi takes it, after its
+# depth was read, and goes back once, last of all, and not for a restart nor as the PC goes off
+back = code(body(gbm, "void CWinSystemGbm::GiveOutputsBack()"))
+note = code(body(gbm, "void CWinSystemGbm::NoteFoundOutput(CDRMConnector& connector)"))
+check(len(re.findall(r"ReadLinkDepthOutput\(\*connector\);\s*NoteFoundOutput\(\*connector\);", gbm)) == 2 and
+      gbm.count("NoteFoundOutput(") == 3 and "if (!isNew)" in note and
+      "if (m_linkDepth.defaultsToMaximum)" in note, "S3g what an output had is noted when Kodi takes it, once")
+check(re.search(r"ReleaseStereoInfoFrame\(\);\s*GiveOutputsBack\(\);\s*return true;",
+                body(gbm, "bool CWinSystemGbm::DestroyWindowSystem()")) is not None and gbm.count("GiveOutputsBack(") == 2,
+      "S3g ... and goes back as the window system ends")
+check(re.search(r"g_application\.GetExitCode\(\) != EXITCODE_QUIT\)\s*return;", back) is not None and
+      "ReadPropertyValue(name)" in back and "GIVEN_BACK::Changes(found->second.values, now, found->second.top)" in back,
+      "S3g ... from what the kernel has then, and not for a restart nor as the PC goes off")
+
 # the transport: its "max bpc" is 8 and required (both kinds), it is given back as a setting, its defaults are the top
 # of the range, and its specs are taken by COutputHandover only
 ts_path = root + "/" + G + "drm/TransportSpecs.h"
@@ -307,9 +327,20 @@ for name, probe_text in texts.items():
           "S3b ... %s() commits nothing and adds nothing to the pending request (%s)"
           % (name, ", ".join(COMMITS.findall(probe)) or "none"))
 tcp = code(body(drmat, "CDRMAtomic::PropertyTest CDRMAtomic::TestConnectorProperties("))
-check("CDRMAtomicRequest request;" in tcp and "m_req" not in tcp and len(re.findall(r"drmModeAtomicCommit\(", tcp)) == 1
-      and re.search(r"drmModeAtomicCommit\(m_fd, request\.Get\(\),\s*DRM_MODE_ATOMIC_TEST_ONLY\b", tcp) is not None,
-      "S3b TestConnectorProperties() commits a request of its own, TEST_ONLY, and nothing of the pending one")
+# (3.1) the question is asked by SECOND_SCREEN::Ask(), which knows of the second display: each of its commits is TestOf()'s
+second = open(root + "/" + G + "SecondOutput.cpp", encoding="utf-8").read()
+ask = code(body(drmat, "int CDRMAtomic::Ask("))
+asks = code(second[second.index("int Ask(int fd,"):second.index("int AskWithRoom(")])
+test_of = code(second[second.index("int TestOf("):])
+test_of = test_of[:test_of.index("\n}\n") + 3]
+check("CDRMAtomicRequest request;" in tcp and "m_req" not in tcp and not COMMITS.findall(tcp) and
+      re.search(r"return Ask\(request\.Get\(\),\s*DRM_MODE_ATOMIC_ALLOW_MODESET\) == 0", tcp) is not None and
+      re.search(r"\{\s*return SECOND_SCREEN::Ask\([^;]*, request, flags\);\s*\}$", ask.strip()) is not None and
+      not COMMITS.findall(asks) and len(re.findall(r"\bTestOf\(", asks)) == 3 and
+      len(re.findall(r"drmModeAtomicCommit\(", test_of)) == 1 and
+      re.search(r"drmModeAtomicCommit\([^;]*DRM_MODE_ATOMIC_TEST_ONLY\b", test_of) is not None,
+      "S3b TestConnectorProperties() asks about a request of its own, TEST_ONLY (as all of SECOND_SCREEN::Ask() is), and "
+      "nothing of the pending one")
 # S4 (2.0, forum: a 3D MV-HEVC with no signal through a passive adaptor of amdgpu): where Kodi reads whether a passive
 # dual-mode adaptor is behind an amdgpu DisplayPort output (when it takes the output, and again with each request), it
 # sets deepAt8 from it and from "Deep colour through a passive DisplayPort adaptor"; that setting is Expert, off by
@@ -353,6 +384,10 @@ check(re.search(r'if \(said\.link\.Known\(\)\)\s*\{\s*info\["hades\.out\.depthki
 check(before(pi, "if (publishing.values)\n        {\n          asked.signal", "OUTPUT_SAID::Compare(said, asked, byMode)",
              "if (m_outputDiffers->Holds(text, now))", 'info["hades.out.differs"] = text;'),
       "S5 ... and a difference from what was asked for, with the page open, once it stays")
+check(before(pi, 'info["hades.out.signal"] = said.signal;',
+             'if ((native || sdrInDV) && info["hades.out.signal"] == "dv")', 'info["hades.out.depthkind"] = "dv";') and
+      pi.count('info["hades.out.depthkind"] = "dv";') == 1,
+      "S5 the DV carrier label follows the signal after a persistent discrepancy")
 check(before(pd2, "PublishDisplayDeclares();", "OutputSaid(false);", "PublishPlaybackSummary(info, now);",
              "if (!force)\n    LogOutputAround(now);"),
       "S5 ... it is asked with every publication, before the summary, and logged around a video after it")
@@ -372,5 +407,29 @@ check(all(x in os5 for x in ("mode->clock", "mode->htotal", "mode->vtotal", 'val
       "S5 ... for the output as it is: its display, mode, limit, HDR, colour, range and transport")
 check(before(la5, "bool sdrMenus = !m_hdr10Menus;", "sdrMenus = sdrMenus && !m_dvMenus;", "OUTPUT_SAID::LineOf("),
       "S5 ... and an output that stays in HDR after a video is a warning only with the menus in SDR")
+# (3.1) the line of a change of signal: only once it has stayed, one for each, and the sound looked at when it is told
+ls5 = nocomm(body(gles, "void CWinSystemGbmGLESContext::LogSignal("))
+check(before(ls5, "OutputSaid(false)", "signal.asked = AskedSignal();", "DeclaredDisplay()",
+             "if (!m_signalStays->Holds(change, now) || change == m_signalLogged)", "m_signalLogged = change;",
+             "signal.sound = !sound->IsSuspended();", "CLog::Log(") and re.search(r"\{\s*LogSignal\(now\);", la5) is not None,
+      "S5 a change of signal is told once, when it has stayed, with the sound as it is then")
+# (3.1) M2: a file that has no enhancement layer is not one whose picture waits for it
+opened = nocomm(body(gles, "void DVBRIDGE::VideoStreamOpened("))
+check(before(opened, "g_dvStreamLayer = stream.dovi.el_present_flag != 0;") and
+      "return g_dvStreamLayer;" in body(gles, "bool DVBRIDGE::StreamHasLayer(") and
+      "g_dvStreamLayer = true;" in body(gles, "void DVBRIDGE::NewVideo(") and gles.count("g_dvStreamLayer = ") == 2,
+      "M2 whether the stream has a layer is what its record says")
+check('layers->second == "FELGAP" && DVBRIDGE::StreamHasLayer();' in body(gles, "void CWinSystemGbmGLESContext::WatchPlayback(") and
+      "input.felGone = !DVBRIDGE::StreamHasLayer();" in body(gles, "void CWinSystemGbmGLESContext::PublishPlayerInfo("),
+      "M2 ... which the events of the video and what the page says of it ask")
+dv_gl = open(root + "/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp", encoding="utf-8").read()
+check(dv_gl.count(": omitted ? WithoutItsResidual()") == 2 and dv_gl.count("::DVBRIDGE::StreamHasLayer()") == 1,
+      "M2 ... and the log, natively and converted")
+for name in ("DVDDemuxers/DVDDemuxFFmpeg.cpp", "DVDInputStreams/InputStreamAddon.cpp"):
+    one = re.sub(r"\s+", " ", open(root + "/xbmc/cores/VideoPlayer/" + name, encoding="utf-8").read())
+    check(one.count("DVBRIDGE::CompatibilityOfOneLayer(") == 1 and
+          re.search(r"olorTransferCharacteristic == AVCOL_TRC_SMPTE2084 && \w+->colorPrimaries == AVCOL_PRI_BT2020 && "
+                    r"\w+->colorRange != AVCOL_RANGE_JPEG\)", one) is not None,
+          "M2 8.6 and 10.6 are taken by the colour of the stream: " + name)
 print("%s: %d failed" % ("SRC-CHECK PASSED" if not failures else "SRC-CHECK FAILED", failures))
 sys.exit(1 if failures else 0)

@@ -8,7 +8,7 @@
 // (chroma weight and saturation gain on an SDR or a Low-Latency output, not on an HDR10 one), taken back, held within
 // the peak and encoded. Blocks of level 2 and of level 8 (whose slope, offset and power act over black to the
 // target), on HDR10 outputs (PQ, a BT.2020 container, a display of P3), on Low-Latency ones (PQ, a display of its own
-// primaries) and on SDR ones (the power 2.4 and 2.2; BT.709, and DCI-P3 in a wider container); 256 pixels each,
+// primaries) and on SDR ones (the power 2.4 and 2.2; BT.709, and DCI-P3 in a wider container); 560 pixels each,
 // greys and colours, every component within one 12-bit code of the reference.
 // Prints a line a case (the worst difference and where), "ok:"/"FAIL:" lines and "PASSED|FAILED".
 // Usage: trims_gpu_test
@@ -25,7 +25,7 @@
 
 #include "dvbridge_trims.h"
 
-#define N 256
+#define N 560
 
 static int g_failures;
 static void Check(int ok, const char* what)
@@ -40,6 +40,9 @@ static const float kP3[8] = {0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f, 0.3
 static const float kBT709[8] = {0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f, 0.3127f, 0.3290f};
 // a display's own primaries inside BT.2020 (as a Low-Latency display gives them)
 static const float kOwn[8] = {0.690f, 0.305f, 0.200f, 0.740f, 0.140f, 0.052f, 0.3127f, 0.3290f};
+
+// Same primaries as kOwn but a different white. A gray in the container is no longer a gray here.
+static const float kOtherWhite[8] = {0.690f, 0.305f, 0.200f, 0.740f, 0.140f, 0.052f, 0.320f, 0.340f};
 
 struct the_case
 {
@@ -90,7 +93,7 @@ static void Variables(struct dvbridge_trim_variables* v, struct pl_shader_var* o
   o[6] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from0"), .data = &v->from[0], .dynamic = true};
   o[7] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from1"), .data = &v->from[3], .dynamic = true};
   o[8] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_from2"), .data = &v->from[6], .dynamic = true};
-  o[9] = (struct pl_shader_var){.var = pl_var_vec2("dvbridge_trim_c"), .data = v->c, .dynamic = true};
+  o[9] = (struct pl_shader_var){.var = pl_var_vec4("dvbridge_trim_c"), .data = v->c, .dynamic = true};
   o[10] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms0"), .data = &v->lms[0], .dynamic = true};
   o[11] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms1"), .data = &v->lms[3], .dynamic = true};
   o[12] = (struct pl_shader_var){.var = pl_var_vec3("dvbridge_trim_lms2"), .data = &v->lms[6], .dynamic = true};
@@ -143,11 +146,49 @@ int main(void)
     float* p = &pix[4 * i];
     if (i < 32)
       p[0] = p[1] = p[2] = (float)i / 31.0f;
-    else
+    else if (i >= 512)
+    {
+      // On either side of the zero crossing of a negative offset followed by a square root.
+      // For the 3161 target, 959 * 1536 - 466 * 3161 is -2. Code 959 must stay black.
+      static const int center[] = {916, 937, 959, 1426, 1400, 1832};
+      const int k = (i - 512) / 8;
+      const int step = i % 8;
+      for (int j = 0; j < 3; ++j)
+      {
+        const int delta = step < 5 ? step - 2 : (j == step - 5 ? 1 : 0);
+        p[j] = (float)(center[k] + delta) / 4095.0f;
+      }
+    }
+    else if (i < 256)
     {
       p[0] = (float)((i * 37) % 256) / 255.0f;
       p[1] = (float)((i * 91 + 17) % 256) / 255.0f;
       p[2] = (float)((i * 53 + 101) % 256) / 255.0f;
+    }
+    else
+    {
+      // One weak component or one bright component, in every channel.
+      // Straddle black, both PQ targets and the top of the SDR signal.
+      const int n = i - 256;
+      const int channel = (n / 32) % 3;
+      const int edge = n & 31;
+      const float low = (float)(edge % 8) / 4095.0f;
+      const float high = edge < 8 ? (float)(edge + 1) / 4095.0f
+                                  : edge < 16 ? (float)(3075 + edge - 8) / 4095.0f
+                                              : edge < 24 ? (float)(3159 + edge - 16) / 4095.0f
+                                                          : 1.0f - (float)(edge - 24) / 4095.0f;
+      // At the edge of P3 a small change in red or green can bury
+      // blue when the mapped signal is brought back to BT.2020.
+      static const int limits[][3] = {{3874, 2801, 0}, {3851, 2608, 2}};
+      for (int j = 0; j < 3; ++j)
+      {
+        if (n == 0 || n == 1)
+          p[j] = (float)limits[n][j] / 4095.0f;
+        else if (n < 192)
+          p[j] = (j == channel) == (n < 96) ? high : low;
+        else
+          p[j] = (float)(n < 224 ? edge : (edge < 16 ? 3071 + edge : 3153 + edge - 16)) / 4095.0f;
+      }
     }
     p[3] = 1.0f;
   }
@@ -171,6 +212,22 @@ int main(void)
       // Low-Latency (PQ, the display's own primaries): chroma weight and saturation gain applied
       {"ll-l2", 2, 1202.3, {2867, 2150, 2700, 1638, 2458}, 0.0f, 1, 1, kBT2020, kOwn},
       {"ll-l8", 8, 1202.3, {1229, 1843, 3686, 2458, 2867}, 0.0f, 1, 1, kBT2020, kOwn},
+      // Neutral tone with out-of-gamut and over-peak components. The
+      // display conversion and peak limit still have work to do.
+      {"hdr-cw", 2, 1000.0, {2048, 2048, 2048, 2458, 2458}, 0.0f, 0, 0, kBT2020, kP3},
+      {"ll-cw", 8, 1202.3, {2048, 2048, 2048, 2458, 2048}, 0.0f, 1, 0, kBT2020, kOwn},
+      {"ll-sg", 2, 1202.3, {2048, 2048, 2048, 2458, 2867}, 0.0f, 1, 0, kBT2020, kOwn},
+      // Level 8 offsets close to a code boundary at six target peaks. The first two keep
+      // the white point, the third needs a color transform even on a neutral input.
+      {"ll-l8-edge", 8, 1202.3, {1536, 1582, 1024, 2048, 2048}, 0.0f, 1, 1, kBT2020, kOwn},
+      {"ll-l8-edge-2020", 8, 1202.3, {1536, 1582, 1024, 2048, 2048}, 0.0f, 1, 1, kBT2020, kBT2020},
+      {"ll-l8-edge-white", 8, 1202.3, {1536, 1582, 1024, 2048, 2048}, 0.0f, 1, 1, kBT2020, kOtherWhite},
+      {"ll-l8-edge-600", 8, 600.0, {1024, 1719, 1024, 2048, 2048}, 0.0f, 1, 1, kBT2020, kOwn},
+      {"ll-l8-edge-1000", 8, 1000.0, {1229, 1674, 1024, 2048, 2048}, 0.0f, 1, 1, kBT2020, kOwn},
+      {"ll-l8-edge-2000", 8, 2000.0, {1024, 1617, 1024, 2048, 2048}, 0.0f, 1, 1, kBT2020, kOwn},
+      // The zero crossing falls exactly on a code here. Include colors with only one channel above it.
+      {"ll-l8-half", 8, 3720.0, {2048, 1024, 1024, 2048, 2048}, 0.0f, 1, 1, kBT2020, kOwn},
+      {"ll-l8-half-2020", 8, 534.4, {2048, 1024, 1024, 2048, 2048}, 0.0f, 1, 1, kBT2020, kBT2020},
       // SDR: chroma weight and saturation gain applied
       {"sdr-l2", 2, 100.0, {2867, 2150, 2700, 2458, 2458}, 2.4f, 0, 1, kBT709, kBT709},
       {"sdr-l8", 8, 100.0, {1229, 2253, 2867, 2458, 1843}, 2.4f, 0, 1, kBT709, kBT709},
@@ -221,14 +278,30 @@ int main(void)
                 &pix[4 * i], ref);
       for (int j = 0; j < 3; ++j)
       {
+        // A NaN must not bypass the SDR light threshold or be overwritten
+        // by the next finite error. Report the first bad channel.
+        if (!isfinite(got[4 * i + j]) || !isfinite(ref[j]))
+        {
+          printf("invalid %s at pixel %d, component %d: GLSL %g, reference %g\n",
+                 c->name, i, j, got[4 * i + j], ref[j]);
+          ok = false;
+          break;
+        }
         const double d = fabs((double)got[4 * i + j] - ref[j]) * 4095.0;
         // a component near 0 beside bright ones: the SDR power gives it many codes for no light. The chroma weight
         // makes it out of the other two, in the 32 bits of the GPU: what it is off by is told in light
         const double l = c->power != 0.0f && t.chroma != 0.0f
                              ? fabs(pow((double)got[4 * i + j], c->power) - pow(ref[j], c->power)) : 1.0;
+        if (!isfinite(d) || !isfinite(l))
+        {
+          printf("invalid error %s at pixel %d, component %d: codes %g, light %g\n",
+                 c->name, i, j, d, l);
+          ok = false;
+          break;
+        }
         if (d > 1.0 && l < 1.0)
           light = l > light ? l : light;
-        if (l > 1e-5 && !(d <= worst))
+        if (l > 1e-5 && d > worst)
         {
           worst = d;
           at = i;

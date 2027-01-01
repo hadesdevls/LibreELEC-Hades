@@ -303,6 +303,7 @@ public:
   virtual int DoubledModeOutcome() const = 0;
   virtual bool StereoIsTold(RESOLUTION res) const = 0;
   bool TakesDVTiming(const RESOLUTION_INFO&) const { return true; } // (output/dvraster_test.cpp has it)
+  float VideoModeRate(float fps) { return fps; } // (output/converter_flow_test.cpp has it)
 };
 namespace KODI::WINDOWING::GBM
 {

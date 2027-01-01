@@ -67,7 +67,7 @@ need(present.count('PublishPlayerInfo(') == 1 and
      '#ifndef HAVE_DVBRIDGE\n  PublishPlayerInfo();\n#endif' in present and
      present.count('PublishDVInfo(false);') == 1 and
      0 < dvinfo.find('if (m_checkRunning.Value() || !PlayerInfoRequested(m_checkRunning, now))') <
-     dvinfo.find('PublishPlayerInfo();') < throttle and
+     dvinfo.find('PublishPlayerInfo(false, std::nullopt, false, m_dvPublishTime);') < throttle and
      0 < dvinfo.find('home->FinishPlayerInfo(*outputEpoch, false);') <
      dvinfo.find('if (!force)\n    PublishPlayerInfo(false, page);') < call,
      'regular frames update the readers once, after output and before the summary')
@@ -108,7 +108,7 @@ need('if (ae && !ae->IsSuspended())' in sound and 'sound.missing = ae->HasNoSink
      'sound.sink.m_dataFormat != AE_FMT_INVALID && sound.sink.m_sampleRate &&' in sound and
      'sound.sink.m_channelLayout.Count();' in sound and 'ReadPlayingSound(*player)' in pinfo and
      'if (sound.missing)\n        info["hades.audio.path"] = "none";\n      else if (sound.ready)' in pinfo and
-     'if (sound.ready)\n      info["hades.sum.abadge"] =' in pinfo,
+     'if (sound.ready)\n    {\n      info["hades.sum.abadge"] =' in pinfo,
      'a usable output and its badge, an unavailable output or an unknown route')
 need(audio.count('ReportOutput(true);') == 1 and
      'framesOutput = m_audioSink.AddPackets(audioframe);\n\n    if (framesOutput > 0)\n    {\n      ReportOutput(true);' in audio
@@ -204,9 +204,10 @@ need(0 < opening.find('if (cuePercent)\n    si->m_fileItem->SetStartOffset(cueSt
 direct = pa_start
 need(0 < direct.find('AudioTime::TrackPosition(time - si->m_startOffset,') <
      direct.find('time = si->m_startOffset + position;') <
-     direct.find('if (si == m_currentStream)\n      {\n        m_playerGUIData.m_time = position;') <
-     direct.find('SetPlayTimes(0, position, 0, m_playerGUIData.m_totalTime)') <
-     direct.find('if (si->m_decoder.Seek(time))\n      si->m_decoder.PrepareCue(*si->m_fileItem, time);'),
+     direct.find('if (si == m_currentStream)\n      {\n        m_playerGUIData.m_time = position;\n'
+                 '        CDataCacheCore::GetInstance().SetPlayTimes(0, position, 0, m_playerGUIData.m_totalTime);\n'
+                 '      }') <
+     direct.find('if (si->m_decoder.Seek(time))\n    {\n      si->m_decoder.PrepareCue(*si->m_fileItem, time);'),
      'CUE: only publish the current track and keep the decoder in file time')
 absolute = body(music, 'void PAPlayer::SeekPercentage(')
 need(0 < absolute.find('if (std::isnan(fPercent))') <
@@ -313,7 +314,7 @@ need(re.search(r'if \(const auto videoPlayer = CServiceBroker::GetAppComponents\
 keys = re.findall(r'^\s+"(hades\.[a-z0-9.]+)",$', S[S.find('KEYS{'):S.find('};', S.find('KEYS{'))], re.M)
 page = set(re.findall(r'\{"(hades\.[a-z0-9.]+)", ""\}', pinfo)) | \
     set(re.findall(r'info\["(hades\.[a-z0-9.]+)"\] = "";', pinfo))
-need(len(keys) == 23 and all(k in page for k in keys),
+need(len(keys) == 24 and all(k in page for k in keys),
      f'the {len(keys)} keys of the summary are the page\'s own (not in it: {[k for k in keys if k not in page]})')
 need('#include "utils/PlaybackSummary.h"' in H and 'PlaybackSummary.h' in read('xbmc/utils/CMakeLists.txt'),
      'the header is included and listed')

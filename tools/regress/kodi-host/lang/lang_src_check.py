@@ -61,6 +61,75 @@ def english(path):
     return out
 
 
+# The original text and the overlay must agree even when the language
+# add-on predates a new Hades setting. Higher IDs are direct lookups,
+# unlike the older settings that use labels from the skin.
+OVERLAY_START = 65800
+REQUIRED = set(range(66023, 66050)) | {66632, 66633} | set(range(67447, 67452))
+
+
+def coverage_errors(core, labels):
+    missing = {key for key, original in core.items() if key >= OVERLAY_START and original}
+    missing.update(REQUIRED)
+    for key in sorted(missing):
+        original = core.get(key) or ''
+        value = (labels.get(key) or '').strip()
+        if not original or not value:
+            yield 'missing text #%d' % key
+            continue
+        if (sorted(re.findall(r'{[^{}]*}', original)) != sorted(re.findall(r'{[^{}]*}', value))
+                or any(original.count(c) != value.count(c) for c in '{}')):
+            yield 'incorrect placeholders #%d' % key
+
+
+# US English is English: its catalog has the texts with a word that is written in another way there, and the rest are read
+# from en_gb. So no British spelling is left in it, in what it has and in what it reads, and nothing is in it for nothing.
+AMERICAN = 'resource.language.en_us'
+BRITISH = re.compile(r'(?<![\w./])(?:colou?r(?<=our)\w*|grey\w*|centre\w*|favour\w*|behaviour\w*|neighbour\w*|licence\w*|programme[sd]?|analogue\w*|'
+                     r'analys(?:e[srd]*|ing)|aerials?|\w+isations?|(?:recogn|local|organ|optim|normal|synchron|initial|minim|maxim|custom)is(?:e[srd]*|ing)|'
+                     r'(?:cancel|label|travel|model|level)l(?:ed|ing))(?!\w)', re.I)
+
+
+def american_errors(core, labels):
+    for key, original in sorted(core.items()):
+        value = labels.get(key)
+        if value is None:
+            if key >= OVERLAY_START and BRITISH.search(original or ''):
+                yield 'British spelling #%d, read from en_gb' % key
+            continue
+        if BRITISH.search(value):
+            yield 'British spelling #%d' % key
+        if value == original:
+            yield 'the same as in en_gb #%d' % key
+        if (sorted(re.findall(r'{[^{}]*}', original)) != sorted(re.findall(r'{[^{}]*}', value))
+                or any(original.count(c) != value.count(c) for c in '{}')):
+            yield 'incorrect placeholders #%d' % key
+
+
+def american_tests():
+    core = {65900: 'The colour of {0}', 65901: 'Sound', 31: 'Colour'}
+    check(not list(american_errors(core, {65900: 'The color of {0}'})), 'rejected a right catalog of US English')
+    for labels, said in (({}, 'British spelling #65900, read from en_gb'), ({65900: 'The colour of the {0}'}, 'British spelling #65900'),
+                         ({65900: 'The color'}, 'incorrect placeholders #65900'), ({65900: 'The color of {0}', 65901: 'Sound'}, 'the same as in en_gb #65901')):
+        check(list(american_errors(core, labels)) == [said], 'US English: not told: ' + said)
+
+
+def coverage_tests():
+    sample = dict.fromkeys(REQUIRED, 'Example')
+    sample[66024] = 'Move {0}'
+    check(not list(coverage_errors(sample, sample)), 'rejected complete overlays')
+    for key in REQUIRED:
+        partial = dict(sample)
+        del partial[key]
+        check(list(coverage_errors(sample, partial)) == ['missing text #%d' % key],
+              'accepted missing overlay #%d' % key)
+    for broken in ('   ', 'Move', 'Move {1}', 'Move {0} {0}', 'Move {0}}'):
+        check(bool(list(coverage_errors(sample, {**sample, 66024: broken}))),
+              'accepted a broken move label')
+    check(list(coverage_errors({**sample, 69999: 'New'}, sample)) == ['missing text #69999'],
+          'did not require a new core label in all overlays')
+
+
 def faults(text, en, labels=None):
     """What is wrong in the text of one file, against the English strings en {id: msgid}."""
     out = []
@@ -78,8 +147,7 @@ def faults(text, en, labels=None):
             out.append('entry %d has no numeric id' % n)
             continue
         i = int(ctxt[1:])
-        if labels is not None and (65800 <= i <= 65808 or 65817 <= i <= 65848 or
-                                   i in OWN_EQUALIZER):
+        if labels is not None and i >= OVERLAY_START:
             labels[i] = msgstr
         if i in seen:
             out.append('id %d twice' % i)
@@ -251,8 +319,8 @@ def rate_options(k, core):
 
 
 NAMES = 'system/language-names'
-# Unicode has no more than two names in Silesian
-WITHOUT_NAMES = {'resource.language.szl'}
+# Unicode has no more than two names in Silesian; US English reads them where en_gb does
+WITHOUT_NAMES = {'resource.language.szl', AMERICAN}
 OF_MOST_FILMS = {'en', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'zh', 'ko', 'ar', 'hi', 'tr', 'und'}
 CODE_SHOWN = re.compile(r'\$INFO\[(?:VideoPlayer\.(?:Audio|Subtitles)Language|ListItem\.(?:First)?(?:Audio|Subtitle)Language|'
                         r'ListItem\.Property\((?:Audio|Subtitle)Language\.\d+\))[],]')
@@ -293,6 +361,8 @@ def main():
     check(os.path.isfile(os.path.join(k, FOLDER, 'README.txt')), 'no ' + FOLDER + '/README.txt')
     core = english(os.path.join(k, 'addons/resource.language.en_gb/resources/strings.po'))
     self_test(core)
+    coverage_tests()
+    american_tests()
     rate_options(k, core)
     equalizer_menu(k, core)
     check(picture_labels(core), 'missing or ambiguous English picture profile conditions')
@@ -312,12 +382,16 @@ def main():
         same = dict(core)
         same[key] = core.get(key + 1)
         check(not bitmap_labels(same), 'duplicate bitmap choice accepted: #%d' % key)
-    check(core.get(65803) == "Dolby Vision menus require 3840×2160.", "missing Dolby Vision menu resolution")
+    # (told of the menus and of the SDR videos alike: the size and the rate)
+    check(core.get(65803) == "For Dolby Vision here, use 3840×2160 at 60 Hz or less.", "missing Dolby Vision menu mode")
+    check("'Adjust display refresh rate'" in (core.get(66281) or ""), "missing the setting that SDR videos in Dolby Vision need")
     check(core.get(65802) == "Includes forced lines", "missing PGS observation label")
     files = entries_total = 0
     top = os.path.join(k, FOLDER)
     languages = sorted(os.listdir(top)) if os.path.isdir(top) else []
     language_names(k, common, header, languages)
+    check(len([name for name in languages if LANG.fullmatch(name)]) >= 72,
+          'fewer than 72 translation catalogs alongside the English original')
     # Every non-English translation shipped with Estuary needs the core help too.
     for lang in os.listdir(os.path.join(k, 'addons/skin.estuary/language')):
         if LANG.fullmatch(lang) and not lang.startswith('resource.language.en_'):
@@ -351,7 +425,12 @@ def main():
             entries_total += max(0, len(entries(text)) - 1)
             for f in faults(text, en, labels):
                 check(False, '%s: %s' % (rel, f))
-            if labels is not None:
+            if labels is not None and lang == AMERICAN:
+                for error in american_errors(core, labels):
+                    check(False, rel + ': ' + error)
+            elif labels is not None:
+                for error in coverage_errors(core, labels):
+                    check(False, rel + ': ' + error)
                 check(labels.get(65800) in ('176.4', '176,4'), rel + ': missing or incorrect 176.4 kHz label')
                 check(bool((labels.get(65802) or '').strip()), rel + ': missing PGS observation label')
                 check(bitmap_labels(labels), rel + ': missing or ambiguous bitmap options')

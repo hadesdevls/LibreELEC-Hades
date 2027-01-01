@@ -78,6 +78,43 @@ TEST_F(Room, AFlushLeavesNothing)
   EXPECT_GT(Heard(0.0625f, flushed), 200);
 }
 
+// Before the seek both the amplified stream and the room filter hit their limit.
+// The new, quiet passage has opposite polarity. Check its first 10 ms, before either
+// limiter could have recovered on its own.
+TEST_F(Room, ASeekForgetsThePreviousPeak)
+{
+  ASSERT_NO_FATAL_FAILURE(Correct(0, 0, 2.0f)); // One tap that doubles the level.
+  ASSERT_NO_FATAL_FAILURE(MakePcm(false));
+  m_stream->SetAmplification(2.0f);
+  FeedPcm(400, 1.0f);
+  ASSERT_TRUE(WaitFor([] { return Heard(1.0f) > 50; }, 2000));
+
+  m_stream->Flush();
+  Device::Get().Clear();
+  FeedPcm(400, -0.0625f);
+  ASSERT_TRUE(WaitFor([] { return Heard(-0.25f) > 50; }, 2000));
+  unsigned frames = 0;
+  for (const Piece& p : Device::Get().Pieces())
+  {
+    ASSERT_FALSE(p.raw);
+    ASSERT_EQ(48000u, p.rate);
+    float sample[2];
+    ASSERT_EQ(sizeof(sample), p.frameSize);
+    ASSERT_EQ(0u, p.data.size() % p.frameSize);
+    for (size_t i = 0; i < p.data.size(); i += p.frameSize)
+    {
+      memcpy(sample, &p.data[i], sizeof(sample));
+      if (frames == 0 && std::abs(sample[0]) < 0.001f && std::abs(sample[1]) < 0.001f)
+        continue;
+      ASSERT_TRUE(std::abs(sample[0] + 0.25f) <= 0.001f && std::abs(sample[1] + 0.25f) <= 0.001f)
+          << "Post-seek frame " << frames << " got " << sample[0] << " and " << sample[1];
+      if (++frames == 480)
+        return;
+    }
+  }
+  FAIL() << "Missing audio after the seek";
+}
+
 // A film that runs dry (a slow network) is heard to the last that it gave, as without a filter, and what comes next does
 // not wait behind the silence, also while the filter still rings: it is heard as soon as the stream tells (what the
 // output has of its own silence).
@@ -190,7 +227,8 @@ TEST_F(Room, SmallSpeakersOpenTheSubwoofer)
     m_stream->Flush();
     m_stream.reset();
     MakePcm(false);
-    FeedPcm(200);
+    // (at another level: the end of it can still be on its way when the next one begins)
+    FeedPcm(200, 0.25f);
     EXPECT_EQ(2u, m_ae->Speakers().Get().output->speakers.size());
     m_stream.reset();
   }

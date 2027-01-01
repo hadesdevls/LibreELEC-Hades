@@ -1,0 +1,924 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:34:49 +0000
+Subject: [PATCH] Pictures: logotypes that can be read
+
+The logotype of a film or of a channel that is dark over a dark
+background is drawn light, and without its empty edges. The picture of a
+group of channels can be read too.
+---
+ .../resources/strings.po                      |   6 +
+ .../xml/Custom_1109_TopBarOverlay.xml         |   5 +-
+ addons/skin.estuary/xml/Variables.xml         |   4 +-
+ xbmc/GUIInfoManager.cpp                       |   6 +
+ xbmc/TextureCacheJob.h                        |  28 +-
+ xbmc/guilib/GUIListItemLayout.cpp             |   5 +-
+ xbmc/guilib/GUIListItemLayout.h               |   5 +
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp         |   4 +-
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp          |   6 +
+ xbmc/imagefiles/CMakeLists.txt                |   7 +-
+ xbmc/imagefiles/SpecialImageLoaderFactory.cpp |   2 +
+ xbmc/imagefiles/SpecialImageLoaderFactory.h   |   2 +-
+ xbmc/imagefiles/TitleLogo.h                   | 276 ++++++++++++++++++
+ xbmc/imagefiles/TitleLogoImageFileLoader.cpp  | 221 ++++++++++++++
+ xbmc/imagefiles/TitleLogoImageFileLoader.h    |  52 ++++
+ xbmc/pvr/PVRThumbLoader.cpp                   |   5 +
+ xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp        |   4 +-
+ 17 files changed, 613 insertions(+), 25 deletions(-)
+ create mode 100644 xbmc/imagefiles/TitleLogo.h
+ create mode 100644 xbmc/imagefiles/TitleLogoImageFileLoader.cpp
+ create mode 100644 xbmc/imagefiles/TitleLogoImageFileLoader.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index e4725465fc86f138d833b9029cbb98bbc87433d1..40b7e23bb72cf744de710d06b80088f0a145a365 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36536,3 +36536,9 @@ msgstr ""
+ msgctxt "#67508"
+ msgid "With this display, this video has only one output: {0:s}"
+ msgstr ""
++
++#. Hades
++#: skin settings: a film or series is shown with its logotype instead of its written title
++msgctxt "#67665"
++msgid "Show the logo of a film or series as its title"
++msgstr ""
+diff --git a/addons/skin.estuary/xml/Custom_1109_TopBarOverlay.xml b/addons/skin.estuary/xml/Custom_1109_TopBarOverlay.xml
+index 08ad090943dd0b9c02ab51d15b87248c7bd57c58..323e08e62253679cef4a50458c90db587e1cdaf1 100644
+--- a/addons/skin.estuary/xml/Custom_1109_TopBarOverlay.xml
++++ b/addons/skin.estuary/xml/Custom_1109_TopBarOverlay.xml
+@@ -191,7 +191,7 @@
+ 			<control type="group">
+ 				<animation effect="slide" end="90,0" time="0" condition="Skin.HasSetting(touchmode)">conditional</animation>
+ 				<control type="grouplist">
+-					<visible>!String.IsEmpty(Player.Art(tvshow.clearlogo)) | !String.IsEmpty(Player.Art(clearlogo))</visible>
++					<visible>!String.IsEmpty(Player.Art(hades.logo))</visible>
+ 					<top>10</top>
+ 					<left>20</left>
+ 					<right>400</right>
+@@ -214,8 +214,7 @@
+ 				</control>
+ 				<control type="group">
+ 					<visible>!Window.IsActive(pvrosdchannels) + !Window.IsActive(pvrchannelguide)</visible>
+-					<visible>String.IsEmpty(Player.Art(clearlogo))</visible>
+-					<visible>String.IsEmpty(Player.Art(tvshow.clearlogo))</visible>
++					<visible>String.IsEmpty(Player.Art(hades.logo))</visible>
+ 					<animation effect="fade" time="150">VisibleChange</animation>
+ 					<left>20</left>
+ 					<right>400</right>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 4c8023c4fa8c8b60233f411b34a1a9c4feee9126..04d53e8ed047c68ce6be0619f734c0862b425b75 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -463,9 +463,9 @@
+ 		<value condition="Window.IsActive(visualisation)">$INFO[MusicPlayer.offset(1).Title,[COLOR button_focus]$LOCALIZE[19031]: [/COLOR]]$INFO[MusicPlayer.offset(1).Artist, - ]$INFO[MusicPlayer.offset(1).Album, - ]$INFO[MusicPlayer.offset(1).Year, (,)]</value>
+ 		<value>$INFO[VideoPlayer.offset(1).Title,[COLOR button_focus]$LOCALIZE[19031]: [/COLOR]]$INFO[VideoPlayer.offset(1).Year, (,)]</value>
+ 	</variable>
++	<!-- Hades: the logotype made ready to be seen on what is dark: many are black (TitleLogoImageFileLoader.h) -->
+ 	<variable name="PlayerClearLogoVar">
+-		<value condition="!String.IsEmpty(Player.Art(tvshow.clearlogo))">$INFO[Player.Art(tvshow.clearlogo)]</value>
+-		<value condition="!String.IsEmpty(Player.Art(clearlogo))">$INFO[Player.Art(clearlogo)]</value>
++		<value condition="!Skin.HasSetting(hades_text_titles)">$INFO[Player.Art(hades.logo)]</value>
+ 	</variable>
+ 	<variable name="AddonsFanartVar">
+ 		<value condition="Skin.HasSetting(no_fanart)"></value>
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index f1f17999048d7f66e74508e51617771b1fc448f5..198e450068c2519c7477cdba7087907a40544294 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -23,6 +23,7 @@
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/guiinfo/GUIInfoUtils.h"
+ #include "guilib/guiinfo/GUIInfoWindowsLock.h"
++#include "imagefiles/TitleLogoImageFileLoader.h"
+ #include "input/WindowTranslator.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "interfaces/info/InfoExpression.h"
+@@ -13143,6 +13144,11 @@ std::string CGUIInfoManager::GetMultiInfoItemLabel(const CFileItem* item,
+         return strThumb;
+       }
+       case LISTITEM_ART:
++        // the logotype of the title, once it is ready to stand in its place, and whether it is about to be
++        if (info.GetData3() == "hades.logo")
++          return IMAGE_FILES::CTitleLogoImageFileLoader::Of(*item);
++        if (info.GetData3() == "hades.logo.wait")
++          return IMAGE_FILES::CTitleLogoImageFileLoader::IsAwaited(*item) ? "1" : "";
+         return item->GetArt(info.GetData3());
+       case LISTITEM_OVERLAY:
+         return item->GetOverlayImage();
+diff --git a/xbmc/TextureCacheJob.h b/xbmc/TextureCacheJob.h
+index 5937a94d0577bebcf57757ffefbd233b1ca45ab2..71b56795c8e9f3b45d87f0ac6c4096d879ea6982 100644
+--- a/xbmc/TextureCacheJob.h
++++ b/xbmc/TextureCacheJob.h
+@@ -100,6 +100,20 @@ public:
+    */
+   static bool MayBeAnImage(const std::string& mimeType);
+ 
++  /*! \brief Load an image at a given target size and orientation.
++
++   Doesn't necessarily load the image at the desired size - the loader *may* decide to load it slightly larger
++   or smaller than the desired size for speed reasons.
++
++   \param image the URL of the image file.
++   \param maxWidth the maximum width to load the image at, 0 for no limit.
++   \param maxHeight the maximum height to load the image at, 0 for no limit.
++   \return a pointer to a CTexture object, NULL if failed.
++   */
++  static std::unique_ptr<CTexture> LoadImage(const IMAGE_FILES::CImageFileURL& imageURL,
++                                             unsigned int maxWidth,
++                                             unsigned int maxHeight);
++
+   std::string m_url;
+   CTextureDetails m_oldDetails;
+   CTextureDetails m_details;
+@@ -134,20 +148,6 @@ private:
+ 
+   std::string m_knownHash;
+ 
+-  /*! \brief Load an image at a given target size and orientation.
+-
+-   Doesn't necessarily load the image at the desired size - the loader *may* decide to load it slightly larger
+-   or smaller than the desired size for speed reasons.
+-
+-   \param image the URL of the image file.
+-   \param maxWidth the maximum width to load the image at, 0 for no limit.
+-   \param maxHeight the maximum height to load the image at, 0 for no limit.
+-   \return a pointer to a CTexture object, NULL if failed.
+-   */
+-  static std::unique_ptr<CTexture> LoadImage(const IMAGE_FILES::CImageFileURL& imageURL,
+-                                             unsigned int maxWidth,
+-                                             unsigned int maxHeight);
+-
+   std::string    m_cachePath;
+ };
+ 
+diff --git a/xbmc/guilib/GUIListItemLayout.cpp b/xbmc/guilib/GUIListItemLayout.cpp
+index 8bb8c8c0eb26fc0b2c650bbb5da23dd03dd93928..d410447b0c5ff7bb38dfcf727a339cba539257af 100644
+--- a/xbmc/guilib/GUIListItemLayout.cpp
++++ b/xbmc/guilib/GUIListItemLayout.cpp
+@@ -63,6 +63,8 @@ float CGUIListItemLayout::Size(ORIENTATION orientation) const
+ 
+ void CGUIListItemLayout::Process(CGUIListItem *item, int parentID, unsigned int currentTime, CDirtyRegionList &dirtyregions)
+ {
++  // Hades: (read before the items ask, so that what is made meanwhile is seen the next time)
++  const unsigned int pictures = m_picturesMade.load(std::memory_order_relaxed);
+   if (m_invalidated.exchange(false))
+   { // need to update our item
+     // could use a dynamic cast here if RTTI was enabled.  As it's not,
+@@ -77,13 +79,14 @@ void CGUIListItemLayout::Process(CGUIListItem *item, int parentID, unsigned int
+ 
+     m_infoUpdateTimeout.Set(m_infoUpdateMillis);
+   }
+-  else if (m_infoUpdateTimeout.IsTimePast())
++  else if (m_infoUpdateTimeout.IsTimePast() || m_picturesSeen != pictures)
+   {
+     m_isPlaying.Update(INFO::DEFAULT_CONTEXT, item);
+     m_group.UpdateInfo(item);
+ 
+     m_infoUpdateTimeout.Set(m_infoUpdateMillis);
+   }
++  m_picturesSeen = pictures;
+ 
+   // update visibility, and render
+   m_group.SetState(item->IsSelected() || m_isPlaying, m_focused);
+diff --git a/xbmc/guilib/GUIListItemLayout.h b/xbmc/guilib/GUIListItemLayout.h
+index ddee542a68cbf6cd57df1f248da1dc55a76b4d90..3d10afa8965b206ed2f5460d059c0ceeb2176b1a 100644
+--- a/xbmc/guilib/GUIListItemLayout.h
++++ b/xbmc/guilib/GUIListItemLayout.h
+@@ -36,6 +36,9 @@ public:
+   bool IsAnimating(ANIMATION_TYPE animType);
+   void ResetAnimation(ANIMATION_TYPE animType);
+   void SetInvalid() { m_invalidated = true; }
++  //! Hades: a picture that the items ask for by its name has just been made, or could not be
++  //! (TitleLogoImageFileLoader.h): each list reads its items again, once; from any thread
++  static void PictureMade() { m_picturesMade.fetch_add(1, std::memory_order_relaxed); }
+   void FreeResources(bool immediately = false);
+   void SetParentControl(CGUIControl* control)
+   {
+@@ -67,6 +70,8 @@ protected:
+   float m_height{0};
+   bool m_focused{false};
+   std::atomic_bool m_invalidated{true};
++  static inline std::atomic_uint m_picturesMade{0};
++  unsigned int m_picturesSeen{0};
+   CGUIControl* m_sizeChangeOwner{nullptr};
+ 
+   INFO::InfoPtr m_condition;
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index 3bc5ddbc32bf311ea8362bde713a8d830a1f5617..59689f6c633868a8265836d9b0147ee14952ec6f 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -31,6 +31,7 @@
+ #include "guilib/guiinfo/GUIInfoHelper.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/guiinfo/GUIInfoWindowsLock.h"
++#include "imagefiles/TitleLogoImageFileLoader.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "utils/SideData.h"
+@@ -418,7 +419,8 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
+       break;
+     }
+     case PLAYER_ITEM_ART:
+-      value = item->GetArt(info.GetData3());
++      // Hades: with the logotype of the title that can be seen on what is dark, as in a list
++      value = IMAGE_FILES::CTitleLogoImageFileLoader::Art(*item, info.GetData3());
+       return true;
+     case PLAYER_ICON:
+       value = item->GetArt("thumb");
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index ba52fc7abf00150b3baa06a3c6662f4633345bcd..d6dca69a63ea0bb5e4edbf75858bb949b55aa674 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -14,6 +14,7 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
++#include "addons/kodi-dev-kit/include/kodi/c-api/addon-instance/pvr/pvr_epg.h"
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+@@ -36,6 +37,7 @@
+ #include "jobs/JobManager.h"
+ #include "network/NetworkFileItemClassify.h"
+ #include "playlists/PlayList.h"
++#include "pvr/recordings/PVRRecording.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
+@@ -247,6 +249,10 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+       case VIDEOPLAYER_GENRE:
+       case LISTITEM_GENRE:
+       {
++        // Hades: a recording of no kind has none to be told ("Other / Unknown"), as a programme
++        if (item->HasPVRRecordingInfoTag() &&
++            item->GetPVRRecordingInfoTag()->GenreType() == EPG_EVENT_CONTENTMASK_UNDEFINED)
++          return true;
+         const std::string sep{info.GetData3().empty() ? CServiceBroker::GetSettingsComponent()
+                                                             ->GetAdvancedSettings()
+                                                             ->m_videoItemSeparator
+diff --git a/xbmc/imagefiles/CMakeLists.txt b/xbmc/imagefiles/CMakeLists.txt
+index 69b45519447989df3c4d84fc751bfbeab1e6db7f..74423c335abdd9dedbe7844e5347bd28118dbe4d 100644
+--- a/xbmc/imagefiles/CMakeLists.txt
++++ b/xbmc/imagefiles/CMakeLists.txt
+@@ -1,10 +1,13 @@
+ set(SOURCES ImageCacheCleaner.cpp
+             ImageFileURL.cpp
+-            SpecialImageLoaderFactory.cpp)
++            SpecialImageLoaderFactory.cpp
++            TitleLogoImageFileLoader.cpp)
+ 
+ set(HEADERS ImageCacheCleaner.h
+             ImageFileURL.h
+             SpecialImageFileLoader.h
+-            SpecialImageLoaderFactory.h)
++            SpecialImageLoaderFactory.h
++            TitleLogo.h
++            TitleLogoImageFileLoader.h)
+ 
+ core_add_library(imagefiles)
+diff --git a/xbmc/imagefiles/SpecialImageLoaderFactory.cpp b/xbmc/imagefiles/SpecialImageLoaderFactory.cpp
+index 6a615d9ab16919610010e11bfb71dbaf75064914..51666d4ba59bb843394c7c890ca136f29cd9dcd2 100644
+--- a/xbmc/imagefiles/SpecialImageLoaderFactory.cpp
++++ b/xbmc/imagefiles/SpecialImageLoaderFactory.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "guilib/Texture.h"
+ #include "imagefiles/ImageFileURL.h"
++#include "imagefiles/TitleLogoImageFileLoader.h"
+ #include "music/MusicEmbeddedImageFileLoader.h"
+ #include "pictures/PictureFolderImageFileLoader.h"
+ #include "pvr/PVRChannelGroupImageFileLoader.h"
+@@ -26,6 +27,7 @@ CSpecialImageLoaderFactory::CSpecialImageLoaderFactory()
+   m_specialImageLoaders[2] = std::make_unique<VIDEO::CVideoGeneratedImageFileLoader>();
+   m_specialImageLoaders[3] = std::make_unique<CPictureFolderImageFileLoader>();
+   m_specialImageLoaders[4] = std::make_unique<PVR::CPVRChannelGroupImageFileLoader>();
++  m_specialImageLoaders[5] = std::make_unique<CTitleLogoImageFileLoader>();
+ }
+ 
+ std::unique_ptr<CTexture> CSpecialImageLoaderFactory::Load(const CImageFileURL& imageFile) const
+diff --git a/xbmc/imagefiles/SpecialImageLoaderFactory.h b/xbmc/imagefiles/SpecialImageLoaderFactory.h
+index d58bc190743b5a6e1000311d187c22f983a64ccf..c36a66bad67b075e94d0cc3ba36d4df22ac9d5ed 100644
+--- a/xbmc/imagefiles/SpecialImageLoaderFactory.h
++++ b/xbmc/imagefiles/SpecialImageLoaderFactory.h
+@@ -28,6 +28,6 @@ public:
+   std::unique_ptr<CTexture> Load(const CImageFileURL& imageFile) const;
+ 
+ private:
+-  std::array<std::unique_ptr<ISpecialImageFileLoader>, 5> m_specialImageLoaders{};
++  std::array<std::unique_ptr<ISpecialImageFileLoader>, 6> m_specialImageLoaders{};
+ };
+ } // namespace IMAGE_FILES
+diff --git a/xbmc/imagefiles/TitleLogo.h b/xbmc/imagefiles/TitleLogo.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b096389de1f3e2488fcc182aedc4e9761e7107c
+--- /dev/null
++++ b/xbmc/imagefiles/TitleLogo.h
+@@ -0,0 +1,276 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <vector>
++
++/*!
++ \brief The logotype of a film or of a series, made ready to stand where its title goes.
++
++ Whoever drew it left the room that they liked around it, in the size that they liked, and often in black, for a white
++ page. Here it is cut to what is drawn of it, brought to the size that it is shown at with each pixel the mean of those
++ that it stands for, and a dark one is made to be seen on a dark picture: what is of one dark tone is drawn light, and
++ what has colours of its own keeps them and gets a soft light behind.
++ */
++namespace KODI::HADES::LOGO
++{
++//! \brief A picture of four bytes a pixel: blue, green, red and how much there is of them, as Kodi keeps its textures
++struct Image
++{
++  int width{0};
++  int height{0};
++  std::vector<uint8_t> pixels;
++
++  Image() = default;
++  Image(int w, int h) : width(w), height(h), pixels(static_cast<size_t>(w) * h * 4) {}
++  uint8_t* At(int x, int y) { return pixels.data() + (static_cast<size_t>(y) * width + x) * 4; }
++  const uint8_t* At(int x, int y) const { return pixels.data() + (static_cast<size_t>(y) * width + x) * 4; }
++};
++
++struct Box
++{
++  int x{0};
++  int y{0};
++  int width{0};
++  int height{0};
++  friend bool operator==(const Box&, const Box&) = default;
++};
++
++//! \brief What is drawn, without the empty room around. Nothing for a picture with nothing in it.
++inline std::optional<Box> Drawn(const Image& image)
++{
++  constexpr uint8_t SEEN = 16;
++  int left = image.width, right = -1, top = image.height, bottom = -1;
++  for (int y = 0; y < image.height; ++y)
++  {
++    const uint8_t* row = image.At(0, y);
++    int first = 0;
++    while (first < image.width && row[first * 4 + 3] < SEEN)
++      ++first;
++    if (first == image.width)
++      continue;
++    int last = image.width - 1;
++    while (row[last * 4 + 3] < SEEN)
++      --last;
++    left = std::min(left, first);
++    right = std::max(right, last);
++    top = std::min(top, y);
++    bottom = y;
++  }
++  if (right < 0)
++    return std::nullopt;
++  return Box{left, top, right - left + 1, bottom - top + 1};
++}
++
++//! \brief The part of the picture, no larger than the given size. It is never made larger than it was drawn.
++inline Image Fitted(const Image& image, const Box& box, int maxWidth, int maxHeight)
++{
++  const double scale = std::min({1.0, static_cast<double>(maxWidth) / box.width, static_cast<double>(maxHeight) / box.height});
++  Image out(std::max(1, static_cast<int>(std::lround(box.width * scale))),
++            std::max(1, static_cast<int>(std::lround(box.height * scale))));
++  const double stepX = static_cast<double>(box.width) / out.width;
++  const double stepY = static_cast<double>(box.height) / out.height;
++  // First along the rows and then down them: each pixel is the mean of those that it stands for, and those that are not
++  // there do not count for the colour.
++  std::vector<float> rows(static_cast<size_t>(out.width) * box.height * 4);
++  const auto mean = [](int out, double step, int size, auto&& add)
++  {
++    const double from = out * step;
++    const double to = std::min(from + step, static_cast<double>(size));
++    for (int i = static_cast<int>(from); i < size && i < to; ++i)
++      add(i, static_cast<float>((std::min(to, i + 1.0) - std::max(from, static_cast<double>(i))) / (to - from)));
++  };
++  for (int y = 0; y < box.height; ++y)
++    for (int x = 0; x < out.width; ++x)
++    {
++      float* sum = rows.data() + (static_cast<size_t>(y) * out.width + x) * 4;
++      mean(x, stepX, box.width,
++           [&](int i, float part)
++           {
++             const uint8_t* from = image.At(box.x + i, box.y + y);
++             const float there = part * from[3];
++             for (int c = 0; c < 3; ++c)
++               sum[c] += there * from[c];
++             sum[3] += there;
++           });
++    }
++  for (int x = 0; x < out.width; ++x)
++    for (int y = 0; y < out.height; ++y)
++    {
++      float sum[4]{};
++      mean(y, stepY, box.height,
++           [&](int i, float part)
++           {
++             const float* from = rows.data() + (static_cast<size_t>(i) * out.width + x) * 4;
++             for (int c = 0; c < 4; ++c)
++               sum[c] += part * from[c];
++           });
++      uint8_t* to = out.At(x, y);
++      for (int c = 0; c < 3; ++c)
++        to[c] = sum[3] > 0 ? static_cast<uint8_t>(std::clamp(std::lround(sum[c] / sum[3]), 0L, 255L)) : 0;
++      to[3] = static_cast<uint8_t>(std::clamp(std::lround(sum[3]), 0L, 255L));
++    }
++  return out;
++}
++
++inline double LightOf(const uint8_t* pixel)
++{
++  return 0.0722 * pixel[0] + 0.7152 * pixel[1] + 0.2126 * pixel[2];
++}
++
++enum class Tone
++{
++  SEEN, //!< enough of it is light: it is left as it is
++  PLAIN, //!< dark and with no colour
++  DARK, //!< dark, with colours
++  PLATE //!< a picture with no empty room in it: it brings its own ground
++};
++
++inline Tone ToneOf(const Image& image)
++{
++  constexpr double LIGHT = 96, COLOUR = 48;
++  double all = 0, light = 0, colour = 0;
++  size_t empty = 0;
++  const size_t count = static_cast<size_t>(image.width) * image.height;
++  for (size_t i = 0; i < count; ++i)
++  {
++    const uint8_t* pixel = image.pixels.data() + i * 4;
++    const double there = pixel[3];
++    empty += pixel[3] < 16;
++    all += there;
++    if (LightOf(pixel) >= LIGHT)
++      light += there;
++    if (std::max({pixel[0], pixel[1], pixel[2]}) - std::min({pixel[0], pixel[1], pixel[2]}) >= COLOUR)
++      colour += there;
++  }
++  if (empty * 50 < count)
++    return Tone::PLATE;
++  if (light >= 0.15 * all)
++    return Tone::SEEN;
++  return colour >= 0.03 * all ? Tone::DARK : Tone::PLAIN;
++}
++
++//! \brief What is black, in the light tone of the titles, and what is less dark, less light: its shades are kept.
++inline void Lighten(Image& image)
++{
++  constexpr double TITLE[3] = {0xF2, 0xF6, 0xF7};
++  for (size_t i = 0; i < image.pixels.size(); i += 4)
++  {
++    const double light = 1 - 0.6 * LightOf(&image.pixels[i]) / 255;
++    for (int c = 0; c < 3; ++c)
++      image.pixels[i + c] = static_cast<uint8_t>(std::lround(TITLE[c] * light));
++  }
++}
++
++//! \brief The picture with a soft light behind, that needs some room around
++inline Image WithLight(const Image& image)
++{
++  constexpr double STRENGTH = 0.62;
++  constexpr double TITLE[3] = {0xF2, 0xF6, 0xF7};
++  const int radius = std::max(3, image.height / 16);
++  const int room = 3 * radius;
++  Image out(image.width + 2 * room, image.height + 2 * room);
++  std::vector<double> light(static_cast<size_t>(out.width) * out.height);
++  for (int y = 0; y < image.height; ++y)
++    for (int x = 0; x < image.width; ++x)
++      light[static_cast<size_t>(y + room) * out.width + x + room] = image.At(x, y)[3] / 255.0;
++  // Three means one after another are as good as a round light.
++  std::vector<double> line(std::max(out.width, out.height));
++  const auto spread = [&](size_t first, size_t step, int count)
++  {
++    double sum = 0;
++    for (int i = -radius; i < count; ++i)
++    {
++      if (i + radius < count)
++        sum += light[first + (i + radius) * step];
++      if (i - radius - 1 >= 0)
++        sum -= light[first + (i - radius - 1) * step];
++      if (i >= 0)
++        line[i] = sum / (2 * radius + 1);
++    }
++    for (int i = 0; i < count; ++i)
++      light[first + i * step] = line[i];
++  };
++  for (int pass = 0; pass < 3; ++pass)
++  {
++    for (int y = 0; y < out.height; ++y)
++      spread(static_cast<size_t>(y) * out.width, 1, out.width);
++    for (int x = 0; x < out.width; ++x)
++      spread(x, out.width, out.height);
++  }
++  for (int y = 0; y < out.height; ++y)
++    for (int x = 0; x < out.width; ++x)
++    {
++      const double behind = STRENGTH * std::sqrt(std::clamp(light[static_cast<size_t>(y) * out.width + x], 0.0, 1.0));
++      const bool inside = x >= room && y >= room && x < room + image.width && y < room + image.height;
++      const uint8_t* over = inside ? image.At(x - room, y - room) : nullptr;
++      const double there = over ? over[3] / 255.0 : 0;
++      const double both = there + behind * (1 - there);
++      uint8_t* to = out.At(x, y);
++      for (int c = 0; c < 3; ++c)
++        to[c] = both > 0 ? static_cast<uint8_t>(std::lround(((over ? over[c] * there : 0) + TITLE[c] * behind * (1 - there)) / both)) : 0;
++      to[3] = static_cast<uint8_t>(std::lround(both * 255));
++    }
++  return out;
++}
++
++//! \brief The logotype as it is shown, at the size of a television of four times the points. Nothing if it is empty.
++inline std::optional<Image> Ready(const uint8_t* pixels, int width, int height, int pitch)
++{
++  constexpr int WIDTH = 1240, HEIGHT = 256;
++  if (!pixels || width <= 0 || height <= 0 || pitch < width * 4)
++    return std::nullopt;
++  Image image(width, height);
++  for (int y = 0; y < height; ++y)
++    std::memcpy(image.At(0, y), pixels + static_cast<size_t>(y) * pitch, static_cast<size_t>(width) * 4);
++  const auto box = Drawn(image);
++  if (!box)
++    return std::nullopt;
++  image = Fitted(image, *box, WIDTH, HEIGHT);
++  const Tone tone = ToneOf(image);
++  if (tone == Tone::PLAIN)
++    Lighten(image);
++  return tone == Tone::DARK ? WithLight(image) : image;
++}
++
++//! \brief How many logotypes the picture of a group shows: more could not be told apart
++constexpr size_t TOGETHER = 6;
++
++//! \brief The logotypes of a group of channels in one picture, as wide as the cards that show it:
++//! one, two or three in a row, and then two rows, the last one in the middle. Nothing without any.
++inline std::optional<Image> Together(const std::vector<Image>& logos)
++{
++  constexpr int WIDTH = 440, HEIGHT = 240, GAP = 28;
++  const int count = static_cast<int>(std::min(logos.size(), TOGETHER));
++  if (count == 0)
++    return std::nullopt;
++  const int across = count <= 3 ? count : (count + 1) / 2;
++  const int down = count <= 3 ? 1 : 2;
++  const int width = (WIDTH - (across - 1) * GAP) / across;
++  const int height = (HEIGHT - (down - 1) * GAP) / down;
++  Image out(WIDTH, HEIGHT);
++  for (int i = 0; i < count; ++i)
++  {
++    const Image one = Fitted(logos[i], {0, 0, logos[i].width, logos[i].height}, width, height);
++    const int row = i / across;
++    const int here = std::min(across, count - row * across);
++    const int first = (WIDTH - here * width - (here - 1) * GAP) / 2;
++    const int left = first + (i % across) * (width + GAP) + (width - one.width) / 2;
++    const int top = row * (height + GAP) + (height - one.height) / 2;
++    for (int y = 0; y < one.height; ++y)
++      std::memcpy(out.At(left, top + y), one.At(0, y), static_cast<size_t>(one.width) * 4);
++  }
++  return out;
++}
++} // namespace KODI::HADES::LOGO
+diff --git a/xbmc/imagefiles/TitleLogoImageFileLoader.cpp b/xbmc/imagefiles/TitleLogoImageFileLoader.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb28a6995dc5606e386a5f20ba6d9ff58e431201
+--- /dev/null
++++ b/xbmc/imagefiles/TitleLogoImageFileLoader.cpp
+@@ -0,0 +1,221 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "TitleLogoImageFileLoader.h"
++
++#include "FileItem.h"
++#include "ServiceBroker.h"
++#include "TextureCache.h"
++#include "TextureCacheJob.h"
++#include "URL.h"
++#include "guilib/GUIListItemLayout.h"
++#include "guilib/Texture.h"
++#include "imagefiles/ImageFileURL.h"
++#include "imagefiles/TitleLogo.h"
++#include "jobs/JobManager.h"
++#include "pvr/channels/PVRChannel.h"
++#include "pvr/epg/EpgInfoTag.h"
++#include "pvr/recordings/PVRRecording.h"
++#include "pvr/timers/PVRTimerInfoTag.h"
++#include "utils/StringUtils.h"
++#include "utils/FileUtils.h"
++#include "utils/URIUtils.h"
++#include "video/VideoInfoTag.h"
++
++#include <chrono>
++#include <map>
++#include <mutex>
++
++using namespace std::chrono_literals;
++
++namespace IMAGE_FILES
++{
++namespace
++{
++using Clock = std::chrono::steady_clock;
++
++// How long a title waits for its logotype before it is written, and when one that could not be had is tried again
++constexpr auto PATIENCE = 700ms;
++constexpr auto AGAIN = 10min;
++constexpr size_t MOST = 2000;
++
++struct Logo
++{
++  enum class State
++  {
++    ASKED,
++    READY,
++    MISSING
++  };
++  State state{State::ASKED};
++  Clock::time_point since{Clock::now()};
++  std::string url;
++};
++
++std::mutex lock;
++std::map<std::string, Logo> logos;
++
++void Ask(const std::string& source, const std::string& url)
++{
++  CServiceBroker::GetJobManager()->Submit(
++      [source, url]
++      {
++        const auto cache = CServiceBroker::GetTextureCache();
++        const bool there = cache && !cache->CacheImage(url, std::string{}).empty();
++        {
++          std::lock_guard hold(lock);
++          if (const auto it = logos.find(source); it != logos.end())
++          {
++            it->second.state = there ? Logo::State::READY : Logo::State::MISSING;
++            it->second.since = Clock::now();
++          }
++        }
++        CGUIListItemLayout::PictureMade();
++      },
++      CJob::PRIORITY_NORMAL);
++}
++
++std::string IconOfChannel(const CFileItem& item)
++{
++  if (item.HasPVRChannelInfoTag())
++    return item.GetPVRChannelInfoTag()->IconPath();
++  if (item.HasEPGInfoTag())
++    return item.GetEPGInfoTag()->ChannelIconPath();
++  if (item.HasPVRTimerInfoTag())
++    return item.GetPVRTimerInfoTag()->ChannelIcon();
++  const auto channel =
++      item.HasPVRRecordingInfoTag() ? item.GetPVRRecordingInfoTag()->Channel() : nullptr;
++  return channel ? channel->IconPath() : std::string{};
++}
++} // namespace
++
++bool CTitleLogoImageFileLoader::CanLoad(const std::string& specialType) const
++{
++  return specialType == TYPE;
++}
++
++std::unique_ptr<CTexture> CTitleLogoImageFileLoader::Load(const CImageFileURL& imageFile) const
++{
++  const auto texture = CTextureCacheJob::LoadImage(CImageFileURL(imageFile.GetTargetFile()), 0, 0);
++  if (!texture || !texture->GetPixels())
++    return {};
++  const auto ready = KODI::HADES::LOGO::Ready(texture->GetPixels(), texture->GetWidth(), texture->GetHeight(),
++                                              texture->GetPitch());
++  if (!ready)
++    return {};
++  auto logo = CTexture::CreateTexture();
++  if (!logo->LoadFromMemory(ready->width, ready->height, ready->width * 4, XB_FMT_A8R8G8B8, true, ready->pixels.data()))
++    return {};
++  return logo;
++}
++
++std::string CTitleLogoImageFileLoader::Source(const CFileItem& item)
++{
++  std::string type;
++  if (item.HasVideoInfoTag())
++    type = item.GetVideoInfoTag()->m_type;
++  const auto first = type == "episode" || type == "season" ? "tvshow.clearlogo" : "clearlogo";
++  auto logo = item.GetArt(first);
++  return logo.empty() ? item.GetArt(type == "episode" || type == "season" ? "clearlogo" : "tvshow.clearlogo") : logo;
++}
++
++std::string CTitleLogoImageFileLoader::Address(const std::string& source)
++{
++  // The whole address goes inside, also one that is an image:// already.
++  CURL url;
++  url.SetProtocol("image");
++  url.SetUserName(TYPE);
++  url.SetHostName(source);
++  return url.Get();
++}
++
++std::string CTitleLogoImageFileLoader::Art(const CFileItem& item, const std::string& name)
++{
++  if (name == "hades.logo")
++    return Of(item);
++  if (name == "hades.logo.wait")
++    return IsAwaited(item) ? "1" : "";
++  if (name == "hades.icon")
++    return Channel(item.GetArt("icon"));
++  if (name == "hades.channel")
++    return Channel(IconOfChannel(item));
++  if (name == "hades.still")
++  {
++    const auto icon = item.GetArt("icon");
++    return StringUtils::StartsWith(icon, "Default") || icon == IconOfChannel(item) ? "" : icon;
++  }
++  return item.GetArt(name);
++}
++
++bool CTitleLogoImageFileLoader::IsAtHand(const CFileItem& item)
++{
++  const auto source = Source(item);
++  if (source.empty())
++    return false;
++  const auto cache = CServiceBroker::GetTextureCache();
++  return (cache && (cache->HasCachedImage(Address(source)) || cache->HasCachedImage(source))) ||
++         (URIUtils::IsHD(source) && CFileUtils::Exists(source));
++}
++
++std::string CTitleLogoImageFileLoader::Channel(const std::string& icon)
++{
++  // (a drawing of the skin is made to be seen)
++  if (icon.empty() || StringUtils::StartsWith(icon, "Default"))
++    return icon;
++  const auto ready = Of(icon);
++  return ready.empty() && !IsAwaited(icon) ? icon : ready;
++}
++
++void CTitleLogoImageFileLoader::Forget(const std::string& source)
++{
++  {
++    std::lock_guard hold(lock);
++    logos.erase(source);
++  }
++  if (const auto cache = CServiceBroker::GetTextureCache())
++    cache->ClearCachedImage(Address(source));
++}
++
++std::string CTitleLogoImageFileLoader::Of(const CFileItem& item)
++{
++  return Of(Source(item));
++}
++
++std::string CTitleLogoImageFileLoader::Of(const std::string& source)
++{
++  if (source.empty())
++    return {};
++  std::lock_guard hold(lock);
++  auto it = logos.find(source);
++  if (it != logos.end() && (it->second.state != Logo::State::MISSING || Clock::now() - it->second.since < AGAIN))
++    return it->second.state == Logo::State::READY ? it->second.url : std::string{};
++  // One that is tried again is not waited for again.
++  const auto since = Clock::now() - (it == logos.end() ? 0ms : PATIENCE);
++  if (logos.size() >= MOST)
++    logos.clear();
++  const auto url = Address(source);
++  logos[source] = {.state = Logo::State::ASKED, .since = since, .url = url};
++  Ask(source, url);
++  return {};
++}
++
++bool CTitleLogoImageFileLoader::IsAwaited(const CFileItem& item)
++{
++  return IsAwaited(Source(item));
++}
++
++bool CTitleLogoImageFileLoader::IsAwaited(const std::string& source)
++{
++  if (source.empty())
++    return false;
++  std::lock_guard hold(lock);
++  // Of() has been asked before, for the same drawing: whoever only asks this does not wait for ever.
++  const auto it = logos.find(source);
++  return it != logos.end() && (it->second.state == Logo::State::ASKED && Clock::now() - it->second.since < PATIENCE);
++}
++} // namespace IMAGE_FILES
+diff --git a/xbmc/imagefiles/TitleLogoImageFileLoader.h b/xbmc/imagefiles/TitleLogoImageFileLoader.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..623574bdcd13c63a4e71407d000e1e47b64f599d
+--- /dev/null
++++ b/xbmc/imagefiles/TitleLogoImageFileLoader.h
+@@ -0,0 +1,52 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "imagefiles/SpecialImageFileLoader.h"
++
++#include <string>
++
++class CFileItem;
++
++namespace IMAGE_FILES
++{
++/*!
++ \brief Makes the logotype of a title ready to stand in its place (see TitleLogo.h), once: the texture cache keeps it.
++ */
++class CTitleLogoImageFileLoader : public ISpecialImageFileLoader
++{
++public:
++  static constexpr const char* TYPE = "titlelogo";
++
++  bool CanLoad(const std::string& specialType) const override;
++  std::unique_ptr<CTexture> Load(const CImageFileURL& imageFile) const override;
++
++  /*!
++   \brief The logotype of the title of an item, for ListItem.Art(hades.logo): of the series for an episode.
++   \return the address of the picture, once it is ready to be drawn. Until then, or without one, nothing: it is asked for
++           in the background the first time.
++   */
++  static std::string Of(const CFileItem& item);
++
++  //! \brief Whether that logotype is about to come, for ListItem.Art(hades.logo.wait): the title is not written meanwhile.
++  static bool IsAwaited(const CFileItem& item);
++
++  //! \brief A picture of an item by its name, those two among them: ListItem.Art() and Player.Art().
++  static std::string Art(const CFileItem& item, const std::string& name);
++
++  //! \brief Whether that logotype is already here: made ready before, or the picture it is made of
++  //! is one of this computer or in the texture cache. To ask Of() for any other is a download. On
++  //! any thread that may wait for a disk.
++  static bool IsAtHand(const CFileItem& item);
++
++private:
++  static std::string Source(const CFileItem& item);
++  static std::string Address(const std::string& source);
++};
++} // namespace IMAGE_FILES
+diff --git a/xbmc/pvr/PVRThumbLoader.cpp b/xbmc/pvr/PVRThumbLoader.cpp
+index 5c77efc8c9694aa3d0b5b6bfd67e1dc2f12713cc..9e020851ab1c3d3f114f6436039e61f588b01e39 100644
+--- a/xbmc/pvr/PVRThumbLoader.cpp
++++ b/xbmc/pvr/PVRThumbLoader.cpp
+@@ -13,6 +13,7 @@
+ #include "ServiceBroker.h"
+ #include "TextureCache.h"
+ #include "imagefiles/ImageFileURL.h"
++#include "imagefiles/TitleLogoImageFileLoader.h"
+ #include "pvr/PVRChannelGroupImageFileLoader.h"
+ #include "pvr/PVRManager.h"
+ #include "utils/Digest.h"
+@@ -54,6 +55,7 @@ void CPVRThumbLoader::ClearCachedImage(CFileItem& item)
+   if (!thumb.empty())
+   {
+     CServiceBroker::GetTextureCache()->ClearCachedImage(thumb);
++    IMAGE_FILES::CTitleLogoImageFileLoader::Forget(thumb); // (Hades: the picture made of it)
+     if (m_textureDatabase->Open())
+     {
+       m_textureDatabase->ClearTextureForPath(item.GetPath(), "thumb");
+@@ -83,7 +85,10 @@ bool CPVRThumbLoader::FillThumb(CFileItem& item)
+   if (thumb != cachedThumb)
+   {
+     if (!cachedThumb.empty())
++    {
+       CServiceBroker::GetTextureCache()->ClearCachedImage(cachedThumb);
++      IMAGE_FILES::CTitleLogoImageFileLoader::Forget(cachedThumb); // (Hades)
++    }
+ 
+     SetCachedImage(item, "thumb", thumb);
+     m_bInvalidated = true;
+diff --git a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+index 682e388fe9a8795b06b000f5c411e5c24f31ad80..4cccfbeb7a4cecebaba689fb36ea1922e08e0e3d 100644
+--- a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
++++ b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+@@ -848,7 +848,9 @@ bool CPVRGUIInfo::GetListItemAndPlayerLabel(const CFileItem* item,
+       case LISTITEM_GENRE:
+       case VIDEOPLAYER_NEXT_GENRE:
+       case LISTITEM_NEXT_GENRE:
+-        strValue = epgTag->GetGenresLabel(info.GetData3());
++        // Hades: a programme of no kind has none to be told ("Other / Unknown")
++        if (epgTag->GenreType() != EPG_EVENT_CONTENTMASK_UNDEFINED)
++          strValue = epgTag->GetGenresLabel(info.GetData3());
+         return true;
+       case VIDEOPLAYER_PLOT:
+       case LISTITEM_PLOT:

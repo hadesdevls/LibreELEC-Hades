@@ -94,7 +94,9 @@ better = re.search(r'void CVideoPlayer::CheckBetterStream\(.*?\n\}', vp, re.S)
 check('the stream of a join is closed for the next one', bool(better and re.search(
       r'player->IsStalled\(\)\)\)\s*CloseStream\(current, true, true\);', better.group(0))),
       'CheckBetterStream() closes the stream that a join replaced as the end')
-nxt = re.search(r'NEXTSTREAM_OPEN\)\s*\{.*?CloseStream\(m_CurrentAudio, true(, true)?\);', vp, re.S)
+# (only a jump of the disc's program does not wait for the players; the audio is closed for the next stream either way)
+nxt = re.search(r'NEXTSTREAM_OPEN\)\s*\{(?:(?!NEXTSTREAM_).)*?const bool jumped = std::exchange\(m_dvd\.discJump, false\);'
+                r'(?:(?!NEXTSTREAM_).)*?CloseStream\(m_CurrentAudio, !jumped(, true)?\);', vp, re.S)
 check('the audio of the input\'s next stream is closed for it', bool(nxt and nxt.group(1)),
       'NEXTSTREAM_OPEN closes the audio as the end')
 chosen = re.search(r'IsType\(CDVDMsg::PLAYER_SET_AUDIOSTREAM\)\)(.*?)IsType\(CDVDMsg::', vp, re.S)
@@ -116,8 +118,14 @@ check('the clock starts from the delay of that moment', bool(handled and re.sear
       r'clock = m_CurrentAudio\.starttime - delay\.value_or\(m_CurrentAudio\.cachetime\);', handled.group(1))),
       'HandlePlaySpeed() starts it from the delay of the start message alone')
 check('the audio thread tells the delay that the start goes on from', src.count('msg.cachetime = ') == 1 and
-      'msg.cachetime = m_audioSink.GetDelayToStart();' in src,
+      'msg.cachetime = m_audioSink.GetDelayToStart(' in src,
       'the start message has a delay that GetStartDelay() does not know of')
+# and to the time that the message has: the one of the frame in hand, not the one that comes after it
+check('the delay is told to the time of the message', bool(re.search(
+      r'msg\.cachetime = m_audioSink\.GetDelayToStart\(audioframe\.duration \*\s*'
+      r'static_cast<double>\(audioframe\.framesOut\) /\s*audioframe\.nb_frames\);\s*msg\.timestamp =\s*'
+      r'\(audioframe\.hasTimestamp \|\| m_hasAudioTimestamp\) \? audioframe\.pts : DVD_NOPTS_VALUE;', src)),
+      'the frame whose time it tells is counted before it: every start and every seek is a frame ahead')
 
 print('VPAUDIO-SRC %s' % ('PASSED' if fails == 0 else 'FAILED'))
 sys.exit(1 if fails else 0)

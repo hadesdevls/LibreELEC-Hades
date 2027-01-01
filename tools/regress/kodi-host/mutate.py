@@ -77,6 +77,11 @@ def main():
                     'addons/skin.estuary/language', 'addons/skin.estuary/xml', 'addons/skin.estuary/fonts'):
             if os.path.isdir(os.path.join(tree, top)):
                 link_tree(tree, dest, top)
+        # (and what BCP 47 knows of each language, which CLanguageTag reads)
+        registry = 'system/language-subtag-registry.txt'
+        if os.path.isfile(os.path.join(tree, registry)):
+            os.makedirs(os.path.join(dest, 'system'), exist_ok=True)
+            os.link(os.path.join(tree, registry), os.path.join(dest, registry))
         path = os.path.join(dest, m['file'])
         if not os.path.isfile(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)

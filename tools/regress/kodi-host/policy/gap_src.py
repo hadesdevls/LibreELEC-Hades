@@ -59,8 +59,37 @@ need('m_dvConvertGiveUp.Drawn(drawn, m_buffers[index].doviSerial)' in render and
      'Render(): the count is DVBRIDGE::ConversionGiveUpCount, given what RenderDVConversion() returned')
 need(re.search(r'const bool whole = DVBRIDGE::ConversionDrawsWhole\(m_currentField != FIELD_FULL,\s*'
                r'm_buffers\[index\]\.doviBaseIsPicture\);', render) and
-     'const int drawn = whole ? RenderDVConversion(index) : -1;' in render,
+     re.search(r'const int drawn = !whole\s*\? -1\s*: separate \? RenderCpuConversion\(index, &eyes\)\s*'
+               r': RenderDVConversion\(index\);', render),
      'Render(): the bridge is asked for the whole frame where ConversionDrawsWhole() says so')
+
+# A direct upload can replace neither a full-picture consumer nor an output it was not tested for.
+direct = body(R, 'bool CLinuxRendererGLES::UploadStereoEyes(', '\n}\n')
+need('m_dvConvert && m_currentField == FIELD_FULL && UploadStereoEyes(index, eyes)' in render and
+     re.search(r'if \(!separate\)\s*#endif\s*\{\s*if \(!UploadTexture\(index\)\)', render) and
+     'if (!window || (!eyes && !DVCpuPlanes(idx, layer.planes)))' in R and
+     'layer.eyes = eyes;' in R and 'layer.eyes->view[parts[i].view][p]' in parts and
+     'part.eyes = nullptr;' in parts and 'm_stereoUpload.Forget();' in parts,
+     'both complete eyes or the normal upload, with the source view selected before the draw')
+need(all(x in direct for x in ('!m_extrasIn', '!m_dvConvertSdr', '!m_sdrWideMapped', 'm_passthroughHDR',
+                               '::Container::BT2020', 'buf.loaded', '!buf.doviFromCpu', 'buf.doviEnhancement',
+                               'm_renderOrientation != 0', 'm_sourceWidth != 7680', 'm_sourceHeight != 2160',
+                               'S::Packing::SIDE_BY_SIDE', 'gfx.GetScreenShape().Any()', 'WholeEyeAt48(')) and
+     re.search(r'SubtitleBarsTick\(-1\);\s*if \(m_barsMeasured\)\s*return false;', direct) and
+     direct.find('SubtitleBarsTick(-1);') < direct.find('window->UploadStereoEyes(') and
+     'm_hints.dovi.dv_profile == 20 &&' in DEC and 'm_hints.dovi.dv_bl_signal_compatibility_id == 0;' in DEC and
+     'halves.profile20 = m_profile20 && views[0]->data[0] != views[1]->data[0]' in DEC,
+     'only decoded profile 20 eyes in SDR BT.2020, never a capture or a consumer of full luma')
+
+cpu = body(R, 'int CLinuxRendererGLES::RenderCpuConversion(', '\n}\n')
+need('if (eyes && (drawn == -1 || drawn == 0))' in cpu and
+     'window->RejectStereoEyes(buffer.doviSerial);' in cpu and
+     'return RenderCpuConversion(idx, nullptr);' in cpu and
+     'm_stereoUpload.Reject(serial);' in WS and 'm_convStepDrawn = {};' in WS and
+     re.search(r'if \(m_stereoUpload.Retried\(serial\)\)\s*frame.valid = false;', conv) and
+     'if (!m_stereoPartsHeld || m_stereoRole != S::Role::NONE || !PartCopyAvailable())' in WS and
+     'if (apart && halves.profile20 && m_pixelStoreKey && !unpack.Begin(true))' in R,
+     'late failures retry once from CPU without charging the extra work to the quality controller')
 
 setup = body(conv, 'if (!ConversionBridge(true))', 'return -1;')
 need('DVBRIDGE::ConversionGivenUpOf(g_dvStreamProfile, g_dvStreamCompatibility)' in setup and
@@ -103,6 +132,14 @@ for kodi, estuary in ((63842, 55842), (63843, 55843)):
         ok = ok and s is not None and s[0] == k[0] and s[1].startswith('Este v') and 'Dolby Vision' in s[1]
     need(ok, 'string %d (Estuary %d): English in Kodi and Estuary, the same, and translated in es_es, es_ar, es_mx'
          % (kodi, estuary))
+
+# (3.1) an enhancement picture that could not be imported: its frame is drawn again, once, while it stays on the screen
+keeps = body(W, 'bool CWinSystemGbmGLESContext::DVKeepsPicture(', '\n}\n')
+prepared = body(W, '  if (m_dvFrame)\n  {\n    frame.tooSmall = ', '  else\n    m_dvShown = {};')
+need('         !m_dvShown.lacking &&\n' in keeps, 'a frame without its residual is not kept on the screen')
+need('    if (residual && enhancement && !m_dvBridge->PreparedResidual())\n'
+     '      frame.lacking = std::exchange(m_dvLackingSerial, serial) != serial;\n    m_dvPrepared = frame;' in prepared,
+     'a frame is without its residual once only: the second time it is kept')
 
 print('GAP-SRC PASSED' if not fails else 'GAP-SRC FAILED (%d)' % len(fails))
 sys.exit(1 if fails else 0)

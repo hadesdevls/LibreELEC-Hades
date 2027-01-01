@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
 #
-# Host tests of the clips of "Check this setup" (they do not run in the build): two generations of
+# Host tests of the clips of "Check picture and sound" (they do not run in the build): two generations of
 # everything in folders of their own, check_clips_tests.py on them (the pictures, the folder, the sizes),
 # with its mutants, and check_audio_tests.py (the sounds, with its own generations and mutants).
 #

@@ -1,0 +1,1528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:28:49 +0000
+Subject: [PATCH] Dolby Vision: black bars that stay black
+
+Where the user sets the black level of the display and Hades maps the
+picture, the black of the film goes up to that level, and the bars
+inside the picture went up with it. The bars are now measured, and what
+is black in them stays at zero. Anything lit there is drawn as before.
+"Active area (level 5)" can also declare the measured bars for a film
+that does not say where its picture is. That choice is off by default.
+---
+ .../resources/strings.po                      |  12 ++
+ .../xml/DialogPlayerProcessInfo.xml           |   4 +-
+ addons/skin.estuary/xml/Variables.xml         |   6 +
+ system/hades/DialogHadesPlayerInfo.xml        |   6 +-
+ system/hades/HadesIncludes.xml                |   4 +
+ system/settings/settings.xml                  |   1 +
+ tools/dvbridge/dvbridge_core.c                |  30 ++-
+ tools/dvbridge/dvbridge_core.h                |  18 +-
+ tools/dvbridge/dvbridge_darkbars.h            | 191 +++++++++++++++++
+ tools/dvbridge/dvbridge_filmarea.h            | 105 +++++++++
+ tools/dvbridge/dvbridge_metadata.h            |  32 ++-
+ tools/dvbridge/dvbridge_render.c              | 148 +++++++++++--
+ tools/dvbridge/dvbridge_render.h              |  11 +
+ tools/hades-playerinfo/explain-rows.py        |   2 +-
+ .../VideoRenderers/DVBridgeGLES.cpp           |  16 ++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  11 +
+ xbmc/windowing/gbm/DVEngineSettings.h         |   4 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 199 ++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  27 +++
+ 19 files changed, 778 insertions(+), 49 deletions(-)
+ create mode 100644 tools/dvbridge/dvbridge_darkbars.h
+ create mode 100644 tools/dvbridge/dvbridge_filmarea.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 44aab32c6efdcaf40b669a2f81988d3cf7c48eac..b95e5ea2e203ada4a4f2685ebd17d2cfe04de4a8 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -38297,6 +38297,18 @@ msgctxt "#67789"
+ msgid "What the TV itself reports about its picture: the type of film that it receives, its picture mode and the light of its panel. You can change it in the TV controls."
+ msgstr ""
+ 
++#. Hades (3.1): a value of setting "videoscreen.hadesdvl5form": #62352, and the bars that Hades measures for a video that has no active area
++#: system/settings/settings.xml
++msgctxt "#67790"
++msgid "Calculated by Hades, measured if the video has none"
++msgstr ""
++
++#. Hades (3.1): player information (key O): as "L5 sent" (Estuary #51840), with the bars that Hades measured in the picture
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#67791"
++msgid "L5 sent (measured)"
++msgstr ""
++
+ #: xbmc/settings/HadesPcmMenu.cpp
+ msgctxt "#67810"
+ msgid "Top left"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index e8d62ca874f3d17473a0b413eec88d97fbd035b3..c1c7c9bd744420b9ad90c5ae521a4fba42583f51 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -2109,9 +2109,9 @@
+ 					</include>
+ 					<include content="HadesPanelRowFlash">
+ 						<param name="explained" value="true"/><param name="id" value="5882"/><param name="term" value="area"/><param name="up" value="5881"/><param name="down" value="5883"/><param name="before" value="5731"/><param name="after" value="5736"/>
+-						<param name="name" value="$ADDON[skin.estuary 51841]"/>
++						<param name="name" value="$VAR[HadesDVL5MadeVar]"/>
+ 						<param name="value" value="$INFO[Window(Home).Property(hades.dv.l5sent)]"/>
+-						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.l5origin),picture)"/>
++						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.l5origin),picture) | String.IsEqual(Window(Home).Property(hades.dv.l5origin),measured)"/>
+ 						<param name="flash" value="dv.l5sent"/>
+ 						<param name="namewidth" value="296"/>
+ 						<param name="valuewidth" value="264"/>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index d470f3f8f7ee59ba86dffa5ddf5939668c7bfb26..1328d20cd52f778045b468c67d3a301c3ed2b3b9 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1131,6 +1131,12 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.layers),FELGAP)">BL ($ADDON[skin.estuary 51861])</value>
+ 		<value>$VAR[HadesDVLayersVar]</value>
+ 	</variable>
++	<!-- the level 5 block made for a video that has none: of its bars as measured (videoscreen.hadesdvl5form), or of the
++	     place of its picture -->
++	<variable name="HadesDVL5MadeVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.l5origin),measured)">$LOCALIZE[67791]</value>
++		<value>$ADDON[skin.estuary 51841]</value>
++	</variable>
+ 	<variable name="HadesDVNotSentVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.notsent),none)">$ADDON[skin.estuary 51838]</value>
+ 		<value>$INFO[Window(Home).Property(hades.dv.notsent)]</value>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 4be8d33b572c86113f8e9ba5f34a1705f922be8f..19fa461aa0f5308c0ddda03c47447707097c67d6 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -8737,7 +8737,7 @@
+ 					<control type="group">
+ 						<width>560</width>
+ 						<height>36</height>
+-						<visible>String.IsEqual(Window(Home).Property(hades.dv.l5origin),picture)</visible>
++						<visible>String.IsEqual(Window(Home).Property(hades.dv.l5origin),picture) | String.IsEqual(Window(Home).Property(hades.dv.l5origin),measured)</visible>
+ 						<control type="label">
+ 							<left>0</left>
+ 							<top>0</top>
+@@ -8746,7 +8746,7 @@
+ 							<aligny>center</aligny>
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFA3A8B2</textcolor>
+-							<label>$ADDON[skin.estuary 51841]</label>
++							<label>$VAR[HadesDVL5MadeVar]</label>
+ 							<scroll>true</scroll>
+ 							<reaches>true</reaches>
+ 							<align>left</align>
+@@ -8805,7 +8805,7 @@
+ 							<aligny>center</aligny>
+ 							<textcolor>00FFFFFF</textcolor>
+ 							<focusedcolor>FF0B0B0D</focusedcolor>
+-							<label>$ADDON[skin.estuary 51841]</label>
++							<label>$VAR[HadesDVL5MadeVar]</label>
+ 							<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 							<texturenofocus />
+ 							<onfocus>SetProperty(HadesPanelTerm,area,Home)</onfocus>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index cfd2e799dbde742cd2486b6e200fb2efdd44e47a..3ed9367822813f49c99c850304919bc671f72500 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -154,6 +154,10 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.l2),0)">$ADDON[skin.estuary 51838]</value>
+ 		<value>$INFO[Window(Home).Property(hades.dv.l2)]$INFO[Window(Home).Property(hades.dv.l2targets),: , nits]</value>
+ 	</variable>
++	<variable name="HadesDVL5MadeVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.l5origin),measured)">$LOCALIZE[67791]</value>
++		<value>$ADDON[skin.estuary 51841]</value>
++	</variable>
+ 	<variable name="HadesDVL6Var">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.l6),none)">$ADDON[skin.estuary 51834]</value>
+ 		<value>$INFO[Window(Home).Property(hades.dv.l6)]</value>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 80eaf437a8ad4619414a7144993a69c91b90c509..8f0ebf24f3d1f27ac7270474dc544af7688c4428 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5508,6 +5508,7 @@
+               <option label="62363">3</option> <!-- Hades' own, none made where the video has none -->
+               <option label="62353">1</option> <!-- the video's block as it is -->
+               <option label="62354">2</option> <!-- none, as licensed players send Dolby Vision TV-led -->
++              <option label="67790">5</option> <!-- Hades' own, and where the video has none, the bars measured in its picture -->
+               <option label="62364">4</option> <!-- send the usual blocks with zero offsets -->
+             </options>
+           </constraints>
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 750326186b065e869e3168a97b3ea000dfd8cda5..3d45b0c7432139c267ceaa0cb89e6bec02d7dcb6 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -25,6 +25,9 @@ struct dvbridge_context {
+     bool own_metadata;
+     /* Hades (3.0): dvbridge_set_raster(), as dvbridge_dv::beyond; given to each frame's state as cm29_only */
+     unsigned beyond[2];
++    /* Hades (3.1): dvbridge_set_measured_area(), as dvbridge_dv::bars; given to each frame's state as cm29_only */
++    unsigned bars[4];
++    bool has_bars;
+ };
+ 
+ struct dvbridge_candidate {
+@@ -123,7 +126,7 @@ _Static_assert(DVBRIDGE_BRIGHTER_OFF == DVBRIDGE_DV_BRIGHTER_OFF &&
+                "the modes of more brightness");
+ _Static_assert(DVBRIDGE_L5_PLACED == DVBRIDGE_DV_L5_PLACED && DVBRIDGE_L5_AS_GIVEN == DVBRIDGE_DV_L5_AS_GIVEN &&
+                    DVBRIDGE_L5_NONE == DVBRIDGE_DV_L5_NONE && DVBRIDGE_L5_UNMADE == DVBRIDGE_DV_L5_UNMADE &&
+-                   DVBRIDGE_L5_ZERO == DVBRIDGE_DV_L5_ZERO,
++                   DVBRIDGE_L5_ZERO == DVBRIDGE_DV_L5_ZERO && DVBRIDGE_L5_MEASURED == DVBRIDGE_DV_L5_MEASURED,
+                "the forms of the level 5 block");
+ 
+ void dvbridge_set_form(struct dvbridge_context *context, int l5, unsigned form)
+@@ -131,7 +134,8 @@ void dvbridge_set_form(struct dvbridge_context *context, int l5, unsigned form)
+     if (!context)
+         return;
+     context->state.l5_form =
+-        l5 == DVBRIDGE_L5_AS_GIVEN || l5 == DVBRIDGE_L5_NONE || l5 == DVBRIDGE_L5_UNMADE || l5 == DVBRIDGE_L5_ZERO
++        l5 == DVBRIDGE_L5_AS_GIVEN || l5 == DVBRIDGE_L5_NONE || l5 == DVBRIDGE_L5_UNMADE || l5 == DVBRIDGE_L5_ZERO ||
++                l5 == DVBRIDGE_L5_MEASURED
+             ? (unsigned)l5
+             : DVBRIDGE_DV_L5_PLACED;
+     context->state.level_order = (form & DVBRIDGE_FORM_LEVEL_ORDER) != 0;
+@@ -139,6 +143,15 @@ void dvbridge_set_form(struct dvbridge_context *context, int l5, unsigned form)
+     context->state.l3_neutral = (form & DVBRIDGE_FORM_L3_NEUTRAL) != 0;
+ }
+ 
++void dvbridge_set_measured_area(struct dvbridge_context *context, const unsigned bars[4])
++{
++    if (!context)
++        return;
++    context->has_bars = bars != NULL;
++    for (int i = 0; i < 4; i++)
++        context->bars[i] = bars ? bars[i] : 0u;
++}
++
+ void dvbridge_set_black_step(struct dvbridge_context *context, int step)
+ {
+     if (context)
+@@ -279,6 +292,8 @@ struct dvbridge_candidate *dvbridge_prepare_why(
+     candidate->state.cm29_only = context->cm29_only || context->cm29_forced;
+     candidate->state.own_metadata = context->own_metadata;
+     memcpy(candidate->state.beyond, context->beyond, sizeof(context->beyond));
++    memcpy(candidate->state.bars, context->bars, sizeof(context->bars));
++    candidate->state.has_bars = context->has_bars;
+     /* (the serializer refuses more than one level 5 block, and sets the margins from the one
+      * there is, or from none: dvbridge_dv_margins()) */
+     /* (Hades: and the part of the picture drawn, where the geometry says it) */
+@@ -391,6 +406,14 @@ bool dvbridge_active_area(const struct dvbridge_candidate *candidate, unsigned m
+     return true;
+ }
+ 
++bool dvbridge_sent_area(const struct dvbridge_candidate *candidate, unsigned area[4])
++{
++    if (!candidate || !area)
++        return false;
++    memcpy(area, candidate->state.area, sizeof(candidate->state.area));
++    return true;
++}
++
+ bool dvbridge_l5_expanded(const struct dvbridge_candidate *candidate, const unsigned offsets[4])
+ {
+     if (!candidate || !offsets || offsets[0] == DVBRIDGE_SENT_NO_L5 ||
+@@ -398,7 +421,7 @@ bool dvbridge_l5_expanded(const struct dvbridge_candidate *candidate, const unsi
+         return false;
+     /* The working raster includes padding to the right and below a 1080p output. */
+     unsigned placed[4];
+-    memcpy(placed, candidate->state.margins, sizeof(placed));
++    memcpy(placed, candidate->state.area, sizeof(placed));
+     dvbridge_dv_sent(&candidate->state, placed);
+     for (int i = 0; i < 4; i++)
+         if (offsets[i] < placed[i])
+@@ -463,6 +486,7 @@ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+     reading->cm40_added = r->cm40_added;
+     reading->l5_left_out = r->l5_left_out;
+     reading->l5_as_given = r->l5_as_given;
++    reading->l5_measured = r->l5_measured;
+     reading->level_order = r->level_order;
+     reading->l3_added = r->l3_added;
+     reading->l254_zeroed = r->l254_zeroed;
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 64fe4686f2d69f6db05056793ac96126cf5e9b52..f39c0079ea39ad9cdd3e93e62c5031d9c3938d7c 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -158,7 +158,9 @@ void dvbridge_set_cm40(struct dvbridge_context *context, int mode, unsigned disp
+  * place where the player adds bars), the same without that made block (DVBRIDGE_L5_UNMADE: none where the RPU has
+  * none, as the TV's own player), the RPU's as it is (DVBRIDGE_L5_AS_GIVEN), or none (DVBRIDGE_L5_NONE, as a
+  * licensed core sends in TV-led). DVBRIDGE_L5_ZERO keeps the same blocks as PLACED and sends
+- * four zero offsets in each level 5 block. It never changes which rows or columns are blanked.
++ * four zero offsets in each level 5 block. DVBRIDGE_L5_MEASURED is PLACED where the RPU has an active area, and where
++ * it has none sends the bars measured in the picture (dvbridge_set_measured_area()), the whole picture while there are
++ * none. It never changes which rows or columns are blanked.
+  * form: DVBRIDGE_FORM_LEVEL_ORDER, the blocks in the order of their level;
+  * DVBRIDGE_FORM_L254_ZERO, level 254 with its dm_version_index 0; DVBRIDGE_FORM_L3_NEUTRAL, a level 3 block of no
+  * offsets added to an RPU of content mapping v2.9 for a display that reads v4.0. 0 and 0: as Hades sends them. Set and
+@@ -169,10 +171,19 @@ void dvbridge_set_cm40(struct dvbridge_context *context, int mode, unsigned disp
+ #define DVBRIDGE_L5_NONE 2
+ #define DVBRIDGE_L5_UNMADE 3
+ #define DVBRIDGE_L5_ZERO 4
++#define DVBRIDGE_L5_MEASURED 5
+ #define DVBRIDGE_FORM_LEVEL_ORDER 1u
+ #define DVBRIDGE_FORM_L254_ZERO 2u
+ #define DVBRIDGE_FORM_L3_NEUTRAL 4u
+ void dvbridge_set_form(struct dvbridge_context *context, int l5, unsigned form);
++/* Hades (3.1): the bars measured in the picture of the frames prepared from now on (left, right, top, bottom, in samples
++ * of it; all 0: none, the whole picture is active), for DVBRIDGE_L5_MEASURED and a frame whose metadata have no level 5
++ * block; no other frame is changed by them. NULL, the default: not given, and such a frame goes as with
++ * DVBRIDGE_L5_PLACED. When a measurement reaches the display is the caller's (dvbridge_filmarea.h). Only the level 5
++ * block has them: the blanking margins (dvbridge_active_area()) stay those of the place of the picture, so that a
++ * measurement never paints anything black. */
++#define DVBRIDGE_MEASURED_AREA 1
++void dvbridge_set_measured_area(struct dvbridge_context *context, const unsigned bars[4]);
+ /* Hades: the black adjustment of standard (TV-led) output (videoscreen.hadesdvblackstep, issue #37): step, in codes
+  * of 12 bits, added to trim_offset of every level 2 block and of the video's level 8 block, clamped; a neutral level 2
+  * block for the display's peak with it where a frame sends neither (black_step in dvbridge_metadata.h). 0, the
+@@ -283,6 +294,10 @@ bool dvbridge_commit(struct dvbridge_context *context, const struct dvbridge_can
+ const uint32_t *dvbridge_packets(const struct dvbridge_candidate *candidate, unsigned *count);
+ /* Left, right, top, bottom blanking margins in the final 3840x2160 raster. */
+ bool dvbridge_active_area(const struct dvbridge_candidate *candidate, unsigned margins[4]);
++/* Hades (3.1): the area of the level 5 block before what is drawn over the bars is taken out, as margins of the same
++ * raster: those, but for a film without one whose bars are measured (dvbridge_set_measured_area()). What the edges
++ * drawn over are counted from (dvbridge_cover_edges()). */
++bool dvbridge_sent_area(const struct dvbridge_candidate *candidate, unsigned area[4]);
+ /* Hades: the extension blocks of the display management metadata that the candidate carries,
+  * read back from the payload that the display is sent, for the player information: their levels
+  * in the order in which they are sent (the first max of them), and the four values of its level 5
+@@ -361,6 +376,7 @@ struct dvbridge_reading {
+      * made one; the RPU's level 5 block sent as it is; the blocks in the order of their level; level 254 blocks sent
+      * with dm_version_index 0; a level 3 block of no offsets added */
+     bool l5_left_out, l5_as_given, level_order, l3_added;
++    bool l5_measured; /* Hades: ... it has the bars measured in the picture (dvbridge_set_measured_area()) */
+     unsigned l254_zeroed;
+     /* Hades: the black step (dvbridge_set_black_step()), the level 2 and level 8 blocks whose trim_offset it moved,
+      * the offsets clamped, and whether a level 2 block of its own was added */
+diff --git a/tools/dvbridge/dvbridge_darkbars.h b/tools/dvbridge/dvbridge_darkbars.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1ea56e881f99d0e5e9005c6ac927723edc9b97e
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_darkbars.h
+@@ -0,0 +1,191 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_DARKBARS_H
++#define DVBRIDGE_DARKBARS_H
++/* Hades: the black bars inside the picture of a video whose metadata do not say them (no level 5 block, or one of
++ * zeros), for a picture mapped to a display with a black of its own (dvbridge_hdr10_mapping::black): the black of the
++ * film goes to the display's there (BT.2390), which is right in the film and lights the bars of an LCD whose backlight
++ * is dimmed by zones, where the bars that Kodi draws, and those of a level 5 block, stay at code 0.
++ *
++ * What is taken for bars is never cut out nor painted: dvbridge_render_set_dark_bars() leaves at code 0 the pixels there
++ * that are black (below DVBRIDGE_MEASURED_BLACK), and anything lit is drawn as in the rest of the picture (a logo, a
++ * subtitle burnt into a bar, a scene that opens to the whole frame before it is seen). So a wrong answer costs a few
++ * dark pixels a step of the display's black, and only until the next measurement.
++ *
++ * How they are found: a few pictures measured on the GPU without waiting for it (dvbridge_measure.h: per row of 2x2
++ * blocks, the brightest in each of 16 bands of columns; per column, in each of 8 bands of rows). A pair of sides (above
++ * and below, or left and right) has bars in a picture where, from both edges, nothing is lit until a row that the
++ * picture is lit across (12 of its 16 bands; 6 of 8 for a column), the two are as wide to within 4 blocks, and 40 % of
++ * the picture or more is left between them. A dark scene, a line of text on black or a scene with something bright in
++ * it says nothing.
++ *  - Taken from DVBRIDGE_DARKBARS_NEEDED of those pictures, the first and the last DVBRIDGE_DARKBARS_SPAN seconds apart,
++ *    the narrowest of them.
++ *  - Made narrower by the first picture that is lit across them (a scene in another format), to what that picture leaves.
++ *    To be widened again they have to be seen for DVBRIDGE_DARKBARS_SPAN_AGAIN seconds, and the second time they are
++ *    made narrower is the last: the bars of a film that changes its format from scene to scene do not flicker.
++ * Which pictures are measured (dvbridge_darkbars_wanted()): one a second for the first DVBRIDGE_DARKBARS_OPENING seconds
++ * and while the first bars are being seen; then, with bars, one at a cut that the metadata tell and one every 5 seconds;
++ * without any, one every 30 seconds; none where nothing more can be learnt. Plain C, no GL: the caller measures. */
++#include <math.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "dvbridge_l5check.h"
++
++#define DVBRIDGE_DARKBARS_NEEDED 3
++#define DVBRIDGE_DARKBARS_SPAN 2.0
++#define DVBRIDGE_DARKBARS_SPAN_AGAIN 60.0
++#define DVBRIDGE_DARKBARS_LOST_MAX 2 /* a pair made narrower as many times is not widened any more */
++#define DVBRIDGE_DARKBARS_OPENING 60.0
++#define DVBRIDGE_DARKBARS_STEP 1.0
++#define DVBRIDGE_DARKBARS_STEADY 5.0
++#define DVBRIDGE_DARKBARS_NONE_STEP 30.0
++#define DVBRIDGE_DARKBARS_MIN 4 /* blocks: narrower bars are left as they are */
++#define DVBRIDGE_DARKBARS_EVEN 4 /* blocks: how much one bar of a pair may be wider than the other */
++#define DVBRIDGE_DARKBARS_EDGE 2 /* blocks: how soft the edge of the picture may be */
++
++/* A pair of sides, in blocks of 2x2 samples: the first and the last rows, or columns */
++struct dvbridge_darkbars_pair {
++    int bars[2]; /* what is taken; 0 0: none */
++    int least[2]; /* the narrowest of the pictures that have wider ones, not taken yet */
++    unsigned seen; /* ... how many, and the times of the first and the last */
++    double first, last;
++    unsigned lost;
++};
++
++struct dvbridge_darkbars {
++    unsigned video;
++    int blocks_w, blocks_h;
++    bool asked;
++    double begun, asked_at; /* seconds: the first picture asked for, and the last */
++    struct dvbridge_darkbars_pair pair[2]; /* left and right; above and below */
++};
++
++/* The video that is shown (0: none, no question): another one starts without bars */
++static inline void dvbridge_darkbars_video(struct dvbridge_darkbars *d, unsigned video)
++{
++    if (d->video == video)
++        return;
++    memset(d, 0, sizeof(*d));
++    d->video = video;
++}
++
++/* The bars taken, in samples of the picture: left, right, top, bottom. Returns whether there are any */
++static inline bool dvbridge_darkbars_now(const struct dvbridge_darkbars *d, unsigned video, unsigned bars[4])
++{
++    bool any = false;
++    for (int i = 0; i < 4; i++) {
++        bars[i] = d->video && d->video == video ? 2u * (unsigned)d->pair[i / 2].bars[i % 2] : 0u;
++        any = any || bars[i];
++    }
++    return any;
++}
++
++/* Whether the picture at t seconds, the first of a scene for its metadata or not (cut), is to be measured */
++static inline bool dvbridge_darkbars_wanted(const struct dvbridge_darkbars *d, double t, bool cut)
++{
++    if (!d->video || !isfinite(t))
++        return false;
++    /* (a seek back starts the count of the seconds again) */
++    if (!d->asked || t < d->asked_at)
++        return true;
++    bool any = false, open = false, first = false;
++    for (int p = 0; p < 2; p++) {
++        any = any || d->pair[p].bars[0] || d->pair[p].bars[1];
++        open = open || d->pair[p].lost < DVBRIDGE_DARKBARS_LOST_MAX;
++        first = first || (d->pair[p].seen && !d->pair[p].lost);
++    }
++    if (!any && !open)
++        return false;
++    const double step = first || t - d->begun < DVBRIDGE_DARKBARS_OPENING ? DVBRIDGE_DARKBARS_STEP
++                        : !any                                            ? DVBRIDGE_DARKBARS_NONE_STEP
++                        : cut                                             ? DVBRIDGE_DARKBARS_STEP
++                                                                          : DVBRIDGE_DARKBARS_STEADY;
++    return t - d->asked_at >= step;
++}
++
++/* ... and it was asked for */
++static inline void dvbridge_darkbars_asked(struct dvbridge_darkbars *d, double t)
++{
++    if (!d->asked)
++        d->begun = t;
++    d->asked = true;
++    d->asked_at = t;
++}
++
++/* A measured picture of the video, at t seconds. Returns whether the bars taken are others now */
++static inline bool dvbridge_darkbars_result(struct dvbridge_darkbars *d, const struct dvbridge_measured_raw *raw,
++                                            double t)
++{
++    if (!raw || !raw->rows || !raw->columns || raw->blocks_w <= 0 || raw->blocks_h <= 0 || !isfinite(t))
++        return false;
++    bool changed = false;
++    if (d->blocks_w != raw->blocks_w || d->blocks_h != raw->blocks_h) {
++        for (int p = 0; p < 2; p++)
++            changed = changed || d->pair[p].bars[0] || d->pair[p].bars[1];
++        memset(d->pair, 0, sizeof(d->pair));
++        d->blocks_w = raw->blocks_w;
++        d->blocks_h = raw->blocks_h;
++    }
++    for (int p = 0; p < 2; p++) {
++        struct dvbridge_darkbars_pair *pair = &d->pair[p];
++        const bool rows = p == 1;
++        const int n = rows ? raw->blocks_h : raw->blocks_w;
++        const unsigned wide = rows ? DVBRIDGE_L5CHECK_WIDE_BANDS : DVBRIDGE_L5CHECK_WIDE_ROW_BANDS;
++        /* from each edge: the blocks that nothing is lit in, and those before the picture is lit across */
++        int black[2] = {n, n}, across[2] = {n, n};
++        for (int side = 0; side < 2; side++)
++            for (int k = 0; k < n && across[side] == n; k++) {
++                const unsigned lit = dvbridge_l5_lit(raw, rows, side ? n - 1 - k : k);
++                if (lit && black[side] == n)
++                    black[side] = k;
++                if (lit >= wide)
++                    across[side] = k;
++            }
++        if (across[0] == n)
++            continue;
++        const bool edge = across[0] - black[0] <= DVBRIDGE_DARKBARS_EDGE &&
++                          across[1] - black[1] <= DVBRIDGE_DARKBARS_EDGE &&
++                          abs(black[0] - black[1]) <= DVBRIDGE_DARKBARS_EVEN &&
++                          5 * (n - black[0] - black[1]) >= 2 * n &&
++                          black[0] >= DVBRIDGE_DARKBARS_MIN && black[1] >= DVBRIDGE_DARKBARS_MIN;
++        /* the picture is lit across what was taken */
++        if (across[0] + DVBRIDGE_DARKBARS_EDGE < pair->bars[0] || across[1] + DVBRIDGE_DARKBARS_EDGE < pair->bars[1]) {
++            for (int side = 0; side < 2; side++)
++                pair->bars[side] = edge && black[side] < pair->bars[side] ? black[side] : edge ? pair->bars[side] : 0;
++            pair->seen = 0;
++            pair->lost++;
++            changed = true;
++            continue;
++        }
++        /* ... or what was going to be */
++        if (pair->seen && (across[0] + DVBRIDGE_DARKBARS_EDGE < pair->least[0] ||
++                           across[1] + DVBRIDGE_DARKBARS_EDGE < pair->least[1] || t < pair->first))
++            pair->seen = 0;
++        if (!edge || pair->lost >= DVBRIDGE_DARKBARS_LOST_MAX ||
++            (black[0] <= pair->bars[0] + DVBRIDGE_DARKBARS_EDGE && black[1] <= pair->bars[1] + DVBRIDGE_DARKBARS_EDGE))
++            continue;
++        if (!pair->seen++)
++            pair->first = t;
++        pair->last = t;
++        for (int side = 0; side < 2; side++)
++            if (pair->seen == 1 || black[side] < pair->least[side])
++                pair->least[side] = black[side];
++        if (pair->seen >= DVBRIDGE_DARKBARS_NEEDED &&
++            pair->last - pair->first >= (pair->lost ? DVBRIDGE_DARKBARS_SPAN_AGAIN : DVBRIDGE_DARKBARS_SPAN)) {
++            for (int side = 0; side < 2; side++)
++                if (pair->least[side] > pair->bars[side])
++                    pair->bars[side] = pair->least[side];
++            pair->seen = 0;
++            changed = true;
++        }
++    }
++    return changed;
++}
++#endif
+diff --git a/tools/dvbridge/dvbridge_filmarea.h b/tools/dvbridge/dvbridge_filmarea.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b053b60f85b463f4677558ce9786f519a112389
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_filmarea.h
+@@ -0,0 +1,105 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_FILMAREA_H
++#define DVBRIDGE_FILMAREA_H
++/* Hades: the active area sent for a film whose metadata have none (DVBRIDGE_L5_MEASURED, dvbridge_set_measured_area()):
++ * when the bars that were measured in its pictures (dvbridge_darkbars.h) go to the display.
++ *
++ * A display may map the picture again when its active area changes, so the area changes seldom, and where it is not
++ * seen:
++ *  - The whole picture until bars are measured: that is what a display takes a picture without an area for (ETSI GS CCM
++ *    001 V1.1.1, 6.2.2), and nothing of the film is ever said to be outside it by a guess.
++ *  - A bar that is wider than the one sent, the first among them, waits for the next cut of the film, or a jump of the
++ *    video (a seek), and at most DVBRIDGE_FILMAREA_WAIT seconds of it: some films mark no cuts.
++ *  - A bar that is narrower goes at once: the film has a picture there now.
++ *  - A picture that is drawn again (a pause, the refreshes of one picture) has the area that it had: whatever was
++ *    measured meanwhile waits for the next picture.
++ *  - Another video starts with the whole picture.
++ * What dvbridge_darkbars.h takes for bars does not change with a dark scene, with a line of text in a bar or with
++ * something bright on black, and is widened again at most once. What Kodi draws over the bars is not in the pictures
++ * that are measured: the serializer takes those edges out, as for the area of any film (dvbridge_candidate_cover_reach()).
++ *
++ * And which pictures are measured besides those of dvbridge_darkbars_wanted(), while bars are sent: the first of every
++ * scene, DVBRIDGE_FILMAREA_STEP seconds after the last one measured or more; a cut that comes sooner is measured as
++ * soon as that time is over. A scene in a taller format is seen so within a few pictures, not at the next of the
++ * steady measurements. Plain C, no GL. */
++#include <math.h>
++#include <stdbool.h>
++#include <string.h>
++
++#include "dvbridge_darkbars.h"
++
++#define DVBRIDGE_FILMAREA_WAIT 30.0
++#define DVBRIDGE_FILMAREA_STEP 0.25
++#define DVBRIDGE_FILMAREA_JUMP 1.0 /* seconds: a picture as far from the one before, or before it, is after a jump */
++
++struct dvbridge_filmarea {
++    unsigned video;
++    unsigned bars[4]; /* sent: left, right, top, bottom, in samples of the picture */
++    bool shown;       /* a picture of the video was given its area, */
++    double t;         /* ... the last one at this time, in seconds */
++    bool waits;       /* a wider bar waits, */
++    double since;     /* ... since this time */
++    bool owed;        /* a cut has not been measured */
++};
++
++/* The bars that the picture at t seconds goes out with (out), from those measured until now: cut, the first picture of
++ * a scene for its metadata. Returns whether they are other than those of the picture before. */
++static inline bool dvbridge_filmarea_next(struct dvbridge_filmarea *a, unsigned video, double t, bool cut,
++                                          const unsigned measured[4], unsigned out[4])
++{
++    if (a->video != video) {
++        memset(a, 0, sizeof(*a));
++        a->video = video;
++    }
++    bool changed = false;
++    if (!a->shown || !(t == a->t)) {
++        const bool jump = a->shown && !(t > a->t && t - a->t < DVBRIDGE_FILMAREA_JUMP);
++        bool wider = false;
++        for (int i = 0; i < 4; i++)
++            wider = wider || measured[i] > a->bars[i];
++        if (jump || !wider)
++            a->waits = false;
++        if (wider && !a->waits) {
++            a->waits = true;
++            a->since = t;
++        }
++        const bool now = cut || jump || (a->waits && !(t - a->since < DVBRIDGE_FILMAREA_WAIT));
++        for (int i = 0; i < 4; i++)
++            if (measured[i] < a->bars[i] || (now && measured[i] > a->bars[i])) {
++                a->bars[i] = measured[i];
++                changed = true;
++            }
++        if (now)
++            a->waits = false;
++        a->shown = true;
++        a->t = t;
++    }
++    memcpy(out, a->bars, sizeof(a->bars));
++    return changed;
++}
++
++/* Whether the picture at t seconds is to be measured for the area: as dvbridge_darkbars_wanted() has it, and at the
++ * cuts while there are bars */
++static inline bool dvbridge_filmarea_wanted(struct dvbridge_filmarea *a, const struct dvbridge_darkbars *d, double t,
++                                            bool cut)
++{
++    unsigned bars[4];
++    const bool any = dvbridge_darkbars_now(d, a->video, bars);
++    a->owed = any && isfinite(t) && (a->owed || cut);
++    if (dvbridge_darkbars_wanted(d, t, cut))
++        return true;
++    return a->owed && t - d->asked_at >= DVBRIDGE_FILMAREA_STEP;
++}
++
++/* ... and it was asked for */
++static inline void dvbridge_filmarea_asked(struct dvbridge_filmarea *a)
++{
++    a->owed = false;
++}
++#endif
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index d5981c3baa1b1f4b10752a486ef357331b1e3f6b..76b9b3d61b2562af3be81649f988c915dbf8fa45 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -69,6 +69,8 @@ struct dvbridge_dv_reading {
+      * block was sent as the RPU has it (l5_as_given); the blocks went in the order of their level (level_order); level
+      * 254 blocks whose dm_version_index went as 0 (l254_zeroed); a level 3 block of no offsets was added (l3_added) */
+     bool l5_left_out, l5_as_given, level_order, l3_added;
++    /* Hades: the level 5 block has the bars measured in the picture (DVBRIDGE_DV_L5_MEASURED) */
++    bool l5_measured;
+     unsigned l254_zeroed;
+     /* Hades: the black step (dvbridge_dv::black_step): the level 2 and level 8 blocks whose trim_offset it moved, the
+      * offsets it took past 0 or 4095 (clamped), and whether a level 2 block of its own was added; where the frame
+@@ -151,6 +153,14 @@ struct dvbridge_dv {
+      * what the renderer paints black, and what the level 5 block sends where nothing is drawn over
+      * the bars (cover: held_until) */
+     unsigned margins[4];
++    /* Hades: the area that the level 5 block has before the edges drawn over are taken out (as margins): the margins,
++     * but for a film without one whose bars are measured (DVBRIDGE_DV_L5_MEASURED), where it takes them in and the
++     * margins do not: nothing is painted black on a measurement */
++    unsigned area[4];
++    /* Hades: the bars measured in the picture (left, right, top, bottom, in samples of it; has_bars: they are given),
++     * for DVBRIDGE_DV_L5_MEASURED. Set for each frame from its context (dvbridge_set_measured_area()). */
++    unsigned bars[4];
++    bool has_bars;
+     struct dvbridge_dv_reading reading;
+     /* Hades: until when (a presentation time) each edge of the active picture (left, right, top,
+      * bottom) stays taken out in the level 5 block sent, since something was last drawn over the bars
+@@ -290,7 +300,9 @@ struct dvbridge_dv {
+      *    that without a level 5 block a TV leaves a positive lift of the level 2 trims aside, and with one applies it
+      *    inside the area (CroqueMr/libreelec-CB1#212). The blanking margins of the transport, what the renderer
+      *    paints black, stay the same with every form. DVBRIDGE_DV_L5_ZERO follows PLACED when deciding
+-     *    whether to send the block, but always signals the whole picture when it does.
++     *    whether to send the block, but always signals the whole picture when it does. DVBRIDGE_DV_L5_MEASURED is
++     *    PLACED for a frame that has a level 5 block; one that has none is sent the bars measured in its picture
++     *    (bars), the whole picture while none are, where they are given (has_bars; else as PLACED).
+      *  - level_order: the blocks in the order of their level (1, 2, 3, 4, 5, 8, 9, 10, 11, 254, those of one level
+      *    in the RPU's order), as the licensed core sent them, in place of the order of an RPU (the v2.9 part, then the
+      *    v4.0 part). ETSI GS CCM 001 V1.1.1 6.2.2 orders levels 1, 2 and 5 only (a level 5 block after at least one
+@@ -354,6 +366,7 @@ struct dvbridge_dv {
+ #define DVBRIDGE_DV_L5_NONE 2
+ #define DVBRIDGE_DV_L5_UNMADE 3
+ #define DVBRIDGE_DV_L5_ZERO 4
++#define DVBRIDGE_DV_L5_MEASURED 5
+ /* Hades: how long an edge of the active area sent stays taken out after the last frame that had
+  * something drawn over the bars beyond it: 2 s of the video. The lines of subtitles in a bar, and an
+  * OSD that is shown again, come and go within it: the area sent changes once when they come and once
+@@ -875,7 +888,10 @@ static inline void dvbridge_dv_wire_area(const struct dvbridge_dv *d, unsigned v
+  * is sent. Whether a block is made goes by the place only, not by what is drawn over the bars
+  * (taken), so that it does not come and go with subtitles or the OSD. Hades' own metadata (HDR10,
+  * HDR10+ and HLG sent as Dolby Vision, the menus) have a level 5 block of their own
+- * (dvbridge_profile81_metadata()), sent as before. */
++ * (dvbridge_profile81_metadata()), sent as before.
++ * Hades (3.1): with DVBRIDGE_DV_L5_MEASURED, and bars given, the block is always made, of the bars measured in the
++ * picture through the view and the place it is drawn at (of the place alone where they leave nothing of it): whether
++ * there is one does not change within a film. */
+ static inline bool dvbridge_dv_made_area(struct dvbridge_dv *d, const unsigned taken[4], unsigned count_pos,
+                                          const AVDOVIColorMetadata *infer)
+ {
+@@ -883,14 +899,21 @@ static inline bool dvbridge_dv_made_area(struct dvbridge_dv *d, const unsigned t
+     if (!dvbridge_dv_margins(d, 0, 0, 0, 0, v))
+         return false; /* (d->refused says why) */
+     memcpy(d->margins, v, sizeof(d->margins));
++    const bool measured = d->l5_form == DVBRIDGE_DV_L5_MEASURED && d->has_bars;
++    unsigned film[4];
++    if (measured && dvbridge_dv_area(d, d->bars[0], d->bars[1], d->bars[2], d->bars[3], film))
++        memcpy(v, film, sizeof(v));
++    memcpy(d->area, v, sizeof(d->area));
++    d->reading.l5_measured = measured;
+     dvbridge_dv_sent(d, v);
+-    if (!v[0] && !v[1] && !v[2] && !v[3]) {
++    if (!measured && !v[0] && !v[1] && !v[2] && !v[3]) {
+         d->reading.l5_none = true;
+         return true;
+     }
+     /* Hades: a block of the place is Hades' own (l5_form): the RPU has none to send as it is, none is made, or none
+      * is sent */
+-    if (d->l5_form != DVBRIDGE_DV_L5_PLACED && d->l5_form != DVBRIDGE_DV_L5_ZERO) {
++    if (d->l5_form != DVBRIDGE_DV_L5_PLACED && d->l5_form != DVBRIDGE_DV_L5_ZERO &&
++        d->l5_form != DVBRIDGE_DV_L5_MEASURED) {
+         d->reading.l5_left_out = true;
+         return true;
+     }
+@@ -1479,6 +1502,7 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+                                 e->l5.bottom_offset, v))
+                 return false; /* (d->refused says why) */
+             memcpy(d->margins, v, sizeof(d->margins));
++            memcpy(d->area, v, sizeof(d->area));
+             dvbridge_dv_sent(d, v);
+             dvbridge_dv_wire_area(d, v, taken);
+             /* Hades: the form of the level 5 block (l5_form): none, or the RPU's as it is (the margins stay those
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index fcd43dc5ba78780a590371d7948cc9c8649b9f06..47447f8fda5d626ae5492e6e9bdd013fdc3b58b6 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -12,6 +12,7 @@
+ #include "dvbridge_render.h"
+ #include "dvbridge_gl_pack.h"
+ #include "dvbridge_lut.h"
++#include "dvbridge_measured.h"
+ #include "dvbridge_placebo.h"
+ #include "dvbridge_source.h"
+ #include "dvbridge_upscale.h"
+@@ -137,6 +138,8 @@ struct reuse_key {
+     bool chroma_edges;
+     /* Hades: (3.0) dvbridge_render_set_smaller() */
+     bool smaller;
++    /* Hades: dvbridge_render_set_dark_bars(), where the mapping has a black */
++    unsigned dark_bars[4];
+ };
+ 
+ /* Hades: what a picture of dvbridge_render_hdr10() or dvbridge_render_plain() was drawn from, as a texture of hdr10
+@@ -333,6 +336,7 @@ struct dvbridge_renderer {
+     /* Hades (3.0): the raster of the output is 1920x1080 (dvbridge_render_set_raster()) */
+     bool raster_1080;
+     bool smaller; /* Hades (3.0): dvbridge_render_set_smaller() */
++    unsigned dark_bars[4]; /* Hades: dvbridge_render_set_dark_bars() */
+     /* Hades: the target that wraps the window (dvbridge_render_set_window()), or NULL */
+     pl_tex window;
+     /* Hades: what will be drawn over the next composed picture (dvbridge_render_set_drawn()), and
+@@ -539,6 +543,10 @@ struct active_mask {
+     const struct dvbridge_lut_chain *lut;
+     struct dvbridge_lut_chain_state *lut_state;
+     bool lut_called;
++    /* Hades: Low-Latency with the display's black: the picture between the bars that were measured in it
++     * (dvbridge_render_set_dark_bars()), as rect; dark false: none */
++    bool dark;
++    float dark_area[4];
+ };
+ 
+ /*
+@@ -958,6 +966,20 @@ static const char ll_pattern_header[] =
+     "    color.rgb = (e + rise) * dvbridge_peak;\n"                                        \
+     "}\n"
+ 
++/* Hades: a pixel of the bars that were measured in the picture (dvbridge_render_set_dark_bars()) that is black in the
++ * film: before the lift, at dvbridge_at, with the picture between them in dvbridge_film. What tells black is the level
++ * that the bars were measured with (DVBRIDGE_MEASURED_BLACK, in PQ: 0.004 cd/m2). Through a 3D LUT, which comes after
++ * the lift in the same shader, such a pixel is marked in its alpha, and written again after it. */
++#define DARK_BAR                                                                                  \
++    "bool dvbridge_dark = (dvbridge_at.x < dvbridge_film.x || dvbridge_at.x >= dvbridge_film.z || " \
++    "dvbridge_at.y < dvbridge_film.y || dvbridge_at.y >= dvbridge_film.w) && "                    \
++    "max(max(color.r, color.g), color.b) <= " DARK_LEVEL ";\n"
++#define DARK_TEXT_OF(x) #x
++#define DARK_TEXT(x) DARK_TEXT_OF(x)
++#define DARK_LEVEL DARK_TEXT(DVBRIDGE_MEASURED_BLACK)
++#define DARK_ALPHA "3.0"
++#define DARK_BAR_AGAIN(alpha) "if(color.a > 2.5) color = vec4(0.0, 0.0, 0.0, " alpha ");\n"
++
+ /* A reference ramp for the display's own 12-bit input. Generate the prescribed levels once
+  * per column from the luminances, without the intermediate rounding of the peak, the black
+  * and the lift in the shader. A 3D LUT needs the continuous input instead.
+@@ -1001,6 +1023,8 @@ static void ll_ramp(const struct dvbridge_hdr10_mapping *mapping, uint32_t words
+  * scene that fits the display, which with a black of 0.0005 cd/m2 changed saturated highlights (a
+  * magenta of R' and B' 2979, G' 36 of 4095 came out with G' 2255: measured on the software bridge).
+  * Without a black the stage is as before.
++ * Hades: the bars of a picture whose metadata do not say them (dvbridge_render_set_dark_bars()): what is black there
++ * stays at code 0 too, not lifted (DARK_BAR).
+  * Hades: DVBRIDGE_LL_AT is the pixel on the raster, its first row at the top: gl_FragCoord in the picture of the
+  * composed way, and in a target written directly the rows of a window, the last one first. */
+ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struct pl_hook_params *p)
+@@ -1018,14 +1042,16 @@ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struc
+     /* Hades: the steps that are on, no other: the pattern and the lift are not asked for at a pixel while they are
+      * off */
+     const bool pattern = mask->pattern != NULL, lift = mask->black > 0.0f;
+-    const bool ramp = pattern && !mask->lut;
++    const bool ramp = pattern && !mask->lut, dark = mask->dark && lift && !pattern;
+     uint32_t levels[240];
+     if (ramp) {
+         ll_ramp(mask->pattern, levels);
+         vars[3] = (struct pl_shader_var){
+             .var = {.name = "dvbridge_ramp", .type = PL_VAR_UINT, .dim_v = 4, .dim_m = 1, .dim_a = 60},
+             .data = levels, .dynamic = true};
+-    }
++    } else if (dark)
++        vars[3] = (struct pl_shader_var){
++            .var = pl_var_vec4("dvbridge_film"), .data = mask->dark_area, .dynamic = true};
+     /* Keep the continuous grey for GUI blending, inside the interval of its reference
+      * code. Leave 16 binary32 unit roundoffs at full 12-bit scale (4096 * 16 * 2^-24)
+      * between either edge and a half code for conversion, the dot product and packing.
+@@ -1049,12 +1075,16 @@ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struc
+         "}\n";
+     char body[2048 + sizeof reference];
+     const int length = snprintf(
+-        body, sizeof body, "vec2 dvbridge_at = DVBRIDGE_LL_AT;\nbool dvbridge_bar = %s;\n%s%s%s%s%s%s",
++        body, sizeof body, "vec2 dvbridge_at = DVBRIDGE_LL_AT;\nbool dvbridge_bar = %s;\n%s%s%s%s%s%s%s%s",
+         bar ? bar : "false", bar ? "if(dvbridge_bar) color = vec4(0.0, 0.0, 0.0, 1.0);\n" : "",
+         pattern ? "color.rgb = dvbridge_ll_pattern(dvbridge_at, dvbridge_peak);\n" : "",
+-        lift && !pattern && bar ? "if(!dvbridge_bar)\n" : "", lift ? DISPLAY_BLACK_LIFT : "",
++        dark ? DARK_BAR : "", lift && !pattern && bar ? "if(!dvbridge_bar)\n" : "",
++        dark ? "if(!dvbridge_dark)\n" : "", lift ? DISPLAY_BLACK_LIFT : "",
+         "color = vec4(min(clamp(color.rgb, 0.0, 1.0), vec3(dvbridge_peak)), " PICTURE_ALPHA ");",
+-        ramp ? reference : "");
++        ramp   ? reference
++        : dark ? (mask->lut ? "\nif(dvbridge_dark) color = vec4(0.0, 0.0, 0.0, " DARK_ALPHA ");"
++                            : "\nif(dvbridge_dark) color.rgb = vec3(0.0);")
++               : "");
+     mask->failed = mask->failed || length < 0 || (size_t)length >= sizeof body;
+     struct pl_custom_shader shader = {
+         .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+@@ -1063,19 +1093,21 @@ static struct pl_hook_res mask_low_latency(struct active_mask *mask, const struc
+                        : "#define DVBRIDGE_LL_AT gl_FragCoord.xy\n",
+         .header = pattern ? ll_pattern_header : NULL,
+         .body = body,
+-        .variables = vars, .num_variables = ramp ? 4 : 3,
++        .variables = vars, .num_variables = ramp || dark ? 4 : 3,
+         .description = "DV Low-Latency picture within the display's peak"};
+     mask->failed = mask->failed || p->stage != PL_HOOK_OUTPUT ||
+                    !bars_written_in_this_shader(mask, p) || !pl_shader_custom(p->sh, &shader);
+     /* Hades: the 3D LUT of the display (dvbridge_render_set_lut()), the last step of the colour, over the picture
+      * and the test pattern; the bars stay at code 0, as they stay where they are written at the start of the shader
+      * (skip_inactive_area()) and as the lift of the black leaves them: a LUT that maps black elsewhere does not light
+-     * them. Without a LUT the shader is the one before. */
++     * them. Without a LUT the shader is the one before. (Hades: the same for what is black in the bars measured) */
+     if (!mask->failed && mask->lut) {
++        body[0] = '\0';
+         if (bar && !pattern)
+-            snprintf(body, sizeof body, "vec2 dvbridge_at = DVBRIDGE_LL_AT;\nif(%s) color.rgb = vec3(0.0);", bar);
+-        else
+-            body[0] = '\0';
++            snprintf(body, sizeof body, "vec2 dvbridge_at = DVBRIDGE_LL_AT;\nif(%s) color.rgb = vec3(0.0);\n%s", bar,
++                     dark ? DARK_BAR_AGAIN(PICTURE_ALPHA) : "");
++        else if (dark)
++            snprintf(body, sizeof body, "%s", DARK_BAR_AGAIN(PICTURE_ALPHA));
+         const struct pl_custom_shader bars = {
+             .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR, .body = body,
+             .description = "DV Low-Latency bars after the 3D LUT"};
+@@ -1118,6 +1150,8 @@ static struct pl_hook_res mask_active_area(void *priv, const struct pl_hook_para
+ }
+ 
+ static struct dvbridge_renderer *create_renderer(pl_gpu gpu, pl_log log, bool transport, bool plain);
++static bool dark_bars_area(const struct dvbridge_renderer *r, const float view[4], const int place[4], int width,
++                           int height, bool flipped, int rows, float area[4]);
+ static void map_to_display(struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *m,
+                            struct pl_color_space *source, struct pl_color_space *target,
+                            struct pl_color_map_params *params,
+@@ -2098,6 +2132,8 @@ static bool reuse_key_of(const struct dvbridge_renderer *r, const struct pl_fram
+     k->lut_signature = dvbridge_lut_chain_signature(&r->lut);
+     k->ll_mapping = r->ll_mapping;
+     k->ll_hdr10plus = r->ll_hdr10plus;
++    if (r->low_latency ? r->ll_mapping.black > 0.0f : r->hdr10_mapping.black > 0.0f)
++        memcpy(k->dark_bars, r->dark_bars, sizeof(k->dark_bars));
+     /* Hades: and the upscaler that draws a picture of Dolby Vision (none where it failed) */
+     k->upscaler = r->upscale_failed || r->upscale_uncomposed ? 0 : (uintptr_t)r->upscaler;
+     return true;
+@@ -2840,6 +2876,12 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+                          ? pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, r->ll_mapping.black) / mask.peak
+                          : 0.0f;
+         mask.pattern = r->ll_pattern ? &r->ll_mapping : NULL;
++        /* Hades: and the bars that were measured in a picture whose metadata do not say them */
++        float seen[4];
++        dvbridge_geometry_view(&geometry, seen);
++        mask.dark = mask.black > 0.0f &&
++                    dark_bars_area(r, seen, (int[4]){geometry.x, geometry.y, geometry.width, geometry.height},
++                                   geometry.source_width, geometry.source_height, false, 0, mask.dark_area);
+         r->from.trims = trim_prepare(r, &r->ll_mapping, metadata, bytes, &trim);
+     }
+     /* Hades: the 3D LUT of the display (dvbridge_render_set_lut()): Low-Latency only, the picture that is mapped
+@@ -2873,12 +2915,13 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         .stages = PL_HOOK_OUTPUT | (mask.early_mask ? PL_HOOK_NATIVE : 0),
+         .input = PL_HOOK_SIG_COLOR,
+         .priv = &mask, .hook = packed ? pack_active_area : mask_active_area,
+-        .signature = packed && mask.lut           ? (mask.early_mask ? 0x445642524c4c0032ULL : 0x445642524c4c0031ULL)
++        .signature = (packed && mask.lut           ? (mask.early_mask ? 0x445642524c4c0032ULL : 0x445642524c4c0031ULL)
+                      : packed && mask.low_latency ? (mask.early_mask ? 0x445642524c4c0022ULL : 0x445642524c4c0021ULL)
+                      : packed          ? (mask.early_mask ? 0x4456425246555302ULL : 0x4456425246555301ULL)
+                      : mask.lut         ? (mask.early_mask ? 0x445642524c4c0012ULL : 0x445642524c4c0011ULL)
+                      : mask.low_latency ? (mask.early_mask ? 0x445642524c4c0002ULL : 0x445642524c4c0001ULL)
+-                                       : (mask.early_mask ? 0x445642524c350002ULL : 0x445642524c350001ULL)};
++                                       : (mask.early_mask ? 0x445642524c350002ULL : 0x445642524c350001ULL)) ^
++                     (mask.dark ? 0x4400ULL : 0ULL)};
+     /* Hades: a Low-Latency render's trim pass (dvbridge_trims.h) is a hook of its own before the
+        one above, which
+      * then blanks the bars, writes the test pattern, lifts the black and holds the peak over it
+@@ -3455,24 +3498,46 @@ struct display_clamp {
+     /* Hades: the 3D LUT of the display after that (NULL: none; lut_then_codes()) */
+     const struct dvbridge_lut_chain *lut;
+     struct dvbridge_lut_chain_state *lut_state;
++    /* Hades: with a black: the picture between the bars that were measured in it (dvbridge_render_set_dark_bars()), on
++     * the target; dark false: none */
++    bool dark;
++    float film[4];
+ };
+ 
+ static struct pl_hook_res clamp_to_display(void *priv, const struct pl_hook_params *p)
+ {
+     struct display_clamp *c = priv;
+-    struct pl_shader_var vars[] = {
++    struct pl_shader_var vars[4] = {
+         {.var = pl_var_float("dvbridge_peak"), .data = &c->peak, .dynamic = true},
+         {.var = pl_var_float("dvbridge_levels"), .data = &c->levels, .dynamic = true},
+         {.var = pl_var_float("dvbridge_black"), .data = &c->black, .dynamic = true}};
+-    const bool black = c->black > 0.0f;
++    const bool black = c->black > 0.0f, dark = black && c->dark;
+     /* (Hades: with a black, its variable follows the levels where they are there, else the peak) */
+     if (black && !c->codes)
+         vars[1] = vars[2];
++    int variables = (c->codes ? 2 : 1) + (black ? 1 : 0);
++    if (dark)
++        vars[variables++] = (struct pl_shader_var){
++            .var = pl_var_vec4("dvbridge_film"), .data = c->film, .dynamic = true};
+     /* Hades: with the 3D LUT, the codes are made after it (lut_then_codes()) */
+     const bool codes_here = c->codes && !c->lut;
++    /* Hades: with the bars that were measured in the picture, what is black there stays at code 0 (DARK_BAR) */
++    char body[2048];
++    const int length =
++        dark ? snprintf(body, sizeof body,
++                        "color = clamp(color, 0.0, 1.0);\nvec2 dvbridge_at = gl_FragCoord.xy;\n%sif(!dvbridge_dark)\n%s"
++                        "color.rgb = min(color.rgb, vec3(dvbridge_peak));\n%s%s",
++                        DARK_BAR, DISPLAY_BLACK_LIFT, codes_here ? QUANTIZE_CODES "\n" : "",
++                        c->lut ? "if(dvbridge_dark) color = vec4(0.0, 0.0, 0.0, " DARK_ALPHA ");"
++                               : "if(dvbridge_dark) color.rgb = vec3(0.0);")
++             : 0;
++    static const struct pl_custom_shader dark_again = {
++        .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR, .body = DARK_BAR_AGAIN("1.0"),
++        .description = "the bars of the picture after the 3D LUT"};
+     const struct pl_custom_shader shader = {
+         .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+-        .body = black ? (codes_here ? "color = clamp(color, 0.0, 1.0);\n" DISPLAY_BLACK_LIFT
++        .body = dark ? body
++              : black ? (codes_here ? "color = clamp(color, 0.0, 1.0);\n" DISPLAY_BLACK_LIFT
+                                       "color.rgb = min(color.rgb, vec3(dvbridge_peak));\n" QUANTIZE_CODES
+                                     : "color = clamp(color, 0.0, 1.0);\n" DISPLAY_BLACK_LIFT
+                                       "color.rgb = min(color.rgb, vec3(dvbridge_peak));")
+@@ -3480,7 +3545,7 @@ static struct pl_hook_res clamp_to_display(void *priv, const struct pl_hook_para
+                              "color.rgb = min(color.rgb, vec3(dvbridge_peak));\n" QUANTIZE_CODES
+                            : "color = clamp(color, 0.0, 1.0);\n"
+                              "color.rgb = min(color.rgb, vec3(dvbridge_peak));",
+-        .variables = vars, .num_variables = (c->codes ? 2 : 1) + (black ? 1 : 0),
++        .variables = vars, .num_variables = variables,
+         .description = black ? (c->codes ? "DV picture within the peak of the display it is mapped to, its "
+                                            "black lifted to the display's, as 10-bit codes"
+                                          : "DV picture within the peak of the display it is mapped to, its "
+@@ -3488,8 +3553,10 @@ static struct pl_hook_res clamp_to_display(void *priv, const struct pl_hook_para
+                      : c->codes ? "DV picture within the peak of the display it is mapped to, as "
+                                   "10-bit codes"
+                                 : "DV picture within the peak of the display it is mapped to"};
+-    c->called = p->stage == PL_HOOK_OUTPUT && pl_shader_custom(p->sh, &shader) &&
++    c->called = p->stage == PL_HOOK_OUTPUT && length >= 0 && (size_t)length < sizeof body &&
++                pl_shader_custom(p->sh, &shader) &&
+                 (!c->lut || lut_then_codes(p, c->lut, c->lut_state, c->codes)) &&
++                (!dark || !c->lut || pl_shader_custom(p->sh, &dark_again)) &&
+                 (!c->form || write_form(c->form, p));
+     return (struct pl_hook_res){.failed = !c->called, .output = PL_HOOK_SIG_NONE};
+ }
+@@ -4395,6 +4462,36 @@ void dvbridge_render_set_smaller(struct dvbridge_renderer *r, bool smaller)
+         r->smaller = smaller;
+ }
+ 
++void dvbridge_render_set_dark_bars(struct dvbridge_renderer *r, const unsigned bars[4])
++{
++    if (r)
++        for (int i = 0; i < 4; ++i)
++            r->dark_bars[i] = bars ? bars[i] : 0u;
++}
++
++/* Hades: where the picture between its dark bars (dvbridge_render_set_dark_bars()) is on the target, as gl_FragCoord
++ * counts it: left, top, right, bottom, from the part of the picture drawn (view: x0, y0, x1, y1 in its samples) and
++ * its place (x, y, width, height). flipped: the target's rows are written last first, of rows. false: no bars, or
++ * nothing left between them */
++static bool dark_bars_area(const struct dvbridge_renderer *r, const float view[4], const int place[4], int width,
++                           int height, bool flipped, int rows, float area[4])
++{
++    const unsigned *b = r->dark_bars;
++    if (!(b[0] || b[1] || b[2] || b[3]) || b[0] + b[1] >= (unsigned)width || b[2] + b[3] >= (unsigned)height)
++        return false;
++    const float sx = place[2] / (view[2] - view[0]), sy = place[3] / (view[3] - view[1]);
++    area[0] = place[0] + ((float)b[0] - view[0]) * sx;
++    area[1] = place[1] + ((float)b[2] - view[1]) * sy;
++    area[2] = place[0] + ((float)width - (float)b[1] - view[0]) * sx;
++    area[3] = place[1] + ((float)height - (float)b[3] - view[1]) * sy;
++    if (flipped) {
++        const float top = area[1];
++        area[1] = (float)rows - area[3];
++        area[3] = (float)rows - top;
++    }
++    return true;
++}
++
+ void dvbridge_render_set_headroom(struct dvbridge_renderer *r, bool on)
+ {
+     if (r)
+@@ -5030,11 +5127,18 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+      * signatures of their own; without it, the hook as before */
+     const bool lifted = r->hdr10_mapping.enabled && r->hdr10_mapping.target == DVBRIDGE_HDR10_TARGET_HDR10 &&
+                         r->hdr10_mapping.black > 0.0f;
++    /* Hades: and the bars that were measured in the picture, on the rows of the target as it is written */
++    const float seen[4] = {view.src_x0, view.src_y0, view.src_x1, view.src_y1};
++    to_display.dark =
++        lifted && dark_bars_area(r, seen, (int[4]){view.dst_x, view.dst_y, view.dst_width, view.dst_height},
++                                 (int)source->crop.x1, (int)source->crop.y1, target.planes[0].flipped,
++                                 target.planes[0].texture->params.h, to_display.film);
+     const struct pl_hook display_hook = {
+         .stages = PL_HOOK_OUTPUT, .input = PL_HOOK_SIG_COLOR, .priv = &to_display,
+         .hook = clamp_to_display,
+         .signature = (lifted ? (codes ? 0x4456424844523135ULL : 0x4456424844523134ULL)
+-                             : codes ? 0x4456424844523133ULL : 0x4456424844523131ULL) ^ lut_sig ^ write_sig};
++                             : codes ? 0x4456424844523133ULL : 0x4456424844523131ULL) ^ lut_sig ^ write_sig ^
++                     (to_display.dark ? 0x44000000ULL : 0ULL)};
+     const struct pl_hook *display_hooks[] = {&display_hook};
+     const bool peak_hook =
+         r->hdr10_mapping.enabled && r->hdr10_mapping.target != DVBRIDGE_HDR10_TARGET_SDR;
+@@ -6280,6 +6384,12 @@ void dvbridge_render_set_form(struct dvbridge_renderer *r, int l5, unsigned form
+         dvbridge_set_form(r->context, l5, form);
+ }
+ 
++void dvbridge_render_set_measured_area(struct dvbridge_renderer *r, const unsigned bars[4])
++{
++    if (r)
++        dvbridge_set_measured_area(r->context, bars);
++}
++
+ void dvbridge_render_add_cm40_default(struct dvbridge_renderer *r, bool add)
+ {
+     if (r)
+@@ -6713,7 +6823,7 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+         unsigned margins[4], edges = 0, known = 0;
+         /* (how far into the bars it is drawn; 0: not known, the whole bar) */
+         unsigned reach[4] = {0}, sub_reach[4] = {0};
+-        if (!dvbridge_active_area(r->pending, margins))
++        if (!dvbridge_sent_area(r->pending, margins))
+             return false;
+         const unsigned bars = (margins[0] ? 1u : 0u) | (margins[1] ? 2u : 0u) |
+                               (margins[2] ? 4u : 0u) | (margins[3] ? 8u : 0u);
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 93ef21406bcb031faecfa3fefb983c3e2edd5a4b..8fe4b96291346b569ae6cfcb8516cb22b29cd39b 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -867,6 +867,14 @@ void dvbridge_render_use_source_transport(struct dvbridge_renderer *renderer, bo
+  * letters: for no other picture is it changed. false, the default: nothing is */
+ #define DVBRIDGE_RENDER_SMALLER 1
+ void dvbridge_render_set_smaller(struct dvbridge_renderer *renderer, bool smaller);
++/* Hades: the black bars inside the picture (left, right, top, bottom, in samples of it; NULL or all 0, the default:
++ * none known) of a video whose metadata do not say them, as measured (dvbridge_darkbars.h). They matter where the
++ * picture is mapped to a display with a black of its own (dvbridge_hdr10_mapping::black: Low-Latency, and HDR10
++ * mapped to the display), whose lift lights them: there, the pixels of the bars that are black in the film go out at
++ * code 0, as the bars of a level 5 block and those that Kodi draws, also after a 3D LUT. Whatever is lit in them is
++ * drawn as in the rest of the picture, so nothing is ever cut out. With no black in the mapping, nothing changes. */
++#define DVBRIDGE_RENDER_DARK_BARS 1
++void dvbridge_render_set_dark_bars(struct dvbridge_renderer *renderer, const unsigned bars[4]);
+ /* Hades (3.0): the raster of the output, from the next frame on: 3840x2160 (the default), or 1920x1080 for an output that
+  * has no 3840x2160 (dvbridge_set_raster()). At 1920x1080 a frame of standard Dolby Vision is composed whole, scaled
+  * into the top left 1920x1080 of the picture of the transport and packed from there by the packer of that raster
+@@ -920,6 +928,9 @@ void dvbridge_render_set_own_metadata(struct dvbridge_renderer *renderer, bool o
+ /* Hades: the form of the metadata sent (dvbridge_set_form(): the level 5 block, DVBRIDGE_L5_*, and DVBRIDGE_FORM_*);
+  * DVBRIDGE_L5_PLACED and 0 by default */
+ void dvbridge_render_set_form(struct dvbridge_renderer *renderer, int l5, unsigned form);
++/* Hades (3.1): the bars measured in the next picture, for DVBRIDGE_L5_MEASURED (dvbridge_set_measured_area()); NULL by
++ * default. Said before each picture */
++void dvbridge_render_set_measured_area(struct dvbridge_renderer *renderer, const unsigned bars[4]);
+ /* Hades: the black adjustment of standard output (dvbridge_set_black_step()) */
+ void dvbridge_render_set_black_step(struct dvbridge_renderer *renderer, int step);
+ /* Hades: the black lifted in the pixels of standard (TV-led) output, a choice that is not the most faithful
+diff --git a/tools/hades-playerinfo/explain-rows.py b/tools/hades-playerinfo/explain-rows.py
+index 0fe73d9c821a5c01c578082ad392e15eb248c812..10c68b7d9c873d6d485c7f4e6f0fc4f71761cfa8 100644
+--- a/tools/hades-playerinfo/explain-rows.py
++++ b/tools/hades-playerinfo/explain-rows.py
+@@ -45,7 +45,7 @@ TERMS = terms(
+     bitrate=(E % 51812, L % 31603, L % 31606, E % 51676),
+     colour=(E % 52761, E % 52762, E % 51809, E % 51860, E % 52806),
+     # the picture without its black bars, and what the RPU says of it (L5)
+-    area=(E % 52760, E % 51839, E % 51840, E % 51841, E % 52005),
++    area=(E % 52760, E % 51839, E % 51840, "$VAR[HadesDVL5MadeVar]", E % 52005),
+     # the display on which the film was graded, and the brightest it has
+     mastering=(E % 51836, E % 51833),
+     light=("MaxCLL / MaxFALL", E % 52764, E % 51663),
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index c0663bc0152e27409cc5dd5d5bfb6fc70e96c6cc..7b9cc3d8dc17429622fa56d0ee2836f8a853081d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1176,6 +1176,9 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+                       : "; no level 5 block: the video has none to send as it is (the setting)";
+         if (m_l5Form == DVBRIDGE_L5_ZERO && m_pendingDetail.sentL5[0] >= 0)
+           form += "; level 5 sent with four zero offsets (the setting)";
++        if (reading.l5_measured)
++          form += "; a level 5 block although the video has none, with the bars measured in its "
++                  "picture, the whole picture until some are (the setting)";
+         if (reading.l5_as_given)
+           form += "; the level 5 block as the video has it, nothing taken out for what is drawn "
+                   "over the bars (the setting)";
+@@ -2260,6 +2263,9 @@ void CDVBridgeGLES::ReadSentDetail()
+   m_pendingDetail.sentCount =
+       sent >= 0 && sent <= static_cast<int>(PresentedDetail::MAX_BLOCKS) ? sent : -1;
+   m_pendingDetail.sentL5Drawn = false;
++  dvbridge_reading reading{};
++  m_pendingDetail.sentL5Measured =
++      dvbridge_candidate_reading(candidate, &reading) && reading.l5_measured;
+   if (m_pendingDetail.sentCount >= 0 && area[0] != DVBRIDGE_SENT_NO_L5)
+   {
+     std::copy(std::begin(area), std::end(area), std::begin(m_pendingDetail.sentL5));
+@@ -2486,6 +2492,11 @@ void CDVBridgeGLES::SetMetadataForm(int l5, bool levelOrder, bool l254Zero, bool
+   dvbridge_render_set_form(m_renderer, l5, m_formWanted);
+ }
+ 
++void CDVBridgeGLES::SetMeasuredArea(const unsigned int bars[4])
++{
++  dvbridge_render_set_measured_area(m_renderer, bars);
++}
++
+ void CDVBridgeGLES::SetBlackStep(int step)
+ {
+   m_blackStep = step;
+@@ -2498,6 +2509,11 @@ void CDVBridgeGLES::SetBlackLift(int codes, bool even)
+   dvbridge_render_set_black_lift(m_renderer, m_blackLift);
+ }
+ 
++void CDVBridgeGLES::SetDarkBars(const unsigned int bars[4])
++{
++  dvbridge_render_set_dark_bars(m_renderer, bars);
++}
++
+ void CDVBridgeGLES::SetBrighter(int mode)
+ {
+   m_brighter = mode;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 088fd427a75186bb0dc70bb8a3b5e979723bb615..f1014acaebfdd15abaabf5fce4afb7cedc9f5a32 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -339,6 +339,8 @@ public:
+     int sentL1[3] = {-1, -1, -1}; //!< HDMI payload in display order (min, average, max)
+     //! Hades: ... taken out beyond the film's to what was drawn over the bars
+     bool sentL5Drawn = false;
++    //! Hades: ... with the bars measured in the picture, as the video has none (SetMeasuredArea())
++    bool sentL5Measured = false;
+     //! Hades: how the frame was sent: 0 the composer's picture (in the colour representation of its
+     //! RPU, or in IPT-PQ-c2: ipt), 1 converted to BT.2020 as the setting asks, 2
+     //! converted although the other is asked for (a picture it does not cover), 3 as Dolby Vision
+@@ -556,6 +558,10 @@ public:
+   //! order of their level; level 254 with version 0; a neutral level 3 for content mapping v2.9);
+   //! Hades' own (DVBRIDGE_L5_PLACED, the order of the video, nothing changed) until said otherwise
+   void SetMetadataForm(int l5, bool levelOrder, bool l254Zero, bool l3Neutral);
++  //! Hades: the bars measured in the next picture (left, right, top, bottom, in samples of it; all 0:
++  //! none), which its level 5 block has where the video has none and the form is DVBRIDGE_L5_MEASURED
++  //! (dvbridge_render_set_measured_area()); nullptr: not given. Said before each picture
++  void SetMeasuredArea(const unsigned int bars[4]);
+   //! Hades: the black adjustment of standard (TV-led) output, in codes of the trim offset
+   //! (videoscreen.hadesdvblackstep, dvbridge_render_set_black_step()); 0 by default
+   void SetBlackStep(int step);
+@@ -566,6 +572,11 @@ public:
+   void SetBlackLift(int codes, bool even);
+   //! dvbridge_render_set_black_lift()); 0 by default, the picture's codes
+   void SetBlackLift(int codes);
++  //! Hades: the black bars inside the next pictures that their metadata do not say, as measured
++  //! (left, right, top, bottom, in samples of the picture; nullptr: none): what is black in them
++  //! stays at code 0 where the picture is mapped to a display with a black of its own
++  //! (dvbridge_render_set_dark_bars()). Said before each picture
++  void SetDarkBars(const unsigned int bars[4]);
+   //! Hades: brighter than mastered in standard (TV-led) output, in the pixels and the level 1 block
+   //! sent, a choice that is not the most faithful (videoscreen.hadesdvbrighter,
+   //! dvbridge_render_set_brighter(): DVBRIDGE_BRIGHTER_*); off by default
+diff --git a/xbmc/windowing/gbm/DVEngineSettings.h b/xbmc/windowing/gbm/DVEngineSettings.h
+index 1684fa1dd8e0ac9896c4a6f01073006259b1dcc1..93f1474606dddeba6f746404b55d865504ff6160 100644
+--- a/xbmc/windowing/gbm/DVEngineSettings.h
++++ b/xbmc/windowing/gbm/DVEngineSettings.h
+@@ -97,6 +97,7 @@ struct CDVEngineSettings
+     NONE = 2, //!< none, as licensed set-top boxes send Dolby Vision TV-led
+     UNMADE = 3, //!< Hades' own, but none where the video has none (as the TV's own player)
+     ZERO = 4, //!< the blocks PLACED would send, each with four zero offsets
++    MEASURED = 5, //!< Hades' own, and where the video has none, the bars measured in its picture
+   };
+ 
+   static constexpr int STEP_LEVELS = 4; //!< CDVStepDown::LEVELS, DVBRIDGE_STEP_LEVELS
+@@ -222,7 +223,7 @@ struct CDVEngineSettings
+     s.keepRepeatsByAdvanced = !advanced.keepRepeats;
+     s.trims = read.trims;
+     s.fineGamut = read.fineGamut;
+-    s.l5Form = read.l5Form >= 0 && read.l5Form <= static_cast<int>(L5Form::ZERO)
++    s.l5Form = read.l5Form >= 0 && read.l5Form <= static_cast<int>(L5Form::MEASURED)
+                    ? static_cast<L5Form>(read.l5Form)
+                    : L5Form::PLACED;
+     s.levelOrder = read.levelOrder;
+@@ -293,6 +294,7 @@ struct CDVEngineSettings
+             : l5Form == L5Form::ZERO     ? "zero margins when sent"
+             : l5Form == L5Form::AS_GIVEN ? "as in the video"
+             : l5Form == L5Form::UNMADE   ? "Hades' own, none made where the video has none"
++            : l5Form == L5Form::MEASURED ? "Hades' own, measured where the video has none"
+                                          : "Hades' own";
+     text += levelOrder ? ", the blocks in the order of their level"
+                        : ", the blocks in the order of the video";
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 43b2f885819c7a15c28824ad3e94b0eef76e3cac..54b47883f7f1017c4c14381214ea76a69c96928c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7721,6 +7721,11 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+     else
+       ConvTimerMark(true);
+   }
++  // Hades: its black bars, where the mapping lifts the black to the display's
++  const float mappedBlack = m_dvConvertMapping.enabled && m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_HDR10
++                                ? m_dvConvertMapping.black
++                                : 0.0f;
++  DVDarkBars(*m_dvConvertBridge, layer, &metadata, mappedBlack);
+   const bool reconstructed = m_dvConvertBridge->PrepareConversion(
+       layer, enhancement, metadata, view, m_nWidth, m_nHeight, serial, layerNotDecoded, epoch);
+   LutDrawn(reconstructed, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+@@ -7822,6 +7827,9 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+                 m_dvConvertWithout, false, false);
+   m_dvConvertShown = std::chrono::steady_clock::now();
+   m_conversionCopied = true;
++  // Hades: a few of its pictures measured for bars that its metadata do not say (DVDarkBars())
++  if (reconstructed)
++    DVDarkBarsMeasure(layer, &metadata, mappedBlack, false);
+   // Hades: the light of this picture, for the player information (once for a picture shown again)
+   if (reconstructed && (serial == 0 || serial != m_convertLightSerial))
+   {
+@@ -8075,6 +8083,9 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+     ConversionTimesDisjoint();
+   // Hades: the 3D LUT of the display for what the picture goes out as (DisplayLut.h)
+   m_dvConvertBridge->SetLuts(LutFor(ConversionLutOutput(), ConversionSdrGamut(), layer.video), LutHalf());
++  // Hades: its black bars, where the mapping lifts the black to the display's (measured: such a picture says none)
++  const float mappedBlack = adapted ? m_dvConvertMapping.black : 0.0f;
++  DVDarkBars(*m_dvConvertBridge, layer, nullptr, mappedBlack);
+   const bool mapped =
+       m_dvConvertBridge->PreparePlain(layer, plain, view, m_nWidth, m_nHeight, serial);
+   LutDrawn(mapped, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+@@ -8119,6 +8130,8 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   if (!copied)
+     return -1;
+   m_conversionCopied = true;
++  if (mapped)
++    DVDarkBarsMeasure(layer, nullptr, mappedBlack, plain.hlg);
+   // Hades: as for a reconstructed picture (RenderDVConversion())
+   if (mapped && m_gpuPower && (serial == 0 || serial != m_gpuPowerSerial))
+   {
+@@ -11582,10 +11595,7 @@ void CWinSystemGbmGLESContext::DVCheckL5(const CDVBridgeGLES::Layer& layer,
+                                          const CDVMetadataBuffer& metadata,
+                                          bool skip)
+ {
+-  if (m_dvL5InFlight && m_dvL5Measure)
+-    m_dvL5InFlight = dvbridge_measure_collect(
+-        m_dvL5Measure.get(), [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
+-        { static_cast<CWinSystemGbmGLESContext*>(context)->DVL5Measured(raw, tag); }, this);
++  DVL5Collect();
+   // (the video of the picture; one without a number is not measured)
+   if (!layer.video)
+     return;
+@@ -11654,8 +11664,22 @@ void CWinSystemGbmGLESContext::DVCheckL5(const CDVBridgeGLES::Layer& layer,
+   // (both asked: each keeps its own times)
+   const bool wanted = dvbridge_l5check_wanted(&m_dvL5Check, t, refresh, bars);
+   const bool bandWanted = dvbridge_l5check_band_wanted(&m_dvL5Check, t, refresh);
+-  if (!wanted && !bandWanted)
+-    return;
++  if ((wanted || bandWanted) && DVL5Submit(layer, false))
++    dvbridge_l5check_submitted(&m_dvL5Check, t, layer.pts, bars, layer.width, layer.height);
++}
++
++void CWinSystemGbmGLESContext::DVL5Collect()
++{
++  if (m_dvL5InFlight && m_dvL5Measure)
++    m_dvL5InFlight = dvbridge_measure_collect(
++        m_dvL5Measure.get(), [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
++        { static_cast<CWinSystemGbmGLESContext*>(context)->DVL5Measured(raw, tag); }, this);
++}
++
++bool CWinSystemGbmGLESContext::DVL5Submit(const CDVBridgeGLES::Layer& layer, bool hlg)
++{
++  if (layer.layout != DVBRIDGE_P010 || m_dvL5MeasureFailed)
++    return false;
+   if (!m_dvL5Measure)
+   {
+     m_dvL5Measure.reset(dvbridge_measure_create());
+@@ -11663,22 +11687,153 @@ void CWinSystemGbmGLESContext::DVCheckL5(const CDVBridgeGLES::Layer& layer,
+     {
+       m_dvL5MeasureFailed = true;
+       CLog::Log(LOGWARNING,
+-                "DVBridge: the measurement of Dolby Vision pictures against their level 5 "
+-                "offsets could not be set up: the offsets are taken as they are (as before)");
+-      return;
++                "DVBridge: the measurement of a few pictures for their black bars could not be set "
++                "up: the level 5 offsets of a video are taken as they are, and the bars of one that "
++                "has none are drawn as its picture (as before)");
++      return false;
+     }
+   }
+   const int window[2] = {0, layer.width / 2};
+-  if (dvbridge_measure_submit(m_dvL5Measure.get(), layer.planes[0].texture, layer.planes[1].texture,
+-                              layer.width, layer.height, window, layer.pts, layer.video))
++  if (!dvbridge_measure_submit_ex(m_dvL5Measure.get(), layer.planes[0].texture,
++                                  layer.planes[1].texture, layer.width, layer.height, window,
++                                  layer.pts, layer.video, hlg))
++    return false;
++  m_dvL5SubmittedPts = layer.pts;
++  ++m_dvL5InFlight;
++  return true;
++}
++
++// Hades: a picture that is mapped to a display with a black of its own (Low-Latency, or HDR10 mapped to the display):
++// the bars that are in it, for the bridge to leave at code 0 (dvbridge_darkbars.h). Not of a 3D picture, whose two
++// views are each a part of it.
++bool CWinSystemGbmGLESContext::DVDarkBarsAsked(const CDVBridgeGLES::Layer& layer, float black) const
++{
++  return black > 0.0f && layer.video && layer.stereo == 0 &&
++         m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE;
++}
++
++namespace
++{
++//! the bars that the level 5 block of a picture says, in samples of it: false where it says none, or
++//! where they are left aside (IgnoreL5())
++bool BarsOfMetadata(const CDVBridgeGLES::Layer& layer,
++                    const CDVMetadataBuffer* metadata,
++                    unsigned int bars[4])
++{
++  int area[4] = {};
++  unsigned int offsets[4] = {};
++  if (!metadata || !metadata->Data() ||
++      dvbridge_l5_area(metadata->Data(), metadata->Size(), layer.width, layer.height, false, area,
++                       nullptr, offsets) ||
++      CDVBridgeGLES::L5LeftAside(layer.video, offsets))
++    return false;
++  bars[0] = static_cast<unsigned int>(area[0]);
++  bars[1] = static_cast<unsigned int>(layer.width - area[2]);
++  bars[2] = static_cast<unsigned int>(area[1]);
++  bars[3] = static_cast<unsigned int>(layer.height - area[3]);
++  return bars[0] || bars[1] || bars[2] || bars[3];
++}
++} // namespace
++
++void CWinSystemGbmGLESContext::DVDarkBars(CDVBridgeGLES& bridge,
++                                          const CDVBridgeGLES::Layer& layer,
++                                          const CDVMetadataBuffer* metadata,
++                                          float black)
++{
++  unsigned int bars[4] = {};
++  const bool any =
++      DVDarkBarsAsked(layer, black) && (BarsOfMetadata(layer, metadata, bars) ||
++                                        dvbridge_darkbars_now(&m_dvDarkBars, layer.video, bars));
++  bridge.SetDarkBars(any ? bars : nullptr);
++}
++
++// Hades (3.1): the active area of a film that has none in its metadata (dvbridge_filmarea.h). Only where the display maps
++// the picture (it is sent metadata), only for the metadata of a video (what Hades makes has an area of its own), and
++// not in 3D, whose two views are each a part of the picture. With any other form nothing is asked.
++bool CWinSystemGbmGLESContext::DVFilmArea(const CDVBridgeGLES::Layer& layer,
++                                          const CDVMetadataBuffer& metadata,
++                                          bool own)
++{
++  unsigned int bars[4] = {};
++  int area[4] = {};
++  m_dvFilmAreaAsked = m_dvEngine.l5Form == CDVEngineSettings::L5Form::MEASURED && !own &&
++                      layer.video && layer.stereo == 0 && layer.pts != DVD_NOPTS_VALUE &&
++                      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE &&
++                      !m_dvBridge->LowLatency() && !m_dvBridge->Tunnel() &&
++                      dvbridge_l5_area(metadata.Data(), metadata.Size(), layer.width, layer.height,
++                                       false, area, nullptr, nullptr) == dvbridge_l5_no_block;
++  if (!m_dvFilmAreaAsked)
++  {
++    m_dvBridge->SetMeasuredArea(nullptr);
++    return false;
++  }
++  const auto* dovi = reinterpret_cast<const AVDOVIMetadata*>(metadata.Data());
++  const bool cut = av_dovi_get_color(dovi)->scene_refresh_flag;
++  unsigned int measured[4];
++  dvbridge_darkbars_now(&m_dvDarkBars, layer.video, measured);
++  if (dvbridge_filmarea_next(&m_dvFilmArea, layer.video, layer.pts / DVD_TIME_BASE, cut, measured,
++                             bars))
++    CLog::Log(LOGINFO,
++              "DVBridge: the display is sent the bars measured in the picture of this video as its "
++              "active area, from {:.3f} s on: {} {} {} {} samples (left, right, top, bottom) of {}x{}",
++              layer.pts / DVD_TIME_BASE, bars[0], bars[1], bars[2], bars[3], layer.width,
++              layer.height);
++  m_dvBridge->SetMeasuredArea(bars);
++  return bars[0] || bars[1] || bars[2] || bars[3];
++}
++
++void CWinSystemGbmGLESContext::DVDarkBarsMeasure(const CDVBridgeGLES::Layer& layer,
++                                                 const CDVMetadataBuffer* metadata,
++                                                 float black,
++                                                 bool hlg)
++{
++  // (native output that sends metadata maps no picture: there the bars are asked for the area alone)
++  const bool filmArea = black <= 0.0f && m_dvFilmAreaAsked && metadata;
++  if (!filmArea && !DVDarkBarsAsked(layer, black))
++    return;
++  DVL5Collect();
++  dvbridge_darkbars_video(&m_dvDarkBars, layer.video);
++  unsigned int bars[4];
++  if (layer.pts == DVD_NOPTS_VALUE || BarsOfMetadata(layer, metadata, bars))
++    return;
++  const auto* dovi =
++      metadata ? reinterpret_cast<const AVDOVIMetadata*>(metadata->Data()) : nullptr;
++  const bool cut = dovi && metadata->Size() >= sizeof(AVDOVIMetadata) &&
++                   av_dovi_get_color(dovi)->scene_refresh_flag;
++  const double t = layer.pts / DVD_TIME_BASE;
++  if (filmArea ? !dvbridge_filmarea_wanted(&m_dvFilmArea, &m_dvDarkBars, t, cut)
++               : !dvbridge_darkbars_wanted(&m_dvDarkBars, t, cut))
++    return;
++  // (measured already for its level 5 offsets, which were left aside: one answer serves the two)
++  if (m_dvL5SubmittedPts == layer.pts || DVL5Submit(layer, hlg))
+   {
+-    dvbridge_l5check_submitted(&m_dvL5Check, t, layer.pts, bars, layer.width, layer.height);
+-    ++m_dvL5InFlight;
++    dvbridge_darkbars_asked(&m_dvDarkBars, t);
++    dvbridge_filmarea_asked(&m_dvFilmArea);
+   }
+ }
+ 
+ void CWinSystemGbmGLESContext::DVL5Measured(const dvbridge_measured_raw* raw, uint64_t tag)
+ {
++  // Hades: the bars that the metadata do not say (DVDarkBarsMeasure())
++  if (raw && m_dvDarkBars.video && tag == m_dvDarkBars.video &&
++      dvbridge_darkbars_result(&m_dvDarkBars, raw, raw->pts / DVD_TIME_BASE))
++  {
++    unsigned int bars[4];
++    if (dvbridge_darkbars_now(&m_dvDarkBars, m_dvDarkBars.video, bars))
++      CLog::Log(LOGINFO,
++                "DVBridge: this video has black bars of {} {} {} {} samples (left, right, top, "
++                "bottom) in its {}x{} picture that its metadata do not say (measured, {:.1f} s): {}",
++                bars[0], bars[1], bars[2], bars[3], 2 * raw->blocks_w, 2 * raw->blocks_h,
++                raw->pts / DVD_TIME_BASE,
++                m_dvFilmAreaAsked ? "the display is sent them as its active area, from the next cut"
++                                  : "what is black in them stays black, and is not lifted to the "
++                                    "black of the display");
++    else
++      CLog::Log(LOGINFO,
++                "DVBridge: the picture of this video measured at {:.1f} s is lit across the black "
++                "bars that were taken: they are no longer told from the rest of the picture",
++                raw->pts / DVD_TIME_BASE);
++  }
+   if (!raw || tag != m_dvL5Check.video)
+     return;
+   int band = 0;
+@@ -12102,6 +12257,8 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+     // told before this frame is drawn: issue #40, dvbridge_seeked())
+     m_dvBridge->Seeked();
+   }
++  // Hades (3.1): the active area of a film that has none, before anything reads the metadata of this frame
++  const bool filmBars = DVFilmArea(layer, metadata, measuredPicture || hdr10Plus != 0 || m_dvMenus);
+   // The fidelity step-down level of this frame, by its format and by the levels that change
+   // anything for it: the way of drawing it is chosen, and its time measured, with it
+   const unsigned int foreseenLadder = m_dvBridge->StepLevels(CDVFrameLoad::WithResidual(foreseen));
+@@ -12182,7 +12339,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+       !m_guiFboClean && !m_dvOverlays && !m_guiPassDebug && !verifying && !comparing &&
+       !upscaling && !measuredPicture && !hdr10Plus && !layered && !residual && foresaw &&
+       !layerNotDecoded && !enhancement &&
+-      !bars && !m_dvMenus && !layer.stereo && !m_dvAheadShown && !m_dvMovePending &&
++      !bars && !filmBars && !m_dvMenus && !layer.stereo && !m_dvAheadShown && !m_dvMovePending &&
+       !m_dvHandOver && m_compositeShader && !HADES_SCOPES::IsActive())
+   {
+     const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+@@ -12377,6 +12534,10 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+                                                       : DISPLAY_LUT::Output::DV_TV_LED,
+                              DISPLAY_LUT::GAMUT_BT709, layer.video),
+                       LutHalf());
++  // Hades: the bars of this picture that its metadata do not say, where the display's black would lift them
++  const float llBlack =
++      m_dvBridge->LowLatency() && !m_dvBridge->Tunnel() ? m_dvLowLatencyMapping.black : 0.0f;
++  DVDarkBars(*m_dvBridge, layer, &metadata, llBlack);
+   // (Hades: a layer without residual is set aside by the bridge, which tells the log of it)
+   m_dvFrame = m_dvBridge->PrepareHardware(layer, enhancement, metadata, geometry,
+                                           overlayFree && direct, layerWithoutResidual,
+@@ -12440,6 +12601,9 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   // Hades: level 5 offsets that say bars where the picture has content: a few pictures measured (not
+   // one that stands still, nor one whose metadata are made here: HDR10 measured, HDR10+ sent as it)
+   DVCheckL5(layer, metadata, still || measuredPicture || hdr10Plus != 0);
++  // Hades: ... and one without any, whose bars the display's black would light
++  if (m_dvFrame)
++    DVDarkBarsMeasure(layer, &metadata, llBlack, layer.baseTransfer == DVBRIDGE_BASE_HLG_TO_PQ);
+   // (Hades: nor one drawn with the upscaler, above)
+   const bool measured = overlayFree && !still && !upscaling;
+   // Hades: a frame with something drawn over it that took the picture of its frame before as
+@@ -16332,7 +16496,11 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+                                                     d.sentL5[1], d.sentL5[2], d.sentL5[3]);
+       // the active area that the display is sent: from the RPU's L5, or made from the place of
+       // the picture when the RPU has none
+-      info["hades.dv.l5origin"] = d.sentL5Drawn ? "drawn" : d.l5[0] >= 0 ? "rpu" : "picture";
++      // Hades (3.1): ... or from its bars as measured, where the setting asks for them
++      info["hades.dv.l5origin"] = d.sentL5Drawn      ? "drawn"
++                                  : d.sentL5Measured ? "measured"
++                                  : d.l5[0] >= 0     ? "rpu"
++                                                     : "picture";
+       // Hades: ... or none, where the RPU has none and the picture fills the raster
+       // (dvbridge_dv_made_area()): the row "L5 sent" says "none"
+       if (d.sentL5[0] < 0)
+@@ -19388,6 +19556,7 @@ bool CWinSystemGbmGLESContext::DestroyWindowSystem()
+   m_dvMeasure.reset();
+   m_dvL5Measure.reset();
+   m_dvL5InFlight = 0;
++  m_dvL5SubmittedPts = DVD_NOPTS_VALUE;
+   m_dvBridge.reset();
+   EndDVConversion();
+   ReleaseGuiComposite();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 76e432fb20b71ba4fdbe344578a6114565da1422..daa8741d9b1b4571ef26d737e99b35f6795b66ad 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -92,6 +92,8 @@
+ 
+ #include <deque>
+ // (Hades: level 5 offsets that say bars where the picture has content)
++#include "dvbridge_darkbars.h"
++#include "dvbridge_filmarea.h"
+ #include "dvbridge_l5check.h"
+ #include "dvbridge_tiles.h"
+ 
+@@ -1486,6 +1488,31 @@ private:
+   dvbridge_l5check m_dvL5Check{};
+   void DVCheckL5(const CDVBridgeGLES::Layer& layer, const CDVMetadataBuffer& metadata, bool skip);
+   void DVL5Measured(const dvbridge_measured_raw* raw, uint64_t tag);
++  void DVL5Collect();
++  //! ... a picture given to that measurement; false: it was not (asked of the GPU once, whoever asks)
++  bool DVL5Submit(const CDVBridgeGLES::Layer& layer, bool hlg);
++  double m_dvL5SubmittedPts = DVD_NOPTS_VALUE;
++  //! Hades: the black bars inside a picture whose metadata do not say them (dvbridge_darkbars.h), for
++  //! a picture mapped to a display with a black of its own (black, cd/m2; 0: nothing is asked): given
++  //! to the bridge before it draws the picture, and the measurement of the picture after it, with the
++  //! same two of its own as the check of the level 5 offsets
++  dvbridge_darkbars m_dvDarkBars{};
++  void DVDarkBars(CDVBridgeGLES& bridge,
++                  const CDVBridgeGLES::Layer& layer,
++                  const CDVMetadataBuffer* metadata,
++                  float black);
++  void DVDarkBarsMeasure(const CDVBridgeGLES::Layer& layer,
++                         const CDVMetadataBuffer* metadata,
++                         float black,
++                         bool hlg);
++  bool DVDarkBarsAsked(const CDVBridgeGLES::Layer& layer, float black) const;
++  //! Hades (3.1): ... and the same bars as the active area that native output sends for a film whose metadata
++  //! have none (videoscreen.hadesdvl5form, CDVEngineSettings::L5Form::MEASURED): given to the bridge
++  //! before each picture when dvbridge_filmarea.h says; whether this one has any (own: its metadata are
++  //! made by Hades). m_dvFilmAreaAsked: the picture of now is one of those
++  dvbridge_filmarea m_dvFilmArea{};
++  bool m_dvFilmAreaAsked = false;
++  bool DVFilmArea(const CDVBridgeGLES::Layer& layer, const CDVMetadataBuffer& metadata, bool own);
+   //! Hades: HDR10+ sent as Dolby Vision where the stream's statistics are missing
+   //! (CDVHdr10PlusFill): the decisions, the last picture presented (a jump of the video starts the
+   //! scenes again) and what went out with it (the same again where it is drawn again), and for the

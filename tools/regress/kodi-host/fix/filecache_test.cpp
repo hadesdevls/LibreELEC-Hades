@@ -11,6 +11,10 @@
  * - One and two places: no reset, nothing read twice, the memory as Kodi shares it (two zones of half).
  * - Three and four places: once the file shows them, the same memory goes to four zones (one line of the log), and
  *   no zone is dropped any more in the second half; little is read twice.
+ * - Six through eight distant places from the start on a share: no more evictions in the second half. Keep
+ *   two buffers with costly seeks, no forward progress or insufficient room for the smaller buffers.
+ * - Two to four places before a jump, up to eight afterwards. Retain the original buffers for a stationary
+ *   cycle, expensive seeks, insufficient room, and cycles longer than the number of available zones.
  * - Two places with seeks of the user forward and back (the place found again in what a zone dropped): the memory
  *   is not shared.
  * - A cache too small for four zones of two chunks ahead each (the least CFileCache writes into) keeps Kodi's two
@@ -280,6 +284,126 @@ void Places(int places)
   }
 }
 
+// More places than the two initial buffers and the three recent evictions.
+// No earlier part of the file teaches the cache to use four buffers. As in
+// ByTurns, drive the reader and writer synchronously to count complete resets.
+void ColdPlaces(int places, bool freeMoves, bool advancing, size_t memory, bool keep)
+{
+  constexpr int STEPS = 112;
+  constexpr int64_t GAP = 12ll << 20;
+  const std::string name = "cold " + std::to_string(places) + " places, " +
+                           std::to_string(memory >> 20) + " MiB" +
+                           (freeMoves ? " on a share" : " with costly seeks") +
+                           (advancing ? "" : " without progress");
+  g_peak = g_live.load();
+  Driver d(memory);
+  d.Cache().FreeMoves(freeMoves);
+  for (int step = 0; step < STEPS; ++step)
+  {
+    const int64_t offset = advancing ? (step / places) * static_cast<int64_t>(PIECE) : 0;
+    d.Read((step % places) * GAP + offset, PIECE, step >= places, step >= STEPS / 2);
+  }
+  const Figures& f = d.Get();
+  std::printf("FILECACHE %s: %d complete resets, %d in the second half, %lld source bytes, peak %zu bytes\n",
+              name.c_str(), f.completeResets, f.lateResets, static_cast<long long>(f.fetched), g_peak.load());
+  Need(f.dataOk && f.read == STEPS * PIECE, name + ": every requested byte");
+  Need(f.endsAgree, name + ": source and cache positions agree");
+  Need(g_peak.load() <= memory, name + ": no extra data buffer");
+  if (keep)
+  {
+    Need(f.lateResets == 0, name + ": no more evictions in the second half");
+    const int64_t budget = (STEPS / 2) * (AHEAD + static_cast<int64_t>(CHUNK));
+    Need(f.fetched <= f.read + budget, name + ": bound repeated reads");
+  }
+  else
+    Need(!SharedLine() && d.Cache().GetForwardSize() == static_cast<int64_t>(memory * 3 / 8),
+         name + ": keep the two initial buffers");
+}
+
+// Two to four places settle before a jump starts a new cycle. Each visit
+// consumes only 2 KiB and the first chunk covers every later visit
+// to that place. A hit therefore needs no writer or clock advance.
+void MorePlacesAfterSeek(int initial,
+                         int places,
+                         bool freeMoves,
+                         bool advancing,
+                         size_t memory,
+                         bool keep,
+                         bool interrupted = false)
+{
+  constexpr int WARM = 40;
+  constexpr int STEPS = 128;
+  constexpr int64_t GAP = 8ll << 20;
+  constexpr size_t TAKE = 2 << 10;
+  const std::string name = std::to_string(initial) + " to " + std::to_string(places) + " places, " +
+                           std::to_string(memory >> 20) + " MiB" +
+                           (freeMoves ? " on a share" : " with costly seeks") +
+                           (advancing ? "" : " without progress") +
+                           (interrupted ? " after a read error" : "");
+  g_peak = g_live.load();
+  Driver d(memory);
+  auto& cache = d.Cache();
+  cache.FreeMoves(freeMoves);
+  cache.AllowTurns();
+  std::vector<char> chunk(CHUNK);
+  std::vector<char> data(TAKE);
+  int fetched = 0;
+  int late = 0;
+  bool exact = true;
+  for (int step = -WARM; step < STEPS; ++step)
+  {
+    const int index = step < 0 ? step + WARM : step;
+    const int width = step < 0 ? initial : places;
+    const int64_t start = step < 0 ? GAP / 8 : GAP / 2;
+    const int64_t offset = step < 0 || advancing ? (index / width) * static_cast<int64_t>(TAKE) : 0;
+    const int64_t pos = start + (index % width) * GAP + offset;
+    if (!step)
+    {
+      const auto forward = static_cast<int64_t>(memory * 3 / (initial == 2 ? 8 : 16));
+      Need(cache.InTurns() && cache.GetForwardSize() == forward, name + ": already taking turns");
+      if (interrupted)
+      {
+        // CFileCache stops taking turns after a failed read. Jump
+        // immediately, without a hit in the old part of the file.
+        cache.LeaveTurns();
+        Need(!cache.InTurns(), name + ": the old turns ended");
+      }
+    }
+    if (cache.Seek(pos) != pos)
+    {
+      const int64_t end = cache.CachedDataEndPosIfSeekTo(pos);
+      const bool empty = cache.Reset(pos);
+      exact = exact && cache.CachedDataEndPos() == end;
+      if (empty)
+      {
+        exact = exact && end == pos && cache.GetMaxWriteSize(CHUNK) == CHUNK;
+        for (size_t i = 0; i < CHUNK; ++i)
+          chunk[i] = static_cast<char>(ByteAt(end + static_cast<int64_t>(i)));
+        exact = exact && cache.WriteToCache(chunk.data(), CHUNK) == static_cast<int>(CHUNK);
+        if (step >= 0)
+          ++fetched;
+        if (step >= STEPS / 2)
+          ++late;
+      }
+    }
+    exact = exact && cache.ReadFromCache(data.data(), TAKE) == static_cast<int>(TAKE);
+    for (size_t i = 0; i < TAKE && exact; ++i)
+      exact = static_cast<uint8_t>(data[i]) == ByteAt(pos + static_cast<int64_t>(i));
+    if (!exact)
+      break;
+  }
+  std::printf("FILECACHE %s: %d chunks after the jump, %d in the second half, peak %zu bytes\n",
+              name.c_str(), fetched, late, g_peak.load());
+  Need(exact && cache.InTurns(), name + ": every requested byte and source position");
+  Need(g_peak.load() <= memory, name + ": no extra data buffer");
+  if (keep)
+    Need(late == 0 && fetched <= STEPS / 2, name + ": repeated evictions stop");
+  else
+    Need(cache.GetForwardSize() == static_cast<int64_t>(memory * 3 / (initial == 2 ? 8 : 16)) &&
+             late == STEPS / 2,
+         name + ": keep the original zones");
+}
+
 // two places, with seeks of the user: forward (the zones are dropped), back to the place left, and forward again to
 // the second place; each time the two places are found again in what the zones dropped just before. A file read in
 // two places keeps Kodi's two zones
@@ -362,6 +486,23 @@ int main()
 {
   for (int places = 1; places <= 4; ++places)
     Places(places);
+  // Each eighth needs at least 32 MiB ahead after the quarter kept behind.
+  for (int places = 6; places <= 8; ++places)
+    ColdPlaces(places, true, true, 342 << 20, true);
+  ColdPlaces(6, true, true, 341 << 20, false);
+  ColdPlaces(6, false, true, 342 << 20, false);
+  ColdPlaces(6, true, false, 342 << 20, false);
+  for (int places = 5; places <= 8; ++places)
+    MorePlacesAfterSeek(4, places, true, true, 342 << 20, true);
+  for (int places = 6; places <= 8; ++places)
+    MorePlacesAfterSeek(2, places, true, true, 342 << 20, true);
+  MorePlacesAfterSeek(3, 8, true, true, 342 << 20, true);
+  for (int initial : {3, 4})
+    MorePlacesAfterSeek(initial, 8, true, true, 342 << 20, true, true);
+  MorePlacesAfterSeek(4, 8, true, true, 341 << 20, false);
+  MorePlacesAfterSeek(4, 8, false, true, 342 << 20, false);
+  MorePlacesAfterSeek(4, 8, true, false, 342 << 20, false);
+  MorePlacesAfterSeek(4, 9, true, true, 342 << 20, false);
   SeeksOfTheUser();
   SmallCacheKeepsTwoZones();
   CloseGivesTheMemoryBack();

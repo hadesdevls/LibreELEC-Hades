@@ -10,9 +10,12 @@ import sys
 import tempfile
 
 
-def callbacks(source):
-    methods = []
-    for name in ('OnInitWindow', 'OnDeinitWindow', 'OnAction', 'OnMessage'):
+def callbacks(source, screen):
+    methods = re.findall(r'^bool FillsScreen\(\).*?^}$', screen, re.M | re.S)
+    if len(methods) != 1:
+        raise ValueError('Expected one definition of FillsScreen')
+    for name in ('AllocResources', 'OnInitWindow', 'OnDeinitWindow', 'OnAction', 'OnMessage',
+                 'ScopeEnabled', 'ScopeChoice', 'ScopeNeedsLoad', 'ReflowHome'):
         matches = re.findall(r'^(?:bool|void) CGUIWindowHome::' + name + r'\(.*?^}$',
                              source, re.M | re.S)
         if len(matches) != 1:
@@ -41,17 +44,22 @@ def build(windows, work, edits={}, program='home_sources'):
     # programs that check them. Edits are the changes of a mutant (home_sources_mutants.py), and time
     # is the clock of the test.
     root = windows.parent
-    names = ('windows/HomePins.h', 'windows/HomeNotes.h', 'windows/HomeSources.h',
-             'windows/HomeCatalogue.h', 'windows/HomeShelves.h', 'windows/GUIWindowHome.h',
+    names = ('windows/HomePins.h', 'windows/HomeMenu.h', 'windows/HomeNotes.h', 'windows/HomeSources.h',
+             'windows/HomeCatalogue.h', 'windows/HomeNext.h', 'windows/HomeRows.h', 'windows/HomeContinue.h',
+             'windows/HomeShelves.h', 'windows/GUIWindowHome.h', 'windows/HomeFind.h', 'utils/FoldText.h',
              'windows/GUIWindowHadesSearch.h', 'windows/GUIWindowHadesRows.h',
              'windows/HomeSources.cpp', 'windows/HomeShelves.cpp', 'windows/HomeEditor.cpp',
              'windows/GUIWindowHadesSearch.cpp', 'windows/GUIWindowHadesRows.cpp',
              'interfaces/generic/ScriptText.h',
              'interfaces/generic/ScriptText.cpp', 'filesystem/PluginRequest.h',
-             'utils/SmallFile.h', 'utils/Variant.h', 'utils/Variant.cpp')
+             'utils/FoldText.cpp', 'utils/SmallFile.h', 'utils/Variant.h', 'utils/Variant.cpp')
+    if program == 'home_continue': # what goes on is the real one there, and only told of in the others
+        names += ('windows/HomeContinue.cpp',)
     # Names that a file has for itself, and that others have too: here they are compiled together.
-    own = {'windows/HomeShelves.cpp': 'ID_MENU|FRESH|MAX_LOADING|ROWS_AHEAD',
-           'windows/GUIWindowHadesRows.cpp': 'SKIN_FILE|ID_LIST|ID_BUTTON|ID_OTHER'}
+    own = {'windows/HomeShelves.cpp': 'ID_MENU|FRESH|MAX_LOADING|ROWS_AHEAD|FIRST|ID_HERO|ID_SCENE|SCENE_DELAY|Playing',
+           'windows/GUIWindowHadesRows.cpp': 'SKIN_FILE|ID_LIST|ID_BUTTON|ID_OTHER',
+           'windows/HomeContinue.cpp': 'Video|Kept|Launch|State|STATES|Now|Read|Write|Known|Ask|Keep|Complete|Tell|VERSION|'
+                                       'FILE_NAME|MAX_FILE|MAX_ADDRESS|MAX_KEPT|Translated|AddonIsThere|FolderUnlocked'}
     kept = '|'.join(re.escape(Path(name).name) for name in names if name.endswith('.h'))
     for name in names:
         source = (root / name).read_text()
@@ -62,14 +70,23 @@ def build(windows, work, edits={}, program='home_sources'):
         source = re.sub(rf'^#include "(?!(?:{kept})").*"$', '', source, flags=re.M)
         source = source.replace('std::chrono::steady_clock', 'TestClock')
         if name in own:
-            source = re.sub(rf'\b({own[name]})\b', r'THESE_\1' if 'Shelves' in name else r'ROWS_\1', source)
+            source = re.sub(rf'(?<!::)(?<!\.)\b({own[name]})\b', ('THESE' if 'Shelves' in name else 'ROWS' if 'Rows' in name else 'GOES') + r'_\1', source)
         (work / Path(name).name).write_text(source)
-    (work / 'callbacks.inc').write_text(callbacks((windows / 'GUIWindowHome.cpp').read_text()))
+    static = (root / 'guilib/listproviders/StaticProvider.cpp').read_text()
+    methods = re.findall(r'^bool CStaticListProvider::Reorder\(.*?^}$', static, re.S | re.M)
+    if len(methods) != 1:
+        raise ValueError('Expected one static list reorder function')
+    (work / 'static_order.inc').write_text(methods[0] + '\n')
+    actions = (windows / 'GUIWindowHome.cpp').read_text()
+    for old, new in edits.get('windows/GUIWindowHome.cpp', ()):
+        actions = actions.replace(old, new)
+    (work / 'callbacks.inc').write_text(callbacks(actions,
+                                                   (root / 'guilib/WideScreen.cpp').read_text()))
     (work / 'fallback.inc').write_text(fallback(windows.parent / 'guilib'))
     exe = work / program
-    subprocess.run(['g++', '-std=c++20', '-O1', '-w', '-c', 'Variant.cpp', '-o', 'Variant.o'],
+    subprocess.run(['g++', '-std=c++20', '-O0' if edits else '-O1', '-w', '-c', 'Variant.cpp', '-o', 'Variant.o'],
                    cwd=work, check=True)
-    subprocess.run(['g++', '-std=c++20', '-O1', '-pthread', '-Wall', '-Wextra',
+    subprocess.run(['g++', '-std=c++20', '-O0' if edits else '-O1', '-pthread', '-Wall', '-Wextra',
                     '-w' if edits else '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', work,
                     Path(__file__).resolve().with_name(program + '.cpp'), work / 'Variant.o',

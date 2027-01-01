@@ -1,0 +1,1140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:24:49 +0000
+Subject: [PATCH] Blu-ray: open the pages of a menu with their picture
+
+A page of a disc menu came on the screen as soon as it was read, up to
+eight seconds before its picture and over what played before it. A
+button that acts by itself could cut off the last seconds. A page now
+opens when the player gets to it, and a menu that repeats no longer
+vanishes between rounds. Discs with Java menus are as before.
+
+The main menu and the pop-up menu have an action each, and the two disc
+keys of a TV remote reach them over HDMI-CEC.
+---
+ .../resources/strings.po                      |  18 ++
+ addons/skin.estuary/xml/Variables.xml         |   2 +
+ addons/skin.estuary/xml/VideoOSD.xml          |  10 +
+ system/keymaps/remote.xml                     |   6 +
+ xbmc/GUIInfoManager.cpp                       |  13 +-
+ xbmc/cores/DataCacheCore.cpp                  |  12 ++
+ xbmc/cores/DataCacheCore.h                    |   4 +
+ .../DVDInputStreams/BlurayMenuTime.h          | 201 ++++++++++++++++++
+ .../DVDInputStreams/CMakeLists.txt            |   1 +
+ .../DVDInputStreams/DVDInputStream.h          |  12 ++
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  | 156 +++++++++++++-
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  39 ++++
+ .../DVDInputStreamNavigator.cpp               |  13 ++
+ .../DVDInputStreams/DVDInputStreamNavigator.h |   2 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 124 ++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  19 ++
+ xbmc/guilib/guiinfo/GUIInfoLabels.h           |   1 +
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp         |   5 +-
+ xbmc/input/actions/ActionIDs.h                |   5 +
+ xbmc/input/actions/ActionTranslator.cpp       |   2 +
+ 20 files changed, 641 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 40b05f8c843a141397e0e5f8b5fe8c5a9e0fc58e..98facc0277eb0fe54ac0373f2ca73af3a9fdd3bc 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -37276,6 +37276,24 @@ msgctxt "#67559"
+ msgid "Same as in SDR videos"
+ msgstr ""
+ 
++#. Hades (3.1): a button of the player's controls, for a Blu-ray whose film has a pop-up menu too: the menu that the disc starts with
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#67560"
++msgid "Disc main menu"
++msgstr ""
++
++#. Hades (3.1): a notice, under the heading "Menu" (#33061): the key or the button of the main menu of a Blu-ray or a DVD did nothing
++#: xbmc/cores/VideoPlayer/VideoPlayer.cpp
++msgctxt "#67561"
++msgid "The disc does not open its main menu here."
++msgstr ""
++
++#. Hades (3.1): a notice, under the heading "Menu" (#33061): the key of the pop-up menu of a Blu-ray did nothing; the pop-up menu is the one that shows over the film
++#: xbmc/cores/VideoPlayer/VideoPlayer.cpp
++msgctxt "#67562"
++msgid "The disc has no pop-up menu here."
++msgstr ""
++
+ #. Hades (3.1): the video analyser, opened while the film loses frames: there is nothing to show yet
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67564"
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 4ffa8924509d6d50e9c94f4cc8b6349f9f4b8b64..ee573ee04e576b3947e1dd93f562579916ce612b 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -361,6 +361,8 @@
+ 		<value condition="Control.HasFocus(608)+ PVR.IsRecordingPlayingChannel">$LOCALIZE[19059]</value>
+ 		<value condition="Control.HasFocus(608)">$LOCALIZE[264]</value>
+ 		<value condition="Control.HasFocus(804)">$LOCALIZE[33061]</value>
++		<!-- Hades: the button of the main menu of a disc whose film has a pop-up menu -->
++		<value condition="Control.HasFocus(70061)">$LOCALIZE[67560]</value>
+ 		<value condition="Control.HasFocus(70040)">$LOCALIZE[19019]</value>
+ 		<value condition="Control.HasFocus(70041)">$LOCALIZE[19069]</value>
+ 		<value condition="Control.HasFocus(70042)">$LOCALIZE[31065]</value>
+diff --git a/addons/skin.estuary/xml/VideoOSD.xml b/addons/skin.estuary/xml/VideoOSD.xml
+index b8aee043880258d68752c6ab161a527ec1de6642..f8a8bd01bf6d55288b8733ffe2a7dfba1c51ebe3 100644
+--- a/addons/skin.estuary/xml/VideoOSD.xml
++++ b/addons/skin.estuary/xml/VideoOSD.xml
+@@ -150,6 +150,16 @@
+ 						<onclick>PlayerControl(ShowVideoMenu)</onclick>
+ 						<visible>VideoPlayer.HasMenu</visible>
+ 					</control>
++					<!-- Hades: the main menu of a disc whose film has a pop-up menu, which the button above opens
++					     (70061: no other control of Estuary has it) -->
++					<control type="radiobutton" id="70061">
++						<include content="OSDButton">
++							<param name="texture" value="osd/fullscreen/buttons/discmenu.png"/>
++						</include>
++						<onclick>Dialog.Close(VideoOSD)</onclick>
++						<onclick>Action(DiscTopMenu)</onclick>
++						<visible>Player.Process(disctopmenu)</visible>
++					</control>
+ 					<control type="radiobutton" id="70040">
+ 						<include content="OSDButton">
+ 							<param name="texture" value="osd/fullscreen/buttons/channels.png"/>
+diff --git a/system/keymaps/remote.xml b/system/keymaps/remote.xml
+index 7c53d9633fc5cc75a2e6c480cc2f0236b91963a3..80cfb2716f4e9547c656bab61bd666345ee3b5e9 100644
+--- a/system/keymaps/remote.xml
++++ b/system/keymaps/remote.xml
+@@ -200,6 +200,10 @@
+       <menu mod="longpress">PlayerProcessInfo</menu>
+       <contentsmenu mod="longpress">PlayerProcessInfo</contentsmenu>
+       <rootmenu mod="longpress">PlayerProcessInfo</rootmenu>
++      <!-- Hades: the two disc keys of a TV remote, which come over CEC as "Media top menu" and "Media
++           context-sensitive menu" (PeripheralCecAdapter.cpp): the main menu of the disc and its pop-up menu -->
++      <topmenu>DiscTopMenu</topmenu>
++      <dvdmenu>DiscPopupMenu</dvdmenu>
+       <start>OSD</start>
+       <select>OSD</select>
+       <title>PlayerProcessInfo</title>
+@@ -362,6 +366,8 @@
+       <menu>OSD</menu>
+       <contentsmenu>OSD</contentsmenu>
+       <rootmenu>OSD</rootmenu>
++      <topmenu>DiscTopMenu</topmenu> <!-- Hades: as in FullscreenVideo -->
++      <dvdmenu>DiscPopupMenu</dvdmenu>
+       <info>Info</info>
+       <title>PlayerProcessInfo</title>
+       <zero>Number0</zero>
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index 206bfa242ec678d10830182429c3a268d4d33018..b945996267b3f3616cac1326ed902563a2b524f9 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -1352,6 +1352,16 @@ constexpr std::array<InfoMap, 11> player_times = {{
+ ///     @skinning_v22 **[New Infolabel]** (LibreELEC Hades) \link Player_Process_disccommentarystate `Player.Process(disccommentarystate)`\endlink
+ ///     <p>
+ ///   }
++///   \table_row3{   <b>`Player.Process(disctopmenu)`</b>,
++///                  \anchor Player_Process_disctopmenu
++///                  _boolean_,
++///     @return **True** if the disc that plays has a main menu besides the pop-up menu that
++///     `PlayerControl(ShowVideoMenu)` opens over the film. The action `disctopmenu` opens it, and
++///     `discpopupmenu` the pop-up menu alone.
++///     <p><hr>
++///     @skinning_v22 **[New Boolean Condition]** (LibreELEC Hades) \link Player_Process_disctopmenu `Player.Process(disctopmenu)`\endlink
++///     <p>
++///   }
+ ///   \table_row3{   <b>`Player.Process(video.hdr.type)`</b>,
+ ///                  \anchor Player_Process_video_hdr_type
+ ///                  _string_,
+@@ -1478,7 +1488,7 @@ constexpr std::array<InfoMap, 11> player_times = {{
+ ///
+ /// -----------------------------------------------------------------------------
+ // clang-format off
+-constexpr std::array<InfoMap, 36> player_process = {{
++constexpr std::array<InfoMap, 37> player_process = {{
+     {"videodecoder",        PLAYER_PROCESS_VIDEODECODER},
+     {"deintmethod",         PLAYER_PROCESS_DEINTMETHOD},
+     {"pixformat",           PLAYER_PROCESS_PIXELFORMAT},
+@@ -1509,6 +1519,7 @@ constexpr std::array<InfoMap, 36> player_process = {{
+     {"videodvoutputchoice", PLAYER_PROCESS_VIDEO_DV_OUTPUT_CHOICE},
+     {"disccommentary",      PLAYER_PROCESS_DISC_COMMENTARY},
+     {"disccommentarystate", PLAYER_PROCESS_DISC_COMMENTARY_STATE},
++    {"disctopmenu",         PLAYER_PROCESS_DISC_TOP_MENU},
+     {"audio.bed.channels",  PLAYER_PROCESS_AUDIO_BED_CHANNELS},
+     {"audio.object.count",  PLAYER_PROCESS_AUDIO_OBJECT_COUNT},
+     {"audio.dialnorm",      PLAYER_PROCESS_AUDIO_DIALNORM},
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index 243051dfcf6d8bbdcf695219b7874ea7977005b5..78e68183ae99c31e60274a2e11c82592f54dcdff 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -371,6 +371,18 @@ CDataCacheCore::SDiscCommentary CDataCacheCore::GetDiscCommentary()
+   return m_playerVideoInfo.discCommentary;
+ }
+ 
++void CDataCacheCore::SetDiscTopMenu(bool besides)
++{
++  std::unique_lock lock(m_videoPlayerSection);
++  m_playerVideoInfo.discTopMenu = besides;
++}
++
++bool CDataCacheCore::GetDiscTopMenu()
++{
++  std::unique_lock lock(m_videoPlayerSection);
++  return m_playerVideoInfo.discTopMenu;
++}
++
+ void CDataCacheCore::SetVideoDAR(float dar)
+ {
+   std::unique_lock lock(m_videoPlayerSection);
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index 9b34afea5e8dfa9a5b6b2f0c1f26c6c13addbfee..01e0fba054cbf5f62d2d701facc25077b6a0237c 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -97,6 +97,9 @@ public:
+   };
+   void SetDiscCommentary(const SDiscCommentary& commentary);
+   SDiscCommentary GetDiscCommentary();
++  //! Hades: the disc that plays has a main menu besides the one that its menu key opens
++  void SetDiscTopMenu(bool besides);
++  bool GetDiscTopMenu();
+   void SetVideoDAR(float dar);
+   float GetVideoDAR();
+   void SetVideoLiveBitRate(int bitRate);
+@@ -357,6 +360,7 @@ protected:
+     int64_t fileBitRate; //!< Hades: SetFileBitRate()
+     SSourceRead sourceRead; //!< Hades: SetSourceRead()
+     SDiscCommentary discCommentary; //!< Hades: SetDiscCommentary()
++    bool discTopMenu{false}; //!< Hades: SetDiscTopMenu()
+     int queueLevel;
+     int queueDataLevel;
+   } m_playerVideoInfo;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..927ddf79e3177940901c665cb28bd27527e77b35
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h
+@@ -0,0 +1,201 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++#include <chrono>
++#include <cstdint>
++#include <deque>
++#include <optional>
++#include <utility>
++
++namespace KODI::BLURAYMENU
++{
++//! What the input stream tells of a page (BD_EVENT_HDMV_PAGE): the number that libbluray gave it,
++//! and its time on the clock of the packets that the demuxer gives now (DVD_NOPTS_VALUE: not known)
++struct PageRead
++{
++  uint32_t number{0};
++  double time{DVD_NOPTS_VALUE};
++};
++
++/*!
++ * \brief Hades: when the pages of a Blu-ray menu (HDMV) open, and when the menu closes
++ *
++ * The player reads seconds ahead of the picture. libbluray opened a page as soon as it was read:
++ * over what played before it, by as much as was queued. With menu timing (libbluray-9139) it keeps
++ * the page, and this says when its picture is there.
++ *
++ * A menu whose playlist was read to its end closes there for libbluray, with its last seconds still
++ * to be shown: it stays on screen for them, and, when the playlist is repeated, until the first page
++ * of its next round takes its place, so that it neither goes early nor blinks at each round.
++ *
++ * Used by the thread that plays. Pure, for the tests.
++ */
++class CMenuTimes
++{
++public:
++  using Clock = std::chrono::steady_clock;
++
++  //! How long a page, or the end of a menu, waits at most, pauses apart: past what any buffer holds
++  static constexpr std::chrono::seconds LIMIT{20};
++  //! A page so soon after the end of the menu before is its next round
++  static constexpr double SOON{1.0 * DVD_TIME_BASE};
++
++  enum class Playback
++  {
++    PAUSED, //!< the picture does not move
++    STARTING, //!< nor yet: the clock is not that of what was read
++    RUNNING,
++  };
++
++  struct Due
++  {
++    std::optional<uint32_t> open; //!< every page up to this number
++    bool close{false}; //!< the menu that ended leaves the screen
++    bool late{false}; //!< of LIMIT
++    bool operator==(const Due&) const = default;
++  };
++
++  void Read(const PageRead& page) { m_pages.push_back({page.number, page.time}); }
++
++  //! The menu ended with its playlist. \param last the time of the last packet, of the player
++  void Ended(double last) { m_end = End{last}; }
++
++  //! A packet goes to the players, with this offset between its demuxer's clock and theirs
++  void Packet(double offset)
++  {
++    m_offset = offset;
++    for (Page& page : m_pages)
++      Place(page);
++  }
++
++  //! What the old streams had is shown, and the demuxer of the next ones opens: the times that it
++  //! gives can be others
++  void Reopened()
++  {
++    for (Page& page : m_pages)
++      Place(page);
++    if (m_end)
++      m_end->time = DVD_NOPTS_VALUE;
++  }
++
++  bool Empty() const { return m_pages.empty() && !m_end; }
++  bool PageWaits() const { return !m_pages.empty(); }
++
++  /*!
++   * \brief What happens now
++   * \param clock the time of the picture
++   * \param stale further ahead than this is no time of what is queued
++   */
++  Due Take(double clock, double stale, Playback playback, Clock::time_point now)
++  {
++    Clock::duration passed{};
++    if (playback != Playback::PAUSED)
++    {
++      if (m_last)
++        passed = now - *m_last;
++      m_last = now;
++    }
++    else
++      m_last.reset();
++    for (Page& page : m_pages)
++      page.waited += passed;
++    if (m_end)
++      m_end->waited += passed;
++
++    Due due;
++    while (!m_pages.empty() && IsDue(m_pages.front(), clock, stale, playback, due.late))
++    {
++      due.open = m_pages.front().number;
++      m_pages.pop_front();
++    }
++    // the page takes the place of the menu that ended
++    if (due.open)
++      m_end.reset();
++    if (m_end && EndIsDue(clock, stale, playback, due.late))
++    {
++      due.close = true;
++      m_end.reset();
++    }
++    if (Empty())
++      m_last.reset();
++    return due;
++  }
++
++  //! Everything, now: what was queued is not shown any more
++  Due TakeAll()
++  {
++    Due due;
++    if (!m_pages.empty())
++      due.open = m_pages.back().number;
++    due.close = m_end.has_value();
++    Clear();
++    return due;
++  }
++
++  void Clear()
++  {
++    m_pages.clear();
++    m_end.reset();
++    m_last.reset();
++  }
++
++private:
++  struct Page
++  {
++    uint32_t number{0};
++    double time{DVD_NOPTS_VALUE}; //!< of the demuxer; once placed, of the player
++    bool placed{false};
++    Clock::duration waited{};
++  };
++  struct End
++  {
++    double time{DVD_NOPTS_VALUE}; //!< DVD_NOPTS_VALUE: it was shown
++    Clock::duration waited{};
++  };
++
++  void Place(Page& page) const
++  {
++    if (page.placed)
++      return;
++    page.placed = true;
++    if (page.time != DVD_NOPTS_VALUE)
++      page.time += m_offset;
++  }
++
++  static bool IsDue(const Page& page, double clock, double stale, Playback playback, bool& late)
++  {
++    if (page.time == DVD_NOPTS_VALUE)
++      return true;
++    if (page.waited > LIMIT)
++      return late = true;
++    return playback == Playback::RUNNING && page.placed &&
++           (page.time <= clock || page.time - clock > stale);
++  }
++
++  bool EndIsDue(double clock, double stale, Playback playback, bool& late) const
++  {
++    if (m_end->waited > LIMIT)
++      return late = true;
++    if (playback != Playback::RUNNING)
++      return false;
++    if (m_end->time != DVD_NOPTS_VALUE && m_end->time > clock && m_end->time - clock < stale)
++      return false;
++    // (one that was read and that no packet followed yet is at the beginning of what comes)
++    return m_pages.empty() || (m_pages.front().placed && m_pages.front().time - clock > SOON);
++  }
++
++  std::deque<Page> m_pages;
++  std::optional<End> m_end;
++  std::optional<Clock::time_point> m_last;
++  double m_offset{0.0};
++};
++} // namespace KODI::BLURAYMENU
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index a08f57368734297b27e065ce350997436fed969c..275150dd4695eda182e85208bc3e7f467434aa86 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -44,6 +44,7 @@ if(TARGET ${APP_NAME_LC}::Bluray)
+                       BlurayGraphicsRange.h
+                       BlurayJoin.h
+                       BlurayMenuState.h
++                      BlurayMenuTime.h
+                       BlurayPgLanguage.h
+                       BlurayStillWait.h
+                       BlurayPreroll.h
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+index a7e9a884075e6e00fcfe814be6a5c589375fc9f8..5f5da5d7502e24d7c1ff3645df4642f197db2fad 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+@@ -117,6 +117,18 @@ public:
+     * \return true if the menu is successfully opened, false otherwise
+     */
+     virtual bool OnMenu() = 0;
++
++    /*!
++     * \brief Hades: the two menus of a disc, each by itself, as the two keys of the remote of a disc
++     *        player: OnMenu() opens the pop-up menu where there is one, and the main menu elsewhere
++     * \return true if it opened; the pop-up one never leaves the film for the main menu
++     */
++    virtual bool OnTopMenu() { return OnMenu(); }
++    virtual bool OnPopupMenu() { return OnMenu(); }
++
++    //! Hades: the disc has a main menu now that OnMenu() does not open
++    virtual bool HasTopMenuBesides() { return false; }
++
+     virtual void OnBack() = 0;
+     virtual void OnNext() = 0;
+     virtual void OnPrevious() = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index d8331423272fdb4a951dd4d56baa69e8b519be5e..dd564de112dfb33303f6bf97789c43b2a39a702c 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -13,6 +13,7 @@
+ #include "BlurayGraphicsRange.h"
+ #include "BlurayJoin.h"
+ #include "BlurayMenuState.h"
++#include "BlurayMenuTime.h"
+ #include "BlurayPgLanguage.h"
+ #include "BlurayStillWait.h"
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+@@ -568,6 +569,10 @@ bool CDVDInputStreamBluray::Open()
+     m_bdjStampedSeq = 0;
+     CLog::Log(LOGINFO, "CDVDInputStreamBluray::Open - BD-J presentation timing enabled");
+ #endif
++#if defined(BD_HDMV_MENU_TIMING)
++    // Hades: and the pages of the menus of HDMV that are in their film open with their picture
++    m_menuTiming = bd_hdmv_set_menu_timing(m_bd, 1) == 0;
++#endif
+ 
+     if(bd_play(m_bd) <= 0)
+     {
+@@ -1092,6 +1097,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
+ 
+     m_menu = false;
+     m_isInMainMenu = false;
++    m_menuEventHeld = false; // (Hades: this says it)
+ 
+     if (m_event.param == BLURAY_TITLE_TOP_MENU)
+     {
+@@ -1273,6 +1279,19 @@ void CDVDInputStreamBluray::ProcessEvent() {
+                 "CDVDInputStreamBluray - the BD-J title {} its graphics plane: keys go to the disc "
+                 "only while the plane shows something",
+                 m_event.param != 0 ? "opened" : "closed");
++    // Hades: a menu that stays on screen after its playlist ended is told when it leaves, and not
++    // at all when the next round of it takes its place (CloseEndedMenu())
++    if (m_event.param == 0 && m_menuCloseHeld)
++    {
++      m_menuEventHeld = true;
++      break;
++    }
++    if (m_event.param != 0 && std::exchange(m_menuEventHeld, false))
++    {
++      if (!m_popupMenu)
++        MarkMenuPlaylist();
++      break;
++    }
+     m_menu = (m_event.param != 0);
+     // Hades: the sounds of its buttons are read as the menu opens, not at the first key (a pop-up
+     // menu that a film brings with it opens when it is asked for)
+@@ -1386,7 +1405,9 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+         BD_EVENT got{};
+         m_readInFlight = true;
+         lock.unlock();
++        m_menuReading = true;
+         result = bd_read_ext(m_bd, buf, buf_size, &got);
++        m_menuReading = false;
+         lock.lock();
+         m_readInFlight = false;
+         m_event = got;
+@@ -1401,6 +1422,7 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+       // Hades: what libbluray held for the BD-J application during this read is stamped with
+       // where the read is, before a holding event can return
+       StampBdjPending();
++      TellMenuPages();
+       // Before the holding events, as a read crossing a clip boundary returns data with one
+       if (result > 0)
+         m_readErrors = 0;
+@@ -1467,7 +1489,10 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+       // picture gets there - and this thread is the one that tells libbluray so
+       if (result == 0 &&
+           (event == BD_EVENT_NONE || event == BD_EVENT_END_OF_TITLE || event == BD_EVENT_IDLE))
++      {
+         WaitForBdjPresentation();
++        WaitForMenuPages();
++      }
+ 
+     } while(result == 0);
+ 
+@@ -1952,6 +1977,7 @@ void CDVDInputStreamBluray::OverlayClose()
+   m_player->OnDiscNavResult(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
+   m_hasOverlay = false;
+   m_menuShows = false;
++  m_menuCloseHeld = false;
+ #endif
+ }
+ 
+@@ -2042,6 +2068,8 @@ void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
+   group->SetOverlayContainerFlushable(false);
+ 
+   std::unique_lock lock(m_overlayLock);
++  // Hades: what is drawn now takes the place of a menu that ended and was still on screen
++  m_menuCloseHeld = false;
+   // Hades: back to front - the HAVi background (2), when shown, then PG (0), then IG (1). An
+   // image that is fully transparent draws nothing and is not given to the player: a BD-J disc
+   // keeps its plane open, and fully transparent, through the film, and it was drawn over every
+@@ -2102,6 +2130,8 @@ void CDVDInputStreamBluray::OverlayCallback(const BD_OVERLAY * const ov)
+   std::unique_lock lock(m_overlayLock);
+   if(ov == nullptr || ov->cmd == BD_OVERLAY_CLOSE)
+   {
++    if (ov != nullptr && ov->plane == BD_OVERLAY_IG && HoldMenuClose())
++      return;
+     OverlayClose();
+     return;
+   }
+@@ -3256,6 +3286,103 @@ void CDVDInputStreamBluray::ReleaseAllBdjEvents()
+ #endif
+ }
+ 
++bool CDVDInputStreamBluray::HoldMenuClose()
++{
++  // (whether it did end with its playlist is asked once the read is over: TellMenuPages())
++  if (!m_menuTiming || !m_menuReading || !m_menuShows)
++    return false;
++  for (SPlane& plane : m_planes)
++    plane.o.clear();
++  m_menuCloseHeld = true;
++  return true;
++}
++
++void CDVDInputStreamBluray::TellMenuPages()
++{
++#if defined(BD_HDMV_MENU_TIMING)
++  if (!m_menuTiming || IsBdjTitle())
++    return;
++
++  if (m_menuCloseHeld && !m_menuEndTold)
++  {
++    m_menuEndTold = true;
++    if (bd_hdmv_menu_ended(m_bd))
++      m_player->OnDiscNavResult(nullptr, BD_EVENT_HDMV_MENU_END);
++    else
++      CloseEndedMenu();
++  }
++  else if (!m_menuCloseHeld)
++    m_menuEndTold = false;
++
++  uint32_t number = 0;
++  int64_t pts = 0;
++  while (bd_hdmv_waiting_page(m_bd, m_menuPage, &number, &pts))
++  {
++    m_menuPage = number;
++    KODI::BLURAYMENU::PageRead page{number, DVD_NOPTS_VALUE};
++    if (pts > 0)
++    {
++      // on the timeline of the packets read with it, where a seamless join kept the streams
++      const auto item = m_clipSpans.At(m_readPos);
++      const int64_t time =
++          item ? KODI::BLURAYTIMELINE::TitleTimestamp(pts, static_cast<int64_t>(item->inTime),
++                                                      static_cast<int64_t>(item->startTime), 33)
++               : pts;
++      page.time = static_cast<double>(time) / 90000 * DVD_TIME_BASE;
++    }
++    m_player->OnDiscNavResult(&page, BD_EVENT_HDMV_PAGE);
++  }
++#endif
++}
++
++void CDVDInputStreamBluray::WaitForMenuPages()
++{
++#if defined(BD_HDMV_MENU_TIMING)
++  // the end of a playlist whose last pages wait for their pictures: the program of the disc goes on
++  // once they were open. This thread is the one that opens them
++  if (!m_menuTiming || IsBdjTitle() || !bd_hdmv_waiting_page(m_bd, 0, nullptr, nullptr))
++    return;
++  m_player->OnDiscNavResult(nullptr, BD_EVENT_HDMV_PAGE);
++  if (bd_hdmv_waiting_page(m_bd, 0, nullptr, nullptr))
++    KODI::TIME::Sleep(5ms);
++#endif
++}
++
++void CDVDInputStreamBluray::OpenMenuPages(uint32_t upto, bool withPicture)
++{
++#if defined(BD_HDMV_MENU_TIMING)
++  if (!m_bd || !m_menuTiming)
++    return;
++  if (withPicture)
++  {
++    // a button of the page that acts by itself jumps from here: what is queued is let go
++    // (BlurayProgramJump.h)
++    std::unique_lock lock(m_eventLock);
++    m_jump.Asked(std::chrono::steady_clock::now());
++  }
++  bd_hdmv_open_page(m_bd, upto);
++  TakeUserInputEvents();
++#endif
++}
++
++void CDVDInputStreamBluray::CloseEndedMenu()
++{
++  std::unique_lock lock(m_eventLock);
++  {
++    std::unique_lock overlayLock(m_overlayLock);
++    if (!m_menuCloseHeld)
++      return;
++    OverlayClose();
++  }
++  if (std::exchange(m_menuEventHeld, false))
++  {
++    uint32_t open = 0;
++    m_menu = false;
++    m_isInMainMenu = false;
++    m_player->OnDiscNavResult(&open, BD_EVENT_MENU);
++  }
++}
++
+ void CDVDInputStreamBluray::UserInput(bd_vk_key_e vk)
+ {
+   if(m_bd == nullptr || !m_navmode)
+@@ -3459,7 +3586,7 @@ bool CDVDInputStreamBluray::OnMenu()
+   // we can not use this event to track a possible popup menu state since bd-j blu-rays can
+   // toggle the popup menu on their own without firing this event, and if they do this, our
+   // internal tracking state would be wrong. So just process and return.
+-  if (AskDisc([this] { return bd_user_input(m_bd, -1, BD_VK_POPUP) >= 0; }))
++  if (OnPopupMenu())
+   {
+     return true;
+   }
+@@ -3490,6 +3617,33 @@ bool CDVDInputStreamBluray::OnMenu()
+   return true;
+ }
+ 
++bool CDVDInputStreamBluray::OnPopupMenu()
++{
++  return m_bd && m_navmode &&
++         AskDisc([this] { return bd_user_input(m_bd, -1, BD_VK_POPUP) >= 0; });
++}
++
++bool CDVDInputStreamBluray::OnTopMenu()
++{
++  if (!m_bd || !m_navmode)
++    return false;
++  // (as in OnMenu(): with no titles listed, calling it can end playback)
++  const BLURAY_DISC_INFO* discInfo{bd_get_disc_info(m_bd)};
++  return discInfo && discInfo->num_titles > 0 &&
++         AskDisc([this] { return bd_menu_call(m_bd, -1) > 0; });
++}
++
++bool CDVDInputStreamBluray::HasTopMenuBesides()
++{
++  if (!m_bd || !m_navmode || !m_title || m_isInMainMenu)
++    return false;
++  // of HDMV it is known whether the film has a pop-up menu; an application of BD-J takes the key
++  // for its own, and what it does with it is not
++  const BLURAY_DISC_INFO* discInfo{bd_get_disc_info(m_bd)};
++  return discInfo && discInfo->top_menu_supported && discInfo->num_titles > 0 &&
++         m_title != discInfo->top_menu && (m_title->bdj || m_popupMenu);
++}
++
+ bool CDVDInputStreamBluray::IsInMenu()
+ {
+   if(m_bd == nullptr || !m_navmode)
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 8db3186393cf083031113c66e9423ca941620736..3983198a646645606ff5f475c37c2679dfaac70a 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -58,6 +58,12 @@ extern "C"
+ // Hades: the program of a BD-J title pauses the film (1) or goes on (0). pData: const int*; nullptr: a key of the
+ // viewer goes to the disc
+ #define BD_EVENT_BDJ_PAUSE -5
++// Hades: a page of an HDMV menu was read before its picture is shown. pData: const PageRead*
++// (BlurayMenuTime.h); nullptr: the input stream waits inside a read for the pages that it told
++#define BD_EVENT_HDMV_PAGE -6
++// Hades: the menu that is on screen ended with its playlist, whose last pictures are still to be
++// shown (pData: nullptr)
++#define BD_EVENT_HDMV_MENU_END -7
+ 
+ #define HDMV_PID_VIDEO            0x1011
+ #define HDMV_PID_VIDEO_SS         0x1012
+@@ -115,6 +121,9 @@ public:
+   * \return true if the menu is successfully opened, false otherwise
+   */
+   bool OnMenu() override;
++  bool OnTopMenu() override; // (Hades)
++  bool OnPopupMenu() override; // (Hades)
++  bool HasTopMenuBesides() override; // (Hades)
+   void OnBack() override
+   {
+     if(IsInMenu())
+@@ -476,6 +485,16 @@ public:
+   void ReleaseBdjEvents(uint32_t seq);
+   void ReleaseAllBdjEvents();
+ 
++  /*!
++   * \brief Hades: HDMV menu timing (libbluray-9139, BlurayMenuTime.h), the disc's side: open the
++   *        pages that wait, up to this one, and take the menu that ended with its playlist off the
++   *        screen. Player thread.
++   * \param withPicture their pictures are on screen: what a page does by itself is done there, and
++   *        what is queued is past it
++   */
++  void OpenMenuPages(uint32_t upto, bool withPicture);
++  void CloseEndedMenu();
++
+   void SaveCurrentState(const CStreamDetails& details) override;
+   UpdateState UpdateItemFromSavedStates(CFileItem& item, double time, bool& closed) override;
+   void UpdateStack(CFileItem& item) override;
+@@ -600,6 +619,20 @@ protected:
+   bool m_bdjTiming = false;
+   //! Hades: the last held sequence number handed to the player
+   uint32_t m_bdjStampedSeq = 0;
++  //! Hades: HDMV menu timing is on for this disc (navigation mode), and the last page that the
++  //! player was told of
++  bool m_menuTiming = false;
++  uint32_t m_menuPage = 0;
++  //! Hades: the disc is being read for the player: a menu that closes meanwhile may have ended with
++  //! its playlist
++  std::atomic<bool> m_menuReading{false};
++  //! Hades: the menu closed for the disc and stays on screen (HoldMenuClose()), until
++  //! CloseEndedMenu() or the next page
++  std::atomic<bool> m_menuCloseHeld{false};
++  //! Hades: ... and the disc's event of it was not taken (m_eventLock)
++  bool m_menuEventHeld = false;
++  //! Hades: (player thread) ... and the player was told, or it closed after the read
++  bool m_menuEndTold = false;
+   //! Hades: since when Read() waits for the picture to reach what the application waits for
+   std::chrono::steady_clock::time_point m_bdjWaitSince{};
+   //! Hades: what was found for the BD-J titles of the disc when it was opened (none without)
+@@ -653,6 +686,12 @@ protected:
+     void StampBdjPending();
+     //! Hades: Read() waits for the BD-J application: let the player release what was shown
+     void WaitForBdjPresentation();
++    //! Hades: hand the pages of the menu that a read passed to the player, and the end of a menu
++    void TellMenuPages();
++    //! Hades: Read() waits for the pages of the menu that were read: let the player open what is due
++    void WaitForMenuPages();
++    //! Hades: (m_overlayLock held) whether the menu that the disc closes stays on screen for now
++    bool HoldMenuClose();
+     void FreeTitleInfo();
+     void FreeClipInfo();
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp
+index cdc053980b417e05a81a73316d5d166252a8757c..a6e3b6658394aa1d0965d3da54a41fcf589c97ff 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp
+@@ -944,6 +944,19 @@ bool CDVDInputStreamNavigator::OnMenu()
+   return m_dll.dvdnav_menu_call(m_dvdnav, DVD_MENU_Escape) == DVDNAV_STATUS_OK;
+ }
+ 
++bool CDVDInputStreamNavigator::OnTopMenu()
++{
++  // the title menu, that of the whole disc; a DVD with one menu alone has it as the root one
++  return m_dvdnav && (m_dll.dvdnav_menu_call(m_dvdnav, DVD_MENU_Title) == DVDNAV_STATUS_OK ||
++                      m_dll.dvdnav_menu_call(m_dvdnav, DVD_MENU_Root) == DVDNAV_STATUS_OK);
++}
++
++bool CDVDInputStreamNavigator::OnPopupMenu()
++{
++  // a DVD has none over the film: the menu of the title that plays, which goes back to it
++  return m_dvdnav && m_dll.dvdnav_menu_call(m_dvdnav, DVD_MENU_Root) == DVDNAV_STATUS_OK;
++}
++
+ void CDVDInputStreamNavigator::OnBack()
+ {
+   if (m_dvdnav) m_dll.dvdnav_go_up(m_dvdnav);
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h
+index 15f3955c7680e3e8ba5d3c4e6179ad64babe3267..490581eea0ce1823816a35af6534ff3030180bb3 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h
+@@ -80,6 +80,8 @@ public:
+   * \return true if the menu is successfully opened, false otherwise
+   */
+   bool OnMenu() override;
++  bool OnTopMenu() override; // (Hades)
++  bool OnPopupMenu() override; // (Hades)
+ 
+   void OnBack() override;
+   void OnNext() override;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 06349f634387b53d399a3adf7e98a3a1c349fbaf..a2a7986dd801ac0e7fa780211ad4425c9eff82d1 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1406,6 +1406,7 @@ bool CVideoPlayer::OpenInputStream()
+   m_overlayContainer.Clear();
+   // Hades: and what the closed one held for its BD-J application, or showed with no picture
+   m_bdjStamps.clear();
++  m_menuTimes.Clear();
+   m_renderManager.SetDiscMenuWithoutPicture(nullptr);
+   // Hades: and what was measured of its source (SourceRate.h)
+   m_buffering = BufferingState{};
+@@ -2880,6 +2881,9 @@ void CVideoPlayer::PlayLoop()
+     // Hades: what the BD-J application waits for, released as the picture gets there
+     ReleaseBdjPresented(false);
+ 
++    // Hades: the pages of the disc's menu open as their pictures get there
++    OpenDiscMenuPages(false);
++
+     // Hades: a BD-J screen shown with no picture that goes on without video (an audio-only
+     // playlist): its graphics are still drawn by themselves
+     if (m_discMenuOnly && m_CurrentVideo.id < 0)
+@@ -3030,6 +3034,14 @@ void CVideoPlayer::PlayLoop()
+         continue;
+       }
+ 
++      // Hades: the pages of the disc's menu that were read wait for the last pictures of the old
++      // streams, and closing those keeps this thread until they were shown
++      if (!m_dvd.discJump && WaitForDiscMenuPages())
++      {
++        AbortableWait(m_messenger.PrepareMessageWait(), 10ms);
++        continue;
++      }
++
+       // if there is another stream available, reopen demuxer
+       CDVDInputStream::ENextStream next = m_pInputStream->NextStream();
+       if(next == CDVDInputStream::NEXTSTREAM_OPEN)
+@@ -3047,6 +3059,7 @@ void CVideoPlayer::PlayLoop()
+         CloseStream(m_CurrentVideo, !jumped);
+         if (jumped)
+           m_renderManager.DiscardBuffer();
++        m_menuTimes.Reopened(); // (Hades)
+ 
+         m_syncStartPtsWait.reset();
+         m_CurrentAudio.Clear();
+@@ -3547,6 +3560,8 @@ void CVideoPlayer::ProcessAudioData(CDemuxStream* pStream, DemuxPacket* pPacket)
+   CheckStreamChanges(m_CurrentAudio, pStream);
+ 
+   bool checkcont = CheckContinuity(m_CurrentAudio, pPacket);
++  if (pPacket->dts != DVD_NOPTS_VALUE)
++    m_menuTimes.Packet(m_offset_pts); // (Hades)
+   UpdateTimestamps(m_CurrentAudio, pPacket);
+ 
+   if (checkcont && (m_CurrentAudio.avsync == CCurrentStream::AV_SYNC_CHECK))
+@@ -3588,6 +3603,8 @@ void CVideoPlayer::ProcessVideoData(CDemuxStream* pStream, DemuxPacket* pPacket)
+   if( pPacket->iSize != 4) //don't check the EOF_SEQUENCE of stillframes
+   {
+     checkcont = CheckContinuity(m_CurrentVideo, pPacket);
++    if (pPacket->dts != DVD_NOPTS_VALUE)
++      m_menuTimes.Packet(m_offset_pts); // (Hades)
+     UpdateTimestamps(m_CurrentVideo, pPacket);
+   }
+   if (checkcont && (m_CurrentVideo.avsync == CCurrentStream::AV_SYNC_CHECK))
+@@ -6701,6 +6718,80 @@ void CVideoPlayer::ReleaseAllBdjPresented()
+ #endif
+ }
+ 
++KODI::BLURAYMENU::CMenuTimes::Playback CVideoPlayer::DiscMenuPlayback() const
++{
++  using Playback = KODI::BLURAYMENU::CMenuTimes::Playback;
++  if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
++    return Playback::PAUSED;
++  const CCurrentStream& current = m_CurrentVideo.id >= 0 ? m_CurrentVideo : m_CurrentAudio;
++  return current.id >= 0 && current.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
++                 m_caching == CACHESTATE_DONE
++             ? Playback::RUNNING
++             : Playback::STARTING;
++}
++
++void CVideoPlayer::OpenDiscMenuPages(bool waitingInRead)
++{
++  if (m_menuTimes.Empty())
++    return;
++
++  // a read that waits for the pages keeps this thread, and with it a pause, a seek, a stop or another
++  // file: it does not wait then
++  using Playback = KODI::BLURAYMENU::CMenuTimes::Playback;
++  const Playback playback = DiscMenuPlayback();
++  if (waitingInRead &&
++      (playback != Playback::RUNNING || m_messenger.GetPacketCount(CDVDMsg::PLAYER_SETSPEED) > 0 ||
++       m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) > 0 ||
++       m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER) > 0 || OpenFilePending()))
++  {
++    OpenAllDiscMenuPages();
++    return;
++  }
++
++  ApplyDiscMenu(m_menuTimes.Take(m_clock.GetClock(), DVD_SEC_TO_TIME(m_messageQueueTimeSize + 4.0),
++                                 playback, std::chrono::steady_clock::now()),
++                true);
++}
++
++void CVideoPlayer::OpenAllDiscMenuPages()
++{
++  ApplyDiscMenu(m_menuTimes.TakeAll(), false);
++}
++
++void CVideoPlayer::ApplyDiscMenu(const KODI::BLURAYMENU::CMenuTimes::Due& due, bool withPicture)
++{
++#if defined(HAVE_LIBBLURAY)
++  if (!due.open && !due.close)
++    return;
++  const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream);
++  if (!bluray)
++    return;
++  if (due.late)
++    CLog::Log(LOGWARNING, "VideoPlayer: the picture of a page of the disc's menu did not come in "
++                          "{} s: it does not wait any more",
++              KODI::BLURAYMENU::CMenuTimes::LIMIT.count());
++  if (due.open)
++  {
++    CLog::Log(LOGDEBUG, "VideoPlayer: the disc's menu opens, up to page {} of what was read",
++              *due.open);
++    bluray->OpenMenuPages(*due.open, withPicture);
++  }
++  if (due.close)
++    bluray->CloseEndedMenu();
++#endif
++}
++
++bool CVideoPlayer::WaitForDiscMenuPages()
++{
++  if (!m_menuTimes.PageWaits())
++    return false;
++  if (DiscMenuPlayback() != KODI::BLURAYMENU::CMenuTimes::Playback::STARTING)
++    return true;
++  // (the players had their time to start: ShouldWaitForSync())
++  OpenAllDiscMenuPages();
++  return false;
++}
++
+ bool CVideoPlayer::HasVideo() const
+ {
+   // Hades: a BD-J screen with no playlist is shown by the fullscreen video window too
+@@ -8615,6 +8706,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool overC
+   // Hades: what was read and will not be shown: the BD-J application gets what was held for
+   // it now (a seek, a jump), as without presentation timing
+   ReleaseAllBdjPresented();
++  OpenAllDiscMenuPages();
+ 
+   double startpts;
+   if (accurate)
+@@ -8809,6 +8901,19 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+         m_bdjStamps.push_back({stamp, seq});
+       break;
+     }
++    case BD_EVENT_HDMV_PAGE:
++      // Hades: a page of the disc's menu was read, seconds before its picture is shown; or the input
++      // stream waits inside the read for those that it told
++      if (pData)
++        m_menuTimes.Read(*static_cast<const KODI::BLURAYMENU::PageRead*>(pData));
++      else
++        OpenDiscMenuPages(true);
++      break;
++    case BD_EVENT_HDMV_MENU_END:
++      // Hades: the menu on screen ended with its playlist: the last pictures are still to be shown
++      m_menuTimes.Ended(m_CurrentVideo.dts != DVD_NOPTS_VALUE ? m_CurrentVideo.dts
++                                                              : m_CurrentAudio.dts);
++      break;
+     case BD_EVENT_PLAYLIST_STOP:
+       m_dvd.state = DVDSTATE_NORMAL;
+       m_dvd.iDVDStillTime = 0ms;
+@@ -8829,6 +8934,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+         break;
+       CLog::Log(LOGDEBUG, "CVideoPlayer::OnDiscNavResult - the disc jumped: what was queued goes");
+       ReleaseAllBdjPresented();
++      OpenAllDiscMenuPages();
+       m_VideoPlayerAudio->Flush(false);
+       m_VideoPlayerVideo->Flush(false);
+       m_overlayContainer.ClearSubtitles();
+@@ -9181,10 +9287,25 @@ bool CVideoPlayer::OnAction(const CAction &action)
+       break;
+ #endif
+     case ACTION_SHOW_VIDEOMENU:   // start button
++    case ACTION_DISC_TOP_MENU: // (Hades)
++    case ACTION_DISC_POPUP_MENU: // (Hades)
+       {
+         THREAD_ACTION(action);
+         CLog::LogF(LOGDEBUG, "Trying to go to the menu");
+-        if (pMenus->OnMenu())
++        // Hades: one of the two menus of the disc, that has a key and a button of its own: it is
++        // said where the disc does not have it, or does not let it be opened, at this moment
++        const bool top = action.GetID() == ACTION_DISC_TOP_MENU;
++        const bool opened = action.GetID() == ACTION_SHOW_VIDEOMENU ? pMenus->OnMenu()
++                            : top                                   ? pMenus->OnTopMenu()
++                                                                    : pMenus->OnPopupMenu();
++        if (!opened && action.GetID() != ACTION_SHOW_VIDEOMENU &&
++            pMenus->GetSupportedMenuType() != MenuType::NONE)
++          CGUIDialogKaiToast::QueueNotification(
++              CGUIDialogKaiToast::Info,
++              CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(33061),
++              CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(top ? 67561 : 67562),
++              TOAST_DISPLAY_TIME, false);
++        if (opened)
+         {
+           if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
+           {
+@@ -9973,6 +10094,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+           state.time_offset = 0;
+       }
+       state.menuType = pMenu->GetSupportedMenuType();
++      CServiceBroker::GetDataCacheCore().SetDiscTopMenu(pMenu->HasTopMenuBesides()); // (Hades)
+     }
+ 
+     state.canpause = m_pInputStream->CanPause();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index ccd35128bd39d0c16420ba51d9dc94b967a5abad..ec5ae174b62256bb5853f7ac6f4e2aca051e402e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -33,6 +33,7 @@
+ #include "cores/IPlayer.h"
+ #include "cores/MenuType.h"
+ #include "cores/VideoPlayer/DVDDemuxers/BlurayOffsetMetadata.h"
++#include "cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h"
+ #include "cores/VideoPlayer/DVDInputStreams/BlurayPip.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+@@ -751,6 +752,21 @@ protected:
+   void ReleaseBdjPresented(bool waitingInRead);
+   //! Hades: a flush, a seek or a new stream: everything held goes to the application now
+   void ReleaseAllBdjPresented();
++
++  /*!
++   * \brief Hades: HDMV menu timing, the player's side (BlurayMenuTime.h): open the pages of the
++   *        disc's menu whose picture is there, and take a menu that ended off the screen.
++   * \param waitingInRead the input stream waits inside a read for it: where the picture does not
++   *        move, or something is asked of the player, every page opens
++   */
++  void OpenDiscMenuPages(bool waitingInRead);
++  //! Hades: a flush, a seek or a jump: what waits opens, or closes, now
++  void OpenAllDiscMenuPages();
++  void ApplyDiscMenu(const KODI::BLURAYMENU::CMenuTimes::Due& due, bool withPicture);
++  KODI::BLURAYMENU::CMenuTimes::Playback DiscMenuPlayback() const;
++  //! Hades: before the old streams are closed: whether pages still wait for their last pictures
++  bool WaitForDiscMenuPages();
++
+   void CloseDemuxer();
+   void OpenDefaultStreams(bool reset = true);
+   void UpdateHasVideoAudio();
+@@ -1183,6 +1199,9 @@ protected:
+   };
+   std::deque<SBdjStamp> m_bdjStamps;
+ 
++  //! Hades: HDMV menu timing: the pages that were read and wait for their picture. Player thread
++  KODI::BLURAYMENU::CMenuTimes m_menuTimes;
++
+   double m_messageQueueTimeSize{0.0};
+ 
+   /*! Blu-ray 3D: the offset sequence the subtitle stream being shown follows, which is
+diff --git a/xbmc/guilib/guiinfo/GUIInfoLabels.h b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+index 9c8096be22cde37ab790396f2db3568b88113223..eb116c54f1245b5512d6b1f66ca9ee93be88fc59 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoLabels.h
++++ b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+@@ -841,6 +841,7 @@ constexpr uint32_t PLAYER_PROCESS_VIDEO_OUTPUT_EOTF = PLAYER_PROCESS_START + 25;
+ constexpr uint32_t PLAYER_PROCESS_VIDEO_SIDEDATA = PLAYER_PROCESS_START + 26;
+ constexpr uint32_t PLAYER_PROCESS_DISC_COMMENTARY = PLAYER_PROCESS_START + 27;
+ constexpr uint32_t PLAYER_PROCESS_DISC_COMMENTARY_STATE = PLAYER_PROCESS_START + 28;
++constexpr uint32_t PLAYER_PROCESS_DISC_TOP_MENU = PLAYER_PROCESS_START + 29;
+ // Hades: the labels named as in the CoreELEC builds, for skins made for them: one for each
+ // KODI::GUILIB::GUIINFO::COREELEC::Label, FIRST + its value (guilib/guiinfo/CoreELECLabels.h)
+ constexpr uint32_t PLAYER_PROCESS_COREELEC_FIRST = PLAYER_PROCESS_START + 60;
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index af4fa6de2a28698f3fbd32477c59d2ac3adcee3e..a1734f97d5cd82fdc93ffe3c2108832e1efaea44 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -78,7 +78,7 @@ std::string HadesProperty(const char* key)
+ // for each of them
+ static_assert(PLAYER_PROCESS_COREELEC_LAST - PLAYER_PROCESS_COREELEC_FIRST + 1 ==
+               static_cast<uint32_t>(COREELEC::Label::COUNT));
+-static_assert(PLAYER_PROCESS_COREELEC_FIRST > PLAYER_PROCESS_DISC_COMMENTARY_STATE &&
++static_assert(PLAYER_PROCESS_COREELEC_FIRST > PLAYER_PROCESS_DISC_TOP_MENU &&
+               PLAYER_PROCESS_COREELEC_LAST < ADDON_INFOS_START);
+ 
+ std::string Localized(uint32_t text)
+@@ -904,6 +904,9 @@ bool CPlayerGUIInfo::GetBool(bool& value,
+     case PLAYER_PROCESS_VIDEOHWDECODER:
+       value = CServiceBroker::GetDataCacheCore().IsVideoHwDecoder();
+       return true;
++    case PLAYER_PROCESS_DISC_TOP_MENU: // (Hades)
++      value = CServiceBroker::GetDataCacheCore().GetDiscTopMenu();
++      return true;
+ 
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+     // LISTITEM_*
+diff --git a/xbmc/input/actions/ActionIDs.h b/xbmc/input/actions/ActionIDs.h
+index 61ccea17f04e78995f1080a0a1a38d06101b9470..92312cb17541c14e3218549a0db4ad587d3f4ba0 100644
+--- a/xbmc/input/actions/ActionIDs.h
++++ b/xbmc/input/actions/ActionIDs.h
+@@ -506,6 +506,11 @@ constexpr const int ACTION_RESEND_SIGNAL = 295;
+ //! Hades: the picture on a second display at once, or no longer (videoscreen.hadessecondscreen)
+ constexpr const int ACTION_SECOND_SCREEN = 294;
+ 
++//! Hades: the main menu of the disc that plays, and its pop-up menu, each by itself
++//! (ACTION_SHOW_VIDEOMENU opens the pop-up menu where there is one, and the main menu elsewhere)
++constexpr const int ACTION_DISC_TOP_MENU = 293;
++constexpr const int ACTION_DISC_POPUP_MENU = 292;
++
+ // Voice actions
+ constexpr const int ACTION_VOICE_RECOGNIZE = 300;
+ 
+diff --git a/xbmc/input/actions/ActionTranslator.cpp b/xbmc/input/actions/ActionTranslator.cpp
+index 37c38f4caccd3b15e2941ac93b0da8e8b0a5b4f5..26bcd561e0cdc521bc85e242d495ff31dcbca0da 100644
+--- a/xbmc/input/actions/ActionTranslator.cpp
++++ b/xbmc/input/actions/ActionTranslator.cpp
+@@ -229,6 +229,8 @@ constexpr auto ActionMappings = make_map<ActionName, ActionID>({
+     // Hades: ... and shown on a second one at once
+     {"secondscreen", ACTION_SECOND_SCREEN},
+     {"disccommentary", ACTION_DISC_COMMENTARY},
++    {"disctopmenu", ACTION_DISC_TOP_MENU},
++    {"discpopupmenu", ACTION_DISC_POPUP_MENU},
+ 
+     // Tone mapping
+     {"cycletonemapmethod", ACTION_CYCLE_TONEMAP_METHOD},

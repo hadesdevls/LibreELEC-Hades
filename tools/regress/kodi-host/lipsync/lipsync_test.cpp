@@ -4,7 +4,7 @@
 // lipsync_test.cpp: xbmc/utils/LipSync.h of the Kodi tree: the video latency that a display declares in its EDID
 // (the HDMI Vendor-Specific Data Block of a CTA-861 extension, HDMI 1.4b 8.3.2), read from EDIDs written here byte by
 // byte and from real ones (arguments <file>=<progressive video ms>[,<interlaced video ms>], -1 for none), and the
-// choice of "Lip sync with the sound on another output": how much the sound is delayed, and when nothing is.
+// choice of "Lip sync when sound uses another output": how much the sound is delayed, and when nothing is.
 // Prints a line per failed check and ALL PASSED or FAILED (n) last.
 #include "utils/LipSync.h"
 

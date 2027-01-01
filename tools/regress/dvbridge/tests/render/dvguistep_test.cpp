@@ -65,7 +65,8 @@ struct Run
 
 // n frames with GUI elements of a format, drawn at the level the decision asks, each taking the time of that level
 // and late when its lateEvery says (every n-th; 0: none)
-static Run Feed(CDVGuiStep& d, uint64_t format, unsigned int n, const Times& ms, const Lates& late, Pace pace,
+template<class Steps>
+static Run Feed(Steps& d, uint64_t format, unsigned int n, const Times& ms, const Lates& late, Pace pace,
                 int base = 0, unsigned int ladder = SOURCE_FEL, double period = FILM)
 {
   Run run;
@@ -108,6 +109,77 @@ static Run Feed(CDVGuiStep& d, uint64_t format, unsigned int n, const Times& ms,
     std::printf("  run of %u: downs %u ups %u level %d lowest %d highest %d\n", n, run.downs, run.ups, run.level,
                 run.lowest, run.highest);
   return run;
+}
+
+// CDVStepDown, asked as CDVGuiStep is
+struct Plain
+{
+  CDVStepDown d;
+  struct Step : CDVStepDown::Step
+  {
+    int base = 0;
+  };
+  int Level(uint64_t format, int, unsigned int ladder, double) { return d.Draw(format, ladder).level; }
+  void Presented(uint64_t format, int, unsigned int ladder, int level, bool late, Pace pace, double)
+  {
+    d.Presented(format, level, late, pace, ladder);
+  }
+  Step Measured(uint64_t format, int, unsigned int ladder, int level, double ms, double period, Pace pace)
+  {
+    return {d.Measured(format, level, ms, period, pace, false, true, ladder)};
+  }
+  void Restart() { d.Restart(); }
+};
+
+// Scenes that need more work and less. A light one: 0.4 of the heavy one, or 0.6
+template<class Steps>
+static void Scenes(const char* of)
+{
+  const unsigned int W = CDVStepDown::WINDOW, settle = 49;
+  const Times lighter = {20.0, 17.6, 12.0, 12.0}, light = {30.0, 26.4, 18.0, 18.0};
+  std::printf("frames %s\n", of);
+  {
+    // they take turns, a minute and a half each: each time up into a heavy one the wait is longer, so in four hours
+    // of film it goes down a few times and not at every heavy scene. The next video begins anew.
+    Steps d;
+    Feed(d, FEL, settle, VEGA, NONE, Pace::AHEAD);
+    unsigned int downs = 0, last = 0;
+    for (unsigned int scene = 0; scene < 160; ++scene)
+    {
+      const Run r = Feed(d, FEL, 45 * W, scene % 2 ? lighter : VEGA, scene % 2 ? NONE : VEGA_LATE, Pace::AHEAD);
+      downs += r.downs > 0;
+      last = r.downs > 0 ? scene : last;
+    }
+    std::printf("scenes that take turns: down in %u of 80, the last in %u\n", downs, last);
+    Check(downs >= 3 && downs <= 9, "scenes that take turns: down in a few of the 80 heavy ones, not in each");
+    Check(last > 80, "... and they are still told apart late in the film");
+    d.Restart();
+    Feed(d, FEL, settle + 45 * W, VEGA, VEGA_LATE, Pace::AHEAD);
+    const Run r = Feed(d, FEL, 45 * W, lighter, NONE, Pace::AHEAD);
+    Check(r.ups > 0, "... and the next video waits a minute again");
+  }
+  {
+    // the scene changes just as a level is measured, at every place of the two windows that compare two levels: the
+    // levels are not taken for ones that save nothing, and a level for one that does not fit again only where the
+    // change comes with that of the level, a few frames more or less (it was at 109 places of the 192)
+    unsigned int stuckBehind = 0, stuckDown = 0;
+    for (unsigned int at = 0; at < 4 * W; ++at)
+    {
+      Steps d;
+      Feed(d, FEL, settle, VEGA, VEGA_LATE, Pace::AHEAD);
+      Feed(d, FEL, at, VEGA, VEGA_LATE, Pace::AHEAD); // on the way down
+      stuckDown += Feed(d, FEL, 85 * W, light, NONE, Pace::AHEAD).level != 0;
+      Steps e;
+      Feed(e, FEL, settle + 8 * W, VEGA, VEGA_LATE, Pace::AHEAD);
+      Feed(e, FEL, 31 * W, VEGA, NONE, Pace::AHEAD);
+      Feed(e, FEL, at, light, NONE, Pace::AHEAD); // on the way back up
+      stuckBehind += Feed(e, FEL, 150 * W, VEGA, VEGA_LATE, Pace::AHEAD).level != 2;
+    }
+    std::printf("a scene that changes at any of %u places: %u stay down, %u stay behind\n", 4 * W, stuckDown,
+                stuckBehind);
+    Check(stuckDown <= 36, "a lighter scene that begins on the way down: back up in it");
+    Check(stuckBehind == 0, "a heavier one that begins on the way up: down again in it");
+  }
 }
 
 int main()
@@ -241,13 +313,18 @@ int main()
   // --- never a level that is measured to save nothing
   {
     // the levels save nothing, and the frames are behind all the same: level 1 is tried, measured to save nothing,
-    // level 2 is tried (not measured yet), measured to save nothing: back to the base, and there it stays
+    // level 2 is tried (not measured yet), measured to save nothing: back to the base, and there it stays for four
+    // minutes of film. Then it looks once more, as what was found may have been of other scenes, and ever less often.
     CDVGuiStep d;
     const Run r = Feed(d, FEL, settle + 30 * W, FLAT, FLAT_LATE, Pace::AHEAD);
     Check(r.level == 0, "levels that save nothing: back to the base");
     Check(r.lastWhy == Why::NO_GAIN, "... as the fastest measured, the most faithful of those that save nothing");
-    const Run s = Feed(d, FEL, 200 * W, FLAT, FLAT_LATE, Pace::AHEAD);
-    Check(s.downs == 0 && s.level == 0, "... and stays there at that pace");
+    const Run s = Feed(d, FEL, 80 * W, FLAT, FLAT_LATE, Pace::AHEAD);
+    Check(s.downs == 0 && s.level == 0, "... and stays there at that pace for four minutes");
+    const Run again = Feed(d, FEL, 40 * W, FLAT, FLAT_LATE, Pace::AHEAD);
+    Check(again.downs == 2 && again.level == 0, "... looks at each level once more, and is back at the base");
+    const Run more = Feed(d, FEL, 3600 * W, FLAT, FLAT_LATE, Pace::AHEAD);
+    Check(more.downs >= 6 && more.downs <= 10 && more.level == 0, "... and in two hours more a few times");
     // another pace: decided again, by what the levels were measured to take for each other, which is no saving:
     // no level is drawn for nothing
     const Run t = Feed(d, FEL, 30 * W, FLAT, FLAT_LATE, Pace::WAITING);
@@ -310,6 +387,9 @@ int main()
     r = Feed(e, FEL, 25 * W, quick, NONE, Pace::AHEAD);
     Check(r.ups >= 1 && r.downs == 0, "... but after two");
   }
+  // the same for the frames without GUI elements (CDVStepDown), whose rules these are
+  Scenes<CDVGuiStep>("with GUI elements");
+  Scenes<Plain>("without them");
   {
     // up never above the base
     CDVGuiStep d;

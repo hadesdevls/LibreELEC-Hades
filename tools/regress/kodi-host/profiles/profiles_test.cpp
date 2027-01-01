@@ -49,6 +49,9 @@ static std::map<std::string, int> g_now{
     {"videoscreen.hadesdvtrimpasshdr", 1},   {"videoscreen.hadesdvbrighter", 0},
     {"videoscreen.hadesdvsdrcurve", 3},      {"videoscreen.hadesdvbrighterstart", 100},
     {"videoscreen.hadesdvbrighteramount", 100},
+    // (3.1)
+    {"videoscreen.hadesdvblackliftcurve", 0},
+    {"videoscreen.hadesdvtrimbetween", 1},
 };
 static bool Valid(const std::string& id, int value)
 {
@@ -181,8 +184,8 @@ int main()
     for (size_t i = 0; i < P::Settings().size(); ++i)
       all += (i ? "+" : "") + P::Settings()[i] + "=1";
     Need(Reads(all), "a profile of every setting that a profile sets is read");
-    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 50,
-         "a profile sets each of the 50 settings at most once (MAX_SETTINGS)");
+    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 52,
+         "a profile sets each of the 52 settings at most once (MAX_SETTINGS)");
     // (3.0: sixteen profiles with every setting at its longest value, and names of the longest, fit in the text)
     {
       std::vector<P::Profile> most(P::MAX_PROFILES);

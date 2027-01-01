@@ -217,6 +217,17 @@ need(re.search(r'if \(m_usbLook\.Due\(Now\(\)\) && LookForUsb\(\)\)\s*\{\s*pendi
 desc = body(utils, 'DRMOutput Describe(')
 need('output.edid = EdidSum(edid);' in desc, 'Describe() does not read what tells a display from another')
 
+# AMD never releases the port. Only two fresh reads after USB removal can allow recovery.
+need('output.disconnected = connector.IsDisconnected();' in desc and
+     'm_connector->connection == DRM_MODE_DISCONNECTED' in read('drm/DRMConnector.h'),
+     'AMD: an unknown connection could count as disconnected')
+need('if (action && strcmp(action, "remove") == 0)' in wloop and 'm_amdPanel.Removed(' in wloop and
+     'm_amdPanel.Cancel();' in wloop, 'AMD: removal and a later move are not tracked')
+need(0 <= gtp.find('CDRMUtils::LookAtOutputs()') < gtp.find('m_amdPanel.Check(') <
+     gtp.find('facts.amdConfirmed = true;') < gtp.rfind('WhenInUseGone(facts, why)') and
+     'CAmdPanelCheck::Result::STOP' in gtp and 'CAmdPanelCheck::Result::AGAIN' in gtp and
+     '!m_movedTo.name.empty()' in gtp, 'AMD: panel recovery lost its fresh disconnect checks')
+
 for f in fails:
     print('FAIL: ' + f)
 print('HOTPLUG-SRC PASSED' if not fails else 'HOTPLUG-SRC FAILED: %d' % len(fails))

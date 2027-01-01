@@ -1,0 +1,600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:20:49 +0000
+Subject: [PATCH] Web: let a phone that was paired come back
+
+A phone that lost the address of the page had to be paired again. The TV
+can show the code of the address alone, with "Reconnect", which lets in
+only a phone that was paired before, and it says which one came back.
+The TV keeps 16 phones. One more was asked about, accepted and then not
+kept. It is refused before anybody is asked, and both screens say why.
+---
+ .../resources/strings.po                      | 20 +++++++
+ system/hades/overlays/DialogHadesPhone.xml    | 58 ++++++++++++++----
+ system/settings/settings.xml                  |  7 +++
+ xbmc/dialogs/GUIDialogHadesPhone.cpp          | 60 +++++++++++++++++--
+ xbmc/dialogs/GUIDialogHadesPhone.h            |  4 ++
+ xbmc/network/NetworkServices.cpp              |  6 +-
+ xbmc/network/hadesweb/Channel.cpp             | 12 +++-
+ xbmc/network/hadesweb/Channel.h               |  5 ++
+ xbmc/network/hadesweb/HadesWeb.cpp            | 37 ++++++++++++
+ xbmc/network/hadesweb/HadesWeb.h              |  6 ++
+ xbmc/network/hadesweb/Phones.h                |  2 +
+ xbmc/network/hadesweb/Service.h               |  4 ++
+ xbmc/settings/DisplaySettings.cpp             |  3 +-
+ xbmc/settings/Settings.h                      |  1 +
+ 14 files changed, 205 insertions(+), 20 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index d5a1a97b161f3b7c5b48e5835da31c684b8a6b2c..3d058d054647de942ca21185e50830529062eb52 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36443,6 +36443,16 @@ msgctxt "#67441"
+ msgid "It shows the light and the colours of the film over the video, and does not change the picture. It is off now. Turn it on?"
+ msgstr ""
+ 
++#: system/settings/settings.xml system/hades/overlays/DialogHadesPhone.xml
++msgctxt "#67442"
++msgid "Reconnect"
++msgstr ""
++
++#: system/settings/settings.xml system/hades/overlays/DialogHadesPhone.xml
++msgctxt "#67443"
++msgid "Scan the code with the same browser you used before."
++msgstr ""
++
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67444"
+ msgid "Reading held"
+@@ -36453,6 +36463,16 @@ msgctxt "#67452"
+ msgid "OK: hold the reading"
+ msgstr ""
+ 
++#: xbmc/dialogs/GUIDialogHadesPhone.cpp
++msgctxt "#67454"
++msgid "This TV allows up to {0:d} phones, and the list is full. To add another, remove one: Settings > Services > Control > Phones with access"
++msgstr ""
++
++#: xbmc/dialogs/GUIDialogHadesPhone.cpp
++msgctxt "#67455"
++msgid "Show the list"
++msgstr ""
++
+ #. reset the settings of Hades, asked for while something plays
+ #: xbmc/settings/DisplaySettings.cpp
+ msgctxt "#67500"
+diff --git a/system/hades/overlays/DialogHadesPhone.xml b/system/hades/overlays/DialogHadesPhone.xml
+index 7f8849f2d33caef7063e60943ec5f7398bbd4d20..5a7417128882daed905a51dd40c9b304dbe28c6c 100644
+--- a/system/hades/overlays/DialogHadesPhone.xml
++++ b/system/hades/overlays/DialogHadesPhone.xml
+@@ -1,9 +1,9 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <!--
+   Letting a phone in ("Hades in your browser", CGUIDialogHadesPhone), for every skin that has no DialogHadesPhone.xml
+-  of its own, in the coordinates of 1080p. The dialog has the properties stage (wait, code, ask, in, gone, nonet), code
+-  (the picture that a camera reads), address, byname, left, number, title, typed and level, and takes the buttons 10
+-  (close), 11 (another code), 20 (no) and 21 to 24 (yes, with each permission); 20 has the focus when a phone asks.
++  of its own, in the coordinates of 1080p. The dialog has the properties stage (wait, code, reconnect, ask, in, gone, full, nonet), code
++  (the picture that a camera reads), heading, again, address, byname, left, number, title, typed and level, and takes the buttons 10
++  (close), 11 (another code), 12 (reconnect), 20 (no) and 21 to 24 (yes, with each permission); 20 has the focus when a phone asks.
+   Written for Hades: Copyright (C) 2026 Hades. SPDX-License-Identifier: GPL-2.0-or-later
+ -->
+ <window>
+@@ -44,7 +44,7 @@
+ 				<aligny>center</aligny>
+ 			</control>
+ 			<control type="group">
+-				<visible>String.IsEqual(Window.Property(stage),code)</visible>
++				<visible>String.IsEqual(Window.Property(stage),code) | String.IsEqual(Window.Property(stage),reconnect)</visible>
+ 				<animation effect="fade" time="250">Visible</animation>
+ 				<control type="image">
+ 					<left>60</left>
+@@ -66,7 +66,7 @@
+ 					<top>136</top>
+ 					<width>540</width>
+ 					<height>150</height>
+-					<label>$LOCALIZE[66308]</label>
++					<label>$INFO[Window.Property(heading)]</label>
+ 					<font>font32_title</font>
+ 					<textcolor>FFF7F6F2</textcolor>
+ 					<align>left</align>
+@@ -112,6 +112,7 @@
+ 					<top>524</top>
+ 					<width>540</width>
+ 					<height>40</height>
++					<visible>String.IsEqual(Window.Property(stage),code)</visible>
+ 					<label>$INFO[Window.Property(left),$LOCALIZE[66310]  ]</label>
+ 					<font>font13</font>
+ 					<textcolor>FFB4B8C2</textcolor>
+@@ -404,6 +405,22 @@
+ 					<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
+ 				</control>
+ 			</control>
++			<control type="group">
++				<visible>String.IsEqual(Window.Property(stage),full)</visible>
++				<animation effect="fade" time="250">Visible</animation>
++				<control type="textbox">
++					<left>60</left>
++					<top>270</top>
++					<width>1160</width>
++					<height>190</height>
++					<label>$INFO[Window.Property(title)]</label>
++					<font>font32_title</font>
++					<textcolor>FFF7F6F2</textcolor>
++					<align>center</align>
++					<aligny>top</aligny>
++					<autoscroll delay="4000" time="3000" repeat="8000">true</autoscroll>
++				</control>
++			</control>
+ 			<control type="group">
+ 				<visible>String.IsEqual(Window.Property(stage),nonet)</visible>
+ 				<animation effect="fade" time="250">Visible</animation>
+@@ -423,11 +440,28 @@
+ 			<control type="group">
+ 				<visible>!String.IsEqual(Window.Property(stage),ask)</visible>
+ 				<control type="button" id="11">
+-					<left>340</left>
++					<left>240</left>
+ 					<top>710</top>
+-					<width>290</width>
++					<width>390</width>
++					<height>74</height>
++					<label>$INFO[Window.Property(again)]</label>
++					<font>font13</font>
++					<textcolor>FFF7F6F2</textcolor>
++					<focusedcolor>FF0B0B0D</focusedcolor>
++					<align>center</align>
++					<aligny>center</aligny>
++					<texturefocus border="37" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r37.png</texturefocus>
++					<texturenofocus border="37" colordiffuse="1FFFFFFF">special://xbmc/system/hades/shapes/r37.png</texturenofocus>
++					<onright>10</onright>
++					<onleft>10</onleft>
++					<visible>String.IsEqual(Window.Property(stage),gone) | String.IsEqual(Window.Property(stage),full) | String.IsEqual(Window.Property(stage),reconnect)</visible>
++				</control>
++				<control type="button" id="12">
++					<left>540</left>
++					<top>710</top>
++					<width>370</width>
+ 					<height>74</height>
+-					<label>$LOCALIZE[66327]</label>
++					<label>$LOCALIZE[67442]</label>
+ 					<font>font13</font>
+ 					<textcolor>FFF7F6F2</textcolor>
+ 					<focusedcolor>FF0B0B0D</focusedcolor>
+@@ -437,7 +471,7 @@
+ 					<texturenofocus border="37" colordiffuse="1FFFFFFF">special://xbmc/system/hades/shapes/r37.png</texturenofocus>
+ 					<onright>10</onright>
+ 					<onleft>10</onleft>
+-					<visible>String.IsEqual(Window.Property(stage),gone)</visible>
++					<visible>String.IsEqual(Window.Property(stage),code)</visible>
+ 				</control>
+ 				<control type="button" id="10">
+ 					<left>650</left>
+@@ -452,8 +486,10 @@
+ 					<aligny>center</aligny>
+ 					<texturefocus border="37" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r37.png</texturefocus>
+ 					<texturenofocus border="37" colordiffuse="1FFFFFFF">special://xbmc/system/hades/shapes/r37.png</texturenofocus>
+-					<onleft>11</onleft>
+-					<onright>11</onright>
++					<onleft condition="String.IsEqual(Window.Property(stage),code)">12</onleft>
++					<onleft condition="!String.IsEqual(Window.Property(stage),code)">11</onleft>
++					<onright condition="String.IsEqual(Window.Property(stage),code)">12</onright>
++					<onright condition="!String.IsEqual(Window.Property(stage),code)">11</onright>
+ 					<animation effect="slide" end="280,0" time="0" condition="String.IsEqual(Window.Property(stage),code)">Conditional</animation>
+ 					<animation effect="slide" end="-155,0" time="0" condition="String.IsEqual(Window.Property(stage),in) | String.IsEqual(Window.Property(stage),nonet) | String.IsEqual(Window.Property(stage),wait)">Conditional</animation>
+ 				</control>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 82924e8a370de7bd901541e246cb2e45fb2c46d5..193aa9fce0b910dbaa604b5a65f0c7c7258fb8f6 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3036,6 +3036,13 @@
+           </dependencies>
+           <control type="button" format="action" />
+         </setting>
++        <setting id="services.hadeswebreconnect" parent="services.hadesweb" type="action" label="67442" help="67443">
++          <level>0</level>
++          <dependencies>
++            <dependency type="enable" setting="services.hadesweb">true</dependency>
++          </dependencies>
++          <control type="button" format="action" />
++        </setting>
+         <setting id="services.hadeswebphones" parent="services.hadesweb" type="action" label="66304" help="66305">
+           <level>0</level>
+           <dependencies>
+diff --git a/xbmc/dialogs/GUIDialogHadesPhone.cpp b/xbmc/dialogs/GUIDialogHadesPhone.cpp
+index b47aac70939bb2915288bb4dd95bd5e565d737b3..ce4931f8ca85bf23b90e58a6cad997b7f3d0e2f5 100644
+--- a/xbmc/dialogs/GUIDialogHadesPhone.cpp
++++ b/xbmc/dialogs/GUIDialogHadesPhone.cpp
+@@ -42,6 +42,7 @@ namespace
+ {
+ constexpr int BUTTON_CLOSE = 10;
+ constexpr int BUTTON_AGAIN = 11;
++constexpr int BUTTON_RECONNECT = 12;
+ constexpr int BUTTON_NO = 20;
+ constexpr int BUTTON_LEVEL = 20; //!< and the number of the permission
+ 
+@@ -92,6 +93,12 @@ CGUIDialogHadesPhone::CGUIDialogHadesPhone()
+   m_loadType = LOAD_EVERY_TIME;
+ }
+ 
++void CGUIDialogHadesPhone::OpenForPhone(bool reconnect)
++{
++  m_reconnect = reconnect;
++  Open();
++}
++
+ void CGUIDialogHadesPhone::OnInitWindow()
+ {
+   Begin();
+@@ -102,6 +109,7 @@ void CGUIDialogHadesPhone::OnDeinitWindow(int nextWindowID)
+ {
+   CHadesWeb::Get().CloseWindow();
+   RemoveCode();
++  m_reconnect = false;
+   CGUIDialogHadesOverlay::OnDeinitWindow(nextWindowID);
+ }
+ 
+@@ -111,10 +119,28 @@ void CGUIDialogHadesPhone::Begin()
+   m_left = -1;
+   RemoveCode();
+   m_address = CHadesWeb::Address();
++  SetProperty("heading", CVariant{Text(m_reconnect ? 67443 : 66308)});
++  SetProperty("again", CVariant{Text(m_reconnect ? 66302 : 66327)});
++  if (!m_address.empty())
++  {
++    SetProperty("address", CVariant{m_address.substr(7)});
++    const std::string byName = CHadesWeb::AddressByName();
++    SetProperty("byname", CVariant{byName.empty() ? "" : byName.substr(7)});
++  }
+   m_looked = CHadesWeb::Clock();
+   SetProperty("stage", CVariant{m_address.empty() ? "nonet" : "wait"});
+   if (m_address.empty())
+     CHadesWeb::Get().CloseWindow(); // (a code that was there is of an address that is gone)
++  else if (m_reconnect)
++  {
++    CHadesWeb::Get().Reconnect();
++    // Keep the origin used by the pairing code. The fragment is a local instruction to
++    // the page, not an invitation. A browser without a saved key cannot enroll here.
++    m_code = SaveCode(m_address + "/#reconnect");
++    SetProperty("code", CVariant{m_code});
++    SetProperty("stage", CVariant{"reconnect"});
++    Focus(BUTTON_CLOSE);
++  }
+   else
+     CHadesWeb::Get().OpenWindow();
+ }
+@@ -126,7 +152,8 @@ void CGUIDialogHadesPhone::Begin()
+ void CGUIDialogHadesPhone::LookAtTheNetwork()
+ {
+   const std::string stage = GetProperty("stage").asString();
+-  if (stage != "nonet" && stage != "code")
++  // (once a phone is in, what the window says is of no address)
++  if (stage != "nonet" && stage != "code" && stage != "reconnect")
+     return;
+   const int64_t now = CHadesWeb::Clock();
+   if (now - m_looked < 1000)
+@@ -154,7 +181,17 @@ void CGUIDialogHadesPhone::FrameMove()
+ {
+   // (only while it is open)
+   LookAtTheNetwork();
+-  if (GetProperty("stage").asString() != "nonet")
++  if (m_reconnect)
++  {
++    if (!CHadesWeb::Get().Running())
++      Close();
++    else if (CHadesWeb::Get().Now().stage == Stage::IN)
++    {
++      RemoveCode();
++      Show();
++    }
++  }
++  else if (GetProperty("stage").asString() != "nonet")
+     Show();
+   CGUIDialogHadesOverlay::FrameMove();
+ }
+@@ -189,8 +226,6 @@ void CGUIDialogHadesPhone::Show()
+       RemoveCode();
+       m_code = SaveCode(now.link);
+       SetProperty("code", CVariant{m_code});
+-      SetProperty("address", CVariant{m_address.substr(7)});
+-      SetProperty("byname", CVariant{CHadesWeb::AddressByName().empty() ? "" : CHadesWeb::AddressByName().substr(7)});
+       SetProperty("stage", CVariant{"code"});
+       Focus(BUTTON_CLOSE);
+       break;
+@@ -213,6 +248,13 @@ void CGUIDialogHadesPhone::Show()
+       SetProperty("stage", CVariant{"gone"});
+       Focus(BUTTON_AGAIN);
+       break;
++    case Stage::FULL:
++      RemoveCode();
++      SetProperty("title", CVariant{StringUtils::Format(Text(67454), static_cast<int>(CPhones::MOST))});
++      SetProperty("again", CVariant{Text(67455)});
++      SetProperty("stage", CVariant{"full"});
++      Focus(BUTTON_AGAIN);
++      break;
+     case Stage::CLOSED:
+       // (what was there before the window was opened; else it was closed, or Hades in the browser was turned off)
+       if (!first)
+@@ -231,8 +273,16 @@ bool CGUIDialogHadesPhone::OnMessage(CGUIMessage& message)
+       Close();
+       return true;
+     }
+-    if (button == BUTTON_AGAIN)
++    // (the list, where one can be taken away)
++    if (button == BUTTON_AGAIN && GetProperty("stage").asString() == "full")
++    {
++      Close(true);
++      ShowPhones();
++      return true;
++    }
++    if (button == BUTTON_AGAIN || button == BUTTON_RECONNECT)
+     {
++      m_reconnect = button == BUTTON_RECONNECT;
+       Begin();
+       return true;
+     }
+diff --git a/xbmc/dialogs/GUIDialogHadesPhone.h b/xbmc/dialogs/GUIDialogHadesPhone.h
+index 197e5d446d0e9cc8315c60ba4b112b3f955e3852..11d58b5b8c948880abc2f3092e85bde603803ffd 100644
+--- a/xbmc/dialogs/GUIDialogHadesPhone.h
++++ b/xbmc/dialogs/GUIDialogHadesPhone.h
+@@ -24,6 +24,9 @@ class CGUIDialogHadesPhone : public CGUIDialogHadesOverlay
+ public:
+   CGUIDialogHadesPhone();
+ 
++  //! A returning browser needs only the address. Do not open enrollment for it.
++  void OpenForPhone(bool reconnect);
++
+   bool OnMessage(CGUIMessage& message) override;
+   void FrameMove() override;
+ 
+@@ -41,6 +44,7 @@ private:
+   void Focus(int control);
+   void RemoveCode();
+ 
++  bool m_reconnect{false};
+   int m_serial{-1};
+   int64_t m_left{-1};
+   int64_t m_looked{0}; //!< when the network was looked at last, on CHadesWeb::Clock()
+diff --git a/xbmc/network/NetworkServices.cpp b/xbmc/network/NetworkServices.cpp
+index e0b6f34f824ada846eaf6d19f2a5e0509f103cad..d17112701070f134ccad19968f4b81ce17ae7d57 100644
+--- a/xbmc/network/NetworkServices.cpp
++++ b/xbmc/network/NetworkServices.cpp
+@@ -141,6 +141,7 @@ CNetworkServices::CNetworkServices()
+              CSettings::SETTING_SERVICES_UPNPCONTROLLER,
+              CSettings::SETTING_SERVICES_HADESWEB,
+              CSettings::SETTING_SERVICES_HADESWEBADD,
++             CSettings::SETTING_SERVICES_HADESWEBRECONNECT,
+              CSettings::SETTING_SERVICES_HADESWEBPHONES,
+              CSettings::SETTING_SERVICES_ESENABLED,
+              CSettings::SETTING_SERVICES_ESPORT,
+@@ -565,11 +566,12 @@ bool CNetworkServices::OnSettingUpdate(const std::shared_ptr<CSetting>& setting,
+ void CNetworkServices::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
+ {
+ #ifdef HAVE_DVBRIDGE
+-  if (setting && setting->GetId() == CSettings::SETTING_SERVICES_HADESWEBADD)
++  const bool reconnect = setting && setting->GetId() == CSettings::SETTING_SERVICES_HADESWEBRECONNECT;
++  if (reconnect || (setting && setting->GetId() == CSettings::SETTING_SERVICES_HADESWEBADD))
+   {
+     if (auto* dialog =
+             CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogHadesPhone>(WINDOW_DIALOG_HADES_PHONE))
+-      dialog->Open();
++      dialog->OpenForPhone(reconnect);
+   }
+   else if (setting && setting->GetId() == CSettings::SETTING_SERVICES_HADESWEBPHONES)
+     CGUIDialogHadesPhone::ShowPhones();
+diff --git a/xbmc/network/hadesweb/Channel.cpp b/xbmc/network/hadesweb/Channel.cpp
+index 4fc8715ee79e5c532d3bf94b81e7ecaa2c57fc30..c89aaedb3bceba8c7a314f08ede6cd3f68a9addf 100644
+--- a/xbmc/network/hadesweb/Channel.cpp
++++ b/xbmc/network/hadesweb/Channel.cpp
+@@ -307,7 +307,8 @@ CChannel::Session* CChannel::Opened(View box, uint8_t type, Bytes& plain, int64_
+     return nullptr;
+   session->in = n + 1;
+   session->used = now;
+-  if (!session->proved)
++  const bool first = !session->proved;
++  if (first)
+   {
+     session->proved = true;
+     // now that it is the phone itself: its sessions of before, but the last one, go
+@@ -341,6 +342,8 @@ CChannel::Session* CChannel::Opened(View box, uint8_t type, Bytes& plain, int64_
+     }
+     if (m_phones.Used(session->phone, m_host.Time()))
+       m_host.PhonesChanged();
++    if (first)
++      m_host.CameIn(*phone);
+   }
+   return session;
+ }
+@@ -801,6 +804,13 @@ void CChannel::Name(uint32_t exchange, View box, int64_t now)
+   if (!meeting.handshake->Read(box.subspan(sid.size()), name) || name.size() > MOST_NAME ||
+       !(keys = meeting.handshake->Split()))
+     return Refuse(exchange, Refusal::FORM);
++  // (known by now for the phone that it is, so one that is in may ask again. Else a yes at the TV could not be kept)
++  if (!m_window->byKey && !m_phones.HasRoom(meeting.handshake->Remote()))
++  {
++    CloseWindow();
++    m_host.NoRoom();
++    return Refuse(exchange, Refusal::FULL);
++  }
+   Key commitment{};
+   Key nonce{};
+   if (!CRYPTO::Random(nonce) || !Commitment(keys->hash, nonce, commitment))
+diff --git a/xbmc/network/hadesweb/Channel.h b/xbmc/network/hadesweb/Channel.h
+index 30bd80e721bfd9fee6e2722276d867dbc63947dc..656f27a4801106f3a7fa167e378e08e6a3b01637 100644
+--- a/xbmc/network/hadesweb/Channel.h
++++ b/xbmc/network/hadesweb/Channel.h
+@@ -69,6 +69,7 @@ enum class Refusal : uint8_t
+   BUSY = 3,
+   FORM = 4, //!< it is not a message of these
+   SESSION = 5, //!< a session that there is not (any longer): say hello again
++  FULL = 6, //!< as many phones are let in as there may be
+ };
+ 
+ //! A phone that asks to be let in
+@@ -93,6 +94,10 @@ public:
+   virtual void Ask(const Candidate& candidate) = 0;
+   //! The phone that was asked about is not there any more
+   virtual void CandidateGone() = 0;
++  //! A phone that is known already came in, with its key
++  virtual void CameIn(const Phone& /* phone */) {}
++  //! \brief One asked to be let in and there is no place for it: the window is closed, and nobody is asked
++  virtual void NoRoom() {}
+   //! The phones changed: to be saved
+   virtual void PhonesChanged() = 0;
+   //! The time, in seconds since 1970, and when the video that plays began (0: none)
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index dc266802a86b5f83a7feb21a9d4f7feec915476e..8db4f2f41011e60e78d63e2b6c908a2b895baac2 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -439,11 +439,22 @@ void CHadesWeb::OpenWindow()
+       });
+ }
+ 
++void CHadesWeb::Reconnect()
++{
++  CloseWindow();
++  {
++    const std::lock_guard lock(m_mutex);
++    m_meeting.known = true;
++  }
++  m_service.Come();
++}
++
+ void CHadesWeb::CloseWindow()
+ {
+   m_service.Run([](CChannel& channel, int64_t) { channel.CloseWindow(); });
+   const std::lock_guard lock(m_mutex);
+   m_meeting.stage = Meeting::Stage::CLOSED;
++  m_meeting.known = false;
+   m_meeting.link.clear();
+   ++m_meeting.serial;
+ }
+@@ -493,6 +504,32 @@ void CHadesWeb::CandidateGone()
+   ++m_meeting.serial;
+ }
+ 
++void CHadesWeb::NoRoom()
++{
++  const std::lock_guard lock(m_mutex);
++  m_meeting.stage = Meeting::Stage::FULL;
++  m_meeting.who = {};
++  m_meeting.link.clear();
++  ++m_meeting.serial;
++}
++
++/*!
++ * \brief What the TV says while it shows how to connect again: which phone is in. Else its window would stay in front, and
++ *        the phone, that is in, could do nothing there (PutAwayNotice()).
++ */
++void CHadesWeb::CameIn(const Phone& phone)
++{
++  const std::lock_guard lock(m_mutex);
++  if (!m_meeting.known)
++    return;
++  m_meeting.known = false;
++  m_meeting.stage = Meeting::Stage::IN;
++  m_meeting.who = {};
++  m_meeting.who.name = phone.name;
++  m_meeting.level = phone.level;
++  ++m_meeting.serial;
++}
++
+ void CHadesWeb::Settle()
+ {
+   if (!Running())
+diff --git a/xbmc/network/hadesweb/HadesWeb.h b/xbmc/network/hadesweb/HadesWeb.h
+index 8dea6a9c8a1edd13138e74a0ea9bf3223eda7ef6..18d89668ada1900d2c0dd5ea0887ccc603acca97 100644
+--- a/xbmc/network/hadesweb/HadesWeb.h
++++ b/xbmc/network/hadesweb/HadesWeb.h
+@@ -50,6 +50,7 @@ public:
+       ASKS, //!< a phone asks: who
+       IN, //!< it was let in, with level
+       GONE, //!< it went away, or nobody came in time
++      FULL, //!< there is no place for the one that came
+     };
+     Stage stage{Stage::CLOSED};
+     std::string link; //!< what the code says
+@@ -57,9 +58,12 @@ public:
+     HADESWEB::Candidate who;
+     HADESWEB::Level level{HADESWEB::Level::GUEST};
+     int serial{0}; //!< it changed
++    bool known{false}; //!< the TV waits for a phone that is known: Reconnect()
+   };
+   void OpenWindow();
+   void CloseWindow();
++  //! Make the page available now, without accepting a new phone.
++  void Reconnect();
+   void Answer(std::optional<HADESWEB::Level> level);
+   Meeting Now() const;
+ 
+@@ -94,6 +98,8 @@ private:
+   void Carry(uint64_t ticket, HADESWEB::Level level, const HADESWEB::Order& order) override;
+   void Ask(const HADESWEB::Candidate& candidate) override;
+   void CandidateGone() override;
++  void CameIn(const HADESWEB::Phone& phone) override;
++  void NoRoom() override;
+   void Save(const std::string& phones) override;
+   int64_t Time() override;
+   int64_t Watching() override { return m_watching; }
+diff --git a/xbmc/network/hadesweb/Phones.h b/xbmc/network/hadesweb/Phones.h
+index 5bcb1658b3f00b56603a9c33731e172ff7b377c5..f2f4f939f0a19ea96de85fcaadc48245fef95332 100644
+--- a/xbmc/network/hadesweb/Phones.h
++++ b/xbmc/network/hadesweb/Phones.h
+@@ -109,6 +109,8 @@ public:
+   const KeyPair& Own() const { return m_own; }
+ 
+   const std::vector<Phone>& All() const { return m_phones; }
++  //! \brief Add() of it would find a place: it has one, or there is one left
++  bool HasRoom(const Key& pub) const { return m_phones.size() < MOST || Find(IdOf(pub)); }
+   const Phone* Find(const PhoneId& id) const;
+   //! A phone let in: the one with that key again, if there is one. \return false: there are too many
+   bool Add(const Key& pub, std::string_view name, Level level, int64_t now);
+diff --git a/xbmc/network/hadesweb/Service.h b/xbmc/network/hadesweb/Service.h
+index 1ccf9cdcc40fa043576b7da83c42760a190ec96b..a6e57555825e996bb4f03278ab89ec747974b9f5 100644
+--- a/xbmc/network/hadesweb/Service.h
++++ b/xbmc/network/hadesweb/Service.h
+@@ -36,6 +36,8 @@ public:
+   virtual void Carry(uint64_t ticket, Level level, const Order& order) = 0;
+   virtual void Ask(const Candidate& candidate) = 0;
+   virtual void CandidateGone() = 0;
++  virtual void CameIn(const Phone& /* phone */) {}
++  virtual void NoRoom() {}
+   //! The phones, as CPhones::Read() takes them
+   virtual void Save(const std::string& phones) = 0;
+   virtual int64_t Time() = 0;
+@@ -117,6 +119,8 @@ private:
+   void Carry(uint64_t ticket, Level level, const Order& order) override;
+   void Ask(const Candidate& candidate) override { m_app.Ask(candidate); }
+   void CandidateGone() override { m_app.CandidateGone(); }
++  void CameIn(const Phone& phone) override { m_app.CameIn(phone); }
++  void NoRoom() override { m_app.NoRoom(); }
+   void PhonesChanged() override { m_save = true; }
+   int64_t Time() override { return m_app.Time(); }
+   int64_t Watching() override { return m_app.Watching(); }
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 80b0e9de6972b46d5d6fb082623dbd0e1278fd43..dfdcde77adc44afe1e1f4ae8c850e13549009d84 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -668,8 +668,9 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     "videoscreen.hadesprofilesedit",
+     // (one peak brightness copied to another setting: an action)
+     "videoscreen.hadespeakcopy",
+-    // (letting in a phone, and those that were let in: actions)
++    // (letting a phone in, reconnecting and managing phones: actions)
+     "services.hadeswebadd",
++    "services.hadeswebreconnect",
+     "services.hadeswebphones",
+     // (the settings of LibreELEC are in its own add-on, with its own reset)
+ };
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 088f3b27c96cde9bbb4eb15147bc30a9a676ddc1..1b3ac69f4a424871a126e6266322c3ef26c46bdd 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -426,6 +426,7 @@ public:
+   // Hades: the page in a phone's browser (CHadesWeb)
+   static constexpr auto SETTING_SERVICES_HADESWEB = "services.hadesweb";
+   static constexpr auto SETTING_SERVICES_HADESWEBADD = "services.hadeswebadd";
++  static constexpr auto SETTING_SERVICES_HADESWEBRECONNECT = "services.hadeswebreconnect";
+   static constexpr auto SETTING_SERVICES_HADESWEBPHONES = "services.hadeswebphones";
+   static constexpr auto SETTING_SERVICES_ESENABLED = "services.esenabled";
+   static constexpr auto SETTING_SERVICES_ESPORT = "services.esport";

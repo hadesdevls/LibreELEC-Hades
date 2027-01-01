@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
-"""The clip of the A/B comparison of native Dolby Vision in "Check this setup" (hades-check-ab-dv81.mkv): the
+"""The clip of the A/B comparison of native Dolby Vision in "Check picture and sound" (hades-check-ab-dv81.mkv): the
 picture where what Hades sends by default and what licensed players send can look different on a TV, and
 where the TV's own player (the clip played from a USB drive) is the reference.
 

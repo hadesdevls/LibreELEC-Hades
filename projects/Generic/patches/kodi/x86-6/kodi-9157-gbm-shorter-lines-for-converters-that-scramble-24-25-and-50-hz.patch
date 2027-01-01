@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:51:49 +0000
+Subject: [PATCH] GBM: shorter lines for converters that scramble 24, 25 and 50
+ Hz
+
+Some DisplayPort to HDMI converters, such as the one inside a Mac mini
+of 2018, show 30 and 60 Hz well and scramble 24, 25 and 50 Hz. "Fix a
+scrambled picture at 24, 25 and 50 Hz", an expert setting that is off by
+default, sends the same picture at the same rate with shorter lines.
+Native Dolby Vision keeps the mode that the display announces. It was
+tried in a virtual machine, and not yet with such a converter.
+---
+ .../resources/strings.po                      |  12 ++
+ system/settings/settings.xml                  |  18 +++
+ xbmc/network/hadesweb/SettingsList.h          |   1 +
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/HadesSafeSignal.h               |   1 +
+ xbmc/settings/SettingConditions.cpp           |  10 ++
+ xbmc/settings/Settings.h                      |   2 +
+ xbmc/windowing/WinSystem.h                    |   3 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |   3 +
+ xbmc/windowing/gbm/WinSystemGbm.h             |   4 +
+ xbmc/windowing/gbm/drm/CMakeLists.txt         |   1 +
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  60 +++++++++-
+ xbmc/windowing/gbm/drm/DRMAtomic.h            |  12 +-
+ xbmc/windowing/gbm/drm/ShorterLines.h         | 103 ++++++++++++++++++
+ 14 files changed, 227 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/drm/ShorterLines.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index cd046270c120547b96b64dbc039926ad8cb40eb9..e9781617fb56a48ba0d4358cac09fdd7aab181af 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32316,6 +32316,18 @@ msgctxt "#66267"
+ msgid "After you shut down from Hades, the PC starts Hades once more and asks again. The boot order of the PC stays as it is."
+ msgstr ""
+ 
++#. Hades (3.1): setting videoscreen.hadesshorterlines
++#: system/settings/settings.xml
++msgctxt "#66268"
++msgid "Fix a scrambled picture at 24, 25 and 50 Hz"
++msgstr ""
++
++#. Hades (3.1): help of #66268
++#: system/settings/settings.xml
++msgctxt "#66269"
++msgid "For a display behind a DisplayPort to HDMI adapter, whether a cable or one inside the PC (a Mac mini, some mini PCs), that shows 30 and 60 Hz well but scrambles 24, 25 or 50 Hz.[CR]Off (the default): every mode is sent as the display announces it.[CR]On: those rates are sent with the same picture and the same frames per second, but with shorter lines, which these adapters accept. It applies from the next video or change of mode. Native Dolby Vision is always sent as announced.[CR]If the display shows nothing with this on, turn it off."
++msgstr ""
++
+ #. Hades (3.1): asked over the first SDR video that goes out in Dolby Vision by itself; its title is #60430; {0}: 15
+ #: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+ msgctxt "#66280"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 6e59dd7db2c980b769712a821e51127f126c93d2..0b37f8f38d3212d0015d7197b9eb3da78ea13b00 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4247,6 +4247,24 @@
+           <default>false</default>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades: the modes of 24, 25 and 50 Hz with the line of 30 and 60 Hz, for an adapter from
++             DisplayPort to HDMI that scrambles them (windowing/gbm/drm/ShorterLines.h) -->
++        <setting id="videoscreen.hadesshorterlines" type="boolean" label="66268" help="66269">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>3</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="visible">
++              <condition on="property" name="supportsshorterlines" />
++            </dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
+       </group>
+       <group id="4" label="14232">
+         <setting id="videoscreen.stereoscopicmode" type="integer" label="36500" help="36539">
+diff --git a/xbmc/network/hadesweb/SettingsList.h b/xbmc/network/hadesweb/SettingsList.h
+index 376f5d5266f6377af89444e02fe40c10b9836486..5f11091aac04dfd3e7e14b3262bc8958430b4cc3 100644
+--- a/xbmc/network/hadesweb/SettingsList.h
++++ b/xbmc/network/hadesweb/SettingsList.h
+@@ -43,6 +43,7 @@ inline constexpr std::array MAY_GO_BLACK{
+     std::string_view{"videoscreen.screenmode"},
+     std::string_view{"videoscreen.whitelist"},
+     std::string_view{"videoscreen.hadestry48hz"},
++    std::string_view{"videoscreen.hadesshorterlines"},
+     std::string_view{"videoscreen.hadeshdmivrr"},
+     std::string_view{"videoscreen.hadesvrrvideomode"},
+     std::string_view{"videoscreen.hadesamdhdr10plusvrr"},
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index d442e00240968b7c19d6c656151f93c34034b04c..847fcf9b1656136e57c1f750f2edc3bc88173107 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -437,6 +437,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeswholemultiple",
+     "videoscreen.hadesdisplaywait", // (that of the display that is connected)
+     "videoscreen.hadestry48hz",
++    "videoscreen.hadesshorterlines",
+     "videoscreen.hades3doutput",
+     "videoscreen.hades3dlines", // (asked again)
+     "videoscreen.hades3dcolour",
+diff --git a/xbmc/settings/HadesSafeSignal.h b/xbmc/settings/HadesSafeSignal.h
+index dad1732957a9d7972f88850affc86377e655f7af..e5cb243fceb007253fdd12b0c872e0c3d4d05872 100644
+--- a/xbmc/settings/HadesSafeSignal.h
++++ b/xbmc/settings/HadesSafeSignal.h
+@@ -81,6 +81,7 @@ inline constexpr std::array VALUES{
+     Value{"videoscreen.hadescolorformat", "1"},
+     Value{"videoscreen.hadessdrbt2020", "false"},
+     Value{"videoscreen.hadestry48hz", "false"},
++    Value{"videoscreen.hadesshorterlines", "false"},
+     Value{"videoscreen.whitelist", ""},
+     // (a film does not take the screen to another mode either)
+     Value{"videoplayer.hadesadjustresolution", "false"},
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index b07fab2998a290c45707ab03883082898d7ab06f..2ee1d5e9096d6d32030af57b491623441da54d66 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -294,6 +294,15 @@ bool SupportsDVConverterChoice(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsDVConverterChoice();
+ }
+ 
++// Hades: the setting of shorter lines, on a DisplayPort output
++bool SupportsShorterLinesChoice(const std::string& /*condition*/,
++                                const std::string& /*value*/,
++                                const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsShorterLinesChoice();
++}
++
+ // Hades: the settings of the kernel options of the boot menus, where the connector of the output
+ // names them (HADES_BOOT_OPTION: windowing/gbm/drm/BootOption.h)
+ bool OffersBootOptionHdrGmp(const std::string& /*condition*/,
+@@ -762,6 +771,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("supportsgpuclockhold", SupportsGpuClockHold);
+   m_complexConditions.try_emplace("supportsdvhdmi14b", SupportsDVHdmi14bChoice);
+   m_complexConditions.try_emplace("supportsdvconverter", SupportsDVConverterChoice);
++  m_complexConditions.try_emplace("supportsshorterlines", SupportsShorterLinesChoice);
+   m_complexConditions.try_emplace("offershdrgmp", OffersBootOptionHdrGmp);
+   m_complexConditions.try_emplace("offersdvdce", OffersBootOptionDVDce);
+   m_complexConditions.try_emplace("offerspconaudio", OffersBootOptionPconAudio);
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 25c7947fe1e518cc83a299beccf381711b91be10..e962fbe80b6276f5872eac5450d4544a33d24c58 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -605,6 +605,8 @@ public:
+       "videoscreen.hadesdvconvertertest";
+   //! Hades (2.0): "Try 48 Hz on this display": windowing/Mode48Trial.h
+   static constexpr auto SETTING_VIDEOSCREEN_HADESTRY48HZ = "videoscreen.hadestry48hz";
++  //! Hades (3.1): shorter lines at 24, 25 and 50 Hz: windowing/gbm/drm/ShorterLines.h
++  static constexpr auto SETTING_VIDEOSCREEN_HADESSHORTERLINES = "videoscreen.hadesshorterlines";
+   //! Hades: the kernel options of the boot menus (windowing/gbm/drm/BootOption.h)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDRGMP = "videoscreen.hadeshdrgmp";
+   //! Hades: ... and the displays that its questions were answered for (never shown)
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index c12e05b94a4d33f9671cfc026f3c474c11c8be7f..a039976977ee0d05d6f838333399d5cd9a1e4845 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -230,6 +230,9 @@ public:
+   //! \brief Hades: the output is a DisplayPort connector that can carry Dolby Vision through the
+   //! converter of its board (DVBRIDGE_DV_CONVERTER): the setting for it is shown.
+   virtual bool SupportsDVConverterChoice() const { return false; }
++  //! \brief Hades: the output is a DisplayPort connector, behind which there may be an adapter to
++  //! HDMI that loses its place in long lines: the setting for shorter ones is shown.
++  virtual bool SupportsShorterLinesChoice() const { return false; }
+   //! \brief Hades: the display has a Dolby Vision block of a version that is not known, and the
+   //! output can send Dolby Vision Standard to it all the same: the setting that tries it is shown.
+   virtual bool SupportsDVTryDisplayChoice() const { return false; }
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 4e4a064ac032b59911fcfb846f3eab538eec20d2..baa35392abe525ed1b898e63c3dba08aee2d3cfe 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -48,6 +48,7 @@
+ #include "drm/DVConverter.h"
+ #include "drm/DVTrial.h"
+ #include "drm/OutputHandover.h"
++#include "drm/ShorterLines.h"
+ #include "settings/HadesProfiles.h"
+ #include "settings/HadesProfilesKodi.h"
+ #endif
+@@ -2946,6 +2947,8 @@ void CWinSystemGbm::ReadDVConverterOutput(CDRMConnector& connector)
+     ++m_dvConverterChanges;
+     m_dvConverterKeptRead = false;
+   }
++  m_shorterLinesChoice = SHORTER_LINES::Offers(connector.GetType(),
++                                               COutputHandover::NvidiaDrivenAsHdmi(connector));
+   m_dvTryDisplayChoice = COutputHandover::SupportsUnread(connector);
+   m_dvTryDisplayLl = COutputHandover::SupportsLowLatency(connector);
+   RefreshDVConverter(connector, true);
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 77f922e4cb3381979e49777a66f1f65e52e501ef..454cc4f13574eb1643677551bd8866309ebb98e9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -442,6 +442,8 @@ public:
+   //! Hades: the connector has DVBRIDGE_DV_CONVERTER (a port that can carry the tunnel through the
+   //! converter of its board; read when the output is chosen)
+   bool SupportsDVConverterChoice() const override { return m_dvConverterChoice; }
++  //! Hades: the output is a DisplayPort connector (read when the output is chosen)
++  bool SupportsShorterLinesChoice() const override { return m_shorterLinesChoice; }
+   //! Hades: the test of Dolby Vision through the converter behind the output (DVConverter.h), from
+   //! its setting: a test pattern, and a question that goes away by itself after 15 seconds
+   void TestDVConverter() override;
+@@ -1332,6 +1334,8 @@ protected:
+   //! Hades: the connector has DVBRIDGE_DV_CONVERTER, and the setting for it is shown
+   //! (SupportsDVConverterChoice()); read when the output is chosen (ReadDVConverterOutput())
+   std::atomic<bool> m_dvConverterChoice{false};
++  //! Hades: SupportsShorterLinesChoice(); read with it
++  std::atomic<bool> m_shorterLinesChoice{false};
+   //! Hades: the output sends HDR10+ only on request (SupportsHdr10PlusDpChoice()); read with it
+   std::atomic<bool> m_hdr10PlusDpChoice{false};
+   //! Hades: the output can send Dolby Vision to a display whose block is not known
+diff --git a/xbmc/windowing/gbm/drm/CMakeLists.txt b/xbmc/windowing/gbm/drm/CMakeLists.txt
+index 3cbc9d1406cc8ac7b341b260e9e87ba4ff7e1c03..537ee611e65dbf65fa192dbb80758b1998488e1c 100644
+--- a/xbmc/windowing/gbm/drm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/drm/CMakeLists.txt
+@@ -37,6 +37,7 @@ if(ENABLE_DVBRIDGE)
+                       DVDualMode.h
+                       OutputHandover.h
+                       CtaTiming.h
++                      ShorterLines.h
+                       DVHdmi14b.h
+                       LibdrmKms.h
+                       OutputState.h
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index bdd676d0bfc4e0d6fe44e0bbea9b800655c60f8f..43d86d4aec79415a0385f1bf3e212662a2140257 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -12,12 +12,15 @@
+ #include "DVBridgeRefused.h"
+ #include "FallbackFrame.h"
+ #include "LinkStatus.h"
++#include "OutputHandover.h"
++#include "ShorterLines.h"
+ #include "ServiceBroker.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
+ #include "utils/DRMHelpers.h"
+ #include "utils/ModeChangeTime.h"
+ #include "utils/StringUtils.h"
+@@ -177,6 +180,9 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   // destroying it before the commit returns leaves the atomic request
+   // referencing an invalid id and the kernel rejects with EINVAL.
+   CDRMPropertyBlob modeBlob;
++  // Hades: the mode with shorter lines that the request carries, and the blob of the one without
++  std::optional<drmModeModeInfo> shorterMode;
++  std::optional<uint64_t> withoutShorterLines;
+ 
+   // Whether TakeFlipRefused() tells of this commit when the driver refuses it. Not while the
+   // output is meant to be off: nothing is shown then, and a refusal says nothing about what
+@@ -364,11 +370,22 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+     if (!modeBlob.IsValid())
+       return reject();
+ 
+-    if (!AddProperty(m_crtc, "MODE_ID", modeBlob.Get()))
++    // Hades: ... or, as chosen, the same picture at the same rate with shorter lines
++    // (ShorterLines.h), and where the driver refuses that, the mode as the display announces it.
++    // Never for native Dolby Vision, whose tunnel goes in modes of CTA-861.
++    CDRMPropertyBlob shorterBlob;
++    if (!strict && (shorterMode = ShorterMode()))
++      shorterBlob = CDRMPropertyBlob(m_fd, &*shorterMode, sizeof(*shorterMode));
++    if (shorterBlob.IsValid())
++      withoutShorterLines = modeBlob.Get();
++    else
++      shorterMode.reset();
++
++    if (!AddProperty(m_crtc, "MODE_ID", shorterMode ? shorterBlob.Get() : modeBlob.Get()))
+       return reject();
+     // Hades: and as long as the request that names it: a request that the driver took is
+     // committed again when the test of a later one is refused (FinishRequest())
+-    m_req->KeepModeBlob(std::move(modeBlob));
++    m_req->KeepModeBlob(std::move(modeBlob), std::move(shorterBlob));
+ 
+     if (!AddProperty(m_crtc, "ACTIVE", m_active ? 1 : 0))
+       return reject();
+@@ -522,6 +539,18 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+         ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags | DRM_MODE_ATOMIC_TEST_ONLY, nullptr);
+         break;
+       }
++  // Hades: shorter lines that the driver refuses take nothing else of the request with them either
++  if (ret < 0 && withoutShorterLines && m_req->AddProperty(m_crtc, "MODE_ID", *withoutShorterLines))
++  {
++    const int error = errno;
++    ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags | DRM_MODE_ATOMIC_TEST_ONLY, nullptr);
++    if (ret >= 0)
++      CLog::LogF(LOGWARNING,
++                 "shorter lines: the driver refused {}x{} with {} pixels a line ({}): the mode goes "
++                 "out as the display announces it",
++                 m_mode->hdisplay, m_mode->vdisplay, shorterMode->htotal, strerror(error));
++    shorterMode.reset();
++  }
+   // Hades: an HDR10+ InfoFrame that the driver refuses takes nothing else of the request with it:
+   // the request is tested again without it (CHDR10PlusOutput::Without())
+   // (and HDMI VRR left off for it, CHdmiVrrOff: both go, so that the request is what it would be
+@@ -858,6 +887,14 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
+   // Hades: the request assembled with a modeset carried the selected mode in MODE_ID; the one
+   // before it, which a refused test fell back to, left the mode as it was
+   m_committedMode.Accepted((flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0 && !fellBack, m_mode);
++  if (!fellBack && (flags & DRM_MODE_ATOMIC_ALLOW_MODESET))
++    m_shorterLinesOn = shorterMode.has_value();
++  if (shorterMode && !fellBack)
++    CLog::LogF(LOGINFO,
++               "shorter lines: {}x{} goes out at the same rate with {} pixels a line instead of {}, "
++               "at {} kHz instead of {}",
++               m_mode->hdisplay, m_mode->vdisplay, shorterMode->htotal, m_mode->htotal,
++               shorterMode->clock, m_mode->clock);
+   // Hades: ... a 48 Hz mode made for a video is on the output ("Try 48 Hz on this display"),
+   // whichever commit carried it (one that a change of mode was held for, too)
+   if ((flags & DRM_MODE_ATOMIC_ALLOW_MODESET) != 0 && !fellBack)
+@@ -1450,7 +1487,11 @@ bool CDRMAtomic::FlipPageTransactional(struct gbm_bo* bo, bool modeset, bool* ah
+   }
+   // amdgpu before DCN 3.2 resets every plane of a commit that allows a modeset
+   // (should_reset_plane()), a full update that takes a second refresh period.
+-  int flags = modeset || m_need_modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0;
++  // (Hades: the tunnel goes in modes of CTA-861: a mode with shorter lines on the output goes
++  // first, ShorterLines.h)
++  int flags = modeset || m_need_modeset || (wanted && m_shorterLinesOn)
++                  ? DRM_MODE_ATOMIC_ALLOW_MODESET
++                  : 0;
+   if (wanted && !flags && m_retiredVideoLayer.expired())
+   {
+     flags = DRM_MODE_ATOMIC_NONBLOCK;
+@@ -2259,6 +2300,19 @@ std::optional<bool> CDRMAtomic::SelectedModeOnCrtc() const
+   return same;
+ }
+ 
++std::optional<drmModeModeInfo> CDRMAtomic::ShorterMode() const
++{
++  if (!m_mode || !m_connector ||
++      !SHORTER_LINES::Offers(m_connector->GetType(),
++                             COutputHandover::NvidiaDrivenAsHdmi(*m_connector)))
++    return std::nullopt;
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings || !settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESSHORTERLINES))
++    return std::nullopt;
++  return SHORTER_LINES::Of(*m_mode);
++}
++
+ bool CDRMAtomic::SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo)
+ {
+   m_need_modeset = true;
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index ddcff0cf09493aac79150a42b0a6d80d77873c87..24bc20b0da1732614f8fed30ae3c419ac5f1d360 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -131,6 +131,10 @@ public:
+   //! mode, by timing (CCommittedMode::SameTiming()); nullopt where that could not be read. Read
+   //! from the kernel, as any commit, however made, left it
+   std::optional<bool> SelectedModeOnCrtc() const;
++  //! Hades: the selected mode with shorter lines, where the user chose that and it has them
++  //! (ShorterLines.h)
++  std::optional<drmModeModeInfo> ShorterMode() const;
++  bool m_shorterLinesOn{false}; //!< Hades: the last mode that went out was one of those
+   //! Hades: the ioctls of the commits of native output that change nothing but the picture since
+   //! the last call (CDVFrameTest): the tests made before them, the ones committed without a test,
+   //! and the time of the commits that did not wait for their flip
+@@ -439,7 +443,12 @@ private:
+     std::optional<uint64_t> Value(CDRMObject* object, const char* name) const;
+     //! Hades: the blob of the mode that this request carries lives as long as it does (a blob
+     //! that is destroyed gives its id back to the kernel, which gives it to the next one)
+-    void KeepModeBlob(CDRMPropertyBlob blob) { m_modeBlob = std::move(blob); }
++    //! (shorter: the one of the same mode with shorter lines, where it carries that)
++    void KeepModeBlob(CDRMPropertyBlob blob, CDRMPropertyBlob shorter)
++    {
++      m_modeBlob = std::move(blob);
++      m_shorterModeBlob = std::move(shorter);
++    }
+     void CacheProperties();
+     void LogAtomicRequest();
+     void LogAtomicRequest(uint8_t logLevel) { LogAtomicRequest(logLevel, m_atomicRequestItems); }
+@@ -455,6 +464,7 @@ private:
+ 
+     std::map<CDRMObject*, std::map<uint32_t, uint64_t>> m_atomicRequestItems;
+     CDRMPropertyBlob m_modeBlob; //!< Hades: see KeepModeBlob()
++    CDRMPropertyBlob m_shorterModeBlob; //!< Hades: see KeepModeBlob()
+ 
+     struct DrmModeAtomicReqDeleter
+     {
+diff --git a/xbmc/windowing/gbm/drm/ShorterLines.h b/xbmc/windowing/gbm/drm/ShorterLines.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e08197dcf78b277a3e22f642432996adcbbc0d3
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/ShorterLines.h
+@@ -0,0 +1,103 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++/*!
++ * \brief Hades: a mode with shorter lines (videoscreen.hadesshorterlines, expert, off by default)
++ *
++ * CTA-861 has its modes of 24, 25 and 50 Hz with the pixel clock of those of 30 and 60 Hz: the
++ * time that is left goes into a longer pause after each line. 3840x2160 at 24 Hz sends 5500 pixels
++ * a line, where 30 Hz sends 4400. Some of the chips that make HDMI out of DisplayPort, in an
++ * adapter or inside a PC (a Mac mini of 2018, some mini PCs), lose their place in a line with a
++ * pause that long: 30 and 60 Hz are right, and 24, 25 or 50 Hz come out scrambled, with a band of
++ * colour at one side.
++ *
++ * The same picture at the same rate has shorter lines with a slower clock: the line of 30 and
++ * 60 Hz, and the clock in proportion. It is no mode of CTA-861, but a display that follows the
++ * clock and the totals that it is given shows it, and people who gave their display such timings in
++ * an EDID of their own see those rates well.
++ *
++ * Only the size of the pause is judged, not the chip: which of them do this is not known. That is
++ * why it is a choice, and why it is offered only on a DisplayPort connector (Offers()). The pause of
++ * 1920x1080 at 25 and 50 Hz, 720 pixels, was seen to go through one of those that lose the longer
++ * ones: it is left as it is.
++ *
++ * A template of the mode (drmModeModeInfo), so that a test builds it on the host without libdrm.
++ */
++namespace KODI::WINDOWING::GBM::SHORTER_LINES
++{
++
++//! The longest pause after a line, in pixels, that is left as it is
++inline constexpr int LONGEST_LEFT = 720;
++
++//! Where such an adapter can be: a DisplayPort connector (also of USB-C), unless the graphics card
++//! drives it as HDMI itself, with nothing in between that makes HDMI
++inline bool Offers(std::string_view connectorType, bool drivenAsHdmi)
++{
++  return connectorType == "DP" && !drivenAsHdmi;
++}
++
++// (the values of DRM_MODE_FLAG_* of drm_mode.h, which this does not include)
++inline constexpr uint32_t FLAG_INTERLACE = 1u << 4;
++inline constexpr uint32_t FLAG_DBLSCAN = 1u << 5;
++inline constexpr uint32_t FLAG_3D_MASK = 0x1fu << 14;
++inline constexpr uint32_t FLAG_PICTURE_ASPECT_MASK = 0x0fu << 19;
++
++//! The line of the modes of CTA-861 at 30 and 60 Hz of one size (VICs 34 and 16, 95 and 97, 100
++//! and 102)
++struct Line
++{
++  int width;
++  int height;
++  int vtotal;
++  int syncStart;
++  int syncEnd;
++  int total;
++};
++inline constexpr Line LINES[] = {
++    {1920, 1080, 1125, 2008, 2052, 2200},
++    {3840, 2160, 2250, 4016, 4104, 4400},
++    {4096, 2160, 2250, 4184, 4272, 4400},
++};
++
++/*!
++ * \brief The same picture at the same rate with the line of 30 and 60 Hz; nothing where the pause
++ *        after a line is not a long one, for another size, for interlaced modes and for 3D layouts
++ *
++ * The clock is rounded to the kHz that a mode has: at 23.976 Hz the rate changes by less than two
++ * millionths, one picture in some seven hours, which is less than what two clocks differ by.
++ */
++template<typename Mode>
++std::optional<Mode> Of(const Mode& mode)
++{
++  if ((mode.flags & (FLAG_INTERLACE | FLAG_DBLSCAN | FLAG_3D_MASK)) || mode.hskew ||
++      mode.vscan > 1 || !mode.clock || mode.htotal - mode.hdisplay <= LONGEST_LEFT)
++    return std::nullopt;
++  for (const Line& line : LINES)
++  {
++    if (mode.hdisplay != line.width || mode.vdisplay != line.height || mode.vtotal != line.vtotal)
++      continue;
++    Mode shorter = mode;
++    shorter.clock = static_cast<decltype(shorter.clock)>(
++        (static_cast<uint64_t>(mode.clock) * line.total + mode.htotal / 2) / mode.htotal);
++    shorter.hsync_start = static_cast<decltype(shorter.hsync_start)>(line.syncStart);
++    shorter.hsync_end = static_cast<decltype(shorter.hsync_end)>(line.syncEnd);
++    shorter.htotal = static_cast<decltype(shorter.htotal)>(line.total);
++    // (the aspect ratio belongs to a mode of CTA-861, and the kernel refuses some without one)
++    shorter.flags &= ~FLAG_PICTURE_ASPECT_MASK;
++    return shorter;
++  }
++  return std::nullopt;
++}
++
++} // namespace KODI::WINDOWING::GBM::SHORTER_LINES

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
-"""The clip of the card "3D: HDR" of "Check this setup" (hades-check-3d-hdr10-sbs.mkv): a short 3D video in HDR10
+"""The clip of the card "3D: HDR" of "Check picture and sound" (hades-check-3d-hdr10-sbs.mkv): a short 3D video in HDR10
 at 1080p and 24000/1001 pictures a second, which Kodi plays as 3D, in the display's 3D layout, and which LibreELEC
-Hades sends as HDR where "How 3D video goes out" asks for HDR: the card shows whether the display shows HDR in 3D,
+Hades sends as HDR where "3D video output" asks for HDR: the card shows whether the display shows HDR in 3D,
 which nothing that a display sends tells (its EDID says what it takes in 2D).
 
 The picture: the HDR10 card of the check (card.py: PQ, BT.2020, 10 bits, the static metadata of its own light) at

@@ -1,0 +1,2384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:45:49 +0000
+Subject: [PATCH] VideoPlayer: keep the player's threads out of each other's
+ way
+
+What two threads read and write has an owner now: the flags of the
+streams, the state of a jump, the bytes that are queued, the markers of
+the timeline and the settings of the video. The renderer of a player
+that ended is closed before the next film uses it.
+
+Waits end when what they wait for is there, and a stop that is asked for
+while a scene is skipped is kept. JSON-RPC no longer swaps the marks for
+the deaf and for the blind when a track changes.
+
+Thanks to Mykyta Bozhenko for pointing out the needless packet checks,
+the repeated clock reads of subtitle files and the track flags.
+---
+ xbmc/application/Application.cpp              |   3 +
+ xbmc/application/ApplicationPlayer.cpp        | 174 +++++++++---------
+ xbmc/application/ApplicationPlayer.h          |  36 +++-
+ xbmc/application/ApplicationStackHelper.cpp   |  13 +-
+ xbmc/application/ApplicationStackHelper.h     |  11 +-
+ xbmc/cores/DataCacheCore.cpp                  |  10 +-
+ xbmc/cores/DataCacheCore.h                    |  70 ++++---
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h |   5 +-
+ .../DVDDemuxers/DVDDemuxBluray3D.cpp          |   5 +
+ .../DVDDemuxers/DVDDemuxBluray3D.h            |   1 +
+ .../VideoPlayer/DVDDemuxers/DVDDemuxClient.h  |   1 +
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |   3 +-
+ .../DVDInputStreams/DVDInputStream.cpp        |  13 ++
+ .../DVDInputStreams/DVDInputStream.h          |   7 +
+ .../DVDInputStreams/DVDInputStreamBluray.h    |   1 +
+ .../DVDInputStreams/DVDInputStreamNavigator.h |   1 +
+ .../DVDInputStreams/InputStreamPVRBase.h      |   1 +
+ xbmc/cores/VideoPlayer/DVDMessageQueue.cpp    |  52 ++++--
+ xbmc/cores/VideoPlayer/DVDMessageQueue.h      |   5 +-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 129 +++++++------
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  18 +-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |   3 +-
+ .../cores/VideoPlayer/VideoPlayerSubtitle.cpp |   6 +
+ xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h  |   2 +
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  23 ++-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |   7 +-
+ .../VideoRenderers/RenderManager.cpp          | 120 +++++++++---
+ .../VideoRenderers/RenderManager.h            |  10 +-
+ .../VideoRenderers/RenderQueueOrder.h         |  19 +-
+ .../VideoPlayer/VideoRenderers/StartSkips.h   |  72 ++++++--
+ .../VideoPlayer/test/TestVideoPlayer.cpp      |  64 +++++++
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp         |  24 +--
+ xbmc/utils/PlayerUtils.cpp                    |  15 ++
+ xbmc/utils/PlayerUtils.h                      |   7 +
+ xbmc/utils/test/CMakeLists.txt                |   1 +
+ xbmc/utils/test/TestPlayerUtils.cpp           |  46 +++++
+ xbmc/video/test/TestStacks.cpp                |  22 +++
+ 37 files changed, 711 insertions(+), 289 deletions(-)
+ create mode 100644 xbmc/utils/test/TestPlayerUtils.cpp
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index ce805a09de243af0fdaf84a4ef93a3b0ce45cdeb..8f7f71727f048a31073906e1eedee53c1c40e847 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -2561,6 +2561,9 @@ bool CApplication::Stop(int exitCode)
+     steps.Step("scripts");
+     CScriptInvocationManager::GetInstance().StopRunningScripts();
+ 
++    // The frame loop has stopped. Scripts may have just released the last reader.
++    appPlayer->DestroyRetiredPlayers();
++
+     // unregister action listeners
+     const auto appListener = GetComponent<CApplicationActionListeners>();
+     appListener->UnregisterActionListener(&GetComponent<CApplicationPlayer>()->GetSeekHandler());
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 3677ea8dd0bf737a9a54792d496b463086355d8e..515ab586e5e7dd8d579ac48ba13b36402f37d6f5 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -43,46 +43,44 @@ void CApplicationPlayer::ClosePlayer()
+ {
+   m_seekHandler.ResetAndClearSeekStepValue();
+   m_nextItem.pItem.reset();
+-  // (Hades: no copy of the player is kept here: ResetPlayer() destroys it at once when nothing
+-  // else holds it)
+-  if (HasPlayer())
+-  {
+-    CloseFile();
+-    ResetPlayer();
+-  }
++  ResetPlayer(true);
+ }
+ 
+-void CApplicationPlayer::ResetPlayer()
++void CApplicationPlayer::ResetPlayer(bool explicitClose)
+ {
+-  std::shared_ptr<IPlayer> player;
++  std::shared_ptr<IPlayer> player = GetInternal();
++  if (!player)
++    return;
++
++  // At end of file a reader may still hold VideoPlayer. Release its renderer now,
++  // while the display state still belongs to this video. Closing can wait for
++  // threads that use the application player, so keep the lock out of it.
++  if (explicitClose || player->m_type == "video")
++    player->CloseFile();
++
+   {
+-    // we need to do this directly on the member
+     std::unique_lock lock(m_playerLock);
++    if (player != m_pPlayer)
++      return;
++    player.reset();
+     player = LetGoOfPlayer();
+   }
+-  // (Hades: destroyed here, outside the lock: a destructor waits for the player's threads)
++  // Destroy outside the lock when there are no other readers.
+ }
+ 
+ std::shared_ptr<IPlayer> CApplicationPlayer::LetGoOfPlayer()
+ {
+   // Hades: a player is destroyed on the application thread. One that another thread still holds
+   // (a control of a script or of JSON-RPC took it, GetInternal()) would otherwise be destroyed on
+-  // that thread as it lets go: the destructor closes the file again, and its renderer then waits
+-  // 2 s for this thread (CRenderManager::UnInit()), which that thread's caller waits for. Such a
+-  // player is kept until nothing else holds it, and destroyed then by FrameMove(). The caller
++  // that thread as it lets go. Teardown can need the application thread itself.
++  // Keep it until the last reader lets go, then destroy it on a frame or at shutdown. The caller
+   // holds m_playerLock, and destroys what this returns once it has let go of the lock.
+   if (m_pPlayer)
+     CDataCacheCore::GetInstance().SetPlayerOwner(nullptr);
+   std::shared_ptr<IPlayer> player = std::move(m_pPlayer);
+   m_pPlayer.reset();
+ 
+-  // the cached stream indices describe the player that has just gone away
+-  m_iAudioStream = -1;
+-  m_iVideoStream = -1;
+-  m_iSubtitleStream = -1;
+-  m_audioStreamUpdate.SetExpired();
+-  m_videoStreamUpdate.SetExpired();
+-  m_subtitleStreamUpdate.SetExpired();
++  InvalidateStreams();
+ 
+   if (player && player.use_count() > 1)
+   {
+@@ -241,10 +239,11 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
+ 
+   m_nextItem.pItem.reset();
+ 
+-  // reset caching timers
+-  m_audioStreamUpdate.SetExpired();
+-  m_videoStreamUpdate.SetExpired();
+-  m_subtitleStreamUpdate.SetExpired();
++  {
++    std::unique_lock lock(m_playerLock);
++    if (player == m_pPlayer)
++      InvalidateStreams();
++  }
+ 
+   return ret;
+ }
+@@ -585,36 +584,69 @@ int CApplicationPlayer::GetSubtitleCount() const
+     return 0;
+ }
+ 
+-int CApplicationPlayer::GetAudioStream()
++void CApplicationPlayer::InvalidateStreams()
+ {
+-  if (!m_audioStreamUpdate.IsTimePast())
+-    return m_iAudioStream;
++  m_audioStream.Invalidate();
++  m_videoStream.Invalidate();
++  m_subtitleStream.Invalidate();
++}
+ 
+-  std::shared_ptr<IPlayer> player = GetInternal();
+-  if (player)
++template<typename Read>
++int CApplicationPlayer::ReadStream(StreamCache& cache, Read read)
++{
++  std::unique_lock lock(m_playerLock);
++  if (!m_pPlayer)
++    return -1;
++  if (!cache.expiry.IsTimePast())
++    return cache.index;
++
++  const auto generation = cache.generation;
++  auto player = m_pPlayer;
++  lock.unlock();
++  const int index = read(*player);
++  lock.lock();
++  // A callback may have selected another track or opened another file.
++  if (generation == cache.generation && player == m_pPlayer)
+   {
+-    m_iAudioStream = player->GetAudioStream();
+-    m_audioStreamUpdate.Set(1000ms);
+-    return m_iAudioStream;
++    cache.index = index;
++    cache.expiry.Set(1000ms);
+   }
+-  else
+-    return -1;
++  lock.unlock();
++  return index;
+ }
+ 
+-int CApplicationPlayer::GetSubtitle()
++template<typename Change>
++void CApplicationPlayer::ChangeStream(StreamCache& cache, std::optional<int> index, Change change)
+ {
+-  if (!m_subtitleStreamUpdate.IsTimePast())
+-    return m_iSubtitleStream;
+-
+-  std::shared_ptr<IPlayer> player = GetInternal();
+-  if (player)
++  std::unique_lock lock(m_playerLock);
++  if (!m_pPlayer)
++    return;
++  auto player = m_pPlayer;
++  const auto generation = ++cache.generation;
++  lock.unlock();
++  change(*player);
++  lock.lock();
++  if (generation == cache.generation && player == m_pPlayer)
+   {
+-    m_iSubtitleStream = player->GetSubtitle();
+-    m_subtitleStreamUpdate.Set(1000ms);
+-    return m_iSubtitleStream;
++    // Do not let a read started during the change overwrite the selection.
++    cache.Invalidate();
++    if (index)
++    {
++      cache.index = *index;
++      cache.expiry.Set(1000ms);
++    }
+   }
+-  else
+-    return -1;
++  lock.unlock();
++}
++
++int CApplicationPlayer::GetAudioStream()
++{
++  return ReadStream(m_audioStream, [](IPlayer& player) { return player.GetAudioStream(); });
++}
++
++int CApplicationPlayer::GetSubtitle()
++{
++  return ReadStream(m_subtitleStream, [](IPlayer& player) { return player.GetSubtitle(); });
+ }
+ 
+ bool CApplicationPlayer::GetSubtitleVisible() const
+@@ -773,18 +805,7 @@ int CApplicationPlayer::GetAudioStreamCount() const
+ 
+ int CApplicationPlayer::GetVideoStream()
+ {
+-  if (!m_videoStreamUpdate.IsTimePast())
+-    return m_iVideoStream;
+-
+-  std::shared_ptr<IPlayer> player = GetInternal();
+-  if (player)
+-  {
+-    m_iVideoStream = player->GetVideoStream();
+-    m_videoStreamUpdate.Set(1000ms);
+-    return m_iVideoStream;
+-  }
+-  else
+-    return -1;
++  return ReadStream(m_videoStream, [](IPlayer& player) { return player.GetVideoStream(); });
+ }
+ 
+ int CApplicationPlayer::GetVideoStreamCount() const
+@@ -798,13 +819,8 @@ int CApplicationPlayer::GetVideoStreamCount() const
+ 
+ void CApplicationPlayer::SetAudioStream(int iStream)
+ {
+-  std::shared_ptr<IPlayer> player = GetInternal();
+-  if (player)
+-  {
+-    player->SetAudioStream(iStream);
+-    m_iAudioStream = iStream;
+-    m_audioStreamUpdate.Set(1000ms);
+-  }
++  ChangeStream(m_audioStream, iStream,
++               [iStream](IPlayer& player) { player.SetAudioStream(iStream); });
+ }
+ 
+ void CApplicationPlayer::GetSubtitleStreamInfo(int index, SubtitleStreamInfo& info) const
+@@ -816,24 +832,15 @@ void CApplicationPlayer::GetSubtitleStreamInfo(int index, SubtitleStreamInfo& in
+ 
+ void CApplicationPlayer::SetSubtitle(int iStream)
+ {
+-  std::shared_ptr<IPlayer> player = GetInternal();
+-  if (player)
+-  {
+-    player->SetSubtitle(iStream);
+-    m_iSubtitleStream = iStream;
+-    m_subtitleStreamUpdate.Set(1000ms);
+-  }
++  ChangeStream(m_subtitleStream, iStream,
++               [iStream](IPlayer& player) { player.SetSubtitle(iStream); });
+ }
+ 
+ void CApplicationPlayer::SetSubtitleVisible(bool bVisible)
+ {
+-  std::shared_ptr<IPlayer> player = GetInternal();
+-  if (player)
+-  {
+-    player->SetSubtitleVisible(bVisible);
+-    // hiding a subtitle can close its stream, which changes the reported index
+-    m_subtitleStreamUpdate.SetExpired();
+-  }
++  // Hiding a subtitle can close its stream, changing the reported index.
++  ChangeStream(m_subtitleStream, std::nullopt,
++               [bVisible](IPlayer& player) { player.SetSubtitleVisible(bVisible); });
+ }
+ 
+ void CApplicationPlayer::SetSubtitleVerticalPosition(int value, bool save)
+@@ -861,13 +868,8 @@ void CApplicationPlayer::SetTotalTime(int64_t time)
+ 
+ void CApplicationPlayer::SetVideoStream(int iStream)
+ {
+-  std::shared_ptr<IPlayer> player = GetInternal();
+-  if (player)
+-  {
+-    player->SetVideoStream(iStream);
+-    m_iVideoStream = iStream;
+-    m_videoStreamUpdate.Set(1000ms);
+-  }
++  ChangeStream(m_videoStream, iStream,
++               [iStream](IPlayer& player) { player.SetVideoStream(iStream); });
+ }
+ 
+ void CApplicationPlayer::AddSubtitle(const std::string& strSubPath)
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index bd874ab049efcde227b127d3192ba3733a82f155..fb4af97c43a01828aebaa2ecd88946836067c2ab 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -18,8 +18,10 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -40,7 +42,9 @@ public:
+ 
+   // player management
+   void ClosePlayer();
+-  void ResetPlayer();
++  void ResetPlayer(bool explicitClose = false);
++  //! Release players whose last reader has finished, on the application thread.
++  void DestroyRetiredPlayers();
+   std::string GetCurrentPlayer() const;
+   float GetPlaySpeed() const;
+   float GetPlayTempo() const;
+@@ -245,8 +249,6 @@ private:
+   //! Hades: with m_playerLock held: m_pPlayer let go of; what the caller destroys once it has let go
+   //! of the lock (nullptr if another thread still holds the player: kept in m_retiredPlayers)
+   std::shared_ptr<IPlayer> LetGoOfPlayer();
+-  //! Hades: the players of m_retiredPlayers that nothing else holds now, destroyed (FrameMove())
+-  void DestroyRetiredPlayers();
+ 
+   std::shared_ptr<IPlayer> m_pPlayer;
+   mutable CCriticalSection m_playerLock;
+@@ -258,13 +260,27 @@ private:
+   std::atomic<uint64_t> m_playbackGeneration{0};
+   CSeekHandler m_seekHandler;
+ 
+-  // cache player state
+-  XbmcThreads::EndTime<> m_audioStreamUpdate;
+-  int m_iAudioStream{-1};
+-  XbmcThreads::EndTime<> m_videoStreamUpdate;
+-  int m_iVideoStream{-1};
+-  XbmcThreads::EndTime<> m_subtitleStreamUpdate;
+-  int m_iSubtitleStream{-1};
++  // The index, its expiry and its generation change together under m_playerLock.
++  struct StreamCache
++  {
++    void Invalidate()
++    {
++      ++generation;
++      index = -1;
++      expiry.SetExpired();
++    }
++    uint64_t generation{0};
++    int index{-1};
++    XbmcThreads::EndTime<> expiry;
++  };
++  StreamCache m_audioStream;
++  StreamCache m_videoStream;
++  StreamCache m_subtitleStream;
++  void InvalidateStreams();
++  template<typename Read>
++  int ReadStream(StreamCache& cache, Read read);
++  template<typename Change>
++  void ChangeStream(StreamCache& cache, std::optional<int> index, Change change);
+ 
+   struct SNextItem
+   {
+diff --git a/xbmc/application/ApplicationStackHelper.cpp b/xbmc/application/ApplicationStackHelper.cpp
+index b9d6b56fe335d797063719978028a56cdbb7207b..3277594d54ee17a1a7f17a653c5043c5845b49ba 100644
+--- a/xbmc/application/ApplicationStackHelper.cpp
++++ b/xbmc/application/ApplicationStackHelper.cpp
+@@ -67,16 +67,16 @@ uint64_t CApplicationStackHelper::Generation() const
+ std::string CApplicationStackHelper::StartSeek()
+ {
+   const auto lock = Lock();
+-  m_seekingParts = true;
++  m_seekState = SeekState::QUEUED;
+   return std::to_string(++m_seekTicket);
+ }
+ 
+ bool CApplicationStackHelper::AcceptSeek(const std::string& ticket)
+ {
+   const auto lock = Lock();
+-  if (!m_seekingParts || ticket != std::to_string(m_seekTicket))
++  if (m_seekState != SeekState::QUEUED || ticket != std::to_string(m_seekTicket))
+     return false;
+-  ++m_seekTicket;
++  m_seekState = SeekState::OPENING;
+   return true;
+ }
+ 
+@@ -94,14 +94,17 @@ void CApplicationStackHelper::Clear()
+   m_stackMap.clear();
+   m_wasDiscStack = false;
+   m_partFinished = false;
+-  m_seekingParts = false;
++  m_seekState = SeekState::IDLE;
+ }
+ 
+ void CApplicationStackHelper::OnPlayBackStarted()
+ {
+   const auto lock = Lock();
+   m_partFinished = false;
+-  m_seekingParts = false;
++  // A newer part may still be waiting for its play message while the
++  // previous part reports that it started. Only finish an accepted seek.
++  if (m_seekState == SeekState::OPENING)
++    m_seekState = SeekState::IDLE;
+ }
+ 
+ namespace
+diff --git a/xbmc/application/ApplicationStackHelper.h b/xbmc/application/ApplicationStackHelper.h
+index 3c8f75d897d053725fb308ed40c4baa42cbcc5fa..532c2ced15af9f5d5eb58c8b3d83e68f0a174384 100644
+--- a/xbmc/application/ApplicationStackHelper.h
++++ b/xbmc/application/ApplicationStackHelper.h
+@@ -320,7 +320,7 @@ public:
+   bool IsSeekingParts() const
+   {
+     const auto lock = Lock();
+-    return m_seekingParts;
++    return m_seekState != SeekState::IDLE;
+   }
+ 
+ private:
+@@ -355,5 +355,12 @@ private:
+   std::string m_oldStackPath{};
+   bool m_wasDiscStack{false};
+   bool m_partFinished{false};
+-  bool m_seekingParts{false};
++
++  enum class SeekState
++  {
++    IDLE,
++    QUEUED,
++    OPENING,
++  };
++  SeekState m_seekState{SeekState::IDLE};
+ };
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index 5da2fd180a1f101ad983007e771521f882812798..3676f6f5e4d4ce133f99928db718223dd82fcd7f 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -567,7 +567,7 @@ void CDataCacheCore::SetEditList(const std::vector<EDL::Edit>& editList)
+   m_contentInfo.SetEditList(editList);
+ }
+ 
+-const std::vector<EDL::Edit>& CDataCacheCore::GetEditList() const
++CDataCacheCore::ContentList<EDL::Edit> CDataCacheCore::GetEditList() const
+ {
+   std::unique_lock lock(m_contentSection);
+   return m_contentInfo.GetEditList();
+@@ -579,7 +579,7 @@ void CDataCacheCore::SetCuts(const std::vector<std::chrono::milliseconds>& cuts)
+   m_contentInfo.SetCuts(cuts);
+ }
+ 
+-const std::vector<std::chrono::milliseconds>& CDataCacheCore::GetCuts() const
++CDataCacheCore::ContentList<std::chrono::milliseconds> CDataCacheCore::GetCuts() const
+ {
+   std::unique_lock lock(m_contentSection);
+   return m_contentInfo.GetCuts();
+@@ -591,7 +591,7 @@ void CDataCacheCore::SetSceneMarkers(const std::vector<std::chrono::milliseconds
+   m_contentInfo.SetSceneMarkers(sceneMarkers);
+ }
+ 
+-const std::vector<std::chrono::milliseconds>& CDataCacheCore::GetSceneMarkers() const
++CDataCacheCore::ContentList<std::chrono::milliseconds> CDataCacheCore::GetSceneMarkers() const
+ {
+   std::unique_lock lock(m_contentSection);
+   return m_contentInfo.GetSceneMarkers();
+@@ -603,7 +603,7 @@ void CDataCacheCore::SetChapters(const std::vector<std::pair<std::string, int64_
+   m_contentInfo.SetChapters(chapters);
+ }
+ 
+-const std::vector<std::pair<std::string, int64_t>>& CDataCacheCore::GetChapters() const
++CDataCacheCore::ContentList<std::pair<std::string, int64_t>> CDataCacheCore::GetChapters() const
+ {
+   std::unique_lock lock(m_contentSection);
+   return m_contentInfo.GetChapters();
+@@ -615,7 +615,7 @@ void CDataCacheCore::SetBookmarks(const std::vector<std::chrono::milliseconds>&
+   m_contentInfo.SetBookmarks(bookmarks);
+ }
+ 
+-const std::vector<std::chrono::milliseconds>& CDataCacheCore::GetBookmarks() const
++CDataCacheCore::ContentList<std::chrono::milliseconds> CDataCacheCore::GetBookmarks() const
+ {
+   std::unique_lock lock(m_contentSection);
+   return m_contentInfo.GetBookmarks();
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index 0b033508b898efc8317db16ebf983d8ddb56f12d..f7f40a42e3f6c285c7e342b779a222495f8ae475 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -16,6 +16,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -181,7 +182,10 @@ public:
+   void SetSubtitleDecoderName(std::string name);
+   std::string GetSubtitleDecoderName();
+ 
+-  // content info
++  // Content can be replaced between frames and at the end of playback.
++  // A reader keeps one immutable list after releasing the content lock.
++  template<typename T>
++  using ContentList = std::shared_ptr<const std::vector<T>>;
+ 
+   /*!
+    * @brief Set the EDL edit list to cache.
+@@ -193,7 +197,7 @@ public:
+    * @brief Get the EDL edit list in cache.
+    * @return The EDL edits or an empty vector if no edits exist.
+    */
+-  const std::vector<EDL::Edit>& GetEditList() const;
++  ContentList<EDL::Edit> GetEditList() const;
+ 
+   /*!
+    * @brief Set the list of cut markers in cache.
+@@ -205,7 +209,7 @@ public:
+    * @brief Get the list of cut markers from cache.
+    * @return The list of cut markers or an empty vector if no cuts exist.
+    */
+-  const std::vector<std::chrono::milliseconds>& GetCuts() const;
++  ContentList<std::chrono::milliseconds> GetCuts() const;
+ 
+   /*!
+    * @brief Set the list of scene markers in cache.
+@@ -217,7 +221,7 @@ public:
+    * @brief Get the list of scene markers markers from cache.
+    * @return The list of scene markers or an empty vector if no scene exist.
+    */
+-  const std::vector<std::chrono::milliseconds>& GetSceneMarkers() const;
++  ContentList<std::chrono::milliseconds> GetSceneMarkers() const;
+ 
+   void SetChapters(const std::vector<std::pair<std::string, int64_t>>& chapters);
+ 
+@@ -225,7 +229,7 @@ public:
+    * @brief Get the chapter list in cache.
+    * @return The list of chapters or an empty vector if no chapters exist.
+    */
+-  const std::vector<std::pair<std::string, int64_t>>& GetChapters() const;
++  ContentList<std::pair<std::string, int64_t>> GetChapters() const;
+ 
+   /*!
+    * \brief Set the list of bookmarks in cache.
+@@ -237,7 +241,7 @@ public:
+    * \brief Get the list of bookmarks from cache.
+    * \return The list of bookmarks or an empty vector if no scene exist.
+    */
+-  const std::vector<std::chrono::milliseconds>& GetBookmarks() const;
++  ContentList<std::chrono::milliseconds> GetBookmarks() const;
+ 
+   // render info
+   void SetRenderClockSync(bool enabled);
+@@ -379,30 +383,44 @@ protected:
+   mutable CCriticalSection m_contentSection;
+   struct SContentInfo
+   {
++  private:
++    template<typename T>
++    static ContentList<T> Snapshot(const std::vector<T>& entries = {})
++    {
++      static const auto empty = std::make_shared<const std::vector<T>>();
++      return entries.empty() ? empty : std::make_shared<const std::vector<T>>(entries);
++    }
++
+   public:
+     /*!
+       * @brief Set the EDL edit list in cache.
+       * @param editList the list of edits to store in cache
+       */
+-    void SetEditList(const std::vector<EDL::Edit>& editList) { m_editList = editList; }
++    void SetEditList(const std::vector<EDL::Edit>& editList)
++    {
++      m_editList = Snapshot(editList);
++    }
+ 
+     /*!
+       * @brief Get the EDL edit list in cache.
+       * @return the list of edits in cache
+       */
+-    const std::vector<EDL::Edit>& GetEditList() const { return m_editList; }
++    ContentList<EDL::Edit> GetEditList() const { return m_editList; }
+ 
+     /*!
+       * @brief Save the list of cut markers in cache.
+       * @param cuts the list of cut markers to store in cache
+       */
+-    void SetCuts(const std::vector<std::chrono::milliseconds>& cuts) { m_cuts = cuts; }
++    void SetCuts(const std::vector<std::chrono::milliseconds>& cuts)
++    {
++      m_cuts = Snapshot(cuts);
++    }
+ 
+     /*!
+       * @brief Get the list of cut markers in cache.
+       * @return the list of cut markers in cache
+       */
+-    const std::vector<std::chrono::milliseconds>& GetCuts() const { return m_cuts; }
++    ContentList<std::chrono::milliseconds> GetCuts() const { return m_cuts; }
+ 
+     /*!
+       * @brief Save the list of scene markers in cache.
+@@ -410,14 +428,14 @@ protected:
+       */
+     void SetSceneMarkers(const std::vector<std::chrono::milliseconds>& sceneMarkers)
+     {
+-      m_sceneMarkers = sceneMarkers;
++      m_sceneMarkers = Snapshot(sceneMarkers);
+     }
+ 
+     /*!
+       * @brief Get the list of scene markers in cache.
+       * @return the list of scene markers in cache
+       */
+-    const std::vector<std::chrono::milliseconds>& GetSceneMarkers() const { return m_sceneMarkers; }
++    ContentList<std::chrono::milliseconds> GetSceneMarkers() const { return m_sceneMarkers; }
+ 
+     /*!
+       * @brief Save the chapter list in cache.
+@@ -425,14 +443,14 @@ protected:
+       */
+     void SetChapters(const std::vector<std::pair<std::string, int64_t>>& chapters)
+     {
+-      m_chapters = chapters;
++      m_chapters = Snapshot(chapters);
+     }
+ 
+     /*!
+       * @brief Get the list of chapters in cache.
+       * @return the list of chapters in cache
+       */
+-    const std::vector<std::pair<std::string, int64_t>>& GetChapters() const { return m_chapters; }
++    ContentList<std::pair<std::string, int64_t>> GetChapters() const { return m_chapters; }
+ 
+     /*!
+       * @brief Save the list of bookmarks in cache.
+@@ -440,38 +458,38 @@ protected:
+       */
+     void SetBookmarks(const std::vector<std::chrono::milliseconds>& bookmarks)
+     {
+-      m_bookmarks = bookmarks;
++      m_bookmarks = Snapshot(bookmarks);
+     }
+ 
+     /*!
+       * \brief Get the list of bookmarks in cache.
+       * \return the list of bookmarks in cache
+       */
+-    const std::vector<std::chrono::milliseconds>& GetBookmarks() const { return m_bookmarks; }
++    ContentList<std::chrono::milliseconds> GetBookmarks() const { return m_bookmarks; }
+ 
+     /*!
+       * @brief Reset the content cache to the original values (all empty)
+       */
+     void Reset()
+     {
+-      m_editList.clear();
+-      m_chapters.clear();
+-      m_cuts.clear();
+-      m_sceneMarkers.clear();
+-      m_bookmarks.clear();
++      m_editList = Snapshot<EDL::Edit>();
++      m_chapters = Snapshot<std::pair<std::string, int64_t>>();
++      m_cuts = Snapshot<std::chrono::milliseconds>();
++      m_sceneMarkers = Snapshot<std::chrono::milliseconds>();
++      m_bookmarks = Snapshot<std::chrono::milliseconds>();
+     }
+ 
+   private:
+     /*!< list of EDL edits */
+-    std::vector<EDL::Edit> m_editList;
++    ContentList<EDL::Edit> m_editList{Snapshot<EDL::Edit>()};
+     /*!< name and position for chapters */
+-    std::vector<std::pair<std::string, int64_t>> m_chapters;
++    ContentList<std::pair<std::string, int64_t>> m_chapters{Snapshot<std::pair<std::string, int64_t>>()};
+     /*!< position for EDL cuts */
+-    std::vector<std::chrono::milliseconds> m_cuts;
++    ContentList<std::chrono::milliseconds> m_cuts{Snapshot<std::chrono::milliseconds>()};
+     /*!< position for EDL scene markers */
+-    std::vector<std::chrono::milliseconds> m_sceneMarkers;
++    ContentList<std::chrono::milliseconds> m_sceneMarkers{Snapshot<std::chrono::milliseconds>()};
+     /*!< position for bookmarks */
+-    std::vector<std::chrono::milliseconds> m_bookmarks;
++    ContentList<std::chrono::milliseconds> m_bookmarks{Snapshot<std::chrono::milliseconds>()};
+   } m_contentInfo;
+ 
+   CCriticalSection m_renderSection;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+index 8c67808d321db10e90cd68043bb6eea765bfb6b1..04f74ae62eb96c584704d0ad5efc2daf9eee7d14 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+@@ -360,9 +360,8 @@ public:
+    */
+   virtual void SetSpeed(int iSpeed) {}
+ 
+-  /*
+-   * Let demuxer know if we want to fill demux queue
+-   */
++  //! \brief Opt in to queue level checks if FillBuffer needs them.
++  virtual bool UsesBufferLevels() const { return false; }
+   virtual void FillBuffer(bool mode) {}
+ 
+   /*
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxBluray3D.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxBluray3D.cpp
+index 1f67d11ad4a9bfd70fedf7a30b0df6a44c71d7b8..29eb72d51845b0ad8dfb934273e2940cd248d59e 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxBluray3D.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxBluray3D.cpp
+@@ -917,6 +917,11 @@ void CDVDDemuxBluray3D::SetSpeed(int iSpeed)
+     m_base->SetSpeed(iSpeed);
+ }
+ 
++bool CDVDDemuxBluray3D::UsesBufferLevels() const
++{
++  return m_base && m_base->UsesBufferLevels();
++}
++
+ void CDVDDemuxBluray3D::FillBuffer(bool mode)
+ {
+   if (m_base)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxBluray3D.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxBluray3D.h
+index 5352361c760aaf9c8895a31cdbc79ae9eccb04d9..80c53b277d45f2dc3ae1dc2973d03c97d99c5854 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxBluray3D.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxBluray3D.h
+@@ -63,6 +63,7 @@ public:
+   void GetChapterName(std::string& strChapterName, int chapterIdx = -1) override;
+   std::chrono::milliseconds GetChapterPos(int chapterIdx = -1) override;
+   void SetSpeed(int iSpeed) override;
++  bool UsesBufferLevels() const override;
+   void FillBuffer(bool mode) override;
+   int GetStreamLength() override;
+   CDemuxStream* GetStream(int64_t demuxerId, int iStreamId) const override;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.h
+index 0de15cc8dd6a0ea4d000ba1de6fe8aef1f808fea..e61348625ec322353167ae2b53de8bb31e411764 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxClient.h
+@@ -34,6 +34,7 @@ public:
+   DemuxPacket* Read() override;
+   bool SeekTime(double time, bool backwards = false, double* startpts = NULL) override;
+   void SetSpeed(int iSpeed) override;
++  bool UsesBufferLevels() const override { return m_IDemux && m_IDemux->UsesBufferLevels(); }
+   void FillBuffer(bool mode) override;
+   CDemuxStream* GetStream(int iStreamId) const override;
+   std::vector<CDemuxStream*> GetStreams() const override;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index bcfca1377efcb93bc64ff39fcdec8db20398e500..689b75cd9f2f3267d87a5b0beed4d41a96f9e082 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -1066,8 +1066,9 @@ void CDVDDemuxFFmpeg::Flush()
+ 
+ void CDVDDemuxFFmpeg::Abort()
+ {
++  // Aborted() checks this first. Leave the timeout to the thread that
++  // sets the read deadline and accounts for time waiting on the input.
+   m_abortRequested = true;
+-  m_timeout.SetExpired();
+ }
+ 
+ void CDVDDemuxFFmpeg::SetSpeed(int iSpeed)
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+index f98c844e108b6a1bf12f6225aa5da9ae213e8e90..86bff263e2a10f6412ccaa82c08990bdacbf3fe4 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+@@ -36,6 +36,19 @@ CDVDInputStream::CDVDInputStream(DVDStreamType streamType, const CFileItem& file
+ 
+ CDVDInputStream::~CDVDInputStream() = default;
+ 
++std::shared_ptr<CDVDInputStream::IMenus> CDVDInputStream::GetActiveMenu(
++    const std::shared_ptr<CDVDInputStream>& input, bool still)
++{
++  auto* menus = input ? input->GetIMenus() : nullptr;
++  if (!menus)
++    return {};
++
++  std::shared_ptr<IMenus> menu(input, menus);
++  if (still || menu->IsInMenu())
++    return menu;
++  return {};
++}
++
+ bool CDVDInputStream::Open()
+ {
+   m_content = m_item.GetMimeType();
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+index bcd6e1c8ec9f775b85eb267eaba4499d734a697b..a7e9a884075e6e00fcfe814be6a5c589375fc9f8 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.h
+@@ -21,6 +21,7 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <functional>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -153,6 +154,7 @@ public:
+     virtual bool OpenStream(int iStreamId) { return false; }
+     virtual int GetNrOfStreams() const = 0;
+     virtual void SetSpeed(int iSpeed) = 0;
++    virtual bool UsesBufferLevels() const { return false; }
+     virtual void FillBuffer(bool mode) {}
+     virtual bool SeekTime(double time, bool backward = false, double* startpts = NULL) = 0;
+     virtual void AbortDemux() = 0;
+@@ -234,7 +236,12 @@ public:
+ 
+   void SetRealtime(bool realtime) { m_realtime = realtime; }
+ 
++  //! \brief Hold the input while checking a menu and until the caller is done with it.
++  static std::shared_ptr<IMenus> GetActiveMenu(const std::shared_ptr<CDVDInputStream>& input,
++                                               bool still);
++
+   // interfaces
++  virtual IMenus* GetIMenus() { return nullptr; }
+   virtual IDemux* GetIDemux() { return nullptr; }
+   virtual IPosTime* GetIPosTime() { return nullptr; }
+   virtual IDisplayTime* GetIDisplayTime() { return nullptr; }
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index a354c13a2561b051eeee2fa7b3aec0a23385094b..420892d3c915c875503cf6554b4061b66f71744b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -93,6 +93,7 @@ public:
+ 
+ 
+   /* IMenus */
++  CDVDInputStream::IMenus* GetIMenus() override { return this; }
+   void ActivateButton() override { UserInput(BD_VK_ENTER); }
+   void SelectButton(int iButton) override
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h
+index 42c73fa5cf8f976263e19aa4690149e042ff2527..15f3955c7680e3e8ba5d3c4e6179ad64babe3267 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h
+@@ -66,6 +66,7 @@ public:
+   int64_t GetLength() override { return 0; }
+   ENextStream NextStream() override ;
+ 
++  CDVDInputStream::IMenus* GetIMenus() override { return this; }
+   void ActivateButton() override;
+   void SelectButton(int iButton) override;
+   void SkipStill() override;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamPVRBase.h b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamPVRBase.h
+index c82597f92c44f5aa8d8cb60f32f178f90697cef1..f2b8c6703d0469358298733eac05955f4dbadc66 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamPVRBase.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamPVRBase.h
+@@ -58,6 +58,7 @@ public:
+   std::vector<CDemuxStream*> GetStreams() const override;
+   int GetNrOfStreams() const override;
+   void SetSpeed(int iSpeed) override;
++  bool UsesBufferLevels() const override { return true; }
+   void FillBuffer(bool mode) override;
+   bool SeekTime(double time, bool backward = false, double* startpts = nullptr) override;
+   void AbortDemux() override;
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+index 2743718ed91a41d3947b4a7abbf8027555ae4b46..5fe6cf2d40f8a4f59d39384863313e1752a7556e 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+@@ -21,7 +21,6 @@ using namespace std::chrono_literals;
+ CDVDMessageQueue::CDVDMessageQueue(const std::string &owner) : m_hEvent(true), m_owner(owner)
+ {
+   m_iDataSize     = 0;
+-  m_bInitialized = false;
+ 
+   m_TimeBack = DVD_NOPTS_VALUE;
+   m_TimeFront = DVD_NOPTS_VALUE;
+@@ -31,8 +30,7 @@ CDVDMessageQueue::CDVDMessageQueue(const std::string &owner) : m_hEvent(true), m
+ 
+ CDVDMessageQueue::~CDVDMessageQueue()
+ {
+-  // remove all remaining messages
+-  Flush(CDVDMsg::NONE);
++  End();
+ }
+ 
+ void CDVDMessageQueue::Init()
+@@ -41,24 +39,41 @@ void CDVDMessageQueue::Init()
+   m_inputWaitConfirmed = false;
+   m_iDataSize = 0;
+   m_bAbortRequest = false;
+-  m_bInitialized = true;
+   m_TimeBack = DVD_NOPTS_VALUE;
+   m_TimeFront = DVD_NOPTS_VALUE;
+   m_drain.reset();
++  m_bInitialized = true;
+ }
+ 
+ void CDVDMessageQueue::Flush(CDVDMsg::Message type)
+ {
++  // Last references can stop a decoder or wait on a thread using this
++  // queue. Detach first and destroy the messages outside m_section.
++  std::list<DVDMessageListItem> retired;
+   std::unique_lock lock(m_section);
++  DetachMessages(type, retired);
++}
+ 
++void CDVDMessageQueue::DetachMessages(CDVDMsg::Message type,
++                                      std::list<DVDMessageListItem>& retired)
++{
+   m_inputWaitConfirmed = false;
+-  m_messages.remove_if([type](const DVDMessageListItem &item){
+-    return type == CDVDMsg::NONE || item.message->IsType(type);
+-  });
+-
+-  m_prioMessages.remove_if([type](const DVDMessageListItem &item){
+-    return type == CDVDMsg::NONE || item.message->IsType(type);
+-  });
++  const auto detach = [&](std::list<DVDMessageListItem>& messages)
++  {
++    if (type == CDVDMsg::NONE)
++    {
++      retired.splice(retired.end(), messages);
++      return;
++    }
++    for (auto it = messages.begin(); it != messages.end();)
++    {
++      const auto current = it++;
++      if (current->message->IsType(type))
++        retired.splice(retired.end(), messages, current);
++    }
++  };
++  detach(m_messages);
++  detach(m_prioMessages);
+ 
+   if (type == CDVDMsg::DEMUXER_PACKET ||  type == CDVDMsg::NONE)
+   {
+@@ -83,12 +98,10 @@ void CDVDMessageQueue::Abort()
+ 
+ void CDVDMessageQueue::End()
+ {
++  std::list<DVDMessageListItem> retired;
+   std::unique_lock lock(m_section);
+-
+-  Flush(CDVDMsg::NONE);
+-
+   m_bInitialized = false;
+-  m_iDataSize = 0;
++  DetachMessages(CDVDMsg::NONE, retired);
+   m_bAbortRequest = false;
+ }
+ 
+@@ -176,6 +189,7 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
+ {
+   if (following)
+     following->reset();
++  std::shared_ptr<CDVDMsg> previous;
+   std::unique_lock lock(m_section);
+ 
+   int ret = 0;
+@@ -212,6 +226,8 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
+         }
+       }
+ 
++      // Preserve the caller's reference on timeout. Release it after unlocking on success.
++      previous = std::move(pMsg);
+       pMsg = std::move(item.message);
+       msgs.pop_back();
+       // Take a reference under the existing lock. Do not consume the next packet,
+@@ -402,6 +418,12 @@ void CDVDMessageQueue::WaitUntilEmpty()
+   }
+ }
+ 
++int CDVDMessageQueue::GetDataSize() const
++{
++  std::unique_lock lock(m_section);
++  return m_iDataSize;
++}
++
+ int CDVDMessageQueue::GetLevel(bool dataLevel) const
+ {
+   std::unique_lock lock(m_section);
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.h b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+index a1fe4f56e7eda851989a8829c35f531f96945e11..73944359b7d2a038f2380fbeb0602eb5ac143e60 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.h
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+@@ -78,7 +78,7 @@ public:
+     return Get(pMsg, timeout, priority);
+   }
+ 
+-  int GetDataSize() const { return m_iDataSize; }
++  int GetDataSize() const;
+   double GetTimeSize() const;
+   unsigned GetPacketCount(CDVDMsg::Message type);
+   bool HasPendingSeek(bool includeRefresh = true) const;
+@@ -123,6 +123,7 @@ public:
+ 
+ private:
+   MsgQueueReturnCode Put(const std::shared_ptr<CDVDMsg>& pMsg, int priority, bool front);
++  void DetachMessages(CDVDMsg::Message type, std::list<DVDMessageListItem>& retired);
+   void UpdateTimeFront();
+   void UpdateTimeBack();
+ 
+@@ -130,7 +131,7 @@ private:
+   mutable CCriticalSection m_section;
+ 
+   std::atomic<bool> m_bAbortRequest = false;
+-  bool m_bInitialized;
++  std::atomic_bool m_bInitialized{false};
+   bool m_inputWaitConfirmed{false};
+   std::shared_ptr<CDVDMsgGeneralSynchronize> m_drain;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 03b2de62b4f482066caf90c2b495f9c6bef71037..5e9f35e5f4f86310da98d629b101b7d147c287d9 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -84,6 +84,7 @@
+ #include "threads/SingleLock.h"
+ #include "utils/FontUtils.h"
+ #include "utils/LibraryHdr.h"
++#include "utils/PlayerUtils.h"
+ #include "utils/StreamDetails.h"
+ #include "utils/StreamUtils.h"
+ #include "utils/StringUtils.h"
+@@ -1238,6 +1239,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+   m_bAbortRequest = false;
+   m_error = false;
+   m_bCloseRequest = false;
++  m_needsClose = true;
+   m_renderManager.PreInit();
+ 
+   // Hades: what the start says, taken before the thread starts: the thread writes m_item
+@@ -1252,8 +1254,13 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+   return true;
+ }
+ 
+-bool CVideoPlayer::CloseFile(bool reopen)
++bool CVideoPlayer::CloseFile(bool /*reopen*/)
+ {
++  // A retired player can outlive the first picture of its successor. UnInit
++  // clears shared picture data, GPU pacing and GUI depth, even without a renderer.
++  if (!m_needsClose)
++    return true;
++
+   CLog::Log(LOGINFO, "CVideoPlayer::CloseFile()");
+ 
+   // set the abort request so that other threads can finish up
+@@ -1297,6 +1304,7 @@ bool CVideoPlayer::CloseFile(bool reopen)
+   m_HasVideo = false;
+   m_HasAudio = false;
+ 
++  m_needsClose = false;
+   CLog::Log(LOGINFO, "VideoPlayer: finished waiting");
+   return true;
+ }
+@@ -2451,7 +2459,10 @@ void CVideoPlayer::Prepare()
+   m_processInfo->SetSpeed(1.0);
+   m_processInfo->SetTempo(1.0);
+   m_processInfo->SetFrameAdvance(false);
+-  m_State.Clear();
++  {
++    std::unique_lock lock(m_StateSection);
++    m_State.Clear();
++  }
+   m_discMenuOnly = false;
+   m_menuOnlyCandidateSince = {};
+   m_CurrentVideo.hint.Clear();
+@@ -2752,7 +2763,8 @@ void CVideoPlayer::PlayLoop()
+     if (m_displayLost)
+     {
+       emptySince.reset();
+-      CThread::Sleep(50ms);
++      // Resume on display reset or stop. Keep the bounded recheck if neither arrives.
++      AbortableWait(m_displayReady, 50ms);
+       continue;
+     }
+ 
+@@ -2863,30 +2875,18 @@ void CVideoPlayer::PlayLoop()
+     // update player state
+     UpdatePlayState(200);
+ 
+-    // make sure we run subtitle process here
+-    m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset,
+-                                   m_titleShift.At(m_clock.GetClock())); // (Hades)
+-    // Hades: and the lines of a subtitle file of pictures
++    // Use one clock sample for text and picture subtitles.
+     UpdateSubtitleFileTime();
+     // Hades: the lines a search after the latest seek found
+     DeliverFoundSubtitles();
+ 
+     // tell demuxer if we want to fill buffers
+-    if (m_demuxerSpeed != DVD_PLAYSPEED_PAUSE)
++    if (m_demuxerSpeed != DVD_PLAYSPEED_PAUSE && m_pDemuxer && m_pDemuxer->UsesBufferLevels())
+     {
+-      int audioLevel = 90;
+-      int videoLevel = 90;
+-      bool fillBuffer = false;
+-      if (m_CurrentAudio.id >= 0)
+-        audioLevel = m_VideoPlayerAudio->GetLevel();
+-      if (m_CurrentVideo.id >= 0)
+-        videoLevel = m_processInfo->GetLevelVQ();
+-      if (videoLevel < 85 && audioLevel < 85)
+-      {
+-        fillBuffer = true;
+-      }
+-      if (m_pDemuxer)
+-        m_pDemuxer->FillBuffer(fillBuffer);
++      // A missing stream used to count as 90 percent full. Keep reporting
++      // false in that case so a client can stop filling its queue.
++      m_pDemuxer->FillBuffer(m_CurrentAudio.id >= 0 && m_CurrentVideo.id >= 0 &&
++                             m_VideoPlayerAudio->GetLevel() < 85 && m_processInfo->GetLevelVQ() < 85);
+     }
+ 
+     // If the queues are full, no need to read more, unless the full queue belongs
+@@ -3127,9 +3127,10 @@ void CVideoPlayer::PlayLoop()
+     CheckBetterStream(m_CurrentAudioID3, pStream);
+ 
+     // demux video stream
+-    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_SUBTITLES_PARSECAPTIONS) && CheckIsCurrent(m_CurrentVideo, pStream, pPacket))
++    if (m_pCCDemuxer && CheckIsCurrent(m_CurrentVideo, pStream, pPacket))
+     {
+-      if (m_pCCDemuxer)
++      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++              CSettings::SETTING_SUBTITLES_PARSECAPTIONS))
+       {
+         bool first = true;
+         while (!m_bAbortRequest)
+@@ -3157,16 +3158,14 @@ void CVideoPlayer::PlayLoop()
+       }
+     }
+ 
+-    if (IsInMenuInternal())
++    if (const auto menu =
++            CDVDInputStream::GetActiveMenu(m_pInputStream, m_dvd.state == DVDSTATE_STILL))
+     {
+-      if (std::shared_ptr<CDVDInputStream::IMenus> menu = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
+-      {
+-        double correction = menu->GetTimeStampCorrection();
+-        if (pPacket->dts != DVD_NOPTS_VALUE && pPacket->dts > correction)
+-          pPacket->dts -= correction;
+-        if (pPacket->pts != DVD_NOPTS_VALUE && pPacket->pts > correction)
+-          pPacket->pts -= correction;
+-      }
++      const double correction = menu->GetTimeStampCorrection();
++      if (pPacket->dts != DVD_NOPTS_VALUE && pPacket->dts > correction)
++        pPacket->dts -= correction;
++      if (pPacket->pts != DVD_NOPTS_VALUE && pPacket->pts > correction)
++        pPacket->pts -= correction;
+       if (m_dvd.syncClock)
+       {
+         m_clock.Discontinuity(pPacket->dts);
+@@ -4321,10 +4320,15 @@ void CVideoPlayer::HandlePlaySpeed()
+       m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_INSYNC;
+       m_CurrentVideo.avsync = CCurrentStream::AV_SYNC_NONE;
+       m_CurrentVideo.starttimePending = false;
+-      m_VideoPlayerAudio->SendMessage(
+-          std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
+-      m_VideoPlayerVideo->SendMessage(
+-          std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
++      // Skip only absent streams. A selected stream with a closed queue should still warn.
++      if (m_CurrentAudio.id >= 0 || m_VideoPlayerAudio->IsInited())
++        m_VideoPlayerAudio->SendMessage(
++            std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
++      if (m_CurrentVideo.id >= 0 || m_VideoPlayerVideo->IsInited())
++        m_VideoPlayerVideo->SendMessage(
++            std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
++      else
++        m_processInfo->SetLevelVQ(0); // SendMessage also refreshed the empty queue's level.
+       m_clockAligned = true; // (Hades: what was told is not changed by the end of the wait for data)
+       SetCaching(CACHESTATE_DONE);
+       m_clockAligned = false;
+@@ -4919,9 +4923,9 @@ void CVideoPlayer::QueueAutoSceneSkip(std::chrono::milliseconds seekTime)
+ 
+     SetCaching(CACHESTATE_DONE);
+ 
+-    // Abort the processing loop immediately, but keep the playback result as "ended".
++    // Abort the processing loop immediately, but keep the playback result as "ended", unless the
++    // user closes it at the same moment (m_bCloseRequest is set by CloseFile() alone).
+     // The caller sets LastEditTime and suppresses any re-trigger (the player is terminating)
+-    m_bCloseRequest = false;
+     m_error = false;
+     m_bAbortRequest = true;
+ 
+@@ -5241,11 +5245,17 @@ bool CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
+   {
+     using enum CDVDInputStream::UpdateState;
+     case FINISHED:
++    {
++      std::unique_lock lock(m_StateSection);
+       m_State.timeMax = m_State.time = STREAM_FINISHED;
+       break;
++    }
+     case NOT_PLAYED:
++    {
++      std::unique_lock lock(m_StateSection);
+       m_State.Clear();
+       break;
++    }
+     case NONE:
+       break;
+   }
+@@ -6600,7 +6610,7 @@ void CVideoPlayer::SeekToNearestTarget(Direction direction,
+                                        bool includeChapters,
+                                        bool includeScenes)
+ {
+-  if (!m_State.canseek)
++  if (!CanSeek())
+     return;
+ 
+   const int64_t time = GetTime();
+@@ -7999,6 +8009,12 @@ void CVideoPlayer::UpdateSubtitleFileTime()
+   const double clock{m_clock.GetClock()};
+   const std::optional<double> shift{m_titleShift.Told() ? std::optional<double>(m_titleShift.At(clock))
+                                                         : std::nullopt};
++  if (m_VideoPlayerSubtitle->HasFileParser())
++  {
++    const double pts = clock + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay();
++    m_VideoPlayerSubtitle->Process(pts, m_State.time_offset, shift.value_or(0.0));
++  }
++
+   m_overlayContainer.SetTitleShift(shift);
+   if (!shift)
+     return;
+@@ -9236,18 +9252,9 @@ bool CVideoPlayer::OnAction(const CAction &action)
+ 
+ bool CVideoPlayer::IsInMenuInternal() const
+ {
+-  std::shared_ptr<CDVDInputStream::IMenus> pStream = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+-  if (pStream)
+-  {
+-    if (m_dvd.state == DVDSTATE_STILL)
+-      return true;
+-    else
+-      return pStream->IsInMenu();
+-  }
+-  return false;
++  return CDVDInputStream::GetActiveMenu(m_pInputStream, m_dvd.state == DVDSTATE_STILL) != nullptr;
+ }
+ 
+-
+ bool CVideoPlayer::IsInMenu() const
+ {
+   std::unique_lock lock(m_StateSection);
+@@ -10358,6 +10365,7 @@ void CVideoPlayer::OnLostDisplay()
+       m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true),
+                                       1);
+     m_clock.Pause(true);
++    m_displayReady.Reset();
+     m_displayLost = true;
+   }
+   FlushRenderer();
+@@ -10387,12 +10395,13 @@ void CVideoPlayer::OnResetDisplay()
+   m_displayLost = false;
+   if (m_VideoPlayerAudio->IsInited())
+     m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
++  m_displayReady.Set();
+ }
+ 
+ void CVideoPlayer::AttachPlayedVideo(CFileItem& item) const
+ {
+   VideoStreamInfo info;
+-  GetVideoStreamInfo(CURRENT_STREAM, info);
++  ReadVideoStream(CURRENT_STREAM, info, false);
+   if (!info.valid)
+     return;
+   KODI::UTILS::LIBRARYHDR::Played played;
+@@ -10425,7 +10434,7 @@ void CVideoPlayer::UpdateFileItemStreamDetails(CFileItem& item, UpdateStreamDeta
+   AudioStreamInfo audioInfo;
+   SubtitleStreamInfo subtitleInfo;
+   CVideoInfoTag* info = item.GetVideoInfoTag();
+-  GetVideoStreamInfo(CURRENT_STREAM, videoInfo);
++  ReadVideoStream(CURRENT_STREAM, videoInfo, false);
+   info->m_streamDetails.SetStreams(videoInfo, m_processInfo->GetMaxTime() / 1000, audioInfo,
+                                    subtitleInfo, CStreamDetail::MEDIA);
+ 
+@@ -10541,6 +10550,11 @@ void CVideoPlayer::UpdateContentState()
+ }
+ 
+ void CVideoPlayer::GetVideoStreamInfo(int streamId, VideoStreamInfo& info) const
++{
++  ReadVideoStream(streamId, info, true);
++}
++
++void CVideoPlayer::ReadVideoStream(int streamId, VideoStreamInfo& info, bool includeRects) const
+ {
+   std::unique_lock lock(m_content.m_section);
+ 
+@@ -10560,7 +10574,8 @@ void CVideoPlayer::GetVideoStreamInfo(int streamId, VideoStreamInfo& info) const
+   if (!s.name.empty())
+     info.name = s.name;
+ 
+-  m_renderManager.GetVideoRect(info.SrcRect, info.DestRect, info.VideoRect);
++  if (includeRects)
++    m_renderManager.GetVideoRect(info.SrcRect, info.DestRect, info.VideoRect);
+ 
+   info.valid = true;
+   info.bitrate = s.bitrate;
+@@ -10783,9 +10798,7 @@ void CVideoPlayer::NotifySubtitleUpdate(int flags)
+       CVariant contentEntry(CVariant::VariantTypeObject);
+       contentEntry["index"] = stream;
+       contentEntry["codec"] = info.codecDesc;
+-      contentEntry["isdefault"] = (info.flags & StreamFlags::FLAG_DEFAULT) != 0;
+-      contentEntry["isforced"] = (info.flags & StreamFlags::FLAG_FORCED) != 0;
+-      contentEntry["isimpaired"] = (info.flags & StreamFlags::FLAG_VISUAL_IMPAIRED) != 0;
++      CPlayerUtils::SetStreamFlags(contentEntry, info);
+       contentEntry["language"] = info.language.AsBcp47();
+       contentEntry["name"] = info.name;
+       data["property"]["currentsubtitle"] = contentEntry;
+@@ -10809,9 +10822,7 @@ void CVideoPlayer::NotifyAudioUpdate()
+   contentEntry["bitrate"] = info.bitrate;
+   contentEntry["channels"] = info.channels;
+   contentEntry["codec"] = info.codecDesc;
+-  contentEntry["isdefault"] = (info.flags & StreamFlags::FLAG_DEFAULT) != 0;
+-  contentEntry["isimpaired"] = (info.flags & StreamFlags::FLAG_HEARING_IMPAIRED) != 0;
+-  contentEntry["isoriginal"] = (info.flags & StreamFlags::FLAG_ORIGINAL) != 0;
++  CPlayerUtils::SetStreamFlags(contentEntry, info);
+   contentEntry["language"] = info.language.AsBcp47();
+   contentEntry["name"] = info.name;
+   contentEntry["samplerate"] = info.samplerate;
+@@ -10825,7 +10836,7 @@ void CVideoPlayer::NotifyVideoUpdate()
+ {
+   VideoStreamInfo info;
+   const int stream = m_processInfo->GetVideoSettings().m_VideoStream;
+-  GetVideoStreamInfo(stream, info);
++  ReadVideoStream(stream, info, false);
+   if (!info.valid)
+     return;
+   CVariant data;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index eb03ebf18eb3ded3a817b5dffe1e46cf0483cab0..5e5a585561f51980befa0e1253bf363ad2c4d472 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -35,6 +35,7 @@
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+ #include "guilib/DispResource.h"
++#include "threads/Event.h"
+ #include "threads/SystemClock.h"
+ #include "threads/Thread.h"
+ #include "utils/LanguageTag.h"
+@@ -757,6 +758,9 @@ protected:
+   void UpdateContentState();
+ 
+   void UpdateFileItemStreamDetails(CFileItem& item, UpdateStreamDetails update);
++  //! Library writes and stream announcements need only the selected stream.
++  //! The renderer can be moving its rectangles while the player closes a file.
++  void ReadVideoStream(int streamId, VideoStreamInfo& info, bool includeRects) const;
+   /*!
+    * \brief Hades: what this playback found of the HDR of its video, put on \p item for the
+    *        details that the library keeps of it (video/PlayedVideoHdr.h)
+@@ -838,9 +842,11 @@ protected:
+   //! Hades: the decoder of the test patterns was drained at the end of the input since the last flush
+   bool m_hadesStillsDrained{false};
+   CPlayerOptions m_playerOptions;
+-  bool m_bAbortRequest;
++  std::atomic<bool> m_bAbortRequest{false};
+   bool m_error;
+   std::atomic<bool> m_bCloseRequest{false};
++  //! OpenFile and CloseFile on the application thread own one renderer lifetime.
++  bool m_needsClose{false};
+ 
+   ECacheState  m_caching;
+   XbmcThreads::EndTime<> m_cachingTimer;
+@@ -1096,8 +1102,8 @@ protected:
+   CEdl m_Edl;
+   bool m_SkipCommercials;
+ 
+-  bool m_HasVideo;
+-  bool m_HasAudio;
++  std::atomic<bool> m_HasVideo{false};
++  std::atomic<bool> m_HasAudio{false};
+   //! The audio engine had no sink for the audio stream (PLAYER_AUDIO_OUTPUT_FAILED): the stream
+   //! is closed and the video plays alone. No audio stream is opened by itself until the next
+   //! file or until the user chooses one, except the one that was closed when an engine that
+@@ -1131,6 +1137,8 @@ protected:
+   void WaitForDisplay();
+ 
+   std::atomic<bool> m_displayLost;
++  // Reset on loss and left set after recovery, including a return just before the wait.
++  CEvent m_displayReady{true, true};
+   //! Hades: held while the state of the display is changed and told to the stream players
+   //! (OnLostDisplay(), OnResetDisplay()), and while a stream player that opens is told it
+   //! (OpenAudioStream(), OpenVideoStream()): each player gets the pause of the last change last
+@@ -1202,8 +1210,8 @@ protected:
+   //! Hades: the title's time less the player's when a subtitle file of pictures was read last, of
+   //! the picture shown (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME::Moved())
+   std::optional<double> m_subtitleFilePlaced;
+-  //! Hades: the lines of a subtitle file of pictures follow the title's time of the picture shown;
+-  //! where it jumps against the player's, the file is read again. On the player's thread.
++  //! Hades: text and picture subtitle files follow the same title time. A jump to a new
++  //! playlist also starts reading the picture file again. On the player's thread.
+   void UpdateSubtitleFileTime();
+   //! Hades: the time in a subtitle file of a time of the player: on the title's time where a title
+   //! tells it (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME), else the player's time as it was
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 3a824981efff29009aa067815558223344d79cdb..43bd77351e2b181b94c9213dcb4df2e1e195db23 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -1363,7 +1363,8 @@ void CVideoPlayerAudio::SetSpeed(int speed)
+ void CVideoPlayerAudio::Flush(bool sync)
+ {
+   m_messageQueue.Flush();
+-  m_messageQueue.Put(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
++  if (m_messageQueue.IsInited())
++    m_messageQueue.Put(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
+ 
+   m_audioSink.AbortAddPackets();
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+index 7a0bb7ffb5003db583f43512a7e5aeeab3a3eee8..1e7e364957d487282680d8f09303ea509c190677 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+@@ -273,6 +273,12 @@ void CVideoPlayerSubtitle::CloseStream(bool bWaitForBuffers)
+     m_pOverlayContainer->ClearSubtitles();
+ }
+ 
++bool CVideoPlayerSubtitle::HasFileParser()
++{
++  std::unique_lock lock(m_section);
++  return m_pSubtitleFileParser != nullptr;
++}
++
+ void CVideoPlayerSubtitle::Process(double pts, double offset, double titleShift)
+ {
+   std::unique_lock lock(m_section);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+index 5ed1109af28958e506166333c34933049b285757..24a8d3546d17377632f14a8f7ea785593b3afafe 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+@@ -29,6 +29,8 @@ public:
+   CVideoPlayerSubtitle(CDVDOverlayContainer* pOverlayContainer, CProcessInfo &processInfo);
+   ~CVideoPlayerSubtitle() override;
+ 
++  bool HasFileParser();
++
+   /*!
+    * \param titleShift Hades: the time of the title less the player's, of the picture shown now
+    *        (DemuxPacket::titleShift): the lines of a subtitle file are drawn on the title's time
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 07f9dedc2137f93100b242ca6e15630b0b8ec563..58b479e8b3341dd2a6629b62b0de7c321a70a21e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -88,10 +88,8 @@ CVideoPlayerVideo::CVideoPlayerVideo(CDVDClock* pClock,
+   m_pOverlayContainer = pOverlayContainer;
+   m_speed = DVD_PLAYSPEED_NORMAL;
+ 
+-  m_bRenderSubs = false;
+   m_paused = false;
+   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+-  m_iSubtitleDelay = 0;
+   m_iLateFrames = 0;
+   m_iDroppedRequest = 0;
+   m_fForcedAspectRatio = 0;
+@@ -114,8 +112,8 @@ CVideoPlayerVideo::CVideoPlayerVideo(CDVDClock* pClock,
+   // Hades: the render manager picks the overlays again for the pictures it holds while the clock
+   // stands (OverlaySelection.h): from these overlays, subtitles hidden and not delayed, as here
+   m_renderManager.SetOverlayContainer(m_pOverlayContainer);
+-  m_renderManager.SetSubtitlesShown(m_bRenderSubs);
+-  m_renderManager.SetSubtitleDelay(m_iSubtitleDelay);
++  m_renderManager.SetSubtitlesShown(false);
++  m_renderManager.SetSubtitleDelay(0.0);
+ }
+ 
+ CVideoPlayerVideo::~CVideoPlayerVideo()
+@@ -1212,7 +1210,10 @@ void CVideoPlayerVideo::Flush(bool sync)
+   /* flush using message as this gets called from VideoPlayer thread */
+   /* and any demux packet that has been taken out of queue need to */
+   /* be disposed of before we flush */
+-  SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
++  if (m_messageQueue.IsInited())
++    SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
++  else
++    m_processInfo.SetLevelVQ(m_messageQueue.GetLevel());
+   m_bAbortOutput = true;
+ }
+ 
+@@ -1251,9 +1252,18 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
+               (p.title - p.previous) / DVD_MSEC_TO_TIME(1), p.picture / DVD_TIME_BASE);
+ }
+ 
++bool CVideoPlayerVideo::IsSubtitleEnabled()
++{
++  return m_renderManager.SubtitleChoiceNow().on;
++}
++
++double CVideoPlayerVideo::GetSubtitleDelay()
++{
++  return m_renderManager.SubtitleChoiceNow().delay;
++}
++
+ void CVideoPlayerVideo::EnableSubtitle(bool bEnable)
+ {
+-  m_bRenderSubs = bEnable;
+   // Hades: ... and a picture held for the screen while the clock stands shows it
+   // (OverlaySelection.h)
+   m_renderManager.SetSubtitlesShown(bEnable);
+@@ -1261,7 +1271,6 @@ void CVideoPlayerVideo::EnableSubtitle(bool bEnable)
+ 
+ void CVideoPlayerVideo::SetSubtitleDelay(double delay)
+ {
+-  m_iSubtitleDelay = delay;
+   m_renderManager.SetSubtitleDelay(delay); // (Hades: OverlaySelection.h)
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index 417c9f3935ffc84ac970c94362dd9eeedbe54602..cbbc2b15e604efc732618dbd8f00a9922ab3c1d9 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -73,8 +73,8 @@ public:
+   void FlushMessages() override;
+ 
+   void EnableSubtitle(bool bEnable) override;
+-  bool IsSubtitleEnabled() override { return m_bRenderSubs; }
+-  double GetSubtitleDelay() override { return m_iSubtitleDelay; }
++  bool IsSubtitleEnabled() override;
++  double GetSubtitleDelay() override;
+   void SetSubtitleDelay(double delay) override;
+   bool IsStalled() const override { return m_stalled; }
+   bool IsWaitingForStartData() const override
+@@ -127,8 +127,6 @@ protected:
+   int CalcDropRequirement(double pts);
+   void ResetSeekDrop();
+ 
+-  double m_iSubtitleDelay;
+-
+   int m_iLateFrames;
+   int m_iDroppedFrames;
+   int m_iDroppedRequest;
+@@ -142,7 +140,6 @@ protected:
+                              //this is increased exponentially from CVideoPlayerVideo::CalcFrameRate()
+ 
+   bool m_bFpsInvalid;        // needed to ignore fps (e.g. dvd stills)
+-  bool m_bRenderSubs;
+   float m_fForcedAspectRatio;
+   int m_speed;
+   std::atomic_bool m_stalled = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index adce3c13f387d696c727ef7a25400d1e59fdeebb..9e371017589efcccdca6dd5ce7018767464ed93d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -152,9 +152,35 @@ unsigned int CRenderManager::GetOrientation() const
+ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
+ {
+   std::unique_lock lock(m_statelock);
+-  if (m_pRenderer)
++  if (!m_pRenderer)
++    return;
++
++  // File settings can arrive on a job thread while a shader is reading
++  // the current settings. Publish them at the next render boundary.
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    m_pendingSettings = settings;
++    if (m_pendingViewMode)
++      m_pendingViewMode = settings.m_ViewMode;
++    return;
++  }
++
++  ApplyPendingSettings();
++  m_pRenderer->SetVideoSettings(settings);
++}
++
++void CRenderManager::ApplyPendingSettings()
++{
++  if (m_pendingSettings)
++  {
++    m_pRenderer->SetVideoSettings(*m_pendingSettings);
++    m_pendingSettings.reset();
++  }
++  if (m_pendingViewMode)
+   {
+-    m_pRenderer->SetVideoSettings(settings);
++    m_pRenderer->SetViewMode(*m_pendingViewMode);
++    m_pendingViewMode.reset();
++    m_playerPort->VideoParamsChange();
+   }
+ }
+ 
+@@ -363,6 +389,7 @@ bool CRenderManager::Configure()
+     m_playerPort->UpdateGuiRender(true);
+     m_playerPort->UpdateVideoRender(m_pRenderer->VideoBypassesFramebuffer());
+ 
++    m_queueBoundary = m_addSerial;
+     m_discardedThrough.store(m_addSerial, std::memory_order_relaxed);
+     m_queued.clear();
+     m_discard.clear();
+@@ -530,6 +557,7 @@ void CRenderManager::FrameMove()
+         return;
+     }
+ 
++    ApplyPendingSettings();
+     CheckEnableClockSync();
+ 
+     // Hades: the sound outputs or the display changed during the video: the lip sync with the
+@@ -563,11 +591,10 @@ void CRenderManager::FrameMove()
+     if (m_presentstep == PRESENT_READY)
+       PrepareNextRender();
+ 
+-    if (m_presentstep == PRESENT_FLIP)
+-    {
++    const bool flipped = m_presentstep == PRESENT_FLIP;
++    if (flipped)
+       m_presentstep = PRESENT_FRAME;
+-      m_presentevent.notifyAll();
+-    }
++    const bool wasFull = m_free.empty();
+ 
+     // release all previous
+     for (std::deque<int>::iterator it = m_discard.begin(); it != m_discard.end(); )
+@@ -586,6 +613,10 @@ void CRenderManager::FrameMove()
+     }
+ 
+     m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
++    // A renderer fence can retire on a pass without a flip. Wake the
++    // producer as soon as a slot is free, even if the queue was empty.
++    if (flipped || (wasFull && !m_free.empty()))
++      m_presentevent.notifyAll();
+     m_bRenderGUI = true;
+   }
+ 
+@@ -724,6 +755,14 @@ void CRenderManager::UnInit()
+ 
+   std::unique_lock lock(m_statelock);
+ 
++  std::string skips;
++  {
++    std::unique_lock lock2(m_presentlock);
++    skips = m_skipsTold.Finish();
++  }
++  if (!skips.empty())
++    CLog::Log(LOGINFO, "CRenderManager: {}", skips);
++
+   m_overlays.UnInit();
+   m_debugRenderer.Dispose();
+ 
+@@ -754,9 +793,6 @@ void CRenderManager::UnInit()
+ 
+ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+ {
+-  if (!m_pRenderer)
+-    return true;
+-
+   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
+   {
+     CLog::Log(LOGDEBUG, "{} - flushing renderer", __FUNCTION__);
+@@ -767,11 +803,15 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+ #endif
+ 
+     std::unique_lock lock(m_statelock);
+-    std::unique_lock lock2(m_presentlock);
+-    std::unique_lock lock3(m_datalock);
+-
+-    if (m_pRenderer)
++    // The renderer may have closed after a worker posted the flush.
++    if (!m_pRenderer)
+     {
++      m_flushEvent.Set();
++      return true;
++    }
++    {
++      std::unique_lock lock2(m_presentlock);
++      std::unique_lock lock3(m_datalock);
+       m_overlays.Flush();
+       for (SPresent& present : m_Queue)
+         present.overlays = {}; // (Hades: OverlaySelection.h)
+@@ -784,6 +824,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+ 
+       if (!m_pRenderer->Flush(saveBuffers))
+       {
++        m_queueBoundary = m_addSerial;
+         m_discardedThrough.store(m_addSerial, std::memory_order_relaxed);
+         m_queued.clear();
+         m_discard.clear();
+@@ -794,6 +835,8 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+         m_lateframes = -1;
+         for (int i = 1; i < m_QueueSize; i++)
+           m_free.push_back(i);
++        if (!m_free.empty())
++          m_presentevent.notifyAll();
+       }
+ 
+       m_flushEvent.Set();
+@@ -813,7 +856,12 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+   }
+   else
+   {
+-    m_flushEvent.Reset();
++    {
++      std::unique_lock lock(m_statelock);
++      if (!m_pRenderer)
++        return true;
++      m_flushEvent.Reset();
++    }
+     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RENDERER_FLUSH);
+     if (wait)
+     {
+@@ -855,6 +903,8 @@ void CRenderManager::CreateRenderer()
+ 
+ void CRenderManager::DeleteRenderer()
+ {
++  m_pendingSettings.reset();
++  m_pendingViewMode.reset();
+   if (m_pRenderer)
+   {
+     CLog::Log(LOGDEBUG, "{} - deleting renderer", __FUNCTION__);
+@@ -1078,7 +1128,15 @@ void CRenderManager::SetViewMode(int iViewMode)
+ {
+   std::unique_lock lock(m_statelock);
+   if (m_pRenderer)
++  {
++    if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
++    {
++      m_pendingViewMode = iViewMode;
++      return;
++    }
++    ApplyPendingSettings();
+     m_pRenderer->SetViewMode(iViewMode);
++  }
+   m_playerPort->VideoParamsChange();
+ }
+ 
+@@ -1140,6 +1198,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+         RenderWithoutPicture();
+       return;
+     }
++    ApplyPendingSettings();
+   }
+ 
+   // Hades: the video is drawn in the GUI pass, under the GUI, also where the GUI of this frame is
+@@ -1892,6 +1951,7 @@ void CRenderManager::SubtitleBarsToOverlays()
+ 
+ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod, bool wait)
+ {
++  const auto arrived = std::chrono::steady_clock::now();
+   std::unique_lock lock(m_presentlock);
+ 
+   if (m_free.empty())
+@@ -1959,6 +2019,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
+   if (m.overlays.valid && m.overlays.pts != picture.pts)
+     m.overlays = {};
+   m_queued.push_back(m_free.front());
++  m.delivery = {arrived, std::chrono::steady_clock::now(), m_queued.size()};
+   m_free.pop_front();
+   m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
+ 
+@@ -2162,8 +2223,8 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
+   XbmcThreads::EndTime<> endtime{timeout};
+   while(m_free.empty())
+   {
+-    m_presentevent.wait(lock, std::min(50ms, timeout));
+-    if (endtime.IsTimePast() || bStop)
++    m_presentevent.wait(lock, std::min(50ms, endtime.GetTimeLeft()));
++    if (bStop || (m_free.empty() && endtime.IsTimePast()))
+     {
+       return -1;
+     }
+@@ -2232,11 +2293,9 @@ void CRenderManager::PrepareNextRender()
+   // (RenderQueueOrder.h). Not in reverse, where the queue runs backwards.
+   if (!m_forceNext && m_dvdClock.GetClockSpeed() > 0 && m_queued.size() > 1)
+   {
+-    std::vector<double> queuedPts;
+-    queuedPts.reserve(m_queued.size());
+-    for (const int idx : m_queued)
+-      queuedPts.push_back(m_Queue[idx].pts);
+-    for (size_t drop = KODI::RENDERQUEUE::OutOfOrderHead(queuedPts, renderPts); drop > 0; --drop)
++    const auto ptsAt = [this](size_t i) { return m_Queue[m_queued[i]].pts; };
++    const size_t expired = KODI::RENDERQUEUE::OutOfOrderHead(m_queued.size(), renderPts, ptsAt);
++    for (size_t drop = expired; drop > 0; --drop)
+     {
+       CLog::Log(LOGWARNING,
+                 "CRenderManager::PrepareNextRender - a picture timed {:.3f} s, later than the ones "
+@@ -2337,6 +2396,7 @@ void CRenderManager::PrepareNextRender()
+   if (renderPts >= nextFramePts || m_forceNext)
+   {
+     // see if any future queued frames are already due
++    const auto firstQueued = m_queued.front();
+     auto iter = m_queued.begin();
+     int idx = *iter;
+     ++iter;
+@@ -2391,7 +2451,9 @@ void CRenderManager::PrepareNextRender()
+                                              m_QueueSkip - skippedBefore,
+                                              renderPts - m_Queue[idx].pts, frametime / 1000.0,
+                                              m_fps > 0.0f ? 1000.0 / static_cast<double>(m_fps) : 0.0, m_QueueSkip,
+-                                             frameOnScreen, m_dvdClock.GetClockSpeed());
++                                             frameOnScreen, m_dvdClock.GetClockSpeed(),
++                                             m_Queue[firstQueued].delivery, m_Queue[idx].delivery,
++                                             m_Queue[idx].pts - m_Queue[firstQueued].pts);
+         !told.empty())
+       CLog::Log(LOGINFO, "CRenderManager: {}", told);
+     m_presentstep = PRESENT_FLIP;
+@@ -2410,6 +2472,19 @@ void CRenderManager::PrepareNextRender()
+   }
+   else if (!combined && renderPts > (nextFramePts - frametime))
+   {
++    // This early choice is for blending. After a held picture, a renderer
++    // that only draws the new one would show the first moving frame for
++    // two refreshes. With one frame per refresh, keep the previous picture
++    // until the usual deadline. Do not compare across a queue reset.
++    const auto& current = m_Queue[m_presentsource];
++    if (m_ignoresPastPicture && m_clockSync.m_enabled && !clockPaused &&
++        current.serial > m_queueBoundary &&
++        current.pts != DVD_NOPTS_VALUE && nextFramePts - current.pts >= 1.5 * frametime &&
++        current.presentmethod == PRESENT_METHOD_SINGLE &&
++        m_Queue[m_queued.front()].presentmethod == PRESENT_METHOD_SINGLE &&
++        std::abs(m_dvdClock.GetClockSpeed() * m_fps * frametime / DVD_TIME_BASE - 1.0) < 0.0005)
++      return;
++
+     m_lateframes = 0;
+     m_presentstep = PRESENT_FLIP;
+     if (const auto said = m_startSkips.Shown(renderPts - m_Queue[m_queued.front()].pts); !said.empty())
+@@ -2444,6 +2519,7 @@ void CRenderManager::DiscardBuffer()
+     m_discard.push_back(m_queued.front());
+     m_queued.pop_front();
+   }
++  m_queueBoundary = m_addSerial;
+   m_discardedThrough.store(m_addSerial, std::memory_order_relaxed);
+   // A seek or decoder restart discards the old queue. As on configuration, give the
+   // new pictures their normal grace interval and stop asking the decoder for drops.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index b6ba06cd43adf9fd120675c2049f81ca6da5ad1b..236bfc2e254a57b411344790432caf76745dbaa2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -277,6 +277,8 @@ protected:
+   bool Configure();
+   void CreateRenderer();
+   void DeleteRenderer();
++  //! Set on the player thread, consumed with m_statelock on the render thread.
++  void ApplyPendingSettings();
+ 
+   //! Video-only tap: serve VIDEO capture requests from the just-presented frame.
+   void ServiceVideoCaptures();
+@@ -297,6 +299,8 @@ protected:
+   bool ClockSyncFits();
+ 
+   CBaseRenderer *m_pRenderer = nullptr;
++  std::optional<CVideoSettings> m_pendingSettings;
++  std::optional<int> m_pendingViewMode;
+   //! Owns the video tap's private FBO; render-thread only, reset in UnInit
+   std::unique_ptr<KODI::RENDERING::CAPTURE::CCaptureBlit> m_captureBlit;
+   //! Hades: the depth measured from a 3D video's two pictures; render thread only, its graphics
+@@ -333,7 +337,7 @@ protected:
+   //! ... and what a picture says (Dolby Vision, HDR10+ or HLG found in it). Returns whether the
+   //! mode is to be chosen again: the setting is on, and the video no longer takes the multiples.
+   bool UpdateWholeMultipleVideo(const VideoPicture& picture);
+-  bool m_bRenderGUI = true;
++  std::atomic<bool> m_bRenderGUI{true};
+   bool m_renderedDebugOverlay = false;
+   //! Hades: the video of the last GUI pass was drawn in it because its GUI was not composited
+   //! (KODI::RENDERING::VideoInGuiPass()): what the log said last
+@@ -405,6 +409,7 @@ protected:
+     EFIELDSYNC     presentfield;
+     EPRESENTMETHOD presentmethod;
+     uint64_t serial; //!< Hades: the number it was added with (CSeekTrace)
++    KODI::RENDERQUEUE::CSkipsTold::Delivery delivery{};
+     //! Hades: the payloads of the picture for Player.Process(video.sidedata); null unless read
+     std::shared_ptr<const KODI::UTILS::SIDEDATA::Snapshot> sideData;
+     //! Hades: what the picture is zoomed to (ActiveAreaZoom.h)
+@@ -437,6 +442,9 @@ protected:
+   void SubtitleBarsToOverlays();
+   //! Hades: the frames added so far, and the seeks whose first frame is to come (m_presentlock)
+   uint64_t m_addSerial = 0;
++  //! Scheduling runs under m_presentlock. The analyzer reads the same boundary outside
++  //! that lock, so only its published copy needs an atomic load.
++  uint64_t m_queueBoundary = 0;
+   //! Hades: last serial before a queue reset. Written under m_presentlock, read on the render
+   //! thread only while the analyzer is open. The old picture may stay visible through a seek.
+   std::atomic<uint64_t> m_discardedThrough{0};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderQueueOrder.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderQueueOrder.h
+index 1b454a21b27641178307ac6f84d81057b992e236..d86ab8715978a2d6c7d0afe0f518594467d8a7dc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderQueueOrder.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderQueueOrder.h
+@@ -28,25 +28,32 @@ namespace KODI::RENDERQUEUE
+ 
+ /*!
+  * \brief How many pictures at the head of the render queue are left out before one is presented.
+- * \param queuedPts The times of the queued pictures, in the queue's order
++ * \param count Number of queued pictures
++ * \param at Timestamp by position, in queue order
+  * \param renderPts The time the picture presented now is for
+  * \return The pictures at the head that are timed later than the last queued picture that is due
+  *         (none while no picture after the first is due, or the first is)
+  */
+-inline size_t OutOfOrderHead(const std::vector<double>& queuedPts, double renderPts)
++template<class At>
++inline size_t OutOfOrderHead(size_t count, double renderPts, const At& at)
+ {
+-  if (queuedPts.size() < 2 || queuedPts[0] == DVD_NOPTS_VALUE || renderPts >= queuedPts[0])
++  if (count < 2 || at(0) == DVD_NOPTS_VALUE || renderPts >= at(0))
+     return 0;
+   size_t due = 0;
+-  for (size_t i = 1; i < queuedPts.size(); ++i)
+-    if (queuedPts[i] != DVD_NOPTS_VALUE && renderPts >= queuedPts[i])
++  for (size_t i = 1; i < count; ++i)
++    if (at(i) != DVD_NOPTS_VALUE && renderPts >= at(i))
+       due = i;
+   if (due == 0)
+     return 0;
+   size_t drop = 0;
+-  while (drop < due && queuedPts[drop] != DVD_NOPTS_VALUE && queuedPts[drop] > queuedPts[due])
++  while (drop < due && at(drop) != DVD_NOPTS_VALUE && at(drop) > at(due))
+     ++drop;
+   return drop;
+ }
+ 
++
++inline size_t OutOfOrderHead(const std::vector<double>& queuedPts, double renderPts)
++{
++  return OutOfOrderHead(queuedPts.size(), renderPts, [&](size_t i) { return queuedPts[i]; });
++}
+ } // namespace KODI::RENDERQUEUE
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h b/xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h
+index c65c1c7f82235ccf92f66f7f7a1161141cc1c765..cbc25da49cbe269073df182fbffd0bb1148c7cfc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StartSkips.h
+@@ -114,31 +114,48 @@ private:
+  * \brief Hades: each choice of a picture that skipped pictures while the video plays (counted in
+  *        the player information), told in kodi.log with what came before it
+  *
+- * A picture is skipped when the one after it is due as well (late by nearly a period or more, the
+- * renderer's rule). That has two causes, which kodi.log tells apart: the output showed no new
+- * picture for longer than a refresh and a half before this choice (a pass of the interface, a
+- * change of mode, a seek, the render thread held up: the time since the picture before was chosen
+- * says it), or the pictures were already late when they came (the decoder, the player). A third since
+- * 3.0.1: the clock itself was moved ahead between the two choices, to follow its sound
+- * (CDVDClock::ErrorAdjust()), and the pictures were in time. Up to 1.2.3 the
+- * player information counted them without a word in kodi.log. MOST lines a video, then one that
+- * says the rest are counted only.
++ * Report the measured intervals, including time spent getting into the
++ * queue and time in it. A gap between choices does not on its own tell
++ * which thread stalled or why the player clock advanced. Limit to MOST
++ * detailed lines per video. Report the number of late pictures separately
++ * at the end if a video exceeded this limit.
+  */
+ class CSkipsTold
+ {
+ public:
+   using Clock = std::chrono::steady_clock;
++  struct Delivery
++  {
++    Clock::time_point arrived;
++    Clock::time_point queued;
++    std::size_t depth;
++  };
++
+   static constexpr int MOST = 10;
+ 
+   //! a video starts (CRenderManager::PreInit())
+   void Start()
+   {
+     m_told = 0;
++    m_late = 0;
++    m_choices = 0;
+     m_chosen = {};
+     m_first = {};
+     m_clock = 0.0;
+   }
+ 
++  //! Called under the presentation lock at teardown. The ordinary skip
++  //! counter can also include discarded out-of-order timestamps.
++  std::string Finish()
++  {
++    const auto choices = std::exchange(m_choices, 0);
++    const auto late = std::exchange(m_late, 0);
++    if (choices <= MOST)
++      return {};
++    return "late pictures skipped during playback: " + std::to_string(late) + " in " +
++           std::to_string(choices) + " choices (" + std::to_string(MOST) + " detailed)";
++  }
++
+   /*!
+    * \brief A picture was chosen to be shown
+    * \param now when
+@@ -149,6 +166,9 @@ public:
+    * \param total the pictures counted as skipped in this video, these included
+    * \param clockUs the player's clock at this choice (DVD_TIME_BASE)
+    * \param speed how fast that clock runs (1: as the video is)
++   * \param head first queued picture before selection
++   * \param selected picture selected for presentation
++   * \param distanceUs PTS difference between those two pictures
+    * \return the line of kodi.log, empty where nothing is told
+    */
+   std::string Chosen(Clock::time_point now,
+@@ -158,13 +178,21 @@ public:
+                      double pictureMs,
+                      int total,
+                      double clockUs,
+-                     double speed)
++                     double speed,
++                     Delivery head = {},
++                     Delivery selected = {},
++                     double distanceUs = 0.0)
+   {
+     const Clock::time_point before = m_chosen;
+     m_chosen = now;
+     const double clockMs = (clockUs - std::exchange(m_clock, clockUs)) / 1000.0;
+     if (m_first == Clock::time_point{})
+       m_first = now;
++    if (skipped > 0)
++    {
++      m_late += static_cast<unsigned int>(skipped);
++      ++m_choices;
++    }
+     if (skipped <= 0 || m_told > MOST)
+       return "";
+     if (m_told++ == MOST)
+@@ -181,8 +209,7 @@ public:
+     const double movedMs = clockMs - sinceMs * speed;
+     char moved[160];
+     std::snprintf(moved, sizeof(moved),
+-                  "the clock was moved %.1f ms ahead meanwhile, to follow its sound; the pictures "
+-                  "came in time",
++                  "the player clock advanced %.1f ms more than elapsed time at playback speed",
+                   movedMs);
+     char text[640];
+     std::snprintf(
+@@ -192,16 +219,29 @@ public:
+         "and the picture before it was chosen %.1f ms earlier (%.1f refresh periods): %s",
+         skipped, skipped == 1 ? "" : "s", total, sinceFirstS, lateMs, std::max(sinceMs, 0.0),
+         periodMs > 0 ? std::max(sinceMs, 0.0) / periodMs : 0.0,
+-        stalled ? "the output showed no new picture meanwhile (a pass of the interface, a change "
+-                  "of mode, a seek, the render thread held up)"
++        stalled ? "long interval between picture choices"
+         : sinceMs >= 0 && periodMs > 0 && movedMs > 0.5 * periodMs
+             ? moved
+-                : "the pictures were late when they came (the decoder, the player)");
+-    return text;
++            : "no long interval or forward clock step detected");
++    if (head.arrived == Clock::time_point{} || selected.arrived == Clock::time_point{} ||
++        head.queued < head.arrived || selected.queued < selected.arrived ||
++        head.queued > now || selected.queued > now)
++      return text;
++    const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
++    char delivery[320];
++    std::snprintf(delivery, sizeof(delivery),
++                  ". Queue head / selected: enqueue %.1f / %.1f ms, queued %.1f / %.1f ms, "
++                  "depth at insertion %zu / %zu, PTS distance %.1f ms",
++                  ms(head.queued - head.arrived), ms(selected.queued - selected.arrived),
++                  ms(now - head.queued), ms(now - selected.queued), head.depth, selected.depth,
++                  distanceUs / 1000.0);
++    return std::string(text) + delivery;
+   }
+ 
+ private:
+   int m_told = 0;
++  unsigned long long m_late = 0;
++  unsigned long long m_choices = 0;
+   Clock::time_point m_chosen{};
+   Clock::time_point m_first{};
+   double m_clock = 0.0;
+diff --git a/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp b/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
+index e1fc5a29feee07f563f52f03af7b698038be5834..2d6921db455ceab488bb3acda20088381ff4e833 100644
+--- a/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
+@@ -467,6 +467,46 @@ public:
+   bool IsEOF() override { return false; }
+ };
+ 
++class CTestMenuInput : public CTestInputStream, public CDVDInputStream::IMenus
++{
++public:
++  explicit CTestMenuInput(std::shared_ptr<CDVDInputStream>& owner)
++    : CTestInputStream(DVDSTREAM_TYPE_DVD, CFileItem{}), m_owner(owner)
++  {
++  }
++
++  CDVDInputStream::IMenus* GetIMenus() override { return this; }
++  bool IsInMenu() override
++  {
++    // Simulate the input being released during a navigation callback.
++    const std::weak_ptr<CDVDInputStream> input = m_owner;
++    m_owner.reset();
++    return !input.expired();
++  }
++  double GetTimeStampCorrection() override { return 125.0; }
++  void ActivateButton() override {}
++  void SelectButton(int) override {}
++  int GetCurrentButton() override { return 0; }
++  int GetTotalButtons() override { return 0; }
++  void OnUp() override {}
++  void OnDown() override {}
++  void OnLeft() override {}
++  void OnRight() override {}
++  bool OnMenu() override { return false; }
++  void OnBack() override {}
++  void OnNext() override {}
++  void OnPrevious() override {}
++  bool OnMouseMove(const CPoint&) override { return false; }
++  bool OnMouseClick(const CPoint&) override { return false; }
++  MenuType GetSupportedMenuType() override { return MenuType::NATIVE; }
++  void SkipStill() override {}
++  bool GetState(std::string&) override { return false; }
++  bool SetState(const std::string&) override { return false; }
++
++private:
++  std::shared_ptr<CDVDInputStream>& m_owner;
++};
++
+ class CTestDemux : public CDVDDemux
+ {
+ public:
+@@ -489,6 +529,30 @@ private:
+ };
+ } // namespace
+ 
++TEST(TestVideoPlayerInput, HoldMenuThroughTimestampCorrection)
++{
++  std::shared_ptr<CDVDInputStream> input;
++  EXPECT_FALSE(CDVDInputStream::GetActiveMenu(input, true));
++  input = std::make_shared<CTestInputStream>(DVDSTREAM_TYPE_FILE, CFileItem{});
++  EXPECT_FALSE(CDVDInputStream::GetActiveMenu(input, true));
++
++  for (bool still : {false, true})
++  {
++    input = std::make_shared<CTestMenuInput>(input);
++    const std::weak_ptr<CDVDInputStream> weak = input;
++    {
++      const auto menu = CDVDInputStream::GetActiveMenu(input, still);
++      ASSERT_TRUE(menu);
++      // A still already counts as a menu and bypasses IsInMenu().
++      EXPECT_EQ(still, input != nullptr);
++      input.reset();
++      EXPECT_FALSE(weak.expired());
++      EXPECT_DOUBLE_EQ(125.0, menu->GetTimeStampCorrection());
++    }
++    EXPECT_TRUE(weak.expired());
++  }
++}
++
+ TEST_F(TestVideoPlayer, IsStreamingLocalFileReturnsFalse)
+ {
+   CTestPlayerCallback playercallback;
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index 59689f6c633868a8265836d9b0147ee14952ec6f..3574a778ee6d17c4471074815f684f5ae11e7de9 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -853,10 +853,10 @@ bool CPlayerGUIInfo::GetBool(bool& value,
+       value = CServiceBroker::GetDataCacheCore().IsFrameAdvance();
+       return true;
+     case PLAYER_HAS_SCENE_MARKERS:
+-      value = !CServiceBroker::GetDataCacheCore().GetSceneMarkers().empty();
++      value = !CServiceBroker::GetDataCacheCore().GetSceneMarkers()->empty();
+       return true;
+     case PLAYER_HAS_BOOKMARKS:
+-      value = !CServiceBroker::GetDataCacheCore().GetBookmarks().empty();
++      value = !CServiceBroker::GetDataCacheCore().GetBookmarks()->empty();
+       return true;
+ 
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+@@ -1011,8 +1011,8 @@ std::vector<std::pair<float, float>> CPlayerGUIInfo::GetEditList(const CDataCach
+   if (duration == 0)
+     return ranges;
+ 
+-  const std::vector<EDL::Edit>& edits = data.GetEditList();
+-  for (const auto& edit : edits)
++  const auto edits = data.GetEditList();
++  for (const auto& edit : *edits)
+   {
+     float editStart = edit.start.count() * 100.0f / duration;
+     float editEnd = edit.end.count() * 100.0f / duration;
+@@ -1029,9 +1029,9 @@ std::vector<std::pair<float, float>> CPlayerGUIInfo::GetCuts(const CDataCacheCor
+   if (duration == 0)
+     return ranges;
+ 
+-  const std::vector<std::chrono::milliseconds>& cuts = data.GetCuts();
++  const auto cuts = data.GetCuts();
+   float lastMarker = 0.0f;
+-  for (const auto& cut : cuts)
++  for (const auto& cut : *cuts)
+   {
+     float marker = static_cast<float>(cut.count()) * 100.0f / static_cast<float>(duration);
+ 
+@@ -1056,9 +1056,9 @@ std::vector<std::pair<float, float>> CPlayerGUIInfo::GetSceneMarkers(const CData
+   if (duration == 0)
+     return ranges;
+ 
+-  const std::vector<std::chrono::milliseconds>& scenes = data.GetSceneMarkers();
++  const auto scenes = data.GetSceneMarkers();
+   float lastMarker = 0.0f;
+-  for (const auto& scene : scenes)
++  for (const auto& scene : *scenes)
+   {
+     float marker = scene.count() * 100.0f / duration;
+     if (marker != 0)
+@@ -1077,9 +1077,9 @@ std::vector<std::pair<float, float>> CPlayerGUIInfo::GetChapters(const CDataCach
+   if (duration == 0)
+     return ranges;
+ 
+-  const std::vector<std::pair<std::string, int64_t>>& chapters = data.GetChapters();
++  const auto chapters = data.GetChapters();
+   float lastMarker = 0.0f;
+-  for (const auto& [_, chapterEnd] : chapters)
++  for (const auto& [_, chapterEnd] : *chapters)
+   {
+     const float marker =
+         static_cast<float>(chapterEnd * 1000) * 100.0f / static_cast<float>(duration);
+@@ -1099,9 +1099,9 @@ std::vector<std::pair<float, float>> CPlayerGUIInfo::GetBookmarks(const CDataCac
+   if (duration == 0)
+     return ranges;
+ 
+-  const std::vector<std::chrono::milliseconds>& bookmarks = data.GetBookmarks();
++  const auto bookmarks = data.GetBookmarks();
+   float lastMarker = 0.0f;
+-  for (const auto& scene : bookmarks)
++  for (const auto& scene : *bookmarks)
+   {
+     float marker = scene.count() * 100.0f / duration;
+     if (marker != 0)
+diff --git a/xbmc/utils/PlayerUtils.cpp b/xbmc/utils/PlayerUtils.cpp
+index f3545a835f863b64e1317c789573ac630fcd7be1..14f2d05056f473db9e9bb5ba1b91ad7b086e70e3 100644
+--- a/xbmc/utils/PlayerUtils.cpp
++++ b/xbmc/utils/PlayerUtils.cpp
+@@ -11,6 +11,7 @@
+ #include "FileItem.h"
+ #include "ServiceBroker.h"
+ #include "application/ApplicationPlayer.h"
++#include "cores/VideoPlayer/Interface/StreamInfo.h"
+ #include "cores/playercorefactory/PlayerCoreFactory.h"
+ #include "music/MusicUtils.h"
+ #include "utils/Variant.h"
+@@ -19,6 +20,20 @@
+ 
+ using namespace KODI;
+ 
++void CPlayerUtils::SetStreamFlags(CVariant& properties, const AudioStreamInfo& stream)
++{
++  properties["isdefault"] = (stream.flags & StreamFlags::FLAG_DEFAULT) != 0;
++  properties["isoriginal"] = (stream.flags & StreamFlags::FLAG_ORIGINAL) != 0;
++  properties["isimpaired"] = (stream.flags & StreamFlags::FLAG_VISUAL_IMPAIRED) != 0;
++}
++
++void CPlayerUtils::SetStreamFlags(CVariant& properties, const SubtitleStreamInfo& stream)
++{
++  properties["isdefault"] = (stream.flags & StreamFlags::FLAG_DEFAULT) != 0;
++  properties["isforced"] = (stream.flags & StreamFlags::FLAG_FORCED) != 0;
++  properties["isimpaired"] = (stream.flags & StreamFlags::FLAG_HEARING_IMPAIRED) != 0;
++}
++
+ bool CPlayerUtils::IsItemPlayable(const CFileItem& itemIn)
+ {
+   const CFileItem item(itemIn.GetItemToPlay());
+diff --git a/xbmc/utils/PlayerUtils.h b/xbmc/utils/PlayerUtils.h
+index 5b2293527864cb2fc74bfd45bba23b7fdc697bf0..198a0137896abfb1944554b0dfecbd47bd15f595 100644
+--- a/xbmc/utils/PlayerUtils.h
++++ b/xbmc/utils/PlayerUtils.h
+@@ -12,8 +12,11 @@
+ #include <string>
+ #include <vector>
+ 
++struct AudioStreamInfo;
+ class CApplicationPlayer;
+ class CFileItem;
++class CVariant;
++struct SubtitleStreamInfo;
+ 
+ enum class TempoStepChange
+ {
+@@ -24,6 +27,10 @@ enum class TempoStepChange
+ class CPlayerUtils
+ {
+ public:
++  //! \brief The same stream properties for player announcements and JSON-RPC queries.
++  static void SetStreamFlags(CVariant& properties, const AudioStreamInfo& stream);
++  static void SetStreamFlags(CVariant& properties, const SubtitleStreamInfo& stream);
++
+   static bool IsItemPlayable(const CFileItem& item);
+   static void AdvanceTempoStep(const std::shared_ptr<CApplicationPlayer>& appPlayer,
+                                TempoStepChange change);
+diff --git a/xbmc/utils/test/CMakeLists.txt b/xbmc/utils/test/CMakeLists.txt
+index 71c75b62e97650090a963539a31a12736c1dda4f..78a71b4f6303eb846bd51c2b34e9cc363e923e58 100644
+--- a/xbmc/utils/test/CMakeLists.txt
++++ b/xbmc/utils/test/CMakeLists.txt
+@@ -47,6 +47,7 @@ set(SOURCES TestActorProtocol.cpp
+             TestPOUtils.cpp
+             TestPlaybackMode.cpp
+             TestPlayerInfoPublishing.cpp
++            TestPlayerUtils.cpp
+             TestRegExp.cpp
+             TestRingBuffer.cpp
+             TestRssReader.cpp
+diff --git a/xbmc/utils/test/TestPlayerUtils.cpp b/xbmc/utils/test/TestPlayerUtils.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5daa3b1ce591d504aa5a76e633a8c858a1050c13
+--- /dev/null
++++ b/xbmc/utils/test/TestPlayerUtils.cpp
+@@ -0,0 +1,46 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/Interface/StreamInfo.h"
++#include "utils/PlayerUtils.h"
++#include "utils/Variant.h"
++
++#include <gtest/gtest.h>
++
++TEST(TestPlayerUtils, StreamAccessibilityDependsOnTrackType)
++{
++  for (bool visual : {false, true})
++  {
++    for (bool hearing : {false, true})
++    {
++      const auto flags = static_cast<StreamFlags>(FLAG_DEFAULT | FLAG_FORCED | FLAG_ORIGINAL |
++                                                  (visual ? FLAG_VISUAL_IMPAIRED : FLAG_NONE) |
++                                                  (hearing ? FLAG_HEARING_IMPAIRED : FLAG_NONE));
++
++      AudioStreamInfo audio;
++      audio.flags = flags;
++      CVariant sound;
++      CPlayerUtils::SetStreamFlags(sound, audio);
++      EXPECT_TRUE(sound["isimpaired"].isBoolean());
++      EXPECT_EQ(visual, sound["isimpaired"].asBoolean());
++      EXPECT_TRUE(sound["isdefault"].asBoolean());
++      EXPECT_TRUE(sound["isoriginal"].asBoolean());
++      EXPECT_FALSE(sound.isMember("isforced"));
++
++      SubtitleStreamInfo subtitle;
++      subtitle.flags = flags;
++      CVariant text;
++      CPlayerUtils::SetStreamFlags(text, subtitle);
++      EXPECT_TRUE(text["isimpaired"].isBoolean());
++      EXPECT_EQ(hearing, text["isimpaired"].asBoolean());
++      EXPECT_TRUE(text["isdefault"].asBoolean());
++      EXPECT_TRUE(text["isforced"].asBoolean());
++      EXPECT_FALSE(text.isMember("isoriginal"));
++    }
++  }
++}
+diff --git a/xbmc/video/test/TestStacks.cpp b/xbmc/video/test/TestStacks.cpp
+index c66985898ac42d3b0977b48381900abb4b64511d..fd9cba1251cf0bd70aa0013ecdad928461d545c1 100644
+--- a/xbmc/video/test/TestStacks.cpp
++++ b/xbmc/video/test/TestStacks.cpp
+@@ -1162,3 +1162,25 @@ TEST_F(TestStacks, ReopeningKeepsCopiesAndInvalidatesPendingChanges)
+   EXPECT_EQ(stack.GetPlayback().part, 1);
+   EXPECT_FALSE(stack.SetNextStackPartAsCurrent());
+ }
++
++TEST_F(TestStacks, AStartNotificationCannotConsumeAQueuedPart)
++{
++  CApplicationStackHelper stack;
++  const auto first = stack.StartSeek();
++  ASSERT_TRUE(stack.AcceptSeek(first));
++  const auto next = stack.StartSeek();
++  stack.OnPlayBackStarted();
++  EXPECT_TRUE(stack.IsSeekingParts());
++  EXPECT_FALSE(stack.AcceptSeek(first));
++  ASSERT_TRUE(stack.AcceptSeek(next));
++  EXPECT_FALSE(stack.AcceptSeek(next));
++  EXPECT_TRUE(stack.IsSeekingParts());
++  stack.OnPlayBackStarted();
++  EXPECT_FALSE(stack.IsSeekingParts());
++
++  const auto pending = stack.StartSeek();
++  stack.OnPlayBackStarted();
++  stack.Clear();
++  EXPECT_FALSE(stack.AcceptSeek(pending));
++  EXPECT_FALSE(stack.IsSeekingParts());
++}

@@ -145,11 +145,11 @@ int main()
             dec.find("DVBRIDGE::Stereo3DAsSdrOf(hints)") < dec.find("the output takes no HDR10, and the \""),
         "the decoder's line says the choice for 3D video before \"the output takes no HDR10\"");
   const std::string po = Read("addons/resource.language.en_gb/resources/strings.po");
-  check(Has(po, "It also decides over the output chosen for a single video in its video settings"),
-        "the help of How 3D video goes out says that it decides over the video's own choice");
+  check(Has(po, "This setting also takes priority over the output chosen for a single video in its video settings"),
+        "the help of 3D video output says that it goes before the video's own choice");
   for (const char* l : {"es_es", "es_ar", "es_mx"})
     check(Has(Read(std::string("addons/skin.estuary/language/resource.language.") + l + "/strings.po"),
-              "También decide sobre la salida elegida para un solo"),
+              "Este ajuste también tiene prioridad sobre la salida elegida para un solo"),
           std::string("... in Estuary, ") + l);
 
   std::printf("%d checks\n%s (%d failed)\n", checks, failures ? "CHOICE-3D FAILED" : "CHOICE-3D PASSED", failures);

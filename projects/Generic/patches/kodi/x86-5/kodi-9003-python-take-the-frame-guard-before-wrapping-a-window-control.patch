@@ -18,14 +18,14 @@ navigation conditions and keeps the skin read protected.
 Protect the cache on inserts, clicks and single or batch removals.
 Release the lookup lock before calling back or waiting for a message.
 
-Fixes: 4d936e9b77cf ("[Hades][Skin] Skin timers and includes read on other threads, UI held")
+Fixes: e2db00ad52ca ("[Hades][Skin] Skin timers and includes read on other threads, UI held")
 ---
- xbmc/interfaces/legacy/Window.cpp | 92 ++++++++++++++++++-------------
+ xbmc/interfaces/legacy/Window.cpp | 90 +++++++++++++++++--------------
  xbmc/interfaces/legacy/Window.h   | 10 ++--
- 2 files changed, 57 insertions(+), 45 deletions(-)
+ 2 files changed, 54 insertions(+), 46 deletions(-)
 
 diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
-index a1e4a055c242e9e4d313976fb497c4bcad3a93bc..17b4a0a1280053ce9bdd9c6057447a47f2b4604a 100644
+index f270759edd2706d022417439027213df3671d5cd..df23a6e6d0d3460ef4cb7c92d88a4fa9d12e8870 100644
 --- a/xbmc/interfaces/legacy/Window.cpp
 +++ b/xbmc/interfaces/legacy/Window.cpp
 @@ -8,6 +8,7 @@
@@ -36,7 +36,7 @@ index a1e4a055c242e9e4d313976fb497c4bcad3a93bc..17b4a0a1280053ce9bdd9c6057447a47
  #include "CallbackHandler.h"
  #include "ServiceBroker.h"
  #include "WindowException.h"
-@@ -241,29 +242,45 @@ namespace XBMCAddon
+@@ -246,30 +247,46 @@ namespace XBMCAddon
          iOldWindowId = ACTIVE_WINDOW;
      }
  
@@ -50,6 +50,9 @@ index a1e4a055c242e9e4d313976fb497c4bcad3a93bc..17b4a0a1280053ce9bdd9c6057447a47
      {
        XBMC_TRACE;
  
+-      // lock xbmc GUI before accessing data from it
+-      MaybeLock lock(gc);
+-
 -      // find in window vector first!!!
 -      // this saves us from creating a complete new control
 -      std::vector<AddonClass::Ref<Control> >::iterator it = vecControls.begin();
@@ -87,18 +90,17 @@ index a1e4a055c242e9e4d313976fb497c4bcad3a93bc..17b4a0a1280053ce9bdd9c6057447a47
 +          return control;
        }
  
--      // lock xbmc GUI before accessing data from it
--      MaybeLock lock(gc);
 +      // Wrapping a control can resolve skin defaults (including a list's spin
 +      // control) and evaluate navigation conditions. Both may take the guard.
 +      const XBMCAddonUtils::GuiLock lock(languageHook, false);
 +      const int iControlId = controlId();
 +      if (Control* control = cached(iControlId))
 +        return control;
- 
++
        // check if control exists
        CGUIControl* pGUIControl = ref(window)->GetControl(iControlId);
-@@ -454,17 +471,17 @@ namespace XBMCAddon
+       if (!pGUIControl)
+@@ -473,17 +490,17 @@ namespace XBMCAddon
          {
            int iControl=message.GetSenderId();
            AddonClass::Ref<Control> inf;
@@ -124,7 +126,7 @@ index a1e4a055c242e9e4d313976fb497c4bcad3a93bc..17b4a0a1280053ce9bdd9c6057447a47
            }
  
            // did we find our control?
-@@ -523,13 +540,7 @@ namespace XBMCAddon
+@@ -542,13 +559,7 @@ namespace XBMCAddon
      Control* Window::getFocus()
      {
        XBMC_TRACE;
@@ -139,7 +141,7 @@ index a1e4a055c242e9e4d313976fb497c4bcad3a93bc..17b4a0a1280053ce9bdd9c6057447a47
      }
  
      long Window::getFocusId()
-@@ -546,10 +557,10 @@ namespace XBMCAddon
+@@ -565,10 +576,10 @@ namespace XBMCAddon
      {
        XBMC_TRACE;
        DelayedCallGuard dg(languageHook);
@@ -152,47 +154,36 @@ index a1e4a055c242e9e4d313976fb497c4bcad3a93bc..17b4a0a1280053ce9bdd9c6057447a47
      {
        XBMC_TRACE;
        // type checking, object should be of type Control
-@@ -557,7 +568,7 @@ namespace XBMCAddon
+@@ -576,7 +587,7 @@ namespace XBMCAddon
          throw WindowException("Object should be of type Control");
  
        {
 -        MaybeLock mlock(gcontext);
 +        std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
-         if(!ref(window)->GetControl(pControl->iControlId))
+         if (pControl->iParentId != iWindowId || !ref(window)->GetControl(pControl->iControlId))
            throw WindowException("Control does not exist in window");
        }
-@@ -566,7 +577,8 @@ namespace XBMCAddon
+@@ -585,8 +596,8 @@ namespace XBMCAddon
        msg.SetPointer(pControl->pGUIControl);
        CServiceBroker::GetAppMessenger()->SendGUIMessage(msg, iWindowId, wait);
  
+-      MaybeLock mlock(gcontext);
 -      // delete control from vecControls in window object
 +      // Protect the cache for single and batch removals, without holding it across a wait.
 +      std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
        std::vector<AddonClass::Ref<Control>>::iterator it = vecControls.begin();
        while (it != vecControls.end())
        {
-@@ -593,7 +605,7 @@ namespace XBMCAddon
+@@ -613,7 +624,7 @@ namespace XBMCAddon
        DelayedCallGuard dg(languageHook);
        int count = 1; int size = pControls.size();
        for (std::vector<Control*>::iterator iter = pControls.begin(); iter != pControls.end(); count++, ++iter)
--        doRemoveControl(*iter,NULL, count == size);
+-        doRemoveControl(*iter, &CServiceBroker::GetWinSystem()->GetGfxContext(), count == size);
 +        doRemoveControl(*iter, count == size);
      }
  
      long Window::getHeight()
-@@ -750,7 +762,10 @@ namespace XBMCAddon
-       pControl->pGUIControl->SetAction(ACTION_MOVE_RIGHT, CGUIAction(pControl->iControlRight));
- 
-       // add control to list and allocate resources for the control
--      vecControls.emplace_back(pControl);
-+      {
-+        MaybeLock lock(gcontext);
-+        vecControls.emplace_back(pControl);
-+      }
-       pControl->pGUIControl->AllocResources();
- 
-       // This calls the CGUIWindow parent class to do the final add
-@@ -771,8 +786,7 @@ namespace XBMCAddon
+@@ -793,8 +804,7 @@ namespace XBMCAddon
      Control* Window::getControl(int iControlId)
      {
        XBMC_TRACE;
@@ -203,7 +194,7 @@ index a1e4a055c242e9e4d313976fb497c4bcad3a93bc..17b4a0a1280053ce9bdd9c6057447a47
  
      void Action::setFromCAction(const CAction& action)
 diff --git a/xbmc/interfaces/legacy/Window.h b/xbmc/interfaces/legacy/Window.h
-index 4af22619fcc397414fa813d72e29b165c1d2f521..82b285920551689683d729a46c3966aaa1967914 100644
+index 20a6ffb0c15f62d55b61ab2e4a7ea96fed7341dd..03eff4fba68ec7abaac75e9673c88839ceff1be9 100644
 --- a/xbmc/interfaces/legacy/Window.h
 +++ b/xbmc/interfaces/legacy/Window.h
 @@ -15,6 +15,7 @@
@@ -223,7 +214,7 @@ index 4af22619fcc397414fa813d72e29b165c1d2f521..82b285920551689683d729a46c3966aa
  
      protected:
  #ifndef SWIG
-@@ -237,11 +238,8 @@ namespace XBMCAddon
+@@ -238,11 +239,8 @@ namespace XBMCAddon
         */
        void popActiveWindowId();
  

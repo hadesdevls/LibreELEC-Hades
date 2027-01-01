@@ -18,6 +18,8 @@
 //   - a restart (a new video, a seek) leaves the first two seconds out.
 // Prints "ok:"/"FAIL:" lines and "CONVSTEP-TEST PASSED", or "CONVSTEP-TEST FAILED: <n> failed".
 #include "DVConvertStep.h"
+#include "DVPathChoice.h"
+#include "utils/Stereo3DVideo.h"
 
 #include <cstdio>
 #include <string>
@@ -191,6 +193,55 @@ int main()
     check(a.lowest == 0, "the first two seconds and the first window: still level 0");
     const Run b = Play(s, 200, FEL, gpu, late, known, clock);
     check(b.lowest >= 1, "... then down");
+  }
+  // A converted 3840x2160 eye and a 2D picture have the same dimensions. A timer
+  // covering both eyes must affect neither the level nor the estimates of the 2D picture.
+  {
+    namespace S = KODI::UTILS::STEREO3D;
+    using KODI::WINDOWING::GBM::CDVFrameLoad;
+    CDVFrameLoad load;
+    const auto key = [&load](S::Role role, bool residual = false)
+    {
+      return load.Take(3840, 2160, -1, -1, -1, -1, residual, S::MultipleViews(role));
+    };
+    const auto left = S::RoleOf(RenderStereoMode::SPLIT_VERTICAL, RenderStereoView::LEFT, 0, 1);
+    const auto right = S::RoleOf(RenderStereoMode::SPLIT_VERTICAL, RenderStereoView::RIGHT, 0, 1);
+    const uint64_t pair = key(left);
+    const uint64_t plain = key(S::Role::NONE);
+    check(pair != plain && CDVFrameLoad::HasMultipleViews(pair) && !CDVFrameLoad::HasMultipleViews(plain) &&
+              pair == key(right) && pair == key(S::Role::MIDDLE) && plain == key(S::Role::ALONE) &&
+              !S::MultipleViews(S::Role::SKIPPED),
+          "both ends of a stereo timer share a load, separate from a single view");
+    check(plain == load.Take(3840, 2160, -1, -1, -1, -1, false) &&
+              CDVFrameLoad::Residual(pair, true) == key(right, true) &&
+              CDVFrameLoad::Residual(key(left, true), false) == pair &&
+              CDVFrameLoad::Active64ths(pair) == 64 && !CDVFrameLoad::IsSmaller(pair),
+          "the original 2D key, residual flag, active area and scaling flag are preserved");
+
+    constexpr unsigned int ladder = 0x9;
+    CDVConvertStep step;
+    step.Configure(-1, true);
+    const auto play = [&](bool stereo, int frames, double rate)
+    {
+      step.Restart();
+      int reduced = 0;
+      const double period = 1000.0 / rate;
+      for (int i = 0; i < frames; ++i)
+      {
+        const int level = step.Level(key(stereo ? left : S::Role::NONE), ladder);
+        const CDVConvertStep::Frame frame{true, key(stereo ? right : S::Role::NONE), level, ladder};
+        reduced += level != 0;
+        step.Timed(frame, stereo ? (level ? 11.0 : 17.2) : 7.0, period);
+        step.Committed(frame);
+        const bool late = stereo && !level && i % 10 == 0;
+        clock += static_cast<int64_t>((late ? 3.0 : 1.0) * period * 1e6);
+        step.Flipped(clock, period);
+      }
+      return reduced;
+    };
+    check(play(true, 624, 48.0) > 0 && step.LevelOf(pair) == 3, "the 48 Hz pair needed level 3");
+    check(play(false, 1200, 23.976) == 0, "the next 2D film starts and stays at full quality");
+    check(play(true, 96, 48.0) == 96, "the pair keeps its own level on return");
   }
   if (failures == 0)
     std::printf("CONVSTEP-TEST PASSED\n");

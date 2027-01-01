@@ -92,12 +92,15 @@ TEST_F(HighRateVideo, SamePcmFormatFromDifferentDecoders)
 
 // The delay that the player starts its clock from. Its audio thread tells it the one of the last frame that it gave the
 // stream (CVideoPlayerAudio, SYNC_WAITSYNC); the player reads it anew once the video is ready too, and from there on
-// the output puts nothing more before the sound (CVideoPlayer, HandlePlaySpeed()). A Kodi from before that has only the
-// first
+// the output puts nothing more before the sound (CVideoPlayer, HandlePlaySpeed()). It is the delay to the time that the
+// start message has, the one of that last frame (held: what the stream took of it). A Kodi from before 3.1 counts the
+// frame too, and one from before 3.0.1 has only the first delay
 template<typename Sink>
-double ToldDelay(Sink& sink)
+double ToldDelay(Sink& sink, double held)
 {
-  if constexpr (requires { sink.GetDelayToStart(); })
+  if constexpr (requires { sink.GetDelayToStart(held); })
+    return sink.GetDelayToStart(held);
+  else if constexpr (requires { sink.GetDelayToStart(); })
     return sink.GetDelayToStart();
   else
     return sink.GetDelay();
@@ -163,7 +166,7 @@ struct StartOfTheClock : SinkAE
       give();
     }
     const double starttime = frame.pts;
-    const double told = ToldDelay(sink);
+    const double told = ToldDelay(sink, frame.duration);
     std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(waitMs));
     clock.Discontinuity(starttime - DelayAtTheStart(sink, told));
     sink.Resume();
@@ -190,6 +193,19 @@ struct StartOfTheClock : SinkAE
     return error;
   }
 };
+
+// where the engine measured the first packet of each placed start, ms (positive: the sound ahead)
+static std::vector<double> Placements()
+{
+  std::vector<double> v;
+  const std::string text = "is placed at its start: ";
+  std::lock_guard<std::mutex> l(TestLogLock());
+  for (const auto& [level, line] : TestLog())
+    if (const size_t at = line.find(text); at != std::string::npos)
+      v.push_back(strtod(line.c_str() + at + text.size(), nullptr));
+  return v;
+}
+
 // The output takes a period of silence (50 ms) after another while the stream waits: the delay of the start message is
 // the one of its own moment, and the sound was as much as a period off the clock, ahead or late, by how long the video
 // took to be ready. All of these waits start it at the same place
@@ -304,18 +320,6 @@ void CVideoReferenceClock::Process()
 {
 }
 
-// where the engine measured the first packet of each placed start, ms (positive: the sound ahead)
-static std::vector<double> Placements()
-{
-  std::vector<double> v;
-  const std::string text = "is placed at its start: ";
-  std::lock_guard<std::mutex> l(TestLogLock());
-  for (const auto& [level, line] : TestLog())
-    if (const size_t at = line.find(text); at != std::string::npos)
-      v.push_back(strtod(line.c_str() + at + text.size(), nullptr));
-  return v;
-}
-
 // The same zero in the player's running clock can mean two things. Either
 // the stream really starts at zero, or no unit has a time yet. Start it,
 // flush it and seek on the same device, as VideoPlayer does.
@@ -392,7 +396,9 @@ TEST_F(SinkAE, TrueHDWaitingForATimeAfterSeek)
       ASSERT_EQ(sink.AddPackets(f), f.nb_frames);
       ASSERT_LT(++n, 64u);
     } while (sink.GetCacheTime() < 0.75 * sink.GetCacheTotal());
-    const double start = DVD_MSEC_TO_TIME(at) + n * f.duration - DelayAtTheStart(sink, ToldDelay(sink));
+    // (from the time of the last packet that the stream took, as the player does it)
+    const double start =
+        DVD_MSEC_TO_TIME(at) + (n - 1) * f.duration - DelayAtTheStart(sink, ToldDelay(sink, f.duration));
     clock.Discontinuity(start);
     const double resume = NowMs();
     sink.Resume();
@@ -434,6 +440,9 @@ TEST_F(SinkAE, TrueHDWaitingForATimeAfterSeek)
            at, std::min(n, untimed), n, first, sent ? offset : 0.0, late, error);
     EXPECT_TRUE(sent);
     EXPECT_GE(error, -late - 0.5) << "something before the sound that was not in the delay";
+    // (up to 3.0.1 the last packet was counted before its own time: every start and every seek was 20 ms ahead, and a
+    // pause of that length went in front of the sound)
+    EXPECT_LE(error, 0.5) << "the clock starts a packet early";
     EXPECT_EQ(first, past);
     if (sent)
       EXPECT_LT(std::abs(offset + first * info.GetDuration()), 5.0 + late);

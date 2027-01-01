@@ -36,6 +36,7 @@ def main(tree, output):
         between(downloader, 'void CVideoInfoDownloader::ShowErrorDialog(', '\n}', 2), encoding='utf-8')
     (output / 'scanner.inc').write_text(''.join(between(scanner, s, '\n  }', 4) for s in (
         '  int CVideoInfoScanner::FindVideo(',
+        '  bool CVideoInfoScanner::IsStopping()\n',
         '  bool CVideoInfoScanner::DownloadFailed(',
         '  void CVideoInfoScanner::NoteListed(',
         '  void CVideoInfoScanner::NotAdded(',

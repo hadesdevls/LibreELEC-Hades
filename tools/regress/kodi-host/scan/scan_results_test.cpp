@@ -275,10 +275,18 @@ using XFILE::CDirectory;
 #pragma GCC diagnostic pop
 
 // ---- the scanner
+// What a call that waits for a server of the network answers (NFS)
+struct CWaitForServer
+{
+  static inline bool gaveUp{false};
+  static bool GaveUp() { return gaveUp; }
+};
+
 struct CVideoInfoScanner
 {
 #include "summary.inc"
   int FindVideo(const std::string&, int, const ScraperPtr&, CScraperUrl&, CGUIDialogProgress*);
+  bool IsStopping();
   static bool DownloadFailed(CGUIDialogProgress*);
   void NoteListed(const CFileItemList&);
   void NotAdded(ScanSummary::Type, const std::string&, bool);
@@ -357,6 +365,17 @@ int main()
     scan.ReportSummary();
     Check(w.questions == 0 && w.toasts.size() == 1, "16 failures are one notification and no question");
     Same(Join(w.toasts), "Sin datos (16)", "with the number of failures");
+  }
+  // A server that does not answer: the scan ends there, and the video is not taken for one that failed
+  {
+    w = {};
+    w.titles = {{"Fails", -1}};
+    CWaitForServer::gaveUp = true;
+    CVideoInfoScanner scan;
+    Check(!scan.Video("Fails") && scan.m_bStop, "a server that does not answer ends the scan");
+    Check(w.questions == 0 && scan.m_failedLookups == 0 && scan.m_summary.failed.empty() && w.events.empty(),
+          "with no question, and nothing is said of the video");
+    CWaitForServer::gaveUp = false;
   }
   // Nothing failed: the event log only
   {

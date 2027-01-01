@@ -1,0 +1,565 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:56:49 +0000
+Subject: [PATCH] Audio: tell the bits of the track, and none for a lossy codec
+
+The player information gave the word size of the decoder: 32 bits for a
+24-bit TrueHD track, and 32 for Dolby Digital, which has none. It now
+gives the bits of the track, and nothing for a lossy codec. The channels
+are those that the stream declares: 3.0 and 6.0 were shown as 2.1 and
+5.1. After the PC wakes up, the keyboard, the remote and HDMI-CEC are
+back before a video that was left open goes on.
+---
+ system/hades/overlays/DialogHadesFilm.xml     | 13 ++++++++++
+ .../DVDCodecs/Audio/AudioPcmSource.h          | 20 ++++++++++++++
+ .../DVDCodecs/Audio/DVDAudioCodec.h           |  4 +++
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp   |  6 +++++
+ .../VideoPlayer/DVDDemuxers/DVDDemuxVobsub.h  |  2 ++
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  6 +++++
+ xbmc/cores/VideoPlayer/Interface/StreamInfo.h |  1 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  6 ++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  1 +
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  5 +++-
+ xbmc/cores/paplayer/ICodec.h                  | 12 +++++++++
+ xbmc/cores/paplayer/PAPlayer.cpp              |  6 ++---
+ xbmc/cores/paplayer/VideoPlayerCodec.cpp      |  4 ++-
+ xbmc/guilib/guiinfo/GUIInfoUtils.cpp          |  5 ++--
+ xbmc/guilib/guiinfo/GUIInfoUtils.h            |  6 ++++-
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp          |  9 +++++--
+ xbmc/powermanagement/PowerManager.cpp         |  6 ++++-
+ xbmc/utils/StreamUtils.cpp                    | 26 +++++++++++++++++++
+ xbmc/utils/StreamUtils.h                      | 11 ++++++++
+ xbmc/utils/test/TestStreamUtils.cpp           | 16 ++++++++++++
+ xbmc/video/windows/GUIWindowVideoBase.cpp     |  7 +++--
+ 21 files changed, 158 insertions(+), 14 deletions(-)
+
+diff --git a/system/hades/overlays/DialogHadesFilm.xml b/system/hades/overlays/DialogHadesFilm.xml
+index d35e32ce3ef87d34691593beb6b727438fa668bb..93d0a5cfbb1f0e950fc4533ab6b0fb6a000585ae 100644
+--- a/system/hades/overlays/DialogHadesFilm.xml
++++ b/system/hades/overlays/DialogHadesFilm.xml
+@@ -99,6 +99,14 @@
+ 					<label>$VAR[HadesSumSubVar]$VAR[HadesSumTodoVar, ]</label>
+ 					<visible>false</visible>
+ 				</control>
++				<!-- (the page "System" that the advice would name is one of the playback information) -->
++				<control type="textbox" id="413">
++					<width>676</width>
++					<height>30</height>
++					<font>HadesPanelSmall</font>
++					<label>$VAR[HadesSumSubVar]</label>
++					<visible>false</visible>
++				</control>
+ 				<control type="textbox" id="414">
+ 					<width>676</width>
+ 					<height>60</height>
+@@ -150,6 +158,7 @@
+ 						<top>78</top>
+ 						<width>676</width>
+ 						<height>90</height>
++						<wholelines>true</wholelines>
+ 						<font>HadesPanelSmall</font>
+ 						<textcolor>FFC6C9D0</textcolor>
+ 						<autoscroll delay="4000" time="2600" repeat="6000">true</autoscroll>
+@@ -318,6 +327,7 @@
+ 						<top>52</top>
+ 						<width>650</width>
+ 						<height>66</height>
++						<wholelines>true</wholelines>
+ 						<font>HadesPanel</font>
+ 						<textcolor>FFC6C9D0</textcolor>
+ 						<label>$INFO[ListItem.Label2]</label>
+@@ -339,6 +349,7 @@
+ 						<top>52</top>
+ 						<width>650</width>
+ 						<height>66</height>
++						<wholelines>true</wholelines>
+ 						<font>HadesPanel</font>
+ 						<textcolor>FFFFDEB3</textcolor>
+ 						<label>$INFO[ListItem.Label2]</label>
+@@ -387,6 +398,7 @@
+ 						<top>52</top>
+ 						<width>650</width>
+ 						<height>66</height>
++						<wholelines>true</wholelines>
+ 						<font>HadesPanel</font>
+ 						<textcolor>FF15171C</textcolor>
+ 						<label>$INFO[ListItem.Label2]</label>
+@@ -409,6 +421,7 @@
+ 						<top>52</top>
+ 						<width>650</width>
+ 						<height>66</height>
++						<wholelines>true</wholelines>
+ 						<font>HadesPanel</font>
+ 						<textcolor>FF15171C</textcolor>
+ 						<label>$INFO[ListItem.Label2]</label>
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h
+index 7cf7b127d2e78d08e21a18cd9dc24235136c3473..a8660a225f68176c99b0d62dce324ecc9eb5bc48 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h
+@@ -8,9 +8,29 @@
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+ 
+ extern "C" {
++#include <libavcodec/codec_desc.h>
+ #include <libavcodec/codec_id.h>
+ }
+ 
++// Whether a codec gives back the samples that it was given (DTS does in some of its streams). One
++// that does not has no bits of a sample to tell: what its container says of them, or its decoder,
++// is the width of the numbers that it is written in.
++inline bool KeepsSamples(AVCodecID codec)
++{
++  const AVCodecDescriptor* described = avcodec_descriptor_get(codec);
++  return !described || (described->props & AV_CODEC_PROP_LOSSLESS);
++}
++
++// The bits of a sample in the stream, for the information of the player. "raw" is what the decoder
++// says of the stream (0: nothing) and "decoded" what its words of whole numbers hold (0: it gives
++// floating point). A lossy stream keeps no samples, so it has no bits to tell.
++constexpr int SourceBits(bool lossless, int raw, int decoded)
++{
++  if (!lossless)
++    return 0;
++  return raw > 0 ? raw : decoded;
++}
++
+ // The DSD decoder and native high-rate PCM can both deliver 352800 samples
+ // per second. Keep their identities through layout and sample type changes.
+ constexpr CAEStreamInfo::PcmSource PcmSourceForRate(AVCodecID codec, unsigned int rate)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+index 9ebc82252f284b89b016e250997b02454a07a13a..4540bcf23d79ed8429df35a7008fbe7f6297bb9a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+@@ -42,6 +42,10 @@ typedef struct stDVDAudioFrame
+ 
+   AEAudioFormat format;
+   int bits_per_sample;
++  //! Hades: the bits of a sample in the stream itself, whatever the format that holds it once
++  //! decoded (TrueHD of 24 bits comes in words of 32). 0: a stream that has none, as Dolby Digital.
++  //! Without a value, the decoder does not know more than bits_per_sample.
++  std::optional<int> source_bits;
+   bool passthrough;
+   enum AVAudioServiceType audio_service_type;
+   enum AVMatrixEncoding matrix_encoding;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+index f3f58a04baef1e17800e86bfbbee7bde2b583c4e..d1b61bf2117d60e5285c1f4dbcf55f54403d0626 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+@@ -318,6 +318,12 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
+   std::ranges::copy(output.data, std::begin(frame.data));
+ 
+   frame.bits_per_sample = CAEUtil::DataFormatToBits(frame.format.m_dataFormat);
++  const bool floating =
++      frame.format.m_dataFormat == AE_FMT_FLOAT || frame.format.m_dataFormat == AE_FMT_FLOATP ||
++      frame.format.m_dataFormat == AE_FMT_DOUBLE || frame.format.m_dataFormat == AE_FMT_DOUBLEP;
++  frame.source_bits =
++      SourceBits(KeepsSamples(m_pCodecContext->codec_id), m_pCodecContext->bits_per_raw_sample,
++                 floating ? 0 : frame.bits_per_sample);
+   frame.format.m_sampleRate = m_format.m_sampleRate;
+   frame.format.m_streamInfo.m_pcmSource = m_format.m_streamInfo.m_pcmSource;
+   frame.matrix_encoding = GetMatrixEncoding();
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxVobsub.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxVobsub.h
+index 3db999c22116c373675579512447476c710a8a94..8739902d658d011da6d391ced079402c280b95dc 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxVobsub.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxVobsub.h
+@@ -35,6 +35,8 @@ public:
+   std::vector<CDemuxStream*> GetStreams() const override;
+   int GetNrOfStreams() const override { return m_Streams.size(); }
+   std::string GetFileName() override { return m_Filename; }
++  //! Hades: as the subtitles of a DVD and those inside a file say it (the base says nothing)
++  std::string GetStreamCodecName(int iStreamId) override { return "dvd_subtitle"; }
+   bool EnableStream(int id, bool enable) override;
+ 
+ private:
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index dd564de112dfb33303f6bf97789c43b2a39a702c..34731ef53ceff11ee32a6e3ffee72d1f6cf2eacd 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -1382,6 +1382,7 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+   m_dispTimeBeforeRead = static_cast<int>((bd_tell_time(m_bd) / 90));
+   if(m_navmode)
+   {
++    int nothing = 0; // (Hades: the reads in a row that brought nothing)
+     do {
+       // Hades: the events of the disc are taken by one thread at a time (m_eventLock)
+       std::unique_lock lock(m_eventLock);
+@@ -1492,6 +1493,11 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+       {
+         WaitForBdjPresentation();
+         WaitForMenuPages();
++        // the first of them tells the application that its playlist ended; until it goes on, which
++        // takes what it takes, the next ones only ask whether it did. Without a pause they kept a
++        // core busy, and libbluray's lock from the application that needs it to go on
++        if (++nothing > 1)
++          KODI::TIME::Sleep(5ms);
+       }
+ 
+     } while(result == 0);
+diff --git a/xbmc/cores/VideoPlayer/Interface/StreamInfo.h b/xbmc/cores/VideoPlayer/Interface/StreamInfo.h
+index 03aaff94901ec72e9be203d73916361ac213accb..a5eba1f4f8ba8bf40288436e91adf9f84bff1fcd 100644
+--- a/xbmc/cores/VideoPlayer/Interface/StreamInfo.h
++++ b/xbmc/cores/VideoPlayer/Interface/StreamInfo.h
+@@ -63,6 +63,7 @@ protected:
+ struct AudioStreamInfo : StreamInfo
+ {
+   int channels = 0;
++  uint64_t channelLayout = 0; //!< Hades: which channels they are (AV_CH_*); 0 where nothing says it
+   int samplerate = 0;
+   int bitspersample = 0;
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index d3b1937e1675ee209cf748f50c39ab8b17b6211f..9d9b16dd491a5062640046387ca084dc6a209b6c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -12,6 +12,7 @@
+ #endif
+ 
+ #include "ChapterThumbnail.h"
++#include "DVDCodecs/Audio/AudioPcmSource.h"
+ #include "DVDCodecs/DVDCodecUtils.h"
+ #include "DVDCodecs/Overlay/PgsRange.h"
+ #include "DVDDemuxers/DVDDemux.h"
+@@ -886,6 +887,7 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
+       {
+         s.codecDesc = aStream->GetStreamType();
+         s.channels = aStream->iChannels;
++        s.channelLayout = aStream->iChannelLayout;
+         s.samplerate = aStream->iSampleRate;
+         s.bitspersample = aStream->iBitsPerSample;
+         s.bitrate = aStream->iBitRate;
+@@ -991,8 +993,9 @@ void CSelectionStreams::Update(const std::shared_ptr<CDVDInputStream>& input,
+         const auto* astream = static_cast<CDemuxStreamAudio*>(stream);
+         s.codecDesc = astream->GetStreamType();
+         s.channels = astream->iChannels;
++        s.channelLayout = astream->iChannelLayout;
+         s.samplerate = astream->iSampleRate;
+-        s.bitspersample = astream->iBitsPerSample;
++        s.bitspersample = KeepsSamples(astream->codec) ? astream->iBitsPerSample : 0;
+         s.bitrate = astream->iBitRate;
+       }
+       if (stream->type == StreamType::SUBTITLE)
+@@ -11082,6 +11085,7 @@ void CVideoPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
+   info.valid = true;
+   info.bitrate = s.bitrate;
+   info.channels = s.channels;
++  info.channelLayout = s.channelLayout;
+   info.samplerate = s.samplerate;
+   info.bitspersample = s.bitspersample;
+   info.codecName = s.codec;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 10bcbcf10cadf1d3a7550c2fddf94677b551a5a5..8cf35eb35dfc72bead2d1947b67105ecf35565a6 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -246,6 +246,7 @@ struct SelectionStream
+   bool hasForcedPgs{false}; // Observed on this stream, independent of FLAG_FORCED.
+   int profile = AV_PROFILE_UNKNOWN;
+   int channels = 0;
++  uint64_t channelLayout = 0;
+   int samplerate = 0;
+   int bitspersample = 0;
+   int bitrate = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 6ddcd3e65e23ca8e4da0de358b155cd54b4fc8ab..7a38786770c8c6440b87d081ff2075a15d7dea6f 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -1298,8 +1298,11 @@ void CVideoPlayerAudio::PublishStreamInfo(const DVDAudioFrame& audioframe)
+   m_processInfo.SetAudioSampleRate(audioframe.format.m_sampleRate);
+   // A passthrough frame counts bytes for transport. Its eight bits do not
+   // describe the precision of a sample in the compressed stream.
++  // Neither do the words of the decoder: 24 bits of TrueHD come in 32.
+   m_processInfo.SetAudioBitsPerSample(
+-      audioframe.format.m_dataFormat == AE_FMT_RAW ? 0 : audioframe.bits_per_sample);
++      audioframe.format.m_dataFormat == AE_FMT_RAW
++          ? 0
++          : audioframe.source_bits.value_or(audioframe.bits_per_sample));
+   m_processInfo.SetAudioDecoderName(m_pAudioCodec->GetName());
+   m_streamInfoSaid = true;
+   m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
+diff --git a/xbmc/cores/paplayer/ICodec.h b/xbmc/cores/paplayer/ICodec.h
+index d45c601fd428c84f69dc4c0823788c7f2a5457ba..a9eeabf7003d283f8c1e4c517adf676aee7d0552 100644
+--- a/xbmc/cores/paplayer/ICodec.h
++++ b/xbmc/cores/paplayer/ICodec.h
+@@ -111,10 +111,22 @@ public:
+     return false;
+   }
+ 
++  /*!
++   * \brief The bits of a sample, for whoever listens; 0: it keeps none (KeepsSamples())
++   * \param decodedBytes of a sample as it was decoded, where the file says nothing
++   */
++  int ToldBits(unsigned int decodedBytes) const
++  {
++    if (!m_keepsSamples)
++      return 0;
++    return m_bitsPerCodedSample ? m_bitsPerCodedSample : static_cast<int>(decodedBytes << 3);
++  }
++
+   int64_t m_TotalTime;  // time in ms
+   int m_bitRate;
+   int m_bitsPerSample;
+   int m_bitsPerCodedSample;
++  bool m_keepsSamples{true}; //!< (Hades) false: a compressed sound, which has no samples to tell of
+   std::string m_CodecName;
+   MUSIC_INFO::CMusicInfoTag m_tag;
+   XFILE::CFile m_file;
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 2b94691a4c50df1b6742a0df3dcbc4283c4e54e9..988e1f3665776a50c175d79bc5155d3e0539209d 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -1463,8 +1463,7 @@ void PAPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
+       info.channels = si->m_audioFormat.m_channelLayout.Count();
+       info.codecName = codec->m_CodecName;
+       info.samplerate = si->m_audioFormat.m_sampleRate;
+-      info.bitspersample = codec->m_bitsPerCodedSample ? codec->m_bitsPerCodedSample
+-                                                     : si->m_bytesPerSample << 3;
++      info.bitspersample = codec->ToldBits(si->m_bytesPerSample);
+     }
+     return;
+   }
+@@ -1589,7 +1588,8 @@ void PAPlayer::UpdateGUIData(StreamInfo* si, bool sameStream)
+   m_playerGUIData.m_audioBitrate = codec ? codec->m_bitRate : 0;
+   strncpy(m_playerGUIData.m_codec,codec ? codec->m_CodecName.c_str() : "",20);
+   m_playerGUIData.m_cacheLevel.store(codec ? codec->GetCacheLevel() : 0, std::memory_order_relaxed);
+-  m_playerGUIData.m_bitsPerSample = (codec && codec->m_bitsPerCodedSample) ? codec->m_bitsPerCodedSample : si->m_bytesPerSample << 3;
++  m_playerGUIData.m_bitsPerSample =
++      codec ? codec->ToldBits(si->m_bytesPerSample) : static_cast<int>(si->m_bytesPerSample << 3);
+ 
+   int64_t total = si->m_decoder.TotalTime();
+   if (si->m_endOffset)
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.cpp b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+index b60e8e5cffc32dc9028171af9b7a81644f166879..1419a20f4a69a71b7be8b8aee2b2373ee2f12ca2 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.cpp
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+@@ -12,6 +12,7 @@
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/AudioEngine/Utils/DownmixLevels.h"
++#include "cores/VideoPlayer/DVDCodecs/Audio/AudioPcmSource.h"
+ #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h"
+@@ -226,6 +227,7 @@ bool VideoPlayerCodec::InitFormatFromStream(CDemuxStreamAudio* stream, bool allo
+   const int uniqueId = stream->uniqueId;
+   const int bitsPerCodedSample = stream->iBitsPerSample;
+   m_seekCodec = stream->codec;
++  m_keepsSamples = KeepsSamples(m_seekCodec);
+ 
+   // Reset format information
+   m_srcFormat = {};
+@@ -819,7 +821,7 @@ void VideoPlayerCodec::GetStreamInfo(int index, AudioStreamInfo& info) const
+   info.codecDesc = stream->GetStreamType();
+   info.channels = stream->iChannels;
+   info.samplerate = stream->iSampleRate;
+-  info.bitspersample = stream->iBitsPerSample;
++  info.bitspersample = KeepsSamples(stream->codec) ? stream->iBitsPerSample : 0;
+   info.bitrate = stream->iBitRate;
+   info.flags = stream->flags;
+ }
+diff --git a/xbmc/guilib/guiinfo/GUIInfoUtils.cpp b/xbmc/guilib/guiinfo/GUIInfoUtils.cpp
+index 7d447ed225d587a0e863a4fc7c6a046f988bd237..e1c4230f439f852c9280f325f189e436cc63f40b 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoUtils.cpp
++++ b/xbmc/guilib/guiinfo/GUIInfoUtils.cpp
+@@ -41,7 +41,8 @@ std::string NameOf(const KODI::UTILS::CLanguageTag& language)
+ } // namespace
+ 
+ std::optional<std::string> CGUIInfoUtils::FormatAudioChannels(const std::string& format,
+-                                                              int channels)
++                                                              int channels,
++                                                              uint64_t layout)
+ {
+   if (channels > 0)
+   {
+@@ -51,7 +52,7 @@ std::optional<std::string> CGUIInfoUtils::FormatAudioChannels(const std::string&
+     }
+     else if (StringUtils::EqualsNoCase(format, "defaultlayout"))
+     {
+-      return StreamUtils::GetLayout(static_cast<unsigned int>(channels));
++      return StreamUtils::GetLayout(static_cast<unsigned int>(channels), layout);
+     }
+   }
+ 
+diff --git a/xbmc/guilib/guiinfo/GUIInfoUtils.h b/xbmc/guilib/guiinfo/GUIInfoUtils.h
+index 67488d2cb0508bce30167a73b5a5bca557325d15..df4d51a3e3e4e21dc6aabc20cb452ea391d72166 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoUtils.h
++++ b/xbmc/guilib/guiinfo/GUIInfoUtils.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <optional>
+ #include <string>
+ 
+@@ -24,7 +25,10 @@ class CGUIInfoUtils
+ public:
+   CGUIInfoUtils() = delete;
+ 
+-  static std::optional<std::string> FormatAudioChannels(const std::string& format, int channels);
++  //! \param layout Hades: which channels they are (AV_CH_*), 0 where only their number is known
++  static std::optional<std::string> FormatAudioChannels(const std::string& format,
++                                                        int channels,
++                                                        uint64_t layout = 0);
+ 
+   /*!
+    * \brief Hades: the name of a language as the interface says it, for a code, a tag or an English
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index 3eb9a169c7c1ebaaf3437f74d5c8a019a04eef38..e2509d1535823e2a78d54f21ab519b91ad969256 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -861,8 +861,13 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+       return true;
+     case VIDEOPLAYER_AUDIO_CHANNELS:
+     {
+-      const auto formatted{CGUIInfoUtils::FormatAudioChannels(
+-          info.GetData3(), ReadAVInfo([](const AVStreamsInfo& av) { return av.audio.channels; }))};
++      // (Hades: with the layout that the stream says it has)
++      const auto formatted{ReadAVInfo(
++          [&info](const AVStreamsInfo& av)
++          {
++            return CGUIInfoUtils::FormatAudioChannels(info.GetData3(), av.audio.channels,
++                                                      av.audio.channelLayout);
++          })};
+ 
+       if (formatted.has_value())
+       {
+diff --git a/xbmc/powermanagement/PowerManager.cpp b/xbmc/powermanagement/PowerManager.cpp
+index c3fb0e3026388e9c34cfe06c6627f6ebd2a86ac4..a639d96f6c12cd7bcddf49f6e1a0c10d524fe771 100644
+--- a/xbmc/powermanagement/PowerManager.cpp
++++ b/xbmc/powermanagement/PowerManager.cpp
+@@ -308,9 +308,13 @@ void CPowerManager::OnWake()
+   CServiceBroker::GetTextureCache()->OnWake();
+   CServiceBroker::GetRepositoryUpdater().OnWake();
+   CServiceBroker::GetPVRManager().OnWake();
+-  RestorePlayerState();
+ 
++  // Hades: before the video that goes on, for the keyboard, the remote and HDMI-CEC come back with it
++  // (CLibInputHandler, CPeripheralCecAdapter): one that asks something first, such as a disc or a
++  // share with a password, waited for an answer that nothing could give
+   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnWake");
++
++  RestorePlayerState();
+ }
+ 
+ void CPowerManager::OnLowBattery()
+diff --git a/xbmc/utils/StreamUtils.cpp b/xbmc/utils/StreamUtils.cpp
+index ab18e3ee3d81c58b8211ede9a03a56c77acee275..a6930efc9a0e31d68323a3bc4380cabb868ec270 100644
+--- a/xbmc/utils/StreamUtils.cpp
++++ b/xbmc/utils/StreamUtils.cpp
+@@ -18,12 +18,14 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <string>
+ 
+ extern "C"
+ {
+ #include <libavcodec/avcodec.h>
+ #include <libavcodec/defs.h>
++#include <libavutil/channel_layout.h>
+ }
+ 
+ namespace
+@@ -496,6 +498,30 @@ std::string StreamUtils::GetLayout(unsigned int channels)
+   return layout;
+ }
+ 
++std::string StreamUtils::GetLayout(unsigned int channels, uint64_t layout)
++{
++  constexpr uint64_t LOW = AV_CH_LOW_FREQUENCY | AV_CH_LOW_FREQUENCY_2;
++  constexpr uint64_t ABOVE = AV_CH_TOP_CENTER | AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_FRONT_CENTER |
++                             AV_CH_TOP_FRONT_RIGHT | AV_CH_TOP_BACK_LEFT | AV_CH_TOP_BACK_CENTER |
++                             AV_CH_TOP_BACK_RIGHT | AV_CH_TOP_SIDE_LEFT | AV_CH_TOP_SIDE_RIGHT;
++  constexpr uint64_t EARS = AV_CH_LAYOUT_7POINT1_WIDE_BACK | AV_CH_BACK_CENTER | AV_CH_SIDE_LEFT |
++                            AV_CH_SIDE_RIGHT | AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT |
++                            AV_CH_SURROUND_DIRECT_LEFT | AV_CH_SURROUND_DIRECT_RIGHT;
++
++  const auto count = [layout](uint64_t of)
++  { return static_cast<unsigned int>(std::popcount(layout & of)); };
++  const unsigned int low = count(LOW);
++  const unsigned int above = count(ABOVE);
++  const unsigned int ears = count(EARS & ~LOW);
++  if (layout == 0 || count(~uint64_t{0}) != channels || ears + low + above != channels)
++    return GetLayout(channels);
++
++  std::string text{std::to_string(ears) + "." + std::to_string(low)};
++  if (above > 0)
++    text += "." + std::to_string(above);
++  return text;
++}
++
+ bool StreamUtils::IsCodecSupportForcedOverlay(int codecId)
+ {
+   return codecId == AV_CODEC_ID_DVD_SUBTITLE || codecId == AV_CODEC_ID_HDMV_PGS_SUBTITLE ||
+diff --git a/xbmc/utils/StreamUtils.h b/xbmc/utils/StreamUtils.h
+index 4ad7ea23317328c523beb71de405ae2bd617bd75..2ca7a5da12e0ad04209f06a4ff818b87dcd30504 100644
+--- a/xbmc/utils/StreamUtils.h
++++ b/xbmc/utils/StreamUtils.h
+@@ -179,6 +179,17 @@ public:
+    */
+   static std::string GetLayout(unsigned int channels);
+ 
++  /*!
++   * \brief Hades: the layout in x.y.z form that a stream says it has: at the height of the ears, low
++   * frequencies, above. Six channels are not always 5.1 (DTS has 6.0), nor three 2.1 (3.0 is the
++   * usual one of an old film).
++   * \param[in] channels the count of channels
++   * \param[in] layout which channels they are (AV_CH_*), 0 where the stream does not say it
++   * \return the layout, or the one that such a count usually has where the stream does not say all
++   * of its channels or one of them is none of the three
++   */
++  static std::string GetLayout(unsigned int channels, uint64_t layout);
++
+   /*!
+    * \brief Determines if a codec support forced overlays (on image type subtitles).
+    * \param codecId The ffmpeg codec id
+diff --git a/xbmc/utils/test/TestStreamUtils.cpp b/xbmc/utils/test/TestStreamUtils.cpp
+index 11edc3a967e5d6fc32430fc4c39e5476d90e08c9..356122e2ea2403175e16624f7d8bdcdc752cbd94 100644
+--- a/xbmc/utils/test/TestStreamUtils.cpp
++++ b/xbmc/utils/test/TestStreamUtils.cpp
+@@ -15,6 +15,11 @@
+ 
+ #include <gtest/gtest.h>
+ 
++extern "C"
++{
++#include <libavutil/channel_layout.h>
++}
++
+ TEST(TestStreamUtils, General)
+ {
+   // Nothing GetCodecName() can produce should land here - 0 means a codec genuinely nobody knows
+@@ -448,3 +453,14 @@ TEST(TestStreamUtils, NormalizeAudioCodecName)
+   EXPECT_EQ("ac3", StreamUtils::NormalizeAudioCodecName("ac3"));
+   EXPECT_EQ("", StreamUtils::NormalizeAudioCodecName(""));
+ }
++
++TEST(TestStreamUtils, GetLayoutOfTheStream)
++{
++  EXPECT_EQ("5.1", StreamUtils::GetLayout(6, AV_CH_LAYOUT_5POINT1));
++  EXPECT_EQ("6.0", StreamUtils::GetLayout(6, AV_CH_LAYOUT_6POINT0));
++  EXPECT_EQ("3.0", StreamUtils::GetLayout(3, AV_CH_LAYOUT_SURROUND));
++  EXPECT_EQ("7.1.4", StreamUtils::GetLayout(12, AV_CH_LAYOUT_7POINT1POINT4_BACK));
++  // nothing said of them, or not all of them
++  EXPECT_EQ("5.1", StreamUtils::GetLayout(6, 0));
++  EXPECT_EQ("5.1", StreamUtils::GetLayout(6, AV_CH_LAYOUT_STEREO));
++}
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 6a971b413d4fa45fbc625bcfbef0ef29f0710f11..fc61dee06e174874712bd796ec8e707962f67b4d 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -468,9 +468,12 @@ bool CGUIWindowVideoBase::OnItemInfo(const CFileItem& fileItem)
+       !settings.parent_name_root) // dont lookup on root tvshow folder
+   {
+     // an add-on can list its items at the root of such a source, show their own information
+-    if (!fileItem.IsPlugin() && !fileItem.IsScript())
++    if (fileItem.IsPlugin() || fileItem.IsScript())
++      scraper.reset();
++    // Hades: and what the library has is shown as from anywhere else: an episode whose folder was
++    // given its content by itself, after it was scanned, did nothing here
++    else if (!fileItem.HasVideoInfoTag() || fileItem.GetVideoInfoTag()->m_iDbId <= 0)
+       return true;
+-    scraper.reset();
+   }
+ 
+   CFileItem item(fileItem);

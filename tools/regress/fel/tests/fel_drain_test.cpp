@@ -443,7 +443,13 @@ void Units()
   r.Decoded(mark, 1);
   r.Decoded(nullptr, 2);
   r.Decoded(mark, 2);
+  // Both VAAPI fields of one replay are suppressed. A new field at the same
+  // time survives and neither decision consumes any time-based entry below.
+  ok &= r.Marked(mark) && !r.Marked(nullptr) && !r.Drop(2, false) && r.Drop(2, true) &&
+        r.Drop(2.5, true) && r.Drop(2, true) && !r.Drop(2, false);
   ok &= !r.HasAgain() && r.Drop(2) && r.Drop(1) && !r.Drop(1) && !r.Drop(2) && !r.Drop(3);
+  r.Reset();
+  ok &= !r.Marked(mark);
   av_buffer_unref(&mark);
   Check(ok, "units: packets are kept from a random-access point on, a packet waits for the drain, then the kept ones "
             "are given again with the mark of the restart, and the pictures made from them, and only those (not one "

@@ -69,6 +69,7 @@ struct the_case
   unsigned level;      // ... of this level
   unsigned slope;      // ... with this first code
   unsigned blocks;     // the blocks listed
+  bool target_l10;     // the chosen target came from level 10, not a preset
 };
 
 static AVDOVIMetadata* Make(const struct the_case* c, size_t* size)
@@ -432,55 +433,204 @@ static void Colour(void)
         "colour: which output takes which");
 }
 
+// Independent evaluation for the fixed controls below. The offset is zero,
+// power is one and the target range cancels out of the slope. Keep the
+// peak from the 12-bit target instead of substituting its name in nits.
+static long double SceneLight(long double pq)
+{
+  const long double e = powl(pq, 32.L / 2523);
+  return powl(fmaxl(4096 * e - 3424, 0) / (32 * (2413 - 2392 * e)), 16384.L / 2610);
+}
+
+static bool SceneReference(unsigned pq, const double in[3], const double out[3])
+{
+  const long double peak = SceneLight(pq / 4095.L);
+  long double light[3];
+  for (unsigned i = 0; i < 3; ++i)
+  {
+    const long double p = powl(in[i] * peak, 2610.L / 16384);
+    const long double signal = powl((107 + 2413 * p) / (128 + 2392 * p), 2523.L / 32);
+    light[i] = SceneLight(fminl(1, signal * 17 / 16)) / peak;
+  }
+  const long double y = .228974564L * light[0] + .691738522L * light[1] + .079286914L * light[2];
+  for (unsigned i = 0; i < 3; ++i)
+  {
+    const long double expected = y > 0 && light[i] > 0
+        ? light[i] * powl((63 * light[i]) / (64 * y), 51.L / 2048) : light[i];
+    if (!isfinite(expected) || !isfinite(out[i]) ||
+        fabsl(out[i] - expected) > 1e-6L * fabsl(expected) + 1e-15L)
+      return false;
+  }
+  return true;
+}
+
+// Use a common integer denominator for the scene. A unit in level 3 is
+// not two units in level 1. Only compare identical scenes for equality.
+static void ScenePairs(void)
+{
+  static const struct { unsigned index, peak, pq; } targets[] = {
+      {1, 100, 2081}, {27, 600, 2851}, {48, 1000, 3079}, {37, 2000, 3388}};
+  static const double colors[][3] = {
+      {0, 0, 0}, {1, 1, 1}, {.125, .125, .125}, {1, 1e-7, .01}, {.002, .7, 0}, {1e-6, .001, .96}};
+  static const float xy[] = {.680f,.320f,.265f,.690f,.150f,.060f,.3127f,.3290f};
+  struct dvbridge_trim_space space;
+  if (!dvbridge_trim_space(xy, xy, &space))
+  {
+    Check(0, "scene primaries");
+    return;
+  }
+  unsigned scenes = 0, colorsChecked = 0;
+  int exact = 1, l3 = 1, pixels = 1;
+  for (unsigned d = 0; d < sizeof targets / sizeof *targets; ++d)
+  {
+    const unsigned peak = targets[d].peak, pq = targets[d].pq;
+    const struct dvbridge_hdr10_mapping map = {.trims = true, .peak = (float)peak};
+    double reference[6][3] = {{0}};
+    for (int variant = 0; variant < 4; ++variant)
+    {
+      // Preset, explicit target before and after the trim, then a preset
+      // with an unrelated level 10. A matching level 2 must stay inactive.
+      const bool explicit = variant == 1 || variant == 2;
+      const unsigned id = explicit ? 200 : targets[d].index;
+      const struct block trim = {8, id, 0, 0, 2176, 0};
+      const struct block display = {10, 200, 0, 0, 0, explicit ? pq : 3500};
+      const struct the_case c = {.peak = (float)peak,
+          .b = {{254}, {2, peak, 0, 0, 2688, pq}, variant == 1 ? display : trim,
+                variant == 0 ? (struct block){0} : variant == 1 ? trim : display}};
+      size_t size;
+      AVDOVIMetadata* md = Make(&c, &size);
+      if (!md)
+      {
+        Check(0, "scene allocation");
+        return;
+      }
+      av_dovi_get_color(md)->source_max_pq = 4095;
+      AVDOVIDmData* a = av_dovi_get_ext(md, 0);
+      AVDOVIDmData* b = av_dovi_get_ext(md, variant == 1 ? 4 : 3);
+      b->l8.clip_trim = 2151;
+      b->l8.trim_saturation_gain = 2150;
+      b->l8.trim_chroma_weight = 1984;
+      struct dvbridge_trim t;
+      if (!dvbridge_trim_select(md, size, (float)peak, &t) || !t.found || !t.active || t.level != 8 ||
+          t.target_pq != pq || t.code[0] != 2176 || t.target_l10 != explicit)
+      {
+        Check(0, "wrong display for paired scenes");
+        av_free(md);
+        return;
+      }
+      for (int i = 0; i < 6; ++i)
+      {
+        double out[3];
+        dvbridge_trim_apply(&t, &space, DVBRIDGE_TRIM_COLOR_B3, colors[i], out);
+        pixels &= SceneReference(pq, colors[i], out);
+        if (variant == 0)
+          memcpy(reference[i], out, sizeof out);
+        for (unsigned j = 0; j < 3; ++j)
+          pixels &= isfinite(out[j]) && out[j] == reference[i][j] &&
+                    (colors[i][j] == 0 || out[j] > 0);
+        ++colorsChecked;
+      }
+      for (int i = 0; i < 5; ++i)
+      {
+        a->l1.min_pq = i < 2 ? 0 : 62;
+        if (i == 1)
+          ++md->num_ext_blocks;
+        if (i)
+        {
+          AVDOVIDmData* offset = av_dovi_get_ext(md, md->num_ext_blocks - 1);
+          offset->level = 3;
+          offset->l3.min_pq_offset = i == 2 ? 2016 : 2048;
+          offset->l3.avg_pq_offset = i == 3 ? 1999 : i == 4 ? 4000 : 2048;
+          offset->l3.max_pq_offset = i == 3 ? 2075 : 2048;
+        }
+        struct dvbridge_level1 e;
+        if (!dvbridge_level1_effective(md, size, &e))
+        {
+          Check(0, "unreadable scene");
+          av_free(md);
+          return;
+        }
+        dvbridge_level1_clip(md, size, &map, &e);
+        exact &= e.clip == 103.0f / 4095.0f && e.clip_l10 == explicit;
+        l3 &= e.level3 == (i != 0) && e.applied == (i != 0 && i != 4);
+        if (i < 3)
+          exact &= e.min == 0 && e.max == 3696.0f / 4095 && e.avg == 2000.0f / 4095;
+        else
+        {
+          const double base = 4095 * 2048;
+          const int scale = i == 3 ? 4095 : 0;
+          l3 &= e.min == 62.0f / 4095 &&
+                Near(e.max, (3696 * 2048 + 27 * scale) / base, 0.00000006) &&
+                Near(e.avg, (2000 * 2048 - 49 * scale) / base, 0.00000006);
+        }
+        ++scenes;
+      }
+      av_free(md);
+    }
+  }
+  Check(scenes == 80 && exact, "equivalent scenes and clip trim with explicit and preset displays");
+  Check(scenes == 80 && l3, "independent level 3 arithmetic and rejected offsets");
+  Check(colorsChecked == 96 && pixels, "same low-latency trims on gray and weak channels");
+}
+
 int main(void)
 {
   setvbuf(stdout, NULL, _IOLBF, 0); // a library may write to the same log in between
   static const struct the_case cases[] = {
       // level 2 alone, as before: the block for the display
-      {"l2-for-1000", 1000, {{2, 1000, 0, 0, 2100}, {2, 600, 0, 0, 2200}}, 1, 2, 2100, 2},
+      {"l2-for-1000", 1000, {{2, 1000, 0, 0, 2100, 0}, {2, 600, 0, 0, 2200, 0}}, 1, 2, 2100, 2, false},
       // level 8 alone, its target a published preset (48: 1000 cd/m2, P3; 27: 600 cd/m2)
-      {"l8-preset-48", 1000, {{8, 48, 0, 0, 2300}, {8, 27, 0, 0, 2400}}, 1, 8, 2300, 2},
-      {"l8-preset-27", 600, {{8, 48, 0, 0, 2300}, {8, 27, 0, 0, 2400}}, 1, 8, 2400, 2},
+      {"l8-preset-48", 1000, {{8, 48, 0, 0, 2300, 0}, {8, 27, 0, 0, 2400, 0}}, 1, 8, 2300, 2, false},
+      {"l8-preset-27", 600, {{8, 48, 0, 0, 2300, 0}, {8, 27, 0, 0, 2400, 0}}, 1, 8, 2400, 2, false},
       // both for the display: level 2 goes first
-      {"l2-before-l8", 1000, {{8, 48, 0, 0, 2300}, {2, 1000, 0, 0, 2100}}, 1, 2, 2100, 2},
+      {"l2-before-l8", 1000, {{8, 48, 0, 0, 2300, 0}, {2, 1000, 0, 0, 2100, 0}}, 1, 2, 2100, 2, false},
       // level 2 for another display only: level 8 is taken; both listed
-      {"l2-other-l8", 1000, {{2, 600, 0, 0, 2200}, {8, 48, 0, 0, 2300}}, 1, 8, 2300, 2},
+      {"l2-other-l8", 1000, {{2, 600, 0, 0, 2200, 0}, {8, 48, 0, 0, 2300, 0}}, 1, 8, 2300, 2, false},
       // an index that is no preset: its level 10 block gives the target
-      {"l8-l10-index", 1000, {{10, 200, 1000, 0.005, 0}, {8, 200, 0, 0, 2500}}, 1, 8, 2500, 1},
+      {"l8-l10-index", 1000, {{10, 200, 1000, 0.005, 0, 0}, {8, 200, 0, 0, 2500, 0}}, 1, 8, 2500, 1, true},
       // ... and without it, not known: not taken, not listed
-      {"l8-unknown-index", 1000, {{8, 200, 0, 0, 2500}}, 0, 0, 0, 0},
+      {"l8-unknown-index", 1000, {{8, 200, 0, 0, 2500, 0}}, 0, 0, 0, 0, false},
       // a level 10 block for the index takes the place of the preset: 48 said to be for 600 cd/m2 here
-      {"l8-l10-over-preset", 600, {{10, 48, 600, 0.005, 0}, {8, 48, 0, 0, 2600}}, 1, 8, 2600, 1},
-      {"l8-l10-over-preset-1000", 1000, {{10, 48, 600, 0.005, 0}, {8, 48, 0, 0, 2600}}, 0, 0, 0, 1},
+      {"l8-l10-over-preset", 600, {{10, 48, 600, 0.005, 0, 0}, {8, 48, 0, 0, 2600, 0}}, 1, 8, 2600, 1, true},
+      {"l8-l10-over-preset-1000", 1000, {{10, 48, 600, 0.005, 0, 0}, {8, 48, 0, 0, 2600, 0}}, 0, 0, 0, 1, false},
       // a level 10 block whose maximum is not above its minimum is not read: the preset is
-      {"l8-l10-invalid", 1000, {{10, 48, 0, 0.005, 0}, {8, 48, 0, 0, 2700}}, 1, 8, 2700, 1},
+      {"l8-l10-invalid", 1000, {{10, 48, 0, 0.005, 0, 0}, {8, 48, 0, 0, 2700, 0}}, 1, 8, 2700, 1, false},
+      // Duplicates: skip an invalid target, keep the first valid one and ignore unrelated indices.
+      {"l8-l10-first-valid", 600, {{10, 48, 0, 0.005, 0, 0}, {10, 48, 600, 0.005, 0, 0},
+                                   {10, 48, 1000, 0.005, 0, 0}, {8, 48, 0, 0, 2400, 0}}, 1, 8, 2400, 1, true},
+      {"l8-l10-later-match", 1000, {{10, 48, 600, 0.005, 0, 0}, {10, 48, 1000, 0.005, 0, 0},
+                                     {8, 48, 0, 0, 2400, 0}}, 0, 0, 0, 1, false},
+      {"l8-l10-not-chosen", 1000, {{10, 49, 1000, 0.005, 0, 0}, {8, 48, 0, 0, 2300, 0},
+                                    {8, 49, 0, 0, 2400, 0}}, 1, 8, 2300, 2, false},
       // two level 8 blocks for one target (48 and 49 are both 1000 cd/m2, P3 and BT.2020): the first, in either
       // order, as the licensed decoder took it (until 2.0: none)
-      {"l8-same-target-48-first", 1000, {{8, 48, 0, 0, 2300}, {8, 49, 0, 0, 2400}}, 1, 8, 2300, 2},
-      {"l8-same-target-49-first", 1000, {{8, 49, 0, 0, 2400}, {8, 48, 0, 0, 2300}}, 1, 8, 2400, 2},
+      {"l8-same-target-48-first", 1000, {{8, 48, 0, 0, 2300, 0}, {8, 49, 0, 0, 2400, 0}}, 1, 8, 2300, 2, false},
+      {"l8-same-target-49-first", 1000, {{8, 49, 0, 0, 2400, 0}, {8, 48, 0, 0, 2300, 0}}, 1, 8, 2400, 2, false},
       // a block one code under the display's peak before one at it: the first, not the nearest (as the decoder)
       {"l8-near-before-exact", 1000,
-       {{10, 20, 0, 0.005, 0, 3078}, {10, 21, 0, 0.005, 0, 3079}, {8, 20, 0, 0, 2500}, {8, 21, 0, 0, 2600}},
-       1, 8, 2500, 2},
+       {{10, 20, 0, 0.005, 0, 3078}, {10, 21, 0, 0.005, 0, 3079}, {8, 20, 0, 0, 2500, 0}, {8, 21, 0, 0, 2600, 0}},
+       1, 8, 2500, 2, true},
       // two level 2 blocks for one target: the first, in either order, as the licensed decoder took them (measured
       // in 2.0 at 100, 1000 and 1202 cd/m2; until 2.0: none), also one code under the peak (3079 for 1000 cd/m2)
-      {"l2-same-target-first", 1000, {{2, 1000, 0, 0, 2100}, {2, 1000, 0, 0, 2200}}, 1, 2, 2100, 2},
-      {"l2-same-target-first-swapped", 1000, {{2, 1000, 0, 0, 2200}, {2, 1000, 0, 0, 2100}}, 1, 2, 2200, 2},
-      {"l2-near-twice-first", 1000, {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3078}}, 1, 2, 2100, 2},
+      {"l2-same-target-first", 1000, {{2, 1000, 0, 0, 2100, 0}, {2, 1000, 0, 0, 2200, 0}}, 1, 2, 2100, 2, false},
+      {"l2-same-target-first-swapped", 1000,
+       {{2, 1000, 0, 0, 2200, 0}, {2, 1000, 0, 0, 2100, 0}}, 1, 2, 2200, 2, false},
+      {"l2-near-twice-first", 1000, {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3078}}, 1, 2, 2100, 2, false},
       // ... and a block at the peak goes before them
       {"l2-near-twice-then-exact", 1000,
-       {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3078}, {2, 0, 0, 0, 2300, 3079}}, 1, 2, 2300, 3},
+       {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3078}, {2, 0, 0, 0, 2300, 3079}}, 1, 2, 2300, 3, false},
       // two either side of the peak, one code each: none (not measured on the decoder), whatever follows them
-      {"l2-either-side", 1000, {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3080}}, 0, 0, 0, 2},
+      {"l2-either-side", 1000, {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3080}}, 0, 0, 0, 2, false},
       {"l2-either-side-then-first-again", 1000,
-       {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3080}, {2, 0, 0, 0, 2300, 3078}}, 0, 0, 0, 3},
+       {{2, 0, 0, 0, 2100, 3078}, {2, 0, 0, 0, 2200, 3080}, {2, 0, 0, 0, 2300, 3078}}, 0, 0, 0, 3, false},
       // a level 8 block for another display only: none
-      {"l8-other", 2000, {{8, 48, 0, 0, 2300}}, 0, 0, 0, 1},
+      {"l8-other", 2000, {{8, 48, 0, 0, 2300, 0}}, 0, 0, 0, 1, false},
       // the neutral block: found, nothing to draw
-      {"l8-neutral", 1000, {{8, 48, 0, 0, 2048}}, 1, 8, 2048, 1},
+      {"l8-neutral", 1000, {{8, 48, 0, 0, 2048, 0}}, 1, 8, 2048, 1, false},
       // content mapping v4.0: a level 2 block for the display is listed and not taken, alone or with level 8
-      {"cm40-l2", 1000, {{2, 1000, 0, 0, 2100}, {254, 0, 0, 0, 0}}, 0, 0, 0, 1},
-      {"cm40-l2-l8", 1000, {{2, 1000, 0, 0, 2100}, {8, 48, 0, 0, 2300}, {254, 0, 0, 0, 0}}, 1, 8, 2300, 2},
+      {"cm40-l2", 1000, {{2, 1000, 0, 0, 2100, 0}, {254, 0, 0, 0, 0, 0}}, 0, 0, 0, 1, false},
+      {"cm40-l2-l8", 1000,
+       {{2, 1000, 0, 0, 2100, 0}, {8, 48, 0, 0, 2300, 0}, {254, 0, 0, 0, 0, 0}}, 1, 8, 2300, 2, false},
   };
   for (size_t k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
   {
@@ -491,16 +641,16 @@ int main(void)
     memset(&t, 0xA5, sizeof t);
     const bool read = m && dvbridge_trim_select(m, size, c->peak, &t);
     printf("case %s: display %.0f cd/m2: read %d, found %d, level %u, target %u, codes %u %u %u %u %u, active %d, "
-           "blocks %u\n",
+           "blocks %u, target from L10 %d (expected %d)\n",
            c->name, c->peak, read, t.found, t.level, t.target_pq, t.code[0], t.code[1], t.code[2], t.code[3],
-           t.code[4], t.active, t.blocks);
+           t.code[4], t.active, t.blocks, t.target_l10, c->target_l10);
     char what[240];
     if (c->found)
       snprintf(what, sizeof what, "%s: the level %u block with slope %u taken, %u blocks listed", c->name, c->level,
                c->slope, c->blocks);
     else
       snprintf(what, sizeof what, "%s: no block taken, %u blocks listed", c->name, c->blocks);
-    const bool ok = read && t.blocks == c->blocks &&
+    const bool ok = read && t.blocks == c->blocks && t.target_l10 == c->target_l10 &&
                     (c->found ? t.found && t.level == c->level && t.code[0] == c->slope &&
                                     t.active == (c->slope != DVBRIDGE_TRIM_NEUTRAL)
                               : !t.found && !t.active && t.level == 0);
@@ -510,6 +660,7 @@ int main(void)
   Decode();
   Core();
   Level3();
+  ScenePairs();
   Colour();
   printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures ? 1 : 0;

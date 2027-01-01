@@ -93,7 +93,28 @@ def finish():
 D = ", "
 X = "x"
 ESTUARY = "$ADDON[skin.estuary %d]"
+
+
+def said(table):
+    """The sentences of a table of xbmc/utils/EngineNowText.cpp, as samples"""
+    text = (ROOT / "xbmc/utils/EngineNowText.cpp").read_text(encoding="utf-8")
+    body = re.search(r"constexpr Word %s\[\] = \{\n(.*?)\n\};" % table, text, re.S).group(1)
+    found = [(ESTUARY if estuary else "$LOCALIZE[%d]") % int(number)
+             for number, estuary in re.findall(r'\{"\w+", (\d+)(, Of::ESTUARY)?\}', body)]
+    assert len(found) == body.count('{"')
+    return found
+
+
+# what is done with the picture, and why: one sentence, or the one of a drawing that was made simpler before it
+NOW = said("WHAT")
+REASONS = [("$LOCALIZE[67782]", name) for name in said("SETTINGS")] + [why + "." for why in said("WHY")] + [
+    ("$LOCALIZE[67776]", "100.0", "41.7"), ("$LOCALIZE[67783]", "10000", "4000")] + [
+    "$LOCALIZE[67777]. %s." % why for why in said("WHY")]
 SAMPLES = {
+    # what is done now, and why (xbmc/utils/EngineNowText.cpp)
+    "hades.now.what": NOW,
+    "hades.now.why": REASONS,
+    **{"hades.ev.%d.why" % n: REASONS for n in range(1, 9)},
     # the output (W PublishPlayerInfo)
     "hades.out.display": "SONY TV  *00",  # G DisplayModel(): the monitor name of the EDID, up to 13 characters
     "hades.out.connector": ["HDMI-A-1", "DP-1", "eDP-1"],
@@ -133,6 +154,8 @@ SAMPLES = {
     "hades.dv.l1": "0.0050 / 1000 / 10000",  # "{:.4f} / {:.0f} / {:.0f}"
     "hades.dv.l1trimmed": "0.0050 / 1000 / 10000",  # the same, after the trims of level 3
     "hades.dv.l1pq": "4095 / 4095 / 4095",
+    "hades.dv.l1sent": "10000.0000 / 10000 / 10000",
+    "hades.dv.l1sentpq": "4095 / 4095 / 4095",
     "hades.dv.l1black": "0.0050",  # hades.dv.l1 and hades.dv.source, a figure each
     "hades.dv.l1average": "1000",
     "hades.dv.l1peak": "10000",
@@ -223,7 +246,7 @@ SAMPLES = {
     "hades.audio.srcbits": "32",
     "hades.audio.bitrate": "18432",
     "hades.audio.bits": ["24", "float"],
-    "hades.audio.format": ["truehd", "dtshd_ma", "eac3"],  # BitstreamName()
+    "hades.audio.format": ["truehd", "dtshd_ma", "eac3", "binaural"],
     # W AvOffsetMs(): how far the picture goes out from its sound, "{:.0f}" ms
     "hades.av.offset": ["42", "1200"],
     # the plan of the speakers and its rows (G SpeakerPlanInfo(), utils/SpeakerPlan.h): the layout declared (the most
@@ -231,6 +254,8 @@ SAMPLES = {
     # EDID, up to 13 characters), the layout of the channels sent,
     # what a downmix folds (7.1 to stereo, the most folds) and what it leaves out
     "hades.audio.decl": ["12.1.9", "5.1.2"],
+    "hades.audio.declpositions": ["FL FR FC LFE FLOC FROC SL SR BL BR BC TFL TFR TFC TC TSL TSR TBL TBR TBC",
+                                  "FL FR FC LFE SL SR BL BR BC"],
     "hades.audio.declby": "SONY TV  *00",
     # (1.2.3: the speakers that a Room Configuration or Speaker Location Data Block says the room has: a layout as
     # hades.audio.decl is, SpeakerPlan.h RoomPlaces(); which device declares them, and that the room is not said, are
@@ -278,7 +303,8 @@ SAMPLES = {
     # what happened (PlaybackWatch.cpp EventText(); the output as WatchPlayback() says it)
     **{"hades.ev.%d.time" % n: "09:20:00" for n in range(1, 9)},
     **{"hades.ev.%d.text" % n: [("$LOCALIZE[66121]", "9999"), "$LOCALIZE[66122]", "$LOCALIZE[66123]",
-                                "$LOCALIZE[66124]", "Dolby Vision  3840x2160  119.880 Hz"] for n in range(1, 9)},
+                                "$LOCALIZE[66124]", "Dolby Vision  3840x2160  119.880 Hz", ("$LOCALIZE[66066]", "10.00:1")]
+       for n in range(1, 9)},
     # the setting that holds the video back, or the output of this video, or its upscaler (xbmc/utils/PlaybackRemedy.h
     # For(); xbmc/dialogs/HadesPanelActions.cpp LabelsOf(), in the words of Settings,
     # CGUIDialogSettingsBase::SettingText()), and its value
@@ -311,8 +337,8 @@ SAMPLES = {
     "hades.l1graph.progress": "99",
     "hades.l1graph.peak": "10000",
     "hades.l1graph.mean": "10000",
-    "hades.video.area": "3840 " + X + " 1608 (2.39:1)",  # H PictureArea()
-    # W ActiveAreaZoomText(): the zoom to the active area, on (Estuary #54281, {0} the area as PictureArea() writes it,
+    "hades.video.area": "4096" + X + "2160 (10.00:1)",  # xbmc/utils/PlaybackLedger.h Told()
+    # W ActiveAreaZoomText(): the zoom to the active area, on (Estuary #54281, {0} the area as Told() writes it,
     # {1} the factor "{:.2f}", at most 2.50: an area of 40 % of the picture) or why not (#54282 to #54291); a tuple is
     # a string whose {0}, {1} the code fills
     "hades.video.zoom": [("$ADDON[skin.estuary 54281]", "4096" + X + "1714 (2.39:1)", "2.50")] +
@@ -349,6 +375,10 @@ SAMPLES = {
          ("$ADDON[skin.estuary 54785]", "Theatre Black 2")]] +
         ["Sony (ADCP): $ADDON[skin.estuary %d]" % n for n in range(54786, 54794) if n != 54790] +
         ["Sony (ADCP): $ADDON[skin.estuary 54790]"],
+    # xbmc/network/TvControl.cpp PlayerInfoText(): the kind of film, the picture mode by the name of the television and the
+    # light of its panel; or what stands in the way (TvDialog.cpp StatusText())
+    "hades.video.television": ["Dolby Vision, FILMMAKER MODE, $LOCALIZE[67746] 100"] +
+                              ["$LOCALIZE[%d]" % n for n in (67525, 67526, 67737, 67739)],
     # PictureDefaults.h Line(): the settings that change the picture from the film, the words of the first three
     # (Estuary #54420 to #54443) and how many more ("+N": at most 20 more, the 23 words less the three): every three
     # of the eight widest words in the six languages, with " +20"; and how many words they are (hades.pic.count)
@@ -357,11 +387,17 @@ SAMPLES = {
     "hades.pic.count": ["1", "23"],
     # (2.0) the name of the picture profile of the video (settings/HadesProfiles.h: at most 40 bytes, MAX_NAME)
     "hades.pic.profile": "W" * 40,
-    "hades.pic.reason": ("16/16 · $ADDON[skin.estuary 52116] · HDR10+ · 65535×65535i · 119.88 fps · "
-                         "$ADDON[skin.estuary 52579] · $ADDON[skin.estuary 51667]", ">9999, ≤10000 cd/m²"),
+    "hades.pic.reason": ("16/16, $ADDON[skin.estuary 52116], HDR10+, 65535×65535i, 119.88 fps, "
+                         "$ADDON[skin.estuary 52579], $ADDON[skin.estuary 51667]", ">9999, ≤10000 cd/m²"),
     # SoundChanges.h Line(): what the user set that changes the sound, the first three (Kodi #67411 to #67422) and how
     # many more: every three of the six widest, with " +7" (ten at once at most: the two delays are one or the other,
     # and the dialogue is of passthrough alone)
+    # (network/Receiver.cpp: what it gets, in the words of each case, with the longest names that they can have; and its own
+    # words for its sound mode, 47 letters at most, with its speakers)
+    "hades.audio.receiver": [("$LOCALIZE[%d]" % n) for n in (67516, 67524, 67525, 67526, 67527, 67528)] +
+                            [("$LOCALIZE[67521]", "Dolby Atmos (Dolby Digital Plus)"), ("$LOCALIZE[67522]", "Dolby Digital Plus", "Dolby Atmos"),
+                             ("$LOCALIZE[67523]", "Dolby Atmos (Dolby Digital Plus)", "Dolby Atmos (Dolby TrueHD)")],
+    "hades.audio.receiverplays": ["Dolby Audio - Dolby TrueHD + Dolby Surround, 11.2.4", ["Dolby Surround", ("$LOCALIZE[67529]", "13")]],
     "hades.audio.changed": [tuple([", ".join("$LOCALIZE[%d]" % n for n in three) + " +7"] + ["-10.5 dB"])
                             for three in itertools.combinations((67412, 67413, 67416, 67415, 67418, 67419), 3)],
     # H ColourText(), in the words of the interface (W ColourWordsOf(): Estuary #51834, #52007-#52010)
@@ -376,7 +412,7 @@ SAMPLES = {
     "hades.sum.more": "14",  # H: the notes but the first
     "hades.sum.vbadge": ["Dolby Vision" + D + "P8.4", "Dolby Vision" + D + "FEL"],  # H VideoBadge()
     "hades.sum.abadge": ["Dolby Digital+ 7.1.4", "Dolby TrueHD 7.1.4", "TrueHD Atmos 7.1.4 + objects",
-                         "DD+ 7.1, no Atmos", "TrueHD 7.1, no Atmos"],  # H AudioBadge()
+                         "TrueHD 7.1, no Atmos", "DTS-HD MA 7.1, no DTS:X", "DTS:X IMAX 7.1"],  # H AudioBadge()
     # Kodi's own labels (P, unless said)
     "Player.CacheLevel": "100",
     "Player.Process(videodecoder)": ["ff-mpeg2video-vaapi", "hevc-drm_prime", "ff-hevc"],
@@ -409,6 +445,7 @@ SAMPLES = {
     "System.CPUTemperature": ["194 °F", "$LOCALIZE[10005]"],
     "System.FPS": "119.88",
     "System.ScreenResolution": ["3840x2160 @ 119.88 Hz - $LOCALIZE[244]", "1920x1080 - $LOCALIZE[242]"],  # SystemGUIInfo.cpp
+    "System.SecondScreen": "SAMSUNG QN95C, 3840x2160 @ 119.880 Hz, HDR10",
     "VideoPlayer.AudioBitrate": "18432",
     "VideoPlayer.AudioChannels": "8",
     "VideoPlayer.AudioChannels(DefaultLayout)": ["7.1", "2.0"],  # StreamUtils::GetDefaultLayout()
@@ -416,15 +453,16 @@ SAMPLES = {
     "VideoPlayer.AudioLanguageEx": "Portuguese (Brazil)",  # in the language of the interface
     "VideoPlayer.AudioCodec": ["truehd_atmos", "eac3_ddp_atmos", "dtshd_ma_x_imax", "dtshd_ma", "pcm_bluray", "aac_latm"],
     # the source's detail and, with Dolby Vision presented, the output's (DVPlaybackInfo.h Detail())
-    "VideoPlayer.HdrDetail": ["7FEL, CM2.9, HDMI DV", "8.4, CM2.9, HDMI DV", "7MEL, HDR10", "5"],  # VideoPlayer.cpp 8052-8064
+    "VideoPlayer.HdrDetail": ["7 FEL, CM2.9, HDMI DV", "8.4, CM2.9, HDMI DV", "7 MEL, HDR10", "5"],  # VideoPlayer.cpp 8052-8064
     "VideoPlayer.HdrType": ["dolbyvision", "hdr10plus", "hdr10", "hlg"],
     "VideoPlayer.SubtitlesLanguage": "Portuguese (Brazil)",
-    "VideoPlayer.SubtitlesLanguageEx": "Portuguese (Brazil)",
+    "VideoPlayer.SubtitleLanguageEx": "Portuguese (Brazil)",
     "VideoPlayer.SubtitleCodec": ["hdmv_pgs_subtitle", "subrip", "ass", "dvd_subtitle", "dvb_subtitle"],
     "VideoPlayer.VideoAspect": "2.39",
     "VideoPlayer.VideoBitrate": "130500",
     "VideoPlayer.VideoCodec": ["hevc", "h264", "av1", "vc1", "mpeg2video", "vp9"],
     "VideoPlayer.VideoResolution": ["4K", "1080", "576"],
+    "VideoPlayer.VideoSource": ["UHD Blu-ray Remux", ("$LOCALIZE[66053]", "UHD Blu-ray")],  # video/FileOrigin.h Name()
     "ListItem.AudioCodec": "truehd_atmos",
     "ListItem.VideoCodec": "hevc",
     "ListItem.VideoResolution": "4K",
@@ -486,6 +524,7 @@ if dialog is None:
     finish()
 print("ok: %s is well-formed" % DIALOG)
 INCLUDES, VARS, MAPS, CONSTS = {}, {}, {}, {}
+CODECS = dict(re.findall(r'^    \{"([^"]+)", "([^"]+)"\},$', (ROOT / "xbmc/utils/CodecNames.h").read_text(encoding="utf-8"), re.M))
 for f in sorted(XML.glob("*.xml")):
     if f.name == DIALOG:
         continue
@@ -879,6 +918,8 @@ def map_lookup(name, key):
         for e in m.findall("entry"):
             if e.get("key") == key:
                 return e.text or ""
+        if m.get("names") == "codecs":  # (CODEC_NAMES::Name())
+            return CODECS.get(key.lower(), key.upper().replace("_", " "))
         m = MAPS.get(m.get("ref")) if m.get("ref") else None
     return key  # Kodi: the raw value where the map has no entry for it (SkinMapManager.h)
 
@@ -1058,8 +1099,39 @@ over_msgs = set()
 closest = (0, 0.0, 0.0, "", "")
 skipped = []
 scrolling = set()
+reached = set()
 # what scrolls in any language: the title and the lines below it, the profile, and the name that a tuner gives itself
 MAY_SCROLL = re.compile(r"the panel$|HadesPanelRow \$LOCALIZE\[19006\] in page 5551$")
+THAI = re.compile("[\u0e01-\u0e5b]")
+
+
+def thai_cut(word, font, limit):
+    """how many letters of a word longer than its line go into it: CutOf() of xbmc/guilib/TextLineBreak.h"""
+    fits = next((n for n in range(len(word) - 1, 0, -1) if measure(word[:n], font) <= limit), 1)
+    leads = lambda ch: "\u0e40" <= ch <= "\u0e44"
+    joins = lambda ch: "\u0e2f" <= ch <= "\u0e3a" or "\u0e45" <= ch <= "\u0e4e"
+    for i in range(fits, 1, -1):
+        if 2 * i >= fits and leads(word[i]) and not leads(word[i - 1]):
+            return i
+    return next((i for i in range(fits, 0, -1) if not joins(word[i]) and not leads(word[i - 1])), fits)
+
+
+def reach(c, lang):
+    """The room of the name of a row: its width, or up to the widest value that the row takes in a language, in one line
+    or in more (<reaches>: CGUILabelControl::Reach())"""
+    inside, around = c, PARENT[c]
+    beside = []
+    while not beside and around is not None and around.get("type") in ("group", "grouplist"):
+        beside = [x for x in around if x.tag == "control" and x is not inside and x.get("type") in ("label", "textbox")]
+        inside, around = around, PARENT.get(around)
+    ends = []
+    for x in beside:
+        font, wide = default(x, "font", "font13"), width_of(x)
+        value = max((measure(line, font) for s in texts(x.findtext("label") or "", lang, font) for line in clean(s).split("[CR]")), default=0)
+        ends.append((num(x.findtext("left")) or 0) + wide - min(value, wide))
+    return max(width_of(c), min(ends, default=0) - 20)
+
+
 used_text = ""
 for c in labels:
     t = c.get("type")
@@ -1103,6 +1175,10 @@ for c in labels:
                             cur = wd.lstrip(" ")
                         else:
                             cur += wd
+                        while THAI.search(cur) and " " not in cur.strip() and measure(cur, font) > limit:
+                            cut = thai_cut(cur, font, limit)
+                            lines.append(cur[:cut])
+                            cur = cur[cut:]
                     lines.append(cur)
                     lh = line_height(font)
                     maxl = int(-(-height_of(c) // lh)) if height_of(c) else len(lines)
@@ -1125,6 +1201,9 @@ for c in labels:
                 if limit - w < closest[1] or not closest[3]:
                     closest = (0, limit - w, w, lang, line)
                 if w > limit + 0.01 and scrolls and (lang not in FIT or MAY_SCROLL.match(where(c))):
+                    if (c.findtext("reaches") or "") == "true" and w <= reach(c, lang) + 0.01:
+                        reached.add((id(c), lang))
+                        continue
                     scrolling.add("%s: %.1f px in %.1f (%s): %s" % (where(c), w, limit, font, line[:90]))
                 elif w > limit + 0.01 and (lang in FIT or t != "button"):  # (which scrolls while it has the focus)
                     bad.setdefault(lang, "%.1f px in a label of %.1f px (%s): %s" % (w, limit, font, line[:170]))
@@ -1159,7 +1238,8 @@ if headed != 2:
     fail("the heading over the pages has %d labels, not two" % headed)
 print("labels measured: %d (%d languages, every text each can show); wider than their label: %d; not measured: %s" % (
     measured, len(LANGS), len(over_msgs), ", ".join("%d %s" % (skipped.count(k), k) for k in sorted(set(skipped))) or "none"))
-print("labels that scroll where their text is wider (read in full): %d" % len(scrolling))
+print("labels that scroll where their text is wider (read in full): %d; names with room beside their longest value: %d" % (
+    len(scrolling), len(reached)))
 # a button with a second label (label2, drawn right-aligned in the same box, CGUIButtonControl::ProcessText()): where
 # the two meet, Kodi cuts both (CGUILabel::CheckAndCorrectOverlap()), so the widest text of each, together, must fit
 # the width less textoffsetx on both sides, in each language
@@ -1300,6 +1380,10 @@ FACTS = [
      "of what it decodes (DialnormOverride.h; W SpeakerPlanInfo())",
      ("Player.Process(audiodialnormsent)", "hades.audio.sent"),
      lambda s: not s.get("Player.Process(audiodialnormsent)") or not s.get("hades.audio.sent")),
+    ("how the receiver plays it is said beside what it gets (network/Receiver.cpp WhatItGets(), which has words for every "
+     "case, and HowItPlays(): both of the same answer)",
+     ("hades.audio.receiverplays", "hades.audio.receiver"),
+     lambda s: not s.get("hades.audio.receiverplays") or bool(s.get("hades.audio.receiver"))),
 ]
 
 
@@ -1396,7 +1480,14 @@ for gl in dialog.iter("control"):
             total = max(sum(sizes[i][lang] if isinstance(sizes[i], dict) else sizes[i] for i in shown) for lang in LANGS) + gap * max(0, len(shown) - 1)
         if total > worst:
             worst, worst_state = total, (s, len(shown))
-    ok = worst <= room + 0.01
+    # (a list that fades the row of which only a part fits shows that it goes on, and the focus takes it there: every row
+    # has to be able to have it)
+    goes_on = vertical and gl.findtext("fadepartial") == "true"
+    if goes_on:
+        for k in kids:
+            if not any(c.get("type") == "button" for c in k.iter("control")):
+                fail("%s: a row that cannot have the focus in a list that goes on further down" % where(gl))
+    ok = goes_on or worst <= room + 0.01
     name = "%s list at %s,%s in %s" % ("vertical" if vertical else "horizontal", gl.findtext("left") or ("right " + (gl.findtext("right") or "")), gl.findtext("top"), where(gl))
     print("  %s: %d %s, at most %d at once taking %.0f of %.0f px (%d combinations of %s)%s" % (
         name, len(kids), "rows" if vertical else "items", worst_state[1], worst, room, combos, " ".join(keys) or "nothing",

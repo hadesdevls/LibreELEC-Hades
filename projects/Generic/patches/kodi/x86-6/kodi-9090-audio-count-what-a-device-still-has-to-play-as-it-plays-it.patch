@@ -1,0 +1,978 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:44:49 +0000
+Subject: [PATCH] Audio: count what a device still has to play as it plays it
+
+The bytes of a compressed packet were counted as samples, so one TrueHD
+burst of 20 ms added 1280 ms to the delay. Packets now count for the
+time that they play, only those that the encoder gave back count, and
+what the device still holds after a flush is not forgotten.
+
+What is left of a sound is played before the format changes, a pause
+that could not be written loses no packet, and a loud passage no longer
+turns down a quiet one after a jump. DTS-HD bursts are built in the
+buffer that goes out, with no copy.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 37 +++++---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  6 +-
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       | 21 ++---
+ .../Engines/ActiveAE/ActiveAEBuffer.h         | 10 ++
+ .../Engines/ActiveAE/ActiveAEFilter.cpp       | 25 +++--
+ .../Engines/ActiveAE/ActiveAEFilter.h         |  1 +
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 29 ++++--
+ .../Engines/ActiveAE/ActiveAESink.h           |  4 +-
+ .../Engines/ActiveAE/ActiveAEStream.cpp       |  4 +-
+ .../ActiveAE/test/TestActiveAEEngineStats.cpp | 33 +++++++
+ .../test/TestActiveAEStreamBuffers.cpp        | 44 +++++++++
+ .../AudioEngine/Utils/AEBitstreamPacker.cpp   | 24 +----
+ .../AudioEngine/Utils/AEBitstreamPacker.h     |  6 --
+ xbmc/cores/AudioEngine/Utils/AELimiter.cpp    |  7 +-
+ xbmc/cores/AudioEngine/Utils/AELimiter.h      |  2 +
+ .../AudioEngine/Utils/AEPackIEC61937.cpp      | 91 ++++++++++++-------
+ xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h |  4 +
+ xbmc/cores/AudioEngine/Utils/AEPcmChain.h     |  7 ++
+ .../Utils/test/TestAEPackIEC61937.cpp         | 40 ++++++++
+ xbmc/cores/VideoPlayer/AudioResync.h          | 64 +++++++++++++
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |  3 +-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   | 25 +++--
+ 22 files changed, 373 insertions(+), 114 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/AudioResync.h
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 2b5299a154b0ad565a1473fb14881b5d165cca6e..5937ad8e23688731892862ba316805ca8294f551 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -410,13 +410,21 @@ void CEngineStats::SinkPrimes(double primes)
+ // reading of the first average took the sound to start at once, the start was handed to the
+ // player's clock as in time, and the sound played 216 ms behind the picture for as long as it was
+ // watched (1.5 s; with ThreadSanitizer on a loaded host, 212 ms off).
+-void CEngineStats::SinkFlushed()
++void CEngineStats::SinkFlushed(const AEDelayStatus& remaining)
+ {
+   std::unique_lock lock(m_lock);
+-  m_sinkDelay.SetDelay(0.0);
+   m_sinkOwnPending = 0.0;
+-  m_silenceHeld = false; // (what was measured is gone)
++  m_silenceHeld = false;
+   m_sinkSlipped = 0.0;
++  if (remaining.delay > 0.0 && std::isfinite(remaining.delay))
++  {
++    // Keep the driver's timestamp. The device continues to play while the engine
++    // waits for the flush reply and the first packet of the new position.
++    m_sinkDelay = remaining;
++    SinkStarts();
++    return;
++  }
++  m_sinkDelay.SetDelay(0.0);
+   if (m_sinkStopped)
+     return;
+   m_sinkStopped = true;
+@@ -607,17 +615,20 @@ void CEngineStats::SetChainDelay(double delay)
+ 
+ void CEngineStats::AddStream(unsigned int streamid)
+ {
+-  StreamStats stream;
++  StreamStats stream{};
+   stream.m_streamId = streamid;
+   stream.m_bufferedTime = 0;
+   stream.m_resampleRatio = 1.0;
+   stream.m_syncError = 0;
+   stream.m_syncState = CAESyncInfo::AESyncState::SYNC_OFF;
++  // Delay and sync queries can still be reading a previous stream.
++  std::unique_lock lock(m_lock);
+   m_streamStats.push_back(stream);
+ }
+ 
+ void CEngineStats::RemoveStream(unsigned int streamid)
+ {
++  std::unique_lock lock(m_lock);
+   ReleaseSilence(); // (Hades: a packet measured of a stream that ends does not come)
+   for (auto it = m_streamStats.begin(); it != m_streamStats.end(); ++it)
+   {
+@@ -655,13 +666,11 @@ void CEngineStats::UpdateStream(CActiveAEStream *stream)
+       }
+ 
+       std::unique_lock lock(stream->m_statsLock);
+-      std::deque<CSampleBuffer*>::iterator itBuf;
+-      for(itBuf=stream->m_processingSamples.begin(); itBuf!=stream->m_processingSamples.end(); ++itBuf)
++      // These are input buffers lent to the player. Some are still empty.
++      for (const auto* buf : stream->m_processingSamples)
+       {
+-        if (m_pcmOutput)
+-          delay += (float)(*itBuf)->pkt->nb_samples / (*itBuf)->pkt->config.sample_rate;
+-        else
+-          delay += static_cast<float>(m_sinkFormat.m_streamInfo.GetDuration() / 1000.0);
++        if (buf->pkt->nb_samples > 0)
++          delay += buf->pkt->Seconds(stream->m_format);
+       }
+       str.m_bufferedTime = static_cast<double>(delay);
+       stream->m_bufferedTime = 0;
+@@ -2745,6 +2754,8 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+     stream->m_processingBuffers->Flush();
+   UpdateBinauralStatus();
+   stream->m_streamPort->Purge();
++  // A peak before a seek must not turn down the start of the new passage.
++  stream->m_limiter.ResetAttenuation();
+   stream->m_bufferedTime = 0.0;
+   stream->m_fadeToPause = false;
+   stream->m_chainFade = {}; // (Hades: nothing of it is left in the chain)
+@@ -2769,6 +2780,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+   // flush the engine if we only have a single stream
+   if (m_streams.size() == 1)
+   {
++    m_chain.ResetLimiter();
+     FlushEngine(true);
+   }
+ 
+@@ -4892,7 +4904,10 @@ bool CActiveAE::RunStages()
+       // update stats
+       if(out)
+       {
+-        int samples = (m_mode == MODE_TRANSCODE) ? 1 : out->pkt->nb_samples;
++        // An encoder can return no packet. The sink retires only nonempty bursts.
++        int samples = out->pkt->nb_samples;
++        if (m_mode == MODE_TRANSCODE)
++          samples = samples > 0 ? 1 : 0;
+         // (Hades: in one step with what the chain has of them, or a player that asks meanwhile would
+         // count them in both, or in none)
+         m_stats.AddSamples(samples, m_streams, 0.0, ChainDelay());
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index d03d50b1e04885834ae4cfca44d0d59e81c5475e..b5295651646cdcb90e10e15f287030b5c81ed169 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -242,9 +242,9 @@ public:
+   //! Hades: what the sink now puts before its next packet, while the output is still stopped
+   //! (SinkStops())
+   void SinkPrimes(double primes);
+-  //! Hades: the sink discarded what the device held (a flush): the output counts as stopped until
+-  //! the device takes the next write
+-  void SinkFlushed();
++  //! After a flush the device may still be playing IEC bursts. An empty device counts
++  //! as stopped until it takes the next write.
++  void SinkFlushed(const AEDelayStatus& remaining = {});
+   //! Hades: whether the output runs, and when it last started after it stopped (SinkStops())
+   bool SinkRunning(std::chrono::steady_clock::time_point& startedAt);
+   //! \param shortBy Hades: how much less than a packet (s) each of them lasts (RawBuffered())
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 9da1221f57a8386fa7f7ba04f66d2578ac293d24..52587a8ecd058b193ca30bdea76b38ce31a276c9 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -527,20 +527,15 @@ void CActiveAEBufferPoolResample::ConfigureResampler(bool normalizelevels,
+ float CActiveAEBufferPoolResample::GetDelay()
+ {
+   float delay = 0;
+-  std::deque<CSampleBuffer*>::iterator itBuf;
+ 
+   if (m_procSample)
+-    delay += (float)m_procSample->pkt->nb_samples / m_procSample->pkt->config.sample_rate;
++    delay += m_procSample->pkt->Seconds(m_format);
+ 
+-  for(itBuf=m_inputSamples.begin(); itBuf!=m_inputSamples.end(); ++itBuf)
+-  {
+-    delay += (float)(*itBuf)->pkt->nb_samples / (*itBuf)->pkt->config.sample_rate;
+-  }
++  for (const auto* buf : m_inputSamples)
++    delay += buf->pkt->Seconds(m_inputFormat);
+ 
+-  for(itBuf=m_outputSamples.begin(); itBuf!=m_outputSamples.end(); ++itBuf)
+-  {
+-    delay += (float)(*itBuf)->pkt->nb_samples / (*itBuf)->pkt->config.sample_rate;
+-  }
++  for (const auto* buf : m_outputSamples)
++    delay += buf->pkt->Seconds(m_format);
+ 
+   if (m_resampler)
+   {
+@@ -858,16 +853,16 @@ float CActiveAEBufferPoolAtempo::GetDelay()
+   float delay = 0;
+ 
+   if (m_procSample)
+-    delay += (float)m_procSample->pkt->nb_samples / m_procSample->pkt->config.sample_rate;
++    delay += m_procSample->pkt->Seconds(m_format);
+ 
+   for (auto &buf : m_inputSamples)
+   {
+-    delay += (float)buf->pkt->nb_samples / buf->pkt->config.sample_rate;
++    delay += buf->pkt->Seconds(m_format);
+   }
+ 
+   for (auto &buf : m_outputSamples)
+   {
+-    delay += (float)buf->pkt->nb_samples / buf->pkt->config.sample_rate;
++    delay += buf->pkt->Seconds(m_format);
+   }
+ 
+   if (m_pTempoFilter->IsActive())
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index ae7ef335ad03f5bad8045b30d1f932709017ee47..8b1dcef61eb9fc8dfdf8d6b4e05026521e302b06 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -43,6 +43,16 @@ public:
+   //! a pause of passthrough, ms (Hades: as long as it is: a frame of DTS is 10.667 ms, and a
+   //! pause in whole ms put each muted frame 0.667 ms early)
+   double pause_burst_ms;
++
++  // Passthrough packets carry bytes, one burst per packet. PCM in front of
++  // an encoder still carries samples at the packet's own sample rate.
++  float Seconds(const AEAudioFormat& format) const
++  {
++    if (format.m_dataFormat != AE_FMT_RAW)
++      return static_cast<float>(nb_samples) / config.sample_rate;
++    return static_cast<float>((nb_samples > 0 ? format.m_streamInfo.GetDuration() : pause_burst_ms) /
++                              1000.0);
++  }
+ };
+ 
+ class CActiveAEBufferPool;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+index 546ac6974696c07728496d6ab1025bcd9980d79c..e8bbfb9e96baef637207572b1ed6dfc9390c056a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+@@ -111,8 +111,9 @@ bool CActiveAEFilter::CreateFilterGraph()
+     return false;
+   }
+ 
++  m_input = av_frame_alloc();
+   m_pOutFrame = av_frame_alloc();
+-  return m_pOutFrame != nullptr;
++  return m_input && m_pOutFrame;
+ }
+ 
+ bool CActiveAEFilter::CreateAtempoFilter()
+@@ -184,6 +185,7 @@ void CActiveAEFilter::CloseFilter()
+     m_pFilterCtxOut = nullptr;
+   }
+ 
++  av_frame_free(&m_input);
+   if (m_pOutFrame)
+   {
+     av_channel_layout_uninit(&m_pOutFrame->ch_layout);
+@@ -224,13 +226,18 @@ int CActiveAEFilter::ProcessFilter(uint8_t **dst_buffer, int dst_samples, uint8_
+ 
+   if (src_samples)
+   {
+-    AVFrame *frame = av_frame_alloc();
++    // The graph owns the frame, the caller owns this block of samples.
++    // Release the view after each write so a later block cannot inherit
++    // its planes, layout or timestamp, including on a failed write.
++    AVFrame* const frame = m_input;
+     if (!frame)
+       return -1;
+-
+-    av_channel_layout_uninit(&frame->ch_layout);
+-    av_channel_layout_from_mask(&frame->ch_layout, m_channelLayout);
+-    int channels = frame->ch_layout.nb_channels;
++    if (av_channel_layout_from_mask(&frame->ch_layout, m_channelLayout) < 0)
++    {
++      av_frame_unref(frame);
++      return -1;
++    }
++    const int channels = frame->ch_layout.nb_channels;
+     frame->sample_rate = m_sampleRate;
+     frame->nb_samples = src_samples;
+     frame->format = m_sampleFormat;
+@@ -246,16 +253,14 @@ int CActiveAEFilter::ProcessFilter(uint8_t **dst_buffer, int dst_samples, uint8_
+                              src_buffer[0], src_bufsize, 16);
+     if (result < 0)
+     {
+-      av_channel_layout_uninit(&frame->ch_layout);
+-      av_frame_free(&frame);
++      av_frame_unref(frame);
+       CLog::Log(LOGERROR, "CActiveAEFilter::ProcessFilter - avcodec_fill_audio_frame failed");
+       m_filterEof = true;
+       return -1;
+     }
+ 
+     result = av_buffersrc_write_frame(m_pFilterCtxIn, frame);
+-    av_channel_layout_uninit(&frame->ch_layout);
+-    av_frame_free(&frame);
++    av_frame_unref(frame);
+     if (result < 0)
+     {
+       CLog::Log(LOGERROR, "CActiveAEFilter::ProcessFilter - av_buffersrc_add_frame failed");
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
+index dd2506b5ca2afb4d04799c26770c09c1c5a45e32..a0b34b3c34003c2e8d602b215aa6bd6fa123f3bc 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.h
+@@ -61,6 +61,7 @@ protected:
+   AVFilterContext* m_pFilterCtxIn;
+   AVFilterContext* m_pFilterCtxOut;
+   AVFilterContext* m_pFilterCtxAtempo;
++  AVFrame* m_input{nullptr};
+   AVFrame* m_pOutFrame;
+   SwrContext* m_pConvertCtx;
+   AVFrame* m_pConvertFrame;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 4a1fd3a850d70ce8e1cea3cf423179cdfa0b4f25..b18068fc03c0e012db27fa4f2da66d53a56d0cf3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -413,16 +413,21 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           m_resumeGap.reset();
+           LetHeldPcmGo(); // (Hades)
+           ReturnBuffers();
+-          // Only discards device audio when asked to, as on a stream flush or pause.
+           if (*reinterpret_cast<const bool*>(msg->data))
+           {
++            // Returning the engine's packets does not empty an IEC device. ALSA
++            // keeps playing what it has already accepted. Without this delay a
++            // late AC-3 start skips too few packets and cuts out again a second later.
++            AEDelayStatus remaining;
+             if (m_sink)
++            {
+               m_sink->Flush();
+-            // Hades: the device holds nothing: the output starts again with the next write that
+-            // it takes. Told before the answer, so before any write of the sink after the flush
+-            // (CEngineStats::SinkFlushed(), Reset()).
++              if (m_needIecPack && m_requestedFormat.m_dataFormat == AE_FMT_RAW &&
++                  (m_state == S_TOP_CONFIGURED_PLAY || m_state == S_TOP_CONFIGURED_SILENCE))
++                m_sink->GetDelay(remaining);
++            }
+             if (m_stats)
+-              m_stats->SinkFlushed();
++              m_stats->SinkFlushed(remaining);
+           }
+           msg->Reply(CSinkControlProtocol::ACC);
+           return;
+@@ -748,7 +753,15 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             }
+             m_resumeGap.reset();
+           }
+-          delay = OutputSamples(samples, MakeUpForSilence(*samples)); // (Hades)
++          // Only a failed correction leaves the packet untouched. Never replay a write
++          // of the packet itself, even if the device took only part of it.
++          if (const auto leaveOut = MakeUpForSilence(*samples))
++            delay = OutputSamples(samples, *leaveOut);
++          else
++          {
++            RetryPendingSample();
++            return;
++          }
+           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+           if (m_extError)
+           {
+@@ -2013,7 +2026,7 @@ std::optional<std::chrono::milliseconds> CActiveAESink::PlacedStartWait(unsigned
+ // all of it where the output gives nothing back: the frames that would be late, as at any placed
+ // start. Passthrough shortens the pause that goes before the packet, or leaves packets out until the
+ // stream is late no more, with a pause for what that was too much (as RawLeaveOut()).
+-double CActiveAESink::MakeUpForSilence(const CSampleBuffer& samples)
++std::optional<double> CActiveAESink::MakeUpForSilence(const CSampleBuffer& samples)
+ {
+   if (!m_stats || !m_sink || m_sinkFormat.m_sampleRate == 0)
+     return 0.0;
+@@ -2046,6 +2059,8 @@ double CActiveAESink::MakeUpForSilence(const CSampleBuffer& samples)
+       m_sampleOfSilence.pkt->pause_burst_ms = -late * 1000;
+       OutputSamples(&m_sampleOfSilence);
+       m_sampleOfSilence.pkt->pause_burst_ms = silence;
++      if (m_extError)
++        return std::nullopt;
+       return 0.0;
+     }
+     m_sink->GetDelay(status);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 65d5e080ec80d9a9160a8a3f84d723a2d3ca9d94..1d5a466784121bfe3ababa3714e7701c518a5894 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -294,8 +294,8 @@ protected:
+   std::optional<std::chrono::milliseconds> PlacedStartWait(unsigned int silenceFrames);
+   //! Hades: where some of that silence had to go out before the packet that was measured, takes it
+   //! back from the device
+-  //! \return what of this packet of the engine is left out for the rest of it, s
+-  double MakeUpForSilence(const CSampleBuffer& samples);
++  //! \return Seconds to skip from this packet, or nullopt if writing the correction failed.
++  std::optional<double> MakeUpForSilence(const CSampleBuffer& samples);
+   void SetSilenceTimer();
+   bool NeedIECPacking();
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index a42387f32183af8c67c1d6adfce5b94d58cbf0ae..1ab0babbd6473d7e9acf1e2487bb3eb7f6dfb05b 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -807,7 +807,7 @@ float CActiveAEStreamBuffers::GetDelay()
+ 
+   for (auto &buf : m_inputSamples)
+   {
+-    delay += (float)buf->pkt->nb_samples / buf->pkt->config.sample_rate;
++    delay += buf->pkt->Seconds(m_inputFormat);
+   }
+ 
+   delay += m_resampleBuffers->GetDelay();
+@@ -815,7 +815,7 @@ float CActiveAEStreamBuffers::GetDelay()
+ 
+   for (auto &buf : m_outputSamples)
+   {
+-    delay += (float)buf->pkt->nb_samples / buf->pkt->config.sample_rate;
++    delay += buf->pkt->Seconds(m_inputFormat);
+   }
+ 
+   return delay;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
+index 3924d1ab89133d7e22fe0eb8d325025398f06e3e..c4152210406480f5be749ea01e31aeb46b0bdd07 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
+@@ -62,6 +62,39 @@ TEST(TestActiveAEEngineStats, OwnSoundBeingWritten)
+   EXPECT_NEAR(DelayMs(stats), 264, SLACK_MS);
+ }
+ 
++// A flush returns the engine's packets, but not the IEC bursts already in ALSA.
++// The first placement must count just the new device reading, with its original time.
++TEST(TestActiveAEEngineStats, Ac3FlushWithBurstsStillPlaying)
++{
++  CEngineStats stats;
++  Ac3(stats);
++  stats.UpdateSinkDelay(Device(190), 0);
++  stats.AddSamples(2, {});
++  AEDelayStatus before;
++  stats.GetDelayHoldingSilence(before);
++  stats.SinkSilenceSlips(0.032);
++  std::chrono::steady_clock::time_point started;
++  ASSERT_TRUE(stats.SinkRunning(started));
++  const auto remaining = Device(174);
++  stats.SinkFlushed(remaining);
++  stats.Reset(48000, false, true);
++  std::chrono::steady_clock::time_point after;
++  EXPECT_TRUE(stats.SinkRunning(after));
++  EXPECT_EQ(after, started);
++  EXPECT_DOUBLE_EQ(stats.SinkTakes(true), 0.0);
++  AEDelayStatus placed;
++  stats.GetDelayHoldingSilence(placed);
++  EXPECT_EQ(placed.tick, remaining.tick);
++  EXPECT_DOUBLE_EQ(placed.delay, remaining.delay);
++  EXPECT_DOUBLE_EQ(placed.maxcorrection, remaining.maxcorrection);
++
++  // A later flush with no remaining bursts must not carry that delay forward.
++  stats.SinkFlushed();
++  stats.Reset(48000, false, true);
++  EXPECT_FALSE(stats.SinkRunning(after));
++  EXPECT_DOUBLE_EQ(DelayMs(stats), 0.0);
++}
++
+ // A gap of several pieces counts what is left of it after each piece the device holds
+ TEST(TestActiveAEEngineStats, GapInPieces)
+ {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp
+index 63fade2a4b47176b26c8ff90b45980ef445cb8b3..8f036288841011d24fcdcc6f25ac9de0e00de223 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp
+@@ -118,3 +118,47 @@ TEST(TestActiveAEStreamBuffers, ConvertedPcmFlushDropsOldTime)
+ {
+   CheckPcmFlush(AE_FMT_FLOATP);
+ }
++
++namespace
++{
++void CheckRawDelay(CAEStreamInfo::DataType type, int bytes, float seconds)
++{
++  AEAudioFormat format;
++  format.m_sampleRate = 48000;
++  format.m_dataFormat = AE_FMT_RAW;
++  format.m_streamInfo.m_type = type;
++  format.m_streamInfo.m_sampleRate = 48000;
++  CActiveAEBufferPool input(format);
++  ASSERT_TRUE(input.Create(100));
++  CActiveAEStreamBuffers buffers(input.m_format, input.m_format, AE_QUALITY_MID);
++  ASSERT_TRUE(buffers.Create(100, false, false));
++  auto* packet = input.GetFreeBuffer();
++  ASSERT_NE(packet, nullptr);
++  ASSERT_GE(packet->pkt->max_nb_samples, bytes);
++  packet->pkt->nb_samples = bytes;
++  buffers.m_inputSamples.push_back(packet);
++  EXPECT_FLOAT_EQ(seconds, buffers.GetDelay());
++  ASSERT_TRUE(buffers.ProcessBuffers());
++  ASSERT_EQ(1u, buffers.m_outputSamples.size());
++  ASSERT_EQ(packet, buffers.m_outputSamples.front());
++  EXPECT_FLOAT_EQ(seconds, buffers.GetDelay());
++
++  // A packet can become a pause or be dropped before the sink takes it.
++  packet->pkt->nb_samples = 0;
++  packet->pkt->pause_burst_ms = 7.625;
++  EXPECT_FLOAT_EQ(0.007625f, buffers.GetDelay());
++  packet->pkt->pause_burst_ms = 0;
++  EXPECT_FLOAT_EQ(0.0f, buffers.GetDelay());
++  buffers.Flush();
++  EXPECT_EQ(input.m_allSamples.size(), input.m_freeSamples.size());
++}
++} // namespace
++
++TEST(TestActiveAEStreamBuffers, PassthroughDelayFollowsBurstDuration)
++{
++  CheckRawDelay(CAEStreamInfo::STREAM_TYPE_TRUEHD, 61440, 0.020f);
++  CheckRawDelay(CAEStreamInfo::STREAM_TYPE_EAC3, 1792, 0.032f);
++  CheckRawDelay(CAEStreamInfo::STREAM_TYPE_EAC3, 768, 0.032f);
++  CheckRawDelay(CAEStreamInfo::STREAM_TYPE_AC3, 2560, 0.032f);
++  CheckRawDelay(CAEStreamInfo::STREAM_TYPE_DTS_512, 720, 512.0f / 48000);
++}
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+index c333b301c3dc5e7d7e226fd6fde952cccc61cbbe..992a960243f40b8c55b61a33a8efbd47e0021594 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+@@ -42,7 +42,9 @@ void CAEBitstreamPacker::Pack(CAEStreamInfo &info, uint8_t* data, int size)
+ 
+     case CAEStreamInfo::STREAM_TYPE_DTSHD:
+     case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+-      PackDTSHD (info, data, size);
++      m_dataSize = size > 0 ? CAEPackIEC61937::PackDTSHDFrame(
++                                  data, size, m_packedBuffer, info.m_dtsPeriod)
++                            : 0;
+       break;
+ 
+     case CAEStreamInfo::STREAM_TYPE_AC3:
+@@ -143,26 +145,6 @@ void CAEBitstreamPacker::Reset()
+   m_packedBuffer[0] = 0;
+ }
+ 
+-void CAEBitstreamPacker::PackDTSHD(CAEStreamInfo &info, uint8_t* data, int size)
+-{
+-  static const uint8_t dtshd_start_code[10] = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xfe };
+-  unsigned int dataSize = sizeof(dtshd_start_code) + 2 + size;
+-
+-  if (dataSize > m_dtsHDSize)
+-  {
+-    m_dtsHDSize = dataSize;
+-    m_dtsHD.resize(dataSize);
+-    memcpy(m_dtsHD.data(), dtshd_start_code, sizeof(dtshd_start_code));
+-  }
+-
+-  m_dtsHD[sizeof(dtshd_start_code) + 0] = ((uint16_t)size & 0xFF00) >> 8;
+-  m_dtsHD[sizeof(dtshd_start_code) + 1] = ((uint16_t)size & 0x00FF);
+-  memcpy(m_dtsHD.data() + sizeof(dtshd_start_code) + 2, data, size);
+-
+-  m_dataSize =
+-      CAEPackIEC61937::PackDTSHD(m_dtsHD.data(), dataSize, m_packedBuffer, info.m_dtsPeriod);
+-}
+-
+ unsigned int CAEBitstreamPacker::GetOutputRate(const CAEStreamInfo& info)
+ {
+   unsigned int rate;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
+index 944bd80003d688c38259c195f0dbe2ec19409afd..e50ec0dd9871f042d62525c80475b8acd2dd47c7 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
+@@ -13,7 +13,6 @@
+ 
+ #include <list>
+ #include <stdint.h>
+-#include <vector>
+ 
+ class CAEStreamInfo;
+ 
+@@ -36,11 +35,6 @@ public:
+   static CAEChannelInfo GetOutputChannelMap(const CAEStreamInfo& info);
+ 
+ private:
+-  void PackDTSHD(CAEStreamInfo &info, uint8_t* data, int size);
+-
+-  std::vector<uint8_t> m_dtsHD;
+-  unsigned int m_dtsHDSize = 0;
+-
+   unsigned int  m_dataSize = 0;
+   uint8_t       m_packedBuffer[MAX_IEC61937_PACKET];
+   double m_pauseDuration = 0;
+diff --git a/xbmc/cores/AudioEngine/Utils/AELimiter.cpp b/xbmc/cores/AudioEngine/Utils/AELimiter.cpp
+index 393d1d5cbef9a86e1faab257683add628dcdf99b..5d295a734e5561d0198b40e117d253abe382dbaf 100644
+--- a/xbmc/cores/AudioEngine/Utils/AELimiter.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AELimiter.cpp
+@@ -19,8 +19,13 @@
+ CAELimiter::CAELimiter()
+ {
+   m_amplify = 1.0f;
+-  m_attenuation = 1.0f;
+   m_samplerate = 48000.0f;
++  ResetAttenuation();
++}
++
++void CAELimiter::ResetAttenuation()
++{
++  m_attenuation = 1.0f;
+   m_holdcounter = 0;
+   m_increase = 0.0f;
+ }
+diff --git a/xbmc/cores/AudioEngine/Utils/AELimiter.h b/xbmc/cores/AudioEngine/Utils/AELimiter.h
+index a79fa661b6c73b8ed22f6c451c81bc8827d7d458..cac2d41c652f122db4edc974bac35b599ec4d200 100644
+--- a/xbmc/cores/AudioEngine/Utils/AELimiter.h
++++ b/xbmc/cores/AudioEngine/Utils/AELimiter.h
+@@ -23,6 +23,8 @@ class CAELimiter
+ 
+   public:
+     CAELimiter();
++    // Forget the previous peak without changing the stream gain or sample rate.
++    void ResetAttenuation();
+ 
+     void SetAmplification(float amplify)
+     {
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
+index a386d5fc64b67b6f2d0963ef267f76778c7d4c1d..6c8640b0d58a5feb207c873c6507aceb7c920609 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
+@@ -32,7 +32,7 @@ namespace
+ bool FrameFitsBurst(unsigned int size, unsigned int burst, const char* packer)
+ {
+   if (burst <= MAX_IEC61937_PACKET && burst >= IEC61937_DATA_OFFSET &&
+-      size + (size & 0x1) <= burst - IEC61937_DATA_OFFSET)
++      size <= ((burst - IEC61937_DATA_OFFSET) & ~1u))
+     return true;
+ 
+   static std::atomic<uint64_t> lastSaid{0};
+@@ -44,26 +44,23 @@ bool FrameFitsBurst(unsigned int size, unsigned int burst, const char* packer)
+ }
+ } // namespace
+ 
+-inline void SwapEndian(uint16_t* dst, const uint16_t* src, unsigned int size)
+-{
+-  for (unsigned int i = 0; i < size; ++i, ++dst, ++src)
+-    *dst = ((*src & 0xFF00) >> 8) | ((*src & 0x00FF) << 8);
+-}
+-
+-// Hades: byte-swaps the 16-bit words of a frame of `size` bytes into dst (which may be src) and
+-// returns the size written, rounded up to a whole word. A frame of an odd size ends in half a word:
+-// its last byte is swapped with a zero, as the byte after the frame is not the frame's to read.
++// A packet may start at any byte. Take both bytes before writing either
++// one so an in-place swap works too. Pad a final half word on the left.
+ inline unsigned int SwapEndianFrame(uint8_t* dst, const uint8_t* src, unsigned int size)
+ {
+-  const uint8_t last = (size & 0x1) ? src[size - 1] : 0;
+-  SwapEndian(reinterpret_cast<uint16_t*>(dst), reinterpret_cast<const uint16_t*>(src), size >> 1);
+-  if (size & 0x1)
++  const unsigned int whole = size & ~1u;
++  for (unsigned int i = 0; i < whole; i += 2)
+   {
+-    dst[size - 1] = 0;
+-    dst[size] = last;
+-    ++size;
++    const uint8_t first = src[i];
++    dst[i] = src[i + 1];
++    dst[i + 1] = first;
+   }
+-  return size;
++  if (size == whole)
++    return whole;
++
++  dst[whole + 1] = src[whole];
++  dst[whole] = 0;
++  return whole + 2;
+ }
+ 
+ int CAEPackIEC61937::PackAC3(uint8_t *data, unsigned int size, uint8_t *dest)
+@@ -78,14 +75,13 @@ int CAEPackIEC61937::PackAC3(uint8_t *data, unsigned int size, uint8_t *dest)
+ 
+   if (data == NULL)
+     data = packet->m_data;
++  const unsigned int mode = size >= 6 ? (data[5] & 7) : 0;
++  packet->m_type = IEC61937_TYPE_AC3 | (mode << 8);
++
+ #ifdef __BIG_ENDIAN__
+-  else
++  if (data != packet->m_data)
+     memcpy(packet->m_data, data, size);
+ #else
+-
+-  int bitstream_mode  = data[5] & 0x7;
+-  packet->m_type      = IEC61937_TYPE_AC3 | (bitstream_mode << 8);
+-
+   size = SwapEndianFrame(packet->m_data, data, size);
+ #endif
+ 
+@@ -159,6 +155,25 @@ int CAEPackIEC61937::PackTrueHD(const uint8_t* data, unsigned int size, uint8_t*
+ }
+ 
+ int CAEPackIEC61937::PackDTSHD(uint8_t *data, unsigned int size, uint8_t *dest, unsigned int period)
++{
++  return DTSHDBurst(data, size, dest, period, false);
++}
++
++int CAEPackIEC61937::PackDTSHDFrame(const uint8_t* data,
++                                   unsigned int size,
++                                   uint8_t* dest,
++                                   unsigned int period)
++{
++  if (!data || size == 0)
++    return 0;
++  return DTSHDBurst(data, size, dest, period, true);
++}
++
++int CAEPackIEC61937::DTSHDBurst(const uint8_t* data,
++                               unsigned int size,
++                               uint8_t* dest,
++                               unsigned int period,
++                               bool addHeader)
+ {
+   unsigned int subtype;
+   switch (period)
+@@ -177,7 +192,9 @@ int CAEPackIEC61937::PackDTSHD(uint8_t *data, unsigned int size, uint8_t *dest,
+   /* The payload must fit the burst, and the burst the destination buffer. Otherwise the padding
+    * memset below gets a negative length, i.e. about 4 GB. Drop the burst instead. */
+   const unsigned int burstsize = period << 2;
+-  if (!FrameFitsBurst(size, burstsize, "PackDTSHD"))
++  constexpr unsigned int headerSize = 12;
++  const unsigned int offset = addHeader ? headerSize : 0;
++  if (!FrameFitsBurst(size, burstsize - offset, "PackDTSHD"))
+     return 0;
+ 
+   struct IEC61937Packet *packet = (struct IEC61937Packet*)dest;
+@@ -187,18 +204,30 @@ int CAEPackIEC61937::PackDTSHD(uint8_t *data, unsigned int size, uint8_t *dest,
+ 
+   /* Align so that (length_code & 0xf) == 0x8. This is reportedly needed
+    * with some receivers, but the exact requirement is unconfirmed. */
+-  packet->m_length    = ((size + 0x17) &~ 0x0f) - 0x08;
++  packet->m_length = ((offset + size + 0x17) & ~0x0f) - 0x08;
+ 
+-  if (data == NULL)
+-    data = packet->m_data;
++  if (addHeader)
++  {
++    // The IEC words are native endian. Write the lead-in and size
++    // directly to the burst, then transfer the frame just once.
++    const uint8_t lead[headerSize] = {1, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe,
++                                     static_cast<uint8_t>(size >> 8), static_cast<uint8_t>(size)};
+ #ifdef __BIG_ENDIAN__
+-  else
+-    memcpy(packet->m_data, data, size);
++    memcpy(packet->m_data, lead, sizeof(lead));
+ #else
+-  size = SwapEndianFrame(packet->m_data, data, size);
++    SwapEndianFrame(packet->m_data, lead, sizeof(lead));
+ #endif
+-
+-  memset(packet->m_data + size, 0, burstsize - IEC61937_DATA_OFFSET - size);
++  }
++  uint8_t* payload = packet->m_data + offset;
++  if (!data)
++    data = payload;
++#ifdef __BIG_ENDIAN__
++  if (data != payload)
++    memcpy(payload, data, size);
++#else
++  size = SwapEndianFrame(payload, data, size);
++#endif
++  memset(payload + size, 0, burstsize - IEC61937_DATA_OFFSET - offset - size);
+   return burstsize;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h
+index cf069ffc875e409a8387f5c9ce53511ccd77b0e0..9cefe1c7911e4be653e5d50531b85e6f6ef705e4 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h
+@@ -42,6 +42,8 @@ public:
+   static int PackDTS_2048(uint8_t *data, unsigned int size, uint8_t *dest, bool littleEndian);
+   static int PackTrueHD(const uint8_t* data, unsigned int size, uint8_t* dest);
+   static int PackDTSHD(uint8_t* data, unsigned int size, uint8_t* dest, unsigned int period);
++  //! Write a raw DTS-HD frame including its 12-byte transport header.
++  static int PackDTSHDFrame(const uint8_t* data, unsigned int size, uint8_t* dest, unsigned int period);
+   static int PackPause(uint8_t* dest,
+                        double millis,
+                        unsigned int framesize,
+@@ -51,6 +53,8 @@ public:
+ 
+ private:
+ 
++  static int DTSHDBurst(const uint8_t* data, unsigned int size, uint8_t* dest,
++                        unsigned int period, bool addHeader);
+   static int PackDTS(uint8_t *data, unsigned int size, uint8_t *dest, bool littleEndian,
+                      unsigned int frameSize, uint16_t type);
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmChain.h b/xbmc/cores/AudioEngine/Utils/AEPcmChain.h
+index 118a0e6252b77686498503533dcc830e7b177a96..261d49f81044564d0cb7388101f51b8d79e6d140 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPcmChain.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmChain.h
+@@ -62,6 +62,13 @@ public:
+   void Exchange(bool playing);
+   // The next block does not follow the last one.
+   void Discontinuity();
++  // A pause can interrupt the filters while the program continues at the same level.
++  // Drop the attenuation only when discarding the mix itself.
++  void ResetLimiter()
++  {
++    m_limiter.ResetAttenuation();
++    m_limited = false;
++  }
+ 
+   // See ROOM::Processor. The rest of it adds no delay.
+   size_t Latency() const { return m_roomNow ? m_roomNow->Latency() : 0; }
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
+index a3439ca8e2976e5d834bc2bf6ebea47605d42260..47371bd950381bcc34303c0356cc37fabc2eb8a7 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstring>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -251,3 +252,42 @@ TEST(TestAEPackIEC61937, ShortPauses)
+     EXPECT_EQ(0, b);
+   EXPECT_TRUE(Pause(0, 48000, 3, 48000).empty());
+ }
++
++TEST(TestAEPackIEC61937, RawDtsHdMatchesAnAssembledFrame)
++{
++  for (unsigned int period : {512u, 1024u, 2048u, 4096u, 8192u, 16384u})
++  {
++    const unsigned int limit = period * 4 - IEC61937_DATA_OFFSET - 12;
++    for (unsigned int size : {1u, 2u, 257u, limit - 1, limit, limit + 1})
++    {
++      std::vector<uint8_t> frame(size + 1);
++      for (unsigned int i = 0; i < size; ++i)
++        frame[i + 1] = static_cast<uint8_t>(i * 19 + 27);
++      std::vector<uint8_t> full(12, 0);
++      full[0] = 1;
++      full[8] = full[9] = 0xfe;
++      full[10] = static_cast<uint8_t>(size >> 8);
++      full[11] = static_cast<uint8_t>(size);
++      full.insert(full.end(), frame.begin() + 1, frame.end());
++      std::vector<uint8_t> expected(MAX_IEC61937_PACKET + GUARD, CANARY);
++      auto actual = expected;
++      const int count = CAEPackIEC61937::PackDTSHD(full.data(), full.size(), expected.data(), period);
++      ASSERT_EQ(count, size <= limit ? static_cast<int>(period * 4) : 0);
++      ASSERT_EQ(count, CAEPackIEC61937::PackDTSHDFrame(frame.data() + 1, size, actual.data(), period));
++      ASSERT_EQ(expected, actual);
++    }
++  }
++}
++
++TEST(TestAEPackIEC61937, MissingAc3ModeDoesNotSetServiceBits)
++{
++  std::vector<uint8_t> data{0x0b, 0x77, 0, 0, 0, 7};
++  std::vector<uint8_t> burst(MAX_IEC61937_PACKET, CANARY);
++  for (unsigned int n : {5u, 6u})
++  {
++    ASSERT_EQ(6144, CAEPackIEC61937::PackAC3(data.data(), n, burst.data()));
++    uint16_t type;
++    std::memcpy(&type, &burst[4], sizeof(type));
++    EXPECT_EQ(n == 5 ? 1 : 0x701, type);
++  }
++}
+diff --git a/xbmc/cores/VideoPlayer/AudioResync.h b/xbmc/cores/VideoPlayer/AudioResync.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8ab07d2a0ca27f5be658ddbd3c68384afb4c8df
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/AudioResync.h
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 LibreELEC Hades
++#pragma once
++
++#include "DVDCodecs/Audio/DVDAudioCodec.h"
++#include "Interface/TimingConstants.h"
++
++#include <cmath>
++#include <cstddef>
++
++namespace KODI::VIDEOPLAYER::AUDIO
++{
++// After a flush, send a fresh timestamp with the part that still covers
++// the new clock. A compressed packet counts bytes and must stay intact.
++inline bool RebasePendingPcm(DVDAudioFrame& frame, double target)
++{
++  if (frame.nb_frames <= frame.framesOut || frame.passthrough || !frame.hasTimestamp ||
++      frame.pts == DVD_NOPTS_VALUE || target == DVD_NOPTS_VALUE || !std::isfinite(frame.pts) ||
++      !std::isfinite(target) || !frame.format.m_sampleRate || !frame.planes ||
++      frame.planes > DVD_AUDIO_MAX_PLANES || !frame.framesize || frame.framesize % frame.planes)
++    return false;
++
++  for (unsigned int i = 0; i < frame.planes; ++i)
++    if (!frame.data[i])
++      return false;
++
++  const double rate = frame.format.m_sampleRate;
++  const double elapsed = (target - frame.pts) * rate / DVD_TIME_BASE;
++  if (elapsed >= frame.nb_frames)
++  {
++    frame.nb_frames = 0;
++    frame.framesOut = 0;
++    return true;
++  }
++
++  // Keep the sample crossing the target. Never resend an accepted sample.
++  const unsigned int first =
++      elapsed > frame.framesOut ? static_cast<unsigned int>(elapsed) : frame.framesOut;
++  const std::size_t offset = static_cast<std::size_t>(first) * (frame.framesize / frame.planes);
++  for (unsigned int i = 0; i < frame.planes; ++i)
++    frame.data[i] += offset;
++
++  frame.nb_frames -= first;
++  frame.framesOut = 0;
++  frame.pts += first * static_cast<double>(DVD_TIME_BASE) / rate;
++  frame.duration = frame.nb_frames * static_cast<double>(DVD_TIME_BASE) / rate;
++  return true;
++}
++
++// Keep the original half-second threshold and leave the speed and sync
++// state to the caller. The pre-flush delay no longer dates pending PCM.
++template<typename Sink>
++double ResyncClock(DVDAudioFrame& frame, double target, double clock, bool timed, Sink& sink)
++{
++  const double delay = sink.GetDelay();
++  if (target > clock - delay + 0.5 * DVD_TIME_BASE)
++  {
++    sink.Flush();
++    if (timed && RebasePendingPcm(frame, target))
++      return frame.nb_frames ? frame.pts : target + sink.GetDelay();
++  }
++  return target + delay;
++}
++} // namespace KODI::VIDEOPLAYER::AUDIO
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index a3c48d981fa75b07111011885b070ead964d7a14..59036051a2273a5f72434279a0bc80c2407b955b 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -34,7 +34,8 @@ set(SOURCES AudioSinkAE.cpp
+             VideoPlayerVideo.cpp
+             VideoReferenceClock.cpp)
+ 
+-set(HEADERS AudioSinkAE.h
++set(HEADERS AudioResync.h
++            AudioSinkAE.h
+             ChapterTarget.h
+             DVDClock.h
+             DVDDemuxSPU.h
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index e36386f9577a02710c8dd437a5ac280c0f13980b..3a824981efff29009aa067815558223344d79cdb 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "VideoPlayerAudio.h"
+ 
++#include "AudioResync.h"
+ #include "DVDCodecs/Audio/DVDAudioCodec.h"
+ #include "DVDCodecs/DVDFactoryCodec.h"
+ #include "DiscPipSound.h"
+@@ -625,12 +626,8 @@ void CVideoPlayerAudio::Process()
+                 "CVideoPlayerAudio - CDVDMsg::GENERAL_RESYNC({:f}), level: {}, cache: {:f}", pts,
+                 m_messageQueue.GetLevel(), m_audioSink.GetDelay());
+ 
+-      double delay = m_audioSink.GetDelay();
+-      if (pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
+-      {
+-        m_audioSink.Flush();
+-      }
+-      m_audioClock = pts + delay;
++      m_audioClock = KODI::VIDEOPLAYER::AUDIO::ResyncClock(
++          audioframe, pts, m_audioClock, m_hasAudioTimestamp, m_audioSink);
+       if (m_speed != DVD_PLAYSPEED_PAUSE)
+         m_audioSink.Resume();
+       m_syncState = IDVDStreamPlayer::SYNC_INSYNC;
+@@ -710,6 +707,22 @@ void CVideoPlayerAudio::Process()
+     }
+     else if (pMsg->IsType(CDVDMsg::GENERAL_STREAMCHANGE))
+     {
++      // The frame still belongs to the current codec. A timeout during a
++      // pause can let the format change reach us first on resume.
++      if (audioframe.nb_frames > audioframe.framesOut)
++      {
++        if (playable || currentSpeed == DVD_PLAYSPEED_PAUSE ||
++            m_syncState != IDVDStreamPlayer::SYNC_INSYNC)
++        {
++          m_messageQueue.PutBack(pMsg);
++          onlyPrioMsgs = true;
++          continue;
++        }
++
++        // At a silent trick speed we skip input packets as well.
++        audioframe.nb_frames = 0;
++      }
++
+       auto msg = std::static_pointer_cast<CDVDMsgAudioCodecChange>(pMsg);
+       m_outputTicket = msg->m_ticket;
+       OpenStream(msg->m_hints, std::move(msg->m_codec), msg->m_livePassthrough, msg->m_settings,

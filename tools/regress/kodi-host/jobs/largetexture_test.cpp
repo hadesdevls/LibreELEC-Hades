@@ -86,6 +86,7 @@ struct World
   std::set<std::string> cached; // in the cache
   std::set<std::string> corrupt; // ... whose copy does not load
   std::set<std::string> holdCheck; // looked for in the cache only once checksGo
+  bool failFetch = false;
   bool checksGo = false;
   bool sourcesGo = false; // fetches and loads of files on a server wait for this
   std::map<std::string, int> checks, loads, fetches;
@@ -101,6 +102,7 @@ struct World
     cached.clear();
     corrupt.clear();
     holdCheck.clear();
+    failFetch = false;
     checksGo = sourcesGo = false;
     checks.clear();
     loads.clear();
@@ -163,6 +165,8 @@ void Install()
       world.Wait(lock, world.sourcesGo);
       --world.atSource;
       world.atVideo -= video;
+      if (world.failFetch)
+        return std::string{};
       world.cached.insert(url);
       world.corrupt.erase(url);
     }
@@ -185,6 +189,8 @@ void Install()
       world.maxAtSource = std::max(world.maxAtSource, ++world.atSource);
       world.Wait(lock, world.sourcesGo);
       --world.atSource;
+      if (world.failFetch)
+        return nullptr;
     }
     return std::make_unique<CTexture>(path, w, h);
   };
@@ -252,6 +258,57 @@ int main()
 {
   CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
   Install();
+  // No cache access at all if the item was released before the job started.
+  {
+    world.Reset();
+    world.Go(world.sourcesGo);
+    const auto wanted = std::make_shared<std::atomic<bool>>(false);
+    const auto job = CImageLoader::VideoJob(V(0), W, H, AR, wanted);
+    expect(!job->DoWork() && world.Count(world.checks, V(0)) == 0 &&
+               world.Count(world.fetches, V(0)) == 0,
+           "already released, no cache lookup or video decode");
+  }
+
+  // A video job checks the cache a second time. Drop the last reference during
+  // that lookup or a failed read of the cached copy, before decoding the video.
+  for (const bool corrupt : {false, true})
+  {
+    world.Reset();
+    world.Go(world.sourcesGo);
+    const auto wanted = std::make_shared<std::atomic<bool>>(true);
+    auto cache = CServiceBroker::GetTextureCache();
+    const auto check = cache->check;
+    const auto load = CTexture::Loader();
+    if (corrupt)
+    {
+      world.cached.insert(V(0));
+      world.corrupt.insert(V(0));
+      CTexture::Loader() = [load, wanted](const std::string& path, unsigned int w, unsigned int h)
+      {
+        *wanted = false;
+        return load(path, w, h);
+      };
+    }
+    else
+    {
+      cache->check = [check, wanted](const std::string& path, bool& recheck)
+      {
+        *wanted = false;
+        return check(path, recheck);
+      };
+    }
+    const auto job = CImageLoader::VideoJob(V(0), W, H, AR, wanted);
+    const bool loaded = job->DoWork();
+    cache->check = check;
+    CTexture::Loader() = load;
+    expect(!*wanted && !loaded && !job->m_texture && world.Count(world.checks, V(0)) == 1 &&
+               world.Count(world.loads, CachedPath(V(0))) == (corrupt ? 1 : 0) &&
+               world.Count(world.fetches, V(0)) == 0,
+           corrupt ? "released during a failed cache read, no video decode"
+                   : "released during the last cache lookup, no video decode");
+  }
+  world.Reset();
+
   const int limit = static_cast<int>(CJobManager::GetMaxFetchWorkers());
   // the allowance of PRIORITY_NORMAL, where each image was fetched before, measured: more jobs than it may run, until
   // no more start
@@ -468,6 +525,75 @@ int main()
     expect(Poll([&] { return State(manager, v) == 1; }, 5s), "an image fetched while pausable jobs are paused");
     CServiceBroker::GetJobManager()->UnPauseJobs();
     Done(manager, {v});
+  }
+
+  // A second view can fill the cache while the first is still fetching the same image.
+  // Hold the first fetch until the other decode is available, then let it fail.
+  enum class Case { Keep, OtherPath, TooLarge, CenterSource, Released, Uncached, CenterTarget, Scale };
+  for (const auto scenario : {Case::Keep, Case::OtherPath, Case::TooLarge, Case::CenterSource,
+                              Case::Released, Case::Uncached, Case::CenterTarget, Case::Scale})
+  {
+    world.Reset();
+    CGUILargeTextureManager manager;
+    const bool useCache = scenario != Case::Uncached;
+    const std::string path = useCache ? "image://emby@sample/" : "http://slow.test/cover.jpg";
+    const std::string other = scenario == Case::OtherPath ? "image://emby@another/" : path;
+    const unsigned int width = scenario == Case::TooLarge ? W * 2 : W;
+    const unsigned int height = scenario == Case::TooLarge ? H * 2 : H;
+    const auto first = scenario == Case::CenterTarget ? CAspectRatio::CENTER
+                       : scenario == Case::Scale      ? CAspectRatio::SCALE
+                                                      : AR;
+    const auto aspect = scenario == Case::CenterSource ? CAspectRatio::CENTER
+                        : scenario == Case::Scale      ? AR
+                                                       : CAspectRatio::SCALE;
+    const bool matching = scenario == Case::Keep || scenario == Case::Scale;
+    const std::string label = "late artwork " + std::to_string(static_cast<int>(scenario)) + ": ";
+    CTextureArray result;
+    manager.GetImage(path, result, W, H, first, true, useCache);
+    expect(Poll([&] { return world.Get(world.atSource) == 1; }, 5s), label + "first fetch waits");
+    {
+      std::unique_lock lock(world.m);
+      world.cached.insert(other);
+      world.failFetch = true;
+    }
+    CTextureArray ready;
+    manager.GetImage(other, ready, width, height, aspect, true);
+    expect(Poll([&]
+                {
+                  return manager.GetImage(other, ready, width, height, aspect, false) &&
+                         ready.size() == 1;
+                }, 5s),
+           label + "second view has pixels");
+    const auto* pixels = ready.size() ? ready.m_textures[0].get() : nullptr;
+    if (scenario == Case::Released)
+      manager.ReleaseImage(other, width, height, aspect, true);
+    world.Go(world.sourcesGo);
+    bool accepted = false;
+    expect(Poll([&]
+                {
+                  accepted = manager.GetImage(path, result, W, H, first, false, useCache);
+                  return !accepted || result.size();
+                }, 5s),
+           label + "first lookup finished");
+    expect(matching ? accepted && result.size() == 1 && result.m_textures[0].get() == pixels
+                    : !accepted && !result.size(),
+           label + "only live, matching decodes are shared");
+    if (scenario != Case::Released)
+      manager.ReleaseImage(other, width, height, aspect, true);
+    ready.Free();
+    if (matching)
+    {
+      CTextureArray again;
+      expect(manager.GetImage(path, again, W, H, first, false) && again.size() == 1 &&
+                 again.m_textures[0].get() == pixels && again.m_width == W && again.m_height == H,
+             label + "pixels survive the other view closing");
+    }
+    expect(world.Count(world.fetches, path) == (useCache ? 1 : 0) &&
+               world.Count(world.loads, path) == (useCache ? 0 : 1) &&
+               world.Count(world.loads, CachedPath(other)) == 1,
+           label + "no extra reads");
+    manager.ReleaseImage(path, W, H, first, true);
+    Done(manager, {});
   }
 
   // ---- (3.0.1) images out of a video with nothing playing: as many at once as any other image

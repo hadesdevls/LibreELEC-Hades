@@ -1,0 +1,1802 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:14:49 +0000
+Subject: [PATCH] VideoPlayer: keep edits, chapters and episodes on the time of
+ the file
+
+The marks of an edited file and of its episodes are compared in the time
+of the file, chapters stay inside the timeline, and a chapter whose
+title begins with a time keeps its title.
+
+Thanks to 78andyp for the two cases of episode marks (xbmc/xbmc#31690).
+---
+ xbmc/application/ApplicationPlayer.cpp        |  13 ++
+ xbmc/application/ApplicationPlayer.h          |   2 +
+ xbmc/cores/CMakeLists.txt                     |   4 +-
+ xbmc/cores/ChapterThumbnailWindow.h           |  24 +++
+ xbmc/cores/DataCacheCore.cpp                  |  11 +-
+ xbmc/cores/DataCacheCore.h                    |  20 ++-
+ xbmc/cores/EpisodeTimeline.h                  | 112 ++++++++++++++
+ xbmc/cores/IPlayer.h                          |  10 ++
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   1 +
+ xbmc/cores/VideoPlayer/ChapterThumbnail.h     | 112 ++++++++++++++
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  13 ++
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |   4 +-
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp        |  51 +++++--
+ xbmc/cores/VideoPlayer/DVDFileInfo.h          |   8 +-
+ xbmc/cores/VideoPlayer/Edl.cpp                |   4 +
+ xbmc/cores/VideoPlayer/Edl.h                  |   3 +
+ .../EdlParsers/MultipleEpisodeEdlParser.cpp   |  31 ++--
+ xbmc/cores/VideoPlayer/Edl/test/TestEdl.cpp   |  58 +++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 143 ++++++++++++------
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   8 +
+ .../VideoPlayer/test/TestVideoPlayer.cpp      |  76 ++++++++++
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp         |  18 ++-
+ xbmc/video/VideoDatabase.cpp                  |   6 +-
+ xbmc/video/VideoGeneratedImageFileLoader.cpp  |  14 +-
+ xbmc/video/dialogs/CMakeLists.txt             |   3 +-
+ xbmc/video/dialogs/ChapterLabel.h             |  47 ++++++
+ .../video/dialogs/GUIDialogVideoBookmarks.cpp | 132 +++++++++++++---
+ xbmc/video/test/TestVideoDatabase.cpp         |  18 +++
+ 28 files changed, 825 insertions(+), 121 deletions(-)
+ create mode 100644 xbmc/cores/ChapterThumbnailWindow.h
+ create mode 100644 xbmc/cores/EpisodeTimeline.h
+ create mode 100644 xbmc/cores/VideoPlayer/ChapterThumbnail.h
+ create mode 100644 xbmc/video/dialogs/ChapterLabel.h
+
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 81ed3f0d3f3713bc4b32c5d076e0da3dae6a12cd..9c1ff55161c36655ed7fa0be74a99a3d6980761a 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -303,6 +303,12 @@ int64_t CApplicationPlayer::GetChapterPos(int chapterIdx) const
+   return -1;
+ }
+ 
++std::optional<ChapterThumbnailWindow> CApplicationPlayer::GetChapterThumbnailWindow(int chapterIdx) const
++{
++  const std::shared_ptr<const IPlayer> player = GetInternal();
++  return player ? player->GetChapterThumbnailWindow(chapterIdx) : std::nullopt;
++}
++
+ std::vector<std::chrono::milliseconds> CApplicationPlayer::GetBookmarks() const
+ {
+   const std::shared_ptr<const IPlayer> player = GetInternal();
+@@ -486,6 +492,13 @@ void CApplicationPlayer::SeekTime(int64_t iTime)
+     player->SeekTime(iTime);
+ }
+ 
++void CApplicationPlayer::SeekEpisode(int64_t playerMs, int64_t sourceMs)
++{
++  m_seekHandler.ResetAndClearSeekStepValue();
++  if (const auto player = GetInternal())
++    player->SeekEpisode(playerMs, sourceMs);
++}
++
+ void CApplicationPlayer::SeekTimeRelative(int64_t iTime)
+ {
+   std::shared_ptr<IPlayer> player = GetInternal();
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index 2ca99102f738f4ff7648a395115def1bdbb3c7b3..0214c5f87a33fb94ff20e0103f92c00d71a6326f 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -123,6 +123,7 @@ public:
+   int GetChapter() const;
+   void GetChapterName(std::string& strChapterName, int chapterIdx = -1) const;
+   int64_t GetChapterPos(int chapterIdx = -1) const;
++  std::optional<ChapterThumbnailWindow> GetChapterThumbnailWindow(int chapterIdx) const;
+   float GetPercentage() const;
+   std::string GetPlayerState();
+   KODI::PLAYLIST::Id GetPreferredPlaylist() const;
+@@ -183,6 +184,7 @@ public:
+   bool SeekScene(Direction seekDirection);
+   void SeekChapterOrSceneOrBigStep(Direction direction);
+   void SeekTime(int64_t iTime = 0);
++  void SeekEpisode(int64_t playerMs, int64_t sourceMs);
+   void SeekTimeRelative(int64_t iTime = 0);
+   void SetAudioStream(int iStream);
+   void SetAVDelay(float fValue = 0.0f);
+diff --git a/xbmc/cores/CMakeLists.txt b/xbmc/cores/CMakeLists.txt
+index f0d65975d663e2f3b618f28e984707234fc421cb..a65c7781891df1078db8b5169d860ae49cde950d 100644
+--- a/xbmc/cores/CMakeLists.txt
++++ b/xbmc/cores/CMakeLists.txt
+@@ -2,8 +2,10 @@ set(SOURCES DataCacheCore.cpp
+             FFmpeg.cpp
+             VideoSettings.cpp)
+ 
+-set(HEADERS DataCacheCore.h
++set(HEADERS ChapterThumbnailWindow.h
++            DataCacheCore.h
+             EdlEdit.h
++            EpisodeTimeline.h
+             FFmpeg.h
+             GameSettings.h
+             IPlayer.h
+diff --git a/xbmc/cores/ChapterThumbnailWindow.h b/xbmc/cores/ChapterThumbnailWindow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbc8daac21e2d08f674c0577597b1ec0df340d09
+--- /dev/null
++++ b/xbmc/cores/ChapterThumbnailWindow.h
+@@ -0,0 +1,24 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <chrono>
++#include <utility>
++
++//! A single continuous piece of an edited chapter in file time, [start, end).
++struct ChapterThumbnailWindow
++{
++  std::chrono::milliseconds start{};
++  std::chrono::milliseconds end{};
++
++  bool IsValid() const
++  {
++    return start.count() >= 0 && std::in_range<int>(start.count()) && start < end;
++  }
++};
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index 3676f6f5e4d4ce133f99928db718223dd82fcd7f..243051dfcf6d8bbdcf695219b7874ea7977005b5 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -561,10 +561,17 @@ int CDataCacheCore::GetAudioQueueDataLevel()
+   return m_playerAudioInfo.queueDataLevel;
+ }
+ 
+-void CDataCacheCore::SetEditList(const std::vector<EDL::Edit>& editList)
++void CDataCacheCore::SetEditList(const std::vector<EDL::Edit>& editList,
++                                 std::shared_ptr<const EDL::EpisodeTimeline> episodes)
+ {
+   std::unique_lock lock(m_contentSection);
+-  m_contentInfo.SetEditList(editList);
++  m_contentInfo.SetEditList(editList, std::move(episodes));
++}
++
++std::shared_ptr<const EDL::EpisodeTimeline> CDataCacheCore::GetEpisodeTimeline() const
++{
++  std::unique_lock lock(m_contentSection);
++  return m_contentInfo.GetEpisodeTimeline();
+ }
+ 
+ CDataCacheCore::ContentList<EDL::Edit> CDataCacheCore::GetEditList() const
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index f7f40a42e3f6c285c7e342b779a222495f8ae475..9b34afea5e8dfa9a5b6b2f0c1f26c6c13addbfee 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -23,6 +23,10 @@
+ #include <vector>
+ 
+ class IPlayer;
++namespace EDL
++{
++class EpisodeTimeline;
++}
+ 
+ class CDataCacheCore
+ {
+@@ -191,7 +195,9 @@ public:
+    * @brief Set the EDL edit list to cache.
+    * @param editList The vector of edits to fill.
+    */
+-  void SetEditList(const std::vector<EDL::Edit>& editList);
++  void SetEditList(const std::vector<EDL::Edit>& editList,
++                   std::shared_ptr<const EDL::EpisodeTimeline> episodes = {});
++  std::shared_ptr<const EDL::EpisodeTimeline> GetEpisodeTimeline() const;
+ 
+   /*!
+    * @brief Get the EDL edit list in cache.
+@@ -396,9 +402,11 @@ protected:
+       * @brief Set the EDL edit list in cache.
+       * @param editList the list of edits to store in cache
+       */
+-    void SetEditList(const std::vector<EDL::Edit>& editList)
++    void SetEditList(const std::vector<EDL::Edit>& editList,
++                     std::shared_ptr<const EDL::EpisodeTimeline> episodes)
+     {
+       m_editList = Snapshot(editList);
++      m_episodes = std::move(episodes);
+     }
+ 
+     /*!
+@@ -406,6 +414,7 @@ protected:
+       * @return the list of edits in cache
+       */
+     ContentList<EDL::Edit> GetEditList() const { return m_editList; }
++    std::shared_ptr<const EDL::EpisodeTimeline> GetEpisodeTimeline() const { return m_episodes; }
+ 
+     /*!
+       * @brief Save the list of cut markers in cache.
+@@ -443,7 +452,10 @@ protected:
+       */
+     void SetChapters(const std::vector<std::pair<std::string, int64_t>>& chapters)
+     {
+-      m_chapters = Snapshot(chapters);
++      // VideoPlayer publishes these again as the clock moves. Keep one
++      // immutable snapshot while both the names and times stay the same.
++      if (*m_chapters != chapters)
++        m_chapters = Snapshot(chapters);
+     }
+ 
+     /*!
+@@ -472,6 +484,7 @@ protected:
+       */
+     void Reset()
+     {
++      m_episodes.reset();
+       m_editList = Snapshot<EDL::Edit>();
+       m_chapters = Snapshot<std::pair<std::string, int64_t>>();
+       m_cuts = Snapshot<std::chrono::milliseconds>();
+@@ -480,6 +493,7 @@ protected:
+     }
+ 
+   private:
++    std::shared_ptr<const EDL::EpisodeTimeline> m_episodes;
+     /*!< list of EDL edits */
+     ContentList<EDL::Edit> m_editList{Snapshot<EDL::Edit>()};
+     /*!< name and position for chapters */
+diff --git a/xbmc/cores/EpisodeTimeline.h b/xbmc/cores/EpisodeTimeline.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..97ff095f8af04ace5edb8b18f3483012dd1fb164
+--- /dev/null
++++ b/xbmc/cores/EpisodeTimeline.h
+@@ -0,0 +1,112 @@
++/*
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "EdlEdit.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <iterator>
++#include <optional>
++#include <vector>
++
++namespace EDL
++{
++// File bookmarks are read back as seconds. Keep the nearest millisecond and
++// reject invalid database values before converting to a signed integer.
++inline std::optional<std::chrono::milliseconds> EpisodePosition(double seconds)
++{
++  if (!std::isfinite(seconds) || seconds < 0.0 || seconds >= 0x1p52 / 1000.0)
++    return std::nullopt;
++  return std::chrono::milliseconds{std::llround(seconds * 1000.0)};
++}
++
++// An episode starts at a fixed position in the file. Its place on the
++// progress bar can change on each play, including a change of MKV edition.
++class EpisodeTimeline
++{
++  using Time = std::chrono::milliseconds;
++  struct Join
++  {
++    Time start;
++    Time end;
++    Time at; // Both ends of a cut share this position in the player.
++  };
++
++public:
++  EpisodeTimeline(int file, Time length, const std::vector<Edit>& edits)
++    : m_file(file),
++      m_length(length)
++  {
++    Time removed{};
++    for (const auto& edit : edits)
++    {
++      if (edit.action != Action::CUT || (length > Time{} && edit.start >= length))
++        continue;
++
++      const auto end = length > Time{} ? std::min(length, edit.end) : edit.end;
++      if (!m_joins.empty() && m_joins.back().end == edit.start)
++        m_joins.back().end = end;
++      else
++        m_joins.push_back({edit.start, end, edit.start - removed});
++      removed += end - edit.start;
++    }
++    if (length > removed)
++      m_playable = length - removed;
++  }
++
++  bool Matches(int file) const { return file > 0 && m_file == file; }
++  Time Length() const { return m_length; }
++
++  Time InPlayer(Time file) const
++  {
++    const auto after = std::ranges::upper_bound(m_joins, file, {}, &Join::start);
++    if (after == m_joins.begin())
++      return file;
++    const auto& cut = *std::prev(after);
++    return cut.at + std::max(Time{}, file - cut.end);
++  }
++
++  Time InFile(Time player) const
++  {
++    // At a join use the first retained frame on the right, except at
++    // the very end, where a mark belongs just after the last kept frame.
++    if (m_length > Time{} && player >= m_playable)
++      return EndsInCut() ? m_joins.back().start : m_length;
++    const auto after = std::ranges::upper_bound(m_joins, player, {}, &Join::at);
++    if (after == m_joins.begin())
++      return player;
++    const auto& cut = *std::prev(after);
++    return cut.end + std::min(Time::max() - cut.end, player - cut.at);
++  }
++
++  // An episode seek carries the exact source time, even for a single
++  // retained millisecond. Never send the demuxer through the final cut.
++  std::optional<Time> Seek(Time file) const
++  {
++    if (m_length > Time{})
++    {
++      if (m_playable == Time{})
++        return std::nullopt;
++      file = std::min(file, m_length - Time{1});
++    }
++    const auto after = std::ranges::upper_bound(m_joins, file, {}, &Join::start);
++    if (after == m_joins.begin() || file >= std::prev(after)->end)
++      return file;
++    const auto& cut = *std::prev(after);
++    return cut.end == m_length ? cut.start - Time{1} : cut.end;
++  }
++
++private:
++  bool EndsInCut() const { return !m_joins.empty() && m_joins.back().end == m_length; }
++
++  int m_file;
++  Time m_length;
++  std::vector<Join> m_joins;
++  Time m_playable{};
++};
++} // namespace EDL
+diff --git a/xbmc/cores/IPlayer.h b/xbmc/cores/IPlayer.h
+index 77d99dfad8a87ec85a3ad441a85d578262a968e6..9ae0bb785434d8eeb896228d50e4d965b231cc39 100644
+--- a/xbmc/cores/IPlayer.h
++++ b/xbmc/cores/IPlayer.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "ChapterThumbnailWindow.h"
+ #include "Direction.h"
+ #include "IPlayerCallback.h"
+ #include "Interface/StreamInfo.h"
+@@ -16,6 +17,7 @@
+ 
+ #include <chrono>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -173,6 +175,11 @@ public:
+   virtual int GetChapter() const { return -1; }
+   virtual void GetChapterName(std::string& strChapterName, int chapterIdx = -1) const {}
+   virtual int64_t GetChapterPos(int chapterIdx = -1) const { return 0; }
++  //! Original file interval for a preview, or nullopt to use the chapter number.
++  virtual std::optional<ChapterThumbnailWindow> GetChapterThumbnailWindow(int /*chapterIdx*/) const
++  {
++    return std::nullopt;
++  }
+   virtual int  SeekChapter(int iChapter)                       { return -1; }
+ //  virtual bool GetChapterInfo(int chapter, SChapterInfo &info) { return false; }
+   virtual std::vector<std::chrono::milliseconds> GetBookmarks() const { return {}; }
+@@ -338,6 +345,9 @@ public:
+    */
+   virtual bool IsTrayEmpty() const { return false; }
+ 
++  // Only players that apply cuts need a separate position in the source.
++  virtual void SeekEpisode(int64_t playerMs, int64_t) { SeekTime(playerMs); }
++
+   std::string m_name;
+   std::string m_type;
+ 
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 64f897071311b167689051dcaaa5a12c6c8ec35f..dbdd438c915fe07b018547d70f9c8a0aa616aa5a 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -38,6 +38,7 @@ set(SOURCES AudioSinkAE.cpp
+ set(HEADERS AudioResync.h
+             AudioSinkAE.h
+             ChapterTarget.h
++            ChapterThumbnail.h
+             DVDClock.h
+             DVDDemuxSPU.h
+             DVDFileInfo.h
+diff --git a/xbmc/cores/VideoPlayer/ChapterThumbnail.h b/xbmc/cores/VideoPlayer/ChapterThumbnail.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c0753a94135e2165715347d349ef0f55edc5c2b
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/ChapterThumbnail.h
+@@ -0,0 +1,112 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/ChapterThumbnailWindow.h"
++#include "cores/EdlEdit.h"
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <string>
++#include <system_error>
++
++namespace KODI::VIDEO::CHAPTER_THUMBNAIL
++{
++//! The first uninterrupted part of the chapter that survives the sorted edits.
++//! A fully covered chapter stays out of both the seek list and the thumbnails.
++inline std::optional<ChapterThumbnailWindow> FirstUncutWindow(std::span<const EDL::Edit> edits,
++                                                              std::chrono::milliseconds start,
++                                                              std::chrono::milliseconds end)
++{
++  for (const auto& edit : edits)
++  {
++    if (edit.action != EDL::Action::CUT || edit.end <= start)
++      continue;
++    if (edit.start > start)
++      return ChapterThumbnailWindow{start, std::min(end, edit.start)};
++
++    start = edit.end;
++    if (start >= end)
++      return std::nullopt;
++  }
++  return ChapterThumbnailWindow{start, end};
++}
++
++struct Request
++{
++  int chapter{0};
++  int timeMs{-1};
++  int64_t endMs{-1};
++
++  //! An independent reader sees the default chapter table, not the selected
++  //! edition or the player's cuts. Use the file time when the player sent it.
++  template<class Demuxer>
++  int64_t Target(Demuxer& demuxer, int durationMs) const
++  {
++    if (timeMs >= 0)
++      return timeMs;
++    return chapter > 0 && demuxer.GetChapterCount() > 0 ? demuxer.GetChapterPos(chapter).count()
++                                                        : durationMs / 3;
++  }
++};
++
++//! Keep old artwork keys working. For an edited chapter require a positive
++//! chapter number and both bounds, all written as complete decimal numbers.
++inline std::optional<Request> Parse(const std::string& chapter,
++                                    const std::string& time,
++                                    const std::string& endTime)
++{
++  Request request;
++  const auto end = chapter.data() + chapter.size();
++  const auto number = std::from_chars(chapter.data(), end, request.chapter);
++  if (time.empty() && endTime.empty())
++    return request;
++
++  if (number.ec != std::errc{} || number.ptr != end || request.chapter < 1 || time.empty() ||
++      time.front() == '-')
++    return std::nullopt;
++
++  const auto last = time.data() + time.size();
++  const auto stamp = std::from_chars(time.data(), last, request.timeMs);
++  if (stamp.ec != std::errc{} || stamp.ptr != last)
++    return std::nullopt;
++
++  const auto limit = endTime.data() + endTime.size();
++  const auto stop = std::from_chars(endTime.data(), limit, request.endMs);
++  if (stop.ec != std::errc{} || stop.ptr != limit || request.endMs <= request.timeMs)
++    return std::nullopt;
++
++  return request;
++}
++
++enum class Picture
++{
++  WAIT,
++  USE,
++  STOP
++};
++
++//! A backward seek can return a keyframe from the part that was cut.
++//! Only a decoded picture has a presentation time in display order. A packet
++//! past the boundary may still have to be decoded for a preceding B-frame.
++inline Picture Classify(double pts, int64_t startMs, int64_t endMs)
++{
++  if (pts == DVD_NOPTS_VALUE || !std::isfinite(pts) ||
++      pts < DVD_MSEC_TO_TIME(static_cast<double>(startMs)))
++    return Picture::WAIT;
++
++  return pts < DVD_MSEC_TO_TIME(static_cast<double>(endMs)) ? Picture::USE : Picture::STOP;
++}
++} // namespace KODI::VIDEO::CHAPTER_THUMBNAIL
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 0025f522b8874ec76afdb7866793b0b068ec8c11..52cdb2158f94a83a827c057cfecdd277f980f607 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -5321,6 +5321,19 @@ std::chrono::milliseconds CDVDDemuxFFmpeg::GetChapterPos(int chapterIdx)
+   return m_chapters[chapterIdx - 1].m_startPts;
+ }
+ 
++std::optional<std::chrono::milliseconds> CDVDDemuxFFmpeg::GetFileChapterEnd(int chapterIdx) const
++{
++  if (chapterIdx < 1 || static_cast<size_t>(chapterIdx) > m_chapters.size() ||
++      dynamic_cast<const CDVDInputStream::IChapter*>(m_pInput.get()))
++    return std::nullopt;
++
++  const auto& chapter = m_chapters[chapterIdx - 1];
++  if (chapter.m_endPts <= chapter.m_startPts)
++    return std::nullopt; // a point marker
++
++  return chapter.m_endPts;
++}
++
+ bool CDVDDemuxFFmpeg::SeekChapter(int chapter, double* startpts)
+ {
+   if (chapter < 1)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 285822798af8c16925b9977f07addb2fc9c41b12..50ce2b9e2641d65e907be4663a3ad9b66fba7bf3 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -13,9 +13,9 @@
+ #include "DemuxReadStall.h"
+ #ifdef HAVE_DVBRIDGE
+ #include "DVLayerMerge.h"
++#endif
+ #include "MatroskaEditions.h"
+ #include "cores/VideoPlayer/TimelineScan.h"
+-#endif
+ #include "cores/VideoPlayer/MultiviewChoice.h"
+ #include "cores/VideoPlayer/PlayFromPicture.h"
+ #include "threads/CriticalSection.h"
+@@ -170,6 +170,8 @@ public:
+   int GetChapter() override;
+   void GetChapterName(std::string& strChapterName, int chapterIdx=-1) override;
+   std::chrono::milliseconds GetChapterPos(int chapterIdx = -1) override;
++  //! File chapters may end before the next mark. Input stream chapters have their own timeline.
++  std::optional<std::chrono::milliseconds> GetFileChapterEnd(int chapterIdx) const;
+   std::string GetStreamCodecName(int iStreamId) override;
+ 
+   bool IsStreaming() const override;
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+index 5092e15ee43c1cd8b12d25e8bbc14ce2ce8f2c0e..7a861d86aa01f905909e76c8f9a18d21bed2e643 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "DVDFileInfo.h"
+ 
++#include "ChapterThumbnail.h"
+ #include "DVDInputStreams/DVDInputStream.h"
+ #include "DVDStreamInfo.h"
+ #include "FileItem.h"
+@@ -150,8 +151,13 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+                                              int videoStream,
+                                              int64_t seekTo_ms,
+                                              VideoPicture& picture,
+-                                             int& packetsTried)
++                                             int& packetsTried,
++                                             int64_t chapterEndMs)
+ {
++  const bool edited = chapterEndMs >= 0;
++  if (edited && (seekTo_ms < 0 || seekTo_ms >= chapterEndMs || ReadingsStopped(nullptr)))
++    return false;
++
+   if (!demuxer.SeekTime(static_cast<double>(seekTo_ms), true))
+     return false;
+ 
+@@ -162,12 +168,21 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+   bool keyFrameSeen = !demuxer.ReportsKeyFrames();
+   while (videoPacketsLeft > 0 && bytesLeft > 0)
+   {
++    if (edited && ReadingsStopped(nullptr))
++      return false;
++
+     DemuxPacket* pPacket = demuxer.Read();
+     packetsTried++;
+ 
+     if (!pPacket)
+       break;
+ 
++    if (edited && ReadingsStopped(nullptr))
++    {
++      CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++      return false;
++    }
++
+     bytesLeft -= pPacket->iSize;
+ 
+     if (pPacket->iStreamId != videoStream)
+@@ -196,17 +211,30 @@ bool CDVDFileInfo::SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+     iDecoderState = CDVDVideoCodec::VC_NONE;
+     while (iDecoderState == CDVDVideoCodec::VC_NONE)
+     {
++      if (edited && ReadingsStopped(nullptr))
++        return false;
++
+       iDecoderState = codec.GetPicture(&picture);
+     }
+ 
+-    if (iDecoderState == CDVDVideoCodec::VC_PICTURE)
++    if (iDecoderState == CDVDVideoCodec::VC_PICTURE && !(picture.iFlags & DVP_FLAG_DROPPED))
+     {
+-      if (!(picture.iFlags & DVP_FLAG_DROPPED))
+-        break;
++      if (!edited)
++        return true;
++
++      using VIDEO::CHAPTER_THUMBNAIL::Picture;
++      const auto action = VIDEO::CHAPTER_THUMBNAIL::Classify(picture.pts, seekTo_ms, chapterEndMs);
++      const bool stopped = ReadingsStopped(nullptr);
++      if (!stopped && action == Picture::USE)
++        return true;
++
++      picture.Reset();
++      if (stopped || action == Picture::STOP)
++        return false;
+     }
+   }
+ 
+-  return iDecoderState == CDVDVideoCodec::VC_PICTURE && !(picture.iFlags & DVP_FLAG_DROPPED);
++  return false;
+ }
+ 
+ namespace
+@@ -690,9 +718,11 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
+ } // namespace
+ 
+ std::unique_ptr<CTexture> CDVDFileInfo::ExtractThumbToTexture(const CFileItem& fileItem,
+-                                                              int chapterNumber)
++                                                              int chapterNumber,
++                                                              int chapterTimeMs,
++                                                              int64_t chapterEndMs)
+ {
+-  if (!CanExtract(fileItem))
++  if ((chapterTimeMs >= 0) != (chapterEndMs >= 0) || !CanExtract(fileItem))
+     return {};
+ 
+   const std::string redactPath = CURL::GetRedacted(fileItem.GetPath());
+@@ -770,16 +800,15 @@ std::unique_ptr<CTexture> CDVDFileInfo::ExtractThumbToTexture(const CFileItem& f
+     {
+       // Thumbnail position: the chapter start, or one third in
+       const int nTotalLen = demuxer->GetStreamLength();
+-      const bool seekToChapter = chapterNumber > 0 && demuxer->GetChapterCount() > 0;
+-      const int64_t nSeekTo =
+-          seekToChapter ? demuxer->GetChapterPos(chapterNumber).count() : nTotalLen / 3;
++      const VIDEO::CHAPTER_THUMBNAIL::Request request{chapterNumber, chapterTimeMs, chapterEndMs};
++      const int64_t nSeekTo = request.Target(*demuxer, nTotalLen);
+ 
+       CLog::LogF(LOGDEBUG, "seeking to pos {}ms (total: {}ms) in {}", nSeekTo, nTotalLen,
+                  redactPath);
+ 
+       VideoPicture picture = {};
+       if (SeekAndDecodeFirstPicture(*demuxer, *pVideoCodec, nVideoStream, nSeekTo, picture,
+-                                    packetsTried))
++                                    packetsTried, request.endMs))
+         result = PictureToTexture(picture, hint);
+       else
+         CLog::LogF(LOGDEBUG, "decode failed in {} after {} packets.", redactPath, packetsTried);
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.h b/xbmc/cores/VideoPlayer/DVDFileInfo.h
+index 9a4e361bdf283662fadc544cfcdd558bdcb6bd1f..cd97c22b96c0b79af8b6d604d516da53bd7962e8 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.h
+@@ -28,13 +28,16 @@ class CDVDFileInfo
+ {
+ public:
+   static std::unique_ptr<CTexture> ExtractThumbToTexture(const CFileItem& fileItem,
+-                                                         int chapterNumber = 0);
++                                                         int chapterNumber = 0,
++                                                         int chapterTimeMs = -1,
++                                                         int64_t chapterEndMs = -1);
+ 
+   /*!
+    * @brief Seek the demuxer to a position and decode the first picture that is not dropped.
+    * @param seekTo_ms position to seek to, in milliseconds
+    * @param[out] picture the decoded picture
+    * @param[out] packetsTried incremented once per packet read
++   * @param chapterEndMs for an edited chapter require a PTS in [seekTo_ms, chapterEndMs)
+    * @return true when a picture was decoded
+    */
+   static bool SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
+@@ -42,7 +45,8 @@ public:
+                                         int videoStream,
+                                         int64_t seekTo_ms,
+                                         VideoPicture& picture,
+-                                        int& packetsTried);
++                                        int& packetsTried,
++                                        int64_t chapterEndMs = -1);
+ 
+   /*!
+    * @brief Can a thumbnail image and file stream details be extracted from this file item?
+diff --git a/xbmc/cores/VideoPlayer/Edl.cpp b/xbmc/cores/VideoPlayer/Edl.cpp
+index e1d5ab25c629a211163da80657a5654500f683a1..a93ce8b1fdb6c6af554dce44d2a1891c4b3335f6 100644
+--- a/xbmc/cores/VideoPlayer/Edl.cpp
++++ b/xbmc/cores/VideoPlayer/Edl.cpp
+@@ -49,6 +49,7 @@ CEdl::CEdl()
+ 
+ void CEdl::Clear()
+ {
++  m_episodeBookmarks = false;
+   m_vecEdits.clear();
+   m_vecSceneMarkers.clear();
+   m_totalCutTime = 0ms;
+@@ -82,7 +83,10 @@ bool CEdl::ReadEditDecisionLists(const CFileItem& fileItem,
+   CEdlParserResult multiEpisodeResult;
+   CMultipleEpisodeEdlParser multiEpParser;
+   if (URIUtils::IsLocalOrLAN(fileItem.GetDynPath()) && multiEpParser.CanParse(fileItem))
++  {
++    m_episodeBookmarks = !fileItem.IsStack();
+     multiEpisodeResult = multiEpParser.Parse(fileItem, fps, duration);
++  }
+ 
+   for (const auto& parser : CEdlParserFactory::GetEdlParsersForItem(fileItem))
+   {
+diff --git a/xbmc/cores/VideoPlayer/Edl.h b/xbmc/cores/VideoPlayer/Edl.h
+index 24a952e7c99046fe0a500e3d8423aab0f57e8e74..b0dd09f598c0445efa49ac1233ea6035733cbd80 100644
+--- a/xbmc/cores/VideoPlayer/Edl.h
++++ b/xbmc/cores/VideoPlayer/Edl.h
+@@ -29,6 +29,7 @@ public:
+                              float fps,
+                              std::chrono::milliseconds duration);
+   void Clear();
++  bool UsesEpisodeBookmarks() const { return m_episodeBookmarks; }
+ 
+   /*!
+    * \brief Hades: add cuts that do not come from an edit decision list file (the parts that an
+@@ -187,6 +188,8 @@ public:
+ private:
+   friend class TestParseEditsForEpisode;
+ 
++  bool m_episodeBookmarks{false};
++
+   // total cut time (edl cuts) in ms
+   std::chrono::milliseconds m_totalCutTime;
+   std::vector<EDL::Edit> m_vecEdits;
+diff --git a/xbmc/cores/VideoPlayer/Edl/EdlParsers/MultipleEpisodeEdlParser.cpp b/xbmc/cores/VideoPlayer/Edl/EdlParsers/MultipleEpisodeEdlParser.cpp
+index bbbf971761f31a098e3ac25969ba60ff164ad38b..cb1c46b319f0ed8e8628e4d4837f7b5b15701cbd 100644
+--- a/xbmc/cores/VideoPlayer/Edl/EdlParsers/MultipleEpisodeEdlParser.cpp
++++ b/xbmc/cores/VideoPlayer/Edl/EdlParsers/MultipleEpisodeEdlParser.cpp
+@@ -9,6 +9,7 @@
+ #include "MultipleEpisodeEdlParser.h"
+ 
+ #include "FileItem.h"
++#include "cores/EpisodeTimeline.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "video/VideoDatabase.h"
+@@ -82,22 +83,24 @@ CEdlParserResult CMultipleEpisodeEdlParser::Process(const CFileItem& item,
+       episodeInfo.bookmark.totalTimeInSeconds == 0.0)
+     return result; // No bookmark for single episode
+ 
+-  // If no episode bookmark then timeInSeconds will be 0ms
+-  const auto start{
+-      std::chrono::milliseconds(static_cast<int64_t>(episodeInfo.bookmark.timeInSeconds * 1000))};
+-  const auto length{duration};
+-  auto end{length};
++  const auto mark = EpisodePosition(episodeInfo.bookmark.timeInSeconds);
++  if (!mark)
++    return result;
+ 
+-  // Now see if the next episode is also in the file (to determine the end of this episode)
+-  // Note the FileMap only includes episodes in this file
+-  // Otherwise default to the end of the file
+-  const auto it2{std::ranges::find_if(
+-      fileMap, [tag](const auto& i)
+-      { return i.second.season == tag->m_iSeason && i.second.episode == tag->m_iEpisode + 1; })};
+-  if (it2 != fileMap.end())
++  const auto start = *mark;
++  const auto length = duration;
++  auto end = length;
++  // Compare numbers, not insertion order or the distance between labels.
++  // An unset mark on the closest successor does not license a later one.
++  auto later = fileMap | std::views::values | std::views::filter(
++      [tag](const auto& info)
++      { return info.season == tag->m_iSeason && info.episode > tag->m_iEpisode; });
++  const auto successor = std::ranges::min_element(later, {}, &EpisodeInformation::episode);
++  if (successor != later.end())
+   {
+-    if (const auto time{it2->second.bookmark.timeInSeconds}; time > 0)
+-      end = std::chrono::milliseconds(static_cast<int64_t>(time * 1000));
++    const auto limit = EpisodePosition((*successor).bookmark.timeInSeconds);
++    if (limit && *limit > start && *limit < length)
++      end = *limit;
+   }
+ 
+   // Check EDL actually needed
+diff --git a/xbmc/cores/VideoPlayer/Edl/test/TestEdl.cpp b/xbmc/cores/VideoPlayer/Edl/test/TestEdl.cpp
+index 6fa2070a6e6f2f7f7e131adf759453eb0852cf34..c378efaae85dc337ca8bc7bd7310bfa463bbb763 100644
+--- a/xbmc/cores/VideoPlayer/Edl/test/TestEdl.cpp
++++ b/xbmc/cores/VideoPlayer/Edl/test/TestEdl.cpp
+@@ -10,6 +10,7 @@
+ #include "Edl/EdlParsers/MultipleEpisodeEdlParser.h"
+ #include "FileItem.h"
+ #include "ServiceBroker.h"
++#include "cores/EpisodeTimeline.h"
+ #include "cores/VideoPlayer/Edl.h"
+ #include "filesystem/Directory.h"
+ #include "platform/Filesystem.h"
+@@ -25,6 +26,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <fstream>
++#include <limits>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -646,6 +648,62 @@ TEST_F(TestEdl, TestMultipleEpisodeEdlProcess)
+   }
+ }
+ 
++TEST_F(TestEdl, EpisodeEndFollowsNumbersInThisSeasonOnly)
++{
++  CFileItem item;
++  item.GetVideoInfoTag()->m_iSeason = 2;
++  item.GetVideoInfoTag()->m_iEpisode = 4;
++  const auto add = [](EpisodeFileMap& episodes, int season, int number, double seconds)
++  {
++    EpisodeInformation info;
++    info.season = season;
++    info.episode = number;
++    info.bookmark.timeInSeconds = seconds;
++    episodes.emplace("show.mkv", info);
++  };
++
++  for (const double next : {2.015, 0.0, -1.0, 0.5, 5.0, std::numeric_limits<double>::infinity()})
++  {
++    EpisodeFileMap episodes;
++    add(episodes, 2, 12, 3.0);
++    add(episodes, 1, 5, 1.5);
++    add(episodes, 2, 9, next);
++    add(episodes, 2, 4, 1.001);
++    const auto result = CMultipleEpisodeEdlParser::Process(item, 0, 4s, episodes);
++    ASSERT_EQ(next > 1.001 && next < 4.0 ? 2u : 1u, result.GetEdits().size());
++    EXPECT_EQ(result.GetEdits()[0].edit.end, 1001ms);
++    if (next > 1.001 && next < 4.0)
++    {
++      EXPECT_EQ(result.GetEdits()[1].edit.start, 2015ms);
++    }
++  }
++}
++
++TEST_F(TestEdl, EpisodeMarksStayWithTheFileAcrossCuts)
++{
++  const EpisodeTimeline clock(17, 60s,
++                              {{0s, 20s}, {21s, 22s, Action::MUTE}, {25s, 28s},
++                               {28s, 29s}, {31s, 32s, Action::COMM_BREAK}, {40s, 60s}});
++  EXPECT_TRUE(clock.Matches(17));
++  EXPECT_FALSE(clock.Matches(18));
++  EXPECT_EQ(60s, clock.Length());
++  EXPECT_EQ(20s, clock.InFile(0ms));
++  EXPECT_EQ(29s, clock.InFile(5s));
++  EXPECT_EQ(32001ms, clock.InFile(8001ms));
++  EXPECT_EQ(40s, clock.InFile(16001ms));
++  EXPECT_EQ(5s, clock.InPlayer(26s));
++  EXPECT_EQ(16s, clock.InPlayer(50s));
++  EXPECT_EQ(20s, clock.Seek(20s));
++  EXPECT_EQ(29s, clock.Seek(29s));
++  EXPECT_EQ(32001ms, clock.Seek(32001ms));
++  EXPECT_EQ(39999ms, clock.Seek(40s));
++  const EpisodeTimeline shortClip(5, 19ms, {{0ms, 5ms}, {6ms, 9ms}, {9ms, 12ms}, {14ms, 19ms}});
++  EXPECT_EQ(5ms, shortClip.Seek(0ms));
++  EXPECT_EQ(12ms, shortClip.Seek(6ms));
++  EXPECT_EQ(13ms, shortClip.Seek(18ms));
++  EXPECT_FALSE(EpisodePosition(std::numeric_limits<double>::quiet_NaN()));
++}
++
+ class TestParseEditsForEpisode : public ::testing::Test
+ {
+ protected:
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 00d99ed41dff8256fa937d9de0f9f1c2f80bd7f1..06349f634387b53d399a3adf7e98a3a1c349fbaf 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -11,6 +11,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #endif
+ 
++#include "ChapterThumbnail.h"
+ #include "DVDCodecs/DVDCodecUtils.h"
+ #include "DVDCodecs/Overlay/PgsRange.h"
+ #include "DVDDemuxers/DVDDemux.h"
+@@ -53,6 +54,7 @@
+ #include "application/ApplicationPowerHandling.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/EdlEdit.h"
++#include "cores/EpisodeTimeline.h"
+ #include "cores/FFmpeg.h"
+ #include "cores/VideoPlayer/Interface/InputStreamConstants.h"
+ #include "cores/VideoPlayer/Process/ProcessInfo.h"
+@@ -2688,6 +2690,10 @@ void CVideoPlayer::Prepare()
+       if ((mapped && SeekPartBytes(DVD_MSEC_TO_TIME(starttime.count()), demuxMs, &startpts)) ||
+           m_pDemuxer->SeekTime(demuxMs, true, &startpts))
+       {
++        // The demuxer accepted the opening cut. A picture just before its end can still
++        // reach the clock during preroll. Only suppress this target after a successful seek.
++        if (m_Edl.GetLastEditTime() == 0ms && m_Edl.GetLastEditActionType() == EDL::Action::CUT)
++          m_Edl.SetLastEditTime(starttime);
+         if (mapped)
+           SeekIntoPart(DVD_MSEC_TO_TIME(starttime.count()), demuxMs, startpts, partOffset);
+         FlushBuffers(starttime.count() / 1000 * AV_TIME_BASE, true, true);
+@@ -5019,14 +5025,20 @@ void CVideoPlayer::CheckAutoSceneSkip()
+       m_CurrentVideo.inited == false)
+     return;
+ 
+-  // m_State.time is refreshed only every 200 ms, so up to that much of a break would be shown
+-  // before skipping it. Advance it by what the clock moved since, unless a seek lies in between.
+-  std::chrono::milliseconds clock{GetTime()};
+-  const double elapsed{GetCaughtUpClock() - m_stateClock};
++  // Hades: the seek bar folds a whole cut into one instant. Retain the difference at
++  // the last update so that clock movement is in the file timeline, including inside
++  // a cut. A speed change moves the displayed time by the same amount as the file.
++  std::chrono::milliseconds correctClock;
++  double sampledClock;
++  {
++    std::unique_lock lock(m_StateSection);
++    correctClock = m_State.cutOffset + std::chrono::milliseconds{llrint(m_State.time)};
++    sampledClock = m_stateClock;
++  }
++  const double elapsed = GetCaughtUpClock() - sampledClock;
+   if (elapsed > 0 && elapsed < DVD_MSEC_TO_TIME(1000))
+-    clock += std::chrono::milliseconds{llrint(DVD_TIME_TO_MSEC(elapsed))};
++    correctClock += std::chrono::milliseconds{DVD_TIME_TO_MSEC(elapsed)};
+ 
+-  const std::chrono::milliseconds correctClock = m_Edl.GetTimeAfterRestoringCuts(clock);
+   auto hasEdit = m_Edl.InEdit(correctClock);
+ 
+   // The renderer shows pictures ahead of the clock by its display latency, and the picture on
+@@ -5060,11 +5072,18 @@ void CVideoPlayer::CheckAutoSceneSkip()
+     return;
+   }
+ 
++  // PlayLoop checks edits before handling messages. Do not supersede a requested seek
++  // with an automatic one based on the picture that is about to be left.
++  const auto seekPending = [this] {
++    return m_messenger.HasPendingSeek(false) || m_seekPending->Pending();
++  };
++
+   const auto& edit = hasEdit.value();
+   if (edit->action == EDL::Action::CUT)
+   {
+-    if ((m_playSpeed > 0 && correctClock < (edit->start + 1s)) ||
+-        (m_playSpeed < 0 && correctClock < (edit->end - 1s)))
++    // A seek can land anywhere inside a cut. Keep the guard on short cuts in reverse.
++    const bool rewind = m_playSpeed < 0 && edit->end - edit->start > 1s;
++    if (m_playSpeed > 0 || rewind)
+     {
+       // Seeking either goes to the start or the end of the cut depending on the play direction.
+       std::chrono::milliseconds seek = m_playSpeed >= 0 ? m_Edl.GetNextPlayableTime(edit->end)
+@@ -5087,12 +5106,9 @@ void CVideoPlayer::CheckAutoSceneSkip()
+       }
+ 
+       // Act - and log - only once per resolved target. This is re-entered on every pass for as
+-      // long as the clock still resolves into the cut, which happens whenever playback sits at
+-      // the end of a leading cut: that position maps back to the cut itself.
+-      if (m_Edl.GetLastEditTime() != seek)
++      // long as the clock is inside the cut, including any preroll after a seek.
++      if (m_Edl.GetLastEditTime() != seek && !seekPending())
+       {
+-        // Report correctClock, not clock: the edit boundaries are in raw source time, whereas
+-        // clock has already had the preceding cuts removed and so would not line up with them.
+         CLog::Log(LOGDEBUG, "{} - Clock in EDL cut [{} - {}]: {}. Automatically skipping over.",
+                   __FUNCTION__, StringUtils::MillisecondsToTimeString(edit->start),
+                   StringUtils::MillisecondsToTimeString(edit->end),
+@@ -5136,16 +5152,13 @@ void CVideoPlayer::CheckAutoSceneSkip()
+     // marker for commbreak may be inaccurate. allow user to skip into break from the back
+     const std::chrono::milliseconds seek = m_Edl.GetNextPlayableTime(edit->end);
+ 
+-    // Compare against correctClock: edit->end is in raw source time, whereas clock has already
+-    // had the preceding cuts removed and would make this test progressively too permissive as
+-    // total cut time grows.
+-    if (m_playSpeed >= 0 && m_Edl.GetLastEditTime() != seek && correctClock < edit->end - 1s)
++    if (m_playSpeed >= 0 && m_Edl.GetLastEditTime() != seek && correctClock < edit->end - 1s &&
++        !seekPending())
+     {
+       MarkCommBreakSkipped(*edit, seek);
+ 
+       if (m_SkipCommercials)
+       {
+-        // Report correctClock, not clock - see the equivalent note in the CUT branch above.
+         CLog::Log(LOGDEBUG,
+                   "{} - Clock in commercial break [{} - {}]: {}. Automatically skipping to next "
+                   "playable point [{}].",
+@@ -7189,6 +7202,20 @@ void CVideoPlayer::SeekTime(int64_t iTime)
+   m_processInfo->SeekFinished(seekOffset);
+ }
+ 
++void CVideoPlayer::SeekEpisode(int64_t playerMs, int64_t sourceMs)
++{
++  // The bookmark already identifies the frame in the file. Keep the pending
++  // seek, relative steps and notifications in the progress bar's coordinates.
++  const int64_t offset = playerMs - GetTime();
++  CDVDMsgPlayerSeek::CMode mode;
++  mode.time = static_cast<double>(sourceMs);
++  mode.restore = false;
++  mode.backward = true;
++  PutSeek(mode, static_cast<double>(playerMs), offset);
++  m_callback.OnPlayBackSeek(playerMs, offset);
++  m_processInfo->SeekFinished(offset);
++}
++
+ bool CVideoPlayer::SeekTimeRelative(int64_t iTime)
+ {
+   // Hades: a step asked for while another seek is on its way goes from that seek's target, as an
+@@ -7816,7 +7843,8 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+     float fFramesPerSecond = 0.0f;
+     if (m_CurrentVideo.hint.fpsscale > 0.0f)
+       fFramesPerSecond = static_cast<float>(m_CurrentVideo.hint.fpsrate) / static_cast<float>(m_CurrentVideo.hint.fpsscale);
+-    m_Edl.ReadEditDecisionLists(m_item, fFramesPerSecond, GetSourceStreamLength());
++    const auto sourceLength = GetSourceStreamLength();
++    m_Edl.ReadEditDecisionLists(m_item, fFramesPerSecond, sourceLength);
+     m_editionCutsInList.clear();
+     if (!m_editionCuts.empty())
+     {
+@@ -7825,7 +7853,13 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+                 "MKV editions: {} of {} cut(s) of the edition in the edit list", added,
+                 m_editionCuts.size());
+     }
+-    CServiceBroker::GetDataCacheCore().SetEditList(m_Edl.GetEditList());
++    // Include only the edition cuts actually accepted by this player. Readers
++    // keep one immutable view even if the next file opens with the dialog up.
++    std::shared_ptr<const EDL::EpisodeTimeline> episodes;
++    if (m_Edl.UsesEpisodeBookmarks() && (m_Edl.HasCuts() || m_editionFile))
++      episodes = std::make_shared<const EDL::EpisodeTimeline>(
++          m_item.GetVideoInfoTag()->m_iFileId, sourceLength, m_Edl.GetRawEditList());
++    CServiceBroker::GetDataCacheCore().SetEditList(m_Edl.GetEditList(), std::move(episodes));
+     CServiceBroker::GetDataCacheCore().SetCuts(m_Edl.GetCutMarkers());
+     CServiceBroker::GetDataCacheCore().SetSceneMarkers(m_Edl.GetSceneMarkers());
+ 
+@@ -9466,6 +9500,18 @@ int64_t CVideoPlayer::GetChapterPos(int chapterIdx) const
+   return -1;
+ }
+ 
++std::optional<ChapterThumbnailWindow> CVideoPlayer::GetChapterThumbnailWindow(int chapterIdx) const
++{
++  std::unique_lock lock(m_StateSection);
++  const auto& windows = m_State.chapterThumbnailWindows;
++  if (windows.empty())
++    return std::nullopt;
++  if (chapterIdx < 1 || static_cast<size_t>(chapterIdx) > windows.size())
++    return ChapterThumbnailWindow{};
++
++  return windows[chapterIdx - 1];
++}
++
+ std::optional<std::chrono::milliseconds> CVideoPlayer::GetChapterPosMs(int chapterIdx) const
+ {
+   std::unique_lock lock(m_StateSection);
+@@ -9714,30 +9760,13 @@ int CalculateCurrentChapter(
+   return 0;
+ }
+ 
+-// A chapter is fully cut (i.e. not reachable/visible to the user) if its whole
+-// [start, end) span, on the original (pre-EDL) timeline, is covered by the union of one or
+-// more contiguous/overlapping EDL CUTs.
+-bool IsChapterFullyCut(const CEdl& edl,
+-                       std::chrono::milliseconds chapterStart,
+-                       std::chrono::milliseconds chapterEnd)
++std::optional<ChapterThumbnailWindow> FirstUncutChapterWindow(
++    const CEdl& edl, std::chrono::milliseconds chapterStart, std::chrono::milliseconds chapterEnd)
+ {
+   if (!edl.HasCuts())
+-    return false;
+-
+-  // GetRawEditList() is sorted ascending by start
+-  std::chrono::milliseconds covered{chapterStart};
+-  for (const EDL::Edit& edit : edl.GetRawEditList())
+-  {
+-    if (edit.action != EDL::Action::CUT || edit.end <= covered)
+-      continue;
+-    if (edit.start > covered)
+-      break; // gap between cuts - some visible content remains
++    return ChapterThumbnailWindow{chapterStart, chapterEnd};
+ 
+-    covered = edit.end;
+-    if (covered >= chapterEnd)
+-      return true;
+-  }
+-  return false;
++  return VIDEO::CHAPTER_THUMBNAIL::FirstUncutWindow(edl.GetRawEditList(), chapterStart, chapterEnd);
+ }
+ 
+ // Translate a raw demuxer/inputstream chapter number to the corresponding 1-based visible
+@@ -9784,8 +9813,12 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+ 
+     state.chapters.clear();
+     state.rawChapters.clear();
++    state.chapterThumbnailWindows.clear();
+     if (const int chapterCount = m_pDemuxer->GetChapterCount(); chapterCount > 0)
+     {
++      const bool useFileTime = m_Edl.HasCuts() || !m_editionStateTag.empty();
++      const auto* fileChapters =
++          useFileTime ? dynamic_cast<const CDVDDemuxFFmpeg*>(m_pDemuxer.get()) : nullptr;
+       for (int i = 0, ie = chapterCount; i < ie; ++i)
+       {
+         const std::chrono::milliseconds rawStart{m_pDemuxer->GetChapterPos(i + 1)};
+@@ -9795,12 +9828,24 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+             i + 1 < ie ? m_pDemuxer->GetChapterPos(i + 2)
+                        : (rawStreamLength > rawStart ? rawStreamLength
+                                                      : std::chrono::milliseconds::max())};
+-        if (IsChapterFullyCut(m_Edl, rawStart, rawEnd))
++        const auto first = FirstUncutChapterWindow(m_Edl, rawStart, rawEnd);
++        if (!first)
+           continue;
+ 
+         auto& p = state.chapters.emplace_back(std::string{}, m_Edl.GetTimeWithoutCuts(rawStart));
+         m_pDemuxer->GetChapterName(p.first, i + 1);
+         state.rawChapters.emplace_back(i + 1);
++        if (useFileTime)
++        {
++          // An edition can leave a gap shorter than a seekable cut. Keep
++          // its chapter boundary even when the gap still plays.
++          auto& window = state.chapterThumbnailWindows.emplace_back(*first);
++          if (fileChapters)
++          {
++            if (const auto end = fileChapters->GetFileChapterEnd(i + 1))
++              window.end = std::min(window.end, *end);
++          }
++        }
+       }
+     }
+ 
+@@ -9846,19 +9891,24 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+     {
+       state.chapters.clear();
+       state.rawChapters.clear();
++      state.chapterThumbnailWindows.clear();
+       if (const int chapterCount = pChapter->GetChapterCount(); chapterCount > 0)
+       {
++        const bool useFileTime = m_Edl.HasCuts() || !m_editionStateTag.empty();
+         for (int i = 0, ie = chapterCount; i < ie; ++i)
+         {
+           const std::chrono::milliseconds rawStart{pChapter->GetChapterPos(i + 1)};
+           const std::chrono::milliseconds rawEnd{i + 1 < ie ? pChapter->GetChapterPos(i + 2)
+                                                             : rawStreamEnd};
+-          if (IsChapterFullyCut(m_Edl, rawStart, rawEnd))
++          const auto first = FirstUncutChapterWindow(m_Edl, rawStart, rawEnd);
++          if (!first)
+             continue;
+ 
+           auto& p = state.chapters.emplace_back(std::string{}, m_Edl.GetTimeWithoutCuts(rawStart));
+           pChapter->GetChapterName(p.first, i + 1);
+           state.rawChapters.emplace_back(i + 1);
++          if (useFileTime)
++            state.chapterThumbnailWindows.emplace_back(*first);
+         }
+       }
+ 
+@@ -9937,10 +9987,13 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+   if (!pMenu && !m_editionStateTag.empty())
+     state.player_state = m_editionStateTag;
+ 
++  state.cutOffset = {};
+   if (m_Edl.HasCuts())
+   {
+-    state.time = static_cast<double>(
+-        m_Edl.GetTimeWithoutCuts(std::chrono::milliseconds(std::lround(state.time))).count());
++    const std::chrono::milliseconds position{std::lround(state.time)};
++    const auto visible = m_Edl.GetTimeWithoutCuts(position);
++    state.cutOffset = position - visible;
++    state.time = static_cast<double>(visible.count());
+     state.timeMax = state.timeMax - static_cast<double>(m_Edl.GetTotalCutTime().count());
+   }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index f14b9a519ee72d39d51b9d595d1ad735e0a60f6d..ccd35128bd39d0c16420ba51d9dc94b967a5abad 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -64,6 +64,7 @@ struct SPlayerState
+   {
+     timestamp = 0;
+     time = 0;
++    cutOffset = {};
+     startTime = 0;
+     timeMin = 0;
+     timeMax = 0;
+@@ -75,6 +76,7 @@ struct SPlayerState
+     chapter = 0;
+     chapters.clear();
+     rawChapters.clear();
++    chapterThumbnailWindows.clear();
+     m_bookmarks.clear();
+     canpause = false;
+     canseek = false;
+@@ -93,6 +95,7 @@ struct SPlayerState
+   double time_offset;       // difference between time and pts
+ 
+   double time;              // current playback time
++  std::chrono::milliseconds cutOffset; // Hades: file position minus the time shown at this update
+   double timeMax;
+   double timeMin;
+   time_t startTime;
+@@ -112,6 +115,9 @@ struct SPlayerState
+   // for each entry in `chapters`, the corresponding 1-based chapter index reported by the
+   // demuxer/inputstream, used to translate a visible chapter number back to a seekable one.
+   std::vector<int> rawChapters;
++  // Only for cuts and selected editions. The thumbnail reader opens the
++  // original file and does not have the player's chapter list or edits.
++  std::vector<ChapterThumbnailWindow> chapterThumbnailWindows;
+   // position of the bookmarks
+   std::vector<std::chrono::milliseconds> m_bookmarks;
+ 
+@@ -403,12 +409,14 @@ public:
+   int GetChapter() const override;
+   void GetChapterName(std::string& strChapterName, int chapterIdx = -1) const override;
+   int64_t GetChapterPos(int chapterIdx = -1) const override; // chapter start ts in seconds
++  std::optional<ChapterThumbnailWindow> GetChapterThumbnailWindow(int chapterIdx) const override;
+   int  SeekChapter(int iChapter) override;
+   std::vector<std::chrono::milliseconds> GetBookmarks() const override;
+   bool HasBookmarks() const;
+   void SetBookmarks(const std::vector<std::chrono::milliseconds>& bookmarks) override;
+ 
+   void SeekTime(int64_t iTime) override;
++  void SeekEpisode(int64_t playerMs, int64_t sourceMs) override;
+   bool SeekTimeRelative(int64_t iTime) override;
+   void SetSpeed(float speed) override;
+   void SetTempo(float tempo) override;
+diff --git a/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp b/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
+index 2d6921db455ceab488bb3acda20088381ff4e833..79dcc2d52fa562314f868fb8126171bceb97b162 100644
+--- a/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp
+@@ -11,6 +11,7 @@
+ #include "cores/IPlayerCallback.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemux.h"
+ #include "cores/VideoPlayer/DVDInputStreams/DVDInputStream.h"
++#include "cores/VideoPlayer/DVDMessage.h"
+ #include "cores/VideoPlayer/DVDOverlayContainer.h"
+ #include "cores/VideoPlayer/Interface/InputStreamConstants.h"
+ #include "cores/VideoPlayer/VideoPlayer.h"
+@@ -19,7 +20,9 @@
+ #include "settings/SettingsComponent.h"
+ 
+ #include <memory>
++#include <optional>
+ #include <stdexcept>
++#include <vector>
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -74,6 +77,45 @@ public:
+     return GetSpeedChangeNotifications(previousSpeed, newSpeed, isTempo);
+   }
+ 
++  void SetEditionCuts(const std::vector<EDL::Edit>& cuts)
++  {
++    m_messenger.Init();
++    m_SkipCommercials = false;
++    m_CurrentAudio.id = m_CurrentVideo.id = 0;
++    m_CurrentAudio.syncState = m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_INSYNC;
++    m_CurrentAudio.inited = m_CurrentVideo.inited = true;
++    ASSERT_EQ(cuts.size(), m_Edl.AddCuts(cuts));
++  }
++
++  // Hold GetCaughtUpClock() at two known preroll positions, without sleeping.
++  void PollEdition(std::chrono::milliseconds sampled, std::chrono::milliseconds elapsed)
++  {
++    m_clock.Discontinuity(0);
++    m_CurrentVideo.startpts = DVD_MSEC_TO_TIME(sampled.count());
++    UpdatePlayState(0);
++    m_CurrentVideo.startpts = DVD_MSEC_TO_TIME((sampled + elapsed).count());
++    CheckAutoSceneSkip();
++  }
++
++  void QueueUserSeek(int target)
++  {
++    CDVDMsgPlayerSeek::CMode mode;
++    mode.time = target;
++    m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++  }
++
++  void CheckSeeks(std::optional<int> target)
++  {
++    std::shared_ptr<CDVDMsg> msg;
++    if (target)
++    {
++      ASSERT_EQ(MSGQ_OK, m_messenger.Get(msg, 0ms));
++      ASSERT_TRUE(msg && msg->IsType(CDVDMsg::PLAYER_SEEK));
++      EXPECT_EQ(*target, std::static_pointer_cast<CDVDMsgPlayerSeek>(msg)->GetTime());
++    }
++    EXPECT_EQ(MSGQ_TIMEOUT, m_messenger.Get(msg, 0ms));
++  }
++
+   void SetCurrentVideoId(int id) { m_CurrentVideo.id = id; }
+   void SetCurrentAudioId(int id) { m_CurrentAudio.id = id; }
+   void SetHasVideo(bool hasVideo) { m_HasVideo = hasVideo; }
+@@ -529,6 +571,40 @@ private:
+ };
+ } // namespace
+ 
++TEST_F(TestVideoPlayer, EditionCutsUseFileTimeBetweenUpdates)
++{
++  class EditionDemux : public CTestDemux
++  {
++  public:
++    int GetStreamLength() override { return 180000; }
++  };
++
++  CTestPlayerCallback callback;
++  CTestVideoPlayer player(callback);
++  player.SetDemuxer(std::make_unique<EditionDemux>());
++  player.SetEditionCuts({{50s, 55s}, {8s, 29s}, {29s, 31s}});
++
++  player.PollEdition(7980ms, 70ms);
++  player.CheckSeeks(31000); // Both adjacent cuts, in one seek.
++  player.PollEdition(15s, 100ms);
++  player.CheckSeeks(std::nullopt); // Same target while waiting for the seek.
++  player.PollEdition(32s, 0ms);
++  player.CheckSeeks(std::nullopt);
++
++  player.PollEdition(15s, 100ms);
++  player.CheckSeeks(31000); // Re-entered after returning to playable video.
++  player.PollEdition(52s, 86ms);
++  player.CheckSeeks(55000);
++  player.PollEdition(60s, 0ms);
++  player.CheckSeeks(std::nullopt);
++  player.PollEdition(55s, 0ms);
++  player.CheckSeeks(std::nullopt); // Landing at the end must not repeat the seek.
++
++  player.QueueUserSeek(73000);
++  player.PollEdition(15s, 0ms);
++  player.CheckSeeks(73000); // No later automatic seek may displace it.
++}
++
+ TEST(TestVideoPlayerInput, HoldMenuThroughTimestampCorrection)
+ {
+   std::shared_ptr<CDVDInputStream> input;
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index 657d8b0dc5d750c194831034abf5afad45491148..af4fa6de2a28698f3fbd32477c59d2ac3adcee3e 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -42,6 +42,7 @@
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+ #ifdef HAVE_DVBRIDGE
++#include "video/dialogs/ChapterLabel.h"
+ #include "video/dialogs/GUIDialogVideoSettings.h"
+ #endif
+ 
+@@ -1078,19 +1079,22 @@ std::vector<std::pair<float, float>> CPlayerGUIInfo::GetChapters(const CDataCach
+ {
+   std::vector<std::pair<float, float>> ranges;
+ 
+-  if (duration == 0)
++  if (duration <= 0)
+     return ranges;
+ 
+   const auto chapters = data.GetChapters();
+   float lastMarker = 0.0f;
+-  for (const auto& [_, chapterEnd] : *chapters)
++  for (const auto& [_, seconds] : *chapters)
+   {
+-    const float marker =
+-        static_cast<float>(chapterEnd * 1000) * 100.0f / static_cast<float>(duration);
+-    if (marker != 0.0f)
++    if (!KODI::VIDEO::IsChapterInRange(seconds, duration))
++      continue;
++    const float marker = static_cast<float>(
++        std::min(100.0, static_cast<double>(seconds) * 100000.0 / static_cast<double>(duration)));
++    if (marker > lastMarker)
++    {
+       ranges.emplace_back(lastMarker, marker);
+-
+-    lastMarker = marker;
++      lastMarker = marker;
++    }
+   }
+   return ranges;
+ }
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 1ac2a99294b634ceb126fcdee6f54968a5301eed..06882709a7dbc3da26f9eaac9243026a1d2c9f94 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -4770,8 +4770,10 @@ bool CVideoDatabase::GetEpisodeMap(int idShow,
+       index++;
+     }
+ 
+-    // Remove episodes not from the base file/path
+-    if (!episodeFile.empty())
++    // A file that left this show must not inherit the entire show's bookmarks.
++    if (idFile > 0 && episodeFile.empty())
++      fileMap.clear();
++    else if (idFile > 0)
+       std::erase_if(fileMap,
+                     [&episodeFile](const EpisodeFileMapEntry& it)
+                     {
+diff --git a/xbmc/video/VideoGeneratedImageFileLoader.cpp b/xbmc/video/VideoGeneratedImageFileLoader.cpp
+index b5a5950e84ffbc4ad64942f67d1b01937b94ad69..514c94ed2f2c68745b90514ffb4700ea0ae15b8e 100644
+--- a/xbmc/video/VideoGeneratedImageFileLoader.cpp
++++ b/xbmc/video/VideoGeneratedImageFileLoader.cpp
+@@ -12,6 +12,7 @@
+ #include "FileItem.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "cores/VideoPlayer/ChapterThumbnail.h"
+ #include "filesystem/DirectoryCache.h"
+ #include "guilib/Texture.h"
+ #include "imagefiles/ImageFileURL.h"
+@@ -21,8 +22,6 @@
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoTag.h"
+ 
+-#include <charconv>
+-
+ namespace KODI::VIDEO
+ {
+ 
+@@ -70,11 +69,12 @@ std::unique_ptr<CTexture> CVideoGeneratedImageFileLoader::Load(
+   if (URIUtils::IsInRAR(filePath))
+     SetupRarOptions(item, filePath);
+ 
+-  std::string chapterOption = imageFile.GetOption("chapter");
+-  int chapter = 0;
+-  std::from_chars(chapterOption.data(), chapterOption.data() + chapterOption.size(), chapter);
+-
+-  return CDVDFileInfo::ExtractThumbToTexture(item, chapter);
++  const auto request = CHAPTER_THUMBNAIL::Parse(
++      imageFile.GetOption("chapter"), imageFile.GetOption("chapterms"),
++      imageFile.GetOption("chapterendms"));
++  if (!request)
++    return {};
++  return CDVDFileInfo::ExtractThumbToTexture(item, request->chapter, request->timeMs, request->endMs);
+ }
+ 
+ } // namespace KODI::VIDEO
+diff --git a/xbmc/video/dialogs/CMakeLists.txt b/xbmc/video/dialogs/CMakeLists.txt
+index c37b369d70fbea8fd3c8ad6f488b77090860e9c3..c437bca52e973ed2a7e3f3d6711138330f4edf41 100644
+--- a/xbmc/video/dialogs/CMakeLists.txt
++++ b/xbmc/video/dialogs/CMakeLists.txt
+@@ -11,7 +11,8 @@ set(SOURCES GUIDialogAudioSettings.cpp
+             GUIDialogVideoOSD.cpp
+             GUIDialogVideoSettings.cpp)
+ 
+-set(HEADERS GUIDialogAudioSettings.h
++set(HEADERS ChapterLabel.h
++            GUIDialogAudioSettings.h
+             GUIDialogFullScreenInfo.h
+             GUIDialogSubtitles.h
+             GUIDialogSubtitleSettings.h
+diff --git a/xbmc/video/dialogs/ChapterLabel.h b/xbmc/video/dialogs/ChapterLabel.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..75f14ab8b1bfc6754b75754443781a2fa98a3aa7
+--- /dev/null
++++ b/xbmc/video/dialogs/ChapterLabel.h
+@@ -0,0 +1,47 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <string_view>
++
++namespace KODI::VIDEO
++{
++// VideoPlayer reports chapter starts rounded to the nearest second.
++// Compare in that domain without multiplying an untrusted chapter value.
++// A stream without a known end may still have usable chapters.
++constexpr bool IsChapterInRange(int64_t seconds, int64_t endMs)
++{
++  if (seconds < 0)
++    return false;
++  if (endMs <= 0)
++    return true;
++
++  const auto whole = endMs / 1000;
++  const auto rest = endMs % 1000;
++  // Match chrono::round (ties to even), including the last half second.
++  return seconds <= whole + (rest > 500 || (rest == 500 && whole % 2 != 0));
++}
++
++// A timestamp alone is redundant with the second line. Keep titles that
++// happen to start with it, including those with a fractional timestamp.
++constexpr bool IsChapterTimestamp(std::string_view name, std::string_view time)
++{
++  if (!name.starts_with(time))
++    return false;
++
++  name.remove_prefix(time.size());
++  const auto last = name.find_last_not_of(" \t\r\n");
++  if (last == std::string_view::npos)
++    return true;
++
++  return last > 0 && (name.front() == '.' || name.front() == ',') &&
++         name.substr(1, last).find_first_not_of("0123456789") == std::string_view::npos;
++}
++} // namespace KODI::VIDEO
+diff --git a/xbmc/video/dialogs/GUIDialogVideoBookmarks.cpp b/xbmc/video/dialogs/GUIDialogVideoBookmarks.cpp
+index a460ced7efefdf5678aa0ca3e2e22a30d2baace4..9cd4aefa2e8b55b2c7c6f35bb107f80772426ce6 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoBookmarks.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoBookmarks.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "GUIDialogVideoBookmarks.h"
+ 
++#include "ChapterLabel.h"
+ #include "FileItem.h"
+ #include "FileItemList.h"
+ #include "ServiceBroker.h"
+@@ -15,6 +16,9 @@
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "application/ApplicationStackHelper.h"
++#include "cores/DataCacheCore.h"
++#include "cores/EpisodeTimeline.h"
+ #include "dialogs/GUIDialogContextMenu.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "guilib/GUIComponent.h"
+@@ -45,6 +49,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <mutex>
+ #include <string>
+ #include <vector>
+@@ -57,6 +62,27 @@
+ 
+ using namespace KODI::VIDEO;
+ 
++namespace
++{
++std::shared_ptr<const EDL::EpisodeTimeline> EpisodeTimes()
++{
++  const auto times = CServiceBroker::GetDataCacheCore().GetEpisodeTimeline();
++  if (!times)
++    return {};
++  const auto& playing = g_application.CurrentFileItem();
++  if (playing.IsStack() || !playing.HasVideoInfoTag() ||
++      !times->Matches(playing.GetVideoInfoTag()->m_iFileId))
++    return {};
++  const auto stack = CServiceBroker::GetAppComponents().GetComponent<CApplicationStackHelper>();
++  return stack && stack->IsPlayingStack() ? nullptr : times;
++}
++
++double Seconds(std::chrono::milliseconds time)
++{
++  return std::chrono::duration<double>{time}.count();
++}
++} // namespace
++
+ CGUIDialogVideoBookmarks::CGUIDialogVideoBookmarks()
+   : CGUIDialog(WINDOW_DIALOG_VIDEO_BOOKMARKS, "VideoOSDBookmarks.xml")
+ {
+@@ -250,6 +276,7 @@ void CGUIDialogVideoBookmarks::OnRefreshList()
+     }
+   }
+ 
++  const auto times = EpisodeTimes();
+   std::vector<CFileItemPtr> items;
+ 
+   std::unique_lock lock(m_refreshSection);
+@@ -272,7 +299,13 @@ void CGUIDialogVideoBookmarks::OnRefreshList()
+         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(299), i + 1)));
+     item->SetLabel2(bookmarkTime);
+     item->SetArt("thumb", m_bookmarks[i].thumbNailImage);
+-    item->SetProperty("resumepoint", m_bookmarks[i].timeInSeconds);
++    double position = m_bookmarks[i].timeInSeconds;
++    if (m_bookmarks[i].type == CBookmark::EPISODE && times)
++    {
++      const auto mark = EDL::EpisodePosition(position);
++      position = mark ? Seconds(times->InPlayer(*mark)) : 0.0;
++    }
++    item->SetProperty("resumepoint", position);
+     item->SetProperty("playerstate", m_bookmarks[i].playerState);
+     item->SetProperty("isbookmark", "true");
+     item->SetProperty("bookmark", i);
+@@ -282,16 +315,20 @@ void CGUIDialogVideoBookmarks::OnRefreshList()
+   // add chapters if around
+   const auto& components = CServiceBroker::GetAppComponents();
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+-  for (int i = 1; i <= appPlayer->GetChapterCount(); ++i)
++  const auto endMs = appPlayer->GetTotalTime() > 0 ? appPlayer->GetMaxTime() : 0;
++  const int count = appPlayer->GetChapterCount();
++  for (int i = 1; i <= count; ++i)
+   {
++    const int64_t pos = appPlayer->GetChapterPos(i);
++    if (!IsChapterInRange(pos, endMs))
++      continue;
++
+     std::string chapterName;
+     appPlayer->GetChapterName(chapterName, i);
+-
+-    int64_t pos = appPlayer->GetChapterPos(i);
+     std::string time = StringUtils::SecondsToTimeString((long) pos, TIME_FORMAT_HH_MM_SS);
+ 
+     if (chapterName.empty() ||
+-        StringUtils::StartsWithNoCase(chapterName, time) ||
++        IsChapterTimestamp(chapterName, time) ||
+         StringUtils::IsNaturalNumber(chapterName))
+       chapterName = StringUtils::Format(
+           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(25010), i);
+@@ -302,9 +339,18 @@ void CGUIDialogVideoBookmarks::OnRefreshList()
+     if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+             CSettings::SETTING_MYVIDEOS_EXTRACTCHAPTERTHUMBS))
+     {
+-      auto chapterPath = IMAGE_FILES::CImageFileURL::FromFile(m_filePath, "video");
+-      chapterPath.AddOption("chapter", std::to_string(i));
+-      item->SetArt("thumb", chapterPath.ToCacheKey());
++      const auto window = appPlayer->GetChapterThumbnailWindow(i);
++      if (!window || window->IsValid())
++      {
++        auto chapterPath = IMAGE_FILES::CImageFileURL::FromFile(m_filePath, "video");
++        chapterPath.AddOption("chapter", std::to_string(i));
++        if (window)
++        {
++          chapterPath.AddOption("chapterms", std::to_string(window->start.count()));
++          chapterPath.AddOption("chapterendms", std::to_string(window->end.count()));
++        }
++        item->SetArt("thumb", chapterPath.ToCacheKey());
++      }
+     }
+ 
+     item->SetProperty("chapter", i);
+@@ -313,8 +359,8 @@ void CGUIDialogVideoBookmarks::OnRefreshList()
+     items.push_back(item);
+   }
+ 
+-  // sort items by resume point
+-  std::sort(items.begin(), items.end(), [](const CFileItemPtr &item1, const CFileItemPtr &item2) {
++  // A cut can collapse several episode starts to the same point.
++  std::stable_sort(items.begin(), items.end(), [](const auto& item1, const auto& item2) {
+     return item1->GetProperty("resumepoint").asDouble() < item2->GetProperty("resumepoint").asDouble();
+   });
+ 
+@@ -384,8 +430,31 @@ void CGUIDialogVideoBookmarks::GotoBookmark(int item)
+   int chapter = static_cast<int>(fileItem->GetProperty("chapter").asInteger());
+   if (chapter <= 0)
+   {
+-    appPlayer->SetPlayerState(fileItem->GetProperty("playerstate").asString());
+-    g_application.SeekTime(fileItem->GetProperty("resumepoint").asDouble());
++    const int index = ItemToBookmarkIndex(item);
++    const bool episode = index >= 0 && m_bookmarks[index].type == CBookmark::EPISODE;
++    if (episode && m_filePath != g_application.CurrentFileItem().GetDynPath())
++      return;
++
++    const auto times = episode ? EpisodeTimes() : nullptr;
++    // Restore the saved player state as usual. Send the source position
++    // directly so a cut is not applied twice when seeking to the mark.
++    if (times)
++    {
++      const auto mark = EDL::EpisodePosition(m_bookmarks[index].timeInSeconds);
++      if (!mark || !appPlayer->IsPlaying() || !appPlayer->CanSeek())
++        return;
++      const auto target = times->Seek(*mark);
++      if (!target)
++        return;
++      appPlayer->SetPlayerState(m_bookmarks[index].playerState);
++      appPlayer->SeekEpisode(times->InPlayer(*target).count(), target->count());
++    }
++    else
++    {
++      appPlayer->SetPlayerState(fileItem->GetProperty("playerstate").asString());
++      g_application.SeekTime(episode ? m_bookmarks[index].timeInSeconds
++                                     : fileItem->GetProperty("resumepoint").asDouble());
++    }
+   }
+   else
+     appPlayer->SeekChapter(chapter);
+@@ -410,8 +479,20 @@ void CGUIDialogVideoBookmarks::ClearBookmarks()
+ bool CGUIDialogVideoBookmarks::AddBookmark(CVideoInfoTag* tag)
+ {
+   CBookmark bookmark;
+-  bookmark.timeInSeconds = (int)g_application.GetTime();
+-  bookmark.totalTimeInSeconds = (int)g_application.GetTotalTime();
++  const double playerTime = g_application.GetTime();
++  bookmark.timeInSeconds = std::trunc(playerTime);
++  bookmark.totalTimeInSeconds = std::trunc(g_application.GetTotalTime());
++  if (tag)
++  {
++    const auto mark = EDL::EpisodePosition(playerTime);
++    if (!mark)
++      return false;
++
++    const auto times = EpisodeTimes();
++    bookmark.timeInSeconds = Seconds(times ? times->InFile(*mark) : *mark);
++    if (times && times->Length().count() > 0)
++      bookmark.totalTimeInSeconds = Seconds(times->Length());
++  }
+ 
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+@@ -482,15 +563,17 @@ bool CGUIDialogVideoBookmarks::AddBookmark(CVideoInfoTag* tag)
+   if (!captureService)
+     return false;
+ 
+-  // deterministic thumb path (file CRC + bookmark time), resolved here so the
++  // Separate episodes even at the same displayed time. Resolve the path here so the
+   // worker callback needs no g_application or profile access
+   const std::string dynPath{g_application.CurrentFileItem().GetDynPath()};
+   const std::shared_ptr<CProfileManager> profileManager =
+       CServiceBroker::GetSettingsComponent()->GetProfileManager();
+-  bookmark.thumbNailImage = URIUtils::AddFileToFolder(
+-      profileManager->GetBookmarksThumbFolder(),
+-      StringUtils::Format("{:08x}_{}.jpg", Crc32::ComputeFromLowerCase(dynPath),
+-                          (int)bookmark.timeInSeconds));
++  const auto fileKey = Crc32::ComputeFromLowerCase(dynPath);
++  const auto thumb = tag ? StringUtils::Format("{:08x}_e{}.jpg", fileKey, tag->m_iDbId)
++                         : StringUtils::Format("{:08x}_{}.jpg", fileKey,
++                                               static_cast<int64_t>(playerTime));
++  bookmark.thumbNailImage =
++      URIUtils::AddFileToFolder(profileManager->GetBookmarksThumbFolder(), thumb);
+ 
+   // player OSD markers are an in-memory player update; done on this thread so
+   // the marker shows at once and the worker touches no player state
+@@ -581,7 +664,8 @@ bool CGUIDialogVideoBookmarks::AddEpisodeBookmark()
+   if (!videoDatabase.Open())
+     return false;
+ 
+-  videoDatabase.GetEpisodesByFile(g_application.CurrentFileItem().GetDynPath(), episodes);
++  const std::string source = g_application.CurrentFileItem().GetDynPath();
++  videoDatabase.GetEpisodesByFile(source, episodes);
+   videoDatabase.Close();
+   if (!episodes.empty())
+   {
+@@ -597,11 +681,9 @@ bool CGUIDialogVideoBookmarks::AddEpisodeBookmark()
+     }
+ 
+     int pressed = CGUIDialogContextMenu::ShowAndGetChoice(choices);
+-    if (pressed >= 0)
+-    {
+-      AddBookmark(&episodes[pressed]);
+-      return true;
+-    }
++    if (pressed >= 0 && static_cast<size_t>(pressed) < episodes.size() &&
++        source == g_application.CurrentFileItem().GetDynPath())
++      return AddBookmark(&episodes[pressed]);
+   }
+   return false;
+ }
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index e8c2b4f0eb7b6eabd4cfbdda417dbcfb84358bdf..c3f88cfd84bea4c2ee77e89e13c55a861a18189c 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -506,6 +506,24 @@ TEST_F(TestVideoDatabase, UpdateStoresOrientationAndCenterMixLevel)
+   EXPECT_EQ(3, stored.m_CenterMixLevel);
+ }
+ 
++TEST_F(TestVideoDatabase, MissingFileCannotSupplyMarksFromAnotherEpisode)
++{
++  const int show{AddTvShow("/series/steps/")};
++  ASSERT_GT(show, 0);
++  const std::string path{"/series/steps/first.mkv"};
++  ASSERT_GT(AddEpisode(show, path, 1), 0);
++  const int match{m_db.AddFile(path)};
++  const int missing{m_db.AddFile("/series/steps/other.mkv")};
++  ASSERT_GT(match, 0);
++  ASSERT_GT(missing, 0);
++  EpisodeFileMap episodes;
++  ASSERT_TRUE(m_db.GetEpisodeMap(show, episodes, match));
++  ASSERT_EQ(1u, episodes.size());
++  episodes.clear();
++  ASSERT_TRUE(m_db.GetEpisodeMap(show, episodes, missing));
++  EXPECT_TRUE(episodes.empty());
++}
++
+ TEST_F(TestVideoDatabase, AnEpisodeWithTwoVideoStreamsIsMappedOnce)
+ {
+   // Two episodes whose files each have two video streams, as a Dolby Vision stream with HDR10+ is

@@ -396,7 +396,7 @@ TEST_F(SelectedRate, ReceiverAndLimitChangeDuringPcm)
     CheckPlayed(since, rate, 2, false);
   };
   rates = HISENSE;
-  m_ae->EldChange(false);
+  m_ae->EldChange(false, false);
   ASSERT_NO_FATAL_FAILURE(check(48000));
   s->SetBool(CSettings::SETTING_AUDIOOUTPUT_HADESPCMLIMIT, false);
   m_ae->OnSettingsChange();
@@ -405,7 +405,7 @@ TEST_F(SelectedRate, ReceiverAndLimitChangeDuringPcm)
   m_ae->OnSettingsChange();
   ASSERT_NO_FATAL_FAILURE(check(48000));
   rates = 0x7f;
-  m_ae->EldChange(false);
+  m_ae->EldChange(false, false);
   ASSERT_NO_FATAL_FAILURE(check(176400));
 }
 
@@ -541,7 +541,7 @@ TEST_F(AllPcm, ReceiverChangesWithoutAnyChangeInAggregateCapabilities)
   auto change = [&](Profile next, unsigned int rate)
   {
     profile = next;
-    m_ae->EldChange(false);
+    m_ae->EldChange(false, false);
     // While away the expected rate is unchanged. Still require a new listing.
     ASSERT_TRUE(WaitFor([&] { return listed == next && Opened().m_sampleRate == rate; }, 4000));
     const double since = NowMs();
@@ -591,6 +591,38 @@ TEST_F(Surround16, WideStereoDoesNotPromoteSixChannelsTo24Bits)
   }
   EXPECT_GT(frames, 4800u);
   EXPECT_EQ(AE_FMT_S16NE, f.m_dataFormat);
+}
+
+// What the information of the player says of a stream: its own bits, not those of the words that
+// the decoder gives.
+TEST(StreamBits, AreThoseOfTheStream)
+{
+  EXPECT_EQ(24, SourceBits(true, 24, 32)); // TrueHD, DTS-HD MA, FLAC of 24 bits
+  EXPECT_EQ(16, SourceBits(true, 16, 32)); // the same in 16
+  EXPECT_EQ(16, SourceBits(true, 0, 16)); // the decoder says nothing: whole numbers of 16
+  EXPECT_EQ(0, SourceBits(true, 0, 0)); // DSD, given in floating point
+  EXPECT_EQ(0, SourceBits(false, 0, 0)); // Dolby Digital, AAC
+  EXPECT_EQ(0, SourceBits(false, 24, 32)); // a lossy stream has none, whatever its decoder says
+}
+
+// ... and a compressed sound has none, though the container or the decoder says a number: a Matroska
+// file says 32 of a Dolby Digital+ track, and the decoder of MP3 gives words of 32.
+TEST(StreamBits, OnlyOfACodecThatKeepsSamples)
+{
+  for (const auto id : {AV_CODEC_ID_TRUEHD, AV_CODEC_ID_MLP, AV_CODEC_ID_FLAC, AV_CODEC_ID_ALAC, AV_CODEC_ID_DTS,
+                        AV_CODEC_ID_PCM_S16LE, AV_CODEC_ID_PCM_BLURAY, AV_CODEC_ID_NONE})
+    EXPECT_TRUE(KeepsSamples(id)) << id;
+  for (const auto id : {AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3, AV_CODEC_ID_AAC, AV_CODEC_ID_MP3, AV_CODEC_ID_OPUS,
+                        AV_CODEC_ID_VORBIS})
+    EXPECT_FALSE(KeepsSamples(id)) << id;
+  // DSD comes as other samples than its own, of one bit, and FFmpeg counts them by eight: no number to tell
+  for (const auto id : {AV_CODEC_ID_DSD_LSBF, AV_CODEC_ID_DSD_MSBF, AV_CODEC_ID_DSD_LSBF_PLANAR,
+                        AV_CODEC_ID_DSD_MSBF_PLANAR})
+  {
+    EXPECT_FALSE(KeepsSamples(id)) << id;
+    EXPECT_EQ(8, av_get_bits_per_sample(id)) << id;
+    EXPECT_EQ(0, SourceBits(KeepsSamples(id), av_get_bits_per_sample(id), 0)) << id;
+  }
 }
 
 // Audio of the same rate and layout can come from two different sources.
@@ -757,11 +789,11 @@ TEST_F(DividedPcm, LinkWithout176Uses88ThenFallsBackAfterAReceiverChange)
   profile = Profile::LIMITED_LINK;
   SetPreference(3);
   Select(AE_CONFIG_AUTO, AE_CH_LAYOUT_5_1);
-  m_ae->EldChange(false);
+  m_ae->EldChange(false, false);
   ASSERT_TRUE(WaitFor([&] { return listed == Profile::LIMITED_LINK; }, 4000));
   Play(AV_CODEC_ID_DSD_LSBF, 88200);
   profile = Profile::BOTH;
-  m_ae->EldChange(false);
+  m_ae->EldChange(false, false);
   ASSERT_TRUE(WaitFor([&] { return listed == Profile::BOTH; }, 4000));
   Play(AV_CODEC_ID_PCM_F32LE, 48000);
 }
@@ -930,4 +962,76 @@ TEST_F(DividedPcm, ASharedOutputStaysAtOneRateDuringACrossfade)
   EXPECT_GT(first, 8820u);
   EXPECT_GT(mixed, 8820u);
   EXPECT_GT(last, 8820u);
+}
+
+// A crossover on an absent speaker must not change the HDMI layout or
+// exclude the stereo rates in the display's PCM profile.
+TEST_F(DividedPcm, StereoWithSurroundCrossovers)
+{
+  using namespace AE::SPEAKERS;
+  SetPreference(3);
+  Select(AE_CONFIG_MATCH, AE_CH_LAYOUT_7_1);
+  auto& control = m_ae->Speakers();
+  for (const auto group : {Group::COUNT, Group::CENTRE, Group::SIDE, Group::BACK, Group::FRONT})
+  {
+    SCOPED_TRACE(static_cast<int>(group));
+    SpeakerSet set;
+    if (group != Group::COUNT)
+      set.cuts[static_cast<size_t>(group)] = 80;
+    if (group == Group::COUNT)
+    {
+      ASSERT_TRUE(control.Set(control.Get().session, {}));
+    }
+    else
+    {
+      ASSERT_TRUE(control.Set(control.Get().session,
+                              {std::make_shared<const SpeakerSet>(set), true}));
+    }
+    m_ae->OnSettingsChange();
+    Device::Get().Clear();
+    const auto codec = group == Group::SIDE ? AV_CODEC_ID_PCM_S24LE : AV_CODEC_ID_DSD_LSBF_PLANAR;
+    ASSERT_NO_FATAL_FAILURE(Pcm(352800, 600, AE_CH_LAYOUT_2_0, PcmSourceForRate(codec, 352800)));
+    const bool sub = group == Group::FRONT;
+    const auto output = Opened();
+    EXPECT_EQ(176400u, output.m_sampleRate);
+    EXPECT_EQ(sub ? 3u : 2u, output.m_channelLayout.Count());
+    EXPECT_EQ(sub, output.m_channelLayout.HasChannel(AE_CH_LFE));
+    const auto mix = control.Get().output;
+    ASSERT_TRUE(mix);
+    EXPECT_EQ(sub ? 3u : 2u, mix->speakers.size());
+    EXPECT_EQ(AE_CH_FL, mix->speakers.at(0));
+    EXPECT_EQ(AE_CH_FR, mix->speakers.at(1));
+    if (sub)
+      EXPECT_EQ(AE_CH_LFE, mix->speakers.at(2));
+    EXPECT_TRUE(Heard());
+    m_stream->Flush();
+    m_stream.reset();
+  }
+  ASSERT_TRUE(control.Set(control.Get().session, {}));
+  m_ae->OnSettingsChange();
+}
+
+TEST_F(PcmProfile, SurroundCrossoverKeepsTheStereoRate)
+{
+  AE::SPEAKERS::SpeakerSet set;
+  set.cuts[static_cast<size_t>(AE::SPEAKERS::Group::CENTRE)] = 80;
+  auto& control = m_ae->Speakers();
+  ASSERT_TRUE(control.Set(control.Get().session,
+                          {std::make_shared<const AE::SPEAKERS::SpeakerSet>(set), true}));
+  Select(AE_CONFIG_MATCH, AE_CH_LAYOUT_5_1);
+
+  // Only stereo can go above 48 kHz. The center crossover should be
+  // active with 5.0, then inactive for a stereo track on the same output.
+  ASSERT_NO_FATAL_FAILURE(Pcm(48000, 600, AE_CH_LAYOUT_5_0));
+  EXPECT_TRUE(Opened().m_channelLayout.HasChannel(AE_CH_LFE));
+  EXPECT_EQ(6u, Opened().m_channelLayout.Count());
+  m_stream->Drain(true);
+  m_stream.reset();
+  ASSERT_NO_FATAL_FAILURE(Pcm(176400, 600, AE_CH_LAYOUT_2_0));
+  EXPECT_EQ(176400u, Opened().m_sampleRate);
+  EXPECT_EQ(2u, Opened().m_channelLayout.Count());
+  EXPECT_FALSE(Opened().m_channelLayout.HasChannel(AE_CH_LFE));
+  EXPECT_TRUE(Heard());
+  ASSERT_TRUE(control.Set(control.Get().session, {}));
+  m_ae->OnSettingsChange();
 }

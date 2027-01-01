@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:58:49 +0000
+Subject: [PATCH] VideoPlayer: show Dolby Vision a frame ahead before the
+ controls need it
+
+On some integrated GPUs, pictures were skipped the first time that the
+controls opened over Dolby Vision. The need for a frame ahead is now
+measured in the first second of the film and remembered for the next
+one. With an audio offset that sets the sound later than the picture, an
+accurate jump no longer leaves out the pictures of that offset.
+---
+ system/settings/settings.xml                  | 17 ++++++
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |  1 +
+ xbmc/cores/VideoPlayer/DVDMessage.h           |  2 +
+ xbmc/cores/VideoPlayer/SoundDelay.h           | 52 +++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 31 ++++++----
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  3 +-
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/Settings.h                      |  4 ++
+ xbmc/windowing/gbm/DVAhead.h                  | 58 +++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 58 ++++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  6 ++
+ 11 files changed, 221 insertions(+), 12 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/SoundDelay.h
+
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index a4dcbb99ee14256ddba9217b3f208fd55a82d76d..2293b7606432dedf61954681e28aa327bf2050d8 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6228,6 +6228,23 @@
+         </constraints>
+         <control type="edit" format="string" />
+       </setting>
++      <!-- Hades: where Dolby Vision frames are presented a frame ahead from the first one, kept (see
++           CDVAhead::Kept()) -->
++      <setting id="videoscreen.hadesdvaheadkept" type="string">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <visible>false</visible>
++        <level>4</level>
++        <default></default>
++        <constraints>
++          <allowempty>true</allowempty>
++        </constraints>
++        <control type="edit" format="string" />
++      </setting>
+       <!-- Hades: the measured display latency, kept (see CLatencyMemory) -->
+       <setting id="videoscreen.hadeslatency" type="string">
+         <requirement>
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 292400bb07c2022bfa520e84745274bbe3de233c..e300de1d62b1fd41207ce0fc6412f73774dbeb48 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -92,6 +92,7 @@ set(HEADERS AudioResync.h
+             PlayFromPicture.h
+             RepeatedField.h
+             SeekLeftOut.h
++            SoundDelay.h
+             SourceRate.h
+             StereoEyeSize.h
+             SubtitleFileTime.h
+diff --git a/xbmc/cores/VideoPlayer/DVDMessage.h b/xbmc/cores/VideoPlayer/DVDMessage.h
+index a5ab53146b0db2dc9a3fad667341bcb63a47d65d..e5f74f553c350e8afb50076383128e572fa3467a 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessage.h
++++ b/xbmc/cores/VideoPlayer/DVDMessage.h
+@@ -242,6 +242,7 @@ public:
+     bool trickplay = false;
+     bool audioResync = false; //!< Log the reason only if this request is handled.
+     int8_t resyncVideoLevel = -1; //!< Video queue percentage at the decision, if sampled.
++    bool overCut = false; //!< Hades: it leaves out a cut or a commercial break (FirstSound())
+   };
+ 
+   explicit CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode) : CDVDMsg(PLAYER_SEEK),
+@@ -269,6 +270,7 @@ public:
+   bool GetTrickPlay() { return m_mode.trickplay; }
+   bool GetSync() { return m_mode.sync; }
+   bool IsAudioResync() const { return m_mode.audioResync; }
++  bool IsOverCut() const { return m_mode.overCut; }
+   int8_t GetResyncVideoLevel() const { return m_mode.resyncVideoLevel; }
+ 
+ private:
+diff --git a/xbmc/cores/VideoPlayer/SoundDelay.h b/xbmc/cores/VideoPlayer/SoundDelay.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f579f257bcaae3696e582f2f0b74407be3bd9b2
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SoundDelay.h
+@@ -0,0 +1,52 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++namespace KODI::VIDEOPLAYER
++{
++
++/*!
++ * \brief Where the picture and the sound start after a jump, with the sound set later than the picture
++ *
++ * The clock of the player is the one of the sound: with the sound set d later, the picture of a time is on
++ * the screen d before the clock reaches that time (the delay of the render manager is then -d). An accurate
++ * jump to T read both from T on, and its clock started at T: the pictures of the first d were due already
++ * and were left out (at 200 ms, five of a film). So the clock starts at T - d, and the sound is taken from
++ * there: what was heard with that picture is what is heard with it now. Where nothing is read before T (its
++ * picture is the first of what the source sends) the sound starts in its time, d after the picture.
++ *
++ * With the sound set sooner than the picture nothing is left out, and all of this is 0.
++ */
++
++//! How much later than the picture the sound is (0 where it is not), in the unit of the player's times,
++//! of the delay of the picture in ms (CRenderManager::GetDelay())
++constexpr double SoundLater(int pictureDelayMs)
++{
++  return pictureDelayMs < 0 ? DVD_MSEC_TO_TIME(-static_cast<double>(pictureDelayMs)) : 0.0;
++}
++
++//! The clock with which a picture is on the screen
++constexpr double PictureClock(double pts, int pictureDelayMs)
++{
++  return pts == DVD_NOPTS_VALUE ? pts : pts - SoundLater(pictureDelayMs);
++}
++
++/*!
++ * \brief The first sound wanted after a jump to that picture
++ * \param overCut the jump leaves out a part of the video that is not to be shown (a cut, a commercial
++ *        break): nothing of it is to be heard either
++ */
++constexpr double FirstSound(double pts, int pictureDelayMs, bool overCut)
++{
++  return overCut ? pts : PictureClock(pts, pictureDelayMs);
++}
++
++} // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 5e9f35e5f4f86310da98d629b101b7d147c287d9..c54fa324ebced47e2a966db5cf608d5595bee4bc 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -40,6 +40,7 @@
+ #include "FileItem.h"
+ #include "LangInfo.h"
+ #include "ServiceBroker.h"
++#include "SoundDelay.h"
+ #include "SubtitleFileTime.h"
+ #include "SubtitleSpeech/SubtitleSpeechSync.h"
+ #include "URL.h"
+@@ -4246,6 +4247,10 @@ void CVideoPlayer::HandlePlaySpeed()
+     else if (video && audio && !deferNoPts)
+     {
+       double clock = 0;
++      // Hades: the clock with which the first picture is on the screen, not its time: with the sound set
++      // later than the picture, the pictures of that long were left out here (SoundDelay.h)
++      const double videoStart =
++          KODI::VIDEOPLAYER::PictureClock(m_CurrentVideo.starttime, m_renderManager.GetDelay());
+       if (m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC)
+         CLog::Log(LOGDEBUG, "VideoPlayer::Sync - Audio - pts: {:f}, cache: {:f}, totalcache: {:f}",
+                   m_CurrentAudio.starttime, m_CurrentAudio.cachetime, m_CurrentAudio.cachetotal);
+@@ -4256,7 +4261,7 @@ void CVideoPlayer::HandlePlaySpeed()
+       if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && m_CurrentVideo.packets > 0 &&
+           m_playSpeed == DVD_PLAYSPEED_PAUSE)
+       {
+-        clock = m_CurrentVideo.starttime;
++        clock = videoStart;
+       }
+       else if (m_CurrentAudio.starttime != DVD_NOPTS_VALUE && m_CurrentAudio.packets > 0)
+       {
+@@ -4274,26 +4279,26 @@ void CVideoPlayer::HandlePlaySpeed()
+ 
+         if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && (m_CurrentVideo.packets > 0))
+         {
+-          if (m_CurrentVideo.starttime - m_CurrentVideo.cachetotal < clock)
++          if (videoStart - m_CurrentVideo.cachetotal < clock)
+           {
+-            clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
++            clock = videoStart - m_CurrentVideo.cachetotal;
+           }
+-          else if (m_CurrentVideo.starttime > m_CurrentAudio.starttime &&
++          else if (videoStart > m_CurrentAudio.starttime &&
+                    !m_pInputStream->IsRealtime())
+           {
+             const int audioLevel = m_VideoPlayerAudio->GetLevel();
+             const double audioTimeMs = m_messageQueueTimeSize * 1000.0 * audioLevel / 100.0;
+             const double maxAudioTime = clock + DVD_MSEC_TO_TIME(audioTimeMs);
+-            if ((m_CurrentVideo.starttime - m_CurrentVideo.cachetotal) > maxAudioTime)
++            if ((videoStart - m_CurrentVideo.cachetotal) > maxAudioTime)
+               clock = maxAudioTime;
+             else
+-              clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
++              clock = videoStart - m_CurrentVideo.cachetotal;
+           }
+         }
+       }
+       else if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && m_CurrentVideo.packets > 0)
+       {
+-        clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
++        clock = videoStart - m_CurrentVideo.cachetotal;
+       }
+ 
+       m_syncStartPtsWait.reset();
+@@ -4941,6 +4946,7 @@ void CVideoPlayer::QueueAutoSceneSkip(std::chrono::milliseconds seekTime)
+   mode.restore = false;
+   mode.trickplay = false;
+   mode.sync = true;
++  mode.overCut = true;
+   m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+ }
+ 
+@@ -5634,6 +5640,7 @@ void CVideoPlayer::HandleMessages()
+ 
+       bool accurate = msg.GetAccurate();
+       bool backward = msg.GetBackward();
++      bool overCut = msg.IsOverCut(); // (Hades)
+ 
+       // Skip a commercial break now, CheckAutoSceneSkip() would show a picture of it first.
+       if (m_SkipCommercials && m_playSpeed >= 0 && !msg.GetTrickPlay())
+@@ -5662,6 +5669,7 @@ void CVideoPlayer::HandleMessages()
+             time = static_cast<double>(seek.count());
+             accurate = true;
+             backward = true;
++            overCut = true;
+           }
+         }
+       }
+@@ -5714,7 +5722,7 @@ void CVideoPlayer::HandleMessages()
+         m_State.lastSeek = m_clock.GetAbsoluteClock();
+         trace.landedMs = DVD_TIME_TO_MSEC(start);
+ 
+-        FlushBuffers(start, accurate, msg.GetSync());
++        FlushBuffers(start, accurate, msg.GetSync(), overCut);
+       }
+       else if (m_pDemuxer)
+       {
+@@ -8428,7 +8436,7 @@ void CVideoPlayer::DeliverFoundSubtitles()
+               ended, m_subtitleSearch->LatestTarget() / DVD_TIME_BASE);
+ }
+ 
+-void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
++void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool overCut)
+ {
+   // Hades: the end of a file of the test patterns drains its decoder again after this
+   m_hadesStillsDrained = false;
+@@ -8478,7 +8486,10 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+   m_CurrentAudio.dts         = DVD_NOPTS_VALUE;
+   m_CurrentAudio.replaying = false;
+   m_CurrentAudio.replayBoundary.Clear();
+-  m_CurrentAudio.startpts    = startpts;
++  // Hades: where the sound is set later than the picture, what is heard with the first picture is of
++  // before it (SoundDelay.h)
++  m_CurrentAudio.startpts =
++      KODI::VIDEOPLAYER::FirstSound(startpts, m_renderManager.GetDelay(), overCut);
+   m_CurrentAudio.packets = 0;
+ 
+   m_CurrentVideo.dts         = DVD_NOPTS_VALUE;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 5e5a585561f51980befa0e1253bf363ad2c4d472..b572fe9eb9c7dca9c305ef203c1b0f7cb876b799 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -595,7 +595,8 @@ protected:
+   double GetQueueTime();
+   CacheInfo GetCachingTimes();
+ 
+-  void FlushBuffers(double pts, bool accurate, bool sync);
++  //! \param overCut Hades: what is jumped over is not to be heard (FirstSound())
++  void FlushBuffers(double pts, bool accurate, bool sync, bool overCut = false);
+   /*!
+    * \brief Hades: after a seek to target (the time the subtitles are looked up at), a search for
+    *        the text lines on screen there that are stored before where the demuxer reads again
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 5400d9a704813d764249e5da15be9c37694a166b..b9184c49e6b3b9c051c5a0893a05867c178299a1 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -648,6 +648,7 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     "videoscreen.hadesdvpath",
+     "videoscreen.hadesbandsfit",
+     "videoscreen.hadeslatency",
++    "videoscreen.hadesdvaheadkept",
+     "videoscreen.hadesdvfromhdr10plus",
+     "subtitles.hadesinbars",
+     "subtitles.hadesinpicture",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index c0289eeea63e78ec1f69ed67326550f7dd4e653f..282e7080ef30e20a5ba0a83502c0ac9dbe0e80e6 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -727,6 +727,10 @@ public:
+   //! chosen, as measured with each GPU, driver and build, display mode and way of presenting (see
+   //! CLatencyMemory). Emptied, it is measured again.
+   static constexpr auto SETTING_VIDEOSCREEN_HADESLATENCY = "videoscreen.hadeslatency";
++  //! Not shown: the display modes where Dolby Vision frames are presented a frame ahead from the
++  //! first one, as found with each GPU, driver and build (see CDVAhead::Kept(); the text of
++  //! CLatencyMemory). Emptied, it is found again.
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVAHEADKEPT = "videoscreen.hadesdvaheadkept";
+   //! Not shown: the boolean that videoscreen.hadesdvstepmode took over, kept for earlier builds
+   //! (on for every mode but "never")
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSTEPDOWN = "videoscreen.hadesdvstepdown";
+diff --git a/xbmc/windowing/gbm/DVAhead.h b/xbmc/windowing/gbm/DVAhead.h
+index b82eaaff3b7d251debab967d6489c168e4b3617e..58958cca0b1f42b377bbd1c9da4eb90b71946083 100644
+--- a/xbmc/windowing/gbm/DVAhead.h
++++ b/xbmc/windowing/gbm/DVAhead.h
+@@ -99,6 +99,19 @@ namespace GBM
+  * frames without them take: the GUI, a refresh later that way, is over the picture only in the
+  * former. And they call for it as soon as a quarter of a second's worth of them missed their
+  * refresh (PresentedOver()), not when their average is known.
++ *
++ * Hades: those first refreshes were missed all the same, once each time that Kodi started: on the
++ * UHD Graphics of a Core i5-12450H a profile 7 film took 12.9 ms of its 41.7, and with the first
++ * controls over it 6 pictures were skipped in 1.5 s, and none in the film after them. Two things
++ * tell it before. The frames without anything over them: an average of them that takes OVER_LIKELY of
++ * the refresh or more calls for it then, with nothing over the picture yet (OverLikely()): the change
++ * of way is made in a quiet moment, and the first frame with something over it, the slowest of all
++ * (36 ms there, with the clocks of the GPU still low), has its two periods. Called for only as that
++ * frame came, one picture was still skipped. As nothing was measured of such frames then, an average
++ * of light ones does not end it. And what the sessions before saw: what still calls for it when a
++ * video ends is kept for that GPU, driver, build and display mode by the window system, and told at
++ * the start of the next output (Remembered()), which then has no change of way in it at all. (A GPU
++ * with time to spare is at 2 to 6 ms: nothing changes there.)
+  */
+ class CDVAhead
+ {
+@@ -188,8 +201,18 @@ public:
+         return Change::NONE;
+       m_needed = true;
+       m_neededPeriod = periodMs;
++      m_overLikely = false;
+       return byOver || Recovering(periodMs) ? Change::NONE : Change::NEEDED;
+     }
++    // Hades: frames with nothing over them that say what the ones with something will take (OverLikely())
++    if (!over && !aside && !m_missesOnly && !byOver && m_average >= OVER_LIKELY * periodMs)
++    {
++      Remembered(periodMs);
++      if (byTime || byMisses)
++        return Change::NONE;
++      m_overLikely = true;
++      return Recovering(periodMs) ? Change::NONE : Change::NEEDED;
++    }
+     if ((byTime || byOver) && !aside && m_average <= LIGHT * periodMs)
+     {
+       if (byTime)
+@@ -227,12 +250,41 @@ public:
+     if (!late || m_overLast < runs * QUICK_LATE || Needed(periodMs))
+       return Change::NONE;
+     m_overLate = 0;
++    m_overLikely = false;
+     if (m_overBursts < OVER_BURSTS)
+       ++m_overBursts;
+     OverCalls(periodMs);
+     return Recovering(periodMs) ? Change::NONE : Change::NEEDED;
+   }
+ 
++  /*!
++   * \brief Hades: frames at this refresh rate are known to call for frames ahead, from the sessions
++   *        before with this GPU, driver and build (Kept()), or by OverLikely(). As with what was seen
++   *        twice, an average of light frames does not end it.
++   */
++  void Remembered(double periodMs)
++  {
++    if (!(periodMs > 0.0))
++      return;
++    m_overLate = 0;
++    OverCalls(periodMs);
++    m_overBursts = OVER_BURSTS;
++  }
++
++  //! Hades: what Measured() called for it with was an average of frames with nothing over them, which take
++  //! enough of the refresh for the ones with something to miss it, before any does, for the log
++  bool OverLikely() const { return m_overLikely; }
++
++  //! Hades: what is worth keeping for the next sessions: the GPU time of the frames calls for it at
++  //! this rate, or frames with something drawn over the picture do (not the refreshes missed by the
++  //! others, which something else on that evening can have made)
++  bool Kept(double periodMs) const
++  {
++    return !Off() && periodMs > 0.0 &&
++           ((!m_missesOnly && m_needed && SamePeriod(periodMs, m_neededPeriod)) ||
++            OverCallsForIt(periodMs));
++  }
++
+   //! Hades: the frames that missed their refresh when PresentedOver() was last told of one, and of
+   //! how many, for the log
+   unsigned int OverMissed() const { return m_overLast; }
+@@ -671,6 +723,11 @@ public:
+   //! Hades: PresentedOver(): the times that it called for frames ahead from which an average of
+   //! light frames no longer ends that
+   static constexpr unsigned int OVER_BURSTS = 2;
++  //! Hades: OverLikely(): the part of the refresh period that the frames without anything over them
++  //! take, from which the ones with something will miss it: what is drawn over the picture, and its
++  //! packing, cost as much again and more on the GPUs seen (12.9 and 14 ms of 41.7 without, and 30
++  //! to 46 with)
++  static constexpr double OVER_LIKELY = 0.25;
+ 
+ private:
+ 
+@@ -679,6 +736,7 @@ private:
+   double m_overPeriod = 0.0;
+   unsigned int m_overLast = 0;
+   unsigned int m_overBursts = 0;
++  bool m_overLikely = false; //!< OverLikely()
+   bool m_overNeeded = false;
+   double m_overNeededPeriod = 0.0;
+   double m_returnPeriod = 0.0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index cedcabbe7c71a9f49e5d521afeb224bc1d23fcf9..d43af184d0ed962d0201f24efa3bb0607bd25ad2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -17715,8 +17715,16 @@ void CWinSystemGbmGLESContext::DVGpuTimerCollect()
+       if (!gui)
+         m_dvAhead.TimedWithoutGui(ms, period);
+       const auto change = m_dvAhead.Measured(ms, period, gui != 0 && !timer.upscaled);
+-      if (change != CDVAhead::Change::NONE && m_dvAheadModeRead &&
++      if (change == CDVAhead::Change::NEEDED && m_dvAhead.OverLikely() && m_dvAheadModeRead &&
+           m_dvAheadMode == CDVAhead::Mode::NEEDED)
++        CLog::Log(LOGINFO,
++                  "DVBridge: the frames take {:.1f} ms of GPU time on average with nothing drawn over "
++                  "them (fidelity step-down level {}), of the {:.1f} ms of a refresh: with the "
++                  "controls or a menu over them they would miss it, so presenting them a frame ahead "
++                  "is called for from now on",
++                  m_dvAhead.Average(), timer.step, period);
++      else if (change != CDVAhead::Change::NONE && m_dvAheadModeRead &&
++               m_dvAheadMode == CDVAhead::Mode::NEEDED)
+         CLog::Log(LOGINFO,
+                   "DVBridge: the frames take {:.1f} ms of GPU time on average (fidelity step-down "
+                   "level {}), of the {:.1f} ms of a refresh: presenting them a frame ahead is {} "
+@@ -17877,6 +17885,21 @@ bool CWinSystemGbmGLESContext::DVAheadWanted()
+                 "measured), not because of the time that the GPU takes for them: the way that "
+                 "waits is the one tried on NVIDIA (advancedsettings.xml: dvaheadalways asks for "
+                 "frames ahead always)");
++    // Hades: where the sessions before found that they are needed, with this GPU, driver and build at
++    // this display mode, they are there from the first frame (CDVAhead::Remembered())
++    const double period = DVRefreshPeriodMs();
++    int kept = 0;
++    if (m_dvAheadMode == CDVAhead::Mode::NEEDED && period > 0.0 && !m_dvAhead.Needed(period) &&
++        CLatencyMemory::Get(AheadMemory(), MeasuredName(CMeasuredLatency::Way::AHEAD), kept) &&
++        kept == 1)
++    {
++      m_dvAhead.Remembered(period);
++      CLog::Log(LOGINFO,
++                "DVBridge: the frames are presented a frame ahead from the start: earlier videos "
++                "needed it at {}, with this GPU, driver and build",
++                MeasuredWhere(CMeasuredLatency::Way::WAITING).substr(
++                    0, MeasuredWhere(CMeasuredLatency::Way::WAITING).find(',')));
++    }
+   }
+   return m_dvAhead.Wanted(m_dvAheadMode, DVRefreshPeriodMs());
+ #else
+@@ -18082,6 +18105,38 @@ const std::string& CWinSystemGbmGLESContext::LatencyMemory()
+   return m_latencyMemory;
+ }
+ 
++const std::string& CWinSystemGbmGLESContext::AheadMemory()
++{
++  if (!m_dvAheadMemoryRead)
++  {
++    m_dvAheadMemoryRead = true;
++    const auto component = CServiceBroker::GetSettingsComponent();
++    const auto settings = component ? component->GetSettings() : nullptr;
++    if (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVAHEADKEPT))
++      m_dvAheadMemory = settings->GetString(CSettings::SETTING_VIDEOSCREEN_HADESDVAHEADKEPT);
++  }
++  return m_dvAheadMemory;
++}
++
++void CWinSystemGbmGLESContext::AheadKeep()
++{
++  // (after ten seconds of frames presented that way, still called for)
++  constexpr auto way = CMeasuredLatency::Way::AHEAD;
++  const std::string& name = m_measuredName[static_cast<size_t>(way)];
++  if (name.empty() || m_measured.Count(way) < CMeasuredLatency::SAMPLES ||
++      m_dvAheadMode != CDVAhead::Mode::NEEDED || !m_dvAhead.Kept(m_measured.Judge(way).periodMs))
++    return;
++  int kept = 0;
++  if (CLatencyMemory::Get(AheadMemory(), name, kept) && kept == 1)
++    return;
++  m_dvAheadMemory = CLatencyMemory::Put(m_dvAheadMemory, name, 1);
++  // (written with the other settings when Kodi stops)
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVAHEADKEPT))
++    settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESDVAHEADKEPT, m_dvAheadMemory);
++}
++
+ void CWinSystemGbmGLESContext::VideoPictureChosen(int skipped, int waiting)
+ {
+   if (!m_gpuPower)
+@@ -18352,6 +18407,7 @@ void CWinSystemGbmGLESContext::VideoLatencyCommit(bool newVideo)
+   m_latencyOnRead = false;
+   LatencyOn();
+   MeasuredJudge(true);
++  AheadKeep();
+   std::string memory = LatencyMemory();
+   for (const auto& [name, periods] : m_latencyPending)
+   {
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index f4d30856b1548d0ba364a953f00d62846f1a8817..bc1faffc00f3f49ce83063dec90e24825d94691d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -2602,6 +2602,12 @@ private:
+   std::set<std::string> m_latencyTold; //!< told in this video
+   std::string m_latencyMemory;
+   bool m_latencyMemoryRead = false;
++  // Hades: the display modes where Dolby Vision frames are presented a frame ahead from the start, as
++  // found with each GPU, driver and build (videoscreen.hadesdvaheadkept; the text of CLatencyMemory)
++  const std::string& AheadMemory();
++  void AheadKeep();
++  std::string m_dvAheadMemory;
++  bool m_dvAheadMemoryRead = false;
+   uint64_t m_latencyKey = 0; //!< the GPU, driver and build (DVPathKey())
+   bool m_latencyKeyRead = false;
+   //! ... whether "Picture in step with its sound" is on, as it was at the last commit (read first

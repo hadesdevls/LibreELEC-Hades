@@ -7,8 +7,9 @@
 // who the converter is (DVBRIDGE_DV_CONVERTER_ID, linux-9830, with the capabilities of its DPCD since
 // linux-9887: read, said in words, and two converters that say the same of themselves told apart), the
 // tests that are
-// kept (one per converter and display, at most KEPT_LIMIT, the file read and written), when the test may
-// start and what counts as a Yes. DV_DUAL_MODE of DVDualMode.h: a DisplayPort connector of amdgpu, which
+// kept (one per converter, display and form, at most KEPT_LIMIT, the file read and written), when the test may
+// start and what counts as a Yes. Low-Latency through a converter (3.1): a question of its own, which neither a list nor
+// a test of Standard answers. DV_DUAL_MODE of DVDualMode.h: a DisplayPort connector of amdgpu, which
 // has both properties since linux-9831, offered through either way in, and why not where neither is there.
 // Build: g++ -std=c++20 -Wall -Wextra -Wshadow -fsanitize=address,undefined -I <tree>/xbmc/windowing/gbm/drm
 //        dvconverter_test.cpp
@@ -66,6 +67,7 @@ static const std::string BLOB_KEY = "020114001cf850533138360021030701"
                                     "141ec4810115018100000000000000"
                                     "0b780200000000000000000000000000";
 static const std::string DISPLAY = "0123456789abcdef";
+constexpr auto LL = C::Form::LOW_LATENCY;
 
 static void TestDecide()
 {
@@ -121,11 +123,83 @@ static void TestDecide()
             C::UseOf(5) == C::Use::AUTO && C::UseOf(-1) == C::Use::AUTO);
 }
 
+// (3.1) Low-Latency through a converter: the setting as for Standard, but on Automatic only what a test of
+// Low-Latency itself confirmed
+static void TestLowLatency()
+{
+  for (const auto use : {C::Use::AUTO, C::Use::ON, C::Use::OFF})
+    for (const auto& v : {NO_PROPERTY, NONE, UNLISTED, LISTED, FORCED, UNKNOWN})
+      for (const auto t : {C::Tested::NONE, C::Tested::WORKS, C::Tested::FAILS})
+      {
+        const std::string what = "Low-Latency, use " + std::to_string(static_cast<int>(use)) + ", verdict " +
+                                 (v ? std::to_string(*v) : "-") + ", test " + std::to_string(static_cast<int>(t));
+        const auto o = C::Decide(use, true, v, t, LL), standard = C::Decide(use, true, v, t);
+        const bool one = v == UNLISTED || v == LISTED;
+        const bool expected = use != C::Use::OFF && (v == FORCED || (one && (use == C::Use::ON || t == C::Tested::WORKS)));
+        Check(what + ": offered " + std::to_string(expected), o.offered == expected && o.applies == standard.applies);
+        Check(what + ": never where Standard would not be with that test", !o.offered || standard.offered);
+        Check(what + ": a reason where not, and none where it is",
+              !o.applies ? Str(o.code).empty()
+              : o.offered ? Str(o.code).empty() && Str(o.reason).empty()
+              : use == C::Use::OFF ? Str(o.code) == "converteroff"
+              : v == NONE || v == UNKNOWN ? Str(o.code) == "converter"
+                                   : Str(o.code) == "converterunlisted" && Has(o.reason, "Low-Latency") &&
+                                         Has(o.reason, "Dolby Vision through this converter"));
+        Check(what + ": the reason says a test that was not confirmed",
+              Str(o.code) != "converterunlisted" || Has(o.reason, "was not confirmed") == (t == C::Tested::FAILS));
+        const std::string way = C::Way(use, v, t, LL);
+        // (taken as verified by a parameter, it says so whatever the setting; it is asked where it goes)
+        Check(what + ": the way told where it goes, and nothing where it does not",
+              v == FORCED ? !way.empty() : way.empty() == !o.offered);
+        Check(what + ": the way says that the test is what it goes by, or that nobody confirmed it",
+              !o.offered || v == FORCED ||
+                  (Has(way, "its test of Low-Latency with this display was confirmed") == (t == C::Tested::WORKS) &&
+                   Has(way, "nobody has confirmed Low-Latency") == (t != C::Tested::WORKS)));
+        Check(what + ": of a list, not a word", !Has(way, "list") && !Has(way, "seen working"));
+        const std::string text = C::UseText(v, t, LL);
+        Check(what + ": the word for the skins", text == (v == FORCED ? "forced"
+                                                          : !one     ? ""
+                                                          : t == C::Tested::WORKS ? "tested"
+                                                          : t == C::Tested::FAILS ? "failed"
+                                                                                  : "untested"));
+      }
+  Check("Low-Latency: an HDMI connector: the policy does not apply",
+        !C::Decide(C::Use::AUTO, false, LISTED, C::Tested::NONE, LL).applies);
+  // ... and what is sent through one
+  Check("Low-Latency: plain RGB through every converter that the kernel takes",
+        C::LowLatencyAsRgb(UNLISTED) && C::LowLatencyAsRgb(LISTED) && C::LowLatencyAsRgb(FORCED));
+  Check("Low-Latency: its bytes without one",
+        !C::LowLatencyAsRgb(NO_PROPERTY) && !C::LowLatencyAsRgb(NONE) && !C::LowLatencyAsRgb(UNKNOWN));
+
+  // the tests: each form has its own, in memory and in the file
+  const auto key = C::IdentityOf(Blob()).key;
+  auto kept = C::Remember({}, {key, DISPLAY, true, 10});
+  Check("kept: a Yes in Standard says nothing of Low-Latency",
+        C::Recall(kept, key, DISPLAY) == C::Tested::WORKS && C::Recall(kept, key, DISPLAY, LL) == C::Tested::NONE);
+  kept = C::Remember(kept, {key, DISPLAY, false, 11, LL});
+  Check("kept: a No in Low-Latency leaves the Yes in Standard",
+        kept.size() == 2 && C::Recall(kept, key, DISPLAY) == C::Tested::WORKS &&
+            C::Recall(kept, key, DISPLAY, LL) == C::Tested::FAILS);
+  const std::string text = C::WriteKept(kept);
+  Check("kept: the file, with its own words for Low-Latency",
+        text == key + " " + DISPLAY + " works 10\n" + key + " " + DISPLAY + " ll-fails 11\n");
+  kept = C::Remember(C::ReadKept(text), {key, DISPLAY, true, 12, LL});
+  Check("kept: read back, and the later test of Low-Latency in the place of the one before",
+        C::WriteKept(kept) == key + " " + DISPLAY + " works 10\n" + key + " " + DISPLAY + " ll-works 12\n" &&
+            C::Recall(kept, key, DISPLAY, LL) == C::Tested::WORKS);
+  kept = C::Remember(kept, {key, DISPLAY, false, 13});
+  Check("kept: a No in Standard leaves the Yes in Low-Latency",
+        C::Recall(kept, key, DISPLAY) == C::Tested::FAILS && C::Recall(kept, key, DISPLAY, LL) == C::Tested::WORKS);
+  for (const char* wrong : {"ll-", "ll-maybe", "LL-works", "ll-ll-works", "ll_works"})
+    Check(std::string("kept: \"") + wrong + "\" is no answer",
+          C::ReadKept(key + " " + DISPLAY + " " + wrong + " 5\n").empty());
+}
+
 static void TestWayAndUseText()
 {
   Check("Way: listed", Has(C::Way(C::Use::AUTO, LISTED), "one that it was seen working through"));
   Check("Way: forced names both parameters",
-        Has(C::Way(C::Use::AUTO, FORCED), "i915.dv_pcon=1 or amdgpu.dvbridge_pcon=1"));
+        Has(C::Way(C::Use::AUTO, FORCED), "i915.dv_pcon=1, amdgpu.dvbridge_pcon=1 or nvidia-drm.dvbridge_pcon=1"));
   Check("Way: unlisted, On (or its test running)",
         Has(C::Way(C::Use::ON, UNLISTED), "the setting is On, or its test is running"));
   Check("Way: unlisted, Automatic, tested",
@@ -361,22 +435,31 @@ static void TestStartAndAnswer()
 {
   const auto id = C::IdentityOf(Blob());
   const C::Identity none;
-  Check("TestRefused: no property", Str(C::TestRefused(NO_PROPERTY, id, true, true, false)) == "noconverter");
-  Check("TestRefused: no converter", Str(C::TestRefused(NONE, id, true, true, false)) == "noconverter");
-  Check("TestRefused: an unknown verdict", Str(C::TestRefused(UNKNOWN, id, true, true, false)) == "noconverter");
+  Check("TestRefused: no property", Str(C::TestRefused(NO_PROPERTY, id, true, true, false, false, false)) == "noconverter");
+  Check("TestRefused: no converter", Str(C::TestRefused(NONE, id, true, true, false, false, false)) == "noconverter");
+  Check("TestRefused: an unknown verdict", Str(C::TestRefused(UNKNOWN, id, true, true, false, false, false)) == "noconverter");
   Check("TestRefused: nothing says who the converter is",
-        Str(C::TestRefused(UNLISTED, none, true, true, false)) == "noconverter");
-  Check("TestRefused: no EDID", Str(C::TestRefused(UNLISTED, id, false, true, false)) == "nodisplay");
-  Check("TestRefused: a display without Dolby Vision Standard",
-        Str(C::TestRefused(UNLISTED, id, true, false, false)) == "nodv");
-  Check("TestRefused: something plays", Str(C::TestRefused(UNLISTED, id, true, true, true)) == "playing");
+        Str(C::TestRefused(UNLISTED, none, true, true, false, false, false)) == "noconverter");
+  Check("TestRefused: no EDID", Str(C::TestRefused(UNLISTED, id, false, true, false, false, false)) == "nodisplay");
+  Check("TestRefused: a display without Dolby Vision, whatever the setting of Low-Latency",
+        Str(C::TestRefused(UNLISTED, id, true, false, false, false, false)) == "nodv" &&
+            Str(C::TestRefused(UNLISTED, id, true, false, false, true, false)) == "nodv");
+  Check("TestRefused: a display of Low-Latency only: with it off, it says to turn it on; with it on, it starts",
+        Str(C::TestRefused(UNLISTED, id, true, false, true, false, false)) == "lloff" &&
+            Str(C::TestRefused(UNLISTED, id, true, false, true, true, false)).empty() &&
+            Str(C::TestRefused(UNLISTED, id, true, false, true, true, true)) == "playing");
+  Check("TestRefused: a display that takes Standard: the setting of Low-Latency does not count",
+        Str(C::TestRefused(UNLISTED, id, true, true, false, false, false)).empty() &&
+            Str(C::TestRefused(UNLISTED, id, true, true, false, true, false)).empty());
+  Check("TestRefused: something plays", Str(C::TestRefused(UNLISTED, id, true, true, false, false, true)) == "playing");
   Check("TestRefused: the order: converter, display, Dolby Vision, playing",
-        Str(C::TestRefused(NONE, none, false, false, true)) == "noconverter" &&
-            Str(C::TestRefused(UNLISTED, id, false, false, true)) == "nodisplay" &&
-            Str(C::TestRefused(UNLISTED, id, true, false, true)) == "nodv");
+        Str(C::TestRefused(NONE, none, false, false, true, false, true)) == "noconverter" &&
+            Str(C::TestRefused(UNLISTED, id, false, false, true, false, true)) == "nodisplay" &&
+            Str(C::TestRefused(UNLISTED, id, true, false, false, false, true)) == "nodv" &&
+            Str(C::TestRefused(UNLISTED, id, true, false, true, false, true)) == "lloff");
   for (const auto& v : {UNLISTED, LISTED, FORCED})
     Check("TestRefused: verdict " + std::to_string(*v) + ", all there: it starts",
-          Str(C::TestRefused(v, id, true, true, false)).empty());
+          Str(C::TestRefused(v, id, true, true, false, false, false)).empty());
   for (int m = 0; m < 8; ++m)
   {
     const bool native = m & 1, yes = m & 2, canceled = m & 4;
@@ -463,8 +546,8 @@ static void TestDualMode()
   Check("WhyNotOffered: neither policy: nothing", Str(nothing.code).empty() && Str(nothing.reason).empty());
 }
 
-// Low-Latency, the HDMI 1.4b signalling and HDR over the tunnel through a converter (Behind(),
-// HdrTunnelThrough()): the kernel refuses all three through every converter but HDR over the tunnel
+// The HDMI 1.4b signalling and HDR over the tunnel through a converter (Behind(),
+// HdrTunnelThrough()): the kernel refuses both through every converter but HDR over the tunnel
 // through the LSPCON of the board, and Kodi does not ask for them there
 static void TestSignalsThrough()
 {
@@ -508,6 +591,7 @@ static void TestSignalsThrough()
 int main()
 {
   TestDecide();
+  TestLowLatency();
   TestWayAndUseText();
   TestIdentity();
   TestKept();

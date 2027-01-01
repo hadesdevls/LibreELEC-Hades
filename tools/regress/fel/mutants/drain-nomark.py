@@ -4,5 +4,5 @@
 # (Decoded() without the mark), so a picture is left out by its time alone, as before the mark.
 FILE = 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h'
 PAIRS = [
-    ('    if (mark && m_mark && mark->data == m_mark->data)\n', '    if (true)\n'),
+    ('    if (Marked(mark))\n', '    if (true)\n'),
 ]

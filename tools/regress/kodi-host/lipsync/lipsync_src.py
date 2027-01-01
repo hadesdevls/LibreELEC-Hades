@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""lipsync_src.py <kodi tree>: "Lip sync with the sound on another output" (audiooutput.hadeslipsync) where Kodi takes
+"""lipsync_src.py <kodi tree>: "Lip sync when sound uses another output" (audiooutput.hadeslipsync) where Kodi takes
 it, checked in the source (lipsync_test.cpp checks utils/LipSync.h itself): an expert setting, off by default; with it
 off, the display latency of the render manager is that of advancedsettings.xml alone and nothing else is read
 (CRenderManager::LipSyncMs() returns 0 before it reads the outputs or the display) nor chosen again during a video;
@@ -121,7 +121,7 @@ def entry(text, ctx):
 
 
 core = [entry(po, 63200), entry(po, 63201)]
-check('core-strings', all(core) and core[0][0] == 'Lip sync with the sound on another output' and
+check('core-strings', all(core) and core[0][0] == 'Lip sync when sound uses another output' and
       core[1][0].startswith('Off (the default): '), 'no label 63200 and help 63201 that say it')
 estuary = {}
 for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):

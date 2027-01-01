@@ -40,7 +40,8 @@ def emit(path, out):
                      'void CGUIViewControl::Clear()'):
             out.append(pick(data, mark))
     elif name == 'GUIMediaWindow.cpp':
-        for mark in ('void CGUIMediaWindow::GetDirectoryHistoryString(',
+        for mark in ('bool SameNavigationPath(',
+                     'void CGUIMediaWindow::GetDirectoryHistoryString(',
                      'void CGUIMediaWindow::SaveSelectedItemInHistory(',
                      'void CGUIMediaWindow::RestoreSelectedItemFromHistory(',
                      'int CGUIMediaWindow::GetFirstItemIndex(',
@@ -81,7 +82,10 @@ def emit(path, out):
 def main(root):
     header = (root / "windows/GUIMediaWindow.h").read_text(encoding="utf-8")
     members = part(header, '  unsigned int m_profileGeneration', '  std::unique_ptr<CGUIViewState>')
-    if members.split() != "unsigned int m_profileGeneration{0}; unsigned int m_itemsProfile{0};".split():
+    expected = ("unsigned int m_profileGeneration{0}; unsigned int m_itemsProfile{0}; "
+                "int64_t m_mediaOpening{0}; bool m_listingPending{false};")
+    fields = [line for line in members.splitlines() if not line.lstrip().startswith("//")]
+    if " ".join(fields).split() != expected.split():
         raise ValueError("Check the profile state in GUIMediaWindow.h")
     first = [line for line in header.splitlines() if 'm_isFirstEntry' in line or 'm_skipParentItem' in line]
     if len(first) != 2:

@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:49:49 +0000
+Subject: [PATCH] Dolby Vision: recover an enhancement picture that was lost
+
+When the enhancement picture of a frame could not be imported by the
+GPU, the frame stayed without it for as long as it was on the screen,
+such as a whole pause. It is now tried once more and drawn again.
+
+On a Blu-ray the two layers are matched by the time of the title,
+because a clip can repeat the timestamps of the one before.
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 13 +++-
+ .../VideoRenderers/DVBridgeGLES.cpp           | 63 +++++++++++++++----
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  8 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  5 ++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  3 +
+ 5 files changed, 76 insertions(+), 16 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 689b75cd9f2f3267d87a5b0beed4d41a96f9e082..0025f522b8874ec76afdb7866793b0b068ec8c11 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -57,6 +57,7 @@
+ #include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
++#include <functional>
+ #include <limits>
+ #include <map>
+ #include <memory>
+@@ -2899,6 +2900,15 @@ void CDVDDemuxFFmpeg::ConvertBlurayTimestamps(DemuxPacket* packet, const AVStrea
+   };
+   packet->pts = toTitle(m_pkt.pkt.pts);
+   packet->dts = toTitle(m_pkt.pkt.dts);
++#ifdef HAVE_DVBRIDGE
++  // Both times belong to this play item. A later clip can repeat the
++  // timestamps at the start of the file without repeating its preroll.
++  if (m_pkt.pkt.stream_index == m_dvBaseIndex && !m_dvLayerChecked)
++  {
++    m_dvLayerChecked = true;
++    m_dvMerge.CheckLayerTime(&m_pkt.pkt, std::cref(toTitle));
++  }
++#endif
+ }
+ 
+ void CDVDDemuxFFmpeg::TellBlurayStreams()
+@@ -3203,7 +3213,8 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+           // the difference to its own time, which is the difference between the two times made
+           // here only where ConvertTimestamp() moves both alike: not across the start time,
+           // where the difference is set right, or left out when no time names the picture.
+-          // Once for each packet: the one that a seek keeps comes here again with the next read.
++          // A mapped Blu-ray packet already used its title clock above.
++          // A seek can also return the same packet on the next read.
+           if (m_pkt.pkt.stream_index == m_dvBaseIndex && !m_dvLayerChecked)
+           {
+             m_dvLayerChecked = true;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index df69a7c397e30cc1807f2720992652678eb0fa72..61ddcbc62a74cda04364ae03c26b706b958cdba1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -858,6 +858,7 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+   if (!dvbridge_gl_frame_import(&bl, m_gl->gpu, base.layout, base.width, base.height, base.planes,
+                                 base.chroma))
+     return Fail("base-layer-import");
++  bool importFailed = false;
+   double elPts = std::numeric_limits<double>::quiet_NaN();
+   if (enhancement)
+   {
+@@ -881,6 +882,7 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+     {
+       // Drawn without the layer (a FEL residual is then omitted and counted) instead of lost.
+       Fail("enhancement-layer-import");
++      importFailed = true;
+       enhancement = nullptr;
+     }
+   }
+@@ -969,6 +971,7 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+     m_pendingDetail.fel = fel;
+     m_pendingDetail.felWithoutLayer = omitted;
+     m_pendingDetail.composed = dvbridge_render_composed(m_renderer);
++    m_pendingDetail.layerImportFailed = importFailed && omitted;
+     // Hades: how it goes out; why it goes out converted where the other is asked for, once for each
+     // reason (a scaled picture, one that libplacebo does not compose as CCM 001 does...)
+     const char* why = nullptr;
+@@ -1939,11 +1942,12 @@ bool CDVBridgeGLES::PrepareHardware(const Layer& base, const AVFrame* enhancemen
+     const std::string stage =
+         std::string("enhancement-dmabuf-import ") + dvbridge_dmabuf_last_error();
+     Fail(stage.c_str());
+-    // (Hades: for the 10 s lines, where the repeated message is folded)
+-    m_layerImportFailures.fetch_add(1, std::memory_order_relaxed);
+     const bool result = Prepare(base, nullptr, metadata, geometry, allowPacked);
+     if (result)
++    {
++      m_pendingDetail.layerImportFailed = m_pendingDetail.felWithoutLayer;
+       ReportLayers(base, nullptr, enhancement, nullptr, false, false, metadata);
++    }
+     return result;
+   }
+   Layer layer{};
+@@ -3189,8 +3193,14 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   const bool repeat = again && m_convertDrawn && m_convertPath == m_convertRequest;
+   if (repeat)
+     m_convertWay.Repeated();
++  // A transient import failure must not freeze a paused picture without its residual. Try
++  // once on a later request, never twice in a refresh. A direct draw has to be rebuilt anyway.
++  const bool retryLayer = repeat && m_convertRetryLayer;
+   if (repeat && !m_convertAtOnce)
+-    return true;
++  {
++    if (!retryLayer || !metadata.Data())
++      return true;
++  }
+   // The base layer is still available. Without metadata there is no
+   // reconstruction to retry or time on every refresh of a paused picture.
+   if (again && m_convertDrawn && !metadata.Data())
+@@ -3215,6 +3225,10 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   }
+   // Kodi goes on drawing its frame after this (the GUI over the video).
+   const CKeptGLState kept;
++  const bool held = repeat && !m_convertAtOnce;
++  m_convertRetryLayer = false;
++  if (held && !enhancement)
++    return true;
+   TakeStaleGLErrors("a picture is reconstructed");
+   // Hades: a base layer in BT.1886 (profile 8.2): reconstructed as ETSI GS CCM 001 clause 5.5 says,
+   // or not at all (after 48 such pictures the video goes the way Kodi plays it, from its base layer);
+@@ -3228,6 +3242,8 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   if (!dvbridge_gl_frame_import(&bl, m_gl->gpu, base.layout, base.width, base.height, base.planes,
+                                 base.chroma))
+   {
++    if (held)
++      return true;
+     m_convertFailed += again ? 0 : 1;
+     return Fail("base-layer-import");
+   }
+@@ -3266,6 +3282,15 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+     else
+       Fail((std::string("enhancement-dmabuf-import ") + dvbridge_dmabuf_last_error()).c_str());
+   }
++  // An unsuccessful retry can still show the complete texture of this very frame.
++  if (held && !layered)
++  {
++    if (mapped)
++      dvbridge_dmabuf_release(&imported);
++    dvbridge_gl_frame_release(&bl);
++    return true;
++  }
++  const bool fromWindow = repeat && m_convertAtOnce;
+   // Hades: named by its serial: a picture that the renderer drew from the same inputs into the other of its two
+   // textures is taken from there (the other eye's view of a 3D picture is drawn between the refreshes that show this
+   // one again, so the test above does not find it)
+@@ -3278,21 +3303,24 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+                                                                    height);
+                                     });
+   LogNotes();
+-  if (repeat && drawn)
++  if (fromWindow && drawn)
+     ++m_convertedForRepeat;
+-  else if (drawn)
++  if (drawn)
+   {
+     // FEL only when the mapping that the renderer used reconstructs residuals, as for native
+     // output
+     const bool omitted = dvbridge_render_residual_omitted(m_renderer);
+     const bool fel = layered && dvbridge_render_residual_drawn(m_renderer);
+-    m_convertEpoch = epoch;
++    m_convertRetryLayer = !retryLayer && enhancement && !layered && omitted;
++    if (!repeat)
++      m_convertEpoch = epoch;
+     m_convertComposed = dvbridge_render_composed(m_renderer);
+-    m_convertedReshaped += m_convertComposed == DVBRIDGE_COMPOSED_RESHAPING ? 1 : 0;
++    m_convertedReshaped += !repeat && m_convertComposed == DVBRIDGE_COMPOSED_RESHAPING ? 1 : 0;
+     m_convertView = view;
+     m_convertWidth = width;
+     m_convertHeight = height;
+-    m_convertedFel += fel ? 1 : 0;
++    m_convertedFel += fel && (!repeat || !m_convertCountedFel) ? 1 : 0;
++    m_convertCountedFel = fel || (repeat && m_convertCountedFel);
+     // (Hades: a MEL layer that was not decoded, VideoPicture::doviLayerNotDecoded: "MELSKIP")
+     m_convertLayers = fel                          ? "FEL"
+                       : omitted                    ? "FELGAP"
+@@ -3300,7 +3328,8 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+                       : layered || unused          ? "MEL"
+                                                    : "BL";
+     // Hades: and what the blocks of its RPU say, for the page of the metadata
+-    m_convertLevels.Read(reinterpret_cast<const AVDOVIMetadata*>(metadata.Data()));
++    if (!repeat)
++      m_convertLevels.Read(reinterpret_cast<const AVDOVIMetadata*>(metadata.Data()));
+     // Hades: or mapped to SDR, for an output that takes no HDR10
+     const bool sdr =
+         m_convertMapping.enabled && m_convertMapping.target == DVBRIDGE_HDR10_TARGET_SDR;
+@@ -3316,9 +3345,10 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+       for (int i = 0; i < 3; ++i)
+         importedLayer.planes[i] = imported.planes[i];
+     }
+-    ReportLayers(base, mapped ? &importedLayer : nullptr, given, mapped ? imported.mapping : nullptr,
+-                 !given && layerNotDecoded, unused, metadata);
+-    if (!m_converted++)
++    if (!repeat || retryLayer || (enhancement && !layered))
++      ReportLayers(base, mapped ? &importedLayer : nullptr, given, mapped ? imported.mapping : nullptr,
++                   !given && layerNotDecoded, unused, metadata);
++    if (!repeat && !m_converted++)
+       CLog::Log(LOGINFO,
+                 "DVBridge: Dolby Vision reconstructed for output {}: base {}x{}{}, {}, into "
+                 "{}x{} of a {}x{} output; {}",
+@@ -3347,6 +3377,13 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+     // libplacebo keeps what failed turned off until its errors are reset
+     m_convertFailed += again ? 0 : 1;
+     dvbridge_renderer_recover(m_renderer);
++    // A failed redraw can leave the earlier texture intact. It belongs to this picture
++    // only on this retry, and is safe to show again only if the first copy succeeded.
++    if (held && m_convertCopied && dvbridge_render_hdr10_last(m_renderer))
++    {
++      m_convertDrawn = true;
++      return true;
++    }
+     return Fail("metadata-validation-or-reconstruction");
+   }
+   if (m_failures.Count())
+@@ -3966,6 +4003,8 @@ bool CDVBridgeGLES::Presented(bool success)
+   CDVPlaybackInfo::presented.store(committed ? m_pendingInfo : 0);
+   if (committed && m_pendingDetail.valid)
+   {
++    if (m_pendingDetail.layerImportFailed)
++      m_layerImportFailures.fetch_add(1, std::memory_order_relaxed);
+     if (m_presentedDetail.valid &&
+         !std::equal(std::begin(m_pendingDetail.l1), std::end(m_pendingDetail.l1),
+                     std::begin(m_presentedDetail.l1)))
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 4e609b11a6f5f0e58857aff243ef069d620a2e1a..5fc74a800af9997347f1cbaec90fdcdc5dfa6cc8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -293,7 +293,8 @@ public:
+     bool enhancement = false; //!< an enhancement layer was decoded (FEL or MEL), or not (MEL)
+     bool layerNotDecoded = false; //!< Hades: that layer was not decoded: no residual (MEL)
+     bool fel = false; //!< the enhancement layer reconstructs residuals (NLQ active)
+-    bool felWithoutLayer = false; //!< FEL drawn without its residual (layer resynchronizing)
++    bool felWithoutLayer = false; //!< FEL drawn without its residual
++    bool layerImportFailed = false; //!< missing because a DMA-BUF or GL import failed
+     //! Hades: how the picture was composed (dvbridge_render_composed(): DVBRIDGE_COMPOSED_*)
+     int composed = 0;
+     bool cm4 = false; //!< content mapping v4.0 levels are present
+@@ -361,8 +362,7 @@ public:
+   const PresentedDetail& GetPresentedDetail() const { return m_presentedDetail; }
+   //! Presented frames whose L1 differed from the previous presented frame, since the last call.
+   unsigned int TakeL1Changes();
+-  //! Hades: the pictures of the enhancement layer that could not be imported (PrepareHardware(),
+-  //! drawn without the layer) since the last call
++  //! Native frames presented without their FEL residual because its import failed since the last call.
+   unsigned int TakeLayerImportFailures()
+   {
+     return m_layerImportFailures.exchange(0, std::memory_order_relaxed);
+@@ -1069,6 +1069,8 @@ private:
+   int m_convertAskedHeight = 0;
+   bool m_convertDrawn = false;
+   bool m_convertDrawnNow = false; //!< see ConversionDrawnNow()
++  bool m_convertRetryLayer = false; //!< the next repeat can retry one failed import
++  bool m_convertCountedFel = false; //!< a reconstruction of this picture already counted its residual
+   uintptr_t m_convertEpoch = 0; //!< see ConvertedEpoch()
+   unsigned int m_converted = 0; //!< pictures reconstructed for output as HDR10
+   unsigned int m_convertedFel = 0; //!< ... with the residual of their enhancement layer
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 11983d1ebce64c31abbcc4c36c48e7fd3fb2f5dc..b7e3cbe89366c1ff78302a86c4593d7cdf171209 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -12316,6 +12316,10 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   {
+     frame.tooSmall = upMethod != 0 && !upscaling;
+     frame.upscaler = upscaling && m_dvBridge->Upscaled() ? upMethod : 0;
++    // An enhancement picture that could not be imported may be the next time: a picture that stays
++    // on the screen (a pause, the refreshes of one at 24 Hz) is drawn again, once.
++    if (residual && enhancement && !m_dvBridge->PreparedResidual())
++      frame.lacking = std::exchange(m_dvLackingSerial, serial) != serial;
+     m_dvPrepared = frame;
+   }
+   else
+@@ -18518,6 +18522,7 @@ bool CWinSystemGbmGLESContext::DVKeepsPicture(const DVPicture& frame) const
+          frame.valid && frame.serial != 0 && m_dvShown.valid &&
+          ((frame.clean && m_dvShown.clean) || frame.gui.Matches(m_dvShown.gui)) &&
+          m_dvShown.serial == frame.serial && m_dvShown.layered == frame.layered &&
++         !m_dvShown.lacking &&
+          m_dvShown.allowPacked == frame.allowPacked && m_dvShown.step == frame.step &&
+          same(m_dvShown.geometry, frame.geometry) && m_dvSignalling && !m_dvEndDeferred &&
+          m_outputHandover.TransportOn() && drm && drm->IsActive() && !drm->HasPendingRequest();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index eaefb227fa0056c4b0e0a75e9024f4e92ac224ce..06ed9a3b28d6bbf6d250b640d7acf0f354dd82d6 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -2505,7 +2505,10 @@ private:
+     //! the fidelity step-down level it is drawn at (m_dvStepLevel): another level draws other
+     //! bytes
+     int step = 0;
++    //! without the residual of its enhancement picture, which could not be imported: drawn once more
++    bool lacking = false;
+   };
++  unsigned int m_dvLackingSerial = 0; //!< the last picture drawn so
+   DVPicture m_dvShown; //!< the frame that the last presentation put on the screen, if it did
+   DVPicture m_dvPrepared; //!< the frame prepared this pass, which becomes that when presented
+   bool m_dvRepeat = false; //!< this pass keeps the picture on the screen (RenderDVBridge())

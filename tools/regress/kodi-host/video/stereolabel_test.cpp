@@ -180,7 +180,7 @@ struct Manager
       case SO::AutomaticName::OUTPUT:
         return label + " (" + LabelOfOutput(setting) + ")";
       case SO::AutomaticName::MOVIE_FRAME_PACKING_IF_TAKEN:
-        return label + " (" + Name(video) + "; sent as frame packing if the display takes it)";
+        return label + " (" + Name(video) + "; sent as frame packing if the display supports it)";
       case SO::AutomaticName::MOVIE:
         return label;
     }
@@ -275,7 +275,7 @@ int main()
           check(after.Preselected(v.layout) == before.Preselected(v.layout), row + ": preselected as before");
           // (1.3.2) for a side-by-side video, what the automatic mode would send; for any other, as before
           const std::string expected =
-              v.sideBySide ? "Same as movie (Side by side; sent as frame packing if the display takes it)"
+              v.sideBySide ? "Same as movie (Side by side; sent as frame packing if the display supports it)"
                            : "Same as movie";
           check(after.AutoEntryLabel(v.layout) == expected,
                 row + ": Same as movie named \"" + expected + "\" (" + after.AutoEntryLabel(v.layout) + ")");
@@ -384,7 +384,7 @@ int main()
         "AskStereoMode(): the choice when a 3D video starts names the automatic mode so");
   const std::string po = Read("addons/resource.language.en_gb/resources/strings.po");
   check(Has(po, "msgctxt \"#63846\"\nmsgid \"sent to the display as frame packing\"\n") &&
-            Has(po, "msgctxt \"#63847\"\nmsgid \"sent as frame packing if the display takes it\"\n"),
+            Has(po, "msgctxt \"#63847\"\nmsgid \"sent as frame packing if the display supports it\"\n"),
         "the English strings 63846 and 63847");
   // the row "Change mode" of the 3D settings of Estuary: the layout of the video by name, not as Kodi stores it
   const std::string inc = Read("addons/skin.estuary/xml/Includes_SettingsDialog.xml");

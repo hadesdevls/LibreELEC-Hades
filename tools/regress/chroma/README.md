@@ -2,7 +2,7 @@
 
 `chroma_bench.py` measures how far the 12-bit 4:2:2 signal that LibreELEC Hades sends for Dolby Vision is from a full
 4:4:4 picture, in delta E ITP (ITU-R BT.2124), as a display rebuilds the right pixel of each pair (`hold`: the left
-pixel's colour repeated; `linear`; `cubic`: (-1, 9, 9, -1) / 16, the up-sampling of ETSI GS CCM 001 annex C).
+pixel's color repeated; `linear`; `cubic`: (-1, 9, 9, -1) / 16, the up-sampling of ETSI GS CCM 001 annex C).
 
 It does so for both signals of `videoscreen.hadesdvtransport`:
 - `ipt`: IPT-PQ-c2 (`0`), an expert option. The packer computes I for every pixel, and P and T from the left pixel
@@ -13,7 +13,7 @@ It does so for both signals of `videoscreen.hadesdvtransport`:
 The chroma of a pair is made in four ways:
 - `transport`: the bridge's own bytes;
 - `even`: the left pixel's, emulated from the reference;
-- `annexc`: (1, 6, 1) / 8 centred on the left pixel, the down-sampling of annex C, which is informative and written for
+- `annexc`: (1, 6, 1) / 8 centerd on the left pixel, the down-sampling of annex C, which is informative and written for
   clause 5.5;
 - `mean`: the mean of the pair, what the bridge sent before 2026-10-15.
 
@@ -24,7 +24,7 @@ Usage:
   - IPT-PQ-c2 codes of 12 bits come back within the rounding, and a decoder that leaves out the crosstalk does not.
 - `python3 chroma_bench.py synth` measures the synthetic pictures, in both signals:
   - chroma of a stream at its own Nyquist frequency;
-  - one-pixel columns of colour and coloured strokes (detail that only menus and subtitles drawn over the picture have);
+  - one-pixel columns of color and colored strokes (detail that only menus and subtitles drawn over the picture have);
   - gradients.
 - `python3 chroma_bench.py real3 <picture.f32> <composed.rgba> <ipt.rgba> <ccm_y.u16> <ccm_cb.u16> <ccm_cr.u16> [l,r,t,b]`
   measures a real picture, from `fidbench` of the oracle harness:

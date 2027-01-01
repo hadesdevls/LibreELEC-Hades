@@ -219,8 +219,14 @@ struct CSetting
   const std::string& GetId() const { return key; }
   bool MeetsRequirements() const { return available; }
   bool IsVisible() const { return visible; }
+  bool chosen{}; // (somebody set it)
+  bool IsDefault() const { return !chosen; }
 };
-struct CSettingBool : CSetting { bool GetValue() const { return false; } };
+struct CSettingBool : CSetting
+{
+  bool on{};
+  bool GetValue() const { return on; }
+};
 struct TranslatableIntegerSettingOption { int value, label; };
 using TranslatableIntegerSettingOptions = std::vector<TranslatableIntegerSettingOption>;
 struct CSettingInt : CSetting
@@ -272,6 +278,9 @@ struct CSettings
       numbers[i] = number;
     }
   }
+  // (what turns on the modes of the first three)
+  std::shared_ptr<CSettingBool> lowLatency, v40;
+  std::shared_ptr<CSettingInt> map;
   std::string text;
   int writes{}, copies{};
   bool veto{}, ignore{};
@@ -282,6 +291,12 @@ struct CSettings
     for (size_t i = 0; i < levels.size(); ++i)
       if (id == levels[i].id)
         return numbers[i];
+    if (id == SETTING_VIDEOSCREEN_HADESDVLLMANUAL)
+      return lowLatency;
+    if (id == SETTING_VIDEOSCREEN_HADESDVCM40MANUAL)
+      return v40;
+    if (id == SETTING_VIDEOSCREEN_HADESDVHDR10MAP)
+      return map;
     return id == SETTING_TEXT || id == Settings()[0] ? std::make_shared<CSettingInt>() : nullptr;
   }
   int GetInt(const std::string& id) const
@@ -731,6 +746,116 @@ void TestPeaks()
   Need(FILES::ReadLocal(path).bytes == first + "\n", "display settings stay out of exported profiles");
   fs::remove(path);
 }
+
+// A mode turned on whose peak nobody set: the one of another mode is offered (OfferPeak())
+void TestOffer()
+{
+  const std::array ons{CSettings::SETTING_VIDEOSCREEN_HADESDVLLMANUAL, CSettings::SETTING_VIDEOSCREEN_HADESDVCM40MANUAL,
+                       CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP};
+  const auto turn = [](int mode, bool on)
+  {
+    if (mode == 2)
+      store->map->value = on;
+    else
+      (mode ? store->v40 : store->lowLatency)->on = on;
+  };
+  // 0: as the setting comes
+  const auto begin = [&](std::array<int, 3> peaks, std::array<bool, 3> used)
+  {
+    Begin();
+    store->ShowBrightness();
+    store->lowLatency = std::make_shared<CSettingBool>();
+    store->v40 = std::make_shared<CSettingBool>();
+    store->lowLatency->type = store->v40->type = SettingType::Boolean;
+    store->map = std::make_shared<CSettingInt>();
+    for (int i = 0; i < 3; ++i)
+    {
+      turn(i, used[i]);
+      store->numbers[i]->chosen = peaks[i] != 0;
+      if (peaks[i])
+        store->numbers[i]->value = peaks[i];
+    }
+  };
+  const auto peak = [](int i) { return store->numbers[i]->value; };
+  const auto offer = [&](int mode, std::deque<Answer> answers)
+  {
+    steps = std::move(answers);
+    OfferPeakFor(ons[mode]);
+    steps.clear(); // (each check says how many questions there were)
+    if (wrong)
+      throw std::runtime_error("Unexpected questions");
+  };
+  const std::array names{"60808 setting 1000 cd/m² 700 cd/m²", "60808 setting 1000 cd/m² 700 cd/m²",
+                         "60808 59823 / 64553 1000 cd/m² 700 cd/m²"};
+  for (int mode = 0; mode < 3; ++mode)
+    for (int from = 0; from < 3; ++from)
+    {
+      if (mode == from)
+        continue;
+      for (const bool inUse : {false, true})
+      {
+        std::array<int, 3> peaks{};
+        std::array<bool, 3> used{};
+        peaks[from] = 700;
+        used[from] = inUse;
+        used[mode] = true;
+        begin(peaks, used);
+        offer(mode, {{"confirm", 1}});
+        Need(peak(mode) == 700 && peak(from) == 700 && peak(3 - mode - from) == 1000 && store->copies == 1 &&
+                 menus.empty() && notices.empty() && questions.size() == 1 && questions[0].ends_with("700 cd/m²") &&
+                 questions[0].starts_with(mode == 2 ? names[2] : "60808"),
+             "offer the peak of mode " + std::to_string(from) + " to mode " + std::to_string(mode) +
+                 (inUse ? ", in use" : ", off"));
+        begin(peaks, used);
+        offer(mode, {{"confirm", 0}});
+        begin(peaks, used);
+        offer(mode, {{"confirm", -1}});
+        Need(peak(mode) == 1000 && !store->copies, "No and Back leave it");
+        turn(mode, false);
+        questions.clear();
+        offer(mode, {});
+        Need(questions.empty(), "nothing is asked as a mode is turned off");
+      }
+    }
+  begin({}, {true, true, true});
+  offer(0, {});
+  Need(questions.empty(), "no peak was ever set: nothing to offer");
+  begin({1000, 700, 0}, {true, true, false});
+  offer(0, {});
+  Need(questions.empty() && peak(0) == 1000, "a peak set by hand is never asked about, also the one it comes with");
+  begin({0, 700, 600}, {true, false, false});
+  offer(0, {});
+  Need(questions.empty(), "two that differ do not say which one is right");
+  begin({0, 700, 600}, {true, true, true});
+  offer(0, {});
+  Need(questions.empty(), "nor two in use");
+  begin({0, 700, 700}, {true, false, false});
+  offer(0, {{"confirm", 1}});
+  Need(peak(0) == 700, "two that agree do");
+  begin({0, 700, 600}, {true, false, true});
+  offer(0, {{"confirm", 1}});
+  Need(peak(0) == 600, "the mode in use goes before the one that is off");
+  begin({0, 1000, 0}, {true, true, false});
+  offer(0, {});
+  Need(questions.empty(), "the same number is not asked about");
+  begin({0, 700, 0}, {true, true, false});
+  store->numbers[1]->visible = false;
+  offer(0, {});
+  Need(questions.empty(), "a peak that this display does not show is not offered");
+  begin({0, 700, 0}, {true, true, false});
+  offer(0, {{"confirm", 1, [] { store->numbers[0]->value = 620; }}});
+  Need(peak(0) == 620 && !store->copies && notices == std::vector<std::string>{"60653"},
+       "changed while it was asked: it stays, and that is said");
+  for (const bool same : {false, true})
+  {
+    begin({0, 700, 0}, {true, true, false});
+    offer(0, {{"confirm", 1, [&] { Change(same); }}});
+    Need(!late && !store->copies, same ? "no offer after the same path is reopened" : "no offer into another account");
+  }
+  begin({0, 700, 0}, {true, true, false});
+  OfferPeakFor("videoscreen.hadesguiwhite");
+  Need(questions.empty(), "any other setting asks nothing");
+}
 } // namespace
 } // namespace
 } // namespace KODI::SETTINGS::PROFILES
@@ -753,6 +878,7 @@ int main()
   TestEditor();
   TestConditions();
   TestPeaks();
+  TestOffer();
   fs::remove(firstDir);
   fs::remove(secondDir);
   fs::remove(folder);

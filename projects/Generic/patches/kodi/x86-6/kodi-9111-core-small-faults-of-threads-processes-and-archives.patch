@@ -1,0 +1,1275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:05:49 +0000
+Subject: [PATCH] Core: small faults of threads, processes and archives
+
+The directory of a ZIP file is read once and shared, a program that
+could not be started ends in its own process and the right one is waited
+for, JSON-RPC keeps a text in quotation marks together across the reads
+of a socket, and each part of an item is published once.
+
+Kodi builds again without an optical drive and without Blu-ray
+(issue 91, found by daniel-rudnicki).
+
+Thanks to Chris for reporting the concurrent reads of ZIP files
+(xbmc/xbmc#31761).
+---
+ xbmc/FileItem.cpp                       | 199 ++++++++------------
+ xbmc/FileItem.h                         |  20 +-
+ xbmc/ServiceManager.h                   |   9 +-
+ xbmc/Util.cpp                           |  49 ++---
+ xbmc/filesystem/ZipManager.cpp          | 232 +++++++++++++++++++-----
+ xbmc/filesystem/ZipManager.h            |  16 +-
+ xbmc/filesystem/test/TestZipManager.cpp | 114 ++++++++++++
+ xbmc/interfaces/json-rpc/JSONRPC.cpp    |  23 ++-
+ xbmc/interfaces/json-rpc/JSONRPC.h      |   5 +-
+ xbmc/network/TCPServer.cpp              |  56 ++----
+ xbmc/network/TCPServer.h                |   7 +
+ xbmc/storage/MediaManager.cpp           |  14 +-
+ xbmc/utils/URIUtils.cpp                 |   2 +-
+ 13 files changed, 487 insertions(+), 259 deletions(-)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index 297673764f664901ec19ccc033193d0b872b209c..653c4c499fa849e4d97d7652365188e910af4b9c 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -399,16 +399,43 @@ CFileItem::CFileItem(const std::shared_ptr<const IEvent>& eventLogEntry)
+     SetArt("icon", eventLogEntry->GetIcon());
+ }
+ 
++namespace
++{
++// The GUI and an information loader can both ask for the first tag. Publish
++// the completed object once and destroy any losing candidate. The returned
++// pointers remain borrowed. Changing tag contents or replacing the whole
++// item still requires exclusive access from the caller.
++template<typename T>
++T* EnsureTag(std::atomic<T*>& slot)
++{
++  if (auto* tag = slot.load(std::memory_order_acquire))
++    return tag;
++  auto candidate = std::make_unique<T>();
++  T* existing = nullptr;
++  if (slot.compare_exchange_strong(existing, candidate.get(), std::memory_order_acq_rel,
++                                   std::memory_order_acquire))
++    return candidate.release();
++  return existing;
++}
++
++template<typename T>
++void CopyTag(std::atomic<T*>& slot, const T* source)
++{
++  if (!source)
++    delete slot.exchange(nullptr);
++  else if (auto* known = slot.load(std::memory_order_acquire))
++    *known = *source;
++  else
++    slot.store(new T(*source), std::memory_order_release);
++}
++} // namespace
++
+ CFileItem::~CFileItem()
+ {
+-  delete m_musicInfoTag;
+-  m_musicInfoTag = nullptr;
+-  delete m_videoInfoTag;
+-  m_videoInfoTag = nullptr;
+-  delete m_pictureInfoTag;
+-  m_pictureInfoTag = nullptr;
+-  delete m_gameInfoTag;
+-  m_gameInfoTag = nullptr;
++  delete m_musicInfoTag.load();
++  delete m_videoInfoTag.load();
++  delete m_pictureInfoTag.load();
++  delete m_gameInfoTag.load();
+ }
+ 
+ CFileItem& CFileItem::operator=(const CFileItem& item)
+@@ -427,57 +454,10 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
+   m_dateTime = item.m_dateTime;
+   m_dwSize = item.m_dwSize;
+ 
+-  if (item.m_musicInfoTag)
+-  {
+-    if (m_musicInfoTag)
+-      *m_musicInfoTag = *item.m_musicInfoTag;
+-    else
+-      m_musicInfoTag = new MUSIC_INFO::CMusicInfoTag(*item.m_musicInfoTag);
+-  }
+-  else
+-  {
+-    delete m_musicInfoTag;
+-    m_musicInfoTag = nullptr;
+-  }
+-
+-  if (item.m_videoInfoTag)
+-  {
+-    if (m_videoInfoTag)
+-      *m_videoInfoTag = *item.m_videoInfoTag;
+-    else
+-      m_videoInfoTag = new CVideoInfoTag(*item.m_videoInfoTag);
+-  }
+-  else
+-  {
+-    delete m_videoInfoTag;
+-    m_videoInfoTag = nullptr;
+-  }
+-
+-  if (item.m_pictureInfoTag)
+-  {
+-    if (m_pictureInfoTag)
+-      *m_pictureInfoTag = *item.m_pictureInfoTag;
+-    else
+-      m_pictureInfoTag = new CPictureInfoTag(*item.m_pictureInfoTag);
+-  }
+-  else
+-  {
+-    delete m_pictureInfoTag;
+-    m_pictureInfoTag = nullptr;
+-  }
+-
+-  if (item.m_gameInfoTag)
+-  {
+-    if (m_gameInfoTag)
+-      *m_gameInfoTag = *item.m_gameInfoTag;
+-    else
+-      m_gameInfoTag = new CGameInfoTag(*item.m_gameInfoTag);
+-  }
+-  else
+-  {
+-    delete m_gameInfoTag;
+-    m_gameInfoTag = nullptr;
+-  }
++  CopyTag(m_musicInfoTag, item.m_musicInfoTag.load());
++  CopyTag(m_videoInfoTag, item.m_videoInfoTag.load());
++  CopyTag(m_pictureInfoTag, item.m_pictureInfoTag.load());
++  CopyTag(m_gameInfoTag, item.m_gameInfoTag.load());
+ 
+   m_epgInfoTag = item.m_epgInfoTag;
+   m_epgSearchFilter = item.m_epgSearchFilter;
+@@ -538,31 +518,31 @@ void CFileItem::Archive(CArchive& ar)
+     ar << static_cast<int>(m_specialSort);
+     ar << m_doContentLookup;
+ 
+-    if (m_musicInfoTag)
++    if (auto* tag = m_musicInfoTag.load())
+     {
+       ar << 1;
+-      ar << *m_musicInfoTag;
++      ar << *tag;
+     }
+     else
+       ar << 0;
+-    if (m_videoInfoTag)
++    if (auto* tag = m_videoInfoTag.load())
+     {
+       ar << 1;
+-      ar << *m_videoInfoTag;
++      ar << *tag;
+     }
+     else
+       ar << 0;
+-    if (m_pictureInfoTag)
++    if (auto* tag = m_pictureInfoTag.load())
+     {
+       ar << 1;
+-      ar << *m_pictureInfoTag;
++      ar << *tag;
+     }
+     else
+       ar << 0;
+-    if (m_gameInfoTag)
++    if (auto* tag = m_gameInfoTag.load())
+     {
+       ar << 1;
+-      ar << *m_gameInfoTag;
++      ar << *tag;
+     }
+     else
+       ar << 0;
+@@ -636,17 +616,17 @@ void CFileItem::Serialize(CVariant& value) const
+   value["mimetype"] = m_mimetype;
+   value["extrainfo"] = m_extrainfo;
+ 
+-  if (m_musicInfoTag)
+-    (*m_musicInfoTag).Serialize(value["musicInfoTag"]);
++  if (const auto* tag = m_musicInfoTag.load())
++    tag->Serialize(value["musicInfoTag"]);
+ 
+-  if (m_videoInfoTag)
+-    (*m_videoInfoTag).Serialize(value["videoInfoTag"]);
++  if (const auto* tag = m_videoInfoTag.load())
++    tag->Serialize(value["videoInfoTag"]);
+ 
+-  if (m_pictureInfoTag)
+-    (*m_pictureInfoTag).Serialize(value["pictureInfoTag"]);
++  if (const auto* tag = m_pictureInfoTag.load())
++    tag->Serialize(value["pictureInfoTag"]);
+ 
+-  if (m_gameInfoTag)
+-    (*m_gameInfoTag).Serialize(value["gameInfoTag"]);
++  if (const auto* tag = m_gameInfoTag.load())
++    tag->Serialize(value["gameInfoTag"]);
+ 
+   //! @todo Why is property map the only CGUIListItem property which gets serialized?
+   //! Why is this implemented here and not in CGUIListItem?
+@@ -1319,9 +1299,9 @@ bool CFileItem::IsSamePath(const CFileItem *item) const
+     if (myTag->m_iDbId != -1 && otherTag->m_iDbId != -1)
+       return IsSameLibraryItem(*this, *item);
+   }
+-  if (MUSIC::IsMusicDb(*this) && HasMusicInfoTag())
++  if (auto* tag = m_musicInfoTag.load(); tag && MUSIC::IsMusicDb(*this))
+   {
+-    CFileItem dbItem(m_musicInfoTag->GetURL(), false);
++    CFileItem dbItem(tag->GetURL(), false);
+     if (HasProperty("item_start"))
+       dbItem.SetProperty("item_start", GetProperty("item_start"));
+     return dbItem.IsSamePath(item);
+@@ -1333,9 +1313,9 @@ bool CFileItem::IsSamePath(const CFileItem *item) const
+       dbItem.SetProperty("item_start", GetProperty("item_start"));
+     return dbItem.IsSamePath(item);
+   }
+-  if (MUSIC::IsMusicDb(*item) && item->HasMusicInfoTag())
++  if (auto* tag = item->m_musicInfoTag.load(); tag && MUSIC::IsMusicDb(*item))
+   {
+-    CFileItem dbItem(item->m_musicInfoTag->GetURL(), false);
++    CFileItem dbItem(tag->GetURL(), false);
+     if (item->HasProperty("item_start"))
+       dbItem.SetProperty("item_start", item->GetProperty("item_start"));
+     return IsSamePath(&dbItem);
+@@ -1366,20 +1346,10 @@ void CFileItem::UpdateInfo(const CFileItem& item,
+   { // copy info across
+     //! @todo premiered info is normally stored in m_dateTime by the db
+ 
+-    if (item.m_videoInfoTag)
+-    {
+-      if (m_videoInfoTag)
+-        *m_videoInfoTag = *item.m_videoInfoTag;
+-      else
+-        m_videoInfoTag = new CVideoInfoTag(*item.m_videoInfoTag);
+-    }
++    if (const auto* source = item.m_videoInfoTag.load())
++      CopyTag(m_videoInfoTag, source);
+     else
+-    {
+-      if (m_videoInfoTag)
+-        delete m_videoInfoTag;
+-
+-      m_videoInfoTag = new CVideoInfoTag;
+-    }
++      *EnsureTag(m_videoInfoTag) = CVideoInfoTag{};
+ 
+     m_pvrRecordingInfoTag = item.m_pvrRecordingInfoTag;
+ 
+@@ -1465,12 +1435,12 @@ void CFileItem::MergeInfo(const CFileItem& item)
+   // TODO: Currently merge the metadata/art info is implemented for video case only
+   if (item.HasVideoInfoTag())
+   {
+-    if (item.m_videoInfoTag)
++    if (const auto* source = item.m_videoInfoTag.load())
+     {
+-      if (m_videoInfoTag)
+-        m_videoInfoTag->Merge(*item.m_videoInfoTag);
++      if (auto* known = m_videoInfoTag.load())
++        known->Merge(*source);
+       else
+-        m_videoInfoTag = new CVideoInfoTag(*item.m_videoInfoTag);
++        CopyTag(m_videoInfoTag, source);
+     }
+ 
+     m_pvrRecordingInfoTag = item.m_pvrRecordingInfoTag;
+@@ -1556,10 +1526,7 @@ void CFileItem::SetFromVideoInfoTag(const CVideoInfoTag &video)
+     SetFolder(false);
+   }
+ 
+-  if (m_videoInfoTag)
+-    *m_videoInfoTag = video;
+-  else
+-    m_videoInfoTag = new CVideoInfoTag(video);
++  CopyTag(m_videoInfoTag, &video);
+ 
+   if (video.m_iSeason == 0)
+     SetProperty("isspecial", "true");
+@@ -2118,7 +2085,7 @@ bool CFileItem::LoadMusicTag()
+   if (!MUSIC::IsAudio(*this))
+     return false;
+   // already loaded?
+-  if (HasMusicInfoTag() && m_musicInfoTag->Loaded())
++  if (auto* tag = m_musicInfoTag.load(); tag && tag->Loaded())
+     return true;
+   // check db
+   CMusicDatabase musicDatabase;
+@@ -2176,13 +2143,11 @@ bool CFileItem::LoadMusicTag()
+ bool CFileItem::LoadGameTag()
+ {
+   // Already loaded?
+-  if (HasGameInfoTag() && m_gameInfoTag->IsLoaded())
++  if (auto* tag = m_gameInfoTag.load(); tag && tag->IsLoaded())
+     return true;
+ 
+   //! @todo
+-  GetGameInfoTag();
+-
+-  m_gameInfoTag->SetLoaded(true);
++  GetGameInfoTag()->SetLoaded(true);
+ 
+   return false;
+ }
+@@ -2389,7 +2354,7 @@ bool CFileItem::LoadDetails()
+ bool CFileItem::HasVideoInfoTag() const
+ {
+   // Note: CPVRRecording is derived from CVideoInfoTag
+-  return m_pvrRecordingInfoTag != nullptr || m_videoInfoTag != nullptr;
++  return GetVideoInfoTag() != nullptr;
+ }
+ 
+ CVideoInfoTag* CFileItem::GetVideoInfoTag()
+@@ -2397,40 +2362,28 @@ CVideoInfoTag* CFileItem::GetVideoInfoTag()
+   // Note: CPVRRecording is derived from CVideoInfoTag
+   if (m_pvrRecordingInfoTag)
+     return m_pvrRecordingInfoTag.get();
+-  else if (!m_videoInfoTag)
+-    m_videoInfoTag = new CVideoInfoTag;
+-
+-  return m_videoInfoTag;
++  return EnsureTag(m_videoInfoTag);
+ }
+ 
+ const CVideoInfoTag* CFileItem::GetVideoInfoTag() const
+ {
+   // Note: CPVRRecording is derived from CVideoInfoTag
+-  return m_pvrRecordingInfoTag ? m_pvrRecordingInfoTag.get() : m_videoInfoTag;
++  return m_pvrRecordingInfoTag ? m_pvrRecordingInfoTag.get() : m_videoInfoTag.load();
+ }
+ 
+ CPictureInfoTag* CFileItem::GetPictureInfoTag()
+ {
+-  if (!m_pictureInfoTag)
+-    m_pictureInfoTag = new CPictureInfoTag;
+-
+-  return m_pictureInfoTag;
++  return EnsureTag(m_pictureInfoTag);
+ }
+ 
+ MUSIC_INFO::CMusicInfoTag* CFileItem::GetMusicInfoTag()
+ {
+-  if (!m_musicInfoTag)
+-    m_musicInfoTag = new MUSIC_INFO::CMusicInfoTag;
+-
+-  return m_musicInfoTag;
++  return EnsureTag(m_musicInfoTag);
+ }
+ 
+ CGameInfoTag* CFileItem::GetGameInfoTag()
+ {
+-  if (!m_gameInfoTag)
+-    m_gameInfoTag = new CGameInfoTag;
+-
+-  return m_gameInfoTag;
++  return EnsureTag(m_gameInfoTag);
+ }
+ 
+ bool CFileItem::HasPVRChannelInfoTag() const
+diff --git a/xbmc/FileItem.h b/xbmc/FileItem.h
+index 001f65d19a005d131765256151d9a07ac7fbb259..1aeb158e791868d5908abc9da1dde6f0933a69dc 100644
+--- a/xbmc/FileItem.h
++++ b/xbmc/FileItem.h
+@@ -246,13 +246,13 @@ public:
+   bool SortsOnBottom() const { return m_specialSort == SortSpecial::BOTTOM; }
+   void SetSpecialSort(SortSpecial sort) { m_specialSort = sort; }
+ 
+-  inline bool HasMusicInfoTag() const { return m_musicInfoTag != nullptr; }
++  inline bool HasMusicInfoTag() const { return m_musicInfoTag.load() != nullptr; }
+ 
+   MUSIC_INFO::CMusicInfoTag* GetMusicInfoTag();
+ 
+   inline const MUSIC_INFO::CMusicInfoTag* GetMusicInfoTag() const
+   {
+-    return m_musicInfoTag;
++    return m_musicInfoTag.load();
+   }
+ 
+   bool HasVideoInfoTag() const;
+@@ -366,23 +366,23 @@ public:
+    */
+   void SetEndOffset(const int64_t offset) { m_lEndOffset = offset; }
+ 
+-  inline bool HasPictureInfoTag() const { return m_pictureInfoTag != nullptr; }
++  inline bool HasPictureInfoTag() const { return m_pictureInfoTag.load() != nullptr; }
+ 
+   inline const CPictureInfoTag* GetPictureInfoTag() const
+   {
+-    return m_pictureInfoTag;
++    return m_pictureInfoTag.load();
+   }
+ 
+   bool HasAddonInfo() const { return m_addonInfo != nullptr; }
+   inline std::shared_ptr<const ADDON::IAddon> GetAddonInfo() const { return m_addonInfo; }
+ 
+-  inline bool HasGameInfoTag() const { return m_gameInfoTag != nullptr; }
++  inline bool HasGameInfoTag() const { return m_gameInfoTag.load() != nullptr; }
+ 
+   KODI::GAME::CGameInfoTag* GetGameInfoTag();
+ 
+   inline const KODI::GAME::CGameInfoTag* GetGameInfoTag() const
+   {
+-    return m_gameInfoTag;
++    return m_gameInfoTag.load();
+   }
+ 
+   CPictureInfoTag* GetPictureInfoTag();
+@@ -615,17 +615,17 @@ private:
+   std::string m_mimetype;
+   std::string m_extrainfo;
+   bool m_doContentLookup{true};
+-  MUSIC_INFO::CMusicInfoTag* m_musicInfoTag{nullptr};
+-  CVideoInfoTag* m_videoInfoTag{nullptr};
++  std::atomic<MUSIC_INFO::CMusicInfoTag*> m_musicInfoTag{nullptr};
++  std::atomic<CVideoInfoTag*> m_videoInfoTag{nullptr};
+   std::shared_ptr<PVR::CPVREpgInfoTag> m_epgInfoTag;
+   std::shared_ptr<PVR::CPVREpgSearchFilter> m_epgSearchFilter;
+   std::shared_ptr<PVR::CPVRRecording> m_pvrRecordingInfoTag;
+   std::shared_ptr<PVR::CPVRTimerInfoTag> m_pvrTimerInfoTag;
+   std::shared_ptr<PVR::CPVRChannelGroupMember> m_pvrChannelGroupMemberInfoTag;
+   std::shared_ptr<PVR::CPVRProvider> m_pvrProviderInfoTag;
+-  CPictureInfoTag* m_pictureInfoTag{nullptr};
++  std::atomic<CPictureInfoTag*> m_pictureInfoTag{nullptr};
+   std::shared_ptr<const ADDON::IAddon> m_addonInfo;
+-  KODI::GAME::CGameInfoTag* m_gameInfoTag{nullptr};
++  std::atomic<KODI::GAME::CGameInfoTag*> m_gameInfoTag{nullptr};
+   std::shared_ptr<const IEvent> m_eventLogEntry;
+   bool m_bIsAlbum{false};
+   int64_t m_lStartOffset{0};
+diff --git a/xbmc/ServiceManager.h b/xbmc/ServiceManager.h
+index 9781d0187c65bfb0b7307851d47fd2c47638d480..deffbc7f87295eff5f99b96d769a192cadc0e6ef 100644
+--- a/xbmc/ServiceManager.h
++++ b/xbmc/ServiceManager.h
+@@ -92,6 +92,11 @@ namespace PROJECTOR
+ class CProjectorControl;
+ }
+ 
++namespace RECEIVER
++{
++class CReceiver;
++}
++
+ class CServiceManager
+ {
+ public:
+@@ -255,8 +260,10 @@ protected:
+   std::unique_ptr<CMediaManager> m_mediaManager;
+ #if !defined(TARGET_WINDOWS) && defined(HAS_OPTICAL_DRIVE)
+   std::unique_ptr<MEDIA_DETECT::CDetectDVDMedia> m_DetectDVDType;
++#endif
+   //! Hades: network control of a home-cinema projector (network/ProjectorControl.h)
+   std::unique_ptr<PROJECTOR::CProjectorControl> m_projectorControl;
+-#endif
++  //! Hades: what the AV receiver says that it gets (network/Receiver.h)
++  std::unique_ptr<RECEIVER::CReceiver> m_receiver;
+   std::unique_ptr<CSlideShowDelegator> m_slideShowDelegator;
+ };
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index f6bcf5f33a72f026caf2a2a04ab3b6351ae78449..e900341bd1871ea97cc7871d8ce23781109c7d11 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -20,6 +20,7 @@
+ #ifdef TARGET_POSIX
+ #include "platform/posix/utils/Descriptors.h"
+ 
++#include <cerrno>
+ #include <dirent.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+@@ -1761,36 +1762,42 @@ bool CUtil::Command(const std::vector<std::string>& arrArgs, bool waitExit)
+   printf("\n");
+ #endif
+ 
++  if (arrArgs.empty() || arrArgs.front().empty())
++    return false;
++
++  // Prepare the complete argument list before forking a multithreaded process.
++  std::vector<char*> args;
++  args.reserve(arrArgs.size() + 1);
++  for (const auto& arg : arrArgs)
++    args.push_back(const_cast<char*>(arg.c_str()));
++  args.push_back(nullptr);
++
+   const long descriptorLimit = KODI::UTILS::POSIX::GetDescriptorLimit();
+-  pid_t child = fork();
+-  int n = 0;
++  const pid_t child = fork();
++  if (child < 0)
++    return false;
++
+   if (child == 0)
+   {
+     if (!waitExit)
+     {
+-      // fork again in order not to leave a zombie process
+-      child = fork();
+-      if (child == -1)
+-        _exit(2);
+-      else if (child != 0)
+-        _exit(0);
++      // Only the intermediate child reports the result of detaching.
++      const pid_t detached = fork();
++      if (detached != 0)
++        _exit(detached < 0 ? 1 : 0);
+     }
+     KODI::UTILS::POSIX::CloseDescriptorsFrom(0, descriptorLimit);
+-    if (!arrArgs.empty())
+-    {
+-      char **args = (char **)alloca(sizeof(char *) * (arrArgs.size() + 3));
+-      memset(args, 0, (sizeof(char *) * (arrArgs.size() + 3)));
+-      for (size_t i=0; i<arrArgs.size(); i++)
+-        args[i] = const_cast<char *>(arrArgs[i].c_str());
+-      execvp(args[0], args);
+-    }
+-  }
+-  else
+-  {
+-    waitpid(child, &n, 0);
++    execvp(args.front(), args.data());
++    _exit(127);
+   }
+ 
+-  return (waitExit) ? (WEXITSTATUS(n) == 0) : true;
++  int status{};
++  pid_t result;
++  do
++  {
++    result = waitpid(child, &status, 0);
++  } while (result < 0 && errno == EINTR);
++  return result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+ }
+ #endif
+ 
+diff --git a/xbmc/filesystem/ZipManager.cpp b/xbmc/filesystem/ZipManager.cpp
+index 4cff95fc5f4c0eda59a7a91c01a12db6481cb5d2..79bd66ff3e1efe9772cfeb1726ed960f2cdd4bf0 100644
+--- a/xbmc/filesystem/ZipManager.cpp
++++ b/xbmc/filesystem/ZipManager.cpp
+@@ -22,40 +22,194 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
+-#include <utility>
++#include <memory>
++#include <mutex>
++#include <thread>
+ 
+ using namespace XFILE;
+ 
+ static constexpr size_t ZC_FLAG_EFS = 1 << 11; // general purpose bit 11 - zip holds utf-8 filenames
+ 
++// A reader keeps the original directory alive even if the next listing
++// replaces it. Only the reader that owns a pending slot may publish it.
++struct CZipManager::Directory
++{
++  int64_t modified{0};
++  int64_t length{0};
++  bool ready{false};
++  //! Whether its reader has finished, with a result or without
++  bool done{false};
++  std::thread::id reader{std::this_thread::get_id()};
++  std::vector<SZipEntry> entries;
++};
++
+ CZipManager::CZipManager() = default;
+ 
+ CZipManager::~CZipManager() = default;
+ 
+-bool CZipManager::GetZipList(const CURL& url, std::vector<SZipEntry>& items)
++std::shared_ptr<const CZipManager::Directory> CZipManager::DirectoryFor(
++    const CURL& url, std::vector<SZipEntry>* list, bool retry)
+ {
+-  struct __stat64 m_StatData = {};
++  if (list)
++    list->clear();
++
++  const auto& file = url.GetHostName();
++  std::shared_ptr<Directory> observed;
++  bool cached{false};
++  // Another thread is reading this directory: take what it reads, rather than read it at the
++  // same time. Wait for one reader only, so that the threads that want an archive that can't be
++  // kept don't take turns. An archive inside another one waits for the outer one, never the
++  // other way round.
++  bool waited{false};
++  const auto find = [&](std::unique_lock<std::mutex>& guard)
++  {
++    const auto it = m_directories.find(file);
++    if (waited || it == m_directories.end() || it->second->ready ||
++        it->second->reader == std::this_thread::get_id())
++      return it;
++    waited = true;
++    const auto pending = it->second;
++    m_directoryRead.wait(guard, [&pending]() { return pending->done; });
++    return m_directories.find(file);
++  };
++  {
++    std::unique_lock guard(m_directoryMutex);
++    const auto it = find(guard);
++    if (it != m_directories.end())
++    {
++      observed = it->second;
++      // Looking up one file needs neither a stat nor a directory copy.
++      cached = observed->ready;
++      if (!list && cached)
++        return observed;
++    }
++  }
+ 
+-  const std::string strFile = url.GetHostName();
+-  if (CFile::Stat(strFile, &m_StatData))
++  // Stat and Open can call back into the manager for a nested archive.
++  struct __stat64 before{};
++  if (CFile::Stat(file, &before) != 0)
+   {
++    if (cached)
++    {
++      std::lock_guard guard(m_directoryMutex);
++      const auto it = m_directories.find(file);
++      if (it != m_directories.end() && it->second == observed)
++        m_directories.erase(it);
++    }
+     CLog::LogF(LOGERROR, "Failed to stat file {}", url.GetRedacted());
+-    return false;
++    return {};
+   }
+ 
+-  const auto it = mZipMap.find(strFile);
+-  if (it != mZipMap.end()) // already listed, just return it if not changed, else release and reread
++  std::shared_ptr<Directory> snapshot;
++  bool listed{false};
++  bool reserved{false};
+   {
+-    const auto it2 = mZipDate.find(strFile);
+-    if (m_StatData.st_mtime == it2->second)
++    // (one that began while this thread asked for the size)
++    std::unique_lock guard(m_directoryMutex);
++    const auto it = find(guard);
++    if (it != m_directories.end() && it->second->ready &&
++        it->second->modified == before.st_mtime && it->second->length == before.st_size)
+     {
+-      items = it->second;
+-      return true;
++      snapshot = it->second;
++      listed = true;
+     }
+-    mZipMap.erase(it);
+-    mZipDate.erase(it2);
++    else
++    {
++      snapshot = std::make_shared<Directory>();
++      snapshot->modified = before.st_mtime;
++      snapshot->length = before.st_size;
++      // A refresh or release during Stat takes precedence over this read.
++      if (it == m_directories.end())
++      {
++        if (!observed)
++        {
++          m_directories.emplace(file, snapshot);
++          reserved = true;
++        }
++      }
++      else if (observed == it->second)
++      {
++        it->second = snapshot;
++        reserved = true;
++      }
++    }
++  }
++
++  if (listed)
++  {
++    if (list)
++      *list = snapshot->entries;
++    return snapshot;
+   }
+ 
++  // However the read ends, whoever waits for it goes on
++  const auto finish = [this](Directory* directory)
++  {
++    {
++      std::lock_guard guard(m_directoryMutex);
++      directory->done = true;
++    }
++    m_directoryRead.notify_all();
++  };
++  std::unique_ptr<Directory, decltype(finish)> reading(snapshot.get(), finish);
++
++  // Reuse the caller's capacity. A failed read must not expose a partial list.
++  auto& entries = list ? *list : snapshot->entries;
++  int64_t length{0};
++  const bool complete = ReadDirectory(file, entries, length);
++
++  // Only local paths get a second stat. For shares and streams, reuse the
++  // length that the ZIP reader needed anyway, without another round trip.
++  const bool local = complete && URIUtils::IsHD(URIUtils::SubstitutePath(file));
++  struct __stat64 after{};
++  const bool checked = local && CFile::Stat(file, &after) == 0;
++  const bool changed =
++      checked && (after.st_mtime != snapshot->modified || after.st_size != snapshot->length);
++  const bool sizeMatches = before.st_size <= 0 || before.st_size == length;
++  const bool cacheable = complete && sizeMatches && (!local || (checked && !changed));
++  if (!complete || changed)
++    entries.clear();
++  else if (list && cacheable)
++    snapshot->entries = entries;
++
++  std::shared_ptr<const Directory> newer;
++  {
++    std::lock_guard guard(m_directoryMutex);
++    const auto it = m_directories.find(file);
++    if (it != m_directories.end() && it->second == snapshot)
++    {
++      if (cacheable)
++        snapshot->ready = true;
++      else
++        m_directories.erase(it);
++    }
++    else if (reserved && complete && !local && it != m_directories.end() && it->second->ready)
++      newer = it->second;
++  }
++  reading.reset();
++  if (newer)
++  {
++    if (list)
++      *list = newer->entries;
++    return newer;
++  }
++
++  // A confirmed replacement invalidates even a complete read. Retry once.
++  // A failed final stat leaves the completed read usable only for this request.
++  if (changed)
++    return retry ? DirectoryFor(url, list, false) : nullptr;
++  return complete ? snapshot : nullptr;
++}
++
++bool CZipManager::GetZipList(const CURL& url, std::vector<SZipEntry>& items)
++{
++  return DirectoryFor(url, &items) != nullptr;
++}
++
++bool CZipManager::ReadDirectory(const std::string& strFile,
++                                std::vector<SZipEntry>& items,
++                                int64_t& fileSize)
++{
+   CFile mFile;
+   if (!mFile.Open(strFile))
+   {
+@@ -77,17 +231,13 @@ bool CZipManager::GetZipList(const CURL& url, std::vector<SZipEntry>& items)
+     CLog::LogF(LOGWARNING,
+                "ZIP split archive header found. Trying to process as a single archive..");
+ 
+-  // push date for update detection
+-  mZipDate.insert(make_pair(strFile, m_StatData.st_mtime));
+-
+   const bool Is64{IsZip64(mFile)};
+ 
+   // Look for end of central directory record
+   // Zipfile comment may be up to 65535 bytes
+   // End of central directory record is 22 bytes (ECDREC_SIZE)
+   // -> need to check the last 65557 bytes
+-  int64_t fileSize = mFile.GetLength();
+-  // Don't need to look in the last 18 bytes (ECDREC_SIZE-4)
++  fileSize = mFile.GetLength();  // Don't need to look in the last 18 bytes (ECDREC_SIZE-4)
+   // But as we need to do overlapping between blocks (3 bytes),
+   // we start the search at ECDREC_SIZE-1 from the end of file
+   if (fileSize < ECDREC_SIZE)
+@@ -198,11 +348,9 @@ bool CZipManager::GetZipList(const CURL& url, std::vector<SZipEntry>& items)
+     }
+ 
+     // Get the filename just after the central file header
+-    std::vector<char> bufName(ze.flength);
+-    if (mFile.Read(bufName.data(), ze.flength) != ze.flength)
++    std::string strName(ze.flength, '\0');
++    if (mFile.Read(strName.data(), ze.flength) != ze.flength)
+       return false;
+-    std::string strName(bufName.data(), bufName.size());
+-    bufName.clear();
+     if ((ze.flags & ZC_FLAG_EFS) == 0)
+     {
+       std::string tmp(strName);
+@@ -269,32 +417,21 @@ bool CZipManager::GetZipList(const CURL& url, std::vector<SZipEntry>& items)
+     ze.offset = static_cast<int64_t>(ze.lhdrOffset) + LHDR_SIZE + ze.flength + ze.elength;
+   }
+ 
+-  mZipMap.insert(make_pair(strFile, items));
+   mFile.Close();
+   return true;
+ }
+ 
+ bool CZipManager::GetZipEntry(const CURL& url, SZipEntry& item)
+ {
+-  const std::string& strFile = url.GetHostName();
+-
+-  std::map<std::string, std::vector<SZipEntry> >::iterator it = mZipMap.find(strFile);
+-  std::vector<SZipEntry> items;
+-  if (it == mZipMap.end()) // we need to list the zip
+-  {
+-    GetZipList(url,items);
+-  }
+-  else
+-  {
+-    items = it->second;
+-  }
++  const auto directory = DirectoryFor(url, nullptr);
++  if (!directory)
++    return false;
+ 
+-  const std::string& strFileName = url.GetFileName();
+-  for (const auto& it2 : items)
++  for (const auto& candidate : directory->entries)
+   {
+-    if (std::string(it2.name) == strFileName)
++    if (url.GetFileName() == candidate.name)
+     {
+-      item = it2;
++      item = candidate;
+       return true;
+     }
+   }
+@@ -311,7 +448,9 @@ bool CZipManager::ExtractArchive(const CURL& archive, const std::string& strPath
+ {
+   std::vector<SZipEntry> entry;
+   CURL url = URIUtils::CreateArchivePath("zip", archive);
+-  GetZipList(url, entry);
++  if (!GetZipList(url, entry))
++    return false;
++
+   for (const auto& it : entry)
+   {
+     if (it.name[strlen(it.name) - 1] == '/') // skip dirs
+@@ -364,14 +503,9 @@ void CZipManager::readCHeader(const char* buffer, SZipEntry& info)
+ 
+ void CZipManager::release(const std::string& strPath)
+ {
+-  CURL url(strPath);
+-  std::map<std::string, std::vector<SZipEntry> >::iterator it= mZipMap.find(url.GetHostName());
+-  if (it != mZipMap.end())
+-  {
+-    std::map<std::string,int64_t>::iterator it2=mZipDate.find(url.GetHostName());
+-    mZipMap.erase(it);
+-    mZipDate.erase(it2);
+-  }
++  const CURL url(strPath);
++  std::lock_guard guard(m_directoryMutex);
++  m_directories.erase(url.GetHostName());
+ }
+ 
+ bool CZipManager::IsZip64(CFile& file)
+diff --git a/xbmc/filesystem/ZipManager.h b/xbmc/filesystem/ZipManager.h
+index 955be05c9d484875a62a5a5e39fe86228e09ae5f..6e1461e4ed40712bace4202de633c4a28ae2b34d 100644
+--- a/xbmc/filesystem/ZipManager.h
++++ b/xbmc/filesystem/ZipManager.h
+@@ -8,9 +8,12 @@
+ 
+ #pragma once
+ 
++#include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
+ #include <map>
++#include <memory>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -80,8 +83,17 @@ public:
+   static void ParseZip64ExtraField(const char* buf, uint16_t length, SZipEntry& info);
+ 
+ private:
+-  std::map<std::string,std::vector<SZipEntry> > mZipMap;
+-  std::map<std::string, int64_t> mZipDate;
++  struct Directory;
++  std::shared_ptr<const Directory> DirectoryFor(const CURL& url,
++                                                std::vector<SZipEntry>* list,
++                                                bool retry = true);
++  static bool ReadDirectory(const std::string& strFile,
++                            std::vector<SZipEntry>& items,
++                            int64_t& fileSize);
++
++  std::mutex m_directoryMutex;
++  std::condition_variable m_directoryRead;
++  std::map<std::string, std::shared_ptr<Directory>> m_directories;
+ 
+   static bool ReadZip64EOCD(XFILE::CFile& file, uint64_t& cdirOffset, uint64_t& cdirSize);
+ 
+diff --git a/xbmc/filesystem/test/TestZipManager.cpp b/xbmc/filesystem/test/TestZipManager.cpp
+index 1812e0110f0be78c20f5f7836b56aad47140ed77..36e0fca8ebfb1f41c1593cd6e91b19a71f89c00d 100644
+--- a/xbmc/filesystem/test/TestZipManager.cpp
++++ b/xbmc/filesystem/test/TestZipManager.cpp
+@@ -13,6 +13,9 @@
+ #include "utils/RegExp.h"
+ #include "utils/URIUtils.h"
+ 
++#include <atomic>
++#include <cstring>
++#include <thread>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -52,3 +55,114 @@ TEST(TestZipManager, PathTraversal)
+   ASSERT_FALSE(pathTraversal.RegFind("test.txt..") >= 0);
+   ASSERT_FALSE(pathTraversal.RegFind("test..test.txt") >= 0);
+ }
++
++TEST(TestZipManager, RefreshReplacesTheCallersList)
++{
++  CZipManager manager;
++  const CURL package{XBMC_REF_FILE_PATH("xbmc/filesystem/test/reffile.txt.zip")};
++  const CURL root = URIUtils::CreateArchivePath("zip", package);
++  std::vector<SZipEntry> entries;
++  ASSERT_TRUE(manager.GetZipList(root, entries));
++  ASSERT_FALSE(entries.empty());
++  const size_t count = entries.size();
++  const SZipEntry first = entries.front();
++  const CURL member = URIUtils::CreateArchivePath("zip", package, first.name);
++
++  // The output buffer and the cache must not share mutable storage.
++  entries.front().name[0] = '\0';
++  SZipEntry found;
++  ASSERT_TRUE(manager.GetZipEntry(member, found));
++  EXPECT_STREQ(first.name, found.name);
++
++  manager.release(root.Get());
++  ASSERT_TRUE(manager.GetZipList(root, entries));
++  ASSERT_EQ(count, entries.size());
++  EXPECT_STREQ(first.name, entries.front().name);
++  EXPECT_EQ(first.offset, entries.front().offset);
++}
++
++TEST(TestZipManager, FirstReadersTogether)
++{
++  CZipManager manager;
++  const CURL package{XBMC_REF_FILE_PATH("xbmc/filesystem/test/reffile.txt.zip")};
++  const CURL missing{XBMC_REF_FILE_PATH("xbmc/filesystem/test/missing-package.zip")};
++  const CURL root = URIUtils::CreateArchivePath("zip", package);
++  std::vector<SZipEntry> entries;
++  ASSERT_TRUE(manager.GetZipList(root, entries));
++  ASSERT_FALSE(entries.empty());
++  const CURL member = URIUtils::CreateArchivePath("zip", package, entries.front().name);
++
++  std::atomic<int> wrong{0};
++  for (int pass = 0; pass < 64; ++pass)
++  {
++    manager.release(root.Get());
++    std::vector<std::thread> readers;
++    for (int i = 0; i < 8; ++i)
++      readers.emplace_back(
++          [&, i]
++          {
++            std::vector<SZipEntry> list;
++            SZipEntry found;
++            if (i % 4 == 3)
++              wrong += manager.GetZipList(URIUtils::CreateArchivePath("zip", missing), list);
++            else if (i % 2)
++              wrong += !manager.GetZipList(root, list) || list.size() != entries.size();
++            else
++              wrong += !manager.GetZipEntry(member, found) || found.offset != entries.front().offset;
++          });
++    for (auto& reader : readers)
++      reader.join();
++  }
++  EXPECT_EQ(0, wrong);
++}
++
++TEST(TestZipManager, FailedListingDiscardsPreviousResults)
++{
++  CZipManager manager;
++  const CURL missing{XBMC_REF_FILE_PATH("xbmc/filesystem/test/missing-package.zip")};
++  std::vector<SZipEntry> entries(1);
++  EXPECT_FALSE(manager.GetZipList(URIUtils::CreateArchivePath("zip", missing), entries));
++  EXPECT_TRUE(entries.empty());
++}
++
++TEST(TestZipManager, ListAndOpenMembersAcrossRefreshes)
++{
++  CZipManager manager;
++  const CURL package{XBMC_REF_FILE_PATH("xbmc/filesystem/test/reffile.txt.zip")};
++  const CURL root = URIUtils::CreateArchivePath("zip", package);
++  std::vector<SZipEntry> entries;
++  ASSERT_TRUE(manager.GetZipList(root, entries));
++  ASSERT_FALSE(entries.empty());
++  const SZipEntry original = entries.front();
++  const CURL member = URIUtils::CreateArchivePath("zip", package, original.name);
++  const auto path = root.Get();
++  std::atomic<bool> started{false};
++  bool readsMatch{true};
++
++  std::thread worker([&]
++  {
++    SZipEntry found;
++    started = true;
++    for (int i = 0; i < 2048; ++i)
++    {
++      if (!manager.GetZipEntry(member, found) || found.offset != original.offset ||
++          found.crc32 != original.crc32 || std::strcmp(found.name, original.name) != 0)
++      {
++        readsMatch = false;
++        break;
++      }
++    }
++  });
++
++  while (!started)
++    std::this_thread::yield();
++  for (int pass = 0; pass < 64; ++pass)
++  {
++    manager.release(path);
++    std::vector<SZipEntry> fresh;
++    EXPECT_TRUE(manager.GetZipList(root, fresh));
++    EXPECT_EQ(entries.size(), fresh.size());
++  }
++  worker.join();
++  EXPECT_TRUE(readsMatch);
++}
+diff --git a/xbmc/interfaces/json-rpc/JSONRPC.cpp b/xbmc/interfaces/json-rpc/JSONRPC.cpp
+index cb2c034eb5a5c70b87f801aa47d11b6f174f8f10..a40cb1e8718a333b8422d078f8ff14eccab3b0a9 100644
+--- a/xbmc/interfaces/json-rpc/JSONRPC.cpp
++++ b/xbmc/interfaces/json-rpc/JSONRPC.cpp
+@@ -32,6 +32,7 @@
+ #include "utils/log.h"
+ 
+ #include <string.h>
++#include <utility>
+ 
+ using namespace KODI;
+ using namespace JSONRPC;
+@@ -224,7 +225,7 @@ JSONRPC_STATUS CJSONRPC::NotifyAll(const std::string &method, ITransportLayer *t
+ 
+ std::string CJSONRPC::MethodCall(const std::string &inputString, ITransportLayer *transport, IClient *client)
+ {
+-  CVariant inputroot, outputroot, result;
++  CVariant inputroot, outputroot;
+   bool hasResponse = false;
+ 
+   CLog::Log(LOGDEBUG, LOGJSONRPC, "JSONRPC: Incoming request: {}", inputString);
+@@ -247,7 +248,7 @@ std::string CJSONRPC::MethodCall(const std::string &inputString, ITransportLayer
+           CVariant response;
+           if (HandleMethodCall(*itr, response, transport, client))
+           {
+-            outputroot.append(response);
++            outputroot.append(std::move(response));
+             hasResponse = true;
+           }
+         }
+@@ -289,7 +290,7 @@ bool CJSONRPC::HandleMethodCall(const CVariant& request, CVariant& response, ITr
+     if ((errorCode = CJSONServiceDescription::CheckCall(methodName.c_str(), request["params"], transport, client, isNotification, method, params)) == OK)
+       errorCode = method(methodName, transport, client, params, result);
+     else
+-      result = params;
++      result = std::move(params);
+   }
+   else
+   {
+@@ -300,9 +301,12 @@ bool CJSONRPC::HandleMethodCall(const CVariant& request, CVariant& response, ITr
+     errorCode = InvalidRequest;
+   }
+ 
+-  BuildResponse(request, errorCode, result, response);
++  // Notifications still execute, but have no response to assemble.
++  if (isNotification)
++    return false;
+ 
+-  return !isNotification;
++  BuildResponse(request, errorCode, std::move(result), response);
++  return true;
+ }
+ 
+ inline bool CJSONRPC::IsProperJSONRPC(const CVariant& inputroot)
+@@ -310,7 +314,10 @@ inline bool CJSONRPC::IsProperJSONRPC(const CVariant& inputroot)
+   return inputroot.isMember("jsonrpc") && inputroot["jsonrpc"].isString() && inputroot["jsonrpc"] == CVariant("2.0") && inputroot.isMember("method") && inputroot["method"].isString() && (!inputroot.isMember("params") || inputroot["params"].isArray() || inputroot["params"].isObject());
+ }
+ 
+-inline void CJSONRPC::BuildResponse(const CVariant& request, JSONRPC_STATUS code, const CVariant& result, CVariant& response)
++inline void CJSONRPC::BuildResponse(const CVariant& request,
++                                    JSONRPC_STATUS code,
++                                    CVariant&& result,
++                                    CVariant& response)
+ {
+   response["jsonrpc"] = "2.0";
+   response["id"] = request.isMember("id") ? request["id"] : CVariant();
+@@ -318,7 +325,7 @@ inline void CJSONRPC::BuildResponse(const CVariant& request, JSONRPC_STATUS code
+   switch (code)
+   {
+     case OK:
+-      response["result"] = result;
++      response["result"] = std::move(result);
+       break;
+     case ACK:
+       response["result"] = "OK";
+@@ -332,7 +339,7 @@ inline void CJSONRPC::BuildResponse(const CVariant& request, JSONRPC_STATUS code
+       response["error"]["code"] = status->status;
+       response["error"]["message"] = status->message;
+       if (status->hasData && !result.isNull())
+-        response["error"]["data"] = result;
++        response["error"]["data"] = std::move(result);
+       break;
+     }
+   }
+diff --git a/xbmc/interfaces/json-rpc/JSONRPC.h b/xbmc/interfaces/json-rpc/JSONRPC.h
+index 2e94576b186ced70707e66170d964f326710df3b..08d3d749ed0679b524fa16ea353f562ed8884727 100644
+--- a/xbmc/interfaces/json-rpc/JSONRPC.h
++++ b/xbmc/interfaces/json-rpc/JSONRPC.h
+@@ -65,7 +65,10 @@ namespace JSONRPC
+     static bool HandleMethodCall(const CVariant& request, CVariant& response, ITransportLayer *transport, IClient *client);
+     static inline bool IsProperJSONRPC(const CVariant& inputroot);
+ 
+-    inline static void BuildResponse(const CVariant& request, JSONRPC_STATUS code, const CVariant& result, CVariant& response);
++    inline static void BuildResponse(const CVariant& request,
++                                     JSONRPC_STATUS code,
++                                     CVariant&& result,
++                                     CVariant& response);
+ 
+     static bool m_initialized;
+   };
+diff --git a/xbmc/network/TCPServer.cpp b/xbmc/network/TCPServer.cpp
+index 56e9b35c0e95962fbdf4e64e695506f00b4242fe..60dbc931cb6d2601a1d78c4ae9458688b176f308 100644
+--- a/xbmc/network/TCPServer.cpp
++++ b/xbmc/network/TCPServer.cpp
+@@ -1111,10 +1111,6 @@ void CTCPServer::WaitForWorkers()
+ 
+ void CTCPServer::CTCPClient::PushBuffer(CTCPServer* host, const char* buffer, int length)
+ {
+-  bool inObject = false;
+-  bool inString = false;
+-  bool escapeNext = false;
+-
+   for (int i = 0; i < length; i++)
+   {
+     char c = buffer[i];
+@@ -1140,42 +1136,29 @@ void CTCPServer::CTCPClient::PushBuffer(CTCPServer* host, const char* buffer, in
+         RequestClose();
+         return;
+       }
+-      if (inObject)
++      // One read can end anywhere in a string, including just after a backslash.
++      if (m_stringState == StringState::Escaped)
+       {
+-        if (!inString)
+-        {
+-          if (c == '"')
+-            inString = true;
+-        }
+-        else
+-        {
+-          if (escapeNext)
+-          {
+-            escapeNext = false;
+-          }
+-          else
+-          {
+-            if (c == '\\')
+-              escapeNext = true;
+-            else if (c == '"')
+-              inString = false;
+-          }
+-        }
++        m_stringState = StringState::Text;
++        continue;
+       }
+-      if (!inString)
++      if (c == '"')
+       {
+-        if (c == m_beginChar)
+-        {
+-          m_beginBrackets++;
+-          inObject = true;
+-        }
+-        else if (c == m_endChar)
+-        {
+-          m_endBrackets++;
+-          if (m_beginBrackets == m_endBrackets)
+-            inObject = false;
+-        }
++        m_stringState =
++            m_stringState == StringState::Text ? StringState::Outside : StringState::Text;
++        continue;
+       }
++      if (m_stringState == StringState::Text)
++      {
++        if (c == '\\')
++          m_stringState = StringState::Escaped;
++        continue;
++      }
++
++      if (c == m_beginChar)
++        ++m_beginBrackets;
++      else if (c == m_endChar)
++        ++m_endBrackets;
+       if (m_beginBrackets > 0 && m_endBrackets > 0 && m_beginBrackets == m_endBrackets)
+       {
+         // Once StopServer() has been called nothing more is started or sent, as StopServer(true)
+@@ -1218,6 +1201,7 @@ void CTCPServer::CTCPClient::Copy(const CTCPClient& client)
+   m_cliaddr           = client.m_cliaddr;
+   m_addrlen           = client.m_addrlen;
+   m_announcementflags = client.m_announcementflags;
++  m_stringState = client.m_stringState;
+   m_beginBrackets     = client.m_beginBrackets;
+   m_endBrackets       = client.m_endBrackets;
+   m_beginChar         = client.m_beginChar;
+diff --git a/xbmc/network/TCPServer.h b/xbmc/network/TCPServer.h
+index 376ee538381d3ce98468d41a58ea933d1cff6a5c..7c0326bfe952eff899d753419d2d081beb7a6daf 100644
+--- a/xbmc/network/TCPServer.h
++++ b/xbmc/network/TCPServer.h
+@@ -189,6 +189,13 @@ namespace JSONRPC
+ 
+       bool m_new;
+       int m_announcementflags;
++      enum class StringState
++      {
++        Outside,
++        Text,
++        Escaped
++      };
++      StringState m_stringState{StringState::Outside};
+       int m_beginBrackets, m_endBrackets;
+       char m_beginChar, m_endChar;
+       std::string m_buffer;
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index 0611befad9beab0f89c6ef39c0bfcf6e5806db7b..85c57128440d4ca589fed69d6fa7145fe270ec0d 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -1360,13 +1360,6 @@ void CMediaManager::DiscArrived()
+ }
+ #endif
+ 
+-void CMediaManager::SendSourcesUpdate()
+-{
+-  CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_SOURCES);
+-  if (CGUIComponent* gui = CServiceBroker::GetGUI())
+-    gui->GetWindowManager().SendThreadMessage(msg);
+-}
+-
+ void CMediaManager::ResetBlurayPlaylistStatus()
+ {
+ #ifndef TARGET_WINDOWS
+@@ -1417,6 +1410,13 @@ void CMediaManager::SetHasOpticalDrive(bool bstatus)
+     ResetDriveCaches();
+ }
+ 
++void CMediaManager::SendSourcesUpdate()
++{
++  CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_SOURCES);
++  if (CGUIComponent* gui = CServiceBroker::GetGUI())
++    gui->GetWindowManager().SendThreadMessage(msg);
++}
++
+ bool CMediaManager::Eject(const std::string& mountpath)
+ {
+ #ifdef HAS_OPTICAL_DRIVE
+diff --git a/xbmc/utils/URIUtils.cpp b/xbmc/utils/URIUtils.cpp
+index 3aaba19e7ac1e2c3e35752650509628dc5037eb0..33716909d84e1845e964a66054e3371c2255576e 100644
+--- a/xbmc/utils/URIUtils.cpp
++++ b/xbmc/utils/URIUtils.cpp
+@@ -16,8 +16,8 @@
+ #include "Util.h"
+ #ifdef HAVE_LIBBLURAY
+ #include "filesystem/BlurayDirectory.h"
+-#include "filesystem/HttpSourceMemory.h"
+ #endif
++#include "filesystem/HttpSourceMemory.h"
+ #include "filesystem/MultiPathDirectory.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "filesystem/StackDirectory.h"

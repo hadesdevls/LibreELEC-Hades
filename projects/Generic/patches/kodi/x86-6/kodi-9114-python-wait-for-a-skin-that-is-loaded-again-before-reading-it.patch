@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:08:49 +0000
+Subject: [PATCH] Python: wait for a skin that is loaded again before reading
+ it
+
+getInfoLabel() with a variable or a map of the skin could read freed
+memory while the skin was loaded again. It now waits for the frame that
+is being made. VideoPlayer.PlaylistLength and
+VideoPlayer.PlaylistPosition gave those of the music list for a film.
+They are now of the list that plays, and a live TV channel no longer has
+the buttons of a list.
+---
+ addons/skin.estuary/xml/Includes_MediaMenu.xml | 4 ++--
+ addons/skin.estuary/xml/PlayerControls.xml     | 2 +-
+ addons/skin.estuary/xml/VideoOSD.xml           | 6 +++---
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp          | 6 +++++-
+ xbmc/interfaces/legacy/ModuleXbmc.cpp          | 9 +++++++++
+ 5 files changed, 20 insertions(+), 7 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/Includes_MediaMenu.xml b/addons/skin.estuary/xml/Includes_MediaMenu.xml
+index 7ef084a86c774610ed58fd697afc0184dc863706..bced02e718287e24a4ca01dc7f2cb0abf8ba0db3 100644
+--- a/addons/skin.estuary/xml/Includes_MediaMenu.xml
++++ b/addons/skin.estuary/xml/Includes_MediaMenu.xml
+@@ -239,7 +239,7 @@
+ 							<param name="control_id" value="14104" />
+ 							<param name="onclick" value="Next" />
+ 							<param name="icon" value="icons/now-playing/next.png" />
+-							<param name="visible" value="Integer.IsLess(Playlist.Position(video), Playlist.Length(video)) | MusicPlayer.HasNext" />
++							<param name="visible" value="Integer.IsLess(VideoPlayer.PlaylistPosition, VideoPlayer.PlaylistLength) | MusicPlayer.HasNext" />
+ 						</include>
+ 						<include content="IconButton">
+ 							<param name="control_id" value="14105" />
+@@ -341,7 +341,7 @@
+ 					<param name="control_id" value="14104" />
+ 					<param name="onclick" value="PlayerControl(Next)" />
+ 					<param name="icon" value="icons/now-playing/next.png" />
+-					<param name="visible" value="Integer.IsLess(Playlist.Position(video), Playlist.Length(video)) | MusicPlayer.HasNext" />
++					<param name="visible" value="Integer.IsLess(VideoPlayer.PlaylistPosition, VideoPlayer.PlaylistLength) | MusicPlayer.HasNext" />
+ 				</include>
+ 				<include content="IconButton">
+ 					<param name="control_id" value="14105" />
+diff --git a/addons/skin.estuary/xml/PlayerControls.xml b/addons/skin.estuary/xml/PlayerControls.xml
+index de346a903c52920e3f4e10257a78799cfa319ed3..0007018cd036b66ea4f3c2e10b198818639d7134 100644
+--- a/addons/skin.estuary/xml/PlayerControls.xml
++++ b/addons/skin.estuary/xml/PlayerControls.xml
+@@ -112,7 +112,7 @@
+ 						<param name="texture" value="osd/fullscreen/buttons/next.png"/>
+ 					</include>
+ 					<onclick>PlayerControl(Next)</onclick>
+-					<visible>!VideoPlayer.Content(livetv) + [Integer.IsGreater(Playlist.Length(video),1) | Integer.IsGreater(Playlist.Length(music),1)]</visible>
++					<visible>!VideoPlayer.Content(livetv) + [Integer.IsGreater(VideoPlayer.PlaylistLength,1) | Integer.IsGreater(MusicPlayer.PlaylistLength,1)]</visible>
+ 				</control>
+ 				<control type="group" id="699">
+ 					<width>125</width>
+diff --git a/addons/skin.estuary/xml/VideoOSD.xml b/addons/skin.estuary/xml/VideoOSD.xml
+index 91c1983a112c67ae8320effbffd2645092c071ce..9d53a845cc65e79ad0d025cadd5820179530d4e4 100644
+--- a/addons/skin.estuary/xml/VideoOSD.xml
++++ b/addons/skin.estuary/xml/VideoOSD.xml
+@@ -53,7 +53,7 @@
+ 							<param name="texture" value="osd/fullscreen/buttons/previous.png"/>
+ 						</include>
+ 						<onclick>PlayerControl(Previous)</onclick>
+-						<visible>Player.HasSceneMarkers | Player.ChapterCount | Integer.IsGreater(Playlist.Length(video),1) | [Player.SeekEnabled + VideoPlayer.Content(livetv)]</visible>
++						<visible>Player.HasSceneMarkers | Player.ChapterCount | Integer.IsGreater(VideoPlayer.PlaylistLength,1) | [Player.SeekEnabled + VideoPlayer.Content(livetv)]</visible>
+ 					</control>
+ 					<control type="radiobutton" id="601">
+ 						<include content="OSDButton">
+@@ -108,7 +108,7 @@
+ 							<param name="texture" value="osd/fullscreen/buttons/next.png"/>
+ 						</include>
+ 						<onclick>PlayerControl(Next)</onclick>
+-						<visible>Player.HasSceneMarkers | Player.ChapterCount | Integer.IsGreater(Playlist.Length(video),1) | PVR.IsTimeShift</visible>
++						<visible>Player.HasSceneMarkers | Player.ChapterCount | Integer.IsGreater(VideoPlayer.PlaylistLength,1) | PVR.IsTimeShift</visible>
+ 					</control>
+ 					<control type="radiobutton" id="608">
+ 						<textureradioonfocus colordiffuse="white">osd/fullscreen/buttons/record-white.png</textureradioonfocus>
+@@ -172,7 +172,7 @@
+ 						</include>
+ 						<onclick>Dialog.Close(all, true)</onclick>
+ 						<onclick>ActivateWindow(videoplaylist)</onclick>
+-						<visible>Integer.IsGreater(Playlist.Length(video),1)</visible>
++						<visible>Integer.IsGreater(VideoPlayer.PlaylistLength,1)</visible>
+ 					</control>
+ 					<control type="radiobutton" id="70043">
+ 						<include content="OSDButton">
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index 8bcf0ec148244f54b8d72b308d88a0ca1bef444c..657d8b0dc5d750c194831034abf5afad45491148 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -630,8 +630,12 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
+     case PLAYLIST_POSITION:
+     case PLAYLIST_RANDOM:
+     case PLAYLIST_REPEAT:
++      // Hades: without a name of a list it is the one that plays, as it is written down
++      // (GUIInfoManager.cpp), and not that of the music
+       value = GUIINFO::GetPlaylistLabel(info.GetInfo(),
+-                                        PLAYLIST::Id{static_cast<int>(info.GetData1())});
++                                        info.GetData2() > 0
++                                            ? PLAYLIST::Id{static_cast<int>(info.GetData1())}
++                                            : PLAYLIST::Id::TYPE_NONE);
+       return true;
+     default:
+       break;
+diff --git a/xbmc/interfaces/legacy/ModuleXbmc.cpp b/xbmc/interfaces/legacy/ModuleXbmc.cpp
+index 7d39d5723b211ca69970787e18525c18cd5c6041..39f9408f3b69e276d4a17bff5bbfe4b1e4e7029d 100644
+--- a/xbmc/interfaces/legacy/ModuleXbmc.cpp
++++ b/xbmc/interfaces/legacy/ModuleXbmc.cpp
+@@ -24,6 +24,7 @@
+ #include "aojsonrpc.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPowerHandling.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "guilib/GUIAudioManager.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -56,6 +57,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <string_view>
+ #include <vector>
+ 
+ using namespace KODI;
+@@ -325,6 +327,13 @@ namespace XBMCAddon
+         return ret;
+       }
+ 
++      // Hades: a variable or a map of the skin is read from what the main thread throws away and
++      // loads again with the skin (CSkinInfo::LoadIncludes()): not while this one reads it. Any
++      // other label is read without a wait for the main thread, as always.
++      const std::string_view text{cLine};
++      const CFrameMoveGuardLock guard((text.find("VAR[") != std::string_view::npos ||
++                                       text.find("MAP[") != std::string_view::npos) &&
++                                      !CServiceBroker::GetAppMessenger()->IsProcessThread());
+       CGUIInfoManager& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+       int ret = infoMgr.TranslateString(cLine);
+       //doesn't seem to be a single InfoTag?

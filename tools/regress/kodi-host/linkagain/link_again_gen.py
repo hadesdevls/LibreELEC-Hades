@@ -22,9 +22,14 @@ def write(name, text):
 
 
 write('LinkAgain.inc', (G / 'LinkAgain.h').read_text(encoding='utf-8').replace('#pragma once\n', ''))
+write('HdrMoreBits.inc', (G / 'HdrMoreBits.h').read_text(encoding='utf-8').replace('#pragma once\n', '')
+      .replace('#include "utils/log.h"', ''))
 gles = (G / 'WinSystemGbmGLESContext.cpp').read_text(encoding='utf-8')
 write('link_again_look.inc',
-      between(gles, 'void CWinSystemGbmGLESContext::ResendSignal()\n', '\n// Hades: what went out of HDR, as the depth question') +
+      between(gles, 'void CWinSystemGbmGLESContext::RelinkOffResult(bool off)', '\nvoid CWinSystemGbmGLESContext::LookForRelink()') +
+      between(gles, 'void CWinSystemGbmGLESContext::ResendSignal()\n',
+              '\n#ifdef HAVE_DVBRIDGE\nvoid CWinSystemGbmGLESContext::BetweenFrames(') +
+      between(gles, 'void CWinSystemGbmGLESContext::TakeOtherForm()\n', '\nvoid CWinSystemGbmGLESContext::AskOtherForm()') +
       between(gles, 'bool CWinSystemGbmGLESContext::LinkAgainBusy() const\n', '\nbool CWinSystemGbmGLESContext::HoldsModeForVideo('))
 gbm = (G / 'WinSystemGbm.cpp').read_text(encoding='utf-8')
 flip = between(gbm, 'bool CWinSystemGbm::FlipDVBridgePage(', '\n}\n')

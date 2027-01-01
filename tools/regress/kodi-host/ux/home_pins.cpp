@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Hades
 
+#include "windows/HomeMenu.h"
 #include "windows/HomePins.h"
 
 #include <algorithm>
@@ -90,10 +91,68 @@ void CheckPins(const Pins& pins, const std::vector<Pin>& expected)
   for (size_t i = 0; i < std::min(page.Count(), first.size()); ++i)
     CHECK(page[i].key == first[i].key && page[i].where == first[i].where);
 }
+
+void Categories()
+{
+  using KODI::HOME::MenuOrder;
+  using KODI::HOME::MenuSelection;
+  const std::vector<std::string_view> original{
+      "movies", "tvshows", "own", "music", "disc", "musicvideos", "livetv", "radio",
+      "games", "addons", "pictures", "video", "favorites", "weather", "folder1", "folder2",
+      "folder3", "folder4"};
+  const auto defaults = MenuOrder{}.Ids();
+  CHECK(defaults.size() == static_cast<size_t>(MenuOrder::TAB_COUNT));
+  for (size_t from = 0; from < original.size(); ++from)
+    for (size_t to = 0; to < original.size(); ++to)
+    {
+      auto expected = original;
+      expected.erase(expected.begin() + from);
+      expected.insert(expected.begin() + to, original[from]);
+      std::vector<std::string_view> ids{"hades"};
+      for (const auto id : expected)
+        if (id == "own")
+          ids.insert(ids.end(), {"own1", "own2", "own3"});
+        else
+          ids.emplace_back(id);
+      MenuOrder order;
+      order.Move(from, to);
+      CHECK(order.Ids() == ids);
+      CHECK(order.Save().empty() == (from == to));
+      CHECK(MenuOrder::Read(order.Save()).Ids() == ids);
+      order.Move(to, from);
+      CHECK(order.Save().empty());
+    }
+  const std::string rest = ",own,music,disc,musicvideos,livetv,radio,games,addons,pictures,video,favorites,weather";
+  for (const auto& bad : {"v2:tvshows,movies" + rest, "v1:tvshows,tvshows" + rest,
+                          "v1:other,movies" + rest, "v1:tvshows" + rest, "v1:tvshows,movies" + rest + ",",
+                          "v1:" + std::string(500, 'x'), "v1:tvshows,plugin://a/" + rest})
+    CHECK(MenuOrder::Read(bad).Ids() == defaults);
+  const auto oldOrder = "v1:tvshows,movies" + rest;
+  const auto read = MenuOrder::Read(oldOrder);
+  CHECK(read.Save() == oldOrder);
+  CHECK(read.Ids()[1] == "tvshows" && read.Ids().back() == "folder4");
+  const auto current = "v2:tvshows,movies" + rest + ",folder4,folder3,folder2,folder1";
+  CHECK(MenuOrder::Read(current).Save() == current);
+  for (const auto& bad : {current + ",", current + ",folder1", oldOrder + ",folder1",
+                          "v2:tvshows,movies" + rest + ",folder1,folder2,folder3,folder3",
+                          "v1:tvshows,folder1" + rest})
+    CHECK(MenuOrder::Read(bad).Ids() == defaults);
+  const MenuSelection old{7, 2, {"hades", "movies", "tvshows", "music", "disc"}, {}};
+  CHECK(old.Resolve({7, 2, {"hades", "tvshows", "music", "disc"}, {}}) == 1);
+  CHECK(old.Resolve({7, 0, {"hades", "disc", "movies", "music"}, {}}) == 3);
+  CHECK(old.Resolve({7, 0, {"hades", "movies"}, {}}) == 1);
+  CHECK(old.Resolve({7, 0, {"hades"}, {}}) == 0);
+  CHECK(old.Resolve({19, 0, old.visible, {}}) == 0);
+  CHECK(old.Resolve({}) == -1);
+  const MenuSelection slot{7, 2, {"hades", "first", "second", "music"}, {}};
+  CHECK(slot.Resolve({7, 2, {"hades", "second", "music"}, {}}) == 1);
+  CHECK(slot.Resolve({7, 2, {"hades", "other", "music"}, {}}) == 2);
+}
 } // namespace
 
 int main()
 {
+  Categories();
   Pins pins;
   std::vector<Pin> expected;
   CHECK(Pins::MAX_PINS == 48);

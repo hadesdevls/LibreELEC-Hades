@@ -397,6 +397,20 @@ struct AudioRead
     return bPacketDrop || skipAudio;
   }
 
+  // Run the player's guard with the same message object and queue as Read.
+  bool CanChange(DVDAudioFrame& audioframe)
+  {
+    const int currentSpeed = m_speed;
+    const bool playable =
+        m_processInfo.IsTempoAllowed(static_cast<float>(currentSpeed) / DVD_PLAYSPEED_NORMAL);
+    do
+    {
+#include "packet-change.inc"
+      return true;
+    } while (false);
+    return false;
+  }
+
   MsgQueueReturnCode Read()
   {
     pMsg.reset();
@@ -408,6 +422,75 @@ struct AudioRead
     return ret;
   }
 };
+
+TEST(AudioPacketQueue, ResumeFinishesTheOldFrameBeforeTheChange)
+{
+  for (const int speed : {1000, 1100, -1000, 2000})
+  {
+    for (const bool raw : {false, true})
+    {
+      SCOPED_TRACE(testing::Message() << speed << "/" << raw);
+      CDVDMessageQueue queue("audio");
+      queue.Init();
+      AudioRead player(queue);
+      const auto change = std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_STREAMCHANGE);
+      const auto packet = Message({1, 2}, 0);
+      ASSERT_EQ(MSGQ_OK, queue.Put(change));
+      ASSERT_EQ(MSGQ_OK, queue.Put(packet));
+
+      // After a timeout in pause the priority-only turn has expired.
+      ASSERT_EQ(MSGQ_OK, player.Read());
+      ASSERT_EQ(change, player.pMsg);
+      player.m_speed = speed;
+      DVDAudioFrame frame{};
+      frame.passthrough = raw;
+      frame.nb_frames = raw ? 61440 : 32768;
+      frame.framesOut = raw ? 0 : 19200;
+      if (speed < 0 || speed == 2000)
+      {
+        ASSERT_TRUE(player.CanChange(frame));
+        EXPECT_EQ(0u, frame.nb_frames);
+        EXPECT_FALSE(player.onlyPrioMsgs);
+      }
+      else
+      {
+        ASSERT_FALSE(player.CanChange(frame));
+        ASSERT_TRUE(player.onlyPrioMsgs);
+        EXPECT_EQ(raw ? 61440u : 32768u, frame.nb_frames);
+        EXPECT_EQ(raw ? 0u : 19200u, frame.framesOut);
+        EXPECT_EQ(2, queue.GetDataSize());
+
+        // A control can still get through. A seek removes packets, not
+        // the deferred change. Otherwise the first new packet stays last.
+        const bool seek = speed == 1100;
+        if (seek)
+          queue.Flush();
+        auto control = std::make_shared<CDVDMsg>(seek ? CDVDMsg::GENERAL_FLUSH
+                                                     : CDVDMsg::PLAYER_REQUEST_STATE);
+        ASSERT_EQ(MSGQ_OK, queue.Put(control, 1));
+        ASSERT_EQ(MSGQ_OK, player.Read());
+        ASSERT_EQ(control, player.pMsg);
+        if (seek)
+          frame.nb_frames = 0;
+        else
+          frame.framesOut = frame.nb_frames;
+        player.onlyPrioMsgs = false;
+        ASSERT_EQ(MSGQ_OK, player.Read());
+        ASSERT_EQ(change, player.pMsg);
+        EXPECT_TRUE(player.CanChange(frame));
+        if (seek)
+        {
+          EXPECT_TRUE(queue.IsEmpty());
+          continue;
+        }
+      }
+      player.m_speed = DVD_PLAYSPEED_NORMAL;
+      ASSERT_EQ(MSGQ_OK, player.Read());
+      EXPECT_EQ(packet, player.pMsg);
+      EXPECT_TRUE(queue.IsEmpty());
+    }
+  }
+}
 
 TEST_F(AudioPackets, ShortFramesKeepLateDependentsAcrossAPause)
 {

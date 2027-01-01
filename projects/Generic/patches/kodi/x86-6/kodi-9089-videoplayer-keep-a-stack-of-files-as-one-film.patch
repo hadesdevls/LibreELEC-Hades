@@ -1,0 +1,1547 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:43:49 +0000
+Subject: [PATCH] VideoPlayer: keep a stack of files as one film
+
+A jump to the end of a film in several files, or past it, began the film
+again. It now lands a second before the end of its last part.
+
+The times of the parts are read together, so a jump from a remote cannot
+read them while another file clears them. A jump or a bookmark that
+comes after its film has gone is refused.
+---
+ xbmc/PlayListPlayer.cpp                       |   8 +-
+ xbmc/application/Application.cpp              | 178 ++++++------
+ xbmc/application/Application.h                |  11 +-
+ .../ApplicationMessageHandling.cpp            |  16 +-
+ xbmc/application/ApplicationPlay.cpp          |   3 +-
+ .../application/ApplicationPlayerCallback.cpp |  37 ++-
+ xbmc/application/ApplicationStackHelper.cpp   | 271 +++++++++++++-----
+ xbmc/application/ApplicationStackHelper.h     | 101 +++++--
+ .../DVDInputStreams/DVDInputStream.cpp        |   3 +-
+ xbmc/interfaces/json-rpc/PlayerOperations.cpp |  49 +++-
+ xbmc/interfaces/json-rpc/PlayerOperations.h   |   6 +-
+ xbmc/powermanagement/PowerManager.cpp         |   9 +-
+ xbmc/video/test/TestStacks.cpp                | 108 ++++++-
+ 13 files changed, 582 insertions(+), 218 deletions(-)
+
+diff --git a/xbmc/PlayListPlayer.cpp b/xbmc/PlayListPlayer.cpp
+index 4f5c5ffe64520f5b839c25abb4b1890fd4a795b6..de1bc03999489429a7a456802342b32e81759bbc 100644
+--- a/xbmc/PlayListPlayer.cpp
++++ b/xbmc/PlayListPlayer.cpp
+@@ -19,6 +19,7 @@
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "application/ApplicationPowerHandling.h"
++#include "application/ApplicationStackHelper.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/PluginDirectory.h"
+ #include "filesystem/VideoDatabaseFile.h"
+@@ -1005,6 +1006,11 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
+     // first check if we were called from the PlayFile() function
+     if (pMsg->lpVoid && pMsg->param2 == 0)
+     {
++      std::unique_ptr<CFileItem> item{static_cast<CFileItem*>(pMsg->lpVoid)};
++      if (pMsg->param1 == CApplicationStackHelper::PLAY_STACK_PART &&
++          !components.GetComponent<CApplicationStackHelper>()->AcceptSeek(pMsg->strParam))
++        return;
++
+       // Discard the current playlist, if TMSG_MEDIA_PLAY gets posted with just a single item.
+       // Otherwise items may fail to play, when started while a playlist is playing.
+       // But a single item in a stack is allowed.
+@@ -1017,9 +1023,7 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
+           Reset();
+       }
+ 
+-      CFileItem *item = static_cast<CFileItem*>(pMsg->lpVoid);
+       g_application.PlayFile(*item, "", pMsg->param1 != 0);
+-      delete item;
+       return;
+     }
+ 
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 68abf117dc9ab099a7817707cc676dba0a7727c2..ce805a09de243af0fdaf84a4ef93a3b0ce45cdeb 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -3311,14 +3311,31 @@ CFileItem& CApplication::CurrentFileItem()
+   return *m_itemCurrentFile;
+ }
+ 
+-const CFileItem& CApplication::CurrentUnstackedItem()
++CFileItem CApplication::CurrentUnstackedItem()
+ {
+   const auto stackHelper = GetComponent<CApplicationStackHelper>();
++  if (const auto part = stackHelper->GetCurrentStackPart())
++    return *part;
++  return *m_itemCurrentFile;
++}
+ 
+-  if (stackHelper->IsPlayingStack())
+-    return stackHelper->GetCurrentStackPart();
+-  else
+-    return *m_itemCurrentFile;
++bool CApplication::GetStackProgress(StackProgress& progress) const
++{
++  const auto state = GetComponent<CApplicationStackHelper>()->GetPlayback();
++  if (!state.timed)
++    return false;
++
++  const auto player = GetComponent<CApplicationPlayer>();
++  progress = {};
++  progress.regular = state.regular;
++  if (player->IsPlaying())
++  {
++    progress.total = static_cast<double>(state.total.count()) / 1000.0;
++    progress.time = (state.start.count() + player->GetTime()) * 0.001;
++    if (progress.total > 0.0)
++      progress.percentage = static_cast<float>(progress.time / progress.total * 100.0);
++  }
++  return true;
+ }
+ 
+ // Returns the total time in seconds of the current media.  Fractional
+@@ -3334,8 +3351,8 @@ double CApplication::GetTotalTime() const
+ 
+   if (appPlayer->IsPlaying())
+   {
+-    if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
+-      rc = static_cast<double>(stackHelper->GetStackTotalTime().count()) / 1000.0;
++    if (const auto state = stackHelper->GetPlayback(); state.timed)
++      rc = static_cast<double>(state.total.count()) / 1000.0;
+     else
+       rc = static_cast<double>(appPlayer->GetTotalTime()) / 1000.0;
+   }
+@@ -3355,14 +3372,9 @@ double CApplication::GetTime() const
+ 
+   if (appPlayer->IsPlaying())
+   {
+-    if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
+-    {
+-      uint64_t startOfCurrentFile =
+-          static_cast<uint64_t>(stackHelper->GetCurrentStackPartStartTime().count());
+-      rc = (startOfCurrentFile + appPlayer->GetTime()) * 0.001;
+-    }
+-    else
+-      rc = appPlayer->GetTime() * 0.001;
++    const auto state = stackHelper->GetPlayback();
++    const auto offset = state.timed ? state.start.count() : 0;
++    rc = (offset + appPlayer->GetTime()) * 0.001;
+   }
+ 
+   return rc;
+@@ -3373,51 +3385,63 @@ double CApplication::GetTime() const
+ // time is the time offset from the beginning of the file as opposed to a
+ // delta from the current position.  This method accepts a double to be
+ // consistent with GetTime() and GetTotalTime().
+-void CApplication::SeekTime( double dTime )
++void CApplication::SeekTime(double dTime)
+ {
+-  const auto appPlayer = GetComponent<CApplicationPlayer>();
+-  const auto stackHelper = GetComponent<CApplicationStackHelper>();
++  SeekPosition(dTime, false);
++}
++
++void CApplication::SeekPercentage(float percent)
++{
++  SeekPosition(static_cast<double>(percent), true);
++}
++
++void CApplication::SeekPosition(double value, bool percentage)
++{
++  const auto player = GetComponent<CApplicationPlayer>();
++  if (!(value >= 0.0) || !player->IsPlaying() || !player->CanSeek())
++    return;
+ 
+-  if (appPlayer->IsPlaying() && (dTime >= 0.0))
++  const auto stack = GetComponent<CApplicationStackHelper>();
++  auto lock = stack->Lock();
++  const auto state = stack->GetPlayback();
++  if (!state.timed)
+   {
+-    if (!appPlayer->CanSeek())
+-      return;
++    lock.unlock();
++    if (percentage)
++      player->SeekPercentage(static_cast<float>(value));
++    else
++      player->SeekTime(static_cast<int64_t>(value * 1000.0));
++    return;
++  }
+ 
+-    if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
+-    {
+-      // find the item in the stack we are seeking to, and load the new
+-      // file if necessary, and calculate the correct seek within the new
+-      // file.  Otherwise, just fall through to the usual routine if the
+-      // time is higher than our total time.
+-      int partNumberToPlay = stackHelper->GetStackPartNumberAtTime(
+-          std::chrono::milliseconds(static_cast<int64_t>(dTime * 1000.0)));
+-      uint64_t startOfNewFile = stackHelper->GetStackPartStartTime(partNumberToPlay).count();
+-      if (partNumberToPlay == stackHelper->GetCurrentPartNumber())
+-        appPlayer->SeekTime(static_cast<int64_t>(dTime * 1000.0) -
+-                            static_cast<int64_t>(startOfNewFile));
+-      else
+-      {
+-        // seeking to a new file
+-        stackHelper->SetStackPartAsCurrent(partNumberToPlay);
+-        stackHelper->SetSeekingParts(true);
+-        CFileItem* item = new CFileItem(stackHelper->GetCurrentStackPart());
+-        item->SetStartOffset(static_cast<int64_t>(dTime * 1000.0) -
+-                             static_cast<int64_t>(startOfNewFile));
+-        // don't just call "PlayFile" here, as we are quite likely called from the
+-        // player thread, so we won't be able to delete ourselves.
+-        CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PLAY, 1, 0, static_cast<void*>(item));
+-      }
+-      return;
+-    }
+-    // convert to milliseconds and perform seek
+-    appPlayer->SeekTime(static_cast<int64_t>(dTime * 1000.0));
++  const double seconds =
++      percentage ? value * 0.01 * (static_cast<double>(state.total.count()) / 1000.0) : value;
++  const auto target = stack->GetTimeInStack(
++      std::chrono::milliseconds(static_cast<int64_t>(seconds * 1000.0)));
++  const int part = stack->GetStackPartNumberAtTime(target);
++  const auto offset = target - stack->GetStackPartStartTime(part);
++  if (part == state.part && !stack->IsSeekingParts())
++  {
++    lock.unlock();
++    player->SeekTime(offset.count());
++    return;
+   }
++
++  // Copy and tag the part in the same transaction. Never close a player
++  // on its own thread or call into the messenger under the stack lock.
++  auto item = stack->SetStackPartAsCurrent(part);
++  if (!item)
++    return;
++  const auto ticket = stack->StartSeek();
++  lock.unlock();
++  item->SetStartOffset(offset.count());
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PLAY, CApplicationStackHelper::PLAY_STACK_PART,
++                                              0, item.release(), ticket);
+ }
+ 
+ float CApplication::GetPercentage() const
+ {
+   const auto appPlayer = GetComponent<CApplicationPlayer>();
+-  const auto stackHelper = GetComponent<CApplicationStackHelper>();
+ 
+   if (appPlayer->IsPlaying())
+   {
+@@ -3429,14 +3453,10 @@ float CApplication::GetPercentage() const
+         return (float)(GetTime() / tag.GetDuration() * 100);
+     }
+ 
+-    if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
+-    {
+-      double totalTime = GetTotalTime();
+-      if (totalTime > 0.0)
+-        return (float)(GetTime() / totalTime * 100);
+-    }
+-    else
+-      return appPlayer->GetPercentage();
++    StackProgress progress;
++    if (GetStackProgress(progress))
++      return progress.percentage;
++    return appPlayer->GetPercentage();
+   }
+   return 0.0f;
+ }
+@@ -3444,40 +3464,20 @@ float CApplication::GetPercentage() const
+ float CApplication::GetCachePercentage() const
+ {
+   const auto appPlayer = GetComponent<CApplicationPlayer>();
+-  const auto stackHelper = GetComponent<CApplicationStackHelper>();
+-
+-  if (appPlayer->IsPlaying())
+-  {
+-    // Note that the player returns a relative cache percentage and we want an absolute percentage
+-    if (stackHelper->IsPlayingRegularStack())
+-    {
+-      float stackedTotalTime = (float) GetTotalTime();
+-      // We need to take into account the stack's total time vs. currently playing file's total time
+-      if (stackedTotalTime > 0.0f)
+-        return std::min(100.0f,
+-                        GetPercentage() + (appPlayer->GetCachePercentage() *
+-                                           appPlayer->GetTotalTime() * 0.001f / stackedTotalTime));
+-    }
+-    else
+-      return std::min(100.0f, appPlayer->GetPercentage() + appPlayer->GetCachePercentage());
+-  }
+-  return 0.0f;
+-}
+-
+-void CApplication::SeekPercentage(float percent)
+-{
+-  const auto appPlayer = GetComponent<CApplicationPlayer>();
+-  const auto stackHelper = GetComponent<CApplicationStackHelper>();
++  if (!appPlayer->IsPlaying())
++    return 0.0f;
+ 
+-  if (appPlayer->IsPlaying() && (percent >= 0.0f))
++  // Only regular stacks scale the per-file cache by the full running time.
++  StackProgress progress;
++  if (GetStackProgress(progress) && progress.regular)
+   {
+-    if (!appPlayer->CanSeek())
+-      return;
+-    if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
+-      SeekTime(static_cast<double>(percent) * 0.01 * GetTotalTime());
+-    else
+-      appPlayer->SeekPercentage(percent);
++    const float total = static_cast<float>(progress.total);
++    if (total <= 0.0f)
++      return 0.0f;
++    return std::min(100.0f, progress.percentage + appPlayer->GetCachePercentage() *
++                                                   appPlayer->GetTotalTime() * 0.001f / total);
+   }
++  return std::min(100.0f, appPlayer->GetPercentage() + appPlayer->GetCachePercentage());
+ }
+ 
+ std::string CApplication::GetCurrentPlayer()
+diff --git a/xbmc/application/Application.h b/xbmc/application/Application.h
+index df9bc6e9d60c85dbab4dda65cbeced47d2ed4ae6..461efa1345002f247f8a3bbadce74947707c49df 100644
+--- a/xbmc/application/Application.h
++++ b/xbmc/application/Application.h
+@@ -137,7 +137,7 @@ public:
+   const std::string& CurrentFile();
+   CFileItem& CurrentFileItem();
+   std::shared_ptr<CFileItem> CurrentFileItemPtr();
+-  const CFileItem& CurrentUnstackedItem();
++  CFileItem CurrentUnstackedItem();
+   bool OnMessage(CGUIMessage& message) override;
+   std::string GetCurrentPlayer();
+ 
+@@ -182,6 +182,14 @@ public:
+ 
+   void SeekPercentage(float percent);
+   void SeekTime( double dTime = 0.0 );
++  struct StackProgress
++  {
++    double time{0.0};
++    double total{0.0};
++    float percentage{0.0f};
++    bool regular{false};
++  };
++  bool GetStackProgress(StackProgress& progress) const;
+ 
+   void UpdateLibraries();
+ 
+@@ -311,6 +319,7 @@ public:
+   bool m_AppFocused{true};
+ 
+ private:
++  void SeekPosition(double value, bool percentage);
+   void PrintStartupLog();
+   void ResetCurrentItem();
+ 
+diff --git a/xbmc/application/ApplicationMessageHandling.cpp b/xbmc/application/ApplicationMessageHandling.cpp
+index 674b9d7729a127d7fdf9d1a81c557f659cba1fc6..d7d7e383ea7c240f7ac896bbc6d9582f56d45de5 100644
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -852,18 +852,20 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
+ 
+       m_app.m_playerEvent.Set();
+ 
+-      if (const auto stackHelper{m_app.GetComponent<CApplicationStackHelper>()};
+-          stackHelper->IsPlayingStack() && stackHelper->HasNextStackPartFileItem())
+       {
+-        // If current stack part finished then play the next part
+-        if (stackHelper->IsCurrentPartFinished())
++        const auto stack = m_app.GetComponent<CApplicationStackHelper>();
++        auto lock = stack->Lock();
++        const auto generation = stack->Generation();
++        auto next = stack->SetNextStackPartAsCurrent();
++        lock.unlock();
++        if (next)
+         {
+-          m_app.PlayFile(stackHelper->SetNextStackPartAsCurrent(), "", true);
++          m_app.PlayFile(*next, "", true);
+           if (!m_app.WasPlaybackCancelled())
+             return true;
+ 
+-          // Selection of next part playlist cancelled so create bookmark for next part
+-          stackHelper->SetNextPartBookmark(m_app.CurrentFileItem().GetDynPath());
++          // A canceled playlist selection can outlive its stack.
++          stack->SetNextPartBookmark(m_app.CurrentFileItem().GetDynPath(), generation);
+         }
+       }
+ 
+diff --git a/xbmc/application/ApplicationPlay.cpp b/xbmc/application/ApplicationPlay.cpp
+index 9e09fa829774c893221bdc4d8985c9d88a627cb2..dab43d1a59e7d93ebd68f4d2776b076b004b8e5f 100644
+--- a/xbmc/application/ApplicationPlay.cpp
++++ b/xbmc/application/ApplicationPlay.cpp
+@@ -707,7 +707,8 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
+                  item.GetDynPath());
+       return GatherPlaybackDetailsResult::RESULT_ERROR;
+     }
+-    m_stackHelper.GetStackPartAndOptions(m_item, m_options, restart);
++    if (!m_stackHelper.GetStackPartAndOptions(m_item, m_options, restart))
++      return GatherPlaybackDetailsResult::RESULT_CANCELLED;
+   }
+ 
+   // Ensure the MIME type has been retrieved for http:// and shout:// streams
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index 4819527e3bec9e8ed801e1a9d3efeaa7d442c8f5..90e2821a5ae79ac6d19d5a5a52c7b86c9f1fbf1b 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -147,6 +147,7 @@ void CApplicationPlayerCallback::OnPlayBackStartedOf(unsigned int openId, const
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto stackHelper = components.GetComponent<CApplicationStackHelper>();
+ 
++  auto stackLock = stackHelper->Lock();
+   if (stackHelper->IsPlayingStack())
+   {
+     if (const auto part{stackHelper->GetStack(file)}; part)
+@@ -160,6 +161,9 @@ void CApplicationPlayerCallback::OnPlayBackStartedOf(unsigned int openId, const
+   else
+     itemCurrentFile = std::make_shared<CFileItem>(file);
+ 
++  stackHelper->OnPlayBackStarted();
++  stackLock.unlock();
++
+   /* When playing video pause any low priority jobs, they will be unpaused  when playback stops.
+    * This should speed up player startup for files on internet filesystems (eg. webdav) and
+    * increase performance on low powered systems (Atom/ARM).
+@@ -169,8 +173,6 @@ void CApplicationPlayerCallback::OnPlayBackStartedOf(unsigned int openId, const
+     CServiceBroker::GetJobManager()->PauseJobs();
+   }
+ 
+-  stackHelper->OnPlayBackStarted();
+-
+   CGUIMessage msg(GUI_MSG_PLAYBACK_STARTED, 0, 0, 0, 0, itemCurrentFile);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+ }
+@@ -341,7 +343,7 @@ bool IsPartlyTimedDiscStack(const CFileItem& file,
+                             const std::shared_ptr<CApplicationStackHelper>& stackHelper)
+ {
+   // Disc stack parts are only timed once played in order, and the stack total time covers those
+-  return stackHelper->GetStack(file) != nullptr && stackHelper->WasPlayingDiscStack() &&
++  return stackHelper->IsInStack(file) && stackHelper->WasPlayingDiscStack() &&
+          stackHelper->GetKnownStackParts() < stackHelper->GetTotalPartNumbers();
+ }
+ 
+@@ -359,6 +361,9 @@ void UpdateTimedStackBookmark(CBookmark& bookmark,
+                               const CFileItem& file,
+                               const std::shared_ptr<CApplicationStackHelper>& stackHelper)
+ {
++  const auto lock = stackHelper->Lock();
++  if (!stackHelper->IsInStack(file))
++    return;
+   const bool partFinished{IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds)};
+   stackHelper->SetCurrentPartFinished(partFinished);
+ 
+@@ -393,8 +398,6 @@ void UpdateStackAndItem(const CFileItem& file,
+ 
+   if (stackHelper->WasPlayingDiscStack())
+   {
+-    stackHelper->UpdateDiscStackAndTimes(file);
+-
+     if (file.GetProperty("update_stream_details").asBoolean(false))
+     {
+       fileItem.GetVideoInfoTag()->m_streamDetails =
+@@ -455,6 +458,7 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+ {
+   auto& components{CServiceBroker::GetAppComponents()};
+   const auto stackHelper{components.GetComponent<CApplicationStackHelper>()};
++  const auto generation = stackHelper->Generation();
+   const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+ 
+   CFileItem fileItem{file};
+@@ -470,6 +474,7 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+     return;
+ 
+   bool partlyTimedStack{false};
++  bool inStack{false};
+ 
+   if (VIDEO::IsVideo(fileItem))
+   {
+@@ -484,10 +489,22 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+ #endif
+ 
+     // Update the stack
+-    if (stackHelper->GetStack(file) != nullptr)
+     {
+-      partlyTimedStack = IsPartlyTimedDiscStack(file, stackHelper);
+-      UpdateStackAndItem(file, fileItem, bookmark, stackHelper);
++      auto lock = stackHelper->Lock();
++      if (generation == stackHelper->Generation() && stackHelper->IsInStack(file))
++      {
++        inStack = true;
++        partlyTimedStack = IsPartlyTimedDiscStack(file, stackHelper);
++        if (stackHelper->WasPlayingDiscStack())
++        {
++          lock.unlock();
++          stackHelper->UpdateDiscStackAndTimes(file, generation);
++          lock.lock();
++          if (generation != stackHelper->Generation() || !stackHelper->IsInStack(file))
++            return;
++        }
++        UpdateStackAndItem(file, fileItem, bookmark, stackHelper);
++      }
+     }
+ 
+     // Time based checks don't apply once finished, or to a next part bookmark (counts parts
+@@ -523,8 +540,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
+     CSaveFileState::DoWork(fileItem, bookmark,
+                            UpdatePlayCount(fileItem, bookmark, partlyTimedStack));
+ 
+-    if (VIDEO::IsVideo(fileItem))
+-      stackHelper->SetStackFileIds(fileItem.GetVideoInfoTag()->m_iFileId);
++    if (inStack)
++      stackHelper->SetStackFileIds(fileItem.GetVideoInfoTag()->m_iFileId, generation);
+   }
+ }
+ 
+diff --git a/xbmc/application/ApplicationStackHelper.cpp b/xbmc/application/ApplicationStackHelper.cpp
+index 852700f06e331c72338ac91e6bff76f3f18eaf72..b9d6b56fe335d797063719978028a56cdbb7207b 100644
+--- a/xbmc/application/ApplicationStackHelper.cpp
++++ b/xbmc/application/ApplicationStackHelper.cpp
+@@ -42,8 +42,49 @@
+ using namespace XFILE;
+ using namespace std::chrono_literals;
+ 
++CApplicationStackHelper::Playback CApplicationStackHelper::GetPlayback() const
++{
++  const auto lock = Lock();
++  if (m_stackMap.empty())
++    return {};
++
++  Playback state;
++  state.active = true;
++  state.regular = !HasDiscParts();
++  state.timed = state.regular || IsPlayingResolvedDiscStack();
++  state.part = m_currentStackPosition;
++  state.start = GetCurrentStackPartStartTime();
++  state.total = m_stackTotalTime;
++  return state;
++}
++
++uint64_t CApplicationStackHelper::Generation() const
++{
++  const auto lock = Lock();
++  return m_generation;
++}
++
++std::string CApplicationStackHelper::StartSeek()
++{
++  const auto lock = Lock();
++  m_seekingParts = true;
++  return std::to_string(++m_seekTicket);
++}
++
++bool CApplicationStackHelper::AcceptSeek(const std::string& ticket)
++{
++  const auto lock = Lock();
++  if (!m_seekingParts || ticket != std::to_string(m_seekTicket))
++    return false;
++  ++m_seekTicket;
++  return true;
++}
++
+ void CApplicationStackHelper::Clear()
+ {
++  const auto lock = Lock();
++  ++m_generation;
++  ++m_seekTicket;
+   m_currentStackPosition = 0;
+   m_stackTotalTime = 0ms;
+   m_knownStackParts = 0;
+@@ -58,6 +99,7 @@ void CApplicationStackHelper::Clear()
+ 
+ void CApplicationStackHelper::OnPlayBackStarted()
+ {
++  const auto lock = Lock();
+   m_partFinished = false;
+   m_seekingParts = false;
+ }
+@@ -162,11 +204,35 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item,
+                                               bool* cancelled /* = nullptr */)
+ {
+   // Hades: the parts on a server are read first, before anything here changes
+-  const auto readTimes{ReadPartTimesKeepingGuiAlive(item)};
+-
+-  std::unique_lock stackLock(m_critSection);
++  // Reading the durations can drive a busy dialog, during which another
++  // item can start. Build in isolation and never clear a newer playback.
++  const auto generation = Generation();
++  CApplicationStackHelper prepared;
++  const bool ok = prepared.PrepareStack(item, cancelled);
++  const auto lock = Lock();
++  if (generation != m_generation)
++  {
++    if (cancelled)
++      *cancelled = true;
++    return false;
++  }
+ 
+   Clear();
++  if (!ok)
++    return false;
++
++  m_originalStackItems.Assign(prepared.m_originalStackItems);
++  m_stackMap = std::move(prepared.m_stackMap);
++  m_stackPaths = std::move(prepared.m_stackPaths);
++  m_stackTotalTime = prepared.m_stackTotalTime;
++  m_knownStackParts = prepared.m_knownStackParts;
++  m_wasDiscStack = prepared.m_wasDiscStack;
++  return true;
++}
++
++bool CApplicationStackHelper::PrepareStack(const CFileItem& item, bool* cancelled)
++{
++  const auto readTimes{ReadPartTimesKeepingGuiAlive(item)};
+ 
+   if (!readTimes)
+   {
+@@ -207,6 +273,13 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item,
+   if (db.Open())
+     haveTimes = db.GetStackTimes(item.GetDynPath(), times);
+ 
++  // A newer cut may have fewer parts than the entry in the library.
++  if (!haveTimes || times.empty() || times.size() > m_stackPaths.size())
++  {
++    haveTimes = false;
++    times.clear();
++  }
++
+   // Times from database, otherwise derive below as
+   // fallback for a stack scanned before they were recorded
+   const bool timesFromDatabase{haveTimes};
+@@ -291,7 +364,10 @@ bool CApplicationStackHelper::ProcessNextPartInBookmark(CFileItem& item, CBookma
+     }
+ 
+     // This updates the FileItem with the next part in the stack
+-    item = SetStackPartAsCurrent(*nextPart);
++    const auto next = SetStackPartAsCurrent(*nextPart);
++    if (!next)
++      return false;
++    item = *next;
+     // Resume within the part (time is relative to it) or from its start
+     if (std::optional<std::string> state{
+             KODI::VIDEO::UTILS::GetNextPartPlayerStateFromBookmark(bookmark)};
+@@ -315,52 +391,48 @@ bool CApplicationStackHelper::ProcessNextPartInBookmark(CFileItem& item, CBookma
+ 
+ static constexpr std::chrono::milliseconds STARTOFFSET_RESUME_MS{-1ms};
+ 
+-void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
++bool CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
+                                                      CPlayerOptions& options,
+                                                      bool restart)
+ {
+-  std::unique_lock stackLock(m_critSection);
+-
+-  std::chrono::milliseconds start{0ms};
+-  bool updated{false};
++  const auto generation = Generation();
++  std::chrono::milliseconds start{restart ? 0ms : std::chrono::milliseconds(item.GetStartOffset())};
++  CBookmark bookmark;
++  bool resume{false};
++  if (start == STARTOFFSET_RESUME_MS)
++  {
++    std::string path{item.GetDynPath()};
++    if (item.HasProperty("original_listitem_url") &&
++        URIUtils::IsPlugin(item.GetProperty("original_listitem_url").asString()))
++      path = item.GetProperty("original_listitem_url").asString();
++    CVideoDatabase db;
++    if (db.Open())
++    {
++      resume = db.GetResumeBookMark(path, bookmark);
++      db.Close();
++    }
++  }
+ 
+-  std::string path{item.GetDynPath()}; // stack:// path
+-  if (item.HasProperty("original_listitem_url") &&
+-      URIUtils::IsPlugin(item.GetProperty("original_listitem_url").asString()))
+-    path = item.GetProperty("original_listitem_url").asString();
++  auto lock = Lock();
++  if (generation != m_generation || m_stackMap.empty() || GetStackDynPath() != item.GetDynPath())
++    return false;
+ 
++  bool updated{false};
+   if (restart)
+-  {
+-    m_currentStackPosition = 0;
+     options = {};
+-  }
+-  else
++  else if (resume)
+   {
+-    // If resume then find start time in bookmark
+-    start = std::chrono::milliseconds(item.GetStartOffset());
+-    if (start == STARTOFFSET_RESUME_MS)
+-    {
+-      CVideoDatabase db;
+-      if (db.Open())
+-      {
+-        CBookmark bookmark;
+-        if (db.GetResumeBookMark(path, bookmark))
+-        {
+-          updated = ProcessNextPartInBookmark(item, bookmark);
+-          start = std::chrono::duration_cast<std::chrono::milliseconds>(
+-              std::chrono::duration<double>(bookmark.timeInSeconds));
+-          options.starttime = bookmark.timeInSeconds;
+-          options.state = bookmark.playerState;
+-          item.SetStartOffset(STARTOFFSET_RESUME);
+-        }
+-        db.Close();
+-      }
+-    }
++    updated = ProcessNextPartInBookmark(item, bookmark);
++    start = std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::duration<double>(bookmark.timeInSeconds));
++    options.starttime = bookmark.timeInSeconds;
++    options.state = bookmark.playerState;
++    item.SetStartOffset(STARTOFFSET_RESUME);
+   }
+ 
+-  // Find stack part at this absolute time
+   if (!updated)
+   {
++    start = GetTimeInStack(start);
+     m_currentStackPosition = GetStackPartNumberAtTime(start);
+ 
+     // Disc stack parts beyond those already played have no times, so use the requested part
+@@ -378,38 +450,47 @@ void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
+   CLog::LogF(LOGDEBUG, "Returning stack part {} ({}) with start time {}ms", m_currentStackPosition,
+              item.GetDynPath(), static_cast<int>(options.starttime * 1000));
+ 
++  lock.unlock();
+   options.fullscreen =
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_fullScreenOnMovieStart &&
+       !CMediaSettings::GetInstance().DoesMediaStartWindowed();
++  return true;
+ }
+ 
+-bool CApplicationStackHelper::UpdateDiscStackAndTimes(const CFileItem& playedFile)
++bool CApplicationStackHelper::UpdateDiscStackAndTimes(const CFileItem& playedFile, uint64_t generation)
+ {
+   std::unique_lock stackLock(m_critSection);
+ 
+-  // Build stacktimes for disc image stacks after each disc is played
+-  // Assumes the stack dynpaths have already been updated
+-  if (m_stackMap.empty())
++  if (generation != m_generation || !IsInStack(playedFile))
+     return false;
++  const int known = m_knownStackParts;
+ 
+-  CVideoDatabase db;
+-  if (!db.Open())
+-    return false;
++  // A disc opened in navigation mode only identifies its title on close. Keep the
++  // same ordering rule as UpdateStackItem and never remap a previously resolved part.
++  if (known > 0 && known <= static_cast<int>(m_stackPaths.size()) &&
++      m_stackPaths[known - 1] == playedFile.GetPath() &&
++      !URIUtils::IsBlurayPath(playedFile.GetPath()) &&
++      URIUtils::IsBlurayPath(playedFile.GetDynPath()))
++    SetStackPartPath(playedFile);
+ 
+   // Get existing stacktimes (if any)
+   const std::string newStackPath{m_stackMap.begin()->second->stackItem->GetDynPath()};
+   const std::string path{!m_oldStackPath.empty() ? m_oldStackPath : newStackPath};
++  stackLock.unlock();
++  CVideoDatabase db;
++  if (!db.Open())
++    return false;
+   CLog::LogF(LOGDEBUG, "Looking for existing stacktimes ({})", path);
+ 
+   std::vector<std::chrono::milliseconds> times;
+   const bool haveTimes{db.GetStackTimes(path, times)};
+ 
+   // See if new part played
+-  if (GetKnownStackParts() - 1 == static_cast<int>(times.size()))
++  if (known - 1 == static_cast<int>(times.size()))
+   {
+     std::chrono::milliseconds thisPartTime{
+         playedFile.GetVideoInfoTag()->m_streamDetails.GetVideoDuration() * 1000ms};
+-    const std::chrono::milliseconds startPartTime{haveTimes ? times.back() : 0ms};
++    const std::chrono::milliseconds startPartTime{haveTimes && !times.empty() ? times.back() : 0ms};
+     const std::chrono::milliseconds totalTime{startPartTime + thisPartTime};
+     CLog::LogF(LOGDEBUG, "Updating stack total time to {}ms (was {}ms)", totalTime.count(),
+                thisPartTime.count());
+@@ -420,6 +501,10 @@ bool CApplicationStackHelper::UpdateDiscStackAndTimes(const CFileItem& playedFil
+     db.Close();
+ 
+     // Update stack times (for bookmark and % played)
++    stackLock.lock();
++    if (generation != m_generation || known != m_knownStackParts ||
++        GetStackDynPath() != newStackPath || !IsInStack(playedFile))
++      return false;
+     SetStackPartStartTime(playedFile, startPartTime);
+     SetStackTotalTime(totalTime);
+ 
+@@ -430,18 +515,22 @@ bool CApplicationStackHelper::UpdateDiscStackAndTimes(const CFileItem& playedFil
+   return true;
+ }
+ 
+-void CApplicationStackHelper::SetNextPartBookmark(const std::string& path)
++void CApplicationStackHelper::SetNextPartBookmark(const std::string& path, uint64_t generation)
+ {
+-  std::unique_lock stackLock(m_critSection);
++  auto stackLock = Lock();
++  if (generation != m_generation || m_stackMap.empty())
++    return;
+ 
+   // When parts are played completely but the size of subsequent parts is not known (ie. blurays)
+   //  then setting the time and total time as the parts played and total parts will show progress as a fraction
+   //  in the library (ie. 1 of 2 parts played will show a progress bar of 50%)
+   CBookmark bookmark;
+-  bookmark.timeInSeconds = GetCurrentPartNumber();
++  const int part = m_currentStackPosition;
++  bookmark.timeInSeconds = part;
+   bookmark.totalTimeInSeconds = GetTotalPartNumbers();
++  stackLock.unlock();
+ 
+-  bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", GetCurrentPartNumber());
++  bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", part);
+ 
+   CVideoDatabase db;
+   if (db.Open())
+@@ -453,21 +542,25 @@ void CApplicationStackHelper::SetNextPartBookmark(const std::string& path)
+ 
+ bool CApplicationStackHelper::IsPlayingStack() const
+ {
++  const auto lock = Lock();
+   return !m_stackMap.empty();
+ }
+ 
+ bool CApplicationStackHelper::IsPlayingDiscStack() const
+ {
++  const auto lock = Lock();
+   return !m_stackMap.empty() && !IsPlayingRegularStack();
+ }
+ 
+ bool CApplicationStackHelper::IsPlayingRegularStack() const
+ {
++  const auto lock = Lock();
+   return !m_stackMap.empty() && !HasDiscParts();
+ }
+ 
+ bool CApplicationStackHelper::IsPlayingResolvedDiscStack() const
+ {
++  const auto lock = Lock();
+   if (m_stackMap.empty() || !m_wasDiscStack)
+     return false;
+ 
+@@ -484,6 +577,7 @@ bool CApplicationStackHelper::IsPlayingResolvedDiscStack() const
+ 
+ bool CApplicationStackHelper::HasDiscParts() const
+ {
++  const auto lock = Lock();
+   return std::ranges::any_of(m_stackPaths,
+                              [](const std::string& path) {
+                                return URIUtils::IsDiscImage(path) || URIUtils::IsDVDFile(path) ||
+@@ -493,38 +587,45 @@ bool CApplicationStackHelper::HasDiscParts() const
+ 
+ bool CApplicationStackHelper::HasNextStackPartFileItem() const
+ {
++  const auto lock = Lock();
+   return m_currentStackPosition < static_cast<int>(m_stackMap.size()) - 1;
+ }
+ 
+ bool CApplicationStackHelper::IsPlayingLastStackPart() const
+ {
++  const auto lock = Lock();
+   return m_currentStackPosition == static_cast<int>(m_stackMap.size()) - 1;
+ }
+ 
+-CFileItem& CApplicationStackHelper::SetNextStackPartAsCurrent()
++std::unique_ptr<CFileItem> CApplicationStackHelper::SetNextStackPartAsCurrent()
+ {
+-  std::unique_lock stackLock(m_critSection);
+-
+-  ++m_currentStackPosition;
+-  return GetCurrentStackPart();
++  const auto lock = Lock();
++  if (!m_partFinished || !HasNextStackPartFileItem())
++    return {};
++  return SetStackPartAsCurrent(m_currentStackPosition + 1);
+ }
+ 
+-CFileItem& CApplicationStackHelper::SetStackPartAsCurrent(int partNumber)
++std::unique_ptr<CFileItem> CApplicationStackHelper::SetStackPartAsCurrent(int partNumber)
+ {
+-  std::unique_lock stackLock(m_critSection);
+-
++  const auto lock = Lock();
++  if (partNumber < 0 || partNumber >= m_originalStackItems.Size())
++    return {};
+   m_currentStackPosition = partNumber;
+   return GetCurrentStackPart();
+ }
+ 
+-CFileItem& CApplicationStackHelper::GetCurrentStackPart() const
++std::unique_ptr<CFileItem> CApplicationStackHelper::GetCurrentStackPart() const
+ {
+-  return *m_originalStackItems.Get(m_currentStackPosition);
++  const auto lock = Lock();
++  if (m_currentStackPosition < 0 || m_currentStackPosition >= m_originalStackItems.Size())
++    return {};
++  return std::make_unique<CFileItem>(*m_originalStackItems.Get(m_currentStackPosition));
+ }
+ 
+ std::chrono::milliseconds CApplicationStackHelper::GetStackPartEndTime(int partNumber) const
+ {
+-  if (partNumber < static_cast<int>(m_stackPaths.size()))
++  const auto lock = Lock();
++  if (partNumber >= 0 && partNumber < static_cast<int>(m_stackPaths.size()))
+     if (const auto part{GetStackPartInformation(m_stackPaths[partNumber])}; part)
+       return std::chrono::milliseconds(part->stackItem->GetEndOffset());
+   return 0ms;
+@@ -532,7 +633,8 @@ std::chrono::milliseconds CApplicationStackHelper::GetStackPartEndTime(int partN
+ 
+ std::chrono::milliseconds CApplicationStackHelper::GetStackPartStartTime(int partNumber) const
+ {
+-  if (partNumber < static_cast<int>(m_stackPaths.size()))
++  const auto lock = Lock();
++  if (partNumber >= 0 && partNumber < static_cast<int>(m_stackPaths.size()))
+     if (const auto part{GetStackPartInformation(m_stackPaths[partNumber])}; part)
+       return part->startTime;
+   return 0ms;
+@@ -540,6 +642,7 @@ std::chrono::milliseconds CApplicationStackHelper::GetStackPartStartTime(int par
+ 
+ std::chrono::milliseconds CApplicationStackHelper::GetCurrentStackPartStartTime() const
+ {
++  const auto lock = Lock();
+   if (m_currentStackPosition < static_cast<int>(m_stackPaths.size()))
+     if (const auto part{GetStackPartInformation(m_stackPaths[m_currentStackPosition])}; part)
+       return part->startTime;
+@@ -548,11 +651,22 @@ std::chrono::milliseconds CApplicationStackHelper::GetCurrentStackPartStartTime(
+ 
+ std::chrono::milliseconds CApplicationStackHelper::GetStackTotalTime() const
+ {
++  const auto lock = Lock();
+   return m_stackTotalTime;
+ }
+ 
++std::chrono::milliseconds CApplicationStackHelper::GetTimeInStack(
++    std::chrono::milliseconds msecs) const
++{
++  const auto lock = Lock();
++  if (m_stackTotalTime <= 0ms || msecs < m_stackTotalTime)
++    return msecs;
++  return std::max(m_stackTotalTime - 1s, 0ms);
++}
++
+ int CApplicationStackHelper::GetStackPartNumberAtTime(std::chrono::milliseconds msecs) const
+ {
++  const auto lock = Lock();
+   if (msecs > 0ms)
+   {
+     for (int i = m_knownStackParts - 1; i >= 0; --i)
+@@ -568,13 +682,15 @@ int CApplicationStackHelper::GetStackPartNumberAtTime(std::chrono::milliseconds
+ 
+ std::shared_ptr<const CFileItem> CApplicationStackHelper::GetStack(const CFileItem& item) const
+ {
++  const auto lock = Lock();
+   if (const auto part{GetStackPartInformation(item)}; part)
+-    return part->stackItem;
++    return std::make_shared<CFileItem>(*part->stackItem);
+   return nullptr;
+ }
+ 
+ bool CApplicationStackHelper::IsInStack(const CFileItem& item) const
+ {
++  const auto lock = Lock();
+   auto it{m_stackMap.find(item.GetPath())};
+   if (it == m_stackMap.end())
+     it = m_stackMap.find(item.GetDynPath());
+@@ -583,6 +699,7 @@ bool CApplicationStackHelper::IsInStack(const CFileItem& item) const
+ 
+ int CApplicationStackHelper::GetStackPartNumber(const CFileItem& item) const
+ {
++  const auto lock = Lock();
+   if (const auto part{GetStackPartInformation(item)}; part)
+     return part->partNumber;
+   return 0;
+@@ -591,14 +708,17 @@ int CApplicationStackHelper::GetStackPartNumber(const CFileItem& item) const
+ std::chrono::milliseconds CApplicationStackHelper::GetStackPartStartTime(
+     const CFileItem& item) const
+ {
++  const auto lock = Lock();
+   if (const auto part{GetStackPartInformation(item)}; part)
+     return part->startTime;
+   return 0ms;
+ }
+ 
+-void CApplicationStackHelper::SetStackFileIds(int fileId)
++void CApplicationStackHelper::SetStackFileIds(int fileId, uint64_t generation)
+ {
+-  std::unique_lock stackLock(m_critSection);
++  const auto lock = Lock();
++  if (generation != m_generation)
++    return;
+ 
+   for (const auto& stackMapItem : m_stackMap | std::views::values)
+     stackMapItem->stackItem->GetVideoInfoTag()->m_iFileId = fileId;
+@@ -627,15 +747,22 @@ void CApplicationStackHelper::SetStackPartStartTime(const CFileItem& item,
+ 
+ void CApplicationStackHelper::SetStackDynPaths(const std::string& newPath) const
+ {
++  const auto lock = Lock();
+   for (const auto& stackMapItem : m_stackMap | std::views::values)
+     stackMapItem->stackItem->SetDynPath(newPath);
+ }
+ 
+ void CApplicationStackHelper::SetStackPartPath(const CFileItem& item)
+ {
++  // A menu is temporary. Replacing the key with it would lose the part once the
++  // actual title is known, as neither its original path nor its playlist would match.
++  if (!KODI::VIDEO::UTILS::IsDiscPlaylistPath(item.GetDynPath()))
++    return;
++
+   std::unique_lock stackLock(m_critSection);
+ 
+-  if (m_stackMap.empty())
++  // A duplicate key would discard the part when the map node is reinserted.
++  if (m_stackMap.empty() || m_stackMap.contains(item.GetDynPath()))
+     return;
+ 
+   // Get the current stack:// path and separate into individual paths
+@@ -653,6 +780,9 @@ void CApplicationStackHelper::SetStackPartPath(const CFileItem& item)
+   const int partNumber{static_cast<int>(std::ranges::distance(paths.begin(), it))};
+ 
+   // Save current (old) stack:// path
++  if (partNumber < 0 || partNumber >= static_cast<int>(m_stackPaths.size()) ||
++      !m_stackMap.contains(m_stackPaths[partNumber]))
++    return;
+   m_oldStackPath = stackedPath;
+ 
+   // Update the stack map with the new path for this part
+@@ -676,11 +806,13 @@ void CApplicationStackHelper::SetStackPartPath(const CFileItem& item)
+ 
+ std::string CApplicationStackHelper::GetStackDynPath() const
+ {
++  const auto lock = Lock();
+   return !m_stackMap.empty() ? m_stackMap.begin()->second->stackItem->GetDynPath() : std::string{};
+ }
+ 
+ std::string CApplicationStackHelper::GetOldStackDynPath() const
+ {
++  const auto lock = Lock();
+   return m_oldStackPath;
+ }
+ 
+@@ -726,7 +858,7 @@ std::shared_ptr<CApplicationStackHelper::StackPartInformation> CApplicationStack
+ {
+   if (const auto it{m_stackMap.find(key)}; it != m_stackMap.end())
+     return it->second;
+-  return std::make_shared<StackPartInformation>();
++  return {};
+ }
+ 
+ std::shared_ptr<CApplicationStackHelper::StackPartInformation> CApplicationStackHelper::
+@@ -736,6 +868,5 @@ std::shared_ptr<CApplicationStackHelper::StackPartInformation> CApplicationStack
+   if (it == m_stackMap.end())
+     it = m_stackMap.find(item.GetDynPath());
+ 
+-  return (it != m_stackMap.end() && it->second) ? it->second
+-                                                : std::make_shared<StackPartInformation>();
++  return it != m_stackMap.end() ? it->second : nullptr;
+ }
+diff --git a/xbmc/application/ApplicationStackHelper.h b/xbmc/application/ApplicationStackHelper.h
+index a49d96464fd6d6ab9f6383742167f83c9e9e3963..3c8f75d897d053725fb308ed40c4baa42cbcc5fa 100644
+--- a/xbmc/application/ApplicationStackHelper.h
++++ b/xbmc/application/ApplicationStackHelper.h
+@@ -13,8 +13,10 @@
+ #include "threads/CriticalSection.h"
+ 
+ #include <chrono>
++#include <cstdint>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ 
+ class CPlayerOptions;
+@@ -24,8 +26,32 @@ class CFileItemList;
+ class CApplicationStackHelper : public IApplicationComponent
+ {
+ public:
++  // A group of stack operations may need the same part and generation.
++  // Release this lock before calling the player, GUI, messenger or database.
++  [[nodiscard]] std::unique_lock<CCriticalSection> Lock() const
++  {
++    return std::unique_lock<CCriticalSection>(m_critSection);
++  }
++
++  struct Playback
++  {
++    bool active{false};
++    bool regular{false};
++    bool timed{false};
++    int part{0};
++    std::chrono::milliseconds start{0};
++    std::chrono::milliseconds total{0};
++  };
++
++  Playback GetPlayback() const;
++  uint64_t Generation() const;
+   void Clear();
+ 
++  // A queued change of part belongs only to the playback that requested it.
++  static constexpr int PLAY_STACK_PART = 2;
++  std::string StartSeek();
++  bool AcceptSeek(const std::string& ticket);
++
+   void OnPlayBackStarted();
+ 
+   /*!
+@@ -42,7 +68,7 @@ public:
+   \param options player options to update
+   \param restart true if playback is a restart, false otherwise
+   */
+-  void GetStackPartAndOptions(CFileItem& item, CPlayerOptions& options, bool restart);
++  bool GetStackPartAndOptions(CFileItem& item, CPlayerOptions& options, bool restart);
+ 
+   /*!
+   \brief Updates the stack, fileItem and database stacktimes with new times.
+@@ -50,24 +76,32 @@ public:
+   \param playedFile The FileItem of the actual file played (updated in InputStream).
+   \return true if successful, false otherwise.
+   */
+-  bool UpdateDiscStackAndTimes(const CFileItem& playedFile);
++  bool UpdateDiscStackAndTimes(const CFileItem& playedFile, uint64_t generation);
+ 
+   /*!
+   \brief If a disc stack is stopped between parts when the next part has not been determined (ie. playlist not selected),
+   then we need to save the bookmark for the next part before exiting playback.
+   \param path the stack:// path
+   */
+-  void SetNextPartBookmark(const std::string& path);
++  void SetNextPartBookmark(const std::string& path, uint64_t generation);
+ 
+   /*!
+   \brief returns the current part number
+   */
+-  int GetCurrentPartNumber() const { return m_currentStackPosition; }
++  int GetCurrentPartNumber() const
++  {
++    const auto lock = Lock();
++    return m_currentStackPosition;
++  }
+ 
+   /*!
+   \brief returns the total number of parts
+   */
+-  int GetTotalPartNumbers() const { return static_cast<int>(m_stackMap.size()); }
++  int GetTotalPartNumbers() const
++  {
++    const auto lock = Lock();
++    return static_cast<int>(m_stackMap.size());
++  }
+ 
+   /*!
+   \brief Returns true if Application is currently playing any stack
+@@ -100,20 +134,20 @@ public:
+   bool IsPlayingLastStackPart() const;
+ 
+   /*!
+-  \brief Sets the next stack part as the current and returns a reference to it
++  \brief Sets the next stack part as the current and returns a copy of it
+   */
+-  CFileItem& SetNextStackPartAsCurrent();
++  std::unique_ptr<CFileItem> SetNextStackPartAsCurrent();
+ 
+   /*!
+-  \brief Sets a given stack part as the current and returns a reference to it
++  \brief Sets a given stack part as the current and returns a copy of it
+   \param partNumber the number of the part that needs to become the current one
+   */
+-  CFileItem& SetStackPartAsCurrent(int partNumber);
++  std::unique_ptr<CFileItem> SetStackPartAsCurrent(int partNumber);
+ 
+   /*!
+   \brief Returns the FileItem currently playing back as part of a stack playback
+   */
+-  CFileItem& GetCurrentStackPart() const;
++  std::unique_ptr<CFileItem> GetCurrentStackPart() const;
+ 
+   /*!
+   \brief Returns the end time of a FileItem part of a stack playback
+@@ -143,6 +177,12 @@ public:
+   */
+   int GetStackPartNumberAtTime(std::chrono::milliseconds msecs) const;
+ 
++  /*!
++  \brief A time that a part of the stack holds: the end of the stack, or a time after it, which no
++  part holds, is a second before the end of the last one.
++  */
++  std::chrono::milliseconds GetTimeInStack(std::chrono::milliseconds msecs) const;
++
+   // Stack information registration methods
+ 
+   /*!
+@@ -179,7 +219,7 @@ public:
+   \brief Sets the file id of the VideoInfoTag of each part in the stack.
+   \param fileId the file id
+   */
+-  void SetStackFileIds(int fileId);
++  void SetStackFileIds(int fileId, uint64_t generation);
+ 
+   /*!
+   \brief Sets the stream details of the VideoInfoTag of the given part of the stack.
+@@ -229,7 +269,11 @@ public:
+   /*!
+   \brief Returns the number of parts in the stack that are currently resolved (ie. a playlist has been selected and path is bluray://)
+   */
+-  int GetKnownStackParts() const { return m_knownStackParts; }
++  int GetKnownStackParts() const
++  {
++    const auto lock = Lock();
++    return m_knownStackParts;
++  }
+ 
+   /*!
+   \brief Increases the number of known (resolved) stack parts by one
+@@ -245,32 +289,45 @@ public:
+   \brief Returns true if any part of the stack was a disc part (ISO/BMDV/VIDEO_TS)
+   \ (prior to being resolved to a playlist bluray:// path)
+   */
+-  bool WasPlayingDiscStack() const { return m_wasDiscStack; }
++  bool WasPlayingDiscStack() const
++  {
++    const auto lock = Lock();
++    return m_wasDiscStack;
++  }
+ 
+   /*!
+   \brief Returns true if the current part has finished playing
+   */
+-  bool IsCurrentPartFinished() const { return m_partFinished; }
++  bool IsCurrentPartFinished() const
++  {
++    const auto lock = Lock();
++    return m_partFinished;
++  }
+ 
+   /*!
+   \brief Set the status of the current playing part
+   \param finished true if the current part has finished playing, false otherwise
+   */
+-  void SetCurrentPartFinished(bool finished) { m_partFinished = finished; }
++  void SetCurrentPartFinished(bool finished)
++  {
++    const auto lock = Lock();
++    m_partFinished = finished;
++  }
+ 
+   /*!
+   \brief Returns true if currently seeking between parts
+   */
+-  bool IsSeekingParts() const { return m_seekingParts; }
+-
+-  /*!
+-  \brief Flag if currently seeking between parts
+-  \param seeking true if currently seeking between parts, false if not
+-  */
+-  void SetSeekingParts(bool seeking) { m_seekingParts = seeking; }
++  bool IsSeekingParts() const
++  {
++    const auto lock = Lock();
++    return m_seekingParts;
++  }
+ 
+ private:
++  bool PrepareStack(const CFileItem& item, bool* cancelled);
+   mutable CCriticalSection m_critSection;
++  uint64_t m_generation{0};
++  uint64_t m_seekTicket{0};
+ 
+   bool ProcessNextPartInBookmark(CFileItem& item, CBookmark& bookmark);
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+index 569a1fa35f44b22598ce99c3efdbf383c8f2579f..f98c844e108b6a1bf12f6225aa5da9ae213e8e90 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+@@ -282,7 +282,8 @@ void CDVDInputStream::UpdateStackItem(CFileItem& item, std::chrono::milliseconds
+   auto& components{CServiceBroker::GetAppComponents()};
+   const auto& stackHelper{components.GetComponent<CApplicationStackHelper>()};
+   // Stack times are built up in part order, so a part played out of order is not added
+-  if (stackHelper->GetStack(item) != nullptr &&
++  const auto lock = stackHelper->Lock();
++  if (stackHelper->IsInStack(item) &&
+       stackHelper->GetStackPartNumber(item) == stackHelper->GetKnownStackParts())
+   {
+     stackHelper->IncreaseKnownStackParts();
+diff --git a/xbmc/interfaces/json-rpc/PlayerOperations.cpp b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+index 1c6871c7a1ddb392490a88e5c98f7c91c3c1c86d..c1f74b6ec8307ca4485e9daca53d439f6efd6b07 100644
+--- a/xbmc/interfaces/json-rpc/PlayerOperations.cpp
++++ b/xbmc/interfaces/json-rpc/PlayerOperations.cpp
+@@ -206,17 +206,37 @@ JSONRPC_STATUS CPlayerOperations::GetPlayers(const std::string &method, ITranspo
+   return OK;
+ }
+ 
++// A client can request all three values in any order while the player
++// moves to another part. Capture a timed stack only once per reply.
++struct CPlayerOperations::StackTimes
++{
++  const CApplication::StackProgress* Get()
++  {
++    if (!checked)
++    {
++      timed = g_application.GetStackProgress(progress);
++      checked = true;
++    }
++    return timed ? &progress : nullptr;
++  }
++
++  CApplication::StackProgress progress;
++  bool checked{false};
++  bool timed{false};
++};
++
+ JSONRPC_STATUS CPlayerOperations::GetProperties(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+ {
+   PlayerType player = GetPlayer(parameterObject["playerid"]);
+ 
++  StackTimes stack;
+   CVariant properties = CVariant(CVariant::VariantTypeObject);
+   for (unsigned int index = 0; index < parameterObject["properties"].size(); index++)
+   {
+     std::string propertyName = parameterObject["properties"][index].asString();
+     CVariant property;
+     JSONRPC_STATUS ret;
+-    if ((ret = GetPropertyValue(player, propertyName, property)) != OK)
++    if ((ret = GetPropertyValue(player, propertyName, property, stack)) != OK)
+       return ret;
+ 
+     properties[propertyName] = property;
+@@ -662,9 +682,10 @@ JSONRPC_STATUS CPlayerOperations::Seek(const std::string &method, ITransportLaye
+       else
+         return InvalidParams;
+ 
+-      GetPropertyValue(player, "percentage", result["percentage"]);
+-      GetPropertyValue(player, "time", result["time"]);
+-      GetPropertyValue(player, "totaltime", result["totaltime"]);
++      StackTimes stack;
++      GetPropertyValue(player, "percentage", result["percentage"], stack);
++      GetPropertyValue(player, "time", result["time"], stack);
++      GetPropertyValue(player, "totaltime", result["totaltime"], stack);
+       return OK;
+     }
+ 
+@@ -1667,7 +1688,10 @@ void CPlayerOperations::SendSlideshowAction(int actionID)
+                                              static_cast<void*>(new CAction(actionID)));
+ }
+ 
+-JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player, const std::string &property, CVariant &result)
++JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player,
++                                                     const std::string& property,
++                                                     CVariant& result,
++                                                     StackTimes& stack)
+ {
+   if (player == None)
+     return FailedToExecute;
+@@ -1751,7 +1775,10 @@ JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player, const std:
+       {
+         int ms = 0;
+         if (!IsPVRChannel())
+-          ms = (int)(g_application.GetTime() * 1000.0);
++        {
++          const auto* timing = stack.Get();
++          ms = static_cast<int>((timing ? timing->time : g_application.GetTime()) * 1000.0);
++        }
+         else
+         {
+           std::shared_ptr<CPVREpgInfoTag> epg(GetCurrentEpg());
+@@ -1779,7 +1806,10 @@ JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player, const std:
+       case Audio:
+       {
+         if (!IsPVRChannel())
+-          result = g_application.GetPercentage();
++        {
++          const auto* timing = stack.Get();
++          result = timing ? timing->percentage : g_application.GetPercentage();
++        }
+         else
+         {
+           std::shared_ptr<CPVREpgInfoTag> epg(GetCurrentEpg());
+@@ -1833,7 +1863,10 @@ JSONRPC_STATUS CPlayerOperations::GetPropertyValue(PlayerType player, const std:
+       {
+         int ms = 0;
+         if (!IsPVRChannel())
+-          ms = (int)(g_application.GetTotalTime() * 1000.0);
++        {
++          const auto* timing = stack.Get();
++          ms = static_cast<int>((timing ? timing->total : g_application.GetTotalTime()) * 1000.0);
++        }
+         else
+         {
+           std::shared_ptr<CPVREpgInfoTag> epg(GetCurrentEpg());
+diff --git a/xbmc/interfaces/json-rpc/PlayerOperations.h b/xbmc/interfaces/json-rpc/PlayerOperations.h
+index 2cc5f9f6e6d6f43a3593604cd638d18fcf854ef9..2a4a761c1e584225175fb4dd2520f44f0b1d21e9 100644
+--- a/xbmc/interfaces/json-rpc/PlayerOperations.h
++++ b/xbmc/interfaces/json-rpc/PlayerOperations.h
+@@ -98,7 +98,11 @@ namespace JSONRPC
+     static KODI::PLAYLIST::Id GetPlaylist(PlayerType player);
+     static JSONRPC_STATUS StartSlideshow(const std::string& path, bool recursive, bool random, const std::string &firstPicturePath = "");
+     static void SendSlideshowAction(int actionID);
+-    static JSONRPC_STATUS GetPropertyValue(PlayerType player, const std::string &property, CVariant &result);
++    struct StackTimes;
++    static JSONRPC_STATUS GetPropertyValue(PlayerType player,
++                                          const std::string& property,
++                                          CVariant& result,
++                                          StackTimes& stack);
+ 
+     static KODI::PLAYLIST::RepeatState ParseRepeatState(const CVariant& repeat);
+     static bool IsPVRChannel();
+diff --git a/xbmc/powermanagement/PowerManager.cpp b/xbmc/powermanagement/PowerManager.cpp
+index c9d6fd558996ba306e822e52a57c2071ddc732e6..03ae5f66d8231de75e55af8bb4162c1d7aaeec69 100644
+--- a/xbmc/powermanagement/PowerManager.cpp
++++ b/xbmc/powermanagement/PowerManager.cpp
+@@ -334,12 +334,11 @@ void CPowerManager::StorePlayerState()
+     m_lastPlayedFileItem->SetStartOffset(appPlayer->GetTime());
+     // in case of regular stack, correct the start offset by adding current part start time
+     const auto stackHelper = components.GetComponent<CApplicationStackHelper>();
+-    if (stackHelper->IsPlayingRegularStack())
++    const auto state = stackHelper->GetPlayback();
++    if (state.regular)
+       m_lastPlayedFileItem->SetStartOffset(m_lastPlayedFileItem->GetStartOffset() +
+-                                           stackHelper->GetCurrentStackPartStartTime().count());
+-    // in case of iso stack, keep track of part number
+-    m_lastPlayedFileItem->SetStartPartNumber(
+-        stackHelper->IsPlayingDiscStack() ? stackHelper->GetCurrentPartNumber() + 1 : 1);
++                                           state.start.count());
++    m_lastPlayedFileItem->SetStartPartNumber(state.active && !state.regular ? state.part + 1 : 1);
+     // for iso and iso stacks, keep track of playerstate
+     m_lastPlayedFileItem->SetProperty("savedplayerstate", appPlayer->GetPlayerState());
+     CLog::Log(LOGDEBUG,
+diff --git a/xbmc/video/test/TestStacks.cpp b/xbmc/video/test/TestStacks.cpp
+index 3d1e5ef63fee6df2a6991b519cf0cf204e08e7ba..c66985898ac42d3b0977b48381900abb4b64511d 100644
+--- a/xbmc/video/test/TestStacks.cpp
++++ b/xbmc/video/test/TestStacks.cpp
+@@ -24,13 +24,16 @@
+ #include "utils/URIUtils.h"
+ #include "video/Bookmark.h"
+ #include "video/VideoFileItemClassify.h"
++#include "video/VideoInfoTag.h"
+ 
++#include <barrier>
+ #include <chrono>
+ #include <fstream>
+ #include <limits>
+ #include <memory>
+ #include <string>
+ #include <system_error>
++#include <thread>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -227,7 +230,34 @@ TEST_F(TestStacks, TestChosenDiscStackPartWithoutTimes)
+   EXPECT_EQ(options.starttime, 0.0);
+ }
+ 
+-// The time of a Blu-ray's playlist that finished is past any end
++// No part holds the time a film ends at, nor any after it
++TEST_F(TestStacks, TheEndOfAStackIsInItsLastPart)
++{
++  const std::string movieFolder =
++      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_dvdiso/Movie_(2001)");
++  CFileItemList items;
++  CDirectory::GetDirectory(movieFolder, items, VIDEO_EXTENSIONS, DIR_FLAG_DEFAULTS);
++  items.Stack();
++  ASSERT_EQ(items.Size(), 1);
++  std::vector<std::string> paths;
++  CStackDirectory::GetPaths(items.Get(0)->GetDynPath(), paths);
++  ASSERT_EQ(paths.size(), 2);
++
++  CApplicationStackHelper stack;
++  ASSERT_TRUE(stack.InitializeStack(*items.Get(0)));
++  // Without times yet, a time stays as it is
++  EXPECT_EQ(5000s, stack.GetTimeInStack(5000s));
++
++  stack.SetStackPartOffsets(CFileItem{paths[0], false}, 0ms, 600s);
++  stack.SetStackPartOffsets(CFileItem{paths[1], false}, 600s, 1200s);
++  stack.SetStackTotalTime(1200s);
++  EXPECT_EQ(0ms, stack.GetTimeInStack(0ms));
++  EXPECT_EQ(599999ms, stack.GetTimeInStack(599999ms));
++  EXPECT_EQ(1199999ms, stack.GetTimeInStack(1199999ms));
++  EXPECT_EQ(1199s, stack.GetTimeInStack(1200s));
++  EXPECT_EQ(1199s, stack.GetTimeInStack(5000s));
++}
++
+ TEST_F(TestStacks, TestFinishedPartOnlyFinishesTheStackIfItIsTheLast)
+ {
+   const std::string movieFolder =
+@@ -1056,3 +1086,79 @@ TEST_P(TestGetFirstStackedFile, GetFirstStackedFile)
+ }
+ 
+ INSTANTIATE_TEST_SUITE_P(TestStackDirectory, TestGetFirstStackedFile, ValuesIn(Stacks));
++
++// The worker takes an item and queues a seek. A new open of the very
++// same title must reject that seek and writes for the first playback.
++TEST_F(TestStacks, ReopeningKeepsCopiesAndInvalidatesPendingChanges)
++{
++  const std::string movieFolder =
++      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_dvdiso/Movie_(2001)");
++  CFileItemList items;
++  CDirectory::GetDirectory(movieFolder, items, VIDEO_EXTENSIONS, DIR_FLAG_DEFAULTS);
++  items.Stack();
++  ASSERT_EQ(items.Size(), 1);
++  CFileItem movie{*items.Get(0)};
++  movie.GetVideoInfoTag()->m_iFileId = 33;
++  CApplicationStackHelper stack;
++  EXPECT_FALSE(stack.GetPlayback().active);
++  EXPECT_FALSE(stack.GetCurrentStackPart());
++  ASSERT_TRUE(stack.InitializeStack(movie));
++  EXPECT_FALSE(stack.SetStackPartAsCurrent(-1));
++  EXPECT_FALSE(stack.SetStackPartAsCurrent(2));
++  ASSERT_EQ(stack.GetCurrentPartNumber(), 0);
++
++  std::barrier sync{2};
++  std::unique_ptr<CFileItem> oldPart;
++  std::shared_ptr<const CFileItem> oldMovie;
++  uint64_t generation{0};
++  std::string ticket;
++  std::jthread reader([&]
++  {
++    generation = stack.Generation();
++    oldPart = stack.SetStackPartAsCurrent(1);
++    if (oldPart)
++      oldMovie = stack.GetStack(*oldPart);
++    ticket = stack.StartSeek();
++    sync.arrive_and_wait();
++    sync.arrive_and_wait();
++    stack.SetStackFileIds(123, generation);
++  });
++  sync.arrive_and_wait();
++  stack.SetStackDynPaths("stack://replaced");
++  stack.Clear();
++  EXPECT_FALSE(stack.GetPlayback().active);
++  EXPECT_FALSE(stack.SetNextStackPartAsCurrent());
++  const bool opened = stack.InitializeStack(movie);
++  sync.arrive_and_wait();
++  reader.join();
++  ASSERT_TRUE(opened);
++  ASSERT_TRUE(oldPart);
++  ASSERT_TRUE(oldMovie);
++  EXPECT_EQ(oldMovie->GetDynPath(), movie.GetDynPath());
++  const auto newPart = stack.GetCurrentStackPart();
++  ASSERT_TRUE(newPart);
++  EXPECT_NE(oldPart->GetPath(), newPart->GetPath());
++  EXPECT_NE(generation, stack.Generation());
++  EXPECT_FALSE(stack.AcceptSeek(ticket));
++  auto current = stack.GetStack(*oldPart);
++  ASSERT_TRUE(current);
++  ASSERT_TRUE(current->HasVideoInfoTag());
++  EXPECT_EQ(current->GetVideoInfoTag()->m_iFileId, 33);
++  const auto playback = stack.GetPlayback();
++  EXPECT_TRUE(playback.active);
++  EXPECT_FALSE(playback.regular);
++  EXPECT_FALSE(playback.timed);
++  EXPECT_EQ(playback.part, 0);
++  const auto first = stack.StartSeek();
++  const auto second = stack.StartSeek();
++  EXPECT_FALSE(stack.AcceptSeek(ticket));
++  EXPECT_FALSE(stack.AcceptSeek(first));
++  EXPECT_TRUE(stack.AcceptSeek(second));
++  EXPECT_FALSE(stack.AcceptSeek(second));
++  stack.OnPlayBackStarted();
++  EXPECT_FALSE(stack.IsSeekingParts());
++  stack.SetCurrentPartFinished(true);
++  ASSERT_TRUE(stack.SetNextStackPartAsCurrent());
++  EXPECT_EQ(stack.GetPlayback().part, 1);
++  EXPECT_FALSE(stack.SetNextStackPartAsCurrent());
++}

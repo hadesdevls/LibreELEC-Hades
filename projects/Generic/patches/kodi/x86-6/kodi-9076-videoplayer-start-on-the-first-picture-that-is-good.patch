@@ -1,0 +1,1622 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:30:49 +0000
+Subject: [PATCH] VideoPlayer: start on the first picture that is good
+
+H.264 without full key pictures starts at its recovery point, where the
+player waited without end. The clock starts with the first picture that
+is accepted for display, so a video of a single picture starts too.
+
+A file with two HEVC tracks that are not a Dolby Vision pair is looked
+at from its first pictures, so it does not start as HDR10 and change
+later. The last fields of an interlaced video are shown (fault found by
+smp79, Kodi pull request 30853), and one that the card refuses no longer
+makes the one before it play again.
+---
+ .../DVDCodecs/Video/DVDVideoCodec.cpp         |   1 +
+ .../DVDCodecs/Video/DVDVideoCodec.h           |   3 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  33 +-
+ .../DVDCodecs/Video/DrainRestart.h            |  24 +-
+ .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     | 579 ++++++++++++++----
+ .../cores/VideoPlayer/DVDCodecs/Video/VAAPI.h |  37 +-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  40 +-
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |  21 +
+ xbmc/cores/VideoPlayer/DVDMessageQueue.cpp    |  19 +
+ xbmc/cores/VideoPlayer/DVDMessageQueue.h      |   5 +
+ xbmc/cores/VideoPlayer/IVideoPlayer.h         |   1 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  10 +-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  57 +-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |   9 +
+ 14 files changed, 663 insertions(+), 176 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 793fd3954f746fe2569474ade5403709746488b8..94afe2253ddb1e502419d5435e8c0d6545dcfa2e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -86,6 +86,7 @@ void VideoPicture::Reset()
+ #endif
+ 
+   decodeOnly = false;
++  drainReplay.reset();
+   hasDisplayMetadata = false;
+   hasLightMetadata = false;
+   hdr10PlusVsif.reset();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index ea81245e639a95a6659e1bf2c397bbd333cccf15..4ac4dca2e9c9a1bb956652f64dd2dee2be220eef 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -182,6 +182,9 @@ public:
+   //! Hades: the picture of a packet that is decoded and not presented (DemuxPacket::decodeOnly):
+   //! the decoder that sets it leaves the picture out (CDVDVideoCodecFFmpeg::GetPicture())
+   bool decodeOnly = false;
++  //! VAAPI can turn a decoded picture into two fields. Both carry the replay decision
++  //! of their source. Other decoders still match the output by time.
++  std::optional<bool> drainReplay;
+ 
+   bool hasDisplayMetadata = false;
+   AVMasteringDisplayMetadata displayMetadata;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index da708566584470ad0b7f8ac3aabab6d4df0351a8..2181abcce3f3f94727f2f24705a889efe4be8dd7 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -41,6 +41,7 @@
+ #include <iterator>
+ #include <memory>
+ #include <mutex>
++#include <string_view>
+ #ifdef HAVE_DVBRIDGE
+ #include "DVPlaybackPolicy.h"
+ #include <cstdlib>
+@@ -2338,7 +2339,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
+     if (result != VC_PICTURE)
+       break;
+     const bool wentOut =
+-        pVideoPicture->pts != DVD_NOPTS_VALUE && m_drainRestart.Drop(pVideoPicture->pts);
++        (pVideoPicture->drainReplay.has_value() || pVideoPicture->pts != DVD_NOPTS_VALUE) &&
++        m_drainRestart.Drop(pVideoPicture->pts, pVideoPicture->drainReplay);
+     // Hades: and a picture that is decoded for the ones after it and not presented (a Blu-ray
+     // picture before the IN time of its play item: DemuxPacket::decodeOnly) is left out too
+     if (!wentOut && !pVideoPicture->decodeOnly)
+@@ -2883,6 +2885,18 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetBasePicture(VideoPicture* pVid
+     m_started = true;
+     m_iLastKeyframe = m_pCodecContext->has_b_frames + 2;
+   }
++  // Intra refresh can complete on a P picture with no subsequent IDR. FFmpeg's
++  // H.264 decoder withholds pictures until recovery unless explicitly told
++  // otherwise. Keep the packet history: this is not a new seek point.
++  else if (!m_started && m_pCodecContext->codec_id == AV_CODEC_ID_H264 && !m_multiview &&
++           m_pCodecContext->codec && std::string_view{m_pCodecContext->codec->name} == "h264" &&
++           !(m_pCodecContext->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT) &&
++           !(m_pCodecContext->flags2 & AV_CODEC_FLAG2_SHOW_ALL) &&
++           !(m_pDecodedFrame->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_DISCARD)) &&
++           m_pDecodedFrame->decode_error_flags == 0)
++  {
++    m_started = true;
++  }
+   if (m_pDecodedFrame->flags & AV_FRAME_FLAG_INTERLACED)
+     m_interlaced = true;
+   else
+@@ -3598,9 +3612,20 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+ 
+   if (pVideoPicture->pts != DVD_NOPTS_VALUE)
+     m_decoderPts = pVideoPicture->pts;
+-  // Hades: a picture made from a packet given again after a drain is told by the mark its packet
+-  // carried (CDrainRestart: GetPicture() leaves it out)
+-  if (pVideoPicture->pts != DVD_NOPTS_VALUE)
++  // VAAPI deinterlaces after this callback. Keep the packet's identity
++  // on both fields even when their presentation times differ or are absent.
++  pVideoPicture->drainReplay.reset();
++  if (m_pHardware && m_pFrame->format == AV_PIX_FMT_VAAPI)
++  {
++    pVideoPicture->drainReplay = m_drainRestart.Marked(m_pFrame->opaque_ref);
++#ifdef HAVE_DVBRIDGE
++    // A replayed base picture still needs its enhancement picture and must
++    // remain a reference. A second field would request the same layer twice.
++    if (m_dvFel && *pVideoPicture->drainReplay && (pVideoPicture->iFlags & DVP_FLAG_INTERLACED))
++      pVideoPicture->iFlags |= DVD_CODEC_CTRL_SKIPDEINT;
++#endif
++  }
++  else if (pVideoPicture->pts != DVD_NOPTS_VALUE)
+     m_drainRestart.Decoded(m_pFrame->opaque_ref, pVideoPicture->pts);
+ 
+   if (m_requestSkipDeint)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h
+index 9fbc4c24d79c0773d3f21970e9509d143aea39ff..5a7d68399b609d823236b88364facdb98a880449 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DrainRestart.h
+@@ -17,6 +17,7 @@ extern "C"
+ #include <cstddef>
+ #include <cstdint>
+ #include <deque>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -44,8 +45,9 @@ extern "C"
+  * here (GiveAgain()), and gives them to the decoder again, one at a time as it takes them (HasAgain(),
+  * Again(), GivenAgain()), before the packet that came. The pictures they make went out before, and
+  * are left out (Drop()): each packet given again carries a mark of this restart (its opaque_ref,
+- * which the decoder hands on to its picture, AV_CODEC_FLAG_COPY_OPAQUE), the caller tells each
+- * picture that the decoder makes (Decoded()), and only a picture made from a packet given again is
++ * which the decoder hands on to its picture, AV_CODEC_FLAG_COPY_OPAQUE). The caller either keeps
++ * that identity on the picture (Marked()) or tells the time of each decoded picture (Decoded()).
++ * Only a picture made from a packet given again is
+  * left out, whatever its time; a picture of a packet that came after the drain goes out, also when the
+  * times of the stream went back without a flush. The stream then goes on as if it had not run dry,
+  * with both layers of a Dolby Vision
+@@ -238,17 +240,30 @@ public:
+     m_again.pop_front();
+   }
+ 
++  //! The decoder may retain a different reference to the same mark.
++  bool Marked(const AVBufferRef* mark) const
++  {
++    return mark && m_mark && mark->data == m_mark->data;
++  }
++
+   //! The decoder made a picture (each one, as it makes it: Kodi's GetPictureCommon()), from a packet
+   //! whose opaque_ref it hands on (mark), with the time it comes out with
+   void Decoded(const AVBufferRef* mark, double time)
+   {
+-    if (mark && m_mark && mark->data == m_mark->data)
++    if (Marked(mark))
+       m_made.push_back(time);
+   }
+   //! A picture comes out of the decoder with this time: whether it is left out, a picture made from a
+   //! packet given again (it went out before the drain). Only such a picture is.
+-  bool Drop(double time)
++  bool Drop(double time, std::optional<bool> replay = std::nullopt)
+   {
++    // A field belongs to its own input, even if its interpolated time belongs
++    // to another picture. Do not consume that other picture's entry.
++    if (replay.has_value())
++    {
++      m_dropped += *replay;
++      return *replay;
++    }
+     for (auto it = m_made.begin(); it != m_made.end(); ++it)
+     {
+       if (*it == time)
+@@ -273,6 +288,7 @@ public:
+     m_waitSince = -1;
+     m_note.clear();
+     m_made.clear();
++    av_buffer_unref(&m_mark);
+   }
+ 
+   //! For the log: restarts, packets given again, and pictures left out, since the stream opened
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index 5f38baf39ed871584835dd23025de3efbeaaa6b8..926749ffb98eeb020c769f96545cb1308b054917 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -26,6 +26,7 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -71,6 +72,7 @@ std::atomic<bool> g_hevcFullPool{false};
+ // ... frames without a surface in a row after which that is taken to be so (about ten seconds at
+ // 60 Hz; a pool that is only busy gives one back within a few frames)
+ constexpr int HEVC_STARVED_FRAMES = 600;
++constexpr std::uint32_t VPP_REFERENCE_LIMIT = 32;
+ } // namespace
+ 
+ #define NUM_RENDER_PICS 7
+@@ -1197,6 +1199,8 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
+     static_cast<ICallbackHWAccel*>(avctx->opaque)->GetPictureCommon(&(pic->DVDPic));
+     m_codecControl = pic->DVDPic.iFlags & (DVD_CODEC_CTRL_HURRY | DVD_CODEC_CTRL_NO_POSTPROC);
+     pic->videoSurface = surf;
++    m_sentPicture = true;
++    m_drainingInput = false;
+     m_bufferStats.IncDecoded();
+     CPayloadWrap<CVaapiDecodedPicture> *payload = new CPayloadWrap<CVaapiDecodedPicture>(pic);
+     m_vaapiOutput.m_dataPort.SendOutMessage(COutputDataProtocol::NEWFRAME, payload);
+@@ -1216,22 +1220,57 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
+     msg->Release();
+   }
+ 
+-  bool drain = (m_codecControl & DVD_CODEC_CTRL_DRAIN);
+-
++  const bool drain = (m_codecControl & DVD_CODEC_CTRL_DRAIN);
+   m_bufferStats.Get(decoded, processed, render, vpp);
+-  // if all pics are drained, break the loop by setting VC_EOF
+-  if (drain && decoded <= 0 && processed <= 0 && render <= 0)
+-    return CDVDVideoCodec::VC_EOF;
+-
+   while (true)
+   {
+-    // first fill the buffers to keep vaapi busy
+-    if (!drain && decoded < 2 && processed < 3 && m_videoSurfaces.HasFree())
++    if (drain && !decoded)
++    {
++      // A deinterlacer can still own a picture (a DVD menu may have only one).
++      // Count the end marker as one input until its last field has been queued.
++      // There can be only one marker in flight. A subsequent frame goes behind it.
++      if (m_sentPicture)
++      {
++        m_sentPicture = false;
++        m_drainingInput = true;
++        ++decoded; // keep the local snapshot current even on a wake without a message
++        m_bufferStats.IncDecoded();
++        m_vaapiOutput.m_dataPort.SendOutMessage(COutputDataProtocol::ENDINPUT);
++      }
++      else if (!processed && !render)
++      {
++        m_drainingInput = false;
++        return CDVDVideoCodec::VC_EOF;
++      }
++    }
++
++    // FFmpeg checks the hardware once without DRAIN before asking for
++    // the end. The marker may already have completed. Neither that check
++    // nor a pending terminal status requires a new decode surface.
++    if (!drain && decoded < 2 && processed < 3 &&
++        ((m_drainingInput && !render) || m_videoSurfaces.HasFree()))
+     {
+       return CDVDVideoCodec::VC_BUFFER;
+     }
+     else if (m_vaapiOutput.m_dataPort.ReceiveInMessage(&msg))
+     {
++      if (msg->signal == COutputDataProtocol::TAIL_REJECTED ||
++          msg->signal == COutputDataProtocol::TAIL_FAILED)
++      {
++        // The producer can finish before we have read the last good picture.
++        // Report the failure in order and retire the end marker only here.
++        if (msg->signal == COutputDataProtocol::TAIL_FAILED)
++        {
++          m_DisplayState = VAAPI_ERROR;
++          CLog::Log(LOGERROR, "VAAPI - the postprocessor failed while draining");
++        }
++        else
++          CLog::Log(LOGWARNING, "VAAPI - the postprocessor could not deliver every field");
++        m_bufferStats.DecDecoded();
++        m_drainingInput = false;
++        msg->Release();
++        return CDVDVideoCodec::VC_ERROR;
++      }
+       if (msg->signal == COutputDataProtocol::PICTURE)
+       {
+         if (m_presentPicture)
+@@ -1254,10 +1293,11 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
+       {
+         msg->Release();
+         m_bufferStats.Get(decoded, processed, render, vpp);
+-        if (!drain && decoded < 2 && processed < 3)
+-        {
++        // Recheck the counters before sleeping. This may be the last notification.
++        if (drain)
++          continue;
++        if (decoded < 2 && processed < 3)
+           return CDVDVideoCodec::VC_BUFFER;
+-        }
+       }
+       else
+       {
+@@ -1376,6 +1416,8 @@ void CDecoder::Reset()
+     }
+     else
+     {
++      m_sentPicture = false;
++      m_drainingInput = false;
+       m_bufferStats.Reset();
+       m_getBufferError = 0;
+     }
+@@ -1529,6 +1571,8 @@ bool CDecoder::ConfigVAAPI()
+   // initialize output
+   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+   m_vaapiConfig.stats = &m_bufferStats;
++  m_sentPicture = false;
++  m_drainingInput = false;
+   m_bufferStats.Reset();
+   m_vaapiOutput.Start();
+   Message *reply;
+@@ -2021,6 +2065,10 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
+       {
+         switch (signal)
+         {
++        case COutputDataProtocol::ENDINPUT:
++          m_finishing = true;
++          m_extTimeout = 0ms;
++          return;
+         case COutputDataProtocol::NEWFRAME:
+           CPayloadWrap<CVaapiDecodedPicture> *payload;
+           payload = dynamic_cast<CPayloadWrap<CVaapiDecodedPicture>*>(msg->payloadObj.get());
+@@ -2075,7 +2123,40 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
+         switch (signal)
+         {
+         case COutputControlProtocol::TIMEOUT:
+-          if (PreferPP())
++          // Give the renderer any queued pictures first. A returned surface can
++          // unblock a final field. Never take a later input across this boundary.
++          if (m_finishing && m_bufferPool->processedPics.empty())
++          {
++            CVaapiProcessedPicture picture;
++            const auto result = m_pp ? m_pp->Finish(picture) : TailResult::COMPLETE;
++            m_state = O_TOP_CONFIGURED_IDLE;
++            m_extTimeout = 0ms;
++            switch (result)
++            {
++              case TailResult::PICTURE:
++                m_bufferPool->processedPics.push_back(picture);
++                m_config.stats->IncProcessed();
++                break;
++              case TailResult::COMPLETE:
++                m_finishing = false;
++                m_config.stats->DecDecoded();
++                m_controlPort.SendInMessage(COutputControlProtocol::STATS);
++                break;
++              case TailResult::BUSY:
++                m_extTimeout = 100ms; // RETURNPIC also wakes us
++                break;
++              case TailResult::REJECTED:
++              case TailResult::FAILED:
++                // An error on the control port could overtake a valid picture.
++                m_finishing = false;
++                m_dataPort.SendInMessage(result == TailResult::REJECTED
++                                             ? COutputDataProtocol::TAIL_REJECTED
++                                             : COutputDataProtocol::TAIL_FAILED);
++                break;
++            }
++            return;
++          }
++          if (!m_finishing && PreferPP())
+           {
+             m_currentPicture = m_bufferPool->decodedPics.front();
+             m_bufferPool->decodedPics.pop_front();
+@@ -2111,6 +2192,7 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
+           if (!m_pp->AddPicture(m_currentPicture))
+           {
+             m_state = O_TOP_ERROR;
++            m_controlPort.SendInMessage(COutputControlProtocol::ERROR);
+             return;
+           }
+           CVaapiProcessedPicture outPic;
+@@ -2314,6 +2396,11 @@ bool COutput::Uninit()
+ 
+ void COutput::Flush()
+ {
++  m_finishing = false;
++  // Between taking the input out of the queue and passing it to the processor
++  // neither Flush below owns it yet.
++  if (m_state == O_TOP_CONFIGURED_STEP1)
++    m_config.videoSurfaces->ClearRender(m_currentPicture.videoSurface);
+   Message *msg;
+   while (m_dataPort.ReceiveOutMessage(&msg))
+   {
+@@ -2369,6 +2456,9 @@ bool COutput::HasWork()
+   if (m_bufferPool->HasFree() && !m_bufferPool->processedPics.empty())
+     return true;
+ 
++  if (m_finishing)
++    return m_bufferPool->processedPics.empty();
++
+   bool ppWantsPic = true;
+   if (m_pp)
+     ppWantsPic = m_pp->WantsPic();
+@@ -2835,6 +2925,13 @@ bool CVppPostproc::OpenTarget(std::int32_t fourcc, SDiMethods* methods)
+     return false;
+   }
+ 
++  if (numFilters > VAProcFilterCount || numDeinterlacingCaps > VAProcDeinterlacingCount)
++    return false;
++  m_bobSupported =
++      std::find(filters, filters + numFilters, VAProcFilterDeinterlacing) != filters + numFilters &&
++      std::any_of(deinterlacingCaps, deinterlacingCaps + numDeinterlacingCaps,
++                  [](const auto& cap) { return cap.type == VAProcDeinterlacingBob; });
++
+   if (methods)
+   {
+     for (unsigned int i = 0; i < numFilters; i++)
+@@ -2866,7 +2963,7 @@ bool CVppPostproc::Init(EINTERLACEMETHOD method)
+ {
+   m_forwardRefs = 0;
+   m_backwardRefs = 0;
+-  m_currentIdx = 0;
++  m_nextUntried = 0;
+   m_frameCount = 0;
+   m_vppMethod = VS_INTERLACEMETHOD_AUTO;
+ 
+@@ -2923,7 +3020,7 @@ bool CVppPostproc::UpdateDeintMethod(EINTERLACEMETHOD method)
+     return false;
+   }
+ 
+-  VAProcFilterParameterBufferDeinterlacing filterparams;
++  VAProcFilterParameterBufferDeinterlacing filterparams{};
+   filterparams.type = VAProcFilterDeinterlacing;
+   filterparams.algorithm = vppMethod;
+   filterparams.flags = 0;
+@@ -2952,6 +3049,13 @@ bool CVppPostproc::UpdateDeintMethod(EINTERLACEMETHOD method)
+       return false;
+   }
+ 
++  if (pplCaps.num_forward_references > VPP_REFERENCE_LIMIT ||
++      pplCaps.num_backward_references > VPP_REFERENCE_LIMIT)
++  {
++    CLog::Log(LOGWARNING, "VAAPI - VPP reference requirements exceed the available slots");
++    return false;
++  }
++
+   m_forwardRefs = pplCaps.num_forward_references;
+   m_backwardRefs = pplCaps.num_backward_references;
+ 
+@@ -2973,6 +3077,14 @@ void CVppPostproc::Dispose()
+     CheckSuccess(vaDestroyBuffer(m_config.dpy, m_filter), "vaDestroyBuffer");
+     m_filter = VA_INVALID_ID;
+   }
++  if (m_bob != VA_INVALID_ID)
++  {
++    CheckSuccess(vaDestroyBuffer(m_config.dpy, m_bob), "vaDestroyBuffer");
++    m_bob = VA_INVALID_ID;
++  }
++  m_bobSupported = false;
++  m_bobReady.reset();
++  m_copyReady.reset();
+   if (m_contextId != VA_INVALID_ID)
+   {
+     CheckSuccess(vaDestroyContext(m_config.dpy, m_contextId), "vaDestroyContext");
+@@ -3000,104 +3112,182 @@ bool CVppPostproc::AddPicture(CVaapiDecodedPicture &pic)
+   pic.index = m_frameCount;
+   m_decodedPics.push_front(pic);
+   m_frameCount++;
+-  m_step = 0;
+   m_config.stats->SetCanSkipDeint(true);
+   return true;
+ }
+ 
+ bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
+ {
+-  if (m_step>1)
+-  {
+-    Advance();
++  if (m_decodedPics.empty())
+     return false;
++
++  // The chosen method can change with pictures still in the queue.
++  // Its future references set the limit, never the next picture's index.
++  const int ready = m_frameCount - m_backwardRefs;
++  while (m_nextUntried < ready)
++  {
++    const auto result = SubmitField(m_nextUntried, outPic);
++    if (result == TailResult::PICTURE)
++      return true;
++    if (result == TailResult::BUSY)
++      break;
++    if (result == TailResult::REJECTED)
++      m_tailRejected = true;
++
++    // Even a rejected field retires the input. When a switch makes
++    // more pictures ready, require room for another whole field pair.
++    ++m_nextUntried;
++    m_step = 0;
++    if (m_nextUntried < ready && !WantsPic())
++      break;
+   }
++  Advance();
++  return false;
++}
+ 
+-  // we need a free render target
+-  VASurfaceID surf = m_videoSurfaces.GetFree(VA_INVALID_SURFACE);
+-  if (surf == VA_INVALID_SURFACE)
++TailResult CVppPostproc::Finish(CVaapiProcessedPicture& outPic)
++{
++  // At the end there are no further pictures to wait for, for instance
++  // when a disc menu supplies just one still.
++  while (m_nextUntried < m_frameCount)
+   {
+-    CLog::Log(LOGERROR, "VAAPI - VPP - no free render target");
+-    return false;
++    const auto result = SubmitField(m_nextUntried, outPic);
++    if (result == TailResult::PICTURE || result == TailResult::BUSY)
++      return result;
++    // A field a driver refused is different from a field that was never
++    // requested. Preserve any later valid pictures before reporting it.
++    if (result == TailResult::REJECTED)
++      m_tailRejected = true;
++    ++m_nextUntried;
++    m_step = 0;
+   }
+-  // clear reference in case we return false
+-  m_videoSurfaces.ClearReference(surf);
++  const auto result = m_tailRejected ? TailResult::REJECTED : TailResult::COMPLETE;
++  Flush();
++  return result;
++}
+ 
+-  // move window of frames we are looking at to account for backward (=future) refs
+-  const auto currentIdx = m_currentIdx - m_backwardRefs;
++bool CVppPostproc::PrepareEdge(bool interlaced)
++{
++  // Keep this decision local to the VA context. Never change a running
++  // temporal filter or its surface format to render a boundary picture.
++  auto& ready = interlaced ? m_bobReady : m_copyReady;
++  if (ready.has_value())
++    return *ready;
+ 
+-  // make sure we have all needed forward refs
+-  if ((currentIdx - m_forwardRefs) < m_decodedPics.back().index)
++  ready = false;
++  if (m_targetFourcc != m_config.pixelFormat || (interlaced && !m_bobSupported))
+   {
+-    Advance();
++    CLog::Log(LOGWARNING, "VAAPI - no matching postprocessor for a boundary picture");
+     return false;
+   }
+ 
+-  auto it = std::find_if(m_decodedPics.begin(), m_decodedPics.end(),
+-                         [currentIdx](const CVaapiDecodedPicture &picture){
+-                           return picture.index == currentIdx;
+-                         });
+-  if (it==m_decodedPics.end())
++  VABufferID filter = VA_INVALID_ID;
++  if (interlaced)
+   {
+-    return false;
++    VAProcFilterParameterBufferDeinterlacing bob{};
++    bob.type = VAProcFilterDeinterlacing;
++    bob.algorithm = VAProcDeinterlacingBob;
++    if (!CheckSuccess(vaCreateBuffer(m_config.dpy, m_contextId, VAProcFilterParameterBufferType,
++                                     sizeof(bob), 1, &bob, &filter),
++                      "vaCreateBuffer"))
++      return false;
+   }
+-  outPic.DVDPic.SetParams(it->DVDPic);
+ 
+-  // skip deinterlacing cycle if requested
+-  if ((m_step == 1) &&
+-      ((outPic.DVDPic.iFlags & DVD_CODEC_CTRL_SKIPDEINT) || !(outPic.DVDPic.iFlags & DVP_FLAG_INTERLACED) || (m_vppMethod == VS_INTERLACEMETHOD_NONE)))
++  // Some drivers expect the caller to provide the lists. A missing list
++  // does not establish support for this extra path.
++  std::array<uint32_t, 64> inputs{}, outputs{};
++  VAProcPipelineCaps caps{};
++  caps.input_pixel_format = inputs.data();
++  caps.num_input_pixel_formats = inputs.size();
++  caps.output_pixel_format = outputs.data();
++  caps.num_output_pixel_formats = outputs.size();
++  const auto listed = [this](const uint32_t* formats, uint32_t count, size_t capacity)
+   {
+-    Advance();
++    return formats && count && count <= capacity &&
++           std::find(formats, formats + count, static_cast<uint32_t>(m_targetFourcc)) !=
++               formats + count;
++  };
++  const auto fits = [](uint32_t size, uint32_t low, uint32_t high)
++  { return size >= low && (!high || size <= high); };
++  if (!CheckSuccess(vaQueryVideoProcPipelineCaps(m_config.dpy, m_contextId,
++                                                 interlaced ? &filter : nullptr,
++                                                 interlaced ? 1 : 0, &caps),
++                    "vaQueryVideoProcPipelineCaps") ||
++      caps.num_forward_references || caps.num_backward_references ||
++      !listed(caps.input_pixel_format, caps.num_input_pixel_formats, inputs.size()) ||
++      !listed(caps.output_pixel_format, caps.num_output_pixel_formats, outputs.size()) ||
++      !fits(m_config.surfaceWidth, caps.min_input_width, caps.max_input_width) ||
++      !fits(m_config.surfaceHeight, caps.min_input_height, caps.max_input_height) ||
++      !fits(m_config.surfaceWidth, caps.min_output_width, caps.max_output_width) ||
++      !fits(m_config.surfaceHeight, caps.min_output_height, caps.max_output_height))
++  {
++    if (filter != VA_INVALID_ID)
++      CheckSuccess(vaDestroyBuffer(m_config.dpy, filter), "vaDestroyBuffer");
++    CLog::Log(LOGWARNING, "VAAPI - no confirmed reference-free path for a boundary picture");
+     return false;
+   }
++  if (interlaced)
++    m_bob = filter;
++  ready = true;
++  return true;
++}
+ 
+-  // vpp deinterlacing
+-  VAProcFilterParameterBufferDeinterlacing *filterParams;
+-  VABufferID pipelineBuf;
+-  VAProcPipelineParameterBuffer *pipelineParams;
+-  VARectangle inputRegion;
+-  VARectangle outputRegion;
++TailResult CVppPostproc::SubmitField(int currentIdx, CVaapiProcessedPicture& outPic)
++{
++  if (m_step > 1)
++    return TailResult::COMPLETE;
+ 
+-  if (!CheckSuccess(vaBeginPicture(m_config.dpy, m_contextId, surf), "vaBeginPicture"))
+-  {
+-    return false;
+-  }
++  auto it = std::find_if(m_decodedPics.begin(), m_decodedPics.end(),
++                         [currentIdx](const CVaapiDecodedPicture &picture){
++                           return picture.index == currentIdx;
++                         });
++  if (it == m_decodedPics.end() || it->videoSurface == VA_INVALID_SURFACE)
++    return TailResult::REJECTED;
++  outPic.DVDPic.SetParams(it->DVDPic);
+ 
+-  if (!CheckSuccess(vaCreateBuffer(m_config.dpy, m_contextId, VAProcPipelineParameterBufferType,
+-          sizeof(VAProcPipelineParameterBuffer), 1, NULL, &pipelineBuf), "vaCreateBuffer"))
+-  {
+-    return false;
+-  }
+-  if (!CheckSuccess(vaMapBuffer(m_config.dpy, pipelineBuf, (void**) &pipelineParams),
+-      "vaMapBuffer"))
+-  {
+-    return false;
+-  }
+-  memset(pipelineParams, 0, sizeof(VAProcPipelineParameterBuffer));
++  if (m_step == 1 && ((outPic.DVDPic.iFlags & DVD_CODEC_CTRL_SKIPDEINT) ||
++                      !(outPic.DVDPic.iFlags & DVP_FLAG_INTERLACED) ||
++                      m_vppMethod == VS_INTERLACEMETHOD_NONE))
++    return TailResult::COMPLETE;
+ 
+-  inputRegion.x = outputRegion.x = 0;
+-  inputRegion.y = outputRegion.y = 0;
++  const bool edge = currentIdx - m_forwardRefs < m_decodedPics.back().index ||
++                    currentIdx + m_backwardRefs > m_decodedPics.front().index;
++  const bool interlaced = (outPic.DVDPic.iFlags & DVP_FLAG_INTERLACED) &&
++                          m_vppMethod != VS_INTERLACEMETHOD_NONE;
++  if (edge && !PrepareEdge(interlaced))
++    return TailResult::REJECTED;
++
++  VASurfaceID surf = m_videoSurfaces.GetFree(VA_INVALID_SURFACE);
++  if (surf == VA_INVALID_SURFACE)
++    return TailResult::BUSY;
++  m_videoSurfaces.ClearReference(surf);
++
++  // Stage parameters before opening a picture. vaCreateBuffer copies the
++  // structure. Its regions, filter and references live through vaEndPicture.
++  VAProcPipelineParameterBuffer params{};
++  VARectangle inputRegion{};
++  VARectangle outputRegion{};
+   inputRegion.width = outputRegion.width = m_config.surfaceWidth;
+   inputRegion.height = outputRegion.height = m_config.surfaceHeight;
+ 
+-  pipelineParams->output_region = &outputRegion;
+-  pipelineParams->surface_region = &inputRegion;
+-  pipelineParams->output_background_color = 0xff000000;
+-  pipelineParams->filter_flags = 0;
++  params.output_region = &outputRegion;
++  params.surface_region = &inputRegion;
++  params.output_background_color = 0xff000000;
+ 
+-  VASurfaceID forwardRefs[32];
+-  VASurfaceID backwardRefs[32];
+-  pipelineParams->forward_references = forwardRefs;
+-  pipelineParams->backward_references = backwardRefs;
+-  pipelineParams->num_forward_references = 0;
+-  pipelineParams->num_backward_references = 0;
++  VASurfaceID forwardRefs[VPP_REFERENCE_LIMIT];
++  VASurfaceID backwardRefs[VPP_REFERENCE_LIMIT];
++  if (!edge)
++  {
++    params.forward_references = forwardRefs;
++    params.backward_references = backwardRefs;
++  }
+ 
+   int maxPic = currentIdx + m_backwardRefs;
+   int minPic = currentIdx - m_forwardRefs;
+   int curPic = currentIdx;
+ 
+-  // deinterlace flag
+-  if (m_vppMethod != VS_INTERLACEMETHOD_NONE)
++  // A progressive boundary picture needs a copy, with no deinterlacing filter.
++  if (edge ? interlaced : m_vppMethod != VS_INTERLACEMETHOD_NONE)
+   {
+     unsigned int flags = 0;
+ 
+@@ -3116,79 +3306,87 @@ bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
+           flags |= VA_DEINTERLACING_BOTTOM_FIELD;
+       }
+     }
+-    if (!CheckSuccess(vaMapBuffer(m_config.dpy, m_filter, (void**) &filterParams), "vaMapBuffer"))
+-    {
+-      return false;
+-    }
+-    filterParams->flags = flags;
+-    if (!CheckSuccess(vaUnmapBuffer(m_config.dpy, m_filter), "vaUnmapBuffer"))
+-    {
+-      return false;
+-    }
++    auto& filter = edge ? m_bob : m_filter;
++    void* mapped = nullptr;
++    if (!CheckSuccess(vaMapBuffer(m_config.dpy, filter, &mapped), "vaMapBuffer"))
++      return TailResult::REJECTED;
++    if (mapped)
++      static_cast<VAProcFilterParameterBufferDeinterlacing*>(mapped)->flags = flags;
++    if (!CheckSuccess(vaUnmapBuffer(m_config.dpy, filter), "vaUnmapBuffer") || !mapped)
++      return TailResult::REJECTED;
+ 
+-    pipelineParams->filters = &m_filter;
+-    pipelineParams->num_filters = 1;
+-  }
+-  else
+-  {
+-    pipelineParams->num_filters = 0;
++    params.filters = &filter;
++    params.num_filters = 1;
+   }
+ 
+   // references
+   double ptsLast = DVD_NOPTS_VALUE;
+-  double pts = DVD_NOPTS_VALUE;
++  if (edge && m_retiredIndex >= 0 && m_retiredIndex == curPic - 1)
++    ptsLast = m_retiredPts;
++  double ptsNext = DVD_NOPTS_VALUE;
++  const double pts = it->DVDPic.pts;
+ 
+-  pipelineParams->surface = VA_INVALID_SURFACE;
++  params.surface = it->videoSurface;
+   for (const auto &picture : m_decodedPics)
+   {
+-    if (picture.index >= minPic && picture.index <= maxPic)
++    if (edge)
++    {
++      if (picture.index == curPic - 1)
++        ptsLast = picture.DVDPic.pts;
++      if (picture.index == curPic + 1)
++        ptsNext = picture.DVDPic.pts;
++    }
++    else if (picture.index >= minPic && picture.index <= maxPic)
+     {
+       if (picture.index > curPic)
+       {
+         backwardRefs[(picture.index - curPic) - 1] = picture.videoSurface;
+-        pipelineParams->num_backward_references++;
++        params.num_backward_references++;
+       }
+-      else if (picture.index == curPic)
+-      {
+-        pipelineParams->surface = picture.videoSurface;
+-        pts = picture.DVDPic.pts;
+-      }
+-      if (picture.index < curPic)
++      else if (picture.index < curPic)
+       {
+         forwardRefs[(curPic - picture.index) - 1] = picture.videoSurface;
+-        pipelineParams->num_forward_references++;
++        params.num_forward_references++;
+         if (picture.index == curPic - 1)
+           ptsLast = picture.DVDPic.pts;
+       }
+     }
+   }
+ 
+-  // set pts for 2nd frame
+-  if (m_step && pts != DVD_NOPTS_VALUE && ptsLast != DVD_NOPTS_VALUE)
+-    outPic.DVDPic.pts += (pts-ptsLast)/2;
+-
+-  if (pipelineParams->surface == VA_INVALID_SURFACE)
+-    return false;
+-
+-  if (!CheckSuccess(vaUnmapBuffer(m_config.dpy, pipelineBuf), "vaUnmmapBuffer"))
++  // At an edge prefer the next timestamp, so an earlier long interval
++  // cannot push this second field past the next picture.
++  if (m_step && pts != DVD_NOPTS_VALUE)
+   {
+-    return false;
++    if (edge && ptsNext != DVD_NOPTS_VALUE)
++    {
++      if (ptsNext > pts)
++        outPic.DVDPic.pts += (ptsNext - pts) / 2;
++    }
++    else if (ptsLast != DVD_NOPTS_VALUE && (!edge || ptsLast < pts))
++      outPic.DVDPic.pts += (pts - ptsLast) / 2;
+   }
+ 
+-  if (!CheckSuccess(vaRenderPicture(m_config.dpy, m_contextId, &pipelineBuf, 1), "vaRenderPicture"))
+-  {
+-    return false;
+-  }
++  VABufferID pipelineBuf = VA_INVALID_ID;
++  if (!CheckSuccess(vaCreateBuffer(m_config.dpy, m_contextId, VAProcPipelineParameterBufferType,
++                                   sizeof(params), 1, &params, &pipelineBuf),
++                    "vaCreateBuffer"))
++    return TailResult::REJECTED;
+ 
+-  if (!CheckSuccess(vaEndPicture(m_config.dpy, m_contextId), "vaEndPicture"))
++  bool submitted = false;
++  if (CheckSuccess(vaBeginPicture(m_config.dpy, m_contextId, surf), "vaBeginPicture"))
+   {
+-    return false;
++    const bool rendered = CheckSuccess(vaRenderPicture(m_config.dpy, m_contextId, &pipelineBuf, 1),
++                                       "vaRenderPicture");
++    // Close even a rejected picture. Do not send the same field a second time.
++    const bool ended = CheckSuccess(vaEndPicture(m_config.dpy, m_contextId), "vaEndPicture");
++    submitted = rendered && ended;
+   }
+ 
+-  if (!CheckSuccess(vaDestroyBuffer(m_config.dpy, pipelineBuf), "vaDestroyBuffer"))
+-  {
+-    return false;
+-  }
++  // The parameter buffer is ours. A cleanup error after successful submission
++  // must not discard a valid output surface.
++  CheckSuccess(vaDestroyBuffer(m_config.dpy, pipelineBuf), "vaDestroyBuffer");
++  if (!submitted)
++    return TailResult::REJECTED;
+ 
+   m_step++;
+   outPic.videoSurface = m_videoSurfaces.GetFree(surf);
+@@ -3204,19 +3402,25 @@ bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
+                             DVP_FLAG_REPEAT_TOP_FIELD |
+                             DVP_FLAG_INTERLACED);
+ 
+-  return true;
++  return TailResult::PICTURE;
+ }
+ 
+ void CVppPostproc::Advance()
+ {
+-  m_currentIdx++;
+-
+-  // release all unneeded refs
++  // The oldest pending picture may still need these references,
++  // even if the new method requires fewer future pictures.
+   auto it = m_decodedPics.begin();
+   while (it != m_decodedPics.end())
+   {
+-    if (it->index < m_currentIdx - m_forwardRefs - m_backwardRefs)
++    if (it->index < m_nextUntried - m_forwardRefs)
+     {
++      // A processor with no past references may release the predecessor
++      // before the final field pair. Keep its time, never its surface.
++      if (it->index > m_retiredIndex)
++      {
++        m_retiredIndex = it->index;
++        m_retiredPts = it->DVDPic.pts;
++      }
+       m_config.videoSurfaces->ClearRender(it->videoSurface);
+       it = m_decodedPics.erase(it);
+     }
+@@ -3235,6 +3439,11 @@ void CVppPostproc::ClearRef(CVaapiProcessedPicture &pic)
+ 
+ void CVppPostproc::Flush()
+ {
++  m_nextUntried = 0;
++  m_tailRejected = false;
++  m_retiredIndex = -1;
++  m_frameCount = 0;
++  m_step = 0;
+   // release all decoded pictures
+   auto it = m_decodedPics.begin();
+   while (it != m_decodedPics.end())
+@@ -3478,17 +3687,62 @@ bool CFFmpegPostproc::Init(EINTERLACEMETHOD method)
+   return true;
+ }
+ 
++namespace
++{
++// The private input to bwdif is independent of the decoder's packet.
++struct FilterVisibility
++{
++  std::optional<bool> replay;
++  bool decodeOnly;
++
++  static auto& Tags()
++  {
++    static FilterVisibility tags[] = {{std::nullopt, false}, {false, false}, {true, false},
++                                      {std::nullopt, true}, {false, true},  {true, true}};
++    return tags;
++  }
++
++  static void* Tag(const VideoPicture& picture)
++  {
++    for (auto& tag : Tags())
++      if (picture.drainReplay == tag.replay && picture.decodeOnly == tag.decodeOnly)
++        return &tag;
++    return nullptr;
++  }
++
++  static const FilterVisibility* Find(const void* opaque)
++  {
++    for (const auto& tag : Tags())
++      if (opaque == &tag)
++        return &tag;
++    return nullptr;
++  }
++};
++} // namespace
++
+ bool CFFmpegPostproc::AddPicture(CVaapiDecodedPicture &inPic)
+ {
+   VASurfaceID surf = inPic.videoSurface;
+   VAImage image;
+   uint8_t *buf;
++  bool result = false;
++  if (m_endSent)
++  {
++    // bwdif has reached EOF. Rebuild only if another picture actually arrives.
++    Close();
++    m_DVDPic.pts = DVD_NOPTS_VALUE;
++    m_lastOutPts = DVD_NOPTS_VALUE;
++    m_frametime = 0;
++    if (!Init(m_diMethod))
++      goto error;
++  }
+   if (m_DVDPic.pts != DVD_NOPTS_VALUE && inPic.DVDPic.pts != DVD_NOPTS_VALUE)
+   {
+     m_frametime = inPic.DVDPic.pts - m_DVDPic.pts;
+   }
++  // bwdif retains one input until the next one arrives.
++  m_previousHidden = m_DVDPic.decodeOnly || m_DVDPic.drainReplay.value_or(false);
+   m_DVDPic.SetParams(inPic.DVDPic);
+-  bool result = false;
+ 
+   if (!CheckSuccess(vaSyncSurface(m_config.dpy, surf), "vaSyncSurface"))
+     goto error;
+@@ -3538,6 +3792,9 @@ bool CFFmpegPostproc::AddPicture(CVaapiDecodedPicture &inPic)
+ 
+   if (m_diMethod == VS_INTERLACEMETHOD_DEINTERLACE)
+   {
++    // bwdif can emit both fields of the preceding input. Attach its
++    // visibility to the filter frame without retaining a decoder surface.
++    m_pFilterFrameIn->opaque = FilterVisibility::Tag(inPic.DVDPic);
+     if (!m_pFilterIn || av_buffersrc_add_frame(m_pFilterIn, m_pFilterFrameIn) < 0)
+     {
+       CLog::Log(LOGERROR, "CFFmpegPostproc::AddPicture - av_buffersrc_add_frame");
+@@ -3564,15 +3821,38 @@ bool CFFmpegPostproc::Filter(CVaapiProcessedPicture &outPic)
+   outPic.DVDPic.SetParams(m_DVDPic);
+   if (m_diMethod == VS_INTERLACEMETHOD_DEINTERLACE)
+   {
+-    int result;
+-    result = av_buffersink_get_frame(m_pFilterOut, m_pFilterFrameOut);
+-
+-    if(result  == AVERROR(EAGAIN) || result == AVERROR_EOF)
+-      return false;
+-    else if(result < 0)
++    for (;;)
+     {
+-      CLog::Log(LOGERROR, "CFFmpegPostproc::Filter - av_buffersink_get_frame");
+-      return false;
++      const int result = av_buffersink_get_frame(m_pFilterOut, m_pFilterFrameOut);
++      m_atEnd = result == AVERROR_EOF;
++      if (result == AVERROR(EAGAIN) || m_atEnd)
++      {
++        m_previousHidden = false;
++        return false;
++      }
++      if (result < 0)
++      {
++        CLog::Log(LOGERROR, "CFFmpegPostproc::Filter - av_buffersink_get_frame");
++        return false;
++      }
++
++      const auto* visibility = FilterVisibility::Find(m_pFilterFrameOut->opaque);
++      m_pFilterFrameOut->opaque = nullptr;
++      if (visibility)
++      {
++        outPic.DVDPic.drainReplay = visibility->replay;
++        outPic.DVDPic.decodeOnly = visibility->decodeOnly;
++        break;
++      }
++      // A missing tag cannot hide an ordinary sequence. Only a mix with
++      // preroll or replay is ambiguous. Keep pulling the following fields.
++      if (!m_previousHidden && !m_DVDPic.decodeOnly && !m_DVDPic.drainReplay.value_or(false))
++        break;
++      CLog::Log(LOGERROR, "VAAPI - a filtered field lost its identity during preroll or replay");
++      const auto stamp = m_pFilterFrameOut->best_effort_timestamp;
++      m_lastOutPts = stamp == AV_NOPTS_VALUE ? DVD_NOPTS_VALUE
++                                            : static_cast<double>(stamp) * DVD_TIME_BASE / AV_TIME_BASE;
++      av_frame_unref(m_pFilterFrameOut);
+     }
+     outPic.DVDPic.iFlags &= ~(DVP_FLAG_TOP_FIELD_FIRST |
+                               DVP_FLAG_REPEAT_TOP_FIELD |
+@@ -3588,6 +3868,11 @@ bool CFFmpegPostproc::Filter(CVaapiProcessedPicture &outPic)
+   m_step++;
+   outPic.frame = av_frame_clone(m_pFilterFrameOut);
+   av_frame_unref(m_pFilterFrameOut);
++  if (!outPic.frame)
++  {
++    CLog::Log(LOGERROR, "VAAPI - could not keep the filtered frame");
++    return false;
++  }
+ 
+   outPic.source = this;
+   m_refsToPics++;
+@@ -3610,6 +3895,25 @@ bool CFFmpegPostproc::Filter(CVaapiProcessedPicture &outPic)
+   return true;
+ }
+ 
++TailResult CFFmpegPostproc::Finish(CVaapiProcessedPicture& outPic)
++{
++  if (m_diMethod != VS_INTERLACEMETHOD_DEINTERLACE)
++    return TailResult::COMPLETE;
++
++  if (!m_endSent)
++  {
++    if (!m_pFilterIn || av_buffersrc_add_frame(m_pFilterIn, nullptr) < 0)
++    {
++      CLog::Log(LOGERROR, "VAAPI - could not end the deinterlacer input");
++      return TailResult::FAILED;
++    }
++    m_endSent = true;
++  }
++  if (Filter(outPic))
++    return TailResult::PICTURE;
++  return m_atEnd ? TailResult::COMPLETE : TailResult::FAILED;
++}
++
+ void CFFmpegPostproc::ClearRef(CVaapiProcessedPicture &pic)
+ {
+   av_frame_free(&pic.frame);
+@@ -3621,6 +3925,11 @@ void CFFmpegPostproc::ClearRef(CVaapiProcessedPicture &pic)
+ 
+ void CFFmpegPostproc::Close()
+ {
++  m_endSent = false;
++  m_atEnd = false;
++  m_previousHidden = false;
++  m_DVDPic.drainReplay.reset();
++  m_DVDPic.decodeOnly = false;
+   if (m_pFilterGraph)
+   {
+     avfilter_graph_free(&m_pFilterGraph);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index 6d6fb9d0078c5c36e1a1809e5a9c31b74c639185..4044ba311506dc5d53236a56fa150f1bf79afc63 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -26,6 +26,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <utility>
+@@ -315,12 +316,15 @@ public:
+   enum OutSignal
+   {
+     NEWFRAME = 0,
++    ENDINPUT,
+     RETURNPIC,
+     RETURNPROCPIC,
+   };
+   enum InSignal
+   {
+     PICTURE,
++    TAIL_REJECTED,
++    TAIL_FAILED,
+   };
+ };
+ 
+@@ -410,6 +414,7 @@ protected:
+   std::chrono::milliseconds m_extTimeout = std::chrono::milliseconds::zero();
+   /// \brief Whether at least one interlaced frame was encountered in the video stream (indicating that more interlaced frames could potentially follow)
+   bool m_seenInterlaced;
++  bool m_finishing{false};
+   CVaapiConfig m_config;
+   std::shared_ptr<CVaapiBufferPool> m_bufferPool;
+   CVaapiDecodedPicture m_currentPicture;
+@@ -658,7 +663,9 @@ protected:
+   CEvent m_inMsgEvent;
+   CVaapiRenderPicture *m_presentPicture = nullptr;
+ 
+-  int m_codecControl;
++  int m_codecControl{};
++  bool m_sentPicture{false};
++  bool m_drainingInput{false};
+   CProcessInfo& m_processInfo;
+ 
+   static CCapabilities m_capFormats;
+@@ -687,6 +694,15 @@ private:
+  *  Base class
+  */
+ typedef void (COutput::*ReadyToDispose)(CPostproc *pool);
++enum class TailResult
++{
++  PICTURE,
++  COMPLETE,
++  BUSY,
++  REJECTED,
++  FAILED
++};
++
+ class CPostproc
+ {
+ public:
+@@ -697,6 +713,8 @@ public:
+   virtual bool Filter(CVaapiProcessedPicture &outPic) = 0;
+   virtual void ClearRef(CVaapiProcessedPicture &pic) = 0;
+   virtual void Flush() = 0;
++  // Only at the end of the input. A discontinuity instead throws the tail away with Flush().
++  virtual TailResult Finish(CVaapiProcessedPicture&) { return TailResult::COMPLETE; }
+   virtual bool UpdateDeintMethod(EINTERLACEMETHOD method) = 0;
+   virtual bool DoesSync() = 0;
+   virtual bool WantsPic() {return true;}
+@@ -705,7 +723,7 @@ public:
+ 
+ protected:
+   CVaapiConfig m_config;
+-  int m_step;
++  int m_step{};
+ };
+ 
+ /**
+@@ -745,6 +763,7 @@ public:
+   bool Filter(CVaapiProcessedPicture &outPic) override;
+   void ClearRef(CVaapiProcessedPicture &pic) override;
+   void Flush() override;
++  TailResult Finish(CVaapiProcessedPicture& outPic) override;
+   bool UpdateDeintMethod(EINTERLACEMETHOD method) override;
+   bool DoesSync() override;
+   bool WantsPic() override;
+@@ -756,6 +775,8 @@ protected:
+   bool OpenFallback();
+   void Dispose();
+   void Advance();
++  bool PrepareEdge(bool interlaced);
++  TailResult SubmitField(int currentIdx, CVaapiProcessedPicture& outPic);
+   std::int32_t m_targetFourcc{};
+   std::int32_t m_fallbackFourcc{};
+   VAConfigID m_configId = VA_INVALID_ID;
+@@ -764,8 +785,14 @@ protected:
+   std::deque<CVaapiDecodedPicture> m_decodedPics;
+   VABufferID m_filter = VA_INVALID_ID;
+   int m_forwardRefs, m_backwardRefs;
+-  int m_currentIdx;
+   int m_frameCount;
++  int m_nextUntried{};
++  bool m_tailRejected{false};
++  int m_retiredIndex{-1};
++  double m_retiredPts{};
++  VABufferID m_bob = VA_INVALID_ID;
++  bool m_bobSupported{};
++  std::optional<bool> m_bobReady, m_copyReady;
+   EINTERLACEMETHOD m_vppMethod;
+   ReadyToDispose m_cbDispose = nullptr;
+   COutput *m_pOut = nullptr;
+@@ -785,6 +812,7 @@ public:
+   bool Filter(CVaapiProcessedPicture &outPic) override;
+   void ClearRef(CVaapiProcessedPicture &pic) override;
+   void Flush() override;
++  TailResult Finish(CVaapiProcessedPicture& outPic) override;
+   bool UpdateDeintMethod(EINTERLACEMETHOD method) override;
+   bool DoesSync() override;
+   bool UseVideoSurface() override;
+@@ -797,6 +825,9 @@ protected:
+   AVFilterGraph* m_pFilterGraph;
+   AVFilterContext* m_pFilterIn;
+   AVFilterContext* m_pFilterOut;
++  bool m_endSent{false};
++  bool m_atEnd{false};
++  bool m_previousHidden{false};
+   AVFrame *m_pFilterFrameIn;
+   AVFrame *m_pFilterFrameOut;
+   EINTERLACEMETHOD m_diMethod;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 98456847967b3698f0ccf90bdad4be86efc1f120..bcfca1377efcb93bc64ff39fcdec8db20398e500 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -990,6 +990,8 @@ void CDVDDemuxFFmpeg::Dispose()
+   m_dvEnhancementIndex = -1;
+   m_dvVerified = true;
+   m_dvProbed.clear();
++  m_dvHeldProbed = 0;
++  m_dvHeldHdr10Plus = -1;
+   m_dvDualProbed.clear();
+   m_dvPromoted.clear();
+   m_dvFromHdr10Plus.clear();
+@@ -1498,10 +1500,14 @@ void CDVDDemuxFFmpeg::CheckDVLayers()
+   else if (verification == Verification::REFUSED)
+   {
+     if (m_dvEnhancementIndex >= 0)
++    {
++      m_dvHeldProbed = 0;
++      m_dvHeldHdr10Plus = -1;
+       CLog::Log(LOGINFO,
+                 "CDVDDemuxFFmpeg: streams {} and {} are no Dolby Vision pair ({}): two streams, "
+                 "as they were",
+                 m_dvBaseIndex, m_dvEnhancementIndex, m_dvMerge.Refusal());
++    }
+     // the second track becomes a stream with its next packet (AddStream())
+     m_dvEnhancementIndex = -1;
+     // what waited goes out first
+@@ -1649,15 +1655,20 @@ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+   // Hades: HDR10+ metadata of its own in a Dolby Vision stream (also the base track of two)
+   ProbeDualHdr10Plus(stream, streamIdx, data, size);
+   if (!stream || stream->type != StreamType::VIDEO || !CDVHdr10Plus::Reads(stream->codec) ||
+-      streamIdx == m_dvBaseIndex || streamIdx == m_dvEnhancementIndex || !data || size <= 0)
++      IsDVLayer(streamIdx) || !data || size <= 0)
+     return;
+-  unsigned int& probed = m_dvProbed[streamIdx];
+-  if (probed >= PROBED_PACKETS)
++  const bool held = streamIdx == m_dvBaseIndex;
++  unsigned int& regular = m_dvProbed[streamIdx];
++  unsigned int& probed = held ? m_dvHeldProbed : regular;
++  if (regular >= PROBED_PACKETS || probed >= PROBED_PACKETS)
+     return;
+   auto* video = static_cast<CDemuxStreamVideo*>(stream);
+   // (Hades: a stream measured as Dolby Vision is looked at as it was before)
+   const bool measured = m_dvMeasured.count(streamIdx) != 0;
+-  if ((video->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION || video->dovi.dv_profile) && !measured)
++  // If the held pictures already supplied HDR10+, keep looking for the stream's own RPUs.
++  const bool heldHdr10Plus = streamIdx == m_dvHeldHdr10Plus;
++  if ((video->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION || video->dovi.dv_profile) &&
++      !measured && !(heldHdr10Plus && video->doviFromHdr10Plus))
+   {
+     probed = PROBED_PACKETS;
+     return;
+@@ -1683,10 +1694,13 @@ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+   if (!probe.rpu)
+   {
+     // Hades: or its HDR10+ metadata are sent as Dolby Vision, or it is measured
+-    ProbeHdr10Plus(stream, streamIdx, data, size, probed, PROBED_PACKETS);
++    if (!heldHdr10Plus)
++      ProbeHdr10Plus(stream, streamIdx, data, size, probed, PROBED_PACKETS);
+     return;
+   }
+   probed = PROBED_PACKETS;
++  if (heldHdr10Plus && video->doviFromHdr10Plus)
++    UnmakeFromHdr10Plus(stream, streamIdx, "its packets have Dolby Vision RPUs");
+   if (measured)
+     UnmakeMeasured(stream, streamIdx, "its packets have Dolby Vision RPUs");
+ 
+@@ -1711,6 +1725,7 @@ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+             record.dv_bl_signal_compatibility_id);
+   m_dvPromoted[streamIdx] = record;
+   PromoteDolbyVision(stream, record, nullptr);
++  RestoreHeldHdr10Plus(video, streamIdx);
+ }
+ 
+ // Hades: a stream with Dolby Vision of its own (its record, or its RPUs; not measured, nor made from HDR10+)
+@@ -1981,7 +1996,12 @@ void CDVDDemuxFFmpeg::ProbeHdr10Plus(CDemuxStream* stream,
+     if (!withoutStatistics)
+       return;
+   }
+-  probed = done;
++  // Remember HDR10+ even if the display takes it directly. A later picture without
++  // HDR10+ metadata must not switch the stream to measured Dolby Vision.
++  if (streamIdx == m_dvBaseIndex)
++    m_dvHeldHdr10Plus = streamIdx;
++  else
++    probed = done;
+   // (Hades: for the choice of the output of the video, which differs for HDR10+)
+   DVBRIDGE::Hdr10PlusFound();
+   if (!DVBRIDGE::Hdr10PlusAsDolbyVision())
+@@ -2162,12 +2182,15 @@ void CDVDDemuxFFmpeg::DVOutputChoiceChanged()
+     // its own Dolby Vision (from the container or its RPUs), or of a codec whose access units are
+     // not read (neither HEVC nor AV1, CDVHdr10Plus::Reads()): not this demuxer's to make
+     if (video->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION || video->dovi.dv_profile ||
+-        !CDVHdr10Plus::Reads(stream->codec) || streamIdx == m_dvBaseIndex ||
+-        streamIdx == m_dvEnhancementIndex)
++        !CDVHdr10Plus::Reads(stream->codec) || IsDVLayer(streamIdx))
+       continue;
+     if (measured || fromHdr10Plus || fromHlg)
+     {
+       m_dvProbed[streamIdx] = 0;
++      if (streamIdx == m_dvHeldHdr10Plus)
++        m_dvHeldHdr10Plus = -1;
++      if (streamIdx == m_dvBaseIndex)
++        m_dvHeldProbed = 0;
+       CLog::Log(LOGINFO,
+                 "CDVDDemuxFFmpeg: stream {} is looked at again for the output chosen for this video",
+                 streamIdx);
+@@ -4813,6 +4836,7 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+           st->doviFromHdr10Plus = m_dvFromHdr10Plus.count(streamIdx) != 0;
+           st->doviMeasured = m_dvMeasured.count(streamIdx) != 0;
+           st->doviFromHlg = m_dvMeasuredHlg.count(streamIdx) != 0;
++          RestoreHeldHdr10Plus(st, streamIdx);
+         }
+         // (an unverified pair is no Dolby Vision stream until its packets show it: CheckDVLayers())
+         if (streamIdx == m_dvBaseIndex && m_dvVerified)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 6dc12102605ce5750fd5211ef4360136ea61a886..285822798af8c16925b9977f07addb2fc9c41b12 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -432,6 +432,27 @@ protected:
+   //! (CDVLayerMerge::RecordFromRpu()): the packets that were looked at, by stream index, and the
+   //! records of the streams that became Dolby Vision so.
+   std::map<int, unsigned int> m_dvProbed;
++  // After a refusal the base index stays only to drain the two queues. Probe those first
++  // pictures too, without shortening the usual search for an RPU after the queues empty.
++  unsigned int m_dvHeldProbed{0};
++  // A held HDR10+ track, converted or not, can still have RPUs of its own.
++  int m_dvHeldHdr10Plus{-1};
++  // The only HDR10+ payload may precede the first RPU. Apply the normal dual policy
++  // when that RPU identifies the stream and when its descriptor is rebuilt.
++  void RestoreHeldHdr10Plus(CDemuxStreamVideo* video, int streamIdx)
++  {
++    if (streamIdx != m_dvHeldHdr10Plus || IsDVLayer(streamIdx) ||
++        video->doviFromHdr10Plus || video->doviMeasured)
++      return;
++    video->doviHdr10Plus = true;
++    UpdateDualHdr10Plus(video, streamIdx);
++  }
++  bool IsDVLayer(int streamIdx) const
++  {
++    return streamIdx == m_dvEnhancementIndex ||
++           (streamIdx == m_dvBaseIndex &&
++            m_dvMerge.GetVerification() != CDVLayerMerge::Verification::REFUSED);
++  }
+   //! Hades: the packets of a Dolby Vision stream looked at for HDR10+ metadata of its own
+   //! (ProbeDualHdr10Plus())
+   std::map<int, unsigned int> m_dvDualProbed;
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+index 7e71ddb23a4ad8abcc699523269701d297d2603d..2743718ed91a41d3947b4a7abbf8027555ae4b46 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+@@ -37,6 +37,8 @@ CDVDMessageQueue::~CDVDMessageQueue()
+ 
+ void CDVDMessageQueue::Init()
+ {
++  std::unique_lock lock(m_section);
++  m_inputWaitConfirmed = false;
+   m_iDataSize = 0;
+   m_bAbortRequest = false;
+   m_bInitialized = true;
+@@ -49,6 +51,7 @@ void CDVDMessageQueue::Flush(CDVDMsg::Message type)
+ {
+   std::unique_lock lock(m_section);
+ 
++  m_inputWaitConfirmed = false;
+   m_messages.remove_if([type](const DVDMessageListItem &item){
+     return type == CDVDMsg::NONE || item.message->IsType(type);
+   });
+@@ -156,6 +159,9 @@ MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg,
+     }
+   }
+ 
++  // Even a packet the worker has already taken invalidates an earlier wait.
++  m_inputWaitConfirmed = false;
++
+   // inform waiter for new packet
+   m_hEvent.Set();
+ 
+@@ -357,6 +363,19 @@ void CDVDMessageQueue::PutPlaybackRefresh(std::optional<int64_t> timeMs)
+     Put(std::make_shared<CDVDMsgPlayerRefresh>(timeMs));
+ }
+ 
++void CDVDMessageQueue::ConfirmInputWait()
++{
++  std::unique_lock lock(m_section);
++  m_inputWaitConfirmed =
++      m_bInitialized && !m_bAbortRequest && m_messages.empty() && m_prioMessages.empty();
++}
++
++bool CDVDMessageQueue::InputWaitConfirmed() const
++{
++  std::unique_lock lock(m_section);
++  return m_inputWaitConfirmed && !m_bAbortRequest;
++}
++
+ bool CDVDMessageQueue::IsEmpty() const
+ {
+   std::unique_lock lock(m_section);
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.h b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+index d088c1639159391dabd74b7ff6b3ef35f51b6cbd..a1fe4f56e7eda851989a8829c35f531f96945e11 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.h
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+@@ -86,6 +86,10 @@ public:
+   void PutPlaybackRefresh(std::optional<int64_t> timeMs);
+   //! Hades: no message is queued (of any priority)
+   bool IsEmpty() const;
++  //! After an ordinary input timeout and a decoder drain, record an empty
++  //! queue under the same lock that invalidates the observation on delivery.
++  void ConfirmInputWait();
++  bool InputWaitConfirmed() const;
+   bool ReceivedAbortRequest() { return m_bAbortRequest; }
+   void WaitUntilEmpty();
+ 
+@@ -127,6 +131,7 @@ private:
+ 
+   std::atomic<bool> m_bAbortRequest = false;
+   bool m_bInitialized;
++  bool m_inputWaitConfirmed{false};
+   std::shared_ptr<CDVDMsgGeneralSynchronize> m_drain;
+ 
+   int m_iDataSize;
+diff --git a/xbmc/cores/VideoPlayer/IVideoPlayer.h b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+index 53844257d549de68f6ab9206d9f51bd2007debed..51d87c33eaf1a0727e73259f218b7caf1699ad91 100644
+--- a/xbmc/cores/VideoPlayer/IVideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+@@ -94,6 +94,7 @@ public:
+   virtual double GetSubtitleDelay() = 0;
+   virtual void SetSubtitleDelay(double delay) = 0;
+   bool IsStalled() const override = 0;
++  virtual bool IsWaitingForStartData() const { return IsStalled(); }
+   virtual bool IsRewindStalled() const { return false; }
+   virtual double GetCurrentPts() = 0;
+   virtual double GetOutputDelay() = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index a003edeb759aa3d73c657b6388b8d05317d2cd55..9c9154fa61d36841d5f1d451d3733f4c753c0264 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4342,10 +4342,8 @@ void CVideoPlayer::HandlePlaySpeed()
+       if (m_CurrentAudio.id >= 0 && m_CurrentVideo.id >= 0 &&
+           !m_VideoPlayerAudio->AcceptsData() &&
+           m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_STARTING &&
+-          m_VideoPlayerVideo->IsStalled() &&
+-          m_CurrentVideo.packets > 10)
++          m_CurrentVideo.packets > 10 && m_VideoPlayerVideo->IsWaitingForStartData())
+       {
+-        m_VideoPlayerAudio->AcceptsData();
+         CLog::Log(LOGWARNING, "VideoPlayer::Sync - stream player video does not start, flushing buffers");
+         FlushBuffers(DVD_NOPTS_VALUE, true, true);
+       }
+@@ -8535,8 +8533,10 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+                                                 : "audio and the video");
+     }
+ 
+-    // purge any pending PLAYER_STARTED messages
+-    m_messenger.Flush(CDVDMsg::PLAYER_STARTED);
++    // A menu transition can keep the workers in WAITSYNC. Their queued
++    // starts are then the only way to receive the matching resync.
++    if (sync)
++      m_messenger.Flush(CDVDMsg::PLAYER_STARTED);
+ 
+     // we should now wait for init cache
+     SetCaching(CACHESTATE_FLUSH);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 38645e54811b60518d4b3cbf35859d9a3675f549..07f9dedc2137f93100b242ca6e15630b0b8ec563 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -291,6 +291,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+ 
+   m_pVideoCodec = std::move(codec);
+   m_hints = hint;
++  m_startPicturePts.reset();
+   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
+   m_rewindStalled = false;
+   m_packets.clear();
+@@ -476,7 +477,7 @@ void CVideoPlayerVideo::Process()
+       if (m_outputSate == OUTPUT_AGAIN &&
+           m_picture.videoBuffer)
+       {
+-        m_outputSate = OutputPicture(&m_picture);
++        OutputDecodedPicture();
+         if (m_outputSate == OUTPUT_AGAIN)
+         {
+           onlyPrioMsgs = true;
+@@ -528,10 +529,17 @@ void CVideoPlayerVideo::Process()
+         pts += frametime * 4;
+       }
+ 
++      // A newly opened or flushed worker already reports a stall. Only
++      // confirm missing input once it has actually waited for packets and
++      // has no decoded picture waiting for a renderer buffer.
++      if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
++        m_messageQueue.ConfirmInputWait();
++
+       // Waiting timed out, output last picture
+       if (m_picture.videoBuffer)
+       {
+         m_picture.pts = pts;
++        m_startPicturePts.reset(); // A repeat of the last picture cannot start a new stream.
+         m_outputSate = OutputPicture(&m_picture);
+         pts += frametime;
+       }
+@@ -564,6 +572,7 @@ void CVideoPlayerVideo::Process()
+                       .count());
+ 
+       m_syncState = IDVDStreamPlayer::SYNC_INSYNC;
++      m_startPicturePts.reset();
+       m_droppingStats.Reset();
+       m_rewindStalled = false;
+       m_renderManager.ShowVideo(true);
+@@ -586,6 +595,7 @@ void CVideoPlayerVideo::Process()
+         m_picture.videoBuffer = nullptr;
+       }
+       m_packets.clear();
++      m_startPicturePts.reset();
+       DrainOver(); // (Hades: what the decoder held is let go)
+       m_droppingStats.Reset();
+       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+@@ -604,6 +614,7 @@ void CVideoPlayerVideo::Process()
+         m_picture.videoBuffer = nullptr;
+       }
+       m_packets.clear();
++      m_startPicturePts.reset();
+       pts = 0;
+       m_rewindStalled = false;
+       ResetSeekDrop();
+@@ -841,7 +852,7 @@ KODI::VIDEOPLAYER::DECODER_DRAIN::Result CVideoPlayerVideo::DrainDecoder(double&
+   { return m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer != nullptr; };
+   const auto offerAgain = [this]
+   {
+-    m_outputSate = OutputPicture(&m_picture);
++    OutputDecodedPicture();
+     if (m_outputSate != OUTPUT_AGAIN)
+       m_drainProgress.Moved(std::chrono::steady_clock::now());
+   };
+@@ -1128,7 +1139,9 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+     if (m_speed != 0)
+       pts += m_picture.iDuration * m_speed / abs(m_speed);
+ 
+-    m_outputSate = OutputPicture(&m_picture);
++    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
++      m_startPicturePts = hasTimestamp ? m_picture.pts : DVD_NOPTS_VALUE;
++    OutputDecodedPicture();
+     if (m_outputSate != OUTPUT_AGAIN)
+       m_drainProgress.Moved(std::chrono::steady_clock::now()); // (Hades: DRAIN_PROGRESS)
+ 
+@@ -1146,20 +1159,6 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+       m_ptsTracker.Flush();
+     }
+ 
+-    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING &&
+-        m_outputSate != OUTPUT_DROPPED &&
+-        !(m_picture.iFlags & DVP_FLAG_DROPPED))
+-    {
+-      m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
+-      m_waitSyncSince = std::chrono::steady_clock::now(); // (Hades)
+-      SStartMsg msg;
+-      msg.player = VideoPlayer_VIDEO;
+-      msg.cachetime = DVD_MSEC_TO_TIME(50); //! @todo implement
+-      msg.cachetotal = DVD_MSEC_TO_TIME(100); //! @todo implement
+-      msg.timestamp = hasTimestamp ? (pts + m_renderManager.GetDelay() * 1000) : DVD_NOPTS_VALUE;
+-      m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
+-    }
+-
+     frametime = (double)DVD_TIME_BASE / m_fFrameRate;
+   }
+ 
+@@ -1337,6 +1336,30 @@ KODI::SETTINGS::PROFILES::Facts ProfileFactsOf(const VideoPicture& picture, cons
+ }
+ } // namespace
+ 
++// The decoder already advanced its estimate to the next frame. Report the
++// timestamp actually queued, once, even when the renderer needed a retry.
++void CVideoPlayerVideo::OutputDecodedPicture()
++{
++  m_outputSate = OutputPicture(&m_picture);
++  if (m_outputSate == OUTPUT_AGAIN || !m_startPicturePts)
++    return;
++
++  const double first = *m_startPicturePts;
++  m_startPicturePts.reset();
++  if (m_outputSate != OUTPUT_NORMAL || (m_picture.iFlags & DVP_FLAG_DROPPED) ||
++      m_syncState != IDVDStreamPlayer::SYNC_STARTING || m_bStop || m_bAbortOutput)
++    return;
++
++  m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
++  m_waitSyncSince = std::chrono::steady_clock::now();
++  SStartMsg msg;
++  msg.player = VideoPlayer_VIDEO;
++  msg.cachetime = DVD_MSEC_TO_TIME(50);
++  msg.cachetotal = DVD_MSEC_TO_TIME(100);
++  msg.timestamp = first == DVD_NOPTS_VALUE ? first : first + DVD_MSEC_TO_TIME(m_renderManager.GetDelay());
++  m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
++}
++
+ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPicture* pPicture)
+ {
+   m_bAbortOutput = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index 944a57940accc431fa9181fe76a2ddfca49abf11..417c9f3935ffc84ac970c94362dd9eeedbe54602 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -29,6 +29,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <optional>
+ 
+ #define DROP_DROPPED 1
+ #define DROP_VERYLATE 2
+@@ -76,6 +77,10 @@ public:
+   double GetSubtitleDelay() override { return m_iSubtitleDelay; }
+   void SetSubtitleDelay(double delay) override;
+   bool IsStalled() const override { return m_stalled; }
++  bool IsWaitingForStartData() const override
++  {
++    return m_stalled && m_messageQueue.InputWaitConfirmed();
++  }
+   bool IsRewindStalled() const override { return m_rewindStalled; }
+   double GetCurrentPts() override;
+   double GetOutputDelay() override; /* returns the expected delay, from that a packet is put in queue */
+@@ -111,6 +116,7 @@ protected:
+                                 std::chrono::milliseconds timeout,
+                                 int& priority);
+ 
++  void OutputDecodedPicture();
+   EOutputState OutputPicture(const VideoPicture* src);
+   void ProcessOverlays(const VideoPicture* pSource, double pts);
+   void OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVideoCodec> codec);
+@@ -193,6 +199,9 @@ protected:
+   CRenderManager& m_renderManager;
+   VideoPicture m_picture;
+ 
++  // Engaged while the renderer owes a first picture an answer. A picture
++  // without a timestamp carries DVD_NOPTS_VALUE, never the running guess.
++  std::optional<double> m_startPicturePts;
+   EOutputState m_outputSate{OUTPUT_NORMAL};
+   //! Hades: a drain asked for (VIDEO_DRAIN), until its last picture has gone out
+   //! (KODI::VIDEOPLAYER::DRAIN_PROGRESS)

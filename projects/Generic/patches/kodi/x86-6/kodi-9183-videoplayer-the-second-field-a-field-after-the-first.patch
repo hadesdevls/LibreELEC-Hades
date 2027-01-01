@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:17:49 +0000
+Subject: [PATCH] VideoPlayer: the second field a field after the first
+
+A deinterlaced frame gives two pictures with the time of the frame, and
+the second was put half a picture after the first. Once the rate is
+measured from the pictures that go out, that half is a quarter of a
+frame: from 3.5 s on, the fields of television at 25 frames a second
+came 10 and 30 ms apart instead of 20, one picture was lost there, and
+the rest hung on the phase of the display. A stream that says the rate
+of its fields had it from the start.
+
+The deinterlacer knows the time of each. It is used now.
+---
+ .../DVDCodecs/Video/DVDVideoCodec.cpp         |  1 +
+ .../DVDCodecs/Video/DVDVideoCodec.h           |  1 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 11 ++++++
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |  2 +
+ xbmc/cores/VideoPlayer/RepeatedField.h        | 37 +++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  8 +++-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |  1 +
+ 7 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 94afe2253ddb1e502419d5435e8c0d6545dcfa2e..b3e353cb8b85ba790d4032dbe486a89738b153e5 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -39,6 +39,7 @@ void VideoPicture::Reset()
+   dts = DVD_NOPTS_VALUE;
+   iFlags = 0;
+   iRepeatPicture = 0;
++  fieldTime = 0.0;
+   iDuration = 0;
+   iFrameType = 0;
+   color_space = AVCOL_SPC_UNSPECIFIED;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 9f6c1a3740a43e4b6bb9e27e65c193f36de38f3a..1eeb6acc1956094d07443ce8bfd1509514d64819 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -78,6 +78,7 @@ public:
+   double dts;
+   unsigned int iFlags;
+   double iRepeatPicture;
++  double fieldTime = 0.0; //!< (Hades) the second picture of a frame: how long after the first (CFieldTimes); 0: not known
+   double iDuration;
+   unsigned int iFrameType         : 4;  //< see defines above // 1->I, 2->P, 3->B, 0->Undef
+   AVColorSpace color_space;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index b7b6843aca134cc8f7d3eee46d6af322a0b42d3e..2b9ba23f68ea05a48047db51cd71f0dfd3a7ccaa 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -3147,6 +3147,7 @@ void CDVDVideoCodecFFmpeg::Reset()
+   m_startedInput = false;
+   m_interlaced = false;
+   m_decoderPts = DVD_NOPTS_VALUE;
++  m_fieldTimes.Reset();
+   m_skippedDeint = 0;
+   m_droppedFrames = 0;
+   m_eof = false;
+@@ -3651,12 +3652,22 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   if (bpts != AV_NOPTS_VALUE)
+   {
+     pVideoPicture->pts = (double)bpts * DVD_TIME_BASE / AV_TIME_BASE;
++    // Hades: the time that the deinterlacer gave this picture, which tells the two of a frame apart
++    std::optional<double> filtered;
++    if (m_pFilterGraph && m_pFrame->pts != AV_NOPTS_VALUE)
++      filtered = static_cast<double>(av_rescale_q(m_pFrame->pts,
++                                                  av_buffersink_get_time_base(m_pFilterOut),
++                                                  m_pFilterIn->outputs[0]->time_base)) *
++                 DVD_TIME_BASE / AV_TIME_BASE;
+     if (pVideoPicture->pts == m_decoderPts)
+     {
+       pVideoPicture->iRepeatPicture = -0.5;
++      pVideoPicture->fieldTime = m_fieldTimes.Second(filtered);
+       pVideoPicture->pts = DVD_NOPTS_VALUE;
+       pVideoPicture->dts = DVD_NOPTS_VALUE;
+     }
++    else
++      m_fieldTimes.First(filtered);
+   }
+   else
+     pVideoPicture->pts = DVD_NOPTS_VALUE;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index c269eedaeadeb97e898a96aa8b4cd91d4419fa9c..f08c8928dff68b7523273ef2eba1c981ca3d6ba5 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -17,6 +17,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
+ #include "cores/VideoPlayer/MultiviewChoice.h"
++#include "cores/VideoPlayer/RepeatedField.h"
+ #include "utils/HDR10PlusVsif.h"
+ #include "utils/SideData.h"
+ 
+@@ -312,6 +313,7 @@ protected:
+   bool m_startedInput = false;
+   std::vector<AVPixelFormat> m_formats;
+   double m_decoderPts = DVD_NOPTS_VALUE;
++  KODI::VIDEOPLAYER::CFieldTimes m_fieldTimes; // (Hades) of the two pictures of an interlaced frame
+   int m_skippedDeint = 0;
+   int m_droppedFrames = 0;
+   bool m_requestSkipDeint = false;
+diff --git a/xbmc/cores/VideoPlayer/RepeatedField.h b/xbmc/cores/VideoPlayer/RepeatedField.h
+index f7e6956adb7c99ef109d17822432770970385b31..b56191c678b80a41e1103958b1309a3999a5266c 100644
+--- a/xbmc/cores/VideoPlayer/RepeatedField.h
++++ b/xbmc/cores/VideoPlayer/RepeatedField.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
+ namespace KODI::VIDEOPLAYER
+ {
+ //! \brief The time and the duration that a decoded picture goes out with
+@@ -42,4 +44,39 @@ constexpr PictureTime RepeatedFieldTiming(double pts, double duration, double re
+   const double extra = repeatPicture * duration;
+   return {repeatPicture > 0.0 ? pts : pts + extra, duration + extra};
+ }
++
++/*!
++ * \brief (Hades) How long after the first of the two pictures of an interlaced frame the second one is
++ *
++ * The deinterlacer makes two pictures of a frame and gives each its time. Kodi reads the one of the
++ * frame, the same for both, and put the second half a picture after the first, a picture being what
++ * the frame rate of the stream says. That rate becomes the one of the pictures that go out once it has
++ * been measured from them (50, in television at 25 frames a second): some 3.5 s into the video the
++ * second ones were 10 ms after the first and not 20, and one picture was lost there. A stream that
++ * says the rate of its fields had it from the start.
++ */
++class CFieldTimes
++{
++public:
++  //! Between these it is one of a field (of 28.6 to 125 fields a second, DVD_TIME_BASE)
++  static constexpr double LEAST = 8000.0;
++  static constexpr double MOST = 35000.0;
++
++  void Reset() { *this = {}; }
++  //! \param time what the deinterlacer gave the first picture of a frame, where it gave one
++  void First(std::optional<double> time) { m_first = time; }
++  //! \param time ... and the second
++  //! \return how long after the first it is: as they say, or as the last ones that did. 0: not known
++  double Second(std::optional<double> time)
++  {
++    if (const double field = time && m_first ? *time - *m_first : 0.0; field >= LEAST && field <= MOST)
++      m_field = field;
++    m_first.reset();
++    return m_field;
++  }
++
++private:
++  std::optional<double> m_first;
++  double m_field = 0.0;
++};
+ } // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 9e578fb924af26bdad8cfa97ecc12dd0f5312a71..41b67a5df80bb7807ee00222871d50560384a350 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -291,6 +291,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+   m_pVideoCodec = std::move(codec);
+   m_hints = hint;
+   m_startPicturePts.reset();
++  m_framePts.reset();
+   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
+   m_rewindStalled = false;
+   m_packets.clear();
+@@ -1149,9 +1150,14 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+     const bool atFilmPace =
+         m_speed == DVD_PLAYSPEED_NORMAL && (m_filmCadence ? (m_picture.iFlags & DVP_FLAG_FILM) != 0
+                                                           : !(m_picture.iFlags & DVP_FLAG_INTERLACED));
+-    const auto timing = KODI::VIDEOPLAYER::PictureTimeOf(
++    auto timing = KODI::VIDEOPLAYER::PictureTimeOf(
+         m_filmTimer, m_softTelecine || m_filmCadence, atFilmPace, pts, hasTimestamp,
+         m_picture.iDuration, m_picture.iRepeatPicture, asFilm);
++    // Hades: the second of the two pictures of an interlaced frame is a field after the first, as the
++    // deinterlacer times it, whatever the frame rate is taken for (RepeatedField.h, CFieldTimes)
++    if (!asFilm && !hasTimestamp && m_picture.fieldTime > 0.0 && m_framePts)
++      timing = {*m_framePts + m_picture.fieldTime, m_picture.fieldTime};
++    m_framePts = hasTimestamp ? std::optional<double>{timing.pts} : std::nullopt;
+     m_picture.pts = timing.pts;
+     m_picture.iDuration = timing.duration;
+     if (asFilm)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index ac9d0116fa03a08de77fffa541ca861dd90d14cc..53f47882481a086ada6abdbab9d6b0988559f8ff 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -203,6 +203,7 @@ protected:
+   // Engaged while the renderer owes a first picture an answer. A picture
+   // without a timestamp carries DVD_NOPTS_VALUE, never the running guess.
+   std::optional<double> m_startPicturePts;
++  std::optional<double> m_framePts; // (Hades) of the picture before, where the stream gave it its time
+   EOutputState m_outputSate{OUTPUT_NORMAL};
+   //! Hades: a drain asked for (VIDEO_DRAIN), until its last picture has gone out
+   //! (KODI::VIDEOPLAYER::DRAIN_PROGRESS)

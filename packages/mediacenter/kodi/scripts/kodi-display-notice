@@ -3,25 +3,28 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026-present Hades
 
-# Kodi shows on one display (an HDMI output, normally the TV, when several are connected) and
-# turns the other outputs off a few seconds after it starts. Before Kodi starts, say so on every
-# connected display. Where it is sure which one Kodi takes (kodi-which-display, which asks Kodi's own
-# rule), that one keeps the picture of the start with a card that says so, and each of the others keeps
-# it too, and says under it that it turns off, and the name of the one to look at. Where it is not sure,
-# they all have the same card, which says the rule and names none: the mark and the name are where they
-# were on all of them, and only the words come. In the language that the person chose, or in English where
-# nobody chose one yet. hades-picture draws it on each display at the size of that
-# display, in the mode it has, where they differ (the console's frame buffer has the size of the
-# smallest: a picture there sits small in the upper left corner of the others), and keeps it there
-# until Kodi shows its own; else into that frame buffer, one picture for all of them. As text where
-# neither can be done. "clear" wipes the notice again.
+# Kodi shows on one display (an HDMI output, normally the TV, when several are connected) and turns the other
+# outputs off a few seconds after it starts. Before Kodi starts, say so on every connected display. It turns
+# off all but one of them, or all but two where a person turned the second display on
+# (videoscreen.hadessecondscreen): the second one says that it shows there too. Where it is sure which one
+# Kodi takes (kodi-which-display, which asks Kodi's own rule), that one keeps the picture of the start with a
+# card that says so, and each of the others keeps it too, and says under it that it turns off, and the name of
+# the one to look at. Where it is not sure, they all have the same card, which says the rule and names none:
+# the mark and the name are where they were on all of them, and only the words come. In the language that the
+# person chose, or in English where nobody chose one yet. hades-picture draws it on each display at the size
+# of that display, in the mode it has, where they differ (the console's frame buffer has the size of the
+# smallest: a picture there sits small in the upper left corner of the others), and keeps it there until Kodi
+# shows its own; else into that frame buffer, one picture for all of them. As text where neither can be done.
+# "clear" wipes the notice again.
 
 TTY=/dev/tty1
 SPLASH=/usr/share/splash/splash
 FUNCTIONS=/usr/lib/libreelec/functions
 WHICH=/usr/lib/kodi/kodi-which-display
 DRAWN=/run/kodi-display-notice.drawn
+SETTINGS=/storage/.kodi/userdata/guisettings.xml
 FAILED=/run/kodi-failed-notice.shown
+TRIAL=/usr/lib/libreelec/hades-trial
 
 if [ "$1" = "clear" ]; then
   # (the notice that Kodi cannot start is on the screen instead: kodi-failed-notice keeps it)
@@ -62,6 +65,8 @@ for status in /sys/class/drm/card*-*/status; do
   [ "$(cat "${status}" 2>/dev/null)" = "connected" ] && connected=$((connected + 1))
 done
 echo "kodi-display-notice: ${connected} connected display(s); waited $((waited / 4)) s for the boot GPU"
+# (no interface can come up without a display: the init does not take this start for one that failed)
+[ ${connected} -ge 1 ] || [ ! -f ${TRIAL} ] || sh ${TRIAL} nodisplay
 [ ${connected} -ge 2 ] || exit 0
 
 if [ -f ${FAILED} ]; then
@@ -72,9 +77,41 @@ fi
 . ${FUNCTIONS}
 lang=$(screen_lang)
 
-# the card for every display alike ($1: the word of its picture)
+# a setting of Kodi, or nothing where it has its default ($1: its name, with \. for each dot)
+setting() {
+  dd if=${SETTINGS} bs=1048576 count=1 2>/dev/null |
+    sed -n "s/.*<setting id=\"$1\"[^>]*>\([A-Za-z0-9-]*\)<\/setting>.*/\1/p" | head -n 1
+}
+
+# The displays of a graphics card but one, in the order in which Kodi looks at them ($1: the card, $2: that one)
+others() {
+  for status in /sys/class/drm/"$1"-*/status; do
+    status=${status%/status}
+    [ "$(cat "${status}/status" 2>/dev/null)" = "connected" ] && [ "${status##*/}" != "$2" ] &&
+      echo "$(cat "${status}/connector_id" 2>/dev/null || echo 0) ${status##*/}"
+  done | sort -n | sed 's/.* //'
+}
+
+# the card of a display that shows LibreELEC Hades
+here() {
+  screen_line layout card
+  screen_line splash ${SPLASH} fit
+  screen_line card tv on
+  screen_line cardtitle 34752
+}
+
+second=""
+case "$(setting 'videoscreen\.hadessecondscreen')" in
+  1 | 2) second=$(setting 'videoscreen\.hadessecondoutput'); second=${second:-any} ;;
+esac
+
+# the card for every display alike
 rule() {
   screen_new card "${lang}"
+  if [ -n "${both}" ]; then
+    here
+    return
+  fi
   screen_line splash ${SPLASH} fit
   screen_line card tv plain
   screen_line cardtitle 34755
@@ -82,6 +119,18 @@ rule() {
 }
 
 which="$(${WHICH} 2>/dev/null)"
+both=""
+if [ -n "${second}" ]; then
+  # (two of one card are the two that it shows on, whichever is the first)
+  for status in /sys/class/drm/card*-*/status; do
+    card=${status#/sys/class/drm/}
+    [ ${connected} = 2 ] && [ "$(others "${card%%-*}" | wc -l)" = 2 ] && both=1 && which=""
+  done
+  if [ -z "${both}" ] && [ -z "${which}" ]; then
+    echo "kodi-display-notice: not sure which two of ${connected} displays Kodi is going to show itself on: nothing said"
+    exit 0
+  fi
+fi
 if [ -n "${which}" ]; then
   name="${which#*	}"
   which="${which%%	*}"
@@ -96,10 +145,17 @@ if [ -n "${which}" ]; then
     screen_line cardline 34755
   fi
   screen_line on "${which}"
-  screen_line layout card
-  screen_line splash ${SPLASH} fit
-  screen_line card tv on
-  screen_line cardtitle 34752
+  here
+  if [ -n "${second}" ]; then
+    card=${which%%-*}
+    for other in $(others "${card}" "${which}"); do
+      [ "${second}" = any ] || [ "${other}" = "${card}-${second}" ] || continue
+      echo "kodi-display-notice: ... and on ${other}, the second display"
+      screen_line on "${other}"
+      here
+      break
+    done
+  fi
 else
   rule
 fi
@@ -133,8 +189,7 @@ told=$(screen_told)
 {
   printf '\033[?25l\033[2J\033[H'
   printf '\n\n\n'
-  screen_say "${told}" 34755
-  screen_say "${told}" 34756
+  [ -n "${both}" ] || { screen_say "${told}" 34755; screen_say "${told}" 34756; }
 } >${TTY} 2>/dev/null
 echo "kodi-display-notice: the notice written as text"
 

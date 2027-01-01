@@ -1,0 +1,469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lukas Rusak <lorusak@gmail.com>
+Date: Thu, 3 Dec 2026 10:04:10 -0700
+Subject: [PATCH] [linux] Keep libinput touch pointer numbers packed
+
+The generic touch handler expects the pointers that are down to be
+numbered 0, 1, ... and, when one is lifted, moves the pointers after it
+down a number. libinput touches were passed on with their seat slot as
+the pointer number, so lifting the first finger of a two-finger gesture
+left the other one on a number the handler no longer knew, and a new
+finger could take over the primary pointer's number.
+
+Give each slot a pointer number when it goes down and move the numbers
+down when one is lifted, as Android's pointer indices are. Each frame
+now also updates every pointer that is down before handling its
+events, as the handler expects, rather than only the ones that moved.
+
+The touch handling now takes plain slot, position and time values, so
+the tests can drive it without libinput events.
+
+Signed-off-by: Lukas Rusak <lorusak@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fd4599c7b8b5328173e02992cde6f22e5af0d901)
+---
+ cmake/treedata/linux/tests.txt                |   1 +
+ xbmc/platform/linux/input/LibInputTouch.cpp   | 141 +++++++++-----
+ xbmc/platform/linux/input/LibInputTouch.h     |  30 ++-
+ xbmc/platform/linux/input/test/CMakeLists.txt |   5 +
+ .../linux/input/test/TestLibInputTouch.cpp    | 174 ++++++++++++++++++
+ 5 files changed, 298 insertions(+), 53 deletions(-)
+ create mode 100644 xbmc/platform/linux/input/test/CMakeLists.txt
+ create mode 100644 xbmc/platform/linux/input/test/TestLibInputTouch.cpp
+
+diff --git a/cmake/treedata/linux/tests.txt b/cmake/treedata/linux/tests.txt
+index 0169d5482cf3b6661f9d42eaec4f80ef330c1676..bf9b8eb7ef41106819a7616501c1ecfa2ddb467a 100644
+--- a/cmake/treedata/linux/tests.txt
++++ b/cmake/treedata/linux/tests.txt
+@@ -1,5 +1,6 @@
+ xbmc/cores/RetroPlayer/shaders/gl/test test/retroplayer/shaders/gl
+ xbmc/cores/RetroPlayer/shaders/gles/test test/retroplayer/shaders/gles
++xbmc/platform/linux/input/test platform/linux/input/test
+ xbmc/platform/linux/test platform/linux/test
+ xbmc/platform/posix/filesystem/test platform/posix/filesystem/test
+ xbmc/platform/posix/utils/test platform/posix/utils/test
+diff --git a/xbmc/platform/linux/input/LibInputTouch.cpp b/xbmc/platform/linux/input/LibInputTouch.cpp
+index edab7120530788d2f295e8d7bb0b5c8911148165..5d3b41fb41a74857ff7109f46e91a6fb9f37cb9a 100644
+--- a/xbmc/platform/linux/input/LibInputTouch.cpp
++++ b/xbmc/platform/linux/input/LibInputTouch.cpp
+@@ -26,85 +26,138 @@ static inline CPoint GetPos(libinput_event_touch *e)
+ 
+ CLibInputTouch::CLibInputTouch()
+ {
+-  m_points.reserve(2);
+   CGenericTouchInputHandler::GetInstance().RegisterHandler(&CGenericTouchActionHandler::GetInstance());
+ }
+ 
+-void CLibInputTouch::CheckSlot(int slot)
++void CLibInputTouch::ProcessTouchDown(libinput_event_touch* e)
+ {
+-  if (slot + 1 > static_cast<int>(m_points.size()))
+-    m_points.resize(slot + 1, std::make_pair(TouchInputUnchanged, CPoint(0, 0)));
++  TouchDown(libinput_event_touch_get_seat_slot(e), GetPos(e));
+ }
+ 
+-TouchInput CLibInputTouch::GetEvent(int slot)
++void CLibInputTouch::ProcessTouchMotion(libinput_event_touch* e)
+ {
+-  CheckSlot(slot);
+-  return m_points.at(slot).first;
++  TouchMotion(libinput_event_touch_get_seat_slot(e), GetPos(e));
+ }
+ 
+-void CLibInputTouch::SetEvent(int slot, TouchInput event)
++void CLibInputTouch::ProcessTouchUp(libinput_event_touch* e)
+ {
+-  CheckSlot(slot);
+-  m_points.at(slot).first = event;
++  TouchUp(libinput_event_touch_get_seat_slot(e));
+ }
+ 
+-void CLibInputTouch::SetPosition(int slot, CPoint point)
++void CLibInputTouch::ProcessTouchCancel(libinput_event_touch* e)
+ {
+-  CheckSlot(slot);
+-  m_points.at(slot).second = point;
++  TouchCancel(libinput_event_touch_get_time_usec(e) * 1000LL);
+ }
+ 
+-void CLibInputTouch::ProcessTouchDown(libinput_event_touch *e)
++void CLibInputTouch::ProcessTouchFrame(libinput_event_touch* e)
+ {
+-  int slot = libinput_event_touch_get_seat_slot(e);
++  TouchFrame(libinput_event_touch_get_time_usec(e) * 1000LL);
++}
+ 
+-  SetPosition(slot, GetPos(e));
+-  SetEvent(slot, TouchInputDown);
++void CLibInputTouch::TouchDown(int32_t slot, const CPoint& position)
++{
++  TouchPoint& point = m_points[slot];
++  point.position = position;
++  point.event = TouchInputDown;
+   CLog::Log(LOGDEBUG, "CLibInputTouch::{} - touch input down", __FUNCTION__);
+ }
+ 
+-void CLibInputTouch::ProcessTouchMotion(libinput_event_touch *e)
++void CLibInputTouch::TouchMotion(int32_t slot, const CPoint& position)
+ {
+-  int slot = libinput_event_touch_get_seat_slot(e);
+-  uint64_t nanotime = libinput_event_touch_get_time_usec(e) * 1000LL;
+-
+-  SetPosition(slot, GetPos(e));
+-
+-  if (GetEvent(slot) != TouchInputDown)
+-    SetEvent(slot, TouchInputMove);
++  auto it = m_points.find(slot);
++  if (it == m_points.end())
++    return;
++
++  TouchPoint& point = it->second;
++  point.position = position;
++  if (point.event != TouchInputDown)
++    point.event = TouchInputMove;
+   CLog::Log(LOGDEBUG, "CLibInputTouch::{} - touch input move", __FUNCTION__);
+-
+-  CGenericTouchInputHandler::GetInstance().UpdateTouchPointer(slot, GetX(slot), GetY(slot), nanotime);
+ }
+ 
+-void CLibInputTouch::ProcessTouchUp(libinput_event_touch *e)
++void CLibInputTouch::TouchUp(int32_t slot)
+ {
+-  int slot = libinput_event_touch_get_seat_slot(e);
++  auto it = m_points.find(slot);
++  if (it == m_points.end())
++    return;
+ 
+-  SetEvent(slot, TouchInputUp);
++  it->second.event = TouchInputUp;
+   CLog::Log(LOGDEBUG, "CLibInputTouch::{} - touch input up", __FUNCTION__);
+ }
+ 
+-void CLibInputTouch::ProcessTouchCancel(libinput_event_touch *e)
++void CLibInputTouch::TouchCancel(uint64_t nanotime)
+ {
+-  int slot = libinput_event_touch_get_seat_slot(e);
+-  uint64_t nanotime = libinput_event_touch_get_time_usec(e) * 1000LL;
+-
+   CLog::Log(LOGDEBUG, "CLibInputTouch::{} - touch input cancel", __FUNCTION__);
+-  CGenericTouchInputHandler::GetInstance().HandleTouchInput(TouchInputAbort, GetX(slot), GetY(slot), nanotime, slot);
++  // the abort ends the gesture and every pointer
++  if (!m_points.empty())
++    CGenericTouchInputHandler::GetInstance().HandleTouchInput(TouchInputAbort, 0, 0, nanotime, 0);
++  m_points.clear();
+ }
+ 
+-void CLibInputTouch::ProcessTouchFrame(libinput_event_touch *e)
++void CLibInputTouch::TouchFrame(uint64_t nanotime)
+ {
+-  uint64_t nanotime = libinput_event_touch_get_time_usec(e) * 1000LL;
++  auto& handler = CGenericTouchInputHandler::GetInstance();
+ 
+-  for (size_t slot = 0; slot < m_points.size(); ++slot)
++  // the handler expects every pointer that is down to be updated before an event is handled
++  for (auto& point : m_points)
+   {
+-    CLog::Log(LOGDEBUG, "CLibInputTouch::{} - touch input frame: event {}", __FUNCTION__,
+-              GetEvent(slot));
+-    CLog::Log(LOGDEBUG, "CLibInputTouch::{} - touch input frame: slot {}", __FUNCTION__, slot);
+-    CGenericTouchInputHandler::GetInstance().HandleTouchInput(GetEvent(slot), GetX(slot), GetY(slot), nanotime, slot);
+-    SetEvent(slot, TouchInputUnchanged);
++    if (point.second.pointer >= 0 && !point.second.ignored &&
++        !handler.UpdateTouchPointer(point.second.pointer, point.second.position.x,
++                                    point.second.position.y, nanotime))
++      point.second.ignored = true;
++  }
++
++  // Lifted pointers first. The generic handler moves the pointers after a lifted one down a
++  // number, so their numbers have to follow.
++  for (auto it = m_points.begin(); it != m_points.end();)
++  {
++    const TouchPoint& point = it->second;
++    if (point.event != TouchInputUp)
++    {
++      ++it;
++      continue;
++    }
++
++    if (point.pointer >= 0 && !point.ignored)
++    {
++      handler.HandleTouchInput(TouchInputUp, point.position.x, point.position.y, nanotime,
++                               point.pointer);
++      for (auto& other : m_points)
++      {
++        if (!other.second.ignored && other.second.pointer > point.pointer)
++          --other.second.pointer;
++      }
++    }
++    it = m_points.erase(it);
+   }
+-}
+ 
++  int32_t pointers = 0;
++  for (const auto& point : m_points)
++  {
++    if (point.second.pointer >= 0 && !point.second.ignored)
++      ++pointers;
++  }
++  for (auto& point : m_points)
++  {
++    if (point.second.pointer >= 0 || point.second.ignored)
++      continue;
++
++    if (pointers < CGenericTouchInputHandler::MAX_POINTERS)
++      point.second.pointer = pointers++;
++    else
++      point.second.ignored = true;
++  }
++
++  for (auto& point : m_points)
++  {
++    if (!point.second.ignored &&
++        (point.second.event == TouchInputDown || point.second.event == TouchInputMove))
++    {
++      CLog::Log(LOGDEBUG, "CLibInputTouch::{} - touch input frame: event {}, pointer {}",
++                __FUNCTION__, point.second.event, point.second.pointer);
++      handler.HandleTouchInput(point.second.event, point.second.position.x, point.second.position.y,
++                               nanotime, point.second.pointer);
++    }
++    point.second.event = TouchInputUnchanged;
++  }
++}
+diff --git a/xbmc/platform/linux/input/LibInputTouch.h b/xbmc/platform/linux/input/LibInputTouch.h
+index 9805599e7fdd20fdc6daa27ec42afb11c4e0dd5a..4ca719a47f010c2d26a7a79d7b3959a5a3a30862 100644
+--- a/xbmc/platform/linux/input/LibInputTouch.h
++++ b/xbmc/platform/linux/input/LibInputTouch.h
+@@ -11,7 +11,8 @@
+ #include "input/touch/generic/GenericTouchInputHandler.h"
+ #include "utils/Geometry.h"
+ 
+-#include <vector>
++#include <cstdint>
++#include <map>
+ 
+ #include <libinput.h>
+ 
+@@ -28,13 +29,24 @@ public:
+   void ProcessTouchCancel(libinput_event_touch *e);
+   void ProcessTouchFrame(libinput_event_touch *e);
+ 
++  void TouchDown(int32_t slot, const CPoint& position);
++  void TouchMotion(int32_t slot, const CPoint& position);
++  void TouchUp(int32_t slot);
++  void TouchCancel(uint64_t nanotime);
++  void TouchFrame(uint64_t nanotime);
++
+ private:
+-  void CheckSlot(int slot);
+-  TouchInput GetEvent(int slot);
+-  void SetEvent(int slot, TouchInput event);
+-  void SetPosition(int slot, CPoint point);
+-  int GetX(int slot) { return m_points.at(slot).second.x; }
+-  int GetY(int slot) { return m_points.at(slot).second.y; }
+-
+-  std::vector<std::pair<TouchInput, CPoint>> m_points{std::make_pair(TouchInputUnchanged, CPoint(0, 0))};
++  struct TouchPoint
++  {
++    TouchInput event = TouchInputUnchanged;
++    CPoint position;
++    // The generic handler expects the pointers that are down to be numbered 0, 1, ...
++    int32_t pointer = -1;
++    // The handler does not track this finger or has no pointer number for it: it stays out of
++    // the gesture until it lifts
++    bool ignored = false;
++  };
++
++  // by libinput seat slot
++  std::map<int32_t, TouchPoint> m_points;
+ };
+diff --git a/xbmc/platform/linux/input/test/CMakeLists.txt b/xbmc/platform/linux/input/test/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c7f9eb4590883f5976aa0cc218e20b14263f00f
+--- /dev/null
++++ b/xbmc/platform/linux/input/test/CMakeLists.txt
+@@ -0,0 +1,5 @@
++if("gbm" IN_LIST CORE_PLATFORM_NAME_LC AND TARGET ${APP_NAME_LC}::LibInput)
++  set(SOURCES TestLibInputTouch.cpp)
++
++  core_add_test_library(linux_input_test)
++endif()
+diff --git a/xbmc/platform/linux/input/test/TestLibInputTouch.cpp b/xbmc/platform/linux/input/test/TestLibInputTouch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..12a8f8384d4ebae34839d19713ff317774e1258a
+--- /dev/null
++++ b/xbmc/platform/linux/input/test/TestLibInputTouch.cpp
+@@ -0,0 +1,174 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "input/touch/ITouchActionHandler.h"
++#include "input/touch/generic/GenericTouchInputHandler.h"
++
++#include "platform/linux/input/LibInputTouch.h"
++
++#include <gtest/gtest.h>
++
++namespace
++{
++constexpr uint64_t FRAME = 16'000'000; // nanoseconds
++
++class CGestureRecorder : public ITouchActionHandler
++{
++public:
++  bool OnMultiTouchDown(float x, float y, int32_t pointer) override
++  {
++    ++multiTouchDowns;
++    return true;
++  }
++  void OnSwipe(TouchMoveDirection direction,
++               float xDown,
++               float yDown,
++               float xUp,
++               float yUp,
++               float velocityX,
++               float velocityY,
++               int32_t pointers) override
++  {
++    ++swipes;
++  }
++  void OnTap(float x, float y, int32_t pointers) override
++  {
++    ++taps;
++    tapPointers = pointers;
++  }
++
++  int multiTouchDowns = 0;
++  int swipes = 0;
++  int taps = 0;
++  int32_t tapPointers = 0;
++};
++
++class TestLibInputTouch : public ::testing::Test
++{
++protected:
++  // CLibInputTouch registers the action handler, so the recorder takes its place
++  void SetUp() override { m_handler.RegisterHandler(&m_recorder); }
++  void TearDown() override
++  {
++    m_handler.HandleTouchInput(TouchInputAbort, 0, 0, 0);
++    m_handler.UnregisterHandler();
++  }
++
++  CLibInputTouch m_touch;
++  CGenericTouchInputHandler& m_handler = CGenericTouchInputHandler::GetInstance();
++  CGestureRecorder m_recorder;
++};
++} // namespace
++
++TEST_F(TestLibInputTouch, TwoFingerTapLiftingTheFirstFingerFirst)
++{
++  m_touch.TouchDown(0, CPoint(400, 500));
++  m_touch.TouchDown(1, CPoint(600, 500));
++  m_touch.TouchFrame(0);
++
++  m_touch.TouchUp(0);
++  m_touch.TouchFrame(FRAME);
++  m_touch.TouchUp(1);
++  m_touch.TouchFrame(2 * FRAME);
++
++  EXPECT_EQ(m_recorder.taps, 1);
++  EXPECT_EQ(m_recorder.tapPointers, 2);
++}
++
++// libinput gives a new finger the lowest free slot, which can be the lifted first finger's.
++TEST_F(TestLibInputTouch, NewFingerJoinsTheHeldOne)
++{
++  m_touch.TouchDown(0, CPoint(400, 500));
++  m_touch.TouchDown(1, CPoint(600, 500));
++  m_touch.TouchFrame(0);
++  m_touch.TouchUp(0);
++  m_touch.TouchFrame(FRAME);
++
++  m_touch.TouchDown(0, CPoint(400, 500));
++  m_touch.TouchFrame(2 * FRAME);
++
++  EXPECT_EQ(m_recorder.multiTouchDowns, 2);
++
++  m_touch.TouchUp(0);
++  m_touch.TouchFrame(3 * FRAME);
++  m_touch.TouchUp(1);
++  m_touch.TouchFrame(4 * FRAME);
++
++  EXPECT_EQ(m_recorder.taps, 1);
++  EXPECT_EQ(m_recorder.tapPointers, 2);
++}
++
++// The other finger's move in the frame where one finger lifts has to reach the gesture first.
++TEST_F(TestLibInputTouch, MoveInTheFrameOfALiftCountsForTheSwipe)
++{
++  m_touch.TouchDown(0, CPoint(100, 400));
++  m_touch.TouchDown(1, CPoint(100, 600));
++  m_touch.TouchFrame(0);
++
++  for (int step = 1; step <= 10; ++step)
++  {
++    const float x = 100.0f + 40.0f * static_cast<float>(step);
++    m_touch.TouchMotion(0, CPoint(x, 400));
++    m_touch.TouchMotion(1, CPoint(x, 600));
++    m_touch.TouchFrame(step * FRAME);
++  }
++
++  // the first finger turns back as the second one lifts, so it is no swipe to the right
++  m_touch.TouchMotion(0, CPoint(400, 400));
++  m_touch.TouchUp(1);
++  m_touch.TouchFrame(11 * FRAME);
++  m_touch.TouchUp(0);
++  m_touch.TouchFrame(12 * FRAME);
++
++  EXPECT_EQ(m_recorder.swipes, 0);
++}
++
++// libinput can report a finger's last move and its lift in the same frame.
++TEST_F(TestLibInputTouch, MoveInTheFrameOfItsOwnLiftCountsForTheSwipe)
++{
++  m_touch.TouchDown(0, CPoint(100, 400));
++  m_touch.TouchFrame(0);
++
++  for (int step = 1; step <= 10; ++step)
++  {
++    m_touch.TouchMotion(0, CPoint(100.0f + 40.0f * static_cast<float>(step), 400));
++    m_touch.TouchFrame(step * FRAME);
++  }
++
++  // the finger turns back as it lifts, so it is no swipe to the right
++  m_touch.TouchMotion(0, CPoint(300, 400));
++  m_touch.TouchUp(0);
++  m_touch.TouchFrame(11 * FRAME);
++
++  EXPECT_EQ(m_recorder.swipes, 0);
++}
++
++// A third finger gets no pointer number, so it can't take one from the next tap.
++TEST_F(TestLibInputTouch, TapWhileAThirdFingerRests)
++{
++  m_touch.TouchDown(0, CPoint(400, 500));
++  m_touch.TouchDown(1, CPoint(600, 500));
++  m_touch.TouchFrame(0);
++  m_touch.TouchDown(2, CPoint(800, 500));
++  m_touch.TouchFrame(FRAME);
++
++  m_touch.TouchUp(0);
++  m_touch.TouchFrame(2 * FRAME);
++  m_touch.TouchUp(1);
++  m_touch.TouchFrame(3 * FRAME);
++  EXPECT_EQ(m_recorder.taps, 1);
++  EXPECT_EQ(m_recorder.tapPointers, 2);
++
++  m_touch.TouchDown(0, CPoint(400, 500));
++  m_touch.TouchFrame(4 * FRAME);
++  m_touch.TouchUp(0);
++  m_touch.TouchFrame(5 * FRAME);
++
++  EXPECT_EQ(m_recorder.taps, 2);
++  EXPECT_EQ(m_recorder.tapPointers, 1);
++}

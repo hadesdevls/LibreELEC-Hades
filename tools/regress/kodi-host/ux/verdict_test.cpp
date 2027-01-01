@@ -244,6 +244,17 @@ int main()
     in.source = "sdr";
     in.signal = "sdr";
     expect(HeadCode(in) == "sdr", "an SDR video as SDR (" + HeadCode(in) + ")");
+    // (3.1) ... and in Dolby Vision, which is not the native Dolby Vision of a film
+    in.signal = "dv";
+    expect(HeadCode(in) == "sdr_as_dv", "an SDR video in Dolby Vision (" + HeadCode(in) + ")");
+    for (const char* source : {"dolbyvision", "hdr10", "hdr10plus", "hlg"})
+    {
+      in.source = source;
+      expect(HeadCode(in) == "dv", std::string(source) + " in Dolby Vision (" + HeadCode(in) + ")");
+    }
+    in.source = "sdr";
+    in.dvState = "native";
+    expect(HeadCode(in) == "dv", "native Dolby Vision, whatever the stream says of itself (" + HeadCode(in) + ")");
   }
   {
     // Hades (3.0.1): what each eye gets of a 3D output
@@ -343,11 +354,36 @@ int main()
     d.video = true;
     d.source = "dolbyvision";
     d.signal = "hdr10plus";
+    d.dvReason = "lltarget";
+    const auto sl = Decide(d);
+    expect(sl.code == "dv_not_native" && sl.arg == "lltarget" && sl.todo == "llpeak",
+           "a display that gives no peak for Low-Latency: what to do is to give it by hand");
     d.dvReason = "nodv";
     const Summary sd = Decide(d);
     expect(sd.state == Severity::WARN && sd.code == "dv_not_native" && sd.arg == "nodv" && sd.todo == "tv",
            "Dolby Vision on a display with HDR10+ and without Dolby Vision: the display has none, said");
   }
+  {
+    SummaryInput in;
+    in.video = true;
+    in.source = "dolbyvision";
+    in.dvState = "native";
+    in.signal = "sdr";
+    const auto conflict = Decide(in);
+    expect(conflict.head == "else" && conflict.code == "unknown_output" &&
+               conflict.state == Severity::NOTE && conflict.todo.empty() && conflict.more == 0,
+           "the driver reports SDR for native output: keep the heading neutral");
+    in.signal.clear();
+    expect(Decide(in).head == "dv" && Notes(in).empty(),
+           "an absent signal reading does not contradict native output");
+    in.source = "hdr10plus";
+    in.hdr10PlusOver = "always";
+    in.signal = "pq";
+    const auto plus = Decide(in);
+    expect(plus.head == "else" && plus.code == "unknown_output" && plus.more == 0,
+           "the driver reports HDR10: do not say that HDR10+ went out as Dolby Vision");
+  }
+
   {
     // Hades (1.2.3): an HDR10+ video that "Play HDR10+ videos as Dolby Vision", Always, sent as Dolby Vision to a display
     // that takes HDR10+: said as a note, with the setting as what to do (its own HDR10+ is the more faithful picture
@@ -384,7 +420,7 @@ int main()
     expect(Notes(a).empty(), "an HDR10 video: nothing said of HDR10+");
   }
   {
-    // (2.0, issue #55) an HDR video on the HDMI port of an HD 630 with "HDR over HDMI on this Intel graphics" off:
+    // (2.0, issue #55) an HDR video on the HDMI port of an HD 630 with "HDR over HDMI on Intel graphics" off:
     // its connector has no HDR property, and the player information said "not known" of what the TV is told. The
     // TV is told SDR (hades.out.signal sdr), the heading says the video is not sent as HDR, and what to do names
     // that setting where the connector names its kernel option; any other case keeps the HDR settings as before
@@ -418,6 +454,26 @@ int main()
     s = Decide(p);
     expect(HeadCode(p) == "sdr" && s.state == Severity::OK && Notes(p).empty(),
            "an SDR video on that port: SDR, with nothing to say (" + HeadCode(p) + ")");
+  }
+  // (3.1) a picture without the residual of its enhancement layer: for a moment, or for the whole of a file that was
+  // converted without the layer. Neither is a fault, and there is nothing to be done
+  {
+    SummaryInput f;
+    f.video = true;
+    f.source = "dolbyvision";
+    f.signal = "dv";
+    f.rateFit = "exact";
+    f.felGap = true;
+    Summary s = Decide(f);
+    expect(Notes(f).size() == 1 && s.state == Severity::NOTE && s.code == "fel_resync" && s.todo.empty(),
+           "a frame that waits for its layer (" + s.code + ")");
+    f.felGone = true;
+    s = Decide(f);
+    expect(Notes(f).size() == 1 && s.state == Severity::NOTE && s.code == "fel_gone" && s.todo.empty(),
+           "a file without the layer that its metadata ask for (" + s.code + ")");
+    f.felGap = false;
+    s = Decide(f);
+    expect(s.state == Severity::OK && s.code != "fel_gone", "a file of one layer that asks for none: nothing (" + s.code + ")");
   }
   // the badge of Dolby Vision: with the second number of the profile where it says what the base layer is
   {

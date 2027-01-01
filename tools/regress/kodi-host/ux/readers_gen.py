@@ -53,7 +53,8 @@ def fixture(root):
     yield '  const int badges = 0; // what they say: viewing/start_badges_test.cpp\n'
     yield between(summary, '  const auto nowMs =', '    if (step.state == SUM::State::READY)')
     yield '  }\n}\n'
-    yield 'void Output::PublishPlayerInfo(bool summary, std::optional<bool> visible, bool opens)\n{\n'
+    yield ('void Output::PublishPlayerInfo(bool summary, std::optional<bool> visible, bool opens, '
+           'std::optional<Clock::time_point> previousOutput)\n{\n')
     gate = between(details, '  auto* gui =', '  // Every key is always set')
     clock = 'std::chrono::steady_clock::now()'
     if gate.count(clock) != 1:
@@ -62,7 +63,15 @@ def fixture(root):
     yield '''
   std::map<String, String> info{{"hades.video.scaling", ""}, {"hades.video.tonemap", ""},
                                {"hades.out.mode", ""}, {"hades.sum.vbadge", ""}, {"hades.audio.rate", ""}};
-  (void)opening;
+  const auto* player = &track;
+'''
+    identity = between(details, '  const bool videoPlaying = shown && player && player->IsPlayingVideo();',
+                       '  const auto sound = videoPlaying || detailAudio.playing')
+    cache = 'CServiceBroker::GetDataCacheCore()'
+    if identity.count(cache) != 1:
+        raise ValueError('expected one audio source for the sample')
+    yield identity.replace(cache, 'track')
+    yield '''  (void)opening;
   if (shown)
   {
     ++reads;

@@ -4,7 +4,7 @@
  * LibreELEC Hades: host test of "HDMI variable refresh rate (VRR)" (videoscreen.hadeshdmivrr), the choice of
  * HDMI VRR in the mode sets that Kodi makes (windowing/gbm/HdmiVrrOff.h, Allowed(), Reason() with Stage()):
  *  - Allowed(): off, the default, unless the display is one where a video goes at its own rate with VRR;
- *  - with "Video at its own rate with VRR" (VRR_VIDEO::VrrInModeSets()): off, its default, every mode set of both
+ *  - with "Match VRR to the video frame rate" (VRR_VIDEO::VrrInModeSets()): off, its default, every mode set of both
  *    displays of the tests asks for VRR off; "where the display has no mode at the video's rate" only the G60SD's
  *    leave it to the driver; "always" both;
  *  - with the setting on every decision is the one Kodi made before the setting, for every
@@ -100,9 +100,9 @@ int main()
         may && *kernel != 1u ? std::optional<uint64_t>(1u) : std::nullopt;
     Check(off == want, "setting off (" + at + "): " + Name(off) + ", expected " + Name(want));
   }
-  // "Video at its own rate with VRR" (VRR_VIDEO::VrrInModeSets()) into Allowed(), with "HDMI variable refresh rate
+  // "Match VRR to the video frame rate" (VRR_VIDEO::VrrInModeSets()) into Allowed(), with "HDMI variable refresh rate
   // (VRR)" off, its default, on the two displays of the tests: with the setting off, its default, every mode set of
-  // both asks for VRR off (no VTEM "VRR on" in the menus); "Where the display has no mode at the video's rate" only
+  // both asks for VRR off (no VTEM "VRR on" in the menus); "Only if no display mode matches" only
   // on the G60SD, which has no mode of 23.976 Hz; "Always" on both
   {
     using VRR_VIDEO::Mode;

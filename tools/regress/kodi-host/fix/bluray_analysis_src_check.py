@@ -60,6 +60,18 @@ check(open_.count('TellBlurayStreams();') == 1 and 0 <= info < call < analysis a
       '}' not in open_[info + len('if (m_streaminfo)\n  {'):call],
       'Open(): TellBlurayStreams() for a Blu-ray, in the analysis block, before avformat_find_stream_info()')
 
+# At a join, video and enhancement time must use the very same conversion.
+title = body(demux, 'void CDVDDemuxFFmpeg::ConvertBlurayTimestamps(')
+guard = 'if (m_pkt.pkt.stream_index == m_dvBaseIndex && !m_dvLayerChecked)'
+check(0 < title.find('const auto toTitle =') < title.find('packet->pts = toTitle(m_pkt.pkt.pts);') <
+      title.find('packet->dts = toTitle(m_pkt.pkt.dts);') < title.find(guard) <
+      title.find('m_dvLayerChecked = true;') <
+      title.find('m_dvMerge.CheckLayerTime(&m_pkt.pkt, std::cref(toTitle));') and
+      demux.count(guard) == 2 and
+      0 < demux.find('ConvertBlurayTimestamps(pPacket, stream);') < demux.rfind(guard) <
+      demux.rfind('m_dvMerge.CheckLayerTime(&m_pkt.pkt,'),
+      "the title clock reaches both layers before the file-time fallback")
+
 tell = body(demux, 'void CDVDDemuxFFmpeg::TellBlurayStreams()')
 check(bool(tell), 'TellBlurayStreams() is there')
 check('if (parameters->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE && parameters->width == 0 &&\n        plane.width > 0)'
@@ -82,6 +94,52 @@ check(given is not None and tell.count('r_frame_rate =') == 1 and tell.count('av
       "r_frame_rate and avg_frame_rate are given the playlist's rate only where GiveRate() says so")
 
 bluray = read('xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp')
+# The same number of tracks can describe a different order after a seek or a join.
+player = read('xbmc/cores/VideoPlayer/VideoPlayer.cpp')
+original = body(player, 'void CVideoPlayer::OpenDefaultStreams(bool reset)')
+remember = body(bluray, 'void CDVDInputStreamBluray::TellUserChoice(')
+check('if (!m_navmode)\n        m_directAudio = m_clip->audio_streams[number - 1];' in remember and
+      'if (!m_navmode)\n        m_directPg = m_clip->pg_streams[number - 1];' in remember,
+      'only tracks in a direct playlist can hold a disc selection')
+event = body(bluray, 'void CDVDInputStreamBluray::ProcessEvent(')
+choice = body(bluray, 'void CDVDInputStreamBluray::CheckDirectChoices(')
+match = body(bluray, 'int CDVDInputStreamBluray::DirectTrackPid(')
+check(0 < event.find('m_clip = &m_titleInfo->clips[m_event.param];') <
+      event.find('CheckDirectChoices();') < event.find('if (m_audioStreamPending && !m_directAudio)') <
+      event.find('if (m_pgStreamPending && !m_directPg)') and
+      'if (number == 0 || !KODI::BLURAYJOIN::SameStream(*choice, streams[number - 1]))\n    return 0;' in match and
+      'DirectTrackPid(m_directAudio, m_clip->audio_streams, m_clip->audio_stream_count) == 0' in choice and
+      'DirectTrackPid(m_directPg, m_clip->pg_streams, m_clip->pg_stream_count) == 0' in choice and
+      'if (!m_missingAudio)\n      m_missingAudio = m_directAudio;\n    m_directAudio.reset();' in choice and
+      'if (!m_missingPg && m_userPgVisible)\n      m_missingPg = m_directPg;\n    m_directPg.reset();' in choice,
+      'resolve disc selections again when the PID disappears or its attributes change')
+check('if (m_directAudio)\n    {\n      m_audioStreamPending = true;\n      break;' in event and
+      'if (m_directPg)\n    {\n      m_pgStreamPending = true;\n      break;' in event and
+      'case BD_EVENT_PG_TEXTST:\n    if (m_directPg)\n      break;' in event,
+      'defer both stream numbers and keep the chosen PG visibility')
+tracks = body(bluray, 'void CDVDInputStreamBluray::GetDirectStreamPids(')
+check('if (!m_clip || m_navmode)\n    return;' in tracks and
+      'audio = DirectTrackPid(m_missingAudio ? m_missingAudio : m_directAudio,' in tracks and
+      'if (m_userPgVisible)\n    subtitle = DirectTrackPid(m_missingPg ? m_missingPg : m_directPg,' in tracks and
+      'if (noBlurayMenu && m_pDemuxer)' in original and
+      '->GetDirectStreamPids(audioPid, subtitlePid);' in original and
+      'if (m_subtitleFileKept ||' in original and
+      'if (saved < 0 || pid < 0)\n      return saved;\n    if (pid > 0)' in original and
+      'return -1;\n  };\n\n  // open audio stream' in original and
+      'if (STREAM_SOURCE_MASK(track.source) != STREAM_SOURCE_DEMUX)' in original and
+      'if (stream && stream->dvdNavId == pid)\n          return track.type_index;' in original and
+      'trackIndex(StreamType::AUDIO, m_processInfo->GetVideoSettings().m_AudioStream, audioPid)' in original and
+      'PredicateAudioFilter af(audioIndex, m_playerOptions.preferStereo);' in original and
+      'StreamType::SUBTITLE, m_processInfo->GetVideoSettings().m_SubtitleStream, subtitlePid)' in original and
+      'PredicateSubtitlePriority psp(as.language, subtitleIndex);' in original,
+      'use the new demux index for a remembered track, never an external or hidden substitute')
+
+check('m_missingAudio.reset();\n      m_missingPg.reset();' in event and
+      player.count('->ForgetMissingTrack(BLURAY_AUDIO_STREAM);') == 1 and
+      player.count('->ForgetMissingTrack(BLURAY_PG_TEXTST_STREAM);') == 1 and
+      'if (!retry && m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))' in player,
+      'clear missing tracks on a new playlist or an explicit track choice, not an audio retry')
+
 clip = body(bluray, 'std::vector<uint8_t> CDVDInputStreamBluray::ReadClipStart(size_t size)')
 lock = clip.find('std::unique_lock lock(m_eventLock);')
 taken = clip.find('clip = m_clip->clip_id;')

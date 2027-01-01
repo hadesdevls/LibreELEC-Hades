@@ -1,0 +1,623 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:36:49 +0000
+Subject: [PATCH] Music: open the album or the artist of a song
+
+The menu of a song of the library leads to its album and to its artist.
+For a song of several artists, it asks which one.
+
+Stopping a clean-up of the music library threw an error before it could
+say that it had ended, and stopping music while the display was away
+could leave Kodi waiting. Both now end.
+
+Thanks to Alex Lancaster for the idea in Kodi.
+---
+ .../resources/strings.po                      |   5 +
+ xbmc/ContextMenuManager.cpp                   |   2 +
+ xbmc/cores/paplayer/PAPlayer.cpp              |  92 +++---
+ xbmc/cores/paplayer/PAPlayer.h                |   2 +-
+ xbmc/music/ContextMenus.cpp                   | 268 ++++++++++++++++++
+ xbmc/music/ContextMenus.h                     |  14 +
+ xbmc/music/MusicDatabase.cpp                  |   4 +
+ xbmc/music/windows/GUIWindowMusicNav.cpp      |  16 ++
+ 8 files changed, 370 insertions(+), 33 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 34ccaf129c9a45faa2110c1750083ebe64b021bd..4f9fab6f5d8fd12f689ea80f66eb390a165decde 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36484,6 +36484,11 @@ msgctxt "#67444"
+ msgid "Reading held"
+ msgstr ""
+ 
++#: xbmc/music/ContextMenus.h
++msgctxt "#67447"
++msgid "Go to artist"
++msgstr ""
++
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67452"
+ msgid "OK: hold the reading"
+diff --git a/xbmc/ContextMenuManager.cpp b/xbmc/ContextMenuManager.cpp
+index 99bec42541084329ce9f0b6433192dbf949691ae..8697342145d5fcb18d7ed3ed150c0f51a092b05f 100644
+--- a/xbmc/ContextMenuManager.cpp
++++ b/xbmc/ContextMenuManager.cpp
+@@ -78,6 +78,8 @@ void CContextMenuManager::Init()
+       std::make_shared<CONTEXTMENU::CMusicPlayUsing>(),
+       std::make_shared<CONTEXTMENU::CMusicPlayNext>(),
+       std::make_shared<CONTEXTMENU::CMusicQueue>(),
++      std::make_shared<CONTEXTMENU::CSongAlbum>(),
++      std::make_shared<CONTEXTMENU::CLibraryArtist>(),
+       std::make_shared<CONTEXTMENU::CAddonInfo>(),
+       std::make_shared<CONTEXTMENU::CEnableAddon>(),
+       std::make_shared<CONTEXTMENU::CDisableAddon>(),
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index f25a0b1ee6cf857d2a9a292ced658a3d9df4242a..2b94691a4c50df1b6742a0df3dcbc4283c4e54e9 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -254,12 +254,20 @@ void PAPlayer::CloseAllStreams(bool fade/* = true */)
+ 
+ bool PAPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+ {
+-  m_defaultCrossfadeMS = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_MUSICPLAYER_CROSSFADE) * 1000;
++  const auto crossfade =
++      CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++          CSettings::SETTING_MUSICPLAYER_CROSSFADE) * 1000;
+   m_fullScreen = options.fullscreen;
+ 
+   m_requestedAudioStream = -1;
+ 
+-  if (m_streams.size() > 1 || !m_defaultCrossfadeMS || m_isPaused)
++  bool restart;
++  {
++    std::unique_lock lock(m_streamsLock);
++    m_defaultCrossfadeMS = crossfade;
++    restart = m_streams.size() > 1 || !m_defaultCrossfadeMS || m_isPaused;
++  }
++  if (restart)
+   {
+     CloseAllStreams(!m_isPaused);
+     StopThread();
+@@ -385,7 +393,7 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+   bool follows = false; // it goes on in the same file, without a fade
+   {
+     std::unique_lock lock(m_streamsLock);
+-    if (reopenCue && (m_abortReads || m_bStop || !m_streams.empty()))
++    if (m_abortReads || (reopenCue && (m_bStop || !m_streams.empty())))
+       return false;
+     if (m_currentStream)
+     {
+@@ -472,7 +480,7 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+   {
+     int status = si->m_decoder.GetStatus();
+     if (status == STATUS_ENDED || status == STATUS_NO_FILE ||
+-        (reopenCue && (m_abortReads || m_bStop)) ||
++        m_abortReads || (reopenCue && m_bStop) ||
+         si->m_decoder.ReadSamples(PACKET_SIZE) == RET_ERROR)
+     {
+       CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Error reading samples");
+@@ -487,11 +495,6 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+     CThread::Sleep(1ms);
+   }
+ 
+-  // set m_upcomingCrossfadeMS depending on type of file and user settings
+-  UpdateCrossfadeTime(*si->m_fileItem);
+-  if (follows)
+-    m_upcomingCrossfadeMS = 0;
+-
+   /* init the streaminfo struct */
+   si->m_audioStream = si->m_decoder.GetStreamIndex();
+   si->m_audioFormat = si->m_decoder.GetFormat();
+@@ -509,7 +512,6 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+   si->m_seekNextAtFrame = 0;
+   si->m_seekFrame = -1;
+   si->m_stream = NULL;
+-  si->m_volume = (fadeIn && m_upcomingCrossfadeMS) ? 0.0f : 1.0f;
+   si->m_fadeOutTriggered = false;
+   si->m_isSlaved = false;
+   si->m_slavedTo = nullptr;
+@@ -533,36 +535,55 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+     si->m_seekFrame = AudioTime::FrameForPosition(
+         si->m_fileItem->GetProperty("audiobook_bookmark").asInteger(), si->m_audioFormat.m_sampleRate);
+ 
++  // A close or a handoff can retire the current stream while this job decodes.
++  // Only inspect that stream under the list lock. Release it before filling
++  // the new stream or destroying a decoder.
++  unsigned int defaultCrossfade;
++  {
++    std::unique_lock lock(m_streamsLock);
++    if (m_abortReads || (reopenCue && (m_bStop || !m_streams.empty())))
++    {
++      lock.unlock();
++      delete si;
++      return false;
++    }
++    UpdateCrossfadeTime(*si->m_fileItem);
++    if (follows)
++      m_upcomingCrossfadeMS = 0;
++    defaultCrossfade = m_defaultCrossfadeMS;
++    si->m_volume = (fadeIn && m_upcomingCrossfadeMS) ? 0.0f : 1.0f;
++    if (m_currentStream && (m_currentStream->m_audioFormat.m_dataFormat == AE_FMT_RAW ||
++                            si->m_audioFormat.m_dataFormat == AE_FMT_RAW))
++    {
++      CLog::Log(LOGDEBUG,
++                "PAPlayer::QueueNextFileEx - Waiting for the {} raw stream to drain before the next "
++                "track starts",
++                m_currentStream->m_audioFormat.m_dataFormat == AE_FMT_RAW ? "current" : "next");
++      m_currentStream->m_prepareTriggered = false;
++      m_currentStream->m_waitOnDrain = true;
++      m_currentStream->m_prepareNextAtFrame = 0;
++      lock.unlock();
++      delete si;
++      return false;
++    }
++  }
++
+   si->m_prepareNextAtFrame = 0;
+   // cd drives don't really like it to be crossfaded or prepared
+   if (!MUSIC::IsCDDA(file))
+   {
+-    if (streamTotalTime >= TIME_TO_CACHE_NEXT_FILE + m_defaultCrossfadeMS)
++    if (streamTotalTime >= TIME_TO_CACHE_NEXT_FILE + defaultCrossfade)
+       si->m_prepareNextAtFrame = AudioTime::WholeFrames(
+-          streamTotalTime - TIME_TO_CACHE_NEXT_FILE - m_defaultCrossfadeMS,
++          streamTotalTime - TIME_TO_CACHE_NEXT_FILE - defaultCrossfade,
+           si->m_audioFormat.m_sampleRate);
+   }
+ 
+-  if (m_currentStream && ((m_currentStream->m_audioFormat.m_dataFormat == AE_FMT_RAW) || (si->m_audioFormat.m_dataFormat == AE_FMT_RAW)))
+-  {
+-    CLog::Log(LOGDEBUG,
+-              "PAPlayer::QueueNextFileEx - Waiting for the {} raw stream to drain before the next "
+-              "track starts",
+-              m_currentStream->m_audioFormat.m_dataFormat == AE_FMT_RAW ? "current" : "next");
+-    m_currentStream->m_prepareTriggered = false;
+-    m_currentStream->m_waitOnDrain = true;
+-    m_currentStream->m_prepareNextAtFrame = 0;
+-    si->m_decoder.Destroy();
+-    delete si;
+-    return false;
+-  }
+-
+   si->m_prepareTriggered = false;
+   si->m_playNextAtFrame = 0;
+   si->m_playNextTriggered = false;
+   si->m_waitOnDrain = false;
+ 
+-  if (!PrepareStream(si) || (reopenCue && !si->m_outputAccepted))
++  if (!PrepareStream(si, reopenCue) || (reopenCue && !si->m_outputAccepted))
+   {
+     CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Error preparing stream");
+ 
+@@ -572,10 +593,12 @@ bool PAPlayer::QueueNextFileEx(const CFileItem& file, bool fadeIn, bool reopenCu
+     return false;
+   }
+ 
+-  /* add the stream to the list */
++  // CloseFile can empty the list even after the last packet was accepted.
++  // Do not attach a late stream to a closed or reused player.
+   std::unique_lock lock(m_streamsLock);
+-  if (reopenCue && (m_abortReads || m_bStop || !m_streams.empty()))
++  if (m_abortReads || (reopenCue && (m_bStop || !m_streams.empty())))
+   {
++    lock.unlock();
+     delete si;
+     return false;
+   }
+@@ -637,7 +660,7 @@ void PAPlayer::UpdateStreamInfoPlayNextAtFrame(StreamInfo *si, unsigned int cros
+   }
+ }
+ 
+-inline bool PAPlayer::PrepareStream(StreamInfo *si)
++inline bool PAPlayer::PrepareStream(StreamInfo* si, bool onPlayerThread)
+ {
+   /* if we have a stream we are already prepared */
+   if (si->m_stream)
+@@ -669,9 +692,14 @@ inline bool PAPlayer::PrepareStream(StreamInfo *si)
+     // Clipping protection (when enabled in AE) by audio limiting, applied just where needed
+     si->m_stream->SetAmplification(gain);
+ 
+-  /* fill the stream's buffer */
++  // A suspended output can stay full even with a healthy decoder. An
++  // ordinary open may run before Create() clears the player thread's stop
++  // flag. Only the synchronous CUE reopen should consult that flag.
+   while (si->m_pcmFramesLeft != 0 && si->m_stream->IsBuffering())
+   {
++    if (m_abortReads || (onPlayerThread && m_bStop))
++      return false;
++
+     int status = si->m_decoder.GetStatus();
+     if (status == STATUS_ENDED   ||
+         status == STATUS_NO_FILE ||
+@@ -1704,7 +1732,7 @@ inline PAPlayer::RecreateResult PAPlayer::RecreateStream(StreamInfo* si,
+   if (slave)
+     si->m_stream->RegisterSlave(slave->m_stream.get());
+ 
+-  // Unlike PrepareStream() this runs on the player thread, so it must not outlive a stop
++  // A stream replacement always runs on the player thread.
+   while (!m_bStop && si->m_pcmFramesLeft != 0 && si->m_stream->IsBuffering())
+   {
+     int status = si->m_decoder.GetStatus();
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 9eab26716ae32353b7c97a9e04fe600708549466..20944bb656a82babd3fed06604119723d1dce516 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -171,7 +171,7 @@ private:
+   bool StartsAfterDrain(const StreamInfo* si) const;
+   void CloseAllStreams(bool fade = true);
+   void ProcessStreams(double &freeBufferTime);
+-  bool PrepareStream(StreamInfo *si);
++  bool PrepareStream(StreamInfo* si, bool onPlayerThread);
+   bool ProcessStream(StreamInfo *si, double &freeBufferTime);
+   bool QueueData(StreamInfo *si);
+   int64_t GetTotalTime64();
+diff --git a/xbmc/music/ContextMenus.cpp b/xbmc/music/ContextMenus.cpp
+index 51f111ea90037fd6e6c2c4137b7295fa930f09be..6ea94f0ef3715ae601130976ecacd4963416e4db 100644
+--- a/xbmc/music/ContextMenus.cpp
++++ b/xbmc/music/ContextMenus.cpp
+@@ -9,20 +9,39 @@
+ #include "ContextMenus.h"
+ 
+ #include "FileItem.h"
++#include "FileItemList.h"
+ #include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
++#include "URL.h"
+ #include "cores/playercorefactory/PlayerCoreFactory.h"
++#include "dialogs/GUIDialogSelect.h"
++#include "filesystem/MusicDatabaseDirectory/DirectoryNode.h"
++#include "filesystem/MusicDatabaseDirectory/QueryParams.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "music/Album.h"
++#include "music/Artist.h"
++#include "music/AudioType.h"
++#include "music/MusicDatabase.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "music/MusicUtils.h"
++#include "music/Song.h"
+ #include "music/dialogs/GUIDialogMusicInfo.h"
+ #include "playlists/PlayListTypes.h"
++#include "profiles/ProfileManager.h"
++#include "settings/SettingsComponent.h"
+ #include "tags/MusicInfoTag.h"
++#include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "video/VideoFileItemClassify.h"
++#include "windows/GUIMediaWindow.h"
+ 
++#include <algorithm>
++#include <cstddef>
++#include <string>
++#include <unordered_set>
+ #include <utility>
++#include <vector>
+ 
+ using namespace CONTEXTMENU;
+ using namespace KODI;
+@@ -85,6 +104,255 @@ bool CMusicBrowse::Execute(const std::shared_ptr<CFileItem>& item) const
+   return true;
+ }
+ 
++bool CSongAlbum::IsVisible(const CFileItem& item) const
++{
++  const auto* tag = item.GetMusicInfoTag();
++  if (!tag || tag->GetType() != MediaTypeSong || tag->GetDatabaseId() <= 0 ||
++      tag->GetAlbumId() <= 0 || tag->GetAlbum().empty() ||
++      tag->GetAlbumReleaseType() != AudioType::Type::Album || item.IsFolder() ||
++      item.IsParentFolder() || item.HasVideoInfoTag() || !MUSIC::IsMusicDb(item))
++    return false;
++
++  // Use the song's own library link. Titles can refer to multiple releases.
++  using namespace XFILE::MUSICDATABASEDIRECTORY;
++  CQueryParams link;
++  CDirectoryNode::GetDatabaseInfo(item.GetPath(), link);
++  const auto& url = item.GetURL();
++  const std::string file = url.GetFileNameWithoutPath();
++  const std::string song = std::to_string(tag->GetDatabaseId());
++  if (link.GetSongId() != tag->GetDatabaseId() || file.substr(0, file.find('.')) != song ||
++      (link.GetAlbumId() > 0 && link.GetAlbumId() != tag->GetAlbumId()) ||
++      (url.HasOption("songid") && url.GetOption("songid") != song) ||
++      (url.HasOption("albumid") && url.GetOption("albumid") != std::to_string(tag->GetAlbumId())))
++    return false;
++
++  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
++  const auto* music = manager.GetWindow<CGUIMediaWindow>(WINDOW_MUSIC_NAV);
++  if (!music || manager.IsSwitchingProfile())
++    return false;
++
++  // An individual disc still has a parent album. A flattened album is already open.
++  if (manager.GetActiveWindow() != WINDOW_MUSIC_NAV)
++    return true;
++  const auto& listing = music->CurrentDirectory();
++  if (!MUSIC::IsMusicDb(listing))
++    return true;
++
++  CQueryParams folder;
++  CDirectoryNode::GetDatabaseInfo(listing.GetPath(), folder);
++  const bool sameAlbum = folder.GetAlbumId() == tag->GetAlbumId() ||
++                         listing.GetURL().GetOption("albumid") == std::to_string(tag->GetAlbumId());
++  return !sameAlbum || folder.GetDisc() > 0;
++}
++
++bool CSongAlbum::Execute(const std::shared_ptr<CFileItem>& item) const
++{
++  if (!item || !IsVisible(*item))
++    return false;
++
++  // A queued song can outlive a library update. Check the association on demand.
++  CMusicDatabase db;
++  CAlbum album;
++  const auto& tag = *item->GetMusicInfoTag();
++  if (!db.Open() || !db.GetAlbumFromSong(tag.GetDatabaseId(), album) ||
++      album.idAlbum != tag.GetAlbumId() || album.releaseType != AudioType::Type::Album)
++    return false;
++  db.Close();
++
++  const std::string path = StringUtils::Format("musicdb://albums/{}/", album.idAlbum);
++  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
++  if (manager.GetActiveWindow() != WINDOW_MUSIC_NAV)
++    manager.ActivateWindow(WINDOW_MUSIC_NAV, {path, "return", "songalbum"});
++  else
++  {
++    CGUIMessage update(GUI_MSG_NOTIFY_ALL, WINDOW_MUSIC_NAV, 0, GUI_MSG_UPDATE);
++    update.SetStringParam(path);
++    manager.SendMessage(update, WINDOW_MUSIC_NAV);
++  }
++  return true;
++}
++
++namespace
++{
++struct ArtistTarget
++{
++  int id;
++  std::string name;
++  std::string mbid;
++
++  bool operator==(const ArtistTarget&) const = default;
++};
++
++std::vector<ArtistTarget> ReadLibraryArtists(const CFileItem& item)
++{
++  const auto& tag = *item.GetMusicInfoTag();
++  CMusicDatabase db;
++  if (!db.Open())
++    return {};
++
++  // Read the ordered credits together, including guests on a song but not unrelated
++  // tracks on a compilation. Never split a display name into individual artists.
++  std::vector<CArtistCredit> credits;
++  if (tag.GetType() == MediaTypeSong)
++  {
++    CSong song;
++    if (!db.GetSong(tag.GetDatabaseId(), song) || song.idSong != tag.GetDatabaseId() ||
++        (tag.GetAlbumId() > 0 && song.idAlbum != tag.GetAlbumId()) ||
++        (!tag.GetMusicBrainzTrackID().empty() &&
++         tag.GetMusicBrainzTrackID() != song.strMusicBrainzTrackID))
++      return {};
++    if (tag.GetMusicBrainzTrackID().empty() && !tag.GetTitle().empty() &&
++        tag.GetTitle() != StringUtils::Trim(song.strTitle))
++      return {};
++    credits = std::move(song.artistCredits);
++  }
++  else
++  {
++    CAlbum album;
++    if (!db.GetAlbum(tag.GetDatabaseId(), album, false) || album.idAlbum != tag.GetDatabaseId() ||
++        (!tag.GetMusicBrainzAlbumID().empty() &&
++         tag.GetMusicBrainzAlbumID() != album.strMusicBrainzAlbumID))
++      return {};
++    if (tag.GetMusicBrainzAlbumID().empty() && !tag.GetAlbum().empty() &&
++        tag.GetAlbum() != StringUtils::Trim(album.strAlbum))
++      return {};
++    credits = std::move(album.artistCredits);
++  }
++  db.Close();
++
++  std::vector<ArtistTarget> targets;
++  std::unordered_set<int> seen;
++  for (const auto& credit : credits)
++  {
++    const int id = credit.GetArtistId();
++    std::string name = credit.GetArtist();
++    if (id <= 0 || id == BLANKARTIST_ID || StringUtils::Trim(name).empty() ||
++        !seen.insert(id).second)
++      continue;
++    targets.push_back({id, std::move(name), credit.GetMusicBrainzArtistID()});
++  }
++  return targets;
++}
++} // namespace
++
++bool CLibraryArtist::IsVisible(const CFileItem& item) const
++{
++  const auto* tag = item.GetMusicInfoTag();
++  if (!tag || tag->GetDatabaseId() <= 0 || item.IsParentFolder() || item.HasVideoInfoTag() ||
++      !MUSIC::IsMusicDb(item) || tag->GetArtistString().empty())
++    return false;
++
++  const bool song = tag->GetType() == MediaTypeSong && !item.IsFolder();
++  if (!song && (tag->GetType() != MediaTypeAlbum || !item.IsFolder()))
++    return false;
++
++  // Keep the menu free of database queries. A library ID alone can also occur in a plug-in.
++  using namespace XFILE::MUSICDATABASEDIRECTORY;
++  CQueryParams link;
++  NodeType node, child;
++  if (!CDirectoryNode::GetNodeInfo(item.GetPath(), node, child, link))
++    return false;
++
++  const auto& url = item.GetURL();
++  const std::string leaf = url.GetFileNameWithoutPath();
++  const std::string id = std::to_string(tag->GetDatabaseId());
++  const int album = song ? tag->GetAlbumId() : tag->GetDatabaseId();
++  if (url.HasOption("albumid") && url.GetOption("albumid") != std::to_string(album))
++    return false;
++
++  if (song)
++  {
++    // The singles directory has no song ID in CQueryParams. Its filename is still the ID.
++    if ((node != NodeType::SINGLES && link.GetSongId() != tag->GetDatabaseId()) ||
++        leaf.substr(0, leaf.find('.')) != id ||
++        (link.GetAlbumId() > 0 && link.GetAlbumId() != album) ||
++        (url.HasOption("songid") && url.GetOption("songid") != id))
++      return false;
++  }
++  else if (link.GetAlbumId() != album || leaf != id || node == NodeType::DISC ||
++           link.GetSongId() > 0 || url.HasOption("songid") ||
++           (tag->GetAlbumId() > 0 && tag->GetAlbumId() != album))
++    return false;
++
++  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
++  return !manager.IsSwitchingProfile() && manager.GetWindow<CGUIMediaWindow>(WINDOW_MUSIC_NAV);
++}
++
++bool CLibraryArtist::Execute(const std::shared_ptr<CFileItem>& item) const
++{
++  if (!item || !IsVisible(*item))
++    return false;
++
++  const auto artists = ReadLibraryArtists(*item);
++  if (artists.empty())
++    return false;
++
++  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
++  size_t chosen = 0;
++  if (artists.size() > 1)
++  {
++    auto* dialog = manager.GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
++    if (!dialog)
++      return false;
++
++    const int window = manager.GetActiveWindow();
++    const auto profileId = []
++    {
++      return CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetCurrentProfileId();
++    };
++    const int profile = profileId();
++    const std::string source = item->GetPath();
++    std::unordered_set<std::string> names;
++    bool homonyms = false;
++    for (const auto& artist : artists)
++    {
++      if (!names.insert(artist.name).second)
++      {
++        homonyms = true;
++        break;
++      }
++    }
++
++    CGUIDialogSelect::Request request;
++    request.heading = GetLabel(*item);
++    for (const auto& artist : artists)
++    {
++      const auto label = homonyms ? StringUtils::Format("{} (#{})", artist.name, artist.id)
++                                  : artist.name;
++      request.items.emplace_back(std::make_shared<CFileItem>(label));
++    }
++
++    if (!dialog->ShowSelection(request, nullptr) || !dialog->IsConfirmed() ||
++        request.selected.size() != 1 || request.selected.front() < 0 ||
++        static_cast<size_t>(request.selected.front()) >= artists.size())
++      return false;
++
++    // A library or profile change during the dialog must never redirect a selection.
++    chosen = static_cast<size_t>(request.selected.front());
++    if (manager.GetActiveWindow() != window || manager.IsSwitchingProfile() ||
++        profileId() != profile || item->GetPath() != source || !IsVisible(*item))
++      return false;
++    const auto current = ReadLibraryArtists(*item);
++    if (std::ranges::find(current, artists[chosen]) == current.end())
++      return false;
++  }
++
++  const auto* music = manager.GetWindow<CGUIMediaWindow>(WINDOW_MUSIC_NAV);
++  if (!music || manager.IsSwitchingProfile())
++    return false;
++
++  const std::string path = StringUtils::Format("musicdb://artists/{}/", artists[chosen].id);
++  if (manager.GetActiveWindow() != WINDOW_MUSIC_NAV)
++    manager.ActivateWindow(WINDOW_MUSIC_NAV, {path, "return", "libraryartist"});
++  else if (music->CurrentDirectory().GetPath() != path)
++  {
++    CGUIMessage update(GUI_MSG_NOTIFY_ALL, WINDOW_MUSIC_NAV, 0, GUI_MSG_UPDATE);
++    update.SetStringParam(path);
++    manager.SendMessage(update, WINDOW_MUSIC_NAV);
++  }
++  return true;
++}
++
+ bool CMusicPlay::IsVisible(const CFileItem& item) const
+ {
+   return MUSIC_UTILS::IsItemPlayable(item);
+diff --git a/xbmc/music/ContextMenus.h b/xbmc/music/ContextMenus.h
+index 03b98f68a8840bb8ed512cb9d79d793c39ba1854..9dfd7ab01d75b4cea4c31be034a7516983c312b4 100644
+--- a/xbmc/music/ContextMenus.h
++++ b/xbmc/music/ContextMenus.h
+@@ -56,6 +56,20 @@ struct CMusicBrowse : CStaticContextMenuAction
+   bool Execute(const std::shared_ptr<CFileItem>& item) const override;
+ };
+ 
++struct CSongAlbum : CStaticContextMenuAction
++{
++  CSongAlbum() : CStaticContextMenuAction(20397) {} // Go to album
++  bool IsVisible(const CFileItem& item) const override;
++  bool Execute(const std::shared_ptr<CFileItem>& item) const override;
++};
++
++struct CLibraryArtist : CStaticContextMenuAction
++{
++  CLibraryArtist() : CStaticContextMenuAction(67447) {} // Go to artist
++  bool IsVisible(const CFileItem& item) const override;
++  bool Execute(const std::shared_ptr<CFileItem>& item) const override;
++};
++
+ struct CMusicPlay : CStaticContextMenuAction
+ {
+   CMusicPlay() : CStaticContextMenuAction(208) {} // Play
+diff --git a/xbmc/music/MusicDatabase.cpp b/xbmc/music/MusicDatabase.cpp
+index a2df631060b2f2dc5a1762be381c6d174fb9360e..0c302e76c2c9f016ac8ca1561ab9adf55de5d183 100644
+--- a/xbmc/music/MusicDatabase.cpp
++++ b/xbmc/music/MusicDatabase.cpp
+@@ -458,6 +458,10 @@ void CMusicDatabase::CreateAnalytics()
+ 
+ void CMusicDatabase::CreateRemovedLinkTriggers()
+ {
++  // Hades: a cleanup that is undone has them back already where the database undoes the dropping of
++  // them too (SQLite), and making them again threw out of it
++  m_pDS->exec("DROP TRIGGER IF EXISTS tgrDeleteSongArtist");
++  m_pDS->exec("DROP TRIGGER IF EXISTS tgrDeleteAlbumArtist");
+   // DELETE ON song_artist and album_artist tables need to be recreated after cleanup
+   m_pDS->exec("CREATE TRIGGER tgrDeleteSongArtist AFTER DELETE ON song_artist FOR EACH ROW BEGIN"
+               " INSERT INTO removed_link (idArtist, idMedia, idRole)"
+diff --git a/xbmc/music/windows/GUIWindowMusicNav.cpp b/xbmc/music/windows/GUIWindowMusicNav.cpp
+index e4e4b70841a4c6cb34b067d54c4dcd33dcfe60d0..53056a7487ef5b4be143bc3fe84c66c85f33bdc3 100644
+--- a/xbmc/music/windows/GUIWindowMusicNav.cpp
++++ b/xbmc/music/windows/GUIWindowMusicNav.cpp
+@@ -104,9 +104,25 @@ bool CGUIWindowMusicNav::OnMessage(CGUIMessage& message)
+       if (m_vecItems->GetPath() == "?" && message.GetStringParam().empty())
+         message.SetStringParam(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_MYMUSIC_DEFAULTLIBVIEW));
+ 
++      // Opening a song's album always starts there, even after visiting one of its discs.
++      const bool songAlbum =
++          message.GetNumStringParams() == 3 && message.GetStringParam(1) == "return" &&
++          message.GetStringParam(2) == "songalbum" &&
++          StringUtils::StartsWith(message.GetStringParam(0), "musicdb://albums/");
++      const bool libraryArtist =
++          message.GetNumStringParams() == 3 && message.GetStringParam(1) == "return" &&
++          message.GetStringParam(2) == "libraryartist" &&
++          StringUtils::StartsWith(message.GetStringParam(0), "musicdb://artists/");
++      if (songAlbum || libraryArtist)
++        m_startDirectory.clear();
++
+       if (!CGUIWindowMusicBase::OnMessage(message))
+         return false;
+ 
++      // The music directory can flatten the disc level. Back must return to the caller.
++      if (songAlbum && m_vecItems->GetPath() == message.GetStringParam(0) + "-2/")
++        m_startDirectory = m_vecItems->GetPath();
++
+       if (!message.GetStringParam(0).empty())
+       {
+         CURL url(message.GetStringParam(0));

@@ -88,13 +88,14 @@ int main()
             s.Describe(),
         s.l5Form == CDVEngineSettings::L5Form::PLACED && !s.levelOrder && !s.l254Zero && !s.l3Neutral &&
             !s.aviBt2020 && s.Automatic());
-  const int values[] = {0, 1, 2, 3, 4, -1};
+  const int values[] = {0, 1, 2, 3, 4, 5, 6, -1};
   const CDVEngineSettings::L5Form forms[] = {
       CDVEngineSettings::L5Form::PLACED, CDVEngineSettings::L5Form::AS_GIVEN, CDVEngineSettings::L5Form::NONE,
-      CDVEngineSettings::L5Form::UNMADE, CDVEngineSettings::L5Form::PLACED, CDVEngineSettings::L5Form::PLACED};
+      CDVEngineSettings::L5Form::UNMADE, CDVEngineSettings::L5Form::ZERO, CDVEngineSettings::L5Form::MEASURED,
+      CDVEngineSettings::L5Form::PLACED, CDVEngineSettings::L5Form::PLACED};
   bool all = true;
   std::string got;
-  for (int i = 0; i < 6; ++i)
+  for (int i = 0; i < 8; ++i)
   {
     CDVEngineSettings::Read r;
     r.l5Form = values[i];
@@ -102,9 +103,22 @@ int main()
     all = all && e.l5Form == forms[i];
     got += " " + std::to_string(static_cast<int>(e.l5Form));
   }
-  Check("the level 5 setting 0 1 2 3, and two values that are none of the options, read as:" + got +
-            " (want 0 1 2 3 0 0)",
+  Check("the level 5 setting 0 1 2 3 4 5, and two values that are none of the options, read as:" + got +
+            " (want 0 1 2 3 4 5 0 0)",
         all);
+  CDVEngineSettings::Read zero;
+  zero.l5Form = 4;
+  const auto full = CDVEngineSettings::Resolve(zero, none);
+  Check("zero offsets keep the block and leave the other choices alone",
+        full.l5Form == CDVEngineSettings::L5Form::ZERO && !full.Automatic() && !full.levelOrder &&
+            !full.l254Zero && !full.l3Neutral && !full.aviBt2020 &&
+            full.Describe().find("level 5 zero margins when sent") != std::string::npos);
+  CDVEngineSettings::Read measured;
+  measured.l5Form = 5;
+  const auto bars = CDVEngineSettings::Resolve(measured, none);
+  Check("the bars of a film without an active area: " + bars.Describe(),
+        bars.l5Form == CDVEngineSettings::L5Form::MEASURED && !bars.Automatic() &&
+            bars.Describe().find("level 5 Calculated by Hades, measured if the video has none,") != std::string::npos);
   CDVEngineSettings::Read licensed;
   licensed.l5Form = 2;
   licensed.levelOrder = true;
@@ -124,6 +138,21 @@ int main()
   Check("the blocks in the order of their level: " + v.Describe(),
         v.levelOrder && !v.Automatic() &&
             v.Describe().find("the blocks in the order of their level") != std::string::npos);
+
+  // (3.1) how the lift of the black falls: of a lift alone
+  CDVEngineSettings::Read lifted;
+  lifted.blackLift = 32;
+  lifted.blackLiftCurve = 1;
+  const auto even = CDVEngineSettings::Resolve(lifted, none);
+  lifted.blackLiftCurve = 2;
+  const auto other = CDVEngineSettings::Resolve(lifted, none);
+  lifted.blackLift = 0;
+  lifted.blackLiftCurve = 1;
+  const auto nothing = CDVEngineSettings::Resolve(lifted, none);
+  Check("the black lifted in a straight line: " + even.Describe(),
+        even.blackLift == 32 && even.blackLiftEven && !other.blackLiftEven && !s.blackLiftEven && nothing == s &&
+            even.Describe().find("by 32 codes, falling in a straight line (not") != std::string::npos &&
+            other.Describe().find("by 32 codes (not") != std::string::npos);
 
   std::printf("%d checks, %d failed\nDVFORM-TEST %s\n", checks, failures, failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

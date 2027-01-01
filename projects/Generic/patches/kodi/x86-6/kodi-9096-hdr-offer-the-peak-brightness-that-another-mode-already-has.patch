@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:50:49 +0000
+Subject: [PATCH] HDR: offer the peak brightness that another mode already has
+
+The peak of the display is kept apart for Low-Latency, for tone mapping
+v4.0 and for Dolby Vision mapped to HDR10. Whoever had set it in one and
+turned on another got 1000 nits there without a word. When such a mode
+is turned on in the settings and nobody has set its peak, Hades now asks
+whether to take the known one. If two are known and differ, it offers
+none.
+---
+ xbmc/settings/HadesProfilesKodi.cpp           | 117 ++++++++++++++----
+ xbmc/settings/HadesProfilesKodi.h             |   7 ++
+ .../windows/GUIWindowSettingsCategory.cpp     |  12 ++
+ .../windows/GUIWindowSettingsCategory.h       |   1 +
+ 4 files changed, 115 insertions(+), 22 deletions(-)
+
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 722ffaaf1ec13e4dad9a0cd34e6b4fc85784799a..c5b9a5accba3288d2a0cff45a14b1bec3057d6ce 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -47,6 +47,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <mutex>
+ #include <string>
+@@ -1610,6 +1611,62 @@ std::string PeakLabel(const CSettings& settings, const DisplayPeak& peak)
+   return SettingName(settings, peak.id);
+ }
+ 
++// Copy the saved cd/m², before any conversion to PQ. Leave each mode and its switches alone.
++void AskToCopy(const Editor& editor, const DisplayPeak& source, const DisplayPeak& target)
++{
++  CSettings& settings = *editor.settings;
++  const auto unchanged = [&]
++  {
++    return SavedPeak(settings, source.id) == source.nits &&
++           SavedPeak(settings, target.id) == target.nits &&
++           ValidFor(settings, target.id, source.nits);
++  };
++  if (!unchanged())
++  {
++    Tell(Text(60653), FileText(60805));
++    return;
++  }
++  const std::string message = StringUtils::Format(
++      FileText(60808), PeakLabel(settings, target), ValueName(settings, target.id, target.nits),
++      ValueName(settings, target.id, source.nits));
++  const auto answer = HELPERS::ShowYesNoDialogText(CVariant{FileText(60805)}, CVariant{message},
++                                                    CVariant{VideoLabel(222)}, CVariant{VideoLabel(115)});
++  if (answer != HELPERS::DialogResponse::CHOICE_YES || !editor.Current())
++    return;
++  const bool saved = unchanged() && settings.SetInt(target.id, source.nits);
++  if (editor.Current() && (!saved || settings.GetInt(target.id) != source.nits))
++    Tell(Text(60653), FileText(60805));
++}
++
++//! What turns on each mode that has a peak of its own
++struct PeakMode
++{
++  const char* on;
++  const char* peak;
++};
++constexpr std::array<PeakMode, 3> PEAK_MODES{{
++    {CSettings::SETTING_VIDEOSCREEN_HADESDVLLMANUAL, CSettings::SETTING_VIDEOSCREEN_HADESDVLLPEAK},
++    {CSettings::SETTING_VIDEOSCREEN_HADESDVCM40MANUAL, CSettings::SETTING_VIDEOSCREEN_HADESDVCM40PEAK},
++    {CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP, CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10PEAK},
++}};
++
++bool PeakInUse(const CSettings& settings, const PeakMode& mode)
++{
++  const auto setting = settings.GetSetting(mode.on);
++  if (!setting)
++    return false;
++  return setting->GetType() == SettingType::Boolean
++             ? std::static_pointer_cast<const CSettingBool>(setting)->GetValue()
++             : setting->GetType() == SettingType::Integer && settings.GetInt(mode.on) != 0;
++}
++
++//! A saved peak that somebody set, by hand or with a meter: not the one that the setting comes with
++std::optional<int> ChosenPeak(const CSettings& settings, const std::string& id)
++{
++  const auto setting = settings.GetSetting(id);
++  return setting && !setting->IsDefault() ? SavedPeak(settings, id) : std::nullopt;
++}
++
+ //! "Copy peak brightness", beside the settings that hold one
+ void CopyPeak()
+ {
+@@ -1642,32 +1699,43 @@ void CopyPeak()
+   const auto* source = choose(FileText(60806), nullptr);
+   if (!source)
+     return;
+-  const auto* target = choose(FileText(60807), source);
+-  if (!target)
++  if (const auto* target = choose(FileText(60807), source))
++    AskToCopy(editor, *source, *target);
++}
++
++void OfferPeakFor(const std::string& on)
++{
++  const Editor editor;
++  const auto mode = std::find_if(PEAK_MODES.begin(), PEAK_MODES.end(),
++                                 [&](const PeakMode& m) { return on == m.on; });
++  if (mode == PEAK_MODES.end() || !editor.Current() || !PeakInUse(*editor.settings, *mode))
++    return;
++  const CSettings& settings = *editor.settings;
++  const auto present = SavedPeak(settings, mode->peak);
++  if (!present || ChosenPeak(settings, mode->peak))
+     return;
+ 
+-  // Copy the saved cd/m², before any conversion to PQ. Leave each mode and its switches alone.
+-  const auto unchanged = [&]
++  // A mode in use goes before one that is off. Two that differ do not tell which one is right:
++  // then nothing is offered, and "Copy peak brightness" is there.
++  std::optional<DisplayPeak> known;
++  for (const bool inUse : {true, false})
+   {
+-    return SavedPeak(settings, source->id) == source->nits &&
+-           SavedPeak(settings, target->id) == target->nits &&
+-           ValidFor(settings, target->id, source->nits);
+-  };
+-  if (!unchanged())
+-  {
+-    Tell(Text(60653), FileText(60805));
+-    return;
++    for (const PeakMode& other : PEAK_MODES)
++    {
++      if (&other == &*mode || PeakInUse(settings, other) != inUse)
++        continue;
++      const auto nits = ChosenPeak(settings, other.peak);
++      if (!nits)
++        continue;
++      if (known && known->nits != *nits)
++        return;
++      known = DisplayPeak{other.peak, *nits};
++    }
++    if (known)
++      break;
+   }
+-  const std::string message = StringUtils::Format(
+-      FileText(60808), PeakLabel(settings, *target), ValueName(settings, target->id, target->nits),
+-      ValueName(settings, target->id, source->nits));
+-  const auto answer = HELPERS::ShowYesNoDialogText(CVariant{FileText(60805)}, CVariant{message},
+-                                                    CVariant{VideoLabel(222)}, CVariant{VideoLabel(115)});
+-  if (answer != HELPERS::DialogResponse::CHOICE_YES || !editor.Current())
+-    return;
+-  const bool saved = unchanged() && settings.SetInt(target->id, source->nits);
+-  if (editor.Current() && (!saved || settings.GetInt(target->id) != source->nits))
+-    Tell(Text(60653), FileText(60805));
++  if (known && known->nits != *present)
++    AskToCopy(editor, *known, {mode->peak, *present});
+ }
+ 
+ void Edit()
+@@ -2037,6 +2105,11 @@ void CProfilesSettings::OnSettingChanged(const std::shared_ptr<const CSetting>&
+     COMPARE::End("the profiles were changed");
+ }
+ 
++void OfferPeak(const std::string& on)
++{
++  OfferPeakFor(on);
++}
++
+ void CProfilesSettings::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
+ {
+   if (setting && setting->GetId() == SETTING_EDIT)
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index c19fd93488a670010df9d1e3046ff0b4756bf736..48834746bebb8a55faef85539a054c2a4694692a 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -39,6 +39,13 @@ constexpr const char* SETTING_TEXT = "videoscreen.hadesprofilestext";
+ //! One of the peak brightnesses of the display, copied to another setting that holds one (an action)
+ constexpr const char* SETTING_PEAK_COPY = "videoscreen.hadespeakcopy";
+ 
++/*!
++ * \brief A mode that maps to a peak of its own was turned on in the settings window: where nobody has set that
++ *        peak yet and another mode has the one of this display, offer it, and change it only if the answer is yes
++ * \param on the setting that was changed, any (the main thread, with no lock of that setting held)
++ */
++void OfferPeak(const std::string& on);
++
+ /*!
+  * \brief A file opens (VideoPlayer, before its streams): the profile chosen for it by hand before, if any,
+  *        is chosen for it again (CChosenMemory)
+diff --git a/xbmc/settings/windows/GUIWindowSettingsCategory.cpp b/xbmc/settings/windows/GUIWindowSettingsCategory.cpp
+index a8fbdeb984bc481ebb3b6720dee6111f1efd2248..f6bc85189b11d1dc21035fd89bc955d71d10a74c 100644
+--- a/xbmc/settings/windows/GUIWindowSettingsCategory.cpp
++++ b/xbmc/settings/windows/GUIWindowSettingsCategory.cpp
+@@ -21,6 +21,7 @@
+ #include "input/keymaps/keyboard/KeyIDs.h"
+ #include "messaging/helpers/DialogOKHelper.h"
+ #include "settings/DisplaySettings.h"
++#include "settings/HadesProfilesKodi.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/Setting.h"
+@@ -319,6 +320,17 @@ bool CGUIWindowSettingsCategory::ShowCategory(const CSettingCategory& category,
+   return false;
+ }
+ 
++void CGUIWindowSettingsCategory::OnClick(const BaseSettingControlPtr& pSettingControl)
++{
++  // Hades: a mode turned on here can take the peak brightness set in another one. Asked once the
++  // setting has been written: its callbacks run under its lock, which a phone may be waiting for.
++  const std::shared_ptr<CSetting> setting = pSettingControl->GetSetting();
++  const std::string before = setting ? setting->ToString() : std::string();
++  CGUIDialogSettingsManagerBase::OnClick(pSettingControl);
++  if (setting && setting->ToString() != before)
++    KODI::SETTINGS::PROFILES::OfferPeak(setting->GetId());
++}
++
+ int CGUIWindowSettingsCategory::GetSettingLevel() const
+ {
+   return (int)CViewStateSettings::GetInstance().GetSettingLevel();
+diff --git a/xbmc/settings/windows/GUIWindowSettingsCategory.h b/xbmc/settings/windows/GUIWindowSettingsCategory.h
+index 8330f0cc2b9dc7290ee0228d96b09a294fd310eb..96540cee25d378f651f32fde9523385ec9a07f0f 100644
+--- a/xbmc/settings/windows/GUIWindowSettingsCategory.h
++++ b/xbmc/settings/windows/GUIWindowSettingsCategory.h
+@@ -32,6 +32,7 @@ protected:
+   void OnWindowLoaded() override;
+ 
+   // implementation of CGUIDialogSettingsBase
++  void OnClick(const BaseSettingControlPtr& pSettingControl) override;
+   int GetSettingLevel() const override;
+   bool ShowCategory(const CSettingCategory& category, SettingLevel level) const override;
+   std::shared_ptr<CSettingSection> GetSection() override;

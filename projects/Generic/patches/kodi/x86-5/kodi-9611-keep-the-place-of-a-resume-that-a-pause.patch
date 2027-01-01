@@ -25,8 +25,8 @@ behind it, with up to 5 packets left out a second later. PCM on an
 output that cannot give back what it holds was 11 ms off. All of them
 are within 0.4 ms now, and nothing is left out.
 
-Fixes: c62f3da44950 ("ActiveAESink: a pause of passthrough gives back what it had not written")
-Fixes: 3c6e6833173b ("ActiveAE: a pause keeps decoded sound, none plays over a stopped picture")
+Fixes: 3562f2127e4d ("ActiveAESink: a pause of passthrough gives back what it had not written")
+Fixes: eca4fa738df6 ("ActiveAE: a pause keeps decoded sound, none plays over a stopped picture")
 ---
  .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 61 ++++++++++++-------
  .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  2 +-
@@ -36,10 +36,10 @@ Fixes: 3c6e6833173b ("ActiveAE: a pause keeps decoded sound, none plays over a s
  5 files changed, 75 insertions(+), 30 deletions(-)
 
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd70481f341 100644
+index 064647402c8fdd2ccad76d6795afb08fc111d65c..defd789e43c458823654f30145be00f3131bc680 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-@@ -2523,15 +2523,15 @@ void CActiveAE::FlushEngine(bool discardOutput)
+@@ -2518,15 +2518,15 @@ void CActiveAE::FlushEngine(bool discardOutput)
    m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM, discardOutput && flushed);
  }
  
@@ -60,7 +60,7 @@ index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd7
      reply->Release();
    }
    else
-@@ -2552,13 +2552,13 @@ bool CActiveAE::SinkHold(AEDelayStatus& device, std::deque<CSampleBuffer*>& unwr
+@@ -2547,13 +2547,13 @@ bool CActiveAE::SinkHold(AEDelayStatus& device, std::deque<CSampleBuffer*>& unwr
        m_extError = true;
      }
      CSampleBuffer* buffer = msg->data ? *reinterpret_cast<CSampleBuffer**>(msg->data) : nullptr;
@@ -76,7 +76,7 @@ index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd7
  }
  
  bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
-@@ -2602,9 +2602,9 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+@@ -2597,9 +2597,9 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
        state == CAESyncInfo::AESyncState::SYNC_MUTE && stream->m_syncError.GetSoFar(soFar);
  
    // what the sink had not written, then what the engine had for it after that, in this order
@@ -88,7 +88,7 @@ index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd7
    if (m_sinkBuffers)
    {
      for (auto* buffers : {&m_sinkBuffers->m_outputSamples, &m_sinkBuffers->m_inputSamples})
-@@ -2710,9 +2710,9 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+@@ -2705,9 +2705,9 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
    const auto now = std::chrono::steady_clock::now();
    const double clockMs = stream->m_pClock->GetClock();
    const double frozenMs = stream->ClockFrozenFor(now, clockMs).value_or(0.0);
@@ -100,7 +100,7 @@ index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd7
    hold.syncState = state;
    hold.averageLeft = averageLeft;
    if (measured)
-@@ -2725,10 +2725,16 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+@@ -2720,10 +2720,16 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
    const double scale{IsTrueHDPassthrough() ? TRUEHD_SYNC_ERROR_SCALE : 1.0};
    CLog::Log(LOGINFO,
              "ActiveAE - the passthrough stream ({}) is paused: {} packets ({:.0f} ms of sound) and "
@@ -121,7 +121,7 @@ index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd7
              state == CAESyncInfo::AESyncState::SYNC_INSYNC   ? "in sync"
              : state == CAESyncInfo::AESyncState::SYNC_ADJUST ? "being corrected"
                                                               : "being measured",
-@@ -2804,6 +2810,7 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+@@ -2799,6 +2805,7 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
    SinkResumeGap gap;
    gap.aheadMs = hold.heardMs - movedMs;
    gap.at = now;
@@ -129,7 +129,7 @@ index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd7
    m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::RESUMEGAP, &gap, sizeof(gap));
    // Nothing of the stream plays before that: the engine counts the sink to hold at least that much
    // until it says what it holds, or the measurements of the packets it sends now (all of them at
-@@ -3094,7 +3101,7 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+@@ -3089,7 +3096,7 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
        std::max(0.0, std::chrono::duration<double, std::milli>(held.at - stoppedAt).count());
    const double deviceMs = held.device.delay * 1000;
    hold.clockMs = clockMs;
@@ -138,7 +138,7 @@ index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd7
    hold.syncState = state;
    hold.averageLeft = averageLeft;
    if (measured)
-@@ -3106,14 +3113,21 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+@@ -3101,14 +3108,21 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
  
    CLog::Log(LOGINFO,
              "ActiveAE - the PCM stream is paused: {:.1f} ms of its sound that the output had not "
@@ -167,7 +167,7 @@ index 43e81a1765892b5de841cbd673c10a27e940bd3f..d8636d286d051b7f3d7cacb6901d1fd7
              state == CAESyncInfo::AESyncState::SYNC_INSYNC   ? "in sync"
              : state == CAESyncInfo::AESyncState::SYNC_ADJUST ? "being corrected"
                                                               : "being measured",
-@@ -3172,6 +3186,7 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+@@ -3167,6 +3181,7 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
    SinkResumeGap gap;
    gap.aheadMs = hold.heardMs - movedMs;
    gap.at = now;

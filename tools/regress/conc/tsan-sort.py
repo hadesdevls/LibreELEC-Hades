@@ -36,7 +36,102 @@ def player_item(text):
             re.search(r'CGUIListItem::GetProperty|CFileItem::operator=|CGUIListItem::operator=', text))
 
 
+def both_accesses(text, first, second):
+    # Do not match thread creation, mutex stacks or a mention further
+    # down the same stack. The two accesses must be in different stacks.
+    if not text.startswith('WARNING: ThreadSanitizer: data race'):
+        return False
+    accesses = [b for b in re.split(r'\n(?=  \S)', text)
+                if re.match(r'  (previous )?(atomic )?(read|write) of size ', b, re.I)]
+    return any(i != j and re.search(first, a) and re.search(second, b)
+               for i, a in enumerate(accesses) for j, b in enumerate(accesses))
+
+
+def stream_stats(text):
+    return both_accesses(text, r'CEngineStats::(Add|Remove)Stream\b',
+                         r'CEngineStats::(GetDelay|GetClockDelay|GetSyncInfo|GetCacheTime|SetFollowsClock|UpdateStream)\b')
+
+
+def hdr_output(text):
+    return both_accesses(text, r'::ResetOutputDepth\b',
+                         r'::(LookForHdrLock|HdrMoreBitsWentOut|LookForLinkAgain|RelinkDecide)\b')
+
+
+def closing_view(text):
+    return (text.startswith('WARNING: ThreadSanitizer: data race') and '::GetVideoRect(' in text and
+            re.search(r'CVideoPlayer::(AttachPlayedVideo|UpdateFileItemStreamDetails|NotifyVideoUpdate)\b', text))
+
+
+def stack_progress(text):
+    return both_accesses(text,
+                         r'CApplicationStackHelper::(GetPlayback|IsPlayingRegularStack|IsPlayingResolvedDiscStack)\b',
+                         r'CApplicationStackHelper::Clear\b')
+
+
+def fullscreen_video(text):
+    return both_accesses(text, r'CGraphicContext::SetFullScreenVideo\b',
+                         r'CGraphicContext::IsFullScreenVideo\b')
+
+
+def playback_state(text):
+    return (both_accesses(text, r'CVideoPlayer::(HasVideo|HasAudio)\b',
+                          r'CVideoPlayer::(OpenVideoStream|OpenAudioStream|CloseFile|CloseStream)\b') or
+            both_accesses(text, r'CVideoPlayer::CanSeek\b', r'::(Clear|Prepare|UpdateClosingItem)\b') or
+            both_accesses(text, r'CVideoPlayer::CloseFile\b', r'CVideoPlayer::PlayLoop\b'))
+
+
+def queue_size(text):
+    return both_accesses(text, r'CDVDMessageQueue::GetDataSize\b',
+                         r'CDVDMessageQueue::(Get|Put|Init|End|Flush)\b')
+
+
+def read_deadline(text):
+    return both_accesses(text, r'CDVDDemuxFFmpeg::Abort\b',
+                         r'CDVDDemuxFFmpeg::(Aborted|ReadInternal|InputReadBegins|InputReadEnded)\b')
+
+
+def timeline(text):
+    return both_accesses(text, r'::Get(Chapters|Cuts|EditList|SceneMarkers|Bookmarks)\b',
+                         r'::(SetChapters|SetCuts|SetEditList|SetSceneMarkers|SetBookmarks|Reset)\b')
+
+
+def subtitle_choice(text):
+    return both_accesses(text, r'CVideoPlayerVideo::(EnableSubtitle|SetSubtitleDelay|GetSubtitleDelay|IsSubtitleEnabled)\b',
+                         r'CVideoPlayer(Video)?::(EnableSubtitle|SetSubtitleDelay|DeliverFoundSubtitles)\b')
+
+
+def stream_index(text):
+    query = r'CApplicationPlayer::(ReadStream|ChangeStream|GetAudioStream|GetVideoStream|GetSubtitle|SetAudioStream|SetVideoStream|SetSubtitle|SetSubtitleVisible)\b'
+    return both_accesses(text, query, query) or both_accesses(
+        text, query, r'CApplicationPlayer::(OpenFile|InvalidateStreams|LetGoOfPlayer)\b')
+
+
+def renderer_settings(text):
+    return both_accesses(text, r'::(SetVideoSettings|SetViewMode|ApplyPendingSettings)\b',
+                         r'::(Render|RenderSinglePass|CheckVideoParameters|UpdateVideoFilter|RenderUpdate|DrawFrame)\b')
+
+
 RACES = [
+    ('audio-finish', lambda t: both_accesses(t, r'PAPlayer::(TakeOpensNoMore|ProcessStreams|OpenFile)\b',
+                                              r'PAPlayer::(IsPlaying|PlayLoop|ProcessStreams|OpenFile)\b')),
+    ('video-finish', lambda t: both_accesses(t, r'CVideoPlayer::CloseFile\b',
+                                              r'CVideoPlayer::(TakeOpensNoMore|OnExit|UpdateClosingItem)\b')),
+    ('stream-index', stream_index),
+    ('renderer-settings', renderer_settings),
+    ('renderer-flush', lambda t: both_accesses(t, r'CRenderManager::Flush\b',
+                                                r'CRenderManager::(DeleteRenderer|CreateRenderer)\b')),
+    ('render-gui', lambda t: both_accesses(t, r'CRenderManager::(FrameMove|WaitForBuffer)\b',
+                                            r'CRenderManager::(Configure|UnInit|PreInit|WaitForBuffer)\b')),
+    ('playback-state', playback_state),
+    ('queue-size', queue_size),
+    ('read-deadline', read_deadline),
+    ('timeline', timeline),
+    ('subtitle-choice', subtitle_choice),
+    ('closing-view', closing_view),
+    ('stack-progress', stack_progress),
+    ('fullscreen-video', fullscreen_video),
+    ('stream-stats', stream_stats),
+    ('hdr-output', hdr_output),
     # (race, test of the text of a report)
     ('playlist-dir', lambda t: re.search(r'CPlaylistDirectory::GetDirectory|XBMCAddon::xbmcvfs::listdir', t)),
     ('playlist-guiinfo', lambda t: re.search(r'(CVideoGUIInfo|CMusicGUIInfo)::GetPlaylistInfo', t)),
@@ -45,8 +140,41 @@ RACES = [
     ('player-destroy', lambda t: off_main(t, r'CVideoPlayer::~CVideoPlayer')),
     ('settings-logger', lambda t: re.search(r"Location is global '[^']*s_logger", t)),
 ]
+
+
+def changed_video():
+    return len(re.findall(r"^STEP open [0-9]+ .*'result': 'OK'", drive, re.M)) >= 2 and count_of('sub-m') > 0
+
+
+def sought_while_stopping():
+    # A scenario marker alone also appears for a skipped scenario.
+    return ('STEP hold-h ended True True' in drive.splitlines() and
+            'SKIP stop' not in drive.splitlines() and
+            count_of('hold-h') > 0 and count_of('seek-rpc') > 0 and
+            logged('CVideoPlayer::OnExit()') >= 48)
+
+
 # the scenario of each check, and what shows that the scenario did its work
 CHECKS = [
+    # Playback crosses scenario boundaries. Check every report in the run.
+    ('audio-finish', 'all', lambda: re.search(r"^STEP play .*'result': 'OK'", drive, re.M) and
+     re.search(r"^STEP stop .*'result': 'OK'", drive, re.M)),
+    ('video-finish', 'all', changed_video),
+    ('stream-index', 'all', changed_video),
+    ('renderer-settings', 'all', changed_video),
+    ('renderer-flush', 'all', changed_video),
+    ('render-gui', 'all', changed_video),
+    ('stream-stats', 'all', lambda: re.search(r"^STEP play .*'result': 'OK'", drive, re.M) and
+     re.search(r'^STEP chose (No art|Local art)', drive, re.M)),
+    ('closing-view', 'all', changed_video),
+    ('stack-progress', 'all', sought_while_stopping),
+    ('fullscreen-video', 'all', lambda: sought_while_stopping() and fullscreen_threads > 0),
+    ('hdr-output', 'all', changed_video),
+    ('playback-state', 'all', changed_video),
+    ('queue-size', 'all', changed_video),
+    ('read-deadline', 'all', changed_video),
+    ('timeline', 'all', changed_video),
+    ('subtitle-choice', 'all', changed_video),
     ('settings-logger', 'startup', lambda: 'CHECK kodi.bin in the guest WANTED' in drive),
     ('playlist-artjob', 'musicart', lambda: re.search(r'^STEP chose (No art|Local art)', drive, re.M)),
     ('playlist-guiinfo', 'musicart', lambda: count_of('loop-m') > 0),
@@ -72,12 +200,52 @@ def count_of(name):
     return int(m.group(1)) if m else 0
 
 
-LOG = ''
+LOG = current_log = ''
 for n in ('kodi.old.log.gz', 'kodi.log.gz'):
     try:
-        LOG += gzip.open(os.path.join(G, n), 'rt', errors='replace').read()
+        part = gzip.open(os.path.join(G, n), 'rt', errors='replace').read()
+        LOG += part
+        if n == 'kodi.log.gz':
+            current_log = part
     except OSError:
         pass
+
+
+def marked_openings():
+    # Each bound counts complete log lines before/after the stop loop.
+    # Only use the current log. A previous Kodi cannot supply the mark.
+    bounds = [line for line in drive.splitlines() if line.startswith('COUNT stop-log-lines')]
+    match = len(bounds) == 1 and re.fullmatch(r'COUNT stop-log-lines ([0-9]{1,10}) ([0-9]{1,10})', bounds[0])
+    if not match:
+        return 0
+    start, end = map(int, match.groups())
+    lines = current_log.split('\n')
+    if not 0 < start < end < len(lines):
+        return 0
+    # Match the whole thread id. Each opening, write and exit must be on
+    # that thread in this order, with no intervening exit or new stream.
+    opened, wrote, done = set(), set(), set()
+    for line in lines[start:end]:
+        event = re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} '
+                             r'T:([1-9][0-9]*) +info <general>: CVideoPlayer::(.+)', line)
+        if not event:
+            continue
+        tid, message = event.groups()
+        if message.startswith('OpenVideoStream - '):
+            opened.add(tid)
+            wrote.discard(tid)
+        elif re.fullmatch(r'OpenStream: m_bFullScreenVideo set pre-Configure, viewport [1-9][0-9]*x[1-9][0-9]*',
+                          message) and tid in opened:
+            wrote.add(tid)
+        elif message == 'OnExit()':
+            if tid in wrote:
+                done.add(tid)
+            opened.discard(tid)
+            wrote.discard(tid)
+    return len(done)
+
+
+fullscreen_threads = marked_openings()
 
 
 def logged(what):
@@ -94,11 +262,18 @@ def scenario_at(name, pos):
 
 table = collections.Counter()
 lines = []
+incomplete = []
 deaths = []  # (scenario, what)
 files = sorted(glob.glob(os.path.join(G, 'tsan', 'race.*')))
 for path in files:
     name = os.path.basename(path)
-    data = open(path, 'rb').read().decode('utf-8', 'replace')
+    raw = open(path, 'rb').read()
+    data = raw.decode('utf-8', 'replace')
+    # cq.py records byte counts. A missing or truncated report file must
+    # not turn a race into a passing run.
+    if marks and len(raw) < int(marks[-1][1].get(name, 0)):
+        incomplete.append(name + ': truncated report file')
+    before = len(lines)
     for m in re.finditer(r'={18}\n(WARNING: ThreadSanitizer: .*?)\n={18}', data, re.S):
         text = m.group(1)
         scenario = scenario_at(name, m.start())
@@ -110,6 +285,9 @@ for path in files:
             table[(scenario, r)] += 1
         lines.append('TSAN %-14s %-28s %s | %s' % (scenario, ','.join(races), summary[:160],
                                                    ' < '.join(f.split('(')[0] for f in frames[:4])[:200]))
+    if not (len(lines) - before == len(re.findall(r'^WARNING: ThreadSanitizer:', data, re.M)) ==
+            len(re.findall(r'^SUMMARY: ThreadSanitizer:', data, re.M))):
+        incomplete.append(name + ': incomplete report')
     for m in re.finditer(r'==\d+==ERROR: ThreadSanitizer: ([^\n]*)', data):
         deaths.append((scenario_at(name, m.start()), '%s: %s' % (name, m.group(1)[:120])))
 # a Kodi started again (another report file) after one that died without a word of ThreadSanitizer
@@ -117,6 +295,10 @@ first = {}
 for sname, sizes in marks:
     for f in sizes:
         first.setdefault(f, sname)
+if not marks or marks[-1][0] != 'end':
+    incomplete.append('missing final mark')
+for missing in sorted(set(first) - {os.path.basename(f) for f in files}):
+    incomplete.append(missing + ': missing report file')
 order = sorted(first, key=lambda f: [s for s, _ in marks].index(first[f]))
 for f in order[1:]:
     if not any(first[f] == s for s, _ in deaths):
@@ -131,19 +313,27 @@ for s, what in deaths:
 print('== the player let go of while another thread held it: %d kept and destroyed later (%d), %d renderer timeouts'
       % (logged('another thread still holds the player'), logged('let go of by the other thread: destroyed'),
          logged('timed out waiting for renderer to uninit')))
-ok = True
+for failure in incomplete:
+    print('== Incomplete ThreadSanitizer evidence: ' + failure)
+ok = not incomplete
 for race, scenario, ran in CHECKS:
-    n = table[(scenario, race)]
+    n = sum(k for (s, r), k in table.items() if r == race) if scenario == 'all' else table[(scenario, race)]
     timeouts = logged('timed out waiting for renderer to uninit') if race == 'player-destroy' else 0
-    died = [w for s, w in deaths if s == scenario]
+    if race == 'renderer-flush':
+        timeouts = logged('timed out waiting for renderer to flush')
+    died = [w for s, w in deaths if scenario == 'all' or s == scenario]
     if n or timeouts or died:
         verdict = 'FAILED'
-    elif not ran():
+    elif incomplete or not ran():
         verdict = 'NOT-RUN'
     else:
         verdict = 'PASSED'
     ok = ok and verdict == 'PASSED'
     detail = '%d report(s)' % n
+    if race == 'fullscreen-video':
+        detail += ', %d opening thread(s) logged the full-screen write during stops' % fullscreen_threads
+    if race == 'renderer-flush':
+        detail += ', %d flush timeout(s)' % timeouts
     if race == 'player-destroy':
         detail += ', %d renderer timeout(s), %d player(s) kept for the application thread' % (
             timeouts, logged('another thread still holds the player'))

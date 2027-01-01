@@ -47,6 +47,9 @@ for suffix in ('dvllpeak', 'dvcm40peak', 'dvhdr10peak', 'hdr10limit', 'dvsdrwhit
         raise SystemExit(f"Check the peak brightness scale of {key}")
     low, high, step = scale
     levels.append(f'      Level{{"{key}", {low}, {high}, {step}, {int(setting.findtext("default"))}}}')
+for key in ('dvllmanual', 'dvcm40manual', 'dvhdr10map'):
+    line, = [line for line in definitions.splitlines() if f'"videoscreen.hades{key}"' in line]
+    constants.append(line)
 insert('BRIGHTNESS_KEYS', '\n'.join(constants))
 insert('BRIGHTNESS_LEVELS', ',\n'.join(levels))
 insert('VALIDATION', part(pk, 'std::optional<int> CurrentOf(', '\n} // namespace\n\nstatic void DecideProfile('))

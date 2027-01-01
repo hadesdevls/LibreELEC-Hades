@@ -10,6 +10,7 @@
 // is there for atempo: it joins its pieces where they fit best, up to half a window (21 ms) from where
 // the tempo puts them, which a level alone would hide.
 #include "engine.h"
+#include "cores/AudioEngine/Encoders/AEEncoderFFmpeg.h"
 
 #include <algorithm>
 #include <cmath>
@@ -132,12 +133,15 @@ public:
     : m_stream(stream), m_planar(planar), m_channels(channels), m_pattern(pattern)
   {
     m_segments.emplace_back(0, pts);
+    if (!m_stream)
+      return; // nothing to give
     m_thread = std::thread([this] { Loop(); });
   }
   ~Feeder()
   {
     m_stop = true;
-    m_thread.join();
+    if (m_thread.joinable())
+      m_thread.join();
   }
   // the pts after the last frame given, and with no more of them given until the lock is gone
   double Next(std::unique_lock<std::mutex>& hold)
@@ -153,6 +157,12 @@ public:
       if (i->first <= frame + 1)
         s = i;
     return s->second + (frame - s->first) * 1000.0 / RATE;
+  }
+  // the same for what was given after the last seek, of a frame that is known by its place in a second alone
+  double PtsInSecondOf(double frame)
+  {
+    std::lock_guard<std::mutex> l(m_lock);
+    return m_segments.back().second + (frame - m_segments.back().first) * 1000.0 / RATE;
   }
   // the player lets go of the sound that it gave, and goes on from another time of the film
   void Seek(double pts)
@@ -221,6 +231,7 @@ struct Sounded
 struct Played
 {
   std::vector<Sounded> heard;
+  double firstAt = 0, lastAt = 0; // from when to when there is sound, as finely as it is read (ReadDolby())
   double longestSilentMs = 0; // without sound of the stream, between its first frame and its last one
   double First() const { return heard.empty() ? 1e9 : heard.front().at; }
 };
@@ -273,7 +284,7 @@ Played ReadDolby(Feeder& feeder, SpeedClock& clock, double from, double to)
   AVPacket* packet = av_packet_alloc();
   AVFrame* f = av_frame_alloc();
   Played r;
-  double soundedTo = 0;
+  double soundedTo = 0, next = 0;
   // the bytes that the device was given, and when each piece of them plays
   std::vector<uint8_t> bytes;
   std::vector<std::pair<size_t, double>> times;
@@ -296,14 +307,17 @@ Played ReadDolby(Feeder& feeder, SpeedClock& clock, double from, double to)
       packet->data[b] = bytes[i + 9 + b], packet->data[b + 1] = bytes[i + 8 + b];
     auto piece = std::prev(std::upper_bound(times.begin(), times.end(), std::pair(i, 1e18)));
     const double at = piece->second + (i - piece->first) / 4 * 1000.0 / RATE;
+    // (after a hole nothing is left of the frame before it)
+    if (at > next + 1)
+      avcodec_flush_buffers(c);
+    next = at + 1536 * 1000.0 / RATE;
     if (avcodec_send_packet(c, packet) >= 0)
       while (avcodec_receive_frame(c, f) >= 0)
       {
         constexpr int STEP = RATE / 200;
         for (int s = 0; s + STEP <= f->nb_samples; s += STEP)
         {
-          // (the decoder gives a sample 256 after the encoder took it)
-          const double plays = at + (s + STEP / 2.0 - 256) * 1000.0 / RATE;
+          const double plays = at + (s + STEP / 2.0) * 1000.0 / RATE;
           double left = 0, right = 0, centre = 0;
           for (int k = s; k < s + STEP; ++k)
           {
@@ -317,11 +331,14 @@ Played ReadDolby(Feeder& feeder, SpeedClock& clock, double from, double to)
           if (!r.heard.empty())
             r.longestSilentMs = std::max(r.longestSilentMs, plays - soundedTo - 1000.0 * STEP / RATE);
           soundedTo = plays;
+          if (r.firstAt == 0)
+            r.firstAt = plays - 500.0 * STEP / RATE;
+          r.lastAt = plays + 500.0 * STEP / RATE;
           const double level = std::sqrt(left / right);
           if (std::fabs(std::fabs(level - std::sqrt(centre / right)) - 0.5) > 0.01)
             continue;
           // the frame of that level that is nearest to where the picture is
-          r.heard.push_back({plays, 0, std::remainder(feeder.PtsOf(level * RATE) - clock.At(plays), 1000.0)});
+          r.heard.push_back({plays, 0, std::remainder(feeder.PtsInSecondOf(level * RATE) - clock.At(plays), 1000.0)});
         }
         av_frame_unref(f);
       }
@@ -397,8 +414,8 @@ struct EngineSpeed : EngineTest
     m_feeder = std::make_unique<Feeder>(m_stream.get(), 10000, planar, surround ? 6 : 2, surround ? Ramp : Numbered);
   }
   // as VideoPlayer starts a video once the sound is cached (CVideoPlayer, SYNC_STARTING): its clock at
-  // the pts after the last frame given, less the delay that the stream tells
-  void Start(double sinkBusyMs = 0, double engineHeldMs = 0)
+  // the pts after the last frame given, less the delay that the stream tells (and lateMs on, which it does not)
+  void Start(double sinkBusyMs = 0, double engineHeldMs = 0, double lateMs = 0)
   {
     ASSERT_TRUE(WaitFor([&] { return m_stream->GetCacheTime() >= 0.75 * m_stream->GetCacheTotal(); }, 3000));
     if (sinkBusyMs > 0)
@@ -408,7 +425,7 @@ struct EngineSpeed : EngineTest
     std::optional<EngineHeld> held;
     if (engineHeldMs > 0)
       held.emplace(*m_ae);
-    m_clock->Start(next - StartDelay(m_stream.get()) * 1000);
+    m_clock->Start(next - StartDelay(m_stream.get()) * 1000 + lateMs);
     m_stream->Resume();
     m_startedAt = NowMs();
     if (held)
@@ -619,8 +636,11 @@ TEST_F(EngineSpeed, CorrectionsByTheTempoAloneDoNotAddUp)
   Start();
   PlaysInSync(6000);
 }
-// decoded sound encoded again for the receiver
-struct EncodedToDolby : EngineSpeed, testing::WithParamInterface<double>
+// decoded sound encoded again for the receiver, in frames of 32 ms: it is as near the picture as decoded
+// sound is, at each start, seek and pause (Kodi put it right by whole frames, so up to 16 ms off, another
+// amount each time, and did not count the 256 samples, 5.3 ms, that the encoder puts before the sound)
+constexpr double DOLBY_IN_SYNC = 3 * SLOWER;
+struct EncodedToDolby : EngineSpeed
 {
   void SetUp() override
   {
@@ -637,7 +657,10 @@ struct EncodedToDolby : EngineSpeed, testing::WithParamInterface<double>
     EngineSpeed::TearDown();
   }
 };
-TEST_P(EncodedToDolby, StartsWhereThePictureIs)
+struct EncodedToDolbyAt : EncodedToDolby, testing::WithParamInterface<double>
+{
+};
+TEST_P(EncodedToDolbyAt, StartsWhereThePictureIs)
 {
   Make(GetParam(), true, true);
   Start();
@@ -645,13 +668,119 @@ TEST_P(EncodedToDolby, StartsWhereThePictureIs)
   const Played p = ReadDolby(*m_feeder, *m_clock, m_startedAt + 5, NowMs());
   Say(p, m_startedAt);
   EXPECT_LE(p.First() - m_startedAt, 500);
-  // (what goes to the encoder waits for a whole packet of 32 ms: now and then a start is one of them late, 48 ms
-  // of the film at 1.5, and what is less than 50 ms the engine leaves to the tempo, which takes some seconds)
   EXPECT_LE(Errors(p, m_startedAt).Worst(), GetParam() == 1.0 ? IN_SYNC : 50 * SLOWER);
-  EXPECT_LE(Errors(p, m_startedAt + 2000).Worst(), 35);
+  EXPECT_LE(Errors(p, m_startedAt + 2000).Worst(), GetParam() == 1.0 ? DOLBY_IN_SYNC : 35);
   EXPECT_LE(p.longestSilentMs, 10);
 }
-INSTANTIATE_TEST_SUITE_P(Speeds, EncodedToDolby, testing::Values(1.0, 1.5));
+INSTANTIATE_TEST_SUITE_P(Speeds, EncodedToDolbyAt, testing::Values(1.0, 1.5));
+// each start and each resume is somewhere else in the frame of the encoder
+TEST_F(EncodedToDolby, EachSeekIsInItsPlace)
+{
+  Make(1.0, true, true);
+  for (int i = 0; i < 6; ++i)
+  {
+    if (i > 0)
+    {
+      m_clock->Run(false);
+      m_feeder->Seek(20000 + i * 5007.0);
+    }
+    Start();
+    std::this_thread::sleep_for(1500ms);
+    const Played p = ReadDolby(*m_feeder, *m_clock, m_startedAt + 5, NowMs());
+    Say(p, m_startedAt);
+    EXPECT_LE(Errors(p, m_startedAt).Worst(), DOLBY_IN_SYNC);
+    EXPECT_LE(p.longestSilentMs, 10);
+  }
+}
+// a sound that starts late leaves out what is past, to the sample too
+TEST_F(EncodedToDolby, ALateStartIsInItsPlace)
+{
+  Make(1.0, true, true);
+  Start(0, 0, 395.2); // (12 frames of the encoder and a third of one)
+  std::this_thread::sleep_for(1500ms);
+  const Played p = ReadDolby(*m_feeder, *m_clock, m_startedAt + 5, NowMs());
+  Say(p, m_startedAt + 700);
+  EXPECT_LE(Errors(p, m_startedAt + 700).Worst(), DOLBY_IN_SYNC);
+}
+// (without "Sync playback to display": with it, less than 200 ms is left to the resampler here as it is in
+// decoded sound)
+TEST_F(EncodedToDolby, EachResumeIsInItsPlace)
+{
+  Make(1.0, true, true);
+  m_stream->SetResampleMode(0);
+  Start();
+  std::this_thread::sleep_for(1500ms);
+  for (int i = 0; i < 6; ++i)
+  {
+    m_clock->Run(false);
+    m_stream->Pause();
+    std::this_thread::sleep_for(std::chrono::milliseconds(120 + 37 * i));
+    m_clock->Run(true);
+    m_stream->Resume();
+    const double resumed = NowMs();
+    std::this_thread::sleep_for(1700ms);
+    const Played p = ReadDolby(*m_feeder, *m_clock, resumed + 5, NowMs());
+    Say(p, resumed + 1000);
+    EXPECT_LE(Errors(p, resumed + 1000).Worst(), DOLBY_IN_SYNC);
+  }
+}
+// the encoder says what it puts before the sound, in both formats
+TEST_F(EncodedToDolby, TheEncoderSaysItsDelay)
+{
+  for (const auto type : {CAEStreamInfo::STREAM_TYPE_AC3, CAEStreamInfo::STREAM_TYPE_EAC3})
+  {
+    AEAudioFormat f;
+    f.m_dataFormat = AE_FMT_RAW;
+    f.m_sampleRate = RATE;
+    f.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_5_1);
+    f.m_streamInfo.m_type = type;
+    CAEEncoderFFmpeg encoder;
+    ASSERT_TRUE(encoder.Initialize(f, true));
+    EXPECT_EQ(1536u, encoder.GetFrames());
+    EXPECT_NEAR(256.0 / RATE, encoder.GetDelay(0), 1e-9);
+  }
+}
+// The end of a program does not fill the last frame of the encoder: it goes out with silence after it. A
+// program of ms, and what of it is heard.
+struct EncodedToDolbyEnds : EncodedToDolby, testing::WithParamInterface<int>
+{
+};
+TEST_P(EncodedToDolbyEnds, NothingOfItsEndIsLost)
+{
+  const long frames = GetParam() * RATE / 1000;
+  AEAudioFormat f;
+  f.m_dataFormat = AE_FMT_FLOAT;
+  f.m_sampleRate = RATE;
+  f.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_5_1);
+  m_stream = m_ae->MakeStream(f);
+  ASSERT_TRUE(m_stream);
+  std::vector<float> pcm(480 * 6);
+  for (long n = 0; n < frames;)
+  {
+    if (m_stream->GetSpace() < pcm.size() * sizeof(float))
+    {
+      std::this_thread::sleep_for(2ms);
+      continue;
+    }
+    for (int i = 0; i < 480; ++i)
+      Ramp(n + i, pcm.data() + i * 6);
+    const uint8_t* planes[1] = {reinterpret_cast<const uint8_t*>(pcm.data())};
+    const unsigned int given = m_stream->AddData(planes, 0, static_cast<unsigned int>(std::min(480L, frames - n)), nullptr);
+    n += given;
+  }
+  m_stream->Drain(true);
+  m_stream.reset();
+  std::this_thread::sleep_for(300ms);
+  SpeedClock clock;
+  clock.Start(0);
+  Feeder none(nullptr, 0, false, 0, nullptr);
+  const Played p = ReadDolby(none, clock, 0, 1e18);
+  ASSERT_FALSE(p.heard.empty());
+  printf("  %.1f ms of %d heard\n", p.lastAt - p.firstAt, GetParam());
+  EXPECT_GE(p.lastAt - p.firstAt, GetParam() - 1);
+  EXPECT_LE(p.lastAt - p.firstAt, GetParam() + 10);
+}
+INSTANTIATE_TEST_SUITE_P(Lengths, EncodedToDolbyEnds, testing::Values(500, 510, 520, 530));
 
 // The speed changed while the video plays. What is in the buffers plays at the old speed, so the sound is
 // off by some hundreds of ms at first: it is back with the picture after settles, for good, and on the way

@@ -297,6 +297,51 @@ int main()
     Need(alike, "a setting is said to be for a video exactly where a value of it changes the upscaler");
   }
 
+  // The renderer can configure 50 or 59.94 even when the decoder outputs only one picture per frame.
+  {
+    U::CPlayingPicture playing;
+    const U::Settings settings{U::FSRCNNX16, U::RAVU, U::SAME_AS_OTHERS, U::OFF};
+    playing.Begin(1);
+    Need(!playing.Ready(1) && !playing.Get(1).Ready(), "wait for the first configured picture");
+    for (const float fps : {50.0f, 59.94f})
+    {
+      playing.Configured({1, 1920, 1080, fps, false});
+      const auto picture = playing.Get(1);
+      Need(playing.Ready(1) && picture.Ready() && picture.fps == fps, "the rate used by the renderer");
+      Chose(settings, picture.width, picture.height, picture.animation, picture.fps, U::OFF, U::From::FAST,
+            "half-rate deinterlacing, fast scaling explicitly off");
+      const auto applies = [&](U::From which, const U::Settings& choices)
+      {
+        return U::IsFor(which, choices, picture.width, picture.height, picture.animation, picture.fps);
+      };
+      Need(applies(U::From::FAST, settings) && !applies(U::From::HD, settings),
+           "the browser offers the fast setting for the same picture");
+      Need(applies(U::From::FAST, same) && applies(U::From::HD, same),
+           "when fast inherits, the browser can edit either setting");
+      playing.Configured({1, 1920, 1080, fps / 2, false});
+      const auto film = playing.Get(1);
+      Need(!picture.SameControls(film), "a rate correction that changes the controls refreshes the page");
+      Chose(settings, film.width, film.height, film.animation, film.fps, U::FSRCNNX16, U::From::HD,
+            "progressive video or reconstructed film at its own rate");
+    }
+    const auto last = playing.Get(1);
+    Need(last.SameControls({1, 1920, 800, 31.0f, false}) &&
+             !last.SameControls({1, 1920, 800, 31.01f, false}) &&
+             !last.SameControls({1, 1280, 720, 25, false}) &&
+             !last.SameControls({1, 1920, 1080, 25, true}),
+         "only changes of video or category affect the controls");
+    playing.Begin(2);
+    playing.Configured({1, 1920, 1080, 60, false});
+    Need(!playing.Ready(1) && !playing.Ready(2) && !playing.Get(1).Ready() &&
+             !playing.Get(2).Ready(), "a late picture cannot cross into another video");
+    playing.Configured({2, 720, 576, 0, true});
+    const auto cartoon = playing.Get(2);
+    Need(playing.Ready(2) && cartoon.animation && cartoon.fps == 0 && !last.SameControls(cartoon),
+         "a reused renderer starts with the new video, including unknown frame rate and animation");
+    Chose({U::FSRCNNX16, U::RAVU, U::ARTCNN, U::OFF}, cartoon.width, cartoon.height, cartoon.animation,
+          cartoon.fps, U::ARTCNN, U::From::ANIME, "animation still takes precedence");
+  }
+
   // the genres of animation
   Need(U::IsAnimation({"Drama", "Animation"}), "Animation among other genres");
   Need(U::IsAnimation({" anime "}), "anime with spaces and without case");

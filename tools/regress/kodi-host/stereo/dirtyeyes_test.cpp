@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -37,6 +38,61 @@ void check(bool ok, const std::string& what)
   {
     ++failures;
     std::printf("FAIL: %s\n", what.c_str());
+  }
+}
+
+// Distinct sentinels let the test tell the two paths apart even on headers that alias them.
+#define EGL_BUFFER_AGE_KHR 1
+#define EGL_BUFFER_AGE_EXT 2
+constexpr int EGL_TRUE = 1;
+using EGLint = int;
+struct CEGLContextUtils
+{
+  bool m_partialUpdateSupport{false}, m_bufferAgeSupport{false};
+  int m_eglDisplay{}, m_eglSurface{};
+  int calls{}, attributeSeen{}, value{};
+  bool success{true};
+
+  int eglQuerySurface(int, int, int attribute, int* result)
+  {
+    ++calls;
+    attributeSeen = attribute;
+    *result = value; // leave a plausible but unusable age even on failure
+    return success;
+  }
+  int GetBufferAge();
+};
+#include "egl_age.inc"
+
+void TestAge()
+{
+  CEGLContextUtils context;
+  check(context.GetBufferAge() == 2 && context.calls == 0, "no age extension keeps the default");
+  for (int extensions : {1, 2, 3})
+  {
+    context.m_partialUpdateSupport = extensions & 1;
+    context.m_bufferAgeSupport = extensions & 2;
+    const int wanted = context.m_partialUpdateSupport ? EGL_BUFFER_AGE_KHR : EGL_BUFFER_AGE_EXT;
+    const std::string path = "age, extension mask " + std::to_string(extensions);
+    for (int value : {0, 1, 2, 10, 11})
+    {
+      context.value = value;
+      const int calls = context.calls;
+      check(context.GetBufferAge() == value && context.attributeSeen == wanted &&
+                context.calls == calls + 1,
+            path + " preserves " + std::to_string(value));
+    }
+    context.value = 2;
+    context.success = false;
+    const int calls = context.calls;
+    check(context.GetBufferAge() == 0 && context.calls == calls + 1,
+          path + " discards a failed query");
+    context.success = true;
+    check(context.GetBufferAge() == 2, path + " queries again on the next frame");
+    context.value = -1;
+    check(context.GetBufferAge() == 0, path + " refuses a negative age");
+    context.value = std::numeric_limits<int>::max();
+    check(context.GetBufferAge() == 0, path + " leaves room to age by one frame");
   }
 }
 
@@ -148,6 +204,7 @@ std::string Read(const std::string& path)
 
 int main()
 {
+  TestAge();
   check(A::StartsFrame(RenderStereoView::OFF) && A::StartsFrame(RenderStereoView::LEFT) &&
             !A::StartsFrame(RenderStereoView::RIGHT),
         "StartsFrame(): without 3D and the left eye start a frame, the right eye does not");
@@ -165,14 +222,18 @@ int main()
       }
   const std::string src = Read(std::string(KODI_TREE) + "/xbmc/guilib/GUIWindowManager.cpp");
   const size_t at = src.find("bool CGUIWindowManager::Render()");
-  const std::string body = at == std::string::npos ? "" : src.substr(at, 2500);
+  const std::string body = at == std::string::npos ? "" : src.substr(at, src.find("\n}\n", at) - at);
   const size_t starts = body.find("if (KODI::GUILIB::DIRTY_REGION_AGING::StartsFrame(\n"
                                   "          CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView()))\n  {");
   const size_t clean = body.find("      m_tracker.CleanMarkedRegions(");
-  const size_t reset = body.find("    m_presentedFrame = false;\n  }");
+  // (3.1: ... and takes there what was marked since the frame before, once for both eyes: DirtyRegionTracker.h)
+  const size_t reset = body.find("    m_presentedFrame = false;\n    m_changed = m_tracker.TakeFresh();");
+  const size_t ends = body.find("\n  }\n", reset);
   const size_t dirty = body.find("m_tracker.GetDirtyRegions(bufferAge + 1)");
   check(starts != std::string::npos && clean != std::string::npos && reset != std::string::npos &&
-            starts < clean && clean < reset && reset < dirty && body.find("\n  m_presentedFrame = false;\n") == std::string::npos,
+            starts < clean && clean < reset && ends < dirty && body.find("\n  }\n", starts) == ends &&
+            body.find("TakeFresh", ends) == std::string::npos &&
+            body.find("\n  m_presentedFrame = false;\n") == std::string::npos,
         "GUIWindowManager.cpp: Render() ages the regions and forgets the presented frame only in a call that starts a "
         "frame, before it asks for them");
   std::printf("%d checks\n%d failed\n", checks, failures);

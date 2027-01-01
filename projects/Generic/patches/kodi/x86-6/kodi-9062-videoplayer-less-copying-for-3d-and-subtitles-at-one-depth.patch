@@ -1,0 +1,1116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:16:49 +0000
+Subject: [PATCH] VideoPlayer: less copying for 3D, and subtitles at one depth
+
+The two views of a 4K profile 20 video that the processor decodes were
+put side by side and split again for each picture. Where the output is
+side by side in SDR, each now goes straight to its texture. If that
+fails, the frame is drawn from the packed picture as before.
+
+Two copies of a subtitle that are apart by part of a pixel are taken as
+the two eyes. Side by side with the 3D output of Kodi off, they keep
+their depth when the size of the subtitles changes.
+---
+ xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h  |   1 +
+ .../DVDCodecs/Overlay/DVDOverlay.h            |   3 +
+ .../Overlay/DVDOverlayCodecFFmpeg.cpp         |  22 +-
+ .../Overlay/DVDOverlayCodecFFmpegUtils.cpp    | 114 ++++++++-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  14 +-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   6 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 111 +++++++-
+ .../VideoRenderers/LinuxRendererGLES.h        |   2 +
+ .../VideoRenderers/OverlayRenderer.cpp        |   6 +-
+ .../VideoRenderers/OverlayRenderer.h          |   1 +
+ .../VideoRenderers/OverlayRendererGLES.cpp    |  18 +-
+ .../VideoRenderers/OverlayRendererUtil.cpp    |  34 ++-
+ .../VideoRenderers/OverlayRendererUtil.h      |   3 +-
+ .../VideoRenderers/StereoEyeUploadGLES.h      | 238 ++++++++++++++++++
+ .../test/TestOverlayRendererUtil.cpp          |  52 ++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   4 +
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   9 +
+ xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp |  71 ++++--
+ 18 files changed, 641 insertions(+), 68 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h
+
+diff --git a/xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h b/xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h
+index 264152d14a40e66315a93842f8d0599032734800..0decbf14c169e0580418e08ff9e7478fd5bd422f 100644
+--- a/xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h
++++ b/xbmc/cores/VideoPlayer/Buffers/VideoBuffer.h
+@@ -45,6 +45,7 @@ struct VideoHalves
+   int stride[2][YuvImage::MAX_PLANES]{};
+   unsigned int width{0}; //!< of one half, in pixels
+   unsigned int height{0};
++  bool profile20{false}; //!< Hades: two progressive MV-HEVC views of profile 20, compatibility 0
+ };
+ 
+ //-----------------------------------------------------------------------------
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+index 539b6486512197d6a296ee1438206c7cf8ee3ea5..f702c77312786c0e4f3f91cc0edda62cf55e455c 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+@@ -67,6 +67,7 @@ public:
+     m_setForcedMargins = src.m_setForcedMargins;
+     m_discMenu = src.m_discMenu;
+     m_stereoView = src.m_stereoView;
++    m_halfOfPair = src.m_halfOfPair;
+     m_isBitmapSubtitle = src.m_isBitmapSubtitle;
+     m_subtitleStream = src.m_subtitleStream;
+     m_fileTime = src.m_fileTime;
+@@ -179,6 +180,8 @@ public:
+   bool replace; // replace by next nomatter what stoptime it has
+   unsigned long m_textureid;
+   DVDOverlayStereoView m_stereoView;
++  //! Hades: one of the two copies of a side-by-side subtitle, each shown where the file has it
++  bool m_halfOfPair{false};
+ 
+ protected:
+   DVDOverlayType m_type;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpeg.cpp
+index d82be86a059c102b2392a35b480d2a40c0092c02..94568b9a0a6089dd2138071ffa249cf04857142b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpeg.cpp
+@@ -33,7 +33,8 @@ namespace
+ {
+ std::shared_ptr<CDVDOverlayImage> CropStereoView(const CDVDOverlayImage& source,
+                                                  BitmapStereoLayout layout,
+-                                                 DVDOverlayStereoView view)
++                                                 DVDOverlayStereoView view,
++                                                 bool eyes)
+ {
+   BitmapSubtitle bitmap;
+   bitmap.x = source.x;
+@@ -49,6 +50,14 @@ std::shared_ptr<CDVDOverlayImage> CropStereoView(const CDVDOverlayImage& source,
+ 
+   auto cropped = std::make_shared<CDVDOverlayImage>(source, crop.packedX, crop.packedY, crop.width,
+                                                     crop.height);
++  if (!eyes)
++  {
++    // (Hades: in its half of the picture, which both eyes are given whole)
++    cropped->x = crop.packedX;
++    cropped->y = crop.packedY;
++    cropped->m_halfOfPair = true;
++    return cropped;
++  }
+   cropped->x = crop.x;
+   cropped->y = crop.y;
+   cropped->source_width = crop.sourceWidth;
+@@ -374,7 +383,12 @@ std::shared_ptr<CDVDOverlay> CDVDOverlayCodecFFmpeg::GetOverlay()
+         GetBitmapStereoLayout(CServiceBroker::GetDataCacheCore().GetVideoStereoMode());
+     const RenderStereoMode renderMode =
+         CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode();
+-    if (IsStereoscopicOutputMode(renderMode) && layout != BitmapStereoLayout::MONO &&
++    // Hades: a picture that is shown as the file has it, for a display that is set to 3D by hand:
++    // its subtitle side by side is two copies too, or a change of its size moves them apart, each
++    // eye's to another place. (Top and bottom, the two together are too tall to be taken for a line
++    // of text: they stay as they are.)
++    const bool eyes = IsStereoscopicOutputMode(renderMode);
++    if ((eyes || layout == BitmapStereoLayout::LEFT_RIGHT) && layout != BitmapStereoLayout::MONO &&
+         !overlay->palette.empty())
+     {
+       BitmapSubtitle bitmap;
+@@ -395,8 +409,8 @@ std::shared_ptr<CDVDOverlay> CDVDOverlayCodecFFmpeg::GetOverlay()
+ 
+       if (IsStereoBitmap(bitmap, layout))
+       {
+-        auto left = CropStereoView(*overlay, layout, DVDOverlayStereoView::LEFT);
+-        auto right = CropStereoView(*overlay, layout, DVDOverlayStereoView::RIGHT);
++        auto left = CropStereoView(*overlay, layout, DVDOverlayStereoView::LEFT, eyes);
++        auto right = CropStereoView(*overlay, layout, DVDOverlayStereoView::RIGHT, eyes);
+         if (left && right)
+         {
+           if (!m_loggedStereoSplit)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpegUtils.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpegUtils.cpp
+index 774440989b9f05cbc03f146670969a1d23156304..52bb331b8deaab607838c06b7ef36e1e882042e9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpegUtils.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpegUtils.cpp
+@@ -9,7 +9,9 @@
+ #include "DVDOverlayCodecFFmpegUtils.h"
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cstddef>
++#include <cstdlib>
+ 
+ namespace KODI::VIDEO::SUBTITLES
+ {
+@@ -45,16 +47,21 @@ Bounds GetVisibleBounds(const BitmapSubtitle& bitmap, const Bounds& region)
+   Bounds visible{x2, y2, x1, y1};
+   for (int y = y1; y < y2; ++y)
+   {
+-    for (int x = x1; x < x2; ++x)
+-    {
+-      if (GetPixel(bitmap, x, y) == 0)
+-        continue;
++    // Only the outermost ink on each row can change the bounds. A blank
++    // row is scanned once, and occupied rows need no scan of the interior.
++    int left = x1;
++    while (left < x2 && GetPixel(bitmap, left, y) == 0)
++      ++left;
++    if (left == x2)
++      continue;
+ 
+-      visible.x1 = std::min(visible.x1, x);
+-      visible.y1 = std::min(visible.y1, y);
+-      visible.x2 = std::max(visible.x2, x + 1);
+-      visible.y2 = std::max(visible.y2, y + 1);
+-    }
++    int right = x2;
++    while (right > left + 1 && GetPixel(bitmap, right - 1, y) == 0)
++      --right;
++    visible.x1 = std::min(visible.x1, left);
++    visible.y1 = std::min(visible.y1, y);
++    visible.x2 = std::max(visible.x2, right);
++    visible.y2 = y + 1;
+   }
+   return visible;
+ }
+@@ -77,6 +84,86 @@ bool HaveCompatiblePositions(const Bounds& first,
+   return std::abs(firstX - secondX) <= maxHorizontalShift &&
+          std::abs(firstY - secondY) <= maxVerticalShift;
+ }
++
++// Palette entries are stored as B, G, R, A in memory. Transparent entries
++// have already been normalized to zero by the decoder.
++constexpr int ALPHA_SHIFT = std::endian::native == std::endian::little ? 24 : 0;
++
++int Opacity(uint32_t pixel)
++{
++  return (pixel >> ALPHA_SHIFT) & 0xff;
++}
++
++bool SameColor(uint32_t a, uint32_t b)
++{
++  return ((a ^ b) & ~(0xffU << ALPHA_SHIFT)) == 0;
++}
++
++// One eye can occupy an extra column when the subtitle was shifted by a
++// fraction of a pixel. Require one horizontal offset to explain every row.
++// The wider view is the narrower view sampled between adjacent columns,
++// including transparency outside the ink. Neither picture is resampled here.
++bool MatchesFractionalShift(const BitmapSubtitle& bitmap, const Bounds& narrow, const Bounds& wide)
++{
++  if (wide.Width() != narrow.Width() + 1)
++    return false;
++
++  // For each pair of opacities a,b, intersect the offsets t that could round
++  // a + (b - a) * t / 255 to the observed opacity. Never accept an integer shift.
++  int low = 1;
++  int high = 254;
++  std::size_t ink = 0;
++  for (int y = 0; y < narrow.Height(); ++y)
++  {
++    uint32_t previous = 0;
++    for (int x = 0; x < wide.Width(); ++x)
++    {
++      const uint32_t current =
++          x < narrow.Width() ? GetPixel(bitmap, narrow.x1 + x, narrow.y1 + y) : 0;
++      const uint32_t sample = GetPixel(bitmap, wide.x1 + x, wide.y1 + y);
++      if (current)
++        ++ink;
++      if (current == previous)
++      {
++        if (sample != current)
++          return false;
++        continue;
++      }
++
++      // Only infer a shift along edges of the same color. A different glyph
++      // or an ambiguous blend of colors must keep the original bitmap.
++      if ((current && previous && !SameColor(current, previous)) ||
++          (sample && !SameColor(sample, current ? current : previous)))
++        return false;
++
++      const int a = Opacity(current);
++      const int b = Opacity(previous);
++      const int c = Opacity(sample);
++      const int delta = b - a;
++      const int scaled = (c - a) * 255;
++      if (low == high)
++      {
++        // After one sharp edge fixes the offset, only check the rounding error.
++        if (std::abs(scaled - low * delta) > 127)
++          return false;
++      }
++      else
++      {
++        const int step = std::abs(delta);
++        const int distance = delta > 0 ? scaled : -scaled;
++        if (!step || distance < 0 || distance > step * 255)
++          return false;
++        low = std::max(low, (distance - 127 + step - 1) / step);
++        high = std::min(high, (distance + 127) / step);
++        if (low > high)
++          return false;
++      }
++      previous = current;
++    }
++  }
++  // Require at least as much evidence as the original one-pixel tolerance.
++  return ink >= 100;
++}
+ } // unnamed namespace
+ 
+ BitmapStereoLayout GetBitmapStereoLayout(std::string_view stereoMode)
+@@ -125,11 +212,16 @@ bool IsStereoBitmap(const BitmapSubtitle& bitmap, BitmapStereoLayout layout)
+   const Bounds secondRegion = second;
+   first = GetVisibleBounds(bitmap, firstRegion);
+   second = GetVisibleBounds(bitmap, secondRegion);
+-  if (first.IsEmpty() || second.IsEmpty() || first.Width() != second.Width() ||
+-      first.Height() != second.Height() ||
++  if (first.IsEmpty() || second.IsEmpty() || first.Height() != second.Height() ||
+       !HaveCompatiblePositions(first, second, firstRegion, secondRegion))
+     return false;
+ 
++  if (first.Width() != second.Width())
++  {
++    return first.Width() < second.Width() ? MatchesFractionalShift(bitmap, first, second)
++                                          : MatchesFractionalShift(bitmap, second, first);
++  }
++
+   std::size_t comparedPixels = 0;
+   std::size_t mismatchedPixels = 0;
+   for (int y = 0; y < first.Height(); ++y)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index d41084f49a7a06e43713658d6624c82b1ea90798..add7c4964bfb347a64fac48c78bda7e254442f3f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -216,11 +216,12 @@ public:
+   void GetStrides(int(&strides)[YuvImage::MAX_PLANES]) override;
+   bool GetHalves(VideoHalves& halves) override; // (Hades)
+ 
+-  void SetRef(AVFrame *frame);
++  void SetRef(AVFrame* frame, bool profile20);
+   void Unref();
+ 
+ protected:
+   AVFrame* m_pFrame;
++  bool m_profile20{false};
+ };
+ 
+ CVideoBufferFFmpeg::CVideoBufferFFmpeg(IVideoBufferPool &pool, int id)
+@@ -275,11 +276,15 @@ bool CVideoBufferFFmpeg::GetHalves(VideoHalves& halves)
+     }
+   halves.width = static_cast<unsigned int>(views[0]->width);
+   halves.height = static_cast<unsigned int>(views[0]->height);
++  // One eye repeated for a missing view still takes the ordinary path.
++  halves.profile20 = m_profile20 && views[0]->data[0] != views[1]->data[0] &&
++                     !((views[0]->flags | views[1]->flags) & AV_FRAME_FLAG_INTERLACED);
+   return true;
+ }
+ 
+-void CVideoBufferFFmpeg::SetRef(AVFrame *frame)
++void CVideoBufferFFmpeg::SetRef(AVFrame* frame, bool profile20)
+ {
++  m_profile20 = profile20;
+   av_frame_unref(m_pFrame);
+   av_frame_move_ref(m_pFrame, frame);
+   m_pixFormat = (AVPixelFormat)m_pFrame->format;
+@@ -2991,7 +2996,10 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
+   pVideoPicture->videoBuffer = nullptr;
+ 
+   CVideoBufferFFmpeg *buffer = dynamic_cast<CVideoBufferFFmpeg*>(m_videoBufferPool->Get());
+-  buffer->SetRef(m_pFrame);
++  const bool profile20 = m_multiview && !m_multiviewNvdec && !m_multiviewHybrid &&
++                         m_hints.codec == AV_CODEC_ID_HEVC && m_hints.dovi.dv_profile == 20 &&
++                         m_hints.dovi.dv_bl_signal_compatibility_id == 0;
++  buffer->SetRef(m_pFrame, profile20);
+   pVideoPicture->videoBuffer = buffer;
+ 
+   if (m_postProc && m_processInfo.GetVideoSettings().m_PostProcess)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 374ce4048b18984e628a8acbbca1ab239df237be..5987e67ea5b3e9a07e2343ddc1c088c8e03a0678 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -38,6 +38,10 @@ extern "C"
+ }
+ 
+ struct VideoPicture;
++namespace KODI::HALVES
++{
++struct EyePlanes;
++}
+ 
+ class CDVBridgeGLES
+ {
+@@ -73,6 +77,8 @@ public:
+     //! Hades: a picture of a 3D video whose two views lie in it side by side (1) or one above the other (2)
+     //! (KODI::UTILS::STEREO3D::Packing), which the window system draws a view at a time; 0 any other
+     int stereo = 0;
++    //! Hades: borrowed for this synchronous call to RenderStereoParts() only.
++    const KODI::HALVES::EyePlanes* eyes{nullptr};
+     //! Hades: which view of a 3D picture this is, 1 the left one and 2 the right one; 0 a whole picture. The
+     //! picture kept for a place is shown again only for the same view: with the eyes swapped while the video
+     //! is paused, the place holds the picture of the other one
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 5b16cb4ad2fca464432717aa7eb9a72b8e3d499c..6492245af98e782df34f1ed9a5f205017093e0a4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1517,12 +1517,59 @@ bool CLinuxRendererGLES::RenderDVBridge(int idx)
+   return prepared;
+ }
+ 
++bool CLinuxRendererGLES::UploadStereoEyes(int idx, KODI::HALVES::EyePlanes& eyes)
++{
++  namespace S = KODI::UTILS::STEREO3D;
++  // This optimization changes only the destination of the uploads. Keep the normal
++  // picture for every other consumer, including a capture while the video is paused.
++  const CPictureBuffer& buf = m_buffers[idx];
++  if (!m_extrasIn || !m_dvConvertSdr || !m_sdrWide || !m_sdrWideMapped || m_passthroughHDR ||
++      m_upscaleMappedAsked ||
++      m_sdrContainer != static_cast<int>(KODI::UTILS::SDRWIDE::Container::BT2020) ||
++      !buf.videoBuffer || buf.loaded || !buf.doviFromCpu || !buf.doviBaseNever ||
++      buf.doviBaseIsPicture || buf.doviEnhancement || buf.doviLayerNotDecoded ||
++      !buf.doviMetadata.Data() || m_format != AV_PIX_FMT_YUV420P10 || buf.image.bpp != 2 ||
++      m_textureTarget != GL_TEXTURE_2D || !m_pixelStoreKey || m_renderOrientation != 0 ||
++      m_sourceWidth != 7680 || m_sourceHeight != 2160 ||
++      StereoPacking() != static_cast<int>(S::Packing::SIDE_BY_SIDE))
++    return false;
++
++  auto* window =
++      dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  if (!window)
++    return false;
++  auto& gfx = window->GetGfxContext();
++  const RESOLUTION_INFO eye = gfx.GetResInfo();
++  if (gfx.GetScreenShape().Any() || !KODI::HALVES::WholeEyeAt48(
++          gfx.GetStereoMode(), gfx.GetStereoView(), m_upscaleConfigFps.load(std::memory_order_relaxed),
++          gfx.GetFPS(), eye.iWidth, eye.iHeight,
++          {m_sourceRect.x1, m_sourceRect.y1, m_sourceRect.x2, m_sourceRect.y2},
++          {m_destRect.x1, m_destRect.y1, m_destRect.x2, m_destRect.y2}))
++    return false;
++
++  // Refresh who needs the full luma texture without reading an unfilled slot.
++  // A change during pause must be honored on this presentation too.
++  SubtitleBarsTick(-1);
++  if (m_barsMeasured)
++    return false;
++
++  VideoHalves halves;
++  return buf.videoBuffer->GetHalves(halves) &&
++         window->UploadStereoEyes(halves, buf.doviSerial, buf.doviEpoch, buf.doviVideo, eyes);
++}
++
+ int CLinuxRendererGLES::RenderDVConversion(int idx)
++{
++  return RenderCpuConversion(idx, nullptr);
++}
++
++int CLinuxRendererGLES::RenderCpuConversion(int idx, const KODI::HALVES::EyePlanes* eyes)
+ {
+   auto* window =
+       dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+   CDVBridgeGLES::Layer layer{};
+-  if (!window || !DVCpuPlanes(idx, layer.planes))
++  layer.eyes = eyes;
++  if (!window || (!eyes && !DVCpuPlanes(idx, layer.planes)))
+   {
+     m_dvConvertWhy = "its decoded picture could not be given to the bridge";
+     return -1;
+@@ -1539,10 +1586,19 @@ int CLinuxRendererGLES::RenderDVConversion(int idx)
+   // A picture without a time has no enhancement picture either (they are paired by it)
+   const bool timed = buffer.doviPts != DVD_NOPTS_VALUE;
+   layer.pts = timed ? buffer.doviPts : 0.0;
+-  return window->RenderDVConversion(layer, timed ? buffer.doviEnhancement.get() : nullptr,
+-                                    buffer.doviMetadata, m_sourceRect, m_destRect,
+-                                    buffer.doviSerial, timed && buffer.doviLayerNotDecoded,
+-                                    buffer.doviEpoch, DVConversionShowsBase(idx), timed);
++  const int drawn = window->RenderDVConversion(
++      layer, timed ? buffer.doviEnhancement.get() : nullptr, buffer.doviMetadata, m_sourceRect,
++      m_destRect, buffer.doviSerial, timed && buffer.doviLayerNotDecoded, buffer.doviEpoch,
++      DVConversionShowsBase(idx), timed);
++  if (eyes && (drawn == -1 || drawn == 0))
++  {
++    // Even a late import or drawing error gets the normal upload on this frame.
++    // Only the result of that attempt counts. A view outside the window (-2)
++    // must not trigger a second draw.
++    window->RejectStereoEyes(buffer.doviSerial);
++    return RenderCpuConversion(idx, nullptr);
++  }
++  return drawn;
+ }
+ 
+ int CLinuxRendererGLES::RenderPlainMapping(int idx)
+@@ -3932,8 +3988,30 @@ bool CLinuxRendererGLES::UploadTexture(int index)
+   // textures, which are then the same as with both joined in memory first (HalvesUploadGLES.h)
+   VideoHalves halves;
+   const bool apart = m_buffers[index].videoBuffer->GetHalves(halves);
++#ifdef HAVE_DVBRIDGE
++  KODI::HALVES::CUnpackState unpack;
++  if (apart && halves.profile20 && m_pixelStoreKey && !unpack.Begin(true))
++    return false;
++#endif
+   if (apart && UploadHalves(index, halves))
+   {
++#ifdef HAVE_DVBRIDGE
++    if (halves.profile20)
++    {
++      // A failed half can still contain samples of an earlier picture. Check
++      // before diagnostics or the eye copy can consume the upload error.
++      unpack.Restore();
++      const GLenum error = glGetError();
++      if (error != GL_NO_ERROR)
++      {
++#if defined(GL_DEBUGGING)
++        CLog::Log(LOGERROR, "3D video: incomplete packed picture (GL error {})", error);
++#endif
++        return false;
++      }
++    }
++#endif
++    VerifyGLState();
+     m_buffers[index].loaded = true;
+     return true;
+   }
+@@ -3993,14 +4071,20 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     m_currentField = FIELD_FULL;
+   }
+ 
+-  // call texture load function
+-  if (!UploadTexture(index))
++  // Hades: a direct upload never marks the full picture loaded. It can still
++  // be requested on this frame if either upload fails or another consumer needs it.
++#ifdef HAVE_DVBRIDGE
++  KODI::HALVES::EyePlanes eyes;
++  const bool separate = m_dvConvert && m_currentField == FIELD_FULL && UploadStereoEyes(index, eyes);
++  if (!separate)
++#endif
+   {
+-    return false;
++    if (!UploadTexture(index))
++      return false;
++    // Hades: subtitles in the black bars: the picture measured (SubtitleBarsTick())
++    if (m_currentField == FIELD_FULL)
++      SubtitleBarsTick(index);
+   }
+-  // Hades: subtitles in the black bars: the picture measured (SubtitleBarsTick())
+-  if (m_currentField == FIELD_FULL)
+-    SubtitleBarsTick(index);
+ 
+ #ifdef HAVE_DVBRIDGE
+   if (m_dvConvert)
+@@ -4022,7 +4106,9 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     const bool whole = DVBRIDGE::ConversionDrawsWhole(m_currentField != FIELD_FULL,
+                                                       m_buffers[index].doviBaseIsPicture);
+     m_dvConvertWhy = nullptr;
+-    const int drawn = whole ? RenderDVConversion(index) : -1;
++    const int drawn = !whole   ? -1
++                      : separate ? RenderCpuConversion(index, &eyes)
++                                 : RenderDVConversion(index);
+     if (drawn >= 0 && m_passthroughHDR && !m_dvConvertSdr && StereoPacking() == 0)
+       m_hdrDraw = HDRDraw::REBUILT;
+     if (m_dvConvertGiveUp.Drawn(drawn, m_buffers[index].doviSerial))
+@@ -4824,7 +4910,6 @@ bool CLinuxRendererGLES::UploadHalves(int source, const VideoHalves& halves)
+                               plane == 0 ? im.width : im.width >> im.cshift_x,
+                               plane == 0 ? im.height : im.height >> im.cshift_y);
+   }
+-  VerifyGLState();
+ 
+   CalculateTextureSourceRects(source, 3);
+   return true;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 52cacf91779bd815fe5972142a07daa90df86895..57cd9653b594813261e1250a6c9d1891696549cd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -265,6 +265,8 @@ protected:
+    *         in its place; -1: nothing was drawn
+    */
+   virtual int RenderDVConversion(int idx);
++  bool UploadStereoEyes(int idx, KODI::HALVES::EyePlanes& eyes);
++  int RenderCpuConversion(int idx, const KODI::HALVES::EyePlanes* eyes);
+   //! Whether this renderer can draw the picture that way: its surface and orientation. (Hades:
+   //! the base renderer, one that the processor decoded of single-layer Dolby Vision:
+   //! DVCpuPicture().)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 009e71ae997c9c94442288334b67e51c80f83610..4c3cea860709948765f84dcf417123a993efb6ea 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -821,8 +821,11 @@ void CRenderer::GetRenderState(COverlay* o, SRenderState& state) const
+ 
+   if (o->m_isBitmapSubtitle && m_bitmapZoomPerc != 100 && IsLineOfText())
+   {
+-    const float zoom = static_cast<float>(m_bitmapZoomPerc) / 100.0f;
++    float zoom = static_cast<float>(m_bitmapZoomPerc) / 100.0f;
+     const CRect before = GetContentRect(*o, state);
++    // (Hades: each copy of a pair within its half of the picture)
++    if (o->m_halfOfPair)
++      zoom = std::min(zoom, std::max(1.0f, m_rd.Width() * 0.5f / before.Width()));
+     const bool lowerHalf = before.y1 + before.Height() * 0.5f > m_rv.y1 + m_rv.Height() * 0.5f;
+ 
+     state.width *= zoom;
+@@ -1903,6 +1906,7 @@ std::shared_ptr<COverlay> CRenderer::Convert(SElement& e)
+       r->m_isBitmapSubtitle = true;
+       r->m_subtitleStream = o.GetSubtitleStream();
+       r->m_contentInset = MeasureContentInset(ovImage);
++      r->m_halfOfPair = o.m_halfOfPair;
+     }
+   }
+   else if (o.IsOverlayType(DVDOVERLAY_TYPE_SPU))
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index a9b42ea90f5a8a26672fdae1cc6a386c28460623..cfff15caeeab20b3b86020ca319523bc5bb1d75b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -115,6 +115,7 @@ namespace OVERLAY {
+     bool m_isHDROverlay{false};
+     // Picture of subtitle text (PGS, VobSub), as opposed to e.g. menu graphics
+     bool m_isBitmapSubtitle{false};
++    bool m_halfOfPair{false}; //!< Hades: CDVDOverlay::m_halfOfPair
+     //! Hades: what a Blu-ray disc draws itself (menus, BD-J): CDVDOverlay::IsDiscMenu()
+     bool m_isDiscMenu{false};
+     //! Hades: the window of a disc's commentary (CDVDOverlayPip)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
+index 9e3bcebffa4957461c8b999f68980cf2a6922bf2..2264fa48419a21d9ca9b731b9aecc2275dc5bfd7 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
+@@ -261,24 +261,8 @@ COverlayTextureGLES::COverlayTextureGLES(const CDVDOverlayImage& o, CRect& rSour
+ 
+     std::vector<uint32_t> rgba(static_cast<size_t>(o.width) * o.height);
+     m_pma = !!USE_PREMULTIPLIED_ALPHA;
+-    convert_rgba(o, m_pma, rgba, paletteOverride);
+-
+-    // the direct back-buffer draw in Render bypasses the composite's
+-    // limited-range encode, so apply it to the pixels here
+     const bool limitedRange = m_isHDROverlay && HDROverlayLimitedRange();
+-    if (limitedRange)
+-    {
+-      for (uint32_t& px : rgba)
+-      {
+-        const uint32_t a = (px >> PIXEL_ASHIFT) & 0xff;
+-        const uint32_t r = (px >> PIXEL_RSHIFT) & 0xff;
+-        const uint32_t g = (px >> PIXEL_GSHIFT) & 0xff;
+-        const uint32_t b = (px >> PIXEL_BSHIFT) & 0xff;
+-        px = (a << PIXEL_ASHIFT) | (((r * 219 + a * 16 + 127) / 255) << PIXEL_RSHIFT) |
+-             (((g * 219 + a * 16 + 127) / 255) << PIXEL_GSHIFT) |
+-             (((b * 219 + a * 16 + 127) / 255) << PIXEL_BSHIFT);
+-      }
+-    }
++    convert_rgba(o, m_pma, rgba, paletteOverride, limitedRange);
+ 
+     LoadTexture(GL_TEXTURE_2D, o.width, o.height, o.width * 4, &m_u, &m_v, false, rgba.data());
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
+index 39b798c62726de5e6bdae559c9c1f02ed8045d41..47547b065dc057163303feff8a3747cf7d41f583 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
+@@ -49,22 +49,52 @@ static uint32_t build_rgba(const int yuv[3], int alpha, bool mergealpha)
+ }
+ #undef clamp
+ 
++// Direct HDR overlays bypass the composite's range conversion. The
++// offset scales with opacity, after premultiplication and its rounding.
++static void LimitPremultiplied(uint32_t& px)
++{
++  const uint32_t a = (px >> PIXEL_ASHIFT) & 0xff;
++  const uint32_t r = (px >> PIXEL_RSHIFT) & 0xff;
++  const uint32_t g = (px >> PIXEL_GSHIFT) & 0xff;
++  const uint32_t b = (px >> PIXEL_BSHIFT) & 0xff;
++  px = (a << PIXEL_ASHIFT) | (((r * 219 + a * 16 + 127) / 255) << PIXEL_RSHIFT) |
++       (((g * 219 + a * 16 + 127) / 255) << PIXEL_GSHIFT) |
++       (((b * 219 + a * 16 + 127) / 255) << PIXEL_BSHIFT);
++}
++
+ void convert_rgba(const CDVDOverlayImage& o,
+                   bool mergealpha,
+                   std::vector<uint32_t>& rgba,
+-                  const std::vector<uint32_t>* paletteOverride)
++                  const std::vector<uint32_t>* paletteOverride,
++                  bool limitedRange)
+ {
+   const std::vector<uint32_t>& srcPalette = paletteOverride ? *paletteOverride : o.palette;
+ 
+   uint32_t palette[256] = {};
+-  for (size_t i = 0; i < srcPalette.size(); i++)
++  const size_t colors = std::min(srcPalette.size(), std::size(palette));
++  for (size_t i = 0; i < colors; i++)
+     palette[i] = build_rgba(
+         (srcPalette[i] >> PIXEL_ASHIFT) & 0xff, (srcPalette[i] >> PIXEL_RSHIFT) & 0xff,
+         (srcPalette[i] >> PIXEL_GSHIFT) & 0xff, (srcPalette[i] >> PIXEL_BSHIFT) & 0xff, mergealpha);
+ 
++  // For large images, encode at most 256 colors instead of walking
++  // the expanded image again. An unused index still maps to transparent.
++  const bool limitPalette = limitedRange && rgba.size() >= 1024;
++  if (limitPalette)
++  {
++    for (size_t i = 0; i < colors; ++i)
++      LimitPremultiplied(palette[i]);
++  }
++
+   for (int row = 0; row < o.height; row++)
+     for (int col = 0; col < o.width; col++)
+       rgba[row * o.width + col] = palette[o.pixels[row * o.linesize + col]];
++
++  if (limitedRange && !limitPalette)
++  {
++    for (uint32_t& pixel : rgba)
++      LimitPremultiplied(pixel);
++  }
+ }
+ 
+ void convert_rgba(const CDVDOverlaySpu& o,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h
+index 9e9665af39827e1246656e9efa57db156d919ba9..3ffc7f3b216b88a595077b2fb18b9655fe97cf49 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h
+@@ -74,7 +74,8 @@ void AdjustColours(std::vector<uint32_t>& palette, float light, float saturation
+ void convert_rgba(const CDVDOverlayImage& o,
+                   bool mergealpha,
+                   std::vector<uint32_t>& rgba,
+-                  const std::vector<uint32_t>* paletteOverride = nullptr);
++                  const std::vector<uint32_t>* paletteOverride = nullptr,
++                  bool limitedRange = false);
+ //! light, saturation (Hades): the share of their light and of their saturation the colours are
+ //! drawn with, see AdjustColour()
+ void convert_rgba(const CDVDOverlaySpu& o,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bf26caf9bed0968f3c0b6674afa36cf2fbc0533
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h
+@@ -0,0 +1,238 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "HalvesUploadGLES.h"
++#include "utils/Stereo3DVideo.h"
++
++#include <cstdint>
++
++#include <EGL/egl.h>
++
++extern "C"
++{
++#include "dvbridge_gl_part.h"
++}
++
++namespace KODI::HALVES
++{
++// Only borrowed textures. No GL resources are owned by this object.
++struct EyePlanes
++{
++  dvbridge_gl_plane view[2][3]{};
++};
++
++// Only try the configuration that was compared, using the actual source rectangle of each eye.
++inline bool WholeEyeAt48(RenderStereoMode mode,
++                         RenderStereoView view,
++                         float fps,
++                         float refresh,
++                         int eyeWidth,
++                         int eyeHeight,
++                         const KODI::UTILS::STEREO3D::Rect& from,
++                         const KODI::UTILS::STEREO3D::Rect& to)
++{
++  return mode == RenderStereoMode::SPLIT_VERTICAL &&
++         (view == RenderStereoView::LEFT || view == RenderStereoView::RIGHT) && fps >= 47.94f &&
++         fps <= 48.01f && refresh >= 47.94f && refresh <= 48.01f && eyeWidth == 1920 &&
++         eyeHeight == 2160 && (from.x1 == 0.0f || from.x1 == 3840.0f) &&
++         from.x2 == from.x1 + 3840.0f && from.y1 == 0.0f && from.y2 == 2160.0f && to.x1 == 0.0f &&
++         to.y1 == 0.0f && to.x2 == 1920.0f && to.y2 == 2160.0f;
++}
++
++// Kodi uploads from CPU addresses. A bound pixel buffer changes them to offsets.
++// Preserve all state used by either upload, also across an early return.
++class CUnpackState
++{
++public:
++  CUnpackState() = default;
++  CUnpackState(const CUnpackState&) = delete;
++  CUnpackState& operator=(const CUnpackState&) = delete;
++  ~CUnpackState() { Restore(); }
++
++  bool Begin(bool allowUnbind)
++  {
++    // A rejected draw may have left a GL error for the normal upload to find.
++    // Separate those errors from the state queries below. Limit this to one
++    // pass over the four recoverable flags. Fail on context loss or allocation errors.
++    if (allowUnbind)
++    {
++      for (int i = 0; i < 4; ++i)
++      {
++        const GLenum error = glGetError();
++        if (error == GL_NO_ERROR)
++          break;
++        if (error != GL_INVALID_ENUM && error != GL_INVALID_VALUE &&
++            error != GL_INVALID_OPERATION && error != GL_INVALID_FRAMEBUFFER_OPERATION)
++          return false;
++      }
++    }
++
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_bound);
++    glGetIntegerv(GL_UNPACK_ALIGNMENT, &m_alignment);
++    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &m_row);
++    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &m_skipX);
++    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &m_skipY);
++    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &m_pbo);
++    if (glGetError() != GL_NO_ERROR || (m_pbo && !allowUnbind))
++      return false;
++    m_saved = true;
++    if (m_pbo)
++      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
++    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
++    return glGetError() == GL_NO_ERROR;
++  }
++
++  void Restore()
++  {
++    if (!m_saved)
++      return;
++    glPixelStorei(GL_UNPACK_SKIP_ROWS, m_skipY);
++    glPixelStorei(GL_UNPACK_SKIP_PIXELS, m_skipX);
++    glPixelStorei(GL_UNPACK_ROW_LENGTH, m_row);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, m_alignment);
++    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(m_bound));
++    if (m_pbo)
++      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(m_pbo));
++    m_saved = false;
++  }
++
++private:
++  GLint m_bound{0}, m_alignment{0}, m_row{0}, m_skipX{0}, m_skipY{0}, m_pbo{0};
++  bool m_saved{false};
++};
++
++class CEyeUpload
++{
++public:
++  // Use only the six R16 textures already provisioned by the normal path. The first
++  // presentation of a stream and any reconfiguration therefore retain the normal path.
++  bool Prepare(dvbridge_gl_part (&parts)[2],
++               const VideoHalves& halves,
++               unsigned int serial,
++               uintptr_t epoch,
++               unsigned int video,
++               EyePlanes& out)
++  {
++    out = {};
++    if (!serial || !halves.profile20 || !Fit(halves, 7680, 2160, 1, 1, 2))
++      return false;
++
++    const EGLContext context = eglGetCurrentContext();
++    if (context == EGL_NO_CONTEXT)
++      return false;
++    if (context != m_context || video != m_video)
++    {
++      *this = {};
++      m_context = context;
++      m_video = video;
++      return false;
++    }
++    if (m_failed)
++      return false;
++
++    EyePlanes next;
++    for (int eye = 0; eye < 2; ++eye)
++    {
++      const auto& part = parts[eye];
++      if (part.planes != 3)
++        return false;
++      for (int p = 0; p < 3; ++p)
++      {
++        const int width = p ? 1920 : 3840;
++        const int height = p ? 1080 : 2160;
++        if (!part.textures[p] || part.widths[p] != width || part.heights[p] != height ||
++            part.formats[p] != 0x822A) // GL_R16_EXT
++          return false;
++        next.view[eye][p] = {part.textures[p], width, height};
++      }
++    }
++
++    // The window may present the other view, then the same pair again at pause.
++    if (m_serial == serial && m_epoch == epoch && !parts[0].picture && !parts[1].picture)
++    {
++      for (int eye = 0; eye < 2; ++eye)
++        for (int p = 0; p < 3; ++p)
++          if (next.view[eye][p].texture != m_textures[eye][p])
++            return false;
++      out = next;
++      return true;
++    }
++
++    // On the way back from the ordinary path wait until both parts were
++    // filled from the same picture. Never borrow only one warm texture set.
++    if (!m_serial && (!parts[0].picture || parts[0].picture != parts[1].picture))
++      return false;
++
++    CUnpackState unpack;
++    if (!unpack.Begin(false))
++      return false;
++
++    // A rejected upload is still a write to some planes. Leave neither cache named
++    // until both eyes are ready. On any failure the caller uploads and copies as usual.
++    Forget();
++    parts[0].picture = parts[1].picture = 0;
++    bool ok = true;
++    for (int eye = 0; eye < 2 && ok; ++eye)
++    {
++      for (int p = 0; p < 3 && ok; ++p)
++      {
++        const auto& plane = next.view[eye][p];
++        glBindTexture(GL_TEXTURE_2D, plane.texture);
++        glPixelStorei(GL_UNPACK_ROW_LENGTH, halves.stride[eye][p] / 2);
++        if (glGetError() != GL_NO_ERROR)
++        {
++          ok = false;
++          break;
++        }
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, plane.width, plane.height, GL_RED,
++                        GL_UNSIGNED_SHORT, halves.plane[eye][p]);
++        ok = glGetError() == GL_NO_ERROR;
++      }
++    }
++    unpack.Restore();
++    if (glGetError() != GL_NO_ERROR || !ok)
++    {
++      Reject(serial);
++      return false;
++    }
++
++    out = next;
++    m_serial = serial;
++    m_epoch = epoch;
++    for (int eye = 0; eye < 2; ++eye)
++      for (int p = 0; p < 3; ++p)
++        m_textures[eye][p] = next.view[eye][p].texture;
++    return true;
++  }
++
++  // Before the ordinary copy writes, and on release of either eye.
++  void Forget() { m_serial = 0; }
++  void Reject(unsigned int serial)
++  {
++    Forget();
++    m_failed = true;
++    m_rejected = serial;
++  }
++  bool Failed() const { return m_failed; }
++  bool Retried(unsigned int serial) const { return serial && serial == m_rejected; }
++
++private:
++  unsigned int m_serial{0};
++  unsigned int m_video{0};
++  unsigned int m_textures[2][3]{};
++  uintptr_t m_epoch{0};
++  EGLContext m_context{EGL_NO_CONTEXT};
++  bool m_failed{false};
++  unsigned int m_rejected{0};
++};
++} // namespace KODI::HALVES
+diff --git a/xbmc/cores/VideoPlayer/test/TestOverlayRendererUtil.cpp b/xbmc/cores/VideoPlayer/test/TestOverlayRendererUtil.cpp
+index e2a63f395c5309428d5322ed94fb40f97c8bda13..7f8457859e2c4feee99a3aa5ed5cd575b8591af2 100644
+--- a/xbmc/cores/VideoPlayer/test/TestOverlayRendererUtil.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestOverlayRendererUtil.cpp
+@@ -6,6 +6,7 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
+ #include "cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h"
+ 
+ #include <algorithm>
+@@ -152,3 +153,54 @@ TEST(TestOverlayRendererUtil, TiledImagesPreserveLinearFiltering)
+           }
+   }
+ }
++
++// The limited-range direct draw must match premultiplying each pixel
++// first, including both integer roundings. Exercise both expansion paths.
++TEST(TestOverlayRendererUtil, DirectRangePreservesPaletteAndOpacity)
++{
++  CDVDOverlayImage image;
++  image.palette.resize(256);
++  for (uint32_t i = 0; i < 256; ++i)
++    image.palette[i] = (i << PIXEL_ASHIFT) | (i << PIXEL_RSHIFT) |
++                       ((255 - i) << PIXEL_GSHIFT) | ((i ^ 85) << PIXEL_BSHIFT);
++  std::vector<uint32_t> overrideColors(image.palette.rbegin(), image.palette.rend());
++  overrideColors.resize(127);
++  const auto original = image.palette;
++  for (const int width : {31, 32, 125})
++  {
++    image.width = width;
++    image.height = width == 31 ? 33 : 32;
++    image.linesize = width + 9;
++    image.pixels.resize(image.linesize * image.height);
++    for (size_t i = 0; i < image.pixels.size(); ++i)
++      image.pixels[i] = static_cast<uint8_t>(i * 239);
++
++    for (bool useOverride : {false, true})
++    {
++      const auto* replacement = useOverride ? &overrideColors : nullptr;
++      const auto& palette = useOverride ? overrideColors : original;
++      for (bool limited : {false, true})
++      {
++        std::vector<uint32_t> output(image.width * image.height);
++        OVERLAY::convert_rgba(image, true, output, replacement, limited);
++        for (int y = 0; y < image.height; ++y)
++        {
++          for (int x = 0; x < image.width; ++x)
++          {
++            const uint8_t index = image.pixels[y * image.linesize + x];
++            const uint32_t color = index < palette.size() ? palette[index] : 0;
++            const uint32_t alpha = (color >> PIXEL_ASHIFT) & 255;
++            uint32_t expected = alpha << PIXEL_ASHIFT;
++            for (int shift : {PIXEL_RSHIFT, PIXEL_GSHIFT, PIXEL_BSHIFT})
++            {
++              const uint32_t value = ((color >> shift) & 255) * alpha / 255;
++              expected |= (limited ? (219 * value + 16 * alpha + 127) / 255 : value) << shift;
++            }
++            ASSERT_EQ(output[y * image.width + x], expected);
++          }
++        }
++        ASSERT_EQ(image.palette, original);
++      }
++    }
++  }
++}
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index b3ee1dfb76870fccde62456657dbe66e21483f16..f59f115db188b84566f5b12fb4e56f67ba6d108b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7461,6 +7461,10 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+       frame.level = m_dvConvertBridge->StepLevel();
+       frame.ladder = m_dvConvertBridge->StepLevels(residual);
+     }
++    // A retry includes more than the cost of the normal pair. Do not teach the
++    // fidelity controller that those two attempts are a single slow frame.
++    if (m_stereoUpload.Retried(serial))
++      frame.valid = false;
+     if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
+     {
+       if (apart)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 2f75ff828ce5bfb159ed48db33be7e69eb565620..1b98b9a355338d7c82f262f1fd7bd42ac80e032f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -77,6 +77,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DoviL1Seen.h"
+ #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
++#include "cores/VideoPlayer/VideoRenderers/StereoEyeUploadGLES.h"
+ #include "drm/DVBridgeLink.h"
+ #include "drm/OutputHandover.h"
+ #include "measure/Picture.h"
+@@ -412,6 +413,13 @@ public:
+   //! a time (KODI::UTILS::STEREO3D::BridgeTakes(); noPicture: its base layer is no picture by itself), where each
+   //! view (viewWidth x viewHeight) fits and can be copied out (any thread)
+   bool StereoBridgeTakes(bool noPicture, int viewWidth, int viewHeight) const;
++  //! Upload both CPU views to the existing textures before either is drawn.
++  bool UploadStereoEyes(const VideoHalves& halves,
++                        unsigned int serial,
++                        uintptr_t epoch,
++                        unsigned int video,
++                        KODI::HALVES::EyePlanes& eyes);
++  void RejectStereoEyes(unsigned int serial);
+   bool StereoPictureTaken(const VideoPicture& picture, bool noPicture) const;
+   bool RebuildsDolbyVisionIn3D() const override;
+   //! Hades: what a 3D video goes out as, for the player information (hades.out.stereo3d: "hdr10", "hlg",
+@@ -1470,6 +1478,7 @@ private:
+   //! \return false where nothing of the picture is within the eye
+   bool PlainPictureEye(CRect& source, CRect& dest, int& shiftX, int& shiftY);
+   dvbridge_gl_part m_stereoParts[2]{};
++  KODI::HALVES::CEyeUpload m_stereoUpload;
+   bool m_stereoPartsHeld{false};
+   bool m_stereoPartFailTold{false};
+   KODI::UTILS::STEREO3D::Role m_stereoRole{KODI::UTILS::STEREO3D::Role::NONE};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+index 6532db00877eda0c60abd9dadeaca36c091493e0..238f5932e3f47d114a78c103046ca2b0fcf939fa 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+@@ -217,8 +217,35 @@ void CWinSystemGbmGLESContext::NoteStereoVideo(const char* signal, const char* b
+   m_stereo3dBy.store(by ? by : "", std::memory_order_relaxed);
+ }
+ 
++bool CWinSystemGbmGLESContext::UploadStereoEyes(const VideoHalves& halves,
++                                                unsigned int serial,
++                                                uintptr_t epoch,
++                                                unsigned int video,
++                                                KODI::HALVES::EyePlanes& eyes)
++{
++  if (!m_stereoPartsHeld || m_stereoRole != S::Role::NONE || !PartCopyAvailable())
++    return false;
++  const bool failed = m_stereoUpload.Failed();
++  const bool ready = m_stereoUpload.Prepare(m_stereoParts, halves, serial, epoch, video, eyes);
++  if (!failed && m_stereoUpload.Failed())
++    CLog::Log(LOGWARNING,
++              "3D video: could not upload both views directly, using the packed picture for this "
++              "frame and the rest of the video");
++  return ready;
++}
++
++void CWinSystemGbmGLESContext::RejectStereoEyes(unsigned int serial)
++{
++  m_stereoUpload.Reject(serial);
++  m_convStepDrawn = {};
++  m_convDrawnNow = false;
++  CLog::Log(LOGWARNING, "3D video: could not show a directly uploaded view, retrying from the "
++                        "packed picture");
++}
++
+ void CWinSystemGbmGLESContext::StereoPartsLetGo()
+ {
++  m_stereoUpload = {};
+   if (!m_stereoPartsHeld)
+     return;
+   // (render thread: the context of the textures is current)
+@@ -289,24 +316,36 @@ int CWinSystemGbmGLESContext::RenderStereoParts(
+     part.view = parts[i].view + 1;
+     part.width = parts[i].size.width;
+     part.height = parts[i].size.height;
+-    // (once for a picture shown for more than one refresh: the part already holds this view of it)
+-    if (!dvbridge_gl_part_copy_of(&m_stereoParts[parts[i].view], serial, layer.layout, layer.width,
+-                                  layer.height, layer.planes, parts[i].x, parts[i].y, part.width,
+-                                  part.height, part.planes))
++    if (layer.eyes)
+     {
+-      if (!std::exchange(m_stereoPartFailTold, true))
+-        CLog::Log(
+-            LOGERROR,
+-            "3D video: a view of a {}x{} picture could not be copied for the bridge ({}x{} at "
+-            "{},{}; glCopyImageSubData): this picture is not drawn by it",
+-            layer.width, layer.height, part.width, part.height, parts[i].x, parts[i].y);
+-      // (Hades: for the line where the reconstruction of the video is given up: DVConversionWhy())
+-      m_dvConvertWhy = "a view of its 3D picture could not be copied for the bridge "
+-                       "(glCopyImageSubData)";
+-      result = -1;
+-      break;
++      // Both views are already complete. Source order is independent of the
++      // eye being drawn, including when the viewer has swapped the two.
++      for (int p = 0; p < 3; ++p)
++        part.planes[p] = layer.eyes->view[parts[i].view][p];
++      part.eyes = nullptr;
++    }
++    else
++    {
++      m_stereoUpload.Forget();
++      // (once for a picture shown for more than one refresh: the part already holds this view of it)
++      if (!dvbridge_gl_part_copy_of(&m_stereoParts[parts[i].view], serial, layer.layout, layer.width,
++                                    layer.height, layer.planes, parts[i].x, parts[i].y, part.width,
++                                    part.height, part.planes))
++      {
++        if (!std::exchange(m_stereoPartFailTold, true))
++          CLog::Log(
++              LOGERROR,
++              "3D video: a view of a {}x{} picture could not be copied for the bridge ({}x{} at "
++              "{},{}; glCopyImageSubData): this picture is not drawn by it",
++              layer.width, layer.height, part.width, part.height, parts[i].x, parts[i].y);
++        // (Hades: for the line where the reconstruction of the video is given up: DVConversionWhy())
++        m_dvConvertWhy = "a view of its 3D picture could not be copied for the bridge "
++                         "(glCopyImageSubData)";
++        result = -1;
++        break;
++      }
++      m_stereoPartsHeld = true;
+     }
+-    m_stereoPartsHeld = true;
+     m_stereoRole = S::RoleOf(mode, view, i, count);
+     const int drawn =
+         draw(part, CRect(from.x1, from.y1, from.x2, from.y2), CRect(to.x1, to.y1, to.x2, to.y2));

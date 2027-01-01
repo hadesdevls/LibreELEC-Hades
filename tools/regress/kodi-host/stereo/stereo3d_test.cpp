@@ -123,7 +123,7 @@ int main()
             S::ChoiceOfSetting(2) == S::Choice::SDR_BT2020 && S::ChoiceOfSetting(3) == S::Choice::SDR_BT709 &&
             S::ChoiceOfSetting(7) == S::Choice::AUTOMATIC && S::ChoiceOfSetting(-1) == S::Choice::AUTOMATIC,
         "the values of videoscreen.hades3dcolour (anything else: Automatic)");
-  // (1.2.2: Automatic for each display: SDR until Check this setup found HDR in 3D there, Stereo3DVideo.h)
+  // (1.2.2: Automatic for each display: SDR until Check picture and sound found HDR in 3D there, Stereo3DVideo.h)
   const S::HdrIn3D unknown = S::HdrIn3D::NOT_CHECKED;
   Check(S::AsSdr(S::Choice::AUTOMATIC, unknown) && !S::AsSdr(S::Choice::HDR, unknown) &&
             S::AsSdr(S::Choice::SDR_BT2020, unknown) && S::AsSdr(S::Choice::SDR_BT709, unknown) &&

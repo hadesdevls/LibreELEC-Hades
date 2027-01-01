@@ -107,9 +107,9 @@ Result Run(int packets, int hold, double stand, double run, std::vector<Item> pr
   {
     const bool waits = again && picture >= 0;
 #ifdef OLD_RULE
-    const PP::Take take = PP::NextMessage(false, paused, onlyPriority, false && waits, 417ms);
+    const PP::Take take = PP::NextMessage(false, paused, onlyPriority, false && waits, false, 417ms);
 #else
-    const PP::Take take = PP::NextMessage(false, paused, onlyPriority, waits, 417ms);
+    const PP::Take take = PP::NextMessage(false, paused, onlyPriority, waits, false, 417ms);
 #endif
     onlyPriority = false;
     double until = now + static_cast<double>(take.timeout.count());
@@ -198,13 +198,21 @@ int main()
     Check(order, "a flush while a picture is kept: the packets after it are shown");
   }
   // the rule itself: packets only when nothing holds them back
-  Check(PP::NextMessage(false, false, false, false, 400ms).priority == 0, "nothing waits: a packet");
-  Check(PP::NextMessage(false, false, false, false, 400ms).timeout == 400ms, "nothing waits: the wait asked for");
-  Check(PP::NextMessage(false, false, false, true, 400ms).priority == 1, "a picture waits: no packet");
-  Check(PP::NextMessage(false, false, false, true, 400ms).timeout == 1ms, "a picture waits: it is offered again soon");
-  Check(PP::NextMessage(false, true, false, true, 400ms).timeout == 400ms, "paused: the wait asked for, as before");
-  Check(PP::NextMessage(true, false, false, true, 400ms).timeout == 400ms, "the clock is waited for: as before");
-  Check(PP::NextMessage(true, true, true, false, 400ms).timeout == 1ms, "priority only: soon, as before");
+  Check(PP::NextMessage(false, false, false, false, false, 400ms).priority == 0, "nothing waits: a packet");
+  Check(PP::NextMessage(false, false, false, false, false, 400ms).timeout == 400ms, "nothing waits: the wait asked for");
+  Check(PP::NextMessage(false, false, false, true, false, 400ms).priority == 1, "a picture waits: no packet");
+  Check(PP::NextMessage(false, false, false, true, false, 400ms).timeout == 1ms, "a picture waits: it is offered again soon");
+  Check(PP::NextMessage(false, true, false, true, false, 400ms).timeout == 400ms, "paused: the wait asked for, as before");
+  Check(PP::NextMessage(true, false, false, true, false, 400ms).timeout == 400ms, "the clock is waited for: as before");
+  Check(PP::NextMessage(true, true, true, false, false, 400ms).timeout == 1ms, "priority only: soon, as before");
+  // (a picture before the target of a seek was dropped)
+  Check(PP::NextMessage(false, false, true, false, true, 400ms).timeout == 0ms &&
+            PP::NextMessage(false, false, true, false, true, 400ms).priority == 1,
+        "one dropped before the target of a seek: the messages looked at, and the next one at once");
+  Check(PP::NextMessage(false, true, true, false, true, 400ms).timeout == 1ms &&
+            PP::NextMessage(false, false, true, true, true, 400ms).timeout == 1ms,
+        "... but not while paused, nor while a picture waits");
+  Check(PP::NextMessage(false, false, false, false, true, 400ms).timeout == 400ms, "... nor once the decoder has no more");
 
   std::ifstream f(std::string(KODI_TREE) + "/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp");
   std::stringstream all;
@@ -214,10 +222,40 @@ int main()
     if (c != ' ' && c != '\n')
       text += c;
   Check(text.find("NextMessage(m_syncState==IDVDStreamPlayer::SYNC_WAITSYNC,m_paused,onlyPrioMsgs,"
-                  "m_outputSate==OUTPUT_AGAIN&&m_picture.videoBuffer,") != std::string::npos,
+                  "m_outputSate==OUTPUT_AGAIN&&m_picture.videoBuffer,seekDropped,timeout)") != std::string::npos,
         "VideoPlayerVideo.cpp: the loop asks the rule with the picture it keeps");
-  Check(text.find("GetMessage(pMsg,take.timeout,take.priority)") != std::string::npos,
+  Check(text.find("constboolmore=ProcessDecoderOutput(frametime,pts);seekDropped=more&&m_seekDrop.Count()>before;"
+                  "returnmore;") != std::string::npos &&
+            text.find("onlyPrioMsgs=false;seekDropped=false;if(MSGQ_IS_ERROR(ret))") != std::string::npos,
+        "VideoPlayerVideo.cpp: ... and with the picture just dropped, once");
+  Check(text.find("GetMessage(pMsg,take.timeout,take.priority,m_sharedTime.Follows()?&next:nullptr)") != std::string::npos,
         "VideoPlayerVideo.cpp: the message is taken as the rule says");
+  const std::string begin = "voidCVideoPlayerVideo::OutputDecodedPicture(){";
+  const auto entry = text.find(begin);
+  const auto last = text.find("CVideoPlayerVideo::EOutputStateCVideoPlayerVideo::OutputPicture(", entry);
+  Check(entry != std::string::npos && last != std::string::npos, "one result path for a decoded picture");
+  if (entry != std::string::npos && last != std::string::npos)
+  {
+    const auto result = text.substr(entry, last - entry);
+    const auto keep = result.find("if(m_outputSate==OUTPUT_AGAIN||!m_startPicturePts)return;");
+    const auto takeFirst = result.find("constdoublefirst=*m_startPicturePts;m_startPicturePts.reset();");
+    const auto accepted = result.find("if(m_outputSate!=OUTPUT_NORMAL||(m_picture.iFlags&DVP_FLAG_DROPPED)||"
+                                      "m_syncState!=IDVDStreamPlayer::SYNC_STARTING||m_bStop||m_bAbortOutput)return;");
+    const auto wait = result.find("m_syncState=IDVDStreamPlayer::SYNC_WAITSYNC;");
+    const auto post = result.find("CDVDMsg::PLAYER_STARTED,msg");
+    Check(keep < takeFirst && takeFirst < accepted && accepted < wait && wait < post && post != std::string::npos,
+          "a wait keeps the first timestamp and only an accepted picture starts the clock");
+    Check(result.find("msg.timestamp=first==DVD_NOPTS_VALUE?first:first+DVD_MSEC_TO_TIME(m_renderManager.GetDelay());")
+              < post,
+          "one presentation delay and no invented timestamp");
+  }
+  Check(text.find("m_startPicturePts=hasTimestamp?m_picture.pts:DVD_NOPTS_VALUE;OutputDecodedPicture();")
+            != std::string::npos,
+        "the renderer's timestamp, not the decoder's next estimate");
+  Check(text.find("if(m_outputSate==OUTPUT_AGAIN&&m_picture.videoBuffer){OutputDecodedPicture();")
+            != std::string::npos &&
+            text.find("constautoofferAgain=[this]{OutputDecodedPicture();") != std::string::npos,
+        "both retry paths announce the first picture");
   std::printf("%s (%d checks, %d failed)\n", g_failures ? "PENDING-PICTURE FAILED" : "PENDING-PICTURE PASSED",
               g_checks, g_failures);
   return g_failures ? 1 : 0;

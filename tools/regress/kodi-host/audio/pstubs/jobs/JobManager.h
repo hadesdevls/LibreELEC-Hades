@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
 #pragma once
-// host tests of the music player: a job runs at once, on the thread that gives it, and is then freed
+// Jobs run inline unless the test puts the next submission on a worker.
+#include <thread>
 #include <utility>
 class CJob
 {
@@ -18,11 +19,15 @@ public:
 class CJobManager
 {
 public:
+  inline static thread_local std::jthread* next = nullptr;
   template<typename F>
   bool Submit(F&& work, CJob::PRIORITY = CJob::PRIORITY_LOW)
   {
     auto job = std::forward<F>(work);
-    job();
+    if (auto* thread = std::exchange(next, nullptr))
+      *thread = std::jthread(std::move(job));
+    else
+      job();
     return true;
   }
 };

@@ -1,0 +1,1634 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:24:49 +0000
+Subject: [PATCH] VideoPlayer: land an accurate jump on its picture, and sooner
+
+In files without decoding times the video could begin up to several
+pictures after the one that was asked for. It begins at that picture
+now. On the way there, pictures that no other one needs are not decoded,
+and there is no wait between those that are dropped. A jump of the
+viewer goes before the one that a stream makes to recover. The late
+start and the wait were found by CroqueMr.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   1 +
+ .../DVDCodecs/Video/CMakeLists.txt            |   3 +-
+ .../DVDCodecs/Video/DVDVideoCodec.h           |   3 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  41 +++-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   8 +
+ .../DVDCodecs/Video/SparePicture.h            | 144 ++++++++++++++
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |   7 +
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |   1 +
+ xbmc/cores/VideoPlayer/DVDMessage.cpp         |   4 +-
+ xbmc/cores/VideoPlayer/DVDMessage.h           |  23 ++-
+ xbmc/cores/VideoPlayer/DVDMessageQueue.cpp    |  19 +-
+ xbmc/cores/VideoPlayer/DVDMessageQueue.h      |   7 +-
+ .../cores/VideoPlayer/Interface/DemuxPacket.h |   3 +
+ xbmc/cores/VideoPlayer/PendingPicture.h       |   7 +-
+ xbmc/cores/VideoPlayer/SeekDrop.h             | 163 ++++++++++++++++
+ .../VideoPlayer/SubtitleReplayBoundary.h      | 107 +++++++++++
+ xbmc/cores/VideoPlayer/VideoOnlyReopen.h      |  20 +-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 179 ++++++++++--------
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  11 ++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  67 +++----
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |   8 +-
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |   1 +
+ .../test/TestSubtitleReplayBoundary.cpp       | 158 ++++++++++++++++
+ 23 files changed, 848 insertions(+), 137 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Video/SparePicture.h
+ create mode 100644 xbmc/cores/VideoPlayer/SeekDrop.h
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleReplayBoundary.h
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestSubtitleReplayBoundary.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index cf75bdd3301508948e96094f693c4316c0bfba28..a3c48d981fa75b07111011885b070ead964d7a14 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -93,6 +93,7 @@ set(HEADERS AudioSinkAE.h
+             SourceRate.h
+             StereoEyeSize.h
+             SubtitleFileTime.h
++            SubtitleReplayBoundary.h
+             SubtitleSeekMemory.h
+             SubtitleSeekSearch.h
+             VideoPlayer.h
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index 0592834ffd8ccff067cec0f74916f2ae4fbf9b4e..6ad725ec9ec6ddf672ad34c0b3c807c3c995866b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -10,7 +10,8 @@ set(HEADERS AddonVideoCodec.h
+             DVPairingTime.h
+             DrainRestart.h
+             HdrStaticMetadata.h
+-            MultiviewPacker.h)
++            MultiviewPacker.h
++            SparePicture.h)
+ 
+ if(TARGET ffmpeg::libpostproc)
+   list(APPEND SOURCES DVDVideoPPFFmpeg.cpp)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 03ebe09d7d6860ca11aca84fc40cb23e45eeda39..ea81245e639a95a6659e1bf2c397bbd333cccf15 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -221,6 +221,9 @@ private:
+ //! the film (VideoPlayerVideo, FilmTimer.h)
+ #define DVP_FLAG_FILM               0x00000020
+ 
++//! Hades: the picture of this packet is not shown (an accurate seek), and may be left undecoded where no other is made
++//! from it (SparePicture.h)
++#define DVD_CODEC_CTRL_SPARE        0x00800000
+ #define DVD_CODEC_CTRL_SKIPDEINT    0x01000000  //< request to skip a deinterlacing cycle, if possible
+ #define DVD_CODEC_CTRL_NO_POSTPROC  0x02000000  //< see GetCodecStats
+ #define DVD_CODEC_CTRL_HURRY        0x04000000  //< see GetCodecStats
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index add7c4964bfb347a64fac48c78bda7e254442f3f..da708566584470ad0b7f8ac3aabab6d4df0351a8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1040,6 +1040,16 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+                                m_pCodecContext->codec_id == AV_CODEC_ID_HEVC && !m_multiview &&
+                                !(hints.flags & StreamFlags::FLAG_STILL_IMAGES),
+                            m_pCodecContext->extradata, m_pCodecContext->extradata_size);
++
++  // Hades: (not where the Dolby Vision metadata of a picture may refer to that of an earlier one: FFmpeg does not read
++  // it of a picture that it leaves out)
++  m_spareAllowed = (m_pCodecContext->codec_id == AV_CODEC_ID_HEVC ||
++                    m_pCodecContext->codec_id == AV_CODEC_ID_H264) &&
++                   !m_multiview && hints.dovi.dv_md_compression == 0;
++  m_spare.Configure(m_pCodecContext->codec_id == AV_CODEC_ID_HEVC, m_pCodecContext->extradata,
++                    static_cast<size_t>(std::max(0, m_pCodecContext->extradata_size)));
++  m_spareLast = AV_NOPTS_VALUE;
++  m_spareInRow = 0;
+ #ifdef HAVE_DVBRIDGE
+   if (NeedsDVEnhancement())
+   {
+@@ -1749,6 +1759,7 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
+                ? AV_NOPTS_VALUE
+                : static_cast<int64_t>(std::llround(given / DVD_TIME_BASE * AV_TIME_BASE));
+   };
++  PassOverSpare(*avpkt);
+   const bool sendAgain = SendPacket(
+       avpkt, {packet.dts, packet.m_ptsOffset, packet.recoveryPoint, packet.decodeOnly,
+               demuxed(packet.pts, packet.unsurePts), demuxed(packet.dts, packet.unsureDts)});
+@@ -1763,6 +1774,23 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
+   return !sendAgain;
+ }
+ 
++// Hades: a picture before the target of a seek is not decoded where no other is made from it. Only a packet that comes
++// for the first time: one given again after a drain is decoded as it was.
++void CDVDVideoCodecFFmpeg::PassOverSpare(const AVPacket& packet)
++{
++  if (!(m_codecControlFlags & DVD_CODEC_CTRL_SPARE) || !m_spareAllowed)
++    return;
++  // (the deinterlacer, and the search for a film in interlaced video, look at the pictures before; and the pictures of
++  // the enhancement layer wait for one of the base layer to come out)
++  constexpr int IN_ROW_MOST = 16;
++  const bool spare = m_spare.Is(packet.data, static_cast<size_t>(std::max(0, packet.size))) &&
++                     !m_interlaced && packet.pts != AV_NOPTS_VALUE && m_spareInRow < IN_ROW_MOST;
++  m_pCodecContext->skip_frame = spare ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
++  m_spareInRow = spare ? m_spareInRow + 1 : 0;
++  if (spare)
++    m_spareLast = std::max(m_spareLast, packet.pts);
++}
++
+ // Hades: what AddData() did with each packet, also with one that the decoder is given again after a
+ // drain (CDrainRestart: a copy of the packet as it was given, with what came with it). Returns
+ // whether the packet is to be sent again (the decoder did not take it).
+@@ -2821,7 +2849,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetBasePicture(VideoPicture* pVid
+   // here we got a frame
+   int64_t framePTS = m_pDecodedFrame->best_effort_timestamp;
+ 
+-  if (m_pCodecContext->skip_frame > AVDISCARD_DEFAULT)
++  // Hades: (those left out before the target of a seek are not pictures dropped, nor is the time between two of the
++  // others that of a picture)
++  const bool late = (m_codecControlFlags & DVD_CODEC_CTRL_SPARE) == 0 &&
++                    m_pCodecContext->skip_frame > AVDISCARD_DEFAULT;
++  if (late)
+   {
+     if (m_dropCtrl.m_state == CDropControl::VALID &&
+         m_dropCtrl.m_lastPTS != AV_NOPTS_VALUE &&
+@@ -2833,7 +2865,10 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetBasePicture(VideoPicture* pVid
+         m_droppedFrames++;
+     }
+   }
+-  m_dropCtrl.Process(framePTS, m_pCodecContext->skip_frame > AVDISCARD_DEFAULT);
++  if (m_spareLast != AV_NOPTS_VALUE && framePTS <= m_spareLast)
++    m_dropCtrl.Reset(false);
++  else
++    m_dropCtrl.Process(framePTS, late);
+ 
+   if (m_pDecodedFrame->flags & AV_FRAME_FLAG_KEY)
+   {
+@@ -3089,6 +3124,8 @@ void CDVDVideoCodecFFmpeg::Reset()
+   m_filters = "";
+   FilterClose();
+   m_dropCtrl.Reset(false);
++  m_spareLast = AV_NOPTS_VALUE;
++  m_spareInRow = 0;
+ }
+ 
+ void CDVDVideoCodecFFmpeg::Reopen()
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 95721cc360d782fb37e4718695b4a5809840fcc6..6897f214c9ff0e2431d482382b8356e3341d271a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -13,6 +13,7 @@
+ #include "DVPairingTime.h"
+ #include "DrainRestart.h"
+ #include "HdrStaticMetadata.h"
++#include "SparePicture.h"
+ #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
+ #include "cores/VideoPlayer/MultiviewChoice.h"
+@@ -85,6 +86,13 @@ protected:
+   void ResetWithin();
+   //! Hades: an HEVC stream that goes on after its decoder was drained in the middle of it
+   CDrainRestart m_drainRestart;
++  //! Hades: the pictures before the target of a seek that no other is made from are not decoded (SparePicture.h);
++  //! whether the stream allows it, the last of them, and how many in a row
++  CSparePicture m_spare;
++  bool m_spareAllowed = false;
++  int64_t m_spareLast = AV_NOPTS_VALUE;
++  int m_spareInRow = 0;
++  void PassOverSpare(const AVPacket& packet);
+   //! Hades: pictures decoded and left out, not presented (VideoPicture::decodeOnly)
+   uint64_t m_decodeOnlyLeftOut{0};
+   //! Hades: HDR10+ across pictures without metadata of their own
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/SparePicture.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/SparePicture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..829dbcfc2570840f939feb3398822a06b328ad23
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/SparePicture.h
+@@ -0,0 +1,144 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++/*!
++ * \brief Hades: whether no other picture is made from the one of a packet, in H.264 and HEVC
++ *
++ * For the pictures before the target of an accurate seek (SeekDrop.h), which are decoded only for those made from them.
++ * FFmpeg can leave the others out (AVDISCARD_NONREF), but takes any HEVC picture of a "sub-layer non-reference" type
++ * for one of them. That only says that no picture of its own temporal sub-layer is made from it (ITU-T H.265 7.4.2.2):
++ * one of a higher sub-layer may be, and then came out damaged, also after the target. So FFmpeg is only asked for the
++ * packets that this says, those of the highest sub-layer that the stream may have.
++ */
++class CSparePicture
++{
++public:
++  //! What the stream says before its first packet: how its units are framed, and its sub-layers
++  void Configure(bool hevc, const uint8_t* extradata, size_t size)
++  {
++    *this = {};
++    m_hevc = hevc;
++    if (!extradata || size < 7)
++      return;
++    if (extradata[0] != 1)
++      Units(extradata, size, 0,
++            [this](const uint8_t* unit, size_t bytes) { return Look(unit, bytes); });
++    else if (!hevc)
++      m_lengthSize = (extradata[4] & 3) + 1;
++    else if (size >= 23)
++    {
++      // (hvcC: arrays of units, each of them with a length of two bytes)
++      m_lengthSize = (extradata[21] & 3) + 1;
++      const uint8_t* p = extradata + 23;
++      const uint8_t* const end = extradata + size;
++      for (int arrays = extradata[22]; arrays > 0 && end - p >= 3; --arrays)
++      {
++        int units = p[1] << 8 | p[2];
++        for (p += 3; units > 0 && end - p >= 2; --units)
++        {
++          const size_t bytes = static_cast<size_t>(p[0] << 8 | p[1]);
++          p += 2;
++          if (bytes > static_cast<size_t>(end - p))
++            return;
++          Look(p, bytes);
++          p += bytes;
++        }
++      }
++    }
++  }
++
++  //! A packet, whole. It may bring the parameter sets of the pictures from it on
++  bool Is(const uint8_t* data, size_t size)
++  {
++    m_answer = Answer::NONE;
++    if (data)
++      Units(data, size, m_lengthSize,
++            [this](const uint8_t* unit, size_t bytes) { return Look(unit, bytes); });
++    return m_answer == Answer::SPARE;
++  }
++
++private:
++  enum class Answer
++  {
++    NONE,
++    SPARE,
++    NEEDED
++  };
++
++  //! \return whether to go on: up to the first unit of the picture
++  bool Look(const uint8_t* unit, size_t size)
++  {
++    if (!m_hevc)
++    {
++      const int type = size > 0 ? unit[0] & 0x1f : 0;
++      if (type < 1 || type > 5)
++        return true;
++      m_answer = (unit[0] & 0x60) == 0 ? Answer::SPARE : Answer::NEEDED;
++      return false;
++    }
++
++    // (the units of another layer, a second view or the enhancement layer of Dolby Vision, are not of this picture)
++    if (size < 3 || (unit[0] & 1) != 0 || unit[1] >> 3 != 0)
++      return true;
++    const int type = unit[0] >> 1 & 0x3f;
++    if (type == SPS)
++      m_subLayers = std::max(m_subLayers, (unit[2] >> 1 & 7) + 1);
++    if (type >= 32)
++      return true;
++    const int subLayer = unit[1] & 7; // (nuh_temporal_id_plus1)
++    m_answer = type <= RSV_VCL_N14 && type % 2 == 0 && m_subLayers > 0 && subLayer == m_subLayers
++                   ? Answer::SPARE
++                   : Answer::NEEDED;
++    return false;
++  }
++
++  template<typename Unit>
++  static void Units(const uint8_t* data, size_t size, int lengthSize, const Unit& unit)
++  {
++    const uint8_t* p = data;
++    const uint8_t* const end = data + size;
++    if (lengthSize > 0)
++    {
++      while (end - p > lengthSize)
++      {
++        size_t bytes = 0;
++        for (int i = 0; i < lengthSize; ++i)
++          bytes = bytes << 8 | *p++;
++        if (bytes > static_cast<size_t>(end - p) || !unit(p, bytes))
++          return;
++        p += bytes;
++      }
++      return;
++    }
++    // (only the first bytes of a unit are looked at, so its end is that of the packet)
++    for (; end - p > 3; ++p)
++    {
++      if (p[0] == 0 && p[1] == 0 && p[2] == 1)
++      {
++        p += 3;
++        if (!unit(p, static_cast<size_t>(end - p)))
++          return;
++        --p;
++      }
++    }
++  }
++
++  static constexpr int RSV_VCL_N14 = 14;
++  static constexpr int SPS = 33;
++
++  bool m_hevc{false};
++  int m_lengthSize{0}; //!< 0: start codes
++  int m_subLayers{0}; //!< the most that a parameter set of the stream allows, 0: none seen
++  Answer m_answer{Answer::NONE};
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index e358df44f71c222b2a9716eca81cc4c46c17bbf7..98456847967b3698f0ccf90bdad4be86efc1f120 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -62,6 +62,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <sstream>
++#include <string_view>
+ #include <tuple>
+ #include <utility>
+ #include <vector>
+@@ -788,6 +789,10 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool
+ 
+   // we need to know if this is matroska, avi or sup later
+   m_bMatroska = strncmp(m_pFormatContext->iformat->name, "matroska", 8) == 0;	// for "matroska.webm"
++  // A seek to a Matroska block or a MOV sample can return a new packet
++  // at the same time as the last packet the player already has.
++  const std::string_view demuxerName{m_pFormatContext->iformat->name};
++  m_replayPositions = m_bMatroska || demuxerName == "mov" || demuxerName.starts_with("mov,");
+   m_bAVI = strcmp(m_pFormatContext->iformat->name, "avi") == 0;
+   m_bSup = strcmp(m_pFormatContext->iformat->name, "sup") == 0;
+ 
+@@ -3150,6 +3155,8 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+             memcpy(pPacket->pData, m_pkt.pkt.data, pPacket->iSize);
+ 
+           m_lastPacketPos = m_pkt.pkt.pos; // (Hades: LastPacketPosition())
++          if (m_replayPositions && !m_checkTransportStream)
++            pPacket->replayPosition = m_lastPacketPos;
+           pPacket->pts =
+               ConvertTimestamp(m_pkt.pkt.pts, stream->time_base.den, stream->time_base.num);
+           pPacket->dts =
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index eab764bbd9113bff007c5f516df2751c42cbfc92..6dc12102605ce5750fd5211ef4360136ea61a886 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -327,6 +327,7 @@ protected:
+ 
+   double   m_currentPts; // used for stream length estimation
+   bool     m_bMatroska;
++  bool     m_replayPositions{false};
+   bool     m_bAVI;
+   bool     m_bSup;
+   int      m_speed;
+diff --git a/xbmc/cores/VideoPlayer/DVDMessage.cpp b/xbmc/cores/VideoPlayer/DVDMessage.cpp
+index 813778097d472e60f8470f7779fcd30369f8b30a..bc11ef6c14edf9a96fb9036470fa7c5bad6e0810 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessage.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessage.cpp
+@@ -89,10 +89,12 @@ void CDVDMsgGeneralSynchronize::Wait(std::atomic<bool>& abort, unsigned int sour
+ /**
+  * CDVDMsgDemuxerPacket --- DEMUXER_PACKET
+  */
+-CDVDMsgDemuxerPacket::CDVDMsgDemuxerPacket(DemuxPacket* packet, bool drop) : CDVDMsg(DEMUXER_PACKET)
++CDVDMsgDemuxerPacket::CDVDMsgDemuxerPacket(DemuxPacket* packet, bool drop, double target)
++  : CDVDMsg(DEMUXER_PACKET)
+ {
+   m_packet = packet;
+   m_drop   = drop;
++  m_target = target;
+ }
+ 
+ CDVDMsgDemuxerPacket::~CDVDMsgDemuxerPacket()
+diff --git a/xbmc/cores/VideoPlayer/DVDMessage.h b/xbmc/cores/VideoPlayer/DVDMessage.h
+index a06da69ce357aaab057f636ff5d53dea2889643c..a5ab53146b0db2dc9a3fad667341bcb63a47d65d 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessage.h
++++ b/xbmc/cores/VideoPlayer/DVDMessage.h
+@@ -10,11 +10,13 @@
+ 
+ #include "FileItem.h"
+ #include "cores/IPlayer.h"
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
+ 
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <string.h>
+ #include <string>
+ #include <utility>
+@@ -71,7 +73,9 @@ public:
+ 
+     // subtitle related messages
+     SUBTITLE_CLUTCHANGE,
+-    SUBTITLE_ADDFILE
++    SUBTITLE_ADDFILE,
++
++    PLAYER_REFRESH                  // player recovery or retry of a held step
+   };
+   // clang-format on
+ 
+@@ -151,6 +155,18 @@ typedef CDVDMsgType<double> CDVDMsgDouble;
+ //////
+ ////////////////////////////////////////////////////////////////////////////////
+ 
++class CDVDMsgPlayerRefresh : public CDVDMsg
++{
++public:
++  explicit CDVDMsgPlayerRefresh(std::optional<int64_t> timeMs)
++    : CDVDMsg(PLAYER_REFRESH), m_timeMs(timeMs)
++  {
++  }
++
++  //! No time means only to retry a step the player still holds.
++  const std::optional<int64_t> m_timeMs;
++};
++
+ class CDVDMsgPlayerSetAudioStream : public CDVDMsg
+ {
+ public:
+@@ -336,13 +352,16 @@ private:
+ class CDVDMsgDemuxerPacket : public CDVDMsg
+ {
+ public:
+-  CDVDMsgDemuxerPacket(DemuxPacket* packet, bool drop = false);
++  CDVDMsgDemuxerPacket(DemuxPacket* packet, bool drop = false, double target = DVD_NOPTS_VALUE);
+   ~CDVDMsgDemuxerPacket() override;
+   DemuxPacket* GetPacket() { return m_packet; }
+   unsigned int GetPacketSize();
+   bool GetPacketDrop() { return m_drop; }
++  //! Hades: where the player began, or is to, when the packet was sent (SeekDrop.h)
++  double GetTarget() const { return m_target; }
+   DemuxPacket* m_packet;
+   bool m_drop;
++  double m_target;
+ };
+ 
+ class CDVDMsgDemuxerReset : public CDVDMsg
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+index 519d50f20b8e31617d9be4744f080bf84f3b5a7b..7e71ddb23a4ad8abcc699523269701d297d2603d 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+@@ -332,26 +332,29 @@ unsigned CDVDMessageQueue::GetPacketCount(CDVDMsg::Message type)
+   return count;
+ }
+ 
+-bool CDVDMessageQueue::HasPendingSeek() const
++bool CDVDMessageQueue::HasPendingSeek(bool includeRefresh) const
+ {
+   std::unique_lock lock(m_section);
+-  const auto movesPlayback = [](const DVDMessageListItem& item)
++  const auto movesPlayback = [includeRefresh](const DVDMessageListItem& item)
+   {
+     return item.message->IsType(CDVDMsg::PLAYER_SEEK) ||
+            item.message->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER) ||
+-           item.message->IsType(CDVDMsg::PLAYER_SET_STATE);
++           item.message->IsType(CDVDMsg::PLAYER_SET_STATE) ||
++           item.message->IsType(CDVDMsg::PLAYER_OPENFILE) ||
++           (includeRefresh && item.message->IsType(CDVDMsg::PLAYER_REFRESH));
+   };
+   return std::any_of(m_messages.begin(), m_messages.end(), movesPlayback) ||
+          std::any_of(m_prioMessages.begin(), m_prioMessages.end(), movesPlayback);
+ }
+ 
+-void CDVDMessageQueue::PutSubtitleRefresh(const std::shared_ptr<CDVDMsgPlayerSeek>& seek)
++void CDVDMessageQueue::PutPlaybackRefresh(std::optional<int64_t> timeMs)
+ {
+-  // Hold the queue through the insertion. A later seek supersedes
+-  // this one in VideoPlayer, just as it does for two manual seeks.
++  // A new refresh can replace an older one. A step waits for either.
++  // Keep the lock through Put so a seek cannot slip between the two.
+   std::unique_lock lock(m_section);
+-  if (m_bInitialized && !m_bAbortRequest && !HasPendingSeek())
+-    Put(seek);
++  const bool retryOnly = !timeMs;
++  if (m_bInitialized && !m_bAbortRequest && !HasPendingSeek(retryOnly))
++    Put(std::make_shared<CDVDMsgPlayerRefresh>(timeMs));
+ }
+ 
+ bool CDVDMessageQueue::IsEmpty() const
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.h b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+index cc7433a9c863909b3ceacd9490c22a730b09fd63..d088c1639159391dabd74b7ff6b3ef35f51b6cbd 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.h
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+@@ -15,6 +15,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <list>
++#include <optional>
+ #include <string>
+ 
+ struct DVDMessageListItem
+@@ -80,9 +81,9 @@ public:
+   int GetDataSize() const { return m_iDataSize; }
+   double GetTimeSize() const;
+   unsigned GetPacketCount(CDVDMsg::Message type);
+-  bool HasPendingSeek() const;
+-  //! Only request a subtitle refresh if the user has no seek pending.
+-  void PutSubtitleRefresh(const std::shared_ptr<CDVDMsgPlayerSeek>& seek);
++  bool HasPendingSeek(bool includeRefresh = true) const;
++  //! Request a refresh or, without a time, retry a held step.
++  void PutPlaybackRefresh(std::optional<int64_t> timeMs);
+   //! Hades: no message is queued (of any priority)
+   bool IsEmpty() const;
+   bool ReceivedAbortRequest() { return m_bAbortRequest; }
+diff --git a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+index 3f344d3def70f99eb75fa1593358bd6ff7622bfd..7947c7307a01556c63f5cb8feec64d5e6a070ff7 100644
+--- a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
++++ b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+@@ -71,6 +71,9 @@ extern "C"
+     //! this is, and not when it is shown (DVDCodecs/Video/DVPairingTime.h).
+     double unsurePts{DVD_NOPTS_VALUE};
+     double unsureDts{DVD_NOPTS_VALUE};
++
++    //! Position of the input block for matching packets after a reread, or -1 if unknown.
++    int64_t replayPosition{-1};
+   };
+ 
+ #ifdef __cplusplus
+diff --git a/xbmc/cores/VideoPlayer/PendingPicture.h b/xbmc/cores/VideoPlayer/PendingPicture.h
+index 88ccb67dd1c52b5ff2d3180f2988141256aa093a..3f3edc590dc2d5567c7c15ca385165db29af1ca0 100644
+--- a/xbmc/cores/VideoPlayer/PendingPicture.h
++++ b/xbmc/cores/VideoPlayer/PendingPicture.h
+@@ -43,17 +43,22 @@ struct Take
+  * \param priorityOnly what was last done asks for priority messages only (a packet that the decoder
+  *        refused, a picture that the renderer did not take)
+  * \param pictureWaits a picture is kept for the renderer
++ * \param seekDropped the last thing done was to drop a picture before the target of a seek (SeekDrop.h): the next one
++ *        is asked for at once, with a look at the messages. A wait for each, of a millisecond and more, came on top
++ *        of decoding up to the target, a tenth of a second and more in a long group of pictures (found by CroqueMr,
++ *        xbmc PR 291 of his Kodi)
+  * \param timeout the wait for a message otherwise
+  */
+ constexpr Take NextMessage(bool waitSync,
+                            bool paused,
+                            bool priorityOnly,
+                            bool pictureWaits,
++                           bool seekDropped,
+                            std::chrono::milliseconds timeout)
+ {
+   constexpr std::chrono::milliseconds SOON{1};
+   if (priorityOnly)
+-    return {1, SOON};
++    return {1, seekDropped && !paused && !pictureWaits ? std::chrono::milliseconds::zero() : SOON};
+   if (waitSync || paused)
+     return {1, timeout};
+   if (pictureWaits)
+diff --git a/xbmc/cores/VideoPlayer/SeekDrop.h b/xbmc/cores/VideoPlayer/SeekDrop.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a715a4e9b67f18085330d8dd05012b7b83eb958
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SeekDrop.h
+@@ -0,0 +1,163 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++#include <algorithm>
++
++namespace KODI
++{
++namespace VIDEOPLAYER
++{
++namespace SEEK_DROP
++{
++
++/*!
++ * \brief Hades: which pictures an accurate seek drops, to begin with the one at its target
++ *
++ * The player drops the packets before the target, and CVideoPlayerVideo the pictures that the decoder still gives of
++ * them: those before the first packet that was kept. Two things made it drop pictures after the target as well:
++ *  - the time of that packet is not always its first picture's. A file that gives no decoding times (many MKV) has the
++ *    time of the picture alone, and the first packet at or after the target is often a picture that others, which come
++ *    after it, are shown before: with three B pictures between two others the video began three pictures late. With a
++ *    decoding time after the target, the picture between the two was lost;
++ *  - the times go to the decoder in whole microseconds, cut and not rounded: a picture came back up to one earlier
++ *    than its packet, and the one at the target, taken as before it, was dropped.
++ *
++ * (Both found by CroqueMr in this same code, xbmc PR 290 of his Kodi.)
++ *
++ * CSeekDrop, below, holds the rest of what the video thread needs for it.
++ */
++
++/*!
++ * \brief The time of the first picture to show
++ * \param dts, pts the times of the first packet kept, DVD_NOPTS_VALUE: none
++ * \param target where the player was to begin, DVD_NOPTS_VALUE: not known. Where the seek landed so far before it that
++ *        nothing is dropped up to it, the packet is earlier, and its time counts
++ */
++constexpr double From(double dts, double pts, double target)
++{
++  const double packet = dts != DVD_NOPTS_VALUE ? dts : pts;
++  if (packet == DVD_NOPTS_VALUE || target == DVD_NOPTS_VALUE)
++    return packet;
++  return std::min(packet, target);
++}
++
++//! Whether a picture is before it, by more than the times lose on their way through the decoder
++constexpr bool Before(double pts, double from)
++{
++  constexpr double LOST = 1.0; // us
++  return pts < from - LOST;
++}
++
++//! How many pictures a decoder may hold back to put them in order: the largest buffer of H.264 (A.3.1)
++constexpr int REORDER_MOST = 16;
++
++/*!
++ * \brief Whether the picture of a packet can be left undecoded when no other picture is made from it
++ *
++ * Every picture from the key frame to the target was decoded, and thrown away. Those that no other is made from (half
++ * of the pictures of many files) can be passed over, as the decoder knows of each: a seek in a film with ten seconds
++ * between its key frames then has about half as much to decode.
++ * \param reorder how long before the target that ends: the decoder of H.264 finds out from the pictures that it gives
++ *        how many it must hold back, so that the last ones before the target are all decoded
++ */
++constexpr bool Spare(double pts, double target, double reorder)
++{
++  return pts != DVD_NOPTS_VALUE && target != DVD_NOPTS_VALUE && Before(pts, target - reorder);
++}
++
++/*!
++ * \brief The pictures that an accurate seek drops, from a flush to the first one shown
++ *
++ * The player tells with each packet whether it is before the target. It goes by the decoding time, and a decoder may
++ * give a picture at the target or after it while such packets still come: the key frame that begins the next group of
++ * an HEVC film makes it give all that it held. The time of the picture decides, then, from the first packet on; a
++ * packet of a part that is cut out has no target, and all that comes with it is dropped.
++ */
++class CSeekDrop
++{
++public:
++  struct Ask
++  {
++    bool drop{false}; //!< the pictures that come out with it are not shown, none of them
++    bool spare{false}; //!< its picture may be left undecoded (Spare())
++  };
++
++  void Flush() { *this = {}; }
++
++  /*!
++   * \brief A packet, before it goes to the decoder. One that the decoder did not take may be told again
++   * \param dropped whether the player drops it
++   * \param target where the player is to begin, DVD_NOPTS_VALUE: not known, or the packet is dropped for another reason
++   */
++  constexpr Ask Packet(bool dropped, double dts, double pts, double target, double reorder)
++  {
++    if (!dropped)
++    {
++      m_waiting = false;
++      if (m_dropping)
++      {
++        m_dropping = false;
++        m_from = From(dts, pts, target);
++      }
++      return {};
++    }
++    if (m_waiting)
++    {
++      m_dropping = true;
++      m_from = target;
++    }
++    if (target == DVD_NOPTS_VALUE)
++      return {true, false};
++    // from the first picture at the target on, or one whose time is not known, each is looked at (Picture())
++    m_reached = m_reached || pts == DVD_NOPTS_VALUE || !Before(pts, target);
++    return {!m_reached, Spare(pts, target, reorder)};
++  }
++
++  /*!
++   * \brief A picture that the decoder gave
++   * \param pts its time, DVD_NOPTS_VALUE: none. It must not end this, as the stream would begin without a time
++   * \return whether it is dropped
++   */
++  constexpr bool Picture(double pts)
++  {
++    if (!Dropping())
++      return false;
++    const bool before = m_from == DVD_NOPTS_VALUE || pts == DVD_NOPTS_VALUE || Before(pts, m_from);
++    // where the times are wrong the video begins all the same, so many pictures after the last packet dropped
++    if (before && (m_dropping || ++m_after <= AFTER_MOST))
++    {
++      ++m_count;
++      return true;
++    }
++    m_waiting = false;
++    m_dropping = false;
++    m_from = DVD_NOPTS_VALUE;
++    return false;
++  }
++
++  constexpr bool Dropping() const { return m_dropping || m_from != DVD_NOPTS_VALUE; }
++  constexpr int Count() const { return m_count; } //!< dropped since the flush
++
++  static constexpr int AFTER_MOST = 250;
++
++private:
++  bool m_waiting{true}; //!< no packet was kept, and no picture shown
++  bool m_dropping{false}; //!< every packet so far was dropped
++  bool m_reached{false};
++  double m_from{DVD_NOPTS_VALUE};
++  int m_count{0};
++  int m_after{0};
++};
++
++} // namespace SEEK_DROP
++} // namespace VIDEOPLAYER
++} // namespace KODI
+diff --git a/xbmc/cores/VideoPlayer/SubtitleReplayBoundary.h b/xbmc/cores/VideoPlayer/SubtitleReplayBoundary.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a02c5848046322b34ea8dc026a563c2db4891486
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleReplayBoundary.h
+@@ -0,0 +1,107 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <limits>
++
++namespace KODI::VIDEOPLAYER
++{
++// The last A/V packet sent before a reread. A Matroska block may
++// supply several packets, even with the same time and identical contents.
++class CSubtitleReplayBoundary
++{
++public:
++  enum class Match
++  {
++    UNKNOWN,
++    OLD,
++    NEW
++  };
++
++  void Clear() { *this = {}; }
++
++  void Sent(int64_t byte, double time)
++  {
++    if (byte < 0)
++    {
++      if (m_byte >= 0)
++        Clear();
++      return;
++    }
++    if (byte < m_byte)
++      Clear();
++    if (byte != m_byte)
++    {
++      m_previous = m_byte;
++      m_byte = byte;
++      m_count = 1;
++      m_headTime = time;
++    }
++    else if (m_count < std::numeric_limits<unsigned int>::max())
++      ++m_count;
++  }
++
++  void Rewind()
++  {
++    m_left = m_count;
++    m_confirmed = -1;
++  }
++
++  // Break a time tie only after seeing the boundary. Inside a shared
++  // block, require the same preceding block. Some packets in a lace have
++  // no time at all, so count every packet, including the untimed ones.
++  Match Compare(int64_t byte, bool timed, bool tied)
++  {
++    if (m_byte < 0 || m_count == std::numeric_limits<unsigned int>::max())
++      return Match::UNKNOWN;
++    if (byte >= 0 && byte < m_byte && m_left == m_count)
++    {
++      // Untimed samples in an earlier block only follow its timed
++      // packet when that packet was itself part of the replay.
++      if (timed)
++        m_confirmed = byte;
++      else if (byte == m_confirmed)
++        return Match::OLD;
++      else
++        m_confirmed = -1;
++      return Match::UNKNOWN;
++    }
++    const bool fromStart = m_confirmed >= 0 && m_confirmed == m_previous;
++    if (byte == m_byte && m_left != 0)
++    {
++      if (--m_left == 0 && timed && !tied)
++        Clear();
++      return fromStart ? Match::OLD : Match::UNKNOWN;
++    }
++    if (m_left == 0 &&
++        ((byte > m_byte && tied) || (byte == m_byte && fromStart && (!timed || tied))))
++      return Match::NEW;
++    Clear();
++    return Match::UNKNOWN;
++  }
++
++  // When the audio queue is kept for a video restart, never release
++  // an untimed sample on the strength of an unverified block head.
++  Match CompareAudio(int64_t byte, double time, bool timed, bool tied)
++  {
++    if (byte == m_byte && m_left == m_count && (!timed || time != m_headTime))
++      Clear();
++    return Compare(byte, timed, tied);
++  }
++
++private:
++  int64_t m_confirmed{-1};
++  int64_t m_byte{-1};
++  int64_t m_previous{-1};
++  unsigned int m_count{0};
++  unsigned int m_left{0};
++  double m_headTime{0.0};
++};
++} // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/VideoOnlyReopen.h b/xbmc/cores/VideoPlayer/VideoOnlyReopen.h
+index a285b7d0c84089eb2528c6a48b47b210cca52180..21b674b78f0fad07eba89615143bd67d4e1788a3 100644
+--- a/xbmc/cores/VideoPlayer/VideoOnlyReopen.h
++++ b/xbmc/cores/VideoPlayer/VideoOnlyReopen.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "SubtitleReplayBoundary.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ 
+ #include <cstdint>
+@@ -107,7 +108,8 @@ constexpr bool VideoLate(int64_t elapsedMs, bool videoBack)
+  *
+  * Armed with that packet's dts; a packet whose time (its dts, or its pts where it has none) is not
+  * later is thrown away, and one without any time too while none has passed (it cannot be told from
+- * the others). From the first one that is later, everything passes. Not armed (no packet was sent),
++ * the others). DropAudio also checks the original block and packet ordinal when available.
++ * From the first new packet, everything passes. Not armed (no packet was sent),
+  * everything passes.
+  */
+ class CRequeueFilter
+@@ -138,6 +140,22 @@ public:
+     return true;
+   }
+ 
++  // Only audio has a packet history. An untimed packet still needs
++  // the same preceding block and a confirmed new ordinal in this one.
++  bool DropAudio(double dts, double pts, int64_t byte, CSubtitleReplayBoundary& boundary)
++  {
++    if (!m_armed)
++      return false;
++    const double time = dts != DVD_NOPTS_VALUE ? dts : pts;
++    if (boundary.CompareAudio(byte, time, time != DVD_NOPTS_VALUE, time == m_until) ==
++        CSubtitleReplayBoundary::Match::NEW)
++    {
++      Disarm();
++      return false;
++    }
++    return Drop(dts, pts);
++  }
++
+ private:
+   double m_until = DVD_NOPTS_VALUE;
+   bool m_armed = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 3fb19104d61e057c2b4a3c51d78c0feda947b16d..721696a6e6a84f6a8715c55d9b3f133bf9ea76aa 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -3194,14 +3194,22 @@ bool CVideoPlayer::IsReplayedPacket(CDemuxStream* stream, DemuxPacket* packet)
+     if (!current->replaying || !CheckIsCurrent(*current, stream, packet))
+       continue;
+ 
+-    // A packet without timestamps can't be told from a new one, the stream keeps replaying
++#ifdef HAVE_DVBRIDGE
++    // Both seeks can leave the audio queue intact. Keep the full-queue
++    // exemption until ProcessAudioData makes the only decision.
++    if (current == &m_CurrentAudio && m_videoOnly.active && m_videoOnly.audio.Armed())
++      return false;
++#endif
+     const double dts{packet->dts != DVD_NOPTS_VALUE ? packet->dts : packet->pts};
++    using Match = KODI::VIDEOPLAYER::CSubtitleReplayBoundary::Match;
++    const Match match = current->replayBoundary.Compare(
++        packet->replayPosition, dts != DVD_NOPTS_VALUE, dts == current->dts);
+     if (dts == DVD_NOPTS_VALUE)
+-      return false;
+-
+-    // current->dts is the last dts the stream got, up to it the packets are replayed and
+-    // the first one past it ends the replay
+-    if (current->dts != DVD_NOPTS_VALUE && dts <= current->dts)
++    {
++      if (match != Match::NEW)
++        return match == Match::OLD;
++    }
++    else if (current->dts != DVD_NOPTS_VALUE && dts <= current->dts && match != Match::NEW)
+       return true;
+ 
+     current->replaying = false;
+@@ -3391,8 +3399,16 @@ void CVideoPlayer::ProcessAudioData(CDemuxStream* pStream, DemuxPacket* pPacket)
+ {
+ #ifdef HAVE_DVBRIDGE
+   // Hades: read again after the demuxer went back for the video alone, and sent before
+-  if (m_videoOnly.active && DropRequeued(m_videoOnly.audio, pPacket))
+-    return;
++  if (m_videoOnly.active && m_videoOnly.audio.Armed())
++  {
++    if (m_videoOnly.audio.DropAudio(pPacket->dts, pPacket->pts, pPacket->replayPosition,
++                                   m_CurrentAudio.replayBoundary))
++    {
++      CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++      return;
++    }
++    m_CurrentAudio.replaying = false;
++  }
+ #endif
+   CheckStreamChanges(m_CurrentAudio, pStream);
+ 
+@@ -3465,14 +3481,20 @@ void CVideoPlayer::ProcessVideoData(CDemuxStream* pStream, DemuxPacket* pPacket)
+     }
+   }
+ 
++  // Hades: (CheckPlayerInit() puts the time of the first packet kept in its place)
++  double target = m_CurrentVideo.inited ? DVD_NOPTS_VALUE : m_CurrentVideo.startpts;
+   bool drop = false;
+   if (CheckPlayerInit(m_CurrentVideo))
+     drop = true;
+ 
+   if (CheckSceneSkip(m_CurrentVideo))
++  {
+     drop = true;
++    // Hades: no picture that comes out with a packet of a part cut out is shown (SeekDrop.h)
++    target = DVD_NOPTS_VALUE;
++  }
+ 
+-  m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
++  m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop, target));
+ 
+   if (!drop)
+     m_CurrentVideo.packets++;
+@@ -4239,15 +4261,9 @@ void CVideoPlayer::HandlePlaySpeed()
+       EndVideoOnly("the video was not back in time");
+       CLog::Log(LOGWARNING,
+                 "DVBridge: the video stream opened again alone was not back in sync within {} "
+-                "ms: the whole player seeks back to where it is, as before",
++                "ms: requesting a refresh unless the user has already asked to seek",
+                 KODI::VIDEOPLAYER::LATE_MS);
+-      CDVDMsgPlayerSeek::CMode mode;
+-      mode.time = (int)GetUpdatedTime();
+-      mode.backward = true;
+-      mode.accurate = true;
+-      mode.trickplay = true;
+-      mode.sync = true;
+-      m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++      m_messenger.PutPlaybackRefresh(GetUpdatedTime());
+     }
+     else if (m_videoOnly.videoBack && !m_videoOnly.audio.Armed() &&
+              !m_videoOnly.subtitle.Armed() && !m_videoOnly.teletext.Armed() &&
+@@ -4428,6 +4444,9 @@ void CVideoPlayer::UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacke
+   else if(dts != DVD_NOPTS_VALUE && current.dts != DVD_NOPTS_VALUE)
+     current.dur = 0.1 * (current.dur * 9 + (dts - current.dts));
+ 
++  if (!current.replaying && (current.type == StreamType::AUDIO || current.type == StreamType::VIDEO))
++    current.replayBoundary.Sent(pPacket->replayPosition,
++                                pPacket->dts != DVD_NOPTS_VALUE ? pPacket->dts : pPacket->pts);
+   current.dts = dts;
+ 
+   current.dispTime = pPacket->dispTime;
+@@ -5049,9 +5068,7 @@ void CVideoPlayer::ApplySeekLeftOut()
+     return;
+   // (one asked for after it goes from its target, CSeekPending, and must not be put before it; nor
+   // the seek of a bookmark, whose state, PLAYER_SET_STATE, comes first and is for its seek only)
+-  if (m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) > 0 ||
+-      m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER) > 0 ||
+-      m_messenger.GetPacketCount(CDVDMsg::PLAYER_SET_STATE) > 0)
++  if (m_messenger.HasPendingSeek(false))
+   {
+     DropSeekLeftOut("another seek came after it");
+     return;
+@@ -5069,23 +5086,9 @@ void CVideoPlayer::ApplySeekLeftOut()
+     case CSeekLeftOut::Due::MAKE:
+       break;
+   }
+-  CSeekLeftOut::Step step = *m_seekLeftOut.Take();
+-  CDVDMsgPlayerSeek::CMode mode;
+-  mode.time = step.targetMs;
+-  mode.relative = false;
+-  mode.backward = step.backward;
+-  mode.accurate = false;
+-  mode.restore = step.restore;
+-  mode.trickplay = false;
+-  mode.sync = true;
+-  auto message = std::make_shared<CDVDMsgPlayerSeek>(mode);
+-  message->SetPending(std::move(step.ticket));
+-  message->SetOffset(step.offsetMs);
+-  CLog::Log(LOGINFO,
+-            "Seek: to {}, a step left out while the video of the seek before it was not in sync, "
+-            "made now that it is ({} ms after it was left out)",
+-            CSeekTrace::Time(step.targetMs), std::lround(nowMs - step.keptAtMs));
+-  m_messenger.Put(message);
++  // Leave the step with the player. A pause, flush or file change
++  // already in the queue can still cancel it before it is handled.
++  m_messenger.PutPlaybackRefresh(std::nullopt);
+ }
+ 
+ IDVDStreamPlayer* CVideoPlayer::GetStreamPlayer(unsigned int target)
+@@ -5296,6 +5299,51 @@ void CVideoPlayer::HandleMessages()
+ 
+   while (m_messenger.Get(pMsg, 0ms) == MSGQ_OK)
+   {
++    // A refresh must never make a user seek look superseded. A command
++    // with higher priority can overtake a refresh already in the queue.
++    if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) || pMsg->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER) ||
++        pMsg->IsType(CDVDMsg::PLAYER_SET_STATE) || pMsg->IsType(CDVDMsg::PLAYER_OPENFILE))
++      m_messenger.Flush(CDVDMsg::PLAYER_REFRESH);
++    else if (pMsg->IsType(CDVDMsg::PLAYER_REFRESH))
++    {
++      if (m_seekStateTag || m_messenger.HasPendingSeek())
++        continue;
++
++      const auto timeMs = static_cast<CDVDMsgPlayerRefresh&>(*pMsg).m_timeMs;
++      const double nowMs = m_clock.GetAbsoluteClock() / 1000;
++      const auto due = m_seekLeftOut.Check(
++          m_CurrentVideo.id < 0 || m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC, nowMs);
++      if (due == CSeekLeftOut::Due::TOO_LATE)
++        DropSeekLeftOut("the video was not in sync within 5 s of it");
++
++      CDVDMsgPlayerSeek::CMode mode;
++      if (due == CSeekLeftOut::Due::MAKE || (timeMs && m_seekLeftOut.Kept()))
++      {
++        // One seek does both jobs. Keep the precision of a full refresh.
++        auto step = *m_seekLeftOut.Take();
++        mode.time = step.targetMs;
++        mode.backward = step.backward;
++        mode.accurate = timeMs.has_value();
++        mode.restore = step.restore;
++        auto message = std::make_shared<CDVDMsgPlayerSeek>(mode);
++        message->SetPending(std::move(step.ticket));
++        message->SetOffset(step.offsetMs);
++        CLog::Log(LOGINFO,
++                  "Seek: to {}, making a held step {} ms after it was left out",
++                  CSeekTrace::Time(step.targetMs), std::lround(nowMs - step.keptAtMs));
++        pMsg = std::move(message);
++      }
++      else if (timeMs)
++      {
++        mode.time = static_cast<double>(*timeMs);
++        mode.backward = true;
++        mode.trickplay = true;
++        pMsg = std::make_shared<CDVDMsgPlayerSeek>(mode);
++      }
++      else
++        continue;
++    }
++
+     // Hades: the edition state of a bookmark (PLAYER_SET_STATE) is for the seek that comes right
+     // after it, and for no other: every seek taken from the queue takes it, also one that is left
+     // out (another seek after it, a relative seek), so that it never reaches a later seek
+@@ -5719,13 +5767,7 @@ void CVideoPlayer::HandleMessages()
+           {
+             m_dvd.iSelectedAudioStream = -1;
+             CloseStream(m_CurrentAudio, false, true); // (Hades: nextFollows)
+-            CDVDMsgPlayerSeek::CMode mode;
+-            mode.time = (int)GetUpdatedTime();
+-            mode.backward = true;
+-            mode.accurate = true;
+-            mode.trickplay = true;
+-            mode.sync = true;
+-            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++            m_messenger.PutPlaybackRefresh(GetUpdatedTime());
+           }
+         }
+         else if (!st.IsCurrent(m_CurrentAudio))
+@@ -5736,13 +5778,7 @@ void CVideoPlayer::HandleMessages()
+           OpenStream(m_CurrentAudio, st.demuxerId, st.id, st.source);
+           AdaptForcedSubtitles();
+ 
+-          CDVDMsgPlayerSeek::CMode mode;
+-          mode.time = (int)GetUpdatedTime();
+-          mode.backward = true;
+-          mode.accurate = true;
+-          mode.trickplay = true;
+-          mode.sync = true;
+-          m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++          m_messenger.PutPlaybackRefresh(GetUpdatedTime());
+         }
+       }
+     }
+@@ -5760,13 +5796,7 @@ void CVideoPlayer::HandleMessages()
+           {
+             m_dvd.iSelectedVideoStream = st.id;
+ 
+-            CDVDMsgPlayerSeek::CMode mode;
+-            mode.time = (int)GetUpdatedTime();
+-            mode.backward = true;
+-            mode.accurate = true;
+-            mode.trickplay = true;
+-            mode.sync = true;
+-            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++            m_messenger.PutPlaybackRefresh(GetUpdatedTime());
+           }
+         }
+         else if (!st.IsCurrent(m_CurrentVideo)
+@@ -5800,13 +5830,7 @@ void CVideoPlayer::HandleMessages()
+           {
+             CloseStream(m_CurrentVideo, false);
+             OpenStream(m_CurrentVideo, st.demuxerId, st.id, st.source);
+-            CDVDMsgPlayerSeek::CMode mode;
+-            mode.time = (int)GetUpdatedTime();
+-            mode.backward = true;
+-            mode.accurate = true;
+-            mode.trickplay = true;
+-            mode.sync = true;
+-            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++            m_messenger.PutPlaybackRefresh(GetUpdatedTime());
+           }
+         }
+       }
+@@ -6820,15 +6844,7 @@ void CVideoPlayer::ReopenSubtitleStream(const SelectionStream& stream)
+   // Neither operation holds the queue lock. A user seek during either
+   // one also supplies the new track with its packets.
+   if (!GiveBackSubtitles() && !m_messenger.HasPendingSeek() && !RereadSubtitleData())
+-  {
+-    CDVDMsgPlayerSeek::CMode mode;
+-    mode.time = static_cast<double>(GetUpdatedTime());
+-    mode.backward = true;
+-    mode.accurate = true;
+-    mode.trickplay = true;
+-    mode.sync = true;
+-    m_messenger.PutSubtitleRefresh(std::make_shared<CDVDMsgPlayerSeek>(mode));
+-  }
++    m_messenger.PutPlaybackRefresh(GetUpdatedTime());
+ }
+ 
+ bool CVideoPlayer::RereadSubtitleData()
+@@ -6861,6 +6877,8 @@ bool CVideoPlayer::RereadSubtitleData()
+ 
+   m_CurrentAudio.replaying = m_CurrentAudio.id >= 0;
+   m_CurrentVideo.replaying = m_CurrentVideo.id >= 0;
++  m_CurrentAudio.replayBoundary.Rewind();
++  m_CurrentVideo.replayBoundary.Rewind();
+ 
+   // Hades: the text lines on screen now that are stored before where the demuxer reads again, as
+   // after a seek (SubtitleSeekSearch.h): FlushBuffers() starts that search, and a re-read has none.
+@@ -7211,12 +7229,18 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+       }
+     }
+ 
++#ifdef HAVE_DVBRIDGE
++    if (m_videoOnly.active && (current.id != iStream || current.demuxerId != demuxerId ||
++                               current.source != source))
++      m_videoOnly.Forget(current.type);
++#endif
+     int oldId = current.id;
+     current.id = iStream;
+     current.demuxerId = demuxerId;
+     current.source = source;
+     current.demuxDisabled = false;
+     current.replaying = false;
++    current.replayBoundary.Clear();
+     current.hint = hint;
+     current.stream = (void*)stream;
+     current.lastdts = DVD_NOPTS_VALUE;
+@@ -7634,6 +7658,7 @@ bool CVideoPlayer::ReopenVideoOnly(const SelectionStream& st)
+ 
+   m_videoOnly = VideoOnlyState{};
+   m_videoOnly.audio.Arm(m_CurrentAudio.dts);
++  m_CurrentAudio.replayBoundary.Rewind();
+   m_videoOnly.subtitle.Arm(m_CurrentSubtitle.id >= 0 ? m_CurrentSubtitle.dts : DVD_NOPTS_VALUE);
+   m_videoOnly.teletext.Arm(m_CurrentTeletext.id >= 0 ? m_CurrentTeletext.dts : DVD_NOPTS_VALUE);
+   m_videoOnly.rds.Arm(m_CurrentRadioRDS.id >= 0 ? m_CurrentRadioRDS.dts : DVD_NOPTS_VALUE);
+@@ -8185,6 +8210,10 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers, bo
+   else if (current.type == StreamType::SUBTITLE)
+     m_speechSync->SetSubtitles(nullptr, "");
+ 
++#ifdef HAVE_DVBRIDGE
++  if (m_videoOnly.active)
++    m_videoOnly.Forget(current.type);
++#endif
+   current.Clear();
+   return true;
+ }
+@@ -8307,11 +8336,13 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+ 
+   m_CurrentAudio.dts         = DVD_NOPTS_VALUE;
+   m_CurrentAudio.replaying = false;
++  m_CurrentAudio.replayBoundary.Clear();
+   m_CurrentAudio.startpts    = startpts;
+   m_CurrentAudio.packets = 0;
+ 
+   m_CurrentVideo.dts         = DVD_NOPTS_VALUE;
+   m_CurrentVideo.replaying = false;
++  m_CurrentVideo.replayBoundary.Clear();
+   m_CurrentVideo.startpts    = startpts;
+   m_CurrentVideo.packets = 0;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index b1df0ea90921e3a09404086efe0e4414c2355606..16e19ff5f3d07f39bd4917798b194d23ff75d34b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -19,6 +19,7 @@
+ #include "SeekLeftOut.h"
+ #include "SeekPending.h"
+ #include "SourceRate.h"
++#include "SubtitleReplayBoundary.h"
+ #include "SubtitleSeekSearch.h"
+ #include "TimelineMap.h"
+ #include "VideoOnlyReopen.h"
+@@ -153,6 +154,7 @@ public:
+   bool inited;
+   bool demuxDisabled; // disabled in the demuxer since it was opened
+   bool replaying; // Demuxer re-reads what was already delivered, up to dts
++  KODI::VIDEOPLAYER::CSubtitleReplayBoundary replayBoundary;
+   unsigned int packets;
+   IDVDStreamPlayer::ESyncState syncState;
+   double starttime;
+@@ -193,6 +195,7 @@ public:
+     inited = false;
+     demuxDisabled = false;
+     replaying = false;
++    replayBoundary.Clear();
+     packets = 0;
+     syncState = IDVDStreamPlayer::SYNC_STARTING;
+     starttime = DVD_NOPTS_VALUE;
+@@ -861,6 +864,14 @@ protected:
+     KODI::VIDEOPLAYER::CRequeueFilter teletext;
+     KODI::VIDEOPLAYER::CRequeueFilter rds;
+     KODI::VIDEOPLAYER::CRequeueFilter id3;
++
++    void Forget(StreamType type)
++    {
++      if (type == StreamType::AUDIO)
++        audio.Disarm();
++      else if (type == StreamType::SUBTITLE)
++        subtitle.Disarm();
++    }
+   } m_videoOnly;
+   bool ReopenVideoOnly(const SelectionStream& st);
+   void EndVideoOnly(const char* why);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index e48a3bd755aa8a82fd21027501e9fbd4a6c4988e..38645e54811b60518d4b3cbf35859d9a3675f549 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -17,6 +17,7 @@
+ #include "OverlaySelection.h"
+ #include "PendingPicture.h"
+ #include "RepeatedField.h"
++#include "SeekDrop.h"
+ #include "ServiceBroker.h"
+ #include "StereoEyeSize.h"
+ #include "cores/DataCacheCore.h"
+@@ -301,10 +302,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+ 
+ void CVideoPlayerVideo::ResetSeekDrop()
+ {
+-  m_awaitingFirstKeptPacket = true;
+-  m_seekDropping = false;
+-  m_seekDropBeforePts = DVD_NOPTS_VALUE;
+-  m_seekDroppedPictures = 0;
++  m_seekDrop.Flush();
+ }
+ 
+ void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers)
+@@ -425,6 +423,14 @@ void CVideoPlayerVideo::Process()
+   bool bRequestDrop = false;
+   int iDropDirective;
+   bool onlyPrioMsgs = false;
++  bool seekDropped = false; // Hades: (PendingPicture.h)
++  const auto decoderOutput = [&]
++  {
++    const int before = m_seekDrop.Count();
++    const bool more = ProcessDecoderOutput(frametime, pts);
++    seekDropped = more && m_seekDrop.Count() > before;
++    return more;
++  };
+ 
+   m_videoStats.Start();
+   m_droppingStats.Reset();
+@@ -441,12 +447,13 @@ void CVideoPlayerVideo::Process()
+     // come meanwhile (PendingPicture.h); otherwise as before
+     auto take = KODI::VIDEOPLAYER::PENDING_PICTURE::NextMessage(
+         m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC, m_paused, onlyPrioMsgs,
+-        m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer, timeout);
++        m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer, seekDropped, timeout);
+ 
+     std::shared_ptr<CDVDMsg> pMsg;
+     MsgQueueReturnCode ret = GetMessage(pMsg, take.timeout, take.priority);
+ 
+     onlyPrioMsgs = false;
++    seekDropped = false;
+ 
+     if (MSGQ_IS_ERROR(ret))
+     {
+@@ -482,7 +489,7 @@ void CVideoPlayerVideo::Process()
+                 m_processInfo.IsFrameAdvance() ||
+                 m_syncState != IDVDStreamPlayer::SYNC_INSYNC) && !m_paused)
+       {
+-        if (ProcessDecoderOutput(frametime, pts))
++        if (decoderOutput())
+         {
+           onlyPrioMsgs = true;
+           continue;
+@@ -686,22 +693,13 @@ void CVideoPlayerVideo::Process()
+       // After a flush, VideoPlayer drops the packets before the target of an accurate seek.
+       // Decoders apply the drop flag to the pictures they output rather than to the packets
+       // they were decoded from, so a decoder with latency still outputs some of them.
+-      if (m_awaitingFirstKeptPacket)
+-      {
+-        if (bPacketDrop)
+-        {
+-          m_seekDropping = true;
+-        }
+-        else
+-        {
+-          m_awaitingFirstKeptPacket = false;
+-          if (m_seekDropping)
+-          {
+-            m_seekDropping = false;
+-            m_seekDropBeforePts = pPacket->dts != DVD_NOPTS_VALUE ? pPacket->dts : pPacket->pts;
+-          }
+-        }
+-      }
++      // Hades: (SeekDrop.h)
++      const auto seek = m_seekDrop.Packet(
++          bPacketDrop, pPacket->dts, pPacket->pts,
++          std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetTarget(),
++          m_hints.codec == AV_CODEC_ID_HEVC
++              ? 0.0
++              : KODI::VIDEOPLAYER::SEEK_DROP::REORDER_MOST * frametime);
+ 
+       if (m_stalled)
+       {
+@@ -737,8 +735,10 @@ void CVideoPlayerVideo::Process()
+         codecControl |= DVD_CODEC_CTRL_HURRY;
+       if (m_speed > DVD_PLAYSPEED_NORMAL)
+         codecControl |= DVD_CODEC_CTRL_NO_POSTPROC;
+-      if (bPacketDrop)
++      if (seek.drop)
+         codecControl |= DVD_CODEC_CTRL_DROP;
++      if (seek.spare)
++        codecControl |= DVD_CODEC_CTRL_SPARE;
+       if (bRequestDrop)
+         codecControl |= DVD_CODEC_CTRL_DROP_ANY;
+       if (!m_renderManager.Supports(RENDERFEATURE_ROTATION))
+@@ -767,7 +767,7 @@ void CVideoPlayerVideo::Process()
+         m_videoStats.AddSampleBytes(pPacket->iSize);
+         UpdatePlayerInfo();
+ 
+-        if (ProcessDecoderOutput(frametime, pts))
++        if (decoderOutput())
+         {
+           onlyPrioMsgs = true;
+         }
+@@ -1082,25 +1082,14 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+       pts = m_picture.pts;
+     }
+ 
+-    // Drop the pictures before the first kept packet. Pictures output while packets are still
+-    // being dropped all stem from dropped packets. A picture without a timestamp must not end
+-    // this either, as it would report the stream as started without a start time.
+-    if (m_seekDropping || m_seekDropBeforePts != DVD_NOPTS_VALUE)
++    // Hades: drop the pictures before the target of a seek (SeekDrop.h)
++    if (m_seekDrop.Dropping())
+     {
+-      constexpr int MAX_SEEK_DROPPED_PICTURES = 250;
+-      const bool before = m_seekDropping || !hasTimestamp || m_picture.pts < m_seekDropBeforePts;
+-      if (before && ++m_seekDroppedPictures <= MAX_SEEK_DROPPED_PICTURES)
+-      {
++      if (m_seekDrop.Picture(hasTimestamp ? m_picture.pts : DVD_NOPTS_VALUE))
+         m_picture.iFlags |= DVP_FLAG_DROPPED;
+-      }
+       else
+-      {
+         CLog::Log(LOGDEBUG, "CVideoPlayerVideo - dropped {} pictures before the seek target {:f}",
+-                  std::min(m_seekDroppedPictures, MAX_SEEK_DROPPED_PICTURES), m_picture.pts);
+-        m_awaitingFirstKeptPacket = false;
+-        m_seekDropping = false;
+-        m_seekDropBeforePts = DVD_NOPTS_VALUE;
+-      }
++                  m_seekDrop.Count(), m_picture.pts);
+     }
+ 
+     // Hades: ... and those of two views that the graphics do not come to draw, one of every so many
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index 0c2343528881295bf0e6bd8eec8a02edf86a14f9..944a57940accc431fa9181fe76a2ddfca49abf11 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -25,6 +25,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+ #include "threads/Thread.h"
+ #include "utils/BitstreamStats.h"
++#include "SeekDrop.h"
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -146,9 +147,8 @@ protected:
+   IDVDStreamPlayer::ESyncState m_syncState;
+   std::atomic_bool m_bAbortOutput;
+ 
+-  // Pictures of packets dropped to reach a seek target, see ProcessDecoderOutput()
+-  bool m_awaitingFirstKeptPacket{true};
+-  bool m_seekDropping{false};
++  //! Hades: the pictures that an accurate seek drops to begin at its target
++  KODI::VIDEOPLAYER::SEEK_DROP::CSeekDrop m_seekDrop;
+   //! Hades: the size of a full frame of two views was corrected (StereoEyeSize.h) and said in the
+   //! log, once a stream
+   bool m_fullFrameEyeSaid{false};
+@@ -157,8 +157,6 @@ protected:
+   //! Hades: the aspect ratio of the player's information was set to that of the part shown
+   //! (ContainerCrop.h), and is set back when a picture is shown whole
+   bool m_cropAspectSet{false};
+-  double m_seekDropBeforePts{DVD_NOPTS_VALUE};
+-  int m_seekDroppedPictures{0};
+   //! Hades: one of every so many pictures of two views, where the graphics do not draw them all;
+   //! whether the one that came is shown
+   bool ShowPair();
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index 7681cea30ac088b54b52c2ba4acf2d908c066e24..e91a5e75d4b3c65e322112d431d874f16e05ab23 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(SOURCES TestActiveAreaZoom.cpp
+             TestFilmMemory.cpp
+             TestOverlayRendererUtil.cpp
+             TestStereoEyeSize.cpp
++            TestSubtitleReplayBoundary.cpp
+             TestVideoCodecPictureFormat.cpp
+             TestVideoPlayer.cpp)
+ 
+diff --git a/xbmc/cores/VideoPlayer/test/TestSubtitleReplayBoundary.cpp b/xbmc/cores/VideoPlayer/test/TestSubtitleReplayBoundary.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fb0a4b228445e4680c86bb88df9c693f7f40ef6
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestSubtitleReplayBoundary.cpp
+@@ -0,0 +1,158 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/SubtitleReplayBoundary.h"
++#include "cores/VideoPlayer/VideoOnlyReopen.h"
++
++#include <gtest/gtest.h>
++
++using KODI::VIDEOPLAYER::CRequeueFilter;
++using KODI::VIDEOPLAYER::CSubtitleReplayBoundary;
++using Match = CSubtitleReplayBoundary::Match;
++
++namespace
++{
++constexpr double NO_TIME = DVD_NOPTS_VALUE;
++
++CSubtitleReplayBoundary SentPair()
++{
++  CSubtitleReplayBoundary history;
++  history.Sent(100, 10);
++  history.Sent(200, 20);
++  history.Sent(200, NO_TIME);
++  history.Rewind();
++  return history;
++}
++} // namespace
++
++TEST(TestSubtitleReplayBoundary, DistinctMovSamplesCanAllStartAtZero)
++{
++  CSubtitleReplayBoundary history;
++  history.Sent(120, 0);
++  history.Sent(164, 0);
++  history.Rewind();
++  EXPECT_NE(Match::NEW, history.Compare(120, true, true));
++  EXPECT_EQ(Match::OLD, history.Compare(164, true, true));
++  EXPECT_EQ(Match::NEW, history.Compare(208, true, true));
++}
++
++TEST(TestSubtitleReplayBoundary, RepeatedSeeksStartCountingAtTheBlockHead)
++{
++  auto history = SentPair();
++  for (int pass = 0; pass < 2; ++pass)
++  {
++    history.Rewind();
++    EXPECT_NE(Match::NEW, history.Compare(100, true, false));
++    EXPECT_EQ(Match::OLD, history.Compare(200, true, true));
++    EXPECT_EQ(Match::OLD, history.Compare(200, false, false));
++    EXPECT_EQ(Match::NEW, history.Compare(200, false, false));
++  }
++}
++
++TEST(TestSubtitleReplayBoundary, OlderUntimedSamplesNeedTheirOwnTimedHead)
++{
++  auto history = SentPair();
++  EXPECT_EQ(Match::UNKNOWN, history.Compare(50, false, false));
++  EXPECT_EQ(Match::UNKNOWN, history.Compare(60, true, false));
++  EXPECT_EQ(Match::OLD, history.Compare(60, false, false));
++  EXPECT_EQ(Match::UNKNOWN, history.Compare(70, false, false));
++  EXPECT_EQ(Match::UNKNOWN, history.Compare(100, true, false));
++  EXPECT_EQ(Match::OLD, history.Compare(100, false, false));
++  EXPECT_EQ(Match::OLD, history.Compare(200, true, true));
++}
++
++TEST(TestSubtitleReplayBoundary, ASeekIntoALaceCannotProveTheNextOrdinal)
++{
++  auto history = SentPair();
++  EXPECT_EQ(Match::UNKNOWN, history.Compare(200, true, true));
++  EXPECT_EQ(Match::UNKNOWN, history.Compare(200, false, false));
++  EXPECT_EQ(Match::UNKNOWN, history.Compare(200, false, false));
++}
++
++TEST(TestSubtitleReplayBoundary, ClearOrMissingPositionErasesTheOldTrack)
++{
++  for (bool clear : {false, true})
++  {
++    auto history = SentPair();
++    if (clear)
++      history.Clear();
++    else
++      history.Sent(-1, 30);
++    history.Rewind();
++    EXPECT_EQ(Match::UNKNOWN, history.Compare(100, true, false));
++    EXPECT_EQ(Match::UNKNOWN, history.Compare(200, true, true));
++    EXPECT_EQ(Match::UNKNOWN, history.Compare(200, false, false));
++    EXPECT_EQ(Match::UNKNOWN, history.Compare(300, true, true));
++  }
++}
++
++TEST(TestSubtitleReplayBoundary, AChangedFinalTimeInvalidatesTheTie)
++{
++  auto history = SentPair();
++  history.Compare(100, true, false);
++  history.Compare(200, true, true);
++  EXPECT_NE(Match::NEW, history.Compare(200, true, false));
++  EXPECT_EQ(Match::UNKNOWN, history.Compare(300, true, true));
++}
++
++TEST(TestSubtitleReplayBoundary, VideoRestartKeepsOnlyTheNewUntimedAudioSample)
++{
++  auto history = SentPair();
++  CRequeueFilter audio;
++  audio.Arm(20);
++  EXPECT_TRUE(audio.DropAudio(10, NO_TIME, 100, history));
++  EXPECT_TRUE(audio.DropAudio(NO_TIME, 20, 200, history));
++  EXPECT_TRUE(audio.DropAudio(NO_TIME, NO_TIME, 200, history));
++  EXPECT_FALSE(audio.DropAudio(NO_TIME, NO_TIME, 200, history));
++  EXPECT_EQ(3u, audio.Dropped());
++  EXPECT_FALSE(audio.Armed());
++  EXPECT_FALSE(audio.DropAudio(NO_TIME, NO_TIME, -1, history));
++}
++
++TEST(TestSubtitleReplayBoundary, UnconfirmedAudioFallsBackToTheNextLaterTime)
++{
++  for (const double head : {NO_TIME, 19.0, 20.0})
++  {
++    for (const int previous : {-1, 80, 100})
++    {
++      auto history = SentPair();
++      CRequeueFilter audio;
++      audio.Arm(20);
++      EXPECT_TRUE(audio.DropAudio(10, NO_TIME, previous, history));
++      EXPECT_TRUE(audio.DropAudio(head, NO_TIME, 200, history));
++      EXPECT_TRUE(audio.DropAudio(NO_TIME, NO_TIME, 200, history));
++      EXPECT_EQ(previous != 100 || head != 20, audio.DropAudio(NO_TIME, NO_TIME, 200, history));
++      EXPECT_FALSE(audio.DropAudio(21, NO_TIME, 300, history));
++      EXPECT_FALSE(audio.Armed());
++    }
++  }
++}
++
++TEST(TestSubtitleReplayBoundary, AudioNeedsATimeForADifferentBlock)
++{
++  auto history = SentPair();
++  CRequeueFilter audio;
++  audio.Arm(20);
++  EXPECT_TRUE(audio.DropAudio(10, NO_TIME, 100, history));
++  EXPECT_TRUE(audio.DropAudio(20, NO_TIME, 200, history));
++  EXPECT_TRUE(audio.DropAudio(NO_TIME, NO_TIME, 200, history));
++  EXPECT_TRUE(audio.DropAudio(NO_TIME, NO_TIME, 300, history));
++  EXPECT_TRUE(audio.DropAudio(20, NO_TIME, -1, history));
++  EXPECT_FALSE(audio.DropAudio(NO_TIME, 21, -1, history));
++}
++
++TEST(TestSubtitleReplayBoundary, AuxiliaryQueuesStillUseTimeAlone)
++{
++  CRequeueFilter subtitle;
++  subtitle.Arm(20);
++  EXPECT_TRUE(subtitle.Drop(NO_TIME, NO_TIME));
++  EXPECT_TRUE(subtitle.Drop(20, 21));
++  EXPECT_FALSE(subtitle.Drop(NO_TIME, 21));
++  EXPECT_FALSE(subtitle.Drop(NO_TIME, NO_TIME));
++  EXPECT_EQ(2u, subtitle.Dropped());
++}

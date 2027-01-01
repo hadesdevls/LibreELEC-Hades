@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:19:49 +0000
+Subject: [PATCH] VideoPlayer: decode without a card on every processor
+
+ProRes, DNxHD, FFV1, CineForm and the other videos that no graphics card
+decodes stayed on one thread. They now get as many as the processor can
+use, up to 16. Where each picture comes in many parts, all of them work
+on the same one, so nothing is added to the wait after a jump. On eight
+processors, ProRes 422 HQ at 4096x2160 went from 27 to 294 pictures a
+second (issue 95).
+---
+ .../DVDCodecs/Video/CMakeLists.txt            |  1 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 21 +++--
+ .../DVDCodecs/Video/SoftwareThreads.h         | 77 +++++++++++++++++++
+ 3 files changed, 93 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Video/SoftwareThreads.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index 6ad725ec9ec6ddf672ad34c0b3c807c3c995866b..4344bd68be4a393449a0d226a61aa2ed2b7ac7a1 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(HEADERS AddonVideoCodec.h
+             DrainRestart.h
+             HdrStaticMetadata.h
+             MultiviewPacker.h
++            SoftwareThreads.h
+             SparePicture.h)
+ 
+ if(TARGET ffmpeg::libpostproc)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 88df702e811b639b3095a1269cb41c0ccca98ef9..b0349877aceb36beee63d1edfa8bbe5144b14770 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -16,6 +16,7 @@
+ #endif
+ #include "MultiviewPacker.h"
+ #include "ServiceBroker.h"
++#include "SoftwareThreads.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/FFmpeg.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+@@ -877,18 +878,26 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   }
+   else if (!(hints.codecOptions & CODEC_FORCE_SOFTWARE))
+   {
+-    if (m_decoderState == STATE_NONE)
++    // Hades: a decoder that no card helps (ProRes, DNxHD, FFV1, RealVideo) has its threads at once.
++    // It never asks for a format, and it was the answer to that question that brought them.
++    // (FFmpeg's own AV1 decoder only drives a card: libdav1d takes its place on the next try)
++    const bool onlySoftware =
++        KODI::VIDEO::SoftwareThreads::Only(pCodec) && std::string_view(pCodec->name) != "av1";
++    if (m_decoderState == STATE_NONE && !onlySoftware)
+     {
+       m_decoderState = STATE_HW_SINGLE;
+     }
+     else
+     {
+-      int num_threads = CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
+-      num_threads = std::max(1, std::min(num_threads, 16));
+-      m_pCodecContext->thread_count = num_threads;
++      const auto threads = KODI::VIDEO::SoftwareThreads::Of(
++          pCodec, CServiceBroker::GetCPUInfo()->GetCPUCount());
++      m_pCodecContext->thread_count = threads.count;
++      m_pCodecContext->thread_type = threads.type;
+       m_decoderState = STATE_SW_MULTI;
+-      CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg - open frame threaded with {} threads",
+-                num_threads);
++      CLog::Log(onlySoftware ? LOGINFO : LOGDEBUG,
++                "CDVDVideoCodecFFmpeg::Open() the processor decodes this video with {} thread(s){}",
++                threads.count,
++                threads.type == FF_THREAD_SLICE ? ", all of them on the same picture" : "");
+     }
+   }
+   else
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/SoftwareThreads.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/SoftwareThreads.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..260b89de0dff600d12dc9f26b9478ecad413e579
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/SoftwareThreads.h
+@@ -0,0 +1,77 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++}
++
++namespace KODI::VIDEO
++{
++
++/*!
++ * \brief The threads that decode a video where the processor does it.
++ */
++struct SoftwareThreads
++{
++  static constexpr int MOST = 16;
++
++  int count{1};
++  int type{FF_THREAD_FRAME | FF_THREAD_SLICE}; //!< as FFmpeg's thread_type
++
++  /*!
++   * \brief Whether no graphics card helps this decoder in the FFmpeg of this build.
++   *
++   * Such a decoder never asks which picture format to use, and that question is what tells the
++   * player that a card cannot decode the stream and that the processor's threads are needed.
++   */
++  static bool Only(const AVCodec* codec) { return !avcodec_get_hw_config(codec, 0); }
++
++  /*!
++   * \brief Whether every picture comes in many small slices, whoever made the file.
++   *
++   * All of the threads then work on the same picture. That is as fast as a picture for each, the
++   * first one is shown as soon as it is read, also after a seek, and one picture is held in memory
++   * instead of one per thread. Where the encoder chooses how many slices there are (FFV1, UT Video,
++   * JPEG 2000), there may be only one, so each thread takes a picture.
++   */
++  static bool ManySlices(AVCodecID id)
++  {
++    switch (id)
++    {
++      case AV_CODEC_ID_PRORES:
++      case AV_CODEC_ID_PRORES_RAW:
++      case AV_CODEC_ID_DNXHD:
++      case AV_CODEC_ID_DVVIDEO:
++      case AV_CODEC_ID_V210:
++      case AV_CODEC_ID_HQX:
++        return true;
++      default:
++        return false;
++    }
++  }
++
++  /*!
++   * \param cpus the threads of the processor
++   */
++  static SoftwareThreads Of(const AVCodec* codec, int cpus)
++  {
++    if ((codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) && ManySlices(codec->id))
++      return {std::clamp(cpus, 1, MOST), FF_THREAD_SLICE};
++    if (!(codec->capabilities &
++          (AV_CODEC_CAP_SLICE_THREADS | AV_CODEC_CAP_FRAME_THREADS | AV_CODEC_CAP_OTHER_THREADS)))
++      return {};
++    return {std::clamp(cpus * 3 / 2, 1, MOST), FF_THREAD_FRAME | FF_THREAD_SLICE};
++  }
++};
++
++} // namespace KODI::VIDEO

@@ -748,10 +748,16 @@ int main()
         "the player tells the shift of each video packet presented (ProcessVideoData())");
   check(Count(vph, "return packet.titleShift != DVD_NOPTS_VALUE ? packet.titleShift + packet.m_ptsOffset : 0.0;") == 1,
         "with the offset it took off the packet (TitleShiftOf())");
-  check(Count(vp, "m_titleShift.At(m_clock.GetClock())); // (Hades)") == 1 &&
-            Count(vp, "m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - "
-                      "m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset,\n") == 1,
-        "the subtitles ask for the shift of the picture of the clock (PlayLoop())");
+  const auto timing = Body(vp, "void CVideoPlayer::UpdateSubtitleFileTime()");
+  check(Count(timing, "m_clock.GetClock()") == 1 &&
+            Count(timing, "const double clock{m_clock.GetClock()};") == 1 &&
+            Count(timing, "m_titleShift.Told() ? std::optional<double>(m_titleShift.At(clock))") == 1 &&
+            Count(timing, "  if (m_VideoPlayerSubtitle->HasFileParser())\n  {\n"
+                          "    const double pts = clock + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay();\n"
+                          "    m_VideoPlayerSubtitle->Process(pts, m_State.time_offset, shift.value_or(0.0));\n  }") == 1 &&
+            Count(Body(vps, "bool CVideoPlayerSubtitle::HasFileParser()"),
+                  "  std::unique_lock lock(m_section);\n  return m_pSubtitleFileParser != nullptr;") == 1,
+        "text files take their time and shift from the same clock sample (UpdateSubtitleFileTime())");
   check(Count(Body(vps, "void CVideoPlayerSubtitle::Process("), "    m_fileLibass->SetTimeShift(titleShift);") == 1,
         "the file's lines are drawn with it (CVideoPlayerSubtitle::Process())");
   check(Count(ass, "return ass_render_frame(m_renderer, m_track, DVD_TIME_TO_MSEC(pts + m_timeShift.load()), changes);") == 1,
@@ -771,10 +777,12 @@ int main()
   const std::string hist = Read("xbmc/cores/VideoPlayer/PtsOffsetHistory.h");
   check(!ovh.empty() && !cont.empty() && !vpv.empty() && !hist.empty(), "the sources of the lines of a file are read");
   check(Count(Body(vps, "bool CVideoPlayerSubtitle::DecodePacket("),
-              "        overlay->SetSubtitleStream(m_subtitleStream);\n        if (m_fromFile)\n"
+              "        overlay->SetSubtitleStream(m_subtitleStream);\n        overlay->SetOfHdrVideo(m_hdrVideo);\n"
+              "        if (m_fromFile)\n"
               "          overlay->ToFileTime(pPacket->m_ptsOffset);") == 1 &&
             Count(Body(vps, "bool CVideoPlayerSubtitle::DecodePacket("),
-                  "      overlay->SetSubtitleStream(m_subtitleStream);\n      // Hades: a line of a subtitle file is kept "
+                  "      overlay->SetSubtitleStream(m_subtitleStream);\n      overlay->SetOfHdrVideo(m_hdrVideo);\n"
+                  "      // Hades: a line of a subtitle file is kept "
                   "on the file's time\n      // (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)\n      if (m_fromFile)\n"
                   "        overlay->ToFileTime(pPacket->m_ptsOffset);\n"
                   "      const bool externalPgs = m_fromFile && m_streaminfo.codec == AV_CODEC_ID_HDMV_PGS_SUBTITLE;\n"
@@ -782,7 +790,8 @@ int main()
             Count(vps, "  group->TakeFileTime(*overlay); // (Hades)") == 1,
         "every line of a subtitle file is put on the file's time, and its group with it (VideoPlayerSubtitle.cpp)");
   check(Count(vp, "      m_VideoPlayerSubtitle->SetFromFile(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX_SUB);\n"
-                  "      res = OpenSubtitleStream(hint);") == 1,
+                  "      // (Hades: picture subtitles have a light and a saturation of their own in an HDR video)\n") == 1 &&
+            Count(vp, "      res = OpenSubtitleStream(hint);") == 1,
         "a stream is from a file where its source is a subtitle file (OpenStream())");
   check(Count(Body(cont, "void CDVDOverlayContainer::CleanUp("), "pOverlay->iPTSStopTime <= TimeFor(*pOverlay, pts)") == 1 &&
             Count(Body(cont, "void CDVDOverlayContainer::CleanUp("), "pOverlay2->iPTSStartTime <= TimeFor(*pOverlay2, pts))") == 1 &&
@@ -794,9 +803,11 @@ int main()
               "  return OverlayShownAt(overlay.iPTSStartTime, overlay.iPTSStopTime,\n"
               "                        container.TimeFor(overlay, matchTime, usedTitleShift));") == 1,
         "a picture shows the lines by their time (OverlaySelection.h, OnScreenWith())");
-  check(Count(vp, "                                   m_titleShift.At(m_clock.GetClock())); // (Hades)\n"
-                  "    // Hades: and the lines of a subtitle file of pictures\n    UpdateSubtitleFileTime();") == 1,
-        "the player sets the shift of the clock for them (PlayLoop())");
+  check(Count(Body(vp, "void CVideoPlayer::PlayLoop()"),
+              "    UpdateSubtitleFileTime();\n    // Hades: the lines a search after the latest seek found\n"
+              "    DeliverFoundSubtitles();") == 1 &&
+            Count(timing, "  }\n\n  m_overlayContainer.SetTitleShift(shift);\n  if (!shift)") == 1,
+        "picture subtitles get the shift even without a text parser (PlayLoop())");
   {
     const std::string u = Body(vp, "void CVideoPlayer::UpdateSubtitleFileTime()");
     check(Count(u, "m_titleShift.Told() ? std::optional<double>(m_titleShift.At(clock))") == 1 &&

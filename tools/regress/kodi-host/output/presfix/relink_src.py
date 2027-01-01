@@ -38,7 +38,7 @@ def need(cond, what):
         fails.append(what)
 
 
-need(re.search(r'facts\.nativeDV \? ReadScdcTwiceOf : ReadScdcOf', body('RelinkWithOutputs(')),
+need(re.search(r'const bool confirm = facts\.retry == HOTPLUG_RELINK::Retry::VERIFY \|\| facts\.nativeDV;[^;]*confirm \? ReadScdcTwiceOf : ReadRelink', body('RelinkWithOutputs(')),
      'the display is not read twice while native Dolby Vision is on')
 look = body('LookForRelink()')
 need('facts.lossConfirmed = read.confirmed;' in look and 'facts.readInNative = m_relinkFacts.nativeDV;' in look,
@@ -56,6 +56,24 @@ need(look.count('m_relinkNotProbed = true;') == 2 and look.count('m_relinkNotPro
      'if (std::exchange(m_relinkProbeOnly, false))' in look and 'm_relinkProbeOnly = only;' in body('RelinkProbe('),
      'the outputs are not known again for the next event')
 decide = body('RelinkDecide(')
+off = body('RelinkOffResult(')
+need(0 <= off.find('m_relinkRefusals.Off(off, now, connector ? *connector->GetConnectorId() : 0);') < off.find('if (off)') <
+     off.find('m_relinkDone = true;') < off.find('m_relinkAt = now;'),
+     'a refused OFF is recorded as a successful output cycle')
+need(0 <= look.find('if (!m_relinkRefusals.SameConnector(*connector->GetConnectorId()) ||') <
+     look.find('m_relinkRefusals.Checked();') < look.find('!m_relinkRefusals.Due(now)'),
+     'a different connector inherits a scheduled retry')
+need('!facts.nativeDV && m_relinkRefusals.SameConnector(facts.connector)' in body('RelinkOutputFacts('),
+     'a different connector inherits the idle FRL lane test')
+# (3.1) for the link of a display, for the menus in Dolby Vision and, in SetOutputUpAgain(), for all the others
+need(text.count('RelinkOffResult(off);') == 3 and
+     0 <= decide.find('Hide();') < decide.find('ReadPropertyValue("ACTIVE") == 0;') <
+     decide.find('RelinkOffResult(off);') < decide.find('Show(true);') and
+     'm_relinkDone' not in decide[decide.find('Verdict::RELINK)'):],
+     'an OFF request is counted before the driver confirms it')
+need(0 <= look.find('m_displayWatch->Hotplugs() != m_relinkHotplugs') <
+     look.find('!HOTPLUG_RELINK::SameOutput(m_relinkFacts, facts)') <
+     look.find('RelinkDecide('), 'a stale read can reach the output')
 native = decide.find('Verdict::RELINK_NATIVE')
 end = decide.find('return;', native)
 branch = decide[native:end] if 0 <= native < end else ''

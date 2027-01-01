@@ -7,11 +7,102 @@ Reads walk.out (walk.py), kodi.log, crashes, restarts and the screenshots of eac
 step that is not as it should be, the counts and SKINWALK-VERDICT PASSED|FAILED, and draws sheet-NN.jpg (the skins side
 by side, for a person to look at) next to the folder. A step of the plan with no line is a failure: nothing passes by
 default. What the reference does not do either (a window that needs a tuner) is said and is no failure of another skin.
+SKINWALK-OBSERVED JSON records keep coverage and log counts separate from that comparison.
 --self-test: a made-up walk passes, and each way of breaking it is found."""
 import json
 import re
 import sys
 from pathlib import Path
+
+
+def observations(lines, logs, skins):
+    """Count messages independently of the window comparison. A step marks a time, not a cause."""
+    plan = next((row['plan'] for row in lines if 'plan' in row), [])
+    opened = {(row['skin'], row['step']): row.get('open') for row in lines if 'step' in row}
+    seen, counts = set(), {}
+    for source, log in logs.items():
+        if not log.strip():
+            if source == 'kodi.log':
+                yield dict(missing_log=source)
+            continue
+        skin, step = None, '<before>'
+        last, last_delay = None, 0
+        for number, line in enumerate(log.splitlines(), 1):
+            previous, last = last, None
+            message = re.search(r' (info|warning|error|fatal|critical) <[^>]+>: (.*)', line)
+            if not message:
+                continue
+            level, text = message.groups()
+            if level == 'info':
+                mark = re.fullmatch(r'hades-walk(?:-phase)?: (skin\.\S+) (\S+)\s*', text)
+                if mark:
+                    skin, step = mark.groups()
+                    seen.add((skin, step))
+                continue
+            repeat = re.fullmatch(r'Skipped (\d+) duplicate messages\.\.', text)
+            if repeat and previous and previous['level'] == level:
+                previous['repeated'] += int(repeat[1])
+                if last_delay:
+                    previous['delay_failures'] += int(repeat[1]) * last_delay
+                continue
+
+            write = re.search(r'\bsnd_pcm_writei\(-?\d+\)', text)
+            delay = re.search(r'CAESinkALSA - (\d+) times .*could not tell its delay', text)
+            if repeat:
+                kind = 'unattributed repeats'
+            elif write:
+                kind = write[0] + (text[-6:] if text.endswith((' (PCM)', ' (RAW)')) else '')
+            elif delay:
+                kind = 'ALSA delay'
+            elif re.search(r'ALSA|snd_pcm_|ActiveAE|AESink|AudioEngine|audio|passthrough', text, re.I):
+                kind = 'audio'
+            elif level == 'warning':
+                continue
+            else:
+                kind = 'other'  # Keep every error, even without a recognizable audio prefix.
+            key = source, skin, step, level, kind
+            entry = counts.setdefault(key, dict(log=source, skin=skin, step=step, open=opened.get((skin, step)),
+                                                level=level, kind=kind, lines=0, repeated=0, at=[]))
+            entry['at'].append(number)
+            if repeat:
+                entry['repeated'] += int(repeat[1])
+                continue
+            entry['lines'] += 1
+            last_delay = int(delay[1]) if delay else 0
+            if last_delay:
+                entry['delay_failures'] = entry.get('delay_failures', 0) + last_delay
+            last = entry
+
+    for skin in skins:
+        writes = [r for r in counts.values() if r['skin'] == skin and r['kind'].startswith('snd_pcm_writei(')]
+        yield dict(skin=skin, planned=len(plan), writes=sum(r['lines'] for r in writes),
+                   write_repeats=sum(r['repeated'] for r in writes),
+                   opened=sum(opened.get((skin, name)) is True for name in plan),
+                   unopened=[name for name in plan if opened.get((skin, name)) is False],
+                   missing=[name for name in plan if opened.get((skin, name)) is None],
+                   unmarked=[name for name in ['<changing>', *plan, '<after>'] if (skin, name) not in seen])
+    yield from counts.values()
+
+
+def check_observations():
+    plan = [dict(plan=['home', 'tv']), dict(skin='skin.a', step='home', open=True),
+            dict(skin='skin.a', step='tv', open=False), dict(skin='skin.b', step='home', open=True)]
+    mark = 'x info <general>: hades-walk: skin.%s %s\n'
+    phase = 'x info <general>: hades-walk-phase: skin.%s <%s>\n'
+    error = 'x error <general>: CAESinkALSA - snd_pcm_writei(-32) Broken pipe (PCM)\n'
+    repeat = 'y error <general>: Skipped 3 duplicate messages..\n'
+    log = (error + phase % ('a', 'changing') + mark % ('a', 'home') + mark % ('a', 'tv') + error + repeat +
+           phase % ('a', 'after') + phase % ('b', 'changing') + error + mark % ('b', 'home') + error +
+           'x error <general>: no picture\n' + repeat + phase % ('b', 'after') + error)
+    a, b, *events = observations(plan, {'kodi.log': log}, ['skin.a', 'skin.b'])
+    writes = [(r['skin'], r['step'], r['open'], r['lines'], r['repeated']) for r in events
+              if r['kind'] == 'snd_pcm_writei(-32) (PCM)']
+    return ((a['writes'], a['write_repeats'], b['writes'], b['write_repeats']) == (1, 3, 3, 0) and
+            a['unopened'] == ['tv'] and not a['unmarked'] and b['missing'] == b['unmarked'] == ['tv'] and
+            writes == [(None, '<before>', None, 1, 0), ('skin.a', 'tv', False, 1, 3),
+                       ('skin.b', '<changing>', None, 1, 0), ('skin.b', 'home', True, 1, 0),
+                       ('skin.b', '<after>', None, 1, 0)] and
+            [r['repeated'] for r in events if r['kind'] == 'other'] == [3])
 
 
 def errors_by_step(log):
@@ -124,7 +215,9 @@ def self_test():
     [l for l in lines if 'ok' in l][-1]['ok'] = False
     cases['the skin not kept'] = (lines, {}, True)
     wrong = [n for n, (lines, more, want) in cases.items() if bool(run(lines, **more)) != want]
-    print('SELF-TEST %s: %d cases%s' % ('FAILED' if wrong else 'PASSED', len(cases), ', wrong: %s' % wrong if wrong else ''))
+    if not check_observations():
+        wrong.append('log counts and unopened steps')
+    print('SELF-TEST %s: %d cases%s' % ('FAILED' if wrong else 'PASSED', len(cases) + 1, ', wrong: %s' % wrong if wrong else ''))
     return 1 if wrong else 0
 
 
@@ -150,11 +243,14 @@ def main():
         return len({small[i:i + 3] for i in range(0, len(small), 3)}), image.size
 
     lines = [json.loads(l) for l in text('walk.out').splitlines() if l.startswith('{')]
+    logs = {name: text(name) for name in ('kodi.old.log', 'kodi.log')}
+    for row in observations(lines, logs, skins):
+        print('SKINWALK-OBSERVED ' + json.dumps(row, separators=(',', ':')))
     count = [text(n).strip() for n in ('crashes', 'restarts')]
     if not all(c.isdigit() for c in count):
         print('SKINWALK-VERDICT FAILED | the VM did not say how Kodi ended (%s)' % count)
         return 1
-    bad, said = judge(lines, text('kodi.old.log') + text('kodi.log'), int(count[0]), int(count[1]), shots, skins)
+    bad, said = judge(lines, ''.join(logs.values()), int(count[0]), int(count[1]), shots, skins)
     names = next((l['plan'] for l in lines if 'plan' in l), [])
     for number, start in enumerate(range(0, len(names), 4), 1):
         sheet = Image.new('RGB', (len(skins) * 960, 4 * 564), (32, 32, 32))

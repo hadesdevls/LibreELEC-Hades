@@ -92,12 +92,12 @@ on llvmpipe. Their 36 mutants are caught. Not tried on hardware.
  xbmc/windowing/gbm/OwnScanout.cpp             | 103 +++++++++--
  xbmc/windowing/gbm/OwnScanout.h               |   8 +-
  xbmc/windowing/gbm/WinSystemGbm.h             |   4 +
- xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp |  87 ++++++++--
+ xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp |  88 ++++++++--
  xbmc/windowing/gbm/WinSystemGbmEGLContext.h   |  17 +-
  .../windowing/gbm/WinSystemGbmGLESContext.cpp |  64 ++++++-
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   3 +
  xbmc/windowing/gbm/drm/DRMUtils.h             |   7 +-
- 20 files changed, 519 insertions(+), 34 deletions(-)
+ 20 files changed, 520 insertions(+), 34 deletions(-)
  create mode 100644 xbmc/windowing/gbm/DeepRgb.h
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
@@ -705,7 +705,7 @@ index 3ff73703a7880fb1e501626d372d35f055abdc06..63eeb44094145beb8a5002191507edc9
    // Steps of Create(), on their own for the test of the host (and for nothing else)
    //! \brief An EGL image of the buffer that the descriptor names (the fds are not taken)
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index fbfcc5b9a15f323c2b6090b15dafd282d6ff293a..b89f1a7d71bc1cab8144e559d88269a38513a0ef 100644
+index 55c1c83c4e8e9add8aca991db7e7dc589554ef9d..95294f22dad55c5f644c3ba97dba2cccdac10f7b 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
 @@ -332,6 +332,10 @@ public:
@@ -720,7 +720,7 @@ index fbfcc5b9a15f323c2b6090b15dafd282d6ff293a..b89f1a7d71bc1cab8144e559d88269a3
    bool SupportsHdmiVrrChoice() const override { return m_hdmiVrrChoice; }
    bool SupportsVrrVideoChoice() const override { return m_vrrVideoChoice; }
 diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
-index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727388b0d6c 100644
+index ff4a2a5abb0bc98ee85924a287c09a740dc007b9..3bda1fac9e519547041b2d8ec49b0798431f2888 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
 @@ -167,8 +167,11 @@ bool CWinSystemGbmEGLContext::ChooseEGLConfig(EGLint renderableType, int bitDept
@@ -757,16 +757,17 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
  
    if (!DestroyWindow())
    {
-@@ -725,6 +734,8 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
-   // across the rebuild, no shader-rebuild. The next flip forces a modeset
-   // when needed (amdgpu), on other drivers it is a fast flip."
-   const int bitDepth = VideoOutputBitDepth(videoPicture);
+@@ -732,6 +741,9 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+   if (videoPicture)
+     ReleaseUnheldVideoLayerBridge();
+ 
 +  // (Hades, 2.0: for DeepRgbFollow())
 +  m_videoBits = bitDepth;
- 
++
    // Another video has started since this was last here (VideoStarted(); a renderer is also made
    // again within a video). A half-float output that showed the last video and did not fail in
-@@ -765,6 +776,13 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+   // it works. One that failed is tried again with this video; once it has failed in
+@@ -771,6 +783,13 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
    if (OwnScanoutOn() && m_ownFramePacked)
      return CWinSystemGbm::SetVideoOutput(videoPicture);
  
@@ -780,7 +781,7 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
    // Hades: video of more than 8 bits through buffers that Kodi allocates itself, where the planes
    // take them and EGL offers no window of them (OwnScanoutWanted()). Where they cannot be made, or
    // fail their checks, the output is the window's, as below.
-@@ -873,6 +891,7 @@ bool CWinSystemGbmEGLContext::DestroyWindowSystem()
+@@ -879,6 +898,7 @@ bool CWinSystemGbmEGLContext::DestroyWindowSystem()
    m_ownRetired.clear();
    m_ownBits = 0;
    m_ownFramePacked = false;
@@ -788,7 +789,7 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
    CDVDFactoryCodec::ClearHWAccels();
    VIDEOPLAYER::CRendererFactory::ClearRenderer();
    m_eglContext.Destroy();
-@@ -915,7 +934,7 @@ bool CWinSystemGbmEGLContext::OwnScanoutWanted(int bitDepth)
+@@ -921,7 +941,7 @@ bool CWinSystemGbmEGLContext::OwnScanoutWanted(int bitDepth)
    return !window;
  }
  
@@ -797,7 +798,7 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
  {
  #if defined(HAS_GLES)
    if (OwnScanoutOn())
-@@ -932,14 +951,31 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
+@@ -938,14 +958,31 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
    const bool flipOnGpu = !CDRMUtils::CanReflectY(plane);
  
    std::vector<const outputformat*> candidates;
@@ -809,9 +810,10 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
 +  // Hades (2.0): those of 16-bit components alone, for RGB at 12 bits (DeepRgb.h)
 +  if (deepRgb)
 +  {
-+    for (const auto& format : m_DRM->GetOutputFormats())
+     for (const auto& format : m_DRM->GetOutputFormats())
+-      if (format.active && COwnScanout::IsFloat(format.drm))
 +      if (format.active && COwnScanout::IsUnorm16(format.drm))
-+        candidates.push_back(&format);
+         candidates.push_back(&format);
 +    if (candidates.empty())
 +    {
 +      if (m_ownFailedKeys.insert("no-formats-16").second)
@@ -822,11 +824,10 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
 +  }
 +  else
 +  {
-     for (const auto& format : m_DRM->GetOutputFormats())
--      if (format.active && COwnScanout::IsFloat(format.drm))
++    for (const auto& format : m_DRM->GetOutputFormats())
 +      if (format.active && format.bpp >= 10 && format.bpp <= bitDepth &&
 +          COwnScanout::Bits(format.drm) == 10)
-         candidates.push_back(&format);
++        candidates.push_back(&format);
 +    if (FloatOutputUsable())
 +      for (const auto& format : m_DRM->GetOutputFormats())
 +        if (format.active && COwnScanout::IsFloat(format.drm))
@@ -835,7 +836,7 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
    if (candidates.empty())
    {
      if (m_ownFailedKeys.insert("no-formats").second)
-@@ -1001,6 +1037,7 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
+@@ -1007,6 +1044,7 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
      m_ownFloat = own->Floating();
      m_ownBits = own->OutputBits();
      m_ownDepth = bitDepth;
@@ -843,7 +844,7 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
      plane->SetFormat(own->Format());
      plane->SetModifier(own->Modifier());
      BindOwnBack();
-@@ -1019,14 +1056,18 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
+@@ -1025,14 +1063,18 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
                 "HDR output: video of more than 8 bits goes out at {} bits through {} buffers of {} "
                 "(modifier {}) that Kodi allocates itself and draws into, {}x{}, {}: {}; checked "
                 "before use (values of more than 8 bits written and read back, {})",
@@ -866,7 +867,7 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
                 flipOnGpu ? "a frame flipped by the GPU and read back, and a test commit"
                           : "and a test commit with the reflection");
      return true;
-@@ -1037,6 +1078,25 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
+@@ -1043,6 +1085,25 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
  #endif
  }
  
@@ -892,7 +893,7 @@ index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727
  void CWinSystemGbmEGLContext::OwnScanoutStop(const std::string& why, bool failed)
  {
    if (!OwnScanoutOn())
-@@ -1051,6 +1111,7 @@ void CWinSystemGbmEGLContext::OwnScanoutStop(const std::string& why, bool failed
+@@ -1057,6 +1118,7 @@ void CWinSystemGbmEGLContext::OwnScanoutStop(const std::string& why, bool failed
    m_ownBits = 0;
    m_ownFloat = false;
    m_ownDepth = 0;

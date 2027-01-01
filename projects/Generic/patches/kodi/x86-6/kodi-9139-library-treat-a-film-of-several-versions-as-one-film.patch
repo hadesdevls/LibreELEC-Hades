@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:33:49 +0000
+Subject: [PATCH] Library: treat a film of several versions as one film
+
+With "Flatten movie versions" off, a film with versions or extras always
+opened the list of them, whatever "Default select action" said. It now
+obeys that setting in the library, on Home and in the favorites. Only
+where the action is to play does its list open, to choose the version.
+In a queue it goes in once, with its default version, and not once for
+each version and extra (issue 96).
+---
+ xbmc/favourites/GUIWindowFavourites.cpp          |  6 ++++--
+ xbmc/guilib/listproviders/DirectoryProvider.cpp  |  6 ++++--
+ xbmc/video/VideoFileItemClassify.cpp             |  5 +++++
+ xbmc/video/VideoFileItemClassify.h               |  6 ++++++
+ xbmc/video/guilib/VideoGUIUtils.cpp              | 12 +++++++++++-
+ xbmc/video/guilib/VideoSelectActionProcessor.cpp | 11 +++++++++++
+ xbmc/video/guilib/VideoSelectActionProcessor.h   | 10 ++++++++++
+ xbmc/video/windows/GUIWindowVideoBase.cpp        |  3 ++-
+ 8 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/favourites/GUIWindowFavourites.cpp b/xbmc/favourites/GUIWindowFavourites.cpp
+index ba1d5a590fdad73e4560e93779c949f86ce3d313..61b0b8fddd8828de93c157713eb73081f4148363 100644
+--- a/xbmc/favourites/GUIWindowFavourites.cpp
++++ b/xbmc/favourites/GUIWindowFavourites.cpp
+@@ -63,8 +63,10 @@ bool CGUIWindowFavourites::OnSelect(int itemIdx)
+   if (!targetItem)
+     return false;
+ 
+-  // video select action setting is for files only, except exec func is playmedia...
+-  if (targetItem->HasVideoInfoTag() && (!targetItem->IsFolder() || isPlayMedia))
++  // video select action setting is for files and films of several versions only, except exec func
++  // is playmedia...
++  if (targetItem->HasVideoInfoTag() &&
++      (isPlayMedia || KODI::VIDEO::GUILIB::CVideoSelectActionProcessor::IsFor(*targetItem)))
+   {
+     KODI::VIDEO::GUILIB::CVideoSelectActionProcessor proc{targetItem};
+     if (proc.ProcessDefaultAction())
+diff --git a/xbmc/guilib/listproviders/DirectoryProvider.cpp b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+index 4935089ace3c6aea4e85df2295e2e9bf74df1bfb..1d9c4715c9c559655471f003ddb74751641add84 100644
+--- a/xbmc/guilib/listproviders/DirectoryProvider.cpp
++++ b/xbmc/guilib/listproviders/DirectoryProvider.cpp
+@@ -851,8 +851,10 @@ bool CDirectoryProvider::OnClick(const std::shared_ptr<CGUIListItem>& item)
+   const CExecString exec{*targetItem, literal ? "videos" : GetTarget(*targetItem)};
+   const bool isPlayMedia{exec.GetFunction() == "playmedia"};
+ 
+-  // video select action setting is for files only, except exec func is playmedia...
+-  if (targetItem->HasVideoInfoTag() && (!targetItem->IsFolder() || isPlayMedia))
++  // video select action setting is for files and films of several versions only, except exec func
++  // is playmedia...
++  if (targetItem->HasVideoInfoTag() &&
++      (isPlayMedia || KODI::VIDEO::GUILIB::CVideoSelectActionProcessor::IsFor(*targetItem)))
+   {
+     const std::string targetWindow{GetTarget(*targetItem)};
+     if (!targetWindow.empty())
+diff --git a/xbmc/video/VideoFileItemClassify.cpp b/xbmc/video/VideoFileItemClassify.cpp
+index ccaf39fe63ad613d75dd1c05d6b105e91be1770d..9f4edd2811bca8b9ef8033ffea7c9f29ae634366 100644
+--- a/xbmc/video/VideoFileItemClassify.cpp
++++ b/xbmc/video/VideoFileItemClassify.cpp
+@@ -88,6 +88,11 @@ bool IsBrowsableFolder(const CFileItem& item)
+   return item.IsFolder() && !item.GetProperty("IsHybridFolder").asBoolean(false);
+ }
+ 
++bool IsFilmOfVersions(const CFileItem& item)
++{
++  return item.IsFolder() && !IsBrowsableFolder(item);
++}
++
+ bool IsSubtitle(const CFileItem& item)
+ {
+   return item.GetURL().HasExtension(
+diff --git a/xbmc/video/VideoFileItemClassify.h b/xbmc/video/VideoFileItemClassify.h
+index 7093ead13c6d81bdb82c700ae325d6dc7b3c5bde..f8420a861b8b5b0e9e720806d9cf2f3b418ce84c 100644
+--- a/xbmc/video/VideoFileItemClassify.h
++++ b/xbmc/video/VideoFileItemClassify.h
+@@ -33,6 +33,12 @@ bool IsProtectedBlurayDisc(const CFileItem& item);
+  */
+ bool IsBrowsableFolder(const CFileItem& item);
+ 
++/*!
++ \brief Check whether an item is one film that is listed as the folder of its versions and extras
++ ("Flatten movie versions" off).
++ */
++bool IsFilmOfVersions(const CFileItem& item);
++
+ //! \brief Check whether an item is a subtitle file.
+ bool IsSubtitle(const CFileItem& item);
+ 
+diff --git a/xbmc/video/guilib/VideoGUIUtils.cpp b/xbmc/video/guilib/VideoGUIUtils.cpp
+index eef72cf285b4d46e9b2c8d27231fef2444f7574c..6ff5236a646be8c9225a45ffc3effe65b075caa5 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.cpp
++++ b/xbmc/video/guilib/VideoGUIUtils.cpp
+@@ -151,6 +151,16 @@ void CAsyncGetItemsForPlaylist::GetItemsForPlaylist(const std::shared_ptr<CFileI
+   if (item->IsParentFolder() || !item->CanQueue() || item->IsRAR() || item->IsZIP())
+     return;
+ 
++  // Hades: a film that is listed as the folder of its versions and extras is one film. Its default
++  // version is queued, as where the film alone is played, not each of them one after another.
++  if (VIDEO::IsFilmOfVersions(*item))
++  {
++    const auto film = std::make_shared<CFileItem>(*item);
++    film->SetFolder(false);
++    GetItemsForPlaylist(film);
++    return;
++  }
++
+   if (item->IsFolder())
+   {
+     if (!item->IsPlugin() && !item->GetDynURL().IsPlugin())
+@@ -283,7 +293,7 @@ void CAsyncGetItemsForPlaylist::GetItemsForPlaylist(const std::shared_ptr<CFileI
+     bool fetchedPlayCounts = false;
+     for (const auto& i : items)
+     {
+-      if (i->IsFolder())
++      if (i->IsFolder() && !VIDEO::IsFilmOfVersions(*i))
+       {
+         std::string path = i->GetPath();
+         URIUtils::RemoveSlashAtEnd(path);
+diff --git a/xbmc/video/guilib/VideoSelectActionProcessor.cpp b/xbmc/video/guilib/VideoSelectActionProcessor.cpp
+index 53db17c388b5436a81e086f7cea950a4a4517268..626e1ed7bbadf3dfd35b5fad4772f0433c217f76 100644
+--- a/xbmc/video/guilib/VideoSelectActionProcessor.cpp
++++ b/xbmc/video/guilib/VideoSelectActionProcessor.cpp
+@@ -23,6 +23,17 @@ namespace KODI::VIDEO::GUILIB
+ {
+ 
+ Action CVideoSelectActionProcessor::GetDefaultAction()
++{
++  return ActionOfSettings();
++}
++
++bool CVideoSelectActionProcessor::IsFor(const CFileItem& item)
++{
++  return !item.IsFolder() ||
++         (KODI::VIDEO::IsFilmOfVersions(item) && ActionOfSettings() != ACTION_PLAY);
++}
++
++Action CVideoSelectActionProcessor::ActionOfSettings()
+ {
+   auto settings{CServiceBroker::GetSettingsComponent()->GetSettings()};
+   Action action{static_cast<Action>(settings->GetInt(CSettings::SETTING_MYVIDEOS_SELECTACTION))};
+diff --git a/xbmc/video/guilib/VideoSelectActionProcessor.h b/xbmc/video/guilib/VideoSelectActionProcessor.h
+index ee453eaa3bdc1dc3751365b89321f9cff76c2459..2af0f9d3066394ed26bfcf43fd690773e12e775b 100644
+--- a/xbmc/video/guilib/VideoSelectActionProcessor.h
++++ b/xbmc/video/guilib/VideoSelectActionProcessor.h
+@@ -21,6 +21,14 @@ class CVideoSelectActionProcessor : public CVideoActionProcessorBase
+ public:
+   using CVideoActionProcessorBase::CVideoActionProcessorBase;
+ 
++  /*!
++   \brief Whether the action chosen in the settings is what selecting this item does.
++   It is for every file, and for a film that is listed as the folder of its versions and extras: it
++   shows its information, its menu or goes to the queue as any other film. Only where the action is
++   to play does such a film open its list, because that is where the version to play is chosen.
++   */
++  static bool IsFor(const CFileItem& item);
++
+ protected:
+   Action GetDefaultAction() override;
+   bool Process(Action action) override;
+@@ -32,5 +40,7 @@ protected:
+ 
+ private:
+   CVideoSelectActionProcessor() = delete;
++
++  static Action ActionOfSettings();
+ };
+ } // namespace KODI::VIDEO::GUILIB
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index cd8cab04de0d8d6a6e338d907a8018a5f11fff96..a05589ae5245ecbcb6e4410750326aa603ab444e 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -1092,7 +1092,8 @@ bool CGUIWindowVideoBase::OnSelect(int iItem)
+   const std::shared_ptr<CFileItem> item{m_vecItems->Get(iItem)};
+ 
+   const std::string path{item->GetPath()};
+-  if (!item->IsFolder() && path != "add" &&
++  // (Hades: a film that is listed as the folder of its versions obeys the select action too)
++  if (CVideoSelectActionProcessor::IsFor(*item) && path != "add" &&
+       ((!StringUtils::StartsWith(path, "newsmartplaylist://") &&
+         !StringUtils::StartsWith(path, "newplaylist://") &&
+         !StringUtils::StartsWith(path, "newtag://") &&

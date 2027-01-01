@@ -8,7 +8,9 @@
 # takes out what the check protects must make it fail, with the number of failed checks measured when it was written.
 #   inputs      the inputs of inputs-dvbridge-meta.tsv, and every mutant's texts found once in the tree
 #   serializer  the metadata serializer (serializer_test.c): its checks, and the payload of every frame against
-#               ref/meta/serializer-bytes.txt
+#               ref/meta/serializer-bytes.txt; and that of the same frames with each form of the level 5 block that 3.0.1
+#               had against ref/meta/form-bytes.txt
+#   filmarea    when the bars measured in a film without an active area go to the display (filmarea_test.c)
 #   hdr10plus   the HDR10+ InfoFrame of a picture, the pictures without metadata, what the display is sent
 #               (hdr10plus_vsif_test.cpp, hdr10plus_test.cpp, hdr10plus_gap_test.cpp); the brightest of the level 1
 #               block that HDR10+ sent as Dolby Vision makes (hdr10plus_l1_test.c)
@@ -128,12 +130,44 @@ PY
 )
     rg_item serializer-bytes FAILED "$d of $n payloads differ from ref/meta/serializer-bytes.txt ($(wc -l < "$REF/serializer-bytes.txt") lines): $m"
   fi
+  grep -a '^FORMS' "$L" > "$O/forms.txt"
+  n=$(wc -l < "$O/forms.txt"); d=$(diff "$REF/form-bytes.txt" "$O/forms.txt" | grep -c '^[<>]')
+  rg_item serializer-forms "$([ "$d" = 0 ] && [ "$n" = 960 ] && echo PASSED || echo FAILED)" \
+    "$n frames of the five forms of the level 5 block of 3.0.1, $d lines not those of ref/meta/form-bytes.txt"
   for m in $(mutants "$SPEC" serializer); do
     L=$RG_W/logs/mut-$m.log
     rg_log "$L" ser_mut "$m" "$O"
     mitem "mutant-$m" "$L" "$(wanted "$SPEC" "$m")"
   done
   rg_rm "$O/m"
+}
+
+# --------------------------------------------------------------------------------------------------- filmarea
+# The active area of a film that has none in its metadata, as measured (videoscreen.hadesdvl5form at 5): films made in the
+# test, a picture at a time, with the two decisions that Kodi runs (dvbridge_darkbars.h, dvbridge_filmarea.h): the whole
+# picture first, the bars at a cut, once; not lost to dark scenes, text or black; a taller scene at once; a film without
+# cuts, a pause, a jump, another video; and how many pictures are measured. Each mutant takes out one of those.
+fa_run() { # <tree root> <output binary>
+  gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I"$1/tools/dvbridge" -o "$2" "$T/filmarea_test.c" -lm ||
+    { echo "BUILD FAILED"; return 1; }
+  "$2"
+}
+fa_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && fa_run "$2/m" "$2/fa-m"; }
+stage_filmarea() {
+  K=$(rg_kodi) || rg_fail "no Kodi tree of $REGRESS_KODI_REF"
+  local O=$RG_W/filmarea L v m
+  SPEC=$T/mut_meta.py
+  rg_fresh "$O"
+  L=$RG_W/logs/filmarea.log
+  rg_log "$L" fa_run "$K" "$O/fa"
+  v=$(rg_pass "$L" '^PASSED: 0 failed')
+  rg_item filmarea "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -m1 ' checks$' "$L"); $(grep -a -o '[0-9]* of its 14400 pictures measured' "$L")"
+  for m in $(mutants "$SPEC" filmarea); do
+    L=$RG_W/logs/mut-$m.log
+    rg_log "$L" fa_mut "$m" "$O"
+    mitem "mutant-$m" "$L" "$(wanted "$SPEC" "$m")"
+  done
+  rg_rm "$O/m" "$O/fa" "$O/fa-m"
 }
 
 # --------------------------------------------------------------------------------------------------- hdr10plus
@@ -1097,4 +1131,4 @@ stage_ipt() {
 }
 
 # --------------------------------------------------------------------------------------------------- the whole run
-rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81 scenes film ipt" "$@"
+rg_main "inputs serializer filmarea hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping synth81 scenes film ipt" "$@"

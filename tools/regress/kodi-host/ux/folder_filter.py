@@ -72,16 +72,19 @@ def prepare(root, work):
     media += methods(source, 'CGUIMediaWindow',
                      'UpdateFilterPath GetFilteredItems OnFilterItems GoParentFolder Refresh '
                      'GetStartFolder OnBack OnInitWindow')
-    # Keep the whole media-window initialization branch. Send the normal
-    # event to OnInitWindow and let the harness deliver the queued refresh.
+    # Only a window initialization can reach OnInitWindow. Deliver the real
+    # deferred message through its own case and verify that it is consumed.
+    deferred = unique(source, r'^  case GUI_MSG_LIST_MEDIA_DIRECTORY:\n  \{.*?^  }$')
     init = unique(source, r'^  case GUI_MSG_WINDOW_INIT:\n    \{.*?^    }\n    break;$')
     media += ('bool CGUIMediaWindow::Init(const CGUIMessage& message)\n'
-              '{\n  switch (GUI_MSG_WINDOW_INIT)\n  {\n' + init +
+              '{\n  switch (message.GetMessage())\n  {\n' + deferred + init +
               '  }\n  OnInitWindow();\n  return true;\n}\n')
     for kind in ('Video', 'Music'):
         owner = 'CGUIWindow' + kind + 'Base'
         media += methods(read(f'{kind.lower()}/windows/{owner[1:]}.cpp'), owner, 'CanContainFilter')
     (work / 'media.inc').write_text(media)
+    (work / 'opening.inc').write_text(unique(
+        read('windows/GUIMediaWindow.h'), r'^  int64_t m_mediaOpening[^;]+;\n  bool m_listingPending[^;]+;$'))
 
 
 if __name__ == '__main__':

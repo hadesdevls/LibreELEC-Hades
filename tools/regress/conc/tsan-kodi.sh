@@ -182,6 +182,67 @@ else:
         if f.endswith(('.h', '.hpp')):
             print('NEW HEADER (its readers are compiled only through a changed file they read too):',
                   os.path.relpath(f, src0))
+
+def fullscreen_unit():
+    # Promote just the existing diagnostic after the opening write. Leave the
+    # original source (even in this build copy) and the global log level alone.
+    import hashlib, json
+    from pathlib import Path
+    base = Path(src)
+    if base != Path(w) / 'src' or base.resolve(strict=True) != base:
+        sys.exit('STOP: expected a private source copy')
+    for original in (Path(tree).resolve(strict=True), Path(src0).resolve(strict=True)):
+        if base == original or original in base.parents or base in original.parents:
+            sys.exit('STOP: use a separate work directory for the instrumented copy')
+
+    # The old player logged right after the call. The current one samples
+    # the viewport inside the graphics lock, on the opening path only.
+    message = b'CVideoPlayer::OpenStream: m_bFullScreenVideo set pre-Configure, '
+    matches = []
+    for f, context in (
+        ('xbmc/windowing/GraphicContext.cpp',
+         b'if (bOnOff && abortEvent && m_bFullScreenVideo)\n  {\n    const CRect view = GetViewWindow();\n    '),
+        ('xbmc/cores/VideoPlayer/VideoPlayer.cpp',
+         b'gfx.SetFullScreenVideo(true, &GetStopEvent());\n        const CRect view = gfx.GetViewWindow();\n        '),
+    ):
+        source = base / f
+        if source.resolve(strict=True) != source or not source.is_file() or source.stat().st_nlink != 1:
+            sys.exit('STOP: expected a private regular file for ' + f)
+        data = source.read_bytes()
+        if message not in data:
+            continue
+        prefix = context + b'CLog::Log(LOGDEBUG,\n'
+        if (data.count(message) != 1 or data.count(prefix) != 1 or
+                not data.split(prefix, 1)[1].lstrip().startswith(b'"' + message) or
+                data != (Path(tree) / f).read_bytes()):
+            sys.exit('STOP: check the opening diagnostic in ' + f)
+        body = data.replace(prefix, prefix.replace(b'LOGDEBUG', b'LOGINFO'))
+        matches.append((f, source, body))
+
+    if len(matches) != 1:
+        sys.exit('STOP: expected one full-screen opening diagnostic')
+    f, source, body = matches[0]
+    obj = src_of[os.path.join(src0, f)]
+    # Same directory for quoted includes, same file and lines in reports.
+    body = ('#line 1 ' + json.dumps(str(source)) + '\n').encode('ascii') + body
+    probe = source.with_name('cq-' + hashlib.sha256(body).hexdigest() + '.cpp')
+    if probe.is_symlink():
+        sys.exit('STOP: a full-screen probe must not be a link')
+    if not probe.exists():
+        with probe.open('xb') as out:
+            out.write(body)
+    if (probe.resolve(strict=True) != probe or not probe.is_file() or
+            probe.stat().st_nlink != 1 or probe.read_bytes() != body):
+        sys.exit('STOP: expected a private full-screen probe')
+    print('opening diagnostic at info:', f, probe.name)
+    return obj, str(probe)
+
+
+probe_obj = None
+if kind == 'thread':
+    probe_obj, probe_source = fullscreen_unit()
+    todo.add(probe_obj)
+
 drop = {'-flto=16', '-flto', '-fno-fat-lto-objects', '-s'}
 if kind == 'thread':
     drop |= {'-fomit-frame-pointer', '-O3', '-O2', '-Os'}
@@ -191,6 +252,8 @@ for o in sorted(todo):
     a = [t for t in shlex.split(cmd) if t not in drop]
     if kind == 'thread':
         a[1:1] = ['-O1', '-g1', '-fno-omit-frame-pointer', '-fsanitize=thread']
+    if o == probe_obj:
+        a[a.index('-c') + 1] = probe_source
     if os.environ.get('TSAN_KODI_INC'):
         a[1:1] = ['-isystem', os.environ['TSAN_KODI_INC']]
     line = d + ' && ' + ' '.join(shlex.quote(t) for t in a)

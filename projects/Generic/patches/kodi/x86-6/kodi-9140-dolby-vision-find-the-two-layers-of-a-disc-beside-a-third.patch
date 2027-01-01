@@ -1,0 +1,344 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:34:49 +0000
+Subject: [PATCH] Dolby Vision: find the two layers of a disc beside a third
+ track
+
+A transport stream with the two layers of a disc and one more HEVC
+track, such as a picture in picture, played without its enhancement
+layer. The stream numbers of the disc now say which two go together. A
+single layer labeled 8.6 or 10.6 with the color of HDR10 is taken as 8.1
+or 10.1, and the player information says when a file was converted
+without its FEL layer.
+---
+ .../resources/strings.po                      |  6 ++++++
+ addons/skin.estuary/xml/Variables.xml         |  1 +
+ system/hades/HadesIncludes.xml                |  1 +
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 21 +++++++++++++++++++
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 14 +++++++++++++
+ .../VideoPlayer/DVDDemuxers/DVLayerMerge.cpp  |  4 ++++
+ .../VideoPlayer/DVDDemuxers/DVLayerMerge.h    |  5 +++--
+ .../DVDInputStreams/InputStreamAddon.cpp      |  8 ++++++-
+ .../VideoRenderers/DVBridgeGLES.cpp           | 13 ++++++++++--
+ .../test/TestDVPlaybackPolicyAv1.cpp          | 17 +++++++++++++++
+ xbmc/utils/HadesPlayerInfo.h                  |  5 +++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 12 ++++++++++-
+ 12 files changed, 99 insertions(+), 8 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index b8356ffbb602063401ea8b7517d5b80c041a9b79..1ff54eb6c50e287e22435f377bfe74bc2b495797 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -37300,6 +37300,12 @@ msgctxt "#67562"
+ msgid "The disc has no pop-up menu here."
+ msgstr ""
+ 
++#. Hades (3.1): Playback information (O): a file that was converted from a Blu-ray disc without its enhancement layer (FEL)
++#: xbmc/utils/HadesPlayerInfo.h
++msgctxt "#67563"
++msgid "This file was converted without its FEL layer, so the picture is shown without that extra detail."
++msgstr ""
++
+ #. Hades (3.1): the video analyser, opened while the film loses frames: there is nothing to show yet
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67564"
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 1328d20cd52f778045b468c67d3a301c3ed2b3b9..d028084a5e4ab15a1c1e6715577573a3a23518e2 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1604,6 +1604,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),source_slow)">$LOCALIZE[66140].</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),step_down)">$ADDON[skin.estuary 52715]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),fel_resync)">$ADDON[skin.estuary 52716]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),fel_gone)">$LOCALIZE[67563]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),rate_mismatch)">$ADDON[skin.estuary 52717]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),audio_decoded)">$ADDON[skin.estuary 52718]$VAR[HadesAudioWhyVar].</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),unknown_output)">$ADDON[skin.estuary 52719]</value>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 3ed9367822813f49c99c850304919bc671f72500..71a4fc10166c48ec1952edbe5dc7f40efc75f777 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -544,6 +544,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),source_slow)">$LOCALIZE[66140].</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),step_down)">$ADDON[skin.estuary 52715]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),fel_resync)">$ADDON[skin.estuary 52716]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),fel_gone)">$LOCALIZE[67563]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),rate_mismatch)">$ADDON[skin.estuary 52717]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),audio_decoded)">$ADDON[skin.estuary 52718]$VAR[HadesAudioWhyVar].</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),unknown_output)">$ADDON[skin.estuary 52719]</value>
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index b134332b2fa50b9fa27ac49817296fb10086a0c6..212b8f6adc7eff919a61288db28b2ce383191d77 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -967,6 +967,19 @@ constexpr bool BaseLayerIsHdr10(int profile, int compatibility)
+          ((profile == 8 || profile == 10) && compatibility == 1);
+ }
+ 
++/*!
++ * \brief Hades: the base layer compatibility of a stream whose record says 6, that of a Blu-ray disc, in a profile of one
++ *        layer (8.6, 10.6: only profile 7 has it), which is what a conversion of a disc can leave
++ * \param hdr10 the colour of the stream says that it is HDR10: PQ, BT.2020 and limited range
++ * \return the one that these profiles have for HDR10, 1, where the stream is; else as the record says
++ *
++ * With it the choice of output, HDR10+ of its own, the measurement and the reconstruction are had as in any 8.1 or 10.1.
++ */
++constexpr int CompatibilityOfOneLayer(int profile, int compatibility, bool hdr10)
++{
++  return (profile == 8 || profile == 10) && compatibility == 6 && hdr10 ? 1 : compatibility;
++}
++
+ /*!
+  * \brief Hades: whether a choice of output (OutputChoice) is offered for a stream of this profile
+  *        and base layer compatibility
+@@ -2303,6 +2316,14 @@ bool NativeOutputAvailable();
+ //! Hades: the video stream of the video that plays is 3D (a stereo mode that is not "mono", as
+ //! VideoStreamOpened() was given it): native output is never had for it, whatever the display takes
+ bool StreamIs3D();
++//! Hades: the video stream of the video that plays has an enhancement layer (el_present_flag of its record, as
++//! VideoStreamOpened() was given it). Without one, metadata that ask for its residual are those of the disc that the file was
++//! converted from: the residual is not missing for a moment, the file does not have it.
++//!
++//! The picture is composed all the same, without the residual (ETSI GS CCM 001 5.3.2), and that is the best that the file has:
++//! measured against the whole reconstruction on 23 pictures of three such streams with their layer taken away, the mean
++//! difference (Delta E ITP) was 1.1, 1.2 and 2.7, and that of the base layer alone, as HDR10, 12.8, 1.2 and 22.8.
++bool StreamHasLayer();
+ //! Hades: whether a choice of the output of a video is one of native Dolby Vision, which a 3D
+ //! video never has (OutputChoiceAvailable()): its own Dolby Vision over its HDR10+, measured, or
+ //! made from HDR10+ or HLG
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 640ec02c92412e9b8e57a6aea42649c5449bdd1f..724e3c244ce39cd0ab29ccb95e08768a161fc008 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -4861,6 +4861,20 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+             st->dovi = *reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(sideData->data);
+           }
+ #ifdef HAVE_DVBRIDGE
++          // Hades: ... whose base layer is said to be that of a disc, in a stream of one layer
++          const int compatibility = DVBRIDGE::CompatibilityOfOneLayer(
++              st->dovi.dv_profile, st->dovi.dv_bl_signal_compatibility_id,
++              st->colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 &&
++                  st->colorPrimaries == AVCOL_PRI_BT2020 && st->colorRange != AVCOL_RANGE_JPEG);
++          if (compatibility != st->dovi.dv_bl_signal_compatibility_id)
++          {
++            CLog::Log(LOGINFO,
++                      "CDVDDemuxFFmpeg: stream {}: Dolby Vision profile {}.{}, a number that only the two "
++                      "layers of a disc have: its base layer is HDR10, taken as {}.{}",
++                      pStream->index, st->dovi.dv_profile, st->dovi.dv_bl_signal_compatibility_id,
++                      st->dovi.dv_profile, compatibility);
++            st->dovi.dv_bl_signal_compatibility_id = static_cast<uint8_t>(compatibility);
++          }
+           sideData = av_packet_side_data_get(pStream->codecpar->coded_side_data,
+                                             pStream->codecpar->nb_coded_side_data, AV_PKT_DATA_HEVC_CONF);
+           if (sideData && sideData->size >= 23 && sideData->size <= 1024 * 1024)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+index 64760da2bde3f5c6b72e7f5f83a6d04cdad550b4..636f0fae5975f75ca4d8d51514bfaa48f44f81f6 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+@@ -429,6 +429,10 @@ CDVLayerMerge::Layers CDVLayerMerge::Find(AVFormatContext* context, unsigned int
+         stream->codecpar->codec_id != AV_CODEC_ID_HEVC ||
+         (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) || !played(stream))
+       continue;
++    // (Hades 3.1: in a transport stream the numbers say which two they are, whatever other HEVC track it has: a
++    // picture in picture, another angle)
++    if (transport && stream->id != DISC_BASE_LAYER && stream->id != DISC_ENHANCEMENT_LAYER)
++      continue;
+     if (hevc < 2)
+       tracks[hevc] = stream;
+     ++hevc;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
+index afbe51e1058495d00b9e6222bbdf567e729069e7..0899edf4d590e4702d2db07b102c94474a6c538d 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
+@@ -160,8 +160,9 @@ public:
+    * "enhancement" track is the larger one: libavformat takes the track with the record as the
+    * enhancement layer, and some files have the record on the base track alone (a one-track
+    * Dolby Vision file with a second HEVC track is grouped alike, and its packets refuse it).
+-   * (Hades) So is a transport stream with exactly two HEVC tracks at the stream numbers that the
+-   * Blu-ray format gives to the base layer (0x1011) and to its enhancement layer (0x1015), the
++   * (Hades) So is a transport stream with an HEVC track at each of the two stream numbers that the
++   * Blu-ray format gives to the base layer (0x1011) and to its enhancement layer (0x1015), whatever
++   * others it has, the
+    * second of the size of an enhancement layer of the first, both with start codes and no record
+    * that speaks against it, which libavformat does not group: a remux of a disc that kept the
+    * numbers of its tracks but not its program (no HDMV registration), without a Dolby Vision
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
+index 26308155c83ca0d6a42c27a74781761149bb7812..61baeddea24f73bf249fc6211481755de42cc994 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
+@@ -13,6 +13,7 @@
+ #include "addons/binary-addons/AddonDll.h"
+ #include "addons/kodi-dev-kit/include/kodi/addon-instance/VideoCodec.h"
+ #include "cores/FFmpeg.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemux.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h"
+ #include "cores/VideoPlayer/Interface/DemuxCrypto.h"
+@@ -524,8 +525,13 @@ KODI_HANDLE CInputStreamAddon::cb_get_stream_transfer(KODI_HANDLE handle,
+       videoStream->dovi.rpu_present_flag = stream->m_dvccMetadata->m_rpuPresentFlag;
+       videoStream->dovi.el_present_flag = stream->m_dvccMetadata->m_elPresentFlag;
+       videoStream->dovi.bl_present_flag = stream->m_dvccMetadata->m_blPresentFlag;
++      // (Hades: ... that of a disc in a stream of one layer, as CDVDDemuxFFmpeg takes it)
+       videoStream->dovi.dv_bl_signal_compatibility_id =
+-          stream->m_dvccMetadata->m_dvBlSignalCompatibilityId;
++          static_cast<uint8_t>(DVBRIDGE::CompatibilityOfOneLayer(
++              stream->m_dvccMetadata->m_dvProfile, stream->m_dvccMetadata->m_dvBlSignalCompatibilityId,
++              videoStream->colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 &&
++                  videoStream->colorPrimaries == AVCOL_PRI_BT2020 &&
++                  videoStream->colorRange != AVCOL_RANGE_JPEG));
+ #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 30, 100)
+       videoStream->dovi.dv_md_compression = stream->m_dvccMetadata->m_dvMdCompression;
+ #endif
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 7b9cc3d8dc17429622fa56d0ee2836f8a853081d..0b090c2f1d5ac90cba382138bfe25fe433543301 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -243,6 +243,15 @@ std::string DescribeMetadata(const void* metadata)
+       static_cast<unsigned int>(color->source_max_pq), levels.empty() ? "none" : levels);
+ }
+ 
++// Hades: a picture whose metadata ask for a residual that was not there: for a moment, or never in this file
++const char* WithoutItsResidual()
++{
++  return ::DVBRIDGE::StreamHasLayer()
++             ? "without the residual of its enhancement layer, which is missing"
++             : "without the residual that its metadata ask for: the file has no enhancement layer, which it lost when it "
++               "was converted from a disc";
++}
++
+ // Hades: the size of the enhancement layer of a picture beside that of its base, for the first
+ // picture's line in the log (an idea from CroqueMr's build): a dual-layer stream has its layer at
+ // the size of the base (a 1080p base) or at half of it in each dimension (1920x1080 under
+@@ -1121,7 +1130,7 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+               : "",
+           DescribeLayerSize(base.width, base.height, layerWidth, layerHeight),
+           fel       ? "with the residual of its enhancement layer"
+-          : omitted ? "without the residual of its enhancement layer, which is missing"
++          : omitted ? WithoutItsResidual()
+           : !enhancement && m_layerNotDecoded
+               ? "with an enhancement layer that carries no residual and is not decoded"
+           : layered ? "with an enhancement layer that carries no residual"
+@@ -3389,7 +3398,7 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+                 sdr ? "as SDR (mapped to an output that takes no HDR10)" : "as HDR10", base.width,
+                 base.height, DescribeLayerSize(base.width, base.height, layerWidth, layerHeight),
+                 fel       ? "with the residual of its enhancement layer"
+-                : omitted ? "without the residual of its enhancement layer, which is missing"
++                : omitted ? WithoutItsResidual()
+                 : !layered && layerNotDecoded
+                     ? "with an enhancement layer that carries no residual and is not decoded"
+                 : layered || unused ? "with an enhancement layer that carries no residual"
+diff --git a/xbmc/cores/VideoPlayer/test/TestDVPlaybackPolicyAv1.cpp b/xbmc/cores/VideoPlayer/test/TestDVPlaybackPolicyAv1.cpp
+index 603fcf38a025f31673d0ed1996c0cc94049bfe47..3c8ef3657c244ac2e783411e07d05ce0880d1e31 100644
+--- a/xbmc/cores/VideoPlayer/test/TestDVPlaybackPolicyAv1.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestDVPlaybackPolicyAv1.cpp
+@@ -48,6 +48,23 @@ TEST(TestDVPlaybackPolicyAv1, BaseLayer)
+   EXPECT_FALSE(BaseLayerIsNoPicture(10, 1));
+ }
+ 
++TEST(TestDVPlaybackPolicyAv1, NumberOfADiscInOneLayer)
++{
++  for (const int profile : {8, 10})
++  {
++    EXPECT_EQ(1, CompatibilityOfOneLayer(profile, 6, true)) << profile;
++    // (what the colour of the stream does not say is left as the record has it)
++    EXPECT_EQ(6, CompatibilityOfOneLayer(profile, 6, false)) << profile;
++    for (const int other : {0, 1, 2, 4})
++      for (const bool hdr10 : BOOLS)
++        EXPECT_EQ(other, CompatibilityOfOneLayer(profile, other, hdr10)) << profile;
++    EXPECT_TRUE(BaseLayerIsHdr10(profile, CompatibilityOfOneLayer(profile, 6, true)));
++  }
++  // the number is right in a profile 7, and nothing is made up for the others
++  for (const int profile : {0, 5, 7, 9, 20})
++    EXPECT_EQ(6, CompatibilityOfOneLayer(profile, 6, true)) << profile;
++}
++
+ TEST(TestDVPlaybackPolicyAv1, ChoicesAsProfile8)
+ {
+   for (const Twin& t : TWINS)
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index 33b4b41956cfec9859078088bf28d56b281a3e86..ee2f1cd5a61565fce7681ee47f66007362075359 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -102,6 +102,7 @@ struct SummaryInput
+   bool sourceShort = false;
+   int stepLevel = 0; //!< the level of simplification of the drawing of native Dolby Vision
+   bool felGap = false; //!< the FEL residual was omitted for this picture
++  bool felGone = false; //!< ... and will be for every one: the file has no enhancement layer
+   //! the display rate against the video's (FitRate(): exact, multiple, near, mismatch), or empty
+   std::string rateFit;
+   //! "Adjust display refresh rate" is on (videoplayer.adjustrefreshrate): a rate that does not fit is
+@@ -148,7 +149,7 @@ struct Note
+ {
+   Severity severity = Severity::OK;
+   //! dv_not_native, hdr_to_sdr, hdr_not_sent, frames_failed, frames_dropped, frames_skipped,
+-  //! frames_gpu, frames_buffering, step_down, fel_resync,
++  //! frames_gpu, frames_buffering, step_down, fel_resync, fel_gone,
+   //! rate_mismatch, audio_decoded, unknown_output, hdr_as_sdr, second_view (Hades: its arg is
+   //! SummaryInput::secondView), hdr10plus_not_dv (Hades: its arg is SummaryInput::hdr10PlusAsDv),
+   //! hdr10plus_as_dv (Hades: its arg is SummaryInput::hdr10PlusOver), hdr10plus_not_sent (Hades: its
+@@ -429,7 +430,7 @@ inline std::vector<Note> Notes(const SummaryInput& in)
+   if (NativeSignalDiffers(in))
+     note.push_back({Severity::NOTE, "unknown_output", "", ""});
+   if (in.felGap)
+-    note.push_back({Severity::NOTE, "fel_resync", "", ""});
++    note.push_back({Severity::NOTE, in.felGone ? "fel_gone" : "fel_resync", "", ""});
+   // Hades: frames lost while the stream buffers: the network or the source, not the PC
+   if (in.bufferingLost)
+     note.push_back({Severity::NOTE, "frames_buffering", "", ""});
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index da7d0447438632700d5cce9ce45ff10022c9366a..02e941f89d5a34978b5a64b4225dd574d08df336 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4785,6 +4785,8 @@ std::atomic<bool> g_dvStreamStereo{false};
+ // video that the menus in Dolby Vision may carry, DVModeMoves(): CDVMenus::CarriesSdr())
+ std::atomic<bool> g_dvStreamSdr{false};
+ std::atomic<int> g_dvStreamCompatibility{0};
++// Hades: ... and it has an enhancement layer (DVBRIDGE::StreamHasLayer())
++std::atomic<bool> g_dvStreamLayer{true};
+ // ... and what its Dolby Vision is made from where it is not its own: 1 its HDR10+ metadata
+ // (CDVDStreamInfo::doviFromHdr10Plus), 2 the picture, measured (CDVDStreamInfo::doviMeasured)
+ std::atomic<int> g_dvStreamOrigin{0};
+@@ -5027,6 +5029,7 @@ void DVBRIDGE::NewVideo()
+   }
+   g_dvStreamProfile = 0;
+   g_dvStreamCompatibility = 0;
++  g_dvStreamLayer = true;
+   g_dvStreamDual = false;
+   g_dvStreamHdr10PlusWins = false;
+   g_dvStreamOrigin = 0;
+@@ -5207,6 +5210,7 @@ bool DVBRIDGE::StreamOutputMayBeHlg()
+ void DVBRIDGE::VideoStreamOpened(const CDVDStreamInfo& stream)
+ {
+   g_dvStreamProfile = static_cast<int>(stream.dovi.dv_profile);
++  g_dvStreamLayer = stream.dovi.el_present_flag != 0;
+   g_dvMetadataMissing = false; // (its decoder begins to count again)
+   // Hades: 3D, which native output never carries (StreamIs3D())
+   g_dvStreamStereo = KODI::UTILS::STEREO3D::IsStereo(stream.stereo_mode);
+@@ -5403,6 +5407,11 @@ bool DVBRIDGE::StreamIs3D()
+   return g_dvStreamStereo;
+ }
+ 
++bool DVBRIDGE::StreamHasLayer()
++{
++  return g_dvStreamLayer;
++}
++
+ bool DVBRIDGE::NativeOutputAvailable()
+ {
+   const auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+@@ -17084,7 +17093,7 @@ void CWinSystemGbmGLESContext::WatchPlayback(const std::map<std::string, std::st
+                                          m_nWidth, m_nHeight, m_fRefreshRate);
+     }
+     const auto layers = info.find("hades.dv.layers");
+-    facts.layerMissing = layers != info.end() && layers->second == "FELGAP";
++    facts.layerMissing = layers != info.end() && layers->second == "FELGAP" && DVBRIDGE::StreamHasLayer();
+     facts.seeks = m_dvStepSeeks.load(std::memory_order_relaxed);
+     facts.step = m_engineStep;
+     facts.cause = m_engineNow.cause;
+@@ -21255,6 +21264,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+     }
+     input.stepLevel = std::atoi(dv("hades.dv.step").c_str());
+     input.felGap = dv("hades.dv.layers") == "FELGAP";
++    input.felGone = !DVBRIDGE::StreamHasLayer();
+     input.rateFit = info["hades.out.ratefit"];
+     {
+       const auto component = CServiceBroker::GetSettingsComponent();

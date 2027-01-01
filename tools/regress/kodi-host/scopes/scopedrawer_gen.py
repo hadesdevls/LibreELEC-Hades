@@ -27,3 +27,14 @@ for one in ('  Cadence cadence;', '  bool decided = ', '  std::optional<unsigned
     members.append(next(line for line in service.splitlines() if line.startswith(one)))
 code += '\n'.join(['struct Service {', '  CDrawer drawer;', *members, '  std::mutex lastLock;', '  CLastPictures last;', '  std::optional<int> taken;', method + '};', ''])
 (Path(sys.argv[2]) / 'scopedrawer.inc').write_text(code)
+
+# Exercise the read side as well. Only the owner and the current video are supplied by the test.
+history = []
+for head, end in (('bool TakeLastPictures(', '\nbool TakeAfar('),
+                  ('bool IsCurrentPicture(', '\nbool TakePicture('),
+                  ('std::vector<FilmSecond> FilmSeen(int from)\n{', '\nvoid Show(')):
+    if service.count(head) != 1:
+        raise ValueError(head)
+    start = service.index(head)
+    history.append(service[start:service.index(end, start)])
+(Path(sys.argv[2]) / 'scopehistory.inc').write_text('\n'.join(history))

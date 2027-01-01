@@ -18,4 +18,4 @@ for h in GUIFontManager.h ServiceBroker.h Texture.h URL.h FileItem.h FileItemLis
 done
 for h in hb.h hb-ft.h; do printf '#include <%s>\n' "$h" > "$D/stub/harfbuzz/$h"; done
 "$@" -DHAS_GLES=3 -DTARGET_POSIX -DTARGET_LINUX -I "$D/src" -I "$D/stub" -I "$X" -isystem "$FTINC" -isystem "$HBINC" \
-  "$D/src/GUIFontTTF.cpp" "$D/src/GUIFontCache.cpp" "$D/src/emojifont_test.cpp" "$FTLIB" "$HBLIB" -o "$D/t"
+  "$D/src/GUIFontTTF.cpp" "$D/src/GUIFontCache.cpp" "$D/src/emojifont_test.cpp" "$FTLIB" "$HBLIB" -Wl,-rpath,"${FTLIB%/*}" -o "$D/t"

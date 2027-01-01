@@ -434,7 +434,18 @@ int main(int argc, char** argv)
       dvbridge_measured_window(cc.decisions, bl.w / 2, window);
       if (!dvbridge_measure_submit(measure, bl.tex[0], bl.tex[1], bl.w, bl.h, window, pts, 0))
         return 1;
-      glFinish();
+      // (3.1) as Kodi waits for the first picture of a video: for this one alone, with no end put to the rest of the GPU's
+      // work. One that was not submitted, or of another epoch, is not waited for
+      if (dvbridge_measure_wait(measure, pts + 1.0, 0, 2000000000u) || dvbridge_measure_wait(measure, pts, 1, 2000000000u))
+      {
+        fprintf(stderr, "a picture that was not submitted was waited for\n");
+        return 1;
+      }
+      if (!dvbridge_measure_wait(measure, pts, 0, 2000000000u))
+      {
+        fprintf(stderr, "the measurement of picture %d did not come\n", index);
+        return 1;
+      }
       dvbridge_measure_collect(measure, Collected, &cc);
       struct dvbridge_measured_l1 l1;
       const int measured = dvbridge_measured_take(cc.decisions, pts, &l1);

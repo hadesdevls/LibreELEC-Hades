@@ -1,0 +1,1437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:38:49 +0000
+Subject: [PATCH] GBM: Dolby Vision Low-Latency through a display converter
+
+A display that takes only Low-Latency got HDR10 behind a DisplayPort to
+HDMI converter. It can now get Dolby Vision, as 8-bit RGB in full range,
+after a Yes in "Test Dolby Vision through this converter". Nobody has
+tried it on a display yet.
+---
+ .../resources/strings.po                      |  12 ++
+ .../resource.language.en_gb/strings.po        |   6 -
+ addons/skin.estuary/xml/Variables.xml         |  11 +-
+ system/hades/HadesIncludes.xml                |   6 +-
+ tools/dvbridge/dvbridge_render.c              |  50 ++++++-
+ tools/dvbridge/dvbridge_render.h              |  10 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           |  23 ++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   8 +-
+ xbmc/network/hadesweb/WebScreen.cpp           |   1 +
+ xbmc/utils/EngineNowText.cpp                  |   2 +-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 119 ++++++++++-----
+ xbmc/windowing/gbm/WinSystemGbm.h             |  15 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  41 ++++--
+ xbmc/windowing/gbm/drm/DVConverter.h          | 137 ++++++++++++++----
+ xbmc/windowing/gbm/drm/OutputHandover.cpp     |  87 ++++++++---
+ xbmc/windowing/gbm/drm/OutputHandover.h       |  28 +++-
+ 16 files changed, 417 insertions(+), 139 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 9c8af5838c253349a2ff2b33e8d387d64fec57ce..ac60b0ac49963ac3b3bc1c2e59ef1b21b0792819 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32273,6 +32273,18 @@ msgctxt "#66267"
+ msgid "After you shut down from Hades, the PC starts Hades once more and asks again. The boot order of the PC stays as it is."
+ msgstr ""
+ 
++#. Hades: the test of a display converter, a display that takes only Low-Latency, with that setting off
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#66290"
++msgid "This display takes Dolby Vision only as Low-Latency. Turn on \"Dolby Vision for TVs in game mode (Low-Latency)\" and test again."
++msgstr ""
++
++#. Hades: reason on the Dolby Vision page of the player information: the display needs the HDMI 1.4b signalling, or Low-Latency, and that form does not go through the DisplayPort to HDMI converter that it is behind
++#: addons/skin.estuary/xml/Variables.xml
++msgctxt "#66291"
++msgid "this display converter does not carry the DV form the TV needs"
++msgstr ""
++
+ #. Hades: the name of the function: a phone, tablet or computer controls the TV with its browser
+ #: system/settings/settings.xml
+ msgctxt "#66300"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 8bfbe7d8a9ca26f8fd8b138095e992e6c5ea576d..05fa3bbe66384828d64ba80baa885b92c673f2ad 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4171,12 +4171,6 @@ msgctxt "#57884"
+ msgid "ACNet (animation)"
+ msgstr ""
+ 
+-#: addons/skin.estuary/xml/Variables.xml
+-#. Reason on the Dolby Vision page of the player information: the display needs Dolby Vision Low-Latency or the older HDMI 1.4b signalling, and it is behind a DisplayPort to HDMI converter, through which only the Standard form goes
+-msgctxt "#57860"
+-msgid "DV Low-Latency and HDMI 1.4b do not go through a display converter"
+-msgstr ""
+-
+ #: system/settings/settings.xml
+ #. Hades, label of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63920
+ msgctxt "#57861"
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index f816917900d791de38dd9e68bb8b1f30a61038ec..7d0fddc07dfd132086f8c9f4b35ff27a034faebb 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -816,7 +816,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),nodv)">$ADDON[skin.estuary 61170]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),edidpart)">$ADDON[skin.estuary 61171]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),lloff)">$ADDON[skin.estuary 51926]</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),signalconverter)">$ADDON[skin.estuary 57860]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),signalconverter)">$LOCALIZE[66291]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),lldriver)">$ADDON[skin.estuary 51927]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),lltarget)">$ADDON[skin.estuary 61173]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),hdmi14bdriver)">$ADDON[skin.estuary 51932]</value>
+@@ -980,7 +980,9 @@
+ 	     "upto", at most that many, the driver chooses; "driver", the driver chooses. Hades: "link",
+ 	     exactly that many in that format, as i915 and amdgpu said of HDR output, and at 8 bits why) -->
+ 	<variable name="HadesOutDepthVar">
+-		<!-- Hades: native Dolby Vision, 8-bit RGB that carries its 12-bit picture (the Transport row), or Low-Latency -->
++		<!-- Hades: native Dolby Vision, 8-bit RGB that carries its 12-bit picture (the Transport row), or Low-Latency (through a
++		     display converter, RGB of 8 bits as it is) -->
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.depthkind),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">RGB, 8 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.depthkind),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.depthkind),dv)">$ADDON[skin.estuary 61887]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.depthkind),link) + String.IsEqual(Window(Home).Property(hades.out.depthwhy),setting)">$INFO[Window(Home).Property(hades.out.depth)] bits, $INFO[Window(Home).Property(hades.out.linkformat)] ($ADDON[skin.estuary 51985])</value>
+@@ -1459,12 +1461,14 @@
+ 		<value>$INFO[Window(Home).Property(hades.dv.gpu),, ms $ADDON[skin.estuary 65752]]</value>
+ 	</variable>
+ 	<!-- Hades: what carries native Dolby Vision: RGB of 8 bits with its 4:2:2 of 12 bits inside, or, in Low-Latency, a
+-	     picture in YCbCr 4:2:2 of 12 bits as it is -->
++	     picture in YCbCr 4:2:2 of 12 bits as it is (or, through a display converter, in RGB of 8 bits) -->
+ 	<variable name="HadesDVLinkVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">RGB, 8 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits</value>
+ 		<value>$ADDON[skin.estuary 51828]</value>
+ 	</variable>
+ 	<variable name="HadesDVLinkFullVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">RGB, 8 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits</value>
+ 		<value>$ADDON[skin.estuary 51666]</value>
+ 	</variable>
+@@ -1744,6 +1748,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.stereo3dby),nohdr)">, $ADDON[skin.estuary 54934]</value>
+ 	</variable>
+ 	<variable name="HadesOvLinkVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">RGB, 8 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),dv)">$ADDON[skin.estuary 52792]</value>
+ 		<value>$VAR[HadesOutDepthVar]</value>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index cadf3c295d868a7b307aa128c7949adfeb5bc5d4..5766b83acf633395cb1260ecf573bbd6b38e878d 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -178,10 +178,12 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.layers),BL)">BL</value>
+ 	</variable>
+ 	<variable name="HadesDVLinkFullVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">RGB, 8 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits</value>
+ 		<value>$ADDON[skin.estuary 51666]</value>
+ 	</variable>
+ 	<variable name="HadesDVLinkVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">RGB, 8 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits</value>
+ 		<value>$ADDON[skin.estuary 51828]</value>
+ 	</variable>
+@@ -205,7 +207,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),nodv)">$ADDON[skin.estuary 61170]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),edidpart)">$ADDON[skin.estuary 61171]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),lloff)">$ADDON[skin.estuary 51926]</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),signalconverter)">$ADDON[skin.estuary 57860]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),signalconverter)">$LOCALIZE[66291]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),lldriver)">$ADDON[skin.estuary 51927]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),lltarget)">$ADDON[skin.estuary 61173]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.reason),hdmi14bdriver)">$ADDON[skin.estuary 51932]</value>
+@@ -308,6 +310,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.content),none)">$ADDON[skin.estuary 54549]</value>
+ 	</variable>
+ 	<variable name="HadesOutDepthVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.depthkind),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">RGB, 8 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.depthkind),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.depthkind),dv)">$ADDON[skin.estuary 61887]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.depthkind),link) + String.IsEqual(Window(Home).Property(hades.out.depthwhy),setting)">$INFO[Window(Home).Property(hades.out.depth)] bits, $INFO[Window(Home).Property(hades.out.linkformat)] ($ADDON[skin.estuary 51985])</value>
+@@ -414,6 +417,7 @@
+ 		<value>$INFO[Window(Home).Property(hades.dv.gpu),, ms $ADDON[skin.estuary 65752]]</value>
+ 	</variable>
+ 	<variable name="HadesOvLinkVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency) + String.IsEqual(Window(Home).Property(hades.dv.signal),rgb)">RGB, 8 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">YCbCr 4:2:2, 12 bits</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),dv)">$ADDON[skin.estuary 52792]</value>
+ 		<value>$VAR[HadesOutDepthVar]</value>
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 47447f8fda5d626ae5492e6e9bdd013fdc3b58b6..7896a4ef549d03faef698d3710045ed1bdeadf3f 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -363,6 +363,9 @@ struct dvbridge_renderer {
+     /* Hades: Dolby Vision Low-Latency (dvbridge_render_set_low_latency()): the picture mapped to
+      * ll_mapping, packed without metadata; ll_pattern, the test pattern in its place */
+     bool low_latency, ll_pattern;
++    /* Hades (3.1): ... as plain RGB, by this copy (dvbridge_render_set_ll_rgb()) */
++    bool ll_rgb;
++    struct dvbridge_gl_copier *ll_copier;
+     unsigned ll_levels; /* dvbridge_render_ll_levels() */
+     struct dvbridge_hdr10_mapping ll_mapping;
+     /* Hades: HDR10+ sent as Dolby Vision in Low-Latency (dvbridge_render_set_hdr10plus()): the HDR10+ metadata of
+@@ -1400,6 +1403,7 @@ void dvbridge_renderer_destroy(struct dvbridge_renderer *r)
+     dvbridge_candidate_destroy(r->pending);
+     dvbridge_destroy(r->context);
+     dvbridge_source_packer_destroy(r->source_packer);
++    dvbridge_gl_copier_destroy(r->ll_copier);
+     pl_tex_destroy(r->gpu, &r->planes[0]);
+     pl_tex_destroy(r->gpu, &r->planes[1]);
+     pl_tex_destroy(r->gpu, &r->hdr10[0]);
+@@ -2613,6 +2617,12 @@ static void hlg_to_pq(struct pl_frame *image, struct pl_frame *target)
+     };
+ }
+ 
++/* Hades (3.1): the frames are Low-Latency as plain RGB (dvbridge_render_set_ll_rgb()) */
++static bool ll_as_rgb(const struct dvbridge_renderer *r)
++{
++    return r->low_latency && r->ll_rgb;
++}
++
+ /* Hades: the GUI of the frame drawn now is to be composited by the packer of the converted
+  * transport as it packs, where that frame goes out converted (dvbridge_render_rgb() decides it for
+  * the picture it drew): asked for with Low-Latency (dvbridge_render_set_gui_in_place()) or with
+@@ -2628,7 +2638,7 @@ static bool gui_by_packer(const struct dvbridge_renderer *r)
+     if (!r->drawn_gui || r->raster_1080)
+         return false;
+     if (r->low_latency)
+-        return dvbridge_gl_pack_gui_curve(r->inplace_peak, r->inplace_gamma);
++        return !r->ll_rgb && dvbridge_gl_pack_gui_curve(r->inplace_peak, r->inplace_gamma);
+     return dvbridge_gl_pack_gui_curve(r->std_inplace_peak, r->std_inplace_gamma) &&
+            (!r->source_packer || dvbridge_source_can_cover_gui(r->source_packer));
+ }
+@@ -3163,7 +3173,7 @@ bool dvbridge_render_rgb(struct dvbridge_renderer *r, const struct pl_frame *sou
+      * nothing of it changes; the caller then does not composite the GUI
+      * (dvbridge_render_gui_in_place()). */
+     if (r) {
+-        r->ll_gui = ok && r->low_latency && !r->source && r->drawn_gui &&
++        r->ll_gui = ok && r->low_latency && !r->ll_rgb && !r->source && r->drawn_gui &&
+                             dvbridge_gl_pack_gui_curve(r->inplace_peak, r->inplace_gamma)
+                         ? r->drawn_gui
+                         : 0;
+@@ -3224,8 +3234,8 @@ bool dvbridge_render_packed(struct dvbridge_renderer *r, const struct pl_frame *
+     }
+     /* (Hades: the converted transport's direct way also needs quad operations and a picture that
+      * fills the raster, which render() checks: the source transport packs a picture drawn at its own
+-     * size anywhere, without them) */
+-    if (!r || !source || !direct_target(target) ||
++     * size anywhere, without them; and Low-Latency as plain RGB is a copy of the picture, never packed) */
++    if (!r || !source || !direct_target(target) || ll_as_rgb(r) ||
+         source->num_overlays || (source->enhancement_layer && source->enhancement_layer->num_overlays)) {
+         if (r)
+             r->not_drawn = WHY_DIRECT_TARGET;
+@@ -5899,6 +5909,8 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+     ref->serializer = main->context;
+     /* Hades: Low-Latency and its pattern change the picture on purpose: as main has them */
+     ref->low_latency = main->low_latency;
++    if (!dvbridge_render_set_ll_rgb(ref, main->ll_rgb))
++        return false;
+     ref->ll_pattern = main->ll_pattern;
+     ref->ll_mapping = main->ll_mapping;
+     /* (Hades: and the HDR10+ tone curve of its picture, where it maps the picture by it, unless main found that
+@@ -6166,7 +6178,7 @@ int dvbridge_render_warm(struct dvbridge_renderer *r, const struct pl_frame *sou
+             for (int way = 0; way < 2; ++way) {
+                 /* the direct way: the converted transport's needs quad operations; the source
+                  * transport's does not (the last render says which this frame goes out in) */
+-                if (way == 1 && !(scanout && (r->fragment_quad || r->source)))
++                if (way == 1 && (!(scanout && (r->fragment_quad || r->source)) || ll_as_rgb(r)))
+                     continue;
+                 ++done.asked;
+                 if (now_ms() - start >= budget_ms) {
+@@ -6702,7 +6714,7 @@ bool dvbridge_render_direct_fits(const struct dvbridge_renderer *r, struct dvbri
+     /* (Hades: Low-Latency goes out in the layout of the converted transport: packed as it is drawn where the GPU has
+      * the quad operations that this takes, a picture that fills the raster) */
+     if (r->low_latency)
+-        return r->fragment_quad && !g.x && !g.y && g.width == 3840 && g.height == 2160;
++        return r->fragment_quad && !r->ll_rgb && !g.x && !g.y && g.width == 3840 && g.height == 2160;
+     if (!g.x && !g.y && g.width == 3840 && g.height == 2160)
+         return true;
+     /* the source transport packs a picture drawn at its own size anywhere on the raster (Hades: or
+@@ -6805,6 +6817,17 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+     if (r->low_latency) {
+         if (r->source)
+             return false;
++        /* Hades (3.1): or as plain RGB, for a display converter (dvbridge_render_set_ll_rgb()): fail closed where
++         * the framebuffer is not the one of 8 bits that the transport goes out in */
++        if (r->ll_rgb) {
++            if (!r->ll_copier || r->ll_gui || dvbridge_gl_copy_levels(framebuffer) != 255)
++                return false;
++            timer_begin(r, TIMER_PACK_CONVERTED);
++            const bool copied = dvbridge_gl_copy(r->ll_copier, rgb, framebuffer, width, height, 0, 0, width, height,
++                                                 flip, false);
++            timer_end(r, TIMER_PACK_CONVERTED);
++            return copied;
++        }
+         const int timer = r->ll_gui ? TIMER_PACK_LL_GUI : TIMER_PACK_CONVERTED;
+         timer_begin(r, timer);
+         const bool packed =
+@@ -6966,6 +6989,21 @@ bool dvbridge_render_low_latency(const struct dvbridge_renderer *r)
+     return r && r->low_latency;
+ }
+ 
++bool dvbridge_render_set_ll_rgb(struct dvbridge_renderer *r, bool rgb)
++{
++    if (!r)
++        return false;
++    if (rgb && !r->ll_copier && !(r->ll_copier = dvbridge_gl_copier_create()))
++        return false;
++    if (r->ll_rgb != rgb && r->low_latency) {
++        /* (a frame prepared for the other form is not shown) */
++        r->ready = false;
++        r->ll_gui = 0;
++    }
++    r->ll_rgb = rgb;
++    return true;
++}
++
+ bool dvbridge_render_set_tunnel(struct dvbridge_renderer *r, bool tunnel)
+ {
+     if (!r)
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 8fe4b96291346b569ae6cfcb8516cb22b29cd39b..bcd857270f689a4751684797761f46086322e784 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -470,6 +470,16 @@ bool dvbridge_render_gamut_made(const struct dvbridge_renderer *renderer,
+ bool dvbridge_render_set_low_latency(struct dvbridge_renderer *renderer,
+                                      const struct dvbridge_hdr10_mapping *mapping);
+ bool dvbridge_render_low_latency(const struct dvbridge_renderer *renderer);
++/* Hades (3.1): the form of a frame of Low-Latency. false (the default): YCbCr 4:2:2 at 12 bits in the bytes of the
++ * framebuffer, what an HDMI output sends as it is. true: the same picture as plain RGB (PQ, BT.2020, full range) in
++ * the 8 bits of the framebuffer, dithered as a picture of HDR10 is there (dvbridge_gl_copy()), for a DisplayPort to
++ * HDMI converter: it takes RGB and makes the YCbCr of the HDMI side itself, and would convert the bytes of the other
++ * form as if they were colours. dvbridge_render_pack() writes it, whatever its packer is, into a framebuffer of
++ * 8 bits; Kodi's GUI is composited over the picture first (dvbridge_render_gui_in_place() says no), and there is no
++ * direct way (dvbridge_render_direct_fits(), dvbridge_render_packed()). Nothing of the picture, its mapping or
++ * another form of output changes. False, and the form as it was, where this GPU does not make the copy. */
++#define DVBRIDGE_RENDER_LL_RGB 1
++bool dvbridge_render_set_ll_rgb(struct dvbridge_renderer *renderer, bool rgb);
+ /* Hades: HDR10+ sent as Dolby Vision, in Low-Latency: the HDR10+ metadata (SMPTE ST 2094-40) of the picture that
+  * the renders from now on draw, as dvbridge_hdr10plus_plain() takes them, for a picture whose Dolby Vision metadata
+  * are made from them (dvbridge_hdr10plus.h: an identity mapping and level 1 from their statistics). In Low-Latency
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 0b090c2f1d5ac90cba382138bfe25fe433543301..20ceaf85eed0d49fd2afe9a98648cbcc1d8d2df4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -714,7 +714,8 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+   dvbridge_render_use_source_transport(m_renderer, m_sourceWanted);
+   dvbridge_render_use_ipt(m_renderer, m_iptWanted);
+   // ... and Low-Latency (SetLowLatency())
+-  if (!dvbridge_render_set_low_latency(m_renderer, m_lowLatencyOn ? &m_lowLatency : nullptr))
++  if (!dvbridge_render_set_ll_rgb(m_renderer, m_lowLatencyOn && m_lowLatencyRgb) ||
++      !dvbridge_render_set_low_latency(m_renderer, m_lowLatencyOn ? &m_lowLatency : nullptr))
+     m_lowLatencyOn = false;
+   dvbridge_render_set_ll_pattern(m_renderer, m_lowLatencyOn && m_llPattern);
+   // ... and HDR over the tunnel (SetTunnel())
+@@ -1665,8 +1666,9 @@ void CDVBridgeGLES::SetDrawnOver(unsigned int guiTexture,
+   dvbridge_render_set_drawn_key(m_renderer, guiTexture ? composite : 0);
+   dvbridge_render_set_drawn(m_renderer, guiTexture, width, height);
+   // Hades: with Low-Latency the GUI is composited by the packer of the converted transport, only
+-  // where it has the program for it (made, and no pack with it failed: dvbridge_gl_packer_gui())
+-  if (m_lowLatencyOn && !dvbridge_gl_packer_gui(m_packer))
++  // where it has the program for it (made, and no pack with it failed: dvbridge_gl_packer_gui()), and
++  // not in the frames of plain RGB, which are a copy of the picture with the GUI over it
++  if (m_lowLatencyOn && (m_lowLatencyRgb || !dvbridge_gl_packer_gui(m_packer)))
+     inPlacePeak = 0.0f;
+   dvbridge_render_set_gui_in_place(m_renderer, guiTexture ? inPlacePeak : 0.0f, inPlaceGamma);
+   // Hades: and so with standard Dolby Vision, in a frame that goes out converted
+@@ -2436,10 +2438,12 @@ bool CDVBridgeGLES::PrepareTunnel(const Layer& base,
+   return true;
+ }
+ 
+-bool CDVBridgeGLES::SetLowLatency(const dvbridge_hdr10_mapping* mapping)
++bool CDVBridgeGLES::SetLowLatency(const dvbridge_hdr10_mapping* mapping, bool rgb)
+ {
+   const bool was = m_lowLatencyOn;
++  const bool wasRgb = LowLatencyRgb();
+   m_lowLatencyOn = mapping != nullptr;
++  m_lowLatencyRgb = mapping && rgb;
+   m_lowLatency = mapping ? *mapping : dvbridge_hdr10_mapping{};
+   const auto component = CServiceBroker::GetSettingsComponent();
+   m_llPattern = component && component->GetAdvancedSettings() &&
+@@ -2447,7 +2451,9 @@ bool CDVBridgeGLES::SetLowLatency(const dvbridge_hdr10_mapping* mapping)
+   bool taken = true;
+   if (m_renderer)
+   {
+-    taken = dvbridge_render_set_low_latency(m_renderer, mapping);
++    // (both, always: what one of them refuses leaves nothing of the frames before in the other)
++    const bool form = dvbridge_render_set_ll_rgb(m_renderer, m_lowLatencyRgb);
++    taken = dvbridge_render_set_low_latency(m_renderer, form ? mapping : nullptr) && form;
+     dvbridge_render_set_ll_pattern(m_renderer, taken && mapping && m_llPattern);
+   }
+   else if (mapping)
+@@ -2458,9 +2464,12 @@ bool CDVBridgeGLES::SetLowLatency(const dvbridge_hdr10_mapping* mapping)
+   }
+   if (!taken)
+     m_lowLatencyOn = false;
+-  if (m_lowLatencyOn != was || (m_lowLatencyOn && m_llPattern))
+-    CLog::Log(LOGINFO, "DVBridge: native output {}{}",
++  if (m_lowLatencyOn != was || LowLatencyRgb() != wasRgb || (m_lowLatencyOn && m_llPattern))
++    CLog::Log(LOGINFO, "DVBridge: native output {}{}{}",
+               m_lowLatencyOn ? "is Dolby Vision Low-Latency" : "is no longer Low-Latency",
++              LowLatencyRgb() ? ", as an RGB picture of 8 bits, dithered (PQ, BT.2020, full range): the "
++                                "display converter makes the YCbCr of the HDMI side of it"
++                              : "",
+               m_lowLatencyOn && m_llPattern
+                   ? ", with the test pattern in place of the picture (advancedsettings.xml, "
+                     "dvllpattern)"
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index f1014acaebfdd15abaabf5fce4afb7cedc9f5a32..eee9689f76360c5c79f59d27abfe16f6268f95a4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -497,9 +497,12 @@ public:
+   //! Hades: Dolby Vision Low-Latency from the next frame on (dvbridge_render_set_low_latency()): the
+   //! pictures mapped to the display as mapping says, packed without metadata; nullptr: as before.
+   //! With <video><dvllpattern>true</dvllpattern> in advancedsettings.xml, a test pattern in place of
+-  //! the picture. False (and Low-Latency off) for a mapping the renderer does not take.
+-  bool SetLowLatency(const dvbridge_hdr10_mapping* mapping);
++  //! the picture. rgb: as plain RGB of 8 bits, for a DisplayPort to HDMI converter, which makes the YCbCr
++  //! of the HDMI side itself (dvbridge_render_set_ll_rgb()); else as YCbCr 4:2:2 at 12 bits in those
++  //! bytes. False (and Low-Latency off) for a mapping or a form the renderer does not take.
++  bool SetLowLatency(const dvbridge_hdr10_mapping* mapping, bool rgb);
+   bool LowLatency() const { return m_lowLatencyOn; }
++  bool LowLatencyRgb() const { return m_lowLatencyOn && m_lowLatencyRgb; }
+   //! Hades: ... the peak of its target (cd/m2), 0 without it
+   float LowLatencyPeak() const { return m_lowLatencyOn ? m_lowLatency.peak : 0.0f; }
+   //! Hades: ... on, with this mapping (dvbridge_hdr10_mapping_same())
+@@ -1021,6 +1024,7 @@ private:
+   bool m_tunnelAtOnceSaid = false;
+   //! Hades: see SetLowLatency()
+   bool m_lowLatencyOn = false;
++  bool m_lowLatencyRgb = false;
+   bool m_llPattern = false;
+   dvbridge_hdr10_mapping m_lowLatency{};
+   bool m_trimsWanted = true; //!< Hades: see SendTrims()
+diff --git a/xbmc/network/hadesweb/WebScreen.cpp b/xbmc/network/hadesweb/WebScreen.cpp
+index 90f0ba096be45cf6f5588ff556df42f29c2d37ff..e63d0257f7fba49325cce0ffb989a068465ece39 100644
+--- a/xbmc/network/hadesweb/WebScreen.cpp
++++ b/xbmc/network/hadesweb/WebScreen.cpp
+@@ -327,6 +327,7 @@ void ReadOutput(const CGUIWindow& home, CVariant& out)
+   if (summary["signal"].asString() == "dv" && summary["state"].asString() == "ready")
+   {
+     add("transport", "hades.dv.transport");
++    add("carries", "hades.dv.signal");
+     add("vsif", "hades.dv.vsif");
+   }
+ }
+diff --git a/xbmc/utils/EngineNowText.cpp b/xbmc/utils/EngineNowText.cpp
+index d19575c865a7c39d05b51c4b84f02fa5c9041ad0..60ac511386864879a24e15f938b8bde43df4a01f 100644
+--- a/xbmc/utils/EngineNowText.cpp
++++ b/xbmc/utils/EngineNowText.cpp
+@@ -77,7 +77,7 @@ constexpr Word WHY[] = {
+     {"nodv", 61170, Of::ESTUARY},
+     {"edidpart", 61171, Of::ESTUARY},
+     {"lloff", 51926, Of::ESTUARY},
+-    {"signalconverter", 57860, Of::ESTUARY},
++    {"signalconverter", 66291},
+     {"lldriver", 51927, Of::ESTUARY},
+     {"lltarget", 61173, Of::ESTUARY},
+     {"hdmi14bdriver", 51932, Of::ESTUARY},
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 7e084791711e0558a42409aba5f4a9f3c7bce692..961f0a07794ec5357bae6df3b2ee5c0f9dbd5fd8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2374,7 +2374,19 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+     code = "output";
+     reason = "no connected output";
+   }
+-  else if ((backend = COutputHandover::DriverOf(*connector)) == COutputHandover::Driver::NONE &&
++  else if (lowLatency && !COutputHandover::HasLowLatency(*connector) &&
++           DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)))
++  {
++    // Hades: behind the LSPCON of the board, or with a driver that sends no Low-Latency through a
++    // converter: no setting and no test changes it
++    code = "signalconverter";
++    reason = "the display offers Dolby Vision Low-Latency only (a TV input in its game mode, for "
++             "one), and it is behind a DisplayPort to HDMI converter through which the driver sends "
++             "only the Standard form of Dolby Vision; an HDMI output of the graphics card, or the "
++             "TV input out of its game mode, takes Dolby Vision";
++  }
++  else if ((backend = COutputHandover::DriverOf(*connector, lowLatency)) ==
++               COutputHandover::Driver::NONE &&
+            connector->GetType() == "DP")
+   {
+     // Hades: a TV with Dolby Vision Standard on a connector that the driver calls DisplayPort is
+@@ -2385,8 +2397,9 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+     // only). The tunnel is an HDMI one, and it is offered only where the driver has an HDMI
+     // connector.
+     // Hades: ... or the driver offers the tunnel through it (DVBRIDGE_DV_CONVERTER), and the
+-    // policy says why it does not: the setting is off, or the board is not on the list
+-    const auto offer = COutputHandover::ConverterOffer(*connector);
++    // policy says why it does not: the setting is off, or the board is not on the list (or, of
++    // Low-Latency, nobody has confirmed it with this converter and this display)
++    const auto offer = COutputHandover::ConverterOffer(*connector, lowLatency);
+     // Hades: ... or (amdgpu) no passive dual-mode adaptor that says it is an HDMI one is behind it;
+     // amdgpu has both properties since linux-9831, and the converter's reason is the one where a
+     // converter is behind the port (DV_DUAL_MODE::WhyNotOffered())
+@@ -2451,21 +2464,14 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+              "driver: a Dolby Vision display could not read its metadata, and Dolby Vision plays "
+              "converted to HDR10. A new check after a change of the system decides again";
+   }
+-  else if ((lowLatency || hdmi14b) &&
+-           DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)))
++  else if (hdmi14b && DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)))
+   {
+-    // Hades: Low-Latency and the HDMI 1.4b signalling never go through a display converter: the
+-    // kernel refuses them there (DV_CONVERTER::Behind())
++    // Hades: the HDMI 1.4b signalling never goes through a display converter: the kernel refuses it
++    // there (DV_CONVERTER::Behind())
+     code = "signalconverter";
+-    reason = lowLatency
+-                 ? "the display offers Dolby Vision Low-Latency only (a TV input in its game mode, "
+-                   "for one), and it is behind a DisplayPort to HDMI converter, through which the "
+-                   "kernel sends only the Standard form of Dolby Vision; an HDMI output of the "
+-                   "graphics card, or the TV input out of its game mode, takes Dolby Vision"
+-                 : "the display asks for the older Dolby Vision signalling, the HDMI 1.4b vendor "
+-                   "InfoFrame, and it is behind a DisplayPort to HDMI converter, through which the "
+-                   "kernel sends only the Standard form of Dolby Vision; an HDMI output of the "
+-                   "graphics card takes it";
++    reason = "the display asks for the older Dolby Vision signalling, the HDMI 1.4b vendor "
++             "InfoFrame, and it is behind a DisplayPort to HDMI converter, through which the "
++             "kernel does not send it; an HDMI output of the graphics card takes it";
+   }
+   else if (lowLatency && !COutputHandover::SupportsLowLatency(*connector))
+   {
+@@ -2614,7 +2620,7 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+                 (backend == COutputHandover::Driver::NVIDIA_DRM ? "NVIDIA" : "kernel property") +
+                 " backend" +
+                 // Hades: ... through a converter, on the board or outside (DV_CONVERTER::Way())
+-                COutputHandover::ConverterWay(*connector) +
++                COutputHandover::ConverterWay(*connector, lowLatency) +
+                 // Hades: ... through a passive dual-mode adaptor (DV_DUAL_MODE::Way())
+                 std::string(dualModeWay) +
+                 // Hades: the TMDS output of a dual-mode DP connector (NvidiaDualMode.h)
+@@ -2903,7 +2909,7 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+   const DV_CONVERTER::Identity id = m_dvConverterChoice
+                                         ? COutputHandover::ConverterIdentity(connector)
+                                         : DV_CONVERTER::Identity();
+-  DV_CONVERTER::Tested tested;
++  DV_CONVERTER::Tested tested, testedLl;
+   {
+     std::unique_lock lock(m_dvConverterLock);
+     if (m_dvConverterVerdict != verdict || m_dvConverterId.key != id.key)
+@@ -2912,6 +2918,7 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+     m_dvConverterId = id;
+     const std::string state = UpdateDVConverterTested();
+     tested = m_dvConverterTested;
++    testedLl = m_dvConverterTestedLl;
+     if (!taken && state == m_dvConverterSaid)
+       return;
+     m_dvConverterSaid = state;
+@@ -2933,9 +2940,14 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+                       : tested == DV_CONVERTER::Tested::FAILS
+                           ? "; its test with this display was not confirmed"
+                           : "";
++  const char* foundLl = testedLl == DV_CONVERTER::Tested::WORKS
++                            ? "; its test of Low-Latency with this display was confirmed"
++                        : testedLl == DV_CONVERTER::Tested::FAILS
++                            ? "; its test of Low-Latency with this display was not confirmed"
++                            : "";
+   CLog::Log(LOGINFO,
+             "DVBridge: {} can carry Dolby Vision through a DisplayPort to HDMI converter, on the "
+-            "board or in an adapter or USB-C hub (DVBRIDGE_DV_CONVERTER is {}): {}{}{}",
++            "board or in an adapter or USB-C hub (DVBRIDGE_DV_CONVERTER is {}): {}{}{}{}",
+             connector.GetName(), *verdict < 4 ? names[*verdict] : "unknown",
+             *verdict == 0   ? "no eligible converter was identified: the setting is not shown"
+             : *verdict == 2 ? "the board or the converter is on a list of those where it was seen "
+@@ -2945,7 +2957,7 @@ void CWinSystemGbm::RefreshDVConverter(CDRMConnector& connector, bool taken)
+                               "default"
+                             : "offered only where \"Dolby Vision through a display converter\" is "
+                               "On, as nobody has seen this converter carry Dolby Vision",
+-            who, found);
++            who, found, foundLl);
+ }
+ 
+ std::string CWinSystemGbm::UpdateDVConverterTested()
+@@ -2955,17 +2967,21 @@ std::string CWinSystemGbm::UpdateDVConverterTested()
+     m_dvConverterKept = ReadDVConverterTests();
+     m_dvConverterKeptRead = true;
+   }
+-  m_dvConverterTested =
+-      m_dvConverterId.valid
+-          ? DV_CONVERTER::Recall(m_dvConverterKept, m_dvConverterId.key, m_dvConverterDisplay)
+-          : DV_CONVERTER::Tested::NONE;
+-  COutputHandover::SetConverterTested(m_dvConverterTested);
++  const auto found = [this](DV_CONVERTER::Form form)
++  {
++    return m_dvConverterId.valid
++               ? DV_CONVERTER::Recall(m_dvConverterKept, m_dvConverterId.key, m_dvConverterDisplay, form)
++               : DV_CONVERTER::Tested::NONE;
++  };
++  m_dvConverterTested = found(DV_CONVERTER::Form::STANDARD);
++  m_dvConverterTestedLl = found(DV_CONVERTER::Form::LOW_LATENCY);
++  COutputHandover::SetConverterTested(m_dvConverterTested, m_dvConverterTestedLl);
+   m_dvConverterText = DV_CONVERTER::Describe(m_dvConverterId);
+-  m_dvConverterUseText = DV_CONVERTER::UseText(m_dvConverterVerdict, m_dvConverterTested);
+   // (what skins are told of it may have changed: hades.tv.converter, hades.tv.converterdv)
+   m_displayDeclaresGen.fetch_add(1, std::memory_order_acq_rel);
+   return (m_dvConverterVerdict ? std::to_string(*m_dvConverterVerdict) : std::string("-")) + " " +
+-         m_dvConverterId.key + " " + std::to_string(static_cast<int>(m_dvConverterTested));
++         m_dvConverterId.key + " " + std::to_string(static_cast<int>(m_dvConverterTested)) + " " +
++         std::to_string(static_cast<int>(m_dvConverterTestedLl));
+ }
+ 
+ void CWinSystemGbm::SetDVConverterDisplay(const std::vector<uint8_t>& edid)
+@@ -2986,15 +3002,20 @@ void CWinSystemGbm::SetDVConverterDisplay(const std::vector<uint8_t>& edid)
+   m_dvStandardAside = false;
+ }
+ 
+-std::pair<std::string, std::string> CWinSystemGbm::DVConverterSeen() const
++std::pair<std::string, std::string> CWinSystemGbm::DVConverterSeen(bool lowLatencyOnly) const
+ {
+   std::unique_lock lock(m_dvConverterLock);
+-  return {m_dvConverterText, m_dvConverterUseText};
++  return {m_dvConverterText,
++          lowLatencyOnly ? DV_CONVERTER::UseText(m_dvConverterVerdict, m_dvConverterTestedLl,
++                                                 DV_CONVERTER::Form::LOW_LATENCY)
++                         : DV_CONVERTER::UseText(m_dvConverterVerdict, m_dvConverterTested)};
+ }
+ 
+-void CWinSystemGbm::NoteDVTrial(bool native, const std::string& reason)
++void CWinSystemGbm::NoteDVTrial(bool native, const std::string& reason, bool lowLatency)
+ {
+   std::unique_lock lock(m_dvConverterLock);
++  if (native)
++    m_dvTrialLowLatency = lowLatency;
+   if (m_dvTrialNative && !native)
+     ++m_dvConverterChanges;
+   m_dvTrialNative = native;
+@@ -3310,9 +3331,16 @@ void CWinSystemGbm::TestDVConverter()
+   const DV_CONVERTER::Identity& id = output.converter;
+   const auto info = DVDisplayInfo();
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  // (Low-Latency as the settings have it now: the video of the test reads it again)
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  const bool lowLatencyOn = settings &&
++                            settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVLOWLATENCY) &&
++                            settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVLOWLATENCY);
+   const std::string refused =
+       DV_CONVERTER::TestRefused(output.verdict, id, !display.empty(),
+                                 info && info->SupportsStandardDolbyVision(),
++                                info && info->SupportsLowLatencyDolbyVisionOnly(), lowLatencyOn,
+                                 player && player->IsPlaying());
+   if (!refused.empty())
+   {
+@@ -3321,8 +3349,9 @@ void CWinSystemGbm::TestDVConverter()
+                           : refused == "nodisplay" ? 60709
+                           : refused == "nodv"      ? 60710
+                                                    : 60711;
+-    KODI::MESSAGING::HELPERS::ShowOKDialogText(CVariant{heading},
+-                                               CVariant{DVConverterString(text)});
++    KODI::MESSAGING::HELPERS::ShowOKDialogText(
++        CVariant{heading}, CVariant{refused == "lloff" ? CGUIUtils::GetHadesString(66290, 66290)
++                                                       : DVConverterString(text)});
+     return;
+   }
+   const std::string described = DV_CONVERTER::Describe(id);
+@@ -3344,8 +3373,11 @@ void CWinSystemGbm::TestDVConverter()
+     return;
+   const bool works = end == DV_TRIAL::End::YES;
+   bool written = false;
++  bool lowLatency = false;
+   {
+     std::unique_lock lock(m_dvConverterLock);
++    // (the answer is of the form that went out)
++    lowLatency = m_dvTrialLowLatency;
+     if (!m_dvConverterKeptRead)
+     {
+       m_dvConverterKept = ReadDVConverterTests();
+@@ -3353,12 +3385,15 @@ void CWinSystemGbm::TestDVConverter()
+     }
+     m_dvConverterKept = DV_CONVERTER::Remember(std::move(m_dvConverterKept),
+                                                {id.key, display, works,
+-                                                static_cast<int64_t>(time(nullptr))});
++                                                static_cast<int64_t>(time(nullptr)),
++                                                lowLatency ? DV_CONVERTER::Form::LOW_LATENCY
++                                                           : DV_CONVERTER::Form::STANDARD});
+     written = WriteDVConverterTests(m_dvConverterKept);
+     UpdateDVConverterTested();
+   }
+   CLog::Log(written ? LOGINFO : LOGWARNING,
+-            "DVBridge: the test of the converter {} with this display: {}; {}", described,
++            "DVBridge: the test of the converter {} with this display, in Dolby Vision {}: {}; {}",
++            described, lowLatency ? "Low-Latency" : "Standard",
+             works ? "confirmed, Automatic offers Dolby Vision through it to this display"
+                   : "not confirmed, Automatic does not offer it",
+             written ? std::string("kept in ") + DV_CONVERTER_TESTS
+@@ -3641,12 +3676,12 @@ void CWinSystemGbm::SetDVConverterDisplay(const std::vector<uint8_t>&)
+ {
+ }
+ 
+-std::pair<std::string, std::string> CWinSystemGbm::DVConverterSeen() const
++std::pair<std::string, std::string> CWinSystemGbm::DVConverterSeen(bool) const
+ {
+   return {};
+ }
+ 
+-void CWinSystemGbm::NoteDVTrial(bool, const std::string&)
++void CWinSystemGbm::NoteDVTrial(bool, const std::string&, bool)
+ {
+ }
+ 
+@@ -3759,8 +3794,9 @@ bool CWinSystemGbm::NativeDVLowLatencyOverStandard() const
+   const DV_DISPLAY::LowLatencyWay way = DV_DISPLAY::LowLatencyWayOf(
+       true, info->GetDolbyVideoBlock().valid && info->GetDolbyVideoBlock().lowLatency,
+       DVLowLatencyOn(), DVLowLatencyAlways(), [this] { return DVLowLatencyTargetUsable(); });
+-  // Hades: ... and where the output can send Low-Latency: not through a display converter, nor
+-  // where its driver has no Low-Latency (COutputHandover::SupportsLowLatency()). The display takes
++  // Hades: ... and where the output can send Low-Latency: not through a display converter that it is
++  // not offered through, nor where its driver has no Low-Latency
++  // (COutputHandover::SupportsLowLatency()). The display takes
+   // Standard, which goes out then, as where its target cannot be used.
+   auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+   if (way == DV_DISPLAY::LowLatencyWay::LOW_LATENCY && connector &&
+@@ -3772,7 +3808,8 @@ bool CWinSystemGbm::NativeDVLowLatencyOverStandard() const
+                 "(videoscreen.hadesdvllalways), but this output cannot send it ({}): this video "
+                 "goes out as Dolby Vision Standard, which the display takes",
+                 DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector))
+-                    ? "a DisplayPort to HDMI converter is behind it"
++                    ? "a DisplayPort to HDMI converter is behind it, and Low-Latency goes through one only "
++                      "where its test with this display was confirmed, or the setting of the converter is On"
+                     : "its driver has no Low-Latency");
+     return false;
+   }
+@@ -4111,6 +4148,10 @@ void CWinSystemGbm::DVStreamWithoutNativeOutput()
+             : DVLowLatencyOn()
+                 ? "; Dolby Vision Low-Latency is on, and native output did not send it (the "
+                   "Dolby Vision page of the player information says why)"
++            : connector && DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector))
++                ? "; a DisplayPort to HDMI converter is behind this output, and Low-Latency goes through "
++                  "one only where its test with this display was confirmed (\"Test Dolby Vision through "
++                  "this converter\", with Low-Latency on)"
+                 : "; the driver of this output cannot send Dolby Vision Low-Latency",
+             tryStandard  ? ", or to try the Standard mode on it as it is (\"Try standard Dolby Vision on "
+                            "this TV\", System > Dolby Vision)"
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 4dad8534730f369b31ddc05d1f5de5c2c120a572..f9095f36e5c018f4fd5a6f3a41428b1ce7894321 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -1345,8 +1345,9 @@ protected:
+   //! policy follows and skins are told: a word of the state, to see whether it changed
+   std::string UpdateDVConverterTested();
+   //! Hades: who the converter is, and what Automatic does with it, for skins (hades.tv.converter,
+-  //! hades.tv.converterdv); empty where no converter is behind the output
+-  std::pair<std::string, std::string> DVConverterSeen() const;
++  //! hades.tv.converterdv); empty where no converter is behind the output. lowLatencyOnly: the display
++  //! takes no other form, so what is said is of Low-Latency
++  std::pair<std::string, std::string> DVConverterSeen(bool lowLatencyOnly) const;
+   //! Hades: a trial of a way of sending native output (DVTrial.h): the output it is made on, as the
+   //! kernel has it when it starts
+   struct DVTrialOutput
+@@ -1377,22 +1378,24 @@ protected:
+   DV_TRIAL::Way DVTrialKept(DV_TRIAL::Way way) const;
+   bool KeepDVTrial(DV_TRIAL::Way way, bool yes);
+   //! Hades: a trial notes whether native output went out, and why not (from the publication of the
+-  //! Dolby Vision page, on the thread that presents), or HDR10+ (HDR10PlusCommitted())
+-  void NoteDVTrial(bool native, const std::string& reason);
++  //! Dolby Vision page, on the thread that presents), or HDR10+ (HDR10PlusCommitted()); lowLatency:
++  //! ... in Low-Latency
++  void NoteDVTrial(bool native, const std::string& reason, bool lowLatency = false);
+   mutable std::mutex m_dvConverterLock;
+   std::optional<uint64_t> m_dvConverterVerdict; //!< DVBRIDGE_DV_CONVERTER as last read
+   DV_CONVERTER::Identity m_dvConverterId; //!< DVBRIDGE_DV_CONVERTER_ID as last read
+   std::string m_dvConverterDisplay; //!< the display, for the tests (DV_CONVERTER::Kept::display)
+   std::vector<DV_CONVERTER::Kept> m_dvConverterKept; //!< the tests that are kept
+   bool m_dvConverterKeptRead{false}; //!< ... read from the profile (again with each output)
+-  DV_CONVERTER::Tested m_dvConverterTested{DV_CONVERTER::Tested::NONE};
++  DV_CONVERTER::Tested m_dvConverterTested{DV_CONVERTER::Tested::NONE}; //!< in Standard
++  DV_CONVERTER::Tested m_dvConverterTestedLl{DV_CONVERTER::Tested::NONE}; //!< in Low-Latency
+   std::string m_dvConverterText; //!< hades.tv.converter
+-  std::string m_dvConverterUseText; //!< hades.tv.converterdv
+   std::string m_dvConverterSaid; //!< the state that the log said last
+   uint64_t m_dvConverterChanges{0}; //!< output, converter, display or loss of native video, under the lock
+   std::atomic<DV_TRIAL::Way> m_dvTrial{DV_TRIAL::Way::NONE}; //!< the trial that runs
+   std::atomic<bool> m_dvTrialNative{false}; //!< ... and native output (or HDR10+) went out
+   std::string m_dvTrialReason; //!< ... or why not, last (under m_dvConverterLock)
++  bool m_dvTrialLowLatency{false}; //!< ... and that native output was Low-Latency (as well)
+   //! Hades: the settings of the kernel options of the boot menus (BootOptions.h)
+   CBootOptions m_bootOptions;
+   //! Hades: videoscreen.hadesdvconverter (DV_CONVERTER::Use), read as m_dvTurnedOff is: -1 not read
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index b6d4eb19bf484862a7e8dd4931ab697433822af9..68ec1343c6bf658fe59c78c0ddfb306fec5e1f55 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1244,7 +1244,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+           // Only an accepted video frame starts the question of a trial. A menu is insufficient.
+           if (DV_TRIAL::IsNative(m_dvTrial.load()) && m_dvPrepared.valid &&
+               !m_outputHandover.HeldHdr10Tunnel() && !m_dvMenus)
+-            NoteDVTrial(true, {});
++            NoteDVTrial(true, {}, m_outputHandover.HeldLowLatency());
+           m_dvSignalling = true;
+           if (m_outputHandover.HeldHdr10Tunnel())
+             CLog::Log(
+@@ -10483,8 +10483,15 @@ bool CWinSystemGbmGLESContext::HeldSignalIsNow() const
+   if (!m_outputHandover.HoldsOutput() || m_outputHandover.HeldHdr10Tunnel())
+     return true;
+   const DV_DISPLAY::Signal now = NativeDVSignal();
+-  return m_outputHandover.HeldLowLatency() == (now == DV_DISPLAY::Signal::LOW_LATENCY) &&
+-         m_outputHandover.HeldHdmi14b() == (now == DV_DISPLAY::Signal::HDMI14B);
++  if (m_outputHandover.HeldLowLatency() != (now == DV_DISPLAY::Signal::LOW_LATENCY) ||
++      m_outputHandover.HeldHdmi14b() != (now == DV_DISPLAY::Signal::HDMI14B))
++    return false;
++  // Hades (3.1): ... and Low-Latency in the form that the output takes: another one where a display
++  // converter came or went since (one that cannot be asked now says nothing of it)
++  auto* connector = m_outputHandover.HeldLowLatency() && m_DRM ? m_DRM->GetConnector() : nullptr;
++  return !connector || COutputHandover::LowLatencyAsRgb(*connector)
++                               .value_or(m_outputHandover.HeldLowLatencyRgb()) ==
++                           m_outputHandover.HeldLowLatencyRgb();
+ }
+ 
+ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
+@@ -10531,7 +10538,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
+     {
+       if (!lowLatencyMapping.enabled)
+         return DVBridgeBeginRejected("low-latency-mapping");
+-      if (!m_dvBridge->SetLowLatency(&lowLatencyMapping))
++      if (!m_dvBridge->SetLowLatency(&lowLatencyMapping, m_outputHandover.HeldLowLatencyRgb()))
+         return DVBridgeBeginRejected("low-latency-renderer");
+       CLog::Log(LOGINFO, "DVBridge: Dolby Vision Low-Latency goes on with the mapping of this "
+                          "video as it is now (the lines above)");
+@@ -10552,12 +10559,23 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
+   m_dvBridge->UpdateScanout();
+   // Hades: Dolby Vision Low-Latency, where the display offers no other and it is turned on: the
+   // pictures mapped to the display (TakeDVLowLatencyMapping()), packed without metadata, and the
+-  // InfoFrames of Low-Latency. Fail closed: without a mapping that can be used, no native output.
++  // InfoFrames of Low-Latency; through a display converter, as plain RGB
++  // (COutputHandover::LowLatencyAsRgb()). Fail closed: without a mapping that can be used, no native
++  // output.
+   // (Hades: not for HDR over the tunnel, which is none of the Dolby Vision signals)
+   const bool lowLatency = !hdr10Tunnel && NativeDVLowLatency();
+   if (lowLatency && !m_dvLowLatencyMapping.enabled)
+     return DVBridgeBeginRejected("low-latency-mapping");
+-  if (!m_dvBridge->SetLowLatency(lowLatency ? &m_dvLowLatencyMapping : nullptr))
++  bool lowLatencyRgb = false;
++  if (lowLatency)
++  {
++    auto* connector = drm->GetConnector();
++    const auto rgb = connector ? COutputHandover::LowLatencyAsRgb(*connector) : std::nullopt;
++    if (!rgb)
++      return DVBridgeBeginRejected("low-latency-form");
++    lowLatencyRgb = *rgb;
++  }
++  if (!m_dvBridge->SetLowLatency(lowLatency ? &m_dvLowLatencyMapping : nullptr, lowLatencyRgb))
+     return DVBridgeBeginRejected("low-latency-renderer");
+   // Hades: HDR over the tunnel: its pictures are drawn as they are (CDVBridgeGLES::SetTunnel())
+   if (!m_dvBridge->SetTunnel(hdr10Tunnel))
+@@ -10592,7 +10610,8 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
+                 contentType);
+   }
+   if (!m_outputHandover.HoldsOutput() &&
+-      !m_outputHandover.TakeOver(*drm, EndedStereoInfoFrame(), lowLatency, hdmi14b, hdr10Tunnel))
++      !m_outputHandover.TakeOver(*drm, EndedStereoInfoFrame(), lowLatency, hdmi14b, hdr10Tunnel,
++                                 lowLatencyRgb))
+   {
+     // Hades: what the output lacks, in the log, and a reason of its own on the Dolby Vision page of
+     // the player information (DVBeginRejectedCode())
+@@ -14172,7 +14191,7 @@ bool CWinSystemGbmGLESContext::DVMenusTakeLowLatencyMapping()
+   m_dvLowLatencyManual = manual;
+   return !m_outputHandover.HeldLowLatency() || !m_dvBridge ||
+          m_dvBridge->LowLatencyMappingIs(m_dvLowLatencyMapping) ||
+-         m_dvBridge->SetLowLatency(&m_dvLowLatencyMapping);
++         m_dvBridge->SetLowLatency(&m_dvLowLatencyMapping, m_outputHandover.HeldLowLatencyRgb());
+ }
+ 
+ bool CWinSystemGbmGLESContext::DVMenusBegin()
+@@ -16696,6 +16715,9 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+                                  : d.transport == 2 ? "fallback"
+                                  : d.transport == 3 ? "lowlatency"
+                                                     : "";
++    // Hades (3.1): Low-Latency through a display converter goes out as plain RGB
++    if (d.transport == 3 && m_outputHandover.HeldLowLatencyRgb())
++      info["hades.dv.signal"] = "rgb";
+     if (d.transport == 0)
+       info["hades.dv.signal"] = d.ipt                   ? "ipt"
+                                 : d.signalColorSpace == 2 ? "ictcp"
+@@ -20071,7 +20093,8 @@ void CWinSystemGbmGLESContext::PublishDisplayDeclares()
+     return;
+   std::map<std::string, std::string> keys = DeclaresOf(display.get());
+   // (and the converter behind the output: who it is, and what Automatic does with it)
+-  const auto [converter, converterUse] = DVConverterSeen();
++  const auto [converter, converterUse] =
++      DVConverterSeen(display && display->SupportsLowLatencyDolbyVisionOnly());
+   keys["hades.tv.converter"] = converter;
+   keys["hades.tv.converterdv"] = converterUse;
+   for (const char* key : KEYS)
+diff --git a/xbmc/windowing/gbm/drm/DVConverter.h b/xbmc/windowing/gbm/drm/DVConverter.h
+index ecb5aaffffa815d54f14e9bc5ee9c9877d316fa6..95866bfb0c119d79f204e540e34c842d1022868a 100644
+--- a/xbmc/windowing/gbm/drm/DVConverter.h
++++ b/xbmc/windowing/gbm/drm/DVConverter.h
+@@ -50,6 +50,13 @@ namespace KODI::WINDOWING::GBM
+  * through that converter to that display: another chip, another firmware, or another display, is
+  * another test.
+  *
++ * Low-Latency through a converter (3.1) is a question of its own (Form). The bytes of Standard go through it as they are,
++ * which is what the lists and the tests of Standard say of a converter. In Low-Latency it takes a picture that Hades mapped
++ * to the display, as plain RGB, and makes the YCbCr of the HDMI side itself, as it does of any picture, and what
++ * has to come out right is that conversion with the Dolby vendor InfoFrame beside it: a converter that carries
++ * Standard says nothing of it. So Automatic offers it only where the test of Low-Latency through that converter to
++ * that display was answered with a Yes, on a list or not.
++ *
+  * Nothing of DRM is here: a test runs it on the host.
+  */
+ namespace DV_CONVERTER
+@@ -81,7 +88,14 @@ enum class Verdict : uint64_t
+   FORCED = 3,
+ };
+ 
+-//! What the user found of this converter with this display (the test of it)
++//! The form of Dolby Vision that would go through the converter
++enum class Form
++{
++  STANDARD, //!< ... or the HDMI 1.4b signalling, which no converter is asked for (Behind())
++  LOW_LATENCY,
++};
++
++//! What the user found of this converter with this display (the test of it, of one form)
+ enum class Tested
+ {
+   NONE = 0, //!< not tested, or nothing says who the converter or the display is
+@@ -113,12 +127,14 @@ struct Offer
+  * \param verdict the value of DVBRIDGE_DV_CONVERTER, nothing where the connector has no such
+  *        property (a kernel without it: what it said before stands, native output on whatever
+  *        connector has the tunnel property)
+- * \param tested what the user found of this converter with this display
++ * \param tested what the user found of this converter with this display, in that form
++ * \param form the form that would go out
+  */
+ inline Offer Decide(Use use,
+                     bool displayPort,
+                     const std::optional<uint64_t>& verdict,
+-                    Tested tested = Tested::NONE)
++                    Tested tested = Tested::NONE,
++                    Form form = Form::STANDARD)
+ {
+   Offer offer;
+   if (!displayPort || !verdict)
+@@ -143,6 +159,24 @@ inline Offer Decide(Use use,
+         "such a converter";
+     return offer;
+   }
++  if (form == Form::LOW_LATENCY && use == Use::AUTO && v != Verdict::FORCED &&
++      tested != Tested::WORKS)
++  {
++    // (on a list too: the lists are of Standard)
++    offer.code = "converterunlisted";
++    offer.reason =
++        tested == Tested::FAILS
++            ? "a DisplayPort to HDMI converter is behind this port, and the test of Dolby Vision "
++              "Low-Latency through it with this display was not confirmed (Test Dolby Vision through "
++              "this converter, System > Dolby Vision); \"Dolby Vision through a display converter\" "
++              "set to On tries it anyway"
++            : "a DisplayPort to HDMI converter is behind this port, and this display would take Dolby "
++              "Vision Low-Latency through it, which nobody has confirmed with the two (that Dolby "
++              "Vision Standard goes through a converter does not say that Low-Latency does); \"Test "
++              "Dolby Vision through this converter\" or \"Dolby Vision through a display converter\" "
++              "set to On (System > Dolby Vision) tries it";
++    return offer;
++  }
+   if (use == Use::AUTO && v == Verdict::UNLISTED && tested != Tested::WORKS)
+   {
+     offer.code = "converterunlisted";
+@@ -165,10 +199,23 @@ inline Offer Decide(Use use,
+ //! What kodi.log says of the way in, for the status of native output
+ inline std::string Way(Use use,
+                        const std::optional<uint64_t>& verdict,
+-                       Tested tested = Tested::NONE)
++                       Tested tested = Tested::NONE,
++                       Form form = Form::STANDARD)
+ {
+   if (!verdict)
+     return {};
++  const bool one = *verdict == static_cast<uint64_t>(Verdict::UNLISTED) ||
++                   *verdict == static_cast<uint64_t>(Verdict::LISTED);
++  if (form == Form::LOW_LATENCY && one)
++  {
++    if (use != Use::OFF && tested == Tested::WORKS)
++      return ", through a DisplayPort to HDMI converter (its test of Low-Latency with this display "
++             "was confirmed)";
++    return use == Use::ON ? ", through a DisplayPort to HDMI converter (nobody has confirmed "
++                            "Low-Latency through it with this display; the setting is On, or its test "
++                            "is running)"
++                          : std::string();
++  }
+   switch (static_cast<Verdict>(*verdict > 3 ? 0 : *verdict))
+   {
+     case Verdict::LISTED:
+@@ -191,17 +238,22 @@ inline std::string Way(Use use,
+ }
+ 
+ //! What Automatic does with the converter, for skins (hades.tv.converterdv): listed, forced,
+-//! tested (the user's test said Yes), failed (it did not), untested; empty where no converter
+-inline std::string UseText(const std::optional<uint64_t>& verdict, Tested tested)
++//! tested (the user's test said Yes), failed (it did not), untested; empty where no converter.
++//! Of the form that the display would be sent: in Low-Latency a list says nothing
++inline std::string UseText(const std::optional<uint64_t>& verdict,
++                           Tested tested,
++                           Form form = Form::STANDARD)
+ {
+   if (!verdict)
+     return {};
+   switch (static_cast<Verdict>(*verdict > 3 ? 0 : *verdict))
+   {
+-    case Verdict::LISTED:
+-      return "listed";
+     case Verdict::FORCED:
+       return "forced";
++    case Verdict::LISTED:
++      if (form == Form::STANDARD)
++        return "listed";
++      [[fallthrough]];
+     case Verdict::UNLISTED:
+       return tested == Tested::WORKS   ? "tested"
+              : tested == Tested::FAILS ? "failed"
+@@ -260,14 +312,14 @@ inline Identity IdentityOf(const std::vector<uint8_t>& blob)
+  * \brief A converter that the kernel takes is behind the connector: DVBRIDGE_DV_CONVERTER says
+  *        unlisted, listed or taken as verified
+  *
+- * Through a converter the kernel sends Dolby Vision in its Standard form only. It refuses
+- * Low-Latency, the HDMI 1.4b signalling and HDR over the tunnel through every converter, as none
+- * of them was seen through one (drm_dvbridge_pcon_refused_why(), linux-9830), but HDR over the
++ * Through a converter the kernel sends Dolby Vision Standard and, since linux-9912 and
++ * nvidia-open-kernel-modules-9099, Low-Latency (Form; not through the LSPCON of the board). It
++ * refuses the HDMI 1.4b signalling and HDR over the tunnel through every converter, as neither
++ * was seen through one (drm_dvbridge_pcon_refused_why(), linux-9830), but HDR over the
+  * tunnel through the LSPCON of the board, which carries the tunnel in its level shifter mode as an
+- * HDMI port does (linux-9835). Kodi does not ask for what the kernel refuses there: a display of
+- * Low-Latency only, or one that asks for the HDMI 1.4b signalling, is told why (the reason
+- * "signalconverter"), one that takes Standard too gets Standard, and HDR goes out as it does
+- * without the tunnel.
++ * HDMI port does (linux-9835). Kodi does not ask for what the kernel refuses there: a display
++ * that asks for the HDMI 1.4b signalling is told why (the reason "signalconverter"), and HDR goes
++ * out as it does without the tunnel.
+  */
+ inline bool Behind(const std::optional<uint64_t>& verdict)
+ {
+@@ -275,6 +327,17 @@ inline bool Behind(const std::optional<uint64_t>& verdict)
+          *verdict <= static_cast<uint64_t>(Verdict::FORCED);
+ }
+ 
++/*!
++ * \brief A frame of Low-Latency for the connector is plain RGB (dvbridge_render_set_ll_rgb()):
++ *        a converter is behind it, which takes RGB and makes the YCbCr of the HDMI side. Without
++ *        one (HDMI, or a passive adapter) the bytes that go out are the ones that the display gets,
++ *        and carry the YCbCr 4:2:2 themselves.
++ */
++inline bool LowLatencyAsRgb(const std::optional<uint64_t>& verdict)
++{
++  return Behind(verdict);
++}
++
+ /*!
+  * \brief HDR over the tunnel can be asked for through the connector: no converter is behind it
+  *        (Behind()), or the converter is the LSPCON of the board
+@@ -321,7 +384,7 @@ inline std::string Describe(const Identity& id)
+   return text;
+ }
+ 
+-//! The tests that are kept: the latest ones, one per converter and display
++//! The tests that are kept: the latest ones, one per converter, display and form
+ constexpr size_t KEPT_LIMIT = 32;
+ 
+ //! A test that is kept
+@@ -331,6 +394,7 @@ struct Kept
+   std::string display; //!< the display: the first 16 hexadecimal digits of the SHA-256 of its EDID
+   bool works = false;
+   int64_t when = 0; //!< seconds since 1970, as the clock had it
++  Form form = Form::STANDARD;
+ };
+ 
+ inline bool IsLowerHex(std::string_view text, size_t size)
+@@ -343,12 +407,14 @@ inline bool IsLowerHex(std::string_view text, size_t size)
+   return true;
+ }
+ 
+-//! \p kept with \p test, the latest: the one of the same converter and display before it goes,
++//! \p kept with \p test, the latest: the one of the same converter, display and form before it goes,
+ //! and the oldest beyond KEPT_LIMIT
+ inline std::vector<Kept> Remember(std::vector<Kept> kept, const Kept& test)
+ {
+   for (auto it = kept.begin(); it != kept.end();)
+-    it = it->key == test.key && it->display == test.display ? kept.erase(it) : it + 1;
++    it = it->key == test.key && it->display == test.display && it->form == test.form
++             ? kept.erase(it)
++             : it + 1;
+   kept.push_back(test);
+   if (kept.size() > KEPT_LIMIT)
+     kept.erase(kept.begin(), kept.begin() + static_cast<std::ptrdiff_t>(kept.size() - KEPT_LIMIT));
+@@ -356,8 +422,10 @@ inline std::vector<Kept> Remember(std::vector<Kept> kept, const Kept& test)
+ }
+ 
+ /*!
+- * \brief The file of the tests: one a line, "<key> <display> works|fails <when>", the latest last.
+- *        A line of another form is left out (a file that someone edited, or that was cut short).
++ * \brief The file of the tests: one a line, "<key> <display> works|fails <when>", the latest last;
++ *        of Low-Latency, "ll-works" and "ll-fails". A line that is none of these is left out (a file
++ *        that someone edited, or that was cut short; and Hades before 3.1 leaves out those of
++ *        Low-Latency, which it does not send through a converter).
+  */
+ inline std::vector<Kept> ReadKept(std::string_view text)
+ {
+@@ -375,6 +443,9 @@ inline std::vector<Kept> ReadKept(std::string_view text)
+       part[n++] = line.substr(0, space);
+       line = space == std::string_view::npos ? std::string_view() : line.substr(space + 1);
+     }
++    const Form form = n == 4 && part[2].starts_with("ll-") ? Form::LOW_LATENCY : Form::STANDARD;
++    if (form == Form::LOW_LATENCY)
++      part[2].remove_prefix(3);
+     if (n != 4 || !line.empty() || !IsLowerHex(part[0], 2 * ID_SIZE) || !IsLowerHex(part[1], 16) ||
+         (part[2] != "works" && part[2] != "fails") || part[3].empty() || part[3].size() > 18)
+       continue;
+@@ -390,7 +461,7 @@ inline std::vector<Kept> ReadKept(std::string_view text)
+     if (!digits)
+       continue;
+     kept = Remember(std::move(kept), {std::string(part[0]), std::string(part[1]),
+-                                      part[2] == "works", when});
++                                      part[2] == "works", when, form});
+   }
+   return kept;
+ }
+@@ -399,18 +470,22 @@ inline std::string WriteKept(const std::vector<Kept>& kept)
+ {
+   std::string text;
+   for (const Kept& k : kept)
+-    text += k.key + " " + k.display + (k.works ? " works " : " fails ") + std::to_string(k.when) +
+-            "\n";
++    text += k.key + " " + k.display + (k.form == Form::LOW_LATENCY ? " ll-" : " ") +
++            (k.works ? "works " : "fails ") + std::to_string(k.when) + "\n";
+   return text;
+ }
+ 
+-//! What was found of the converter \p key with the display \p display: the latest test of both
+-inline Tested Recall(const std::vector<Kept>& kept, std::string_view key, std::string_view display)
++//! What was found of the converter \p key with the display \p display in \p form: the latest test of
++//! the three
++inline Tested Recall(const std::vector<Kept>& kept,
++                     std::string_view key,
++                     std::string_view display,
++                     Form form = Form::STANDARD)
+ {
+   if (key.empty() || display.empty())
+     return Tested::NONE;
+   for (auto it = kept.rbegin(); it != kept.rend(); ++it)
+-    if (it->key == key && it->display == display)
++    if (it->key == key && it->display == display && it->form == form)
+       return it->works ? Tested::WORKS : Tested::FAILS;
+   return Tested::NONE;
+ }
+@@ -422,21 +497,27 @@ inline Tested Recall(const std::vector<Kept>& kept, std::string_view key, std::s
+  * \param displayKnown the display's EDID was read (what the test is kept by)
+  * \param displayTakesStandard the display takes Dolby Vision Standard (its EDID as it reaches the
+  *        graphics through the converter)
++ * \param displayLowLatencyOnly it takes Low-Latency and no other form
++ * \param lowLatencyOn Low-Latency is turned on in the settings now
+  * \param playing a video or a song plays
+- * \return "" where it can; otherwise "noconverter", "nodisplay", "nodv" or "playing"
++ * \return "" where it can; otherwise "noconverter", "nodisplay", "nodv", "lloff" or "playing"
+  */
+ inline const char* TestRefused(const std::optional<uint64_t>& verdict,
+                                const Identity& id,
+                                bool displayKnown,
+                                bool displayTakesStandard,
++                               bool displayLowLatencyOnly,
++                               bool lowLatencyOn,
+                                bool playing)
+ {
+   if (!verdict || *verdict == 0 || *verdict > 3 || !id.valid)
+     return "noconverter";
+   if (!displayKnown)
+     return "nodisplay";
+-  if (!displayTakesStandard)
++  if (!displayTakesStandard && !displayLowLatencyOnly)
+     return "nodv";
++  if (!displayTakesStandard && !lowLatencyOn)
++    return "lloff";
+   if (playing)
+     return "playing";
+   return "";
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index f6eeabc591c076665860917526abff83334bcfc5..64d527615241aa07d058d29463c168b8cd66a46b 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -39,6 +39,7 @@ namespace
+ std::atomic<int> g_converterUse{0};
+ // Hades: what the user found of the converter with this display, and its test running
+ std::atomic<int> g_converterTested{0};
++std::atomic<int> g_converterTestedLl{0}; // (of Low-Latency)
+ std::atomic<bool> g_converterTrial{false};
+ 
+ // ---- what the drivers call things (TransportSpecs.h) ----
+@@ -139,9 +140,11 @@ void COutputHandover::SetConverterUse(DV_CONVERTER::Use use)
+   g_converterUse = static_cast<int>(use);
+ }
+ 
+-void COutputHandover::SetConverterTested(DV_CONVERTER::Tested tested)
++void COutputHandover::SetConverterTested(DV_CONVERTER::Tested standard,
++                                         DV_CONVERTER::Tested lowLatency)
+ {
+-  g_converterTested = static_cast<int>(tested);
++  g_converterTested = static_cast<int>(standard);
++  g_converterTestedLl = static_cast<int>(lowLatency);
+ }
+ 
+ void COutputHandover::SetConverterTrial(bool trial)
+@@ -188,18 +191,25 @@ DV_CONVERTER::Use ConverterUseNow()
+   return g_converterTrial ? DV_CONVERTER::Use::ON : DV_CONVERTER::UseOf(g_converterUse);
+ }
+ 
+-DV_CONVERTER::Tested ConverterTestedNow()
++constexpr DV_CONVERTER::Form FormOf(bool lowLatency)
+ {
+-  return static_cast<DV_CONVERTER::Tested>(g_converterTested.load());
++  return lowLatency ? DV_CONVERTER::Form::LOW_LATENCY : DV_CONVERTER::Form::STANDARD;
+ }
+ 
+-DV_CONVERTER::Offer ConverterPolicy(const LinkStatus& converter)
++DV_CONVERTER::Tested ConverterTestedNow(bool lowLatency)
++{
++  return static_cast<DV_CONVERTER::Tested>(
++      (lowLatency ? g_converterTestedLl : g_converterTested).load());
++}
++
++DV_CONVERTER::Offer ConverterPolicy(const LinkStatus& converter, bool lowLatency)
+ {
+   if (converter.unreadable)
+     return {true, false, "converter", "could not read the display converter status"};
+   if (!converter.value)
+     return {};
+-  return DV_CONVERTER::Decide(ConverterUseNow(), true, converter.value, ConverterTestedNow());
++  return DV_CONVERTER::Decide(ConverterUseNow(), true, converter.value,
++                              ConverterTestedNow(lowLatency), FormOf(lowLatency));
+ }
+ } // namespace
+ 
+@@ -221,14 +231,15 @@ DV_CONVERTER::Identity COutputHandover::ConverterIdentity(CDRMConnector& connect
+   return DV_CONVERTER::IdentityOf(connector.ReadPropertyBlob(DV_CONVERTER::ID_PROPERTY));
+ }
+ 
+-DV_CONVERTER::Offer COutputHandover::ConverterOffer(CDRMConnector& connector)
++DV_CONVERTER::Offer COutputHandover::ConverterOffer(CDRMConnector& connector, bool lowLatency)
+ {
+-  return ConverterPolicy(ReadConverter(connector));
++  return ConverterPolicy(ReadConverter(connector), lowLatency);
+ }
+ 
+-std::string COutputHandover::ConverterWay(CDRMConnector& connector)
++std::string COutputHandover::ConverterWay(CDRMConnector& connector, bool lowLatency)
+ {
+-  return DV_CONVERTER::Way(ConverterUseNow(), ReadConverter(connector).value, ConverterTestedNow());
++  return DV_CONVERTER::Way(ConverterUseNow(), ReadConverter(connector).value,
++                           ConverterTestedNow(lowLatency), FormOf(lowLatency));
+ }
+ 
+ std::optional<uint64_t> COutputHandover::DualModeVerdict(CDRMConnector& connector)
+@@ -264,16 +275,19 @@ namespace
+ {
+ // Use the same converter reading for the driver and the signal it may send. In
+ // particular, a failed read followed by a successful one cannot turn Standard into
+-// Low-Latency between the two checks.
+-COutputHandover::Driver DriverFor(CDRMConnector& connector, const LinkStatus* converter)
++// Low-Latency between the two checks. (Hades: a converter is offered for one form or the other:
++// lowLatency)
++COutputHandover::Driver DriverFor(CDRMConnector& connector,
++                                  const LinkStatus* converter,
++                                  bool lowLatency = false)
+ {
+   using Driver = COutputHandover::Driver;
+   if (connector.SupportsProperty(KERNEL_DV))
+   {
+     // An active converter or an identified passive HDMI adapter can carry Standard.
+     // Older drivers without either property keep their original behavior.
+-    const auto offer = converter ? ConverterPolicy(*converter)
+-                                 : COutputHandover::ConverterOffer(connector);
++    const auto offer = converter ? ConverterPolicy(*converter, lowLatency)
++                                 : COutputHandover::ConverterOffer(connector, lowLatency);
+     const auto dual = COutputHandover::DualModeOffer(connector);
+     return DV_DUAL_MODE::KernelOffered(offer.applies, offer.offered, dual)
+                ? Driver::KMS_PROPERTIES
+@@ -291,8 +305,8 @@ COutputHandover::Driver DriverFor(CDRMConnector& connector, const LinkStatus* co
+   {
+     // Hades: ... or a converter to HDMI behind its DisplayPort output, by the policy of the other
+     // drivers (nvidia-open-kernel-modules-9098; a driver without it says nothing of a converter)
+-    const auto offer = converter ? ConverterPolicy(*converter)
+-                                 : COutputHandover::ConverterOffer(connector);
++    const auto offer = converter ? ConverterPolicy(*converter, lowLatency)
++                                 : COutputHandover::ConverterOffer(connector, lowLatency);
+     return offer.applies && offer.offered && complete ? Driver::NVIDIA_DRM : Driver::NONE;
+   }
+   const auto adapter =
+@@ -303,18 +317,19 @@ COutputHandover::Driver DriverFor(CDRMConnector& connector, const LinkStatus* co
+ }
+ } // namespace
+ 
+-COutputHandover::Driver COutputHandover::DriverOf(CDRMConnector& connector)
++COutputHandover::Driver COutputHandover::DriverOf(CDRMConnector& connector, bool lowLatency)
+ {
+-  return DriverFor(connector, nullptr);
++  return DriverFor(connector, nullptr, lowLatency);
+ }
+ 
+ bool COutputHandover::SupportsLowLatency(CDRMConnector& connector)
+ {
+-  // Hades: never through a display converter: the kernel refuses it there (DV_CONVERTER::Behind())
++  // Hades: through a display converter where it is offered in that form (DV_CONVERTER::Decide()) and
++  // the driver has the property there (a driver of before does not, nor i915 behind an LSPCON)
+   const auto converter = ReadConverter(connector);
+-  if (converter.unreadable || DV_CONVERTER::Behind(converter.value))
++  if (converter.unreadable)
+     return false;
+-  switch (DriverFor(connector, &converter))
++  switch (DriverFor(connector, &converter, true))
+   {
+     case Driver::KMS_PROPERTIES:
+       return connector.SupportsProperty(KERNEL_LOW_LATENCY);
+@@ -325,6 +340,20 @@ bool COutputHandover::SupportsLowLatency(CDRMConnector& connector)
+   }
+ }
+ 
++bool COutputHandover::HasLowLatency(CDRMConnector& connector)
++{
++  return connector.SupportsProperty(KERNEL_LOW_LATENCY) ||
++         connector.SupportsProperty(NVIDIA_LOW_LATENCY);
++}
++
++std::optional<bool> COutputHandover::LowLatencyAsRgb(CDRMConnector& connector)
++{
++  const auto converter = ReadConverter(connector);
++  if (converter.unreadable)
++    return std::nullopt;
++  return DV_CONVERTER::LowLatencyAsRgb(converter.value);
++}
++
+ bool COutputHandover::SupportsHdr10Tunnel(CDRMConnector& connector)
+ {
+   // Hades: ... and through a display converter only where it is the LSPCON of the board
+@@ -544,8 +573,12 @@ bool COutputHandover::ResolveOutput(CDRMAtomic& drm, std::array<CDRMObject*, 3>&
+   return true;
+ }
+ 
+-bool COutputHandover::TakeOver(
+-    CDRMAtomic& drm, uint64_t ownVsif, bool lowLatency, bool hdmi14b, bool hdr10Tunnel)
++bool COutputHandover::TakeOver(CDRMAtomic& drm,
++                               uint64_t ownVsif,
++                               bool lowLatency,
++                               bool hdmi14b,
++                               bool hdr10Tunnel,
++                               bool lowLatencyRgb)
+ {
+   m_takeOverFailure.clear();
+   const auto fail = [this](std::string why)
+@@ -562,12 +595,16 @@ bool COutputHandover::TakeOver(
+     return fail("no connector, CRTC or plane is in use");
+   if (drm.GetGuiPlane() && drm.GetVideoPlane())
+     return fail("a GUI plane and a video plane are both in use");
+-  const Driver driver = DriverOf(*connector);
++  const Driver driver = DriverOf(*connector, lowLatency);
+   if (driver == Driver::NONE)
+     return fail("the connector has no Dolby Vision output driver");
+   // Low-Latency only where the driver has it (fail closed: no other signal instead)
+   if (lowLatency && !SupportsLowLatency(*connector))
+     return fail("the driver of the connector cannot send Dolby Vision Low-Latency");
++  // ... and in the form that its frames are made in: plain RGB for a converter, which would make other
++  // colours of the bytes of the other form, as a display without one would of these
++  if (lowLatency && LowLatencyAsRgb(*connector) != lowLatencyRgb)
++    return fail("the display converter behind the output changed as it was taken");
+   // ... and the HDMI 1.4b signalling likewise, never with Low-Latency (the drivers refuse both)
+   if (hdmi14b && lowLatency)
+     return fail("Low-Latency and the HDMI 1.4b signalling are asked for together");
+@@ -711,6 +748,7 @@ bool COutputHandover::TakeOver(
+   m_drm = &drm;
+   m_driver = driver;
+   m_lowLatency = lowLatency;
++  m_lowLatencyRgb = lowLatencyRgb;
+   m_hdr10Tunnel = hdr10Tunnel;
+   m_hdmi14b = hdmi14b;
+   m_vsif = std::move(vsif);
+@@ -999,6 +1037,7 @@ void COutputHandover::LetGo()
+   m_transportOn = false;
+   m_driver = Driver::NONE;
+   m_lowLatency = false;
++  m_lowLatencyRgb = false;
+   m_hdr10Tunnel = false;
+   m_hdmi14b = false;
+   m_hdmi14bVic = -1;
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.h b/xbmc/windowing/gbm/drm/OutputHandover.h
+index 32f559fd7a479a709ca16a29bbd72d01a70b8b17..ff9d08f5fa5ee9f3ff76b700599ebea725f9f726 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.h
++++ b/xbmc/windowing/gbm/drm/OutputHandover.h
+@@ -52,24 +52,26 @@ public:
+     //! colour settings, 8 bpc and no dithering.
+     NVIDIA_DRM,
+   };
+-  static Driver DriverOf(CDRMConnector& connector);
++  //! \param lowLatency for Dolby Vision Low-Latency, which a converter behind the connector may be
++  //!        offered for or not by itself (DV_CONVERTER::Form); without a converter, the same answer
++  static Driver DriverOf(CDRMConnector& connector, bool lowLatency = false);
+   //! The setting of Dolby Vision through a display converter (videoscreen.hadesdvconverter),
+   //! as the window system latched it when the video started: DriverOf() follows it
+   static void SetConverterUse(DV_CONVERTER::Use use);
+   //! What DV_CONVERTER::Decide() says of this connector (read from the kernel now)
+-  static DV_CONVERTER::Offer ConverterOffer(CDRMConnector& connector);
++  static DV_CONVERTER::Offer ConverterOffer(CDRMConnector& connector, bool lowLatency = false);
+   //! DVBRIDGE_DV_CONVERTER of a DisplayPort connector that has it (nothing otherwise, nor where
+   //! nvidia-drm drives it as HDMI: NvidiaDrivenAsHdmi())
+   static std::optional<uint64_t> ConverterVerdict(CDRMConnector& connector);
+   //! Hades: what kodi.log says of a converter that native output goes through (DV_CONVERTER::Way()),
+   //! by the setting, the test and its trial as they are now
+-  static std::string ConverterWay(CDRMConnector& connector);
++  static std::string ConverterWay(CDRMConnector& connector, bool lowLatency = false);
+   //! Hades: DVBRIDGE_DV_CONVERTER_ID of a DisplayPort connector that has it, as the kernel has it
+   //! now (not valid otherwise)
+   static DV_CONVERTER::Identity ConverterIdentity(CDRMConnector& connector);
+   //! Hades: what the user found of the converter behind the output with this display (its test,
+-  //! DV_CONVERTER::Tested), as the window system last read it: ConverterOffer() follows it
+-  static void SetConverterTested(DV_CONVERTER::Tested tested);
++  //! DV_CONVERTER::Tested, of each form), as the window system last read it: ConverterOffer() follows it
++  static void SetConverterTested(DV_CONVERTER::Tested standard, DV_CONVERTER::Tested lowLatency);
+   //! Hades: the test of a converter has the output: ConverterOffer() takes any converter that the
+   //! kernel takes (as On) until it ends
+   static void SetConverterTrial(bool trial);
+@@ -89,8 +91,14 @@ public:
+   static std::optional<uint64_t> NvidiaAdaptorRefusal(CDRMConnector& connector);
+   //! The driver of the connector can send Dolby Vision Low-Latency over its tunnel (the kernel:
+   //! DVBRIDGE_DV_LOW_LATENCY_LAB, linux-9948 to 9950; nvidia-drm: NV_HDMI_DV_LOW_LATENCY,
+-  //! nvidia-open-kernel-modules-9030)
++  //! nvidia-open-kernel-modules-9030); through a display converter, where the policy offers it in that
++  //! form (DV_CONVERTER::Decide(); linux-9912, nvidia-open-kernel-modules-9099)
+   static bool SupportsLowLatency(CDRMConnector& connector);
++  //! Hades (3.1): ... the driver has it on the connector, whatever the policy says of a converter
++  static bool HasLowLatency(CDRMConnector& connector);
++  //! Hades (3.1): its frames are plain RGB there (DV_CONVERTER::LowLatencyAsRgb()); nothing where the
++  //! kernel could not be asked
++  static std::optional<bool> LowLatencyAsRgb(CDRMConnector& connector);
+   //! The connector can send HDR as YCbCr 4:2:2 at 12 bits over its tunnel (the kernel:
+   //! DVBRIDGE_HDR10_TUNNEL_LAB, linux-9973 to 9975; i915 and amdgpu: not nvidia-drm)
+   static bool SupportsHdr10Tunnel(CDRMConnector& connector);
+@@ -131,11 +139,14 @@ public:
+   //!        (SupportsHdr10Tunnel()): no Dolby VSIF, and the HDR metadata of the stream is the
+   //!        output's, as Kodi sets it: it is not captured, and not set to 0. Never with lowLatency
+   //!        or hdmi14b.
++  //! \param lowLatencyRgb (lowLatency) the frames are made as plain RGB: what LowLatencyAsRgb() said
++  //!        as they were set up. Refused where it is no longer so.
+   bool TakeOver(CDRMAtomic& drm,
+                uint64_t ownVsif = 0,
+                bool lowLatency = false,
+                bool hdmi14b = false,
+-               bool hdr10Tunnel = false);
++               bool hdr10Tunnel = false,
++               bool lowLatencyRgb = false);
+   //! Puts into the request of \p drm what the transport sets, or (restore) what gives the output
+   //! back: of what is not as it was found. False when the output is not the one that was captured,
+   //! or a property cannot be put in the request.
+@@ -196,6 +207,8 @@ public:
+   Driver HeldDriver() const { return m_driver; }
+   //! The captured output sends Dolby Vision Low-Latency
+   bool HeldLowLatency() const { return HoldsOutput() && m_lowLatency; }
++  //! Hades (3.1): ... with frames of plain RGB, through a display converter
++  bool HeldLowLatencyRgb() const { return HeldLowLatency() && m_lowLatencyRgb; }
+   //! The captured output sends HDR over the tunnel (Capture(): hdr10Tunnel), not Dolby Vision
+   bool HeldHdr10Tunnel() const { return HoldsOutput() && m_hdr10Tunnel; }
+   //! The captured output signals Dolby Vision with the HDMI 1.4b vendor InfoFrame
+@@ -238,6 +251,7 @@ private:
+   const char* m_contentType{nullptr}; //!< Hades: see SetContentType()
+   bool m_aviBt2020Taken{false};
+   bool m_lowLatency = false;
++  bool m_lowLatencyRgb = false;
+   bool m_hdr10Tunnel = false;
+   //! the blob of the Dolby vendor InfoFrame (not with the HDMI 1.4b signalling)
+   CDRMPropertyBlob m_vsif;

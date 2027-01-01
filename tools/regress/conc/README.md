@@ -14,14 +14,16 @@ the way the interface, JSON-RPC and Python add-ons do. Nothing here goes into an
 | `playlist-guiinfo-musicart`, `playlist-guiinfo-videoplaylist` | a Python add-on asks for the labels of the next entries (`xbmc.getInfoLabel()`, `xbmc.getInfoImage()`) | the playlist's items, loaded by that thread while the main thread reads them |
 | `playlist-dir-musicart`, `playlist-dir-videoplaylist` | the video playlist window is shown while the playlist plays, moves on and changes; a Python add-on lists `playlistvideo://` and `playlistmusic://` (JSON-RPC may not: `CFileUtils::RemoteAccessAllowed()`) | the two properties that a listing sets on the playlist's items, and the list that frees the items' layouts as it ends, while the main thread draws them |
 | `player-item-mitem` | another file is asked for 30 times while a video plays, while a Python add-on shows and hides the subtitles without a pause | the player's item (`CVideoPlayer::m_item`), replaced by the player's thread while the add-on's thread reads it |
+| `stack-progress-all` | 48 stops with seeks from both the add-on and JSON-RPC | a reader of stack playback state racing with a reset of the stack |
+| `fullscreen-video-all` | the same stops, with the opening thread and full-screen write in the log | an unlocked read of the full-screen video flag during a mode change |
 | `player-destroy-stop` | 48 stops (by `kodi-send`) while a Python add-on and a JSON-RPC connection seek without a pause | a player whose last copy was another thread's: destroyed on that thread, its renderer waiting 2 s (`timed out waiting for renderer to uninit`). It passes when the case happened (`another thread still holds the player`) with no such wait and no report |
 | `playlist-window-videoplaylist` | the same, after each of the 12 changes | no race: the number of entries the video playlist window shows (`Container.NumItems`) against the playlist's (`Playlist.Length(video)`), since the window lists a playlist on the main thread. It is `NOT-RUN` with fewer than 6 changes read with the window shown, or with a playlist whose length never changed |
 | `kodi-lives` | all | Kodi did not die (a report of ThreadSanitizer that ends it, or a second Kodi started). A death also fails every check of its scenario |
 
 A check is `NOT-RUN` when its scenario did not do what it is for (no art changed, no round of the add-on's thread, a
 stop that never met another thread's copy). Every report of the run is listed by `tsan-sort.py` with its scenario, also
-those of no check here (`other`): Kodi's model lets the threads of a window's background loaders write into the
-window's items while the main thread draws them, and those reports are expected.
+those outside these checks (`other`). Review both stacks of those reports separately. A pass covers only
+the named cases. The final mark and every file named in the marks must be present.
 
 ## How to run it
 
@@ -39,6 +41,10 @@ bash cq.sh <label> $REGRESS_WORK/kt/kodi.bin [image base name]
   -fno-omit-frame-pointer` without LTO, in a 6 GB scope with `TSAN_JOBS` jobs (4). With `BASE_REPO` and `BASE` set, the
   full run first checks that the build folder has `BASE`'s version of every listed file. A tree whose code needs a newer
   library than the build folder has does not compile: test such a change on the build folder's commit.
+- In the ThreadSanitizer build only, a separate compilation unit raises the existing full-screen opening diagnostic
+  to info. The source copy is unchanged. The driver counts the lines of the current Kodi log before and after the stop
+  loop. Within those bounds, at least one thread must open a video stream, log the write and exit, in that order.
+  Without this evidence the full-screen check is `NOT-RUN`. A race anywhere in the run still fails it.
 - `cq.sh` makes the image's storage larger, writes the TSan `kodi.bin`, the toolchain's `libtsan.so.2`, four tagged WAV
   songs (`mkmedia.py`) and the scripts into it, binds the `kodi.bin` over the image's at start (checked by SHA256 in the
   guest), and drives it through a root shell on the second serial port (`cq.py`, with `rpc.py` for JSON-RPC and
@@ -142,7 +148,7 @@ ended (110, 663, 1, 623, 9, 9 and 21 reports; `values`, `applied` and `order` PA
 makes each change on the thread that asks for it). With the change, at that pace the queue grew faster than the main
 thread applied it (5.4 GB in 3 s): the main thread now takes the whole queue at once, so a fast thread cannot hold it,
 and the bench asks 100 times a second, still more often than any thread of Kodi (those of ID3, RDS and PVR change the
-item when a song, a radio text or a programme changes).
+item when a song, a radio text or a program changes).
 
 Both directions of each part of the change, built from the tree with the change and one mutant:
 

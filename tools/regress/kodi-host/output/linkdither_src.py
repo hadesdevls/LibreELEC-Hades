@@ -48,12 +48,19 @@ c = read(G + 'WinSystemGbmGLESContext.cpp')
 need('  bool NativeDVOutputInUse() const override { return m_outputHandover.HoldsOutput(); }\n' in h,
      'native Dolby Vision in use: the transport holds the output (Standard and Low-Latency)')
 need('  bool LinkDitherTo8() const { return m_linkDither; }\n' in h, 'LinkDitherTo8() says what the decision set')
+# The other arm now records startup too, but only DVBridge decides the dither.
+present = body(c, 'void CWinSystemGbmGLESContext::PresentRender(')
+branch = re.search(r'\n    TellWindowBuffers\(\);\n#ifdef HAVE_DVBRIDGE\n([^#]*)#else\n([^#]*)#endif\n', present)
+output = branch.group(1) if branch else ''
 need('    const bool hdrOut = (eotf == KODI::UTILS::Eotf::PQ || eotf == KODI::UTILS::Eotf::HLG) &&\n'
-     '                        !m_outputHandover.HoldsOutput() && !m_dvSignalling;\n' in c,
+     '                        !m_outputHandover.HoldsOutput() && !m_dvSignalling;\n' in output,
      'HDR out: PQ or HLG, the transport not holding the output, no Dolby Vision signalling')
-need(re.search(r'\n    if \(!hdrOut\)\n      DeepRgbFollow\(false, "no HDR goes out"\);\n(    //[^\n]*\n)*'
-               r'    LinkDitherDecide\(hdrOut\);\n#endif\n', c) is not None and c.count('LinkDitherDecide(') == 2,
+need(0 <= output.find('const bool hdrOut =') < output.find('ProbeOutputDepth();') < output.find('if (!hdrOut)') and
+     re.search(r'\n    if \(!hdrOut\)\n      DeepRgbFollow\(false, "no HDR goes out"\);\n(    //[^\n]*\n)*'
+               r'    LinkDitherDecide\(hdrOut\);\n\Z', output) is not None and c.count('LinkDitherDecide(') == 2,
      'decided with each frame, after the depth question, from that HDR out (and nowhere else)')
+need(branch is not None and 'RecordStartupFrame(drm, drm && drm->LastCommitRefused());' in branch.group(2) and
+     'LinkDitherDecide' not in branch.group(2), 'without DVBridge the startup probe needs no dither decision')
 d = body(c, 'void CWinSystemGbmGLESContext::LinkDitherDecide(bool hdrOut)')
 need('  const std::string driver = m_DRM ? m_DRM->DriverName() : std::string();\n'
      '  facts.driver = driver;\n'

@@ -21,6 +21,7 @@ def take(text, start, end="\n}\n"):
 
 
 (out / "vaapi_picture.inc").write_text(
+    take(header, "enum class TailResult\n{", "\n};\n") +
     take(header, "struct SurfaceSyncErrors\n{", "\n};\n") +
     take(header, "struct CVaapiProcessedPicture\n{", "\n};\n"))
 methods = [
@@ -33,10 +34,22 @@ methods = [
     "void COutput::ProcessReturnPicture(",
     "void COutput::ProcessReturnProcPicture(",
 ]
-# Only the handoff after vaEndPicture and buffer cleanup is driver independent.
-filter_method = take(source, "bool CVppPostproc::Filter(")
+# Exercise the handoff on its own and the complete cycle with a simulated driver.
+(out / "vaapi_vpp.inc").write_text(
+    take(source, "constexpr std::uint32_t VPP_REFERENCE_LIMIT =", ";\n") +
+    "\n".join(take(source, name) for name in (
+        "bool CVppPostproc::AddPicture(", "bool CVppPostproc::Filter(",
+        "bool CVppPostproc::PrepareEdge(",
+        "TailResult CVppPostproc::SubmitField(", "TailResult CVppPostproc::Finish(",
+        "bool CVppPostproc::WantsPic(",
+        "void CVppPostproc::Advance(", "void CVppPostproc::Flush(")))
+filter_method = take(source, "TailResult CVppPostproc::SubmitField(")
 handoff = take(filter_method, "  outPic.videoSurface = m_videoSurfaces.GetFree(surf);")
 (out / "vaapi_output.inc").write_text(
     "\n".join(take(source, name) for name in methods) +
-    "\nbool CVppPostproc::Handoff(CVaapiProcessedPicture& outPic, unsigned surf)\n{\n" +
+    "\nTailResult CVppPostproc::Handoff(CVaapiProcessedPicture& outPic, unsigned surf)\n{\n" +
     handoff)
+
+(out / "vaapi_copy.inc").write_text(
+    take(source, "#define CACHED_BUFFER_SIZE ", "\n") +
+    take(source, "bool CopySurface("))

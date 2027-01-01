@@ -339,10 +339,23 @@ static void TestAudioResync()
   CHECK(Has(message, "bool audioResync = false;"));
   CHECK(Has(message, "bool IsAudioResync() const { return m_mode.audioResync; }"));
   const auto mark = speed.find("mode.audioResync = true;");
-  const auto send = speed.find("m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode))");
-  CHECK(speed.find("m_VideoPlayerAudio->GetLevel() == 0)") < mark && mark < send &&
-        send != std::string::npos);
+  const auto send = speed.find("if (m_messenger.PutOwnSeek(mode))", mark);
+  const auto empty = speed.find("m_VideoPlayerAudio->GetLevel() == 0 &&");
+  // (3.1: and not where one that was asked for waits, video/ownseek_test.cpp)
+  const auto waits = speed.find("!m_messenger.HasPendingSeek(false))", empty);
+  CHECK(empty < waits && waits < mark && mark < send && send != std::string::npos);
   CHECK(player.find("mode.audioResync") == player.rfind("mode.audioResync"));
+  // (3.1: the last moments of a file start with what there is: fix/eofpresentation_test.cpp)
+  const auto loop = BodyOf(player, "void CVideoPlayer::PlayLoop()");
+  CHECK(Has(speed, "startsWithout(CLastStart::Stream::VIDEO, m_CurrentVideo, *m_VideoPlayerVideo);"));
+  CHECK(Has(speed, "startsWithout(CLastStart::Stream::AUDIO, m_CurrentAudio, *m_VideoPlayerAudio);"));
+  const auto still = loop.find("AbortableWait(m_messenger.PrepareMessageWait(), 10ms);");
+  const auto noMore = loop.find("m_lastStart.Ended();");
+  const auto waited = loop.find("m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC)");
+  CHECK(still < noMore && noMore < waited && waited < loop.find("if (LastMoments())"));
+  CHECK(loop.find("m_lastStart.Reset();") > waited && loop.find("m_lastStart.Reset();") != std::string::npos);
+  CHECK(Has(BodyOf(player, "void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool overCut)"),
+            "m_lastStart.Reset();"));
   const auto use = handler.find("trace.audioResync = msg.IsAudioResync();");
   const auto skip = handler.find("const auto leftOut");
   CHECK(handler.find("CDVDMsgPlayerSeek& msg(") < use && use < skip && skip != std::string::npos);
@@ -498,6 +511,19 @@ static void TestSourceRate()
   // just below and just at what the film takes, after 3 s
   CHECK(R::Slower(3000, 17999999, film));
   CHECK(!R::Slower(3000, 18000000, film));
+  // At 105% of the film average the source keeps up, even below the 110% cache target.
+  CHECK(R::FileBytesPerSecond(48000000) == film);
+  CHECK(!R::Slower(3000, 18900000, R::FileBytesPerSecond(48000000)));
+  CHECK(R::Slower(3000, 18900000, 6600000));
+  CHECK(R::FileBytesPerSecond(0) == 0 && R::FileBytesPerSecond(-1) == 0);
+  CHECK(R::FileBytesPerSecond(static_cast<int64_t>(UINT32_MAX) * 8) == UINT32_MAX);
+  CHECK(R::FileBytesPerSecond((static_cast<int64_t>(UINT32_MAX) + 1) * 8) == 0);
+  CHECK(R::RepeatedDuring(100, 180, 120) == 80);
+  CHECK(R::RepeatedDuring(100, 100, 120) == 0);
+  CHECK(R::RepeatedDuring(100, 221, 120) == -1);
+  CHECK(R::RepeatedDuring(100, 90, 120) == -1);
+  CHECK(R::RepeatedDuring(100, UINT64_MAX, 120) == -1);
+  CHECK(R::RepeatedDuring(UINT64_MAX, 100, 120) == -1);
 
   // the level shown while buffering: how far the queues got to playing on (2 s of 4)
   CHECK(R::Progress(1.0, 1.0, 2.0, 4.0) == 0.5);
@@ -578,8 +604,18 @@ static void TestSourceRate()
   CHECK(Has(speed, "      else if (filled && !m_pInputStream->IsRealtime())\n        SetCaching(CACHESTATE_INIT);\n"));
   const std::string watch = BodyOf(player, "void CVideoPlayer::WatchBuffering(bool ends)");
   // (1.2.3: told only where the source is what the player waited for; what the cache took from it, SourceRate.h)
-  CHECK(Has(watch, "  if (m_buffering.told || !limited || !SOURCE_RATE::Slower(ms, sent, status.maxrate))\n"
+  CHECK(Has(watch, "  if (m_buffering.told || !limited || !SOURCE_RATE::Slower(ms, sent, m_buffering.fileRate))\n"
                    "    return;\n  m_buffering.told = true;"));
+  const std::string demux = BodyOf(player, "bool CVideoPlayer::OpenDemuxStream()");
+  CHECK(Has(demux, "  const int64_t fileBitRate =\n"
+                   "      KODI::VIDEOPLAYER::FileBitRate(len, tim, m_pInputStream->IsRealtime());"));
+  CHECK(Has(demux, "  CServiceBroker::GetDataCacheCore().SetFileBitRate(fileBitRate);"));
+  CHECK(Has(demux, "  m_buffering.fileRate = SOURCE_RATE::FileBytesPerSecond(fileBitRate);"));
+  CHECK(Has(watch, "  const double needed = SOURCE_RATE::Mbits(m_buffering.fileRate, 1000);"));
+  CHECK(Has(watch, "      if (m_buffering.fileRate > 0)\n        comparison = StringUtils::Format("));
+  CHECK(Has(watch, "      m_buffering.startRepeated = status.sourceRepeated;"));
+  CHECK(Has(watch, "SOURCE_RATE::RepeatedDuring(m_buffering.startRepeated, status.sourceRepeated, sent);"));
+  CHECK(Has(watch, "      if (counted && sent > 0 && repeated >= 0)"));
   CHECK(Has(watch, "status.sourceCounted"));
   CHECK(Has(watch, "  m_buffering.sourceBytes = counted ? bytes : -1;\n  m_buffering.needed = status.maxrate;\n"));
   CHECK(Has(watch, "      m_buffering.refill.Begin(m_messageQueueTimeSize, m_buffering.sourceBytes);\n"

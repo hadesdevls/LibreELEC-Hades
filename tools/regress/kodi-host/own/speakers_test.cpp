@@ -187,6 +187,33 @@ int main()
   } wrapping;
   Check(wrapping.BeginPlayerAudio() == 1, "zero remains reserved across wraparound");
 
+  const auto active = cache.BeginPlayerAudio();
+  const KODI::AE::DialnormChange dolby{-27, -31}, dts{-6, 0};
+  cache.SetAudioDialnormSent(active, dolby);
+  Check(!cache.GetAudioDialnormSent(), "an idle stream cannot publish a change");
+  cache.SetPlayerAudioStarted(active, true);
+  cache.SetAudioDialnormSent(active, dolby);
+  CDataCacheCore::SAudioPresentation upcoming;
+  upcoming.dialogueLevel = -24;
+  cache.SetAudioPresentation(upcoming);
+  auto current = cache.GetAudioPresentation();
+  Check(current.dialogueLevel == -27 && current.dialnormSent == -31 && !current.dialnormGain,
+        "the accepted packet carries its own original level despite parser lookahead");
+  cache.SetAudioDialnormSent(active, std::nullopt);
+  current = cache.GetAudioPresentation();
+  Check(current.dialogueLevel == -24 && !current.dialnormSent, "an unchanged packet restores the source");
+  cache.SetAudioDialnormSent(active, dolby);
+  const auto replacement = cache.BeginPlayerAudio();
+  Check(!cache.GetAudioDialnormSent(), "a track switch clears the change before any new audio");
+  cache.SetPlayerAudioStarted(replacement, true);
+  cache.SetAudioDialnormSent(replacement, dts);
+  cache.SetAudioDialnormSent(active, dolby);
+  current = cache.GetAudioPresentation();
+  Check(current.dialnormGain == -6 && current.dialnormSent == 0 && !current.dialogueLevel,
+        "old Dolby packets cannot overwrite the new DTS gain");
+  cache.SetPlayerAudioStarted(replacement, false);
+  Check(!cache.GetAudioDialnormSent(), "closing the output clears the last change");
+
   std::printf("SPEAKERS-TEST: %d checks, %d failed\n", checks, failed);
   std::printf("%s\n", failed ? "SPEAKERS-TEST FAILED" : "SPEAKERS-TEST PASSED");
   return failed ? 1 : 0;

@@ -28,8 +28,10 @@ TESTS = (
     'AudioPackets.RawLayoutFollowsTheChannelCountAfterAReset',
     'AudioPackets.AShortSetCannotCrossSources',
     'AudioPackets.ASourceChangeDrainsTheLastIndependentBeforeRetrying',
+    'AudioPacketQueue.ResumeFinishesTheOldFrameBeforeTheChange',
 )
 EXPECTED = {
+    'audio-change-first': (TESTS[20],),
     'positive': (),
     'eac3-cross-group': (TESTS[1],),
     'eac3-lose-header-time': (TESTS[4],),

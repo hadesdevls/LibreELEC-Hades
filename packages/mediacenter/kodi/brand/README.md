@@ -2,7 +2,7 @@
 
 This build is a modified build of Kodi that the XBMC Foundation has not approved, and an unofficial build of LibreELEC. Kodi's trademark policy asks such a build not to use Kodi's name and logos as its own, and it would be wrong for it to show LibreELEC's logo as if it were LibreELEC's. So the pictures that carried them are replaced by the ones made here. Kodi is a registered trademark of the XBMC Foundation.
 
-The mark is an eclipse at the instant of its first light: a dark disc, the thin rim of light around it, and the one point where the light breaks through, with the thin line that a camera lens draws from a light so much brighter than the rest. It is the picture of what this build is for, light at its brightest next to black at its deepest; and of its name, which has been read since antiquity as "the unseen": what could not be seen, coming into sight. Drawn in one colour, it is a ring that is thick at that point and thins away from it, with the point as a dot on it. The name is set in a typeface of circles and straight lines, like the mark: "LibreELEC" small over "HADES".
+The mark is an eclipse at the instant of its first light: a dark disc, the thin rim of light around it, and the one point where the light breaks through, with the thin line that a camera lens draws from a light so much brighter than the rest. It is the picture of what this build is for, light at its brightest next to black at its deepest; and of its name, which has been read since antiquity as "the unseen": what could not be seen, coming into sight. Drawn in one color, it is a ring that is thick at that point and thins away from it, with the point as a dot on it. The name is set in a typeface of circles and straight lines, like the mark: "LibreELEC" small over "HADES".
 
 ## Where they go
 
@@ -28,7 +28,7 @@ Elsewhere in the tree:
 | `distributions/LibreELEC/splash/splash-720.png` to `splash-2160.png` | the screen while the system starts, one for each of eleven heights of screen. LibreELEC's five carried its logo and the words "Just enough OS for KODI" |
 | `packages/mediacenter/LibreELEC-settings/brand/logo.png` | the mark and the name, at the foot of the pages in the window of LibreELEC's settings, where LibreELEC's logo was; installed by the recipe of that add-on, like the ones below |
 | `packages/mediacenter/LibreELEC-settings/brand/ground.jpg`, `wizard.jpg` | since 3.0, what is behind that window and behind its first-run wizard: the dark ground of the screens of the start, and the same with the mark at the left |
-| `packages/mediacenter/LibreELEC-settings/brand/media/*.png` | since 3.0, the icons of those windows: the kinds of connection and of Bluetooth device, the switches, the locks. White on nothing; the window gives them their colour |
+| `packages/mediacenter/LibreELEC-settings/brand/media/*.png` | since 3.0, the icons of those windows: the kinds of connection and of Bluetooth device, the switches, the locks. White on nothing; the window gives them their color |
 | `packages/mediacenter/kodi/hades/cal_ratio.png` | the figure of the video calibration window that is stretched until it is as wide as it is high, in the place of Estuary's, which has the logo of Kodi in its middle: the same square frame with the ring of the mark. The recipe of `kodi` puts it in the skin (`post_patch`), and the skin Hades takes it from there. Drawn by `packages/mediacenter/kodi/hades/make-calibration-figure.py` |
 | `packages/mediacenter/kodi/hades/processinfo.png` | not a picture of the build's name: the icon of the button of Estuary's video OSD that opens the player information (`kodi-9027`), drawn for this build by `make-processinfo-icon.py` next to it (a panel with three lines, 128 by 128, white with alpha like Estuary's other OSD buttons); nothing of it comes from Estuary or from any other source. The recipe of Kodi copies it into the skin |
 
@@ -56,9 +56,9 @@ On a UEFI computer the same picture is on the screen from the moment an entry of
 
     python3 src/make-brand-images.py --jost src/Jost-VariableFont_wght.ttf --out <folder>
 
-- The light is computed in floating point and brought to 8 bits with noise. A soft glow on black shows bands on a good display otherwise. The noise leaves the mean of the pixels where the light is, and its strength is the same whatever the light: a slow change of light shows no bands of grain either. Only within half a step of black (or of the colour of the tile, in the pictures that have one) and of white is it weaker, down to none.
+- The light is computed in floating point and brought to 8 bits with noise. A soft glow on black shows bands on a good display otherwise. The noise leaves the mean of the pixels where the light is, and its strength is the same whatever the light: a slow change of light shows no bands of grain either. Only within half a step of black (or of the color of the tile, in the pictures that have one) and of white is it weaker, down to none.
 - Where there is no light the picture is exactly black, so that an OLED panel stays off there. (In the JPEG, a few pixels within some eight pixels of the light are not: that is the compression.)
-- The splash screen of the interface is a JPEG without colour subsampling at quality 98.
+- The splash screen of the interface is a JPEG without color subsampling at quality 98.
 
 The icons of the windows of the settings are not pictures of the build's name. `packages/mediacenter/LibreELEC-settings/brand/src/make-icons.py` draws most of them, with the stroke of the icons of the Hades skin; `back`, `bt-audio-headphones`, `bt-input-gaming`, `favorite`, `lock`, `selected` and the four of the switch are those of that skin, unchanged (`packages/mediacenter/kodi-theme-Hades`, own work under CC BY-SA 4.0, as its `HADES-LICENSE.txt` says), so that the windows have them in any skin.
 
@@ -72,7 +72,7 @@ Jost, by indestructible type* (The Jost Project Authors, https://github.com/inde
 
 Jost is the source typeface of the pictures. The optional Hades skin also includes the unchanged font file and its license.
 
-The pictures and the scripts are this project's own work, under the licence of the recipe (GPL-2.0-or-later), but for the icons taken from the Hades skin, which say theirs above.
+The pictures and the scripts are this project's own work, under the license of the recipe (GPL-2.0-or-later), but for the icons taken from the Hades skin, which say theirs above.
 
 ## What does not change
 

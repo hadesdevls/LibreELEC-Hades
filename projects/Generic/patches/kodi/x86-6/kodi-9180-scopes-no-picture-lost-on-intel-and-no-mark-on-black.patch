@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:14:49 +0000
+Subject: [PATCH] Scopes: no picture lost on Intel, and no mark on black
+
+On Intel graphics the work of a pass was sent after the time of its
+start had been taken, so a pass of 8 ms seemed to take 0.07, more of
+them were asked for than fit, and pictures were lost while the analyzer
+was open. What goes before is sent first now.
+
+Where the film was not measured beside the output, "mark the limits"
+hatched all that was black: bars, black letters, a night. Only what
+reaches the top is marked, and what loses detail there.
+---
+ .../VideoPlayer/VideoRenderers/HadesScopesDraw.h    | 13 ++++++-------
+ .../VideoPlayer/VideoRenderers/HadesScopesGL.cpp    |  5 +++++
+ 2 files changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+index 9a355b0e63cc06d1a5134dc507d0a8bc652bc79e..874944fa7595512a2ec1646454771908413616bc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+@@ -908,8 +908,7 @@ inline Shares SharesOf(const uint32_t* acc, const Signal& s, double masteringPea
+ enum class Cell : uint8_t
+ {
+   CLEAR,
+-  TOP, //!< it reaches the most that there is
+-  BLACK, //!< ... or black, where the film is not known
++  TOP, //!< it reaches the most that there is (black is no limit: a night, or the bars of a film, are black)
+   LOST //!< points beside each other, not the same in the film, that come out the same
+ };
+ struct Detail
+@@ -943,7 +942,10 @@ inline Detail DetailOf(const uint32_t* out, const Params& shown, const uint32_t*
+   int blocks = 0, lost = 0;
+   std::array<Cell, static_cast<size_t>(CLIP_COLUMNS) * CLIP_ROWS> clipped{};
+   ForClipped(out, shown, [&clipped](int c, int r, bool high)
+-             { clipped[static_cast<size_t>(r * CLIP_COLUMNS + c)] = high ? Cell::TOP : Cell::BLACK; });
++             {
++               if (high)
++                 clipped[static_cast<size_t>(r * CLIP_COLUMNS + c)] = Cell::TOP;
++             });
+   for (int r = 0; r < DETAIL_ROWS; ++r)
+     for (int c = 0; c < DETAIL_COLUMNS; ++c)
+     {
+@@ -952,10 +954,7 @@ inline Detail DetailOf(const uint32_t* out, const Params& shown, const uint32_t*
+       if (outMost < 0)
+         continue;
+       blocks++;
+-      // (what is black in the film too is no limit that was reached)
+-      if (const Cell at = clipped[static_cast<size_t>(r * CLIP_ROWS / DETAIL_ROWS * CLIP_COLUMNS + c * CLIP_COLUMNS / DETAIL_COLUMNS)];
+-          at != Cell::BLACK || !detail.compared)
+-        cell = at;
++      cell = clipped[static_cast<size_t>(r * CLIP_ROWS / DETAIL_ROWS * CLIP_COLUMNS + c * CLIP_COLUMNS / DETAIL_COLUMNS)];
+       if (detail.compared)
+       {
+         const auto [inLeast, inMost] = SpanNear(in, c, r);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index 46ecee001550701f2440d4471046fa78ba378858..cf27c50f1d909ef5a5144265aa56fa773cbc6e62 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -986,6 +986,11 @@ void CEngine::SetCommon(GLuint program, const Params& p)
+ 
+ bool CEngine::Accumulate(GLuint program, GLuint counters, GLuint readback, const Params& p)
+ {
++  // The time of the start goes out before the work that it is of. A driver may count in a queue of its own, which what the
++  // queue that draws still holds waits for (Mesa's for Intel does): the start would be told once all of it was done, and a
++  // pass that keeps the GPU for 30 ms would seem to take nothing
++  if (m_timing)
++    glFlush();
+   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, counters);
+   glUseProgram(m_clear);
+   glDispatchCompute((WORDS + 255) / 256, 1, 1);

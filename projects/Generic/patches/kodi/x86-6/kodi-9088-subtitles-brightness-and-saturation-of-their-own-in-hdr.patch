@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:42:49 +0000
+Subject: [PATCH] Subtitles: brightness and saturation of their own in HDR
+
+Subtitles that are pictures (PGS, VobSub) had one brightness and one
+saturation for every video, so what suited SDR could be wrong in HDR.
+HDR10, HLG and Dolby Vision videos have their own now, and both start as
+"Same as in SDR videos". The soft edges of these subtitles were cut to 8
+bits in PQ, and now keep their precision.
+---
+ .../resources/strings.po                      | 30 +++++++++++++++
+ system/settings/settings.xml                  | 17 +++++++++
+ .../DVDCodecs/Overlay/DVDOverlay.h            |  8 ++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  8 ++++
+ .../cores/VideoPlayer/VideoPlayerSubtitle.cpp |  9 +++++
+ xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h  |  3 ++
+ .../VideoRenderers/OverlayColour.h            | 11 ++++++
+ .../VideoRenderers/OverlayRenderer.cpp        | 12 +++---
+ .../VideoRenderers/OverlayRenderer.h          |  4 +-
+ .../VideoRenderers/OverlayRendererGLES.cpp    | 24 ++++++++++--
+ .../VideoRenderers/OverlayRendererUtil.cpp    | 38 +++++++++++++++++--
+ .../VideoRenderers/OverlayRendererUtil.h      | 13 ++++++-
+ xbmc/settings/DisplaySettings.cpp             |  2 +
+ xbmc/settings/Settings.cpp                    |  3 ++
+ xbmc/settings/Settings.h                      |  3 ++
+ xbmc/settings/SubtitlesSettings.cpp           | 29 ++++++++++++--
+ xbmc/settings/SubtitlesSettings.h             | 13 ++++++-
+ 17 files changed, 204 insertions(+), 23 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 6cfd6b23d183e9e647e983bdd65113c056bcd70d..3e1224ec1ea22c3630428a3bfd36d71eb07b8c75 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36583,6 +36583,36 @@ msgctxt "#67508"
+ msgid "With this display, this video has only one output: {0:s}"
+ msgstr ""
+ 
++#. Hades (3.1): the light of picture subtitles in an HDR video
++#: system/settings/settings.xml
++msgctxt "#67555"
++msgid "Bitmap subtitle brightness in HDR videos"
++msgstr ""
++
++#. Hades (3.1): help of #67555
++#: system/settings/settings.xml
++msgctxt "#67556"
++msgid "How bright picture-based subtitles (PGS and VobSub) are in HDR10, HLG and Dolby Vision videos. White text that is comfortable in SDR can be too bright in HDR. \"Same as in SDR videos\" follows the setting above. 100 % leaves them exactly as they were made; 50 % gives them half the light. A change while a video plays is seen at once. Disc menus are not changed."
++msgstr ""
++
++#. Hades (3.1): the saturation of picture subtitles in an HDR video
++#: system/settings/settings.xml
++msgctxt "#67557"
++msgid "Bitmap subtitle saturation in HDR videos"
++msgstr ""
++
++#. Hades (3.1): help of #67557
++#: system/settings/settings.xml
++msgctxt "#67558"
++msgid "How vivid the colours of picture-based subtitles (PGS and VobSub) are in HDR10, HLG and Dolby Vision videos, such as the yellow of some 4K discs. \"Same as in SDR videos\" follows the setting for SDR above. 100 % leaves them exactly as they were made; 0 % makes them grey. Their brightness stays as it is. Disc menus are not changed."
++msgstr ""
++
++#. Hades (3.1): value of #67555 and #67557
++#: xbmc/settings/SubtitlesSettings.cpp
++msgctxt "#67559"
++msgid "Same as in SDR videos"
++msgstr ""
++
+ #. Hades (3.1): the video analyser, opened while the film loses frames: there is nothing to show yet
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67564"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 8a49fe11f85efcc4ae57c95c36cf12abe89241fc..dc9e5de22090e101219b0546c0c91b8db3044402 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -1499,6 +1499,23 @@
+             <formatlabel>14047</formatlabel>
+           </control>
+         </setting>
++        <!-- Hades: the light and the saturation of those of an HDR video, where they are not to be as in an SDR one (-1) -->
++        <setting id="subtitles.hadesbitmapbrightnesshdr" type="integer" label="67555" help="67556">
++          <level>2</level>
++          <default>-1</default>
++          <constraints>
++            <options>bitmapsubtitlesinhdr</options>
++          </constraints>
++          <control type="list" format="string" />
++        </setting>
++        <setting id="subtitles.hadesbitmapsaturationhdr" type="integer" label="67557" help="67558">
++          <level>2</level>
++          <default>-1</default>
++          <constraints>
++            <options>bitmapsubtitlesinhdr</options>
++          </constraints>
++          <control type="list" format="string" />
++        </setting>
+         <!-- Hades: what PGS subtitles are made for, HDR or SDR (PgsRange.h); Automatic tells it
+              from their colours -->
+         <setting id="subtitles.hadesbitmaprange" type="integer" label="59234" help="59235">
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+index f702c77312786c0e4f3f91cc0edda62cf55e455c..14f648e141be0477e453c83e0c6eede77f7aaa76 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h
+@@ -69,6 +69,7 @@ public:
+     m_stereoView = src.m_stereoView;
+     m_halfOfPair = src.m_halfOfPair;
+     m_isBitmapSubtitle = src.m_isBitmapSubtitle;
++    m_ofHdrVideo = src.m_ofHdrVideo;
+     m_subtitleStream = src.m_subtitleStream;
+     m_fileTime = src.m_fileTime;
+     m_fileOffset = src.m_fileOffset;
+@@ -142,6 +143,12 @@ public:
+   /*! \brief Whether the overlay is a picture of subtitle text */
+   bool IsBitmapSubtitle() const { return m_isBitmapSubtitle; }
+ 
++  /*! \brief Hades: mark the overlay as one of an HDR video (HDR10, HLG, Dolby Vision) */
++  void SetOfHdrVideo(bool hdr) { m_ofHdrVideo = hdr; }
++
++  /*! \brief Hades: whether its video is HDR, whatever the subtitle itself is made for */
++  bool IsOfHdrVideo() const { return m_ofHdrVideo; }
++
+   /*! \brief Record which opening of a subtitle stream the overlay came from */
+   void SetSubtitleStream(unsigned int subtitleStream) { m_subtitleStream = subtitleStream; }
+ 
+@@ -190,6 +197,7 @@ protected:
+   bool m_setForcedMargins;
+   bool m_discMenu;
+   bool m_isBitmapSubtitle;
++  bool m_ofHdrVideo{false}; //!< Hades: SetOfHdrVideo()
+   unsigned int m_subtitleStream;
+   bool m_fileTime{false}; //!< Hades: ToFileTime()
+   double m_fileOffset{0.0}; //!< Hades: ToFileTime()
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 9c9154fa61d36841d5f1d451d3733f4c753c0264..03b2de62b4f482066caf90c2b495f9c6bef71037 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -7313,6 +7313,14 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+       }
+       // Hades: the lines of a subtitle file are kept on its time (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)
+       m_VideoPlayerSubtitle->SetFromFile(STREAM_SOURCE_MASK(source) == STREAM_SOURCE_DEMUX_SUB);
++      // (Hades: picture subtitles have a light and a saturation of their own in an HDR video)
++      {
++        const CDVDStreamInfo& video = m_CurrentVideo.hint;
++        m_VideoPlayerSubtitle->SetHdrVideo(
++            video.hdrType != StreamHdrType::HDR_TYPE_NONE ||
++            video.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 ||
++            video.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67);
++      }
+       res = OpenSubtitleStream(hint);
+       if (res)
+         UpdateSubtitleOffsetSequence(stream);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+index b3302f2aca74ebadb0ddee5f750e1d1b6495bbf7..7a0bb7ffb5003db583f43512a7e5aeeab3a3eee8 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+@@ -133,6 +133,7 @@ bool CVideoPlayerSubtitle::ProcessPacket(CDVDMsgDemuxerPacket& packet)
+       // A forced SPU here is a menu button highlight, not a subtitle (FSTA_DSP)
+       pSPUInfo->SetBitmapSubtitle(!pSPUInfo->bForced);
+       pSPUInfo->SetSubtitleStream(m_subtitleStream);
++      pSPUInfo->SetOfHdrVideo(m_hdrVideo);
+       m_pOverlayContainer->ProcessAndAddOverlayIfValid(pSPUInfo);
+     }
+   }
+@@ -331,6 +332,7 @@ bool CVideoPlayerSubtitle::DecodePacket(DemuxPacket* pPacket)
+     if (auto overlay = nextOverlay())
+     {
+       overlay->SetSubtitleStream(m_subtitleStream);
++      overlay->SetOfHdrVideo(m_hdrVideo);
+       // Hades: a line of a subtitle file is kept on the file's time
+       // (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)
+       if (m_fromFile)
+@@ -340,6 +342,7 @@ bool CVideoPlayerSubtitle::DecodePacket(DemuxPacket* pPacket)
+       while ((overlay = nextOverlay()) != nullptr)
+       {
+         overlay->SetSubtitleStream(m_subtitleStream);
++        overlay->SetOfHdrVideo(m_hdrVideo);
+         if (m_fromFile)
+           overlay->ToFileTime(pPacket->m_ptsOffset);
+         if (*group->m_overlays.back() == *overlay)
+@@ -418,6 +421,12 @@ void CVideoPlayerSubtitle::SetFromFile(bool fromFile)
+   m_fromFile = fromFile;
+ }
+ 
++void CVideoPlayerSubtitle::SetHdrVideo(bool hdr)
++{
++  std::unique_lock lock(m_section);
++  m_hdrVideo = hdr;
++}
++
+ void CVideoPlayerSubtitle::ReadFileAgain()
+ {
+   std::unique_lock lock(m_section);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+index 6edb87df6534b9f6aff9ec41be76c9b8f66f90b7..5ed1109af28958e506166333c34933049b285757 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+@@ -69,6 +69,8 @@ public:
+    *        lines are kept on the file's time (KODI::VIDEOPLAYER::SUBTITLE_FILE_TIME)
+    */
+   void SetFromFile(bool fromFile);
++  //! Hades: whether the video of the stream opened next is HDR (CDVDOverlay::SetOfHdrVideo())
++  void SetHdrVideo(bool hdr);
+   /*!
+    * \brief Hades: the subtitle file is read again from elsewhere: its lines kept, and what the codec
+    *        and the search after a seek hold of them, are dropped
+@@ -115,6 +117,7 @@ private:
+   CSubtitleSeekSeen m_seen;
+   bool m_searchable{false};
+   bool m_fromFile{false}; // Hades: SetFromFile()
++  bool m_hdrVideo{false}; // Hades: SetHdrVideo()
+ 
+   CCriticalSection    m_section;
+   unsigned int m_subtitleStream{0};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayColour.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayColour.h
+index 922e88a014f4369de7fb480992af8ef86ca58c6b..61d2d3268329ffd667f187a61129da1d7c6b4bcd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayColour.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayColour.h
+@@ -12,6 +12,7 @@
+ #include "PlatformDefs.h"
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
+@@ -111,6 +112,16 @@ inline int SrgbCode(float linear)
+ }
+ } // namespace COLOUR
+ 
++//! Hades: a value from 0 to 1 as a half float (IEEE 754, 16 bits), to the nearest
++inline uint16_t HalfFloat(float value)
++{
++  value = std::clamp(value, 0.0f, 1.0f);
++  if (value < 0x1p-14f) // below its smallest normal number: steps of 2^-24
++    return static_cast<uint16_t>(value * 0x1p24f + 0.5f);
++  // 13 bits of the mantissa less, and the exponent counted from 15 instead of from 127
++  return static_cast<uint16_t>((std::bit_cast<uint32_t>(value) + 0x1000u - (112u << 23)) >> 13);
++}
++
+ //! A colour from BT.2020 ST.2084 (PQ) to BT.709/sRGB, with reference white (203 nits, ITU-R
+ //! BT.2408) mapped to sRGB white and brighter colours scaled down to it, hue kept. Alpha is
+ //! untouched. (ConvertPQPaletteToSRGB() of OverlayRendererUtil.h, for one colour.)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index fae0deaa453724ac0a6f5310a1979f4f1ad6df62..18e07bf5794ea1921e8ca5c60231a904f88fc358 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -2017,13 +2017,13 @@ void CRenderer::LoadSettings()
+ 
+   // Hades: the light and the saturation of a bitmap subtitle are put into its texture when it is
+   // made (OVERLAY::BitmapSubtitleLight(), BitmapSubtitleSaturation()), so a change makes them again
+-  const int bitmapBrightnessPerc{settings->GetBitmapBrightnessPerc()};
+-  const int bitmapSaturationPerc{settings->GetBitmapSaturationPerc()};
+-  if (bitmapBrightnessPerc != m_bitmapBrightnessPerc ||
+-      bitmapSaturationPerc != m_bitmapSaturationPerc)
++  // (in an SDR video, and in an HDR one)
++  const std::array<int, 4> bitmapColour{
++      settings->GetBitmapBrightnessPerc(false), settings->GetBitmapSaturationPerc(false),
++      settings->GetBitmapBrightnessPerc(true), settings->GetBitmapSaturationPerc(true)};
++  if (bitmapColour != m_bitmapColour)
+   {
+-    m_bitmapBrightnessPerc = bitmapBrightnessPerc;
+-    m_bitmapSaturationPerc = bitmapSaturationPerc;
++    m_bitmapColour = bitmapColour;
+     ReleaseCache();
+   }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index 4a1d886eeab5e7b6769f2f2c0e656edc4b628e12..a8ee6c83cbe1d2a3b76088f1d7897797d9310169 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -20,6 +20,7 @@
+ #include "threads/CriticalSection.h"
+ #include "utils/Observer.h"
+ 
++#include <array>
+ #include <atomic>
+ #include <functional>
+ #include <map>
+@@ -518,8 +519,7 @@ namespace OVERLAY {
+                                            const KODI::SUBTITLES::STYLE::style& style) const;
+     // Hades: the light and the saturation of bitmap subtitles, in %, that the cached textures were
+     // made with
+-    int m_bitmapBrightnessPerc{100};
+-    int m_bitmapSaturationPerc{100};
++    std::array<int, 4> m_bitmapColour{100, 100, 100, 100};
+ 
+     std::shared_ptr<struct KODI::SUBTITLES::STYLE::style> m_overlayStyle;
+     std::atomic<bool> m_isSettingsChanged{false};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
+index 2264fa48419a21d9ca9b731b9aecc2275dc5bfd7..7b8d64da4a9b275df549adf33a858f05e1a506ce 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererGLES.cpp
+@@ -259,12 +259,30 @@ COverlayTextureGLES::COverlayTextureGLES(const CDVDOverlayImage& o, CRect& rSour
+       OVERLAY::AdjustColours(convertedPalette, light, saturation, o.m_isHDROverlay && !toSrgb);
+     }
+ 
+-    std::vector<uint32_t> rgba(static_cast<size_t>(o.width) * o.height);
+     m_pma = !!USE_PREMULTIPLIED_ALPHA;
+     const bool limitedRange = m_isHDROverlay && HDROverlayLimitedRange();
+-    convert_rgba(o, m_pma, rgba, paletteOverride, limitedRange);
++    unsigned int major = 0;
++    unsigned int minor = 0;
++    CServiceBroker::GetRenderSystem()->GetRenderVersion(major, minor);
++    if (o.m_isHDROverlay && !toSrgb && o.IsBitmapSubtitle() && major >= 3)
++    {
++      // Hades: a subtitle drawn into PQ keeps the precision of its edges (ConvertToHalfFloat()).
++      // Not a disc menu: it can fill the screen, and move
++      std::vector<uint16_t> rgba;
++      OVERLAY::ConvertToHalfFloat(o, rgba, paletteOverride, limitedRange);
++      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, o.width, o.height, 0, GL_RGBA, GL_HALF_FLOAT,
++                   rgba.data());
++      VerifyGLState();
++      m_u = m_v = 1.0f;
++    }
++    else
++    {
++      std::vector<uint32_t> rgba(static_cast<size_t>(o.width) * o.height);
++      convert_rgba(o, m_pma, rgba, paletteOverride, limitedRange);
+ 
+-    LoadTexture(GL_TEXTURE_2D, o.width, o.height, o.width * 4, &m_u, &m_v, false, rgba.data());
++      LoadTexture(GL_TEXTURE_2D, o.width, o.height, o.width * 4, &m_u, &m_v, false, rgba.data());
++    }
+   }
+ 
+   glBindTexture(GL_TEXTURE_2D, 0);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
+index 47547b065dc057163303feff8a3747cf7d41f583..750e51182a51d00b2dfd9015a77973b2bfafe8d1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
+@@ -14,11 +14,13 @@
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlaySpu.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "settings/SubtitlesSettings.h"
+ #include "utils/DisplayInfo.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ 
+ namespace OVERLAY
+@@ -97,6 +99,34 @@ void convert_rgba(const CDVDOverlayImage& o,
+   }
+ }
+ 
++void ConvertToHalfFloat(const CDVDOverlayImage& o,
++                        std::vector<uint16_t>& rgba,
++                        const std::vector<uint32_t>* paletteOverride,
++                        bool limitedRange)
++{
++  const std::vector<uint32_t>& colours = paletteOverride ? *paletteOverride : o.palette;
++  std::array<std::array<uint16_t, 4>, 256> palette{}; // (an index past the palette is transparent)
++  for (size_t i = 0; i < std::min(colours.size(), palette.size()); i++)
++  {
++    const float a = static_cast<float>((colours[i] >> PIXEL_ASHIFT) & 0xff) / 255.0f;
++    const auto merged = [&](int shift)
++    {
++      const float c = static_cast<float>((colours[i] >> shift) & 0xff) / 255.0f;
++      return HalfFloat((limitedRange ? (c * 219.0f + 16.0f) / 255.0f : c) * a);
++    };
++    palette[i] = {merged(PIXEL_RSHIFT), merged(PIXEL_GSHIFT), merged(PIXEL_BSHIFT), HalfFloat(a)};
++  }
++
++  rgba.resize(static_cast<size_t>(o.width) * o.height * 4);
++  uint16_t* to = rgba.data();
++  for (int row = 0; row < o.height; row++)
++    for (int col = 0; col < o.width; col++, to += 4)
++    {
++      const auto& colour = palette[o.pixels[row * o.linesize + col]];
++      std::copy(colour.begin(), colour.end(), to);
++    }
++}
++
+ void convert_rgba(const CDVDOverlaySpu& o,
+                   bool mergealpha,
+                   int& min_x,
+@@ -435,8 +465,8 @@ float BitmapSubtitleLight(const CDVDOverlay& o)
+ {
+   if (!o.IsBitmapSubtitle())
+     return 1.0f;
+-  const int perc{CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+-      CSettings::SETTING_SUBTITLES_HADESBITMAPBRIGHTNESS)};
++  const int perc{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->GetBitmapBrightnessPerc(
++      o.IsOfHdrVideo())};
+   if (perc >= 100 || perc <= 0)
+     return 1.0f;
+   return static_cast<float>(perc) / 100.0f;
+@@ -458,8 +488,8 @@ float BitmapSubtitleSaturation(const CDVDOverlay& o)
+ {
+   if (!o.IsBitmapSubtitle())
+     return 1.0f;
+-  const int perc{CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+-      CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATION)};
++  const int perc{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()->GetBitmapSaturationPerc(
++      o.IsOfHdrVideo())};
+   if (perc >= 100 || perc < 0)
+     return 1.0f;
+   return static_cast<float>(perc) / 100.0f;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h
+index 3ffc7f3b216b88a595077b2fb18b9655fe97cf49..81bbc53a2b9a7058c812cb3385daed8f2b3dde71 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.h
+@@ -54,12 +54,12 @@ void ConvertPQPaletteToSRGB(std::vector<uint32_t>& palette);
+ //! ScaleLight() of one colour are in OverlayColour.h)
+ 
+ //! Hades: the share of its light that a bitmap subtitle is drawn with (the setting
+-//! subtitles.hadesbitmapbrightness): 1 for anything that is not a bitmap subtitle (disc menus,
++//! subtitles.hadesbitmapbrightness, and in an HDR video subtitles.hadesbitmapbrightnesshdr): 1 for anything that is not a bitmap subtitle (disc menus,
+ //! DVD highlights, DVB, text), and 1 at 100 %, which leaves its pixels as they are.
+ float BitmapSubtitleLight(const CDVDOverlay& o);
+ 
+ //! Hades: the share of its saturation that a bitmap subtitle is drawn with (the setting
+-//! subtitles.hadesbitmapsaturation): 1 for anything that is not a bitmap subtitle, and 1 at 100 %,
++//! subtitles.hadesbitmapsaturation, and in an HDR video subtitles.hadesbitmapsaturationhdr): 1 for anything that is not a bitmap subtitle, and 1 at 100 %,
+ //! which leaves its colours as they are.
+ float BitmapSubtitleSaturation(const CDVDOverlay& o);
+ 
+@@ -68,6 +68,15 @@ void ScaleLight(std::vector<uint32_t>& palette, float factor, bool pq);
+ //! Hades: AdjustColour() (OverlayColour.h) of each colour of a palette
+ void AdjustColours(std::vector<uint32_t>& palette, float light, float saturation, bool pq);
+ 
++//! Hades: the pixels of a picture with a palette, their alpha merged into them, as RGBA in half
++//! floats (GL_HALF_FLOAT, GL_RGBA): what convert_rgba() below makes, without the rounding to 8 bits
++//! after the merge. A step of 8 bits in PQ is four of a 10-bit output, and the light edge of a
++//! letter lost up to one in each colour.
++void ConvertToHalfFloat(const CDVDOverlayImage& o,
++                        std::vector<uint16_t>& rgba,
++                        const std::vector<uint32_t>* paletteOverride,
++                        bool limitedRange);
++
+ //! paletteOverride, when non-null, is used in place of o.palette - e.g.
+ //! a palette already converted by ConvertPQPaletteToSRGB() above. o.pixels
+ //! (the per-pixel palette indices) is always taken from o itself either way.
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 0ebe54caf64d4c4f71378ac36d5c0a9590a572dc..0eeefe0b7ca775248e97dea72d435b0f200b3836 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -404,6 +404,8 @@ constexpr std::string_view HADES_RESET[] = {
+     "subtitles.hadesbitmapedge",
+     "subtitles.hadesbitmapbrightness",
+     "subtitles.hadesbitmapsaturation",
++    "subtitles.hadesbitmapbrightnesshdr",
++    "subtitles.hadesbitmapsaturationhdr",
+     "subtitles.hadesbitmaprange",
+     "subtitles.hadesstereodepth",
+     // System > Display
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 372191c570e1af1f31f1c3a6e312ccf0cd1a448a..b1bd0aceaca6b07521b05267e5ed019c52a5d261 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -565,6 +565,8 @@ void CSettings::InitializeOptionFillers()
+   GetSettingsManager()->RegisterSettingOptionsFiller("fonts", GUIFontManager::SettingOptionsFontsFiller);
+   GetSettingsManager()->RegisterSettingOptionsFiller(
+       "subtitlesfonts", SUBTITLES::CSubtitlesSettings::SettingOptionsSubtitleFontsFiller);
++  GetSettingsManager()->RegisterSettingOptionsFiller(
++      "bitmapsubtitlesinhdr", SUBTITLES::CSubtitlesSettings::SettingOptionsBitmapInHdrFiller);
+   GetSettingsManager()->RegisterSettingOptionsFiller("languagenames", CLangInfo::SettingOptionsLanguageNamesFiller);
+   GetSettingsManager()->RegisterSettingOptionsFiller("refreshchangedelays", CDisplaySettings::SettingOptionsRefreshChangeDelaysFiller);
+   GetSettingsManager()->RegisterSettingOptionsFiller("refreshrates", CDisplaySettings::SettingOptionsRefreshRatesFiller);
+@@ -667,6 +669,7 @@ void CSettings::UninitializeOptionFillers()
+   GetSettingsManager()->UnregisterSettingOptionsFiller("fontheights");
+   GetSettingsManager()->UnregisterSettingOptionsFiller("fonts");
+   GetSettingsManager()->UnregisterSettingOptionsFiller("subtitlesfonts");
++  GetSettingsManager()->UnregisterSettingOptionsFiller("bitmapsubtitlesinhdr");
+   GetSettingsManager()->UnregisterSettingOptionsFiller("languagenames");
+   GetSettingsManager()->UnregisterSettingOptionsFiller("refreshchangedelays");
+   GetSettingsManager()->UnregisterSettingOptionsFiller("refreshrates");
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 799f4776e9395cd2853f109949f85ad895547034..91a5865cf160feb5c4927547b1ae40d4a49709a7 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -242,6 +242,9 @@ public:
+   static constexpr auto SETTING_SUBTITLES_HADESBITMAPBRIGHTNESS = "subtitles.hadesbitmapbrightness";
+   static constexpr auto SETTING_SUBTITLES_HADESBITMAPRANGE = "subtitles.hadesbitmaprange";
+   static constexpr auto SETTING_SUBTITLES_HADESBITMAPSATURATION = "subtitles.hadesbitmapsaturation";
++  // Hades: ... of those of an HDR video; -1, as in SDR ones
++  static constexpr auto SETTING_SUBTITLES_HADESBITMAPBRIGHTNESSHDR = "subtitles.hadesbitmapbrightnesshdr";
++  static constexpr auto SETTING_SUBTITLES_HADESBITMAPSATURATIONHDR = "subtitles.hadesbitmapsaturationhdr";
+   static constexpr auto SETTING_SUBTITLES_CHARSET = "subtitles.charset";
+   static constexpr auto SETTING_SUBTITLES_OVERRIDEFONTS = "subtitles.overridefonts";
+   static constexpr auto SETTING_SUBTITLES_OVERRIDESTYLES = "subtitles.overridestyles";
+diff --git a/xbmc/settings/SubtitlesSettings.cpp b/xbmc/settings/SubtitlesSettings.cpp
+index efcb5e5a4d197f714a74c219e23e894735420327..ce7604aeeeadc6a795a3bda8e847539ffb089988 100644
+--- a/xbmc/settings/SubtitlesSettings.cpp
++++ b/xbmc/settings/SubtitlesSettings.cpp
+@@ -14,8 +14,10 @@
+ #include "resources/ResourcesComponent.h"
+ #include "settings/Settings.h"
+ #include "settings/lib/Setting.h"
++#include "settings/lib/SettingDefinitions.h"
+ #include "utils/FileUtils.h"
+ #include "utils/FontUtils.h"
++#include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ 
+ using namespace KODI;
+@@ -42,6 +44,8 @@ CSubtitlesSettings::CSubtitlesSettings(const std::shared_ptr<CSettings>& setting
+        CSettings::SETTING_SUBTITLES_HADESBARS,
+        CSettings::SETTING_SUBTITLES_HADESBITMAPBRIGHTNESS,
+        CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATION,
++       CSettings::SETTING_SUBTITLES_HADESBITMAPBRIGHTNESSHDR,
++       CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATIONHDR,
+        CSettings::SETTING_SUBTITLES_HADESBARSMARGIN,
+        CSettings::SETTING_SUBTITLES_HADESKEEPPOSITION,
+        CSettings::SETTING_SUBTITLES_OVERRIDEFONTS,  CSettings::SETTING_SUBTITLES_OVERRIDESTYLES,
+@@ -228,14 +232,31 @@ float CSubtitlesSettings::GetBarsMarginPerc() const
+   return static_cast<float>(m_settings->GetNumber(CSettings::SETTING_SUBTITLES_HADESBARSMARGIN));
+ }
+ 
+-int CSubtitlesSettings::GetBitmapBrightnessPerc() const
++// Hades: in HDR videos, a value below 0 is "as in SDR videos"
++int CSubtitlesSettings::GetBitmapBrightnessPerc(bool hdrVideo) const
+ {
+-  return m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBITMAPBRIGHTNESS);
++  const int own =
++      hdrVideo ? m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBITMAPBRIGHTNESSHDR) : -1;
++  return own >= 0 ? own : m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBITMAPBRIGHTNESS);
+ }
+ 
+-int CSubtitlesSettings::GetBitmapSaturationPerc() const
++int CSubtitlesSettings::GetBitmapSaturationPerc(bool hdrVideo) const
+ {
+-  return m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATION);
++  const int own =
++      hdrVideo ? m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATIONHDR) : -1;
++  return own >= 0 ? own : m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATION);
++}
++
++void CSubtitlesSettings::SettingOptionsBitmapInHdrFiller(const SettingConstPtr& setting,
++                                                         std::vector<IntegerSettingOption>& list,
++                                                         int& current)
++{
++  const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  list.emplace_back(strings.Get(67559), -1);
++  // (the darkest is 10 %, as in SDR videos: at 0 % there would be nothing to read)
++  const int least = setting->GetId() == CSettings::SETTING_SUBTITLES_HADESBITMAPBRIGHTNESSHDR ? 10 : 0;
++  for (int perc = 100; perc >= least; perc -= 5)
++    list.emplace_back(StringUtils::Format(strings.Get(14047), perc), perc);
+ }
+ 
+ void CSubtitlesSettings::SettingOptionsSubtitleFontsFiller(const SettingConstPtr& setting,
+diff --git a/xbmc/settings/SubtitlesSettings.h b/xbmc/settings/SubtitlesSettings.h
+index b5f89d77884c676d9fbcb6d5fd4d9ef0f3a7e64a..8e3526b9c022cf4194dada072d29779602cf7d94 100644
+--- a/xbmc/settings/SubtitlesSettings.h
++++ b/xbmc/settings/SubtitlesSettings.h
+@@ -17,6 +17,7 @@
+ 
+ class CSetting;
+ class CSettings;
++struct IntegerSettingOption;
+ struct StringSettingOption;
+ 
+ namespace KODI
+@@ -229,12 +230,20 @@ public:
+   float GetBarsMarginPerc() const;
+ 
+   /*! \brief Get the light of bitmap subtitles (Hades)
++      \param hdrVideo those of an HDR video, which can have a value of their own
+       \return The share of their light that is drawn, in %, 100 meaning as authored */
+-  int GetBitmapBrightnessPerc() const;
++  int GetBitmapBrightnessPerc(bool hdrVideo) const;
+ 
+   /*! \brief Get the saturation of bitmap subtitles (Hades)
++      \param hdrVideo those of an HDR video, which can have a value of their own
+       \return The share of their saturation that is drawn, in %, 100 meaning as authored */
+-  int GetBitmapSaturationPerc() const;
++  int GetBitmapSaturationPerc(bool hdrVideo) const;
++
++  /*! \brief Hades: the values of the light and the saturation in HDR videos: as in SDR ones, and
++      from 100 % down */
++  static void SettingOptionsBitmapInHdrFiller(const std::shared_ptr<const CSetting>& setting,
++                                              std::vector<IntegerSettingOption>& list,
++                                              int& current);
+ 
+   static void SettingOptionsSubtitleFontsFiller(const std::shared_ptr<const CSetting>& setting,
+                                                 std::vector<StringSettingOption>& list,

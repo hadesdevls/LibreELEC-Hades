@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Tue, 22 Dec 2026 22:04:24 +1000
+Subject: [PATCH] [application] Stop the announcer before the databases go at
+ exit
+
+The announcement thread opens the music or video database for an item that
+isn't from the library. CApplication::Cleanup() stopped the thread only
+after DeinitStageTwo() had removed the database manager, so with
+announcements still queued Kodi aborted on the way out.
+
+Stop it before DeinitStageTwo(). It stays registered until the end, as
+later steps still remove their announcers.
+
+Assisted-by: Claude Code:claude-opus-5-6 (effort: xhigh)
+Assisted-by: Claude Code:claude-fable-5-2 (effort: xhigh)
+(cherry picked from commit d32213ae62f33a83a19d5f5264862846f5e0b043)
+---
+ xbmc/application/Application.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index d4c2b1de641bf246de0808230b395546006d69ae..1c86cda4d42d00485e49152427964ded405c91cf 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -2311,6 +2311,9 @@ bool CApplication::Cleanup()
+     CEventServer::RemoveInstance();
+     CServiceBroker::GetPlaylistPlayer().Clear();
+ 
++    // its thread looks items up in the databases, which go in DeinitStageTwo()
++    m_pAnnouncementManager->Deinitialize();
++
+     if (m_ServiceManager)
+       m_ServiceManager->DeinitStageTwo();
+ 
+@@ -2354,7 +2357,6 @@ bool CApplication::Cleanup()
+     CServiceBroker::UnregisterAppMessenger();
+ 
+     CServiceBroker::UnregisterAnnouncementManager();
+-    m_pAnnouncementManager->Deinitialize();
+     m_pAnnouncementManager.reset();
+ 
+     CServiceBroker::UnregisterJobManager();

@@ -22,7 +22,8 @@ def main(kodi, output):
     gui = (root / 'guilib/GUIWindow.cpp').read_text()
     panel = (root / 'dialogs/GUIDialogPlayerProcessInfo.cpp').read_text()
     fallback = (root / 'dialogs/GUIDialogHadesPlayerInfo.cpp').read_text()
-    if gui.count('return Load(Prepare(m_windowXMLRootElement).get());') != 1:
+    # (3.1: between the two, the shape of a wide screen, WideWindow.h)
+    if gui.count('const auto prepared = Prepare(m_windowXMLRootElement);') != 1 or gui.count('return Load(prepared.get());') != 1:
         raise ValueError('check which copy the skin loads')
     if '{"hadesplayerinfo", WINDOW_DIALOG_HADES_PLAYER_INFO}' not in (root / 'input/WindowTranslator.cpp').read_text():
         raise ValueError('missing direct player information window')

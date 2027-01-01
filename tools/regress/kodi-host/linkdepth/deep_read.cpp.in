@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades
+// Drive the real mode and SCDC decisions with a deterministic pending read.
+#include "windowing/gbm/DeepColourLock.h"
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <map>
+#include <memory>
+#include <set>
+#include <utility>
+#include <vector>
+#include <cmath>
+#include <cstdio>
+
+using namespace KODI::WINDOWING::GBM;
+using namespace std::chrono_literals;
+struct drmModeModeInfo
+{
+  uint32_t clock{296703};
+  uint16_t hdisplay{3840}, hsync_start{5116}, hsync_end{5204}, htotal{5500}, hskew{};
+  uint16_t vdisplay{2160}, vsync_start{2168}, vsync_end{2178}, vtotal{2250}, vscan{};
+  uint32_t flags{5}, type{};
+};
+struct CDRMConnector
+{
+  bool SupportsProperty(const char*) { return false; }
+  std::string GetName() const { return name; }
+  std::optional<int> GetConnectorId() const { return 1; }
+  std::string name{"HDMI-A-1"};
+};
+struct CDRMAtomic
+{
+  CDRMConnector port;
+  drmModeModeInfo mode;
+  bool active{true};
+  const drmModeModeInfo* GetSelectedMode() { return &mode; }
+  CDRMConnector* GetConnector() { return &port; }
+  CDRMAtomic* GetCrtc() { return this; }
+  std::optional<int> ReadPropertyValue(const char*) { return active; }
+  bool IsActive() { return active; }
+  int GetFileDescriptor() { return -1; }
+  void AddProperty(CDRMConnector*, const char*, uint64_t) {}
+  bool LastCommitRefused() { return false; }
+  void AllowModeset() {}
+};
+namespace HOTPLUG_RELINK
+{
+enum class Link { TMDS_SCRAMBLED };
+struct ScdcRead { std::optional<uint8_t> flags, config; std::string said; bool whole{false}; };
+}
+namespace StringUtils
+{
+template<class... Args>
+std::string Format(const char* fmt, Args&&...) { return fmt; }
+}
+struct Probe { bool InFlight() { return false; } };
+struct Depth { bool managed{true}, sdrAt8{true}; };
+int ConnectorDdcAdapter(int, const std::string&) { return 0; }
+std::map<int, std::pair<int, std::string>> OutputsOfDevice(int, bool)
+{ return {{1,{0,"test display"}}}; }
+using Reply = HOTPLUG_RELINK::ScdcRead;
+std::promise<Reply> pending;
+std::shared_future<Reply> reply{pending.get_future()};
+std::atomic<int> reads{0}, slept{0};
+std::atomic<double> linesPerSecond{0.0};
+std::vector<Reply> firsts; // (what the first reads say, before the answer)
+Reply ReadScdcThrough(int, std::string, std::string, HOTPLUG_RELINK::Link, double lines)
+{
+  linesPerSecond = lines;
+  const size_t n = reads++;
+  return n < firsts.size() ? firsts[n] : reply.get();
+}
+void Slept(std::chrono::milliseconds ms) { slept += static_cast<int>(ms.count()); }
+
+struct Output
+{
+  bool native{false};
+  int blanks{0};
+  bool NativeDVOutputInUse() const { return native; }
+  void Hide() { ++blanks; m_DRM->active = false; }
+  void Show(bool) { m_DRM->active = true; }
+  void RelinkOffResult(bool) {}
+  void ResetOutputDepth() {}
+  void OutputLeftOff() {}
+  // (what turns the output off and on is the same everywhere: SetOutputUpAgain())
+  void SetOutputUpAgain(std::string_view, std::string_view)
+  {
+    Hide();
+    Show(true);
+  }
+  std::shared_ptr<CDRMAtomic> m_DRM = std::make_shared<CDRMAtomic>();
+  std::future<Reply> m_relinkRead, m_hdrLockRead, m_deepLockRead;
+  Probe m_relinkProbe;
+  std::optional<uint64_t> m_linkBpc;
+  Depth m_linkDepth;
+  //@@fields
+  //@@key
+  void Mode(uint64_t current = 10)
+  {
+    auto* connector = m_DRM->GetConnector();
+    struct { bool raises{false}; std::optional<uint64_t> maxBpc; } step;
+    bool setsHead = true;
+    enum class LinkContent { DV, SDR, HDR };
+    auto content = LinkContent::HDR;
+    const char* what = "HDR";
+    //@@cap
+    //@@arm
+  }
+  void Resend()
+  {
+    auto* connector = m_DRM->GetConnector();
+    auto drm = m_DRM;
+    //@@resend
+  }
+  //@@look
+  bool Start()
+  {
+    m_deepLockAt -= 3s;
+    LookForDeepLock();
+    return m_deepLockRead.valid();
+  }
+  void Answer(Reply r)
+  {
+    pending.set_value(r);
+    m_deepLockRead.wait();
+    LookForDeepLock();
+    pending=std::promise<Reply>{};
+    reply=pending.get_future();
+  }
+};
+
+int main()
+{
+  const Reply lost{0x03,0x03,"lost"}, good{0x0f,0x03,"ok"}, unknown{{},{},"unknown"};
+  int checks=0, failures=0;
+  auto check = [&](bool ok, const char* what) {
+    ++checks;
+    failures += !ok;
+    std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
+  };
+  for (const auto& r : {good,lost,unknown})
+  {
+    Output s;
+    s.Mode();
+    s.LookForDeepLock();
+    check(!s.m_deepLockRead.valid(), "initial settling time");
+    if (!s.Start()) return 2;
+    s.Answer(r);
+    const int expected = r.said == "lost";
+    check(s.blanks == expected && s.m_deepCapped.size() == unsigned(expected),
+          "only a current failed read can step down");
+  }
+  // What a display says that takes the resets of the scrambler for wrong characters, and one whose
+  // link to the TV is not up yet at the first read
+  {
+    const Reply whole{0x43,0x03,"whole",true}, setupLost{0x43,0x00,"setup lost",true};
+    for (const auto& r : {whole,setupLost,lost})
+    {
+      reads=0; slept=0;
+      Output s;
+      s.Mode();
+      if (!s.Start()) return 4;
+      s.Answer(r);
+      const bool down = r.said != "whole";
+      check(s.blanks == int(down) && s.m_deepCapped.size() == unsigned(down), "a link that arrives whole stays");
+      check(reads == (down ? 3 : 1) && slept == (down ? 1000 : 0), "read again before the step down");
+      check(std::abs(linesPerSecond - 296703000.0/5500) < 1e-6, "the lines of the mode");
+    }
+    for (const auto& r : {good,whole})
+    {
+      reads=0; slept=0;
+      firsts={lost,lost};
+      Output s;
+      s.Mode();
+      if (!s.Start()) return 5;
+      s.Answer(r);
+      check(s.blanks == 0 && s.m_deepCapped.empty() && reads == 3, "locked at the third read");
+    }
+    firsts.clear();
+  }
+  // Its counts of wrong characters
+  {
+    using namespace HDR_MORE_BITS;
+    using Bytes = std::array<uint8_t,7>;
+    const auto whole = [&](const Bytes& b, double lines)
+    { const auto w = WrongCharactersOf(b); return w && ArrivesWhole(*w, lines); };
+    const Bytes bar60{0x00,0x80,0x4d,0xa1,0x75,0xa0,0x7d}, bar24{0x00,0x80,0x46,0x8d,0xe0,0x8d,0x40};
+    const Bytes full{0xff,0xff,0xff,0xff,0xff,0xff,0x06}, none{0x00,0x80,0x00,0x80,0x00,0x80,0x80};
+    Bytes wrongSum = bar60; ++wrongSum[6];
+    const Bytes notValid{0x00,0x80,0x00,0x00,0x00,0x80,0x00};
+    const auto w = WrongCharactersOf(bar60);
+    check(w && w->count == std::array<unsigned int,3>{0,0x214d,0x2075} && w->valid[0] && w->valid[2], "the counts as read");
+    check(whole(bar60, 135000*0.126) && whole(bar24, 53946*0.126), "the bar of TCL beside an Intel laptop");
+    check(whole(none, 13500), "none");
+    check(!whole(full, 13500), "counters full");
+    check(!whole(bar60, 7000), "more than one for every other line");
+    check(!whole(notValid, 13500), "a channel without a count");
+    check(!whole(wrongSum, 17000) && !WrongCharactersOf(wrongSum), "a checksum that does not hold");
+    check(!whole(none, 0.0), "no lines");
+    const drmModeModeInfo mode;
+    check(std::abs(DEEP_LOCK::LinesPerSecond(&mode) - 53946) < 1 && DEEP_LOCK::LinesPerSecond<drmModeModeInfo>(nullptr) == 0.0, "lines in a second");
+  }
+  for (const bool change : {false,true})
+  {
+    for (const auto& r : {lost,good,unknown})
+    {
+      Output s;
+      s.Mode();
+      if (!s.Start()) return 3;
+      if (change) s.m_DRM->mode.clock = 297000;
+      s.Mode(12);
+      s.Answer(r);
+      check(s.blanks == 0 && s.m_deepCapped.empty(),
+            change ? "late answer for another mode" : "late answer for same mode");
+      s.LookForDeepLock();
+      check(!s.m_deepLockRead.valid(),"new check waits its own 2.5 s");
+      bool fresh = s.Start();
+      check(fresh, "new check still due after old answer");
+      if (fresh)
+      {
+        bool fail = r.said == "ok";
+        s.Answer(fail ? lost : good);
+        check(s.blanks == int(fail) && s.m_deepCapped.size() == unsigned(fail),
+              "only new answer sets depth");
+      }
+    }
+  }
+  {
+    Output s;
+    s.Mode();
+    if (!s.Start()) return 4;
+    s.native = true;
+    s.Answer(lost);
+    check(!s.blanks && s.m_deepCapped.empty(),"native transport during read");
+  }
+  {
+    Output s;
+    s.Mode();
+    s.native = true;
+    bool started=s.Start();
+    check(!started,"native transport before read");
+    if (started) s.Answer(good);
+  }
+  {
+    Output s;
+    s.Mode();
+    if (!s.Start()) return 5;
+    s.Mode(8);
+    s.Answer(lost);
+    check(!s.blanks && s.m_deepCapped.empty(),"new mode requested 8 bpc");
+  }
+  {
+    Output s;
+    s.Mode();
+    if (!s.Start()) return 6;
+    s.m_DRM->active = false;
+    s.Answer(lost);
+    check(!s.blanks && s.m_deepCapped.empty(),"off before answer");
+  }
+  {
+    Output s;
+    s.Mode();
+    if (!s.Start()) return 7;
+    s.Answer(lost);
+    s.m_DRM->port.name="HDMI-A-2";
+    s.Mode();
+    bool started=s.Start();
+    check(started,"the same timing on another connector is checked independently");
+    if (started) s.Answer(good);
+  }
+  {
+    Output s;
+    s.Mode();
+    if (!s.Start()) return 8;
+    s.Resend();
+    s.Answer(lost);
+    check(!s.blanks && s.m_deepCapped.empty(), "resend retires an old read");
+    s.LookForDeepLock();
+    check(!s.m_deepLockRead.valid(), "resend has its own settling time");
+    const bool started = s.Start();
+    check(started, "resend without a stored depth still needs a fresh answer");
+    if (started) s.Answer(good);
+  }
+  {
+    Output s;
+    s.Mode();
+    if (!s.Start()) return 9;
+    s.m_DRM->port.name="HDMI-A-2";
+    s.Answer(lost);
+    check(!s.blanks && s.m_deepCapped.empty(), "connector changed while waiting");
+  }
+  // Both clocks reach the deep color check. Exactly 340 MHz at 10 bpc does not.
+  check(!DEEP_LOCK::DeepGoesScrambled(272000) && DEEP_LOCK::DeepGoesScrambled(272001) &&
+            DEEP_LOCK::DeepGoesScrambled(340000) && !DEEP_LOCK::DeepGoesScrambled(340001),
+        "pixel clock limits in kHz");
+  for (uint32_t clock : {297000u, 296703u})
+  {
+    drmModeModeInfo slow, fast;
+    slow.clock = fast.clock = clock;
+    fast.hsync_start = 4016;
+    fast.hsync_end = 4104;
+    fast.htotal = 4400;
+    for (bool reverse : {false, true})
+    {
+      const auto& first = reverse ? fast : slow;
+      const auto& second = reverse ? slow : fast;
+      std::printf("2160p %u kHz, horizontal total %hu to %hu\n", clock, first.htotal, second.htotal);
+      Output s;
+      s.m_DRM->mode = first;
+      s.Mode();
+      if (!s.Start()) return 10;
+      s.Answer(lost);
+      check(s.blanks == 1 && s.m_linkBpc == 8 && s.m_deepCapped.size() == 1,
+            "failed timing goes to 8 bpc");
+      s.m_DRM->mode = second;
+      s.Mode();
+      bool started = s.Start();
+      check(started, "another rate at the same pixel clock gets its own check");
+      if (started) s.Answer(good);
+      s.m_DRM->mode = first;
+      s.m_DRM->mode.type = 8; // Preferred status can change without a timing change.
+      s.Mode();
+      started = s.Start();
+      check(!started && s.blanks == 1 && s.m_deepCapped.size() == 1,
+            "returning to the failed timing keeps the original cap");
+      if (started) s.Answer(good);
+
+      Output late;
+      late.m_DRM->mode = first;
+      late.Mode();
+      if (!late.Start()) return 11;
+      late.m_DRM->mode = second;
+      late.Answer(lost);
+      check(!late.blanks && late.m_deepCapped.empty(),
+            "a late failure at the same clock leaves the new timing alone");
+    }
+  }
+  enum class Change { HTOTAL, VTOTAL, INTERLACE };
+  for (auto field : {Change::HTOTAL, Change::VTOTAL, Change::INTERLACE})
+  {
+    Output s;
+    s.Mode();
+    if (!s.Start()) return 12;
+    auto& mode = s.m_DRM->mode;
+    if (field == Change::HTOTAL) ++mode.htotal;
+    if (field == Change::VTOTAL) ++mode.vtotal;
+    if (field == Change::INTERLACE) mode.flags |= 1u << 4; // Interlaced.
+    s.Answer(lost);
+    check(!s.blanks && s.m_deepCapped.empty(),
+          field == Change::HTOTAL ? "horizontal total changed" :
+          field == Change::VTOTAL ? "vertical total changed" : "scan flags changed");
+  }
+  std::printf("DEEP-READ %d checks %d failures\n",checks, failures);
+  return failures ? 1 : 0;
+}

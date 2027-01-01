@@ -38,6 +38,7 @@ window = read('windowing/gbm/WinSystemGbm.h')
 write('display_switch_winsystem.h', (
     between(window, '  void SwitchDisplay() override;\n', '  void TickDisplaySwitch();\n') +
     between(window, '  void StepDisplaySwitch();\n', ' m_switchLabelNext{};\n') +
+    between(window, '  std::vector<DRMOutput> SwitchOutputs(', '\n') +
     between(window, '  bool DisplaySwitching() const', '\n')).replace(' override;', ';'))
 
 player = read('cores/VideoPlayer/VideoPlayer.h')

@@ -33,6 +33,7 @@ types+=block((b/'dvbridge_upscale.c').read_text(),'const char *dvbridge_upscale_
 (d/'processing_method.inc').write_text(block(f,'void CWinSystemGbmGLESContext::VideoProcessing(','\n}'))
 (d/'processing_empty.inc').write_text(block(f,'      {"hades.video.scaling", ""},','      {"hades.video.sdrgamma", ""},'))
 (d/'processing_call.inc').write_text(block(f,'    PictureProcessing processing;','VideoProcessing(info, processing);'))
+(d/'picture_plus.inc').write_text(block(f,'    const bool hdr10Plus =',';'))
 (d/'picture_call.inc').write_text(block(f,'      if (checking && publishing.values)',
                                        'videoFps, processing, input.signal, modeHz, decision.get());'))
 (d/'picture_epoch.inc').write_text(block(f,'  if (detailsEpoch != m_detailsHomeEpoch)','\n  }'))
@@ -42,17 +43,25 @@ types+=block((b/'dvbridge_upscale.c').read_text(),'const char *dvbridge_upscale_
 (d/'menu_present.inc').write_text(block(f,'  if (m_sdrMenus && rendered &&','    m_sdrMenusCheck = true;'))
 m=(g/'WinSystemGbm.cpp').read_text()
 trial=block(m,'const char* TrialPatternOf(','\n}')+block(m,'struct TriedSetting\n','\n};')+block(m,'constexpr TriedSetting TRIED_SETTINGS[] = {','\n};')
+trial+=block(m,'constexpr uint32_t TRY_TWO_FORMS =',';')+block(m,'constexpr uint32_t TRY_TWO_RATES =',';')
+trial+=block(m,'std::vector<double> DVVideoRates(','\n}')
 trial+=block(m,'const TriedSetting& TriedSettingOf(','\n}')+block(m,'std::string DVTrialConverterKey(','\n}')
 trial+=''.join(block(m,head,'\n}') for head in (
     'DVBRIDGE::Rasters CWinSystemGbm::DVRasters() const','void CWinSystemGbm::SetDVConverterDisplay(',
     'void CWinSystemGbm::NoteDVTrial(bool native,',
     'CWinSystemGbm::DVTrialOutput CWinSystemGbm::DVTrialOutputNow()','DV_TRIAL::End CWinSystemGbm::RunDVTrial(',
-    'void CWinSystemGbm::TestDVConverter()','bool CWinSystemGbm::DVTrialKept(','bool CWinSystemGbm::KeepDVTrial(',
-    'bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way way) const',
+    'void CWinSystemGbm::TestDVConverter()','DV_TRIAL::Way CWinSystemGbm::DVTrialKept(','bool CWinSystemGbm::KeepDVTrial(',
+    'DV_TRIAL::Way CWinSystemGbm::TriedWay(DV_TRIAL::Way way) const',
     'void CWinSystemGbm::TriedSettingChanged(const std::string& setting, bool on)',
     'void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)','bool CWinSystemGbm::HDR10PlusOnRequest(',
     'bool CWinSystemGbm::HDR10PlusSends(','bool CWinSystemGbm::SupportsHdr10PlusDpChoice() const',
+    'std::vector<DV_TRIAL::Way> CWinSystemGbm::DVDisplayWays() const',
     'bool CWinSystemGbm::SupportsDVTryDisplayChoice() const','CWinSystemGbm::DVDisplayInfo() const',
+    'bool CWinSystemGbm::SupportsDVTryStandardChoice() const',
+    'std::vector<DV_TRIAL::Way> CWinSystemGbm::DVStandardWays() const','float CWinSystemGbm::VideoModeRate(',
+    'bool CWinSystemGbm::DVStandardAside(','void CWinSystemGbm::DVVideoRate(','void CWinSystemGbm::DVMenusRate()',
+    'bool CWinSystemGbm::DVTrialRateTaken(','bool CWinSystemGbm::AwaitDVTrialOver(',
+    'bool CWinSystemGbm::DVStandardOffered() const',
     'void CWinSystemGbm::OfferDVDisplayReport('))
 trial=trial.replace('\nCWinSystemGbm::DVDisplayInfo() const','\nstd::shared_ptr<const KODI::UTILS::CDisplayInfo> CWinSystemGbm::DVDisplayInfo() const')
 trial=trial.replace('#ifdef HAVE_DVBRIDGE\n','').replace('#endif\n','').replace('const std::vector<uint8_t>& edid','const std::string& edid')
@@ -68,6 +77,14 @@ frame=block(f,'        if (presented && !m_dvSignalling)','          m_dvSignall
 (d/'HDR10PlusOutput.h').write_text((g/'HDR10PlusOutput.h').read_text())
 c=(b/'dvbridge_render.c').read_text()
 (d/'cache_types.inc').write_text(types[:types.index('enum dvbridge_upscale_method')]+sdr)
+# The passes and controls reported with the pixels, without a GL context.
+trims=(b/'dvbridge_trims.h').read_text()
+levels=block((b/'dvbridge_core.h').read_text(),'struct dvbridge_level1 {','\n};')
+levels+=''.join(block(trims,head,'\n};') for head in
+                ('struct dvbridge_trim {','enum dvbridge_trim_color {','struct dvbridge_trim_variables {'))
+levels+=block(c,'struct trim_pass {','\n};')+block(c,'static unsigned mapped_levels(', '\n}')
+levels+=block(c,'unsigned dvbridge_render_ll_levels(', '\n}')
+(d/'cache_levels.inc').write_text(levels)
 (d/'cache_get.inc').write_text(block(c,'const struct dvbridge_picture_info *dvbridge_render_picture_info(', '\n}'))
 (d/'cache_write.inc').write_text(block(c[c.index('/* Keep the processing with the pixels'):], '        if (kept < 0)', '            r->hdr10_shown = into;'))
 
@@ -78,12 +95,14 @@ reader=''.join(block(di,head,'\n}') for head in (
     'DolbyVideoBlock ScanDolbyVideo(', 'int HfEeodbCount(', 'std::string DolbyBlockKind(', 'std::string Hex(',
     'unsigned int KODI::UTILS::EdidBaseBlockCopy(', 'unsigned int KODI::UTILS::EdidMissingBlocks(',
     'std::string KODI::UTILS::EdidShapeOf('))
+reader+=block(di,'double KODI::UTILS::PqLevelToNits(unsigned int level)', '\n}')
 reader+='CDisplayInfo::CDisplayInfo(const std::vector<uint8_t>& edid)\n{\n'
 reader+=block(di,'  m_dolbyVideo = ScanDolbyVideo(edid);','  m_edid = edid;')+'}\n'
 (d/'dolby_reader.inc').write_text(reader)
 (d/'DVDisplaySignal.h').write_text((g/'DVDisplaySignal.h').read_text())
-(d/'dolby_declared.inc').write_text(block(f,'  const KODI::UTILS::DolbyVideoBlock& dv = display->GetDolbyVideoBlock();',
-                                         '    keys["hades.tv.dvversion"] = std::to_string(dv.version);\n  }'))
+start=f.index('  const KODI::UTILS::DolbyVideoBlock& dv = display->GetDolbyVideoBlock();')
+end=f.index('  const KODI::UTILS::HdmiForumSink& forum = display->GetHdmiForumSink();', start)
+(d/'dolby_declared.inc').write_text(f[start:end])
 after_menu=f.index(';', f.index('  const std::string menus = !DVMenusSetting()'))+1
 info=f.index('  std::map<std::string, std::string> info{',after_menu)
 props=f[after_menu:info]+'  return {\n'+block(f[info:],'      {"hades.dv.reason",','},')

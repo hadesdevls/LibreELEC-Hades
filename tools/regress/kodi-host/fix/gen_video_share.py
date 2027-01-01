@@ -30,7 +30,8 @@ def message(init):
     # Use the no-argument return path. Explicit folder activation stays in Kodi.
     head = part(init, "bool CGUIMediaWindow::OnMessage(", "  case GUI_MSG_CLICKED:")
     begin = part(init, "  case GUI_MSG_WINDOW_INIT:", "      if (m_vecItems->GetPath() == ")
-    late = part(init, "      if (message.GetParam2() == PLUGIN_REFRESH_DELAY)", "\n}\n")
+    late = part(init[init.index(begin):],
+                "      if (g_application.IsStopping())", "\n}\n")
     return head + begin + late + "\n}\n"
 
 
@@ -60,6 +61,8 @@ def update(code):
 def generate():
     fixture = Path(__file__).with_name("video_share_test.cpp").read_text()
     bits = {
+        "opening": part((root / "windows/GUIMediaWindow.h").read_text(),
+                        "  int64_t m_mediaOpening", "  std::unique_ptr<CGUIViewState>"),
         "revision": part((root / "PasswordManager.h").read_text(), "  struct SmbVideoAccount;", "\n\nprivate:"),
         "account": part(account, "struct CPasswordManager::SmbVideoAccount", "bool CPasswordManager::IsURLSupported(") +
                    body(account, "void CPasswordManager::Clear()") +

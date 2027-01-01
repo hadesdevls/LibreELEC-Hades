@@ -6,7 +6,7 @@
  *    named, on DisplayPort only the tunnel of AMD behind a passive adaptor that says HDMI;
  *  - what the boot menus say ("internal-disks option NAME": its first line and its exit status), and what the setting then
  *    shows: what a person chose, and where nobody did, what the card does by itself (HADES_BOOT_OPTION_DEFAULT: the Dolby
- *    Vision tunnel is on by itself on a Radeon RX 400 or RX 500 and off on a Vega), never the other way round;
+ *    Vision tunnel is on by itself on a Radeon RX 400, RX 500 or Vega), never the other way round;
  *  - what is asked of the program: a choice is written as such, also where it is what the card does by itself;
  *  - what a change came to, and the message that says it;
  *  - (3.0.1) the questions about HDR over the HDMI port of Intel graphics (windowing/gbm/drm/HdrPacketAsk.h): when each
@@ -130,8 +130,8 @@ int main()
   }
 
   // what the card does by itself: only "on" is on (no property, or a word not known: off)
-  Check(BO::ByItself("on"), "a Radeon RX 400 or RX 500 has it by itself");
-  Check(!BO::ByItself("off") && !BO::ByItself("") && !BO::ByItself("On ") && !BO::ByItself("yes"), "a Vega, and Intel, do not");
+  Check(BO::ByItself("on"), "a Radeon RX 400, RX 500 or Vega has it by itself");
+  Check(!BO::ByItself("off") && !BO::ByItself("") && !BO::ByItself("On ") && !BO::ByItself("yes"), "a kernel that says no, or Intel, which says nothing, do not");
   // what the setting shows
   Check(BO::ShownOn(State::DEFAULT, true), "nobody chose, a card that has it by itself: on");
   Check(!BO::ShownOn(State::DEFAULT, false), "nobody chose, a card that does not: off");

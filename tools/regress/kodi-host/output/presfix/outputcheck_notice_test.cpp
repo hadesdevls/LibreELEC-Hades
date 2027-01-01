@@ -64,7 +64,7 @@ int main()
   const std::string notice = RefusalNotice(report, "2026-12-02 22:30:31 UTC");
   Check(Has(notice, "native Dolby Vision is not used on HDMI-A-1"), "it names the output: " + notice);
   Check(Has(notice, "Dolby Vision plays converted to HDR10"), "it says what happens instead");
-  Check(Has(notice, "\"Check the Dolby Vision output\" (LibreELEC settings > System > Check this setup)"),
+  Check(Has(notice, "\"Check the Dolby Vision output\" (LibreELEC settings > System > Check picture and sound)"),
         "it names the check and where it is made");
   Check(Has(notice, "made 2026-12-02 22:30:31 UTC"), "it says when the check was made");
   Check(Has(notice, "said not-exact (unstable,transformed;"), "it says what the check found");

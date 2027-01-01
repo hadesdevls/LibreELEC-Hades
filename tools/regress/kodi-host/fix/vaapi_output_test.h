@@ -25,7 +25,7 @@ constexpr int VA_FOURCC_Y210 = MKTAG('Y', '2', '1', '0');
 constexpr unsigned DVP_FLAG_TOP_FIELD_FIRST = 1;
 constexpr unsigned DVP_FLAG_REPEAT_TOP_FIELD = 2;
 constexpr unsigned DVP_FLAG_INTERLACED = 4;
-constexpr int LOGERROR = 1, LOGINFO = 2;
+constexpr int LOGERROR = 1, LOGINFO = 2, LOGWARNING = 3;
 constexpr int DVD_NOPTS_VALUE = -1;
 using VASurfaceID = unsigned;
 using VAStatus = int;
@@ -43,6 +43,7 @@ struct VideoPicture
   unsigned colorBits = 8;
   AVPixelFormat pixelFormat = AV_PIX_FMT_NV12;
   unsigned iFlags = 0;
+  double pts = 0;
   int iWidth = 0, iHeight = 0, dts = 0;
   void SetParams(const VideoPicture& other) { *this = other; }
 };
@@ -63,6 +64,7 @@ struct CVaapiConfig
   int profile = 0;
   int pixelFormat = VA_FOURCC_NV12;
   int vidWidth = 1920, vidHeight = 1080, dpy = 0;
+  bool missingPictures = false;
 };
 
 struct CSkipPostproc : CPostproc
@@ -77,7 +79,7 @@ struct CVppPostproc : CPostproc
 {
   CVaapiConfig m_config;
   int m_targetFourcc{}, m_fallbackFourcc{};
-  int m_forwardRefs{}, m_backwardRefs{}, m_currentIdx{}, m_frameCount{};
+  int m_forwardRefs{}, m_backwardRefs{}, m_nextUntried{}, m_frameCount{};
   EINTERLACEMETHOD m_vppMethod{};
   struct Pool
   {
@@ -91,7 +93,7 @@ struct CVppPostproc : CPostproc
   bool PreInit(CVaapiConfig&, SDiMethods*);
   bool Init(EINTERLACEMETHOD);
   bool OpenFallback();
-  bool Handoff(CVaapiProcessedPicture&, unsigned);
+  TailResult Handoff(CVaapiProcessedPicture&, unsigned);
   bool OpenTarget(int target, SDiMethods*)
   {
     opened.push_back(target);
@@ -130,6 +132,8 @@ struct COutput
   CVaapiConfig m_config;
   Pool* m_bufferPool;
   SurfaceSyncErrors m_outputSync{};
+  unsigned int m_missingInRow = 0;
+  bool m_missingTold = false;
   CVaapiRenderPicture* ProcessPicture(CVaapiProcessedPicture&);
   void ReleaseProcessedPicture(CVaapiProcessedPicture&);
   void ProcessReturnPicture(CVaapiRenderPicture*);
@@ -186,7 +190,8 @@ void CheckSurfaces()
       frame.DVDPic.colorBits = sample.depth;
       frame.DVDPic.pixelFormat = sample.pixelFormat;
       frame.DVDPic.iFlags = DVP_FLAG_INTERLACED;
-      Need(vpp.Handoff(frame, 12), "processor hands off a completed picture");
+      Need(vpp.Handoff(frame, 12) == TailResult::PICTURE,
+           "processor hands off a completed picture");
       Pool pool;
       COutput output{config, &pool};
       auto* render = output.ProcessPicture(frame);

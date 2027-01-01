@@ -101,6 +101,10 @@ def main():
     elif go == 'slow':
         xbmc.sleep(12000)
         films('Slow film', 3)
+    elif go == 'soon':
+        for _ in range(20):
+            time.sleep(0.1)
+        films('Soon', 3)
     elif go == 'stuck':
         # As a request without a time limit does, it does not see that Kodi wants it to end.
         time.sleep(240)

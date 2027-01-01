@@ -4,7 +4,7 @@ Date: Thu, 24 Dec 2026 09:01:50 +0000
 Subject: [PATCH] windowing/gbm: no second mode set on repeat HDR10+ where CTA
  VIC is kept
 
-dffcca5eb298 sets the mode again where HDR10+ starts in the middle of a
+216f3b2e7efa sets the mode again where HDR10+ starts in the middle of a
 video on i915 and xe at a mode they name by an HDMI VIC. Going from
 HDR10+ to HDR10 and back to HDR10+ in the same video then set the mode a
 second time, although the AVI InfoFrame still names the mode by its CTA
@@ -33,7 +33,7 @@ Tested on the host: dvplus_midvideo_test with the sequence (34 checks:
 HDR10 at the start, the mode again for HDR10+, HDR10, HDR10+ again with
 no mode set; a mode set without HDR10+, another mode, a hot-plug,
 another CRTC, a lost device, no CRTC; NVIDIA and amdgpu). It does not
-build against dffcca5eb298's header, and four mutations make it fail
+build against 216f3b2e7efa's header, and four mutations make it fail
 (the kept CTA VIC ignored, a mode set ignored, the mode ignored, a loss
 ignored). Syntax: the sources that the build compiles with these files.
 Not run on a GPU.
@@ -135,10 +135,10 @@ index c5952570763f89dbef9a0bdfb9f82ab11be454e8..d68a985f7d730719d10db352dac58f17
  } // namespace WINDOWING
  } // namespace KODI
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index 28397a9e0448cc2ad1bc1695d977fc084641ce23..3c06969d63477210bc5ccd2dd68d8cf389b6bd9b 100644
+index 7b9dea96907da9624a82162205bb11e7750d549e..cd8e7caed37d7645500837ba1385f07add966949 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -3028,12 +3028,16 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+@@ -3028,6 +3028,9 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
    StageHdmiVrrOff();
    // Hades: ... and Kodi's limited range asked of the driver, in a commit with a mode set (CRgbRange)
    StageRgbRange();
@@ -146,8 +146,9 @@ index 28397a9e0448cc2ad1bc1695d977fc084641ce23..3c06969d63477210bc5ccd2dd68d8cf3
 +  const auto atomicForCta = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
 +  const bool mayModeset = !atomicForCta || atomicForCta->ModesetPending() || m_dispReset;
    m_DRM->FlipPage(bo, rendered, videoLayer, async);
-   // Hades: a change of mode that the driver kept refusing was given up (CModesetRetry)
-   if (m_DRM->TakeModesetGivenUp())
+ 
+   // the commit switched its video plane off
+@@ -3038,6 +3041,7 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
      AnnounceModesetGivenUp();
    // Hades: whether the driver took the HDR10+ metadata that the request carried
    HDR10PlusCommitted();
@@ -155,7 +156,7 @@ index 28397a9e0448cc2ad1bc1695d977fc084641ce23..3c06969d63477210bc5ccd2dd68d8cf3
    HdmiVrrOffCommitted();
    RgbRangeCommitted();
    // ... and the commit that a hold of the change of mode released, if any, went out
-@@ -3097,6 +3101,8 @@ bool CWinSystemGbm::Hide()
+@@ -3116,6 +3120,8 @@ bool CWinSystemGbm::Hide()
      TellModeHoldEnd();
    AnnounceHeldModeChange(false);
  #endif
@@ -164,7 +165,7 @@ index 28397a9e0448cc2ad1bc1695d977fc084641ce23..3c06969d63477210bc5ccd2dd68d8cf3
    bool ret = m_DRM->SetActive(false);
    FlipPage(false, false, false);
  #ifdef HAVE_DVBRIDGE
-@@ -3151,6 +3157,7 @@ void CWinSystemGbm::OnLostDevice()
+@@ -3170,6 +3176,7 @@ void CWinSystemGbm::OnLostDevice()
    }
    CLog::Log(LOGDEBUG, "{} - notify display change event", __FUNCTION__);
    m_dispReset = true;
@@ -172,7 +173,7 @@ index 28397a9e0448cc2ad1bc1695d977fc084641ce23..3c06969d63477210bc5ccd2dd68d8cf3
  
    std::unique_lock lock(m_resourceSection);
    std::vector<IDispResource*> resources = m_resources;
-@@ -3959,7 +3966,7 @@ CDVPlusModeStart::MidVideo CWinSystemGbm::HDR10PlusStartMidVideo(std::string& wh
+@@ -3978,7 +3985,7 @@ CDVPlusModeStart::MidVideo CWinSystemGbm::HDR10PlusStartMidVideo(std::string& wh
        StringUtils::Format("{} at {}x{} {:.3f} Hz", driver, mode->hdisplay, mode->vdisplay, refresh);
    const CDVPlusModeStart::MidVideo how = CDVPlusModeStart::ForMidVideo(
        CDVPlusModeStart::NeededFor(driver, mode->hdisplay, mode->vdisplay, refresh),
@@ -181,7 +182,7 @@ index 28397a9e0448cc2ad1bc1695d977fc084641ce23..3c06969d63477210bc5ccd2dd68d8cf3
    if (how == CDVPlusModeStart::MidVideo::MODE_AGAIN)
    {
      m_hdr10Plus.NewVideo();
-@@ -3971,6 +3978,24 @@ CDVPlusModeStart::MidVideo CWinSystemGbm::HDR10PlusStartMidVideo(std::string& wh
+@@ -3990,6 +3997,24 @@ CDVPlusModeStart::MidVideo CWinSystemGbm::HDR10PlusStartMidVideo(std::string& wh
    return how;
  }
  
@@ -207,10 +208,10 @@ index 28397a9e0448cc2ad1bc1695d977fc084641ce23..3c06969d63477210bc5ccd2dd68d8cf3
  {
    CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index 1eb951ec3e1bf0ea593d435f145920db70d58822..55ce2c91957d2b592f8c5750f27a5b7f6eb922a9 100644
+index 06ff77737b9af778f4ed652aed75d55ed975b9ee..bac82348dc402ae05efb3dd6cf98d859bd7f8e56 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
-@@ -344,6 +344,8 @@ protected:
+@@ -351,6 +351,8 @@ protected:
     * \param what for the log: the driver, the mode and its rate
     */
    CDVPlusModeStart::MidVideo HDR10PlusStartMidVideo(std::string& what);
@@ -219,7 +220,7 @@ index 1eb951ec3e1bf0ea593d435f145920db70d58822..55ce2c91957d2b592f8c5750f27a5b7f
    //! Hades: nvidia-drm puts the CTA VIC of the mode on the screen in the AVI InfoFrame at the first
    //! HDR10+ frame, for this display (CDVPlusModeStart::NeededForNvidia())
    bool HDR10PlusChangesAviAfterMode() const;
-@@ -800,6 +802,9 @@ private:
+@@ -810,6 +812,9 @@ private:
    //! Hades: HDR10+ (SetHDR10Plus()): what is queued, and the blobs of the last payloads, kept
    //! while a request that falls back may still name them
    CHDR10PlusOutput m_hdr10Plus;

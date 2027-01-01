@@ -1,0 +1,2976 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:10:49 +0000
+Subject: [PATCH] Audio: a receiver on an output that is dark can be chosen
+
+An HDMI output with no picture has no sound either, and a receiver on it
+was not in the list. It is listed by its name, and its output is lit
+when it is chosen.
+---
+ .../resources/strings.po                      |  26 +-
+ .../resource.language.en_gb/strings.po        |   2 +-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  75 +++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  14 +
+ .../Engines/ActiveAE/ActiveAEFollowDisplay.h  |  36 ++
+ .../Engines/ActiveAE/ActiveAESettings.cpp     | 102 ++++++
+ .../Engines/ActiveAE/ActiveAESettings.h       |  19 ++
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  39 +++
+ .../Engines/ActiveAE/ActiveAESink.h           |  10 +
+ .../Sinks/test/TestActiveAEFollowDisplay.cpp  |  39 +++
+ xbmc/settings/lib/Setting.cpp                 |  16 +
+ xbmc/settings/lib/Setting.h                   |   9 +
+ xbmc/utils/CMakeLists.txt                     |   1 +
+ xbmc/utils/SoundDisplays.h                    | 270 +++++++++++++++
+ xbmc/windowing/gbm/CMakeLists.txt             |   8 +-
+ xbmc/windowing/gbm/SecondOutput.cpp           | 194 ++++++++---
+ xbmc/windowing/gbm/SecondOutput.h             |  24 ++
+ xbmc/windowing/gbm/SecondScreen.h             |   2 +
+ xbmc/windowing/gbm/SoundLight.cpp             | 222 ++++++++++++
+ xbmc/windowing/gbm/SoundLight.h               | 132 +++++++
+ xbmc/windowing/gbm/SoundLightPlan.h           | 161 +++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |   3 +
+ xbmc/windowing/gbm/WinSystemGbm.h             |  14 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   3 +-
+ .../gbm/WinSystemGbmSecondScreen.cpp          |   3 +-
+ xbmc/windowing/gbm/WinSystemGbmSoundLight.cpp | 227 ++++++++++++
+ xbmc/windowing/gbm/drm/CMakeLists.txt         |   1 +
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  64 +---
+ xbmc/windowing/gbm/drm/DRMAtomic.h            |   8 -
+ xbmc/windowing/gbm/drm/DRMBlackPicture.h      |  88 +++++
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp    |   5 +
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.h      |   8 +
+ xbmc/windowing/gbm/drm/DRMSoundOutputs.h      |   2 +
+ xbmc/windowing/gbm/drm/DRMUtils.cpp           | 322 ++++++++++++++++--
+ xbmc/windowing/gbm/drm/DRMUtils.h             |  67 ++++
+ 35 files changed, 2071 insertions(+), 145 deletions(-)
+ create mode 100644 xbmc/utils/SoundDisplays.h
+ create mode 100644 xbmc/windowing/gbm/SoundLight.cpp
+ create mode 100644 xbmc/windowing/gbm/SoundLight.h
+ create mode 100644 xbmc/windowing/gbm/SoundLightPlan.h
+ create mode 100644 xbmc/windowing/gbm/WinSystemGbmSoundLight.cpp
+ create mode 100644 xbmc/windowing/gbm/drm/DRMBlackPicture.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 25f439693405eb1e37d8abe88fe506231a0f0e48..fb6e597a2e9b0bb113f72a3edd2dd94e8ada27ea 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -28671,7 +28671,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadeslightforsound"; translated in Estuary (#52953)
+ msgctxt "#61853"
+-msgid "The audio output chosen above keeps its sound while its device is there, also on another output than the picture, such as an AV receiver on its own HDMI output: that output is kept on, black, for its sound. Otherwise Hades lights only the display that shows the picture (System > Display > Monitor), and the sound goes to the audio output of that display, whatever number that output has today. Turn this on to keep the chosen output, and its display on, also while its device is off or not there: if it was off, it comes on with the next video that changes the display mode. Off by default."
++msgid "Keeps using the audio output chosen above, and keeps its display on, even while its device is off or disconnected; if the device was off, the output comes on again as soon as the device does. Without this, the chosen output is used while its device is connected, even if the picture goes to another output, such as an AV receiver on its own HDMI output: that output stays on, with a black picture, for the sound. If the device is not connected, Hades turns on only the display that shows the picture (System > Display > Monitor), and the sound goes to the audio output of that display, whichever number it has at the time. Off by default."
+ msgstr ""
+ 
+ #. Hades: value of "Dolby Vision output (this video)" (#59820) and "HDR output (this video)" (#61942): the video goes out as SDR, without HDR signalling, on a display that takes HDR; translated in Estuary (#53940)
+@@ -32393,6 +32393,30 @@ msgctxt "#66269"
+ msgid "For a display behind a DisplayPort to HDMI adapter, whether a cable or one inside the PC (a Mac mini, some mini PCs), that shows 30 and 60 Hz well but scrambles 24, 25 or 50 Hz.[CR]Off (the default): every mode is sent as the display announces it.[CR]On: those rates are sent with the same picture and the same frames per second, but with shorter lines, which these adapters accept. It applies from the next video or change of mode. Native Dolby Vision is always sent as announced.[CR]If the display shows nothing with this on, turn it off."
+ msgstr ""
+ 
++#. Hades (3.1): an entry of the lists "Audio output device" and "Passthrough output device": a display or receiver that is connected and whose graphics output is off. {0} is its name and socket ("DENON-AVR, HDMI")
++#: xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++msgctxt "#66270"
++msgid "{0} (output off, turns on when you choose it)"
++msgstr ""
++
++#. Hades (3.1): notification: the output of the display or receiver {0} is being turned on, as it was chosen for the sound
++#: xbmc/windowing/gbm/WinSystemGbmSoundLight.cpp
++msgctxt "#66271"
++msgid "Turning on {0} for the sound"
++msgstr ""
++
++#. Hades (3.1): notification: the display or receiver {0} was chosen for the sound while a video in native Dolby Vision plays, which nothing interrupts
++#: xbmc/windowing/gbm/WinSystemGbmSoundLight.cpp
++msgctxt "#66272"
++msgid "The sound goes to {0} when this video ends"
++msgstr ""
++
++#. Hades (3.1): notification: the display or receiver {0} was chosen for the sound, and its output could not be turned on, or brought no sound output
++#: xbmc/windowing/gbm/WinSystemGbmSoundLight.cpp
++msgctxt "#66273"
++msgid "{0} cannot be used for the sound now. The sound stays where it was."
++msgstr ""
++
+ #. Hades (3.1): asked over the first SDR video that goes out in Dolby Vision by itself; its title is #60430; {0}: 15
+ #: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+ msgctxt "#66280"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 253f0091a59c8e018311f9d37109cf7d10d628f1..bdc9b0650f4da66b7a10a5a8c68fb7d1a25b6402 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4423,7 +4423,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadeslightforsound" (core #61853)
+ msgctxt "#52953"
+-msgid "The audio output chosen above keeps its sound while its device is there, also on another output than the picture, such as an AV receiver on its own HDMI output: that output is kept on, black, for its sound. Otherwise Hades lights only the display that shows the picture (System > Display > Monitor), and the sound goes to the audio output of that display, whatever number that output has today. Turn this on to keep the chosen output, and its display on, also while its device is off or not there: if it was off, it comes on with the next video that changes the display mode. Off by default."
++msgid "Keeps using the audio output chosen above, and keeps its display on, even while its device is off or disconnected; if the device was off, the output comes on again as soon as the device does. Without this, the chosen output is used while its device is connected, even if the picture goes to another output, such as an AV receiver on its own HDMI output: that output stays on, with a black picture, for the sound. If the device is not connected, Hades turns on only the display that shows the picture (System > Display > Monitor), and the sound goes to the audio output of that display, whichever number it has at the time. Off by default."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index ea0fb8bb6aace602affc3c3098c37e21cffcdf82..93df2690fe5285ae8d8dd6771b4e481cf5503094 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -35,6 +35,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/DisplayIdentity.h"
++#include "utils/SoundDisplays.h"
+ #include "utils/SoundOutputs.h"
+ #include "utils/StringUtils.h"
+ #include "utils/TimeUtils.h"
+@@ -6534,6 +6535,70 @@ void CActiveAE::ChooseOutputsForTheDisplay()
+ 
+     if (!output.empty() && output != value)
+       CActiveAESettings::SetAutomaticOutput(id, automaticId, output);
++
++    // Hades: a display without sound (a projector), and the user chose a receiver on an output of its
++    // own for the sound: what is passed through goes there too, as nothing else takes it
++    if (passthrough && output.empty() &&
++        (found == INTERNAL::DisplayOutputFound::NOT_THIS_DISPLAY ||
++         found == INTERNAL::DisplayOutputFound::SEVERAL))
++    {
++      const std::string audio = settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE);
++      if (!INTERNAL::ChosenByUser(
++              audio, settings->GetString(CSettings::SETTING_AUDIOOUTPUT_HADESAUTODEVICE)))
++        continue;
++      const std::string same = m_sink.PassthroughOf(audio);
++      if (same.empty() || same == value)
++        continue;
++      CLog::Log(LOGINFO,
++                "ActiveAE - the passthrough output is '{}' too, the audio output that was chosen in "
++                "the settings: none has been chosen for passthrough, and the display that Kodi uses "
++                "has no audio output of its own that is known",
++                same);
++      CActiveAESettings::SetAutomaticOutput(id, automaticId, same);
++    }
++  }
++}
++
++std::vector<KODI::UTILS::DisplayIdentity> CActiveAE::DisplaysWithSound() const
++{
++  std::vector<KODI::UTILS::DisplayIdentity> displays;
++  for (const auto& [key, info] : m_sink.ListedOutputs())
++    if (info.m_display == CAEDeviceInfo::Display::PRESENT && info.m_displayIdentity.Known())
++      displays.push_back(info.m_displayIdentity);
++  return displays;
++}
++
++std::vector<std::string> CActiveAE::OutputsWithDisplay(
++    const KODI::UTILS::DisplayIdentity& display) const
++{
++  std::vector<std::string> outputs;
++  for (const auto& [key, info] : m_sink.ListedOutputs())
++    if (info.m_display == CAEDeviceInfo::Display::PRESENT &&
++        KODI::UTILS::SameDisplay(display, info.m_displayIdentity))
++      outputs.push_back(key);
++  return outputs;
++}
++
++void CActiveAE::TakeLitOutputs()
++{
++  for (const KODI::UTILS::SoundRequest& asked : KODI::UTILS::CSoundDisplays::Asked())
++  {
++    KODI::UTILS::DisplayIdentity display;
++    const auto [key, device] =
++        m_sink.OutputWithDisplay(asked.identity, asked.passthrough, asked.before, display);
++    // (it may have been answered, or something else chosen, since)
++    if (device.empty() || !KODI::UTILS::CSoundDisplays::End(asked.number))
++      continue;
++    INTERNAL::RememberedDisplay remembered{key, display};
++    remembered.identity.output.clear();
++    remembered.chosen = true;
++    CLog::Log(LOGINFO,
++              "ActiveAE - the {} output is '{}' now: the display that was chosen for it, {}, has its "
++              "sound output, as its graphics output ({} {}) is on",
++              asked.passthrough ? "passthrough" : "audio", device, display.Describe(), asked.node,
++              asked.output);
++    CActiveAESettings::SetChosenOutput(asked.passthrough, device,
++                                       INTERNAL::RememberedText(remembered));
+   }
+ }
+ 
+@@ -6602,8 +6667,10 @@ void CActiveAE::RememberDisplays()
+     const char* automaticId = passthrough
+                                   ? CSettings::SETTING_AUDIOOUTPUT_HADESAUTOPASSTHROUGHDEVICE
+                                   : CSettings::SETTING_AUDIOOUTPUT_HADESAUTODEVICE;
+-    remembered.chosen =
+-        kept && INTERNAL::ChosenByUser(settings->GetString(id), settings->GetString(automaticId));
++    // (Hades: ... unless the user chose it in this run: KeptAsChosen())
++    remembered.chosen = INTERNAL::KeptAsChosen(
++        INTERNAL::ChosenByUser(settings->GetString(id), settings->GetString(automaticId)),
++        kept.has_value(), m_userChose[passthrough ? 1 : 0].load());
+     settings->SetString(rememberedId, INTERNAL::RememberedText(remembered));
+     settings->Save();
+     CLog::Log(LOGINFO,
+@@ -6774,6 +6841,8 @@ void CActiveAE::LoadSettings()
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
++  // Hades: what the user chose while its graphics output was off, once it has its sound output
++  TakeLitOutputs();
+   // Hades: a device setting that the user has not chosen takes the output of the display first
+   ChooseOutputsForTheDisplay();
+   // Hades: ... and the display of each setting is kept (INTERNAL::OutputForDisplayInUse())
+@@ -7752,6 +7821,8 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
+   const std::string currentDevice = m_openedDevice;
+ 
+   m_sink.EnumerateSinkList(true, driver);
++  // Hades: a display that was chosen for the sound while its graphics output was off, and has it now
++  TakeLitOutputs();
+   // Hades: a setting that the user has not chosen takes the output of the display first (a TV
+   // turned on after Kodi started: its output appears with a display now)
+   ChooseOutputsForTheDisplay();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 06d4684ebcfe8692e82982b314865a127491856e..ee2a4324a7d63ba182abde33e50dec2ba70f0c0c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -437,6 +437,13 @@ public:
+   //! Hades: the output of the display that Kodi uses (INTERNAL::OutputOfTheDisplay()), for the
+   //! list of the settings; empty when there is none
+   std::string OutputOfTheDisplay(bool passthrough);
++  //! Hades: the display of each sound output that has one now, by its ELD. Any thread
++  std::vector<KODI::UTILS::DisplayIdentity> DisplaysWithSound() const;
++  //! Hades: ... and the sound outputs ("driver:name") that have a display of that model now
++  std::vector<std::string> OutputsWithDisplay(const KODI::UTILS::DisplayIdentity& display) const;
++  //! Hades: the user changed a device setting in this run: the output in it is the user's own choice
++  //! also where nothing was kept of that setting before (RememberDisplays())
++  void UserChoseOutput(bool passthrough) { m_userChose[passthrough ? 1 : 0].store(true); }
+   bool SupportsRaw(AEAudioFormat &format) override;
+   bool SupportsSilenceTimeout() override;
+   bool UsesDtsCoreFallback() override;
+@@ -517,6 +524,12 @@ protected:
+   //! was chosen with (INTERNAL::RememberedDisplay), kept in a setting of its own the first time the
+   //! output has a display (again after the user chooses another output); logged when kept
+   void RememberDisplays();
++  /*!
++   * \brief Hades: the displays that the user chose for the sound while their graphics output was off
++   *        (CActiveAESettings::TakesChoice()): once ALSA has the sound output of one, it is put in its
++   *        setting, as the user's own choice. Before RememberDisplays(), with the outputs as listed now.
++   */
++  void TakeLitOutputs();
+   //! Hades: the displays that the output of a device setting is decided by
+   //! (INTERNAL::OutputForDisplayInUse()): the one remembered for that value of the setting, the
+   //! one Kodi shows its picture on, and the expert setting that lights another one for its sound
+@@ -755,6 +768,7 @@ protected:
+   //! FollowDisplay()), empty while they are
+   std::string m_inPlaceOfDevice;
+   std::string m_inPlaceOfPassthroughDevice;
++  std::atomic<bool> m_userChose[2]{}; //!< Hades: UserChoseOutput()
+   //! What ChooseOutputsForTheDisplay() last logged for each of the two settings
+   std::string m_displayOutputTold[2];
+   //! Hades: what FollowDisplay() last logged of an output kept for the user's own device
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h
+index 869176cb81393a4bd2122a7ed79d2c90f10f2d8c..2094f6ead667a7533119596fd4cbb5ca6490b88b 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h
+@@ -402,6 +402,42 @@ inline int OnlyOutputWith(const std::vector<FollowCandidate>& outputs,
+   return found;
+ }
+ 
++/*!
++ * \brief Hades: the output that came with a display that was chosen for the sound while its graphics
++ *        output was off (CActiveAE::TakeLitOutputs())
++ * \param before the names of the outputs that had a display of that model already: with two of one
++ *        model, the one that comes is the other one
++ * \return the first of the others that can be used and has that display now; -1: not there yet
++ */
++inline int LitOutputFor(const std::vector<FollowCandidate>& outputs,
++                        const KODI::UTILS::DisplayIdentity& display,
++                        const std::vector<std::string>& before)
++{
++  for (std::size_t i = 0; i < outputs.size(); ++i)
++  {
++    const FollowCandidate& output = outputs[i];
++    if (output.display == FollowCandidate::Display::PRESENT && output.usable &&
++        KODI::UTILS::SameDisplay(display, output.identity) &&
++        std::ranges::find(before, output.name) == before.end())
++      return static_cast<int>(i);
++  }
++  return -1;
++}
++
++/*!
++ * \brief Hades: whether the display kept with a device setting is the user's own choice
++ *        (RememberedDisplay::chosen), when its output has one
++ * \param usersValue the setting holds a value of the user's (ChosenByUser())
++ * \param before something was kept with that setting already, of another output: the setting changed
++ * \param inThisRun the user changed the setting since Kodi started (CActiveAE::UserChoseOutput()): the
++ *        first choice ever made, with nothing kept before, was not told from a value of an earlier
++ *        version, and its output went off a while after it was chosen
++ */
++inline bool KeptAsChosen(bool usersValue, bool before, bool inThisRun)
++{
++  return usersValue && (before || inThisRun);
++}
++
+ /*!
+  * \brief Hades: the output of a display that plays its sound over USB, not over its HDMI or
+  *        DisplayPort output: AR glasses on USB-C, whose EDID declares no audio and whose sound card
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+index 2c442e5f67d93b456f1b701c4a4acedd65d96674..6df059b2197c5a8feabf88a9069d2a2d4ec490ad 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+@@ -16,16 +16,19 @@
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEHead.h"
++#include "dialogs/GUIDialogKaiToast.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/SettingDefinitions.h"
+ #include "settings/lib/SettingsManager.h"
++#include "utils/SoundDisplays.h"
+ #include "utils/SoundOutputs.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <mutex>
+ #include <utility>
+ 
+@@ -42,6 +45,12 @@ std::string OutputOf(const std::string& setting)
+   const auto device = AE::CAESinkFactory::ParseDevice(setting);
+   return device.driver + ':' + device.name;
+ }
++
++const char* DeviceIdOf(bool passthrough)
++{
++  return passthrough ? CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE
++                     : CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE;
++}
+ } // namespace
+ 
+ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
+@@ -87,12 +96,24 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
+   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiodevices", SettingOptionsAudioDevicesFiller);
+   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiodevicespassthrough", SettingOptionsAudioDevicesPassthroughFiller);
+   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiostreamsilence", SettingOptionsAudioStreamsilenceFiller);
++
++  // Hades: a display whose output is off, chosen in one of the two lists
++  for (const bool passthrough : {false, true})
++    if (const auto setting = std::dynamic_pointer_cast<CSettingString>(
++            settings->GetSetting(DeviceIdOf(passthrough))))
++      setting->SetValueTaker([passthrough](const std::string& value)
++                             { return TakesChoice(value, passthrough); });
+ }
+ 
+ CActiveAESettings::~CActiveAESettings()
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
++  for (const bool passthrough : {false, true})
++    if (const auto setting = std::dynamic_pointer_cast<CSettingString>(
++            settings->GetSetting(DeviceIdOf(passthrough))))
++      setting->SetValueTaker({});
++
+   std::unique_lock lock(m_cs);
+   settings->GetSettingsManager()->UnregisterSettingOptionsFiller("aequalitylevels");
+   settings->GetSettingsManager()->UnregisterSettingOptionsFiller("audiodevices");
+@@ -158,6 +179,14 @@ void CActiveAESettings::OnSettingChanged(const std::shared_ptr<const CSetting>&
+                     : "audio",
+                 value);
+     }
++    // (Hades: what the user chose now, whatever was asked for before it: TakesChoice())
++    if (!automatic)
++    {
++      const bool passthrough =
++          setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE;
++      KODI::UTILS::CSoundDisplays::Forget(passthrough);
++      m_audioEngine.UserChoseOutput(passthrough);
++    }
+     // A new PCM output may be a set of loudspeakers. Opt in again there.
+     // Leave the user's channel, upmix and passthrough choices untouched.
+     // The same output under another name (a second one like it was connected) is not a new one.
+@@ -201,6 +230,69 @@ void CActiveAESettings::SetAutomaticOutput(const std::string& id,
+   settings->Save();
+ }
+ 
++void CActiveAESettings::SetChosenOutput(bool passthrough,
++                                        const std::string& device,
++                                        const std::string& remembered)
++{
++  const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (!settings)
++    return;
++  const char* id = DeviceIdOf(passthrough);
++  settings->SetString(AutomaticIdOf(id), "");
++  settings->SetString(passthrough ? CSettings::SETTING_AUDIOOUTPUT_HADESPASSTHROUGHDISPLAY
++                                  : CSettings::SETTING_AUDIOOUTPUT_HADESDEVICEDISPLAY,
++                      remembered);
++  t_automatic = {id, device, true};
++  settings->SetString(id, device);
++  t_automatic = {};
++  settings->Save();
++}
++
++bool CActiveAESettings::TakesChoice(const std::string& value, bool passthrough)
++{
++  const auto wanted = KODI::UTILS::SOUND_DISPLAYS::OutputOfChoice(value);
++  if (!wanted)
++    return false;
++
++  // (as it is now, not as it was when the list was made)
++  const std::vector<KODI::UTILS::SoundDisplay> displays = KODI::UTILS::CSoundDisplays::Get();
++  const auto display =
++      std::ranges::find_if(displays, [&wanted](const KODI::UTILS::SoundDisplay& d)
++                           { return d.node == wanted->first && d.output == wanted->second; });
++  if (!m_instance || display == displays.end() || !display->connected ||
++      !display->identity.Known())
++  {
++    CLog::Log(LOGWARNING,
++              "ActiveAE - {} {} was chosen for the sound, and nothing is connected to it now: the "
++              "sound stays where it is",
++              wanted->first, wanted->second);
++    const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++    std::string text = strings.Get(66273);
++    StringUtils::Replace(text, "{0}", wanted->second);
++    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, strings.Get(292), text);
++    return true;
++  }
++
++  KODI::UTILS::SoundRequest request;
++  request.node = display->node;
++  request.output = display->output;
++  request.identity = display->identity;
++  request.passthrough = passthrough;
++  if (!display->lit)
++    request.before = m_instance->m_audioEngine.OutputsWithDisplay(display->identity);
++  CLog::Log(LOGINFO,
++            "ActiveAE - {} was chosen for the {} output: its graphics output ({}) is {}, and the "
++            "setting stays as it is until its sound output is there",
++            display->identity.Describe(), passthrough ? "passthrough" : "audio", display->node,
++            display->lit ? "on already" : "off, and is turned on");
++  const bool lit = display->lit;
++  KODI::UTILS::CSoundDisplays::Ask(std::move(request));
++  // (it came on since the list was made: its sound output may be there, and nothing tells of it)
++  if (lit)
++    m_instance->m_audioEngine.OnSettingsChange();
++  return true;
++}
++
+ void CActiveAESettings::SettingOptionsAudioDevicesFiller(const SettingConstPtr& setting,
+                                                          std::vector<StringSettingOption>& list,
+                                                          std::string& current)
+@@ -296,6 +388,16 @@ void CActiveAESettings::SettingOptionsAudioDevicesFillerGeneral(
+       foundValue = true;
+   }
+ 
++  // Hades: ... and the displays and receivers that are connected and whose graphics output is off:
++  // choosing one turns it on (TakesChoice())
++  for (const auto& entry : KODI::UTILS::SOUND_DISPLAYS::EntriesFor(
++           KODI::UTILS::CSoundDisplays::Get(), m_instance->m_audioEngine.DisplaysWithSound()))
++  {
++    std::string label = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66270);
++    StringUtils::Replace(label, "{0}", entry.name);
++    list.emplace_back(label, entry.value);
++  }
++
+   if (foundValue)
+     return;
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
+index 4a5da5cae755d4c95787d94a462dca96c4b0b357..1181fd9c722b4e7743a820872cf7f4476076371a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
+@@ -57,6 +57,18 @@ public:
+   static void SetAutomaticOutput(const std::string& id,
+                                  const std::string& automaticId,
+                                  const std::string& device);
++  /*!
++   * \brief Hades: put the sound output of a display whose graphics output was off, and which the user
++   *        chose for the sound, in its device setting, as the user's own choice (TakesChoice(),
++   *        CActiveAE::TakeLitOutputs())
++   * \param passthrough which of the two settings
++   * \param remembered the display that goes with it (INTERNAL::RememberedText())
++   *
++   * As SetAutomaticOutput(), it is made where the engine loads its settings.
++   */
++  static void SetChosenOutput(bool passthrough,
++                              const std::string& device,
++                              const std::string& remembered);
+   static bool IsSettingVisible(const std::string& condition,
+                                const std::string& value,
+                                const std::shared_ptr<const CSetting>& setting);
+@@ -67,6 +79,13 @@ protected:
+       std::vector<StringSettingOption>& list,
+       std::string& current,
+       bool passthrough);
++  /*!
++   * \brief Hades: whether a value of a device setting stands for a display whose graphics output is
++   *        off (KODI::UTILS::SOUND_DISPLAYS::ChoiceOf(), from the lists above): the windowing system
++   *        is asked to turn that output on (KODI::UTILS::CSoundDisplays), and the setting stays as it
++   *        is until its sound output is there. Any thread.
++   */
++  static bool TakesChoice(const std::string& value, bool passthrough);
+ 
+   CActiveAE &m_audioEngine;
+   CCriticalSection m_cs;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 834fa9aa78348547963e16f3ffc3fb9c1ff04540..c841bd23564997288cdd1f6a9699653b8a079d80 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -1373,6 +1373,45 @@ std::string CActiveAESink::OutputOfTheDisplay(bool passthrough,
+   return at >= 0 ? devices[at] : std::string();
+ }
+ 
++std::pair<std::string, std::string> CActiveAESink::OutputWithDisplay(
++    const KODI::UTILS::DisplayIdentity& display,
++    bool passthrough,
++    const std::vector<std::string>& before,
++    KODI::UTILS::DisplayIdentity& found) const
++{
++  const auto sinks = SinkInfo();
++  for (const auto& sink : *sinks)
++  {
++    const std::vector<INTERNAL::FollowCandidate> outputs = CandidatesOf(sink, passthrough);
++    std::vector<std::string> mine;
++    const std::string driver = sink.m_sinkName + ':';
++    for (const std::string& name : before)
++      if (name.starts_with(driver))
++        mine.push_back(name.substr(driver.size()));
++    const int at = INTERNAL::LitOutputFor(outputs, display, mine);
++    if (at < 0)
++      continue;
++    found = outputs[at].identity;
++    const auto info = std::ranges::find_if(sink.m_deviceInfoList, [&](const CAEDeviceInfo& d)
++                                           { return d.m_deviceName == outputs[at].name; });
++    if (info != sink.m_deviceInfoList.end())
++      return {driver + outputs[at].name, info->ToDeviceString(sink.m_sinkName)};
++  }
++  return {};
++}
++
++std::string CActiveAESink::PassthroughOf(const std::string& device) const
++{
++  const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
++  const auto sinks = SinkInfo();
++  for (const auto& sink : *sinks)
++    for (const auto& d : sink.m_deviceInfoList)
++      if (sink.m_sinkName == dev.driver && d.m_deviceName == dev.name &&
++          d.m_display == CAEDeviceInfo::Display::PRESENT && IsUsableFor(d, true))
++        return d.ToDeviceString(sink.m_sinkName);
++  return {};
++}
++
+ std::vector<std::pair<std::string, CAEDeviceInfo>> CActiveAESink::ListedOutputs() const
+ {
+   const auto sinks = SinkInfo();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index a1bfc2c6ba954b458cd41ccfbf6d6715358d07b8..d6b813d2ce19cd34655e86657f2042c208e37b47 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -215,6 +215,16 @@ public:
+   std::string OutputOfTheDisplay(bool passthrough,
+                                  const KODI::UTILS::DisplayIdentity& driven,
+                                  INTERNAL::DisplayOutputFound& found) const;
++  //! Hades: the output that has a display of this model now and can be used so (of a passthrough
++  //! setting or not), other than those ("driver:name"); as ("driver:name", as the settings name it),
++  //! with its display. None: both empty (INTERNAL::LitOutputFor())
++  std::pair<std::string, std::string> OutputWithDisplay(const KODI::UTILS::DisplayIdentity& display,
++                                                        bool passthrough,
++                                                        const std::vector<std::string>& before,
++                                                        KODI::UTILS::DisplayIdentity& found) const;
++  //! Hades: an output of the audio setting as the passthrough setting names it, where it has a display
++  //! now and takes passthrough; empty otherwise
++  std::string PassthroughOf(const std::string& device) const;
+   //! Hades: the outputs of every driver as the last enumeration listed them, each as
+   //! ("driver:name", its info), for CActiveAE::PublishSoundOutputs()
+   std::vector<std::pair<std::string, CAEDeviceInfo>> ListedOutputs() const;
+diff --git a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp
+index 77f1f52e32128fa75cba2abe0ae646bcdf183bce..6363ea724f3a2276a9afb06dd12859f05ec3f795 100644
+--- a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp
+@@ -1151,3 +1151,42 @@ TEST(TestActiveAEFollowDisplay, OnlyTheRootHubOfABusNamesAUsbBus)
+   EXPECT_FALSE(IsUsbBus("usbmisc"));
+   EXPECT_FALSE(IsUsbBus("3-2.4"));
+ }
++
++// A receiver whose graphics output was off, chosen for the sound: which output came with it
++TEST(TestActiveAEFollowDisplay, TheOutputThatCameWithTheChosenReceiver)
++{
++  using ActiveAE::INTERNAL::LitOutputFor;
++  KODI::UTILS::DisplayIdentity receiver;
++  receiver.maker = 0x11ee;
++  receiver.product = 0x0033;
++  receiver.model = "DENON-AVR";
++  std::vector<FollowCandidate> outputs = TwoChips();
++  EXPECT_EQ(-1, LitOutputFor(outputs, receiver, {})) << "it is off yet";
++  // (the numbers of the driver change with what is on)
++  outputs[1].display = PRESENT;
++  outputs[1].identity = receiver;
++  EXPECT_EQ(1, LitOutputFor(outputs, receiver, {}));
++  EXPECT_EQ(-1, LitOutputFor(outputs, receiver, {"hdmi:CARD=NVidia,DEV=1"}))
++      << "another one of its model, which was there before";
++  outputs[3].display = PRESENT;
++  outputs[3].identity = receiver;
++  EXPECT_EQ(3, LitOutputFor(outputs, receiver, {"hdmi:CARD=NVidia,DEV=1"}));
++  outputs[3].usable = false;
++  EXPECT_EQ(-1, LitOutputFor(outputs, receiver, {"hdmi:CARD=NVidia,DEV=1"}))
++      << "it takes nothing of what is passed through";
++  outputs[1].display = ABSENT;
++  EXPECT_EQ(-1, LitOutputFor(outputs, receiver, {}));
++  // a receiver without an identity is no other display's output
++  outputs[1].display = PRESENT;
++  EXPECT_EQ(-1, LitOutputFor(outputs, KODI::UTILS::DisplayIdentity{}, {}));
++}
++
++TEST(TestActiveAEFollowDisplay, TheFirstChoiceEverMadeIsKeptAsAChoice)
++{
++  using ActiveAE::INTERNAL::KeptAsChosen;
++  EXPECT_TRUE(KeptAsChosen(true, true, false)) << "the setting was changed to another output";
++  EXPECT_TRUE(KeptAsChosen(true, false, true)) << "nothing was kept before, and it was chosen now";
++  EXPECT_FALSE(KeptAsChosen(true, false, false)) << "a value of an earlier version";
++  EXPECT_FALSE(KeptAsChosen(false, true, true)) << "put there by Hades";
++  EXPECT_FALSE(KeptAsChosen(false, false, false));
++}
+diff --git a/xbmc/settings/lib/Setting.cpp b/xbmc/settings/lib/Setting.cpp
+index 91494f6c422a48391969fda993ff8edd894866e0..23e3063e1983f8eca4504e20033bac27cd1d6175 100644
+--- a/xbmc/settings/lib/Setting.cpp
++++ b/xbmc/settings/lib/Setting.cpp
+@@ -1560,8 +1560,24 @@ bool CSettingString::CheckValidity(const std::string &value) const
+   return true;
+ }
+ 
++void CSettingString::SetValueTaker(ValueTaker taker)
++{
++  std::unique_lock lock(m_critical);
++  m_valueTaker = std::move(taker);
++}
++
+ bool CSettingString::SetValue(const std::string &value)
+ {
++  // Hades: a value that stands for something to be done first is never the value of the setting, not
++  // even for a moment, in which another thread could read it (SetValueTaker())
++  ValueTaker taker;
++  {
++    std::shared_lock<CSharedSection> lock(m_critical);
++    taker = m_valueTaker;
++  }
++  if (taker && taker(value))
++    return true;
++
+   const std::unique_lock writer{LockForWrite()};
+   const ApplyResult result{ApplyValue<CSettingString>(
+       m_value, value, [&] { return CheckValidity(value); }, !writer.owns_lock())};
+diff --git a/xbmc/settings/lib/Setting.h b/xbmc/settings/lib/Setting.h
+index 8c15452e3eeea21de71b20cab518936fcdfe4ae7..5ff26ad660150c45dc11b7612d9baef2ca7fc803 100644
+--- a/xbmc/settings/lib/Setting.h
++++ b/xbmc/settings/lib/Setting.h
+@@ -20,6 +20,7 @@
+ #include "threads/SharedSection.h"
+ #include "utils/logtypes.h"
+ 
++#include <functional>
+ #include <memory>
+ #include <set>
+ #include <shared_mutex>
+@@ -522,6 +523,13 @@ public:
+   virtual const std::string& GetDefault() const { return m_default; }
+   virtual void SetDefault(const std::string &value);
+ 
++  //! Hades: asked about each new value before it is stored, on the thread that sets it: true where the
++  //! value stands for something that has to be done first (an audio output that is off and is to be
++  //! turned on, KODI::UTILS::SOUND_DISPLAYS::ChoiceOf()), which is then done from there. The setting
++  //! stays as it is, and SetValue() returns true: it was taken. Not in a copy of the setting.
++  using ValueTaker = std::function<bool(const std::string& value)>;
++  void SetValueTaker(ValueTaker taker);
++
+   virtual bool AllowEmpty() const { return m_allowEmpty; }
+   void SetAllowEmpty(bool allowEmpty) { m_allowEmpty = allowEmpty; }
+   virtual bool AllowNewOption() const { return m_allowNewOption; }
+@@ -561,6 +569,7 @@ protected:
+   StringSettingOptionsFiller m_optionsFiller{};
+   StringSettingOptions m_dynamicOptions;
+   SettingOptionsSort m_optionsSort = SettingOptionsSort::NoSorting;
++  ValueTaker m_valueTaker; //!< Hades: SetValueTaker()
+ 
+   static Logger s_logger;
+ };
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index a761de2b4dd3a46a41715cd508a1c03c5aac36d2..b638eaa549cbc98c9a89b855fbce4f20aa38f370 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -213,6 +213,7 @@ set(HEADERS ActorProtocol.h
+             Set.h
+             SmallFile.h
+             SortUtils.h
++            SoundDisplays.h
+             SoundOutputs.h
+             SpeakerPlan.h
+             Speed.h
+diff --git a/xbmc/utils/SoundDisplays.h b/xbmc/utils/SoundDisplays.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..086a6d8182ad9746d3b563c32a9e3681ddc36740
+--- /dev/null
++++ b/xbmc/utils/SoundDisplays.h
+@@ -0,0 +1,270 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "utils/DisplayIdentity.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++/*
++ * Hades: the displays and receivers that are connected and could play the sound, also while their
++ * graphics output is off (docs/how-it-works.md, "Sound on another output").
++ *
++ * An HDMI or DisplayPort output has audio only while it is on: a receiver on an output that Kodi does
++ * not use, which is off, has no ELD, so ALSA lists nothing with its name, and it could not be chosen
++ * for the sound (issue #100: a projector on one output and an AV receiver on another). The windowing
++ * system knows it all the same, by the EDID of its connector. It says here what is connected; the
++ * lists of the audio settings offer what is off as well, by its name; and choosing one is a request to
++ * turn its output on, black. Once ALSA has it, the audio engine puts it in the setting and plays there.
++ * Until then the setting, and the sound, stay as they were.
++ */
++namespace KODI::UTILS
++{
++//! Hades: an output of a graphics device that can carry sound, as the windowing system last saw it
++struct SoundDisplay
++{
++  std::string node; //!< its graphics device ("/dev/dri/card1")
++  std::string output; //!< "HDMI-A-2"
++  DisplayIdentity identity; //!< of its display, by its EDID; maker 0: none, or not known
++  bool connected{false}; //!< as the driver says
++  bool audio{false}; //!< its display takes sound, by its EDID (EdidCarriesAudio())
++  bool lit{false}; //!< it is on: its sound output is there
++  bool picture{false}; //!< Kodi's picture is on it
++  bool canLight{false}; //!< it can be turned on while Kodi runs
++  std::string why; //!< why it is on or off, for the log and the report
++
++  bool operator==(const SoundDisplay&) const = default;
++};
++
++//! Hades: a line of the log for an output (one for each, when something of it changes)
++inline std::string Describe(const SoundDisplay& display)
++{
++  std::string text = display.node + ' ' + display.output + ": ";
++  if (!display.connected)
++    return text + "the driver sees nothing connected";
++  DisplayIdentity who = display.identity;
++  who.output.clear();
++  text += who.Describe();
++  text += display.audio ? ", takes sound" : ", takes no sound by its EDID";
++  text += display.lit ? ", on" : ", off";
++  if (!display.why.empty())
++    text += " (" + display.why + ')';
++  return text;
++}
++
++//! Hades: whether two of these are the same output
++inline bool SameOutput(const SoundDisplay& a, const SoundDisplay& b)
++{
++  return a.node == b.node && a.output == b.output;
++}
++
++namespace SOUND_DISPLAYS
++{
++//! What a value of a device setting that stands for an output that is off begins with
++inline constexpr const char* CHOICE = "HADES-LIGHT:";
++
++//! The value for the list of a device setting: never saved in it (see OutputOfChoice())
++inline std::string ChoiceOf(const SoundDisplay& display)
++{
++  return CHOICE + display.node + '|' + display.output;
++}
++
++//! The (node, output) that such a value stands for; none for any other value
++inline std::optional<std::pair<std::string, std::string>> OutputOfChoice(const std::string& value)
++{
++  const std::string head = CHOICE;
++  if (!value.starts_with(head))
++    return std::nullopt;
++  const std::size_t bar = value.find('|', head.size());
++  if (bar == std::string::npos)
++    return std::pair<std::string, std::string>{};
++  return std::pair{value.substr(head.size(), bar - head.size()), value.substr(bar + 1)};
++}
++
++//! What a sentence calls it: the name that it gives itself ("DENON-AVR"), else that of its output
++inline std::string ModelOf(const SoundDisplay& display)
++{
++  const std::string name = DISPLAY_IDENTITY::Trimmed(display.identity.model);
++  return name.empty() ? display.output : name;
++}
++
++//! How a list names it: with its kind of socket ("DENON-AVR, HDMI")
++inline std::string NameOf(const SoundDisplay& display)
++{
++  std::string name = DISPLAY_IDENTITY::Trimmed(display.identity.model);
++  if (name.empty() && display.identity.Known())
++    name = display.identity.MakerLetters();
++  const std::string socket = display.output.starts_with("HDMI")  ? "HDMI"
++                             : display.output.starts_with("DP")  ? "DisplayPort"
++                             : display.output.starts_with("DVI") ? "DVI"
++                                                                 : display.output;
++  return name.empty() ? socket : name + ", " + socket;
++}
++
++//! An entry for the list of a device setting
++struct Entry
++{
++  std::string name; //!< NameOf()
++  std::string value; //!< ChoiceOf()
++};
++
++/*!
++ * \brief The outputs to offer besides those that ALSA lists: connected, with a display that takes
++ *        sound, and off
++ * \param listed the display of each sound output that has one now, by its ELD
++ *
++ * Not one that the list has already: right after an output went off, its sound output may still be
++ * among those that were listed last. With one display, on which Kodi draws, there is nothing to add.
++ */
++inline std::vector<Entry> EntriesFor(const std::vector<SoundDisplay>& displays,
++                                     const std::vector<DisplayIdentity>& listed)
++{
++  const auto canBe = [](const SoundDisplay& d)
++  { return d.connected && d.audio && !d.lit && !d.picture && d.canLight && d.identity.Known(); };
++  std::vector<const SoundDisplay*> offered;
++  for (const SoundDisplay& display : displays)
++  {
++    if (!canBe(display))
++      continue;
++    // (two of one model are the same to an ELD: of those that are listed, as many as are on are
++    // theirs, and what is left was listed before its output went off)
++    const auto same = [&display](const DisplayIdentity& other)
++    { return SameDisplay(display.identity, other); };
++    const auto on = std::ranges::count_if(displays, [&same](const SoundDisplay& d)
++                                          { return d.lit && same(d.identity); });
++    const auto off = std::ranges::count_if(displays, [&](const SoundDisplay& d)
++                                           { return canBe(d) && same(d.identity); });
++    const auto already = std::ranges::count_if(offered, [&same](const SoundDisplay* d)
++                                               { return same(d->identity); });
++    if (already < off - std::max<std::ptrdiff_t>(std::ranges::count_if(listed, same) - on, 0))
++      offered.push_back(&display);
++  }
++  // (the name of the output too, where another one would be shown the same)
++  const auto alone = [&offered](const std::string& name, const auto& nameOf)
++  { return std::ranges::count_if(offered, [&](const auto* d) { return nameOf(*d) == name; }) < 2; };
++  const auto withOutput = [](const SoundDisplay& d) { return NameOf(d) + " (" + d.output + ')'; };
++  std::vector<Entry> entries;
++  for (const SoundDisplay* display : offered)
++  {
++    std::string name = NameOf(*display);
++    if (!alone(name, NameOf))
++      name = withOutput(*display);
++    if (!alone(name, withOutput))
++      name = NameOf(*display) + " (" + display->node.substr(display->node.rfind('/') + 1) + ' ' +
++             display->output + ')';
++    entries.push_back({std::move(name), ChoiceOf(*display)});
++  }
++  return entries;
++}
++} // namespace SOUND_DISPLAYS
++
++//! Hades: an output that is off was chosen for the sound in a device setting
++struct SoundRequest
++{
++  uint64_t number{0};
++  std::string node;
++  std::string output;
++  DisplayIdentity identity; //!< of its display
++  bool passthrough{false}; //!< in which of the two settings
++  //! The sound outputs that had a display of that model when it was asked (two TVs of one model): the
++  //! one that comes with it is another one
++  std::vector<std::string> before;
++};
++
++/*!
++ * \brief Hades: what the windowing system sees and what the settings ask of it. Written and read on
++ *        any thread; no lock is held but while something is copied.
++ */
++class CSoundDisplays
++{
++public:
++  //! \return whether that is another list than before
++  static bool Set(std::vector<SoundDisplay> displays)
++  {
++    std::unique_lock lock(Lock());
++    if (Value().displays == displays)
++      return false;
++    Value().displays = std::move(displays);
++    return true;
++  }
++  static std::vector<SoundDisplay> Get()
++  {
++    std::unique_lock lock(Lock());
++    return Value().displays;
++  }
++
++  //! A request, in place of the one that this setting may have had. \return its number
++  static uint64_t Ask(SoundRequest request)
++  {
++    std::unique_lock lock(Lock());
++    State& state = Value();
++    std::erase_if(state.requests, [&request](const SoundRequest& r)
++                  { return r.passthrough == request.passthrough; });
++    request.number = ++state.last;
++    state.requests.push_back(std::move(request));
++    state.asks.store(state.last);
++    return state.last;
++  }
++  //! Those that wait for their sound output
++  static std::vector<SoundRequest> Asked()
++  {
++    std::unique_lock lock(Lock());
++    return Value().requests;
++  }
++  static bool Waits(uint64_t number)
++  {
++    std::unique_lock lock(Lock());
++    return std::ranges::any_of(Value().requests,
++                               [number](const SoundRequest& r) { return r.number == number; });
++  }
++  //! The number of the last one, without the lock: asked with each frame
++  static uint64_t LastAsked() { return Value().asks.load(); }
++  //! It has its sound output now, or will not have it. \return whether it waited
++  static bool End(uint64_t number)
++  {
++    std::unique_lock lock(Lock());
++    return std::erase_if(Value().requests,
++                         [number](const SoundRequest& r) { return r.number == number; }) != 0;
++  }
++  //! Something else was chosen in that setting
++  static void Forget(bool passthrough)
++  {
++    std::unique_lock lock(Lock());
++    std::erase_if(Value().requests,
++                  [passthrough](const SoundRequest& r) { return r.passthrough == passthrough; });
++  }
++
++private:
++  struct State
++  {
++    std::vector<SoundDisplay> displays;
++    std::vector<SoundRequest> requests;
++    uint64_t last{0};
++    std::atomic<uint64_t> asks{0};
++  };
++  static std::mutex& Lock()
++  {
++    static std::mutex lock;
++    return lock;
++  }
++  static State& Value()
++  {
++    static State value;
++    return value;
++  }
++};
++} // namespace KODI::UTILS
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index b9b2898674fcf5a112c12bc91cb6a8c8e02f7418..95f34e72bf7c186c21e40af61a19f6f19784fc40 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -39,7 +39,9 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       SecondOutput.cpp
+                       SecondScreen.cpp
+                       SecondScreenGL.cpp
+-                      WinSystemGbmSecondScreen.cpp)
++                      SoundLight.cpp
++                      WinSystemGbmSecondScreen.cpp
++                      WinSystemGbmSoundLight.cpp)
+   list(APPEND HEADERS WinSystemGbmGLESContext.h
+                       AddonDraw.h
+                       OwnScanout.h
+@@ -65,7 +67,9 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       SecondOutput.h
+                       SecondScreen.h
+                       SecondScreenGL.h
+-                      SecondScreenPlan.h)
++                      SecondScreenPlan.h
++                      SoundLight.h
++                      SoundLightPlan.h)
+ endif()
+ 
+ core_add_library(windowing_gbm)
+diff --git a/xbmc/windowing/gbm/SecondOutput.cpp b/xbmc/windowing/gbm/SecondOutput.cpp
+index 381e8895c5db4f1577392d4e3cf68bb4f4bcf83b..d2912c8aca9b700ac2cbcb0c5b639f23292de35e 100644
+--- a/xbmc/windowing/gbm/SecondOutput.cpp
++++ b/xbmc/windowing/gbm/SecondOutput.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "SecondOutput.h"
+ 
++#include "SoundLightPlan.h"
++
+ #include <algorithm>
+ #include <cerrno>
+ #include <chrono>
+@@ -244,6 +246,77 @@ int TestOf(int fd, drmModeAtomicReq* request, uint32_t flags)
+ {
+   return drmModeAtomicCommit(fd, request, flags | DRM_MODE_ATOMIC_TEST_ONLY, nullptr);
+ }
++
++/*!
++ * \brief Commit from a thread that is not Kodi's
++ * \param waitedFor somebody waits for this thread: a picture that finds the card busy is not asked again
++ * \param busy counts how often it was asked again
++ * \return 0, or errno
++ */
++int CommitOf(int fd,
++             drmModeAtomicReq* request,
++             uint32_t flags,
++             const std::atomic<bool>& waitedFor,
++             uint64_t& busy)
++{
++  // Without waiting: a commit that waits holds the locks of the outputs while it does, and the first
++  // screen would wait for them with it. Where another commit is on its way, it is asked again
++  const auto until = Clock::now() + std::chrono::milliseconds(BUSY_MS);
++  int error = 0;
++  for (;;)
++  {
++    error = drmModeAtomicCommit(fd, request, flags | DRM_MODE_ATOMIC_NONBLOCK, nullptr) == 0
++                ? 0
++                : errno;
++    if (error == EINTR)
++      continue;
++    if (error != EBUSY || Clock::now() >= until ||
++        (!(flags & DRM_MODE_ATOMIC_ALLOW_MODESET) && waitedFor))
++      break;
++    ++busy;
++    std::this_thread::sleep_for(std::chrono::milliseconds(2));
++  }
++  // (a driver that changes a mode only in a commit that waits)
++  if (error == EINVAL && flags & DRM_MODE_ATOMIC_ALLOW_MODESET)
++    error = drmModeAtomicCommit(fd, request, flags, nullptr) == 0 ? 0 : errno;
++  return error;
++}
++
++//! Say in a request that the planes that are on this CRTC leave it, but this one (0: all of them)
++void AddPlanesOff(int fd, uint32_t crtc, uint32_t but, CRequest& request)
++{
++  const Drm<drmModePlaneRes> planes(drmModeGetPlaneResources(fd));
++  for (uint32_t i = 0; planes && i < planes->count_planes; ++i)
++  {
++    if (planes->planes[i] == but)
++      continue;
++    const Properties other = PropertiesOf(fd, planes->planes[i], DRM_MODE_OBJECT_PLANE);
++    if (ValueOf(other, "CRTC_ID") != crtc)
++      continue;
++    request.Need(planes->planes[i], other, "CRTC_ID", 0);
++    request.Need(planes->planes[i], other, "FB_ID", 0);
++  }
++}
++
++//! Say in a request where a picture goes: to the whole of a display in this mode
++void AddPicture(const Found& display,
++                const Properties& plane,
++                uint32_t framebuffer,
++                uint64_t width,
++                uint64_t height,
++                const drmModeModeInfo& mode,
++                CRequest& request)
++{
++  const uint64_t place[] = {0, 0, width << 16, height << 16, 0, 0, mode.hdisplay, mode.vdisplay};
++  request.Need(display.plane, plane, "FB_ID", framebuffer);
++  request.Need(display.plane, plane, "CRTC_ID", display.crtc);
++  for (int i = 0; i < 8; ++i)
++    request.Need(display.plane, plane, PLANE_PLACE[i], place[i]);
++  if (const auto it = plane.find("rotation"); it != plane.end())
++    if (const auto up = it->second.names.find("rotate-0"); up != it->second.names.end())
++      request.Set(display.plane, plane, "rotation", uint64_t{1} << up->second);
++  request.Set(display.plane, plane, "alpha", 0xffff);
++}
+ } // namespace
+ 
+ int Ask(int fd, uint32_t second, drmModeAtomicReq* request, int flags, bool* without)
+@@ -404,6 +477,81 @@ std::optional<Found> COutput::Search(int fd,
+   return std::nullopt;
+ }
+ 
++LitForSound LightForSound(int fd, const First& first, const std::string& output, bool needsPicture)
++{
++  LitForSound lit;
++  // (a device that Kodi only holds, as it turned an output of it off, was not asked for these yet)
++  if (drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0 ||
++      drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0)
++  {
++    lit.why = "its driver has no atomic modesetting";
++    return lit;
++  }
++  const std::optional<Found> found = COutput::Search(fd, first, output, lit.why);
++  if (!found)
++    return lit;
++  lit.crtc = found->crtc;
++  lit.was = found->lit;
++  if (lit.was)
++  {
++    lit.mode = found->litMode;
++    return lit;
++  }
++
++  const Properties connector = PropertiesOf(fd, found->connector, DRM_MODE_OBJECT_CONNECTOR);
++  const Properties crtc = PropertiesOf(fd, found->crtc, DRM_MODE_OBJECT_CRTC);
++  const Properties plane = PropertiesOf(fd, found->plane, DRM_MODE_OBJECT_PLANE);
++  const std::atomic<bool> nobody{false};
++  uint64_t busy = 0;
++  lit.why = "its display says no mode that carries sound";
++  for (const drmModeModeInfo& mode : SOUND_LIGHT::ModesFor(found->modes))
++  {
++    // With nothing on it, where the driver keeps such an output on; else with a black picture
++    for (const bool withPicture : {false, true})
++    {
++      if (needsPicture && !withPicture)
++        continue;
++      BlackPicture picture;
++      if (withPicture && !MakeBlackPicture(fd, picture, mode.hdisplay, mode.vdisplay))
++      {
++        lit.why = "the driver makes no black picture for it";
++        continue;
++      }
++      uint32_t blob = 0;
++      drmModeCreatePropertyBlob(fd, &mode, sizeof(mode), &blob);
++      CRequest request;
++      request.Need(found->connector, connector, "CRTC_ID", found->crtc);
++      request.Set(found->connector, connector, "HDR_OUTPUT_METADATA", 0);
++      request.Need(found->crtc, crtc, "MODE_ID", blob);
++      request.Need(found->crtc, crtc, "ACTIVE", 1);
++      for (const char* off : {"VRR_ENABLED", "DEGAMMA_LUT", "CTM", "GAMMA_LUT"})
++        request.Set(found->crtc, crtc, off, 0);
++      AddPlanesOff(fd, found->crtc, withPicture ? found->plane : 0, request);
++      if (withPicture)
++        AddPicture(*found, plane, picture.fb, mode.hdisplay, mode.vdisplay, mode, request);
++
++      int error = ENOMEM;
++      if (blob && request.Whole())
++        error = TestOf(fd, request.Get(), DRM_MODE_ATOMIC_ALLOW_MODESET) != 0
++                    ? errno
++                    : CommitOf(fd, request.Get(), DRM_MODE_ATOMIC_ALLOW_MODESET, nobody, busy);
++      // (the kernel keeps what it uses of it)
++      if (blob)
++        drmModeDestroyPropertyBlob(fd, blob);
++      if (error == 0)
++      {
++        lit.why.clear();
++        lit.mode = mode;
++        lit.picture = picture;
++        return lit;
++      }
++      LetBlackPictureGo(fd, picture);
++      lit.why = std::string("the driver refused it: ") + std::strerror(error);
++    }
++  }
++  return lit;
++}
++
+ COutput::COutput(int fd) : m_fd(fd), m_thread([this] { Run(); })
+ {
+   pthread_setname_np(m_thread.native_handle(), "SecondScreen");
+@@ -657,27 +805,7 @@ void COutput::Send(std::unique_lock<std::mutex>& lock)
+ 
+ int COutput::Commit(drmModeAtomicReq* request, uint32_t flags)
+ {
+-  // Without waiting: a commit that waits holds the locks of the outputs while it does, and the first
+-  // screen would wait for them with it. Where another commit is on its way, it is asked again
+-  const auto until = Clock::now() + std::chrono::milliseconds(BUSY_MS);
+-  int error = 0;
+-  for (;;)
+-  {
+-    error = drmModeAtomicCommit(m_fd, request, flags | DRM_MODE_ATOMIC_NONBLOCK, nullptr) == 0
+-                ? 0
+-                : errno;
+-    if (error == EINTR)
+-      continue;
+-    if (error != EBUSY || Clock::now() >= until ||
+-        (!(flags & DRM_MODE_ATOMIC_ALLOW_MODESET) && m_waitedFor))
+-      break;
+-    ++m_busy;
+-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+-  }
+-  // (a driver that changes a mode only in a commit that waits)
+-  if (error == EINVAL && flags & DRM_MODE_ATOMIC_ALLOW_MODESET)
+-    error = drmModeAtomicCommit(m_fd, request, flags, nullptr) == 0 ? 0 : errno;
+-  return error;
++  return CommitOf(m_fd, request, flags, m_waitedFor, m_busy);
+ }
+ 
+ std::string COutput::Light(const Found& display, const Screen& screen, int at, int& flipped)
+@@ -724,27 +852,9 @@ std::string COutput::Light(const Found& display, const Screen& screen, int at, i
+     request.Set(display.crtc, crtc, off, 0);
+   request.Need(display.crtc, crtc, "OUT_FENCE_PTR", reinterpret_cast<uintptr_t>(&fence));
+   // (what else is on that CRTC: a cursor, an overlay of what was there)
+-  const Drm<drmModePlaneRes> planes(drmModeGetPlaneResources(m_fd));
+-  for (uint32_t i = 0; planes && i < planes->count_planes; ++i)
+-  {
+-    if (planes->planes[i] == display.plane)
+-      continue;
+-    const Properties other = PropertiesOf(m_fd, planes->planes[i], DRM_MODE_OBJECT_PLANE);
+-    if (ValueOf(other, "CRTC_ID") != display.crtc)
+-      continue;
+-    request.Need(planes->planes[i], other, "CRTC_ID", 0);
+-    request.Need(planes->planes[i], other, "FB_ID", 0);
+-  }
+-  const uint64_t place[] = {0, 0, uint64_t(screen.width) << 16, uint64_t(screen.height) << 16,
+-                            0, 0, screen.mode.hdisplay,         screen.mode.vdisplay};
+-  request.Need(display.plane, plane, "FB_ID", screen.framebuffers[at]);
+-  request.Need(display.plane, plane, "CRTC_ID", display.crtc);
+-  for (int i = 0; i < 8; ++i)
+-    request.Need(display.plane, plane, PLANE_PLACE[i], place[i]);
+-  if (const auto it = plane.find("rotation"); it != plane.end())
+-    if (const auto up = it->second.names.find("rotate-0"); up != it->second.names.end())
+-      request.Set(display.plane, plane, "rotation", uint64_t{1} << up->second);
+-  request.Set(display.plane, plane, "alpha", 0xffff);
++  AddPlanesOff(m_fd, display.crtc, display.plane, request);
++  AddPicture(display, plane, screen.framebuffers[at], screen.width, screen.height, screen.mode,
++             request);
+ 
+   // What it was before it was ours, to be left as it was
+   std::vector<Before> before;
+diff --git a/xbmc/windowing/gbm/SecondOutput.h b/xbmc/windowing/gbm/SecondOutput.h
+index 987c07c1ebd55bc8dc7c562e66de0f2450c444dc..a0c993a46dbefa55e85e0528d9d4b313932f90c9 100644
+--- a/xbmc/windowing/gbm/SecondOutput.h
++++ b/xbmc/windowing/gbm/SecondOutput.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "SecondScreenPlan.h"
++#include "drm/DRMBlackPicture.h"
+ 
+ #include <array>
+ #include <atomic>
+@@ -92,6 +93,29 @@ int AskWithRoom(int fd,
+                 const std::function<bool(bool)>& makeRoom,
+                 std::chrono::steady_clock::time_point& refused);
+ 
++//! An output that was asked to come on for its sound alone (LightForSound())
++struct LitForSound
++{
++  std::string why; //!< why it is not on; empty: it is
++  bool was{false}; //!< it was on already, and nothing was asked of the card
++  uint32_t crtc{0};
++  drmModeModeInfo mode{};
++  BlackPicture picture; //!< that it shows, where the driver needs one (to be let go by the caller)
++};
++
++/*!
++ * \brief Turn an output on for its sound alone, black (docs/how-it-works.md, "Sound on another output")
++ *
++ * In a request of its own, which names this output, its CRTC and what was on that CRTC, and nothing of
++ * the output with the picture: that one is not set up again with it. The driver is asked first whether
++ * it takes it (TEST_ONLY), mode after mode (SOUND_LIGHT::ModesFor()), so that nothing changes where it
++ * does not. It may take as long as the driver needs for a mode: not for Kodi's thread (CSoundLight).
++ * \param fd the device of the output, with Kodi as its master
++ * \param first Kodi's own output, where that device has it
++ * \param needsPicture the driver keeps a CRTC on only with a picture on it (amdgpu)
++ */
++LitForSound LightForSound(int fd, const First& first, const std::string& output, bool needsPicture);
++
+ //! The bytes of HDR_OUTPUT_METADATA (struct hdr_output_metadata of the kernel)
+ using HdrMetadata = std::vector<uint8_t>;
+ 
+diff --git a/xbmc/windowing/gbm/SecondScreen.h b/xbmc/windowing/gbm/SecondScreen.h
+index 2bb575360b8fb81c3f13821430c39373b460d4d1..4edf8e1be2809a411cf4a97168aeaca32fa873f3 100644
+--- a/xbmc/windowing/gbm/SecondScreen.h
++++ b/xbmc/windowing/gbm/SecondScreen.h
+@@ -118,6 +118,8 @@ public:
+   {
+     return m_phase == Phase::ON && m_shown && m_facts.show == SECOND_SCREEN::Show::MENUS;
+   }
++  //! It is on its way on: the graphics card is asked for it, or is about to be
++  bool ComesOn() const { return m_phase == Phase::LOOKING || m_phase == Phase::MAKING; }
+   //! ... or did, and is on its way to another mode of its own
+   bool Changes() const
+   {
+diff --git a/xbmc/windowing/gbm/SoundLight.cpp b/xbmc/windowing/gbm/SoundLight.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..83f03d68744c2c11488f1a1b7e9512612e1e385b
+--- /dev/null
++++ b/xbmc/windowing/gbm/SoundLight.cpp
+@@ -0,0 +1,222 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "SoundLight.h"
++
++#include "utils/SoundDisplays.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <chrono>
++#include <utility>
++
++#include <pthread.h>
++
++using namespace KODI::WINDOWING::GBM;
++using KODI::UTILS::CSoundDisplays;
++using SOUND_LIGHT::CJob;
++
++namespace
++{
++//! An output as it was last told to the lists of the settings
++KODI::UTILS::SoundDisplay DisplayOn(const std::string& node, const std::string& output)
++{
++  for (const KODI::UTILS::SoundDisplay& display : CSoundDisplays::Get())
++    if (display.node == node && display.output == output)
++      return display;
++  KODI::UTILS::SoundDisplay none;
++  none.node = node;
++  none.output = output;
++  return none;
++}
++
++std::string NameOn(const std::string& node, const std::string& output)
++{
++  return KODI::UTILS::SOUND_DISPLAYS::ModelOf(DisplayOn(node, output));
++}
++} // namespace
++
++CSoundLight::~CSoundLight()
++{
++  if (m_thread.joinable())
++    m_thread.join();
++}
++
++void CSoundLight::Bring(const std::string& node, const std::string& output)
++{
++  if (std::ranges::any_of(m_jobs, [&](const Job& j) { return j.node == node && j.output == output; }))
++    return;
++  CLog::Log(LOGINFO,
++            "Sound outputs: {} {} carries the sound in use and is off: it is turned on, in a request "
++            "of its own",
++            node, output);
++  m_jobs.push_back({0, node, output, NameOn(node, output), {}});
++}
++
++void CSoundLight::TakeRequests()
++{
++  const uint64_t last = CSoundDisplays::LastAsked();
++  if (last == m_asked)
++    return;
++  m_asked = last;
++  for (const KODI::UTILS::SoundRequest& asked : CSoundDisplays::Asked())
++    if (std::ranges::none_of(m_jobs, [&asked](const Job& j) { return j.number == asked.number; }))
++      m_jobs.push_back(
++          {asked.number, asked.node, asked.output, NameOn(asked.node, asked.output), {}});
++}
++
++void CSoundLight::Light(Job& job, int64_t now)
++{
++  // (before it is on: nothing turns it off meanwhile)
++  m_host.Hold(job.node, job.output);
++  // (it is on already, or came on since it was asked for: with the picture, with the second screen, for
++  // the other one of the two settings)
++  const auto same = [&job](const auto& o) { return o.node == job.node && o.output == job.output; };
++  if (std::erase_if(m_held, same) != 0 || DisplayOn(job.node, job.output).lit ||
++      std::ranges::any_of(m_jobs, [&same](const Job& j)
++                          { return same(j) && j.job.Now() == CJob::Phase::LISTENS; }))
++  {
++    job.job.Lit(now);
++    return;
++  }
++  // (one that has just been plugged in is known by its name only now)
++  job.name = NameOn(job.node, job.output);
++  if (job.number)
++    m_host.Tell(IHost::Say::TURNS_ON, job.name);
++  const IHost::Device device = m_host.DeviceOf(job.node);
++  m_done = false;
++  m_asks = true;
++  m_thread = std::thread(
++      [this, device, output = job.output]
++      {
++        const auto began = std::chrono::steady_clock::now();
++        if (device.fd < 0)
++        {
++          m_answer = {};
++          m_answer.why = "its graphics card cannot be asked for it";
++        }
++        else
++          m_answer = SECOND_SCREEN::LightForSound(device.fd, device.first, output, device.needsPicture);
++        m_took = std::chrono::duration_cast<std::chrono::milliseconds>(
++                     std::chrono::steady_clock::now() - began)
++                     .count();
++        m_done = true;
++      });
++  pthread_setname_np(m_thread.native_handle(), "SoundLight");
++}
++
++void CSoundLight::Stays(const Job& job, const std::string& why)
++{
++  CLog::Log(LOGWARNING, "Sound outputs: {} {} ({}) is not used for the sound: {}", job.node,
++            job.output, job.name, why);
++  if (job.number && CSoundDisplays::End(job.number))
++    m_host.Tell(IHost::Say::STAYS, job.name);
++}
++
++void CSoundLight::TakeAnswer(int64_t now)
++{
++  if (!m_asks || !m_done)
++    return;
++  m_thread.join();
++  m_asks = false;
++  const auto job = std::ranges::find_if(m_jobs, [](const Job& j)
++                                        { return j.job.Now() == CJob::Phase::LIGHTS; });
++  if (job == m_jobs.end())
++    return;
++  if (m_answer.why.empty())
++  {
++    CLog::Log(LOGINFO, "Sound outputs: {} {} ({}) {} in {}x{} @ {} Hz{}, after {} ms", job->node,
++              job->output, job->name, m_answer.was ? "was on already," : "is on, black,",
++              m_answer.mode.hdisplay, m_answer.mode.vdisplay, m_answer.mode.vrefresh,
++              m_answer.picture.fb ? ", with a picture of its own" : "", m_took);
++    m_host.Lit(job->node, job->output, m_answer.picture);
++    job->job.Lit(now);
++    return;
++  }
++  Stays(*job, m_answer.why);
++  const std::string node = job->node, output = job->output;
++  m_jobs.erase(job);
++  m_host.LetGo(node, output);
++  m_host.NotLit(node, output, m_answer.why);
++}
++
++bool CSoundLight::Step(Job& job, const Facts& facts)
++{
++  CJob::Facts now;
++  now.now = facts.now;
++  now.wanted = job.number ? CSoundDisplays::Waits(job.number) : m_host.Missing(job.node, job.output);
++  now.film = facts.film;
++  now.busy = facts.busy || Asks();
++  const bool lit = job.job.Now() == CJob::Phase::LISTENS;
++  switch (job.job.Next(now))
++  {
++    case CJob::Do::NOTHING:
++      return false;
++    case CJob::Do::TELL_FILM:
++      CLog::Log(LOGINFO,
++                "Sound outputs: {} {} ({}) is turned on for its sound once the film in native Dolby "
++                "Vision is over",
++                job.node, job.output, job.name);
++      m_host.Tell(IHost::Say::AFTER_FILM, job.name);
++      return false;
++    case CJob::Do::LIGHT:
++      Light(job, facts.now);
++      return false;
++    case CJob::Do::LOOK:
++      CLog::Log(LOGINFO, "Sound outputs: no sound output came with {} {} yet: they are looked at again",
++                job.node, job.output);
++      m_host.Look();
++      return false;
++    case CJob::Do::GIVE_UP:
++      Stays(job, "its output is on, and no sound output has come with it");
++      break;
++    case CJob::Do::END:
++      break;
++  }
++  if (lit)
++    m_held.push_back({job.node, job.output, facts.now + SOUND_LIGHT::STAYS});
++  return true;
++}
++
++void CSoundLight::Tick(const Facts& facts)
++{
++  TakeRequests();
++  if (m_jobs.empty() && m_held.empty())
++    return;
++  TakeAnswer(facts.now);
++  for (std::size_t i = 0; i < m_jobs.size();)
++  {
++    // (as it is told of nothing here that adds to the list)
++    if (Step(m_jobs[i], facts))
++      m_jobs.erase(m_jobs.begin() + i);
++    else
++      ++i;
++  }
++  for (std::size_t i = 0; i < m_held.size();)
++  {
++    if (facts.now < m_held[i].until)
++    {
++      ++i;
++      continue;
++    }
++    const Held held = std::move(m_held[i]);
++    m_held.erase(m_held.begin() + i);
++    // (another request for it may be on its way)
++    if (std::ranges::none_of(m_jobs, [&held](const Job& j)
++                             { return j.node == held.node && j.output == held.output; }))
++      m_host.LetGo(held.node, held.output);
++  }
++}
++
++void CSoundLight::Wait(int64_t now)
++{
++  // (seconds at most: the driver takes a request, or has another one on its way, LightForSound())
++  while (m_asks && !m_done)
++    std::this_thread::sleep_for(std::chrono::milliseconds(2));
++  TakeAnswer(now);
++}
+diff --git a/xbmc/windowing/gbm/SoundLight.h b/xbmc/windowing/gbm/SoundLight.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d95f5e4c9005e575237e35ea01b06a1a7b0c25e
+--- /dev/null
++++ b/xbmc/windowing/gbm/SoundLight.h
+@@ -0,0 +1,132 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "SecondOutput.h"
++#include "SoundLightPlan.h"
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++/*!
++ * \brief Hades: turns on, black, the outputs that are needed for their sound alone while Kodi runs: that
++ *        of a receiver that was just chosen in the audio settings (KODI::UTILS::CSoundDisplays), and
++ *        that of one whose sound is in use, which came back or was off when Kodi started
++ *        (docs/how-it-works.md, "Sound on another output")
++ *
++ * An output of a graphics card has its sound output only while it is on. Until that sound output is
++ * there, the sound stays where it is, and so it does where the output cannot be turned on: then it is
++ * said, and the output goes off again. One output at a time, on a thread that lives as long as the
++ * request to the driver; everything else is on Kodi's thread, with each pass (Tick()).
++ */
++class CSoundLight
++{
++public:
++  //! What this needs of the rest of Kodi (CWinSystemGbm; the test of the host)
++  class IHost
++  {
++  public:
++    enum class Say
++    {
++      TURNS_ON,
++      AFTER_FILM, //!< it waits for the end of the film
++      STAYS, //!< it could not be used: the sound is where it was
++    };
++    struct Device
++    {
++      int fd{-1}; //!< -1: nothing can be asked of it
++      SECOND_SCREEN::First first;
++      bool needsPicture{false};
++    };
++    virtual ~IHost() = default;
++    virtual Device DeviceOf(const std::string& node) = 0;
++    //! The output is not turned off as one that Kodi does not use; and it may be again
++    virtual void Hold(const std::string& node, const std::string& output) = 0;
++    virtual void LetGo(const std::string& node, const std::string& output) = 0;
++    virtual void Lit(const std::string& node, const std::string& output, BlackPicture picture) = 0;
++    virtual void NotLit(const std::string& node,
++                        const std::string& output,
++                        const std::string& why) = 0;
++    //! Whether the sound in use needs that output, and does not have its sound output yet
++    virtual bool Missing(const std::string& node, const std::string& output) = 0;
++    //! The audio engine is to look at its outputs again
++    virtual void Look() = 0;
++    virtual void Tell(Say what, const std::string& display) = 0;
++  };
++
++  explicit CSoundLight(IHost& host) : m_host(host) {}
++  ~CSoundLight();
++  CSoundLight(const CSoundLight&) = delete;
++  CSoundLight& operator=(const CSoundLight&) = delete;
++
++  //! The sound in use is of this output, which is off
++  void Bring(const std::string& node, const std::string& output);
++
++  struct Facts
++  {
++    int64_t now{0}; //!< in ms
++    bool film{false}; //!< a film has the output of the picture for itself (native Dolby Vision)
++    bool busy{false}; //!< a mode is being changed, or another output of the card
++  };
++  void Tick(const Facts& facts);
++
++  //! A request is with the driver: nothing else is asked of it meanwhile
++  bool Asks() const { return m_asks; }
++  //! ... and it is done when this returns, and what came of it is known (before Kodi moves to another
++  //! output)
++  void Wait(int64_t now);
++
++private:
++  struct Job
++  {
++    uint64_t number{0}; //!< of the request (KODI::UTILS::SoundRequest); 0: Bring()
++    std::string node;
++    std::string output;
++    std::string name; //!< for a person
++    SOUND_LIGHT::CJob job;
++  };
++  //! An output that is on, and is let go at a time
++  struct Held
++  {
++    std::string node;
++    std::string output;
++    int64_t until{0};
++  };
++  void TakeRequests();
++  void Light(Job& job, int64_t now);
++  void TakeAnswer(int64_t now);
++  //! \return whether the job is over
++  bool Step(Job& job, const Facts& facts);
++  void Stays(const Job& job, const std::string& why);
++
++  IHost& m_host;
++  std::vector<Job> m_jobs;
++  std::vector<Held> m_held;
++  uint64_t m_asked{0};
++
++  std::thread m_thread;
++  bool m_asks{false};
++  std::atomic<bool> m_done{false};
++  SECOND_SCREEN::LitForSound m_answer; //!< (of the thread until m_done)
++  int64_t m_took{0}; //!< ... in ms
++};
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/SoundLightPlan.h b/xbmc/windowing/gbm/SoundLightPlan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69ef73e13efbfac8bd877636ebaa9c7945e20fd
+--- /dev/null
++++ b/xbmc/windowing/gbm/SoundLightPlan.h
+@@ -0,0 +1,161 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstddef>
++#include <cstdlib>
++#include <iterator>
++#include <utility>
++#include <vector>
++
++#include <xf86drmMode.h>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++/*
++ * What is decided of an output that is turned on for its sound alone, with nothing of GL, DRM or Kodi
++ * in it (docs/how-it-works.md, "Sound on another output"). CSoundLight (SoundLight.h) does it.
++ */
++namespace SOUND_LIGHT
++{
++
++/*!
++ * \brief The modes to turn such an output on in, in the order in which the driver is asked
++ *
++ * It shows nothing, so the mode is only what the sound needs: 1080p at 60 Hz carries every format that
++ * an HDMI output takes (the Dolby TrueHD and DTS-HD of eight channels at 192 kHz need a pixel clock
++ * of 74.25 MHz or more), and asks the graphics card for a quarter of what the 4K that a receiver
++ * prefers does, so that there is the most left for the output with the picture. Then 720p, which has
++ * just that clock, and what the display itself prefers.
++ */
++inline std::vector<drmModeModeInfo> ModesFor(const std::vector<drmModeModeInfo>& modes)
++{
++  constexpr uint32_t LEAST_KHZ = 74000; // (74.176 MHz: 720p at 59.94 Hz, 1080p at 23.976 Hz)
++  std::vector<drmModeModeInfo> best;
++  const auto add = [&best](const drmModeModeInfo& mode)
++  {
++    if (std::ranges::none_of(best, [&mode](const drmModeModeInfo& m)
++                             { return m.hdisplay == mode.hdisplay && m.vdisplay == mode.vdisplay &&
++                                      m.vrefresh == mode.vrefresh; }))
++      best.push_back(mode);
++  };
++  for (const auto& [width, height] : {std::pair{1920, 1080}, std::pair{1280, 720}})
++  {
++    const drmModeModeInfo* chosen = nullptr;
++    for (const drmModeModeInfo& mode : modes)
++    {
++      if (mode.hdisplay != width || mode.vdisplay != height || mode.clock < LEAST_KHZ)
++        continue;
++      const auto away = [](const drmModeModeInfo& m)
++      { return std::abs(static_cast<int>(m.vrefresh) - 60); };
++      if (!chosen || away(mode) < away(*chosen))
++        chosen = &mode;
++    }
++    if (chosen)
++      add(*chosen);
++  }
++  for (const drmModeModeInfo& mode : modes)
++    if (mode.type & DRM_MODE_TYPE_PREFERRED)
++      add(mode);
++  if (best.empty() && !modes.empty())
++    add(modes.front());
++  return best;
++}
++
++using Ms = int64_t;
++
++//! Nothing says that its sound output is there: the audio engine is told to look (each once)
++inline constexpr Ms LOOK_AGAIN[] = {1500, 4000};
++//! ... and it is given up
++inline constexpr Ms LISTENS = 10000;
++//! The sound was sent there: the output is kept on so long until the graphics side knows that it is in
++//! use (CDRMUtils::DecideSoundOutputs()), or that it is not
++inline constexpr Ms STAYS = 5000;
++
++/*!
++ * \brief An output that is to be turned on for its sound, from when that is asked for until the sound
++ *        output is there, or it is given up
++ */
++class CJob
++{
++public:
++  enum class Phase
++  {
++    WAITS, //!< something is in the way
++    LIGHTS, //!< the graphics card is being asked
++    LISTENS, //!< it is on: its sound output is to come
++  };
++  enum class Do
++  {
++    NOTHING,
++    TELL_FILM, //!< say that it waits for the end of the film
++    LIGHT,
++    LOOK, //!< the audio engine is to look at its outputs
++    END, //!< its sound output is there, or nobody wants it any more
++    GIVE_UP, //!< no sound output came
++  };
++  struct Facts
++  {
++    Ms now{0};
++    bool wanted{false}; //!< somebody waits for its sound output still
++    bool film{false}; //!< a film has the output of the picture for itself (native Dolby Vision)
++    bool busy{false}; //!< the graphics card is on its way to something else
++  };
++
++  Do Next(const Facts& facts)
++  {
++    // (what was asked of the card is done first, whatever became of it: Lit())
++    if (m_phase == Phase::LIGHTS)
++      return Do::NOTHING;
++    if (!facts.wanted)
++      return Do::END;
++    if (m_phase == Phase::WAITS)
++    {
++      if (facts.film)
++        return std::exchange(m_filmTold, true) ? Do::NOTHING : Do::TELL_FILM;
++      if (facts.busy)
++        return Do::NOTHING;
++      m_phase = Phase::LIGHTS;
++      return Do::LIGHT;
++    }
++    const Ms since = facts.now - m_since;
++    if (since >= LISTENS)
++      return Do::GIVE_UP;
++    if (m_looks < std::size(LOOK_AGAIN) && since >= LOOK_AGAIN[m_looks])
++    {
++      ++m_looks;
++      return Do::LOOK;
++    }
++    return Do::NOTHING;
++  }
++  //! The graphics card has taken it
++  void Lit(Ms now)
++  {
++    m_phase = Phase::LISTENS;
++    m_since = now;
++  }
++  Phase Now() const { return m_phase; }
++
++private:
++  Phase m_phase{Phase::WAITS};
++  Ms m_since{0};
++  std::size_t m_looks{0};
++  bool m_filmTold{false};
++};
++
++} // namespace SOUND_LIGHT
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index be9db8d22655e00ceda05c298a2e58773298c46f..a941c9d68eed7111c168db9eb0503b71bab47da8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -513,6 +513,7 @@ bool CWinSystemGbm::DestroyWindowSystem()
+ {
+   CLog::Log(LOGDEBUG, "CWinSystemGbm::{} - deinitialized DRM", __FUNCTION__);
+ 
++  EndSoundLight();
+   m_displayWatch.reset();
+   m_libinput.reset();
+   m_bootOptions.Unregister();
+@@ -6537,6 +6538,8 @@ CWinSystemGbm::OutputMoved CWinSystemGbm::MoveOutputTo(CDRMConnector* target, co
+ 
+   // Hades: the second screen off: it may be on that very output, or on the CRTC that this one needs
+   LeaveSecondScreen("Kodi moves to another display");
++  // Hades: ... and what is asked of the driver for an output that comes on for its sound
++  LeaveSoundLight();
+ 
+   // Planned (the output read again, its display probed), and asked of the driver with a buffer
+   // of the size of the window there: nothing changes where it would not take it
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 775d4e7c9f13a537efdb4c8344db2a3dbf376858..1fa5479de2690c95fc968cd214ada0a4724cbc96 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -576,6 +576,17 @@ protected:
+   //! Hades: this is on its way to another output, to sleep or to its end: whoever has another output of
+   //! the graphics card for a picture of its own (the second screen, SecondScreen.h) turns it off first
+   virtual void LeaveSecondScreen(const char* why) {}
++  /*!
++   * \brief Hades: with each pass, the outputs that are on, or are to come on, for their sound alone
++   *        (SoundLight.h; WinSystemGbmSoundLight.cpp)
++   * \param secondBusy the second screen is on its way on or off
++   */
++  void TickSoundLight(bool secondBusy);
++  //! Hades: ... a request of it is with the driver: whoever has one of its own to make waits
++  bool SoundLightAsks() const;
++  //! Hades: ... that request is waited for, and what came of it is known
++  void LeaveSoundLight();
++  void EndSoundLight();
+   //! Hades: the outputs of the graphics card in use, with what is connected to them now, and the one in use
+   std::vector<DRMOutput> SwitchOutputs(int& inUse);
+   //! Hades: SwitchDisplay() is on its way
+@@ -1577,6 +1588,9 @@ private:
+   //! ... whether somebody said that the display in use shows Kodi on its output (remember: it is
+   //! noted down)
+   bool DisplaySeen(bool remember);
++  struct SoundLight;
++  std::shared_ptr<SoundLight> m_soundLight; //!< Hades: TickSoundLight()
++  int64_t m_soundLook{0}; //!< ... when it looks at the outputs next, in ms
+   KODI::WINDOWING::GBM::DISPLAY_SWITCH::CDisplaySwitch m_displaySwitch;
+   bool m_displaySwitchQueued{false}; //!< a step is posted
+   CDRMConnector* m_switchFrom{nullptr};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index db34f0755f1f2203b8e7187b789f56eb6ba1fa9b..878d1dbca325c1734964b9200a627790f6ed4df3 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -960,6 +960,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   LookForHdrSlot();
+   // Hades: ... and the second screen (SecondScreen.h; nothing while its setting is off)
+   TickSecondScreen();
++  // Hades: ... and the outputs that come on for their sound alone (SoundLight.h)
++  TickSoundLight(m_second && m_second->ComesOn());
+   m_secondFrame = true;
+ 
+ #ifdef HAVE_DVBRIDGE
+@@ -4232,7 +4234,6 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+     SdrAsHdr10Update();
+ #endif
+   m_guiBackDrawn = false; // (Hades: EndGuiComposite())
+-  m_backClearWaits = false;
+   m_guiFboDrawing = false; // (Hades: CaptureStateBlock())
+   m_backClearWaits = false;
+   // (Hades: the pass 7 mask of this frame is asked for by its picture, DVTilesUpdate(): what a
+diff --git a/xbmc/windowing/gbm/WinSystemGbmSecondScreen.cpp b/xbmc/windowing/gbm/WinSystemGbmSecondScreen.cpp
+index 7df794f27360dd82d2a2275f1a536ef4e1f1d3fb..03537193c9304fe712dc0b3cc010cbf9f17f0bee 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmSecondScreen.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmSecondScreen.cpp
+@@ -307,8 +307,9 @@ void CWinSystemGbmGLESContext::TickSecondScreen()
+     if (plane)
+       facts.first.planes.push_back(plane->GetPlaneId());
+   facts.moving = DisplaySwitchActive();
++  // (an output that comes on for its sound is waited for: one change of the card at a time)
+   facts.on = drm->IsActive() && !drm->ModesetPending() && !drm->ModesetRetryPending() &&
+-             drm->SelectedModeOnOutput();
++             drm->SelectedModeOnOutput() && !SoundLightAsks();
+   facts.hz = mode->htotal && mode->vtotal
+                  ? mode->clock * 1000.0 / (static_cast<double>(mode->htotal) * mode->vtotal)
+                  : mode->vrefresh;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmSoundLight.cpp b/xbmc/windowing/gbm/WinSystemGbmSoundLight.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d449b5a6e1d9743368efd8f8b3b633326a2b76cd
+--- /dev/null
++++ b/xbmc/windowing/gbm/WinSystemGbmSoundLight.cpp
+@@ -0,0 +1,227 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++// Hades: the outputs that are on for their sound alone (SoundLight.h, which says what becomes of each;
++// here is what it needs of Kodi)
++
++#include "WinSystemGbm.h"
++
++#include "ServiceBroker.h"
++#include "SoundLight.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "drm/DRMAtomic.h"
++#include "drm/DRMDisplayWatch.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
++#include "utils/SoundDisplays.h"
++#include "utils/SoundOutputs.h"
++#include "utils/StringUtils.h"
++
++#include <algorithm>
++#include <chrono>
++#include <memory>
++
++using namespace KODI::WINDOWING::GBM;
++
++namespace
++{
++//! What is connected and what is on is compared so often (each of them kept, none read of the card)
++constexpr int64_t LOOK_EVERY_MS = 100;
++//! A display that was plugged in is read this long after its event, as those of Kodi's own device are
++constexpr int64_t PLUGGED_MS = 1500;
++
++int64_t NowMs()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++class CSoundLightHost : public CSoundLight::IHost
++{
++public:
++  explicit CSoundLightHost(std::shared_ptr<CDRMAtomic> drm) : m_drm(std::move(drm)) {}
++
++  Device DeviceOf(const std::string& node) override
++  {
++    const CDRMUtils::SoundDevice of = m_drm->DeviceForSound(node);
++    Device device;
++    device.fd = of.fd;
++    device.first.connector = of.connector;
++    device.first.crtc = of.crtc;
++    device.first.planes = of.planes;
++    device.needsPicture = of.needsPicture;
++    return device;
++  }
++  void Hold(const std::string& node, const std::string& output) override
++  {
++    m_drm->HoldForSound(node, output);
++  }
++  void LetGo(const std::string& node, const std::string& output) override
++  {
++    m_drm->LetSoundGo(node, output);
++  }
++  void Lit(const std::string& node, const std::string& output, BlackPicture picture) override
++  {
++    m_drm->SoundOutputLit(node, output, picture);
++  }
++  void NotLit(const std::string& node, const std::string& output, const std::string& why) override
++  {
++    m_drm->SoundOutputNotLit(node, output, why);
++  }
++  bool Missing(const std::string& node, const std::string& output) override
++  {
++    if (!m_drm->SoundInUseOn(node, output))
++      return false;
++    for (const KODI::UTILS::SoundDisplay& display : KODI::UTILS::CSoundDisplays::Get())
++    {
++      if (display.node != node || display.output != output)
++        continue;
++      if (!display.connected)
++        return false;
++      uint64_t generation = 0;
++      const auto sound = KODI::UTILS::CSoundOutputsInUse::Get(generation);
++      const bool heard = std::ranges::any_of(
++          sound, [&display](const KODI::UTILS::SoundOutput& s)
++          { return !s.fromBefore && KODI::UTILS::SameDisplay(s.identity, display.identity); });
++      return !display.lit || !heard;
++    }
++    return false;
++  }
++  void Look() override
++  {
++    if (IAE* engine = CServiceBroker::GetActiveAE())
++      engine->DeviceChange();
++  }
++  void Tell(Say what, const std::string& display) override
++  {
++    const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++    std::string text = strings.Get(what == Say::TURNS_ON     ? 66271
++                                   : what == Say::AFTER_FILM ? 66272
++                                                             : 66273);
++    StringUtils::Replace(text, "{0}", display);
++    CGUIDialogKaiToast::QueueNotification(
++        what == Say::STAYS ? CGUIDialogKaiToast::Warning : CGUIDialogKaiToast::Info,
++        strings.Get(292), text, what == Say::TURNS_ON ? 4000 : 8000);
++  }
++
++private:
++  const std::shared_ptr<CDRMAtomic> m_drm;
++};
++
++//! The two lists of audio outputs, where the user has them on the screen
++void RefreshSoundLists()
++{
++  const auto gui = CServiceBroker::GetGUI();
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!gui || !settings ||
++      gui->GetWindowManager().GetActiveWindow() != WINDOW_SETTINGS_SYSTEM)
++    return;
++  for (const char* id : {CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE,
++                         CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE})
++    if (const auto setting = std::dynamic_pointer_cast<CSettingString>(settings->GetSetting(id)))
++      setting->UpdateDynamicOptions();
++}
++} // namespace
++
++struct CWinSystemGbm::SoundLight
++{
++  explicit SoundLight(const std::shared_ptr<CDRMAtomic>& drm) : host(drm), light(host) {}
++  CSoundLightHost host;
++  CSoundLight light;
++  int64_t look{0};
++  unsigned int plugged{0}; //!< CDRMDisplayWatch::OtherHotplugs()
++};
++
++void CWinSystemGbm::TickSoundLight(bool secondBusy)
++{
++  if (!m_DRM)
++    return;
++  const int64_t now = NowMs();
++  if (!m_soundLight)
++  {
++    const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++    if (!drm)
++    {
++      // (legacy modesetting turns nothing on: what is connected is told all the same)
++      if (now >= m_soundLook)
++      {
++        m_soundLook = now + LOOK_EVERY_MS;
++        m_DRM->LookAtSoundOutputs(false);
++      }
++      return;
++    }
++    m_soundLight = std::make_shared<SoundLight>(drm);
++    m_soundLight->plugged = m_displayWatch ? m_displayWatch->OtherHotplugs() : 0;
++    drm->SetSoundLighter(
++        [this](const std::string& node, const std::string& output)
++        {
++          if (!m_soundLight)
++            return false;
++          m_soundLight->light.Bring(node, output);
++          return true;
++        });
++  }
++
++  SoundLight& sound = *m_soundLight;
++  const auto drm = std::static_pointer_cast<CDRMAtomic>(m_DRM);
++  const bool settled = drm->IsActive() && !drm->ModesetPending() && !drm->ModesetRetryPending() &&
++                       drm->SelectedModeOnOutput() && !DisplaySwitchActive();
++  if (now >= m_soundLook)
++  {
++    m_soundLook = now + LOOK_EVERY_MS;
++    // (a display plugged into another graphics card, which Kodi's own looks do not read)
++    if (m_displayWatch && m_displayWatch->OtherHotplugs() != sound.plugged &&
++        m_displayWatch->SinceOtherHotplugMs() >= PLUGGED_MS && !sound.light.Asks() &&
++        !ModesInTheWay())
++    {
++      sound.plugged = m_displayWatch->OtherHotplugs();
++      drm->RefreshHeldDevices();
++    }
++    if (m_DRM->LookAtSoundOutputs(settled && !sound.light.Asks()))
++      RefreshSoundLists();
++  }
++
++  CSoundLight::Facts facts;
++  facts.now = now;
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  facts.film = NativeDVOutputInUse() && player && player->IsPlayingVideo();
++  facts.busy = secondBusy || !settled || !drm->OtherOutputsSettled();
++  sound.light.Tick(facts);
++}
++
++bool CWinSystemGbm::SoundLightAsks() const
++{
++  return m_soundLight && m_soundLight->light.Asks();
++}
++
++void CWinSystemGbm::LeaveSoundLight()
++{
++  if (m_soundLight)
++    m_soundLight->light.Wait(NowMs());
++}
++
++void CWinSystemGbm::EndSoundLight()
++{
++  if (!m_soundLight)
++    return;
++  LeaveSoundLight();
++  if (m_DRM)
++    m_DRM->SetSoundLighter({});
++  m_soundLight.reset();
++}
+diff --git a/xbmc/windowing/gbm/drm/CMakeLists.txt b/xbmc/windowing/gbm/drm/CMakeLists.txt
+index 537ee611e65dbf65fa192dbb80758b1998488e1c..0ddc3a4a77c2c6cc491d506003fdfb02353926c2 100644
+--- a/xbmc/windowing/gbm/drm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/drm/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(SOURCES DRMAtomic.cpp
+ 
+ set(HEADERS BootOption.h
+             DRMAtomic.h
++            DRMBlackPicture.h
+             DRMConnector.h
+             DRMCrtc.h
+             DRMDisplayWatch.h
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index 43d86d4aec79415a0385f1bf3e212662a2140257..e841b51df83705a0f1520f75c9f8e9cd2b99a667 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -50,7 +50,6 @@
+ #include <linux/sync_file.h>
+ #include <poll.h>
+ #include <sys/ioctl.h>
+-#include <sys/mman.h>
+ #include <unistd.h>
+ 
+ using namespace KODI::WINDOWING::GBM;
+@@ -1878,7 +1877,9 @@ bool CDRMAtomic::CommitDue() const
+ {
+   const auto now = std::chrono::steady_clock::now();
+   const bool waiting = !m_retiredVideoLayer.expired() && (!m_gui_plane || !m_video_plane);
+-  return (m_active && (m_modesetRetry.Due(now) || waiting)) ||
++  // (Hades: an output that was on for its sound goes off with it, TakeOwnSoundDropped(), also where
++  // nothing on the screen changes)
++  return (m_active && (m_modesetRetry.Due(now) || waiting || m_soundDropped.contains(GetNode()))) ||
+          (m_otherOutputsOff && now >= *m_otherOutputsOff);
+ }
+ 
+@@ -1978,67 +1979,12 @@ void CDRMAtomic::DestroyDrm()
+   // Hades: the black pictures of the outputs lit again for their sound (BringBack()), before the
+   // device is closed; the console has the device back when it is
+   for (auto& [name, lit] : m_litAgain)
+-  {
+-    if (lit.black.fb)
+-      drmModeRmFB(m_fd, lit.black.fb);
+-    if (lit.black.handle)
+-    {
+-      drm_mode_destroy_dumb destroy{};
+-      destroy.handle = lit.black.handle;
+-      drmIoctl(m_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+-    }
+-  }
++    LetBlackPictureGo(m_fd, lit.black);
+   m_litAgain.clear();
+   m_soundBringBack.clear();
+   CDRMUtils::DestroyDrm();
+ }
+ 
+-bool CDRMAtomic::MakeBlackPicture(BlackPicture& picture, uint32_t width, uint32_t height) const
+-{
+-  drm_mode_create_dumb create{};
+-  create.width = width;
+-  create.height = height;
+-  create.bpp = 32;
+-  if (drmIoctl(m_fd, DRM_IOCTL_MODE_CREATE_DUMB, &create) != 0)
+-    return false;
+-  const auto destroy = [this, &create]
+-  {
+-    drm_mode_destroy_dumb d{};
+-    d.handle = create.handle;
+-    drmIoctl(m_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+-  };
+-  // (black: XRGB8888 of zeros, written here rather than taken from the driver)
+-  drm_mode_map_dumb map{};
+-  map.handle = create.handle;
+-  if (drmIoctl(m_fd, DRM_IOCTL_MODE_MAP_DUMB, &map) != 0)
+-  {
+-    destroy();
+-    return false;
+-  }
+-  void* pixels = mmap(nullptr, create.size, PROT_WRITE, MAP_SHARED, m_fd, map.offset);
+-  if (pixels == MAP_FAILED)
+-  {
+-    destroy();
+-    return false;
+-  }
+-  std::memset(pixels, 0, create.size);
+-  munmap(pixels, create.size);
+-  uint32_t handles[4] = {create.handle, 0, 0, 0};
+-  uint32_t pitches[4] = {create.pitch, 0, 0, 0};
+-  uint32_t offsets[4] = {0, 0, 0, 0};
+-  uint32_t fb = 0;
+-  if (drmModeAddFB2(m_fd, width, height, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) !=
+-      0)
+-  {
+-    destroy();
+-    return false;
+-  }
+-  picture.handle = create.handle;
+-  picture.fb = fb;
+-  picture.size = create.size;
+-  return true;
+-}
+-
+ bool CDRMAtomic::BringBack(int flags)
+ {
+   using KEEP_OUTPUTS::BringBackResult;
+@@ -2169,7 +2115,7 @@ bool CDRMAtomic::BringBack(int flags)
+           how = "no primary plane of its CRTC is free";
+           continue;
+         }
+-        if (!lit.black.fb && !MakeBlackPicture(lit.black, mode.hdisplay, mode.vdisplay))
++        if (!lit.black.fb && !MakeBlackPicture(m_fd, lit.black, mode.hdisplay, mode.vdisplay))
+         {
+           how = "no black picture could be made for it";
+           continue;
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index 24bc20b0da1732614f8fed30ae3c419ac5f1d360..b177b8fa1d14e583ad6b41dd204eec72d2bed7dc 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -288,14 +288,6 @@ private:
+   //! added anything
+   bool BringBack(int flags);
+   bool BringsBackOutputs() const override { return true; }
+-  //! Hades: a black picture for such an output, where the driver needs a plane on a CRTC that is on
+-  struct BlackPicture
+-  {
+-    uint32_t handle{0};
+-    uint32_t fb{0};
+-    uint64_t size{0};
+-  };
+-  bool MakeBlackPicture(BlackPicture& picture, uint32_t width, uint32_t height) const;
+   //! Hades: of an output lit again, the blob of its mode and its black picture: kept until Kodi
+   //! ends, as a request that the driver took may be committed again (FinishRequest())
+   struct LitAgain
+diff --git a/xbmc/windowing/gbm/drm/DRMBlackPicture.h b/xbmc/windowing/gbm/drm/DRMBlackPicture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a24392689603685e48ed94c0a9acda5bfea16c69
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/DRMBlackPicture.h
+@@ -0,0 +1,88 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++
++#include <drm_fourcc.h>
++#include <drm_mode.h>
++#include <sys/mman.h>
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++//! Hades: a black picture for an output that is on for its sound alone, where the driver needs a
++//! plane on a CRTC that is on (amdgpu)
++struct BlackPicture
++{
++  uint32_t handle{0};
++  uint32_t fb{0};
++  uint64_t size{0};
++};
++
++//! ... its memory goes; not while an output shows it: the kernel turns that output off then
++inline void LetBlackPictureGo(int fd, BlackPicture& picture)
++{
++  if (picture.fb)
++    drmModeRmFB(fd, picture.fb);
++  if (picture.handle)
++  {
++    drm_mode_destroy_dumb destroy{};
++    destroy.handle = picture.handle;
++    drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
++  }
++  picture = {};
++}
++
++inline bool MakeBlackPicture(int fd, BlackPicture& picture, uint32_t width, uint32_t height)
++{
++  drm_mode_create_dumb create{};
++  create.width = width;
++  create.height = height;
++  create.bpp = 32;
++  if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create) != 0)
++    return false;
++  BlackPicture made;
++  made.handle = create.handle;
++  made.size = create.size;
++  const auto refused = [fd, &made]
++  {
++    LetBlackPictureGo(fd, made);
++    return false;
++  };
++  // (black: XRGB8888 of zeros, written here rather than taken from the driver)
++  drm_mode_map_dumb map{};
++  map.handle = create.handle;
++  if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &map) != 0)
++    return refused();
++  void* pixels = mmap(nullptr, create.size, PROT_WRITE, MAP_SHARED, fd, map.offset);
++  if (pixels == MAP_FAILED)
++    return refused();
++  std::memset(pixels, 0, create.size);
++  munmap(pixels, create.size);
++  const uint32_t handles[4] = {create.handle, 0, 0, 0};
++  const uint32_t pitches[4] = {create.pitch, 0, 0, 0};
++  const uint32_t offsets[4] = {0, 0, 0, 0};
++  if (drmModeAddFB2(fd, width, height, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &made.fb,
++                    0) != 0)
++    return refused();
++  picture = made;
++  return true;
++}
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+index 8423c2a74275f83690692d7bbfeab6bedb4d7677..fc49df69a26262936e460bb7973806289377069a 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+@@ -1764,6 +1764,11 @@ void CDRMDisplayWatch::Watch()
+             // the converter behind the port is read again when it is asked next)
+             CDetectedProperty::DisplayLooked();
+           }
++          else
++          {
++            m_lastOtherHotplug.store(Now(), std::memory_order_relaxed);
++            m_otherHotplugs.fetch_add(1, std::memory_order_release);
++          }
+         }
+         udev_device_unref(device);
+       }
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.h b/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
+index ea95e07e342f553dc9faba47e75b57790453f186..34932d5ddd9b3cfd074fda54e493b0bb772ea1d8 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
+@@ -112,6 +112,12 @@ public:
+   //! Hades: the hot-plug events of the device in use heard so far (from any thread): one since
+   //! the last look at the display has it probed when the next video starts (CDisplayLook)
+   unsigned int Hotplugs() const { return m_hotplugs.load(std::memory_order_acquire); }
++  //! Hades: ... and those of the other graphics devices, and how long ago the last one was heard, in ms
++  unsigned int OtherHotplugs() const { return m_otherHotplugs.load(std::memory_order_acquire); }
++  int64_t SinceOtherHotplugMs() const
++  {
++    return Now() - m_lastOtherHotplug.load(std::memory_order_relaxed);
++  }
+   //! Hades: Kodi probed the outputs of its device after such an event and one of them changed
+   //! (CDRMUtils::RefreshOtherOutputs()): the outputs are looked at again, as the kernel has them now,
+   //! which a look taken before the probe did not find (issue #43; from any thread)
+@@ -222,6 +228,8 @@ private:
+   DRMOutput m_movedTo;
+   std::atomic<int64_t> m_videoSeen;
+   std::atomic<unsigned int> m_hotplugs{0}; //!< see Hotplugs()
++  std::atomic<unsigned int> m_otherHotplugs{0}; //!< see OtherHotplugs()
++  std::atomic<int64_t> m_lastOtherHotplug{0};
+   std::atomic<bool> m_lookAgain{false}; //!< see LookAgain()
+   std::atomic<int64_t> m_lastHotplug{0}; //!< see SinceHotplugMs()
+   std::atomic<int> m_inUseDolbyVision{-1}; //!< see SetInUseDolbyVision(); -1: nothing new
+diff --git a/xbmc/windowing/gbm/drm/DRMSoundOutputs.h b/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
+index 70c3fc7c0b13b7de583906cff173df00dc28e207..fda7466e76cfef5dccffdbf3853e9deb5fe789f3 100644
+--- a/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
++++ b/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
+@@ -55,6 +55,8 @@ struct GraphicsDevice
+   std::string node; //!< "/dev/dri/card1"
+   std::string pci; //!< its PCI address ("0000:01:00.0"); empty when it is not on PCI
+   std::vector<GraphicsOutput> outputs;
++  //! Hades: an output of it can be turned on in a request of its own (atomic modesetting)
++  bool atomic{false};
+ };
+ 
+ //! Hades: whether a type of connector (drmModeGetConnectorTypeName()) can carry sound
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+index 07eae4061ba491249546428ed6d3060b4cd97c26..58e94112724e317d737443928fdedb22158ab89c 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -1521,12 +1521,13 @@ bool CDRMUtils::RestoreOriginalMode()
+ 
+ bool CDRMUtils::KeepsAnyOutputOn() const
+ {
+-  return KeptOutputs().Any() || !m_soundKept.empty();
++  return KeptOutputs().Any() || !m_soundKept.empty() || !m_soundHeld.empty();
+ }
+ 
+ bool CDRMUtils::KeepsOutputOn(const std::string& node, const std::string& connector) const
+ {
+-  return KeptOutputs().Keeps(node, connector) || m_soundKept.contains({node, connector});
++  return KeptOutputs().Keeps(node, connector) || m_soundKept.contains({node, connector}) ||
++         m_soundHeld.contains({node, connector});
+ }
+ 
+ void CDRMUtils::RefreshOthers()
+@@ -1540,6 +1541,7 @@ void CDRMUtils::RefreshOthers()
+   for (const auto& plane : m_planes)
+     if (plane.get() != m_gui_plane && plane.get() != m_video_plane)
+       plane->RefreshPropertyValues();
++  ++m_soundReads;
+ }
+ 
+ std::string CDRMUtils::KeptBy(const std::string& node,
+@@ -1547,11 +1549,15 @@ std::string CDRMUtils::KeptBy(const std::string& node,
+ {
+   bool byFile = false;
+   bool bySound = false;
++  bool chosen = false;
+   for (const std::string& connector : connectors)
+   {
+     byFile = byFile || KeptOutputs().Keeps(node, connector);
+     bySound = bySound || m_soundKept.contains({node, connector});
++    chosen = chosen || m_soundHeld.contains({node, connector});
+   }
++  if (chosen && !byFile && !bySound)
++    return "chosen for the sound";
+   if (byFile && bySound)
+     return "hades-keep-outputs; the sound in use";
+   return bySound ? "the sound in use" : "hades-keep-outputs";
+@@ -1617,6 +1623,7 @@ KEEP_OUTPUTS::GraphicsDevice CDRMUtils::SurveyDevice(int fd, const std::string&
+   // (the CRTC of an output, as TurnOffOtherDevice() finds it: asking for atomic modesetting
+   // changes nothing else of this handle)
+   const bool atomic = drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0;
++  device.atomic = atomic;
+   for (int i = 0; i < resources->count_connectors; i++)
+   {
+     drmModeConnectorPtr connector = drmModeGetConnectorCurrent(fd, resources->connectors[i]);
+@@ -1659,6 +1666,7 @@ KEEP_OUTPUTS::GraphicsDevice CDRMUtils::SurveyOwnDevice() const
+   KEEP_OUTPUTS::GraphicsDevice device;
+   device.node = m_node;
+   device.pci = PciOf(m_fd);
++  device.atomic = BringsBackOutputs();
+   for (const auto& connector : m_connectors)
+   {
+     KEEP_OUTPUTS::GraphicsOutput output;
+@@ -1725,11 +1733,248 @@ bool CDRMUtils::RefreshOtherOutputs()
+                  name);
+     }
+   }
++  m_soundReads += changed.size();
+   if (!changed.empty())
+     m_ownOutputsChanged = true;
+   return !changed.empty();
+ }
+ 
++void CDRMUtils::RefreshHeldDevices()
++{
++  for (std::size_t i = 0; i < m_otherDeviceFdNodes.size(); ++i)
++  {
++    const std::string& node = m_otherDeviceFdNodes[i];
++    const int fd = m_otherDeviceFds[i];
++    const auto survey =
++        std::ranges::find_if(m_otherSurveys, [&node](const auto& s) { return s.node == node; });
++    if (survey == m_otherSurveys.end())
++      continue;
++    const auto readOf = [](const KEEP_OUTPUTS::GraphicsDevice& device)
++    {
++      std::vector<KEEP_OUTPUTS::OutputRead> reads;
++      for (const auto& output : device.outputs)
++        reads.push_back({output.name, output.connected, output.edid});
++      return reads;
++    };
++    const std::vector<KEEP_OUTPUTS::OutputRead> before = readOf(*survey);
++    if (drmModeResPtr resources = drmModeGetResources(fd))
++    {
++      for (int c = 0; c < resources->count_connectors; ++c)
++        drmModeFreeConnector(drmModeGetConnector(fd, resources->connectors[c]));
++      drmModeFreeResources(resources);
++    }
++    *survey = SurveyDevice(fd, node);
++    const std::vector<std::string> changed =
++        KEEP_OUTPUTS::OutputsChangedSince(before, readOf(*survey));
++    if (changed.empty())
++      continue;
++    CLog::LogF(LOGINFO, "{}: after a hot-plug event, the display of {} came, went or is another one",
++               node, StringUtils::Join(changed, ", "));
++    m_ownOutputsChanged = true;
++    ++m_soundReads;
++  }
++}
++
++CDRMUtils::SoundDevice CDRMUtils::DeviceForSound(const std::string& node)
++{
++  SoundDevice device;
++  if (node == m_node)
++  {
++    if (!BringsBackOutputs() || !m_connector || !m_crtc)
++      return device;
++    device.fd = m_fd;
++    device.connector = *m_connector->GetConnectorId();
++    device.crtc = m_crtc->GetCrtcId();
++    for (const CDRMPlane* plane : {m_gui_plane, m_video_plane})
++      if (plane)
++        device.planes.push_back(plane->GetPlaneId());
++    device.needsPicture = HasQuirk(QUIRK_NEEDSPRIMARY);
++    return device;
++  }
++  if (const auto held = std::ranges::find(m_otherDeviceFdNodes, node);
++      held != m_otherDeviceFdNodes.end())
++    device.fd = m_otherDeviceFds[held - m_otherDeviceFdNodes.begin()];
++  else
++  {
++    // (nothing of it was turned off, so that the console has it: held from now on, as closing it
++    // turns off what Kodi turned on)
++    device.fd = open(node.c_str(), O_RDWR | O_CLOEXEC);
++    if (device.fd < 0)
++    {
++      CLog::LogF(LOGWARNING, "{}: {}", node, strerror(errno));
++      return device;
++    }
++    m_otherDeviceFds.push_back(device.fd);
++    m_otherDeviceFdNodes.push_back(node);
++  }
++  if (drmVersionPtr version = drmGetVersion(device.fd))
++  {
++    device.needsPicture = version->name && strcmp(version->name, "amdgpu") == 0;
++    drmFreeVersion(version);
++  }
++  return device;
++}
++
++void CDRMUtils::HoldForSound(const std::string& node, const std::string& output)
++{
++  m_soundHeld.insert({node, output});
++}
++
++void CDRMUtils::LetSoundGo(const std::string& node, const std::string& output)
++{
++  if (m_soundHeld.erase({node, output}) == 0 || KeepsOutputOn(node, output))
++    return;
++  // (it never came on: nothing to turn off)
++  const std::vector<KODI::UTILS::SoundDisplay> now = SoundDisplaysNow();
++  if (std::ranges::none_of(now, [&](const KODI::UTILS::SoundDisplay& d)
++                           { return d.node == node && d.output == output && d.lit; }))
++    return;
++  if (node == m_node)
++  {
++    // (the output that Kodi moved to meanwhile is on anyway, and so is that of the second screen)
++    const auto connector = std::ranges::find_if(m_connectors, [&output](const auto& c)
++                                                { return c->GetName() == output; });
++    if (connector->get() == m_connector ||
++        IsSecondCrtc((*connector)->GetPropertyValue("CRTC_ID").value_or(0)))
++      return;
++    // (with the next commit: TakeOwnSoundDropped())
++    m_soundDropped.insert(node);
++  }
++  else if (const auto held = std::ranges::find(m_otherDeviceFdNodes, node);
++           held != m_otherDeviceFdNodes.end())
++  {
++    TurnOffOtherDevice(node, m_otherDeviceFds[held - m_otherDeviceFdNodes.begin()], true);
++    SurveyAgain(node);
++  }
++  CLog::LogF(LOGINFO, "{}: {} goes off again: no sound that is in use is played there", node, output);
++}
++
++void CDRMUtils::SoundOutputLit(const std::string& node,
++                               const std::string& output,
++                               BlackPicture picture)
++{
++  const auto held = std::ranges::find(m_otherDeviceFdNodes, node);
++  const int fd = node == m_node ? m_fd
++                 : held != m_otherDeviceFdNodes.end()
++                     ? m_otherDeviceFds[held - m_otherDeviceFdNodes.begin()]
++                     : -1;
++  // (the picture of the last time that it was turned on here is on no display: it was off)
++  if (picture.fb && fd >= 0)
++  {
++    LetBlackPictureGo(fd, m_soundPictures[{node, output}]);
++    m_soundPictures[{node, output}] = picture;
++  }
++  if (node == m_node)
++  {
++    std::erase(m_soundBringBack, output);
++    RefreshOthers();
++  }
++  else
++    SurveyAgain(node);
++}
++
++void CDRMUtils::SurveyAgain(const std::string& node)
++{
++  const auto held = std::ranges::find(m_otherDeviceFdNodes, node);
++  const auto survey =
++      std::ranges::find_if(m_otherSurveys, [&node](const auto& s) { return s.node == node; });
++  if (held == m_otherDeviceFdNodes.end() || survey == m_otherSurveys.end())
++    return;
++  *survey = SurveyDevice(m_otherDeviceFds[held - m_otherDeviceFdNodes.begin()], node);
++  ++m_soundReads;
++}
++
++void CDRMUtils::SoundOutputNotLit(const std::string& node,
++                                  const std::string& output,
++                                  const std::string& why)
++{
++  if (!m_soundKept.contains({node, output}))
++    return;
++  if (node != m_node)
++  {
++    GiveBackToConsole(node);
++    return;
++  }
++  for (const auto& connector : m_connectors)
++    if (connector->GetName() == output && connector->GetPropertyValue("CRTC_ID").value_or(0) == 0)
++      QueueSoundBringBack(*connector, why.c_str());
++}
++
++std::vector<KODI::UTILS::SoundDisplay> CDRMUtils::SoundDisplaysNow() const
++{
++  std::vector<KODI::UTILS::SoundDisplay> displays;
++  const auto add = [this, &displays](const KEEP_OUTPUTS::GraphicsDevice& device)
++  {
++    for (const KEEP_OUTPUTS::GraphicsOutput& output : device.outputs)
++    {
++      if (!output.sound)
++        continue;
++      const bool own = device.node == m_node;
++      KODI::UTILS::SoundDisplay display;
++      display.node = device.node;
++      display.output = output.name;
++      display.identity = output.identity;
++      display.connected = output.connected;
++      display.audio = output.connected && output.audio;
++      display.lit = output.lit;
++      display.picture = own && m_connector && output.name == m_connector->GetName();
++      display.canLight = device.atomic;
++      const auto connector = std::ranges::find_if(
++          m_connectors, [&output](const auto& c) { return c->GetName() == output.name; });
++      if (display.picture)
++        display.why = "with the picture";
++      else if (output.lit && KeepsOutputOn(device.node, output.name))
++        display.why = "kept on: " + KeptBy(device.node, {output.name});
++      else if (output.lit && own && connector != m_connectors.end() &&
++               IsSecondCrtc((*connector)->GetPropertyValue("CRTC_ID").value_or(0)))
++        display.why = "the second screen";
++      else if (output.lit)
++        display.why = "as Kodi found it";
++      else if (own && std::ranges::find(m_soundBringBack, output.name) != m_soundBringBack.end())
++        display.why = "it comes on with the next change of the display mode";
++      else
++        display.why = "Kodi does not use it";
++      displays.push_back(std::move(display));
++    }
++  };
++  add(SurveyOwnDevice());
++  for (const KEEP_OUTPUTS::GraphicsDevice& device : m_otherSurveys)
++    add(device);
++  return displays;
++}
++
++bool CDRMUtils::LookAtSoundOutputs(bool settled)
++{
++  if (settled && SoundOutputsChanged())
++    ReconsiderSoundOutputs();
++
++  // (looked at again and again: what can change is compared first, and the EDIDs are read, and what
++  // they say is worked out, only where something did)
++  std::string seen = std::to_string(m_soundReads);
++  const auto note = [this, &seen](const std::string& node, const std::string& output, bool connected,
++                                  uint64_t on, bool picture)
++  {
++    seen += fmt::format(" {}{}{}{}", connected ? 'c' : '-', on, picture ? 'p' : '-',
++                        KeepsOutputOn(node, output) ? 'k' : '-');
++  };
++  for (const auto& connector : m_connectors)
++    note(m_node, connector->GetName(), connector->IsConnected(),
++         connector->GetPropertyValue("CRTC_ID").value_or(0), connector.get() == m_connector);
++  for (const auto& device : m_otherSurveys)
++    for (const auto& output : device.outputs)
++      note(device.node, output.name, output.connected, output.lit, false);
++  if (seen == m_soundSeen)
++    return false;
++  m_soundSeen = seen;
++
++  const std::vector<KODI::UTILS::SoundDisplay> before = KODI::UTILS::CSoundDisplays::Get();
++  const std::vector<KODI::UTILS::SoundDisplay> now = SoundDisplaysNow();
++  for (const KODI::UTILS::SoundDisplay& display : now)
++    if (std::ranges::find(before, display) == before.end())
++      CLog::Log(LOGINFO, "Sound outputs: {}", KODI::UTILS::Describe(display));
++  return KODI::UTILS::CSoundDisplays::Set(now);
++}
++
+ std::vector<uint8_t> CDRMUtils::EdidOfSoundDisplay(const KODI::UTILS::DisplayIdentity& identity) const
+ {
+   if (!identity.Known())
+@@ -1907,6 +2152,7 @@ void CDRMUtils::QueueSoundBringBack(CDRMConnector& connector, const char* why)
+ 
+ void CDRMUtils::ReconsiderSoundOutputs()
+ {
++  ++m_soundReads;
+   // The other devices as they are now where Kodi holds them (it turned outputs off there), else
+   // as they were found: one that Kodi does not hold is not opened again, because closing it gives
+   // it back to the console (DisableOtherDevices()), and nothing was turned off on it.
+@@ -1926,12 +2172,11 @@ void CDRMUtils::ReconsiderSoundOutputs()
+       continue;
+     if (node == m_node)
+     {
+-      // An output of this device that Kodi turned off has no mode and nothing on it any more.
+-      // Lighting it again is a mode set of another CRTC, which can change the mode of Kodi's own
+-      // output too (where the two share a clock or the bandwidth of the device): it is done only
+-      // in a commit that changes a mode anyway (CDRMAtomic::BringBack()), never in one of its own.
+-      // Until then the user is told, once. Without that (legacy modesetting) it is on again when
+-      // Kodi starts again (the console lights it when Kodi ends, and its sound is in use then).
++      // An output of this device that Kodi turned off has no mode and nothing on it any more. It
++      // comes on in a request of its own (SoundLight.h). Where the driver does not take that, it is
++      // lit again only in a commit that changes a mode anyway (CDRMAtomic::BringBack()): until then
++      // the user is told, once. Without atomic modesetting it is on again when Kodi starts again
++      // (the console lights it when Kodi ends, and its sound is in use then).
+       const auto connector = std::ranges::find_if(m_connectors, [&output](const auto& c)
+                                                   { return c->GetName() == output; });
+       if (connector == m_connectors.end() ||
+@@ -1946,6 +2191,8 @@ void CDRMUtils::ReconsiderSoundOutputs()
+                    node, output);
+         continue;
+       }
++      if (m_soundLighter && m_soundLighter(node, output))
++        continue;
+       QueueSoundBringBack(*connector->get(), m_hotplugConnected.contains(output)
+                                                  ? "its display was plugged in while Kodi ran"
+                                                  : "it was turned off when Kodi came up");
+@@ -1959,7 +2206,8 @@ void CDRMUtils::ReconsiderSoundOutputs()
+       continue;
+     const auto it = std::ranges::find_if(survey->outputs,
+                                          [&output](const auto& o) { return o.name == output; });
+-    if (it != survey->outputs.end() && !it->lit)
++    if (it != survey->outputs.end() && !it->lit &&
++        !(survey->atomic && m_soundLighter && m_soundLighter(node, output)))
+       giveBack.insert(node);
+   }
+ 
+@@ -1967,25 +2215,7 @@ void CDRMUtils::ReconsiderSoundOutputs()
+   // console, which lights its outputs as it does when Kodi ends, and the ones that are not kept on
+   // are turned off again)
+   for (const std::string& node : giveBack)
+-  {
+-    const auto held = std::ranges::find(m_otherDeviceFdNodes, node);
+-    const std::size_t at = held - m_otherDeviceFdNodes.begin();
+-    close(m_otherDeviceFds[at]);
+-    m_otherDeviceFds.erase(m_otherDeviceFds.begin() + at);
+-    m_otherDeviceFdNodes.erase(held);
+-    const int fd = open(node.c_str(), O_RDWR | O_CLOEXEC);
+-    if (fd < 0)
+-    {
+-      CLog::LogF(LOGWARNING, "{}: {}: its outputs stay as the console has them", node,
+-                 strerror(errno));
+-      continue;
+-    }
+-    CLog::LogF(LOGINFO,
+-               "{}: an output of it carries the sound in use now: the console has the device "
+-               "back, and its outputs that are not kept on are turned off again",
+-               node);
+-    TurnOffOtherDevice(node, fd);
+-  }
++    GiveBackToConsole(node);
+ 
+   // (an output of another device that Kodi holds, which no longer carries the sound in use: turned
+   // off there as the outputs that Kodi does not use are; those of this device go off with the next
+@@ -2001,6 +2231,32 @@ void CDRMUtils::ReconsiderSoundOutputs()
+   std::erase_if(m_soundDropped, [this](const std::string& node) { return node != m_node; });
+ }
+ 
++void CDRMUtils::GiveBackToConsole(const std::string& node)
++{
++  const auto held = std::ranges::find(m_otherDeviceFdNodes, node);
++  if (held == m_otherDeviceFdNodes.end())
++    return;
++  const std::size_t at = held - m_otherDeviceFdNodes.begin();
++  close(m_otherDeviceFds[at]);
++  m_otherDeviceFds.erase(m_otherDeviceFds.begin() + at);
++  m_otherDeviceFdNodes.erase(held);
++  // (the pictures that were made on it went with it)
++  std::erase_if(m_soundPictures, [&node](const auto& p) { return p.first.first == node; });
++  const int fd = open(node.c_str(), O_RDWR | O_CLOEXEC);
++  if (fd < 0)
++  {
++    CLog::LogF(LOGWARNING, "{}: {}: its outputs stay as the console has them", node,
++               strerror(errno));
++    return;
++  }
++  CLog::LogF(LOGINFO,
++             "{}: an output of it carries the sound in use now: the console has the device "
++             "back, and its outputs that are not kept on are turned off again",
++             node);
++  TurnOffOtherDevice(node, fd);
++  SurveyAgain(node);
++}
++
+ bool CDRMUtils::CanReflectY(CDRMPlane* plane)
+ {
+   return plane && plane->SupportsPropertyBit("rotation", "rotate-0") &&
+@@ -2080,10 +2336,14 @@ void CDRMUtils::DisableOtherDevices()
+   }
+   DecideSoundOutputs(m_otherSurveys);
+   m_otherOutputsDone = true;
++  ++m_soundReads;
+   m_soundDropped.clear(); // (everything not kept goes off now)
+ 
+   for (const auto& [node, fd] : opened)
+     TurnOffOtherDevice(node, fd);
++  // (Hades: as they are now that this is done)
++  for (const auto& [node, fd] : opened)
++    SurveyAgain(node);
+ 
+   m_otherDeviceNodes.clear();
+   m_otherDevicesPending = false;
+@@ -2219,6 +2479,12 @@ void CDRMUtils::TurnOffOtherDevice(const std::string& node, int fd, bool held)
+ 
+ void CDRMUtils::DestroyDrm()
+ {
++  // (Hades: the pictures of the outputs that are on for their sound go with their devices)
++  for (auto& [output, picture] : m_soundPictures)
++    if (output.first == m_node)
++      LetBlackPictureGo(m_fd, picture);
++  m_soundPictures.clear();
++  m_soundHeld.clear();
+   // (their displays come on again with the console: see DisableOtherDevices())
+   for (const int fd : m_otherDeviceFds)
+     close(fd);
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
+index d2090d97a51152eadabf9c3a0d53ed7f6c591491..955bd8c2b36f68d3a179be5e7c03c7683385373d 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "DRMBlackPicture.h"
+ #include "DRMConnector.h"
+ #include "DRMCrtc.h"
+ #include "DRMEncoder.h"
+@@ -17,12 +18,14 @@
+ #include "DRMSoundOutputs.h"
+ #include "DRMStereo.h"
+ #include "FloatRefusal.h"
++#include "utils/SoundDisplays.h"
+ #include "windowing/Resolution.h"
+ #include "windowing/gbm/GBMUtils.h"
+ 
+ #include <atomic>
+ #include <chrono>
+ #include <functional>
++#include <map>
+ #include <optional>
+ #include <set>
+ #include <string>
+@@ -147,6 +150,54 @@ public:
+    * \return an output changed (KEEP_OUTPUTS::OutputsChangedSince())
+    */
+   bool RefreshOtherOutputs();
++
++  /*
++   * Hades: an output that is off comes on for its sound alone, in a request of its own, from a thread
++   * of its own (windowing/gbm/SoundLight.h). This is Kodi's side of it: which device the request goes
++   * to, and that the output is kept on from then on. On the thread that draws only.
++   */
++  struct SoundDevice
++  {
++    int fd{-1}; //!< the device, with Kodi as its master; -1: nothing can be asked of it
++    uint32_t connector{0}; //!< Kodi's own output, its CRTC and its planes, where it has them
++    uint32_t crtc{0};
++    std::vector<uint32_t> planes;
++    bool needsPicture{false}; //!< its driver keeps a CRTC on only with a picture on it (amdgpu)
++  };
++  SoundDevice DeviceForSound(const std::string& node);
++  //! It is not turned off as an output that Kodi does not use, until LetSoundGo()
++  void HoldForSound(const std::string& node, const std::string& output);
++  //! ... which turns it off, unless its sound is in use by now, or the user keeps it on
++  void LetSoundGo(const std::string& node, const std::string& output);
++  //! It is on. \param picture the black picture that it shows, if any: kept here while it may
++  void SoundOutputLit(const std::string& node, const std::string& output, BlackPicture picture);
++  //! It could not be turned on, and its sound may be in use: the way there was before then
++  //! (CDRMAtomic::BringBack(), or its device given back to the console)
++  void SoundOutputNotLit(const std::string& node, const std::string& output, const std::string& why);
++  //! Whether its sound is in use (DecideSoundOutputs())
++  bool SoundInUseOn(const std::string& node, const std::string& output) const
++  {
++    return m_soundKept.contains({node, output});
++  }
++  //! The outputs that Kodi does not use were turned off once: before that, they are as the console
++  //! has them
++  bool OtherOutputsSettled() const { return m_otherOutputsDone; }
++  //! \param lighter turns on an output whose sound is in use and which is off; \return whether it does
++  void SetSoundLighter(std::function<bool(const std::string& node, const std::string& output)> lighter)
++  {
++    m_soundLighter = std::move(lighter);
++  }
++  //! After a hot-plug event of another device: the outputs of those that Kodi holds read again with a
++  //! probe, as RefreshOtherOutputs() does with its own
++  void RefreshHeldDevices();
++  /*!
++   * \brief What there is for the sound now: the outputs kept on for it are decided again where
++   *        something changed (settled: nothing else is on its way), and the lists of the settings are
++   *        told what is connected and what is on (KODI::UTILS::CSoundDisplays)
++   * \return whether they were told something new
++   */
++  bool LookAtSoundOutputs(bool settled);
++
+   const drmModeModeInfo* GetSelectedMode() const { return m_mode; }
+   //! Hades: the size of the resolution that was selected with the mode (SetMode()): what a commit
+   //! takes of its buffer on the plane (SRC_W, SRC_H)
+@@ -487,6 +538,22 @@ protected:
+   void TurnOffOtherDevice(const std::string& node, int fd, bool held = false);
+   //! Hades: the devices of which an output no longer carries the sound in use (DecideSoundOutputs())
+   std::set<std::string> m_soundDropped;
++  //! Hades: gives another device that Kodi holds back to the console, which lights its outputs, and
++  //! turns those off again that are not kept on
++  void GiveBackToConsole(const std::string& node);
++  //! Hades: another device that Kodi holds, as it is now (m_otherSurveys)
++  void SurveyAgain(const std::string& node);
++  //! Hades: what is connected to the outputs that can carry sound, and which of them are on
++  std::vector<KODI::UTILS::SoundDisplay> SoundDisplaysNow() const;
++  //! Hades: the outputs that are on, or on their way, for a sound that was just chosen, as (node,
++  //! name): HoldForSound()
++  std::set<std::pair<std::string, std::string>> m_soundHeld;
++  //! Hades: ... and the black pictures of those that show one: until the device is closed, as the
++  //! kernel turns off what shows a picture that goes
++  std::map<std::pair<std::string, std::string>, BlackPicture> m_soundPictures;
++  std::function<bool(const std::string&, const std::string&)> m_soundLighter;
++  std::string m_soundSeen; //!< Hades: what LookAtSoundOutputs() last told, in short
++  unsigned int m_soundReads{0}; //!< Hades: counts what is read again of the outputs
+   //! Hades: whether an output of this device no longer carries the sound in use since it was last asked
+   bool TakeOwnSoundDropped();
+   //! Hades: the outputs kept on because their sound is in use, as (node, name)

@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:52:49 +0000
+Subject: [PATCH] UPnP: forget a subscriber whose device is gone
+
+An answer that came after its device was gone left a subscriber with a
+pointer to freed memory, and Kodi could crash minutes after a media
+server or a renderer left the network. The answer is now kept only if
+the service is still there, and all the subscribers of a device go with
+it.
+---
+ .../Platinum/Source/Core/PltCtrlPoint.cpp     | 38 ++++++++++++++++++-
+ 1 file changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp b/lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp
+index ac899aff57e0d5a2529ae65decb82018ffba04ac..99b5c903bc51e57f44b849908cbb242cc8a78586 100644
+--- a/lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp
++++ b/lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp
+@@ -174,8 +174,10 @@ public:
+ 
+     NPT_Result operator()(PLT_Service*& service) const {
+         PLT_EventSubscriberReference sub;
+-        if (NPT_SUCCEEDED(NPT_ContainerFind(m_CtrlPoint->m_Subscribers, 
+-                                            PLT_EventSubscriberFinderByService(service), sub))) {
++        // every one of them: two subscriptions asked at the same time, or a renewal that
++        // was answered with another SID, leave more than one for the same service
++        while (NPT_SUCCEEDED(NPT_ContainerFind(m_CtrlPoint->m_Subscribers, 
++                                               PLT_EventSubscriberFinderByService(service), sub))) {
+             NPT_LOG_INFO_1("Removed subscriber \"%s\"", (const char*)sub->GetSID());
+             m_CtrlPoint->m_Subscribers.Remove(sub);
+         }
+@@ -187,6 +189,31 @@ private:
+     PLT_CtrlPoint* m_CtrlPoint;
+ };
+ 
++/*----------------------------------------------------------------------
++|   PLT_DeviceHasServiceFinder class
+++---------------------------------------------------------------------*/
++// Finds the device that holds this very service, itself or in an embedded device.
++// The service is only compared and not looked into, and not by the UUID of its device:
++// a device that went away and came back is another object with the same UUID
++class PLT_DeviceHasServiceFinder
++{
++public:
++    PLT_DeviceHasServiceFinder(PLT_Service* service) : m_Service(service) {}
++
++    bool operator()(const PLT_DeviceDataReference& device) const {
++        if (device->GetServices().Contains(m_Service)) return true;
++
++        const NPT_Array<PLT_DeviceDataReference>& embedded = device->GetEmbeddedDevices();
++        for (NPT_Cardinal i = 0; i < embedded.GetItemCount(); i++) {
++            if ((*this)(embedded[i])) return true;
++        }
++        return false;
++    }
++
++private:
++    PLT_Service* m_Service;
++};
++
+ /*----------------------------------------------------------------------
+ |   PLT_ServiceReadyIterator class
+ +---------------------------------------------------------------------*/
+@@ -1648,6 +1675,13 @@ PLT_CtrlPoint::ProcessSubscribeResponse(NPT_Result                    res,
+         // create new subscriber if sid never seen before
+         // or update subscriber expiration otherwise
+         if (sub.IsNull()) {
++            // The device may have been removed while we waited for this answer. The subscriber
++            // keeps a plain pointer to the service, which goes away with the device
++            if (!m_RootDevices.Find(PLT_DeviceHasServiceFinder(service))) {
++                NPT_LOG_INFO_1("Subscriber \"%s\" ignored, its device is gone", (const char*)*sid);
++                return NPT_ERROR_NO_SUCH_ITEM;
++            }
++
+             sub = new PLT_EventSubscriber(m_TaskManager, service, *sid, seconds);
+             m_Subscribers.Add(sub);
+         } else {

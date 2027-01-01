@@ -12,7 +12,7 @@
  *    in the request of the transport, never while native Dolby Vision holds the output;
  *  - ForTransport(): "No Data" for Dolby Vision that the TV processes, Cinema for Low-Latency and HDR over the tunnel;
  *  - AviOf(): ITC and CN of the AVI InfoFrame that each driver makes of each value, with and without Dolby Vision,
- *    and the bytes PB3 and PB5 that they are (the AVI InfoFrame of "As LibreELEC" is each driver's own);
+ *    and the bytes PB3 and PB5 that they are (the AVI InfoFrame of "Same as LibreELEC" is each driver's own);
  *  - TransportSpecs(): the transport is the one of before but for the one property "content type", for either driver.
  * With -DOLD_RULE the rule before (Kodi never set the property) is put in Wanted()'s place: it must fail.
  */

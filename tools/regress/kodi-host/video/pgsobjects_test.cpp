@@ -24,8 +24,10 @@ struct Overlay
   Picture type;
   int track{-1};
   double offset{0.0};
+  bool hdr{false};
   bool IsOverlayType(Picture wanted) const { return type == wanted; }
   void SetSubtitleStream(int id) { track = id; }
+  void SetOfHdrVideo(bool of) { hdr = of; }
   void ToFileTime(double time) { offset = time; }
   bool operator==(const Overlay& rhs) const { return bForced == rhs.bForced && type == rhs.type; }
 };
@@ -62,6 +64,7 @@ struct CVideoPlayerSubtitle
   struct { Codec codec; } m_streaminfo;
   bool m_fromFile;
   int m_subtitleStream{42};
+  bool m_hdrVideo{true};
   bool DecodePacket(DemuxPacket* pPacket);
 };
 
@@ -157,7 +160,7 @@ void TestPictures()
             sequence &= ready ? out == decoder.lines : out.empty();
             for (const auto& p : out)
             {
-              sequence &= p->track == 42;
+              sequence &= p->track == 42 && p->hdr; // (3.1: and each knows that its video is HDR)
               timing &= p->offset == (external ? 123.0 : 0.0);
             }
           }

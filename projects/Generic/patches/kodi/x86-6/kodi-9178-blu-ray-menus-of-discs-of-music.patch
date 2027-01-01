@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:12:49 +0000
+Subject: [PATCH] Blu-ray: menus of discs of music
+
+Some discs of music keep one picture on the screen for a whole track, or
+change it every few seconds. Their menu was not shown and its keys did
+nothing until the next picture came or the track ended. The picture is
+now given at once, the menu follows the keys, and the time of the track
+runs.
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  6 ++
+ .../DVDInputStreams/BlurayMenuTime.h          | 12 ++++
+ xbmc/cores/VideoPlayer/OverlaySelection.h     | 59 ++++++++++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 16 +++--
+ .../VideoRenderers/RenderManager.cpp          | 31 +++++++---
+ .../VideoRenderers/RenderManager.h            |  7 ++-
+ 6 files changed, 113 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 630dbf5bb27c7ee37b8a15f73e567ab6ee9c7f4a..600ee3d14e963f24a7127c2a7afe1528a1b02b80 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -694,6 +694,12 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool
+   if (iformat && strcmp(iformat->name, "mpegts") == 0)
+     av_opt_set_int(m_pFormatContext, "probesize", 10000000, 0); // double ffmpeg default
+ 
++  // Hades: a disc of music has one picture for a whole track, and a slide show one for seconds.
++  // FFmpeg gave a picture only when the next one began, or at the end of the clip: until then the
++  // disc had no video, its menu was not drawn and no key went to it (ffmpeg-9963)
++  if (isBluray)
++    av_opt_set_int(m_pFormatContext, "still_pictures", 1, AV_OPT_SEARCH_CHILDREN);
++
+   // this should never happen. Log it to inform about the error.
+   if (m_pFormatContext->nb_streams > 0 && m_pFormatContext->streams == nullptr)
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h
+index 927ddf79e3177940901c665cb28bd27527e77b35..038c35e59678e1879e200f838c714c789097a665 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayMenuTime.h
+@@ -26,6 +26,18 @@ struct PageRead
+   double time{DVD_NOPTS_VALUE};
+ };
+ 
++//! How far the disc was read, on the clock of the player: the time of the last packet of the video that
++//! it was given (video) or, where a picture stays under the sound (a track of music, a slide), of the
++//! sound (audio), which goes on. In a film the sound is never so far ahead: a disc has no packet more
++//! than a second before its time
++inline double ReadUpTo(double video, double audio)
++{
++  constexpr double STAYS{1.0 * DVD_TIME_BASE};
++  if (video == DVD_NOPTS_VALUE || audio == DVD_NOPTS_VALUE)
++    return video == DVD_NOPTS_VALUE ? audio : video;
++  return audio - video > STAYS ? audio : video;
++}
++
+ /*!
+  * \brief Hades: when the pages of a Blu-ray menu (HDMV) open, and when the menu closes
+  *
+diff --git a/xbmc/cores/VideoPlayer/OverlaySelection.h b/xbmc/cores/VideoPlayer/OverlaySelection.h
+index 271042e7c1458957db44c6a13a58008b647c88e6..0e3cd662273cd573a6c0116d8664ada0f592730f 100644
+--- a/xbmc/cores/VideoPlayer/OverlaySelection.h
++++ b/xbmc/cores/VideoPlayer/OverlaySelection.h
+@@ -26,7 +26,8 @@
+ // (CVideoPlayerVideo::ProcessOverlays()) and, while the clock stands (a pause), picked again for
+ // the pictures held for the screen when subtitles are turned off or on, moved in time or another
+ // track is chosen, since no new picture comes to show the change
+-// (CRenderManager::RefreshOverlaysInPause()).
++// (CRenderManager::RefreshHeldOverlays()). While it runs, a picture that stays on screen (the one of a
++// track of music, a slide, one a second) takes the menu that the disc has now: the next picture is far.
+ 
+ namespace KODI::VIDEOPLAYER
+ {
+@@ -51,6 +52,7 @@ struct OverlayPick
+   uint64_t choice{0}; //!< SubtitleChoice::stamp
+   uint64_t changes{0}; //!< CDVDOverlayContainer::Changes()
+   uint64_t generation{0}; //!< CDVDOverlayContainer::Generation()
++  uint64_t menuChanges{0}; //!< CDVDOverlayContainer::Changes() when its menu was looked for
+   //! those on screen at the picture's time, whether subtitles are shown or not, as the container
+   //! has them
+   VecOverlays candidates;
+@@ -75,6 +77,21 @@ inline bool OnScreenWith(const CDVDOverlayContainer& container,
+                         container.TimeFor(overlay, matchTime, usedTitleShift));
+ }
+ 
++//! Of the menus of a disc only the last one is drawn, which has the whole of what the disc shows: those
++//! before it, which the next picture decoded takes out of the container
++//! (CDVDOverlayContainer::CleanUp()), were drawn under it by a picture that picks again
++inline void KeepLastMenu(VecOverlays& candidates)
++{
++  const auto isMenu = [](const std::shared_ptr<CDVDOverlay>& overlay)
++  { return overlay->IsDiscMenu(); };
++  const auto last = std::find_if(candidates.rbegin(), candidates.rend(), isMenu);
++  if (last == candidates.rend())
++    return;
++  const std::shared_ptr<CDVDOverlay> menu{*last};
++  std::erase_if(candidates, [&](const std::shared_ptr<CDVDOverlay>& overlay)
++                { return isMenu(overlay) && overlay != menu; });
++}
++
+ //! The overlays of the container on screen with a picture at pts that lasts duration, under the
+ //! lock of the container
+ inline OverlayPick PickOverlays(CDVDOverlayContainer& container,
+@@ -92,7 +109,7 @@ inline OverlayPick PickOverlays(CDVDOverlayContainer& container,
+   pick.choice = choice.stamp;
+ 
+   std::unique_lock lock(container);
+-  pick.changes = container.Changes();
++  pick.changes = pick.menuChanges = container.Changes();
+   pick.generation = container.Generation();
+   // the window of a disc's commentary (CDiscPip), under the subtitles and the menus
+   for (const std::shared_ptr<CDVDOverlay>& overlay : container.GetPip())
+@@ -144,6 +161,7 @@ inline OverlayPick PickOverlays(CDVDOverlayContainer& container,
+       }
+     }
+   }
++  KeepLastMenu(pick.candidates);
+   return pick;
+ }
+ 
+@@ -219,7 +237,44 @@ inline OverlayPick PickAgain(CDVDOverlayContainer& container,
+   std::stable_partition(candidates.begin(), candidates.end(),
+                         [](const std::shared_ptr<CDVDOverlay>& overlay)
+                         { return overlay->IsOverlayType(DVDOVERLAY_TYPE_PIP); });
++  KeepLastMenu(candidates);
+   pick.candidates = std::move(candidates);
+   return pick;
+ }
++
++//! Whether the picture on screen, of the time pts, stays there while the clock runs: the next one queued
++//! (its time, if there is one) or, with none, the clock (now) is a fifth of a second or more after it. In a
++//! film the next picture is never that far, and nothing is picked again
++inline bool StaysOnScreen(double pts, std::optional<double> next, double now)
++{
++  constexpr double LONG{0.2 * DVD_TIME_BASE};
++  return next.value_or(now) - pts >= LONG;
++}
++
++//! Whether a picture held for the screen looks again for the menu of the disc
++inline bool PicksMenuAgain(const OverlayPick& pick, uint64_t changes)
++{
++  return pick.valid && pick.menuChanges != changes;
++}
++
++//! A picture held for the screen while the clock (now) runs takes the menu that the disc has at that time,
++//! or at its own if that is later; its subtitles stay as it picked them
++inline OverlayPick PickMenuAgain(CDVDOverlayContainer& container, const OverlayPick& before, double now)
++{
++  OverlayPick pick{before};
++  std::erase_if(pick.candidates, [](const std::shared_ptr<CDVDOverlay>& overlay)
++                { return overlay->IsDiscMenu(); });
++
++  std::unique_lock lock(container);
++  pick.menuChanges = container.Changes();
++  const double at{std::max(OverlayMatchTime(before.pts, before.duration), now)};
++  for (const std::shared_ptr<CDVDOverlay>& overlay : *container.GetOverlays())
++  {
++    if (overlay->IsDiscMenu() &&
++        OverlayShownAt(overlay->iPTSStartTime, overlay->iPTSStopTime, at))
++      pick.candidates.push_back(overlay);
++  }
++  KeepLastMenu(pick.candidates);
++  return pick;
++}
+ } // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 6d75344d3b292dcaefe7bec9cc0db3ed0e39da64..a79780cfede289398c4b3db1fb8da1918a0c65eb 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -8952,10 +8952,10 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+       }
+       // stamped with the last packet handed on, which is where the reading is (a little before
+       // it, by what the demuxer buffers: released early rather than late). Consecutive stamps at
+-      // the same time collapse into the newest number.
++      // the same time collapse into the newest number. By the sound where one picture stays under it:
++      // the disc was told the end of a track as soon as it was read.
+       const uint32_t seq = *static_cast<const uint32_t*>(pData);
+-      const double stamp =
+-          m_CurrentVideo.dts != DVD_NOPTS_VALUE ? m_CurrentVideo.dts : m_CurrentAudio.dts;
++      const double stamp = KODI::BLURAYMENU::ReadUpTo(m_CurrentVideo.dts, m_CurrentAudio.dts);
+       if (!m_bdjStamps.empty() && m_bdjStamps.back().pts == stamp)
+         m_bdjStamps.back().seq = seq;
+       else
+@@ -8972,8 +8972,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+       break;
+     case BD_EVENT_HDMV_MENU_END:
+       // Hades: the menu on screen ended with its playlist: the last pictures are still to be shown
+-      m_menuTimes.Ended(m_CurrentVideo.dts != DVD_NOPTS_VALUE ? m_CurrentVideo.dts
+-                                                              : m_CurrentAudio.dts);
++      m_menuTimes.Ended(KODI::BLURAYMENU::ReadUpTo(m_CurrentVideo.dts, m_CurrentAudio.dts));
+       break;
+     case BD_EVENT_PLAYLIST_STOP:
+       m_dvd.state = DVDSTATE_NORMAL;
+@@ -10155,7 +10154,12 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+       }
+       else if (IsInMenuInternal())
+       {
+-        state.time = pDisplayTime->GetTime();
++        // Hades: a Blu-ray says the time of the entry point that was read last, seconds ahead of what is
++        // shown, and all through a track of music with one picture the start of it: the time of the
++        // picture, as outside a menu, where there is one
++        if (!m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) || haveTimes ||
++            state.dts == DVD_NOPTS_VALUE || pDisplayTime->GetTotalTime() <= 0)
++          state.time = pDisplayTime->GetTime();
+         state.isInMenu = true;
+         if (!pMenu->CanSeek())
+           state.time_offset = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 6625c57da5ad12f1fa773a93e67d3042114c5d1a..0221c281cfaa13470d818293c40eaef18b3e8f9b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -625,8 +625,9 @@ void CRenderManager::FrameMove()
+                                 firstFrame);
+ 
+   // Hades: subtitles turned off or on, moved in time or another track chosen while the clock
+-  // stands: the picture on screen and those queued after it show it now (OverlaySelection.h)
+-  RefreshOverlaysInPause();
++  // stands: the picture on screen and those queued after it show it now (OverlaySelection.h); and the
++  // menu of a disc over a picture that stays on screen
++  RefreshHeldOverlays();
+ 
+   // Run libass for the current PTS and cache the output for ConvertLibass
+   // to use during the render pass. PrepareOverlays MarkDirty's on libass
+@@ -2183,12 +2184,15 @@ std::vector<int> CRenderManager::HeldPictures() const
+   return held;
+ }
+ 
+-void CRenderManager::RefreshOverlaysInPause()
++void CRenderManager::RefreshHeldOverlays()
+ {
+   CDVDOverlayContainer* const container{m_overlayContainer};
+-  if (!container || !m_dvdClock.IsPaused())
++  if (!container)
+     return;
+ 
++  const bool paused{m_dvdClock.IsPaused()};
++  const double now{paused ? 0.0 : m_dvdClock.GetClock()};
++
+   const KODI::VIDEOPLAYER::SubtitleChoice choice{SubtitleChoiceNow()};
+   const uint64_t changes{container->Changes()};
+   struct Held
+@@ -2200,9 +2204,21 @@ void CRenderManager::RefreshOverlaysInPause()
+   std::vector<Held> again;
+   {
+     std::unique_lock lock(m_presentlock);
+-    for (const int idx : HeldPictures())
++    const std::vector<int> held{HeldPictures()};
++    if (!paused)
++    {
++      // (the one on screen is the first of them, if there is one)
++      if (held.size() == m_queued.size() || !m_Queue[held.front()].overlays.valid)
++        return;
++      const std::optional<double> next{
++          m_queued.empty() ? std::nullopt : std::optional<double>(m_Queue[m_queued.front()].pts)};
++      if (!KODI::VIDEOPLAYER::StaysOnScreen(m_Queue[held.front()].overlays.pts, next, now))
++        return;
++    }
++    for (const int idx : held)
+     {
+-      if (KODI::VIDEOPLAYER::PicksAgain(m_Queue[idx].overlays, choice, changes))
++      if (paused ? KODI::VIDEOPLAYER::PicksAgain(m_Queue[idx].overlays, choice, changes)
++                 : KODI::VIDEOPLAYER::PicksMenuAgain(m_Queue[idx].overlays, changes))
+         again.push_back({idx, m_Queue[idx].serial, m_Queue[idx].overlays});
+     }
+   }
+@@ -2211,7 +2227,8 @@ void CRenderManager::RefreshOverlaysInPause()
+ 
+   // (the lock of the container is not taken under those of this manager)
+   for (Held& held : again)
+-    held.pick = KODI::VIDEOPLAYER::PickAgain(*container, held.pick, choice);
++    held.pick = paused ? KODI::VIDEOPLAYER::PickAgain(*container, held.pick, choice)
++                       : KODI::VIDEOPLAYER::PickMenuAgain(*container, held.pick, now);
+ 
+   bool changed{false};
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index 09e52c136b44bb014e79af8f2bd9bb06b8edc734..58191a4c00cc71428c309a3b0124d4ac626a26cc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -182,7 +182,7 @@ public:
+   /*!
+    * \brief Hades: the overlays of the next picture as picked (OverlaySelection.h): those it shows
+    *        are added as AddOverlay() adds each, and the pick is kept with the picture, which picks
+-   *        again while it is held for the screen and the clock stands (RefreshOverlaysInPause())
++   *        again while it is held for the screen and the clock stands (RefreshHeldOverlays())
+    */
+   void AddOverlays(KODI::VIDEOPLAYER::OverlayPick pick);
+   /*!
+@@ -445,8 +445,9 @@ protected:
+   KODI::VIDEOPLAYER::SubtitleChoice m_subtitleChoice;
+   //! Hades: while the clock stands (a pause), the pictures held for the screen whose overlays
+   //! changed since they picked them pick again (OverlaySelection.h), on the thread of the
+-  //! interface, before the overlays are prepared (FrameMove())
+-  void RefreshOverlaysInPause();
++  //! interface, before the overlays are prepared (FrameMove()). While it runs, a picture that stays
++  //! on screen, and those queued after it, take the menu that the disc has now
++  void RefreshHeldOverlays();
+   //! Hades: the slots of the picture on screen and of those queued after it (m_presentlock)
+   std::vector<int> HeldPictures() const;
+   //! Hades: the zoom to the active area of the pictures as they are added (m_presentlock), and what

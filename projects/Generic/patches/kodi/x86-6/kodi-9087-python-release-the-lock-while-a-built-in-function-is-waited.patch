@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:41:49 +0000
+Subject: [PATCH] Python: release the lock while a built-in function is waited
+ for
+
+executebuiltin() with a wait kept the lock of Python. With
+Container.Refresh over the list of an add-on, Kodi waited for a script
+that needed that lock, and froze for good. The lock is now released
+during the wait, as executeJSONRPC() does.
+---
+ xbmc/interfaces/legacy/ModuleXbmc.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/xbmc/interfaces/legacy/ModuleXbmc.cpp b/xbmc/interfaces/legacy/ModuleXbmc.cpp
+index d3d547a3475aac00c0a6a0d764751856fb014daf..7d39d5723b211ca69970787e18525c18cd5c6041 100644
+--- a/xbmc/interfaces/legacy/ModuleXbmc.cpp
++++ b/xbmc/interfaces/legacy/ModuleXbmc.cpp
+@@ -132,8 +132,12 @@ namespace XBMCAddon
+       }
+ 
+       if (wait)
++      {
++        // What it reads again may be a folder of another add-on, and that one needs Python
++        DelayedCallGuard dg;
+         CServiceBroker::GetAppMessenger()->SendMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
+                                                    function);
++      }
+       else
+         CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
+                                                    function);

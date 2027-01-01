@@ -265,14 +265,6 @@ int main(void)
     {
       char id[80], what[200];
       snprintf(id, sizeof id, "%s-%s", OUTPUT[to], cases[k].s.name);
-      // (a minimum above the maximum is no Dolby Vision payload: a native output, Low-Latency too, refuses the frame
-      // before it maps anything, and the video goes out as HDR10)
-      if (to == LOW_LATENCY && cases[k].s.min > cases[k].s.max)
-      {
-        Check(!Draw(hdr10, native, gl->gpu, (enum Output)to, &frame.frame, &cases[k].s, with), id, "refused");
-        dvbridge_renderer_recover(native);
-        continue;
-      }
       if (!Draw(hdr10, native, gl->gpu, (enum Output)to, &frame.frame, &cases[k].s, with))
       {
         Check(0, id, "the picture drawn, its metadata as they were");

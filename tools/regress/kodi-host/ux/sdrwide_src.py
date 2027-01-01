@@ -33,7 +33,7 @@ need(all(x.strip() in ('false', 'm_compositeShader->IsSdrWide()') for x in sets)
      'the flag is the composite\'s (IsSdrWide()), never the transfer SDR_BT2020 alone: ' + '; '.join(sets))
 need(re.search(r'\bsdrWide\s*=\s*[^;]*\bSDR_P3_D65\b', s) is not None,
      'the composite made for SDR_P3_D65 is one of SDR in a wide container (CreateLUTs())')
-need(re.search(r'IsHdrComposite\(\) const override \{ return m_guiCompositing && !m_compositeSdrWide; \}',
+need(re.search(r'IsHdrComposite\(\) const override \{ return m_guiCompositing && !m_compositeSdrWide( && !m_menusDrawing)?; \}',
                read('xbmc/windowing/gbm/WinSystemGbmGLESContext.h')) is not None,
      'IsHdrComposite() is the composite that is not of SDR in a wide container')
 print('SDRWIDE-SRC ' + ('FAILED (%d)' % len(fails) if fails else 'PASSED'))

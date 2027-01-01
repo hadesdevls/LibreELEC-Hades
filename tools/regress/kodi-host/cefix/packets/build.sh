@@ -28,9 +28,17 @@ sed -n '/^      const bool skipAudio =$/,/^      if (bPacketDrop)$/ {
 test "$(grep -c 'm_pAudioCodec->Reset();' "$D/packet-drop.inc")" = 1
 test "$(grep -c '^    if (onlyPrioMsgs)$' "$D/packet-selection.inc")" = 1
 test "$(grep -c '^    {$' "$D/packet-end.inc")" = 1
+sed -n '/^    else if (pMsg->IsType(CDVDMsg::GENERAL_STREAMCHANGE))$/,/^      auto msg = std::static_pointer_cast<CDVDMsgAudioCodecChange>/ {
+  /else if (pMsg->IsType/d
+  /^    {$/d
+  /^      auto msg = /d
+  p
+}' "$player" > "$D/packet-change.inc"
+test "$(grep -c 'm_messageQueue.PutBack(pMsg);' "$D/packet-change.inc")" = 1
 generated=$D
 if [[ $base != "$D" ]] && cmp -s "$D/packet-selection.inc" "$base/packet-selection.inc" &&
    cmp -s "$D/packet-end.inc" "$base/packet-end.inc" &&
+   cmp -s "$D/packet-change.inc" "$base/packet-change.inc" &&
    cmp -s "$D/packet-drop.inc" "$base/packet-drop.inc"; then
   generated=$base
 fi

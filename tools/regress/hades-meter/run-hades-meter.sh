@@ -145,12 +145,13 @@ one() {
       python3 "$HERE/corrections_test.py" "$RG_W/samples-of" "$2/package/sources" "$3/samples" > /dev/null &&
         "$3/files_fuzz" 30000 "$3"/samples/* ;;
     filter) "$3/filter_test" ;;
-    link) "$3/link_test" "$3" 1500 ;;
+    # Each run has its own directory. Keep socket names short even in deep build trees.
+    link) (cd "$3" && ./link_test . 1500) ;;
     calibration)
       "$3/calibration_test" maths && "$3/calibration_test" faults && "$3/fast/calibration_test" own &&
         "$3/fast/calibration_test" random "${FEW:-$DISPLAYS}" ;;
     guide) "$3/kept_test" && sheets "$2" "$3" && "$3/guide_test" "$2/kodi/strings.po" && "$3/fast/guide_test" "$2/kodi/strings.po" "${FEW:-$PEOPLE}" && [ -z "$STALE" ] ;;
-    player) python3 "$HERE/player_test.py" "$3/hades-meter" "$3/player_test" "$3" ${VM_SHORT:-} ;;
+    player) (cd "$3" && python3 "$HERE/player_test.py" ./hades-meter ./player_test . ${VM_SHORT:-}) ;;
     vm)
       mkdir -p "$3/vm"
       python3 "$HERE/vm_test.py" "$REGRESS_LE_BUILD" "$2/package" "$3/hades-meter" "$3/vm" ${VM_SHORT:-}

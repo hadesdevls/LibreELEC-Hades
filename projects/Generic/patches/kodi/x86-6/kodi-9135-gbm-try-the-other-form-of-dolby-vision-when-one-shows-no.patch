@@ -1,0 +1,2291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:29:49 +0000
+Subject: [PATCH] GBM: try the other form of Dolby Vision when one shows no
+ picture
+
+On a display that takes both forms, sending the signal again twice
+within a minute changes a video from standard Dolby Vision to
+Low-Latency. It goes back by itself unless somebody says that the
+picture is seen (issue 87). "Try Dolby Vision on this display" now tries
+both forms (issue 73). "Try standard Dolby Vision on this TV", off by
+default, is for an input that offers only Low-Latency.
+---
+ .../resources/strings.po                      |  54 +++
+ system/settings/settings.xml                  |  49 +-
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |   4 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   4 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |   6 +-
+ .../VideoRenderers/LinuxRendererGLES.h        |   2 +
+ xbmc/network/hadesweb/HadesWeb.cpp            |   2 +
+ xbmc/network/hadesweb/Orders.h                |   3 +
+ xbmc/network/hadesweb/SettingsList.h          |   1 +
+ xbmc/settings/DisplaySettings.cpp             |   5 +-
+ xbmc/settings/HadesSafeSignal.h               |   1 +
+ xbmc/settings/SettingConditions.cpp           |  10 +
+ xbmc/settings/Settings.cpp                    |   1 +
+ xbmc/settings/Settings.h                      |   1 +
+ xbmc/utils/DisplayInfo.h                      |  63 ++-
+ xbmc/utils/DolbyTriedTarget.h                 |  89 ++++
+ xbmc/windowing/Resolution.cpp                 |   4 +-
+ xbmc/windowing/WinSystem.h                    |  11 +-
+ xbmc/windowing/gbm/DVDisplaySignal.h          |   9 +-
+ xbmc/windowing/gbm/LinkAgain.h                |  95 +++-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 430 ++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbm.h             |  52 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 174 ++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 +
+ xbmc/windowing/gbm/drm/DVTrial.h              | 123 ++++-
+ xbmc/windowing/gbm/drm/OutputHandover.cpp     |   6 +-
+ xbmc/windowing/gbm/drm/OutputHandover.h       |   8 +-
+ xbmc/windowing/gbm/drm/TransportSpecs.h       |   3 +-
+ 28 files changed, 1127 insertions(+), 93 deletions(-)
+ create mode 100644 xbmc/utils/DolbyTriedTarget.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index b95e5ea2e203ada4a4f2685ebd17d2cfe04de4a8..b8356ffbb602063401ea8b7517d5b80c041a9b79 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -33207,6 +33207,12 @@ msgctxt "#66488"
+ msgid "A video in 3D stays on its display. Turn 3D off first, then switch."
+ msgstr ""
+ 
++#. Hades (3.1): question once Dolby Vision goes out as Low-Latency because the signal was sent again twice in its Standard form (CWinSystemGbmGLESContext::AskOtherForm()); the heading is "Dolby Vision", the buttons Yes and No. {0}: the seconds
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66489"
++msgid "The film is now sent in the other form of Dolby Vision, Low-Latency, in which this PC adapts the picture to the display. Does it look right?[CR]Yes keeps it for the next videos. Without an answer, the film returns to the previous form in {0} seconds."
++msgstr ""
++
+ #. Hades: Setting (Player > Videos): the bands of 8-bit SDR videos: No or Automatic
+ #: system/settings/settings.xml
+ msgctxt "#66520"
+@@ -38176,6 +38182,24 @@ msgctxt "#67766"
+ msgid "only trims made for your peak"
+ msgstr ""
+ 
++#. Hades (3.1): explanation of the trial of "Try Dolby Vision on this display", before the first of its two forms (Standard)
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#67767"
++msgid "A Dolby Vision test pattern will play on this display for a few seconds. Dolby Vision has two forms, and they are tried one after the other: the standard one first.[CR][CR]If you see it with the right colours, choose Yes when asked. If the screen stays black or the colours look wrong, do nothing: the previous picture returns automatically, and the other form comes next."
++msgstr ""
++
++#. Hades (3.1): explanation of the trial of "Try Dolby Vision on this display" in Low-Latency, after the standard form or alone
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#67768"
++msgid "A test pattern will play in Dolby Vision Low-Latency for a few seconds. In this form, this PC maps the picture to the display, and many monitors support only this one.[CR][CR]If you see it with the right colours, choose Yes when asked. If the screen stays black or the colours look wrong, do nothing: the previous picture returns automatically."
++msgstr ""
++
++#. Hades (3.1): notification after the Yes of the trial of "Try Dolby Vision on this display" in Low-Latency
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#67769"
++msgid "Dolby Vision is on for this display, in Low-Latency"
++msgstr ""
++
+ #. Hades (3.1): the player information: what is done with the film now
+ #: xbmc/utils/EngineNowText.cpp
+ msgctxt "#67770"
+@@ -38309,6 +38333,36 @@ msgctxt "#67791"
+ msgid "L5 sent (measured)"
+ msgstr ""
+ 
++#. Hades (3.1): a setting (on, off). "Standard" is a form of Dolby Vision; the other one is "Low-Latency"
++#: system/settings/settings.xml
++msgctxt "#67792"
++msgid "Try standard Dolby Vision on this TV"
++msgstr ""
++
++#. Hades (3.1): help of #67792
++#: system/settings/settings.xml
++msgctxt "#67793"
++msgid "This TV input declares Dolby Vision only as Low-Latency, as an input with its game settings on does (LG: Quick Frame Transport). Some TVs show standard Dolby Vision there all the same, and then the TV adapts the picture itself, as its own player does. When you turn this on, a test pattern plays for a few seconds and Hades asks whether it looks right: first at the frame rate of films, and then at 60 Hz. If the screen stays black, do nothing: the previous picture returns automatically and this stays off. Your answer applies to this TV with its input set as it is now, and standard Dolby Vision is sent only at the rates that you saw. Takes effect from the next video. Off by default."
++msgstr ""
++
++#. Hades (3.1): what is asked when #67792 is turned on. "Yes" is the button
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#67794"
++msgid "A test pattern plays at the frame rate of films and, if you see it, at 60 Hz. Choose Yes only if its colours look right. If the screen stays black, do nothing: the previous picture returns automatically."
++msgstr ""
++
++#. Hades (3.1): a notice, where the pattern of #67794 was seen only at the rate of films
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#67795"
++msgid "Standard Dolby Vision is on for this TV, for films and other videos up to 30 Hz"
++msgstr ""
++
++#. Hades (3.1): a notice. "System" and "Dolby Vision" are pages of the settings; "the standard form" is #67792
++#: xbmc/windowing/gbm/WinSystemGbm.cpp
++msgctxt "#67796"
++msgid "This TV input offers only Low-Latency (game mode). Try the standard form in System > Dolby Vision, or turn off the game settings of the input (LG: Game Optimizer)."
++msgstr ""
++
+ #: xbmc/settings/HadesPcmMenu.cpp
+ msgctxt "#67810"
+ msgid "Top left"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 8f0ebf24f3d1f27ac7270474dc544af7688c4428..89d409d2b9124348e5d0a35ffe91b28d3d483bf7 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4574,7 +4574,10 @@
+           <dependency type="enable">
+             <and>
+               <condition setting="videoscreen.hadesdvnative" operator="is">true</condition>
+-              <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++              <or>
++                <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++                <condition setting="videoscreen.hadesdvtrydisplay" operator="is">true</condition>
++              </or>
+             </and>
+           </dependency>
+         </dependencies>
+@@ -4593,7 +4596,10 @@
+           <dependency type="enable">
+             <and>
+               <condition setting="videoscreen.hadesdvnative" operator="is">true</condition>
+-              <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++              <or>
++                <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++                <condition setting="videoscreen.hadesdvtrydisplay" operator="is">true</condition>
++              </or>
+             </and>
+           </dependency>
+         </dependencies>
+@@ -4616,7 +4622,10 @@
+         <dependencies>
+           <dependency type="enable">
+             <and>
+-              <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++              <or>
++                <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++                <condition setting="videoscreen.hadesdvtrydisplay" operator="is">true</condition>
++              </or>
+               <condition setting="videoscreen.hadesdvllmanual" operator="is">true</condition>
+             </and>
+           </dependency>
+@@ -4644,7 +4653,10 @@
+         <dependencies>
+           <dependency type="enable">
+             <and>
+-              <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++              <or>
++                <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++                <condition setting="videoscreen.hadesdvtrydisplay" operator="is">true</condition>
++              </or>
+               <condition setting="videoscreen.hadesdvllmanual" operator="is">true</condition>
+             </and>
+           </dependency>
+@@ -4670,7 +4682,10 @@
+         <dependencies>
+           <dependency type="enable">
+             <and>
+-              <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++              <or>
++                <condition setting="videoscreen.hadesdvlowlatency" operator="is">true</condition>
++                <condition setting="videoscreen.hadesdvtrydisplay" operator="is">true</condition>
++              </or>
+               <condition setting="videoscreen.hadesdvllmanual" operator="is">true</condition>
+             </and>
+           </dependency>
+@@ -4701,8 +4716,9 @@
+         <control type="toggle" />
+       </setting>
+       <!-- Hades: shown only where the display has a Dolby Vision block of a version that is not known, and the
+-           output can send it the Standard mode all the same. Turned on, it is tried with that display, and
+-           stays on only after a Yes (windowing/gbm/WinSystemGbm.cpp, TrySetting()) -->
++           output can send it Dolby Vision all the same. Turned on, the Standard mode and then Low-Latency are
++           tried with that display, and it stays on only after a Yes (windowing/gbm/WinSystemGbm.cpp,
++           TrySetting()) -->
+       <setting id="videoscreen.hadesdvtrydisplay" type="boolean" label="66608" help="66609">
+         <requirement>
+           <and>
+@@ -4718,6 +4734,25 @@
+         </dependencies>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: shown only where the display says that it takes Dolby Vision as Low-Latency only (a TV input with
++           its game settings on), and the output can send it the Standard mode all the same. Turned on, that mode is
++           tried with that display at the rate of films and then at 60 Hz, and it stays on only after a Yes, for the
++           rates that got one (windowing/gbm/WinSystemGbm.cpp, TrySetting()) -->
++      <setting id="videoscreen.hadesdvtrystandard" type="boolean" label="67792" help="67793">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>2</level>
++        <default>false</default>
++        <dependencies>
++          <dependency type="enable" setting="videoscreen.hadesdvnative" operator="is">true</dependency>
++          <dependency type="visible" on="property" name="supportsdvtrystandard"/>
++        </dependencies>
++        <control type="toggle" />
++      </setting>
+       <!-- Hades: native output at 1920x1080 where there is no mode of 3840x2160 for the video. Turned on, it is
+            tried with the display in use, and stays on only after a Yes (windowing/gbm/WinSystemGbm.cpp,
+            TrySetting()) -->
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index cddfc23c8326cda240768526eda3ffc40ab4691f..b134332b2fa50b9fa27ac49817296fb10086a0c6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -2251,6 +2251,10 @@ bool WantsHdr10Adapt(const VideoPicture* picture);
+ //! (VideoPicture::doviNoNative). Back to AUTOMATIC when a new file starts (NewVideo()).
+ void SetOutputChoice(OutputChoice choice);
+ OutputChoice GetOutputChoice();
++//! Hades: ... and whether its Dolby Vision goes out in the other form that the display takes
++//! (CWinSystemGbm::DVOtherForm()), as one number: where it is not the one that the video stream was
++//! opened with, the stream is opened again
++int OutputAsked();
+ //! Hades: the value of the list of "Dolby Vision output (this video)" that the choice for the video
+ //! that plays is shown as (ListedOutputChoiceOf(), by what the display and the settings say now):
+ //! the video settings of the player
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index e05bb859eb6da9fe4288bbed702c1b3c17161a1a..7af7bd27adea2f30bdeb0830a91b56a251c153e6 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -7928,7 +7928,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+       return false;
+ #ifdef HAVE_DVBRIDGE
+     // (the decoder factory and the decoder took the choice as it is now)
+-    m_dvChoiceOpened = static_cast<int>(DVBRIDGE::GetOutputChoice());
++    m_dvChoiceOpened = DVBRIDGE::OutputAsked();
+ #endif
+ 
+     {
+@@ -8119,7 +8119,7 @@ bool CVideoPlayer::DropRequeued(KODI::VIDEOPLAYER::CRequeueFilter& filter, Demux
+ 
+ bool CVideoPlayer::DVChoiceChanged() const
+ {
+-  return m_CurrentVideo.id >= 0 && m_dvChoiceOpened != static_cast<int>(DVBRIDGE::GetOutputChoice());
++  return m_CurrentVideo.id >= 0 && m_dvChoiceOpened != DVBRIDGE::OutputAsked();
+ }
+ #endif
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index d395967f0429144e3ecc4f93d9d86a9a02298c72..8126bf8d8774a71a1387e3b490685bb40bd72515 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -473,6 +473,8 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   if (dvWindow)
+   {
+     m_dvOutputRestores = dvWindow->DVOutputRestores();
++    // Hades: (a display that was seen with the Standard mode up to 30 Hz only)
++    dvWindow->DVVideoRate(fps);
+     const bool native = WantsDVBridge(picture);
+     // Hades: ... and what it is: HDR over the tunnel, or Dolby Vision (decided again below, with
+     // the
+@@ -508,6 +510,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+     dvWindow->AskDVMenusSdr(m_sdrInMenus);
+     // Hades: ... and how Dolby Vision Low-Latency maps its pictures to the display, where it is that
+     // (from the static metadata of the picture: the gamut of its mastering display)
++    m_dvOtherForm = dvWindow->DVOtherForm();
+     m_dvLowLatency = native && dvWindow->NativeDVLowLatency();
+     if (m_dvLowLatency)
+       dvWindow->TakeDVLowLatencyMapping(picture);
+@@ -1244,8 +1247,9 @@ bool CLinuxRendererGLES::DVBridgeConfigChanged(const VideoPicture& picture) cons
+   }
+   // (Hades, 2.0: a change of the upscaler settings is none of these: it is handed over while the output stays as it
+   // is, FollowNativeUpscaler(); a configuration again would end the native output and begin it again)
++  // Hades: and when the video goes out in the other form that the display takes, or in that no more
+   return !window || !window->SupportsNativeDVOutput() || picture.doviNoNative ||
+-         !CanRenderDVBridge(picture);
++         window->DVOtherForm() != m_dvOtherForm || !CanRenderDVBridge(picture);
+ }
+ 
+ bool CLinuxRendererGLES::WantsDVConversion(const VideoPicture& picture) const
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index a65c11bee3c97e8637ecb7d442273171eaac11df..3052e027a326cc49e9bf88db167000d0f3d50aaf 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -349,6 +349,8 @@ protected:
+   //! Hades: the pictures drawn natively go out in Dolby Vision Low-Latency, where Hades maps them
+   //! (CWinSystemGbmGLESContext::NativeDVLowLatency(), when the renderer is configured): for TellHdr10Plus()
+   bool m_dvLowLatency = false;
++  //! Hades: this video went out in the other form that the display takes (CWinSystemGbm::DVOtherForm())
++  bool m_dvOtherForm = false;
+   unsigned int m_hdr10PlusUnqueued = 0; //!< frames whose HDR10+ InfoFrame was not queued (TellHdr10Plus())
+   //! pictures in a row that could not be mapped, and the last of them
+   DVBRIDGE::ConversionGiveUpCount m_plainGiveUp;
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index fc9e036ce90d508f0e6385947ee3b1b8cbade3f7..4ffae59073a60246f36b1749f5fd1e4b216ccb5b 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -850,6 +850,8 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     }
+     case Op::STOP:
+       return act(plays, CAction(ACTION_STOP));
++    case Op::SIGNAL_AGAIN:
++      return act(true, CAction(ACTION_RESEND_SIGNAL));
+     case Op::JUMP:
+     case Op::CHAPTER:
+     case Op::SEEK_BY:
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 22813a57d921e9aa266f250c3da6dfd25697b1b9..3c695b1c0cf8fd476d9b06ad7c9ca00061c62d6a 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -234,6 +234,8 @@ enum class Op : uint8_t
+   HEARD_SCREEN = 224, //!< the picture that plays, small, for the screen of the room: the number of the one that the page has
+ 
+   SOUND_AGAIN = 226, //!< the sound output closed and opened again: for a receiver that stays silent
++  SIGNAL_AGAIN = 236, //!< the signal sent to the display again: for one that shows nothing
++
+   // the headphones: the head that they play with (WebEars.cpp)
+   EARS_IN = 230, //!< "head", and the name of the file with its measurements (SOFA); it takes what was uploaded
+   EARS_DO = 231, //!< "use" one of its own (0, 1, 2 or hades-1...) or one of the user (its id), "out" one of these, "listen",
+@@ -381,6 +383,7 @@ inline constexpr std::array RULES{
+     Rule{Op::HEARD, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::VOICES, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::SOUND_AGAIN, Level::REMOTE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::SIGNAL_AGAIN, Level::REMOTE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::HEARD_FILM, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
+     Rule{Op::HEARD_SCREEN, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
+     Rule{Op::EARS_IN, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, MOST_UPLOAD},
+diff --git a/xbmc/network/hadesweb/SettingsList.h b/xbmc/network/hadesweb/SettingsList.h
+index b802effd58defb5489d30eed4115d34108c87312..376f5d5266f6377af89444e02fe40c10b9836486 100644
+--- a/xbmc/network/hadesweb/SettingsList.h
++++ b/xbmc/network/hadesweb/SettingsList.h
+@@ -85,6 +85,7 @@ inline constexpr std::array TRIED_AT_THE_TV{
+     std::string_view{"videoscreen.hadesdv1080"},
+     std::string_view{"videoscreen.hadesdvprofile20"},
+     std::string_view{"videoscreen.hadesdvtrydisplay"},
++    std::string_view{"videoscreen.hadesdvtrystandard"},
+     std::string_view{"videoscreen.hadeshdr10plusdp"},
+ };
+ 
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 7bf7ff169b0b205cf60bb56348ee5356ca4919e3..1d463374b804979c66079adbf2ffc20757738147 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -446,6 +446,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdv1080",
+     "videoscreen.hadesdvprofile20",
+     "videoscreen.hadesdvtrydisplay",
++    "videoscreen.hadesdvtrystandard",
+     "videoscreen.hadesdvconverter",
+     "videoscreen.hadesdvdce",
+     "videoscreen.hadesdvnotrims",
+@@ -1170,10 +1171,12 @@ void CDisplaySettings::OnSettingChanged(const std::shared_ptr<const CSetting>& s
+       KODI::WINDOWING::MODE48::CMode48::Forget();
+   }
+   // Hades: "Dolby Vision at 1080p", "HDR10+ over DisplayPort", "Dolby Vision for 3D films shown in 2D" and
+-  // "Try Dolby Vision on this display": turned on, they are tried with the display in use
++  // "Try Dolby Vision on this display" and "Try standard Dolby Vision on this TV": turned on, they are
++  // tried with the display in use
+   else if (settingId == CSettings::SETTING_VIDEOSCREEN_HADESDV1080 ||
+            settingId == CSettings::SETTING_VIDEOSCREEN_HADESDVPROFILE20 ||
+            settingId == CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY ||
++           settingId == CSettings::SETTING_VIDEOSCREEN_HADESDVTRYSTANDARD ||
+            settingId == CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP)
+   {
+     if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem())
+diff --git a/xbmc/settings/HadesSafeSignal.h b/xbmc/settings/HadesSafeSignal.h
+index 74812ca0774f6b87719946f01cf22500e4647a82..dad1732957a9d7972f88850affc86377e655f7af 100644
+--- a/xbmc/settings/HadesSafeSignal.h
++++ b/xbmc/settings/HadesSafeSignal.h
+@@ -53,6 +53,7 @@ inline constexpr std::array VALUES{
+     Value{"videoscreen.hadesdv1080", "false"},
+     Value{"videoscreen.hadesdvprofile20", "false"},
+     Value{"videoscreen.hadesdvtrydisplay", "false"},
++    Value{"videoscreen.hadesdvtrystandard", "false"},
+     Value{"videoscreen.hadesdvnative", "false"},
+     Value{"videoscreen.hadeshdr10plusdp", "false"},
+     Value{"videoscreen.hadeshdr10menus", "false"},
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index d08c092cbd8b3ff5a1891bcf6eaebfd46bebde25..40117391f1c41342abf1c3020bd39c3f898de663 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -240,6 +240,15 @@ bool SupportsDVTryDisplayChoice(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsDVTryDisplayChoice();
+ }
+ 
++// Hades: Dolby Vision Standard tried on the display, where its Dolby Vision block says Low-Latency only
++bool SupportsDVTryStandardChoice(const std::string& /*condition*/,
++                                 const std::string& /*value*/,
++                                 const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsDVTryStandardChoice();
++}
++
+ // Hades: the setting of HDMI VRR in Kodi's mode sets, where the connector has NV_HDMI_VRR_OFF
+ bool SupportsHdmiVrrChoice(const std::string& /*condition*/,
+                            const std::string& /*value*/,
+@@ -768,6 +777,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("supportsamdhdr10plusvrr", SupportsAmdHdr10PlusVrr);
+   m_complexConditions.try_emplace("supportshdr10plusdp", SupportsHdr10PlusDpChoice);
+   m_complexConditions.try_emplace("supportsdvtrydisplay", SupportsDVTryDisplayChoice);
++  m_complexConditions.try_emplace("supportsdvtrystandard", SupportsDVTryStandardChoice);
+   m_complexConditions.try_emplace("supportsdvmenus", SupportsDVMenusChoice);
+   m_complexConditions.try_emplace("supportsdv", SupportsDVDisplay);
+   m_complexConditions.try_emplace("hadesexpertlevel", IsSettingLevelExpert);
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index c2b25b7d29f3ab5f0e05d4a562d8588cb1d7bed0..744a84811d53c1c14d602b62e347d7df62f2122c 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -831,6 +831,7 @@ void CSettings::InitializeISettingCallbacks()
+        CSettings::SETTING_VIDEOSCREEN_HADESDV1080,
+        CSettings::SETTING_VIDEOSCREEN_HADESDVPROFILE20,
+        CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVTRYSTANDARD,
+        CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP});
+   GetSettingsManager()->RegisterCallback(&AE::SOUND::CPcmSoundSettings::GetInstance(),
+                                          {AE::SOUND::SETTING});
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 1141de2af06fc907037c5e737070a2b69b5f6fad..25c7947fe1e518cc83a299beccf381711b91be10 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -642,6 +642,7 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDV1080 = "videoscreen.hadesdv1080";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVPROFILE20 = "videoscreen.hadesdvprofile20";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY = "videoscreen.hadesdvtrydisplay";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRYSTANDARD = "videoscreen.hadesdvtrystandard";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVMENUS = "videoscreen.hadesdvmenus";
+   //! Hades: the Dolby Vision signals that the user kept the menus in, and those that they did not
+   //! (CDVMenusKeep; never shown)
+diff --git a/xbmc/utils/DisplayInfo.h b/xbmc/utils/DisplayInfo.h
+index 2a3b603ab65b9659171e088481026bd3e94446b3..c470a7e20e5a4dda6ca7f35c783786a04bfbab44 100644
+--- a/xbmc/utils/DisplayInfo.h
++++ b/xbmc/utils/DisplayInfo.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "utils/DolbyTriedTarget.h"
+ #include "utils/EdidHdmiPath.h"
+ #include "utils/EdidHdmiVic.h"
+ 
+@@ -124,9 +125,13 @@ struct DolbyVideoBlock
+   //! (as dmVersion); of version 0, its major version (2: the blocks known say 2.8 and 2.12)
+   unsigned int hdmi14bDmVersion = 0;
+ 
+-  //! Hades: the block is not understood, and the display is sent the Standard mode because its user
+-  //! saw it there (CDisplayInfo::TakeDolbyVisionAsTried())
++  //! Hades: the block is not understood, and the display is sent the Standard mode, or Low-Latency
++  //! (lowLatency), because its user saw it there (CDisplayInfo::TakeDolbyVisionAsTried())
+   bool tried = false;
++  //! Hades: the block says Low-Latency only, and the display is sent the Standard mode because its user
++  //! tries it or saw it there (CDisplayInfo::TakeStandardDolbyVisionAsTried())
++  bool standardTried = false;
++  bool standardUpTo30 = false; //!< ... at 2160p up to 30 Hz only
+ 
+   //! The block can be read but none of the interfaces it describes is understood.
+   //! HDMI 1.4b is recognizable even if the link cannot carry it.
+@@ -226,18 +231,56 @@ public:
+     return m_dolbyVideo.standard ? m_dolbyVideo.dmVersion : 0;
+   }
+   //! Hades: the only Dolby VSVDB is of a version that came after those known here (0 to 2): it says
+-  //! nothing that can be read, and the display may take the Standard mode all the same. The rule of
+-  //! the kernel's DVBRIDGE_DV_UNREAD_LAB (drm_dvbridge.h, linux-9869).
++  //! nothing that can be read, and the display may take the Standard mode or Low-Latency all the
++  //! same. The rule of the kernel's DVBRIDGE_DV_UNREAD_LAB (drm_dvbridge.h, linux-9869).
+   bool DolbyVisionUnknownVersion() const { return m_dolbyVideo.valid && m_dolbyVideo.version > 2; }
+   //! Hades: ... from here on such a display takes the Standard mode, up to 2160p at 30 Hz, with a
+-  //! display management of a version not known: on a copy of its own, for the display whose user
+-  //! tries it or saw it (videoscreen.hadesdvtrydisplay, CWinSystemGbm::DVDisplayInfo())
+-  void TakeDolbyVisionAsTried()
++  //! display management of a version not known; or Low-Latency (\p lowLatency), mapped to the
++  //! display that the rest of its EDID tells of (DolbyTriedTarget.h): on a copy of its own, for the
++  //! display whose user tries it or saw it (videoscreen.hadesdvtrydisplay,
++  //! CWinSystemGbm::DVDisplayInfo())
++  void TakeDolbyVisionAsTried(bool lowLatency = false)
+   {
+-    if (DolbyVisionUnknownVersion())
+-      m_dolbyVideo.standard = m_dolbyVideo.tried = true;
++    if (!DolbyVisionUnknownVersion())
++      return;
++    m_dolbyVideo.tried = true;
++    m_dolbyVideo.standard = !lowLatency;
++    m_dolbyVideo.lowLatency = lowLatency;
++    if (!lowLatency)
++      return;
++    const DolbyTriedTarget target = DolbyTriedTargetOf(m_edid, DesiredContentMaxLuminance());
++    m_dolbyVideo.targetMaxNits = target.peak;
++    m_dolbyVideo.targetMinNits = 0;
++    m_dolbyVideo.redX = target.xy[0];
++    m_dolbyVideo.redY = target.xy[1];
++    m_dolbyVideo.greenX = target.xy[2];
++    m_dolbyVideo.greenY = target.xy[3];
++    m_dolbyVideo.blueX = target.xy[4];
++    m_dolbyVideo.blueY = target.xy[5];
+   }
++  //! Hades: the display says that it takes Dolby Vision as Low-Latency only, as a TV input with its game
++  //! settings on does, and lets the source select the RGB range, which the Standard mode asks for: a
++  //! display that the Standard mode can be tried on. The rule of the kernel's DVBRIDGE_DV_UNREAD_LAB
++  //! for it (drm_dvbridge_sink_low_latency_alone() of drm_dvbridge.h, linux-9909).
++  bool StandardDolbyVisionTriable() const
++  {
++    return SupportsLowLatencyDolbyVisionOnly() && m_dolbyVideo.qs;
++  }
++  //! Hades: ... from here on it takes that mode too, up to 2160p at 30 Hz or (\p at60) also at 50 and
++  //! 60 Hz; what its block says of the display and of Low-Latency stays: on a copy of its own, for the
++  //! display whose user tries it or saw it (videoscreen.hadesdvtrystandard, CWinSystemGbm::DVDisplayInfo())
++  void TakeStandardDolbyVisionAsTried(bool at60)
++  {
++    if (!StandardDolbyVisionTriable())
++      return;
++    m_dolbyVideo.standardTried = true;
++    m_dolbyVideo.standard = true;
++    m_dolbyVideo.standardUpTo30 = !at60;
++  }
++  bool StandardDolbyVisionTried() const { return m_dolbyVideo.standardTried; }
+   bool DolbyVisionTried() const { return m_dolbyVideo.tried; }
++  //! ... in Low-Latency
++  bool LowLatencyDolbyVisionTried() const { return m_dolbyVideo.tried && m_dolbyVideo.lowLatency; }
+   //! The EDID has a Dolby Vision block that the rule above does not read: in an EDID block that is
+   //! skipped (not valid), several different Dolby Vision blocks, or one too short.
+   bool DolbyVisionBlockInvalid() const { return m_dolbyVision && !m_dolbyVideo.valid; }
+@@ -261,7 +304,7 @@ public:
+   //! block only when it advertises 2160p60.
+   bool SupportsStandardDolbyVision2160p60() const
+   {
+-    return m_dolbyVideo.standard && m_dolbyVideo.at2160p60;
++    return m_dolbyVideo.standard && m_dolbyVideo.at2160p60 && !m_dolbyVideo.standardUpTo30;
+   }
+   //! Dolby Vision only with the older signalling, the HDMI 1.4b vendor InfoFrame (24 bytes, OUI
+   //! 00-0C-03), which native output does not send: a version 0 block, the 15-byte version 1 block, or
+diff --git a/xbmc/utils/DolbyTriedTarget.h b/xbmc/utils/DolbyTriedTarget.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b8db344faadf63721883595b229357dcc8b1012
+--- /dev/null
++++ b/xbmc/utils/DolbyTriedTarget.h
+@@ -0,0 +1,89 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace KODI::UTILS
++{
++
++/*!
++ * \brief Hades (3.1): the display that Dolby Vision Low-Latency is mapped to where its Dolby Vision block is of a
++ *        version that nobody here knows, and so gives none
++ *
++ * Low-Latency asks the source to map the picture to the display. A block that can be read says to which peak, black
++ * and primaries; of one that cannot, the rest of the EDID is what there is. How near that comes was measured on the
++ * 262 displays of Hades' EDID corpus whose Dolby Vision block does give a target (one of each model):
++ *  - the peak is the one of the HDR block, where it gives one (37 of 262): it is what the display asks an HDR source to
++ *    master to. Without one, 500 cd/m2: half of those displays are between 320 and 775 (a mean error of 0.64 stops,
++ *    where 1000 cd/m2 would give 1.04). A target below the display's own peak only leaves light unused; one above it
++ *    loses the detail of the highlights;
++ *  - the primaries are those of the base block where they are clearly wider than BT.709, else P3 with D65: 175 of the
++ *    262 say BT.709 there, while their Dolby Vision block says about P3 (a worst corner 0.050 away in the mean; 0.082
++ *    with those of the base block always). BT.2020 there is what a display says of the signals it takes, not of its
++ *    panel: P3 too;
++ *  - the black is that of the source, kept: the one of the HDR block came no nearer than none.
++ * All of it can be set by hand (videoscreen.hadesdvllmanual).
++ */
++struct DolbyTriedTarget
++{
++  double peak{500.0}; //!< cd/m2
++  bool peakDeclared{false}; //!< ... of its HDR block
++  std::array<double, 6> xy{0.680, 0.320, 0.265,
++                           0.690, 0.150, 0.060}; //!< red, green, blue: P3 with D65
++  bool primariesDeclared{false}; //!< ... of its base block
++};
++
++/*!
++ * \param edid the whole EDID: its base block gives the primaries (bytes 25 to 32, EDID 1.4 3.7)
++ * \param hdrPeak the desired content max luminance of its HDR static metadata block, cd/m2; 0: none
++ */
++inline DolbyTriedTarget DolbyTriedTargetOf(const std::vector<uint8_t>& edid, double hdrPeak)
++{
++  DolbyTriedTarget target;
++  if (std::isfinite(hdrPeak) && hdrPeak > 0.0)
++  {
++    target.peak = std::clamp(hdrPeak, 100.0, 4000.0);
++    target.peakDeclared = true;
++  }
++  if (edid.size() < 128)
++    return target;
++  std::array<double, 6> xy{};
++  for (size_t i = 0; i < xy.size(); ++i)
++  {
++    // (ten bits: the high eight in a byte of their own, the low two four to a byte, the first at the top)
++    const unsigned int low = edid[25 + i / 4] >> (6 - 2 * (i % 4)) & 3u;
++    xy[i] = static_cast<double>(edid[27 + i] << 2 | low) / 1024.0;
++  }
++  // twice the area on the side of each edge: red to green to blue goes round the white once
++  const auto side = [&xy](size_t a, size_t b, double x, double y)
++  { return (xy[b] - xy[a]) * (y - xy[a + 1]) - (x - xy[a]) * (xy[b + 1] - xy[a + 1]); };
++  constexpr double WHITE_X = 0.3127;
++  constexpr double WHITE_Y = 0.3290;
++  const bool aroundWhite = side(0, 2, WHITE_X, WHITE_Y) > 0.0 &&
++                           side(2, 4, WHITE_X, WHITE_Y) > 0.0 && side(4, 0, WHITE_X, WHITE_Y) > 0.0;
++  // twice the area of BT.709 in the xy plane (BT.2020 has 1.89 times it, P3 1.36)
++  constexpr double BT709 = 0.2241;
++  const double wide = side(0, 2, xy[4], xy[5]) / BT709;
++  const bool real = std::all_of(xy.begin(), xy.end(), [](double v) { return v > 0.0; }) &&
++                    xy[0] + xy[1] <= 1.0 && xy[2] + xy[3] <= 1.0 && xy[4] + xy[5] <= 1.0;
++  if (real && aroundWhite && wide > 1.25 && wide < 1.8)
++  {
++    target.xy = xy;
++    target.primariesDeclared = true;
++  }
++  return target;
++}
++
++} // namespace KODI::UTILS
+diff --git a/xbmc/windowing/Resolution.cpp b/xbmc/windowing/Resolution.cpp
+index c948307774ada28dbb10c5a4c305ee98f6d62c77..af1ca8e4b0288cfe0eb6e167ebc42adc25b7eb5c 100644
+--- a/xbmc/windowing/Resolution.cpp
++++ b/xbmc/windowing/Resolution.cpp
+@@ -205,7 +205,7 @@ float RESOLUTION_INFO::DisplayRatio() const
+   return iWidth * fPixelRatio / iHeight;
+ }
+ 
+-RESOLUTION CResolutionUtils::ChooseBestResolution(float fps,
++RESOLUTION CResolutionUtils::ChooseBestResolution(float videoFps,
+                                                  int width,
+                                                  int height,
+                                                  bool is3D,
+@@ -213,6 +213,8 @@ RESOLUTION CResolutionUtils::ChooseBestResolution(float fps,
+                                                  bool progressive,
+                                                  KODI::WINDOWING::WholeMultipleVideo video)
+ {
++  // (Hades: the test pattern of a trial may ask for another refresh rate than its own)
++  const float fps = CServiceBroker::GetWinSystem()->VideoModeRate(videoFps);
+   // (Hades: where the display is in a 48 Hz mode made for the video before, Kodi's choice goes on
+   // from the choice that it was made for, of its size: Kodi's own choice that it stood in for, or
+   // for native Dolby Vision, that choice without it (windowing/Mode48Trial.h), so that the same
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 0f90936ca483f93d15be977e90cdedc0bee06b10..662ecf6b81d0e1a1f4d8485fa8450b8f78b54d7c 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -229,12 +229,19 @@ public:
+   //! \brief Hades: the display has a Dolby Vision block of a version that is not known, and the
+   //! output can send Dolby Vision Standard to it all the same: the setting that tries it is shown.
+   virtual bool SupportsDVTryDisplayChoice() const { return false; }
++  //! \brief Hades: the display says that it takes Dolby Vision as Low-Latency only, and the output can
++  //! send Dolby Vision Standard to it all the same: the setting that tries it is shown.
++  virtual bool SupportsDVTryStandardChoice() const { return false; }
++  //! \brief Hades: told of the frame rate of a video as its mode is chosen; returns the rate that it is
++  //! chosen for: its own, but for the test pattern of a trial that asks for another refresh rate.
++  virtual float VideoModeRate(float fps) { return fps; }
+   //! \brief Hades: the test of Dolby Vision through the converter behind the output (a setting
+   //! action, on the thread of the GUI): nothing where the window system has no such output.
+   virtual void TestDVConverter() {}
+   //! \brief Hades: a setting that is tried with the display in use when it is turned on (\p setting:
+-  //! videoscreen.hadesdv1080, videoscreen.hadeshdr10plusdp, videoscreen.hadesdvtrydisplay) was
+-  //! turned on or off, by the user or by a reset (on the thread of the change).
++  //! videoscreen.hadesdv1080, videoscreen.hadeshdr10plusdp, videoscreen.hadesdvtrydisplay,
++  //! videoscreen.hadesdvtrystandard) was turned on or off, by the user or by a reset (on the thread of
++  //! the change).
+   virtual void TriedSettingChanged(const std::string& setting, bool on) {}
+   //! \brief Hades: the connector of the output names, in HADES_BOOT_OPTION, the kernel option
+   //! of the boot menus that the setting \p setting changes (windowing/gbm/drm/BootOption.h): the
+diff --git a/xbmc/windowing/gbm/DVDisplaySignal.h b/xbmc/windowing/gbm/DVDisplaySignal.h
+index 7d5068fa3cd8a5e33b0d142da8cfe880cacea1a5..51dde5a11421e0fa4c99076514146a2282dadd6d 100644
+--- a/xbmc/windowing/gbm/DVDisplaySignal.h
++++ b/xbmc/windowing/gbm/DVDisplaySignal.h
+@@ -36,7 +36,8 @@ enum class Signal
+   //! the tunnel of the Standard mode (TV-led), told by the Dolby vendor InfoFrame
+   STANDARD,
+   //! Dolby Vision Low-Latency (player-led), where the display offers no other and it is turned
+-  //! on in the settings (videoscreen.hadesdvlowlatency)
++  //! on in the settings (videoscreen.hadesdvlowlatency), or where its user saw it on a display
++  //! whose Dolby Vision block is not known (CDisplayInfo::LowLatencyDolbyVisionTried())
+   LOW_LATENCY,
+   //! the tunnel of the Standard mode told by the older signalling, the HDMI 1.4b vendor InfoFrame
+   //! (DVHdmi14b.h), where the display asks for it (CDisplayInfo::SupportsHdmi14bDolbyVision()) and
+@@ -100,6 +101,9 @@ inline bool OffersHdmi14b(const UTILS::CDisplayInfo* info)
+ template<typename LowLatencyOn, typename Hdmi14bOn>
+ Signal SignalOf(const UTILS::CDisplayInfo* info, LowLatencyOn lowLatencyOn, Hdmi14bOn hdmi14bOn)
+ {
++  // Hades (3.1): (tried in Low-Latency, with a setting of its own: the one of Low-Latency is not asked)
++  if (info && info->LowLatencyDolbyVisionTried())
++    return Signal::LOW_LATENCY;
+   if (info && !info->SupportsStandardDolbyVision() && info->SupportsLowLatencyDolbyVisionOnly() &&
+       lowLatencyOn())
+     return Signal::LOW_LATENCY;
+@@ -157,6 +161,9 @@ inline const char* DisplayState(const UTILS::CDisplayInfo* info)
+   // (Hades: also where its user saw the Standard mode there: what the block says is not known)
+   if (info->GetDolbyVideoBlock().ModeUnknown())
+     return "unread";
++  // Hades: (and where the Standard mode was seen on one that says Low-Latency only: what it says)
++  if (info->StandardDolbyVisionTried())
++    return "lowlatency";
+   if (info->SupportsStandardDolbyVision())
+     return "standard";
+   if (info->DolbyVisionBlockInvalid())
+diff --git a/xbmc/windowing/gbm/LinkAgain.h b/xbmc/windowing/gbm/LinkAgain.h
+index 23de08c7b14d54184a37517827344f6280de6206..afafcc1a0b12645e8e175ff5c3b0ea7d74e33f3a 100644
+--- a/xbmc/windowing/gbm/LinkAgain.h
++++ b/xbmc/windowing/gbm/LinkAgain.h
+@@ -30,6 +30,10 @@ namespace KODI::WINDOWING::GBM::LINK_AGAIN
+  * leave (LeaveOff()), and for OFF again as they enter (EntryOff()), because that entry is the
+  * signal that the display has to take in the end.
+  *
++ * Asked for once more within NO_USE_MS, the same signal did not bring the picture back: Dolby Vision
++ * Standard then goes out as Low-Latency for this video, where the display says that it takes both
++ * (COtherForm; issue #87: a TV that says so stays black in Standard).
++ *
+  * Pure: a test runs it on the host (link_again_test.cpp). What it orders is done by
+  * CWinSystemGbmGLESContext::LookForLinkAgain(), on the thread that draws, as everything here.
+  */
+@@ -44,8 +48,12 @@ constexpr int64_t APART_MS = 2000;
+ constexpr int64_t WAIT_MS = 15000;
+ //! A request this soon after one that was done is that one: a key that is held asks again and again
+ constexpr int64_t SAME_MS = 3000;
++//! ... and so is one this soon after the last time that it asked, however long it is held
++constexpr int64_t HELD_MS = 700;
+ //! Native output that enters this long after it left for a request enters with the output off first
+ constexpr int64_t ENTRY_MS = 30000;
++//! A request this soon after one that was done: the same signal again did not bring the picture back
++constexpr int64_t NO_USE_MS = 60000;
+ 
+ //! The clock of the requests, in ms
+ inline int64_t NowMs()
+@@ -61,6 +69,7 @@ struct Facts
+   bool on{false}; //!< it is meant to be on (not a display put to sleep)
+   bool busy{false}; //!< a change of mode or of what the output carries is on its way
+   bool native{false}; //!< native Dolby Vision, or HDR over its transport, has it
++  bool otherForm{false}; //!< ... in its Standard form, to a display that takes Low-Latency too
+   int64_t sinceChangeMs{-1}; //!< since it was last set up; negative: never
+ };
+ 
+@@ -71,6 +80,7 @@ enum class Step
+   GIVEN_UP, //!< something else was changing the output for WAIT_MS
+   ORDINARY, //!< the output is turned off and on now
+   NATIVE, //!< native output leaves now, with the output off, and enters again after it
++  OTHER_FORM, //!< ... and enters as Low-Latency: in Standard it was sent again already, for nothing
+ };
+ 
+ class CLinkAgain
+@@ -79,7 +89,9 @@ public:
+   //! Somebody asked. \return false where that is the request that was just done, held down
+   bool Ask(int64_t nowMs)
+   {
+-    if (m_doneMs >= 0 && nowMs - m_doneMs < SAME_MS)
++    const bool held = m_lastMs >= 0 && nowMs - m_lastMs < HELD_MS;
++    m_lastMs = nowMs;
++    if (m_doneMs >= 0 && (held || nowMs - m_doneMs < SAME_MS))
+       return false;
+     if (m_askedMs < 0)
+       m_askedMs = nowMs;
+@@ -96,9 +108,11 @@ public:
+       return End(Step::ASLEEP);
+     if (facts.busy || (facts.sinceChangeMs >= 0 && facts.sinceChangeMs < APART_MS))
+       return nowMs - m_askedMs < WAIT_MS ? Step::NOTHING : End(Step::GIVEN_UP);
++    const bool noUse = facts.otherForm && m_standardMs >= 0 && nowMs - m_standardMs < NO_USE_MS;
++    m_standardMs = facts.otherForm && !noUse ? nowMs : -1;
+     m_doneMs = nowMs;
+     m_leaves = facts.native;
+-    return End(facts.native ? Step::NATIVE : Step::ORDINARY);
++    return End(noUse ? Step::OTHER_FORM : facts.native ? Step::NATIVE : Step::ORDINARY);
+   }
+ 
+   //! It was done: the request of a key that is still held is counted from here
+@@ -133,9 +147,86 @@ private:
+   }
+ 
+   int64_t m_askedMs{-1};
++  int64_t m_lastMs{-1};
+   int64_t m_doneMs{-1};
++  int64_t m_standardMs{-1}; //!< Dolby Vision Standard was sent again then
+   bool m_leaves{false};
+   int64_t m_leftMs{-1};
+ };
+ 
++/*!
++ * \brief Hades: Dolby Vision that goes out as Low-Latency because Standard showed nothing
++ *        (Step::OTHER_FORM): for the video that plays, and for the next ones only once somebody says
++ *        that the picture is there. Without that answer it goes back to Standard, as the settings say.
++ */
++class COtherForm
++{
++public:
++  //! The display has the signal for this long before the question: a TV takes some seconds to show it
++  static constexpr int64_t SHOWS_MS = 4000;
++  //! Low-Latency goes out within this time, or Standard comes back
++  static constexpr int64_t OUT_MS = 15000;
++  //! The question waits this long for its answer, in s
++  static constexpr int ASK_SECONDS = 20;
++
++  enum class Do
++  {
++    NOTHING,
++    ASK, //!< the question is asked now
++    BACK, //!< it did not go out: Standard again
++  };
++
++  void Start(int64_t nowMs)
++  {
++    m_state = State::GOES_OUT;
++    m_startMs = nowMs;
++    m_outMs = -1;
++  }
++  bool Active() const { return m_state != State::NONE; }
++
++  /*!
++   * \brief One frame of it
++   * \param video the video that it was asked for still plays (another one starts as the settings say)
++   * \param out its Low-Latency has the output
++   */
++  Do Tick(bool video, bool out, int64_t nowMs)
++  {
++    if (m_state != State::GOES_OUT)
++      return Do::NOTHING;
++    if (!video)
++    {
++      m_state = State::NONE;
++      return Do::NOTHING;
++    }
++    if (!out)
++    {
++      m_outMs = -1;
++      if (nowMs - m_startMs < OUT_MS)
++        return Do::NOTHING;
++      m_state = State::NONE;
++      return Do::BACK;
++    }
++    if (m_outMs < 0)
++      m_outMs = nowMs;
++    if (nowMs - m_outMs < SHOWS_MS)
++      return Do::NOTHING;
++    m_state = State::ASKED;
++    return Do::ASK;
++  }
++
++  //! The question was answered, or could not be asked
++  void Over() { m_state = State::NONE; }
++
++private:
++  enum class State
++  {
++    NONE,
++    GOES_OUT,
++    ASKED
++  };
++  State m_state{State::NONE};
++  int64_t m_startMs{0};
++  int64_t m_outMs{-1};
++};
++
+ } // namespace KODI::WINDOWING::GBM::LINK_AGAIN
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 6bde54c5be76634abcfb65d46d13125e8d5c479e..b07362d634b87d8aff9b4008c0c5268b62b2323b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2174,6 +2174,41 @@ std::vector<double> OfferedDVTransportRates(const CDRMConnector& connector,
+   return DVBRIDGE::TransportRatesOf(DVModesOf(connector), rasters);
+ }
+ 
++// Hades: ... at 3840x2160, that a video may get here: with the refresh rate adjusted to it, those of the
++// output, or of the whitelist where there is one; else that of the mode in use
++std::vector<double> DVVideoRates(const CDRMConnector& connector, const drmModeModeInfo* mode, bool fixed)
++{
++  std::vector<double> rates = OfferedDVTransportRates(connector, DVBRIDGE::Rasters::ONLY_2160);
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  const auto keep = [&rates](const auto& wanted)
++  {
++    std::erase_if(rates, [&wanted](double rate)
++                  { return std::none_of(wanted.begin(), wanted.end(), [rate](double one)
++                                        { return std::abs(one - rate) < 0.01; }); });
++  };
++  if (fixed)
++    keep(std::vector<double>{mode ? ModeRate(*mode) : 0.0});
++  else if (settings)
++  {
++    std::vector<double> listed;
++    const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++    const auto whitelist = settings->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST);
++    for (const auto& entry : whitelist)
++    {
++      const RESOLUTION_INFO info =
++          gfx.GetResInfo(CDisplaySettings::GetInstance().GetResFromString(entry.asString()));
++      if (DVBRIDGE::IsTransportMode(info.iScreenWidth, info.iScreenHeight, info.fRefreshRate,
++                                    (info.dwFlags & D3DPRESENTFLAG_INTERLACED) != 0,
++                                    DVBRIDGE::Rasters::ONLY_2160))
++        listed.push_back(info.fRefreshRate);
++    }
++    if (!whitelist.empty())
++      keep(listed);
++  }
++  return rates;
++}
++
+ // The refresh rate is not adjusted to the video: the output keeps the current one.
+ bool RefreshRateFixed()
+ {
+@@ -2470,6 +2505,15 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+              "cannot send Dolby Vision to it: its driver has no DVBRIDGE_DV_UNREAD_LAB, or a "
+              "DisplayPort to HDMI converter is behind it";
+   }
++  else if (info->StandardDolbyVisionTried() && !lowLatency &&
++           !COutputHandover::SupportsUnread(*connector))
++  {
++    // Hades: ... or the Standard mode on one that says Low-Latency only, and a converter came since the
++    // output was taken (DVDisplayInfo() asks the output for the rest)
++    code = "signalconverter";
++    reason = "the display offers Dolby Vision Low-Latency only, and this output cannot send it the "
++             "Standard mode that its user saw there: a DisplayPort to HDMI converter is behind it";
++  }
+   // (Hades: i915/xe take the Dolby Vision blocks of the rule of SupportsStandardDolbyVision() since
+   // linux-9938, as amdgpu does: no more "driveredid" here for them. The code still comes from
+   // the driver when it refuses for its EDID: DVBRIDGE::REFUSED::Code().)
+@@ -2503,6 +2547,10 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+              : info->DolbyVisionTried()
+                  ? "a display whose Dolby Vision block is not known is sent Dolby Vision at 2160p up "
+                    "to 30 Hz only"
++             : info->StandardDolbyVisionTried()
++                 ? "the display says that it takes Dolby Vision as Low-Latency only, and the Standard "
++                   "mode was seen on it at 2160p up to 30 Hz only (\"Try standard Dolby Vision on "
++                   "this TV\", System > Dolby Vision)"
+                      : "the display takes Dolby Vision at 2160p up to 30 Hz only (its version 1 "
+                        "block does not advertise 2160p60)";
+   }
+@@ -2584,10 +2632,17 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+                 // ask for it where the display takes Standard too (it said "offers no other" for
+                 // both: issue #25)
+                 (!lowLatency ? ""
++                 : DVOtherForm()
++                     ? ", as Dolby Vision Low-Latency for this video, because its Standard form was "
++                       "sent twice and did not show, the picture mapped to the display by LibreELEC "
++                       "Hades"
+                  : NativeDVLowLatencyOverStandard()
+                      ? ", as Dolby Vision Low-Latency, which the settings ask for also where the "
+                        "display takes Dolby Vision Standard (\"Low-Latency also where the TV takes "
+                        "Standard\" is on), the picture mapped to the display by LibreELEC Hades"
++                 : info->LowLatencyDolbyVisionTried()
++                     ? ", as Dolby Vision Low-Latency (the form that is tried, or was seen, on it), "
++                       "the picture mapped to the display by LibreELEC Hades"
+                      : ", as Dolby Vision Low-Latency (the display offers no other), the picture "
+                        "mapped to the display by LibreELEC Hades") +
+                 (hdmi14b ? ", with the older signalling that the display asks for, the HDMI "
+@@ -2598,6 +2653,10 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+                      ? ", to a display whose Dolby Vision block is of a version that is not known "
+                        "(\"Try Dolby Vision on this display\", System > Dolby Vision, is on for it)"
+                      : "") +
++                (info->StandardDolbyVisionTried() && !lowLatency
++                     ? ", as Dolby Vision Standard to a display that says it takes Low-Latency only "
++                       "(\"Try standard Dolby Vision on this TV\", System > Dolby Vision, is on for it)"
++                     : "") +
+                 (rasters != DVBRIDGE::Rasters::ONLY_2160 && mode &&
+                          DVBRIDGE::IsRaster1080(mode->hdisplay, mode->vdisplay)
+                      ? ", at 1920x1080 (\"Dolby Vision at 1080p\", System > Dolby Vision, is on for "
+@@ -2755,7 +2814,20 @@ constexpr TriedSetting TRIED_SETTINGS[] = {
+     {DV_TRIAL::Way::DISPLAY, CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY,
+      "Dolby Vision on a display whose Dolby Vision block is not known", 66608, 66610, 66611, 66612,
+      66613, 66596, 66614},
++    {DV_TRIAL::Way::DISPLAY_LL, CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY,
++     "Dolby Vision Low-Latency on a display whose Dolby Vision block is not known", 66608, 67768, 66611,
++     66612, 67769, 66596, 66614},
++    {DV_TRIAL::Way::STANDARD, CSettings::SETTING_VIDEOSCREEN_HADESDVTRYSTANDARD,
++     "Dolby Vision Standard, up to 30 Hz, on a display that says it takes Low-Latency only", 67792, 66610,
++     66611, 66612, 67795, 66596, 66614},
++    {DV_TRIAL::Way::STANDARD_60, CSettings::SETTING_VIDEOSCREEN_HADESDVTRYSTANDARD,
++     "Dolby Vision Standard at 50 and 60 Hz on a display that says it takes Low-Latency only", 67792, 66610,
++     66611, 66612, 66613, 66596, 66614},
+ };
++//! ... what is said before the first of the two forms of a display
++constexpr uint32_t TRY_TWO_FORMS = 67767;
++//! ... and before the first of the two refresh rates of the Standard form
++constexpr uint32_t TRY_TWO_RATES = 67794;
+ 
+ const TriedSetting& TriedSettingOf(DV_TRIAL::Way way)
+ {
+@@ -2763,6 +2835,15 @@ const TriedSetting& TriedSettingOf(DV_TRIAL::Way way)
+                        [way](const TriedSetting& tried) { return tried.way == way; });
+ }
+ 
++//! What a display of Low-Latency only is told of: its game settings, and the trial of the Standard mode
++std::string TryStandardText()
++{
++  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(67796);
++}
++
++//! ... in milliseconds: time to read both ways
++constexpr unsigned int TRY_STANDARD_TIME = 10000;
++
+ //! The answers of the trials of a way of sending native output (DV_TRIAL::ReadKept()), with the
+ //! profile
+ constexpr const char* DV_TRIAL_ANSWERS = "special://profile/hades-dv-displays.txt";
+@@ -2813,6 +2894,7 @@ void CWinSystemGbm::ReadDVConverterOutput(CDRMConnector& connector)
+     m_dvConverterKeptRead = false;
+   }
+   m_dvTryDisplayChoice = COutputHandover::SupportsUnread(connector);
++  m_dvTryDisplayLl = COutputHandover::SupportsLowLatency(connector);
+   RefreshDVConverter(connector, true);
+ }
+ 
+@@ -2901,6 +2983,8 @@ void CWinSystemGbm::SetDVConverterDisplay(const std::vector<uint8_t>& edid)
+   m_dvProfile20On = -1;
+   m_hdr10PlusDpOn = -1;
+   m_dvDisplayOn = -1;
++  m_dvStandardOn = -1;
++  m_dvStandardAside = false;
+ }
+ 
+ std::pair<std::string, std::string> CWinSystemGbm::DVConverterSeen() const
+@@ -2972,7 +3056,7 @@ bool OffersDVRaster1080(const CDRMConnector& connector)
+ // While it waits, a progress dialog draws the frames: the video starts under it, and a screen that
+ // stays black goes back by itself. What it allows is allowed in memory only, until it ends.
+ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+-                                        const DVTrialOutput& output,
++                                        DVTrialOutput output,
+                                         const DVTrialTexts& texts,
+                                         std::string& reason)
+ {
+@@ -2980,7 +3064,6 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   using DV_TRIAL::End;
+   reason.clear();
+   const char* const pattern = TrialPatternOf(way);
+-  const unsigned int events = output.link.hotplugs;
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   auto sameLink = [&]()
+   {
+@@ -3014,6 +3097,20 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+     return current ? current->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO)
+                    : nullptr;
+   };
++  if (texts.explain.empty())
++  {
++    // (it goes on from the trial before, whose question was just answered: what comes was said there. The
++    // display went back to the mode of the menus since, so the trial starts from the link of now)
++    if (!AwaitDVTrialOver(texts.heading, texts.waiting))
++      return End::LEFT;
++    const DVTrialOutput now = DVTrialOutputNow();
++    if (now.drm != output.drm || now.link.display != output.link.display)
++      return interrupted();
++    output = now;
++    if (!sameLink() || !player || player->IsPlaying())
++      return interrupted();
++  }
++  else
+   {
+     auto* dialog = getDialog();
+     if (!dialog || dialog->IsDialogRunning())
+@@ -3027,11 +3124,20 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+       return End::LEFT;
+     if (closed || g_application.IsStopping())
+       return End::LEFT;
++    // (a display that is tried may have left the link at the form before, and come back while this
++    // was read: the trial starts from the link of now, where it is the same display)
++    if (DV_TRIAL::IsDisplay(way))
++    {
++      const DVTrialOutput now = DVTrialOutputNow();
++      if (now.drm == output.drm && now.link.display == output.link.display)
++        output = now;
++    }
+     if (getDialog() != dialog || dialog->IsDialogRunning() ||
+         dialog->GetClosed(lastHeading, lastText) != count + 1 || lastHeading != texts.heading ||
+         lastText != texts.explain || !sameLink() || !player || player->IsPlaying())
+       return interrupted();
+   }
++  const unsigned int events = output.link.hotplugs;
+   auto* gui = CServiceBroker::GetGUI();
+   auto* progress =
+       gui ? gui->GetWindowManager().GetWindow<CGUIDialogProgress>(WINDOW_DIALOG_PROGRESS) : nullptr;
+@@ -3084,7 +3190,11 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   }
+   progress->Close();
+ 
+-  const bool native = m_dvTrialNative;
++  const bool rateTaken = DVTrialRateTaken(way);
++  if (m_dvTrialNative && !rateTaken)
++    CLog::Log(LOGINFO, "DVBridge: the trial of {}: the mode of the pattern is not above 30 Hz, so it "
++                       "would say nothing of it: it is not asked", texts.what);
++  const bool native = m_dvTrialNative && rateTaken;
+   bool yes = false;
+   bool dismissed = false;
+   bool answered = false;
+@@ -3140,6 +3250,52 @@ DV_TRIAL::End CWinSystemGbm::RunDVTrial(DV_TRIAL::Way way,
+   return works ? End::YES : End::NO;
+ }
+ 
++bool CWinSystemGbm::DVTrialRateTaken(DV_TRIAL::Way way) const
++{
++  if (way != DV_TRIAL::Way::STANDARD_60)
++    return true;
++  const auto* mode = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
++  return mode && DVBRIDGE::TransportRateNeeds2160p60(ModeRate(*mode));
++}
++
++bool CWinSystemGbm::AwaitDVTrialOver(const std::string& heading, const std::string& waiting)
++{
++  using namespace std::chrono_literals;
++  auto* gui = CServiceBroker::GetGUI();
++  auto* progress =
++      gui ? gui->GetWindowManager().GetWindow<CGUIDialogProgress>(WINDOW_DIALOG_PROGRESS) : nullptr;
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  if (!progress || !player)
++    return false;
++  progress->SetHeading(CVariant{heading});
++  progress->SetText(CVariant{waiting});
++  progress->ShowProgressBar(false);
++  progress->Open();
++  // (two seconds with nothing playing and no news of the link: a display may leave it for a moment as the
++  // signal changes. Ten seconds at most, and then what is checked next says no)
++  const auto start = std::chrono::steady_clock::now();
++  auto quiet = start;
++  unsigned int events = DVMenusHotplugs();
++  bool left = false;
++  while (std::chrono::steady_clock::now() - start < 10s && std::chrono::steady_clock::now() - quiet < 2s)
++  {
++    progress->Progress();
++    if (g_application.IsStopping() || progress->IsCanceled())
++    {
++      left = true;
++      break;
++    }
++    if (player->IsPlaying() || DVMenusHotplugs() != events)
++    {
++      events = DVMenusHotplugs();
++      quiet = std::chrono::steady_clock::now();
++    }
++    std::this_thread::sleep_for(20ms);
++  }
++  progress->Close();
++  return !left;
++}
++
+ // Hades: the test of Dolby Vision through the converter behind the output
+ // (videoscreen.hadesdvconvertertest, on the thread of the GUI): its trial (RunDVTrial()), with the
+ // policy taking any converter that the kernel takes (as On). The answer is kept by the identity of
+@@ -3214,10 +3370,10 @@ void CWinSystemGbm::TestDVConverter()
+       DVConverterString(works ? 60706 : 60707));
+ }
+ 
+-bool CWinSystemGbm::DVTrialKept(DV_TRIAL::Way way) const
++DV_TRIAL::Way CWinSystemGbm::DVTrialKept(DV_TRIAL::Way way) const
+ {
+   std::unique_lock lock(m_dvConverterLock);
+-  return DV_TRIAL::IsKept(ReadDVTrialAnswers(), way, m_dvConverterDisplay);
++  return DV_TRIAL::KeptOf(ReadDVTrialAnswers(), way, m_dvConverterDisplay);
+ }
+ 
+ bool CWinSystemGbm::KeepDVTrial(DV_TRIAL::Way way, bool yes)
+@@ -3228,14 +3384,17 @@ bool CWinSystemGbm::KeepDVTrial(DV_TRIAL::Way way, bool yes)
+   return after == before || WriteDVText(DV_TRIAL_ANSWERS, DV_TRIAL::WriteKept(after));
+ }
+ 
+-bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way way) const
++DV_TRIAL::Way CWinSystemGbm::TriedWay(DV_TRIAL::Way way) const
+ {
+-  if (m_dvTrial.load() == way)
+-    return true;
++  // the trial that runs, which decides for its setting (either form of a display)
++  const DV_TRIAL::Way trial = m_dvTrial.load();
++  if (DV_TRIAL::SettingOf(trial) == way)
++    return trial;
+   std::atomic<int>& latched =
+       way == DV_TRIAL::Way::HDR10PLUS_DP ? m_hdr10PlusDpOn
+       : way == DV_TRIAL::Way::PROFILE_20 ? m_dvProfile20On
+       : way == DV_TRIAL::Way::DISPLAY    ? m_dvDisplayOn
++      : way == DV_TRIAL::Way::STANDARD   ? m_dvStandardOn
+                                          : m_dvRaster1080On;
+   int on = latched;
+   if (on < 0)
+@@ -3244,19 +3403,19 @@ bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way way) const
+     const TriedSetting& tried = TriedSettingOf(way);
+     const auto component = CServiceBroker::GetSettingsComponent();
+     const auto settings = component ? component->GetSettings() : nullptr;
+-    on = settings && settings->GetSetting(tried.id) && settings->GetBool(tried.id) ? 1 : 0;
++    const bool asked =
++        settings && settings->GetSetting(tried.id) && settings->GetBool(tried.id);
+     // (the file of the answers is read only where the setting is on)
+-    if (on && !DVTrialKept(way))
+-    {
+-      on = 0;
++    const DV_TRIAL::Way kept = asked ? DVTrialKept(way) : DV_TRIAL::Way::NONE;
++    on = static_cast<int>(kept);
++    if (asked && kept == DV_TRIAL::Way::NONE)
+       CLog::Log(LOGINFO, "DVBridge: {} is on in the settings, and nobody said that this display "
+                          "shows it: it is not used. Turning the setting off and on again tries it "
+                          "with this display", tried.what);
+-    }
+     if (settings)
+       latched = on;
+   }
+-  return on > 0;
++  return static_cast<DV_TRIAL::Way>(on);
+ }
+ 
+ void CWinSystemGbm::TriedSettingChanged(const std::string& setting, bool on)
+@@ -3276,6 +3435,8 @@ void CWinSystemGbm::TriedSettingChanged(const std::string& setting, bool on)
+     // (with none, what the display takes is told anew at once: the menus, add-ons)
+     else if (tried->way == DV_TRIAL::Way::DISPLAY && !(player && player->IsPlaying()))
+       m_dvDisplayOn = 0;
++    else if (tried->way == DV_TRIAL::Way::STANDARD && !(player && player->IsPlaying()))
++      m_dvStandardOn = 0;
+     return;
+   }
+   // The trial starts once the change of the setting is done, on the thread of the GUI. The window
+@@ -3303,7 +3464,11 @@ void CWinSystemGbm::TriedSettingChanged(const std::string& setting, bool on)
+ 
+ // Hades: a setting that is tried with the display in use (TRIED_SETTINGS) was turned on: its trial
+ // (RunDVTrial()). The setting is off while it runs, and on again only after a Yes that could be kept,
+-// so a power cut or a Kodi that ends in the middle finds it off.
++// so a power cut or a Kodi that ends in the middle finds it off. A display whose Dolby Vision block is
++// not known is tried in the two forms of Dolby Vision, one after the other, each with its pattern and its
++// question, and the one that got the Yes is kept (DV_TRIAL::DisplayWays()). A display of Low-Latency
++// only is tried in the Standard form at the rate of films and, after a Yes, at 60 Hz: the highest rate
++// that got a Yes is kept (DV_TRIAL::StandardWays()).
+ void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)
+ {
+   const TriedSetting& tried = TriedSettingOf(way);
+@@ -3324,6 +3489,8 @@ void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)
+     refused = text(66607);
+   else if (way == DV_TRIAL::Way::DISPLAY && (DVTurnedOff() || !SupportsDVTryDisplayChoice()))
+     refused = text(66615);
++  else if (way == DV_TRIAL::Way::STANDARD && (DVTurnedOff() || DVStandardWays().empty()))
++    refused = text(66615);
+   // (one that failed before is tried again with the pattern, and says why if it fails again)
+   else if (way == DV_TRIAL::Way::PROFILE_20 &&
+            (DVTurnedOff() || (!m_dvDisabled && !SupportsNativeDVOutput(true))))
+@@ -3340,27 +3507,69 @@ void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)
+     KODI::MESSAGING::HELPERS::ShowOKDialogText(CVariant{heading}, CVariant{refused});
+     return;
+   }
++  const bool rates = way == DV_TRIAL::Way::STANDARD;
++  const std::vector<DV_TRIAL::Way> ways = way == DV_TRIAL::Way::DISPLAY ? DVDisplayWays()
++                                          : rates                       ? DVStandardWays()
++                                                  : std::vector<DV_TRIAL::Way>{way};
+   std::string reason;
+-  const DV_TRIAL::End end = RunDVTrial(
+-      way, output,
+-      {tried.what, heading, text(tried.explain), text(tried.waiting), text(tried.question)}, reason);
++  DV_TRIAL::End end = DV_TRIAL::End::LEFT;
++  DV_TRIAL::Way seen = DV_TRIAL::Way::NONE; // (the rate of the Standard form that got a Yes)
++  for (const DV_TRIAL::Way form : ways)
++  {
++    // (a failure before, of a video or of the first form, does not keep the pattern from being tried)
++    {
++      std::unique_lock lock(m_dvRetryLock);
++      m_dvRetryBackoff = 0;
++      m_dvRetryWait = 0;
++    }
++    way = form;
++    const TriedSetting& now = TriedSettingOf(form);
++    const bool more = form != ways.back();
++    const uint32_t first = rates ? TRY_TWO_RATES : TRY_TWO_FORMS;
++    end = RunDVTrial(form, output,
++                     {now.what, heading,
++                      seen != DV_TRIAL::Way::NONE ? std::string() : text(more ? first : now.explain),
++                      text(now.waiting), text(now.question)},
++                     reason);
++    if (rates && end == DV_TRIAL::End::YES)
++      seen = form;
++    if (!more)
++      break;
++    const bool same = DVTrialOutputNow().link.display == output.link.display;
++    // (the video of the first rate may still be ending: the second one waits for it, RunDVTrial())
++    if (rates ? !DV_TRIAL::GoesOnHigher(end, same)
++              : !DV_TRIAL::GoesOn(end, same, player && player->IsPlaying()))
++      break;
++  }
++  // (what became of the higher rate changes nothing of the Yes before it, which is of that display)
++  if (seen != DV_TRIAL::Way::NONE)
++  {
++    way = seen;
++    end = DVTrialOutputNow().link.display == output.link.display ? DV_TRIAL::End::YES
++                                                                  : DV_TRIAL::End::INTERRUPTED;
++  }
++  const TriedSetting& last = TriedSettingOf(way);
+   m_dvRaster1080On = -1;
+   m_dvProfile20On = -1;
+   m_hdr10PlusDpOn = -1;
+   m_dvDisplayOn = -1;
++  m_dvStandardOn = -1;
+   if (end == DV_TRIAL::End::NO_NATIVE)
+   {
+     KODI::MESSAGING::HELPERS::ShowOKDialogText(
+         CVariant{heading},
+-        CVariant{StringUtils::Format(text(tried.notOut), reason.empty() ? "-" : reason)});
++        CVariant{StringUtils::Format(text(last.notOut), reason.empty() ? "-" : reason)});
+     return;
+   }
+   if (!DV_TRIAL::Answered(end))
+     return;
+   const bool kept = end == DV_TRIAL::End::YES && KeepDVTrial(way, true);
++  // (a No is kept too, for the notice of such a display: DVStreamWithoutNativeOutput())
++  if (rates && end == DV_TRIAL::End::NO)
++    KeepDVTrial(DV_TRIAL::Way::STANDARD_NO, true);
+   if (end == DV_TRIAL::End::YES && !kept)
+     CLog::Log(LOGWARNING, "DVBridge: the answer could not be written to {}: {} stays off",
+-              DV_TRIAL_ANSWERS, tried.what);
++              DV_TRIAL_ANSWERS, last.what);
+   if (kept)
+   {
+     m_dvTrialAnswered = true;
+@@ -3369,8 +3578,8 @@ void CWinSystemGbm::TrySetting(DV_TRIAL::Way way)
+   }
+   CGUIDialogKaiToast::QueueNotification(
+       kept ? CGUIDialogKaiToast::Info : CGUIDialogKaiToast::Warning, heading,
+-      text(kept ? tried.kept : tried.left));
+-  if (kept && way == DV_TRIAL::Way::DISPLAY)
++      text(kept ? last.kept : last.left));
++  if (kept && DV_TRIAL::IsDisplay(way))
+     OfferDVDisplayReport(heading);
+ }
+ 
+@@ -3391,7 +3600,7 @@ void CWinSystemGbm::OfferDVDisplayReport(const std::string& heading)
+       "display",
+       DV_TRIAL::ReportText({CSysInfo::GetOsPrettyNameWithVersion(),
+                             m_DRM->DriverName() + ", kernel " + CSysInfo::GetKernelVersionFull(),
+-                            info->GetMake(), info->GetModel(),
++                            info->GetMake(), info->GetModel(), info->LowLatencyDolbyVisionTried(),
+                             StringUtils::Format("{}x{}", m_dvRaster.width, m_dvRaster.height),
+                             info->EdidShape()}));
+   CGUIDialogKaiToast::QueueNotification(
+@@ -3446,9 +3655,9 @@ void CWinSystemGbm::TestDVConverter()
+ {
+ }
+ 
+-bool CWinSystemGbm::TriedSettingOn(DV_TRIAL::Way) const
++DV_TRIAL::Way CWinSystemGbm::TriedWay(DV_TRIAL::Way) const
+ {
+-  return false;
++  return DV_TRIAL::Way::NONE;
+ }
+ 
+ void CWinSystemGbm::TriedSettingChanged(const std::string&, bool)
+@@ -3463,6 +3672,8 @@ int CWinSystemGbm::DVConverterUse() const
+ 
+ bool CWinSystemGbm::DVLowLatencyOn() const
+ {
++  if (m_dvOtherForm)
++    return true;
+   int on = m_dvLowLatencyOn;
+   if (on < 0)
+   {
+@@ -3485,7 +3696,17 @@ bool CWinSystemGbm::DVLowLatencyOn() const
+ 
+ bool CWinSystemGbm::DVLowLatencyAlways() const
+ {
+-  return DVLowLatencyOn() && m_dvLowLatencyOn == 2;
++  return DVLowLatencyOn() && (m_dvOtherForm || m_dvLowLatencyOn == 2);
++}
++
++bool CWinSystemGbm::DVTakesBothForms() const
++{
++  const auto info = DVDisplayInfo();
++  auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  return info && connector && m_dvTrial == DV_TRIAL::Way::NONE &&
++         info->SupportsStandardDolbyVision() && info->GetDolbyVideoBlock().valid &&
++         info->GetDolbyVideoBlock().lowLatency && COutputHandover::SupportsLowLatency(*connector) &&
++         DVLowLatencyTargetUsable();
+ }
+ 
+ bool CWinSystemGbm::DVHdmi14bOn() const
+@@ -3530,6 +3751,9 @@ bool CWinSystemGbm::NativeDVLowLatencyOverStandard() const
+   const auto info = DVDisplayInfo();
+   if (!info || !info->SupportsStandardDolbyVision())
+     return false;
++  // (the trial of the Standard mode shows that mode)
++  if (DV_TRIAL::IsStandard(m_dvTrial))
++    return false;
+   // Hades: ... where its Low-Latency target can be used. Where it cannot, the display's Standard,
+   // which it takes: refused when its first picture came, it played the base layer as HDR10, without
+   // the enhancement layer, while Standard with it worked on the same display (issue #25)
+@@ -3729,6 +3953,7 @@ bool CWinSystemGbm::DVNewVideo()
+   {
+     ++m_dvVideoGeneration;
+     m_dvLlFellBackTold = false;
++    m_dvOtherForm = false;
+     const bool before = m_dvLowLatencyOn > 0;
+     m_dvLowLatencyOn = -1;
+     const bool now = DVLowLatencyOn();
+@@ -3738,11 +3963,14 @@ bool CWinSystemGbm::DVNewVideo()
+   }
+   // Hades: and Dolby Vision at 1920x1080 (DVRasters()), of a 3D film that plays in 2D
+   // (SendsDVProfile20()), HDR10+ over DisplayPort (HDR10PlusSends())
+-  // and a display whose Dolby Vision block is not known (DVDisplayInfo())
++  // and a display whose Dolby Vision block is not known, or says Low-Latency only (DVDisplayInfo())
+   m_dvRaster1080On = -1;
+   m_dvProfile20On = -1;
+   m_hdr10PlusDpOn = -1;
+   m_dvDisplayOn = -1;
++  m_dvStandardOn = -1;
++  m_dvStandardAside = false;
++  m_dvVideoRateTold = false;
+   // Hades: and the HDMI 1.4b signalling
+   {
+     const bool before = m_dvHdmi14bOn > 0;
+@@ -3777,6 +4005,48 @@ bool CWinSystemGbm::DVNewVideo()
+   return true;
+ }
+ 
++bool CWinSystemGbm::DVStandardAside(std::optional<float> fps) const
++{
++  // (the trial shows the Standard mode, or nothing. Every other display is asked nothing.) With
++  // Low-Latency off such a video goes out as on a display without Dolby Vision at its rate ("rate")
++  if (DV_TRIAL::IsStandard(m_dvTrial) || !SupportsDVTryStandardChoice() ||
++      TriedWay(DV_TRIAL::Way::STANDARD) != DV_TRIAL::Way::STANDARD || !DVLowLatencyOn())
++    return false;
++  auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  if (!connector)
++    return false;
++  const bool fixed = !fps || RefreshRateFixed();
++  const std::vector<double> rates = DVVideoRates(*connector, m_DRM->GetSelectedMode(), fixed);
++  return std::none_of(rates.begin(), rates.end(),
++                      [&](double rate)
++                      {
++                        return !DVBRIDGE::TransportRateNeeds2160p60(rate) &&
++                               (fixed || std::abs(rate - static_cast<double>(*fps)) < 0.01);
++                      });
++}
++
++void CWinSystemGbm::DVVideoRate(float fps)
++{
++  // (once a video: a signal never changes under it)
++  if (fps <= 0.0f || m_dvVideoRateTold.exchange(true))
++    return;
++  m_dvStandardAside = DVStandardAside(fps);
++  if (m_dvStandardAside)
++    CLog::Log(LOGINFO,
++              "DVBridge: Dolby Vision Standard was seen on this display up to 30 Hz only, and a video of "
++              "{:.3f} fps does not go out so here: it goes out as Low-Latency, which the display says that "
++              "it takes",
++              fps);
++}
++
++void CWinSystemGbm::DVMenusRate()
++{
++  // (a video that opens says it itself)
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  if (m_dvVideoRateTold || !player || !player->IsPlaying())
++    m_dvStandardAside = DVStandardAside({});
++}
++
+ void CWinSystemGbm::DVVideoOpened()
+ {
+   std::unique_lock lock(m_dvRetryLock);
+@@ -3826,6 +4096,9 @@ void CWinSystemGbm::DVStreamWithoutNativeOutput()
+   auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+   const bool lowLatency =
+       !DVLowLatencyOn() && connector && COutputHandover::SupportsLowLatency(*connector);
++  // Hades: and that the TV may take the Standard mode as it is, where this output can try it and nobody
++  // said No there (3.1)
++  const bool tryStandard = DVStandardOffered();
+   // (the notification says what to do, in one sentence and for the usual time; why, here and on the
+   // Dolby Vision page of the player information)
+   CLog::Log(LOGINFO,
+@@ -3833,38 +4106,59 @@ void CWinSystemGbm::DVStreamWithoutNativeOutput()
+             "mode (LG: Quick Frame Transport), a device between the source and the TV that offers "
+             "that form alone, or a display that has no other form. Native output does not use it, "
+             "so the video plays as on a display without Dolby Vision{}. The user is told to turn "
+-            "off the game settings of the input{}",
++            "off the game settings of the input{}{}",
+             lowLatency ? "; Dolby Vision Low-Latency (\"Dolby Vision for TVs in game mode "
+                          "(Low-Latency)\", System > Dolby Vision) would send it in that form"
+             : DVLowLatencyOn()
+                 ? "; Dolby Vision Low-Latency is on, and native output did not send it (the "
+                   "Dolby Vision page of the player information says why)"
+                 : "; the driver of this output cannot send Dolby Vision Low-Latency",
+-            lowLatency ? ", or to turn Dolby Vision Low-Latency on" : "");
++            tryStandard  ? ", or to try the Standard mode on it as it is (\"Try standard Dolby Vision on "
++                           "this TV\", System > Dolby Vision)"
++            : lowLatency ? ", or to turn Dolby Vision Low-Latency on"
++                         : "",
++            tryStandard && lowLatency ? "; Low-Latency is told of where that is answered with a No" : "");
+   CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, "Dolby Vision",
+-                                        lowLatency ? CGUIUtils::GetHadesString(59872, 51922)
+-                                                   : CGUIUtils::GetHadesString(59999, 51689));
++                                        tryStandard  ? TryStandardText()
++                                        : lowLatency ? CGUIUtils::GetHadesString(59872, 51922)
++                                                     : CGUIUtils::GetHadesString(59999, 51689),
++                                        tryStandard ? TRY_STANDARD_TIME : TOAST_DISPLAY_TIME);
++}
++
++bool CWinSystemGbm::DVStandardOffered() const
++{
++  if (!SupportsDVTryStandardChoice())
++    return false;
++  std::unique_lock lock(m_dvConverterLock);
++  return !DV_TRIAL::IsKept(ReadDVTrialAnswers(), DV_TRIAL::Way::STANDARD_NO, m_dvConverterDisplay);
+ }
+ 
+ void CWinSystemGbm::DVLowLatencyOnlyUsed()
+ {
+-  // Not while the display's information may be old: its EDID could not be read, or it is gone
+-  if (m_dvEdidUnread || m_displayGone)
++  // Not while the display's information may be old: its EDID could not be read, or it is gone; nor of a
++  // video that goes so for its rate alone, on a display that was seen in the Standard mode
++  if (m_dvEdidUnread || m_displayGone || m_dvStandardAside)
+     return;
+   const auto info = DVDisplayInfo();
+   if (!info || !info->SupportsLowLatencyDolbyVisionOnly())
+     return;
+   if (m_dvLowLatencyUsedTold.exchange(true))
+     return;
++  const bool tryStandard = DVStandardOffered();
+   CLog::Log(LOGINFO,
+             "DVBridge: the display offers Dolby Vision Low-Latency only (a TV input in its game "
+             "mode, LG: Quick Frame Transport; a device between the source and the TV that offers "
+             "that form alone; or a display that has no other form), and native output sends it so: "
+             "Hades maps the picture to the display, where the TV's own player has the TV map it "
+             "with Dolby's processing (Standard). The user is told, once while Kodi runs, that the "
+-            "game settings of the input turned off bring that back");
++            "game settings of the input turned off bring that back{}",
++            tryStandard ? ", or that the Standard mode can be tried on it as it is (\"Try standard Dolby "
++                          "Vision on this TV\", System > Dolby Vision)"
++                        : "");
+   CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, "Dolby Vision",
+-                                        CGUIUtils::GetHadesString(63401, 55401));
++                                        tryStandard ? TryStandardText()
++                                                    : CGUIUtils::GetHadesString(63401, 55401),
++                                        tryStandard ? TRY_STANDARD_TIME : TOAST_DISPLAY_TIME);
+ }
+ 
+ bool CWinSystemGbm::AwaitEdidBack(bool& another)
+@@ -8035,12 +8329,52 @@ bool CWinSystemGbm::SupportsAmdHdr10PlusVrr() const
+   return info && info->SupportsHDR10Plus();
+ }
+ 
++std::vector<DV_TRIAL::Way> CWinSystemGbm::DVDisplayWays() const
++{
++  // (the display as its EDID says it, not as tried: DVDisplayInfo())
++  std::unique_lock lock(m_infoLock);
++  if (!m_dvTryDisplayChoice || !m_dvInfo || !m_dvInfo->DolbyVisionUnknownVersion())
++    return {};
++  return DV_TRIAL::DisplayWays(m_dvInfo->SupportsRGBQuantizationSelection(), m_dvTryDisplayLl);
++}
++
+ bool CWinSystemGbm::SupportsDVTryDisplayChoice() const
++{
++  return !DVDisplayWays().empty();
++}
++
++bool CWinSystemGbm::SupportsDVTryStandardChoice() const
+ {
+   // (the display as its EDID says it, not as tried: DVDisplayInfo())
+   std::unique_lock lock(m_infoLock);
+-  return m_dvTryDisplayChoice && m_dvInfo && m_dvInfo->DolbyVisionUnknownVersion() &&
+-         m_dvInfo->SupportsRGBQuantizationSelection();
++  return m_dvTryDisplayChoice && m_dvInfo && m_dvInfo->StandardDolbyVisionTriable();
++}
++
++std::vector<DV_TRIAL::Way> CWinSystemGbm::DVStandardWays() const
++{
++  auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  const auto* mode = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
++  if (!connector || !SupportsDVTryStandardChoice())
++    return {};
++  // (lowest first)
++  const std::vector<double> rates = DVVideoRates(*connector, mode, RefreshRateFixed());
++  return DV_TRIAL::StandardWays(
++      !rates.empty() && !DVBRIDGE::TransportRateNeeds2160p60(rates.front()),
++      !rates.empty() && DVBRIDGE::TransportRateNeeds2160p60(rates.back()));
++}
++
++float CWinSystemGbm::VideoModeRate(float fps)
++{
++  auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  if (connector && m_dvTrial.load() == DV_TRIAL::Way::STANDARD_60)
++  {
++    // (the pattern of this trial is a film: its mode is chosen as that of a video of the highest rate)
++    const std::vector<double> rates =
++        DVVideoRates(*connector, m_DRM->GetSelectedMode(), RefreshRateFixed());
++    return rates.empty() ? fps : static_cast<float>(rates.back());
++  }
++  DVVideoRate(fps);
++  return fps;
+ }
+ 
+ bool CWinSystemGbm::SupportsHdr10PlusDpChoice() const
+@@ -10454,19 +10788,31 @@ std::shared_ptr<const KODI::UTILS::CDisplayInfo> CWinSystemGbm::DVDisplayInfo()
+     info = m_dvInfo;
+   }
+   // Hades: a display whose Dolby Vision block is not known, while its user tries it and once they saw
+-  // Dolby Vision on it: as one that takes the Standard mode. (Every other display: the block alone is
+-  // asked, no setting is read. m_infoLock is not held while the setting is.)
+-  if (!info || !info->DolbyVisionUnknownVersion() || !TriedSettingOn(DV_TRIAL::Way::DISPLAY))
++  // Dolby Vision on it: as one that takes the Standard mode, or Low-Latency, whichever it is. (Every
++  // other display: the block alone is asked, no setting is read. m_infoLock is not held while the
++  // setting is.) So is one that says Low-Latency only, and is tried or was seen in the Standard mode,
++  // where this output can send it so and the video of now is of a rate that was seen (3.1)
++  const bool unknown = info && info->DolbyVisionUnknownVersion();
++  const bool lowLatencyOnly = info && !unknown && m_dvTryDisplayChoice && !m_dvStandardAside &&
++                              info->StandardDolbyVisionTriable();
++  if (!unknown && !lowLatencyOnly)
++    return info;
++  const DV_TRIAL::Way way = TriedWay(unknown ? DV_TRIAL::Way::DISPLAY : DV_TRIAL::Way::STANDARD);
++  if (way == DV_TRIAL::Way::NONE)
+     return info;
+   std::unique_lock lock(m_infoLock);
+-  if (m_dvTriedOf != info)
++  if (m_dvTriedOf != info || m_dvTriedWay != way)
+   {
+     std::shared_ptr<UTILS::CDisplayInfo> tried = UTILS::CDisplayInfo::Create(info->Edid(), false);
+     if (!tried)
+       return info;
+-    tried->TakeDolbyVisionAsTried();
++    if (unknown)
++      tried->TakeDolbyVisionAsTried(way == DV_TRIAL::Way::DISPLAY_LL);
++    else
++      tried->TakeStandardDolbyVisionAsTried(way == DV_TRIAL::Way::STANDARD_60);
+     m_dvTried = tried;
+     m_dvTriedOf = info;
++    m_dvTriedWay = way;
+   }
+   return m_dvTried;
+ }
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index b21f22c12bd23d0a0e9b892df166bc4ed4ff2c76..4dad8534730f369b31ddc05d1f5de5c2c120a572 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -209,6 +209,9 @@ public:
+   //! game mode). A display that takes Dolby Vision Standard keeps it. Whether the output's driver can
+   //! send it is for SupportsNativeDVOutput() to say ("lldriver").
+   bool NativeDVLowLatency() const;
++  //! Hades: native output goes out as Low-Latency for the video that plays, whatever the settings say:
++  //! its Standard form showed nothing on a display that takes both (LINK_AGAIN::COtherForm)
++  bool DVOtherForm() const { return m_dvOtherForm; }
+   //! Hades: how native output signals Dolby Vision to the display (DV_DISPLAY::SignalOf()): Low-
+   //! Latency as NativeDVLowLatency() says, the HDMI 1.4b signalling as NativeDVHdmi14b() says, else
+   //! the Standard mode
+@@ -260,6 +263,11 @@ public:
+   //! \return whether the display is connected again or has another EDID (see
+   //!         CheckDisplayChange(), which looks at every display)
+   bool DVNewVideo();
++  //! \brief Hades: the frame rate of the video that starts, once, as its mode is chosen or its renderer is
++  //! set up, whichever comes first after DVNewVideo(): see m_dvStandardAside
++  void DVVideoRate(float fps);
++  //! \brief ... and while nothing plays, that of the menus: the one of the mode in use
++  void DVMenusRate();
+   //! The video opened (its input and demuxer, before its streams): after a failure, it counts
+   //! towards trying native output again. A video that does not open does not count.
+   void DVVideoOpened();
+@@ -367,6 +375,8 @@ public:
+   bool SupportsAmdHdr10PlusVrr() const override;
+   bool SupportsHdr10PlusDpChoice() const override;
+   bool SupportsDVTryDisplayChoice() const override;
++  bool SupportsDVTryStandardChoice() const override;
++  float VideoModeRate(float fps) override;
+   bool SupportsContentTypeChoice() const override { return m_contentTypeChoice; }
+   bool TakeVideoAtOwnRate(float fps,
+                           bool is3D,
+@@ -1211,8 +1221,33 @@ protected:
+   //! Hades: ... and native output to this display, whose Dolby Vision block is not known:
+   //! videoscreen.hadesdvtrydisplay (DVDisplayInfo())
+   mutable std::atomic<int> m_dvDisplayOn{-1};
+-  //! ... any of them, with its trial while it runs
+-  bool TriedSettingOn(DV_TRIAL::Way way) const;
++  //! Hades: ... and Dolby Vision Standard to this display, whose block says Low-Latency only:
++  //! videoscreen.hadesdvtrystandard (DVDisplayInfo())
++  mutable std::atomic<int> m_dvStandardOn{-1};
++  //! ... seen there up to 30 Hz only, and not for the video of now, or the menus, which need more: they go
++  //! as they go without it, in Low-Latency (DVVideoRate(), once a video; DVMenusRate())
++  std::atomic<bool> m_dvStandardAside{false};
++  std::atomic<bool> m_dvVideoRateTold{true};
++  //! ... any of them, with its trial while it runs: the way that its setting allows on this display
++  //! (DV_TRIAL::KeptOf(); each of the five holds the number of one), NONE where it allows nothing
++  DV_TRIAL::Way TriedWay(DV_TRIAL::Way way) const;
++  bool TriedSettingOn(DV_TRIAL::Way way) const { return TriedWay(way) == way; }
++  //! ... the forms that a display whose Dolby Vision block is not known can be tried in on this
++  //! output (DV_TRIAL::DisplayWays()); none for any other display
++  std::vector<DV_TRIAL::Way> DVDisplayWays() const;
++  //! ... the refresh rates that Dolby Vision Standard is tried at on a display of Low-Latency only
++  //! (DV_TRIAL::StandardWays()); none for any other display
++  std::vector<DV_TRIAL::Way> DVStandardWays() const;
++  //! ... and its notice offers that trial: this output can make it, and nobody said No there
++  bool DVStandardOffered() const;
++  //! ... Low-Latency goes out all the same: it is on, and the Standard mode was seen there up to 30 Hz only,
++  //! which a video of this rate (nothing: the mode in use) does not go out at
++  bool DVStandardAside(std::optional<float> fps) const;
++  //! ... the mode in use is one that the trial of a rate above 30 Hz is of (any, for the others)
++  bool DVTrialRateTaken(DV_TRIAL::Way way) const;
++  //! ... the pattern of the trial before has ended, and the display is in the mode of the menus again:
++  //! waited for with a progress dialog; false where it was left, or did not come
++  bool AwaitDVTrialOver(const std::string& heading, const std::string& waiting);
+   //! ... the setting is turned on after that Yes: no trial (the thread of the GUI)
+   bool m_dvTrialAnswered{false};
+   void TrySetting(DV_TRIAL::Way way);
+@@ -1227,6 +1262,11 @@ protected:
+   //! Hades: ... and also where the display takes Dolby Vision Standard (videoscreen.hadesdvllalways
+   //! under it: m_dvLowLatencyOn is 2 then)
+   bool DVLowLatencyAlways() const;
++  //! Hades: DVOtherForm(), until the next video starts (DVNewVideo())
++  std::atomic<bool> m_dvOtherForm{false};
++  //! Hades: ... and it can: the display takes Standard and Low-Latency, whose target can be used, and the
++  //! output can send it
++  bool DVTakesBothForms() const;
+   //! Hades: native output is Low-Latency to a display that takes Dolby Vision Standard too, as
+   //! videoscreen.hadesdvllalways asks (NativeDVSignal()), where its Low-Latency target can be used
+   //! (DVLowLatencyTargetUsable()): else Standard, which the display takes (issue #25)
+@@ -1292,6 +1332,7 @@ protected:
+   //! Hades: the output can send Dolby Vision to a display whose block is not known
+   //! (SupportsDVTryDisplayChoice()); read when the output is chosen (ReadDVConverterOutput())
+   std::atomic<bool> m_dvTryDisplayChoice{false};
++  std::atomic<bool> m_dvTryDisplayLl{false}; //!< ... also in Low-Latency
+   void ReadDVConverterOutput(CDRMConnector& connector);
+   //! Hades: the converter behind the output read again (when the output is taken, after each
+   //! hot-plug event, around its test): whether the setting for it is shown, who it is, what its
+@@ -1321,19 +1362,19 @@ protected:
+   {
+     std::string what; //!< the way, for the log ("Dolby Vision at 1920x1080")
+     std::string heading;
+-    std::string explain; //!< what will happen, before it starts
++    std::string explain; //!< what will happen, before it starts (empty: it goes on from the one before)
+     std::string waiting; //!< while the output is set up
+     std::string question; //!< does the pattern show? (15 seconds)
+   };
+   //! ... and the trial itself, on the thread of the GUI; reason: why it did not go out, the code of
+   //! the player information
+   DV_TRIAL::End RunDVTrial(DV_TRIAL::Way way,
+-                           const DVTrialOutput& output,
++                           DVTrialOutput output,
+                            const DVTrialTexts& texts,
+                            std::string& reason);
+   //! ... its answer for the display in use, kept with the profile (DV_TRIAL::Kept); false where it
+   //! could not be written
+-  bool DVTrialKept(DV_TRIAL::Way way) const;
++  DV_TRIAL::Way DVTrialKept(DV_TRIAL::Way way) const;
+   bool KeepDVTrial(DV_TRIAL::Way way, bool yes);
+   //! Hades: a trial notes whether native output went out, and why not (from the publication of the
+   //! Dolby Vision page, on the thread that presents), or HDR10+ (HDR10PlusCommitted())
+@@ -1818,6 +1859,7 @@ private:
+   mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvInfo;
+   mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvTried;
+   mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvTriedOf; //!< the m_dvInfo it is made of
++  mutable DV_TRIAL::Way m_dvTriedWay{DV_TRIAL::Way::NONE}; //!< ... and the form it takes
+ };
+ 
+ } // namespace GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 54b47883f7f1017c4c14381214ea76a69c96928c..da7d0447438632700d5cce9ce45ff10022c9366a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -930,6 +930,9 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   LookForRelink();
+   // Hades: ... or because somebody asked for the signal to be sent again (nothing otherwise)
+   LookForLinkAgain();
++#ifdef HAVE_DVBRIDGE
++  LookForOtherForm();
++#endif
+   // Hades: ... and whether the display locked onto HDR of more than 8 bits that the parameters of
+   // nvidia-modeset made (HdrMoreBits.h)
+   LookForHdrLock();
+@@ -3051,6 +3054,10 @@ void CWinSystemGbmGLESContext::LookForLinkAgain()
+ #ifdef HAVE_DVBRIDGE
+   facts.busy = facts.busy || LinkAgainBusy();
+   facts.native = m_outputHandover.HoldsOutput();
++  facts.otherForm = facts.native && m_dvRendererNative && !m_dvMenus &&
++                    !m_outputHandover.HeldHdr10Tunnel() && !m_outputHandover.HeldLowLatency() &&
++                    !m_outputHandover.HeldHdmi14b() && m_nWidth == DVBRIDGE::TRANSPORT_WIDTH &&
++                    DVTakesBothForms();
+ #endif
+   const Step step = m_linkAgain.Next(facts, LINK_AGAIN::NowMs());
+   if (step == Step::NOTHING)
+@@ -3070,9 +3077,21 @@ void CWinSystemGbmGLESContext::LookForLinkAgain()
+             drm->GetConnector() ? drm->GetConnector()->GetName() : "none", DriverName(),
+             mode ? mode->hdisplay : 0, mode ? mode->vdisplay : 0, mode ? mode->vrefresh : 0,
+             LINK_AGAIN::OFF.count(),
+-            step == Step::NATIVE ? ": native output leaves for it, and enters again after it" : "");
++            step == Step::NATIVE ? ": native output leaves for it, and enters again after it"
++            : step == Step::OTHER_FORM
++                ? ": Dolby Vision Standard was sent again just before, and the display takes "
++                  "Low-Latency too: this video goes out as that from here on"
++                : "");
+   // (the display's hot-plug that may follow is its answer to this: LookForRelink())
+ #ifdef HAVE_DVBRIDGE
++  if (step == Step::OTHER_FORM)
++  {
++    // The player opens the video stream again for it, as for another output chosen for the video
++    // (DVBRIDGE::OutputAsked()): Standard leaves, and Low-Latency enters with its own mapping
++    m_relinkDone = true;
++    m_relinkAt = now;
++    return BetweenFrames(&CWinSystemGbmGLESContext::TakeOtherForm);
++  }
+   if (step == Step::NATIVE)
+   {
+     m_relinkDone = true;
+@@ -3130,6 +3149,108 @@ void CWinSystemGbmGLESContext::LookForLinkAgain()
+   OutputLeftOff();
+ }
+ 
++#ifdef HAVE_DVBRIDGE
++void CWinSystemGbmGLESContext::BetweenFrames(void (CWinSystemGbmGLESContext::*step)())
++{
++  const auto messenger = CServiceBroker::GetAppMessenger();
++  if (!messenger)
++    return;
++  // (as a step of the display switch: TickDisplaySwitch())
++  struct Call
++  {
++    KODI::MESSAGING::ThreadMessageCallback message;
++    void (CWinSystemGbmGLESContext::*step)();
++  };
++  auto* call = new Call{{}, step};
++  call->message.userptr = call;
++  call->message.discard = [](void* data) { delete static_cast<Call*>(data); };
++  call->message.callback = [](void* data)
++  {
++    std::unique_ptr<Call> owned(static_cast<Call*>(data));
++    if (auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
++      (window->*owned->step)();
++  };
++  messenger->PostMsg(TMSG_CALLBACK, -1, -1, &call->message);
++}
++
++bool CWinSystemGbmGLESContext::OtherForm(bool on)
++{
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  if (on && (!player || !player->IsPlayingVideo()))
++    return false;
++  if (m_dvOtherForm.exchange(on) != on && player && player->IsPlayingVideo())
++    player->SetVideoStream(player->GetVideoStream());
++  return true;
++}
++
++void CWinSystemGbmGLESContext::TakeOtherForm()
++{
++  if (!m_dvOtherForm && OtherForm(true))
++    m_otherForm.Start(LINK_AGAIN::NowMs());
++}
++
++void CWinSystemGbmGLESContext::LeaveOtherForm()
++{
++  OtherForm(false);
++}
++
++void CWinSystemGbmGLESContext::LookForOtherForm()
++{
++  if (!m_otherForm.Active())
++    return;
++  using Do = LINK_AGAIN::COtherForm::Do;
++  const bool out = m_dvRendererNative && m_outputHandover.TransportOn() &&
++                   m_outputHandover.HeldLowLatency() && !m_dispReset;
++  switch (m_otherForm.Tick(m_dvOtherForm, out, LINK_AGAIN::NowMs()))
++  {
++    case Do::NOTHING:
++      return;
++    case Do::BACK:
++      CLog::Log(LOGINFO, "Signal sent again: Low-Latency did not go out: this video goes out as the "
++                         "settings say again");
++      return BetweenFrames(&CWinSystemGbmGLESContext::LeaveOtherForm);
++    case Do::ASK:
++      return BetweenFrames(&CWinSystemGbmGLESContext::AskOtherForm);
++  }
++}
++
++void CWinSystemGbmGLESContext::AskOtherForm()
++{
++  auto* gui = CServiceBroker::GetGUI();
++  auto* question =
++      gui ? gui->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO) : nullptr;
++  if (!m_dvOtherForm || !question || question->IsDialogRunning() || g_application.IsStopping())
++  {
++    // (another video plays by now, or another question is open: nothing is kept)
++    m_otherForm.Over();
++    return;
++  }
++  std::string text = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66489);
++  StringUtils::Replace(text, "{0}", std::to_string(LINK_AGAIN::COtherForm::ASK_SECONDS));
++  question->Reset();
++  // (the button that has the focus is "No": only a press of "Yes" keeps it)
++  const bool yes = CGUIDialogYesNo::ShowAndGetInput(
++                       CVariant{"Dolby Vision"}, CVariant{text}, CVariant{106}, CVariant{107},
++                       CVariant{""}, LINK_AGAIN::COtherForm::ASK_SECONDS * 1000) ==
++                   CGUIDialogYesNo::DIALOG_RESULT_YES;
++  m_otherForm.Over();
++  if (g_application.IsStopping())
++    return;
++  CLog::Log(LOGINFO, "Signal sent again: Dolby Vision Low-Latency: {}",
++            yes ? "the user sees it: it is kept for the next videos (videoscreen.hadesdvlowlatency, "
++                  "videoscreen.hadesdvllalways)"
++                : "nobody says that it shows: this video goes out as the settings say again");
++  if (!yes)
++    return LeaveOtherForm();
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings || !settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVLOWLATENCY, true) ||
++      !settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVLLALWAYS, true) || !settings->Save())
++    CLog::Log(LOGWARNING, "Signal sent again: the settings could not be written: Low-Latency stays "
++                          "for this video only");
++}
++#endif
++
+ // Hades: what went out of HDR, as the depth question found it (ProbeOutputDepth()): where the
+ // parameters of nvidia-modeset made it (a format of more than 8 bits that NVKMS would not have
+ // chosen), the display is looked at a moment later (LookForHdrLock())
+@@ -4956,6 +5077,12 @@ DVBRIDGE::OutputChoice DVBRIDGE::GetOutputChoice()
+                                                          : OutputChoice::AUTOMATIC;
+ }
+ 
++int DVBRIDGE::OutputAsked()
++{
++  const auto* window = dynamic_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem());
++  return static_cast<int>(GetOutputChoice()) + (window && window->DVOtherForm() ? 0x100 : 0);
++}
++
+ void DVBRIDGE::FileOpened(const std::string& path,
+                           const std::shared_ptr<const std::string>& directory)
+ {
+@@ -10162,6 +10289,25 @@ bool CWinSystemGbmGLESContext::DVLowLatencyTargetUsable() const
+   return m_dvLlTargetUsable;
+ }
+ 
++namespace
++{
++// Hades (3.1): where the Low-Latency target of a display whose Dolby Vision block is not known comes from
++// (DolbyTriedTarget.h), for the log
++std::string TriedTargetFrom(const KODI::UTILS::CDisplayInfo* info)
++{
++  if (!info)
++    return {};
++  const KODI::UTILS::DolbyTriedTarget target =
++      KODI::UTILS::DolbyTriedTargetOf(info->Edid(), info->DesiredContentMaxLuminance());
++  return StringUtils::Format(
++      "(its Dolby Vision block is not known: {}, {})",
++      target.peakDeclared ? "the peak that its HDR block asks for"
++                          : "a peak taken because its EDID gives none",
++      target.primariesDeclared ? "the primaries of its base EDID"
++                               : "those of P3, as its base EDID gives none past BT.709 to use");
++}
++} // namespace
++
+ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVLowLatencyMapping(
+     const VideoPicture& picture)
+ {
+@@ -10224,8 +10370,10 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVLowLatencyMapping(
+         "metadata; the colours of the source within {}; {}{}",
+         mapping.peak, mapping.target_xy[0], mapping.target_xy[1], mapping.target_xy[2],
+         mapping.target_xy[3], mapping.target_xy[4], mapping.target_xy[5],
+-        m_dvLowLatencyManual ? "set in the settings (videoscreen.hadesdvllmanual)"
+-                             : "of its Dolby Vision block",
++        m_dvLowLatencyManual
++            ? std::string("set in the settings (videoscreen.hadesdvllmanual)")
++        : dv.tried ? TriedTargetFrom(DeclaredDisplay().get())
++                   : std::string("of its Dolby Vision block"),
+         dvbridge_hdr10_curve_name(mapping.curve),
+         mapping.source_known ? "the gamut of its mastering display"
+                              : "BT.2020 (its mastering display is not known)",
+@@ -10240,7 +10388,9 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVLowLatencyMapping(
+                                   "lift of ITU-R BT.2390 (videoscreen.hadesdvllblackedid)",
+                                   mapping.black)
+             : std::string("its black kept"),
+-        NativeDVLowLatencyOverStandard()
++        DVOtherForm() ? "; the display takes Dolby Vision Standard too, which was sent to it twice "
++                        "for this video and did not show"
++        : NativeDVLowLatencyOverStandard()
+             ? "; the display takes Dolby Vision Standard too, and Low-Latency is sent as the "
+               "setting asks (videoscreen.hadesdvllalways)"
+             : "");
+@@ -10413,8 +10563,12 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
+                                               CSettings::SETTING_VIDEOSCREEN_HADESDVAVIBT2020,
+                                               false));
+   }
+-  // Hades: ... and a display whose Dolby Vision block is not known, which its user tries or saw
+-  m_outputHandover.SetDisplayTried(DVDolbyVideoBlock().tried);
++  // Hades: ... and a display whose Dolby Vision block is not known, which its user tries or saw; or
++  // the Standard mode on one that says Low-Latency only (Low-Latency itself is what it takes)
++  {
++    const UTILS::DolbyVideoBlock dv = DVDolbyVideoBlock();
++    m_outputHandover.SetDisplayTried(dv.tried || (dv.standardTried && !lowLatency));
++  }
+   // Hades: ... and the content type of the AVI InfoFrame (ContentType.h): "No Data" for Dolby
+   // Vision that the TV processes (ITC 0, as licensed players send it), Cinema for Low-Latency
+   if (!m_outputHandover.HoldsOutput())
+@@ -13578,6 +13732,9 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart, bool forSd
+            m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits || m_flipOutputOff ||
+            (m_guiCompositing && !hdr10Menus) || DisplaySwitching();
+   s.looked = DVMenusDisplayLooked();
++  // Hades: (a display that was seen with the Standard mode up to 30 Hz only)
++  if (!s.video && !forSdr)
++    DVMenusRate();
+   s.window = m_nWidth == DVBRIDGE::TRANSPORT_WIDTH && m_nHeight == DVBRIDGE::TRANSPORT_HEIGHT &&
+              GetOutputBitDepth() == 8 && m_renderableType == EGL_OPENGL_ES3_BIT;
+   // Hades: in the signal that a video would go out in now: Standard and the HDMI 1.4b signalling with metadata,
+@@ -19809,7 +19966,9 @@ std::map<std::string, std::string> DeclaresOf(const KODI::UTILS::CDisplayInfo* d
+     keys["hades.tv.dv"] = display->SupportsDolbyVision() ? "unread" : "none";
+   else
+   {
++    // (what it says, not that the Standard mode was seen on it all the same)
+     keys["hades.tv.dv"] = dv.ModeUnknown()             ? "unread"
++                          : dv.standardTried             ? "ll"
+                           : dv.standard && dv.lowLatency ? "stdll"
+                           : dv.standard                  ? "std"
+                           : dv.lowLatency                ? "ll"
+@@ -19818,7 +19977,8 @@ std::map<std::string, std::string> DeclaresOf(const KODI::UTILS::CDisplayInfo* d
+     // Version 2 carries 12-bit PQ levels. Version 1 already uses nits.
+     const bool pq = dv.version == 2 && dv.targetMaxPq > 0;
+     const double peak = pq ? KODI::UTILS::PqLevelToNits(dv.targetMaxPq) : dv.targetMaxNits;
+-    if (peak > 0.0)
++    // (not those that Low-Latency is mapped to where the block gives none: DolbyTriedTarget.h)
++    if (peak > 0.0 && !dv.tried)
+     {
+       const double black = pq ? KODI::UTILS::PqLevelToNits(dv.targetMinPq) : dv.targetMinNits;
+       keys["hades.tv.dvpeak"] = StringUtils::Format("{:.0f}", peak);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index daa8741d9b1b4571ef26d737e99b35f6795b66ad..bca74cdc7e39cc8866b320be2597977198444617 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1179,6 +1179,16 @@ private:
+   //! Hades: the output turned off and on, with what plays, because somebody asked for the signal to
+   //! be sent again (ResendSignal(), LinkAgain.h); any driver, any connector
+   void LookForLinkAgain();
++  //! Hades: ... and once Dolby Vision goes out in its other form for it, whether that one shows
++  //! (LINK_AGAIN::COtherForm): asked between two frames, on the thread of the application
++  void LookForOtherForm();
++  void TakeOtherForm();
++  void LeaveOtherForm();
++  void AskOtherForm();
++  //! ... this video goes out in it, or as the settings say again: its video stream is opened again
++  bool OtherForm(bool on);
++  void BetweenFrames(void (CWinSystemGbmGLESContext::*step)());
++  KODI::WINDOWING::GBM::LINK_AGAIN::COtherForm m_otherForm;
+   //! ... the read of the display's SCDC, made on a thread of its own (a frame never waits for
+   //! it), the facts that it is for, and when it began
+   std::future<HOTPLUG_RELINK::ScdcRead> m_relinkRead;
+diff --git a/xbmc/windowing/gbm/drm/DVTrial.h b/xbmc/windowing/gbm/drm/DVTrial.h
+index 5a303892b59242ce1ec9cdb7f7bc1c7d99a3dcdd..9b2f2bfcfcc5afb0c83d9a6139bf40d7fa41257b 100644
+--- a/xbmc/windowing/gbm/drm/DVTrial.h
++++ b/xbmc/windowing/gbm/drm/DVTrial.h
+@@ -41,15 +41,45 @@ enum class Way
+   //! videoscreen.hadesdvprofile20)
+   PROFILE_20,
+   //! to a display whose Dolby Vision block is of a version that nobody here knows
+-  //! (CDisplayInfo::DolbyVisionUnknownVersion(), videoscreen.hadesdvtrydisplay)
++  //! (CDisplayInfo::DolbyVisionUnknownVersion(), videoscreen.hadesdvtrydisplay): in its Standard form
+   DISPLAY,
++  //! ... and in Low-Latency (since 3.1)
++  DISPLAY_LL,
++  //! to a display whose Dolby Vision block says Low-Latency only, as a TV input with its game settings on
++  //! does (CDisplayInfo::StandardDolbyVisionTriable(), videoscreen.hadesdvtrystandard, since 3.1): in the
++  //! Standard form, at the refresh rate of films
++  STANDARD,
++  //! ... and at 50 and 60 Hz too
++  STANDARD_60,
++  //! ... seen by nobody there: what is kept of a No, so that the notice of such a display does not offer
++  //! it again. Never tried, never sent
++  STANDARD_NO,
+ };
+ 
++//! Dolby Vision, in one of its two forms, to a display whose block is not known
++constexpr bool IsDisplay(Way way)
++{
++  return way == Way::DISPLAY || way == Way::DISPLAY_LL;
++}
++
++//! Dolby Vision Standard to a display whose block says Low-Latency only
++constexpr bool IsStandard(Way way)
++{
++  return way == Way::STANDARD || way == Way::STANDARD_60;
++}
++
++//! The way that the setting of a way is told by: the two forms of a display have one setting, and so do
++//! the two rates of the Standard one
++constexpr Way SettingOf(Way way)
++{
++  return IsDisplay(way) ? Way::DISPLAY : IsStandard(way) ? Way::STANDARD : way;
++}
++
+ //! What is tried is a way of sending native Dolby Vision
+ constexpr bool IsNative(Way way)
+ {
+   return way == Way::CONVERTER || way == Way::RASTER_1080 || way == Way::PROFILE_20 ||
+-         way == Way::DISPLAY;
++         IsDisplay(way) || IsStandard(way);
+ }
+ 
+ //! How it ended
+@@ -69,6 +99,55 @@ constexpr bool Answered(End end)
+   return end == End::NO || end == End::YES;
+ }
+ 
++/*!
++ * \brief The forms that a display whose Dolby Vision block is not known is tried in, one after the
++ *        other until one shows: Standard first, which the display maps itself, then Low-Latency, which
++ *        this PC maps and which many monitors take alone
++ * \param standard the display lets the source select the RGB range, which the Standard form asks for
++ * \param lowLatency the output can send Low-Latency
++ */
++inline std::vector<Way> DisplayWays(bool standard, bool lowLatency)
++{
++  std::vector<Way> ways;
++  if (standard)
++    ways.push_back(Way::DISPLAY);
++  if (lowLatency)
++    ways.push_back(Way::DISPLAY_LL);
++  return ways;
++}
++
++/*!
++ * \brief The refresh rates that Dolby Vision Standard is tried at on a display whose block says
++ *        Low-Latency only: what is sent there is what was seen there, so that of films first and, once
++ *        that shows, the one of most videos and of the menus
++ * \param upTo30 a video can go out at 3840x2160 up to 30 Hz here
++ * \param above30 ... and above that
++ */
++inline std::vector<Way> StandardWays(bool upTo30, bool above30)
++{
++  std::vector<Way> ways;
++  if (upTo30)
++    ways.push_back(Way::STANDARD);
++  if (above30)
++    ways.push_back(Way::STANDARD_60);
++  return ways;
++}
++
++//! The next form is tried after the one that ended so: it did not show, or did not go out. Also where
++//! the link was lost meanwhile (a display may leave it at a signal that it does not take), while the
++//! same display is there and nothing else plays. Nothing goes out before the person starts it.
++constexpr bool GoesOn(End end, bool sameDisplay, bool playing)
++{
++  return end == End::NO || end == End::NO_NATIVE ||
++         (end == End::INTERRUPTED && sameDisplay && !playing);
++}
++
++//! ... of the rates of the Standard form (StandardWays()): only after a Yes, on the same display
++constexpr bool GoesOnHigher(End end, bool sameDisplay)
++{
++  return end == End::YES && sameDisplay;
++}
++
+ //! The name of a way in the file of the answers; empty for one that keeps none there
+ constexpr std::string_view NameOf(Way way)
+ {
+@@ -76,6 +155,10 @@ constexpr std::string_view NameOf(Way way)
+          : way == Way::HDR10PLUS_DP ? "hdr10plus"
+          : way == Way::PROFILE_20   ? "profile20"
+          : way == Way::DISPLAY      ? "display"
++         : way == Way::DISPLAY_LL   ? "displayll"
++         : way == Way::STANDARD     ? "standard"
++         : way == Way::STANDARD_60  ? "standard60"
++         : way == Way::STANDARD_NO  ? "standardno"
+                                     : std::string_view();
+ }
+ 
+@@ -101,13 +184,40 @@ inline bool IsKept(const Kept& kept, Way way, std::string_view display)
+   return !entry.empty() && std::find(kept.begin(), kept.end(), entry) != kept.end();
+ }
+ 
++//! What the setting of a way may do with a display: the way that was answered Yes, which of a display
++//! whose block is not known is one of its two forms, and of one of Low-Latency only the highest rate
++//! seen; NONE where nobody said Yes
++inline Way KeptOf(const Kept& kept, Way way, std::string_view display)
++{
++  const Way setting = SettingOf(way);
++  if (IsKept(kept, setting, display))
++    return setting;
++  const Way other = setting == Way::DISPLAY    ? Way::DISPLAY_LL
++                    : setting == Way::STANDARD ? Way::STANDARD_60
++                                               : Way::NONE;
++  return IsKept(kept, other, display) ? other : Way::NONE;
++}
++
+ //! \p kept after the answer for a way with a display: a Yes is the latest, anything else takes it out
++//! (of the two forms of a display one is kept at most, and its setting turned off takes out both; so of
++//! the two rates of the Standard form, and of its No)
+ inline Kept Answer(Kept kept, Way way, std::string_view display, bool yes)
+ {
+   const std::string entry = EntryOf(way, display);
+   if (entry.empty())
+     return kept;
+   std::erase(kept, entry);
++  if (IsDisplay(way))
++  {
++    std::erase(kept, EntryOf(Way::DISPLAY, display));
++    std::erase(kept, EntryOf(Way::DISPLAY_LL, display));
++  }
++  if (IsStandard(way) || way == Way::STANDARD_NO)
++  {
++    std::erase(kept, EntryOf(Way::STANDARD, display));
++    std::erase(kept, EntryOf(Way::STANDARD_60, display));
++    std::erase(kept, EntryOf(Way::STANDARD_NO, display));
++  }
+   if (yes)
+     kept.push_back(entry);
+   if (kept.size() > KEPT_LIMIT)
+@@ -127,7 +237,8 @@ inline Kept ReadKept(std::string_view text)
+     if (end == std::string_view::npos)
+       break;
+     text = text.substr(end + 1);
+-    for (const Way way : {Way::RASTER_1080, Way::HDR10PLUS_DP, Way::PROFILE_20, Way::DISPLAY})
++    for (const Way way : {Way::RASTER_1080, Way::HDR10PLUS_DP, Way::PROFILE_20, Way::DISPLAY,
++                          Way::DISPLAY_LL, Way::STANDARD, Way::STANDARD_60, Way::STANDARD_NO})
+     {
+       const size_t space = line.find(' ');
+       if (space != std::string_view::npos && EntryOf(way, line.substr(space + 1)) == line)
+@@ -154,7 +265,8 @@ struct DisplayReport
+   std::string driver; //!< of the graphics card, and the kernel
+   std::string make;
+   std::string model;
+-  std::string size; //!< what went out
++  bool lowLatency{false}; //!< what went out: Low-Latency, else Standard
++  std::string size; //!< ... and its size
+   std::string edid; //!< its shape and its Dolby Vision block (CDisplayInfo::EdidShape())
+ };
+ 
+@@ -163,7 +275,8 @@ inline std::string ReportText(const DisplayReport& report)
+   return "A display with a Dolby Vision block of an unknown version shows Dolby Vision\n\n"
+          "System: " + report.system + "\nGraphics driver: " + report.driver +
+          "\nDisplay: " + report.make + " " + report.model +
+-         "\nSent: Dolby Vision Standard at " + report.size +
++         "\nSent: Dolby Vision " + (report.lowLatency ? "Low-Latency" : "Standard") + " at " +
++         report.size +
+          "\nSeen: the test pattern, with its colours right (the person said Yes)\nEDID: " +
+          report.edid + "\n";
+ }
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index ae19a96e6aa5d683e1e2b57a408b10b62164da0d..abbe643624bea67244702eaf338e8d74fc346efe 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -608,8 +608,10 @@ bool COutputHandover::TakeOver(
+   kind.aviBt2020 = m_aviBt2020 && standard &&
+                    (driver == Driver::NVIDIA_DRM || connector->SupportsProperty(KERNEL_AVI_BT2020));
+   m_aviBt2020Taken = kind.aviBt2020;
+-  // Hades: a display that the kernel would refuse for its block, tried or seen by its user
+-  kind.unread = m_displayTried && standard && driver == Driver::KMS_PROPERTIES;
++  // Hades: a display that the kernel would refuse for its block, tried or seen by its user, in the
++  // Standard form or in Low-Latency
++  kind.unread = m_displayTried && (standard || (lowLatency && !hdmi14b && !hdr10Tunnel)) &&
++                driver == Driver::KMS_PROPERTIES;
+   // Hades: the content type of the AVI InfoFrame (SetContentType()), where the connector has it
+   kind.contentType =
+       m_contentType && connector->SupportsProperty("content type") ? m_contentType : nullptr;
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.h b/xbmc/windowing/gbm/drm/OutputHandover.h
+index 86d44567d4c62ad5db7dda01129dd97d0ff7e4e0..d797bc3f3e2e033038655d1b8eaae8e1a128ade1 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.h
++++ b/xbmc/windowing/gbm/drm/OutputHandover.h
+@@ -91,9 +91,9 @@ public:
+   //! DVBRIDGE_DV_HDMI14B_LAB; nvidia-drm: NV_HDMI_DV_HDMI14B, nvidia-open-kernel-modules-9045 and
+   //! nvidia-legacy-open-9058)
+   static bool SupportsHdmi14b(CDRMConnector& connector);
+-  //! Hades: ... and the Standard tunnel to a display whose Dolby Vision block is of an unknown version
+-  //! (the kernel: DVBRIDGE_DV_UNREAD_LAB, linux-9869; nvidia-drm does not look at the block). Never
+-  //! through a display converter.
++  //! Hades: ... and the tunnel, Standard or Low-Latency, to a display whose Dolby Vision block is of
++  //! an unknown version (the kernel: DVBRIDGE_DV_UNREAD_LAB, linux-9869; nvidia-drm does not look at
++  //! the block). Never through a display converter.
+   static bool SupportsUnread(CDRMConnector& connector);
+   //! The HDMI_VIC of a mode, which that InfoFrame names (DV_HDMI14B::HdmiVic())
+   static unsigned int Hdmi14bVic(const drmModeModeInfo& mode);
+@@ -178,7 +178,7 @@ public:
+   //! Low-Latency, the HDMI 1.4b signalling or HDR over the tunnel, which have their own.
+   void SetAviBt2020(bool on) { m_aviBt2020 = on; }
+   //! Hades: the display is one whose user tries it, or saw it (CDisplayInfo::DolbyVisionTried()): the
+-  //! kernel is told so with the Standard tunnel, from the next TakeOver()
++  //! kernel is told so with the tunnel, Standard or Low-Latency, from the next TakeOver()
+   void SetDisplayTried(bool on) { m_displayTried = on; }
+   //! Hades: the value of "content type" that the transport sets (an enum name of the property,
+   //! CONTENT_TYPE::EnumName(); nullptr: none), as the output is taken
+diff --git a/xbmc/windowing/gbm/drm/TransportSpecs.h b/xbmc/windowing/gbm/drm/TransportSpecs.h
+index 430230014ce454b8399ed83dbea4c2fa3416d4fe..4b2ae75c6d3b3c634dd76c8d23c3b1452142adab 100644
+--- a/xbmc/windowing/gbm/drm/TransportSpecs.h
++++ b/xbmc/windowing/gbm/drm/TransportSpecs.h
+@@ -55,7 +55,8 @@ struct Kind
+   //! (COutputHandover::SetAviBt2020()); never with the three above
+   bool aviBt2020{false};
+   //! Hades: the display is one that the kernel would refuse for its block, and that its user tries or
+-  //! saw (COutputHandover::SetDisplayTried(); the kernel's backends only); never with the first three
++  //! saw (COutputHandover::SetDisplayTried(); the kernel's backends only): with the Standard tunnel
++  //! or Low-Latency
+   bool unread{false};
+   uint32_t signal{0}; //!< nvidia-drm: the blob of the vendor InfoFrame (made by the caller)
+   //! Hades: the value of "content type" in the transport (CONTENT_TYPE::ForTransport(): "No

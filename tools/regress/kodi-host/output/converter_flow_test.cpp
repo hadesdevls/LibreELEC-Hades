@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Hades
 // Exercise the trials of native Dolby Vision themselves: TestDVConverter(), "Dolby Vision at 1080p",
-// "HDR10+ over DisplayPort", "Dolby Vision for 3D films shown in 2D" and "Try Dolby Vision on this display" from their
-// settings (TriedSettingChanged(), TrySetting()) to what the output takes from them (DVRasters(), HDR10PlusSends(),
-// SendsDVProfile20(), DVDisplayInfo()), and what they share, RunDVTrial().
+// "HDR10+ over DisplayPort", "Dolby Vision for 3D films shown in 2D", "Try Dolby Vision on this display" and "Try standard
+// Dolby Vision on this TV" from their settings (TriedSettingChanged(), TrySetting()) to what the output takes from them
+// (DVRasters(), HDR10PlusSends(), SendsDVProfile20(), DVDisplayInfo(), VideoModeRate()), and what they share, RunDVTrial().
 // Time advances only in the event loop or in a modal dialog.
 #include "DVConverter.h"
 #include "DVDisplaySignal.h"
@@ -44,12 +44,18 @@ struct CSettings {
   static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10PLUSDP="videoscreen.hadeshdr10plusdp";
   static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY="videoscreen.hadesdvtrydisplay";
   static constexpr auto SETTING_VIDEOSCREEN_HADESDVPROFILE20="videoscreen.hadesdvprofile20";
+  static constexpr auto SETTING_VIDEOSCREEN_HADESDVTRYSTANDARD="videoscreen.hadesdvtrystandard";
+  static constexpr auto SETTING_VIDEOSCREEN_WHITELIST="videoscreen.whitelist";
+  static constexpr auto SETTING_VIDEOSCREEN_HADESDVLOWLATENCY="videoscreen.hadesdvlowlatency";
+  struct Mode {std::string name;std::string asString()const{return name;}};
+  std::vector<Mode> GetList(const char*)const;
   bool GetSetting(const char*)const{return true;}
   bool GetBool(const char*)const;
   void SetBool(const char*,bool);
 };
 constexpr auto RASTER=CSettings::SETTING_VIDEOSCREEN_HADESDV1080,PLUS=CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP,
-  TRY=CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY,FILM=CSettings::SETTING_VIDEOSCREEN_HADESDVPROFILE20;
+  TRY=CSettings::SETTING_VIDEOSCREEN_HADESDVTRYDISPLAY,FILM=CSettings::SETTING_VIDEOSCREEN_HADESDVPROFILE20,
+  STD=CSettings::SETTING_VIDEOSCREEN_HADESDVTRYSTANDARD;
 namespace KODI::MESSAGING {
 struct ThreadMessageCallback {
   void (*callback)(void*);
@@ -83,12 +89,24 @@ struct Sim {
   DV_DISPLAY::Signal signal{DV_DISPLAY::Signal::STANDARD};
   std::string answers;
   bool report{},reportEscape{},reportWritten{true};
+  std::string said; // the texts before each trial
+  int cancelStart{}; // the start that is not made
+  float hdrPeak{};
   int offered{},shown{};
   std::string saved;
+  std::string toast; // the last notification
+  // the refresh rates of 3840x2160 that the output offers, those of the whitelist (none: no whitelist), that of the menus and
+  // the one in use, and whether the refresh rate stays as it is
+  std::vector<double> rates{23.976,24,25,29.97,30,50,59.94,60};
+  std::vector<std::string> whitelist;
+  double menus{60},mode{60};
+  bool fixed{},lowLatency{};
+  bool lowLatencySent{}; // native output is in that form
+  int modeRates{}; // the modes chosen for a video
   CWinSystemGbm* win{};
   std::string chip="A",display="0123456789abcdef";
   std::shared_ptr<CFileItem> current;
-  std::function<void()> onQuestion,onFrame;
+  std::function<void()> onStart,onQuestion,onFrame;
 } state;
 struct Clock {
   static auto now(){return state.now;}
@@ -96,7 +114,7 @@ struct Clock {
 void Wait(std::chrono::milliseconds howLong){state.now+=howLong;}
 std::string DVConverterString(int n){return std::to_string(n);}
 std::string DVConverterDisplayKey(const std::string& v){return v;}
-struct CGUIUtils { static std::string GetHadesString(int,int){return "";} };
+struct CGUIUtils { static std::string GetHadesString(int id,int){return id==66290?"66290":"";} };
 struct StringUtils {
   template<class... A> static std::string Format(std::string_view text,A&&... a){return std::vformat(text,std::make_format_args(a...));}
 };
@@ -120,9 +138,10 @@ std::unique_ptr<CDisplayInfo> CDisplayInfo::Create(const std::vector<uint8_t>& e
   return info;
 }
 void CDisplayInfo::DiInfoDeleter::operator()(di_info*) {}
+float CDisplayInfo::DesiredContentMaxLuminance()const{return state.hdrPeak;}
 CDisplayInfo::~CDisplayInfo()=default;
 // a display with a Dolby Vision block of a version, and QS; its serial number is in its base block, twice
-std::shared_ptr<const UTILS::CDisplayInfo> Display(unsigned version,bool qs=true,uint8_t product=0x5b) {
+std::shared_ptr<const UTILS::CDisplayInfo> Display(unsigned version,bool qs=true,uint8_t product=0x5b,uint8_t interface=3) {
   std::vector<uint8_t> edid(256),data;
   std::fill_n(edid.begin()+1,6,255);
   const std::string serial="SERIAL-4711";
@@ -130,7 +149,7 @@ std::shared_ptr<const UTILS::CDisplayInfo> Display(unsigned version,bool qs=true
   edid[57]=0xff;std::copy(serial.begin(),serial.end(),edid.begin()+59);
   edid[126]=1;
   if(qs)data={0xe2,0,0x40};
-  if(version==2)data.insert(data.end(),{0xeb,1,0x46,0xd0,0,0x40,0,3,0,0,0,0});
+  if(version==2)data.insert(data.end(),{0xeb,1,0x46,0xd0,0,0x40,0,interface,0,0,0,0});
   else data.insert(data.end(),{0xe9,1,0x46,0xd0,0,uint8_t(version<<5|1),0,0,0,0});
   edid[128]=2;edid[129]=3;edid[130]=4+data.size();
   std::copy(data.begin(),data.end(),edid.begin()+132);
@@ -138,6 +157,28 @@ std::shared_ptr<const UTILS::CDisplayInfo> Display(unsigned version,bool qs=true
   return UTILS::CDisplayInfo::Create(edid,false);
 }
 bool CSettings::GetBool(const char* id)const{++state.settingReads;return state.on[id];}
+std::vector<CSettings::Mode> CSettings::GetList(const char* id)const{
+  assert(id==std::string(SETTING_VIDEOSCREEN_WHITELIST));
+  std::vector<Mode> list;
+  for(const auto& name:state.whitelist)list.push_back({name});
+  return list;
+}
+// (a mode as the whitelist names it here: "2160 23.976", "1080 60", "2160i 30")
+constexpr unsigned D3DPRESENTFLAG_INTERLACED=1;
+struct RESOLUTION_INFO {int iScreenWidth,iScreenHeight;float fRefreshRate;unsigned dwFlags;};
+struct CDisplaySettings {
+  static CDisplaySettings& GetInstance(){static CDisplaySettings s;return s;}
+  std::string GetResFromString(const std::string& name)const{return name;}
+};
+struct Gfx {
+  RESOLUTION_INFO GetResInfo(const std::string& name)const{
+    const bool big=name.starts_with("2160");
+    return {big?3840:1920,big?2160:1080,std::stof(name.substr(name.find(' '))),name.find('i')!=std::string::npos};
+  }
+};
+struct drmModeModeInfo {double refresh;};
+double ModeRate(const drmModeModeInfo& mode){return mode.refresh;}
+bool RefreshRateFixed(){return state.fixed;}
 struct CLog { template<class... A> static void Log(A...){} };
 struct CDetectedProperty {static void DisplayLooked(){}};
 namespace XFILE {struct CFile {static bool Exists(const char* p){return (p==DV_TRIAL_PATTERN || p==HDR10PLUS_TRIAL_PATTERN || p==DV_PROFILE20_TRIAL_PATTERN) &&
@@ -149,11 +190,11 @@ bool WriteDVText(const char* path,const std::string& text){
   return state.written;
 }
 namespace KODI::MESSAGING::HELPERS {
-  void ShowOKDialogText(CVariant,CVariant){++state.unavailable;}
+  void ShowOKDialogText(CVariant,CVariant text){++state.unavailable;state.toast=text.s;}
 }
 struct CGUIDialogKaiToast {
   enum {Warning,Info,Error};
-  static void QueueNotification(int,std::string,std::string){++state.notices;}
+  static void QueueNotification(int,std::string,std::string text){++state.notices;state.toast=text;}
 };
 struct CDRMConnector {
   unsigned GetId() const{return state.port;}
@@ -169,7 +210,13 @@ struct CDRMAtomic {
   CDRMConnector port;
   CDRMConnector* GetConnector(){return &port;}
   const std::string& DriverName()const{return state.driver;}
+  mutable drmModeModeInfo selected{};
+  const drmModeModeInfo* GetSelectedMode()const{selected.refresh=state.mode;return &selected;}
 };
+std::vector<double> OfferedDVTransportRates(const CDRMConnector&,DVBRIDGE::Rasters rasters){
+  assert(rasters==DVBRIDGE::Rasters::ONLY_2160);
+  return state.rates;
+}
 struct COutputHandover {
   static DV_CONVERTER::Identity ConverterIdentity(const CDRMConnector&) {
     DV_CONVERTER::Identity id; id.valid=!state.noChip;id.key=state.noChip?"":state.chip;return id;
@@ -193,6 +240,8 @@ struct CGUIDialogProgress {
   bool IsCanceled()const{return state.cancel;}
   void Progress(){
     if(state.queued){
+      extern void VideoOpens(float);
+      VideoOpens(23.976f);
       state.queued=false;state.video=state.playing=true;
       state.current=std::make_shared<CFileItem>(TrialPattern(),false);
     }
@@ -220,8 +269,10 @@ bool CGUIDialogYesNo::ShowAndGetInput(CVariant h,CVariant t,bool& cancel,CVarian
   ++yesBox.count;
   if(ms==0){
     ++state.starts;
+    state.said+=t.s+" ";
     if(state.wrongStart)yesBox.text="other";
-    return true;
+    if(state.onStart)state.onStart();
+    return state.starts!=state.cancelStart;
   }
   extern void DuringTrial();
   DuringTrial();
@@ -235,7 +286,7 @@ bool CGUIDialogYesNo::ShowAndGetInput(CVariant h,CVariant t,bool& cancel,CVarian
   if(cancel)++state.closed;
   return state.yes;
 }
-struct CWinSystemBase {virtual ~CWinSystemBase()=default;};
+struct CWinSystemBase {virtual ~CWinSystemBase()=default;const Gfx& GetGfxContext()const{static Gfx g;return g;}};
 struct CServiceBroker {
   static CWinSystemBase* GetWinSystem();
   static CServiceBroker* GetGUI(){static CServiceBroker g;return &g;}
@@ -267,6 +318,7 @@ struct CServiceBroker {
   void SendMsg(int what){
     assert(what==TMSG_MEDIA_STOP && state.current && state.current->path==TrialPattern());
     ++state.stops;state.playing=state.video=false;state.current.reset();
+    if(!state.fixed)state.mode=state.menus;
   }
 };
 struct CWinSystemGbm : CWinSystemBase {
@@ -276,13 +328,17 @@ struct CWinSystemGbm : CWinSystemBase {
   std::atomic<bool> m_dvTrialNative{};
   mutable std::atomic<int> m_dvRaster1080On{-1};
   mutable std::atomic<int> m_hdr10PlusDpOn{-1};
-  mutable std::atomic<int> m_dvDisplayOn{-1},m_dvProfile20On{-1};
+  mutable std::atomic<int> m_dvDisplayOn{-1},m_dvProfile20On{-1},m_dvStandardOn{-1};
+  std::atomic<bool> m_dvStandardAside{false},m_dvVideoRateTold{true};
   bool m_dvDisabled{};
-  std::atomic<bool> m_hdr10PlusDpChoice{},m_dvTryDisplayChoice{};
+  std::atomic<bool> m_hdr10PlusDpChoice{},m_dvTryDisplayChoice{},m_dvTryDisplayLl{};
+  std::mutex m_dvRetryLock;
+  unsigned int m_dvRetryBackoff{8},m_dvRetryWait{8};
   mutable std::mutex m_infoLock;
   mutable std::shared_ptr<const UTILS::CDisplayInfo> m_dvInfo=Display(2),m_dvTried,m_dvTriedOf;
+  mutable DV_TRIAL::Way m_dvTriedWay{DV_TRIAL::Way::NONE};
   DVBRIDGE::RasterSize m_dvRaster;
-  bool m_dvTrialAnswered{};
+  bool m_dvTrialAnswered{},m_dvTrialLowLatency{};
   std::optional<uint64_t> m_dvConverterVerdict{1};
   DV_CONVERTER::Identity m_dvConverterId=COutputHandover::ConverterIdentity(m_DRM->port);
   std::string m_dvConverterDisplay=state.display,m_dvTrialReason;
@@ -291,7 +347,7 @@ struct CWinSystemGbm : CWinSystemBase {
   std::vector<DV_CONVERTER::Kept> m_dvConverterKept{{"A","0123456789abcdef",false,7}};
   std::vector<DV_CONVERTER::Kept> ReadDVConverterTests(){return {};}
   bool WriteDVConverterTests(const std::vector<DV_CONVERTER::Kept>& v){
-    assert(!state.trial && !state.playing && v.size()==1);++state.writes;return true;
+    assert(!state.trial && !state.playing && v.size()==1u+state.lowLatencySent);++state.writes;return true;
   }
   void RefreshDVConverter(CDRMConnector&,bool){}
   void UpdateDVConverterTested(){}
@@ -300,6 +356,16 @@ struct CWinSystemGbm : CWinSystemBase {
   std::shared_ptr<const UTILS::CDisplayInfo> DVDisplayInfo()const;
   bool SupportsDVTryDisplayChoice()const;
   void OfferDVDisplayReport(const std::string&);
+  bool SupportsDVTryStandardChoice()const;
+  std::vector<DV_TRIAL::Way> DVStandardWays()const;
+  bool DVStandardOffered()const;
+  float VideoModeRate(float);
+  bool DVStandardAside(std::optional<float>)const;
+  void DVVideoRate(float);
+  void DVMenusRate();
+  bool DVTrialRateTaken(DV_TRIAL::Way)const;
+  bool AwaitDVTrialOver(const std::string&,const std::string&);
+  bool DVLowLatencyOn()const{return state.lowLatency;}
   const CWinSystemGbm* DisplayInfo()const{return this;}
   bool SupportsHDR10Plus()const{return state.plusDisplay;}
   bool OffersDVRaster1080(const CDRMConnector&)const{return state.offers;}
@@ -307,9 +373,11 @@ struct CWinSystemGbm : CWinSystemBase {
   bool SupportsNativeDVOutput(bool)const{return state.native;}
   DV_DISPLAY::Signal NativeDVSignal()const{return state.signal;}
 #include "converter_types.inc"
-  void NoteDVTrial(bool,const std::string&);
+  void NoteDVTrial(bool,const std::string&,bool=false);
   void TestDVConverter();
-  bool TriedSettingOn(DV_TRIAL::Way)const;
+  DV_TRIAL::Way TriedWay(DV_TRIAL::Way)const;
+  bool TriedSettingOn(DV_TRIAL::Way way)const{return TriedWay(way)==way;}
+  std::vector<DV_TRIAL::Way> DVDisplayWays()const;
   void TriedSettingChanged(const std::string&,bool);
   void TrySetting(DV_TRIAL::Way);
   bool HDR10PlusOnRequest(CDRMConnector&)const;
@@ -320,7 +388,8 @@ struct CWinSystemGbm : CWinSystemBase {
   void frame(bool presented,bool menu,bool tunnel,bool valid,bool active) {
     bool m_dvSignalling=active,m_dvMenus=menu;
     struct Prepared{bool valid;}m_dvPrepared{valid};
-    struct Held{bool value;bool HeldHdr10Tunnel()const{return value;}}m_outputHandover{tunnel};
+    struct Held{bool value;bool HeldHdr10Tunnel()const{return value;}
+      bool HeldLowLatency()const{return state.lowLatencySent;}}m_outputHandover{tunnel};
 #include "converter_frame.inc"
   }
   // the output is taken; and a flip while HDR10+ goes out, or does not
@@ -343,22 +412,45 @@ const char* TrialPattern(){
     state.win->m_dvTrial==DV_TRIAL::Way::PROFILE_20?DV_PROFILE20_TRIAL_PATTERN:DV_TRIAL_PATTERN;
 }
 #include "converter_methods.inc"
+// a video opens: DVNewVideo(), and the mode that Kodi chooses for the rate that it is told
+void VideoOpens(float fps){
+  state.win->m_dvStandardAside=false;
+  state.win->m_dvVideoRateTold=false;
+  if(state.fixed){state.win->DVVideoRate(fps);return;}
+  const float wanted=state.win->VideoModeRate(fps);
+  ++state.modeRates;
+  const auto same=std::find_if(state.rates.begin(),state.rates.end(),[=](double r){return std::abs(r-wanted)<0.01;});
+  state.mode=same!=state.rates.end()?*same:state.menus;
+  state.win->DVVideoRate(fps); // (its renderer)
+}
 void DuringTrial(){
   // what the trial allows, while it runs and only then
   using DV_TRIAL::Way;
   auto& win=*state.win;
   const Way way=win.m_dvTrial;
-  const bool raster=way==Way::RASTER_1080,plus=way==Way::HDR10PLUS_DP,display=way==Way::DISPLAY,
-    film=way==Way::PROFILE_20;
-  assert(raster || plus || display || film || way==Way::CONVERTER);
+  const bool raster=way==Way::RASTER_1080,plus=way==Way::HDR10PLUS_DP,display=DV_TRIAL::IsDisplay(way),
+    film=way==Way::PROFILE_20,standard=DV_TRIAL::IsStandard(way);
+  assert(raster || plus || display || film || standard || way==Way::CONVERTER);
   assert(state.trial==(way==Way::CONVERTER));
   assert((!raster || !state.on[RASTER]) && (!plus || !state.on[PLUS])); // a power cut finds the setting off,
-  assert((!display || !state.on[TRY]) && (!film || !state.on[FILM]));
-  assert((!raster && !plus && !display && !film) || !win.DVTrialKept(way)); // and no answer
+  assert((!display || !state.on[TRY]) && (!film || !state.on[FILM]) && (!standard || !state.on[STD]));
+  assert((!raster && !plus && !display && !film && !standard) ||
+         win.DVTrialKept(DV_TRIAL::SettingOf(way))==Way::NONE); // and no answer
+  assert(way==Way::CONVERTER || (!win.m_dvRetryWait && !win.m_dvRetryBackoff)); // a failure before does not count
   assert(win.DVRasters()==(raster?DVBRIDGE::Rasters::ONLY_1080:DVBRIDGE::Rasters::ONLY_2160));
   assert(win.HDR10PlusSends(win.m_DRM->port)==plus);
-  assert(win.DVDisplayInfo()->DolbyVisionTried()==display);
+  const auto info=win.DVDisplayInfo();
+  assert(info->DolbyVisionTried()==display);
+  assert(info->LowLatencyDolbyVisionTried()==(way==Way::DISPLAY_LL));
+  // (what is sent: Low-Latency without its own setting, which is off here)
+  const auto off=[]{return false;};
+  assert(!display || DV_DISPLAY::SignalOf(info.get(),off,off)==
+    (way==Way::DISPLAY_LL?DV_DISPLAY::Signal::LOW_LATENCY:DV_DISPLAY::Signal::STANDARD));
   assert(win.SendsDVProfile20()==film);
+  // (the Standard mode, also with Low-Latency on, and at the rates of its form alone)
+  assert(info->StandardDolbyVisionTried()==standard);
+  assert(!standard || DV_DISPLAY::SignalOf(info.get(),[]{return true;},off)==DV_DISPLAY::Signal::STANDARD);
+  assert(!standard || DV_DISPLAY::Takes2160p60(*info,DV_DISPLAY::Signal::STANDARD)==(way==Way::STANDARD_60));
 }
 // the callback of the setting (CDisplaySettings::OnSettingChanged())
 void CSettings::SetBool(const char* id,bool on){
@@ -373,6 +465,11 @@ void TurnOn(const char* id){
   auto* message=std::exchange(state.callback,nullptr);
   message->callback(message->userptr);
   assert(!state.callback); // the Yes that turns it on again starts nothing
+}
+// (while the second trial of two runs, which has no text of its own)
+template<class F> auto second2(F f){return [f]{if(state.questions==2)f();};}
+bool info_same(const std::shared_ptr<const UTILS::CDisplayInfo>& raw,const CWinSystemGbm& win){
+  return raw==win.m_dvInfo && raw->SupportsLowLatencyDolbyVisionOnly();
 }
 int main() {
   auto run=[](int startup, int response, int expected, auto setup) {
@@ -421,6 +518,39 @@ int main() {
   run(0,900,-1,[](auto&){state.cancel=true;}); assert(state.stops==1);
   run(0,900,-1,[](auto&){state.loaded=false;});assert(!state.playing && !state.questions && !state.stops);
   puts("ok: 20 s with no video frame, menus, HDR tunnel, invalid frame or old signal, replacement video, cancellation, absent chart");
+
+  // (3.1) The same test where the output sends Low-Latency: its answer is of that form, and what is kept of Standard
+  // stays. A display that takes only Low-Latency is refused with it off, and told what to turn on; nothing plays.
+  constexpr auto LOW=CSettings::SETTING_VIDEOSCREEN_HADESDVLOWLATENCY;
+  auto low=[](bool only,bool yes,bool expected,auto setup) {
+    state={};
+    CWinSystemGbm win;
+    state.win=&win;
+    state.on[LOW]=state.lowLatencySent=true;
+    state.yes=yes;state.no=!yes;
+    if(only)win.m_dvInfo=Display(2,true,0x5b,0);
+    assert(win.m_dvInfo->SupportsLowLatencyDolbyVisionOnly()==only);
+    state.onFrame=[&]{win.frame(true,false,false,true,false);};
+    setup(win);
+    win.TestDVConverter();
+    const auto& kept=win.m_dvConverterKept;
+    assert(!state.trial && win.m_dvTrial==DV_TRIAL::Way::NONE);
+    assert(state.writes==expected && kept.size()==1u+expected);
+    assert(DV_CONVERTER::Recall(kept,"A",state.display)==DV_CONVERTER::Tested::FAILS && kept[0].when==7);
+    assert(DV_CONVERTER::Recall(kept,"A",state.display,DV_CONVERTER::Form::LOW_LATENCY)==
+      (!expected?DV_CONVERTER::Tested::NONE:yes?DV_CONVERTER::Tested::WORKS:DV_CONVERTER::Tested::FAILS));
+  };
+  for(bool only:{false,true}){
+    low(only,true,true,[](auto&){}); assert(state.questions==1 && state.stops==1);
+    low(only,false,true,[](auto&){}); assert(state.questions==1 && state.stops==1);
+    low(only,true,false,[](auto&){state.escape=true;});
+    low(only,true,false,[](auto&){state.onQuestion=[]{state.connected=false;};});
+    low(only,true,false,[](auto&){state.onFrame=[]{};}); assert(state.unavailable==1 && state.now==20s);
+  }
+  low(true,true,false,[](auto&){state.on[LOW]=false;});
+  assert(!state.starts && state.unavailable==1 && state.toast=="66290");
+  low(false,true,true,[](auto&){state.on[LOW]=false;}); // (what went out is what counts, not the setting)
+  puts("ok: Low-Latency through a converter: an answer of its own, and a display of that form alone with it off is told so");
 
   // "Dolby Vision at 1080p": turned on by the user, its callback runs the trial. expected: on and kept.
   using DVBRIDGE::Rasters;
@@ -692,6 +822,92 @@ int main() {
   tried(false,[](auto&){state.playing=true;}); assert(!state.starts && !state.stops && state.unavailable==1);
   tried(false,[](auto& w){w.m_dvConverterDisplay=state.display="";}); assert(!state.starts);
   puts("ok: ... and to a known display, one without the RGB range, or an output that cannot, nothing plays");
+
+  // ... and on an output that can send Low-Latency too, in both forms, one after the other: Standard first. kept: the
+  // form that is on afterwards, and is kept (nullptr: none); said: the text before each trial, in their order
+  auto forms=[&](const char* kept,const std::string& said,auto setup){
+    state={};
+    state.noChip=true;state.answer=1000ms;
+    const std::string before="displayll "+B+"\n1080p "+A+"\n";
+    state.answers=before;
+    CWinSystemGbm win;
+    state.win=&win;
+    win.m_dvInfo=Display(4);win.m_dvTryDisplayChoice=win.m_dvTryDisplayLl=true;
+    state.onFrame=[&]{win.frame(win.DVDisplayInfo()->DolbyVisionTried(),false,false,true,false);};
+    setup(win);
+    TurnOn(TRY);
+    assert(win.m_dvTrial==DV_TRIAL::Way::NONE && !state.queued);
+    assert(state.on[TRY]==(kept!=nullptr));
+    assert(state.said==said);
+    assert(state.answers==(kept?before+kept+" "+A+"\n":before));
+    assert(state.offered==int(kept!=nullptr));
+    const auto sent=[&](const std::string& key){
+      win.m_dvInfo=Display(4,true,key[0]);
+      win.SetDVConverterDisplay("");win.SetDVConverterDisplay(key);
+      const auto info=win.DVDisplayInfo();
+      return !info->DolbyVisionTried()?std::string():info->LowLatencyDolbyVisionTried()?"displayll":"display";
+    };
+    assert(sent(A)==(kept?kept:"") && sent(B)==(kept?"displayll":"") && sent("0000000000000000").empty());
+  };
+  const std::string one="67767 ",both="67767 67768 ";
+  const auto second=[](auto f){return [f]{if(state.starts==2)f();};}; // (while the second trial runs)
+  forms("display",one,[](auto&){}); assert(state.questions==1 && state.stops==1 && state.notices==1);
+  forms("displayll",both,[&](auto&){state.yes=false;state.no=true;state.onQuestion=second([]{state.yes=true;state.no=false;});});
+  assert(state.questions==2 && state.stops==2 && state.notices==1);
+  forms("displayll",both,[&](auto&){state.yes=false;state.timeout=true;state.answer=15000ms;
+    state.onQuestion=second([]{state.yes=true;state.timeout=false;state.now-=14000ms;});});
+  assert(state.questions==2 && state.stops==2);
+  forms(nullptr,both,[](auto&){state.yes=false;state.no=true;}); assert(state.questions==2 && state.stops==2 && state.notices==1);
+  forms(nullptr,both,[](auto&){state.yes=false;state.timeout=true;state.answer=15000ms;});
+  assert(state.questions==2 && state.stops==2 && state.now>=30s && state.now<31s && state.notices==1);
+  puts("ok: in both forms: Standard first, Low-Latency where that did not show; nobody there, nothing is kept");
+  forms("displayll",both,[](auto& w){state.onFrame=[&w]{
+    w.frame(w.DVDisplayInfo()->LowLatencyDolbyVisionTried(),false,false,true,false);};});
+  assert(state.questions==1 && state.stops==2 && !state.unavailable);
+  forms(nullptr,both,[](auto&){state.onFrame=[]{};}); assert(state.now==40s && state.stops==2 && state.unavailable==1);
+  forms(nullptr,both,[](auto&){state.yes=false;state.no=true;state.cancelStart=2;}); assert(state.questions==1 && state.stops==1);
+  forms(nullptr,one,[](auto&){state.cancelStart=1;}); assert(!state.questions && !state.stops && !state.notices);
+  forms(nullptr,one,[](auto&){state.escape=true;}); assert(state.questions==1 && state.stops==1);
+  forms(nullptr,one,[](auto&){state.yes=false;state.no=true;state.onQuestion=[]{state.stopping=true;};});
+  assert(state.questions==1 && !state.notices);
+  puts("ok: ... and where a form does not go out, is not started, or the person leaves");
+  // a display that leaves the link at the first form and comes back, at once or while the second text is read
+  forms("displayll",both,[](auto&){state.onQuestion=[]{if(state.starts==1)state.events+=2;};}); assert(state.questions==2);
+  forms("displayll",both,[](auto&){state.onQuestion=[]{if(state.starts==1)++state.events;};
+    state.onStart=[]{if(state.starts==2)++state.events;};});
+  assert(state.questions==2 && state.stops==2);
+  forms(nullptr,both,[](auto&){state.onQuestion=[]{state.events+=2;};}); assert(state.questions==2 && state.stops==2);
+  forms(nullptr,one,[](auto& w){state.onQuestion=[&w]{++state.events;w.m_dvConverterDisplay=state.display="fedcba9876543211";};});
+  assert(state.questions==1);
+  forms(nullptr,one,[](auto&){state.onQuestion=[]{state.current=std::make_shared<CFileItem>("another",false);};});
+  assert(state.questions==1 && !state.stops && state.playing);
+  puts("ok: ... a display that leaves the link and comes back is tried in the second one, another display or a video is not");
+  // one form alone: without the RGB range (Low-Latency), or an output without Low-Latency (Standard)
+  forms("displayll","67768 ",[](auto& w){w.m_dvInfo=Display(4,false);}); assert(state.starts==1 && state.questions==1);
+  forms("display","66610 ",[](auto& w){w.m_dvTryDisplayLl=false;}); assert(state.starts==1);
+  forms(nullptr,"66610 ",[](auto& w){w.m_dvTryDisplayLl=false;state.yes=false;state.no=true;}); assert(state.starts==1);
+  forms("displayll",both,[](auto& w){state.report=true;w.m_dvRaster={3840,2160};
+    state.yes=false;state.no=true;state.onQuestion=[]{state.yes=state.starts==2;state.no=!state.yes;};});
+  assert(state.saved.find("Sent: Dolby Vision Low-Latency at 3840x2160\n")!=std::string::npos && state.shown==1);
+  {
+    // on in Low-Latency, turned off: its Yes goes; and a Yes to the other form takes its place
+    state={};
+    state.noChip=true;
+    state.answers="displayll "+A+"\n";
+    CWinSystemGbm win;
+    state.win=&win;
+    win.m_dvInfo=Display(4);win.m_dvTryDisplayChoice=win.m_dvTryDisplayLl=true;
+    state.on[TRY]=true;
+    assert(win.DVDisplayInfo()->LowLatencyDolbyVisionTried());
+    CSettings().SetBool(TRY,false);
+    assert(state.answers.empty() && win.DVDisplayInfo()==win.m_dvInfo);
+    using W=DV_TRIAL::Way;
+    for(const auto& [was,is]:{std::pair{W::DISPLAY_LL,W::DISPLAY},{W::DISPLAY,W::DISPLAY_LL}}){
+      const auto kept=DV_TRIAL::Answer(DV_TRIAL::Answer({},was,A,true),is,A,true);
+      assert(kept.size()==1 && DV_TRIAL::KeptOf(kept,W::DISPLAY,A)==is && DV_TRIAL::ReadKept(DV_TRIAL::WriteKept(kept))==kept);
+    }
+  }
+  puts("ok: ... one form where the display or the output has no other, its report, and one of the two is kept at most");
   {
     state={};
     state.answers="display "+A+"\n";
@@ -750,4 +966,196 @@ int main() {
     "at byte 137 (block 1, at 9); Dolby VSVDB in block 1 at 7: e9 01 46 d0 00 81 00 00 00 00 (version 4 of 10 bytes, "
     "not known)\n");
   puts("ok: the report is offered after a Yes alone, saved and shown only when asked, and says what it says here");
+
+  // "Try standard Dolby Vision on this TV", whose block says Low-Latency only: at the rate of films, then at 60 Hz. kept:
+  // what stays of the answers for this display (nullptr: nothing); said: the text before the trials, one for both
+  const auto lowLatency=[](uint8_t product=0x5b){return Display(2,true,product,1);};
+  auto standard=[&](const char* kept,const std::string& said,auto setup){
+    state={};
+    state.noChip=true;state.answer=1000ms;
+    const std::string before="standard60 "+B+"\n1080p "+A+"\n";
+    state.answers=before;
+    CWinSystemGbm win;
+    state.win=&win;
+    win.m_dvInfo=lowLatency();win.m_dvTryDisplayChoice=true;
+    state.onFrame=[&]{win.frame(state.playing && win.DVDisplayInfo()->SupportsStandardDolbyVision(),false,false,true,false);};
+    setup(win);
+    TurnOn(STD);
+    const bool on=kept && std::string(kept)!="standardno";
+    assert(win.m_dvTrial==DV_TRIAL::Way::NONE && !state.queued);
+    assert(state.on[STD]==on);
+    assert(state.said==said);
+    assert(state.answers==(kept?before+kept+" "+A+"\n":before));
+    assert(!state.offered); // (no report: its block is known)
+    state.fixed=false;state.whitelist.clear();state.rates={23.976,24,25,29.97,30,50,59.94,60};
+    win.m_dvTryDisplayChoice=true;
+    // what a video finds, by display (this one, the one that said Yes before, one that nobody asked) and rate
+    for(const auto& [key,way]:{std::pair{A,std::string(on?kept:"")},{B,std::string(on?"standard60":"")},
+                               {std::string("0000000000000000"),std::string()}}){
+      const auto raw=win.m_dvInfo=lowLatency(key[0]);
+      win.SetDVConverterDisplay("");win.SetDVConverterDisplay(key);
+      for(const bool ll:{false,true})
+        for(const float fps:{23.976f,24.0f,25.0f,29.97f,30.0f,50.0f,59.94f,60.0f}){
+          state.lowLatency=ll;
+          win.m_dvStandardOn=-1;
+          VideoOpens(fps);
+          const auto info=win.DVDisplayInfo();
+          const bool high=fps>30.5f,aside=way=="standard" && high && ll;
+          assert(info->StandardDolbyVisionTried()==(!way.empty() && !aside));
+          assert(way.empty() || aside || info->SupportsStandardDolbyVision2160p60()==(way=="standard60"));
+          assert(info->StandardDolbyVisionTried() || info==raw);
+          const auto signal=DV_DISPLAY::SignalOf(info.get(),[=]{return ll;},[]{return false;});
+          assert(signal==(ll && (way.empty() || aside)?DV_DISPLAY::Signal::LOW_LATENCY:DV_DISPLAY::Signal::STANDARD));
+          assert(win.VideoModeRate(60.0f)==60.0f && win.DVDisplayInfo()==info); // (nothing changes under a video)
+        }
+      assert(!raw->StandardDolbyVisionTried() && !raw->SupportsStandardDolbyVision() && info_same(raw,win));
+    }
+    // a display that gives the Standard mode, one without the RGB range and one of an unknown block: not for this setting
+    win.SetDVConverterDisplay(A);
+    for(const auto& other:{Display(2),Display(2,false,0x5b,1),Display(4),Display(1),Display(0)}){
+      win.m_dvInfo=other;win.m_dvStandardOn=-1;
+      assert(win.DVDisplayInfo()==other && !win.SupportsDVTryStandardChoice() && win.DVStandardWays().empty());
+    }
+    win.m_dvInfo=nullptr;
+    assert(!win.DVDisplayInfo() && !win.SupportsDVTryStandardChoice());
+  };
+  const std::string rates="67794 ",single="66610 ";
+  standard("standard60",rates,[](auto&){}); assert(state.questions==2 && state.stops==2 && state.notices==1 && state.toast=="66613");
+  standard("standard60",rates,[](auto&){state.lowLatency=true;}); assert(state.questions==2);
+  standard("standard",rates,[&](auto&){state.onQuestion=second2([]{state.yes=false;state.no=true;});});
+  assert(state.questions==2 && state.stops==2 && state.notices==1 && state.toast=="67795");
+  standard("standard",rates,[&](auto&){state.onQuestion=second2([]{state.yes=false;state.timeout=true;state.now+=14000ms;});});
+  assert(state.questions==2 && state.stops==2 && state.toast=="67795");
+  puts("ok: standard Dolby Vision on a display of Low-Latency only: a Yes at the rate of films, and one at 60 Hz, each for its rates");
+  standard("standardno",rates,[](auto&){state.yes=false;state.no=true;}); assert(state.questions==1 && state.stops==1 && state.toast=="66596");
+  standard("standardno",rates,[](auto&){state.yes=false;state.timeout=true;state.answer=15000ms;}); assert(state.questions==1 && state.stops==1);
+  standard(nullptr,rates,[](auto&){state.escape=true;}); assert(state.questions==1 && state.stops==1 && !state.notices);
+  standard(nullptr,rates,[](auto&){state.cancelStart=1;}); assert(!state.questions && !state.stops && !state.notices);
+  standard(nullptr,rates,[](auto&){state.answer=499ms;}); assert(state.questions==1);
+  standard(nullptr,rates,[](auto&){state.written=false;}); assert(state.questions==2 && state.toast=="66596");
+  puts("ok: ... a No or no answer at the rate of films ends it, and is all that is kept; Esc keeps nothing");
+  standard(nullptr,rates,[](auto&){state.onFrame=[]{};}); assert(state.now==20s && state.stops==1 && state.unavailable==1);
+  standard(nullptr,rates,[](auto&){state.onQuestion=[]{state.events+=2;};}); assert(state.questions==1 && state.stops==1);
+  standard(nullptr,rates,[](auto&){state.onQuestion=[]{state.connected=false;};}); assert(state.stops==1);
+  standard(nullptr,rates,[](auto& w){state.onQuestion=[&w]{w.m_dvConverterDisplay=state.display="fedcba9876543211";};}); assert(state.questions==1);
+  standard(nullptr,rates,[](auto&){state.onQuestion=[]{state.stopping=true;};}); assert(state.questions==1 && !state.notices);
+  puts("ok: ... nothing goes out, the display leaves, another one comes, or Kodi ends: nothing is kept");
+  // what comes after the first Yes changes nothing of it, but on another display
+  standard("standard",rates,[&](auto&){state.onQuestion=second2([]{state.escape=true;});}); assert(state.toast=="67795");
+  standard("standard",rates,[&](auto&){state.onQuestion=second2([]{state.events+=2;});}); assert(state.toast=="67795");
+  standard("standard",rates,[&](auto&){state.onQuestion=second2([]{state.stopping=true;});});
+  standard("standard",rates,[](auto& w){state.onFrame=[&w]{if(state.playing && state.mode<31)w.frame(true,false,false,true,false);};});
+  assert(state.questions==1 && state.stops==2 && !state.unavailable);
+  standard("standard",rates,[](auto&){state.onQuestion=[]{state.cancel=true;};}); assert(state.questions==1 && state.stops==1);
+  standard(nullptr,rates,[&](auto& w){state.onQuestion=second2([&w]{w.m_dvConverterDisplay=state.display="fedcba9876543211";});});
+  assert(state.questions==2);
+  // ... a link that comes and goes as the first pattern ends is waited for; another video is not covered
+  standard("standard60",rates,[&](auto& w){state.onFrame=[&w]{
+    if(!state.playing && state.questions==1 && state.now<2500ms)++state.events;
+    w.frame(state.playing,false,false,true,false);};});
+  assert(state.questions==2 && state.now>=5s);
+  standard("standard",rates,[](auto& w){state.onFrame=[&w]{
+    if(!state.playing && state.questions==1){state.playing=state.video=true;state.current=std::make_shared<CFileItem>("another",false);}
+    w.frame(state.playing,false,false,true,false);};});
+  assert(state.questions==1 && state.stops==1 && state.playing);
+  puts("ok: ... after the first Yes: Esc, the cable, a video or no 60 Hz leave the rate of films; another display nothing");
+  // one rate alone: the output or the whitelist has no other, or the refresh rate stays as it is
+  standard("standard",single,[](auto&){state.rates={23.976,24};}); assert(state.questions==1 && state.toast=="67795");
+  standard("standard60",single,[](auto&){state.fixed=true;}); assert(state.questions==1 && state.toast=="66613");
+  standard("standard",single,[](auto&){state.fixed=true;state.mode=24;}); assert(state.questions==1);
+  standard("standard60",single,[](auto&){state.whitelist={"2160 60","2160i 24","1080 23.976"};}); assert(state.questions==1);
+  standard("standard",single,[](auto&){state.whitelist={"2160 23.976","2160i 30","1080 60"};}); assert(state.questions==1);
+  standard(nullptr,"",[](auto&){state.whitelist={"1080 60"};}); assert(!state.starts && state.unavailable==1);
+  standard(nullptr,"",[](auto&){state.rates.clear();}); assert(!state.starts && state.unavailable==1);
+  // (a mode that is not above 30 Hz says nothing of 60 Hz)
+  standard("standard",rates,[](auto& w){state.onFrame=[&w]{if(state.questions==1)state.mode=30;w.frame(state.playing,false,false,true,false);};});
+  assert(state.questions==1 && state.stops==2);
+  puts("ok: ... one rate where a video gets no other, and no question about a rate that is not shown");
+  standard(nullptr,"",[](auto& w){w.m_dvInfo=Display(2);}); assert(!state.starts && state.unavailable==1);
+  standard(nullptr,"",[](auto& w){w.m_dvInfo=Display(2,false,0x5b,1);}); assert(!state.starts && state.unavailable==1);
+  standard(nullptr,"",[](auto& w){w.m_dvTryDisplayChoice=false;}); assert(!state.starts && state.unavailable==1);
+  standard(nullptr,"",[](auto&){state.off=true;}); assert(!state.starts && state.unavailable==1);
+  standard(nullptr,"",[](auto&){state.playing=true;}); assert(!state.starts && !state.stops && state.unavailable==1);
+  puts("ok: ... and to a display that gives the Standard mode, without the RGB range, or an output that cannot, nothing plays");
+  {
+    // seen up to 30 Hz only, with Low-Latency on: what the output, the whitelist or the mode in use does not give at such a
+    // rate goes out in Low-Latency, as the menus do; without it, as before
+    state={};
+    state.answers="standard "+A+"\n";
+    CWinSystemGbm win;
+    state.win=&win;
+    win.m_dvInfo=lowLatency();win.m_dvTryDisplayChoice=true;
+    state.on[STD]=state.lowLatency=true;
+    const auto tried=[&](float fps){VideoOpens(fps);return win.DVDisplayInfo()->StandardDolbyVisionTried();};
+    assert(tried(25) && tried(24) && !tried(50));
+    state.rates={23.976,24,50,60};assert(tried(24) && !tried(25) && !tried(29.97f));
+    state.whitelist={"2160 23.976","2160 60","1080 24"};assert(tried(23.976f) && !tried(24));
+    state.whitelist.clear();state.fixed=true;
+    state.mode=60;assert(!tried(24));
+    state.mode=24;assert(tried(24) && tried(60));
+    state.lowLatency=false;state.mode=60;assert(tried(24));
+    // the menus, in the mode in use; not under a video that opens and has not said its rate yet
+    state.lowLatency=true;state.fixed=false;
+    assert(tried(24));state.mode=60;win.DVMenusRate();assert(!win.DVDisplayInfo()->StandardDolbyVisionTried());
+    state.mode=24;win.DVMenusRate();assert(win.DVDisplayInfo()->StandardDolbyVisionTried());
+    state.mode=60;win.m_dvVideoRateTold=false;state.playing=true;
+    win.DVMenusRate();assert(win.DVDisplayInfo()->StandardDolbyVisionTried());
+    state.playing=false;win.DVMenusRate();assert(!win.DVDisplayInfo()->StandardDolbyVisionTried());
+    win.DVVideoRate(0);assert(!win.m_dvVideoRateTold); // (no rate yet: it is asked again)
+    // another display: what the one before was left aside for is not its own
+    state.answers+="standard60 "+B+"\n";
+    win.SetDVConverterDisplay(B);
+    assert(win.DVDisplayInfo()->SupportsStandardDolbyVision2160p60());
+    win.DVMenusRate();assert(win.DVDisplayInfo()->SupportsStandardDolbyVision2160p60());
+  }
+  puts("ok: up to 30 Hz only: videos and menus that need more go out in Low-Latency where it is on");
+  {
+    // the notice offers the trial where it can be made and nobody said No on this display
+    state={};
+    CWinSystemGbm win;
+    state.win=&win;
+    win.m_dvInfo=lowLatency();win.m_dvTryDisplayChoice=true;
+    assert(win.DVStandardOffered());
+    state.answers="standardno "+B+"\n";assert(win.DVStandardOffered());
+    state.answers="standardno "+A+"\n";assert(!win.DVStandardOffered());
+    state.answers.clear();win.m_dvTryDisplayChoice=false;assert(!win.DVStandardOffered());
+    win.m_dvTryDisplayChoice=true;win.m_dvInfo=Display(2);assert(!win.DVStandardOffered());
+    // a display that needs none of this is asked nothing: no setting, no file, whatever the setting says
+    state.settingReads=state.fileReads=0;
+    for(const bool on:{false,true})
+      for(const auto& other:{Display(0),Display(1),Display(2),Display(2,false,0x5b,1)}){
+        state.on[STD]=on;win.m_dvInfo=other;win.m_dvStandardOn=-1;
+        for(const float fps:{24.0f,60.0f}){VideoOpens(fps);win.DVMenusRate();assert(win.DVDisplayInfo()==other);}
+      }
+    assert(state.settingReads==0 && state.fileReads==0);
+    // off, a display of Low-Latency only: the setting is read once for a video, the file never
+    state.on[STD]=false;win.m_dvInfo=lowLatency();
+    for(int video=0;video<3;++video){
+      win.m_dvStandardOn=-1;VideoOpens(60);
+      for(int call=0;call<1000;++call)assert(win.DVDisplayInfo()==win.m_dvInfo);
+    }
+    assert(state.settingReads==3 && state.fileReads==0);
+    // on, one copy of the display for all; turned off while a video plays, that one goes on as it is, and what was kept
+    // goes, its No too
+    state.on[STD]=true;state.answers="standard60 "+A+"\n";win.m_dvStandardOn=-1;VideoOpens(24);
+    const auto first=win.DVDisplayInfo();
+    assert(first->StandardDolbyVisionTried());
+    for(int call=0;call<1000;++call)assert(win.DVDisplayInfo()==first);
+    assert(state.settingReads==4 && state.fileReads==1);
+    state.playing=true;CSettings().SetBool(STD,false);
+    assert(state.answers.empty() && win.DVDisplayInfo()==first);
+    state.playing=false;state.on[STD]=true;state.answers="standard "+A+"\n";win.m_dvStandardOn=-1;
+    assert(win.DVDisplayInfo()->StandardDolbyVisionTried());
+    CSettings().SetBool(STD,false);
+    assert(win.DVDisplayInfo()==win.m_dvInfo && state.answers.empty() && !state.callback);
+    using W=DV_TRIAL::Way;
+    for(const W was:{W::STANDARD,W::STANDARD_60,W::STANDARD_NO})
+      for(const W is:{W::STANDARD,W::STANDARD_60,W::STANDARD_NO}){
+        const auto kept=DV_TRIAL::Answer(DV_TRIAL::Answer({},was,A,true),is,A,true);
+        assert(kept.size()==1 && DV_TRIAL::ReadKept(DV_TRIAL::WriteKept(kept))==kept);
+        assert(DV_TRIAL::KeptOf(kept,W::STANDARD,A)==(is==W::STANDARD_NO?W::NONE:is));
+        assert(DV_TRIAL::Answer(kept,W::STANDARD,A,false).empty());
+      }
+  }
+  puts("ok: the notice offers it until a No; every other display is asked nothing; one answer is kept at most");
 }

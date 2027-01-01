@@ -26,8 +26,8 @@ E-AC-3, AC-3 and DTS. After 1.25 s, more than the engine holds, PCM is
 104 ms late at first, rather than 1.25 s. A resume that the engine
 hears of late is put right the same way.
 
-Fixes: c62f3da44950 ("ActiveAESink: a pause of passthrough gives back what it had not written")
-Fixes: 3c6e6833173b ("ActiveAE: a pause keeps decoded sound, none plays over a stopped picture")
+Fixes: 3562f2127e4d ("ActiveAESink: a pause of passthrough gives back what it had not written")
+Fixes: eca4fa738df6 ("ActiveAE: a pause keeps decoded sound, none plays over a stopped picture")
 ---
  .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 112 ++++++++++++++++--
  .../Engines/ActiveAE/ActiveAESink.cpp         |   7 ++
@@ -35,7 +35,7 @@ Fixes: 3c6e6833173b ("ActiveAE: a pause keeps decoded sound, none plays over a s
  3 files changed, 111 insertions(+), 10 deletions(-)
 
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806fd97b365 100644
+index 662b649809422e09bc5923805ca7feff400d3682..1f8b8f124892b750e4ea80c3b3fb31e1f81d07b1 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 @@ -105,6 +105,39 @@ void ConsumeFrames(CSampleBuffer& buffer, int frames)
@@ -78,7 +78,7 @@ index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806
  void KeepMixTail(CSampleBuffer& buffer, int frames)
  {
    ConsumeFrames(buffer, frames);
-@@ -2814,13 +2847,27 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+@@ -2809,13 +2842,27 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
    SinkResumeGap gap;
    gap.aheadMs = hold.heardMs - movedMs;
    gap.at = now;
@@ -109,7 +109,7 @@ index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806
    if (sinkDelay.GetDelay() * 1000 < gap.aheadMs)
    {
      sinkDelay.SetDelay(gap.aheadMs / 1000);
-@@ -2847,10 +2894,18 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+@@ -2842,10 +2889,18 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
        stream->m_syncError.Flush(stream->GetErrorInterval());
        stream->m_startHandedOver = false;
        stream->m_rawResumeCheck = true;
@@ -128,7 +128,7 @@ index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806
        stream->m_rawSilenceWaitSince.reset();
        stream->m_rawAdjustSince += paused;
        break;
-@@ -2862,7 +2917,7 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+@@ -2857,7 +2912,7 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
        if (hold.averageSoFar)
        {
          stream->m_syncError.Flush(0ms);
@@ -137,7 +137,7 @@ index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806
        }
        else
          stream->m_syncError.SetErrorInterval(std::max<std::chrono::milliseconds>(
-@@ -2877,8 +2932,15 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
+@@ -2872,8 +2927,15 @@ bool CActiveAE::ResumeRawStream(CActiveAEStream* stream)
              "ActiveAE - the passthrough stream ({}) resumes after {} ms where it stopped: the {} "
              "packets kept at the pause go first, after a pause of what the device played with the "
              "picture stopped ({:.0f} ms, the picture moved {:.0f} ms before the engine heard of "
@@ -155,7 +155,7 @@ index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806
    return true;
  }
  
-@@ -3106,6 +3168,8 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
+@@ -3101,6 +3163,8 @@ bool CActiveAE::HoldPcmStream(CActiveAEStream* stream)
    const double deviceMs = held.device.delay * 1000;
    hold.clockMs = clockMs;
    hold.heardMs = held.gapPending ? stream->StillAheadMs(clockMs) : stoppingMs + deviceMs;
@@ -164,7 +164,7 @@ index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806
    hold.syncState = state;
    hold.averageLeft = averageLeft;
    if (measured)
-@@ -3190,7 +3254,20 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+@@ -3185,7 +3249,20 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
    SinkResumeGap gap;
    gap.aheadMs = hold.heardMs - movedMs;
    gap.at = now;
@@ -186,7 +186,7 @@ index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806
    m_sink.WakeForOrder();
    m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::RESUMEGAP, &gap, sizeof(gap));
    // The engine counts the device to hold that silence until the sink says what it holds (it takes
-@@ -3214,15 +3291,23 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+@@ -3209,15 +3286,23 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
      case CAESyncInfo::AESyncState::SYNC_INSYNC:
        stream->m_syncError.Flush(stream->GetErrorInterval());
        stream->m_startHandedOver = false;
@@ -211,7 +211,7 @@ index 6a78162d7cd180c7b861f90aa5844b82f88c20f1..4db998fcc405740fea8cb4348cfee806
        }
        else
          stream->m_syncError.SetErrorInterval(
-@@ -3236,8 +3321,15 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
+@@ -3231,8 +3316,15 @@ bool CActiveAE::ResumePcmStream(CActiveAEStream* stream)
        "ActiveAE - the PCM stream resumes after {} ms where it stopped: the {:.1f} ms of sound "
        "kept at the pause ({} packets) go first, where the picture reaches them ({:.2f} ms "
        "played with the picture stopped, the picture moved {:.2f} ms before the engine heard "

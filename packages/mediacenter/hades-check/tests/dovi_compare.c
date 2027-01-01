@@ -18,7 +18,7 @@
  *    full range, the same identity mapping, the IPT-PQ-c2 matrices and signal_color_space 2), the
  *    matrices those of dovi_tool's profile 5, which the bridge passes on as they are by default;
  *  - the matrices of the bridge's IPT tunnel (tools/dvbridge/dvbridge_ipt.h, only for the expert choice
- *    "As licensed players send (IPT)"): those that a licensed core sent, which are not those of the
+ *    "Like licensed players (IPT)"): those that a licensed core sent, which are not those of the
  *    RPUs of profile 5.
  * FFmpeg exports the extension blocks of an RPU static ones first (dovi_rpudec.c, ff_dovi_get_metadata()),
  * so they are matched by level; each level once.
@@ -192,7 +192,7 @@ int main(int argc, char **argv)
     const long frames = atol(argv[12]);
     av_log_set_callback(log_cb);
 
-    /* the matrices of the bridge's IPT tunnel (the expert choice "As licensed players send (IPT)") are those
+    /* the matrices of the bridge's IPT tunnel (the expert choice "Like licensed players (IPT)") are those
      * that a licensed core sent, and not those of the RPUs of profile 5: the first column of YCCtoRGB and
      * the crosstalk of RGBtoLMS differ by a code. (Until 2026-11 they were dovi_tool's profile 5; the
      * profile 5 that the bridge passes on by default, its RPU's own matrices, is checked below against

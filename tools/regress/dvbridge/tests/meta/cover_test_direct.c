@@ -757,7 +757,8 @@ static int ComposedFrame(struct gl* g, const struct picture* p, int gui, uint64_
 // subtitles stream on (dvbridge_render_set_subtitles(), as RenderManager gives them) and packed as Kodi packs a frame
 // (dvbridge_render_pack()); then committed (shown) or not (dropped); its pts advanced by a frame, or not (a pause
 // that repeats the frame): the bottom offset of the level 5 block that it sends, read back from its bytes (-1: failed)
-static int SubsFrame(struct gl* g, const struct picture* p, const int* box, unsigned stream, int commit, int advance)
+static int SubtitlePicture(struct gl* g, const struct picture* p, const int* box, unsigned stream, int commit,
+                           int advance, int direct)
 {
   struct dvbridge_gl_frame b = {0}, e = {0};
   if (!Import(g, p, &b, &e))
@@ -765,9 +766,13 @@ static int SubsFrame(struct gl* g, const struct picture* p, const int* box, unsi
   if (advance)
     g_pts += 41708.0;
   const struct dvbridge_geometry full = {W, H, 0, 0, W, H};
-  int ok = dvbridge_render_rgb(g->renderer, &b.frame, p->meta, p->bytes, g_pts, p->layered ? g_pts : NAN, full);
+  const double el = p->layered ? g_pts : NAN;
+  int ok = direct ? !box && dvbridge_render_packed(g->renderer, &b.frame, p->meta, p->bytes, g_pts, el, full,
+                                                   g->scanout, true)
+                  : dvbridge_render_rgb(g->renderer, &b.frame, p->meta, p->bytes, g_pts, el, full);
   dvbridge_render_set_subtitles(g->renderer, box, stream);
-  ok = ok && dvbridge_render_pack(g->renderer, g->packer, g->fbo, W, H, true, DVBRIDGE_COVER_MEASURE);
+  if (!direct)
+    ok = ok && dvbridge_render_pack(g->renderer, g->packer, g->fbo, W, H, true, DVBRIDGE_COVER_MEASURE);
   ok = ok && ReadInto(g->fbo, g->bytes);
   if (ok && commit)
     ok = dvbridge_render_commit(g->renderer);
@@ -777,6 +782,11 @@ static int SubsFrame(struct gl* g, const struct picture* p, const int* box, unsi
   dvbridge_gl_frame_release(&e);
   dvbridge_gl_frame_release(&b);
   return ok ? (int)l5[3] : -1;
+}
+
+static int SubsFrame(struct gl* g, const struct picture* p, const int* box, unsigned stream, int commit, int advance)
+{
+  return SubtitlePicture(g, p, box, stream, commit, advance, 0);
 }
 
 // subtitles over the bottom bar, end to end (issue #40): what each frame sends in its level 5 block, read back from its
@@ -907,6 +917,27 @@ static void SubsPart(struct gl* g, struct picture* pictures)
         "held, then the same jump of the frames' times with no seek told: let go, and the first line after it is a "
         "first one (it does not hold the bar)");
 #endif
+  // In a gap with no GUI, Kodi may draw directly. It reports the selected stream after the pixels
+  // are packed. That frame still carries the hold. The next frame must honor the new selection
+  // whether the frame that announced it was shown or dropped.
+  for (int shown = 0; shown < 2; ++shown)
+  {
+    dvbridge_renderer_reset(g->renderer);
+    n = 0;
+    LINE(2, 1, 2);
+    LINE(2, 0, 2);
+    LINE(2, 1, 2);
+    g_pts += 3e6;
+    const unsigned stream = shown ? 5u : 0u;
+    const int heldBefore = SubtitlePicture(g, p, NULL, 2, 1, 1, 1);
+    const int announced = SubtitlePicture(g, p, NULL, stream, shown, 1, 1);
+    const int next = SubtitlePicture(g, p, NULL, stream, 1, 1, 1);
+    printf("subs: direct, stream 2 to %u, frame %s, bottom rows before %d, packed %d, next %d (film %d)\n",
+           stream, shown ? "shown" : "dropped", heldBefore, announced, next, m);
+    Check(at[4] == 0 && at[5] == 0 && heldBefore == 0 && announced == 0 && next == m,
+          shown ? "direct: changing subtitles between lines releases the bar for the next frame"
+                : "direct: turning subtitles off on a dropped frame releases the bar for the next frame");
+  }
 #undef LINE
 }
 

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # sdr_gamut_src.py <Kodi tree>: in the source (the renderer and the window system need a display), how an SDR video
-# goes out in the gamut that "SDR videos: gamut of the output" asks for (videoscreen.hadessdrgamut; for a projector
+# goes out in the gamut that "SDR videos: output gamut" asks for (videoscreen.hadessdrgamut; for a projector
 # kept in one picture mode, curttard and JonnyVee on the forum): the setting (BT.709 by default, BT.2020; "Keep the
 # wide colours of SDR videos" greyed out at BT.2020, where such a video goes out as it is anyway), what the window
 # system answers (SdrVideoContainer(): the setting and the same facts as HDR mapped to SDR), the renderer drawing the

@@ -17,6 +17,7 @@
 #include "video/Bookmark.h"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 extern IAE* g_testActiveAE;
@@ -37,6 +38,36 @@ std::atomic<unsigned int> g_discOpens{0};
 std::atomic<unsigned int> g_switches{0};
 std::atomic<bool> g_slowSource{false}; // a song with test_slow gives nothing yet
 std::atomic<unsigned int> g_decodersClosed{0};
+
+// A test may stop the job with its actual paused stream, before the decoder
+// has filled it, or after AddData took the last frame of a short CUE track.
+struct FillProbe
+{
+  explicit FillProbe(bool last) : afterLastPacket(last) {}
+  bool afterLastPacket;
+  std::atomic<bool> reached{false}, release{false}, expired{false};
+  std::atomic<unsigned int> stalled{0}, delivered{0};
+  IAEStream* stream{nullptr}; // touched only by the thread running the fill
+  void Hold()
+  {
+    reached = true;
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (!release && std::chrono::steady_clock::now() < end)
+      std::this_thread::sleep_for(1ms);
+    expired = !release;
+  }
+  bool Waiting()
+  {
+    if (stream->IsBuffering() && !stream->GetSpace())
+    {
+      ++stalled;
+      return true;
+    }
+    stalled = 0;
+    return false;
+  }
+};
+thread_local FillProbe* filling = nullptr;
 
 enum class Switch
 {
@@ -70,6 +101,7 @@ public:
   Switch change{Switch::Normal};
   long end{0}; // where the sound ends, short of the duration that the file tells
   bool slow{false};
+  bool finalPacket{false};
   float gain{1.0f}; // its ReplayGain, and the peak of the song
   float peak{1.0f};
 };
@@ -114,6 +146,8 @@ public:
     made = s.get();
     if (!first)
       first = s.get();
+    if (s && afterMake)
+      afterMake(s.get());
     return s;
   }
   SoundPtr MakeSound(const std::string& file) override { return m_ae.MakeSound(file); }
@@ -122,6 +156,7 @@ public:
     m_ae.EnumerateOutputDevices(devices, passthrough);
   }
   void KeepConfiguration(unsigned int millis) override { m_ae.KeepConfiguration(millis); }
+  std::function<void(IAEStream*)> afterMake;
   std::atomic<IAEStream*> made{nullptr};
   std::atomic<IAEStream*> first{nullptr};
 
@@ -254,6 +289,7 @@ bool CAudioDecoder::Create(const CFileItem& item, int64_t seekOffset, int, const
   codec->m_format.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
   codec->m_bitsPerSample = 32;
   codec->slow = item.HasProperty("test_slow");
+  codec->finalPacket = item.HasProperty("test_eof");
   codec->gain = NumberOr1(item, "test_gain");
   codec->peak = NumberOr1(item, "test_peak");
   codec->m_TotalTime = 600000;
@@ -282,6 +318,9 @@ int CAudioDecoder::ReadSamples(int)
   if (m_status == STATUS_QUEUED && m_canPlay)
     m_status = STATUS_PLAYING;
   const auto* codec = static_cast<TestCodec*>(m_codec);
+  // A full PCM ring has more samples but needs no further codec read.
+  if (filling && filling->Waiting())
+    return RET_SLEEP;
   while (codec->slow && g_slowSource.load())
     std::this_thread::sleep_for(1ms);
   if (codec->end && codec->next >= codec->end)
@@ -344,7 +383,16 @@ bool CAudioDecoder::ConsumeData(unsigned int samples)
 {
   if (!m_codec || samples > OUTPUT_SAMPLES || samples % 2)
     return false;
-  static_cast<TestCodec*>(m_codec)->next += samples / 2;
+  auto* codec = static_cast<TestCodec*>(m_codec);
+  codec->next += samples / 2;
+  if (codec->finalPacket)
+    m_status = STATUS_ENDED;
+  if (filling)
+  {
+    filling->delivered += samples;
+    if (filling->afterLastPacket)
+      filling->Hold();
+  }
   return true;
 }
 uint8_t* CAudioDecoder::GetRawData(int& size)
@@ -553,6 +601,18 @@ void MusicPlayerTest::CheckMusicPause(bool queued)
     EXPECT_TRUE(std::ranges::all_of(h, [](const MusicFrame& frame) { return frame.volume <= 1.001; }));
   EXPECT_NEAR(fadeMs, 0.9 * FADE_MS, 0.1);
   EXPECT_EQ(Device::Get().flushes, 0);
+}
+
+// The bits of a sample that the music player tells: those of the file, those it was decoded in where the
+// file says nothing, and none of a compressed sound.
+TEST(MusicBits, AreThoseOfTheFile)
+{
+  TestCodec codec;
+  EXPECT_EQ(32, codec.ToldBits(4));
+  codec.m_bitsPerCodedSample = 24;
+  EXPECT_EQ(24, codec.ToldBits(4));
+  codec.m_keepsSamples = false;
+  EXPECT_EQ(0, codec.ToldBits(4));
 }
 
 TEST_F(MusicPlayerTest, APauseWhileTheStreamHoldsLessThanTheFade)
@@ -1674,4 +1734,241 @@ TEST_F(CuePlayback, OverlappingSeeksDuringPlayback)
 TEST_F(CuePlayback, OverlappingSeeksBeforeStreamChange)
 {
   OverlappingSeeks(false, true);
+}
+
+// A real PAPlayer and ActiveAE, with only the sink and the source simulated.
+// Never wait for a timeout to trigger the stop. First prove that the job has
+// been starved of output space through several turns of PrepareStream.
+class MusicFill : public CuePlayback
+{
+protected:
+  MusicFill() { m_hdmi = true; }
+
+  struct Player : PAPlayer
+  {
+    using PAPlayer::PAPlayer;
+    bool Stopping() const { return m_bStop.load(); }
+  };
+  struct Listener : Callback
+  {
+    PAPlayer* player{nullptr};
+    std::optional<CFileItem> following;
+    std::atomic<unsigned int> queue{0}, started{0}, saved{0}, ended{0}, errors{0};
+    void OnAVStarted(const CFileItem&) override { ++started; }
+    void OnPlayerCloseFile(const CFileItem&, const CBookmark&) override { ++saved; }
+    void OnPlayBackEnded() override { ++ended; }
+    void OnPlayBackError() override { ++errors; }
+    void OnQueueNextItem() override
+    {
+      if (++queue == 1 && following)
+      {
+        player->QueueNextFile(*following);
+        player->SetAudioStream(1);
+      }
+      else
+        player->OnNothingToQueueNotify();
+    }
+  };
+
+  enum class Case { Start, Next, Cue, LastPacket, Back };
+  void DuringFill(Case test)
+  {
+    const bool next = test == Case::Next, cue = test == Case::Cue;
+    const bool back = test == Case::Back, late = test == Case::LastPacket;
+    const auto closedBefore = g_decodersClosed.load();
+    const auto deletesBefore = Logged("audio stream deleted");
+    const auto freedBefore = Logged("the stream is freed when it is back");
+    const auto readyBefore = Logged("PAPlayer::PrepareStream - Ready");
+    const auto switchesBefore = g_switches.load();
+    FillProbe probe(late);
+    Listener callback;
+    Player player(callback);
+    callback.player = &player;
+    if (next)
+    {
+      PauseMusic(player, CFileItem("playing.test"));
+      ASSERT_FALSE(HasFatalFailure());
+      ASSERT_EQ(callback.started.load(), 1u);
+    }
+    unsigned int requests = 0;
+    m_recording->afterMake = [&](IAEStream* s)
+    {
+      if (++requests != (cue ? 2u : 1u))
+        return;
+      filling = &probe;
+      probe.stream = s;
+      if (!late)
+        probe.Hold();
+    };
+
+    // The host normally submits inline. Only this one open runs on a job
+    // thread, so the test can call CloseFile after OpenFile has returned.
+    std::jthread reader;
+    if (cue)
+    {
+      auto first = Track(1000, 2200, RATE, "alternate.test");
+      callback.following = Track(2200, 32200, RATE, "alternate.test");
+      first.SetProperty("test_switch", static_cast<int>(Switch::Lost));
+      EXPECT_TRUE(player.OpenFile(first, CPlayerOptions{}));
+    }
+    else
+    {
+      CJobManager::next = &reader;
+      if (next)
+        EXPECT_TRUE(player.QueueNextFile(CFileItem("next.test")));
+      else
+        EXPECT_TRUE(player.OpenFile(late ? Track(0, 1) : CFileItem("start.test"), CPlayerOptions{}));
+      CJobManager::next = nullptr;
+      EXPECT_TRUE(reader.joinable());
+    }
+    EXPECT_TRUE(WaitFor([&] { return probe.reached.load(); }, 4500));
+    EXPECT_FALSE(player.Stopping());
+    if (cue)
+    {
+      EXPECT_EQ(g_switches.load() - switchesBefore, 1u);
+      EXPECT_EQ(callback.started.load(), 1u);
+      EXPECT_EQ(callback.queue.load(), 1u);
+    }
+    unsigned int stalled = 0, samples = 0;
+    if (!late)
+    {
+      // A stream made after suspension would be refused, missing the wait.
+      m_ae->OnLostDisplay();
+      EXPECT_TRUE(WaitFor([&] { return m_ae->IsSuspended(); }, 2000));
+      probe.release = true;
+      EXPECT_TRUE(WaitFor([&] { return probe.stalled.load() >= 5; }, 2000));
+      stalled = probe.stalled.load();
+      samples = probe.delivered.load();
+      EXPECT_TRUE(WaitFor([&] { return probe.stalled.load() >= stalled + 5; }, 500));
+      EXPECT_EQ(probe.delivered.load(), samples);
+      EXPECT_TRUE(m_ae->IsSuspended());
+      EXPECT_EQ(Logged("PAPlayer::PrepareStream - Ready") - readyBefore, next || cue ? 1u : 0u);
+      printf("  buffering, no space for %u turns, accepted %u samples before the stall\n",
+             probe.stalled.load(), samples);
+    }
+    else
+      EXPECT_EQ(probe.delivered.load(), 96u); // 1 ms at 48 kHz, two channels
+
+    std::jthread closer;
+    std::atomic<bool> closed{false};
+    bool beforeReset = false;
+    if (!back)
+    {
+      const double begin = NowMs();
+      closer = std::jthread([&] { player.CloseFile(); closed = true; });
+      if (late)
+      {
+        // After StopThread, CloseAllStreams has already emptied the lists.
+        EXPECT_TRUE(WaitFor([&] { return player.Stopping(); }, 1000));
+        EXPECT_FALSE(closed.load());
+        probe.release = true;
+      }
+      beforeReset = WaitFor([&] { return closed.load(); }, 1000);
+      printf("  closed %d after %.1f ms, suspended %d, decoder releases %u, saved %u\n",
+             beforeReset, NowMs() - begin, m_ae->IsSuspended(),
+             g_decodersClosed.load() - closedBefore, callback.saved.load());
+      EXPECT_TRUE(beforeReset);
+      if (!late)
+      {
+        EXPECT_TRUE(m_ae->IsSuspended());
+        EXPECT_EQ(probe.delivered.load(), samples);
+        EXPECT_GE(Logged("the stream is freed when it is back") - freedBefore, 1u);
+      }
+      EXPECT_EQ(g_decodersClosed.load() - closedBefore, next || cue ? 2u : 1u);
+      EXPECT_EQ(callback.saved.load(), next || cue ? 1u : 0u);
+      EXPECT_EQ(callback.started.load(), next || cue ? 1u : 0u);
+      EXPECT_EQ(callback.queue.load(), cue ? 1u : 0u);
+      EXPECT_EQ(callback.ended.load(), 0u);
+    }
+
+    // Always give the display back, including on the failing implementation.
+    // A failed expectation above must not leave a blocked worker behind.
+    probe.release = true;
+    if (!late)
+    {
+      m_ae->OnResetDisplay();
+      EXPECT_TRUE(WaitFor([&] { return !m_ae->IsSuspended(); }, 3000));
+    }
+    if (reader.joinable())
+      reader.join();
+    if (closer.joinable())
+      closer.join();
+    EXPECT_FALSE(probe.expired.load());
+    EXPECT_EQ(requests, cue ? 2u : 1u);
+    m_recording->afterMake = {};
+    if (back)
+    {
+      EXPECT_TRUE(WaitFor([&] { return Heard(); }, 3000));
+      EXPECT_EQ(callback.started.load(), 1u);
+      EXPECT_EQ(callback.queue.load(), 0u);
+      EXPECT_EQ(g_decodersClosed.load(), closedBefore);
+      unsigned int rate = 0;
+      const auto heard = MusicPlayed(Device::Get().Pieces(), rate);
+      EXPECT_EQ(rate, RATE);
+      EXPECT_GE(heard.size(), 128u);
+      double error = 0;
+      for (size_t n = 0; n < std::min<size_t>(128, heard.size()); ++n)
+        error = std::max(error, std::abs(heard[n].n - n));
+      printf("  first frames after display reset: %zu, largest error %.4f\n", heard.size(), error);
+      EXPECT_LE(error, 0.125);
+      EXPECT_TRUE(player.CloseFile());
+    }
+    EXPECT_EQ(callback.errors.load(), 0u);
+    EXPECT_EQ(g_decodersClosed.load() - closedBefore, next || cue ? 2u : 1u);
+    if (!HasFailure())
+    {
+      const unsigned int streams = next || cue ? 2 : 1;
+      EXPECT_TRUE(WaitFor([&] { return Logged("audio stream deleted") >= deletesBefore + streams; }, 3000));
+      EXPECT_EQ(Logged("audio stream deleted") - deletesBefore, streams);
+      Device::Get().Clear();
+      const auto started = callback.started.load();
+      ASSERT_TRUE(player.OpenFile(CFileItem("after.test"), CPlayerOptions{}));
+      EXPECT_TRUE(WaitFor([&] { return Heard(); }, 3000));
+      EXPECT_EQ(callback.started.load(), started + 1);
+      EXPECT_TRUE(player.CloseFile());
+      EXPECT_EQ(g_decodersClosed.load() - closedBefore, streams + 1);
+    }
+  }
+};
+
+TEST_F(MusicFill, CloseDuringOpenWithDisplayAway)
+{
+  DuringFill(Case::Start);
+}
+
+TEST_F(MusicFill, CloseWhilePrimingNextSong)
+{
+  DuringFill(Case::Next);
+}
+
+TEST_F(MusicFill, CloseWhileReopeningCueOnPlayerThread)
+{
+  DuringFill(Case::Cue);
+}
+
+TEST_F(MusicFill, CloseAfterLastPacketBeforePublication)
+{
+  DuringFill(Case::LastPacket);
+}
+
+TEST_F(MusicFill, DisplayReturnsWithoutClose)
+{
+  DuringFill(Case::Back);
+}
+
+TEST_F(MusicFill, NaturalEndOfShortSource)
+{
+  Listener callback;
+  Player player(callback);
+  callback.player = &player;
+  CFileItem item("eof.test");
+  item.SetProperty("test_eof", true);
+  ASSERT_TRUE(player.OpenFile(item, CPlayerOptions{}));
+  EXPECT_TRUE(WaitFor([&] { return callback.ended.load() && Heard(); }, 4000));
+  EXPECT_TRUE(player.CloseFile());
+  EXPECT_EQ(callback.queue.load(), 1u);
+  EXPECT_EQ(callback.started.load(), 1u);
+  EXPECT_EQ(callback.saved.load(), 1u);
+  EXPECT_EQ(callback.ended.load(), 1u);
+  EXPECT_EQ(callback.errors.load(), 0u);
 }

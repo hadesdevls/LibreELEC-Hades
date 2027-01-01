@@ -18,6 +18,7 @@
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesRoom.h"
 
 #include <cstdio>
+#include <random>
 #include <vector>
 
 using namespace HADES_SCOPES;
@@ -741,7 +742,9 @@ static void WhatLosesDetail()
   const auto dark = Count(p, film(0.004, 5)), black = Count(p, flat(0.0));
   expect(DetailOf(black.data(), p, dark.data(), s).lostPercent == 0.0, "darker than anybody sees: not said to be lost");
   const Detail alone = DetailOf(black.data(), p, nullptr, s);
-  expect(!alone.compared && alone.cells[0] == Cell::BLACK, "the film not measured: what is black is marked, and nothing said to be lost");
+  expect(!alone.compared && !alone.any, "the film not measured: what is black is not marked, nor said to be lost");
+  const Detail alight = DetailOf(same.data(), p, nullptr, s);
+  expect(!alight.compared && alight.cells[0] == Cell::TOP && alight.lostPercent == 0.0, "... and what is at the top is marked");
   // a block with a speck at the limit is not marked: the marks would be much more than what is said of them
   const auto speck = [&](int part) {
     return Count(p, [&s, part](int x, int y) { const int c = CodeOfNits(s, (x * 7 + y * 3) % 16 < part ? 700.0 : 200.0); return std::array<int, 3>{c, c, c}; });
@@ -759,6 +762,93 @@ static void WhatLosesDetail()
   expect(ink(none) == 0.0 && ink(light) > 0.0 && ink(thick) > 2.5 * ink(light), "the marks: thicker where detail is lost, none where nothing is");
 }
 
+//! The codes in BT.2020 of a light of these primaries, in cd/m2
+static std::array<int, 3> CodesOf(const Signal& s, Primaries from, std::array<double, 3> rgb)
+{
+  Mat3 to2020{};
+  Invert(RgbToXyz(Primaries::BT2020), to2020);
+  const Mat3 m = RgbToXyz(from);
+  std::array<double, 3> xyz{}, out{};
+  std::array<int, 3> codes{};
+  for (int i = 0; i < 3; ++i)
+    xyz[i] = m[i * 3] * rgb[0] + m[i * 3 + 1] * rgb[1] + m[i * 3 + 2] * rgb[2];
+  for (int i = 0; i < 3; ++i)
+  {
+    out[i] = to2020[i * 3] * xyz[0] + to2020[i * 3 + 1] * xyz[1] + to2020[i * 3 + 2] * xyz[2];
+    codes[i] = CodeOfNits(s, std::max(out[i], 0.0));
+  }
+  return codes;
+}
+
+// (3.1) What a film has past BT.709, past P3 and past 1000 cd/m2
+static void PastTheOldTv()
+{
+  Signal s;
+  s.transfer = Transfer::PQ;
+  s.primaries = Primaries::BT2020;
+  const Params p = ParamsOf(s, 1, 64, 0.0);
+  const auto green2020 = CodesOf(s, Primaries::BT2020, {0, 100, 0}), greenP3 = CodesOf(s, Primaries::P3D65, {0, 100, 0}),
+             green709 = CodesOf(s, Primaries::BT709, {0, 100, 0}), grey = CodesOf(s, Primaries::BT709, {50, 50, 50});
+  const std::array<int, 3> black{0, 0, 0};
+  auto past = PastOf(Count(p, [&](int x, int) { return x < 64 ? green2020 : x < 128 ? greenP3 : x < 192 ? green709 : grey; }).data(), s);
+  expect(near(past[0], 50.0, 1e-3) && near(past[1], 25.0, 1e-3) && past[2] == 0.0f, "past BT.709 a half, past P3 a quarter of it");
+  const auto words = Count(p, [&](int x, int) { return x < 16 ? green2020 : black; });
+  past = PastOf(words.data(), s);
+  expect(near(past[0], 6.25, 1e-3) && InsidePercent(words.data(), Primaries::BT709) == 0.0, "of all the picture, and not of what has colour in it");
+  past = PastOf(Count(p, [&](int, int) { return black; }).data(), s);
+  expect(past[0] == 0.0f && past[1] == 0.0f && past[2] == 0.0f, "a black picture has nothing past it, and that is known");
+  // the six colours on the edge of BT.709, with the noise of a codec: none of them was past it
+  std::mt19937 random(7);
+  std::uniform_int_distribution<int> noise(-2, 2);
+  const std::array<std::array<double, 3>, 6> edge{{{80, 0, 0}, {0, 80, 0}, {0, 0, 80}, {80, 80, 0}, {80, 0, 80}, {0, 80, 80}}};
+  const auto noisy = Count(p,
+                           [&](int x, int)
+                           {
+                             auto codes = CodesOf(s, Primaries::BT709, edge[static_cast<size_t>(x * 6 / 256)]);
+                             for (int& c : codes)
+                               c = std::clamp(c + noise(random), 0, 1023);
+                             return codes;
+                           });
+  past = PastOf(noisy.data(), s);
+  expect(past[0] < 1.0f && past[1] == 0.0f, "the noise of a codec on the edge of BT.709 is not past it");
+  // light: 0.1 % of 16384 is 16.4
+  const auto lights = [&](double nits, int count)
+  {
+    const int code = CodeOfNits(s, nits);
+    return PastOf(Count(p, [&](int x, int y) { return y * 256 + x < count ? std::array{code, code, code} : grey; }).data(), s)[2];
+  };
+  expect(lights(1200.0, 17) == 100.0f && lights(1200.0, 16) == 0.0f, "a light past 1000 cd/m2 in a part of a thousand, and no less");
+  expect(lights(1030.0, 9999) == 0.0f, "a film made for 1000 cd/m2, a step over it, is not past it");
+  Signal old;
+  const Params q = ParamsOf(old, 1, 64, 0.0);
+  past = PastOf(Count(q, [](int, int) { return std::array{900, 0, 0}; }).data(), old);
+  expect(past == std::array{-1.0f, -1.0f, -1.0f}, "of a signal that is BT.709 there is nothing to say");
+  Signal hlg = s;
+  hlg.transfer = Transfer::HLG;
+  past = PastOf(Count(ParamsOf(hlg, 1, 64, 0.0), [](int, int) { return std::array{940, 940, 940}; }).data(), hlg);
+  expect(past[2] == 0.0f, "HLG ends at 1000 cd/m2");
+
+  // by the second
+  FilmLight film;
+  const auto add = [&](double second, std::array<float, 3> one) { film.Add({1.0f, 1.0f, -1.0f, -1.0f, second, one}); };
+  for (int i = 0; i < 24; ++i)
+    add(1.0 + i / 24.0, {i % 2 ? 60.0f : 40.0f, 20.0f, i < 12 ? 100.0f : 0.0f});
+  for (int second = 2; second < 10; ++second)
+    add(second, {0.0f, 0.0f, 0.0f});
+  add(50.0, {-1.0f, -1.0f, -1.0f});
+  expect(film.Past() == std::array{-1.0, -1.0, -1.0}, "nothing is said of nine seconds");
+  add(30.0, {0.0f, 0.0f, 0.0f});
+  auto all = film.Past();
+  expect(near(all[0], 5.0, 1e-4) && near(all[1], 2.0, 1e-4) && near(all[2], 5.0, 1e-4),
+         "each second counts the same, with one picture or with many, and what was not measured does not");
+  for (int again = 0; again < 100; ++again)
+    add(2.0, {0.0f, 0.0f, 0.0f});
+  expect(film.Past() == all, "... and once, seen however many times");
+  expect(ToldOf({-1.0, -1.0, -1.0}) == PastTold::NOTHING && ToldOf({0.9, 0.0, 0.0}) == PastTold::INSIDE &&
+             ToldOf({1.0, 0.9, 0.0}) == PastTold::PAST_709 && ToldOf({7.0, 1.0, 0.0}) == PastTold::PAST_P3,
+         "what is said of it, from one part of a hundred on");
+}
+
 static void TheWholeFilm()
 {
   FilmLight film;
@@ -770,6 +860,12 @@ static void TheWholeFilm()
   add(-1.0, 9000.0f, 9000.0f, -1.0f, -1.0f);
   Signal pq;
   pq.transfer = Transfer::PQ;
+  FilmLight black;
+  expect(black.Peak(true) == -1.0 && black.Peak(false) == -1.0, "no peak before the first measurement");
+  black.Add({0.0f, 0.0f, -1.0f, -1.0f, 0.0});
+  expect(black.Peak(false) == 0.0 && black.Peak(true) == -1.0, "black output with no input reading");
+  black.Add({0.0f, 0.0f, 0.0f, 0.0f, 0.25});
+  expect(black.Peak(true) == 0.0 && black.Average(true, pq) == 0.0, "a black frame has a measured peak of zero");
   const auto& all = film.Seconds();
   expect(all.size() == 2 && all[0].at == 3 && all[1].at == 10, "by the second, in the order of the film; none without a time");
   expect(all[1].outPeak == 200.0f && all[1].outAverage == 30.0f && all[1].inPeak == 900.0f && all[1].inAverage == 40.0f,
@@ -1094,6 +1190,20 @@ static void TheCadence()
         expect(passes == 1 && playing < MAX_DENSITY && c.Density() == MAX_DENSITY, "in pause: every pixel, at once");
     }
     expect(passes >= 9 && passes <= 11, "... and once a second");
+    // (one at a time: each one is measured when it comes, and once)
+    int stepped = 0, again = 0;
+    for (int step = 0; step < 12; ++step)
+    {
+      ++g.picture;
+      auto busy = tick(g.t += static_cast<int64_t>(each), each, g.picture, true);
+      busy.busy = step % 3 == 0;
+      const bool waited = c.Frame(busy) == Cadence::Skip::BUSY;
+      const bool now = !waited || c.Frame(tick(g.t += static_cast<int64_t>(each), each, g.picture, true)) == Cadence::Skip::NONE;
+      stepped += now && waited == busy.busy && c.Density() == MAX_DENSITY;
+      again += c.Frame(tick(g.t += static_cast<int64_t>(each), each, g.picture, true)) == Cadence::Skip::NONE;
+    }
+    expect(stepped == 12, "in pause, another picture: measured as it comes, or as soon as the one before is back");
+    expect(again == 0, "... and once");
     const uint64_t lates = c.Lates();
     c.Frame(tick(g.t += 700000, each, g.picture));
     expect(c.Lates() == lates, "the first frame after a pause is not a late one");
@@ -1317,6 +1427,7 @@ int main()
   ShadowsAndHighlights();
   TheEdgesOfTheShape();
   WhatLosesDetail();
+  PastTheOldTv();
   TheWholeFilm();
   TheCadence();
   TheRoom();

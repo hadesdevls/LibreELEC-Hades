@@ -11,10 +11,14 @@
  *     Kodi's OpenGL shader (gl_yuv2rgb_basic.glsl of the tree, read), linear at 1, and drawn in
  *     STRETCH_STEPS straight pieces it is never more than 0.021 of a sample of 3840 from it at 1.7;
  *  5. what is taken back where the graphics do not keep up (CMeter): the bands first, then the sharpness, one at a time
- *     and measured again after each, nothing given back in the same video, and nothing taken where there is nothing.
+ *     and measured again after each, nothing given back in the same video, and nothing taken where there is nothing;
+ *  6. whether a GPU has the time for the bands (BandsTrial.h), on GPUs modelled here: found out right for every one of a
+ *     grid of them, without a picture ever going over the mark for it, nor for a spike or a clock that rises late;
+ *  7. what is kept of that: which other videos it speaks of, what it drops, and a text that is not well formed.
  * Built with -I <Kodi tree>/xbmc; usage: extras_test <Kodi tree>. Each failure prints FAIL; the last line says
  * PICTURE-EXTRAS PASSED or FAILED.
  */
+#include "cores/VideoPlayer/VideoRenderers/BandsTrial.h"
 #include "cores/VideoPlayer/VideoRenderers/PictureExtras.h"
 
 #include <cstdio>
@@ -66,6 +70,11 @@ void TestBands()
   Check(used == 3, "... which is an output of more bits, one that dithers, or both: " + std::to_string(used));
   Check(said && reasons.size() == 9, "each reason has words of its own: " + std::to_string(reasons.size()));
   Check(Decide({}) == BandsWhy::OFF, "with nothing known, off");
+  BandsFacts f{1, false, true, 8, false, true};
+  f.trying = true;
+  Check(Decide(f) == BandsWhy::TRYING && !reasons.count(WhyText(BandsWhy::TRYING)), "while it is tried, not smoothed");
+  f.slow = true;
+  Check(Decide(f) == BandsWhy::SLOW, "... nor tried where it is known to be slow");
 }
 
 void TestSharpness()
@@ -217,6 +226,200 @@ void TestMeter()
   m.Has(false, true);
   Check(m.Take() == Extra::SHARPNESS && m.Out(Extra::SHARPNESS) && !m.Take(), "taken back because the upscaler was slow");
 }
+
+// A GPU: what a picture and the smoothing of a whole one take at its highest clock, in ms. Its clock can be so many times
+// lower: it rises by a fifth after a picture that took over 85 % of the refresh, and falls by a fifth after one under 60 %
+struct Gpu
+{
+  double picture = 0;
+  double whole = 0;
+  double period = 41.7;
+  double low = 1;
+};
+
+double Clock(const Gpu& gpu, double slower, double load)
+{
+  return load > 0.85 ? std::max(slower / 1.2, 1.0) : load < 0.6 ? std::min(slower * 1.2, gpu.low) : slower;
+}
+
+// The part of a refresh that a smoothed picture takes on it once its clock has settled, from the one that it has
+double Settled(const Gpu& gpu, double slower)
+{
+  double load = 0;
+  for (int n = 0; n < 100; ++n)
+  {
+    load = (gpu.picture + gpu.whole) * slower / gpu.period;
+    slower = Clock(gpu, slower, load);
+  }
+  return load;
+}
+
+struct Tried
+{
+  CBandsTrial::State state = CBandsTrial::State::NONE;
+  unsigned int pictures = 0;
+  unsigned int strips = 0;
+  double most = 0; //!< the longest that a picture and its strip took, over the refresh
+  double settled = 0; //!< Settled() from its last clock
+};
+
+Tried Try(const Gpu& gpu, int spikeEvery = 0)
+{
+  CBandsTrial trial;
+  trial.Start();
+  Tried tried;
+  double slower = gpu.low;
+  while (trial.Now() == CBandsTrial::State::TRYING && tried.pictures < 1000)
+  {
+    ++tried.pictures;
+    const double picture = gpu.picture * slower * (spikeEvery && tried.pictures % spikeEvery == 0 ? 6 : 1);
+    const unsigned int size = trial.Size();
+    const double strip = gpu.whole * slower * size / CBandsTrial::PARTS;
+    const double load = (gpu.picture * slower + strip) / gpu.period;
+    tried.strips += size ? 1 : 0;
+    if (size)
+      tried.most = std::max(tried.most, load);
+    if (!trial.Picture(picture, gpu.period) && size)
+      trial.Strip(size, strip, gpu.period);
+    slower = Clock(gpu, slower, load);
+  }
+  tried.state = trial.Now();
+  tried.settled = Settled(gpu, slower);
+  return tried;
+}
+
+void TestTrial()
+{
+  using State = CBandsTrial::State;
+  constexpr double MARK = CBandsTrial::LOADED;
+  unsigned int wrong = 0, late = 0, longest = 0, gpus = 0, fit = 0;
+  for (const double period : {41.7, 33.4, 20.0, 16.7, 8.3})
+    for (double picture = 0.02; picture < 1.1; picture += 0.03)
+      for (double whole = 0.01; whole < 4.0; whole *= 1.37)
+      {
+        const Tried tried = Try({picture * period, whole * period, period});
+        const bool fits = picture + whole <= MARK;
+        ++gpus;
+        fit += fits ? 1 : 0;
+        // (one part, tried twice, is what is spent on finding out that nothing of it fits)
+        wrong += tried.state != (fits ? State::FITS : State::TOO_SLOW) ? 1 : 0;
+        late += tried.most > std::max(CBandsTrial::FULL, MARK + whole / CBandsTrial::PARTS) + 1e-9 ? 1 : 0;
+        longest = std::max(longest, tried.pictures);
+      }
+  Check(wrong == 0 && fit > 100 && fit < gpus - 100,
+        std::to_string(wrong) + " of " + std::to_string(gpus) + " GPUs were taken for what they are not");
+  Check(late == 0, std::to_string(late) + " of them had more to do than there was time for");
+  Check(longest <= 112, "it is found in " + std::to_string(longest) + " pictures at most");
+
+  // issue #93: a UHD Graphics 770 at 4K, 29.97 Hz and 59.94 Hz
+  for (const Gpu& gpu : {Gpu{20.6, 32.8, 33.4}, Gpu{14.4, 56.5, 16.7}})
+  {
+    const Tried tried = Try(gpu);
+    Check(tried.state == State::TOO_SLOW && tried.most <= CBandsTrial::FULL, "a UHD Graphics 770 has not the time at 4K, and is never late");
+  }
+  Check(Try({20.6, 32.8, 33.4}).strips > 0 && Try({14.4, 56.5, 16.7}).strips == 0,
+        "no strip is drawn beside pictures that have no time to spare");
+  Check(Try({5, 8, 41.7}).state == State::FITS, "... and a faster one has it");
+  Check(Try({5, 8, 41.7}, 13).state == State::FITS, "a spike now and then says nothing");
+  // the GPU at work for something else while a strip of a size is timed (a menu that opens): once is not believed
+  const auto busy = [](unsigned int windows)
+  {
+    CBandsTrial trial;
+    trial.Start();
+    for (unsigned int n = 0; n < CBandsTrial::SKIP + CBandsTrial::PICTURES; ++n)
+      trial.Picture(5, 41.7);
+    for (unsigned int n = 0; n < 1000 && trial.Now() == State::TRYING; ++n)
+    {
+      const unsigned int window = n / (CBandsTrial::LEAVE + CBandsTrial::EACH);
+      trial.Strip(trial.Size(), 0.125 * trial.Size() * (window >= 5 && window < 5 + windows ? 10 : 1), 41.7);
+    }
+    return trial.Now();
+  };
+  Check(busy(0) == State::FITS && busy(1) == State::FITS && busy(2) == State::TOO_SLOW,
+        "a GPU that is busy for a moment is asked again");
+  // a clock that is low until there is much to do: what there is time for once it is high is found, and nothing is late
+  // (where it settles with the pictures over the mark, CMeter would take the smoothing back as well)
+  wrong = late = longest = gpus = fit = 0;
+  const auto same = [](double a, double b) { return std::fabs(a - b) < 1e-9; }; // (on the edge: either is right)
+  for (const double low : {1.3, 1.6, 2.5, 4.0})
+    for (const double period : {41.7, 16.7})
+      for (double picture = 0.02; picture * low < 0.6; picture += 0.02)
+        for (double whole = 0.02; picture + whole < 0.55; whole += 0.03)
+        {
+          const Tried tried = Try({picture * period, whole * period, period, low});
+          const bool fits = tried.settled <= MARK;
+          ++gpus;
+          fit += fits ? 1 : 0;
+          wrong += tried.state != (fits ? State::FITS : State::TOO_SLOW) && !same(tried.settled, MARK) && !same(tried.most, 0.85) ? 1 : 0;
+          late += tried.most > 1.0 ? 1 : 0;
+          longest = std::max(longest, tried.pictures);
+        }
+  Check(wrong == 0 && late == 0 && fit > 1000 && fit < gpus - 50,
+        "a clock that rises only with the load: of " + std::to_string(gpus) + " GPUs, " + std::to_string(wrong) +
+            " were taken for what they are not and " + std::to_string(late) + " were late");
+  Check(longest <= CBandsTrial::SKIP + CBandsTrial::PICTURES + 8 * CBandsTrial::WINDOWS + 8,
+        "... found in " + std::to_string(longest) + " pictures at most");
+
+  CBandsTrial trial;
+  Check(trial.Now() == State::NONE && !trial.Size() && !trial.Picture(1, 40), "nothing is tried until it is asked");
+  trial.Start();
+  for (unsigned int n = 0; n < CBandsTrial::SKIP + CBandsTrial::PICTURES - 1; ++n)
+    trial.Picture(5, 40);
+  const bool early = trial.Size() != 0;
+  trial.Picture(std::numeric_limits<double>::quiet_NaN(), 40);
+  trial.Picture(5, 0);
+  const bool bad = trial.Size() != 0;
+  trial.Picture(5, 40);
+  Check(!early && !bad && trial.Size() == 1, "a strip only once the pictures are known");
+  for (int n = 0; n < 100; ++n)
+    trial.Strip(2, 0.1, 40);
+  Check(trial.Size() == 1, "a strip of another size does not count");
+  trial.Known(true);
+  const bool known = trial.Now() == State::FITS && !trial.Size();
+  trial.Known(false);
+  Check(known && trial.Now() == State::TOO_SLOW && !trial.Size(), "what is known is not tried");
+}
+
+void TestMemory()
+{
+  using Memory = CBandsMemory;
+  const uint64_t gpu = UINT64_C(0xfedcba9876543210), other = 7;
+  const int UHD = 3840 * 2160, HD = 1920 * 1080;
+  const BandsCase hd24{BandsCase::TWO_PASSES, UHD, HD, 24}, hd60{BandsCase::TWO_PASSES, UHD, HD, 60};
+  std::string all = Memory::Put("", gpu, hd60, true);
+  Check(all == "fedcba9876543210:1:8294400:2073600:60:+", "as it is written: " + all);
+  Check(Memory::Get(all, gpu, hd60) == true && Memory::Get(all, gpu, hd24) == true, "what fits at 60 Hz fits at 24");
+  Check(Memory::Get(all, gpu, {BandsCase::TWO_PASSES, HD, HD / 2, 60}) == true, "... and a smaller picture");
+  Check(!Memory::Get(all, gpu, {BandsCase::ONE_PASS, UHD, HD, 60}) && !Memory::Get(all, gpu, {BandsCase::UPSCALER, UHD, HD, 24}),
+        "nothing is known of another way of drawing");
+  Check(!Memory::Get(all, gpu, {BandsCase::TWO_PASSES, UHD, UHD, 24}) && !Memory::Get(all, gpu, {BandsCase::TWO_PASSES, UHD, HD, 120}) &&
+            !Memory::Get(all, gpu, {BandsCase::TWO_PASSES, UHD + 1, HD, 24}),
+        "nor of more to do");
+  Check(!Memory::Get(all, other, hd60), "nor of another GPU, driver or build");
+  all = Memory::Put(all, gpu, hd60, false);
+  Check(Memory::Get(all, gpu, hd60) == false && !Memory::Get(all, gpu, hd24) && all.find('+') == std::string::npos,
+        "what is found slow drops that it fits, and says nothing of less to do");
+  Check(Memory::Get(all, gpu, {BandsCase::TWO_PASSES, UHD, UHD, 60}) == false, "... and is slow with more to do");
+  all = Memory::Put(all, gpu, hd24, true);
+  Check(Memory::Get(all, gpu, hd24) == true && Memory::Get(all, gpu, hd60) == false, "both are kept where both hold");
+  all = Memory::Put(all, other, hd60, true);
+  Check(Memory::Get(all, gpu, hd60) == false && Memory::Get(all, other, hd24) == true, "each GPU has its own");
+  const std::string left = Memory::Forget(all, gpu);
+  Check(!Memory::Get(left, gpu, hd60) && !Memory::Get(left, gpu, hd24) && Memory::Get(left, other, hd60) == true,
+        "forgotten for one, kept for the other");
+  all = Memory::Put(Memory::Put(all, gpu, hd60, true), gpu, hd60, true);
+  Check(all.find("fedcba9876543210") == all.rfind("fedcba9876543210"), "said once: " + all);
+  for (const char* text : {"", " ", "x", "7:1:2:3:4", "7:1:2:3:4:", "7:1:2:3:4:*", "7:9:2:3:4:+", "7:1:0:3:4:+", "7:1:2:3:-4:+", "7:1:2:3:4:+x",
+                           "7:1:2:3:99999999999:+", ":::::", "7 :1:2:3:4:+", "fffffffffffffffff:1:2:3:4:+"})
+    Check(!Memory::Get(text, 7, {1, 1, 1, 1}) && Memory::Forget(text, 8).empty(), std::string("not well formed: '") + text + "'");
+  Check(Memory::Get("x 7:1:2:3:4:+ :", 7, {1, 2, 3, 4}) == true, "... and what is beside it still counts");
+  all.clear();
+  for (int n = 1; n <= 40; ++n)
+    all = Memory::Put(all, static_cast<uint64_t>(n), hd60, true);
+  Check(!Memory::Get(all, 40 - Memory::ENTRIES, hd60) && Memory::Get(all, 41 - Memory::ENTRIES, hd60) == true &&
+            Memory::Get(all, 40, hd60) == true,
+        "the oldest go");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -226,6 +429,8 @@ int main(int argc, char** argv)
   TestLevels();
   TestStretch(argc > 1 ? argv[1] : ".");
   TestMeter();
+  TestTrial();
+  TestMemory();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   std::printf("PICTURE-EXTRAS %s\n", g_failures ? "FAILED" : "PASSED");
   return g_failures ? 1 : 0;

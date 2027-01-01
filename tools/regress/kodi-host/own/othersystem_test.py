@@ -7,7 +7,9 @@ one of boot/bootnext_test.py). Checked: the systems that it offers and which of 
 the request or the BootNext that it leaves, that the restart which follows does not take the choice back, and each way
 in which it must say no. (3.0) Also when Kodi asks which system to use at its start ("Ask which system when Hades
 starts"): once in each start of the PC, not after a restart asked from this system, and what the notes that this takes
-leave behind. Then the tests of HadesBootState.cpp of the tree, and that they notice each of 18 changes of it.
+leave behind. (3.1) A note counts for the start that follows at once, by the clock of the PC, and not once another system
+ran; and "Start Hades again after a shutdown". Then the tests of HadesBootState.cpp of the tree, and that they notice
+each of 24 changes of it.
 
 usage: othersystem_test.py <Kodi tree> <hades-bootnext> <boot/bootnext_test.py> <busybox> <googletest, built> <work>
 """
@@ -56,7 +58,9 @@ int main(int argc, char** argv)
     std::printf("prepared %d\\n", SetWindowsForNextStart());
   else if (!word.empty() && word != "none")
     std::printf("prepared %d\\n", PrepareOtherSystem(systems.at(std::atoi(argv[1]))));
-  if (argc > 2)
+  if (argc > 2 && std::string(argv[2]) == "shutdown")
+    KeepThisStartForShutdown();
+  else if (argc > 2)
     KeepThisStartForReboot(std::string(argv[2]) == "noted");
 }
 """
@@ -82,6 +86,16 @@ MUTATIONS = [
     ("K17", "  if (restarted)\n    return StartQuestion::RESTARTED;\n", ""),
     ("K18", "return OffersWindows(state) || OffersOthers(state) ? StartQuestion::ASK : StartQuestion::NO_OTHER;",
      "return OffersOthers(state) ? StartQuestion::ASK : StartQuestion::NO_OTHER;"),
+    ("K19", "  if (!noted || !clock || !awake)\n    return true;", "  if (!noted || !clock || !awake)\n    return false;"),
+    ("K20", "*clock - *awake - *noted", "*clock - *noted"),
+    ("K21", "away >= -60 && ", ""),
+    ("K22", "away <= 600", "away <= 3600"),
+    ("K23", 'start + "is this system once more', 'start + "is another system'),
+    ("K24", 'return start + "was chosen already (BootNext="', 'return start + "is this system already (BootNext="'),
+    ("K25", "if (!state.uefi || !IsEntryNumber(state.current) || !IsEntryNumber(state.next))\n    return std::nullopt;",
+     "if (!state.uefi)\n    return std::nullopt;"),
+    ("K26", "|| (comesBack && state.writable)", "|| comesBack"),
+    ("K27", "state.current == state.next || ", ""),
 ]
 ENV = {"PATH": str(WORK / "bin"), "LC_ALL": "C", "TMPDIR": str(WORK / "tmp"), "HADES_EFIVARS": str(WORK / "vars"),
        "HADES_BOOTNEXT_STATE": str(WORK / "state"), "HADES_SEAL": str(WORK / "seal"),
@@ -109,7 +123,9 @@ def build():
     for old, new in (('"/run/hades-bootnext"', '"%s/state"' % WORK),
                      ('HELPER = "/usr/lib/libreelec/hades-bootnext"', 'HELPER = "%s/script"' % WORK),
                      ('"/bin/sh /usr/lib/libreelec/hades-bootnext windows 2>&1"', '"%s/bin/sh %s/script windows 2>&1"' % (WORK, WORK)),
-                     ("/usr/lib/libreelec/hades-bootnext again", "%s/script again" % WORK),
+                     ("/usr/lib/libreelec/hades-bootnext again --keep-chosen", "%s/script again --keep-chosen" % WORK),
+                     ("/usr/lib/libreelec/hades-bootnext again --shut-down", "%s/script again --shut-down" % WORK),
+                     ('"/sys/class/rtc/rtc0/since_epoch"', '"%s/clock"' % WORK), ('"/proc/uptime"', '"%s/awake"' % WORK),
                      ('"/run/hades-kodi-started"', '"%s/run.d/started"' % WORK),
                      ('"/storage/.cache/hades-restarted"', '"%s/cache/restarted"' % WORK),
                      ('("/bin/sh " + ', '("%s/bin/sh " + ' % WORK)):
@@ -201,9 +217,15 @@ def contract():
 
 def question():
     """when Kodi asks which system to use: a start of the PC is run.d/ empty, and cache/ is what it keeps"""
-    def power_on():
+    def power_on(after=40, awake=15):
+        """the PC starts, that many seconds after it was last on, and Kodi so many after the kernel"""
+        nonlocal now
         shutil.rmtree(WORK / "run.d", ignore_errors=True)
         (WORK / "run.d").mkdir()
+        now += after + awake
+        (WORK / "clock").write_text("%d\n" % now)
+        (WORK / "awake").write_text("%d.37 100.00\n" % awake)
+    now = 1798588800
     (WORK / "cache").mkdir()
     note = WORK / "cache/restarted"
     start(F["SEALED"])
@@ -212,7 +234,8 @@ def question():
     check(out[-1] == "asks 1" and "is asked at this start" in log, "on: the first start of Kodi asks", out, log)
     out, log = kodi("ask", "noted")
     check(out[-1] == "asks 0" and "only Kodi was restarted" in log, "Kodi restarted: not asked again", out, log)
-    check(note.is_file() and next_start() == 3, "Reboot: it comes back to this system, and leaves its note", log)
+    check(note.is_file() and next_start() == 3 and note.read_text() == "%d\n" % now,
+          "Reboot: it comes back to this system, and leaves its note with the time", log)
     power_on()
     out, log = kodi("ask")
     check(out[-1] == "asks 0" and "asked from this system" in log and not note.exists(),
@@ -220,6 +243,40 @@ def question():
     power_on()
     out, log = kodi("ask")
     check(out[-1] == "asks 1", "and the one after that asks", out, log)
+
+    for text, wait in (("another system ran for an evening", 14400), ("another system set the clock back", -3600)):
+        kodi("none", "noted")
+        power_on(wait)
+        out, log = kodi("ask")
+        check(out[-1] == "asks 1" and "did not come straight back" in log and not note.exists(),
+              "a restart that ended elsewhere, %s: this start asks, and the note is used up" % text, out, log)
+    kodi("none", "noted")
+    power_on(45, 1800)
+    check(kodi("ask")[0][-1] == "asks 0", "a start of Kodi half an hour after that of the PC is still that of the restart")
+    note.write_text("")
+    power_on(14400)
+    check(kodi("ask")[0][-1] == "asks 0" and not note.exists(), "a note of 3.0, without its time, counts as it did there")
+    (WORK / "clock").unlink()
+    out, log = kodi("none", "noted")
+    check(note.is_file() and not note.read_text(), "a PC whose clock cannot be read: a note without its time", log)
+    power_on(14400)
+    check(kodi("ask")[0][-1] == "asks 0", "which counts too")
+
+    start(F["SEALED"])
+    out, log = kodi("none", "shutdown")
+    check(next_start() == 3 and not note.exists() and "is this system once more: BootNext=0003" in log,
+          "a shutdown with the option: this system starts once more, and no note", out, log, next_start())
+    power_on(50000)
+    check(kodi("ask")[0][-1] == "asks 1", "and that start asks")
+    start(F["SEALED_STEAM"])
+    out, log = kodi("0", "shutdown")
+    check(next_start() == 1 and "chosen already (BootNext=0001)" in log, "a shutdown after another system was chosen: it stays",
+          out, log, next_start())
+    start(F["SEALED"])
+    (WORK / "script").rename(WORK / "gone")
+    out, log = kodi("none", "shutdown")
+    check(next_start() is None and "BootNext could not be set" in log, "a shutdown without the helper goes on", out, log)
+    (WORK / "gone").rename(WORK / "script")
 
     start(F["SEALED_STEAM"])
     out, log = kodi("0", "noted")
@@ -234,7 +291,8 @@ def question():
     power_on()
     start(F["SEALED"])
     out, log = kodi("quiet", "plain")
-    check(out[-1] == "asks 0" and "asked" not in log and not note.exists(), "off: not asked, and nothing kept or said", out, log)
+    check(out[-1] == "asks 0" and "'Ask which system to use at startup' is off" in log and not note.exists(),
+          "off: not asked, which the log says, and nothing kept", out, log)
     out, log = kodi("ask")
     check(out[-1] == "asks 0", "turned on while Hades runs: a restart of Kodi does not ask", out, log)
     note.touch()

@@ -7,7 +7,7 @@
 // tree under test.
 //
 // Where the GUI is composited over the video (HDR10 or HLG passed through), Kodi draws the GUI into an FBO
-// (CWinSystemGbmGLESContext::BeginGuiComposite() clears it at the start of a frame after one in which the GUI drew
+// (CWinSystemGbmGLESContext::GuiPassDraws() clears it when the GUI draws in a frame after one in which the GUI drew
 // something: m_guiFboClean), the GUI pass of each eye into it (CApplication::Render(), the eye's viewport and scissor
 // box set by CGraphicContext::SetStereoView()), the window's buffer cleared (EndGuiComposite()), the video in each eye
 // after it (RenderEx()), and the FBO composited over the whole buffer (CompositeGui()), only in a frame in which the GUI
@@ -27,7 +27,7 @@
 //
 // Built with -DOLD_RULE, the FBO is cleared as before the fix (glClear under the viewport and scissor box that the
 // frame before left), which must fail. Without 3D (an HDR video in 2D) the frames of both ways are the same bytes. And
-// the caller in the tree: BeginGuiComposite() clears the FBO with ClearWhole() (KODI_TREE).
+// the callers in the tree: BeginGuiComposite() and GuiPassDraws() clear the FBO with ClearWhole() (KODI_TREE).
 // Prints "ok:"/"FAIL:" lines and "<n> failed".
 #include "rendering/StereoViews.h"
 #include "windowing/gbm/StereoGap.h"
@@ -494,10 +494,16 @@ static void Caller()
   const std::string gles = Read(std::string(KODI_TREE) + "/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
   const std::string begin =
       NoSpace(Body(gles, "bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)"));
-  check(!begin.empty() && Count(begin, "ClearWhole(width,height,0.0f,0.0f,0.0f,0.0f);") == 2 &&
-            Count(begin, "glClear(") == 0 && Count(begin, "intwidth=m_nWidth;intheight=m_nHeight;") == 1,
-        "BeginGuiComposite(): both clears of the GUI's FBO (of a frame, and of an FBO made in a frame whose GUI pass "
-        "is left out) over all of it (ClearWhole() of the FBO's size), none under the box the frame before left",
+  const std::string draws = NoSpace(Body(gles, "bool CWinSystemGbmGLESContext::GuiPassDraws()"));
+  check(!begin.empty() && Count(begin, "ClearWhole(width,height,0.0f,0.0f,0.0f,0.0f);") == 1 &&
+            Count(draws, "ClearWhole(m_guiFboWidth,m_guiFboHeight,0.0f,0.0f,0.0f,0.0f);") == 1 &&
+            Count(draws, "glClear(") == 0 &&
+            Count(begin, "glClear(") == 1 && Count(begin, "intwidth=m_nWidth;intheight=m_nHeight;") == 1 &&
+            Count(begin, "if(!part.IsEmpty()){m_guiPart=part;SetScissors(part);glClearColor(0.0f,0.0f,0.0f,0.0f);"
+                         "glClear(GL_COLOR_BUFFER_BIT);ResetScissors();}") == 1,
+        "BeginGuiComposite() and GuiPassDraws(): both clears of the GUI's FBO (of one that is made, and of a pass that "
+        "draws) over all of it (ClearWhole() of the FBO's size), and that of the one part which is drawn again under "
+        "its own box: none under the box the frame before left",
         std::to_string(Count(begin, "ClearWhole(")) + " ClearWhole(), " + std::to_string(Count(begin, "glClear(")) +
             " glClear()");
   const std::string full =

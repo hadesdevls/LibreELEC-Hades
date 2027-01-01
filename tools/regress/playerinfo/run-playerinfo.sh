@@ -123,6 +123,11 @@ stage_pocheck() {
 stage_picheck() {
   setup
   local L=$RG_W/logs/pi-check.log v M n
+  # Check live and file rates together, with a binary substitution at each display site.
+  L=$RG_W/logs/bitrate.log
+  rg_log "$L" $RG_PY "$HERE/bitrate_check.py" "$K"
+  v=$(rg_pass "$L" '^BITRATES PASSED: 7 decimal conversions, 7 binary substitutions rejected$')
+  rg_item bitrate-units "$(rg_say "$v")" "$(rg_rest "$v")"
   # make-playerinfo.py --check: system/hades is what it makes from Estuary's files (it reads the tree, writes nothing)
   L=$RG_W/logs/make-playerinfo.log
   rg_log "$L" bash -c 'cd "$1" && exec '"$RG_PY"' tools/hades-playerinfo/make-playerinfo.py --check' _ "$K"
@@ -510,6 +515,9 @@ stage_settings() {
   # (2.0: the strings of Hades from 64000 on; those of Dolby Vision mapped to a display, 64100 to 64199)
   st_mutant unmapped-2.0 xbmc/settings/dialogs/GUIDialogSettingsBase.cpp "t = t.replace('if (labelId >= 64100 && labelId <= 64199)', 'if (labelId >= 64100 && labelId <= 64099)', 1)" \
     "a copy where the strings of the curve, the black lift and brighter than mastered of Dolby Vision are not mapped to Estuary"
+  # (3.1: a group with a condition that Kodi does not read there, so it shows on every PC)
+  st_mutant group-shown $X "t = t.replace('<requirement>HAS_LIGHT_BAR</requirement>', '<visible><condition>HAS_LIGHT_BAR</condition></visible>', 1)" \
+    "a copy where the group of the light bar hides itself with an element that Kodi does not read in a group"
   # (2.0: the reset of Hades; a setting of Hades in neither of its lists)
   st_mutant reset-list xbmc/settings/DisplaySettings.cpp "t = t.replace('    \"videoscreen.hadestwopictures\",\n', '', 1)" \
     "a copy where Two pictures is in neither list of Reset the settings of LibreELEC Hades"

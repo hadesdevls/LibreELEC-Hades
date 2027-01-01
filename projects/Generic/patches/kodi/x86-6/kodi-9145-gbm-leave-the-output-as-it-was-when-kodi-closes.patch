@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:39:49 +0000
+Subject: [PATCH] GBM: leave the output as it was when Kodi closes
+
+The kernel keeps what Kodi set on an output, so a program started after
+Kodi sent its HDR at 8 bits. When Kodi quits, the color depth, the pixel
+format and the range go back to what was found, and HDR and wide color
+are turned off. A restart of Kodi or a shutdown of the PC does not do
+this.
+---
+ xbmc/application/Application.h       |  2 +
+ xbmc/windowing/gbm/OutputGivenBack.h | 62 ++++++++++++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp  | 50 ++++++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.h    | 12 ++++++
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp | 14 +++++++
+ xbmc/windowing/gbm/drm/DRMAtomic.h   |  4 ++
+ 6 files changed, 144 insertions(+)
+ create mode 100644 xbmc/windowing/gbm/OutputGivenBack.h
+
+diff --git a/xbmc/application/Application.h b/xbmc/application/Application.h
+index 9f23b2622b5a8eabda2e7233b63838b4835e1aa1..e03017163999ed93ab6a12966ffacbd476fd06eb 100644
+--- a/xbmc/application/Application.h
++++ b/xbmc/application/Application.h
+@@ -128,6 +128,8 @@ public:
+   bool IsInitialized() const { return !m_bInitializing; }
+   void DoneInitializing() { m_bInitializing = false; }
+   bool IsStopping() const { return m_bStop; }
++  //! Hades: why it ends (EXITCODE_*), once it does
++  int GetExitCode() const { return m_ExitCode; }
+ 
+   bool CreateGUI();
+   bool InitWindow(RESOLUTION res = RES_INVALID);
+diff --git a/xbmc/windowing/gbm/OutputGivenBack.h b/xbmc/windowing/gbm/OutputGivenBack.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c76e9268a6b6fa9c00b26b80e233202f038f185
+--- /dev/null
++++ b/xbmc/windowing/gbm/OutputGivenBack.h
+@@ -0,0 +1,62 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <functional>
++#include <map>
++#include <optional>
++#include <string>
++
++namespace KODI::WINDOWING::GBM
++{
++/*!
++ * \brief Hades: what Kodi set of an output goes back when Kodi leaves it to another program
++ *
++ * The kernel keeps these properties of a connector after the program that set them, and the next one
++ * finds them: a game or an application that is started with Kodi stopped (Flatpak, Moonlight, a
++ * console of games) had its HDR at 8 bits after an SDR menu of Kodi at 8 bits (LinkDepth.h), or in
++ * the pixel format and the range that Kodi's user chose. Nothing of DRM is here, for the tests.
++ */
++namespace GIVEN_BACK
++{
++using Values = std::map<std::string, uint64_t, std::less<>>;
++
++inline constexpr std::array<const char*, 5> PROPERTIES{"max bpc", "color format", "Broadcast RGB",
++                                                       "Colorspace", "HDR_OUTPUT_METADATA"};
++
++/*!
++ * \brief The values to set as Kodi ends
++ * \param found what the connector had when Kodi took it
++ * \param now what it has
++ * \param top the depth that the kernel gives the connector, where it is known: that one, and not the
++ *        one that another program left before Kodi (LinkDepthOutput::defaultsToMaximum)
++ */
++inline Values Changes(const Values& found, const Values& now, std::optional<uint64_t> top)
++{
++  Values changes;
++  for (const auto& [name, value] : now)
++  {
++    std::optional<uint64_t> back;
++    // (no HDR, and the driver's own colours: what was found of them is of a program that ended, and
++    // the number of its metadata can be another thing's by now)
++    if (name == "HDR_OUTPUT_METADATA" || name == "Colorspace")
++      back = 0;
++    else if (name == "max bpc" && top)
++      back = top;
++    else if (const auto it = found.find(name); it != found.end())
++      back = it->second;
++    if (back && *back != value)
++      changes.emplace(name, *back);
++  }
++  return changes;
++}
++} // namespace GIVEN_BACK
++} // namespace KODI::WINDOWING::GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 961f0a07794ec5357bae6df3b2ee5c0f9dbd5fd8..44280bded7cae6977e31ad075a3d9b642a54e8c2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -377,6 +377,7 @@ bool CWinSystemGbm::InitWindowSystem()
+   if (connector)
+   {
+     ReadLinkDepthOutput(*connector);
++    NoteFoundOutput(*connector);
+     ReadOutputFormat(*connector);
+   }
+   // Hades: ... and whether it can carry Dolby Vision through the converter of its board
+@@ -518,10 +519,58 @@ bool CWinSystemGbm::DestroyWindowSystem()
+   // not outlive Kodi. Left there, it is sent with whatever shows a picture next, and the next
+   // Kodi finds the property taken until its first modeset has cleared it.
+   ReleaseStereoInfoFrame();
++  GiveOutputsBack();
+ 
+   return true;
+ }
+ 
++void CWinSystemGbm::NoteFoundOutput(CDRMConnector& connector)
++{
++  const auto [found, isNew] = m_outputsFound.try_emplace(connector.GetName());
++  if (!isNew)
++    return;
++  for (const char* name : GIVEN_BACK::PROPERTIES)
++  {
++    if (const auto value = connector.ReadPropertyValue(name))
++      found->second.values.emplace(name, *value);
++  }
++  if (m_linkDepth.defaultsToMaximum)
++    found->second.top = m_linkDepth.maximum;
++}
++
++void CWinSystemGbm::GiveOutputsBack()
++{
++  // (a new Kodi, or a PC that goes off, does not need it, and it can be a change of mode more)
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  if (!drm || g_application.GetExitCode() != EXITCODE_QUIT)
++    return;
++  for (const auto& connector : drm->GetConnectors())
++  {
++    const auto found = m_outputsFound.find(connector->GetName());
++    if (found == m_outputsFound.end())
++      continue;
++    GIVEN_BACK::Values now;
++    for (const char* name : GIVEN_BACK::PROPERTIES)
++    {
++      if (const auto value = connector->ReadPropertyValue(name))
++        now.emplace(name, *value);
++    }
++    const GIVEN_BACK::Values changes =
++        GIVEN_BACK::Changes(found->second.values, now, found->second.top);
++    if (changes.empty())
++      continue;
++    std::string told;
++    for (const auto& [name, value] : changes)
++      told += fmt::format("{}\"{}\" {} (it had {})", told.empty() ? "" : ", ", name, value,
++                          now[name]);
++    const int error = drm->GiveBack(*connector, changes);
++    CLog::Log(error ? LOGWARNING : LOGINFO, "Output state: {} for what shows a picture next: {}{}",
++              connector->GetName(), told,
++              error ? fmt::format(", which the driver refused ({})", strerror(error)) : "");
++  }
++  m_outputsFound.clear();
++}
++
+ void CWinSystemGbm::UpdateResolutions()
+ {
+   MakeResolutions(nullptr);
+@@ -6621,6 +6670,7 @@ void CWinSystemGbm::AdoptOutput()
+   m_hdrDepthChoice = connector->SupportsProperty("NV_OUTPUT_BPC") &&
+                      connector->GetRangePropertyLimits("max bpc");
+   ReadLinkDepthOutput(*connector);
++  NoteFoundOutput(*connector);
+   ReadOutputFormat(*connector);
+   ReadDVConverterOutput(*connector);
+   m_bootOptions.Read(*connector);
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index f9095f36e5c018f4fd5a6f3a41428b1ce7894321..909d228dadc1da9b4ab5b88cfa43134fb2140faa 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -20,6 +20,7 @@
+ #include "DVRefusedRun.h"
+ #include "LinkDepth.h"
+ #include "OutputFormat.h"
++#include "OutputGivenBack.h"
+ #include "ResolutionInPlace.h"
+ #include "RgbRange.h"
+ #include "VideoLayerBridge.h"
+@@ -1478,6 +1479,17 @@ protected:
+   std::string m_deepLockKey;
+   uint64_t m_deepLockBpc{0};
+   void ReadLinkDepthOutput(CDRMConnector& connector);
++  //! Hades: what each output that Kodi took had of the properties that Kodi sets, by the name of
++  //! its connector, and the depth that the kernel gives it (OutputGivenBack.h)
++  struct FoundOutput
++  {
++    KODI::WINDOWING::GBM::GIVEN_BACK::Values values;
++    std::optional<uint64_t> top;
++  };
++  std::map<std::string, FoundOutput> m_outputsFound;
++  void NoteFoundOutput(CDRMConnector& connector);
++  //! ... and gives it back as Kodi ends for another program to have the display
++  void GiveOutputsBack();
+   //! Hades: what a program that had the display before Kodi left on its CRTC (ForeignOutputState.h)
+   void ClearForeignOutputState(CDRMAtomic& drm);
+   //! The depth of the link for content, added to the request being built where it changes
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index 586f07bd5893f412506c87cc80b32e9116ba78b8..bdd676d0bfc4e0d6fe44e0bbea9b800655c60f8f 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -108,6 +108,20 @@ CDRMAtomic::PropertyTest CDRMAtomic::TestConnectorProperties(
+              : PropertyTest::REFUSED;
+ }
+ 
++int CDRMAtomic::GiveBack(CDRMConnector& connector,
++                         const std::map<std::string, uint64_t, std::less<>>& values)
++{
++  CDRMAtomicRequest request;
++  for (const auto& [name, value] : values)
++  {
++    if (!request.AddProperty(&connector, name.c_str(), value))
++      return EINVAL;
++  }
++  return drmModeAtomicCommit(m_fd, request.Get(), DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0
++             ? 0
++             : errno;
++}
++
+ void CDRMAtomic::LogDVFailure(const char* stage, int error)
+ {
+   const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index bf56bde33b2acf8e6739ab172bef8e157cf1c61f..ddcff0cf09493aac79150a42b0a6d80d77873c87 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -224,6 +224,10 @@ public:
+   //! Hades: the same, for several properties of the connector in one TEST_ONLY commit
+   PropertyTest TestConnectorProperties(
+       const std::vector<std::pair<const char*, uint64_t>>& properties);
++  //! Hades: values of a connector that go back as Kodi ends (OutputGivenBack.h), in one request of
++  //! its own and with it done when this returns. \return 0, or the errno of the driver
++  int GiveBack(CDRMConnector& connector, const std::map<std::string, uint64_t, std::less<>>& values);
++  using CDRMUtils::GetConnectors;
+ 
+   /*!
+    * \brief Hades: whether the driver would take a move to another output of the device

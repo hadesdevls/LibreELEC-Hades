@@ -7,7 +7,7 @@
 # nvidia-modeset has the parameter hades_avi_underscan, reset with the settings of Hades; the window system listens
 # to it and marks it to be looked at, as it is at its start; PresentRender() looks at it after the other looks at the
 # output, a moment after the first frame, writes the parameter from the setting through Decide(), and turns the
-# output off and on only for Act::WRITE_AND_SET_AGAIN, its answer taken as an echo first; the label and help in
+# output off and on only for Act::WRITE_AND_SET_AGAIN, only a confirmed OFF starts the echo window; the label and help in
 # English, and in Estuary in English and in Spanish of Spain, Argentina and Mexico.
 # Prints FAIL lines and AVIUNDERSCAN-SRC PASSED or FAILED (n) last.
 import os
@@ -110,12 +110,17 @@ wr = lf.find('if (act == AVI_UNDERSCAN::Act::WRITE)\n')
 need(n >= 0 and w > n and wr > w, 'nothing written where the decision is nothing; written before anything else')
 tail = lf[wr:]
 ret = tail.find('    return;\n  }\n')
-echo = tail.find('  m_relinkDone = true;\n  m_relinkAt = now;\n')
-hide = tail.find('  Hide();\n')
-show = tail.find('  Show(true);\n')
-need(ret >= 0 and echo > ret and hide > echo and show > hide,
-     'the output turned off and on only after Act::WRITE returned, its answer taken as an echo first')
-need(lf.count('Hide();') == 1 and lf.count('Show(true);') == 1, 'the output turned off and on once')
+# (3.1) the off and on itself is one function for all that ask for it
+again = body(gc, 'void CWinSystemGbmGLESContext::SetOutputUpAgain(')
+echo = again.find('  RelinkOffResult(off);\n')
+confirmed = again.find('drm->GetCrtc()->ReadPropertyValue("ACTIVE") == 0;')
+hide = again.find('  Hide();\n')
+show = again.find('  Show(true);\n')
+need(0 <= ret < tail.find('  SetOutputUpAgain(') and 0 <= hide < confirmed < echo < show and
+     'm_relinkDone' not in tail + again,
+     'the output turned off and on only after Act::WRITE returned, only a confirmed OFF starts the echo window')
+need(lf.count('SetOutputUpAgain(') == 1 and 'Hide();' not in lf and 'Show(true);' not in lf and
+     again.count('Hide();') == 1 and again.count('Show(true);') == 1, 'the output turned off and on once')
 
 # ---- the strings
 core = read('addons/resource.language.en_gb/resources/strings.po')

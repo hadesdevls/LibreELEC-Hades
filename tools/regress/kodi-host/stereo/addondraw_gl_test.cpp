@@ -328,11 +328,11 @@ int main()
   const std::string ctxH = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.h");
   check(ctxH.find("  void CaptureStateBlock() override;\n  void ApplyStateBlock() override;") != std::string::npos &&
             ctxSrc.find("  CRenderSystemGLES::CaptureStateBlock();\n") != std::string::npos &&
-            ctxSrc.find("  m_addonDraw.Begin(m_guiFboDrawing, KODI::RENDERING::OutputFramebuffer(), m_nWidth, "
-                        "m_nHeight);") != std::string::npos,
+            ctxSrc.find("  m_addonDraw.Begin(m_guiFboDrawing || m_menusDrawing, "
+                        "KODI::RENDERING::OutputFramebuffer(), m_nWidth, m_nHeight);") != std::string::npos,
         "CaptureStateBlock(): CAddonDraw::Begin() in the GUI pass into the FBO, after Kodi's own");
-  const size_t end = ctxSrc.find("      m_addonDraw.End(m_guiFboDrawing, KODI::RENDERING::OutputFramebuffer(), m_nWidth, "
-                                 "m_nHeight);");
+  const size_t end = ctxSrc.find("      m_addonDraw.End(m_guiFboDrawing || m_menusDrawing, "
+                                 "KODI::RENDERING::OutputFramebuffer(), m_nWidth, m_nHeight);");
   const size_t count = ctxSrc.find("  if (done != Done::NONE)\n    ++m_GUIElementCount;");
   const size_t base = ctxSrc.find("  CRenderSystemGLES::ApplyStateBlock();\n}");
   check(end != std::string::npos && count != std::string::npos && base != std::string::npos && end < count &&

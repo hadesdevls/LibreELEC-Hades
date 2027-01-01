@@ -24,6 +24,8 @@
 //     grey's Cb and Cr at their middle from R = G = B;
 //   - the ramp as Dolby Vision Low-Latency to the same display (packed as YCbCr 4:2:2 at 12 bits with no metadata,
 //     dvbridge_gl_pack_no_metadata() through dvbridge_render_pack()): every chroma sample 2048, exactly;
+//   - the Low-Latency test pattern at display limits near a rounding boundary: exact luma codes
+//     at all 3840 columns, no reversal and neutral chroma throughout.
 //   - the ramp as native Dolby Vision (the converted transport, dvbridge_render_pack()): every chroma sample 2048,
 //     exactly, past the pixels whose least significant chroma bit carries the metadata (the first 16 rows);
 //   - the ramp for displays of several peaks with a black of their own (the black level lift of BT.2390), as
@@ -304,6 +306,37 @@ static void CheckLift(const char* what, const double* plain, const double* lifte
   Check(!off, line);
 }
 
+// A row of the second quarter of the Low-Latency pattern, after the display black and peak
+// and the 12-bit packing. The reference comes directly from the luminances and the column.
+static int PatternRow(GLuint fb, uint8_t* pixels, double peak, double black)
+{
+  glBindFramebuffer(GL_FRAMEBUFFER, fb);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadPixels(0, H - 1 - 800, W, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (glGetError() != GL_NO_ERROR)
+    return 0;
+
+  const double top = pq_of(peak), bottom = black ? pq_of(black) : 0.0;
+  const double power = bottom ? fmin(4.0, top / bottom) : 4.0;
+  int previous = 0;
+  for (int x = 0; x < W; ++x)
+  {
+    const uint8_t* p = pixels + 4 * x;
+    const int y = (p[1] << 4) | (p[2] & 15);
+    const int c = (p[0] << 4) | (p[2] >> 4);
+    const double level = (double)x / (W - 1);
+    const int want = (int)lround(256.0 + 3504.0 * (top * level + bottom * pow(1.0 - level, power)));
+    if (c != 2048 || y < previous || y != want)
+    {
+      printf("pattern x %d: Y %d, expected %d, previous %d, chroma %d\n", x, y, want, previous, c);
+      return 0;
+    }
+    previous = y;
+  }
+  return 1;
+}
+
 static struct dvbridge_hdr10_mapping Display(void)
 {
   struct dvbridge_hdr10_mapping m;
@@ -566,6 +599,32 @@ int main(int argc, char** argv)
       }
       dvbridge_renderer_destroy(r);
     }
+  }
+
+  // The first four displays put the peak or black on the wrong side of a half code in single
+  // precision. Rescaling the whole ramp to fix its limits shifts interior samples in the next two.
+  // Also check a black above a quarter of the peak in PQ, which uses a power below four.
+  static const struct
+  {
+    float peak, black;
+  } LIMITS[] = {{440, 0}, {3430, 0}, {1000, 0.283f}, {1000, 0.4485f}, {50, 0.05f}, {1260, 0.005f}, {40, 0.5f}};
+  for (size_t i = 0; i < sizeof(LIMITS) / sizeof(*LIMITS) && packer; ++i)
+  {
+    struct dvbridge_hdr10_mapping m = Display();
+    m.trims = false;
+    m.peak = LIMITS[i].peak;
+    m.black = LIMITS[i].black;
+    struct dvbridge_renderer* r = dvbridge_renderer_create(g_gl->gpu, g_log);
+    int ok = r && dvbridge_render_set_low_latency(r, &m);
+    if (ok)
+      dvbridge_render_set_ll_pattern(r, true);
+    ok = ok && dvbridge_render_rgb(r, &g_frame.frame, metas[0], sizes[0], 0.0, NAN, geometry) &&
+         dvbridge_render_pack(r, packer, packFb, W, H, true, DVBRIDGE_COVER_NONE) &&
+         PatternRow(packFb, buf, m.peak, m.black);
+    snprintf(what, sizeof what, "Low-Latency pattern, peak %.0f cd/m2, black %.4f, exact luma at every column",
+             m.peak, m.black);
+    Check(ok, what);
+    dvbridge_renderer_destroy(r);
   }
 
   // the display's black: Low-Latency and HDR10 adjusted to it, each against the same display with none

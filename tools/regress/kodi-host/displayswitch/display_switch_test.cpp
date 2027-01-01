@@ -227,8 +227,8 @@ static void Whole(const Strings& strings)
   Frames();
   Check(g_pc.output == 2 && Log() == "moves to HDMI-A-2", "the menus go to the projector: " + Log());
   Check(CGUIDialogYesNo::asked ==
-            std::vector<std::string>{"The picture is on EPSON PJ now. Do you see it well? Without an answer it goes "
-                                     "back to LG TV SSCR2 in 60 seconds."},
+            std::vector<std::string>{"The picture is now on EPSON PJ. Does it look right? Without an answer, it "
+                                     "returns to LG TV SSCR2 in 60 seconds."},
         "asked once, with the names of the displays");
   Check(Gbm().m_monitorSetting == "HDMI-A-2 (nvidia-drm)" && Gbm().m_displayWatch->asked == Gbm().m_monitorSetting,
         "what follows the displays keeps Kodi there");
@@ -330,7 +330,7 @@ static void Whole(const Strings& strings)
     Check(reopened(f) && g_pc.output == 0 && g_pc.video && Gbm().m_monitorSetting == "HDMI-A-1" &&
               Gbm().m_displayWatch->asked.empty(),
           "refused: the film opens where it was");
-    Check(Told() == "EPSON PJ did not take the picture. It stays on LG TV SSCR2.",
+    Check(Told() == "EPSON PJ did not accept the picture. It stays on LG TV SSCR2.",
           "... and it is said: " + Told());
   }
   // ... the way back too: a start of Kodi

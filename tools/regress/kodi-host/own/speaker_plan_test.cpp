@@ -187,6 +187,13 @@ int main(int argc, char** argv)
   Check(Join(DeclaredOf(denon)) == "BC BL BR FC FL FR LFE SL SR" && SP::LayoutName(DeclaredOf(denon)) == "8.1",
         "Denon (5f 00 00, CTA-861-D): RL/RR the surrounds, RLC/RRC the backs, and the back centre",
         Join(DeclaredOf(denon)));
+  const SP::Places rearCenter{"BC", "BL", "BR", "FC", "FL", "FR", "LFE", "SL", "SR"};
+  Check(SP::PositionNames(rearCenter) == "FL FR FC LFE SL SR BL BR BC",
+        "5f 00 00 declares positions, not nine simultaneous channels");
+  const SP::Places all = SP::Names(
+      "FL FR FC LFE FLOC FROC SL SR BL BR BC TFL TFR TFC TC TSL TSR TBL TBR TBC");
+  Check(SP::PositionNames({}).empty() && SP::Names(SP::PositionNames(all)) == all,
+        "name all declared places including heights, and none for an empty allocation");
   Check(Join(DeclaredOf(onkyo)) == "BL BR FC FL FR LFE SL SR" && SP::LayoutName(DeclaredOf(onkyo)) == "7.1",
         "Onkyo (4f 00 00): 7.1", Join(DeclaredOf(onkyo)));
   Check(!SP::AudioOfEdid(lgtv).allocation && DeclaredOf(lgtv).empty() && SP::AudioOfEdid(lgtv).read,
@@ -398,7 +405,7 @@ int main(int argc, char** argv)
   const std::string ae = ReadText(kodi + "/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp");
   const size_t change = ae.find("void CActiveAE::HandleDeviceCountChange(");
   const size_t said = ae.find("  PublishSoundOutputs();", change);
-  const size_t decision = ae.find("  if (!INTERNAL::ShouldReconfigure(decision))", change);
+  const size_t decision = ae.find("  if (!INTERNAL::ShouldReconfigure(decision) &&", change);
   Check(change != std::string::npos && said != std::string::npos && decision != std::string::npos && said < decision,
         "a listing of the outputs again is said, also where the sink stays as it is");
   Check(ReadText(kodi + "/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp").find("    info.m_eld.assign(eld, eld + dataLength);") !=
@@ -485,11 +492,26 @@ int main(int argc, char** argv)
             ctx.find("SP::Folded(inOrdered, outOrdered, matrix, SP::SWR_MATRIX_STRIDE, dropped);") != std::string::npos,
         "Kodi gives libswresample the whole block it writes (1.2.2: the layouts' channels alone, the heap corrupted)");
   Check(ctx.find("  const SP::Path path = !sound               ? SP::Path::NOT_KNOWN\n") != std::string::npos &&
-            ctx.find("SpeakerPlanInfo(info, speakers.lit, channels, audio.codecName, sound.ready);") !=
-                std::string::npos,
+            ctx.find("SpeakerPlanInfo(info, speakers.lit, channels, audio.codecName,\n"
+                     "                    sound.ready ? &sound.sink.m_channelLayout : nullptr);") != std::string::npos,
         "a video without a stream of sound: no speaker gets sound (the sink only plays silence)");
+  const auto planStart = ctx.find("void CWinSystemGbmGLESContext::SpeakerPlanInfo(");
+  const auto planEnd = ctx.find("\n}\n", planStart);
+  Check(planEnd != std::string::npos && ctx.find("GetCurrentSinkFormat(", planStart) >= planEnd &&
+            ctx.find("i < sound->Count();", planStart) < planEnd &&
+            ctx.find("CAEChannelInfo::GetChName((*sound)[i])", planStart) < planEnd,
+        "the speaker plan uses the same output as the channel count across track changes");
   Check(ctx.find("Player information: what the player said of the sound names no speaker") != std::string::npos,
         "the line of kodi.log of a sound that names no speaker stays");
+  Check(ctx.find("SP::PositionNames(*declared.places)") != std::string::npos &&
+            ctx.find("accepts up to {}, declared by") == std::string::npos,
+        "the set of speaker positions does not specify a maximum channel count");
+  const auto player = ReadText(kodi + "/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp");
+  Check(player.find("audioframe.format.m_dataFormat == AE_FMT_RAW\n"
+                    "          ? 0\n"
+                    "          : audioframe.source_bits.value_or(audioframe.bits_per_sample)") !=
+            std::string::npos,
+        "raw packets do not have a PCM sample depth, and those of a decoder are told by the stream");
   std::printf("%d checks, %d failed\n%s\n", checks, failed,
               failed ? "SPEAKER-PLAN FAILED" : "SPEAKER-PLAN PASSED");
   return failed ? 1 : 0;

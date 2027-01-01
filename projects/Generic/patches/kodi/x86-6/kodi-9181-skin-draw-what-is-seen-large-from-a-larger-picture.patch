@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:15:49 +0000
+Subject: [PATCH] Skin: draw what is seen large from a larger picture
+
+An icon of the skin or of Kodi that fills half of a 4K screen was drawn
+from its small picture. Where a larger one exists it is taken, by the
+size that it is shown at. A song without a cover shows a record.
+---
+ .../skin.estuary/xml/MusicVisualisation.xml   |  2 +-
+ addons/skin.estuary/xml/Variables.xml         |  4 ++
+ xbmc/guilib/GUITexture.cpp                    |  2 +-
+ xbmc/guilib/HadesLook.cpp                     | 36 ++++++++--
+ xbmc/guilib/HadesLook.h                       |  7 +-
+ xbmc/guilib/HadesStyle.h                      | 66 +++++++++++++++++++
+ 6 files changed, 105 insertions(+), 12 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/MusicVisualisation.xml b/addons/skin.estuary/xml/MusicVisualisation.xml
+index f5a62a5baf17b05622381f9da4aa4cc6f08bcba5..ce69b426dd8f21f8417a13a1af341fdcc513c20d 100644
+--- a/addons/skin.estuary/xml/MusicVisualisation.xml
++++ b/addons/skin.estuary/xml/MusicVisualisation.xml
+@@ -57,7 +57,7 @@
+ 				<height>400</height>
+ 				<fadetime>400</fadetime>
+ 				<aspectratio aligny="bottom">keep</aspectratio>
+-				<texture fallback="DefaultAlbumCover.png" border="2">$INFO[MusicPlayer.Cover]</texture>
++				<texture fallback="special://xbmc/media/nocover.png" border="2">$VAR[MusicPlayerCoverVar]</texture>
+ 				<bordertexture colordiffuse="border_alpha">colors/black.png</bordertexture>
+ 				<bordersize>4</bordersize>
+ 			</control>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 6769c000684b7773830ea84343316710f9f17bd3..34e4f5f5686b553b0295f63cb4fba8ec548e618c 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1908,4 +1908,8 @@
+ 		<value condition="Window.IsVisible(hadesnext) + String.IsEqual(Window(hadesnext).Property(hades.next.kind),intro)">946</value>
+ 		<value condition="Window.IsVisible(hadesnext)">818</value>
+ 	</variable>
++	<!-- Hades: for a song with no cover Kodi names DefaultAlbumCover.png, which is made for a list and is seen large here -->
++	<variable name="MusicPlayerCoverVar">
++		<value condition="!String.StartsWith(MusicPlayer.Cover,Default)">$INFO[MusicPlayer.Cover]</value>
++	</variable>
+ </includes>
+diff --git a/xbmc/guilib/GUITexture.cpp b/xbmc/guilib/GUITexture.cpp
+index 4a7df919453e29c9b46aec2eeeac583e76a88eaa..46348cec2e9af62b25a6e73a47f37b72c0107a83 100644
+--- a/xbmc/guilib/GUITexture.cpp
++++ b/xbmc/guilib/GUITexture.cpp
+@@ -209,7 +209,7 @@ bool CGUITexture::Process(unsigned int currentTime)
+ void CGUITexture::Resized(float side)
+ {
+   // (what grows with each frame, such as the bar of a film, keeps its shorter side)
+-  if (CHadesLook::BySize() && side != std::min(m_width, m_height))
++  if (CHadesLook::Active() && side != std::min(m_width, m_height))
+     m_pieceSeen = 0;
+ }
+ 
+diff --git a/xbmc/guilib/HadesLook.cpp b/xbmc/guilib/HadesLook.cpp
+index aea6b45519eb774bf3d55c083a20e875a229e9d2..232a0c230158793204b3c1d16756b52a632961c6 100644
+--- a/xbmc/guilib/HadesLook.cpp
++++ b/xbmc/guilib/HadesLook.cpp
+@@ -29,6 +29,8 @@
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
+ #include <utility>
+@@ -173,7 +175,7 @@ int Moved(int now, const std::string& wanted)
+ 
+ bool CHadesLook::s_active{false};
+ bool CHadesLook::s_text{false};
+-bool CHadesLook::s_round{false};
++float CHadesLook::s_fine{1};
+ uint32_t CHadesLook::s_colors{0};
+ uint32_t CHadesLook::s_pieces{1}; // (0 is what a picture has that never asked: GUITexture.h)
+ Motion CHadesLook::s_motion{HADES_STYLE::Motion::FULL};
+@@ -191,7 +193,6 @@ void CHadesLook::Start(const std::string& skin)
+   s_active = skin == SKIN;
+   s_motion = HADES_STYLE::Motion::FULL;
+   s_text = false;
+-  s_round = false;
+   m_style = {};
+   m_look = {};
+   m_own = false;
+@@ -206,7 +207,10 @@ void CHadesLook::Start(const std::string& skin)
+   s_read = false;
+   m_ready = false;
+   if (s_active)
++  {
++    Measure();
+     Read(true);
++  }
+   m_ready = true;
+   if (!s_active)
+     Announce({});
+@@ -217,7 +221,6 @@ void CHadesLook::Stop()
+   s_active = false;
+   s_motion = HADES_STYLE::Motion::FULL;
+   s_text = false;
+-  s_round = false;
+ }
+ 
+ void CHadesLook::Read(bool always)
+@@ -315,7 +318,6 @@ void CHadesLook::Apply(const Style& style)
+ {
+   const Style before = std::exchange(m_style, style);
+   s_motion = style.motion;
+-  s_round = style.shape == HADES_STYLE::Shape::ROUND;
+   if (HADES_STYLE::Drawn(before) != HADES_STYLE::Drawn(style) ||
+       HADES_STYLE::Unlit(before) != HADES_STYLE::Unlit(style) || before.shape != style.shape)
+     ++s_pieces;
+@@ -420,6 +422,12 @@ Piece CHadesLook::PieceOf(std::string_view file, float side) const
+ {
+   if (!s_active)
+     return {};
++  const auto larger = [pixels = side * s_fine](std::string_view name, Piece piece)
++  {
++    if (HADES_STYLE::SeenLarge(name, pixels))
++      piece.file = "large/" + (piece.file.empty() ? std::string(name) : piece.file);
++    return piece;
++  };
+   constexpr std::string_view FOLDER = "hades/";
+   constexpr std::string_view WHOLE = "special://skin/media/hades/";
+   constexpr std::string_view PICTURE = ".png";
+@@ -427,6 +435,8 @@ Piece CHadesLook::PieceOf(std::string_view file, float side) const
+     file.remove_prefix(WHOLE.size());
+   else if (file.starts_with(FOLDER))
+     file.remove_prefix(FOLDER.size());
++  else if ((file.starts_with("Default") || file.starts_with("Overlay")) && file.ends_with(PICTURE))
++    return larger(file.substr(0, file.size() - PICTURE.size()), {});
+   else
+     return {};
+   if (!file.ends_with(PICTURE))
+@@ -452,9 +462,9 @@ Piece CHadesLook::PieceOf(std::string_view file, float side) const
+     }
+     return piece;
+   }
+-  return HADES_STYLE::PieceOf(file, side, m_style.shape, m_tinted,
+-                              Drawn() != HADES_STYLE::Ground::LANDSCAPE,
+-                              HADES_STYLE::Unlit(m_style));
++  return larger(file, HADES_STYLE::PieceOf(file, side, m_style.shape, m_tinted,
++                                           Drawn() != HADES_STYLE::Ground::LANDSCAPE,
++                                           HADES_STYLE::Unlit(m_style)));
+ }
+ 
+ std::string CHadesLook::Drawing(HADES_STYLE::Ground ground) const
+@@ -486,10 +496,22 @@ CHadesLook::Told CHadesLook::Tell() const
+   return m_told;
+ }
+ 
++void CHadesLook::Measure()
++{
++  const auto windowing = CServiceBroker::GetWinSystem();
++  if (!windowing)
++    return;
++  const CGraphicContext& context = windowing->GetGfxContext();
++  const float fine = std::max(context.GetWidth() / 1920.0f, context.GetHeight() / 1080.0f);
++  if (std::exchange(s_fine, fine) != fine)
++    ++s_pieces;
++}
++
+ void CHadesLook::Frame(unsigned int now)
+ {
+   if (!s_active)
+     return;
++  Measure();
+   const bool theme = s_theme.exchange(false);
+   if (theme)
+     CServiceBroker::GetGUI()->GetColorManager().Load(
+diff --git a/xbmc/guilib/HadesLook.h b/xbmc/guilib/HadesLook.h
+index cc25028d8e2d1e5a82de0d0ddc33653ea805c9ef..1eab7270d41325dfc794f3de3da97688d9b4d924 100644
+--- a/xbmc/guilib/HadesLook.h
++++ b/xbmc/guilib/HadesLook.h
+@@ -48,8 +48,6 @@ public:
+     return s_motion == HADES_STYLE::Motion::NONE ? 0 : asked;
+   }
+   static bool LargeText() { return s_text; }
+-  //! How round a corner is depends on the size of what is drawn
+-  static bool BySize() { return s_round; }
+   static bool LargeCards() { return s_active && Get().m_style.cards; }
+ 
+   //! A skin was loaded, before its colours, its fonts and its windows are
+@@ -75,6 +73,7 @@ public:
+   std::optional<std::pair<std::string_view, KODI::UTILS::COLOR::Color>> ByValue(
+       KODI::UTILS::COLOR::Color color) const;
+ 
++  //! \param side the shorter side of what is drawn, in units of the skin
+   HADES_STYLE::Piece PieceOf(std::string_view file, float side) const;
+   //! The drawing of Estuary of this background, if it is one. THEME: of the one that there is
+   std::string Drawing(HADES_STYLE::Ground ground) const;
+@@ -120,12 +119,14 @@ private:
+   void Apply(const HADES_STYLE::Style& style);
+   void Recolor(const std::optional<HADES_PALETTE::Accent>& accent);
+   void Film(unsigned int now);
++  //! The display has more pixels, or fewer: what is seen large on it changes
++  static void Measure();
+   //! What the phones are told: where the colours are going, and not each step of the way
+   void Announce(const std::optional<HADES_PALETTE::Accent>& film);
+ 
+   static bool s_active;
+   static bool s_text;
+-  static bool s_round;
++  static float s_fine; //!< the pixels of the display that a unit of the skin has
+   static uint32_t s_colors;
+   static uint32_t s_pieces;
+   static HADES_STYLE::Motion s_motion;
+diff --git a/xbmc/guilib/HadesStyle.h b/xbmc/guilib/HadesStyle.h
+index d3df5cd46072e48506546ac972b508a178b9327b..23e4bd33222298f8a61a7eeefab2eacb4aade6ad 100644
+--- a/xbmc/guilib/HadesStyle.h
++++ b/xbmc/guilib/HadesStyle.h
+@@ -16,6 +16,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ 
+ /*!
+  * \brief How the user wants the Hades look to be: all of it in one value, that is saved, sent to the phones and shared
+@@ -358,4 +359,69 @@ inline Piece PieceOf(
+   }
+   return piece;
+ }
++
++/*!
++ * The pictures that are in media/hades/large too, for where they are seen larger than they are: the list of an album's
++ * songs has an icon of 24 units, and what stands for a cover that there is not, one of 160, which a display of 4K shows
++ * with 320 pixels. icons.py, shapes.py and large.py make them. In the order of their names
++ */
++inline constexpr float ICON_SIDE = 120; //!< in pixels
++inline constexpr std::array<std::string_view, 120> LARGE_ICONS{
++    "activity", "add", "addon-broken", "addon-file", "addon-file-held", "addon-official",
++    "addon-official-held", "addon-old", "addon-orphan", "addon-repository", "addon-repository-held",
++    "addons", "arrow", "back", "bell", "bolt", "bookmark", "calendar", "checkup", "collection",
++    "commentary", "default-stream", "disc", "discmenu", "dismiss", "dot", "drive", "eject",
++    "extras", "favorites", "file", "film", "folder", "forward", "fullscreen", "games", "globe",
++    "guide", "history", "humidity", "info", "install", "key-accents", "key-caps", "key-delete",
++    "key-letters", "key-shift", "key-space", "less", "letters", "livetv", "lock", "meter", "moon",
++    "more", "movies", "music", "musicvideos", "mute", "next", "notice-error", "notice-info",
++    "notice-warning", "off", "output", "palette", "pause", "person", "phone", "pictures", "play",
++    "playlist", "power", "previous", "profiles", "radio", "rain", "ranking", "record", "remote",
++    "remove", "repeat", "repeat-off", "repeat-one", "restart", "resume", "rewind", "scopes",
++    "search", "selected", "services", "settings", "shuffle", "shuffle-off", "sound", "stereo",
++    "stop", "studio", "subtitles", "sunrise", "sunset", "surface", "tag", "teletext", "terminal",
++    "timer", "tune", "tvshows", "unwatched", "update", "usb", "versions", "video", "volume",
++    "volume-low", "volume-middle", "watched", "watched-resume", "weather", "wind"};
++//! Those of Estuary, which Kodi names by itself for what has no picture
++inline constexpr float DEFAULT_SIDE = 256;
++inline constexpr std::array<std::string_view, 35> LARGE_DEFAULTS{
++    "DefaultActor", "DefaultAddon", "DefaultAddonGame", "DefaultAddonMusic", "DefaultAddonPicture",
++    "DefaultAddonProgram", "DefaultAddonVideo", "DefaultAlbumCover", "DefaultArtist",
++    "DefaultAudio", "DefaultFavourites", "DefaultFolder", "DefaultFolderBack",
++    "DefaultFolderBackSquare", "DefaultFolderSquare", "DefaultGenre", "DefaultMovieTitle",
++    "DefaultMovies", "DefaultMusicAlbums", "DefaultMusicArtists", "DefaultMusicCompilations",
++    "DefaultMusicGenres", "DefaultMusicPlaylists", "DefaultMusicSongs", "DefaultMusicVideos",
++    "DefaultPicture", "DefaultPlaylist", "DefaultProgram", "DefaultSets", "DefaultTVShowTitle",
++    "DefaultTVShows", "DefaultVideo", "DefaultVideoCover", "DefaultVideoPlaylists", "DefaultYear"};
++//! And the shapes, with the pixels of their shorter side
++inline constexpr std::array<std::pair<std::string_view, float>, 11> LARGE_SHAPES{{
++    {"OverlaySpoiler", 360},
++    {"circle", 144},
++    {"down", 48},
++    {"mark-record", 64},
++    {"mask-map", 350},
++    {"mask-photo", 507},
++    {"mask-poster", 520},
++    {"mask-square", 520},
++    {"mask-wide", 428},
++    {"round", 240},
++    {"whole", 240}}};
++
++/*!
++ * \brief Whether a picture is seen so large that its large one takes its place
++ * \param file with no folder and no .png
++ * \param pixels the shorter side of what is drawn, on the display; 0: not known
++ */
++inline bool SeenLarge(std::string_view file, float pixels)
++{
++  constexpr float LEAST = 1.2f; // (stretched less than this, nobody sees it)
++  if (std::ranges::binary_search(LARGE_ICONS, file))
++    return pixels > LEAST * ICON_SIDE;
++  if (std::ranges::binary_search(LARGE_DEFAULTS, file))
++    return pixels > LEAST * DEFAULT_SIDE;
++  for (const auto& [name, side] : LARGE_SHAPES)
++    if (file == name)
++      return pixels > LEAST * side;
++  return false;
++}
+ } // namespace HADES_STYLE

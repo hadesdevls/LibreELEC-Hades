@@ -123,6 +123,9 @@ struct Window {
     ++(down?clockAsked:clockTold);clockBehind+=!down&&behind;clockLate=part;clockMs=ms;
     return down?clock:KODI::CLOCK_FIRST::Answer::NO;
   }
+  // (3.1) the last picture timed, for the smoothing tried by itself
+  unsigned int m_upscaledTimes=0;
+  double m_upscaledMs=0;
   KODI::UPSCALER::PaceRun m_upscalePace;
   KODI::CLOCK_FIRST::CHold m_upscaleHold;
   void ConversionTimesDisjoint(){}

@@ -330,7 +330,7 @@ int main()
         "1080p 0123456789ABCDEF\n", " \n", std::string("\0\0\n", 3), "1080p " + A + "\r\n"})
     Check(TRIAL::ReadKept(bad).empty(), "a line that this did not write, or cut short, is left out");
   Check(TRIAL::ReadKept("rubbish\n1080p " + A + "\n1080p " + A + "\n").size() == 1, "one line for a display");
-  const std::string each = "1080p " + A + "\nhdr10plus " + A + "\nprofile20 " + A + "\ndisplay " + A + "\n";
+  const std::string each = "1080p " + A + "\nhdr10plus " + A + "\nprofile20 " + A + "\ndisplay " + A + "\ndisplayll " + B + "\n";
   Check(TRIAL::WriteKept(TRIAL::ReadKept(each)) == each &&
             TRIAL::IsKept(TRIAL::ReadKept("profile20 " + A + "\n"), TRIAL::Way::PROFILE_20, A) &&
             !TRIAL::IsKept(TRIAL::ReadKept("profile20 " + A + "\n"), TRIAL::Way::DISPLAY, A),

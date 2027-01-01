@@ -38,6 +38,7 @@
  * Every byte read is checked against the file. Prints FAIL lines and "ALL PASSED: n of n" last.
  */
 #include "filesystem/CacheStrategy.h"
+#include "filesystem/ReadCoverage.h"
 #include "filesystem/ReadSize.h"
 #include "filesystem/CircularCache.h"
 #include "filesystem/SpecialProtocol.h"
@@ -95,6 +96,15 @@ void Plans()
 {
   const double R = 1 * MIB; // a zone whose reader goes through 1 MiB a second: seconds are MiB
   const int64_t CAP = 64 * MIB;
+  auto idle = Z(2 * MIB, CAP, R);
+  idle.defer = true;
+  auto current = Z(9 * MIB, CAP, R, true, true);
+  const auto kept = CDoubleCache::PlanTurns({idle, current}, CHUNK);
+  Need(kept.fill == 1 && kept.seconds == 2 && kept.fullSeconds == 64,
+       "plan: skip a speculative read without hiding capacity or inventing data");
+  current.defer = true;
+  current.waiting = true;
+  Need(CDoubleCache::PlanTurns({idle, current}, CHUNK).fill == 1, "plan: never defer the reader");
   // the zone filled (2 s) under its time (30 s), the others short too: it keeps the source
   {
     const auto p = CDoubleCache::PlanTurns({Z(2 * MIB, CAP, R, true), Z(0, CAP, R)}, CHUNK);
@@ -1213,8 +1223,67 @@ void ReadSizes()
   Need(r.Next(ROOM) == CHUNK, "reads: a read cut short (the end of the file) does not make them longer");
 }
 
+void NetworkRanges()
+{
+  using namespace XFILE;
+  // A return crossing two old ranges counts only what was sent twice.
+  CReadCoverage bytes;
+  bytes.Add(12, 4);
+  bytes.Add(20, 4);
+  bytes.Add(14, 8);
+  Need(bytes.Total() == 16 && bytes.Repeated() == 4, "coverage: two partial overlaps");
+  bytes.Add(12, 12);
+  Need(bytes.Total() == 28 && bytes.Repeated() == 16, "coverage: one merged span");
+  bytes.Add(0, 0);
+  bytes.Add(UINT64_MAX - 2, 5);
+  Need(bytes.Total() == 28, "coverage: empty and invalid spans");
+  CReadCoverage many;
+  for (unsigned i = 0; i < 33; ++i)
+    many.Add(2 * i, 1);
+  many.Add(0, 1);
+  many.Add(64, 1);
+  const bool retained = many.Total() == 35 && many.Repeated() == 2;
+  // Slots 0 and 32 were just refreshed. At the first eviction, slot 1
+  // leaves first. Returning to it must not count as an observed repeat.
+  for (unsigned i = 33; i < 129; ++i)
+    many.Add(2 * i, 1);
+  many.Add(2, 1);
+  many.Add(0, 1);
+  many.Add(64, 1);
+  many.Add(256, 1);
+  const bool evicted = many.Total() == 135 && many.Repeated() == 5;
+  // Merge all 128 live ranges, then reuse every released slot.
+  many.Add(0, 257);
+  for (unsigned i = 0; i < 127; ++i)
+    many.Add(300 + 2 * i, 1);
+  many.Add(300, 1);
+  many.Add(0, 1);
+  Need(retained && evicted && many.Total() == 521 && many.Repeated() == 135,
+       "coverage: eviction cannot exaggerate overlap");
+
+  CCircularCache c(24576, 8192);
+  Need(c.ShareMemory(2) && c.Open() == CACHE_RC_OK, "split: start with a quarter");
+  Need(!c.Split(6145) && c.GetForwardSize() == 12288, "split: one byte short, leave it alone");
+  auto other = c.Split(6144);
+  Need(other && c.GetForwardSize() == 6144 && other->GetForwardSize() == 6144 &&
+           c.GetBackSize() == 2048 && other->GetBackSize() == 2048,
+       "split: two eighths including the back buffers");
+  if (!other)
+    return;
+  Need(!other->Split(1) && !c.Split(1), "split: neither slice can be cut again");
+  std::vector<char> a(8192, 'a'), b(8192, 'b'), result(8192);
+  Need(c.WriteToCache(a.data(), a.size()) == 8192 && other->WriteToCache(b.data(), b.size()) == 8192,
+       "split: write all the way to each boundary");
+  Need(c.ReadFromCache(result.data(), result.size()) == 8192 && result == a, "split: untouched first slice");
+  c.Close();
+  Need(other->ReadFromCache(result.data(), result.size()) == 8192 && result == b, "split: independent lifetime");
+  other.reset();
+  Need(c.ShareMemory(1) && c.GetForwardSize() == 24576, "split: a new session gets the full buffer");
+}
+
 int main()
 {
+  NetworkRanges();
   Plans();
   Jumps();
   JumpAhead();

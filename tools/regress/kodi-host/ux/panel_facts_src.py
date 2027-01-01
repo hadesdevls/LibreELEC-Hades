@@ -53,6 +53,11 @@ for name in members:
     need(re.search(r'\bnow\.%s\s*(?:\+|\|)?=[^=]' % name, line), 'SoundChangedLine() does not say %s' % name)
 need(re.search(r'if \(!sound\.ready \|\| !settings\)\s*return \{\};', line), 'a line without sound that plays')
 need('info["hades.audio.changed"] = SoundChangedLine(sound, *player);' in cpp, 'hades.audio.changed is not published')
+plan = bare(body(cpp, 'void CWinSystemGbmGLESContext::SpeakerPlanInfo('))
+ears, fold = plan.find('if (info["hades.audio.format"] == "binaural") return;'), plan.find('swr_build_matrix2(')
+need(0 < plan.find('info["hades.audio.sent"]') < ears < fold, 'on headphones, channels are said to be folded or left out')
+need(0 < cpp.find('info["hades.audio.format"] = "binaural";') < cpp.find('    SpeakerPlanInfo(info, '),
+     'the row of the channels is made before it is known that headphones play')
 
 # the light
 converted, shown = bare(cpp), bare(body(cpp, 'void CWinSystemGbmGLESContext::DVBridgeFrameShown('))

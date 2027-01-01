@@ -20,7 +20,7 @@ def build(windows, work, edits={}):
         (work / 'windows').mkdir()
         (work / 'windows/HomePins.h').write_text(source)
     exe = work / 'home_pins'
-    subprocess.run(['g++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-w' if edits else '-Werror',
+    subprocess.run(['g++', '-std=c++20', '-O0' if edits else '-O1', '-Wall', '-Wextra', '-w' if edits else '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I', work, '-I', windows.parent,
                     Path(__file__).resolve().with_suffix('.cpp'), '-o', exe],

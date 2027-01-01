@@ -1,0 +1,2151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:36:49 +0000
+Subject: [PATCH] Player information: the real shape of a film, and what
+ happened to it
+
+The shape of the film is told without its black bars, from the Dolby
+Vision metadata or measured in the picture, and the panel says which.
+Where a film changes its shape, each change is listed with its minute.
+The first page and the playback page now give the same count of lost
+pictures.
+---
+ .../resources/strings.po                      |   6 +
+ .../resource.language.en_gb/strings.po        |  12 -
+ .../xml/DialogPlayerProcessInfo.xml           |  16 +-
+ .../xml/Includes_HadesPlayerInfo.xml          |  27 ++
+ addons/skin.estuary/xml/Variables.xml         |  12 +-
+ system/hades/DialogHadesPlayerInfo.xml        | 127 +++++-
+ system/hades/HadesIncludes.xml                |  33 +-
+ .../VideoRenderers/BaseRenderer.cpp           |  24 +
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |   9 +
+ .../VideoPlayer/VideoRenderers/FilmShape.h    | 415 ++++++++++++++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  74 +++-
+ .../VideoRenderers/LinuxRendererGLES.h        |  12 +
+ .../VideoRenderers/RenderManager.cpp          |  22 +
+ .../VideoRenderers/RenderManager.h            |   7 +
+ .../VideoPlayer/VideoRenderers/SubtitleBars.h |  16 +-
+ .../VideoRenderers/SubtitleBarsGLES.cpp       |  38 +-
+ .../VideoRenderers/SubtitleBarsGLES.h         |  26 +-
+ xbmc/utils/HadesPlayerInfo.h                  |  19 -
+ xbmc/utils/PlaybackLedger.h                   | 112 ++++-
+ xbmc/utils/PlaybackWatch.cpp                  | 138 +++++-
+ xbmc/utils/PlaybackWatch.h                    |  44 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  32 +-
+ 22 files changed, 1126 insertions(+), 95 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/FilmShape.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index ba61f04f4034e38ee26f7f2116b8e67aa065452c..942be1c276259fc78be95838ed6d4a4a3932a7f7 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -31731,6 +31731,12 @@ msgctxt "#66051"
+ msgid "Many phones save a clip of a few seconds with a photo (Live Photo, Motion Photo). When you look at your photos one by one, the clip plays once, with its sound. A slideshow shows the photo only. When disabled, the clip never plays, and the video of a Live Photo is listed beside its photo."
+ msgstr ""
+ 
++#. Hades (3.1): the player information, page Playback, what happened and at which minute: the film itself opens or closes its picture, as a scene of 1.90:1 in a film of 2.39:1. It is no fault of anything. {0:s}: "1.90:1"
++#: xbmc/utils/PlaybackWatch.cpp
++msgctxt "#66066"
++msgid "The picture changes to {0:s}"
++msgstr ""
++
+ #. Hades: the player information, page Playback, where the video comes from
+ #: xbmc/utils/PlaybackWatch.cpp
+ msgctxt "#66100"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index e85bfedf2201d920b4da8dbba92c02808bde8a96..8bfbe7d8a9ca26f8fd8b138095e992e6c5ea576d 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -5227,18 +5227,6 @@ msgctxt "#52749"
+ msgid "To try it, set Dolby Vision through a display converter to On in the display settings, and back to Automatic if the picture goes."
+ msgstr ""
+ 
+-#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+-#. Hades, footer: pictures the player dropped
+-msgctxt "#52750"
+-msgid "Dropped"
+-msgstr ""
+-
+-#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+-#. Hades, footer: pictures the renderer skipped
+-msgctxt "#52751"
+-msgid "Skipped"
+-msgstr ""
+-
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Hades, the colour of a Dolby Vision film of profile 5, which its pictures are coded in
+ msgctxt "#52754"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index c1c7c9bd744420b9ad90c5ae521a4fba42583f51..03f345cb7385bcfb43d60728745760f471573cdd 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -276,8 +276,8 @@
+ 					<include content="HadesPanelRow">
+ 						<param name="explained" value="true"/><param name="id" value="5802"/><param name="term" value="area"/><param name="up" value="5801"/><param name="down" value="5803"/><param name="before" value="0"/><param name="after" value="5712"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52760]"/>
+-						<param name="value" value="$INFO[Window(Home).Property(hades.video.area)]"/>
+-						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.area))"/>
++						<param name="value" value="$VAR[HadesPictureAreaVar]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.areafrom))"/>
+ 						<param name="width" value="560"/>
+ 						<param name="namewidth" value="260"/>
+ 						<param name="valuewidth" value="300"/>
+@@ -565,8 +565,8 @@
+ 					<include content="HadesPanelRowFlash">
+ 						<param name="explained" value="true"/><param name="id" value="5824"/><param name="term" value="area"/><param name="up" value="5823"/><param name="down" value="5825"/><param name="before" value="0"/><param name="after" value="5722"/>
+ 						<param name="name" value="$ADDON[skin.estuary 52760]"/>
+-						<param name="value" value="$INFO[Window(Home).Property(hades.video.area)]"/>
+-						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.area))"/>
++						<param name="value" value="$VAR[HadesPictureAreaVar]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.areafrom))"/>
+ 						<param name="flash" value="video.area"/>
+ 						<param name="width" value="560"/>
+ 						<param name="height" value="36"/>
+@@ -3913,6 +3913,7 @@
+ 						<param name="text" value="$INFO[Window(Home).Property(hades.ev.1.text)]"/>
+ 						<param name="why" value="$INFO[Window(Home).Property(hades.ev.1.why)]"/>
+ 						<param name="whyvisible" value="!String.IsEmpty(Window(Home).Property(hades.ev.1.why))"/>
++						<param name="shape" value="String.IsEqual(Window(Home).Property(hades.ev.1.kind),shape)"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.ev.1.text))"/>
+ 					</include>
+ 					<include content="HadesPanelEvent">
+@@ -3921,6 +3922,7 @@
+ 						<param name="text" value="$INFO[Window(Home).Property(hades.ev.2.text)]"/>
+ 						<param name="why" value="$INFO[Window(Home).Property(hades.ev.2.why)]"/>
+ 						<param name="whyvisible" value="!String.IsEmpty(Window(Home).Property(hades.ev.2.why))"/>
++						<param name="shape" value="String.IsEqual(Window(Home).Property(hades.ev.2.kind),shape)"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.ev.2.text))"/>
+ 					</include>
+ 					<include content="HadesPanelEvent">
+@@ -3929,6 +3931,7 @@
+ 						<param name="text" value="$INFO[Window(Home).Property(hades.ev.3.text)]"/>
+ 						<param name="why" value="$INFO[Window(Home).Property(hades.ev.3.why)]"/>
+ 						<param name="whyvisible" value="!String.IsEmpty(Window(Home).Property(hades.ev.3.why))"/>
++						<param name="shape" value="String.IsEqual(Window(Home).Property(hades.ev.3.kind),shape)"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.ev.3.text))"/>
+ 					</include>
+ 					<include content="HadesPanelEvent">
+@@ -3937,6 +3940,7 @@
+ 						<param name="text" value="$INFO[Window(Home).Property(hades.ev.4.text)]"/>
+ 						<param name="why" value="$INFO[Window(Home).Property(hades.ev.4.why)]"/>
+ 						<param name="whyvisible" value="!String.IsEmpty(Window(Home).Property(hades.ev.4.why))"/>
++						<param name="shape" value="String.IsEqual(Window(Home).Property(hades.ev.4.kind),shape)"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.ev.4.text))"/>
+ 					</include>
+ 					<include content="HadesPanelEvent">
+@@ -3945,6 +3949,7 @@
+ 						<param name="text" value="$INFO[Window(Home).Property(hades.ev.5.text)]"/>
+ 						<param name="why" value="$INFO[Window(Home).Property(hades.ev.5.why)]"/>
+ 						<param name="whyvisible" value="!String.IsEmpty(Window(Home).Property(hades.ev.5.why))"/>
++						<param name="shape" value="String.IsEqual(Window(Home).Property(hades.ev.5.kind),shape)"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.ev.5.text))"/>
+ 					</include>
+ 					<include content="HadesPanelEvent">
+@@ -3953,6 +3958,7 @@
+ 						<param name="text" value="$INFO[Window(Home).Property(hades.ev.6.text)]"/>
+ 						<param name="why" value="$INFO[Window(Home).Property(hades.ev.6.why)]"/>
+ 						<param name="whyvisible" value="!String.IsEmpty(Window(Home).Property(hades.ev.6.why))"/>
++						<param name="shape" value="String.IsEqual(Window(Home).Property(hades.ev.6.kind),shape)"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.ev.6.text))"/>
+ 					</include>
+ 					<include content="HadesPanelEvent">
+@@ -3961,6 +3967,7 @@
+ 						<param name="text" value="$INFO[Window(Home).Property(hades.ev.7.text)]"/>
+ 						<param name="why" value="$INFO[Window(Home).Property(hades.ev.7.why)]"/>
+ 						<param name="whyvisible" value="!String.IsEmpty(Window(Home).Property(hades.ev.7.why))"/>
++						<param name="shape" value="String.IsEqual(Window(Home).Property(hades.ev.7.kind),shape)"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.ev.7.text))"/>
+ 					</include>
+ 					<include content="HadesPanelEvent">
+@@ -3969,6 +3976,7 @@
+ 						<param name="text" value="$INFO[Window(Home).Property(hades.ev.8.text)]"/>
+ 						<param name="why" value="$INFO[Window(Home).Property(hades.ev.8.why)]"/>
+ 						<param name="whyvisible" value="!String.IsEmpty(Window(Home).Property(hades.ev.8.why))"/>
++						<param name="shape" value="String.IsEqual(Window(Home).Property(hades.ev.8.kind),shape)"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.ev.8.text))"/>
+ 					</include>
+ 				</control>
+diff --git a/addons/skin.estuary/xml/Includes_HadesPlayerInfo.xml b/addons/skin.estuary/xml/Includes_HadesPlayerInfo.xml
+index 94ee8cb12971482ce5369adb22508d039f11dc90..a4f75b20c615a7d3b471dd00c5de64962049f5e2 100644
+--- a/addons/skin.estuary/xml/Includes_HadesPlayerInfo.xml
++++ b/addons/skin.estuary/xml/Includes_HadesPlayerInfo.xml
+@@ -372,6 +372,8 @@
+ 		<param name="explained">true</param>
+ 		<param name="id">0</param>
+ 		<param name="term"></param>
++		<param name="event">false</param>
++		<param name="shape">false</param>
+ 		<param name="up">0</param>
+ 		<param name="down">0</param>
+ 		<param name="before">0</param>
+@@ -397,6 +399,9 @@
+ 				<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 				<texturenofocus/>
+ 				<onfocus>SetProperty(HadesPanelTerm,$PARAM[term],Home)</onfocus>
++				<include content="HadesPanelTermShape" condition="$PARAM[event]">
++					<param name="shape" value="$PARAM[shape]"/>
++				</include>
+ 				<onup>$PARAM[up]</onup>
+ 				<ondown>$PARAM[down]</ondown>
+ 				<onleft>$PARAM[before]</onleft>
+@@ -404,6 +409,13 @@
+ 			</control>
+ 		</definition>
+ 	</include>
++	<!-- ... of something that happened (HadesPanelEvent): one that is of the shape of the film is of its black bars -->
++	<include name="HadesPanelTermShape">
++		<param name="shape">false</param>
++		<definition>
++			<onfocus condition="$PARAM[shape]">SetProperty(HadesPanelTerm,area,Home)</onfocus>
++		</definition>
++	</include>
+ 	<!-- How full something is, as the line under its row -->
+ 	<include name="HadesPanelRowBar">
+ 		<param name="bar"></param>
+@@ -766,6 +778,7 @@
+ 		<param name="text"></param>
+ 		<param name="why"></param>
+ 		<param name="whyvisible">false</param>
++		<param name="shape">false</param>
+ 		<param name="visible">true</param>
+ 		<param name="explained">false</param>
+ 		<param name="id">0</param>
+@@ -805,6 +818,8 @@
+ 						<param name="down" value="$PARAM[down]"/>
+ 						<param name="before" value="$PARAM[before]"/>
+ 						<param name="after" value="$PARAM[after]"/>
++						<param name="event" value="true"/>
++						<param name="shape" value="$PARAM[shape]"/>
+ 						<param name="name" value="$PARAM[time]"/>
+ 						<param name="height" value="36"/>
+ 					</include>
+@@ -817,6 +832,18 @@
+ 					<font>HadesPanel</font>
+ 					<textcolor>FFF7F6F2</textcolor>
+ 					<label>$PARAM[text]</label>
++					<visible>![$PARAM[shape]]</visible>
++				</control>
++				<!-- (3.1: what the film does with its own picture: a colour of its own, for it is no fault) -->
++				<control type="textbox">
++					<left>106</left>
++					<top>1</top>
++					<width>454</width>
++					<height min="1" max="110">auto</height>
++					<font>HadesPanel</font>
++					<textcolor>FF7FA6EE</textcolor>
++					<label>$PARAM[text]</label>
++					<visible>$PARAM[shape]</visible>
+ 				</control>
+ 				<control type="textbox">
+ 					<left>106</left>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index d028084a5e4ab15a1c1e6715577573a3a23518e2..f816917900d791de38dd9e68bb8b1f30a61038ec 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1516,6 +1516,8 @@
+ 	     tools/hades-playerinfo/explain-rows.py -->
+ 	<variable name="HadesTermVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),help)">$LOCALIZE[66143]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),area) + String.IsEqual(Window(Home).Property(hades.video.areafrom),measured)">$LOCALIZE[66150] $INFO[Window(Home).Property(hades.video.area),,: ]$ADDON[skin.estuary 52093]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),area) + String.IsEqual(Window(Home).Property(hades.video.areafrom),film)">$LOCALIZE[66150] $LOCALIZE[66761]$INFO[Window(Home).Property(hades.video.area),: ]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),area)">$LOCALIZE[66150]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),second)">$LOCALIZE[67546]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),mastering)">$LOCALIZE[66151]</value>
+@@ -1756,14 +1758,20 @@
+ 	</variable>
+ 	<!-- Hades: the strip of the overview of the player information (design B): what Hades does with the picture (the
+ 	     output of Dolby Vision, for a Dolby Vision video; else how it is decoded) and how the frames go (the last
+-	     10 s of Dolby Vision; else the frames dropped and skipped) -->
++	     10 s of Dolby Vision; else those lost since the video began, as the playback page counts them) -->
+ 	<variable name="HadesPathPictureVar">
+ 		<value condition="String.IsEqual(VideoPlayer.HdrType,dolbyvision)">$VAR[HadesOvDVOutVar]</value>
+ 		<value>$VAR[HadesOvDecodingVar]</value>
+ 	</variable>
+ 	<variable name="HadesPathHealthVar">
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.dv.shown))">$ADDON[skin.estuary 51671]: $INFO[Window(Home).Property(hades.dv.shown),, $ADDON[skin.estuary 51672]]$INFO[Window(Home).Property(hades.dv.notshown),$COMMA , $ADDON[skin.estuary 51673]]</value>
+-		<value condition="!String.IsEmpty(Window(Home).Property(hades.play.dropped))">$ADDON[skin.estuary 52750] $INFO[Window(Home).Property(hades.play.dropped)], $ADDON[skin.estuary 52751] $INFO[Window(Home).Property(hades.play.skipped)]</value>
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.ev.lost))">$LOCALIZE[67409]: $INFO[Window(Home).Property(hades.ev.lost)]</value>
++	</variable>
++	<!-- Hades (3.1): the shape of the film without the black bars that are in its pictures (hades.video.areafrom: who says
++	     it), and that it is not known yet while nothing says it -->
++	<variable name="HadesPictureAreaVar">
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.video.area))">$INFO[Window(Home).Property(hades.video.area)]</value>
++		<value>$ADDON[skin.estuary 54940]</value>
+ 	</variable>
+ 	<!-- Hades: the connection to the TV on the system page of the player information: the link that nvidia-drm says
+ 	     (hades.out.link, NV_OUTPUT_LINK): FRL with its lanes and the rate of each, TMDS with its character rate; the
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 19fa461aa0f5308c0ddda03c47447707097c67d6..be963c9ae4b5410f4dc3fe4ccede71079f5b87a1 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -396,7 +396,7 @@
+ 					<control type="group">
+ 						<width>560</width>
+ 						<height>36</height>
+-						<visible>!String.IsEmpty(Window(Home).Property(hades.video.area))</visible>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.areafrom))</visible>
+ 						<control type="label">
+ 							<left>0</left>
+ 							<top>0</top>
+@@ -422,7 +422,7 @@
+ 							<aligny>center</aligny>
+ 							<font>HadesPanelValue</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+-							<label>$INFO[Window(Home).Property(hades.video.area)]</label>
++							<label>$VAR[HadesPictureAreaVar]</label>
+ 							<scroll>true</scroll>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+ 							<selectedcolor>FFFFB70F</selectedcolor>
+@@ -2136,7 +2136,7 @@
+ 					<control type="group">
+ 						<width>560</width>
+ 						<height>36</height>
+-						<visible>!String.IsEmpty(Window(Home).Property(hades.video.area))</visible>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.video.areafrom))</visible>
+ 						<control type="label">
+ 							<left>0</left>
+ 							<top>0</top>
+@@ -2162,7 +2162,7 @@
+ 							<aligny>center</aligny>
+ 							<font>HadesPanelValue</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+-							<label>$INFO[Window(Home).Property(hades.video.area)]</label>
++							<label>$VAR[HadesPictureAreaVar]</label>
+ 							<scroll>true</scroll>
+ 							<visible>!String.IsEqual(Window(Home).Property(hades.f.video.area),1)</visible>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -2178,7 +2178,7 @@
+ 							<aligny>center</aligny>
+ 							<font>HadesPanelValue</font>
+ 							<textcolor>FFFFDEB3</textcolor>
+-							<label>$INFO[Window(Home).Property(hades.video.area)]</label>
++							<label>$VAR[HadesPictureAreaVar]</label>
+ 							<scroll>true</scroll>
+ 							<visible>String.IsEqual(Window(Home).Property(hades.f.video.area),1)</visible>
+ 							<disabledcolor>40FFFFFF</disabledcolor>
+@@ -18615,6 +18615,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="false">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5976</onup>
+ 								<ondown>5978</ondown>
+ 								<onleft>5762</onleft>
+@@ -18631,6 +18632,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.now.what)]</label>
++							<visible>![false]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.now.what)]</label>
++							<visible>false</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+@@ -18696,6 +18709,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="String.IsEqual(Window(Home).Property(hades.ev.1.kind),shape)">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5977</onup>
+ 								<ondown>5979</ondown>
+ 								<onleft>5762</onleft>
+@@ -18712,6 +18726,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.ev.1.text)]</label>
++							<visible>![String.IsEqual(Window(Home).Property(hades.ev.1.kind),shape)]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.ev.1.text)]</label>
++							<visible>String.IsEqual(Window(Home).Property(hades.ev.1.kind),shape)</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+@@ -18777,6 +18803,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="String.IsEqual(Window(Home).Property(hades.ev.2.kind),shape)">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5978</onup>
+ 								<ondown>5980</ondown>
+ 								<onleft>5762</onleft>
+@@ -18793,6 +18820,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.ev.2.text)]</label>
++							<visible>![String.IsEqual(Window(Home).Property(hades.ev.2.kind),shape)]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.ev.2.text)]</label>
++							<visible>String.IsEqual(Window(Home).Property(hades.ev.2.kind),shape)</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+@@ -18858,6 +18897,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="String.IsEqual(Window(Home).Property(hades.ev.3.kind),shape)">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5979</onup>
+ 								<ondown>5981</ondown>
+ 								<onleft>5762</onleft>
+@@ -18874,6 +18914,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.ev.3.text)]</label>
++							<visible>![String.IsEqual(Window(Home).Property(hades.ev.3.kind),shape)]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.ev.3.text)]</label>
++							<visible>String.IsEqual(Window(Home).Property(hades.ev.3.kind),shape)</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+@@ -18939,6 +18991,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="String.IsEqual(Window(Home).Property(hades.ev.4.kind),shape)">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5980</onup>
+ 								<ondown>5982</ondown>
+ 								<onleft>5762</onleft>
+@@ -18955,6 +19008,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.ev.4.text)]</label>
++							<visible>![String.IsEqual(Window(Home).Property(hades.ev.4.kind),shape)]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.ev.4.text)]</label>
++							<visible>String.IsEqual(Window(Home).Property(hades.ev.4.kind),shape)</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+@@ -19020,6 +19085,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="String.IsEqual(Window(Home).Property(hades.ev.5.kind),shape)">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5981</onup>
+ 								<ondown>5983</ondown>
+ 								<onleft>5762</onleft>
+@@ -19036,6 +19102,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.ev.5.text)]</label>
++							<visible>![String.IsEqual(Window(Home).Property(hades.ev.5.kind),shape)]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.ev.5.text)]</label>
++							<visible>String.IsEqual(Window(Home).Property(hades.ev.5.kind),shape)</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+@@ -19101,6 +19179,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="String.IsEqual(Window(Home).Property(hades.ev.6.kind),shape)">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5982</onup>
+ 								<ondown>5984</ondown>
+ 								<onleft>5762</onleft>
+@@ -19117,6 +19196,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.ev.6.text)]</label>
++							<visible>![String.IsEqual(Window(Home).Property(hades.ev.6.kind),shape)]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.ev.6.text)]</label>
++							<visible>String.IsEqual(Window(Home).Property(hades.ev.6.kind),shape)</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+@@ -19182,6 +19273,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="String.IsEqual(Window(Home).Property(hades.ev.7.kind),shape)">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5983</onup>
+ 								<ondown>5985</ondown>
+ 								<onleft>5762</onleft>
+@@ -19198,6 +19290,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.ev.7.text)]</label>
++							<visible>![String.IsEqual(Window(Home).Property(hades.ev.7.kind),shape)]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.ev.7.text)]</label>
++							<visible>String.IsEqual(Window(Home).Property(hades.ev.7.kind),shape)</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+@@ -19263,6 +19367,7 @@
+ 								<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 								<texturenofocus />
+ 								<onfocus>SetProperty(HadesPanelTerm,lost,Home)</onfocus>
++								<onfocus condition="String.IsEqual(Window(Home).Property(hades.ev.8.kind),shape)">SetProperty(HadesPanelTerm,area,Home)</onfocus>
+ 								<onup>5984</onup>
+ 								<ondown>5600</ondown>
+ 								<onleft>5762</onleft>
+@@ -19279,6 +19384,18 @@
+ 							<font>HadesPanel</font>
+ 							<textcolor>FFF7F6F2</textcolor>
+ 							<label>$INFO[Window(Home).Property(hades.ev.8.text)]</label>
++							<visible>![String.IsEqual(Window(Home).Property(hades.ev.8.kind),shape)]</visible>
++							<align>left</align>
++						</control>
++						<control type="textbox">
++							<left>106</left>
++							<top>1</top>
++							<width>454</width>
++							<height min="1" max="110">auto</height>
++							<font>HadesPanel</font>
++							<textcolor>FF7FA6EE</textcolor>
++							<label>$INFO[Window(Home).Property(hades.ev.8.text)]</label>
++							<visible>String.IsEqual(Window(Home).Property(hades.ev.8.kind),shape)</visible>
+ 							<align>left</align>
+ 						</control>
+ 						<control type="textbox">
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 71a4fc10166c48ec1952edbe5dc7f40efc75f777..cadf3c295d868a7b307aa128c7949adfeb5bc5d4 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -465,7 +465,7 @@
+ 	</variable>
+ 	<variable name="HadesPathHealthVar">
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.dv.shown))">$ADDON[skin.estuary 51671]: $INFO[Window(Home).Property(hades.dv.shown),, $ADDON[skin.estuary 51672]]$INFO[Window(Home).Property(hades.dv.notshown),$COMMA , $ADDON[skin.estuary 51673]]</value>
+-		<value condition="!String.IsEmpty(Window(Home).Property(hades.play.dropped))">$ADDON[skin.estuary 52750] $INFO[Window(Home).Property(hades.play.dropped)], $ADDON[skin.estuary 52751] $INFO[Window(Home).Property(hades.play.skipped)]</value>
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.ev.lost))">$LOCALIZE[67409]: $INFO[Window(Home).Property(hades.ev.lost)]</value>
+ 	</variable>
+ 	<variable name="HadesPathPictureVar">
+ 		<value condition="String.IsEqual(VideoPlayer.HdrType,dolbyvision)">$VAR[HadesOvDVOutVar]</value>
+@@ -475,6 +475,10 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.format),binaural)">$LOCALIZE[67450]</value>
+ 		<value>PCM</value>
+ 	</variable>
++	<variable name="HadesPictureAreaVar">
++		<value condition="!String.IsEmpty(Window(Home).Property(hades.video.area))">$INFO[Window(Home).Property(hades.video.area)]</value>
++		<value>$ADDON[skin.estuary 54940]</value>
++	</variable>
+ 	<variable name="HadesSoundCardVar">
+ 		<value condition="!String.IsEmpty(VideoPlayer.AudioCodec)">$MAP[HadesAltAudioMap, VideoPlayer.AudioCodec]</value>
+ 		<value condition="!String.IsEmpty(MusicPlayer.Codec)">$MAP[HadesAltAudioMap, MusicPlayer.Codec]</value>
+@@ -635,6 +639,8 @@
+ 	</variable>
+ 	<variable name="HadesTermVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),help)">$LOCALIZE[66143]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),area) + String.IsEqual(Window(Home).Property(hades.video.areafrom),measured)">$LOCALIZE[66150] $INFO[Window(Home).Property(hades.video.area),,: ]$ADDON[skin.estuary 52093]</value>
++		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),area) + String.IsEqual(Window(Home).Property(hades.video.areafrom),film)">$LOCALIZE[66150] $LOCALIZE[66761]$INFO[Window(Home).Property(hades.video.area),: ]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),area)">$LOCALIZE[66150]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),second)">$LOCALIZE[67546]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(HadesPanelTerm),mastering)">$LOCALIZE[66151]</value>
+@@ -1154,6 +1160,7 @@
+ 		<param name="text" />
+ 		<param name="why" />
+ 		<param name="whyvisible">false</param>
++		<param name="shape">false</param>
+ 		<param name="visible">true</param>
+ 		<param name="explained">false</param>
+ 		<param name="id">0</param>
+@@ -1193,6 +1200,8 @@
+ 						<param name="down" value="$PARAM[down]" />
+ 						<param name="before" value="$PARAM[before]" />
+ 						<param name="after" value="$PARAM[after]" />
++						<param name="event" value="true" />
++						<param name="shape" value="$PARAM[shape]" />
+ 						<param name="name" value="$PARAM[time]" />
+ 						<param name="height" value="36" />
+ 					</include>
+@@ -1205,6 +1214,17 @@
+ 					<font>HadesPanel</font>
+ 					<textcolor>FFF7F6F2</textcolor>
+ 					<label>$PARAM[text]</label>
++					<visible>![$PARAM[shape]]</visible>
++				</control>
++				<control type="textbox">
++					<left>106</left>
++					<top>1</top>
++					<width>454</width>
++					<height min="1" max="110">auto</height>
++					<font>HadesPanel</font>
++					<textcolor>FF7FA6EE</textcolor>
++					<label>$PARAM[text]</label>
++					<visible>$PARAM[shape]</visible>
+ 				</control>
+ 				<control type="textbox">
+ 					<left>106</left>
+@@ -1686,6 +1706,8 @@
+ 		<param name="explained">true</param>
+ 		<param name="id">0</param>
+ 		<param name="term" />
++		<param name="event">false</param>
++		<param name="shape">false</param>
+ 		<param name="up">0</param>
+ 		<param name="down">0</param>
+ 		<param name="before">0</param>
+@@ -1711,6 +1733,9 @@
+ 				<texturefocus border="14" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r14.png</texturefocus>
+ 				<texturenofocus />
+ 				<onfocus>SetProperty(HadesPanelTerm,$PARAM[term],Home)</onfocus>
++				<include content="HadesPanelTermShape" condition="$PARAM[event]">
++					<param name="shape" value="$PARAM[shape]" />
++				</include>
+ 				<onup>$PARAM[up]</onup>
+ 				<ondown>$PARAM[down]</ondown>
+ 				<onleft>$PARAM[before]</onleft>
+@@ -1718,6 +1743,12 @@
+ 			</control>
+ 		</definition>
+ 	</include>
++	<include name="HadesPanelTermShape">
++		<param name="shape">false</param>
++		<definition>
++			<onfocus condition="$PARAM[shape]">SetProperty(HadesPanelTerm,area,Home)</onfocus>
++		</definition>
++	</include>
+ 	<include name="HadesSpeaker">
+ 		<param name="x">0</param>
+ 		<param name="y">0</param>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+index 08c583eb8c08d8a6ef5a44d837919dad0ec35525..9246be9dfdafec680bd64320c19cdeb774b24644 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -26,6 +26,7 @@
+ #include "windowing/WinSystem.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstdlib> // std::abs(int) prototype
+ 
+ 
+@@ -53,6 +54,29 @@ float CBaseRenderer::GetAspectRatio() const
+   return m_sourceFrameRatio;
+ }
+ 
++void CBaseRenderer::SetFilmPicture(unsigned int video, const std::optional<KODI::FILM_SHAPE::Bars>& bars)
++{
++  using KODI::FILM_SHAPE::Eyes;
++  auto& film = KODI::FILM_SHAPE::CFilmShape::Get();
++  const unsigned int stereo = CONF_FLAGS_STEREO_MODE_MASK(m_iFlags);
++  // (the shape that is known is of the part of the picture that its file says is shown: of all of it, here)
++  const double width = m_sourceWidth, height = m_sourceHeight;
++  const double shown = (width - m_crop.left - m_crop.right) / std::max(1.0, height - m_crop.top - m_crop.bottom);
++  double ratio = static_cast<double>(m_sourceFrameRatio);
++  if (m_crop.Any() && shown > 0.0)
++    ratio *= width / height / shown;
++  // (one that is turned as it is shown, of a phone held upright, is no film with bars)
++  if (m_renderOrientation % 180 != 0)
++    ratio = 0.0;
++  film.Picture(video, static_cast<int>(m_sourceWidth), static_cast<int>(m_sourceHeight), ratio,
++               stereo == CONF_FLAGS_STEREO_MODE_SBS   ? Eyes::BESIDE
++               : stereo == CONF_FLAGS_STEREO_MODE_TAB ? Eyes::ABOVE
++                                                      : Eyes::ONE);
++  film.Told(bars, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
++  m_filmBarsMoved = m_filmBarsMoved || bars != m_filmBars;
++  m_filmBars = bars;
++}
++
+ void CBaseRenderer::GetVideoRect(CRect& source, CRect& dest, CRect& view) const
+ {
+   source = m_movedInDepth ? m_placeSource : m_sourceRect;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index 297d2e38f2515ae577f2fdf741f52dcd4634f0d6..b2c8d3a96c95ca18d410e971f949069b4b57f171 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -10,6 +10,7 @@
+ 
+ #include "ActiveAreaZoom.h"
+ #include "DebugInfo.h"
++#include "FilmShape.h"
+ #include "RenderInfo.h"
+ #include "SubtitleBars.h"
+ #include "VideoShaders/ShaderFormats.h"
+@@ -19,6 +20,7 @@
+ #include "utils/Geometry.h"
+ #include "windowing/ScreenShape.h"
+ 
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -186,6 +188,10 @@ public:
+   //! ... and one that goes in made smaller, as the user asked, did not play smoothly in this video
+   virtual bool SmallerNotSmooth() const { return false; }
+ 
++  //! Hades (3.1): the picture about to be presented, for the shape of the film (FilmShape.h): the number of the video that
++  //! it is of, and the bars that its own metadata say; none, nothing says them
++  void SetFilmPicture(unsigned int video, const std::optional<KODI::FILM_SHAPE::Bars>& bars);
++
+   //! Hades: subtitles in the black bars (SubtitleBars.h): the setting is on (looked at by the
+   //! renderer that measures the bars), and the bar under the picture that the subtitles may go into
+   //! (render thread)
+@@ -302,6 +308,9 @@ protected:
+ 
+   CVideoSettings m_videoSettings;
+ 
++  std::optional<KODI::FILM_SHAPE::Bars> m_filmBars; //!< Hades (3.1): SetFilmPicture() ...
++  bool m_filmBarsMoved = false; //!< ... and that they are others than when a picture was last measured
++
+   //! Hades: subtitles in the black bars (SubtitleBars.h): the setting, and the bar of the video
+   bool m_subtitleBarsOn = false;
+   //! Hades: SubtitlesInPicture()
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/FilmShape.h b/xbmc/cores/VideoPlayer/VideoRenderers/FilmShape.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..143d7ff6c706a89213104940518750f907d9a2f9
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/FilmShape.h
+@@ -0,0 +1,415 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "SubtitleBars.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <optional>
++#include <string>
++
++/*!
++ * \file
++ * \brief Hades (3.1): the shape of the film that plays, without the black bars that are in its pictures: a film of 2.39:1
++ *        in frames of 16:9 is of 2.39:1. For the player information, for the events of a playback (utils/PlaybackLedger.h)
++ *        and for the phones.
++ *
++ * What says it, in this order:
++ *  1. the active area of its own Dolby Vision metadata (level 5), where it leaves bars and nothing that was measured in
++ *     the pictures says otherwise. One of zeros says nothing: many encodes write it whatever the picture has. It does
++ *     where the metadata of the same film have said bars before: then the picture opens to the whole frame;
++ *  2. the pictures, as they are measured for the subtitles in the bars (SubtitleBarsGLES.h), and the same measurement
++ *     turned on its side for the bars beside a picture. Only while somebody looks, or while it is measured for something
++ *     else anyway;
++ *  3. nothing yet. A dark scene proves nothing: what was seen last is still the shape of the film, and before anything was
++ *     seen it is not known.
++ *
++ * Nothing here changes a picture or the place of anything. The thread that draws.
++ */
++namespace KODI::FILM_SHAPE
++{
++
++//! The rows and columns of a picture that are bars
++struct Bars
++{
++  int left = 0;
++  int right = 0;
++  int top = 0;
++  int bottom = 0;
++
++  constexpr bool Any() const { return left > 0 || right > 0 || top > 0 || bottom > 0; }
++  constexpr bool operator==(const Bars&) const = default;
++};
++
++enum class From
++{
++  NOTHING, //!< nobody has looked, or it cannot be measured here
++  NOT_YET, //!< it is looked at, and nothing that was seen says it
++  METADATA,
++  MEASURED,
++};
++
++//! The two eyes of a 3D film, in one frame
++enum class Eyes
++{
++  ONE,
++  BESIDE, //!< one beside the other
++  ABOVE, //!< one above the other
++};
++
++struct Shape
++{
++  From from = From::NOTHING;
++  int width = 0; //!< of the film, in samples of its picture (of one eye), without its bars
++  int height = 0;
++  double ratio = 0.0; //!< ... as it is shown
++
++  constexpr bool Known() const { return from == From::METADATA || from == From::MEASURED; }
++};
++
++//! "2.39:1", with no more than what was seen: it is not rounded to the name of a format
++inline std::string RatioText(double ratio)
++{
++  char text[32];
++  std::snprintf(text, sizeof(text), "%.2f:1", ratio);
++  return text;
++}
++
++//! "3840x1608 (2.39:1)"; empty where it is not known
++inline std::string Text(const Shape& shape)
++{
++  if (!shape.Known())
++    return "";
++  return std::to_string(shape.width) + "x" + std::to_string(shape.height) + " (" + RatioText(shape.ratio) + ")";
++}
++
++//! A bar that is measured again and again, a row more or a row less by what the encoder made of the one beside the picture:
++//! what most of the measurements say
++class CUsual
++{
++public:
++  //! \param bar the bar that was taken, and \p rows how large it was this time
++  void Seen(int bar, int rows)
++  {
++    if (bar != m_bar)
++      *this = CUsual(bar);
++    if (const int more = rows - bar; std::abs(more) <= NEAR)
++      ++m_times[more + NEAR];
++  }
++  int Of(int bar) const
++  {
++    const auto most = std::ranges::max_element(m_times);
++    return bar == m_bar && *most > m_times[NEAR] ? bar + static_cast<int>(most - m_times.begin()) - NEAR : bar;
++  }
++  CUsual() = default;
++
++private:
++  explicit CUsual(int bar) : m_bar(bar) {}
++
++  static constexpr int NEAR = SUBTITLES::BARS::TOLERANCE_ROWS;
++  int m_bar = 0;
++  std::array<int, 2 * NEAR + 1> m_times{};
++};
++
++//! The bars at the two sides, as they were measured. A picture that is lit up to the edge of its frame has none there; and
++//! those of a film are the same at both sides, and stay: a doorway in the dark is as black as a bar, and has not its place
++class CSides
++{
++public:
++  static constexpr int MEASURES = 6; //!< that saw both edges, in the same place
++  static constexpr double SECONDS = 10.0; //!< ... over this time at least
++
++  void Measured(const SUBTITLES::BARS::Measure& left, const SUBTITLES::BARS::Measure& right, double seconds)
++  {
++    const int width = left.height;
++    if (width <= 0 || right.height != width)
++      return;
++    constexpr int NEAR = SUBTITLES::BARS::TOLERANCE_ROWS;
++    const int black = std::min(left.black, right.black);
++    if (black == 0)
++    {
++      // (something is lit in the outermost columns)
++      m_bar = 0;
++      m_times = 0;
++      return;
++    }
++    if (m_bar && std::max(left.black, right.black) + NEAR < *m_bar)
++      m_bar.reset(); // the picture is wider than it was
++    const bool edges = left.edge && right.edge && std::abs(left.black - right.black) <= 2 * NEAR;
++    if (edges && m_bar && std::abs(black - *m_bar) <= NEAR)
++      m_usual.Seen(*m_bar, black);
++    if (!edges || (m_bar && std::abs(black - *m_bar) <= NEAR))
++      return;
++    if (m_times == 0 || std::abs(black - m_seen) > NEAR)
++    {
++      m_times = 0;
++      m_first = seconds;
++      m_seen = black;
++    }
++    m_seen = std::min(m_seen, black);
++    m_last = seconds;
++    if (++m_times >= MEASURES && seconds - m_first >= SECONDS)
++    {
++      m_times = 0;
++      m_since = m_first;
++      m_bar = m_seen;
++    }
++  }
++
++  //! the columns at each side; none: not known yet
++  std::optional<int> Now() const { return m_bar ? std::optional(m_usual.Of(*m_bar)) : std::nullopt; }
++  //! when the bars that there are were first seen
++  double Since() const { return m_since; }
++  //! Whether others are being seen, that may turn out to be bars
++  bool Doubtful(double seconds) const { return m_times > 0 && seconds - m_last < SECONDS / 2.0; }
++
++private:
++  std::optional<int> m_bar;
++  CUsual m_usual;
++  double m_since = 0.0;
++  int m_times = 0;
++  int m_seen = 0;
++  double m_first = 0.0;
++  double m_last = 0.0;
++};
++
++//! The bar at the top or at the bottom, and whether what was measured bears it out
++class CEdge
++{
++public:
++  //! What the metadata say; a measurement may say less (CBarsHysteresis)
++  void Told(int height, int rows) { m_bar.L5(height, rows); }
++
++  void Measured(const SUBTITLES::BARS::Measure& m, double seconds)
++  {
++    using namespace SUBTITLES::BARS;
++    m_bar.Measured(m, seconds);
++    const int rows = m_bar.Now().rows;
++    if (rows > 0 && m_bar.Now().how != HOW_L5 && m.edge)
++      m_usual.Seen(rows, m.black);
++    if ((rows > 0 && m_bar.Now().how != HOW_L5) || (m.edge && std::abs(m.black - rows) <= TOLERANCE_ROWS) ||
++        (rows == 0 && m.fillsEdge && m.black == 0))
++      m_seen = rows;
++  }
++
++  //! The metadata say something else: what bore out the bar was of before it
++  void Forget() { m_seen = -1; }
++
++  int Rows() const { return m_usual.Of(m_bar.Now().rows); }
++  bool Seen() const { return m_seen >= 0 && std::abs(m_seen - Rows()) <= SUBTITLES::BARS::TOLERANCE_ROWS; }
++  double Since() const { return m_bar.Since(); }
++
++private:
++  // (the narrow ones too: those of 1.85:1 in a frame of 16:9 are of one row in fifty)
++  SUBTITLES::BARS::CBarsHysteresis m_bar{0.0};
++  int m_seen = -1;
++  CUsual m_usual;
++};
++
++class CFilmShape
++{
++public:
++  //! that of the video that plays
++  static CFilmShape& Get()
++  {
++    static CFilmShape shape;
++    return shape;
++  }
++
++  //! Somebody looks at it now: the player information, on the TV or on a phone
++  void Look(bool on) { m_looked = on; }
++  bool Looked() const { return m_looked; }
++
++  /*!
++   * \brief The picture that is about to be drawn
++   * \param video its number: another one begins again
++   * \param width, height its samples, and \p ratio its shape as it is shown, bars and all
++   */
++  void Picture(unsigned int video, int width, int height, double ratio, Eyes eyes)
++  {
++    if (video != m_video || width != m_width || height != m_height || eyes != m_eyes)
++    {
++      const bool looked = m_looked;
++      *this = CFilmShape();
++      m_looked = looked;
++      m_video = video;
++      m_width = width;
++      m_height = height;
++      m_eyes = eyes;
++    }
++    m_ratio = ratio;
++  }
++
++  /*!
++   * \brief What its own metadata say of its bars. Nothing where there are none, they are of something else, or they were
++   *        left aside because what is in the pictures says otherwise (CDVBridgeGLES::L5LeftAside())
++   * \param seconds a clock that goes forward
++   */
++  void Told(const std::optional<Bars>& bars, double seconds)
++  {
++    if (m_height <= 0 || (bars && !Fits(*bars)))
++      return;
++    if (bars != m_told)
++    {
++      const double before = Now().ratio;
++      m_top.Told(m_height, bars ? bars->top : 0);
++      m_bottom.Told(m_height, bars ? bars->bottom : 0);
++      m_top.Forget();
++      m_bottom.Forget();
++      // (other bars at its sides: what was measured there is of before them)
++      if (BesideIt(bars) != BesideIt(m_told))
++        m_sides = {};
++      m_told = bars;
++      m_tells = m_tells || (bars && bars->Any());
++      if (Now().ratio != before)
++        m_changed = seconds;
++    }
++    if (ByMetadata())
++      m_at = seconds;
++  }
++
++  //! A measurement was read back: of the rows at the top and at the bottom
++  void Measured(const SUBTITLES::BARS::Measure& top, const SUBTITLES::BARS::Measure& bottom, double seconds)
++  {
++    if (m_height <= 0 || top.height != m_height || bottom.height != m_height)
++      return;
++    const double before = Now().ratio;
++    m_top.Measured(top, seconds);
++    m_bottom.Measured(bottom, seconds);
++    Believe();
++    m_at = seconds;
++    if (Now().ratio != before)
++      m_changed = std::min(seconds, std::max(m_top.Since(), m_bottom.Since()));
++  }
++
++  //! ... and of the columns at its sides
++  void MeasuredSides(const SUBTITLES::BARS::Measure& left, const SUBTITLES::BARS::Measure& right, double seconds)
++  {
++    if (left.height != m_width)
++      return;
++    const double before = Now().ratio;
++    m_sides.Measured(left, right, seconds);
++    Believe();
++    if (Now().ratio != before)
++      m_changed = m_sides.Now().value_or(0) > 0 ? m_sides.Since() : seconds;
++  }
++
++  //! Whether these pictures can be measured where they are drawn: until somebody says so, they cannot
++  void Sees(bool can) { m_sees = can; }
++
++  //! Whether what is at its sides is measured too (not of two pictures in a frame), and in which rows there is film
++  bool Sides(int& from, int& rows) const
++  {
++    from = m_top.Rows();
++    rows = m_height - from - m_bottom.Rows();
++    return m_eyes == Eyes::ONE;
++  }
++
++  Shape Now() const
++  {
++    Shape shape;
++    if (m_height <= 0 || m_width <= 0 || !(m_ratio > 0.0))
++      return shape;
++    const bool told = ByMetadata();
++    if (!told && !(m_top.Seen() && m_bottom.Seen() && (m_eyes != Eyes::ONE || m_sides.Now())))
++    {
++      shape.from = m_looked && m_sees ? From::NOT_YET : From::NOTHING;
++      return shape;
++    }
++    const int side = m_eyes == Eyes::ONE ? m_sides.Now().value_or(0) : 0;
++    const Bars bars = told ? *m_told : Bars{side, side, m_top.Rows(), m_bottom.Rows()};
++    const int across = m_eyes == Eyes::BESIDE ? m_width / 2 : m_width;
++    const int down = m_eyes == Eyes::ABOVE ? m_height / 2 : m_height;
++    if (across - bars.left - bars.right <= 0 || down - bars.top - bars.bottom <= 0)
++      return shape;
++    shape.width = across - bars.left - bars.right;
++    shape.height = down - bars.top - bars.bottom;
++    shape.from = told ? From::METADATA : From::MEASURED;
++    shape.ratio = EyeRatio() * (static_cast<double>(shape.width) / across) / (static_cast<double>(shape.height) / down);
++    return shape;
++  }
++
++  /*!
++   * \brief Its ratio at this very moment, and since when it is that one, for what happens in a film: 0 where nobody says
++   *        it now. What was seen some time ago is good for a page, and the film may have changed meanwhile. DOUBTFUL while
++   *        there may be bars at its sides: it takes longer to know those than the others
++   */
++  static constexpr double DOUBTFUL = -1.0;
++  double Live(double seconds, double& since) const
++  {
++    since = m_changed;
++    if (m_eyes == Eyes::ONE && m_sides.Doubtful(seconds))
++      return DOUBTFUL;
++    return seconds - m_at < LIVE_S ? Now().ratio : 0.0;
++  }
++
++private:
++  static constexpr double LIVE_S = 3.0; //!< (it is measured twice a second)
++
++  bool Fits(const Bars& b) const
++  {
++    return b.left >= 0 && b.right >= 0 && b.top >= 0 && b.bottom >= 0 && b.left + b.right < m_width &&
++           b.top + b.bottom < m_height;
++  }
++
++  static int BesideIt(const std::optional<Bars>& b) { return b ? std::min(b->left, b->right) : 0; }
++
++  //! The metadata say bars, and there is picture in them
++  bool Denied() const
++  {
++    constexpr int NEAR = SUBTITLES::BARS::TOLERANCE_ROWS;
++    return m_top.Rows() + NEAR < m_told->top || m_bottom.Rows() + NEAR < m_told->bottom ||
++           (m_sides.Now() && *m_sides.Now() + NEAR < BesideIt(m_told));
++  }
++
++  //! Metadata that were wrong once in this film are not believed when they say that there are no bars
++  void Believe() { m_tells = m_tells && !(m_told && m_told->Any() && Denied()); }
++
++  //! What the metadata say is the shape of the film
++  bool ByMetadata() const
++  {
++    if (!m_told)
++      return false;
++    if (m_told->Any())
++      return !Denied();
++    // (of none, by a film whose metadata do say them, and nobody has seen bars since)
++    return m_tells && !(m_top.Seen() && m_top.Rows() > 0) && !(m_bottom.Seen() && m_bottom.Rows() > 0);
++  }
++
++  //! Of one eye. Two of them beside each other are each half as wide, or they are drawn narrow in a frame as wide as any
++  double EyeRatio() const
++  {
++    if (m_eyes == Eyes::BESIDE && m_ratio > 2.6)
++      return m_ratio / 2.0;
++    if (m_eyes == Eyes::ABOVE && m_ratio < 1.25)
++      return m_ratio * 2.0;
++    return m_ratio;
++  }
++
++  bool m_looked = false;
++  bool m_sees = false;
++  unsigned int m_video = 0;
++  int m_width = 0;
++  int m_height = 0;
++  double m_ratio = 0.0;
++  Eyes m_eyes = Eyes::ONE;
++  std::optional<Bars> m_told;
++  bool m_tells = false; //!< they have said bars in this film, and nothing contradicted them
++  double m_at = -1e9; //!< when something last said it
++  double m_changed = 0.0; //!< since when it is as it is
++  CEdge m_top;
++  CEdge m_bottom;
++  CSides m_sides;
++};
++
++} // namespace KODI::FILM_SHAPE
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 8126bf8d8774a71a1387e3b490685bb40bd72515..db8c0a44e79828af9202923d66b89d718be94820 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -923,26 +923,77 @@ void CLinuxRendererGLES::SubtitleBarsTick(int index)
+   }
+   if (!m_barsMeasured || m_textureTarget != GL_TEXTURE_2D || index < 0 || index >= NUM_BUFFERS)
+     return;
++  const std::optional<LumaPlane> luma = LumaOf(index);
++  if (!luma)
++    return;
++  // (Hades, 3.1: a measurement of a picture from before its metadata said other bars does not say that these are wrong)
++  if (m_filmBarsMoved)
++    m_barsMeasure.Forget();
++  KODI::SUBTITLES::BARS::Measure measure;
++  KODI::SUBTITLES::BARS::Measure measureTop; // (Hades: the bar above the picture)
++  if (m_barsMeasure.Tick(luma->id, luma->width, luma->height, static_cast<int>(m_sourceWidth),
++                         static_cast<int>(m_sourceHeight), luma->scale, luma->black, measure,
++                         &measureTop))
++  {
++    const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
++    m_subtitleBars.Measured(measure, seconds);
++    m_subtitleBarsTop.Measured(measureTop, seconds);
++    // (Hades, 3.1: and the shape of the film takes it along)
++    KODI::FILM_SHAPE::CFilmShape::Get().Measured(measureTop, measure, seconds);
++  }
++}
++
++std::optional<CLinuxRendererGLES::LumaPlane> CLinuxRendererGLES::LumaOf(int index) const
++{
++  if (m_textureTarget != GL_TEXTURE_2D || index < 0 || index >= NUM_BUFFERS)
++    return std::nullopt;
+   const CPictureBuffer& buf = m_buffers[index];
+   const CYuvPlane& luma = buf.fields[FIELD_FULL][0];
+   if (!luma.id || luma.pixpertex_x != 1 || luma.pixpertex_y != 1)
+-    return;
++    return std::nullopt;
+   // (the texture of a plane of more than 8 bits holds its codes as Kodi's shaders read them:
+   // CConvertMatrix scales such a texture by 65535 / (2^bits - 1); limited range is black at 16/255)
+   const float scale = buf.m_srcTextureBits > 8
+                           ? 65535.0f / static_cast<float>((1 << buf.m_srcTextureBits) - 1)
+                           : 1.0f;
+   const float black = buf.m_srcFullRange ? 0.0f : 16.0f / 255.0f;
+-  KODI::SUBTITLES::BARS::Measure measure;
+-  KODI::SUBTITLES::BARS::Measure measureTop; // (Hades: the bar above the picture)
+-  if (m_barsMeasure.Tick(luma.id, luma.texwidth, luma.texheight, static_cast<int>(m_sourceWidth),
+-                         static_cast<int>(m_sourceHeight), scale, black, measure,
+-                         &measureTop))
++  return LumaPlane{luma.id, static_cast<int>(luma.texwidth), static_cast<int>(luma.texheight), scale, black};
++}
++
++void CLinuxRendererGLES::FilmShapeTick(int index)
++{
++  // Hades (3.1): the shape of the film (FilmShape.h) while somebody looks at it: half a second between two pictures that
++  // are measured, as for the subtitles, one for the bars above and below and the next one for those at its sides. Where
++  // the first ones are measured for something else (SubtitleBarsTick()), only the others are. It is a request of its
++  // own: nothing that uses the bars for something begins to do so because a page is open.
++  auto& film = KODI::FILM_SHAPE::CFilmShape::Get();
++  const std::optional<LumaPlane> luma = LumaOf(index);
++  film.Sees(luma && !m_filmMeasure.Failed());
++  if (!luma || !film.Looked())
+   {
+-    const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
+-    m_subtitleBars.Measured(measure, seconds);
+-    m_subtitleBarsTop.Measured(measureTop, seconds);
++    m_filmMeasure.Release();
++    return;
+   }
++  if (m_filmBarsMoved)
++    m_filmMeasure.Forget();
++  int from = 0, rows = 0;
++  const bool sides = film.Sides(from, rows);
++  // (the turn that is asked for is that of the next picture that is measured, not of the one that is read)
++  if (sides && (m_barsMeasured || !m_filmMeasure.StartedTurned()))
++    m_filmMeasure.Turned(from, rows);
++  else if (!m_barsMeasured)
++    m_filmMeasure.Upright();
++  else
++    return;
++  KODI::SUBTITLES::BARS::Measure last, first;
++  if (!m_filmMeasure.Tick(luma->id, luma->width, luma->height, static_cast<int>(m_sourceWidth),
++                          static_cast<int>(m_sourceHeight), luma->scale, luma->black, last, &first))
++    return;
++  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  if (m_filmMeasure.ReadTurned())
++    film.MeasuredSides(first, last, seconds);
++  else
++    film.Measured(first, last, seconds);
+ }
+ 
+ void CLinuxRendererGLES::LogPictureSettings(const VideoPicture& picture,
+@@ -4020,6 +4071,7 @@ void CLinuxRendererGLES::UnInit()
+ 
+   glFinish();
+   m_barsMeasure.Release(); // (Hades: SubtitleBarsGLES.h)
++  m_filmMeasure.Release();
+ 
+ #ifdef HAVE_DVBRIDGE
+   // (first: the end of the native output publishes the player information once more)
+@@ -4230,7 +4282,11 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+       return false;
+     // Hades: subtitles in the black bars: the picture measured (SubtitleBarsTick())
+     if (m_currentField == FIELD_FULL)
++    {
+       SubtitleBarsTick(index);
++      FilmShapeTick(index);
++      m_filmBarsMoved = false;
++    }
+   }
+ 
+ #ifdef HAVE_DVBRIDGE
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 3052e027a326cc49e9bf88db167000d0f3d50aaf..ee08b81fde77bbd369c35f178f182afaa5f15065 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -164,6 +164,18 @@ protected:
+   KODI::SUBTITLES::BARS::CBarsMeasureGLES m_barsMeasure;
+   std::chrono::steady_clock::time_point m_barsSettingRead{};
+   bool m_barsForPlayback = false; //!< requested by subtitles or the projector
++  //! Hades (3.1): the luma of the picture in a slot, as it is measured: what of its texture is 0 to 1 of the range of its
++  //! codes, and the black of the video there; none where it is not a texture of one sample per texel
++  struct LumaPlane
++  {
++    GLuint id;
++    int width, height;
++    float scale, black;
++  };
++  std::optional<LumaPlane> LumaOf(int index) const;
++  //! Hades (3.1): the shape of the film, measured while somebody looks at it (FilmShape.h)
++  void FilmShapeTick(int index);
++  KODI::SUBTITLES::BARS::CBarsMeasureGLES m_filmMeasure;
+   //! Hades: says in kodi.log which settings change the picture of this video from the film
+   //! (settings/PictureDefaults.h): nativeDV, it goes out as Dolby Vision; dvAsHdr10, a Dolby Vision
+   //! video rebuilt as HDR10
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index ea8b0f5f5fadc4fe54ac18d7920ecaca141a7b32..63206f6e81b1e8b810e95a1cebe05f5c14932373 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1341,6 +1341,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+                                     m_Queue[m_presentsource].l5Bottom,
+                                     m_Queue[m_presentsource].l5Top,
+                                     m_overlays.BitmapAreaWanted());
++      m_pRenderer->SetFilmPicture(m_Queue[m_presentsource].filmVideo, m_Queue[m_presentsource].filmBars);
+       // Hades: and the shape of the picture presented, for the lens memory of a projector, while
+       // that control wants it (network/ProjectorFeed.h): the frame as Kodi shows it and the bar
+       // under its active picture (a renderer that does not measure bars says none)
+@@ -1956,6 +1957,25 @@ void CRenderManager::ReadActiveArea(const VideoPicture& picture, SPresent& slot)
+ #endif
+ }
+ 
++std::optional<KODI::FILM_SHAPE::Bars> CRenderManager::FilmBarsOf(const VideoPicture& picture)
++{
++#ifdef HAVE_DVBRIDGE
++  // (those that Hades makes for an HDR10 picture say where it is, and not what is in it: ReadActiveArea())
++  if (picture.doviMeasured || picture.doviFromHdr10Plus || !picture.doviMetadata.Data())
++    return std::nullopt;
++  const int width = static_cast<int>(picture.iWidth), height = static_cast<int>(picture.iHeight);
++  int area[4] = {};
++  unsigned int offsets[4] = {};
++  if (dvbridge_l5_area(picture.doviMetadata.Data(), picture.doviMetadata.Size(), width, height,
++                       CDVBridgeGLES::L5OfPicture(picture.doviVideo), area, nullptr, offsets) ||
++      CDVBridgeGLES::L5LeftAside(picture.doviVideo, offsets))
++    return std::nullopt;
++  return KODI::FILM_SHAPE::Bars{area[0], width - area[2], area[1], height - area[3]};
++#else
++  return std::nullopt;
++#endif
++}
++
+ void CRenderManager::SubtitleBarsToOverlays()
+ {
+   // Hades: subtitles in the black bars (SubtitleBars.h): the bar of the picture presented, with the
+@@ -2039,6 +2059,8 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
+   m.serial = ++m_addSerial; // (Hades: CSeekTrace)
+   m.sideData = picture.sideData;
+   ReadActiveArea(picture, m);
++  m.filmBars = FilmBarsOf(picture);
++  m.filmVideo = picture.doviVideo;
+   // (Hades: overlays picked for another picture are not this one's: OverlaySelection.h)
+   if (m.overlays.valid && m.overlays.pts != picture.pts)
+     m.overlays = {};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index cf14b02cabee2b94d5663d3e3151f09744aeb88a..3543647da7bf093235b007a991f0ade9e5983f7c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -423,6 +423,10 @@ protected:
+     int l5Height = 0;
+     int l5Bottom = 0;
+     int l5Top = 0; //!< (Hades: the rows above it)
++    //! Hades (3.1): all of them, as the film's own metadata say them, and the number of the video, for its shape
++    //! (FilmShape.h)
++    std::optional<KODI::FILM_SHAPE::Bars> filmBars;
++    unsigned int filmVideo = 0;
+     //! Hades: the overlays the picture may show and what they were picked with
+     //! (OverlaySelection.h); none for a slot that is free
+     KODI::VIDEOPLAYER::OverlayPick overlays;
+@@ -442,6 +446,9 @@ protected:
+   ACTIVEAREA::CAreaHysteresis m_activeArea;
+   //! One reading for zoom, subtitles, projector lens memory and the video analyzer.
+   void ReadActiveArea(const VideoPicture& picture, SPresent& slot);
++  //! Hades (3.1): the bars that the film's own metadata say, for its shape (FilmShape.h). They are at hand, so they are
++  //! read whether somebody looks or not: what the film was like before is known then
++  static std::optional<KODI::FILM_SHAPE::Bars> FilmBarsOf(const VideoPicture& picture);
+   //! Hades: the bar of the picture presented to the subtitles (render thread)
+   void SubtitleBarsToOverlays();
+   //! Hades: the frames added so far, and the seeks whose first frame is to come (m_presentlock)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+index 963300c6726bf757b8d7074154b9af374dbf9db8..aa6bedc67a65c9869a7a6845fc3aea13e9622fe2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+@@ -256,8 +256,12 @@ constexpr const char* HOW_SHRUNK = "measured: picture shows in the bar that was
+ class CBarsHysteresis
+ {
+ public:
++  //! \param least the share of the picture under which a bar is none (Hades, 3.1: the shape of the film is told with
++  //!        the narrow ones too, as those of 1.85:1: FilmShape.h)
++  explicit CBarsHysteresis(double least = MIN_BAR_SHARE) : m_leastShare(least) {}
++
+   //! a new video: no bar until one is seen
+-  void Reset() { *this = CBarsHysteresis(); }
++  void Reset() { *this = CBarsHysteresis(m_leastShare); }
+ 
+   //! the active area of a Dolby Vision picture of height rows leaves bottom rows under it (0: the
+   //! whole picture, which says nothing)
+@@ -313,6 +317,7 @@ public:
+     {
+       m_grow = 0;
+       m_l5Contradicted = m_l5;
++      m_since = seconds;
+       Take(m.across, HOW_SHRUNK);
+       m_bar.fillsEdge = filled;
+       return;
+@@ -337,11 +342,14 @@ public:
+     if (m_grow >= GROW_MEASURES && seconds - m_growFirst >= GROW_SECONDS)
+     {
+       m_grow = 0;
++      m_since = m_growFirst;
+       Take(m_growMin, HOW_MEASURED);
+     }
+   }
+ 
+   const Bar& Now() const { return m_bar; }
++  //! Hades (3.1): when a measurement first saw the bar as it is, which is before it was taken (on its clock)
++  double Since() const { return m_since; }
+ 
+   //! Hades (3.0): the rows of the bar that nothing of the film was seen in: for the shape of the user's screen
+   //! (windowing/ScreenShape.h), on which the film fits whole, with the subtitles burnt into its bars. A subtitle that
+@@ -353,13 +361,13 @@ private:
+   {
+     if (height != m_bar.height)
+     {
+-      *this = CBarsHysteresis();
++      Reset();
+       m_bar.height = height;
+     }
+   }
+   void Take(int rows, const char* how)
+   {
+-    if (rows < MIN_BAR_SHARE * m_bar.height)
++    if (rows < m_leastShare * m_bar.height)
+       rows = 0;
+     m_bar.rows = rows;
+     m_bar.fillsEdge = false;
+@@ -376,6 +384,8 @@ private:
+   int m_grow = 0;
+   int m_growMin = 0;
+   double m_growFirst = 0.0;
++  double m_since = 0.0;
++  double m_leastShare;
+ };
+ 
+ //! The border of Kodi's text subtitles (SUBTITLES::STYLE::BorderType)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
+index ca0fa2b58974e7c44bfec3390a0024a3895f08c5..e73ac1d900288d32ebb2c9e1b3418b33821b8880 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include <cstring>
+ #include <string>
++#include <utility>
+ 
+ namespace KODI::SUBTITLES::BARS
+ {
+@@ -28,14 +29,21 @@ void main()
+ 
+ // a texel of the target: band x of the columns, rows 2y and 2y + 1 of the picture (the row 0 of the
+ // target is the top of the picture: the rows read back are in the order of the picture). Every other
+-// column of the band is read.
++// column of the band is read. Turned on its side, its rows are the columns of the picture, and its bands
++// go across the rows from u_from on.
+ constexpr const char* FRAGMENT = R"(#version 300 es
+ precision highp float;
+ precision highp int;
+ uniform highp sampler2D u_luma;
+ uniform ivec2 u_size;
+ uniform float u_scale;
++uniform bool u_turned;
++uniform int u_from;
+ out vec4 o_colour;
++float Luma(int across, int row)
++{
++  return texelFetch(u_luma, u_turned ? ivec2(row, u_from + across) : ivec2(across, row), 0).r;
++}
+ void main()
+ {
+   int band = int(gl_FragCoord.x);
+@@ -46,8 +54,8 @@ void main()
+   float m = 0.0;
+   for (int x = x0; x < x1; x += 2)
+   {
+-    m = max(m, texelFetch(u_luma, ivec2(x, row), 0).r);
+-    m = max(m, texelFetch(u_luma, ivec2(x, row2), 0).r);
++    m = max(m, Luma(x, row));
++    m = max(m, Luma(x, row2));
+   }
+   o_colour = vec4(clamp(m * u_scale, 0.0, 1.0), 0.0, 0.0, 1.0);
+ }
+@@ -147,6 +155,13 @@ void CBarsMeasureGLES::Release()
+   m_check = {};
+ }
+ 
++void CBarsMeasureGLES::Forget()
++{
++  if (m_fence)
++    glDeleteSync(m_fence);
++  m_fence = nullptr;
++}
++
+ void CBarsMeasureGLES::Fail(const char* what)
+ {
+   m_failed = true;
+@@ -195,6 +210,8 @@ bool CBarsMeasureGLES::Init()
+   m_locLuma = glGetUniformLocation(m_program, "u_luma");
+   m_locSize = glGetUniformLocation(m_program, "u_size");
+   m_locScale = glGetUniformLocation(m_program, "u_scale");
++  m_locTurned = glGetUniformLocation(m_program, "u_turned");
++  m_locFrom = glGetUniformLocation(m_program, "u_from");
+   glGenVertexArrays(1, &m_vao);
+   glGenFramebuffers(1, &m_fbo);
+   glGenTextures(1, &m_target);
+@@ -206,7 +223,7 @@ bool CBarsMeasureGLES::Start(GLuint texture, int width, int height, float scale)
+ {
+   const int rows = (height + 1) / 2;
+   const SavedState saved;
+-  if (rows != m_targetRows)
++  if (rows > m_targetRows)
+   {
+     glBindTexture(GL_TEXTURE_2D, m_target);
+     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, BANDS, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+@@ -233,11 +250,14 @@ bool CBarsMeasureGLES::Start(GLuint texture, int width, int height, float scale)
+   glUniform1i(m_locLuma, 0);
+   glUniform2i(m_locSize, width, height);
+   glUniform1f(m_locScale, scale);
++  glUniform1i(m_locTurned, m_turned);
++  glUniform1i(m_locFrom, m_from);
++  m_startedTurned = m_turned;
+   glBindVertexArray(m_vao);
+   glDrawArrays(GL_TRIANGLES, 0, 3);
+   const int bytes = BANDS * rows * 4;
+   glBindBuffer(GL_PIXEL_PACK_BUFFER, m_pbo);
+-  if (bytes != m_pboBytes)
++  if (bytes > m_pboBytes)
+   {
+     glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
+     m_pboBytes = bytes;
+@@ -261,6 +281,13 @@ bool CBarsMeasureGLES::Tick(GLuint texture,
+ {
+   if (m_failed || !texture || width <= 0 || height <= 0 || width > texWidth || height > texHeight)
+     return false;
++  // (Hades, 3.1: what follows measures the rows of a picture so many samples wide)
++  if (m_turned)
++  {
++    if (m_bandRows < BANDS || m_from < 0 || m_from + m_bandRows > height)
++      return false;
++    height = std::exchange(width, m_bandRows);
++  }
+   bool read = false;
+   if (m_fence)
+   {
+@@ -286,6 +313,7 @@ bool CBarsMeasureGLES::Tick(GLuint texture,
+       if (top)
+         *top = Analyse(static_cast<const uint8_t*>(data), m_rows, 2, m_height, m_black, true);
+       m_check.Read(top, out);
++      m_readTurned = m_startedTurned;
+       read = true;
+       glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+     }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
+index b7eacf3b0c7bec9d539d1adac83d6c7f78218c1a..656fb33c15873fabf8db9e2305c84900c79e68cf 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
+@@ -32,6 +32,9 @@ namespace KODI::SUBTITLES::BARS
+  * stencil tests, culling and the colour mask). Needs OpenGL ES 3.0 (texelFetch, pixel buffers, fences);
+  * where a step fails, it says so in kodi.log once and measures nothing more (the subtitles stay where
+  * Kodi puts them).
++ *
++ * Hades (3.1): the same pass turned on its side, for the bars that a film has beside its picture (4:3 in a frame of
++ * 16:9): Turned(). Its rows are then the columns of the picture, and its bands go across the rows of the film.
+  */
+ class CBarsMeasureGLES
+ {
+@@ -51,6 +54,25 @@ public:
+   static constexpr std::chrono::milliseconds PERIOD_SHAPE{125};
+   void SetPeriod(std::chrono::milliseconds period) { m_period = period; }
+ 
++  //! Hades (3.1): it measures the bars at the sides from now on, on so many rows of the picture from that one on. What
++  //! Tick() gives is then of the right side, and of the left one in its "top"
++  void Turned(int from, int rows)
++  {
++    m_turned = true;
++    m_from = from;
++    m_bandRows = rows;
++  }
++  //! ... and those at the top and at the bottom again, as it begins
++  void Upright() { m_turned = false; }
++  //! Of which of the two the last measurement is that was begun, and that which Tick() has just read back
++  bool StartedTurned() const { return m_startedTurned; }
++  bool ReadTurned() const { return m_readTurned; }
++  //! Hades (3.1): what is on its way is not looked at: the metadata say another area since it was measured, which it
++  //! would seem to contradict
++  void Forget();
++  //! Whether it can measure at all, as far as it is known
++  bool Failed() const { return m_failed; }
++
+   //! A stopped or unavailable detector cannot keep the clipping readout hidden.
+   bool Checking(const Bar& top,
+                 const Bar& bottom,
+@@ -86,7 +108,9 @@ private:
+   EdgeCheck m_check;
+   bool m_failed = false;
+   GLuint m_program = 0;
+-  GLint m_locLuma = -1, m_locSize = -1, m_locScale = -1;
++  GLint m_locLuma = -1, m_locSize = -1, m_locScale = -1, m_locTurned = -1, m_locFrom = -1;
++  bool m_turned = false, m_startedTurned = false, m_readTurned = false;
++  int m_from = 0, m_bandRows = 0;
+   GLuint m_vao = 0;
+   GLuint m_fbo = 0;
+   GLuint m_target = 0;
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index ee2f1cd5a61565fce7681ee47f66007362075359..45bd9388e9be484180bd0312355b17763cfe7bb2 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -1218,25 +1218,6 @@ inline std::string PrimariesName(double rx, double ry, double gx, double gy, dou
+   return "custom";
+ }
+ 
+-/*!
+- * \brief "3840x1606 (2.39:1)": the part of a picture that is not bars, from the offsets of the
+- *        level 5 block of its RPU (pixels of the picture, as the RPU gives them); empty where they
+- *        do not fit the picture
+- */
+-inline std::string PictureArea(int width, int height, int left, int right, int top, int bottom)
+-{
+-  if (width <= 0 || height <= 0 || left < 0 || right < 0 || top < 0 || bottom < 0)
+-    return "";
+-  const int w = width - left - right;
+-  const int h = height - top - bottom;
+-  if (w <= 0 || h <= 0)
+-    return "";
+-  char text[64];
+-  std::snprintf(text, sizeof(text), "%dx%d (%.2f:1)", w, h,
+-                static_cast<double>(w) / static_cast<double>(h));
+-  return text;
+-}
+-
+ // ---- the levels of the Dolby Vision metadata
+ 
+ //! The levels that a stream can carry, in the order of the table
+diff --git a/xbmc/utils/PlaybackLedger.h b/xbmc/utils/PlaybackLedger.h
+index 96183438eb6bc80dfe2493c3170f006ade421660..454c403c65af2178013aade611107b75cd201eaa 100644
+--- a/xbmc/utils/PlaybackLedger.h
++++ b/xbmc/utils/PlaybackLedger.h
+@@ -10,8 +10,11 @@
+ 
+ #include "utils/EngineNow.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <iterator>
+ #include <optional>
+ #include <string>
+@@ -48,7 +51,8 @@ enum class What
+   RESYNC,
+   LAYER,
+   OUTPUT, //!< text: what goes out since then
+-  STEP //!< the drawing was simplified, or no longer is; count: the level
++  STEP, //!< the drawing was simplified, or no longer is; count: the level
++  SHAPE //!< the film itself changes the shape of its picture; count: its ratio since then, in hundredths (CShapes)
+ };
+ 
+ struct Entry
+@@ -232,4 +236,110 @@ private:
+   int64_t m_newStepFilm = 0;
+ };
+ 
++//! The shape of the film (cores/VideoPlayer/VideoRenderers/FilmShape.h) at a look
++struct Shaped
++{
++  double now = 0.0; //!< seconds of a steady clock
++  int64_t film = 0; //!< the time of the video, ms
++  unsigned int video = 0;
++  double ratio = 0.0; //!< its width by its height, without its bars; 0: nobody says it now; less: it is being found out
++  double since = 0.0; //!< since when it is that one, on the same clock
++};
++
++/*!
++ * \brief Hades (3.1): where the film itself opens or closes its picture, each time with its minute: a scene of 1.90:1 in
++ *        one of 2.39:1
++ *
++ * It is what its maker did, and no fault of anything: it is kept apart from the ledger, so that a film that does it a
++ * hundred times pushes nothing out of that one. The first shape that stays is that of the film, and says nothing. Another
++ * one is told once it has stayed for STAYS_S of the film, with the time that it began; a cut that shows the one before for
++ * less than JOINS_S does not end it, so a scene that goes back and forth is one, or none. After a jump, and where nobody
++ * could say the shape for a while, the film is only known again from there on: nothing is told of what was not seen.
++ */
++class CShapes
++{
++public:
++  static constexpr double STAYS_S = 8.0;
++  static constexpr double JOINS_S = 3.0;
++  static constexpr double FOUND_S = 30.0; //!< what is told now can have begun this long before, at most
++  static constexpr double SAME = 0.01; //!< a part of the ratio: a row more or less is the same shape
++  static constexpr double JUMP_S = 2.0; //!< the film went further than the clock by more than this, or back
++  static constexpr size_t MOST = 300;
++
++  void Take(const Shaped& s)
++  {
++    if (!m_last || m_last->video != s.video)
++    {
++      *this = CShapes();
++      m_last = s;
++      return;
++    }
++    const double moved = (s.film - m_last->film) / 1000.0, passed = s.now - m_last->now;
++    // (sound and picture that are synchronised again go on in the same place: that is no jump)
++    const bool jumped = moved < 0.0 || moved > passed + JUMP_S;
++    m_last = s;
++    if (!jumped && s.ratio < 0.0)
++      return;
++    if (jumped || s.ratio <= 0.0)
++    {
++      m_ratio = m_new = 0.0;
++      m_from = s.film;
++      return;
++    }
++    if (Same(s.ratio, m_ratio))
++    {
++      if (m_new > 0.0 && s.film - m_newSeen >= JOINS_S * 1000.0)
++        m_new = 0.0;
++      return;
++    }
++    if (!Same(s.ratio, m_new))
++    {
++      m_new = s.ratio;
++      m_newFilm = std::max(m_from, s.film - static_cast<int64_t>(std::clamp(s.now - s.since, 0.0, FOUND_S) * 1000.0));
++    }
++    m_newSeen = s.film;
++    if (s.film - m_newFilm < STAYS_S * 1000.0)
++      return;
++    if (m_ratio > 0.0)
++      Add({What::SHAPE, m_newFilm, static_cast<int>(std::lround(m_new * 100.0)), {}, {}, s.now - (s.film - m_newFilm) / 1000.0});
++    m_ratio = m_new;
++    m_new = 0.0;
++  }
++
++  const std::vector<Entry>& Entries() const { return m_entries; }
++
++private:
++  static bool Same(double one, double other) { return other > 0.0 && std::abs(one / other - 1.0) <= SAME; }
++
++  void Add(Entry entry)
++  {
++    // (a scene that was gone back to is not told again)
++    if (std::ranges::any_of(m_entries, [&entry](const Entry& e)
++                            { return e.count == entry.count && std::abs(e.film - entry.film) <= 1000 * JOINS_S; }))
++      return;
++    if (m_entries.size() >= MOST)
++      m_entries.erase(m_entries.begin());
++    m_entries.push_back(std::move(entry));
++  }
++
++  std::optional<Shaped> m_last;
++  std::vector<Entry> m_entries;
++  int64_t m_from = 0; //!< from here on it has been seen, ms
++  double m_ratio = 0.0; //!< that of the film now; 0: not known yet
++  double m_new = 0.0; //!< ... and one that may stay
++  int64_t m_newFilm = 0;
++  int64_t m_newSeen = 0;
++};
++
++//! The last of both in the order that they happened, so many at most: the faults first of all, and what the film does with
++//! its picture in the room that they leave
++inline std::vector<Entry> Told(const std::vector<Entry>& faults, const std::vector<Entry>& shapes, size_t most)
++{
++  const size_t some = std::min(faults.size(), most), rest = std::min(shapes.size(), most - some);
++  std::vector<Entry> all(faults.end() - static_cast<std::ptrdiff_t>(some), faults.end());
++  all.insert(all.end(), shapes.end() - static_cast<std::ptrdiff_t>(rest), shapes.end());
++  std::ranges::stable_sort(all, {}, &Entry::at);
++  return all;
++}
++
+ } // namespace KODI::UTILS::LEDGER
+diff --git a/xbmc/utils/PlaybackWatch.cpp b/xbmc/utils/PlaybackWatch.cpp
+index 3cc96c625e5900278212eb38e7526641789ad3cd..e1d4def8a4099f1b08d051aff2eb37eaedf43dad 100644
+--- a/xbmc/utils/PlaybackWatch.cpp
++++ b/xbmc/utils/PlaybackWatch.cpp
+@@ -12,8 +12,15 @@
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "cores/DataCacheCore.h"
++#include "cores/VideoPlayer/VideoRenderers/FilmShape.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "guilib/guiinfo/GUIInfoLabel.h"
++#include "profiles/ProfileManager.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "settings/SettingsComponent.h"
+ #include "utils/EngineNowText.h"
+ #include "utils/StringUtils.h"
+ #include "utils/TimeFormat.h"
+@@ -22,6 +29,8 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
++#include <limits>
++#include <utility>
+ 
+ using namespace KODI::UTILS;
+ using CONNECTION::Origin;
+@@ -37,15 +46,18 @@ struct Row
+   const char* time;
+   const char* text;
+   const char* why;
++  const char* kind;
+ };
+-constexpr std::array<Row, 8> ROWS = {{{"hades.ev.1.time", "hades.ev.1.text", "hades.ev.1.why"},
+-                                      {"hades.ev.2.time", "hades.ev.2.text", "hades.ev.2.why"},
+-                                      {"hades.ev.3.time", "hades.ev.3.text", "hades.ev.3.why"},
+-                                      {"hades.ev.4.time", "hades.ev.4.text", "hades.ev.4.why"},
+-                                      {"hades.ev.5.time", "hades.ev.5.text", "hades.ev.5.why"},
+-                                      {"hades.ev.6.time", "hades.ev.6.text", "hades.ev.6.why"},
+-                                      {"hades.ev.7.time", "hades.ev.7.text", "hades.ev.7.why"},
+-                                      {"hades.ev.8.time", "hades.ev.8.text", "hades.ev.8.why"}}};
++constexpr std::array<Row, 8> ROWS = {{
++    {"hades.ev.1.time", "hades.ev.1.text", "hades.ev.1.why", "hades.ev.1.kind"},
++    {"hades.ev.2.time", "hades.ev.2.text", "hades.ev.2.why", "hades.ev.2.kind"},
++    {"hades.ev.3.time", "hades.ev.3.text", "hades.ev.3.why", "hades.ev.3.kind"},
++    {"hades.ev.4.time", "hades.ev.4.text", "hades.ev.4.why", "hades.ev.4.kind"},
++    {"hades.ev.5.time", "hades.ev.5.text", "hades.ev.5.why", "hades.ev.5.kind"},
++    {"hades.ev.6.time", "hades.ev.6.text", "hades.ev.6.why", "hades.ev.6.kind"},
++    {"hades.ev.7.time", "hades.ev.7.text", "hades.ev.7.why", "hades.ev.7.kind"},
++    {"hades.ev.8.time", "hades.ev.8.text", "hades.ev.8.why", "hades.ev.8.kind"},
++}};
+ 
+ std::string Text(uint32_t id)
+ {
+@@ -78,9 +90,45 @@ std::string EventText(const LEDGER::Entry& entry)
+       return entry.text;
+     case What::STEP:
+       return Text(entry.count > 0 ? 67784 : 67785);
++    case What::SHAPE:
++      return StringUtils::Format(Text(66066), KODI::FILM_SHAPE::RatioText(entry.count / 100.0));
+   }
+   return {};
+ }
++
++//! What the ledger of a film that is over is kept for: one that was left at once says nothing, and the one before stays
++constexpr double WORTH_S = 30.0;
++constexpr const char* LAST_PROPERTY = "hades.last.events";
++
++//! How many pictures of it were lost, and in how long: "3 in 120 min"
++std::string LostText(const LEDGER::CLedger& ledger)
++{
++  const int played = static_cast<int>(ledger.Played());
++  return StringUtils::Format(Text(67439), ledger.LostInAll(),
++                             played < 60 ? StringUtils::Format(Text(14045), played)
++                                         : StringUtils::Format(Text(14044), played / 60));
++}
++
++CGUIWindow* Home()
++{
++  auto* gui = CServiceBroker::GetGUI();
++  return gui ? gui->GetWindowManager().GetWindow(WINDOW_HOME) : nullptr;
++}
++
++unsigned int Profile()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto profiles = component ? component->GetProfileManager() : nullptr;
++  return profiles ? profiles->GetCurrentProfileIndex() : 0;
++}
++
++std::string Title()
++{
++  using namespace KODI::GUILIB::GUIINFO;
++  const std::string show = CGUIInfoLabel::GetLabel("$INFO[VideoPlayer.TVShowTitle]", INFO::DEFAULT_CONTEXT);
++  const std::string title = CGUIInfoLabel::GetLabel("$INFO[VideoPlayer.Title]", INFO::DEFAULT_CONTEXT);
++  return show.empty() || show == title ? title : title.empty() ? show : show + ": " + title;
++}
+ } // namespace
+ 
+ CPlaybackWatch& CPlaybackWatch::Get()
+@@ -94,9 +142,19 @@ void CPlaybackWatch::Look(const Facts& facts, std::chrono::steady_clock::time_po
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   if (facts.video != m_video)
+   {
++    if (m_video != 0)
++      Ended(now);
+     m_video = facts.video;
+     m_meter.Reset();
+     m_ledger = {};
++    m_shapes = {};
++    m_title.clear();
++  }
++  if (m_past && m_past->profile != Profile())
++  {
++    m_past.reset(); // (what one of the house watched is nothing for another)
++    if (auto* home = Home())
++      home->SetProperty(LAST_PROPERTY, "");
+   }
+   if (facts.video == 0 || !player)
+     return;
+@@ -124,6 +182,11 @@ void CPlaybackWatch::Look(const Facts& facts, std::chrono::steady_clock::time_po
+   happened.cause = facts.cause;
+   happened.sourceShort = m_meter.Now() == State::SHORT;
+   m_ledger.Take(happened);
++  m_shapes.Take({at, happened.film, facts.video, facts.ratio, facts.ratioSince});
++  // (an add-on may say it some time after it began)
++  if (m_title.empty() || m_ledger.Played() < 60.0)
++    if (std::string title = Title(); !title.empty())
++      m_title = std::move(title);
+ 
+   CONNECTION::Sample arrived;
+   arrived.now = at;
+@@ -143,6 +206,50 @@ void CPlaybackWatch::Look(const Facts& facts, std::chrono::steady_clock::time_po
+   m_meter.Take(arrived);
+ }
+ 
++void CPlaybackWatch::Ended(std::chrono::steady_clock::time_point now)
++{
++  if (m_ledger.Played() < WORTH_S && m_ledger.Entries().empty())
++    return;
++  m_past = Film{m_ledger, m_shapes, m_title, Profile(), now};
++  // For the page of LibreELEC that says how this PC has been running, in memory as the rest: its name; the pictures lost;
++  // and a line for each thing, with its minute and its reason
++  auto* home = Home();
++  if (!home)
++    return;
++  const Whole whole = WholeOf(*m_past);
++  std::string text = whole.title + "\n\t\t" + Text(67409) + ": " + LostText(m_past->ledger) + "\t";
++  for (const Line& line : whole.lines)
++    text += "\n" + Clock(line.film / 1000.0) + "\t" + (line.what == What::SHAPE ? "shape" : "") + "\t" + line.text + "\t" + line.why;
++  home->SetProperty(LAST_PROPERTY, text);
++}
++
++CPlaybackWatch::Whole CPlaybackWatch::WholeOf(const Film& film)
++{
++  Whole whole;
++  whole.title = film.title;
++  whole.played = static_cast<int>(film.ledger.Played());
++  whole.lost = film.ledger.LostInAll();
++  const auto all = LEDGER::Told(film.ledger.Entries(), film.shapes.Entries(), std::numeric_limits<size_t>::max());
++  for (auto entry = all.rbegin(); entry != all.rend(); ++entry)
++    whole.lines.push_back({entry->film, entry->what, entry->count, EventText(*entry), ENGINE_NOW::WhyText(entry->cause)});
++  return whole;
++}
++
++std::optional<CPlaybackWatch::Whole> CPlaybackWatch::Happened() const
++{
++  if (m_video != 0)
++  {
++    Whole whole = WholeOf({m_ledger, m_shapes, m_title, 0, {}});
++    whole.now = true;
++    return whole;
++  }
++  if (!m_past || m_past->profile != Profile())
++    return std::nullopt;
++  Whole whole = WholeOf(*m_past);
++  whole.ago = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - m_past->ended).count();
++  return whole;
++}
++
+ void CPlaybackWatch::Declare(Properties& info)
+ {
+   for (const char* key :
+@@ -156,6 +263,7 @@ void CPlaybackWatch::Declare(Properties& info)
+     info[row.time] = "";
+     info[row.text] = "";
+     info[row.why] = "";
++    info[row.kind] = "";
+   }
+ }
+ 
+@@ -237,22 +345,20 @@ void CPlaybackWatch::Publish(Properties& info) const
+ 
+   // (how many, and in how long: one in two hours is not one in ten seconds; and how many of them
+   // were at the start or after a jump, which are no fault of anything)
+-  const int played = static_cast<int>(m_ledger.Played());
+-  info["hades.ev.lost"] =
+-      StringUtils::Format(Text(67439), m_ledger.LostInAll(),
+-                          played < 60 ? StringUtils::Format(Text(14045), played)
+-                                      : StringUtils::Format(Text(14044), played / 60));
++  info["hades.ev.lost"] = LostText(m_ledger);
+   if (m_ledger.Early() > 0)
+     info["hades.ev.lostearly"] = StringUtils::Format(Text(67440), m_ledger.Early());
+-  // (the last one first)
+-  auto entry = entries.rbegin();
++  // (the last one first; what the film does with its picture has the room that the rest leaves)
++  const auto told = LEDGER::Told(entries, m_shapes.Entries(), ROWS.size());
++  auto entry = told.rbegin();
+   for (const Row& row : ROWS)
+   {
+-    if (entry == entries.rend())
++    if (entry == told.rend())
+       break;
+     info[row.time] = Clock(entry->film / 1000.0);
+     info[row.text] = EventText(*entry);
+     info[row.why] = ENGINE_NOW::WhyText(entry->cause);
++    info[row.kind] = entry->what == What::SHAPE ? "shape" : "";
+     ++entry;
+   }
+ }
+diff --git a/xbmc/utils/PlaybackWatch.h b/xbmc/utils/PlaybackWatch.h
+index 1180281e2cbb06920eaf0a4d11031f9a3139f66a..b1ae50409566f3f9596b539857d722ae5779d165 100644
+--- a/xbmc/utils/PlaybackWatch.h
++++ b/xbmc/utils/PlaybackWatch.h
+@@ -25,11 +25,15 @@ namespace KODI::UTILS
+ 
+ /*!
+  * \brief Hades: what the player information says of a video beyond this moment: what arrives from
+- *        its source against what it takes (CMeter), and what happened since it began (CLedger)
++ *        its source against what it takes (CMeter), and what happened since it began (CLedger, CShapes)
+  *
+  * The window system looks twice a second while a video plays, with the page closed too: what
+  * happened before the page opened is what it is asked for. That is a handful of numbers that the
+  * player keeps in memory; the words are made for the page alone. The application thread only.
++ *
++ * Hades (3.1): what happened to the last film stays there after it ends, for who wants to know it then (Happened(), and
++ * the home property hades.last.events for "Check this setup"), until another one has played, the profile changes or the
++ * PC is turned off. It is never written to a disk.
+  */
+ class CPlaybackWatch
+ {
+@@ -45,6 +49,8 @@ public:
+     unsigned int seeks = 0; //!< the times that the queue of the renderer was emptied
+     int step = -1; //!< the level that the drawing was lowered to; -1: not known now
+     ENGINE_NOW::Cause cause; //!< why the output and the drawing are as they are
++    double ratio = 0.0; //!< the shape of the film, without its bars (CFilmShape::Live())
++    double ratioSince = 0.0; //!< ... since when it is that one, on the clock of Look()
+   };
+   void Look(const Facts& facts, std::chrono::steady_clock::time_point now);
+ 
+@@ -59,12 +65,48 @@ public:
+   //! the events, one line each, in English: for a report that anyone reads
+   std::vector<std::string> EventsInEnglish() const;
+   std::string OriginInEnglish() const;
++
++  //! One thing that happened, in the language of the interface
++  struct Line
++  {
++    int64_t film = 0; //!< ms
++    LEDGER::What what = LEDGER::What::LOST;
++    int count = 0;
++    std::string text;
++    std::string why;
++  };
++  struct Whole
++  {
++    std::string title;
++    bool now = false; //!< it plays now
++    int64_t ago = 0; //!< the seconds since it ended, else
++    int played = 0; //!< the seconds that it played
++    int lost = 0; //!< the pictures lost in all
++    std::vector<Line> lines; //!< the last one first
++  };
++  //! All that happened to the video that plays, or to the last one where none does; none where there was none
++  std::optional<Whole> Happened() const;
+   //! megabits a second that arrive now, or that the video takes now where that is not known
+   std::optional<double> Mbits() const;
+ 
+ private:
++  struct Film
++  {
++    LEDGER::CLedger ledger;
++    LEDGER::CShapes shapes;
++    std::string title;
++    unsigned int profile = 0;
++    std::chrono::steady_clock::time_point ended;
++  };
++  static Whole WholeOf(const Film& film);
++  //! The video that played is over: what happened to it is kept
++  void Ended(std::chrono::steady_clock::time_point now);
++
+   CONNECTION::CMeter m_meter;
+   LEDGER::CLedger m_ledger;
++  LEDGER::CShapes m_shapes;
++  std::string m_title;
++  std::optional<Film> m_past; //!< the last one
+   CONNECTION::Origin m_origin = CONNECTION::Origin::UNKNOWN;
+   bool m_counted = false;
+   unsigned int m_looks = 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 02e941f89d5a34978b5a64b4225dd574d08df336..b6d4eb19bf484862a7e8dd4931ab697433822af9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -47,6 +47,7 @@
+ #ifdef HAVE_DVBRIDGE
+ #include "ProfileMapping.h"
+ #include "cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h"
++#include "cores/VideoPlayer/VideoRenderers/FilmShape.h"
+ #include "cores/VideoPlayer/VideoRenderers/HadesScopesGL.h"
+ #include "cores/VideoPlayer/VideoRenderers/HadesScopesInput.h"
+ #include "cores/VideoPlayer/VideoRenderers/HadesScopesService.h"
+@@ -17097,6 +17098,8 @@ void CWinSystemGbmGLESContext::WatchPlayback(const std::map<std::string, std::st
+     facts.seeks = m_dvStepSeeks.load(std::memory_order_relaxed);
+     facts.step = m_engineStep;
+     facts.cause = m_engineNow.cause;
++    facts.ratio = KODI::FILM_SHAPE::CFilmShape::Get().Live(
++        std::chrono::duration<double>(now.time_since_epoch()).count(), facts.ratioSince);
+   }
+   KODI::UTILS::CPlaybackWatch::Get().Look(facts, now);
+ 
+@@ -20296,6 +20299,9 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+   // Hades: the values are worked out for the page (or the check), and once for the playback summary
+   // (PublishPlaybackSummary()), the page closed or not
+   const bool shown = publishing.values || summary;
++  // Hades (3.1): the shape of the film is measured while somebody looks at it (FilmShape.h)
++  if (!summary)
++    KODI::FILM_SHAPE::CFilmShape::Get().Look(publishing.values);
+   if (!summary && !publishing.values && !m_playerInfoShown)
+     return;
+   // Release the sampler when the page closes even if another reader keeps the details alive.
+@@ -20459,6 +20465,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+       {"hades.play.skipped", ""},
+       {"hades.out.ratefit", ""},
+       {"hades.video.area", ""},
++      {"hades.video.areafrom", ""},
+       {"hades.video.zoom", ""},
+       {"hades.video.projector", ""},
+       {"hades.video.television", ""},
+@@ -21167,23 +21174,16 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+                                               EstuaryWord(51834, "not given"));
+     const double videoFps = cache.GetVideoFps();
+     info["hades.out.ratefit"] = FitRate(modeHz, videoFps);
+-    // the part of the picture that is not bars, where the RPU says (its level 5: hades.dv.l5 is
+-    // "left / right / top / bottom" as the RPU gives them). Hades: read as the serializer and the
+-    // zoom read them (dvbridge_l5_offsets_area()): as offsets of the picture, or of a 3840x2160
+-    // master it was scaled or cropped from, and as measured for the video (CDVBridgeGLES::L5OfPicture());
+-    // as offsets of the picture alone, an HD encode that kept the RPU of its master was said to
+-    // have twice its bars
++    // Hades (3.1): the shape of the film without the bars that are in its pictures, and who says it: its own metadata, or
++    // the pictures themselves (FilmShape.h). While it is not known yet that is said, and never the whole frame instead
+     {
+-      int width = 0, height = 0;
+-      unsigned int offsets[4] = {};
+-      int area[4] = {};
+-      if (std::sscanf(info["hades.video.size"].c_str(), "%dx%d", &width, &height) == 2 &&
+-          std::sscanf(dv("hades.dv.l5").c_str(), "%u / %u / %u / %u", &offsets[0], &offsets[1],
+-                      &offsets[2], &offsets[3]) == 4 &&
+-          !dvbridge_l5_offsets_area(width, height, offsets,
+-                                    CDVBridgeGLES::L5OfPicture(DVBRIDGE::VideoNumber()), area))
+-        info["hades.video.area"] =
+-            PictureArea(width, height, area[0], width - area[2], area[1], height - area[3]);
++      using KODI::FILM_SHAPE::From;
++      const KODI::FILM_SHAPE::Shape shape = KODI::FILM_SHAPE::CFilmShape::Get().Now();
++      info["hades.video.area"] = KODI::FILM_SHAPE::Text(shape);
++      info["hades.video.areafrom"] = shape.from == From::METADATA   ? "film"
++                                     : shape.from == From::MEASURED ? "measured"
++                                     : shape.from == From::NOT_YET  ? "wait"
++                                                                    : "";
+     }
+     // Hades: the zoom to the active area, what it does now or why it does nothing
+     info["hades.video.zoom"] = ActiveAreaZoomText(m_dvFit);

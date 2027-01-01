@@ -7,7 +7,7 @@ PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE="https://github.com/hadesdevls/LibreELEC-Hades"
 PKG_URL=""
 PKG_DEPENDS_TARGET="toolchain Python3:host x265:host ffmpeg:host"
-PKG_LONGDESC="The clips of Check this setup: the Hades check card in SDR, HDR10, HLG and Dolby Vision, and its sounds, made at build time."
+PKG_LONGDESC="The clips of Check picture and sound: the Hades check card in SDR, HDR10, HLG and Dolby Vision, and its sounds, made at build time."
 PKG_TOOLCHAIN="manual"
 
 # The clips are made here, at build time, by the scripts of clips/ from patterns of their own: nothing of

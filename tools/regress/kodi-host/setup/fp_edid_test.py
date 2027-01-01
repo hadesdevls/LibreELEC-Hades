@@ -4,9 +4,9 @@
 # fp_edid_test.py (1.2.3, issue #33): tools/hades-fp-test/hades-fp-edid-test.py, the test EDID with 3D_present for a
 # display without 3D (the owner's test of frame packing on an RTX 4080 with an LG C5): on real EDIDs (an LG C5 direct
 # and through a sound bar, a receiver, an older LG) and made ones:
-#  - 3D_present read back by a reader of its own (hades_check.edid_3d() of LibreELEC-settings, which Check this setup
-#    uses) and by the tool's; every checksum right; nothing else of the EDID changed but the HDMI vendor block, which is
-#    one or two bytes longer where HDMI_Video_present was not set, and what follows it moved by that much
+#  - 3D_present read back by a reader of its own (hades_check.edid_3d() of LibreELEC-settings, which Check picture and
+#    sound uses) and by the tool's; every checksum right; nothing else of the EDID changed but the HDMI vendor block,
+#    which is one or two bytes longer where HDMI_Video_present was not set, and what follows it moved by that much
 #  - which mandatory formats it then declares (1080p24 where VIC 32 is listed)
 #  - an EDID with 3D already, one without an HDMI vendor block, one with no room left: said, never a wrong EDID
 #  - the parameter of "off" names no connector (nothing loaded, nothing said by the kernel); "on" names the connector
@@ -77,7 +77,7 @@ for arg in EDIDS:
         check(False, '%s: %s' % (name, e))
         continue
     check(hc.edid_3d(new) and tool.declares_3d(new) and tool.declares_3d(own) == hc.edid_3d(own),
-          '%s: 3D_present read back by Check this setup\'s reader and the tool\'s, which read the EDID before alike '
+          '%s: 3D_present read back by Check picture and sound\'s reader and the tool\'s, which read the EDID before alike '
           '(%s)' % (name, said))
     check(not hc.edid_3d(own) or 'lg-c5' not in name, '%s: the LG C5 declares no 3D of its own' % name)
     check(sums_right(new) and len(new) == len(own), '%s: every checksum right, the same size' % name)

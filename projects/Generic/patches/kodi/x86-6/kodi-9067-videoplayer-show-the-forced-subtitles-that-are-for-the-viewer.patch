@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:21:49 +0000
+Subject: [PATCH] VideoPlayer: show the forced subtitles that are for the
+ viewer
+
+With "Forced only", forced subtitles were looked for in one language
+alone. A track in the language of the interface now shows also over
+sound in another one, and so does one that says no language where it is
+the only one. A full subtitle file beside the film no longer hides the
+forced track inside it (Kodi issue 28117).
+
+With "None" or "Forced only", a Blu-ray shows the forced lines alone,
+unless the disc or the viewer chooses others.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   1 +
+ .../DVDInputStreams/BlurayPgLanguage.h        |  33 +++--
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  28 +++--
+ .../DVDInputStreams/DVDInputStreamBluray.h    |   7 +-
+ xbmc/cores/VideoPlayer/ForcedOnlySubtitles.h  | 113 ++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  96 ++++++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   6 +
+ 7 files changed, 257 insertions(+), 27 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/ForcedOnlySubtitles.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 5542e0ae93fc6b596b950a7a066d8b29a12df68c..cf75bdd3301508948e96094f693c4316c0bfba28 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -82,6 +82,7 @@ set(HEADERS AudioSinkAE.h
+             FilmMemory.h
+             FilmMemoryItem.h
+             FilmTimer.h
++            ForcedOnlySubtitles.h
+             ForcedSubtitleStandIn.h
+             OverlayFrameMatch.h
+             OverlaySelection.h
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPgLanguage.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPgLanguage.h
+index 81ece567cab766563c5d4cf247c1eeb34b60d73b..f533bfc3c96e86246f4f4aed65ea7ed41b0a11df 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPgLanguage.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayPgLanguage.h
+@@ -10,23 +10,26 @@
+ 
+ /*!
+  * \file BlurayPgLanguage.h
+- * \brief Hades: with the subtitles set to "None", libbluray is given the language of the audio it
+- *        will play as its subtitle language, so that only the forced lines of a Blu-ray show.
++ * \brief Hades: with the subtitles set to "None" or "Forced only", only the forced lines of a Blu-ray
++ *        show: libbluray is told so, and given the language of the audio it will play as its subtitle
++ *        language.
+  *
+  * Where the disc's program does not choose its streams, libbluray chooses them when a playlist
+  * starts (_update_stream_psr_by_lang()): the first audio stream in the player's audio language,
+  * else the first one; then the first subtitle stream in the player's subtitle language, else the
+  * first one, hidden; a subtitle stream in the language of that audio is hidden too. A hidden
+  * stream shows only the objects of its pictures marked forced, as on a player whose subtitles are
+- * off. Kodi gives libbluray the subtitle language of its own language for "None"
++ * off. Kodi gives libbluray the subtitle language of its own language for "None" and "Forced only"
+  * (CLangInfo::GetDVDSubtitleLanguage()), so a disc that has no audio in it but has subtitles in it
+- * shows them whole, which "None" does not ask for. Given the language of the audio that libbluray
+- * will play, the subtitle stream it picks is in that language and hidden. The audio is that of
+- * the title that plays: of the main title with the disc's menus (the one a disc's menus start,
+- * bd_get_main_title(), asked before they start), of the playlist itself without them. A disc whose
+- * program chooses its streams goes on choosing them. "Forced only" keeps the language it had: with
+- * the disc's menus it follows the player's rule, which shows the subtitles of the player's
+- * language over audio in another one.
++ * showed them whole, which neither asks for.
++ *
++ * Two things keep them hidden. libbluray is told that the viewer wants the forced lines alone
++ * (BLURAY_PLAYER_SETTING_PG_FORCED_ONLY): what it selects by itself is then never displayed whole, in
++ * any playlist and also where the audio does not say its language. And it is given the language of
++ * the audio that it will play as its subtitle language, for the program of a disc that compares the
++ * two to choose its streams. The audio is that of the title that plays: of the main title with the
++ * disc's menus (the one a disc's menus start, bd_get_main_title(), asked before they start), of the
++ * playlist itself without them. A disc whose program chooses its streams goes on choosing them.
+  */
+ 
+ #include <algorithm>
+@@ -40,6 +43,14 @@
+ 
+ namespace KODI::BLURAYSUBTITLES
+ {
++//! Whether this preferred subtitle language (locale.subtitlelanguage) asks for no more than forced lines
++inline bool ForcedLinesOnly(std::string wanted)
++{
++  std::transform(wanted.begin(), wanted.end(), wanted.begin(),
++                 [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; });
++  return wanted == "none" || wanted == "forced_only";
++}
++
+ //! The language code as libbluray compares it (str_to_uint32(): its first three bytes)
+ inline std::string Code(const std::string& language)
+ {
+@@ -54,7 +65,7 @@ inline bool Undetermined(const std::string& language)
+ }
+ 
+ /*!
+- * \brief The subtitle language to give libbluray with the subtitles set to "None"
++ * \brief The subtitle language to give libbluray with the subtitles set to "None" or "Forced only"
+  * \param audioLanguage the audio language given to libbluray (BLURAY_PLAYER_SETTING_AUDIO_LANG)
+  * \param titleAudio the languages of the audio streams of the first play item of the title that
+  *        plays, in the order of its stream number table; empty where it is not known
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index f7c7b59d913713a281c80cdc31be14a3328260e6..39fcf5a3213fcd0b34d77d46a56155f401ec99b8 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -539,10 +539,10 @@ bool CDVDInputStreamBluray::Open()
+       m_titleInfo = GetTitleLongest();
+   }
+ 
+-  // Hades: with the subtitles set to "None", the subtitle stream that libbluray chooses is one it
+-  // hides, in the language of the audio it plays, and only its forced lines show
++  // Hades: with the subtitles set to "None" or "Forced only", the subtitle stream that libbluray
++  // chooses is one it hides, in the language of the audio it plays, and only its forced lines show
+   // (BlurayPgLanguage.h)
+-  SubtitleLanguageForNone();
++  ForcedSubtitlesOnly();
+ 
+   if (m_navmode)
+   {
+@@ -746,14 +746,19 @@ void CDVDInputStreamBluray::SelectSubtitleStream(int pid, bool visible)
+     TellUserChoice();
+ }
+ 
+-void CDVDInputStreamBluray::SubtitleLanguageForNone()
++void CDVDInputStreamBluray::ForcedSubtitlesOnly()
+ {
+-  const auto settings{CServiceBroker::GetSettingsComponent()->GetSettings()};
+-  if (!m_bd || !StringUtils::EqualsNoCase(
+-                   settings->GetString(CSettings::SETTING_LOCALE_SUBTITLELANGUAGE),
+-                   std::string(LANGINFO::subLanguageNone)))
++  const std::string wanted{CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
++      CSettings::SETTING_LOCALE_SUBTITLELANGUAGE)};
++  if (!m_bd || !KODI::BLURAYSUBTITLES::ForcedLinesOnly(wanted))
+     return;
+ 
++#if defined(BD_HAVE_PG_FORCED_ONLY)
++  // what libbluray selects by itself, in every playlist and whatever the languages, is not displayed
++  // whole; what the disc's program or the user selects is displayed as they say
++  bd_set_player_setting(m_bd, BLURAY_PLAYER_SETTING_PG_FORCED_ONLY, 1);
++#endif
++
+   // the audio language given to the disc (SetupPlayerSettings()), and the audio of the title that
+   // plays: the main title with the menus, the playlist itself without them
+   const std::string audioLang{g_langInfo.GetDVDAudioLanguage().AsIso6392T()};
+@@ -763,9 +768,10 @@ void CDVDInputStreamBluray::SubtitleLanguageForNone()
+   const std::string language{KODI::BLURAYSUBTITLES::LanguageForNone(audioLang, titleAudio)};
+   bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_PG_LANG, language.c_str());
+   CLog::Log(LOGINFO,
+-            "CDVDInputStreamBluray::Open - subtitles set to none: the disc is given \"{}\" as its "
+-            "subtitle language (audio language \"{}\"; the audio of the {}: {})",
+-            language, audioLang, m_navmode ? "main title" : "title",
++            "CDVDInputStreamBluray::Open - subtitles set to {}: the disc shows the forced lines alone "
++            "until it or the user chooses others, and is given \"{}\" as its subtitle language (audio "
++            "language \"{}\"; the audio of the {}: {})",
++            wanted, language, audioLang, m_navmode ? "main title" : "title",
+             titleAudio.empty() ? std::string("not known") : StringUtils::Join(titleAudio, ","));
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 6506411b65fa141cea22164cd33c06b6f3f90fe5..bdda8a60bad1348738e066cd33f874b11c552eed 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -500,9 +500,10 @@ protected:
+   //! Hades: tell the disc the streams the player chose, by their numbers in the stream number table
+   //! of the play item being played (m_eventLock held; m_clip is that play item)
+   void TellUserChoice();
+-  //! Hades: with the subtitles set to "None", the subtitle language given to the disc is the
+-  //! language of the audio it will play (BlurayPgLanguage.h); before the title starts
+-  void SubtitleLanguageForNone();
++  //! Hades: with the subtitles set to "None" or "Forced only", the disc is told so, and given the
++  //! language of the audio it will play as its subtitle language (BlurayPgLanguage.h); before the
++  //! title starts
++  void ForcedSubtitlesOnly();
+ 
+   //! The clip information of the play item being played, ie. every stream its m2ts carries (see
+   //! GetStreamInfo). Owned, and only valid while m_clip refers to the same play item.
+diff --git a/xbmc/cores/VideoPlayer/ForcedOnlySubtitles.h b/xbmc/cores/VideoPlayer/ForcedOnlySubtitles.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6665855d93caa397fef3031594246fbb31a23d13
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/ForcedOnlySubtitles.h
+@@ -0,0 +1,113 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file ForcedOnlySubtitles.h
++ * \brief Hades: which forced subtitles show with the subtitles set to "Forced only"
++ *
++ * Forced subtitles are the few lines that a viewer needs whatever the language: a sign, a line of another people.
++ * "Forced only" names no language, and Kodi took the one of the audio setting, or, where that names none either
++ * ("Media default", "Original language", "User interface language"), the one of the audio that plays. A film that plays
++ * in Italian for a viewer whose Kodi is in English did not show its English forced subtitles; a film whose only forced
++ * track says no language did not show it whatever played; and a subtitle file beside the film, which goes first and
++ * stays hidden with this setting, kept the forced track inside it from being shown at all.
++ *
++ * A file beside the video that shows by the player's own rule stays. Otherwise the forced tracks are looked at in the
++ * languages that the viewer can be expected to follow, one after the other, and last the one that says none. Where
++ * there is no such track, everything is as it was.
++ *
++ * (The case of the interface language: xbmc/xbmc#28117 by crawfish3141, and CroqueMr's xbmc PR 282, which shows it
++ * where it is the only track and marked default.)
++ */
++
++#include <array>
++#include <cstddef>
++#include <vector>
++
++namespace KODI::VIDEOPLAYER::FORCEDONLY
++{
++//! What the choice needs of a subtitle stream
++struct Track
++{
++  bool forced{false};
++  bool isDefault{false}; //!< the file marks it to be shown
++  bool known{false}; //!< it says its language
++  bool asked{false}; //!< in the language that the audio setting names
++  bool ui{false}; //!< in the language of the interface
++  bool audio{false}; //!< in the language of the audio that plays
++  int variety{0}; //!< how well it fits the variety wanted (castellano, latino...): more is better
++  bool file{false}; //!< a file beside the video, or a list of files
++  bool shows{false}; //!< the player's own rule shows it
++};
++
++/*!
++ * \brief The forced track to show among those inside the video and beside it
++ * \param tracks the subtitle streams, in the order in which the player tries them
++ * \param audioChosen whether the viewer chose the audio that plays: its companion goes first then, as Kodi changes the
++ *        forced subtitles with the audio
++ * \param interfaceAsked whether the audio is asked for in the language of the interface, which is then what the viewer
++ *        wants to follow, and not only what can be expected
++ * \return its position, -1 where there is none
++ */
++inline int Choose(const std::vector<Track>& tracks, bool audioChosen, bool interfaceAsked)
++{
++  using Test = bool Track::*;
++  const std::array<Test, 3> order =
++      audioChosen      ? std::array<Test, 3>{&Track::audio, &Track::asked, &Track::ui}
++      : interfaceAsked ? std::array<Test, 3>{&Track::ui, &Track::audio, &Track::asked}
++                       : std::array<Test, 3>{&Track::asked, &Track::audio, &Track::ui};
++
++  for (const Test in : order)
++  {
++    int best = -1;
++    for (std::size_t i = 0; i < tracks.size(); ++i)
++    {
++      const Track& track = tracks[i];
++      if (!track.forced || !track.known || !(track.*in))
++        continue;
++      if (best < 0 || track.variety > tracks[best].variety ||
++          (track.variety == tracks[best].variety && track.isDefault && !tracks[best].isDefault))
++        best = static_cast<int>(i);
++    }
++    if (best >= 0)
++      return best;
++  }
++
++  // One that says no language: what it is for is known all the same where it is the only one, or the only one of them
++  // that the file marks to be shown. Of several, one could be anybody's.
++  int unknown = -1;
++  int unknownDefault = -1;
++  int unknowns = 0;
++  int unknownDefaults = 0;
++  for (std::size_t i = 0; i < tracks.size(); ++i)
++  {
++    if (!tracks[i].forced || tracks[i].known)
++      continue;
++    ++unknowns;
++    unknown = static_cast<int>(i);
++    if (tracks[i].isDefault)
++    {
++      ++unknownDefaults;
++      unknownDefault = static_cast<int>(i);
++    }
++  }
++  if (unknowns == 1)
++    return unknown;
++  return unknownDefaults == 1 ? unknownDefault : -1;
++}
++
++//! The same, but for a file that the player shows by its own rule, which goes first in that order: -1 then as well
++inline int Pick(const std::vector<Track>& tracks, bool audioChosen, bool interfaceAsked)
++{
++  if (!tracks.empty() && tracks.front().shows && tracks.front().file)
++    return -1;
++  return Choose(tracks, audioChosen, interfaceAsked);
++}
++} // namespace KODI::VIDEOPLAYER::FORCEDONLY
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index d10849e7ef7569e8820c5ae040365e1f95ff8419..9bc045e4970977516168fcd4c69ebdc2eb1a2b6d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -24,6 +24,7 @@
+ #include "DVDInputStreams/DVDFactoryInputStream.h"
+ #include "DVDInputStreams/DVDInputStream.h"
+ #include "FileBitRate.h"
++#include "ForcedOnlySubtitles.h"
+ #include "ForcedSubtitleStandIn.h"
+ #include "MatroskaEditionChoice.h"
+ #include "MultiviewChoice.h"
+@@ -462,6 +463,8 @@ public:
+   bool relevant(const SelectionStream& ss) const { return !m_filter(ss); }
+   // \brief Hades: the variety of the subtitle language wanted (UNKNOWN: none)
+   KODI::UTILS::LanguageVariety Variety() const { return m_filter.Variety(); }
++  // \brief Hades: whether only forced subtitles are wanted, and no stream was chosen
++  bool ForcedOnly() const { return m_filter.IsPreferredForced() && m_subStream < 0; }
+ 
+   bool operator()(const SelectionStream& lh, const SelectionStream& rh) const
+   {
+@@ -580,6 +583,54 @@ public:
+   }
+ };
+ 
++/*!
++ * \brief Hades: the stream to show with the subtitles set to "Forced only" (ForcedOnlySubtitles.h)
++ * \param streams the subtitle streams, in the order of the predicate
++ * \param audioChosen whether the viewer chose the audio that plays
++ * \return its position, -1 where the predicate decides alone
++ */
++int ForcedOnlyStream(const std::vector<SelectionStream>& streams,
++                     const PredicateSubtitlePriority& psp,
++                     const CLanguageTag& playedAudioLang,
++                     bool audioChosen)
++{
++  if (!psp.ForcedOnly())
++    return -1;
++
++  const CLanguageTag& asked = g_langInfo.GetAudioLanguage(false);
++  // (the setting of the subtitles names no language here)
++  const CLanguageTag& ui = g_langInfo.GetSubtitleLanguage(true);
++
++  std::vector<KODI::VIDEOPLAYER::FORCEDONLY::Track> tracks;
++  tracks.reserve(streams.size());
++  for (const SelectionStream& ss : streams)
++  {
++    const int source = STREAM_SOURCE_MASK(ss.source);
++    KODI::VIDEOPLAYER::FORCEDONLY::Track track;
++    track.forced = (ss.flags & FLAG_FORCED) != 0;
++    track.isDefault = (ss.flags & FLAG_DEFAULT) != 0;
++    track.known = IsKnownLanguage(ss.language);
++    track.asked = track.known && IsKnownLanguage(asked) && ss.language.Matches(asked);
++    track.ui = track.known && IsKnownLanguage(ui) && ss.language.Matches(ui);
++    track.audio =
++        track.known && IsKnownLanguage(playedAudioLang) && ss.language.Matches(playedAudioLang);
++    if (track.asked || track.ui || track.audio)
++      track.variety = KODI::UTILS::CLanguageVariety::Affinity(
++          StreamUtils::WantedVariety(track.asked ? asked
++                                     : track.ui  ? ui
++                                                 : playedAudioLang),
++          KODI::UTILS::CLanguageVariety::OfStream(ss.language, ss.name));
++    track.file = source == STREAM_SOURCE_DEMUX_SUB || source == STREAM_SOURCE_TEXT;
++    track.shows = psp.relevant(ss);
++    tracks.push_back(track);
++  }
++  return KODI::VIDEOPLAYER::FORCEDONLY::Pick(
++      tracks, audioChosen,
++      StringUtils::EqualsNoCase(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
++                                    CSettings::SETTING_LOCALE_AUDIOLANGUAGE),
++                                std::string(LANGINFO::audioLanguageDefault)));
++}
++
+ class PredicateVideoFilter
+ {
+ private:
+@@ -1771,7 +1822,18 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+   if (m_CurrentSubtitle.source == STREAM_SOURCE_VIDEOMUX)
+     CloseStream(m_CurrentSubtitle, false);
+ 
+-  for (const auto& stream : m_SelectionStreams.Get(StreamType::SUBTITLE, psp))
++  std::vector<SelectionStream> subtitles = m_SelectionStreams.Get(StreamType::SUBTITLE, psp);
++  // Hades: "Forced only": the forced subtitles that are for this viewer (ForcedOnlySubtitles.h)
++  const int forcedOnly =
++      isDefaultVideosettings
++          ? ForcedOnlyStream(subtitles, psp, as.language,
++                             m_processInfo->GetVideoSettings().m_AudioStream >= 0)
++          : -1;
++  if (forcedOnly >= 0)
++    std::rotate(subtitles.begin(), subtitles.begin() + forcedOnly,
++                subtitles.begin() + forcedOnly + 1);
++
++  for (const auto& stream : subtitles)
+   {
+     if (OpenStream(m_CurrentSubtitle, stream.demuxerId, stream.id, stream.source))
+     {
+@@ -1783,7 +1845,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+       // video specific settings: respect the user's choice
+       if (isDefaultVideosettings)
+       {
+-        if (!psp.relevant(stream))
++        if (!psp.relevant(stream) && !(forcedOnly >= 0 && &stream == &subtitles.front()))
+           visible = false;
+ 
+         // Hades: hidden, the picture stream in the language of the audio is read in place of this
+@@ -7866,8 +7928,38 @@ bool CVideoPlayer::OpenSubtitleStream(const CDVDStreamInfo& hint)
+   return true;
+ }
+ 
++bool CVideoPlayer::ShowForcedOnly()
++{
++  // (a DVD's navigator and a Blu-ray's menus choose the subtitles themselves, by the disc's program)
++  if (!m_pInputStream || m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) ||
++      (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && m_State.menuType != MenuType::NONE))
++    return false;
++  const CVideoSettings vs = m_processInfo->GetVideoSettings();
++  if (!vs.m_SubtitleOn || !vs.m_isDefaultVideoSettings.value_or(true))
++    return false;
++
++  const SelectionStream as = m_SelectionStreams.Get(StreamType::AUDIO, GetAudioStream());
++  const PredicateSubtitlePriority psp(as.language, vs.m_SubtitleStream);
++  const std::vector<SelectionStream> streams = m_SelectionStreams.Get(StreamType::SUBTITLE, psp);
++  const int at = ForcedOnlyStream(streams, psp, as.language, true);
++  if (at < 0)
++    return false;
++
++  // the one chosen now is the one that shows, none stands in for it
++  ForgetForcedStandIn();
++  if ((!streams[at].IsCurrent(m_CurrentSubtitle) || m_CurrentSubtitle.demuxDisabled) &&
++      !OpenStream(m_CurrentSubtitle, streams[at].demuxerId, streams[at].id, streams[at].source))
++    return false;
++  SetSubtitleVisibleInternal(true);
++  return true;
++}
++
+ void CVideoPlayer::AdaptForcedSubtitles()
+ {
++  // Hades: "Forced only": the forced subtitles for the new audio, also where none showed
++  if (ShowForcedOnly())
++    return;
++
+   SelectionStream ss = m_SelectionStreams.Get(StreamType::SUBTITLE, GetSubtitle());
+   if (ss.flags & StreamFlags::FLAG_FORCED)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 4c140ead49d70293593313b7a59cbae2b6ae9018..b1df0ea90921e3a09404086efe0e4414c2355606 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -499,6 +499,12 @@ protected:
+   *          If these are not available, subtitles are disabled.
+   */
+   void AdaptForcedSubtitles();
++  /*!
++   * \brief Hades: with the subtitles set to "Forced only", show those for the audio that the viewer
++   *        changed to (ForcedOnlySubtitles.h)
++   * \return false where there are none, or the viewer chose the subtitles: as Kodi does then
++   */
++  bool ShowForcedOnly();
+   // Hades: nextFollows, the playback goes on with another stream of the type
+   // (IDVDStreamPlayerAudio::CloseStreamForNext())
+   bool CloseStream(CCurrentStream& current, bool bWaitForBuffers, bool nextFollows = false);

@@ -27,6 +27,7 @@
 // it; neither is called without FB_BRIGHT); FB_NOBARS=1: the bars that the metadata declares left out; with FB_LL=<1|2> as well, Dolby Vision Low-Latency, the picture mapped to a
 // display of that peak, set after brighter than mastered (1) or before it (2): what the serializer is told of brighter
 // than mastered is said for each picture ("picture <N> brighter: ...", on stdout only).
+// FB_REQUIRE_EARLY_PACK=1: fail if the direct conversion retried without writing the bars first.
 // Usage: fidbench <data dir> <out dir> <tag> <picture> [<picture> ...]
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -445,6 +446,18 @@ static void Draw(struct gl* g, const struct fid_gl_layer* bl, const struct fid_g
     const char* dwhy = NULL;
     dsource = direct && dvbridge_render_source(g->renderer, &dwhy);
 #endif
+  }
+  if (envi("FB_REQUIRE_EARLY_PACK", 0))
+  {
+    const int early = dvbridge_render_early_mask(g->renderer, true);
+    if (!direct || dsource || early != 1)
+    {
+      printf("FAIL picture %u: expected direct conversion with bars first (direct %d, source %d, bars %d)\n",
+             number, direct, dsource, early);
+      ++g_failures;
+    }
+    else
+      printf("picture %u: direct conversion wrote bars first\n", number);
   }
   n += snprintf(text + n, sizeof text - n,
                 "picture %u tag %s: source %dx%d, residual drawn %d, source transport %d (%s), direct %d (source %d), "

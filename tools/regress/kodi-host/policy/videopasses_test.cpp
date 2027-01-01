@@ -59,6 +59,32 @@ int main()
                                                        gap.Text(1000).find("window none") != std::string::npos);
   CVideoPasses none;
   Check("without any, nothing is added to the line", none.Text(0).empty());
+#ifndef OLD_RULE
+  CGuiPasses draws;
+  Check("idle passes and unknown refresh rates have no GUI timing",
+        !draws.Slow(false, 33000, 60.0) && !draws.Slow(true, 33000, 0.0) &&
+            !draws.Slow(true, 33000, -1.0) && draws.Text().empty());
+  Check("a 33 ms GUI pass is slow at 60 Hz, not at film refresh",
+        draws.Slow(true, 33000, 60.0) && !draws.Slow(true, 33000, 23.976));
+  Check("a GUI pass on the boundary does not exceed it",
+        !draws.Slow(true, 25000, 60.0) && draws.Slow(true, 25001, 60.0) &&
+            !draws.Slow(true, 25025, 59.94) && draws.Slow(true, 25026, 59.94) &&
+            !draws.Slow(true, 12500, 120.0) && draws.Slow(true, 12501, 120.0));
+  Check("GUI timing keeps the longest pass and counts shorter ones",
+        draws.Count(49999, 60.0, 4, 31, 14, 0) && draws.Count(50000, 59.94, 6, 17, 27, 19) &&
+            !draws.Count(33000, 60.0, 2, 2, 29, 0) && draws.count == 3 && draws.below50 == 2);
+  Check("neither an equal pass nor a shorter one replaces the original timing",
+        !draws.Count(50000, 60.0, 17, 31, 2, 0) && draws.count == 4 && draws.below50 == 2 &&
+            draws.modeMs == 19 && draws.processMs == 6 && draws.renderMs == 27);
+  draws.windows = "10000";
+  const std::string details = draws.Text();
+  Check("report the phase times and mode change of the same GUI pass",
+        details.find("longest 50000 us at 59.940 Hz") != std::string::npos &&
+            details.find("process 6 ms, frame move 17 ms, render 27 ms") != std::string::npos &&
+            details.find("mode change within this pass 19 ms, window 10000") != std::string::npos);
+  draws = {};
+  Check("a new reporting interval starts empty", draws.Text().empty() && !draws.below50);
+#endif
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
   return failures != 0;
 }

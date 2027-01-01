@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:53:49 +0000
+Subject: [PATCH] PVR: say which channel is on, and whether there is another
+ group
+
+Estuary marks the channel that is on in its lists, and the list of
+channels over the picture tells the skin whether there is another group
+to go to. A program or a recording without a genre says none, and not
+"Other / Unknown".
+---
+ addons/skin.estuary/xml/Variables.xml        | 2 ++
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp         | 5 ++---
+ xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp | 5 +++++
+ xbmc/pvr/epg/Epg.cpp                         | 8 ++++++++
+ xbmc/pvr/epg/Epg.h                           | 7 +++++++
+ xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp       | 3 ++-
+ 6 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 9f4a111a249f5dc3157c61e30b1c6d410c529380..6531c39b6ccec8516576ab0690d1955a1ef43035 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -2,6 +2,8 @@
+ <includes>
+ 	<variable name="PVRStatusImageVar">
+ 		<value condition="ListItem.IsRecording">windows/pvr/record.png</value>
++		<!-- Hades: the channel that is on -->
++		<value condition="ListItem.IsPlaying">overlays/watched/OverlayPlaying-List.png</value>
+ 		<value condition="ListItem.HasTimer | ListItem.HasTimerSchedule">windows/pvr/timer.png</value>
+ 		<value condition="ListItem.HasArchive">windows/pvr/archive.png</value>
+ 		<value condition="ListItem.HasReminder">icons/pvr/timers/bell.png</value>
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index d6dca69a63ea0bb5e4edbf75858bb949b55aa674..3eb9a169c7c1ebaaf3437f74d5c8a019a04eef38 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -14,7 +14,6 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
+-#include "addons/kodi-dev-kit/include/kodi/c-api/addon-instance/pvr/pvr_epg.h"
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+@@ -37,6 +36,7 @@
+ #include "jobs/JobManager.h"
+ #include "network/NetworkFileItemClassify.h"
+ #include "playlists/PlayList.h"
++#include "pvr/epg/Epg.h"
+ #include "pvr/recordings/PVRRecording.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+@@ -250,8 +250,7 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+       case LISTITEM_GENRE:
+       {
+         // Hades: a recording of no kind has none to be told ("Other / Unknown"), as a programme
+-        if (item->HasPVRRecordingInfoTag() &&
+-            item->GetPVRRecordingInfoTag()->GenreType() == EPG_EVENT_CONTENTMASK_UNDEFINED)
++        if (item->HasPVRRecordingInfoTag() && PVR::CPVREpg::IsUnknownGenre(tag->m_genre))
+           return true;
+         const std::string sep{info.GetData3().empty() ? CServiceBroker::GetSettingsComponent()
+                                                             ->GetAdvancedSettings()
+diff --git a/xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp b/xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp
+index 7c811719386244a961389407184a031ec857f757..14a365a316be9cbe42ae280b670c38233aaa51c8 100644
+--- a/xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp
++++ b/xbmc/pvr/dialogs/GUIDialogPVRChannelsOSD.cpp
+@@ -209,6 +209,11 @@ void CGUIDialogPVRChannelsOSD::Update()
+ 
+       m_viewControl.SetItems(*m_vecItems);
+ 
++      // Hades: the skin shows that Left and Right change the group, while there is another to go to
++      const std::shared_ptr<const CPVRChannelGroups> groups{
++          pvrMgr.ChannelGroups()->Get(channel->IsRadio())};
++      SetProperty("Hades.Groups", groups->GetNextGroup(*group) != group ? "true" : "");
++
+       if (!m_group)
+       {
+         m_group = group;
+diff --git a/xbmc/pvr/epg/Epg.cpp b/xbmc/pvr/epg/Epg.cpp
+index 91bc0f71fb49e28c6e0759a84f4fd7dd172a4b4b..c7f00ed63d24c5ba82fb8232102201fe82fcca7a 100644
+--- a/xbmc/pvr/epg/Epg.cpp
++++ b/xbmc/pvr/epg/Epg.cpp
+@@ -443,6 +443,14 @@ bool CPVREpg::UpdateFromScraper(time_t start, time_t end, bool bForceUpdate)
+   return false;
+ }
+ 
++bool CPVREpg::IsUnknownGenre(const std::vector<std::string>& genre)
++{
++  return StringUtils::Join(
++             genre,
++             CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator) ==
++         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(19499);
++}
++
+ const std::string& CPVREpg::ConvertGenreIdToString(int iID, int iSubID)
+ {
+   unsigned int iLabelId = 19499;
+diff --git a/xbmc/pvr/epg/Epg.h b/xbmc/pvr/epg/Epg.h
+index 8f6841dde83e8982af4c630070cfe8df1470f7c0..3cf2f2b8ae6318ad42d6ac9c38f09c6994e3bf2d 100644
+--- a/xbmc/pvr/epg/Epg.h
++++ b/xbmc/pvr/epg/Epg.h
+@@ -258,6 +258,13 @@ public:
+    */
+   static const std::string& ConvertGenreIdToString(int iID, int iSubID);
+ 
++  /*!
++   * @brief Hades: whether a genre is what is written where the client tells none ("Other / Unknown").
++   * @param genre The parts of the genre, as a programme or a recording has them.
++   * @return True if there is no genre to be told to the user.
++   */
++  static bool IsUnknownGenre(const std::vector<std::string>& genre);
++
+   /*!
+    * @brief Check whether this EPG has unsaved data.
+    * @return True if this EPG contains unsaved data, false otherwise.
+diff --git a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+index 4cccfbeb7a4cecebaba689fb36ea1922e08e0e3d..3006eed830b5ba6497b70ddebac533a8bd72e4cc 100644
+--- a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
++++ b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+@@ -30,6 +30,7 @@
+ #include "pvr/channels/PVRChannelGroups.h"
+ #include "pvr/channels/PVRChannelGroupsContainer.h"
+ #include "pvr/channels/PVRRadioRDSInfoTag.h"
++#include "pvr/epg/Epg.h"
+ #include "pvr/epg/EpgContainer.h"
+ #include "pvr/epg/EpgInfoTag.h"
+ #include "pvr/epg/EpgSearchFilter.h"
+@@ -849,7 +850,7 @@ bool CPVRGUIInfo::GetListItemAndPlayerLabel(const CFileItem* item,
+       case VIDEOPLAYER_NEXT_GENRE:
+       case LISTITEM_NEXT_GENRE:
+         // Hades: a programme of no kind has none to be told ("Other / Unknown")
+-        if (epgTag->GenreType() != EPG_EVENT_CONTENTMASK_UNDEFINED)
++        if (!CPVREpg::IsUnknownGenre(epgTag->Genre()))
+           strValue = epgTag->GetGenresLabel(info.GetData3());
+         return true;
+       case VIDEOPLAYER_PLOT:

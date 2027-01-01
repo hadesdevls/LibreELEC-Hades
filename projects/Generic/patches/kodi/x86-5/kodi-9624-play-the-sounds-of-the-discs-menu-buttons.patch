@@ -29,14 +29,14 @@ asked once.
 ---
  .../resources/strings.po                      |   6 +
  system/settings/settings.xml                  |   2 +-
- .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 145 +++++++++++++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 139 +++++++++++++++++-
  .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  15 ++
  .../Engines/ActiveAE/ActiveAESound.cpp        |   1 +
  .../Engines/ActiveAE/ActiveAESound.h          |  16 ++
  xbmc/cores/AudioEngine/Interfaces/AE.h        |  28 ++++
  .../DVDInputStreams/DVDInputStreamBluray.cpp  |  47 ++++--
  .../DVDInputStreams/DVDInputStreamBluray.h    |   7 +
- 9 files changed, 249 insertions(+), 18 deletions(-)
+ 9 files changed, 243 insertions(+), 18 deletions(-)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
 index fd828789805e06d8378fa3b6a835b9da5f6ef514..3875935268792c30b41aa61d7b33f4d68a2468ef 100644
@@ -69,7 +69,7 @@ index e1496f8fa7daa7b6a81cc60614679ad582027ebf..18371a7d548a3c47fda92aa0d7258950
            <default>1</default> <!-- AE_SOUND_IDLE -->
            <constraints>
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8af5eba4e9 100644
+index 8f514d26ddef38331907eb57f66fe891398e1356..a016ee5ebfdd900f6b6ba0958deffd56efc9f56c 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 @@ -59,6 +59,12 @@ constexpr float MIN_WATER_LEVEL_RESAMPLE = 0.1f; // min buffer time in resample
@@ -96,20 +96,7 @@ index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8a
            {
              if (m_settings.guisoundmode == AE_SOUND_OFF ||
                 (m_settings.guisoundmode == AE_SOUND_IDLE && !m_streams.empty()))
-@@ -2249,6 +2257,12 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
-         (*it)->SetConverted(false);
-       }
-     }
-+    // Hades: ... and those of what plays, which are also mixed while a stream runs
-+    for (CActiveAESound* sound : m_sounds)
-+    {
-+      if (sound->IsContent())
-+        sound->SetConverted(false);
-+    }
-     m_sounds_playing.clear();
-   }
- 
-@@ -4161,7 +4175,7 @@ bool CActiveAE::RunStages()
+@@ -4156,7 +4164,7 @@ bool CActiveAE::RunStages()
      if (m_mode != MODE_RAW)
      {
        CSampleBuffer *out = NULL;
@@ -118,7 +105,7 @@ index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8a
        {
          if (m_silenceBuffers && !m_silenceBuffers->m_freeSamples.empty())
          {
-@@ -5367,6 +5381,71 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
+@@ -5362,6 +5370,71 @@ CActiveAE::SyncResult CActiveAE::SyncStream(CActiveAEStream* stream)
    return sync;
  }
  
@@ -190,7 +177,7 @@ index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8a
  void CActiveAE::MixSounds(CSoundPacket &dstSample)
  {
    if (m_sounds_playing.empty())
-@@ -5380,6 +5459,13 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+@@ -5375,6 +5448,13 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
    std::list<SoundState>::iterator it;
    for (it = m_sounds_playing.begin(); it != m_sounds_playing.end(); )
    {
@@ -204,7 +191,7 @@ index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8a
      if (!it->sound->IsConverted())
        ResampleSound(it->sound);
      // Hades: a sound is mixed into a packet of the format that it was converted for. Mixed into
-@@ -5417,6 +5503,9 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+@@ -5412,6 +5492,9 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
      }
      int available_samples = it->sound->GetSound(false)->nb_samples - it->samples_played;
      int mix_samples = std::min(max_samples, available_samples);
@@ -214,7 +201,7 @@ index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8a
      int start = it->samples_played *
                  av_get_bytes_per_sample(it->sound->GetSound(false)->config.fmt) *
                  it->sound->GetSound(false)->config.channels /
-@@ -5428,6 +5517,14 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+@@ -5423,6 +5506,14 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
        out = (float*)dstSample.data[j];
        sample_buffer = (float*)(it->sound->GetSound(false)->data[j]+start);
        int nb_floats = mix_samples * dstSample.config.channels / dstSample.planes;
@@ -229,7 +216,7 @@ index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8a
  #if defined(HAVE_SSE) && defined(__SSE__)
        CAEUtil::SSEMulAddArray(out, sample_buffer, volume, nb_floats);
  #else
-@@ -5437,9 +5534,12 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
+@@ -5432,9 +5523,12 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
      }
  
      it->samples_played += mix_samples;
@@ -243,7 +230,7 @@ index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8a
      {
        it = m_sounds_playing.erase(it);
        continue;
-@@ -7426,6 +7526,34 @@ IAE::SoundPtr CActiveAE::MakeSound(const std::string& file)
+@@ -7421,6 +7515,34 @@ IAE::SoundPtr CActiveAE::MakeSound(const std::string& file)
    return {sound.release(), IAESoundDeleter(*this)};
  }
  
@@ -278,7 +265,7 @@ index 79994c4ac1914aa4549e6d4e62074540bb074840..34debbfcdd9f88b560ed0fc4effe2a8a
  void CActiveAE::FreeSound(IAESound *sound)
  {
    auto* released = static_cast<CActiveAESound*>(sound);
-@@ -7449,15 +7577,18 @@ void CActiveAE::StopSound(CActiveAESound *sound)
+@@ -7444,15 +7566,18 @@ void CActiveAE::StopSound(CActiveAESound *sound)
   */
  void CActiveAE::ResampleSounds()
  {

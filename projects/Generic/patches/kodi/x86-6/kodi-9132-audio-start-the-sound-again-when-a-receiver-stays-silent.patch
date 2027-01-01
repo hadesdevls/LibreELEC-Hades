@@ -1,0 +1,650 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:26:49 +0000
+Subject: [PATCH] Audio: start the sound again when a receiver stays silent
+
+A receiver can lose the sound of a link that is right. An order in the
+sound settings of the player closes the output and opens it again.
+---
+ .../resources/strings.po                      |  12 ++
+ system/keymaps/keyboard.xml                   |   3 +
+ xbmc/application/Application.cpp              |   6 +
+ xbmc/application/ApplicationPlayer.cpp        |  10 ++
+ xbmc/application/ApplicationPlayer.h          |   3 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 132 +++++++++++-------
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |   5 +
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |  12 ++
+ xbmc/cores/IPlayer.h                          |   2 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  77 ++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   9 ++
+ xbmc/input/actions/ActionIDs.h                |   4 +
+ xbmc/input/actions/ActionTranslator.cpp       |   1 +
+ xbmc/network/hadesweb/Orders.h                |   2 +
+ xbmc/network/hadesweb/WebHeard.cpp            |   3 +
+ xbmc/video/dialogs/GUIDialogAudioSettings.cpp |   5 +
+ 16 files changed, 226 insertions(+), 60 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 771fee2e69e41d71a4ae66b703e7f1fb074077ee..4f29bddbe4dd9a4890a413a9e9f239ec9e339ea2 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -38705,3 +38705,15 @@ msgstr ""
+ msgctxt "#67880"
+ msgid "{0}, with the menus"
+ msgstr ""
++
++#. Hades (3.1): a button of the audio settings of the player, for a receiver that stays silent; its help is #67999
++#: xbmc/video/dialogs/GUIDialogAudioSettings.cpp
++msgctxt "#67998"
++msgid "Restart the sound"
++msgstr ""
++
++#. Hades (3.1): help of #67998
++#: xbmc/video/dialogs/GUIDialogAudioSettings.cpp
++msgctxt "#67999"
++msgid "Closes and reopens the sound output, for a receiver or sound bar that stays silent, for instance after a pause or a jump in the film. The film waits about a second, and the picture stays on."
++msgstr ""
+diff --git a/system/keymaps/keyboard.xml b/system/keymaps/keyboard.xml
+index f207f8ac0abab2fc55c7dccaef024fc579382e8e..4fdaff6c68ef5d48c8b622628748598587a56229 100644
+--- a/system/keymaps/keyboard.xml
++++ b/system/keymaps/keyboard.xml
+@@ -223,6 +223,9 @@
+       <!-- Hades: the output off for a moment and on again, with what plays, for a display or an AV receiver that shows
+            no picture after a change of mode -->
+       <l mod="ctrl,shift">ResendSignal</l>
++      <!-- Hades: the sound output closed and opened again, for an AV receiver or a soundbar that stays silent: the film waits
++           about a second, with its picture on -->
++      <u mod="ctrl,shift">RestartSound</u>
+       <f11>HDRToggle</f11>
+     </keyboard>
+   </global>
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index afb3556a44207345c31adb1e3d53f2e0e3df49e3..d4d0388667bbdc89280c4edd54305cc28ddcc5e1 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1260,6 +1260,12 @@ bool CApplication::OnAction(const CAction &action)
+     CServiceBroker::GetWinSystem()->ResendSignal();
+     return true;
+   }
++  // Hades: ... and the sound output alone, for a receiver that stays silent
++  if (action.GetID() == ACTION_RESTART_SOUND)
++  {
++    appPlayer->RestartSound();
++    return true;
++  }
+   // Tone Mapping : switch to next tone map method
+   if (action.GetID() == ACTION_CYCLE_TONEMAP_METHOD)
+   {
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 9c1ff55161c36655ed7fa0be74a99a3d6980761a..a83f89f6cf63ad3363c8ea2a12f93a6bcb25f58b 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/IPlayer.h"
+ #include "cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h"
+@@ -738,6 +739,15 @@ void CApplicationPlayer::FrameAdvance(int frames)
+     player->FrameAdvance(frames);
+ }
+ 
++void CApplicationPlayer::RestartSound()
++{
++  IAE* ae = CServiceBroker::GetActiveAE();
++  if (!ae || !ae->StartAgain())
++    return;
++  if (const std::shared_ptr<IPlayer> player = GetInternal())
++    player->WaitForSound();
++}
++
+ std::string CApplicationPlayer::GetPlayerState()
+ {
+   std::shared_ptr<IPlayer> player = GetInternal();
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index 0214c5f87a33fb94ff20e0103f92c00d71a6326f..092a76a784efa87c41c21a041fbe027924800e3c 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -75,6 +75,9 @@ public:
+   void SetPlaySpeed(float speed);
+   void SetTempo(float tempo);
+   void FrameAdvance(int frames);
++  //! Hades: the sound output closed and opened again, for a receiver that stays silent: what plays
++  //! waits for it, with its picture on (ACTION_RESTART_SOUND)
++  void RestartSound();
+ 
+   void FrameMove();
+   void Render(bool clear, uint32_t alpha = 255, bool gui = true);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 0d707317bd4f26d462ad7f2d9ec29e4f8cbe6896..9354f905807592a986f0e4e212452c83068e2dfa 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -948,6 +948,10 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           return;
+         case CActiveAEControlProtocol::DISPLAYRESET:
+           return;
++        case CActiveAEControlProtocol::STARTAGAIN:
++          // (Hades: without an output, or with one that is about to be opened)
++          CLog::Log(LOGINFO, "ActiveAE - the sound is not started again: its output is not open");
++          return;
+         case CActiveAEControlProtocol::DISPLAYLOST:
+           // a state that does not act on it (unconfigured, draining to reconfigure) still
+           // answers: OnLostDisplay() waits for this on the thread that changes the mode
+@@ -1436,7 +1440,23 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           }
+           msg->Reply(CActiveAEControlProtocol::ACC);
+           return;
++        // Hades: somebody hears nothing (StartAgain()). As with a display that is lost, whatever the
++        // output is, and it opens again by itself
++        case CActiveAEControlProtocol::STARTAGAIN:
++          CLog::Log(LOGINFO, "ActiveAE - the sound starts again: its output closes for {} ms",
++                    START_AGAIN_OFF.count());
++          m_reloadSettings = false;
++          if (m_extEldAway.Waiting())
++            m_extSuspendedChanges.Eld(false);
++          m_extEldAway.End();
+           m_headphonesRefused.clear(); // (they are asked for again, HeadphonesChanged())
++          UnconfigureSink();
++          m_stats.SetSuspended(true);
++          m_state = AE_TOP_CONFIGURED_SUSPEND;
++          m_extDeferData = true;
++          m_extStartsAgain.emplace(START_AGAIN_OFF);
++          m_extTimeout = START_AGAIN_OFF;
++          return;
+         case CActiveAEControlProtocol::DEVICECHANGE:
+         {
+           // Hades: Kodi's bound of three listings of the outputs within a second, with an event
+@@ -1680,70 +1700,32 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+     case AE_TOP_CONFIGURED_SUSPEND:
+       if (port == &m_controlPort)
+       {
+-        bool displayReset = false;
+         switch (signal)
+         {
+         case CActiveAEControlProtocol::DISPLAYRESET:
+           if (m_extSuspended)
+             return;
+           CLog::Log(LOGDEBUG,"CActiveAE - display reset event");
+-          displayReset = true;
+-          [[fallthrough]];
++          OpenSuspended(true);
++          return;
+         case CActiveAEControlProtocol::INIT:
+-          m_extError = false;
+           m_extSuspended = false;
+-          // Hades: and when the display is back after device changes that came while the sink was
+-          // suspended for it (see DEVICECHANGE below), the outputs as they are now; not where only
+-          // ELDs changed and every one is back as the last listing read it, which a listing would
+-          // read again the same (ActiveAESuspendedChanges.h): the audio of a video that starts with
+-          // a change of mode is then not held back by a listing of every output
+-          if (displayReset && m_extSuspendedChanges.ListAgain())
+-            CLog::Log(LOGINFO, "ActiveAE - the outputs changed while the display was being reset: "
+-                               "they are listed again");
+-          else if (displayReset && m_extSuspendedChanges.EldsBackAsListed())
+-            CLog::Log(LOGINFO,
+-                      "ActiveAE - the ELDs of the outputs changed while the display was being "
+-                      "reset and are back as they were listed (the same bytes, and no other device "
+-                      "changed): the outputs are not listed again, and the output is opened again "
+-                      "as it was");
+-          if (!displayReset || m_extSuspendedChanges.ListAgain())
+-          {
+-            m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
+-            m_controlPort.PurgeOut(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
+-            m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECOUNTCHANGE);
+-            m_sink.EnumerateSinkList(true, "");
+-            LoadSettings();
+-            ValidateOutputDevices(false);
+-          }
+-          else if (m_reloadSettings)
+-          {
+-            LoadSettings();
+-          }
+-          m_reloadSettings = false;
+-          m_extSuspendedChanges.Reset();
+-          Configure();
+-          if (!displayReset)
+-            msg->Reply(CActiveAEControlProtocol::ACC);
+-          if (!m_extError)
+-          {
+-            m_state = AE_TOP_CONFIGURED_PLAY;
+-            m_extTimeout = 0ms;
+-          }
+-          else
+-          {
+-            m_state = AE_TOP_ERROR;
+-            m_extTimeout = 500ms;
+-          }
+-          m_stats.SetSuspended(false);
+-          m_extDeferData = false;
++          OpenSuspended(false);
++          msg->Reply(CActiveAEControlProtocol::ACC);
++          return;
++        case CActiveAEControlProtocol::STARTAGAIN: // (Hades: it is closed as it is)
+           return;
+         case CActiveAEControlProtocol::DISPLAYLOST:
+           // The output is already suspended. Keep settings and device changes
+           // accumulated since the first notification.
++          // (Hades: one that was to open by itself waits for the display now, where it is one of it)
++          if (m_sink.GetDeviceType(m_mode == MODE_PCM ? m_settings.device : m_settings.passthroughdevice) == AE_DEVTYPE_HDMI)
++            m_extStartsAgain.reset();
+           msg->Reply(CActiveAEControlProtocol::ACC);
+           return;
+         case CActiveAEControlProtocol::SUSPEND:
+           m_extSuspended = true;
++          m_extStartsAgain.reset(); // (Hades: until Resume())
+           return;
+         case CActiveAEControlProtocol::RECONFIGURE:
+           // Do not reopen the HDMI output before the display is back (or the
+@@ -1801,6 +1783,11 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         {
+         case CActiveAEControlProtocol::TIMEOUT:
+           m_extTimeout = 1000ms;
++          // Hades: closed only for a moment (StartAgain())
++          if (m_extStartsAgain && m_extStartsAgain->IsTimePast())
++            OpenSuspended(true);
++          else if (m_extStartsAgain)
++            m_extTimeout = m_extStartsAgain->GetTimeLeft();
+           return;
+         default:
+           break;
+@@ -4249,6 +4236,49 @@ void CActiveAE::UnconfigureSink()
+ }
+ 
+ 
++/*!
++ * \brief Opens the output that was closed while configured (AE_TOP_CONFIGURED_SUSPEND)
++ * \param listed what is known of the outputs holds, but for the changes that came meanwhile
++ */
++void CActiveAE::OpenSuspended(bool listed)
++{
++  m_extError = false;
++  m_extStartsAgain.reset();
++  // Hades: and when the display is back after device changes that came while the sink was
++  // suspended for it (DEVICECHANGE in that state), the outputs as they are now; not where only
++  // ELDs changed and every one is back as the last listing read it, which a listing would
++  // read again the same (ActiveAESuspendedChanges.h): the audio of a video that starts with
++  // a change of mode is then not held back by a listing of every output
++  if (listed && m_extSuspendedChanges.ListAgain())
++    CLog::Log(LOGINFO, "ActiveAE - the outputs changed while the display was being reset: "
++                       "they are listed again");
++  else if (listed && m_extSuspendedChanges.EldsBackAsListed())
++    CLog::Log(LOGINFO, "ActiveAE - the ELDs of the outputs changed while the display was being "
++                       "reset and are back as they were listed (the same bytes, and no other device "
++                       "changed): the outputs are not listed again, and the output is opened again "
++                       "as it was");
++  if (!listed || m_extSuspendedChanges.ListAgain())
++  {
++    m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
++    m_controlPort.PurgeOut(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
++    m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECOUNTCHANGE);
++    m_sink.EnumerateSinkList(true, "");
++    LoadSettings();
++    ValidateOutputDevices(false);
++  }
++  else if (m_reloadSettings)
++  {
++    LoadSettings();
++  }
++  m_reloadSettings = false;
++  m_extSuspendedChanges.Reset();
++  Configure();
++  m_state = m_extError ? AE_TOP_ERROR : AE_TOP_CONFIGURED_PLAY;
++  m_extTimeout = m_extError ? 500ms : 0ms;
++  m_stats.SetSuspended(false);
++  m_extDeferData = false;
++}
++
+ // A music pause fades the stream before asking the engine to pause.
+ // Keep the next source frame in the normal output queue, where a seek,
+ // a new device or closing the stream will also release it.
+@@ -8177,6 +8207,12 @@ void CActiveAE::OnResetDisplay()
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DISPLAYRESET);
+ }
+ 
++bool CActiveAE::StartAgain()
++{
++  m_floor.Break(AE::SOUND::Floor::Broken::OUTPUT);
++  return m_controlPort.SendOutMessage(CActiveAEControlProtocol::STARTAGAIN);
++}
++
+ void CActiveAE::OnAppFocusChange(bool focus)
+ {
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::APPFOCUSED, &focus, sizeof(focus));
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 66c7bb31b8fd8c6a106cf3e8e015fb52291c1f12..4904920840742790509eb1e76f54ec1e15edcd07 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -129,6 +129,7 @@ public:
+     GETSTATE,
+     DISPLAYLOST,
+     DISPLAYRESET,
++    STARTAGAIN, // (Hades: StartAgain())
+     APPFOCUSED,
+     KEEPCONFIG,
+     YIELDDEVICE,
+@@ -383,6 +384,7 @@ public:
+   void Start() override;
+   void Shutdown() override;
+   bool Suspend() override;
++  bool StartAgain() override;
+   bool Resume() override;
+   bool IsSuspended() override;
+   bool HasNoSink() override { return m_noSink; }
+@@ -488,6 +490,7 @@ protected:
+   bool SendYieldDevice(bool yield);
+   void DrainSink();
+   void UnconfigureSink();
++  void OpenSuspended(bool listed);
+   void Dispose();
+   void LoadSettings();
+   void LoadForOutput();
+@@ -797,6 +800,8 @@ protected:
+   // outputs are listed again when the display is back (DISPLAYRESET), unless only ELDs changed and
+   // they are back as they were listed (ActiveAESuspendedChanges.h)
+   INTERNAL::CSuspendedChanges m_extSuspendedChanges;
++  //! Hades: configured, with the output closed only for so long: it opens again by itself (StartAgain())
++  std::optional<XbmcThreads::EndTime<>> m_extStartsAgain;
+   bool m_extDrain;
+   XbmcThreads::EndTime<> m_extDrainTimer;
+   std::chrono::milliseconds m_extKeepConfig;
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index 8135f82c17e40c69b6329f312631ccc98fcf59cb..dc731546fd893a49fc73453770e8214144321493 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -11,6 +11,7 @@
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ 
+ #include <cassert>
++#include <chrono>
+ #include <cstdint>
+ #include <list>
+ #include <map>
+@@ -130,6 +131,17 @@ public:
+    */
+   virtual bool IsSuspended() {return true;}
+ 
++  /*!
++   * \brief Hades: closes the output and opens it again as it was, for a receiver that stays silent
++   *
++   * What it gets stops for START_AGAIN_OFF, as when a film ends, so that it has to lock on to the
++   * sound anew. IsSuspended() from when it closes until it is open again.
++   *
++   * \return True if it was asked of the engine. It does nothing where it is suspended already
++   */
++  virtual bool StartAgain() { return false; }
++  static constexpr std::chrono::milliseconds START_AGAIN_OFF{1000};
++
+   /*!
+    * \brief Whether the engine is without a sink
+    *
+diff --git a/xbmc/cores/IPlayer.h b/xbmc/cores/IPlayer.h
+index 9ae0bb785434d8eeb896228d50e4d965b231cc39..924f58795ca048ee30b2c44e824dbd4fcb69c491 100644
+--- a/xbmc/cores/IPlayer.h
++++ b/xbmc/cores/IPlayer.h
+@@ -273,6 +273,8 @@ public:
+   virtual bool HasLeftDisplay() { return false; }
+   //! ... it opens them again, for the display that is there now; or plays on, where it did not yet
+   virtual void TakeDisplay() {}
++  //! Hades: the engine closes its output for a moment (IAE::StartAgain()): what plays waits for it
++  virtual void WaitForSound() {}
+   virtual bool IsRenderingVideo() const { return false; }
+   /*!
+    * \brief True if any subtitle/overlay is actually visible on the current
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index a2a7986dd801ac0e7fa780211ad4425c9eff82d1..e05bb859eb6da9fe4288bbed702c1b3c17161a1a 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1114,6 +1114,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
+   CreatePlayers();
+ 
+   m_displayLost = false;
++  m_soundAway = false;
+   m_error = false;
+   m_bCloseRequest = false;
+   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
+@@ -2778,6 +2779,12 @@ void CVideoPlayer::PlayLoop()
+       AbortableWait(m_displayReady, 50ms);
+       continue;
+     }
++    if (m_soundAway && !SoundIsBack()) // (Hades)
++    {
++      emptySince.reset();
++      CThread::Sleep(10ms);
++      continue;
++    }
+ 
+     // check if in an edit (cut or commercial break) that should be automatically skipped
+     CheckAutoSceneSkip();
+@@ -7684,7 +7691,9 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
+       // Hades: the state of the display as it is now, and no change of it in between
+       // (m_displayLostSection)
+       std::unique_lock lock(m_displayLostSection);
+-      player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
++      player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE,
++                                                        m_displayLost || m_soundAway),
++                          1);
+     }
+ 
+     static_cast<IDVDStreamPlayerAudio*>(player)->SetSpeed(m_streamPlayerSpeed);
+@@ -7926,7 +7935,9 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+       // Hades: the state of the display as it is now, and no change of it in between
+       // (m_displayLostSection)
+       std::unique_lock lock(m_displayLostSection);
+-      player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
++      player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE,
++                                                        m_displayLost || m_soundAway),
++                          1);
+     }
+ 
+     // look for any EDL files
+@@ -10676,19 +10687,24 @@ void CVideoPlayer::OnLostDisplay()
+     // Hades: under the lock that a stream player that opens takes to read the state of the
+     // display (m_displayLostSection)
+     std::unique_lock lock(m_displayLostSection);
+-    if (m_VideoPlayerAudio->IsInited())
+-      m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true),
+-                                      1);
+-    if (m_VideoPlayerVideo->IsInited())
+-      m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true),
+-                                      1);
+-    m_clock.Pause(true);
++    Hold();
+     m_displayReady.Reset();
+     m_displayLost = true;
++    m_soundAway = false; // (it comes with the display)
+   }
+   FlushRenderer();
+ }
+ 
++//! With m_displayLostSection held: nothing plays, and the time of the film stands
++void CVideoPlayer::Hold()
++{
++  if (m_VideoPlayerAudio->IsInited())
++    m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
++  if (m_VideoPlayerVideo->IsInited())
++    m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
++  m_clock.Pause(true);
++}
++
+ void CVideoPlayer::OnResetDisplay()
+ {
+   // Hades: under the lock that a stream player that opens takes to read the state of the display
+@@ -10699,7 +10715,15 @@ void CVideoPlayer::OnResetDisplay()
+     return;
+ 
+   CLog::Log(LOGINFO, "VideoPlayer: OnResetDisplay received");
+-  // Hades: as OnLostDisplay(), only to the stream players that are open: one that is not has no
++  GoOn();
++  m_displayLost = false;
++  m_displayReady.Set();
++}
++
++//! With m_displayLostSection held: it plays again, with the sound placed anew
++void CVideoPlayer::GoOn()
++{
++  // Hades: as Hold(), only to the stream players that are open: one that is not has no
+   // queue for a message ("CDVDMessageQueue(audio)::Put MSGQ_NOT_INITIALIZED" after a change of
+   // mode that a closed video or one without sound had), and one opened meanwhile took the state of
+   // the display as it opened (OpenAudioStream(), OpenVideoStream())
+@@ -10710,10 +10734,39 @@ void CVideoPlayer::OnResetDisplay()
+     m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false),
+                                     1);
+   m_clock.Pause(false);
+-  m_displayLost = false;
+   if (m_VideoPlayerAudio->IsInited())
+     m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
+-  m_displayReady.Set();
++}
++
++void CVideoPlayer::WaitForSound()
++{
++  // Hades: only with sound to wait for, and not where the film waits for its display, with which the
++  // sound comes back too
++  std::unique_lock lock(m_displayLostSection);
++  if (m_displayLost || m_soundAway || !m_VideoPlayerAudio->IsInited())
++    return;
++  CLog::Log(LOGINFO, "VideoPlayer: the sound starts again: the film waits for it");
++  Hold();
++  m_soundAwaySince = std::chrono::steady_clock::now();
++  m_soundAway = true;
++}
++
++//! On the player thread: whether the film goes on, which it does with the output open again, or
++//! without it where it does not open (the engine tries again by itself)
++bool CVideoPlayer::SoundIsBack()
++{
++  std::unique_lock lock(m_displayLostSection);
++  if (!m_soundAway)
++    return !m_displayLost;
++  const auto away = std::chrono::steady_clock::now() - m_soundAwaySince;
++  if (away < IAE::START_AGAIN_OFF ||
++      (CServiceBroker::GetActiveAE()->IsSuspended() && away < 4 * IAE::START_AGAIN_OFF))
++    return false;
++  GoOn();
++  m_soundAway = false;
++  CLog::Log(LOGINFO, "VideoPlayer: the sound is back after {} ms: the film goes on",
++            std::chrono::duration_cast<std::chrono::milliseconds>(away).count());
++  return true;
+ }
+ 
+ void CVideoPlayer::AttachPlayedVideo(CFileItem& item) const
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index ec5ae174b62256bb5853f7ac6f4e2aca051e402e..709a1887aeade0ba15f924d8aa8de98cd0a0bbfc 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -456,6 +456,8 @@ public:
+   void OnLostDisplay() override;
+   void OnResetDisplay() override;
+ 
++  void WaitForSound() override;
++
+   bool IsCaching() const override;
+   int GetCacheLevel() const override;
+ 
+@@ -1176,6 +1178,13 @@ protected:
+   void WaitForDisplay();
+ 
+   std::atomic<bool> m_displayLost;
++  /*! Hades: the film waits for the sound, whose output is closed for a moment (WaitForSound()):
++      since when; from the thread that asks to the player thread (SoundIsBack()) */
++  std::atomic<bool> m_soundAway{false};
++  std::chrono::steady_clock::time_point m_soundAwaySince;
++  bool SoundIsBack();
++  void Hold();
++  void GoOn();
+   // Reset on loss and left set after recovery, including a return just before the wait.
+   CEvent m_displayReady{true, true};
+   //! Hades: held while the state of the display is changed and told to the stream players
+diff --git a/xbmc/input/actions/ActionIDs.h b/xbmc/input/actions/ActionIDs.h
+index 92312cb17541c14e3218549a0db4ad587d3f4ba0..f95d44159e807b21b6aa522b0b98f67f520c252d 100644
+--- a/xbmc/input/actions/ActionIDs.h
++++ b/xbmc/input/actions/ActionIDs.h
+@@ -511,6 +511,10 @@ constexpr const int ACTION_SECOND_SCREEN = 294;
+ constexpr const int ACTION_DISC_TOP_MENU = 293;
+ constexpr const int ACTION_DISC_POPUP_MENU = 292;
+ 
++//! Hades: the sound output closed and opened again, for an AV receiver or a soundbar that stays
++//! silent: the film waits about a second, with its picture on
++constexpr const int ACTION_RESTART_SOUND = 291;
++
+ // Voice actions
+ constexpr const int ACTION_VOICE_RECOGNIZE = 300;
+ 
+diff --git a/xbmc/input/actions/ActionTranslator.cpp b/xbmc/input/actions/ActionTranslator.cpp
+index 26bcd561e0cdc521bc85e242d495ff31dcbca0da..1b94cb4e3e48cddd5e5b390d16d985d1be88f9f2 100644
+--- a/xbmc/input/actions/ActionTranslator.cpp
++++ b/xbmc/input/actions/ActionTranslator.cpp
+@@ -226,6 +226,7 @@ constexpr auto ActionMappings = make_map<ActionName, ActionID>({
+     {"switchdisplay", ACTION_SWITCH_DISPLAY},
+     // Hades: ... and its signal sent again
+     {"resendsignal", ACTION_RESEND_SIGNAL},
++    {"restartsound", ACTION_RESTART_SOUND},
+     // Hades: ... and shown on a second one at once
+     {"secondscreen", ACTION_SECOND_SCREEN},
+     {"disccommentary", ACTION_DISC_COMMENTARY},
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 5da05e0e42fd5f4aabef97e4fb548a4a484b81ec..22813a57d921e9aa266f250c3da6dfd25697b1b9 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -233,6 +233,7 @@ enum class Op : uint8_t
+   HEARD_FILM = 223, //!< how loud each second of the film was, from that one on, as far as it was heard
+   HEARD_SCREEN = 224, //!< the picture that plays, small, for the screen of the room: the number of the one that the page has
+ 
++  SOUND_AGAIN = 226, //!< the sound output closed and opened again: for a receiver that stays silent
+   // the headphones: the head that they play with (WebEars.cpp)
+   EARS_IN = 230, //!< "head", and the name of the file with its measurements (SOFA); it takes what was uploaded
+   EARS_DO = 231, //!< "use" one of its own (0, 1, 2 or hades-1...) or one of the user (its id), "out" one of these, "listen",
+@@ -379,6 +380,7 @@ inline constexpr std::array RULES{
+ 
+     Rule{Op::HEARD, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::VOICES, Level::PICTURE, Arg::NONE, Needs::NOTHING},
++    Rule{Op::SOUND_AGAIN, Level::REMOTE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::HEARD_FILM, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
+     Rule{Op::HEARD_SCREEN, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
+     Rule{Op::EARS_IN, Level::PICTURE, Arg::NAMED, Needs::NOTHING, 0, 0, MOST_UPLOAD},
+diff --git a/xbmc/network/hadesweb/WebHeard.cpp b/xbmc/network/hadesweb/WebHeard.cpp
+index 5dd4de0066683826b08effa85000c1148364527e..3bcab98ab6cb5146ab48f3e4173e3d13620c94db 100644
+--- a/xbmc/network/hadesweb/WebHeard.cpp
++++ b/xbmc/network/hadesweb/WebHeard.cpp
+@@ -274,6 +274,9 @@ void Heard(const Order& order, const CAnswer& answer)
+   {
+     case Op::VOICES:
+       return answer(RaiseVoices() ? Result::DONE : Result::NOTHING);
++    case Op::SOUND_AGAIN:
++      CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->RestartSound();
++      return answer(Result::DONE);
+     case Op::HEARD_FILM:
+       return answer(Film(order.number));
+     case Op::HEARD_SCREEN:
+diff --git a/xbmc/video/dialogs/GUIDialogAudioSettings.cpp b/xbmc/video/dialogs/GUIDialogAudioSettings.cpp
+index be595c43fb9b91fb59e73eeb8ecb4bb5f4129b29..682f583bc994275012b8a275d0b374d6bb758df3 100644
+--- a/xbmc/video/dialogs/GUIDialogAudioSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogAudioSettings.cpp
+@@ -53,6 +53,7 @@
+ #define SETTING_AUDIO_MAKE_DEFAULT             "audio.makedefault"
+ // Hades: opens the controls of the television (CGUIDialogHadesTv), where one is connected
+ #define SETTING_AUDIO_HADES_TV                 "audio.hadestv"
++#define SETTING_AUDIO_HADES_RESTART            "audio.hadesrestart"
+ 
+ CGUIDialogAudioSettings::CGUIDialogAudioSettings()
+   : CGUIDialogSettingsManualBase(WINDOW_DIALOG_AUDIO_OSD_SETTINGS, "DialogSettings.xml")
+@@ -178,6 +179,8 @@ void CGUIDialogAudioSettings::OnSettingAction(const std::shared_ptr<const CSetti
+   const std::string &settingId = setting->GetId();
+   if (settingId == SETTING_AUDIO_MAKE_DEFAULT)
+     Save();
++  else if (settingId == SETTING_AUDIO_HADES_RESTART)
++    CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->RestartSound();
+   else if (settingId == AE::SOUND::SETTING)
+     AE::SOUND::ShowPcmSound();
+   else if (settingId == SETTING_AUDIO_HADES_TV)
+@@ -350,6 +353,8 @@ void CGUIDialogAudioSettings::InitializeSettings()
+       ->SetDependencies({headphones});
+   AddButton(groupAudio, AE::SOUND::SETTING, 66700, SettingLevel::Basic);
+ #endif
++  // Hades: for a receiver that stays silent, as the button for a display without a picture in the video settings
++  AddButton(groupSaveAsDefault, SETTING_AUDIO_HADES_RESTART, 67998, SettingLevel::Basic, "", false, true, 67999);
+   AddButton(groupSaveAsDefault, SETTING_AUDIO_MAKE_DEFAULT, 12376, SettingLevel::Basic);
+ }
+ 

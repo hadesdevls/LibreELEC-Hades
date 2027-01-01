@@ -6,7 +6,7 @@
 // it: pictures of 24 a second decoded three ahead of the one on screen, each picking its overlays when it is decoded
 // (ProcessOverlays(): CleanUp() and PickOverlays(), with Kodi's DVDOverlayContainer.cpp made by pausesubs_gen.py, then
 // Shown()), and, while the clock stands, the pictures held for the screen picking again where the choice or the
-// overlays changed (RefreshOverlaysInPause(): PicksAgain(), PickAgain()). What each picture draws must be:
+// overlays changed (RefreshHeldOverlays(): PicksAgain(), PickAgain()). What each picture draws must be:
 //  - picked as it is decoded: the same overlays at the same times as Kodi's loop before (forced or not, subtitles
 //    hidden or shown, delays of both signs, groups with forced and other overlays, a line of a subtitle file on the
 //    time of a title, a line with no end until the next), at every picture of a sweep;
@@ -17,8 +17,12 @@
 //  - another track in the pause (ClearSubtitles() and a line of the new one): its line only;
 //  - a line that comes late for the picture on screen: drawn; the lines of later pictures read in the pause: no
 //    picture drawn anew;
-//  - the menus of a disc after the subtitles;
-//  - while it plays: no picture picks again (a change shows from the next picture decoded, as before);
+//  - the menus of a disc after the subtitles, and only the last one of them, also one that a button changed in the
+//    pause;
+//  - while it plays and a picture stays on screen (one a second, the only one of a track of music): the menu that a
+//    button changed, opened or closed is on the picture on screen and on those queued after it at once
+//    (StaysOnScreen(), PicksMenuAgain(), PickMenuAgain()), with the subtitles as they were picked;
+//  - while a film plays: no picture picks again (a change shows from the next picture decoded, as before);
 //  - the subtitles of a commentary (CDiscPip) while they are on: in the place of the film's, with the menus; with
 //    subtitles hidden, nothing but the forced lines of the film; held through a seek, the one on screen until the next;
 //    its window under everything, and in a pause a picture of it that was over is not kept.
@@ -26,7 +30,7 @@
 // manager picks again only while the clock stands, before the overlays are prepared, only for the pictures still held
 // in the same slot, replaces what they draw and lets the picks go with their slots; the container counts its changes
 // and its generations (also a button of a DVD's menu drawn into another overlay).
-// Built with -DOLD_RULE no picture picks again in a pause, as before, which must fail.
+// Built with -DOLD_RULE no picture picks again, as before, which must fail.
 // Prints "ok:"/"FAIL:" lines, then "PAUSESUBS PASSED|FAILED (<n> failed)".
 // (DVDOverlay.h as Kodi has it: an unused parameter)
 #pragma GCC diagnostic push
@@ -130,6 +134,9 @@ struct Player
   Choice choice;
   std::deque<Picture> held; //!< the picture on screen, then those queued after it
   double next{0.0}; //!< the time of the next picture decoded
+  double every{FRAME}; //!< from one picture to the next
+  size_t depth{4}; //!< the pictures held, the one on screen and those queued
+  double clock{0.0}; //!< the player's, while it plays
   bool paused{false};
   int redrawn{0}; //!< pictures drawn anew by picking again
 
@@ -137,7 +144,7 @@ struct Player
   void Decode()
   {
     const double pts{next};
-    next += FRAME;
+    next += every;
     const SubtitleChoice c{choice.now};
     container.CleanUp(OverlayMatchTime(pts, FRAME) - c.delay);
     OverlayPick pick{PickOverlays(container, pts, FRAME, c)};
@@ -146,7 +153,7 @@ struct Player
   }
   void Fill()
   {
-    while (held.size() < 4)
+    while (held.size() < depth)
       Decode();
   }
   //! the next picture on screen, and one more decoded
@@ -155,19 +162,20 @@ struct Player
     held.pop_front();
     Fill();
   }
-  //! RefreshOverlaysInPause(), before the overlays are prepared for the screen
+  //! RefreshHeldOverlays(), before the overlays are prepared for the screen
   void Refresh()
   {
 #ifndef OLD_RULE
-    if (!paused)
+    const std::optional<double> following{held.size() > 1 ? std::optional<double>(held[1].pts) : std::nullopt};
+    if (!paused && !StaysOnScreen(held.front().pick.pts, following, clock))
       return;
     const SubtitleChoice c{choice.now};
     const uint64_t changes{container.Changes()};
     for (Picture& p : held)
     {
-      if (!PicksAgain(p.pick, c, changes))
+      if (!(paused ? PicksAgain(p.pick, c, changes) : PicksMenuAgain(p.pick, changes)))
         continue;
-      p.pick = PickAgain(container, p.pick, c);
+      p.pick = paused ? PickAgain(container, p.pick, c) : PickMenuAgain(container, p.pick, clock);
       ShownOverlays drawn{Shown(p.pick)};
       if (drawn != p.drawn)
       {
@@ -579,6 +587,139 @@ void PgsPlacement()
   check(reports.empty(), "a PGS file without a title's clock does not produce the comparison");
 }
 
+//! The menu of a disc drawn anew: a group of its own that starts "now" (-1), as CDVDInputStreamBluray::OverlayFlush()
+//! posts it; with no part where the menu closes
+std::shared_ptr<CDVDOverlay> Menu(int parts, double start = -1.0 / S)
+{
+  auto group = std::make_shared<CDVDOverlayGroup>();
+  group->bForced = true;
+  group->iPTSStartTime = start * S;
+  group->iPTSStopTime = 0.0;
+  group->SetDiscMenu(true);
+  for (int i = 0; i < parts; ++i)
+    group->m_overlays.push_back(Line(start, 0.0, true, true));
+  return group;
+}
+
+void HeldMenu()
+{
+  const auto draws = [](const Picture& p, const std::shared_ptr<CDVDOverlay>& menu, size_t others)
+  {
+    const auto& parts = static_cast<const CDVDOverlayGroup&>(*menu).m_overlays;
+    if (p.drawn.size() != others + parts.size())
+      return false;
+    for (size_t i = 0; i < parts.size(); ++i)
+      if (p.drawn[others + i].first != parts[i])
+        return false;
+    return true;
+  };
+  const auto all = [&](const Player& p, const std::shared_ptr<CDVDOverlay>& menu, size_t others)
+  { return std::ranges::all_of(p.held, [&](const Picture& held) { return draws(held, menu, others); }); };
+
+  // one picture a second, the menu on it and a forced line: a button, the menu closed, the menu open again
+  for (const double every : {S, 3.0 * S})
+  {
+    Player p;
+    p.every = every;
+    p.container.ProcessAndAddOverlayIfValid(Line(0.0, 100.0, true));
+    const auto first = Menu(2), second = Menu(2), closed = Menu(0), open = Menu(1);
+    p.container.ProcessAndAddOverlayIfValid(first);
+    p.Fill();
+    p.clock = 0.1 * S;
+    p.Refresh();
+    bool ok = all(p, first, 1) && p.redrawn == 0;
+    int shown = 0;
+    for (const auto& menu : {second, closed, open})
+    {
+      p.container.ProcessAndAddOverlayIfValid(menu);
+      p.OnScreen();
+      shown += all(p, menu, 1);
+    }
+    ok = ok && shown == 3 && p.redrawn == 3 * 4;
+    p.Present();
+    p.clock = every + 0.1 * S;
+    p.OnScreen();
+    check(ok && all(p, open, 1) && p.redrawn == 3 * 4,
+          "a picture each " + std::to_string(static_cast<int>(every / S)) +
+              " s: a button of the menu, its end and another one are on the picture on screen at once, with the line (" +
+              std::to_string(shown) + " of 3)");
+  }
+
+  // the only picture of a track of music
+  {
+    Player p;
+    p.depth = 1;
+    const auto first = Menu(1), second = Menu(1);
+    p.container.ProcessAndAddOverlayIfValid(first);
+    p.Fill();
+    p.container.ProcessAndAddOverlayIfValid(second);
+    p.clock = 0.1 * S; // (the next picture of a film would still come)
+    const bool before = draws((p.OnScreen(), p.held.front()), first, 0);
+    p.clock = 0.2 * S;
+    const bool after = draws((p.OnScreen(), p.held.front()), second, 0);
+    // a menu made for a later time waits for it, and it is not on screen before
+    const auto later = Menu(1, 60.0);
+    p.container.ProcessAndAddOverlayIfValid(later);
+    p.clock = 59.0 * S;
+    const bool waits = draws((p.OnScreen(), p.held.front()), second, 0);
+    p.container.ProcessAndAddOverlayIfValid(Line(0.0, 0.5)); // (any change of the container)
+    p.clock = 60.0 * S;
+    const bool comes = draws((p.OnScreen(), p.held.front()), later, 0);
+    check(before && after && waits && comes,
+          "the only picture of a track of music: the menu of now from 0.2 s on, one made for later at its time");
+  }
+
+  // subtitles that change while it plays stay as each picture picked them
+  {
+    Player p;
+    p.every = S;
+    p.choice.Shown(true);
+    const auto line = Line(0.0, 100.0);
+    p.container.ProcessAndAddOverlayIfValid(line);
+    p.Fill();
+    const auto menu = Menu(1);
+    p.choice.Shown(false);
+    p.container.ProcessAndAddOverlayIfValid(menu);
+    p.OnScreen();
+    check(all(p, menu, 1) && p.held.front().drawn.front().first == line,
+          "a menu that opens leaves the subtitles of the pictures held as they were picked");
+  }
+
+  // a film: nothing is picked again, and the pictures decoded from then on have the menu
+  {
+    Player p;
+    const auto first = Menu(1), second = Menu(1);
+    p.container.ProcessAndAddOverlayIfValid(first);
+    p.Fill();
+    p.container.ProcessAndAddOverlayIfValid(second);
+    bool ok = true;
+    for (int i = 0; i < 4; ++i)
+    {
+      p.clock = p.held.front().pts;
+      p.OnScreen();
+      ok = ok && draws(p.held.front(), first, 0);
+      p.Present();
+    }
+    p.OnScreen();
+    check(ok && draws(p.held.front(), second, 0) && p.redrawn == 0, "a film: no picture picks the menu again");
+  }
+
+  // a pause: the last menu only, also where a button changed it or it closed
+  {
+    Player p;
+    const auto first = Menu(2), second = Menu(2), closed = Menu(0);
+    p.container.ProcessAndAddOverlayIfValid(first);
+    p.Fill();
+    p.paused = true;
+    p.container.ProcessAndAddOverlayIfValid(second);
+    p.OnScreen();
+    const bool button = all(p, second, 0);
+    p.container.ProcessAndAddOverlayIfValid(closed);
+    p.OnScreen();
+    check(button && all(p, closed, 0), "in a pause a button of the menu and its end leave nothing of the menu before");
+  }
+}
+
 void Source()
 {
   const std::string vpv{Read("xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp")};
@@ -592,32 +733,54 @@ void Source()
             Count(process, "External PGS on Blu-ray: file cue") == 1 &&
             Count(process, "AddOverlay(") == 0,
         "the player picks with the render manager's choice and hands the pick over (ProcessOverlays())");
+  check(Count(Body(vpv, "bool CVideoPlayerVideo::IsSubtitleEnabled("),
+              "return m_renderManager.SubtitleChoiceNow().on;") == 1 &&
+            Count(Body(vpv, "double CVideoPlayerVideo::GetSubtitleDelay("),
+                  "return m_renderManager.SubtitleChoiceNow().delay;") == 1,
+        "the player reports the same subtitle choice that the renderer uses");
   check(Count(Body(vpv, "void CVideoPlayerVideo::EnableSubtitle("), "  m_renderManager.SetSubtitlesShown(bEnable);") == 1 &&
             Count(Body(vpv, "void CVideoPlayerVideo::SetSubtitleDelay("),
                   "  m_renderManager.SetSubtitleDelay(delay); // (Hades: OverlaySelection.h)") == 1 &&
             Count(Body(vpv, "CVideoPlayerVideo::CVideoPlayerVideo("),
                   "  m_renderManager.SetOverlayContainer(m_pOverlayContainer);\n"
-                  "  m_renderManager.SetSubtitlesShown(m_bRenderSubs);\n"
-                  "  m_renderManager.SetSubtitleDelay(m_iSubtitleDelay);\n") == 1,
+                  "  m_renderManager.SetSubtitlesShown(false);\n"
+                  "  m_renderManager.SetSubtitleDelay(0.0);\n") == 1,
         "the player tells the render manager its overlays, whether subtitles are shown and their delay");
 
   const std::string rm{Read("xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp")};
   const std::string move{Body(rm, "void CRenderManager::FrameMove()")};
-  const size_t refresh = move.find("  RefreshOverlaysInPause();\n");
+  const size_t refresh = move.find("  RefreshHeldOverlays();\n");
   const size_t prepare = move.find("  m_overlays.PrepareOverlays(m_presentsource);\n");
   check(refresh != std::string::npos && prepare != std::string::npos && refresh < prepare,
         "the render manager picks again before the overlays are prepared (FrameMove())");
-  const std::string again{Body(rm, "void CRenderManager::RefreshOverlaysInPause()")};
-  check(Count(again, "  if (!container || !m_dvdClock.IsPaused())\n    return;") == 1 &&
-            Count(again, "KODI::VIDEOPLAYER::PicksAgain(m_Queue[idx].overlays, choice, changes)") == 1 &&
-            Count(again, "    held.pick = KODI::VIDEOPLAYER::PickAgain(*container, held.pick, choice);") == 1 &&
+  const std::string again{Body(rm, "void CRenderManager::RefreshHeldOverlays()")};
+  check(Count(again, "  if (!container)\n    return;") == 1 &&
+            Count(again, "  const bool paused{m_dvdClock.IsPaused()};\n") == 1 &&
+            Count(again, "    if (!paused)\n    {\n"
+                         "      // (the one on screen is the first of them, if there is one)\n"
+                         "      if (held.size() == m_queued.size() || !m_Queue[held.front()].overlays.valid)\n"
+                         "        return;\n"
+                         "      const std::optional<double> next{\n"
+                         "          m_queued.empty() ? std::nullopt : "
+                         "std::optional<double>(m_Queue[m_queued.front()].pts)};\n"
+                         "      if (!KODI::VIDEOPLAYER::StaysOnScreen(m_Queue[held.front()].overlays.pts, next, now))\n"
+                         "        return;\n    }\n") == 1 &&
+            Count(again, "      if (paused ? KODI::VIDEOPLAYER::PicksAgain(m_Queue[idx].overlays, choice, changes)\n"
+                         "                 : KODI::VIDEOPLAYER::PicksMenuAgain(m_Queue[idx].overlays, changes))\n") == 1 &&
+            Count(again, "    held.pick = paused ? KODI::VIDEOPLAYER::PickAgain(*container, held.pick, choice)\n"
+                         "                       : KODI::VIDEOPLAYER::PickMenuAgain(*container, held.pick, now);\n") == 1 &&
             Count(again, "      if (std::find(stillHeld.begin(), stillHeld.end(), held.idx) == stillHeld.end() ||\n"
                          "          m_Queue[held.idx].serial != held.serial || !m_Queue[held.idx].overlays.valid)\n"
                          "        continue;") == 1 &&
             Count(again, "      if (m_overlays.SetOverlays(held.idx, KODI::VIDEOPLAYER::Shown(held.pick)))") == 1 &&
             Count(again, "  if (changed)\n    OVERLAY::MarkDirty();") == 1,
-        "only while the clock stands, for the pictures still held in the same slot, what they draw replaced "
-        "(RefreshOverlaysInPause())");
+        "only while the clock stands, or the menu of a picture that stays, for the pictures still held in the same "
+        "slot, what they draw replaced (RefreshHeldOverlays())");
+  const std::string state{Body(Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp"), "void CVideoPlayer::UpdatePlayState(")};
+  check(Count(state, "        if (!m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) || haveTimes ||\n"
+                     "            state.dts == DVD_NOPTS_VALUE || pDisplayTime->GetTotalTime() <= 0)\n"
+                     "          state.time = pDisplayTime->GetTime();\n") == 1,
+        "the time in the menu of a Blu-ray is the one of the picture, as outside it (UpdatePlayState())");
   const std::string heldPictures{Body(rm, "std::vector<int> CRenderManager::HeldPictures() const")};
   check(Count(heldPictures, "  if (!in(m_free, m_presentsource) && !in(m_discard, m_presentsource) &&\n"
                             "      !in(m_queued, m_presentsource))\n    held.push_back(m_presentsource);") == 1 &&
@@ -660,6 +823,7 @@ int main()
 {
   Sweep();
   Paused();
+  HeldMenu();
   Commentary();
   PgsPlacement();
   Source();

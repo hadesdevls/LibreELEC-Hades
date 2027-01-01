@@ -1,0 +1,1934 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:49:49 +0000
+Subject: [PATCH] GUI: draw a change of the interface once
+
+A change of the interface was drawn up to six times, and with menus in
+HDR10 or Dolby Vision a 4K buffer was cleared some 75 times a second
+while nothing moved. Now it is drawn once, and cleared only to be drawn.
+"SDR videos in Dolby Vision too", off by default, no longer needs the
+menus in Dolby Vision (issue 102). A notice says which mode Dolby Vision
+needs where it cannot go out.
+---
+ .../resources/strings.po                      |  24 +-
+ .../resource.language.en_gb/strings.po        |   6 +-
+ system/settings/settings.xml                  |  23 +-
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |   2 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   1 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      |   2 +
+ xbmc/guilib/DirtyRegionAging.h                |  16 +
+ xbmc/guilib/DirtyRegionTracker.cpp            |   6 +-
+ xbmc/guilib/DirtyRegionTracker.h              |   6 +
+ xbmc/guilib/GUIFont.cpp                       |  12 +-
+ xbmc/guilib/GUIFont.h                         |  23 +-
+ xbmc/guilib/GUIWindowManager.cpp              |   8 +
+ xbmc/guilib/GUIWindowManager.h                |   1 +
+ xbmc/settings/Settings.cpp                    |  30 ++
+ xbmc/utils/EngineNow.h                        |  12 +-
+ xbmc/utils/EngineNowText.cpp                  |   3 +
+ xbmc/windowing/WinSystem.h                    |   4 +
+ xbmc/windowing/gbm/DVMenus.h                  |  26 +-
+ xbmc/windowing/gbm/DVMenusKeep.h              |  62 +++
+ xbmc/windowing/gbm/DVModeMove.h               |  10 +-
+ xbmc/windowing/gbm/DVSdrAlone.h               | 102 ++++
+ xbmc/windowing/gbm/GuiRest.h                  |  48 ++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  12 +-
+ xbmc/windowing/gbm/WinSystemGbm.h             |   4 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 501 +++++++++++++-----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  47 +-
+ 26 files changed, 829 insertions(+), 162 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/DVSdrAlone.h
+ create mode 100644 xbmc/windowing/gbm/GuiRest.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 011faabc3eec8b88f17c98e62619f45a830376be..ae0eeb2673cc8bcfde7e5a181e6060fce2fe5161 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -28016,7 +28016,7 @@ msgstr ""
+ #. Hades: help of setting "videoscreen.hadesdvmenus"
+ #: system/settings/settings.xml
+ msgctxt "#60991"
+-msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. They go out in the form of Dolby Vision that a video would go out in: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. The first time the menus go out in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
++msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'Menu and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that supports Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. Above 60 Hz the menus stay in SDR, because Hades sends Dolby Vision at up to 60 Hz. They are sent in the same form of Dolby Vision as a video would be: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, Hades asks you to confirm that the picture is right. Unless you answer Yes within 15 seconds, it turns off again automatically, so you can recover from a black picture without the remote. The first time the menus are sent in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
+ msgstr ""
+ 
+ #. Hades: label of setting "videoscreen.hadesdvsdrvideo"; the same number in Estuary
+@@ -28028,7 +28028,7 @@ msgstr ""
+ #. Hades: help of setting "videoscreen.hadesdvsdrvideo"; the same number in Estuary
+ #: system/settings/settings.xml
+ msgctxt "#60431"
+-msgid "With 'Dolby Vision for the menus' on, an SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision as well, as the menus do: the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. The video is converted as the menus are, its white at the white of 'GUI and subtitle brightness in HDR', so it looks as bright as the menus; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video, and the change of refresh rate that Kodi makes for it stays as it is. Where the mode that Kodi chooses for the video cannot carry Dolby Vision, the video plays in SDR, as before. Off: an SDR video plays in SDR, as before. Expert setting, off by default."
++msgid "An SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision, whether the menus are in Dolby Vision or not. With 'Dolby Vision for the menus' on, the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. With it off, the menus stay as they are: the TV switches to Dolby Vision for the video, and back when it ends. The first time, Hades asks you to confirm that the picture is right; unless you answer Yes within 15 seconds, the video goes back to SDR and this setting turns off again. The video is converted as the menus are, with its white at the level of 'Menu and subtitle brightness in HDR'; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The video has to play at 3840x2160 and 60 Hz or less: if your menus are at 100 or 120 Hz, turn on 'Adjust display refresh rate', so that the video plays at its own rate and the menus go back to theirs when it ends. Hades never changes the refresh rate to get Dolby Vision: in a mode that cannot carry it, the video plays in SDR. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video. Off: an SDR video plays in SDR. Expert setting, off by default."
+ msgstr ""
+ 
+ #. Hades: label of setting "videoscreen.hadesdvbrighter"; the same number in Estuary
+@@ -28052,7 +28052,7 @@ msgstr ""
+ #. Hades: help of setting "videoscreen.hadesdvsdrexpand"; the same number in Estuary
+ #: system/settings/settings.xml
+ msgctxt "#60438"
+-msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent; in Dolby Vision Low-Latency, which your TV shows as it is sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: peak and colours set here'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
++msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision is expanded towards HDR: its brighter tones are raised towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video exactly as sent; in Dolby Vision Low-Latency, which your TV shows exactly as sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'Menu and subtitle brightness in HDR': at 100 cd/m2 or below nothing is raised, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not raised. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set manually for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: manual peak and colours'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: text of the question when the menus go out in standard Dolby Vision for the first time since "videoscreen.hadesdvmenus" was turned on; translated in Estuary (the same number). {0}: the seconds before they leave it
+@@ -31001,11 +31001,12 @@ msgctxt "#65802"
+ msgid "Includes forced lines"
+ msgstr ""
+ 
+-#. Hades: the menu output has a fixed resolution, even at the Expert level.
++#. Hades: what Dolby Vision needs of the mode: in the help of #60990, in a notification as it or #60430 is turned on,
++#. and in the player information of an SDR video that stays in SDR
+ #: xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+ #: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+ msgctxt "#65803"
+-msgid "Dolby Vision menus require 3840×2160."
++msgid "For Dolby Vision here, use 3840×2160 at 60 Hz or less."
+ msgstr ""
+ 
+ #. Hades: integer downsampling of 352.8 kHz audio
+@@ -32273,6 +32274,19 @@ msgctxt "#66267"
+ msgid "After you shut down from Hades, the PC starts Hades once more and asks again. The boot order of the PC stays as it is."
+ msgstr ""
+ 
++#. Hades (3.1): asked over the first SDR video that goes out in Dolby Vision by itself; its title is #60430; {0}: 15
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66280"
++msgid "This SDR video is now shown in Dolby Vision. If the picture looks right, choose Yes to keep SDR videos in Dolby Vision. Otherwise it goes back to SDR automatically in {0} seconds."
++msgstr ""
++
++#. Hades (3.1): in the player information of an SDR video that stays in SDR, and in a notification as #60430 is turned on
++#: xbmc/utils/EngineNowText.cpp
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#66281"
++msgid "For Dolby Vision here, turn on 'Adjust display refresh rate' in the player settings."
++msgstr ""
++
+ #. Hades: the test of a display converter, a display that takes only Low-Latency, with that setting off
+ #: xbmc/windowing/gbm/WinSystemGbm.cpp
+ msgctxt "#66290"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index a2367f6d8293d9da1584b24f672a2e0912144bcb..253f0091a59c8e018311f9d37109cf7d10d628f1 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -2784,7 +2784,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadesdvmenus" (core #60991)
+ msgctxt "#52191"
+-msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. They go out in the form of Dolby Vision that a video would go out in: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. The first time the menus go out in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
++msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'Menu and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that supports Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. Above 60 Hz the menus stay in SDR, because Hades sends Dolby Vision at up to 60 Hz. They are sent in the same form of Dolby Vision as a video would be: standard, Low-Latency (without metadata, never brighter than the peak your TV gives for it) or the older HDMI 1.4b signalling. When you turn it on, Hades asks you to confirm that the picture is right. Unless you answer Yes within 15 seconds, it turns off again automatically, so you can recover from a black picture without the remote. The first time the menus are sent in another of these forms (for example, a TV input switched to its game mode), you are asked again; unless you answer Yes, they stay out of Dolby Vision in that form only. Off by default."
+ msgstr ""
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+@@ -2826,7 +2826,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Setting help of #60430 (core #60431)
+ msgctxt "#60431"
+-msgid "With 'Dolby Vision for the menus' on, an SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision as well, as the menus do: the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. The video is converted as the menus are, its white at the white of 'GUI and subtitle brightness in HDR', so it looks as bright as the menus; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video, and the change of refresh rate that Kodi makes for it stays as it is. Where the mode that Kodi chooses for the video cannot carry Dolby Vision, the video plays in SDR, as before. Off: an SDR video plays in SDR, as before. Expert setting, off by default."
++msgid "An SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision, whether the menus are in Dolby Vision or not. With 'Dolby Vision for the menus' on, the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. With it off, the menus stay as they are: the TV switches to Dolby Vision for the video, and back when it ends. The first time, Hades asks you to confirm that the picture is right; unless you answer Yes within 15 seconds, the video goes back to SDR and this setting turns off again. The video is converted as the menus are, with its white at the level of 'Menu and subtitle brightness in HDR'; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The video has to play at 3840x2160 and 60 Hz or less: if your menus are at 100 or 120 Hz, turn on 'Adjust display refresh rate', so that the video plays at its own rate and the menus go back to theirs when it ends. Hades never changes the refresh rate to get Dolby Vision: in a mode that cannot carry it, the video plays in SDR. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video. Off: an SDR video plays in SDR. Expert setting, off by default."
+ msgstr ""
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+@@ -2868,7 +2868,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Setting help of #60437 (core #60438)
+ msgctxt "#60438"
+-msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent; in Dolby Vision Low-Latency, which your TV shows as it is sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: peak and colours set here'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
++msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision is expanded towards HDR: its brighter tones are raised towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video exactly as sent; in Dolby Vision Low-Latency, which your TV shows exactly as sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'Menu and subtitle brightness in HDR': at 100 cd/m2 or below nothing is raised, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not raised. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set manually for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: manual peak and colours'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
+ msgstr ""
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index b06df293c218727a8581fe9e7d906c4dcf11d3c1..6e59dd7db2c980b769712a821e51127f126c93d2 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4399,18 +4399,19 @@
+       </setting>
+       <!-- Hades: the Dolby Vision signals that the user kept the menus in (1 Standard, 2 Low-Latency, 4 the
+            HDMI 1.4b signalling) and, times 16, those that they did not (xbmc/windowing/gbm/DVMenusKeep.h;
+-           never shown). 1: Standard, the only signal that they went out in before -->
++           never shown). 1: Standard, the only signal that they went out in before. 8: the SDR videos are on
++           by themselves (CDVMenusKeep::SDR_ALONE) -->
+       <setting id="videoscreen.hadesdvmenuskept" type="integer">
+         <requirement>HAVE_GBM</requirement>
+         <level>4</level>
+         <default>1</default>
+         <constraints>
+           <minimum>0</minimum>
+-          <maximum>119</maximum>
++          <maximum>127</maximum>
+         </constraints>
+       </setting>
+-      <!-- Hades: an SDR video goes out in Dolby Vision with the menus (xbmc/windowing/gbm/DVMenus.h,
+-           CDVMenus::CarriesSdr()); Expert, off by default -->
++      <!-- Hades: an SDR video goes out in Dolby Vision, with the menus or by itself (xbmc/windowing/gbm/DVMenus.h,
++           CDVMenus::CarriesSdr(); DVSdrAlone.h); Expert, off by default -->
+       <setting id="videoscreen.hadesdvsdrvideo" type="boolean" label="60430" help="60431">
+         <requirement>
+           <and>
+@@ -4421,22 +4422,17 @@
+         <level>3</level>
+         <default>false</default>
+         <dependencies>
+-          <dependency type="enable">
+-            <and>
+-              <condition setting="videoscreen.hadesdvnative" operator="is">true</condition>
+-              <condition setting="videoscreen.hadesdvmenus" operator="is">true</condition>
+-            </and>
+-          </dependency>
++          <dependency type="enable" setting="videoscreen.hadesdvnative" operator="is">true</dependency>
+           <dependency type="visible">
+             <or>
+-              <condition on="property" name="supportsdvmenus" />
++              <condition on="property" name="supportsdv" />
+               <condition on="property" name="hadesexpertlevel" />
+             </or>
+           </dependency>
+         </dependencies>
+         <control type="toggle" />
+       </setting>
+-      <!-- Hades: the SDR video that goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo) expanded to
++      <!-- Hades: the SDR video that goes out in Dolby Vision (videoscreen.hadesdvsdrvideo) expanded to
+            HDR on the curve of brighter than mastered (tools/dvbridge/dvbridge_gl_pack.h, dvbridge_brighter_curve_of();
+            dvbridge_graphics.h, dvbridge_graphics_range_expanded(); gles_gui_composite.frag, u_expand), the GUI over
+            it as it is; not the most faithful, Expert, off by default -->
+@@ -4460,13 +4456,12 @@
+           <dependency type="enable">
+             <and>
+               <condition setting="videoscreen.hadesdvnative" operator="is">true</condition>
+-              <condition setting="videoscreen.hadesdvmenus" operator="is">true</condition>
+               <condition setting="videoscreen.hadesdvsdrvideo" operator="is">true</condition>
+             </and>
+           </dependency>
+           <dependency type="visible">
+             <or>
+-              <condition on="property" name="supportsdvmenus" />
++              <condition on="property" name="supportsdv" />
+               <condition on="property" name="hadesexpertlevel" />
+             </or>
+           </dependency>
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index f25750ecb7d5786bcb543483ebb986859a96b1ae..5aedee124e509a85824900e050530cda017e77e0 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -2309,6 +2309,8 @@ void TwoStreamsDisplay(int& setting, bool& nativeDV, bool& hdr10Plus);
+ //! The video stream of the video that plays opened (VideoPlayer, each time it opens): its profile
+ //! and the compatibility of its base layer, for OutputChoiceAvailable()
+ void VideoStreamOpened(const CDVDStreamInfo& stream);
++//! Hades: ... and it plays full screen, not in a control of the menus: told before it
++void VideoFullScreen(bool fullscreen);
+ //! Whether a choice can be had now for the video that plays: AUTOMATIC always; HDR10 where the
+ //! display takes HDR10 and the conversion has not failed in this video; KODI where the stream's
+ //! base layer is a picture by itself (OutputChoiceOffered()). Hades: REBUILT_HDR10 as HDR10, and
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index f0b7360c74188db2afd82b60e237c77c95a689f9..5e11383f070195e02148895bf91e66cc79113dfe 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -7819,6 +7819,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+     m_dvNewFile = false;
+     KODI::WINDOWING::MODE48::CMode48::NewVideo(); // (Hades: "Try 48 Hz on this display")
+     // (what can be chosen for its output in the video settings depends on its profile)
++    DVBRIDGE::VideoFullScreen(m_playerOptions.fullscreen);
+     DVBRIDGE::VideoStreamOpened(hint);
+     nativeDV = DVBRIDGE::WantsNativeOutputMode(hint);
+     m_renderManager.SetNativeDVStream(nativeDV);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 269d7a9d67d384a5b1c86f05c051ec3ccbd2ee2d..9d4a9042e93b832a996006f35f88ca88f300475c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1280,6 +1280,8 @@ bool CLinuxRendererGLES::DVBridgeConfigChanged(const VideoPicture& picture) cons
+            // (Hades: and when an SDR picture starts or stops going out in Dolby Vision with the menus: they
+            // start, end, or carry it; videoscreen.hadesdvsdrvideo)
+            (window && window->SdrInDVMenus(picture)) != m_sdrInMenus ||
++           // (Hades 3.1: ... or it can by itself, now that its mode carries it)
++           (window && !m_sdrInMenus && window->SdrDVReady(picture)) ||
+            // (Hades: and when it is no longer to go out in HDR10, or is now that the menus in Dolby Vision do not
+            // carry it: videoscreen.hadessdrashdr10, decided once a video but for a failure)
+            (window && !m_sdrInMenus &&
+diff --git a/xbmc/guilib/DirtyRegionAging.h b/xbmc/guilib/DirtyRegionAging.h
+index 2c0dde42bbb012d40ae951c84d24b06f90a8ef18..3073e6b3ae1726470b1639204a241af76595b3fc 100644
+--- a/xbmc/guilib/DirtyRegionAging.h
++++ b/xbmc/guilib/DirtyRegionAging.h
+@@ -33,4 +33,20 @@ constexpr bool StartsFrame(RenderStereoView view)
+   return view != RenderStereoView::RIGHT;
+ }
+ 
++/*!
++ * \brief Whether a frame is needed: something changed since the last one that was drawn, or that one is not known to be
++ *        on the screen
++ *
++ * A region stays marked for the frames that the oldest buffer of the window may be behind, so that each buffer gets
++ * it, and while one was marked a frame was drawn: a change of the clock was drawn and sent five or six times, one after
++ * the other, the same picture each time. The others need it when they are drawn into, and not before: it stays marked
++ * until then, and one frame puts the change on the screen.
++ * \param fresh a region was marked since the last frame that was drawn
++ * \param shown that frame went out and nothing else of the output is on its way (CWinSystemBase::GuiRests())
++ */
++constexpr bool NeedsFrame(bool fresh, bool shown)
++{
++  return fresh || !shown;
++}
++
+ } // namespace KODI::GUILIB::DIRTY_REGION_AGING
+diff --git a/xbmc/guilib/DirtyRegionTracker.cpp b/xbmc/guilib/DirtyRegionTracker.cpp
+index 8df7fff68b7d278c60bbe5b743041539cfe85d09..2887c74aeceebc102da0130e597cd52b18116a44 100644
+--- a/xbmc/guilib/DirtyRegionTracker.cpp
++++ b/xbmc/guilib/DirtyRegionTracker.cpp
+@@ -57,8 +57,10 @@ void CDirtyRegionTracker::SelectAlgorithm()
+ 
+ void CDirtyRegionTracker::MarkDirtyRegion(const CDirtyRegion &region)
+ {
+-  if (!region.IsEmpty())
+-    m_markedRegions.push_back(region);
++  if (region.IsEmpty())
++    return;
++  m_markedRegions.push_back(region);
++  m_fresh = true; // (Hades: TakeFresh())
+ }
+ 
+ const CDirtyRegionList &CDirtyRegionTracker::GetMarkedRegions() const
+diff --git a/xbmc/guilib/DirtyRegionTracker.h b/xbmc/guilib/DirtyRegionTracker.h
+index 30784ff46cacf7487655836af2c0b3f9923038fe..e993152e7a57d62b328efff325863e3c75af87ca 100644
+--- a/xbmc/guilib/DirtyRegionTracker.h
++++ b/xbmc/guilib/DirtyRegionTracker.h
+@@ -10,6 +10,8 @@
+ 
+ #include "IDirtyRegionSolver.h"
+ 
++#include <utility>
++
+ class CDirtyRegionTracker
+ {
+ public:
+@@ -20,9 +22,13 @@ public:
+ 
+   const CDirtyRegionList &GetMarkedRegions() const;
+   CDirtyRegionList GetDirtyRegions(int maxAge);
++  //! Hades: whether something was marked since this was asked last, as each frame begins (DirtyRegionAging.h). Not the age
++  //! of the regions: what is marked after a frame that was presented is a frame old before the next one looks at it
++  bool TakeFresh() { return std::exchange(m_fresh, false); }
+   void CleanMarkedRegions(int bufferAge);
+ 
+ private:
+   CDirtyRegionList m_markedRegions;
++  bool m_fresh{false}; //!< Hades: TakeFresh()
+   IDirtyRegionSolver *m_solver;
+ };
+diff --git a/xbmc/guilib/GUIFont.cpp b/xbmc/guilib/GUIFont.cpp
+index 416a5c3c50ada5b14aec7782338be393a1c0fbee..9b4362ebee7a8bee802742b4dfc0643ee20292d2 100644
+--- a/xbmc/guilib/GUIFont.cpp
++++ b/xbmc/guilib/GUIFont.cpp
+@@ -9,10 +9,11 @@
+ #include "GUIFont.h"
+ 
+ #include "GUIFontManager.h"
+-
+ #include "GUIFontTTF.h"
+ #include "ServiceBroker.h"
+ #include "guilib/HadesLook.h"
++#include "settings/AdvancedSettings.h"
++#include "settings/SettingsComponent.h"
+ #include "utils/CharsetConverter.h"
+ #include "utils/MathUtils.h"
+ #include "utils/TimeUtils.h"
+@@ -155,11 +156,10 @@ bool CGUIFont::UpdateScrollInfo(std::span<const character_t> text, CScrollInfo&
+   //   If the string is smaller than the viewport, then it may be plotted even
+   //   more times than that.
+   //
+-  if (scrollInfo.m_waitTime)
+-  {
+-    scrollInfo.m_waitTime--;
+-    return true;
+-  }
++  // Hades: ... and it waits before it moves (CScrollInfo::Waits()): nothing is drawn for that (where a window is only
++  // looked at while something of it is dirty, it has to be)
++  if (scrollInfo.Waits(CTimeUtils::GetFrameTime()))
++    return CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw;
+ 
+   if (text.empty())
+     return false;
+diff --git a/xbmc/guilib/GUIFont.h b/xbmc/guilib/GUIFont.h
+index de0f65fa5986aba4ecfd7c3b4583f6b8393163e6..0469d004d50cf6e5dd3ab5c999a05eb621eac718 100644
+--- a/xbmc/guilib/GUIFont.h
++++ b/xbmc/guilib/GUIFont.h
+@@ -18,6 +18,7 @@
+ #include <assert.h>
+ #include <math.h>
+ #include <memory>
++#include <optional>
+ #include <span>
+ #include <stdint.h>
+ #include <string>
+@@ -72,6 +73,7 @@ public:
+   void Reset()
+   {
+     m_waitTime = m_initialWait;
++    m_waitSince.reset(); // (Hades)
+     // pixelPos is where we start the current letter, so is measured
+     // to the left of the text rendering's left edge.  Thus, a negative
+     // value will mean the text starts to the right
+@@ -85,10 +87,29 @@ public:
+     m_loopCount = 0;
+   }
+   float GetPixelsPerFrame();
++  /*!
++   * \brief Hades: whether the text still waits where it begins, before it moves
++   *
++   * The wait was counted in frames, and each of them was drawn, 50 times the same picture. It is as long as it was
++   * at 60 Hz, and is told by the clock: nothing has to be drawn for it to pass.
++   * \param now the time of the frame, in ms (CTimeUtils::GetFrameTime())
++   */
++  bool Waits(unsigned int now)
++  {
++    if (!m_waitTime)
++      return false;
++    if (!m_waitSince)
++      m_waitSince = now;
++    if (uint64_t{now - *m_waitSince} * 60 < uint64_t{m_waitTime} * 1000)
++      return true;
++    m_waitTime = 0;
++    return false;
++  }
+ 
+   float m_pixelPos;
+   float m_pixelSpeed;
+-  unsigned int m_waitTime;
++  unsigned int m_waitTime; //!< (Hades: in frames of 60 Hz, Waits())
++  std::optional<unsigned int> m_waitSince; //!< Hades: when the wait began, in ms; none: it has not
+   unsigned int m_initialWait;
+   float m_initialPos;
+   vecText m_suffix;
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index f2724e390b1de7e6fcdbc34b5695c9c592a43a17..473f19b844cf428b6ebec419b74986fb2df9ccc6 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1821,8 +1821,16 @@ bool CGUIWindowManager::Render()
+     if (m_presentedFrame)
+       m_tracker.CleanMarkedRegions((visualizeDirtyRegions ? bufferAge : MAX_BUFFER_AGE) + 1);
+     m_presentedFrame = false;
++    m_changed = m_tracker.TakeFresh(); // (Hades: ... of this frame, for each eye)
+   }
+ 
++  // Hades: what changed is on the screen since the last frame, and nothing did after it
++  if (!visualizeDirtyRegions &&
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions !=
++          DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS &&
++      !KODI::GUILIB::DIRTY_REGION_AGING::NeedsFrame(m_changed, CServiceBroker::GetWinSystem()->GuiRests()))
++    return false;
++
+   // one frame more than needed, as some platforms report a fixed buffer age
+   CDirtyRegionList dirtyRegions = m_tracker.GetDirtyRegions(bufferAge + 1);
+   // whole pixels, as textures snap their edges to pixels and a region computed through the
+diff --git a/xbmc/guilib/GUIWindowManager.h b/xbmc/guilib/GUIWindowManager.h
+index 6f85b68af6cf8f2cfa22ca5dc43badbee5cb7887..448274fd6cca9b743a0caf278d2628e4c0251122 100644
+--- a/xbmc/guilib/GUIWindowManager.h
++++ b/xbmc/guilib/GUIWindowManager.h
+@@ -360,4 +360,5 @@ private:
+   bool m_moreChanged{true}; //!< ... something else changed
+   bool m_checkShape{false}; //!< Hades: the screen may have another shape than the active window
+   bool m_presentedFrame{false};
++  bool m_changed{false}; //!< Hades: something was marked since the frame before this one (Render())
+ };
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 744a84811d53c1c14d602b62e347d7df62f2122c..3c788a915a92b87785f790f02c4584305b207bf5 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -71,6 +71,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "dialogs/GUIDialogHadesPicture.h"
+ #include "windowing/gbm/DVEngineSettings.h"
++#include "windowing/gbm/DVMenusKeep.h"
+ #endif
+ #ifdef HAVE_GBM
+ #include "windowing/gbm/VrrVideo.h"
+@@ -162,6 +163,33 @@ bool MigrateHadesSettings(CSettingsManager& manager)
+   return changed;
+ }
+ 
++// Hades (3.1): "SDR videos in Dolby Vision too" works without "Dolby Vision for the menus" from now on. Where an earlier
++// build left it on with the menus' off, where it did nothing, it is turned off, so that no video changes until the user
++// says so (CDVMenusKeep::SDR_ALONE). Returns whether it changed.
++bool LeaveSdrVideosAsTheyWere(CSettingsManager& manager)
++{
++#ifdef HAVE_DVBRIDGE
++  const auto sdrVideos = std::dynamic_pointer_cast<CSettingBool>(
++      manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRVIDEO));
++  const auto menus = std::dynamic_pointer_cast<CSettingBool>(
++      manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUS));
++  const auto kept = std::dynamic_pointer_cast<CSettingInt>(
++      manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT));
++  if (!sdrVideos || !menus || !kept ||
++      !KODI::WINDOWING::GBM::CDVMenusKeep::LeftOnBefore(sdrVideos->GetValue(), menus->GetValue(),
++                                                        kept->GetValue()) ||
++      !sdrVideos->SetValue(false))
++    return false;
++  CLog::Log(LOGINFO,
++            "CSettings: \"{}\" is turned off: an earlier build saved it on with \"{}\" off, where it did nothing, and "
++            "it works by itself now",
++            CSettings::SETTING_VIDEOSCREEN_HADESDVSDRVIDEO, CSettings::SETTING_VIDEOSCREEN_HADESDVMENUS);
++  return true;
++#else
++  return false;
++#endif
++}
++
+ // Hades (2.0): "Margin from the black bars" (subtitles.hadesbarsmargin) is new. Subtitles inside the
+ // picture sat by the vertical margin of the subtitles before: a file saved by an earlier build, which
+ // has no value for it, gives it the vertical margin saved there, so that nothing moves until the user
+@@ -384,6 +412,8 @@ bool CSettings::Load(const TiXmlElement* root, bool& updated)
+     updated = true;
+   if (TakeOverBarsMargin(root, *GetSettingsManager()))
+     updated = true;
++  if (LeaveSdrVideosAsTheyWere(*GetSettingsManager()))
++    updated = true;
+ #endif
+ 
+   return Load(static_cast<const TiXmlNode*>(root));
+diff --git a/xbmc/utils/EngineNow.h b/xbmc/utils/EngineNow.h
+index 644ee0165e91eba1055dd44a5af987fb7c9dd7a5..0a89a84a339193d85e25af04839398a899d91b86 100644
+--- a/xbmc/utils/EngineNow.h
++++ b/xbmc/utils/EngineNow.h
+@@ -107,7 +107,8 @@ struct Facts
+   std::string layers; //!< hades.dv.layers
+   std::string
+       origin; //!< hades.dv.origin: whose the Dolby Vision metadata are, where not the file's
+-  std::string menus; //!< hades.dv.menus
++  std::string menus; //!< hades.dv.menus; or of an SDR video that goes out in Dolby Vision by itself
++  std::string sdrStays; //!< why an SDR video that is to go out in Dolby Vision does not: hades.dv.reason of its mode
+   bool plusMade = false; //!< hades.dv.hdr10plus: sent as HDR10+ made of its Dolby Vision
+   bool chosen = false; //!< the way it goes out was chosen for this video
+   bool hdrAsSdr = false; //!< sent as SDR because the settings say so
+@@ -177,7 +178,14 @@ inline Now Way(const Facts& f)
+       return other("sdrdv", f.menus == "sdrdv" ? "menusdv" : "menusexpand");
+     if (f.output == "hdr10")
+       return other("sdrashdr10", "sdrhdr10");
+-    return f.output == "sdr" ? full("sdr") : Now{};
++    if (f.output != "sdr")
++      return {};
++    Now now = full("sdr");
++    if (f.sdrStays == "refresh")
++      now.cause.other = "sdrrefresh";
++    else if (f.sdrStays == "mode" || f.sdrStays == "noratemode")
++      now.cause.other = "sdrmode";
++    return now;
+   }
+   if (f.output == "sdr")
+     return f.hdrAsSdr ? other("hdrassdr", "hdrassdr") : other("hdrlost", f.hdrNotSent);
+diff --git a/xbmc/utils/EngineNowText.cpp b/xbmc/utils/EngineNowText.cpp
+index 60ac511386864879a24e15f938b8bde43df4a01f..e821e8fe4c4f5e43dc193459d1304f5ac1307f07 100644
+--- a/xbmc/utils/EngineNowText.cpp
++++ b/xbmc/utils/EngineNowText.cpp
+@@ -125,6 +125,9 @@ constexpr Word WHY[] = {
+     {"plusversion", 66639},
+     // the ways that Hades makes
+     {"madeauto", 52273, Of::ESTUARY},
++    // what an SDR video needs to go out in Dolby Vision ("SDR videos in Dolby Vision too")
++    {"sdrrefresh", 66281},
++    {"sdrmode", 65803},
+     // why the fidelity was lowered
+     {"step", 67777},
+     {"chroma", 67777},
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index a132b274c8bd5cca6c21d733a4b4e0e9bad676cf..c12e05b94a4d33f9671cfc026f3c474c11c8be7f 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -101,6 +101,10 @@ public:
+   virtual bool SetResolutionInPlace(RESOLUTION_INFO& res) { return false; }
+   virtual void SetDirtyRegions(const CDirtyRegionList& dirtyRegionsList) {}
+   virtual int GetBufferAge() { return 2; }
++  //! \brief Hades: the last frame of the GUI went out, as those before it did, and nothing but frames has gone out for a
++  //! while: another one is needed only for what changes from now on (DirtyRegionAging.h). false: not known, and a change
++  //! is drawn as many times as buffers may be behind it
++  virtual bool GuiRests() const { return false; }
+   //! \brief Bits per color channel of the presented output.
+   virtual int GetOutputBitDepth() const { return 8; }
+   //! \brief Hades: bits per color channel of the codes that what is drawn becomes, for the limited
+diff --git a/xbmc/windowing/gbm/DVMenus.h b/xbmc/windowing/gbm/DVMenus.h
+index e0400da94296f0f3b7e3c65ac237b28af4aa9adc..eecf164426ff087e73c4b535fb475f85958234f5 100644
+--- a/xbmc/windowing/gbm/DVMenus.h
++++ b/xbmc/windowing/gbm/DVMenus.h
+@@ -50,6 +50,12 @@ namespace GBM
+  * into the mode that Kodi chose for it (CDVModeMove, sdrOpens), never into another one; a mode that cannot carry
+  * it ends them, as for any other video.
+  *
++ * Hades (3.1): such a video needs neither the setting of the menus nor a mode of theirs that can carry Dolby
++ * Vision (menus at 120 Hz, or in SDR): where the mode that Kodi chose for it can, the transport starts with its
++ * first picture, for that video alone (Wanted(), CDVSdrAlone), and its change of mode goes out in the same commit
++ * (CModeChangeHold). At its end the transport waits a moment for the change of mode back to the menus, which then takes
++ * the ordinary output back with it, or for the next video of a list, which goes on in it.
++ *
+  * This class decides only: Start() whether they may start now, Stays() whether they go on, AfterVideo()
+  * whether a native video that ends hands the output back to them; and the wait after a failure. Fail closed:
+  * anything that is not known to be right keeps the ordinary output (SDR menus, as without the setting).
+@@ -75,13 +81,14 @@ public:
+     LOOK, //!< a hot-plug event of the display came, and it has not been looked at since
+     FAILED, //!< they failed, and the wait before they are tried again is not over
+     SDR_OFF, //!< an SDR video goes out with them, and the setting for that is turned off
++    SDR_ENDED, //!< an SDR video went out without the menus' setting, and it is over
+     //! Hades: the user did not keep them in the signal that they go out in (CDVMenusKeep::Refused())
+     NOT_KEPT,
+   };
+ 
+   struct State
+   {
+-    bool setting = false;
++    bool setting = false; //!< Wanted()
+     bool nativeOff = false;
+     bool disabled = false;
+     //! the signal that a video would go out in now carries them: Standard, the HDMI 1.4b signalling, or
+@@ -98,11 +105,24 @@ public:
+     //! an SDR video goes out with them (CarriesSdr()), and whether the setting for that is on
+     bool sdrVideo = false;
+     bool sdrSetting = false;
++    bool sdrEnded = false; //!< an SDR video went out in Dolby Vision before, and nothing took its place
+     //! the user did not keep them in the signal that they hold the output in (while they go out) or that a
+     //! video would go out in now (before they start)
+     bool refused = false;
+   };
+ 
++  /*!
++   * \brief Hades: whether anything wants the transport while no video goes out natively
++   * \param menus videoscreen.hadesdvmenus
++   * \param sdrVideo an SDR video goes out in it, or asks to
++   * \param sdrSetting videoscreen.hadesdvsdrvideo, or the user asked for it for this video
++   * \param sdrWaits an SDR video that went out in it is over, and CDVSdrAlone::Waits()
++   */
++  static bool Wanted(bool menus, bool sdrVideo, bool sdrSetting, bool sdrWaits)
++  {
++    return menus || (sdrVideo && sdrSetting) || sdrWaits;
++  }
++
+   //! Whether they may start now (asked while they are off), and else the first reason
+   static Why Start(const State& s, bool waiting)
+   {
+@@ -149,7 +169,7 @@ public:
+   static Why Stays(const State& s, bool hotplug, bool game)
+   {
+     if (!s.setting)
+-      return Why::SETTING;
++      return s.sdrVideo ? Why::SDR_OFF : s.sdrEnded ? Why::SDR_ENDED : Why::SETTING;
+     if (s.nativeOff)
+       return Why::NATIVE_OFF;
+     if (s.refused)
+@@ -309,6 +329,8 @@ public:
+       case Why::SDR_OFF:
+         return "SDR videos in Dolby Vision was turned off while an SDR video went out with them: the video "
+                "goes out in SDR";
++      case Why::SDR_ENDED:
++        return "the SDR video that went out in Dolby Vision is over, and the menus do not go out in it";
+     }
+     return "";
+   }
+diff --git a/xbmc/windowing/gbm/DVMenusKeep.h b/xbmc/windowing/gbm/DVMenusKeep.h
+index f90db0e28e57597e6458711e0b0e261abaa7a385..98d3a7ed5ac5496430c39f80a4f1f665e5f677a8 100644
+--- a/xbmc/windowing/gbm/DVMenusKeep.h
++++ b/xbmc/windowing/gbm/DVMenusKeep.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <string_view>
+ 
+ namespace KODI
+ {
+@@ -96,6 +97,67 @@ public:
+     const int refused = signal << REFUSED_SHIFT;
+     return (yes ? (mask | signal) & ~refused : (mask & ~signal) | refused) & MASK_MAX;
+   }
++  //! Hades: added to the bits: "SDR videos in Dolby Vision too" was seen on by a build in which it works without
++  //! the menus. A setting that is on without it was left on when the menus' was turned off, where it did nothing
++  //! then: it is turned off once (settings/Settings.cpp), so that nobody's videos change by an update.
++  static constexpr int SDR_ALONE = 8;
++  static constexpr int VALUE_MAX = MASK_MAX | SDR_ALONE;
++  static int SignalsOf(int value) { return value & MASK_MAX; }
++  static int WithSignals(int value, int mask) { return (mask & MASK_MAX) | (value & SDR_ALONE); }
++  static bool LeftOnBefore(bool sdrVideos, bool menus, int value)
++  {
++    return sdrVideos && !menus && (value & SDR_ALONE) == 0;
++  }
++
++  //! What an answer that is not yes takes back
++  struct NotKept
++  {
++    bool menus = false; //!< the setting of the menus goes off
++    bool sdrVideos = false; //!< ... and that of the SDR videos
++    bool signal = false; //!< they do not go out in this signal, and the settings stay (AfterAnswer())
++  };
++  /*!
++   * \brief Hades: what goes off where the question was not answered with a yes. An SDR video may go out in Dolby
++   *        Vision without the menus (CDVMenus), and what the display shows badly is the same: what is on the screen
++   *        always ends.
++   * \param menusSetting the setting of the menus is on
++   * \param forSignal ForSignal()
++   * \param sdrVideo an SDR video goes out now
++   */
++  static NotKept WhenNotKept(bool menusSetting, bool forSignal, bool sdrVideo, int mask)
++  {
++    const bool keptElsewhere = (mask & (STANDARD | LOW_LATENCY | HDMI14B)) != 0;
++    if (forSignal && (menusSetting || keptElsewhere))
++      return {false, false, true};
++    return {menusSetting, sdrVideo || (forSignal && !menusSetting), false};
++  }
++
++  //! Hades: what is told once, as the setting of the menus or of the SDR videos is turned on in a mode that does not
++  //! carry Dolby Vision
++  enum class Notice
++  {
++    NONE,
++    MODE, //!< 3840x2160 at 60 Hz or less is needed
++    REFRESH, //!< "Adjust display refresh rate" is off, and the rate that is set is outside those of Dolby Vision
++  };
++  /*!
++   * \param sdrVideos of the SDR videos, whose mode Kodi chooses for each; not of the menus
++   * \param size the menus are not 3840x2160
++   * \param reason why native output is not possible in their mode (hades.dv.reason), where nothing else keeps it away
++   * \param refreshFixed the refresh rate is not adjusted to the video
++   */
++  static Notice NoticeOf(bool sdrVideos, bool size, std::string_view reason, bool refreshFixed)
++  {
++    if (size)
++      return Notice::MODE;
++    if (reason != "refresh" && reason != "noratemode" && reason != "mode")
++      return Notice::NONE;
++    if (!sdrVideos)
++      return Notice::MODE;
++    // (the video will have a mode of its own)
++    return refreshFixed ? Notice::REFRESH : Notice::NONE;
++  }
++
+   //! for the log
+   static const char* SignalName(int signal)
+   {
+diff --git a/xbmc/windowing/gbm/DVModeMove.h b/xbmc/windowing/gbm/DVModeMove.h
+index 012b3123e6417c2ede4f991dfa44ceb640b888b2..7b94f5bbaa70dacab079143b3b1659df6fcea5da 100644
+--- a/xbmc/windowing/gbm/DVModeMove.h
++++ b/xbmc/windowing/gbm/DVModeMove.h
+@@ -77,6 +77,9 @@ public:
+     bool linkFromScratch = false;
+     //! Hades: the menus go out in the transport (CDVMenus), and no renderer draws natively
+     bool menus = false;
++    //! ... and they want it themselves, or carry an SDR video that plays: not where one that is over waits for the
++    //! change of mode back to the menus, which takes the ordinary output back (CDVSdrAlone::Waits())
++    bool menusStay = true;
+     //! ... VideoPlayer told of this change for a video that opens (whatever its output)
+     bool videoOpens = false;
+     //! ... and that video is SDR, which the menus carry with the setting for it (CDVMenus::CarriesSdr())
+@@ -92,12 +95,15 @@ public:
+     return s.captured && s.transportLive && !s.disabled && s.joins && s.transportMode &&
+            !s.linkFromScratch &&
+            !s.otherSignal &&
+-           ((s.rendererNative && !s.endWaits) || (s.endWaits && s.nativeOpens) ||
++           // Hades: (... or of an SDR video that goes out in Dolby Vision by itself, which takes the transport of
++           // the one that ended: sdrOpens)
++           ((s.rendererNative && !s.endWaits) ||
++            (s.endWaits && (s.nativeOpens || (s.sdrOpens && !s.menus))) ||
+             // Hades: the menus in Dolby Vision go on into a mode of the menus, or into the mode of a
+             // video that opens and goes out natively, or of an SDR video that they carry; not into that
+             // of another video
+             (s.menus && !s.rendererNative && !s.endWaits &&
+-             (s.nativeOpens || s.sdrOpens || !s.videoOpens)));
++             (s.nativeOpens || s.sdrOpens || (!s.videoOpens && s.menusStay))));
+   }
+ 
+   //! \param waiting the end of the video before waits for a change of mode, or a move keeps the
+diff --git a/xbmc/windowing/gbm/DVSdrAlone.h b/xbmc/windowing/gbm/DVSdrAlone.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4138dbc0f9186f7c9137993830e0670305f886e4
+--- /dev/null
++++ b/xbmc/windowing/gbm/DVSdrAlone.h
+@@ -0,0 +1,102 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <optional>
++
++namespace KODI::WINDOWING::GBM
++{
++
++/*!
++ * \brief Hades: an SDR video that goes out in Dolby Vision by itself (videoscreen.hadesdvsdrvideo), whatever the
++ *        menus go out in (CDVMenus::Wanted())
++ *
++ * It starts with the first picture of the video, where the mode that Kodi chose for it carries the transport; else
++ * once that mode comes (the menus were open over the video, in their own mode), or once what another video left is off
++ * the output: the window system looks twice a second (Ready()), and the renderer, which asks with each picture, is
++ * configured again. A display that dropped Dolby Vision, a frame that failed or a person who chose SDR is not asked
++ * again in that video (Declined()), and neither is an output that does not start it in TRIES configurations.
++ *
++ * At its end the transport stays for a moment (Waits()): for the change of mode that Kodi makes after a video, which
++ * takes the ordinary output back in the same commit, and, while another video opens, for the first picture of that
++ * one, which goes on in it if it is SDR too.
++ *
++ * Only what is decided is here, with nothing of Kodi in it.
++ */
++class CDVSdrAlone
++{
++public:
++  static constexpr int64_t END_MS = 2000;
++  static constexpr int64_t NEXT_MS = 8000;
++  static constexpr unsigned int TRIES = 3;
++
++  //! Whether it may be started for this video (0: none), on the thread that draws
++  bool MayStart(unsigned int video) const { return video != 0 && video != m_declined; }
++  void Declined(unsigned int video)
++  {
++    m_declined = video;
++    m_ready = 0;
++  }
++  //! ... the user asks for it after all
++  void Allowed(unsigned int video)
++  {
++    if (video == m_declined)
++      m_declined = 0;
++    m_tried = 0;
++  }
++
++  //! It can start now for this video (0: for none)
++  void SetReady(unsigned int video) { m_ready = MayStart(video) ? video : 0; }
++  //! ... asked by the renderer for a picture of that video, on any thread
++  bool Ready(unsigned int video) const { return video != 0 && video == m_ready; }
++
++  //! The renderer is configured for a picture of this video: looked at again before it is ready once more. True where
++  //! it did not start in the configurations before this one either, and is not tried again
++  bool Configured(unsigned int video)
++  {
++    const bool asked = Ready(video);
++    m_ready = 0;
++    if (!asked)
++      return false;
++    m_tries = video == m_tried ? m_tries + 1 : 1;
++    m_tried = video;
++    if (m_tries <= TRIES)
++      return false;
++    Declined(video);
++    return true;
++  }
++
++  //! The transport carries an SDR video
++  void Carries()
++  {
++    m_endedAt.reset();
++    m_tried = 0;
++  }
++  //! The ordinary output is back: nothing waits
++  void GivenBack() { m_endedAt.reset(); }
++  //! The SDR video that it carried is over, or it moved into the mode of the next one
++  void Over(int64_t nowMs) { m_endedAt = nowMs; }
++  bool IsOver() const { return m_endedAt.has_value(); }
++  //! \param opens another video opens
++  bool Waits(int64_t nowMs, bool opens) const
++  {
++    return m_endedAt && nowMs - *m_endedAt < (opens ? NEXT_MS : END_MS);
++  }
++
++private:
++  std::atomic<unsigned int> m_ready{0};
++  unsigned int m_declined{0};
++  unsigned int m_tried{0};
++  unsigned int m_tries{0};
++  std::optional<int64_t> m_endedAt;
++};
++
++} // namespace KODI::WINDOWING::GBM
+diff --git a/xbmc/windowing/gbm/GuiRest.h b/xbmc/windowing/gbm/GuiRest.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9ead0a83bb9470326bab05d636161a64bcd25be
+--- /dev/null
++++ b/xbmc/windowing/gbm/GuiRest.h
+@@ -0,0 +1,48 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::WINDOWING::GBM
++{
++
++/*!
++ * \brief Whether the frames of the interface go out and do nothing else, so that each change of it needs one alone
++ *
++ * A change of the interface was drawn and sent as many times as buffers of the window may be behind it (four to six
++ * frames for a change of the clock). One is enough where that frame is known to be on its way to the screen
++ * (KODI::GUILIB::DIRTY_REGION_AGING::NeedsFrame()). Those that came after it had another use: a commit that changes the
++ * mode or the signal, that the driver refuses or that waits is followed by a few frames in which it is tried again, its
++ * answer is read, and what it replaced is given back. So the frames are counted: only after FRAMES of them that carried
++ * a picture and nothing else, and were all taken, does one change make one frame; anything else starts the count again.
++ */
++class CGuiRest
++{
++public:
++  static constexpr unsigned int FRAMES = 12;
++
++  //! \param plain its commit carried nothing but the picture of the interface
++  //! \param taken the driver took it, with that picture
++  void Frame(bool plain, bool taken)
++  {
++    if (!plain || !taken)
++      m_frames = 0;
++    else if (m_frames < FRAMES)
++      ++m_frames;
++  }
++
++  //! Something of the output changes, or a video has it
++  void Disturbed() { m_frames = 0; }
++
++  bool Rests() const { return m_frames >= FRAMES; }
++
++private:
++  unsigned int m_frames{0};
++};
++
++} // namespace KODI::WINDOWING::GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 4bf496545ebe726051db663ef7e1c28a3ac1a420..4e4a064ac032b59911fcfb846f3eab538eec20d2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -4009,6 +4009,11 @@ void CWinSystemGbm::DisableNativeDVOutput(const char* reason, const char* code)
+                             " videos after this one, or the next one if the display changes");
+ }
+ 
++bool CWinSystemGbm::DVRefreshRateFixed()
++{
++  return RefreshRateFixed();
++}
++
+ bool CWinSystemGbm::DVNewVideo()
+ {
+   // Hades: native output turned off or on in the settings, from this video on (never during one)
+@@ -7244,9 +7249,14 @@ void CWinSystemGbm::SetResolutionAfterMove()
+     display.SetCurrentResolution(res, true);
+ }
+ 
++bool CWinSystemGbm::OutputCarriesHdr() const
++{
++  return m_videoLayerBridge || m_eotf != KODI::UTILS::Eotf::TRADITIONAL_SDR || m_hdr10Plus.Active();
++}
++
+ bool CWinSystemGbm::OutputMoveBlocked() const
+ {
+-  if (m_videoLayerBridge || m_eotf != KODI::UTILS::Eotf::TRADITIONAL_SDR || m_hdr10Plus.Active())
++  if (OutputCarriesHdr())
+     return true;
+ #ifdef HAVE_DVBRIDGE
+   if (m_modeHold.Holding() != CModeChangeHold::Kind::NONE || m_modeHeldFrom)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index b122763f85f236913171c59632735d65eec8a440..77f922e4cb3381979e49777a66f1f65e52e501ef 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -264,6 +264,8 @@ public:
+   //! \return whether the display is connected again or has another EDID (see
+   //!         CheckDisplayChange(), which looks at every display)
+   bool DVNewVideo();
++  //! Hades: the refresh rate is not adjusted to the video ("Adjust display refresh rate" is off)
++  static bool DVRefreshRateFixed();
+   //! \brief Hades: the frame rate of the video that starts, once, as its mode is chosen or its renderer is
+   //! set up, whichever comes first after DVNewVideo(): see m_dvStandardAside
+   void DVVideoRate(float fps);
+@@ -984,6 +986,8 @@ protected:
+   //! signalling, a change of mode that waits, native Dolby Vision or what is left of it): Kodi does
+   //! not move to another output under it (ChangeScreen())
+   virtual bool OutputMoveBlocked() const;
++  //! \brief Hades: ... a video's plane or HDR signalling
++  bool OutputCarriesHdr() const;
+   //! \brief Hades: the same, for a move to another output that nothing playing stands in the way of
+   //! (ChangeScreen(), MoveForDisplayWatch(); on the thread that draws): HDR10 for the menus, which is the
+   //! interface, leaves the output first (Hdr10MenusLeave()), and comes back by itself where it may
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 5e269a28b0274072ea4de31fad4b8d149e67c760..465e9f0d77ec2aa249e0fd1337f5627a1e14943b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -895,6 +895,19 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     ~CSecond() { window.AfterFrame(count.accepted); }
+   } second{*this, count};
+ #endif
++  // Hades: whether this frame, if one goes out, is of the interface alone, and was taken (GuiRests())
++  struct CRest
++  {
++    CGuiRest& frames;
++    bool sent{false};
++    bool plain{false};
++    bool taken{false};
++    ~CRest()
++    {
++      if (sent)
++        frames.Frame(plain, taken);
++    }
++  } rest{m_guiRest};
+   // Hades: GL_GPU_DISJOINT_EXT is read again by the first reader of GPU times after this (CGpuDisjoint)
+   m_gpuDisjoint.Frame();
+   // Hades (3.0): the colour that a meter waits for is in this frame (Measure())
+@@ -983,6 +996,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     SendDisplayReset();
+     return;
+   }
++  if (m_outputHandover.HoldsOutput())
++    m_guiRest.Disturbed();
+   if (m_outputHandover.HoldsOutput() && m_dvRepeat)
+   {
+     // Hades: the picture on the screen is the one this frame would draw (RenderDVBridge())
+@@ -1564,6 +1579,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   // opens, which goes out alone in the mode on the screen: FlipHeldGui())
+   if (!ModeHoldCommits())
+   {
++    m_guiRest.Disturbed();
+     if (rendered && !videoLayer && m_heldGuiFlips && m_modeHold.GuiGoesOn())
+     {
+       ClearStereoGap(); // (Hades)
+@@ -1726,7 +1742,11 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+         atomic && atomic->ModesetPending())
+       m_dvPlusClock.Lost();
+ #endif
++    const auto* atomicDrm = dynamic_cast<const CDRMAtomic*>(m_DRM.get());
++    rest.sent = true;
++    rest.plain = rendered && !videoLayer && atomicDrm && atomicDrm->IsActive() && !atomicDrm->HasPendingRequest();
+     CWinSystemGbm::FlipPage(rendered, videoLayer, async);
++    rest.taken = atomicDrm && atomicDrm->LastBufferTaken() && !atomicDrm->LastCommitRefused();
+ #ifdef HAVE_DVBRIDGE
+     // Hades: the new picture of Dolby Vision rebuilt that this commit carries, if any (CDVConvertStep)
+     m_convStep.Committed(std::exchange(m_convStepDrawn, CDVConvertStep::Frame()));
+@@ -4183,6 +4203,7 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+     SdrAsHdr10Update();
+ #endif
+   m_guiBackDrawn = false; // (Hades: EndGuiComposite())
++  m_backClearWaits = false;
+   m_guiFboDrawing = false; // (Hades: CaptureStateBlock())
+   m_backClearWaits = false;
+   // (Hades: the pass 7 mask of this frame is asked for by its picture, DVTilesUpdate(): what a
+@@ -4474,6 +4495,23 @@ void CWinSystemGbmGLESContext::EndGuiComposite()
+   // the same, a whole frame that PresentRender() swaps (CDVGuiReuse::Presents())
+   m_guiBackDrawn = !m_guiWillRender;
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades (3.1): a pass that found nothing to draw shows nothing unless a picture comes under its GUI (CompositeGui()):
++  // the buffer is cleared as that picture is drawn (NoteVideoDrawnInRenderEx()). The menus in HDR10 and in Dolby Vision
++  // cleared all of it in every pass of the loop, some 75 times a second, with nothing changing on the screen
++  if (m_guiPassFoundNothing)
++  {
++    m_backClearWaits = true;
++    return;
++  }
++#endif
++  ClearBack();
++}
++
++void CWinSystemGbmGLESContext::ClearBack()
++{
++  m_backClearWaits = false;
++  const bool isD2P = m_DRM && m_DRM->GetVideoPlane() != nullptr && m_DRM->GetGuiPlane() != nullptr;
+   // Clear the backbuffer before video renders. In the FBO compositing path,
+   // video renders in the RenderEx pass with clear=false, so DrawBlackBars is
+   // never called. Without this clear, letterbox areas retain stale content
+@@ -4537,7 +4575,15 @@ void CWinSystemGbmGLESContext::CompositeGui()
+     m_guiFboClean = guiEmpty;
+     m_guiSeen = true; // (Hades: the FBO holds what this frame drew, and says if it is empty)
+     if (guiEmpty)
++    {
++#ifdef HAVE_DVBRIDGE
++      // Hades (3.1): a screenshot of an SDR video in Dolby Vision with nothing over it: its picture is made now, as it
++      // is read before the frame goes out (GetCaptureFramebuffer()), and not then (PresentDVMenus())
++      if (m_dvMenus && !m_dvFrame && m_outputHandover.HoldsOutput() && FrameCaptured())
++        DVMenusPrepare();
++#endif
+       return;
++    }
+   }
+   else if (m_guiFboClean)
+   {
+@@ -4816,6 +4862,8 @@ std::atomic<bool> g_dvStreamStereo{false};
+ // Hades: ... or SDR: no HDR type, neither PQ nor HLG, no Dolby Vision, not 3D, not of BT.2020 primaries (a
+ // video that the menus in Dolby Vision may carry, DVModeMoves(): CDVMenus::CarriesSdr())
+ std::atomic<bool> g_dvStreamSdr{false};
++// ... and it opened full screen (not a preview of a skin nor a video screensaver, which play in the menus)
++std::atomic<bool> g_dvStreamFull{false};
+ std::atomic<int> g_dvStreamCompatibility{0};
+ // Hades: ... and it has an enhancement layer (DVBRIDGE::StreamHasLayer())
+ std::atomic<bool> g_dvStreamLayer{true};
+@@ -5239,6 +5287,11 @@ bool DVBRIDGE::StreamOutputMayBeHlg()
+          BaseLayerTransferOf(g_dvStreamProfile, g_dvStreamCompatibility) == BASE_LAYER_HLG;
+ }
+ 
++void DVBRIDGE::VideoFullScreen(bool fullscreen)
++{
++  g_dvStreamFull = fullscreen;
++}
++
+ void DVBRIDGE::VideoStreamOpened(const CDVDStreamInfo& stream)
+ {
+   g_dvStreamProfile = static_cast<int>(stream.dovi.dv_profile);
+@@ -5463,8 +5516,14 @@ bool BoolSetting(const std::shared_ptr<CSettings>& settings, const char* id, boo
+   return settings && settings->GetSetting(id) ? settings->GetBool(id) : absent;
+ }
+ 
+-// Hades: an SDR video goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo, Expert, off by
+-// default; CDVMenus::CarriesSdr())
++// Hades: Dolby Vision for the menus (videoscreen.hadesdvmenus; CDVMenus, dvbridge_graphics.h)
++bool DVMenusSetting()
++{
++  return BoolSetting(SettingsNow(), CSettings::SETTING_VIDEOSCREEN_HADESDVMENUS, false);
++}
++
++// Hades: an SDR video goes out in Dolby Vision, with the menus or by itself (videoscreen.hadesdvsdrvideo, Expert, off
++// by default; CDVMenus::CarriesSdr(), CDVSdrAlone)
+ bool DVMenusSdrSetting()
+ {
+   return BoolSetting(SettingsNow(), CSettings::SETTING_VIDEOSCREEN_HADESDVSDRVIDEO, false);
+@@ -11764,6 +11823,7 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+     v.surface = v.open && VideoOutputKeepsSurface(picture);
+     if (CDVMenus::CarriesSdr(v))
+     {
++      m_sdrAlone.Carries();
+       DVMenusCarrySdr(*picture);
+       const bool set = CWinSystemGbmEGLContext::SetVideoOutput(picture);
+       m_dvMenusSdrAsked = false;
+@@ -11771,6 +11831,9 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+     }
+   }
+   // (any other output: an SDR video that they carried has gone, or another one ends them below)
++  // Hades (3.1): one that has gone leaves the transport for a moment, also where nothing else wants it (CDVSdrAlone)
++  if (!picture && m_dvMenus && m_dvMenusSdr)
++    m_sdrAlone.Over(SteadyNowNs() / 1000000);
+   m_dvMenusSdrAsked = false;
+   m_dvMenusSdr = false;
+   // Hades: the renderer of the next video, configured while native output keeps the output
+@@ -13351,6 +13414,9 @@ bool CWinSystemGbmGLESContext::HoldsModeForVideo(const RESOLUTION_INFO& res)
+   Video video = output == static_cast<int>(DVBRIDGE::OpenedOutput::NATIVE_DV) ? Video::NATIVE_DV
+                 : output == static_cast<int>(DVBRIDGE::OpenedOutput::HDR)     ? Video::HDR
+                                                                                : Video::ORDINARY;
++  // Hades (3.1): an SDR video that goes out in Dolby Vision by itself (CDVSdrAlone): as a native one
++  if (video == Video::ORDINARY && DVSdrOpensIn(res))
++    video = Video::NATIVE_DV;
+   // HDR signalling goes out only where Kodi's HDR output sends it (SetHDR()): elsewhere the video
+   // sets up nothing after its mode, which is its only change
+   if (video == Video::HDR && !(IsHDRDisplaySettingEnabled() && IsHDRDisplay()))
+@@ -13562,11 +13628,15 @@ bool CWinSystemGbmGLESContext::DVModeMoves(const RESOLUTION_INFO& res)
+   state.otherSignal = !HeldSignalIsNow();
+   // Hades: the menus in Dolby Vision (CDVMenus), and whether a video opens with this change
+   state.menus = m_dvMenus;
++  // (Hades 3.1: ... not where they are there for an SDR video alone, and it is over)
++  state.menusStay = DVMenusSetting() || m_dvMenusSdr;
+   state.videoOpens = OutputToldFor(res) != 0;
+   // Hades: ... and whether that video is SDR, which they carry with the setting for it in the signal that they go
+   // out in (CDVMenus::CarriesSdr(); its renderer may still not take it: then their transport ends after the move,
+   // in the new mode)
+-  state.sdrOpens = m_dvMenus &&
++  // (Hades 3.1: ... or it takes the transport that a native video left: DVSdrBegins())
++  state.sdrOpens = (m_dvMenus || (m_dvEndDeferred && !m_outputHandover.HeldHdr10Tunnel() && g_dvStreamFull &&
++                                  m_sdrAlone.MayStart(DVBRIDGE::VideoNumber()))) &&
+                    OutputToldFor(res) == static_cast<int>(DVBRIDGE::OpenedOutput::ORDINARY) &&
+                    g_dvStreamSdr && DVMenusSdrSetting() && HeldSignalIsNow();
+   if (!CDVModeMove::Moves(state))
+@@ -13593,6 +13663,9 @@ bool CWinSystemGbmGLESContext::DVModeMoves(const RESOLUTION_INFO& res)
+   // Hades: the next frame of the menus carries it: one is drawn now
+   if (m_dvMenus)
+   {
++    // (3.1: ... for the next SDR video, which has its time to open from now on)
++    if (m_sdrAlone.IsOver())
++      m_sdrAlone.Over(NowMs());
+     if (auto* gui = CServiceBroker::GetGUI())
+       gui->GetWindowManager().MarkDirty();
+     CLog::Log(LOGINFO,
+@@ -13670,16 +13743,9 @@ bool CWinSystemGbmGLESContext::DestroyWindow()
+   return CWinSystemGbmEGLContext::DestroyWindow();
+ }
+ 
+-// Hades: Dolby Vision for the menus (videoscreen.hadesdvmenus; CDVMenus, dvbridge_graphics.h)
++// Hades: Dolby Vision for the menus (CDVMenus, dvbridge_graphics.h)
+ namespace
+ {
+-bool DVMenusSetting()
+-{
+-  const auto component = CServiceBroker::GetSettingsComponent();
+-  const auto settings = component ? component->GetSettings() : nullptr;
+-  return BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVMENUS, false);
+-}
+-
+ // native output turned off in the settings, as they say now (CWinSystemGbm::DVTurnedOff() is read for each
+ // video, and is that of the last one)
+ bool DVNativeSettingOff()
+@@ -13950,6 +14016,16 @@ CDVGuiReuse::Facts CWinSystemGbmGLESContext::GuiReuseFacts() const
+   return f;
+ }
+ 
++bool CWinSystemGbmGLESContext::GuiRests() const
++{
++  // (a video draws in a pass of its own, and says itself when it has a picture; what is queued for the output waits
++  // for a frame)
++  const auto* atomic = dynamic_cast<const CDRMAtomic*>(m_DRM.get());
++  const bool native = m_dvRendererNative || (m_outputHandover.HoldsOutput() && !m_dvMenus);
++  return m_guiRest.Rests() && atomic && !atomic->HasPendingRequest() && !m_videoOutputUp && !native &&
++         !m_lowLatencyPresentation && !m_displayAsleep;
++}
++
+ bool CWinSystemGbmGLESContext::GuiPassReusable() const
+ {
+   return CDVGuiReuse::Check(GuiReuseFacts()) == CDVGuiReuse::Why::NONE;
+@@ -13967,7 +14043,7 @@ void CWinSystemGbmGLESContext::DVGuiReuseTell()
+ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart, bool forSdr)
+ {
+   CDVMenus::State s;
+-  s.setting = DVMenusSetting();
++  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   s.nativeOff = DVNativeSettingOff();
+   s.disabled = NativeDVOutputDisabled();
+   const auto now = std::chrono::steady_clock::now();
+@@ -13978,6 +14054,10 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart, bool forSd
+   s.sdrVideo = m_dvMenusSdr;
+   s.sdrSetting = DVMenusSdrSetting() ||
+                  (s.sdrVideo && m_sdrSelection.Carries(DVBRIDGE::VideoNumber()));
++  s.sdrEnded = m_sdrAlone.IsOver();
++  // Hades (3.1): (forSdr: who asks saw that the setting for SDR videos is on, or that the user asks for it)
++  s.setting = CDVMenus::Wanted(DVMenusSetting(), s.sdrVideo || forSdr, s.sdrSetting || forSdr,
++                               m_sdrAlone.Waits(NowMs(), player && player->IsPlaying()));
+   // Hades: ... and whether the user did not keep them in the signal that they hold the output in
+   // (CDVMenusKeep::Refused())
+   if (!forStart)
+@@ -13985,12 +14065,10 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart, bool forSd
+     s.refused = CDVMenusKeep::Refused(DVMenusKeptMask(), DVMenusHeldSignalBit());
+     return s;
+   }
+-  const auto& components = CServiceBroker::GetAppComponents();
+-  const auto player = components.GetComponent<CApplicationPlayer>();
+-  // The explicit request is made from this video's SDR renderer. A game,
+-  // a native video and a mode change still preclude the menu transport.
++  // An SDR video starts it from its own renderer, or as its change of mode is made. A game and
++  // a native video still preclude the menu transport.
+   s.video = (player && ((!forSdr && player->IsPlayingVideo()) || player->IsPlayingGame())) ||
+-            m_dvRendererNative || g_modeChangeOutput != 0;
++            m_dvRendererNative || (!forSdr && g_modeChangeOutput != 0);
+   // (what is left of a video on the output, a change of mode held, an output that a flip that did not come
+   // turned off; and the composition of the GUI over HDR, which the renderer of an HDR video has on)
+   // (and the output that the Dolby Vision signal set up for a video that has not taken it yet:
+@@ -13998,10 +14076,21 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart, bool forSd
+   // (Hades: not the HDR signalling and the composite of the menus in HDR10, which end before these start,
+   // DVMenusUpdate(); what else may be on the output is asked as without them)
+   const bool hdr10Menus = m_hdr10Menus;
+-  s.busy = (hdr10Menus ? m_modeHold.Holding() != CModeChangeHold::Kind::NONE || NativeDVOutputInUse()
+-                       : CWinSystemGbm::OutputMoveBlocked()) ||
+-           m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits || m_flipOutputOff ||
+-           (m_guiCompositing && !hdr10Menus) || DisplaySwitching();
++  if (!forSdr)
++    s.busy = (hdr10Menus ? m_modeHold.Holding() != CModeChangeHold::Kind::NONE || NativeDVOutputInUse()
++                         : CWinSystemGbm::OutputMoveBlocked()) ||
++             m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits || m_flipOutputOff ||
++             (m_guiCompositing && !hdr10Menus) || DisplaySwitching();
++  // Hades (3.1): for an SDR video, its own change of mode may wait for its output (CModeChangeHold, START), and the
++  // transport of the native video before it may be there, which it takes (DVMenusTakeFromVideo()). Anything else that
++  // the output carries, the menus in HDR10 too, goes with the ordinary output of the video first (CDVSdrAlone)
++  else if (DVSdrTakesOutput())
++    s.busy = OutputCarriesHdr() || m_flipOutputOff || DisplaySwitching();
++  else
++    s.busy = OutputCarriesHdr() || m_modeHold.Holding() == CModeChangeHold::Kind::STOP ||
++             (m_modeHeldFrom && m_modeHold.Holding() == CModeChangeHold::Kind::NONE) ||
++             NativeDVOutputInUse() || m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits ||
++             m_flipOutputOff || (m_guiCompositing && !m_compositeSdrWide) || DisplaySwitching();
+   s.looked = DVMenusDisplayLooked();
+   // Hades: (a display that was seen with the Standard mode up to 30 Hz only)
+   if (!s.video && !forSdr)
+@@ -14055,9 +14144,11 @@ void CWinSystemGbmGLESContext::DVMenusUpdate()
+   if (now - m_dvMenusAsked < std::chrono::milliseconds(500))
+     return;
+   m_dvMenusAsked = now;
++  // Hades (3.1): ... and an SDR video that plays may go out in Dolby Vision by itself (CDVSdrAlone)
++  DVSdrLook();
+   if (!DVMenusSetting())
+   {
+-    if (m_dvMenusPolicy.Failures())
++    if (m_dvMenusPolicy.Failures() && !DVMenusSdrSetting())
+       m_dvMenusPolicy.Forgive();
+     m_dvMenusPolicy.TellAgain();
+     // (Hades: ... and the menus may go out in HDR10: CHdr10Menus::GivesWay())
+@@ -14134,6 +14225,21 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+   const bool setting = DVMenusSetting();
+   const bool wasArmed = m_dvMenusKeep.Armed();
+   m_dvMenusKeep.Observe(setting, nowMs);
++  // Hades (3.1): "SDR videos in Dolby Vision too", which works without the menus: turned on by itself, it starts from
++  // no answer, as the menus' does, and the first SDR video that goes out so asks
++  const bool sdrSetting = DVMenusSdrSetting();
++  if (m_dvSdrSeen && !*m_dvSdrSeen && sdrSetting)
++  {
++    if (!setting)
++      DVMenusSetKept(0);
++    DVModeNotice(true);
++  }
++  m_dvSdrSeen = sdrSetting;
++  if (sdrSetting)
++    DVSdrMarkAlone();
++  //! ... and whether what goes out now is an SDR video, or the menus themselves
++  const bool sdrVideo = m_dvMenusSdr;
++  const bool wanted = setting || (sdrVideo && sdrSetting);
+   // Hades: the signal that the menus hold the output in (CDVMenusKeep: each signal is kept on its own)
+   const int signal = m_dvMenus ? DVMenusHeldSignalBit() : 0;
+   if (!wasArmed && m_dvMenusKeep.Armed())
+@@ -14146,34 +14252,26 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+     DVMenusSetKept(0);
+ 
+     // Explain a dormant setting once, on the user's off-to-on change. A movie can
+-    // switch to the transport size independently of the desktop resolution.
+-    if (m_nWidth > 0 && m_nHeight > 0 &&
+-        (m_nWidth != DVBRIDGE::TRANSPORT_WIDTH || m_nHeight != DVBRIDGE::TRANSPORT_HEIGHT) &&
+-        CDVMenus::Start(DVMenusState(true), false) == CDVMenus::Why::WINDOW)
+-    {
+-      const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
+-      CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info,
+-                                           strings.Get(14220) + " > " + strings.Get(169),
+-                                           strings.Get(65803), 8000, false);
+-    }
++    // switch to the transport mode independently of the desktop's.
++    DVModeNotice(false);
+   }
+   // Hades: ... or the menus went out in a signal that has no answer (a display or a setting changed since
+   // the setting was turned on): the question is asked for that signal
+-  else if (setting && signal && m_dvMenusShown && !m_dvMenusKeep.Armed() &&
++  else if (wanted && signal && m_dvMenusShown && !m_dvMenusKeep.Armed() &&
+            CDVMenusKeep::Asks(DVMenusKeptMask(), signal))
+   {
+     m_dvMenusKeep.NewSignal(nowMs);
+     CLog::Log(LOGINFO,
+-              "DVBridge: the menus go out in {}, which they were not kept in yet: once they have shown "
+-              "for a moment, the user is asked to keep them in it, and they leave it unless they say yes",
+-              CDVMenusKeep::SignalName(signal));
++              "DVBridge: {} out in {}, which has no answer yet: once it has shown for a moment, the user is "
++              "asked to keep it, and it ends unless they say yes",
++              sdrVideo ? "an SDR video goes" : "the menus go", CDVMenusKeep::SignalName(signal));
+   }
+   // A per-video request never initiates a display test. Remember only
+   // a signal already shown and accepted on this connection.
+   if (m_sdrSelection.Seen() &&
+-      (!setting || m_dvMenusKeep.Armed() || m_displayAsleep || m_dvMenusHotplugs != DVMenusHotplugs()))
++      ((!setting && !sdrSetting) || m_dvMenusKeep.Armed() || m_displayAsleep || m_dvMenusHotplugs != DVMenusHotplugs()))
+     m_sdrSelection.Forget();
+-  else if (setting && signal && m_dvMenusShown && !m_dvMenusKeep.Armed() && !m_displayAsleep &&
++  else if (wanted && signal && m_dvMenusShown && !m_dvMenusKeep.Armed() && !m_displayAsleep &&
+            DVMenusDisplayLooked() &&
+            m_dvMenusHotplugs == DVMenusHotplugs() && CDVMenusKeep::Kept(DVMenusKeptMask(), signal))
+     m_sdrSelection.Seen(signal, m_dvMenusHotplugs);
+@@ -14191,8 +14289,8 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+     return;
+ 
+   CDVMenusKeep::Input in;
+-  in.setting = setting;
+-  in.live = m_dvMenus && m_dvMenusShown && CDVMenusKeep::Asks(DVMenusKeptMask(), signal);
++  in.setting = setting || (m_dvMenusKeep.ForSignal() && sdrSetting);
++  in.live = m_dvMenus && wanted && m_dvMenusShown && CDVMenusKeep::Asks(DVMenusKeptMask(), signal);
+   in.liveForMs =
+       in.live
+           ? std::chrono::duration_cast<std::chrono::milliseconds>(now - m_dvMenusShownAt).count()
+@@ -14209,7 +14307,7 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+       return;
+     case CDVMenusKeep::Step::DROP_OFF:
+       CLog::Log(LOGINFO,
+-                "DVBridge: Dolby Vision for the menus was turned off again: nobody is asked");
++                "DVBridge: Dolby Vision for the menus or for SDR videos was turned off again: nobody is asked");
+       return;
+     case CDVMenusKeep::Step::DROP_LATE:
+       CLog::Log(
+@@ -14220,29 +14318,9 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+           CDVMenusKeep::ARMED_MAX_MS / 60000);
+       return;
+     case CDVMenusKeep::Step::REVERT_NOT_SHOWN:
+-      // Hades: for a new signal, they are not kept in it; the setting stays on for the others
+-      if (m_dvMenusKeep.ForSignal())
+-      {
+-        CLog::Log(LOGWARNING,
+-                  "DVBridge: the menus are not kept in {}: the question could not be shown for {} s "
+-                  "(another dialog stayed open); they leave it, and go on in Dolby Vision in the signals "
+-                  "that they were kept in",
+-                  CDVMenusKeep::SignalName(signal), CDVMenusKeep::NOT_SHOWN_MAX_MS / 1000);
+-        DVMenusSetKept(CDVMenusKeep::AfterAnswer(DVMenusKeptMask(), signal, true, false));
+-        return;
+-      }
+-      CLog::Log(LOGWARNING,
+-                "DVBridge: Dolby Vision for the menus is not kept: the question could not be shown "
+-                "for {} "
+-                "s (another dialog stayed open); the setting goes back to off",
+-                CDVMenusKeep::NOT_SHOWN_MAX_MS / 1000);
+-      if (const auto settings = CServiceBroker::GetSettingsComponent()
+-                                    ? CServiceBroker::GetSettingsComponent()->GetSettings()
+-                                    : nullptr)
+-      {
+-        settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUS, false);
+-        settings->Save();
+-      }
++      DVMenusNotKept(signal, m_dvMenusKeep.ForSignal(), sdrVideo,
++                     StringUtils::Format("the question could not be shown for {} s, as another dialog stayed open",
++                                         CDVMenusKeep::NOT_SHOWN_MAX_MS / 1000));
+       return;
+     case CDVMenusKeep::Step::ASK:
+       // (Hades: the signal that it is put for: DVMenusAskKeep())
+@@ -14301,19 +14379,25 @@ void CWinSystemGbmGLESContext::DVMenusAskKeep()
+   // Hades: for a signal that they were not kept in yet, the question names it (DVMenusKeepStep())
+   const int signal = m_dvMenusKeepSignal;
+   const bool forSignal = m_dvMenusKeepForSignal;
++  // Hades (3.1): ... and what it is about: the SDR video that goes out in it by itself, or the menus
++  const bool carried = m_dvMenusSdr;
++  const bool sdrVideo = carried && !DVMenusSetting();
+   const int forSignalText = signal == CDVMenusKeep::LOW_LATENCY ? 60441
+                             : signal == CDVMenusKeep::HDMI14B   ? 60442
+                                                                 : 60440;
+-  std::string text = forSignal ? CGUIUtils::GetHadesString(forSignalText, forSignalText)
+-                               : CGUIUtils::GetHadesString(60992, 52196);
++  std::string text = sdrVideo    ? CGUIUtils::GetHadesString(66280, 66280)
++                     : forSignal ? CGUIUtils::GetHadesString(forSignalText, forSignalText)
++                                 : CGUIUtils::GetHadesString(60992, 52196);
+   StringUtils::Replace(text, "{0}", std::to_string(CDVMenusKeep::ASK_SECONDS));
+-  CLog::Log(LOGINFO, "DVBridge: the user is asked to keep Dolby Vision for the menus{} ({} s)",
++  CLog::Log(LOGINFO, "DVBridge: the user is asked to keep Dolby Vision for {}{} ({} s)",
++            sdrVideo ? "SDR videos" : "the menus",
+             forSignal ? StringUtils::Format(" in {}", CDVMenusKeep::SignalName(signal)) : std::string(),
+             CDVMenusKeep::ASK_SECONDS);
+   // (the default button is "No": a dialog that something else closes answers no, and only a press
+   // of "Yes" keeps the setting)
+   const HELPERS::DialogResponse answer = HELPERS::ShowYesNoDialogText(
+-      CVariant{CGUIUtils::GetHadesString(60990, 52190)}, CVariant{text}, CVariant{}, CVariant{},
++      CVariant{sdrVideo ? CGUIUtils::GetHadesString(60430, 60430) : CGUIUtils::GetHadesString(60990, 52190)},
++      CVariant{text}, CVariant{}, CVariant{},
+       CDVMenusKeep::ASK_SECONDS * 1000);
+   if (g_application.IsStopping())
+   {
+@@ -14323,58 +14407,83 @@ void CWinSystemGbmGLESContext::DVMenusAskKeep()
+   const auto settings = CServiceBroker::GetSettingsComponent()
+                             ? CServiceBroker::GetSettingsComponent()->GetSettings()
+                             : nullptr;
+-  const bool on = settings && DVMenusSetting();
++  const bool on = settings && (DVMenusSetting() || (carried && DVMenusSdrSetting()));
+   const bool yes = answer == HELPERS::DialogResponse::CHOICE_YES;
+   const bool off = m_dvMenusKeep.Answered(yes, on);
+   const char* what = yes ? "yes"
+                      : answer == HELPERS::DialogResponse::CHOICE_NO
+                          ? "no, Back, or the time ran out"
+                          : "no answer: the dialog was closed by something else";
+-  // Hades: for a new signal, a yes keeps them in it too, and anything else keeps them out of it only
+-  // (CDVMenusKeep::AfterAnswer()); the setting stays as it is
+-  if (forSignal)
++  // Hades: a yes keeps them in the signal that it was asked in (for a new signal, in it too); the first time that they
++  // go out in another one, the user is asked again
++  if (yes && (on || !forSignal))
+   {
+-    if (!on)
+-      CLog::Log(LOGINFO,
+-                "DVBridge: Dolby Vision for the menus was turned off meanwhile ({}): nothing to keep",
+-                what);
+-    else if (yes)
+-      CLog::Log(LOGINFO, "DVBridge: the menus are kept in {} too: the user said yes",
+-                CDVMenusKeep::SignalName(signal));
+-    else
+-      CLog::Log(LOGWARNING,
+-                "DVBridge: the menus are not kept in {} ({}): they leave it, and go out in SDR whenever "
+-                "it is sent; in the signals that they were kept in they go on in Dolby Vision (turning "
+-                "the setting off and on asks again)",
+-                CDVMenusKeep::SignalName(signal), what);
+-    if (on)
+-      DVMenusSetKept(CDVMenusKeep::AfterAnswer(DVMenusKeptMask(), signal, true, yes));
+-    return;
+-  }
+-  if (yes)
+-  {
+-    CLog::Log(LOGINFO, "DVBridge: Dolby Vision for the menus is kept: the user said yes");
+-    // (Hades: in the signal that it was asked in; the first time that they go out in another one, the
+-    // user is asked again)
+-    DVMenusSetKept(CDVMenusKeep::AfterAnswer(DVMenusKeptMask(), signal, false, true));
++    CLog::Log(LOGINFO, "DVBridge: Dolby Vision for {} is kept in {}: the user said yes",
++              sdrVideo ? "SDR videos" : "the menus", CDVMenusKeep::SignalName(signal));
++    DVMenusSetKept(CDVMenusKeep::AfterAnswer(DVMenusKeptMask(), signal, forSignal, true));
+   }
+   else if (off)
++    DVMenusNotKept(signal, forSignal, carried, what);
++  else
++    CLog::Log(LOGINFO, "DVBridge: Dolby Vision for {} was turned off meanwhile ({}): nothing to keep",
++              sdrVideo ? "SDR videos" : "the menus", what);
++}
++
++void CWinSystemGbmGLESContext::DVMenusNotKept(int signal, bool forSignal, bool sdrVideo, const std::string& what)
++{
++  const int kept = DVMenusKeptMask();
++  const bool alone = sdrVideo && !DVMenusSetting();
++  const auto off = CDVMenusKeep::WhenNotKept(DVMenusSetting(), forSignal, sdrVideo, kept);
++  if (off.signal)
+   {
+-    CLog::Log(
+-        LOGWARNING,
+-        "DVBridge: Dolby Vision for the menus is not kept ({}): the setting goes back to off, and "
+-        "the ordinary output comes back",
+-        what);
+-    settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUS, false);
+-    if (!settings->Save())
+-      CLog::Log(LOGWARNING,
+-                "DVBridge: the settings could not be saved with Dolby Vision for the menus off");
++    CLog::Log(LOGWARNING,
++              "DVBridge: {} not kept in {} ({}): the ordinary output comes back, and is used whenever that signal "
++              "would be sent; in the signals that were kept Dolby Vision goes on (turning the setting off and on "
++              "asks again)",
++              alone ? "SDR videos are" : "the menus are", CDVMenusKeep::SignalName(signal), what);
++    DVMenusSetKept(CDVMenusKeep::AfterAnswer(kept, signal, true, false));
++    return;
+   }
+-  else
+-    CLog::Log(
+-        LOGINFO,
+-        "DVBridge: Dolby Vision for the menus was turned off meanwhile ({}): nothing to revert",
+-        what);
++  const auto settings = SettingsNow();
++  if (!settings || (!off.menus && !off.sdrVideos))
++    return;
++  CLog::Log(LOGWARNING, "DVBridge: Dolby Vision for {} is not kept ({}): the setting goes back to off, and the "
++                        "ordinary output comes back",
++            off.menus && off.sdrVideos ? "the menus and for SDR videos"
++            : off.menus                ? "the menus"
++                                       : "SDR videos",
++            what);
++  if (off.menus)
++    settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUS, false);
++  if (off.sdrVideos)
++    settings->SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRVIDEO, false);
++  if (!settings->Save())
++    CLog::Log(LOGWARNING, "DVBridge: the settings could not be saved with Dolby Vision for the menus or for SDR "
++                          "videos off");
++}
++
++void CWinSystemGbmGLESContext::DVModeNotice(bool sdrVideos)
++{
++  // Hades (3.1): "Dolby Vision for the menus" or "SDR videos in Dolby Vision too" was turned on, and the mode that is
++  // on the output does not carry it: what it needs, once. Nothing where something else keeps Dolby Vision away
++  if (m_nWidth <= 0 || m_nHeight <= 0)
++    return;
++  const auto why = CDVMenus::Start(DVMenusState(true, sdrVideos), false);
++  const bool size = why == CDVMenus::Why::WINDOW &&
++                    (m_nWidth != DVBRIDGE::TRANSPORT_WIDTH || m_nHeight != DVBRIDGE::TRANSPORT_HEIGHT);
++  const std::string reason =
++      why == CDVMenus::Why::NONE && !SupportsNativeDVOutput() ? NativeDVOutputReason() : std::string();
++  const auto notice = CDVMenusKeep::NoticeOf(sdrVideos, size, reason, DVRefreshRateFixed());
++  if (notice == CDVMenusKeep::Notice::NONE)
++    return;
++  const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  // (where that is: "Display > Resolution" or "Display > Refresh rate", the names of the settings)
++  const bool refresh = notice == CDVMenusKeep::Notice::REFRESH;
++  CGUIDialogKaiToast::QueueNotification(
++      CGUIDialogKaiToast::Info,
++      refresh ? CGUIUtils::GetHadesString(60430, 60430)
++              : strings.Get(14220) + " > " + strings.Get(size ? 169 : 243),
++      strings.Get(refresh ? 66281 : 65803), 8000, false);
+ }
+ 
+ int CWinSystemGbmGLESContext::DVMenusKeptMask() const
+@@ -14382,19 +14491,34 @@ int CWinSystemGbmGLESContext::DVMenusKeptMask() const
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+   return settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT)
+-             ? std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT), 0,
+-                          CDVMenusKeep::MASK_MAX)
++             ? CDVMenusKeep::SignalsOf(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT))
+              : CDVMenusKeep::STANDARD;
+ }
+ 
++void CWinSystemGbmGLESContext::DVSdrMarkAlone()
++{
++  const auto settings = SettingsNow();
++  if (!settings || !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT))
++    return;
++  if (const int value = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT);
++      !(value & CDVMenusKeep::SDR_ALONE))
++  {
++    settings->SetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT, value | CDVMenusKeep::SDR_ALONE);
++    settings->Save();
++  }
++}
++
+ void CWinSystemGbmGLESContext::DVMenusSetKept(int mask)
+ {
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+-  if (!settings || !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT) ||
+-      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT) == mask)
++  if (!settings || !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT))
++    return;
++  const int before = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT);
++  const int value = CDVMenusKeep::WithSignals(before, mask);
++  if (value == before)
+     return;
+-  settings->SetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT, mask);
++  settings->SetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVMENUSKEPT, value);
+   if (!settings->Save())
+     CLog::Log(LOGWARNING, "DVBridge: the settings could not be saved with the signals that the menus "
+                           "are kept in");
+@@ -14436,7 +14560,7 @@ bool CWinSystemGbmGLESContext::DVMenusTakeLowLatencyMapping()
+          m_dvBridge->SetLowLatency(&m_dvLowLatencyMapping, m_outputHandover.HeldLowLatencyRgb());
+ }
+ 
+-bool CWinSystemGbmGLESContext::DVMenusBegin()
++bool CWinSystemGbmGLESContext::DVMenusBegin(bool forSdr)
+ {
+   // Hades: in Low-Latency, the mapping of the menus, which native output starts with (BeginDVBridge()): the
+   // white of their GUI within the display's peak (GuiWhiteForOutput()), and the peak that an SDR video under
+@@ -14464,9 +14588,10 @@ bool CWinSystemGbmGLESContext::DVMenusBegin()
+   // a frame now, which starts the transport
+   if (auto* gui = CServiceBroker::GetGUI())
+     gui->GetWindowManager().MarkDirty();
+-  CLog::Log(LOGINFO,
+-            "DVBridge: the menus go out in Dolby Vision from the next frame (Dolby Vision for the menus is "
+-            "on){}",
++  CLog::Log(LOGINFO, "DVBridge: {}{}",
++            forSdr ? "an SDR video goes out in Dolby Vision, with what is drawn over it, from the next frame (SDR "
++                     "videos in Dolby Vision too is on)"
++                   : "the menus go out in Dolby Vision from the next frame (Dolby Vision for the menus is on)",
+             signal == DV_DISPLAY::Signal::LOW_LATENCY
+                 ? StringUtils::Format(", in Low-Latency: without metadata, the GUI as the display shows it, "
+                                       "within the peak of its Low-Latency target ({:.0f} cd/m2{})",
+@@ -14488,7 +14613,12 @@ void CWinSystemGbmGLESContext::DVMenusEnd(const char* why, bool failed)
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+   if (failed || m_displayAsleep || m_dvMenusHotplugs != DVMenusHotplugs())
++  {
+     m_sdrSelection.Forget();
++    // Hades (3.1): ... and an SDR video that went out in it goes on in SDR to its end (CDVSdrAlone)
++    if (m_dvMenusSdr)
++      m_sdrAlone.Declined(DVBRIDGE::VideoNumber());
++  }
+   if (failed)
+     m_dvMenusPolicy.Failed(nowMs);
+   m_dvMenusPolicy.TellAgain();
+@@ -14655,6 +14785,7 @@ bool CWinSystemGbmGLESContext::PresentDVMenus(bool rendered)
+       HeldModeChangeCommitted(presented, true);
+     }
+   }
++  m_guiRest.Frame(plainFrame, presented); // (GuiRests())
+   m_dvBridge->Presented(presented);
+   m_dvFrame = false;
+   m_dvMenusPrepareFailed = false;
+@@ -14709,8 +14840,15 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+   const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+-  if (!CDVMenus::AfterVideo(a, m_dvMenusPolicy.Waiting(nowMs)))
++  if (!CDVMenus::AfterVideo(a, m_dvMenusPolicy.Waiting(nowMs)) || !DVMenusTakeFromVideo())
+     return false;
++  CLog::Log(LOGINFO, "DVBridge: the video ended; the menus go on in Dolby Vision, and the TV keeps its "
++                     "picture mode");
++  return true;
++}
++
++bool CWinSystemGbmGLESContext::DVMenusTakeFromVideo()
++{
+   // Hades: in Low-Latency, their own mapping again, as DVMenusBegin() takes it, not the video's: the peak that
+   // their GUI's white and an SDR video under them go up to, as the settings say now
+   if (m_outputHandover.HeldLowLatency() && !DVMenusTakeLowLatencyMapping())
+@@ -14751,8 +14889,6 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+   m_dvMenusHotplugs = DVMenusHotplugs();
+   if (auto* gui = CServiceBroker::GetGUI())
+     gui->GetWindowManager().MarkDirty();
+-  CLog::Log(LOGINFO, "DVBridge: the video ended; the menus go on in Dolby Vision, and the TV keeps its "
+-                     "picture mode");
+   return true;
+ }
+ 
+@@ -14813,7 +14949,7 @@ bool CWinSystemGbmGLESContext::RequestSdrAction(unsigned int video, DVBRIDGE::Sd
+ 
+ bool CWinSystemGbmGLESContext::CanSelectSdrDV(unsigned int video)
+ {
+-  if (!m_sdrSelection.Seen() || !video || video != DVBRIDGE::VideoNumber() ||
++  if (!m_sdrSelection.Seen() || !video || video != DVBRIDGE::VideoNumber() || g_modeChangeOutput != 0 ||
+       !g_dvStreamSdr || g_dvStreamStereo || m_dvMenus || m_hdr10Menus || m_sdrMenus ||
+       m_dvMenusKeep.Armed() || m_dvMenusKeep.Asking() || m_dvMenusPolicy.Failures())
+     return false;
+@@ -14838,13 +14974,18 @@ void CWinSystemGbmGLESContext::PrepareSdrAction(const VideoPicture& picture)
+     m_dvMenusSdrOpen = m_dvMenus && DVMenusSdrSetting();
+   }
+   if (action == SdrAction::NONE || !video || video != DVBRIDGE::VideoNumber())
++  {
++    DVSdrBegins(picture);
+     return;
++  }
+   if (action == SdrAction::TO_SDR)
+   {
+     m_sdrSelection.Carry(0);
++    m_sdrAlone.Declined(video);
+     m_dvMenusSdrOpen = false;
+     return;
+   }
++  m_sdrAlone.Allowed(video);
+   if (!(picture.iFlags & DVP_FLAG_INTERLACED) && DVMenusSdrPicture(picture) &&
+       CanSelectSdrDV(video) && SupportsNativeDVOutput() &&
+       video == DVBRIDGE::VideoNumber() && DVMenusBegin())
+@@ -14863,6 +15004,114 @@ void CWinSystemGbmGLESContext::PrepareSdrAction(const VideoPicture& picture)
+                                          CGUIUtils::GetHadesString(64585, 64585));
+ }
+ 
++CDVMenus::Why CWinSystemGbmGLESContext::DVSdrWhy(bool anyMode)
++{
++  CDVMenus::State s = DVMenusState(true, true);
++  const bool waiting = m_dvMenusPolicy.Waiting(NowMs());
++  auto why = CDVMenus::Start(s, waiting);
++  if (why == CDVMenus::Why::NONE)
++  {
++    s.possible = SupportsNativeDVOutput(anyMode);
++    why = CDVMenus::Start(s, waiting);
++  }
++  return why;
++}
++
++bool CWinSystemGbmGLESContext::DVSdrTakesOutput() const
++{
++  // (its renderer is gone, or is configured now for the SDR video)
++  return m_outputHandover.HoldsOutput() && m_outputHandover.TransportOn() && m_dvSignalling && !m_dvMenus &&
++         !m_dvRendererNative && !m_dvStartWaits && !m_outputHandover.HeldHdr10Tunnel() && HeldSignalIsNow() &&
++         m_dvRaster.width == DVBRIDGE::TRANSPORT_WIDTH && !m_dvNativeRelink.Leaves();
++}
++
++bool CWinSystemGbmGLESContext::DVSdrOpensIn(const RESOLUTION_INFO& res)
++{
++  return !m_dvMenus && g_dvStreamSdr && g_dvStreamFull && DVMenusSdrSetting() &&
++         m_sdrAlone.MayStart(DVBRIDGE::VideoNumber()) &&
++         res.iScreenWidth == static_cast<int>(DVBRIDGE::TRANSPORT_WIDTH) &&
++         res.iScreenHeight == static_cast<int>(DVBRIDGE::TRANSPORT_HEIGHT) && DVTransportModeOf(res) &&
++         DVSdrWhy(true) == CDVMenus::Why::NONE;
++}
++
++void CWinSystemGbmGLESContext::DVSdrLook()
++{
++  // (a display that changed: what failed on the one before does not count, as for the menus)
++  if (const unsigned int display = m_displayChanges; display != m_dvMenusDisplay)
++  {
++    m_dvMenusDisplay = display;
++    m_dvMenusPolicy.Forgive();
++  }
++  const unsigned int video = DVBRIDGE::VideoNumber();
++  m_dvSdrStays.clear();
++  if (GetGfxContext().IsFullScreenVideo())
++    g_dvStreamFull = true; // (it began in a control of the menus)
++  if (!DVMenusSdrSetting() || !m_videoOutputUp || !g_dvStreamSdr || !g_dvStreamFull || m_dvRendererNative ||
++      !m_sdrAlone.MayStart(video))
++  {
++    m_sdrAlone.SetReady(0);
++    return;
++  }
++  const auto why = DVSdrWhy(false);
++  m_sdrAlone.SetReady(why == CDVMenus::Why::NONE ? video : 0);
++  m_dvSdrStays = why == CDVMenus::Why::WINDOW ? "mode" : why == CDVMenus::Why::DISPLAY ? NativeDVOutputReason() : "";
++  if (why == CDVMenus::Why::NONE || !DVMenusReasonLasts(why) ||
++      std::exchange(m_dvSdrTold, std::make_pair(video, why)) == std::make_pair(video, why))
++    return;
++  CLog::Log(LOGINFO, "DVBridge: this SDR video goes out in SDR (SDR videos in Dolby Vision too is on): {}",
++            why == CDVMenus::Why::DISPLAY  ? "native Dolby Vision output is not possible in the mode that Kodi chose "
++                                             "for it (the line of native output above says why)"
++            : why == CDVMenus::Why::WINDOW ? "its mode is not 3840x2160, or it does not go out through an 8-bit window "
++                                             "with OpenGL ES 3"
++                                           : CDVMenus::Text(why));
++}
++
++void CWinSystemGbmGLESContext::DVSdrBegins(const VideoPicture& picture)
++{
++  const auto video = picture.doviVideo;
++  if (m_sdrAlone.Configured(video))
++    CLog::Log(LOGWARNING, "DVBridge: this SDR video did not start in Dolby Vision in {} configurations of its "
++                          "renderer: it goes out in SDR to its end",
++              CDVSdrAlone::TRIES);
++  if (m_dvMenus || !g_dvStreamSdr || !g_dvStreamFull || video != DVBRIDGE::VideoNumber() ||
++      !m_sdrAlone.MayStart(video) || !DVMenusSdrSetting() || !DVMenusSdrPicture(picture) ||
++      DVSdrWhy(false) != CDVMenus::Why::NONE)
++    return;
++  if (DVSdrTakesOutput())
++  {
++    if (!DVMenusTakeFromVideo())
++      return;
++    // (the renderer of the video before turned the composite of the GUI off as it ended)
++    if (!m_guiCompositing || !m_compositeShader || m_compositeSdrWide)
++    {
++      m_compositeShader.reset();
++      SetGuiCompositing(AVCOL_TRC_SMPTE2084);
++    }
++    CLog::Log(LOGINFO, "DVBridge: the SDR video takes the transport of the Dolby Vision video before it: the TV "
++                       "keeps its picture mode{}",
++              m_dvMovePending ? ", and the next frame carries the change of mode" : "");
++  }
++  else
++  {
++    // (the menus in BT.2020 end before the output is taken; it is given back with what it had)
++    SdrMenusEnd();
++    if (!DVMenusBegin(true))
++    {
++      m_dvMenusPolicy.Failed(NowMs());
++      m_sdrAlone.Declined(video);
++      CLog::Log(LOGWARNING, "DVBridge: the SDR video could not go out in Dolby Vision (native output did not start: "
++                            "the line above says why): it goes out in SDR");
++      return;
++    }
++  }
++  m_dvMenusSdrOpen = true;
++}
++
++bool CWinSystemGbmGLESContext::SdrDVReady(const VideoPicture& picture) const
++{
++  return m_sdrAlone.Ready(picture.doviVideo) && DVMenusSdrPicture(picture);
++}
++
+ void CWinSystemGbmGLESContext::OfferSdrAction(const VideoPicture& picture, bool carried)
+ {
+   using DVBRIDGE::SdrAction;
+@@ -16059,6 +16308,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+     m_dvMenusVideo = 2;
+   m_dvMenusSdr = false;
+   m_dvMenusSdrOpen = false;
++  m_sdrAlone.GivenBack();
+   m_dvFromMenus = false;
+   // (Any restoration ends the wait of EndDVBridgeAfterVideo(). One that ends it puts back, after the
+   // output state of before the video, what Kodi has asked for since: the renderer that went cleared
+@@ -16643,6 +16893,7 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   // that goes out with them (sdrdv: videoscreen.hadesdvsdrvideo; sdrhdr: expanded to HDR,
+   // videoscreen.hadesdvsdrexpand), they were in Dolby Vision before it and it goes out in its own format (own), or
+   // they were not (sdr); nothing while the setting is off
++  // (Hades 3.1: ... but where an SDR video goes out in it by itself: that is said of the video, TellEngineNow())
+   const std::string menus = !DVMenusSetting()                                  ? ""
+                             : native && m_dvFromMenus                          ? "dv"
+                             : !native && m_dvMenusSdr && m_dvMenusSdrExpanded  ? "sdrhdr"
+@@ -17283,6 +17534,12 @@ void CWinSystemGbmGLESContext::TellEngineNow(std::map<std::string, std::string>&
+     facts.layers = info["hades.dv.layers"];
+     facts.origin = info["hades.dv.origin"];
+     facts.menus = info["hades.dv.menus"];
++    // Hades (3.1): an SDR video in Dolby Vision without the menus' setting; and what one that stays in SDR needs, where
++    // its setting is on (CDVSdrAlone)
++    if (m_dvMenusSdr)
++      facts.menus = m_dvMenusSdrExpanded ? "sdrhdr" : "sdrdv";
++    else
++      facts.sdrStays = m_dvSdrStays;
+     facts.plusMade = info["hades.dv.hdr10plus"] == "yes";
+     const DVBRIDGE::OutputChoice choice = DVBRIDGE::GetOutputChoice();
+     facts.chosen = choice == DVBRIDGE::OutputChoice::DOLBY_VISION || choice == DVBRIDGE::OutputChoice::MEASURED;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 649fa448a5ea5723acd15749979da8c252e09a7e..23f269b22a1f0697c5ba2c7fdfd27c7ad8118364 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -10,6 +10,7 @@
+ 
+ #include "AddonDraw.h" // (Hades)
+ #include "FlipStallRecovery.h"
++#include "GuiRest.h" // (Hades)
+ #include "HDR10TunnelGuard.h"
+ #include "HotplugRelink.h"
+ #include "SecondScreenPlan.h" // (Hades)
+@@ -50,6 +51,7 @@
+ #include "DVHdr10PlusFill.h"
+ #include "DVMenus.h"
+ #include "DVMenusKeep.h"
++#include "DVSdrAlone.h"
+ #include "DVSdrSelection.h"
+ #include "Hdr10Menus.h"
+ #include "SdrAsHdr10.h"
+@@ -232,6 +234,7 @@ public:
+   bool Stereo3DAsSdr() const;
+   bool IsSdrWide() const override { return m_guiCompositing && m_compositeSdrWide; }
+   bool GuiPassReusable() const override;
++  bool GuiRests() const override;
+   CRect GetGuiPart() const override { return m_guiPart; }
+   bool GuiPassDraws() override;
+   bool GuiPassSkipped() const override { return m_guiReusing; }
+@@ -246,7 +249,12 @@ public:
+   void PlayerInfoOpens() override;
+   //! Hades: the video was drawn by RenderEx() in this frame (CRenderManager::Render()): the GUI
+   //! pass is what draws a disc menu without a picture, and what updates an unconfigured renderer
+-  void NoteVideoDrawnInRenderEx() { m_guiVideoNow = true; }
++  void NoteVideoDrawnInRenderEx()
++  {
++    m_guiVideoNow = true;
++    if (m_backClearWaits)
++      ClearBack();
++  }
+ #ifdef HAVE_DVBRIDGE
+   static bool DVBridgeRequested(const VideoPicture* picture);
+   //! Whether the configured video renderer draws its pictures natively; set before its output
+@@ -256,6 +264,9 @@ public:
+   //! CDVMenus::CarriesSdr()): whether this picture would, as things are now (any thread: the renderer asks it
+   //! as it is configured, and for each picture, ConfigChanged())
+   bool SdrInDVMenus(const VideoPicture& picture) const;
++  //! Hades (3.1): it plays in SDR, and could go out in Dolby Vision now (any thread; CDVSdrAlone): the renderer is
++  //! configured again
++  bool SdrDVReady(const VideoPicture& picture) const;
+   DVBRIDGE::SdrAction SdrPanelAction(unsigned int video) const { return m_sdrSelection.Offered(video); }
+   bool RequestSdrAction(unsigned int video, DVBRIDGE::SdrAction action);
+   void PrepareSdrAction(const VideoPicture& picture);
+@@ -1261,6 +1272,8 @@ private:
+   //! Hades: the GUI pass of this frame runs, and BeginGuiComposite() did not set it up to be
+   //! composited over the video (GuiPassUncomposited())
+   bool m_guiPassUncomposited{false};
++  //! Hades: the frames of the interface went out alone and were taken (GuiRests())
++  KODI::WINDOWING::GBM::CGuiRest m_guiRest;
+   //! Hades: the GUI pass of this frame drew something into m_guiFbo (GuiPassDraws()); and it ran and did not
+   //! (EndGuiComposite() to CompositeGui()): the GUI is the one that was drawn last
+   bool m_guiPassDrew{false};
+@@ -1272,6 +1285,9 @@ private:
+   //! the picture and the GUI over it go into it, a whole frame that PresentRender() swaps
+   //! (CDVGuiReuse::Presents())
+   bool m_guiBackDrawn{false};
++  //! Hades (3.1): the clear of the window's buffer waits for a picture, which may not come (EndGuiComposite())
++  bool m_backClearWaits{false};
++  void ClearBack();
+   //! Hades: a frame whose GUI was drawn was composited since the FBO was made (CDVGuiReuse::Facts)
+   bool m_guiSeen{false};
+   //! Hades: RenderEx() drew the picture in this frame, and in the frame before it
+@@ -2324,6 +2340,13 @@ private:
+   //! Hades: videoscreen.hadesdvmenuskept (CDVMenusKeep::Kept(), Refused()), and set (and saved)
+   int DVMenusKeptMask() const;
+   void DVMenusSetKept(int mask);
++  //! ... and what an answer that is not yes takes back (CDVMenusKeep::WhenNotKept()), told in the log with why
++  void DVMenusNotKept(int signal, bool forSignal, bool sdrVideo, const std::string& what);
++  //! Hades (3.1): the setting of the SDR videos as it was last seen, its mark (CDVMenusKeep::SDR_ALONE), and what is
++  //! told where the mode does not carry Dolby Vision as it or the menus' is turned on
++  std::optional<bool> m_dvSdrSeen;
++  void DVSdrMarkAlone();
++  void DVModeNotice(bool sdrVideos);
+   //! Hades: the signal that native output holds the output in, as a bit of CDVMenusKeep (0: none, or
+   //! HDR over the tunnel)
+   int DVMenusHeldSignalBit() const;
+@@ -2331,6 +2354,23 @@ private:
+   CDVMenus::State DVMenusState(bool forStart, bool forSdr = false);
+   CDVSdrSelection m_sdrSelection;
+   bool CanSelectSdrDV(unsigned int video);
++  /*!
++   * Hades (3.1): an SDR video that goes out in Dolby Vision by itself (CDVSdrAlone), whatever the menus go out in: the
++   * transport is that of the menus (m_dvMenus), which carries the video (DVMenusCarrySdr()) and nothing keeps after
++   * it. DVSdrBegins() starts it as the renderer is configured, or takes that of a native video before it
++   * (DVSdrTakesOutput(), DVMenusTakeFromVideo()); DVSdrLook() finds twice a second whether it may start in a video that
++   * plays in SDR; DVSdrOpensIn() whether it will in the mode of a video that opens, which then waits for it
++   * (HoldsModeForVideo()); DVSdrWhy() says why not.
++   */
++  CDVSdrAlone m_sdrAlone;
++  unsigned int m_dvMenusDisplay = 0; //!< the m_displayChanges that their failures belong to
++  std::pair<unsigned int, CDVMenus::Why> m_dvSdrTold{0, CDVMenus::Why::NONE}; //!< ... told for that video
++  std::string m_dvSdrStays; //!< the reason code of a mode that keeps an SDR video in SDR, for the player information
++  CDVMenus::Why DVSdrWhy(bool anyMode);
++  bool DVSdrTakesOutput() const;
++  bool DVSdrOpensIn(const RESOLUTION_INFO& res);
++  void DVSdrLook();
++  void DVSdrBegins(const VideoPicture& picture);
+   bool DVMenusSdrPicture(const VideoPicture& picture) const;
+   //! Hades: the mapping of Low-Latency for the menus: the display's target (DVLowLatencyTarget()), with the
+   //! source of the signal (BT.2020, which the GUI's BT.709 is within); false where it cannot be used
+@@ -2338,13 +2378,16 @@ private:
+   //! Hades: ... taken for them (DVMenusBegin(), DVMenusAfterVideo()), and given to the bridge where native output
+   //! holds the output in Low-Latency with another one (that of the video before them); false where it cannot be
+   bool DVMenusTakeLowLatencyMapping();
+-  bool DVMenusBegin();
++  //! \param forSdr for an SDR video, by itself (for the log)
++  bool DVMenusBegin(bool forSdr = false);
+   void DVMenusEnd(const char* why, bool failed);
+   void DVMenusStop(const char* why) override;
+   void Hdr10MenusLeave(const char* why) override;
+   bool DVMenusPrepare();
+   bool PresentDVMenus(bool rendered);
+   bool DVMenusAfterVideo();
++  //! ... what ends with a native video, whose transport stays for them, on the output
++  bool DVMenusTakeFromVideo();
+   void DVMenusHandToVideo();
+   /*!
+    * Hades: HDR10 for the menus (videoscreen.hadeshdr10menus, off by default; CHdr10Menus): while no video plays,

@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lukas Rusak <lorusak@gmail.com>
+Date: Mon, 7 Dec 2026 10:27:03 -0700
+Subject: [PATCH] [network] Accept an IPv6 zone in IsLocalHost
+
+An IPv6 address may carry a zone, such as fe80::1%eth0, which does not
+parse as an address and so never matched an interface. Strip it before
+comparing.
+
+Signed-off-by: Lukas Rusak <lorusak@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fbef20abd59cea866196c390aafa5ccfa3430e7e)
+---
+ xbmc/network/Network.cpp          | 13 +++--
+ xbmc/network/test/TestNetwork.cpp | 79 +++++++++++++++++++++++++++++++
+ 2 files changed, 88 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/network/Network.cpp b/xbmc/network/Network.cpp
+index cc2c78d094800cdb3f8fdbd5395675f824c0c61d..90e2067f5508689c508536418ff626d0b2a3a222 100644
+--- a/xbmc/network/Network.cpp
++++ b/xbmc/network/Network.cpp
+@@ -130,14 +130,19 @@ bool CNetworkBase::GetHostName(std::string& hostname)
+   return true;
+ }
+ 
+-bool CNetworkBase::IsLocalHost(const std::string& hostname)
++bool CNetworkBase::IsLocalHost(const std::string& name)
+ {
++  // An IPv6 address may carry a zone, which does not parse as part of the address
++  std::string_view hostname = name;
++  if (const size_t zone = hostname.find('%');
++      hostname.substr(0, zone).find(':') != std::string_view::npos)
++    hostname = hostname.substr(0, zone);
++
+   if (hostname.empty())
+     return false;
+ 
+-  if (StringUtils::StartsWith(hostname, "127.")
+-      || (hostname == "::1")
+-      || StringUtils::EqualsNoCase(hostname, "localhost"))
++  if (hostname.starts_with("127.") || hostname == "::1" ||
++      StringUtils::EqualsNoCase(hostname, "localhost"))
+     return true;
+ 
+   std::string myhostname;
+diff --git a/xbmc/network/test/TestNetwork.cpp b/xbmc/network/test/TestNetwork.cpp
+index 6ee5738f99f11c3dfcd90481adfd49afb31856cf..4c654f6d83ae8de1997c428d391853b61cdb2f72 100644
+--- a/xbmc/network/test/TestNetwork.cpp
++++ b/xbmc/network/test/TestNetwork.cpp
+@@ -117,3 +117,82 @@ TEST_F(TestNetwork, InterfaceListRemainsLockedDuringReads)
+   EXPECT_TRUE(network.HasInterfaceForIP(0xc0000202));
+   EXPECT_NE(network.GetFirstConnectedInterface(), nullptr);
+ }
++
++TEST(TestNetworkUtils, GetIpStr)
++{
++  sockaddr_in ipv4{};
++  ipv4.sin_family = AF_INET;
++  ASSERT_EQ(inet_pton(AF_INET, "192.0.2.1", &ipv4.sin_addr), 1);
++  EXPECT_EQ(NETWORK::GetIpStr(reinterpret_cast<const sockaddr*>(&ipv4)), "192.0.2.1");
++
++  sockaddr_in6 ipv6{};
++  ipv6.sin6_family = AF_INET6;
++  ASSERT_EQ(inet_pton(AF_INET6, "2001:db8::1", &ipv6.sin6_addr), 1);
++  EXPECT_EQ(NETWORK::GetIpStr(reinterpret_cast<const sockaddr*>(&ipv6)), "2001:db8::1");
++
++  sockaddr unknown{};
++  unknown.sa_family = AF_UNSPEC;
++  EXPECT_EQ(NETWORK::GetIpStr(&unknown), "");
++  EXPECT_EQ(NETWORK::GetIpStr(nullptr), "");
++}
++
++TEST(TestNetworkUtils, GetMaskByPrefixLength)
++{
++  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(0), "0.0.0.0");
++  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(1), "128.0.0.0");
++  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(8), "255.0.0.0");
++  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(23), "255.255.254.0");
++  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(24), "255.255.255.0");
++  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(32), "255.255.255.255");
++  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(33), "");
++}
++
++namespace
++{
++class CLocalInterface : public CNetworkInterface
++{
++public:
++  bool IsEnabled() const override { return true; }
++  bool IsConnected() const override { return true; }
++  std::string GetMacAddress() const override { return {}; }
++  void GetMacAddressRaw(char[6]) const override {}
++  bool GetHostMacAddress(unsigned long, std::string&) const override { return false; }
++  std::string GetCurrentIPAddress() const override { return "192.0.2.1"; }
++  std::string GetCurrentNetmask() const override { return "255.255.255.0"; }
++  std::string GetCurrentDefaultGateway() const override { return "192.0.2.254"; }
++};
++
++class CLocalNetwork : public CNetworkBase
++{
++public:
++  std::vector<CNetworkInterface*>& GetInterfaceList() override { return m_interfaces; }
++  bool GetHostName(std::string& hostname) override
++  {
++    hostname = "kodi-box";
++    return true;
++  }
++  bool IcmpPing(unsigned long, std::chrono::milliseconds) override { return false; }
++  std::vector<std::string> GetNameServers() override { return {}; }
++
++private:
++  CLocalInterface m_interface;
++  std::vector<CNetworkInterface*> m_interfaces{&m_interface};
++};
++} // namespace
++
++TEST(TestNetworkBase, IsLocalHost)
++{
++  CLocalNetwork network;
++  EXPECT_FALSE(network.IsLocalHost(""));
++  EXPECT_TRUE(network.IsLocalHost("127.0.0.1"));
++  EXPECT_TRUE(network.IsLocalHost("127.1.2.3"));
++  EXPECT_TRUE(network.IsLocalHost("::1"));
++  EXPECT_TRUE(network.IsLocalHost("::1%lo"));
++  EXPECT_TRUE(network.IsLocalHost("LocalHost"));
++  EXPECT_TRUE(network.IsLocalHost("Kodi-Box"));
++  EXPECT_TRUE(network.IsLocalHost("192.0.2.1"));
++  EXPECT_FALSE(network.IsLocalHost("192.0.2.2"));
++  EXPECT_FALSE(network.IsLocalHost("%lo"));
++  EXPECT_FALSE(network.IsLocalHost("Kodi-Box%lo"));
++  EXPECT_FALSE(network.IsLocalHost("example.com"));
++}

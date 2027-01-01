@@ -4,9 +4,11 @@
 // an add-on is asked and what the user sees of it, and the page where the rows are chosen.
 #include "home_services.h"
 
+#include <cassert>
+
 namespace
 {
-Checks kinds, copies, asking, answers, away, focus, chooser, places;
+Checks kinds, copies, asking, answers, away, focus, chooser, places, first, chosen, own;
 
 using KODI::HOME::Content;
 using KODI::HOME::Entry;
@@ -101,7 +103,7 @@ struct Rows : Home
   {
     if (loaded != inits)
       places.clear();
-    for (const char* section : {"movies", "tvshows", "videos", "own1", "own2", "own3"})
+    for (const char* section : {"first", "movies", "tvshows", "videos", "own1", "own2", "own3"})
     {
       const auto slots = Prop(std::string(section) + ".Slots");
       for (int slot = 1; slot <= (slots.empty() ? 0 : std::stoi(slots)); ++slot)
@@ -118,6 +120,9 @@ struct Rows : Home
     }
     loaded = inits;
     TestClock::Pass(time);
+    // The lists that are drawn take what their providers have by themselves, before the window looks at them.
+    for (auto& [id, list] : lists)
+      list.UpdateListProvider();
     FrameMove();
   }
   std::string States(const std::string& section = "movies")
@@ -203,6 +208,14 @@ void Kinds()
   kinds("among titles that say what they are, one that does not", judge({film, film, film, bare}).shown ==
         std::vector<size_t>{0, 1, 2});
   kinds("where most do not say it", judge({film, bare, bare, bare}).shown.size() == 4);
+
+  // A folder of a disk has nothing to move around with
+  const auto own = [](std::vector<Entry> entries) { return KODI::HOME::Judge("", entries, true); };
+  const Entry file{false, true, "", false, false, false};
+  kinds("a folder beside the films of a disk", is(own({film, film, film, plain, file}), Content::MOVIES, Look::POSTER, {0, 1, 2, 3, 4}));
+  kinds("more folders than films", is(own({plain, plain, plain, file}), Content::UNKNOWN, Look::LANDSCAPE, {0, 1, 2, 3}));
+  kinds("a series beside other folders", is(own({plain, show, plain}), Content::TVSHOWS, Look::POSTER, {0, 1, 2}));
+  kinds("nothing but folders", is(own({plain, plain}), Content::FOLDERS, Look::TILES, {0, 1}));
 }
 
 void Copies()
@@ -295,6 +308,16 @@ void WhenAsked()
     asking("only what 3.0 had: as before", CDirectoryProvider::asking.empty() && trace.extensions == 0 &&
            trace.files == 0 && jobs.waiting.empty() && h.States().empty() && h.Prop("movies.Count").empty() &&
            h.Prop("Count") == "2");
+  }
+  {
+    Rows h;
+    h.Row(popular, "Alpha", Where::MOVIES);
+    h.Row(recent, "Alphabet", Where::MOVIES);
+    h.Section("home");
+    h.Init(WINDOW_INVALID, WINDOW_INVALID);
+    asking("a row with the name of its add-on says it once",
+           h.Prop("movies.1.Label") == "Alpha" && h.Prop("movies.1.AddOn").empty() &&
+           h.Prop("movies.2.Label") == "Alphabet" && h.Prop("movies.2.AddOn") == "Alpha");
   }
   {
     Rows h;
@@ -806,6 +829,162 @@ void Away()
   }
 }
 
+// The Home service double only keeps an index. Exercise the real container
+// refresh and the offset clamp at the start of the next frame as well.
+namespace PageEnd
+{
+struct CGUIListItem
+{
+  int id;
+  bool IsFileItem() const { return true; }
+  std::string GetPath() const { return std::to_string(id); }
+};
+using CFileItem = CGUIListItem;
+using Cards = std::vector<std::shared_ptr<CGUIListItem>>;
+struct Provider
+{
+  int size = 15;
+  bool Update(bool) { return true; }
+  void Fetch(Cards& cards)
+  {
+    for (int i = 0; i < size; ++i)
+      cards.push_back(std::make_shared<CFileItem>(i));
+  }
+};
+struct CGUIBaseContainer
+{
+  enum { GUICONTAINER_LIST, GUICONTAINER_PANEL } ControlType = GUICONTAINER_LIST;
+  Provider provider;
+  Provider* m_listProvider = &provider;
+  Cards m_items;
+  int m_itemsPerPage = 8, offset = 7, cursor = 2, parent = WINDOW_HOME;
+  bool focused = true;
+  struct Layout { float Size(int) const { return 224; } } layout;
+  Layout* m_layout = &layout;
+  int m_orientation = 0;
+  struct Scroller
+  {
+    float value = 7 * 224;
+    float GetValue() const { return value; }
+    void SetValue(float v) { value = v; }
+    bool IsScrolling() const { return false; }
+  } m_scroller;
+  void Reset() { m_items.clear(); }
+  void SetPageControlRange() {}
+  void SetInvalid() {}
+  void UpdateScrollByLetter() {}
+  int GetOffset() const { return offset; }
+  int GetCursor() const { return cursor; }
+  int GetParentID() const { return parent; }
+  bool HasFocus() const { return focused; }
+  void SetOffset(int i) { offset = i; }
+  void SetCursor(int i) { cursor = i; }
+  void ScrollToOffset(int i) { offset = i; }
+  virtual ~CGUIBaseContainer() = default;
+  virtual void ValidateOffset() = 0;
+  virtual void SelectItem(int item) = 0;
+  virtual unsigned int GetRows() const;
+  virtual int CorrectOffset(int offset, int cursor) const;
+  bool GetOffsetRange(int& low, int& high) const;
+  int GetSelectedItem() const;
+  void UpdateListProvider(bool force);
+};
+struct CGUIListContainer : CGUIBaseContainer
+{
+  void ValidateOffset() override;
+  void SelectItem(int item) override;
+};
+struct CGUIPanelContainer : CGUIBaseContainer
+{
+  int m_itemsPerRow = 1;
+  CGUIPanelContainer() { ControlType = GUICONTAINER_PANEL; }
+  unsigned int GetRows() const override;
+  int CorrectOffset(int offset, int cursor) const override;
+  void ValidateOffset() override;
+  void SelectItem(int item) override;
+};
+
+#include "refreshed_row.inc"
+
+template<class Control>
+int AfterRefresh(int parent = WINDOW_HOME, bool focused = true)
+{
+  Control row;
+  row.parent = parent;
+  row.focused = focused;
+  row.provider.Fetch(row.m_items);
+  row.provider.size = 11;
+  row.UpdateListProvider(false);
+  row.ValidateOffset();
+  return row.m_items.at(row.GetSelectedItem())->id;
+}
+} // namespace PageEnd
+
+void RefreshedRows()
+{
+  focus("a shorter last page in a list", PageEnd::AfterRefresh<PageEnd::CGUIListContainer>() == 9);
+  focus("a shorter last page in a panel", PageEnd::AfterRefresh<PageEnd::CGUIPanelContainer>() == 9);
+  focus("a row without focus", PageEnd::AfterRefresh<PageEnd::CGUIListContainer>(WINDOW_HOME, false) == 5);
+  focus("a panel outside Home", PageEnd::AfterRefresh<PageEnd::CGUIPanelContainer>(WINDOW_VIDEO_NAV) == 5);
+
+  Rows h;
+  const int posters = Id("movies", 1, 1);
+  const int landscape = Id("movies", 1, 2);
+  h.Row(recent, "Alpha / Recent", Where::MOVIES);
+  auto& page = addons.pages[recent];
+  page = Films(recent, 4);
+  h.Open();
+  jobs.Run();
+  h.Frame();
+  Reply(recent);
+  h.Frame();
+  h.Focus(posters);
+  h.lists[posters].selected = 1;
+  const auto refresh = [&](std::chrono::minutes later = 0min)
+  {
+    TestClock::Pass(later);
+    h.Trip();
+    Reply(recent);
+    h.Frame();
+    h.Frame();
+  };
+
+  page.items.insert(page.items.begin(), Film(recent + "&play=5", "Film 2"));
+  refresh();
+  focus("same address after an insertion with the same label", h.lists[posters].selected == 2);
+
+  std::swap(page.items[1], page.items[2]);
+  for (auto& item : page.items)
+    item.GetVideoInfoTag()->m_type = "episode";
+  refresh();
+  focus("same card in a different control", h.lists[posters].items.empty() &&
+        h.focused == landscape && h.lists[landscape].selected == 1);
+
+  page.items.erase(page.items.begin() + 1);
+  std::swap(page.items[1], page.items[2]);
+  refresh();
+  focus("the next surviving title after a deletion", h.lists[landscape].selected == 2);
+
+  h.lists[landscape].selected = 3;
+  page.items.pop_back();
+  refresh();
+  focus("the last title instead of the browse button", h.lists[landscape].selected == 2);
+
+  h.Focus(28101);
+  h.lists[landscape].selected = 0;
+  page.items.insert(page.items.begin(), Film(recent + "&play=9", "New"));
+  page.items.front().GetVideoInfoTag()->m_type = "episode";
+  refresh(11min);
+  const auto first = h.lists[landscape].items.empty() ? "" : h.lists[landscape].items[0]->GetPath();
+  focus("a new one goes first, and nobody chose in the row: it begins with it", first == recent + "&play=9" &&
+        h.focused != landscape && h.lists[landscape].selected == 0);
+  h.lists[landscape].selected = 2;
+  page.items.insert(page.items.begin(), Film(recent + "&play=10", "Newer"));
+  page.items.front().GetVideoInfoTag()->m_type = "episode";
+  refresh(11min);
+  focus("the card that was chosen there stays so", h.lists[landscape].selected == 3);
+}
+
 void KeepFocus()
 {
   const int button = Id("movies", 1, 4);
@@ -898,6 +1077,15 @@ struct Chooser : CGUIWindowHadesRows
     focused = ID_LINES;
     FrameMove();
   }
+  // Its file is read again, for another shape of the screen: another list
+  void Read()
+  {
+    Unload();
+    lists.clear();
+    windows.active = WINDOW_HADES_ROWS;
+    OnInitWindow();
+    FrameMove();
+  }
   std::string Get(const std::string& name) { return properties["Hades.Rows." + name]; }
   void Click(int control, std::initializer_list<CGUIDialogSelect::Step> steps = {},
              std::initializer_list<CGUIKeyboardFactory::Step> typed = {})
@@ -981,6 +1169,84 @@ void AddOnTree()
   pages[lookup].asks = Page::TEXT;
 }
 
+void ReadAgain()
+{
+  Rows h;
+  Chooser p(h);
+  AddOnTree();
+  p.Open("add");
+  // (as it opens: before the page had anything)
+  p.OnDeinitWindow(WINDOW_HOME);
+  windows.active = WINDOW_HOME;
+  h.HadesHome("add");
+  p.Read();
+  chooser("read as it opens", p.Get("Page") == "addons" && p.Lines().size() == 4 && state.posted.empty());
+  p.Press("Alpha");
+  ::Reply(alpha);
+  p.FrameMove();
+  p.Look("Films", films);
+  p.Look("Recent", recent);
+  const auto lines = p.Lines();
+  p.OnDeinitWindow(p.GetID());
+  p.Read();
+  chooser("read while one chooses: all that was chosen", p.Get("Page") == "folders" && p.Lines() == lines && p.Line("Recent").Get("Mark") == "on" &&
+          p.Get("Button") == "190" && Asking().empty() && state.posted.empty());
+  p.OnDeinitWindow(WINDOW_VIDEO_NAV);
+  p.Read();
+  chooser("read on the way back from the add-on", p.Lines() == lines && p.Get("Button") == "190");
+  p.OnDeinitWindow(WINDOW_VIDEO_NAV);
+  windows.active = WINDOW_VIDEO_NAV;
+  CGUIMessage reset(GUI_MSG_NOTIFY_ALL, 0, p.GetID(), GUI_MSG_WINDOW_RESET);
+  p.OnMessage(reset);
+  p.Read();
+  chooser("not after another profile came", p.lists[ID_LINES].items.empty() && state.posted.size() == 1);
+  state.posted.clear();
+  p.OnDeinitWindow(WINDOW_HOME);
+  p.Open("add");
+  p.OnDeinitWindow(WINDOW_VIDEO_NAV);
+  state.profile.id = 19;
+  p.Read();
+  chooser("nor for another one", p.lists[ID_LINES].items.empty() && state.posted.size() == 1);
+}
+
+// Held on an entry of the main menu, OK opens the page where the rows of its section are chosen.
+void Held()
+{
+  Rows h;
+  Chooser p(h);
+  AddOnTree();
+  h.Row(recent, "Recent", Where::MOVIES);
+  h.Row(popular, "Popular", Where::MOVIES);
+  h.Row(films, "Films", Where::TVSHOWS);
+  h.Open();
+  const auto hold = [&](const char* section, int control)
+  {
+    windows.active = WINDOW_HOME;
+    trace.opened.clear();
+    h.Section(section);
+    h.Focus(control);
+    return h.OnAction(CAction{ACTION_CONTEXT_MENU}) && !trace.opened.empty() &&
+           trace.opened.back().first == WINDOW_HADES_ROWS;
+  };
+  const auto stands = [&]
+  {
+    windows.active = WINDOW_HADES_ROWS;
+    p.OnInitWindow();
+    const auto& list = p.lists[ID_LINES];
+    const std::string label = list.items.empty() ? "" : list.items[list.selected]->GetLabel();
+    p.OnDeinitWindow(WINDOW_HOME);
+    return label;
+  };
+  chooser("held on Movies: the page, on its first row", hold("movies", 9000) && stands() == "Recent");
+  chooser("held on TV shows: on that of TV shows", hold("tvshows", 9000) && stands() == "Films");
+  chooser("held on Videos, without rows: the page all the same", hold("video", 9000));
+  chooser("nothing on an entry that has none", !hold("music", 9000) && trace.opened.empty());
+  chooser("nor on a card, which has its own menu", !hold("movies", Id("movies", 1, 1)) && trace.opened.empty());
+  g_passwordManager.allowEdit = false;
+  chooser("asks for the code of the settings", !hold("movies", 9000) && trace.opened.empty());
+  g_passwordManager.allowEdit = true;
+}
+
 void Choose()
 {
   {
@@ -988,7 +1254,7 @@ void Choose()
     Chooser p(h);
     AddOnTree();
     p.Open();
-    chooser("nothing chosen yet: the add-ons", p.Get("Page") == "addons" && p.Get("Title") == "65954" && p.Get("Text") == "65960" &&
+    chooser("nothing chosen yet: the add-ons", p.Get("Page") == "addons" && p.Get("Title") == "67600" && p.Get("Text") == "65960" &&
             p.Lines() == Strings{"Alpha", "Mix", "Alpha / Find", "Alpha / Fire"} && p.Line("Alpha / Find").Get("Section") == "1036");
     p.Press("Alpha");
     chooser("only its first folder is asked", Asking() == Strings{alpha} && p.Get("Page") == "folders" && p.Get("Text") == "65977" &&
@@ -1033,7 +1299,7 @@ void Choose()
     // Each one goes to its section: the genres next to the films, to theirs.
     p.Click(28301, {{""}});
     chooser("nothing is done without an answer", Saved().empty() && p.Get("Page") == "folders" &&
-            dialog.entries == Strings{"65970", "65964, Alpha", "10000 · 66007"} && dialog.heading == "65963");
+            dialog.entries == Strings{"65970", "65964, Alpha", "10000 / 66007"} && dialog.heading == "65963");
     state.gui.skin->flags["HomeMenuNoTVShowButton"] = true;
     p.Click(28301, {{"65970"}});
     chooser("each one in its section", Saved() == "v1:m" + Key(recent) + "m" + Key(genres) + "t" + Key(series) + "q" + Key(lookup));
@@ -1227,7 +1493,7 @@ void Places()
   p.Open();
   places("all of them, by place", p.Lines() == Strings{"Find", "Fire", "Recent", "Popular", "New", "10005"} && p.Get("Text") == "65973" &&
          p.Get("Button") == "65956" && p.Get("Other") == "65957" && p.Line("Find").Get("Section") == "10000" &&
-         p.Line("Fire").label2 == "Alpha · 66008" && p.Line("10005").Get("State") == "away");
+         p.Line("Fire").label2 == "Alpha / 66008" && p.Line("10005").Get("State") == "away");
   p.OnDeinitWindow(WINDOW_HOME);
   h.Back();
   h.Focus(Id("movies", 1, 1));
@@ -1254,7 +1520,7 @@ void Places()
 
   // Another place, a name, and off
   p.Press("Popular", {{"65971"}, {"3"}});
-  places("in another place", dialog.entries == Strings{"20343", "3", "65964, Alpha", "10000 · 66007", "10000 · 66008"} &&
+  places("in another place", dialog.entries == Strings{"20343", "3", "65964, Alpha", "10000 / 66007", "10000 / 66008"} &&
          p.Line("Popular").Get("Section") == "3" && p.Focused() == "Popular");
   p.Press("Popular", {{"118"}}, {{"The best"}});
   places("another name", p.Focused() == "The best" && CGUIKeyboardFactory::shown == 1);
@@ -1272,8 +1538,8 @@ void Places()
   p.Click(28302, {{"Alpha"}, {"Find"}});
   places("a search", p.Lines().back() == "Find" && Saved().ends_with("q" + Key(lookup)));
   p.lists[ID_LINES].selected = static_cast<int>(p.Lines().size()) - 1;
-  p.Click(ID_LINES, {{"65971"}, {"10000 · 66008"}});
-  places("that can only be opened from elsewhere", dialog.entries == Strings{"10000 · 66008"} && Saved().ends_with("s" + Key(lookup)));
+  p.Click(ID_LINES, {{"65971"}, {"10000 / 66008"}});
+  places("that can only be opened from elsewhere", dialog.entries == Strings{"10000 / 66008"} && Saved().ends_with("s" + Key(lookup)));
 
   // A favourite is one folder: only its place is asked.
   p.Click(28301);
@@ -1307,6 +1573,564 @@ void Groups()
   places("and back", Saved() == "v1:o" + Key(popular) + "o" + Key(recent) + "o" + Key(best));
   p.OnDeinitWindow(WINDOW_HOME);
 }
+// ---- the first page, with the rows of the library and those of add-ons in one order
+
+const std::string going = "videodb://continuewatching/";
+const std::string continues = "66348", newFilms = "20386", newEpisodes = "20387", shortcuts = "67607";
+
+struct FirstPage : Rows
+{
+  FirstPage()
+  {
+    state.gui.skin->flags["hades_classic_home"] = false;
+    // The add-ons are not in the way of what is looked at here.
+    state.favourites.saved.clear();
+  }
+  // (somebody is there already, except where that is what is looked at)
+  void Open(const std::string& section)
+  {
+    OnAction(CAction{ACTION_MOVE_DOWN});
+    Rows::Open(section);
+  }
+  static std::string& Order() { return state.gui.skin->values["hades.home.first.7"]; }
+  static std::string Path(const std::string& row) { return KODI::HOME::LibraryRowPath(row); }
+  static void Has(const std::string& row, const Strings& labels, const std::string& why = {})
+  {
+    auto& list = CDirectoryProvider::library[Path(row)];
+    list.clear();
+    for (const auto& label : labels)
+    {
+      auto item = std::make_shared<CFileItem>(Film("videodb://" + row + "/" + label, label));
+      if (!why.empty())
+        item->SetProperty("Continue.Why", why);
+      list.push_back(std::move(item));
+    }
+  }
+  std::string Shows() { return Prop("first.Shows"); }
+  // The names of the rows that are seen, from the top
+  std::string Seen()
+  {
+    std::string all;
+    for (int slot = 1; slot <= 20; ++slot)
+    {
+      const auto row = "first." + std::to_string(slot);
+      if (const auto state = Prop(row + ".State"); !state.empty() && state != "hidden")
+        all += (all.empty() ? "" : " | ") + Prop(row + ".Label") + (state == "ready" ? "" : " (" + state + ")");
+    }
+    return all;
+  }
+  std::string One(int id) { return lists[id].items.empty() ? "" : lists[id].items[0]->label; }
+  std::string Hero() { return One(28210); }
+  std::string Scene() { return One(28211); }
+};
+
+void First()
+{
+  using KODI::HOME::ReadFirstRows;
+  {
+    FirstPage h;
+    CDirectoryProvider::answers = false;
+    h.Open("hades");
+    first("nothing is said until the library answers", h.Shows().empty() && h.Seen().empty() && h.Hero().empty());
+    CDirectoryProvider::answers = true;
+    h.Frame();
+    h.Frame();
+    first("an empty Home invites", h.Shows() == "nothing" && h.Seen().empty() && h.Hero().empty());
+    // Something arrives while it is seen: no other visit is needed.
+    h.Has("films", {"Ember", "Halo Bay"});
+    h.Frame();
+    h.Frame();
+    first("and has rows as soon as there is something", h.Shows() == "rows" && h.Seen() == newFilms);
+    first("of which it tells the first", h.Hero() == "Ember" && h.Prop("first.Hero") == newFilms);
+  }
+  {
+    FirstPage h;
+    h.Has("continue", {"Meridian", "Tides 2x05"}, "resume");
+    h.Has("films", {"Ember"});
+    h.Has("episodes", {"Pilot"});
+    h.Open("hades");
+    first("the rows without a choice, in their order", h.Seen() == continues + " | " + newFilms + " | " + newEpisodes);
+    first("asked with no other window than Home", CDirectoryProvider::asking.empty());
+    const auto& list = h.lists[Id("first", 1, 2)];
+    first("cards of the list of the library", list.provider && list.provider->url == going &&
+          list.provider->attributes.at("browse") == "auto" && list.provider->attributes.at("target") == "videos");
+    first("posters with the whole list at the end", h.lists[Id("first", 2, 1)].provider->attributes.at("browse") == "auto");
+    first("what goes on is what it tells", h.Hero() == "Meridian" && h.Scene() == "Meridian");
+
+    h.Focus(Id("first", 1, 2));
+    h.lists[Id("first", 1, 2)].selected = 1;
+    h.Frame();
+    first("the words go with the focus", h.Hero() == "Tides 2x05");
+    first("the picture waits", h.Scene() == "Meridian");
+    h.Frame(100ms);
+    auto& logos = IMAGE_FILES::CTitleLogoImageFileLoader::asked;
+    first("while the focus goes on", h.Scene() == "Meridian" && logos.empty());
+    h.Frame(200ms);
+    first("and changes once it rests", h.Scene() == "Tides 2x05");
+    first("with the logotypes beside it made ready", logos == Strings{"Meridian"});
+    logos.clear();
+    state.gui.skin->flags["hades_text_titles"] = true;
+    h.lists[Id("first", 1, 2)].selected = 0;
+    h.Frame();
+    h.Frame(500ms);
+    first("none with the titles written", logos.empty() && h.Scene() == "Meridian");
+    h.lists[Id("first", 1, 2)].selected = 1;
+    h.Focus(Id("first", 2, 1));
+    h.Frame();
+    first("another row", h.Hero() == "Ember" && h.Prop("first.Hero") == newFilms);
+    h.Focus(9000);
+    h.Frame(500ms);
+    first("the last one, from the menu", h.Hero() == "Ember" && h.Scene() == "Ember");
+    // The row that it told of goes: it is not left with a title that is not there.
+    h.Has("films", {});
+    h.Frame();
+    h.Frame();
+    first("a row that is empty now is not seen", h.Seen() == continues + " | " + newEpisodes && h.Hero() == "Tides 2x05");
+    // What plays, or what the library learns, changes the cards and not the place.
+    h.Focus(Id("first", 3, 2));
+    h.Frame(500ms);
+    h.Has("episodes", {"Second", "Pilot"});
+    h.Frame(500ms);
+    first("the new item, not a copy of the old one", h.Hero() == "Pilot");
+    h.lists[Id("first", 3, 2)].selected = 0;
+    h.Has("episodes", {"Third", "Pilot"});
+    h.Frame(500ms);
+    first("and what is in its place", h.Hero() == "Third");
+  }
+  {
+    // What goes on changes its order with each video: the last one comes first.
+    FirstPage h;
+    const int row = Id("first", 1, 2);
+    auto& list = h.lists[row];
+    h.Has("continue", {"Meridian", "Tides 2x05", "Orbit 1x02"}, "resume");
+    h.Open("hades");
+    h.Focus(9000);
+    h.Frame();
+    h.Has("continue", {"Orbit 1x03", "Meridian", "Tides 2x05"}, "next");
+    h.Frame();
+    first("nobody chose in the row: it begins with what is new in it", list.selected == 0 && h.Hero() == "Orbit 1x03");
+    h.Focus(row);
+    h.Frame();
+    h.Has("continue", {"Tides 2x05", "Orbit 1x03", "Meridian"}, "resume");
+    h.Frame();
+    first("the card with the focus keeps it", list.selected == 1 && h.Hero() == "Orbit 1x03");
+    list.selected = 2;
+    h.Frame();
+    h.Focus(9000);
+    h.Has("continue", {"Orbit 1x03", "Tides 2x05", "Pilot", "Meridian"}, "resume");
+    h.Frame();
+    first("and the one that was chosen, from the menu", list.selected == 3 && h.Hero() == "Meridian");
+
+    // From the third card: what was seen goes, and what follows it comes first.
+    const auto choose = [&](int card)
+    {
+      h.OnAction(CAction{ACTION_MOVE_DOWN});
+      h.Focus(row);
+      list.selected = card;
+      h.Frame();
+    };
+    choose(1);
+    h.Trip();
+    first("back from a video that goes on: on it", list.selected == 1 && h.focused == row);
+    // An add-on says what follows after a while, and until then the others are there.
+    h.Has("continue", {"Orbit 1x03", "Pilot", "Meridian"}, "resume");
+    h.Frame();
+    first("back from one seen to its end: on the first", list.selected == 0 && h.Hero() == "Orbit 1x03");
+    h.Has("continue", {"Tides 2x06", "Orbit 1x03", "Pilot", "Meridian"}, "next");
+    h.Frame();
+    first("and on what follows it, once it is known", list.selected == 0 && h.Hero() == "Tides 2x06");
+    choose(2);
+    h.Trip();
+    h.Has("continue", {}, "next");
+    h.Frame();
+    h.Has("continue", {"Pilot", "Tides 2x06"}, "next");
+    h.Frame();
+    first("not before there is something there", list.selected == 0 && h.Hero() == "Pilot");
+    choose(0);
+    h.Trip();
+    h.Has("continue", {"Pilot 2", "Tides 2x06", "Meridian"}, "next");
+    h.Frame();
+    first("back from the first card", list.selected == 0 && h.Hero() == "Pilot 2");
+    choose(1);
+    h.Has("continue", {"Pilot 2", "Orbit 1x03", "Meridian"}, "next");
+    h.Frame();
+    first("one taken out with its menu: on the one that has its place", list.selected == 1 && h.Hero() == "Orbit 1x03");
+  }
+  {
+    // Rows of add-ons and of the library in one order, and the shortcuts as buttons
+    FirstPage h;
+    h.Has("continue", {"Meridian"}, "resume");
+    h.Has("films", {"Ember"});
+    h.Row(recent, "Alpha / Recent", Where::ROW);
+    h.Row(genres, "Alpha / Genres", Where::SHORTCUT);
+    addons.pages[recent] = Films(recent, 3);
+    h.Open("hades");
+    jobs.Run();
+    h.Frame();
+    first("a row of an add-on after what goes on", h.Seen() == continues + " | Recent (loading) | " + newFilms + " | " + shortcuts);
+    first("one that is not seen by who looks at the library", Asking() == Strings{recent});
+    Reply(recent);
+    h.Frame();
+    first("with its titles", h.Seen() == continues + " | Recent | " + newFilms + " | " + shortcuts &&
+          h.Cards(Id("first", 2, 1)) == Strings{"Film 1", "Film 2", "Film 3", "66014"});
+    first("the shortcuts", h.Cards(Id("first", 5, 3)) == Strings{"Genres"});
+    h.Focus(Id("first", 5, 3));
+    h.Frame(500ms);
+    first("that are of no title", h.Hero() == "Meridian");
+    h.Focus(Id("first", 2, 1));
+    h.lists[Id("first", 2, 1)].selected = 1;
+    h.Frame();
+    h.Frame(500ms);
+    first("a title of an add-on", h.Hero() == "Film 2" && h.Scene() == "Film 2");
+    h.lists[Id("first", 2, 1)].selected = 3;
+    h.Frame();
+    first("on the button of the whole folder, the last title", h.Hero() == "Film 2");
+
+    h.Order() = "v1:lshortcuts,k" + Key(recent) + ",lgenre:Science%20Fiction,lcontinue";
+    h.Has("genre:Science%20Fiction", {"Orbit"});
+    h.Trip();
+    first("as the user has them", h.Seen() == shortcuts + " | Recent | Science Fiction | " + continues);
+    first("Home has places for one more", h.Prop("first.Count") == "4" && std::stoi(h.Prop("first.Slots")) > 4);
+    // A profile whose videos are behind a code
+    state.profile.video = true;
+    h.Trip();
+    first("nothing of them behind a code", h.Shows() == "off" && h.Seen().empty() && h.Prop("first.Count").empty());
+    state.profile.video = false;
+    h.Trip();
+    first("and all of it after", h.Shows() == "rows" && !h.Seen().empty());
+    state.gui.skin->flags["hades_classic_home"] = true;
+    h.Trip();
+    first("the page of before has nothing of this", h.Shows().empty() && h.Prop("first.Count").empty() && h.Seen().empty());
+  }
+  {
+    // What goes on takes longer than the rest: the page does not begin with another title meanwhile.
+    FirstPage h;
+    h.Has("continue", {"Meridian"}, "resume");
+    h.Has("films", {"Ember"});
+    CDirectoryProvider::late = h.Path("continue");
+    h.Open("hades");
+    h.Frame();
+    first("nothing of the page before its first row", h.Shows().empty() && h.Hero().empty());
+    CDirectoryProvider::late.clear();
+    h.Frame();
+    h.Frame();
+    first("which is the one it begins with", h.Shows() == "rows" && h.Hero() == "Meridian");
+  }
+  {
+    // Without a library: the page is there while the add-on answers.
+    FirstPage h;
+    h.Row(recent, "Alpha / Recent", Where::ROW);
+    addons.pages[recent] = Films(recent, 2);
+    h.Open("hades");
+    jobs.Run();
+    h.Frame();
+    first("only an add-on, that has not answered", h.Shows() == "rows" && h.Seen() == "Recent (loading)" && h.Hero().empty());
+    Reply(recent);
+    h.Frame();
+    h.Frame();
+    first("and once it has", h.Seen() == "Recent" && h.Hero() == "Film 1" && h.Scene() == "Film 1");
+  }
+  {
+    // Kodi starts on this page, and no add-on does with it.
+    const std::string season = "plugin://plugin.video.mix/?go=season";
+    FirstPage h;
+    h.Has("films", {"Ember"});
+    h.Row(recent, "Alpha / Recent", Where::ROW);
+    h.Row(popular, "Alpha / Popular", Where::MOVIES);
+    addons.pages[recent] = Films(recent, 2);
+    addons.pages[popular] = Films(popular, 2);
+    KODI::HOME::going.finished = {{season + "&play=2", season, "The Lamp", 1, 2}};
+    h.Rows::Open("hades");
+    jobs.Run();
+    h.Frame(3s);
+    h.Frame(3s);
+    first("no add-on runs because Kodi started", Asking().empty() && h.Seen() == "Recent (waiting) | " + newFilms);
+    h.OnAction(CAction{ACTION_MOVE_DOWN});
+    h.Frame();
+    h.Frame();
+    first("until somebody is there", Asking() == Strings{recent, season});
+  }
+  {
+    // Its section, that somebody has to open, is as it was, and so is Home after another window.
+    FirstPage h;
+    h.Row(recent, "Alpha / Recent", Where::ROW);
+    h.Row(popular, "Alpha / Popular", Where::MOVIES);
+    h.Rows::Open("movies");
+    jobs.Run();
+    h.Frame();
+    first("a section is opened by somebody", Asking() == Strings{popular});
+    h.Section("hades");
+    h.Leave(WINDOW_VIDEO_NAV);
+    h.Back();
+    h.Frame();
+    jobs.Run();
+    h.Frame(500ms);
+    first("and Home is come back to", Asking() == Strings{recent});
+  }
+  {
+    // The next episode of a series of an add-on is looked for in its folder, once, in peace.
+    FirstPage h;
+    const std::string season = alpha + "?go=season";
+    auto page = Films(season, 3, "episode");
+    for (int i = 0; i < 3; ++i)
+    {
+      page.items[i].GetVideoInfoTag()->m_iSeason = 1;
+      page.items[i].GetVideoInfoTag()->m_iEpisode = i + 1;
+    }
+    addons.pages[season] = page;
+    KODI::HOME::going.finished = {{season + "&play=2", season, "The Lamp", 1, 2}, {season + "&play=3", season, "The Lamp", 1, 3}};
+    h.Has("films", {"Ember"});
+    CApplicationPlayer::playing = true;
+    h.Open("hades");
+    jobs.Run();
+    h.Frame(3s);
+    h.Frame(3s);
+    first("not while something plays", Asking().empty());
+    CApplicationPlayer::playing = false;
+    h.Frame();
+    first("one at a time", Asking() == Strings{season});
+    Reply(season);
+    h.Frame();
+    first("the one that comes after it", KODI::HOME::going.found == Strings{season + "&play=2 > " + season + "&play=3"});
+    h.Frame();
+    Reply(season);
+    h.Frame();
+    first("and none after the last", KODI::HOME::going.found.back() == season + "&play=3 > nothing");
+    KODI::HOME::going.finished = {{season + "&play=2", season, "The Lamp", 1, 2}};
+    h.Frame();
+    h.Frame();
+    addons.pages[season].ok = false;
+    Reply(season);
+    h.Frame();
+    first("one that could not be asked", KODI::HOME::going.found.back() == season + "&play=2 > not now");
+    KODI::HOME::going.finished = {{season + "&play=2", season, "The Lamp", 1, 2}};
+    h.Frame();
+    h.Frame();
+    const auto left = RequestOf(season);
+    h.Leave(WINDOW_FULLSCREEN_VIDEO);
+    first("left when Home is", !left->wanted);
+  }
+  {
+    // The same folder over the episode that plays: all those of its series, in the order that they have there.
+    const std::string season = alpha + "?go=season";
+    auto page = Films(season, 7, "episode");
+    const char* const shows[] = {"The Lamp", "", "THE LÁMP", "Another", "The Lamp", "The Lamp", "The Lamp"};
+    for (int i = 0; i < 7; ++i)
+    {
+      auto& tag = *page.items[i].GetVideoInfoTag();
+      tag.SetShowTitle(shows[i]);
+      tag.m_iSeason = 1;
+      tag.m_iEpisode = i == 4 ? -1 : 7 - i;
+    }
+    page.items[5].folder = true; // another season
+    page.items[6].path = "/storage/mine";
+    addons.pages[season] = page;
+    const auto paths = [](const Episodes& list)
+    {
+      Strings found;
+      for (const auto& item : list.Items())
+        found.push_back(item->path);
+      return found;
+    };
+    auto list = std::make_unique<Episodes>(Finished{season + "&play=2", season, "The Lamp", 1, 2});
+    first("the episodes: none before the folder answers", !list->Ended() && list->Items().empty());
+    Reply(season);
+    first("the episodes: those of the series, and nothing else",
+          list->Ended() && paths(*list) == Strings{season + "&play=1", season + "&play=2", season + "&play=3"});
+    list = std::make_unique<Episodes>(Finished{season + "&play=2", season, "", 1, 2});
+    Reply(season);
+    first("the episodes: all, where the series has no name", paths(*list).size() == 4);
+    addons.pages[season].ok = false;
+    list = std::make_unique<Episodes>(Finished{season + "&play=2", season, "The Lamp", 1, 2});
+    Reply(season);
+    first("the episodes: the folder could not be read", list->Ended() && list->Items().empty());
+    addons.pages[season].ok = true;
+    list = std::make_unique<Episodes>(Finished{season + "&play=2", season, "The Lamp", 1, 2});
+    TestClock::Pass(11min);
+    first("the episodes: nor waited for for ever", list->Ended() && list->Items().empty());
+    list = std::make_unique<Episodes>(Finished{season + "&play=2", season, "The Lamp", 1, 2});
+    const auto asked = RequestOf(season);
+    list.reset();
+    first("the episodes: nobody looks any more", !asked->wanted);
+  }
+}
+
+// The page where they are chosen
+void FirstRowsChosen()
+{
+  FirstPage h;
+  Chooser p(h);
+  windows.library = {LIBRARY_HAS_MOVIES, LIBRARY_HAS_TVSHOWS};
+  CVideoDatabase::genres = {"Science Fiction", "Drama"};
+  h.Has("films", {"Ember"});
+  h.Row(recent, "Alpha / Recent", Where::ROW);
+  h.Row(popular, "Alpha / Popular", Where::MOVIES);
+  h.Open("hades");
+  p.Open();
+  chosen("those of the library among those of add-ons", p.Get("Title") == "67600" &&
+         p.Lines() == Strings{continues, "Recent", newFilms, newEpisodes, shortcuts, "Popular"} &&
+         p.Line(newFilms).Get("Kind") == "library" && p.Line(newFilms).Get("Row") == "films" &&
+         p.Line(continues).Get("Section") == "10000" && p.Line("Popular").Get("Section") == "342");
+  p.Press(newFilms, {{"116"}});
+  p.Key(ACTION_MOVE_UP);
+  chosen("one up, past one of an add-on", p.Lines()[1] == newFilms && p.Lines()[2] == "Recent" && p.Focused() == newFilms &&
+         h.Order() == "v1:lcontinue,lfilms,k" + Key(recent) + ",lepisodes,lshortcuts");
+  p.Key(ACTION_MOVE_UP);
+  chosen("to the top", p.Focused() == newFilms && p.Lines()[0] == newFilms);
+  const auto top = h.Order();
+  p.Key(ACTION_MOVE_UP);
+  chosen("and no further", h.Order() == top);
+  p.Key(ACTION_SELECT_ITEM);
+  p.Press("Recent", {{"116"}});
+  p.Key(ACTION_MOVE_DOWN);
+  chosen("one of an add-on", p.Lines()[3] == "Recent" && p.Focused() == "Recent");
+  p.Key(ACTION_MOVE_DOWN);
+  const auto last = h.Order();
+  p.Key(ACTION_MOVE_DOWN);
+  chosen("not into another section", h.Order() == last && p.Lines()[4] == "Recent" && p.Lines()[5] == "Popular");
+  p.Key(ACTION_SELECT_ITEM);
+
+  p.Press(newFilms, {{"1210"}});
+  chosen("off", dialog.entries == Strings{"116", "1210"} && p.Lines()[0] == continues && p.Focused() == continues &&
+         h.Order().find("lfilms") == std::string::npos);
+  p.Press(continues, {{"67618"}});
+  chosen("only with the library", dialog.entries == Strings{"116", "67618", "1210"} &&
+         state.gui.skin->flags["hades_continue_library_only"] && KODI::HOME::going.renewed == 1);
+  KODI::HOME::going.known = true;
+  p.Press(continues, {{"67620"}});
+  chosen("what is known of add-ons is forgotten", dialog.entries == Strings{"116", "67619", "67620", "1210"} &&
+         KODI::HOME::going.forgotten == 1);
+  p.Press(continues, {{"67619"}});
+  chosen("and is there again", !state.gui.skin->flags["hades_continue_library_only"]);
+
+  p.Click(28301);
+  chosen("the ones that are not on Home, before the add-ons", p.Get("Page") == "addons" && p.Get("Text") == "67617" &&
+         p.Lines() == Strings{newFilms, "67608", "67609", "67610", "67611", "67612", "67616", "Alpha", "Mix"} &&
+         p.Line(newFilms).Get("Section") == "14022" && p.Line("Alpha").Get("Section") == "1037");
+  p.Press("67608");
+  chosen("one more, at the end", p.Get("Page") == "rows" && p.Focused() == "67608" && h.Order().ends_with(",ldolbyvision"));
+  p.Click(28301);
+  p.Press("67616", {{"Science Fiction"}});
+  chosen("a genre", dialog.entries == Strings{"Drama", "Science Fiction"} && p.Focused() == "Science Fiction" &&
+         h.Order().ends_with(",lgenre:Science%20Fiction"));
+  p.Click(28301);
+  p.Press("67616", {{""}});
+  chosen("not offered twice", dialog.entries == Strings{"Drama"} && p.Get("Page") == "addons");
+  addons.pages[alpha] = Folders(alpha, {"New"});
+  p.Look("Alpha", alpha);
+  chosen("the add-ons as always", p.Get("Page") == "folders");
+  p.Key(ACTION_NAV_BACK);
+  p.Key(ACTION_NAV_BACK);
+  p.Press(continues, {{"1210"}});
+  p.Click(28301);
+  p.Press(continues);
+  chosen("what goes on comes first", h.Order().starts_with("v1:lcontinue,"));
+
+  // Somebody else changed it meanwhile.
+  p.Press("67608", {{"1210", [&] { h.Order() = "v1:lrandom"; }}});
+  chosen("not over the change of somebody else", h.Order() == "v1:lrandom" && trace.notices.back() == "67608: 66020");
+  p.OnDeinitWindow(WINDOW_HOME);
+
+  // Without a library there is only what does not need one.
+  windows.library.clear();
+  h.Order() = "v1:";
+  Saved().clear();
+  p.Open();
+  chosen("nothing chosen: what can be", p.Get("Page") == "addons" && p.Lines() == Strings{continues, shortcuts, "Alpha", "Mix"});
+  // The most that there can be
+  std::string all = "v1:";
+  for (int i = 0; i < 20; ++i)
+    all += "lgenre:" + std::to_string(i) + ",";
+  h.Order() = all;
+  p.OnDeinitWindow(WINDOW_HOME);
+  p.Open("add");
+  p.Press(continues);
+  chosen("no more than fit", trace.notices.back() == continues + ": 65969" && h.Order() == all);
+  p.OnDeinitWindow(WINDOW_HOME);
+}
+
+const std::string videos = "/storage/videos/";
+const std::string disk = "/storage/videos/Films/";
+const std::string server = "smb://user:secret@nas/films/";
+
+// The rows of folders of Kodi itself, next to those of add-ons
+void OwnRows()
+{
+  Rows h;
+  h.Row(disk, "Films", Where::MOVIES);
+  h.Row(server, "NAS", Where::MOVIES);
+  h.Row(recent, "Alpha / Recent", Where::MOVIES);
+  h.Open();
+  jobs.Run();
+  h.Frame();
+  own("two folders do not wait for each other", Asking() == Strings{disk, server} && h.States() == "loading loading waiting");
+  own("what the skin is told", h.Prop("movies.1.Label") == "Films" && h.Prop("movies.1.AddOn").empty() &&
+      h.Prop("movies.1.Icon") == "DefaultFolder.png");
+  h.Frame(9s);
+  own("no add-on is waited for", h.States() == "slow slow waiting" && h.Prop("movies.1.Message") == "1040");
+  addons.pages[disk] = Films(disk, 3);
+  addons.pages[server].ok = false;
+  addons.pages[recent] = Films(recent, 3);
+  Reply(disk);
+  Reply(server);
+  h.Frame();
+  Reply(recent);
+  h.Frame();
+  jobs.Run();
+  own("the titles of a folder", h.States() == "ready failed ready" && h.Cards(Id("movies", 1, 1)) == Strings{"Film 1", "Film 2", "Film 3", "66014"});
+  own("only what an add-on says is kept on the disk", XFILE::CFile::disk.contains("7:special://profile/hades-home/" + Key(recent) + ".json") &&
+      !XFILE::CFile::disk.contains("7:special://profile/hades-home/" + Key(disk) + ".json"));
+  const Titles titles{Content::MOVIES, Look::POSTER, {}};
+  own("nor read from there", KODI::HOME::UnpackTitles(KODI::HOME::PackTitles(titles, recent), recent) &&
+      !KODI::HOME::UnpackTitles(KODI::HOME::PackTitles(titles, disk), disk));
+}
+
+// And how one is chosen, from the sources of the profile
+void OwnTree()
+{
+  Rows h;
+  Chooser p(h);
+  AddOnTree();
+  shares.shares = {{videos, false, "Videos"}, {"/storage/locked/", true, "Locked"}};
+  state.favourites.Add("The same", videos);
+  state.favourites.Add("Films", disk);
+  auto& pages = addons.pages;
+  pages[videos] = Page{{Item(disk, "Films"), Item(videos + "Shows/", "Shows"), Item(videos + "Old/", "Old"), Item("plugin://plugin.video.alpha/x", "Add-on"),
+                        Film(videos + "Series/", "Series", "tvshow"), Movie(videos + "One.mkv", "One")}};
+  pages[disk] = Films(disk, 3);
+  pages[videos + "Shows/"].ok = false;
+  pages[videos + "Old/"] = Page{{Item(videos + "Old/1/", "1"), Movie(videos + "Old/One.mkv", "One")}};
+  p.Open();
+  own("after the add-ons, before the favourites", p.Lines() == Strings{"Alpha", "Mix", "Videos", "Alpha / Find", "Alpha / Fire", "Films"} &&
+      p.Line("Videos").Get("Section") == "744" && p.Line("Videos").Get("Row") == "folder" && p.Line("Alpha").Get("Row").empty() &&
+      !p.Line("Videos").HasArt("icon") && p.Line("Alpha").HasArt("icon") && p.Line("Alpha / Find").Get("Section") == "1036" && p.Line("Alpha").Get("Section").empty() &&
+      p.Get("Text") == "65961");
+  p.Press("Videos");
+  own("it is looked into", Asking() == Strings{videos} && p.Get("Title") == "Videos" && p.Get("Text") == "1040");
+  ::Reply(videos);
+  p.FrameMove();
+  own("its folders, and nothing else", p.Lines() == Strings{"-65959", "Films", "Shows", "Old"} && !trace.scripts);
+  p.Press("Films");
+  TestClock::Pass(9s);
+  p.FrameMove();
+  own("a slow one", p.Line("Films").label2 == "1040");
+  ::Reply(disk);
+  p.FrameMove();
+  own("titles are ticked", p.Line("Films").Get("Mark") == "on" && p.Line("Films").label2 == "342");
+  p.Look("Shows", videos + "Shows/");
+  own("one that is not there", p.Line("Shows").label2 == "15012");
+  p.Look("Old", videos + "Old/");
+  own("folders beside the titles of another", p.Lines() == Strings{"-65959", "+Films", "Shows", "Old", "  -65959", "  1"} && p.Line("Old").Get("Open") == "yes" &&
+      p.Line("Old").Get("Mark").empty());
+  p.Click(28301, {{"342"}});
+  own("where it can go", dialog.entries == Strings{"342", "20343", "3", "10000 / 66007", "10000 / 66008"});
+  own("chosen", Saved().find("m" + Key(disk)) != std::string::npos && p.Get("Page") == "rows");
+  own("and said where they are from", p.Line("Films").label2 == "744" && p.Line("Films").Get("Row") == "folder" && !trace.scripts);
+  p.OnDeinitWindow(WINDOW_HOME);
+  p.Open("add");
+  own("it is not offered twice", p.Lines() == Strings{"Alpha", "Mix", "Videos", "Alpha / Find", "Alpha / Fire"});
+  p.OnDeinitWindow(WINDOW_HOME);
+}
 } // namespace
 
 int main()
@@ -1317,14 +2141,21 @@ int main()
   WhatIsSeen();
   Away();
   KeepFocus();
+  RefreshedRows();
   Choose();
+  Held();
+  ReadAgain();
   Places();
   Groups();
+  First();
+  FirstRowsChosen();
+  OwnRows();
+  OwnTree();
   int failed = 0;
   std::printf("Home row failures:");
   for (const auto& [name, checks] : std::initializer_list<std::pair<const char*, const Checks&>>{
            {"kinds", kinds}, {"copies", copies}, {"asking", asking}, {"answers", answers}, {"away", away},
-           {"focus", focus}, {"chooser", chooser}, {"places", places}})
+           {"focus", focus}, {"chooser", chooser}, {"places", places}, {"first", first}, {"chosen", chosen}, {"own", own}})
   {
     std::printf(" %s %d/%d", name, checks.failed, checks.total);
     failed += checks.failed;

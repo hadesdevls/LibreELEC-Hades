@@ -11,7 +11,8 @@
 # For every pixel, with y0, c0 the codes without the lift and y1, c1 those with it:
 #   - y1 is the curve of dvbridge_black_lift_code() (dvbridge_gl_pack.h) of y0, written here again from its
 #     definition: y0 at black and below it, y0 + round((4 lift - d)^2 / (16 lift)) at d = y0 - black up to 4 lift (a
-#     quarter of that a code in the first four), y0 from there on;
+#     quarter of that a code in the first four), y0 from there on; (3.1) with 65536 in the lift given (the other curve,
+#     videoscreen.hadesdvblackliftcurve), y0 + round((4 lift - d) / 4) there, with the same first four;
 #   - chroma bits 11..1 are those of c0;
 #   - the metadata bit is the same: where a pixel carries one (the first pixels of the raster, 3072 a packet, at
 #     least one packet, at most 16), its descrambled value bit = c & 1 ^ parity(c bits 11..1) ^ parity(y bits 11..0)
@@ -22,7 +23,9 @@
 #     over the top of the picture, can leave none in a file): else the order of the lift and the metadata bit is not tested.
 # The curve itself is checked too, for every code of 12 bits and every lift there is: never lower, never decreasing,
 # at most one code a step from the fourth code above black on, black and below it and every code from black + 4 lift on
-# as they are, and the fourth code above black, the first step of a picture of 10 bits, raised by at least lift - 2.
+# as they are, and the fourth code above black, the first step of a picture of 10 bits, raised by at least lift - 2;
+# (3.1) and the straight line raises no code less than the other curve, and joins fewer of those next to black (in the
+# lower half of its reach; both join as many of all of it: the same start and the same end).
 # Prints a line a file and "PASSED: 0 failed" or "FAILED: <n> failed".
 # Usage: blacklift_check.py <lift> <black> <without> <with> [<without> <with> ...]
 import sys
@@ -32,13 +35,17 @@ import numpy as np
 W, H = 3840, 2160
 
 
-def lift_code(y, black, lift):
+EVEN = 0x10000
+
+
+def lift_code(y, black, asked):
     y = np.asarray(y, np.int64)
+    lift = asked & (EVEN - 1)
     if lift == 0:
         return y.copy()
     d = y - black
     r = np.maximum(4 * lift - np.maximum(d, 0), 0)
-    up = (r * r + 8 * lift) // (16 * lift)
+    up = (r + 2) // 4 if asked & EVEN else (r * r + 8 * lift) // (16 * lift)
     up = np.where(d < 4, (up * np.maximum(d, 0) + 2) // 4, up)
     return np.where(d <= 0, y, y + up)
 
@@ -77,8 +84,8 @@ def main():
 
     # the curve, for every code
     codes = np.arange(4096, dtype=np.int64)
-    for some in range(1, 257):
-        out = lift_code(codes, black, some)
+    for some, shape in ((n, s) for n in range(1, 257) for s in (0, EVEN)):
+        out = lift_code(codes, black, some | shape)
         steps = np.diff(out)
         if (out < codes).any():
             fail('lift %d: the curve lowers a code' % some)
@@ -92,9 +99,16 @@ def main():
             fail('lift %d: a code from black + 4 lift on is changed' % some)
         if some > 2 and out[black + 4] < black + 4 + some - 2:
             fail('lift %d: the fourth code above black goes to %d' % (some, out[black + 4]))
+        if shape:
+            other = lift_code(codes, black, some)
+            if (out < other).any():
+                fail('lift %d: the straight line raises a code less than the other curve' % some)
+            half = slice(black + 4, black + 2 * some)
+            if some >= 8 and np.unique(out[half]).size <= np.unique(other[half]).size:
+                fail('lift %d: the straight line does not keep more codes apart next to black' % some)
     out = lift_code(codes, black, lift)
     print('curve: lift %d, black %d: black stays, the fourth code above it to %d, the codes from %d on as they are, '
-          '%d codes changed' % (lift, black, out[black + 4], black + 4 * lift, int((out != codes).sum())))
+          '%d codes changed' % (lift, black, out[black + 4], black + 4 * (lift & (EVEN - 1)), int((out != codes).sum())))
 
     for k in range(0, len(files), 2):
         y0, c0 = tunnel(files[k])

@@ -1,0 +1,912 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:17:49 +0000
+Subject: [PATCH] Audio: decode DTS for a display that says it does not take it
+
+DTS was sent to a display that says it does not take it, and nothing was
+heard. It is decoded there, or only the DTS core of DTS-HD goes out
+where that is what the display takes, and the viewer is told once. A
+display whose list settles nothing gets DTS as before. "Send DTS even if
+not declared", off by default, sends it all the same.
+---
+ .../resources/strings.po                      | 48 +++++++++++
+ addons/skin.estuary/xml/Variables.xml         |  4 +
+ system/hades/HadesIncludes.xml                |  4 +
+ system/settings/settings.xml                  | 31 +++++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 31 +++++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  6 ++
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  3 +
+ xbmc/cores/AudioEngine/Interfaces/AE.h        | 11 +++
+ xbmc/cores/AudioEngine/Utils/AEPcmChannels.h  | 70 ++++++++++++++++
+ .../AudioEngine/Utils/AudioSettingsWatch.h    |  1 +
+ .../Utils/test/TestAEPcmChannels.cpp          | 84 +++++++++++++++++--
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |  1 +
+ xbmc/cores/VideoPlayer/DtsNotice.h            | 71 ++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   | 46 ++++++++++
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |  1 +
+ xbmc/cores/VideoPlayer/test/TestDtsNotice.cpp | 68 +++++++++++++++
+ xbmc/settings/DisplaySettings.cpp             |  3 +
+ xbmc/settings/Settings.h                      |  4 +
+ xbmc/utils/HadesPlayerInfo.h                  |  4 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  6 ++
+ 20 files changed, 491 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DtsNotice.h
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestDtsNotice.cpp
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 9016c5bdc60dad38a397c17b77759abe9d39ffb9..13524f1d2a8062ed648e8c23d2087b80f22f4ada 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -37198,6 +37198,54 @@ msgctxt "#67546"
+ msgid "A second display also shows this picture, or the menus while the main one shows only the film. It never changes what the main one gets: it has its own size and refresh rate, in HDR10 or SDR, and it is turned off if the graphics card cannot handle both."
+ msgstr ""
+ 
++#. Hades (3.1): label of the setting audiooutput.hadesdtsanyway
++#: system/settings/settings.xml
++msgctxt "#67547"
++msgid "Send DTS even if not declared"
++msgstr ""
++
++#. Hades (3.1): help of the setting #67547; "it" is the TV or receiver
++#: system/settings/settings.xml
++msgctxt "#67548"
++msgid "Your TV or receiver declares which sound formats it supports, and DTS or DTS-HD is not among them. Such a track, sent untouched, would most likely be silent. Off (the default): Hades decodes DTS so that you hear it, and DTS-HD is sent as DTS where DTS is declared. On: it is sent untouched anyway. Turn it on if you know that your TV or your sound bar plays DTS even though it does not declare it."
++msgstr ""
++
++#. Hades (3.1): title of a notice: the DTS sound of a video is decoded, not passed through; its text is #67550
++#: xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++msgctxt "#67549"
++msgid "DTS is decoded"
++msgstr ""
++
++#. Hades (3.1): text of the notice #67549; the name of the setting is #67547
++#: xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++msgctxt "#67550"
++msgid "Your TV or receiver does not declare DTS support, so Hades decodes it for you to hear it. If yours does play DTS, turn on \"Send DTS even if not declared\" in Settings > System > Audio."
++msgstr ""
++
++#. Hades (3.1): title of a notice: of a DTS-HD track only its DTS core is passed through; its text is #67552
++#: xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++msgctxt "#67551"
++msgid "DTS-HD is sent as DTS"
++msgstr ""
++
++#. Hades (3.1): text of the notice #67551; the name of the setting is #67547
++#: xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++msgctxt "#67552"
++msgid "Your TV or receiver declares support for DTS, but not for DTS-HD. If yours does play DTS-HD, turn on \"Send DTS even if not declared\" in Settings > System > Audio."
++msgstr ""
++
++#. Hades (3.1): the player information: why the sound is decoded and not passed through
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++msgctxt "#67553"
++msgid "The TV or receiver does not declare support for this format"
++msgstr ""
++
++#. Hades (3.1): the player information: what to do about #67553; the name of the setting is #67547
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++msgctxt "#67554"
++msgid "If yours does play it, turn on \"Send DTS even if not declared\" in the audio settings."
++msgstr ""
++
+ #. Hades (3.1): the light of picture subtitles in an HDR video
+ #: system/settings/settings.xml
+ msgctxt "#67555"
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 25969933d2f240b7ca920f1c75db0c1a9932af1f..7e7b4a839c433ff5ddbcf686776c37d6ee42db7e 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1105,6 +1105,7 @@
+ 		<!-- (Hades: decoded because passthrough is off in the settings, or for this format) -->
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),passthroughoff)">$ADDON[skin.estuary 51821] ($ADDON[skin.estuary 52727])</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),codecoff)">$ADDON[skin.estuary 51821] ($ADDON[skin.estuary 52728])</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),notdeclared)">$ADDON[skin.estuary 51821] ($LOCALIZE[67553])</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm)">$ADDON[skin.estuary 51821]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),bitstream)">$VAR[HadesAudioBitstreamVar]$VAR[HadesAudioBitstreamHowVar, (,)]</value>
+ 		<value>$ADDON[skin.estuary 51853]</value>
+@@ -1434,6 +1435,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),syncdisplay)">$LOCALIZE[13510]: $LOCALIZE[305]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),passthroughoff)">$ADDON[skin.estuary 52727]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),codecoff)">$ADDON[skin.estuary 52728]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),notdeclared)">$LOCALIZE[67553]</value>
+ 	</variable>
+ 	<!-- Hades: the time that the graphics card takes for a picture of the film alone, which is what says whether it keeps
+ 	     up with it; this panel over the film costs time of its own, said apart -->
+@@ -1576,6 +1578,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),syncdisplay)">$ADDON[skin.estuary 52726]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),passthroughoff)">$ADDON[skin.estuary 52727]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),codecoff)">$ADDON[skin.estuary 52728]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),notdeclared)">$LOCALIZE[67553]</value>
+ 	</variable>
+ 	<variable name="HadesSumSubVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.code),ok)">$ADDON[skin.estuary 52710]</value>
+@@ -1620,6 +1623,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),sync)">$ADDON[skin.estuary 52735]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),passthrough)">$ADDON[skin.estuary 52738]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),codec)">$ADDON[skin.estuary 52739]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),anyway)">$LOCALIZE[67554]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),converteron)">$ADDON[skin.estuary 52748]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),convertertry)">$ADDON[skin.estuary 52749]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),port)">$ADDON[skin.estuary 52729]</value>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 123fefe478efca0788601482c0668ea376b1c1dc..c7041ad6d18dd3499628ecceb899656511f22e8b 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -76,6 +76,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),syncdisplay)">$ADDON[skin.estuary 51821] ($LOCALIZE[13510]: $LOCALIZE[305])</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),passthroughoff)">$ADDON[skin.estuary 51821] ($ADDON[skin.estuary 52727])</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),codecoff)">$ADDON[skin.estuary 51821] ($ADDON[skin.estuary 52728])</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),notdeclared)">$ADDON[skin.estuary 51821] ($LOCALIZE[67553])</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm)">$ADDON[skin.estuary 51821]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),bitstream)">$VAR[HadesAudioBitstreamVar]$VAR[HadesAudioBitstreamHowVar, (,)]</value>
+ 		<value>$ADDON[skin.estuary 51853]</value>
+@@ -92,6 +93,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),syncdisplay)">$ADDON[skin.estuary 52726]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),passthroughoff)">$ADDON[skin.estuary 52727]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),codecoff)">$ADDON[skin.estuary 52728]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),notdeclared)">$LOCALIZE[67553]</value>
+ 	</variable>
+ 	<variable name="HadesAvVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.av.state),together)">$ADDON[skin.estuary 65754]$INFO[Window(Home).Property(hades.av.offset), (, ms)]</value>
+@@ -487,6 +489,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),syncdisplay)">$LOCALIZE[13510]: $LOCALIZE[305]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),passthroughoff)">$ADDON[skin.estuary 52727]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),codecoff)">$ADDON[skin.estuary 52728]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.why),notdeclared)">$LOCALIZE[67553]</value>
+ 	</variable>
+ 	<variable name="HadesSourceFormatVar">
+ 		<value condition="String.IsEqual(VideoPlayer.HdrType,hdr10) + String.IsEqual(Window(Home).Property(hades.video.hdr10plus),yes)">HDR10+</value>
+@@ -566,6 +569,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),sync)">$ADDON[skin.estuary 52735]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),passthrough)">$ADDON[skin.estuary 52738]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),codec)">$ADDON[skin.estuary 52739]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),anyway)">$LOCALIZE[67554]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),converteron)">$ADDON[skin.estuary 52748]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),convertertry)">$ADDON[skin.estuary 52749]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.todo),port)">$ADDON[skin.estuary 52729]</value>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 7bac795477b8f9e55fd21554e3b5f66955a47e3b..f8d2dd86eabdd8e3a7a51f43feb70ee9ea78864e 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -8605,6 +8605,37 @@
+           </dependencies>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades: DTS as it is to a display that does not declare it (CActiveAE::DisplayRefuses()); shown for such a
++             display alone -->
++        <setting id="audiooutput.hadesdtsanyway" type="boolean" parent="audiooutput.dtspassthrough" label="67547" help="67548">
++          <level>1</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="visible">
++              <and>
++                <condition on="property" name="aesettingvisible" setting="audiooutput.config">audiooutput.dtspassthrough</condition>
++                <condition on="property" name="aesettingvisible" setting="audiooutput.passthroughdevice">audiooutput.hadesdtsanyway</condition>
++              </and>
++            </dependency>
++            <dependency type="enable">
++              <and>
++                <condition setting="audiooutput.passthrough" operator="is">true</condition>
++                <condition setting="audiooutput.dtspassthrough" operator="is">true</condition>
++              </and>
++            </dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
++        <!-- Hades: the displays whose user was told that DTS is decoded for them (DtsNotice.h) -->
++        <setting id="audiooutput.hadesdtstold" type="string">
++          <visible>false</visible>
++          <level>4</level>
++          <default></default>
++          <constraints>
++            <allowempty>true</allowempty>
++          </constraints>
++          <control type="edit" format="string" />
++        </setting>
+         <setting id="audiooutput.truehdpassthrough" type="boolean" label="349" help="36369">
+           <level>1</level>
+           <default>true</default>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index c10848844072b466cce65cc8f782408c69e7c4bb..add59c6f6eb760cd0c2fd19b805a7e8ae44576cf 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -6634,6 +6634,7 @@ void CActiveAE::LoadSettings()
+     std::unique_lock lock(m_passthroughInUseLock);
+     m_passthroughInUse = m_settings.passthroughdevice;
+   }
++  TakeDtsOfDisplay();
+ 
+   m_settings.config = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG);
+   m_settings.samplerate = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE);
+@@ -7697,6 +7698,10 @@ bool CActiveAE::SupportsRaw(AEAudioFormat &format)
+   if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA && !dtshd)
+     return false;
+ 
++  // Hades: the display says that it does not play it (DTS): it is decoded, not sent for silence
++  if (DisplayRefuses(format.m_streamInfo.m_type))
++    return false;
++
+   // (of the passthrough device that the engine took from the settings, see FollowDisplay();
+   // before it has loaded them, of the configured one)
+   std::string device;
+@@ -7720,6 +7725,24 @@ bool CActiveAE::UsesDtsCoreFallback()
+       CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK);
+ }
+ 
++bool CActiveAE::DisplayRefuses(CAEStreamInfo::DataType type, std::string* display) const
++{
++  using enum CAEStreamInfo::DataType;
++  const bool hd = type == STREAM_TYPE_DTSHD || type == STREAM_TYPE_DTSHD_MA;
++  if (!hd && type != STREAM_TYPE_DTS_512 && type != STREAM_TYPE_DTS_1024 &&
++      type != STREAM_TYPE_DTS_2048 && type != STREAM_TYPE_DTSHD_CORE)
++    return false;
++  // (the user's word over the display's)
++  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++          CSettings::SETTING_AUDIOOUTPUT_HADESDTSANYWAY))
++    return false;
++
++  std::unique_lock lock(m_passthroughInUseLock);
++  if (display)
++    *display = m_passthroughDisplay;
++  return (hd ? m_passthroughDts.hd : m_passthroughDts.core) == AE::PCM::Takes::NO;
++}
++
+ bool CActiveAE::SupportsSilenceTimeout()
+ {
+   return true;
+@@ -7825,6 +7848,14 @@ bool CActiveAE::IsSettingVisible(const std::string &settingId)
+         CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_AUDIOOUTPUT_CHANNELS) > AE_CH_LAYOUT_2_0)
+     return true;
+   }
++  // Hades: shown where it changes something: the display does not declare DTS or DTS-HD, or it is on
++  else if (settingId == CSettings::SETTING_AUDIOOUTPUT_HADESDTSANYWAY)
++  {
++    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(settingId))
++      return true;
++    std::unique_lock lock(m_passthroughInUseLock);
++    return m_passthroughDts.hd == AE::PCM::Takes::NO;
++  }
+   // Hades: shown where "Number of channels" asks for more than 2.0 (for 2.0 and S/PDIF, "Enable Dolby
+   // Digital transcoding" is the setting)
+   else if (settingId == CSettings::SETTING_AUDIOOUTPUT_HADESSURROUNDTODOLBY)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index caea1e07bbce0c4fc9276cd93483886f0006495a..c7a3e4436622c6904145826b18fbddb9836a4e0c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -421,6 +421,7 @@ public:
+   bool SupportsRaw(AEAudioFormat &format) override;
+   bool SupportsSilenceTimeout() override;
+   bool UsesDtsCoreFallback() override;
++  bool DisplayRefuses(CAEStreamInfo::DataType type, std::string* display = nullptr) const override;
+   bool HasStereoAudioChannelCount() override;
+   bool IsBinauralActive() const override { return m_binauralActive; }
+   bool HasHDAudioChannelCount() override;
+@@ -543,6 +544,8 @@ protected:
+   //! use (see the definition)
+   bool ChannelsBeyondDisplay();
+   void LimitBitsToDisplay(unsigned int bits, bool kept);
++  //! Hades: what the display of the passthrough device in use says of DTS, for DisplayRefuses()
++  void TakeDtsOfDisplay();
+   //! Hades: the audio data of the display of an output (AE::PCM::KeepWhileAway()): those of the
+   //! last listing of the outputs, or, while its display is away (a change of display mode), the
+   //! last ones read from it in this run
+@@ -768,6 +771,9 @@ protected:
+   //! The passthrough device that LoadSettings() took, for SupportsRaw(), which other threads
+   //! call.
+   std::string m_passthroughInUse;
++  //! Hades: what its display says of DTS, and who that is (TakeDtsOfDisplay(), DisplayRefuses())
++  AE::PCM::DisplayDts m_passthroughDts;
++  std::string m_passthroughDisplay;
+   mutable CCriticalSection m_passthroughInUseLock;
+   //! Hades: what KeptOnByUser() last logged for each output ("driver:name"); it runs from const
+   //! methods, on more than one thread
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index b18068fc03c0e012db27fa4f2da66d53a56d0cf3..ba7031b7c5dc04999ecdc407cb5e4268aa174465 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -142,8 +142,11 @@ bool CActiveAESink::GetDisplayAudio(const std::string& device,
+         audio.pcmBits = info.m_maxPcmBits;
+         audio.pcmRates = info.m_maxPcmRates;
+         if (info.m_deviceType == AE_DEVTYPE_HDMI || info.m_deviceType == AE_DEVTYPE_DP)
++        {
+           audio.pcmProfiles = AE::PCM::PcmProfilesOfEld(info.m_eld.data(), info.m_eld.size(),
+                                                        info.m_sampleRates);
++          audio.dts = AE::PCM::DtsOfEld(info.m_eld.data(), info.m_eld.size());
++        }
+         displayThere = info.m_display == CAEDeviceInfo::Display::PRESENT;
+         return true;
+       }
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index 743314fccd5afa7a5de7c71ec7cc09c15d5efb57..8135f82c17e40c69b6329f312631ccc98fcf59cb 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -258,6 +258,17 @@ public:
+    */
+   virtual bool UsesDtsCoreFallback() { return false; }
+ 
++  /*!
++   * \brief Hades: whether the display or receiver of the passthrough output says that it does not take
++   *        this format, so that it is not sent to it (SupportsRaw()): DTS and DTS-HD
++   *
++   * \param display set, when not null, to who says so, for the log and for telling it once
++   */
++  virtual bool DisplayRefuses(CAEStreamInfo::DataType type, std::string* display = nullptr) const
++  {
++    return false;
++  }
++
+   /*!
+    * \brief Returns true if the AudioEngine is currently configured for stereo audio
+    *
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h b/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
+index 03b546e30faa06a5646af96b433420ff8c5206c9..cbd60a56f1e125198d989b3d215c2c0544e9cd44 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <iterator>
+@@ -35,6 +36,9 @@ constexpr unsigned int FORMAT_LPCM = 1;
+ //! CTA-861 audio format codes of Dolby Digital (AC-3) and Dolby Digital Plus (E-AC-3)
+ constexpr unsigned int FORMAT_AC3 = 2;
+ constexpr unsigned int FORMAT_EAC3 = 10;
++//! ... of DTS and of DTS-HD, both kinds
++constexpr unsigned int FORMAT_DTS = 7;
++constexpr unsigned int FORMAT_DTS_HD = 11;
+ 
+ /*!
+  * \brief The most channels of linear PCM that short audio descriptors (3 bytes each) declare
+@@ -362,6 +366,69 @@ constexpr PcmProfiles PcmProfilesOfEld(const uint8_t* eld,
+   return profiles;
+ }
+ 
++//! What a display says of a format that is sent to it as it is
++enum class Takes
++{
++  NOT_KNOWN,
++  YES,
++  NO,
++};
++
++//! ... of DTS (its core), and of DTS-HD
++struct DisplayDts
++{
++  Takes core{Takes::NOT_KNOWN};
++  Takes hd{Takes::NOT_KNOWN};
++
++  constexpr bool operator==(const DisplayDts&) const = default;
++};
++
++/*!
++ * \brief Whether a display says that it takes DTS, from its ELD
++ *
++ * HDMI has no answer to what is sent: a TV that does not play DTS stays silent with it, and nothing
++ * tells the PC. The settings of the formats are the user's word for what the receiver plays, and DTS
++ * is on from the start: with passthrough on and a TV alone (an LG C5, which declares Dolby and no
++ * DTS), every DTS track was silent. What the display declares is not always right either, so a NO is
++ * only what cannot be read in another way: a whole list of formats, of an ELD that is all there, with
++ * PCM and another format that is sent as it is, and without this one. A display that declares PCM
++ * alone (an adaptor, a monitor) says nothing of what is behind it, and a list of 15 may have been cut
++ * there (an ELD has room for no more).
++ *
++ * \return NOT_KNOWN for both without an ELD that can be read
++ */
++constexpr DisplayDts DtsOfEld(const uint8_t* eld, size_t length)
++{
++  constexpr size_t MOST_SADS = 15;
++  size_t count = 0;
++  const uint8_t* sads = SadsOfEld(eld, length, count);
++  // (all of the baseline block has to be there: the control can include zero padding after it)
++  if (!sads || !count || 4u + 4u * eld[2] < static_cast<size_t>(sads - eld) + 3 * count)
++    return {};
++
++  // the list that Hades itself gives the sound driver for what is behind a USB-C adapter that declares
++  // stereo alone (audiooutput.hadespconaudio, i915.pcon_hd_audio): PCM and these, and no word of DTS
++  constexpr uint8_t OUR_LIST[] = {0x15, 0x07, 0x50, 0x57, 0x07, 0x00, 0x67, 0x7e, 0x00};
++  if (count == 4 && std::equal(std::begin(OUR_LIST), std::end(OUR_LIST), sads + 3))
++    return {};
++
++  bool pcm = false;
++  bool core = false;
++  bool hd = false;
++  bool other = false;
++  for (size_t i = 0; i < count; ++i)
++  {
++    const unsigned int format = (sads[3 * i] >> 3) & 0xF;
++    pcm |= format == FORMAT_LPCM;
++    core |= format == FORMAT_DTS;
++    hd |= format == FORMAT_DTS_HD;
++    other |= format > FORMAT_LPCM && format < 15;
++  }
++  const Takes without = pcm && other && count < MOST_SADS ? Takes::NO : Takes::NOT_KNOWN;
++  // (what decodes DTS-HD decodes its core)
++  return {.core = core || hd ? Takes::YES : without, .hd = hd ? Takes::YES : without};
++}
++
+ //! What the engine takes from the audio data of the display of an output
+ struct DisplayAudio
+ {
+@@ -377,6 +444,8 @@ struct DisplayAudio
+   unsigned int pcmRates{0};
+   //! The sink intersects the ELD with its own rates when it supplies these profiles.
+   PcmProfiles pcmProfiles{};
++  //! whether it takes DTS as it is (DtsOfEld())
++  DisplayDts dts{};
+ 
+   constexpr bool operator==(const DisplayAudio&) const = default;
+ };
+@@ -394,6 +463,7 @@ constexpr DisplayAudio DisplayAudioOfEld(const uint8_t* eld, size_t length)
+   audio.eac3 = MaxChannelsOfFormat(sads, count, FORMAT_EAC3);
+   audio.pcmBits = MaxBitsOfSads(sads, count);
+   audio.pcmRates = PcmRatesOfSads(sads, count);
++  audio.dts = DtsOfEld(eld, length);
+   return audio;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AudioSettingsWatch.h b/xbmc/cores/AudioEngine/Utils/AudioSettingsWatch.h
+index daf56d8e8a98f0a08635c7cce3d0acee2e445720..228067ce5116b8ae745e6e560c37564ffe02f31e 100644
+--- a/xbmc/cores/AudioEngine/Utils/AudioSettingsWatch.h
++++ b/xbmc/cores/AudioEngine/Utils/AudioSettingsWatch.h
+@@ -52,6 +52,7 @@ public:
+             CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH,
+             CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH,
+             CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK,
++            CSettings::SETTING_AUDIOOUTPUT_HADESDTSANYWAY,
+             CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL,
+             CSettings::SETTING_AUDIOOUTPUT_HADESDRC};
+   }
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
+index 7064b6a8f40eed86b2a5955256e130c1280f3969..12cba1d9c359035cce0e0132c3e8a721da5e5cfe 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
+@@ -178,6 +178,8 @@ TEST(TestAEPcmChannels, NothingKeptOfAnOutputThatNeverHadAudioData)
+ 
+ TEST(TestAEPcmChannels, TheAudioDataOfTheEldsOfTheReports)
+ {
++  // (and whether it takes DTS, and DTS-HD)
++  constexpr DisplayDts NO{Takes::NO, Takes::NO}, YES{Takes::YES, Takes::YES};
+   const auto of = [](const std::vector<uint8_t>& sads)
+   {
+     const std::vector<uint8_t> eld = Eld("TV", sads);
+@@ -185,15 +187,15 @@ TEST(TestAEPcmChannels, TheAudioDataOfTheEldsOfTheReports)
+   };
+   // the LG C5 with its own audio (2026-10-15 and 2026-10-21): PCM 2, AC-3 6, E-AC-3 8 (and the rates
+   // of LPCM, as the bits of SAD_RATES)
+-  EXPECT_TRUE((of(LG_2) == DisplayAudio{2, 6, 8, 24, 0x57}));
++  EXPECT_TRUE((of(LG_2) == DisplayAudio{2, 6, 8, 24, 0x57, {}, NO}));
+   // the same TV with its sound bar's audio data, and the bar
+-  EXPECT_TRUE((of(LG_8) == DisplayAudio{8, 6, 8, 24, 0x7f}));
+-  EXPECT_TRUE((of(BAR) == DisplayAudio{8, 6, 8, 24, 0x7f}));
+-  EXPECT_TRUE((of(HISENSE) == DisplayAudio{2, 6, 8, 24, 0x07}));
++  EXPECT_TRUE((of(LG_8) == DisplayAudio{8, 6, 8, 24, 0x7f, {}, NO}));
++  EXPECT_TRUE((of(BAR) == DisplayAudio{8, 6, 8, 24, 0x7f, {}, YES}));
++  EXPECT_TRUE((of(HISENSE) == DisplayAudio{2, 6, 8, 24, 0x07, {}, YES}));
+   // PCM only (a monitor): no Dolby
+   EXPECT_TRUE((of({0x09, 0x07, 0x07}) == DisplayAudio{2, 0, 0, 24, 0x07}));
+   // the Philips TV of issue #23: 16 and 20 bits
+-  EXPECT_TRUE((of(PHILIPS_23) == DisplayAudio{2, 6, 0, 20, 0x07}));
++  EXPECT_TRUE((of(PHILIPS_23) == DisplayAudio{2, 6, 0, 20, 0x07, {}, NO}));
+   // an ELD of another version: nothing
+   std::vector<uint8_t> other = Eld("TV", LG_2);
+   other[0] = 1 << 3;
+@@ -395,6 +397,78 @@ TEST(TestAEPcmChannels, PcmIn16BitsOnlyForADisplayOfFewerThan24)
+   EXPECT_FALSE(PcmIn16Bits(24));
+ }
+ 
++namespace
++{
++DisplayDts Dts(const std::vector<uint8_t>& sads)
++{
++  const std::vector<uint8_t> eld = Eld("TV", sads);
++  return DisplayAudioOfEld(eld.data(), eld.size()).dts;
++}
++constexpr DisplayDts BOTH{Takes::YES, Takes::YES};
++constexpr DisplayDts NEITHER{Takes::NO, Takes::NO};
++constexpr DisplayDts NOTHING_SAID{};
++} // namespace
++
++TEST(TestAEPcmChannels, TheDtsOfTheEldsOfTheReports)
++{
++  // the TV of the user declares Dolby, and no DTS, with its sound bar behind it or without
++  EXPECT_TRUE(Dts(LG_8) == NEITHER);
++  EXPECT_TRUE(Dts(LG_2) == NEITHER);
++  EXPECT_TRUE(Dts(PHILIPS_23) == NEITHER);
++  // the sound bar between the PC and the TV, and the TV that copies it
++  EXPECT_TRUE(Dts(BAR) == BOTH);
++  EXPECT_TRUE(Dts(LG_C5_32) == BOTH);
++  EXPECT_TRUE(Dts(HISENSE) == BOTH);
++  // DTS alone; DTS-HD alone has its core
++  EXPECT_TRUE(Dts({0x09, 0x07, 0x07, 0x15, 0x07, 0x50, 0x3d, 0x07, 0xc0}) ==
++              (DisplayDts{Takes::YES, Takes::NO}));
++  EXPECT_TRUE(Dts({0x09, 0x07, 0x07, 0x5f, 0x7e, 0x01}) == BOTH);
++}
++
++TEST(TestAEPcmChannels, NoDtsOnlyWhereTheDisplaySaysSo)
++{
++  // PCM alone, of a monitor or an adaptor: what is behind it is not known
++  EXPECT_TRUE(Dts(ULTRAGEAR) == NOTHING_SAID);
++  EXPECT_TRUE(Dts({0x09, 0x07, 0x07}) == NOTHING_SAID);
++  // no PCM: the descriptors are not a whole list
++  EXPECT_TRUE(Dts({0x15, 0x07, 0x50}) == NOTHING_SAID);
++  // a format that is not one of the table, beside PCM
++  EXPECT_TRUE(Dts({0x09, 0x07, 0x07, 0x78, 0x07, 0x01}) == NOTHING_SAID);
++  EXPECT_TRUE(Dts({0x09, 0x07, 0x07, 0x00, 0x07, 0x01}) == NOTHING_SAID);
++  EXPECT_TRUE(Dts({}) == NOTHING_SAID);
++  // what Hades says for a receiver behind a USB-C adapter; a display that says nearly the same
++  const std::vector<uint8_t> ours = {0x0f, 0x07, 0x01, 0x15, 0x07, 0x50,
++                                     0x57, 0x07, 0x00, 0x67, 0x7e, 0x00};
++  EXPECT_TRUE(Dts(ours) == NOTHING_SAID);
++  std::vector<uint8_t> nearly = ours;
++  nearly.back() = 0x01;
++  EXPECT_TRUE(Dts(nearly) == NEITHER);
++
++  // 14 descriptors are a whole list; the fifteenth may be the last that fitted, and what it has is known
++  std::vector<uint8_t> list;
++  for (int i = 0; i < 7; ++i)
++    list.insert(list.end(), {0x09, 0x07, 0x07, 0x15, 0x07, 0x50});
++  EXPECT_TRUE(Dts(list) == NEITHER);
++  std::vector<uint8_t> full = list;
++  full.insert(full.end(), {0x57, 0x04, 0x03});
++  EXPECT_TRUE(Dts(full) == NOTHING_SAID);
++  full = list;
++  full.insert(full.end(), {0x3d, 0x07, 0xc0});
++  EXPECT_TRUE(Dts(full) == (DisplayDts{Takes::YES, Takes::NOT_KNOWN}));
++
++  // an ELD that is cut, or whose block is said to be shorter than its descriptors
++  std::vector<uint8_t> eld = Eld("LG TV SSCR2", LG_8);
++  ASSERT_TRUE(DtsOfEld(eld.data(), eld.size()) == NEITHER);
++  EXPECT_TRUE(DtsOfEld(nullptr, 128) == NOTHING_SAID);
++  for (size_t n = 0; n < eld.size(); ++n)
++    EXPECT_TRUE(DtsOfEld(eld.data(), n) == NOTHING_SAID) << n;
++  std::vector<uint8_t> padded = eld;
++  padded.resize(256);
++  EXPECT_TRUE(DtsOfEld(padded.data(), padded.size()) == NEITHER);
++  eld[2] = 6;
++  EXPECT_TRUE(DtsOfEld(eld.data(), eld.size()) == NOTHING_SAID);
++}
++
+ TEST(TestAEPcmChannels, TheFormatsOfferedToADisplay)
+ {
+   // the bits of CAEUtil::DataFormatToBits(): U8 8, S16 16, S24 in 3 or 4 bytes 24, S32 and float 32
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index dbdd438c915fe07b018547d70f9c8a0aa616aa5a..5ce312305ad82f9c497ae97adab21fb90a39d1d0 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -58,6 +58,7 @@ set(HEADERS AudioResync.h
+             DiscPipCope.h
+             DiscPipFile.h
+             DiscPause.h
++            DtsNotice.h
+             DiscPipFilm.h
+             DiscPipLevels.h
+             DiscPipSound.h
+diff --git a/xbmc/cores/VideoPlayer/DtsNotice.h b/xbmc/cores/VideoPlayer/DtsNotice.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d47582011b27db18fcf311d287aee0c460fcc61a
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DtsNotice.h
+@@ -0,0 +1,71 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++#include <string_view>
++
++/*!
++ * \brief Hades: what the user is told of a DTS track that does not go out as it is because the display
++ *        or receiver does not declare it (IAE::DisplayRefuses())
++ *
++ * The sound is there either way. The notice is for the TV or the soundbar that plays DTS and does not
++ * say so: once for each display, with the name of the setting that sends it all the same.
++ */
++namespace DTSNOTICE
++{
++enum class Kind
++{
++  NONE,
++  DECODED, //!< DTS is decoded
++  CORE, //!< of DTS-HD, its core is sent
++};
++
++struct Track
++{
++  bool mayPassThrough{
++      false}; //!< nothing else keeps it from passing through (LIVEAUDIO, the settings)
++  bool passes{false}; //!< its codec passes it through
++  bool hd{false}; //!< DTS-HD, whose setting is on
++  bool coreRefused{false}; //!< the display does not take DTS (IAE::DisplayRefuses())
++  bool hdRefused{false}; //!< ... DTS-HD
++};
++
++//! (DTS-HD that is decoded for a display of plain DTS loses nothing: "DTS core" is off)
++constexpr Kind KindOf(const Track& track)
++{
++  if (!track.mayPassThrough)
++    return Kind::NONE;
++  if (track.passes)
++    return track.hd && track.hdRefused ? Kind::CORE : Kind::NONE;
++  return track.coreRefused ? Kind::DECODED : Kind::NONE;
++}
++
++/*!
++ * \brief Whether it is the first time for this display, which is noted
++ * \param told what is kept in the settings (audiooutput.hadesdtstold): one line for each, the latest last
++ * \param display who the display is; empty (not named) is one of them
++ */
++inline bool First(std::string& told, std::string_view display, Kind kind)
++{
++  constexpr size_t MOST = 2000; // (a setting, not a history: the oldest lines go)
++  if (kind == Kind::NONE)
++    return false;
++  std::string line(kind == Kind::CORE ? "core " : "dts ");
++  for (const char c : display)
++    line += c == '\n' ? ' ' : c;
++  line += '\n';
++  if (told.starts_with(line) || told.find('\n' + line) != std::string::npos)
++    return false;
++  told += line;
++  while (told.size() > MOST)
++    told.erase(0, told.find('\n') + 1);
++  return true;
++}
++} // namespace DTSNOTICE
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 5e9e09ff3b3817dea9a5790e6a5302c0e76c654f..e306640f8fff6af9d68f43b858accc05ffe9023d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -12,6 +12,7 @@
+ #include "DVDCodecs/Audio/DVDAudioCodec.h"
+ #include "DVDCodecs/DVDFactoryCodec.h"
+ #include "DiscPipSound.h"
++#include "DtsNotice.h"
+ #include "HadesSound.h"
+ #include "LivePassthrough.h"
+ #include "ServiceBroker.h"
+@@ -22,6 +23,9 @@
+ #include "cores/AudioEngine/Utils/DownmixLevels.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -236,9 +240,47 @@ std::string PassthroughRefusal(AVCodecID codec, int profile)
+   }
+   if (setting && !settings->GetBool(setting))
+     return StringUtils::Format("\"{}\" is off (Settings > System > Audio)", name);
++  if (std::string display; codec == AV_CODEC_ID_DTS &&
++                           CServiceBroker::GetActiveAE()->DisplayRefuses(
++                               CAEStreamInfo::STREAM_TYPE_DTSHD_CORE, &display))
++    return StringUtils::Format("the display or receiver ({}) declares other formats that are "
++                               "passed through, and not DTS (\"Send DTS to a display that does not "
++                               "declare it\" is off)",
++                               display.empty() ? "not named" : display);
+   return "the output does not take it (the passthrough device, or what the display or receiver "
+          "on it says it takes)";
+ }
++
++bool IsDtsHd(int profile)
++{
++  return profile == AV_PROFILE_DTS_HD_MA || profile == AV_PROFILE_DTS_HD_MA_X ||
++         profile == AV_PROFILE_DTS_HD_MA_X_IMAX || profile == AV_PROFILE_DTS_HD_HRA;
++}
++
++// Hades: a DTS track that is not sent as it is for what the display declares (DtsNotice.h)
++void TellDtsRefused(int profile, bool allowPassthrough, bool passes)
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const IAE* ae = CServiceBroker::GetActiveAE();
++  std::string display;
++  const DTSNOTICE::Kind kind = DTSNOTICE::KindOf(
++      {.mayPassThrough = allowPassthrough &&
++                         settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH) &&
++                         settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH),
++       .passes = passes,
++       .hd = IsDtsHd(profile) && settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH),
++       .coreRefused = ae->DisplayRefuses(CAEStreamInfo::STREAM_TYPE_DTSHD_CORE, &display),
++       .hdRefused = ae->DisplayRefuses(CAEStreamInfo::STREAM_TYPE_DTSHD_MA, &display)});
++  std::string told = settings->GetString(CSettings::SETTING_AUDIOOUTPUT_HADESDTSTOLD);
++  if (!DTSNOTICE::First(told, display, kind))
++    return;
++  settings->SetString(CSettings::SETTING_AUDIOOUTPUT_HADESDTSTOLD, told);
++  settings->Save();
++  const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const bool core = kind == DTSNOTICE::Kind::CORE;
++  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, strings.Get(core ? 67551 : 67549),
++                                        strings.Get(core ? 67552 : 67550), 15000, false);
++}
+ } // namespace
+ 
+ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+@@ -295,6 +337,8 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+                 : !allowpassthrough ? std::string("the player does not allow it for this stream "
+                                                   "(the lines above say why)")
+                                     : std::string("the passthrough decoder could not open it"));
++    if (hints.codec == AV_CODEC_ID_DTS)
++      TellDtsRefused(hints.profile, allowpassthrough, codec->NeedPassthrough());
+   }
+ 
+   // Retire the previous stream now. Frames still in its queue cannot claim the new output.
+@@ -1440,6 +1484,8 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded(LIVEAUDIO::SETTINGS::CodecCheck chec
+ 
+   m_pAudioCodec = std::move(codec);
+   m_hasAudioTimestamp = false;
++  if (info.codec == AV_CODEC_ID_DTS)
++    TellDtsRefused(info.profile, allowpassthrough, m_pAudioCodec->NeedPassthrough());
+ 
+   return true;
+ }
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index dbbde051c4406b1b8877c9a7c9f511c00d71fc21..1d0ef52104d703179942838ef7ed711fc789eda0 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES TestActiveAreaZoom.cpp
+             TestBlurayPip.cpp
+             TestBlurayPipClip.cpp
+             TestDiscPip.cpp
++            TestDtsNotice.cpp
+             TestDVDSubtitlesLibass.cpp
+             TestFieldShader.cpp
+             TestFilmMemory.cpp
+diff --git a/xbmc/cores/VideoPlayer/test/TestDtsNotice.cpp b/xbmc/cores/VideoPlayer/test/TestDtsNotice.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9c8ff6c8df909d29b53201e9bc370a8e880953e
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestDtsNotice.cpp
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/DtsNotice.h"
++
++#include <string>
++
++#include <gtest/gtest.h>
++
++using namespace DTSNOTICE;
++
++TEST(TestDtsNotice, WhatIsSaidOfEachTrack)
++{
++  for (int bits = 0; bits < 32; ++bits)
++  {
++    const Track t{.mayPassThrough = (bits & 1) != 0,
++                  .passes = (bits & 2) != 0,
++                  .hd = (bits & 4) != 0,
++                  .coreRefused = (bits & 8) != 0,
++                  .hdRefused = (bits & 16) != 0};
++    Kind expected = Kind::NONE;
++    // (nothing where passthrough is off, or the player keeps it from passing through)
++    if (t.mayPassThrough && !t.passes && t.coreRefused)
++      expected = Kind::DECODED;
++    if (t.mayPassThrough && t.passes && t.hd && t.hdRefused)
++      expected = Kind::CORE;
++    EXPECT_EQ(expected, KindOf(t)) << bits;
++  }
++}
++
++TEST(TestDtsNotice, OnceForEachDisplay)
++{
++  std::string told;
++  EXPECT_FALSE(First(told, "GSM LG TV SSCR2 (product 0xC0A0)", Kind::NONE));
++  EXPECT_EQ("", told);
++  EXPECT_TRUE(First(told, "GSM LG TV SSCR2 (product 0xC0A0)", Kind::DECODED));
++  EXPECT_FALSE(First(told, "GSM LG TV SSCR2 (product 0xC0A0)", Kind::DECODED));
++  // the other notice, another display, and one that has no name
++  EXPECT_TRUE(First(told, "GSM LG TV SSCR2 (product 0xC0A0)", Kind::CORE));
++  EXPECT_TRUE(First(told, "TCL Q85H (product 0x0001)", Kind::DECODED));
++  EXPECT_TRUE(First(told, "", Kind::DECODED));
++  EXPECT_FALSE(First(told, "", Kind::DECODED));
++  EXPECT_FALSE(First(told, "TCL Q85H (product 0x0001)", Kind::DECODED));
++  EXPECT_FALSE(First(told, "GSM LG TV SSCR2 (product 0xC0A0)", Kind::CORE));
++  // a name that is part of another, and one with a line break in it
++  EXPECT_TRUE(First(told, "TCL Q85H", Kind::DECODED));
++  EXPECT_TRUE(First(told, "A\ndts B", Kind::DECODED));
++  EXPECT_FALSE(First(told, "A\ndts B", Kind::DECODED));
++  EXPECT_TRUE(First(told, "B", Kind::DECODED));
++}
++
++TEST(TestDtsNotice, TheListKeepsTheLatest)
++{
++  std::string told;
++  for (int i = 0; i < 200; ++i)
++  {
++    const std::string name = "a display with a long enough name, number " + std::to_string(i);
++    EXPECT_TRUE(First(told, name, Kind::DECODED));
++    EXPECT_FALSE(First(told, name, Kind::DECODED));
++    EXPECT_LE(told.size(), 2000u);
++    EXPECT_TRUE(told.starts_with("dts a display"));
++  }
++}
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 2283c08e78e16a73ebf195ec2f8c874648d4ecff..2f6c1277686e3018266a7f3a6b8fcafdf237dda5 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -582,6 +582,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "audiooutput.hadesgpuhold",
+     "audiooutput.hadesdialnorm",
+     "audiooutput.hadesbeyondeld",
++    "audiooutput.hadesdtsanyway",
+     "audiooutput.hadeslipsync",
+     // added by other changes of 1.3: skipped where this build does not have them
+     "audiooutput.hadesplacestart",
+@@ -683,6 +684,8 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     // the output that "multichannel PCM beyond what the display declares" is kept for (the option itself
+     // is reset above)
+     "audiooutput.hadesbeyondeldoutput",
++    // the displays whose user was told that DTS is decoded for them
++    "audiooutput.hadesdtstold",
+     // actions, which have no value
+     "audiooutput.hadesequalizer",
+     "videoscreen.hadestv",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 4c641fd24b300743cf68bb30ef243b9464eafcf5..38237ca5f2c1e05d1f3e631e7ebe82ba7a4143cd 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -930,6 +930,10 @@ public:
+   static constexpr auto SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH = "audiooutput.truehdpassthrough";
+   static constexpr auto SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH = "audiooutput.dtshdpassthrough";
+   static constexpr auto SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK = "audiooutput.dtshdcorefallback";
++  //! Hades: DTS sent as it is to a display that does not declare it (CActiveAE::DisplayRefuses()), and the displays
++  //! whose user was told that it is not
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESDTSANYWAY = "audiooutput.hadesdtsanyway";
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESDTSTOLD = "audiooutput.hadesdtstold";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESLIVEPASSTHROUGH =
+       "audiooutput.hadeslivepassthrough";
+   // Hades: the dialogue normalisation of passed-through AC-3, E-AC-3 and DTS sent as 0 dB
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index 3bf0cb5088e44974d6b2e473d0bab0a5364d7bfe..33b4b41956cfec9859078088bf28d56b281a3e86 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -248,7 +248,7 @@ inline std::string Hdr10PlusNotSentTodo(const SummaryInput& in)
+ /*!
+  * \brief What to do about a reason that the sound is decoded where it could be passed through: the
+  *        sync to the display (sync), passthrough turned off (passthrough) or turned off for this
+- *        format (codec); nothing where the reason is not one that a setting changes
++ *        format (codec), or a display that does not declare it (anyway); nothing where the reason is not one that a setting changes
+  */
+ inline std::string AudioTodo(const std::string& why)
+ {
+@@ -258,6 +258,8 @@ inline std::string AudioTodo(const std::string& why)
+     return "passthrough";
+   if (why == "codecoff")
+     return "codec";
++  if (why == "notdeclared")
++    return "anyway";
+   return "";
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index ec382ed56fb6acbddfb1d1457f1910a106ebeb48..8463d4d57f876b79e14e2e2449c47a632c7d5210 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -20792,6 +20792,12 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+             settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH),
+             settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH),
+             settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH));
++      // ... or the display, which does not declare DTS
++      const IAE* ae = CServiceBroker::GetActiveAE();
++      if (ae && info["hades.audio.why"].empty() && audio.codecName.starts_with("dts") &&
++          ae->DisplayRefuses(audio.codecName == "dts" ? CAEStreamInfo::STREAM_TYPE_DTS_1024
++                                                      : CAEStreamInfo::STREAM_TYPE_DTSHD_MA))
++        info["hades.audio.why"] = "notdeclared";
+     }
+   }
+   // Hades: what the overview page says, decided here (the skins draw it): the sentence, the badges

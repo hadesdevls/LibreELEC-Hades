@@ -101,6 +101,39 @@ check('kept-once-after-looked', order(store, 'if (!m_film.identity || !m_film.lo
                                       'm_outboundEvents->Submit('),
       'the settings of a film are kept without having been looked at, or twice')
 
+# ---- subtitles that a phone shows for a few seconds ("What did they say?"): nobody chose them, and nothing keeps them
+FOR_NOW = 'PLAYER_SHOW_SUBTITLES_FOR_NOW'
+show = body(VP, r'^void CVideoPlayer::ShowSubtitlesForNow\(bool show\)')
+check('for-now-no-setting', show is not None and FOR_NOW in show and 'VideoSettings' not in show,
+      'the settings of the video know of subtitles that are seen only for now')
+ask = body(VP, r'^void CVideoPlayer::AskForSubtitle\(int iStream, bool forNow\)')
+check('for-now-no-track', order(ask, 'if (!forNow)\n      m_processInfo->GetVideoSettingsLocked().SetSubtitleStream(iStream);'),
+      'the track opened for them is kept as one that was chosen')
+check('for-now-not-kept', order(store, 'const bool visible = m_VideoPlayerVideo->IsSubtitleEnabled() && !m_subtitlesForNow;',
+                                'record.settings.m_SubtitleOn = visible;', 'visible != m_film.subtitleVisibleAtStart;'),
+      'a film that closes while they are seen has them the next time')
+seen = VP[VP.find('pMsg->IsType(CDVDMsg::%s))' % FOR_NOW):]
+seen = seen[:seen.find('pMsg->IsType(CDVDMsg::PLAYER_SET_PROGRAM)')]
+check('for-now-only-its-own',
+      order(seen, 'if (forNow && (isVisible ? m_VideoPlayerVideo->IsSubtitleEnabled() : !m_subtitlesForNow))\n        continue;',
+            'm_subtitlesForNow = forNow && isVisible;', 'EndForcedStandIn();', 'AskForSubtitle(GetSubtitle(), true);',
+            'if (forNow)', 'm_VideoPlayerVideo->EnableSubtitle(isVisible);', 'SetSubtitleVisibleInternal(isVisible);',
+            'isVisible && !forNow);'),
+      'what somebody chose meanwhile is hidden at the end, or a disc is told that they are seen')
+inner = body(VP, r'^void CVideoPlayer::SetSubtitleVisibleInternal\(bool bVisible\)')
+check('for-now-ends-with-a-choice', order(inner, 'm_subtitlesForNow = false;', 'EnableSubtitle(bVisible);'),
+      'subtitles that somebody turned on are still taken for ones that are seen only for now')
+check('for-now-a-track-is-a-choice',
+      order(VP, 'if (!pMsg2->m_forNow && m_subtitlesForNow)', 'SetSubtitleVisibleInternal(true);',
+            'm_processInfo->GetVideoSettingsLocked().SetSubtitleVisible(true);',
+            'SelectionStream& st = m_SelectionStreams.Get(StreamType::SUBTITLE, index);'),
+      'a track that somebody chose while they were seen is hidden at the end')
+setall = body(VP, r'^void CVideoPlayer::SetVideoSettings\(CVideoSettings& settings\)')
+check('for-now-past-a-setting', order(setall, 'if (!m_subtitlesForNow)', 'm_VideoPlayerVideo->EnableSubtitle(vs.m_SubtitleOn);'),
+      'another setting of the picture turns them off, or on for good')
+prep = order(prepare, 'm_film = {};', 'm_subtitlesForNow = false;')
+check('for-now-of-one-film', prep, 'the next film begins with those of the one before')
+
 # ---- the item: who keeps its settings by its ids
 item = body(read('xbmc/cores/VideoPlayer/FilmMemoryItem.cpp'), r'^std::optional<Identity> IdentityOfItem\(')
 check('only-with-the-setting', order(item, 'SETTING_VIDEOPLAYER_HADESFILMMEMORY', 'IdentityOf('),

@@ -5,13 +5,15 @@
 // stand-ins of textbox_stubs.h. A line is 20 high and a letter 10 wide. Without the option a box must draw what
 // Kodi draws, the line that is cut at its bottom edge too.
 #include "GUITextBox.h"
+#include "textbox_animation.inc"
 
 #include <cstdio>
 
 bool CGUITextLayout::Update(const std::string& text, float)
 {
-  if (text == m_last)
+  if (text == m_last && !recolored && !stale)
     return false;
+  recolored = stale = false;
   m_last = text;
   m_lines.clear();
   CGUIString line{{}, false};
@@ -77,6 +79,7 @@ struct Box
   {
     CDirtyRegionList regions;
     box->DoProcess(time += elapsed, regions);
+    invalid = !regions.empty();
     font.m_drawn.clear();
     box->Render();
     std::string all;
@@ -87,7 +90,123 @@ struct Box
   CGUIFont font;
   std::unique_ptr<CGUITextBox> box;
   unsigned int time{1000};
+  bool invalid{false};
 };
+// Home waits 6.5 s, takes 900 ms per line and holds the last one for 6 s before fading.
+void LastLine(Box& b)
+{
+  b.box->SetAutoScrolling(6500, 900, 6000, "focused");
+  b.Draw();
+  b.Draw(6501);
+  b.Draw(); // queue the repeat
+  b.Draw(); // the dirty flag from the previous call is still seen here
+  b.Draw(); // 32 ms into the pause
+}
+
+void TestRepeat()
+{
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  constexpr auto text = "one|two|three";
+  {
+    Box b(text, 40, false);
+    LastLine(b);
+    Check("the last line needs no repaint while it waits", !b.invalid);
+    Check("a smart redraw still visits the box", b.box->m_dirty & CGUIControl::DIRTY_STATE_CHILD);
+    Check("the text stays opaque through the pause",
+          b.Draw(5967) == "two|three" && !b.invalid && gfx.shown.alpha == 1.0f);
+    b.Draw(251);
+    Check("even a late first fade frame repaints", b.invalid && gfx.shown.alpha == 0.75f);
+    b.Draw(750);
+    Check("the end of the fade repaints", b.invalid && gfx.shown.alpha == 0.0f);
+    Check("the first line returns at full opacity",
+          b.Draw() == "one|two" && b.invalid && gfx.shown.alpha == 1.0f);
+    Check("after restarting, it waits again", b.Draw(6500) == "one|two" && !b.box->Scrolls());
+    Check("a second scroll still works", b.Draw(100) == "one|two|three" && b.box->Scrolls());
+  }
+  {
+    // (3.1: a look with no movements: its lines have the same time to be read, and then it begins again at once)
+    CHadesLook::motion = HADES_STYLE::Motion::NONE;
+    Box b(text, 40, false);
+    LastLine(b);
+    Check("with no movements the last line has all its time", b.Draw(5960) == "two|three" && gfx.shown.alpha == 1.0f);
+    b.Draw(16);
+    b.Draw(16);
+    Check("... and then the first one is there, with no fade", b.Draw() == "one|two" && gfx.shown.alpha == 1.0f);
+    CHadesLook::motion = HADES_STYLE::Motion::FULL;
+  }
+  {
+    Box b(text, 40, false);
+    LastLine(b);
+    b.Draw(30000);
+    Check("a jump past the entire fade repaints its end", b.invalid && gfx.shown.alpha == 0.0f);
+    Check("after the jump the box restarts", b.Draw() == "one|two" && gfx.shown.alpha == 1.0f);
+  }
+  {
+    Box b(text, 40, false);
+    LastLine(b);
+    bool composite = true;
+    for (float t : {0.25f, 0.5f, 0.75f, 1.0f})
+    {
+      // An independent, nonlinear parent animation must still affect the waiting text.
+      gfx.parent = TransformMatrix::CreateFader(t * t);
+      b.box->MarkDirtyRegion();
+      b.Draw();
+      composite &= b.invalid && gfx.shown.alpha == t * t;
+    }
+    Check("a quadratic parent fade is preserved", composite);
+    b.Draw(6250 - 96);
+    Check("a focus condition is checked while fading", gfx.shown.alpha == 0.75f);
+    INFO::InfoBool::enabled = false;
+    b.Draw();
+    Check("losing focus restores opacity and marks that frame",
+          (b.box->m_dirty & CGUIControl::DIRTY_STATE_CONTROL) && gfx.shown.alpha == 1.0f);
+    b.Draw();
+    b.Draw();
+    Check("no further invalidations while unfocused", !b.invalid && !b.box->m_dirty);
+    INFO::InfoBool::enabled = true;
+    b.Draw(6501);
+    b.Draw(6250);
+    Check("focus can start another cycle", b.invalid && gfx.shown.alpha == 0.75f);
+    b.box->m_visible = false;
+    b.Draw();
+    b.box->m_visible = true;
+    Check("a hidden box restarts when shown", b.Draw(30000) == "one|two" && gfx.shown.alpha == 1.0f);
+  }
+  {
+    Box b(text, 40, false);
+    LastLine(b);
+    CGUIMessage message(GUI_MSG_LABEL_SET, 1, 2);
+    message.SetLabel(text);
+    b.box->OnMessage(message);
+    Check("resending the same label restarts and repaints it", b.Draw(30000) == "one|two" && b.invalid);
+  }
+  for (bool same : {false, true})
+  {
+    Box b(text, 40, false);
+    b.box->SetAutoScrolling(6500, 900, 6000);
+    b.Draw();
+    b.Draw(6500);
+    b.Draw(100);
+    Check("the old text is moving", b.box->Scrolls());
+    if (same)
+    {
+      CGUIMessage message(GUI_MSG_LABEL_SET, 1, 2);
+      message.SetLabel(text);
+      b.box->OnMessage(message);
+    }
+    else
+    {
+      KODI::GUILIB::GUIINFO::CGUIInfoLabel label;
+      label.m_label = "four|five|six";
+      b.box->SetInfo(label);
+    }
+    const std::string start = same ? "one|two" : "four|five";
+    Check(same ? "the same title stops scrolling" : "a new title stops the previous movement",
+          b.Draw(30000) == start && !b.box->Scrolls());
+    Check(same ? "the same title gets its reading time" : "the new title gets its reading time",
+          b.Draw(6500) == start && !b.box->Scrolls());
+  }
+}
 } // namespace
 
 int main()
@@ -134,6 +253,16 @@ int main()
     b.Draw();
     return b.font.m_drawn.size() == 2 && b.font.m_drawn[0].y == 105.0f;
   }());
+  // (what a name beside it may take: the longest of its lines, 30 or 250 in the 200 of the box, which is at 0)
+  const auto begins = [](uint32_t align, const char* said = "a|two") {
+    Box b(said, 50, true, 200, align);
+    b.Draw();
+    return b.box->GetTextStart();
+  };
+  Check("a text at the left begins with its box", begins(0) == 0.0f && begins(XBFONT_CENTER_Y) == 0.0f);
+  Check("one at the right, where its longest line does", begins(XBFONT_RIGHT) == 170.0f);
+  Check("one in the middle, at half of the room", begins(XBFONT_CENTER_X) == 85.0f);
+  Check("one wider than its box, with it", begins(XBFONT_RIGHT, "a|twenty five letters or so") == 0.0f);
 
   // The page of a scroll bar and the lines that move by themselves
   {
@@ -180,6 +309,59 @@ int main()
     Check("another text has its own end", b.Draw() == "another film|with another plot...");
   }
   {
+    // (3.1: the large letters of the look, 30 high: where all of it is seen with them too, or where it can be moved)
+    CHadesLook::large = true;
+    const auto size = [](const std::string& text, float height, void (*more)(CGUITextBox&) = nullptr) {
+      Box b(text, height, false);
+      CGUIFont large;
+      large.m_high = 30.0f;
+      b.font.m_large = &large;
+      if (more)
+        more(*b.box);
+      b.Draw();
+      return !large.m_drawn.empty() && b.font.m_drawn.empty() ? 30 : large.m_drawn.empty() && !b.font.m_drawn.empty() ? 20 : 0;
+    };
+    Check("large: the letters of a text that fits with them", size("one|two", 60) == 30);
+    Check("large: not where a line would be lost", size("one|two|three", 60) == 20);
+    Check("large: ... though it moves by itself", size("one|two|three", 60, [](CGUITextBox& b) { b.SetAutoScrolling(1000, 500, 1000); }) == 20);
+    Check("large: one that goes on anyway has them if it moves", size("one|two|three|four", 60, [](CGUITextBox& b) { b.SetAutoScrolling(1000, 500, 1000); }) == 30);
+    Check("large: ... or has a scroll bar", size("one|two|three|four", 60, [](CGUITextBox& b) { b.SetPageControl(60); }) == 30);
+    Check("large: and not if nobody can read the rest", size("one|two|three|four", 60) == 20);
+    CHadesLook::large = false;
+    Check("large: never unless they are asked for", size("one|two", 60) == 20);
+
+    // (the page of the same film, after the setting was changed)
+    Box b("one|two", 60, false);
+    CGUIFont large;
+    large.m_high = 30.0f;
+    b.font.m_large = &large;
+    b.Draw();
+    CHadesLook::large = CGUITextLayout::stale = true;
+    b.Draw();
+    Check("large: turned on, a text that was there already has them", !large.m_drawn.empty() && b.font.m_drawn.empty());
+    CHadesLook::large = false;
+    CGUITextLayout::recolored = CGUITextLayout::stale = true;
+    large.m_drawn.clear();
+    b.Draw();
+    Check("large: turned off, it goes back to those of the skin", large.m_drawn.empty() && !b.font.m_drawn.empty());
+  }
+  {
+    // (3.1: other colours, while it is being read, are no other text)
+    Box b(plot, 50, true);
+    b.Draw();
+    b.box->Scroll(2);
+    b.Draw(400);
+    const std::string read = b.Draw();
+    CGUITextLayout::recolored = true;
+    Check("other colours leave it where it was being read", b.Draw() == read && read.starts_with("dawn"));
+    Check("... and they are drawn", b.invalid);
+    CGUITextLayout::recolored = true;
+    KODI::GUILIB::GUIINFO::CGUIInfoLabel label;
+    label.m_label = "another film|with another plot|to tell";
+    b.box->SetInfo(label);
+    Check("... but another text at the same time begins at its start", b.Draw() == "another film|with another plot...");
+  }
+  {
     // (3.0.1: the text comes after the controls of this frame have made theirs)
     Box b("3301MB", 50, true);
     b.Draw();
@@ -197,6 +379,7 @@ int main()
     b.box.reset(b.box->Clone());
     Check("a copy of the control has it too", b.Draw() == "a keeper of the light|crosses the bay...");
   }
+  TestRepeat();
   std::printf("TEXTBOX-TEST %s: %d of %d checks failed\n", failures ? "FAILED" : "PASSED", failures, checks);
   return failures != 0;
 }

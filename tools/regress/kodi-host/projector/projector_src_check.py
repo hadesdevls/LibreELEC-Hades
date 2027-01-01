@@ -265,7 +265,7 @@ check(re.search(r'const STEREO::Shown shown = StereoOutputShown\(\);\s*PROJECTOR
 app = (tree / 'xbmc/application/ApplicationMessageHandling.cpp').read_text(encoding='utf-8')
 for msg, does in (('POWERDOWN', 'if (m_app.SetExitCode(EXITCODE_POWERDOWN))'), ('HIBERNATE', 'CServiceBroker::GetPowerManager().Hibernate();'),
                   ('SUSPEND', 'CServiceBroker::GetPowerManager().Suspend();')):
-    check(re.search(r'case TMSG_%s:\s*(?://[^\n]*\n\s*)?if \(PROJECTOR::HoldPower\(TMSG_%s\)\)\s*break;\s*%s' % (msg, msg, re.escape(does)), app),
+    check(re.search(r'case TMSG_%s:\s*(?://[^\n]*\n\s*)*if \((?:TV::HoldPower\(TMSG_%s\) \|\| )?PROJECTOR::HoldPower\(TMSG_%s\)\)\s*break;\s*%s' % (msg, msg, msg, re.escape(does)), app),
           f'{msg.lower()}: the projector is told first')
 check(re.search(r'case TMSG_RESET:\s*PROJECTOR::PcRestarts\(\);\s*if \(m_app\.SetExitCode\(EXITCODE_REBOOT\)\)', app),
       'a restart is no going off')
@@ -383,13 +383,17 @@ for name, place in (('Estuary', skin), ('Hades', theme)):
     check(len(helps) == 2 and not any('Control.IsVisible(100)' in h for h in helps) and
           sum('<visible>!Window.IsActive(peripheralsettings)</visible>' in h for h in helps) == 1, f'{name}: the help is in sight ({len(helps)})')
 timers = (skin / 'Timers.xml').read_text(encoding='utf-8')
-check(timers.count('!Window.IsActive(hadesprojector)') == 1 and timers.count('| Window.IsActive(hadesprojector) |') == 1,
+# (nothing over them: neither this window, which takes the keys, nor any other that does)
+osd = re.search(r'<name>autoclosevideoosd</name>.*?</timer>', timers, re.S)
+osd = osd.group(0) if osd else ''
+check(re.search(r'<start reset="true">[^<]* \+ Window\.IsModalDialogTopmost\(videoosd\)</start>', osd) and
+      '<reset>Window.IsActive(videoosd) + [!Window.IsModalDialogTopmost(videoosd) |' in osd,
       'Estuary: the player controls do not go by themselves under it')
 # the help of its settings says all that there is
 for l, t in langs.items():
     said = entry(t, 55705)
     check(said and said[0] == entry(core, 63705)[0] and all(w in (said[0] if l == 'en_gb' else said[1]) for w in (
-        ('light', 'picture', 'lens', 'turning it on and off') if l == 'en_gb' else ('luz', 'imagen', 'lente', 'encender'))),
+        ('light', 'picture', 'lens', 'power') if l == 'en_gb' else ('luz', 'imagen', 'lente', 'encendido'))),
           f'{l}: the help of the settings of the projector says its light, its picture, its lens and its power')
 print(f'{checks} checks')
 print('PROJECTOR-SRC PASSED' if not fails else f'PROJECTOR-SRC FAILED ({fails})')

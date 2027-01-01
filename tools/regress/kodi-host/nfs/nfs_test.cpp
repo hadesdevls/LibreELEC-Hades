@@ -7,6 +7,7 @@
 
 #include "NFSDirectory.h"
 #include "NFSFile.h"
+#include "WaitForServer.h"
 #include "world.h"
 
 #include <chrono>
@@ -15,7 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <optional>
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -163,7 +166,7 @@ void Fresh()
     std::this_thread::sleep_for(1ms);
   Advanced() = {};
   Advanced().m_nfsTimeout = 10;
-  for (const char* line : {"rtt 0", "mbit 0", "limit 0 close", "stall 0", "hold 0", "reset"})
+  for (const char* line : {"rtt 0", "mbit 0", "limit 0 close", "stall 0", "hold 0", "mute 0", "deaf 0", "reset"})
     Server(line);
 }
 
@@ -215,6 +218,45 @@ void ReadAhead()
 }
 
 // ---- a file written and read again
+void NoPrefetch()
+{
+  Step step("reading without prefetch", 15s);
+  const std::string film = Local("film.bin");
+  auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const int saved = settings->chunk;
+  for (const int configured : {0, -1})
+  {
+    Fresh();
+    settings->chunk = configured;
+    CNFSFile file;
+    const bool opened = file.Open(CURL(ROOT + "film.bin"));
+    Check(opened && file.GetChunkSize() == 0, "a nonpositive chunk disables prefetch");
+    if (!opened)
+      continue;
+    std::vector<char> data(32768);
+    bool same = true;
+    for (int i = 0; i < 12; ++i)
+    {
+      const auto n = file.Read(data.data(), data.size());
+      same &= n == static_cast<ssize_t>(data.size()) &&
+              film.compare(i * data.size(), data.size(), data.data(), data.size()) == 0;
+    }
+    Check(same && Count("bytes") == 12 * static_cast<long>(data.size()),
+          "each read gets exactly the requested bytes without speculation");
+    file.Close();
+    CNFSFile out;
+    Check(out.OpenForWrite(CURL(ROOT + "transfer.bin"), true) &&
+              out.Write(data.data(), data.size()) == static_cast<ssize_t>(data.size()),
+          "a nonpositive chunk does not stop writes");
+    out.Close();
+    Check(Local("transfer.bin") == std::string(data.begin(), data.end()) &&
+              out.Delete(CURL(ROOT + "transfer.bin")),
+          "the server stored the complete data");
+  }
+  settings->chunk = saved;
+  Fresh();
+}
+
 void Writing()
 {
   Step step("writing a file", 60s);
@@ -352,6 +394,359 @@ void OneConnection()
         "back, it is asked for several connections again");
 }
 
+// ---- a server that answers no more after it has answered
+// the call ends at the timeout of a second, and not much later
+bool Ends(const std::string& what, const std::function<bool()>& call, int most = 1900)
+{
+  const auto start = Clock::now();
+  const bool failed = !call();
+  const int ms = Ms(start);
+  Check(failed && ms < most, std::format("{} ends without an answer ({} ms)", what, ms));
+  return failed;
+}
+
+void Silent()
+{
+  std::vector<char> buffer(1 << 20);
+  const std::string film = Local("film.bin");
+  {
+    Step step("calls to a server that has gone silent", 60s);
+    Fresh();
+    Advanced().m_nfsTimeout = 1;
+    // each beside two files that are open: a call that isn't on one of them asks for a connection of its own first,
+    // which takes as long again
+    const auto after = [&](const std::string& what, auto call, int most = 1900)
+    {
+      gNfsConnection.Deinit();
+      CNFSFile file, out;
+      const ssize_t chunk = file.Open(CURL(ROOT + "film.bin")) ? file.GetChunkSize() : -1;
+      const bool ready = chunk > 0 && file.Read(buffer.data(), chunk) == chunk &&
+                         out.OpenForWrite(CURL(ROOT + "silent.bin"), true);
+      Check(ready, what + ": the server answers first");
+      Server("stall 1");
+      Ends(what, [&] { return call(file, out); }, most);
+      Server("stall 0");
+    };
+    struct __stat64 stat;
+    after("a read", [&](CNFSFile& in, CNFSFile&) { return in.Read(buffer.data(), buffer.size()) >= 0; });
+    after("the size of a file", [&](CNFSFile& in, CNFSFile&) { return in.Stat(&stat) == 0; });
+    after("the search for a file",
+          [&](CNFSFile&, CNFSFile&) { return CNFSFile().Exists(CURL(ROOT + "scan/1/v1.mkv")); }, 2900);
+    after("a file that is opened",
+          [&](CNFSFile&, CNFSFile&) { return CNFSFile().Open(CURL(ROOT + "scan/1/v1.mkv")); }, 2900);
+    after("a listing", [&](CNFSFile&, CNFSFile&) { return !List(ROOT + "scan/").contains("no listing"); }, 2900);
+    // libnfs itself fails what isn't to be sent twice, and looks at the times once a second
+    after("a write", [&](CNFSFile&, CNFSFile& out) { return out.Write(film.data(), 1000) >= 0; }, 3400);
+    after("a new folder", [&](CNFSFile&, CNFSFile&) { return CNFSDirectory().Create(CURL(ROOT + "made/")); }, 4400);
+    after("a file that is deleted",
+          [&](CNFSFile&, CNFSFile&) { return CNFSFile().Delete(CURL(ROOT + "silent.bin")); }, 4400);
+    Check(!List(ROOT).contains("made") && List(ROOT).contains("silent.bin"),
+          "what was given up isn't done once the server is back");
+    CNFSFile().Delete(CURL(ROOT + "silent.bin"));
+
+    Fresh();
+    Advanced().m_nfsTimeout = 1;
+    CNFSFile file;
+    file.Open(CURL(ROOT + "film.bin"));
+    Server("stall 1");
+    List(ROOT + "scan/");
+    Server("stall 0");
+    Check(!List(ROOT + "scan/").contains("no listing") && Count("open") == 1,
+          "a server that was silent is asked for no other connection at once");
+    std::this_thread::sleep_for(2s);
+    Check(!List(ROOT + "scan/").contains("no listing") && Count("open") == 2, "but a while later it is");
+  }
+
+  for (const char* how : {"dead", "half"})
+  {
+    Step step(std::string("a connection that is ") + how, 30s);
+    Fresh();
+    Advanced().m_nfsTimeout = 2;
+    CNFSFile file;
+    file.Open(CURL(ROOT + "film.bin"));
+    std::string got;
+    int slowest = 0;
+    for (int i = 0; got.size() < film.size(); ++i)
+    {
+      if (i == 3 || i == 20) // before and after it reads ahead
+        Server(how);
+      const auto start = Clock::now();
+      const ssize_t n = file.Read(buffer.data(), file.GetChunkSize());
+      slowest = std::max(slowest, Ms(start));
+      if (n <= 0)
+        break;
+      got.append(buffer.data(), n);
+    }
+    Check(got == film && slowest < 1900,
+          std::format("a film goes on over a new connection when its own is {} ({} ms)", how, slowest));
+    if (!std::strcmp(how, "dead"))
+    {
+      Server("dead");
+      Check(!List(ROOT + "scan/").contains("no listing"), "and so does a listing");
+    }
+  }
+
+  {
+    Step step("a long listing", 60s);
+    Fresh();
+    Advanced().m_nfsTimeout = 1;
+    List(ROOT + "scan/");
+    Server("rtt 300");
+    const auto start = Clock::now();
+    const size_t files = List(ROOT + "many/").size();
+    Check(files == 800 && Ms(start) > 1200,
+          std::format("a listing that takes longer than the timeout, but is answered, is whole ({} in {} ms)", files, Ms(start)));
+    Fresh();
+    Advanced().m_nfsTimeout = 1;
+    Check(List(ROOT + "links/").contains("abs"), "the links of a folder are read");
+    Server("mute 5");
+    Check(List(ROOT + "links/").contains("no listing"), "one that isn't answered leaves no listing that lacks it");
+    Server("mute 0");
+    Check(List(ROOT + "links/").contains("abs"), "which has them all again once it is");
+  }
+
+  {
+    Step step("a server that takes no connection for a while", 30s);
+    Fresh();
+    Advanced().m_nfsTimeout = 1;
+    Advanced().m_nfsRetries = 2;
+    CNFSFile file;
+    file.Open(CURL(ROOT + "film.bin"));
+    file.Read(buffer.data(), file.GetChunkSize());
+    Server("deaf 1");
+    const bool lost = file.Read(buffer.data(), file.GetChunkSize()) < 0 && file.Read(buffer.data(), file.GetChunkSize()) < 0;
+    Server("deaf 0");
+    const ssize_t n = file.Read(buffer.data(), file.GetChunkSize());
+    Check(lost && n > 0 && !film.compare(n, n, buffer.data(), n),
+          "a file is read again when it does, however often it was tried meanwhile");
+
+    // nobody listens there, as while a server starts: a try to connect is refused at once, and they are all used up
+    Server("gone 1");
+    const auto gone = Clock::now();
+    bool none = true;
+    while (Ms(gone) < 5000)
+      none = file.Read(buffer.data(), file.GetChunkSize()) < 0 && none;
+    Server("gone 0");
+    const auto back = Clock::now();
+    const int64_t at = file.GetPosition();
+    ssize_t again = -1;
+    while (again < 0 && Ms(back) < 4000)
+      again = file.Read(buffer.data(), file.GetChunkSize());
+    Check(none && again > 0 && !film.compare(at, again, buffer.data(), again),
+          std::format("nor does one stay lost once a server that was gone is there ({} ms)", Ms(back)));
+  }
+}
+
+// ---- a reader that waits for the server, and one that doesn't any more
+void Waiting()
+{
+  std::vector<char> buffer(1 << 20);
+  const std::string film = Local("film.bin");
+  Fresh();
+  Advanced().m_nfsTimeout = 1;
+  std::atomic<bool> stop{false};
+  std::atomic<int> told{0}, longest{0}, busy{0};
+  CNFSFile file;
+  std::optional<bool> held;
+  const std::function<void(std::chrono::milliseconds)> tell = [&](std::chrono::milliseconds waited)
+  {
+    ++told;
+    longest = std::max<int>(longest, waited.count());
+    if (held)
+      return;
+    // as the thread of the interface, which it may take a lock of, does with a file on the same connection
+    std::packaged_task<int64_t()> ask([&] { return file.GetPosition(); });
+    auto answer = ask.get_future();
+    std::thread other(std::move(ask));
+    held = answer.wait_for(1s) != std::future_status::ready;
+    other.detach();
+  };
+  file.Open(CURL(ROOT + "film.bin"));
+  // the interface has a connection of its own, which is free all the while
+  List(ROOT + "scan/");
+  Check(Count("open") == 2, "beside a file that is open, a listing has a connection of its own");
+  const auto start = [&]
+  {
+    stop = false;
+    file.IoControl(IOControl::READ_ABORT, &stop);
+    file.Seek(0);
+    const bool read = file.Read(buffer.data(), file.GetChunkSize()) == file.GetChunkSize();
+    Server("stall 1");
+    return read;
+  };
+  {
+    Step step("Stop while the server is silent", 15s);
+    const bool ready = start();
+    CLog::said.clear();
+    Clock::time_point stopped;
+    std::thread other(
+        [&]
+        {
+          std::this_thread::sleep_for(300ms);
+          stopped = Clock::now();
+          stop = true;
+        });
+    const bool nothing = file.Read(buffer.data(), file.GetChunkSize()) < 0;
+    other.join();
+    const int ms = Ms(stopped);
+    Check(ready && nothing && ms < 250, std::format("Stop ends a read at once ({} ms)", ms));
+    Check(!CLog::Said("CNFSFile::Read"), "which is no error");
+    Server("stall 0");
+  }
+  Check(file.IoControl(IOControl::READ_WAIT, const_cast<std::function<void(std::chrono::milliseconds)>*>(&tell)) == 0,
+        "a player that reads without a cache can be told that it waits");
+  {
+    Step step("a player that waits for the server", 15s);
+    const bool ready = start();
+    std::thread other(
+        [&]
+        {
+          std::this_thread::sleep_for(500ms);
+          for (int i = 0; i < 40; ++i)
+          {
+            busy += gNfsConnection.IsBusy();
+            std::this_thread::sleep_for(50ms);
+          }
+          Server("stall 0");
+        });
+    const auto from = Clock::now();
+    const ssize_t n = file.Read(buffer.data(), file.GetChunkSize());
+    const int ms = Ms(from);
+    other.join();
+    Check(ready && n > 0 && !film.compare(n, n, buffer.data(), n) && ms > 2400,
+          std::format("its read outlasts the timeout and goes on when the server is back ({} ms)", ms));
+    Check(told >= 15 && longest > 2000, std::format("it was told all the while ({} times, up to {} ms)", told.load(), longest.load()));
+    Check(held && !*held, "and what it is told with holds up no other user of the connection");
+    Check(busy >= 38, "and the server counts as stalled for the interface meanwhile");
+    Check(file.IoControl(IOControl::SOURCE_FAILED, nullptr) == 0, "the source hasn't failed");
+  }
+  {
+    Step step("a server that stays silent", 15s);
+    const bool ready = start();
+    const auto from = Clock::now();
+    const bool nothing = file.Read(buffer.data(), file.GetChunkSize()) < 0;
+    const int ms = Ms(from);
+    Check(ready && nothing && ms > 3500 && ms < 6000, std::format("it isn't waited for without end ({} ms)", ms));
+    Check(file.IoControl(IOControl::SOURCE_FAILED, nullptr) == 1, "and the player knows that the source failed");
+    Server("stall 0");
+    Check(file.Read(buffer.data(), file.GetChunkSize()) > 0 && file.IoControl(IOControl::SOURCE_FAILED, nullptr) == 0,
+          "until it is back");
+  }
+}
+
+// ---- the jobs of the libraries
+void Jobs()
+{
+  std::atomic<bool> cancelled{false};
+  struct Result
+  {
+    bool listed{false}, found{false}, gaveUp{false}, outer{false};
+    int ms{0}, next{0}, open{0};
+  };
+  const auto job = [&](std::chrono::milliseconds patience, int back, int cancel)
+  {
+    Fresh();
+    Advanced().m_nfsTimeout = 1;
+    cancelled = false;
+    CNFSFile film;
+    film.Open(CURL(ROOT + "film.bin"));
+    List(ROOT + "scan/");
+    Server("stall 1");
+    std::thread other(
+        [&]
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds(back ? back : cancel));
+          if (back)
+            Server("stall 0");
+          if (cancel)
+            cancelled = true;
+        });
+    Result result;
+    {
+      const CWaitForServer job([] { return false; }, 0ms);
+      {
+        const CWaitForServer wait([&] { return cancelled.load(); }, patience);
+        auto from = Clock::now();
+        result.listed = !List(ROOT + "scan/").contains("no listing");
+        result.ms = Ms(from);
+        result.gaveUp = CWaitForServer::GaveUp();
+        if (result.gaveUp)
+          other.join();
+        from = Clock::now();
+        result.found = CNFSFile().Exists(CURL(ROOT + "scan/1/v1.mkv"));
+        result.next = Ms(from);
+        from = Clock::now();
+        struct __stat64 stat;
+        film.Stat(&stat);
+        result.open = Ms(from);
+        Server("stall 0");
+      }
+      result.outer = CWaitForServer::GaveUp();
+    }
+    if (other.joinable())
+      other.join();
+    return result;
+  };
+  Step step("the jobs of the libraries", 60s);
+  Result r = job(20s, 3300, 0);
+  Check(r.listed && r.found && !r.gaveUp && r.ms > 3000,
+        std::format("a job goes on when the server is back, however long after the timeout ({} ms)", r.ms));
+  r = job(20s, 0, 1500);
+  Check(!r.listed && r.gaveUp && r.ms < 2100, std::format("one that is cancelled doesn't wait for it ({} ms)", r.ms));
+  Check(!r.found && r.next < 100, "nor makes any other call, and knows that what it missed may be there");
+  Check(r.open < 100, std::format("not on a file that it has open either ({} ms)", r.open));
+  r = job(2500ms, 0, 1);
+  cancelled = false;
+  Check(!r.listed && r.gaveUp && r.outer, "the job around it knows it too");
+  r = job(0ms, 0, 100);
+  Check(!r.listed && r.gaveUp && r.ms < 1900, std::format("one on the thread of the interface gives up at the timeout ({} ms)", r.ms));
+  Check(!CWaitForServer::GaveUp() && CNFSFile().Exists(CURL(ROOT + "scan/1/v1.mkv")), "and after it a call is as any other");
+  {
+    Fresh();
+    const CWaitForServer wait([] { return false; }, 0ms);
+    const bool none = CNFSFile().Exists(CURL(ROOT + "scan/none.mkv"));
+    Check(!none && !CWaitForServer::GaveUp(), "a file that isn't there is an answer");
+  }
+}
+
+// ---- the rest of what is done to files
+void Changes()
+{
+  Step step("files and folders that are changed", 30s);
+  Fresh();
+  const std::string data = Local("film.bin").substr(0, 200000);
+  const auto write = [&](const std::string& name, const std::string& text)
+  {
+    CNFSFile file;
+    return file.OpenForWrite(CURL(ROOT + name), true) &&
+           file.Write(text.data(), text.size()) == static_cast<ssize_t>(text.size());
+  };
+  Check(write("again.bin", data) && write("again.bin", "short") && Local("again.bin") == "short",
+        "a file written over one that is there has only its own data");
+  {
+    CNFSFile file;
+    file.Open(CURL(ROOT + "again.bin"));
+    std::ofstream(std::string(std::getenv("NFSD_FOLDER")) + "/again.bin", std::ios::app) << " and longer";
+    Check(file.Seek(0, SEEK_END) == 16 && file.Seek(-6, SEEK_END) == 10, "the end of a file that has grown is its new one");
+    char end[8]{};
+    Check(file.Read(end, 6) == 6 && !std::strcmp(end, "longer"), "and is read from there");
+  }
+  {
+    CNFSFile file;
+    Check(file.OpenForWrite(CURL(ROOT + "again.bin"), true) && file.Write("0123456789", 10) == 10 &&
+              file.Seek(2) == 2 && file.Write("ab", 2) == 2 && file.Write("cd", 2) == 2 && file.Truncate(8) == 0,
+          "a file is written at a place of it and cut");
+  }
+  Check(Local("again.bin") == "01abcd67", "as it was asked for");
+  Check(CNFSFile().Rename(CURL(ROOT + "again.bin"), CURL(ROOT + "moved.bin")) && Local("moved.bin") == "01abcd67" &&
+            !CNFSFile().Exists(CURL(ROOT + "again.bin")) && CNFSFile().Delete(CURL(ROOT + "moved.bin")),
+        "a file is renamed and deleted");
+  CNFSDirectory folder;
+  Check(folder.Create(CURL(ROOT + "made/")) && folder.Exists(CURL(ROOT + "made/")) && folder.Create(CURL(ROOT + "made/")) &&
+            folder.Remove(CURL(ROOT + "made/")) && !folder.Exists(CURL(ROOT + "made/")),
+        "a folder is made and removed");
+}
+
 // ---- the links of a folder, and what the libraries know of them
 void Links()
 {
@@ -421,9 +816,14 @@ void Links()
 int main(int, char**)
 {
   ReadAhead();
+  NoPrefetch();
   Writing();
   Several();
   OneConnection();
+  Silent();
+  Waiting();
+  Jobs();
+  Changes();
   Links();
   Fresh();
   Check(!CLog::Said("SQL that fails"), "every question to the libraries is well made");

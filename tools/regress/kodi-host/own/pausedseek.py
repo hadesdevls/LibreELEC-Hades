@@ -46,6 +46,7 @@ print(r'''
 #include <deque>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "cores/VideoPlayer/PlayFromPicture.h"
@@ -76,13 +77,14 @@ struct CDVDMsgPlayerSetSpeed : CDVDMsg
   explicit CDVDMsgPlayerSetSpeed(SpeedParams x) : p(x) {}
   int GetSpeed() const { return p.m_speed; }
   bool IsTempo() const { return p.m_isTempo; }
+  bool IsOfDisc() const { return false; } // (the pause of the program of a disc: video/discpause_test.cpp)
 };
 struct CDVDMsgPlayerSeek : CDVDMsg
 {
   struct CMode
   {
     double time = 0;
-    bool relative = false, backward = false, accurate = true, sync = true, restore = true, trickplay = false;
+    bool relative = false, backward = false, accurate = true, sync = true, restore = true, trickplay = false, own = false;
   } m;
   explicit CDVDMsgPlayerSeek(CMode x) : m(x) {}
 };
@@ -93,7 +95,8 @@ struct InputStream : CInputStreamPVRBase
   bool IsStreamType(int t) const { return t == DVDSTREAM_TYPE_FILE; }
   // the first byte that the cache holds; NAN: how the file is read is not known
   double cacheFrom = 0;
-  bool disc = false;
+  bool disc = false, live = false;
+  bool IsRealtime() const { return live; }
   void* GetIPosTime() { return disc ? this : nullptr; }
   PFP::Cached InCache(int64_t position) const
   { return std::isnan(cacheFrom) ? PFP::Cached::UNKNOWN : position >= cacheFrom ? PFP::Cached::YES : PFP::Cached::NO; }
@@ -144,6 +147,8 @@ struct Clock
   int speed = DVD_PLAYSPEED_NORMAL;
   double GetAbsoluteClock() const { return 0; }
   double GetClock() const { return at; }
+  bool IsPaused() const { return speed == DVD_PLAYSPEED_PAUSE; }
+  void Advance(double delta) { at += delta; }
   void SetSpeed(int s) { speed = s; }
 };
 struct StreamPlayer
@@ -165,6 +170,16 @@ struct Queue
 {
   std::deque<std::shared_ptr<CDVDMsg>> q;
   void Put(std::shared_ptr<CDVDMsg> m) { q.push_back(std::move(m)); }
+  // not in place of one that was asked for (video/ownseek_test.cpp)
+  bool PutOwnSeek(CDVDMsgPlayerSeek::CMode mode)
+  {
+    for (const auto& m : q)
+      if (const auto seek = std::dynamic_pointer_cast<CDVDMsgPlayerSeek>(m); seek && !seek->m.own)
+        return false;
+    mode.own = true;
+    Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+    return true;
+  }
 };
 
 class CVideoPlayer
@@ -178,11 +193,26 @@ public:
   std::shared_ptr<StreamPlayer> m_VideoPlayerVideo = std::make_shared<StreamPlayer>();
   std::shared_ptr<DiscPip> m_discPip = std::make_shared<DiscPip>();
   Clock m_clock;
+  bool m_clockAligned = false;
+  struct
+  {
+    std::optional<double> back;
+    int calls = 0;
+    double asked = 0;
+    std::optional<double> AlignClock(double at, std::optional<double> pts, bool start)
+    {
+      assert(!start && !pts);
+      ++calls;
+      asked = at;
+      return back;
+    }
+  } m_renderManager;
+  void AlignResume(int speed);
   Queue m_messenger;
   struct { double timestamp = 0, time = 0, time_offset = 0; } m_State;
   double m_stateClock = 0;
   std::shared_ptr<Demuxer> m_pDemuxer = std::make_shared<CDVDDemuxFFmpeg>();
-  struct { CDVDStreamInfo hint; } m_CurrentVideo;
+  struct { CDVDStreamInfo hint; int id = 0; } m_CurrentVideo;
   struct { bool jumps = false; bool HasJumps() const { return jumps; } } m_timeline;
   uint32_t m_cacheReadRate = 0;
   bool GoesOnFromPicture();
@@ -195,6 +225,7 @@ public:
   bool IsInMenu() const { return inMenu; }
   bool IsPlaying() const { return true; }
   void DropSeekLeftOut(const char*) {}
+  void TellDiscPaused(bool) {}
   double GetCaughtUpClock() const { return 0; }
 
   void Pause();
@@ -229,7 +260,8 @@ public:
   }
 };
 ''' + '\n'.join(method(s) for s in (
-    'void CVideoPlayer::Pause()', 'void CVideoPlayer::SetSpeed(float speed)', 'void CVideoPlayer::SetTempo(float tempo)',
+    'void CVideoPlayer::AlignResume(int speed)', 'void CVideoPlayer::Pause()',
+    'void CVideoPlayer::SetSpeed(float speed)', 'void CVideoPlayer::SetTempo(float tempo)',
     'void CVideoPlayer::SetPlaySpeed(int speed)', 'CVideoPlayer::SpeedChangeNotifications CVideoPlayer::GetSpeedChangeNotifications('))
     .replace('void ', 'void CVideoPlayer::')
     .replace('SpeedChangeNotifications GetSpeed', 'CVideoPlayer::SpeedChangeNotifications CVideoPlayer::GetSpeed') +
@@ -398,7 +430,7 @@ int main()
       if (picture == next || !s[0].accurate || !s[0].sync || !s[0].trickplay)
       {
         std::cout << "neither: " << a.Picture() << std::endl;
-        std::abort();
+        Check(false, "seek must select one valid destination");
       }
       return picture;
     }
@@ -454,6 +486,30 @@ int main()
     Check(read(171e6, 100000000), "neither is: 15 ms more to read what is before the picture");
     Check(!read(171e6, 50000000), "... and 30 ms more are too many");
     Check(!read(171e6, 0), "... or are not known");
+  }
+  // Exercise the real resume alignment from the speed message. The renderer
+  // supplies a measured interval, but the player decides whether to use it.
+  for (int which = 0; which < 8; ++which)
+  {
+    App a;
+    auto& p = a.P();
+    auto& render = p.m_renderManager;
+    a.Press(ACTION_PAUSE);
+    const double before = p.m_clock.at;
+    render.back = 8000.0;
+    if (which == 1) p.m_clockAligned = true;
+    if (which == 2) p.m_pInputStream->live = true;
+    if (which == 3) p.m_CurrentVideo.id = -1;
+    if (which == 4) render.back.reset();
+    if (which == 5) render.back = -500.0;
+    if (which == 6) render.back = 0.0;
+    a.Press(which == 7 ? ACTION_PLAYER_FORWARD : ACTION_PLAYER_PLAY);
+    const bool ask = which == 0 || (which >= 4 && which <= 6);
+    const char* names[] = {"align once before restarting the clock", "already aligned", "live",
+                           "no video", "no timing", "negative adjustment", "on time", "fast forward"};
+    Check(render.calls == (ask ? 1 : 0) && (!ask || render.asked == before) &&
+              p.m_clock.at == before - (which == 0 ? 8000.0 : 0.0),
+          names[which]);
   }
   { // the pace of the decoder
     using Clock = PFP::CPace::Clock;

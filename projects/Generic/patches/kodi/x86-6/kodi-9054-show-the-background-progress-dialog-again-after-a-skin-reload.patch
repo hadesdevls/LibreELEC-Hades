@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kel Modderman <kelvmod@gmail.com>
+Date: Mon, 21 Dec 2026 18:38:12 +1000
+Subject: [PATCH] [dialogs] Show the background progress dialog again after a
+ skin reload
+
+Unloading the skin closes every window, and the extended progress dialog
+only opens when a new handle is created. So after a skin reload it stayed
+closed while its handles were still being updated.
+
+Assisted-by: Claude Code:claude-opus-5-5 (effort: xhigh)
+Assisted-by: Claude Code:claude-fable-5-2 (effort: high)
+(cherry picked from commit 1ebaccc8103500c70af32bf284d0d9a267904c92)
+---
+ xbmc/dialogs/GUIDialogExtendedProgressBar.cpp | 15 +++++++++
+ xbmc/dialogs/GUIDialogExtendedProgressBar.h   |  1 +
+ .../test/TestGUIDialogExtendedProgressBar.cpp | 31 +++++++++++++++++++
+ 3 files changed, 47 insertions(+)
+
+diff --git a/xbmc/dialogs/GUIDialogExtendedProgressBar.cpp b/xbmc/dialogs/GUIDialogExtendedProgressBar.cpp
+index 01540c2a549b8dc039a7ac955ce80261e768c1fb..e49f0767856d28c3add5d60adcfba7ff06394a69 100644
+--- a/xbmc/dialogs/GUIDialogExtendedProgressBar.cpp
++++ b/xbmc/dialogs/GUIDialogExtendedProgressBar.cpp
+@@ -14,6 +14,7 @@
+ #include "messaging/ApplicationMessenger.h"
+ #include "utils/TimeUtils.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <mutex>
+ 
+@@ -92,6 +93,20 @@ bool CGUIDialogExtendedProgressBar::OnMessage(CGUIMessage& message)
+   return CGUIDialog::OnMessage(message);
+ }
+ 
++void CGUIDialogExtendedProgressBar::OnWindowLoaded()
++{
++  CGUIDialog::OnWindowLoaded();
++
++  // A skin reload closes the dialog; show it again for the handles still in use.
++  std::unique_lock lock(m_critSection);
++  const bool inUse =
++      std::ranges::any_of(m_handles, [](const auto& handle) { return !handle->IsFinished(); });
++  lock.unlock();
++
++  if (inUse)
++    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_DIALOG_OPEN, GetID());
++}
++
+ void CGUIDialogExtendedProgressBar::Process(unsigned int currentTime, CDirtyRegionList &dirtyregions)
+ {
+   if (m_active)
+diff --git a/xbmc/dialogs/GUIDialogExtendedProgressBar.h b/xbmc/dialogs/GUIDialogExtendedProgressBar.h
+index 1be7c3d78cc48a793bed39a454bc2b9ecd3f784e..41240eaddcace2035fe2d9bb31f23948cf4bd683 100644
+--- a/xbmc/dialogs/GUIDialogExtendedProgressBar.h
++++ b/xbmc/dialogs/GUIDialogExtendedProgressBar.h
+@@ -51,6 +51,7 @@ public:
+   CGUIDialogProgressBarHandle *GetHandle(const std::string &strTitle);
+ 
+ protected:
++  void OnWindowLoaded() override;
+   void UpdateState(unsigned int currentTime);
+ 
+   CCriticalSection                           m_critSection;
+diff --git a/xbmc/dialogs/test/TestGUIDialogExtendedProgressBar.cpp b/xbmc/dialogs/test/TestGUIDialogExtendedProgressBar.cpp
+index 7402bbe85ffede3463a20d804b8a57468787ab22..a6cdbc29f9d1a2fecd01a2956d33102c63639246 100644
+--- a/xbmc/dialogs/test/TestGUIDialogExtendedProgressBar.cpp
++++ b/xbmc/dialogs/test/TestGUIDialogExtendedProgressBar.cpp
+@@ -103,6 +103,13 @@ private:
+   CWinSystemBase* m_previous;
+   CTestWinSystem m_winSystem;
+ };
++
++//! \brief Lets the test call the hook a skin load runs
++class CLoadableProgressBar : public CGUIDialogExtendedProgressBar
++{
++public:
++  using CGUIDialogExtendedProgressBar::OnWindowLoaded;
++};
+ } // unnamed namespace
+ 
+ TEST(TestGUIDialogExtendedProgressBar, GetHandleDoesNotWaitForTheGUIThread)
+@@ -142,3 +149,27 @@ TEST(TestGUIDialogExtendedProgressBar, GetHandleDoesNotWaitForTheGUIThread)
+   EXPECT_EQ(WINDOW_DIALOG_EXT_PROGRESS, target.m_messages.front().param1);
+   EXPECT_EQ(nullptr, target.m_messages.front().lpVoid);
+ }
++
++TEST(TestGUIDialogExtendedProgressBar, SkinLoadOpensTheDialogOnlyForHandlesInUse)
++{
++  CRecordingTarget target;
++  CScopedMessenger messenger;
++  messenger.Get().RegisterReceiver(&target);
++
++  CLoadableProgressBar dialog;
++  CGUIDialogProgressBarHandle* handle{dialog.GetHandle("title")};
++  messenger.Get().ProcessMessages();
++  target.m_messages.clear();
++
++  dialog.OnWindowLoaded();
++  messenger.Get().ProcessMessages();
++  ASSERT_EQ(1u, target.m_messages.size());
++  EXPECT_EQ(static_cast<uint32_t>(TMSG_GUI_DIALOG_OPEN), target.m_messages.front().dwMessage);
++  EXPECT_EQ(WINDOW_DIALOG_EXT_PROGRESS, target.m_messages.front().param1);
++
++  target.m_messages.clear();
++  handle->MarkFinished();
++  dialog.OnWindowLoaded();
++  messenger.Get().ProcessMessages();
++  EXPECT_TRUE(target.m_messages.empty());
++}

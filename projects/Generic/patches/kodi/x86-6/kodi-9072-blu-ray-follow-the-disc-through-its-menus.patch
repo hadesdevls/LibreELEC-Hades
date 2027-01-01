@@ -1,0 +1,2096 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:26:49 +0000
+Subject: [PATCH] Blu-ray: follow the disc through its menus
+
+A choice in the menu of a disc takes effect at once, and not after the
+seconds that were already read. Through its menus the disc chooses the
+sound and the subtitles from its first part on, and a track that the
+viewer chooses is told to it by language and not only by number.
+
+In a title played without menus, the chosen track stays from part to
+part. The list of titles of a disc offers its menus too, and a stop
+asked for at the end of a title is kept. Part of the change comes from
+Kodi, by Martin Penkava.
+---
+ xbmc/application/ApplicationPlay.cpp          |  53 ++++-
+ .../application/ApplicationPlayerCallback.cpp |   4 +-
+ .../DVDInputStreams/BlurayProgramJump.h       | 122 ++++++++++
+ .../DVDInputStreams/CMakeLists.txt            |   1 +
+ .../DVDInputStreams/DVDInputStream.cpp        |   6 +
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  | 208 ++++++++++++++++--
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  52 ++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 175 +++++++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   9 +-
+ .../test/TestDVDInputStreamBluray.cpp         |  83 +++++++
+ xbmc/cores/paplayer/PAPlayer.h                |   2 +-
+ xbmc/filesystem/DiscDirectoryHelper.cpp       |   6 +-
+ xbmc/filesystem/DiscDirectoryHelper.h         |   2 +-
+ xbmc/utils/SaveFileStateJob.cpp               |  77 ++++---
+ xbmc/video/VideoUtils.cpp                     | 122 +++++++++-
+ xbmc/video/VideoUtils.h                       |   9 +
+ xbmc/video/guilib/VideoGUIUtils.cpp           |  33 ++-
+ xbmc/video/guilib/VideoGUIUtils.h             |   9 +-
+ xbmc/video/test/TestStacks.cpp                |  27 +++
+ xbmc/video/test/TestVideoUtils.cpp            | 175 +++++++++++++++
+ xbmc/video/windows/GUIWindowVideoBase.cpp     |  25 ++-
+ 21 files changed, 1075 insertions(+), 125 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayProgramJump.h
+
+diff --git a/xbmc/application/ApplicationPlay.cpp b/xbmc/application/ApplicationPlay.cpp
+index c8798f0fe2457069a9b30845c9015329c82625c1..9e09fa829774c893221bdc4d8985c9d88a627cb2 100644
+--- a/xbmc/application/ApplicationPlay.cpp
++++ b/xbmc/application/ApplicationPlay.cpp
+@@ -303,7 +303,7 @@ void CApplicationPlay::GetOptionsAndUpdateItem()
+ namespace
+ {
+ MenuDecision GetMenuDecisions(const CFileItem& item,
+-                              const std::string& player,
++                              std::string& player,
+                               const CPlayerOptions& options)
+ {
+   using enum MenuDecision;
+@@ -355,7 +355,11 @@ MenuDecision GetMenuDecisions(const CFileItem& item,
+   // This takes priority over the simple menu
+   const bool useDiscMenuSetting{playbackSetting == BD_PLAYBACK_DISC_MENU};
+   if ((isBluray || isBlurayPath) && atStart && useDiscMenuSetting && !isExtraPlaylist())
++  {
++    // Selection rules used the original path and streams. Navigation changes both.
++    player = defaultPlayer;
+     return SHOW_DISC_MENU;
++  }
+ 
+   // Select main title
+   const bool useMainTitleSetting{playbackSetting == BD_PLAYBACK_MAIN_TITLE};
+@@ -397,13 +401,30 @@ bool CApplicationPlay::GetPlaylistIfDisc()
+       CFileItemList items;
+       const std::string oldPath{m_item.GetDynPath()};
+       const int oldFileId{m_item.HasVideoInfoTag() ? m_item.GetVideoInfoTag()->m_iFileId : -1};
+-      if (!CDiscDirectoryHelper::GetOrShowPlaylistSelection(m_item, items, menuDecision) ||
++      const std::string menuPlayer{
++          menuDecision == SHOW_SIMPLE_MENU ? VIDEO::UTILS::DiscMenuPlayer(m_item, m_player)
++                                           : std::string{}};
++      if (!CDiscDirectoryHelper::GetOrShowPlaylistSelection(m_item, items, menuDecision,
++                                                           !menuPlayer.empty()) ||
+           items.IsEmpty())
+         return false; // User cancelled
+-      m_item = *items[0];
++      // Navigation needs the temporary URL only. Keep the library tag and file ID until
++      // the player can tell which title, if any, was played from the menu.
++      const bool playlist{KODI::VIDEO::UTILS::IsDiscPlaylistPath(items[0]->GetDynPath())};
++      if (playlist)
++        m_item = *items[0];
++      else
++      {
++        if (menuDecision == SHOW_SIMPLE_MENU && URIUtils::IsBlurayMenuPath(items[0]->GetDynPath()))
++        {
++          if (menuPlayer.empty())
++            return false;
++          m_player = menuPlayer;
++        }
++        m_item.SetDynPath(items[0]->GetDynPath());
++      }
+ 
+-      // A choice the user made is saved now rather than when playback finishes
+-      if (menuDecision == SHOW_SIMPLE_MENU && m_item.GetDynPath() != oldPath)
++      if (playlist && menuDecision == SHOW_SIMPLE_MENU && m_item.GetDynPath() != oldPath)
+       {
+         if (KODI::VIDEO::UTILS::CanSaveDiscPlaylist(m_item))
+         {
+@@ -421,7 +442,8 @@ bool CApplicationPlay::GetPlaylistIfDisc()
+       else if (menuDecision == GET_MAIN_TITLE)
+         KODI::VIDEO::UTILS::FlagMainTitleToSave(m_item, oldPath);
+ 
+-      // Reset any resume state as new playlist chosen
++      // Don't leave a resume request for the input stream after choosing a new title.
++      m_item.SetStartOffset(0);
+       m_options.starttime = m_options.startpercent = 0.0;
+       m_options.state = {};
+       m_item.ClearProperty("force_playlist_selection");
+@@ -715,10 +737,29 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
+     GetOptionsAndUpdateItem();
+   }
+ 
++  // The library can resolve a saved playlist over a menu, and a removable disc can
++  // acquire a different root. Navigate on that resolved disc, keeping its library tag.
++  if (item.GetProperty("playlist_chosen").asBoolean(false) &&
++      URIUtils::IsBlurayMenuPath(item.GetDynPath()))
++  {
++    const std::string menu{URIUtils::GetBlurayMenuPath(m_item.GetDynPath())};
++    if (!URIUtils::IsBlurayMenuPath(menu) ||
++        CServiceBroker::GetPlayerCoreFactory().GetPlayerType(m_player) != "video")
++      return GatherPlaybackDetailsResult::RESULT_NO_PLAYLIST_SELECTED;
++
++    m_item.SetDynPath(menu);
++    m_item.SetStartOffset(0);
++    m_options.starttime = m_options.startpercent = 0.0;
++    m_options.state = {};
++  }
++
+   if (!GetPlaylistIfDisc())
+     return GatherPlaybackDetailsResult::
+         RESULT_NO_PLAYLIST_SELECTED; // Playlist needed but none selected (ie. user cancelled) so abort playback
+ 
++  if (!isStack)
++    KODI::VIDEO::UTILS::PrepareDiscMenu(m_item);
++
+   DetermineFullScreen();
+ 
+   // Stereo streams may have lower quality, i.e. 32bit vs 16 bit
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index 48301d0a1ffe611e479120c02ab37e4665b02daf..4819527e3bec9e8ed801e1a9d3efeaa7d442c8f5 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -219,8 +219,8 @@ void UpdateRemovableBlurayPath(CFileItem& fileItem, bool updateStreamDetails)
+       {
+         XFILE::CBlurayDirectory dir;
+         CFileItemList items;
+-        dir.GetDirectory(CURL(fileItem.GetDynPath()), items);
+-        if (items.Size() == 1 && items.Get(0)->HasVideoInfoTag())
++        if (dir.GetDirectory(CURL(fileItem.GetDynPath()), items) && items.Size() == 1 &&
++            items.Get(0)->HasVideoInfoTag() && items.Get(0)->GetVideoInfoTag()->HasStreamDetails())
+         {
+           fileItem.GetVideoInfoTag()->m_streamDetails =
+               items.Get(0)->GetVideoInfoTag()->m_streamDetails;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayProgramJump.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayProgramJump.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e7ccc804608f40957c36964e7b9517fb785471b
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayProgramJump.h
+@@ -0,0 +1,122 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++#include <optional>
++#include <utility>
++
++#include <libbluray/bluray.h>
++
++/*!
++ * \brief Hades: a jump that the program of a Blu-ray disc makes, and what the player had queued
++ *
++ * The player reads ahead of the picture, several seconds of a menu's low bitrate. When the program
++ * of the disc jumps (a chapter picked in its menu, the movie started from it, the menu called from
++ * the movie), the streams were opened again as at a seamless change, once all of that had been
++ * shown: the choice took those seconds to be seen. It is let go instead (Kodi's fix for a jump
++ * within a playlist, by Martin Penkava, taken here to a playlist left in its middle too), unless it
++ * was meant to be seen:
++ * - A program decides either with the picture, or with the reading ahead of it. A choice of the
++ *   person at the screen, and a BD-J application with presentation timing, go with the picture:
++ *   what is queued is past the point they left. A jump that an HDMV program makes on its own is
++ *   decided where the reading is: what is queued comes before it, and is shown first.
++ * - A playlist that was read to its end has its last seconds queued: a background that loops, or
++ *   what follows it, does not cut them, unless the person chose something meanwhile.
++ *
++ * Used by the thread that reads the disc and by the one that passes the keys, under the lock of
++ * the disc's events.
++ */
++namespace KODI::VIDEOPLAYER
++{
++class CBlurayProgramJump
++{
++public:
++  using Clock = std::chrono::steady_clock;
++
++  //! From a key to the jump that it asked for: the program may first turn a page or end an effect
++  static constexpr std::chrono::seconds ASKED_WINDOW{3};
++
++  //! A key, a click or the menu is passed to the disc. Returns the one before, to put it back with
++  //! this if the disc does not take it
++  std::optional<Clock::time_point> Asked(std::optional<Clock::time_point> when)
++  {
++    return std::exchange(m_asked, when);
++  }
++
++  //! An event of the disc, in order
++  void Event(uint32_t event, Clock::time_point now)
++  {
++    switch (event)
++    {
++      case BD_EVENT_SEEK:
++        m_seek = true;
++        break;
++      case BD_EVENT_PLAYLIST_STOP: // (left in its middle: libbluray says it of no other)
++        m_stopped = true;
++        break;
++      case BD_EVENT_PLAYLIST:
++        m_playlist = true;
++        m_readToEnd.reset();
++        break;
++      case BD_EVENT_END_OF_TITLE:
++        if (!m_readToEnd)
++          m_readToEnd = now;
++        break;
++      default:
++        break;
++    }
++  }
++
++  //! A read gave data: it plays on from there
++  void Data()
++  {
++    Opened();
++    m_readToEnd.reset();
++  }
++
++  /*!
++   * \brief Whether what the players have queued is let go now. Said once for each jump
++   * \param withThePicture the program hears of what plays when the picture gets there
++   */
++  bool LetGo(bool withThePicture, Clock::time_point now)
++  {
++    // a playlist that starts is told with a seek to its start, which is no jump
++    const bool jump = m_stopped || (m_seek && !m_playlist);
++    if (!jump || m_told)
++      return false;
++    const bool asked =
++        m_asked && now - *m_asked <= ASKED_WINDOW && (!m_readToEnd || *m_asked >= *m_readToEnd);
++    if (!asked && (!withThePicture || m_readToEnd))
++      return false;
++    m_told = true;
++    return true;
++  }
++
++  //! The next stream opens
++  void Opened()
++  {
++    if (m_seek)
++      m_readToEnd.reset();
++    m_seek = false;
++    m_stopped = false;
++    m_playlist = false;
++    m_told = false;
++  }
++
++private:
++  std::optional<Clock::time_point> m_asked;
++  std::optional<Clock::time_point> m_readToEnd;
++  bool m_seek{false};
++  bool m_stopped{false};
++  bool m_playlist{false};
++  bool m_told{false};
++};
++} // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index 6c33043c4a4b2cc77bdded34e8bbb6835958bb63..a08f57368734297b27e065ce350997436fed969c 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -47,6 +47,7 @@ if(TARGET ${APP_NAME_LC}::Bluray)
+                       BlurayPgLanguage.h
+                       BlurayStillWait.h
+                       BlurayPreroll.h
++                      BlurayProgramJump.h
+                       BlurayTitleTime.h
+                       DVDInputStreamBluray.h
+                       DVDInputStreamBlurayFile.h)
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+index 51cdbb0acc21719b16c3faece20291ffff6bb817..569a1fa35f44b22598ce99c3efdbf383c8f2579f 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStream.cpp
+@@ -262,6 +262,12 @@ CDVDInputStream::UpdateState CDVDInputStream::UpdateItemFromPlaylistDetails(
+   }
+   else if (type == DVDSTREAM_TYPE_BLURAY)
+   {
++    // A disc read can fail on close. Keep the streams of the watched title as a fallback,
++    // never the last screen of a disc that returned to its menu.
++    if (item.GetProperty("update_stream_details").asBoolean(false) &&
++        URIUtils::IsBlurayMenuPath(item.GetDynPath()) && item.HasVideoInfoTag())
++      item.GetVideoInfoTag()->m_streamDetails = it3->details;
++
+     // Convert dynpath to a bluray:// path with playlist, unless it is that of a playlist already
+     const std::string path{item.GetDynPath()};
+     if (!URIUtils::HasExtension(path, ".mpls"))
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 39fcf5a3213fcd0b34d77d46a56155f401ec99b8..c9b6fdf9c480137f41011fa61eedbd8a52d978e7 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -401,6 +401,12 @@ bool CDVDInputStreamBluray::Open()
+   m_connectionsPlaylist = UINT32_MAX;
+   m_userAudioPid = -1;
+   m_userPgPid = -1;
++  m_directAudio.reset();
++  m_directPg.reset();
++  m_missingAudio.reset();
++  m_missingPg.reset();
++  m_audioStreamPending = false;
++  m_pgStreamPending = false;
+ 
+   const BLURAY_DISC_INFO *disc_info = bd_get_disc_info(m_bd);
+ 
+@@ -721,13 +727,40 @@ int CDVDInputStreamBluray::StreamNumberOf(int pid, const BLURAY_STREAM_INFO* str
+   return 0;
+ }
+ 
+-void CDVDInputStreamBluray::SelectAudioStream(int pid)
++int CDVDInputStreamBluray::ChosenNumber(int pid,
++                                         const KODI::UTILS::CLanguageTag& language,
++                                         const BLURAY_STREAM_INFO* streams,
++                                         int count)
++{
++  const auto tag = [](const BLURAY_STREAM_INFO& stream)
++  {
++    return KODI::UTILS::CLanguageTag::Parse(std::string(
++        reinterpret_cast<const char*>(stream.lang),
++        strnlen(reinterpret_cast<const char*>(stream.lang), sizeof(stream.lang))));
++  };
++  const int number = StreamNumberOf(pid, streams, count);
++  if (language.IsUndetermined() ||
++      (number > 0 &&
++       (tag(streams[number - 1]).IsUndetermined() || tag(streams[number - 1]).Matches(language))))
++    return number;
++  for (int i = 0; streams && i < count; ++i)
++  {
++    if (tag(streams[i]).Matches(language))
++      return i + 1;
++  }
++  return 0;
++}
++
++void CDVDInputStreamBluray::SelectAudioStream(int pid,
++                                              const KODI::UTILS::CLanguageTag& language)
+ {
+   if (!m_bd)
+     return;
+   // (from the thread that plays, while the one of the application may take the events of a key)
+   std::unique_lock lock(m_eventLock);
++  m_directAudio.reset();
+   m_userAudioPid = pid;
++  m_userAudioLanguage = language;
+   // the play item that libbluray plays is m_clip, unless an event that changes it waits: one held
+   // for NextStream() with the menus, or one left for the thread that reads (TakeUserInputEvents());
+   // then the choice is told when that play item is known (ProcessEvent(), BD_EVENT_PLAYITEM)
+@@ -735,12 +768,16 @@ void CDVDInputStreamBluray::SelectAudioStream(int pid)
+     TellUserChoice();
+ }
+ 
+-void CDVDInputStreamBluray::SelectSubtitleStream(int pid, bool visible)
++void CDVDInputStreamBluray::SelectSubtitleStream(int pid,
++                                                 const KODI::UTILS::CLanguageTag& language,
++                                                 bool visible)
+ {
+   if (!m_bd)
+     return;
+   std::unique_lock lock(m_eventLock);
++  m_directPg.reset();
+   m_userPgPid = pid;
++  m_userPgLanguage = language;
+   m_userPgVisible = visible;
+   if (m_event.event == BD_EVENT_NONE && !(m_navmode && m_hold == HOLD_HELD))
+     TellUserChoice();
+@@ -775,6 +812,60 @@ void CDVDInputStreamBluray::ForcedSubtitlesOnly()
+             titleAudio.empty() ? std::string("not known") : StringUtils::Join(titleAudio, ","));
+ }
+ 
++int CDVDInputStreamBluray::DirectTrackPid(const std::optional<BLURAY_STREAM_INFO>& choice,
++                                          const BLURAY_STREAM_INFO* streams,
++                                          int count)
++{
++  if (!choice)
++    return -1;
++  // A different clip can reuse a PID for another language or format.
++  const int number = StreamNumberOf(choice->pid, streams, count);
++  if (number == 0 || !KODI::BLURAYJOIN::SameStream(*choice, streams[number - 1]))
++    return 0;
++  return choice->pid;
++}
++
++void CDVDInputStreamBluray::GetDirectStreamPids(int& audio, int& subtitle) const
++{
++  std::unique_lock lock(m_eventLock);
++  audio = -1;
++  subtitle = -1;
++  if (!m_clip || m_navmode)
++    return;
++  audio = DirectTrackPid(m_missingAudio ? m_missingAudio : m_directAudio, m_clip->audio_streams,
++                         m_clip->audio_stream_count);
++  if (m_userPgVisible)
++    subtitle = DirectTrackPid(m_missingPg ? m_missingPg : m_directPg, m_clip->pg_streams,
++                              m_clip->pg_stream_count);
++}
++
++void CDVDInputStreamBluray::ForgetMissingTrack(uint32_t streamType)
++{
++  std::unique_lock lock(m_eventLock);
++  if (streamType == BLURAY_AUDIO_STREAM)
++    m_missingAudio.reset();
++  else if (streamType == BLURAY_PG_TEXTST_STREAM)
++    m_missingPg.reset();
++}
++
++void CDVDInputStreamBluray::CheckDirectChoices()
++{
++  // Release the register for a missing track, but never replace the original choice
++  // with a substitute when the next clip omits that substitute too.
++  if (DirectTrackPid(m_directAudio, m_clip->audio_streams, m_clip->audio_stream_count) == 0)
++  {
++    if (!m_missingAudio)
++      m_missingAudio = m_directAudio;
++    m_directAudio.reset();
++  }
++  if (DirectTrackPid(m_directPg, m_clip->pg_streams, m_clip->pg_stream_count) == 0)
++  {
++    if (!m_missingPg && m_userPgVisible)
++      m_missingPg = m_directPg;
++    m_directPg.reset();
++  }
++}
++
+ void CDVDInputStreamBluray::TellUserChoice()
+ {
+   if (!m_bd || !m_titleInfo || !m_clip)
+@@ -787,9 +878,14 @@ void CDVDInputStreamBluray::TellUserChoice()
+   {
+     const int pid = m_userAudioPid;
+     m_userAudioPid = -1;
+-    const int number = StreamNumberOf(pid, m_clip->audio_streams, m_clip->audio_stream_count);
++    // (a menu held between the choice and this play item can lead to another film, where the same
++    // PID is another language)
++    const int number = ChosenNumber(pid, m_userAudioLanguage, m_clip->audio_streams,
++                                    m_clip->audio_stream_count);
+     if (number > 0)
+     {
++      if (!m_navmode)
++        m_directAudio = m_clip->audio_streams[number - 1];
+       const int told =
+           bd_select_stream(m_bd, BLURAY_AUDIO_STREAM, static_cast<uint32_t>(number), 1);
+       CLog::Log(told == 0 ? LOGDEBUG : LOGINFO,
+@@ -811,9 +907,12 @@ void CDVDInputStreamBluray::TellUserChoice()
+   {
+     const int pid = m_userPgPid;
+     m_userPgPid = -1;
+-    const int number = StreamNumberOf(pid, m_clip->pg_streams, m_clip->pg_stream_count);
++    const int number =
++        ChosenNumber(pid, m_userPgLanguage, m_clip->pg_streams, m_clip->pg_stream_count);
+     if (number > 0)
+     {
++      if (!m_navmode)
++        m_directPg = m_clip->pg_streams[number - 1];
+       const int told = bd_select_stream(m_bd, BLURAY_PG_TEXTST_STREAM,
+                                         static_cast<uint32_t>(number), m_userPgVisible ? 1 : 0);
+       CLog::Log(told == 0 ? LOGDEBUG : LOGINFO,
+@@ -869,6 +968,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
+   // stayed held at the still for good, and NextStream() never said OPEN (BlurayStillWait.h)
+   if (m_hold == HOLD_STILL && KODI::VIDEOPLAYER::BLURAY_STILL::EndsStill(m_event.event))
+     m_hold = HOLD_HELD;
++  m_jump.Event(m_event.event, std::chrono::steady_clock::now()); // (Hades)
+ 
+   int pid = -1;
+   switch (m_event.event) {
+@@ -1015,6 +1115,19 @@ void CDVDInputStreamBluray::ProcessEvent() {
+     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST {}", m_event.param);
+     // Hades: the background plane lies behind the video, which now covers it
+     SetBackgroundVisible(false);
++    if (!m_navmode && m_playlist != m_event.param)
++    {
++      // Only held registers belong to the old playlist. Keep any initial
++      // choices the disc sent before telling us the first play item.
++      if (m_directAudio)
++        m_audioStreamPending = false;
++      if (m_directPg)
++        m_pgStreamPending = false;
++      m_directAudio.reset();
++      m_directPg.reset();
++      m_missingAudio.reset();
++      m_missingPg.reset();
++    }
+     m_playlist = m_event.param;
+     m_menuPlaylist = false;
+     FreeTitleInfo();
+@@ -1037,6 +1150,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
+     if (m_titleInfo && m_event.param < m_titleInfo->clip_count)
+     {
+       m_clip = &m_titleInfo->clips[m_event.param];
++      if (!m_navmode)
++        CheckDirectChoices();
+       UpdateClipInfo(m_event.param);
+       if (m_pipWanted && m_pip.playlist && m_pip.item != m_event.param)
+       {
+@@ -1046,7 +1161,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
+       UpdateGraphicsRange();
+       // Hades: a choice that was made before the play item was known (a menu that sets the
+       // language, then starts the playlist) is told to the player now
+-      if (m_audioStreamPending)
++      if (m_audioStreamPending && !m_directAudio)
+       {
+         m_audioStreamPending = false;
+         int audioPid = AudioPidOf(m_audioStreamNumber);
+@@ -1056,7 +1171,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
+                                 : std::string("none in this play item"));
+         m_player->OnDiscNavResult(static_cast<void*>(&audioPid), BD_EVENT_AUDIO_STREAM);
+       }
+-      if (m_pgStreamPending)
++      if (m_pgStreamPending && !m_directPg)
+       {
+         m_pgStreamPending = false;
+         int pgPid = PgPidOf(m_pgStreamNumber);
+@@ -1107,6 +1222,13 @@ void CDVDInputStreamBluray::ProcessEvent() {
+   case BD_EVENT_AUDIO_STREAM:
+     // Hades: told at INFO with what it says, and kept for when the play item is known
+     m_audioStreamNumber = m_event.param;
++    // Without menus, Kodi has already chosen the track. Keep the register for the first
++    // play item where that track is missing. A disc menu always controls its own choices.
++    if (m_directAudio)
++    {
++      m_audioStreamPending = true;
++      break;
++    }
+     pid = AudioPidOf(m_event.param);
+     m_audioStreamPending = pid < 0 && m_event.param >= 1 && !(m_titleInfo && m_clip);
+     CLog::Log(LOGINFO, "CDVDInputStreamBluray - audio stream {} chosen: {}", m_event.param,
+@@ -1119,6 +1241,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
+     break;
+ 
+   case BD_EVENT_PG_TEXTST:
++    if (m_directPg)
++      break;
+     CLog::Log(LOGINFO, "CDVDInputStreamBluray - subtitles {}", m_event.param ? "on" : "off");
+     pid = m_event.param;
+     m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_PG_TEXTST);
+@@ -1127,6 +1251,11 @@ void CDVDInputStreamBluray::ProcessEvent() {
+   case BD_EVENT_PG_TEXTST_STREAM:
+     // Hades: told at INFO with what it says, and kept for when the play item is known
+     m_pgStreamNumber = m_event.param;
++    if (m_directPg)
++    {
++      m_pgStreamPending = true;
++      break;
++    }
+     pid = PgPidOf(m_event.param);
+     m_pgStreamPending = pid < 0 && m_event.param >= 1 && !(m_titleInfo && m_clip);
+     CLog::Log(LOGINFO, "CDVDInputStreamBluray - subtitle stream {} chosen: {}", m_event.param,
+@@ -1298,6 +1427,10 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+             if (result > 0)
+               m_readPos += static_cast<uint64_t>(result);
+             m_hold = HOLD_HELD;
++            // Hades: a jump within the playlist (one told behind another event is seen in
++            // NextStream()). Kodi's own seeks take their event in PosTime() and SeekChapter()
++            m_jump.Event(m_event.event, std::chrono::steady_clock::now());
++            LetGoAtJump();
+             return result;
+           }
+           break;
+@@ -1319,10 +1452,14 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+       {
+         m_hold = HOLD_NONE;
+         m_bdjWaitSince = {};
++        m_jump.Data(); // (Hades)
+       }
+ 
+       const uint32_t event = m_event.event;
+       ProcessEvent();
++      // Hades: a playlist left in its middle, unless its demuxer was only being opened
++      if (m_hold != HOLD_DATA)
++        LetGoAtJump();
+       // Hades: (counted after the event: a play item told with this read begins with its bytes)
+       if (result > 0)
+         m_readPos += static_cast<uint64_t>(result);
+@@ -1680,29 +1817,36 @@ int CDVDInputStreamBluray::ReadBlocks(uint8_t* buf, int lba, int num_blocks)
+   CDVDInputStreamFile* lpstream = m_pstream.get();
+   if (!lpstream)
+     return -1;
+-  int64_t offset = static_cast<int64_t>(lba) * 2048;
+-  std::unique_lock lock(m_readBlocksLock);
+-  if (lpstream->Seek(offset, SEEK_SET) < 0)
++  constexpr int sector = 2048;
++  if (lba < 0 || num_blocks < 0 || num_blocks > std::numeric_limits<int>::max() / sector)
+     return -1;
+-  const int64_t size = static_cast<int64_t>(num_blocks) * 2048;
+-  if (size > std::numeric_limits<int>::max())
++  if (!num_blocks)
++    return 0;
++
++  const int size = num_blocks * sector;
++  const int64_t offset = static_cast<int64_t>(lba) * sector;
++  std::unique_lock lock(m_readBlocksLock);
++  // Another image read may have held the lock while the player stopped.
++  if (Aborted() || lpstream->Seek(offset, SEEK_SET) < 0)
+     return -1;
+   // Hades: the image is opened with READ_TRUNCATED (OpenStream()), so a read returns what its stream
+   // holds: over HTTP, what curl has delivered so far, which at the start of a transfer can be less
+   // than a block, and one such read was 0 blocks, which libudfread takes for an error (the disc then
+   // failed to open, or its reading stopped). Read on until the blocks asked for are complete or the
+   // image ends (a read that gives nothing); a read that fails is an error
+-  int64_t done = 0;
++  int done = 0;
+   while (done < size)
+   {
+-    const int got = lpstream->Read(buf + done, static_cast<int>(size - done));
++    if (Aborted())
++      break;
++    const int got = lpstream->Read(buf + done, size - done);
+     if (got < 0)
+       return -1;
+     if (got == 0)
+       break;
+     done += got;
+   }
+-  return static_cast<int>(done / 2048);
++  return done / sector;
+ }
+ 
+ void CDVDInputStreamBluray::UpdateGraphicsRange()
+@@ -2156,6 +2300,7 @@ bool CDVDInputStreamBluray::PosTime(int ms)
+ 
+   std::unique_lock lock(m_eventLock);
+   ProcessQueuedEvents();
++  m_jump.Data(); // (Hades: the player lets go what it had queued itself)
+   BeginClipSpan(true);
+ 
+   return true;
+@@ -2201,6 +2346,7 @@ bool CDVDInputStreamBluray::SeekChapter(int ch)
+ 
+   std::unique_lock lock(m_eventLock);
+   ProcessQueuedEvents();
++  m_jump.Data(); // (Hades: the player lets go what it had queued itself)
+   BeginClipSpan(true);
+ 
+   return true;
+@@ -2989,6 +3135,8 @@ CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
+ 
+   /* process any current event, then all queued up events */
+   ProcessQueuedEvents();
++  LetGoAtJump(); // (Hades)
++  m_jump.Opened();
+ 
+   // The last read error can be queued with the events of a clip boundary
+   if (HasGivenUpReading())
+@@ -3108,8 +3256,7 @@ void CDVDInputStreamBluray::UserInput(bd_vk_key_e vk)
+   if(m_bd == nullptr || !m_navmode)
+     return;
+ 
+-  int ret = bd_user_input(m_bd, -1, vk);
+-  if (ret < 0)
++  if (!AskDisc([this, vk] { return bd_user_input(m_bd, -1, vk) >= 0; }))
+   {
+     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::UserInput - user input failed");
+   }
+@@ -3189,6 +3336,27 @@ void CDVDInputStreamBluray::ProcessQueuedEvents()
+     ProcessEvent();
+ }
+ 
++void CDVDInputStreamBluray::LetGoAtJump()
++{
++  if (m_jump.LetGo(m_bdjTiming && IsBdjTitle(), std::chrono::steady_clock::now()))
++    m_player->OnDiscNavResult(nullptr, BD_EVENT_SEEK);
++}
++
++bool CDVDInputStreamBluray::AskDisc(const std::function<bool()>& ask)
++{
++  // noted first: the thread that reads can take the jump before the disc has answered here
++  std::optional<std::chrono::steady_clock::time_point> before;
++  {
++    std::unique_lock lock(m_eventLock);
++    before = m_jump.Asked(std::chrono::steady_clock::now());
++  }
++  if (ask())
++    return true;
++  std::unique_lock lock(m_eventLock);
++  m_jump.Asked(before);
++  return false;
++}
++
+ bool CDVDInputStreamBluray::MouseMove(const CPoint &point)
+ {
+   if (m_bd == nullptr || !m_navmode)
+@@ -3222,7 +3390,7 @@ bool CDVDInputStreamBluray::MouseClick(const CPoint &point)
+     return false;
+   }
+ 
+-  if (bd_user_input(m_bd, -1, BD_VK_MOUSE_ACTIVATE) >= 0)
++  if (AskDisc([this] { return bd_user_input(m_bd, -1, BD_VK_MOUSE_ACTIVATE) >= 0; }))
+     return true;
+ 
+   CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::MouseClick - mouse click (user input) failed");
+@@ -3240,7 +3408,7 @@ bool CDVDInputStreamBluray::OnMenu()
+   // we can not use this event to track a possible popup menu state since bd-j blu-rays can
+   // toggle the popup menu on their own without firing this event, and if they do this, our
+   // internal tracking state would be wrong. So just process and return.
+-  if(bd_user_input(m_bd, -1, BD_VK_POPUP) >= 0)
++  if (AskDisc([this] { return bd_user_input(m_bd, -1, BD_VK_POPUP) >= 0; }))
+   {
+     return true;
+   }
+@@ -3257,13 +3425,13 @@ bool CDVDInputStreamBluray::OnMenu()
+ 
+   CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OnMenu - popup failed, trying root");
+ 
+-  if (bd_user_input(m_bd, -1, BD_VK_ROOT_MENU) >= 0)
++  if (AskDisc([this] { return bd_user_input(m_bd, -1, BD_VK_ROOT_MENU) >= 0; }))
+   {
+     return true;
+   }
+ 
+   CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OnMenu - root failed, trying explicit");
+-  if (bd_menu_call(m_bd, -1) <= 0)
++  if (!AskDisc([this] { return bd_menu_call(m_bd, -1) > 0; }))
+   {
+     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OnMenu - root failed");
+     return false;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index bdda8a60bad1348738e066cd33f874b11c552eed..a354c13a2561b051eeee2fa7b3aec0a23385094b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -11,6 +11,7 @@
+ #include "BlurayGraphicsRange.h"
+ #include "BlurayPip.h"
+ #include "BlurayPreroll.h"
++#include "BlurayProgramJump.h"
+ #include "BlurayStateSerializer.h"
+ #include "BlurayTitleTime.h"
+ #include "DVDInputStream.h"
+@@ -19,12 +20,14 @@
+ #include "filesystem/BlurayJava.h"
+ #include "filesystem/bluray/PlaylistStructure.h"
+ #include "threads/CriticalSection.h"
++#include "utils/LanguageTag.h"
+ #if defined(HAS_UDFREAD)
+ #include "filesystem/UDFContext.h"
+ #endif
+ 
+ #include <chrono>
+ #include <cstdint>
++#include <functional>
+ #include <list>
+ #include <map>
+ #include <memory>
+@@ -212,14 +215,21 @@ public:
+    *        event that changes it waits), it is told as soon as it is (ProcessEvent()).
+    * \param pid The packet identifier of the stream
+    */
+-  void SelectAudioStream(int pid);
++  void SelectAudioStream(int pid, const KODI::UTILS::CLanguageTag& language);
+ 
+   /*!
+    * \brief Hades: the same for the subtitle stream (PSR2), and whether the subtitles are shown.
+    * \param pid The packet identifier of the stream
+    * \param visible Whether the player shows the subtitles
+    */
+-  void SelectSubtitleStream(int pid, bool visible);
++  void SelectSubtitleStream(int pid, const KODI::UTILS::CLanguageTag& language, bool visible);
++
++  //! Resolve a direct playlist's choices after a stream list change. Return zero for a known
++  //! track absent from this clip, -1 for no preference (including hidden PG substitutes).
++  void GetDirectStreamPids(int& audio, int& subtitle) const;
++
++  //! An explicit choice supersedes a missing track, even if the user confirms the fallback.
++  void ForgetMissingTrack(uint32_t streamType);
+ 
+   /*!
+    * \brief Hades: the frame rate that the stream number table of the play item being played
+@@ -479,10 +489,9 @@ protected:
+   BLURAY_TITLE_INFO* m_titleInfo = nullptr;
+   uint32_t m_playlist = MAX_PLAYLIST_ID + 1;
+   BLURAY_CLIP_INFO* m_clip = nullptr;
+-  //! Hades: the audio and subtitle stream numbers that libbluray last told (its registers PSR1 and
+-  //! PSR2), and whether they could not be given a stream yet because the play item they are of was
+-  //! not known (a menu or a disc that chooses before it starts a playlist). They are given again as
+-  //! soon as the play item is known (ProcessEvent(), BD_EVENT_PLAYITEM).
++  //! Hades: the last PSR1 and PSR2 stream numbers. Resolve a pending number once the
++  //! play item is known. In a direct playlist the player may still have a valid choice
++  //! of its own, in which case the disc's number waits until that track goes away.
+   uint32_t m_audioStreamNumber = 0;
+   uint32_t m_pgStreamNumber = 0;
+   bool m_audioStreamPending = false;
+@@ -495,8 +504,31 @@ protected:
+   int m_userAudioPid = -1;
+   int m_userPgPid = -1;
+   bool m_userPgVisible = false;
++  //! Hades: the languages of those streams, where the clip they were chosen in says them
++  KODI::UTILS::CLanguageTag m_userAudioLanguage;
++  KODI::UTILS::CLanguageTag m_userPgLanguage;
++  //! Hades: only for a direct playlist. Own the values, as a new play item can free the table.
++  std::optional<BLURAY_STREAM_INFO> m_directAudio;
++  std::optional<BLURAY_STREAM_INFO> m_directPg;
++  //! A clip can omit one of the user's tracks. Keep its identity separately so that
++  //! the disc's registers can follow a temporary substitute in the meantime.
++  std::optional<BLURAY_STREAM_INFO> m_missingAudio;
++  std::optional<BLURAY_STREAM_INFO> m_missingPg;
++  static int DirectTrackPid(const std::optional<BLURAY_STREAM_INFO>& choice,
++                            const BLURAY_STREAM_INFO* streams,
++                            int count);
++  void CheckDirectChoices();
+   //! Hades: the number of the stream with this PID in a stream number table (0: not listed)
+   static int StreamNumberOf(int pid, const BLURAY_STREAM_INFO* streams, int count);
++  /*!
++   * \brief Hades: the number of the stream that the player chose, in the play item it is told to
++   * \param language the language of the stream when it was chosen. Where this play item has another
++   *        language under that PID, it is the first stream in the language chosen (0: none)
++   */
++  static int ChosenNumber(int pid,
++                          const KODI::UTILS::CLanguageTag& language,
++                          const BLURAY_STREAM_INFO* streams,
++                          int count);
+   //! Hades: tell the disc the streams the player chose, by their numbers in the stream number table
+   //! of the play item being played (m_eventLock held; m_clip is that play item)
+   void TellUserChoice();
+@@ -581,6 +613,8 @@ protected:
+   } m_hold = HOLD_NONE;
+   //! Units libbluray has failed to read since it last returned data
+   unsigned int m_readErrors = 0;
++  //! Hades: the jumps of the disc's program (m_eventLock held in navigation mode)
++  KODI::VIDEOPLAYER::CBlurayProgramJump m_jump;
+   BD_EVENT m_event;
+ #ifdef HAVE_LIBBLURAY_BDJ
+   struct bd_argb_buffer_s m_argb;
+@@ -645,6 +679,12 @@ protected:
+     static bool IsReaderEvent(uint32_t event);
+     //! Hades: m_event, if any, then the queue, in order (m_eventLock held)
+     void ProcessQueuedEvents();
++    //! Hades: what the players have queued is let go if the program of the disc jumped away from
++    //! it (BlurayProgramJump.h; the thread that plays, m_eventLock held)
++    void LetGoAtJump();
++    //! Hades: pass what the person asks for to the disc, noted for the jump it may make
++    //! \param ask tells the disc, and returns whether it took it
++    bool AskDisc(const std::function<bool()>& ask);
+ 
+     /*!
+      * \brief Read the clip information of a play item of the playlist being played.
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 721696a6e6a84f6a8715c55d9b3f133bf9ea76aa..bea797d9b489ae7b298bbbba0d28d7cabcae55b4 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -142,6 +142,13 @@ constexpr auto EMPTY_PACKET_MAX_SLEEP = 10ms;
+ // sleep 1/N of the run so far, at least 1 ms, so a long read is picked up about 1/N late
+ constexpr int EMPTY_PACKET_SLEEP_DIVISOR = 8;
+ 
++// Hades: a subtitle of a file (or one that an add-on gave), and not of the video
++bool IsSubtitleFile(int source)
++{
++  source = STREAM_SOURCE_MASK(source);
++  return source == STREAM_SOURCE_DEMUX_SUB || source == STREAM_SOURCE_TEXT;
++}
++
+ bool IsKnownLanguage(const CLanguageTag& language)
+ {
+   return !language.IsUndetermined();
+@@ -1714,14 +1721,60 @@ void CVideoPlayer::RetryAudioOutput()
+   m_messenger.Put(std::make_shared<CDVDMsgPlayerSetAudioStream>(index, true));
+ }
+ 
++bool CVideoPlayer::PlaysBlurayMenus() const
++{
++  // asked of the disc, which knows from its opening. The state of the player says it from its first
++  // update on, once the streams of the first playlist are open: that playlist was taken for one opened
++  // directly, and played the tracks of Kodi's preferences instead of those of the disc's program
++  if (!m_pInputStream || !m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))
++    return false;
++  const auto menus = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
++  return menus && menus->GetSupportedMenuType() != MenuType::NONE;
++}
++
++void CVideoPlayer::OpenSubtitleFileOfDisc()
++{
++  // Hades: the disc's program chooses among the disc's subtitles, and knows nothing of a file beside
++  // it. Where Kodi's preferences put a file first, it opens with the first playlist of the disc, and
++  // goes on over the next ones (ReopenSubtitleFileKept()). Once: after it, what the user chooses stands
++  if (!std::exchange(m_subtitleFileOfDiscDue, false) || m_CurrentSubtitle.id >= 0)
++    return;
++
++  // the audio that the disc chose, which opens with its first packet
++  CLanguageTag audio;
++  for (const auto& stream : m_SelectionStreams.Get(StreamType::AUDIO))
++  {
++    const CDemuxStream* track = STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_DEMUX && m_pDemuxer
++                                    ? m_pDemuxer->GetStream(stream.demuxerId, stream.id)
++                                    : nullptr;
++    if (track && track->dvdNavId == m_dvd.iSelectedAudioStream)
++      audio = stream.language;
++  }
++
++  const CVideoSettings settings = m_processInfo->GetVideoSettings();
++  const PredicateSubtitlePriority psp(audio, settings.m_SubtitleStream);
++  const std::vector<SelectionStream> streams = m_SelectionStreams.Get(StreamType::SUBTITLE, psp);
++  if (streams.empty() || !IsSubtitleFile(streams.front().source) ||
++      (settings.m_isDefaultVideoSettings.value_or(true) && !psp.relevant(streams.front())))
++    return;
++
++  const SelectionStream& file = streams.front();
++  if (OpenStream(m_CurrentSubtitle, file.demuxerId, file.id, file.source))
++    SetSubtitleVisibleInternal(settings.m_SubtitleOn);
++}
++
+ void CVideoPlayer::OpenDefaultStreams(bool reset)
+ {
+   // if input stream dictate, we will open later
+   // unless we are loading a bluray playlist directly in which case set now
+-  const bool noBlurayMenu{m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) &&
+-                          m_State.menuType == MenuType::NONE};
++  const bool blurayMenus = PlaysBlurayMenus();
++  const bool noBlurayMenu{m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && !blurayMenus};
+   if (!noBlurayMenu && (m_dvd.iSelectedAudioStream >= 0 || m_dvd.iSelectedSPUStream >= 0))
++  {
++    if (blurayMenus)
++      OpenSubtitleFileOfDisc();
+     return;
++  }
+ 
+   bool valid;
+ 
+@@ -1780,19 +1833,54 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+     m_processInfo->ResetVideoCodecInfo();
+   }
+ 
++  // A direct Blu-ray playlist can acquire a new track order on a reopen or a later
++  // demux update. A saved index follows the original track through both changes.
++  int audioPid = -1;
++  int subtitlePid = -1;
++#if defined(HAVE_LIBBLURAY)
++  if (noBlurayMenu && m_pDemuxer)
++  {
++    std::static_pointer_cast<CDVDInputStreamBluray>(m_pInputStream)
++        ->GetDirectStreamPids(audioPid, subtitlePid);
++    if (m_subtitleFileKept || (m_CurrentSubtitle.id >= 0 &&
++                               STREAM_SOURCE_MASK(m_CurrentSubtitle.source) != STREAM_SOURCE_DEMUX))
++      subtitlePid = -1;
++  }
++#endif
++  const auto trackIndex = [this](StreamType type, int saved, int pid)
++  {
++    if (saved < 0 || pid < 0)
++      return saved;
++    if (pid > 0)
++    {
++      for (const auto& track : m_SelectionStreams.Get(type))
++      {
++        if (STREAM_SOURCE_MASK(track.source) != STREAM_SOURCE_DEMUX)
++          continue;
++        const auto* stream = m_pDemuxer->GetStream(track.demuxerId, track.id);
++        if (stream && stream->dvdNavId == pid)
++          return track.type_index;
++      }
++    }
++    // The track is missing from the clip or not in the demuxer yet. Use normal
++    // preference ranking instead of selecting an unrelated track at its old index.
++    return -1;
++  };
++
+   // open audio stream
+   valid = false;
+   if (!m_playerOptions.videoOnly && !m_audioOutputFailed)
+   {
+-    PredicateAudioFilter af(m_processInfo->GetVideoSettings().m_AudioStream, m_playerOptions.preferStereo);
+-    for (const auto& stream : secondaryLast(m_SelectionStreams.Get(StreamType::AUDIO, af),
+-                                            m_processInfo->GetVideoSettings().m_AudioStream))
++    const int audioIndex =
++        trackIndex(StreamType::AUDIO, m_processInfo->GetVideoSettings().m_AudioStream, audioPid);
++    PredicateAudioFilter af(audioIndex, m_playerOptions.preferStereo);
++    for (const auto& stream : secondaryLast(m_SelectionStreams.Get(StreamType::AUDIO, af), audioIndex))
+     {
+       if(OpenStream(m_CurrentAudio, stream.demuxerId, stream.id, stream.source, reset))
+       {
+         valid = true;
+         // Hades: the variety of the stream chosen, where one is wanted (castellano or latino)
+-        LogLanguageVariety("audio", stream, m_processInfo->GetVideoSettings().m_AudioStream,
++        LogLanguageVariety("audio", stream, audioIndex,
+                            StreamUtils::AudioPreferences::Current().variety);
+         break;
+       }
+@@ -1816,7 +1904,9 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+   // Hades: chosen anew, no stream stands in for another (ReadForcedInAudioLanguage())
+   m_subtitleStandInFor = {};
+   SelectionStream as = m_SelectionStreams.Get(StreamType::AUDIO, GetAudioStream());
+-  PredicateSubtitlePriority psp(as.language, m_processInfo->GetVideoSettings().m_SubtitleStream);
++  const int subtitleIndex = trackIndex(
++      StreamType::SUBTITLE, m_processInfo->GetVideoSettings().m_SubtitleStream, subtitlePid);
++  PredicateSubtitlePriority psp(as.language, subtitleIndex);
+   valid = false;
+   // We need to close CC subtitles to avoid conflicts with external sub stream
+   if (m_CurrentSubtitle.source == STREAM_SOURCE_VIDEOMUX)
+@@ -1839,8 +1929,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+     {
+       valid = true;
+       // Hades: (as for the audio) the variety of the subtitles chosen
+-      LogLanguageVariety("subtitle", stream, m_processInfo->GetVideoSettings().m_SubtitleStream,
+-                         psp.Variety());
++      LogLanguageVariety("subtitle", stream, subtitleIndex, psp.Variety());
+       // default settings: let the predicates control sub visibility
+       // video specific settings: respect the user's choice
+       if (isDefaultVideosettings)
+@@ -2213,12 +2302,12 @@ void CVideoPlayer::TellDiscStreamChoice(
+   if (type == StreamType::AUDIO)
+   {
+     m_dvd.iSelectedAudioStream = stream->dvdNavId;
+-    bluray->SelectAudioStream(stream->dvdNavId);
++    bluray->SelectAudioStream(stream->dvdNavId, stream->language);
+   }
+   else if (type == StreamType::SUBTITLE)
+   {
+     m_dvd.iSelectedSPUStream = stream->dvdNavId;
+-    bluray->SelectSubtitleStream(stream->dvdNavId, visible);
++    bluray->SelectSubtitleStream(stream->dvdNavId, stream->language, visible);
+   }
+ #endif
+ }
+@@ -2373,6 +2462,7 @@ void CVideoPlayer::Prepare()
+   m_titleShift.Forget(); // (Hades)
+   m_titleShiftTold = 0.0; // (Hades)
+   m_subtitleFilePlaced.reset(); // (Hades)
++  m_subtitleFileOfDiscDue = true; // (Hades)
+   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
+   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
+   m_CurrentAudio.dispTime = 0;
+@@ -2911,7 +3001,7 @@ void CVideoPlayer::PlayLoop()
+ 
+       // closing the old streams drops the queue of a player that is not in sync
+       if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) &&
+-          m_State.menuType == MenuType::NATIVE &&
++          m_State.menuType == MenuType::NATIVE && !m_dvd.discJump &&
+           ShouldWaitForSync(std::chrono::steady_clock::now()))
+       {
+         CThread::Sleep(10ms);
+@@ -2925,9 +3015,16 @@ void CVideoPlayer::PlayLoop()
+         CloseDemuxer();
+ 
+         SetCaching(CACHESTATE_DONE);
+-        CLog::Log(LOGINFO, "VideoPlayer: next stream, wait for old streams to be finished");
+-        CloseStream(m_CurrentAudio, true, true); // (Hades: nextFollows)
+-        CloseStream(m_CurrentVideo, true);
++        // Hades: after a jump of the disc's program nothing of the old position is left to show,
++        // and a wait for the players could wait for a drain that their flush takes with it
++        const bool jumped = std::exchange(m_dvd.discJump, false);
++        CLog::Log(LOGINFO, "VideoPlayer: next stream, {}",
++                  jumped ? "the disc jumped: the old streams are closed at once"
++                         : "wait for old streams to be finished");
++        CloseStream(m_CurrentAudio, !jumped, true); // (Hades: nextFollows)
++        CloseStream(m_CurrentVideo, !jumped);
++        if (jumped)
++          m_renderManager.DiscardBuffer();
+ 
+         m_syncStartPtsWait.reset();
+         m_CurrentAudio.Clear();
+@@ -2935,10 +3032,12 @@ void CVideoPlayer::PlayLoop()
+         // Hades: a subtitle file shown over a Blu-ray is the disc's, not this stream's: it is shown
+         // again once the next stream has opened (ReopenSubtitleFileKept()). Cleared alone, the disc's
+         // own subtitle took its place there (IsBetterStream() gives way to it while none is
+-        // current), and after a join of play items that is not seamless no subtitle showed at all
++        // current), and after a join of play items that is not seamless no subtitle showed at all.
++        // The same for a file of text (.srt, .ass): its reader stays open, and showed on only where
++        // the disc had no subtitle chosen
+         m_subtitleFileKept.reset();
+         if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && m_CurrentSubtitle.id >= 0 &&
+-            STREAM_SOURCE_MASK(m_CurrentSubtitle.source) == STREAM_SOURCE_DEMUX_SUB)
++            IsSubtitleFile(m_CurrentSubtitle.source))
+           m_subtitleFileKept = SSubtitleFileKept{m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id,
+                                                  m_CurrentSubtitle.source};
+         m_CurrentSubtitle.Clear();
+@@ -5188,7 +5287,12 @@ void CVideoPlayer::OnExit()
+     CLog::Log(LOGINFO, "VideoPlayer: eof, waiting for queues to empty");
+ 
+   CFileItem fileItem(m_item);
+-  const bool played{UpdateClosingItem(fileItem, m_bCloseRequest)};
++  // A disc menu can turn a stop into a normal end. Give it only the
++  // request already received, so it cannot clear a later stop.
++  bool closed{m_bCloseRequest.exchange(false)};
++  const bool played{UpdateClosingItem(fileItem, closed)};
++  if (closed)
++    m_bCloseRequest = true;
+ 
+   CloseStream(m_CurrentAudio, !m_bAbortRequest);
+   // Hades: whether the file has a video stream, for the wait for its last pictures below
+@@ -5760,6 +5864,11 @@ void CVideoPlayer::HandleMessages()
+           m_SelectionStreams.Get(StreamType::AUDIO, voidRetry ? -1 : pMsg2->GetStreamId());
+       if(st.source != STREAM_SOURCE_NONE)
+       {
++#if defined(HAVE_LIBBLURAY)
++        if (!retry && m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))
++          std::static_pointer_cast<CDVDInputStreamBluray>(m_pInputStream)
++              ->ForgetMissingTrack(BLURAY_AUDIO_STREAM);
++#endif
+         if(st.source == STREAM_SOURCE_NAV && m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+         {
+           std::shared_ptr<CDVDInputStreamNavigator> pStream = std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
+@@ -5864,6 +5973,11 @@ void CVideoPlayer::HandleMessages()
+       SelectionStream& st = m_SelectionStreams.Get(StreamType::SUBTITLE, index);
+       if(st.source != STREAM_SOURCE_NONE)
+       {
++#if defined(HAVE_LIBBLURAY)
++        if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))
++          std::static_pointer_cast<CDVDInputStreamBluray>(m_pInputStream)
++              ->ForgetMissingTrack(BLURAY_PG_TEXTST_STREAM);
++#endif
+         if(st.source == STREAM_SOURCE_NAV && m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+         {
+           std::shared_ptr<CDVDInputStreamNavigator> pStream = std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream);
+@@ -7952,8 +8066,7 @@ bool CVideoPlayer::OpenSubtitleStream(const CDVDStreamInfo& hint)
+ bool CVideoPlayer::ShowForcedOnly()
+ {
+   // (a DVD's navigator and a Blu-ray's menus choose the subtitles themselves, by the disc's program)
+-  if (!m_pInputStream || m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) ||
+-      (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && m_State.menuType != MenuType::NONE))
++  if (!m_pInputStream || m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) || PlaysBlurayMenus())
+     return false;
+   const CVideoSettings vs = m_processInfo->GetVideoSettings();
+   if (!vs.m_SubtitleOn || !vs.m_isDefaultVideoSettings.value_or(true))
+@@ -8015,8 +8128,7 @@ void CVideoPlayer::AdaptForcedSubtitles()
+ bool CVideoPlayer::ReadForcedInAudioLanguage(const SelectionStream& chosen)
+ {
+   // a DVD's navigator and a Blu-ray's menus choose the subtitles themselves, by the disc's program
+-  if (!m_pInputStream || m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) ||
+-      (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && m_State.menuType != MenuType::NONE))
++  if (!m_pInputStream || m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD) || PlaysBlurayMenus())
+     return false;
+ 
+   const SelectionStream as{m_SelectionStreams.Get(StreamType::AUDIO, GetAudioStream())};
+@@ -8511,6 +8623,22 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+       else
+         m_VideoPlayerSubtitle->Flush();
+       break;
++    case BD_EVENT_SEEK:
++      // Hades: the program of the disc jumped (BlurayProgramJump.h). This is inside a read of the
++      // demuxer or right before it is closed, so the players alone are flushed: a GENERAL_FLUSH
++      // would be handled once the old streams had played out. The subtitles of the old position go
++      // too, the menu of the disc stays.
++      if (m_CurrentAudio.id < 0 && m_CurrentVideo.id < 0)
++        break;
++      CLog::Log(LOGDEBUG, "CVideoPlayer::OnDiscNavResult - the disc jumped: what was queued goes");
++      ReleaseAllBdjPresented();
++      m_VideoPlayerAudio->Flush(false);
++      m_VideoPlayerVideo->Flush(false);
++      m_overlayContainer.ClearSubtitles();
++      if (m_discPip)
++        m_discPip->Flush();
++      m_dvd.discJump = true;
++      break;
+     case BD_EVENT_AUDIO_STREAM:
+       m_dvd.iSelectedAudioStream = *static_cast<int*>(pData);
+       break;
+@@ -8524,8 +8652,7 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+       // Hades: the disc says whether its own subtitles show (at every playlist start, and when its
+       // menu or application sets it). An external subtitle (a file, or one an add-on gave) is not
+       // the disc's: it stays as the user set it
+-      const int source = STREAM_SOURCE_MASK(m_CurrentSubtitle.source);
+-      if (source == STREAM_SOURCE_DEMUX_SUB || source == STREAM_SOURCE_TEXT)
++      if (IsSubtitleFile(m_CurrentSubtitle.source))
+       {
+         CLog::Log(LOGINFO,
+                   "CVideoPlayer::OnDiscNavResult - the disc turns its subtitles {}: not applied to "
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 16e19ff5f3d07f39bd4917798b194d23ff75d34b..aa31d31b2d251ae59bff7e34363f796b2894b378 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -699,6 +699,9 @@ protected:
+   //! Hades: a Blu-ray playlist played directly: the streams OpenDefaultStreams() opened, as above
+   void TellDiscDefaultStreams();
+   void ReopenSubtitleFileKept();
++  //! Hades: a Blu-ray played through its menus, and not one title of it opened directly
++  bool PlaysBlurayMenus() const;
++  void OpenSubtitleFileOfDisc();
+ 
+   bool OpenInputStream();
+   bool OpenDemuxStream();
+@@ -835,7 +838,7 @@ protected:
+   CPlayerOptions m_playerOptions;
+   bool m_bAbortRequest;
+   bool m_error;
+-  bool m_bCloseRequest;
++  std::atomic<bool> m_bCloseRequest{false};
+ 
+   ECacheState  m_caching;
+   XbmcThreads::EndTime<> m_cachingTimer;
+@@ -988,6 +991,7 @@ protected:
+     int source;
+   };
+   std::optional<SSubtitleFileKept> m_subtitleFileKept;
++  bool m_subtitleFileOfDiscDue{false}; //!< Hades: OpenSubtitleFileOfDisc() has not looked yet
+   std::unique_ptr<CDVDDemuxCC> m_pCCDemuxer;
+ 
+   CRenderManager m_renderManager;
+@@ -1003,10 +1007,13 @@ protected:
+       iDVDStillTime = std::chrono::milliseconds::zero();
+       iDVDStillStartTime = {};
+       syncClock = false;
++      discJump = false;
+     }
+ 
+     int state;                // current dvdstate
+     bool syncClock;
++    //! Hades: what the players had queued was let go at a jump of the disc's program
++    bool discJump;
+     std::chrono::milliseconds
+         iDVDStillTime; // total time in ticks we should display the still before continuing
+     std::chrono::time_point<std::chrono::steady_clock>
+diff --git a/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+index 6964a8a2a6be582f1bfb9ce0985472fbbb22b18b..6e49408d54f66213a2d2c3536e7f5e3a214b8bac 100644
+--- a/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/test/TestDVDInputStreamBluray.cpp
+@@ -100,6 +100,29 @@ public:
+ 
+ TestDiscPlayer discPlayer;
+ 
++// The effective choices are the tracks told to the disc. No libbluray handle is needed.
++class DirectTracks : public CDVDInputStreamBluray
++{
++public:
++  DirectTracks() : CDVDInputStreamBluray(&discPlayer, CFileItem{DISC_PATH, false}) {}
++  ~DirectTracks() override { m_clip = nullptr; }
++
++  void Play(BLURAY_CLIP_INFO& clip)
++  {
++    m_clip = &clip;
++    CheckDirectChoices();
++  }
++
++  void Chose(int index, bool visible)
++  {
++    m_directAudio = m_clip->audio_streams[index];
++    m_directPg = m_clip->pg_streams[index];
++    m_userPgVisible = visible;
++  }
++
++  bool HoldsRegisters() const { return m_directAudio.has_value() || m_directPg.has_value(); }
++};
++
+ // A Blu-ray played through its menu, starting at a two hour playlist of an HDMV or BD-J title,
+ // given libbluray's events directly
+ class TestMenuStream : public CDVDInputStreamBluray
+@@ -163,6 +186,66 @@ private:
+ };
+ } // namespace
+ 
++TEST(TestDVDInputStreamBluray, ATemporaryTrackDoesNotReplaceTheUsersChoice)
++{
++  BLURAY_STREAM_INFO audio[2]{};
++  BLURAY_STREAM_INFO pg[2]{};
++  audio[0].pid = 0x1101;
++  audio[1].pid = 0x1100;
++  pg[0].pid = 0x1201;
++  pg[1].pid = 0x1200;
++  BLURAY_CLIP_INFO clip{};
++  clip.audio_streams = audio;
++  clip.pg_streams = pg;
++  clip.audio_stream_count = clip.pg_stream_count = 2;
++  DirectTracks stream;
++  stream.Play(clip);
++  stream.Chose(1, true);
++
++  int sound, text;
++  clip.audio_stream_count = clip.pg_stream_count = 1;
++  stream.Play(clip);
++  EXPECT_FALSE(stream.HoldsRegisters());
++  stream.Chose(0, true);
++  stream.GetDirectStreamPids(sound, text);
++  EXPECT_EQ(sound, 0);
++  EXPECT_EQ(text, 0);
++
++  // Reusing a PID does not restore the original track.
++  clip.audio_stream_count = clip.pg_stream_count = 2;
++  audio[1].coding_type = 1;
++  pg[1].lang[0] = 's';
++  stream.Play(clip);
++  stream.GetDirectStreamPids(sound, text);
++  EXPECT_EQ(sound, 0);
++  EXPECT_EQ(text, 0);
++
++  audio[1].coding_type = pg[1].lang[0] = 0;
++  stream.Play(clip);
++  stream.GetDirectStreamPids(sound, text);
++  EXPECT_EQ(sound, 0x1100);
++  EXPECT_EQ(text, 0x1200);
++  stream.ForgetMissingTrack(BLURAY_AUDIO_STREAM);
++  stream.GetDirectStreamPids(sound, text);
++  EXPECT_EQ(sound, 0x1101);
++  EXPECT_EQ(text, 0x1200);
++  stream.ForgetMissingTrack(BLURAY_PG_TEXTST_STREAM);
++  stream.GetDirectStreamPids(sound, text);
++  EXPECT_EQ(text, 0x1201);
++
++  // Reading a hidden substitute for forced captions leaves no saved PG choice.
++  stream.Chose(1, false);
++  stream.GetDirectStreamPids(sound, text);
++  EXPECT_EQ(text, -1);
++  clip.audio_stream_count = clip.pg_stream_count = 1;
++  stream.Play(clip);
++  clip.audio_stream_count = clip.pg_stream_count = 2;
++  stream.Play(clip);
++  stream.GetDirectStreamPids(sound, text);
++  EXPECT_EQ(sound, 0x1100);
++  EXPECT_EQ(text, -1);
++}
++
+ TEST(TestDVDInputStreamBluray, StreamTheStreamNumberTableDoesNotListIsNotPresented)
+ {
+   // The clip of a seamless branching disc carries the audio and subtitles of both cuts
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index b31e272831c6508aa63ebdbf77353b8c7b224eb0..626ea6de3969f529beb8d0176067ed6e730a8401 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -134,7 +134,7 @@ private:
+   /* Hades: a pause fades the streams out (SetSpeed(), SoftStop()): until they are paused, the
+      thread feeds them as at normal speed, so that the fade has the sound that it fades */
+   std::atomic<bool> m_fadingToPause{false};
+-  bool m_isPlaying = false;
++  std::atomic<bool> m_isPlaying{false};
+   bool m_isPaused = false;
+   std::atomic<bool> m_isFinished{false}; /* if there are no more songs in the queue */
+   bool m_fullScreen;
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
+index 04bcc0f8ac0d9409f2c5df14d52d8eb548502c73..0e31f575fda40fda54b43f6acc35416ce064b32d 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
+@@ -4458,7 +4458,8 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
+             item.GetVideoContentType() == VideoDbContentType::TVSHOWS)
+           sourceItems.Sort(SortBy::TIME, SortOrder::DESCENDING);
+ 
+-        if (!forPlayback)
++        // The first list can offer navigation. A folder opens just its titles.
++        if (!forPlayback || selectedItem.IsFolder())
+         {
+           for (int i = sourceItems.Size() - 1; i >= 0; --i)
+           {
+@@ -4467,6 +4468,9 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
+           }
+         }
+ 
++        if (sourceItems.IsEmpty())
++          return false;
++
+         LabelUsedPlaylists(sourceItems, usedPlaylists);
+ 
+         if (!CGUIDialogSimpleMenu::ShowPlaylistSelection(item, selectedItem, sourceItems,
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.h b/xbmc/filesystem/DiscDirectoryHelper.h
+index 6565c7c7e3dc8d8618ccd54d261b7c2f62d9f33f..adb2f7d48db44891802796675a32fa191d962042 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.h
++++ b/xbmc/filesystem/DiscDirectoryHelper.h
+@@ -421,7 +421,7 @@ public:
+    * \brief Either shows simple menu to select playlist, chooses main feature (movie/episode) playlists or returns if disc menu will be used later.
+    * \param item FileItem containing details of desired movie/episode.
+    * \param playback Determines if the simple dialog should be shown or the main title selected (if possible).
+-   * \param forPlayback false where the playlist is chosen to be stored, so the disc menu is not offered.
++   * \param forPlayback Offer disc navigation on the first page for internal playback only.
+    * \return true if a playlist was selected or if the disc menu will be used later, false if the user cancelled.
+    */
+   static bool GetOrShowPlaylistSelection(const CFileItem& item,
+diff --git a/xbmc/utils/SaveFileStateJob.cpp b/xbmc/utils/SaveFileStateJob.cpp
+index 9fc9cf2e50516d762089b7f8c3ba6512331bd1aa..a297131a1497f482d7d4a7b04356521e7884f7c4 100644
+--- a/xbmc/utils/SaveFileStateJob.cpp
++++ b/xbmc/utils/SaveFileStateJob.cpp
+@@ -31,6 +31,7 @@
+ #include "video/VideoDatabase.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoManagerTypes.h"
++#include "video/VideoUtils.h"
+ 
+ using namespace KODI;
+ using namespace KODI::VIDEO;
+@@ -83,6 +84,12 @@ void LogPlayedHdr(const KODI::UTILS::LIBRARYHDR::Decision& d,
+ 
+ std::string CSaveFileState::ProgressTrackingFileOf(const CFileItem& item)
+ {
++  // Stopping in navigation must leave the movie's bookmark and play count alone.
++  if (URIUtils::IsBlurayMenuPath(item.GetDynPath()) ||
++      (item.GetProperty("new_playlist_path").asBoolean(false) &&
++       !KODI::VIDEO::UTILS::IsDiscPlaylistPath(item.GetDynPath())))
++    return {};
++
+   // A disc in a drive is known by its label and serial, which playback reads its state back by
+   if (item.HasVideoInfoTag() &&
+       item.GetVideoInfoTag()->m_strFileNameAndPath.starts_with("removable://"))
+@@ -107,6 +114,8 @@ std::string CSaveFileState::ProgressTrackingFileOf(const CFileItem& item)
+         URIUtils::IsBlurayPath(item.GetPath()))
+       progressTrackingFile = original;
+   }
++  if (progressTrackingFile != item.GetDynPath() && URIUtils::IsBlurayMenuPath(progressTrackingFile))
++    return {};
+   return progressTrackingFile;
+ }
+ 
+@@ -173,21 +182,22 @@ void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
+         const CVideoInfoTag* tag{item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr};
+ 
+         const bool updateNeeded{
+-            [&item, &tag]
++            [&item, &tag, &progressTrackingFile]
+             {
+               if (!tag || tag->m_iFileId < 0)
+                 return false; // No tag or file to update
+               if (tag->m_iDbId < 0 && item.GetVideoContentType() != VideoDbContentType::UNKNOWN)
+                 return false; // No video db item to update
+-              if (URIUtils::IsBlurayPath(item.GetDynPath()) &&
+-                  !URIUtils::IsStack(tag->m_strFileNameAndPath) &&
+-                  tag->m_strFileNameAndPath != item.GetDynPath())
+-                return true; // Bluray path to update
+-              if (item.GetProperty("new_playlist_path").asBoolean(false))
+-                return true; // Bluray playlist chosen by the user, or main title of a disc
+               if (item.GetProperty("new_stack_path").asBoolean(false))
+-                return true; // Stack path to update
+-              return false;
++                return URIUtils::IsStack(progressTrackingFile);
++              // A retry flag cannot turn a navigation URL or a single stack part into the
++              // library file. Check the actual destination of SetFileForMedia.
++              if (URIUtils::IsStack(tag->m_strFileNameAndPath) ||
++                  progressTrackingFile != item.GetDynPath() ||
++                  !KODI::VIDEO::UTILS::IsDiscPlaylistPath(progressTrackingFile))
++                return false;
++              return tag->m_strFileNameAndPath != progressTrackingFile ||
++                     item.GetProperty("new_playlist_path").asBoolean(false);
+             }()};
+ 
+         // Hades: what the playback found of the HDR of its video (CVideoPlayer::OnExit())
+@@ -291,25 +301,28 @@ void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
+           }
+         }
+ 
++        bool detailsSaved{true};
+         if (item.HasVideoInfoTag() && item.GetVideoInfoTag()->HasStreamDetails() &&
+             !item.IsLiveTV())
+         {
+-          CFileItem dbItem(item);
+-
+-          // Check whether the item's db streamdetails need updating
+-          bool store = !videodatabase.GetStreamDetails(dbItem) ||
+-                       (dbItem.GetVideoInfoTag()->m_streamDetails !=
+-                            item.GetVideoInfoTag()->m_streamDetails &&
+-                        dbItem.GetVideoInfoTag()->m_streamDetails.ShouldUpdateWithNewDetails(
+-                            item.GetVideoInfoTag()->m_streamDetails));
++          // The old file ID still belongs to the disc. Consult the chosen playlist before
++          // replacing it. A stack, in contrast, accumulates the durations of its parts.
++          const bool playlistMove{updateNeeded && !URIUtils::IsStack(progressTrackingFile)};
++          CFileItem dbItem{playlistMove ? CFileItem{progressTrackingFile, false} : item};
++          const bool known{videodatabase.GetStreamDetails(dbItem)};
++          auto& incoming = item.GetVideoInfoTag()->m_streamDetails;
++          const auto& stored = dbItem.GetVideoInfoTag()->m_streamDetails;
++          if (playlistMove && known && dbItem.GetVideoInfoTag()->m_iFileId != tag->m_iFileId)
++            incoming = stored;
++
++          bool store = !known || (stored != incoming && stored.ShouldUpdateWithNewDetails(incoming));
+ 
+           // Hades: the details that are stored, or that the library has, say what the playback
+           // found of the HDR of the video where it adds to them (PlayedVideoHdr.h), and nothing
+           // else of them changes
+           if (played)
+           {
+-            CStreamDetails details{store ? item.GetVideoInfoTag()->m_streamDetails
+-                                         : dbItem.GetVideoInfoTag()->m_streamDetails};
++            CStreamDetails details{store ? incoming : stored};
+             const KODI::UTILS::LIBRARYHDR::Decision d{KODI::VIDEO::PLAYEDHDR::Refine(
+                 details, *played, DetailsOfPlayedFile(progressTrackingFile))};
+             LogPlayedHdr(d, *played);
+@@ -324,18 +337,24 @@ void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
+           {
+             videodatabase.BeginTransaction();
+ 
+-            if (videodatabase.SetStreamDetailsForFile(item.GetVideoInfoTag()->m_streamDetails,
+-                                                      progressTrackingFile))
+-            {
+-              videodatabase.CommitTransaction();
++            detailsSaved = videodatabase.SetStreamDetailsForFile(incoming, progressTrackingFile) &&
++                           videodatabase.CommitTransaction();
++            if (detailsSaved)
+               updateListing = true;
+-            }
+             else
+-            {
+               videodatabase.RollbackTransaction();
+-            }
+           }
+         }
++        else if (updateNeeded && !URIUtils::IsStack(progressTrackingFile) &&
++                 item.GetProperty("update_stream_details").asBoolean(false))
++        {
++          // Neither playback nor the disc supplied streams. Moving a movie to a bare
++          // playlist would carry the previous title's streams across with it.
++          CStreamDetails known;
++          detailsSaved = videodatabase.GetStreamDetails(progressTrackingFile, known);
++          if (detailsSaved)
++            item.GetVideoInfoTag()->m_streamDetails = known;
++        }
+ 
+         // An asset played from its own row (eg. an extra) is identified by its file
+         std::string mediaType{tag ? tag->m_type : MediaTypeNone};
+@@ -357,6 +376,12 @@ void CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
+                      "{} {} stays on file {}, as its resume point could not be saved to {}",
+                      tag->m_type, tag->m_iDbId, tag->m_iFileId, redactPath);
+         }
++        else if (updateNeeded && !detailsSaved)
++        {
++          // In particular, an episode may lose the only copy of its NFO details on a move.
++          CLog::LogF(LOGWARNING, "Keeping file {} without verified streams for {}",
++                     tag->m_iFileId, redactPath);
++        }
+         else if (updateNeeded)
+         {
+           videodatabase.BeginTransaction();
+diff --git a/xbmc/video/VideoUtils.cpp b/xbmc/video/VideoUtils.cpp
+index dafbbae18f885f5de87b8a8f1664e562e3a219ad..bfcf2c0cadaeffa3f0849a610614a89458ddea56 100644
+--- a/xbmc/video/VideoUtils.cpp
++++ b/xbmc/video/VideoUtils.cpp
+@@ -15,6 +15,7 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
++#include "cores/playercorefactory/PlayerCoreFactory.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+ #include "filesystem/StackDirectory.h"
+@@ -45,6 +46,7 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <ranges>
++#include <string_view>
+ #include <vector>
+ 
+ namespace KODI::VIDEO::UTILS
+@@ -645,6 +647,71 @@ std::string FindEditionInName(const std::string& name, const std::vector<std::st
+   return match;
+ }
+ 
++bool IsDiscPlaylistPath(const std::string& path)
++{
++  if (!URIUtils::IsBlurayPath(path))
++    return false;
++
++  // Check the file inside the disc. The host and query can themselves contain paths.
++  const CURL url{path};
++  const std::string_view file{url.GetFileName()};
++  constexpr std::string_view folder{"BDMV/PLAYLIST/"};
++  constexpr std::string_view extension{".mpls"};
++  constexpr size_t digits{5};
++  return !url.GetHostName().empty() && file.size() == folder.size() + digits + extension.size() &&
++         StringUtils::EqualsNoCase(file.substr(0, folder.size()), folder) &&
++         StringUtils::EqualsNoCase(file.substr(folder.size() + digits), extension) &&
++         std::ranges::all_of(file.substr(folder.size(), digits), StringUtils::isasciidigit);
++}
++
++void PrepareDiscMenu(CFileItem& item)
++{
++  if (!URIUtils::IsBlurayMenuPath(item.GetDynPath()) || !item.HasVideoInfoTag())
++    return;
++
++  auto& streams = item.GetVideoInfoTag()->m_streamDetails;
++  const auto source{streams.GetSources()};
++  if (source == CStreamDetail::NFO)
++    return;
++
++  // The aggregate is the highest source. A legacy row can hide an NFO on a different track.
++  if (source == CStreamDetail::LEGACY)
++  {
++    for (auto kind : {CStreamDetail::VIDEO, CStreamDetail::AUDIO, CStreamDetail::SUBTITLE})
++    {
++      for (int i = streams.GetStreamCount(kind); i > 0; --i)
++      {
++        if (streams.GetSource(kind, i) == CStreamDetail::NFO)
++          return;
++      }
++    }
++  }
++
++  // The library's current playlist need not be the one the viewer picks in the menu.
++  streams.Reset();
++}
++
++std::string DiscMenuPlayer(const CFileItem& item, const std::string& player)
++{
++  const auto& factory = CServiceBroker::GetPlayerCoreFactory();
++  if (!player.empty())
++    return factory.GetPlayerType(player) == "video" ? player : std::string{};
++
++  if (factory.GetPlayerType(factory.GetDefaultPlayer(item)) != "video")
++    return {};
++
++  // A profile can route the disc and its menu to different players. Test the item that
++  // would be opened and return the player itself so the choice cannot change on the way.
++  CFileItem menu{item};
++  menu.SetDynPath(URIUtils::GetBlurayMenuPath(item.GetDynPath()));
++  if (!URIUtils::IsBlurayMenuPath(menu.GetDynPath()))
++    return {};
++
++  PrepareDiscMenu(menu);
++  const auto candidate = factory.GetDefaultPlayer(menu);
++  return factory.GetPlayerType(candidate) == "video" ? candidate : std::string{};
++}
++
+ bool CanSaveDiscPlaylist(const CFileItem& item)
+ {
+   if (!item.HasVideoInfoTag())
+@@ -661,17 +728,22 @@ bool CanSaveDiscPlaylist(const CFileItem& item)
+          tag->m_iFileId > 0;
+ }
+ 
+-int SaveDiscPlaylistToLibrary(const CFileItem& item, CVideoDatabase& db)
++namespace
+ {
+-  return SaveDiscPlaylistToLibrary(item, item.GetVideoContentType(),
+-                                   item.GetVideoInfoTag()->m_iDbId, db);
+-}
+-
+-int SaveDiscPlaylistToLibrary(const CFileItem& item,
+-                              VideoDbContentType type,
+-                              int mediaId,
+-                              CVideoDatabase& db)
++int StoreDiscPlaylist(const CFileItem& item,
++                      VideoDbContentType type,
++                      int mediaId,
++                      CVideoDatabase& db,
++                      CStreamDetails& shared)
+ {
++  if (!item.HasVideoInfoTag() || !IsDiscPlaylistPath(item.GetDynPath()))
++    return -1;
++
++  // A multi-episode playlist can be shared. Its streams belong to all the episodes,
++  // so another episode's NFO must not replace them.
++  if (type == VideoDbContentType::EPISODES)
++    db.GetStreamDetails(item.GetDynPath(), shared);
++
+   const CVideoInfoTag* tag{item.GetVideoInfoTag()};
+   const int idFile{db.SetFileForMedia(item.GetDynPath(), type, mediaId,
+                                       CVideoDatabase::FileRecord{.m_idFile = tag->m_iFileId,
+@@ -684,14 +756,36 @@ int SaveDiscPlaylistToLibrary(const CFileItem& item,
+     return -1;
+   }
+ 
+-  if (!db.SetStreamDetailsForFileId(tag->m_streamDetails, idFile))
++  if (!shared.HasItems() && !db.SetStreamDetailsForFileId(tag->m_streamDetails, idFile))
+     return -1;
+ 
+   return idFile;
+ }
++} // namespace
++
++int SaveDiscPlaylistToLibrary(const CFileItem& item, CVideoDatabase& db)
++{
++  if (!item.HasVideoInfoTag())
++    return -1;
++
++  return SaveDiscPlaylistToLibrary(item, item.GetVideoContentType(),
++                                   item.GetVideoInfoTag()->m_iDbId, db);
++}
++
++int SaveDiscPlaylistToLibrary(const CFileItem& item,
++                              VideoDbContentType type,
++                              int mediaId,
++                              CVideoDatabase& db)
++{
++  CStreamDetails shared;
++  return StoreDiscPlaylist(item, type, mediaId, db, shared);
++}
+ 
+ bool SaveDiscPlaylist(CFileItem& item)
+ {
++  if (!item.HasVideoInfoTag())
++    return false;
++
+   CVideoDatabase db;
+   if (!db.Open())
+   {
+@@ -703,7 +797,9 @@ bool SaveDiscPlaylist(CFileItem& item)
+   db.SetAskServersForDates(false);
+ 
+   db.BeginTransaction();
+-  const int idFile{SaveDiscPlaylistToLibrary(item, db)};
++  CStreamDetails shared;
++  const int idFile{StoreDiscPlaylist(item, item.GetVideoContentType(),
++                                     item.GetVideoInfoTag()->m_iDbId, db, shared)};
+   if (idFile < 0)
+   {
+     db.RollbackTransaction();
+@@ -721,13 +817,15 @@ bool SaveDiscPlaylist(CFileItem& item)
+   CVideoDatabase::AnnounceUpdate(item.GetVideoInfoTag()->m_type, item.GetVideoInfoTag()->m_iDbId);
+ 
+   item.GetVideoInfoTag()->m_iFileId = idFile;
++  if (shared.HasItems())
++    item.GetVideoInfoTag()->m_streamDetails = shared;
+   return true;
+ }
+ 
+ bool FlagMainTitleToSave(CFileItem& item, const std::string& pathBeforePick)
+ {
+   // An item already stored as a playlist keeps it, as the user may have chosen it
+-  if (URIUtils::IsBlurayPath(pathBeforePick) || !URIUtils::IsBlurayPath(item.GetDynPath()) ||
++  if (URIUtils::IsBlurayPath(pathBeforePick) || !IsDiscPlaylistPath(item.GetDynPath()) ||
+       !CanSaveDiscPlaylist(item))
+     return false;
+ 
+diff --git a/xbmc/video/VideoUtils.h b/xbmc/video/VideoUtils.h
+index 41de74ed5185a9c78b1842b0abb40055d198ef67..d74fd85e3b5eabfb622a17a3b07e491d11fe0909 100644
+--- a/xbmc/video/VideoUtils.h
++++ b/xbmc/video/VideoUtils.h
+@@ -191,6 +191,15 @@ std::string NormaliseEditionName(const std::string& name);
+  */
+ std::string FindEditionInName(const std::string& name, const std::vector<std::string>& editions);
+ 
++//! A concrete Blu-ray playlist that can identify a library file. Does not open the disc.
++bool IsDiscPlaylistPath(const std::string& path);
++
++//! Name of the internal player that will open this menu, or empty if it cannot be offered.
++std::string DiscMenuPlayer(const CFileItem& item, const std::string& player);
++
++//! Let the player collect the title's streams after disc navigation. Keep explicit NFO data.
++void PrepareDiscMenu(CFileItem& item);
++
+ /*!
+  \brief Whether the playlist chosen for an item can be saved to the library, ie. there is a library
+  record to point at it and the profile is allowed to change it.
+diff --git a/xbmc/video/guilib/VideoGUIUtils.cpp b/xbmc/video/guilib/VideoGUIUtils.cpp
+index 8317977a7bcb25edeb491b0608c10087d98b5e1d..eef72cf285b4d46e9b2c8d27231fef2444f7574c 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.cpp
++++ b/xbmc/video/guilib/VideoGUIUtils.cpp
+@@ -740,22 +740,31 @@ std::string GetResumeString(int64_t startOffset, unsigned int partNumber)
+   return resumeString;
+ }
+ 
+-bool ChooseDiscPlaylist(CFileItem& item)
++bool ChooseDiscPlaylist(CFileItem& item, bool offerMenu)
+ {
+-  item.SetProperty("force_playlist_selection", true);
+-
++  CFileItem request{item};
++  request.SetProperty("force_playlist_selection", true);
+   CFileItemList items;
+-  const bool chosen{XFILE::CDiscDirectoryHelper::GetOrShowPlaylistSelection(
+-                        item, items, XFILE::MenuDecision::SHOW_SIMPLE_MENU,
+-                        /* forPlayback */ false) &&
+-                    !items.IsEmpty()};
+-  if (chosen)
+-    item = *items[0];
++  if (!XFILE::CDiscDirectoryHelper::GetOrShowPlaylistSelection(
++          request, items, XFILE::MenuDecision::SHOW_SIMPLE_MENU, offerMenu) ||
++      items.IsEmpty())
++    return false;
+ 
+-  // The flag is copied, so clear it as choice made
+-  item.ClearProperty("force_playlist_selection");
++  const auto& path = items[0]->GetDynPath();
++  if (URIUtils::IsBlurayMenuPath(path))
++  {
++    if (!offerMenu)
++      return false;
+ 
+-  return chosen;
++    // Leave the title and file ID intact while navigating.
++    item.SetDynPath(path);
++  }
++  else
++  {
++    item = *items[0];
++    item.ClearProperty("force_playlist_selection");
++  }
++  return true;
+ }
+ 
+ void NotifyItemPathChanged(const CFileItem& item, const std::string& oldPath, int oldFileId)
+diff --git a/xbmc/video/guilib/VideoGUIUtils.h b/xbmc/video/guilib/VideoGUIUtils.h
+index 6d9c7ab6b117f4c1eab80dfd245b80db3355073e..1dfe932a0249ee14096189e1fc69f05c19e93fe4 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.h
++++ b/xbmc/video/guilib/VideoGUIUtils.h
+@@ -87,11 +87,12 @@ std::string GetResumeString(int64_t startOffset, unsigned int partNumber);
+ /*!
+  \brief Prompt the user to choose a playlist from a disc, using the simple menu. The item can be a
+  disc image, a BDMV folder or an already resolved bluray:// playlist, in which case a different
+- playlist can be picked. The choice is to be stored, so the disc's menu is not offered.
+- \param item [in,out] The disc item, pointed at the chosen playlist on success
+- \return True if a playlist was chosen, false if the user cancelled or none could be offered
++ playlist can be picked. Navigation changes only the dynamic path.
++ \param item [in,out] The disc item, unchanged on cancellation
++ \param offerMenu [in] Allow navigation for immediate playback in the internal video player
++ \return Whether the user made a choice
+  */
+-bool ChooseDiscPlaylist(CFileItem& item);
++bool ChooseDiscPlaylist(CFileItem& item, bool offerMenu = false);
+ 
+ /*!
+  \brief Tell any open window and playlist that an item's path has changed, so that they update the
+diff --git a/xbmc/video/test/TestStacks.cpp b/xbmc/video/test/TestStacks.cpp
+index afbb2d570c81d7c40e0872ed8faa2776a0998fb9..3d1e5ef63fee6df2a6991b519cf0cf204e08e7ba 100644
+--- a/xbmc/video/test/TestStacks.cpp
++++ b/xbmc/video/test/TestStacks.cpp
+@@ -171,6 +171,33 @@ TEST_F(TestStacks, TestStackPartToPlayIsVideo)
+   EXPECT_TRUE(part.HasVideoInfoTag());
+ }
+ 
++TEST_F(TestStacks, ADiscMenuCannotReplaceAStackPart)
++{
++  const std::string first{"/TestStacks/Film cd1.iso"};
++  const std::string second{"/TestStacks/Film cd2.iso"};
++  const CFileItem movie{"stack://" + first + " , " + second, false};
++  CApplicationStackHelper stack;
++  ASSERT_TRUE(stack.InitializeStack(movie));
++  CFileItem part{first, false};
++  part.SetDynPath(URIUtils::GetBlurayMenuPath(first));
++  stack.SetStackPartPath(part);
++  EXPECT_EQ(movie.GetDynPath(), stack.GetStackDynPath());
++  EXPECT_TRUE(stack.GetOldStackDynPath().empty());
++
++  part.SetDynPath(URIUtils::GetBlurayPlaylistPath(first, 800));
++  ASSERT_TRUE(stack.IsInStack(part));
++  stack.SetStackPartPath(part);
++  EXPECT_EQ("stack://" + part.GetDynPath() + " , " + second, stack.GetStackDynPath());
++  EXPECT_EQ(movie.GetDynPath(), stack.GetOldStackDynPath());
++  EXPECT_TRUE(stack.IsInStack(part));
++
++  CFileItem other{second, false};
++  other.SetDynPath(part.GetDynPath());
++  stack.SetStackPartPath(other);
++  EXPECT_EQ(2, stack.GetTotalPartNumbers());
++  EXPECT_EQ("stack://" + part.GetDynPath() + " , " + second, stack.GetStackDynPath());
++}
++
+ TEST_F(TestStacks, TestChosenDiscStackPartWithoutTimes)
+ {
+   // Disc image stack parts have no times until played, so the part number selects the part
+diff --git a/xbmc/video/test/TestVideoUtils.cpp b/xbmc/video/test/TestVideoUtils.cpp
+index 5a7ac2a9a01a68bb7434f17b26153546c625b7fa..41074bb09d9049b1971e4b7b242a34a1995b6bc7 100644
+--- a/xbmc/video/test/TestVideoUtils.cpp
++++ b/xbmc/video/test/TestVideoUtils.cpp
+@@ -524,6 +524,26 @@ void PickPlaylist(CFileItem& item, const std::string& playlist)
+ }
+ } // namespace
+ 
++TEST(TestVideoUtils, DiscPlaylistPathsIdentifyTitlesOnly)
++{
++  const std::string image{"/movies/Film.iso"};
++  EXPECT_TRUE(VIDEO::UTILS::IsDiscPlaylistPath(URIUtils::GetBlurayPlaylistPath(image, 0)));
++  EXPECT_TRUE(VIDEO::UTILS::IsDiscPlaylistPath(
++      URIUtils::GetBlurayPlaylistPath("/movies/Film/BDMV/index.bdmv", 99999)));
++  EXPECT_TRUE(VIDEO::UTILS::IsDiscPlaylistPath(
++      "bluray://removable%3a%2f%2fFILM_1234/bdmv/playlist/00023.MPLS"));
++  EXPECT_FALSE(VIDEO::UTILS::IsDiscPlaylistPath(URIUtils::GetBlurayMenuPath(image)));
++  EXPECT_FALSE(VIDEO::UTILS::IsDiscPlaylistPath(image));
++  EXPECT_FALSE(VIDEO::UTILS::IsDiscPlaylistPath("/movies/BDMV/PLAYLIST/00001.mpls"));
++  EXPECT_FALSE(VIDEO::UTILS::IsDiscPlaylistPath("bluray:///BDMV/PLAYLIST/00001.mpls"));
++  for (const char* tail : {"menu?title=/BDMV/PLAYLIST/00001.mpls", "root/titles/all",
++                           "other/00001.mpls", "BDMV/PLAYLIST/1234.mpls",
++                           "BDMV/PLAYLIST/123456.mpls",
++                           "BDMV/PLAYLIST/1234a.mpls", "BDMV/PLAYLIST/00001xmpls",
++                           "BDMV/PLAYLIST/00001.mpls.hash"})
++    EXPECT_FALSE(VIDEO::UTILS::IsDiscPlaylistPath(std::string{"bluray://disc/"} + tail)) << tail;
++}
++
+ TEST(TestVideoUtils, FlagMainTitleToSave)
+ {
+   const std::string image{"/movies/Film (2015)/Film.iso"};
+@@ -663,6 +683,133 @@ private:
+   std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> m_previousAnnouncements;
+ };
+ 
++TEST_F(TestDiscMainTitleSave, DiscNavigationCannotReplaceTheMovieOrItsResumePoint)
++{
++  ASSERT_GT(AddMovie(), 0);
++  CBookmark before;
++  before.timeInSeconds = 438.0;
++  before.totalTimeInSeconds = 7461.0;
++  ASSERT_TRUE(m_db.AddBookMarkToFile(m_image, before, CBookmark::RESUME));
++
++  CFileItem item{Listed(VideoDbContentType::MOVIES, m_idMovie)};
++  const int oldId{item.GetVideoInfoTag()->m_iFileId};
++  const std::string menu{URIUtils::GetBlurayMenuPath(m_image)};
++  PickPlaylist(item, menu);
++  EXPECT_FALSE(VIDEO::UTILS::FlagMainTitleToSave(item, m_image));
++  EXPECT_FALSE(item.HasProperty("new_playlist_path"));
++  EXPECT_FALSE(VIDEO::UTILS::SaveDiscPlaylist(item));
++
++  // Even a pending retry or a callback reporting an end in the menu cannot move the file.
++  item.SetProperty("new_playlist_path", true);
++  CBookmark stopped;
++  stopped.timeInSeconds = -1.0;
++  CSaveFileState::DoWork(item, stopped, true);
++  const CFileItem after{Listed(VideoDbContentType::MOVIES, m_idMovie)};
++  EXPECT_EQ(oldId, after.GetVideoInfoTag()->m_iFileId);
++  EXPECT_EQ(m_image, after.GetVideoInfoTag()->m_strFileNameAndPath);
++  EXPECT_EQ(438.0, after.GetVideoInfoTag()->GetResumePoint().timeInSeconds);
++  EXPECT_EQ(0, after.GetVideoInfoTag()->GetPlayCount());
++  CVideoInfoTag unused;
++  EXPECT_FALSE(m_db.GetFileInfo(menu, unused));
++}
++
++TEST_F(TestDiscMainTitleSave, TheTitlePlayedFromTheMenuCanReplaceTheDisc)
++{
++  ASSERT_GT(AddMovie(), 0);
++  CFileItem item{Listed(VideoDbContentType::MOVIES, m_idMovie)};
++  item.SetDynPath(URIUtils::GetBlurayMenuPath(m_image));
++  EXPECT_TRUE(CSaveFileState::ProgressTrackingFileOf(item).empty());
++
++  // The player resolves the title at close, without changing the library tag.
++  item.SetDynPath(Playlist());
++  CBookmark stopped;
++  stopped.timeInSeconds = 438.0;
++  stopped.totalTimeInSeconds = 7461.0;
++  CSaveFileState::DoWork(item, stopped, false);
++  const CFileItem after{Listed(VideoDbContentType::MOVIES, m_idMovie)};
++  EXPECT_EQ(Playlist(), after.GetVideoInfoTag()->m_strFileNameAndPath);
++  EXPECT_EQ(438.0, after.GetVideoInfoTag()->GetResumePoint().timeInSeconds);
++}
++
++namespace
++{
++CStreamDetails TitleStreams(CStreamDetail::Source source, int seconds)
++{
++  CStreamDetails details;
++  auto* video = new CStreamDetailVideo();
++  video->SetSource(source);
++  video->m_strCodec = "hevc";
++  video->m_iDuration = seconds;
++  video->m_iWidth = 3840;
++  video->m_iHeight = 2160;
++  details.AddStream(video);
++  return details;
++}
++} // namespace
++
++TEST(TestVideoUtils, OnlyNavigationDiscardsDetailsAndNeverAnNfo)
++{
++  CFileItem item{"/video/movie.iso", false};
++  auto& streams = item.GetVideoInfoTag()->m_streamDetails;
++  streams = TitleStreams(CStreamDetail::MEDIA, 4200);
++  item.SetDynPath(URIUtils::GetBlurayPlaylistPath(item.GetPath(), 77));
++  VIDEO::UTILS::PrepareDiscMenu(item);
++  EXPECT_TRUE(streams.HasItems());
++  item.SetDynPath(URIUtils::GetBlurayMenuPath(item.GetPath()));
++  VIDEO::UTILS::PrepareDiscMenu(item);
++  EXPECT_FALSE(streams.HasItems());
++
++  streams = TitleStreams(CStreamDetail::LEGACY, 4200);
++  auto* audio = new CStreamDetailAudio();
++  audio->SetSource(CStreamDetail::NFO);
++  streams.AddStream(audio);
++  VIDEO::UTILS::PrepareDiscMenu(item);
++  EXPECT_EQ(1, streams.GetAudioStreamCount());
++  EXPECT_EQ(CStreamDetail::NFO, streams.GetSource(CStreamDetail::AUDIO, 1));
++  streams.SetSources(CStreamDetail::LEGACY);
++  VIDEO::UTILS::PrepareDiscMenu(item);
++  EXPECT_FALSE(streams.HasItems());
++}
++
++TEST_F(TestDiscMainTitleSave, ExistingPlaylistKeepsItsOwnDurationAfterADiscMenu)
++{
++  ASSERT_GT(AddMovie(), 0);
++  ASSERT_TRUE(m_db.SetStreamDetailsForFile(TitleStreams(CStreamDetail::MEDIA, 5400), Playlist()));
++  CFileItem item{Listed(VideoDbContentType::MOVIES, m_idMovie)};
++  item.GetVideoInfoTag()->m_streamDetails = TitleStreams(CStreamDetail::NFO, 4300);
++  item.SetDynPath(URIUtils::GetBlurayMenuPath(m_image));
++  VIDEO::UTILS::PrepareDiscMenu(item);
++  ASSERT_EQ(4300, item.GetVideoInfoTag()->m_streamDetails.GetVideoDuration());
++  item.SetDynPath(Playlist());
++  CBookmark stopped;
++  stopped.timeInSeconds = 310.0;
++  stopped.totalTimeInSeconds = 5400.0;
++  CSaveFileState::DoWork(item, stopped, false);
++
++  CStreamDetails saved;
++  ASSERT_TRUE(m_db.GetStreamDetails(Playlist(), saved));
++  EXPECT_EQ(5400, saved.GetVideoDuration());
++  EXPECT_EQ(CStreamDetail::MEDIA, saved.GetSources());
++  EXPECT_EQ(5400, item.GetVideoInfoTag()->m_streamDetails.GetVideoDuration());
++}
++
++TEST_F(TestDiscMainTitleSave, FailedStreamWriteDoesNotMoveTheLibraryItem)
++{
++  ASSERT_GT(AddMovie(), 0);
++  CFileItem item{Listed(VideoDbContentType::MOVIES, m_idMovie)};
++  item.GetVideoInfoTag()->m_streamDetails = TitleStreams(CStreamDetail::MEDIA, 5400);
++  item.SetDynPath(Playlist());
++  CBookmark stopped;
++  stopped.timeInSeconds = 310.0;
++  stopped.totalTimeInSeconds = 5400.0;
++  ASSERT_TRUE(m_db.ExecuteQuery("CREATE TRIGGER fail_title_stream BEFORE INSERT ON streamdetails "
++                                "BEGIN SELECT RAISE(ABORT, 'test'); END"));
++  CSaveFileState::DoWork(item, stopped, false);
++  ASSERT_TRUE(m_db.ExecuteQuery("DROP TRIGGER fail_title_stream"));
++  const auto after{Listed(VideoDbContentType::MOVIES, m_idMovie)};
++  EXPECT_EQ(m_image, after.GetVideoInfoTag()->m_strFileNameAndPath);
++}
++
+ TEST_F(TestDiscMainTitleSave, AMovieKeepsTheResumePointOfItsMainTitle)
+ {
+   ASSERT_GT(AddMovie(), 0);
+@@ -760,6 +907,34 @@ TEST_F(TestDiscMainTitleSave, AnEpisodeMovesToItsPlaylistLeavingTheOtherOnTheIma
+   EXPECT_EQ(664.0, first.GetVideoInfoTag()->GetResumePoint().timeInSeconds);
+   const CFileItem second{Listed(VideoDbContentType::EPISODES, idEpisodes[1])};
+   EXPECT_EQ(m_image, second.GetVideoInfoTag()->m_strFileNameAndPath);
++
++  CFileItem reassigned{first};
++  const std::string shared{URIUtils::GetBlurayPlaylistPath(m_image, 3)};
++  ASSERT_TRUE(m_db.SetStreamDetailsForFile(TitleStreams(CStreamDetail::MEDIA, 4700), shared));
++  PickPlaylist(reassigned, shared);
++  reassigned.GetVideoInfoTag()->m_streamDetails = TitleStreams(CStreamDetail::NFO, 2110);
++  ASSERT_TRUE(VIDEO::UTILS::SaveDiscPlaylist(reassigned));
++  CStreamDetails afterChoice;
++  ASSERT_TRUE(m_db.GetStreamDetails(shared, afterChoice));
++  EXPECT_EQ(4700, afterChoice.GetVideoDuration());
++  EXPECT_EQ(4700, reassigned.GetVideoInfoTag()->m_streamDetails.GetVideoDuration());
++
++  // Moving the last episode can discard the image. Its NFO must reach the new file
++  // even though the image already has exactly those streams.
++  const auto details{TitleStreams(CStreamDetail::NFO, 2640)};
++  ASSERT_TRUE(m_db.SetStreamDetailsForFile(details, m_image));
++  CFileItem last{second};
++  last.GetVideoInfoTag()->m_streamDetails = details;
++  PickPlaylist(last, URIUtils::GetBlurayPlaylistPath(m_image, 2));
++  ASSERT_TRUE(VIDEO::UTILS::FlagMainTitleToSave(last, m_image));
++  CBookmark mark;
++  mark.timeInSeconds = 320.0;
++  mark.totalTimeInSeconds = 2640.0;
++  CSaveFileState::DoWork(last, mark, false);
++  CStreamDetails stored;
++  ASSERT_TRUE(m_db.GetStreamDetails(last.GetDynPath(), stored));
++  EXPECT_EQ(2640, stored.GetVideoDuration());
++  EXPECT_EQ(CStreamDetail::NFO, stored.GetSources());
+ }
+ 
+ //! A DVD played from the drive, which CAutorun::RunDisc plays as the drive's VIDEO_TS.IFO with the
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index e42d6e789db040956923aef66bf24460a7fdde06..41ab2753de5395609f791b17afb2a3dc3ad2b23e 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -1056,14 +1056,14 @@ enum ChoosePlaylistAction
+   CHOOSE_PLAYLIST_PLAY,
+ };
+ 
+-bool ChooseAndSaveDiscPlaylist(CFileItem& item)
++bool ChooseAndSaveDiscPlaylist(CFileItem& item, bool offerMenu)
+ {
+   const std::string oldPath{item.GetDynPath()};
+   const int oldFileId{item.GetVideoInfoTag()->m_iFileId};
+-  if (!VIDEO::UTILS::ChooseDiscPlaylist(item))
++  if (!VIDEO::UTILS::ChooseDiscPlaylist(item, offerMenu))
+     return false;
+ 
+-  if (item.GetDynPath() == oldPath)
++  if (item.GetDynPath() == oldPath || URIUtils::IsBlurayMenuPath(item.GetDynPath()))
+     return true;
+ 
+   if (!VIDEO::UTILS::SaveDiscPlaylist(item))
+@@ -1402,22 +1402,29 @@ bool CGUIWindowVideoBase::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
+         return false;
+ 
+       const auto chosenItem{std::make_shared<CFileItem>(*item)};
+-      if (!ChooseAndSaveDiscPlaylist(*chosenItem))
++      const bool playNow{choice == CHOOSE_PLAYLIST_PLAY &&
++                         !g_partyModeManager.IsEnabled(PartyModeContext::VIDEO)};
++      const std::string menuPlayer{playNow ? VIDEO::UTILS::DiscMenuPlayer(*item, "") : ""};
++      if (!ChooseAndSaveDiscPlaylist(*chosenItem, !menuPlayer.empty()))
+         return false;
+ 
+-      Refresh(true);
++      const bool menu{URIUtils::IsBlurayMenuPath(chosenItem->GetDynPath())};
++      if (!menu)
++        Refresh(true);
+ 
+       if (choice == CHOOSE_PLAYLIST_PLAY)
+       {
+-        // The playlist is already chosen and saved, so don't ask again when playing it
++        chosenItem->SetStartOffset(0);
+         chosenItem->SetProperty("playlist_chosen", true);
+-        return OnPlayMedia(chosenItem, "");
++        return OnPlayMedia(chosenItem, menu ? menuPlayer : "");
+       }
+       return true;
+     }
+ 
+-    item->SetProperty("force_playlist_selection", true);
+-    return OnPlayMedia(itemNumber);
++    const auto request{std::make_shared<CFileItem>(*item)};
++    request->SetStartOffset(0);
++    request->SetProperty("force_playlist_selection", true);
++    return OnPlayMedia(request, "");
+   }
+   default:
+     break;

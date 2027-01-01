@@ -34,6 +34,7 @@ code = r"""
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -57,6 +58,9 @@ struct CFileItem
   std::string path;
   bool stream = false;
   KODI::ART::Artwork art;
+  std::mutex m_artMutex;
+  void SetInvalid() {}
+  void ApplyArtChanges(const KODI::ART::Artwork&, const KODI::ART::Artwork&);
   std::map<std::string, std::string> properties;
   std::shared_ptr<CVideoInfoTag> tag;
   CFileItem(std::string p, bool s) : path(std::move(p)), stream(s) {}
@@ -66,7 +70,7 @@ struct CFileItem
   {
   }
   const std::string& GetPath() const { return path; }
-  const KODI::ART::Artwork& GetArt() const { return art; }
+  KODI::ART::Artwork GetArt() const { return art; }
   std::string GetArt(const std::string& type) const { return art.contains(type) ? art.at(type) : ""; }
   bool HasArt(const std::string& type) const { return !GetArt(type).empty(); }
   void SetArt(const KODI::ART::Artwork& a) { art = a; }
@@ -325,6 +329,10 @@ int main()
 """
 
 look = between(look, "namespace KODI::GUILIB::GUIINFO", "\n} // namespace") + "\n}\n"
+merge = between((root.parent / "GUIListItem.cpp").read_text(), "void CGUIListItem::ApplyArtChanges(",
+                "\nbool CGUIListItem::HasArt(")
+look = merge.replace("CGUIListItem::", "CFileItem::").replace("m_art,", "art,").replace(
+    "m_art[", "art[").replace("m_art.", "art.") + "\n" + look
 source = (between(src, "class CVideoGUIInfo::CLook", "\nCVideoGUIInfo::CVideoGUIInfo()")
           + between(src, "\nCVideoGUIInfo::~CVideoGUIInfo()", "\nint CVideoGUIInfo::GetPercentPlayed")
           + between(src, "\nbool CVideoGUIInfo::InitCurrentItem", "\nbool CVideoGUIInfo::GetLabel"))
@@ -340,7 +348,7 @@ BROKEN = (
      "  CGUIInfoProvider::UpdateAVInfo(audioInfo, videoInfo, subtitleInfo);"),
     ("not given again", "m_look->Give(*item);", "(void)0;"),
     ("Kodi closing does not stop it", "  if (m_look)\n    m_look->Stop();\n}", "}"),
-    ("over what came meanwhile", "of(art, type) != of(before.GetArt(), type) || ", ""),
+    ("over what came meanwhile", "value(art, type) != value(before, type) || ", ""),
     ("a picture that is gone stays", "        art.erase(type);", "        continue;"),
     ("streams over those that came", "if (tag.m_streamDetails == had.m_streamDetails)", "if (true)"),
     ("properties over those that came",

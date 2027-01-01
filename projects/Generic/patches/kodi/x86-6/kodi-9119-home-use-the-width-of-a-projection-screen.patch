@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:13:49 +0000
+Subject: [PATCH] Home: use the width of a projection screen
+
+With a screen of 2.35:1 or 2.40:1 chosen, Home can take the width of the
+screen and stay out of the bars. The shape of the screen is chosen at
+the standard level of the settings.
+---
+ system/settings/settings.xml     |   6 +-
+ xbmc/guilib/GUIWindowManager.cpp |  20 ++-
+ xbmc/windows/GUIWindowHome.cpp   | 238 ++++++++++++++++++++++++++++++-
+ xbmc/windows/GUIWindowHome.h     |  16 +++
+ xbmc/windows/HomeSources.cpp     |  35 ++++-
+ 5 files changed, 306 insertions(+), 9 deletions(-)
+
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 55ad8389b0e1d6f8768f2713ac1236aacdf41668..698c49f52504a2459aa5936fd7633d2a2568df52 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -8008,7 +8008,7 @@
+             <condition>HAS_GLES</condition>
+           </and>
+         </requirement>
+-        <level>2</level>
++        <level>1</level>
+         <default>0</default>
+         <constraints>
+           <options>hadesscreenshapes</options>
+@@ -8027,7 +8027,7 @@
+         <dependencies>
+           <dependency type="enable" setting="videoscreen.hadesscreenshape" operator="!is">0</dependency>
+         </dependencies>
+-        <level>2</level>
++        <level>1</level>
+         <default>0</default>
+         <constraints>
+           <options>
+@@ -8147,7 +8147,7 @@
+             <condition>HAS_GLES</condition>
+           </and>
+         </requirement>
+-        <level>2</level>
++        <level>1</level>
+         <control type="button" format="action" />
+       </setting>
+       </group>
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 3b81dfa71028f390c8ba5a819aab39061c27881a..59391f4621af069fa05c5e3ddf0616da50940fe4 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -11,6 +11,7 @@
+ #include "ClosingWatch.h"
+ #include "DirtyRegionAging.h"
+ #include "GUIAudioManager.h"
++#include "GUIComponent.h"
+ #include "GUIDialog.h"
+ #if defined(HAS_GLES)
+ #include "GUIHadesRoomControl.h"
+@@ -79,6 +80,7 @@
+ #include "windows/GUIWindowStartup.h"
+ #include "windows/GUIWindowSystemInfo.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cmath>
+ #include <mutex>
+@@ -1582,15 +1584,27 @@ public:
+   explicit CCutToScreenShape(int window)
+   {
+     CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+-    if (window == WINDOW_FULLSCREEN_VIDEO || !gfx.GetScreenShape().Any() || gfx.IsCalibrating())
++    // Sample once, and keep the fullscreen video path free of display queries.
++    int ratio{};
++    const auto readShape = [&]
++    {
++      const auto shape = gfx.GetScreenShape();
++      ratio = shape.ratio;
++      return shape.Any();
++    };
++    if (window == WINDOW_FULLSCREEN_VIDEO || !readShape() || gfx.IsCalibrating())
+       return;
+     const RESOLUTION_INFO info = gfx.GetResInfo();
+     const bool picture = window == WINDOW_SLIDESHOW || window == WINDOW_VISUALISATION || window == WINDOW_FULLSCREEN_GAME;
+     const EdgeInsets beside = picture ? EdgeInsets{} : info.guiInsets;
++    // Kodi draws the cursor in its own modeless window in physical coordinates.
++    float more = 0;
++      const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+     m_before = gfx.GetScissors();
+     CRect cut = m_before;
+-    cut.Intersect(CRect(static_cast<float>(info.Overscan.left) + beside.left, static_cast<float>(info.Overscan.top) + beside.top,
+-                        static_cast<float>(info.Overscan.right) - beside.right,
++    cut.Intersect(CRect(static_cast<float>(info.Overscan.left) + beside.left - more,
++                        static_cast<float>(info.Overscan.top) + beside.top,
++                        static_cast<float>(info.Overscan.right) - beside.right + more,
+                         static_cast<float>(info.Overscan.bottom) - beside.bottom));
+     gfx.SetScissors(cut);
+     m_cut = true;
+diff --git a/xbmc/windows/GUIWindowHome.cpp b/xbmc/windows/GUIWindowHome.cpp
+index a72b14654abfada28a0b74715599f30fe2f06825..8bfa55fea0dba711b1ae69be15e9c863e938dd9f 100644
+--- a/xbmc/windows/GUIWindowHome.cpp
++++ b/xbmc/windows/GUIWindowHome.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
++#include "addons/Skin.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "guilib/GUIComponent.h"
+@@ -20,13 +21,231 @@
+ #include "interfaces/AnnouncementManager.h"
+ #include "jobs/JobManager.h"
+ #include "settings/AdvancedSettings.h"
++#include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/RecentlyAddedJob.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
++#include "utils/XBMCTinyXML.h"
++#include "utils/XMLUtils.h"
+ #include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
+ 
++#include <algorithm>
++#include <charconv>
++#include <cmath>
+ #include <mutex>
++#include <utility>
++
++namespace
++{
++int SideOfHome(std::string* label = nullptr)
++{
++  auto& graphics = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const int shape = graphics.GetScreenShape().ratio;
++  if ((shape != 235 && shape != 240) || graphics.IsCalibrating() ||
++      graphics.GetStereoMode() != RenderStereoMode::OFF ||
++      graphics.GetNextStereoMode() != RenderStereoMode::OFF ||
++      CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++          CSettings::SETTING_LOOKANDFEEL_SKINZOOM) != 0)
++    return 0;
++
++  // Only use the spare margins of a projector with a square-pixel 16:9 input.
++  // Keep the normal layout for a wide display or a separately calibrated mode.
++  const auto info = graphics.GetResInfo();
++  const auto& box = info.Overscan;
++  if (info.iWidth < 1280 || info.iHeight < 720 || info.iWidth * 9LL != info.iHeight * 16LL ||
++      info.fPixelRatio != 1.0f || box.left < 0 || box.right > info.iWidth || box.top < 0 ||
++      box.bottom > info.iHeight || (info.dwFlags & (D3DPRESENTFLAG_MODE3DSBS | D3DPRESENTFLAG_MODE3DTB)))
++    return 0;
++  const auto& insets = info.guiInsets;
++  const float width = static_cast<float>(box.right - box.left) - insets.left - insets.right;
++  const float height = static_cast<float>(box.bottom - box.top);
++  if (!(width > 0 && height > 0 && insets.left == insets.right && insets.top == 0 &&
++        insets.bottom == 0 && std::abs(width - height * (16.0f / 9.0f)) < 0.01f))
++    return 0;
++
++  const float side = insets.left * 1920.0f / width;
++  // Eight 196-wide menu items, the next arrow and the tools must fit together.
++  if (!(side >= 304.0f && side < 351.0f))
++    return 0;
++  if (label)
++    *label = shape == 235 ? "2.35:1" : "2.40:1";
++  return std::min(350, static_cast<int>(side + 0.0001f));
++}
++
++bool Grow(TiXmlElement& element, int extra)
++{
++  TiXmlNode* text = element.FirstChild();
++  int original = 0;
++  if (!text || !text->ToText())
++    return false;
++  const std::string& value = text->ValueStr();
++  const auto result = std::from_chars(value.data(), value.data() + value.size(), original);
++  if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || original < 0 ||
++      original > 1920)
++    return false;
++  text->SetValue(std::to_string(original + extra));
++  return true;
++}
++
++// Operate on one resolved copy of Home. The normal includes are also used in
++// Search and in other windows, where their original dimensions still apply.
++bool Widen(TiXmlElement& parent, int side)
++{
++  for (auto* child = parent.FirstChildElement(); child; child = child->NextSiblingElement())
++  {
++    const std::string_view name = child->ValueStr();
++    const char* tag = child->Attribute("hadeswide");
++    if (tag)
++    {
++      const std::string_view role{tag};
++      if (name == "control" && (role == "posters" || role == "landscape" || role == "tiles"))
++      {
++        // Extend the empty places while an add-on answers, up to the last visible
++        // sliver of the row. Never copy a button or a provider.
++        if (!child->Attribute("type") || std::string_view(child->Attribute("type")) != "image" ||
++            child->Attribute("id") || child->FirstChildElement("control") ||
++            child->FirstChildElement("content") || child->FirstChildElement("onclick"))
++          return false;
++        const int pitch = role == "posters" ? 224 : role == "landscape" ? 404 : 292;
++        const int count = role == "posters" && side > 320 ? 3 : 2;
++        TiXmlNode* tail = child;
++        for (int i = 1; i <= count; ++i)
++        {
++          TiXmlElement next(*child);
++          next.RemoveAttribute("hadeswide");
++          auto* left = next.FirstChildElement("left");
++          if (!left || !Grow(*left, pitch * i))
++            return false;
++          tail = parent.InsertAfterChild(tail, next);
++          if (!tail)
++            return false;
++        }
++      }
++      else if (role == "grow" && (name == "left" || name == "width"))
++      {
++        if (!Grow(*child, side * 2))
++          return false;
++      }
++      else if ((name == "width" && (role == "1568" || role == "2328")) ||
++               (name == "left" && role == "1948"))
++      {
++        if (!child->FirstChild() || !child->FirstChild()->ToText())
++          return false;
++        child->FirstChild()->SetValue(tag);
++      }
++      else
++        return false;
++    }
++    if (name == "control")
++    {
++      const char* type = child->Attribute("type");
++      if (type && (std::string_view(type) == "videowindow" ||
++                   std::string_view(type) == "visualisation"))
++        return false;
++      if (!Widen(*child, side))
++        return false;
++    }
++  }
++  return true;
++}
++
++bool ExpandHome(TiXmlElement& root, int side)
++{
++  TiXmlElement* controls = root.FirstChildElement("controls");
++  if (!controls || root.FirstChildElement("hitrect"))
++    return false;
++  // Side buttons do their own hit testing. The window handles an otherwise
++  // unclaimed right click on its background, including the two added edges.
++  TiXmlElement hit("hitrect");
++  hit.SetAttribute("x", -side);
++  hit.SetAttribute("y", 0);
++  hit.SetAttribute("w", 1920 + 2 * side);
++  hit.SetAttribute("h", 1080);
++  if (!root.InsertEndChild(hit))
++    return false;
++  int canvases = 0;
++  for (auto* item = controls->FirstChildElement("control"); item;
++       item = item->NextSiblingElement("control"))
++  {
++    const char* role = item->Attribute("hadeswide");
++    if (!role || std::string_view(role) != "canvas")
++      continue;
++    const char* type = item->Attribute("type");
++    if (!type || (std::string_view(type) != "image" && std::string_view(type) != "multiimage" &&
++                  std::string_view(type) != "group"))
++      return false;
++    if (auto* left = item->FirstChildElement("left"))
++      item->RemoveChild(left);
++    if (auto* width = item->FirstChildElement("width"))
++      item->RemoveChild(width);
++    XMLUtils::SetInt(item, "left", -side);
++    XMLUtils::SetInt(item, "width", 1920 + 2 * side);
++    if (!Widen(*item, side))
++      return false;
++    ++canvases;
++  }
++  return canvases == 4;
++}
++} // namespace
++
++std::unique_ptr<TiXmlElement> CGUIWindowHome::Prepare(
++    const std::unique_ptr<TiXmlElement>& rootElement)
++{
++  auto prepared = CGUIWindow::Prepare(rootElement);
++  m_scopeSide = 0;
++  m_scopeAvailable = prepared && prepared->FirstChildElement("hadesscopehome");
++  m_scopeRequested = m_scopeAvailable && ScopeEnabled();
++  if (!m_scopeRequested)
++    return prepared;
++
++  const int side = SideOfHome();
++  if (side == 0)
++    return prepared;
++  if (m_coordsRes.iWidth != 1920 || m_coordsRes.iHeight != 1080 || !ExpandHome(*prepared, side))
++  {
++    m_scopeRequested = m_scopeAvailable = false;
++    return CGUIWindow::Prepare(rootElement);
++  }
++  m_scopeSide = side;
++  return prepared;
++}
++
++bool CGUIWindowHome::ScopeEnabled() const
++{
++  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++  return skin && skin->ID() == "skin.hades" &&
++         skin->GetBool(skin->TranslateBool("hades_scope_home"));
++}
++
++void CGUIWindowHome::ScopeChoice()
++{
++  std::string label;
++  SideOfHome(&label);
++  SetProperty("Hades.Home.Scope", label);
++}
++
++bool CGUIWindowHome::ScopeNeedsLoad() const
++{
++  if (!m_windowLoaded || !m_scopeAvailable)
++    return false;
++  return ScopeEnabled() != m_scopeRequested ||
++         (m_scopeRequested && SideOfHome() != m_scopeSide);
++}
++
++bool CGUIWindowHome::ReflowHome()
++{
++  if (!m_checkScope || !IsActive() || m_exclusiveMouseControl != 0)
++    return false;
++  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
++  if (manager.IsSwitchingProfile() || manager.HasModalDialog(false) ||
++      manager.GetActiveWindow() != GetID())
++    return false;
++  m_checkScope = false;
++  return ScopeNeedsLoad();
++}
+ 
+ CGUIWindowHome::CGUIWindowHome(void) : CGUIWindow(WINDOW_HOME, "Home.xml")
+ {
+@@ -194,8 +413,19 @@ bool CGUIWindowHome::OnMessage(CGUIMessage& message)
+ 
+   case GUI_MSG_WINDOW_INIT:
+   {
+-    if (m_sourceReturn || !m_restoreItem.empty())
++    // Only FrameMove remembers Home itself, across a change in display geometry.
++    if (m_sourceReturn && m_sourceReturn->window == GetID())
++      m_sourceReturn->returning = message.GetParam1() == GetID() && message.GetParam2() == 0;
++    else if (m_sourceReturn || !m_restoreItem.empty())
+       SourceMessage(message);
++    m_checkScope = false;
++    if (ScopeNeedsLoad())
++    {
++      auto back = std::move(m_sourceReturn);
++      FreeResources(true);
++      m_sourceReturn = std::move(back);
++      CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
++    }
+     // The skin file has places for the rows that there are when it is loaded, which this does.
+     m_shelves.Load(KODI::HOME::ActiveProfile());
+     const bool done = CGUIWindow::OnMessage(message);
+@@ -209,6 +439,12 @@ bool CGUIWindowHome::OnMessage(CGUIMessage& message)
+     break;
+ 
+   case GUI_MSG_NOTIFY_ALL:
++    if (message.GetParam1() == GUI_MSG_WINDOW_RESIZE)
++    {
++      m_checkScope = m_scopeRequested;
++      if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_SKIN_SETTINGS)
++        ScopeChoice();
++    }
+     if (message.GetParam1() == GUI_MSG_UPDATE_SOURCES)
+     {
+       m_sourceReturn.reset();
+diff --git a/xbmc/windows/GUIWindowHome.h b/xbmc/windows/GUIWindowHome.h
+index 526df783e54d49006798a1f57a2f565ac98623f8..9914b49c7b4505b852c814f8ffe7c0b97ec4a28d 100644
+--- a/xbmc/windows/GUIWindowHome.h
++++ b/xbmc/windows/GUIWindowHome.h
+@@ -34,6 +34,8 @@ public:
+   void OnInitWindow() override;
+   void OnDeinitWindow(int nextWindowID) override;
+   void FrameMove() override;
++  //! Reference units exposed on either side of Home. No effect on other windows.
++  int ScopeSide() const { return m_windowLoaded ? m_scopeSide : 0; }
+   void HadesHome(std::string_view operation);
+   //! \brief The folders on Home were changed from somewhere else.
+   void SourcesChanged();
+@@ -67,8 +69,22 @@ private:
+     bool returning{false};
+   };
+ 
++  std::unique_ptr<TiXmlElement> Prepare(const std::unique_ptr<TiXmlElement>& rootElement) override;
++  bool ScopeEnabled() const;
++  void ScopeChoice();
++  bool ScopeNeedsLoad() const;
++  bool ReflowHome();
++  int m_scopeSide{0};
++  bool m_scopeAvailable{false};
++  bool m_scopeRequested{false};
++  bool m_checkScope{false};
++
+   void OnWindowUnload() override
+   {
++    m_scopeSide = 0;
++    m_scopeAvailable = false;
++    m_scopeRequested = false;
++    m_checkScope = false;
+     m_shelves.Unload();
+     m_appliedOrder.clear();
+     ClearSources();
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index f7d140481e4a1eb0f51a8ae5db7db713d96c91de..e5aaf49ddeaf3c52280df79dacda80052aaf1ec6 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -1446,11 +1446,34 @@ void CGUIWindowHome::FrameMove()
+   if (!m_folderKeys.empty() && ActiveProfile() != m_sourceProfile)
+     RefreshFolders();
+   m_shelves.Update();
+-  if (m_shelves.NeedsPlaces())
++  const bool reflow = ReflowHome();
++  if (m_shelves.NeedsPlaces() || reflow)
+   {
+-    // A row more than the skin file has places for, put on Home from Home itself: it is loaded again.
++    // Rebuild once for a changed display or for rows that need more places.
++    // Use the same stable source and item keys as a return from playback.
++    std::optional<SourceReturn> back;
++    if (reflow && m_sourceWatch && CurrentSource())
++    {
++      const bool row = GetProperty("Hades.Home.Type").asString() == "row";
++      back = SourceReturn{m_sourceProfile, GetID(), row, m_sourceKey, {}};
++      if (row && GetFocusedControlID() == ID_SOURCE)
++        back->item = m_restoreItem;
++      if (row && GetFocusedControlID() == ID_ROW)
++      {
++        if (const auto* list = dynamic_cast<const CGUIListContainer*>(GetControl(ID_ROW)))
++        {
++          const auto key = ItemKey(list->GetListItem(0));
++          if (!key.empty() && FindItem(*list, key) == list->GetSelectedItem())
++            back->item = key;
++        }
++      }
++    }
+     CGUIMessage leave(GUI_MSG_WINDOW_DEINIT, 0, 0, GetID());
+     OnMessage(leave);
++    // Restore before initial visibility and focus, as RestoreSourceItem requires
++    // that focus start on the source button and not on the main menu.
++    if (back && back->profile == ActiveProfile())
++      m_sourceReturn = std::move(back);
+     CGUIMessage enter(GUI_MSG_WINDOW_INIT, 0, 0, GetID());
+     OnMessage(enter);
+   }
+@@ -1498,6 +1521,14 @@ void CGUIWindowHome::HadesHome(std::string_view operation)
+ {
+   if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
+     return;
++  if (operation == "scope")
++  {
++    // Display availability only. No access to media or to the source editor.
++    auto* gui = CServiceBroker::GetGUI();
++    if (gui && gui->GetWindowManager().GetActiveWindow() == WINDOW_SKIN_SETTINGS)
++      ScopeChoice();
++    return;
++  }
+   const int profile = ActiveProfile();
+   if (profile < 0)
+     return;

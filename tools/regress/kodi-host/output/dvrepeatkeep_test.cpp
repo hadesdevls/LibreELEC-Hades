@@ -33,6 +33,17 @@ static bool Took(K& keep, double ms, double period)
 
 int main()
 {
+  {
+    using Gui = CDVRepeatKeep::Gui;
+    const Gui saved{8, 34, 0, false, 9};
+    Check("a reused GUI with the same settings", saved.Matches(saved));
+    Check("an empty key is never valid", !Gui{}.Matches({}) && !saved.Matches({}));
+    Check("new composite curve", !saved.Matches({9, 34, 0, false, 9}));
+    Check("redraw into the same texture", !saved.Matches({8, 34, 0, false, 10}));
+    Check("new GUI texture", !saved.Matches({8, 35, 0, false, 9}));
+    Check("new conversion level", !saved.Matches({8, 34, 1, false, 9}));
+    Check("another transport", !saved.Matches({8, 34, 0, true, 9}));
+  }
   const double film = 1000.0 / 23.976;
   {
     // a device with vblanks (amdgpu, i915): as before

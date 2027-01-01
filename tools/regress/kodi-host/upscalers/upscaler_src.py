@@ -6,7 +6,8 @@
 # run: the renderer and the player information read the setting for videos above 30 frames per second and give the
 # choice the rate (the renderer: the one of the render manager, or the one of Configure() until it gives one, as
 # UpscaleSettings() and UpscaleFps() give them, also to a change of the settings while it plays; the
-# player information: the one of the data cache), and the player information knows which setting it is; the player
+# player information and the browser: a snapshot of that same rate and picture). The player information edits
+# the setting that decides, and a change of category refreshes an open browser page. The player
 # reads the folder of animation when a file opens and takes a video in it as animation, also with no genre; both
 # settings are in the settings, at the expert level, in the list of the reset that puts them back to their defaults;
 # (2.0) the size the choice takes is the largest drawn lately (CDrawnSize), a picture still interlaced is not upscaled,
@@ -100,13 +101,81 @@ cf = body(lr, 'bool CLinuxRendererGLES::Configure(')
 need('m_upscaleConfigFps.store(fps, std::memory_order_relaxed);' in cf,
      'Configure() keeps the rate it is given for the choice')
 
+rm = read('xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp')
+rc = ' '.join(body(rm, 'bool CRenderManager::Configure(const VideoPicture& picture,').split())
+need('virtual float UpscaleFps() const' in read('xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h') and
+     'float UpscaleFps() const override;' in read('xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h') and
+     'const unsigned int video = picture.doviVideo ? picture.doviVideo : DVBRIDGE::VideoNumber();' in rc and
+     'if (m_pRenderer && (changed || !U::PlayingPicture().Ready(video))) '
+     'U::PlayingPicture().Configured({video, static_cast<int>(picture.iWidth), '
+     'static_cast<int>(picture.iHeight), m_pRenderer->UpscaleFps(), '
+     'U::PlayingAnimation().load(std::memory_order_relaxed)});' in rc and
+     rc.count('publishUpscaler(') == 2 and
+     -1 < rc.find('m_pRenderer->SetFps(fps);') < rc.find('publishUpscaler(fpsChanged);') <
+     rc.find('if (m_renderState != STATE_CONFIGURED)') and
+     rc.endswith('return false; } #ifdef HAVE_DVBRIDGE publishUpscaler(true); #endif return true;'),
+     'the snapshot follows the confirmed renderer, its rate changes and a new file that reuses it')
+
 vs = read('xbmc/video/dialogs/GUIDialogVideoSettings.cpp')
 sn = body(vs, 'bool UpscalerSettingNow(')
-need(re.search(BY % r'DVBRIDGE::VideoNumber\(\)', sn) is not None and
-     re.search(r'cache\.GetVideoFps\(\), &from\);', sn) is not None and
-     re.search(r'case U::From::FAST:\n\s*id = CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST;', sn) is not None,
-     'the player information takes the same settings with the rate of the video, and names the one that decides')
+need(re.search(BY % r'picture\.video', sn) is not None and
+     'const auto picture = U::PlayingPicture().Get(DVBRIDGE::VideoNumber());' in sn and
+     'if (!picture.Ready())\n    return false;' in sn and
+     'value = U::Choose(s, picture.width, picture.height, picture.animation, picture.fps, &from);' in sn and
+     'GetVideoFps(' not in sn and
+     all(re.search(r'case U::From::%s:\n\s*id = CSettings::SETTING_VIDEOPLAYER_HADESUPSCALER%s;' % (key, key), sn)
+         for key in ('HD', 'SD', 'ANIME', 'FAST')),
+     'the player information takes the same settings with the rate used for scaling and names the one that decides')
 sel = body(vs, 'void CGUIDialogVideoSettings::SelectUpscaler(')
+opened = sel.find('dialog->Open();')
+confirmed = sel.find('dialog->IsConfirmed() ? dialog->GetSelectedItem() : -1;')
+guard = sel.find('if (!UpscalerSettingNow(active, from, value) || active != id || DVBRIDGE::VideoNumber() != video)\n'
+                 '    return;')
+write = sel.find('settings->SetInt(')
+need(-1 < sel.find('const unsigned int video = DVBRIDGE::VideoNumber();') <
+     sel.find('if (!UpscalerSettingNow(id, from, value))') < opened < confirmed <
+     sel.find('if (chosen < 0 || chosen >= static_cast<int>(values.size()) || values[chosen] == current)') <
+     sel.find('    return;', confirmed) <
+     guard < sel.find('if (KODI::SETTINGS::PROFILES::DecisionOf(video) != decision || '
+                      'settings->GetInt(id) != current)\n  {\n    notify(66046);\n    return;') < write,
+     'the dialog checks consent, the video, setting, profile and original default before writing')
+need('const auto decision = KODI::SETTINGS::PROFILES::DecisionOf(video);' in sel[:opened] and
+     'const bool overridden = decision && KODI::SETTINGS::PROFILES::ValueFor(*decision, id).has_value();' in sel[:opened] and
+     'const std::string heading = UpscalerScope(from, true, overridden);' in sel[:opened] and
+     'dialog->SetHeading(CVariant{heading});' in sel[:opened] and
+     'if (overridden && values[i] == value)\n      name = StringUtils::Format(text(decision->trial ? 66045 : 66044), name);'
+     '\n    dialog->Add(name);\n    if (values[i] == current)\n      selected = static_cast<int>(i);' in sel[:opened] and
+     'dialog->SetSelected(selected);' in sel[:opened] and
+     all(re.search(r'case U::From::%s:\s+if \(defaultOnly\)\s+return .*Get\(%d\);' % (kind, 66040 + idx),
+                   body(vs, 'std::string UpscalerScope(')) for idx, kind in enumerate(('HD', 'SD', 'ANIME', 'FAST'))),
+     'the default stays selected while the effective profile or preview is marked before confirmation')
+need(-1 < sel.find('const int next = values[chosen];') <
+     sel.find('const bool applied = settings->SetInt(id, next) && settings->GetInt(id) == next;') <
+     sel.find('const bool saved = applied && settings->Save();\n  if (!saved)') <
+     sel.find('if (applied && settings->GetInt(id) == next)\n      settings->SetInt(id, current);') <
+     sel.find('const bool restored = settings->GetInt(id) == current;') <
+     sel.find('notify(restored ? 66047 : 66048);\n    return;') <
+     sel.find('if (overridden && decision->trial)\n  {\n    notify(66049);\n    return;') and
+     sel.count('settings->Save()') == 1 and sel.count('settings->SetInt(') == 2 and 'it applies at once' not in sel,
+     'only accepted changes reach disk and only our own unsaved value is rolled back')
+web = read('xbmc/network/hadesweb/WebPicture.cpp')
+film = ' '.join(body(web, 'bool ReachesFilm(').split())
+profiles = body(web, 'CVariant Profiles()')
+tell = ' '.join(body(web, 'void TellPicture(').split())
+need(-1 < profiles.find('const unsigned int video = Video();') <
+     profiles.find('const auto picture = KODI::UPSCALER::PlayingPicture().Get(video);') <
+     profiles.find('for (const std::string& id : KODI::SETTINGS::PROFILES::Settings())') <
+     profiles.find('one["here"] = ReachesFilm(route, id, facts ? facts->kind : Kind::HDR10, picture);') and
+     'Override(of, picture.video).value_or(settings->GetInt(of))' in film and
+     'return picture.Ready() && KODI::UPSCALER::IsFor(upscaler->second, KODI::UPSCALER::SettingsBy(now), '
+     'picture.width, picture.height, picture.animation, picture.fps);' in film and
+     'GetVideoFps(' not in film and
+     all('{CSettings::SETTING_VIDEOPLAYER_HADESUPSCALER%s, From::%s}' % (key, key) in film
+         for key in ('HD', 'SD', 'ANIME', 'FAST')),
+     'the browser tests all four controls against one snapshot and the overrides of that video')
+need('static KODI::UPSCALER::Picture previous; const auto picture = KODI::UPSCALER::PlayingPicture().Get(Video()); '
+     'if (!picture.SameControls(previous)) { previous = picture; ++g_changes; } out["v"] = g_changes;' in tell,
+     'an open browser page is told to ask for controls again if their scope changes')
 need('return UpscalerValueName(value);' in body(vs, 'std::string CGUIDialogVideoSettings::UpscalerChoiceName(') and
      re.search(r'settings->Save\(\);.*if \(decision && decision->profile >= 0 && '
                r'KODI::SETTINGS::PROFILES::ValueFor\(\*decision, id\)\)\n\s*KODI::MESSAGING::HELPERS::ShowOKDialogText\(.*'
@@ -118,6 +187,10 @@ need(re.search(r'settings->GetString\(CSettings::SETTING_VIDEOPLAYER_HADESUPSCAL
      re.search(r'InFolder\(m_item\.GetPath\(\), folder\) \|\|\s*KODI::UPSCALER::InFolder\(m_item\.GetDynPath\(\), folder\)',
                vp) is not None and 'PlayingAnimation().store(byGenre || byFolder);' in vp,
      'the player takes a video in the folder of animation as animation')
+
+prepare = body(vp, 'void CVideoPlayer::Prepare(')
+need(-1 < prepare.find('DVBRIDGE::NewVideo();') < prepare.find('KODI::UPSCALER::PlayingPicture().Begin(DVBRIDGE::VideoNumber());'),
+     'a new video starts without any settings from the previous picture')
 
 st = read('system/settings/settings.xml')
 for sid, kind in (('videoplayer.hadesupscalerfast', 'integer'), ('videoplayer.hadesupscaleranimefolder', 'path')):

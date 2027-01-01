@@ -148,7 +148,10 @@ need(re.search(r'if \(upscaling && m_dvBridge->UpscalerUncomposed\(\)\)\n\s*Disa
      'native: a picture not composed by the composer, or shaders that failed, turn it off for the rest of the video')
 need(re.search(r'if \(upscaling && m_dvStepForced < 0 && m_dvStepAuto\)\n\s*m_dvStepLevel = 0;', rd) is not None and
      'if (guiFrame && !upscaling && m_dvStepForced < 0 && m_dvStepAuto && foreseen != 0)' in rd and
-     'm_dvBridge->SetGuiLevel(guiFrame && !upscaling && m_dvStepForced < 0' in rd,
+     re.search(r'const int guiLevel = guiFrame && !upscaling && m_dvStepForced < 0 && m_dvStepAuto && foreseen != 0'
+               r'\s*\? m_dvGuiLevel\.Level\(foreseen, m_dvStepBase, DVRefreshPeriodMs\(\)\)'
+               r'\s*: 0;\s*m_dvBridge->SetGuiLevel\(guiLevel\);', rd) is not None and
+     rd.count('m_dvBridge->SetGuiLevel(') == 1,
      'native: while it draws, the frames at level 0 (a level that the settings force kept), none of the GUI')
 need('const bool measured = overlayFree && !still && !upscaling;' in rd and
      'const bool guiMeasured = guiFrame && !still && !reused && !upscaling && guiTop > 0;' in rd and

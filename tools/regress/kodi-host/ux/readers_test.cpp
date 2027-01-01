@@ -5,6 +5,7 @@
 
 // Exercise the actual property methods, dialog actions and publication gates.
 // Simulate the graphics lock, player, GPU sampler and the observations of the output.
+#include "cores/VideoPlayer/VideoRenderers/FilmShape.h"
 #include "utils/PlaybackSummary.h"
 #include "utils/PlayerInfoPublishing.h"
 
@@ -80,12 +81,12 @@ struct CGUIWindow : CCriticalSection
   std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> PlayerInfoLifetime() const;
   std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> AcquirePlayerInfo();
   void SetPlayerInfoRequest(const std::string& key, bool enable);
-  std::string GetPlayerInfoRequest(const std::string& key);
+  std::string GetPlayerInfoRequest(const std::string& key, const info::DetailAudio* audio = nullptr);
   bool PlayerInfoRequested(std::chrono::steady_clock::time_point now);
   uint64_t PlayerInfoEpoch() const;
   uint64_t BeginPlayerInfo();
   uint64_t PausePlayerInfo();
-  void FinishPlayerInfo(uint64_t epoch, bool settled);
+  void FinishPlayerInfo(uint64_t epoch, bool settled, const info::DetailAudio* audio = nullptr);
   std::map<String, CVariant, icompare> m_mapProperties;
   void SetProperty(const String&, const CVariant&);
   CVariant GetProperty(const String&) const;
@@ -223,8 +224,20 @@ struct CHadesPanelActions
 {
   static void Published() {}
 };
+struct Track
+{
+  uint64_t playback{10};
+  uint64_t stream{5};
+  bool playing{true};
+  uint64_t PlaybackGeneration() const { return playback; }
+  bool IsPlayingVideo() const { return film.playing; }
+  bool IsPlayingAudio() const { return playing && !IsPlayingVideo(); }
+  uint64_t StartedPlayerAudio() const { return stream; }
+};
+
 struct Output
 {
+  Track track;
   int reads{}, flashes{};
   bool interrupt{};
   String level;
@@ -239,10 +252,18 @@ struct Output
   std::map<String, String> m_dvPublished, m_playerInfoPublished;
   std::atomic<unsigned int> m_displayDeclaresGen{1};
   unsigned int m_declaresPublishedGen{};
-  std::shared_ptr<const int> m_declaresPublishedDisplay;
-  std::shared_ptr<const int> DeclaredDisplay() { return nullptr; }
-  std::map<String, String> DeclaresOf(const int*) { return {{"hades.tv.hdr", "hdr10"}}; }
-  std::pair<String, String> DVConverterSeen() { return {"active", "ok"}; }
+  struct Declared
+  {
+    bool SupportsLowLatencyDolbyVisionOnly() const { return true; }
+  };
+  std::shared_ptr<const Declared> m_declaresPublishedDisplay;
+  std::shared_ptr<const Declared> DeclaredDisplay() { return nullptr; }
+  std::map<String, String> DeclaresOf(const Declared*) { return {{"hades.tv.hdr", "hdr10"}}; }
+  // (what goes through the converter depends on the form that the display takes)
+  std::pair<String, String> DVConverterSeen(bool lowLatencyOnly)
+  {
+    return {"active", lowLatencyOnly ? "ask" : "ok"};
+  }
   struct Flash
   {
     int* count;
@@ -254,7 +275,7 @@ struct Output
   unsigned int OutputSaid(bool again) { return again ? std::abort(), 0 : 0; }
   void PublishDisplayDeclares();
   void PublishPlayerInfo(bool summary = false, std::optional<bool> visible = std::nullopt,
-                         bool opens = false);
+                         bool opens = false, std::optional<Clock::time_point> previousOutput = std::nullopt);
   void Beat(bool force);
   void Tick(int64_t ms, bool force = false)
   {
@@ -300,6 +321,8 @@ int main()
   verify("a settled video publishes only the summary when idle",
          read(mode) == "12/native" && read(scale) == "" && out.reads == 1 &&
              read(state) == "ready");
+  const auto measures = [] { return KODI::FILM_SHAPE::CFilmShape::Get().Looked(); };
+  verify("and nobody has the bars of its pictures measured", !measures());
   // Restore an unchanged summary and output even when nobody requested details.
   manager.root->ClearProperties();
   out.Tick(4000);
@@ -313,6 +336,7 @@ int main()
   const int initial = out.flashes;
   verify("the legacy flag publishes details without sampling the GPU",
          read(scale) == "12/native" && out.m_gpuSensors->sampling == 0);
+  verify("who reads the details has the shape of the film too", measures());
   manager.ActivateWindow(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
   out.Tick(5000);
   verify("O opens the original dialog", manager.page && !manager.other && out.m_gpuSensors->on);
@@ -336,6 +360,7 @@ int main()
   out.Tick(7000);
   verify("closing the last reader preserves the summary",
          read(scale) == "" && read(mode) == "12/native");
+  verify("and ends the measurement of the bars", !measures());
   // Independent proxies, the shared request and a periodic reader overlap.
   basic.m_showsHades = true;
   manager.ActivateWindow(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
@@ -553,6 +578,39 @@ int main()
   const auto sound = client.getProperty(sample);
   verify("audio has a sample without a settled revision",
          !sound.empty() && client.getProperty("hades.info.revision").empty());
+  const auto owned = [&](const Track& track)
+  {
+    const auto current = info::DetailAudio::Current(track, track);
+    return manager.root->GetPlayerInfoRequest(sample, &current);
+  };
+  auto music = delivery.track;
+  verify("an unchanged radio stream keeps its signal", owned(music) == sound);
+  ++music.playback;
+  verify("a new playback cannot inherit audio from the same output", owned(music).empty());
+  music = delivery.track;
+  ++music.stream;
+  verify("a new stream cannot inherit a sample from the same player", owned(music).empty());
+  music = delivery.track;
+  music.playing = false;
+  verify("the menu cannot inherit a song's audio", owned(music).empty());
+  // No stream has reached the output yet. The absence of music is
+  // distinct from a new track, even before either counter has advanced.
+  CGUIWindow source;
+  const info::DetailAudio quiet{0, 0, true}, idle{};
+  source.FinishPlayerInfo(source.BeginPlayerInfo(), false, &quiet);
+  verify("the first audio sample cannot stand in for idle",
+         !source.GetPlayerInfoRequest(sample, &quiet).empty() &&
+             source.GetPlayerInfoRequest(sample, &idle).empty());
+  source.FinishPlayerInfo(source.PausePlayerInfo(), false);
+  verify("an output refresh keeps the current audio owner",
+         !source.GetPlayerInfoRequest(sample, &quiet).empty());
+  source.FinishPlayerInfo(source.BeginPlayerInfo(), false, &idle);
+  verify("a menu sample belongs only to the menu",
+         !source.GetPlayerInfoRequest(sample, &idle).empty() &&
+             source.GetPlayerInfoRequest(sample, &quiet).empty());
+  source.FinishPlayerInfo(source.BeginPlayerInfo(), false);
+  verify("a later delivery cannot reuse a retired audio owner",
+         source.GetPlayerInfoRequest(sample, &idle).empty());
   client.clearProperty("HADES.INFO.SAMPLE");
   verify("a client cannot clear a sample", client.getProperty(sample) == sound);
   const auto partial = manager.root->BeginPlayerInfo();
@@ -632,6 +690,13 @@ int main()
     playbackInfo.level = std::to_string(i);
     playbackInfo.detailLag = i % 2 == 0 ? 300us : 0us;
     const auto previous = mobile.getProperty(rev);
+    // The output sees one millisecond left. A later clock read in the
+    // detail publisher reaches the deadline on the same frame.
+    const auto lag = playbackInfo.detailLag;
+    playbackInfo.detailLag = 1ms;
+    playbackInfo.Tick(sceneTime - 1);
+    steady &= mobile.getProperty(rev) == previous && mobile.getProperty(sample) == previous;
+    playbackInfo.detailLag = lag;
     playbackInfo.Tick(sceneTime);
     const auto current = mobile.getProperty(rev);
     complete &= !current.empty() && current != previous && mobile.getProperty(sample) == current &&

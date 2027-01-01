@@ -62,10 +62,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 (cherry picked from commit 9b40c5bab9f4ec5155a15b4402ab6bc93c45c8c4)
 ---
  xbmc/application/Application.cpp              |   6 +
- xbmc/interfaces/json-rpc/PlayerOperations.cpp |  34 ++++-
- xbmc/pictures/GUIWindowSlideShow.cpp          | 119 ++++++++++++++++--
+ xbmc/interfaces/json-rpc/PlayerOperations.cpp |  34 +++++-
+ xbmc/pictures/GUIWindowSlideShow.cpp          | 111 ++++++++++++++++--
  xbmc/pictures/GUIWindowSlideShow.h            |   3 +
- 4 files changed, 144 insertions(+), 18 deletions(-)
+ 4 files changed, 138 insertions(+), 16 deletions(-)
 
 diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
 index 03db1122392b3a2aa7be136a1882ddf7946dc299..bbb30e8fa91699b1251c51f64149e29c20e3dc2b 100644
@@ -159,7 +159,7 @@ index 05a13f694384f5f42366dd199edc592109fb7432..1c6871c7a1ddb392490a88e5c98f7c91
        break;
      }
 diff --git a/xbmc/pictures/GUIWindowSlideShow.cpp b/xbmc/pictures/GUIWindowSlideShow.cpp
-index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433ff2e3ce78 100644
+index 20331575e74a5be269d5f85ec46534ffc075fc74..fd1616971df68a4e06f66067cdc5ca54179e6676 100644
 --- a/xbmc/pictures/GUIWindowSlideShow.cpp
 +++ b/xbmc/pictures/GUIWindowSlideShow.cpp
 @@ -13,6 +13,7 @@
@@ -208,22 +208,7 @@ index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433f
    bool bSlideShow = m_bSlideShow && !m_bPause && !m_bPlayingVideo;
    // A thumbnail still loading into the current image would land after the skip, so wait for it
    const bool loadingCurrent = m_pBackgroundLoader->IsLoading() &&
-@@ -771,8 +789,12 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
-     m_fRotate = 0.0f;
-   }
- 
--  if (bPlayVideo && !PlayVideo())
--      return;
-+  if (bPlayVideo)
-+  {
-+    // The slides can be cleared while the video is opened
-+    PlayVideo();
-+    return;
-+  }
- 
-   // Only the current and next pictures' clips can still play
-   if (m_iMotionClipsSlide != m_iCurrentSlide)
-@@ -1174,6 +1196,14 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+@@ -1181,6 +1199,14 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
        else
          m_Resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
  
@@ -238,7 +223,7 @@ index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433f
        CGUIDialog::OnMessage(message);
  
        // turn off slideshow if we only have 1 image
-@@ -1224,20 +1254,27 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+@@ -1231,20 +1257,27 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
        }
        break;
  
@@ -274,7 +259,7 @@ index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433f
        }
        break;
  
-@@ -1248,7 +1285,7 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+@@ -1255,7 +1288,7 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
            EndMotion();
            break;
          }
@@ -283,7 +268,7 @@ index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433f
          {
            m_bPlayingVideo = false;
            m_iVideoSlide = -1;
-@@ -1279,10 +1316,16 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
+@@ -1287,10 +1320,16 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
            break;
          }
          // While a player is running, the error is a late one from a video already left behind
@@ -301,7 +286,7 @@ index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433f
            // Skip it like a picture that won't load. m_iVideoSlide stays set, so it isn't retried.
            CLog::Log(LOGINFO, "set video {} unplayable", m_slides.at(m_iVideoSlide)->GetPath());
            m_slides.at(m_iVideoSlide)->SetProperty("unplayable", true);
-@@ -1395,20 +1438,52 @@ bool CGUIWindowSlideShow::PlayVideo()
+@@ -1404,10 +1443,33 @@ bool CGUIWindowSlideShow::PlayVideo()
    // The clip plays inside the slideshow, so it mustn't switch the display mode like a film
    const bool startWindowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
    CMediaSettings::GetInstance().SetMediaStartWindowed(true);
@@ -335,7 +320,8 @@ index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433f
    else
    {
      CLog::Log(LOGINFO, "set video {} unplayable", item->GetPath());
-     item->SetProperty("unplayable", true);
+@@ -1415,10 +1477,19 @@ bool CGUIWindowSlideShow::PlayVideo()
+     MarkDirtyRegion();
    }
    // m_iVideoSlide stays set, so the video isn't retried while it's showing
 -  m_bPlayingVideo = false;
@@ -355,7 +341,7 @@ index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433f
  bool CGUIWindowSlideShow::PlayMotion()
  {
    const std::string clip = GetMotionClip(*m_slides.at(m_iCurrentSlide));
-@@ -1542,9 +1617,17 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
+@@ -1552,9 +1623,17 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
  
  void CGUIWindowSlideShow::Shuffle()
  {
@@ -373,7 +359,7 @@ index 12ea6f7aa6b28364a66d46021d5eafce1805594d..4ae249bcf49ddb39912a4047f0dd433f
    m_bShuffled = true;
  
    AnnouncePropertyChanged("shuffled", true);
-@@ -1596,6 +1679,16 @@ void CGUIWindowSlideShow::RunSlideShow(const std::string& strPath,
+@@ -1606,6 +1685,16 @@ void CGUIWindowSlideShow::RunSlideShow(const std::string& strPath,
    if (appPlayer->IsPlayingVideo())
      g_application.StopPlaying();
  

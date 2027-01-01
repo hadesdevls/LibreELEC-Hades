@@ -1,0 +1,1011 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:00:49 +0000
+Subject: [PATCH] Web: chapters by name, live TV by its program, and no
+ spoilers
+
+The page keeps back what the TV keeps back of an episode that was not
+watched. A chapter has its name, and a channel the program that is on.
+---
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp         |   5 +
+ xbmc/network/hadesweb/CMakeLists.txt          |   5 +-
+ xbmc/network/hadesweb/HadesWeb.cpp            |  56 +++++-
+ xbmc/network/hadesweb/HadesWeb.h              |   7 +
+ xbmc/network/hadesweb/LiveSpan.h              |  65 +++++++
+ xbmc/network/hadesweb/WebLibrary.cpp          | 162 +++++++++++++---
+ xbmc/video/CMakeLists.txt                     |   2 +
+ xbmc/video/ChapterName.h                      | 181 ++++++++++++++++++
+ xbmc/video/UnwatchedInfo.cpp                  |  51 +++++
+ xbmc/video/UnwatchedInfo.h                    |  24 +++
+ xbmc/video/dialogs/ChapterLabel.h             |  17 --
+ .../video/dialogs/GUIDialogVideoBookmarks.cpp |  12 +-
+ 12 files changed, 537 insertions(+), 50 deletions(-)
+ create mode 100644 xbmc/network/hadesweb/LiveSpan.h
+ create mode 100644 xbmc/video/ChapterName.h
+ create mode 100644 xbmc/video/UnwatchedInfo.cpp
+ create mode 100644 xbmc/video/UnwatchedInfo.h
+
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index a1734f97d5cd82fdc93ffe3c2108832e1efaea44..465f02d82bb8d762eee8b1715b0d43b5511702c5 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -40,6 +40,7 @@
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
++#include "video/ChapterName.h"
+ #include "windowing/WinSystem.h"
+ #ifdef HAVE_DVBRIDGE
+ #include "video/dialogs/ChapterLabel.h"
+@@ -323,6 +324,10 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
+       return true;
+     case PLAYER_CHAPTERNAME:
+       m_appPlayer->GetChapterName(value);
++      // (Hades: only a name; the skins put the number beside it)
++      value = KODI::VIDEO::ChapterName(
++          value, m_appPlayer->GetChapter(),
++          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(25010));
+       return true;
+     case PLAYER_PATH:
+     case PLAYER_FILENAME:
+diff --git a/xbmc/network/hadesweb/CMakeLists.txt b/xbmc/network/hadesweb/CMakeLists.txt
+index 127d91aa150135ecae0fc2e70c26749c10535f10..0fcb2ff8581c5cb6570ee6cca0e66d9c8594fe2e 100644
+--- a/xbmc/network/hadesweb/CMakeLists.txt
++++ b/xbmc/network/hadesweb/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(SOURCES Channel.cpp
+             WebButtons.cpp
+             WebCalibration.cpp
+             WebCopies.cpp
++            WebEars.cpp
+             WebFilm.cpp
+             WebHand.cpp
+             WebHeard.cpp
+@@ -21,12 +22,12 @@ set(SOURCES Channel.cpp
+             WebPicture.cpp
+             WebProjector.cpp
+             WebRoom.cpp
+-            WebEars.cpp
+             WebScenes.cpp
+             WebScreen.cpp
+             WebSettings.cpp
+             WebSound.cpp
+             WebSpeakers.cpp
++            WebTheme.cpp
+             WebTv.cpp)
+ 
+ set(HEADERS Actions.h
+@@ -40,6 +41,8 @@ set(HEADERS Actions.h
+             History.h
+             InputLevel.h
+             LibraryPage.h
++            LiveSpan.h
++            LogoPlate.h
+             Live.h
+             Moments.h
+             NextUp.h
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index d634e982935b5af29cabbe42b0bbd9a05c19d493..934dc59af04ca21b246cfded94ccab95a34740e8 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -48,7 +48,9 @@
+ #include "peripherals/devices/PeripheralCecAdapter.h"
+ #include "platform/linux/DBusMessage.h"
+ #include "platform/linux/DBusUtil.h"
++#include "pvr/PVRManager.h"
+ #include "pvr/channels/PVRChannel.h"
++#include "pvr/epg/EpgInfoTag.h"
+ #include "rescue/Helper.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -56,6 +58,7 @@
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
++#include "video/ChapterName.h"
+ #include "video/VideoInfoTag.h"
+ 
+ #include <array>
+@@ -867,7 +870,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return PARTS::Speakers(order, answer);
+   if (in(Op::ROOM, Op::ROOM_DO))
+     return PARTS::Room(order, answer);
+-  if (in(Op::HEARD, Op::HEARD_SCREEN))
++  if (in(Op::HEARD, Op::VOICES) || in(Op::HEARD_FILM, Op::HEARD_SCREEN) || order.op == Op::SOUND_AGAIN)
+     return PARTS::Heard(order, answer);
+   if (in(Op::EARS_IN, Op::EARS_DO))
+     return PARTS::Ears(order, answer);
+@@ -967,7 +970,8 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+       if (can && jump->op == Op::SEEK_BY)
+         player->GetSeekHandler().SeekSeconds(jump->number);
+       else if (can)
+-        player->SeekTime(std::min<int64_t>(jump->number * int64_t{1000}, player->GetTotalTime()));
++        // (a channel that can go back keeps only the last part of what it had)
++        player->SeekTime(std::max(player->GetMinTime(), std::min(jump->number * int64_t{1000}, player->GetMaxTime())));
+       return;
+     }
+     case Op::VOLUME_BY:
+@@ -1061,6 +1065,37 @@ Result CHadesWeb::Write(const Order& order)
+ 
+ // ---------------------------------------------------------------------------------------------- what the phones are told
+ 
++CVariant CHadesWeb::Programme(const CFileItem& item, int64_t time)
++{
++  CVariant out(CVariant::VariantTypeObject);
++  const auto player = Player();
++  // What there is of it to go back to. It grows all the time, and is told now and then
++  const auto kept = HADESWEB::CLiveSpan::Kept(player->GetMinTime(), player->GetMaxTime());
++  if (kept)
++  {
++    out["from"] = kept->from;
++    out["to"] = kept->to;
++  }
++  const auto channel = item.GetPVRChannelInfoTag();
++  // (the one that is seen, which is not the one of now for whoever paused the channel)
++  const auto programme = channel ? channel->GetEPGNow() : nullptr;
++  if (!programme || CServiceBroker::GetPVRManager().IsParentalLocked(programme))
++    return out;
++  time_t begins = 0, ends = 0;
++  programme->StartAsUTC().GetAsTime(begins);
++  programme->EndAsUTC().GetAsTime(ends);
++  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                          std::chrono::system_clock::now().time_since_epoch())
++                          .count();
++  if (const auto span = m_live.Of(begins, ends, player->GetStartTime(), time, now))
++  {
++    out["from"] = span->from;
++    out["to"] = span->to;
++    out["begins"] = static_cast<int64_t>(begins);
++  }
++  return out;
++}
++
+ void CHadesWeb::Gather()
+ {
+   auto* gui = CServiceBroker::GetGUI();
+@@ -1092,7 +1127,10 @@ void CHadesWeb::Gather()
+     std::string title, more;
+     if (item.HasPVRChannelInfoTag())
+     {
+-      title = CGUIInfoLabel::GetLabel("$INFO[VideoPlayer.Title]$INFO[MusicPlayer.Title]", INFO::DEFAULT_CONTEXT);
++      // (both have it, of a TV channel and of one of the radio)
++      title = CGUIInfoLabel::GetLabel("$INFO[VideoPlayer.Title]", INFO::DEFAULT_CONTEXT);
++      if (title.empty())
++        title = CGUIInfoLabel::GetLabel("$INFO[MusicPlayer.Title]", INFO::DEFAULT_CONTEXT);
+       more = item.GetPVRChannelInfoTag()->ChannelName();
+     }
+     else if (item.HasVideoInfoTag())
+@@ -1133,8 +1171,15 @@ void CHadesWeb::Gather()
+     now["t"] = m_toldTime;
+     now["at"] = m_toldAt;
+     now["speed"] = static_cast<double>(m_toldSpeed);
+-    now["d"] = player->GetTotalTime();
+     now["seek"] = player->CanSeek();
++    // (what is live has no end that the player knows: only the guide says when a programme ends)
++    if (const bool live = item.HasPVRChannelInfoTag() || player->IsLiveStream(); live)
++    {
++      now["live"] = Programme(item, time);
++      now["d"] = 0;
++    }
++    else
++      now["d"] = player->GetTotalTime();
+     if (chapters > 1)
+     {
+       now["chapters"] = chapters;
+@@ -1150,12 +1195,13 @@ void CHadesWeb::Gather()
+                         chapters > 1 ? CServiceBroker::GetDataCacheCore().GetChapters() : nullptr))
+   {
+     CVariant marks(CVariant::VariantTypeArray);
++    const std::string numbered = PARTS::Text(25010);
+     size_t index = 0;
+     for (const auto& [name, start] : m_chapters.Shown())
+     {
+       CVariant mark(CVariant::VariantTypeArray);
+       mark.push_back(start);
+-      mark.push_back(HADESWEB::CleanName(name));
++      mark.push_back(HADESWEB::CleanName(KODI::VIDEO::ChapterName(name, static_cast<int>(index) + 1, numbered)));
+       mark.push_back(m_chapters.Token(++index));
+       marks.push_back(std::move(mark));
+     }
+diff --git a/xbmc/network/hadesweb/HadesWeb.h b/xbmc/network/hadesweb/HadesWeb.h
+index d1c7ec071dfe28abf173977b6f5006673159aee9..e24e9ce0b346b74dc2c360a1018f7c82c386ae3e 100644
+--- a/xbmc/network/hadesweb/HadesWeb.h
++++ b/xbmc/network/hadesweb/HadesWeb.h
+@@ -11,6 +11,7 @@
+ #include "ChapterList.h"
+ #include "Orders.h"
+ #include "App.h"
++#include "LiveSpan.h"
+ #include "Service.h"
+ #include "interfaces/IAnnouncer.h"
+ 
+@@ -20,6 +21,8 @@
+ #include <string>
+ #include <vector>
+ 
++class CFileItem;
++
+ /*!
+  * \brief "Hades in your browser": what the page in a phone's browser has of Kodi (services.hadesweb, off by default)
+  *
+@@ -128,6 +131,9 @@ private:
+   HADESWEB::Result Volume(const HADESWEB::Order& order);
+   HADESWEB::Result Write(const HADESWEB::Order& order);
+   void Gather();
++  //! What the phones are told of a channel, and of any other thing without an end: where its programme begins and ends in
++  //! the time of the player, if the guide says it; else where what the player keeps of it does
++  CVariant Programme(const CFileItem& item, int64_t time);
+   void Done(uint64_t ticket,
+             HADESWEB::Result result,
+             HADESWEB::Bytes&& given = {},
+@@ -152,5 +158,6 @@ private:
+   float m_toldSpeed{0.0f};
+   std::string m_toldWhat;
+   HADESWEB::CChapterList m_chapters;
++  HADESWEB::CLiveSpan m_live;
+   std::string m_marks;
+ };
+diff --git a/xbmc/network/hadesweb/LiveSpan.h b/xbmc/network/hadesweb/LiveSpan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1832c754e0de0594a3a091e305201233bb60e329
+--- /dev/null
++++ b/xbmc/network/hadesweb/LiveSpan.h
+@@ -0,0 +1,65 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++#include <optional>
++
++namespace HADESWEB
++{
++/*!
++ * \brief Hades: where the programme of a channel begins and ends, in the time of the player
++ *
++ * What the player has of a channel is what it keeps of it to go back, and its length is only until now: taken for a film, it
++ * is always about to end. Where the channel is by the clock (also behind the broadcast, after a pause) says how far the
++ * programme is, by the guide.
++ */
++class CLiveSpan
++{
++public:
++  struct Span
++  {
++    int64_t from{0}; //!< ms; before 0: it began before the player did
++    int64_t to{0};
++    bool operator==(const Span&) const = default;
++  };
++
++  //! What the player keeps, in steps of some seconds, so that it is not another one each time that it is looked at
++  static std::optional<Span> Kept(int64_t min, int64_t max)
++  {
++    const Span span{(min + STEP - 1) / STEP * STEP, max / STEP * STEP};
++    return min >= 0 && span.to > span.from ? std::optional(span) : std::nullopt;
++  }
++
++  /*!
++   * \param begins, ends of the programme, in seconds since 1970
++   * \param started the same of the time 0 of the player, or 0: the channel cannot go back, and what is seen is of now
++   * \param time of the player, in ms
++   * \param now in ms since 1970
++   */
++  std::optional<Span> Of(int64_t begins, int64_t ends, int64_t started, int64_t time, int64_t now)
++  {
++    if (begins <= 0 || ends <= begins)
++      return std::nullopt;
++    const int64_t length = (ends - begins) * 1000;
++    const int64_t from = started > 0 ? (begins - started) * 1000 : time - (now - begins * 1000);
++    // (without that time it comes of two clocks: it is not told again because of the moment between them)
++    if (started > 0 || begins != m_begins || std::abs(from - m_from) > MAY_DIFFER)
++      m_from = from;
++    m_begins = begins;
++    return Span{m_from, m_from + length};
++  }
++
++private:
++  static constexpr int64_t MAY_DIFFER = 2000, STEP = 10000;
++  int64_t m_begins{0};
++  int64_t m_from{0};
++};
++} // namespace HADESWEB
+diff --git a/xbmc/network/hadesweb/WebLibrary.cpp b/xbmc/network/hadesweb/WebLibrary.cpp
+index 17d62536dcf3aa444fb637b5ccc25990aadec835..8360e9aa32eabf286b98a7511d24e72d7d4dc15a 100644
+--- a/xbmc/network/hadesweb/WebLibrary.cpp
++++ b/xbmc/network/hadesweb/WebLibrary.cpp
+@@ -10,6 +10,7 @@
+ #include "FileItemList.h"
+ #include "GUIPassword.h"
+ #include "LibraryPage.h"
++#include "LogoPlate.h"
+ #include "NextUp.h"
+ #include "Parts.h"
+ #include "PlayListPlayer.h"
+@@ -41,12 +42,19 @@
+ #include "pictures/Picture.h"
+ #include "playlists/PlayList.h"
+ #include "profiles/ProfileManager.h"
++#include "pvr/PVRManager.h"
++#include "pvr/channels/PVRChannel.h"
++#include "pvr/channels/PVRChannelGroupMember.h"
++#include "pvr/epg/EpgInfoTag.h"
++#include "pvr/recordings/PVRRecording.h"
+ #include "resources/LocalizeStrings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/ExecString.h"
+ #include "utils/JSONVariantWriter.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
++#include "video/UnwatchedInfo.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoTag.h"
+@@ -140,9 +148,17 @@ std::string Art(const CFileItem& item, bool wide)
+   static const std::vector<std::string> WIDE{"landscape", "tvshow.landscape", "fanart", "tvshow.fanart", "thumb", "poster", "icon"};
+   // (that of an episode is of itself; the others would be the same for all those of its series)
+   static const std::vector<std::string> EPISODE{"thumb", "tvshow.landscape", "tvshow.fanart", "tvshow.poster", "icon"};
+-  const bool episode = item.HasVideoInfoTag() && item.GetVideoInfoTag()->m_type == MediaTypeEpisode;
+-  for (const auto& kind : !wide ? TALL : episode ? EPISODE : WIDE)
+-    if (const std::string art = item.GetArt(kind); !art.empty() && !StringUtils::StartsWith(art, "Default"))
++  // (and that of one that nobody has watched may tell too much of it: where the TV keeps it for later, so does the phone)
++  static const std::vector<std::string> LATER{"poster", "tvshow.poster", "season.poster", "tvshow.landscape", "tvshow.fanart", "fanart"};
++  static const std::vector<std::string> LATER_WIDE{"tvshow.landscape", "tvshow.fanart", "fanart", "tvshow.poster", "season.poster", "poster"};
++  const auto* tag = item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr;
++  const bool later = tag && KODI::VIDEO::HidesPicture(*tag);
++  const bool episode = tag && tag->m_type == MediaTypeEpisode;
++  for (const auto& kind : later ? (wide ? LATER_WIDE : LATER) : !wide ? TALL : episode ? EPISODE : WIDE)
++    if (const std::string art = item.GetArt(kind);
++        !art.empty() && !StringUtils::StartsWith(art, "Default") &&
++        // (an add-on may give the same one by another name)
++        !(later && (art == item.GetArt("thumb") || art == item.GetArt("icon"))))
+       return art;
+   return "";
+ }
+@@ -161,16 +177,30 @@ struct Cover
+ };
+ Cover g_cover;
+ 
+-Bytes Jpeg(CTexture& texture, uint32_t width)
++Bytes Jpeg(uint8_t* pixels, uint32_t wide, uint32_t tall, uint32_t pitch, uint32_t width)
+ {
+   uint32_t w = width, h = width * 3 / 2;
+   uint8_t* data = nullptr;
+   size_t size = 0;
+-  const bool made = CPicture::ResizeTexture("cover.jpg", &texture, w, h, data, size);
++  const bool made = CPicture::ResizeTexture("cover.jpg", pixels, wide, tall, pitch, w, h, data, size);
+   const std::unique_ptr<uint8_t[]> owned(data);
+   return made ? Bytes(data, data + size) : Bytes();
+ }
+ 
++Bytes Jpeg(CTexture& texture, uint32_t width)
++{
++  return Jpeg(texture.GetPixels(), texture.GetWidth(), texture.GetHeight(), texture.GetPitch(), width);
++}
++
++//! That of a channel is a logo, which is drawn on nothing
++Bytes JpegOfTv(CTexture& texture, uint32_t width)
++{
++  if (!LogoPlate::IsLogo(texture.GetPixels(), texture.GetWidth(), texture.GetHeight(), texture.GetPitch()))
++    return Jpeg(texture, width);
++  LogoPlate plate(texture.GetPixels(), texture.GetWidth(), texture.GetHeight(), texture.GetPitch(), width);
++  return Jpeg(plate.pixels.data(), plate.width, plate.height, plate.width * 4, width);
++}
++
+ /*!
+  * \brief The file that Kodi keeps of a picture, on a thread that may wait for the disk
+  *
+@@ -259,6 +289,51 @@ std::string Story(std::string text)
+   return text;
+ }
+ 
++//! What it is about, or that the TV does not tell it before it has been watched
++std::string Plot(const CVideoInfoTag& tag)
++{
++  const std::string& plot = tag.m_strPlot.empty() ? tag.m_strPlotOutline : tag.m_strPlot;
++  return !plot.empty() && KODI::VIDEO::HidesPlot(tag) ? Text(20370) : Story(plot);
++}
++
++//! A channel or a recording. What is on in this house is for who may use its TV: a guest is told nothing of it
++bool OfTv(const CFileItem& item)
++{
++  return item.HasPVRChannelGroupMemberInfoTag() || item.HasPVRRecordingInfoTag();
++}
++
++//! What a channel shows: the programme of now, or the one that comes next if it was found by it (KODI::HOME::FindChannels).
++//! With the code of the parents before it, that there is one, and nothing else
++CVariant Broadcast(const CFileItem& item, bool whole)
++{
++  CVariant out(CVariant::VariantTypeObject);
++  const auto member = item.GetPVRChannelGroupMemberInfoTag();
++  const auto channel = member->Channel();
++  const auto& pvr = CServiceBroker::GetPVRManager();
++  out["n"] = member->ChannelNumber().FormattedChannelNumber();
++  const bool next = item.GetProperty("Found.Next").asBoolean();
++  const auto programme = next ? channel->GetEPGNext() : channel->GetEPGNow();
++  if (pvr.IsParentalLocked(channel) || pvr.IsParentalLocked(programme))
++  {
++    out["t"] = Text(19266);
++    out["lock"] = true;
++  }
++  else if (programme)
++  {
++    time_t from = 0, to = 0;
++    programme->StartAsUTC().GetAsTime(from);
++    programme->EndAsUTC().GetAsTime(to);
++    out["t"] = Story(programme->Title());
++    out["from"] = static_cast<int64_t>(from);
++    out["to"] = static_cast<int64_t>(to);
++    if (next)
++      out["next"] = true;
++    if (whole)
++      out["plot"] = Story(programme->Plot());
++  }
++  return out;
++}
++
+ //! Something of the library that tells more by itself, here and not on the TV: see Inside()
+ bool HasInside(const CFileItem& item)
+ {
+@@ -283,11 +358,22 @@ CVariant About(const Item& item)
+     out["as"] = item->GetLabel2(); // (of films or of series, and how many)
+   if (!PictureName(*item).empty())
+     out["art"] = true;
++  if (item->HasPVRChannelGroupMemberInfoTag())
++    out["tv"] = Broadcast(*item, false);
++  const auto recording = item->GetPVRRecordingInfoTag();
++  if (recording)
++  {
++    time_t when = 0;
++    recording->RecordingTimeAsUTC().GetAsTime(when);
++    out["rec"]["from"] = static_cast<int64_t>(when);
++    out["rec"]["t"] = Story(recording->EpisodeName());
++    out["rec"]["c"] = Story(recording->ChannelName());
++  }
+   if (item->HasVideoInfoTag())
+   {
+     const CVideoInfoTag& tag = *item->GetVideoInfoTag();
+-    // (a series is not of itself, and of a series or a season those are how many it has)
+-    if (!tag.m_strShowTitle.empty() && tag.m_type != MediaTypeTvShow)
++    // (a series is not of itself, and of a series or a season those are how many it has. In a recording it is the episode)
++    if (!recording && !tag.m_strShowTitle.empty() && tag.m_type != MediaTypeTvShow)
+     {
+       out["show"] = tag.m_strShowTitle;
+       if (tag.m_iSeason >= 0 && tag.m_iEpisode >= 0 && !item->IsFolder())
+@@ -313,13 +399,20 @@ CVariant Brief(const Item& item)
+   return out;
+ }
+ 
+-CVariant Card(const Item& item, bool numbered)
++CVariant Card(const Item& item, bool numbered, bool tv)
+ {
+   CVariant out = numbered ? Brief(item) : About(item);
++  if (tv && item->HasPVRChannelGroupMemberInfoTag())
++    out["tv"] = Broadcast(*item, true);
++  else if (!tv)
++  {
++    out.erase("tv");
++    out.erase("rec");
++  }
+   if (item->HasVideoInfoTag())
+   {
+     const CVideoInfoTag& tag = *item->GetVideoInfoTag();
+-    out["plot"] = Story(tag.m_strPlot.empty() ? tag.m_strPlotOutline : tag.m_strPlot);
++    out["plot"] = Plot(tag);
+     out["min"] = static_cast<int>(tag.GetDuration() / 60);
+     CVariant genres(CVariant::VariantTypeArray);
+     for (size_t i = 0; i < std::min<size_t>(tag.m_genre.size(), 3); ++i)
+@@ -531,6 +624,7 @@ size_t MostOf(std::string_view group)
+   static const std::map<std::string_view, size_t> MOST{{"films", 20},    {"series", 12},
+                                                        {"sets", 6},      {"people", 10},
+                                                        {"episodes", 10}, {"musicvideos", 6},
++                                                       {"channels", 8},  {"recordings", 4},
+                                                        {"genres", 4}};
+   const auto it = MOST.find(group);
+   return it == MOST.end() ? 0 : it->second;
+@@ -540,14 +634,15 @@ size_t MostOf(std::string_view group)
+  * \brief What there is for a few words: first what is found by its name, as the search of the TV does it (the best first,
+  *        with accents or without them), each kind of thing apart; and then what has the words in any place of its name or
+  *        in its story, and what an add-on has on Home
++ * \param tv also the channels and the recordings
+  */
+-void Look(const std::string& words, const CAnswer& answer, std::optional<LibraryPage> page = std::nullopt)
++void Look(const std::string& words, bool tv, const CAnswer& answer, std::optional<LibraryPage> page = std::nullopt)
+ {
+   if (words.size() < 2)
+     return answer(CVariant(CVariant::VariantTypeArray));
+   const int profile = KODI::HOME::ActiveProfile();
+   CServiceBroker::GetJobManager()->Submit(
+-      [answer, words, profile, page]() mutable
++      [answer, words, tv, profile, page]() mutable
+       {
+         struct Hit
+         {
+@@ -561,6 +656,9 @@ void Look(const std::string& words, const CAnswer& answer, std::optional<Library
+           if (have.insert(NameOf(*item)).second)
+             found->push_back({item, kind});
+         };
++        // (one that is only there because of its story would tell what the TV does not tell yet)
++        const auto keptBack = [](LibraryPage::Source source, const CFileItem& item)
++        { return source == LibraryPage::PLOT && KODI::VIDEO::HidesPlot(*item.GetVideoInfoTag()); };
+         CVideoDatabase db;
+         const bool opened = page && db.Open();
+         if (page && !opened && std::ranges::any_of(page->start, [](int n) { return n != 0; }))
+@@ -569,7 +667,8 @@ void Look(const std::string& words, const CAnswer& answer, std::optional<Library
+         {
+           CFileItemList items;
+           const int most = static_cast<int>(MostOf(group.name));
+-          if (!most || (page && page->start[LibraryPage::BEST]) ||
++          const bool ofTv = group.name == "channels" || group.name == "recordings";
++          if (!most || (ofTv && !tv) || (page && page->start[LibraryPage::BEST]) ||
+               !KODI::HOME::ListFound(std::string(group.name), words, items, VideoDbDetailsNone))
+             continue;
+           for (int i = 0; i < std::min(items.Size(), most); ++i)
+@@ -586,7 +685,8 @@ void Look(const std::string& words, const CAnswer& answer, std::optional<Library
+           if (!opened)
+           {
+             for (const Item& item : List(url))
+-              add(item);
++              if (!keptBack(source, *item))
++                add(item);
+             return;
+           }
+           while (queries > 0 && !failed)
+@@ -615,10 +715,15 @@ void Look(const std::string& words, const CAnswer& answer, std::optional<Library
+               failed = true;
+               return;
+             }
++            int told = 0;
+             for (int i = 0; i < items.Size(); ++i)
+-              add(items[i]);
++              if (!keptBack(source, *items[i]))
++              {
++                add(items[i]);
++                ++told;
++              }
+             page->Advance(source, scanned, take);
+-            if (items.Size() || scanned < take)
++            if (told || scanned < take)
+               return;
+           }
+         };
+@@ -862,6 +967,13 @@ void Play(const Item& item, bool anew, const CAnswer& answer)
+       CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr, favourite.GetExecString());
+     return;
+   }
++  if (OfTv(*item))
++  {
++    // (as when it is chosen on the TV, where the code of the parents is asked for)
++    const CExecString exec{"PlayMedia", *item, !item->HasPVRRecordingInfoTag() ? "" : anew ? "noresume" : "resume"};
++    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr, exec.GetExecString());
++    return;
++  }
+   if (item->IsFolder())
+   {
+     // (its page, or where the TV shows folders: from there, whoever has the phone uses the arrows)
+@@ -875,7 +987,9 @@ void Play(const Item& item, bool anew, const CAnswer& answer)
+ 
+ Result Next(const Item& item)
+ {
+-  if (item->IsFolder() || item->IsFavourite() || item->GetProperty("Continue.Runs").asBoolean())
++  // (a channel has no end to come after)
++  if (item->IsFolder() || item->IsFavourite() || item->GetProperty("Continue.Runs").asBoolean() ||
++      item->HasPVRChannelGroupMemberInfoTag())
+     return Result::NOT_THAT;
+   if (!Player()->IsPlaying())
+     return Result::NOTHING;
+@@ -976,7 +1090,10 @@ std::string LabelOf(const CFileItem& item)
+ std::string PictureName(const CFileItem& item)
+ {
+   const std::string art = Art(item, false);
+-  return art.empty() && item.HasVideoInfoTag() && item.GetVideoInfoTag()->m_iDbId > 0 ? NameOf(item) : art;
++  if (!art.empty() || !item.HasVideoInfoTag() || item.GetVideoInfoTag()->m_iDbId <= 0)
++    return art;
++  // (once it has been watched it is another picture, and has another name)
++  return NameOf(item) + (KODI::VIDEO::HidesPicture(*item.GetVideoInfoTag()) ? "/later" : "");
+ }
+ 
+ void GivePicture(const CFileItem& item, bool wide, uint32_t most, const CAnswer& answer)
+@@ -994,7 +1111,7 @@ void GivePicture(const CFileItem& item, bool wide, uint32_t most, const CAnswer&
+         if (kept.empty())
+           return answer(why);
+         const auto texture = CTexture::LoadFromFile(kept, most, most * 3 / 2, CAspectRatio::KEEP);
+-        Bytes image = texture ? Jpeg(*texture, most) : Bytes();
++        Bytes image = !texture ? Bytes() : OfTv(*one) ? JpegOfTv(*texture, most) : Jpeg(*texture, most);
+         image.empty() ? answer(Result::NOTHING) : Say(std::move(image), answer);
+       },
+       CJob::PRIORITY_NORMAL);
+@@ -1053,10 +1170,10 @@ void Library(const Order& order, const CAnswer& answer)
+     case Op::ROWS:
+       return Rows(answer);
+     case Op::FIND:
+-      return Look(order.text, answer);
++      return Look(order.text, order.level >= Level::REMOTE, answer);
+     case Op::FIND_PAGE:
+       if (const auto page = LibraryPage::Read(order.name))
+-        return Look(order.text, answer, page);
++        return Look(order.text, order.level >= Level::REMOTE, answer, page);
+       return answer(Result::NOTHING);
+     case Op::FIND_THERE:
+     {
+@@ -1087,14 +1204,15 @@ void Library(const Order& order, const CAnswer& answer)
+   }
+   // (the rule of each order says which ones may be of what plays)
+   const Item item = order.number ? Of(order.number) : Playing();
+-  if (!item)
++  // (a number is told to one phone, and any other can say it)
++  if (!item || (order.number && order.level < Level::REMOTE && OfTv(*item)))
+     return answer(Result::NOTHING);
+   switch (order.op)
+   {
+     case Op::ART:
+       return GivePicture(*item, true, 720, answer);
+     case Op::CARD:
+-      return answer(Card(item, order.number != 0));
++      return answer(Card(item, order.number != 0, order.level >= Level::REMOTE));
+     case Op::CARD_ART:
+       return GivePicture(*item, true, 1080, answer);
+     case Op::INSIDE:
+diff --git a/xbmc/video/CMakeLists.txt b/xbmc/video/CMakeLists.txt
+index 1323bb4ff6b4c31ac94b34d292b2afba80800ff0..8ba1c43eafbffc1074ec0082b2fa20fdb25a24cc 100644
+--- a/xbmc/video/CMakeLists.txt
++++ b/xbmc/video/CMakeLists.txt
+@@ -8,6 +8,7 @@ set(SOURCES Bookmark.cpp
+             PlayerControllerActions.cpp
+             SetInfoTag.cpp
+             Teletext.cpp
++            UnwatchedInfo.cpp
+             VideoDatabase.cpp
+             VideoDatabaseDDL.cpp
+             VideoDatabaseMigration.cpp
+@@ -42,6 +43,7 @@ set(HEADERS Bookmark.h
+             SetInfoTag.h
+             Teletext.h
+             TeletextDefines.h
++            UnwatchedInfo.h
+             VideoDatabase.h
+             VideoDatabaseColumns.h
+             VideoDatabaseDDL.h
+diff --git a/xbmc/video/ChapterName.h b/xbmc/video/ChapterName.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e72e325b013647b2ed9fc478bbf77bca6863cc1
+--- /dev/null
++++ b/xbmc/video/ChapterName.h
+@@ -0,0 +1,181 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "utils/FoldText.h"
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace KODI::VIDEO
++{
++namespace CHAPTERNAME
++{
++constexpr bool IsDigit(char c)
++{
++  return c >= '0' && c <= '9';
++}
++
++constexpr size_t Digits(std::string_view text)
++{
++  return std::min(text.find_first_not_of("0123456789"), text.size());
++}
++
++constexpr std::string_view Trimmed(std::string_view text)
++{
++  constexpr std::string_view SPACE = " \t\r\n";
++  const size_t begin = text.find_first_not_of(SPACE);
++  return begin == text.npos ? "" : text.substr(begin, text.find_last_not_of(SPACE) - begin + 1);
++}
++
++//! \brief How many letters of the beginning are a time, "00:05:12" or with a fraction, or 0.
++constexpr size_t Time(std::string_view text, bool alsoMinutes)
++{
++  size_t at = Digits(text), parts = 0;
++  if (at < 1 || at > 2)
++    return 0;
++  for (; parts < 2 && at + 2 < text.size() && text[at] == ':' && Digits(text.substr(at + 1)) == 2; ++parts)
++    at += 3;
++  if (parts < (alsoMinutes ? 1 : 2))
++    return 0;
++  if (at + 1 < text.size() && (text[at] == '.' || text[at] == ',') && IsDigit(text[at + 1]))
++    at += 1 + Digits(text.substr(at + 1));
++  return at;
++}
++
++//! \brief A number that only counts. One such as 1984 may be what the chapter is called.
++constexpr bool OnlyCounts(std::string_view digits)
++{
++  return !digits.empty() && Digits(digits) == digits.size() &&
++         (digits.size() != 4 || (digits.front() != '1' && digits.front() != '2'));
++}
++
++//! \brief What comes after the number or the time, without what stands between them. Nothing when
++//! it goes on with them: "Chapter 2 of the story", "3:10 to Yuma".
++inline std::optional<std::string_view> After(std::string_view rest, bool needsSign = false)
++{
++  if (Trimmed(rest).empty())
++    return "";
++  const std::string_view all = rest;
++  bool sign = false, space = false, parts = false;
++  for (bool more = true; more && !rest.empty();)
++  {
++    more = false;
++    for (const std::string_view one : {" ", "\t", "\u3000", ":", "-", ".", ",", ")", "]", "|", "/",
++                                       "_", "–", "—", "：", "・", "、"})
++      if (rest.starts_with(one))
++      {
++        const bool blank = one == " " || one == "\t" || one == "\u3000";
++        (blank ? space : sign) = more = true;
++        if (!blank)
++          parts = one == ":" || one == "/";
++        rest.remove_prefix(one.size());
++        break;
++      }
++  }
++  if (rest.empty())
++    return "";
++  // "6.5" and "6-Pack" are one word, and "6/12" is not
++  if (rest.size() == all.size() ||
++      (sign && !space && (needsSign || (IsDigit(rest.front()) && !parts))) ||
++      (needsSign && !sign) || (!sign && rest.front() >= 'a' && rest.front() <= 'z'))
++    return std::nullopt;
++  if (rest.size() > 2 && rest.front() == '(' && rest.find(')') == rest.size() - 1)
++    rest = Trimmed(rest.substr(1, rest.size() - 2));
++  return Trimmed(rest);
++}
++
++//! \brief What comes after the number of a chapter in a language that has a word after it too.
++//! \param rest what is after the number. \param after that word, folded
++inline std::optional<std::string_view> AfterWord(std::string_view rest, const std::string& after)
++{
++  if (after.empty())
++    return After(rest);
++  for (size_t size = 1; size <= rest.size(); ++size)
++  {
++    const auto isLetter = [](char c)
++    { return static_cast<unsigned char>(c) >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
++    if (size < rest.size() && (static_cast<unsigned char>(rest[size]) & 0xC0) == 0x80)
++      continue; // in the middle of a letter
++    if (KODI::UTILS::Fold(std::string(rest.substr(0, size))) != after)
++      continue;
++    // (where words have no spaces between them, the name may begin at once)
++    if (size < rest.size() && isLetter(rest[size]) && static_cast<unsigned char>(after.back()) < 0x80)
++      return std::nullopt;
++    rest.remove_prefix(size);
++    const auto name = After(rest);
++    return name ? name : rest;
++  }
++  return std::nullopt;
++}
++} // namespace CHAPTERNAME
++
++/*!
++ \brief Hades: the name of a chapter, if somebody gave it one.
++
++ The programs that cut a film into chapters call them "Chapter 06", "06" or the time where each one
++ begins. Whoever shows a chapter tells its number and its time anyway, so what is left here is only
++ a name: "The Hunt" of "Chapter 6: The Hunt", and nothing of the others. "Chapter One" is a name,
++ and so is 1984. For what is seen: another program is told what the file says.
++
++ \param name as the file says it
++ \param number which chapter it is, from 1, or 0
++ \param numbered how the language of Kodi says a chapter without a name, text 25010
++ */
++inline std::string ChapterName(const std::string& name, int number, const std::string& numbered)
++{
++  using namespace CHAPTERNAME;
++  const std::string_view all = Trimmed(name);
++  const size_t at = all.find_first_of("0123456789");
++  if (at == all.npos)
++    return std::string(all);
++  const auto isNone = [](std::string_view text)
++  { return text.empty() || Time(text, true) == text.size() || OnlyCounts(text); };
++  // ("#6", "(6)" and "6." too)
++  const size_t begin = std::min(all.find_first_not_of("#(["), at);
++  if (isNone(all.substr(begin, all.find_last_not_of(".:)]") + 1 - begin)))
++    return "";
++
++  std::optional<std::string_view> rest;
++  if (const size_t time = Time(all, false))
++    rest = After(all.substr(time));
++  // By the word of the language of Kodi, and by those that these programs write in others
++  const size_t digits = Digits(all.substr(at));
++  if (!rest && digits <= 4)
++  {
++    const std::string word = KODI::UTILS::Fold(std::string(all.substr(0, at)));
++    const std::string_view after = all.substr(at + digits);
++    const size_t open = numbered.find('{'), close = numbered.find('}');
++    if (open != std::string::npos && close != std::string::npos && open < close)
++    {
++      const std::string first = KODI::UTILS::Fold(numbered.substr(0, open));
++      const std::string last = KODI::UTILS::Fold(numbered.substr(close + 1));
++      if (word == first && !(first.empty() && last.empty()))
++        rest = AfterWord(after, last);
++    }
++    static constexpr std::array<std::string_view, 16> WORDS{
++        "chapter", "chap", "ch", "kapitel", "chapitre", "capitulo", "cap", "capitolo", "capitol",
++        "hoofdstuk", "rozdzial", "kapitola", "kapittel", "глава", "チャプター", "챕터"};
++    if (!rest && std::ranges::find(WORDS, word) != WORDS.end())
++      rest = After(after);
++    if (!rest && word == "第")
++      rest = AfterWord(after, "章");
++    // "6. The Hunt" is the sixth: with any other number it may be a part of the name
++    if (!rest && at == 0 && digits < 4 && std::stoi(std::string(all.substr(0, digits))) == number)
++      rest = After(after, true);
++  }
++  if (!rest)
++    return std::string(all);
++  return isNone(*rest) ? "" : std::string(*rest);
++}
++} // namespace KODI::VIDEO
+diff --git a/xbmc/video/UnwatchedInfo.cpp b/xbmc/video/UnwatchedInfo.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d91012fbdd56c1cd0e1e8c52e043a35a0c1394a
+--- /dev/null
++++ b/xbmc/video/UnwatchedInfo.cpp
+@@ -0,0 +1,51 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "UnwatchedInfo.h"
++
++#include "ServiceBroker.h"
++#include "media/MediaType.h"
++#include "settings/SettingUtils.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
++#include "video/VideoInfoTag.h"
++
++#include <memory>
++
++namespace KODI::VIDEO
++{
++namespace
++{
++//! Whether that one is among those that may be seen before
++bool Shows(int what)
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto setting =
++      std::dynamic_pointer_cast<CSettingList>(component->GetSettings()->GetSetting(
++          CSettings::SETTING_VIDEOLIBRARY_SHOWUNWATCHEDPLOTS));
++  return !setting || CSettingUtils::FindIntInList(setting, what);
++}
++} // namespace
++
++bool HidesPlot(const CVideoInfoTag& tag)
++{
++  if (tag.GetPlayCount() > 0)
++    return false;
++  if (tag.m_type == MediaTypeMovie)
++    return !Shows(CSettings::VIDEOLIBRARY_PLOTS_SHOW_UNWATCHED_MOVIES);
++  return tag.m_type == MediaTypeEpisode &&
++         !Shows(CSettings::VIDEOLIBRARY_PLOTS_SHOW_UNWATCHED_TVSHOWEPISODES);
++}
++
++bool HidesPicture(const CVideoInfoTag& tag)
++{
++  return tag.m_type == MediaTypeEpisode && tag.GetPlayCount() <= 0 &&
++         !Shows(CSettings::VIDEOLIBRARY_THUMB_SHOW_UNWATCHED_EPISODE);
++}
++} // namespace KODI::VIDEO
+diff --git a/xbmc/video/UnwatchedInfo.h b/xbmc/video/UnwatchedInfo.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee18ff7c0f5e6d5ac1e8b34f494c6261864ddf79
+--- /dev/null
++++ b/xbmc/video/UnwatchedInfo.h
+@@ -0,0 +1,24 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++class CVideoInfoTag;
++
++namespace KODI::VIDEO
++{
++/*!
++ * \brief What "Show information for unwatched items" (Settings > Media > Videos) keeps back of a
++ *        video that nobody has watched here. Whatever tells of a video outside the windows of Kodi
++ *        asks here first, so that it tells no more than the TV.
++ */
++//! Its story: that of a film or of an episode, each with its own choice
++bool HidesPlot(const CVideoInfoTag& tag);
++//! Its own picture, a moment of it: only that of an episode
++bool HidesPicture(const CVideoInfoTag& tag);
++} // namespace KODI::VIDEO
+diff --git a/xbmc/video/dialogs/ChapterLabel.h b/xbmc/video/dialogs/ChapterLabel.h
+index 75f14ab8b1bfc6754b75754443781a2fa98a3aa7..3462f7e6bcc4484e2b26145a70825e13d681d198 100644
+--- a/xbmc/video/dialogs/ChapterLabel.h
++++ b/xbmc/video/dialogs/ChapterLabel.h
+@@ -9,7 +9,6 @@
+ #pragma once
+ 
+ #include <cstdint>
+-#include <string_view>
+ 
+ namespace KODI::VIDEO
+ {
+@@ -28,20 +27,4 @@ constexpr bool IsChapterInRange(int64_t seconds, int64_t endMs)
+   // Match chrono::round (ties to even), including the last half second.
+   return seconds <= whole + (rest > 500 || (rest == 500 && whole % 2 != 0));
+ }
+-
+-// A timestamp alone is redundant with the second line. Keep titles that
+-// happen to start with it, including those with a fractional timestamp.
+-constexpr bool IsChapterTimestamp(std::string_view name, std::string_view time)
+-{
+-  if (!name.starts_with(time))
+-    return false;
+-
+-  name.remove_prefix(time.size());
+-  const auto last = name.find_last_not_of(" \t\r\n");
+-  if (last == std::string_view::npos)
+-    return true;
+-
+-  return last > 0 && (name.front() == '.' || name.front() == ',') &&
+-         name.substr(1, last).find_first_not_of("0123456789") == std::string_view::npos;
+-}
+ } // namespace KODI::VIDEO
+diff --git a/xbmc/video/dialogs/GUIDialogVideoBookmarks.cpp b/xbmc/video/dialogs/GUIDialogVideoBookmarks.cpp
+index 9cd4aefa2e8b55b2c7c6f35bb107f80772426ce6..6aeccb7acd0fcf2206d15d814a46c4a1b85985bc 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoBookmarks.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoBookmarks.cpp
+@@ -43,6 +43,7 @@
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
++#include "video/ChapterName.h"
+ #include "video/VideoDatabase.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "view/ViewState.h"
+@@ -327,11 +328,12 @@ void CGUIDialogVideoBookmarks::OnRefreshList()
+     appPlayer->GetChapterName(chapterName, i);
+     std::string time = StringUtils::SecondsToTimeString((long) pos, TIME_FORMAT_HH_MM_SS);
+ 
+-    if (chapterName.empty() ||
+-        IsChapterTimestamp(chapterName, time) ||
+-        StringUtils::IsNaturalNumber(chapterName))
+-      chapterName = StringUtils::Format(
+-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(25010), i);
++    // (Hades: the time goes below, and what is only a number says no more than the place)
++    const std::string& numbered =
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(25010);
++    chapterName = KODI::VIDEO::ChapterName(chapterName, i, numbered);
++    if (chapterName.empty())
++      chapterName = StringUtils::Format(numbered, i);
+ 
+     CFileItemPtr item(new CFileItem(chapterName));
+     item->SetLabel2(time);

@@ -2367,12 +2367,14 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
   {
     // the black lifted (standard output), and another GUI white and tone curve (300 %, a pure power of 2.4)
     uint8_t* rgba = malloc((size_t)W * H * 4);
-    for (int v = 0; v < 2; ++v)
+    for (int v = 0; v < 3; ++v)
     {
+      // (3.1: the same lift, on each of its curves: what the cache keeps is of one of them)
+      const int lifts[] = {32, 32 | (int)DVBRIDGE_BLACK_LIFT_EVEN, 0};
       for (int k = 0; k < 2; ++k)
-        dvbridge_render_set_black_lift(f.r[k], v ? 0 : 32);
-      g_foldPeak = g_compositePeak = v ? 609.0f / 10000.0f : 203.0f / 10000.0f;
-      g_foldGamma = g_compositeGamma = v ? 2.4f : 0.0f;
+        dvbridge_render_set_black_lift(f.r[k], lifts[v]);
+      g_foldPeak = g_compositePeak = v == 2 ? 609.0f / 10000.0f : 203.0f / 10000.0f;
+      g_foldGamma = g_compositeGamma = v == 2 ? 2.4f : 0.0f;
       for (int kind = 1; kind <= 7; kind += 6)
       {
         g_seed = 4242u + (unsigned)kind;
@@ -2381,7 +2383,9 @@ static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
         FoldReset(&f);
         char what[160];
         snprintf(what, sizeof(what), "%s, %s at 3840x2160, %s", pictures[3].name, GUI_NAMES[kind],
-                 v ? "the GUI white at 300 % and a pure power of 2.4" : "the black lifted by 32 codes");
+                 v == 2 ? "the GUI white at 300 % and a pure power of 2.4"
+                 : v    ? "the black lifted by 32 codes in a straight line"
+                        : "the black lifted by 32 codes");
         struct fold_frame out[2];
         FoldPair(g, &f, &pictures[3], g_pts += 41708.0, &FOLD_WHOLE, gui, W, H, DVBRIDGE_COVER_MEASURE, NULL, 0,
                  what, out);
@@ -2491,7 +2495,8 @@ static void SentPart(struct gl* g, struct picture* pictures, unsigned count)
   {
     const char* name;
     int converted, scope, lift, brighter;
-  } CASES[] = {{"whole", 0, 0, 0, 0}, {"scope", 0, 1, 0, 0}, {"lifted", 0, 1, 40, 2}, {"converted", 1, 1, 0, 0}};
+  } CASES[] = {{"whole", 0, 0, 0, 0}, {"scope", 0, 1, 0, 0}, {"lifted", 0, 1, 40, 2}, {"lifted evenly", 0, 1, 40 | (int)DVBRIDGE_BLACK_LIFT_EVEN, 0},
+               {"converted", 1, 1, 0, 0}};
   uint8_t* packed = malloc((size_t)W * H * 4);
   int kinds[3] = {0};
   for (unsigned i = 0; i < count; ++i)

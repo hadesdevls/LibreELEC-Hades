@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades: longer test pictures in "Check this setup" (LibreELEC-settings-9115), for a projector or a video processor
+# Hades: longer test pictures in "Check picture and sound" (LibreELEC-settings-9115), for a projector or a video processor
 # that is slow to show a new signal: hades_check.py (when a held picture is sought back to the start of its clip, the
 # length of the clips as the texts say it, the choice kept for the next check, the fact of a held clip) and the flow
 # of hades_check_ui.py with stand-ins for Kodi on a clock of their own: a picture as long as its clip exactly as

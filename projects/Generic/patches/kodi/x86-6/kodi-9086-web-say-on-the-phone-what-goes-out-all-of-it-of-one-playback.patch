@@ -1,0 +1,1519 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:40:49 +0000
+Subject: [PATCH] Web: say on the phone what goes out, all of it of one
+ playback
+
+The depth, the transport and the sound that the page shows are read from
+one playback, so it never mixes two films. The mute of a receiver is
+told only when the receiver or the TV said it.
+
+A picture rule chosen on the phone is the one that was touched, also
+with two of the same name, and is refused if the list has changed.
+
+The phone can ask for all that happened to the film, with its minute and
+its reason, also after the film ends, and for the light that its Dolby
+Vision metadata declare.
+---
+ .../VideoPlayer/DVDDemuxers/DoviL1Graph.cpp   |  21 ++
+ .../VideoPlayer/DVDDemuxers/DoviL1Graph.h     |   8 +
+ .../VideoRenderers/HadesScopesService.cpp     |  19 +-
+ .../VideoRenderers/HadesScopesService.h       |  14 +-
+ xbmc/guilib/GUIWindow.cpp                     |  13 +-
+ xbmc/guilib/GUIWindow.h                       |   8 +-
+ xbmc/network/hadesweb/HadesWeb.cpp            |  24 +-
+ xbmc/network/hadesweb/Orders.h                |  52 +++
+ xbmc/network/hadesweb/Parts.h                 |   3 +
+ xbmc/network/hadesweb/WebPicture.cpp          | 298 +++++++++++++-----
+ xbmc/network/hadesweb/WebProjector.cpp        |   9 +-
+ xbmc/network/hadesweb/WebScreen.cpp           |  29 +-
+ xbmc/network/hadesweb/WebSettings.cpp         |  74 ++++-
+ .../devices/PeripheralCecAdapter.cpp          |  42 ++-
+ .../devices/PeripheralCecAdapter.h            |  17 +-
+ xbmc/settings/HadesProfiles.h                 |  18 +-
+ xbmc/settings/HadesProfilesKodi.cpp           |  21 ++
+ xbmc/settings/HadesProfilesKodi.h             |   3 +
+ xbmc/utils/PlayerInfoPublishing.h             |  35 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  12 +-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   6 +
+ 21 files changed, 591 insertions(+), 135 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+index 5bf96c729af365f20d41b206f7831fa4d3435157..ab24fbf809902cb23277d9581ac651769dbab0bc 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+@@ -29,6 +29,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <memory>
+ #include <mutex>
+ #include <thread>
+ #include <utility>
+@@ -67,6 +68,9 @@ std::atomic<unsigned int> g_generation{
+ // Hades: the film is measured whole, or was; else it is drawn as it has played
+ std::atomic<bool> g_whole{false};
+ std::atomic<bool> g_drawing{false}; // an image of it is being made
++std::mutex g_seriesLock; // Hades (3.1): what was read of it last, for a phone: CL1Graph::Now()
++std::shared_ptr<const L1Series> g_series;
++bool g_seriesWhole{false};
+ std::mutex g_seenLock; // the name of the last one, which goes when the film stops
+ std::string g_seenImage;
+ int g_seenVersion{0};
+@@ -130,6 +134,12 @@ bool Publish(const std::string& key,
+   SetHomeProperty("hades.l1graph.progress", std::to_string(progress));
+   SetFigures(s, duration);
+   SetHomeProperty("hades.l1graph", image);
++  std::unique_lock lock(g_seriesLock);
++  if (g_generation == generation)
++  {
++    g_series = std::make_shared<const L1Series>(std::move(s));
++    g_seriesWhole = version == FINAL;
++  }
+   return true;
+ }
+ 
+@@ -423,6 +433,10 @@ void CL1Graph::Stopped()
+     g_reader.join();
+   g_abort = false;
+   g_whole = false;
++  {
++    std::unique_lock series(g_seriesLock);
++    g_series.reset();
++  }
+   {
+     std::unique_lock seen(g_seenLock);
+     if (!g_seenImage.empty())
+@@ -431,6 +445,13 @@ void CL1Graph::Stopped()
+   ClearProperties();
+ }
+ 
++std::shared_ptr<const L1Series> CL1Graph::Now(bool& whole)
++{
++  std::unique_lock lock(g_seriesLock);
++  whole = g_seriesWhole;
++  return g_series;
++}
++
+ void CL1Graph::ShowSeen(const L1Series& seen, double duration)
+ {
+   if (g_whole || g_drawing.exchange(true))
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
+index c45e6316d6aed2d62ffcae758d4ef64436aef8d6..e7acbc5f5345efedaef4771a7ddb983c646a9909 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -68,6 +69,13 @@ public:
+    */
+   static void ShowSeen(const L1Series& seen, double duration);
+ 
++  /*!
++   * \brief Hades (3.1): the series of the film that plays where its file is read ahead, or was, as far as it has been read;
++   * null where it is not. For a phone (any thread)
++   * \param whole all of it is there
++   */
++  static std::shared_ptr<const L1Series> Now(bool& whole);
++
+   //! A frame's level 1 PQ codes, \p seconds into the film, added to the series (for the reader and the tests)
+   static void Add(L1Series& series, double seconds, uint16_t maxPq, uint16_t avgPq);
+   //! The film's figures once every frame is in: peakPq and meanAvgPq
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 5321b970deaaecc8ec681ec74c66906f9299f080..96ff84272d1b5167a94f666c6b591147906fcd97 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -247,9 +247,16 @@ public:
+     shown = m_shown;
+     return true;
+   }
+-  bool TakeAfar(Afar& afar, uint64_t generation)
++  bool TakeAfar(Afar& afar, uint64_t generation, std::optional<unsigned int> video = {})
+   {
+     std::unique_lock lock(m_mutex);
++    // A polling page may already have the last number of the previous playback.
++    if (video && (!m_afar.generation ||
++                  (m_afar.shown.state == State::MEASURED && m_afar.shown.measuredVideo != *video)))
++    {
++      afar = {};
++      return true;
++    }
+     if (m_afar.generation == generation)
+       return false;
+     afar = m_afar;
+@@ -585,7 +592,7 @@ private:
+     if (p.small[0].pixels.empty())
+       return;
+     // (the number of its numbers: who stops at a picture stops at what was measured in it)
+-    m_picture = {m_afar.generation, p.small[0], p.small[1], std::move(clipped), rows};
++    m_picture = {m_afar.generation, p.small[0], p.small[1], std::move(clipped), rows, {s.measuredVideo, epoch}};
+   }
+ 
+   std::mutex m_mutex;
+@@ -1099,8 +1106,14 @@ bool TakeLastPictures(double last, double& from, std::vector<uint8_t>& coded)
+ }
+ 
+ bool TakeAfar(Afar& afar, uint64_t generation)
++bool TakeAfar(Afar& afar, uint64_t generation, std::optional<unsigned int> video)
++{
++  return Get().drawer.TakeAfar(afar, generation, video);
++}
++
++bool IsCurrentPicture(const PictureOrigin& origin)
+ {
+-  return Get().drawer.TakeAfar(afar, generation);
++  return origin.video == VideoNow() && Get().drawer.CurrentEpoch(origin.epoch);
+ }
+ 
+ bool TakePicture(AfarPicture& picture, uint64_t generation)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 7fe37b7e5c3b1acb2f8a8350f243274dd8e66184..1974b9e2b5fe54d7a73fd676fc10920ac5d8bd5d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -18,6 +18,7 @@
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -211,8 +212,16 @@ struct Afar
+   Shown shown; //!< what it is of, without the graphs (Shown::drawn)
+   Numbers numbers;
+ };
+-//! The newest, if newer than generation (any thread)
+-bool TakeAfar(Afar& afar, uint64_t generation);
++//! For a known playback, report waiting instead of leaving figures from another video on the page.
++bool TakeAfar(Afar& afar, uint64_t generation, std::optional<unsigned int> video = {});
++
++//! The lifetime of a picture encoded asynchronously, including seeks in the same video.
++struct PictureOrigin
++{
++  unsigned int video{0};
++  uint64_t epoch{0};
++};
++bool IsCurrentPicture(const PictureOrigin& origin);
+ 
+ struct AfarPicture
+ {
+@@ -224,6 +233,7 @@ struct AfarPicture
+   std::vector<uint8_t> clipped;
+   //! ... and the rows of it that those cells are of, without the bars: the first and the end, 0 its top and 1 its foot
+   std::array<float, 2> rows{0.0f, 1.0f};
++  PictureOrigin origin;
+ };
+ bool TakePicture(AfarPicture& picture, uint64_t generation);
+ //! What was seen of the film that plays, by the second, from this one on (any thread): as long as the analyser has been
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+index d42d2d0ba723d39740df347d70e6952ce5a7d2a2..99298746e0e1364df803d91b27c592653ec6a124 100644
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -1291,10 +1291,13 @@ void CGUIWindow::SetPlayerInfoRequest(const std::string& key, bool enable)
+     m_playerInfoReaders->Set(key, enable, std::chrono::steady_clock::now());
+ }
+ 
+-std::string CGUIWindow::GetPlayerInfoRequest(const std::string& key)
++std::string CGUIWindow::GetPlayerInfoRequest(
++    const std::string& key, const KODI::UTILS::PLAYERINFO::DetailAudio* audio)
+ {
+   std::unique_lock<CCriticalSection> lock(*this);
+-  return m_playerInfoReaders ? m_playerInfoReaders->Read(key, std::chrono::steady_clock::now()) : "";
++  return m_playerInfoReaders
++             ? m_playerInfoReaders->Read(key, std::chrono::steady_clock::now(), audio)
++             : "";
+ }
+ 
+ bool CGUIWindow::PlayerInfoRequested(std::chrono::steady_clock::time_point now)
+@@ -1324,11 +1327,13 @@ uint64_t CGUIWindow::PausePlayerInfo()
+   return m_playerInfoReaders ? m_playerInfoReaders->Pause() : 0;
+ }
+ 
+-void CGUIWindow::FinishPlayerInfo(uint64_t epoch, bool settled)
++void CGUIWindow::FinishPlayerInfo(uint64_t epoch,
++                                  bool settled,
++                                  const KODI::UTILS::PLAYERINFO::DetailAudio* audio)
+ {
+   std::unique_lock<CCriticalSection> lock(*this);
+   if (m_playerInfoReaders)
+-    m_playerInfoReaders->Finish(epoch, settled);
++    m_playerInfoReaders->Finish(epoch, settled, audio);
+ }
+ 
+ std::vector<std::string> CGUIWindow::GetPropertyNames() const
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index 6717159ea1374bb1363799ef574dafdbdcea0015..c2688b1565fc30991cfebedb7845e1a7141ddf16 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -44,6 +44,7 @@ class CVariant;
+ namespace KODI::UTILS::PLAYERINFO
+ {
+ class CReaders;
++struct DetailAudio;
+ struct ScopedRequest;
+ }
+ 
+@@ -211,12 +212,15 @@ public:
+   std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> PlayerInfoLifetime() const;
+   std::shared_ptr<const KODI::UTILS::PLAYERINFO::ScopedRequest> AcquirePlayerInfo();
+   void SetPlayerInfoRequest(const std::string& key, bool enable);
+-  std::string GetPlayerInfoRequest(const std::string& key);
++  std::string GetPlayerInfoRequest(
++      const std::string& key, const KODI::UTILS::PLAYERINFO::DetailAudio* audio = nullptr);
+   bool PlayerInfoRequested(std::chrono::steady_clock::time_point now);
+   uint64_t PlayerInfoEpoch() const;
+   uint64_t BeginPlayerInfo();
+   uint64_t PausePlayerInfo();
+-  void FinishPlayerInfo(uint64_t epoch, bool settled);
++  void FinishPlayerInfo(uint64_t epoch,
++                        bool settled,
++                        const KODI::UTILS::PLAYERINFO::DetailAudio* audio = nullptr);
+ 
+   /*! \brief Retrieve names of all properties of this window
+    \return the property names
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 71a4c1870af07de1f6be00fbbb0b22eb4c267700..dff8bf50f25b79a8f87b669de0bc11855dd03527 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -49,7 +49,6 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/Event.h"
+-#include "utils/PlaybackSummary.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+@@ -775,7 +774,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+     return PARTS::Film(order, answer);
+   if (in(Op::ROWS, Op::FIND_PAGE) || order.op == Op::QUEUE_MOVE)
+     return PARTS::Library(order, answer);
+-  if (in(Op::METERS, Op::PAST) || order.op == Op::PROFILE_PUT)
++  if (in(Op::METERS, Op::PAST) || order.op == Op::PROFILE_PUT || order.op == Op::PROFILE_ROW || order.op == Op::HAPPENED)
+     return PARTS::Picture(order, answer);
+   if (order.op == Op::SPEAKER || order.op == Op::SPEAKERS_PUT || order.op == Op::SPEAKERS_DO)
+     return PARTS::Speakers(order, answer);
+@@ -1049,18 +1048,14 @@ void CHadesWeb::Gather()
+   CVariant out(CVariant::VariantTypeObject);
+   if (const CGUIWindow* home = plays ? gui->GetWindowManager().GetWindow(WINDOW_HOME) : nullptr)
+   {
+-    using namespace KODI::UTILS::PLAYBACK_SUMMARY;
++    PARTS::ReadOutput(*home, out);
+     const auto add = [&](const char* name, const std::string& key)
+     {
+       if (const std::string value = home->GetProperty(key).asString(); !value.empty())
+         out[name] = value;
+     };
+-    add("state", STATE_PROPERTY);
+     add("video", "hades.sum.vbadge");
+     add("size", "hades.video.size");
+-    add("mode", "hades.out.mode");
+-    add("signal", "hades.out.signal");
+-    add("depth", "hades.out.depth");
+     add("audio", "hades.sum.abadge");
+     add("path", "hades.audio.path");
+     add("format", "hades.audio.format");
+@@ -1071,13 +1066,22 @@ void CHadesWeb::Gather()
+ 
+   // the volume
+   const auto volume = CServiceBroker::GetAppComponents().GetComponent<CApplicationVolumeHandling>();
+-  const bool receiver = Receiver() != nullptr;
++  const auto receiver = Receiver();
+   CVariant sound(CVariant::VariantTypeObject);
+   const bool theirs = !receiver && player->IsPassthrough();
+   sound["form"] = receiver ? "steps" : theirs ? "theirs" : "level";
+-  sound["muted"] = (volume->IsMuted() && !theirs) || CServiceBroker::GetPeripherals().IsMuted();
+-  if (!receiver)
++  if (receiver)
++  {
++    const auto report = receiver->GetVolumeReport();
++    sound["tv"] = report.tv;
++    if (report.muted.has_value())
++      sound["muted"] = *report.muted;
++  }
++  else
++  {
++    sound["muted"] = (volume->IsMuted() && !theirs) || CServiceBroker::GetPeripherals().IsMuted();
+     sound["level"] = static_cast<int>(volume->GetVolumePercent() + 0.5f);
++  }
+   sections.emplace_back("vol", Level::GUEST, JsonToTell(sound));
+ 
+   // what has the focus, and what a phone needs to use it
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 18823898b40ec99dc855f4116e4a3e7d50b29b39..f73da114dea1faf9e27c736afe117ab541a60b75 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -137,6 +137,8 @@ enum class Op : uint8_t
+   RULE_OUT = 141,
+   SIGNAL = 142, //!< what the screen says, what Hades sends and how the link is
+   PAST = 143, //!< the light of the film so far
++  HAPPENED = 239, //!< 0: all that has happened to the film, or to the last one; 1: the light that the film declares
++  PROFILE_ROW = 157, //!< action, row and the revision of the list that the page showed
+   PROFILE_PUT = 150, //!< a profile whole: which one, or "0" for a new one, and what it is
+ 
+   // the sound
+@@ -347,6 +349,8 @@ inline constexpr std::array RULES{
+     Rule{Op::RULE_OUT, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 1, 16},
+     Rule{Op::SIGNAL, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+     Rule{Op::PAST, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, INT32_MAX},
++    Rule{Op::HAPPENED, Level::PICTURE, Arg::NUMBER, Needs::NOTHING, 0, 1},
++    Rule{Op::PROFILE_ROW, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+     Rule{Op::PROFILE_PUT, Level::PICTURE, Arg::NAMED, Needs::NOTHING},
+ 
+     Rule{Op::EQUALIZER, Level::PICTURE, Arg::NONE, Needs::NOTHING},
+@@ -545,6 +549,54 @@ inline std::optional<Order> ParseOrder(View message)
+   return order;
+ }
+ 
++// A row number only identifies a rule in the list that supplied it. Carry its
++// revision in the name so editing still has the full text budget. The earlier
++// orders keep their numbers and formats for remotes that do not send a revision.
++inline std::optional<Order> ProfileRowFor(const Order& request,
++                                          const std::string& revision,
++                                          uint64_t playback)
++{
++  if (request.op != Op::PROFILE_ROW || revision.empty())
++    return std::nullopt;
++  const std::string_view name = request.name;
++  const auto first = name.find('.');
++  const auto last = name.rfind('.');
++  if (first == last)
++    return std::nullopt;
++
++  const auto action = name.substr(0, first);
++  const auto expected = action == "pick" ? revision + "_" + std::to_string(playback) : revision;
++  if (name.substr(last + 1) != expected)
++    return std::nullopt;
++  const auto row = name.substr(first + 1, last - first - 1);
++  int32_t n = 0;
++  const auto [end, error] = std::from_chars(row.data(), row.data() + row.size(), n);
++  if (error != std::errc{} || end != row.data() + row.size() || std::to_string(n) != row)
++    return std::nullopt;
++
++  Op op;
++  if (action == "pick")
++    op = Op::PROFILE;
++  else if (action == "move" && n != 0)
++    op = Op::RULE_MOVE;
++  else if (action == "out")
++    op = Op::RULE_OUT;
++  else if ((action == "put" || action == "add") && !request.text.empty())
++    op = Op::PROFILE_PUT;
++  else
++    return std::nullopt;
++  const auto* rule = FindRule(static_cast<uint8_t>(op == Op::PROFILE_PUT ? Op::RULE_OUT : op));
++  // Creation has a separate verb. Never treat an invalid edit as an append.
++  if (!rule || (action == "add" ? n != 0 : n < rule->least || n > rule->most) ||
++      (op != Op::PROFILE_PUT && !request.text.empty()))
++    return std::nullopt;
++  Order result = request;
++  result.op = op;
++  result.number = n;
++  result.name = op == Op::PROFILE_PUT ? std::to_string(n) : "";
++  return result;
++}
++
+ struct Jump
+ {
+   Op op;
+diff --git a/xbmc/network/hadesweb/Parts.h b/xbmc/network/hadesweb/Parts.h
+index 51155cb4fa4c4e8018adb4f9c40cb48ac8b57541..9dbeda6e1bd7f03aee32c6245781c787d40f9817 100644
+--- a/xbmc/network/hadesweb/Parts.h
++++ b/xbmc/network/hadesweb/Parts.h
+@@ -22,6 +22,7 @@
+ #include <vector>
+ 
+ class CFileItem;
++class CGUIWindow;
+ class CVariant;
+ 
+ /*!
+@@ -153,6 +154,8 @@ void StopSpeakers();
+ // ---- a screen that shows nothing, and the safe picture (WebScreen.cpp)
+ void Screen(const Order& order, const CAnswer& answer);
+ void TellScreen(const Tell& tell);
++//! Keep the output description consistent across playback, recovery and projector views.
++void ReadOutput(const CGUIWindow& home, CVariant& out);
+ void StopScreen();
+ //! Asks at the TV what is to be done with the safe picture, if it is there: with the page off too
+ void AskSafe();
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 1938942086cdd9e446a1a129bb04848db263c62b..5d02b53142881e3aecc9690c234c110086993d43 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -17,6 +17,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/HadesScopesService.h"
+ #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+ #include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIUtils.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -32,6 +33,8 @@
+ #include "threads/Timer.h"
+ #include "utils/Base64.h"
+ #include "utils/JSONVariantParser.h"
++#include "utils/PlaybackSummary.h"
++#include "utils/PlaybackWatch.h"
+ #include "utils/PlayerInfoPublishing.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+@@ -41,8 +44,9 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #endif
+ #ifdef HAVE_GBM
++#include "cores/VideoPlayer/DVDDemuxers/DoviRpuL1.h"
+ #include "utils/DisplayInfo.h"
+-#include "windowing/gbm/WinSystemGbm.h"
++#include "windowing/gbm/WinSystemGbmGLESContext.h"
+ #endif
+ 
+ #include <algorithm>
+@@ -400,13 +404,47 @@ CVariant Told(const Profile& p)
+   return out;
+ }
+ 
++// One snapshot on the application thread. A form may outlive another
++// request from the same phone. Bind each action to the list it displayed,
++// including settings that do not appear in the labels, and the same account.
++struct ProfileRows
++{
++  std::string Revision(const std::vector<Profile>& profiles)
++  {
++    const auto owner = CSpecialProtocol::ProfileDirectory();
++    if (!owner)
++      return {}; // no account can accept a saved rule here
++    if (!revision || account.lock() != owner || profiles != rows)
++    {
++      account = owner;
++      rows = profiles;
++      revision = std::max(revision + 1, static_cast<uint64_t>(Clock()));
++    }
++    return std::to_string(revision);
++  }
++
++  void Clear()
++  {
++    rows.clear();
++    account.reset();
++    ++revision;
++  }
++
++  std::weak_ptr<const std::string> account;
++  std::vector<Profile> rows;
++  uint64_t revision{0};
++} g_profileRows;
++
+ CVariant Profiles()
+ {
+   CVariant out(CVariant::VariantTypeObject), list(CVariant::VariantTypeArray), formats(CVariant::VariantTypeArray),
+       controls(CVariant::VariantTypeArray);
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+   out["on"] = settings->GetSetting(SETTING_ON) && settings->GetBool(SETTING_ON);
+-  for (const Profile& p : LIST::All())
++  const auto profiles = LIST::All();
++  out["revision"] = g_profileRows.Revision(profiles);
++  out["playback"] = std::to_string(Player()->PlaybackGeneration());
++  for (const Profile& p : profiles)
+     list.push_back(Told(p));
+   out["list"] = std::move(list);
+   out["most"] = static_cast<int>(MAX_PROFILES);
+@@ -428,6 +466,9 @@ CVariant Profiles()
+   const unsigned int video = Video();
+   const auto picture = KODI::UPSCALER::PlayingPicture().Get(video);
+   const auto decision = DecisionOf(video);
++  // The list may have been edited since this video started. Neither a row
++  // number nor a name alone proves it still describes the active rule.
++  out["active"] = decision && decision->SameRow(profiles) ? decision->profile : -1;
+   const auto facts = LIST::PlayingFacts();
+   for (const std::string& id : KODI::SETTINGS::PROFILES::Settings())
+   {
+@@ -582,30 +623,13 @@ Result Move(int which)
+ 
+ Result Choose(int which)
+ {
+-  int current = -1;
+-  uint64_t generation = 0;
+-  std::optional<int> folder;
+-  const auto choices = ChoicesInUse(current, generation, folder);
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+   if (!Player()->IsPlayingVideo() || !settings->GetSetting(SETTING_ON) || !settings->GetBool(SETTING_ON))
+     return Result::NOTHING;
++  uint64_t generation = 0;
+   std::optional<Chosen> chosen;
+-  if (which == -2)
+-    chosen = Chosen{true, {}};
+-  else if (which >= 0)
+-  {
+-    const auto profiles = LIST::All();
+-    if (which >= static_cast<int>(profiles.size()))
+-      return Result::NOT_THAT;
+-    // (of those with the same name, the one of the same place among them)
+-    const std::string& name = profiles[static_cast<size_t>(which)].name;
+-    auto at = std::count_if(profiles.begin(), profiles.begin() + which, [&name](const Profile& p) { return p.name == name; });
+-    for (const Chosen& choice : choices)
+-      if (choice.name == name && (chosen = choice, at-- == 0))
+-        break;
+-    if (!chosen)
+-      return Result::NOT_THAT;
+-  }
++  if (!ChoiceForRow(which, generation, chosen))
++    return Result::NOT_THAT;
+   EndTrial("another profile was chosen");
+   const bool done = ChooseForFile(chosen, generation);
+ #ifdef HAVE_DVBRIDGE
+@@ -638,6 +662,7 @@ int64_t g_asked = INT64_MIN / 2; //!< for its numbers or its picture: when
+ struct Photo
+ {
+   uint64_t generation{0};
++  HADES_SCOPES::PictureOrigin origin;
+   Bytes image[2];
+   std::vector<uint8_t> clipped; //!< of the first one (AfarPicture::clipped)
+   std::array<float, 2> rows{};
+@@ -646,46 +671,38 @@ constexpr uint64_t PHOTOS = 0x7FFFFFF; //!< their numbers, as the page has them
+ constexpr size_t MOST_PHOTO = 1024 * 1024;
+ std::mutex g_photoLock;
+ std::shared_ptr<const Photo> g_photo; //!< made once for all the phones
+-uint64_t g_making = 0;
++uint64_t g_making = 0; //!< most recent generation requested on the application thread
++uint64_t g_photoSession = 0; //!< guarded by g_photoLock, even across a reopen on the same frame
+ 
+-//! The frames of the film that were late or lost, by the second that they were in. Its light the analyser keeps itself
+-//! (HADES_SCOPES::FilmSeen()), whether it is this page that looks or the TV
+-std::map<int, int> g_lost;
+-std::string g_lostOf;
+-unsigned int g_lostVideo = 0;
+-int g_lateSeen = 0;
++namespace LEDGER = KODI::UTILS::LEDGER;
+ 
+-void Remember(bool opening = false)
++const char* NameOf(LEDGER::What what)
+ {
+-  if (!HADES_SCOPES::IsOpenAfar() || Clock() - g_asked > METERS_LEFT_MS)
+-    return;
+-  const std::string film = Player()->IsPlayingVideo() ? g_application.CurrentFile() : "";
+-  const auto& cache = CServiceBroker::GetDataCacheCore();
+-  const int late = cache.GetVideoDropped() + cache.GetVideoSkipped();
+-  const unsigned int video = Video();
+-  if (film != g_lostOf || video != g_lostVideo)
++  using enum LEDGER::What;
++  switch (what)
+   {
+-    g_lost.clear();
+-    g_lostOf = film;
+-    g_lostVideo = video;
++    case LOST:
++      return "lost";
++    case OUT_OF_DATA:
++      return "data";
++    case RESYNC:
++      return "sync";
++    case LAYER:
++      return "layer";
++    case OUTPUT:
++      return "out";
++    case STEP:
++      return "step";
++    case SHAPE:
++      return "shape";
+   }
+-  else if (!opening && late > g_lateSeen && !film.empty())
+-  {
+-    // Past joins a mark to the light of the same second, even if the measurement arrives later.
+-    const int64_t ms = Player()->GetTime();
+-    if (ms >= 0 && ms / 1000 <= INT32_MAX)
+-    {
+-      g_lost[static_cast<int>(ms / 1000)] += late - g_lateSeen;
+-      if (g_lost.size() > HADES_SCOPES::FilmLight::MOST)
+-        g_lost.erase(g_lost.begin());
+-    }
+-  }
+-  g_lateSeen = late;
++  return "";
+ }
+ 
++//! The light of the film from that second on, as far as it was measured. The analyser keeps it itself
++//! (HADES_SCOPES::FilmSeen()), whether it is this page that looks or the TV
+ CVariant Past(int from)
+ {
+-  Remember();
+   CVariant out(CVariant::VariantTypeObject), points(CVariant::VariantTypeArray);
+   for (const HADES_SCOPES::FilmSecond& second : HADES_SCOPES::FilmSeen(from))
+   {
+@@ -693,8 +710,6 @@ CVariant Past(int from)
+     one.push_back(second.at);
+     for (const float light : {second.outPeak, second.outAverage, second.inPeak, second.inAverage})
+       one.push_back(light < 0 ? -1.0 : std::round(static_cast<double>(light) * 10.0) / 10.0);
+-    const auto lost = g_lost.find(second.at);
+-    one.push_back(lost == g_lost.end() ? 0 : lost->second);
+     points.push_back(std::move(one));
+   }
+   out["p"] = std::move(points);
+@@ -702,6 +717,75 @@ CVariant Past(int from)
+   return out;
+ }
+ 
++//! What has happened to the film that plays, since it began, or to the last one after it ends: the same as the player
++//! information of the TV has, and all of it. A jump and a start are no faults there, nor here
++CVariant Happened()
++{
++  CVariant out(CVariant::VariantTypeObject), lines(CVariant::VariantTypeArray);
++  const auto whole = KODI::UTILS::CPlaybackWatch::Get().Happened();
++  if (!whole)
++    return out;
++  out["now"] = whole->now;
++  out["title"] = whole->title;
++  out["ago"] = whole->ago;
++  out["played"] = whole->played;
++  out["lost"] = whole->lost;
++  for (const auto& line : whole->lines)
++  {
++    CVariant one(CVariant::VariantTypeArray);
++    one.push_back(line.film / 1000);
++    one.push_back(NameOf(line.what));
++    one.push_back(line.count);
++    one.push_back(line.text);
++    one.push_back(line.why);
++    lines.push_back(std::move(one));
++  }
++  out["lines"] = std::move(lines);
++  return out;
++}
++
++//! The light of the film as its own metadata declare it: its brightest point and its average in each stretch of so many
++//! seconds, in cd/m2; -1 where nobody has said it yet. Few enough of them for the width of a page
++CVariant Declared()
++{
++  CVariant out(CVariant::VariantTypeObject);
++#ifdef HAVE_GBM
++  constexpr size_t MOST = 1200;
++  const auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  bool whole = false;
++  const auto series = window && Player()->IsPlayingVideo() ? window->DeclaredLight(whole) : nullptr;
++  if (!series)
++    return out;
++  const auto& seconds = series->buckets;
++  const size_t step = seconds.size() / MOST + 1;
++  const auto nits = [](double pq)
++  {
++    const double light = KODI::DOVI::PqToNits(static_cast<unsigned int>(std::lround(pq)));
++    return light < 10.0 ? std::round(light * 10.0) / 10.0 : std::round(light);
++  };
++  CVariant peaks(CVariant::VariantTypeArray), averages(CVariant::VariantTypeArray);
++  for (size_t at = 0; at < seconds.size(); at += step)
++  {
++    uint16_t peak = 0;
++    double sum = 0.0;
++    uint32_t count = 0;
++    for (size_t i = at; i < std::min(at + step, seconds.size()); ++i)
++    {
++      peak = std::max(peak, seconds[i].maxPq);
++      sum += seconds[i].avgSum;
++      count += seconds[i].count;
++    }
++    peaks.push_back(count ? nits(peak) : -1.0);
++    averages.push_back(count ? nits(sum / count) : -1.0);
++  }
++  out["step"] = static_cast<uint64_t>(step);
++  out["whole"] = whole;
++  out["peak"] = std::move(peaks);
++  out["avg"] = std::move(averages);
++#endif
++  return out;
++}
++
+ std::string Coded(View bytes)
+ {
+   return Base64::Encode(reinterpret_cast<const char*>(bytes.data()), static_cast<unsigned int>(bytes.size()));
+@@ -761,8 +845,8 @@ void Figures(CVariant& out, const HADES_SCOPES::Afar& afar, int which, const Put
+   if (!s.why.empty())
+     out["why"] = s.why;
+   out["late"] = s.late;
+-  const auto& cache = CServiceBroker::GetDataCacheCore();
+-  out["lost"] = cache.GetVideoDropped() + cache.GetVideoSkipped();
++  // (as the player information of the TV counts them: what a jump leaves out was never to be shown)
++  out["lost"] = KODI::UTILS::CPlaybackWatch::Get().Ledger().LostInAll();
+   if (s.state != State::MEASURED)
+     return;
+   out["out"] = Numbers(s.output, s.outStats);
+@@ -848,7 +932,7 @@ CVariant Meters(int which)
+   if (which & 16)
+     LastOnes(out, !has, put);
+   HADES_SCOPES::Afar afar;
+-  const bool newer = HADES_SCOPES::TakeAfar(afar, has);
++  const bool newer = HADES_SCOPES::TakeAfar(afar, has, Video());
+   out["g"] = static_cast<int64_t>(newer ? afar.generation & 0x7FFFFF : has);
+   if (newer)
+     Figures(out, afar, which, put);
+@@ -912,32 +996,45 @@ void Look(int which, const CAnswer& answer)
+       answer.Data(std::string(photo.begin(), photo.end()));
+   };
+   std::shared_ptr<const Photo> photo;
++  uint64_t session;
+   {
+     const std::lock_guard lock(g_photoLock);
+     photo = g_photo;
++    session = g_photoSession;
+   }
+   auto picture = std::make_shared<HADES_SCOPES::AfarPicture>();
+-  if (!HADES_SCOPES::TakePicture(*picture, photo ? photo->generation : 0) || g_making == picture->generation)
++  if (!HADES_SCOPES::TakePicture(*picture, g_making))
+   {
+-    if (!photo || (photo->generation & PHOTOS) == has)
++    if (!photo || (photo->generation & PHOTOS) == has || !HADES_SCOPES::IsCurrentPicture(photo->origin))
+       return answer(Result::NOTHING);
+     return give(Numbered(*photo, before, marks));
+   }
++  if (!HADES_SCOPES::IsCurrentPicture(picture->origin))
++    return answer(Result::NOTHING);
+   g_making = picture->generation;
+   CServiceBroker::GetJobManager()->Submit(
+-      [picture, give, before, marks]
++      [picture, session, give, answer, before, marks]
+       {
+         auto made = std::make_shared<Photo>();
+         made->generation = picture->generation;
++        made->origin = picture->origin;
+         made->image[0] = Jpeg(picture->now);
+         made->image[1] = Jpeg(picture->before);
+         made->clipped = std::move(picture->clipped);
+         made->rows = picture->rows;
++        // A newer request can be queued while this one runs. Only a newer result supersedes it.
++        bool publish;
+         {
+           const std::lock_guard lock(g_photoLock);
+-          g_photo = made;
++          publish = session == g_photoSession && (!g_photo || g_photo->generation < made->generation) &&
++                    HADES_SCOPES::IsCurrentPicture(made->origin);
++          if (publish)
++            g_photo = made;
+         }
+-        give(Numbered(*made, before, marks));
++        if (publish)
++          give(Numbered(*made, before, marks));
++        else
++          answer(Result::NOTHING);
+       },
+       CJob::PRIORITY_NORMAL);
+ }
+@@ -995,10 +1092,18 @@ CVariant Signal()
+     return out;
+   // (the same details as the player information, that are only made while somebody reads them)
+   home->SetPlayerInfoRequest(std::string(DETAIL_PREFIX) + "hades-web", true);
++  const auto player = Player();
++  const auto playback = player->PlaybackGeneration();
++  const bool active = player->IsPlaying();
++  const bool plays = player->IsPlayingVideo();
++#ifdef HAVE_DVBRIDGE
++  const auto video = DVBRIDGE::VideoNumber();
++  const auto audio = [&] { return DetailAudio::Current(*player, CServiceBroker::GetDataCacheCore()); };
++  const auto source = plays ? DetailAudio{} : audio();
++  const auto sample = home->GetPlayerInfoRequest(DETAIL_SAMPLE, plays ? nullptr : &source);
++#endif
+   for (const char* key :
+-       {"tv.hdr",           "tv.dv",           "tv.dvversion",    "tv.vrrmin",        "tv.vrrmax",       "tv.frl",
+-        "tv.frllanes",      "tv.frlgbps",      "tv.tmdsmhz",      "tv.features",      "tv.path",         "tv.address",
+-        "tv.audio",         "tv.converter",    "tv.converterdv",  "out.display",      "out.connector",   "out.driver",
++       {"out.display",      "out.connector",   "out.driver",
+         "out.mode",         "out.signal",      "out.eotf",        "out.colorspace",   "out.primaries",   "out.depth",
+         "out.depthkind",    "out.depthwhy",    "out.linkformat",  "out.link",         "out.frllanes",    "out.frlgbps",
+         "out.tmdsmhz",      "out.pixelformat", "out.vrr",         "out.vrrtext",      "out.mastering",   "out.cll",
+@@ -1007,15 +1112,44 @@ CVariant Signal()
+         "dv.reason",        "dv.mode",         "dv.transport",    "dv.source",        "dv.layers",       "dv.fel",
+         "dv.vsif",          "dv.signal",       "src.hdrtype",     "src.dv",           "src.mastering",   "src.cll",
+         "sum.state",        "sum.head",        "sum.code",        "sum.arg",          "sum.todo",        "sum.vbadge",
+-        "sum.abadge",       "video.size",      "video.color",     "video.decoding",   "video.tonemap",   "video.upscaler",
++        "sum.abadge",       "video.size",      "video.area",      "video.areafrom",
++        "video.color",      "video.decoding",  "video.tonemap",   "video.upscaler",
+         "video.bands",      "video.edges",     "video.sharpness", "video.stretch",
+         "audio.format",     "audio.path",      "audio.sent",      "audio.channels",   "audio.rate",      "audio.bits",
+         "audio.why",        "audio.decl",      "audio.objects",   "fix.name",         "fix.value",       "fix.kind",
+         "fix.setting"})
+     if (const std::string value = home->GetProperty(std::string("hades.") + key).asString(); !value.empty())
+       facts[key] = value;
++  // A request renews the reader, not the data. Never pair details from a
++  // previous video with the live transport, even on the first poll after a stop.
++  bool pending = (plays && !active) || playback != player->PlaybackGeneration() ||
++                 active != player->IsPlaying() || plays != player->IsPlayingVideo();
++#ifdef HAVE_DVBRIDGE
++  namespace SUM = KODI::UTILS::PLAYBACK_SUMMARY;
++  const auto state = home->GetProperty(SUM::STATE_PROPERTY).asString();
++  const auto id = home->GetProperty(SUM::ID_PROPERTY).asString();
++  const auto revision = home->GetPlayerInfoRequest(DETAIL_REVISION);
++  // Only settled videos have a revision. Menus and audio still have full samples.
++  const bool current = plays ? state == "ready" && id == std::to_string(video) && revision == sample
++                             : state.empty() && id.empty() && revision.empty();
++  pending = pending || !current || video != DVBRIDGE::VideoNumber() || sample.empty() ||
++            (!plays && source != audio()) || sample != home->GetPlayerInfoRequest(DETAIL_SAMPLE);
++#endif
++  if (pending)
++  {
++    facts.clear();
++    out["pending"] = true;
++  }
++  // What the display declares is independent of the playback sample.
++  for (const char* key :
++       {"tv.hdr",           "tv.dv",           "tv.dvversion",    "tv.vrrmin",        "tv.vrrmax",       "tv.frl",
++        "tv.frllanes",      "tv.frlgbps",      "tv.tmdsmhz",      "tv.features",      "tv.path",         "tv.address",
++        "tv.audio",         "tv.converter",    "tv.converterdv"})
++    if (const std::string value = home->GetProperty(std::string("hades.") + key).asString(); !value.empty())
++      facts[key] = value;
+   out["facts"] = std::move(facts);
+-  out["plays"] = Player()->IsPlayingVideo();
++  out["plays"] = plays;
++  out["playback"] = active ? std::to_string(playback) : "";
+ #ifdef HAVE_GBM
+   if (const auto* gbm = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
+     if (const auto display = gbm->DeclaredDisplay())
+@@ -1083,6 +1217,7 @@ void LetGo()
+     const std::lock_guard lock(g_photoLock);
+     g_photo.reset();
+     g_making = 0;
++    ++g_photoSession;
+   }
+   if (!g_held && !HADES_SCOPES::IsOpenAfar() && g_watch)
+     g_watch->Stop(true); // (Watch() starts it again, and one that still runs does not start)
+@@ -1102,12 +1237,8 @@ bool Measure()
+ {
+   if (!Player()->IsPlayingVideo())
+     return false;
+-  const int64_t now = Clock();
+-  const bool opening = !HADES_SCOPES::IsOpenAfar() || now - g_asked > METERS_LEFT_MS;
+-  g_asked = now;
++  g_asked = Clock();
+   HADES_SCOPES::OpenAfar();
+-  if (opening)
+-    Remember(true); // The total includes the time away. The graph has no observations for that interval.
+   Watch();
+   return true;
+ }
+@@ -1274,8 +1405,19 @@ Result ProfilesAgain(const std::string& text)
+   return profiles && LIST::Replace(*profiles) ? Result::DONE : Result::NOTHING;
+ }
+ 
+-void Picture(const Order& order, const CAnswer& answer)
++void Picture(const Order& request, const CAnswer& answer)
+ {
++  std::optional<Order> row;
++  if (request.op == Op::PROFILE_ROW)
++  {
++    row = ProfileRowFor(request, g_profileRows.Revision(LIST::All()), Player()->PlaybackGeneration());
++    if (!row)
++    {
++      ++g_changes; // ask the page for a fresh list, without ending a trial
++      return answer(Result::NOTHING);
++    }
++  }
++  const Order& order = row ? *row : request;
+   switch (order.op)
+   {
+     case Op::METERS:
+@@ -1284,6 +1426,8 @@ void Picture(const Order& order, const CAnswer& answer)
+       return Measure() ? Look(order.number, answer) : answer(Result::NOTHING);
+     case Op::PAST:
+       return answer(Past(order.number));
++    case Op::HAPPENED:
++      return answer(order.number ? Declared() : Happened());
+     case Op::TRY:
+     {
+       const auto value = Whole(order.text);
+@@ -1340,7 +1484,6 @@ Result ChooseProfile(const std::string& name)
+ 
+ void TellPicture(const Tell& tell)
+ {
+-  Remember();
+   CVariant out(CVariant::VariantTypeObject);
+   const bool plays = Player()->IsPlayingVideo();
+   const auto trial = plays ? TRIAL::State() : TRIAL::Now{};
+@@ -1382,6 +1525,7 @@ void TellPicture(const Tell& tell)
+ 
+ void StopPicture()
+ {
++  g_profileRows.Clear();
+   if (g_held)
+     TRIAL::Hold(false);
+   EndTrial("Hades in the browser is off");
+@@ -1391,12 +1535,10 @@ void StopPicture()
+   if (g_watch)
+     g_watch->Stop(true);
+   g_watch.reset();
+-  g_lost.clear();
+-  g_lostOf.clear();
+-  g_lostVideo = 0;
+   const std::lock_guard lock(g_photoLock);
+   g_photo.reset();
+   g_making = 0;
++  ++g_photoSession;
+ }
+ 
+ } // namespace HADESWEB::PARTS
+diff --git a/xbmc/network/hadesweb/WebProjector.cpp b/xbmc/network/hadesweb/WebProjector.cpp
+index 45d81a047a57514757c826578b4ca68704d7326a..d3b8911c0ba7d226c338a99ba54fa24949549641 100644
+--- a/xbmc/network/hadesweb/WebProjector.cpp
++++ b/xbmc/network/hadesweb/WebProjector.cpp
+@@ -207,10 +207,11 @@ CVariant Sends()
+   out["r"] = static_cast<int>(std::lround(mode.fRefreshRate * 100.0f));
+   // (while a video plays: what the player information says of it)
+   if (const CGUIWindow* home = gui->GetWindowManager().GetWindow(WINDOW_HOME))
+-    for (const auto& [name, key] : {std::pair{"signal", "hades.out.signal"}, std::pair{"depth", "hades.out.depth"},
+-                                    std::pair{"space", "hades.out.pixelformat"}})
+-      if (const std::string value = home->GetProperty(key).asString(); !value.empty())
+-        out[name] = value;
++  {
++    ReadOutput(*home, out);
++    if (const std::string space = home->GetProperty("hades.out.pixelformat").asString(); !space.empty())
++      out["space"] = space;
++  }
+   return out;
+ }
+ 
+diff --git a/xbmc/network/hadesweb/WebScreen.cpp b/xbmc/network/hadesweb/WebScreen.cpp
+index 32eccdbc070677060f4bbe20d67f77523464c7f8..9a02f1236c32ffdddd9f395b930405366ec017b4 100644
+--- a/xbmc/network/hadesweb/WebScreen.cpp
++++ b/xbmc/network/hadesweb/WebScreen.cpp
+@@ -15,6 +15,7 @@
+ #include "application/ApplicationPowerHandling.h"
+ #include "dialogs/GUIDialogYesNo.h"
+ #include "guilib/GUIComponent.h"
++#include "guilib/GUIWindow.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "messaging/helpers/DialogHelper.h"
+ #include "settings/HadesSafeSignal.h"
+@@ -23,6 +24,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/Setting.h"
+ #include "threads/Timer.h"
++#include "utils/PlaybackSummary.h"
+ #include "utils/PlayerInfoPublishing.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+@@ -140,9 +142,7 @@ CVariant Facts()
+   if (auto* home = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_HOME))
+   {
+     home->SetPlayerInfoRequest(std::string(KODI::UTILS::PLAYERINFO::DETAIL_PREFIX) + "hades-web", true);
+-    for (const char* key : {"mode", "signal", "depth"})
+-      if (const std::string value = home->GetProperty(std::string("hades.out.") + key).asString(); !value.empty())
+-        out[key] = value;
++    ReadOutput(*home, out);
+   }
+   out["other"] = !CServiceBroker::GetWinSystem()->SwitchDisplayLabel().empty();
+   if (const auto seen = SAFE::SeenAnother())
+@@ -296,6 +296,29 @@ bool CleanStart()
+ }
+ } // namespace
+ 
++void ReadOutput(const CGUIWindow& home, CVariant& out)
++{
++  const auto add = [&](const char* name, const std::string& key)
++  {
++    if (const std::string value = home.GetProperty(key).asString(); !value.empty())
++      out[name] = value;
++  };
++  add("state", KODI::UTILS::PLAYBACK_SUMMARY::STATE_PROPERTY);
++  add("mode", "hades.out.mode");
++  add("signal", "hades.out.signal");
++  add("depth", "hades.out.depth");
++  add("depthkind", "hades.out.depthkind");
++
++  // The summary holds the previous signal during a transition. Do not pair
++  // that signal with the current frame's transport.
++  const CVariant& summary = out;
++  if (summary["signal"].asString() == "dv" && summary["state"].asString() == "ready")
++  {
++    add("transport", "hades.dv.transport");
++    add("vsif", "hades.dv.vsif");
++  }
++}
++
+ /*!
+  * \brief Asks at the TV, that shows the safe picture, what is to be done with it: now, and each time that Kodi starts
+  *        with it. A phone that administers the picture answers it too (Op::PICTURE_SAFE). Nothing waits for the answer.
+diff --git a/xbmc/network/hadesweb/WebSettings.cpp b/xbmc/network/hadesweb/WebSettings.cpp
+index 46adf18c19e99d419602e0056f9d4c31f10fee2f..f1aa3ecc45f480a78d310c35ad6d8c9714f210db 100644
+--- a/xbmc/network/hadesweb/WebSettings.cpp
++++ b/xbmc/network/hadesweb/WebSettings.cpp
+@@ -453,9 +453,67 @@ struct Trial
+   std::string id;
+   std::string name;
+   int64_t until{0};
++  std::string previous{};
++  std::string proposed{};
+ };
+ std::optional<Trial> g_trial;
+ 
++// Name both choices only when they describe one reversible change. Never
++// expose raw values or refresh dynamic options while asking about a mode.
++Trial PictureChoice(const std::shared_ptr<CSetting>& setting, const std::string& previous)
++{
++  Trial trial{setting->GetId(), Label(setting->GetLabel())};
++  const std::string proposed = setting->ToString();
++  if (previous == proposed || trial.name.empty())
++    return trial;
++
++  if (setting->GetType() == SettingType::Boolean)
++  {
++    if ((previous == "true" && proposed == "false") || (previous == "false" && proposed == "true"))
++    {
++      trial.previous = Label(previous == "true" ? 16041 : 351);
++      trial.proposed = Label(proposed == "true" ? 16041 : 351);
++    }
++  }
++  else if (setting->GetType() == SettingType::Integer)
++  {
++    const auto type = std::static_pointer_cast<CSettingInt>(setting)->GetOptionsType();
++    if (type != SettingOptionsType::Static && type != SettingOptionsType::StaticTranslatable)
++      return trial;
++
++    size_t oldCount = 0, newCount = 0;
++    for (const Option& option : OptionsOf(setting))
++    {
++      if (option.value == previous)
++      {
++        trial.previous = option.label;
++        ++oldCount;
++      }
++      if (option.value == proposed)
++      {
++        trial.proposed = option.label;
++        ++newCount;
++      }
++    }
++    if (oldCount != 1 || newCount != 1)
++      return {trial.id, trial.name};
++  }
++  if (trial.previous.empty() || trial.proposed.empty() || trial.previous == trial.proposed)
++    return {trial.id, trial.name};
++  return trial;
++}
++
++bool ConfirmPicture(Trial trial)
++{
++  using namespace KODI::MESSAGING;
++  trial.until = Clock() + TRIAL_MS;
++  g_trial = std::move(trial);
++  const bool yes = HELPERS::ShowYesNoDialogText(CVariant{Text(66342)}, CVariant{Text(66343)}, CVariant{Text(66345)},
++                                                CVariant{Text(66344)}, TRIAL_MS) == HELPERS::DialogResponse::CHOICE_YES;
++  g_trial.reset();
++  return yes;
++}
++
+ //! What changes the settings of the list, from here or from the TV
+ class CWatch : public ISettingCallback
+ {
+@@ -519,7 +577,9 @@ void Do(const Puts& puts, bool remember)
+   }
+   if (asks)
+   {
+-    const bool keeps = before.size() == 1 ? LooksWell(before[0].first->GetId(), Label(before[0].first->GetLabel())) : LooksWell("", "");
++    const bool keeps = before.size() == 1
++                           ? ConfirmPicture(PictureChoice(before.front().first, before.front().second))
++                           : LooksWell("", "");
+     CLog::Log(LOGINFO, "Hades in the browser: {} changed from a phone: {}", before.size() == 1 ? before[0].first->GetId() : "settings",
+               keeps ? "it stays" : "nobody said that the picture looks well, so it goes back");
+     for (const auto& [setting, was] : before)
+@@ -675,12 +735,7 @@ CVariant ControlTold(const std::string& id)
+ 
+ bool LooksWell(const std::string& id, const std::string& name)
+ {
+-  using namespace KODI::MESSAGING;
+-  g_trial = {id, name, Clock() + TRIAL_MS};
+-  const bool yes = HELPERS::ShowYesNoDialogText(CVariant{Text(66342)}, CVariant{Text(66343)}, CVariant{Text(66345)},
+-                                                CVariant{Text(66344)}, TRIAL_MS) == HELPERS::DialogResponse::CHOICE_YES;
+-  g_trial.reset();
+-  return yes;
++  return ConfirmPicture({id, name});
+ }
+ 
+ bool OnTrial()
+@@ -773,6 +828,11 @@ void TellSettings(const Tell& tell)
+     trial["id"] = g_trial->id;
+     trial["n"] = g_trial->name;
+     trial["until"] = g_trial->until;
++    if (!g_trial->previous.empty() && !g_trial->proposed.empty())
++    {
++      trial["previous"] = g_trial->previous;
++      trial["proposed"] = g_trial->proposed;
++    }
+     out["trial"] = std::move(trial);
+   }
+   tell("set", Level::PICTURE, out);
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index 2e257bbfefa674bce81a9846aefa341b37d3cead..5fdb745d66f165448192a4f04dd602f0601b28ab 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -490,6 +490,7 @@ void CPeripheralCecAdapter::Process(void)
+     std::unique_lock lock(m_critSection);
+     m_iExitCode = EXITCODE_QUIT;
+     m_bGoingToStandby = false;
++    m_reportedMute.reset();
+     m_bIsRunning = true;
+     m_bActiveSourceBeforeStandby = false;
+   }
+@@ -615,6 +616,7 @@ void CPeripheralCecAdapter::SetVolumeTarget(cec_logical_address address)
+ 
+   std::unique_lock lock(m_critSection);
+   m_volumeTarget = address;
++  m_reportedMute.reset();
+ }
+ 
+ cec_logical_address CPeripheralCecAdapter::GetTvVolumeTarget(void)
+@@ -636,13 +638,28 @@ void CPeripheralCecAdapter::SetAmpControlsVolume(bool bSetTo)
+   SetVolumeTarget(bToAmp ? CECDEVICE_AUDIOSYSTEM : GetTvVolumeTarget());
+ }
+ 
+-void CPeripheralCecAdapter::SetAmpMuted(bool bSetTo)
++void CPeripheralCecAdapter::ReportAudioStatus(cec_logical_address source, uint8_t status)
+ {
+   std::unique_lock lock(m_critSection);
+-  /* the mute state belongs to whichever device handles volume, so leave it alone while the amp
+-     reports one it is not acting on */
+-  if (m_volumeTarget == CECDEVICE_AUDIOSYSTEM)
+-    m_bIsMuted = bSetTo;
++  if (source != m_volumeTarget || (source != CECDEVICE_AUDIOSYSTEM && source != CECDEVICE_TV))
++    return;
++
++  const bool muted = (status & CEC_AUDIO_MUTE_STATUS_MASK) == CEC_AUDIO_MUTE_STATUS_MASK;
++  if (source == CECDEVICE_AUDIOSYSTEM)
++    m_bIsMuted = muted;
++
++  // Keep Kodi's own mute estimate separate. An unknown or reserved volume is not a reading.
++  if ((status & ~CEC_AUDIO_MUTE_STATUS_MASK) > 100 || !m_volumeChangeQueue.empty())
++    m_reportedMute.reset();
++  else
++    m_reportedMute = muted;
++}
++
++CecVolumeReport CPeripheralCecAdapter::GetVolumeReport() const
++{
++  std::unique_lock lock(m_critSection);
++  const bool ready = m_bIsReady && m_bIsRunning && m_volumeChangeQueue.empty();
++  return {m_volumeTarget == CECDEVICE_TV, ready ? m_reportedMute : std::nullopt};
+ }
+ 
+ void CPeripheralCecAdapter::ProcessVolumeChange(void)
+@@ -691,6 +708,8 @@ void CPeripheralCecAdapter::ProcessVolumeChange(void)
+       bSendRelease = true;
+       m_lastChange = VOLUME_CHANGE_NONE;
+     }
++    if (pendingVolumeChange != VOLUME_CHANGE_NONE)
++      m_reportedMute.reset();
+   }
+ 
+   /* the target can be cleared while changes are queued, so drain the queue but send nothing */
+@@ -890,6 +909,11 @@ void CPeripheralCecAdapter::CecCommand(void* cbParam, const cec_command* command
+     switch (command->opcode)
+     {
+       case CEC_OPCODE_STANDBY:
++        {
++          std::unique_lock lock(adapter->m_critSection);
++          if (command->initiator == CECDEVICE_TV || command->initiator == adapter->m_volumeTarget)
++            adapter->m_reportedMute.reset();
++        }
+         if (command->initiator == CECDEVICE_TV &&
+             (!adapter->m_standbySent.IsValid() ||
+              CDateTime::GetCurrentDateTime() - adapter->m_standbySent >
+@@ -957,9 +981,8 @@ void CPeripheralCecAdapter::CecCommand(void* cbParam, const cec_command* command
+           adapter->SetAmpControlsVolume(command->parameters[0] == CEC_SYSTEM_AUDIO_STATUS_ON);
+         break;
+       case CEC_OPCODE_REPORT_AUDIO_STATUS:
+-        if (command->initiator == CECDEVICE_AUDIOSYSTEM && command->parameters.size == 1)
+-          adapter->SetAmpMuted((command->parameters[0] & CEC_AUDIO_MUTE_STATUS_MASK) ==
+-                               CEC_AUDIO_MUTE_STATUS_MASK);
++        if (command->parameters.size == 1)
++          adapter->ReportAudioStatus(command->initiator, command->parameters[0]);
+         break;
+       default:
+         break;
+@@ -1999,8 +2022,7 @@ bool CPeripheralCecAdapterUpdateThread::UpdateAudioSystemStatus(void)
+   /* adopt the amp's mute state, so the first mute keypress does not toggle it the wrong way */
+   const uint8_t audioStatus = m_adapter->m_cecAdapter->AudioStatus();
+   if (audioStatus != CEC_AUDIO_VOLUME_STATUS_UNKNOWN)
+-    m_adapter->SetAmpMuted((audioStatus & CEC_AUDIO_MUTE_STATUS_MASK) ==
+-                           CEC_AUDIO_MUTE_STATUS_MASK);
++    m_adapter->ReportAudioStatus(CECDEVICE_AUDIOSYSTEM, audioStatus);
+ 
+   return true;
+ }
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+index 124478e49ab97ec1a5496d0a62e2c010bd9ffab4..d95a7029b07ae915c7cd9fc8db33ffd1f083d500 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+@@ -8,6 +8,18 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
++namespace PERIPHERALS
++{
++// Hades: what the current HDMI volume target actually reported. A keypress is not a report.
++struct CecVolumeReport
++{
++  bool tv{false};
++  std::optional<bool> muted;
++};
++} // namespace PERIPHERALS
++
+ #if !defined(HAVE_LIBCEC)
+ #include "Peripheral.h"
+ 
+@@ -26,6 +38,7 @@ public:
+   void VolumeUp(void) {}
+   void VolumeDown(void) {}
+   bool IsMuted(void) { return false; }
++  CecVolumeReport GetVolumeReport() const { return {}; }
+   void ToggleMute(void) {}
+   bool ToggleDeviceState(CecStateChange mode = STATE_SWITCH_TOGGLE, bool forceType = false)
+   {
+@@ -118,6 +131,7 @@ public:
+   void VolumeDown(void);
+   void ToggleMute(void);
+   bool IsMuted(void);
++  CecVolumeReport GetVolumeReport() const;
+ 
+   // CPeripheral callbacks
+   void OnSettingChanged(const std::string& strChangedSetting) override;
+@@ -205,7 +219,7 @@ private:
+    *               Kodi when the TV is not expected to act on them.
+    */
+   void SetAmpControlsVolume(bool bSetTo);
+-  void SetAmpMuted(bool bSetTo);
++  void ReportAudioStatus(CEC::cec_logical_address source, uint8_t status);
+   void SetMenuLanguage(const char* strLanguage);
+   void OnTvStandby(void);
+   //! Hades: an error or a warning of libCEC in kodi.log, without its repetitions (CecLogMessage())
+@@ -248,6 +262,7 @@ private:
+   CecVolumeChange m_lastChange;
+   int m_iExitCode;
+   bool m_bIsMuted;
++  std::optional<bool> m_reportedMute; //!< Hades: distinct from the local estimate after a keypress
+   bool m_bGoingToStandby;
+   bool m_bIsRunning;
+   bool m_bDeviceRemoved;
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index 5d7590a5e93c8d2da02eba07b5d430f53c8f2212..8ba9598a6bd7d6b6ecaf548c02f57c55787c31ac 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -1204,6 +1204,18 @@ inline int ForcedOf(const std::optional<Chosen>& chosen,
+   return -1;
+ }
+ 
++//! Turn a saved row into the same choice as the on-screen menu, before folding duplicate rows.
++inline Chosen RowChoice(const std::vector<Profile>& profiles,
++                        const Profile& p,
++                        std::string (*variantOf)(const Profile&))
++{
++  Chosen option{false, p.name};
++  if (std::count_if(profiles.begin(), profiles.end(),
++                    [&p](const Profile& other) { return p.name == other.name; }) > 1)
++    option.variant = variantOf(p);
++  return option;
++}
++
+ //! Build the list and its selection together. Repeated copies of one rule have one menu entry.
+ inline std::vector<Chosen> ManualChoices(const std::vector<Profile>& profiles,
+                                          const std::optional<Chosen>& chosen,
+@@ -1222,11 +1234,9 @@ inline std::vector<Chosen> ManualChoices(const std::vector<Profile>& profiles,
+   for (size_t i = 0; i < profiles.size(); ++i)
+   {
+     const Profile& p = profiles[i];
+-    Chosen option{false, p.name};
+-    if (std::count_if(profiles.begin(), profiles.end(),
+-                      [&p](const Profile& other) { return p.name == other.name; }) > 1)
++    Chosen option = RowChoice(profiles, p, variantOf);
++    if (!option.variant.empty())
+     {
+-      option.variant = variantOf(p);
+       if (std::find(choices.begin(), choices.end(), option) != choices.end())
+         continue;
+     }
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index de1973fa8490067b95fa48e05f4c512e2fc9acb7..45daa89e52fe523cb170a8354ca04b34cf1719fa 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -478,6 +478,27 @@ bool ChooseForFile(const std::optional<Chosen>& chosen, uint64_t& generation, Sc
+   return generation == g_chosenGeneration && g_fileDirectory == CSpecialProtocol::ProfileDirectory();
+ }
+ 
++bool ChoiceForRow(int row, uint64_t& generation, std::optional<Chosen>& choice)
++{
++  ChosenForFile(generation);
++  choice.reset();
++  if (row == -1)
++    return true;
++  if (row == NO_PROFILE)
++  {
++    choice = Chosen{true, {}};
++    return true;
++  }
++  const auto settings = SettingsNow();
++  if (row < 0 || !settings)
++    return false;
++  const auto profiles = Saved(*settings, nullptr);
++  if (static_cast<size_t>(row) >= profiles.size())
++    return false;
++  choice = RowChoice(profiles, profiles[static_cast<size_t>(row)], VariantOf);
++  return true;
++}
++
+ std::vector<Chosen> ChoicesInUse(int& current, uint64_t& generation, std::optional<int>& folderRow)
+ {
+   folderRow.reset();
+diff --git a/xbmc/settings/HadesProfilesKodi.h b/xbmc/settings/HadesProfilesKodi.h
+index 475035f5242f87a86ee3afdb202d7974c65d1cc1..c19fd93488a670010df9d1e3046ff0b4756bf736 100644
+--- a/xbmc/settings/HadesProfilesKodi.h
++++ b/xbmc/settings/HadesProfilesKodi.h
+@@ -63,6 +63,9 @@ bool ChooseForFile(const std::optional<Chosen>& chosen,
+                    uint64_t& generation,
+                    Scope scope = Scope::VIDEO);
+ 
++//! Resolve a browser row from the full list, which includes repeated copies of a rule.
++bool ChoiceForRow(int row, uint64_t& generation, std::optional<Chosen>& choice);
++
+ //! Both rows use one revision of the same list. A missing folder row means no eligible source.
+ std::vector<Chosen> ChoicesInUse(int& current, uint64_t& generation, std::optional<int>& folderRow);
+ 
+diff --git a/xbmc/utils/PlayerInfoPublishing.h b/xbmc/utils/PlayerInfoPublishing.h
+index f32542d804bd9c4373f2bb85913e15e115acf303..94e7d4aeca61035e27544bcc89c5d80b1bb93c38 100644
+--- a/xbmc/utils/PlayerInfoPublishing.h
++++ b/xbmc/utils/PlayerInfoPublishing.h
+@@ -13,6 +13,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ 
+@@ -31,6 +32,27 @@ constexpr const char* DETAIL_REVISION = "hades.info.revision";
+ constexpr const char* DETAIL_SAMPLE = "hades.info.sample";
+ constexpr std::string_view DETAIL_PREFIX{"hades.info.request."};
+ 
++//! Music and menus have no video ID. A new song can keep the same sink,
++//! and a stream can change without reopening the player. An updated
++//! radio title on the same stream changes neither part of its identity.
++struct DetailAudio
++{
++  uint64_t playback{0};
++  uint64_t stream{0};
++  bool playing{false};
++
++  bool operator==(const DetailAudio&) const = default;
++
++  template<typename Player, typename Cache>
++  static DetailAudio Current(const Player& player, Cache& cache)
++  {
++    const auto playback = player.PlaybackGeneration();
++    if (!player.IsPlayingAudio())
++      return {};
++    return {playback, cache.StartedPlayerAudio(), true};
++  }
++};
++
+ struct ScopedRequest
+ {
+   mutable std::atomic<bool> valid{true};
+@@ -85,10 +107,10 @@ public:
+     return !m_named.empty() || !m_request.expired();
+   }
+ 
+-  std::string Read(const std::string& key, Time now) const
++  std::string Read(const std::string& key, Time now, const DetailAudio* audio = nullptr) const
+   {
+     if (key == DETAIL_SAMPLE)
+-      return m_sample ? std::to_string(m_sample) : "";
++      return m_sample && (!audio || m_audio == *audio) ? std::to_string(m_sample) : "";
+     if (key == DETAIL_REVISION)
+       return m_revision ? std::to_string(m_revision) : "";
+     if (!Valid(key))
+@@ -103,6 +125,7 @@ public:
+     m_request.reset();
+     m_named.clear();
+     m_sample = m_revision = 0;
++    m_audio.reset();
+     m_epoch.store(Next(), std::memory_order_release);
+   }
+ 
+@@ -113,6 +136,7 @@ public:
+   uint64_t Begin()
+   {
+     m_sample = m_revision = 0;
++    m_audio.reset();
+     return Epoch();
+   }
+ 
+@@ -128,10 +152,14 @@ public:
+ 
+   //! A completed sample is useful even for audio and before a video
+   //! settles. Only settled video details get a revision.
+-  void Finish(uint64_t epoch, bool settled)
++  void Finish(uint64_t epoch, bool settled, const DetailAudio* audio = nullptr)
+   {
+     if (epoch == Epoch())
+     {
++      // An output-only update (Pause) keeps the current audio owner.
++      // A full delivery (Begin) always retires the previous one.
++      if (audio)
++        m_audio = *audio;
+       m_sample = Next();
+       if (settled)
+         m_revision = m_sample;
+@@ -170,6 +198,7 @@ private:
+   std::map<std::string, Time> m_named;
+   std::atomic<uint64_t> m_epoch{Next()};
+   uint64_t m_revision{0};
++  std::optional<DetailAudio> m_audio;
+   uint64_t m_sample{0};
+ };
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 2bc9f8d733b3ce99c5072eeb2f9b647ec9e95716..b1847373e2d8f75540eababe6c4a28961f6149d0 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -19823,9 +19823,13 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+   KODI::UTILS::CPlaybackWatch::Declare(info);
+   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+   const bool videoPlaying = shown && player && player->IsPlayingVideo();
+-  const auto sound = shown && player && (videoPlaying || player->IsPlayingAudio())
+-                         ? ReadPlayingSound(*player)
+-                         : PlayingSound{};
++  // Capture the owner before collecting any of the audio fields. A track
++  // switch during collection cannot give the new stream the previous rate.
++  KODI::UTILS::PLAYERINFO::DetailAudio detailAudio;
++  if (shown && player && !videoPlaying)
++    detailAudio = KODI::UTILS::PLAYERINFO::DetailAudio::Current(
++        *player, CServiceBroker::GetDataCacheCore());
++  const auto sound = videoPlaying || detailAudio.playing ? ReadPlayingSound(*player) : PlayingSound{};
+   int videoWidth = 0, videoHeight = 0;
+   double modeHz = 0.0; // the refresh rate of the mode that is set
+   if (shown)
+@@ -20751,7 +20755,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+       detailsVideo == DVBRIDGE::VideoNumber())
+   {
+     const bool settled = m_playSummary.GetState() == KODI::UTILS::PLAYBACK_SUMMARY::State::READY;
+-    home->FinishPlayerInfo(detailsEpoch, settled);
++    home->FinishPlayerInfo(detailsEpoch, settled, videoPlaying ? nullptr : &detailAudio);
+   }
+ #else
+   if (publishing.values)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 953641dcac1aa16d457c5957e493b8109d7ee1c8..3fe4476b7fbe9b96de1792796f51edb32b7275d9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -2238,6 +2238,12 @@ public:
+   void DVProfileChanged();
+   //! Hades (3.0): a value of the picture by hand changed (CWinSystemGbm::OnSettingChanged(), any thread)
+   void PictureByHandChanged() override;
++  /*!
++   * \brief Hades (3.1): the light of the film that plays as its own metadata declare it (level 1 of Dolby Vision, or made
++   *        from its HDR10+), a value for each second, for a phone. Null where it declares none, as where Hades measures it
++   * \param whole all of the film, and not only what has played
++   */
++  std::shared_ptr<const KODI::DOVI::L1Series> DeclaredLight(bool& whole) const;
+   //! Hades: how the picture of the video goes out now (DVBRIDGE::PictureProfileRoute())
+   KODI::SETTINGS::PROFILES::COMPARE::Route PictureProfileRoute() const;
+ 

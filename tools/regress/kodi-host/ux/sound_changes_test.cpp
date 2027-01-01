@@ -98,6 +98,12 @@ int main()
   is(Of(now), "67416", "the level of the track set aside");
   now.trackCentre = false;
   is(Of(now), "", "a track that asks for no level");
+  now = Folded();
+  now.centreLevel = 3.0;
+  now.useTrackCentre = false;
+  is(Of(now), "67415=+3 dB | 67416", "the centre in a downmix");
+  now.headphones = true;
+  is(Of(now), "", "the centre in its place, on headphones");
 
   // the LFE, the compression, stereo on every speaker
   now = Folded();

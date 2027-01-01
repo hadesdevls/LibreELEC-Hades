@@ -20,7 +20,7 @@
 #    in English in Spanish, as GetLocalizedString() takes it from the core strings alone (the options of the
 #    upscalers 62082 and 62083, 1.2). Core audio and bitmap controls use the installed language overlay,
 #    checked here in every language;
-#  - every setting of Hades in a settings file is in one of the two lists of "Reset the settings of LibreELEC Hades"
+#  - every setting of Hades in a settings file is in one of the two lists of "Reset LibreELEC Hades settings"
 #    (HADES_RESET, HADES_RESET_KEPT in xbmc/settings/DisplaySettings.cpp), and in only one: a setting in neither
 #    keeps its value through the reset without a reason written down;
 #  - every setting of Hades that is a button is among the ones that somebody listens to (RegisterCallback()): one that
@@ -63,6 +63,10 @@ for sec in root.findall('section'):
                 where[sid] = key + (grp.get('id'), len(ids), int(lvl) if lvl else None, s.get('parent'))
                 ids.append(sid)
 check(not dup, f'no setting id twice ({len(where)} settings){": " + ", ".join(dup) if dup else ""}')
+# (Kodi hides a group by its <requirement> alone, and reads nothing else that is written there: the light bar of 3.1)
+odd = [f"{sec.get('id')}/{cat.get('id')}/{grp.get('id')} <{x.tag}>" for sec in root.findall('section') for cat in sec.findall('category')
+       for grp in cat.findall('group') for x in grp if x.tag not in ('setting', 'requirement', 'control')]
+check(not odd, f'every group has only what Kodi reads in a group{": " + ", ".join(odd) if odd else ""}')
 gone = [i for i in ids11 if i not in where]
 check(not gone, f'every setting id of 1.1 is still there ({len(ids11)}){": gone " + ", ".join(gone[:8]) if gone else ""}')
 
@@ -78,6 +82,8 @@ L = {
                          ('videoscreen.hades3dlines', 4)]),
         ('5', '496', [('videoscreen.guicalibration', 3)]),
         # (1.3: the reset of the settings of Hades ends Display)
+        # (3.1) the light on the front of the PC, a Steam Machine's
+        ('14', '66054', [('videoscreen.hadeslightbar', 0), ('videoscreen.hadeslightbarlevel', 0)]),
         ('13', '63710', [('videoscreen.hadesreset', 1)]),
     ],
     # (1.3: the groups of Hades for the picture in categories of their own, each with the settings and the order it had
@@ -90,7 +96,9 @@ L = {
                         ('videoscreen.hadesdvllblack', 3), ('videoscreen.hadesdvhdmi14b', 2),
                         ('videoscreen.hadesdvconverter', 3), ('videoscreen.hadesdvdce', 2), ('videoscreen.hadesdvnotrims', 3),
                         # (2.0: the trim pass by output, for an HDR display and for SDR)
-                        ('videoscreen.hadesdvtrimpasshdr', 3), ('videoscreen.hadesdvtrimpass', 3), ('videoscreen.hadesdvcm40', 3),
+                        ('videoscreen.hadesdvtrimpasshdr', 3), ('videoscreen.hadesdvtrimpass', 3),
+                        # (3.1: a trim made from those of other displays)
+                        ('videoscreen.hadesdvtrimbetween', 3), ('videoscreen.hadesdvcm40', 3),
                         ('videoscreen.hadesdvcm40manual', 3), ('videoscreen.hadesdvcm40peak', 3),
                         # (3.0: a peak copied from one of these settings to another)
                         ('videoscreen.hadespeakcopy', 3)]),
@@ -123,6 +131,14 @@ L = {
                         ('videoscreen.hadesmaxbpc', 3), ('videoscreen.hadesfloatoutput', 3), ('videoscreen.hadeshdrdepth', 3),
                         ('videoscreen.hadeshdrmorebits', 3), ('videoscreen.hadeshdrdeepcolour', 3), ('videoscreen.hadeshdrgmp', 2),
                         ('videoscreen.hadeshdrgmpasked', 4)]),
+    ],
+    ('system', 'television'): [
+        # (3.1: a television over the home network: network/TvControl.h; what is there only for some makes has its make)
+        ('1', '67700', [('videoscreen.hadestv', 1), ('videoscreen.hadestvbrand', 4), ('videoscreen.hadestvcontrols', 1), ('videoscreen.hadestvcode', 1)]),
+        ('2', '66407', [('videoscreen.hadestvmodesdr', 1), ('videoscreen.hadestvmodehdr', 1), ('videoscreen.hadestvmodedv', 1),
+                        ('videoscreen.hadestvlightsdr', 1), ('videoscreen.hadestvlighthdr', 1), ('videoscreen.hadestvlightdv', 1)]),
+        ('3', None, [('videoscreen.hadestvpoweron', 1), ('videoscreen.hadestvpoweroff', 1), ('videoscreen.hadestvtoinput', 1),
+                     ('videoscreen.hadestvinput', 2), ('videoscreen.hadestvvolume', 1)]),
     ],
     ('system', 'projector'): [
         # (the network control of a projector, up to 1.2.3 a group of Display after the HDR of projectors: network/ProjectorControl.h)
@@ -165,10 +181,10 @@ L = {
           for of in ('red', 'yellow', 'green', 'cyan', 'blue', 'magenta')] +
          [('videoscreen.hadesraisedblack', 2), ('videoscreen.hadescurves', 4)]),
         # (3.0) the shape of the screen
-        ('5', '66831', [('videoscreen.hadesscreenshape', 2), ('videoscreen.hadesscreenat', 2),
+        ('5', '66831', [('videoscreen.hadesscreenshape', 1), ('videoscreen.hadesscreenat', 1),
                          ('videoscreen.hadesedgetop', 2), ('videoscreen.hadesedgebottom', 2),
                          ('videoscreen.hadesedgeleft', 2), ('videoscreen.hadesedgeright', 2),
-                         ('videoscreen.hadesscreendv', 3), ('videoscreen.hadesscreenadjust', 2)]),
+                         ('videoscreen.hadesscreendv', 3), ('videoscreen.hadesscreenadjust', 1)]),
     ],
     ('player', 'videoplayer'): [
         ('1', None, [('videoplayer.hadesmkveditions', 2)]),
@@ -216,7 +232,7 @@ for key, spec in L.items():
 
 # (1.3) the categories of Hades for the picture right after Display in System, in this order, with their heading and help
 CATS = [('display', '14220', '36603'), ('dolbyvision', '63700', '63701'), ('hdr', '63702', '63703'),
-        ('projector', '63704', '63705'), ('picturecalibration', '63706', '67280')]
+        ('television', '67700', '67701'), ('projector', '63704', '63705'), ('picturecalibration', '63706', '67280')]
 sysc = [(c.get('id'), c.get('label'), c.get('help')) for c in root.findall("section[@id='system']/category")]
 at = [c[0] for c in sysc].index('display') if 'display' in [c[0] for c in sysc] else 0
 check(sysc[at:at + len(CATS)] == CATS, f'system: the categories {[c[0] for c in CATS]} in this order, with their '
@@ -402,8 +418,8 @@ display = (tree / 'xbmc/settings/DisplaySettings.cpp').read_text(encoding='utf-8
 
 
 def reset_list(name):
-    m = re.search(r'constexpr std::string_view %s\[\] = \{(.*?)\n\};' % name, display, re.S)
-    return re.findall(r'"([^"]+)"', re.sub(r'//[^\n]*', '', m.group(1))) if m else []
+    m = re.search(r'constexpr std::string_view %s\[\] = \{(.*?)\};' % name, re.sub(r'//[^\n]*', '', display), re.S)
+    return re.findall(r'"([^"]+)"', m.group(1)) if m else []
 
 
 reset, kept = reset_list('HADES_RESET'), reset_list('HADES_RESET_KEPT')
@@ -415,6 +431,9 @@ check(reset and kept and not neither and not both,
       f'every setting of Hades in the settings files ({len(ours)}) is in one list of the reset of Hades '
       f'({len(reset)} reset, {len(kept)} kept){": in neither " + ", ".join(neither) if neither else ""}'
       f'{": in both " + ", ".join(both) if both else ""}')
+asked = reset_list('HADES_RESET_ASKED')
+check(asked and not set(asked) - set(reset) and not set(asked) & set(reset_list('HADES_RESET_AT_START')),
+      f'the {len(asked)} settings that the reset of Hades asks for apart are of those that it puts back')
 # the buttons of Hades: each is named where some part of Kodi says which settings it listens to
 names = {}
 for f in sorted((tree / 'xbmc').rglob('*.h')):

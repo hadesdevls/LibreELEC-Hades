@@ -301,7 +301,7 @@ new = {lang: [entry(read(p), n) for n in (66955, 66956, 66957)] for lang, p in
        [('en_gb', 'addons/resource.language.en_gb/resources/strings.po')] +
        [(l, 'system/language-overlay/resource.language.%s/strings.po' % l) for l in ('es_es', 'es_ar', 'es_mx')]}
 en = [e[0] if e else '' for e in new['en_gb']]
-check('new-strings', all(en) and '{0} seconds' in en[0] and 'lines' in en[0] and 'next video' in en[1] and
+check('new-strings', all(en) and '{0} seconds' in en[0] and 'lines' in en[0] and 'next 48 fps video' in en[1] and
       en[2].startswith('Off (the default): ') and 'Risk: ' in en[2] and '15 seconds' in en[2] and '3D' in en[2] and
       all(all(e and e[1] for e in new[l]) and [e[0] for e in new[l]] == en and new[l][0][1].count('{0}') == 1
           for l in ('es_es', 'es_ar', 'es_mx')),

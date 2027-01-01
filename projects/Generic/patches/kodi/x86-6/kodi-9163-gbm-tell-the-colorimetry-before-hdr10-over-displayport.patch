@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:57:49 +0000
+Subject: [PATCH] GBM: tell the colorimetry before HDR10+ over DisplayPort
+
+On a DisplayPort output of Intel graphics, the HDR10+ packet takes the
+place of the one that tells the colorimetry, so a display might never
+know that the picture is BT.2020. A video now goes out as HDR10 for two
+seconds, and HDR10+ starts then.
+---
+ xbmc/windowing/gbm/HDR10PlusOutput.h | 28 +++++++++++++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.cpp  | 16 ++++++++++++++++
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/windowing/gbm/HDR10PlusOutput.h b/xbmc/windowing/gbm/HDR10PlusOutput.h
+index 274f6d28053e505da2f5d2fb6da3436e07b1fe0b..12c4553de56b998577ce388746228587700b9e2f 100644
+--- a/xbmc/windowing/gbm/HDR10PlusOutput.h
++++ b/xbmc/windowing/gbm/HDR10PlusOutput.h
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <optional>
+@@ -93,6 +94,9 @@ public:
+     //! mode, the HDR signalling and this frame (WithMode()): the payload goes with them (a test that
+     //! fails with it is made again without it, Without())
+     bool withMode = false;
++    //! Hades: the display has been told the colorimetry of the video for long enough
++    //! (ColoursHad()), or the packet of HDR10+ takes nothing from it (all but OnRequest())
++    bool coloursHad = true;
+   };
+ 
+   /*!
+@@ -107,6 +111,26 @@ public:
+     return (driver == "i915" || driver == "xe") && !connectorType.starts_with("HDMI");
+   }
+ 
++  /*!
++   * \brief Hades (since 3.1): over the DisplayPort of OnRequest(), HDR10+ starts this long after the
++   *        last commit that could set the mode or its signalling, and the video goes out as HDR10
++   *        until then. A transcoder of Intel sends two packets of metadata there: the HDR one, and
++   *        either the one that says the colorimetry or the HDR10+ one (linux-9867). So the converter
++   *        behind the connector is told the colorimetry first, with every frame of this time, which
++   *        also covers one that trains its own link before it looks.
++   */
++  static constexpr std::chrono::milliseconds COLOURS_FIRST{2000};
++  using Clock = std::chrono::steady_clock;
++
++  //! A commit was made that could set a mode or its signalling
++  void SignalCommitted(Clock::time_point now) { m_signalAt = now; }
++
++  //! COLOURS_FIRST went by since then (also where there was none: nothing of the output changed)
++  bool ColoursHad(Clock::time_point now) const
++  {
++    return !m_signalAt || now - *m_signalAt >= COLOURS_FIRST;
++  }
++
+   //! Hades: the application version of a payload (PB4, bits 7 and 6)
+   static int PayloadVersion(const Payload& payload) { return payload[3] >> 6; }
+ 
+@@ -158,7 +182,8 @@ public:
+   //! What to queue for a frame (payload: its HDR10+ metadata, nothing without)
+   Step Next(const Output& output, const std::optional<Payload>& payload) const
+   {
+-    const bool on = output.pq && output.display && output.driver && !m_refused;
++    const bool on =
++        output.pq && output.display && output.driver && output.coloursHad && !m_refused;
+     if (on && payload && VersionFits(*payload, output.receiverVersion))
+     {
+       if (m_queued == payload && !m_retry)
+@@ -370,6 +395,7 @@ private:
+   bool m_heldMode = false;
+   bool m_modeCommitSeen = false; //!< Hades: see ModeCommitWithout()
+   bool m_modeCommitCarried = false;
++  std::optional<Clock::time_point> m_signalAt; //!< Hades: see SignalCommitted()
+ };
+ 
+ } // namespace GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index baa35392abe525ed1b898e63c3dba08aee2d3cfe..24891e69bad0e20986fa6c270bf167c5e8ce8406 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -6073,6 +6073,8 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+     AnnounceModesetGivenUp();
+   // Hades: whether the driver took the HDR10+ metadata that the request carried
+   HDR10PlusCommitted();
++  if (mayModeset)
++    m_hdr10Plus.SignalCommitted(CHDR10PlusOutput::Clock::now());
+   m_ctaVicKept.Committed(mayModeset, HDR10PlusSent().has_value(), CtaVicMode());
+   HdmiVrrOffCommitted();
+   FrlKeepCommitted();
+@@ -7414,6 +7416,7 @@ enum HDR10PlusTold : unsigned int
+   TOLD_MISSING = 4,
+   TOLD_VERSION = 8,
+   TOLD_LAYOUT_MODE = 16,
++  TOLD_COLOURS_FIRST = 32,
+ };
+ } // namespace
+ 
+@@ -9372,6 +9375,19 @@ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& o
+                  !drm->RequestValue(connector, "Colorspace");
+   // (the commit that the hold of the change of mode of the video releases: i915 needs HDR10+ there)
+   output.withMode = m_hdr10Plus.WithMode(modeset, hdr);
++  // (over DisplayPort of i915 and xe the packet takes the place of the one of the colorimetry)
++  output.coloursHad =
++      !HDR10PlusOnRequest(*connector) ||
++      (!modeset && m_hdr10Plus.ColoursHad(CHDR10PlusOutput::Clock::now()));
++  if (payload && output.pq && output.display && output.driver && !output.coloursHad &&
++      !(m_hdr10PlusTold & TOLD_COLOURS_FIRST))
++  {
++    m_hdr10PlusTold |= TOLD_COLOURS_FIRST;
++    CLog::Log(LOGINFO, "HDR10+: the video goes out as HDR10 for {} ms first: over DisplayPort the "
++                       "dynamic metadata take the place of the packet that says the colorimetry, "
++                       "and the display is told that one before",
++              CHDR10PlusOutput::COLOURS_FIRST.count());
++  }
+ 
+   // Hades: HDMI VRR left off in that commit, where its EMP would take the slot of HDR10+ (Turing
+   // and Ampere; not where the driver says that HDR10+ has a slot next to it, NV_HDR10PLUS_WITH_VRR:

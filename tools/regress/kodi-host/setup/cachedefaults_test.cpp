@@ -139,8 +139,25 @@ int main(int argc, char** argv)
     Check(choice && (d == 64 || static_cast<uint64_t>(d) * 7 <= mib) && d <= 2048,
           "default for " + std::to_string(mib) + " MiB is a choice, of at most 1/7 of the RAM: " + std::to_string(d));
   }
+  // ---- the largest that is offered: 2 GB as Kodi has it, more from 14 GiB on, less on a small machine, and always less
+  // than a third of the RAM from 7 GiB on and half of it below
+  const Ram largest[] = {{0, 2048},          {2 * GiB - 1, 768},   {2 * GiB, 1024},     {3900 * MiB, 1024},   {4 * GiB, 2048},
+                         {14 * GiB - 1, 2048}, {14 * GiB, 4096},   {28 * GiB - 1, 4096}, {31200 * MiB, 8192}, {56 * GiB - 1, 8192},
+                         {62 * GiB, 16384},  {512 * GiB, 16384}};
+  for (const Ram& r : largest)
+    Check(F::LargestMemorySize(r.bytes) == r.mb, "largest for " + std::to_string(r.bytes / MiB) + " MiB of RAM: " +
+                                                     std::to_string(F::LargestMemorySize(r.bytes)) + " MB, " + std::to_string(r.mb) + " expected");
+  int before = 0;
+  for (uint64_t mib = 256; mib <= 300 * 1024; mib += 64)
+  {
+    const int most = F::LargestMemorySize(mib * MiB);
+    Check(static_cast<uint64_t>(most) * (mib >= 7 * 1024 ? 3 : 2) <= mib && most >= F::DefaultMemorySize(mib * MiB) && most >= before &&
+              F::MostMemory(mib * MiB) <= most,
+          "largest for " + std::to_string(mib) + " MiB: within the RAM, not less than the default or than with less RAM: " + std::to_string(most));
+    before = most;
+  }
   // what a file of several streams holds ahead (3/8 of the setting) at the 130 Mbit/s of a dense FEL remux, in s
-  for (const int mb : {64, 512, 1024, 2048})
+  for (const int mb : {64, 512, 1024, 2048, 4096, 8192, 16384})
     std::printf("ahead at 130 Mbit/s with %d MB: %.1f s\n", mb, mb * 3.0 / 8.0 * 8.0 * 1.048576 / 130.0);
 
   // ---- the <cache> of advancedsettings.xml
@@ -172,9 +189,11 @@ int main(int argc, char** argv)
     Check(TAKE(nullptr, nullptr, nullptr, "100", ram32).chunkSize.value_or(-1) == 256, "chunksize 100: the smallest, 256");
   }
   {
-    // the bound: a quarter of the RAM, 2 GB at most
-    const auto big = TAKE("4294967296", nullptr, nullptr, nullptr, ram32);
-    Check(big.memorySize && *big.memorySize == 2048 && big.memoryBounded, "4 GB on 30.5 GiB: 2 GB, bounded");
+    // the bound: a quarter of the RAM
+    const auto four = TAKE("4294967296", nullptr, nullptr, nullptr, ram32);
+    Check(four.memorySize && *four.memorySize == 4096 && !four.memoryBounded, "4 GB on 30.5 GiB: taken as it is");
+    const auto big = TAKE("8589934592", nullptr, nullptr, nullptr, ram32);
+    Check(big.memorySize && *big.memorySize == 4096 && big.memoryBounded, "8 GB on 30.5 GiB: 4 GB, bounded");
     const auto eight = TAKE("2147483648", nullptr, nullptr, nullptr, 7600 * MiB);
     Check(eight.memorySize && *eight.memorySize == 1024 && eight.memoryBounded, "2 GB on 7.4 GiB: 1 GB (a quarter)");
     const auto small = TAKE("1073741824", nullptr, nullptr, nullptr, 3 * GiB);
@@ -210,7 +229,19 @@ int main(int argc, char** argv)
       text += std::to_string(v) + " ";
     Check(got == want, std::string(filler) + " lists what FileCacheDefaults.h has: " + text);
   };
-  same("SettingOptionsMemorySizesFiller", F::MEMORY_SIZES, true);
+  {
+    // (the memory from the list itself, up to the largest of this machine, and the one that is set)
+    const size_t at = services.find("void CServicesSettings::SettingOptionsMemorySizesFiller(");
+    const std::string body = services.substr(at, services.find("\n}\n", at) - at);
+    Check(at != std::string::npos && body.find("LargestMemorySize(memory.totalPhys)") != std::string::npos &&
+              body.find("for (const int size : KODI::SETTINGS::FILECACHE::MEMORY_SIZES)") != std::string::npos &&
+              body.find("if (size <= largest || (number && number->GetValue() == size))") != std::string::npos,
+          "the list of the memory is what FileCacheDefaults.h has, as far as the RAM goes");
+    const std::string cache = Read(tree + "/xbmc/filesystem/FileCache.cpp");
+    Check(cache.find("LargestMemorySize(memory.totalPhys)") != std::string::npos &&
+              cache.find("static_cast<size_t>(std::clamp(chosen, 0, largest)) * 1024 * 1024") != std::string::npos,
+          "and no more than that is taken when a file opens");
+  }
   same("SettingOptionsReadFactorsFiller", F::READ_FACTORS, true);
   same("SettingOptionsCacheChunkSizesFiller", F::CHUNK_SIZES, false);
   Check(services.find("return KODI::SETTINGS::FILECACHE::DefaultMemorySize(totalRam);") != std::string::npos,

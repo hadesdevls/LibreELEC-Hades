@@ -1,0 +1,3804 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:32:49 +0000
+Subject: [PATCH] NFS: wait for a server that does not answer, and not for ever
+
+A server that went silent held Kodi until it was back, and a scan or a
+clean-up of the library took for gone what it did not give. A call now
+ends with the NFS timeout, or before if the film is stopped, and the
+library removes nothing that a silent server does not show.
+
+Servers that take only NFS 4.1 or 4.2 work, a file that is there can be
+written over, and the size of what is read ahead follows the replies.
+Cases reported by 78andyp, luuvasara and Kel Modderman.
+---
+ xbmc/filesystem/CMakeLists.txt                |    1 +
+ xbmc/filesystem/NFSDirectory.cpp              |  119 +-
+ xbmc/filesystem/NFSFile.cpp                   | 1252 ++++++++++++++---
+ xbmc/filesystem/NFSFile.h                     |  211 ++-
+ xbmc/filesystem/WaitForServer.h               |  106 ++
+ xbmc/filesystem/test/CMakeLists.txt           |    1 +
+ xbmc/filesystem/test/TestNfsFile.cpp          |  148 ++
+ xbmc/filesystem/test/TestWaitForServer.cpp    |  108 ++
+ xbmc/jobs/Job.h                               |    7 +
+ xbmc/music/MusicDatabase.cpp                  |   13 +
+ xbmc/music/infoscanner/MusicInfoScanner.cpp   |   68 +-
+ xbmc/music/infoscanner/MusicInfoScanner.h     |    7 +
+ xbmc/music/jobs/MusicLibraryJob.cpp           |   14 +
+ xbmc/music/jobs/MusicLibraryJob.h             |    5 +
+ xbmc/music/jobs/MusicLibraryScanningJob.h     |    1 +
+ xbmc/music/test/TestMusicDatabase.cpp         |   45 +
+ xbmc/video/VideoDatabase.cpp                  |   29 +
+ xbmc/video/VideoInfoScanner.cpp               |   54 +-
+ xbmc/video/VideoInfoScanner.h                 |    6 +
+ xbmc/video/jobs/VideoLibraryJob.cpp           |   14 +
+ xbmc/video/jobs/VideoLibraryJob.h             |    5 +
+ xbmc/video/jobs/VideoLibraryRefreshingJob.cpp |    8 +
+ .../jobs/VideoLibraryRefreshingSourceJob.h    |    1 +
+ xbmc/video/jobs/VideoLibraryScanningJob.h     |    1 +
+ xbmc/video/test/TestVideoDatabase.cpp         |   36 +
+ xbmc/video/test/TestVideoInfoScanner.cpp      |   59 +
+ 26 files changed, 2047 insertions(+), 272 deletions(-)
+ create mode 100644 xbmc/filesystem/WaitForServer.h
+ create mode 100644 xbmc/filesystem/test/TestWaitForServer.cpp
+
+diff --git a/xbmc/filesystem/CMakeLists.txt b/xbmc/filesystem/CMakeLists.txt
+index 5b6295a1676823600fad327d9fac381970b9196f..e7ed838c77a974d39810193919b78ae8cc634c90 100644
+--- a/xbmc/filesystem/CMakeLists.txt
++++ b/xbmc/filesystem/CMakeLists.txt
+@@ -135,6 +135,7 @@ set(HEADERS AddonsDirectory.h
+             VideoDatabaseDirectory.h
+             VideoDatabaseFile.h
+             VirtualDirectory.h
++            WaitForServer.h
+             XbtDirectory.h
+             XbtFile.h
+             XbtManager.h
+diff --git a/xbmc/filesystem/NFSDirectory.cpp b/xbmc/filesystem/NFSDirectory.cpp
+index 17ee3067336b073319e282e5c435513523331261..9efadde527df6b8c3a1119ebc87a6be62418d77d 100644
+--- a/xbmc/filesystem/NFSDirectory.cpp
++++ b/xbmc/filesystem/NFSDirectory.cpp
+@@ -35,11 +35,10 @@
+ #endif
+ 
+ using namespace XFILE;
++using KODI::NFS::Request;
+ 
+ namespace
+ {
+-constexpr int NFS_MAX_PATH = 4096;
+-
+ KODI::TIME::FileTime GetDirEntryTime(const struct nfsdirent* dirent)
+ {
+   // if modification date is missing, use create date
+@@ -109,7 +108,15 @@ void SetDirentFromStat(struct nfsdirent& dirent, const nfs_stat_64& targetStat)
+ // through one, so a file inside a linked folder couldn't be opened.
+ // Hades: formerUrl gets the URL that a relative link was listed under, which the libraries may have.
+ // Locks the context for each call made on it.
+-bool ResolveSymlink(CNfsContext& context,
++enum class Link
++{
++  RESOLVED,
++  DANGLING,
++  UNANSWERED // the server didn't say
++};
++Link ResolveSymlink(const CURL& folder,
++                    CNfsContextLease& context,
++                    CNfsContextLease& cursorOwner,
+                     const std::string& dirName,
+                     struct nfsdirent& dirent,
+                     std::string& targetUrl,
+@@ -118,22 +125,31 @@ bool ResolveSymlink(CNfsContext& context,
+   const std::string fullpath{dirName + dirent.name};
+   nfs_stat_64 targetStat{};
+ 
+-  char link[NFS_MAX_PATH];
+-  std::unique_lock lock(context);
+-  if (nfs_readlink(context.GetNfsContext(), fullpath.c_str(), link, NFS_MAX_PATH) != 0)
++  std::string link;
++  std::unique_lock lock(*context);
++  const auto lookup = [&](auto action)
++  {
++    return gNfsConnection.RunPath(folder, context, lock, Request::LOOKUP, action, &cursorOwner);
++  };
++  const auto failed = [&](int result)
++  { return context->IsUnanswered(result) ? Link::UNANSWERED : Link::DANGLING; };
++  int result = lookup([&](auto* client) { return KODI::NFS::ReadLink(client, fullpath, link); });
++  if (result != 0)
+   {
+     CLog::LogF(LOGERROR, "Failed to readlink '{}' ({})", fullpath,
+-               nfs_get_error(context.GetNfsContext()));
+-    return false;
++               KODI::NFS::ErrorText(context->GetNfsContext(), result));
++    return failed(result);
+   }
+ 
+-  if (link[0] != '/')
++  const bool relative = !link.starts_with('/');
++  if (relative)
+   {
+-    if (nfs_stat64(context.GetNfsContext(), fullpath.c_str(), &targetStat) != 0)
++    result = lookup([&](auto* client) { return KODI::NFS::Stat(client, fullpath, targetStat); });
++    if (result != 0)
+     {
+       CLog::LogF(LOGERROR, "Failed to stat '{}' on link resolve ({})", fullpath,
+-                 nfs_get_error(context.GetNfsContext()));
+-      return false;
++                 KODI::NFS::ErrorText(context->GetNfsContext(), result));
++      return failed(result);
+     }
+     lock.unlock();
+     SetDirentFromStat(dirent, targetStat);
+@@ -144,18 +160,19 @@ bool ResolveSymlink(CNfsContext& context,
+   CURL url;
+   url.SetPort(2049);
+   url.SetProtocol("nfs");
+-  url.SetHostName(context.GetConnectedIp());
+-  if (link[0] != '/')
++  url.SetHostName(context->GetConnectedIp());
++  if (relative)
+   {
+-    url.SetFileName(context.GetConnectedExport() + dirName + link);
++    url.SetFileName(context->GetConnectedExport() + dirName + link);
+     formerUrl = url.Get();
+-    return true;
++    return Link::RESOLVED;
+   }
+   url.SetFileName(link);
+-  if (gNfsConnection.stat(url, &targetStat) != 0)
++  result = gNfsConnection.stat(url, &targetStat);
++  if (result != 0)
+   {
+     CLog::LogF(LOGERROR, "Failed to stat '{}' on link resolve", link);
+-    return false;
++    return result == -ETIMEDOUT ? Link::UNANSWERED : Link::DANGLING;
+   }
+   SetDirentFromStat(dirent, targetStat);
+ 
+@@ -165,14 +182,16 @@ bool ResolveSymlink(CNfsContext& context,
+     lock.lock();
+     // A fileid identifies a file only together with its filesystem's id, which libnfs 5.0.2
+     // leaves at 0 on NFSv4.
+-    if (nfs_stat64(context.GetNfsContext(), fullpath.c_str(), &linkStat) == 0 &&
+-        linkStat.nfs_dev != 0 && linkStat.nfs_dev == targetStat.nfs_dev &&
++    result = lookup([&](auto* client) { return KODI::NFS::Stat(client, fullpath, linkStat); });
++    if (context->IsUnanswered(result))
++      return Link::UNANSWERED;
++    if (result == 0 && linkStat.nfs_dev != 0 && linkStat.nfs_dev == targetStat.nfs_dev &&
+         linkStat.nfs_ino == targetStat.nfs_ino)
+-      return true;
++      return Link::RESOLVED;
+   }
+ 
+   targetUrl = url.Get();
+-  return true;
++  return Link::RESOLVED;
+ }
+ 
+ } // Unnamed namespace
+@@ -239,7 +258,7 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+ {
+   // We accept nfs://server/path[/file]]]]
+   std::string strDirName = "";
+-  const CNfsContextLease context = gNfsConnection.GetContext(url, strDirName);
++  CNfsContextLease context = gNfsConnection.GetContext(url, strDirName);
+   if (!context)
+   {
+     //connect has failed - so try to get the exported filesystems if no path is given to the url
+@@ -256,10 +275,13 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+ 
+   struct nfsdir* nfsdir = nullptr;
+   std::unique_lock lock(*context);
+-  if (nfs_opendir(context->GetNfsContext(), strDirName.c_str(), &nfsdir) != 0)
++  if (const int result = gNfsConnection.RunPath(
++          url, context, lock, Request::LOOKUP,
++          [&](auto* client) { return KODI::NFS::OpenFolder(client, strDirName, nfsdir); });
++      result != 0)
+   {
+     CLog::LogF(LOGERROR, "Failed to open '{}' ({})", strDirName,
+-               nfs_get_error(context->GetNfsContext()));
++               KODI::NFS::ErrorText(context->GetNfsContext(), result));
+     return false;
+   }
+   // nfs_readdir() only walks the entries nfs_opendir() read, in an nfsdir that nothing else on the
+@@ -273,8 +295,13 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+ 
+   std::vector<std::shared_ptr<CFileItem>> fileItems;
+   CNfsLinkPaths linkPaths;
++  // Resolve links on a new client if necessary. The original cursor and lock stay on
++  // the old one until closedir, without copying the directory or locking the whole walk.
++  CNfsContextLease cursorOwner;
++  auto* const listing = context->GetNfsContext();
+   struct nfsdirent* cachedDirent = nullptr;
+-  while ((cachedDirent = nfs_readdir(context->GetNfsContext(), nfsdir)) != nullptr)
++  bool complete = true;
++  while ((cachedDirent = nfs_readdir(listing, nfsdir)) != nullptr)
+   {
+     // The next nfs_opendir() of this folder gets the same entries from the context's cache while
+     // the folder is unchanged, so a symlink is resolved into a copy.
+@@ -289,7 +316,15 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+     {
+       std::string targetUrl;
+       std::string formerUrl;
+-      if (!ResolveSymlink(*context, strDirName, dirent, targetUrl, formerUrl))
++      const Link link =
++          ResolveSymlink(url, context, cursorOwner, strDirName, dirent, targetUrl, formerUrl);
++      // Hades: without the link the listing would be taken for a complete one, also from the cache
++      if (link == Link::UNANSWERED)
++      {
++        complete = false;
++        break;
++      }
++      if (link == Link::DANGLING)
+         continue;
+       if (!targetUrl.empty())
+         path = std::move(targetUrl);
+@@ -323,11 +358,13 @@ bool CNFSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+     if (name[0] == '.')
+       item->SetProperty("file:hidden", true);
+   }
+-  items.AddItems(std::move(fileItems));
++  if (complete)
++    items.AddItems(std::move(fileItems));
+ 
+   lock.lock();
+-  nfs_closedir(context->GetNfsContext(), nfsdir); //close the dir
+-  return true;
++  nfs_closedir(listing, nfsdir);
++  lock.unlock();
++  return complete;
+ }
+ 
+ bool CNFSDirectory::Create(const CURL& url2)
+@@ -340,17 +377,19 @@ bool CNFSDirectory::Create(const CURL& url2)
+   CURL url(folderName);
+   folderName = "";
+ 
+-  const CNfsContextLease context = gNfsConnection.GetContext(url, folderName);
++  CNfsContextLease context = gNfsConnection.GetContext(url, folderName);
+   if (!context)
+     return false;
+ 
+   std::unique_lock lock(*context);
+-  ret = nfs_mkdir(context->GetNfsContext(), folderName.c_str());
++  ret = gNfsConnection.RunPath(
++      url, context, lock, Request::CHANGE,
++      [&](auto* client) { return KODI::NFS::MakeFolder(client, folderName); });
+ 
+   success = (ret == 0 || -EEXIST == ret);
+   if (!success)
+     CLog::LogF(LOGERROR, "Failed to create '{}' ({})", folderName,
+-               nfs_get_error(context->GetNfsContext()));
++               KODI::NFS::ErrorText(context->GetNfsContext(), ret));
+   return success;
+ }
+ 
+@@ -363,17 +402,19 @@ bool CNFSDirectory::Remove(const CURL& url2)
+   CURL url(folderName);
+   folderName = "";
+ 
+-  const CNfsContextLease context = gNfsConnection.GetContext(url, folderName);
++  CNfsContextLease context = gNfsConnection.GetContext(url, folderName);
+   if (!context)
+     return false;
+ 
+   std::unique_lock lock(*context);
+-  ret = nfs_rmdir(context->GetNfsContext(), folderName.c_str());
++  ret = gNfsConnection.RunPath(
++      url, context, lock, Request::CHANGE,
++      [&](auto* client) { return KODI::NFS::RemoveFolder(client, folderName); });
+ 
+   if (ret != 0 && ret != -ENOENT)
+   {
+     CLog::LogF(LOGERROR, "Failed to remove '{}' ({})", folderName,
+-               nfs_get_error(context->GetNfsContext()));
++               KODI::NFS::ErrorText(context->GetNfsContext(), ret));
+     return false;
+   }
+   return true;
+@@ -388,13 +429,15 @@ bool CNFSDirectory::Exists(const CURL& url2)
+   CURL url(folderName);
+   folderName = "";
+ 
+-  const CNfsContextLease context = gNfsConnection.GetContext(url, folderName);
++  CNfsContextLease context = gNfsConnection.GetContext(url, folderName);
+   if (!context)
+     return false;
+ 
+   nfs_stat_64 info;
+   std::unique_lock lock(*context);
+-  ret = nfs_stat64(context->GetNfsContext(), folderName.c_str(), &info);
++  ret = gNfsConnection.RunPath(
++      url, context, lock, Request::LOOKUP,
++      [&](auto* client) { return KODI::NFS::Stat(client, folderName, info); });
+ 
+   if (ret != 0)
+   {
+diff --git a/xbmc/filesystem/NFSFile.cpp b/xbmc/filesystem/NFSFile.cpp
+index 285d231d4379de10c209cda3af1fa9e3b758cecd..92a5cedc0d5caca9b397cba7af72a237394ace7a 100644
+--- a/xbmc/filesystem/NFSFile.cpp
++++ b/xbmc/filesystem/NFSFile.cpp
+@@ -13,6 +13,7 @@
+ #include "NFSFile.h"
+ 
+ #include "ServiceBroker.h"
++#include "filesystem/WaitForServer.h"
+ #include "jobs/JobManager.h"
+ #include "network/DNSNameCache.h"
+ #include "settings/AdvancedSettings.h"
+@@ -25,13 +26,18 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cerrno>
++#include <charconv>
+ #include <cstring>
+ #include <inttypes.h>
+ #include <mutex>
+ #include <random>
++#include <string_view>
+ 
++// clang-format off
+ #include <nfsc/libnfs-raw-mount.h>
+ #include <nfsc/libnfs.h>
++#include <nfsc/libnfs-raw.h> // needs libnfs.h
++// clang-format on
+ 
+ #ifdef TARGET_WINDOWS
+ #include <fcntl.h>
+@@ -53,6 +59,8 @@
+ using namespace XFILE;
+ 
+ using namespace std::chrono_literals;
++using KODI::NFS::Request;
++using KODI::NFS::Retry;
+ 
+ namespace
+ {
+@@ -64,13 +72,25 @@ constexpr auto CONTEXT_TIMEOUT = 60s; // 2/3 parts of lease_time
+ constexpr auto KEEP_ALIVE_TIMEOUT = 45s; // half of lease_time
+ // close fast unused contexts when no active connections, and an export's extra contexts
+ constexpr auto IDLE_TIMEOUT = 30s;
+-constexpr int KEEP_ALIVE_READ_TIMEOUT_MS = 1000;
++constexpr auto FILE_MAINTENANCE_BUDGET = 1s;
++constexpr auto RETRY_KEEP_ALIVE = 10s;
+ // Hades: a call that takes longer waits for a server that doesn't answer
+ constexpr auto STALLED_CALL_TIME = 200ms;
+ // Hades: an export's extra connection is mounted within this, or done without
+ constexpr int EXTRA_MOUNT_TIMEOUT_MS = 2000;
+ // Hades: how long a server that took no more connections is asked for no more
+ constexpr auto SERVER_LIMIT_TIMEOUT = 1h;
++// Hades: and one that said nothing, which may only have been starting or waking its disks
++constexpr auto SILENT_LIMIT_TIMEOUT = 5min;
++// Hades: a call isn't left because its job isn't wanted any more until it has waited this long: one
++// that the server is answering ends as it always did
++constexpr auto SERVED_CALL_TIME = 1s;
++// Hades: libnfs looks once a second for the calls that have timed out
++constexpr auto TIMEOUT_SCAN_TIME = 2s;
++// Hades: a reader that waits for a server is told so this often (IOControl::READ_WAIT)
++constexpr auto READ_WAIT_STEP = 100ms;
++// Hades: and this is how long it waits at most, as CFileCache does (m_sourceSilenceLimit)
++constexpr auto READ_SILENCE_LIMIT = 5min;
+ 
+ constexpr auto SETTING_NFS_VERSION = "nfs.version";
+ constexpr int DEFAULT_NFS_VERSION = 3; // libnfs's, when none is set
+@@ -114,13 +134,52 @@ struct nfs_context* InitNfsContext()
+   return context;
+ }
+ 
+-// Whether a call's result means the server has dropped the context's NFSv4 client, as when its
+-// lease expired. libnfs up to 6.0.2 looks NFSv4 errors up in its NFSv3 table, so NFS4ERR_EXPIRED
+-// and the other NFSv4-only errors come back as -ERANGE, and NFS4ERR_DELAY as -EAGAIN; later
+-// versions return NFS4ERR_EXPIRED as -EAGAIN. Any other error in those groups costs one retry.
+-bool ClientDropped(const CNfsContext& context, int ret)
++// Match libnfs's final status and errno together. A path can contain an error name,
++// and synchronous calls may quote the complete NFS4 diagnostic.
++std::string_view Status(int result, std::string_view message)
+ {
+-  return context.GetNfsVersion() == 4 && (ret == -ERANGE || ret == -EAGAIN);
++  constexpr std::string_view separator{") failed with "};
++  const auto split = message.rfind(separator);
++  if (split == message.npos)
++    return {};
++  message.remove_prefix(split + separator.size());
++  if (message.ends_with('"'))
++    message.remove_suffix(1);
++  const auto paren = message.find('(');
++  if (paren == message.npos || !message.ends_with(')'))
++    return {};
++  int code{};
++  const char* end = message.data() + message.size() - 1;
++  const auto parsed = std::from_chars(message.data() + paren + 1, end, code);
++  if (parsed.ec != std::errc{} || parsed.ptr != end || code != result)
++    return {};
++  return message.substr(0, paren);
++}
++
++std::string_view Message(struct nfs_context* nfs)
++{
++  const char* text = nfs_get_error(nfs);
++  return text ? text : "";
++}
++
++Retry Recovery(struct nfs_context* nfs, int result, Request request)
++{
++  if (result >= 0)
++    return Retry::STOP;
++  return KODI::NFS::OnFailure(nfs_get_version(nfs), result, Message(nfs), request);
++}
++
++// Keep the timeout of the first call across dialect probes and read retries.
++bool SetRemaining(struct nfs_context* nfs, CNfsContext::Time start, int budget)
++{
++  if (budget <= 0)
++    return true;
++  const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
++      std::chrono::steady_clock::now() - start);
++  if (spent.count() >= budget)
++    return false;
++  nfs_set_timeout(nfs, budget - static_cast<int>(spent.count()));
++  return true;
+ }
+ 
+ // Serialises NFSv4 creates. libnfs makes their verifiers from an unguarded static, and two creates
+@@ -146,28 +205,466 @@ void ToStat64(const nfs_stat_64& nfsStat, struct __stat64* buffer)
+   buffer->st_ctime = nfsStat.nfs_ctime;
+ }
+ 
++// Hades: how a wait for the server ended: with its answer, at the deadline, because nobody wants
++// the answer any more, or because the connection failed for good
++enum class Wait
++{
++  DONE,
++  LATE,
++  CANCELLED,
++  BROKEN
++};
++
+ // Services the context until done() holds, as libnfs does while it waits in its blocking calls.
+-// Returns false if the connection failed.
++// All slots for one read share one deadline, even if the server reconnects.
++// Hades: also until abort is set, or the thread's CWaitForServer is over.
+ template<typename Predicate>
+-bool ServiceUntil(struct nfs_context* nfs, Predicate done)
++Wait ServiceUntil(struct nfs_context* nfs,
++                  std::chrono::steady_clock::time_point deadline,
++                  Predicate done,
++                  const std::atomic<bool>* abort = nullptr)
+ {
++  const auto start = std::chrono::steady_clock::now();
++  const CWaitForServer* const server = CWaitForServer::Current();
+   while (!done())
+   {
++    if (abort && *abort)
++      return Wait::CANCELLED;
++    if (server &&
++        (server->HasGivenUp() || (std::chrono::steady_clock::now() - start >= SERVED_CALL_TIME &&
++                                  server->IsOver())))
++      return Wait::CANCELLED;
++
++    int interval = POLL_TIMEOUT_MS;
++    if (deadline != std::chrono::steady_clock::time_point::max())
++    {
++      const auto left = std::chrono::ceil<std::chrono::milliseconds>(
++          deadline - std::chrono::steady_clock::now());
++      if (left <= 0ms)
++        return Wait::LATE;
++      interval = static_cast<int>(std::min<int64_t>(interval, left.count()));
++    }
+     pollfd pfd{};
+     pfd.fd = static_cast<decltype(pfd.fd)>(nfs_get_fd(nfs));
+     pfd.events = static_cast<short>(nfs_which_events(nfs));
+ #ifdef TARGET_WINDOWS
+-    const int ret = WSAPoll(&pfd, 1, POLL_TIMEOUT_MS);
++    const int ret = WSAPoll(&pfd, 1, interval);
+ #else
+-    const int ret = poll(&pfd, 1, POLL_TIMEOUT_MS);
++    const int ret = poll(&pfd, 1, interval);
+ #endif
++    // it can run the callback and then find that the connection has failed
+     if (nfs_service(nfs, ret < 0 ? -1 : pfd.revents) < 0)
+-      return false;
++      return done() ? Wait::DONE : Wait::BROKEN;
+   }
+-  return true;
++  return Wait::DONE;
++}
++
++// Hades: has libnfs drop a connection that answers nothing, connect again and send there what it
++// waits for once more. Not while it is connecting.
++void ConnectAgain(struct nfs_context* nfs)
++{
++  if (nfs_which_events(nfs) & POLLIN)
++    nfs_service(nfs, -1);
++}
++
++// Hades: a call to the server that its caller may leave. libnfs then has it until its answer comes,
++// or until it fails it or destroys the context.
++struct Call
++{
++  virtual ~Call() = default;
++  // the server's answer, while the callback runs
++  virtual void Take(struct nfs_context* nfs, void* data) {}
++  // what Take() has taken comes too late
++  virtual void Drop(struct nfs_context* nfs) {}
++
++  int status{0};
++  bool done{false};
++  bool left{false};
++};
++
++void FinishCall(int status, struct nfs_context* nfs, void* data, void* privateData)
++{
++  auto* call = static_cast<Call*>(privateData);
++  call->status = status;
++  if (status >= 0)
++    call->Take(nfs, data);
++  call->done = true;
++  if (!call->left)
++    return;
++  if (status >= 0)
++    call->Drop(nfs);
++  delete call;
+ }
++
++struct StatCall : Call
++{
++  void Take(struct nfs_context*, void* data) override
++  {
++    stat = *static_cast<const nfs_stat_64*>(data);
++  }
++  nfs_stat_64 stat{};
++};
++
++struct ReadLinkCall : Call
++{
++  void Take(struct nfs_context*, void* data) override { target = static_cast<const char*>(data); }
++  std::string target;
++};
++
++struct OpenCall : Call
++{
++  void Take(struct nfs_context*, void* data) override { handle = static_cast<nfsfh*>(data); }
++  void Drop(struct nfs_context* nfs) override
++  {
++    nfs_close_async(nfs, handle, [](int, struct nfs_context*, void*, void*) {}, nullptr);
++  }
++  struct nfsfh* handle{nullptr};
++};
++
++struct OpenFolderCall : Call
++{
++  void Take(struct nfs_context*, void* data) override { folder = static_cast<nfsdir*>(data); }
++  void Drop(struct nfs_context* nfs) override { nfs_closedir(nfs, folder); }
++  struct nfsdir* folder{nullptr};
++};
++
++struct WriteCall : Call
++{
++  std::vector<char> data;
++};
++
++#ifdef LIBNFS_API_V2
++struct rpc_stats Counts(struct nfs_context* nfs)
++{
++  rpc_stats counts{};
++  rpc_get_stats(nfs_get_rpc_context(nfs), &counts);
++  return counts;
++}
++#endif
++
++// Hades: makes a call with submit(callback, data) and waits for its answer. A call can take several
++// requests, as the listing of a large folder does, so the timeout is for the server's silence: it
++// starts again with each answer.
++// The call is the caller's again if this returns the server's answer, and else gone.
++template<typename CallType, typename Submit>
++int MakeCall(struct nfs_context* nfs,
++             std::unique_ptr<CallType>& call,
++             Submit submit,
++             Request request)
++{
++  if (submit(FinishCall, static_cast<Call*>(call.get())) != 0)
++    return -1; // as libnfs's own; no callback comes
++
++  const auto done = [&call] { return call->done; };
++  Wait wait = Wait::LATE;
++#ifdef LIBNFS_API_V2
++  // A change isn't sent again on another connection, as the server may have made it. libnfs gives
++  // up on it by itself, so that it isn't made after its caller was told that it wasn't.
++  const std::chrono::milliseconds timeout{nfs_get_timeout(nfs)};
++  const bool again = request != Request::CHANGE;
++  bool connected = false;
++  auto counts = Counts(nfs);
++  const auto lost = counts.num_timedout + counts.num_timedout_in_outqueue;
++  for (auto silent = std::chrono::steady_clock::now();;)
++  {
++    auto deadline = CNfsContext::Time::max();
++    if (timeout > 0ms)
++      deadline = silent + (!again ? timeout + TIMEOUT_SCAN_TIME : connected ? timeout : timeout * 2 / 3);
++    wait = ServiceUntil(nfs, deadline, done);
++    if (wait != Wait::LATE)
++      break;
++    if (const auto now = Counts(nfs); now.num_resp_rcvd != counts.num_resp_rcvd)
++    {
++      counts = now;
++      silent = std::chrono::steady_clock::now();
++      connected = false;
++      continue;
++    }
++    if (connected)
++      break;
++    ConnectAgain(nfs);
++    connected = true;
++    if (!again)
++      break;
++  }
++  // An NFSv3 listing asks for the attributes that the server left out, and fails so if it got no
++  // answer
++  if (wait == Wait::DONE && call->status == -ENOMEM)
++  {
++    counts = Counts(nfs);
++    if (counts.num_timedout + counts.num_timedout_in_outqueue > lost)
++      return -ETIMEDOUT;
++  }
++#else
++  // before 6.0 libnfs fails a call that times out
++  wait = ServiceUntil(nfs, CNfsContext::Time::max(), done);
++#endif
++  if (wait == Wait::DONE)
++  {
++#ifdef LIBNFS_API_V2
++    if (call->status == -EINTR && !connected) // it timed out
++      ConnectAgain(nfs);
++#endif
++    return call->status;
++  }
++
++  call->left = true;
++  call.release();
++  return wait == Wait::LATE ? -ETIMEDOUT : wait == Wait::CANCELLED ? -ECANCELED : -EIO;
++}
++
++#ifdef LIBNFS_API_V2
++// A read-only close or a lease probe must not hold the playback thread while
++// libnfs reconnects. The callback owns the byte and the result until libnfs
++// completes the request, including inline completion and context teardown.
++struct MaintenanceRequest
++{
++  char byte{};
++  std::shared_ptr<std::optional<int>> result;
++};
++
++void FinishMaintenance(int status, struct nfs_context*, void*, void* data)
++{
++  const std::unique_ptr<MaintenanceRequest> request{static_cast<MaintenanceRequest*>(data)};
++  *request->result = status;
++}
++
++template<class Submit>
++int WaitForMaintenance(struct nfs_context* nfs, CNfsContext::Time deadline, Submit submit)
++{
++  auto result = std::make_shared<std::optional<int>>();
++  auto* request = new MaintenanceRequest{0, result};
++  if (submit(request) != 0)
++  {
++    // A failed submission cannot deliver a callback.
++    delete request;
++    return -EIO;
++  }
++  ServiceUntil(nfs, deadline, [&] { return result->has_value(); });
++  return result->value_or(-ETIMEDOUT);
++}
++#endif
+ } // unnamed namespace
+ 
++int KODI::NFS::NextDialect(int dialect, int result, std::string_view message)
++{
++#ifdef LIBNFS_FEATURE_NFS4_2
++  if (result == -EIO && Status(result, message) == "NFS4ERR_MINOR_VERS_MISMATCH")
++  {
++    if (dialect == 4)
++      return NFS_V4_2;
++#ifdef NFS_V4_1
++    if (dialect == NFS_V4_2)
++      return NFS_V4_1;
++#endif
++  }
++#endif
++  return 0;
++}
++
++Retry KODI::NFS::OnFailure(int dialect, int result, std::string_view message, Request request)
++{
++  bool session = false;
++#ifdef LIBNFS_FEATURE_NFS4_2
++  session = dialect == NFS_V4_2;
++#ifdef NFS_V4_1
++  session = session || dialect == NFS_V4_1;
++#endif
++#endif
++  if (dialect != 4 && !session)
++    return Retry::STOP;
++
++  // Hades: libnfs takes the number of a call for used that it failed as it couldn't connect, so the
++  // server refuses the later ones on the same slot, without running them.
++  if (session && result == -EIO && Status(result, message) == "NFS4ERR_SEQ_MISORDERED")
++    return Retry::SLOT;
++
++  // A new session cannot tell us if an earlier attempt changed anything before
++  // its reply was lost. Retire the old clients but leave the decision to the caller.
++  const Retry lost = request == Request::CHANGE ? Retry::RETIRE : Retry::EXPORT;
++
++  // A failed v4.0 renewal can be reported separately by the service loop.
++  if (dialect == 4 && result == -EIO &&
++      (message.starts_with("NFSv4.0 client state lost: NFS4ERR_STALE_CLIENTID ") ||
++       message.starts_with("NFSv4.0 client state lost: NFS4ERR_EXPIRED ")))
++    return lost;
++
++  const auto status = Status(result, message);
++  if (result == -EIO && (status == "NFS4ERR_MINOR_VERS_MISMATCH" ||
++                         status == "NFS4ERR_STALE_CLIENTID" ||
++                         (session && status == "NFS4ERR_OP_NOT_IN_SESSION")))
++    return lost;
++  if (session && result == -ENOTCONN &&
++      (status == "NFS4ERR_BADSESSION" || status == "NFS4ERR_DEADSESSION"))
++    return lost;
++
++  // A compound may have changed the server before a later step returned DELAY.
++  // A session may also have lost the reply after the change took effect.
++  if (result == -EIO && (status == "NFS4ERR_DELAY" ||
++                         (session && status == "NFS4ERR_RETRY_UNCACHED_REP")))
++    return request == Request::LOOKUP ? Retry::SAME : Retry::STOP;
++
++  if (result == -EAGAIN && status == "NFS4ERR_EXPIRED")
++    return lost;
++  if (request != Request::CHANGE && result == -EAGAIN && status == "NFS4ERR_FHEXPIRED")
++    return Retry::CLIENT;
++
++  // Older libnfs also uses ERANGE for an expired lease. A known quota error
++  // shares the number. Never infer a refusal of a change from errno alone.
++  if (!session && request != Request::CHANGE && status.empty() &&
++      (result == -ERANGE || result == -EAGAIN))
++    return Retry::CLIENT;
++  return Retry::STOP;
++}
++
++int KODI::NFS::Stat(struct nfs_context* nfs, const std::string& path, nfs_stat_64& stat)
++{
++  auto call = std::make_unique<StatCall>();
++  const int result = MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_stat64_async(nfs, path.c_str(), answer, data); }, Request::LOOKUP);
++  if (result >= 0)
++    stat = call->stat;
++  return result;
++}
++
++int KODI::NFS::Stat(struct nfs_context* nfs, struct nfsfh* handle, nfs_stat_64& stat)
++{
++  auto call = std::make_unique<StatCall>();
++  const int result = MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_fstat64_async(nfs, handle, answer, data); }, Request::LOOKUP);
++  if (result >= 0)
++    stat = call->stat;
++  return result;
++}
++
++int KODI::NFS::ReadLink(struct nfs_context* nfs, const std::string& path, std::string& target)
++{
++  auto call = std::make_unique<ReadLinkCall>();
++  const int result = MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_readlink_async(nfs, path.c_str(), answer, data); }, Request::LOOKUP);
++  if (result >= 0)
++    target = std::move(call->target);
++  return result;
++}
++
++int KODI::NFS::Open(struct nfs_context* nfs,
++                    const std::string& path,
++                    int flags,
++                    int mode,
++                    struct nfsfh*& handle)
++{
++  auto call = std::make_unique<OpenCall>();
++  // an exclusive create that is sent again on a new connection finds the file that it made
++  const int result = MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_open2_async(nfs, path.c_str(), flags, mode, answer, data); },
++      flags & O_CREAT ? Request::CHANGE : Request::LOOKUP);
++  if (result >= 0)
++    handle = call->handle;
++  return result;
++}
++
++int KODI::NFS::OpenFolder(struct nfs_context* nfs, const std::string& path, struct nfsdir*& folder)
++{
++  auto call = std::make_unique<OpenFolderCall>();
++  const int result = MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_opendir_async(nfs, path.c_str(), answer, data); }, Request::LOOKUP);
++  if (result >= 0)
++    folder = call->folder;
++  return result;
++}
++
++int KODI::NFS::Unlink(struct nfs_context* nfs, const std::string& path)
++{
++  auto call = std::make_unique<Call>();
++  return MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_unlink_async(nfs, path.c_str(), answer, data); }, Request::CHANGE);
++}
++
++int KODI::NFS::Rename(struct nfs_context* nfs, const std::string& path, const std::string& newPath)
++{
++  auto call = std::make_unique<Call>();
++  return MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_rename_async(nfs, path.c_str(), newPath.c_str(), answer, data); },
++      Request::CHANGE);
++}
++
++int KODI::NFS::MakeFolder(struct nfs_context* nfs, const std::string& path)
++{
++  auto call = std::make_unique<Call>();
++  return MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_mkdir_async(nfs, path.c_str(), answer, data); }, Request::CHANGE);
++}
++
++int KODI::NFS::RemoveFolder(struct nfs_context* nfs, const std::string& path)
++{
++  auto call = std::make_unique<Call>();
++  return MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_rmdir_async(nfs, path.c_str(), answer, data); }, Request::CHANGE);
++}
++
++int KODI::NFS::Truncate(struct nfs_context* nfs, struct nfsfh* handle, uint64_t size)
++{
++  auto call = std::make_unique<Call>();
++  return MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_ftruncate_async(nfs, handle, size, answer, data); }, Request::CHANGE);
++}
++
++int KODI::NFS::Write(struct nfs_context* nfs, struct nfsfh* handle, const char* data, size_t size)
++{
++#ifdef LIBNFS_API_V2
++  // At the position by its number, as the answer of nfs_write_async() moves that of the handle,
++  // which its owner can have closed when a late one comes. The data has to last as long.
++  uint64_t position = 0;
++  int result = nfs_lseek(nfs, handle, 0, SEEK_CUR, &position);
++  if (result < 0)
++    return result;
++  auto call = std::make_unique<WriteCall>();
++  call->data.assign(data, data + size);
++  const char* const from = call->data.data();
++  result = MakeCall(
++      nfs, call, [&](nfs_cb answer, void* privateData)
++      { return nfs_pwrite_async(nfs, handle, from, size, position, answer, privateData); },
++      Request::CHANGE);
++  if (result > 0)
++    nfs_lseek(nfs, handle, position + result, SEEK_SET, &position);
++  return result;
++#else
++  //! @bug libnfs < 2.0.0 isn't const correct
++  return nfs_write(nfs, handle, size, const_cast<char*>(data));
++#endif
++}
++
++int KODI::NFS::Close(struct nfs_context* nfs, struct nfsfh* handle)
++{
++#ifdef LIBNFS_API_V2
++  auto call = std::make_unique<Call>();
++  return MakeCall(
++      nfs, call, [&](nfs_cb answer, void* data)
++      { return nfs_close_async(nfs, handle, answer, data); }, Request::CHANGE);
++#else
++  return nfs_close(nfs, handle);
++#endif
++}
++
++std::string KODI::NFS::ErrorText(struct nfs_context* nfs, ssize_t result)
++{
++  if (result == -ETIMEDOUT || result == -EINTR)
++    return "no answer from the server";
++  if (result == -ECANCELED)
++    return "not waited for any more";
++  return std::string(Message(nfs));
++}
++
+ struct CNFSFile::ReadAheadSlot
+ {
+   uint64_t offset = 0;
+@@ -175,7 +672,15 @@ struct CNFSFile::ReadAheadSlot
+   ssize_t result = 0; // bytes read, or a negative errno
+   size_t consumed = 0;
+   bool done = false;
+-  bool abandoned = false; // libnfs still owns it, and its callback deletes it
++  // A queued reply can sit unread across a pause or even a failed probe.
++  // On success, credit the request time, never the time its callback runs.
++  const CNfsContext::Time issued{std::chrono::steady_clock::now()};
++  std::shared_ptr<char> discarded; // retained until libnfs finishes with the buffer
++  bool left = false; // Hades: a read whose reader doesn't wait for it any more
++
++  // Hades: results that are no errno: the server hasn't run the read, for now or on that slot
++  static constexpr int DELAYED = -0x10000;
++  static constexpr int SLOT_REFUSED = -0x10001;
+ };
+ 
+ class CNfsConnection::CMaintenanceJob : public CJob
+@@ -204,10 +709,17 @@ public:
+         continue;
+ 
+       // handles closed since CheckIfIdle() are no longer in the list
+-      for (struct nfsfh* pFileHandle : context->GetDueKeepAlives(std::chrono::steady_clock::now()))
++      const auto start = std::chrono::steady_clock::now();
++      const auto deadline = start + FILE_MAINTENANCE_BUDGET;
++      for (auto* handle : context->GetDueKeepAlives(start))
+       {
+-        keepAlive(*context, pFileHandle);
+-        context->resetKeepAlive(pFileHandle);
++        if (std::chrono::steady_clock::now() >= deadline)
++          break;
++        const bool ok = keepAlive(*context, handle, deadline);
++        const auto now = std::chrono::steady_clock::now();
++        context->RecordRead(handle, ok ? std::optional{now} : std::nullopt, now);
++        if (!ok)
++          break;
+       }
+     }
+     m_released.clear();
+@@ -392,6 +904,40 @@ void CNfsContext::unlock()
+   CCriticalSection::unlock();
+ }
+ 
++bool CNfsContext::IsUnanswered(ssize_t result) const
++{
++  if (result >= 0)
++    return false;
++  // -EINTR is a call that libnfs timed out
++  if (result == -ETIMEDOUT || result == -EINTR || result == -ECANCELED)
++    return true;
++  // One that failed as libnfs couldn't connect gives an error that has other causes too. It tries
++  // that again with the next call, unless it is told not to.
++  const auto settings = CServiceBroker::GetSettingsComponent();
++  const auto advanced = settings ? settings->GetAdvancedSettings() : nullptr;
++  return m_mountState == MountState::MOUNTED && !(nfs_which_events(m_pNfsContext) & POLLIN) &&
++         advanced && advanced->m_nfsRetries != 0;
++}
++
++bool CNfsContext::AskAgain(std::unique_lock<CNfsContext>& lock, ssize_t result, Time asked)
++{
++  auto* const server = CWaitForServer::Current();
++  if (!server)
++    return false;
++  if (!IsUnanswered(result))
++  {
++    server->Answered();
++    return false;
++  }
++
++  lock.unlock();
++  const bool again = server->TryAgain(asked);
++  lock.lock();
++  if (!again)
++    CLog::Log(LOGWARNING, "NFS: {} doesn't answer, and isn't waited for any more", m_key);
++  return again;
++}
++
+ bool CNfsContext::IsStalled(std::chrono::time_point<std::chrono::steady_clock> now) const
+ {
+   const auto since = m_heldSince.load();
+@@ -402,7 +948,8 @@ bool CNfsContext::IsStalled(std::chrono::time_point<std::chrono::steady_clock> n
+ void CNfsContext::Touch(std::chrono::time_point<std::chrono::steady_clock> now)
+ {
+   std::unique_lock lock(m_stateLock);
+-  m_lastUsed = now;
++  if (!m_lastFailure)
++    m_lastUsed = now;
+ }
+ 
+ bool CNfsContext::IsExpired(std::chrono::time_point<std::chrono::steady_clock> now,
+@@ -523,9 +1070,9 @@ void CNfsContextPool::Release(CNfsContext& context)
+   }
+ }
+ 
+-void CNfsContextPool::Retire(const CNfsContext& context)
++void CNfsContextPool::Retire(const CNfsContext& context, bool exportLost)
+ {
+-  std::shared_ptr<CNfsContext> unused; // destroyed after m_lock is released
++  std::vector<std::shared_ptr<CNfsContext>> unused; // destroyed after m_lock is released
+   std::unique_lock lock(m_lock);
+ 
+   const auto entry = m_contexts.find(context.m_key);
+@@ -538,16 +1085,28 @@ void CNfsContextPool::Retire(const CNfsContext& context)
+   if (it == contexts.end())
+     return; // already retired
+ 
+-  if (context.m_users > 0)
++  // A concurrent retry may already have replaced this generation.
++  // Only retire siblings if the failed client was still in the pool.
++  const auto retire = [&](auto& client)
+   {
+-    (*it)->m_retired = true;
+-    m_retired.push_back(std::move(*it));
++    if (client->m_users == 0)
++      unused.push_back(std::move(client));
++    else
++    {
++      client->m_retired = true;
++      m_retired.push_back(std::move(client));
++    }
++  };
++  if (exportLost)
++  {
++    std::ranges::for_each(contexts, retire);
++    contexts.clear();
+   }
+   else
+   {
+-    unused = std::move(*it);
++    retire(*it);
++    contexts.erase(it);
+   }
+-  contexts.erase(it);
+   if (contexts.empty())
+     m_contexts.erase(entry);
+ }
+@@ -558,7 +1117,7 @@ bool CNfsContextPool::HasMounted(const std::vector<std::shared_ptr<CNfsContext>>
+                              { return context->m_mountState == CNfsContext::MountState::MOUNTED; });
+ }
+ 
+-bool CNfsContextPool::StopAtPresent(const std::string& key)
++bool CNfsContextPool::StopAtPresent(const std::string& key, bool silent)
+ {
+   std::unique_lock lock(m_lock);
+ 
+@@ -567,7 +1126,8 @@ bool CNfsContextPool::StopAtPresent(const std::string& key)
+     return false;
+ 
+   m_limits[key] = {static_cast<unsigned int>(entry->second.size()),
+-                   std::chrono::steady_clock::now() + SERVER_LIMIT_TIMEOUT};
++                   std::chrono::steady_clock::now() +
++                       (silent ? SILENT_LIMIT_TIMEOUT : SERVER_LIMIT_TIMEOUT)};
+   return true;
+ }
+ 
+@@ -673,14 +1233,24 @@ std::vector<struct nfsfh*> CNfsContext::GetDueKeepAlives(
+   return handles;
+ }
+ 
+-//reset timeouts on read
+-void CNfsContext::resetKeepAlive(struct nfsfh* pFileHandle)
++void CNfsContext::RecordRead(struct nfsfh* handle, std::optional<Time> reply, Time now)
+ {
+   std::unique_lock lock(m_stateLock);
+-  //refresh last access time of the context aswell
+-  m_lastUsed = std::chrono::steady_clock::now();
+-  //adds new keys - refreshes existing ones
+-  m_keepAliveTimeouts[pFileHandle] = m_lastUsed + KEEP_ALIVE_TIMEOUT;
++  auto& due = m_keepAliveTimeouts[handle];
++  if (!reply)
++  {
++    m_lastFailure = now;
++    // More retries must not push the next probe farther into the future.
++    if (due <= now || due > now + RETRY_KEEP_ALIVE)
++      due = now + RETRY_KEEP_ALIVE;
++    return;
++  }
++
++  if (m_lastFailure && *reply <= *m_lastFailure)
++    return;
++  m_lastFailure.reset();
++  m_lastUsed = std::max(m_lastUsed, *reply);
++  due = std::max(due, *reply + KEEP_ALIVE_TIMEOUT);
+ }
+ 
+ //remove file handle from keep alive list on file close
+@@ -719,12 +1289,13 @@ CNfsContextLease CNfsConnection::GetContext(const CURL& url, std::string& relati
+   // Hades: a server may take a few connections only, or a single one: where it has one of ours and
+   // doesn't mount another, the ones it has are shared, as when there was one for each export.
+   // Each pass that fails leaves the pool with a context less.
+-  while (true)
++  while (!CWaitForServer::GaveUp())
+   {
+     CNfsContextLease context = m_pool.Checkout(key, maxContexts, create);
+     if (!context)
+       return {};
+ 
++    bool silent;
+     {
+       // Whoever locks a new context first mounts it, later callers wait here for the result.
+       std::unique_lock lock(*context);
+@@ -733,12 +1304,14 @@ CNfsContextLease CNfsConnection::GetContext(const CURL& url, std::string& relati
+ 
+       if (context->m_mountState == CNfsContext::MountState::MOUNTED)
+         return context;
++      silent = context->m_mountSilent;
+     }
+ 
+-    if (!m_pool.StopAtPresent(key))
++    if (!m_pool.StopAtPresent(key, silent))
+       return {};
+     CLog::Log(LOGINFO, "NFS: {} takes no more connections, the open ones are shared", key);
+   }
++  return {}; // the thread's job is over
+ }
+ 
+ // called with the context lock held
+@@ -756,16 +1329,28 @@ void CNfsConnection::mount(CNfsContext& context, const std::string& hostName)
+ 
+   //we connect to the directory of the path. This will be the "root" path of this connection then.
+   //So all fileoperations are relative to this mountpoint...
+-  const int nfsRet =
+-      nfs_mount(pNfsContext, context.m_resolvedHostName.c_str(), context.m_exportPath.c_str());
++  const auto started = std::chrono::steady_clock::now();
++  const int budget = nfs_get_timeout(pNfsContext);
++  int nfsRet;
++  for (;;)
++  {
++    nfsRet = nfs_mount(pNfsContext, context.m_resolvedHostName.c_str(), context.m_exportPath.c_str());
++    if (nfsRet == 0 || context.m_nfsVersion != 4)
++      break;
++    const int next =
++        KODI::NFS::NextDialect(nfs_get_version(pNfsContext), nfsRet, Message(pNfsContext));
++    if (!next || !SetRemaining(pNfsContext, started, budget) || nfs_set_version(pNfsContext, next))
++      break;
++    CLog::Log(LOGDEBUG, "NFS: {} refused the minor version, trying NFSv4.{}", hostName, next % 10);
++  }
+ 
+-  if (context.m_extra)
+-    nfs_set_timeout(pNfsContext, timeout);
++  nfs_set_timeout(pNfsContext, timeout);
+ 
+   if (nfsRet != 0)
+   {
+     CLog::Log(context.m_extra ? LOGWARNING : LOGERROR, "NFS: Failed to mount nfs share: {} ({})",
+               context.m_exportPath, nfs_get_error(pNfsContext));
++    context.m_mountSilent = nfsRet == -EINTR || nfsRet == -ETIMEDOUT; // libnfs's for a timeout
+     context.m_mountState = CNfsContext::MountState::FAILED;
+     RetireContext(context);
+     return;
+@@ -777,8 +1362,8 @@ void CNfsConnection::mount(CNfsContext& context, const std::string& hostName)
+   uint64_t writeChunkSize = nfs_get_writemax(pNfsContext);
+ 
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-  const uint64_t chunkSize =
+-      settings ? (settings->GetInt(SETTING_NFS_CHUNKSIZE) * 1024) : (128 * 1024);
++  const int configured = settings ? settings->GetInt(SETTING_NFS_CHUNKSIZE) : 128;
++  const uint64_t chunkSize = configured > 0 ? static_cast<uint64_t>(configured) * 1024 : 128 * 1024;
+ 
+   if (readChunkSize == 0)
+   {
+@@ -810,16 +1395,65 @@ void CNfsConnection::mount(CNfsContext& context, const std::string& hostName)
+     writeChunkSize = chunkSize;
+   }
+ 
+-  CLog::Log(LOGDEBUG, "NFS: chunks: r/w {}/{}", (int)readChunkSize, (int)writeChunkSize);
+-
+-  context.m_readChunkSize = readChunkSize;
++  // Zero disables prefetch. A write still needs a positive transfer size.
++  context.m_readChunkSize = configured > 0 ? readChunkSize : 0;
+   context.m_writeChunkSize = writeChunkSize;
++#if defined(LIBNFS_API_V2) && defined(LIBNFS_FEATURE_NFS4_2)
++  // Hades: over a session libnfs has to send again what isn't answered, as it does by default. When
++  // it fails calls there it can give up a session that the server still has, and no file that is
++  // open can be read any more. The calls made here end by themselves.
++  if (const int dialect = nfs_get_version(pNfsContext); dialect != 3 && dialect != 4)
++    nfs_set_retrans(pNfsContext, 2);
++#endif
++  CLog::Log(LOGDEBUG, "NFS: chunks: r/w {}/{}", context.m_readChunkSize, context.m_writeChunkSize);
+   context.SetMounted();
+ }
+ 
+-void CNfsConnection::RetireContext(const CNfsContext& context)
++void CNfsConnection::RetireContext(const CNfsContext& context, bool exportLost)
++{
++  m_pool.Retire(context, exportLost);
++}
++
++bool CNfsConnection::IsSlotRefused(const CNfsContext& context, int result)
+ {
+-  m_pool.Retire(context);
++  return Recovery(context.GetNfsContext(), result, Request::LOOKUP) == Retry::SLOT;
++}
++
++bool CNfsConnection::RetryPath(const CURL& url,
++                               CNfsContextLease& lease,
++                               std::unique_lock<CNfsContext>& lock,
++                               Request request,
++                               int result,
++                               CNfsContextLease* cursorOwner)
++{
++  Retry decision = Recovery(lease->GetNfsContext(), result, request);
++  // Hades: all of them are refused (Ask())
++  if (decision == Retry::SLOT)
++    decision = request == Request::CHANGE ? Retry::RETIRE : Retry::EXPORT;
++  if (decision == Retry::RETIRE)
++  {
++    RetireContext(*lease, true);
++    return false;
++  }
++  if (decision == Retry::SAME)
++    return true;
++  if (decision == Retry::STOP)
++    return false;
++
++  lock.unlock();
++  RetireContext(*lease, decision == Retry::EXPORT);
++  std::string relative;
++  auto replacement = GetContext(url, relative);
++  if (!replacement || replacement->GetConnectedExport() != lease->GetConnectedExport())
++  {
++    lock.lock();
++    return false;
++  }
++  if (cursorOwner && !*cursorOwner)
++    *cursorOwner = std::move(lease);
++  lease = std::move(replacement);
++  lock = std::unique_lock(*lease);
++  return true;
+ }
+ 
+ void CNfsConnection::Deinit()
+@@ -864,49 +1498,59 @@ void CNfsConnection::CheckIfIdle()
+                      nullptr, CJob::PRIORITY_DEDICATED);
+ }
+ 
+-//keep alive the filehandles nfs connection
+-//by blindly doing a read 32bytes - seek back to where
+-//we were before
+-// called with the context lock held
+-void CNfsConnection::keepAlive(CNfsContext& context, struct nfsfh* _pFileHandle)
++// Called with the context lock held.
++bool CNfsConnection::keepAlive(CNfsContext& context,
++                               struct nfsfh* handle,
++                               CNfsContext::Time deadline)
+ {
+-  uint64_t offset = 0;
+-  char buffer[32];
+-  struct nfs_context* pContext = context.GetNfsContext();
+-
+-  CLog::LogF(LOGDEBUG, "sending keep alive after {}s.",
+-             std::chrono::duration_cast<std::chrono::seconds>(KEEP_ALIVE_TIMEOUT).count());
+-
+-  nfs_lseek(pContext, _pFileHandle, 0, SEEK_CUR, &offset);
+-
+-  // Bounded, as it holds the context: closing the file, to stop playback or exit, waits for it.
+-  const int timeout = nfs_get_timeout(pContext);
+-  nfs_set_timeout(pContext, timeout > 0 ? std::min(timeout, KEEP_ALIVE_READ_TIMEOUT_MS)
+-                                        : KEEP_ALIVE_READ_TIMEOUT_MS);
++  auto* nfs = context.GetNfsContext();
+ #ifdef LIBNFS_API_V2
+-  int bytes = nfs_read(pContext, _pFileHandle, buffer, sizeof(buffer));
++  // A silent link may have left the previous probe in flight. Never pile up
++  // requests or force a reconnect while there is work other than that probe.
++  if (!context.m_probe.expired())
++  {
++    if (nfs_queue_length(nfs) == 1 && (nfs_which_events(nfs) & POLLIN) && nfs_service(nfs, -1) < 0)
++      return false;
++    if (ServiceUntil(nfs, deadline, [&context] { return context.m_probe.expired(); }) !=
++            Wait::DONE ||
++        std::chrono::steady_clock::now() >= deadline)
++      return false;
++  }
++  // One byte at a fixed offset keeps the lease without moving the reader.
++  const int bytes = WaitForMaintenance(nfs, deadline, [&](MaintenanceRequest* request)
++  {
++    context.m_probe = request->result;
++    return nfs_pread_async(nfs, handle, &request->byte, 1, 0, FinishMaintenance, request);
++  });
+ #else
+-  int bytes = nfs_read(pContext, _pFileHandle, sizeof(buffer), buffer);
++  const int timeout = nfs_get_timeout(nfs);
++  const auto left = std::chrono::ceil<std::chrono::milliseconds>(
++      deadline - std::chrono::steady_clock::now());
++  if (left <= 0ms)
++    return false;
++  const int limit = static_cast<int>(left.count());
++  nfs_set_timeout(nfs, timeout > 0 ? std::min(timeout, limit) : limit);
++  char byte{};
++  const int bytes = nfs_pread(nfs, handle, 0, 1, &byte);
++  nfs_set_timeout(nfs, timeout);
+ #endif
+-  nfs_set_timeout(pContext, timeout);
+   if (bytes < 0)
+-  {
+-    CLog::LogF(LOGERROR, "nfs_read - Error ({}, {})", bytes, nfs_get_error(pContext));
+-    return;
+-  }
+-
+-  nfs_lseek(pContext, _pFileHandle, offset, SEEK_SET, &offset);
++    CLog::LogF(LOGWARNING, "NFS lease probe failed ({}, {})", bytes, KODI::NFS::ErrorText(nfs, bytes));
++  return bytes >= 0;
+ }
+ 
+ int CNfsConnection::stat(const CURL& url, nfs_stat_64* statbuff)
+ {
+   std::string relativePath;
+-  const CNfsContextLease context = GetContext(url, relativePath);
++  CNfsContextLease context = GetContext(url, relativePath);
+   if (!context)
+     return -1;
+ 
+   std::unique_lock lock(*context);
+-  return nfs_stat64(context->GetNfsContext(), relativePath.c_str(), statbuff);
++  const int result =
++      RunPath(url, context, lock, Request::LOOKUP,
++              [&](auto* client) { return KODI::NFS::Stat(client, relativePath, *statbuff); });
++  return context->IsUnanswered(result) ? -ETIMEDOUT : result;
+ }
+ 
+ /* The following two function is used to keep track on how many Opened files/directories there are.
+@@ -946,6 +1590,14 @@ int CNfsConnection::setOptions(struct nfs_context* context)
+   nfs_set_timeout(context, timeout > 0 ? timeout * 1000 : -1);
+ 
+   int retries = advancedSettings->m_nfsRetries;
++#ifdef LIBNFS_API_V2
++  // libnfs 6.0 and later otherwise send a call that timed out again, without end
++  nfs_set_retrans(context, 0);
++  // Once libnfs has used up its tries to connect it makes no more, also when the server is back. A
++  // call ends at the timeout without a limit too.
++  if (retries > 0)
++    retries = -1;
++#endif
+   nfs_set_autoreconnect(context, retries);
+ 
+   const auto settings = settingsComponent->GetSettings();
+@@ -983,6 +1635,26 @@ CNFSFile::~CNFSFile()
+   gNfsConnection.AddIdleConnection();
+ }
+ 
++int CNFSFile::IoControl(IOControl request, void* param)
++{
++  switch (request)
++  {
++    case IOControl::SEEK_POSSIBLE:
++      return 1;
++    // on the thread that reads, between its reads: only what they point to is looked at from then on
++    case IOControl::READ_ABORT:
++      m_readAbort = static_cast<const std::atomic<bool>*>(param);
++      return 0;
++    case IOControl::READ_WAIT:
++      m_readWait = static_cast<const std::function<void(std::chrono::milliseconds)>*>(param);
++      return 0;
++    case IOControl::SOURCE_FAILED:
++      return m_sourceFailed ? 1 : 0;
++    default:
++      return -1;
++  }
++}
++
+ int CNFSFile::GetChunkSize()
+ {
+   return m_context ? static_cast<int>(m_context->GetMaxReadChunkSize()) : 0;
+@@ -1030,28 +1702,26 @@ bool CNFSFile::Open(const CURL& url)
+     return false;
+ 
+   std::unique_lock lock(*m_context);
+-  int ret = nfs_open(m_context->GetNfsContext(), filename.c_str(), O_RDONLY, &m_pFileHandle);
+-
+-  if (ClientDropped(*m_context, ret))
+-  {
+-    CLog::Log(LOGERROR,
+-              "CNFSFile::Open: Unable to open file - trying again with a new context: error: '{}'",
+-              nfs_get_error(m_context->GetNfsContext()));
+-
+-    lock.unlock();
+-    gNfsConnection.RetireContext(*m_context);
+-    m_context = gNfsConnection.GetContext(url, filename);
+-    if (!m_context)
+-      return false;
+-
+-    lock = std::unique_lock(*m_context);
+-    ret = nfs_open(m_context->GetNfsContext(), filename.c_str(), O_RDONLY, &m_pFileHandle);
+-  }
++  const int ret = gNfsConnection.RunPath(
++      url, m_context, lock, Request::LOOKUP,
++      [&](auto* client)
++      {
++        // libnfs 8.1 nfs_open() repeats every EIO ten times, including a session
++        // refusal. For v4 let the status above decide if another call can help.
++        int result = 0;
++        for (int tries = m_context->GetNfsVersion() == 4 ? 1 : 11; tries > 0; --tries)
++        {
++          result = KODI::NFS::Open(client, filename, O_RDONLY, 0, m_pFileHandle);
++          if (result != -EIO || m_context->IsUnanswered(result))
++            break;
++        }
++        return result;
++      });
+ 
+   if (ret != 0)
+   {
+     CLog::Log(LOGERROR, "CNFSFile::Open: Unable to open file: '{}' error: '{}'", url.GetFileName(),
+-              nfs_get_error(m_context->GetNfsContext()));
++              KODI::NFS::ErrorText(m_context->GetNfsContext(), ret));
+ 
+     lock.unlock();
+     m_context.Reset();
+@@ -1094,10 +1764,19 @@ int CNFSFile::Stat(struct __stat64* buffer)
+   // on the file's own context: a stat by URL could check out, and mount, another one
+   nfs_stat_64 tmpBuffer = {};
+   std::unique_lock lock(*m_context);
+-  if (nfs_fstat64(m_context->GetNfsContext(), m_pFileHandle, &tmpBuffer) != 0)
++  auto* client = m_context->GetNfsContext();
++  const auto stat = [&]
++  {
++    return CNfsConnection::Ask(m_context, lock, Request::LOOKUP, [&](auto* nfs)
++                               { return KODI::NFS::Stat(nfs, m_pFileHandle, tmpBuffer); });
++  };
++  int result = stat();
++  if (result < 0 && Recovery(client, result, Request::LOOKUP) == Retry::SAME)
++    result = stat();
++  if (result != 0)
+   {
+     CLog::Log(LOGERROR, "NFS: Failed to stat({}) {}", m_url.GetFileName(),
+-              nfs_get_error(m_context->GetNfsContext()));
++              KODI::NFS::ErrorText(client, result));
+     return -1;
+   }
+   ToStat64(tmpBuffer, buffer);
+@@ -1110,20 +1789,22 @@ int CNFSFile::Stat(const CURL& url, struct __stat64* buffer)
+   int ret = 0;
+   std::string filename;
+ 
+-  const CNfsContextLease context = gNfsConnection.GetContext(url, filename);
++  CNfsContextLease context = gNfsConnection.GetContext(url, filename);
+   if (!context)
+     return -1;
+ 
+   nfs_stat_64 tmpBuffer = {};
+ 
+   std::unique_lock lock(*context);
+-  ret = nfs_stat64(context->GetNfsContext(), filename.c_str(), &tmpBuffer);
++  ret = gNfsConnection.RunPath(
++      url, context, lock, Request::LOOKUP,
++      [&](auto* client) { return KODI::NFS::Stat(client, filename, tmpBuffer); });
+ 
+   //if buffer == NULL we where called from Exists - in that case don't spam the log with errors
+   if (ret != 0 && buffer != NULL)
+   {
+     CLog::Log(LOGERROR, "NFS: Failed to stat({}) {}", url.GetFileName(),
+-              nfs_get_error(context->GetNfsContext()));
++              KODI::NFS::ErrorText(context->GetNfsContext(), ret));
+     ret = -1;
+   }
+   else
+@@ -1138,14 +1819,48 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
+   if (uiBufSize > SSIZE_MAX)
+     uiBufSize = SSIZE_MAX;
+ 
+-  ssize_t numberOfBytesRead = 0;
+-
+   if (m_pFileHandle == NULL || !m_context)
+     return -1;
+ 
+   std::unique_lock lock(*m_context);
++  // Hades: from its position, which only a read that has data moves
++  const auto asked = std::chrono::steady_clock::now();
++  for (;;)
++  {
++    const ssize_t result = ReadOnce(lock, asked, lpBuf, uiBufSize);
++    if (result >= 0)
++      m_sourceFailed = false;
++    if (!m_context->IsUnanswered(result))
++      return result;
++    if (m_readAbort && *m_readAbort)
++    {
++      CLog::Log(LOGDEBUG, "CNFSFile::Read: {} isn't waited for any more", m_url.GetFileName());
++      return result;
++    }
++    if (m_context->AskAgain(lock, result, asked))
++      continue;
++
++    CLog::Log(LOGERROR, "CNFSFile::Read: no answer from the server for {} ({})",
++              m_url.GetFileName(), result);
++    if (!m_readWait)
++      return result;
++    if (std::chrono::steady_clock::now() - asked >= READ_SILENCE_LIMIT)
++    {
++      m_sourceFailed = true;
++      return result;
++    }
++  }
++}
++
++ssize_t CNFSFile::ReadOnce(std::unique_lock<CNfsContext>& lock,
++                           CNfsContext::Time asked,
++                           void* lpBuf,
++                           size_t uiBufSize)
++{
++  ssize_t numberOfBytesRead = 0;
++  auto* const nfs = m_context->GetNfsContext();
+   uint64_t position = 0;
+-  nfs_lseek(m_context->GetNfsContext(), m_pFileHandle, 0, SEEK_CUR, &position);
++  nfs_lseek(nfs, m_pFileHandle, 0, SEEK_CUR, &position);
+ 
+   if (!m_readAhead.empty() &&
+       m_readAhead.front()->offset + m_readAhead.front()->consumed != position)
+@@ -1154,32 +1869,70 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
+   // Read-ahead is for whole chunks read in a row, as the file cache and CFile's stream buffer read,
+   // not for one chunk read before a seek or close, as by a tag reader. It stops at the size the file
+   // had when it was opened, which a growing file passes.
+-  // Hades: it grows with the run. A seek waits for the reads in flight and drops them, so a video
+-  // read a few chunks at a time in several places would be read slower than without them.
+-  const bool wholeChunk = uiBufSize >= m_context->GetMaxReadChunkSize();
++  // Grow the window gradually. Reading a few chunks at each of several
++  // positions should not fill the link with data that will be discarded.
++  const auto chunk = m_context->GetMaxReadChunkSize();
++  const bool wholeChunk = chunk != 0 && uiBufSize >= chunk;
+   m_chunksInRow = wholeChunk ? (m_wholeChunkEnd == position ? m_chunksInRow + 1 : 1) : 0;
+   const size_t readsAhead = m_chunksInRow / CHUNKS_PER_READ_AHEAD;
+-  if (m_readAhead.empty() && readsAhead > 0 && position < static_cast<uint64_t>(m_fileSize))
++  if (m_readAhead.empty() && readsAhead > 0 && m_discarded.expired() &&
++      position < static_cast<uint64_t>(m_fileSize))
+     FillReadAhead(position, readsAhead + 1); // this one too
+ 
+-  if (!m_readAhead.empty())
+-    numberOfBytesRead = ReadFromReadAhead(position, lpBuf, uiBufSize, readsAhead);
+-  else
++  const auto started = std::chrono::steady_clock::now();
++  const int timeout = nfs_get_timeout(nfs);
++  ReadLimit limit{.asked = asked, .reconnect = {}};
++  if (timeout > 0)
++  {
++    limit.reconnect = started + std::chrono::milliseconds{timeout} * 2 / 3;
++    limit.deadline = started + std::chrono::milliseconds{timeout};
++  }
++
++  std::optional<CNfsContext::Time> reply;
++  bool ask = m_readAhead.empty();
++  if (!ask)
+   {
+-#ifdef LIBNFS_API_V2
+-    numberOfBytesRead = nfs_read(m_context->GetNfsContext(), m_pFileHandle, lpBuf, uiBufSize);
+-#else
+     numberOfBytesRead =
+-        nfs_read(m_context->GetNfsContext(), m_pFileHandle, uiBufSize, (char*)lpBuf);
+-#endif
++        ReadFromReadAhead(lock, position, lpBuf, uiBufSize, readsAhead, limit, reply);
++    // A prefetch issued before a long pause may have expired. No bytes
++    // were consumed. Retry that position only, never a partial read.
++    ask = numberOfBytesRead == -EINTR || numberOfBytesRead == -ETIMEDOUT ||
++          numberOfBytesRead == ReadAheadSlot::DELAYED ||
++          numberOfBytesRead == ReadAheadSlot::SLOT_REFUSED;
++    if (ask && std::chrono::steady_clock::now() >= limit.deadline)
++    {
++      ask = false;
++      numberOfBytesRead = -ETIMEDOUT;
++    }
++  }
++  // Hades: a read that the server didn't run is asked for again: once if it asked to wait, and on
++  // the next slot of the session for as long as it refuses them
++  bool delayed = false;
++  for (int slots = CNfsConnection::MAX_SLOTS; ask;)
++  {
++    numberOfBytesRead = ReadUntil(lock, position, lpBuf, uiBufSize, limit);
++    if (numberOfBytesRead >= 0 && uiBufSize > 0)
++    {
++      reply = std::chrono::steady_clock::now();
++      // Use the initial synchronous reads so the first batch is already sized correctly.
++      if (wholeChunk && position + numberOfBytesRead < static_cast<uint64_t>(m_fileSize))
++        m_readLimit.Observe(chunk, numberOfBytesRead);
++    }
++    ask = std::chrono::steady_clock::now() < limit.deadline &&
++          ((numberOfBytesRead == ReadAheadSlot::DELAYED && !std::exchange(delayed, true)) ||
++           (numberOfBytesRead == ReadAheadSlot::SLOT_REFUSED && --slots > 0));
+   }
++  if (numberOfBytesRead == ReadAheadSlot::DELAYED ||
++      numberOfBytesRead == ReadAheadSlot::SLOT_REFUSED)
++    numberOfBytesRead = -EIO;
+ 
+-  m_context->resetKeepAlive(m_pFileHandle); //triggers keep alive timer reset for this filehandle
++  if (uiBufSize > 0)
++    m_context->RecordRead(m_pFileHandle, reply);
+ 
+   //something went wrong ...
+-  if (numberOfBytesRead < 0)
++  if (numberOfBytesRead < 0 && !m_context->IsUnanswered(numberOfBytesRead))
+     CLog::Log(LOGERROR, "{} - Error( {}, {} )", __FUNCTION__, (int64_t)numberOfBytesRead,
+-              nfs_get_error(m_context->GetNfsContext()));
++              nfs_get_error(nfs));
+ 
+   if (wholeChunk && numberOfBytesRead > 0)
+     m_wholeChunkEnd = position + numberOfBytesRead;
+@@ -1189,9 +1942,102 @@ ssize_t CNFSFile::Read(void *lpBuf, size_t uiBufSize)
+   return numberOfBytesRead;
+ }
+ 
++int CNFSFile::WaitForAnswer(std::unique_lock<CNfsContext>& lock,
++                            const ReadAheadSlot& slot,
++                            ReadLimit& limit)
++{
++  auto* const nfs = m_context->GetNfsContext();
++  // a stream of known length whose end hasn't been read: its reader is told that it waits
++  for (;;)
++  {
++    auto until = limit.reconnect.value_or(limit.deadline);
++    if (m_readWait)
++      until = std::min(until, std::chrono::steady_clock::now() + READ_WAIT_STEP);
++    switch (ServiceUntil(nfs, until, [&slot] { return slot.done; }, m_readAbort))
++    {
++      case Wait::DONE:
++        return 0;
++      case Wait::CANCELLED:
++        return -ECANCELED;
++      case Wait::BROKEN:
++        return -EIO;
++      case Wait::LATE:
++        break;
++    }
++
++    auto now = std::chrono::steady_clock::now();
++    if (limit.reconnect && now >= *limit.reconnect)
++    {
++      ConnectAgain(nfs);
++      limit.reconnect.reset();
++    }
++    else if (now >= limit.deadline)
++      return -ETIMEDOUT;
++
++    if (m_readWait)
++    {
++      // It may take locks that the user of another file on this context has while it waits for it.
++      lock.unlock();
++      (*m_readWait)(std::chrono::duration_cast<std::chrono::milliseconds>(now - limit.asked));
++      lock.lock();
++      m_context->HeldSince(limit.asked);
++    }
++  }
++}
++
++ssize_t CNFSFile::ReadUntil(std::unique_lock<CNfsContext>& lock,
++                            uint64_t position,
++                            void* lpBuf,
++                            size_t uiBufSize,
++                            ReadLimit& limit)
++{
++  auto* const nfs = m_context->GetNfsContext();
++#ifdef LIBNFS_API_V2
++  // libnfs writes a read's data until its callback has run, so the data goes to a buffer that lasts
++  // as long
++  const uint64_t largest = nfs_get_readmax(nfs);
++  auto slot = std::make_unique<ReadAheadSlot>();
++  slot->buffer.resize(largest > 0 ? static_cast<size_t>(std::min<uint64_t>(uiBufSize, largest))
++                                  : uiBufSize);
++  if (nfs_pread_async(nfs, m_pFileHandle, slot->buffer.data(), slot->buffer.size(), position,
++                      OnReadAhead, slot.get()) != 0)
++    return -EIO;
++
++  if (const int result = WaitForAnswer(lock, *slot, limit); result != 0)
++  {
++    slot->left = true;
++    slot.release();
++    return result;
++  }
++  if (slot->result > 0)
++  {
++    std::memcpy(lpBuf, slot->buffer.data(), slot->result);
++    uint64_t offset = 0;
++    nfs_lseek(nfs, m_pFileHandle, position + slot->result, SEEK_SET, &offset);
++  }
++  return slot->result;
++#else
++  // before 6.0 libnfs times out by itself
++  const int timeout = nfs_get_timeout(nfs);
++  if (timeout > 0)
++  {
++    const auto left = std::chrono::ceil<std::chrono::milliseconds>(
++        limit.deadline - std::chrono::steady_clock::now());
++    nfs_set_timeout(nfs, std::max(1, static_cast<int>(left.count())));
++  }
++  const ssize_t result = nfs_read(nfs, m_pFileHandle, uiBufSize, static_cast<char*>(lpBuf));
++  nfs_set_timeout(nfs, timeout);
++  if (result == -EIO && Recovery(nfs, -EIO, Request::LOOKUP) == Retry::SAME)
++    return ReadAheadSlot::DELAYED;
++  return result;
++#endif
++}
++
+ void CNFSFile::FillReadAhead(uint64_t position, size_t reads)
+ {
+-  const uint64_t chunkSize = m_context->GetMaxReadChunkSize();
++  const uint64_t chunkSize = m_readLimit.BlockSize(m_context->GetMaxReadChunkSize());
++  if (!chunkSize)
++    return;
+   const size_t maxReads = std::min(
+       reads, static_cast<size_t>(std::max<uint64_t>(2, READ_AHEAD_BYTES / chunkSize)));
+   uint64_t offset = m_readAhead.empty()
+@@ -1218,10 +2064,13 @@ void CNFSFile::FillReadAhead(uint64_t position, size_t reads)
+   }
+ }
+ 
+-ssize_t CNFSFile::ReadFromReadAhead(uint64_t position,
++ssize_t CNFSFile::ReadFromReadAhead(std::unique_lock<CNfsContext>& lock,
++                                    uint64_t position,
+                                     void* lpBuf,
+                                     size_t uiBufSize,
+-                                    size_t readsAhead)
++                                    size_t readsAhead,
++                                    ReadLimit& limit,
++                                    std::optional<CNfsContext::Time>& reply)
+ {
+   struct nfs_context* nfs = m_context->GetNfsContext();
+   size_t copied = 0;
+@@ -1229,11 +2078,11 @@ ssize_t CNFSFile::ReadFromReadAhead(uint64_t position,
+   while (copied < uiBufSize && !m_readAhead.empty())
+   {
+     ReadAheadSlot& slot = *m_readAhead.front();
+-    if (!ServiceUntil(nfs, [&slot] { return slot.done; }))
++    if (const int result = WaitForAnswer(lock, slot, limit); result != 0)
+     {
+       DiscardReadAhead();
+       if (copied == 0)
+-        return -EIO;
++        return result;
+       break;
+     }
+ 
+@@ -1246,6 +2095,8 @@ ssize_t CNFSFile::ReadFromReadAhead(uint64_t position,
+       break;
+     }
+ 
++    if (!reply || slot.issued > *reply)
++      reply = slot.issued;
+     const size_t bytes =
+         std::min(static_cast<size_t>(slot.result) - slot.consumed, uiBufSize - copied);
+     std::memcpy(static_cast<char*>(lpBuf) + copied, slot.buffer.data() + slot.consumed, bytes);
+@@ -1256,6 +2107,8 @@ ssize_t CNFSFile::ReadFromReadAhead(uint64_t position,
+     {
+       // the reads after a short one don't follow on from it
+       const bool shortRead = slot.consumed < slot.buffer.size();
++      if (position + copied < static_cast<uint64_t>(m_fileSize))
++        m_readLimit.Observe(slot.buffer.size(), slot.consumed);
+       m_readAhead.pop_front();
+       if (shortRead)
+       {
+@@ -1276,35 +2129,32 @@ void CNFSFile::DiscardReadAhead()
+   if (m_readAhead.empty())
+     return;
+ 
+-  // libnfs writes a read's data until its callback has run
+-  if (!ServiceUntil(m_context->GetNfsContext(),
+-                    [this]
+-                    {
+-                      return std::ranges::all_of(m_readAhead,
+-                                                 [](const auto& slot) { return slot->done; });
+-                    }))
++  // A seek or close no longer needs these bytes. Never wait on the
++  // network to throw them away. Each callback owns its buffer until
++  // libnfs has finished, even if this file has since been closed.
++  std::shared_ptr<char> batch;
++  for (auto& slot : m_readAhead)
+   {
+-    // libnfs runs their callbacks when it fails them or destroys the context
+-    for (auto& slot : m_readAhead)
++    if (slot->done)
++      continue;
++    if (!batch)
+     {
+-      if (!slot->done)
+-      {
+-        slot->abandoned = true;
+-        slot.release();
+-        m_readsLeftToLibnfs = true;
+-      }
++      batch = std::make_shared<char>();
++      m_discarded = batch;
+     }
++    slot->discarded = batch;
++    slot.release();
+   }
+   m_readAhead.clear();
+ }
+ 
+ void CNFSFile::OnReadAhead(int err,
+-                           struct nfs_context* /* nfs */,
++                           struct nfs_context* nfs,
+                            [[maybe_unused]] void* data,
+                            void* privateData)
+ {
+   auto* slot = static_cast<ReadAheadSlot*>(privateData);
+-  if (slot->abandoned)
++  if (slot->discarded || slot->left)
+   {
+     delete slot;
+     return;
+@@ -1319,6 +2169,17 @@ void CNFSFile::OnReadAhead(int err,
+     std::memcpy(slot->buffer.data(), data, err);
+   }
+ #endif
++  // Capture a refusal before a later callback overwrites the context error.
++  // It is asked for again, only before any bytes have been copied and within
++  // the same deadline.
++  if (err == -EIO && nfs)
++  {
++    const Retry retry = Recovery(nfs, err, Request::LOOKUP);
++    if (retry == Retry::SAME)
++      err = ReadAheadSlot::DELAYED;
++    else if (retry == Retry::SLOT)
++      err = ReadAheadSlot::SLOT_REFUSED;
++  }
+   slot->result = err;
+   slot->done = true;
+ }
+@@ -1332,11 +2193,23 @@ int64_t CNFSFile::Seek(int64_t iFilePosition, int iWhence)
+     return -1;
+   std::unique_lock lock(*m_context);
+ 
+-  ret = nfs_lseek(m_context->GetNfsContext(), m_pFileHandle, iFilePosition, iWhence, &offset);
++  // Hades: from the end, which the server is asked for, as libnfs would
++  if (iWhence == SEEK_END)
++  {
++    nfs_stat_64 stat{};
++    ret = CNfsConnection::Ask(m_context, lock, Request::LOOKUP, [&](auto* nfs)
++                              { return KODI::NFS::Stat(nfs, m_pFileHandle, stat); });
++    if (ret >= 0)
++      ret = nfs_lseek(m_context->GetNfsContext(), m_pFileHandle,
++                      static_cast<int64_t>(stat.nfs_size) + iFilePosition, SEEK_SET, &offset);
++  }
++  else
++    ret = nfs_lseek(m_context->GetNfsContext(), m_pFileHandle, iFilePosition, iWhence, &offset);
+   if (ret < 0)
+   {
+     CLog::Log(LOGERROR, "{} - Error( seekpos: {}, whence: {}, fsize: {}, {})", __FUNCTION__,
+-              iFilePosition, iWhence, m_fileSize, nfs_get_error(m_context->GetNfsContext()));
++              iFilePosition, iWhence, m_fileSize,
++              KODI::NFS::ErrorText(m_context->GetNfsContext(), ret));
+     return -1;
+   }
+   return (int64_t)offset;
+@@ -1351,11 +2224,11 @@ int CNFSFile::Truncate(int64_t iSize)
+   std::unique_lock lock(*m_context);
+   DiscardReadAhead();
+ 
+-  ret = nfs_ftruncate(m_context->GetNfsContext(), m_pFileHandle, iSize);
++  ret = KODI::NFS::Truncate(m_context->GetNfsContext(), m_pFileHandle, iSize);
+   if (ret < 0)
+   {
+     CLog::Log(LOGERROR, "{} - Error( ftruncate: {}, fsize: {}, {})", __FUNCTION__, iSize,
+-              m_fileSize, nfs_get_error(m_context->GetNfsContext()));
++              m_fileSize, KODI::NFS::ErrorText(m_context->GetNfsContext(), ret));
+     return -1;
+   }
+   return ret;
+@@ -1375,23 +2248,45 @@ void CNFSFile::Close()
+ #ifndef LIBNFS_API_V2
+     // before libnfs 6.0, the callback of a read uses the handle that nfs_close() frees, and a
+     // read left to libnfs on a failed connection can still be answered after a reconnect
+-    if (m_readsLeftToLibnfs)
++    if (!m_discarded.expired())
+       CLog::Log(LOGWARNING, "CNFSFile::Close: reads in flight, leaving {} open",
+                 m_url.GetFileName());
+     else
++#else
++    if (!m_writable)
++    {
++      auto* nfs = m_context->GetNfsContext();
++      const auto deadline = std::chrono::steady_clock::now() + FILE_MAINTENANCE_BUDGET;
++      // Submission consumes the handle, even on failure. Never retry the close.
++      ret = WaitForMaintenance(nfs, deadline, [&](MaintenanceRequest* request)
++      {
++        return nfs_close_async(nfs, m_pFileHandle, FinishMaintenance, request);
++      });
++    }
++    else
+ #endif
+-      ret = nfs_close(m_context->GetNfsContext(), m_pFileHandle);
++      ret = KODI::NFS::Close(m_context->GetNfsContext(), m_pFileHandle);
+ 
+     if (ret < 0)
+     {
+       CLog::Log(LOGERROR, "Failed to close({}) - {}", m_url.GetFileName(),
+-                nfs_get_error(m_context->GetNfsContext()));
++                KODI::NFS::ErrorText(m_context->GetNfsContext(), ret));
++    }
++    if (ret == -ETIMEDOUT && !m_writable)
++    {
++      lock.unlock();
++      gNfsConnection.RetireContext(*m_context);
+     }
+     m_pFileHandle = NULL;
+     m_fileSize = 0;
++    m_writable = false;
++    m_readLimit = {};
+     m_wholeChunkEnd.reset();
+     m_chunksInRow = 0;
+-    m_readsLeftToLibnfs = false;
++    m_discarded.reset();
++    m_readAbort = nullptr;
++    m_readWait = nullptr;
++    m_sourceFailed = false;
+   }
+   m_context.Reset();
+ }
+@@ -1425,20 +2320,13 @@ ssize_t CNFSFile::Write(const void* lpBuf, size_t uiBufSize)
+     {
+       chunkSize = leftBytes;//write last chunk with correct size
+     }
+-#ifdef LIBNFS_API_V2
+-    writtenBytes = nfs_write(m_context->GetNfsContext(), m_pFileHandle,
+-                             static_cast<const char*>(lpBuf) + numberOfBytesWritten, chunkSize);
+-#else
+-    //write chunk
+-    //! @bug libnfs < 2.0.0 isn't const correct
+-    writtenBytes = nfs_write(m_context->GetNfsContext(), m_pFileHandle, chunkSize,
+-                             const_cast<char*>((const char*)lpBuf) + numberOfBytesWritten);
+-#endif
++    writtenBytes = KODI::NFS::Write(m_context->GetNfsContext(), m_pFileHandle,
++                                    static_cast<const char*>(lpBuf) + numberOfBytesWritten, chunkSize);
+     //danger - something went wrong
+     if (writtenBytes < 0)
+     {
+       CLog::Log(LOGERROR, "Failed to pwrite({}) {}", m_url.GetFileName(),
+-                nfs_get_error(m_context->GetNfsContext()));
++                KODI::NFS::ErrorText(m_context->GetNfsContext(), writtenBytes));
+       if (numberOfBytesWritten == 0)
+         return -1;
+ 
+@@ -1463,16 +2351,18 @@ bool CNFSFile::Delete(const CURL& url)
+   int ret = 0;
+   std::string filename;
+ 
+-  const CNfsContextLease context = gNfsConnection.GetContext(url, filename);
++  CNfsContextLease context = gNfsConnection.GetContext(url, filename);
+   if (!context)
+     return false;
+ 
+   std::unique_lock lock(*context);
+-  ret = nfs_unlink(context->GetNfsContext(), filename.c_str());
++  ret = gNfsConnection.RunPath(url, context, lock, Request::CHANGE,
++                               [&](auto* client) { return KODI::NFS::Unlink(client, filename); });
+ 
+   if(ret != 0)
+   {
+-    CLog::Log(LOGERROR, "{} - Error( {} )", __FUNCTION__, nfs_get_error(context->GetNfsContext()));
++    CLog::Log(LOGERROR, "{} - Error( {} )", __FUNCTION__,
++              KODI::NFS::ErrorText(context->GetNfsContext(), ret));
+   }
+   return (ret == 0);
+ }
+@@ -1482,7 +2372,7 @@ bool CNFSFile::Rename(const CURL& url, const CURL& urlnew)
+   int ret = 0;
+   std::string strFile;
+ 
+-  const CNfsContextLease context = gNfsConnection.GetContext(url, strFile);
++  CNfsContextLease context = gNfsConnection.GetContext(url, strFile);
+   if (!context)
+     return false;
+ 
+@@ -1491,11 +2381,14 @@ bool CNFSFile::Rename(const CURL& url, const CURL& urlnew)
+   gNfsConnection.splitUrlIntoExportAndPath(urlnew, strDummy, strFileNew);
+ 
+   std::unique_lock lock(*context);
+-  ret = nfs_rename(context->GetNfsContext(), strFile.c_str(), strFileNew.c_str());
++  ret = gNfsConnection.RunPath(
++      url, context, lock, Request::CHANGE,
++      [&](auto* client) { return KODI::NFS::Rename(client, strFile, strFileNew); });
+ 
+   if(ret != 0)
+   {
+-    CLog::Log(LOGERROR, "{} - Error( {} )", __FUNCTION__, nfs_get_error(context->GetNfsContext()));
++    CLog::Log(LOGERROR, "{} - Error( {} )", __FUNCTION__,
++              KODI::NFS::ErrorText(context->GetNfsContext(), ret));
+   }
+   return (ret == 0);
+ }
+@@ -1530,37 +2423,28 @@ bool CNFSFile::OpenForWrite(const CURL& url, bool bOverWrite)
+     createLock.lock();
+ 
+   std::unique_lock lock(*m_context);
+-  ret = nfs_open2(m_context->GetNfsContext(), filename.c_str(), flags, mode, &m_pFileHandle);
+-
+-  // as when an otherwise idle context waits behind slow creates until its lease expires
+-  if (ClientDropped(*m_context, ret))
+-  {
+-    CLog::LogF(LOGERROR, "Unable to open file - trying again with a new context: error: '{}'",
+-               nfs_get_error(m_context->GetNfsContext()));
+-
+-    lock.unlock();
+-    if (createLock.owns_lock())
+-      createLock.unlock();
+-    gNfsConnection.RetireContext(*m_context);
+-    m_context = gNfsConnection.GetContext(url, filename);
+-    if (!m_context)
+-      return false;
+-
+-    if (bOverWrite && m_context->GetNfsVersion() == 4)
+-      createLock.lock();
+-    lock = std::unique_lock(*m_context);
+-    ret = nfs_open2(m_context->GetNfsContext(), filename.c_str(), flags, mode, &m_pFileHandle);
+-  }
++  const auto request = bOverWrite ? Request::CREATE : Request::LOOKUP;
++  ret = gNfsConnection.RunPath(
++      url, m_context, lock, request,
++      [&](auto* client) { return KODI::NFS::Open(client, filename, flags, mode, m_pFileHandle); });
++
++  // One that is there is emptied, as local files and SMB do. Creating it without O_EXCL would do it
++  // in one call, but libnfs then still makes it exclusively over NFSv4.
++  if (bOverWrite && ret == -EEXIST)
++    ret = gNfsConnection.RunPath(
++        url, m_context, lock, Request::LOOKUP, [&](auto* client)
++        { return KODI::NFS::Open(client, filename, O_RDWR | O_TRUNC, 0, m_pFileHandle); });
+ 
+   if (ret || m_pFileHandle == NULL)
+   {
+     // write error to logfile
+     CLog::Log(LOGERROR, "CNFSFile::Open: Unable to open file : '{}' error : '{}'", filename,
+-              nfs_get_error(m_context->GetNfsContext()));
++              KODI::NFS::ErrorText(m_context->GetNfsContext(), ret));
+     lock.unlock();
+     m_context.Reset();
+     return false;
+   }
++  m_writable = true;
+   lock.unlock();
+   m_url=url;
+ 
+diff --git a/xbmc/filesystem/NFSFile.h b/xbmc/filesystem/NFSFile.h
+index 998d2cabea5d8d05652543eceb7f1f3fbdd181ef..f9177951927223a0133aa4449344e305065edd1b 100644
+--- a/xbmc/filesystem/NFSFile.h
++++ b/xbmc/filesystem/NFSFile.h
+@@ -21,16 +21,71 @@
+ #include <list>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ struct nfs_context;
++struct nfsdir;
+ struct nfsfh;
+ struct nfs_stat_64;
+ 
+ class CNfsContextPool;
+ 
++namespace KODI::NFS
++{
++// A path can be resolved again. An open file handle belongs to its original client.
++enum class Retry
++{
++  STOP,
++  SAME,
++  CLIENT,
++  EXPORT,
++  RETIRE,
++  // The server refused the slot of the session that the call was sent on, and has not run it.
++  SLOT
++};
++
++enum class Request
++{
++  LOOKUP,
++  // An exclusive create. Asked again it makes the file, or finds it there and
++  // fails as it had failed, so a client that lost its state may ask again.
++  CREATE,
++  CHANGE
++};
++
++int NextDialect(int dialect, int result, std::string_view message);
++Retry OnFailure(int dialect, int result, std::string_view message, Request request);
++
++// Hades: the calls to the server, instead of those of libnfs that wait for the answer. Since 6.0
++// these go on sending a call that isn't answered, or half of whose answer came, without end. One of
++// these ends once the server has been silent for the NFS timeout, with -ETIMEDOUT, or when the
++// thread's CWaitForServer is over, with -ECANCELED. One that can be made twice has libnfs connect
++// again before that, as a connection can be dead without notice. An answer that comes later is
++// thrown away. They are called with the context's lock held.
++int Stat(struct nfs_context* nfs, const std::string& path, nfs_stat_64& stat);
++int Stat(struct nfs_context* nfs, struct nfsfh* handle, nfs_stat_64& stat);
++int ReadLink(struct nfs_context* nfs, const std::string& path, std::string& target);
++int Open(struct nfs_context* nfs,
++         const std::string& path,
++         int flags,
++         int mode,
++         struct nfsfh*& handle);
++int OpenFolder(struct nfs_context* nfs, const std::string& path, struct nfsdir*& folder);
++int Unlink(struct nfs_context* nfs, const std::string& path);
++int Rename(struct nfs_context* nfs, const std::string& path, const std::string& newPath);
++int MakeFolder(struct nfs_context* nfs, const std::string& path);
++int RemoveFolder(struct nfs_context* nfs, const std::string& path);
++int Truncate(struct nfs_context* nfs, struct nfsfh* handle, uint64_t size);
++int Write(struct nfs_context* nfs, struct nfsfh* handle, const char* data, size_t size);
++int Close(struct nfs_context* nfs, struct nfsfh* handle);
++// the cause of a failure, for the log: libnfs has no text for a call that got no answer
++std::string ErrorText(struct nfs_context* nfs, ssize_t result);
++} // namespace KODI::NFS
++
+ // One mounted nfs_context. Lock it around every libnfs call on GetNfsContext().
+ class CNfsContext : public CCriticalSection
+ {
+@@ -43,6 +98,8 @@ public:
+   CNfsContext(const CNfsContext&) = delete;
+   CNfsContext& operator=(const CNfsContext&) = delete;
+ 
++  using Time = std::chrono::steady_clock::time_point;
++
+   // Hades: they note since when a thread has held the context
+   void lock();
+   bool try_lock();
+@@ -55,13 +112,22 @@ public:
+   uint64_t GetMaxWriteChunkSize() const { return m_writeChunkSize; }
+   int GetNfsVersion() const { return m_nfsVersion; }
+ 
++  // Hades: whether the call that gave this result, under the lock still held, got no answer
++  bool IsUnanswered(ssize_t result) const;
++  // Hades: whether to make a call again that gave this result: the thread has a CWaitForServer and
++  // the server didn't answer. Gives up the lock for a second first.
++  bool AskAgain(std::unique_lock<CNfsContext>& lock, ssize_t result, Time asked);
++  // Hades: for a call that gave up the lock for a moment while it waits for the server since then
++  void HeldSince(Time since) { m_heldSince = since.time_since_epoch().count(); }
++
+   // Hades: the server has mounted the export on it, so another context may be made beside it
+   void SetMounted() { m_mountState = MountState::MOUNTED; }
+ 
+   // The keep alive list may only be changed while holding the context lock.
+-  //adds the filehandle to the keep alive list or resets
+-  //the timeout for this filehandle if already in list
+-  void resetKeepAlive(struct nfsfh* pFileHandle);
++  // Only a new reply can extend a lease. Consuming old prefetched bytes is not a new reply.
++  void RecordRead(struct nfsfh* handle,
++                  std::optional<Time> reply,
++                  Time now = std::chrono::steady_clock::now());
+   //removes file handle from keep alive list
+   void removeFromKeepAliveList(struct nfsfh* pFileHandle);
+ 
+@@ -94,6 +160,7 @@ private:
+ 
+   // written while mounting, under the context lock
+   std::atomic<MountState> m_mountState{MountState::NONE}; // Hades: the pool reads it
++  bool m_mountSilent = false; // Hades: it failed as the server didn't answer
+   uint64_t m_readChunkSize = 0;
+   uint64_t m_writeChunkSize = 0;
+   int m_nfsVersion = 3;
+@@ -104,7 +171,11 @@ private:
+   // Hades: made where the server had mounted another; set before the context is handed out
+   bool m_extra = false;
+ 
+-  mutable CCriticalSection m_stateLock; // guards the two members below, never held across I/O
++  // At most one unanswered probe per context. Protected by the context lock.
++  std::weak_ptr<void> m_probe;
++
++  mutable CCriticalSection m_stateLock; // guards the members below, never held across I/O
++  std::optional<Time> m_lastFailure;
+   std::chrono::time_point<std::chrono::steady_clock> m_lastUsed;
+   std::map<struct nfsfh*, std::chrono::time_point<std::chrono::steady_clock>> m_keepAliveTimeouts;
+ };
+@@ -149,12 +220,12 @@ public:
+                             const Factory& create);
+ 
+   // Stops handing context out. It is dropped once its last user releases it.
+-  void Retire(const CNfsContext& context);
++  void Retire(const CNfsContext& context, bool exportLost = false);
+   void RetireAll();
+ 
+-  // Hades: the server didn't mount one more context for key: Checkout() goes on with those it has.
+-  // false if it has none mounted.
+-  bool StopAtPresent(const std::string& key);
++  // Hades: the server didn't mount one more context for key: Checkout() goes on with those it has
++  // for an hour, or for a few minutes if the server was silent. false if it has none mounted.
++  bool StopAtPresent(const std::string& key, bool silent);
+ 
+   // Removes the contexts without users that have expired, or every one without users if all.
+   // An export's first context expires after CONTEXT_TIMEOUT, its others after IDLE_TIMEOUT.
+@@ -193,7 +264,45 @@ public:
+   // returns the mounted context to use for url and the path relative to its export
+   CNfsContextLease GetContext(const CURL& url, std::string& relativePath);
+   // no longer hands context out, its users keep it until they release it
+-  void RetireContext(const CNfsContext& context);
++  void RetireContext(const CNfsContext& context, bool exportLost = false);
++  // A directory cursor must keep its owner alive while a link lookup changes clients.
++  template<typename Action>
++  int RunPath(const CURL& url,
++              CNfsContextLease& lease,
++              std::unique_lock<CNfsContext>& lock,
++              KODI::NFS::Request request,
++              Action action,
++              CNfsContextLease* cursorOwner = nullptr)
++  {
++    const int result = Ask(lease, lock, request, action);
++    if (result < 0 && RetryPath(url, lease, lock, request, result, cursorOwner) &&
++        request != KODI::NFS::Request::CHANGE)
++      return Ask(lease, lock, request, action);
++    return result;
++  }
++
++  // Hades: runs action on the lease's context, past the slots of its session that the server
++  // refuses, and, in a thread with a CWaitForServer, until the server answers a lookup.
++  template<typename Action>
++  static int Ask(CNfsContextLease& lease,
++                 std::unique_lock<CNfsContext>& lock,
++                 KODI::NFS::Request request,
++                 Action action)
++  {
++    for (int slots = MAX_SLOTS;;)
++    {
++      const auto asked = std::chrono::steady_clock::now();
++      const int result = action(lease->GetNfsContext());
++      if (result < 0 && --slots > 0 && IsSlotRefused(*lease, result))
++        continue;
++      if (request != KODI::NFS::Request::LOOKUP || !lease->AskAgain(lock, result, asked))
++        return result;
++    }
++  }
++
++  // Hades: libnfs uses these many at most, and each call the next one
++  static constexpr int MAX_SLOTS = 64;
++
+   std::list<std::string> GetExportList(const CURL &url);
+   //this functions splits the url into the exportpath (feed to mount) and the rest of the path
+   //relative to the mounted export
+@@ -227,9 +336,16 @@ private:
+   std::chrono::time_point<std::chrono::steady_clock> m_IdleTimeout;
+   std::map<std::string, std::list<std::string>> m_exportLists; // lower case host -> exports
+ 
++  bool RetryPath(const CURL& url,
++                 CNfsContextLease& lease,
++                 std::unique_lock<CNfsContext>& lock,
++                 KODI::NFS::Request request,
++                 int result,
++                 CNfsContextLease* cursorOwner);
++  static bool IsSlotRefused(const CNfsContext& context, int result);
+   void mount(CNfsContext& context, const std::string& hostName);
+   static std::string resolveHost(const CURL& url); //resolve hostname by dnslookup
+-  static void keepAlive(CNfsContext& context, struct nfsfh* _pFileHandle);
++  static bool keepAlive(CNfsContext& context, struct nfsfh* handle, CNfsContext::Time deadline);
+   // returns the NFS version the context will use
+   static int setOptions(struct nfs_context* context);
+ };
+@@ -238,6 +354,33 @@ extern CNfsConnection gNfsConnection;
+ 
+ namespace XFILE
+ {
++  // A server may repeatedly return less than it advertised. Learn from actual
++  // replies for this file without changing the chunk size Kodi asks for.
++  class CNfsReadLimit
++  {
++  public:
++    uint64_t BlockSize(uint64_t maximum) const
++    {
++      return m_limit && m_limit < maximum ? m_limit : maximum;
++    }
++
++    void Observe(uint64_t requested, uint64_t received)
++    {
++      // Ignore tiny tail reads. A full reply at the negotiated size after a
++      // seek lets a server that has recovered use the larger window again.
++      if (received >= requested && received > m_limit)
++        m_limit = 0;
++      const uint64_t candidate = received >= 4096 && received < requested ? received : 0;
++      if (candidate && candidate == m_previous)
++        m_limit = candidate;
++      m_previous = candidate;
++    }
++
++  private:
++    uint64_t m_previous{0};
++    uint64_t m_limit{0};
++  };
++
+   class CNFSFile : public IFile
+   {
+   public:
+@@ -257,10 +400,8 @@ namespace XFILE
+ 
+     //implement iocontrol for seek_possible for preventing the stat in File class for
+     //getting this info ...
+-    int IoControl(IOControl request, void* param) override
+-    {
+-      return request == IOControl::SEEK_POSSIBLE ? 1 : -1;
+-    }
++    // Hades: and READ_ABORT, READ_WAIT and SOURCE_FAILED for the reads
++    int IoControl(IOControl request, void* param) override;
+     int GetChunkSize() override;
+ 
+     bool OpenForWrite(const CURL& url, bool bOverWrite = false) override;
+@@ -276,13 +417,40 @@ namespace XFILE
+   private:
+     struct ReadAheadSlot;
+ 
++    // Hades: how long one try of a read waits, all of its parts together
++    struct ReadLimit
++    {
++      // when the reader asked for it, also if this isn't its first try
++      CNfsContext::Time asked;
++      // when libnfs connects again and sends what it waits for once more, once for each try
++      std::optional<CNfsContext::Time> reconnect;
++      CNfsContext::Time deadline{CNfsContext::Time::max()};
++    };
++
+     // The read-ahead members are used with the context lock held.
++    // Hades: one try of Read(). It gives up the lock for as long as a reader is told that it waits.
++    ssize_t ReadOnce(std::unique_lock<CNfsContext>& lock,
++                     CNfsContext::Time asked,
++                     void* lpBuf,
++                     size_t uiBufSize);
++    // Hades: 0 once the slot is done, or a negative errno
++    int WaitForAnswer(std::unique_lock<CNfsContext>& lock,
++                      const ReadAheadSlot& slot,
++                      ReadLimit& limit);
++    ssize_t ReadUntil(std::unique_lock<CNfsContext>& lock,
++                      uint64_t position,
++                      void* lpBuf,
++                      size_t uiBufSize,
++                      ReadLimit& limit);
+     // reads: how many to have in flight, as far as READ_AHEAD_BYTES allows
+     void FillReadAhead(uint64_t position, size_t reads);
+-    ssize_t ReadFromReadAhead(uint64_t position,
++    ssize_t ReadFromReadAhead(std::unique_lock<CNfsContext>& lock,
++                              uint64_t position,
+                               void* lpBuf,
+                               size_t uiBufSize,
+-                              size_t readsAhead);
++                              size_t readsAhead,
++                              ReadLimit& limit,
++                              std::optional<CNfsContext::Time>& reply);
+     void DiscardReadAhead();
+     static void OnReadAhead(int err, struct nfs_context* nfs, void* data, void* privateData);
+ 
+@@ -292,8 +460,15 @@ namespace XFILE
+     std::optional<uint64_t> m_wholeChunkEnd;
+     // Hades: whole chunks read one after another, this one included
+     unsigned int m_chunksInRow{0};
+-    // reads were left to libnfs when it failed to answer them, as on a failed connection
+-    bool m_readsLeftToLibnfs{false};
++    // A discarded batch can outlive the file. Start another batch only
++    // when its last callback has released this token.
++    std::weak_ptr<char> m_discarded;
++    bool m_writable{false};
++    CNfsReadLimit m_readLimit;
++    // Hades: IOControl::READ_ABORT, READ_WAIT and SOURCE_FAILED
++    const std::atomic<bool>* m_readAbort{nullptr};
++    const std::function<void(std::chrono::milliseconds)>* m_readWait{nullptr};
++    bool m_sourceFailed{false};
+   };
+ }
+ 
+diff --git a/xbmc/filesystem/WaitForServer.h b/xbmc/filesystem/WaitForServer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6edc931247ffedd9e67d87c6f51af9acc1ddea5a
+--- /dev/null
++++ b/xbmc/filesystem/WaitForServer.h
+@@ -0,0 +1,106 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <functional>
++#include <optional>
++#include <thread>
++#include <utility>
++
++namespace XFILE
++{
++
++/*!
++ \brief While a thread has one of these, a call it makes to a server that doesn't answer is made again
++ until the server does, rather than fail after the timeout.
++
++ For the jobs of the libraries, which take a file or folder that they can't find for gone. It ends
++ when the job isn't wanted any more, or once the server has been silent for as long as the job has
++ patience. From then on every call of the thread fails at once, and GaveUp() tells the job that what
++ it didn't find may well be there: it must not remove anything for it, nor take a folder for read.
++
++ Only NFS goes by it, and only on a connection that it has already made.
++ */
++class CWaitForServer
++{
++public:
++  using Clock = std::chrono::steady_clock;
++
++  /*!
++   \param cancelled whether the job is still to be done is asked with this, on its own thread, while
++          a server is silent
++   \param patience how long a server may be silent; 0 to give up at the first call that it doesn't
++          answer
++   */
++  CWaitForServer(std::function<bool()> cancelled, std::chrono::milliseconds patience)
++    : m_cancelled(std::move(cancelled)),
++      m_patience(patience),
++      m_outer(std::exchange(m_current, this))
++  {
++  }
++
++  ~CWaitForServer()
++  {
++    m_current = m_outer;
++    if (m_outer && m_gaveUp)
++      m_outer->m_gaveUp = true;
++  }
++
++  CWaitForServer(const CWaitForServer&) = delete;
++  CWaitForServer& operator=(const CWaitForServer&) = delete;
++
++  //! \brief That of the calling thread, or nullptr
++  static CWaitForServer* Current() { return m_current; }
++
++  //! \brief Whether a call of the calling thread was left without its answer
++  static bool GaveUp() { return m_current && m_current->m_gaveUp; }
++
++  bool HasGivenUp() const { return m_gaveUp; }
++  bool IsOver() const { return m_gaveUp || (m_cancelled && m_cancelled()); }
++
++  /*!
++   \brief To be called with no lock held, when the server didn't answer a call: waits a moment.
++   \param asked when the call was made
++   \return whether to make it again
++   */
++  bool TryAgain(Clock::time_point asked)
++  {
++    if (!m_silentSince)
++      m_silentSince = asked;
++    const auto next = Clock::now() + PAUSE;
++    m_gaveUp = m_gaveUp || next - PAUSE - *m_silentSince >= m_patience;
++    while (!(m_gaveUp = IsOver()))
++    {
++      const auto left = next - Clock::now();
++      if (left <= Clock::duration::zero())
++        return true;
++      std::this_thread::sleep_for(std::min<Clock::duration>(left, STEP));
++    }
++    return false;
++  }
++
++  //! \brief To be called when the server answered
++  void Answered() { m_silentSince.reset(); }
++
++private:
++  static constexpr std::chrono::milliseconds PAUSE{1000};
++  static constexpr std::chrono::milliseconds STEP{100};
++
++  const std::function<bool()> m_cancelled;
++  const std::chrono::milliseconds m_patience;
++  std::optional<Clock::time_point> m_silentSince;
++  bool m_gaveUp{false};
++  CWaitForServer* const m_outer;
++
++  static inline thread_local CWaitForServer* m_current{nullptr};
++};
++
++} // namespace XFILE
+diff --git a/xbmc/filesystem/test/CMakeLists.txt b/xbmc/filesystem/test/CMakeLists.txt
+index 7c34cdc32c60f9cf47649f9dddb852d2b6c26f28..fd4ca0d371ddf5a99ed325e401d00d893c57a18c 100644
+--- a/xbmc/filesystem/test/CMakeLists.txt
++++ b/xbmc/filesystem/test/CMakeLists.txt
+@@ -7,6 +7,7 @@ set(SOURCES TestAudioBookFileDirectory.cpp
+             TestFileFactory.cpp
+             TestVideoDatabaseFile.cpp
+             TestFTPParse.cpp
++            TestWaitForServer.cpp
+             TestCurlHttpClient.cpp
+             TestZipFile.cpp
+             TestZipManager.cpp)
+diff --git a/xbmc/filesystem/test/TestNfsFile.cpp b/xbmc/filesystem/test/TestNfsFile.cpp
+index c723b027db19cad6c85352f34b909ae1b7b29ff1..d840492479fd3e0440c9cc63c099b69185ab583e 100644
+--- a/xbmc/filesystem/test/TestNfsFile.cpp
++++ b/xbmc/filesystem/test/TestNfsFile.cpp
+@@ -8,11 +8,13 @@
+ 
+ #include "FileItem.h"
+ #include "FileItemList.h"
++#include "ServiceBroker.h"
+ #include "URL.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+ #include "filesystem/IDirectory.h"
+ #include "filesystem/NFSFile.h"
++#include "network/DNSNameCache.h"
+ #include "test/TestUtils.h"
+ #include "utils/URIUtils.h"
+ 
+@@ -37,6 +39,99 @@ using ::testing::ValuesIn;
+ 
+ using namespace std::chrono_literals;
+ 
++TEST(TestNfsRecovery, APathCannotChooseTheRetry)
++{
++  using namespace KODI::NFS;
++  constexpr auto path =
++      "open call failed with \"NFS4: (path /media/NFS4ERR_DELAY) failed with NFS4ERR_IO(-5)\"";
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -EIO, path, Request::CHANGE));
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -EIO, {}, Request::LOOKUP));
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -EIO, "(path /) failed with NFS4ERR_DELAY(-5) extra",
++                                   Request::LOOKUP));
++  EXPECT_EQ(Retry::STOP, OnFailure(3, -EIO, "(path /) failed with NFS4ERR_DELAY(-5)",
++                                   Request::LOOKUP));
++  EXPECT_EQ(Retry::EXPORT,
++            OnFailure(4, -EIO, "NFSv4.0 client state lost: NFS4ERR_STALE_CLIENTID ",
++                      Request::LOOKUP));
++  EXPECT_EQ(Retry::CLIENT, OnFailure(4, -EAGAIN, {}, Request::LOOKUP));
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -ERANGE, {}, Request::CHANGE));
++  const auto full = "NFS4: (path /) failed with NFS4ERR_DQUOT(" + std::to_string(-ERANGE) + ")";
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -ERANGE, full, Request::LOOKUP));
++  const auto wait = "NFS4: (path /) failed with NFS4ERR_DELAY(" + std::to_string(-EIO) + ")";
++  EXPECT_EQ(Retry::SAME, OnFailure(4, -EIO, wait, Request::LOOKUP));
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -EIO, wait, Request::CHANGE));
++  EXPECT_EQ(Retry::RETIRE,
++            OnFailure(4, -EIO, "NFSv4.0 client state lost: NFS4ERR_EXPIRED ", Request::CHANGE));
++  const auto expired =
++      "NFS4: (path /) failed with NFS4ERR_EXPIRED(" + std::to_string(-EAGAIN) + ")";
++  EXPECT_EQ(Retry::RETIRE, OnFailure(4, -EAGAIN, expired, Request::CHANGE));
++
++  // a file is made after a lost lease too, as when a server or this computer was asleep
++  EXPECT_EQ(Retry::EXPORT, OnFailure(4, -EAGAIN, expired, Request::CREATE));
++  EXPECT_EQ(Retry::EXPORT,
++            OnFailure(4, -EIO, "NFSv4.0 client state lost: NFS4ERR_STALE_CLIENTID ",
++                      Request::CREATE));
++  EXPECT_EQ(Retry::CLIENT, OnFailure(4, -ERANGE, {}, Request::CREATE));
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -ERANGE, full, Request::CREATE));
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -EIO, wait, Request::CREATE));
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -EEXIST, {}, Request::CREATE));
++}
++
++#ifdef LIBNFS_FEATURE_NFS4_2
++TEST(TestNfsRecovery, OnlyVersionRefusalChangesDialect)
++{
++  using KODI::NFS::NextDialect;
++  const auto failure = [](int code)
++  {
++    return "mount_cb: NFS4: SETCLIENTID (path /) failed with NFS4ERR_MINOR_VERS_MISMATCH(" +
++           std::to_string(code) + ")";
++  };
++  EXPECT_EQ(NFS_V4_2, NextDialect(4, -EIO, failure(-EIO)));
++  EXPECT_EQ(0, NextDialect(3, -EIO, failure(-EIO)));
++  EXPECT_EQ(0, NextDialect(4, -EACCES, failure(-EIO)));
++  EXPECT_EQ(0, NextDialect(4, -EIO, failure(-EACCES)));
++  EXPECT_EQ(0, NextDialect(4, -EIO, "NFS4ERR_MINOR_VERS_MISMATCH"));
++#ifdef NFS_V4_1
++  EXPECT_EQ(NFS_V4_1, NextDialect(NFS_V4_2, -EIO, failure(-EIO)));
++  EXPECT_EQ(0, NextDialect(NFS_V4_1, -EIO, failure(-EIO)));
++#endif
++}
++
++TEST(TestNfsRecovery, SessionReplayRequiresAReadOnlyOperation)
++{
++  using namespace KODI::NFS;
++  for (const auto* status : {"NFS4ERR_DELAY", "NFS4ERR_RETRY_UNCACHED_REP"})
++  {
++    const auto text = std::string{"NFS4: (path /) failed with "} + status + "(" +
++                      std::to_string(-EIO) + ")";
++    EXPECT_EQ(Retry::STOP, OnFailure(NFS_V4_2, -EIO, text, Request::CHANGE));
++    EXPECT_EQ(Retry::SAME, OnFailure(NFS_V4_2, -EIO, text, Request::LOOKUP));
++#ifdef NFS_V4_1
++    EXPECT_EQ(Retry::STOP, OnFailure(NFS_V4_1, -EIO, text, Request::CHANGE));
++    EXPECT_EQ(Retry::SAME, OnFailure(NFS_V4_1, -EIO, text, Request::LOOKUP));
++#endif
++  }
++  // the server hasn't run a call that it refuses for its slot, so a change is asked for again too
++  const auto slot =
++      "NFS4: (path /) failed with NFS4ERR_SEQ_MISORDERED(" + std::to_string(-EIO) + ")";
++  for (const auto request : {Request::LOOKUP, Request::CREATE, Request::CHANGE})
++  {
++    EXPECT_EQ(Retry::SLOT, OnFailure(NFS_V4_2, -EIO, slot, request));
++#ifdef NFS_V4_1
++    EXPECT_EQ(Retry::SLOT, OnFailure(NFS_V4_1, -EIO, slot, request));
++#endif
++    EXPECT_EQ(Retry::STOP, OnFailure(4, -EIO, slot, request)); // which has no slots
++    EXPECT_EQ(Retry::STOP, OnFailure(3, -EIO, slot, request));
++    EXPECT_EQ(Retry::STOP, OnFailure(NFS_V4_2, -EACCES, slot, request));
++  }
++  const auto loss = "NFS4: (path /) failed with NFS4ERR_BADSESSION(" + std::to_string(-ENOTCONN) + ")";
++  EXPECT_EQ(Retry::EXPORT, OnFailure(NFS_V4_2, -ENOTCONN, loss, Request::LOOKUP));
++  EXPECT_EQ(Retry::RETIRE, OnFailure(NFS_V4_2, -ENOTCONN, loss, Request::CHANGE));
++  EXPECT_EQ(Retry::STOP, OnFailure(NFS_V4_2, -ENOTCONN, {}, Request::CHANGE));
++  EXPECT_EQ(Retry::STOP, OnFailure(4, -ENOTCONN, loss, Request::CHANGE));
++}
++#endif
++
+ struct SplitPath
+ {
+   std::string url;
+@@ -253,6 +348,51 @@ TEST_F(TestNfsContextPool, ExtraContextsCloseBeforeTheFirst)
+   EXPECT_EQ(firstContext, expired.front().get());
+ }
+ 
++TEST(TestNfsReadLimit, OnlyRepeatedShortRepliesReducePrefetch)
++{
++  XFILE::CNfsReadLimit limit;
++  constexpr uint64_t advertised = 131072;
++  limit.Observe(advertised, 1024);
++  limit.Observe(advertised, 1024);
++  EXPECT_EQ(advertised, limit.BlockSize(advertised));
++  limit.Observe(advertised, 32768);
++  limit.Observe(advertised, 65536);
++  EXPECT_EQ(advertised, limit.BlockSize(advertised));
++  limit.Observe(advertised, 65536);
++  EXPECT_EQ(65536u, limit.BlockSize(advertised));
++  EXPECT_EQ(0u, limit.BlockSize(0));
++  limit.Observe(65536, 65536);
++  EXPECT_EQ(65536u, limit.BlockSize(advertised));
++  limit.Observe(advertised, advertised);
++  EXPECT_EQ(advertised, limit.BlockSize(advertised));
++}
++
++TEST_F(TestNfsContextPool, CachedBytesAfterAnErrorDoNotRenewTheLease)
++{
++  auto file = Checkout();
++  const auto start = std::chrono::steady_clock::now();
++  file->RecordRead(nullptr, start, start);
++  EXPECT_TRUE(m_pool.GetKeepAlivesDue(start + 35s).empty());
++  file->RecordRead(nullptr, {}, start + 36s);
++  file->RecordRead(nullptr, start + 20s, start + 40s);
++  EXPECT_FALSE(m_pool.GetKeepAlivesDue(start + 47s).empty());
++  file.Reset();
++  EXPECT_EQ(1u, m_pool.TakeUnused(start + 61s, false).size());
++}
++
++TEST_F(TestNfsContextPool, AReplyAfterAnErrorKeepsTheConnection)
++{
++  auto file = Checkout();
++  const auto start = std::chrono::steady_clock::now();
++  file->RecordRead(nullptr, {}, start);
++  EXPECT_FALSE(m_pool.GetKeepAlivesDue(start + 15s).empty());
++  file->RecordRead(nullptr, start + 16s, start + 16s);
++  EXPECT_TRUE(m_pool.GetKeepAlivesDue(start + 50s).empty());
++  file.Reset();
++  EXPECT_TRUE(m_pool.TakeUnused(start + 61s, false).empty());
++  EXPECT_EQ(1u, m_pool.TakeUnused(start + 77s, false).size());
++}
++
+ TEST_F(TestNfsContextPool, TakingAllUnusedLeavesContextsInUse)
+ {
+   CNfsContextLease inUse = Checkout();
+@@ -312,6 +452,11 @@ protected:
+       GTEST_SKIP() << "set KODI_TEST_NFS_ROOT and KODI_TEST_NFS_WRITE_ROOT to run against an NFS "
+                       "export";
+ 
++    if (!CServiceBroker::GetDNSNameCache())
++    {
++      CServiceBroker::RegisterDNSNameCache(std::make_shared<CDNSNameCache>());
++      m_addedNameCache = true;
++    }
+     const std::string name{::testing::UnitTest::GetInstance()->current_test_info()->name()};
+     m_nfs = URIUtils::AddFileToFolder(nfs, name);
+     URIUtils::AddSlashAtEnd(m_nfs);
+@@ -325,6 +470,8 @@ protected:
+   {
+     if (!m_write.empty())
+       RemoveTree(m_write);
++    if (m_addedNameCache)
++      CServiceBroker::UnregisterDNSNameCache();
+   }
+ 
+   //! Removes a folder and all it holds, which CDirectory::RemoveRecursive() doesn't over every
+@@ -365,6 +512,7 @@ protected:
+   //! The test's folder through NFS, which is listed, and through the protocol that writes to it
+   std::string m_nfs;
+   std::string m_write;
++  bool m_addedNameCache{false};
+ };
+ 
+ // A file added to a subfolder moves the subfolder's time in its parent's next listing, though the
+diff --git a/xbmc/filesystem/test/TestWaitForServer.cpp b/xbmc/filesystem/test/TestWaitForServer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dfc3d7eb5f86c2ea88cb3869043c2a6d1c46b19
+--- /dev/null
++++ b/xbmc/filesystem/test/TestWaitForServer.cpp
+@@ -0,0 +1,108 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "filesystem/WaitForServer.h"
++
++#include <atomic>
++#include <chrono>
++#include <optional>
++#include <thread>
++
++#include <gtest/gtest.h>
++
++using namespace std::chrono_literals;
++using XFILE::CWaitForServer;
++using Clock = CWaitForServer::Clock;
++
++TEST(TestWaitForServer, WithoutPatienceTheFirstSilenceIsTheEnd)
++{
++  EXPECT_EQ(nullptr, CWaitForServer::Current());
++  EXPECT_FALSE(CWaitForServer::GaveUp());
++  {
++    CWaitForServer wait({}, 0ms);
++    EXPECT_EQ(&wait, CWaitForServer::Current());
++    EXPECT_FALSE(wait.IsOver());
++
++    const auto start = Clock::now();
++    EXPECT_FALSE(wait.TryAgain(start));
++    EXPECT_LT(Clock::now() - start, 500ms);
++    EXPECT_TRUE(CWaitForServer::GaveUp());
++
++    // an answer after that is late, as what depended on the first one was already decided
++    wait.Answered();
++    EXPECT_TRUE(CWaitForServer::GaveUp());
++    EXPECT_FALSE(wait.TryAgain(Clock::now()));
++  }
++  EXPECT_FALSE(CWaitForServer::GaveUp());
++}
++
++TEST(TestWaitForServer, ThePatienceIsForOneSilence)
++{
++  CWaitForServer wait({}, 10s);
++  EXPECT_TRUE(wait.TryAgain(Clock::now() - 6s));
++  // since the first call that wasn't answered, not the last
++  wait.Answered();
++  EXPECT_TRUE(wait.TryAgain(Clock::now() - 6s));
++  EXPECT_FALSE(wait.IsOver());
++  wait.Answered();
++  EXPECT_FALSE(wait.TryAgain(Clock::now() - 11s));
++  EXPECT_TRUE(wait.HasGivenUp());
++}
++
++TEST(TestWaitForServer, SilencesInARowAreOne)
++{
++  CWaitForServer wait({}, 10s);
++  EXPECT_TRUE(wait.TryAgain(Clock::now() - 9s + 500ms));
++  EXPECT_TRUE(!wait.HasGivenUp());
++  // this call was made just now, but nothing has come for longer than ten seconds
++  std::this_thread::sleep_for(1s);
++  EXPECT_FALSE(wait.TryAgain(Clock::now()));
++}
++
++TEST(TestWaitForServer, AJobThatIsCancelledDoesNotWaitOn)
++{
++  std::atomic<bool> cancelled{false};
++  CWaitForServer wait([&cancelled] { return cancelled.load(); }, 1h);
++  std::thread user(
++      [&cancelled]
++      {
++        std::this_thread::sleep_for(200ms);
++        cancelled = true;
++      });
++  const auto start = Clock::now();
++  EXPECT_FALSE(wait.TryAgain(start));
++  EXPECT_LT(Clock::now() - start, 800ms);
++  user.join();
++  EXPECT_TRUE(CWaitForServer::GaveUp());
++}
++
++TEST(TestWaitForServer, TheJobAroundOneThatGaveUpHasGivenUpToo)
++{
++  CWaitForServer outer({}, 1h);
++  {
++    const CWaitForServer inner({}, 1h);
++  }
++  EXPECT_EQ(&outer, CWaitForServer::Current());
++  EXPECT_FALSE(CWaitForServer::GaveUp());
++  {
++    CWaitForServer inner({}, 0ms);
++    EXPECT_FALSE(inner.TryAgain(Clock::now()));
++    EXPECT_FALSE(outer.HasGivenUp());
++  }
++  EXPECT_TRUE(outer.HasGivenUp());
++  EXPECT_TRUE(CWaitForServer::GaveUp());
++}
++
++TEST(TestWaitForServer, EachThreadHasItsOwn)
++{
++  CWaitForServer wait({}, 0ms);
++  EXPECT_FALSE(wait.TryAgain(Clock::now()));
++  std::optional<bool> other;
++  std::thread([&other] { other = CWaitForServer::Current() || CWaitForServer::GaveUp(); }).join();
++  EXPECT_EQ(false, other);
++}
+diff --git a/xbmc/jobs/Job.h b/xbmc/jobs/Job.h
+index 35c0979af300aabe9dd82bd8c8569cd961f1372e..e97c4b7731800a4990e242b22c0270bc72854af3 100644
+--- a/xbmc/jobs/Job.h
++++ b/xbmc/jobs/Job.h
+@@ -133,6 +133,13 @@ public:
+    */
+   size_t GetPendingCallbackCount() const;
+ 
++protected:
++  /*!
++   \brief Hades: whether the job manager runs this job, on a thread of its own, rather than whoever
++   made it, which can be the thread of the GUI.
++   */
++  bool IsManaged() const { return m_progressCallback != nullptr; }
++
+ private:
+   CJobManager* m_progressCallback{nullptr};
+ };
+diff --git a/xbmc/music/MusicDatabase.cpp b/xbmc/music/MusicDatabase.cpp
+index 6ba4b089eb87e609740ff81d5c4af48e6c1ed152..a2df631060b2f2dc5a1762be381c6d174fb9360e 100644
+--- a/xbmc/music/MusicDatabase.cpp
++++ b/xbmc/music/MusicDatabase.cpp
+@@ -35,6 +35,7 @@
+ #include "filesystem/DirectoryCache.h"
+ #include "filesystem/File.h"
+ #include "filesystem/MusicDatabaseDirectory/DirectoryNode.h"
++#include "filesystem/WaitForServer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+@@ -4786,6 +4787,14 @@ int CMusicDatabase::Cleanup(CGUIDialogProgress* progressDialog /*= nullptr*/)
+     goto error;
+   }
+ 
++  // Hades: a server didn't answer, so what wasn't found may be there: all of it stays
++  if (XFILE::CWaitForServer::GaveUp())
++  {
++    CLog::Log(LOGWARNING, "Cleaning musicdatabase: a server doesn't answer, nothing is removed");
++    ret = ERROR_CANCEL;
++    goto error;
++  }
++
+   // commit transaction
+   if (progressDialog)
+   {
+@@ -11228,6 +11237,10 @@ bool CMusicDatabase::SetPathHash(const std::string& path, const std::string& has
+     if (nullptr == m_pDS)
+       return false;
+ 
++    // Hades: what it stands for wasn't all read, and the next scan has to read the folder again
++    if (XFILE::CWaitForServer::GaveUp())
++      return false;
++
+     if (hash.empty())
+     { // this is an empty folder - we need only add it to the path table
+       // if the path actually exists
+diff --git a/xbmc/music/infoscanner/MusicInfoScanner.cpp b/xbmc/music/infoscanner/MusicInfoScanner.cpp
+index 86d9a65b4f370c035a2ff08982e99b5f8fd72b59..4f92294c7bd8f95ee2181e4221963a7e42bcee53 100644
+--- a/xbmc/music/infoscanner/MusicInfoScanner.cpp
++++ b/xbmc/music/infoscanner/MusicInfoScanner.cpp
+@@ -33,6 +33,7 @@
+ #include "filesystem/MusicDatabaseDirectory/DirectoryNode.h"
+ #include "filesystem/MusicDatabaseDirectory/QueryParams.h"
+ #include "filesystem/SmartPlaylistDirectory.h"
++#include "filesystem/WaitForServer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -138,6 +139,12 @@ void CMusicInfoScanner::Process()
+       bool commit = true;
+       for (const auto& it : m_pathsToScan)
+       {
++        if (IsStopping())
++        {
++          commit = false;
++          break;
++        }
++
+         if (!CDirectory::Exists(it) && !m_bClean)
+         {
+           /*
+@@ -240,7 +247,7 @@ void CMusicInfoScanner::Process()
+ 
+         UpdateDatabaseAlbumInfo(album, scraper, false);
+ 
+-        if (m_bStop)
++        if (IsStopping())
+           break;
+       }
+     }
+@@ -273,7 +280,7 @@ void CMusicInfoScanner::Process()
+ 
+         UpdateDatabaseArtistInfo(artist, scraper, false);
+ 
+-        if (m_bStop)
++        if (IsStopping())
+           break;
+       }
+     }
+@@ -471,6 +478,17 @@ void CMusicInfoScanner::FetchArtistInfo(const std::string& strDirectory,
+   Process();
+ }
+ 
++bool CMusicInfoScanner::IsStopping()
++{
++  if (!m_bStop && CWaitForServer::GaveUp())
++  {
++    CLog::Log(LOGWARNING, "MusicInfoScanner: a server doesn't answer, so the scan ends here");
++    m_unanswered = true;
++    m_bStop = true;
++  }
++  return m_bStop;
++}
++
+ void CMusicInfoScanner::Stop()
+ {
+   if (m_bCanInterrupt)
+@@ -528,16 +546,16 @@ std::pair<CInfoScanner::ScanComplete, CInfoScanner::ContentFound> CMusicInfoScan
+     // The share may be offline. A folder was only removed when its parent was read whole, does not
+     // have it, and can still be reached.
+     const auto parent = m_seenPaths.find(URIUtils::GetParentPath(strDirectory));
+-    if (m_bStop || !m_bClean || parent == m_seenPaths.end() ||
++    if (IsStopping() || !m_bClean || parent == m_seenPaths.end() ||
+         parent->second == DirectoryState::Entered || URIUtils::IsMultiPath(strDirectory) ||
+         CDirectory::Exists(strDirectory, false) ||
+         (parent->second == DirectoryState::Listed && !CDirectory::Exists(parent->first, false)) ||
+-        m_bStop)
++        IsStopping())
+     {
+       CLog::Log(LOGWARNING, "{} Cannot read dir '{}', its songs are kept", __FUNCTION__,
+                 CURL::GetRedacted(strDirectory));
+       RetryLater(strDirectory);
+-      return std::make_pair(m_bStop ? ScanComplete::Stopped : ScanComplete::Completed,
++      return std::make_pair(IsStopping() ? ScanComplete::Stopped : ScanComplete::Completed,
+                             ContentFound::None);
+     }
+     items.Clear();
+@@ -606,7 +624,7 @@ std::pair<CInfoScanner::ScanComplete, CInfoScanner::ContentFound> CMusicInfoScan
+   {
+     CFileItemPtr pItem = items[i];
+ 
+-    if (m_bStop)
++    if (IsStopping())
+       break;
+     // if we have a directory item (non-playlist) we then recurse into that folder
+     if (pItem->IsFolder() && !pItem->IsParentFolder() && !PLAYLIST::IsPlayList(*pItem))
+@@ -619,13 +637,13 @@ std::pair<CInfoScanner::ScanComplete, CInfoScanner::ContentFound> CMusicInfoScan
+     }
+   }
+   visited->second = listed ? DirectoryState::Listed : DirectoryState::Removed;
+-  return std::make_pair(m_bStop ? ScanComplete::Stopped : ScanComplete::Completed, foundContent);
++  return std::make_pair(IsStopping() ? ScanComplete::Stopped : ScanComplete::Completed, foundContent);
+ }
+ 
+ void CMusicInfoScanner::RetryLater(const std::string& strDirectory)
+ {
+   // An update of the library only visits the folders that it knows. Add the one that was asked for.
+-  if (!m_bStop && m_idSourcePath > 0 && m_pathsToScan.contains(strDirectory))
++  if ((!m_bStop || m_unanswered) && m_idSourcePath > 0 && m_pathsToScan.contains(strDirectory))
+     m_musicDatabase.AddPath(strDirectory);
+ }
+ 
+@@ -638,7 +656,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::ScanTags(const CFileItemList& items,
+ 
+   for (int i = 0; i < items.Size(); ++i)
+   {
+-    if (m_bStop)
++    if (IsStopping())
+       return InfoRet::CANCELLED;
+ 
+     CFileItemPtr pItem = items[i];
+@@ -689,6 +707,10 @@ CInfoScanner::InfoRet CMusicInfoScanner::ScanTags(const CFileItemList& items,
+       scannedItems.Add(pItem);
+   }
+ 
++  // Hades: some of the files may have more than was read of them
++  if (CWaitForServer::GaveUp())
++    return InfoRet::NOT_FOUND;
++
+   // Without its share every file looks like one without tags
+   CFileItemList reachable;
+   if (unread && !CDirectory::GetDirectory(items.GetPath(), reachable, "",
+@@ -1110,7 +1132,7 @@ void MUSIC_INFO::CMusicInfoScanner::ScrapeInfoAddedAlbums()
+   for (auto albumId : m_albumsAdded)
+   {
+     i++;
+-    if (m_bStop)
++    if (IsStopping())
+       break;
+     // Scrape album data
+     CAlbum album;
+@@ -1130,7 +1152,7 @@ void MUSIC_INFO::CMusicInfoScanner::ScrapeInfoAddedAlbums()
+       // unsuccessful attempts for every album and song.
+       for (const auto &artistCredit : album.artistCredits)
+       {
+-        if (m_bStop)
++        if (IsStopping())
+           break;
+ 
+         if (!m_musicDatabase.HasArtistBeenScraped(artistCredit.GetArtistId()) &&
+@@ -1147,11 +1169,11 @@ void MUSIC_INFO::CMusicInfoScanner::ScrapeInfoAddedAlbums()
+       {
+         for (auto &song : album.songs)
+         {
+-          if (m_bStop)
++          if (IsStopping())
+             break;
+           for (const auto &artistCredit : song.artistCredits)
+           {
+-            if (m_bStop)
++            if (IsStopping())
+               break;
+ 
+             CMusicArtistInfo musicArtistInfo;
+@@ -1282,7 +1304,7 @@ void MUSIC_INFO::CMusicInfoScanner::RetrieveLocalArt()
+   for (auto albumId : m_albumsAdded)
+   {
+     count++;
+-    if (m_bStop)
++    if (IsStopping())
+       break;
+     CAlbum album;
+     m_musicDatabase.GetAlbum(albumId, album, false);
+@@ -1326,7 +1348,7 @@ void MUSIC_INFO::CMusicInfoScanner::RetrieveLocalArt()
+     */
+     for (auto artistCredit = album.artistCredits.begin(); artistCredit != album.artistCredits.end(); ++artistCredit)
+     {
+-      if (m_bStop)
++      if (IsStopping())
+         break;
+       int idArtist = artistCredit->GetArtistId();
+       if (!artistsArtDone.contains(idArtist))
+@@ -1603,6 +1625,9 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
+   InfoType result = InfoType::NONE;
+   CNfoFile nfoReader;
+   existsNFO = CFileUtils::Exists(strNfo);
++  // Hades: it may have one, so nothing is looked up in its place
++  if (CWaitForServer::GaveUp())
++    return InfoRet::CANCELLED;
+   // When on GUI ask user if they want to ignore nfo and refresh from Internet
+   if (existsNFO && pDialog && CGUIDialogYesNo::ShowAndGetInput(10523, 20446))
+   {
+@@ -1647,7 +1672,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
+ 
+     while (!scraper.Completed())
+     {
+-      if (m_bStop)
++      if (IsStopping())
+       {
+         scraper.Cancel();
+         return InfoRet::CANCELLED;
+@@ -1796,7 +1821,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
+   scraper.LoadAlbumInfo(iSelectedAlbum);
+   while (!scraper.Completed())
+   {
+-    if (m_bStop)
++    if (IsStopping())
+     {
+       scraper.Cancel();
+       return InfoRet::CANCELLED;
+@@ -1891,6 +1916,9 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadArtistInfo(
+     else
+       CLog::Log(LOGDEBUG, "{} not have path, nfo file not possible", artist.strArtist);
+   }
++  // Hades: as for an album
++  if (CWaitForServer::GaveUp())
++    return InfoRet::CANCELLED;
+ 
+   // When on GUI ask user if they want to ignore nfo and refresh from Internet
+   if (existsNFO && pDialog && CGUIDialogYesNo::ShowAndGetInput(21891, 20446))
+@@ -1929,7 +1957,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadArtistInfo(
+ 
+     while (!scraper.Completed())
+     {
+-      if (m_bStop)
++      if (IsStopping())
+       {
+         scraper.Cancel();
+         return InfoRet::CANCELLED;
+@@ -2030,7 +2058,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadArtistInfo(
+   scraper.LoadArtistInfo(iSelectedArtist, artist.strArtist);
+   while (!scraper.Completed())
+   {
+-    if (m_bStop)
++    if (IsStopping())
+     {
+       scraper.Cancel();
+       return InfoRet::CANCELLED;
+@@ -2455,7 +2483,7 @@ int CMusicInfoScanner::CountFilesRecursively(const std::string& strPath, int dep
+                            CServiceBroker::GetFileExtensionProvider().GetMusicExtensions(),
+                            DIR_FLAG_NO_FILE_DIRS);
+ 
+-  if (m_bStop)
++  if (IsStopping())
+     return 0;
+ 
+   // true for recursive counting
+diff --git a/xbmc/music/infoscanner/MusicInfoScanner.h b/xbmc/music/infoscanner/MusicInfoScanner.h
+index 07ed8a1c75860adc00b941629695741474950fb9..ee7d35fbdc70ade294e70b68dc49f638e8807b8a 100644
+--- a/xbmc/music/infoscanner/MusicInfoScanner.h
++++ b/xbmc/music/infoscanner/MusicInfoScanner.h
+@@ -289,8 +289,15 @@ protected:
+ 
+   int m_currentItem;
+   int m_itemCount;
++  /*!
++   \brief Hades: whether the scan is to stop, also as it gave up on a server that doesn't answer, in
++   whose folders everything would look as if it had gone.
++   */
++  bool IsStopping();
++
+   //! Sticky - never reset, so a scanner instance is good for one scan only
+   std::atomic<bool> m_bStop{false};
++  bool m_unanswered{false}; //!< Hades: whether it stops as a server doesn't answer
+   bool m_needsCleanup = false;
+   int m_scanType = 0; // 0 - load from files, 1 - albums, 2 - artists
+   int m_idSourcePath;
+diff --git a/xbmc/music/jobs/MusicLibraryJob.cpp b/xbmc/music/jobs/MusicLibraryJob.cpp
+index 281d7f979985d0520e74364ecf031c30c9ba6d47..412f8b2f011e764d96f80160d36e77a02bd8aedc 100644
+--- a/xbmc/music/jobs/MusicLibraryJob.cpp
++++ b/xbmc/music/jobs/MusicLibraryJob.cpp
+@@ -8,8 +8,14 @@
+ 
+ #include "MusicLibraryJob.h"
+ 
++#include "ServiceBroker.h"
++#include "filesystem/WaitForServer.h"
++#include "jobs/JobManager.h"
+ #include "music/MusicDatabase.h"
+ 
++#include <chrono>
++#include <optional>
++
+ CMusicLibraryJob::CMusicLibraryJob() = default;
+ 
+ CMusicLibraryJob::~CMusicLibraryJob() = default;
+@@ -20,5 +26,13 @@ bool CMusicLibraryJob::DoWork()
+   if (!db.Open())
+     return false;
+ 
++  // Hades: a server that stops answering is waited for, for as long as it may take to start again,
++  // unless that would hold the thread of the GUI. A job inside another shares its wait.
++  using namespace std::chrono_literals;
++  std::optional<XFILE::CWaitForServer> wait;
++  if (!XFILE::CWaitForServer::Current())
++    wait.emplace([this] { return WasCancelled() || !CServiceBroker::GetJobManager()->IsRunning(); },
++                 IsManaged() ? 5min : 0min);
++
+   return Work(db);
+ }
+diff --git a/xbmc/music/jobs/MusicLibraryJob.h b/xbmc/music/jobs/MusicLibraryJob.h
+index 7a1cc0b9374539a49491e497b6298a428b165daf..d031ea010e298ed9fc6784a7d064b28d8a3a497f 100644
+--- a/xbmc/music/jobs/MusicLibraryJob.h
++++ b/xbmc/music/jobs/MusicLibraryJob.h
+@@ -39,6 +39,11 @@ public:
+ protected:
+   CMusicLibraryJob();
+ 
++  /*!
++   \brief Hades: whether Cancel() was called.
++   */
++  virtual bool WasCancelled() const { return false; }
++
+   /*!
+    \brief Worker method to be implemented by an actual implementation.
+ 
+diff --git a/xbmc/music/jobs/MusicLibraryScanningJob.h b/xbmc/music/jobs/MusicLibraryScanningJob.h
+index 87e7cd1c10fcc3878ceb30962e1aa3d5aaf02a77..63e3dd1b2be58523864edafa816a4c005318fb97 100644
+--- a/xbmc/music/jobs/MusicLibraryScanningJob.h
++++ b/xbmc/music/jobs/MusicLibraryScanningJob.h
+@@ -44,6 +44,7 @@ public:
+ protected:
+   // implementation of CMusicLibraryJob
+   bool Work(CMusicDatabase &db) override;
++  bool WasCancelled() const override { return m_cancelled; }
+ 
+ private:
+   MUSIC_INFO::CMusicInfoScanner m_scanner;
+diff --git a/xbmc/music/test/TestMusicDatabase.cpp b/xbmc/music/test/TestMusicDatabase.cpp
+index 44a2a03a0972b5ebdefc1c04fc6f30f75998db11..4bdab7c07ff534f4c564372ad9905347da1a5e10 100644
+--- a/xbmc/music/test/TestMusicDatabase.cpp
++++ b/xbmc/music/test/TestMusicDatabase.cpp
+@@ -8,12 +8,18 @@
+ 
+ #include "FileItem.h"
+ #include "FileItemList.h"
++#include "ServiceBroker.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "filesystem/WaitForServer.h"
++#include "interfaces/AnnouncementManager.h"
+ #include "music/MusicDatabase.h"
+ #include "music/Song.h"
+ #include "settings/AdvancedSettings.h"
+ 
++#include <chrono>
++#include <memory>
++
+ #include <gtest/gtest.h>
+ 
+ namespace
+@@ -25,6 +31,11 @@ class TestMusicDatabase : public testing::Test
+ protected:
+   void SetUp() override
+   {
++    // A clean announces itself, which the test process has nothing for
++    m_previousAnnouncementManager = CServiceBroker::GetAnnouncementManager();
++    CServiceBroker::RegisterAnnouncementManager(
++        std::make_shared<ANNOUNCEMENT::CAnnouncementManager>());
++
+     m_settings.type = "sqlite3";
+     m_settings.host = CSpecialProtocol::TranslatePath("special://temp/");
+     ASSERT_EQ(CDatabase::ConnectionState::STATE_CONNECTED, m_db.Connect(DB_NAME, m_settings, true));
+@@ -34,6 +45,9 @@ protected:
+   {
+     m_db.Close();
+     XFILE::CFile::Delete(m_settings.host + DB_NAME + ".db");
++    CServiceBroker::UnregisterAnnouncementManager();
++    if (m_previousAnnouncementManager)
++      CServiceBroker::RegisterAnnouncementManager(m_previousAnnouncementManager);
+   }
+ 
+   void ExpectNoScratchTables()
+@@ -42,6 +56,7 @@ protected:
+                                        "AND name IN ('tempDisco', 'tempAlbum')"));
+   }
+ 
++  std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> m_previousAnnouncementManager;
+   DatabaseSettings m_settings;
+   CMusicDatabase m_db;
+ };
+@@ -107,6 +122,36 @@ TEST_F(TestMusicDatabase, GetSongByFileNameTellsCueSheetTracksApartByTheirStartO
+   EXPECT_EQ(songFor("/music/song.flac", STARTOFFSET_RESUME), 3);
+ }
+ 
++// A song on a server that doesn't answer looks as this one does, which isn't there
++TEST_F(TestMusicDatabase, ACleanRemovesNothingOnceAServerDoesntAnswer)
++{
++  const std::string folder{m_settings.host + "TestMusicDatabase none/"};
++  ASSERT_TRUE(m_db.ExecuteQuery(m_db.PrepareSQL(
++      "INSERT INTO path (idPath, strPath, strHash) VALUES (1, '%s', 'hash')", folder.c_str())));
++  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO album (idAlbum, strAlbum) VALUES (1, 'Album')"));
++  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO song (idSong, idAlbum, idPath, strTitle, strFileName) "
++                                "VALUES (1, 1, 1, 'Song', 'song.flac')"));
++  const auto songs = [this] { return m_db.GetSingleValue("SELECT COUNT(*) FROM song"); };
++
++  {
++    XFILE::CWaitForServer job({}, std::chrono::milliseconds{0});
++    ASSERT_FALSE(job.TryAgain(XFILE::CWaitForServer::Clock::now()));
++    EXPECT_EQ(ERROR_CANCEL, m_db.Cleanup());
++    // nor is a folder taken for read
++    EXPECT_FALSE(m_db.SetPathHash(folder, "other"));
++  }
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ("1", songs());
++  // what it drops for as long as it runs is there again
++  EXPECT_EQ("2", m_db.GetSingleValue("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND "
++                                     "name IN ('tgrDeleteSongArtist', 'tgrDeleteAlbumArtist')"));
++  EXPECT_EQ("hash", m_db.GetSingleValue("SELECT strHash FROM path WHERE idPath = 1"));
++
++  EXPECT_EQ(ERROR_OK, m_db.Cleanup());
++  EXPECT_EQ("0", songs());
++}
++
+ TEST_F(TestMusicDatabase, CommitTransactionSucceedsWithoutAGUI)
+ {
+   // The test process has no GUI, so there are no library info booleans to refresh
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 7d482bf30ba932791790b30ac6393ff63b81aee5..1ac2a99294b634ceb126fcdee6f54968a5301eed 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -35,6 +35,7 @@
+ #include "filesystem/PluginDirectory.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "filesystem/StackDirectory.h"
++#include "filesystem/WaitForServer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+@@ -857,6 +858,10 @@ bool CVideoDatabase::SetPathHash(const std::string &path, const std::string &has
+     if (nullptr == m_pDS)
+       return false;
+ 
++    // Hades: what it stands for wasn't all read, and the next scan has to read the folder again
++    if (XFILE::CWaitForServer::GaveUp())
++      return false;
++
+     int idPath = AddPath(path);
+     if (idPath < 0) return false;
+ 
+@@ -11483,6 +11488,21 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+ 
+     BeginTransaction();
+ 
++    // Hades: a server didn't answer, so what wasn't found may be there: all of it stays
++    const auto unanswered = [this, progress]
++    {
++      if (!XFILE::CWaitForServer::GaveUp())
++        return false;
++      CLog::Log(LOGWARNING, "Cleaning videodatabase: a server doesn't answer, nothing is removed");
++      if (progress)
++        progress->Close();
++      m_pDS2->close();
++      RollbackTransaction();
++      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
++                                                         "OnCleanFinished");
++      return true;
++    };
++
+     // find all the files
+     std::string sql = "SELECT files.idFile, files.strFileName, path.strPath FROM files "
+                       "INNER JOIN path ON path.idPath=files.idPath";
+@@ -11601,6 +11621,9 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+         else if (handle)
+           handle->SetPercentage(current * 100 / (float)total);
+ 
++        if (unanswered())
++          return;
++
+         m_pDS2->next();
+         current++;
+       }
+@@ -12141,6 +12164,9 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+                              "AND id NOT IN (SELECT idType FROM videoversion)",
+                              VideoAssetType::EXTRA, VideoAssetTypeOwner::SYSTEM));
+ 
++      if (unanswered())
++        return;
++
+       CommitTransaction();
+ 
+       if (handle)
+@@ -12321,6 +12347,9 @@ std::vector<int> CVideoDatabase::CleanMediaType(const std::string &mediaType, co
+                 sourcePathsExist.emplace(sourcePathID, CDirectory::Exists(sourcePath, false)).first;
+           sourcePathNotExists = !exists->second;
+         }
++        // Hades: there is nothing to ask about, as CleanDatabase() removes nothing now
++        if (XFILE::CWaitForServer::GaveUp())
++          break;
+         // if the parent path exists, the file will be deleted without asking
+         // if the parent path doesn't exist or does not belong to a valid media source,
+         // ask the user whether to remove all items it contained
+diff --git a/xbmc/video/VideoInfoScanner.cpp b/xbmc/video/VideoInfoScanner.cpp
+index 0b2d013ea1df3925622d9917fc92183e517afdc1..2d10678349259339178ba13eb9414848eac53e03 100644
+--- a/xbmc/video/VideoInfoScanner.cpp
++++ b/xbmc/video/VideoInfoScanner.cpp
+@@ -30,6 +30,7 @@
+ #include "filesystem/MultiPathDirectory.h"
+ #include "filesystem/PluginDirectory.h"
+ #include "filesystem/StackDirectory.h"
++#include "filesystem/WaitForServer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIUtils.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -232,7 +233,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+          * occurs.
+          */
+         std::string directory = *m_pathsToScan.begin();
+-        if (m_bStop)
++        if (IsStopping())
+         {
+           bCancelled = true;
+         }
+@@ -286,7 +287,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         }
+       }
+ 
+-      if (!bCancelled)
++      if (!bCancelled && !IsStopping())
+       {
+         // An empty set cleans the whole library, which a scan of part of it must not do
+         if (m_bClean && !(m_scanSubtree && m_pathsToClean.empty()))
+@@ -365,6 +366,16 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     Process();
+   }
+ 
++  bool CVideoInfoScanner::IsStopping()
++  {
++    if (!m_bStop && CWaitForServer::GaveUp())
++    {
++      CLog::Log(LOGWARNING, "VideoInfoScanner: a server doesn't answer, so the scan ends here");
++      m_bStop = true;
++    }
++    return m_bStop;
++  }
++
+   void CVideoInfoScanner::Stop()
+   {
+     if (m_bCanInterrupt)
+@@ -462,6 +473,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       { // need to fetch the folder
+         CDirectory::GetDirectory(strDirectory, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
+                                  DIR_FLAG_DEFAULTS);
++        if (IsStopping())
++          return std::make_pair(ScanComplete::Stopped, ContentFound::None);
+         NoteListed(items);
+ 
+         // mark subfolders whose stored fast hash matches the listing mtime digest;
+@@ -570,6 +583,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       {
+         CDirectory::GetDirectory(strDirectory, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
+                                  DIR_FLAG_DEFAULTS);
++        if (IsStopping())
++          return std::make_pair(ScanComplete::Stopped, ContentFound::None);
+         NoteListed(items);
+         items.SetPath(strDirectory);
+ 
+@@ -680,7 +695,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       lookupFailed = m_failedLookups != failedLookups;
+       if (foundSomething)
+       {
+-        if (!m_bStop && (content == ContentType::MOVIES || content == ContentType::MUSICVIDEOS))
++        if (!IsStopping() && (content == ContentType::MOVIES || content == ContentType::MUSICVIDEOS))
+         {
+           if (m_bClean)
+             AddPathToClean(strDirectory);
+@@ -742,7 +757,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     {
+       CFileItemPtr pItem = items[i];
+ 
+-      if (m_bStop)
++      if (IsStopping())
+         break;
+ 
+       // add video extras to library. An extras folder holds no movie of its own, so it is never
+@@ -839,7 +854,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+         // If this subdirectory is an archive and content was found inside it,
+         // store the hash for the physical parent directory instead of the archive (eg. rar://) path.
+         // This ensures change detection works correctly on the real filesystem path.
+-        else if (!foundSomething && !m_bStop &&
++        else if (!foundSomething && !IsStopping() &&
+                  foundContentOnRecursion == ContentFound::NewContentFound &&
+                  (content == ContentType::MOVIES || content == ContentType::MUSICVIDEOS) &&
+                  URIUtils::IsArchive(CURL(pItem->GetPath())))
+@@ -853,7 +868,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+ 
+     for (const std::string& extrasFolder : extrasFolders)
+     {
+-      if (m_bStop)
++      if (IsStopping())
+         break;
+ 
+       const int dbId{m_database.GetMovieIdInFolder(strDirectory, extrasFolder)};
+@@ -876,7 +891,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     // Content found directly or in an archive subfolder is recorded by the hash of the physical
+     // directory, rather than of the archive's (eg. rar://) virtual path, once every lookup of it
+     // has been made
+-    if (!bSkip && !m_bStop && !lookupFailed && (foundSomething || foundSomethingInArchive) &&
++    if (!bSkip && !IsStopping() && !lookupFailed && (foundSomething || foundSomethingInArchive) &&
+         (content == ContentType::MOVIES || content == ContentType::MUSICVIDEOS) &&
+         !URIUtils::IsArchive(CURL(strDirectory)))
+     {
+@@ -888,7 +903,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+                    CURL::GetRedacted(strDirectory));
+     }
+ 
+-    return std::make_pair(m_bStop ? ScanComplete::Stopped : ScanComplete::Completed,
++    return std::make_pair(IsStopping() ? ScanComplete::Stopped : ScanComplete::Completed,
+                           foundSomething || foundSomethingInArchive ? ContentFound::NewContentFound
+                                                                     : ContentFound::None);
+   }
+@@ -1208,6 +1223,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     std::unique_ptr<IVideoInfoTagLoader> loader;
+     if (useLocal)
+       std::tie(result, loader) = ReadInfoTag(*pItem, info2, bDirNames, true);
++    // Hades: it may have one, so nothing is looked up in its place
++    if (CWaitForServer::GaveUp())
++      return InfoRet::CANCELLED;
+ 
+     if (result == InfoType::FULL && (idTvShow < 0 || refreshShowInfoOnly))
+     {
+@@ -1804,6 +1822,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     CFileItem item{*pItem};
+     if (useLocal)
+       std::tie(result, loader) = ReadInfoTag(item, info2, bDirNames, true);
++    // Hades: it may have one, so nothing is looked up in its place
++    if (CWaitForServer::GaveUp())
++      return InfoRet::CANCELLED;
+     if (result == InfoType::FULL)
+     {
+       // Add the movie entry
+@@ -2113,6 +2134,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     std::unique_ptr<IVideoInfoTagLoader> loader;
+     if (useLocal)
+       std::tie(result, loader) = ReadInfoTag(*pItem, info2, bDirNames, true);
++    // Hades: it may have one, so nothing is looked up in its place
++    if (CWaitForServer::GaveUp())
++      return InfoRet::CANCELLED;
+     if (result == InfoType::FULL)
+     {
+       pItem->SetProperty("from_nfo", true);
+@@ -2184,7 +2208,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+                                                                    CGUIDialogProgress* progress,
+                                                                    bool alreadyHasArt /* = false */)
+   {
+-    if (m_bStop || (progress && progress->IsCanceled()))
++    if (IsStopping() || (progress && progress->IsCanceled()))
+       return InfoRet::CANCELLED;
+ 
+     CVideoInfoTag showInfo;
+@@ -2611,6 +2635,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       m_art.GetArtwork(pItem, content, videoFolder, useLocal && !pItem->IsPlugin(),
+                        showInfo ? URIUtils::AddFileToFolder(showInfo->m_strPath, ".actors") : "",
+                        useRemoteArt);
++    // Hades: not without what the server may have for it; the next scan adds it
++    if (CWaitForServer::GaveUp())
++      return -1;
+ 
+     // ensure the art map isn't completely empty by specifying an empty thumb
+     KODI::ART::Artwork art = pItem->GetArt();
+@@ -3085,7 +3112,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       if (m_handle)
+         m_handle->SetPercentage(100.f*iCurr++/iMax);
+ 
+-      if ((pDlgProgress && pDlgProgress->IsCanceled()) || m_bStop)
++      if ((pDlgProgress && pDlgProgress->IsCanceled()) || IsStopping())
+         return InfoRet::CANCELLED;
+ 
+       const int listed{m_database.GetEpisodeId(file->strPath, file->iEpisode, file->iSeason)};
+@@ -3121,6 +3148,9 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       std::unique_ptr<IVideoInfoTagLoader> loader;
+       if (useLocal)
+         std::tie(result, loader) = ReadInfoTag(item, info, false, false);
++      // Hades: it may have one, so nothing is looked up in its place
++      if (CWaitForServer::GaveUp())
++        return InfoRet::CANCELLED;
+       if (result == InfoType::FULL)
+       {
+         item.SetProperty("from_nfo", true);
+@@ -3492,7 +3522,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+       progress->Progress();
+       return progress->IsCanceled();
+     }
+-    return m_bStop;
++    return IsStopping();
+   }
+ 
+   int CVideoInfoScanner::FindVideo(const std::string &title, int year, const ScraperPtr &scraper, CScraperUrl &url, CGUIDialogProgress *progress)
+@@ -3502,7 +3532,7 @@ CVideoInfoScanner::~CVideoInfoScanner()
+     int returncode = imdb.FindMovie(title, year, movielist, progress);
+     // An error the scraper reported ends an interactive lookup, but a scan only stops for it when
+     // the user chooses to - as it does for any other failed lookup
+-    if (returncode <= 0 && (m_bStop || (returncode < 0 && progress) || !DownloadFailed(progress)))
++    if (returncode <= 0 && (IsStopping() || (returncode < 0 && progress) || !DownloadFailed(progress)))
+     { // scraper reported an error, or we had an error and user wants to cancel the scan
+       m_bStop = true;
+       return -1; // cancelled
+diff --git a/xbmc/video/VideoInfoScanner.h b/xbmc/video/VideoInfoScanner.h
+index d3dfade19747f32e09a82a33c49697e86aa988b2..ae7d5c46958a8280ff2edc4eab4814d808168941 100644
+--- a/xbmc/video/VideoInfoScanner.h
++++ b/xbmc/video/VideoInfoScanner.h
+@@ -401,6 +401,12 @@ typedef struct SScanSettings
+     std::pair<InfoType, std::unique_ptr<IVideoInfoTagLoader>> ReadInfoTag(
+         CFileItem& item, const ADDON::ScraperPtr& scraper, bool lookInFolder, bool resetTag);
+ 
++    /*!
++     \brief Hades: whether the scan is to stop, also as it gave up on a server that doesn't answer, in
++     whose folders everything would look as if it had gone.
++     */
++    bool IsStopping();
++
+     //! Sticky - never reset, so a scanner instance is good for one scan only
+     std::atomic<bool> m_bStop{false};
+     bool m_scanAll;
+diff --git a/xbmc/video/jobs/VideoLibraryJob.cpp b/xbmc/video/jobs/VideoLibraryJob.cpp
+index efbbdb4e61110c5eed4e76e7c88414c0502734d7..df0c4e0e11bf802da7ffb877a35220dc84e8c506 100644
+--- a/xbmc/video/jobs/VideoLibraryJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryJob.cpp
+@@ -8,8 +8,14 @@
+ 
+ #include "VideoLibraryJob.h"
+ 
++#include "ServiceBroker.h"
++#include "filesystem/WaitForServer.h"
++#include "jobs/JobManager.h"
+ #include "video/VideoDatabase.h"
+ 
++#include <chrono>
++#include <optional>
++
+ CVideoLibraryJob::CVideoLibraryJob() = default;
+ 
+ CVideoLibraryJob::~CVideoLibraryJob() = default;
+@@ -20,5 +26,13 @@ bool CVideoLibraryJob::DoWork()
+   if (!db.Open())
+     return false;
+ 
++  // Hades: a server that stops answering is waited for, for as long as it may take to start again,
++  // unless that would hold the thread of the GUI. A job inside another shares its wait.
++  using namespace std::chrono_literals;
++  std::optional<XFILE::CWaitForServer> wait;
++  if (!XFILE::CWaitForServer::Current())
++    wait.emplace([this] { return WasCancelled() || !CServiceBroker::GetJobManager()->IsRunning(); },
++                 IsManaged() ? 5min : 0min);
++
+   return Work(db);
+ }
+diff --git a/xbmc/video/jobs/VideoLibraryJob.h b/xbmc/video/jobs/VideoLibraryJob.h
+index 25c000b4d45c104c695215ae3e1de3d0907d5053..d310ee8b493384935e2a71cf65ae3a01db8bda23 100644
+--- a/xbmc/video/jobs/VideoLibraryJob.h
++++ b/xbmc/video/jobs/VideoLibraryJob.h
+@@ -40,6 +40,11 @@ public:
+ protected:
+   CVideoLibraryJob();
+ 
++  /*!
++   \brief Hades: whether Cancel() was called.
++   */
++  virtual bool WasCancelled() const { return false; }
++
+   /*!
+    \brief Worker method to be implemented by an actual implementation.
+ 
+diff --git a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+index e89704f9af5163e238d655f42f30a8766293ab22..50d9f415ddcd8d7057a12f239434e6415895bd43 100644
+--- a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+@@ -22,6 +22,7 @@
+ #include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/PluginDirectory.h"
+ #include "filesystem/StackDirectory.h"
++#include "filesystem/WaitForServer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -412,6 +413,13 @@ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+                 result < NFO_RESULTS.size() ? NFO_RESULTS[result] : "?",
+                 CURL::GetRedacted(m_item->GetPath()));
+ 
++      // Hades: there may be an NFO, so nothing is looked up in its place
++      if (XFILE::CWaitForServer::GaveUp())
++      {
++        failure = true;
++        break;
++      }
++
+       // if there's no NFO remember it in case we have to refresh again
+       if (nfoResult == CInfoScanner::InfoType::ERROR_NFO)
+         ignoreNfo = true;
+diff --git a/xbmc/video/jobs/VideoLibraryRefreshingSourceJob.h b/xbmc/video/jobs/VideoLibraryRefreshingSourceJob.h
+index 0fa94261edcfcee4c68a710db9810ec7f7bda171..68bf6510ca0590a31454ea224ae9d52734482989 100644
+--- a/xbmc/video/jobs/VideoLibraryRefreshingSourceJob.h
++++ b/xbmc/video/jobs/VideoLibraryRefreshingSourceJob.h
+@@ -42,6 +42,7 @@ public:
+ protected:
+   // implementation of CVideoLibraryJob
+   bool Work(CVideoDatabase& db) override;
++  bool WasCancelled() const override { return m_cancelled; }
+ 
+ private:
+   std::string m_sourcePath;
+diff --git a/xbmc/video/jobs/VideoLibraryScanningJob.h b/xbmc/video/jobs/VideoLibraryScanningJob.h
+index 79a01956b95901dd4ca5b5154379a4d33a69310c..28440726ef256dcf8c241a8618acc4df10dea64d 100644
+--- a/xbmc/video/jobs/VideoLibraryScanningJob.h
++++ b/xbmc/video/jobs/VideoLibraryScanningJob.h
+@@ -46,6 +46,7 @@ public:
+ protected:
+   // implementation of CVideoLibraryJob
+   bool Work(CVideoDatabase &db) override;
++  bool WasCancelled() const override { return m_cancelled; }
+ 
+ private:
+   KODI::VIDEO::CVideoInfoScanner m_scanner;
+diff --git a/xbmc/video/test/TestVideoDatabase.cpp b/xbmc/video/test/TestVideoDatabase.cpp
+index cc94e874b50f7301d96035b26f394ba0a50e78bc..e8c2b4f0eb7b6eabd4cfbdda417dbcfb84358bdf 100644
+--- a/xbmc/video/test/TestVideoDatabase.cpp
++++ b/xbmc/video/test/TestVideoDatabase.cpp
+@@ -22,6 +22,7 @@
+ #include "filesystem/File.h"
+ #include "filesystem/MultiPathDirectory.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "filesystem/WaitForServer.h"
+ #ifdef HAVE_LIBBLURAY
+ #include "filesystem/bluray/StreamParser.h"
+ #endif
+@@ -52,6 +53,7 @@
+ #include "video/VideoUtils.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <filesystem>
+ #include <memory>
+ #include <set>
+@@ -1354,6 +1356,40 @@ TEST_F(TestVideoDatabaseClean, RemovesTheExtrasOfAMovieThatHasGone)
+                    m_db.PrepareSQL("SELECT COUNT(*) FROM files WHERE idFile=%i", idExtra)));
+ }
+ 
++// Files on a server that doesn't answer look as these do, which are gone
++TEST_F(TestVideoDatabaseClean, RemovesNothingOnceAServerDoesntAnswer)
++{
++  const std::string movies{Folder(m_root, "movies")};
++  AddSource(movies, "movies");
++  const std::string film{Folder(movies, "Film (2010)")};
++  const std::string gone{File(film, "Film (2010).mkv")};
++  const int idMovie{AddMovie(gone)};
++  ASSERT_GT(idMovie, 0);
++  const int idFile{m_db.GetFileIdByMovie(idMovie)};
++  const int idExtra{AddAsset(idMovie, File(film, "Trailer.mkv"), VideoAssetType::EXTRA)};
++  ASSERT_GT(idExtra, 0);
++  ASSERT_TRUE(m_db.SetPathHash(film, "hash"));
++  ASSERT_TRUE(XFILE::CDirectory::RemoveRecursive(film));
++
++  {
++    XFILE::CWaitForServer job({}, std::chrono::milliseconds{0});
++    ASSERT_FALSE(job.TryAgain(XFILE::CWaitForServer::Clock::now()));
++    Clean();
++    // nor is a folder taken for read
++    EXPECT_FALSE(m_db.SetPathHash(film, "other"));
++  }
++
++  EXPECT_FALSE(m_db.InTransaction());
++  EXPECT_EQ(idFile, m_db.GetFileIdByMovie(idMovie));
++  EXPECT_EQ(1, m_db.GetSingleValueInt(
++                   m_db.PrepareSQL("SELECT COUNT(*) FROM files WHERE idFile=%i", idExtra)));
++  EXPECT_EQ("hash", PathHash(film));
++
++  Clean();
++
++  EXPECT_EQ(-1, m_db.GetFileIdByMovie(idMovie));
++}
++
+ TEST_F(TestVideoDatabaseClean, ClearsTheHashOfEveryFolderFilesWentFrom)
+ {
+   const std::string movies{Folder(m_root, "movies")};
+diff --git a/xbmc/video/test/TestVideoInfoScanner.cpp b/xbmc/video/test/TestVideoInfoScanner.cpp
+index 8c1185aeb73cae83a964b091883f8a9d7dde496a..b472d69dcf76313d563ae793168cee1793a24b52 100644
+--- a/xbmc/video/test/TestVideoInfoScanner.cpp
++++ b/xbmc/video/test/TestVideoInfoScanner.cpp
+@@ -23,8 +23,11 @@
+ #include "events/EventLog.h"
+ #include "filesystem/BlurayDiscCache.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "filesystem/WaitForServer.h"
++#include "filesystem/bluray/PlaylistStructure.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "jobs/JobManager.h"
+ #include "resources/LocalizeStrings.h"
+@@ -946,6 +949,62 @@ TEST_F(TestVideoInfoScanner, AMovieDeletedIsCleanedOnUpdate)
+   EXPECT_EQ(0, CountMovies());
+ }
+ 
++// What isn't found on a server that doesn't answer may be there, so the scan stops there, and the
++// next one reads the folder again
++TEST_F(TestVideoInfoScanner, AScanEndsOnceAServerDoesntAnswer)
++{
++  const std::string first{Folder(m_root, "First (2010)")};
++  const std::string gone{FolderMovie(first, "First (2010).mkv")};
++  Scan();
++  ASSERT_EQ(1, CountMovies());
++  ASSERT_TRUE(XFILE::CFile::Delete(gone));
++  Touch(first);
++  const std::string second{Folder(m_root, "Second (2011)")};
++  const std::string added{FolderMovie(second, "Second (2011).mkv")};
++  Touch(m_root);
++
++  {
++    XFILE::CWaitForServer job({}, std::chrono::milliseconds{0});
++    ASSERT_FALSE(job.TryAgain(XFILE::CWaitForServer::Clock::now()));
++    Scan(false, true);
++  }
++
++  EXPECT_GT(m_db.GetMovieId(gone), 0);
++  EXPECT_LT(m_db.GetMovieId(added), 0);
++  std::string hash;
++  EXPECT_FALSE(m_db.GetPathHash(second, hash) && !hash.empty());
++
++  Scan(false, true);
++
++  EXPECT_LT(m_db.GetMovieId(gone), 0);
++  EXPECT_GT(m_db.GetMovieId(added), 0);
++}
++
++// Its nfo may be there too, so nothing is looked up online in its place
++TEST_F(TestVideoInfoScanner, ARefreshLeavesTheMovieOnceAServerDoesntAnswer)
++{
++  UseTestScraper(ADDON::AddonType::SCRAPER_MOVIES);
++  InstallTestScraper();
++  FilmFound();
++  const std::string film{File(Folder(m_root, "Film (2010)"), "Film.mkv")};
++  const int movie{AddFilm(film)};
++  ASSERT_GT(movie, 0);
++  ASSERT_TRUE(m_db.ExecuteQuery("UPDATE movie SET c00='Mine'"));
++  CVideoInfoTag listed;
++  ASSERT_TRUE(m_db.GetMovieInfo(film, listed));
++
++  {
++    XFILE::CWaitForServer job({}, std::chrono::milliseconds{0});
++    ASSERT_FALSE(job.TryAgain(XFILE::CWaitForServer::Clock::now()));
++    Refresh(listed);
++  }
++
++  EXPECT_EQ("Mine", m_db.GetMovieTitle(movie));
++
++  EXPECT_TRUE(Refresh(listed));
++  EXPECT_EQ("Film", m_db.GetMovieTitle(m_db.GetMovieId(film)));
++}
++
+ TEST_F(TestVideoInfoScanner, AFileStackIsOneMovie)
+ {
+   const std::string folder{Folder(m_root, "Film (2010)")};

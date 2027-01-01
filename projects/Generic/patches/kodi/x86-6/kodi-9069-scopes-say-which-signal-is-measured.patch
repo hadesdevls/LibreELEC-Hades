@@ -1,0 +1,1777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:23:49 +0000
+Subject: [PATCH] Scopes: say which signal is measured
+
+With the menus in Dolby Vision, the analyzer never found the picture of
+an SDR video and went on waiting for it. It is now measured as it goes
+out, before the interface is drawn over it. The analyzer names the
+output and the reference of its axes.
+
+A reading that the GPU did not finish is left out, a measured black
+stays in the history, and what was read of the film before is gone
+before the first picture of the next. The panel fits the screen at every
+zoom.
+---
+ .../resources/strings.po                      |  54 +--
+ .../VideoRenderers/HadesScopesDraw.h          |   9 +-
+ .../VideoRenderers/HadesScopesGL.cpp          |  29 +-
+ .../VideoRenderers/HadesScopesGL.h            |   3 +-
+ .../VideoRenderers/HadesScopesService.cpp     |  74 +++-
+ .../VideoRenderers/HadesScopesService.h       |   7 +
+ .../VideoRenderers/RenderManager.cpp          |  10 +-
+ xbmc/dialogs/GUIDialogHadesScopes.cpp         | 376 +++++++++++++-----
+ xbmc/dialogs/GUIDialogHadesScopes.h           | 147 ++++++-
+ xbmc/network/hadesweb/WebPicture.cpp          |  40 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  44 +-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 +-
+ 12 files changed, 616 insertions(+), 187 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 3d058d054647de942ca21185e50830529062eb52..0ac0d97553869ef7f5fb5a392fd3f85aee7f8a87 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -31263,7 +31263,7 @@ msgstr ""
+ #. Hades: under the names of the two picture profiles compared, over the video: OK and Back are keys of the remote control
+ #: system/hades/overlays/DialogHadesCompare.xml
+ msgctxt "#65933"
+-msgid "OK: switch · Back: finish"
++msgid "OK: switch    Back: finish"
+ msgstr ""
+ 
+ #. Hades: the end of the comparison of two picture profiles: the video as it was
+@@ -35934,7 +35934,7 @@ msgstr ""
+ #. Hades (3.0): the video analyser: title of #67200
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67205"
+-msgid "The light of this scene"
++msgid "Scene brightness"
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: title of #67201
+@@ -35967,10 +35967,10 @@ msgctxt "#67210"
+ msgid "In the film"
+ msgstr ""
+ 
+-#. Hades (3.0): the video analyser: what a colour of the graphs is: the light that goes to the display
++#. The graph shows the PC video output before any display processing.
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67211"
+-msgid "On your screen"
++msgid "Video output"
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: over a number: the brightest light of the scene
+@@ -35985,10 +35985,10 @@ msgctxt "#67213"
+ msgid "Average"
+ msgstr ""
+ 
+-#. Hades (3.0): the video analyser: beside a line: the brightest light that the display can give
++#. The reference line marks the desired HDR content peak from EDID.
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67214"
+-msgid "Your screen reaches here"
++msgid "Declared HDR peak"
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: how much of the picture is at the brightest that there is. {0}: a number
+@@ -36006,61 +36006,61 @@ msgstr ""
+ #. Hades (3.0): the video analyser: what Hades does with the light. {0}: a light, "170 nits"
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67217"
+-msgid "Hades lowers what is above {0}. The rest goes out as in the film."
++msgid "Hades dims tones above {0}."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: what Hades does with the light: nothing
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67218"
+-msgid "It goes out as in the film."
++msgid "Brightness matches the source."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: what Hades does with the light
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67219"
+-msgid "Hades lowers all of the light."
++msgid "All measured tones are darker in the output."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: what Hades does with the light
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67220"
+-msgid "Hades raises all of the light."
++msgid "All measured tones are brighter in the output."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: what Hades does with the light. {0}: a light, "5 nits"
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67221"
+-msgid "Hades raises what is below {0}. The rest goes out as in the film."
++msgid "Hades brightens tones below {0}."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: what Hades does with the light. {0}: a light, "5 nits"
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67222"
+-msgid "Hades lowers what is below {0}. The rest goes out as in the film."
++msgid "Hades dims tones below {0}."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: what Hades does with the light. {0}: a light, "170 nits"
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67223"
+-msgid "Hades raises what is above {0}. The rest goes out as in the film."
++msgid "Hades brightens tones above {0}."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: what Hades does with the light
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67224"
+-msgid "Hades raises some of the light and lowers some."
++msgid "Hades brightens some tones and dims others."
+ msgstr ""
+ 
+-#. Hades (3.0): the video analyser: native Dolby Vision: the display maps the picture, so only what it is sent is known
++#. The player can show values before the display processes the picture.
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67225"
+-msgid "Dolby Vision: your TV adapts the light. This is the film, as it is sent to it."
++msgid "Light levels before the display processes the picture."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: the light of the film was not measured, only what goes to the display
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67226"
+-msgid "This is the light that goes out. That of the film cannot be measured in this video."
++msgid "Only output brightness is available for this video."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: over the graph of the light of the film by its time, which has only what was seen
+@@ -36078,7 +36078,7 @@ msgstr ""
+ #. Hades (3.0): the video analyser: how much of the picture is dark, in between and bright. {0}, {1}, {2}: numbers
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67229"
+-msgid "Shadows {0} %  ·  Midtones {1} %  ·  Highlights {2} %"
++msgid "Shadows {0} %    Midtones {1} %    Highlights {2} %"
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: where #67229 cuts. {0}, {1}: lights, "5 nits"
+@@ -36102,7 +36102,7 @@ msgstr ""
+ #. Hades (3.0): the video analyser: its keys, for a few seconds after it opens
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67233"
+-msgid "Left, right: view  ·  Up, down: size  ·  OK: mark the limits  ·  Back: close"
++msgid "Left, right: view    Up, down: size    OK: mark the limits    Back: close"
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: beside #67212 and #67213: the same number if the picture profile were not on. {0}: a number
+@@ -36111,10 +36111,10 @@ msgctxt "#67234"
+ msgid "without the profile: {0}"
+ msgstr ""
+ 
+-#. Hades (3.0): the video analyser: on top of the light, where an HDR video goes out untouched and is brighter than what the TV declares. {0} is that light, as "800 nits"
++#. The output follows the film and exceeds the advertised HDR peak. {0} includes the unit, e.g. "800 nits".
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67235"
+-msgid "It goes out as in the film. Your TV adapts by itself what is above {0}."
++msgid "Output follows the film. Highlights exceed the declared peak of {0}."
+ msgstr ""
+ 
+ #. Hades (3.0): the video analyser: before three lights, "120 / 340 / 900 nits": those that 95, 99 and 99.9 % of the picture are below
+@@ -36183,16 +36183,16 @@ msgctxt "#67246"
+ msgid "Always whole"
+ msgstr ""
+ 
+-#. Hades (3.0): the video analyser: on the scale of the light, in nits, where the white of a screen without HDR is (#67211 says its numbers in percent of it)
++#. Reference white for SDR output on a shared scale in nits.
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67247"
+-msgid "100 % of your screen"
++msgid "SDR white (100 %)"
+ msgstr ""
+ 
+-#. Hades (3.0): the video analyser: whose a colour of the graphs is, instead of #67211, where the video is brighter than what the TV declares: what is sent to it, which is not all on it
++#. Alternative to #67211 above the advertised peak. Both refer to the PC output.
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67248"
+-msgid "Sent to your TV"
++msgid "Output signal"
+ msgstr ""
+ 
+ #. Hades (3.0): help of setting "videoplayer.hadesscopes"
+@@ -36204,13 +36204,13 @@ msgstr ""
+ #. Hades (3.0): in the video analyser: only some of the light, here and there, goes down
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67250"
+-msgid "Hades lowers some of the light."
++msgid "Some tones are darker in the output."
+ msgstr ""
+ 
+ #. Hades (3.0): in the video analyser: only some of the light, here and there, goes up
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67251"
+-msgid "Hades raises some of the light."
++msgid "Some tones are brighter in the output."
+ msgstr ""
+ 
+ #. Hades: the explanation of the category "Picture calibration" of the settings of the system (#63706)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+index f74c8512bb3b5c5fa22d3b2912531246e433a22d..078aaae811f0227a73bda4809ba3aefb3966af29 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesDraw.h
+@@ -162,8 +162,7 @@ private:
+   double m_since = -1.0;
+ };
+ 
+-//! How far the display reaches along the scale: its peak or, in SDR, its white, in cd/m2. 0 where it is not on the scale,
+-//! or where nobody but the display knows it
++//! Advertised HDR peak or reference SDR white, in cd/m2. Zero if unknown or off the scale.
+ inline double ReachOf(const Signal& display, double limitNits, const Scale& scale)
+ {
+   if (scale.percent)
+@@ -371,7 +370,7 @@ enum class Told
+   LOWERS_SOME, //!< some of it, here and there
+   LIFTS_SOME,
+   CHANGES, //!< some of it up and some down
+-  BEYOND //!< the same, and more than the display reaches: that it adapts itself
++  BEYOND //!< same light, with highlights above the advertised HDR peak
+ };
+ struct Verdict
+ {
+@@ -1077,10 +1076,10 @@ public:
+   }
+   const std::vector<FilmSecond>& Seconds() const { return m_seconds; }
+   uint64_t Changes() const { return m_changes; }
+-  //! The greatest light of all of it (cd/m2)
++  //! The greatest light measured (cd/m2, -1 if absent). A black frame measures zero.
+   double Peak(bool film) const
+   {
+-    float most = 0.0f;
++    float most = -1.0f;
+     for (const FilmSecond& s : m_seconds)
+       most = std::max(most, film ? s.inPeak : s.outPeak);
+     return static_cast<double>(most);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+index 3e26726079a82b90b79baae911f1a9ff266fad45..9325ed6bc87ea3b73eaf14569c7dd110e3c44933 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp
+@@ -1287,23 +1287,38 @@ bool CEngine::Count(double cpuUs)
+ 
+ bool CEngine::Collect(Pass& pass)
+ {
++  pass.id = 0;
+   if (!m_init)
+     return false;
+-  // the oldest pass in flight whose fence has passed
++  // Take the oldest completed pass. A failed wait gives no permission to map its buffers.
+   Slot* ready = nullptr;
++  bool signaled = false;
+   for (Slot& s : m_slots)
+   {
+     if (!s.pending || (ready && ready->id < s.id))
+       continue;
+-    if (glClientWaitSync(static_cast<GLsync>(s.fence), 0, 0) == GL_TIMEOUT_EXPIRED)
++    const GLenum status = glClientWaitSync(static_cast<GLsync>(s.fence), 0, 0);
++    if (status == GL_TIMEOUT_EXPIRED)
+       continue;
+     ready = &s;
++    signaled = status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
++    if (!signaled)
++      break;
+   }
+   if (!ready)
+     return false;
+   Slot& s = *ready;
+   glDeleteSync(static_cast<GLsync>(s.fence));
+   s.fence = nullptr;
++  s.pending = false;
++  const auto discard = [&pass, &s]()
++  {
++    pass = Pass{};
++    pass.id = s.id;
++    return false;
++  };
++  if (!signaled)
++    return discard();
+   pass.id = s.id;
+   pass.output = s.outputParams;
+   pass.hasInput = s.hasInput;
+@@ -1350,6 +1365,8 @@ bool CEngine::Collect(Pass& pass)
+   bool ok = true;
+   const auto read = [&ok](GLuint buffer, std::vector<uint32_t>& to, size_t words = WORDS)
+   {
++    if (!ok)
++      return;
+     to.resize(words);
+     const size_t bytes = words * sizeof(uint32_t);
+     glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+@@ -1360,7 +1377,8 @@ bool CEngine::Collect(Pass& pass)
+       return;
+     }
+     std::memcpy(to.data(), data, bytes);
+-    glUnmapBuffer(GL_COPY_READ_BUFFER);
++    // GL_FALSE invalidates even bytes already copied. The next pass overwrites the whole range.
++    ok = glUnmapBuffer(GL_COPY_READ_BUFFER) == GL_TRUE;
+   };
+   read(s.output, pass.outputCounts);
+   if (s.hasInput)
+@@ -1380,8 +1398,9 @@ bool CEngine::Collect(Pass& pass)
+       read(s.small[i].buffer, pass.small[i].pixels, static_cast<size_t>(s.smallWidth[i]) * s.smallHeight[i]);
+   }
+   glBindBuffer(GL_COPY_READ_BUFFER, static_cast<GLuint>(previous));
+-  s.pending = false;
+-  return ok;
++  if (!ok)
++    return discard();
++  return true;
+ }
+ 
+ } // namespace HADES_SCOPES
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+index 870674b1cd480b9f787b9c4fd342ddd57a903942..1a7344ab45a23bfbca857b2929353e33f6b26778 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.h
+@@ -166,7 +166,8 @@ public:
+   //! Counts what was taken and ends the pass. \param cpuUs the time that the render thread spent on it before this.
+   //! \return false where nothing was taken, or nothing will come back
+   bool Count(double cpuUs);
+-  //! A pass that has come back, if any
++  //! True for a complete pass. On false, pass.id is zero if nothing is ready, or the ID to discard
++  //! if a fence or readback failed.
+   bool Collect(Pass& pass);
+   //! The GPU lost its time (a disjoint period, which the window system reads for every reader of
+   //! GPU times: CGpuDisjoint): the passes in flight and this frame's come back untimed
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+index 3bd9f770a40283e8b01d4948fe65f32d90ae6534..5321b970deaaecc8ec681ec74c66906f9299f080 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp
+@@ -68,6 +68,7 @@ int64_t NowUs()
+ struct Context
+ {
+   uint64_t serial = 0;
++  uint64_t recovery = 0; //!< Sampled after this many recoveries, even if read back later.
+   bool clippingPending = false;
+   double seconds = -1.0;
+   bool lightAsked = false; //!< the light of each picture is kept, and the curve does not say it
+@@ -176,9 +177,12 @@ public:
+     }
+     m_wake.notify_all();
+   }
+-  std::vector<FilmSecond> FilmSeen(int from)
++  std::vector<FilmSecond> FilmSeen(int from, std::optional<unsigned int> video = {})
+   {
+     std::unique_lock lock(m_mutex);
++    // A new file can be open before its first measured picture reaches this worker.
++    if (video && *video != m_filmOf)
++      return {};
+     const auto& all = m_film.Seconds();
+     return {std::ranges::lower_bound(all, from, {}, &FilmSecond::at), all.end()};
+   }
+@@ -210,12 +214,21 @@ public:
+     unavailable.generation = m_shown.generation + 1;
+     m_shown = std::move(unavailable);
+   }
+-  //! Frames late for more than a second (Cadence::Late()), or no longer: what is shown is said to be
+-  //! from before them, until a pass is drawn
++  uint64_t Recovery() const { return m_recovery.load(std::memory_order_relaxed); }
++
++  //! Recovery permits another measurement. A redraw or delayed readback of an
++  //! earlier pass cannot put its clipping mask back on the moving picture.
+   void Late(bool late)
+   {
+     std::unique_lock lock(m_mutex);
++    if (m_late == late)
++      return;
+     m_late = late;
++    if (!late)
++    {
++      m_recovery.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
+     if (m_afar.shown.late != late)
+     {
+       m_afar.shown.late = late;
+@@ -253,7 +266,8 @@ public:
+     return true;
+   }
+   //! The light of a picture, for those who look at them one by one (CLastPictures)
+-  std::function<void(double seconds, const CurveLight& light)> m_light;
++  std::function<void(double seconds, const CurveLight& light, uint64_t epoch)> m_light;
++  bool CurrentEpoch(uint64_t epoch) const { return epoch == m_epoch.load(std::memory_order_relaxed); }
+   std::atomic<unsigned> m_for{0}; //!< who looks (Holder): what is made is only what one of them needs
+ 
+ private:
+@@ -283,7 +297,7 @@ private:
+       }
+       if (pass)
+       {
+-        Add(*pass);
++        Add(*pass, epoch);
+         m_last = std::move(pass);
+       }
+       if (m_last)
+@@ -292,7 +306,7 @@ private:
+   }
+ 
+   //! What a pass says, once: another view, or another size of it, only draws it again
+-  void Add(const std::pair<Pass, Context>& item)
++  void Add(const std::pair<Pass, Context>& item, uint64_t epoch)
+   {
+     const auto& [p, c] = item;
+     const uint32_t* out = p.outputCounts.data();
+@@ -343,10 +357,10 @@ private:
+                       old->input == c.input && m_last->first.hasInput == p.hasInput;
+     const bool held = same && c.serial != 0 && c.serial == old->serial && !old->clippingPending;
+     if (!same)
+-    {
+       m_scale.Clear();
++    // A new or missing HDR reference invalidates the warning even on a paused frame.
++    if (!same || old->limitNits != c.limitNits)
+       m_verdict.Clear();
+-    }
+     // (another film starts with nothing seen, though its own first pictures are not kept yet)
+     if (c.video != m_filmOf)
+     {
+@@ -372,7 +386,7 @@ private:
+           now.from = s.scale.At(s.scale.Of(c.input, now.from));
+         if (now.told == Told::SAME && c.input.Hdr() == c.output.Hdr())
+           Settle(s.inStats, s.outStats);
+-        // (HDR10 as it comes: what the display does with what it cannot show is its own)
++        // Compare the output with the advertised HDR peak, independently of display processing.
+         if (now.told == Told::SAME && c.output.Hdr() && c.limitNits > 0.0 && s.outStats.peakNits > 1.05 * c.limitNits)
+           now = {Told::BEYOND, c.limitNits};
+         s.verdict = m_verdict.Take(now, m_seconds);
+@@ -399,7 +413,7 @@ private:
+         light.film = static_cast<float>(film ? s.inStats.peakNits : c.displayMaps && !c.lowLatency ? s.outStats.peakNits : -1.0);
+         light.shown = c.displayMaps && !c.lowLatency ? -1.0f : static_cast<float>(s.outStats.peakNits);
+         light.counted = -1.0f;
+-        m_light(c.seconds, light);
++        m_light(c.seconds, light, epoch);
+       }
+       if (!c.clippingPending && !held)
+       {
+@@ -422,7 +436,7 @@ private:
+     }
+     if (!m_film.Seconds().empty())
+     {
+-      s.filmPeak = m_film.Peak(true) > 0.0 ? m_film.Peak(true) : -1.0;
++      s.filmPeak = m_film.Peak(true);
+       s.filmAverage = m_film.Average(true, c.input);
+       s.shownPeak = m_film.Peak(false);
+       s.shownAverage = m_film.Average(false, c.output);
+@@ -440,6 +454,7 @@ private:
+     const Context& c = item.second;
+     if (m_for & AFAR)
+       TellAfar(p, m_made, c.seconds, epoch);
++      TellAfar(p, m_made, c, epoch);
+     if (!(m_for & DIALOG))
+       return;
+     Shown s = m_made;
+@@ -516,6 +531,8 @@ private:
+           m_wholeChanges = m_film.Changes();
+           m_wholeAt = now;
+         }
++        // The player may report a different duration by the time the plot reaches the dialog.
++        s.plotSeconds = key.length;
+         made->whole = m_whole;
+       }
+       else
+@@ -530,17 +547,18 @@ private:
+     std::unique_lock lock(m_mutex);
+     if (m_stop || epoch != m_epoch)
+       return;
+-    s.late = m_late;
++    s.late = m_late || c.recovery != Recovery();
+     s.generation = m_shown.generation + 1;
++    s.plotGeneration = s.generation;
+     m_shown = std::move(s);
+   }
+ 
+   //! What somebody afar looks at: numbers, and the picture where this pass brought it
+-  void TellAfar(const Pass& p, const Shown& s, double seconds, uint64_t epoch)
++  void TellAfar(const Pass& p, const Shown& s, const Context& c, uint64_t epoch)
+   {
+     Afar afar;
+     afar.shown = s;
+-    afar.seconds = seconds;
++    afar.seconds = c.seconds;
+     const uint32_t* out = p.outputCounts.data();
+     afar.numbers.wave = WaveNumbers(out, WAVE_PLANES);
+     afar.numbers.histogram = HistogramNumbers(out);
+@@ -562,8 +580,7 @@ private:
+     std::unique_lock lock(m_mutex);
+     if (m_stop || epoch != m_epoch)
+       return;
+-    afar.shown.late = m_late;
+-    afar.generation = m_afar.generation + 1;
++    afar.shown.late = m_late || c.recovery != Recovery();
+     m_afar = std::move(afar);
+     if (p.small[0].pixels.empty())
+       return;
+@@ -576,8 +593,9 @@ private:
+   std::thread m_thread;
+   bool m_stop = false;
+   bool m_redraw = false;
+-  uint64_t m_epoch = 0; //!< Protected by m_mutex, independent of display notifications.
++  std::atomic<uint64_t> m_epoch{0}; //!< Changed under m_mutex, also read under lastLock.
+   bool m_late = false; //!< Late()
++  std::atomic<uint64_t> m_recovery{0}; //!< Only the render thread advances this, under m_mutex.
+   std::atomic<unsigned> m_ahead{0}; //!< passes started for somebody afar since one was taken
+   std::unique_ptr<std::pair<Pass, Context>> m_queue;
+   std::unique_ptr<std::pair<Pass, Context>> m_last; //!< (the drawing thread's own)
+@@ -693,8 +711,11 @@ struct Service
+       return;
+     const std::lock_guard lock(lastLock);
+     last.Clear();
++    lastVideo = videoNumber;
+   }
+ 
++  unsigned int lastVideo = 0; //!< Identity of the last pictures, protected by lastLock.
++
+   // A seek can leave the last picture on screen until a new frame is ready. Clear the
+   // counters before collecting, then wait for a picture actually added after the flush.
+   unsigned int videoNumber = 0;
+@@ -716,10 +737,12 @@ struct Service
+ 
+   Service()
+   {
+-    drawer.m_light = [this](double seconds, const CurveLight& light)
++    drawer.m_light = [this](double seconds, const CurveLight& light, uint64_t epoch)
+     {
+       const std::lock_guard lock(lastLock);
+-      last.Add(seconds, light);
++      // A seek can have cleared this list while the worker was counting the previous picture.
++      if (drawer.CurrentEpoch(epoch))
++        last.Add(seconds, light);
+     };
+   }
+   ~Service()
+@@ -1068,6 +1091,8 @@ bool TakeLastPictures(double last, double& from, std::vector<uint8_t>& coded)
+ {
+   Service& s = Get();
+   const std::lock_guard lock(s.lastLock);
++  if (s.lastVideo != VideoNow())
++    return false;
+   from = s.last.From(last);
+   coded = s.last.Coded(last);
+   return !coded.empty();
+@@ -1085,7 +1110,7 @@ bool TakePicture(AfarPicture& picture, uint64_t generation)
+ 
+ std::vector<FilmSecond> FilmSeen(int from)
+ {
+-  return Get().drawer.FilmSeen(from);
++  return Get().drawer.FilmSeen(from, VideoNow());
+ }
+ 
+ void Show(const Want& want)
+@@ -1240,6 +1265,9 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+     s.drawer.Post(std::move(item));
+     pass = Pass{};
+   }
++  // Retire a failed readback even if no later pass succeeds.
++  if (pass.id)
++    s.contexts.erase(pass.id);
+   if (!current)
+   {
+     s.engine->Abandon();
+@@ -1281,6 +1309,7 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+   s.cadence.SetMaxDensity(MaxDensityFor(x1 - x0));
+   Context c;
+   c.serial = serial;
++  c.recovery = s.drawer.Recovery();
+   c.lightAsked = lightAsked;
+   c.video = video;
+   c.seconds = seconds;
+@@ -1339,6 +1368,11 @@ void TapOutput(CBaseRenderer& renderer, uint64_t serial, uint64_t boundary, doub
+   c.input = s.inputSignal;
+   c.inputComposed = s.inputComposed;
+   c.lowLatency = c.displayMaps && s.lowLatency;
++#ifdef HAVE_DVBRIDGE
++  // (also where nothing was drawn aside: a 3D picture, an SDR video under the menus)
++  if (const auto* gbm = dynamic_cast<const KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(ws))
++    c.lowLatency = c.displayMaps && gbm->SentLowLatency();
++#endif
+   c.compare = s.compare;
+   c.compareSignal = s.compareSignal;
+   c.compareSceneKept = s.compareSceneKept;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+index 23d75c8744f24fb92b3098472d83e94c38234781..7fe37b7e5c3b1acb2f8a8350f243274dd8e66184 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.h
+@@ -13,6 +13,7 @@
+ #include "HadesScopesNumbers.h"
+ #include "HadesScopesRoom.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
+@@ -154,6 +155,12 @@ struct Shown
+   double shownPeak = -1.0, shownAverage = -1.0; //!< ... and as it went out
+   int seenSeconds = 0;
+   int lastSecond = -1; //!< the furthest that was seen
++  double plotSeconds = 0.0; //!< span used to draw the current history texture
++  double FilmSpan(double duration) const
++  {
++    return plotSeconds > 0.0 ? plotSeconds : std::max(duration, lastSecond + 1.0);
++  }
++  uint64_t plotGeneration = 0; //!< publication that supplied the textures, unchanged by Late()
+   std::shared_ptr<const Drawn> drawn; //!< (never from afar)
+   bool clippingPending = false; //!< Keep the plots but withhold the percentages and the marks.
+   //! the picture on the screen (pixels of the output, the first row the top)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 0c9dafa57b2ec07ecc4cff7a928e4b127dde8b6e..0331cf0b8645b7523ece9a5b7ba202ba67a92c25 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1260,8 +1260,14 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+   if (presented && HADES_SCOPES::IsActive())
+   {
+     const SPresent& frame = m_Queue[m_presentsource];
+-    HADES_SCOPES::TapOutput(*m_pRenderer, frame.serial, m_discardedThrough.load(std::memory_order_relaxed),
+-                            frame.pts == DVD_NOPTS_VALUE ? -1.0 : frame.pts / DVD_TIME_BASE);
++    const auto measure = [renderer = m_pRenderer, serial = frame.serial,
++                          boundary = m_discardedThrough.load(std::memory_order_relaxed),
++                          seconds = frame.pts == DVD_NOPTS_VALUE ? -1.0 : frame.pts / DVD_TIME_BASE]
++    { HADES_SCOPES::TapOutput(*renderer, serial, boundary, seconds); };
++    // (3.1: an SDR video under the menus in Dolby Vision goes into the picture sent with them, in this pass)
++    auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++    if (!window || !window->MeasureWithMenus(measure))
++      measure();
+   }
+ #endif
+ 
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index 64384e62f07d232dcf9274775d24b18bb5f686d4..140726557d4a0f05a00d4dfda716756b164fe9cc 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -50,6 +50,7 @@ namespace
+ constexpr int PLATE = 900; //!< a group: the plate and everything on it
+ constexpr int PLATE_BACK = 901;
+ constexpr int TITLE = 902;
++constexpr int SUMMARY = 904;
+ constexpr int TABS_BACK = 905;
+ constexpr int TABS_ON = 906;
+ constexpr int TAB_FIRST = 911; //!< ... to 915, a view each
+@@ -81,11 +82,11 @@ constexpr int NAMES = 20, NAMES_DOT = 25;
+ constexpr float NAMES_TALL = 14.0f; //!< their capitals
+ 
+ // in the coordinates of 1080p
+-constexpr float PLATE_LEFT = 48.0f, PLATE_WIDE = 1824.0f, PLATE_TALL = 342.0f, PLATE_LARGE = 580.0f;
++constexpr float PLATE_LEFT = 48.0f, PLATE_WIDE = 1824.0f, PLATE_TALL = 342.0f;
+ constexpr float CORNER_WIDE = 480.0f, CORNER_TALL = 196.0f;
+ constexpr float MARGIN = 48.0f;
+ constexpr float PLATE_COLOURS = 400.0f;
+-constexpr float PILL_TALL = 58.0f, PILL_GAP = 14.0f, PILL_EDGE = 28.0f, PILL_HATCHED = 34.0f;
++constexpr float PILL_EDGE = 28.0f, PILL_HATCHED = 34.0f;
+ 
+ // ---- the colours
+ 
+@@ -144,7 +145,7 @@ const char* UnitOf(const Signal& s)
+   return s.Hdr() ? "nits" : "%";
+ }
+ 
+-//! How far the display reaches along the scale (cd/m2, 0: not known). Native Dolby Vision, only the display knows
++//! Reference on the scale, in cd/m2. Omit it when the display maps Dolby Vision.
+ double ReachOf(const Shown& s)
+ {
+   return s.displayMaps && !s.lowLatency ? 0.0 : ReachOf(s.output, s.limitNits, s.scale);
+@@ -156,7 +157,7 @@ std::string LevelsOf(const Signal& s, const Stats& stats)
+   return StringUtils::Format("{} / {} / {} {}", Number(stats.p95), Number(stats.p99), Number(ValueOf(s, stats.peak999Nits)),
+                              UnitOf(s));
+ }
+-//! What goes out is on the screen; or, where that cannot show it all, only sent to it
++//! Both labels describe the output. Neither is a measurement of the display.
+ uint32_t OnScreen(const Shown& s)
+ {
+   return s.verdict.told == Told::BEYOND ? 67248 : 67211;
+@@ -173,7 +174,7 @@ std::string Below(const Shown& shown)
+     return text + Text(67210) + " " +
+            (film ? LevelsOf(shown.input, shown.inStats) : LevelsOf(shown.output, shown.outStats));
+   if (film)
+-    text += Text(67210) + " " + LevelsOf(shown.input, shown.inStats) + "  ·  ";
++    text += Text(67210) + " " + LevelsOf(shown.input, shown.inStats) + "    ";
+   return text + Text(OnScreen(shown)) + " " + LevelsOf(shown.output, shown.outStats);
+ }
+ //! The picture without the profile (Shown::compare): its levels and how much the profile changes the light, or why there
+@@ -189,10 +190,10 @@ std::string Compared(const Shown& shown)
+         return {};
+       std::string text = CGUIUtils::GetHadesString(63251, 57841) + " " + LevelsOf(shown.compareSignal, without);
+       if (with.valid && without.peakNits > 0.0 && without.averageNits > 0.0)
+-        text += "  ·  " + StringUtils::Format(CGUIUtils::GetHadesString(63252, 57842),
++        text += "    " + StringUtils::Format(CGUIUtils::GetHadesString(63252, 57842),
+                                               StringUtils::Format("{:+.0f}", (with.peakNits / without.peakNits - 1.0) * 100.0),
+                                               StringUtils::Format("{:+.0f}", (with.averageNits / without.averageNits - 1.0) * 100.0));
+-      return shown.compareSceneKept ? text + "  ·  " + CGUIUtils::GetHadesString(63255, 57845) : text;
++      return shown.compareSceneKept ? text + "    " + CGUIUtils::GetHadesString(63255, 57845) : text;
+     }
+     case Compare::SAME:
+       return CGUIUtils::GetHadesString(63253, 57843);
+@@ -417,22 +418,29 @@ void CGUIDialogHadesScopes::Hold()
+ 
+   if (dialog->m_heldAt >= 0)
+     dialog->m_heldAt = -1;
+-  else
+-  {
+-    const auto& shown = dialog->m_shown;
+-    if (shown.state != State::MEASURED || !shown.outStats.valid ||
+-        !HADES_SCOPES::IsCurrentVideo(shown) || !(shown.measuredSeconds >= 0.0) ||
+-        !(shown.measuredSeconds < static_cast<double>(INT64_MAX) / 1000.0))
+-      return;
+-    dialog->m_heldAt = static_cast<int64_t>(shown.measuredSeconds * 1000.0);
+-    dialog->m_heldLength = player->GetTotalTime();
+-    // A clipping mask belongs to its own frame. Never paint it onto a moving picture.
+-    dialog->m_marks.texture.reset();
+-  }
++  else if (!dialog->HoldReading(player->GetTotalTime()))
++    return;
+   dialog->m_hintUntil = 0;
+   dialog->Changed();
+ }
+ 
++bool CGUIDialogHadesScopes::HoldReading(int64_t length)
++{
++  if (m_shown.state != State::MEASURED || !m_shown.outStats.valid ||
++      !HADES_SCOPES::IsCurrentVideo(m_shown) || !(m_shown.measuredSeconds >= 0.0) ||
++      !(m_shown.measuredSeconds < static_cast<double>(INT64_MAX) / 1000.0))
++    return false;
++  m_heldAt = static_cast<int64_t>(m_shown.measuredSeconds * 1000.0);
++  m_heldLength = length;
++  // Changed() writes the held reading now. The next live plot needs its own labels,
++  // even if the hold ends within one refresh interval.
++  m_wordsDue = false;
++  m_wordsAt = 0;
++  // A clipping mask belongs to its own frame. Never paint it onto a moving picture.
++  m_marks.texture.reset();
++  return true;
++}
++
+ bool CGUIDialogHadesScopes::CanBeActivated() const
+ {
+   return Allowed();
+@@ -520,7 +528,9 @@ void CGUIDialogHadesScopes::OnInitWindow()
+   m_heldAt = -1;
+   m_shown = {};
+   m_arranged = false;
++  m_legend = {};
+   m_wordsAt = 0;
++  m_wordsDue = false;
+   m_hintUntil = Now() + HINT_MS;
+   MakeWay();
+   // the words that do not change
+@@ -535,6 +545,8 @@ void CGUIDialogHadesScopes::OnInitWindow()
+   Set("hades.scopes.blue", Text(67240));
+   Set("hades.scopes.filmheading", Text(67227));
+   Set("hades.scopes.coloursheading", Text(67202));
++  const auto player = Player();
++  SetPaused(player && player->IsPausedPlayback());
+   HADES_SCOPES::Open();
+   Changed();
+   CGUIDialog::OnInitWindow();
+@@ -548,6 +560,7 @@ void CGUIDialogHadesScopes::OnDeinitWindow(int nextWindowID)
+   Remember();
+   Set("hades.scopes.view", "");
+   SetMeasurement("");
++  SetPaused(false);
+   for (Picture* picture : {&m_film, &m_display, &m_moved, &m_stay, &m_wave, &m_cells, &m_frame, &m_filmPeak,
+                            &m_displayPeak, &m_average, &m_marks, &m_arrow, &m_dot})
+     picture->texture.reset();
+@@ -557,6 +570,16 @@ void CGUIDialogHadesScopes::OnDeinitWindow(int nextWindowID)
+   CGUIDialog::OnDeinitWindow(nextWindowID);
+ }
+ 
++// Playback can pause or resume while the graph is held or sampling has stopped.
++void CGUIDialogHadesScopes::SetPaused(bool paused)
++{
++  if (m_paused == paused)
++    return;
++  m_paused = paused;
++  Set("hades.scopes.paused", paused ? "yes" : "");
++  m_changed = true;
++}
++
+ // ---- the keys
+ 
+ //! Another view, size, corner or paint
+@@ -660,8 +683,17 @@ bool CGUIDialogHadesScopes::Key(const CAction& action)
+     case ACTION_SELECT_ITEM:
+       if (corner)
+         return false;
+-      m_heldAt = -1;
+-      m_paint = !m_paint;
++      // One key that every remote control has: the limits marked, then the reading held, then as
++      // it was. The two are never seen together.
++      if (m_heldAt >= 0)
++        m_heldAt = -1;
++      else if (!m_paint)
++        m_paint = true;
++      else
++      {
++        m_paint = false;
++        HoldReading(Player()->GetTotalTime());
++      }
+       m_hintUntil = 0;
+       Changed();
+       return true;
+@@ -695,7 +727,6 @@ void CGUIDialogHadesScopes::FrameMove()
+     CGUIDialog::FrameMove();
+     return;
+   }
+-  MakeWay();
+   const unsigned int now = Now();
+   Shown shown;
+   if (m_heldAt >= 0 && !HADES_SCOPES::IsCurrentVideo(m_shown))
+@@ -706,46 +737,70 @@ void CGUIDialogHadesScopes::FrameMove()
+   }
+   if (m_heldAt < 0 && HADES_SCOPES::Take(shown, m_generation))
+   {
+-    const bool other = shown.state != m_shown.state || shown.late != m_shown.late || shown.output != m_shown.output;
++    // The plots and their ticks change now. Throttle only numbers that still describe
++    // the same scale, sources and destination.
++    const bool other = shown.state != m_shown.state || shown.late != m_shown.late ||
++                       shown.measuredVideo != m_shown.measuredVideo || shown.outStats.valid != m_shown.outStats.valid ||
++                       shown.output != m_shown.output || shown.limitNits != m_shown.limitNits ||
++                       shown.displayMaps != m_shown.displayMaps || shown.lowLatency != m_shown.lowLatency ||
++                       shown.hasInput != m_shown.hasInput ||
++                       (shown.hasInput && (shown.input != m_shown.input || shown.inStats.valid != m_shown.inStats.valid)) ||
++                       shown.scale.percent != m_shown.scale.percent ||
++                       (!shown.scale.percent && shown.scale.topNits != m_shown.scale.topNits);
+     m_generation = shown.generation;
+     Take(shown);
+     m_wordsDue = true;
+     if (other)
+       m_wordsAt = 0;
+   }
+-  if (m_wordsDue && (m_wordsAt == 0 || now - m_wordsAt >= WORDS_EVERY_MS))
++  // Placement depends on the reading we will actually display this frame.
++  MakeWay();
++  const bool refresh = m_wordsDue && (m_wordsAt == 0 || now - m_wordsAt >= WORDS_EVERY_MS);
++  const bool hintExpired = m_hintUntil && static_cast<int>(now - m_hintUntil) >= 0;
++  if (refresh)
+   {
+     m_wordsDue = false;
+     m_wordsAt = std::max(now, 1u);
+-    Words();
+   }
++  if (hintExpired)
++    m_hintUntil = 0;
++  // Expiring the hint alone must not delay the next numeric update.
++  if (refresh || hintExpired)
++    Words();
++  const auto player = Player();
++  SetPaused(player && player->IsPausedPlayback());
+   // (the place in the film goes on, also while nothing is measured)
+-  if (const auto player = Player(); m_heldAt < 0 && player && (TabOf(m_view) == 3 || m_view == View::ALL))
++  if (m_heldAt < 0 && player && (TabOf(m_view) == 3 || m_view == View::ALL))
+     if (const int64_t second = player->GetTime() / 1000; second != m_second)
+     {
+       m_second = second;
+       m_arranged = false;
+       m_changed = true;
+     }
+-  if (m_hintUntil && static_cast<int>(now - m_hintUntil) >= 0)
+-  {
+-    m_hintUntil = 0;
+-    Words();
+-  }
+   CGUIDialog::FrameMove();
+ }
+ 
+ void CGUIDialogHadesScopes::Take(const Shown& shown)
+ {
++  if (shown.plotSeconds != m_shown.plotSeconds)
++    m_arranged = false;
++  // Late() republishes the same plots while frames are already under pressure.
++  // An absent texture still needs a retry, including marks cleared during a hold.
++  const bool samePlots = shown.plotGeneration && shown.plotGeneration == m_shown.plotGeneration;
++  const auto upload = [samePlots](Picture& picture, const auto& pixels)
++  {
++    if (!samePlots || !picture.texture)
++      picture.Take(pixels);
++  };
+   m_shown = shown;
+   static const Drawn NONE;
+   const Drawn& drawn = shown.state == State::MEASURED && shown.drawn ? *shown.drawn : NONE;
+-  m_film.Take(drawn.film);
+-  m_display.Take(drawn.display);
+-  m_moved.Take(drawn.moved);
+-  m_stay.Take(drawn.stay);
+-  m_wave.Take(drawn.wave);
+-  m_cells.Take(drawn.cells);
++  upload(m_film, drawn.film);
++  upload(m_display, drawn.display);
++  upload(m_moved, drawn.moved);
++  upload(m_stay, drawn.stay);
++  upload(m_wave, drawn.wave);
++  upload(m_cells, drawn.cells);
+   // (that of the whole film only where it was drawn again: it is the largest of them)
+   static const WholeFilm NO_FILM;
+   if (const WholeFilm& whole = drawn.whole ? *drawn.whole : NO_FILM; whole.serial != m_wholeSerial)
+@@ -755,7 +810,7 @@ void CGUIDialogHadesScopes::Take(const Shown& shown)
+     m_displayPeak.Take(whole.displayPeak);
+     m_average.Take(whole.average);
+   }
+-  m_marks.Take(drawn.marks);
++  upload(m_marks, drawn.marks);
+   m_shown.drawn.reset(); // (it is on the GPU)
+   m_video = CRect(shown.videoX1, shown.videoY1, shown.videoX2, shown.videoY2);
+   m_changed = true;
+@@ -777,7 +832,7 @@ std::string CGUIDialogHadesScopes::Sentence() const
+     default:
+       break;
+   }
+-  if (m_shown.late)
++  if (m_shown.late && m_heldAt < 0)
+     return CGUIUtils::GetHadesString(63100, 57750);
+   switch (TabOf(m_view))
+   {
+@@ -875,19 +930,20 @@ void CGUIDialogHadesScopes::Words()
+                  : s.late                      ? "late"
+                                                : "measured");
+   constexpr std::array<uint32_t, 5> TITLES{67205, 67206, 67208, 67209, 67205};
+-  const auto player = Player();
+-  const std::string unit = !measured ? "" : s.scale.percent ? "  ·  %" : "  ·  nits";
++  const std::string unit = !measured ? "" : s.scale.percent ? " (%)" : " (nits)";
+   Set("hades.scopes.waveheading", Text(67206) + unit);
+   const int tab = TabOf(m_view);
+   Set("hades.scopes.title", Text(TITLES[static_cast<size_t>(tab)]) + (tab <= 1 ? unit : ""));
+-  Set("hades.scopes.paused", player && player->IsPausedPlayback() ? "yes" : "");
+-  Set("hades.scopes.say", Sentence());
++  // A translated warning may need three lines in the narrow summary.
++  // Give it the full status line and keep the plots as a reference.
++  const bool waiting = WaitingForSample();
++  Set("hades.scopes.say", waiting ? std::string() : Sentence());
+   Set("hades.scopes.onscreen", Text(OnScreen(s)));
+   Numbers();
+   // where it is at a limit, and what is lost there
+   std::string limit, lost;
+   const auto part = [](double percent) { return Number(percent, percent >= 0.05 && percent < 10.0 ? 1 : 0); };
+-  if (measured && !s.clippingPending)
++  if (measured && !waiting && !s.clippingPending)
+   {
+     limit = StringUtils::Format(Text(67215), part(s.outStats.highPercent));
+     if (s.lostPercent >= 0.05)
+@@ -898,17 +954,19 @@ void CGUIDialogHadesScopes::Words()
+   Set("hades.scopes.painted",
+       m_heldAt < 0 && m_paint && m_marks.texture && measured && !limit.empty() ? "yes" : "");
+   // (the views that have no room for the sentence: why nothing is measured, here)
+-  const bool untold = (m_view == View::ALL || Shape() == Size::SMALL) && (!measured || s.late);
++  const bool untold = waiting || ((m_view == View::ALL || Shape() == Size::SMALL) && !measured);
+   Set("hades.scopes.pill", m_heldAt >= 0
+-                               ? CGUIUtils::GetLocalizedString(67444) + "  ·  " +
++                               ? CGUIUtils::GetLocalizedString(67444) + "    " +
+                                      StringUtils::SecondsToTimeString(static_cast<long>(m_heldAt / 1000),
+                                                                       TIME_FORMAT_HH_MM_SS) +
+-                                     "  ·  Ctrl+Shift+V"
++                                     // (in the corner, OK is the video's)
++                                     (m_size == Size::SMALL ? "    Ctrl+Shift+V" : "    OK")
++                           : untold ? Sentence()
+                            : m_paint && measured
+                                ? (limit.empty()  ? Text(60780)
+                                   : lost.empty() ? limit
+-                                                 : limit + "   [COLOR FFFFDEB3]·[/COLOR]   " + lost)
+-                           : untold                                ? Sentence()
++                                                 : limit + ", " + lost) +
++                                     (m_size == Size::SMALL ? "" : "    " + Text(67452))
+                            : m_hintUntil && Shape() != Size::SMALL ? Text(67233)
+                                                                    : std::string());
+   std::string shares, cuts;
+@@ -947,13 +1005,13 @@ void CGUIDialogHadesScopes::Words()
+   {
+     // (of Dolby Vision that Hades maps, the film is the picture as composed, before its mapping)
+     if (s.hasInput && !own)
+-      signals = (s.inputComposed ? CGUIUtils::GetHadesString(63250, 57840) + ": " : "") + SignalName(s.input) + "  ·  ";
++      signals = (s.inputComposed ? CGUIUtils::GetHadesString(63250, 57840) + ": " : "") + SignalName(s.input) + "    ";
+     signals += SignalName(s.output);
+     if (s.displayMaps && s.lowLatency)
+-      signals += "  ·  " + CGUIUtils::GetHadesString(63256, 57846);
+-    if (!s.clippingPending)
++      signals += "    " + CGUIUtils::GetHadesString(63256, 57846);
++    if (!waiting && !s.clippingPending)
+       clipped = StringUtils::Format(Text(60766), Number(s.outStats.highPercent, 1), Number(s.outStats.lowPercent, 1));
+-    cost = StringUtils::Format(Text(60773), s.intervalMs, s.samples) + "  ·  " +
++    cost = StringUtils::Format(Text(60773), s.intervalMs, s.samples) + "    " +
+            (s.gpuMs >= 0.0 ? StringUtils::Format(Text(60774), Number(s.gpuMs, 2), Number(s.cpuMs, 2))
+                            : StringUtils::Format(Text(60775), Number(s.cpuMs, 2)));
+     if (s.profilesOn)
+@@ -977,8 +1035,40 @@ void CGUIDialogHadesScopes::Move(int control, float x, float y)
+     c->SetPosition(x, y);
+ }
+ 
++//! A control's rendered rectangle and the measured video are in output pixels.
++//! The positions assigned to controls are in the 1920 by 1080 skin instead.
++CGUIDialogHadesScopes::Canvas CGUIDialogHadesScopes::CanvasOf() const
++{
++  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const float width = std::max(1.0f, static_cast<float>(gfx.GetWidth()));
++  const float height = std::max(1.0f, static_cast<float>(gfx.GetHeight()));
++  const Canvas whole{{0.0f, 0.0f, width, height}, height, 0.0f, height};
++  if (!gfx.GetScreenShape().Any() || gfx.IsCalibrating())
++    return whole;
++
++  const auto& res = GetCoordsRes();
++  if (res.iWidth != 1920 || res.iHeight != 1080)
++    return whole;
++  TransformMatrix matrix;
++  float sx{1.0f};
++  float sy{1.0f};
++  gfx.GetGUIScaling(res, sx, sy, &matrix);
++  const CRect gui(matrix.TransformXCoord(0, 0, 0), matrix.TransformYCoord(0, 0, 0),
++                  matrix.TransformXCoord(1920, 1080, 0), matrix.TransformYCoord(1920, 1080, 0));
++  if (!(gui.Width() > 0 && gui.Height() > 0))
++    return whole;
++
++  // The screen shape clips the GUI after its zoom. Keep both rectangles.
++  const auto shown = gfx.GetResInfo();
++  const float first = static_cast<float>(shown.Overscan.top) + shown.guiInsets.top;
++  const float last = static_cast<float>(shown.Overscan.bottom) - shown.guiInsets.bottom;
++  const float clip = static_cast<float>(shown.Overscan.right - shown.Overscan.left) -
++                     shown.guiInsets.left - shown.guiInsets.right;
++  return {gui, height, first, last, true, Canvas::Across(clip, gui.Width(), PLATE_WIDE)};
++}
++
+ //! There is something of the video itself at the bottom: its subtitles, or its bar with the controls
+-bool CGUIDialogHadesScopes::MakesRoom() const
++bool CGUIDialogHadesScopes::MakesRoom(const CRect& gui) const
+ {
+   const auto player = Player();
+   if (player && player->GetSubtitleCount() > 0 && player->GetSubtitleVisible())
+@@ -989,39 +1079,45 @@ bool CGUIDialogHadesScopes::MakesRoom() const
+   // (the bar of a skin is open all the time that a video plays, and may have nothing at the bottom: what it draws says it)
+   const auto* bar = windows.GetDialog(WINDOW_DIALOG_SEEK_BAR);
+   return bar && bar->IsDialogRunning() && bar->IsVisible() &&
+-         bar->GetRenderRegion().y2 > 0.6f * static_cast<float>(CServiceBroker::GetWinSystem()->GetGfxContext().GetHeight());
++         bar->GetRenderRegion().y2 > gui.y1 + 0.6f * gui.Height();
+ }
+ 
+ //! What the place of the plate depends on: whether it goes at the top, how far inside the picture, and the rows of the
+ //! screen that the picture is between
+-std::array<float, 4> CGUIDialogHadesScopes::Around() const
++CGUIDialogHadesScopes::Area CGUIDialogHadesScopes::Around() const
+ {
+   // (inside the picture of a scope film on a screen of its shape: hades.osd.insetsteps, docs/skins.md)
+   float inset = 0.0f;
+   if (const auto* home = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_HOME))
+     for (const std::string& step : StringUtils::Split(home->GetProperty("hades.osd.insetsteps").asString(), '_'))
+       inset += static_cast<float>(std::atoi(step.c_str()));
+-  const float unit = 1080.0f / std::max(1.0f, static_cast<float>(CServiceBroker::GetWinSystem()->GetGfxContext().GetHeight()));
+-  const float first = m_video.IsEmpty() ? 0.0f : m_video.y1 * unit, last = m_video.IsEmpty() ? 1080.0f : m_video.y2 * unit;
+-  return {MakesRoom() ? 1.0f : 0.0f, inset, first, last};
++  const Canvas canvas = CanvasOf();
++  return canvas.Rows(m_video, inset, MakesRoom(canvas.gui));
+ }
+ 
+-CRect CGUIDialogHadesScopes::PlateAt(const std::array<float, 4>& by) const
++CRect CGUIDialogHadesScopes::PlateAt(const Area& by, Area* layout) const
+ {
+-  const float tall = m_size == Size::LARGE || TabOf(m_view) == 4 ? PLATE_LARGE
++  const float tall = m_size == Size::LARGE || TabOf(m_view) == 4 ? Area::LARGE
+                      : TabOf(m_view) == 2                         ? PLATE_COLOURS
+                                                                   : PLATE_TALL;
+-  const float top = by[0] > 0.0f ? MARGIN + by[1] : 1080.0f - MARGIN - by[1] - tall;
+-  return {PLATE_LEFT, top, PLATE_LEFT + PLATE_WIDE, top + tall};
++  const Area fit = by.ForPlate(tall, WaitingForSample());
++  const CRect box = fit.Plate(tall, MARGIN, PLATE_LEFT, PLATE_WIDE);
++  if (layout)
++    *layout = fit;
++  return layout ? box : fit.Seen(box);
+ }
+ 
+ //! In a corner: inside the picture, and out of the way of what is at its bottom
+-CRect CGUIDialogHadesScopes::CornerAt(int corner, const std::array<float, 4>& by)
++CRect CGUIDialogHadesScopes::CornerAt(int corner, const Area& room, Area* layout)
+ {
+-  const bool right = corner == 2 || corner == 4, foot = corner >= 3 && by[0] == 0.0f;
+-  const float in = std::max(by[1], 0.0f), left = right ? 1920.0f - MARGIN - CORNER_WIDE : MARGIN;
+-  const float top = foot ? std::min(by[3], 1080.0f - in) - 32.0f - CORNER_TALL : std::max(by[2], in) + 32.0f;
+-  return {left, top, left + CORNER_WIDE, top + CORNER_TALL};
++  const Area by = room.Fit(32.0f + CORNER_TALL + Area::GAP + Area::LINE);
++  const bool right = corner == 2 || corner == 4, foot = corner >= 3 && !by.high;
++  const float left = right ? 1920.0f - MARGIN - CORNER_WIDE : MARGIN;
++  const float top = foot ? by.last - 32.0f - CORNER_TALL : by.first + 32.0f;
++  const CRect box{left, top, left + CORNER_WIDE, top + CORNER_TALL};
++  if (layout)
++    *layout = by;
++  return layout ? box : by.Seen(box);
+ }
+ 
+ //! What is seen of a window, of those of its controls that are of a part of the screen: a skin may darken all of it behind
+@@ -1047,10 +1143,7 @@ CRect CGUIDialogHadesScopes::SeenOf(const CGUIControlGroup& group, const CRect&
+ void CGUIDialogHadesScopes::MakeWay()
+ {
+   const auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
+-  const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+-  const CRect screen(0.0f, 0.0f, std::max(1.0f, static_cast<float>(gfx.GetWidth())),
+-                     std::max(1.0f, static_cast<float>(gfx.GetHeight())));
+-  const float across = 1920.0f / screen.Width(), down = 1080.0f / screen.Height();
++  CRect screen, cover;
+   bool everything = false;
+   std::vector<CRect> taken;
+   for (const int id : windows.GetActiveDialogs())
+@@ -1063,23 +1156,55 @@ void CGUIDialogHadesScopes::MakeWay()
+     const auto* other = windows.GetWindow(id);
+     if (!other || !other->IsModalDialog())
+       continue;
+-    if (const CRect region = SeenOf(*other, screen); !region.IsEmpty())
+-      taken.emplace_back(region.x1 * across, region.y1 * down, region.x2 * across, region.y2 * down);
++    if (screen.IsEmpty())
++    {
++      const Canvas canvas = CanvasOf();
++      screen = cover = canvas.gui;
++      // The rendered corners of a full-screen shade go through the camera.
++      // Allow a rounding difference below one hundredth of a pixel.
++      if (canvas.shaped)
++      {
++        cover.x2 -= 0.01f;
++        cover.y2 -= 0.01f;
++      }
++    }
++    if (const CRect region = SeenOf(*other, cover); !region.IsEmpty())
++    {
++      const float across = 1920.0f / screen.Width(), down = 1080.0f / screen.Height();
++      taken.emplace_back((region.x1 - screen.x1) * across, (region.y1 - screen.y1) * down,
++                         (region.x2 - screen.x1) * across, (region.y2 - screen.y1) * down);
++    }
+   }
+   Aside aside = everything ? Aside::HIDDEN : Aside::NO;
+   int corner = m_corner;
+   if (!everything && !taken.empty())
+   {
+-    const std::array<float, 4> by = Around();
++    const Area by = Around();
+     const auto free = [&taken](const CRect& place)
+     {
+       return std::ranges::none_of(taken, [&place](const CRect& other)
+                                   { return place.x1 < other.x2 && other.x1 < place.x2 && place.y1 < other.y2 && other.y1 < place.y2; });
+     };
+-    if (!free(m_size == Size::SMALL ? CornerAt(m_corner, by) : PlateAt(by)))
++    const bool warning = WaitingForSample();
++    const auto fits = [&](int at)
++    {
++      Area layout{};
++      const CRect box = at ? CornerAt(at, by, &layout) : PlateAt(by, &layout);
++      if (!free(layout.Seen(box)))
++        return false;
++      // Do not run a long translation through another window. A joined
++      // line is already covered by the plate's bounds.
++      if (!warning || (!at && (m_size == Size::LARGE || TabOf(m_view) == 4) && layout.Together(Area::LARGE)))
++        return true;
++      const bool above = at >= 3 && !layout.high;
++      const float y = !at ? layout.Status(box.y1, box.Height(), false)
++                          : above ? box.y1 - Area::GAP - Area::LINE : box.y2 + Area::GAP;
++      return free(layout.Seen({PLATE_LEFT, y, PLATE_LEFT + PLATE_WIDE, y + Area::LINE}));
++    };
++    if (!fits(m_size == Size::SMALL ? m_corner : 0))
+     {
+       const std::array<int, 5> corners{m_corner, 1, 3, 2, 4};
+-      const auto* place = std::ranges::find_if(corners, [&](int at) { return free(CornerAt(at, by)); });
++      const auto* place = std::ranges::find_if(corners, fits);
+       aside = place == corners.end() ? Aside::HIDDEN : Aside::SMALL;
+       if (aside == Aside::SMALL)
+         corner = *place;
+@@ -1095,16 +1220,38 @@ void CGUIDialogHadesScopes::MakeWay()
+   Changed();
+ }
+ 
++bool CGUIDialogHadesScopes::Animate(unsigned int currentTime)
++{
++  const bool changed = CGUIDialog::Animate(currentTime);
++  if (m_placed.scale != 1.0f)
++  {
++    TransformMatrix zoom;
++    zoom.SetScaler(m_placed.scale, m_placed.scale, 960.0f, m_placed.Middle());
++    m_transform *= zoom;
++  }
++  return changed;
++}
++
+ void CGUIDialogHadesScopes::Arrange()
+ {
+-  const std::array<float, 4> by = Around();
+-  if (m_arranged && by == m_placed)
++  const Area room = Around();
++  if (m_arranged && room == m_room)
+     return;
++  m_room = room;
++  Area by{};
++  const bool little = Shape() == Size::SMALL;
++  const CRect plate = PlateAt(room, little ? nullptr : &by);
++  const CRect small = CornerAt(Corner(), room, little ? &by : nullptr);
++  if (by.scale != m_placed.scale)
++    MarkDirtyRegion();
+   m_arranged = true;
+   m_placed = by;
+   m_changed = true;
+-  const CRect plate = PlateAt(by), small = CornerAt(Corner(), by);
+-  Move(PLATE, plate.x1, plate.y1);
++  const float lift = !little && by.Together(Area::LARGE) && (m_size == Size::LARGE || TabOf(m_view) == 4)
++                         ? Area::CONTENT + by.extra - plate.Height()
++                         : 0.0f;
++  Move(PLATE, plate.x1, plate.y1 - lift);
++  Move(PLATE_BACK, 0.0f, lift);
+   if (CGUIControl* back = GetControl(PLATE_BACK))
+     back->SetHeight(plate.Height());
+   if (TabOf(m_view) == 4)
+@@ -1158,7 +1305,7 @@ void CGUIDialogHadesScopes::ArrangeTabs()
+ void CGUIDialogHadesScopes::ArrangeLegend(float end)
+ {
+   auto* legend = GetControl(LEGEND);
+-  const auto* title = dynamic_cast<const CGUILabelControl*>(GetControl(TITLE));
++  auto* title = dynamic_cast<CGUILabelControl*>(GetControl(TITLE));
+   CGUIFont* font = g_fontManager.GetFont("HadesScopeLabel", false);
+   if (!legend || !title || !font)
+     return;
+@@ -1171,14 +1318,33 @@ void CGUIDialogHadesScopes::ArrangeLegend(float end)
+                                     {"hades.scopes.averages", TabOf(m_view) == 3}})
+     if (there)
+       wide += (wide > 0.0f ? APART : 0.0f) + DOT + WideOf(font, GetProperty(name).asString());
+-  float said = 36.0f + WideOf(title->GetLabelInfo().font, GetProperty("hades.scopes.title").asString());
+-  if (auto* paused = GetControl(PAUSED))
++  const int tab = TabOf(m_view);
++  auto* summary = dynamic_cast<CGUILabelControl*>(GetControl(SUMMARY));
++  // Reserve the second row for both output names, even if a peak briefly goes missing.
++  if (summary && m_legend.pair == 0.0f)
+   {
+-    paused->SetPosition(said + 16.0f, paused->GetYPosition());
+-    said += 16.0f + paused->GetWidth();
++    const float screen = std::max(WideOf(font, Text(67211)), WideOf(font, Text(67248)));
++    m_legend.pair = DOT + WideOf(font, Text(67210)) + APART + DOT + screen;
++    m_legend.withAverage = m_legend.pair + APART + DOT + WideOf(font, Text(67213));
+   }
+-  const float x = std::min(std::max(520.0f, said + 32.0f), std::max(said + 16.0f, end - wide));
+-  legend->SetPosition(x, legend->GetYPosition());
++  const float full = tab == 3 ? m_legend.withAverage : m_legend.pair;
++  const float after = 36.0f + WideOf(title->GetLabelInfo().font, GetProperty("hades.scopes.title").asString());
++  auto* paused = GetControl(PAUSED);
++  const float said = after + (paused ? 16.0f + paused->GetWidth() : 0.0f);
++
++  // Only the built-in layout offers the second row below the title. Waveform and
++  // color views have no legend. Restore their normal positions on each tab change.
++  const bool below = summary && (tab == 0 || tab == 3 || tab == 4) && said + 16.0f + std::max(full, wide) > end;
++  if (summary)
++  {
++    title->SetPosition(title->GetXPosition(), below ? 8.0f : 28.0f);
++    summary->SetPosition(summary->GetXPosition(), below ? 80.0f : 72.0f);
++  }
++  if (paused)
++    paused->SetPosition(after + 16.0f, summary ? (below ? 20.0f : 40.0f) : paused->GetYPosition());
++  const float beside = std::min(std::max(520.0f, said + 32.0f), std::max(said + 16.0f, end - wide));
++  const float x = below ? 36.0f : beside;
++  legend->SetPosition(x, summary ? (below ? 50.0f : 36.0f) : legend->GetYPosition());
+   legend->SetWidth(std::max(1.0f, end - x));
+ }
+ 
+@@ -1222,28 +1388,35 @@ void CGUIDialogHadesScopes::ArrangePill()
+   const float wide = std::min(first + WideOf(words->GetLabelInfo().font, plain) + PILL_EDGE, PLATE_WIDE);
+   words->SetPosition(first, words->GetYPosition());
+   back->SetWidth(wide);
++  const bool joined = Shape() != Size::SMALL && m_placed.Together(Area::LARGE) &&
++                      (m_size == Size::LARGE || TabOf(m_view) == 4);
++  const float line = joined ? Area::INNER + m_placed.extra : Area::LINE;
++  back->SetVisible(!joined);
++  words->SetHeight(line);
++  if (auto* hatch = GetControl(PILL_HATCH))
++    hatch->SetPosition(hatch->GetXPosition(), (line - hatch->GetHeight()) * 0.5f);
++  if (joined)
++  {
++    const CRect box = m_placed.Plate(Area::LARGE, MARGIN, PLATE_LEFT, PLATE_WIDE);
++    Move(PILL, PLATE_LEFT + PLATE_WIDE - wide, box.y2 - line - 1.0f);
++    return;
++  }
+   if (Shape() == Size::SMALL)
+   {
+     const auto* corner = GetControl(CORNER);
+     if (!corner)
+       return;
+-    const bool right = Corner() == 2 || Corner() == 4, above = corner->GetYPosition() > 540.0f;
++    const bool right = Corner() == 2 || Corner() == 4, above = Corner() >= 3 && !m_placed.high;
+     Move(PILL, right ? 1920.0f - MARGIN - wide : MARGIN,
+-         above ? corner->GetYPosition() - PILL_GAP - PILL_TALL : corner->GetYPosition() + CORNER_TALL + PILL_GAP);
++         above ? corner->GetYPosition() - Area::GAP - Area::LINE : corner->GetYPosition() + CORNER_TALL + Area::GAP);
+     return;
+   }
+   const auto* plate = GetControl(PLATE);
+   const auto* plateBack = GetControl(PLATE_BACK);
+   if (!plate || !plateBack)
+     return;
+-  const bool above = plate->GetYPosition() + plateBack->GetHeight() / 2.0f > 540.0f;
+-  // (what is said of the picture is on it; the keys, by the plate that they are of)
+-  if (const float top = std::max(m_placed[1], m_placed[2]) + 32.0f;
+-      painted && above && top + PILL_TALL + PILL_GAP < plate->GetYPosition())
+-    Move(PILL, PLATE_LEFT + PLATE_WIDE - wide, top);
+-  else
+-    Move(PILL, PLATE_LEFT + PLATE_WIDE - wide,
+-       above ? plate->GetYPosition() - PILL_GAP - PILL_TALL : plate->GetYPosition() + plateBack->GetHeight() + PILL_GAP);
++  Move(PILL, PLATE_LEFT + PLATE_WIDE - wide,
++       m_placed.Status(plate->GetYPosition(), plateBack->GetHeight(), painted));
+ }
+ 
+ //! The words along the scale of each graph, where their light is
+@@ -1253,7 +1426,7 @@ void CGUIDialogHadesScopes::ArrangeWords()
+   const bool measured = s.state == State::MEASURED && s.outStats.valid;
+   const auto player = Player();
+   const double total = m_heldAt >= 0 ? m_heldLength : player ? player->GetTotalTime() : 0;
+-  const double length = std::max(total / 1000.0, s.lastSecond + 1.0);
++  const double length = s.FilmSpan(total / 1000.0);
+   const double now = (m_heldAt >= 0 ? m_heldAt : player ? player->GetTime() : 0) / 1000.0;
+   const auto format = length >= 3600.0 ? TIME_FORMAT_HH_MM : TIME_FORMAT_MM_SS;
+   // (each unit goes right after its number)
+@@ -1544,7 +1717,7 @@ void CGUIDialogHadesScopes::DrawFilm(const CRect& where, uint32_t alpha)
+ {
+   const auto player = Player();
+   const double total = (m_heldAt >= 0 ? m_heldLength : player ? player->GetTotalTime() : 0) / 1000.0;
+-  const double length = std::max(total, m_shown.lastSecond + 1.0);
++  const double length = m_shown.FilmSpan(total);
+   const float line = std::max(1.0f, std::round(where.Height() / 200.0f));
+   CGUITexture::DrawQuad(CRect(where.x1, where.y2 - 2.0f * line, where.x2, where.y2), Faded(FAINT, alpha));
+   m_filmPeak.Draw(where, Faded(0xFF8E99AD, alpha));
+@@ -1577,7 +1750,8 @@ void CGUIDialogHadesScopes::Render()
+   // (faded with the window as it opens and closes)
+   const uint32_t alpha = gfx.MergeAlpha(0xFFFFFFFF) >> 24;
+   // where the picture is at a limit: on it, in the pixels of the output (as the interface's), and under the window
+-  if (blends && Paints() && m_marks.texture && m_shown.state == State::MEASURED && m_shown.outStats.valid)
++  if (blends && Paints() && m_marks.texture && m_shown.state == State::MEASURED &&
++      m_shown.outStats.valid && !m_shown.late && !m_shown.clippingPending)
+   {
+     whole();
+     // (each stroke with its shade beside it: seen on the brightest of a picture too, which is where most of them are)
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.h b/xbmc/dialogs/GUIDialogHadesScopes.h
+index b2759543ee3246e902a50e0b454d60cd8d32f4c5..7be2721ff27734d80aab4da68dcdff1a1876eb16 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.h
++++ b/xbmc/dialogs/GUIDialogHadesScopes.h
+@@ -13,6 +13,7 @@
+ #include "utils/ColorUtils.h"
+ #include "utils/Geometry.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstdint>
+ #include <memory>
+@@ -103,6 +104,7 @@ public:
+ protected:
+   bool LoadXML(const std::string& strPath, const std::string& strLowerPath) override;
+   void OnWindowLoaded() override;
++  bool Animate(unsigned int currentTime) override;
+   void OnInitWindow() override;
+   void OnDeinitWindow(int nextWindowID) override;
+ 
+@@ -142,11 +144,140 @@ private:
+   void Set(const char* name, const std::string& value);
+ 
+   void Arrange();
+-  bool MakesRoom() const;
+   void MakeWay();
+-  std::array<float, 4> Around() const;
+-  CRect PlateAt(const std::array<float, 4>& by) const;
+-  static CRect CornerAt(int corner, const std::array<float, 4>& by);
++  bool WaitingForSample() const
++  {
++    return m_heldAt < 0 && m_shown.late && m_shown.state == HADES_SCOPES::State::MEASURED &&
++           m_shown.outStats.valid;
++  }
++  struct Area
++  {
++    bool high;
++    float top;
++    float bottom;
++    float first;
++    float last;
++    float scale{1.0f};
++    float across{1.0f};
++    float extra{0.0f}; //!< Taller line for the translated warning on a shared plate.
++    bool operator==(const Area&) const = default;
++
++    // The color chart starts at 20 and the last label ends at 567 in
++    // DialogHadesScopes.xml. Between those rows, keep all plots and type
++    // at their normal size. Put the message after them if space is tight.
++    static constexpr float LARGE = 580.0f;
++    static constexpr float LINE = 58.0f;
++    static constexpr float GAP = 14.0f;
++    static constexpr float INNER = 26.0f;
++    static constexpr float CONTENT = 567.0f + 2.0f + INNER + 1.0f;
++    static constexpr float MINIMUM = CONTENT - 20.0f;
++
++    constexpr bool Together(float tall) const
++    {
++      return tall == LARGE && bottom - top < tall + GAP + LINE;
++    }
++
++    // An off-center custom screen can leave less than the height of the
++    // controls even with no padding. Only then fit both axes equally.
++    constexpr float Middle() const { return (top + bottom) * 0.5f; }
++
++    constexpr Area Fit(float need) const
++    {
++      const float room = bottom - top;
++      const float zoom = std::min(across, room / need);
++      if (zoom <= 0.0f || zoom >= 1.0f)
++        return *this;
++      const float mid = Middle();
++      const float half = room * 0.5f / zoom;
++      return {high, mid - half, mid + half, mid + (first - mid) / zoom,
++              mid + (last - mid) / zoom, zoom};
++    }
++
++    constexpr Area ForPlate(float tall, bool warning) const
++    {
++      const float reserve = warning && Together(tall) ? 48.0f - INNER : 0.0f;
++      Area fit = Fit(tall == LARGE ? MINIMUM + reserve : tall + GAP + LINE);
++      if (fit.Together(tall))
++        fit.extra = reserve;
++      return fit;
++    }
++
++    constexpr CRect Seen(const CRect& box) const
++    {
++      if (scale == 1.0f)
++        return box;
++      const float mid = Middle();
++      return {960.0f + (box.x1 - 960.0f) * scale, mid + (box.y1 - mid) * scale,
++              960.0f + (box.x2 - 960.0f) * scale, mid + (box.y2 - mid) * scale};
++    }
++
++    constexpr CRect Plate(float tall, float margin, float left, float width) const
++    {
++      const float room = bottom - top;
++      float space = GAP + LINE;
++      if (Together(tall))
++      {
++        tall = std::clamp(room, MINIMUM + extra, CONTENT + extra);
++        space = 0.0f;
++      }
++      const float outside = std::clamp(room - tall - space, 0.0f, margin);
++      const float y = high ? top + outside : bottom - outside - tall;
++      return {left, y, left + width, y + tall};
++    }
++
++    constexpr float Status(float y, float tall, bool painted) const
++    {
++      // The middle of a top plate can fall below the middle of the GUI.
++      // Follow the chosen side even on a screen anchored to one edge.
++      if (high)
++        return y + tall + GAP;
++      const float onPicture = first + 32.0f;
++      return painted && onPicture + LINE + GAP < y ? onPicture : y - GAP - LINE;
++    }
++  };
++  struct Canvas
++  {
++    CRect gui;
++    float height;
++    float first;
++    float last;
++    bool shaped{false};
++    float across{1.0f};
++
++    // The skin can zoom past the edges of the fitted GUI. Keep as much
++    // of that zoom as the full plate and its corner positions allow.
++    static constexpr float Across(float clip, float canvas, float wide)
++    {
++      return clip > 0.0f && canvas > 0.0f && wide > 0.0f
++                 ? std::min(1.0f, (clip / canvas) * (1920.0f / wide))
++                 : 1.0f;
++    }
++
++    //! Give the plate its chosen margin, and the corners the visible rows of the picture.
++    constexpr Area Rows(const CRect& video, float inset, bool high) const
++    {
++      const float unit = 1080.0f / gui.Height();
++      const float start = video.IsEmpty() ? 0.0f : (video.y1 - gui.y1) * unit;
++      const float end = video.IsEmpty() ? 1080.0f : (video.y2 - gui.y1) * unit;
++      // The projector's band applies to the output, not a second time to the part
++      // where Kodi fitted the GUI. An anchored screen has unequal edges.
++      float top = inset;
++      float bottom = 1080.0f - inset;
++      if (shaped)
++      {
++        const float band = inset * height / 1080.0f;
++        top = std::max(0.0f, (std::max(first, band) - gui.y1) * unit);
++        bottom = std::min(1080.0f, (std::min(last, height - band) - gui.y1) * unit);
++      }
++      return {high, top, bottom, std::max(top, start), std::min(bottom, end), 1.0f, across};
++    }
++  };
++  Canvas CanvasOf() const;
++  bool MakesRoom(const CRect& gui) const;
++  Area Around() const;
++  //! Screen coordinates for occlusion tests. To place controls, ask for the unscaled layout too.
++  CRect PlateAt(const Area& by, Area* layout = nullptr) const;
++  static CRect CornerAt(int corner, const Area& by, Area* layout = nullptr);
+   static CRect SeenOf(const CGUIControlGroup& group, const CRect& screen);
+   void ArrangeTabs();
+   void ArrangeLegend(float end);
+@@ -200,12 +331,18 @@ private:
+   uint64_t m_generation = 0;
+   bool m_changed = false;
+   bool m_arranged = false;
++  struct
++  {
++    float pair{0.0f};
++    float withAverage{0.0f};
++  } m_legend;
+   bool m_paused = false;
+   bool HoldReading(int64_t length); //!< \return there was one to hold
+   int64_t m_heldAt{-1}; //!< playback position of the held measurement
+   int64_t m_heldLength{0};
+   int64_t m_second = -1; //!< of the film, that its graph was last drawn at
+-  std::array<float, 4> m_placed{}; //!< what Arrange() placed the plate by
++  Area m_room{};
++  Area m_placed{}; //!< what Arrange() placed the plate by
+   unsigned int m_hintUntil = 0;
+   unsigned int m_wordsAt = 0;
+   bool m_wordsDue = false;
+diff --git a/xbmc/network/hadesweb/WebPicture.cpp b/xbmc/network/hadesweb/WebPicture.cpp
+index 5bd0febf5831a864d197cbb0b624b8e6e1d95c77..1938942086cdd9e446a1a129bb04848db263c62b 100644
+--- a/xbmc/network/hadesweb/WebPicture.cpp
++++ b/xbmc/network/hadesweb/WebPicture.cpp
+@@ -652,28 +652,33 @@ uint64_t g_making = 0;
+ //! (HADES_SCOPES::FilmSeen()), whether it is this page that looks or the TV
+ std::map<int, int> g_lost;
+ std::string g_lostOf;
++unsigned int g_lostVideo = 0;
+ int g_lateSeen = 0;
+ 
+-void Remember()
++void Remember(bool opening = false)
+ {
+-  if (!HADES_SCOPES::IsOpenAfar())
++  if (!HADES_SCOPES::IsOpenAfar() || Clock() - g_asked > METERS_LEFT_MS)
+     return;
+   const std::string film = Player()->IsPlayingVideo() ? g_application.CurrentFile() : "";
+   const auto& cache = CServiceBroker::GetDataCacheCore();
+   const int late = cache.GetVideoDropped() + cache.GetVideoSkipped();
+-  if (film != g_lostOf)
++  const unsigned int video = Video();
++  if (film != g_lostOf || video != g_lostVideo)
+   {
+     g_lost.clear();
+     g_lostOf = film;
+-    g_lateSeen = late;
++    g_lostVideo = video;
+   }
+-  if (late > g_lateSeen && !film.empty())
++  else if (!opening && late > g_lateSeen && !film.empty())
+   {
+-    const auto seen = HADES_SCOPES::FilmSeen();
+-    const int at = static_cast<int>(Player()->GetTime() / 1000);
+-    const auto it = std::ranges::lower_bound(seen, at, {}, &HADES_SCOPES::FilmSecond::at);
+-    if (!seen.empty())
+-      g_lost[(it == seen.end() ? seen.back() : *it).at] += late - g_lateSeen;
++    // Past joins a mark to the light of the same second, even if the measurement arrives later.
++    const int64_t ms = Player()->GetTime();
++    if (ms >= 0 && ms / 1000 <= INT32_MAX)
++    {
++      g_lost[static_cast<int>(ms / 1000)] += late - g_lateSeen;
++      if (g_lost.size() > HADES_SCOPES::FilmLight::MOST)
++        g_lost.erase(g_lost.begin());
++    }
+   }
+   g_lateSeen = late;
+ }
+@@ -1097,8 +1102,12 @@ bool Measure()
+ {
+   if (!Player()->IsPlayingVideo())
+     return false;
+-  g_asked = Clock();
++  const int64_t now = Clock();
++  const bool opening = !HADES_SCOPES::IsOpenAfar() || now - g_asked > METERS_LEFT_MS;
++  g_asked = now;
+   HADES_SCOPES::OpenAfar();
++  if (opening)
++    Remember(true); // The total includes the time away. The graph has no observations for that interval.
+   Watch();
+   return true;
+ }
+@@ -1170,6 +1179,12 @@ public:
+   Told Tell(const LiveAsk& ask, bool newer, bool picture) override
+   {
+     Told told;
++    if (m_afar.shown.state == HADES_SCOPES::State::MEASURED && !HADES_SCOPES::IsCurrentVideo(m_afar.shown))
++    {
++      // Retire this generation without presenting a sample from the previous open.
++      told.said = newer ? R"({"state":"wait"})" : "{}";
++      return told;
++    }
+     CVariant out(CVariant::VariantTypeObject);
+     if (ask.graphs & LiveAsk::LAST)
+       LastOnes(out, !ask.has,
+@@ -1181,7 +1196,7 @@ public:
+     if (newer)
+     {
+       Figures(out, m_afar, ask.graphs, [&told](CVariant&, const char* name, View bytes) { told.parts.push_back({name, bytes}); });
+-      if (picture && m_afar.shown.state == HADES_SCOPES::State::MEASURED)
++      if (picture && m_picture.generation == m_afar.generation && m_afar.shown.state == HADES_SCOPES::State::MEASURED)
+         AddPicture(out, ask, told);
+     }
+     told.said = Json(out);
+@@ -1378,6 +1393,7 @@ void StopPicture()
+   g_watch.reset();
+   g_lost.clear();
+   g_lostOf.clear();
++  g_lostVideo = 0;
+   const std::lock_guard lock(g_photoLock);
+   g_photo.reset();
+   g_making = 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 1198cf3513e1c01d1c1645cf432f145da98335cc..8aab899dcb57591a4fb9d31bda7b2228c170025f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -945,7 +945,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   // Hades: the menus in Dolby Vision (CDVMenus)
+   if (m_dvMenus)
+   {
+-    PresentDVMenus(rendered);
++    count.accepted = PresentDVMenus(rendered);
+     SendDisplayReset();
+     return;
+   }
+@@ -11194,13 +11194,32 @@ unsigned int CWinSystemGbmGLESContext::GetCaptureFramebuffer(int& width, int& he
+   return m_dvBridge->GetPQFramebuffer();
+ }
+ 
++bool CWinSystemGbmGLESContext::MeasureWithMenus(std::function<void()> measure)
++{
++  if (!m_dvMenus || !m_dvMenusSdr || m_dvMenusSdrDrawn != m_dvMenusSdrPass)
++    return false;
++  m_dvMenusMeasure = std::move(measure);
++  return true;
++}
++
+ bool CWinSystemGbmGLESContext::SentPicture(HADES_SCOPES::OutputSource& out, int width, int height) const
+ {
+   dvbridge_sent sent;
+-  if (!HasCaptureFramebuffer() || !m_dvFrame || !m_dvBridge || !m_dvBridge->Sent(sent) || sent.raster[0] != width ||
+-      sent.raster[1] != height)
++  if (!HasCaptureFramebuffer() || !m_dvFrame || !m_dvBridge)
+     return false;
+   using Kind = HADES_SCOPES::OutputSource::Kind;
++  if (m_dvMenusMeasuring)
++  {
++    // The menus in Dolby Vision, with an SDR video: their picture before the GUI is drawn over it.
++    // It is copied at once.
++    out.kind = Kind::PICTURE;
++    out.framebuffer = m_dvBridge->GetPQFramebuffer();
++    out.topFirst = true;
++    return out.framebuffer != 0 && width == DVBRIDGE::TRANSPORT_WIDTH &&
++           height == DVBRIDGE::TRANSPORT_HEIGHT;
++  }
++  if (!m_dvBridge->Sent(sent) || sent.raster[0] != width || sent.raster[1] != height)
++    return false;
+   const auto copy = [](const auto& from, auto& to) { std::ranges::copy(from, to.begin()); };
+   copy(sent.to_rgb, out.sent.toRgb);
+   copy(sent.offset, out.sent.offset);
+@@ -13120,6 +13139,7 @@ void CWinSystemGbmGLESContext::DVMenusUpdate()
+   // Hades: a pass of the GUI (the framebuffer of an SDR video that goes out with them is cleared once in each),
+   // and that framebuffer given back once none goes out with them
+   ++m_dvMenusSdrPass;
++  m_dvMenusMeasure = nullptr;
+   if (!m_dvMenusSdr && !m_sdrAsHdr10 && m_dvMenusSdrFbo.IsValid())
+     DVMenusReleaseSdrFbo();
+   DVMenusKeepStep();
+@@ -13693,7 +13713,7 @@ bool CWinSystemGbmGLESContext::DVMenusPrepare()
+   return true;
+ }
+ 
+-void CWinSystemGbmGLESContext::PresentDVMenus(bool rendered)
++bool CWinSystemGbmGLESContext::PresentDVMenus(bool rendered)
+ {
+   m_dvDrawnOver = false;
+   if (!rendered)
+@@ -13705,7 +13725,7 @@ void CWinSystemGbmGLESContext::PresentDVMenus(bool rendered)
+     m_dvFrame = false;
+     m_dvMenusPrepareFailed = false;
+     KODI::TIME::Sleep(10ms);
+-    return;
++    return false;
+   }
+   // a GUI that drew nothing over the black (CompositeGui() prepared no frame): a black frame of the menus
+   if (m_dvMenusTarget && !m_dvFrame && !m_dvMenusPrepareFailed)
+@@ -13717,7 +13737,7 @@ void CWinSystemGbmGLESContext::PresentDVMenus(bool rendered)
+                                 : "a frame of them could not be prepared (the line above says why)",
+                true);
+     m_dvMenusPrepareFailed = false;
+-    return;
++    return false;
+   }
+   const auto presentStart = std::chrono::steady_clock::now();
+   bool presented = false;
+@@ -13731,6 +13751,7 @@ void CWinSystemGbmGLESContext::PresentDVMenus(bool rendered)
+     if (swapped)
+     {
+       glFinish();
++      HADES_SCOPES::CountForCommit();
+       DVFlip flip;
+       const auto atomic = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+       plainFrame = m_outputHandover.TransportOn() && atomic && !atomic->HasPendingRequest();
+@@ -13753,13 +13774,13 @@ void CWinSystemGbmGLESContext::PresentDVMenus(bool rendered)
+   if (!presented)
+   {
+     DVMenusEnd("a frame of them could not be packed or was refused by the driver", true);
+-    return;
++    return false;
+   }
+   // their frames reach the display (CDVPresentStall), as those of a video must
+   if (m_dvPresentStall.Presented(plainFrame, presentMs, false) == CDVPresentStall::Verdict::GIVE_UP)
+   {
+     DVMenusEnd("their frames do not reach the display (their flips do not come)", true);
+-    return;
++    return false;
+   }
+   m_dvMenusFrames++;
+   if (!m_dvMenusShown)
+@@ -13769,6 +13790,7 @@ void CWinSystemGbmGLESContext::PresentDVMenus(bool rendered)
+     CLog::Log(LOGINFO, "DVBridge: the first frame of the menus in Dolby Vision went out ({:.0f} ms)",
+               presentMs);
+   }
++  return true;
+ }
+ 
+ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+@@ -14079,6 +14101,12 @@ void CWinSystemGbmGLESContext::DVMenusDrawSdrVideo(const dvbridge_graphics_range
+   // (into the logical orientation of the picture of the bridge, its first row the top: CompositeGui())
+   if (const auto target = m_dvBridge ? m_dvBridge->GetPQFramebuffer() : 0)
+     DrawSdrVideoInto(target, DVBRIDGE::TRANSPORT_WIDTH, DVBRIDGE::TRANSPORT_HEIGHT, true, expand);
++  if (const auto measure = std::exchange(m_dvMenusMeasure, nullptr))
++  {
++    m_dvMenusMeasuring = true;
++    measure();
++    m_dvMenusMeasuring = false;
++  }
+ }
+ 
+ void CWinSystemGbmGLESContext::DrawSdrVideoInto(
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index e1de7e1935947cd4b7432aada3e54ee5e0178c26..0491fc5185063a2fb12962f90da621b6a5326997 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -326,6 +326,11 @@ public:
+   //! tunnel, whose region it has set (render thread; dvbridge_render_sent()). \return false where there is nothing to
+   //! read, or the output is not width x height
+   bool SentPicture(HADES_SCOPES::OutputSource& out, int width, int height) const;
++  //! ... the signal is Low-Latency, which Hades maps to the display
++  bool SentLowLatency() const { return m_dvBridge && m_dvBridge->LowLatency(); }
++  //! Hades (3.1): an SDR video that goes out with the menus in Dolby Vision is in the picture sent only once they are
++  //! composited (DVMenusDrawSdrVideo()): what measures this frame is run there. \return false where it does not go out so
++  bool MeasureWithMenus(std::function<void()> measure);
+   //! Hades: with native Dolby Vision, the metadata of the picture of that framebuffer: the one
+   //! composed as the RPU says (its source display and its L6), or in Low-Latency the one mapped to
+   //! the display (its peak); HDR over the tunnel and the ordinary output: the window system's
+@@ -2054,6 +2059,9 @@ private:
+   //! ... the framebuffer of its pictures (10 bits a component), the passes of the GUI (DVMenusUpdate()) that it
+   //! was cleared in and drawn in, the framebuffer bound before it, and a framebuffer that could not be made
+   CFrameBufferObject m_dvMenusSdrFbo;
++  //! ... and what measures it in this pass of the GUI (MeasureWithMenus()), with the picture sent there to be read
++  std::function<void()> m_dvMenusMeasure;
++  bool m_dvMenusMeasuring = false;
+   int m_dvMenusSdrFboWidth = 0;
+   int m_dvMenusSdrFboHeight = 0;
+   uint64_t m_dvMenusSdrPass = 0;
+@@ -2145,7 +2153,7 @@ private:
+   void DVMenusStop(const char* why) override;
+   void Hdr10MenusLeave(const char* why) override;
+   bool DVMenusPrepare();
+-  void PresentDVMenus(bool rendered);
++  bool PresentDVMenus(bool rendered);
+   bool DVMenusAfterVideo();
+   void DVMenusHandToVideo();
+   /*!

@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:48:49 +0000
+Subject: [PATCH] Dolby Vision: a live stream that changes its transfer half
+ way
+
+When a stream went on in another format, as live TV and joined files
+can, its HDR10, HLG or SDR was drawn as the format that it had opened
+with, and looked wrong. Each part now goes out as what it is. Only HDR10
+is adapted to the display, and Dolby Vision that is made here goes on
+when the color of the stream comes back.
+---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 25 +++++++++++++++--
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |  4 +++
+ .../VideoRenderers/DVBridgeGLES.cpp           |  5 ++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  3 +-
+ xbmc/utils/HdrColour.h                        | 28 +++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 20 ++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  2 ++
+ 7 files changed, 82 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 2181abcce3f3f94727f2f24705a889efe4be8dd7..88df702e811b639b3095a1269cb41c0ccca98ef9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -590,6 +590,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   // that
+   // says it too, or one whose own metadata are measured in place, never)
+   m_dvHlg = hints.doviFromHlg && hints.doviMeasured && !m_dvMeasuredInPlace;
++  m_dvColourSeen = false;
++  m_dvColourOther = false;
+   m_dvMeasuredPlaceholderTold = false;
+   m_dvMeasuredPlaceholder.clear();
+   if (m_dvMeasured)
+@@ -3349,8 +3351,24 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   pVideoPicture->strDVELType.clear();
+ #ifdef HAVE_DVBRIDGE
+   // Hades: Dolby Vision made from HDR10+ or measured is that for native output only (Open())
+-  if ((m_dvFromHdr10Plus || m_dvMeasured) && !m_dvNativeOutput)
+-    pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10;
++  // (Hades 3.1: from HLG, the HLG it is), and only of pictures of the colour that the stream was opened with
++  if (m_dvFromHdr10Plus || m_dvMeasured)
++  {
++    const bool other = KODI::UTILS::OfAnotherColour(m_dvHlg, m_dvColourSeen, pVideoPicture->color_transfer);
++    if (other != m_dvColourOther)
++    {
++      m_dvColourOther = other;
++      CLog::Log(LOGINFO, "DV: the pictures of this video {}",
++                other ? "are of another transfer now than the one that Dolby Vision is made from: they are sent as "
++                        "what they are"
++                      : "are again of the transfer that Dolby Vision is made from");
++    }
++    if (other)
++      pVideoPicture->hdrType = KODI::UTILS::HdrTypeOfPicture(
++          StreamHdrType::HDR_TYPE_NONE, AVCOL_TRC_UNSPECIFIED, 0, pVideoPicture->color_transfer);
++    else if (!m_dvNativeOutput)
++      pVideoPicture->hdrType = m_dvHlg ? StreamHdrType::HDR_TYPE_HLG : StreamHdrType::HDR_TYPE_HDR10;
++  }
+ #endif
+ 
+ #if defined(TARGET_DARWIN_TVOS)
+@@ -3433,7 +3451,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   pVideoPicture->doviBaseIsPicture = DVBRIDGE::BaseLayerIsKnownPicture(
+       m_hints.dovi.dv_profile, m_hints.dovi.dv_bl_signal_compatibility_id);
+   pVideoPicture->doviBaseTransfer =
+-      m_dvHlg ? DVBRIDGE::BASE_LAYER_HLG_TO_PQ
++      m_dvHlg && pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION
++              ? DVBRIDGE::BASE_LAYER_HLG_TO_PQ
+               : DVBRIDGE::BaseLayerTransferOf(m_hints.dovi.dv_profile,
+                                               m_hints.dovi.dv_bl_signal_compatibility_id);
+   pVideoPicture->doviBaseRefused = false;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 6897f214c9ff0e2431d482382b8356e3341d271a..a82538fd77c13d10d986ff6d89e730e29308e106 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -214,6 +214,10 @@ protected:
+   //! where
+   //! native output is not had they are given back as the HLG pictures they are
+   bool m_dvHlg{false};
++  //! Hades (3.1): Dolby Vision made here: a picture of the transfer that the stream was opened with came
++  //! (KODI::UTILS::OfAnotherColour()), and pictures of another one play as what they are now
++  bool m_dvColourSeen{false};
++  bool m_dvColourOther{false};
+   //! Hades: ... in place of the stream's own Dolby Vision metadata, as the user chose for the video
+   //! (DVBRIDGE::OutputChoice::MEASURED): its RPU and its enhancement layer are left aside
+   bool m_dvMeasuredInPlace{false};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 76eb95422b3a3bc97c10a875869b33125e1646e1..df69a7c397e30cc1807f2720992652678eb0fa72 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -3827,6 +3827,11 @@ bool CDVBridgeGLES::ConversionOutputAdapted(const VideoPicture& picture,
+ {
+   if (!mapping.enabled || mapping.target != DVBRIDGE_HDR10_TARGET_HDR10 || !(mapping.peak > 0))
+     return false;
++  // (Hades 3.1: what is sent keeps the colour of the picture, and it is drawn in PQ: of any other the display would be
++  // told what it is not)
++  if (picture.color_transfer != AVCOL_TRC_SMPTE2084 || picture.color_primaries != AVCOL_PRI_BT2020 ||
++      picture.color_space != AVCOL_SPC_BT2020_NCL)
++    return false;
+   output.SetParams(picture);
+   output.hdr10PlusVsif.reset();
+   const double mdl = picture.hasDisplayMetadata && picture.displayMetadata.has_luminance &&
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 7139fc73c62ec56d8ac1dea045f1eeae0506a899..4e609b11a6f5f0e58857aff243ef069d620a2e1a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -837,7 +837,8 @@ public:
+    *             MaxCLL (MaxCLL kept where it is lower), MaxFALL not known (the mapping changes the
+    *             average of a frame); else the values of the video; the primaries of the gamut it is
+    *             mapped into; never HDR10+ (its dynamic metadata describe the picture as mastered)
+-   * \return false where the mapping is no adaptation to a display (off, or to SDR)
++   * \return false where the mapping is no adaptation to a display (off, or to SDR), or the picture is not one of PQ
++   *         in BT.2020
+    */
+   static bool ConversionOutputAdapted(const VideoPicture& picture,
+                                       VideoPicture& output,
+diff --git a/xbmc/utils/HdrColour.h b/xbmc/utils/HdrColour.h
+index 0e00c2f40efc401a8c06ffd3f833b4b67f62f150..a1635faa5401253958722f7ccca4d8d2c689bcb9 100644
+--- a/xbmc/utils/HdrColour.h
++++ b/xbmc/utils/HdrColour.h
+@@ -80,5 +80,33 @@ inline StreamHdrType HdrTypeOfPicture(StreamHdrType type,
+   return type;
+ }
+ 
++/*!
++ * \brief Hades: whether a picture is of another colour than the stream that Dolby Vision is made from
++ *
++ * Dolby Vision made here from HDR10, HDR10+ or HLG is made for the transfer that the stream had when it was opened,
++ * and a stream can go on in another one (live television, files joined): PQ taken for HLG, or SDR taken for PQ, is
++ * drawn wrong from there on. Such a picture is sent as what it is, and Dolby Vision goes on with the first one of the
++ * colour it was opened with. An HDR transfer that is not that one is always another. An SDR one is only where a
++ * picture of the right one came before: a container may say PQ of pictures that say BT.709, and those are of the
++ * stream as it was opened. One that says nothing is never another, nor is one of BT.2020 in a stream of HLG, which
++ * many broadcasts give with HLG said beside it (HlgTransferOf()).
++ * \param hlg the stream was opened as HLG (else PQ)
++ * \param[in,out] seen a picture of its transfer came already
++ */
++inline bool OfAnotherColour(bool hlg, bool& seen, AVColorTransferCharacteristic transfer)
++{
++  if (transfer == (hlg ? AVCOL_TRC_ARIB_STD_B67 : AVCOL_TRC_SMPTE2084))
++  {
++    seen = true;
++    return false;
++  }
++  if (transfer == AVCOL_TRC_ARIB_STD_B67 || transfer == AVCOL_TRC_SMPTE2084)
++    return true;
++  if (transfer == AVCOL_TRC_UNSPECIFIED || transfer == AVCOL_TRC_RESERVED0 || transfer == AVCOL_TRC_RESERVED ||
++      (hlg && (transfer == AVCOL_TRC_BT2020_10 || transfer == AVCOL_TRC_BT2020_12)))
++    return false;
++  return seen;
++}
++
+ } // namespace UTILS
+ } // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index c5219e74f30729fc087442f157a9f492befc5416..11983d1ebce64c31abbcc4c36c48e7fd3fb2f5dc 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -5889,6 +5889,22 @@ bool CWinSystemGbmGLESContext::Hdr10AdaptWanted(const VideoPicture& picture)
+   // be adapted to
+   if (HdrAsSdr(picture))
+     return false;
++  // Hades (3.1): nor one of another colour, whatever was decided for the video: a stream can go from HDR10 to HLG
++  // or SDR and back (live television, files joined). Such a picture takes no decision made for one of HDR10, and
++  // makes none for those that come after it: the first of HDR10 decides
++  if (picture.color_transfer != AVCOL_TRC_SMPTE2084)
++    return false;
++  if (picture.color_primaries != AVCOL_PRI_BT2020 || picture.color_space != AVCOL_SPC_BT2020_NCL)
++  {
++    // (told once a video, as the decision is)
++    if (const uint32_t video = m_hdr10Adapt.Video(); m_hdr10AdaptColourTold.exchange(video) != video)
++    {
++      bool peakSet = false;
++      const HDR10_ADAPT::CState::Snapshot s = Hdr10AdaptDecide(picture, peakSet);
++      Hdr10AdaptTell(s, peakSet, false);
++    }
++    return false;
++  }
+   // Hades: decided once a video: the first caller decides in local and publishes it, one that comes
+   // meanwhile uses its own (HDR10_ADAPT::CState; the second independent review of 1.0 RC6)
+   bool peakSet = false, published = false;
+@@ -20409,7 +20425,9 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+   // last second (a renderer that cannot, or a failure: kodi.log says which)
+   info["hades.out.adapt"] = "";
+   info["hades.out.adaptpeaks"] = "";
+-  if (const HDR10_ADAPT::CState::Snapshot adapt = m_hdr10Adapt.Read(); adapt.ready)
++  // (Hades 3.1: of the picture that is there now: in a stream that went on in HLG or SDR it is no business of it)
++  if (const HDR10_ADAPT::CState::Snapshot adapt = m_hdr10Adapt.Read();
++      adapt.ready && GetSourceColour().transfer == static_cast<int>(AVCOL_TRC_SMPTE2084))
+   {
+     const char* code = HDR10_ADAPT::Code(adapt.decision.verdict, adapt.mode);
+     const int64_t nowNs =
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index b487b467eaac84b76ddf06ab200ef29b42c04c12..eaefb227fa0056c4b0e0a75e9024f4e92ac224ce 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1533,6 +1533,8 @@ private:
+   //! of every 10 s is of, render thread)
+   HDR10_ADAPT::CState m_hdr10Adapt;
+   std::atomic<int64_t> m_hdr10AdaptShownNs{0};
++  //! (Hades 3.1: the video, HDR10_ADAPT::CState::Video(), that was told that its colour is not adapted; any thread)
++  std::atomic<uint32_t> m_hdr10AdaptColourTold{UINT32_MAX};
+   uint32_t m_hdr10AdaptStatsVideo = UINT32_MAX;
+   //! The decision of a picture, made in local (HDR10_ADAPT::Decide()), and what it is told with
+   HDR10_ADAPT::CState::Snapshot Hdr10AdaptDecide(const VideoPicture& picture, bool& peakSet);

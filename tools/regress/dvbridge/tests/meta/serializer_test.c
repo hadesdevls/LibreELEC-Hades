@@ -32,7 +32,10 @@
 // line.
 //
 // With a bridge that has the form of the metadata (DVBRIDGE_FORM: dvbridge_set_form()), its last section checks that form
-// against what a licensed core sent, byte for byte, and each part of it alone; it prints no BYTES line.
+// against what a licensed core sent, byte for byte, and each part of it alone; it prints no BYTES line. Each form of
+// the level 5 block is then prepared on the same 192 frames, a line "FORMS <n> ..." for each, which the runner compares
+// with ref/meta/form-bytes.txt, the bytes of the bridge of 3.0.1. With one that can be told the bars measured in the
+// picture (DVBRIDGE_MEASURED_AREA), section 18 checks the form that sends them, and that no other reads them.
 //
 // With a bridge that can take a scene up, brighter than mastered (DVBRIDGE_BRIGHTER: dvbridge_set_brighter()), its
 // section checks the level 1 block sent against the curve written again from its definition, the trims left out,
@@ -400,6 +403,71 @@ static void Refused(const char* what, struct dvbridge_context* ctx, const struct
   Check(why && strstr(why, word) != NULL, line);
 }
 
+#ifdef DVBRIDGE_DV_L5_OF_PICTURE
+// Read both the mask and the level 5 block on the wire. Do not add BYTES lines to the reference stream.
+static int L5Matches(const struct dvbridge_candidate* c, unsigned height, int ignored)
+{
+  const struct frame f = Read(c);
+  const unsigned expected[4] = {0, 0, height, height};
+  struct dvbridge_reading r;
+  return Full(&f) && f.hasL5 && !memcmp(f.l5, expected, sizeof(expected)) &&
+         !memcmp(f.margins, expected, sizeof(expected)) && dvbridge_candidate_reading(c, &r) &&
+         (r.l5_ignored != NULL) == ignored;
+}
+
+static void L5PendingTests(void)
+{
+  struct md d = NewMetadata();
+  AddL1(&d, 62, 1000, 3000);
+  AddL5(&d, 0, 0, 276, 276);
+  struct dvbridge_context* ctx = dvbridge_create();
+  dvbridge_set_cm40_video(ctx, 7, false, NULL);
+  const struct dvbridge_geometry crop = {3840, 1608, 0, 276, 3840, 1608};
+  const unsigned offsets[4] = {0, 0, 276, 276};
+
+  // The measurement arrives after preparing a frame but before presenting it. It applies from the next frame.
+  for (int on = 1; on >= 0; --on)
+  {
+    dvbridge_l5_of_picture(ctx, 7, !on);
+    struct dvbridge_candidate* c = dvbridge_prepare(ctx, d.m, d.size, (1 - on) * 100000, crop, false);
+    dvbridge_l5_of_picture(ctx, 7, on);
+    int presented = L5Matches(c, on ? 276 : 552, 0) && dvbridge_commit(ctx, c);
+    dvbridge_candidate_destroy(c);
+    c = dvbridge_prepare(ctx, d.m, d.size, (1 - on) * 100000 + 40000, crop, false);
+    Check(presented && L5Matches(c, on ? 552 : 276, 0),
+          on ? "level 5: a late measurement adds the inner bars to the next frame"
+             : "level 5: a late reversal restores all 1608 rows on the next frame");
+    dvbridge_candidate_destroy(c);
+  }
+
+  for (int on = 1; on >= 0; --on)
+  {
+    dvbridge_ignore_l5(ctx, 7, offsets, on ? NULL : "picture across the bars");
+    struct dvbridge_candidate* c = dvbridge_prepare(ctx, d.m, d.size, (3 - on) * 100000, RASTER, false);
+    dvbridge_ignore_l5(ctx, 7, offsets, on ? "picture across the bars" : NULL);
+    int presented = L5Matches(c, on ? 276 : 0, !on) && dvbridge_commit(ctx, c);
+    dvbridge_candidate_destroy(c);
+    c = dvbridge_prepare(ctx, d.m, d.size, (3 - on) * 100000 + 40000, RASTER, false);
+    Check(presented && L5Matches(c, on ? 0 : 276, on),
+          on ? "level 5: a late decision to ignore the offsets survives presentation"
+             : "level 5: a late decision to take the offsets again survives presentation");
+    dvbridge_candidate_destroy(c);
+  }
+
+  dvbridge_ignore_l5(ctx, 7, offsets, NULL);
+  // A view inside the top bar has no active samples. This says nothing about later views of this video.
+  const struct dvbridge_geometry bar = {3840, 2160, 0, 0, 3840, 2160, {0, 0, 3840, 240}};
+  struct dvbridge_candidate* c = dvbridge_prepare(ctx, d.m, d.size, 400000, bar, false);
+  int presented = L5Matches(c, 0, 1) && dvbridge_commit(ctx, c);
+  dvbridge_candidate_destroy(c);
+  c = dvbridge_prepare(ctx, d.m, d.size, 440000, RASTER, false);
+  Check(presented && L5Matches(c, 276, 0), "level 5: restoring the full view restores its active area");
+  dvbridge_candidate_destroy(c);
+  dvbridge_destroy(ctx);
+  Free(&d);
+}
+#endif
+
 // ---------------------------------------------------------------- the form of the metadata (dvbridge_set_form())
 // With a bridge that has it (DVBRIDGE_FORM): what a licensed core sends, read on the user's Amlogic player with Dolby's
 // own core (its "reversed md_reg3" of the first frame of two captures, 24 November 2026), byte for
@@ -590,6 +658,128 @@ static void Captured(const char* what, struct md (*rpu)(void), const char* want_
   Free(&d);
 }
 
+#ifdef DVBRIDGE_L5_ZERO
+// Read the packets from both transports. Only the eight offset bytes of a
+// level 5 block may differ. The packet ID and CRC are checked by Read().
+static int WholeAreaOnly(const struct dvbridge_candidate* normal, const struct dvbridge_candidate* whole,
+                         int expectArea)
+{
+  struct frame reference = Read(normal);
+  const struct frame sent = Read(whole);
+  const uint8_t* block = NULL;
+  unsigned offsets[4];
+  if (!Full(&reference) || !Full(&sent) || reference.count != sent.count ||
+      reference.hasL5 != expectArea || sent.hasL5 != expectArea ||
+      memcmp(reference.margins, sent.margins, sizeof(sent.margins)) ||
+      dvbridge_sent_blocks(whole, NULL, 0, offsets) != (int)sent.numBlocks)
+    return 0;
+  if (expectArea)
+  {
+    if (BlockOf(&reference, 5, 0, &block) != 8)
+      return 0;
+    for (int i = 0; i < 4; ++i)
+      if (sent.l5[i] || offsets[i])
+        return 0;
+    memset(reference.payload + (block - reference.payload), 0, 8);
+  }
+  else if (offsets[0] != DVBRIDGE_SENT_NO_L5)
+    return 0;
+  return SamePayload(&reference, &sent);
+}
+
+static void WholeAreaTests(void)
+{
+  // A frame without level 5. The player adds a block only when it adds bars.
+  // Keep that distinction through a restart, including on a 1080p output.
+  struct md plain = NewMetadata();
+  AddL1(&plain, 62, 1000, 3000);
+  int placed = 1;
+  for (int small = 0; small <= 1; ++small)
+  {
+    struct dvbridge_context* normal = dvbridge_create();
+    struct dvbridge_context* whole = dvbridge_create();
+    dvbridge_set_form(whole, DVBRIDGE_L5_ZERO, 0);
+    dvbridge_reset(whole);
+    const int w = small ? 1920 : 3840, h = small ? 1080 : 2160;
+    placed &= dvbridge_set_raster(normal, w, h) && dvbridge_set_raster(whole, w, h);
+    for (int bars = 0; bars <= 1; ++bars)
+    {
+      const int y = bars * (small ? 140 : 280);
+      const struct dvbridge_geometry g = {3840, bars ? 1600 : 2160, 0, y, w, h - 2 * y};
+      struct dvbridge_candidate* a = dvbridge_prepare(normal, plain.m, plain.size, 0, g, false);
+      struct dvbridge_candidate* b = dvbridge_prepare(whole, plain.m, plain.size, 0, g, false);
+      const struct frame before = Read(a);
+      placed &= WholeAreaOnly(a, b, bars) && (!bars || (before.l5[2] == (unsigned)y &&
+                                                       before.l5[3] == (unsigned)y));
+      dvbridge_candidate_destroy(a);
+      dvbridge_candidate_destroy(b);
+    }
+    dvbridge_destroy(normal);
+    dvbridge_destroy(whole);
+  }
+  Free(&plain);
+  Check(placed, "full frame: keep a missing level 5 absent, signal zero offsets for bars added by the player");
+
+  // Use changing margins and an overlay with three representations of the picture.
+  // The level 5 values fit both rasters and the other levels span multiple packets.
+  struct md d = NewMetadata();
+  static const int ycc[9] = {8192, 0, 0, 0, 8192, 0, 0, 0, 8192};
+  static const unsigned off[3] = {0, 1u << 27, 1u << 27};
+  static const int lms[9] = {16384, 0, 0, 0, 16384, 0, 0, 0, 16384};
+  SetColour(&d, ycc, off, lms, 2, 62, 3696);
+  AddL1(&d, 62, 1000, 3000);
+  AddL2(&d, 3079);
+  AddL5(&d, 12, 16, 276, 278);
+  Add(&d, 6);
+  AddL8(&d, 1, 25);
+  AddRaw(&d, 11, L11, 4);
+  AddRaw(&d, 254, L254, 2);
+  static const unsigned levels[] = {1, 2, 5, 8, 11, 254};
+  int expanded = 1;
+  int precise = 1;
+  for (int source = 0; source <= 2; ++source)
+    for (int small = 0; small <= 1; ++small)
+    {
+      const int w = small ? 1920 : 3840, h = small ? 1080 : 2160;
+      const struct dvbridge_geometry g = {3840, 2160, 0, 0, w, h};
+      struct dvbridge_context* normal = dvbridge_create();
+      struct dvbridge_context* whole = dvbridge_create();
+      dvbridge_set_form(whole, DVBRIDGE_L5_ZERO, 0);
+      precise &= dvbridge_set_raster(normal, w, h) && dvbridge_set_raster(whole, w, h);
+      unsigned last = 0;
+      for (int i = 0; i < 4; ++i)
+      {
+        const double pts = 40000.0 * (i > 1 ? i - 1 : i);
+        av_dovi_get_ext(d.m, 2)->l5.top_offset = i == 3 ? 240 : 276;
+        struct dvbridge_candidate* a = dvbridge_prepare_transport(normal, d.m, d.size, pts, g, false, source);
+        struct dvbridge_candidate* b = dvbridge_prepare_transport(whole, d.m, d.size, pts, g, false, source);
+        if (i == 2)
+        {
+          const unsigned reach[4] = {0, 0, 12, 0};
+          precise &= dvbridge_candidate_cover_reach(a, 4, reach, NULL) &&
+                     dvbridge_candidate_cover_reach(b, 4, reach, NULL);
+        }
+        const struct frame sent = Read(b);
+        const struct frame automatic = Read(a);
+        if (i <= 2)
+          expanded &= dvbridge_l5_expanded(a, automatic.l5) == (i == 2) &&
+                      !dvbridge_l5_expanded(b, sent.l5);
+        precise &= WholeAreaOnly(a, b, 1) && sent.count > 1 && sent.numBlocks == 6 &&
+                   !memcmp(sent.blocks, levels, sizeof(levels)) && (i < 2 || sent.id == last) &&
+                   dvbridge_commit(normal, a) && dvbridge_commit(whole, b);
+        last = sent.id;
+        dvbridge_candidate_destroy(a);
+        dvbridge_candidate_destroy(b);
+      }
+      dvbridge_destroy(normal);
+      dvbridge_destroy(whole);
+    }
+  Free(&d);
+  Check(expanded, "L5 reading: only a drawn edge expands the area at 1080p and 2160p, never fixed offsets");
+  Check(precise, "full frame: only level 5 offsets change, stable through a pause, an overlay and changing bars");
+}
+#endif
+
 static void FormTests(void)
 {
   // 1. the two captures, byte for byte (the header of the IPT tunnel, the blocks, their order and values)
@@ -759,6 +949,245 @@ static void FormTests(void)
 }
 #endif
 
+#ifdef DVBRIDGE_FORM
+// Every form of the level 5 block on the same frames: with offsets of the film, of zeros, of 2.40:1 in a frame of an odd
+// placement, and with none; drawn whole, placed, on a raster of 1920x1080 and through a view; with things drawn over the
+// bars, and drawn again (a pause); in the converted and the source transports. A line "FORMS <n> ..." for each, which
+// the runner compares with those of the bridge before 3.1 (ref/meta/form-bytes.txt): a form added changes no other.
+// bars: measured bars given to the context besides (dvbridge_set_measured_area()), which no form of before reads.
+#define FORM_FRAMES 768
+struct sent_frame
+{
+  unsigned size, id;
+  uint8_t payload[512];
+};
+static struct md FormFilm(void) // (a film that the source transport carries as it is)
+{
+  static const int ycc[9] = {8192, 0, 0, 0, 8192, 0, 0, 0, 8192}, lms[9] = {16384, 0, 0, 0, 16384, 0, 0, 0, 16384};
+  static const unsigned off[3] = {0, 1u << 27, 1u << 27};
+  struct md d = NewMetadata();
+  SetColour(&d, ycc, off, lms, 2, 62, 3696);
+  AddL1(&d, 62, 1000, 3000);
+  AddL2(&d, 3079);
+  return d;
+}
+static int FormSweep(int form, const unsigned* bars, struct sent_frame* out)
+{
+  static const int offsets[4][4] = {{0, 0, 276, 276}, {0, 0, 0, 0}, {12, 16, 276, 278}, {-1, 0, 0, 0}};
+  struct dvbridge_geometry g[4] = {{3840, 2160, 0, 0, 3840, 2160}, {3840, 1600, 0, 280, 3840, 1600},
+                                   {1920, 1080, 480, 270, 2880, 1620}, {3840, 2160, 0, 0, 3840, 2160}};
+  g[3].view[0] = 480;
+  g[3].view[1] = 270;
+  g[3].view[2] = 3360;
+  g[3].view[3] = 1890;
+  int n = 0;
+  for (int small = 0; small < 2; ++small)
+    for (int k = 0; k < 4; ++k)
+      for (int s = 0; s < 4; ++s)
+      {
+        struct md d = FormFilm();
+        if (offsets[k][0] >= 0)
+          AddL5(&d, offsets[k][0], offsets[k][1], offsets[k][2], offsets[k][3]);
+        AddRaw(&d, 11, L11, 4);
+        AddRaw(&d, 254, L254, 2);
+        struct dvbridge_context* ctx = dvbridge_create();
+        dvbridge_set_form(ctx, form, 0);
+        struct dvbridge_geometry at = g[s];
+        if (small)
+        {
+          dvbridge_set_raster(ctx, 1920, 1080);
+          at.x /= 2, at.y /= 2, at.width /= 2, at.height /= 2;
+        }
+#ifdef DVBRIDGE_MEASURED_AREA
+        dvbridge_set_measured_area(ctx, bars);
+#endif
+        // two pictures, the second drawn over, drawn again, a third with the source transport, and one more
+        for (int i = 0; i < 6; ++i)
+        {
+          struct dvbridge_candidate* c =
+              dvbridge_prepare_transport(ctx, d.m, d.size, 40000.0 * (i > 2 ? i - 1 : i), at, false, i >= 4 ? 1 : 0);
+          const unsigned reach[4] = {0, 0, 40, 90};
+          if (c && (i == 1 || i == 2))
+            dvbridge_candidate_cover_reach(c, 4u | 8u | DVBRIDGE_DV_COVER_MEASURED, reach, NULL);
+          const struct frame f = Read(c);
+          if (c)
+            dvbridge_commit(ctx, c);
+          dvbridge_candidate_destroy(c);
+          if (n < FORM_FRAMES)
+          {
+            out[n].size = Full(&f) && f.size <= sizeof out[n].payload ? f.size : 0;
+            out[n].id = f.id;
+            memcpy(out[n].payload, f.payload, out[n].size);
+          }
+          ++n;
+        }
+        dvbridge_destroy(ctx);
+        Free(&d);
+      }
+  (void)bars;
+  return n;
+}
+
+static int SameSweep(const struct sent_frame* a, const struct sent_frame* b, int n, int (*which)(int))
+{
+  int same = 0;
+  for (int i = 0; i < n; ++i)
+    if (!which || which(i))
+      same += a[i].size && a[i].size == b[i].size && a[i].id == b[i].id && !memcmp(a[i].payload, b[i].payload, a[i].size);
+  return same;
+}
+static int HasL5(int i) { return i / 24 % 4 != 3; }
+
+static void FormBytes(void)
+{
+  static struct sent_frame a[FORM_FRAMES], b[FORM_FRAMES];
+  static const char* const names[5] = {"Hades' own", "as in the video", "not sent", "none made", "zero margins"};
+  static const unsigned bars[4] = {0, 0, 276, 276};
+  char line[300];
+  int line_n = 0;
+  for (int form = DVBRIDGE_L5_PLACED; form <= DVBRIDGE_L5_ZERO; ++form)
+  {
+    const int n = FormSweep(form, NULL, a);
+    for (int i = 0; i < n; ++i)
+      printf("FORMS %d form %d size %u id %u crc %08x\n", ++line_n, form, a[i].size, a[i].id,
+             a[i].size ? dvbridge_dv_crc(a[i].payload, a[i].size) : 0);
+    const int m = FormSweep(form, bars, b);
+    snprintf(line, sizeof line, "level 5, %s: %d of %d frames are the same bytes with measured bars given to it", names[form],
+             SameSweep(a, b, n, NULL), n);
+    Check(n == 192 && m == n && SameSweep(a, b, n, NULL) == n, line);
+  }
+}
+#endif
+
+#ifdef DVBRIDGE_MEASURED_AREA
+// 18. A film without a level 5 block that is sent the bars measured in its picture (DVBRIDGE_L5_MEASURED,
+// dvbridge_set_measured_area()). No BYTES line.
+static struct frame Measured(struct dvbridge_context* ctx, const struct md* d, double pts, struct dvbridge_geometry g,
+                             const unsigned bars[4], unsigned cover, const unsigned reach[4], int source,
+                             unsigned area[4], bool* drawn, struct dvbridge_reading* r)
+{
+  dvbridge_set_measured_area(ctx, bars);
+  struct dvbridge_candidate* c = dvbridge_prepare_transport(ctx, d->m, d->size, pts, g, false, source);
+  if (c && cover)
+    dvbridge_candidate_cover_reach(c, cover, reach, NULL);
+  const struct frame f = Read(c);
+  memset(r, 0, sizeof *r);
+  memset(area, 0, 4 * sizeof *area);
+  if (c)
+  {
+    dvbridge_candidate_reading(c, r);
+    dvbridge_sent_area(c, area);
+    unsigned sent[4];
+    *drawn = dvbridge_sent_blocks(c, NULL, 0, sent) > 0 && dvbridge_l5_expanded(c, sent);
+    dvbridge_commit(ctx, c);
+  }
+  dvbridge_candidate_destroy(c);
+  return f;
+}
+static int L5Is(const struct frame* f, unsigned l, unsigned r, unsigned t, unsigned b)
+{
+  return Full(f) && f->hasL5 && f->l5[0] == l && f->l5[1] == r && f->l5[2] == t && f->l5[3] == b;
+}
+static int MarginsAre(const struct frame* f, unsigned l, unsigned r, unsigned t, unsigned b)
+{
+  return f->margins[0] == l && f->margins[1] == r && f->margins[2] == t && f->margins[3] == b;
+}
+
+static void MeasuredAreaTests(void)
+{
+  char line[400];
+  static const unsigned BARS[4] = {0, 0, 276, 276}, NONE[4] = {0};
+  static struct sent_frame placed[FORM_FRAMES], own[FORM_FRAMES];
+
+  // the frames that have a level 5 block: byte for byte as with Hades' own form, whatever is measured; without the
+  // measurement given (Hades' own metadata, 3D), every frame so
+  int n = FormSweep(DVBRIDGE_L5_PLACED, NULL, placed);
+  FormSweep(DVBRIDGE_L5_MEASURED, BARS, own);
+  snprintf(line, sizeof line, "level 5 measured: %d of 144 frames that have a level 5 block are the bytes of Hades' own form",
+           SameSweep(placed, own, n, HasL5));
+  Check(SameSweep(placed, own, n, HasL5) == 144, line);
+  FormSweep(DVBRIDGE_L5_MEASURED, NULL, own);
+  snprintf(line, sizeof line, "level 5 measured, nothing given: %d of %d frames are the bytes of Hades' own form",
+           SameSweep(placed, own, n, NULL), n);
+  Check(SameSweep(placed, own, n, NULL) == n, line);
+
+  struct md d = FormFilm();
+  struct dvbridge_context* ctx = dvbridge_create();
+  dvbridge_set_form(ctx, DVBRIDGE_L5_MEASURED, 0);
+  dvbridge_reset(ctx);
+  unsigned area[4];
+  bool drawn = false;
+  struct dvbridge_reading r;
+  struct frame f = Measured(ctx, &d, 0, RASTER, NONE, 0, NULL, 0, area, &drawn, &r);
+  const unsigned blocks = f.numBlocks;
+  Check(L5Is(&f, 0, 0, 0, 0) && MarginsAre(&f, 0, 0, 0, 0) && r.l5_measured && !r.l5_none && !r.l5_left_out,
+        "level 5 measured, no bars yet: a block that says the whole picture");
+  f = Measured(ctx, &d, 40000, RASTER, BARS, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 276, 276) && r.l5_measured && f.numBlocks == blocks, "level 5 measured: the bars of the picture");
+  Check(MarginsAre(&f, 0, 0, 0, 0) && area[2] == 276 && area[3] == 276 && !drawn,
+        "... and nothing is painted black for them: the blanking margins are those of the place");
+  const unsigned id = f.id;
+
+  // drawn over: the edge goes out as far as it reaches, as with the area of a film, and comes back
+  const unsigned reach[4] = {0, 0, 0, 80};
+  f = Measured(ctx, &d, 80000, RASTER, BARS, 8u | DVBRIDGE_DV_COVER_MEASURED, reach, 0, area, &drawn, &r);
+  Check(Full(&f) && f.hasL5 && f.l5[2] == 276 && f.l5[3] < 276 - 80 && f.l5[3] >= 276 - 80 - DVBRIDGE_DV_REACH_STEP && drawn &&
+            area[3] == 276 && f.id != id,
+        "... drawn over at the bottom: that edge alone goes out, as far as it is drawn");
+  unsigned back = 0;
+  for (int i = 0; i < 400; ++i)
+  {
+    f = Measured(ctx, &d, 120000 + 40000.0 * i, RASTER, BARS, 0, NULL, 0, area, &drawn, &r);
+    back = f.l5[3];
+  }
+  Check(back == 276 && !drawn, "... and is back with nothing over it");
+
+  // the same picture again: the same packets and id; other bars: another id
+  struct frame again = Measured(ctx, &d, 120000 + 40000.0 * 399, RASTER, BARS, 0, NULL, 0, area, &drawn, &r);
+  Check(SamePayload(&f, &again) && again.id == f.id, "... the picture drawn again (a pause) is the same frame");
+  static const unsigned LOWER[4] = {0, 0, 68, 68};
+  f = Measured(ctx, &d, 120000 + 40000.0 * 400, RASTER, LOWER, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 68, 68) && f.id != again.id, "... other bars are another area, with an id of its own");
+  dvbridge_reset(ctx);
+
+  // where the picture is placed: smaller than the raster, HD, through a view, on a 1920x1080 output, source transport
+  const struct dvbridge_geometry SCOPE = {3840, 1600, 0, 280, 3840, 1600}, HD = {1920, 1080, 0, 0, 3840, 2160},
+                                 PART = {3840, 2160, 480, 270, 2880, 1620};
+  f = Measured(ctx, &d, 0, SCOPE, NONE, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 280, 280) && MarginsAre(&f, 0, 0, 280, 280) && r.l5_measured,
+        "a picture without bars of its own, placed in the raster: its place");
+  static const unsigned HALF[4] = {0, 0, 138, 138}, SIDES[4] = {480, 480, 0, 0};
+  f = Measured(ctx, &d, 40000, HD, HALF, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 276, 276), "bars of a 1920x1080 picture: in rows of the raster");
+  f = Measured(ctx, &d, 80000, PART, BARS, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 480, 480, 270 + 207, 270 + 207) && MarginsAre(&f, 480, 480, 270, 270),
+        "bars of a picture drawn smaller: at its place, and only the place is painted black");
+  f = Measured(ctx, &d, 120000, RASTER, SIDES, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 480, 480, 0, 0), "bars at the sides");
+  struct dvbridge_geometry zoom = RASTER;
+  zoom.view[1] = 276;
+  zoom.view[2] = 3840;
+  zoom.view[3] = 1884;
+  f = Measured(ctx, &d, 160000, zoom, BARS, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 0, 0) && MarginsAre(&f, 0, 0, 0, 0), "a view that leaves the bars out: the whole raster");
+  zoom.view[1] = 138;
+  zoom.view[3] = 2022;
+  f = Measured(ctx, &d, 200000, zoom, BARS, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 158, 158), "... that shows a half of them: that half");
+  static const unsigned ALL[4] = {0, 0, 1080, 1080};
+  f = Measured(ctx, &d, 240000, RASTER, ALL, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 0, 0) && r.l5_measured, "bars that leave no picture: the whole of it, and the frame is sent");
+  f = Measured(ctx, &d, 280000, RASTER, BARS, 0, NULL, 1, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 276, 276), "in the source transport too");
+  dvbridge_set_raster(ctx, 1920, 1080);
+  const struct dvbridge_geometry FHD = {3840, 2160, 0, 0, 1920, 1080};
+  f = Measured(ctx, &d, 320000, FHD, BARS, 0, NULL, 0, area, &drawn, &r);
+  Check(L5Is(&f, 0, 0, 138, 138) && !drawn, "on an output of 1920x1080: in its own rows");
+  dvbridge_destroy(ctx);
+  Free(&d);
+}
+#endif
+
 #ifdef DVBRIDGE_OWN_METADATA
 // 15. Hades' own metadata (dvbridge_set_own_metadata(): HDR10+ sent as Dolby Vision, HDR10 or HLG measured): the
 // maximum of the level 1 block sent at most at the source display's (source_max_PQ), not below 2081, the average
@@ -773,6 +1202,11 @@ static int SentL1(struct dvbridge_context* ctx, const struct md* d, unsigned l1[
   if (ok)
     for (int k = 0; k < 3; ++k)
       l1[k] = (unsigned)at[2 * k] << 8 | at[2 * k + 1];
+  // Read the actual bytes independently above, including capped and corrected scenes.
+  int reported[3] = {-1, -1, -1};
+  unsigned area[4];
+  ok = ok && dvbridge_sent_detail(c, NULL, 0, area, reported) == (int)f.numBlocks &&
+       reported[0] == (int)l1[0] && reported[1] == (int)l1[2] && reported[2] == (int)l1[1];
   *crc = ok ? dvbridge_dv_crc(f.payload, f.size) : 0;
   ok = ok && dvbridge_commit(ctx, c);
   dvbridge_candidate_destroy(c);
@@ -1092,12 +1526,13 @@ static void BlackStepTests(void)
 // ETSI TS 103 572 4.3 allows no two level 2 blocks of one target_max_PQ. A licensed decoder applies the first of them
 // alone (measured in 2.0 at 100, 1000 and 1202 cd/m2, in either order); the bridge sends the first and leaves the
 // other out, where it refused the frame (and two seconds of such frames ended native output for the video). In the
-// other direction, blocks of different targets (one code apart too) go as before, and a frame of two level 1 blocks
-// is still refused with them. No BYTES line is printed here.
+// other direction, blocks of different targets (one code apart too) go as before, and a frame refused for what is
+// malformed besides is still refused with them. No BYTES line is printed here.
 struct sent
 {
   struct frame f;
   unsigned repeated; // the reading's l2_repeated
+  struct dvbridge_reading r;
   const char* why;   // why the frame was refused (NULL: made)
 };
 
@@ -1112,6 +1547,7 @@ static struct sent Sent(const struct md* d)
   memset(&r, 0, sizeof(r));
   if (c && dvbridge_candidate_reading(c, &r))
     s.repeated = r.l2_repeated;
+  s.r = r;
   if (c)
     s.why = NULL;
   dvbridge_candidate_destroy(c);
@@ -1180,19 +1616,111 @@ static void L2RepeatedTests(void)
   Check(Full(&an.f) && Level2s(&an) == 2 && an.repeated == 0 && !SameSent(&an, &a), line);
   Check(Full(&a.f) && a.repeated == 0 && Full(&ac.f) && ac.repeated == 0 && Level2s(&ac) == 2,
         "level 2 blocks of different targets: all sent, none left out");
-  // a frame still refused for what is malformed besides (two level 1 blocks), with them
+  // a frame still refused for what is malformed besides (a value over 12 bits), with them
   struct md d = NewMetadata();
-  AddL1(&d, 62, 1000, 3000);
-  AddL1(&d, 62, 1000, 3000);
+  AddL1(&d, 62, 1000, 4096);
   AddL2Values(&d, A);
   AddL2Values(&d, B);
   AddL5(&d, 0, 0, 0, 0);
   const struct sent l1l1 = Sent(&d);
   Free(&d);
-  snprintf(line, sizeof line, "two level 1 blocks with two level 2 blocks for one target: still refused (\"%s\")",
-           l1l1.why ? l1l1.why : "(made)");
-  Check(!l1l1.f.ok && l1l1.why && strstr(l1l1.why, "two level 1 blocks"), line);
+  snprintf(line, sizeof line, "a level 1 block over 12 bits with two level 2 blocks for one target: still refused "
+           "(\"%s\")", l1l1.why ? l1l1.why : "(made)");
+  Check(!l1l1.f.ok && l1l1.why && strstr(l1l1.why, "over 12 bits"), line);
 }
+
+#ifdef DVBRIDGE_L1_L5_FIRST
+// (3.1) level 1 and level 5 blocks that contradict each other or themselves: the first of a level is sent and the others
+// left out, and a level 1 block whose minimum is above its maximum is as none: in each case the payload is, byte for byte,
+// that of the metadata without what is left out. Each of these frames was refused. The metadata are given by the blocks:
+// l1 (min, avg, max) and l5 (left, right, top, bottom), n1 and n5 of them.
+static struct sent First(const int (*l1)[3], int n1, const unsigned* l2, const int (*l5)[4], int n5, int l5first)
+{
+  struct md d = NewMetadata();
+  for (int pass = 0; pass < 2; ++pass)
+  {
+    if ((pass == 0) == !l5first)
+    {
+      for (int i = 0; i < n1; ++i)
+        AddL1(&d, l1[i][0], l1[i][1], l1[i][2]);
+      if (l2)
+        AddL2Values(&d, l2);
+    }
+    else
+      for (int i = 0; i < n5; ++i)
+        AddL5(&d, l5[i][0], l5[i][1], l5[i][2], l5[i][3]);
+  }
+  const struct sent s = Sent(&d);
+  Free(&d);
+  return s;
+}
+
+// metadata whose only block is of level 6, which is never sent (without any block they are not of a display's)
+static struct sent OnlyLevel6(void)
+{
+  struct md d = NewMetadata();
+  AVDOVIDmData* e = av_dovi_get_ext(d.m, d.m->num_ext_blocks++);
+  memset(e, 0, sizeof(*e));
+  e->level = 6;
+  const struct sent s = Sent(&d);
+  Free(&d);
+  return s;
+}
+
+static void L1L5FirstTests(void)
+{
+  static const unsigned T100[7] = {2081, 2300, 2048, 2048, 2048, 2048, 2048};
+  static const int A[1][3] = {{62, 1000, 3000}}, AB[2][3] = {{62, 1000, 3000}, {10, 500, 2000}},
+                   AAB[3][3] = {{62, 1000, 3000}, {62, 1000, 3000}, {10, 500, 2000}}, X[1][3] = {{3000, 1000, 62}},
+                   XA[2][3] = {{3000, 1000, 62}, {62, 1000, 3000}}, AX[2][3] = {{62, 1000, 3000}, {3000, 1000, 62}},
+                   EQ[1][3] = {{1000, 1000, 1000}};
+  static const int F[1][4] = {{0, 0, 276, 276}}, FG[2][4] = {{0, 0, 276, 276}, {0, 0, 0, 0}},
+                   GF[2][4] = {{0, 0, 0, 0}, {0, 0, 276, 276}}, G[1][4] = {{0, 0, 0, 0}};
+  struct
+  {
+    const char* what;
+    struct sent of, as;
+    unsigned l1, l5;
+    int impossible;
+  } k[] = {
+    {"two level 1 blocks: the first", First(AB, 2, NULL, F, 1, 0), First(A, 1, NULL, F, 1, 0), 1, 0, 0},
+    {"... without a level 5 block", First(AB, 2, NULL, NULL, 0, 0), First(A, 1, NULL, NULL, 0, 0), 1, 0, 0},
+    {"... with trims", First(AB, 2, T100, F, 1, 0), First(A, 1, T100, F, 1, 0), 1, 0, 0},
+    {"three level 1 blocks: the first", First(AAB, 3, NULL, F, 1, 0), First(A, 1, NULL, F, 1, 0), 2, 0, 0},
+    {"two level 1 blocks after the level 5 one: the first", First(AB, 2, NULL, F, 1, 1), First(A, 1, NULL, F, 1, 0), 1, 0,
+     0},
+    {"two level 5 blocks: the first (bars)", First(A, 1, NULL, FG, 2, 0), First(A, 1, NULL, F, 1, 0), 0, 1, 0},
+    {"two level 5 blocks: the first (no bars)", First(A, 1, T100, GF, 2, 0), First(A, 1, T100, G, 1, 0), 0, 1, 0},
+    {"two of each", First(AB, 2, NULL, FG, 2, 0), First(A, 1, NULL, F, 1, 0), 1, 1, 0},
+    {"a level 1 block whose minimum is above its maximum: as none", First(X, 1, NULL, F, 1, 0),
+     First(NULL, 0, NULL, F, 1, 0), 0, 0, 1},
+    {"... without a level 5 block", First(X, 1, NULL, NULL, 0, 0), OnlyLevel6(), 0, 0, 1},
+    {"... with trims", First(X, 1, T100, F, 1, 0), First(NULL, 0, T100, F, 1, 0), 0, 0, 1},
+    {"... and a sound one after it: as none, as every reader takes the first", First(XA, 2, NULL, F, 1, 0),
+     First(NULL, 0, NULL, F, 1, 0), 1, 0, 1},
+    {"a sound one and one of those after it: the first", First(AX, 2, NULL, F, 1, 0), First(A, 1, NULL, F, 1, 0), 1, 0, 0},
+  };
+  char line[512];
+  for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); ++i)
+  {
+    snprintf(line, sizeof line, "%s: sent (%s), the payload that of the metadata without the rest, byte for byte",
+             k[i].what, k[i].of.why ? k[i].of.why : "made");
+    Check(SameSent(&k[i].of, &k[i].as), line);
+    snprintf(line, sizeof line, "%s: the reading says %u level 1 and %u level 5 left out, impossible %d", k[i].what,
+             k[i].of.r.l1_repeated, k[i].of.r.l5_repeated, k[i].of.r.l1_impossible);
+    Check(k[i].of.r.l1_repeated == k[i].l1 && k[i].of.r.l5_repeated == k[i].l5 &&
+              k[i].of.r.l1_impossible == k[i].impossible && !(k[i].impossible && k[i].of.r.l1_none),
+          line);
+    Check(!k[i].as.r.l1_repeated && !k[i].as.r.l5_repeated && !k[i].as.r.l1_impossible,
+          "... and nothing of the metadata without it");
+  }
+  const struct sent eq = First(EQ, 1, NULL, F, 1, 0), x = First(X, 1, NULL, F, 1, 0);
+  Check(Full(&eq.f) && !eq.r.l1_impossible && eq.f.numBlocks == 2 && eq.f.blocks[0] == 1 && !eq.r.l1_made,
+        "a level 1 block of one value (black, or a flat colour) is a scene: sent");
+  Check(x.r.l1_made && x.f.numBlocks == 2 && x.f.blocks[0] == 1,
+        "with an impossible one, a level 1 block of the source display's range goes before the level 5 one (6.2.2)");
+}
+#endif
 #endif
 
 #ifdef DVBRIDGE_BRIGHTER
@@ -1954,10 +2482,11 @@ int main(void)
     Check(same.ok && same.id == f3.id, "the same payload again keeps the id");
     // a frame that is prepared and not presented (not committed), and one that cannot be prepared
     struct frame lost = Frame(ctx, &a, 4 * P, RASTER, 0);
-    // (a level 1 block whose minimum is above its maximum: not tunnel eligible. Before 1.3 this was an RPU without a
-    // level 1 block, which ETSI GS CCM 001 6.2.2 allows and the serializer now sends: section 13)
+    // (a level 1 block over 12 bits: not tunnel eligible. Before 1.3 this was an RPU without a level 1 block, which ETSI
+    // GS CCM 001 6.2.2 allows and the serializer now sends: section 13; and before 3.1 one whose minimum is above its
+    // maximum, sent since as without it)
     struct md bad = NewMetadata();
-    AddL1(&bad, 3000, 1000, 62);
+    AddL1(&bad, 62, 1000, 4096);
     struct frame refused = Frame(ctx, &bad, 4 * P, RASTER, 0);
     // the same picture drawn again and presented: it carries on from the last presented frame
     struct frame f4 = Frame(ctx, &b, 4 * P, RASTER, 1);
@@ -2389,17 +2918,22 @@ int main(void)
     Refused(what, ctx, &d, RASTER, word);                                                                        \
     Free(&d);                                                                                                    \
   } while (0)
+#ifndef DVBRIDGE_L1_L5_FIRST
     CASE((AddL1(&d, 62, 1000, 3000), AddL1(&d, 62, 1000, 3000), AddL5(&d, 0, 0, 0, 0)), "two level 1 blocks",
          "two level 1 blocks");
     CASE((AddL1(&d, 62, 1000, 3000), AddL1(&d, 62, 1000, 3000)), "two level 1 blocks and no level 5",
          "two level 1 blocks");
     CASE(AddL1(&d, 3000, 1000, 62), "a level 1 block whose minimum is above its maximum", "minimum is above");
+#endif
+    CASE(AddL1(&d, 62, 1000, 4096), "a value of the level 1 block over 12 bits", "over 12 bits");
 #ifndef DVBRIDGE_L2_REPEATED
     CASE((AddL1(&d, 62, 1000, 3000), AddL2(&d, 2081), AddL2(&d, 2081)), "two level 2 blocks of one target",
          "same target");
 #endif
+#ifndef DVBRIDGE_L1_L5_FIRST
     CASE((AddL1(&d, 62, 1000, 3000), AddL5(&d, 0, 0, 0, 0), AddL5(&d, 0, 0, 10, 10)), "two level 5 blocks",
          "two level 5 blocks");
+#endif
 #ifndef DVBRIDGE_DV_L1_INFERRED
     CASE(AddL5(&d, 0, 0, 0, 0), "a level 5 block without a level 1 block", "without a level 1 block");
     CASE(AddL2(&d, 2081), "no level 1 block", "no level 1 block");
@@ -2699,6 +3233,7 @@ int main(void)
     dvbridge_destroy(u);
     dvbridge_destroy(v);
   }
+  L5PendingTests();
 #endif
 
 #ifdef DVBRIDGE_REFRESH_ALL
@@ -2869,6 +3404,7 @@ int main(void)
       dvbridge_candidate_destroy(c);
       Free(&a);
     }
+#ifndef DVBRIDGE_L1_L5_FIRST
     // what is still refused: two level 1 blocks (the blocks are taken in the order of their level, so a level 2
     // block that the RPU has after its level 5 one goes before it, as before)
     {
@@ -2879,6 +3415,7 @@ int main(void)
       Refused("two level 1 blocks, still", ctx, &d, RASTER, "two level 1 blocks");
       Free(&d);
     }
+#endif
 #undef LEVELS13
     dvbridge_destroy(ctx);
   }
@@ -3302,6 +3839,14 @@ int main(void)
 
 #ifdef DVBRIDGE_FORM
   FormTests();
+#ifdef DVBRIDGE_L5_ZERO
+  WholeAreaTests();
+#endif
+  FormBytes();
+#endif
+
+#ifdef DVBRIDGE_MEASURED_AREA
+  MeasuredAreaTests();
 #endif
 
 #ifdef DVBRIDGE_BRIGHTER
@@ -3314,6 +3859,9 @@ int main(void)
 
 #ifdef DVBRIDGE_L2_REPEATED
   L2RepeatedTests();
+#ifdef DVBRIDGE_L1_L5_FIRST
+  L1L5FirstTests();
+#endif
 #endif
 
   printf("%d checks, %d failed\n%s\n", g_checks, g_failures, g_failures ? "FAILED" : "ALL PASSED");

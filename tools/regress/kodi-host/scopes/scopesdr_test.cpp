@@ -335,7 +335,9 @@ void TheFilm()
   draw(512,100,2.4f,1.0);
   const auto waveform=shown.drawn->wave.pixels;
   const auto light=shown.drawn->display.cover;
-  Check(at(1,512./1023) && tall(shown.drawn->whole->displayPeak,2)==0,"SDR: the film in percent of its white");
+  Check(at(1,512./1023) && tall(shown.drawn->whole->displayPeak,2)==0 &&
+            shown.plotSeconds == 10.0 && shown.FilmSpan(10.975) == 10.0,
+        "SDR: the film in percent of its white");
   draw(300,100,2.4f,2.0);
   Check(at(1,512./1023) && at(2,300./1023),"the film grows by the second");
   draw(512,100,1.8f,3.0);

@@ -91,6 +91,9 @@ struct Device
   // loaded host
   std::atomic<double> lateAfterFlushMs{0};
   std::atomic<bool> lateNext{false};
+  // a flush leaves it what it holds, which plays out, as ALSA (IAESink::Flush() is of the sinks that take the stream
+  // unpacked)
+  std::atomic<bool> keepsAtFlush{false};
   // how long the next change of its volume keeps the sink (ms), once: what the engine sends it meanwhile waits, as on
   // a host that is late to run its thread (EngineTest::KeepSinkBusy())
   std::atomic<double> busyMs{0};
@@ -105,6 +108,8 @@ struct Device
   // it gives back what it has not played (as ALSA), but the newest keepMs it holds
   std::atomic<bool> takeBack{true};
   std::atomic<double> keepMs{1.0};
+  std::atomic<bool> onlyListed{false}; // it opens under its own name alone, not under any
+  std::atomic<bool> alsoListed{false}; // "phones" is in the list too
   bool hdmi = false;
   bool acceptPcm16 = false; // otherwise, the simulated device always converts PCM to float
   // it gives back the device with parameters added, as ALSA gives back the name of what it opened
@@ -190,6 +195,8 @@ public:
       --d.failOpens;
       return false;
     }
+    if (d.onlyListed && device != "dev")
+      return false;
     m_raw = format.m_dataFormat == AE_FMT_RAW;
     d.device = device;
     d.asked.push_back(device);
@@ -326,6 +333,8 @@ public:
     d.lateNext = d.lateAfterFlushMs > 0;
     const double now = NowMs();
     d.flushedAt = now;
+    if (d.keepsAtFlush)
+      return;
     // what had not played never plays
     while (!d.pieces.empty() && d.pieces.back().playsAt >= now)
       d.pieces.pop_back();
@@ -378,6 +387,11 @@ inline void FillDevice(AEDeviceInfoList& list, bool)
   if (DeviceExtra())
     DeviceExtra()(info);
   list.push_back(info);
+  if (Device::Get().alsoListed) // (another one, that onlyListed does not let open)
+  {
+    info.m_deviceName = "phones";
+    list.push_back(info);
+  }
 }
 
 // The clock of a player: stands still until it is started
@@ -479,6 +493,7 @@ protected:
     d.hiddenMs = 0;
     d.failWrites = 0;
     d.lateAfterFlushMs = 0;
+    d.keepsAtFlush = false;
     d.lateNext = false;
     d.busyMs = 0;
     d.roomWaitMaxMs = 0;

@@ -76,7 +76,7 @@ for function in ("int CWinSystemGbmGLESContext::RenderDVConversion(", "int CWinS
 begin = body(gles, "bool CWinSystemGbmGLESContext::BeginDVBridge(")
 check(0 <= begin.find("DVProfileReread();\n    ProfileMappingsReread();\n") <
       begin.find("WithFilmBlack(m_dvLowLatencyMapping, ") < begin.find("LowLatencyMappingIs(lowLatencyMapping)") <
-      begin.find("m_dvBridge->SetLowLatency(&lowLatencyMapping)"), "and that of Low-Latency before it is compared")
+      begin.find("m_dvBridge->SetLowLatency(&lowLatencyMapping, "), "and that of Low-Latency before it is compared")
 
 overlay = read("xbmc/dialogs/GUIDialogHadesOverlay.cpp")
 over = re.search(r"\bOVER\[\] = \{([^}]*)\};", overlay)

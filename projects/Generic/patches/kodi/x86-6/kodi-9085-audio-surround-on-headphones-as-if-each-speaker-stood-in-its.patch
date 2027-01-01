@@ -1,0 +1,1953 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:39:49 +0000
+Subject: [PATCH] Audio: surround on headphones as if each speaker stood in its
+ place
+
+"Binaural audio for headphones", off by default, plays a surround track
+in stereo with the measured response of a head to each speaker. Nothing
+is passed through while it is on. The low bass that those responses lack
+is put back, and the bass channel is as loud as in a room.
+
+The mode belongs to the headphones. While they are unplugged, or another
+program has them, the output in their place plays as with the mode off,
+in all its channels or passed through. The player information says when
+the filter is in use.
+---
+ .../resources/strings.po                      |  21 ++
+ .../xml/DialogPlayerProcessInfo.xml           |   3 +-
+ addons/skin.estuary/xml/Variables.xml         |  10 +-
+ system/hades/DialogHadesPlayerInfo.xml        |   2 +-
+ system/hades/HadesIncludes.xml                |  10 +-
+ system/settings/settings.xml                  |   6 +
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   2 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 184 ++++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  14 +
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |  86 ++++-
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |   6 +
+ .../Engines/ActiveAE/ActiveAESettings.cpp     |  25 ++
+ .../Engines/ActiveAE/ActiveAESettings.h       |   1 +
+ .../Engines/ActiveAE/ActiveAEStream.cpp       |   5 +-
+ .../Engines/ActiveAE/ActiveAEStream.h         |   2 +
+ .../ActiveAE/test/TestActiveAEBuffer.cpp      | 330 ++++++++++++++++
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |   4 +
+ xbmc/cores/AudioEngine/Utils/AEBinaural.h     | 352 ++++++++++++++++++
+ .../AudioEngine/Utils/AudioSettingsWatch.h    |   4 +
+ xbmc/cores/AudioEngine/Utils/HadesHrir.h      | 143 +++++++
+ xbmc/dialogs/GUIDialogHadesScopes.cpp         |   3 +-
+ xbmc/network/hadesweb/HadesWeb.cpp            |   1 +
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/Settings.h                      |   1 +
+ xbmc/settings/SoundChanges.h                  |   3 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  15 +
+ 26 files changed, 1196 insertions(+), 38 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEBinaural.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/HadesHrir.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 4f9fab6f5d8fd12f689ea80f66eb390a165decde..6cfd6b23d183e9e647e983bdd65113c056bcd70d 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36489,6 +36489,21 @@ msgctxt "#67447"
+ msgid "Go to artist"
+ msgstr ""
+ 
++#: system/settings/settings.xml
++msgctxt "#67448"
++msgid "Binaural audio for headphones"
++msgstr ""
++
++#: system/settings/settings.xml
++msgctxt "#67449"
++msgid "Hear surround tracks on headphones as if each speaker were around you. The sound is sent as stereo PCM to the selected output, HDMI included, and passthrough is not used. Choosing another output turns this off. Your speaker and passthrough settings are kept."
++msgstr ""
++
++#: addons/skin.estuary/xml/Variables.xml system/hades/HadesIncludes.xml
++msgctxt "#67450"
++msgid "Binaural PCM"
++msgstr ""
++
+ #: xbmc/dialogs/GUIDialogHadesScopes.cpp
+ msgctxt "#67452"
+ msgid "OK: hold the reading"
+@@ -36568,6 +36583,12 @@ msgctxt "#67508"
+ msgid "With this display, this video has only one output: {0:s}"
+ msgstr ""
+ 
++#. Hades (3.1): the video analyser, opened while the film loses frames: there is nothing to show yet
++#: xbmc/dialogs/GUIDialogHadesScopes.cpp
++msgctxt "#67564"
++msgid "Waiting: frames are late, so nothing is measured yet."
++msgstr ""
++
+ #. Hades
+ #: skin settings: a film or series is shown with its logotype instead of its written title
+ msgctxt "#67665"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index f2908d042e2fe9d0ff3de1d80dd887208bd6cce6..f0c0960513029270fca06864ed67595987c9249f 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -27,7 +27,8 @@
+ 		     (WinSystemGbmGLESContext), set only when they change; a value that is not known says so. The overview
+ 		     says it all at a glance, its strip the path of the signal; the pages behind it say it in full. Its parts
+ 		     and colours are in Includes_HadesPlayerInfo.xml. -->
+-		<control type="group">
++		<!-- (on a wide screen too it is as it was drawn, in the middle: its columns do not go apart) -->
++		<control type="group" hadeswide="middle">
+ 			<left>48</left>
+ 			<top>124</top>
+ 			<width>1824</width>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 04d53e8ed047c68ce6be0619f734c0862b425b75..a31c79b19a233744b10ed2b020a6fba6fe1089e4 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1092,10 +1092,12 @@
+ 	<!-- Hades: the sound on the overview, where decoded to PCM without its reason: the heading says it, and the
+ 	     audio page in full -->
+ 	<variable name="HadesOvAudioOutVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.format),binaural)">$LOCALIZE[67450]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm)">$ADDON[skin.estuary 51821]</value>
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.path))">$VAR[HadesAudioOutVar]</value>
+ 	</variable>
+ 	<variable name="HadesAudioOutVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.format),binaural)">$LOCALIZE[67450]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),none)">$ADDON[skin.estuary 51822]</value>
+ 		<!-- (Hades: decoded because "Sync playback to display" is on, hades.audio.why: as in Kodi, sound
+ 		     that is passed through cannot follow the display's clock) -->
+@@ -1107,10 +1109,14 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),bitstream)">$VAR[HadesAudioBitstreamVar]$VAR[HadesAudioBitstreamHowVar, (,)]</value>
+ 		<value>$ADDON[skin.estuary 51853]</value>
+ 	</variable>
++	<variable name="HadesPcmFormatVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.format),binaural)">$LOCALIZE[67450]</value>
++		<value>PCM</value>
++	</variable>
+ 	<variable name="HadesAudioSignalVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),bitstream)">IEC 61937, $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz]</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.audio.bits),float)">PCM, $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz], $ADDON[skin.estuary 51823]</value>
+-		<value>PCM, $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz]$INFO[Window(Home).Property(hades.audio.bits),$COMMA , bits]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.bits),float)">$VAR[HadesPcmFormatVar], $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz], $ADDON[skin.estuary 51823]</value>
++		<value>$VAR[HadesPcmFormatVar], $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz]$INFO[Window(Home).Property(hades.audio.bits),$COMMA , bits]</value>
+ 	</variable>
+ 	<variable name="HadesDVL2Var">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.l2),0)">$ADDON[skin.estuary 51838]</value>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 1c9f9a3ee7a61399d6fa41852cdc14a3868a5e46..06c7fe2075dc22900e4c4b9b97bb876c3a1b179a 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -17,7 +17,7 @@
+ 	<onunload>ClearProperty(HadesPanelTerm,Home)</onunload>
+ 	<onunload>ClearProperty(hades.info.open,Home)</onunload>
+ 	<controls>
+-		<control type="group">
++		<control type="group" hadeswide="middle">
+ 			<left>48</left>
+ 			<top>124</top>
+ 			<width>1824</width>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 1d72515bb0ce145e40a1d31d4879efc815b0ff66..ce250c9b99b03cde5a843ce12b8e923a15905b40 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -71,6 +71,7 @@
+ 		<value>$INFO[Player.Process(audiobedlayout),$ADDON[skin.estuary 52242] , + ]$INFO[Player.Process(audio.object.count),, $ADDON[skin.estuary 52243]]</value>
+ 	</variable>
+ 	<variable name="HadesAudioOutVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.format),binaural)">$LOCALIZE[67450]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),none)">$ADDON[skin.estuary 51822]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),syncdisplay)">$ADDON[skin.estuary 51821] ($LOCALIZE[13510]: $LOCALIZE[305])</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.why),passthroughoff)">$ADDON[skin.estuary 51821] ($ADDON[skin.estuary 52727])</value>
+@@ -82,10 +83,14 @@
+ 	<variable name="HadesAudioSentVar">
+ 		<value>$INFO[Window(Home).Property(hades.audio.sent)]$INFO[Window(Home).Property(hades.audio.fold),; ,]$INFO[Window(Home).Property(hades.audio.folddrop),; , $ADDON[skin.estuary 54948]]</value>
+ 	</variable>
++	<variable name="HadesPcmFormatVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.format),binaural)">$LOCALIZE[67450]</value>
++		<value>PCM</value>
++	</variable>
+ 	<variable name="HadesAudioSignalVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),bitstream)">IEC 61937, $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz]</value>
+-		<value condition="String.IsEqual(Window(Home).Property(hades.audio.bits),float)">PCM, $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz], $ADDON[skin.estuary 51823]</value>
+-		<value>PCM, $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz]$INFO[Window(Home).Property(hades.audio.bits),$COMMA , bits]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.bits),float)">$VAR[HadesPcmFormatVar], $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz], $ADDON[skin.estuary 51823]</value>
++		<value>$VAR[HadesPcmFormatVar], $INFO[Window(Home).Property(hades.audio.channels)] x $INFO[Window(Home).Property(hades.audio.rate),, kHz]$INFO[Window(Home).Property(hades.audio.bits),$COMMA , bits]</value>
+ 	</variable>
+ 	<variable name="HadesAudioWhyVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.sum.arg),syncdisplay)">$ADDON[skin.estuary 52726]</value>
+@@ -369,6 +374,7 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.stereo),other)">$ADDON[skin.estuary 54360]</value>
+ 	</variable>
+ 	<variable name="HadesOvAudioOutVar">
++		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm) + String.IsEqual(Window(Home).Property(hades.audio.format),binaural)">$LOCALIZE[67450]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.audio.path),pcm)">$ADDON[skin.estuary 51821]</value>
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.path))">$VAR[HadesAudioOutVar]</value>
+ 	</variable>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 193aa9fce0b910dbaa604b5a65f0c7c7258fb8f6..8a49fe11f85efcc4ae57c95c36cf12abe89241fc 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -7952,6 +7952,12 @@
+           </constraints>
+           <control type="list" format="integer" />
+         </setting>
++        <setting id="audiooutput.hadesbinaural" type="boolean" label="67448" help="67449">
++          <requirement>HAVE_GBM</requirement>
++          <level>2</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
+         <setting id="audiooutput.hadesequalizer" type="action" label="66700" help="66701">
+           <requirement>HAVE_GBM</requirement>
+           <level>2</level>
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index ae455b37664dad30aaadf73a4febc0ffcff19546..c36d6969ac8b521fbc9303a71000d58a5a0ca6aa 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -59,6 +59,7 @@ set(HEADERS AEResampleFactory.h
+             Sinks/AESinkNULL.h
+             Utils/AEAudioFormat.h
+             Utils/AEBackCentre.h
++            Utils/AEBinaural.h
+             Utils/AEBitstreamPacker.h
+             Utils/AECardPlace.h
+             Utils/AEChannelData.h
+@@ -91,6 +92,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AudioPresentation.h
+             Utils/AudioSettingsLive.h
+             Utils/AudioSettingsWatch.h
++            Utils/HadesHrir.h
+             Utils/DialnormChange.h
+             Utils/DialnormOverride.h
+             Utils/DTSFirstFrame.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 16a94acc259cfd1eb2fc971db8a1f0d67f9916d8..2b5299a154b0ad565a1473fb14881b5d165cca6e 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -20,12 +20,14 @@
+ #include "cores/AudioEngine/AEResampleFactory.h"
+ #include "cores/AudioEngine/Encoders/AEEncoderFFmpeg.h"
+ #include "cores/AudioEngine/Interfaces/IAudioCallback.h"
++#include "cores/AudioEngine/Utils/AEBinaural.h"
+ #include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
+ #include "cores/AudioEngine/Utils/AEPcmChannels.h"
+ #include "cores/AudioEngine/Utils/AEPeqOutput.h"
+ #include "cores/AudioEngine/Utils/AEStreamData.h"
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
++#include "cores/AudioEngine/Utils/AudioSettingsWatch.h"
+ #include "cores/AudioEngine/Utils/TrueHDSyncScale.h"
+ #include "cores/DataCacheCore.h"
+ #include "filesystem/SpecialProtocol.h"
+@@ -1425,6 +1427,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           }
+           msg->Reply(CActiveAEControlProtocol::ACC);
+           return;
++          m_headphonesRefused.clear(); // (they are asked for again, HeadphonesChanged())
+         case CActiveAEControlProtocol::DEVICECHANGE:
+         {
+           // Hades: Kodi's bound of three listings of the outputs within a second, with an event
+@@ -2043,6 +2046,10 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+ {
+   bool initSink = false;
+ 
++  // Hades: a stream that plays asks again whether it passes through (SupportsRaw()) when the headphones go or come back
++  if (m_headphonesAway.exchange(m_settings.headphonesAway) != m_settings.headphonesAway)
++    LIVEAUDIO::SETTINGS::CWatch::Get().OutputChanged();
++
+   AEAudioFormat sinkInputFormat, inputFormat;
+   AEAudioFormat oldInternalFormat = m_internalFormat;
+   AEAudioFormat oldSinkRequestFormat = m_sinkRequestFormat;
+@@ -2076,6 +2083,17 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+     m_sinkInitFailed = !InitSink();
+     if (m_sinkInitFailed)
+       return;
++    // Hades: the output was asked for as the one of the headphones, and another one was opened, or
++    // the other way round: opened again for the one that it is. Once: an output that opens every
++    // other time is not followed.
++    if (!m_headphonesLooked && HeadphonesChanged())
++    {
++      m_headphonesLooked = true;
++      m_sinkInitFailed = true; // (nothing below has been done for the one that was opened)
++      Configure(desiredFmt);
++      m_headphonesLooked = false;
++      return;
++    }
+     m_settings.driver = dev.driver;
+     m_currDevice = dev.name;
+     m_currentDeviceFollowsDefault =
+@@ -2301,6 +2319,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+         (*it)->m_processingBuffers = std::make_unique<CActiveAEStreamBuffers>(
+             (*it)->m_inputBuffers->m_format, outputFormat, m_settings.resampleQuality);
+         (*it)->m_processingBuffers->ForceResampler((*it)->m_forceResampler);
++        (*it)->m_processingBuffers->SetBinaural(BinauralOutput());
+ 
+         (*it)->m_processingBuffers->Create(MAX_CACHE_LEVEL * 1000, false, m_settings.stereoupmix,
+                                            m_settings.normalizelevels, m_settings.mixSubLevel);
+@@ -2309,6 +2328,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+         // across a sink change
+         (*it)->m_processingBuffers->SetRR(resampleRatio, m_settings.atempoThreshold);
+       }
++      else
++        (*it)->m_processingBuffers->SetBinaural(BinauralOutput());
+       if (m_mode == MODE_TRANSCODE || m_streams.size() > 1)
+         (*it)->m_processingBuffers->FillBuffer();
+ 
+@@ -2587,6 +2608,7 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
+       m_stats.RemoveStream((*it)->m_id);
+       delete (*it);
+       it = m_streams.erase(it);
++      UpdateBinauralStatus();
+     }
+     else
+       ++it;
+@@ -2721,6 +2743,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+   // (Hades: a stream that was made while the sink could not be opened has none)
+   if (stream->m_processingBuffers)
+     stream->m_processingBuffers->Flush();
++  UpdateBinauralStatus();
+   stream->m_streamPort->Purge();
+   stream->m_bufferedTime = 0.0;
+   stream->m_fadeToPause = false;
+@@ -3718,11 +3741,64 @@ void CActiveAE::DiscardSound(CActiveAESound *sound)
+   delete sound;
+ }
+ 
++bool CActiveAE::BinauralOutput() const
++{
++  // Never transfer a headphone filter to a replacement output chosen by
++  // FollowDisplay(), validation (LoadForOutput()) or the sink's own open fallback.
++  return m_mode == MODE_PCM && !m_settings.headphoneDevice.empty() &&
++         IsOpenedFor(m_settings.headphoneDevice);
++}
++
++// Hades: whether the output that the sink opened is the one that was asked for by this name
++bool CActiveAE::IsOpenedFor(const std::string& device) const
++{
++  const auto configured = CAESinkFactory::ParseDevice(device);
++  // The default output, before the list of outputs has given it a name: no sink opens one called
++  // that, and the output that was opened for it is it
++  if (configured.driver.empty() && IsDefaultDevice(configured))
++    return !m_openedDevice.empty();
++  return IsSameDevice(m_openedDriver, m_openedDevice, configured);
++}
++
++// Hades: the headphones of the headphone mode are in the list and did not open (another program has
++// them), or they open again. Until then the output in their place is used as if they were not there
++// (LoadForOutput()): in all its channels, or passed through.
++bool CActiveAE::HeadphonesChanged()
++{
++  const bool asked = !m_settings.headphoneDevice.empty();
++  const std::string device = asked ? m_settings.headphoneDevice : m_headphonesRefused;
++  if (device.empty() || IsOpenedFor(device) == asked)
++    return false;
++  m_headphonesRefused = asked ? device : "";
++  CLog::Log(LOGINFO, "ActiveAE - headphone mode: '{}' {}", device,
++            asked ? "did not open: the output in its place is used as with the mode off"
++                  : "opens again");
++  LoadForOutput();
++  return true;
++}
++
++void CActiveAE::UpdateBinauralStatus()
++{
++  if (m_settings.headphoneDevice.empty() && !m_binauralActive)
++    return;
++
++  // Only the engine thread inspects the streams. The UI reads the result,
++  // not the request, including when an unsupported layout is mixed to stereo.
++  const bool active = std::any_of(m_streams.begin(), m_streams.end(), [](const auto* stream)
++  {
++    return stream->m_started && stream->m_processingBuffers &&
++           stream->m_processingBuffers->Binaural();
++  });
++  if (m_binauralActive != active)
++    m_binauralActive = active;
++}
++
+ void CActiveAE::ChangeResamplers()
+ {
+   std::list<CActiveAEStream*>::iterator it;
+   for(it=m_streams.begin(); it!=m_streams.end(); ++it)
+   {
++    (*it)->m_processingBuffers->SetBinaural(BinauralOutput());
+     (*it)->m_processingBuffers->ConfigureResampler(
+         m_settings.normalizelevels, m_settings.stereoupmix, m_settings.resampleQuality,
+         m_settings.mixSubLevel);
+@@ -3816,9 +3892,15 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+     // 1. input stream is multichannel
+     // 2. stereo upmix is selected
+     // 3. fixed mode
+-    if ((format.m_channelLayout.Count() > 2) ||
+-         settings.stereoupmix ||
+-         (settings.config == AE_CONFIG_FIXED))
++    if (!settings.headphoneDevice.empty())
++    {
++      // (the responses that were measured end at 22 kHz: at a higher rate the filter has more to do, and nothing to add)
++      if (CBinaural::BedOf(CAEUtil::GetAVChannelLayout(format.m_channelLayout)) != 0)
++        format.m_sampleRate = CBinaural::RenderRate(format.m_sampleRate);
++      format.m_channelLayout = AE_CH_LAYOUT_2_0;
++    }
++    else if ((format.m_channelLayout.Count() > 2) || settings.stereoupmix ||
++             settings.config == AE_CONFIG_FIXED)
+     {
+       CAEChannelInfo stdLayout;
+       switch (settings.channels)
+@@ -3897,7 +3979,8 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+                 format.m_sampleRate);
+     }
+ 
+-    AddSubwoofer(format.m_channelLayout, settings); // (Hades)
++    if (settings.headphoneDevice.empty())
++      AddSubwoofer(format.m_channelLayout, settings);
+ 
+     // Use one LPCM profile for the resolved layout. Mono is sent as stereo.
+     const unsigned int channels = std::max(2u, format.m_channelLayout.Count());
+@@ -4132,6 +4215,7 @@ void CActiveAE::UnconfigureSink()
+   m_openedDevice = "";
+   m_openedDriver = "";
+   m_currentDeviceFollowsDefault = false;
++  m_binauralActive = false;
+ 
+   m_inMsgEvent.Reset();
+ }
+@@ -4282,6 +4366,8 @@ bool CActiveAE::RunStages()
+     }
+   }
+ 
++  UpdateBinauralStatus();
++
+   // TrueHD is very jumpy, meaning the frames don't come in equidistantly. They are only smoothed
+   // at the end when the IEC packing happens. Therefore adjust earlier.
+   const bool isTrueHDPassthrough{IsTrueHDPassthrough()};
+@@ -6450,24 +6536,13 @@ void CActiveAE::LoadSettings()
+   }
+ 
+   m_settings.config = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG);
+-  m_settings.channels = (m_sink.GetDeviceType(m_settings.device) == AE_DEVTYPE_IEC958) ? AE_CH_LAYOUT_2_0 : settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CHANNELS);
+-  LimitChannelsToDisplay();
+   m_settings.samplerate = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE);
+   m_settings.pcmDivide = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_HADESPCMDIVIDE);
+ 
+-  m_settings.stereoupmix = IsSettingVisible(CSettings::SETTING_AUDIOOUTPUT_STEREOUPMIX) ? settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_STEREOUPMIX) : false;
+   m_settings.normalizelevels = !settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME);
+   m_settings.guisoundmode = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_GUISOUNDMODE);
+ 
+-  m_settings.passthrough = m_settings.config == AE_CONFIG_FIXED ? false : settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH);
+-  if (!m_sink.HasPassthroughDevice())
+-    m_settings.passthrough = false;
+   m_settings.ac3passthrough = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH);
+-  // Hades: only where the user's own "Number of channels" is 2.0, as in Kodi (see
+-  // AE::PCM::KodiTranscodeCounts()); above, "Surround as Dolby when the display takes only stereo
+-  // PCM" decides
+-  m_settings.ac3transcode = AE::PCM::KodiTranscodeCounts(
+-      m_channelsSetting, settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_AC3TRANSCODE));
+   m_settings.eac3passthrough = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH);
+   m_settings.truehdpassthrough = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH);
+   m_settings.dtspassthrough = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH);
+@@ -6481,7 +6556,7 @@ void CActiveAE::LoadSettings()
+   m_settings.silenceTimeoutMinutes = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE);
+   m_settings.mixSubLevel = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_MIXSUBLEVEL) / 100.0;
+   m_settings.lowLatencyMode = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_LOWLATENCY);
+-  m_settings.dolbyForDisplay = DolbyForDisplay();
++  LoadForOutput();
+ 
+   // Hades: what the windowing system keeps on for the sound
+   PublishSoundOutputs();
+@@ -6491,6 +6566,59 @@ void CActiveAE::LoadSettings()
+   m_settings.wakeReceiver = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESWAKERECEIVER);
+ }
+ 
++// Hades: the settings whose effect depends on the output in use (m_settings.device): the channels and the rates that its
++// display takes, and what the headphone mode puts aside. They are loaded again when another output takes the place of one
++// that is not there (ValidateOutputDevices()).
++void CActiveAE::LoadForOutput()
++{
++  const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++
++  m_settings.channels = (m_sink.GetDeviceType(m_settings.device) == AE_DEVTYPE_IEC958)
++                            ? AE_CH_LAYOUT_2_0
++                            : settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CHANNELS);
++  LimitChannelsToDisplay();
++  m_settings.stereoupmix = IsSettingVisible(CSettings::SETTING_AUDIOOUTPUT_STEREOUPMIX) &&
++                           settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_STEREOUPMIX);
++  m_settings.passthrough = m_settings.config != AE_CONFIG_FIXED &&
++                           settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH) &&
++                           m_sink.HasPassthroughDevice();
++  // Hades: only where the user's own "Number of channels" is 2.0, as in Kodi (see
++  // AE::PCM::KodiTranscodeCounts()); above, "Surround as Dolby when the display takes only stereo
++  // PCM" decides
++  m_settings.ac3transcode = AE::PCM::KodiTranscodeCounts(
++      m_channelsSetting, settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_AC3TRANSCODE));
++
++  // The headphone mode is for the output that it was turned on for. While that one is not there (headphones that are off),
++  // the one in its place, a television or a receiver, plays as if the mode were off: in all its channels, or passed
++  // through. The preferences are read, not written, so nothing has to be put back.
++  m_settings.headphoneDevice.clear();
++  m_settings.headphonesAway = false;
++  // (the setting may have another name for them than the list, ValidateOutputDevices())
++  const AESinkDevice refused = CAESinkFactory::ParseDevice(m_headphonesRefused);
++  if (!settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL) ||
++      !IsSameDevice(refused.driver, refused.name, CAESinkFactory::ParseDevice(m_settings.device)))
++    m_headphonesRefused.clear();
++  if (settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL))
++  {
++    const std::string chosen = settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE);
++    const AESinkDevice wanted = CAESinkFactory::ParseDevice(chosen);
++    // (the default output is used by the name that the list has for it, ValidateOutputDevices())
++    m_settings.headphonesAway = !m_headphonesRefused.empty() ||
++                                (!IsSameDevice(wanted.driver, wanted.name,
++                                               CAESinkFactory::ParseDevice(m_settings.device)) &&
++                                 !(IsDefaultDevice(wanted) &&
++                                   m_sink.ValidateOuputDevice(chosen, false) == m_settings.device));
++    if (!m_settings.headphonesAway)
++    {
++      m_settings.headphoneDevice = m_settings.device;
++      m_settings.passthrough = false;
++      m_settings.ac3transcode = false;
++      m_settings.stereoupmix = false;
++    }
++  }
++  m_settings.dolbyForDisplay = DolbyForDisplay();
++}
++
+ // Hades: the outputs whose sound the engine uses, for the windowing system, which keeps on the
+ // graphics output that carries it (KODI::UTILS::CSoundOutputsInUse, KEEP_OUTPUTS::OutputsForSound()):
+ // the outputs of the two settings, the ones used for them (FollowDisplay(), in place of one that
+@@ -7229,6 +7357,7 @@ void CActiveAE::ValidateOutputDevices(bool saveChanges)
+   // that could not be opened when they were listed) is not validated to another output of that
+   // card, which Kodi took for the same device by the name of the card, nor saved so: that is
+   // another display. FollowDisplay() keeps it, and the sink tries it.
++  const std::string loadedFor = m_settings.device + '|' + m_settings.passthroughdevice;
+   std::string device = m_sink.IsMissingBesideItsFamily(m_settings.device)
+                            ? std::string()
+                            : m_sink.ValidateOuputDevice(m_settings.device, false);
+@@ -7298,6 +7427,10 @@ void CActiveAE::ValidateOutputDevices(bool saveChanges)
+       }
+     }
+   }
++
++  // Hades: what was loaded for the output that is not there does not hold for the one in its place
++  if (m_settings.device + '|' + m_settings.passthroughdevice != loadedFor)
++    LoadForOutput();
+ }
+ 
+ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultDeviceChanged)
+@@ -7346,7 +7479,20 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
+       !validatedDevice.empty() && IsPreferredDeviceAvailable(configured, validated),
+       IsSameDevice(currentDriver, currentDevice, validated)};
+ 
+-  if (!INTERNAL::ShouldReconfigure(decision))
++  // Hades: while an output in place of the headphones of the headphone mode has sound passed through, the output above is
++  // the one for that: they are looked for by themselves. Not those that are in the list and did not open: nothing here
++  // says that they would now, and the sound in their place would stop for it.
++  bool headphonesBack = false;
++  if (m_settings.headphonesAway && m_headphonesRefused.empty() && passthrough)
++  {
++    const std::string audio = settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE);
++    const AESinkDevice wanted = CAESinkFactory::ParseDevice(audio);
++    headphonesBack = IsSameDevice(
++        wanted.driver, wanted.name,
++        CAESinkFactory::ParseDevice(m_sink.ValidateOuputDevice(ResolveOutput(audio, m_followedDevice, false), false)));
++  }
++
++  if (!INTERNAL::ShouldReconfigure(decision) && !headphonesBack)
+   {
+     // Hades: the output stays open, and its display can be known only now or be another one
+     m_chain.Move(EqualizerPlace());
+@@ -7417,7 +7563,9 @@ bool CActiveAE::SupportsRaw(AEAudioFormat &format)
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
+   // check if passthrough is enabled
+-  if (!settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH))
++  // (Hades: nothing passes through to the headphones of the headphone mode, but does to an output in their place)
++  if (!settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH) ||
++      (settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL) && !m_headphonesAway))
+     return false;
+ 
+   // fixed config disabled passthrough
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index e29ebabc7ce738dde37d7ec4eca3f8035bcffe91..d03d50b1e04885834ae4cfca44d0d59e81c5475e 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -90,6 +90,10 @@ struct AudioSettings
+   AE::PCM::PcmOutput pcmOutput{};
+   AE::PCM::PcmProfiles pcmProfiles{};
+   int pcmDivide{0};
++  //! The PCM device of the optional headphone mode while it is the one in use, otherwise empty
++  std::string headphoneDevice;
++  //! ... and whether the mode is on, but another output is in its place
++  bool headphonesAway{false};
+ };
+ 
+ class CActiveAEControlProtocol : public Protocol
+@@ -413,6 +417,7 @@ public:
+   bool SupportsSilenceTimeout() override;
+   bool UsesDtsCoreFallback() override;
+   bool HasStereoAudioChannelCount() override;
++  bool IsBinauralActive() const override { return m_binauralActive; }
+   bool HasHDAudioChannelCount() override;
+   bool SupportsQualityLevel(enum AEQuality level) override;
+   bool IsSettingVisible(const std::string &settingId) override;
+@@ -475,6 +480,7 @@ protected:
+   void UnconfigureSink();
+   void Dispose();
+   void LoadSettings();
++  void LoadForOutput();
+   void ApplyOutputSettings();
+   //! Hades: for each device setting that the user has not chosen (INTERNAL::ChosenByUser()), the
+   //! output of the display that Kodi uses, put in the setting when there is one; logged when what
+@@ -657,6 +663,10 @@ protected:
+   void SStopSound(CActiveAESound *sound);
+   void DiscardSound(CActiveAESound *sound);
+   void ChangeResamplers();
++  bool BinauralOutput() const;
++  bool IsOpenedFor(const std::string& device) const;
++  bool HeadphonesChanged();
++  void UpdateBinauralStatus();
+   void ConfigureLowLatency();
+ 
+   bool RunStages();
+@@ -698,6 +708,10 @@ protected:
+   CActiveAEDataProtocol m_dataPort;
+   int m_state;
+   std::atomic<bool> m_noSink{false}; //!< m_state for other threads, see HasNoSink()
++  std::atomic<bool> m_binauralActive{false};
++  std::string m_headphonesRefused; //!< the output of the headphone mode that did not open
++  bool m_headphonesLooked{false}; //!< within one Configure() (HeadphonesChanged())
++  std::atomic<bool> m_headphonesAway{false}; //!< for the players (SupportsRaw())
+   //! The outputs that the two device settings follow (see FollowDisplay()), empty while the
+   //! configured output is the one in use.
+   std::string m_followedDevice;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index d659735b9408da4227b265c8eb0c92bfae84ed85..9da1221f57a8386fa7f7ba04f66d2578ac293d24 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -11,6 +11,7 @@
+ #include "ActiveAE.h"
+ #include "ActiveAEFilter.h"
+ #include "cores/AudioEngine/AEResampleFactory.h"
++#include "cores/AudioEngine/Utils/AEBinaural.h"
+ #include "cores/AudioEngine/Utils/AEPackIEC61937.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/AudioEngine/Utils/AudioSettingsLive.h"
+@@ -239,6 +240,27 @@ bool CActiveAEBufferPoolResample::Create(
+   return !m_resamplerFailed;
+ }
+ 
++void CActiveAEBufferPoolResample::SetBinaural(bool enabled)
++{
++  if (m_inputFormat.m_dataFormat == AE_FMT_RAW || m_inputFormat.m_channelLayout.Count() <= 2 ||
++      m_format.m_channelLayout != AE_CH_LAYOUT_2_0 || enabled == m_headphones)
++    return;
++
++  m_headphones = enabled;
++  if (m_resampler)
++    m_changeResampler = true;
++}
++
++bool CActiveAEBufferPoolResample::Binaural() const
++{
++  return m_binaural && m_binaural->Started() && !m_resamplerFailed;
++}
++
++bool CActiveAEBufferPoolResample::DrainingBinaural() const
++{
++  return Binaural() && m_drain && (m_binaural->Tail() || m_procSample || !m_empty);
++}
++
+ void CActiveAEBufferPoolResample::ChangeResampler()
+ {
+   m_resampler = CAEResampleFactory::Create();
+@@ -258,6 +280,28 @@ void CActiveAEBufferPoolResample::ChangeResampler()
+   srcConfig.bits_per_sample = CAEUtil::DataFormatToUsedBits(m_inputFormat.m_dataFormat);
+   srcConfig.dither_bits = CAEUtil::DataFormatToDitherBits(m_inputFormat.m_dataFormat);
+ 
++  // Stream pools only. The stream remapper has put the input in native
++  // FFmpeg order. Preserve that layout up to the convolution instead of
++  // passing the stereo downmix through a filter. A layout with fewer speakers
++  // plays on those of 5.1 or 7.1. Leave one with others alone.
++  const uint64_t bed = CBinaural::BedOf(srcConfig.channel_layout);
++  if (m_headphones && !m_remap && bed != 0 &&
++      (dstConfig.fmt == AV_SAMPLE_FMT_FLTP || dstConfig.fmt == AV_SAMPLE_FMT_FLT) &&
++      CBinaural::Supports(m_format.m_sampleRate, m_format.m_frames))
++  {
++    if (!m_binaural)
++      m_binaural = std::make_unique<CBinaural>(bed == AV_CH_LAYOUT_7POINT1, m_format.m_sampleRate,
++                                                m_format.m_frames);
++    // The level chosen for the LFE of a downmix. Off, which is Kodi's default,
++    // leaves it out there. A virtual subwoofer plays it as one in a room does.
++    m_binaural->SetLfe(m_mixSubLevel > 0.0f ? static_cast<double>(m_mixSubLevel) : CBinaural::LFE_IN_A_ROOM);
++    dstConfig.channels = bed == AV_CH_LAYOUT_7POINT1 ? 8 : 6;
++    dstConfig.channel_layout = bed;
++    dstConfig.fmt = AV_SAMPLE_FMT_FLTP;
++  }
++  else
++    m_binaural.reset();
++
+   // Hades: a resampler that did not open is never used: the input would go on in another format
+   // than the pool's (the samples of a stream into the sink as they are), or into libswresample
+   // without a context. The engine opens its output again (CActiveAE::ResamplerFailed()).
+@@ -328,7 +372,8 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+       if (hasInput && !skipInput && !m_changeResampler)
+       {
+         in = m_inputSamples.front();
+-        if (in->centerMixLevel != m_centerMixLevel || in->surroundMixLevel != m_surroundMixLevel)
++        if (!m_binaural &&
++            (in->centerMixLevel != m_centerMixLevel || in->surroundMixLevel != m_surroundMixLevel))
+         {
+           m_centerMixLevel = in->centerMixLevel;
+           m_surroundMixLevel = in->surroundMixLevel;
+@@ -351,16 +396,28 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+         m_planes[i] = m_procSample->pkt->data[i] + start;
+       }
+ 
+-      int out_samples = m_resampler->Resample(m_planes,
+-                                              m_procSample->pkt->max_nb_samples - m_procSample->pkt->nb_samples,
+-                                              in ? in->pkt->data : NULL,
+-                                              in ? in->pkt->nb_samples : 0,
+-                                              m_resampleRatio);
++      int out_samples = m_resampler->Resample(m_binaural ? m_binaural->Input() : m_planes,
++                                              free_samples, in ? in->pkt->data : nullptr,
++                                              in ? in->pkt->nb_samples : 0, m_resampleRatio);
++      if (m_binaural && out_samples > 0)
++        m_binaural->Render(m_planes, m_procSample->pkt->planes == 2, out_samples);
++      else if (m_binaural && out_samples == 0 && m_drain && !hasInput && !skipInput &&
++               !m_changeResampler)
++      {
++        // The converter has finished. Emit the remaining response once,
++        // including the end of a packet shorter than the FIR.
++        out_samples = static_cast<int>(
++            m_binaural->Drain(m_planes, m_procSample->pkt->planes == 2, free_samples));
++        if (m_lastSamplePts)
++          *m_lastSamplePts += out_samples * 1000.0 / m_format.m_sampleRate / m_resampleRatio;
++      }
+       // in case of error, trigger re-create of resampler
+       if (out_samples < 0)
+       {
+         out_samples = 0;
+         m_changeResampler = true;
++        if (m_binaural)
++          m_binaural->Reset();
+       }
+ 
+       AddSamples(*m_procSample, out_samples, 1.0 / m_resampleRatio);
+@@ -389,12 +446,14 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+       }
+ 
+       // calculate pts for last sample in m_procSample
+-      int bufferedSamples = m_resampler->GetBufferedSamples();
++      double bufferedSamples = m_resampler->GetBufferedSamples();
++      if (m_binaural)
++        bufferedSamples += m_binaural->Delay() / m_resampleRatio;
+       m_procSample->pkt_start_offset = m_procSample->pkt->nb_samples;
+       m_procSample->timestamp.reset();
+       if (m_lastSamplePts)
+         m_procSample->timestamp =
+-            *m_lastSamplePts - static_cast<double>(bufferedSamples) * 1000 / m_format.m_sampleRate;
++            *m_lastSamplePts - bufferedSamples * 1000 / m_format.m_sampleRate;
+ 
+       if ((m_drain || m_changeResampler) && m_empty)
+       {
+@@ -411,11 +470,12 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+           }
+         }
+ 
+-        // check if draining is finished
+-        if (m_drain && m_procSample->pkt->nb_samples == 0)
++        // A change between stereo mixes can keep the same sink. Do not
++        // let a zero-length packet from the old converter reach the mixer.
++        if (m_procSample->pkt->nb_samples == 0 && (m_drain || m_headphones || m_binaural))
+         {
+           m_procSample->Return();
+-          busy = false;
++          busy = !m_drain;
+         }
+         else
+           m_outputSamples.push_back(m_procSample);
+@@ -485,6 +545,8 @@ float CActiveAEBufferPoolResample::GetDelay()
+   if (m_resampler)
+   {
+     int samples = m_resampler->GetBufferedSamples();
++    if (Binaural() && m_binaural->Tail())
++      delay += static_cast<float>(m_binaural->Delay() / m_format.m_sampleRate);
+     delay += (float)samples / m_format.m_sampleRate;
+   }
+ 
+@@ -496,6 +558,8 @@ void CActiveAEBufferPoolResample::Flush()
+   // An untimed PCM packet after a seek cannot continue the discarded timeline.
+   if (m_inputFormat.m_dataFormat != AE_FMT_RAW)
+     m_lastSamplePts.reset();
++  if (m_binaural)
++    m_binaural->Reset();
+ 
+   if (m_procSample)
+   {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 9dd82119d358e1b570079e92d7a8f5cd51d628b1..ae7ef335ad03f5bad8045b30d1f932709017ee47 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -89,6 +89,7 @@ public:
+   std::deque<CSampleBuffer*> m_freeSamples;
+ };
+ 
++class CBinaural;
+ class IAEResample;
+ 
+ class CActiveAEBufferPoolResample : public CActiveAEBufferPool
+@@ -112,6 +113,9 @@ public:
+   void FillBuffer();
+   bool DoesNormalize() const;
+   void ForceResampler(bool force);
++  void SetBinaural(bool enabled);
++  bool Binaural() const;
++  bool DrainingBinaural() const;
+   //! Hades: the resampler did not open (Init() failed): nothing goes through this pool, neither
+   //! resampled nor as it is, until it is made anew (CActiveAE::ResamplerFailed())
+   bool ResamplerFailed() const { return m_resamplerFailed; }
+@@ -140,6 +144,8 @@ protected:
+   bool m_forceResampler = false;
+   AEQuality m_resampleQuality;
+   bool m_stereoUpmix = false;
++  bool m_headphones{false};
++  std::unique_ptr<CBinaural> m_binaural;
+ };
+ 
+ class CActiveAEFilter;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+index c617dc16e5234cf330be1232a4f5a88d4605f7b7..5335e3fc33d9d5d4a712991c5ceb02f3cc925ba5 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+@@ -12,6 +12,7 @@
+ #include "ActiveAEFollowDisplay.h"
+ 
+ #include "ServiceBroker.h"
++#include "cores/AudioEngine/AESinkFactory.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "resources/LocalizeStrings.h"
+@@ -25,18 +26,30 @@
+ #include "utils/log.h"
+ 
+ #include <mutex>
++#include <utility>
+ 
+ namespace ActiveAE
+ {
+ 
+ CActiveAESettings* CActiveAESettings::m_instance = nullptr;
+ 
++namespace
++{
++//! Hades: the output of a device setting, without the name that is shown
++std::string OutputOf(const std::string& setting)
++{
++  const auto device = AE::CAESinkFactory::ParseDevice(setting);
++  return device.driver + ':' + device.name;
++}
++} // namespace
++
+ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
+   std::unique_lock lock(m_cs);
+   m_instance = this;
++  m_audioOutput = OutputOf(settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE));
+ 
+   settings->GetSettingsManager()->RegisterCallback(
+       this, {CSettings::SETTING_AUDIOOUTPUT_CONFIG,
+@@ -64,6 +77,7 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
+              CSettings::SETTING_AUDIOOUTPUT_HADESPCMDIVIDE,
+              CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDELD,
+              CSettings::SETTING_AUDIOOUTPUT_HADESSURROUNDTODOLBY,
++             CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL,
+              CSettings::SETTING_AUDIOOUTPUT_HADESLIGHTFORSOUND,
+              CSettings::SETTING_AUDIOOUTPUT_HADESPLACESTART,
+              CSettings::SETTING_AUDIOOUTPUT_HADESWAKERECEIVER});
+@@ -143,6 +157,17 @@ void CActiveAESettings::OnSettingChanged(const std::shared_ptr<const CSetting>&
+                     : "audio",
+                 value);
+     }
++    // A new PCM output may be a set of loudspeakers. Opt in again there.
++    // Leave the user's channel, upmix and passthrough choices untouched.
++    // The same output under another name (a second one like it was connected) is not a new one.
++    if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE)
++    {
++      const std::string output = OutputOf(value);
++      if (std::exchange(m_audioOutput, output) != output &&
++          settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL))
++        settings->SetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL, false);
++    }
++
+     // (the engine loads its settings right after its own change)
+     if (byEngine)
+       return;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
+index cc45d9fdd5e7a086472d60ffe955273536a237aa..4a5da5cae755d4c95787d94a462dca96c4b0b357 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
+@@ -70,6 +70,7 @@ protected:
+ 
+   CActiveAE &m_audioEngine;
+   CCriticalSection m_cs;
++  std::string m_audioOutput; //!< Hades: that of the audio output setting, to tell a new one from a new name
+   static CActiveAESettings* m_instance;
+ };
+ };
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index dee7b903deaccc9ef7ba79c650cb43f31f4cef83..a42387f32183af8c67c1d6adfce5b94d58cbf0ae 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -846,7 +846,8 @@ void CActiveAEStreamBuffers::SetDrain(bool drain)
+ 
+ bool CActiveAEStreamBuffers::IsDrained()
+ {
+-  if (m_resampleBuffers->m_inputSamples.empty() &&
++  if (!m_resampleBuffers->DrainingBinaural() &&
++      m_resampleBuffers->m_inputSamples.empty() &&
+       m_resampleBuffers->m_outputSamples.empty() &&
+       m_atempoBuffers->m_inputSamples.empty() &&
+       m_atempoBuffers->m_outputSamples.empty() &&
+@@ -909,6 +910,8 @@ bool CActiveAEStreamBuffers::HasWork()
+     return true;
+   if (!m_outputSamples.empty())
+     return true;
++  if (m_resampleBuffers->DrainingBinaural())
++    return true;
+   if (!m_resampleBuffers->m_inputSamples.empty())
+     return true;
+   if (!m_resampleBuffers->m_outputSamples.empty())
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index d8e04efe0010398906537ec9528b747bf98a1e61..b10f42338690350f418d710be73ce6435f9a8b83 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -196,6 +196,8 @@ public:
+   void FillBuffer();
+   bool DoesNormalize();
+   void ForceResampler(bool force);
++  void SetBinaural(bool enabled) { m_resampleBuffers->SetBinaural(enabled); }
++  bool Binaural() const { return m_resampleBuffers->Binaural(); }
+   bool HasWork();
+   std::unique_ptr<CActiveAEBufferPool> GetResampleBuffers();
+   std::unique_ptr<CActiveAEBufferPool> GetAtempoBuffers();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
+index 512781f49efd560cb62684364059f4d0ed31fab8..20b84ecf152860be74163b975d248acc3fcd8780 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBuffer.cpp
+@@ -7,11 +7,341 @@
+  */
+ 
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
++#include "cores/AudioEngine/Utils/HadesHrir.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <numbers>
++#include <vector>
+ 
+ #include <gtest/gtest.h>
+ 
+ using namespace ActiveAE;
+ 
++namespace
++{
++AEAudioFormat HeadphoneFormat(AEStdChLayout layout, bool planar = false)
++{
++  AEAudioFormat format;
++  format.m_dataFormat = planar ? AE_FMT_FLOATP : AE_FMT_FLOAT;
++  format.m_sampleRate = 44100;
++  format.m_channelLayout = layout;
++  format.m_frames = 31;
++  format.m_frameSize = format.m_channelLayout.Count() * sizeof(float);
++  return format;
++}
++
++void QueueFrame(CActiveAEBufferPool& source,
++                CActiveAEBufferPoolResample& pool,
++                unsigned int channel)
++{
++  auto* in = source.GetFreeBuffer();
++  ASSERT_NE(in, nullptr);
++  const auto channels = source.m_format.m_channelLayout.Count();
++  in->timestamp = 1000.0;
++  in->pkt->nb_samples = 1;
++  auto* frame = reinterpret_cast<float*>(in->pkt->data[0]);
++  std::fill_n(frame, channels, 0.0f);
++  if (channel < channels)
++    frame[channel] = 1.0f;
++  pool.m_inputSamples.push_back(in);
++}
++
++// The bass that the measured responses are too short for, given back after the
++// sum of the speakers: a low shelf of 9.5 dB at 130 Hz, one of these per ear.
++class CShelf
++{
++public:
++  double Next(double in)
++  {
++    const double a = std::pow(10.0, 9.5 / 40.0);
++    const double w = 2.0 * std::numbers::pi * 130.0 / 44100.0;
++    const double c = std::cos(w);
++    const double s = std::sqrt(2.0 * a) * std::sin(w);
++    const double out = (a * (a + 1.0 - (a - 1.0) * c + s) * in +
++                        2.0 * a * (a - 1.0 - (a + 1.0) * c) * m_in[0] +
++                        a * (a + 1.0 - (a - 1.0) * c - s) * m_in[1] +
++                        2.0 * (a - 1.0 + (a + 1.0) * c) * m_out[0] -
++                        (a + 1.0 + (a - 1.0) * c - s) * m_out[1]) /
++                       (a + 1.0 + (a - 1.0) * c + s);
++    m_in = {in, m_in[0]};
++    m_out = {out, m_out[0]};
++    return out;
++  }
++
++private:
++  std::array<double, 2> m_in{};
++  std::array<double, 2> m_out{};
++};
++} // namespace
++
++TEST(TestActiveAEBuffer, HeadphoneImpulsePreservesEachEarAndFinishesTheResponse)
++{
++  for (const auto layout : {AE_CH_LAYOUT_5_1, AE_CH_LAYOUT_7_1})
++  {
++    const auto input = HeadphoneFormat(layout);
++    const bool seven = layout == AE_CH_LAYOUT_7_1;
++    const auto stereo = HeadphoneFormat(AE_CH_LAYOUT_2_0, seven);
++    CActiveAEBufferPool source(input);
++    CActiveAEBufferPoolResample pool(input, stereo, AE_QUALITY_HIGH);
++    ASSERT_TRUE(source.Create(10));
++    pool.SetBinaural(true);
++    ASSERT_TRUE(pool.Create(10, false, false));
++    for (unsigned int channel = 0; channel < input.m_channelLayout.Count(); ++channel)
++    {
++      SCOPED_TRACE(channel);
++      QueueFrame(source, pool, channel);
++      pool.SetDrain(true);
++      std::vector<float> samples;
++      for (int step = 0; step < 10 && pool.ResampleBuffers(); ++step)
++      {
++        ASSERT_EQ(pool.m_outputSamples.size(), 1u);
++        auto* packet = pool.m_outputSamples.front();
++        pool.m_outputSamples.pop_front();
++        ASSERT_TRUE(pool.Binaural());
++        ASSERT_GT(packet->pkt->nb_samples, 0);
++        for (int i = 0; i < packet->pkt->nb_samples; ++i)
++        {
++          const auto* first = reinterpret_cast<const float*>(packet->pkt->data[0]);
++          const auto* last = reinterpret_cast<const float*>(packet->pkt->data[seven ? 1 : 0]);
++          samples.push_back(first[seven ? i : 2 * i]);
++          samples.push_back(last[seven ? i : 2 * i + 1]);
++        }
++        ASSERT_TRUE(packet->timestamp);
++        EXPECT_NEAR(*packet->timestamp, 1000.0 + (samples.size() * 0.5 - 22.0) / 44.1, 1e-8);
++        packet->Return();
++      }
++      EXPECT_FALSE(pool.DrainingBinaural());
++      ASSERT_EQ(samples.size(), 256u);
++      const size_t angle = channel < 2 ? 1 : channel < 4 ? 0 : channel >= 6 ? 2 : seven ? 4 : 3;
++      const size_t reflect = channel == 0 || channel == 4 || channel == 6;
++      std::array<CShelf, 2> shelf;
++      for (size_t i = 0; i < samples.size(); ++i)
++        EXPECT_NEAR(samples[i],
++                    shelf[i % 2].Next(HADES::HRIR::kRightSide[angle][i ^ reflect] / 65536.0), 1e-6);
++      pool.SetDrain(false);
++      pool.Flush();
++      EXPECT_FALSE(pool.Binaural());
++    }
++  }
++}
++
++TEST(TestActiveAEBuffer, HeadphonesPlayTheLfeAtTheLevelChosenForADownmix)
++{
++  const auto input = HeadphoneFormat(AE_CH_LAYOUT_5_1);
++  for (const float level : {0.0f, 0.5f, 3.0f})
++  {
++    CActiveAEBufferPool source(input);
++    CActiveAEBufferPoolResample pool(input, HeadphoneFormat(AE_CH_LAYOUT_2_0), AE_QUALITY_HIGH);
++    ASSERT_TRUE(source.Create(10));
++    pool.SetBinaural(true);
++    ASSERT_TRUE(pool.Create(10, false, false, true, level));
++    for (const unsigned int channel : {2u, 3u}) // the center and the LFE, from the same place
++    {
++      QueueFrame(source, pool, channel);
++      ASSERT_TRUE(pool.ResampleBuffers());
++      ASSERT_EQ(pool.m_outputSamples.size(), 1u);
++      auto* packet = pool.m_outputSamples.front();
++      pool.m_outputSamples.pop_front();
++      const auto* samples = reinterpret_cast<const float*>(packet->pkt->data[0]);
++      const double gain = channel == 3 && level > 0.0f ? level : 1.0;
++      EXPECT_NEAR(samples[0], gain * CShelf{}.Next(HADES::HRIR::kRightSide[0][0] / 65536.0), 1e-6);
++      packet->Return();
++      pool.Flush();
++    }
++  }
++}
++
++TEST(TestActiveAEBuffer, HeadphonesLeaveStereoAndUnsupportedLayoutsAlone)
++{
++  const auto stereo = HeadphoneFormat(AE_CH_LAYOUT_2_0);
++  for (auto layout : {AE_CH_LAYOUT_2_0, AE_CH_LAYOUT_2_1, AE_CH_LAYOUT_5_1})
++  {
++    const auto input = HeadphoneFormat(layout);
++    CActiveAEBufferPool source(input);
++    CActiveAEBufferPoolResample pool(input, stereo, AE_QUALITY_HIGH);
++    ASSERT_TRUE(source.Create(10));
++    if (layout != AE_CH_LAYOUT_5_1) // 5.1 with the mode off by default
++      pool.SetBinaural(true);
++    ASSERT_TRUE(pool.Create(10, false, false));
++    QueueFrame(source, pool, 0);
++    ASSERT_TRUE(pool.ResampleBuffers());
++    ASSERT_EQ(pool.m_outputSamples.size(), 1u);
++    auto* out = pool.m_outputSamples.front();
++    pool.m_outputSamples.pop_front();
++    EXPECT_FALSE(pool.Binaural());
++    ASSERT_EQ(out->pkt->nb_samples, 1);
++    const auto* samples = reinterpret_cast<const float*>(out->pkt->data[0]);
++    EXPECT_GT(samples[0], 0.0f);
++    EXPECT_FLOAT_EQ(samples[1], 0.0f);
++    if (layout == AE_CH_LAYOUT_2_0)
++    {
++      EXPECT_FLOAT_EQ(samples[0], 1.0f);
++    }
++    out->Return();
++  }
++}
++
++TEST(TestActiveAEBuffer, HeadphonesPlaceTheSpeakersOfASmallerLayoutWhereThoseOf51Are)
++{
++  const auto render = [](AEStdChLayout layout, unsigned int channel)
++  {
++    std::array<float, 2> ears{};
++    const auto input = HeadphoneFormat(layout);
++    CActiveAEBufferPool source(input);
++    CActiveAEBufferPoolResample pool(input, HeadphoneFormat(AE_CH_LAYOUT_2_0), AE_QUALITY_HIGH);
++    EXPECT_TRUE(source.Create(10));
++    pool.SetBinaural(true);
++    EXPECT_TRUE(pool.Create(10, false, false));
++    QueueFrame(source, pool, channel);
++    EXPECT_TRUE(pool.ResampleBuffers());
++    EXPECT_TRUE(pool.Binaural());
++    EXPECT_EQ(pool.m_outputSamples.size(), 1u);
++    if (pool.m_outputSamples.empty())
++      return ears;
++    auto* out = pool.m_outputSamples.front();
++    pool.m_outputSamples.pop_front();
++    std::copy_n(reinterpret_cast<const float*>(out->pkt->data[0]), 2, ears.begin());
++    out->Return();
++    return ears;
++  };
++  struct Speaker
++  {
++    AEStdChLayout layout;
++    unsigned int channel;
++    unsigned int in51;
++  };
++  for (const Speaker& speaker : {Speaker{AE_CH_LAYOUT_3_0, 0, 0}, Speaker{AE_CH_LAYOUT_3_0, 2, 2},
++                                 Speaker{AE_CH_LAYOUT_4_0, 3, 5}, Speaker{AE_CH_LAYOUT_5_0, 1, 1},
++                                 Speaker{AE_CH_LAYOUT_5_0, 2, 2}, Speaker{AE_CH_LAYOUT_5_0, 3, 4},
++                                 Speaker{AE_CH_LAYOUT_5_0, 4, 5}})
++  {
++    const auto ears = render(speaker.layout, speaker.channel);
++    const auto expected = render(AE_CH_LAYOUT_5_1, speaker.in51);
++    EXPECT_NE(ears[0] + ears[1], 0.0f);
++    EXPECT_NEAR(ears[0], expected[0], 1e-6);
++    EXPECT_NEAR(ears[1], expected[1], 1e-6);
++  }
++}
++
++TEST(TestActiveAEBuffer, SeekDropsBinauralTailBeforeNextPacket)
++{
++  const auto input = HeadphoneFormat(AE_CH_LAYOUT_5_1);
++  CActiveAEBufferPool source(input);
++  CActiveAEBufferPoolResample pool(input, HeadphoneFormat(AE_CH_LAYOUT_2_0), AE_QUALITY_HIGH);
++  ASSERT_TRUE(source.Create(10));
++  pool.SetBinaural(true);
++  ASSERT_TRUE(pool.Create(10, false, false));
++  QueueFrame(source, pool, 0);
++  ASSERT_TRUE(pool.ResampleBuffers());
++  ASSERT_TRUE(pool.Binaural());
++  pool.Flush();
++  EXPECT_FALSE(pool.Binaural());
++  QueueFrame(source, pool, 6); // all channels silent
++  ASSERT_TRUE(pool.ResampleBuffers());
++  ASSERT_EQ(pool.m_outputSamples.size(), 1u);
++  const auto* samples = reinterpret_cast<const float*>(pool.m_outputSamples.front()->pkt->data[0]);
++  EXPECT_FLOAT_EQ(samples[0], 0.0f);
++  EXPECT_FLOAT_EQ(samples[1], 0.0f);
++  pool.SetDrain(true);
++  EXPECT_FALSE(pool.ResampleBuffers());
++  EXPECT_FALSE(pool.DrainingBinaural());
++}
++
++TEST(TestActiveAEBuffer, HeadphoneSwitchKeepsTheStereoSinkAndProducesOnlyAudio)
++{
++  auto input = HeadphoneFormat(AE_CH_LAYOUT_5_1);
++  input.m_channelLayout.ReplaceChannel(AE_CH_BL, AE_CH_SL);
++  input.m_channelLayout.ReplaceChannel(AE_CH_BR, AE_CH_SR);
++  CActiveAEBufferPool source(input);
++  CActiveAEBufferPoolResample pool(input, HeadphoneFormat(AE_CH_LAYOUT_2_0), AE_QUALITY_HIGH);
++  ASSERT_TRUE(source.Create(10));
++  ASSERT_TRUE(pool.Create(10, false, false));
++  for (bool enabled : {false, true, false})
++  {
++    pool.SetBinaural(enabled);
++    QueueFrame(source, pool, 4);
++    for (int step = 0; step < 4 && !pool.m_inputSamples.empty(); ++step)
++      ASSERT_TRUE(pool.ResampleBuffers());
++    ASSERT_TRUE(pool.m_inputSamples.empty());
++    ASSERT_EQ(pool.m_outputSamples.size(), 1u);
++    auto* frame = pool.m_outputSamples.front();
++    pool.m_outputSamples.pop_front();
++    ASSERT_EQ(frame->pkt->nb_samples, 1);
++    EXPECT_EQ(pool.Binaural(), enabled);
++    const auto* samples = reinterpret_cast<const float*>(frame->pkt->data[0]);
++    if (enabled)
++    {
++      EXPECT_NEAR(samples[0], CShelf{}.Next(HADES::HRIR::kRightSide[3][1] / 65536.0), 1e-6);
++      EXPECT_NEAR(samples[1], CShelf{}.Next(HADES::HRIR::kRightSide[3][0] / 65536.0), 1e-6);
++    }
++    else
++    {
++      EXPECT_GT(samples[0], 0.0f);
++      EXPECT_FLOAT_EQ(samples[1], 0.0f);
++    }
++    frame->Return();
++  }
++}
++
++TEST(TestActiveAEBuffer, HeadphoneTimingTracksInputAtDifferentRates)
++{
++  for (const unsigned int rate : {44100u, 48000u, 96000u})
++  {
++    auto input = HeadphoneFormat(AE_CH_LAYOUT_7_1);
++    input.m_sampleRate = rate;
++    input.m_frames = rate / 100;
++    auto output = HeadphoneFormat(AE_CH_LAYOUT_2_0);
++    output.m_sampleRate = 48000;
++    output.m_frames = 480;
++    CActiveAEBufferPool source(input);
++    CActiveAEBufferPoolResample pool(input, output, AE_QUALITY_HIGH);
++    ASSERT_TRUE(source.Create(100));
++    pool.SetBinaural(true);
++    ASSERT_TRUE(pool.Create(100, false, false));
++    for (int block = 0; block < 6; ++block)
++    {
++      auto* in = source.GetFreeBuffer();
++      ASSERT_NE(in, nullptr);
++      in->timestamp = 1000.0 + 10.0 * block;
++      in->pkt->nb_samples = static_cast<int>(input.m_frames);
++      auto* frames = reinterpret_cast<float*>(in->pkt->data[0]);
++      std::fill_n(frames, 8 * input.m_frames, 0.0f);
++      if (block == 2)
++        frames[2] = 1.0f;
++      pool.m_inputSamples.push_back(in);
++    }
++    pool.SetDrain(true);
++    std::vector<float> samples;
++    double atPeak = 0.0;
++    for (int step = 0; step < 16 && pool.ResampleBuffers(); ++step)
++    {
++      ASSERT_EQ(pool.m_outputSamples.size(), 1u);
++      auto* out = pool.m_outputSamples.front();
++      pool.m_outputSamples.pop_front();
++      const auto* data = reinterpret_cast<const float*>(out->pkt->data[0]);
++      ASSERT_TRUE(out->timestamp);
++      for (int frame = 0; frame < out->pkt->nb_samples; ++frame)
++      {
++        EXPECT_FLOAT_EQ(data[2 * frame], data[2 * frame + 1]);
++        if (samples.size() == 1019u)
++          atPeak = *out->timestamp + (frame - out->pkt_start_offset) / 48.0;
++        samples.push_back(data[2 * frame]);
++      }
++      out->Return();
++    }
++    // At 48 kHz the common delay is 58.946 frames, including the
++    // interpolation pre-roll. A centered impulse at frame 960 peaks at 1019.
++    ASSERT_EQ(samples.size(), 2880u);
++    const auto peak = std::max_element(samples.begin(), samples.end(),
++                                       [](float a, float b) { return std::abs(a) < std::abs(b); });
++    ASSERT_GT(*peak, 0.0f);
++    EXPECT_EQ(peak - samples.begin(), 1019);
++    EXPECT_NEAR(atPeak, 1020.0, 1.0 / 48000.0 * 1000.0);
++  }
++}
++
+ TEST(TestActiveAEBuffer, AtempoPoolTakesTempoAboveTwo)
+ {
+   // 2x tempo with sync to display speeding the clock up further, eg. 2.085x for 23.976 fps on
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index 197d9de37c01e2e3402613fa4a4ec4671fc027f4..743314fccd5afa7a5de7c71ec7cc09c15d5efb57 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -356,6 +356,10 @@ private:
+    * \param sound The IAESound object to free
+    */
+   virtual void FreeSound(IAESound* sound) = 0;
++
++public:
++  //! True while a stream is actually using the binaural renderer.
++  virtual bool IsBinauralActive() const { return false; }
+ };
+ 
+ class IAEStreamDeleter
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBinaural.h b/xbmc/cores/AudioEngine/Utils/AEBinaural.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..20471148af8eaad025c0f7749efc0b2f873374e6
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEBinaural.h
+@@ -0,0 +1,352 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "HadesHrir.h"
++
++extern "C"
++{
++#include <libavutil/channel_layout.h>
++}
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <numbers>
++#include <vector>
++
++namespace ActiveAE
++{
++// A separate convolution history per decoded stream, before the stereo mixer.
++// Input is in FFmpeg's native channel order, one float plane per speaker.
++// 5.1 and 7.1 beds reach this stage, and layouts with some of their speakers. No object positions are inferred.
++class CBinaural
++{
++public:
++  // 32 through 192 kHz cover the normal LPCM rates of an HDMI receiver.
++  // Bound both the filter length and the work done on the audio thread.
++  static bool Supports(unsigned int rate, unsigned int period)
++  {
++    return rate >= 32000 && rate <= 192000 && period > 0 && period <= rate;
++  }
++
++  // The speakers that a layout (FFmpeg's) plays on: 5.1 as it is, with the
++  // surround pair by either name, for one pair of them or none. 7.1 for both,
++  // or for a back center, which the converter gives to the two backs at equal
++  // power. 0 for stereo, 2.1, a layout without a front pair or with half of a
++  // pair, and one with speakers that were not measured (heights, wides).
++  static constexpr uint64_t BedOf(uint64_t layout)
++  {
++    constexpr uint64_t front = AV_CH_FRONT_LEFT | AV_CH_FRONT_RIGHT;
++    constexpr uint64_t back = AV_CH_BACK_LEFT | AV_CH_BACK_RIGHT;
++    constexpr uint64_t side = AV_CH_SIDE_LEFT | AV_CH_SIDE_RIGHT;
++    const auto pair = [layout](uint64_t both) { return (layout & both) == 0 || (layout & both) == both; };
++    if ((layout & ~(AV_CH_LAYOUT_7POINT1 | AV_CH_BACK_CENTER)) != 0 || (layout & front) != front ||
++        (layout & ~(front | AV_CH_LOW_FREQUENCY)) == 0 || !pair(back) || !pair(side))
++      return 0;
++    if ((layout & AV_CH_BACK_CENTER) != 0 || (layout & (back | side)) == (back | side))
++      return AV_CH_LAYOUT_7POINT1;
++    return (layout & back) != 0 ? AV_CH_LAYOUT_5POINT1_BACK : AV_CH_LAYOUT_5POINT1;
++  }
++
++  // The rate to render at. The responses end at 22 kHz, at every rate, and the
++  // work grows with its square: 96 and 192 kHz go to 48, and 88.2 and 176.4 to
++  // 44.1.
++  static constexpr unsigned int RenderRate(unsigned int rate)
++  {
++    while (rate > 48000 && rate % 2 == 0)
++      rate /= 2;
++    return rate;
++  }
++
++  // The LFE channel is recorded 10 dB lower than the others: in a room, the
++  // receiver or the subwoofer gives that back. Nobody does after this.
++  static constexpr double LFE_IN_A_ROOM = 3.1622776601683795;
++
++  CBinaural(bool surroundBack, unsigned int rate, unsigned int period)
++    : m_channels(surroundBack ? 8 : 6),
++      m_period(period),
++      m_holdFrames(rate / 40),
++      m_release(1.0 - std::exp(-10.0 / rate))
++  {
++    MakeFilters(rate);
++    MakeBass(rate);
++    MakeLow(rate);
++    // Also leave room for vector writes at the end of each plane.
++    const size_t stride = period + 32;
++    m_input.resize(stride * m_channels);
++    for (size_t c = 0; c < m_channels; ++c)
++      m_planes[c] = reinterpret_cast<uint8_t*>(m_input.data() + c * stride);
++    m_mix.resize(2 * (period + m_wait + m_taps - 1) + BEFORE + BLOCK);
++  }
++
++  CBinaural(const CBinaural&) = delete;
++  CBinaural& operator=(const CBinaural&) = delete;
++
++  uint8_t** Input() { return m_planes.data(); }
++  double Delay() const { return m_delay; }
++  // (the low-pass of the LFE is emptied at the last sample of its ringing)
++  size_t Tail() const { return std::max(m_tail, m_ringing > 1 ? m_ringing - 2 + m_taps : 0); }
++  bool Started() const { return m_started; }
++  //! What the LFE is played at beside the other speakers (1: as they are)
++  void SetLfe(double level) { m_lfe = level; }
++
++  void Reset()
++  {
++    std::fill(m_mix.begin(), m_mix.end(), 0.0);
++    m_tail = 0;
++    m_gain = 1.0;
++    m_hold = 0;
++    m_bass = {};
++    m_low = {};
++    m_ringing = 0;
++    m_started = false;
++  }
++
++  // Direct FIR with overlap-add. No block delay or allocation at playback time.
++  void Render(uint8_t* const* dst, bool planar, size_t frames)
++  {
++    size_t end = m_tail;
++    for (size_t c = 0; c < m_channels; ++c)
++      Speaker(c, reinterpret_cast<const float*>(m_planes[c]), frames, end);
++    m_started = true;
++    m_tail = std::max(end, frames) - frames;
++    Emit(dst, planar, frames);
++  }
++
++  size_t Drain(uint8_t* const* dst, bool planar, size_t capacity)
++  {
++    const size_t frames = std::min({Tail(), capacity, m_period});
++    size_t end = m_tail;
++    Speaker(LFE, nullptr, frames, end);
++    m_tail = std::max(end, frames) - frames;
++    Emit(dst, planar, frames);
++    return frames;
++  }
++
++private:
++  static constexpr size_t AT_ONCE = 4; //!< samples that go through a filter together
++  static constexpr size_t BEFORE = 2 * (AT_ONCE - 1);
++  static constexpr size_t BLOCK = 8;
++
++  // One speaker into the mix. Without samples, what is left in the low-pass of
++  // the LFE. The others wait for that one, as the same bass is often in both.
++  void Speaker(size_t c, const float* src, size_t frames, size_t& end)
++  {
++    const auto* filter = m_filters[c].data();
++    const size_t wait = c == LFE ? 0 : m_wait;
++    // Six dB of headroom for the sum of the loudspeakers. Keep the relative
++    // level of the two ears, both here and in the peak limiter below.
++    const double level = c == LFE ? 0.5 * m_lfe : 0.5;
++    for (size_t i = 0; i < frames; i += AT_ONCE)
++    {
++      std::array<double, AT_ONCE> samples{};
++      bool any = false;
++      for (size_t k = 0; k < std::min(AT_ONCE, frames - i); ++k)
++      {
++        const float in = src && std::isfinite(src[i + k]) ? src[i + k] : 0.0f;
++        double sample = static_cast<double>(in);
++        if (c == LFE)
++        {
++          if (in != 0.0f)
++            m_ringing = m_rings;
++          else if (m_ringing == 0 || --m_ringing == 0)
++          {
++            m_low = {};
++            continue;
++          }
++          sample = Section(m_lowPass, Section(m_lowPass, sample, m_low[0]), m_low[1]);
++        }
++        if (sample == 0.0)
++          continue;
++        samples[k] = sample * level;
++        end = std::max(end, i + k + wait + m_taps);
++        any = true;
++      }
++      if (any)
++        Add(m_mix.data() + 2 * (i + wait), filter, samples);
++    }
++  }
++
++  // Four samples in a row through one filter, in blocks of a fixed size that
++  // the compiler turns into vectors. (m_filters has the zeros before and after
++  // the response that the four begin and end with.)
++  void Add(double* __restrict mixed, const double* __restrict filter,
++           const std::array<double, AT_ONCE>& samples) const
++  {
++    const double a = samples[0], b = samples[1], c = samples[2], d = samples[3];
++    for (size_t j = 0; j < m_length; j += BLOCK)
++      for (size_t k = j; k < j + BLOCK; ++k)
++        mixed[k] += a * filter[k + 6] + b * filter[k + 4] + c * filter[k + 2] + d * filter[k];
++  }
++
++  void Emit(uint8_t* const* dst, bool planar, size_t frames)
++  {
++    auto* left = reinterpret_cast<float*>(dst[0]);
++    auto* right = planar ? reinterpret_cast<float*>(dst[1]) : left + 1;
++    const size_t step = planar ? 1 : 2;
++    for (size_t i = 0; i < frames; ++i)
++    {
++      const double l = Bass(m_mix[2 * i], m_bass[0]);
++      const double r = Bass(m_mix[2 * i + 1], m_bass[1]);
++      const double peak = std::max(std::abs(l), std::abs(r));
++      // Linked sample-peak limiter. Never increase gain above unity.
++      // Immediate attack and a 100 ms release time constant, after a hold of
++      // 25 ms: half a cycle of 20 Hz, whose shape it does not bend then.
++      if (m_hold)
++        --m_hold;
++      else
++        m_gain += (1.0 - m_gain) * m_release;
++      if (peak * m_gain > 1.0)
++      {
++        m_gain = 1.0 / peak;
++        m_hold = m_holdFrames;
++      }
++      left[step * i] = static_cast<float>(l * m_gain);
++      right[step * i] = static_cast<float>(r * m_gain);
++    }
++    std::memmove(m_mix.data(), m_mix.data() + 2 * frames, 2 * m_tail * sizeof(double));
++    std::fill_n(m_mix.data() + 2 * m_tail, 2 * frames, 0.0);
++  }
++
++  // 2.9 ms of a response cannot hold the bass: below 300 Hz the five of them
++  // fall to -10 dB, the same in both ears and from every side, where a head
++  // changes nothing. A low shelf (9.5 dB, 130 Hz, Q 0.71) after the sum of the
++  // speakers brings them back to within 1.5 dB of flat, and leaves what tells
++  // the sides apart as it was measured.
++  void MakeBass(unsigned int rate)
++  {
++    const double a = std::pow(10.0, 9.5 / 40.0);
++    const double w = 2.0 * std::numbers::pi * 130.0 / rate;
++    const double c = std::cos(w);
++    const double s = std::sqrt(2.0 * a) * std::sin(w);
++    const double a0 = (a + 1.0) + (a - 1.0) * c + s;
++    m_shelf = {a * ((a + 1.0) - (a - 1.0) * c + s) / a0,
++               2.0 * a * ((a - 1.0) - (a + 1.0) * c) / a0,
++               a * ((a + 1.0) - (a - 1.0) * c - s) / a0,
++               -2.0 * ((a - 1.0) + (a + 1.0) * c) / a0,
++               ((a + 1.0) + (a - 1.0) * c - s) / a0};
++  }
++
++  // What a subwoofer plays of the LFE: up to 120 Hz (Linkwitz and Riley, fourth
++  // order). What leaks into the channel above that is not made louder with it.
++  // It is 4.0 ms late in the middle of its band.
++  void MakeLow(unsigned int rate)
++  {
++    const double w = 2.0 * std::numbers::pi * 120.0 / rate;
++    const double c = std::cos(w), s = std::sin(w) / std::numbers::sqrt2;
++    const double b = (1.0 - c) / (2.0 * (1.0 + s));
++    m_lowPass = {b, 2.0 * b, b, -2.0 * c / (1.0 + s), (1.0 - s) / (1.0 + s)};
++    m_wait = static_cast<size_t>(std::lround(0.0040 * rate));
++    m_delay += static_cast<double>(m_wait);
++    m_rings = rate / 20;
++  }
++
++  double Bass(double in, std::array<double, 2>& state) const { return Section(m_shelf, in, state); }
++
++  static double Section(const std::array<double, 5>& by, double in, std::array<double, 2>& state)
++  {
++    const double out = by[0] * in + state[0];
++    state[0] = by[1] * in - by[3] * out + state[1];
++    state[1] = by[2] * in - by[4] * out;
++    // (silence ends in zeros, not in numbers too small to be fast)
++    for (double& value : state)
++      if (std::abs(value) < 1e-30)
++        value = 0.0;
++    return out;
++  }
++
++  void MakeFilters(unsigned int rate)
++  {
++    using HADES::HRIR::kRightSide;
++    constexpr size_t taps = kRightSide[0].size() / 2;
++    constexpr unsigned int measured = 44100;
++    constexpr double radius = 32.0;
++    const double ratio = static_cast<double>(rate) / measured;
++    const double width = std::min(1.0, ratio);
++    // Band-limit when going to a lower rate. Include both wings of the
++    // interpolation kernel so that the near ear is not truncated. Charge
++    // the common pre-roll and the measured center peak to the audio clock.
++    const size_t pad =
++        rate == measured ? 0 : static_cast<size_t>(std::ceil(radius * ratio / width));
++    m_taps = 2 * pad + static_cast<size_t>(std::ceil((taps - 1) * ratio)) + 1;
++    m_delay = pad + 22 * ratio;
++
++    // FL FR FC LFE BL BR SL SR. In 5.1 either name for the surround pair
++    // selects 110 degrees. In 7.1 the backs are at 150 and the sides at 90.
++    // Keep the LFE centered with the same polarity and delay as the dialog.
++    const size_t back = m_channels == 8 ? 4 : 3;
++    const std::array<size_t, 8> response{1, 1, 0, 0, back, back, 2, 2};
++    m_length = (2 * m_taps + BEFORE + BLOCK - 1) / BLOCK * BLOCK;
++    for (size_t c = 0; c < m_channels; ++c)
++      m_filters[c].resize(m_length + BEFORE);
++    for (size_t j = 0; j < m_taps; ++j)
++    {
++      const double t = (static_cast<double>(j) - pad) / ratio;
++      for (size_t i = 0; i < taps; ++i)
++      {
++        double w = 1.0;
++        if (rate == measured)
++        {
++          if (i != j)
++            continue;
++        }
++        else
++        {
++          // Blackman-windowed sinc. Preserve the integral of the IR, not
++          // the amplitude of a waveform sampled at a different rate.
++          const double x = (t - i) * width;
++          if (std::abs(x) >= radius)
++            continue;
++          const double phase = std::numbers::pi * x;
++          const double sinc = x == 0 ? 1.0 : std::sin(phase) / phase;
++          const double window = 0.42 + 0.5 * std::cos(phase / radius) +
++                                0.08 * std::cos(2 * phase / radius);
++          w = sinc * window * width / ratio;
++        }
++        for (size_t c = 0; c < m_channels; ++c)
++        {
++          const auto& h = kRightSide[response[c]];
++          const size_t flip = c % 2 == 0 && c != 2 ? 1 : 0;
++          m_filters[c][BEFORE + 2 * j] += h[2 * i + flip] * (w / 32768.0);
++          m_filters[c][BEFORE + 2 * j + 1] += h[2 * i + 1 - flip] * (w / 32768.0);
++        }
++      }
++    }
++  }
++
++  static constexpr size_t LFE = 3;
++
++  const size_t m_channels;
++  const size_t m_period;
++  const unsigned int m_holdFrames;
++  const double m_release;
++  double m_delay{0.0};
++  size_t m_taps{0};
++  size_t m_length{0}; //!< of what Add() goes over, in samples of both ears
++  size_t m_tail{0};
++  double m_gain{1.0};
++  double m_lfe{LFE_IN_A_ROOM};
++  size_t m_wait{0}; //!< of the speakers for the LFE
++  std::array<double, 5> m_lowPass{};
++  std::array<std::array<double, 2>, 2> m_low{};
++  size_t m_rings{0}; //!< until nothing is left in the low-pass, below -200 dB
++  size_t m_ringing{0};
++  std::array<double, 5> m_shelf{}; //!< b0 b1 b2 a1 a2
++  std::array<std::array<double, 2>, 2> m_bass{}; //!< of each ear
++  unsigned int m_hold{0};
++  bool m_started{false};
++  std::vector<float> m_input;
++  std::array<uint8_t*, 8> m_planes{};
++  std::array<std::vector<double>, 8> m_filters;
++  std::vector<double> m_mix;
++};
++} // namespace ActiveAE
+diff --git a/xbmc/cores/AudioEngine/Utils/AudioSettingsWatch.h b/xbmc/cores/AudioEngine/Utils/AudioSettingsWatch.h
+index f0b2b69f925fd2c39feeff0d8cbd5b762b9b9885..daf56d8e8a98f0a08635c7cce3d0acee2e445720 100644
+--- a/xbmc/cores/AudioEngine/Utils/AudioSettingsWatch.h
++++ b/xbmc/cores/AudioEngine/Utils/AudioSettingsWatch.h
+@@ -52,6 +52,7 @@ public:
+             CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH,
+             CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH,
+             CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK,
++            CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL,
+             CSettings::SETTING_AUDIOOUTPUT_HADESDRC};
+   }
+ 
+@@ -64,6 +65,9 @@ public:
+       m_counts.Changed(setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_HADESDRC);
+   }
+ 
++  //! The output changed in a way that these settings depend on (the headphones of the headphone mode went or came back)
++  void OutputChanged() { m_counts.Changed(false); }
++
+ private:
+   CWatch() = default;
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/HadesHrir.h b/xbmc/cores/AudioEngine/Utils/HadesHrir.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..29ffdb35f0f698ae18a40acbc08bcc5f86faf5e1
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/HadesHrir.h
+@@ -0,0 +1,143 @@
++/*
++ * KEMAR measurements by Bill Gardner and Keith Martin.
++ * Copyright 1994 MIT Media Laboratory. Cite both authors when using the
++ * data in research or commercial applications.
++ * https://sound.media.mit.edu/resources/KEMAR.html
++ *
++ * Unmodified horizontal samples from diffuse.zip, SHA-256
++ * a48e73137390626ef1e45d1de6a4d98530c6aa570e71b40f7c4442241ed5fa22
++ * Stereo pairs (left, right) in time order at 44100 Hz. Positive angles
++ * are to the listener's right. Swap ears for the reflected position.
++ */
++#pragma once
++
++#include <array>
++#include <cstdint>
++
++namespace HADES::HRIR
++{
++// clang-format off
++inline constexpr std::array<std::array<int16_t, 256>, 5> kRightSide{{
++  {{ // 0 degrees
++    5, 5, 0, 0, -9, -9, 25, 25, -44, -44, 64, 64,
++    -96, -96, 126, 126, -177, -177, 218, 218, -259, -259, 300, 300,
++    -97, -97, 6196, 6196, 4083, 4083, -9471, -9471, 5117, 5117, -2330, -2330,
++    -4804, -4804, 12571, 12571, 464, 464, 3210, 3210, 14790, 14790, 4704, 4704,
++    -8795, -8795, 2454, 2454, 4602, 4602, -10014, -10014, -5132, -5132, 1310, 1310,
++    -2319, -2319, -3647, -3647, -157, -157, 340, 340, -235, -235, -555, -555,
++    217, 217, 783, 783, -721, -721, -431, -431, -935, -935, -960, -960,
++    -18, -18, 20, 20, -508, -508, 247, 247, -483, -483, -710, -710,
++    -142, -142, -1504, -1504, -1846, -1846, -1301, -1301, -1414, -1414, -1096, -1096,
++    -934, -934, -1108, -1108, -723, -723, -183, -183, -291, -291, -365, -365,
++    -196, -196, -246, -246, -158, -158, -218, -218, -201, -201, -171, -171,
++    -197, -197, -270, -270, -357, -357, -363, -363, -383, -383, -377, -377,
++    -443, -443, -419, -419, -331, -331, -335, -335, -213, -213, -188, -188,
++    -165, -165, -186, -186, -234, -234, -277, -277, -205, -205, -140, -140,
++    -203, -203, -153, -153, -186, -186, -131, -131, -77, -77, -102, -102,
++    -105, -105, -81, -81, -73, -73, -167, -167, -225, -225, -134, -134,
++    -74, -74, -29, -29, -65, -65, -83, -83, -67, -67, -113, -113,
++    -64, -64, -57, -57, -19, -19, 14, 14, -50, -50, -83, -83,
++    -2, -2, 57, 57, 42, 42, 22, 22, 15, 15, 27, 27,
++    -26, -26, -74, -74, -21, -21, -7, -7, -33, -33, 0, 0,
++    61, 61, 66, 66, 81, 81, 94, 94, 76, 76, 89, 89,
++    89, 89, 45, 45,
++  }},
++  {{ // 30 degrees
++    0, 110, 0, -147, -1, 163, 3, -203, -1, 201, 0, -202,
++    1, 211, 0, -271, 0, 5538, 4, 12339, -7, -11607, 15, -4285,
++    -25, 1527, 40, -4550, -59, 14504, 67, 950, -60, 6818, 94, 22847,
++    162, 1901, 3251, -12201, 1503, 2957, -3301, 2203, 2250, -11984, -1109, -3820,
++    -1405, -2174, 4828, -2124, 1350, -2415, 2441, -1777, 6915, 1396, 4128, -1053,
++    -2235, -1632, 887, 718, 2440, 1377, -3002, -2211, -2605, -1060, 71, -1282,
++    -954, -1440, -1829, 115, -797, 230, -337, 526, -171, 898, -564, -537,
++    -100, -631, 311, -676, -101, -3663, 24, -3889, -189, -1690, -401, -1770,
++    -26, -1518, -68, -817, -305, -646, 29, -144, -232, -22, -388, -221,
++    -271, -188, -750, -98, -1010, -342, -827, -28, -918, 7, -943, 46,
++    -823, 75, -852, 3, -873, -67, -861, -181, -891, -294, -832, -165,
++    -672, -167, -540, -264, -475, -420, -417, -383, -395, -413, -403, -351,
++    -423, -239, -420, -248, -408, -165, -368, -231, -234, -267, -132, -216,
++    -141, 5, -171, -66, -176, -56, -197, -192, -199, -276, -190, -182,
++    -193, -191, -223, -196, -241, -88, -275, -95, -243, -145, -223, -139,
++    -221, -19, -194, 120, -212, 144, -205, 95, -187, -44, -165, -50,
++    -155, -69, -115, -13, -96, -8, -129, 9, -143, 18, -127, -146,
++    -115, -210, -98, -70, -98, 25, -90, 58, -95, 37, -100, -8,
++    -101, -55, -89, -61, -51, -73, -34, 0, -58, 18, -78, -48,
++    -39, 5, -39, 56, -51, 90, -48, 112, -28, 167, 4, 120,
++    6, 75, 5, 72, 10, 99, -1, 174, -28, 209, -40, 166,
++    -21, 156, -12, 120,
++  }},
++  {{ // 90 degrees
++    -2, 594, 0, -770, -3, 975, -1, -1174, -1, 13274, -1, 10221,
++    -1, -28001, -1, -1136, 0, 14345, -1, -992, 0, 3422, 0, 21711,
++    -1, 11178, 1, -14847, 0, 2622, 0, 10315, 0, 1484, -3, -3608,
++    0, -3511, -2, -5287, 3, -1330, 0, 420, -3, -4470, 7, -3881,
++    15, -3542, 1, -805, 2, -1833, 16, -1087, -27, 900, -1, -283,
++    167, -131, 673, -943, 337, -1330, 307, -2490, 1185, -1044, 433, -1731,
++    580, -1567, 1094, -1365, 458, -2015, 686, -1201, 898, -1085, 1636, -601,
++    3990, -744, 5026, -292, 2662, -961, 790, -957, 846, -816, 290, -785,
++    -768, -251, -971, -41, -1097, -442, -1464, -409, -1291, -154, -1160, 67,
++    -997, 17, -904, -355, -882, -634, -660, -622, -630, -610, -570, -562,
++    -486, -204, -470, -324, -551, -285, -524, -450, -492, -213, -614, -35,
++    -583, -45, -639, 75, -592, 71, -588, -102, -632, -184, -517, -209,
++    -521, -230, -490, -46, -506, 98, -469, -73, -440, -202, -483, -79,
++    -477, 4, -520, 8, -487, 9, -505, 66, -453, -64, -384, -54,
++    -369, -86, -307, -78, -335, 53, -308, 108, -303, 41, -292, -62,
++    -305, -200, -282, -126, -205, -2, -202, 130, -189, 193, -197, 84,
++    -166, -120, -140, -274, -169, -93, -216, 77, -219, 126, -187, -15,
++    -183, -56, -175, -126, -174, -117, -183, 12, -153, 72, -159, 72,
++    -180, -42, -157, -114, -130, -122, -96, 3, -107, 161, -130, 200,
++    -146, 143, -142, 53, -118, 50, -125, 175, -118, 210, -134, 192,
++    -131, 131, -114, 92, -116, 75, -104, 120, -119, 187, -84, 169,
++    -39, 115, -5, 91,
++  }},
++  {{ // 110 degrees
++    -1, -319, -1, 472, 0, -686, 0, 890, 0, -431, 1, 15768,
++    0, -55, 0, -24987, 1, 8227, 0, 10267, 0, -2683, 0, 8583,
++    1, 19135, 0, -3314, 1, -9879, 3, 11957, 0, 10745, 2, -1742,
++    1, -4783, 2, -2419, -5, -3825, 7, 826, 9, -1826, -6, -7185,
++    17, -2942, 8, -2393, 8, -1340, 197, -2, 1189, -431, 472, 51,
++    -765, -494, 315, -570, 614, -1027, 203, -2686, 315, -3437, 882, -635,
++    2396, -1648, 2682, -1768, 1439, -1261, 1319, -1387, 942, -347, 470, -253,
++    348, -521, -158, -523, 726, -312, 1328, -971, 1046, -896, 1388, -862,
++    1136, -610, 211, -193, -339, -381, -431, -544, -863, -333, -1184, -326,
++    -1216, -30, -1107, -136, -1022, -372, -1034, -674, -777, -511, -607, -485,
++    -526, -380, -482, -222, -394, -308, -443, -321, -546, -361, -538, -125,
++    -587, -119, -608, 53, -574, 70, -518, -17, -480, -220, -515, -162,
++    -485, -173, -462, -158, -464, -14, -569, 67, -579, -140, -515, -174,
++    -520, -54, -426, 15, -442, -3, -425, -13, -396, -20, -399, -139,
++    -394, -120, -394, -154, -300, -71, -257, 29, -255, 107, -253, 49,
++    -237, -42, -196, -140, -199, -48, -189, 64, -229, 155, -213, 110,
++    -185, -35, -152, -181, -145, -179, -181, 8, -162, 130, -209, 94,
++    -202, -53, -179, -128, -175, -175, -169, -82, -180, 66, -198, 117,
++    -233, -17, -218, -155, -192, -189, -171, -75, -161, 93, -153, 199,
++    -143, 159, -144, 63, -139, 45, -161, 86, -147, 162, -111, 148,
++    -74, 120, -53, 85, -23, 71, -3, 60, -1, 119, -5, 170,
++    -15, 151, -13, 112,
++  }},
++  {{ // 150 degrees
++    0, -24, -1, 22, -2, -26, 0, 2, -1, 10, 0, -55,
++    0, 82, -3, -142, 0, 147, 0, 1028, -3, 8608, 5, -1919,
++    -9, -9118, 14, 6799, -24, 2006, 27, -5055, -41, 5442, 55, 12567,
++    -66, 2050, 101, 2296, 59, 9866, 2529, 1106, 2942, -3136, -2842, 241,
++    -1412, -1494, 1728, -3689, -144, -1774, -310, -3440, 4537, -3276, 7129, -793,
++    1887, -2139, 295, -942, 2309, -491, 783, -78, -309, 125, -225, -1486,
++    -1622, -1105, -1649, -1148, -660, -1738, -1182, -2043, -941, -1310, -618, -1551,
++    -573, -491, -142, -694, -391, -1236, -172, -558, -58, -638, -431, -527,
++    -623, -751, -567, -596, -711, -522, -588, -236, -270, -364, -116, -422,
++    104, -121, 4, -214, -30, -404, -95, -382, -239, -359, -335, -313,
++    -502, -267, -553, -228, -731, -307, -727, -164, -698, -294, -725, -226,
++    -628, -134, -618, -136, -574, -88, -634, -162, -556, -84, -361, -159,
++    -266, -99, -348, -132, -347, -212, -303, -304, -313, -252, -236, -278,
++    -222, -320, -185, -199, -222, -199, -228, -329, -223, -266, -243, -163,
++    -199, -158, -197, -181, -242, -88, -255, -52, -245, -59, -270, -23,
++    -243, -117, -214, -107, -232, -6, -237, 81, -225, 78, -182, 55,
++    -166, -43, -185, -50, -168, -68, -180, -86, -185, -100, -180, -131,
++    -204, -121, -186, -74, -175, -19, -191, -51, -201, -74, -216, -89,
++    -195, -99, -144, -116, -72, -122, -9, -78, 15, -33, -23, -62,
++    -86, -71, -116, -66, -111, -34, -86, 3, -74, 68, -81, 96,
++    -84, 107, -70, 127, -66, 139, -40, 141, -19, 113, -24, 104,
++    -23, 88, -31, 86,
++  }},
++}};
++// clang-format on
++} // namespace HADES::HRIR
+diff --git a/xbmc/dialogs/GUIDialogHadesScopes.cpp b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+index 140726557d4a0f05a00d4dfda716756b164fe9cc..9a19860ce8c74d9195d0d4b19c50ff7f567a1c10 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopes.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopes.cpp
+@@ -822,7 +822,8 @@ std::string CGUIDialogHadesScopes::Sentence() const
+   switch (m_shown.state)
+   {
+     case State::WAITING:
+-      return Text(60780);
++      // (or the frames have been late since it was opened)
++      return Text(m_shown.late ? 67564 : 60780);
+     case State::NO_COMPUTE:
+       return StringUtils::Format(Text(60771), m_shown.why);
+     case State::OWN_PLANE:
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index a040d54956de876b19013a3f5773c14c51536dbd..71a4c1870af07de1f6be00fbbb0b22eb4c267700 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -1063,6 +1063,7 @@ void CHadesWeb::Gather()
+     add("depth", "hades.out.depth");
+     add("audio", "hades.sum.abadge");
+     add("path", "hades.audio.path");
++    add("format", "hades.audio.format");
+     add("channels", "hades.audio.channels");
+     add("rate", "hades.audio.rate");
+   }
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 99e30de1a45e6cf1488af792875c21aaef479caf..0ebe54caf64d4c4f71378ac36d5c0a9590a572dc 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -553,6 +553,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "audiooutput.hadesdrc",
+     "audiooutput.hadescentrelevel",
+     "audiooutput.hadesdownmixlevels",
++    "audiooutput.hadesbinaural",
+     "audiooutput.hadessurroundtodolby",
+     "audiooutput.hadespconaudio",
+     "audiooutput.hadeslivepassthrough",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 119160f0eb496ef2116e5e560025d04677645dd9..799f4776e9395cd2853f109949f85ad895547034 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -915,6 +915,7 @@ public:
+   // Hades: the sound delayed by the video latency that the display declares, where it plays on
+   // another output (KODI::UTILS::ChooseLipSync())
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESLIPSYNC = "audiooutput.hadeslipsync";
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESBINAURAL = "audiooutput.hadesbinaural";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESBEYONDELDOUTPUT =
+       "audiooutput.hadesbeyondeldoutput";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESGPUHOLD = "audiooutput.hadesgpuhold";
+diff --git a/xbmc/settings/SoundChanges.h b/xbmc/settings/SoundChanges.h
+index 684d0567f3fc3a8649eeafa481d946c6bdb64240..8692c75a70dc766e8b0237322b678b0233533ff5 100644
+--- a/xbmc/settings/SoundChanges.h
++++ b/xbmc/settings/SoundChanges.h
+@@ -41,6 +41,7 @@ struct Now
+   bool lfe = false; //!< ... and an LFE one
+   int speakers = 0;
+   bool centreSpeaker = false;
++  bool headphones = false; //!< each channel keeps its own place around the head: no centre is folded into others
+   bool lfeSpeaker = false;
+   bool trackCentre = false; //!< the track says the level of its centre in a downmix
+ 
+@@ -107,7 +108,7 @@ inline std::vector<std::string> Changes(const Now& now, const Words& word)
+       say(67414, Decibels(now.amplification));
+     // (swresample folds a centre into the front speakers at the level of the settings only where the
+     // sound has front channels too: a mono one keeps its own)
+-    if (now.centre && now.front && !now.centreSpeaker)
++    if (now.centre && now.front && !now.centreSpeaker && !now.headphones)
+     {
+       const double level = now.videoCentre + now.centreLevel;
+       if (std::lround(level * 10.0) != 0)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 91212c5440931dc02f892e18e2e840df4a44659f..2bc9f8d733b3ce99c5072eeb2f9b647ec9e95716 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -216,6 +216,7 @@ struct PlayingSound
+   AudioStreamInfo track;
+   uint64_t ticket{0};
+   bool syncToDisplay{false};
++  bool binaural{false};
+   bool missing{false};
+   bool ready{false};
+   AEAudioFormat sink;
+@@ -246,6 +247,11 @@ PlayingSound ReadPlayingSound(const CApplicationPlayer& player)
+       sound.ready = ae->GetCurrentSinkFormat(sound.sink) &&
+                     sound.sink.m_dataFormat != AE_FMT_INVALID && sound.sink.m_sampleRate &&
+                     sound.sink.m_channelLayout.Count();
++    // Never report a preference as a filter in use. Read the engine while
++    // the player's audio generation can still be checked below.
++    sound.binaural = sound.ready && sound.sink.m_channelLayout.Count() == 2 &&
++                     sound.sink.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_NULL &&
++                     ae->IsBinauralActive();
+   }
+ 
+   // A decoder may have reported its format before the output started. Music can
+@@ -289,6 +295,7 @@ std::string SoundChangedLine(const PlayingSound& sound, const CApplicationPlayer
+   }
+   now.speakers = static_cast<int>(sound.sink.m_channelLayout.Count());
+   now.centreSpeaker = sound.sink.m_channelLayout.HasChannel(AE_CH_FC);
++  now.headphones = sound.binaural;
+   now.lfeSpeaker = sound.sink.m_channelLayout.HasChannel(AE_CH_LFE);
+   if (player.HasVideo())
+   {
+@@ -3384,6 +3391,10 @@ void CWinSystemGbmGLESContext::SpeakerPlanInfo(std::map<std::string, std::string
+     return;
+   // (by its layout: the plan shows where each channel goes)
+   info["hades.audio.sent"] = SP::LayoutName(sent);
++  // (for headphones no channel is folded or left out, the LFE neither: both ears hear each one from
++  // its place. CActiveAEBufferPoolResample does it before the matrix below would)
++  if (info["hades.audio.format"] == "binaural")
++    return;
+ 
+   // what the downmix folds: the matrix that libswresample builds for the decoder's layout and the
+   // sink's, with the levels that Kodi gives it (CActiveAEResampleFFMPEG::Init(): the centre and the
+@@ -16421,6 +16432,8 @@ void CWinSystemGbmGLESContext::PublishPlaybackSummary(const std::map<std::string
+       sink = StringUtils::Format("{} {} {} {}", static_cast<int>(format.m_dataFormat),
+                                  format.m_channelLayout.Count(), format.m_sampleRate,
+                                  static_cast<int>(format.m_streamInfo.m_type));
++    if (sound.binaural)
++      sink += " binaural";
+     facts.sound = SUM::Join(sink, std::to_string(sound.ticket), sound.track.codecName,
+                             std::to_string(sound.track.channels), sound.channels,
+                             sound.presentation.objects ? sound.presentation.bedName : "");
+@@ -20240,6 +20253,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+         else
+         {
+           info["hades.audio.path"] = "pcm";
++          if (sound.binaural)
++            info["hades.audio.format"] = "binaural";
+           // (Hades: "Sync playback to display" keeps it from passing through: as Kodi does it)
+           if (sound.syncToDisplay)
+             info["hades.audio.why"] = "syncdisplay";

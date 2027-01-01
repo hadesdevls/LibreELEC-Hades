@@ -367,11 +367,158 @@ static int ReplayFiles(int count, char** paths)
   return 0;
 }
 
+// A release after actual frames ahead. Exercise only this bounded source
+// of demand. The normal decision sees the same waiting frames as before.
+template<typename A>
+static bool ReturnFrame(A& a, bool late, bool ahead = false, bool eligible = true,
+                        bool drained = false, double period = 40.0)
+{
+  if constexpr (requires { a.AfterAhead(eligible, ahead, drained, late, period); })
+    return a.AfterAhead(eligible, ahead, drained, late, period);
+  return false;
+}
+
+static void ReturnStart(CDVAhead& a)
+{
+  ReturnFrame(a, false, true);
+  ReturnFrame(a, true, false, true, true);
+}
+
+static unsigned int ReturnRun(CDVAhead& a, unsigned int frames, bool late, bool ahead = false)
+{
+  unsigned int starts = 0;
+  for (unsigned int i = 0; i < frames; ++i)
+    starts += ReturnFrame(a, late, ahead);
+  return starts;
+}
+
+// Frames with something drawn over the picture: their GPU time, and whether they came with their
+// refresh the way that waits (with a header that has no such calls, their time alone)
+template<typename A>
+static Fed FeedOver(A& ahead, unsigned int frames, double ms, double period)
+{
+  Fed fed;
+  for (unsigned int i = 0; i < frames; ++i)
+  {
+    Change change = Change::NONE;
+    if constexpr (requires { ahead.Measured(ms, period, true); })
+      change = ahead.Measured(ms, period, true);
+    else
+      change = ahead.Measured(ms, period);
+    fed.needed += change == Change::NEEDED;
+    fed.notNeeded += change == Change::NOT_NEEDED;
+  }
+  return fed;
+}
+template<typename A>
+static unsigned int OverRun(A& ahead, unsigned int frames, bool late, double period, bool over = true)
+{
+  unsigned int needed = 0;
+  for (unsigned int i = 0; i < frames; ++i)
+    if constexpr (requires { ahead.PresentedOver(over, late, period); })
+      needed += ahead.PresentedOver(over, late, period) == Change::NEEDED;
+  return needed;
+}
+
 int main(int argc, char** argv)
 {
   const double film = 1000.0 / 23.976; // 41.7 ms
   const double sixty = 1000.0 / 59.94; // 16.7 ms
 
+  if constexpr (requires { CDVAhead{}.OverLikely(); })
+  {
+    // The UHD Graphics of a Core i5-12450H (3.1, a profile 7 film with its enhancement layer): 12.9 ms of
+    // the 41.7 of a refresh, and 6 pictures skipped when the first controls came over it; and one with the
+    // change of way made as they came
+    CDVAhead ahead;
+    Fed fed = Feed(ahead, 23, 12.9, film);
+    Check("a film of 12.9 ms of 41.7: not before its first second is measured",
+          fed.needed == 0 && !ahead.Wanted(Mode::NEEDED, film));
+    fed = Feed(ahead, 1, 12.9, film);
+    Check("... which calls for it, with nothing over the picture yet, and it is told why",
+          fed.needed == 1 && ahead.Wanted(Mode::NEEDED, film) && ahead.OverLikely() &&
+              ahead.Average() > 12.8 && ahead.Average() < 13.0);
+    Check("... once", Feed(ahead, 24 * 10, 12.9, film).needed == 0 &&
+                          OverRun(ahead, 24 * 10, true, film) == 0);
+    fed = FeedOver(ahead, 24 * 10, 13.0, film);
+    Check("... and light frames, with something over them or not, do not end it",
+          fed.notNeeded == 0 && Feed(ahead, 24 * 60, 12.9, film).notNeeded == 0 &&
+              ahead.Wanted(Mode::NEEDED, film));
+    Check("... nor the end of the video, and it is worth keeping, at that rate only",
+          !ahead.Ended() && ahead.Wanted(Mode::NEEDED, film) && ahead.Kept(film) && !ahead.Kept(sixty) &&
+              !ahead.Kept(0.0));
+    Feed(ahead, 24, 2.0, sixty);
+    Check("... at another rate, what it is told for is what was missed there",
+          OverRun(ahead, CDVAhead::QUICK_LATE, true, sixty) == 1 && !ahead.OverLikely());
+    // a GPU with time to spare: an RTX or an RX of the last years, 2 to 6 ms, and 18 with the controls
+    CDVAhead strong;
+    Feed(strong, 24 * 5, 6.0, film);
+    Check("frames of 6 ms: the ones with something over them, in time, call for nothing",
+          OverRun(strong, 24 * 10, false, film) == 0 && !strong.OverLikely() &&
+              !strong.Wanted(Mode::NEEDED, film) && !strong.Kept(film));
+    Check("... and a quarter of a second of them missed does, as before, and not by what is likely",
+          OverRun(strong, CDVAhead::QUICK_LATE, true, film) == 1 && !strong.OverLikely());
+    // what is measured with something over the picture, or around a seek, says nothing of the others
+    CDVAhead over;
+    FeedOver(over, 24 * 5, 17.0, film);
+    Check("frames measured with something over them are not taken for the ones without",
+          OverRun(over, 24, false, film) == 0 && !over.Wanted(Mode::NEEDED, film));
+    CDVAhead seek;
+    Feed(seek, 24, 6.0, film);
+    seek.Seeked();
+    fed = Feed(seek, 24, 19.0, film);
+    Check("... nor those of the time after a seek", fed.needed == 0 && !seek.Wanted(Mode::NEEDED, film));
+    // frames that call for it by themselves, and then take less: it goes on as long as the ones with
+    // something over them would miss their refresh, and it ends under that
+    CDVAhead less;
+    fed = Feed(less, 24, 25.0, film);
+    Check("half of the refresh and more calls for it by itself", fed.needed == 1 && !less.OverLikely());
+    fed = Feed(less, 24 * 5, 13.0, film);
+    Check("... and under a third it is not given up to be called for again",
+          fed.notNeeded == 0 && fed.needed == 0 && less.Wanted(Mode::NEEDED, film));
+    CDVAhead other;
+    Feed(other, 24, 12.9, film);
+    fed = Feed(other, 24, 9.0, sixty);
+    Check("... at 60 Hz half of the refresh is told as what it is", fed.needed == 1 && !other.OverLikely());
+    CDVAhead light;
+    Feed(light, 24, 25.0, film);
+    fed = Feed(light, 24 * 5, 6.0, film);
+    Check("... frames with time to spare end it", fed.notNeeded == 1 && !light.Wanted(Mode::NEEDED, film));
+    // the mark, and another refresh rate
+    CDVAhead mark;
+    Check("under a quarter of the refresh nothing is said before it is seen",
+          Feed(mark, 24 * 5, 0.249 * film, film).needed == 0);
+    Check("... from a quarter on it is", Feed(mark, 24, 0.251 * film, film).needed == 1);
+    Check("... and at that refresh rate alone", !mark.Wanted(Mode::NEEDED, sixty));
+    // on nvidia-drm only what is missed counts
+    CDVAhead nvidia;
+    nvidia.SetMissesOnly(true);
+    Feed(nvidia, 24 * 5, 19.0, film);
+    Check("where only misses count, what is likely does not",
+          OverRun(nvidia, 24 * 5, false, film) == 0 && !nvidia.Wanted(Mode::NEEDED, film) && !nvidia.Kept(film));
+    OverRun(nvidia, CDVAhead::QUICK_RUNS * CDVAhead::QUICK_WINDOW, true, film);
+    Check("... and what frames with something over them missed there is worth keeping", nvidia.Kept(film));
+    // what the sessions before kept
+    CDVAhead next;
+    next.Remembered(film);
+    Check("kept from an earlier session: wanted from the first frame, at that rate, and not where it is turned off",
+          next.Wanted(Mode::NEEDED, film) && !next.Wanted(Mode::NEEDED, sixty) && !next.Wanted(Mode::NEVER, film));
+    Check("... and it is not called for again, nor ended by light frames",
+          OverRun(next, 24, true, film) == 0 && FeedOver(next, 240, 8.0, film).notNeeded == 0 &&
+              next.Wanted(Mode::NEEDED, film));
+    next.Remembered(0.0);
+    Check("... with no refresh period nothing changes", next.Wanted(Mode::NEEDED, film));
+    for (int i = 0; i < 3; ++i)
+      next.Failed();
+    Check("... frames that could not be presented so end it for the video, and then it is not worth keeping",
+          !next.Wanted(Mode::NEEDED, film) && !next.Kept(film));
+    // refreshes missed without anything over them can have another cause: kept for the session alone
+    CDVAhead misses;
+    for (int i = 0; i < 24 * 8; ++i)
+      misses.PresentedWaiting(i % 3 == 0, film);
+    Check("refreshes missed with nothing over the picture call for it, and are not kept for other sessions",
+          misses.Wanted(Mode::NEEDED, film) && !misses.Kept(film));
+  }
   {
     CDVAhead ahead;
     Check("nothing measured: not wanted where it goes by need, wanted when asked for always, never when turned off",
@@ -389,22 +536,27 @@ int main(int argc, char** argv)
     Check("a minute more of them changes nothing and tells nothing", fed.needed == 0 && fed.notNeeded == 0 &&
                                                                          ahead.Wanted(Mode::NEEDED, film));
     Check("... and never when it is turned off", !ahead.Wanted(Mode::NEVER, film));
-    // frames between the two marks keep what there is
-    fed = Feed(ahead, 24 * 10, 17.0, film); // 0.41 of the period
-    Check("frames of 17 ms (between the two marks) keep it", fed.notNeeded == 0 && ahead.Wanted(Mode::NEEDED, film));
-    fed = Feed(ahead, 24, 12.0, film); // 0.29
-    Check("a second of frames of 12 ms ends it, told once", fed.notNeeded == 1 && !ahead.Wanted(Mode::NEEDED, film));
-    fed = Feed(ahead, 24 * 10, 17.0, film);
-    Check("... and frames of 17 ms do not bring it back", fed.needed == 0 && !ahead.Wanted(Mode::NEEDED, film));
+    fed = Feed(ahead, 24, 8.0, film); // 0.19 of the period
+    Check("a second of frames of 8 ms ends it, told once", fed.notNeeded == 1 && !ahead.Wanted(Mode::NEEDED, film));
+    fed = Feed(ahead, 24 * 10, 10.0, film); // 0.24
+    Check("... and frames of 10 ms do not bring it back", fed.needed == 0 && !ahead.Wanted(Mode::NEEDED, film));
     fed = Feed(ahead, 24, 21.0, film); // 0.504
     Check("frames of 21 ms, half the period, do", fed.needed == 1 && ahead.Wanted(Mode::NEEDED, film));
+    // frames that would miss their refresh with something over them keep it, from then on
+    fed = Feed(ahead, 24 * 10, 17.0, film); // 0.41
+    Check("frames of 17 ms after them keep it", fed.notNeeded == 0 && fed.needed == 0 &&
+                                                    ahead.Wanted(Mode::NEEDED, film));
+    fed = Feed(ahead, 24 * 10, 8.0, film);
+    Check("... and lighter ones after those do not end it", fed.notNeeded == 0 && ahead.Wanted(Mode::NEEDED, film));
   }
   {
     // the discrete GPU: 8 ms without GUI elements, 18 with them, of 41.7; and 9 ms of the 16.7 of 60 Hz
     CDVAhead ahead;
     Fed fed = Feed(ahead, 24 * 60, 8.0, film);
-    Fed gui = Feed(ahead, 24 * 60, 18.0, film);
-    Check("frames of 8 ms and of 18 ms of 41.7 never call for it",
+    ahead.Changed();
+    Fed gui = FeedOver(ahead, 24 * 60, 18.0, film);
+    ahead.Changed();
+    Check("frames of 8 ms, and of 18 ms with GUI elements, of 41.7 never call for it",
           fed.needed == 0 && gui.needed == 0 && !ahead.Wanted(Mode::NEEDED, film));
     fed = Feed(ahead, 60, 9.0, sixty);
     Check("frames of 9 ms of the 16.7 ms of a 60 Hz refresh do", fed.needed == 1 && ahead.Wanted(Mode::NEEDED, sixty));
@@ -792,6 +944,170 @@ int main(int argc, char** argv)
     Check("two runs with 3 late call for it by MISS_LATE, not as sustained misses",
           fed.needed == 1 && ahead.Wanted(Mode::NEEDED, film) && !SustainedSaid(ahead) && MissedWere(ahead, 3, 3));
   }
+  {
+    CDVAhead a;
+    ReturnStart(a);
+    Check("draining the queue does not count as a missed refresh",
+          !ReturnRun(a, 5, true) && !a.Wanted(Mode::NEEDED, 40.0));
+    ReturnRun(a, 18, false);
+    Check("the sixth miss within 24 waiting frames asks for a retry immediately",
+          ReturnFrame(a, true) && a.Wanted(Mode::NEEDED, 40.0) && !a.Needed(40.0) &&
+              !a.Wanted(Mode::NEVER, 40.0) && !a.Wanted(Mode::NEEDED, film));
+    ReturnRun(a, 239, false, true);
+    Check("the 239th picture is still ahead", a.Wanted(Mode::NEEDED, 40.0));
+    ReturnFrame(a, false, true);
+    Check("the 240th picture completes the retry without a lasting need",
+          !a.Wanted(Mode::NEEDED, 40.0) && !MissesCall(a, 40.0));
+    ReturnFrame(a, false, false, true, true);
+    Check("a new burst after a retry qualifies immediately",
+          ReturnRun(a, 6, true) == 1 && a.Wanted(Mode::NEEDED, 40.0));
+    ReturnFrame(a, false, true, false);
+    Check("an unrelated overlay ends a retry", !a.Wanted(Mode::NEEDED, 40.0));
+  }
+  {
+    CDVAhead a, b, c, d, e;
+    Check("no retry without an actual presentation ahead", !ReturnRun(a, 12, true));
+    ReturnStart(a);
+    ReturnRun(a, 7, false);
+    ReturnFrame(a, true);
+    ReturnRun(a, 18, false);
+    ReturnRun(a, 5, true);
+    Check("a full rolling window qualifies even across a fixed block boundary",
+          a.Wanted(Mode::NEEDED, 40.0));
+    ReturnStart(b);
+    ReturnFrame(b, true);
+    ReturnRun(b, 19, false);
+    Check("six misses spread over 25 frames are too few", !ReturnRun(b, 5, true));
+    ReturnStart(c);
+    ReturnRun(c, 234, false);
+    Check("a burst ending on the last eligible frame qualifies", ReturnRun(c, 6, true) == 1);
+    ReturnStart(d);
+    ReturnRun(d, 235, false);
+    Check("a burst ending one frame later does not", !ReturnRun(d, 6, true));
+    ReturnStart(e);
+    ReturnRun(e, 5, true);
+    ReturnFrame(e, true, false, false);
+    Check("a menu breaks the burst", !ReturnRun(e, 6, true));
+  }
+  {
+    CDVAhead seek, title, rate, driver, failed, active;
+    ReturnStart(seek);
+    ReturnRun(seek, 6, true);
+    seek.Seeked();
+    Check("a seek clears the retry and its evidence",
+          !seek.Wanted(Mode::NEEDED, 40.0) && !ReturnRun(seek, 6, true));
+    ReturnStart(title);
+    ReturnRun(title, 6, true);
+    title.Ended();
+    Check("a retry does not carry into a new title", !title.Wanted(Mode::NEEDED, 40.0));
+    ReturnStart(rate);
+    ReturnRun(rate, 5, true);
+    ReturnFrame(rate, true, false, true, false, film);
+    Check("a different refresh period breaks the burst", !ReturnRun(rate, 6, true));
+    driver.SetMissesOnly(true);
+    ReturnStart(driver);
+    Check("the driver restricted to ordinary misses cannot use the new rule",
+          !ReturnRun(driver, 6, true) && !driver.Wanted(Mode::NEEDED, 40.0));
+    ReturnStart(failed);
+    ReturnRun(failed, 6, true);
+    Check("a driver failure overrides the retry",
+          failed.Failed(true) && !failed.Wanted(Mode::NEEDED, 40.0));
+    ReturnStart(active);
+    ReturnRun(active, 6, true);
+    const auto heavy = Feed(active, 24, 22.0, 40.0);
+    ReturnRun(active, 240, false, true);
+    Check("a sustained need takes over without a second request",
+          !heavy.needed && active.Needed(40.0) && active.Wanted(Mode::NEEDED, 40.0));
+    Check("normal release still works", Feed(active, 24, 9.0, 40.0).notNeeded == 1);
+  }
+
+  // ---- Hades: frames with something drawn over the picture
+  {
+    // a UHD Graphics 630 with a profile 7 film: 14.5 ms, and 36.1 with the controls over it, every
+    // such frame a refresh late while they were presented the way that waits
+    if constexpr (requires { CDVAhead{}.OverLikely(); })
+    {
+      CDVAhead uhd630;
+      Feed(uhd630, 240, 14.5, film);
+      uhd630.Changed();
+      Check("over: a film of 14.5 ms: called for before the controls come, and no frame of theirs calls again",
+            uhd630.OverLikely() && uhd630.Wanted(Mode::NEEDED, film) && OverRun(uhd630, 24, true, film) == 0);
+    }
+    // (a film whose frames take less than a quarter of the refresh says nothing before: 9 ms)
+    CDVAhead ahead;
+    Feed(ahead, 240, 9.0, film);
+    ahead.Changed();
+    Check("over: five late frames with the controls over the picture call for nothing",
+          OverRun(ahead, 5, true, film) == 0 && !ahead.Wanted(Mode::NEEDED, film));
+    Check("over: the sixth does, a quarter of a second of film after they came",
+          OverRun(ahead, 1, true, film) == 1 && ahead.Wanted(Mode::NEEDED, film));
+    Fed fed = FeedOver(ahead, 72, 36.1, film);
+    Check("over: ... and the averages after it tell nothing again", fed.needed == 0 && fed.notNeeded == 0);
+    ahead.Changed();
+    fed = Feed(ahead, 24 * 60, 9.0, film);
+    Check("over: a minute of light frames without the controls does not end it",
+          fed.notNeeded == 0 && ahead.Wanted(Mode::NEEDED, film));
+    ahead.Presented();
+    ahead.Ended();
+    Check("over: ... nor does the end of the video, so that the next one has it when they come",
+          ahead.Wanted(Mode::NEEDED, film) && !ahead.Wanted(Mode::NEEDED, sixty));
+    ahead.Changed();
+    fed = FeedOver(ahead, 24, 9.0, film);
+    Check("over: a light average of the first second with them says nothing", fed.notNeeded == 0);
+    fed = FeedOver(ahead, 24, 9.0, film);
+    Check("over: light frames with something over the picture end it, told once",
+          fed.notNeeded == 1 && !ahead.Wanted(Mode::NEEDED, film));
+    OverRun(ahead, 6, true, film);
+    fed = FeedOver(ahead, 240, 9.0, film);
+    Check("over: ... but not where they were late again, light as they are",
+          fed.notNeeded == 0 && ahead.Wanted(Mode::NEEDED, film));
+  }
+  {
+    // by the average alone: no frame was presented the way that waits
+    CDVAhead ahead;
+    Fed fed = FeedOver(ahead, 24, 30.0, film);
+    ahead.Changed();
+    const Fed after = Feed(ahead, 240, 12.0, film);
+    Check("over: an average of heavy frames with something over the picture is kept too",
+          fed.needed == 1 && after.notNeeded == 0 && ahead.Wanted(Mode::NEEDED, film));
+    // the second in which the GUI came, of a GPU that keeps up with it (an RTX 4080 Laptop GPU)
+    CDVAhead first;
+    first.Changed();
+    fed = FeedOver(first, 24, 45.0, film);
+    first.Changed();
+    const Fed gone = Feed(first, 48, 9.0, film);
+    Check("over: ... not one of the second in which it came, which ends with the frames after it",
+          fed.needed == 1 && gone.notNeeded == 1 && !first.Wanted(Mode::NEEDED, film));
+  }
+  {
+    CDVAhead spread, broken, seek, rate;
+    OverRun(spread, 1, true, film);
+    OverRun(spread, 19, false, film);
+    Check("over: six late frames spread over 25 are too few", OverRun(spread, 5, true, film) == 0);
+    OverRun(broken, 5, true, film);
+    OverRun(broken, 1, true, film, false);
+    Check("over: frames before one with nothing over it do not count", OverRun(broken, 5, true, film) == 0);
+    OverRun(seek, 5, true, film);
+    seek.Seeked();
+    Check("over: nor do those before a seek", OverRun(seek, 5, true, film) == 0);
+    OverRun(rate, 5, true, film);
+    Check("over: nor those of another refresh rate", OverRun(rate, 5, true, sixty) == 0);
+  }
+  {
+    // nvidia-drm: only refreshes missed call for it, and twice as many of them
+    CDVAhead ahead;
+    ahead.SetMissesOnly(true);
+    Fed fed = FeedOver(ahead, 240, 40.0, film);
+    Check("over, misses only: heavy frames that come in time call for nothing",
+          fed.needed == 0 && !ahead.Wanted(Mode::NEEDED, film));
+    Check("over, misses only: eleven late frames of 48 are too few", OverRun(ahead, 11, true, film) == 0);
+    Check("over, misses only: the twelfth calls for it",
+          OverRun(ahead, 1, true, film) == 1 && ahead.Wanted(Mode::NEEDED, film));
+    fed = FeedOver(ahead, 240, 9.0, film);
+    Check("over, misses only: an average does not end what refreshes missed called for",
+          fed.notNeeded == 0 && ahead.Wanted(Mode::NEEDED, film));
+  }
+
   if (argc > 1)
     ReplayFiles(argc - 1, argv + 1);
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);

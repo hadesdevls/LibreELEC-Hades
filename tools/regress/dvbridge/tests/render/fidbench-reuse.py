@@ -27,6 +27,7 @@ AGAIN = r'''  const int residual = dvbridge_render_residual_drawn(g->renderer);
       if (gui && envi("FB_TILES", 1))
         dvbridge_render_set_drawn(g->renderer, g_gui, W, H);
 #endif
+      dvbridge_render_set_picture(g->renderer, (uint64_t)number + 1);
       if (!dvbridge_render_rgb(g->renderer, &b.frame, meta, bytes, pts, elPts, geometry))
         break;
       glFinish();
@@ -71,10 +72,28 @@ AGAIN = r'''  const int residual = dvbridge_render_residual_drawn(g->renderer);
         WriteFile(dir, tag, number, "again.rgba", g->bytes, (size_t)W * H * 4);
       else
         ++g_failures;
+      // A different picture can have the same timestamps, surfaces and metadata after a seek.
+      // Change only its serial, outside the timed redraws. The previous render must not be taken.
+      // Do this on the last picture, after checking reuse across pictures 51 and 960.
+      if (gui && number == 960 && envi("FB_REUSE", 1))
+      {
+        if (envi("FB_TILES", 1))
+          dvbridge_render_set_drawn(g->renderer, g_gui, W, H);
+        dvbridge_render_set_picture(g->renderer, (UINT64_C(1) << 32) + number + 1);
+        if (!dvbridge_render_rgb(g->renderer, &b.frame, meta, bytes, pts, elPts, geometry) ||
+            dvbridge_render_reused(g->renderer))
+        {
+          printf("FAIL picture %u: new serial did not draw a fresh picture\n", number);
+          ++g_failures;
+        }
+      }
     }
   }
 '''
 PAIRS = [
+    ('  const int rgb = dvbridge_render_rgb(g->renderer, &b.frame, meta, bytes, pts, elPts, geometry);\n',
+     '  dvbridge_render_set_picture(g->renderer, (uint64_t)number + 1);\n'
+     '  const int rgb = dvbridge_render_rgb(g->renderer, &b.frame, meta, bytes, pts, elPts, geometry);\n'),
     ('  if (g->subgroups || source)\n', '  if ((g->subgroups || source) && !envi("FB_NODIRECT", 0))\n'),
     ('#include <string.h>\n', '#include <string.h>\n#include <time.h>\n'),
     ('      if (!id || !GuiComposite(id))\n',

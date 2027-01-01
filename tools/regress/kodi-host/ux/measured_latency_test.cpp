@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -214,6 +215,47 @@ int main()
   two = CLatencyMemory::Put(two, N(IGPU, 1280, 720, 50000, W), -1);
   Expect(two, N(NEW, 3840, 2160, 23976, W), From::OTHER_KEYS, 1, "two keys before that agree at this mode");
 
+  // An i915 switch at 23.976 Hz. The timing samples are synthetic, using the two
+  // offsets and sample counts from the same video. Only waiting had a prior.
+  const auto wait = N(NEW, 3840, 2160, 23976, W);
+  const auto ahead = N(NEW, 3840, 2160, 23976, A);
+  const auto other = N(NEW, 3840, 2160, 24000, A);
+  const auto old = N(OLD, 3840, 2160, 23976, W);
+  const auto ordinary = N(NEW, 3840, 2160, 23976, O);
+  const double period = 1000.0 * 1.001 / 24;
+  CMeasuredLatency samples;
+  std::map<std::string, int> pending;
+  for (int i = 0; i < 281; ++i)
+    samples.Add(W, -42.3, period);
+  for (int i = 0; i < 287; ++i)
+    samples.Add(A, -41.5, period);
+  const auto w = samples.Judge(W);
+  const auto a = samples.Judge(A);
+  expect(w.clear && a.clear && w.periods == 1 && a.periods == 1, "both ways independently measured a period");
+  pending[wait] = w.periods;
+  expect(!CLatencyMemory::MatchAhead(wait, ahead, 1, pending), "the waiting measurement alone is insufficient");
+  pending[ahead] = a.periods;
+  const auto keep = CLatencyMemory::MatchAhead(wait, ahead, 1, pending);
+  expect(keep, "two clear measurements can keep the correction already in use");
+  const double change = (3 - (keep ? 1 : 0)) * period - (2 - 1) * period;
+  expect(std::fabs(change - period) < 0.001, "the queue grows by one refresh, never two");
+  pending[other] = pending[ordinary] = pending[old] = 1;
+  expect(!CLatencyMemory::MatchAhead(wait, other, 1, pending), "no transfer between refresh rates");
+  expect(!CLatencyMemory::MatchAhead(old, ahead, 1, pending), "no transfer between keys");
+  expect(!CLatencyMemory::MatchAhead(ordinary, ahead, 1, pending), "no transfer from ordinary output");
+  expect(!CLatencyMemory::MatchAhead(wait, ordinary, 1, pending), "no transfer to ordinary output");
+  expect(!CLatencyMemory::MatchAhead(ahead, wait, 1, pending), "only on returning to frames ahead");
+  expect(!CLatencyMemory::MatchAhead(wait, ahead, 0, pending), "no new correction during playback");
+  expect(!CLatencyMemory::MatchAhead("", "", 1, pending), "no measurements without a valid name");
+  pending[wait] = 0;
+  expect(!CLatencyMemory::MatchAhead(wait, ahead, 1, pending), "waiting no longer agrees");
+  pending[wait] = 1;
+  pending[ahead] = 2;
+  expect(!CLatencyMemory::MatchAhead(wait, ahead, 1, pending), "ahead no longer agrees");
+  pending.erase(wait);
+  pending[ahead] = 1;
+  expect(!CLatencyMemory::MatchAhead(wait, ahead, 1, pending), "no fresh waiting measurement");
+
   // where it is taken (in the source)
   const std::string K = KODI_TREE;
   const std::string ws = Read(K + "/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
@@ -224,6 +266,16 @@ int main()
                  "                      : from != CLatencyMemory::From::NOTHING && LatencyOn() ? provisional\n") !=
              std::string::npos,
          "WinSystemGbmGLESContext.cpp: it is applied, with the setting on, until this mode is measured");
+  expect(ws.find("  else if (name != m_latencyAppliedName)\n  {\n    constexpr auto w = ") != std::string::npos &&
+             ws.find("clockSync && m_measuredName[w] == m_latencyAppliedName && m_measuredName[a] == name &&") !=
+                 std::string::npos &&
+             ws.find("!m_measuredUnclear[w] && !m_measuredUnclear[a] &&") != std::string::npos &&
+             ws.find("CLatencyMemory::MatchAhead(m_latencyAppliedName, name, m_latencyApplied, m_latencyPending)") !=
+                 std::string::npos &&
+             ws.find(": m_latencyMatched ? 1") != std::string::npos,
+         "only on a synchronized transition, with both current measurements clear");
+  expect(ws.find("  m_latencyPending.clear();\n  m_latencyMatched = false;") != std::string::npos,
+         "a seek or a new video clears the temporary match");
   const std::string rm = Read(K + "/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp");
   expect(rm.find("              : nowNs + static_cast<int64_t>(dvWindow->LagLatencyMs() * 1e6);") != std::string::npos,
          "RenderManager.cpp: without the clock sync, a frame is measured from its choice");

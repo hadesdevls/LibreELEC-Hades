@@ -199,6 +199,21 @@ static int Draw(struct gl* g, const struct dvbridge_gl_plane planes[3], int w, i
   return read;
 }
 
+#ifdef HADES_TEST_EYE_UPLOAD
+extern int StereoUploads(void* gl,
+                         int (*draw)(void*, const struct dvbridge_gl_plane*, int, float*),
+                         const uint16_t* left,
+                         const uint16_t* right,
+                         const struct dvbridge_gl_plane separate[2][3],
+                         const struct dvbridge_gl_plane full[3]);
+
+static int DrawUploaded(void* gl, const struct dvbridge_gl_plane planes[3], int eye, float* out)
+{
+  const struct dvbridge_view view = {0, 0, W, H, eye * W / 2, 0, W / 2, H};
+  return Draw(gl, planes, W, H, view, W, H, 0, out);
+}
+#endif
+
 // a view of a packed picture copied out and drawn (the way of Kodi now)
 static int DrawPart(struct gl* g, struct dvbridge_gl_part* part, const struct pic* packed, int x, int y, int w,
                     int h, struct dvbridge_view view, int ow, int oh, int plain, float* out)
@@ -327,7 +342,7 @@ int main(int argc, char** argv)
   uint16_t* hsbsData = Pack(in[2], in[3], W, H, 1);
   struct pic hsbs = Upload(hsbsData, 2 * W, H);
   Check(glGetError() == GL_NO_ERROR, "the pictures uploaded (a picture of two 3840x2160 views: 7680x2160)");
-  struct dvbridge_gl_part part[2] = {{{0}}};
+  struct dvbridge_gl_part part[2] = {0};
 
   // --- Dolby Vision rebuilt as HDR10
   Check(dvbridge_render_hdr10_mapping(g.r, NULL), "no mapping: rebuilt as HDR10");
@@ -352,6 +367,14 @@ int main(int argc, char** argv)
   Check(dvbridge_render_hdr10_mapping(g.r, &m2020), "a mapping to SDR in BT.2020");
   Eye(&g, &part[0], &sbs, &a, &b, 0, 0, left, W, H, 0, "profile 5 mapped to SDR in BT.2020, left eye");
   Eye(&g, &part[1], &sbs, &b, &a, W, 0, right, W, H, 0, "profile 5 mapped to SDR in BT.2020, right eye");
+#ifdef HADES_TEST_EYE_UPLOAD
+  struct dvbridge_gl_plane separate[2][3], both[3];
+  Planes(&a, separate[0]);
+  Planes(&b, separate[1]);
+  Planes(&sbs, both);
+  Check(StereoUploads(&g, DrawUploaded, in[0], in[1], separate, both),
+        "direct 10-bit eye uploads, pause, full-picture consumer, retry and normal GL state");
+#endif
 
   // --- HDR10 mapped to SDR in BT.709
   const struct dvbridge_hdr10_mapping m709 = dvbridge_sdr_mapping(NULL);
@@ -363,7 +386,7 @@ int main(int argc, char** argv)
   {
     struct dvbridge_gl_plane all[3], mine[3];
     Planes(&sbs, all);
-    struct dvbridge_gl_part odd = {{0}};
+    struct dvbridge_gl_part odd = {0};
     Check(!dvbridge_gl_part_copy(&odd, DVBRIDGE_YUV420P10, sbs.w, sbs.h, all, 1, 0, W, H, mine) &&
               !dvbridge_gl_part_copy(&odd, DVBRIDGE_YUV420P10, sbs.w, sbs.h, all, W, 0, W + 2, H, mine) &&
               !dvbridge_gl_part_copy(&odd, DVBRIDGE_YUV420P10, sbs.w, sbs.h, all, 0, 0, W - 1, H, mine),

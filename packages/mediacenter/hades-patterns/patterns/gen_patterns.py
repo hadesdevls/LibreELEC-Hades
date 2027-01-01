@@ -13,7 +13,7 @@ of its own for each eye, side by side with every pixel of each, side by side at 
 half the height. And two that are black from end to end, in SDR and in HDR10: what plays while a display is measured
 with a colour meter, whose colours Kodi draws in place of the picture (windowing/gbm/measure/Picture.h). Runs at
 build time on the build host: x265 encodes, the rest is Python of this
-directory and of the clips of "Check this setup" (hades-check: card.py, hevc.py, mkv.py, dovi.py), standard
+directory and of the clips of "Check picture and sound" (hades-check: card.py, hevc.py, mkv.py, dovi.py), standard
 library only. Deterministic: the same bytes on every run.
 
 How a pattern stays on the screen: each pattern is one picture, coded alone (an IDR, lossless: every sample
@@ -38,7 +38,7 @@ import tempfile
 HOLD_MS = 3600 * 1000  # how long each pattern is shown
 FPS = (24000, 1001)
 # x265: every picture an IDR, lossless (the bypass of transform and quantisation: every sample decodes to
-# its code by construction, as the SDR card of "Check this setup"), and the determinism of gen_video.py
+# its code by construction, as the SDR card of "Check picture and sound"), and the determinism of gen_video.py
 # (one frame thread, a fixed pool, no lookahead slices, no version SEI, C code only)
 X265_COMMON = ["--preset", "medium", "--lossless", "--keyint", "1", "--min-keyint", "1", "--bframes", "0",
                "--no-scenecut", "--no-open-gop", "--frame-threads", "1", "--pools", "4",

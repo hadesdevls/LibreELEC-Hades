@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:06:49 +0000
+Subject: [PATCH] Player: an option for Back to stop the video
+
+Off by default: Back goes to the menus with the video on, as in Kodi.
+---
+ .../resources/strings.po                      | 12 ++++
+ system/settings/settings.xml                  |  6 ++
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/Settings.h                      |  1 +
+ xbmc/video/BackStops.h                        | 69 +++++++++++++++++++
+ xbmc/video/windows/GUIWindowFullScreen.cpp    | 38 ++++++++++
+ xbmc/video/windows/GUIWindowFullScreen.h      |  3 +
+ 7 files changed, 130 insertions(+)
+ create mode 100644 xbmc/video/BackStops.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index e254364e47a67a4aa59090555c605f8736f0c358..8268be29c8b45973f4091901dc8fba1a62241b0d 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32320,6 +32320,18 @@ msgctxt "#66236"
+ msgid "This will be reset: {0:s}."
+ msgstr ""
+ 
++#. Hades: setting (Player > Videos): Back during a video on the whole screen stops it, in place of going to the menus with the video behind them
++#: system/settings/settings.xml
++msgctxt "#66237"
++msgid "Back stops the video"
++msgstr ""
++
++#. Hades: help of 66237. Tab is the key of a keyboard
++#: system/settings/settings.xml
++msgctxt "#66238"
++msgid "Off (the default): Back during a video goes to the menus, and the video goes on behind them. On: Back stops the video, and Kodi remembers where you left off. What is open over it (the controls, the card of the next episode, the pop-up menu of a disc) closes first. A TV channel always goes on, as the guide is used with it behind. Tab still goes to the menus with the video on."
++msgstr ""
++
+ #. Hades: the setting that has Hades ask at its start which system of the PC to use (Windows, SteamOS or another), in its own menus
+ #: system/settings/linux.xml
+ msgctxt "#66260"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index ce35877752e35644c53bb25dfe6fd60dcb2f3fef..bca7162b95692cf9c1c9fa83d4d7131cd82ac761 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -34,6 +34,12 @@
+           </constraints>
+           <control type="spinner" format="string" />
+         </setting>
++        <!-- Hades: Back over a video stops it, in place of leaving it behind the menus (video/BackStops.h) -->
++        <setting id="videoplayer.hadesbackstops" type="boolean" label="66237" help="66238">
++          <level>0</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
+         <setting id="videoplayer.seeksteps" type="list[integer]" label="13556" help="37042">
+           <level>1</level>
+           <default>-600,-300,-180,-60,-30,-10,10,30,60,180,300,600</default>
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 68b8846f746e442baa41500a3def31f6e5861405..88c0d82d52b143dbae461f712e64eadb644b2b31 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -382,6 +382,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeslightbarlevel",
+     // Player > Videos
+     "videoplayer.hadesnextepisode",
++    "videoplayer.hadesbackstops",
+     "videoplayer.hadesmkveditions",
+     "videoplayer.hadesfilmmemory",
+     "videoplayer.hadesadjustresolution",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 44a1743368bbe598712f0bb115142c8706d60349..73dffaf10d7558d1ac71a62d0c8ff4130d005fbb 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -171,6 +171,7 @@ public:
+   //! Hades: the settings of films and episodes from add-ons kept by what they are (FilmMemory.h)
+   static constexpr auto SETTING_VIDEOPLAYER_HADESFILMMEMORY = "videoplayer.hadesfilmmemory";
+   static constexpr auto SETTING_VIDEOPLAYER_HADESNEXTEPISODE = "videoplayer.hadesnextepisode";
++  static constexpr auto SETTING_VIDEOPLAYER_HADESBACKSTOPS = "videoplayer.hadesbackstops";
+   //! Hades: the frames chosen as many whole refresh periods later than Kodi's display latency says
+   //! as their flips were measured to come sooner (MeasuredLatency.h); taken at the next video or seek
+   static constexpr auto SETTING_VIDEOPLAYER_HADESMEASUREDLATENCY =
+diff --git a/xbmc/video/BackStops.h b/xbmc/video/BackStops.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d71d4d7124de2add2209ea145086a2254b88bd9
+--- /dev/null
++++ b/xbmc/video/BackStops.h
+@@ -0,0 +1,69 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "input/actions/ActionIDs.h"
++#include "input/keyboard/XBMC_vkeys.h"
++#include "input/keymaps/keyboard/KeyIDs.h"
++
++#include <chrono>
++
++/*!
++ * \brief Hades: what Back does over a video on the whole screen where it is asked to stop it
++ * (videoplayer.hadesbackstops), in place of leaving it to sound behind the menus.
++ *
++ * It only gets here once nothing of the screen took it: the controls, the player information, the
++ * card of the next episode and what is said of a paused video are closed by it first.
++ */
++namespace KODI::VIDEO::BACK
++{
++enum class Does
++{
++  AS_ALWAYS, //!< to the menus, with the video behind them
++  FORGET_TIME, //!< the time that was being typed
++  CLOSE_MENU, //!< the pop-up menu of the disc, that is over the film
++  STOP
++};
++
++struct Now
++{
++  bool asked{false}; //!< the setting
++  bool live{false}; //!< a channel: the guide and the list of channels are used with it behind
++  bool alone{false}; //!< the film has a display of its own, and the menus have another one
++  bool time{false}; //!< a time is being typed
++  bool menu{false}; //!< a menu of the disc is on the screen
++  bool film{false}; //!< and it is over the film: the main menu of the disc is another one
++  //! since Back last closed such a menu: a disc that did not close it cannot keep the user in it
++  std::chrono::steady_clock::duration since{std::chrono::steady_clock::duration::max()};
++};
++
++/*!
++ * \brief Whether a key is Back. Escape, Backspace and the key of a browser come here as the change of
++ * screen (keyboard.xml), as Tab and the key of the whole screen do, which are not Back.
++ */
++constexpr bool IsBack(int action, unsigned int key)
++{
++  if (action == ACTION_NAV_BACK || action == ACTION_PREVIOUS_MENU)
++    return true;
++  return action == ACTION_SHOW_GUI &&
++         (key == (KEY_VKEY | XBMCVK_BACK) || key == (KEY_VKEY | XBMCVK_ESCAPE) ||
++          key == (KEY_VKEY | XBMCVK_BROWSER_BACK));
++}
++
++constexpr Does What(const Now& now)
++{
++  if (!now.asked || now.live || now.alone)
++    return Does::AS_ALWAYS;
++  if (now.time)
++    return Does::FORGET_TIME;
++  if (now.menu && now.film && now.since > std::chrono::seconds(3))
++    return Does::CLOSE_MENU;
++  return Does::STOP;
++}
++} // namespace KODI::VIDEO::BACK
+diff --git a/xbmc/video/windows/GUIWindowFullScreen.cpp b/xbmc/video/windows/GUIWindowFullScreen.cpp
+index 2b46d4e06eba835224abbcc02af7104b0db38edb..f96c3ed7036f1d9dbaef82d29718b21eeb903d87 100644
+--- a/xbmc/video/windows/GUIWindowFullScreen.cpp
++++ b/xbmc/video/windows/GUIWindowFullScreen.cpp
+@@ -15,6 +15,7 @@
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "cores/DataCacheCore.h"
+ #include "cores/IPlayer.h"
+ #include "guilib/FilmAlone.h"
+ #include "guilib/GUIComponent.h"
+@@ -30,6 +31,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
++#include "video/BackStops.h"
+ #include "video/ViewModeSettings.h"
+ #include "video/dialogs/GUIDialogFullScreenInfo.h"
+ #include "video/dialogs/GUIDialogSubtitleSettings.h"
+@@ -103,6 +105,8 @@ bool CGUIWindowFullScreen::OnAction(const CAction &action)
+   if (CGUIDialogHadesScopes::OnPlayerAction(action))
+     return true;
+ #endif
++  if (Back(action))
++    return true;
+   switch (action.GetID())
+   {
+   case ACTION_SHOW_OSD:
+@@ -199,6 +203,40 @@ bool CGUIWindowFullScreen::OnAction(const CAction &action)
+   return CGUIWindow::OnAction(action);
+ }
+ 
++bool CGUIWindowFullScreen::Back(const CAction& action)
++{
++  if (!VIDEO::BACK::IsBack(action.GetID(), action.GetButtonCode()))
++    return false;
++  auto& components = CServiceBroker::GetAppComponents();
++  const auto player = components.GetComponent<CApplicationPlayer>();
++  if (!player->IsPlayingVideo())
++    return false;
++  const auto now = std::chrono::steady_clock::now();
++  switch (VIDEO::BACK::What(
++      {.asked = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++           CSettings::SETTING_VIDEOPLAYER_HADESBACKSTOPS),
++       .live = g_application.CurrentFileItem().IsLiveTV(),
++       .alone = CFilmAlone::Is(),
++       .time = player->GetSeekHandler().HasTimeCode(),
++       .menu = player->IsInMenu(),
++       .film = CServiceBroker::GetDataCacheCore().GetDiscTopMenu(),
++       .since = now - m_menuClosed}))
++  {
++    using enum VIDEO::BACK::Does;
++    case FORGET_TIME:
++      player->GetSeekHandler().Reset();
++      return true;
++    case CLOSE_MENU:
++      m_menuClosed = now;
++      return player->OnAction(CAction(ACTION_DISC_POPUP_MENU));
++    case STOP:
++      return g_application.OnAction(CAction(ACTION_STOP));
++    case AS_ALWAYS:
++      break;
++  }
++  return false;
++}
++
+ void CGUIWindowFullScreen::ClearBackground()
+ {
+   // Hades: over the film that the second display shows (KODI::GUILIB::CFilmAlone)
+diff --git a/xbmc/video/windows/GUIWindowFullScreen.h b/xbmc/video/windows/GUIWindowFullScreen.h
+index 966de3e3491c7c56dbb8100d86cf36c391c2bcf3..b822a2798df70ae7eb13db4bc6da8d8ef6b6011a 100644
+--- a/xbmc/video/windows/GUIWindowFullScreen.h
++++ b/xbmc/video/windows/GUIWindowFullScreen.h
+@@ -40,6 +40,8 @@ protected:
+   EVENT_RESULT OnMouseEvent(const CPoint& point, const KODI::MOUSE::CMouseEvent& event) override;
+ 
+ private:
++  //! Hades: Back, where it is asked to stop the video (video/BackStops.h). false for what it always does
++  bool Back(const CAction& action);
+   static void DrawVideo();
+   static void ClearForVideo();
+   void SeekChapter(int iChapter);
+@@ -51,4 +53,5 @@ private:
+   std::chrono::time_point<std::chrono::steady_clock> m_dwShowViewModeTimeout;
+ 
+   bool m_bShowCurrentTime;
++  std::chrono::steady_clock::time_point m_menuClosed; //!< Hades: by Back()
+ };

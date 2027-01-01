@@ -34,34 +34,71 @@ about to be destroyed whether the manager was calling it.
 - The jobs and the callbacks that CancelJobs() is still waiting for
   after five seconds are logged.
 ---
- xbmc/jobs/JobManager.cpp           | 392 ++++++++++++++++---------
- xbmc/jobs/JobManager.h             | 135 +++++++--
+ xbmc/jobs/JobManager.cpp           | 403 ++++++++++++++++----------
+ xbmc/jobs/JobManager.h             | 166 +++++++----
  xbmc/jobs/JobQueue.cpp             | 177 ++++++++----
- xbmc/jobs/JobQueue.h               |  66 +++--
+ xbmc/jobs/JobQueue.h               |  70 +++--
  xbmc/utils/test/TestJobManager.cpp | 440 +++++++++++++++++++++++++++++
  xbmc/utils/test/TestJobQueue.cpp   | 257 +++++++++++++++++
- 6 files changed, 1240 insertions(+), 227 deletions(-)
+ 6 files changed, 1227 insertions(+), 286 deletions(-)
 
 diff --git a/xbmc/jobs/JobManager.cpp b/xbmc/jobs/JobManager.cpp
-index 9d6a4edee7889004868dbcbc33b2ce22f8b9d84c..311c88c699342f2775875581759eab1a21463134 100644
+index 3105e1842aff5369cdfd0dbfb491eb557dac2c8a..311c88c699342f2775875581759eab1a21463134 100644
 --- a/xbmc/jobs/JobManager.cpp
 +++ b/xbmc/jobs/JobManager.cpp
-@@ -13,13 +13,12 @@
- #include "utils/log.h"
- 
+@@ -15,8 +15,10 @@
  #include <algorithm>
--#include <cassert>
  #include <chrono>
  #include <mutex>
- #include <numeric>
--#include <optional>
++#include <numeric>
  #include <stdexcept>
  #include <thread>
 +#include <utility>
  
  using namespace std::chrono_literals;
  
-@@ -107,70 +106,105 @@ void CJobManager::CancelJobs()
+@@ -76,40 +78,6 @@ private:
+   CJobManager& m_jobManager;
+ };
+ 
+-/*! \brief Releases m_section for a call into a callback
+- The call is listed before m_section is released, so that RemoveCallback() either takes the
+- callback off its job first, or waits for the call to end.
+- */
+-class CJobManager::CUnlockedCall
+-{
+-public:
+-  CUnlockedCall(CJobManager& manager,
+-                std::unique_lock<CCriticalSection>& lock,
+-                const IJobCallback* callback)
+-    : m_manager(manager),
+-      m_lock(lock),
+-      m_call{callback, std::this_thread::get_id()}
+-  {
+-    m_manager.m_calls.push_back(m_call);
+-    m_lock.unlock();
+-  }
+-
+-  ~CUnlockedCall()
+-  {
+-    m_lock.lock();
+-    m_manager.m_calls.erase(std::ranges::find(m_manager.m_calls, m_call));
+-    m_manager.m_callEnded.notifyAll();
+-  }
+-
+-  CUnlockedCall(const CUnlockedCall&) = delete;
+-  CUnlockedCall& operator=(const CUnlockedCall&) = delete;
+-
+-private:
+-  CJobManager& m_manager;
+-  std::unique_lock<CCriticalSection>& m_lock;
+-  const Call m_call;
+-};
+-
+ struct CJobManager::JobFinder
+ {
+   explicit JobFinder(const CJob* job) : m_job(job) {}
+@@ -138,70 +106,105 @@ void CJobManager::CancelJobs()
    std::unique_lock lock(m_section);
    m_running = false;
  
@@ -206,7 +243,7 @@ index 9d6a4edee7889004868dbcbc33b2ce22f8b9d84c..311c88c699342f2775875581759eab1a
    }
  
    // increment the job counter, ensuring 0 (invalid job) is never hit
-@@ -179,36 +213,146 @@ unsigned int CJobManager::AddJob(CJob* job, IJobCallback* callback, CJob::PRIORI
+@@ -210,64 +213,146 @@ unsigned int CJobManager::AddJob(CJob* job, IJobCallback* callback, CJob::PRIORI
      m_jobCounter++;
  
    // create a work item for this job
@@ -292,12 +329,26 @@ index 9d6a4edee7889004868dbcbc33b2ce22f8b9d84c..311c88c699342f2775875581759eab1a
 +    if (notification.item.GetId() == jobID)
 +      notification.item.RemoveCallback(callback);
 +  }
-+}
-+
-+void CJobManager::RemoveCallback(const IJobCallback* callback)
-+{
+ }
+ 
+ void CJobManager::RemoveCallback(const IJobCallback* callback)
+ {
 +  std::vector<CWorkItem> cancelled; // before the lock, as jobs aren't destroyed with it held
-+  std::unique_lock lock(m_section);
+   std::unique_lock lock(m_section);
+-  RemoveFromJobs(callback);
+-
+-  // A call already being made can't be taken back, so wait for it to end - unless it is being made
+-  // on this thread, and so is what removes the callback
+-  m_callEnded.wait(lock,
+-                   [this, callback, self = std::this_thread::get_id()]
+-                   {
+-                     return std::ranges::none_of(
+-                         m_calls, [callback, self](const Call& call)
+-                         { return call.m_callback == callback && call.m_thread != self; });
+-                   });
+-
+-  // The calls waited for may have handed the callback to new jobs
+-  RemoveFromJobs(callback);
 +
 +  while (true)
 +  {
@@ -333,13 +384,19 @@ index 9d6a4edee7889004868dbcbc33b2ce22f8b9d84c..311c88c699342f2775875581759eab1a
 +
 +    m_notified.wait(lock);
 +  }
-+}
-+
+ }
+ 
+-void CJobManager::RemoveFromJobs(const IJobCallback* callback)
 +template<typename Call>
 +void CJobManager::Notify(std::unique_lock<CCriticalSection>& lock,
 +                         Notifications::iterator notification,
 +                         Call call)
-+{
+ {
+-  const auto remove{[callback](CWorkItem& item) { item.RemoveCallback(callback); }};
+-  for (auto& queue : m_jobQueue)
+-    std::ranges::for_each(queue, remove);
+-  std::ranges::for_each(m_processing, remove);
+-  std::ranges::for_each(m_completing, remove);
 +  while (IJobCallback* callback = notification->item.PopCallback())
 +  {
 +    notification->active = callback;
@@ -367,7 +424,7 @@ index 9d6a4edee7889004868dbcbc33b2ce22f8b9d84c..311c88c699342f2775875581759eab1a
  }
  
  void CJobManager::StartWorkers(CJob::PRIORITY priority)
-@@ -262,16 +406,26 @@ CJob* CJobManager::PopJob()
+@@ -321,16 +406,26 @@ CJob* CJobManager::PopJob()
      if (priority == CJob::PRIORITY_LOW_PAUSABLE && m_pauseJobs)
        continue;
  
@@ -403,132 +460,88 @@ index 9d6a4edee7889004868dbcbc33b2ce22f8b9d84c..311c88c699342f2775875581759eab1a
      }
    }
    return nullptr;
-@@ -344,92 +498,70 @@ CJob* CJobManager::GetNextJob()
-   return PopJob();
- }
- 
--bool CJobManager::OnJobProgress(unsigned int progress, unsigned int total, const CJob* job) const
-+bool CJobManager::OnJobProgress(unsigned int progress, unsigned int total, const CJob* job)
- {
+@@ -408,20 +503,18 @@ bool CJobManager::OnJobProgress(unsigned int progress, unsigned int total, const
    std::unique_lock lock(m_section);
    // find the job in the processing queue, and check whether it's cancelled (no callbacks)
    const auto i = std::ranges::find_if(m_processing, JobFinder(job));
--  if (i != m_processing.cend())
+-  if (i == m_processing.cend() || i->GetCallbacks().empty())
+-    return true; // couldn't find the job, or it's been cancelled
 +  if (i == m_processing.end())
 +    return true; // couldn't find the job
-+
+ 
+-  const CWorkItem item(*i);
+-  for (auto* callback : item.GetCallbacks())
 +  if (i->GetCallbacks().empty())
    {
--    CWorkItem item(*i);
--    lock.unlock(); // leave section prior to call
--    if (!item.GetCallbacks().empty())
--    {
--      for (auto* callback : item.GetCallbacks())
--        callback->OnJobProgress(item.GetId(), progress, total, job);
--      return false;
--    }
+-    // Skip one taken off the job while an earlier one was being called
+-    const auto current = std::ranges::find_if(m_processing, JobFinder(job));
+-    if (current == m_processing.cend() || !current->HasCallback(callback))
+-      continue;
+-
+-    const CUnlockedCall call(*this, lock, callback);
+-    callback->OnJobProgress(item.GetId(), progress, total, job);
 +    i->SetToldToStop();
 +    return true;
    }
--  return true; // couldn't find the job, or it's been cancelled
 +
 +  Notify(lock, m_notifications.insert(m_notifications.end(), {*i}),
 +         [id = i->GetId(), progress, total, job](IJobCallback* callback)
 +         { callback->OnJobProgress(id, progress, total, job); });
-+  return false;
+   return false;
  }
  
- void CJobManager::OnJobComplete(bool success, CJob* job)
- {
--  std::optional<CWorkItem> item = [&, this]
--  {
--    std::unique_lock lock(m_section);
--    std::optional<CWorkItem> item;
--    auto i = std::ranges::find_if(m_processing, JobFinder(job));
--    if (i != m_processing.end())
--    {
--      // Move work item out of m_processing to avoid iterator invalidation
--      // when another thread modifies m_processing during callback execution
--      item.emplace(std::move(*i));
--      m_processing.erase(i);
--      ++m_completing[item->GetPriority()];
--    }
--    return item;
--  }();
--
--  if (item.has_value())
--  {
--    if (!item->GetCallbacks().empty())
--    {
--      // We can safely hold a reference to the counter as we are the ones
--      // controlling the creation and deletion.
--      auto& counter = [&, this]() -> std::atomic<size_t>&
--      {
--        std::unique_lock lock(m_section);
--
--        assert(!m_pendingCallbacks.contains(job));
-+  std::unique_lock lock(m_section);
-+  const auto i = std::ranges::find_if(m_processing, JobFinder(job));
-+  if (i == m_processing.end())
-+    return;
+@@ -432,35 +525,43 @@ void CJobManager::OnJobComplete(bool success, CJob* job)
+   if (i == m_processing.end())
+     return;
  
--        // Track pending callbacks so CJob::IsShared() can query the count.
--        // Last callback (count==1) doesn't need to copy since it's the sole owner.
--        return m_pendingCallbacks.insert_or_assign(job, item->GetCallbacks().size()).first->second;
--      }();
+-  // Out of m_processing, as an equal job added from now on can't join this one, but still where
+-  // RemoveCallback() finds it
+-  const auto item = m_completing.insert(m_completing.end(), std::move(*i));
 +  // Move work item out of m_processing to avoid iterator invalidation
 +  // when another thread modifies m_processing during callback execution
 +  const auto notification{
 +      m_notifications.insert(m_notifications.end(), {std::move(*i), /*completion=*/true})};
-+  m_processing.erase(i);
+   m_processing.erase(i);
  
--      while (IJobCallback* callback = item->PopCallback())
--      {
--        try
--        {
--          callback->OnJobComplete(item->GetId(), success, job);
--        }
--        catch (...)
--        {
--          CLog::LogF(LOGERROR, "Error processing job {}", job->GetType());
--        }
--        // Update pending count for next callback
--        counter = item->GetCallbacks().size();
--      }
+-  while (IJobCallback* callback = item->PopCallback())
 +  const unsigned int id{notification->item.GetId()};
 +  const CJob::PRIORITY priority{notification->item.GetPriority()};
 +  ++m_completing[priority];
- 
--      {
--        std::unique_lock lock(m_section);
--        m_pendingCallbacks.erase(job);
--      }
--    }
++
 +  // An equal job may have been waiting for the work of this one to be over. This worker can't say
 +  // when it's going to be free to take it.
 +  for (unsigned int queuePriority = CJob::PRIORITY_LOW_PAUSABLE;
 +       queuePriority <= CJob::PRIORITY_DEDICATED; ++queuePriority)
-+  {
+   {
+-    const CUnlockedCall call(*this, lock, callback);
+-    try
+-    {
+-      callback->OnJobComplete(item->GetId(), success, job);
+-    }
+-    catch (...)
+-    {
+-      CLog::LogF(LOGERROR, "Error processing job {}", job->GetType());
+-    }
 +    if (std::ranges::any_of(m_jobQueue[queuePriority],
 +                            [job](const CWorkItem& wi) { return job->Equals(wi.GetJob()); }))
 +      StartWorkers(CJob::PRIORITY(queuePriority));
-+  }
+   }
  
--    item->FreeJob();
+-  m_completing.erase(item);
+-  lock.unlock();
+-  delete job;
 +  Notify(lock, notification,
 +         [id, success, job](IJobCallback* callback) { callback->OnJobComplete(id, success, job); });
- 
--    std::unique_lock lock(m_section);
--    --m_completing[item->GetPriority()];
--  }
++
 +  --m_completing[priority];
  }
  
  size_t CJobManager::GetPendingCallbackCount(const CJob* job) const
  {
    std::unique_lock lock(m_section);
--  auto it = m_pendingCallbacks.find(job);
--  return it != m_pendingCallbacks.end() ? static_cast<size_t>(it->second) : 0;
+-  const auto item = std::ranges::find_if(m_completing, JobFinder(job));
+-  // The callback being called, and those yet to be
+-  return item != m_completing.end() ? item->GetCallbacks().size() + 1 : 0;
 +
 +  // The last callback (count == 1) doesn't need to copy since it's the sole owner.
 +  const auto it = std::ranges::find_if(
@@ -540,32 +553,42 @@ index 9d6a4edee7889004868dbcbc33b2ce22f8b9d84c..311c88c699342f2775875581759eab1a
  }
  
  void CJobManager::RemoveWorker(const CJobWorker* worker)
+@@ -498,10 +599,10 @@ bool CJobManager::CanStart(CJob::PRIORITY priority) const
+ {
+   // PRIORITY_LOW_PAUSABLE is background work that spends its time waiting on a source rather than
+   // on a core. Currently only used for texture cache.
+-  const auto isPausable{[](const CWorkItem& item)
+-                        { return item.GetPriority() == CJob::PRIORITY_LOW_PAUSABLE; }};
+-  const auto pausable{static_cast<size_t>(std::ranges::count_if(m_processing, isPausable) +
+-                                          std::ranges::count_if(m_completing, isPausable))};
++  const auto running{static_cast<size_t>(
++      std::ranges::count_if(m_processing, [](const CWorkItem& item)
++                            { return item.GetPriority() == CJob::PRIORITY_LOW_PAUSABLE; }))};
++  const size_t pausable{running + m_completing[CJob::PRIORITY_LOW_PAUSABLE]};
+ 
+   if (priority == CJob::PRIORITY_LOW_PAUSABLE)
+     return pausable < GetMaxWorkers(priority);
+@@ -511,5 +612,5 @@ bool CJobManager::CanStart(CJob::PRIORITY priority) const
+ 
+ size_t CJobManager::GetBusyCount() const
+ {
+-  return m_processing.size() + m_completing.size();
++  return std::accumulate(m_completing.begin(), m_completing.end(), m_processing.size());
+ }
 diff --git a/xbmc/jobs/JobManager.h b/xbmc/jobs/JobManager.h
-index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fed99c88b6 100644
+index 2e66b7dcfdfc6380f0ce8f5e6f192a8676932b8d..0e00de831cc0523ccd7427381b9471fed99c88b6 100644
 --- a/xbmc/jobs/JobManager.h
 +++ b/xbmc/jobs/JobManager.h
-@@ -10,15 +10,18 @@
- 
- #include "jobs/Job.h"
- #include "jobs/LambdaJob.h"
-+#include "threads/Condition.h"
- #include "threads/CriticalSection.h"
- #include "threads/Event.h"
- 
+@@ -17,6 +17,8 @@
  #include <algorithm>
  #include <array>
--#include <atomic>
-+#include <list>
+ #include <list>
 +#include <memory>
 +#include <mutex>
  #include <queue>
  #include <string>
--#include <unordered_map>
-+#include <thread>
- #include <vector>
- 
- class IJobCallback;
-@@ -32,6 +35,13 @@ class IJobCallback;
+ #include <thread>
+@@ -33,6 +35,13 @@ class IJobCallback;
   on priority levels.  Lower priority jobs are executed only if there are sufficient
   spare worker threads free to allow for higher priority jobs that may arise.
  
@@ -579,7 +602,7 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
   \sa CJob and IJobCallback
   */
  class CJobManager final
-@@ -39,6 +49,16 @@ class CJobManager final
+@@ -40,6 +49,16 @@ class CJobManager final
  public:
    CJobManager() = default;
  
@@ -596,7 +619,7 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
    /*!
     \brief Returns whether the job manager is currently running.
     \return True if the job manager is running and able to process jobs, false if it has been stopped or not started.
-@@ -61,6 +81,21 @@ public:
+@@ -62,6 +81,21 @@ public:
                        IJobCallback* callback,
                        CJob::PRIORITY priority = CJob::PRIORITY_LOW);
  
@@ -618,7 +641,7 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
    /*!
     \brief Add a function f to this job manager for asynchronous execution.
     \param f the function to add.
-@@ -87,12 +122,38 @@ public:
+@@ -88,33 +122,45 @@ public:
    }
  
    /*!
@@ -630,7 +653,10 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
     */
    void CancelJob(unsigned int jobID);
  
-+  /*!
+   /*!
+-   \brief Cancel all remaining jobs, preparing for shutdown
+-   Should be called prior to destroying any objects that may be being used as callbacks
+-   \sa CancelJob(), AddJob()
 +   \brief Stop waiting for a job with the given id.
 +   An equal job asked for by others is a single one for them all: it goes on for the others, and is
 +   cancelled if there are none. The callback isn't called for it once this returns, except if it was
@@ -638,10 +664,21 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
 +   \param jobID the id of the job, retrieved previously from AddJob()
 +   \param callback the callback given to AddJob()
 +   \sa AddJob(), RemoveCallback()
-+   */
+    */
+-  void CancelJobs();
 +  void CancelJob(unsigned int jobID, const IJobCallback* callback);
-+
-+  /*!
+ 
+   /*!
+-   \brief Stop calling back an object that is about to be destroyed
+-   Takes the callback off every job, and returns once no other thread is calling it; it is not
+-   called again after that. A job left without callbacks still runs, but ShouldCancel() then tells
+-   it to stop. A call being made on this thread is not waited for, so that a callback may remove
+-   itself.
+-   Must not be called holding a lock that the callback takes, nor from a job's destructor or
+-   OnJobAbort(), which run with the job manager's own lock held. Nor may calls on two threads each
+-   remove the callback that the other is in, as each would then wait for the other.
+-   \param callback the callback to remove
+-   \sa AddJob()
 +   \brief Forget a callback that is about to be destroyed.
 +   As CancelJob() for every job of the callback. It then waits until a call to it in progress on
 +   another thread, if any, has returned: nothing calls the callback once this returns, as long as
@@ -652,22 +689,26 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
 +   lock that those functions take, nor one that a thread holds while it waits for them.
 +   \param callback the callback to forget
 +   \sa AddJob(), CancelJob()
+    */
+   void RemoveCallback(const IJobCallback* callback);
+ 
++  /*!
++   \brief Cancel all remaining jobs, preparing for shutdown
++   Should be called prior to destroying any objects that may be being used as callbacks
++   \sa CancelJob(), AddJob()
 +   */
-+  void RemoveCallback(const IJobCallback* callback);
++  void CancelJobs();
 +
    /*!
-    \brief Cancel all remaining jobs, preparing for shutdown
-    Should be called prior to destroying any objects that may be being used as callbacks
-@@ -166,7 +227,7 @@ public:
-    \return true if the job has been cancelled, else returns false.
-    \sa IJobCallback, CJob
-    */
--  bool OnJobProgress(unsigned int progress, unsigned int total, const CJob* job) const;
-+  bool OnJobProgress(unsigned int progress, unsigned int total, const CJob* job);
+    \brief Re-start accepting jobs again
+    Called after calling CancelJobs() to allow this manager to accept more jobs
+@@ -202,41 +248,42 @@ private:
+   CJobManager const& operator=(CJobManager const&) = delete;
  
-   /*!
-    \brief Get a new job to process. Blocks until a new job is available, or a timeout has occurred.
-@@ -192,30 +253,37 @@ private:
+   class CJobWorker;
+-  class CUnlockedCall;
+   struct JobFinder;
+ 
    class CWorkItem
    {
    public:
@@ -700,14 +741,19 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
 +    CJob* GetJob() const { return m_job.get(); }
      unsigned int GetId() const { return m_id; }
      const std::vector<IJobCallback*>& GetCallbacks() const { return m_callbacks; }
+-    bool HasCallback(const IJobCallback* callback) const
+-    {
+-      return std::ranges::find(m_callbacks, callback) != m_callbacks.end();
+-    }
      void AddCallback(IJobCallback* callback)
      {
--      if (callback && std::ranges::find(m_callbacks, callback) == m_callbacks.end())
+-      if (callback && !HasCallback(callback))
 +      if (!callback)
 +        m_anonymous = true;
 +      else if (std::ranges::find(m_callbacks, callback) == m_callbacks.end())
          m_callbacks.push_back(callback);
      }
+-    void RemoveCallback(const IJobCallback* callback) { std::erase(m_callbacks, callback); }
 +    /*! \return whether the callback was the last one waiting for this job */
 +    bool RemoveCallback(const IJobCallback* callback)
 +    {
@@ -716,7 +762,7 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
      IJobCallback* PopCallback()
      {
        if (m_callbacks.empty())
-@@ -226,13 +294,39 @@ private:
+@@ -247,13 +294,39 @@ private:
      }
      CJob::PRIORITY GetPriority() const { return m_priority; }
  
@@ -757,7 +803,19 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
    /*! \brief Pop a job off the job queue and add to the processing queue ready to process
     \return the job to process, nullptr if no jobs are available
     */
-@@ -266,6 +360,11 @@ private:
+@@ -264,11 +337,6 @@ private:
+    */
+   size_t GetBusyCount() const;
+ 
+-  /*! \brief Take a callback off every job, queued, running or completing
+-   Must be called with m_section held.
+-   */
+-  void RemoveFromJobs(const IJobCallback* callback);
+-
+   void StartWorkers(CJob::PRIORITY priority);
+   void RemoveWorker(const CJobWorker* worker);
+ 
+@@ -292,6 +360,11 @@ private:
  
    unsigned int m_jobCounter{0};
  
@@ -769,17 +827,35 @@ index 1488a68cf8abc9d76962712284446c7c05832dbe..0e00de831cc0523ccd7427381b9471fe
    using JobQueue = std::deque<CWorkItem>;
    using Processing = std::vector<CWorkItem>;
    using Workers = std::vector<CJobWorker*>;
-@@ -281,6 +380,6 @@ private:
+@@ -299,21 +372,14 @@ private:
+   std::array<JobQueue, CJob::PRIORITY_DEDICATED + 1> m_jobQueue;
+   bool m_pauseJobs{false};
+   Processing m_processing;
+-  // Jobs out of m_processing whose callbacks are still running
+-  std::list<CWorkItem> m_completing;
++  // Jobs out of m_processing whose callbacks are still running, by priority
++  std::array<size_t, CJob::PRIORITY_DEDICATED + 1> m_completing{};
+   Workers m_workers;
+ 
+-  // A call into a callback, made without m_section held
+-  struct Call
+-  {
+-    const IJobCallback* m_callback{nullptr};
+-    std::thread::id m_thread;
+-    bool operator==(const Call&) const = default;
+-  };
+-  std::vector<Call> m_calls;
+-  XbmcThreads::ConditionVariable m_callEnded;
+-
+   mutable CCriticalSection m_section;
    CEvent m_jobEvent;
    bool m_running{true};
- 
--  // Tracks pending callback count for jobs in completion phase, used by CJob::IsShared()
--  std::unordered_map<const CJob*, std::atomic<size_t>> m_pendingCallbacks;
++
 +  Notifications m_notifications;
 +  XbmcThreads::ConditionVariable m_notified; //!< a callback of m_notifications has returned
  };
 diff --git a/xbmc/jobs/JobQueue.cpp b/xbmc/jobs/JobQueue.cpp
-index 491df2a6c4a2ff09b425ac6eab587186275a4984..4e9e4ce6b7704d7be5121f6f88d08c03cf2e50cd 100644
+index 0bc6711440a7ae58d9964057f5d0da682fee7ab0..4e9e4ce6b7704d7be5121f6f88d08c03cf2e50cd 100644
 --- a/xbmc/jobs/JobQueue.cpp
 +++ b/xbmc/jobs/JobQueue.cpp
 @@ -13,17 +13,12 @@
@@ -802,7 +878,7 @@ index 491df2a6c4a2ff09b425ac6eab587186275a4984..4e9e4ce6b7704d7be5121f6f88d08c03
  
    const CJob* m_job{nullptr};
  };
-@@ -37,7 +32,22 @@ CJobQueue::CJobQueue(bool lifo, unsigned int jobsAtOnce, CJob::PRIORITY priority
+@@ -37,10 +32,21 @@ CJobQueue::CJobQueue(bool lifo, unsigned int jobsAtOnce, CJob::PRIORITY priority
  
  CJobQueue::~CJobQueue()
  {
@@ -819,20 +895,22 @@ index 491df2a6c4a2ff09b425ac6eab587186275a4984..4e9e4ce6b7704d7be5121f6f88d08c03
 +  }
 +
    CancelJobs();
-+
+ 
+-  // A job of ours may be completing right now, past where cancelling reaches
+-  if (const auto jobManager = CServiceBroker::GetJobManager())
 +  if (jobManager)
-+    jobManager->RemoveCallback(this);
+     jobManager->RemoveCallback(this);
  }
  
- void CJobQueue::OnJobComplete(unsigned int jobID, bool success, CJob* job)
-@@ -52,73 +62,119 @@ void CJobQueue::OnJobAbort(unsigned int jobID, CJob* job)
+@@ -56,73 +62,119 @@ void CJobQueue::OnJobAbort(unsigned int jobID, CJob* job)
  
  void CJobQueue::CancelJob(const CJob* job)
  {
 -  std::unique_lock lock(m_section);
 -  const auto i = std::ranges::find_if(m_processing, JobFinder(job));
 -  if (i != m_processing.cend())
--  {
++  CJobPointer cancelled;
+   {
 -    i->CancelJob();
 -    m_processing.erase(i);
 -    UpdateIdleState();
@@ -840,8 +918,7 @@ index 491df2a6c4a2ff09b425ac6eab587186275a4984..4e9e4ce6b7704d7be5121f6f88d08c03
 -  }
 -  const auto j = std::ranges::find_if(m_jobQueue, JobFinder(job));
 -  if (j != m_jobQueue.cend())
-+  CJobPointer cancelled;
-   {
+-  {
 -    j->FreeJob();
 -    m_jobQueue.erase(j);
 +    std::unique_lock lock(m_section);
@@ -990,7 +1067,7 @@ index 491df2a6c4a2ff09b425ac6eab587186275a4984..4e9e4ce6b7704d7be5121f6f88d08c03
  }
  
  void CJobQueue::UpdateIdleState()
-@@ -131,12 +187,17 @@ void CJobQueue::UpdateIdleState()
+@@ -135,12 +187,17 @@ void CJobQueue::UpdateIdleState()
  
  void CJobQueue::CancelJobs()
  {
@@ -1015,7 +1092,7 @@ index 491df2a6c4a2ff09b425ac6eab587186275a4984..4e9e4ce6b7704d7be5121f6f88d08c03
  
  bool CJobQueue::IsProcessing() const
 diff --git a/xbmc/jobs/JobQueue.h b/xbmc/jobs/JobQueue.h
-index 5f060b72f63f409e0d513fafd4ec978f32296497..a60b5e090948852721be7f09829baf42926120a6 100644
+index 6d9f9290470dc2adb04d194275a6a3e71c39b074..a60b5e090948852721be7f09829baf42926120a6 100644
 --- a/xbmc/jobs/JobQueue.h
 +++ b/xbmc/jobs/JobQueue.h
 @@ -15,9 +15,12 @@
@@ -1046,12 +1123,16 @@ index 5f060b72f63f409e0d513fafd4ec978f32296497..a60b5e090948852721be7f09829baf42
   \sa CJob and IJobCallback
   */
  class CJobQueue : public IJobCallback
-@@ -47,8 +58,10 @@ public:
+@@ -47,12 +58,10 @@ public:
  
    /*!
     \brief CJobQueue destructor
--   Cancels any in-process jobs, and destroys the job queue.
--   \sa CJob
+-   Cancels any in-process jobs, waits for a callback into this queue that is already running, and
+-   destroys the job queue.
+-   An override of the callbacks in a subclass may still be running when this starts, after the
+-   subclass part is gone; a subclass that has to rule that out calls CancelJobs() and
+-   CJobManager::RemoveCallback() first thing in its own destructor.
+-   \sa CJob, CJobManager::RemoveCallback()
 +   Cancels any in-process jobs, and destroys the job queue. By then a class derived from this one
 +   is already gone: one that overrides a callback and can be destroyed while jobs run must call
 +   CloseQueue() in its own destructor.
@@ -1059,7 +1140,7 @@ index 5f060b72f63f409e0d513fafd4ec978f32296497..a60b5e090948852721be7f09829baf42
     */
    ~CJobQueue() override;
  
-@@ -133,6 +146,14 @@ public:
+@@ -137,6 +146,14 @@ public:
    void OnJobAbort(unsigned int jobID, CJob* job) override;
  
  protected:
@@ -1074,7 +1155,7 @@ index 5f060b72f63f409e0d513fafd4ec978f32296497..a60b5e090948852721be7f09829baf42
    /*!
     \brief Returns if we still have jobs waiting to be processed
     NOTE: This function does not take into account the jobs that are currently processing
-@@ -140,32 +161,33 @@ protected:
+@@ -144,32 +161,33 @@ protected:
    bool QueueEmpty() const;
  
  private:
@@ -1127,7 +1208,7 @@ index 5f060b72f63f409e0d513fafd4ec978f32296497..a60b5e090948852721be7f09829baf42
  
    /*! \brief Match the idle event to what the queue holds
  
-@@ -189,4 +211,6 @@ private:
+@@ -193,4 +211,6 @@ private:
    CJob::PRIORITY m_priority{CJob::PRIORITY::PRIORITY_LOW};
    mutable CCriticalSection m_section;
    bool m_lifo{false};
@@ -1135,11 +1216,11 @@ index 5f060b72f63f409e0d513fafd4ec978f32296497..a60b5e090948852721be7f09829baf42
 +  std::weak_ptr<CJobManager> m_jobManager; //!< the one that was given the jobs
  };
 diff --git a/xbmc/utils/test/TestJobManager.cpp b/xbmc/utils/test/TestJobManager.cpp
-index a0fe603c0046e53b70159ab9a39aa5351c6f12ab..33cbe893625be3de86f9d61edcaeb67019482cb3 100644
+index fd72c835341faf10d15ddbacdae09b8ff57230fb..3c4de6e9f761bc7bfd116ac7d62784687c61494c 100644
 --- a/xbmc/utils/test/TestJobManager.cpp
 +++ b/xbmc/utils/test/TestJobManager.cpp
-@@ -15,6 +15,9 @@
- 
+@@ -16,6 +16,9 @@
+ #include <algorithm>
  #include <atomic>
  #include <chrono>
 +#include <cstring>
@@ -1148,11 +1229,10 @@ index a0fe603c0046e53b70159ab9a39aa5351c6f12ab..33cbe893625be3de86f9d61edcaeb670
  #include <memory>
  #include <mutex>
  #include <thread>
-@@ -439,3 +442,440 @@ TEST_F(TestJobManager, CallbacksCountTowardsTheConcurrencyLimit)
- 
+@@ -441,6 +444,443 @@ TEST_F(TestJobManager, CallbacksCountTowardsTheConcurrencyLimit)
    EXPECT_TRUE(poll([&flags]() { return flags.finished.load(); }));
  }
-+
+ 
 +namespace
 +{
 +//! \brief What a KeyedJob did, shared by the jobs of a test
@@ -1589,8 +1669,12 @@ index a0fe603c0046e53b70159ab9a39aa5351c6f12ab..33cbe893625be3de86f9d61edcaeb670
 +    manager->Restart();
 +  }
 +}
++
+ namespace
+ {
+ //! \brief Holds until released, telling when it has started and when it has been destroyed
 diff --git a/xbmc/utils/test/TestJobQueue.cpp b/xbmc/utils/test/TestJobQueue.cpp
-index 4075fb05ec1848cc0862386e159797561bbe7138..3e47a2c0ea05e5d3595ec2c05c3028715b2087e8 100644
+index b6d78cfe55e1137d0855cff02391f6cd8a3cfd66..e4abf28cd8339a980b661a53e385bb988f8e5eb2 100644
 --- a/xbmc/utils/test/TestJobQueue.cpp
 +++ b/xbmc/utils/test/TestJobQueue.cpp
 @@ -14,6 +14,7 @@
@@ -1599,13 +1683,12 @@ index 4075fb05ec1848cc0862386e159797561bbe7138..3e47a2c0ea05e5d3595ec2c05c302871
  #include <chrono>
 +#include <functional>
  #include <memory>
+ #include <optional>
  #include <thread>
- 
-@@ -143,3 +144,259 @@ TEST_F(TestJobQueue, WaitForCompletionReturnsOnceCancellingLeavesNothingQueued)
-   queue.CancelJob(running);
+@@ -207,6 +208,262 @@ TEST_F(TestJobQueue, WaitForCompletionReturnsOnceCancellingLeavesNothingQueued)
    EXPECT_TRUE(queue.WaitForCompletion(NOT_IDLE));
  }
-+
+ 
 +namespace
 +{
 +/*! \brief A blocking job that equals those of the same key
@@ -1861,3 +1944,7 @@ index 4075fb05ec1848cc0862386e159797561bbe7138..3e47a2c0ea05e5d3595ec2c05c302871
 +
 +  CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
 +}
++
+ TEST_F(TestJobQueue, DestructionWaitsForACallbackInProgress)
+ {
+   HeldInCallbackJob::Shared shared;

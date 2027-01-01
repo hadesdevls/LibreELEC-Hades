@@ -49,6 +49,8 @@ static Kodi Defaults()
          {"videoscreen.hadesdvhdr10map", {0, 0}},    {"videoscreen.hadesdvtrimpass", {0, 0}},
          // (2.0: the trim pass for an HDR display, on by default; the boolean before it is the pass for SDR)
          {"videoscreen.hadesdvtrimpasshdr", {1, 1}},
+         // (3.1: ... and the trims made for the display from those of others)
+         {"videoscreen.hadesdvtrimbetween", {1, 1}},
          {"videoscreen.hadeshdr10adapt", {0, 0}},    {"videoscreen.hadeshdr10scenes", {0, 0}},
          {"videoscreen.hadeshdr10brightness", {0, 0}}, {"videoscreen.hadeshdr10highlights", {0, 0}},
          {"videoscreen.hadeshdr10specks", {0, 0}},
@@ -92,7 +94,7 @@ int main()
     expect(Joined(c) == "videoscreen.hadesdvnotrims=1,videoscreen.hadesdvcm40=1,"
                         "videoscreen.hadesdvcm40manual=1",
            "three settings of native Dolby Vision, in order");
-    expect(Line(c, nullptr) == "trims left out, v4.0 added, v4.0 peak by hand",
+    expect(Line(c, nullptr) == "trims left out, v4.0 added, manual v4.0 peak",
            "the line names the three");
     // they change nothing of an HDR10 video, nor of Dolby Vision rebuilt as HDR10
     expect(ChangedFor(HDR10, read(k)).empty(), "not named for HDR10");
@@ -100,7 +102,7 @@ int main()
     const std::string log = LogLine(KindName(DV_NATIVE), c);
     expect(log.find("Picture settings: for this native Dolby Vision video 3 settings change") == 0,
            "kodi.log: the kind and the count");
-    expect(log.find("videoscreen.hadesdvcm40manual=1 (v4.0 peak by hand)") != std::string::npos,
+    expect(log.find("videoscreen.hadesdvcm40manual=1 (manual v4.0 peak)") != std::string::npos,
            "kodi.log: each setting with its value and words");
   }
 
@@ -110,7 +112,7 @@ int main()
     k.s["videoscreen.hadesdvstepmode"].first = 1; // Never: the picture is the same
     expect(ChangedFor(DV_NATIVE, read(k)).empty(), "step-down Never does not count");
     k.s["videoscreen.hadesdvstepmode"].first = 3; // Level 2: lower fidelity
-    expect(Line(ChangedFor(DV_NATIVE, read(k)), nullptr) == "fidelity lowered by hand",
+    expect(Line(ChangedFor(DV_NATIVE, read(k)), nullptr) == "manual fidelity level",
            "step-down Level 2 counts");
     k = Defaults();
     k.s["videoscreen.hadesdvcm40"].first = 3;
@@ -171,15 +173,15 @@ int main()
     k.s["videoscreen.hadesdvfromhdr10"].first = 1;
     k.s["videoscreen.hadesdvnotrims"].first = 1;
     expect(Line(ChangedFor(ScopeOf("hdr10", "native", "dv", "measured"), read(k)), nullptr) ==
-               "trims left out, made Dolby Vision",
+               "trims left out, sent as Dolby Vision",
            "HDR10 made Dolby Vision by its setting: both kinds");
-    // (up to 1.2.3 "made Dolby Vision" was named here too: a setting that made nothing of the video)
+    // (up to 1.2.3 "sent as Dolby Vision" was named here too: a setting that made nothing of the video)
     expect(ChangedFor(ScopeOf("hdr10", "", "pq"), read(k)).empty(),
            "HDR10 sent as HDR10: the setting that would make it Dolby Vision made nothing");
     k = Defaults();
     k.s["videoscreen.hadesdvhdr10map"].first = 1;
     expect(Line(ChangedFor(ScopeOf("dolbyvision", "hdr10", "pq"), read(k)), nullptr) ==
-               "mapped to your peak",
+               "mapped to your display",
            "Dolby Vision as HDR10 mapped to the display");
     expect(ChangedFor(ScopeOf("dolbyvision", "native", "dv"), read(k)).empty(),
            "the mapping to the display is not of native output");
@@ -198,7 +200,7 @@ int main()
     k.s["videoscreen.hadeshdr10brightness"].first = 3;
     k.s["videoscreen.hadeshdr10highlights"].first = 1;
     k.s["videoscreen.hadeshdr10specks"].first = 1;
-    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "brightness changed, highlight detail added, specks left out",
+    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "brightness changed, highlight detail added, specks ignored",
            "the three trades of HDR10 mapped, named");
     expect(ChangedFor(DV_NATIVE, read(k)).empty(), "the trades of HDR10 mapped: not of native Dolby Vision");
     k = Defaults();
@@ -208,8 +210,8 @@ int main()
     k = Defaults();
     k.s["videoscreen.hadesraisedblack"].first = 1;
     k.s["videoscreen.hadesburntsubs"].first = 0;
-    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "film black taken out, burnt subtitles counted" &&
-               Line(ChangedFor(DV_HDR10, read(k)), nullptr) == "film black taken out" &&
+    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "film black lowered, burnt-in subtitles counted" &&
+               Line(ChangedFor(DV_HDR10, read(k)), nullptr) == "film black lowered" &&
                ChangedFor(DV_NATIVE, read(k)).empty(),
            "the black of the film and the burnt subtitles, named where they act");
   }
@@ -228,6 +230,12 @@ int main()
     expect(Line(ChangedFor(DV_NATIVE, read(k)), nullptr) == "no trims in the mapping",
            "... and for native Dolby Vision (Low-Latency)");
     expect(ChangedFor(HDR10 | HLG, read(k)).empty(), "... not for HDR10 or HLG");
+    k = Defaults();
+    k.s["videoscreen.hadesdvtrimbetween"].first = 0;
+    expect(Line(ChangedFor(DV_HDR10, read(k)), nullptr) == "only trims made for your peak" &&
+               Line(ChangedFor(DV_LOW_LATENCY, read(k)), nullptr) == "only trims made for your peak" &&
+               ChangedFor(DV_STANDARD | HDR10 | HLG, read(k)).empty(),
+           "the trims of other displays not adapted: named where Hades maps Dolby Vision, not where the TV does");
   }
 
   // the video's own choice of its output ("HDR output (this video)") overrides the settings: a setting
@@ -287,8 +295,8 @@ int main()
     const unsigned madeHdr10Plus = ScopeOf("hdr10plus", "native", "dv", "hdr10plus", true);
     const auto always = ChangedFor(madeHdr10Plus, read(k));
     expect(ids(always) == "videoscreen.hadesdvfromhdr10plusmode", "HDR10+ made Dolby Vision by Always: named");
-    expect(Line(always, nullptr) == "made Dolby Vision", "... with the words of the other value");
-    expect(LogLine(KindName(madeHdr10Plus), always).find("videoscreen.hadesdvfromhdr10plusmode=2 (made Dolby Vision)") !=
+    expect(Line(always, nullptr) == "sent as Dolby Vision", "... with the words of the other value");
+    expect(LogLine(KindName(madeHdr10Plus), always).find("videoscreen.hadesdvfromhdr10plusmode=2 (sent as Dolby Vision)") !=
                std::string::npos,
            "... and kodi.log says its value");
     expect(ids(ChangedFor(ScopeOf("hdr10plus", "native", "dv", "hdr10pluscurve", true), read(k))) ==

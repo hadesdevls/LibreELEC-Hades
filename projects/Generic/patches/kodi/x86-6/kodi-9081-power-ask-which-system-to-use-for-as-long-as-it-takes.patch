@@ -1,0 +1,477 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:35:49 +0000
+Subject: [PATCH] Power: ask which system to use, for as long as it takes
+
+On a PC with another system the question of the start can wait for an
+answer. It is asked again after a restart that ended in the other
+system, and Hades can be the one that starts after a shutdown.
+---
+ .../resources/strings.po                      | 26 +++++++++
+ system/settings/linux.xml                     | 18 +++++++
+ xbmc/interfaces/builtins/SystemBuiltins.cpp   | 20 +++++--
+ xbmc/platform/linux/HadesBootState.cpp        | 36 ++++++++++++-
+ xbmc/platform/linux/HadesBootState.h          | 17 ++++++
+ xbmc/platform/linux/HadesFirmwareBoot.cpp     | 54 +++++++++++++++++--
+ xbmc/platform/linux/HadesFirmwareBoot.h       | 14 ++++-
+ .../linux/test/TestHadesBootState.cpp         | 34 ++++++++++++
+ xbmc/powermanagement/PowerManager.cpp         |  8 +++
+ xbmc/settings/DisplaySettings.cpp             |  2 +
+ xbmc/settings/Settings.h                      |  4 ++
+ 11 files changed, 221 insertions(+), 12 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 40b7e23bb72cf744de710d06b80088f0a145a365..34ccaf129c9a45faa2110c1750083ebe64b021bd 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32071,6 +32071,32 @@ msgctxt "#66262"
+ msgid "Which system? Hades stays in {0} s"
+ msgstr ""
+ 
++#: system/settings/linux.xml
++msgctxt "#66263"
++msgid "Wait for a choice"
++msgstr ""
++
++#: xbmc/interfaces/builtins/SystemBuiltins.cpp
++msgctxt "#66264"
++msgid "Which system?"
++msgstr ""
++
++#: system/settings/linux.xml
++msgctxt "#66265"
++msgid "Keep the menu open. Press Back to stay in Hades."
++msgstr ""
++
++#: system/settings/linux.xml
++msgctxt "#66266"
++msgid "Start Hades again after a shutdown"
++msgstr ""
++
++#. Hades: the help of the setting above. "Asks" is the question of 66262
++#: system/settings/linux.xml
++msgctxt "#66267"
++msgid "After you shut down from Hades, the PC starts Hades once more and asks again. The boot order of the PC stays as it is."
++msgstr ""
++
+ #. Hades: the name of the function: a phone, tablet or computer controls the TV with its browser
+ #: system/settings/settings.xml
+ msgctxt "#66300"
+diff --git a/system/settings/linux.xml b/system/settings/linux.xml
+index b447f1f89d7f3a2a6ae64e328b406f97bb340356..d0c2c88c676a119c76fd50284509af307870a509 100644
+--- a/system/settings/linux.xml
++++ b/system/settings/linux.xml
+@@ -284,6 +284,24 @@
+           </dependencies>
+           <control type="toggle" />
+         </setting>
++        <setting id="powermanagement.hadeswaitforsystem" type="boolean" parent="powermanagement.hadesasksystem" label="66263" help="66265">
++          <level>1</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="visible" setting="powermanagement.hadesasksystem" operator="is">true</dependency>
++            <dependency type="enable" on="property" name="hadeshasothersystem" />
++          </dependencies>
++          <control type="toggle" />
++        </setting>
++        <setting id="powermanagement.hadesstartagain" type="boolean" parent="powermanagement.hadesasksystem" label="66266" help="66267">
++          <level>1</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="visible" setting="powermanagement.hadesasksystem" operator="is">true</dependency>
++            <dependency type="enable" on="property" name="hadeshasothersystem" />
++          </dependencies>
++          <control type="toggle" />
++        </setting>
+       </group>
+     </category>
+   </section>
+diff --git a/xbmc/interfaces/builtins/SystemBuiltins.cpp b/xbmc/interfaces/builtins/SystemBuiltins.cpp
+index cb2f25d8d20e2a12e26f3231e30bcbb39601f275..200f3cf0dce9dd3373e473b01a438ab17d8c4c0d 100644
+--- a/xbmc/interfaces/builtins/SystemBuiltins.cpp
++++ b/xbmc/interfaces/builtins/SystemBuiltins.cpp
+@@ -21,6 +21,8 @@
+ #include "messaging/helpers/DialogHelper.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
+ #include "threads/Event.h"
+ 
+ #include "platform/linux/HadesFirmwareBoot.h"
+@@ -210,8 +212,8 @@ static int RebootToOtherSystem(const std::vector<std::string>& params)
+ /*! \brief Hades: ask which system of the PC to use: this one, Windows or another.
+  *  \param params (ignored)
+  *  \details What "Ask which system when Hades starts" shows once the menus are there. This system is the first of the
+- *  list, and it goes on when nobody answers: an empty room never restarts a PC. The seconds left are in the heading, and
+- *  begin again with every key. The others are those of RebootToWindows and RebootToOtherSystem, and start as they do.
++ *  list, and it goes on when nobody answers: an empty room never restarts a PC. Unless asked to wait for a choice, the heading
++ *  counts down anew with every key. The others are those of RebootToWindows and RebootToOtherSystem, and start as they do.
+  */
+ static int AskWhichSystem(const std::vector<std::string>& params)
+ {
+@@ -231,9 +233,17 @@ static int AskWhichSystem(const std::vector<std::string>& params)
+   for (const auto& system : others)
+     request->items.emplace_back(std::make_shared<CFileItem>(system.name));
+   // (nothing is chosen beforehand: a list that closes by itself, or that something else closes, restarts nothing)
+-  request->countdown = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66262);
+-  request->heading = StringUtils::Format(request->countdown, ASK_SECONDS);
+-  request->autoClose = ASK_SECONDS * 1000;
++  const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (settings->GetBool(CSettings::SETTING_POWERMANAGEMENT_HADESASKSYSTEM) &&
++      settings->GetBool(CSettings::SETTING_POWERMANAGEMENT_HADESWAITFORSYSTEM))
++    request->heading = strings.Get(66264);
++  else
++  {
++    request->countdown = strings.Get(66262);
++    request->heading = StringUtils::Format(request->countdown, ASK_SECONDS);
++    request->autoClose = ASK_SECONDS * 1000;
++  }
+   CEvent never;
+   const int shown = CServiceBroker::GetAppMessenger()->SendMsgAbortable(TMSG_GUI_DIALOG_SELECT, -1,
+                                                                         -1, request, never);
+diff --git a/xbmc/platform/linux/HadesBootState.cpp b/xbmc/platform/linux/HadesBootState.cpp
+index 65b47539d79adc57dd43ad1a0d4057061c5ef2ff..f5d2b377ccb35c8156b60af62d47b4654d0dfa63 100644
+--- a/xbmc/platform/linux/HadesBootState.cpp
++++ b/xbmc/platform/linux/HadesBootState.cpp
+@@ -271,6 +271,27 @@ std::string Describe(const KeepResult& result)
+   }
+ }
+ 
++std::string DescribeShutdown(const KeepResult& result)
++{
++  const std::string start = "the start after this shutdown ";
++  switch (result.outcome)
++  {
++    case KeepResult::Outcome::SET:
++      return start + "is this system once more: BootNext=" + result.entry +
++             " (the boot order starts another entry, and stays as it is)";
++    case KeepResult::Outcome::ALREADY:
++      return start + "is this system already; nothing written";
++    case KeepResult::Outcome::CHOSEN:
++      return start + "was chosen already (BootNext=" + result.entry + "), left as it is";
++    case KeepResult::Outcome::NO_CURRENT:
++      return start + "goes by the boot order of the firmware: it does not say which entry this "
++                     "start came from, or the PC started by BIOS; nothing written";
++    default:
++      return start + "goes by the boot order of the firmware: BootNext could not be set (" +
++             result.error + ")";
++  }
++}
++
+ StartQuestion AskAtStart(bool on, bool first, bool restarted, const BootState& state)
+ {
+   if (!on)
+@@ -289,7 +310,8 @@ std::string Describe(StartQuestion question)
+     case StartQuestion::ASK:
+       return "which system to use is asked at this start";
+     case StartQuestion::OFF:
+-      return "which system to use is not asked at the start: the setting is off";
++      return "which system to use is not asked at the start: 'Ask which system when Hades starts' "
++             "is off";
+     case StartQuestion::NOT_FIRST:
+       return "which system to use is not asked again: only Kodi was restarted";
+     case StartQuestion::RESTARTED:
+@@ -299,6 +321,18 @@ std::string Describe(StartQuestion question)
+   }
+ }
+ 
++bool ComesFromRestart(std::optional<int64_t> noted,
++                      std::optional<int64_t> clock,
++                      std::optional<int64_t> awake)
++{
++  if (!noted || !clock || !awake)
++    return true;
++  // (what this system took to stop and the firmware to start it: far less than ten minutes. A clock that went back was
++  // set meanwhile, by another system)
++  const int64_t away = *clock - *awake - *noted;
++  return away >= -60 && away <= 600;
++}
++
+ bool ComesBack(const KeepResult& result)
+ {
+   return result.outcome == KeepResult::Outcome::SET ||
+diff --git a/xbmc/platform/linux/HadesBootState.h b/xbmc/platform/linux/HadesBootState.h
+index c74507468c4d965f8379db21865303d2377fd773..5ad8dddaa47b8d60cad491115a8680e229b17c6f 100644
+--- a/xbmc/platform/linux/HadesBootState.h
++++ b/xbmc/platform/linux/HadesBootState.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -113,6 +115,9 @@ KeepResult ParseKeepResult(std::string_view output, int exitStatus);
+ //! One line for kodi.log: where the restart goes.
+ std::string Describe(const KeepResult& result);
+ 
++//! The same after a shutdown: what the PC starts when it is turned on.
++std::string DescribeShutdown(const KeepResult& result);
++
+ /*!
+  * \brief "Ask which system when Hades starts" (powermanagement.hadesasksystem, off by default): whether this start of
+  *        Kodi asks, and why not when it does not.
+@@ -131,6 +136,18 @@ StartQuestion AskAtStart(bool on, bool first, bool restarted, const BootState& s
+ //! One line for kodi.log: what the start did about the question.
+ std::string Describe(StartQuestion question);
+ 
++/*!
++ * \brief This start of the PC is the one that a restart asked from this system led to, and no other was in between: the
++ *        firmware may have started another system first, and that one ran for a while.
++ *
++ * All in seconds: noted is what the clock of the PC said when the restart was asked, clock what it says now, and awake
++ * how long the kernel has been running. That clock (the RTC) goes on while the PC restarts, and this system never sets
++ * it. What cannot be read counts as a restart, and so does a note without its time, as 3.0 left it.
++ */
++bool ComesFromRestart(std::optional<int64_t> noted,
++                      std::optional<int64_t> clock,
++                      std::optional<int64_t> awake);
++
+ //! "Reboot" comes back to this system, by what the helper answered: the start that follows does not ask.
+ bool ComesBack(const KeepResult& result);
+ 
+diff --git a/xbmc/platform/linux/HadesFirmwareBoot.cpp b/xbmc/platform/linux/HadesFirmwareBoot.cpp
+index ab45963428a022b396bb8810744f04cb439a946f..39f079ff006ff82a56bd18ff63539ca6c41095f9 100644
+--- a/xbmc/platform/linux/HadesFirmwareBoot.cpp
++++ b/xbmc/platform/linux/HadesFirmwareBoot.cpp
+@@ -11,11 +11,14 @@
+ #include "utils/log.h"
+ 
+ #include <atomic>
++#include <charconv>
+ #include <chrono>
++#include <cstdint>
+ #include <cstdio>
+ #include <fstream>
+ #include <iterator>
+ #include <mutex>
++#include <optional>
+ #include <string>
+ 
+ #include <fcntl.h>
+@@ -30,12 +33,17 @@ constexpr const char* STATE_FILE = "/run/hades-bootnext";
+ constexpr const char* HELPER = "/usr/lib/libreelec/hades-bootnext";
+ // (there from the first time that Kodi starts until the PC is turned off or restarted: /run is in memory)
+ constexpr const char* STARTED_FILE = "/run/hades-kodi-started";
+-// (left by a restart that comes back to this system, and used up by the start after it)
++// (left by a restart that comes back to this system, with the time of the clock below, and used up by the start after it)
+ constexpr const char* RESTARTED_FILE = "/storage/.cache/hades-restarted";
++// (the clock of the PC, in seconds, and for how long the kernel has been running)
++constexpr const char* CLOCK_FILE = "/sys/class/rtc/rtc0/since_epoch";
++constexpr const char* AWAKE_FILE = "/proc/uptime";
+ // (fixed commands: nothing in them comes from outside)
+ constexpr const char* SET_WINDOWS = "/bin/sh /usr/lib/libreelec/hades-bootnext windows 2>&1";
+ constexpr const char* KEEP_THIS_START =
+     "/bin/sh /usr/lib/libreelec/hades-bootnext again --keep-chosen 2>&1";
++constexpr const char* KEEP_AFTER_SHUTDOWN =
++    "/bin/sh /usr/lib/libreelec/hades-bootnext again --shut-down 2>&1";
+ 
+ std::mutex g_lock;
+ bool g_read{false};
+@@ -78,6 +86,21 @@ const BootState& State()
+   return g_state;
+ }
+ 
++// The whole number that a file begins with, if any; not through a link.
++std::optional<int64_t> Number(const char* path)
++{
++  const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++  if (fd < 0)
++    return std::nullopt;
++  char text[32];
++  const ssize_t got = read(fd, text, sizeof(text));
++  close(fd);
++  int64_t value;
++  if (got <= 0 || std::from_chars(text, text + got, value).ec != std::errc{})
++    return std::nullopt;
++  return value;
++}
++
+ // Runs one of the fixed commands above, or that of PrepareOtherSystem; what it says goes to output. The exit status, -1
+ // when it is not known, and -2 when the command could not be started.
+ int Run(const char* command, std::string& output)
+@@ -186,26 +209,47 @@ void KeepThisStartForReboot(bool asksAtStart)
+   // (a system that a person has to allow first is a restart that comes back to this one too, and then goes on)
+   if (asksAtStart && ComesBack(result) && !g_leaving)
+   {
+-    const int fd = open(RESTARTED_FILE, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
++    const int fd =
++        open(RESTARTED_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+     if (fd < 0)
+       CLog::Log(LOGINFO, "Hades boot: no note of this restart could be left: the next start asks");
+     else
++    {
++      // (a note without its time is still a note)
++      if (const auto clock = Number(CLOCK_FILE))
++        dprintf(fd, "%lld\n", static_cast<long long>(*clock));
+       close(fd);
++    }
+   }
+ }
+ 
++void KeepThisStartForShutdown()
++{
++  std::string output;
++  const int status = Run(KEEP_AFTER_SHUTDOWN, output);
++  const KeepResult result = ParseKeepResult(output, status == -2 ? 127 : status);
++  CLog::Log(result.outcome == KeepResult::Outcome::FAILED ? LOGWARNING : LOGINFO, "Hades boot: {}",
++            DescribeShutdown(result));
++}
++
+ bool AskAtThisStart(bool on)
+ {
+   // (a file that cannot be made counts as there: the question is left out rather than asked at every start of Kodi)
+   const int fd = open(STARTED_FILE, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+   if (fd >= 0)
+     close(fd);
+-  const bool restarted = unlink(RESTARTED_FILE) == 0;
++  const std::optional<int64_t> noted = Number(RESTARTED_FILE);
++  bool restarted = unlink(RESTARTED_FILE) == 0;
++  if (restarted && !ComesFromRestart(noted, Number(CLOCK_FILE), Number(AWAKE_FILE)))
++  {
++    restarted = false;
++    CLog::Log(LOGINFO, "Hades boot: the last restart asked from this system did not come straight "
++                       "back here: this start counts as any other");
++  }
+   std::lock_guard<std::mutex> lock(g_lock);
+   // (the firmware is looked at only where the answer counts)
+   const StartQuestion question = AskAtStart(on, fd >= 0, restarted, on ? State() : g_state);
+-  if (question != StartQuestion::OFF)
+-    CLog::Log(LOGINFO, "Hades boot: {}", Describe(question));
++  CLog::Log(LOGINFO, "Hades boot: {}", Describe(question));
+   return question == StartQuestion::ASK;
+ }
+ } // namespace KODI::PLATFORM::LINUX::HADESBOOT
+diff --git a/xbmc/platform/linux/HadesFirmwareBoot.h b/xbmc/platform/linux/HadesFirmwareBoot.h
+index 457abf55cd705b274afc4fddcf33b8100add5ce7..89d088174759c872d7e28afe2055a29816914f31 100644
+--- a/xbmc/platform/linux/HadesFirmwareBoot.h
++++ b/xbmc/platform/linux/HadesFirmwareBoot.h
+@@ -69,12 +69,24 @@ bool PrepareOtherSystem(const OtherSystem& system);
+  */
+ void KeepThisStartForReboot(bool asksAtStart = false);
+ 
++/*!
++ * \brief "Start Hades again after a shutdown": the PC starts this system when it is turned on again, once
++ *        (CPowerManager::Powerdown, before the shutdown).
++ *
++ * For a PC whose boot order starts another system, so that the question of AskAtThisStart comes the next time too. As
++ * with "Reboot", BootNext is set to the entry that this start came from, unless there is nothing to write or the next
++ * start was chosen already, and the boot order stays as it is. No note is left: that start asks. Says in kodi.log what
++ * the PC starts then. It never stops the shutdown.
++ */
++void KeepThisStartForShutdown();
++
+ /*!
+  * \brief Whether Kodi, now that its interface is up, asks which system to use ("Ask which system when Hades starts").
+  *
+  * True at most once in each start of the PC, and never after a restart that was asked from this system. A PC that wakes
+  * up from suspend does not start Kodi, so it does not ask either. The note of KeepThisStartForReboot is used up here,
+- * whether the setting is on or not. Says what it decided in kodi.log.
++ * whether the setting is on or not, and one that another system ran after says nothing of this start
++ * (ComesFromRestart). Says what it decided in kodi.log.
+  */
+ bool AskAtThisStart(bool on);
+ } // namespace KODI::PLATFORM::LINUX::HADESBOOT
+diff --git a/xbmc/platform/linux/test/TestHadesBootState.cpp b/xbmc/platform/linux/test/TestHadesBootState.cpp
+index 63aeaf9f8a6ca47f7ceab2dcd24f75c502e27707..4228eac98203d186194a3ed74eae1acd21174696 100644
+--- a/xbmc/platform/linux/test/TestHadesBootState.cpp
++++ b/xbmc/platform/linux/test/TestHadesBootState.cpp
+@@ -146,6 +146,21 @@ TEST(TestHadesBootState, AnswerBeforeReboot)
+   EXPECT_EQ(ParseKeepResult("bootnext=none\nkept=junk\n", 0).outcome, O::FAILED);
+ }
+ 
++TEST(TestHadesBootState, AnswerBeforeShutdown)
++{
++  const auto said = [](const char* answer, int status)
++  { return DescribeShutdown(ParseKeepResult(answer, status)); };
++  EXPECT_NE(said("bootnext=0003\n", 0).find("is this system once more: BootNext=0003"),
++            std::string::npos);
++  EXPECT_NE(said("bootnext=none\n", 0).find("already; nothing written"), std::string::npos);
++  EXPECT_NE(said("bootnext=none\nkept=0000\n", 0).find("chosen already (BootNext=0000)"),
++            std::string::npos);
++  EXPECT_NE(said("error=no-current-entry\n", 1).find("started by BIOS; nothing written"),
++            std::string::npos);
++  EXPECT_NE(said("error=not-written\n", 1).find("could not be set (not-written)"),
++            std::string::npos);
++}
++
+ TEST(TestHadesBootState, OtherSystems)
+ {
+   const BootState s = With({"0004|" + SUM_A + "|yes|SteamOS",
+@@ -280,6 +295,25 @@ TEST(TestHadesBootState, AskAtStart)
+             StartQuestion::NO_OTHER);
+ }
+ 
++TEST(TestHadesBootState, ANoteOfARestartIsOfTheStartAfterIt)
++{
++  constexpr int64_t NOTED = 1798588800;
++  // straight back: 40 s to stop and start, and Kodi 15 s after the kernel, or half an hour
++  EXPECT_TRUE(ComesFromRestart(NOTED, NOTED + 55, 15));
++  EXPECT_TRUE(ComesFromRestart(NOTED, NOTED + 1840, 1800));
++  EXPECT_TRUE(ComesFromRestart(NOTED, NOTED + 615, 15));
++  EXPECT_FALSE(ComesFromRestart(NOTED, NOTED + 616, 15));
++  // another system ran meanwhile, for an evening, or set the clock back an hour
++  EXPECT_FALSE(ComesFromRestart(NOTED, NOTED + 14400, 15));
++  EXPECT_FALSE(ComesFromRestart(NOTED, NOTED - 3000, 15));
++  EXPECT_TRUE(ComesFromRestart(NOTED, NOTED - 45, 15));
++  EXPECT_FALSE(ComesFromRestart(NOTED, NOTED - 46, 15));
++  // what cannot be read says nothing against it
++  EXPECT_TRUE(ComesFromRestart(std::nullopt, NOTED + 14400, 15));
++  EXPECT_TRUE(ComesFromRestart(NOTED, std::nullopt, 15));
++  EXPECT_TRUE(ComesFromRestart(NOTED, NOTED + 14400, std::nullopt));
++}
++
+ TEST(TestHadesBootState, OnlyWhatComesBackLeavesANote)
+ {
+   EXPECT_TRUE(ComesBack(ParseKeepResult("bootnext=0003\n", 0)));
+diff --git a/xbmc/powermanagement/PowerManager.cpp b/xbmc/powermanagement/PowerManager.cpp
+index abc416261727b8764fafecc0719b5a6473d0adc2..c9d6fd558996ba306e822e52a57c2071ddc732e6 100644
+--- a/xbmc/powermanagement/PowerManager.cpp
++++ b/xbmc/powermanagement/PowerManager.cpp
+@@ -122,6 +122,14 @@ void CPowerManager::SetDefaults()
+ 
+ bool CPowerManager::Powerdown()
+ {
++#if defined(TARGET_LINUX)
++  // Hades: "Start Hades again after a shutdown", for the question of which system to use: BootNext, for one start; see
++  // HadesFirmwareBoot.h
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (settings->GetBool(CSettings::SETTING_POWERMANAGEMENT_HADESASKSYSTEM) &&
++      settings->GetBool(CSettings::SETTING_POWERMANAGEMENT_HADESSTARTAGAIN) && CanPowerdown())
++    KODI::PLATFORM::LINUX::HADESBOOT::KeepThisStartForShutdown();
++#endif
+   if (CanPowerdown() && m_instance->Powerdown())
+   {
+     CGUIDialogBusyNoCancel* dialog =
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index dfdcde77adc44afe1e1f4ae8c850e13549009d84..99e30de1a45e6cf1488af792875c21aaef479caf 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -569,6 +569,8 @@ constexpr std::string_view HADES_RESET[] = {
+     "network.hadesminimaluseragent",
+     // System > Power saving, and Services > Control (3.0)
+     "powermanagement.hadesasksystem",
++    "powermanagement.hadeswaitforsystem",
++    "powermanagement.hadesstartagain",
+     "services.hadesweb",
+     // Media > Pictures
+     "pictures.hadesmotionphotos",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 1b3ac69f4a424871a126e6266322c3ef26c46bdd..119160f0eb496ef2116e5e560025d04677645dd9 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -953,6 +953,10 @@ public:
+   static constexpr auto SETTING_POWERMANAGEMENT_WAITFORNETWORK = "powermanagement.waitfornetwork";
+   static constexpr auto SETTING_POWERMANAGEMENT_RESTARTPLAYER = "powermanagement.restartplayer";
+   static constexpr auto SETTING_POWERMANAGEMENT_HADESASKSYSTEM = "powermanagement.hadesasksystem";
++  static constexpr auto SETTING_POWERMANAGEMENT_HADESWAITFORSYSTEM =
++      "powermanagement.hadeswaitforsystem";
++  static constexpr auto SETTING_POWERMANAGEMENT_HADESSTARTAGAIN =
++      "powermanagement.hadesstartagain";
+   static constexpr auto SETTING_DEBUG_SHOWLOGINFO = "debug.showloginfo";
+   static constexpr auto SETTING_DEBUG_EXTRALOGGING = "debug.extralogging";
+   static constexpr auto SETTING_DEBUG_SETEXTRALOGLEVEL = "debug.setextraloglevel";

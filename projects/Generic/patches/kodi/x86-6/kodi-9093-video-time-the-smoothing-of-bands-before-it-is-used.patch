@@ -1,0 +1,1104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:47:49 +0000
+Subject: [PATCH] Video: time the smoothing of bands before it is used
+
+What the smoothing of bands in 8-bit SDR videos costs was measured only
+once it was on, so on a slow GPU each 4K video skipped pictures for its
+first four seconds. Now strips of the picture are smoothed only to time
+them, and the video is smoothed once the whole picture fits in its time.
+The answer is kept, so the next video begins with it. The smoothed
+picture is the same. Reported by Fin745 in issue 93.
+---
+ system/settings/settings.xml                  |  16 +
+ tools/dvbridge/dvbridge_gl_deband.c           |  90 +++--
+ tools/dvbridge/dvbridge_gl_deband.h           |  17 +-
+ .../VideoPlayer/VideoRenderers/BandsTrial.h   | 308 ++++++++++++++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 171 +++++++++-
+ .../VideoRenderers/LinuxRendererGLES.h        |  26 +-
+ .../VideoRenderers/PictureExtras.h            |  11 +-
+ .../VideoRenderers/PictureExtrasGLES.cpp      |  21 ++
+ .../VideoRenderers/PictureExtrasGLES.h        |  13 +
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/Settings.h                      |   3 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  17 +
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   8 +
+ 13 files changed, 662 insertions(+), 40 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/BandsTrial.h
+
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index dc9e5de22090e101219b0546c0c91b8db3044402..7553b3ae30352374f5119695f0cad275512ebb78 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6189,6 +6189,22 @@
+         </constraints>
+         <control type="edit" format="string" />
+       </setting>
++      <!-- Hades: the videos that each GPU has the time to smooth the bands of, kept (see CBandsMemory) -->
++      <setting id="videoscreen.hadesbandsfit" type="string">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <visible>false</visible>
++        <level>4</level>
++        <default></default>
++        <constraints>
++          <allowempty>true</allowempty>
++        </constraints>
++        <control type="edit" format="string" />
++      </setting>
+       <!-- Hades: the measured display latency, kept (see CLatencyMemory) -->
+       <setting id="videoscreen.hadeslatency" type="string">
+         <requirement>
+diff --git a/tools/dvbridge/dvbridge_gl_deband.c b/tools/dvbridge/dvbridge_gl_deband.c
+index b47ad45d9a4cbdd4e16fa6736903847a4d36875d..42ae966ff36cfedb6f5da2a33ef708c6334d3645 100644
+--- a/tools/dvbridge/dvbridge_gl_deband.c
++++ b/tools/dvbridge/dvbridge_gl_deband.c
+@@ -26,10 +26,11 @@ static const char DEBAND_VERTEX[] = "#version 300 es\n"
+ /* Two channels at once (CbCr; a plane of one has the same value in both), in codes of 255. pick: which channels of the
+  * texture they are. limits: the last column and row. reach: the four distances looked at, in samples of the plane
+  * (those of chroma half of those of luma: the same place in the picture).
++ * ALL: every lookup is made for every sample, whatever the picture is: the most that the pass can cost. It is only
++ * timed (dvbridge_gl_deband_try()): past a place where the pass would stop, it draws other random numbers.
+  * The value written is a quarter of a step of 16 bits above the one meant, which an output that cuts off its values
+  * and one that rounds them both take for that one. */
+ static const char DEBAND_FRAGMENT[] =
+-    "#version 300 es\n"
+     "precision highp float;\n"
+     "precision highp int;\n"
+     "uniform highp sampler2D plane;\n"
+@@ -59,12 +60,12 @@ static const char DEBAND_FRAGMENT[] =
+     "    vec2 d = abs(at(p + AROUND[k]) - v);\n"
+     "    same += vec2(lessThan(d, vec2(SAME)));\n"
+     "    near *= vec2(lessThan(d, vec2(STEP)));\n"
+-    "    if (near.x + near.y == 0.0)\n" /* (most of a picture ends here, with one or two lookups) */
++    "    if (!ALL && near.x + near.y == 0.0)\n" /* (most of a picture ends here, with one or two lookups) */
+     "      break;\n"
+     "  }\n"
+     "  vec2 plateau = clamp((same - 7.0) / 3.0, 0.0, 1.0) * near;\n"
+     "  vec2 r = v;\n"
+-    "  if (plateau.x > 0.0 || plateau.y > 0.0) {\n"
++    "  if (ALL || plateau.x > 0.0 || plateau.y > 0.0) {\n"
+     "    uint s = uint(p.x) * 1973u + uint(p.y) * 9277u;\n"
+     "    float turn = next(s) * 0.7853982;\n"
+     "    vec2 sum = vec2(0.0), count = vec2(0.0);\n"
+@@ -75,7 +76,7 @@ static const char DEBAND_FRAGMENT[] =
+     "        ivec2 o = ivec2(round(u * reach[d] * (0.75 + 0.5 * next(s))));\n"
+     "        vec2 x = at(p + o) - v, y = at(p - o) - v;\n"
+     "        going *= vec2(lessThanEqual(max(abs(x), abs(y)), vec2(STEP)));\n"
+-    "        if (going.x + going.y == 0.0)\n"
++    "        if (!ALL && going.x + going.y == 0.0)\n"
+     "          break;\n"
+     "        sum += (x + y) * going;\n"
+     "        count += 2.0 * going;\n"
+@@ -86,14 +87,18 @@ static const char DEBAND_FRAGMENT[] =
+     "  color = vec4((floor(r * 257.0 + 0.5) + 0.25) / 65535.0, 0.0, 1.0);\n"
+     "}\n";
+ 
++/* by whether every lookup is made */
++static const char *const DEBAND_HEAD[2] = {"#version 300 es\n#define ALL false\n", "#version 300 es\n#define ALL true\n"};
++
+ static const float REACH[4] = {2.7f, 6.4f, 14.5f, 32.0f};
+ 
+-static GLuint shader(GLenum type, const char *source)
++static GLuint shader(GLenum type, const char *head, const char *body)
+ {
+     GLuint s = glCreateShader(type);
+     if (!s)
+         return 0;
+-    glShaderSource(s, 1, &source, NULL);
++    const char *const source[2] = {head, body};
++    glShaderSource(s, 2, source, NULL);
+     glCompileShader(s);
+     GLint ok = GL_FALSE;
+     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+@@ -107,12 +112,12 @@ static GLuint shader(GLenum type, const char *source)
+     return s;
+ }
+ 
+-static bool make_program(struct dvbridge_gl_deband *d)
++static bool make_program(struct dvbridge_gl_deband_program *d, bool all)
+ {
+     if (d->program)
+         return true;
+-    GLuint vs = shader(GL_VERTEX_SHADER, DEBAND_VERTEX);
+-    GLuint fs = shader(GL_FRAGMENT_SHADER, DEBAND_FRAGMENT);
++    GLuint vs = shader(GL_VERTEX_SHADER, "", DEBAND_VERTEX);
++    GLuint fs = shader(GL_FRAGMENT_SHADER, DEBAND_HEAD[all], DEBAND_FRAGMENT);
+     GLuint p = vs && fs ? glCreateProgram() : 0;
+     GLint ok = GL_FALSE;
+     if (p) {
+@@ -135,10 +140,16 @@ static bool make_program(struct dvbridge_gl_deband *d)
+     d->pick = glGetUniformLocation(p, "pick");
+     d->limits = glGetUniformLocation(p, "limits");
+     d->reach = glGetUniformLocation(p, "reach");
+-    glGenVertexArrays(1, &d->vao);
+-    glGenFramebuffers(1, &d->framebuffer);
+-    return d->plane >= 0 && d->pick >= 0 && d->limits >= 0 && d->reach >= 0 && d->vao && d->framebuffer &&
+-           glGetError() == GL_NO_ERROR;
++    return d->plane >= 0 && d->pick >= 0 && d->limits >= 0 && d->reach >= 0 && glGetError() == GL_NO_ERROR;
++}
++
++static bool make_objects(struct dvbridge_gl_deband *d)
++{
++    if (!d->vao)
++        glGenVertexArrays(1, &d->vao);
++    if (!d->framebuffer)
++        glGenFramebuffers(1, &d->framebuffer);
++    return d->vao && d->framebuffer && glGetError() == GL_NO_ERROR;
+ }
+ 
+ /* A texture of a plane, made again where its size or its reading changes. Kodi's shaders take the luma, and Cb, in the
+@@ -169,12 +180,11 @@ static bool make_texture(struct dvbridge_gl_deband *d, int i, int width, int hei
+     return glGetError() == GL_NO_ERROR;
+ }
+ 
+-bool dvbridge_gl_deband_draw(struct dvbridge_gl_deband *d, int width, int height,
+-                             const struct dvbridge_gl_plane in[3], bool planar, bool cr_alpha,
+-                             struct dvbridge_gl_plane out[3])
++/* The whole picture (parts 0), or count of its parts from one of them down, with every lookup made */
++static bool draw(struct dvbridge_gl_deband *d, int width, int height, const struct dvbridge_gl_plane in[3],
++                 bool planar, bool cr_alpha, unsigned parts, unsigned part, unsigned count,
++                 struct dvbridge_gl_plane out[3])
+ {
+-    if (!out)
+-        return false;
+     memset(out, 0, 3 * sizeof(*out));
+     if (!d || d->failed || !in || width <= 0 || height <= 0)
+         return false;
+@@ -194,15 +204,19 @@ bool dvbridge_gl_deband_draw(struct dvbridge_gl_deband *d, int width, int height
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     glActiveTexture(GL_TEXTURE0);
+     glBindSampler(0, 0);
+-    bool ok = make_program(d);
++    /* (tried first, the program that draws the pictures is made with it: none is held up later by the compiler) */
++    bool ok = make_objects(d) && make_program(&d->programs[0], false) && (!parts || make_program(&d->programs[1], true));
++    const struct dvbridge_gl_deband_program *const use = &d->programs[parts ? 1 : 0];
+     for (int i = 0; ok && i < planes; ++i)
+         ok = make_texture(d, i, in[i].width, in[i].height, !planar && i ? 2 : 1, cr_alpha);
+     d->cr_alpha = cr_alpha;
+     if (ok) {
+-        glUseProgram(d->program);
++        glUseProgram(use->program);
+         glBindVertexArray(d->vao);
+         glBindFramebuffer(GL_FRAMEBUFFER, d->framebuffer);
+-        glUniform1i(d->plane, 0);
++        glUniform1i(use->plane, 0);
++        if (parts)
++            glEnable(GL_SCISSOR_TEST);
+     }
+     for (int i = 0; ok && i < planes; ++i) {
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d->textures[i], 0);
+@@ -214,11 +228,16 @@ bool dvbridge_gl_deband_draw(struct dvbridge_gl_deband *d, int width, int height
+         /* (Cr alone in the alpha of its plane: twice, as the luma and Cb in their red) */
+         const int first = planar && i == 2 && cr_alpha ? 3 : 0;
+         const int second = planar || !i ? first : cr_alpha ? 3 : 1;
+-        glUniform2i(d->pick, first, second);
+-        glUniform2i(d->limits, in[i].width - 1, in[i].height - 1);
+-        const float part = i ? 0.5f : 1.0f;
+-        glUniform4f(d->reach, REACH[0] * part, REACH[1] * part, REACH[2] * part, REACH[3] * part);
++        glUniform2i(use->pick, first, second);
++        glUniform2i(use->limits, in[i].width - 1, in[i].height - 1);
++        const float scale = i ? 0.5f : 1.0f;
++        glUniform4f(use->reach, REACH[0] * scale, REACH[1] * scale, REACH[2] * scale, REACH[3] * scale);
+         glViewport(0, 0, in[i].width, in[i].height);
++        if (parts) {
++            const int from = (int)((long long)in[i].height * part / parts);
++            const int to = (int)((long long)in[i].height * (part + count) / parts);
++            glScissor(0, from, in[i].width, to - from);
++        }
+         glDrawArrays(GL_TRIANGLES, 0, 3);
+         out[i] = (struct dvbridge_gl_plane){d->textures[i], in[i].width, in[i].height};
+     }
+@@ -236,6 +255,22 @@ bool dvbridge_gl_deband_draw(struct dvbridge_gl_deband *d, int width, int height
+     return ok;
+ }
+ 
++bool dvbridge_gl_deband_draw(struct dvbridge_gl_deband *d, int width, int height,
++                             const struct dvbridge_gl_plane in[3], bool planar, bool cr_alpha,
++                             struct dvbridge_gl_plane out[3])
++{
++    return out && draw(d, width, height, in, planar, cr_alpha, 0, 0, 0, out);
++}
++
++bool dvbridge_gl_deband_try(struct dvbridge_gl_deband *d, int width, int height,
++                            const struct dvbridge_gl_plane in[3], bool planar, bool cr_alpha, unsigned parts,
++                            unsigned part, unsigned count)
++{
++    struct dvbridge_gl_plane out[3];
++    return parts && part < parts && count && count <= parts - part &&
++           draw(d, width, height, in, planar, cr_alpha, parts, part, count, out);
++}
++
+ void dvbridge_gl_deband_free(struct dvbridge_gl_deband *d)
+ {
+     if (!d)
+@@ -243,8 +278,9 @@ void dvbridge_gl_deband_free(struct dvbridge_gl_deband *d)
+     for (int i = 0; i < 3; ++i)
+         if (d->textures[i])
+             glDeleteTextures(1, &d->textures[i]);
+-    if (d->program)
+-        glDeleteProgram(d->program);
++    for (int i = 0; i < 2; ++i)
++        if (d->programs[i].program)
++            glDeleteProgram(d->programs[i].program);
+     if (d->vao)
+         glDeleteVertexArrays(1, &d->vao);
+     if (d->framebuffer)
+diff --git a/tools/dvbridge/dvbridge_gl_deband.h b/tools/dvbridge/dvbridge_gl_deband.h
+index 9448d806d5e809935f000d3bee8f1ea3b47daca1..9f0f8b22d12a540d9dd917c54601c1b7deee9760 100644
+--- a/tools/dvbridge/dvbridge_gl_deband.h
++++ b/tools/dvbridge/dvbridge_gl_deband.h
+@@ -23,10 +23,15 @@
+ #include "dvbridge_gl_frame.h"
+ #include <stdbool.h>
+ 
++struct dvbridge_gl_deband_program {
++    unsigned program;
++    int plane, pick, limits, reach;
++};
++
+ /* zero it before the first use */
+ struct dvbridge_gl_deband {
+-    unsigned program, vao, framebuffer;
+-    int plane, pick, limits, reach;
++    struct dvbridge_gl_deband_program programs[2]; /* the one that draws, and the one of dvbridge_gl_deband_try() */
++    unsigned vao, framebuffer;
+     bool failed;       /* the GPU did not take the pass: it is not tried again */
+     unsigned textures[3];
+     int widths[3], heights[3], components[3];
+@@ -42,6 +47,14 @@ bool dvbridge_gl_deband_draw(struct dvbridge_gl_deband *deband, int width, int h
+                              const struct dvbridge_gl_plane in[3], bool planar, bool cr_alpha,
+                              struct dvbridge_gl_plane out[3]);
+ 
++/* What the pass costs at most, for whoever times it before it is used: count of the parts of the picture from part
++ * on, a strip across it, drawn as dvbridge_gl_deband_draw() would draw a picture that is a plateau everywhere. A sky
++ * costs many times what grain costs: the time of the picture in hand says nothing of the next scene. Nothing is given
++ * back; false as there. The next picture that is drawn is drawn whole. */
++bool dvbridge_gl_deband_try(struct dvbridge_gl_deband *deband, int width, int height,
++                            const struct dvbridge_gl_plane in[3], bool planar, bool cr_alpha, unsigned parts,
++                            unsigned part, unsigned count);
++
+ /* Everything of the pass deleted, and *deband zeroed (current GL context required). */
+ void dvbridge_gl_deband_free(struct dvbridge_gl_deband *deband);
+ #endif
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BandsTrial.h b/xbmc/cores/VideoPlayer/VideoRenderers/BandsTrial.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7d2f582b6db310eac7172ed331f6728bcde63cf
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BandsTrial.h
+@@ -0,0 +1,308 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/VideoRenderers/ChromaStepDown.h"
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <vector>
++
++/*!
++ * \file
++ * \brief Hades: whether a GPU has the time to smooth the bands of a video, found without a picture being late for it,
++ *        and what is kept of that for the next video.
++ *
++ * Nothing of GL, of the settings or of the window system is here: the host tests build it alone
++ * (tools/regress/kodi-host, extras).
++ */
++namespace KODI::PICTURE_EXTRAS
++{
++
++/*!
++ * \brief The smoothing tried on a GPU that is not known to have the time for it
++ *
++ * Nobody asks for the smoothing by hand, so it must never cost a picture. Measured only once it was on, it did: on a
++ * UHD Graphics 770, which takes 20 ms for a 4K picture and 30 ms more to smooth it, every 4K video skipped pictures for
++ * its first four seconds, until CMeter had seen enough of them. Now the pictures go without it while a strip of each is
++ * smoothed for its time alone, at the most that any picture can cost (dvbridge_gl_deband_try()). The strip is one of
++ * PARTS of the picture at first, and grows, twofold at most, as long as the pictures and the larger strip take no more
++ * than FULL of a refresh by what was just measured. Where it comes to be the whole picture, and that is under the mark
++ * that CMeter takes the smoothing back at, the video is smoothed from then on.
++ *
++ * It grows up to FULL, and not to that mark, for the clock of the GPU: an Intel one raises it over 85 % of load, not
++ * before (the same picture takes 22.9 ms there at 30 Hz and 14.4 ms at 60 Hz), and what it can do is only seen then. A
++ * strip that cannot grow is tried once more before that is believed.
++ */
++class CBandsTrial
++{
++public:
++  //! of the picture, that a strip is one or more of (fewer are too coarse to load the GPU to where its clock rises)
++  static constexpr unsigned int PARTS = 64;
++  static constexpr unsigned int SKIP =
++      24; //!< pictures left out at the start (shaders are built, the clock rises)
++  static constexpr unsigned int PICTURES = 8; //!< the last times of whole pictures that count
++  static constexpr unsigned int LEAVE = 2; //!< strips of each size that are left out
++  static constexpr unsigned int EACH = 6; //!< ... and that count
++  static constexpr unsigned int WINDOWS =
++      20; //!< sizes measured at most: one that comes and goes is not steady
++  static constexpr double LOADED = CHROMA::CStepDown::LOADED;
++  static constexpr double FULL = 0.9; //!< of a refresh: what a picture and its strip take at most
++
++  enum class State
++  {
++    NONE, //!< nothing was asked
++    TRYING,
++    FITS,
++    TOO_SLOW,
++  };
++
++  void Start()
++  {
++    *this = {};
++    m_state = State::TRYING;
++  }
++  //! Known already
++  void Known(bool fits)
++  {
++    *this = {};
++    m_state = fits ? State::FITS : State::TOO_SLOW;
++  }
++
++  State Now() const { return m_state; }
++  //! The strip to time beside the next picture is so many of its PARTS; 0: none
++  unsigned int Size() const { return m_state == State::TRYING && m_begun ? m_size : 0; }
++
++  /*!
++   * \brief The GPU time of a picture that went without the smoothing
++   * \return the trial ended with it
++   */
++  bool Picture(double ms, double periodMs)
++  {
++    if (m_state != State::TRYING || !Valid(ms, periodMs))
++      return false;
++    if (m_skip > 0)
++    {
++      --m_skip;
++      return false;
++    }
++    m_pictures[m_next] = ms;
++    m_next = (m_next + 1) % PICTURES;
++    if (m_begun || m_next != 0)
++      return false;
++    // (no strip is drawn beside pictures that have no time to spare by themselves)
++    m_begun = Base() <= LOADED * periodMs;
++    return Judge(!m_begun);
++  }
++
++  /*!
++   * \brief The GPU time of a strip
++   * \param size Size() when it was drawn
++   * \return the trial ended with it
++   */
++  bool Strip(unsigned int size, double ms, double periodMs)
++  {
++    if (size == 0 || size != Size() || !Valid(ms, periodMs))
++      return false;
++    if (m_left < LEAVE)
++    {
++      ++m_left;
++      return false;
++    }
++    m_strips[m_count++] = ms;
++    if (m_count < EACH)
++      return false;
++    m_partMs = AllButOne(m_strips) / size;
++    m_left = m_count = 0;
++    ++m_windows;
++    if (size == PARTS && Base() + WholeMs() <= LOADED * periodMs)
++    {
++      m_state = State::FITS;
++      return true;
++    }
++    // (the parts that there is time for, by their time now)
++    const double room = FULL * periodMs - Base();
++    const unsigned int most = room >= m_partMs * PARTS ? PARTS
++                              : room > 0               ? static_cast<unsigned int>(room / m_partMs)
++                                                       : 0;
++    m_size = std::clamp(most, 1u, std::min(2 * size, PARTS));
++    if (m_windows == WINDOWS)
++      m_overs = 1;
++    return Judge(m_size <= size || m_windows == WINDOWS);
++  }
++
++  //! What a picture takes without it, and what smoothing a whole one takes at most, as far as the trial went (0: it
++  //! did not get to it)
++  double PictureMs() const { return Base(); }
++  double WholeMs() const { return m_partMs * PARTS; }
++
++private:
++  static bool Valid(double ms, double periodMs)
++  {
++    return ms >= 0 && periodMs > 0 && std::isfinite(ms) && std::isfinite(periodMs);
++  }
++  //! The longest of them but one: a single spike is of something else
++  template<size_t N>
++  static double AllButOne(std::array<double, N> times)
++  {
++    std::nth_element(times.begin(), times.end() - 2, times.end());
++    return times[N - 2];
++  }
++  double Base() const { return AllButOne(m_pictures); }
++  bool Judge(bool over)
++  {
++    m_overs = over ? m_overs + 1 : 0;
++    if (m_overs < 2)
++      return false;
++    m_state = State::TOO_SLOW;
++    return true;
++  }
++
++  State m_state = State::NONE;
++  unsigned int m_size = 1;
++  unsigned int m_windows = 0;
++  unsigned int m_skip = SKIP;
++  unsigned int m_next = 0;
++  unsigned int m_left = 0;
++  unsigned int m_count = 0;
++  unsigned int m_overs = 0;
++  bool m_begun = false;
++  double m_partMs = 0; //!< of one of the PARTS
++  std::array<double, PICTURES> m_pictures{};
++  std::array<double, EACH> m_strips{};
++};
++
++//! What the time that a video leaves for the smoothing depends on
++struct BandsCase
++{
++  //! How its pictures are drawn
++  enum Way
++  {
++    ONE_PASS,
++    TWO_PASSES,
++    UPSCALER,
++  };
++
++  int way = ONE_PASS;
++  int output = 0; //!< pixels of the window that the picture covers
++  int source = 0; //!< pixels of the picture
++  int hz = 0; //!< the refresh rate, to the whole one (23.976 is 24)
++
++  bool operator==(const BandsCase&) const = default;
++  //! No less to do, or no more time for it, than the other
++  bool AtLeast(const BandsCase& other) const
++  {
++    return way == other.way && output >= other.output && source >= other.source && hz >= other.hz;
++  }
++};
++
++/*!
++ * \brief What was found with each GPU, driver and build (DVPathKey()), kept in one text: "<key>:<way>:<output>:
++ *        <source>:<hz>:<+ or ->" for each, the last one first, ENTRIES at most, a space between them
++ *
++ * A case that fits says so of any with less to do; one that does not (CMeter took the smoothing back), of any with
++ * more. What is found drops what it contradicts. Parts of the text that are not well formed are left out.
++ */
++class CBandsMemory
++{
++public:
++  static constexpr size_t ENTRIES = 24;
++
++  //! What is known of a case; nothing: it is to be tried
++  static std::optional<bool> Get(const std::string& all, uint64_t key, const BandsCase& now)
++  {
++    for (const Entry& entry : Read(all))
++      if (entry.key == key && (entry.fits ? entry.found.AtLeast(now) : now.AtLeast(entry.found)))
++        return entry.fits;
++    return std::nullopt;
++  }
++
++  static std::string Put(const std::string& all, uint64_t key, const BandsCase& now, bool fits)
++  {
++    std::vector<Entry> kept{{key, now, fits}};
++    for (const Entry& entry : Read(all))
++      // (what the new one says as well, and what it says otherwise)
++      if (entry.key != key || !(fits ? now.AtLeast(entry.found) : entry.found.AtLeast(now)))
++        kept.push_back(entry);
++    return Write(kept);
++  }
++
++  //! Without what is known with that key
++  static std::string Forget(const std::string& all, uint64_t key)
++  {
++    std::vector<Entry> kept = Read(all);
++    std::erase_if(kept, [key](const Entry& entry) { return entry.key == key; });
++    return Write(kept);
++  }
++
++private:
++  struct Entry
++  {
++    uint64_t key;
++    BandsCase found;
++    bool fits;
++  };
++
++  template<typename T>
++  static bool Number(std::string_view& text, T& value, int base)
++  {
++    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, base);
++    if (error != std::errc() || end == text.data() + text.size() || *end != ':')
++      return false;
++    text.remove_prefix(static_cast<size_t>(end - text.data()) + 1);
++    return true;
++  }
++
++  static std::vector<Entry> Read(std::string_view all)
++  {
++    std::vector<Entry> entries;
++    while (!all.empty() && entries.size() < ENTRIES)
++    {
++      const size_t end = std::min(all.find(' '), all.size());
++      std::string_view text = all.substr(0, end);
++      all.remove_prefix(std::min(end + 1, all.size()));
++      Entry entry{};
++      BandsCase& found = entry.found;
++      if (!Number(text, entry.key, 16) || !Number(text, found.way, 10) ||
++          !Number(text, found.output, 10) || !Number(text, found.source, 10) ||
++          !Number(text, found.hz, 10) || (text != "+" && text != "-") ||
++          found.way < BandsCase::ONE_PASS || found.way > BandsCase::UPSCALER || found.output <= 0 ||
++          found.source <= 0 || found.hz <= 0)
++        continue;
++      entry.fits = text == "+";
++      entries.push_back(entry);
++    }
++    return entries;
++  }
++
++  static std::string Write(const std::vector<Entry>& entries)
++  {
++    std::string all;
++    for (size_t n = 0; n < std::min(entries.size(), ENTRIES); ++n)
++    {
++      const Entry& entry = entries[n];
++      char key[17];
++      const auto end = std::to_chars(key, key + 16, entry.key, 16).ptr;
++      all += (n ? " " : "") + std::string(key, end) + ':' + std::to_string(entry.found.way) + ':' +
++             std::to_string(entry.found.output) + ':' + std::to_string(entry.found.source) + ':' +
++             std::to_string(entry.found.hz) + (entry.fits ? ":+" : ":-");
++    }
++    return all;
++  }
++};
++
++} // namespace KODI::PICTURE_EXTRAS
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 95a47397f0394c721d9fe758adddcbe10238ad6a..25bfe5cadc99b19b3e61f591c5d69df05b82d385 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -427,6 +427,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   m_chroma.WantEdges(ChromaEdgesAsked(DVBRIDGE::VideoNumber()) && !m_chromaEdgesFailed);
+   m_extras.Start(ChromaMeasure());
+   m_bandsWhy.reset();
++  m_bandsCase.reset();
+   if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+           CServiceBroker::GetWinSystem()))
+     window->PictureExtrasStart();
+@@ -2358,6 +2359,28 @@ void CLinuxRendererGLES::ExtrasTake(int index, bool field)
+     facts.deep = !eight;
+     facts.dither = eight && (upscaled || LutDitherTexture());
+   }
++  // (whether this GPU has the time for it; one that was taken back is not smoothed in the next video either)
++  if (PE::Decide(facts) == PE::BandsWhy::USE)
++  {
++    const auto fits = BandsFit(upscaled);
++    facts.trying = fits == PE::CBandsTrial::State::TRYING;
++    facts.slow = fits == PE::CBandsTrial::State::TOO_SLOW;
++  }
++  else if (facts.slow && m_bandsCase)
++  {
++    if (m_bandsTrial.Now() == PE::CBandsTrial::State::FITS)
++      BandsRemember(false);
++    m_bandsCase.reset();
++  }
++  // (turned off in the settings, what was found is forgotten: turned on again, it is tried again)
++  if (facts.setting == 0 && m_bandsWhy != PE::BandsWhy::OFF && window &&
++      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDEBAND) == 0)
++  {
++    const std::string kept = settings->GetString(CSettings::SETTING_VIDEOSCREEN_HADESBANDSFIT);
++    if (const std::string left = PE::CBandsMemory::Forget(kept, window->GpuBuildKey()); left != kept)
++      settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESBANDSFIT, left);
++    m_bandsCase.reset();
++  }
+   const PE::BandsWhy why = PE::Decide(facts);
+   const bool bands = why == PE::BandsWhy::USE;
+ 
+@@ -2447,21 +2470,132 @@ void CLinuxRendererGLES::ExtrasTake(int index, bool field)
+   window->PictureExtrasTold(info);
+ }
+ 
++KODI::PICTURE_EXTRAS::CBandsTrial::State CLinuxRendererGLES::BandsFit(bool upscaled)
++{
++  namespace PE = KODI::PICTURE_EXTRAS;
++  const auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const RESOLUTION_INFO screen = context.GetResInfo();
++  const auto covered = [](float size, int of)
++  { return static_cast<int>(std::clamp(std::lround(size), 1L, static_cast<long>(std::max(of, 1)))); };
++  PE::BandsCase now;
++  now.way = upscaled                           ? PE::BandsCase::UPSCALER
++            : m_renderQuality == RQ_MULTIPASS ? PE::BandsCase::TWO_PASSES
++                                              : PE::BandsCase::ONE_PASS;
++  now.output = covered(m_destRect.Width(), screen.iScreenWidth) * covered(m_destRect.Height(), screen.iScreenHeight);
++  now.source = static_cast<int>(m_sourceWidth * m_sourceHeight);
++  now.hz = std::max(static_cast<int>(std::lround(context.GetFPS())), 1);
++  if (m_bandsCase == now)
++    return m_bandsTrial.Now();
++  // (nothing more to do than what fits already, or no less than what does not: a zoom, a window made smaller)
++  if (m_bandsCase && ((m_bandsTrial.Now() == PE::CBandsTrial::State::FITS && m_bandsCase->AtLeast(now)) ||
++                      (m_bandsTrial.Now() == PE::CBandsTrial::State::TOO_SLOW && now.AtLeast(*m_bandsCase))))
++    return m_bandsTrial.Now();
++  m_bandsCase = now;
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  const std::optional<bool> known =
++      window ? PE::CBandsMemory::Get(settings->GetString(CSettings::SETTING_VIDEOSCREEN_HADESBANDSFIT),
++                                     window->GpuBuildKey(), now)
++             : std::nullopt;
++  // (a GPU without a timer cannot be tried: smoothed, and taken back where its pictures miss their refreshes)
++  if (known || m_extras.HowMeasured() != PE::CMeter::Measure::GPU_TIME)
++    m_bandsTrial.Known(known.value_or(true));
++  else
++    m_bandsTrial.Start();
++  return m_bandsTrial.Now();
++}
++
++void CLinuxRendererGLES::BandsRemember(bool fits) const
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  if (!window || !m_bandsCase)
++    return;
++  const std::string before = settings->GetString(CSettings::SETTING_VIDEOSCREEN_HADESBANDSFIT);
++  const std::string after =
++      KODI::PICTURE_EXTRAS::CBandsMemory::Put(before, window->GpuBuildKey(), *m_bandsCase, fits);
++  // written with the other settings when Kodi stops
++  if (after != before)
++    settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESBANDSFIT, after);
++}
++
++void CLinuxRendererGLES::BandsTried()
++{
++  const bool fits = m_bandsTrial.Now() == KODI::PICTURE_EXTRAS::CBandsTrial::State::FITS;
++  const float fps = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
++  const std::string whole =
++      m_bandsTrial.WholeMs() > 0 ? StringUtils::Format("{:.1f} ms more to smooth a whole one", m_bandsTrial.WholeMs())
++                                 : "no strip of it was tried";
++  CLog::Log(LOGINFO,
++            "Bands: tried on this GPU without a picture waiting for it: {} (a picture takes {:.1f} ms of GPU time, {}, "
++            "for a refresh of {:.1f} ms)",
++            fits ? "it has the time to smooth them" : "it has not the time to smooth them in this video",
++            m_bandsTrial.PictureMs(), whole, fps > 0 ? 1000.0 / static_cast<double>(fps) : 0.0);
++  // (that it has not is found again with each video, for nothing: a clock that was low may have said so)
++  if (fits)
++    BandsRemember(true);
++}
++
++void CLinuxRendererGLES::BandsTry(int index)
++{
++  namespace PE = KODI::PICTURE_EXTRAS;
++  const uint64_t picture = m_buffers[index].repeatSerial;
++  if (m_bandsWhy != PE::BandsWhy::TRYING || !m_extrasIn || m_currentField != FIELD_FULL || !m_bandsCase ||
++      picture == m_bandsBeside)
++    return;
++  m_bandsBeside = picture;
++  if (m_bandsCase->way == PE::BandsCase::UPSCALER)
++  {
++    // (its pictures are timed by the window system; the strips, here)
++    ChromaTimerCollect();
++    if (const auto* window =
++            dynamic_cast<const KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
++    {
++      const auto [times, ms] = window->UpscaledLast();
++      const float fps = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
++      if (times != m_bandsUpscales && fps > 0 && m_bandsTrial.Picture(ms, 1000.0 / static_cast<double>(fps)))
++        BandsTried();
++      m_bandsUpscales = times;
++    }
++  }
++  const unsigned int size = m_bandsTrial.Size();
++  constexpr unsigned int PARTS = PE::CBandsTrial::PARTS;
++  HADES_SCOPES::InputSource in;
++  std::array<PE::CExtrasGLES::Plane, 3> from{};
++  if (size == 0 || !BandsPlanes(index, in, from))
++    return;
++  if (!m_extrasGl)
++    m_extrasGl = std::make_unique<PE::CExtrasGLES>();
++  ChromaTimerMark(true, 0, size);
++  m_extrasGl->Try(static_cast<int>(m_sourceWidth), static_cast<int>(m_sourceHeight), from, in.planar, in.crAlpha, PARTS,
++                  static_cast<unsigned int>(picture % (PARTS - size + 1)), size);
++  ChromaTimerMark(false);
++}
++
++bool CLinuxRendererGLES::BandsPlanes(int index,
++                                     HADES_SCOPES::InputSource& in,
++                                     std::array<KODI::PICTURE_EXTRAS::CExtrasGLES::Plane, 3>& from) const
++{
++  const CYuvPlane* planes = m_buffers[index].fields[FIELD_FULL];
++  if (!planes[0].id || !planes[1].id || !ScopesPlanes(in) || (in.planar && !planes[2].id))
++    return false;
++  for (int p = 0; p < (in.planar ? 3 : 2); ++p)
++    from[p] = {planes[p].id, static_cast<int>(planes[p].texwidth), static_cast<int>(planes[p].texheight)};
++  return true;
++}
++
+ bool CLinuxRendererGLES::BandsDraw(int index)
+ {
+   m_bandsIndex = -1;
+   if (!m_bandsOn || !m_extrasIn || m_currentField != FIELD_FULL)
+     return false;
+   const CPictureBuffer& buf = m_buffers[index];
+-  const CYuvPlane* planes = buf.fields[FIELD_FULL];
+   HADES_SCOPES::InputSource in;
+-  if (!planes[0].id || !planes[1].id || !ScopesPlanes(in) || (in.planar && !planes[2].id))
++  std::array<KODI::PICTURE_EXTRAS::CExtrasGLES::Plane, 3> from{};
++  if (!BandsPlanes(index, in, from))
+     return false;
+   if (!m_extrasGl)
+     m_extrasGl = std::make_unique<KODI::PICTURE_EXTRAS::CExtrasGLES>();
+-  std::array<KODI::PICTURE_EXTRAS::CExtrasGLES::Plane, 3> from{};
+-  for (int p = 0; p < (in.planar ? 3 : 2); ++p)
+-    from[p] = {planes[p].id, static_cast<int>(planes[p].texwidth), static_cast<int>(planes[p].texheight)};
+   if (!m_extrasGl->Smooth(buf.repeatSerial, static_cast<int>(m_sourceWidth), static_cast<int>(m_sourceHeight), from,
+                           in.planar, in.crAlpha))
+     return false;
+@@ -4189,6 +4323,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     {
+       if (drawn == 0)
+         m_hdrDraw = HDRDraw::SCALE_REPEAT;
++      else
++        BandsTry(index);
+       AfterRenderHook(index);
+       return true;
+     }
+@@ -4262,8 +4398,12 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     if (extras)
+       m_extrasPicture = m_buffers[index].repeatSerial;
+     chromaTimed = extras ? extrasNew && m_extras.Timing() : chromaTimed;
++    // Hades: ... and one that goes without the smoothing while that is tried, whatever else is measured (BandsTry())
++    const bool counts = chromaTimed;
++    chromaTimed = chromaTimed || (m_extrasIn && !repeated && m_currentField == FIELD_FULL &&
++                                  m_bandsWhy == KODI::PICTURE_EXTRAS::BandsWhy::TRYING);
+     if (chromaTimed)
+-      ChromaTimerMark(true, extras ? m_extras.Generation() : 0);
++      ChromaTimerMark(true, extras ? m_extras.Generation() : 0, 0, counts);
+     // Hades: its bands smoothed in planes of its own, and drawn into a framebuffer of its own where it is sharpened
+     if (!repeated)
+       BandsDraw(index);
+@@ -4345,6 +4485,9 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+ #ifdef HAVE_DVBRIDGE
+     // Hades: ... and whether it was applied, for kodi.log and the player information
+     Lut3dDrawn();
++    // Hades: ... and beside it, a strip with its bands smoothed, where whether there is time for that is being found out
++    if (!repeated)
++      BandsTry(index);
+ #endif
+   }
+   else
+@@ -5798,7 +5941,7 @@ void CLinuxRendererGLES::ChromaFlipsCollect()
+ #endif
+ }
+ 
+-void CLinuxRendererGLES::ChromaTimerMark(bool begin, unsigned int extras)
++void CLinuxRendererGLES::ChromaTimerMark(bool begin, unsigned int extras, unsigned int strip, bool counts)
+ {
+   const ChromaTimerQueries& q = ChromaQueries();
+   if (!q.Usable())
+@@ -5827,6 +5970,8 @@ void CLinuxRendererGLES::ChromaTimerMark(bool begin, unsigned int extras)
+     q.counter(timer.begin, GL_TIMESTAMP_EXT);
+     timer.begun = true;
+     timer.extras = extras;
++    timer.strip = strip;
++    timer.counts = counts;
+   }
+   else if (timer.begun)
+   {
+@@ -5898,6 +6043,18 @@ void CLinuxRendererGLES::ChromaTimerCollect()
+       continue;
+     const double ms = static_cast<double>(finish - start) / 1e6;
+ #ifdef HAVE_DVBRIDGE
++    // Hades: of the smoothing being tried (BandsTry()): a strip of it, or a picture that goes without it
++    if (timer.strip != 0)
++    {
++      if (m_bandsTrial.Strip(timer.strip, ms, periodMs))
++        BandsTried();
++      continue;
++    }
++    if (m_bandsWhy == KODI::PICTURE_EXTRAS::BandsWhy::TRYING && m_bandsCase &&
++        m_bandsCase->way != KODI::PICTURE_EXTRAS::BandsCase::UPSCALER && m_bandsTrial.Picture(ms, periodMs))
++      BandsTried();
++    if (!timer.counts)
++      continue;
+     // Hades: of a picture with something besides (m_extras), where that is still what is measured
+     if (timer.extras != 0)
+     {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 57cd9653b594813261e1250a6c9d1891696549cd..d13eaf34eb28be768b9748e3972c3dd5131498c1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -43,6 +43,7 @@ extern "C" {
+ 
+ #ifdef HAVE_DVBRIDGE
+ #include "DVBridgeGLES.h"
++#include "BandsTrial.h"
+ #include "PictureExtras.h"
+ #include "PictureExtrasGLES.h"
+ #include "UpscalerChoice.h"
+@@ -489,6 +490,24 @@ protected:
+   bool m_bandsOn = false; //!< asked for the picture in hand
+   bool m_bandsDither = false; //!< ... and dithered by Kodi's shaders into the 8 bits of the window
+   std::optional<KODI::PICTURE_EXTRAS::BandsWhy> m_bandsWhy; //!< as last written to the log
++  //! Hades: whether this GPU has the time to smooth the bands of this video, tried beside its pictures where that is
++  //! not known (BandsTrial.h)
++  //! \param upscaled the bridge draws the picture with the upscaler
++  KODI::PICTURE_EXTRAS::CBandsTrial::State BandsFit(bool upscaled);
++  //! ... a strip of the picture in hand smoothed for its time, once a picture, after it was drawn
++  void BandsTry(int index);
++  //! ... the trial ended
++  void BandsTried();
++  //! ... what was found kept for the next videos
++  void BandsRemember(bool fits) const;
++  //! The planes that the smoothing reads; false: there are none
++  bool BandsPlanes(int index,
++                   HADES_SCOPES::InputSource& in,
++                   std::array<KODI::PICTURE_EXTRAS::CExtrasGLES::Plane, 3>& from) const;
++  KODI::PICTURE_EXTRAS::CBandsTrial m_bandsTrial;
++  std::optional<KODI::PICTURE_EXTRAS::BandsCase> m_bandsCase; //!< what m_bandsTrial is of
++  uint64_t m_bandsBeside = 0; //!< the last picture that a strip was drawn beside (CPictureBuffer::repeatSerial)
++  unsigned int m_bandsUpscales = 0; //!< the times of the upscaler taken (UpscaledLast())
+   float m_sharpness = 0.0f; //!< of the picture in hand, 0 to 1; 0: none
+   bool m_sharpTarget = false; //!< Kodi's shaders draw for SharpEnd(): without a dither, which the copy puts
+   bool m_sharpLink = false; //!< ... into the 8 bits of an Intel link (LinkDitherTake())
+@@ -556,7 +575,8 @@ protected:
+   void TellChroma(KODI::CHROMA::Drawn drawn);
+   //! The GPU time of the pictures drawn with a filter of more than one sample
+   //! (GL_EXT_disjoint_timer_query): around their drawing, and what has come back, to the step-down
+-  void ChromaTimerMark(bool begin, unsigned int extras = 0);
++  //! \param extras, strip, counts as ChromaTimer has them
++  void ChromaTimerMark(bool begin, unsigned int extras = 0, unsigned int strip = 0, bool counts = true);
+   void ChromaTimerCollect();
+   //! Hades: how the pictures of a video are measured for the step-down: their GPU time where the GPU has a usable
+   //! timer, else the refreshes that their commits miss where the window system reads the flips, else not at all
+@@ -578,8 +598,10 @@ protected:
+     bool pending{false};
+     bool invalid{false};
+     unsigned int extras{0}; //!< it is of what the picture has besides (m_extras): the generation measured; 0: of the chroma
++    unsigned int strip{0}; //!< it is of a strip of the smoothing, of that size (CBandsTrial::Size()); 0: of a picture
++    bool counts{true}; //!< for the chroma or m_extras; false: for m_bandsTrial alone
+   };
+-  std::array<ChromaTimer, 4> m_chromaTimers{};
++  std::array<ChromaTimer, 8> m_chromaTimers{}; //!< (two a picture while the smoothing is tried)
+   unsigned int m_chromaTimerIndex{0};
+   bool m_chromaTimersMade{false};
+   unsigned int m_chromaTimed{0}; //!< pictures timed at this level, for the log
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+index 3bfd4e68930f80ca31e75024937db7321dc206bc..92f493a25a7777071bfcbd6a5b04c81ca913a96a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h
+@@ -46,7 +46,8 @@ struct BandsFacts
+   bool deep = false; //!< what it is drawn into has more than 8 bits
+   bool dither = false; //!< ... or it can be dithered into the 8 it has
+   bool failed = false; //!< the GPU did not take the pass
+-  bool slow = false; //!< taken back in this video (CMeter)
++  bool slow = false; //!< taken back in this video (CMeter), or found too slow for it (CBandsTrial)
++  bool trying = false; //!< being tried on this GPU, beside pictures that go without it (CBandsTrial)
+ };
+ 
+ enum class BandsWhy
+@@ -60,6 +61,7 @@ enum class BandsWhy
+   OUTPUT,
+   FAILED,
+   SLOW,
++  TRYING,
+ };
+ 
+ //! Whether the bands are smoothed, or the first reason why not
+@@ -81,6 +83,8 @@ constexpr BandsWhy Decide(const BandsFacts& f)
+     return BandsWhy::FAILED;
+   if (f.slow)
+     return BandsWhy::SLOW;
++  if (f.trying)
++    return BandsWhy::TRYING;
+   return BandsWhy::USE;
+ }
+ 
+@@ -106,7 +110,9 @@ constexpr const char* WhyText(BandsWhy why)
+     case BandsWhy::FAILED:
+       return "the pass could not be drawn on this GPU";
+     case BandsWhy::SLOW:
+-      return "the graphics did not keep up with it earlier in this video";
++      return "the graphics do not keep up with it";
++    case BandsWhy::TRYING:
++      return "tried first on this GPU, a strip at a time beside pictures that go without it";
+   }
+   return "";
+ }
+@@ -262,6 +268,7 @@ public:
+   {
+     return extra == Extra::BANDS ? m_bandsOut : extra == Extra::SHARPNESS ? m_sharpnessOut : m_colourOut;
+   }
++  Measure HowMeasured() const { return m_measure; }
+   bool Timing() const { return m_steps.Timing(); }
+   bool CountingRefreshes() const { return m_steps.CountingRefreshes(); }
+   //! Counts what is measured since what is measured changed: a result of another generation is of something else
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp
+index c68fc7ae4012af35c3bf719cad06a881fc62734d..a85be478f966e1f46f7fc764aa45f478d24bed84 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.cpp
+@@ -133,6 +133,27 @@ bool CExtrasGLES::Smooth(
+   return true;
+ }
+ 
++bool CExtrasGLES::Try(int width,
++                      int height,
++                      const std::array<Plane, 3>& planes,
++                      bool planar,
++                      bool crAlpha,
++                      unsigned int parts,
++                      unsigned int part,
++                      unsigned int count)
++{
++  // (the strip goes into the planes that Smooth() gives)
++  m_picture = 0;
++  if (m_smoothFailed)
++    return false;
++  dvbridge_gl_plane in[3]{};
++  for (int p = 0; p < (planar ? 3 : 2); ++p)
++    in[p] = {planes[p].texture, planes[p].width, planes[p].height};
++  m_smoothFailed = !dvbridge_gl_deband_try(&m_gl->deband, width, height, in, planar, crAlpha, parts, part,
++                                           count);
++  return !m_smoothFailed;
++}
++
+ const CExtrasGLES::Plane& CExtrasGLES::Smoothed(int plane) const
+ {
+   return m_smoothed[std::clamp(plane, 0, 2)];
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.h
+index bb1922b756d063497ab3d5a4a808d12972020335..4d99bf267a569a11aab78b265f853bdcd974c183 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/PictureExtrasGLES.h
+@@ -45,6 +45,19 @@ public:
+    * \return Smoothed() has them; false: the picture is drawn from its own
+    */
+   bool Smooth(uint64_t picture, int width, int height, const std::array<Plane, 3>& planes, bool planar, bool crAlpha);
++  /*!
++   * \brief Some of the parts of a picture smoothed for its time alone, at the most that any picture costs
++   *        (dvbridge_gl_deband_try()): nothing is drawn from it, and Smoothed() has nothing until the next Smooth()
++   * \return false: the GPU does not take the pass (SmoothFailed())
++   */
++  bool Try(int width,
++           int height,
++           const std::array<Plane, 3>& planes,
++           bool planar,
++           bool crAlpha,
++           unsigned int parts,
++           unsigned int part,
++           unsigned int count);
+   //! The texture where the shaders of Kodi read a plane (0 Y, 1 Cb, 2 Cr), read as the one it was made from
+   const Plane& Smoothed(int plane) const;
+   //! ... whether they are of that picture
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 0eeefe0b7ca775248e97dea72d435b0f200b3836..47ef3f7d452c4ed3e073c5b36ae5d8efa158160e 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -643,6 +643,7 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     "videoscreen.hadesdvstepdown",
+     "videoscreen.hadesdvstep",
+     "videoscreen.hadesdvpath",
++    "videoscreen.hadesbandsfit",
+     "videoscreen.hadeslatency",
+     "videoscreen.hadesdvfromhdr10plus",
+     "subtitles.hadesinbars",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 91a5865cf160feb5c4927547b1ae40d4a49709a7..e0e86acd878d74a8bc428896f855f5b833f15c3e 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -720,6 +720,9 @@ public:
+   //! Not shown: which way of drawing a Dolby Vision frame is the faster one, as found with each
+   //! GPU, driver and build (see CDVPathMemory). Emptied, it is found again.
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVPATH = "videoscreen.hadesdvpath";
++  //! Not shown: which videos each GPU, driver and build has the time to smooth the bands of, as found with
++  //! it (see CBandsMemory). Emptied, or videoscreen.hadesdeband turned off, it is found again.
++  static constexpr auto SETTING_VIDEOSCREEN_HADESBANDSFIT = "videoscreen.hadesbandsfit";
+   //! Not shown: how many refresh periods later than Kodi's display latency says the frames are
+   //! chosen, as measured with each GPU, driver and build, display mode and way of presenting (see
+   //! CLatencyMemory). Emptied, it is measured again.
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 7138559410712e8b4d9ff2c49d6b46de7978d896..c5219e74f30729fc087442f157a9f492befc5416 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6088,8 +6088,24 @@ void CWinSystemGbmGLESContext::Hdr10AdaptTimerMark(bool begin,
+   }
+ }
+ 
++uint64_t CWinSystemGbmGLESContext::GpuBuildKey()
++{
++  if (!m_gpuBuildKey)
++  {
++    const auto text = [](GLenum name)
++    {
++      const GLubyte* value = glGetString(name);
++      return std::string(value ? reinterpret_cast<const char*>(value) : "");
++    };
++    m_gpuBuildKey = DVPathKey(text(GL_RENDERER) + '\n' + text(GL_VERSION) + '\n' + CSysInfo::GetOsPrettyNameWithVersion());
++  }
++  return *m_gpuBuildKey;
++}
++
+ void CWinSystemGbmGLESContext::UpscaleTimed(double ms, double periodMs)
+ {
++  ++m_upscaledTimes;
++  m_upscaledMs = ms;
+   m_upscaleStats.Add(ms, periodMs);
+   // Hades: ... and, by fewer of them, for a higher clock of the GPU that is being tried
+   if (!m_upscalePace.Add(ms, periodMs))
+@@ -19611,6 +19627,7 @@ static void PictureExtrasInfo(const KODI::PICTURE_EXTRAS::Told& told, std::map<s
+     case BandsWhy::FIELD:
+       info["hades.video.bands"] = text(66535);
+       break;
++    case BandsWhy::TRYING:
+     case BandsWhy::OFF:
+     case BandsWhy::HDR:
+     case BandsWhy::DEPTH:
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 97faf0b59560582a3cc784cc92111b02c41412f9..b487b467eaac84b76ddf06ab200ef29b42c04c12 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -588,6 +588,11 @@ public:
+   KODI::CHROMA::CStepDown::Ask ClockBefore(GPUPOWER::PaceReport::From from);
+   //! Hades: ... whether it was taken back, where the graphics did not keep up with the pictures of the bridge
+   bool PictureExtraOut(KODI::PICTURE_EXTRAS::Extra extra) const { return m_bridgeExtras.Out(extra); }
++  //! Hades: how many pictures of the upscaler were timed, and the GPU time of the last one, in ms (render thread)
++  std::pair<unsigned int, double> UpscaledLast() const { return {m_upscaledTimes, m_upscaledMs}; }
++  //! Hades: what tells this GPU, its driver and this build from others, for what is found with them (DVPathKey();
++  //! render thread)
++  uint64_t GpuBuildKey();
+   //! Hades: ... whether an SDR picture leaves an Intel pipe at 8 bits, which drops what the window has between them
+   //! (LinkDither.h; asked once a second: render thread)
+   bool SdrLinkDropsTo8();
+@@ -1571,6 +1576,9 @@ private:
+   KODI::PICTURE_EXTRAS::Told m_pictureTold;
+   KODI::PICTURE_EXTRAS::CMeter m_bridgeExtras;
+   unsigned int m_bridgeExtrasSerial = 0; //!< the last picture timed with them
++  unsigned int m_upscaledTimes = 0; //!< UpscaledLast()
++  double m_upscaledMs = 0;
++  std::optional<uint64_t> m_gpuBuildKey; //!< GpuBuildKey()
+   //! Sets the sharpness of the bridge's copies for the picture in hand (before SetConversionTarget()). \param lowered the
+   //! fidelity of the picture was lowered to keep up: it is not sharpened. \return the picture has something besides
+   //! \param colour the colour that the user gave the film counts among them (3.0): not for Dolby Vision rebuilt, whose

@@ -198,6 +198,98 @@ int main()
       }
   }
 
+  {
+    CRefusals card;
+    const CRefusals<>::Time now{};
+    card.Off(false, now, 0);
+    Check(!card.Pending() && !card.SameConnector(0), "no extra check without a connector");
+    card.Off(true, now, 55);
+    card.Off(false, now, 55);
+    card.Checked();
+    Check(card.SameConnector(55), "a later pulse on the same output can still check FRL");
+    card.Off(false, now + std::chrono::seconds(16), 72);
+    Check(!card.Pending() && card.State(now + std::chrono::seconds(17)) == Retry::BLOCKED,
+          "moving to another connector cannot reset the card's retry limit");
+  }
+  // An OFF refused during a disconnect, then another HPD 16 s later.
+  {
+    CRefusals refusals;
+    const CRefusals<>::Time now{};
+    const auto at = [&](int ms) { return now + std::chrono::milliseconds(ms); };
+    refusals.Off(false, now, 55);
+    Check(refusals.SameConnector(55) && !refusals.SameConnector(72) &&
+              !refusals.SameConnector(0), "only the refused output gets the extra check");
+    Check(!refusals.Due(at(SETTLE_MS - 1)) && refusals.Due(at(SETTLE_MS)), "wait for settling");
+    refusals.Checked();
+    Check(!refusals.Due(at(16000)), "no background polling");
+    Facts f = Back(Sink::UNKNOWN);
+    f.link = Link::FRL;
+    f.retry = refusals.State(at(16000));
+    Check(FirstLook(f, true) == First::READ && Decide(f) == Verdict::VERIFY_LOSS,
+          "refused OFF: read the display without cycling on missing evidence");
+    f.sink = Sink::LOST;
+    Check(Decide(f) == Verdict::VERIFY_LOSS, "one bad reading is insufficient");
+    f.lossConfirmed = true;
+    Check(Decide(f) == Verdict::RELINK, "two confirmed losses after refusal");
+    f.setting = false;
+    Check(Decide(f) == Verdict::SETTING_OFF, "user setting wins");
+    f.setting = true;
+    f.nativeDV = true;
+    Check(Decide(f) == Verdict::RELINK_NATIVE, "never cycle under native output");
+    refusals.Off(false, at(16000), 55);
+    f.retry = refusals.State(at(17000));
+    Check(Decide(f) == Verdict::RETRY_LIMIT && FirstLook(f, true) == First::NOTHING &&
+              !refusals.Pending(), "second refusal ends the burst");
+    Check(refusals.State(at(16000 + SPACING_MS)) == Retry::NONE, "bounded backoff");
+    refusals.Off(true, at(19000), 55);
+    Check(!refusals.SameConnector(55), "an accepted OFF clears the owner");
+    Check(refusals.State(at(19001)) == Retry::NONE, "accepted OFF clears refusal");
+    Facts changed = f;
+    Check(SameOutput(f, changed), "same output");
+    ++changed.connector;
+    Check(!SameOutput(f, changed), "connector changed");
+    changed = f;
+    changed.modeset = at(20000);
+    Check(!SameOutput(f, changed), "mode reset at same rate");
+    changed = f;
+    changed.checkRate = 4;
+    Check(!SameOutput(f, changed), "GUI to video");
+    changed = f;
+    changed.outputLink = 1027;
+    Check(!SameOutput(f, changed), "link changed");
+  }
+  {
+    ScdcRead r;
+    r.sink = Sink::KEPT;
+    r.frl = 0x34;
+    r.flags = 0x40;
+    Check(ForRetry(r, 4).sink == Sink::NOT_LOCKED, "4 lanes, rate 4, ready without lock");
+    Check(ForRetry(r, 0).sink == Sink::KEPT && ForRetry(r, 3).sink == Sink::KEPT,
+          "outside recovery or mismatched rate");
+    for (unsigned int rate = 1; rate <= 6; ++rate)
+    {
+      r.frl = rate;
+      for (unsigned int flags = 0; flags < 256; ++flags)
+      {
+        r.flags = flags;
+        const bool lost = (flags & (rate < 3 ? 0x4e : 0x5e)) == 0x40;
+        Check(FrlWithoutLock(r, rate) == lost, "only ready without any locked lanes");
+      }
+    }
+    r.flags = 0x40;
+    r.sink = Sink::NOT_LOCKED;
+    unsigned calls = 0;
+    const auto changed = ReadConfirmed([&] {
+      r.frl = ++calls == 1 ? 4 : 0;
+      return r;
+    }, [](int64_t) {});
+    Check(calls == 2 && !changed.confirmed, "do not mix FRL rates across samples");
+    r.flags.reset();
+    Check(!FrlWithoutLock(r, 6), "flags not read");
+    r.flags = 0x40;
+    r.frl = 7;
+    Check(!FrlWithoutLock(r, 7), "reserved rate");
+  }
   // ---- CNativeRelink: native output left and entered again
   {
     CNativeRelink r;

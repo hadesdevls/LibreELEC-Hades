@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:37:49 +0000
+Subject: [PATCH] Input: keep the keyboard, the remote and the controller that
+ work
+
+A keyboard goes on with its layout when the one that was asked for
+fails. The first Xbox 360 wireless controller is found also when only
+its receiver was there at the start. The HDMI port that the user gave
+for HDMI-CEC is no longer replaced in the settings by the one that the
+adapter reports.
+---
+ xbmc/peripherals/Peripherals.cpp              |   5 +
+ xbmc/peripherals/Peripherals.h                |   3 +
+ .../bus/virtual/PeripheralBusAddon.cpp        |  35 ++++++
+ .../devices/PeripheralCecAdapter.cpp          |  31 ++----
+ xbmc/peripherals/events/EventScanner.cpp      |  23 ++--
+ xbmc/peripherals/events/EventScanner.h        |   5 +
+ xbmc/platform/linux/input/LibInputHandler.cpp |   5 +
+ xbmc/platform/linux/input/LibInputHandler.h   |   1 +
+ .../platform/linux/input/LibInputKeyboard.cpp | 102 ++++++++++++------
+ xbmc/platform/linux/input/LibInputKeyboard.h  |  18 +++-
+ .../platform/linux/input/LibInputSettings.cpp |  20 ++--
+ xbmc/platform/linux/input/LibInputSettings.h  |   1 +
+ 12 files changed, 178 insertions(+), 71 deletions(-)
+
+diff --git a/xbmc/peripherals/Peripherals.cpp b/xbmc/peripherals/Peripherals.cpp
+index 2d77ae5f8f88fe6c8fbf43302760ad904b63e753..b04d762600f93084b6a24e9912ed376025ebacfd 100644
+--- a/xbmc/peripherals/Peripherals.cpp
++++ b/xbmc/peripherals/Peripherals.cpp
+@@ -962,6 +962,11 @@ void CPeripherals::PowerOffDevices()
+   TestFeature(FEATURE_POWER_OFF);
+ }
+ 
++void CPeripherals::WatchReceiver(bool present)
++{
++  m_eventScanner->WatchReceiver(present);
++}
++
+ void CPeripherals::ProcessEvents(void)
+ {
+   std::vector<PeripheralBusPtr> busses;
+diff --git a/xbmc/peripherals/Peripherals.h b/xbmc/peripherals/Peripherals.h
+index ac0a638f0e0ec03f453fabfafc08e95a0fa29b92..264983e41734edcac0167936f369bd52c924ef4e 100644
+--- a/xbmc/peripherals/Peripherals.h
++++ b/xbmc/peripherals/Peripherals.h
+@@ -140,6 +140,9 @@ public:
+    */
+   void OnDeviceAdded(const CPeripheralBus& bus, const CPeripheral& peripheral);
+ 
++  //! Allow a waiting controller to become visible even when no device is registered yet.
++  void WatchReceiver(bool present);
++
+   /*!
+    * @brief Called when a device has been deleted from a bus.
+    * @param bus The bus from which the device removed.
+diff --git a/xbmc/peripherals/bus/virtual/PeripheralBusAddon.cpp b/xbmc/peripherals/bus/virtual/PeripheralBusAddon.cpp
+index 81871db54f3ba78b54c085ce882f5af2133a4385..e6f923b50102cde266235b12b775aef6acbf4160 100644
+--- a/xbmc/peripherals/bus/virtual/PeripheralBusAddon.cpp
++++ b/xbmc/peripherals/bus/virtual/PeripheralBusAddon.cpp
+@@ -21,6 +21,10 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#if defined(TARGET_LINUX)
++#include <filesystem>
++#include <fstream>
++#endif
+ #include <memory>
+ #include <mutex>
+ 
+@@ -120,6 +124,30 @@ bool CPeripheralBusAddon::GetAddonWithButtonMap(const CPeripheral* device,
+   return addon.get() != nullptr;
+ }
+ 
++#if defined(TARGET_LINUX)
++namespace
++{
++// The joystick add-on hides the inactive slots of these receivers until it gets
++// an event. Look only during bus discovery, never on the input polling thread.
++bool HasWaitingReceiver(const std::filesystem::path& inputs)
++{
++  std::error_code error;
++  std::filesystem::directory_iterator it(inputs, error);
++  for (; !error && it != std::filesystem::directory_iterator{}; it.increment(error))
++  {
++    if (!it->path().filename().string().starts_with("input"))
++      continue;
++    std::ifstream file(it->path() / "name");
++    std::string name;
++    if (std::getline(file, name) &&
++        (name == "Xbox 360 Wireless Receiver" || name == "Xbox 360 Wireless Receiver (XBOX)"))
++      return true;
++  }
++  return false;
++}
++} // namespace
++#endif
++
+ bool CPeripheralBusAddon::PerformDeviceScan(PeripheralScanResults& results)
+ {
+   PeripheralAddonVector addons;
+@@ -131,6 +159,13 @@ bool CPeripheralBusAddon::PerformDeviceScan(PeripheralScanResults& results)
+   for (const auto& addon : addons)
+     addon->PerformDeviceScan(results);
+ 
++#if defined(TARGET_LINUX)
++  const bool idle = results.m_results.empty() &&
++                    std::ranges::any_of(addons, [](const auto& addon)
++                                        { return addon->ID() == "peripheral.joystick"; });
++  m_manager.WatchReceiver(idle && HasWaitingReceiver("/sys/class/input"));
++#endif
++
+   // Scan during bus initialization must return true or bus gets deleted
+   return true;
+ }
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index 22c0fe7cb5564cc21fa11c10fcbaf5da7f8cfb30..2e257bbfefa674bce81a9846aefa341b37d3cead 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -1608,32 +1608,15 @@ void CPeripheralCecAdapter::SetConfigurationFromLibCEC(const CEC::libcec_configu
+   m_configuration.deviceTypes.Clear();
+   m_configuration.deviceTypes.Add(config.deviceTypes[0]);
+ 
+-  // hide the "connected device" and "hdmi port number" settings when the PA was autodetected
+-  bool bPAAutoDetected(config.bAutodetectAddress == 1);
+-
+-  SetSettingVisible("connected_device", !bPAAutoDetected);
+-  SetSettingVisible("cec_hdmi_port", !bPAAutoDetected);
+-
+-  // set the connected device
++  // A report describes the live route, including temporary values during a reconnect.
++  // PersistSettings writes hidden settings too. Leave the user's fallback intact for
++  // the next time the adapter cannot detect its address.
+   m_configuration.baseDevice = config.baseDevice;
+-  bChanged |= SetSetting(
+-      "connected_device",
+-      config.baseDevice == CECDEVICE_AUDIOSYSTEM ? LOCALISED_ID_AVR : LOCALISED_ID_TV, false);
+-
+-  // set the HDMI port number
+   m_configuration.iHDMIPort = config.iHDMIPort;
+-  bChanged |= SetSetting("cec_hdmi_port", config.iHDMIPort, false);
+-
+-  // set the physical address, when baseDevice or iHDMIPort are not set
+-  std::string strPhysicalAddress("0");
+-  if (!bPAAutoDetected && (m_configuration.baseDevice == CECDEVICE_UNKNOWN ||
+-                           m_configuration.iHDMIPort < CEC_MIN_HDMI_PORTNUMBER ||
+-                           m_configuration.iHDMIPort > CEC_MAX_HDMI_PORTNUMBER))
+-  {
+-    m_configuration.iPhysicalAddress = config.iPhysicalAddress;
+-    strPhysicalAddress = StringUtils::Format("{:x}", config.iPhysicalAddress);
+-  }
+-  bChanged |= SetSetting("physical_address", strPhysicalAddress, false);
++  m_configuration.iPhysicalAddress = config.iPhysicalAddress;
++  const bool showRoute = config.bAutodetectAddress != 1;
++  SetSettingVisible("connected_device", showRoute);
++  SetSettingVisible("cec_hdmi_port", showRoute);
+ 
+   // set the devices to wake when starting
+   m_configuration.wakeDevices = config.wakeDevices;
+diff --git a/xbmc/peripherals/events/EventScanner.cpp b/xbmc/peripherals/events/EventScanner.cpp
+index c718fcc36aa289202473d2d832dce7add221737d..6438f0e4ce6d9070756a7f7967a7c437eef9d067 100644
+--- a/xbmc/peripherals/events/EventScanner.cpp
++++ b/xbmc/peripherals/events/EventScanner.cpp
+@@ -126,6 +126,12 @@ void CEventScanner::Wake()
+   m_scanEvent.Set();
+ }
+ 
++void CEventScanner::WatchReceiver(bool present)
++{
++  if (m_receiver.exchange(present) != present)
++    Wake();
++}
++
+ void CEventScanner::ReleaseLock(CEventLockHandle& handle)
+ {
+   {
+@@ -150,17 +156,20 @@ void CEventScanner::Process()
+ 
+     m_scanFinishedEvent.Set();
+ 
+-    // Hades: with nothing to poll (no joystick of an add-on, no CEC adapter, no poll handle), no
+-    // scan until there is: a device registered (Wake()), a poll handle that asks for a scan
+-    // (HandleEvents()) or Stop(). An event set meanwhile stays set (m_scanEvent resets itself only
+-    // when a wait takes it), so the next wait returns at once and nothing is lost.
++    // A hidden receiver needs a poll to reveal its first controller. With no input device
++    // at all, sleep until registration, a poll handle or stop. A wake racing the wait
++    // stays set until consumed.
+     if (!m_bStop && !HasActiveHandle() && !m_callback.HasEventSources())
+     {
++      const bool receiver = m_receiver.load();
+       if (!m_idle)
+-        CLog::Log(LOGINFO, "PERIPHERALS: No joystick or CEC adapter to poll: the event scanner "
+-                           "waits until one is connected");
++        CLog::Log(LOGINFO, "PERIPHERALS: No active joystick or CEC adapter, {}",
++                  receiver ? "waiting for wireless input" : "waiting for a device");
+       m_idle = true;
+-      m_scanEvent.Wait();
++      if (receiver)
++        m_scanEvent.Wait(std::chrono::milliseconds(WATCHDOG_TIMEOUT_MS));
++      else
++        m_scanEvent.Wait();
+       nextScan = std::chrono::steady_clock::now();
+       continue;
+     }
+diff --git a/xbmc/peripherals/events/EventScanner.h b/xbmc/peripherals/events/EventScanner.h
+index f08cf92b8b35894162089d8e6c5af3301fac6723..5ef31ac07c83af66dbeb097dfe220f942a34e295 100644
+--- a/xbmc/peripherals/events/EventScanner.h
++++ b/xbmc/peripherals/events/EventScanner.h
+@@ -15,6 +15,7 @@
+ #include "threads/Event.h"
+ #include "threads/Thread.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <set>
+ 
+@@ -53,6 +54,9 @@ public:
+    */
+   void Wake();
+ 
++  //! An inactive wireless receiver only becomes visible after the first input poll.
++  void WatchReceiver(bool present);
++
+   // implementation of IEventPollCallback
+   void Activate(CEventPollHandle& handle) override;
+   void Deactivate(CEventPollHandle& handle) override;
+@@ -83,6 +87,7 @@ private:
+   CCriticalSection m_pollMutex; // Prevent two poll handles from polling at once
+ 
+   // Hades: the scanner waits because there is nothing to poll (only its own thread uses this)
++  std::atomic<bool> m_receiver{false};
+   bool m_idle{false};
+ };
+ } // namespace PERIPHERALS
+diff --git a/xbmc/platform/linux/input/LibInputHandler.cpp b/xbmc/platform/linux/input/LibInputHandler.cpp
+index b93fd04d5437f9867159de39e7c71f9385095ad9..491bf80412b1dbad8399b184fa490778145cc1f7 100644
+--- a/xbmc/platform/linux/input/LibInputHandler.cpp
++++ b/xbmc/platform/linux/input/LibInputHandler.cpp
+@@ -173,6 +173,11 @@ bool CLibInputHandler::SetKeymap(const std::string& layout)
+   return m_keyboard->SetKeymap(layout);
+ }
+ 
++bool CLibInputHandler::PrepareKeymap(const std::string& layout)
++{
++  return m_keyboard->PrepareKeymap(layout);
++}
++
+ void CLibInputHandler::Start()
+ {
+   if (m_liFd < 0)
+diff --git a/xbmc/platform/linux/input/LibInputHandler.h b/xbmc/platform/linux/input/LibInputHandler.h
+index 180a80e2797430476884589f2bf3997e8c0420db..e3a2d304c043b74063af33a68a28d378218a5859 100644
+--- a/xbmc/platform/linux/input/LibInputHandler.h
++++ b/xbmc/platform/linux/input/LibInputHandler.h
+@@ -37,6 +37,7 @@ public:
+ 
+   void Start();
+ 
++  bool PrepareKeymap(const std::string& layout);
+   bool SetKeymap(const std::string& layout);
+ 
+ private:
+diff --git a/xbmc/platform/linux/input/LibInputKeyboard.cpp b/xbmc/platform/linux/input/LibInputKeyboard.cpp
+index 252fe66694df54bda72d44a5f2b14cdba6595175..69b50b12a645fa6724e2be450f86d02b9bf6c04b 100644
+--- a/xbmc/platform/linux/input/LibInputKeyboard.cpp
++++ b/xbmc/platform/linux/input/LibInputKeyboard.cpp
+@@ -23,6 +23,7 @@
+ #include <algorithm>
+ #include <optional>
+ #include <string.h>
++#include <utility>
+ 
+ #include <fcntl.h>
+ #include <linux/input.h>
+@@ -272,24 +273,22 @@ static void xkbLogger(xkb_context* context,
+ } // namespace
+ 
+ CLibInputKeyboard::CLibInputKeyboard()
+-  : m_ctx(std::unique_ptr<xkb_context, XkbContextDeleter>{xkb_context_new(XKB_CONTEXT_NO_FLAGS)}),
+-    m_repeatTimer(std::bind(&CLibInputKeyboard::KeyRepeatTimeout, this))
++  : m_repeatTimer(std::bind(&CLibInputKeyboard::KeyRepeatTimeout, this))
+ {
+-  if (!m_ctx)
++  const auto load = [this](const std::string& layout)
+   {
+-    CLog::Log(LOGERROR, "CLibInputKeyboard::{} - failed to create xkb context", __FUNCTION__);
+-    return;
+-  }
+-
+-  xkb_context_set_log_level(m_ctx.get(), XKB_LOG_LEVEL_DEBUG);
+-  xkb_context_set_log_fn(m_ctx.get(), &xkbLogger);
+-
+-  std::string layout = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
++    return PrepareKeymap(layout) && SetKeymap(layout);
++  };
++  const std::string layout = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
+       CLibInputSettings::SETTING_INPUT_LIBINPUTKEYBOARDLAYOUT);
+-  if (!SetKeymap(layout))
++  if (!load(layout))
+   {
+-    CLog::Log(LOGERROR, "CLibInputKeyboard::{} - failed set default keymap", __FUNCTION__);
+-    return;
++    if (layout == "us" || !load("us"))
++    {
++      CLog::Log(LOGERROR, "libinput: no working keyboard layout");
++      return;
++    }
++    CLog::Log(LOGWARNING, "libinput: using the default keyboard layout until a new one is selected");
+   }
+ 
+   // We do not ship the X11 locale Compose data, so xkb_compose_table_new_from_locale()
+@@ -323,31 +322,69 @@ void CLibInputKeyboard::XkbComposeStateDeleter::operator()(xkb_compose_state* st
+   xkb_compose_state_unref(state);
+ }
+ 
+-bool CLibInputKeyboard::SetKeymap(const std::string& layout)
++bool CLibInputKeyboard::PrepareKeymap(const std::string& layout)
+ {
+-  xkb_rule_names names;
++  // Each candidate has its own context. The input thread can keep processing
++  // events, including a key release, while the settings thread compiles it.
++  auto candidate = std::make_unique<Keymap>();
++  candidate->layout = layout;
++  candidate->context.reset(xkb_context_new(XKB_CONTEXT_NO_FLAGS));
++  if (!candidate->context)
++  {
++    CLog::Log(LOGERROR, "libinput: failed to create xkb context");
++    return false;
++  }
++  xkb_context_set_log_level(candidate->context.get(), XKB_LOG_LEVEL_DEBUG);
++  xkb_context_set_log_fn(candidate->context.get(), &xkbLogger);
+ 
+-  names.rules = nullptr;
+-  names.model = nullptr;
++  xkb_rule_names names{};
+   names.layout = layout.c_str();
+-  names.variant = nullptr;
+-  names.options = nullptr;
+-
+-  m_keymap = std::unique_ptr<xkb_keymap, XkbKeymapDeleter>{
+-      xkb_keymap_new_from_names(m_ctx.get(), &names, XKB_KEYMAP_COMPILE_NO_FLAGS)};
+-  if (!m_keymap)
++  candidate->map.reset(xkb_keymap_new_from_names(candidate->context.get(), &names,
++                                                  XKB_KEYMAP_COMPILE_NO_FLAGS));
++  if (!candidate->map)
+   {
+-    CLog::Log(LOGERROR, "CLibInputKeyboard::{} - failed to compile keymap", __FUNCTION__);
++    CLog::Log(LOGERROR, "libinput: failed to compile keymap");
+     return false;
+   }
+-
+-  m_state = std::unique_ptr<xkb_state, XkbStateDeleter>{xkb_state_new(m_keymap.get())};
+-  if (!m_state)
++  candidate->state.reset(xkb_state_new(candidate->map.get()));
++  if (!candidate->state)
+   {
+-    CLog::Log(LOGERROR, "CLibInputKeyboard::{} - failed to create xkb state", __FUNCTION__);
++    CLog::Log(LOGERROR, "libinput: failed to create xkb state");
+     return false;
+   }
+ 
++  std::lock_guard lock(m_layoutMutex);
++  m_prepared.swap(candidate);
++  return true;
++}
++
++bool CLibInputKeyboard::SetKeymap(const std::string& layout)
++{
++  // A veto causes another validation, but never a change notification.
++  std::lock_guard lock(m_layoutMutex);
++  if (!m_prepared || m_prepared->layout != layout)
++    return false;
++
++  m_nextLayout = std::move(m_prepared);
++  return true;
++}
++
++void CLibInputKeyboard::ApplyKeymap()
++{
++  std::unique_ptr<Keymap> next;
++  {
++    std::lock_guard lock(m_layoutMutex);
++    next = std::move(m_nextLayout);
++  }
++  if (!next)
++    return;
++
++  // Only the input thread touches the live state. Release the old state
++  // before its map and context when the local owner goes out of scope.
++  m_ctx.swap(next->context);
++  m_keymap.swap(next->map);
++  m_state.swap(next->state);
++
+   m_modindex[0] = xkb_keymap_mod_get_index(m_keymap.get(), XKB_MOD_NAME_CTRL);
+   m_modindex[1] = xkb_keymap_mod_get_index(m_keymap.get(), XKB_MOD_NAME_ALT);
+   m_modindex[2] = xkb_keymap_mod_get_index(m_keymap.get(), XKB_MOD_NAME_SHIFT);
+@@ -358,12 +395,14 @@ bool CLibInputKeyboard::SetKeymap(const std::string& layout)
+   m_ledindex[2] = xkb_keymap_led_get_index(m_keymap.get(), XKB_LED_NAME_SCROLL);
+ 
+   m_leds = 0;
+-
+-  return true;
+ }
+ 
+ void CLibInputKeyboard::ProcessKey(libinput_event_keyboard *e)
+ {
++  // A release still belongs to the layout in which the key went down.
++  const bool pressed = libinput_event_keyboard_get_key_state(e) == LIBINPUT_KEY_STATE_PRESSED;
++  if (pressed || !m_state)
++    ApplyKeymap();
+   if (!m_ctx || !m_keymap || !m_state)
+     return;
+ 
+@@ -377,7 +416,6 @@ void CLibInputKeyboard::ProcessKey(libinput_event_keyboard *e)
+ 
+   CLog::LogF(LOGDEBUG, "libinput key: {:#02x}, xkb keysym: {:#04x} ({})", evkey, keysym, keyname);
+ 
+-  const bool pressed = libinput_event_keyboard_get_key_state(e) == LIBINPUT_KEY_STATE_PRESSED;
+   xkb_state_update_key(m_state.get(), xkbkey, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+ 
+   bool flushComposer{false};
+diff --git a/xbmc/platform/linux/input/LibInputKeyboard.h b/xbmc/platform/linux/input/LibInputKeyboard.h
+index c6ade3e093c9b82e1d9eb10cad84ae1bbbef31ca..a03fcd84eed7b69145bc68291620401ded8cb24c 100644
+--- a/xbmc/platform/linux/input/LibInputKeyboard.h
++++ b/xbmc/platform/linux/input/LibInputKeyboard.h
+@@ -13,6 +13,8 @@
+ 
+ #include <map>
+ #include <memory>
++#include <mutex>
++#include <string>
+ #include <vector>
+ 
+ #include <libinput.h>
+@@ -31,6 +33,7 @@ public:
+   void RemoveDevice(libinput_device* dev);
+   void CancelKey();
+ 
++  bool PrepareKeymap(const std::string& layout);
+   bool SetKeymap(const std::string& layout);
+ 
+ private:
+@@ -86,7 +89,20 @@ private:
+   xkb_mod_index_t m_modindex[4];
+   xkb_led_index_t m_ledindex[3];
+ 
+-  int m_leds;
++  int m_leds{0};
++
++  struct Keymap
++  {
++    std::string layout;
++    std::unique_ptr<xkb_context, XkbContextDeleter> context;
++    std::unique_ptr<xkb_keymap, XkbKeymapDeleter> map;
++    std::unique_ptr<xkb_state, XkbStateDeleter> state;
++  };
++
++  void ApplyKeymap();
++  std::mutex m_layoutMutex;
++  std::unique_ptr<Keymap> m_prepared;
++  std::unique_ptr<Keymap> m_nextLayout;
+ 
+   uint32_t m_nextPress{0};
+   libinput_device* m_pressedDevice{nullptr};
+diff --git a/xbmc/platform/linux/input/LibInputSettings.cpp b/xbmc/platform/linux/input/LibInputSettings.cpp
+index be9935101d763c1c1f3642f87a1740617a8c6e68..4ae38576f3115be6427a9acc441bf0cf8e79617b 100644
+--- a/xbmc/platform/linux/input/LibInputSettings.cpp
++++ b/xbmc/platform/linux/input/LibInputSettings.cpp
+@@ -152,15 +152,21 @@ void CLibInputSettings::SettingOptionsKeyboardLayoutsFiller(
+   list = layouts;
+ }
+ 
++bool CLibInputSettings::OnSettingChanging(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!setting || setting->GetId() != SETTING_INPUT_LIBINPUTKEYBOARDLAYOUT)
++    return true;
++
++  const auto layout = std::dynamic_pointer_cast<const CSettingString>(setting);
++  return layout && m_libInputHandler->PrepareKeymap(layout->GetValue());
++}
++
+ void CLibInputSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+ {
+-  if (setting == nullptr)
++  if (!setting || setting->GetId() != SETTING_INPUT_LIBINPUTKEYBOARDLAYOUT)
+     return;
+ 
+-  const std::string &settingId = setting->GetId();
+-  if (settingId == SETTING_INPUT_LIBINPUTKEYBOARDLAYOUT)
+-  {
+-    std::string layout = std::dynamic_pointer_cast<const CSettingString>(setting)->GetValue();
+-    m_libInputHandler->SetKeymap(layout);
+-  }
++  const auto layout = std::dynamic_pointer_cast<const CSettingString>(setting);
++  if (!layout || !m_libInputHandler->SetKeymap(layout->GetValue()))
++    CLog::Log(LOGERROR, "libinput: no matching keyboard layout to activate");
+ }
+diff --git a/xbmc/platform/linux/input/LibInputSettings.h b/xbmc/platform/linux/input/LibInputSettings.h
+index 03e1c0134dd0fb70e4100454e80ac576c5f0b318..8fd68302b65707d98db353e7e8d9312c726b424e 100644
+--- a/xbmc/platform/linux/input/LibInputSettings.h
++++ b/xbmc/platform/linux/input/LibInputSettings.h
+@@ -21,6 +21,7 @@ class CLibInputSettings : public ISettingCallback, public ISettingsHandler
+ public:
+   static const std::string SETTING_INPUT_LIBINPUTKEYBOARDLAYOUT;
+ 
++  bool OnSettingChanging(const std::shared_ptr<const CSetting>& setting) override;
+   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+   static void SettingOptionsKeyboardLayoutsFiller(const std::shared_ptr<const CSetting>& setting,
+                                                   std::vector<StringSettingOption>& list,

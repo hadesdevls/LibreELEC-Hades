@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Hades
-"""Makes the sounds of "Check this setup" at build time, on the build host.
+"""Makes the sounds of "Check picture and sound" at build time, on the build host.
 
 - A short chime for each passthrough format that can be checked by ear with an encoder of the host
   FFmpeg: AC-3, E-AC-3 and TrueHD (hades-check-<id>.mkv). The receiver gets 1.5 s of coded silence

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <format>
+#include <functional>
 #include <limits>
 #include <locale>
 #include <map>
@@ -22,6 +23,31 @@
 #include <utility>
 
 using namespace HADES_SCOPES;
+
+// The window: with an SDR video under the menus in Dolby Vision, it measures in its own pass
+struct CWinSystemBase
+{
+  virtual ~CWinSystemBase() = default;
+};
+namespace KODI::WINDOWING::GBM
+{
+struct CWinSystemGbmGLESContext : CWinSystemBase
+{
+  bool menus = false;
+  std::function<void()> later;
+  bool MeasureWithMenus(std::function<void()> measure)
+  {
+    if (menus)
+      later = std::move(measure);
+    return menus;
+  }
+};
+} // namespace KODI::WINDOWING::GBM
+struct CServiceBroker
+{
+  static inline CWinSystemBase* window = nullptr;
+  static CWinSystemBase* GetWinSystem() { return window; }
+};
 
 class CBaseRenderer
 {
@@ -252,14 +278,14 @@ void Labels()
   s.compareStats.p95 = 405.0;
   s.compareStats.p99 = 701.0;
   s.compareStats.peak999Nits = 822.0;
-  Check(Below(s) == head + "67210 5.2 / 991 / 1210 nits  ·  " + out && Compared(s) == "63251/57841 405 / 701 / 822 nits",
+  Check(Below(s) == head + "67210 5.2 / 991 / 1210 nits    " + out && Compared(s) == "63251/57841 405 / 701 / 822 nits",
         "the film and the comparison have their own labels, values and units");
   s.outStats.peakNits = 90.0;
   s.compareStats.peakNits = 100.0;
   s.outStats.averageNits = 12.0;
   s.compareStats.averageNits = 10.0;
   s.compareSceneKept = true;
-  Check(Compared(s) == "63251/57841 405 / 701 / 822 nits  ·  63252/57842  ·  63255/57845",
+  Check(Compared(s) == "63251/57841 405 / 701 / 822 nits    63252/57842    63255/57845",
         "how much the profile changes, and with whose measure of the scenes");
   s.inputComposed = false;
   s.compare = Compare::SCENE;
@@ -316,6 +342,21 @@ void Timeline()
   manager.m_Queue[1].pts = Manager::DVD_NOPTS_VALUE;
   manager.Render(true);
   Check(manager.target.time < 0, "an unknown timestamp has no second tick");
+  KODI::WINDOWING::GBM::CWinSystemGbmGLESContext window;
+  CServiceBroker::window = &window;
+  manager.m_Queue[1].pts = 2500000.0;
+  manager.Render(true);
+  Check(manager.target.calls == 3 && manager.target.time == 2.5, "a window without those menus: measured at once");
+  window.menus = true;
+  manager.m_Queue[1] = {92, 3000000.0};
+  manager.Render(true);
+  const int atOnce = manager.target.calls;
+  manager.m_Queue[1] = {93, 9000000.0};
+  if (window.later)
+    window.later();
+  Check(atOnce == 3 && manager.target.calls == 4 && manager.target.number == 92 && manager.target.time == 3.0,
+        "under them: measured once, in their pass, with the numbers of its own picture");
+  CServiceBroker::window = nullptr;
   g_active = false;
 
   Service service;
@@ -346,6 +387,8 @@ void Timeline()
             Near(film()[0].outAverage, (NitsOfCode(sdr, 600) + NitsOfCode(sdr, 620)) / 2),
         "new pictures in one video second: the greatest peak and the mean");
   Check(run(Frame(3, 1.0, 620)) && film().size() == 2 && film()[1].at == 1, "a new second of video has its own place");
+  Check(shown.measuredVideo == 1 && shown.measuredSeconds == 1.0,
+        "the graph carries its playback session and the time that was measured");
   const auto timed = shown.drawn->whole->displayPeak.cover;
   want.mode = WaveMode::LUMA;
   drawer.Show(want);
@@ -366,7 +409,7 @@ void Timeline()
         "a late drawing and older frame cannot reappear while seeking");
   const size_t before5 = film().size();
   Check(service.Current(1, 6, 5) && run(Frame(6, 45.0, 600)) && film().size() == before5 + 1 && film().back().at == 45 &&
-            shown.lastSecond == 45,
+            shown.lastSecond == 45 && shown.plotSeconds == 46.0 && shown.FilmSpan(90.0) == 46.0,
         "first picture beyond the boundary has its own second, and what was seen before stays");
   Check(service.Current(1, 7, 5) && run(Frame(7, 45.5, 600)) && film().back().passes == 2,
         "an unchanged queue goes on with it");

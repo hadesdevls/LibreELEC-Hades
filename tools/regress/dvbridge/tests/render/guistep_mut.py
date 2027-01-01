@@ -39,6 +39,18 @@ MUTS = {
                         '    return true;'),
     # the exhausted state is kept at another pace
     'M14-exhausted-forever': ('if (f.exhausted && w.pace != Pace::PENDING && f.exhaustedPace != w.pace)\n      f.exhausted = false;', ''),
+    # one window at the level above is enough for the wait to begin at a minute again
+    'M16-one-window-kept': (' && f.sinceUp >= f.releaseWait', ''),
+    # windows of scenes that need other work are compared
+    'M17-any-scenes': ('if (f.leftMs > 0 && f.alike)', 'if (f.leftMs > 0)'),
+    # ... nor is the first of the two asked for its scenes
+    'M18-any-scene-left': ('f.leftMs = f.alike ? f.ms[static_cast<size_t>(f.level)] : 0;', 'f.leftMs = f.ms[static_cast<size_t>(f.level)];'),
+    # the levels are never measured again where none kept up
+    'M19-no-retry': ('if (f.exhausted && f.sinceDown >= f.retryWait)', 'if (false)'),
+    # ... or as often each time
+    'M20-retry-as-often': ('f.retryWait = std::min(2 * f.retryWait, RELEASE_MAX_WAIT);', ''),
+    # the next video goes on with the wait of the last
+    'M21-wait-of-the-last': ('      f.releaseWait = RELEASE_WAIT;\n      f.retryWait', '      f.retryWait'),
     # the base is not part of the key
     'M15-no-base-key': ('if (id != 0 && f.id == id && f.base == base && f.ladder == ladder &&', 'if (id != 0 && f.id == id && f.ladder == ladder &&'),
 }

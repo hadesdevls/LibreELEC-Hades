@@ -400,14 +400,28 @@ void Source()
         "the source is what a buffering waited for: the cache waited for it 80 % of the time or more");
   check(SourceLimited(10000, -1), "where that is not known, as before (the source)");
   const std::string fc = Read("xbmc/filesystem/FileCache.cpp");
-  check(Has(fc, "      iRead = m_source->Read(buffer.get(), maxSourceRead);\n      m_sourceWaitUs.fetch_add(") &&
+  check(Has(fc, "  m_sourceWait.Reset();") &&
+            Has(fc, "      const auto readStart = m_sourceWait.Begin();\n"
+                    "      iRead = m_source->Read(buffer.get(), maxSourceRead);\n"
+                    "      m_sourceWait.Finish();") &&
+            Has(fc, "    m_sourceWait.Begin();\n"
+                    "    const int64_t result = m_source->Seek(position, SEEK_SET);\n"
+                    "    m_fillSeeks.fetch_add(1);\n"
+                    "    const DWORD error = GetLastError();\n"
+                    "    m_sourceWait.Finish();") &&
+            Has(fc, "        m_sourceWait.Begin();\n"
+                    "        const int64_t sourceSeekResult = m_source->Seek(cacheMaxPos, SEEK_SET);\n"
+                    "        m_sourceSeeks.fetch_add(1);\n"
+                    "        const DWORD sourceSeekError = GetLastError();\n"
+                    "        m_sourceWait.Finish();") &&
+            Has(fc, "    status->sourceWaitMs = m_sourceWait.Milliseconds();") &&
             Has(fc, "        m_sourceBytes.fetch_add(static_cast<uint64_t>(iRead));") &&
             Has(fc, "        m_sourceSeeks.fetch_add(1);") && Has(fc, "    status->sourceCounted = true;"),
         "FileCache.cpp: what the source sent, how long the cache waited for it, its seeks");
   const std::string vp = Body(Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp"), "void CVideoPlayer::WatchBuffering(bool ends)");
   check(Has(vp, "  const int64_t bytes = counted ? static_cast<int64_t>(status.sourceBytes)\n"),
         "VideoPlayer.cpp: a buffering measured by what the cache took from the source");
-  check(Has(vp, "  if (m_buffering.told || !limited || !SOURCE_RATE::Slower(ms, sent, status.maxrate))\n    return;"),
+  check(Has(vp, "  if (m_buffering.told || !limited || !SOURCE_RATE::Slower(ms, sent, m_buffering.fileRate))\n    return;"),
         "VideoPlayer.cpp: the user told only where the source is what the player waited for");
   check(Has(Read("xbmc/filesystem/IFileTypes.h"), "  uint64_t maxforward{0};"),
         "IFileTypes.h: every field of SCacheStatus initialised");

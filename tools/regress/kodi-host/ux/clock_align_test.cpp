@@ -38,6 +38,7 @@ struct Play
   double clockAt0 = 0; // the clock is clockAt0 + time
   double soundAt0 = 0; // ... and what is heard is of soundAt0 + time (a bitstream: never resampled)
   double vsync = 0;
+  double at = 0; // ... the refreshes are this long after 0
   double offset = 0;
   int jumps = 0;
   CVsyncPhase phase{};
@@ -45,7 +46,7 @@ struct Play
   double Clock(double t) const { return clockAt0 + t; }
   void Run(double from, double seconds)
   {
-    for (double r = std::ceil(from / period) * period; r < from + seconds * 1e6; r += period)
+    for (double r = std::ceil((from - at) / period) * period + at; r < from + seconds * 1e6; r += period)
     {
       const double t = r + 700.0; // the pass after the flip
       const double due = Clock(t) + latency;
@@ -123,6 +124,21 @@ int main()
                at + ": after a pause the offset is the one before it: " + std::to_string(play.offset - before));
         expect(play.jumps == 0, at + ": no picture is lost after a pause");
 
+        // the display changes to a mode of the same rate that refreshes at other moments (native Dolby Vision begins), the
+        // clock standing meanwhile: in step again with those, or up to half a refresh off for the whole film
+        const double other = i * period / 40;
+        const double held = play.Clock(resumed + 5e6);
+        const double up = resumed + 5.5e6;
+        const double seen = std::floor((up - other) / period) * period + other;
+        const double anew = ClockBackBy(held, up - seen, latency, 5 * frame, 0.0, period);
+        play.at = other;
+        play.phase.Reset();
+        play.vsync = 0;
+        play.clockAt0 = play.soundAt0 = held - anew - up;
+        play.Run(up, 5);
+        expect(std::abs(play.offset) < 2500 && play.jumps == 0,
+               at + ": in step after a change of mode: " + std::to_string(play.offset));
+
         // and as Kodi starts
         Play kodi{period, frame, latency};
         kodi.clockAt0 = kodi.soundAt0 = clock - now;
@@ -184,6 +200,16 @@ int main()
     expect(vp.find("      m_clockAligned = true;", told) < vp.find("      SetCaching(CACHESTATE_DONE);\n      m_clockAligned = false;", told) &&
                vp.find("  if (m_clockAligned || speed != DVD_PLAYSPEED_NORMAL") != std::string::npos,
            "VideoPlayer.cpp: a start is put in step once, not again after the players were told");
+    const size_t reset = vp.find("void CVideoPlayer::OnResetDisplay()");
+    const size_t anew = vp.find("m_renderManager.AlignClock(m_clock.GetClock(), pts, true)", reset);
+    const size_t back = vp.find("      m_clock.Advance(-*back);", anew);
+    const size_t live = vp.find("      m_alignedPts = DVD_NOPTS_VALUE;\n      if (m_playSpeed == DVD_PLAYSPEED_NORMAL && !m_pInputStream->IsRealtime()");
+    expect(reset != std::string::npos && anew != std::string::npos && back < vp.find("  m_clock.Pause(false);", reset) &&
+               live != std::string::npos && vp.find("        m_alignedPts = m_CurrentVideo.starttime;", live) < align,
+           "VideoPlayer.cpp: a change of mode after the start puts the clock in step with the new one, before it runs");
+    const std::string ws = source("windowing/gbm/WinSystemGbmGLESContext.cpp");
+    expect(ws.find("    NoteRefresh();\n#endif\n    CWinSystemGbm::OnResetDisplay();") != std::string::npos,
+           "WinSystemGbmGLESContext.cpp: ... with a refresh of that mode known");
     const std::string rm = source("cores/VideoPlayer/VideoRenderers/RenderManager.cpp");
     const size_t fn = rm.find("CRenderManager::AlignClock(");
     expect(fn != std::string::npos && rm.find("std::unique_lock lock(m_presentlock);", fn) < rm.find("ClockBackBy(", fn),

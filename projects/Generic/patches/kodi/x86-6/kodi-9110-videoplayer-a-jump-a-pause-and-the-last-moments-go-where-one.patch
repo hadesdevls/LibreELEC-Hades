@@ -1,0 +1,1232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:04:49 +0000
+Subject: [PATCH] VideoPlayer: a jump, a pause and the last moments go where
+ one says
+
+A jump of the player never replaces the one that the viewer asked for,
+and a jump or a pause in the last moments of a file works. The program
+of a Blu-ray and the viewer hear each other's pause, and the first
+picture after a join of VC-1 is in its place.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   2 +
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  57 +++++-
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  19 ++
+ xbmc/cores/VideoPlayer/DVDMessage.h           |   4 +
+ xbmc/cores/VideoPlayer/DVDMessageQueue.cpp    |  19 ++
+ xbmc/cores/VideoPlayer/DVDMessageQueue.h      |  11 ++
+ xbmc/cores/VideoPlayer/DiscPause.h            | 118 ++++++++++++
+ xbmc/cores/VideoPlayer/EofPresentation.h      | 105 +++++++++++
+ xbmc/cores/VideoPlayer/SharedPacketTime.h     |  57 ++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 171 +++++++++++++++---
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  15 +-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  26 ++-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |   6 +-
+ xbmc/utils/HadesPlayerInfo.h                  |  11 +-
+ xbmc/utils/StartBadges.h                      |   6 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  15 +-
+ 16 files changed, 599 insertions(+), 43 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DiscPause.h
+ create mode 100644 xbmc/cores/VideoPlayer/SharedPacketTime.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index e300de1d62b1fd41207ce0fc6412f73774dbeb48..64f897071311b167689051dcaaa5a12c6c8ec35f 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -56,6 +56,7 @@ set(HEADERS AudioResync.h
+             DiscPipClock.h
+             DiscPipCope.h
+             DiscPipFile.h
++            DiscPause.h
+             DiscPipFilm.h
+             DiscPipLevels.h
+             DiscPipSound.h
+@@ -92,6 +93,7 @@ set(HEADERS AudioResync.h
+             PlayFromPicture.h
+             RepeatedField.h
+             SeekLeftOut.h
++            SharedPacketTime.h
+             SoundDelay.h
+             SourceRate.h
+             StereoEyeSize.h
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index c9b6fdf9c480137f41011fa61eedbd8a52d978e7..c909e43b2c3ffb65abf5c139ef9939df7ee9dd7b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -1042,10 +1042,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
+   case BD_EVENT_STILL:
+     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_STILL {}", m_event.param);
+ 
+-    pid = m_event.param;
+-
+-    if (pid == 0)
+-      m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL);
++    TellStill(static_cast<int>(m_event.param));
+     break;
+ 
+   case BD_EVENT_DISCONTINUITY:
+@@ -1379,7 +1376,7 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+       // Hades: an event that the thread of the application took from the queue and left for this
+       // one (UserInput()) is taken as if this read had returned it, with nothing read
+       bool fromRead = false;
+-      if (m_event.event != BD_EVENT_NONE)
++      if (m_event.event != BD_EVENT_NONE || (!m_taken.empty() && NextEvent()))
+         result = 0;
+       else
+       {
+@@ -3298,7 +3295,7 @@ void CDVDInputStreamBluray::TakeUserInputEvents()
+     return;
+ 
+   /* process all queued up events */
+-  while (bd_get_event(m_bd, &m_event))
++  while (NextEvent())
+   {
+     // one that the thread that reads holds on (a new title, playlist or play item, an angle, a
+     // seek, a still) or waits on is left for it in m_event, which Read() takes as one that a read
+@@ -3309,6 +3306,51 @@ void CDVDInputStreamBluray::TakeUserInputEvents()
+   }
+ }
+ 
++bool CDVDInputStreamBluray::TellPaused(bool paused)
++{
++  if (!m_bd || !m_navmode || !IsBdjTitle())
++    return false;
++  return bd_set_rate(m_bd, paused ? BLURAY_RATE_PAUSED : BLURAY_RATE_NORMAL) >= 0;
++}
++
++bool CDVDInputStreamBluray::TakeEventsInPause()
++{
++  if (!m_bd || !m_navmode || !IsBdjTitle())
++    return true;
++
++  std::unique_lock lock(m_eventLock);
++  for (BD_EVENT event{}; m_taken.size() < 256 && bd_get_event(m_bd, &event) != 0;)
++  {
++    if (event.event == BD_EVENT_STILL)
++      TellStill(static_cast<int>(event.param));
++    else
++      m_taken.push_back(event);
++  }
++  const auto jumps{[](const BD_EVENT& event)
++                   {
++                     return event.event == BD_EVENT_SEEK || event.event == BD_EVENT_TITLE ||
++                            event.event == BD_EVENT_PLAYLIST;
++                   }};
++  return !jumps(m_event) && std::ranges::none_of(m_taken, jumps);
++}
++
++bool CDVDInputStreamBluray::NextEvent()
++{
++  if (m_taken.empty())
++    return bd_get_event(m_bd, &m_event) != 0;
++  m_event = m_taken.front();
++  m_taken.pop_front();
++  return true;
++}
++
++void CDVDInputStreamBluray::TellStill(int still)
++{
++  if (still == 0)
++    m_player->OnDiscNavResult(&still, BD_EVENT_STILL);
++  if (IsBdjTitle())
++    m_player->OnDiscNavResult(&still, BD_EVENT_BDJ_PAUSE);
++}
++
+ bool CDVDInputStreamBluray::IsReaderEvent(uint32_t event)
+ {
+   switch (event)
+@@ -3332,7 +3374,7 @@ void CDVDInputStreamBluray::ProcessQueuedEvents()
+   // or one that TakeUserInputEvents() left for this thread - then the queue, in order
+   if (m_event.event != BD_EVENT_NONE)
+     ProcessEvent();
+-  while (bd_get_event(m_bd, &m_event))
++  while (NextEvent())
+     ProcessEvent();
+ }
+ 
+@@ -3344,6 +3386,7 @@ void CDVDInputStreamBluray::LetGoAtJump()
+ 
+ bool CDVDInputStreamBluray::AskDisc(const std::function<bool()>& ask)
+ {
++  m_player->OnDiscNavResult(nullptr, BD_EVENT_BDJ_PAUSE);
+   // noted first: the thread that reads can take the jump before the disc has answered here
+   std::optional<std::chrono::steady_clock::time_point> before;
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 420892d3c915c875503cf6554b4061b66f71744b..7889285a229fa1865b1702a8921da765b6063a8a 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -27,6 +27,7 @@
+ 
+ #include <chrono>
+ #include <cstdint>
++#include <deque>
+ #include <functional>
+ #include <list>
+ #include <map>
+@@ -54,6 +55,9 @@ extern "C"
+ // holds after a read (the player stamps it with where the read is); nullptr: the input stream
+ // waits inside a read for the BD-J application, release what the picture reached
+ #define BD_EVENT_BDJ_PRESENTATION_STAMP -4
++// Hades: the program of a BD-J title pauses the film (1) or goes on (0). pData: const int*; nullptr: a key of the
++// viewer goes to the disc
++#define BD_EVENT_BDJ_PAUSE -5
+ 
+ #define HDMV_PID_VIDEO            0x1011
+ #define HDMV_PID_VIDEO_SS         0x1012
+@@ -428,6 +432,18 @@ public:
+   //! Hades (point 32): a BD-J title held at a still (BlurayStillWait.h)
+   bool IsBdjStill();
+ 
++  /*!
++   * \brief Hades: tell the program of a BD-J title that the viewer paused, or goes on (DiscPause.h)
++   * \return false where there is none, or the disc forbids it
++   */
++  bool TellPaused(bool paused);
++  /*!
++   * \brief Hades: what the program of a BD-J title does in a pause with full queues, where nothing is read: its own
++   *        pauses are told, the other events wait for the next read
++   * \return false where one of them is a jump, or another title or playlist
++   */
++  bool TakeEventsInPause();
++
+   //! Hades: the playlist being played (above MAX_PLAYLIST_ID while there is none). Read on the
+   //! thread of the player, which handles the events of the disc.
+   uint32_t GetPlaylist() const { return m_playlist; }
+@@ -676,6 +692,9 @@ protected:
+      *        NextStream(): then they are left to it. One it holds on is left for it in m_event.
+      */
+     void TakeUserInputEvents();
++    bool NextEvent(); //!< of m_taken, then of libbluray, into m_event (m_eventLock held)
++    void TellStill(int still);
++    std::deque<BD_EVENT> m_taken; //!< of libbluray in a pause (TakeEventsInPause())
+     //! Hades: an event that the thread that reads holds on or waits on (Read())
+     static bool IsReaderEvent(uint32_t event);
+     //! Hades: m_event, if any, then the queue, in order (m_eventLock held)
+diff --git a/xbmc/cores/VideoPlayer/DVDMessage.h b/xbmc/cores/VideoPlayer/DVDMessage.h
+index e5f74f553c350e8afb50076383128e572fa3467a..d9576313ad90ef5c0675d22293a5ca64056bc7cc 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessage.h
++++ b/xbmc/cores/VideoPlayer/DVDMessage.h
+@@ -243,6 +243,7 @@ public:
+     bool audioResync = false; //!< Log the reason only if this request is handled.
+     int8_t resyncVideoLevel = -1; //!< Video queue percentage at the decision, if sampled.
+     bool overCut = false; //!< Hades: it leaves out a cut or a commercial break (FirstSound())
++    bool own = false; //!< Hades: the player makes it by itself (CDVDMessageQueue::PutOwnSeek())
+   };
+ 
+   explicit CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode) : CDVDMsg(PLAYER_SEEK),
+@@ -271,6 +272,7 @@ public:
+   bool GetSync() { return m_mode.sync; }
+   bool IsAudioResync() const { return m_mode.audioResync; }
+   bool IsOverCut() const { return m_mode.overCut; }
++  bool IsOwn() const { return m_mode.own; }
+   int8_t GetResyncVideoLevel() const { return m_mode.resyncVideoLevel; }
+ 
+ private:
+@@ -305,6 +307,7 @@ public:
+   {
+     int m_speed;
+     bool m_isTempo;
++    bool m_ofDisc{false}; //!< Hades: the program of a disc pauses, or goes on: no pause of the viewer
+   };
+ 
+   explicit CDVDMsgPlayerSetSpeed(SpeedParams params)
+@@ -315,6 +318,7 @@ public:
+ 
+   int GetSpeed() const { return m_params.m_speed; }
+   bool IsTempo() const { return m_params.m_isTempo; }
++  bool IsOfDisc() const { return m_params.m_ofDisc; }
+ 
+ private:
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+index 5fe6cf2d40f8a4f59d39384863313e1752a7556e..b1e39eb4ff5ebb9e6f8af2e7c223a17aa136f00e 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+@@ -379,6 +379,25 @@ void CDVDMessageQueue::PutPlaybackRefresh(std::optional<int64_t> timeMs)
+     Put(std::make_shared<CDVDMsgPlayerRefresh>(timeMs));
+ }
+ 
++bool CDVDMessageQueue::PutOwnSeek(CDVDMsgPlayerSeek::CMode mode)
++{
++  mode.own = true;
++  const auto msg = std::make_shared<CDVDMsgPlayerSeek>(mode);
++  const auto askedFor = [](const DVDMessageListItem& item)
++  {
++    if (item.message->IsType(CDVDMsg::PLAYER_SEEK))
++      return !static_cast<const CDVDMsgPlayerSeek&>(*item.message).IsOwn();
++    return item.message->IsType(CDVDMsg::PLAYER_SEEK_CHAPTER) ||
++           item.message->IsType(CDVDMsg::PLAYER_SET_STATE) ||
++           item.message->IsType(CDVDMsg::PLAYER_OPENFILE);
++  };
++
++  std::unique_lock lock(m_section);
++  return std::none_of(m_messages.begin(), m_messages.end(), askedFor) &&
++         std::none_of(m_prioMessages.begin(), m_prioMessages.end(), askedFor) &&
++         Put(msg) == MSGQ_OK;
++}
++
+ void CDVDMessageQueue::ConfirmInputWait()
+ {
+   std::unique_lock lock(m_section);
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.h b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+index 73944359b7d2a038f2380fbeb0602eb5ac143e60..feaa498602b2a5ebdb49d66c67dbcc8bb8d3e013 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.h
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+@@ -84,6 +84,17 @@ public:
+   bool HasPendingSeek(bool includeRefresh = true) const;
+   //! Request a refresh or, without a time, retry a held step.
+   void PutPlaybackRefresh(std::optional<int64_t> timeMs);
++  /*!
++   * \brief Hades: queue a seek that the player makes by itself, unless one that was asked for, a
++   *        chapter or another file waits
++   *
++   * Only the last seek of the queue is made, so one of the player's own behind it would lose what
++   * was asked for. It does take the place of another of the player's own. Put() from another
++   * thread cannot come between the check and the message.
++   *
++   * \return whether the seek was queued
++   */
++  bool PutOwnSeek(CDVDMsgPlayerSeek::CMode mode);
+   //! Hades: no message is queued (of any priority)
+   bool IsEmpty() const;
+   //! After an ordinary input timeout and a decoder drain, record an empty
+diff --git a/xbmc/cores/VideoPlayer/DiscPause.h b/xbmc/cores/VideoPlayer/DiscPause.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a1aa7660a2eaac404fac51f9e7ebf6881496c48
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DiscPause.h
+@@ -0,0 +1,118 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <mutex>
++#include <optional>
++#include <utility>
++
++namespace KODI::VIDEOPLAYER
++{
++
++/*!
++ * \brief A pause of a Blu-ray with Java, between the disc and the viewer
++ *
++ * The program of the disc keeps the rate of its player: it stops its own clock and can show something
++ * during a pause, and it can pause the film itself, under a menu of its own for instance. Neither side knew
++ * of the pause of the other: the clock of the program ran on while the viewer had paused, and the film
++ * played on under what the program showed.
++ *
++ * Each side is told only what it does not know, so that nothing comes back as an echo. A pause of the viewer is
++ * the viewer's: the program ends it only as the answer to a key of the disc that was pressed during it (the
++ * "play" of its own menu), never on its own, nor with what it said before it knew.
++ *
++ * The program speaks from the thread that takes its events, the player from its own.
++ */
++class CDiscPause
++{
++public:
++  void Reset()
++  {
++    std::unique_lock lock(m_lock);
++    m_known = m_spoke = m_held = m_viewer = m_key = m_again = false;
++    m_wish.reset();
++  }
++
++  //! The speed changed for the viewer. \return whether the disc has to be told: also when it has spoken since the
++  //! last time, as that can be from before it heard (to hear what it knows does nothing to it)
++  bool Viewer(bool paused)
++  {
++    std::unique_lock lock(m_lock);
++    m_wish.reset();
++    m_held = m_key = m_again = false;
++    m_viewer = paused;
++    return std::exchange(m_spoke, false) || m_known != paused;
++  }
++  //! It was told
++  void Told(bool paused)
++  {
++    std::unique_lock lock(m_lock);
++    m_known = paused;
++  }
++
++  //! A key of the viewer goes to the disc
++  void Key()
++  {
++    std::unique_lock lock(m_lock);
++    m_key = m_viewer;
++  }
++
++  //! The program of the disc pauses, or goes on
++  void Disc(bool paused)
++  {
++    std::unique_lock lock(m_lock);
++    m_known = paused;
++    m_spoke = true;
++    m_again = false;
++    if (paused || !m_viewer || m_key)
++      m_wish = paused;
++  }
++
++  //! It jumps in the pause that it made: the film goes on to take the jump, and is paused there again
++  void Jump()
++  {
++    std::unique_lock lock(m_lock);
++    if (!m_held)
++      return;
++    m_again = m_known;
++    m_wish = false;
++  }
++
++  /*!
++   * \param paused what the player does now
++   * \param viewer the viewer has it paused, or that is on its way
++   * \param plays a picture of the film is there: a pause waits for it, so that the screen is not left black
++   * \return pause (true) or go on (false), if the disc has asked for the other
++   */
++  std::optional<bool> Turn(bool paused, bool viewer, bool plays)
++  {
++    std::unique_lock lock(m_lock);
++    if (m_again && !m_wish && !plays)
++      m_wish = std::exchange(m_again, false);
++    if (!m_wish || (*m_wish && !paused && !plays))
++      return {};
++    const bool wish = *std::exchange(m_wish, std::nullopt);
++    if (wish == paused || (viewer && !m_viewer))
++      return {};
++    m_held = wish;
++    m_viewer = m_key = false;
++    return wish;
++  }
++
++private:
++  mutable std::mutex m_lock;
++  bool m_known{false}; //!< the disc has its player paused
++  bool m_spoke{false}; //!< it said something since it was told
++  bool m_held{false}; //!< the film is paused by the disc alone
++  bool m_again{false}; //!< after the jump
++  bool m_viewer{false}; //!< the viewer has the film paused
++  bool m_key{false}; //!< a key of the disc was pressed since
++  std::optional<bool> m_wish; //!< of the disc, not done yet
++};
++
++} // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/EofPresentation.h b/xbmc/cores/VideoPlayer/EofPresentation.h
+index c8d2eb8c97cc0674dd219536dc5b65381c3ab605..eb49a5034651e0973af4b464c3fff6454581128c 100644
+--- a/xbmc/cores/VideoPlayer/EofPresentation.h
++++ b/xbmc/cores/VideoPlayer/EofPresentation.h
+@@ -8,7 +8,11 @@
+ 
+ #pragma once
+ 
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++#include <array>
+ #include <chrono>
++#include <optional>
+ 
+ namespace KODI
+ {
+@@ -47,6 +51,107 @@ constexpr bool Waits(bool ended, bool video, int queued, std::chrono::millisecon
+   return ended && video && queued > 0 && waited < MAX_WAIT;
+ }
+ 
++/*!
++ * \brief The last moments of a file are of the file: a seek or a pause works in them too
++ *
++ * The loop of the player ended once the streams had taken all that was read. What they had taken still
++ * played, some tenths of a second of sound and of pictures, with nobody to take a request: a jump back was
++ * lost, and a pause did not keep the file open. The loop goes on until that has played, for at most MAX_WAIT
++ * of playing: a clock that stands still, or a time in the file that is far ahead, does not hold the end up.
++ */
++class CLastMoments
++{
++public:
++  //! At a turn of the loop with nothing left to read, nor in the queues of the streams
++  struct Now
++  {
++    bool inSync; //!< the streams play: before that, or without it, there is nothing to wait for
++    bool paused; //!< by the viewer
++    double clock; //!< of the playback
++    double end; //!< of what was read last, DVD_NOPTS_VALUE where that is not known
++    int queued; //!< pictures in the queue of the render manager
++  };
++
++  //! Something was read, or the streams were emptied: the end is somewhere else
++  void Reset() { *this = {}; }
++
++  //! Whether the loop goes on
++  bool Last(const Now& now, std::chrono::steady_clock::time_point time)
++  {
++    if (!now.inSync)
++      return false;
++    if (m_turns++ > 0 && !m_paused)
++      m_waited += time - m_time;
++    m_time = time;
++    m_paused = now.paused;
++    if (now.paused)
++      return true;
++    const bool ahead = now.end != DVD_NOPTS_VALUE &&
++                       now.end - now.clock > DVD_MSEC_TO_TIME(static_cast<double>(STEP.count()));
++    return (ahead || now.queued > 0) && m_waited < MAX_WAIT;
++  }
++
++  //! How long it has played with nothing left to read: what the wait of OnExit() has had already
++  std::chrono::milliseconds Waited() const
++  {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(m_waited);
++  }
++
++private:
++  std::chrono::steady_clock::duration m_waited{};
++  std::chrono::steady_clock::time_point m_time{};
++  int m_turns{0};
++  bool m_paused{false};
++};
++
++/*!
++ * \brief A stream with too little left to start does not hold the other one
++ *
++ * The clock starts once both streams are ready: the video with its first picture, the sound with some 0.3 s
++ * of it in the output. After a jump to the last moments of a file there can be less than that left of the
++ * sound, or nothing of one of the two. The other waited for it with no end: its picture stood on the screen,
++ * and neither the file ended nor the next one began. At the end of the input a stream that is still starting,
++ * and has had nothing to take for GRACE, will not be ready: the clock starts without it, and what it has is
++ * heard or shown all the same.
++ */
++class CLastStart
++{
++public:
++  //! What a stream took last is still being decoded for this long
++  static constexpr std::chrono::milliseconds GRACE{200};
++
++  enum class Stream
++  {
++    AUDIO,
++    VIDEO,
++  };
++
++  //! Something was read, or the streams were emptied
++  void Reset() { *this = {}; }
++
++  //! Nothing is left to read
++  void Ended() { m_ended = true; }
++
++  //! Whether the clock starts without this stream: starting, it has not said that it is ready; data, there is
++  //! something left for it to take
++  bool Without(Stream which, bool starting, bool data, std::chrono::steady_clock::time_point time)
++  {
++    auto& since = m_since[which == Stream::AUDIO ? 0 : 1];
++    if (!m_ended || !starting || data)
++    {
++      since.reset();
++      return false;
++    }
++    if (!since)
++      since = time;
++    return time - *since >= GRACE;
++  }
++
++private:
++  std::array<std::optional<std::chrono::steady_clock::time_point>, 2> m_since;
++  bool m_ended{false};
++};
++
+ } // namespace EOF_PRESENTATION
+ } // namespace VIDEOPLAYER
+ } // namespace KODI
+diff --git a/xbmc/cores/VideoPlayer/SharedPacketTime.h b/xbmc/cores/VideoPlayer/SharedPacketTime.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca570863e9597571dee9a7e557fd5168cfe2c590
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SharedPacketTime.h
+@@ -0,0 +1,57 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++namespace KODI::VIDEOPLAYER
++{
++
++/*!
++ * \brief The first of two pictures that came with the time of the second one
++ *
++ * A Matroska file keeps VC-1 in the way of AVI files, with one time for each packet, which is the time of
++ * decoding. Where the segments of a disc were joined, the first picture after the join carries the time of
++ * the one that follows it (found by SamuriHL in files of Star Trek). So nothing has the time of the first
++ * one: the picture before it stayed on the screen for two, and one of the two that share a time was left
++ * out.
++ *
++ * Such a pair is known before it is decoded: two packets with the same time, and a picture missing in front
++ * of them. The first one belongs there, one picture earlier.
++ */
++class CSharedPacketTime
++{
++public:
++  void Reset() { m_last = DVD_NOPTS_VALUE; }
++
++  //! Whether the last packet had a time of decoding alone: only then is the packet after the next needed
++  bool Follows() const { return m_last != DVD_NOPTS_VALUE; }
++
++  /*!
++   * \param pts, dts of the packet that goes to the decoder now, and of the next one of its stream
++   *        (DVD_NOPTS_VALUE: none, or not known yet)
++   * \param picture how long a picture lasts, 0 where that is not known
++   * \return the time of decoding of this packet
++   */
++  double Of(double pts, double dts, double nextPts, double nextDts, double picture) const
++  {
++    if (m_last == DVD_NOPTS_VALUE || pts != DVD_NOPTS_VALUE || nextPts != DVD_NOPTS_VALUE ||
++        dts == DVD_NOPTS_VALUE || dts != nextDts || picture <= 0 || dts - m_last < 1.5 * picture)
++      return dts;
++    return dts - picture;
++  }
++
++  //! A packet that the decoder has taken (one that it gave back comes again)
++  void Taken(double pts, double dts) { m_last = pts == DVD_NOPTS_VALUE ? dts : DVD_NOPTS_VALUE; }
++
++private:
++  double m_last{DVD_NOPTS_VALUE};
++};
++
++} // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 4f3f47fd9f880a8b634c0f6dc7940c76a17f4b5d..00d99ed41dff8256fa937d9de0f9f1c2f80bd7f1 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1229,6 +1229,9 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+   m_hadesCard = 0;
+   m_hadesStills = IsHadesStills(m_item);
+   m_hadesStillsDrained = false;
++  m_lastMoments.Reset();
++  m_lastStart.Reset();
++  m_discPause.Reset();
+   m_playerOptions = options;
+   itemLock.unlock();
+   m_supersede = false;
+@@ -2865,6 +2868,9 @@ void CVideoPlayer::PlayLoop()
+     // handle eventual seeks due to playspeed
+     HandlePlaySpeed();
+ 
++    // Hades: the program of a disc pauses the film, or goes on
++    FollowDiscPause();
++
+     // Hades: what the BD-J application waits for, released as the picture gets there
+     ReleaseBdjPresented(false);
+ 
+@@ -2913,6 +2919,7 @@ void CVideoPlayer::PlayLoop()
+       // only when the queues have room: with them full most of the time, dense PGS and VobSub fell
+       // seconds behind what was shown
+       ReadSubtitleFileWhileFull(queuesFull);
++      TakeDiscEventsInPause(); // (Hades)
+       CThread::Sleep(10ms);
+       continue;
+     }
+@@ -2969,6 +2976,7 @@ void CVideoPlayer::PlayLoop()
+       // (above), and then go round as before
+       if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
+       {
++        LastMoments(); // (its time does not count)
+         AbortableWait(m_messenger.PrepareMessageWait(), 10ms);
+         continue;
+       }
+@@ -3072,13 +3080,17 @@ void CVideoPlayer::PlayLoop()
+       m_CurrentTeletext.inited = false;
+       m_CurrentRadioRDS.inited = false;
+       m_CurrentAudioID3.inited = false;
++      m_lastStart.Ended(); // (Hades)
+ 
+       // if we are caching, start playing it again
+       SetCaching(CACHESTATE_DONE);
+ 
+       // while players are still playing, keep going to allow seekbacks
++      // (Hades: and while one that is ready waits for the clock: CLastStart)
+       if (m_VideoPlayerAudio->HasData() ||
+-          m_VideoPlayerVideo->HasData())
++          m_VideoPlayerVideo->HasData() ||
++          m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC ||
++          m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC)
+       {
+         CThread::Sleep(100ms);
+         continue;
+@@ -3090,6 +3102,13 @@ void CVideoPlayer::PlayLoop()
+       if (OpenFilePending())
+         continue;
+ 
++      // Hades: what the streams have taken still plays: a seek or a pause is taken until its end
++      if (LastMoments())
++      {
++        AbortableWait(m_messenger.PrepareMessageWait(), 20ms);
++        continue;
++      }
++
+       // Hades: the input did not end, its source was given up on before the end of the file (no
+       // data for minutes, or a server that refuses the file): playback ends with an error, which
+       // keeps the position, and not as if the whole video had been played
+@@ -3112,6 +3131,9 @@ void CVideoPlayer::PlayLoop()
+       break;
+     }
+ 
++    m_lastMoments.Reset(); // (Hades)
++    m_lastStart.Reset();
++
+     // Drop the packets the demuxer replays after a subtitle stream change
+     if (IsReplayedPacket(pStream, pPacket))
+     {
+@@ -4144,7 +4166,10 @@ void CVideoPlayer::HandlePlaySpeed()
+           }
+           else if (m_CurrentAudio.id >= 0 && m_CurrentAudio.inited &&
+                    m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+-                   m_VideoPlayerAudio->GetLevel() == 0)
++                   m_VideoPlayerAudio->GetLevel() == 0 &&
++                   // (Hades: a seek that was asked for fills the sound again by itself, and this
++                   // one behind it would be made in its place)
++                   !m_messenger.HasPendingSeek(false))
+           {
+             CLog::Log(LOGDEBUG,"CVideoPlayer::HandlePlaySpeed - audio stream stalled, triggering re-sync");
+             CDVDMsgPlayerSeek::CMode mode;
+@@ -4156,8 +4181,8 @@ void CVideoPlayer::HandlePlaySpeed()
+             mode.accurate = true;
+             mode.sync = true;
+             mode.audioResync = true;
+-            m_sourceRead.resyncs++; // (Hades)
+-            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++            if (m_messenger.PutOwnSeek(mode))
++              m_sourceRead.resyncs++; // (Hades)
+           }
+         }
+       }
+@@ -4200,12 +4225,23 @@ void CVideoPlayer::HandlePlaySpeed()
+     if (m_pInputStream->IsRealtime())
+       threshold = 40;
+ 
++    // Hades: in the last moments of a file there can be too little left of a stream for it to start
++    using KODI::VIDEOPLAYER::EOF_PRESENTATION::CLastStart;
++    const auto startsWithout{
++        [this](CLastStart::Stream which, const CCurrentStream& current, const auto& player)
++        {
++          return m_lastStart.Without(which, current.syncState == IDVDStreamPlayer::SYNC_STARTING,
++                                     player.HasData(), std::chrono::steady_clock::now());
++        }};
++
+     bool video = m_CurrentVideo.id < 0 || (m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
+                  (m_CurrentVideo.packets == 0 && m_CurrentAudio.packets > threshold) ||
+-                 (!m_VideoPlayerAudio->AcceptsData() && m_processInfo->GetLevelVQ() < 10);
++                 (!m_VideoPlayerAudio->AcceptsData() && m_processInfo->GetLevelVQ() < 10) ||
++                 startsWithout(CLastStart::Stream::VIDEO, m_CurrentVideo, *m_VideoPlayerVideo);
+     bool audio = m_CurrentAudio.id < 0 || (m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
+                  (m_CurrentAudio.packets == 0 && m_CurrentVideo.packets > threshold) ||
+-                 (!m_VideoPlayerVideo->AcceptsData() && m_VideoPlayerAudio->GetLevel() < 10);
++                 (!m_VideoPlayerVideo->AcceptsData() && m_VideoPlayerAudio->GetLevel() < 10) ||
++                 startsWithout(CLastStart::Stream::AUDIO, m_CurrentAudio, *m_VideoPlayerAudio);
+ 
+     const bool syncAudio = m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
+                            (m_CurrentAudio.avsync == CCurrentStream::AV_SYNC_CONT ||
+@@ -4451,7 +4487,6 @@ void CVideoPlayer::HandlePlaySpeed()
+           {
+             CLog::Log(LOGDEBUG, "CVideoPlayer::Process - Seeking to catch up, error was: {:f}",
+                       error);
+-            m_SpeedState.lastseekpts = m_clock.GetClock();
+             int direction = (m_playSpeed > 0) ? 1 : -1;
+             double iTime = (m_clock.GetClock() + m_State.time_offset + 1000000.0 * direction) / 1000;
+             CDVDMsgPlayerSeek::CMode mode;
+@@ -4461,7 +4496,11 @@ void CVideoPlayer::HandlePlaySpeed()
+             mode.restore = false;
+             mode.trickplay = true;
+             mode.sync = false;
+-            m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++            // Hades: never behind a seek or a chapter that was asked for: only the last one of the
++            // queue is made, and what was asked for during fast forward was lost now and then
++            const double from = m_clock.GetClock();
++            if (m_messenger.PutOwnSeek(mode))
++              m_SpeedState.lastseekpts = from;
+           }
+         }
+       }
+@@ -4918,7 +4957,7 @@ bool CVideoPlayer::IsNearStreamEnd(std::chrono::milliseconds time) const
+   return streamLength > 0ms && time + 50ms >= streamLength;
+ }
+ 
+-void CVideoPlayer::QueueAutoSceneSkip(std::chrono::milliseconds seekTime)
++bool CVideoPlayer::QueueAutoSceneSkip(std::chrono::milliseconds seekTime)
+ {
+   if (IsNearStreamEnd(seekTime))
+   {
+@@ -4936,7 +4975,7 @@ void CVideoPlayer::QueueAutoSceneSkip(std::chrono::milliseconds seekTime)
+ 
+     // No point queueing the seek - the loop is terminating, and seeking to the stream end
+     // only costs a demuxer seek and a buffer flush before it does.
+-    return;
++    return true;
+   }
+ 
+   CDVDMsgPlayerSeek::CMode mode;
+@@ -4947,7 +4986,7 @@ void CVideoPlayer::QueueAutoSceneSkip(std::chrono::milliseconds seekTime)
+   mode.trickplay = false;
+   mode.sync = true;
+   mode.overCut = true;
+-  m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++  return m_messenger.PutOwnSeek(mode);
+ }
+ 
+ void CVideoPlayer::MarkCommBreakSkipped(const EDL::Edit& edit, std::chrono::milliseconds seekTime)
+@@ -5082,9 +5121,13 @@ void CVideoPlayer::CheckAutoSceneSkip()
+                     StringUtils::MillisecondsToTimeString(seek));
+         }
+ 
+-        QueueAutoSceneSkip(seek);
+-        m_Edl.SetLastEditTime(seek);
+-        m_Edl.SetLastEditActionType(edit->action);
++        // (Hades: a seek asked for since seekPending() is made instead: this cut is not taken for
++        // skipped)
++        if (QueueAutoSceneSkip(seek))
++        {
++          m_Edl.SetLastEditTime(seek);
++          m_Edl.SetLastEditActionType(edit->action);
++        }
+       }
+     }
+   }
+@@ -5111,7 +5154,9 @@ void CVideoPlayer::CheckAutoSceneSkip()
+                   StringUtils::MillisecondsToTimeString(correctClock),
+                   StringUtils::MillisecondsToTimeString(seek));
+ 
+-        QueueAutoSceneSkip(seek);
++        // (Hades: a seek asked for since seekPending() is made instead)
++        if (!QueueAutoSceneSkip(seek))
++          m_Edl.ResetLastEditTime();
+       }
+     }
+   }
+@@ -5285,6 +5330,26 @@ bool CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
+          m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD);
+ }
+ 
++bool CVideoPlayer::LastMoments()
++{
++  const auto plays{[](const CCurrentStream& stream)
++                   { return stream.id < 0 || stream.syncState == IDVDStreamPlayer::SYNC_INSYNC; }};
++  int late = 0, queued = 0, discard = 0;
++  double pts = 0.0, first = DVD_NOPTS_VALUE, end = DVD_NOPTS_VALUE;
++  m_renderManager.GetStats(late, pts, queued, discard);
++  for (CCurrentStream* const stream : {&m_CurrentAudio, &m_CurrentVideo})
++    if (stream->id >= 0)
++      UpdateLimits(first, end, stream->dts_end());
++  return m_lastMoments.Last(
++      {.inSync = m_caching == CACHESTATE_DONE && plays(m_CurrentAudio) && plays(m_CurrentVideo) &&
++                 (m_CurrentAudio.id >= 0 || m_CurrentVideo.id >= 0),
++       .paused = m_playSpeed == DVD_PLAYSPEED_PAUSE,
++       .clock = m_clock.GetClock(),
++       .end = end,
++       .queued = m_CurrentVideo.id >= 0 ? queued : 0},
++      std::chrono::steady_clock::now());
++}
++
+ void CVideoPlayer::OnExit()
+ {
+   CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
+@@ -5338,15 +5403,17 @@ void CVideoPlayer::OnExit()
+     const auto start = std::chrono::steady_clock::now();
+     int late = 0, queued = 0, discard = 0, atStart = 0;
+     double pts = 0.0;
+-    std::chrono::milliseconds waited{0};
++    // (what the loop waited for them already counts: LastMoments())
++    const std::chrono::milliseconds before{m_lastMoments.Waited()};
++    std::chrono::milliseconds waited{before};
+     m_renderManager.GetStats(late, pts, queued, discard);
+     atStart = queued;
+     while (EOFP::Waits(!m_bAbortRequest, hadVideo, queued, waited))
+     {
+       CThread::Sleep(EOFP::STEP);
+       m_renderManager.GetStats(late, pts, queued, discard);
+-      waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+-          std::chrono::steady_clock::now() - start);
++      waited = before + std::chrono::duration_cast<std::chrono::milliseconds>(
++                            std::chrono::steady_clock::now() - start);
+     }
+     if (atStart > 0 && !m_bAbortRequest && hadVideo)
+       CLog::Log(queued > 0 ? LOGWARNING : LOGINFO,
+@@ -6126,7 +6193,7 @@ void CVideoPlayer::HandleMessages()
+ 
+       // Hades: a step kept for when the video is in sync is not made after a pause or at another
+       // speed (CSeekLeftOut)
+-      if (speed != DVD_PLAYSPEED_NORMAL)
++      if (speed != DVD_PLAYSPEED_NORMAL && !msg->IsOfDisc())
+         DropSeekLeftOut(speed == DVD_PLAYSPEED_PAUSE ? "playback was paused"
+                                                      : "the playback speed changed");
+ 
+@@ -6146,8 +6213,10 @@ void CVideoPlayer::HandleMessages()
+         m_stateClock = GetCaughtUpClock();
+       }
+ 
++      // (Hades: a pause of the disc is no pause of the viewer: like a still of a DVD, nothing says so)
+       const SpeedChangeNotifications notifications =
+-          GetSpeedChangeNotifications(m_playSpeed, speed, msg->IsTempo());
++          msg->IsOfDisc() ? SpeedChangeNotifications{}
++                          : GetSpeedChangeNotifications(m_playSpeed, speed, msg->IsTempo());
+ 
+       if (notifications.resumed)
+         m_callback.OnPlayBackResumed();
+@@ -6194,10 +6263,14 @@ void CVideoPlayer::HandleMessages()
+         mode.trickplay = true;
+         mode.sync = true;
+         mode.restore = false;
+-        m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
++        // (Hades: a seek or a chapter asked for right after "play" sets the clock itself)
++        m_messenger.PutOwnSeek(mode);
+       }
+ 
+-      if (isTempoSpeed)
++      if (msg->IsOfDisc())
++        CLog::Log(LOGINFO, "VideoPlayer: the program of the disc {}",
++                  speed == DVD_PLAYSPEED_PAUSE ? "pauses the film" : "lets the film go on");
++      else if (isTempoSpeed)
+         m_processInfo->SetTempo(static_cast<float>(speed) / DVD_PLAYSPEED_NORMAL);
+       else
+         m_processInfo->SetSpeed(static_cast<float>(speed) / DVD_PLAYSPEED_NORMAL);
+@@ -6214,6 +6287,8 @@ void CVideoPlayer::HandleMessages()
+       m_streamPlayerSpeed = speed;
+       if (m_discPip) // (Hades)
+         m_discPip->SetSpeed(speed, isTempoSpeed);
++      if (!msg->IsOfDisc()) // (Hades)
++        TellDiscPaused(speed == DVD_PLAYSPEED_PAUSE);
+     }
+     else if (pMsg->IsType(CDVDMsg::PLAYER_FRAME_ADVANCE))
+     {
+@@ -6413,6 +6488,50 @@ void CVideoPlayer::SetPlaySpeed(int speed)
+   }
+ }
+ 
++void CVideoPlayer::FollowDiscPause()
++{
++  const auto plays{[](const CCurrentStream& stream)
++                   { return stream.id < 0 || stream.syncState == IDVDStreamPlayer::SYNC_INSYNC; }};
++  const bool viewer{m_processInfo->GetNewSpeed() == 0};
++  const auto pause{m_discPause.Turn(m_playSpeed == DVD_PLAYSPEED_PAUSE, viewer,
++                                    m_CurrentVideo.id >= 0 && plays(m_CurrentVideo) &&
++                                        plays(m_CurrentAudio))};
++  if (!pause)
++    return;
++
++  if (!*pause && viewer)
++  {
++    SetSpeed(1); // the viewer had paused, and played with a key of the disc: everybody is told
++    return;
++  }
++  const float tempo{m_processInfo->GetNewTempo()};
++  CDVDMsgPlayerSetSpeed::SpeedParams params{
++      .m_speed = *pause ? DVD_PLAYSPEED_PAUSE : static_cast<int>(tempo * DVD_PLAYSPEED_NORMAL),
++      .m_isTempo = !*pause && tempo != 1.0f,
++      .m_ofDisc = true};
++  m_messenger.Put(std::make_shared<CDVDMsgPlayerSetSpeed>(params));
++}
++
++void CVideoPlayer::TellDiscPaused(bool paused)
++{
++#if defined(HAVE_LIBBLURAY)
++  const auto bluray{std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream)};
++  if (m_discPause.Viewer(paused) && bluray && bluray->TellPaused(paused))
++    m_discPause.Told(paused);
++#endif
++}
++
++void CVideoPlayer::TakeDiscEventsInPause()
++{
++#if defined(HAVE_LIBBLURAY)
++  if (m_playSpeed != DVD_PLAYSPEED_PAUSE)
++    return;
++  const auto bluray{std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream)};
++  if (bluray && !bluray->TakeEventsInPause())
++    m_discPause.Jump();
++#endif
++}
++
+ bool CVideoPlayer::CanPause() const
+ {
+   std::unique_lock lock(m_StateSection);
+@@ -8440,6 +8559,8 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool overC
+ {
+   // Hades: the end of a file of the test patterns drains its decoder again after this
+   m_hadesStillsDrained = false;
++  m_lastMoments.Reset();
++  m_lastStart.Reset();
+   m_syncStartPtsWait.reset();
+   m_syncWait.reset();
+ #ifdef HAVE_DVBRIDGE
+@@ -8756,6 +8877,12 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+       }
+     }
+     break;
++    case BD_EVENT_BDJ_PAUSE: // (Hades)
++      if (pData)
++        m_discPause.Disc(*static_cast<const int*>(pData) != 0);
++      else
++        m_discPause.Key();
++      break;
+     case BD_EVENT_MENU_ERROR:
+     {
+       m_dvd.state = DVDSTATE_NORMAL;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index bba9fdd4f7164cabda392955312a16b947ed9e96..f14b9a519ee72d39d51b9d595d1ad735e0a60f6d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -11,7 +11,9 @@
+ #include "ChapterTarget.h"
+ #include "DVDClock.h"
+ #include "DVDMessageQueue.h"
++#include "DiscPause.h"
+ #include "Edl.h"
++#include "EofPresentation.h"
+ #include "FileItem.h"
+ #include "FilmMemoryItem.h"
+ #include "IVideoPlayer.h"
+@@ -665,7 +667,8 @@ protected:
+   //! callbacks, after the settings kept for its path)
+   void StoreFilmSettings(const CVideoSettings& vs);
+   KODI::FILMMEMORY::FilmState m_film;
+-  void QueueAutoSceneSkip(std::chrono::milliseconds seekTime);
++  //! \return Hades: whether playback goes on after \p seekTime (false: another seek was asked for)
++  bool QueueAutoSceneSkip(std::chrono::milliseconds seekTime);
+   void MarkCommBreakSkipped(const EDL::Edit& edit, std::chrono::milliseconds seekTime);
+   void CheckAutoSceneSkip();
+   bool CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket);
+@@ -843,6 +846,16 @@ protected:
+   std::atomic<bool> m_hadesStills{false};
+   //! Hades: the decoder of the test patterns was drained at the end of the input since the last flush
+   bool m_hadesStillsDrained{false};
++  //! Hades: a pause of the program of a Blu-ray disc, and what it is told of those of the viewer
++  KODI::VIDEOPLAYER::CDiscPause m_discPause;
++  void FollowDiscPause();
++  void TellDiscPaused(bool paused);
++  void TakeDiscEventsInPause();
++  //! Hades: the loop goes on while what the streams have taken plays (EofPresentation.h)
++  bool LastMoments();
++  KODI::VIDEOPLAYER::EOF_PRESENTATION::CLastMoments m_lastMoments;
++  //! Hades: at the end of the input, a stream that will not be ready does not hold the other
++  KODI::VIDEOPLAYER::EOF_PRESENTATION::CLastStart m_lastStart;
+   CPlayerOptions m_playerOptions;
+   std::atomic<bool> m_bAbortRequest{false};
+   bool m_error;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 2d0531f0c8e6314e4a9f033f4db47261df3da0c3..1491b92cf08b1a97a54a912dcfc4504fae16f3e3 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -228,6 +228,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+   m_ptsTracker.ResetVFRDetection();
+   ResetFrameRateCalc();
+   m_decodePace.Reset(); // (Hades: that of another video, or of another decoder)
++  m_sharedTime.Reset(); // (Hades)
+   m_softTelecine = hint.softTelecine;
+   // (Hades: a film put back together from its fields, FieldCadence.h: the decoder marks the
+   // pictures it put back together, DVP_FLAG_FILM)
+@@ -405,9 +406,10 @@ inline void CVideoPlayerVideo::FlushMessages()
+ 
+ inline MsgQueueReturnCode CVideoPlayerVideo::GetMessage(std::shared_ptr<CDVDMsg>& pMsg,
+                                                         std::chrono::milliseconds timeout,
+-                                                        int& priority)
++                                                        int& priority,
++                                                        std::shared_ptr<CDVDMsgDemuxerPacket>* next)
+ {
+-  MsgQueueReturnCode ret = m_messageQueue.Get(pMsg, timeout, priority);
++  MsgQueueReturnCode ret = m_messageQueue.Get(pMsg, timeout, priority, next);
+   m_processInfo.SetLevelVQ(m_messageQueue.GetLevel());
+   return ret;
+ }
+@@ -449,7 +451,9 @@ void CVideoPlayerVideo::Process()
+         m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer, seekDropped, timeout);
+ 
+     std::shared_ptr<CDVDMsg> pMsg;
+-    MsgQueueReturnCode ret = GetMessage(pMsg, take.timeout, take.priority);
++    std::shared_ptr<CDVDMsgDemuxerPacket> next; // (Hades: CSharedPacketTime)
++    MsgQueueReturnCode ret = GetMessage(pMsg, take.timeout, take.priority,
++                                        m_sharedTime.Follows() ? &next : nullptr);
+ 
+     onlyPrioMsgs = false;
+     seekDropped = false;
+@@ -620,6 +624,7 @@ void CVideoPlayerVideo::Process()
+ 
+       m_ptsTracker.Flush();
+       m_filmTimer.Reset();
++      m_sharedTime.Reset(); // (Hades)
+       //we need to recalculate the framerate
+       //! @todo this needs to be set on a streamchange instead
+       ResetFrameRateCalc();
+@@ -699,6 +704,19 @@ void CVideoPlayerVideo::Process()
+       if (m_drainRunning)
+         DrainOver();
+ 
++      // Hades: the first of two pictures that share a time
++      if (const DemuxPacket* const after = next ? next->GetPacket() : nullptr)
++      {
++        const double dts = m_sharedTime.Of(pPacket->pts, pPacket->dts, after->pts, after->dts,
++                                           m_bFpsInvalid ? 0.0 : DVD_TIME_BASE / m_fFrameRate);
++        if (dts != pPacket->dts)
++          CLog::Log(LOGDEBUG,
++                    "CVideoPlayerVideo - two pictures share the time {:.3f}, with one missing in "
++                    "front of them: the first one goes there, {:.1f} ms earlier",
++                    pPacket->dts / DVD_TIME_BASE, (pPacket->dts - dts) * 1000 / DVD_TIME_BASE);
++        pPacket->dts = dts;
++      }
++
+       // After a flush, VideoPlayer drops the packets before the target of an accurate seek.
+       // Decoders apply the drop flag to the pictures they output rather than to the packets
+       // they were decoded from, so a decoder with latency still outputs some of them.
+@@ -756,6 +774,8 @@ void CVideoPlayerVideo::Process()
+ 
+       if (m_pVideoCodec->AddData(*pPacket))
+       {
++        m_sharedTime.Taken(pPacket->pts, pPacket->dts); // (Hades)
++
+         // buffer packets so we can recover should decoder flush for some reason
+         if (m_pVideoCodec->GetConvergeCount() > 0)
+         {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index cbbc2b15e604efc732618dbd8f00a9922ab3c1d9..ac9d0116fa03a08de77fffa541ca861dd90d14cc 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -26,6 +26,7 @@
+ #include "threads/Thread.h"
+ #include "utils/BitstreamStats.h"
+ #include "SeekDrop.h"
++#include "SharedPacketTime.h"
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -114,7 +115,8 @@ protected:
+   void SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
+   MsgQueueReturnCode GetMessage(std::shared_ptr<CDVDMsg>& pMsg,
+                                 std::chrono::milliseconds timeout,
+-                                int& priority);
++                                int& priority,
++                                std::shared_ptr<CDVDMsgDemuxerPacket>* next);
+ 
+   void OutputDecodedPicture();
+   EOutputState OutputPicture(const VideoPicture* src);
+@@ -152,6 +154,8 @@ protected:
+ 
+   //! Hades: the pictures that an accurate seek drops to begin at its target
+   KODI::VIDEOPLAYER::SEEK_DROP::CSeekDrop m_seekDrop;
++  //! Hades: two pictures with one time where the segments of a disc were joined
++  KODI::VIDEOPLAYER::CSharedPacketTime m_sharedTime;
+   //! Hades: the size of a full frame of two views was corrected (StereoEyeSize.h) and said in the
+   //! log, once a stream
+   bool m_fullFrameEyeSaid{false};
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index b8ec5897fbdcce8a4ecd9da00f0db2a21e450bf2..3bf0cb5088e44974d6b2e473d0bab0a5364d7bfe 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -802,6 +802,8 @@ inline std::string BedLayout(const std::string& bed)
+  *        speakers (BedLayout(): an LFE alone) says nothing, and the channels do
+  * \param channels the channels of the stream, where it has no bed
+  * \param decoded (Hades) the sound is decoded to PCM here, not passed through to the receiver
++ * \param said the layout that the stream says it has ("3.0", StreamUtils::GetLayout()); empty where only the
++ *        number of its channels is known, whose usual layout is said
+  *
+  * Dolby Atmos is a bed or core of channels and objects that the receiver renders to its speakers,
+  * its heights included: passed through, the badge says so ("DD+ Atmos 5.1 + objects": E-AC-3 with
+@@ -812,15 +814,16 @@ inline std::string BedLayout(const std::string& bed)
+ inline std::string AudioBadge(const std::string& codec,
+                               const std::string& bed,
+                               int channels,
+-                              bool decoded = false)
++                              bool decoded = false,
++                              const std::string& said = {})
+ {
++  const std::string ofChannels = said.empty() ? ChannelsName(channels) : said;
+   // (Hades) Atmos decoded here: the channels of the core, without its objects
+   const bool atmos = codec == "truehd_atmos" || codec == "eac3_ddp_atmos";
+   if (atmos && decoded)
+   {
+     const std::string core = codec == "truehd_atmos" ? "TrueHD" : "DD+";
+-    const std::string layout = ChannelsName(channels);
+-    return (layout.empty() ? core : core + " " + layout) + ", no Atmos";
++    return (ofChannels.empty() ? core : core + " " + ofChannels) + ", no Atmos";
+   }
+   static const std::map<std::string, std::string> names{
+       {"truehd_atmos", "TrueHD Atmos"}, {"truehd", "Dolby TrueHD"},
+@@ -848,7 +851,7 @@ inline std::string AudioBadge(const std::string& codec,
+       c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+   }
+   const std::string bedLayout = BedLayout(bed);
+-  const std::string layout = !bedLayout.empty() ? bedLayout : ChannelsName(channels);
++  const std::string layout = !bedLayout.empty() ? bedLayout : ofChannels;
+   const std::string badge = layout.empty() ? name : name + " " + layout;
+   return atmos ? badge + " + objects" : badge;
+ }
+diff --git a/xbmc/utils/StartBadges.h b/xbmc/utils/StartBadges.h
+index 1d5d5a9186f08da1628acf7f4cf0b6f142abe0eb..9268583b3bfc7a75333599f9cb7b5d578b224bba 100644
+--- a/xbmc/utils/StartBadges.h
++++ b/xbmc/utils/StartBadges.h
+@@ -91,10 +91,10 @@ inline Badge PassedThrough(const std::string& sent, const std::string& codec)
+   return {};
+ }
+ 
+-//! The sound that is decoded here, by the channels that the sink was opened with
+-inline Badge Decoded(int channels)
++//! The sound that is decoded here, by the channels that the sink was opened with; said, their layout where it is known
++inline Badge Decoded(int channels, const std::string& said = {})
+ {
+-  const std::string layout = PLAYERINFO::ChannelsName(channels);
++  const std::string layout = said.empty() ? PLAYERINFO::ChannelsName(channels) : said;
+   return layout.empty() ? Badge{} : Badge{"PCM", layout};
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 411a7ebb1f689502d2bcfbc5a3f3cde07604b8fd..5b96f6df2d2a18ba7732804dfdb56813ca5e79ae 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -130,6 +130,7 @@ extern "C"
+ #include "utils/SdrWide.h"
+ #include "utils/SoundOutputs.h"
+ #include "utils/SpeakerPlan.h"
++#include "utils/StreamUtils.h"
+ #include "utils/StringUtils.h"
+ #include "utils/SystemInfo.h"
+ #include "utils/Temperature.h"
+@@ -234,6 +235,13 @@ struct PlayingSound
+ // (the kind of a bitstream: defined with the player information, below)
+ const char* BitstreamName(CAEStreamInfo::DataType type);
+ 
++// The layout that a sound says it has ("3.0"), or nothing where only the number of its channels is known
++std::string LayoutSaid(int channels, uint64_t layout)
++{
++  return layout ? StreamUtils::GetLayout(static_cast<unsigned int>(std::max(channels, 0)), layout)
++                : std::string{};
++}
++
+ PlayingSound ReadPlayingSound(const CApplicationPlayer& player)
+ {
+   auto& cache = CServiceBroker::GetDataCacheCore();
+@@ -16588,7 +16596,9 @@ void CWinSystemGbmGLESContext::PublishPlaybackSummary(const std::map<std::string
+                          ? KODI::UTILS::START_BADGES::PassedThrough(
+                                BitstreamName(format.m_streamInfo.m_type), sound.track.codecName)
+                          : KODI::UTILS::START_BADGES::Decoded(
+-                               static_cast<int>(format.m_channelLayout.Count()));
++                               static_cast<int>(format.m_channelLayout.Count()),
++                               LayoutSaid(static_cast<int>(format.m_channelLayout.Count()),
++                                          CAEUtil::GetAVChannelLayout(format.m_channelLayout)));
+   }
+   const auto nowMs = static_cast<uint32_t>(
+       std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+@@ -20850,7 +20860,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+     if (sound.ready)
+       info["hades.sum.abadge"] =
+           AudioBadge(audio.codecName, sound.presentation.objects ? sound.presentation.bedName : "",
+-                     audio.channels, info["hades.audio.path"] == "pcm");
++                     audio.channels, info["hades.audio.path"] == "pcm",
++                     LayoutSaid(audio.channels, audio.channelLayout));
+     // Hades: ... and how the picture and its sound leave this device, one against the other, without what
+     // the user's own settings of it move (CPresentLag)
+     if (const auto offset = AvOffsetMs(); offset && sound.ready)

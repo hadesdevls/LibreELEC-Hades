@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# "Check this setup", the cards of a picture, of the speakers and of passthrough (hades_check_ui.py), from the
+# "Check picture and sound", the cards of a picture, of the speakers and of passthrough (hades_check_ui.py), from the
 # question to what the card says and keeps, with stand-ins for Kodi: a picture shown again, what was wrong with it,
 # the squares of the SDR one; the walk of the speakers that fits the setting and a smaller one where the display takes
 # fewer channels; the settings of passthrough on the drive before the first chime, a chime that went out as it is,

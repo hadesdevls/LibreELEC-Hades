@@ -271,6 +271,7 @@ def scenario_stop():
                                     'let go of by the other thread: destroyed')}
     k('RunScript(/storage/pay/hold.py,600,h)', 2)
     run('python3 /storage/pay/rpc.py --seek 600 /storage/sv/seek-rpc.txt > /dev/null 2>&1 &', 10)
+    stop_start = count('^')
     for i in range(48):
         rpc('Player.Open', {'item': {'file': '/storage/v/c%d.mkv' % (i % 4 + 1)}})
         time.sleep(2.5)
@@ -279,6 +280,7 @@ def scenario_stop():
     time.sleep(10)
     say('COUNT hold-h', run('cat /storage/sv/hold-h.txt').strip()[-20:])
     say('COUNT seek-rpc', run('cat /storage/sv/seek-rpc.txt').strip()[-20:])
+    say('COUNT stop-log-lines', stop_start, count('^'))
     for p, n0 in before.items():
         say('COUNT log "%s" %d' % (p, count(p) - n0))
 

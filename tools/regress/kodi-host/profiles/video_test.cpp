@@ -134,7 +134,7 @@ static void CheckViews()
            "shown in 3D: a video of two views while 3D is shown");
       const auto d = P::Decide(f, list, true, Valid, Current);
       Need(d.profile == (two && stereo ? 0 : 1) && d.checkedVideo, "the profile of what is shown");
-      Need(P::ProfileReason(d, word).ends_with(two && stereo ? " · 3D" : " · 2D"), "and why");
+      Need(P::ProfileReason(d, word).ends_with(two && stereo ? ", 3D" : ", 2D"), "and why");
     }
   const auto line = P::LogLine(f, P::Decide(f, list, true, Valid, Current));
   Need(line.find("progressive, shown in 3D, profile 1 \"Glasses\" applies (first match, anyxany, any fps, any, shown in 3D)") !=
@@ -151,30 +151,30 @@ static void CheckReasons(const P::Facts& facts, const std::vector<P::Profile>& p
   const auto choose = [&](int forced = -1)
   { return P::Decide(facts, list, true, Valid, Current, forced); };
   const auto selected = choose();
-  Need(why(selected) == "1/2 · Automatic · DV · 1920×1080i · 59.94 fps · Mastering peak: ≤1000 cd/m² · Display",
+  Need(why(selected) == "1/2, Automatic, DV, 1920×1080i, 59.94 fps, Mastering peak: ≤1000 cd/m², Display",
        "only the criteria of the first matching rule, without the profile or display name");
-  Need(why(choose(1)) == "2/2 · Manual", "a manual selection does not claim a rule matched");
-  Need(why(choose(P::NO_PROFILE)) == "Manual · None (each setting as it is)", "distinguish the explicit opt-out");
+  Need(why(choose(1)) == "2/2, Manual", "a manual selection does not claim a rule matched");
+  Need(why(choose(P::NO_PROFILE)) == "Manual, None (each setting as it is)", "distinguish the explicit opt-out");
   Need(why(P::Decide(facts, list, false, Valid, Current)).empty() &&
            why(P::Decide(facts, {}, true, Valid, Current)).empty(),
        "no explanation while disabled or before any rules exist");
   auto unknown = facts;
   unknown.kind = P::Kind::SDR;
-  Need(why(P::Decide(unknown, list, true, Valid, Current)) == "Automatic · None (each setting as it is)",
+  Need(why(P::Decide(unknown, list, true, Valid, Current)) == "Automatic, None (each setting as it is)",
        "distinguish an automatic miss");
   list[0].format = Format::DV5;
-  Need(why(choose()) == "2/2 · Automatic · DV", "do not include failed or unspecified conditions");
+  Need(why(choose()) == "2/2, Automatic, DV", "do not include failed or unspecified conditions");
   list[0].format = Format::DV7;
   list[0].video = {0, 1080, 0, P::Scan::UNSPECIFIED};
   list[0].peak = {false, 500, 1000};
   list[0].display = {};
   list[0].sets[0].value = *Current(SETTING);
-  Need(why(choose()) == "1/2 · Automatic · DV P7 · *×1080 · Mastering peak: >500, ≤1000 cd/m²",
+  Need(why(choose()) == "1/2, Automatic, DV P7, *×1080, Mastering peak: >500, ≤1000 cd/m²",
        "a match still has a reason when no setting changes");
   list[0].video = {1920, 0, 0, P::Scan::UNSPECIFIED};
   list[0].peak = {false, 999, 0};
   const auto limited = choose();
-  Need(why(limited) == "1/2 · Automatic · DV P7 · 1920×* · Mastering peak: >999 cd/m²",
+  Need(why(limited) == "1/2, Automatic, DV P7, 1920×*, Mastering peak: >999 cd/m²",
        "width alone and no upper bound");
   const auto translated = [](uint32_t id, const std::string& fallback) -> std::string
   {
@@ -184,7 +184,7 @@ static void CheckReasons(const P::Facts& facts, const std::vector<P::Profile>& p
       return "{0} peak";
     return fallback;
   };
-  Need(P::ProfileReason(limited, translated) == "1/2 · Auto · DV P7 · 1920×* · >999 cd/m² peak",
+  Need(P::ProfileReason(limited, translated) == "1/2, Auto, DV P7, 1920×*, >999 cd/m² peak",
        "localization can place the range before the label");
   auto d = selected;
   d.matched = {0, 0, 23976, P::Scan::PROGRESSIVE};
@@ -197,7 +197,7 @@ static void CheckReasons(const P::Facts& facts, const std::vector<P::Profile>& p
   for (const auto& [format, tag] : formats)
   {
     d.format = format;
-    Need(why(d) == std::string("1/2 · Automatic · ") + tag + " · p · 23.976 fps",
+    Need(why(d) == std::string("1/2, Automatic, ") + tag + ", p, 23.976 fps",
          std::string("format and rate for ") + tag);
   }
 }

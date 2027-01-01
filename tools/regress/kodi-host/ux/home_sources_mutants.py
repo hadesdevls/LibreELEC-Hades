@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""Changes of the code of Home and its search that home_pins, home_sources, home_rows and home_video_row must catch.
+"""Changes of the code of Home and its search that home_pins, home_sources, home_rows, home_first and home_video_row must catch.
 
 Each mutant is one edit of a copy. A mutant that no longer applies is out of date, and stops the run.
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import os
 import subprocess
@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import home_first  # noqa: E402
 import home_pins  # noqa: E402
 import home_rows  # noqa: E402
 import home_sources  # noqa: E402
@@ -22,14 +23,21 @@ import home_video_row  # noqa: E402
 TEXT = 'interfaces/generic/ScriptText.cpp'
 NOTES = 'windows/HomeNotes.h'
 SOURCES = 'windows/HomeSources.cpp'
+HOME_WINDOW = 'windows/GUIWindowHome.h'
+HOME_ACTIONS = 'windows/GUIWindowHome.cpp'
 EDITOR = 'windows/HomeEditor.cpp'
 PINS = 'windows/HomePins.h'
 CATALOGUE = 'windows/HomeCatalogue.h'
 SHELVES = 'windows/HomeShelves.cpp'
+SHELVES_H = 'windows/HomeShelves.h'
 CHOOSER = 'windows/GUIWindowHadesRows.cpp'
 PAGE = 'windows/GUIWindowHadesSearch.cpp'
+NEXT = 'windows/HomeNext.h'
+FIRST_ROWS = 'windows/HomeRows.h'
+FOLD = 'utils/FoldText.cpp'
 PLUGIN = 'filesystem/PluginDirectory.cpp'
 PROVIDER = 'guilib/listproviders/DirectoryProvider.cpp'
+BUILTINS = 'interfaces/builtins/GUIBuiltins.cpp'
 
 HOME = (
     ('words for any script of the add-on', TEXT, 'if (other->m_scriptId == scriptId)', 'if (other->m_scriptId)'),
@@ -68,6 +76,8 @@ HOME = (
     ('an add-on that goes on alone', SOURCES, '    m_request->wanted = false;\n', ''),
     ('answers of another profile', SOURCES,
      '  if (m_sourceProfile < 0 || m_sourceProfile != m_answersProfile)\n    m_answers.clear();\n', ''),
+    ('asked again after a setting of the skin', HOME_WINDOW, '    if (!m_loadsAgain)\n      m_answers.clear();', '    m_answers.clear();'),
+    ('answers kept without the skin', HOME_WINDOW, '    if (!m_loadsAgain)\n      m_answers.clear();', ''),
     ('an old answer taken for new', SOURCES, ' && Row::Clock::now() - answer->second.time < FRESH',
      ''),
     ('asked every time', SOURCES, 'constexpr auto FRESH = 10min;', 'constexpr auto FRESH = 0min;'),
@@ -93,7 +103,19 @@ HOME = (
      '  if (XFILE::CFile::Rename(part, path))'),
     ('the last searches of a skin without the page', PAGE, '  if (!skin || !skin->HasSkinFile(SKIN_FILE))\n    return false;\n',
      '  (void)skin;\n'),
-    ('a page with nothing to offer', PAGE, 'return !RecentSearches(profile).empty() && Open', 'return Open'),
+    ('the keyboard over the last searches', PAGE, 'm_ask = RecentSearches(profile).empty();', 'm_ask = true;'),
+    ('a page that waits for a press to write', PAGE, 'm_ask = RecentSearches(profile).empty();', 'm_ask = false;'),
+    ('nothing found while it is still looked for', PAGE, '!m_here && m_results.empty() ? "1"', 'm_results.empty() ? "1"'),
+    ('looking, once there are rows', PAGE, 'm_here && m_results.empty() ? "1" : "");\n  SetProperty("Hades.Search.Nothing"',
+     'm_here ? "1" : "");\n  SetProperty("Hades.Search.Nothing"'),
+    ('late rows that bring the add-ons again', PAGE, 'late ? 0 : MAX_ADDONS', 'MAX_ADDONS'),
+    ('late rows that take the focus', PAGE, '    if (m_results[i].late && i)\n      return;\n', ''),
+    ('a row of the library that stays when it is empty', PAGE, 'return result.listed ? "none" : "loading";', 'return "loading";'),
+    ('a row of the library that goes while it is read', PAGE, 'return result.listed ? "none" : "loading";', 'return "none";'),
+    ('up from the first row that stays there', PAGE, '  if (by < 0)\n    SET_CONTROL_FOCUS(ID_WORDS, 0);\n', ''),
+    ('down to what is not seen', PAGE, 'if (control && control->IsVisible())\n    {', 'if (control)\n    {'),
+    ('an add-on more that forgets the words', PAGE, 'const std::string words = m_words; // the same', 'const std::string words; // the same'),
+    ('the keyboard without the phone', PAGE, 'if (OpenPhone() && IsActive()', 'if (IsActive() && OpenPhone() && false'),
     ('a search that is not kept', SOURCES, '  KeepSearch(profile, words);\n', ''),
     ('the same search twice', SOURCES,
      '  std::erase_if(searches, [&words](const std::string& other) { return SameWords(other, words); });\n', ''),
@@ -152,10 +174,54 @@ HOME = (
     ('focus in a hidden group', PAGE, '  while (control && control->IsVisible())\n    control = control->GetParentControl();\n  if (!control)\n',
      '  if (!control || control->IsVisible())\n'),
     ('results left behind', PAGE, '  if (!stays)\n', '  if (false)\n'),
+    ('nothing in a page that is opened by its name', PAGE, 'if (m_profile < 0 && (m_profile = ActiveProfile()) >= 0)', 'if (false)'),
+    ('a keyboard over the last searches', PAGE, '    m_ask = RecentSearches(m_profile).empty();\n', '    m_ask = true;\n'),
     ('results of a locked profile', PAGE,
      'void CGUIWindowHadesSearch::FrameMove()\n{\n'
      '  if (m_profile >= 0 && ActiveProfile() != m_profile)\n    Clear();\n',
      'void CGUIWindowHadesSearch::FrameMove()\n{\n'),
+    # Which folders of the user are offered, and by which name
+    ('an add-on as a folder of videos', SOURCES, '"plugin", "script"', '"script", "script"'),
+    ('a source on a server left out', SOURCES, 'return colon != std::string::npos && colon > 0 &&', 'return path.starts_with("smb://") &&'),
+    ('a source named by its address with no name', SOURCES, 'name.erase(0, server + 3);', 'return name;'),
+    ('a long address cut before its folder is found', SOURCES, 'FolderName(share.strName)', 'FolderName(PlainText(share.strName))'),
+)
+
+BACK = (
+    ('results forgotten by opening one', PAGE, '(!m_back && OpensResult(nextWindowID))', '(!m_back && GoesToVideo(nextWindowID))'),
+    ('results forgotten by the settings of the skin', PAGE, 'WINDOW_SETTINGS_MYGAMES, WINDOW_SKIN_SETTINGS,', 'WINDOW_SETTINGS_MYGAMES,'),
+    ('results forgotten by the add-ons', PAGE, 'WINDOW_SKIN_SETTINGS,    WINDOW_ADDON_BROWSER,', 'WINDOW_SKIN_SETTINGS,'),
+    ('results kept by going back', PAGE, '(!m_back && OpensResult(nextWindowID))', 'OpensResult(nextWindowID)'),
+    ('back once, and no result is kept again', PAGE, '  m_back = false;\n  return done;\n', '  return done;\n'),
+    ('results forgotten at the end of an animation', PAGE, 'nextWindow ? nextWindow == window\n', 'true ? nextWindow == window\n'),
+    ('the last rows with the ids of others', PAGE, '(row < FIRST_ROWS ? 0 : MORE_ROWS)', '0'),
+    ('one row more of the first hundred', PAGE, 'row < FIRST_ROWS ?', 'row <= FIRST_ROWS ?'),
+)
+
+WORDS = (
+    ('a path that goes up', NOTES, 'path.find("/../") != std::string_view::npos || path.ends_with("/..")', 'false'),
+    ('live TV as a folder', NOTES, '"newtag",     "pvr"}', '"newtag",     ""}'),
+    ('the music of the library', NOTES, 'return path.substr(colon + 3).starts_with("video");', 'return true;'),
+    ('a protocol in capitals', NOTES, 'TEXT::Lower(std::string(path.substr(0, colon)))', 'std::string(path.substr(0, colon))'),
+    ('a line break in an address', NOTES, 'std::ranges::any_of(path, [](unsigned char c) { return c < 0x20 || c == 0x7f; }) ||', ''),
+    ('an entry that is a folder of Kodi', NOTES, 'return kind != Kind::ACTION && parent.empty() && answer.empty() && IsOwnFolder(url);',
+     'return IsOwnFolder(url);'),
+    ('one answers for all the folders', NOTES, 'return id.empty() ? url : id;', 'return id;'),
+    ('a folder of Kodi in the menu', SOURCES, 'if (where == Where::OWN && PluginId(url).empty())', 'if (false)'),
+    ('a folder that is locked', SOURCES, '(!own && !IsFolderOf(target, path)) || !Unlocked(target)',
+     '!own && (!IsFolderOf(target, path) || !Unlocked(target))'),
+    ('one on Home that is locked', SOURCES, '(!own && !IsFolderOf(target, note.url)) ||\n          !Unlocked(target)',
+     '(!own && (!IsFolderOf(target, note.url) ||\n          !Unlocked(target)))'),
+    ('no playlists, and a row for them', SOURCES, ' &&\n      !playlists.IsEmpty())', ')'),
+    ('a search in a folder of Kodi', EDITOR, 'source.kind == Source::Kind::FAVOURITE && !PluginId(source.url).empty() &&',
+     'source.kind == Source::Kind::FAVOURITE &&'),
+    ('a search among its folders', EDITOR, 'place == Place::SEARCH || VIDEO::IsFilmOfVersions(item)', 'VIDEO::IsFilmOfVersions(item)'),
+    ('the versions of a film', EDITOR, 'place == Place::SEARCH || VIDEO::IsFilmOfVersions(item)', 'place == Place::SEARCH'),
+    ('the words go with the file of the page', 'windows/GUIWindowHadesSearch.h',
+     'OnWindowUnload() override { Release(); }', 'OnWindowUnload() override { Clear(); }'),
+    ('the search closed by another shape', PAGE, 'nextWindowID == GetID() || (!m_back', '(!m_back'),
+    ('rows that stay without their lists', 'windows/GUIWindowHadesSearch.h', 'OnWindowUnload() override { Release(); }',
+     'OnWindowUnload() override {}'),
 )
 
 ORDER = (
@@ -172,6 +238,10 @@ ORDER = (
 
 RISE = (
     # What a folder is
+    ('a disk is an add-on', CATALOGUE, 'whole || (own && ', 'whole || (false && '),
+    ('an add-on is a disk', CATALOGUE, 'whole || (own && ', 'whole || (true && '),
+    ('the folders of a disk are titles', CATALOGUE, '(own && (entry.plays || TypeOf(entry) != Content::NOTHING))', 'own'),
+    ('a series of a disk is a folder', CATALOGUE, '(own && (entry.plays || TypeOf(entry) != Content::NOTHING))', '(own && entry.plays)'),
     ('what is kept on top taken for a title', CATALOGUE, '    if (entry.apart)\n      return false;\n', ''),
     ('a menu with a film taken for a list of films', CATALOGUE, 'if (titles == 0 || titles < folders.size())',
      'if (titles == 0)'),
@@ -192,12 +262,12 @@ RISE = (
     ('a copy in the folder of another profile', SHELVES, '{ WriteCopy(folder, url, titles); }',
      '{ WriteCopy(CopiesFolder(), url, titles); }'),
     # When an add-on is asked
-    ('files read where there are no rows', SHELVES, 'pins && pins->HasRows() ?', 'pins ?'),
+    ('files read where there are no rows', SHELVES, 'pins && (pins->HasRows() || !ClassicHome()) ?', 'pins ?'),
     ('an add-on asked by passing over a section', SHELVES, 'now - m_opened < SETTLE', 'false'),
-    ('rows loaded while a film plays', SHELVES, ' || Playing())', ')'),
+    ('rows loaded while a film plays', SHELVES, 'now - m_opened < SETTLE || Playing() ||', 'now - m_opened < SETTLE ||'),
     ('more add-ons at a time', SHELVES, 'MAX_LOADING = 2', 'MAX_LOADING = 12'),
     ('rows that nobody is near', SHELVES, 'ROWS_AHEAD = 2', 'ROWS_AHEAD = 12'),
-    ('an add-on asked for two rows at once', SHELVES, 'return other->asked && PluginId(', 'return false && PluginId('),
+    ('an add-on asked for two rows at once', SHELVES, 'return other->asked && Owner(', 'return false && Owner('),
     ('an add-on that goes on once Home is left', SHELVES, '    shelf->asked.reset();\n    shelf->pressed = false;\n',
      '    shelf->pressed = false;\n'),
     ('a question over Home', TEXT, '  if (!item || !item->m_background)\n    return false;\n  if (asks)',
@@ -207,7 +277,7 @@ RISE = (
     ('nothing believed at once', SHELVES, '(state == Asked::State::EMPTY && had && !shelf.failures)', 'false'),
     ('asked again without a pause', SHELVES, 'return now >= shelf.retry;', 'return true;'),
     ('a minute for each row of an add-on that does not answer', SHELVES, 'if (shelf.asked->TimedOut())', 'if (false)'),
-    ('the others still waiting once it answers', SHELVES, 'if (other->failures && PluginId(', 'if (false && PluginId('),
+    ('the others still waiting once it answers', SHELVES, 'if (other->failures && Owner(', 'if (false && Owner('),
     ('the same titles shown again', SHELVES, 'if (first || !had || packed.empty()', 'if (true'),
     ('the titles of a copy that stay without their menu', SHELVES, 'if (first || !had || ', 'if (!had || '),
     ('a question said to be a failure', SHELVES, 'shelf.calls = state != Asked::State::EMPTY;', 'shelf.calls = false;'),
@@ -216,7 +286,8 @@ RISE = (
     ('a row with nothing in it among others', SHELVES, 'return alone ? "empty" : "hidden";', 'return "empty";'),
     ('addresses that do not work any more', SHELVES, ' || packed.empty()', ''),
     ('rows after two with nothing in them', SHELVES, ' && !IsEmpty(*shelf) && ++ahead', ' && ++ahead'),
-    ('the question answered in one section only', SHELVES, 'else if (left && shelf->titles.items.empty()', 'else if (false && shelf->titles.items.empty()'),
+    ('the question answered in one section only', SHELVES, 'else if (left && shelf->library.empty() && shelf->titles.items.empty()',
+     'else if (false && shelf->titles.items.empty()'),
     ('titles without the marks of Hades', SHELVES, 'database.GetPlayCounts(url, items);', ';'),
     ('genres that open the same folder', SHELVES, '(!tiles || heard->catalogue.shown.size() > limit)', 'true'),
     ('all the titles of an add-on', SHELVES, 'if (chosen.Size() < static_cast<int>(limit))', 'if (true)'),
@@ -226,6 +297,11 @@ RISE = (
     ('the rows of a locked profile', SHELVES, '  if (ActiveProfile() != m_profile)\n', '  if (false)\n'),
     ('focus on a button that is not there', SHELVES, '!m_focus && IsOfRow(focused) &&', 'false &&'),
     ('focus lost with its row', SHELVES, 'if (m_shelves.empty() || !IsOfRow(control))', 'if (!Find(control))'),
+    # Held on the main menu
+    ('nothing when the menu is held', HOME_ACTIONS, 'action.GetID() == ACTION_CONTEXT_MENU && m_shelves.IsMenuOfRows()', 'false'),
+    ('held where there are no rows', SHELVES, ' && !OpenSection().empty();', ';'),
+    ('held on a card too', SHELVES, 'return m_window.GetFocusedControlID() == ID_MENU && ', 'return '),
+    ('held on one section, on the row of another', SHELVES, 'return row->section == section && row->slot == 1;', 'return row->slot == 1;'),
     # The page where they are chosen
     ('two folders of an add-on at once', CHOOSER, 'if (busy || !next)', 'if (!next)'),
     ('half of what was chosen', CHOOSER, '    if (!where)\n      return false;\n', '    if (!where)\n      continue;\n'),
@@ -240,14 +316,140 @@ RISE = (
     ('asked only to take it off', CHOOSER, 'if (folder.ticked && !folder.state)', 'if (false)'),
     ('titles seen there and not on Home', CHOOSER, 'KeepTitles(folder->url, folder->titles);', ';'),
     ('to another section by its order', CHOOSER,
-     '  if (other.where != it->where && !(OnFirstPage(other.where) && OnFirstPage(it->where)))\n', '  if (false)\n'),
+     '  if (other.where != it->where &&\n      (!ClassicHome() || !(OnFirstPage(other.where) && OnFirstPage(it->where))))\n', '  if (false)\n'),
     ('back to the first line once one is taken off', CHOOSER, '      if (m_rows.size() > 1)\n        m_key', '      if (false)\n        m_key'),
     ('the focus on nothing when an add-on fails', CHOOSER, 'items.IsEmpty() && button ? 3 : 0', 'items.IsEmpty() && button ? 0 : 0'),
     ('one row past another add-on', CHOOSER, 'if (mine != its)', 'if (false)'),
     ('the page of another profile', CHOOSER, 'if (m_profile < 0 || m_profile != ActiveProfile())\n', 'if (m_profile < 0)\n'),
 )
 
+AGAIN = (
+    ('the choice closed by another shape', CHOOSER, ' && nextWindowID != GetID()', ''),
+    ('what somebody else was choosing', CHOOSER, '  if (m_profile != ActiveProfile())\n    Clear();\n', ''),
+    ('a choice that stays with its profile gone', CHOOSER, 'message.GetParam1() == GUI_MSG_WINDOW_RESET && !IsActive()', 'false'),
+    ('a new one first behind the one that was', SHELVES, '          selected = 0; // nobody chose', '          selected = -1; // nobody chose'),
+    ('the card that was chosen lost without the focus', SHELVES, '        else if (list->GetSelectedItem() == 0)\n', '        else\n'),
+    ('what goes on held by the old first card', SHELVES, '(gone || (!focused &&', '(gone || (false &&'),
+    ('the chosen card of the library lost', SHELVES, '(!focused && PathOf(list->GetListItem(selected, INFOFLAG_LISTITEM_ABSOLUTE)) ==\n                                shelf.front)', '(!focused)'),
+    ('the one with the focus lost', SHELVES, '(gone || (!focused &&', '(gone || (true &&'),
+    ('what follows not looked for after a video', SHELVES, 'const bool gone = !m_played.empty()', 'const bool gone = false && !m_played.empty()'),
+    ('the first card after any video', SHELVES, ' && !Has(*list, m_played);', ';'),
+    ('the video told as gone each time', SHELVES_H, '    m_touched = true;\n    m_played.clear();\n', '    m_touched = true;\n'),
+    ('an add-on that starts with Kodi', SHELVES, 'Playing() ||\n      (m_section == FIRST && !m_touched))', 'Playing())'),
+    ('a next episode looked for as Kodi starts', SHELVES, 'm_section != FIRST || !m_touched || m_copies', 'm_section != FIRST || m_copies'),
+    ('a section that waits for a key', SHELVES, '(m_section == FIRST && !m_touched)', '!m_touched'),
+    ('Home that waits again after a window', SHELVES, '  m_next.reset();\n  m_touched = true;\n', '  m_next.reset();\n'),
+)
+
+FIRST = (
+    ('the first episode of those marked together', NEXT, '(!last || it->played >= last->played))', '(!last || it->played > last->played))'),
+    ('a special as the last one seen', NEXT, 'if (it->seen && it->season > 0 &&', 'if (it->seen &&'),
+    ('an episode already seen as the next one', NEXT, ' && (!it->seen || it->partWay))\n', ')\n'),
+    ('the next one before the one left half way', NEXT, '(!last || !next || part->played >= last->played || next->partWay)',
+     '(!last || !next)'),
+    ('a series put where a new episode arrived long ago', NEXT, 'next->added > last->played', 'true'),
+    ('a finished series', NEXT, '    else if (next)\n', '    else if (last && (next = last))\n'),
+    ('the oldest first', NEXT, 'std::ranges::stable_sort(all, std::ranges::greater{}, &Going::when);',
+     'std::ranges::stable_sort(all, {}, &Going::when);'),
+    ('a folder as the next episode', NEXT, 'if (list[i].plays && !list[i].other && list', 'if (!list[i].other && list'),
+    ('any later episode as the next one', NEXT, '          (!best || place(list[i]) < place(list[*best])))\n', '          true)\n'),
+    ('the next by its place, with numbers that say that there is none', NEXT,
+     'if (best || std::ranges::any_of(list, [](const Listing& entry) { return entry.episode > 0; }))', 'if (best)'),
+    ('the next of one that is there twice', NEXT, ' || std::ranges::count(list, true, &Listing::same) != 1)', ')'),
+    ('trailers', NEXT, '(episode ? 60.0 : 600.0)', '60.0'),
+    ('a mark that is taken for that of a video that its add-on plays', NEXT, '  if (known && partWay)', '  if (partWay)'),
+    ('an episode that was seen, forgotten', NEXT, 'return episode ? Became::SEEN : Became::GONE;', 'return Became::GONE;'),
+    ('the next episode, gone as it has no mark', NEXT, 'return left && known ? Became::GONE', 'return known ? Became::GONE'),
+    ('a video that its add-on plays, gone as it has no mark', NEXT, 'return left && known ? Became::GONE', 'return left ? Became::GONE'),
+    ('back in the row by itself', NEXT, 'all[i].touched > all[i].hidden', 'all[i].when > all[i].hidden'),
+    ('a title twice', NEXT, 'return all[other].title == all[i].title;', 'return other == i;'),
+    ('a year is old from today', NEXT, 'const auto newest = last == whens.end() ? std::nullopt : DayOf(*last);',
+     'const auto newest = DayOf(now);'),
+    ('the last one of a clock that was wrong', NEXT, 'return when <= now; });', 'return !when.empty(); });'),
+    ('a week is long ago', NEXT, 'constexpr int OLD_DAYS = 183;', 'constexpr int OLD_DAYS = 7;'),
+    ('nothing is long ago', NEXT, 'constexpr int OLD_DAYS = 183;', 'constexpr int OLD_DAYS = 100000;'),
+    ('half a year to the day is old', NEXT, '*newest - *day > OLD_DAYS', '*newest - *day >= OLD_DAYS'),
+    ('one without a date is old', NEXT, 'return day && *newest', 'return !day || *newest'),
+    ('the next one is of another series', NEXT, 'if (list[i].plays && !list[i].other && ', 'if (list[i].plays && '),
+    ('and so by its place', NEXT, 'next == list.end() || next->other ?', 'next == list.end() ?'),
+    ('no end of the row', NEXT, 'if (chosen.size() < limit && ', 'if (\n'),
+    ('rows chosen that are the usual ones again', FIRST_ROWS, '    if (setting.starts_with(START) && setting.size() <= MAX_SETTING)\n',
+     '    if (setting.size() > START.size() && setting.starts_with(START) && setting.size() <= MAX_SETTING)\n'),
+    ('a row of an add-on that is not there', FIRST_ROWS, 'std::ranges::find(keys, id) != keys.end()', 'true'),
+    ('a new row of an add-on at the end', FIRST_ROWS, '        if (!rows[i].library || rows[i].id == LIBRARY_ROWS.front().id)\n', ''),
+    ('a row that would cut the setting', FIRST_ROWS, "c <= 0x20 || c == ',' || c >= 0x7f", 'c <= 0x20 || c >= 0x7f'),
+    ('a row of the library twice', FIRST_ROWS, 'Count() >= MAX || Find(row.id) < Count() ||', 'Count() >= MAX ||'),
+    ('what goes on in the second place', FIRST_ROWS, 'std::rotate(m_rows.begin(), m_rows.end() - 1, m_rows.end());', ';'),
+    ('two spaces for two signs', FOLD, "if (!folded.empty() && folded.back() != L' ')", 'if (!folded.empty())'),
+    ('an accent of its own', FOLD, '    if (IsMark(c))\n      continue;\n', ''),
+    ('letters of the keyboard of Japan', FOLD, '  if (c >= 0xFF01 && c <= 0xFF5E)\n', '  if (false)\n'),
+    ('words inside a word', FOLD, "if (at == 0 || name[at - 1] == L' ' || name[at] >= 0x0E00)", 'if (true)'),
+    ('a title in Japanese only by its beginning', FOLD, ' || name[at] >= 0x0E00)', ')'),
+    ('one word of two', FOLD, '      return Match::NONE;\n    rest', '      break;\n    rest'),
+)
+
+PAGE_ROWS = (
+    ('a copy of a folder of Kodi', SHELVES, '  if (PluginId(url).empty())\n    return;\n  CServiceBroker', '  CServiceBroker'),
+    ('a copy of one is read', SHELVES, 'if (PluginId(url).empty() || text.empty()', 'if (text.empty()'),
+    ('one folder at a time', SHELVES,
+     '[&addon](const auto& other)\n                            { return other->asked && Owner(other->source.url) == addon; }',
+     '[&shelf](const auto& other)\n                            { return other->asked && PluginId(other->source.url) == PluginId(shelf->source.url); }'),
+    ('a folder that is called an add-on', SHELVES, 'PluginId(shelf->source.url).empty() ? 1040 : 66009', '66009'),
+    ('add-ons inside a folder', CHOOSER, '(folder.IsOwn() ? !IsOwnFolder(url) : PluginId(url).empty())',
+     '(!IsOwnFolder(url) && PluginId(url).empty())'),
+    ('folders beside a film are not offered', SHELVES, 'const bool title = own ? TypeOf(entries[i]) != Content::NOTHING', 'const bool title = false ? false'),
+    ('a series is offered as a folder', SHELVES, 'const bool title = own ? TypeOf(entries[i]) != Content::NOTHING', 'const bool title = own ? false'),
+    ('a folder of a disk does not open', 'windows/GUIWindowHadesRows.h', 'IsMenu() || (IsOwn() && !children.empty())', 'IsMenu()'),
+    ('its folders are forgotten', CHOOSER, 'if (folder.IsMenu() || folder.IsOwn() || root)', 'if (folder.IsMenu() || root)'),
+    ('a source twice', CHOOSER, 'std::ranges::find(m_addons, source.key, &Source::key) == m_addons.end()', 'true'),
+    ('a folder that is only offered', CHOOSER, 'if (source.kind != Source::Kind::FAVOURITE)\n', 'if (source.kind == Source::Kind::ADDON)\n'),
+    ('the first page before the library answers', SHELVES, 'm_shown ? "rows" : listed ? "nothing" : ""',
+     'something ? "rows" : "nothing"'),
+    ('an invitation while an add-on is asked', SHELVES, 'something = something || !IsEmpty(*shelf);',
+     'something = something || shelf->filled;'),
+    ('a card of another row for one without a title', SHELVES, '  if (row && !item && m_hero)\n    return;', '  if (false)\n    return;'),
+    ('the first title that answers', SHELVES, 'if (m_section != FIRST || !m_shown)', 'if (m_section != FIRST)'),
+    ('a list of the library that is not looked at again', SHELVES, '  list->UpdateListProvider();\n', ''),
+    ('the picture behind each card that goes by', SHELVES, '(!m_scene || now - m_heroSince >= SCENE_DELAY)', '(true)'),
+    ('logotypes of titles that are written', SHELVES, 'list && skin && !skin->GetBool(skin->TranslateBool("hades_text_titles"))',
+     'list && skin'),
+    ('no logotype ahead', SHELVES, 'for (const int beside : {1, -1, 2})', 'for (const int beside : {9})'),
+    ('words that wait', SHELVES, '    bind(ID_HERO, item);\n', '    if (m_scene)\n      bind(ID_HERO, m_scene);\n'),
+    ('the top on the button of the whole folder', SHELVES, 'file && !IsMore(*file) &&', 'file &&'),
+    ('the top on a shortcut', SHELVES, ' && shelf->library != "shortcuts" ? item', ' ? item'),
+    ('the first row each time that the focus is in the menu', SHELVES,
+     '          (shelf->library.empty() ? shelf->source.key : shelf->library) == m_heroRow)\n        item',
+     '          false)\n        item'),
+    ('two series at a time', SHELVES, '  if (m_next)\n  {\n    if (m_next->Done())\n      m_next.reset();\n    return;\n  }\n', ''),
+    ('the next episode while something plays', SHELVES, ' < SETTLE || Playing())\n    return;\n  auto finished',
+     ' < SETTLE)\n    return;\n  auto finished'),
+    ('a folder that could not be read is one without more', SHELVES, '  else\n    NotFoundNow(m_finished);\n',
+     '  else\n    FoundNext(m_finished, nullptr);\n'),
+    ('a folder read for nobody', SHELVES, 'NextEpisode::~NextEpisode()\n{\n  m_request->wanted = false;\n', 'NextEpisode::~NextEpisode()\n{\n'),
+    ('the episodes of another series with the rest', SHELVES, ' ||\n                                    KODI::UTILS::Fold(tag.m_strShowTitle) == show))\n',
+     ' ||\n                                    true))\n'),
+    ('a folder of episodes as one of them', SHELVES, '      if (!item->IsFolder() && item->IsPlugin() && item->HasVideoInfoTag())',
+     '      if (item->IsPlugin() && item->HasVideoInfoTag())'),
+    ('an episode without its number', SHELVES, 'tag.m_iEpisode >= 0 && (tag', '(tag'),
+    ('the folder of the episodes read for nobody', SHELVES, 'Episodes::~Episodes()\n{\n  m_request->wanted = false;\n', 'Episodes::~Episodes()\n{\n'),
+    ('the titles behind a code', SHELVES, '    Set("Hades.Home.first.Shows", ClassicHome() ? "" : "off");\n', ''),
+    ('no way to what was left long ago', SHELVES, 'LibraryRowPath(shelf.library), MAX_TITLES, true);',
+     'LibraryRowPath(shelf.library), MAX_TITLES, shelf.library != CONTINUE);'),
+    ('the rows of the library on the page of before', SOURCES, 'return !skin || skin->GetBool(skin->TranslateBool("hades_classic_home"));', 'return false;'),
+    ('the order of the first page by that of the add-ons', CHOOSER, 'if (it->where == Where::ROW && !ClassicHome())', 'if (false)'),
+    ('a row offered twice', CHOOSER, 'if (rows.Find(row.id) == rows.Count() &&\n', 'if (\n'),
+    ('rows of films without films', CHOOSER, '(row.id == "episodes" ? series : films)', 'true'),
+    ('one row more than fit', CHOOSER, 'if (rows.Count() >= MAX_FIRST)', 'if (false)'),
+    ('the wrong add-on under those of the library', CHOOSER, '  index -= m_offers.size();\n', ''),
+    ('what goes on at the end', CHOOSER, 'id == "continue" ? !rows.AddFirst({chosen, true}) : !rows', '!rows'),
+    ('over the change of somebody else on the first page', SOURCES, ' || current->first != before.first)', ')'),
+)
+
 ROW = (
+    ('a folder asked of an add-on', PROVIDER, 'KODI::HOME::IsOwnFolder(m_url)', 'false'),
+    ('a list whole in a row', PROVIDER, 'limit = std::min(limit, items.GetProperty("node.row").asInteger32());', ''),
+    ('an add-on says how many', PROVIDER, 'if (!m_request && m_sort.sortBy == SortBy::NONE && items', 'if (m_sort.sortBy == SortBy::NONE && items'),
+    ('so many of another order', PROVIDER, 'if (!m_request && m_sort.sortBy == SortBy::NONE && items', 'if (!m_request && items'),
     ('a late answer', PROVIDER, ' &&\n                        m_request->Wanted()\n', '\n'),
     ('a failure that empties the row', PROVIDER,
      '      m_request->state = CPluginRequest::State::FAILED;\n      return false;\n',
@@ -264,19 +466,56 @@ ROW = (
     ('a disabled add-on', PLUGIN, 'IsCancelled() const\n{\n  return m_cancelled ||',
      'IsCancelled() const\n{\n  return false && m_cancelled &&'),
     ('half a minute for each row', PLUGIN, 'return m_request ? 3s :', 'return m_request ? 30s :'),
+    ('a suggestion that is opened as a folder', PROVIDER,
+     '  if (KODI::HOME::IsToUse(*targetItem))\n    return KODI::HOME::Use(*targetItem);\n', ''),
+    ('a series without its page', PROVIDER, 'if (KODI::HOME::OpenPage(*targetItem))', 'if (false)'),
+    ('a click that nobody notes', PROVIDER,
+     '      return false;\n  }\n  KODI::HOME::Launched(*targetItem, m_currentUrl);\n'
+     '  if (KODI::HOME::IsContinue(*targetItem))\n    return GoOn(targetItem);\n\n  const CExecString',
+     '      return false;\n  }\n'
+     '  if (KODI::HOME::IsContinue(*targetItem))\n    return GoOn(targetItem);\n\n  const CExecString'),
+    ('a play key that nobody notes', PROVIDER,
+     '  KODI::HOME::Launched(*targetItem, m_currentUrl);\n'
+     '  if (KODI::HOME::IsContinue(*targetItem))\n    return GoOn(targetItem);\n\n  // video play',
+     '  if (KODI::HOME::IsContinue(*targetItem))\n    return GoOn(targetItem);\n\n  // video play'),
+    ('a play key that asks again', PROVIDER,
+     '  if (KODI::HOME::IsContinue(*targetItem))\n    return GoOn(targetItem);\n\n  // video play',
+     '  // video play'),
+    ('a click that asks again', PROVIDER,
+     '  if (KODI::HOME::IsContinue(*targetItem))\n    return GoOn(targetItem);\n\n  const CExecString',
+     '  const CExecString'),
+    ('what goes on, from the beginning', PROVIDER,
+     'CExecString{"PlayMedia", *item, "resume"}', 'CExecString{"PlayMedia", *item, ""}'),
+    ('what plays, begun again', PROVIDER, 'if (player->IsPlayingVideo() && g_application',
+     'if (false && g_application'),
+    ('any film for the one that plays', PROVIDER,
+     'player->IsPlayingVideo() && g_application.CurrentFileItem().IsSamePath(item.get())', 'player->IsPlayingVideo()'),
+    ('an add-on that is played and not run', PROVIDER,
+     'else if (item->IsPlugin() && item->GetProperty("Continue.Runs").asBoolean())', 'else if (false)'),
+    ('a file that is run', PROVIDER,
+     'else if (item->IsPlugin() && item->GetProperty("Continue.Runs").asBoolean())',
+     'else if (item->GetProperty("Continue.Runs").asBoolean())'),
+    ('a page that is not opened from another', BUILTINS, 'else if (activeWindow && iWindow == WINDOW_HADES_PAGE',
+     'else if (false && iWindow == WINDOW_HADES_PAGE'),
+    ('a page over any window', BUILTINS, ' && activeWindow->GetID() == iWindow &&\n', ' &&\n'),
+    ('any window for a page', BUILTINS, 'activeWindow && iWindow == WINDOW_HADES_PAGE && activeWindow->GetID() == iWindow',
+     'activeWindow && activeWindow->GetID() == WINDOW_HADES_PAGE'),
 )
 
 
 def caught(root, module, folder, mutant):
     name, file, old, new = mutant
     with tempfile.TemporaryDirectory() as directory:
-        exe = module.build(root / folder, Path(directory), {file: ((old, new),)})
+        try:
+            exe = module.build(root / folder, Path(directory), {file: ((old, new),)})
+        except subprocess.CalledProcessError:
+            return name, None  # (it does not compile: it shows nothing)
         try:
             result = subprocess.run([exe], capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
             return name, 'it does not end'
     failed = [line for line in result.stderr.decode(errors='replace').splitlines()
-              if line.startswith(('Home pins ', 'Home: ', 'Home video row: '))]
+              if line.startswith(('Home pins ', 'Home: ', 'Home video row: ', 'Home, first page: '))]
     if result.returncode == 0:
         return name, None
     return name, failed[0] if failed else 'it stops with an error'
@@ -285,16 +524,22 @@ def caught(root, module, folder, mutant):
 if __name__ == '__main__':
     tree = Path(sys.argv[1]).resolve() / 'xbmc'
     plan = ([(tree, home_pins, 'windows', mutant) for mutant in ORDER] +
-            [(tree, home_sources, 'windows', mutant) for mutant in HOME] +
-            [(tree, home_rows, 'windows', mutant) for mutant in RISE] +
+            [(tree, home_sources, 'windows', mutant) for mutant in HOME + BACK + WORDS] +
+            [(tree, home_rows, 'windows', mutant) for mutant in RISE + PAGE_ROWS + AGAIN] +
+            [(tree, home_first, 'windows', mutant) for mutant in FIRST] +
             [(tree, home_video_row, '', mutant) for mutant in ROW])
+    # A change of code that is not there any more is told now, and not when its turn comes.
+    gone = [name for root, _, folder, (name, file, old, _) in plan if (root / file).read_text().count(old) != 1]
+    if gone:
+        sys.exit('Not in the code, or more than once: ' + ', '.join(gone))
+    # Each one is told when it ends: what stops this half way does not lose the others.
+    results = []
     with ThreadPoolExecutor(int(os.environ.get('REGRESS_JOBS', '4'))) as pool:
-        results = list(pool.map(lambda task: caught(*task), plan))
+        for done in as_completed(pool.submit(caught, *task) for task in plan):
+            results.append(done.result())
+            name, how = results[-1]
+            if not how or '-v' in sys.argv:
+                print(f'{name}: {how}' if how else f'Not caught: {name}', file=sys.stderr, flush=True)
     missed = [name for name, how in results if not how]
-    for name in missed:
-        print('Not caught:', name, file=sys.stderr)
-    if '-v' in sys.argv:
-        for name, how in results:
-            print(f'{name}: {how}', file=sys.stderr)
     print(f'Home source mutants caught: {len(results) - len(missed)}/{len(results)}')
     sys.exit(bool(missed))

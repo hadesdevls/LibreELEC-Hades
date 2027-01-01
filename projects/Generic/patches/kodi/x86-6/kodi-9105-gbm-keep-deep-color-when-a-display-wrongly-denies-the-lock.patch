@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:59:49 +0000
+Subject: [PATCH] GBM: keep deep color when a display wrongly denies the lock
+
+An Intel laptop went back to 8 bits after two seconds of 4K HDR in 10
+bits, with a blink, because the sound bar on its HDMI port said that two
+of the three channels were not locked. The TV was showing the picture.
+Hades now also reads how many wrong characters the display counts, and
+keeps the link when there are no more than the reset of the scrambler
+makes.
+---
+ xbmc/windowing/gbm/DeepColourLock.h           | 39 +++++++++++
+ xbmc/windowing/gbm/HdrMoreBits.h              | 54 +++++++++++++++
+ xbmc/windowing/gbm/HotplugRelink.h            |  3 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 67 ++++++++++++++++---
+ 4 files changed, 154 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/DeepColourLock.h b/xbmc/windowing/gbm/DeepColourLock.h
+index 5063a6abfa4be33c4e7104fcd28724cf43110772..4cc73ade70087a19c8e4d08bd89510b1bfb3cf1a 100644
+--- a/xbmc/windowing/gbm/DeepColourLock.h
++++ b/xbmc/windowing/gbm/DeepColourLock.h
+@@ -36,6 +36,11 @@
+  * (HDR_MORE_BITS::LockOf()), that mode goes out at 8 bits for the rest of the session, the log
+  * says why, and the output is set again at once. A display that locked is left as it is, and the
+  * log says what it said. Only reads; only that bus.
++ *
++ * A display that says "not locked" is asked how many characters it counts as wrong as well, and is
++ * left as it is where the link arrives whole (HDR_MORE_BITS::ArrivesWhole()); and it is asked up to
++ * three times, AGAIN_MS apart: a receiver or a sound bar in between sets its own link to the TV up
++ * again after each change.
+  */
+ namespace KODI::WINDOWING::GBM::DEEP_LOCK
+ {
+@@ -97,6 +102,40 @@ constexpr bool Wanted(bool managedHdmi, bool nvidia, uint64_t maxBpc, int clockK
+   return managedHdmi && !nvidia && maxBpc >= 10 && DeepGoesScrambled(clockKHz) && !capped;
+ }
+ 
++//! What a read of the SCDC says of the link (a HOTPLUG_RELINK::ScdcRead)
++template<typename Read>
++HDR_MORE_BITS::Lock LockOfRead(const Read& read)
++{
++  const HDR_MORE_BITS::Lock lock = HDR_MORE_BITS::LockOf(read.flags, read.config, true);
++  const bool setUp = read.config && (*read.config & 0x03) == 0x03;
++  return lock == HDR_MORE_BITS::Lock::NOT_LOCKED && setUp && read.whole
++             ? HDR_MORE_BITS::Lock::LOCKED
++             : lock;
++}
++
++inline constexpr int READS = 3;
++inline constexpr int64_t AGAIN_MS = 500;
++
++//! The display's SCDC, read again where it says that the display did not lock: read(), wait(ms)
++template<typename Read, typename Wait>
++auto ReadSettled(Read&& read, Wait&& wait)
++{
++  auto last = read();
++  for (int i = 1; i < READS && LockOfRead(last) == HDR_MORE_BITS::Lock::NOT_LOCKED; ++i)
++  {
++    wait(AGAIN_MS);
++    last = read();
++  }
++  return last;
++}
++
++//! The lines that a mode sends in a second (0 without one)
++template<typename Mode>
++double LinesPerSecond(const Mode* mode)
++{
++  return mode && mode->htotal > 0 ? static_cast<double>(mode->clock) * 1000.0 / mode->htotal : 0.0;
++}
++
+ enum class Step
+ {
+   WAIT, //!< nothing yet
+diff --git a/xbmc/windowing/gbm/HdrMoreBits.h b/xbmc/windowing/gbm/HdrMoreBits.h
+index 61eeabb2f0cde13e2b65bf55bb5456c38360e78d..61471e399d1655eb40f6bb4cbfa84aa633807811 100644
+--- a/xbmc/windowing/gbm/HdrMoreBits.h
++++ b/xbmc/windowing/gbm/HdrMoreBits.h
+@@ -39,6 +39,7 @@
+ #include "utils/log.h"
+ 
+ #include <array>
++#include <cstddef>
+ #include <cstdint>
+ #include <fstream>
+ #include <optional>
+@@ -180,6 +181,59 @@ constexpr Lock LockOf(std::optional<uint8_t> flags, std::optional<uint8_t> confi
+   return Lock::LOCKED;
+ }
+ 
++/*!
++ * \brief The characters that a display counted as wrong in each channel since they were read last
++ *        (HDMI 2.0, Character Error Detection: SCDC 0x50 to 0x56; reading them sets them to zero)
++ */
++struct WrongCharacters
++{
++  std::array<unsigned int, 3> count{};
++  std::array<bool, 3> valid{};
++};
++
++//! What the seven registers say; nothing where their checksum does not hold
++constexpr std::optional<WrongCharacters> WrongCharactersOf(const std::array<uint8_t, 7>& bytes)
++{
++  unsigned int sum = 0;
++  for (const uint8_t b : bytes)
++    sum += b;
++  if ((sum & 0xff) != 0)
++    return std::nullopt;
++  WrongCharacters wrong;
++  for (size_t i = 0; i < wrong.count.size(); ++i)
++  {
++    wrong.count[i] = bytes[2 * i] | (bytes[2 * i + 1] & 0x7fu) << 8;
++    wrong.valid[i] = (bytes[2 * i + 1] & 0x80) != 0;
++  }
++  return wrong;
++}
++
++/*!
++ * \brief Whether a scrambled link arrives whole, though its display says a channel is not locked
++ *
++ * A source resets the scrambler with eight control characters sent as they are (HDMI 2.0, the
++ * scrambler synchronization control period), and Intel sends them every other line. A sound bar of
++ * TCL takes them for wrong characters: beside an Intel laptop of 12th generation it never says that
++ * the channels 1 and 2 are locked (Status_Flags_0 0x43), at 3840x2160 at 60 Hz in 8 bits as at
++ * 24 Hz in 10, and counts 0.50 and 0.49 wrong characters for each line of either, no more and no
++ * less, while the TV shows both; beside a GeForce and a Radeon it says that all are locked. A channel
++ * that is really not read fills its counter (32,767) in a moment.
++ * \param lines how many lines went out while they were counted
++ */
++constexpr bool ArrivesWhole(const WrongCharacters& wrong, double lines)
++{
++  if (!(lines > 0.0))
++    return false;
++  for (size_t i = 0; i < wrong.count.size(); ++i)
++    if (!wrong.valid[i] || wrong.count[i] > lines * 0.55 + 16.0)
++      return false;
++  return true;
++}
++
++//! How long the display counts for it: 32,767 is over a channel's count at one wrong character for
++//! every other line in up to 160 ms of any mode of a scrambled link
++inline constexpr int64_t COUNT_MS = 100;
++
+ //! How long after the commit that put it out the display's SCDC is read: the display has had time
+ //! to lock and to change its picture mode (as CDVMenusKeep waits before its question)
+ inline constexpr int64_t CHECK_AFTER_MS = 2500;
+diff --git a/xbmc/windowing/gbm/HotplugRelink.h b/xbmc/windowing/gbm/HotplugRelink.h
+index 50a923fce205ff347bbbcc37b770a2880765f2cb..057ef3c49e1a299eb9feccc53c24d2f4c580e059 100644
+--- a/xbmc/windowing/gbm/HotplugRelink.h
++++ b/xbmc/windowing/gbm/HotplugRelink.h
+@@ -153,6 +153,8 @@ constexpr uint8_t SCDC_ADDRESS = 0x54;
+ constexpr uint8_t SCDC_TMDS_CONFIG = 0x20; //!< bit 0 Scrambling_Enable, bit 1 TMDS_Bit_Clock_Ratio
+ constexpr uint8_t SCDC_SCRAMBLER_STATUS = 0x21; //!< bit 0 Scrambling_Status
+ constexpr uint8_t SCDC_CONFIG_1 = 0x31; //!< bits 3:0 FRL_Rate (0: TMDS), bits 7:4 FFE_Levels
++//! seven registers: how many characters were wrong, two for each channel, and a checksum
++constexpr uint8_t SCDC_WRONG_CHARACTERS = 0x50;
+ constexpr uint8_t SCDC_STATUS_FLAGS_0 = 0x40; //!< bit 0 Clock_Detected, bits 1-3 Ch0-2_Locked
+ //! nvidia-drm's NV_DDC_I2C_PORT where the connector has no DDC port that it knows
+ constexpr uint64_t NO_DDC_PORT = 255;
+@@ -331,6 +333,7 @@ struct ScdcRead
+   std::optional<uint8_t> flags; //!< Status_Flags_0, where it was read (HDR_MORE_BITS::LockOf())
+   bool confirmed = false; //!< a second read, CONFIRM_MS after the first, says SinkLost() too
+   std::optional<uint8_t> frl; //!< Config_1, including the negotiated rate
++  bool whole = false; //!< a scrambled link arrives whole all the same (HDR_MORE_BITS::ArrivesWhole())
+ };
+ 
+ /*!
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index d43af184d0ed962d0201f24efa3bb0607bd25ad2..93c49a6f88bec201542544f4eb9cab112bd3e31f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -2272,19 +2272,24 @@ public:
+     return true;
+   }
+   bool Block32(uint8_t address, uint8_t offset, uint8_t* out)
++  {
++    return Block(address, offset, out, 32);
++  }
++  //! Up to 32 bytes in one read (I2C_SMBUS_BLOCK_MAX)
++  bool Block(uint8_t address, uint8_t offset, uint8_t* out, uint8_t size)
+   {
+     if (!(m_funcs & I2C_FUNC_SMBUS_READ_I2C_BLOCK))
+       return Refused();
+     i2c_smbus_data data = {};
+-    data.block[0] = 32;
++    data.block[0] = size;
+     if (!Transfer(address, offset, I2C_SMBUS_I2C_BLOCK_DATA, data))
+       return false;
+-    if (data.block[0] != 32)
++    if (data.block[0] != size)
+     {
+       m_error = EIO;
+       return false;
+     }
+-    std::memcpy(out, &data.block[1], 32);
++    std::memcpy(out, &data.block[1], size);
+     return true;
+   }
+   int Error() const { return m_error; }
+@@ -2330,7 +2335,8 @@ private:
+ HOTPLUG_RELINK::ScdcRead ReadScdcThrough(int adapter,
+                                          std::string named,
+                                          std::vector<uint8_t> edid,
+-                                         HOTPLUG_RELINK::Link link);
++                                         HOTPLUG_RELINK::Link link,
++                                         double linesPerSecond = 0.0);
+ 
+ HOTPLUG_RELINK::ScdcRead ReadScdcOf(std::string device,
+                                     unsigned int port,
+@@ -2410,10 +2416,14 @@ int ConnectorDdcAdapter(int drmFd, const std::string& connectorName)
+   return number;
+ }
+ 
++// \param linesPerSecond the lines that a scrambled link sends in a second: where the display sees its
++//        scrambling and does not say that it is locked, its counts of wrong characters are read
++//        too (HDR_MORE_BITS::ArrivesWhole()); 0: they are not
+ HOTPLUG_RELINK::ScdcRead ReadScdcThrough(int adapter,
+                                          std::string named,
+                                          std::vector<uint8_t> edid,
+-                                         HOTPLUG_RELINK::Link link)
++                                         HOTPLUG_RELINK::Link link,
++                                         double linesPerSecond)
+ {
+   using namespace HOTPLUG_RELINK;
+   ScdcRead read;
+@@ -2472,6 +2482,35 @@ HOTPLUG_RELINK::ScdcRead ReadScdcThrough(int adapter,
+           : "says nothing that can be read for this link");
+   if (read.sink == Sink::UNKNOWN)
+     read.said += StringUtils::Format(" ({}, {})", std::strerror(i2c.Error()), unknown);
++  if (linesPerSecond > 0.0 && link == Link::TMDS_SCRAMBLED && read.sink == Sink::NOT_LOCKED &&
++      (status & 0x01) != 0)
++  {
++    using namespace HDR_MORE_BITS;
++    // (the first read sets the counts to zero; what is between the ends of both is counted)
++    std::array<uint8_t, 7> counts{};
++    const auto now = [] { return std::chrono::steady_clock::now(); };
++    bool counted = i2c.Block(SCDC_ADDRESS, SCDC_WRONG_CHARACTERS, counts.data(), counts.size());
++    const auto from = now();
++    if (counted)
++    {
++      std::this_thread::sleep_for(std::chrono::milliseconds(COUNT_MS));
++      counted = i2c.Block(SCDC_ADDRESS, SCDC_WRONG_CHARACTERS, counts.data(), counts.size());
++    }
++    const double lines = std::chrono::duration<double>(now() - from).count() * linesPerSecond;
++    const auto wrong = counted ? WrongCharactersOf(counts) : std::nullopt;
++    if (wrong)
++    {
++      read.whole = ArrivesWhole(*wrong, lines);
++      read.said += StringUtils::Format(
++          "; it counts {}, {} and {} wrong characters in {:.0f} lines{}", wrong->count[0],
++          wrong->count[1], wrong->count[2], lines,
++          read.whole ? ", at most the one for every other line with which the source resets the "
++                       "scrambler: the link arrives whole"
++                     : "");
++    }
++    else
++      read.said += "; its counts of wrong characters could not be read";
++  }
+   return read;
+ }
+ } // namespace
+@@ -3129,7 +3168,7 @@ void CWinSystemGbmGLESContext::LookForDeepLock()
+     if (!std::exchange(m_deepLockReadCurrent, false) || !check.armed)
+       return; // Keep any newer check armed for its own read.
+     check.readInFlight = false;
+-    check.lock = HDR_MORE_BITS::LockOf(read.flags, read.config, true);
++    check.lock = LockOfRead(read);
+     said = read.said;
+   }
+   const Step step = Next(check);
+@@ -3157,9 +3196,19 @@ void CWinSystemGbmGLESContext::LookForDeepLock()
+     {
+       try
+       {
+-        m_deepLockRead = std::async(std::launch::async, ReadScdcThrough, adapter,
+-                                    StringUtils::Format("the DDC of {}", connector->GetName()),
+-                                    own->second.second, HOTPLUG_RELINK::Link::TMDS_SCRAMBLED);
++        m_deepLockRead = std::async(
++            std::launch::async,
++            [adapter, named = StringUtils::Format("the DDC of {}", connector->GetName()),
++             edid = own->second.second, lines = LinesPerSecond(drm->GetSelectedMode())]
++            {
++              return ReadSettled(
++                  [&]
++                  {
++                    return ReadScdcThrough(adapter, named, edid,
++                                           HOTPLUG_RELINK::Link::TMDS_SCRAMBLED, lines);
++                  },
++                  [](int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
++            });
+         m_deepLockReadCurrent = true;
+         return;
+       }

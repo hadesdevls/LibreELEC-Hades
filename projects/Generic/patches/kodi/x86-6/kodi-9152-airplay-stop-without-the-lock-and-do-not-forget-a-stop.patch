@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:46:49 +0000
+Subject: [PATCH] AirPlay: stop without the lock, and do not forget a stop
+
+Turning AirPlay off, or changing its port or its password, could freeze
+Kodi: the server waited for a thread that needed the lock that it held.
+It now stops without that lock. A stop that came as the thread started
+was lost, and is now kept.
+---
+ xbmc/network/AirPlayServer.cpp  | 37 +++++++++++++++++++++++----------
+ xbmc/network/AirPlayServer.h    |  1 +
+ xbmc/network/AirTunesServer.cpp |  1 -
+ 3 files changed, 27 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/network/AirPlayServer.cpp b/xbmc/network/AirPlayServer.cpp
+index 90ac192fef15d717697ef4fff478ebbc07b8f9a0..97ac6f8ae233d8c7a3da3a5b2512afaf77db7a0c 100644
+--- a/xbmc/network/AirPlayServer.cpp
++++ b/xbmc/network/AirPlayServer.cpp
+@@ -64,6 +64,7 @@ using namespace std::chrono_literals;
+ #define AIRPLAY_STATUS_NOT_IMPLEMENTED     501
+ #define AIRPLAY_STATUS_NO_RESPONSE_NEEDED  1000
+ 
++CCriticalSection CAirPlayServer::ServerStartStopLock;
+ CCriticalSection CAirPlayServer::ServerInstanceLock;
+ CAirPlayServer *CAirPlayServer::ServerInstance = NULL;
+ int CAirPlayServer::m_isPlaying = 0;
+@@ -196,6 +197,7 @@ void CAirPlayServer::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+ 
+ bool CAirPlayServer::StartServer(int port, bool nonlocal)
+ {
++  std::unique_lock startStopLock(ServerStartStopLock);
+   StopServer(true);
+ 
+   std::unique_lock lock(ServerInstanceLock);
+@@ -253,25 +255,39 @@ void ClearPhotoAssetCache()
+ 
+ void CAirPlayServer::StopServer(bool bWait)
+ {
+-  std::unique_lock lock(ServerInstanceLock);
++  std::unique_lock startStopLock(ServerStartStopLock);
+   //clean up the photo cache temp folder
+   ClearPhotoAssetCache();
+ 
+-  if (ServerInstance)
++  // Never wait with ServerInstanceLock held: the thread takes it for a request that changes the
++  // volume, and so does an announcement that is being handled, which the destructor waits for
++  CAirPlayServer* server = nullptr;
+   {
+-    if (bWait)
+-      ServerInstance->m_stopRequests.Set();
+-    ServerInstance->StopThread(bWait);
+-    if (bWait)
+-    {
+-      delete ServerInstance;
+-      ServerInstance = NULL;
+-    }
++    std::unique_lock lock(ServerInstanceLock);
++    server = ServerInstance;
+   }
++  if (!server)
++    return;
++
++  if (!bWait)
++  {
++    server->StopThread(false);
++    return;
++  }
++
++  server->m_stopRequests.Set();
++  server->StopThread(true);
++  {
++    // not before: the requests that the thread was handling use the instance
++    std::unique_lock lock(ServerInstanceLock);
++    ServerInstance = nullptr;
++  }
++  delete server;
+ }
+ 
+ bool CAirPlayServer::IsRunning()
+ {
++  std::unique_lock lock(ServerInstanceLock);
+   if (ServerInstance == NULL)
+     return false;
+ 
+@@ -345,7 +361,6 @@ void CAirPlayServer::Process()
+ {
+   // StopServer(true) may be waiting on the app thread for this one
+   const KODI::MESSAGING::CApplicationMessenger::CStopScope stopScope(m_stopRequests);
+-  m_bStop = false;
+   static int sessionCounter = 0;
+ 
+   while (!m_bStop)
+diff --git a/xbmc/network/AirPlayServer.h b/xbmc/network/AirPlayServer.h
+index bad1c72100d380b2d46f2178747c759858c8184d..519638a6c8950d95577622cab27d9217fbf3390e 100644
+--- a/xbmc/network/AirPlayServer.h
++++ b/xbmc/network/AirPlayServer.h
+@@ -107,6 +107,7 @@ private:
+   // waits.
+   CEvent m_stopRequests{true};
+ 
++  static CCriticalSection ServerStartStopLock; //!< for a whole start or stop, before the other one
+   static CCriticalSection ServerInstanceLock;
+   static CAirPlayServer *ServerInstance;
+ };
+diff --git a/xbmc/network/AirTunesServer.cpp b/xbmc/network/AirTunesServer.cpp
+index ac4745209bc92ce40d1137fc59263fc047090117..7ec7162dc453c000bec931878c3866df75266176 100644
+--- a/xbmc/network/AirTunesServer.cpp
++++ b/xbmc/network/AirTunesServer.cpp
+@@ -246,7 +246,6 @@ bool CAirTunesServer::OnAction(const CAction &action)
+ 
+ void CAirTunesServer::Process()
+ {
+-  m_bStop = false;
+   while(!m_bStop)
+   {
+     if (m_streamStarted)

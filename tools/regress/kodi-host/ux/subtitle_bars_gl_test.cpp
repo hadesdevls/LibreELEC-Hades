@@ -7,7 +7,7 @@
 // full range, a texture taller than the picture (a VAAPI surface of 2176 rows for 2160) whose rows below it are
 // left out, a measurement read back at a later frame and never waited for, at most twice a second, and the state
 // of GL put back as it was; (1.3.2) the bar above the picture from the same samples (Tick(..., top), subtitles inside
-// the picture). Prints a line per failed check and PASSED or FAILED (n) last.
+// the picture); (3.1) the same turned on its side, for the bars beside a picture (Turned()). Prints a line per failed check and PASSED or FAILED (n) last.
 // Built with stubs of Kodi's system_gl.h and utils/log.h (stub/).
 #include "cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h"
 
@@ -237,6 +237,52 @@ int main()
     glBindTexture(GL_TEXTURE_2D, 0);
     const bool got = Measured(m, t, 256, 256, 256, 256, 65535.0f / 1023.0f, 0.0f, out);
     expect(got && out.black == 40 && out.edge, "10 bits in the low bits, full range: the bar of 40 rows");
+    glDeleteTextures(1, &t);
+  }
+
+  // (3.1) the same pass turned on its side: a picture of 4:3 in a frame of 16:9 with bars above and below it too, whose
+  // rows are not looked at; the turn that is asked for is that of the next one that is measured
+  {
+    constexpr int w = 1920, th = 1088, h = 1080, bar = 138, left = 240, right = 200;
+    GLuint t = 0;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    std::vector<uint8_t> v(static_cast<size_t>(w) * th);
+    for (int y = 0; y < th; ++y)
+      for (int x = 0; x < w; ++x)
+        v[static_cast<size_t>(y) * w + x] =
+            y >= h ? 255 : y < bar || y >= h - bar ? 16 + (y == bar - 2) * 100 : x < left || x >= w - right ? 16 : 120;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, th, 0, GL_RED, GL_UNSIGNED_BYTE, v.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    CBarsMeasureGLES sides;
+    Measure beside;
+    sides.Turned(bar, h - 2 * bar);
+    bool got = Measured(sides, t, w, th, w, h, 1.0f, 16.0f / 255.0f, out, nullptr, &beside);
+    expect(got && sides.ReadTurned() && beside.height == w && beside.black == left && beside.edge && out.height == w &&
+               out.black == right && out.edge,
+           "turned: the bars of 240 columns at the left and of 200 at the right, in the rows of the film alone");
+    expect(!sides.StartedTurned() || sides.ReadTurned(), "and it says which of the two it read");
+    sides.Upright();
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    for (int i = 0; i < 3 && (!got || sides.ReadTurned()); ++i)
+    {
+      got = Measured(sides, t, w, th, w, h, 1.0f, 16.0f / 255.0f, out, nullptr, &beside);
+      std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    }
+    expect(got && !sides.ReadTurned() && out.height == h && out.black == bar && beside.height == h && beside.black == bar - 2,
+           "and upright again: the bar of 138 rows under it");
+    // what is on its way when the metadata change is not looked at
+    Measure none;
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    sides.Tick(t, w, th, w, h, 1.0f, 16.0f / 255.0f, none);
+    none = {};
+    sides.Forget();
+    glFinish();
+    expect(!sides.Tick(t, w, th, w, h, 1.0f, 16.0f / 255.0f, none) && none.height == 0, "one that was forgotten is not read");
+    sides.Turned(h - 4, 8);
+    expect(!sides.Tick(t, w, th, w, h, 1.0f, 16.0f / 255.0f, none), "rows that are not of the picture are not measured");
+    sides.Release();
     glDeleteTextures(1, &t);
   }
 

@@ -3,7 +3,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # hdr10plus_src.py <Kodi tree>: "Play HDR10+ videos as Dolby Vision" in the source (1.2.3), what policy_test.cpp cannot
-# run: the setting has three values (Off, Where the display has no HDR10+, Always), with the label and help of the
+# run: the setting has three values (Off, If the display lacks HDR10+, Always), with the label and help of the
 # boolean of before; that boolean stays, hidden, for earlier builds; it is taken over when the settings load (the
 # HadesTakeOvers() of Settings.cpp, with DVBRIDGE::Hdr10PlusModeFromOld/ToOld: true in guisettings.xml becomes "Where the
 # display has no HDR10+", what it did); nothing but the take-over names the boolean; the decision reads the setting,
@@ -60,7 +60,7 @@ if mode is not None:
     need((mode.findtext('default') or '').strip() == '0', 'its default is 0, off')
     opts = [(o.get('label'), (o.text or '').strip()) for o in mode.iter('option')]
     need(opts == [('351', '0'), ('62877', '1'), ('20422', '2')],
-         'its values: Off 0, Where the display has no HDR10+ 1, Always 2 (found %s)' % opts)
+         'its values: Off 0, If the display lacks HDR10+ 1, Always 2 (found %s)' % opts)
     need(mode.get('label') == '60922' and mode.get('help') == '60923', 'its label and help are those of before')
 old = settings.get('videoscreen.hadesdvfromhdr10plus')
 need(old is not None and old.get('type') == 'boolean' and (old.findtext('visible') or '').strip() == 'false' and
@@ -102,7 +102,53 @@ need(sorted(named) == ['xbmc/settings/DisplaySettings.cpp', 'xbmc/settings/Setti
 
 # the decision reads the setting and keeps both answers; the player information gets them
 g = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
-dec = flat(body(g, 'bool DVBRIDGE::Hdr10PlusAsDolbyVision()'))
+dec = flat(body(g, 'bool DVBRIDGE::Hdr10PlusAsDolbyVision(bool detected)'))
+demux = read('xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp')
+change = flat(body(demux, 'void CDVDDemuxFFmpeg::DVOutputChoiceChanged()'))
+# If two tracks are independent, inspect the first pictures as the queues drain. Opening as
+# HDR10 and then reopening as measured Dolby Vision can switch the HDMI link twice at Play.
+header = read('xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h')
+layer = flat(body(header, 'bool IsDVLayer(int streamIdx) const'))
+probe = flat(body(demux, 'void CDVDDemuxFFmpeg::ProbeDolbyVision('))
+refused = flat(body(demux, 'void CDVDDemuxFFmpeg::CheckDVLayers()'))
+need(layer == '{returnstreamIdx==m_dvEnhancementIndex||(streamIdx==m_dvBaseIndex&&'
+     'm_dvMerge.GetVerification()!=CDVLayerMerge::Verification::REFUSED);}' and
+     'IsDVLayer(streamIdx)||!data||size<=0)' in probe and '||IsDVLayer(streamIdx))' in change and
+     'if(m_dvEnhancementIndex>=0){m_dvHeldProbed=0;' in refused,
+     'only a refused pair can probe the base while the queues drain')
+need('unsignedint&regular=m_dvProbed[streamIdx];unsignedint&probed=held?m_dvHeldProbed:regular;' in probe and
+     'if(regular>=PROBED_PACKETS||probed>=PROBED_PACKETS)return;' in probe,
+     'a separate bounded window preserves late RPUs and honors disabled conversion')
+plus_probe = flat(body(demux, 'void CDVDDemuxFFmpeg::ProbeHdr10Plus('))
+need('if(streamIdx==m_dvBaseIndex)m_dvHeldHdr10Plus=streamIdx;elseprobed=done;' in plus_probe and
+     'constboolheldHdr10Plus=streamIdx==m_dvHeldHdr10Plus;' in probe and
+     'if(!heldHdr10Plus)ProbeHdr10Plus(' in probe and
+     'if(streamIdx==m_dvHeldHdr10Plus)m_dvHeldHdr10Plus=-1;' in change,
+     'held HDR10+ cannot turn into measured Dolby Vision when the queues empty')
+# (3.1) The line that says why an HDR10 video is not measured: for HDR10 alone, and with the reason of the packets only
+# where none of them could be measured
+need('constboolmeasurable=(m_dvMeasurable[streamIdx]|=!why);' in plus_probe and
+     'if(probed>=done&&avStream->codecpar->color_trc==AVCOL_TRC_SMPTE2084&&DVBRIDGE::Hdr10MeasuredAsked())' in plus_probe and
+     'measurable?"nativeDolbyVisionoutputcannotbehadnow":why,streamIdx,probed);' in plus_probe and
+     'm_dvMeasurable.clear();' in flat(body(demux, 'void CDVDDemuxFFmpeg::Dispose()')),
+     'the line of an HDR10 video that is not measured gives the reason of the whole video')
+need('if(heldHdr10Plus&&video->doviFromHdr10Plus)UnmakeFromHdr10Plus(stream,streamIdx,' in probe and
+     '&&!measured&&!(heldHdr10Plus&&video->doviFromHdr10Plus))' in probe and
+     'if(heldHdr10Plus)m_dvHeldHdr10Plus=-1;' not in probe,
+     'a stream with early HDR10+ keeps the right to its own RPUs')
+restore = flat(body(header, 'void RestoreHeldHdr10Plus('))
+need('PromoteDolbyVision(stream,record,nullptr);RestoreHeldHdr10Plus(video,streamIdx);' in probe and
+     'st->doviFromHlg=m_dvMeasuredHlg.count(streamIdx)!=0;RestoreHeldHdr10Plus(st,streamIdx);' in flat(demux) and
+     'if(streamIdx!=m_dvHeldHdr10Plus||IsDVLayer(streamIdx)||video->doviFromHdr10Plus||video->doviMeasured)return;'
+     'video->doviHdr10Plus=true;UpdateDualHdr10Plus(video,streamIdx);' in restore,
+     'apply the dual policy if the only HDR10+ metadata preceded the first native RPU')
+
+need(0 <= dec.find('if(!detected)returnwhy.empty();') < dec.find('g_dvHdr10PlusWhy=why;') <
+     dec.find('g_dvHdr10PlusWhyTold.exchange(true)') and
+     'constboolfromHdr10Plus=DVBRIDGE::Hdr10PlusAsDolbyVision(false);' in change and
+     0 <= change.find('if(m_dvFromHdr10Plus.count(streamIdx))') < change.find('if(!DVBRIDGE::Hdr10PlusAsDolbyVision())') and
+     'DVBRIDGE::Hdr10PlusFound();if(!DVBRIDGE::Hdr10PlusAsDolbyVision())' in flat(demux),
+     'only detected HDR10+ changes the log and player information')
 need('Hdr10PlusModeOf(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVFROMHDR10PLUSMODE))' in dec,
      'Hdr10PlusAsDolbyVision() reads the setting of three values')
 need('Hdr10PlusAsDolbyVisionWhy(mode,choice,native,takesHdr10Plus)' in dec and

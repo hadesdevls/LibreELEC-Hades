@@ -1,0 +1,537 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:59:49 +0000
+Subject: [PATCH] Settings: the light on the front of a Steam Machine
+
+Off during videos, always on, always off, or as the PC has it.
+---
+ .../resources/strings.po                      |  42 ++++++
+ system/settings/settings.xml                  |  37 +++++
+ xbmc/ServiceManager.cpp                       |  11 ++
+ xbmc/ServiceManager.h                         |   9 ++
+ .../ApplicationMessageHandling.cpp            |   4 +
+ xbmc/application/ApplicationPlayer.cpp        |   7 +
+ xbmc/platform/linux/CMakeLists.txt            |   2 +
+ xbmc/platform/linux/LightBar.cpp              | 134 ++++++++++++++++++
+ xbmc/platform/linux/LightBar.h                |  84 +++++++++++
+ xbmc/settings/DisplaySettings.cpp             |   2 +
+ xbmc/settings/SettingConditions.cpp           |   7 +
+ xbmc/settings/Settings.h                      |   4 +
+ 12 files changed, 343 insertions(+)
+ create mode 100644 xbmc/platform/linux/LightBar.cpp
+ create mode 100644 xbmc/platform/linux/LightBar.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index e9781617fb56a48ba0d4358cac09fdd7aab181af..490f63f010da1c534b7842d1addb5d497682a00b 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -31726,6 +31726,48 @@ msgctxt "#66051"
+ msgid "Many phones save a clip of a few seconds with a photo (Live Photo, Motion Photo). When you look at your photos one by one, the clip plays once, with its sound. A slideshow shows the photo only. When disabled, the clip never plays, and the video of a Live Photo is listed beside its photo."
+ msgstr ""
+ 
++#. Hades (3.1): the light on the front of a Steam Machine (System > Display): the name of the group and of its setting
++#: system/settings/settings.xml
++msgctxt "#66054"
++msgid "Light bar"
++msgstr ""
++
++#. Hades (3.1): the help of "Light bar". It names two of its values: 66056 and 66059
++#: system/settings/settings.xml
++msgctxt "#66055"
++msgid "When the light on the front of this PC is on. Off during videos (the default): it goes out when a video starts and comes back in the menus. As this PC has it: Hades leaves it alone. Nothing is saved in the PC, so other systems find the light as they left it."
++msgstr ""
++
++#. Hades (3.1): "Light bar", a value: off while a video plays, on in the menus
++#: system/settings/settings.xml
++msgctxt "#66056"
++msgid "Off during videos"
++msgstr ""
++
++#. Hades (3.1): "Light bar", a value
++#: system/settings/settings.xml
++msgctxt "#66057"
++msgid "Always on"
++msgstr ""
++
++#. Hades (3.1): "Light bar", a value
++#: system/settings/settings.xml
++msgctxt "#66058"
++msgid "Always off"
++msgstr ""
++
++#. Hades (3.1): "Light bar", a value: Hades does nothing with it
++#: system/settings/settings.xml
++msgctxt "#66059"
++msgid "As this PC has it"
++msgstr ""
++
++#. Hades (3.1): the help of its brightness, whose name is "Brightness" (464)
++#: system/settings/settings.xml
++msgctxt "#66060"
++msgid "How bright the light on the front of this PC is when it is on."
++msgstr ""
++
+ #. Hades (3.1): the player information, page Playback, what happened and at which minute: the film itself opens or closes its picture, as a scene of 1.90:1 in a film of 2.39:1. It is no fault of anything. {0:s}: "1.90:1"
+ #: xbmc/utils/PlaybackWatch.cpp
+ msgctxt "#66066"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 0b37f8f38d3212d0015d7197b9eb3da78ea13b00..ce35877752e35644c53bb25dfe6fd60dcb2f3fef 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4365,6 +4365,43 @@
+           <control type="button" format="action" />
+         </setting>
+       </group>
++      <!-- Hades: the light on the front of the PC, where it has one that the kernel gives (LightBar.h): the Steam Machine's -->
++      <group id="14" label="66054">
++        <requirement>HAS_LIGHT_BAR</requirement>
++        <setting id="videoscreen.hadeslightbar" type="integer" label="66054" help="66055">
++          <level>0</level>
++          <default>0</default> <!-- off during videos -->
++          <constraints>
++            <options>
++              <option label="66056">0</option> <!-- off during videos -->
++              <option label="66057">1</option> <!-- always on -->
++              <option label="66058">2</option> <!-- always off -->
++              <option label="66059">3</option> <!-- as the PC has it -->
++            </options>
++          </constraints>
++          <control type="list" format="string" />
++        </setting>
++        <setting id="videoscreen.hadeslightbarlevel" type="integer" parent="videoscreen.hadeslightbar" label="464" help="66060">
++          <level>0</level>
++          <default>50</default>
++          <constraints>
++            <minimum>10</minimum>
++            <step>10</step>
++            <maximum>100</maximum>
++          </constraints>
++          <dependencies>
++            <dependency type="enable">
++              <or>
++                <condition setting="videoscreen.hadeslightbar" operator="is">0</condition>
++                <condition setting="videoscreen.hadeslightbar" operator="is">1</condition>
++              </or>
++            </dependency>
++          </dependencies>
++          <control type="slider" format="percentage">
++            <popup>false</popup>
++          </control>
++        </setting>
++      </group>
+       <!-- Hades: "Reset LibreELEC Hades settings": the list of what goes back to its default and
+            what is kept, and why, is in CDisplaySettings (settings/DisplaySettings.cpp) -->
+       <group id="13" label="63710">
+diff --git a/xbmc/ServiceManager.cpp b/xbmc/ServiceManager.cpp
+index 78d94f33439e38dfbd5a81a90373dd0b360a3e43..7cff6376b1b4335ee3bfd9fff68bf877a07d9097 100644
+--- a/xbmc/ServiceManager.cpp
++++ b/xbmc/ServiceManager.cpp
+@@ -54,6 +54,10 @@
+ 
+ #include <memory>
+ 
++#if defined(TARGET_LINUX)
++#include "platform/linux/LightBar.h"
++#endif
++
+ using namespace KODI;
+ 
+ CServiceManager::CServiceManager()
+@@ -251,6 +255,10 @@ bool CServiceManager::InitStageThree(const std::shared_ptr<CProfileManager>& pro
+   m_projectorControl = std::make_unique<PROJECTOR::CProjectorControl>();
+   // Hades: that of the television: it has no thread until the user connects one
+   m_tvControl = std::make_unique<TV::CTvControl>();
++#if defined(TARGET_LINUX)
++  // Hades: the light on the front of the PC, if it has one: from here on it is steady, no longer that of the start
++  m_lightBar = std::make_unique<LIGHTBAR::CLightBar>();
++#endif
+   // Hades: the AV receiver of the home, asked which sound it gets, if the user chose one
+   m_receiver = std::make_unique<RECEIVER::CReceiver>();
+ 
+@@ -274,6 +282,9 @@ void CServiceManager::DeinitStageThree()
+   m_DetectDVDType.reset();
+ #endif
+   m_receiver.reset();
++#if defined(TARGET_LINUX)
++  m_lightBar.reset();
++#endif
+   m_tvControl.reset();
+   m_projectorControl.reset();
+   m_playerCoreFactory.reset();
+diff --git a/xbmc/ServiceManager.h b/xbmc/ServiceManager.h
+index 44e1682879ba7066f3100ad46ae04dc4585bfaeb..f6225cdcb62ed731da9c874239a5a3350bad5e47 100644
+--- a/xbmc/ServiceManager.h
++++ b/xbmc/ServiceManager.h
+@@ -87,6 +87,11 @@ class CProfileManager;
+ class CEventLog;
+ class CMediaManager;
+ 
++namespace LIGHTBAR
++{
++class CLightBar;
++}
++
+ namespace TV
+ {
+ class CTvControl;
+@@ -270,6 +275,10 @@ protected:
+   std::unique_ptr<PROJECTOR::CProjectorControl> m_projectorControl;
+   //! Hades: control of the television over the network (network/TvControl.h)
+   std::unique_ptr<TV::CTvControl> m_tvControl;
++#if defined(TARGET_LINUX)
++  //! Hades: the light on the front of the PC, where it has one (platform/linux/LightBar.h)
++  std::unique_ptr<LIGHTBAR::CLightBar> m_lightBar;
++#endif
+   //! Hades: what the AV receiver says that it gets (network/Receiver.h)
+   std::unique_ptr<RECEIVER::CReceiver> m_receiver;
+   std::unique_ptr<CSlideShowDelegator> m_slideShowDelegator;
+diff --git a/xbmc/application/ApplicationMessageHandling.cpp b/xbmc/application/ApplicationMessageHandling.cpp
+index 715492181bba45c962058ba9161fb2f4a29a80c3..3ff61872c6e463270aa4de256bc57df2bf82bc14 100644
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -85,6 +85,7 @@
+ #endif
+ #if defined(TARGET_LINUX)
+ #include "platform/linux/HadesFirmwareBoot.h"
++#include "platform/linux/LightBar.h"
+ #endif
+ 
+ using namespace KODI;
+@@ -920,6 +921,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
+       // also the next one of a playlist, which the player opens without stopping
+       if (auto* winSystem = CServiceBroker::GetWinSystem())
+         winSystem->PlaybackAVStarted();
++#if defined(TARGET_LINUX)
++      LIGHTBAR::Playing(m_app.GetComponent<CApplicationPlayer>()->IsPlayingVideo());
++#endif
+       CVariant param;
+       param["player"]["speed"] = 1;
+       param["player"]["playerid"] =
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index a4571da2851f81ac1b3b4b6dcf9c8dd16fbc789c..467cf116f6ebb5d03ba065a6791edf18deb5b109 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -26,6 +26,10 @@
+ 
+ #include <mutex>
+ 
++#if defined(TARGET_LINUX)
++#include "platform/linux/LightBar.h"
++#endif
++
+ using namespace KODI;
+ using namespace std::chrono_literals;
+ 
+@@ -45,6 +49,9 @@ void CApplicationPlayer::ClosePlayer()
+ {
+   // (Hades: what was changed in the television for this film goes back, while it still shows it. Nobody waits)
+   TV::FilmEnds();
++#if defined(TARGET_LINUX)
++  LIGHTBAR::Playing(false); // (Hades: ... and the light on the front of the PC is that of the menus)
++#endif
+   m_seekHandler.ResetAndClearSeekStepValue();
+   m_nextItem.pItem.reset();
+   ResetPlayer(true);
+diff --git a/xbmc/platform/linux/CMakeLists.txt b/xbmc/platform/linux/CMakeLists.txt
+index 2ad4934b99e1f3fb07f440ca83449978850480b0..38a6c9bb5b3c657fc3b3eddeab368a232d8b6911 100644
+--- a/xbmc/platform/linux/CMakeLists.txt
++++ b/xbmc/platform/linux/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES AppParamParserLinux.cpp
+             GPUInfoLinux.cpp
+             HadesBootState.cpp
+             HadesFirmwareBoot.cpp
++            LightBar.cpp
+             LogQueue.cpp
+             MemUtils.cpp
+             OptionalsReg.cpp
+@@ -16,6 +17,7 @@ set(HEADERS AppParamParserLinux.h
+             HadesBootState.h
+             HadesFirmwareBoot.h
+             HwmonSensors.h
++            LightBar.h
+             LogQueue.h
+             OptionalsReg.h
+             PlatformLinux.h
+diff --git a/xbmc/platform/linux/LightBar.cpp b/xbmc/platform/linux/LightBar.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b63515364bfe080bab11c7d8f1f010bfbcf595f
+--- /dev/null
++++ b/xbmc/platform/linux/LightBar.cpp
+@@ -0,0 +1,134 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "LightBar.h"
++
++#include "ServiceBroker.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
++#include "settings/lib/SettingsManager.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstring>
++#include <mutex>
++#include <utility>
++
++#include <fcntl.h>
++#include <unistd.h>
++
++namespace LIGHTBAR
++{
++namespace
++{
++CCriticalSection theLock; //!< (a player may say something while Kodi ends)
++CLightBar* theBar{nullptr};
++} // namespace
++
++int Level(Mode mode, int percent, bool video)
++{
++  if (mode == Mode::OF_THE_PC)
++    return LEAVE;
++  if (mode == Mode::OFF || (mode == Mode::NOT_IN_VIDEOS && video))
++    return 0;
++  const double light = std::pow(std::clamp(percent, 1, 100) / 100.0, 2.2);
++  return std::max(1, static_cast<int>(std::lround(255.0 * light)));
++}
++
++CLightBar::CLightBar(std::string folder) : m_folder(std::move(folder))
++{
++  if (!Exists(m_folder))
++    return;
++  if (const auto settings = CServiceBroker::GetSettingsComponent()
++                                ? CServiceBroker::GetSettingsComponent()->GetSettings()
++                                : nullptr)
++  {
++    settings->GetSettingsManager()->RegisterCallback(
++        this, {CSettings::SETTING_VIDEOSCREEN_HADESLIGHTBAR, CSettings::SETTING_VIDEOSCREEN_HADESLIGHTBARLEVEL});
++    {
++      std::unique_lock lock(theLock);
++      theBar = this;
++    }
++    Set(static_cast<Mode>(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESLIGHTBAR)),
++        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESLIGHTBARLEVEL));
++  }
++}
++
++CLightBar::~CLightBar()
++{
++  {
++    std::unique_lock lock(theLock);
++    if (theBar != this)
++      return;
++    theBar = nullptr;
++  }
++  if (const auto component = CServiceBroker::GetSettingsComponent(); component && component->GetSettings())
++    component->GetSettings()->GetSettingsManager()->UnregisterCallback(this);
++}
++
++bool CLightBar::Exists(const std::string& folder)
++{
++  return access((folder + "/brightness").c_str(), W_OK) == 0;
++}
++
++void CLightBar::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!setting)
++    return;
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  Set(static_cast<Mode>(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESLIGHTBAR)),
++      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESLIGHTBARLEVEL));
++}
++
++void CLightBar::Set(Mode mode, int percent)
++{
++  std::unique_lock lock(m_lock);
++  m_mode = mode;
++  m_percent = percent;
++  Apply();
++}
++
++void CLightBar::SetVideo(bool video)
++{
++  std::unique_lock lock(m_lock);
++  m_video = video;
++  Apply();
++}
++
++void CLightBar::Apply()
++{
++  const int level = Level(m_mode, m_percent, m_video);
++  if (level == m_written)
++    return;
++  if (level == LEAVE ? Write("device/give_back", "1") : Write("brightness", std::to_string(level)))
++    m_written = level;
++}
++
++bool CLightBar::Write(const std::string& file, const std::string& text)
++{
++  const int fd = open((m_folder + "/" + file).c_str(), O_WRONLY | O_CLOEXEC);
++  const ssize_t length = static_cast<ssize_t>(text.size());
++  const bool done = fd >= 0 && write(fd, text.data(), text.size()) == length;
++  if (!done && !m_failed)
++    CLog::Log(LOGERROR, "LightBar: {} was not written: {}", file, std::strerror(errno));
++  m_failed = !done;
++  if (fd >= 0)
++    close(fd);
++  return done;
++}
++
++void Playing(bool video)
++{
++  std::unique_lock lock(theLock);
++  if (theBar)
++    theBar->SetVideo(video);
++}
++} // namespace LIGHTBAR
+diff --git a/xbmc/platform/linux/LightBar.h b/xbmc/platform/linux/LightBar.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..146aba341fbe220e46ad56077d10a14420eaf895
+--- /dev/null
++++ b/xbmc/platform/linux/LightBar.h
+@@ -0,0 +1,84 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file
++ * \brief Hades: the light on the front of the PC, where it has one that the kernel gives (the Steam Machine's)
++ *
++ * The PC makes it pulse from the power button on, until a system says something else. Once the interface is there Hades
++ * does (System > Display > Light bar): steady, and off while a video plays, which is the default; always on; always off;
++ * or left to the PC. Its color is the one that the PC starts with, and nothing is kept in the PC: another system finds the
++ * light as it left it.
++ *
++ * The driver is leds-steam-machine (linux, drivers/leds/rgb). It takes what is written at once, so there is no thread here.
++ */
++
++#include "settings/lib/ISettingCallback.h"
++#include "threads/CriticalSection.h"
++
++#include <memory>
++#include <string>
++
++class CSetting;
++
++namespace LIGHTBAR
++{
++//! videoscreen.hadeslightbar
++enum class Mode
++{
++  NOT_IN_VIDEOS = 0, //!< on, and off while a video plays
++  ON = 1,
++  OFF = 2,
++  OF_THE_PC = 3, //!< nothing is said to it
++};
++
++inline constexpr int LEAVE = -1; //!< Level(): the light is the PC's
++
++/*!
++ * \brief How bright it has to be, for the driver: linear light, 0 (off) to 255, or LEAVE
++ * \param percent as the eye sees it, 1 to 100 (the light goes with the power 2.2 of it, as in the PC's own half)
++ */
++int Level(Mode mode, int percent, bool video);
++
++class CLightBar : public ISettingCallback
++{
++public:
++  //! \param folder that of the LED in sysfs (a test gives one of its own)
++  explicit CLightBar(std::string folder = FOLDER);
++  ~CLightBar() override;
++
++  //! The PC has such a light
++  static bool Exists(const std::string& folder = FOLDER);
++
++  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
++
++  //! What the settings say, and whether a video plays: written if it is not what was written last
++  void Set(Mode mode, int percent);
++  void SetVideo(bool video);
++
++  static constexpr const char* FOLDER = "/sys/class/leds/valve:rgb:status";
++
++private:
++  void Apply();
++  bool Write(const std::string& file, const std::string& text);
++
++  const std::string m_folder;
++  CCriticalSection m_lock;
++  Mode m_mode = Mode::OF_THE_PC;
++  int m_percent = 50;
++  bool m_video = false;
++  int m_written = LEAVE;
++  bool m_failed = false; //!< said in the log, once
++};
++
++//! What begins to play is a video, or not; or nothing plays any more (video: false). Of any thread. Between a video and
++//! the next one of a list nothing is said, so the light does not flash there
++void Playing(bool video);
++} // namespace LIGHTBAR
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 847fcf9b1656136e57c1f750f2edc3bc88173107..68b8846f746e442baa41500a3def31f6e5861405 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -378,6 +378,8 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadessecondscreen",
+     "videoscreen.hadessecondlast",
+     "videoscreen.hadessecondoutput",
++    "videoscreen.hadeslightbar",
++    "videoscreen.hadeslightbarlevel",
+     // Player > Videos
+     "videoplayer.hadesnextepisode",
+     "videoplayer.hadesmkveditions",
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index 2ee1d5e9096d6d32030af57b491623441da54d66..a1a7a5e80c55abce8ae8cd6de287456f0db8d52f 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -32,6 +32,7 @@
+ 
+ #if defined(TARGET_LINUX)
+ #include "platform/linux/HadesFirmwareBoot.h"
++#include "platform/linux/LightBar.h"
+ #endif
+ 
+ namespace
+@@ -747,6 +748,12 @@ void CSettingConditions::Initialize()
+   m_simpleConditions.emplace("has_optical_drive");
+ #endif
+ 
++#if defined(TARGET_LINUX)
++  // Hades: a light on the front of the PC that the kernel gives (the Steam Machine's)
++  if (LIGHTBAR::CLightBar::Exists())
++    m_simpleConditions.emplace("has_light_bar");
++#endif
++
+   // add complex conditions
+ 
+   m_complexConditions.try_emplace("addonhassettings", AddonHasSettings);
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index e962fbe80b6276f5872eac5450d4544a33d24c58..44a1743368bbe598712f0bb115142c8706d60349 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -824,6 +824,10 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESTVINPUT = "videoscreen.hadestvinput";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESTVVOLUME = "videoscreen.hadestvvolume";
+ 
++  //! Hades: the light on the front of the PC, where it has one that the kernel gives (platform/linux/LightBar.h)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESLIGHTBAR = "videoscreen.hadeslightbar";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESLIGHTBARLEVEL = "videoscreen.hadeslightbarlevel";
++
+   //! Hades: network control of a home-cinema projector (network/ProjectorControl.h)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESPROJECTOR = "videoscreen.hadesprojector";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESPROJECTORADDRESS =

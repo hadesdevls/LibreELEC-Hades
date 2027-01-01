@@ -45,20 +45,24 @@ TestJobManager gains five tests of PRIORITY_FETCH: it runs from cold
 up to its allowance, as many at once as PRIORITY_NORMAL, it is not
 paused, and it neither takes from the allowance of the other levels nor
 is taken from.
+
+Keep Piers' video decoding queue in the fetch worker class. Exercise
+its cancellation and worker limits with playback active.
 ---
- xbmc/GUILargeTextureManager.cpp    |  51 +++++++++-
- xbmc/GUILargeTextureManager.h      |  26 ++++++
- xbmc/jobs/Job.h                    |   4 +
- xbmc/jobs/JobManager.cpp           |  26 +++++-
- xbmc/jobs/JobManager.h             |  11 ++-
- xbmc/utils/test/TestJobManager.cpp | 144 +++++++++++++++++++++++++++++
- 6 files changed, 253 insertions(+), 9 deletions(-)
+ xbmc/GUILargeTextureManager.cpp          | 131 +++++++++++++++------
+ xbmc/GUILargeTextureManager.h            |  70 ++++++++---
+ xbmc/jobs/Job.h                          |   4 +
+ xbmc/jobs/JobManager.cpp                 |  26 +++-
+ xbmc/jobs/JobManager.h                   |  11 +-
+ xbmc/test/TestGUILargeTextureManager.cpp |   6 +-
+ xbmc/utils/test/TestJobManager.cpp       | 144 +++++++++++++++++++++++
+ 7 files changed, 330 insertions(+), 62 deletions(-)
 
 diff --git a/xbmc/GUILargeTextureManager.cpp b/xbmc/GUILargeTextureManager.cpp
-index 0960d122dda16e14b51f82b1fd06b97c2902196a..99e45f7df36a769f1f9416049789cbac0bbf84e5 100644
+index 27ca223a1e27624f97bdb7620c92c5dcfcf8f42d..cb96d5a6f87d2a129abe6a88640a6c7daaa25ac9 100644
 --- a/xbmc/GUILargeTextureManager.cpp
 +++ b/xbmc/GUILargeTextureManager.cpp
-@@ -17,6 +17,7 @@
+@@ -18,6 +18,7 @@
  #include "settings/AdvancedSettings.h"
  #include "settings/SettingsComponent.h"
  #include "utils/TimeUtils.h"
@@ -66,7 +70,24 @@ index 0960d122dda16e14b51f82b1fd06b97c2902196a..99e45f7df36a769f1f9416049789cbac
  #include "utils/log.h"
  #include "windowing/GraphicContext.h"
  #include "windowing/WinSystem.h"
-@@ -90,19 +91,42 @@ CImageLoader::CImageLoader(const std::string& path,
+@@ -75,14 +76,12 @@ CImageLoader::CImageLoader(const std::string& path,
+                            unsigned int targetWidth,
+                            unsigned int targetHeight,
+                            CAspectRatio::AspectRatio aspectRatio,
+-                           const bool useCache,
+-                           std::shared_ptr<const std::atomic<bool>> videoWanted)
++                           const bool useCache)
+   : m_path(path),
+     m_texture(nullptr),
+     m_targetWidth(targetWidth),
+     m_targetHeight(targetHeight),
+-    m_aspectRatio(aspectRatio),
+-    m_videoWanted(std::move(videoWanted))
++    m_aspectRatio(aspectRatio)
+ {
+   m_use_cache = useCache;
+ 
+@@ -96,26 +95,61 @@ CImageLoader::CImageLoader(const std::string& path,
  
  CImageLoader::~CImageLoader() = default;
  
@@ -81,8 +102,24 @@ index 0960d122dda16e14b51f82b1fd06b97c2902196a..99e45f7df36a769f1f9416049789cbac
 +  return job;
 +}
 +
++std::unique_ptr<CImageLoader> CImageLoader::VideoJob(const std::string& path,
++                                                     unsigned int targetWidth,
++                                                     unsigned int targetHeight,
++                                                     CAspectRatio::AspectRatio aspectRatio,
++                                                     std::shared_ptr<const std::atomic<bool>> wanted)
++{
++  auto job = std::make_unique<CImageLoader>(path, targetWidth, targetHeight, aspectRatio, true);
++  job->m_fetch = true;
++  job->m_wanted = std::move(wanted);
++  return job;
++}
++
  bool CImageLoader::DoWork()
  {
+-  if (m_videoWanted && !*m_videoWanted)
++  if (m_wanted && !*m_wanted)
+     return false;
+ 
    bool needsChecking = false;
    std::string loadPath;
  
@@ -93,13 +130,20 @@ index 0960d122dda16e14b51f82b1fd06b97c2902196a..99e45f7df36a769f1f9416049789cbac
    if (texturePath.empty())
      return false;
  
--  if (m_use_cache)
+-  // Reading a video thumbnail decodes and caches it anyway, so it always goes through the cache
+-  const bool isVideo = IMAGE_FILES::CImageFileURL(texturePath).GetSpecialType() == "video";
+-  const bool useCache = m_use_cache || isVideo;
++  // Hades: (an image out of a video goes through the cache always, as its video is decoded for it)
++  m_isVideo = IMAGE_FILES::CImageFileURL(texturePath).GetSpecialType() == "video";
++  const bool useCache = m_use_cache || m_isVideo;
+ 
+-  if (useCache)
 +  // Hades: (a fetch of an image whose copy in the cache did not load goes on to fetch it at once, as
 +  // this job did before it was split in two)
-+  if (m_use_cache && !m_cachedFailed)
++  if (useCache && !m_cachedFailed)
      loadPath = CServiceBroker::GetTextureCache()->CheckCachedImage(texturePath, needsChecking);
 -  else
-+  else if (!m_use_cache)
++  else if (!useCache)
 +  {
 +    // Hades: a file that is neither cached nor local is fetched by a job of its own
 +    if (!m_fetch && URIUtils::IsRemote(texturePath))
@@ -112,28 +156,107 @@ index 0960d122dda16e14b51f82b1fd06b97c2902196a..99e45f7df36a769f1f9416049789cbac
  
    if (!loadPath.empty())
    {
-@@ -134,6 +158,15 @@ bool CImageLoader::DoWork()
-   if (!m_use_cache)
+@@ -147,9 +181,12 @@ bool CImageLoader::DoWork()
+   if (!useCache)
      return false; // We're done
  
+-  if (isVideo && !m_videoWanted)
 +  // Hades: not in our texture cache, or it failed to load from it: fetched by a job of its own, so
 +  // that the cached images after this one do not wait behind the fetch
 +  if (!m_fetch)
-+  {
+   {
+-    m_needsVideoDecode = true;
 +    m_cachedFailed = !loadPath.empty();
 +    m_needsFetch = true;
-+    return false;
+     return false;
+   }
+ 
+@@ -358,10 +395,10 @@ void CGUILargeTextureManager::ReleaseImage(const std::string& path,
+         image->GetTargetHeight() == height && image->GetAspectRatio() == aspectRatio &&
+         image->DecrRef(true))
+     {
+-      // cancel this job, but a video decode has to be seen to end: it can't be stopped once it has
+-      // started, and the next one waits for it
+-      if (id != 0 && id == m_videoDecodeJob)
+-        *m_videoWanted = false;
++      // cancel this job (Hades: but the one of a video, which cannot be stopped once it decodes: the next
++      // one waits until it ends, which a cancelled job does not tell)
++      if (const auto video = m_videoJobs.find(id); video != m_videoJobs.end())
++        *video->second = false;
+       else
+         CServiceBroker::GetJobManager()->CancelJob(id);
+       m_queued.erase(it);
+@@ -399,32 +436,36 @@ void CGUILargeTextureManager::QueueImage(const std::string& path,
+   m_queued.emplace_back(jobID, image);
+ }
+ 
+-void CGUILargeTextureManager::StartVideoDecode()
++void CGUILargeTextureManager::StartVideoJobs()
+ {
+-  if (m_videoDecodeJob != 0)
+-    return;
+-
+-  const auto it = std::ranges::find_if(m_queued, [](const auto& job) { return job.first == 0; });
+-  if (it == m_queued.end())
+-    return;
+-
+-  const CLargeTexture* image = it->second;
+-  m_videoWanted = std::make_shared<std::atomic<bool>>(true);
+-  m_videoDecodeJob = CServiceBroker::GetJobManager()->AddJob(
+-      new CImageLoader(image->GetPath(), image->GetTargetWidth(), image->GetTargetHeight(),
+-                       image->GetAspectRatio(), true, m_videoWanted),
+-      this, CJob::PRIORITY_NORMAL);
+-  it->first = m_videoDecodeJob;
++  const auto jobs = CServiceBroker::GetJobManager();
++  const size_t most = 1;
++  while (m_videoJobs.size() < most)
++  {
++    const auto it =
++        std::ranges::find_if(m_queued, [](const auto& queued) { return queued.first == 0; });
++    if (it == m_queued.end())
++      return;
++    const CLargeTexture* image = it->second;
++    auto wanted = std::make_shared<std::atomic<bool>>(true);
++    const unsigned int id = jobs->AddJob(
++        CImageLoader::VideoJob(image->GetPath(), image->GetTargetWidth(), image->GetTargetHeight(),
++                               image->GetAspectRatio(), wanted)
++            .release(),
++        this, CJob::PRIORITY_FETCH);
++    if (!id)
++      return; // (the job manager has stopped)
++    it->first = id;
++    m_videoJobs.emplace(id, std::move(wanted));
 +  }
-+
-   // not in our texture cache or it failed to load from it, so try and load directly and then cache the result
-   CServiceBroker::GetTextureCache()->CacheImage(texturePath, &m_texture, nullptr, m_targetWidth,
-                                                 m_targetHeight, m_aspectRatio);
-@@ -385,6 +418,18 @@ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJ
+ }
+ 
+ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJob *job)
+ {
+   std::unique_lock lock(m_listSection);
+-  if (jobID == m_videoDecodeJob)
+-  {
+-    m_videoDecodeJob = 0;
+-    StartVideoDecode();
+-  }
++  // Hades: an image that was being taken out of its video, wanted still or not: the next one
++  if (m_videoJobs.erase(jobID))
++    StartVideoJobs();
+ 
+   // see if we still have this job id
+   for (queueIterator it = m_queued.begin(); it != m_queued.end(); ++it)
+@@ -432,12 +473,24 @@ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJ
      if (it->first == jobID)
      { // found our job
        CImageLoader *loader = static_cast<CImageLoader*>(job);
+-      if (loader->NeedsVideoDecode())
 +      // Hades: not cached: fetched by a job of its own, which stands for this one from now on (a
 +      // release cancels it). Only where the job manager has stopped is the image left empty.
++      if (loader->NeedsFetch() && loader->IsVideo())
+       {
+         it->first = 0;
+-        StartVideoDecode();
++        StartVideoJobs();
+         return;
+       }
 +      if (loader->NeedsFetch())
 +      {
 +        const unsigned int fetchID = CServiceBroker::GetJobManager()->AddJob(
@@ -148,10 +271,18 @@ index 0960d122dda16e14b51f82b1fd06b97c2902196a..99e45f7df36a769f1f9416049789cbac
        image->SetTexture(std::move(loader->m_texture));
        loader->m_texture = NULL; // we want to keep the texture, and jobs are auto-deleted.
 diff --git a/xbmc/GUILargeTextureManager.h b/xbmc/GUILargeTextureManager.h
-index 7279289601a02f91d0da61fd4ef91b38f487510b..56eeb53407ee6ca78215dc1a6801308df870695d 100644
+index 58489a39c244379cc8c7fd9a6fe3ee9010804c23..7f0672de4a20935ab7a065757dd9fa4167dac38b 100644
 --- a/xbmc/GUILargeTextureManager.h
 +++ b/xbmc/GUILargeTextureManager.h
-@@ -27,6 +27,12 @@ class CTexture;
+@@ -15,6 +15,7 @@
+ #include "threads/CriticalSection.h"
+ 
+ #include <atomic>
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -28,6 +29,15 @@ class CTexture;
  
   Used by the CGUILargeTextureManager to perform asynchronous loading of textures.
  
@@ -159,16 +290,30 @@ index 7279289601a02f91d0da61fd4ef91b38f487510b..56eeb53407ee6ca78215dc1a6801308d
 + texture cache, or, without the cache, from a file that is not remote; where it would have to fetch
 + it (from where it is, into the cache), it does not, and says so (NeedsFetch()). The second
 + (FetchJob(), at CJob::PRIORITY_FETCH, which has an allowance of its own) fetches it. So a cached
-+ image never waits behind a fetch, and no more images are fetched at once than before.
++ image never waits behind a fetch, and no more images are fetched at once than before. An image that
++ is taken out of a video, which is decoded for it (VideoJob()), waits for the one before it while
++ something plays, after 78andyp's change for Kodi (xbmc/xbmc pull request 31601): the bookmarks window
++ opened over a film decoded that film up to four times at once.
 +
   \sa CGUILargeTextureManager and CJob
   */
  class CImageLoader : public CJob
-@@ -44,6 +50,18 @@ public:
-    */
+@@ -37,8 +47,7 @@ public:
+                unsigned int targetWidth,
+                unsigned int targetHeight,
+                CAspectRatio::AspectRatio aspectRatio,
+-               const bool useCache,
+-               std::shared_ptr<const std::atomic<bool>> videoWanted = nullptr);
++               const bool useCache);
+   ~CImageLoader() override;
+ 
+   /*!
+@@ -47,10 +56,33 @@ public:
    bool DoWork() override;
  
-+  /*!
+   /*!
+-   \brief Whether the image has yet to be decoded from a video, which takes a loader made with
+-   videoWanted.
 +   \brief Hades: whether the image is to be fetched by a job of its own (FetchJob()), this one having
 +          loaded nothing
 +   */
@@ -180,13 +325,33 @@ index 7279289601a02f91d0da61fd4ef91b38f487510b..56eeb53407ee6ca78215dc1a6801308d
 +   */
 +  std::unique_ptr<CImageLoader> FetchJob() const;
 +
++  /*!
++   \brief Hades: whether the image that is to be fetched (NeedsFetch()) is taken out of a video
++   */
++  bool IsVideo() const { return m_isVideo; }
++
++  /*!
++   \brief Hades: the job that takes an image out of a video, to be given to the job manager at
++          CJob::PRIORITY_FETCH
++   \param wanted whether the image is still wanted: a decode that has not begun when it no longer is
++          ends at once
+    */
+-  bool NeedsVideoDecode() const { return m_needsVideoDecode; }
++  static std::unique_ptr<CImageLoader> VideoJob(const std::string& path,
++                                                unsigned int targetWidth,
++                                                unsigned int targetHeight,
++                                                CAspectRatio::AspectRatio aspectRatio,
++                                                std::shared_ptr<const std::atomic<bool>> wanted);
+ 
    bool          m_use_cache; ///< Whether or not to use any caching with this image
    std::string    m_path; ///< path of image to load
-   std::unique_ptr<CTexture> m_texture; ///< Texture object to load the image into \sa CTexture.
-@@ -52,6 +70,14 @@ private:
+@@ -60,9 +92,17 @@ private:
    unsigned int m_targetWidth; ///< target width of the image
    unsigned int m_targetHeight; ///< target height of the image
    CAspectRatio::AspectRatio m_aspectRatio; ///< aspect ratio mode of the image
+-  //! Given to decode a video for an image that isn't cached, and true while the image is wanted
+-  std::shared_ptr<const std::atomic<bool>> m_videoWanted;
+-  bool m_needsVideoDecode{false};
 +  //! Hades: this job fetches the image (FetchJob())
 +  bool m_fetch{false};
 +  //! Hades: ... and its copy in the cache did not load, so it is not tried again
@@ -195,9 +360,39 @@ index 7279289601a02f91d0da61fd4ef91b38f487510b..56eeb53407ee6ca78215dc1a6801308d
 +  std::string m_texturePath;
 +  //! Hades: this job would have had to fetch the image, and did not (NeedsFetch())
 +  bool m_needsFetch{false};
++  bool m_isVideo{false}; //!< Hades: IsVideo()
++  //! Hades: VideoJob(): whether the image is still wanted
++  std::shared_ptr<const std::atomic<bool>> m_wanted;
  };
  
  /*!
+@@ -195,19 +235,19 @@ private:
+                   CAspectRatio::AspectRatio aspectRatio,
+                   bool useCache = true);
+ 
+-  /*!
+-   \brief Decode a video for the next image that waits for it, unless a decode is still running.
+-   */
+-  void StartVideoDecode();
++  //! Hades: takes the next images out of their videos: one at a time while something plays, otherwise as many
++  //! as are fetched at once
++  void StartVideoJobs();
+ 
+-  //! The images being loaded by job id, which is 0 while an image waits for its video decode
++  //! (by the id of the job that loads it; Hades: 0 while it waits for its turn to be taken out of a video)
+   std::vector< std::pair<unsigned int, CLargeTexture *> > m_queued;
+   std::vector<CLargeTexture *> m_allocated;
+   typedef std::vector<CLargeTexture *>::iterator listIterator;
+   typedef std::vector< std::pair<unsigned int, CLargeTexture *> >::iterator queueIterator;
+ 
+-  unsigned int m_videoDecodeJob{0}; ///< the one video decode that may run at a time, 0 for none
+-  std::shared_ptr<std::atomic<bool>> m_videoWanted; ///< whether the image it decodes still is
++  //! Hades: the jobs that take an image out of a video now, until they end, and whether that image is
++  //! still wanted
++  std::map<unsigned int, std::shared_ptr<std::atomic<bool>>> m_videoJobs;
+ 
+   CCriticalSection m_listSection;
+ };
 diff --git a/xbmc/jobs/Job.h b/xbmc/jobs/Job.h
 index 8b2a940fd7e757b814d85ae6c80331ad35ac86b5..35c0979af300aabe9dd82bd8c8569cd961f1372e 100644
 --- a/xbmc/jobs/Job.h
@@ -294,11 +489,42 @@ index 0e00de831cc0523ccd7427381b9471fed99c88b6..b7679f13baccb04c4bcae7e48f1cfddd
     */
    static unsigned int GetMaxWorkers(CJob::PRIORITY priority);
  
+diff --git a/xbmc/test/TestGUILargeTextureManager.cpp b/xbmc/test/TestGUILargeTextureManager.cpp
+index 97bff8fdd6c880dc79e004cd65042f6c3db8e861..3ae321ec57da0dcb76950a72825df861452d8bb2 100644
+--- a/xbmc/test/TestGUILargeTextureManager.cpp
++++ b/xbmc/test/TestGUILargeTextureManager.cpp
+@@ -101,6 +101,8 @@ protected:
+     CServiceBroker::RegisterWinSystem(&m_winSystem);
+     m_gui = std::make_unique<CTestGUI>();
+     CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
++    // Exercise the single-decode queue during playback, including canceled jobs.
++    CServiceBroker::GetJobManager()->PauseJobs();
+     CServiceBroker::RegisterTextureCache(std::make_shared<CTextureCache>());
+   }
+ 
+@@ -146,7 +148,7 @@ protected:
+           started->Set();
+           freeWorkers->Wait();
+         },
+-        CJob::PRIORITY_NORMAL);
++        CJob::PRIORITY_FETCH);
+     return started;
+   }
+ 
+@@ -246,7 +248,7 @@ TEST_F(TestGUILargeTextureManager, LeavesWorkersFreeWhileVideosWait)
+ 
+   // Shared, as the job may still run after the test has failed
+   const auto ran{std::make_shared<CEvent>()};
+-  CServiceBroker::GetJobManager()->Submit([ran] { ran->Set(); }, CJob::PRIORITY_NORMAL);
++  CServiceBroker::GetJobManager()->Submit([ran] { ran->Set(); }, CJob::PRIORITY_FETCH);
+   EXPECT_TRUE(ran->Wait(30s));
+ }
+ 
 diff --git a/xbmc/utils/test/TestJobManager.cpp b/xbmc/utils/test/TestJobManager.cpp
-index 33cbe893625be3de86f9d61edcaeb67019482cb3..44a96fa2122816b840cbd48f3a0418b946300bdd 100644
+index 3c4de6e9f761bc7bfd116ac7d62784687c61494c..49e775e20c78a6ea9015e919bea3bf093c50b85a 100644
 --- a/xbmc/utils/test/TestJobManager.cpp
 +++ b/xbmc/utils/test/TestJobManager.cpp
-@@ -290,6 +290,48 @@ public:
+@@ -291,6 +291,48 @@ public:
  private:
    CountingJob::Shared& m_shared;
  };
@@ -347,7 +573,7 @@ index 33cbe893625be3de86f9d61edcaeb67019482cb3..44a96fa2122816b840cbd48f3a0418b9
  } // namespace
  
  TEST_F(TestJobManager, PausableJobsRunInParallelFromCold)
-@@ -351,6 +393,108 @@ TEST_F(TestJobManager, PausableJobsDoNotConsumeTheBudgetOfOtherPriorities)
+@@ -352,6 +394,108 @@ TEST_F(TestJobManager, PausableJobsDoNotConsumeTheBudgetOfOtherPriorities)
                     { return pausable.finished == static_cast<int>(pausableLimit); }));
  }
  

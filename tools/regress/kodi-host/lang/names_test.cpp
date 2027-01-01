@@ -80,7 +80,7 @@ CGUIComponent* CServiceBroker::GetGUI()
 {
   return nullptr;
 }
-std::string StreamUtils::GetLayout(unsigned int)
+std::string StreamUtils::GetLayout(unsigned int, uint64_t)
 {
   return {};
 }
@@ -113,6 +113,11 @@ CLanguageTag CLanguageTag::Parse(const std::string& text)
       return CLanguageTag(known.tag);
   }
   return CLanguageTag(text);
+}
+std::string CLanguageTag::WithoutExtlangPrefix() const
+{
+  // (what lang-tags looks at with the function of the tree)
+  return m_tag == "zh-yue" ? "yue" : m_tag;
 }
 std::string CLanguageTag::GetEnglishName() const
 {
@@ -205,6 +210,8 @@ int main(int argc, char** argv)
   said("es-419", "Español latinoamericano");
   said("de-LU", "Alemán (LU)");
   said("zh-Hant-SG", "Chino tradicional (SG)");
+  said("zh-yue", "Cantonés");
+  Same(format("zh-yue"), "Cantonés", "a language that is a kind of another, by its own name");
   said("mis", "Uncoded languages");
   said("English Dub", "English Dub");
   said("", "");
@@ -239,11 +246,12 @@ int main(int argc, char** argv)
 
   // a file that is not as it should be: what of it is a name is taken
   std::ofstream(names / "resource.language.xx_yy.txt", std::ios::binary)
-      << "en\tXenglish\nen\tAgain\n\nxx-ONE\tXsame\nxx-two\tXsame\nno tab\n\tno tag\nes\t\nde\tXgerman";
+      << "en\tXenglish\nen\tAgain\n\nxx-ONE\tXsame\nxx-two\tXsame\nno tab\n\tno tag\nes\t\nde\tXgerman\nzh\tXchinese";
   in("resource.language.xx_yy");
   said("en", "Xenglish");
   said("es", "Spanish");
   said("de", "Xgerman");
+  said("zh-yue", "Xchinese (yue)");
   list.clear();
   CLangInfo::AddLanguages(list);
   rows.clear();

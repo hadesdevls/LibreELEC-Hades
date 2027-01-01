@@ -137,12 +137,15 @@ namespace KODI::WINDOWING::GBM
 struct CWinSystemGbmGLESContext: Base
 {
   unsigned DVOutputRestores()const{return 0;}
-  bool SdrInDVMenus(const VideoPicture&)const{return false;}
+  bool carried=false, ready=false;
+  bool SdrInDVMenus(const VideoPicture&)const{return carried;}
+  bool SdrDVReady(const VideoPicture&)const{return ready;}
   bool asHdr10=false;
   float fps=0;
   bool SdrAsHdr10Wanted(const VideoPicture&,float f){fps=f; return asHdr10;}
   bool Hdr10TunnelWanted(const VideoPicture&)const{return false;}
   bool SupportsNativeDVOutput()const{return false;}
+  bool DVOtherForm()const{return false;}
 };
 }
 namespace CServiceBroker
@@ -154,7 +157,7 @@ struct Renderer
 {
   bool m_dvRequested=false, m_dvConvert=false, m_dvConvertSdr=false, m_dvConvertDescribed=false;
   bool m_plainMap=false, m_plainAdapt=false, m_dvLibplaceboKnee=false;
-  bool m_upscaleAsked=false, m_upscaleMappedAsked=false, m_hdr10Tunnel=false, m_sdrInMenus=false;
+  bool m_upscaleAsked=false, m_upscaleMappedAsked=false, m_hdr10Tunnel=false, m_sdrInMenus=false, m_dvOtherForm=false;
   bool m_sdrAsHdr10=false;
   std::atomic<float> m_upscaleConfigFps{23.976f};
   unsigned m_dvOutputRestores=0;
@@ -277,6 +280,16 @@ print(r'''
       assert(r.DVBridgeConfigChanged({})==(from!=to) && ctx.fps==23.976f);
     }
   ctx.asHdr10=false;
+  // (3.1) an SDR video that can go out in Dolby Vision now: again, and not while it does
+  for(bool carried:{false,true})
+    for(bool ready:{false,true})
+    {
+      Renderer r;
+      ctx.carried=r.m_sdrInMenus=carried;
+      ctx.ready=ready;
+      assert(r.DVBridgeConfigChanged({})==(ready && !carried));
+    }
+  ctx.carried=ctx.ready=false;
   std::cout<<"PLAYBACK CONTROLS PASSED\n";
 }
 ''')

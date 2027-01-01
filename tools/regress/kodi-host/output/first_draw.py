@@ -124,6 +124,8 @@ struct Renderer : CWinSystemGbmGLESContext
   enum class HDRDraw { CURRENT, SCALE_REPEAT };
   HDRDraw m_hdrDraw = HDRDraw::CURRENT;
   unsigned rejected=0;
+  // (3.1) the smoothing of bands tried by itself is checked in extras/extras_src.py
+  void BandsTry(int) {}
   void AfterRenderHook(int) {}
   DVBRIDGE::ConversionGiveUpCount m_dvConvertGiveUp;
 ''')
@@ -607,12 +609,120 @@ static void AtOnce()
 # The two client renderers attach the decoder's video even when a late
 # picture is drawn after the next title has begun.
 vaapi = (renderer / 'HwDecRender/RendererVAAPIGLES.cpp').read_text()
+
+# Run both routes through the real CPU conversion, including the immediate
+# retry. The fake window records what was actually submitted on each call.
+print(r'''
+namespace cpu
+{
+namespace KODI
+{
+namespace HALVES { struct EyePlanes {}; }
+namespace WINDOWING::GBM { struct CWinSystemGbmGLESContext; }
+}
+struct CDVBridgeGLES
+{
+  struct Layer
+  {
+    const KODI::HALVES::EyePlanes* eyes{};
+    int planes{}, layout{}, width{}, height{}, chroma{}, baseTransfer{}, video{}, stereo{};
+    double pts{};
+  };
+};
+struct Display { virtual ~Display() = default; };
+struct KODI::WINDOWING::GBM::CWinSystemGbmGLESContext : Display
+{
+  int first{1}, calls{}, refused{};
+  struct Delivery
+  {
+    CDVBridgeGLES::Layer layer;
+    bool enhancement, missing, timed;
+    int serial, epoch;
+  };
+  std::array<Delivery, 2> sent{};
+  void RejectStereoEyes(int serial) { refused = serial; }
+  int RenderDVConversion(CDVBridgeGLES::Layer layer, int* extra, int, int, int, int serial,
+                         bool missing, int epoch, bool, bool timed)
+  {
+    sent.at(calls++) = {layer, extra != nullptr, missing, timed, serial, epoch};
+    return calls == 1 ? first : 1;
+  }
+};
+static KODI::WINDOWING::GBM::CWinSystemGbmGLESContext window;
+struct CServiceBroker { static Display* GetWinSystem() { return &window; } };
+constexpr double DVD_NOPTS_VALUE = -1.0;
+constexpr int DVBRIDGE_YUV420P10 = 3;
+struct Renderer
+{
+  struct Picture
+  {
+    struct Enhancement { int value{}; int* get() { return &value; } } doviEnhancement;
+    int doviVideo{9}, doviSerial{47}, doviEpoch{6}, doviChroma{}, doviBaseTransfer{}, doviMetadata{};
+    double doviPts{1.25};
+    bool doviLayerNotDecoded{true};
+  };
+  Picture m_buffers[2]{};
+  int m_sourceWidth{3840}, m_sourceHeight{2160}, m_sourceRect{}, m_destRect{}, uploads{};
+  const char* m_dvConvertWhy{};
+  bool DVConversionShowsBase(int) { return false; }
+  bool DVCpuPlanes(int idx, int& planes) { ++uploads; planes = idx; return true; }
+  int StereoPacking() { return 1; }
+''')
+for name in ('RenderDVConversion', 'RenderCpuConversion'):
+    print(function(gles, 'int CLinuxRendererGLES::' + name + '(').replace('CLinuxRendererGLES::', ''))
+print(r'''
+};
+void Probe()
+{
+  KODI::HALVES::EyePlanes eyes;
+  Renderer r;
+  r.m_buffers[0].doviVideo = 17;
+  int result = r.RenderDVConversion(1);
+  const auto& a = window.sent[0];
+  Check(result == 1 && !a.layer.eyes && a.layer.planes == 1 && a.layer.video == 9 &&
+        a.layer.pts == 1.25 && a.enhancement && a.timed && a.missing && window.calls == 1,
+        "CPU", "ordinary upload carries the timed picture");
+  window = {};
+  r.m_buffers[1].doviPts = DVD_NOPTS_VALUE;
+  result = r.RenderCpuConversion(1, &eyes);
+  Check(result == 1 && a.layer.eyes == &eyes && r.uploads == 1 && a.layer.pts == 0.0 &&
+        !a.timed && !a.enhancement && !a.missing, "CPU", "untimed eyes never take a residual");
+  r.m_buffers[1].doviPts = 3.75;
+  for (int status : {-1, 0, -2})
+  {
+    window = {};
+    window.first = status;
+    r.uploads = 0;
+    result = r.RenderCpuConversion(1, &eyes);
+    if (status == -2)
+    {
+      Check(result == -2 && window.calls == 1 && !window.refused && !r.uploads,
+            "CPU", "a hidden viewport does not upload again");
+      continue;
+    }
+    const auto& b = window.sent[1];
+    Check(result == 1 && window.calls == 2 && window.refused == 47 && r.uploads == 1 &&
+          a.layer.eyes == &eyes && !b.layer.eyes && b.layer.planes == 1 &&
+          a.layer.video == 9 && b.layer.video == 9 && a.epoch == 6 && b.epoch == 6 &&
+          a.serial == 47 && b.serial == 47 && a.layer.pts == 3.75 && b.layer.pts == 3.75 &&
+          a.timed && b.timed && a.enhancement && b.enhancement,
+          "CPU", status == -1 ? "rejected eyes retry the same picture"
+                              : "undrawn eyes retry the same picture");
+  }
+}
+} // namespace cpu
+''')
 print('static void Clients()\n{')
 for src, kind, label in ((gles, 'CLinuxRendererGLES', 'CPU'), (vaapi, 'CRendererVAAPIGLES', 'VAAPI')):
     for call in ('RenderPlainMapping', 'RenderUpscaled', 'RenderDVConversion'):
         code = function(src, 'int ' + kind + '::' + call + '(')
         tag = 'layer.video = buffer.doviVideo;'
-        passed = code.count(tag) == 1 and code.index(tag) < code.index('return window->' + call + '(')
+        target = 'return window->' + call + '('
+        if kind == 'CLinuxRendererGLES' and call == 'RenderDVConversion':
+            assert code.count('return RenderCpuConversion(idx, nullptr);') == 1
+            code = function(src, 'int CLinuxRendererGLES::RenderCpuConversion(')
+            target = 'const int drawn = window->RenderDVConversion('
+        passed = code.count(tag) == 1 and code.count(target) == 1 and code.index(tag) < code.index(target)
         print('  Check(' + str(passed).lower() + ', "' + label + '", "' + call + ' keeps the video");')
 print('}')
 print(r'''
@@ -673,6 +783,9 @@ print(r'''
   unsigned int& m_convertSerial=texture.m_convertSerial;
   float m_sharpness=0.0f;
   int dvbridge_gl_copy_levels(unsigned target) { return target==6 ? 1023 : 0; }
+  bool copyHeadroom=true, drawHeadroom=true;
+  void dvbridge_gl_copier_headroom(int, bool on) { copyHeadroom=on; }
+  void dvbridge_render_set_headroom(dvbridge_renderer*, bool on) { drawHeadroom=on; }
   int m_copier=0;
   void dvbridge_gl_copier_code_bits(int, int) {}
   // (kept as values or codes here: no form of the window)
@@ -843,11 +956,13 @@ static void SurfaceTests()
       Check(c.show(1,51)==-1 && !c.r.DrawnPictureInfo() && c.r.copies==2,
             kind,"storage change refuses the old format");
       c.r.importOK=true;
-      Check(c.show(1,51)==1 && c.r.m_convertDrawnNow && c.paired(51),
+      Check(c.show(1,51)==1 && c.r.m_convertDrawnNow && c.paired(51) &&
+            !c.surface.copyHeadroom && !c.surface.drawHeadroom,
             kind,"recovered in full range at ten bits");
       c.surface.target(6,true);
       Check(c.show(1,51)==1 && c.r.m_convertDrawnNow && !c.surface.graphics.hdr10_codes &&
-            c.paired(51),kind,"limited range rebuilds in floating point");
+            c.paired(51) && c.surface.copyHeadroom && c.surface.drawHeadroom,
+            kind,"limited range rebuilds in floating point");
     }
   }
   Client c(2);
@@ -869,6 +984,7 @@ int main()
   ResetAndLoss();
   screen::SurfaceTests();
   AtOnce();
+  cpu::Probe();
   std::printf("First draw: %u checks, %u failed\n", checks, errors);
   return errors ? 1 : 0;
 }

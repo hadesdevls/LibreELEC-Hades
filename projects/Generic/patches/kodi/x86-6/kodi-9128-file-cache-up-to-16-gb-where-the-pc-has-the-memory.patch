@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:22:49 +0000
+Subject: [PATCH] File cache: up to 16 GB where the PC has the memory
+
+The cache in memory can be of 4, 8 or 16 GB on a PC that has the memory
+for it, and the choices that do not fit are not offered. The queue of
+the player can then hold up to 32 seconds. The defaults do not change.
+---
+ xbmc/filesystem/FileCache.cpp      | 21 ++++++++++-----
+ xbmc/settings/FileCacheDefaults.h  | 42 ++++++++++++++++++++++++------
+ xbmc/settings/PlayerSettings.cpp   |  1 +
+ xbmc/settings/ServicesSettings.cpp | 33 +++++++++++------------
+ 4 files changed, 67 insertions(+), 30 deletions(-)
+
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 5b1e1e6d2bba376a784ecfb180a9bc01630b2bbe..867bb449dc298b5643868ad8a775acc479e7f654 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -15,10 +15,12 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "settings/AdvancedSettings.h"
++#include "settings/FileCacheDefaults.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/SystemClock.h"
+ #include "threads/Thread.h"
++#include "utils/MemUtils.h"
+ #include "utils/log.h"
+ 
+ #include <mutex>
+@@ -199,12 +201,19 @@ bool CFileCache::Open(const CURL& url)
+     return false;
+ 
+   // In size_t: 2048 MB, one of the setting's choices, does not fit in an int. A value outside the
+-  // choices, possible only in a hand-edited guisettings.xml, is bounded: a negative one counts as 0
+-  // (the cache on disk), one above the largest choice as 2048 MB (it could not be allocated).
+-  const size_t cacheMemSize =
+-      static_cast<size_t>(
+-          std::clamp(settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE), 0, 2048)) *
+-      1024 * 1024;
++  // choices is bounded: a negative one, possible only in a hand-edited guisettings.xml, counts as 0
++  // (the cache on disk), and one above the largest that this machine has the RAM for as that one (a
++  // drive with its settings that is moved to a smaller PC): it could not be held.
++  KODI::MEMORY::MemoryStatus memory{};
++  KODI::MEMORY::GetMemoryStatus(&memory);
++  const int largest = KODI::SETTINGS::FILECACHE::LargestMemorySize(memory.totalPhys);
++  const int chosen = settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE);
++  if (chosen > largest)
++    CLog::Log(LOGINFO,
++              "CFileCache: a cache of {} MB is set (Settings > Services > Caching), and this machine "
++              "has {} MB of RAM: {} MB are used",
++              chosen, memory.totalPhys / (1024 * 1024), largest);
++  const size_t cacheMemSize = static_cast<size_t>(std::clamp(chosen, 0, largest)) * 1024 * 1024;
+ 
+   m_source->IoControl(IOControl::SET_CACHE, this);
+ 
+diff --git a/xbmc/settings/FileCacheDefaults.h b/xbmc/settings/FileCacheDefaults.h
+index 78efd6e5c55ca71d3b2c9231aba7c75c647527d3..6437e2f5c65167f30ba83c4dc6367bee7d70c803 100644
+--- a/xbmc/settings/FileCacheDefaults.h
++++ b/xbmc/settings/FileCacheDefaults.h
+@@ -33,8 +33,11 @@ namespace SETTINGS
+  * same codes (CacheBufferMode), readfactor as a factor (4.0), chunksize in bytes.
+  *
+  * Kodi needs as much memory as the setting while a file plays (two buffers of half the size for a file of several
+- * streams, CFileCache::Open()), so a memorysize is taken up to a quarter of the RAM, and never above the largest
+- * choice, 2 GB, which CFileCache allows.
++ * streams, CFileCache::Open()), so a memorysize is taken up to a quarter of the RAM.
++ *
++ * The largest choice follows the RAM too (LargestMemorySize()): where a source stops for a minute now and then, the only
++ * remedy is to hold that minute, and a PC with 32 GB that only plays films has it to give. It is what the setting offers,
++ * never what it is by default.
+  *
+  * The default without an advancedsettings.xml follows the RAM the kernel reports, about 1/14 of it at each step (an
+  * "8 GB" machine reports 7.3 to 7.8 GiB): 64 MB below 3.5 GiB or where the RAM is not known, 256 MB from 3.5 GiB,
+@@ -46,7 +49,7 @@ namespace FILECACHE
+ {
+ //! the choices of filecache.memorysize, in MB (0, the cache on disk, besides), as CServicesSettings lists them
+ inline constexpr int MEMORY_SIZES[] = {16,  20,  24,  32,  48,  64,   96,  128,
+-                                       192, 256, 384, 512, 768, 1024, 2048};
++                                       192, 256, 384, 512, 768, 1024, 2048, 4096, 8192, 16384};
+ //! ... of filecache.readfactor, x100 (0, adaptive, besides)
+ inline constexpr int READ_FACTORS[] = {110, 125, 150,  175,  200,  250,  300, 400,
+                                        500, 700, 1000, 1500, 2000, 3000, 5000};
+@@ -73,20 +76,43 @@ inline int DefaultMemorySize(uint64_t totalRam)
+   return 64; // Kodi's default, also when the RAM is not known
+ }
+ 
+-//! The largest choice of memory that a value of advancedsettings.xml is taken up to: at most a quarter of the RAM
+-//! (2 GB where the RAM is not known), and 16 MB at least
+-inline int MostMemory(uint64_t totalRam)
++//! The largest choice of filecache.memorysize that is not more than so many bytes, and 16 MB at least
++inline int ChoiceWithin(uint64_t bytes)
+ {
+-  const uint64_t quarter = totalRam ? totalRam / 4 / (1024 * 1024) : 2048;
+   int most = MEMORY_SIZES[0];
+   for (const int size : MEMORY_SIZES)
+   {
+-    if (static_cast<uint64_t>(size) <= quarter)
++    if (static_cast<uint64_t>(size) <= bytes / (1024 * 1024))
+       most = size;
+   }
+   return most;
+ }
+ 
++/*!
++ * \brief The largest choice of filecache.memorysize on a machine with this much RAM in bytes (0: not known)
++ *
++ * 2 GB, as Kodi has it, or half of the RAM of a machine that has less than twice that; 4 GB from 14 GiB, 8 GB from 28 GiB
++ * and 16 GB from 56 GiB (machines of 16, 32 and 64 GB). That is up to 2/7 of the RAM: integrated graphics take their
++ * memory from it as well, and another file can be open with a cache of its own while one closes.
++ */
++inline int LargestMemorySize(uint64_t totalRam)
++{
++  if (totalRam >= 56 * GiB)
++    return 16384;
++  if (totalRam >= 28 * GiB)
++    return 8192;
++  if (totalRam >= 14 * GiB)
++    return 4096;
++  return totalRam ? ChoiceWithin(std::min(totalRam / 2, 2 * GiB)) : 2048;
++}
++
++//! The largest choice of memory that a value of advancedsettings.xml is taken up to: at most a quarter of the RAM
++//! (2 GB where the RAM is not known), and 16 MB at least
++inline int MostMemory(uint64_t totalRam)
++{
++  return totalRam ? std::min(ChoiceWithin(totalRam / 4), LargestMemorySize(totalRam)) : 2048;
++}
++
+ //! A whole number of a value of advancedsettings.xml (spaces around it allowed), or nothing
+ inline std::optional<long long> Integer(const std::string& text)
+ {
+diff --git a/xbmc/settings/PlayerSettings.cpp b/xbmc/settings/PlayerSettings.cpp
+index 8c32a3e6c6dfe5d2e81eb11c3a7f7a16140cc209..0d7c8aa4c5622207835e2c5a526944ee7d990138 100644
+--- a/xbmc/settings/PlayerSettings.cpp
++++ b/xbmc/settings/PlayerSettings.cpp
+@@ -30,6 +30,7 @@ void CPlayerSettings::SettingOptionsQueueTimeSizesFiller(const SettingConstPtr&
+   list.emplace_back(StringUtils::Format(seconds, 4), 40);
+   list.emplace_back(StringUtils::Format(seconds, 8), 80);
+   list.emplace_back(StringUtils::Format(seconds, 16), 160);
++  list.emplace_back(StringUtils::Format(seconds, 32), 320); // (Hades: 520 MB at 130 Mbit/s)
+ }
+ 
+ void CPlayerSettings::SettingOptionsQueueDataSizesFiller(const SettingConstPtr& /*setting*/,
+diff --git a/xbmc/settings/ServicesSettings.cpp b/xbmc/settings/ServicesSettings.cpp
+index e7e0a0d6e67c93e4753eb086c24466cb7786c4c3..f0946caec2bd48d6f7b6e6e4fb2be13fb2708b70 100644
+--- a/xbmc/settings/ServicesSettings.cpp
++++ b/xbmc/settings/ServicesSettings.cpp
+@@ -13,8 +13,12 @@
+ #include "filesystem/IFileTypes.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "settings/lib/Setting.h"
++#include "utils/MemUtils.h"
+ #include "utils/StringUtils.h"
+ 
++#include <memory>
++
+ using namespace XFILE;
+ 
+ void CServicesSettings::SettingOptionsChunkSizesFiller(const SettingConstPtr& /*setting*/,
+@@ -49,28 +53,25 @@ void CServicesSettings::SettingOptionsBufferModesFiller(const SettingConstPtr& /
+                     static_cast<int>(CacheBufferMode::ALL));
+ }
+ 
+-void CServicesSettings::SettingOptionsMemorySizesFiller(const SettingConstPtr& /*setting*/,
++void CServicesSettings::SettingOptionsMemorySizesFiller(const SettingConstPtr& setting,
+                                                         std::vector<IntegerSettingOption>& list,
+                                                         int& /*current*/)
+ {
+   const std::string& mb = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(37122);
+   const std::string& gb = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(37123);
+ 
+-  list.emplace_back(StringUtils::Format(mb, 16), 16);
+-  list.emplace_back(StringUtils::Format(mb, 20), 20);
+-  list.emplace_back(StringUtils::Format(mb, 24), 24);
+-  list.emplace_back(StringUtils::Format(mb, 32), 32);
+-  list.emplace_back(StringUtils::Format(mb, 48), 48);
+-  list.emplace_back(StringUtils::Format(mb, 64), 64);
+-  list.emplace_back(StringUtils::Format(mb, 96), 96);
+-  list.emplace_back(StringUtils::Format(mb, 128), 128);
+-  list.emplace_back(StringUtils::Format(mb, 192), 192);
+-  list.emplace_back(StringUtils::Format(mb, 256), 256);
+-  list.emplace_back(StringUtils::Format(mb, 384), 384);
+-  list.emplace_back(StringUtils::Format(mb, 512), 512);
+-  list.emplace_back(StringUtils::Format(mb, 768), 768);
+-  list.emplace_back(StringUtils::Format(gb, 1), 1024);
+-  list.emplace_back(StringUtils::Format(gb, 2), 2048);
++  // Hades: those that this machine has the RAM for, and the one that is set (FileCacheDefaults.h)
++  KODI::MEMORY::MemoryStatus memory{};
++  KODI::MEMORY::GetMemoryStatus(&memory);
++  const int largest = KODI::SETTINGS::FILECACHE::LargestMemorySize(memory.totalPhys);
++  const auto number = std::dynamic_pointer_cast<const CSettingInt>(setting);
++  for (const int size : KODI::SETTINGS::FILECACHE::MEMORY_SIZES)
++  {
++    if (size <= largest || (number && number->GetValue() == size))
++      list.emplace_back(size < 1024 ? StringUtils::Format(mb, size)
++                                    : StringUtils::Format(gb, size / 1024),
++                        size);
++  }
+   list.emplace_back(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(37115), 0);
+ }
+ 

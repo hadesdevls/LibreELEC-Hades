@@ -68,6 +68,8 @@ struct CVideoSettingsLocked
   std::mutex m_critSection;
   void SetSubtitleStream(int stream);
   void MoveSubtitleStream(int previous, int current);
+  bool visible{false};
+  void SetSubtitleVisible(bool on) { visible = on; }
 };
 struct Process : CVideoSettingsLocked
 {
@@ -100,10 +102,18 @@ struct CVideoPlayer
     void Put(std::shared_ptr<CDVDMsg> msg) { pending = std::move(msg); }
   } m_messenger;
   void SetSubtitle(int iStream);
+  void AskForSubtitle(int iStream, bool forNow);
   void UpdateContent();
   void UpdateContentState();
   bool forgotten{false};
   void ForgetForcedStandIn() { forgotten = true; }
+  bool m_subtitlesForNow{false};
+  bool shown{false};
+  void SetSubtitleVisibleInternal(bool on)
+  {
+    shown = on;
+    m_subtitlesForNow = false;
+  }
   int Deliver()
   {
     auto pMsg = std::exchange(m_messenger.pending, {});
@@ -283,6 +293,33 @@ void SourceChanges()
         "a native Blu-ray menu still controls the subtitle setting");
 }
 
+// (3.1) the subtitles seen only for a while ("What did they say?")
+void ForNow()
+{
+  CVideoPlayer p;
+  p.m_pInputStream->input = FILE_STREAM;
+  auto& list = p.m_SelectionStreams;
+  SelectionStream first{SUB, STREAM_SOURCE_DEMUX, DEMUX_ID, 0, "movie.mkv"};
+  SelectionStream second{SUB, STREAM_SOURCE_DEMUX, DEMUX_ID, 1, "movie.mkv"};
+  list.Update(first);
+  list.Update(second);
+  p.UpdateContent();
+  p.m_processInfo->stored.m_SubtitleStream = 0;
+  p.m_subtitlesForNow = true;
+  p.AskForSubtitle(1, true);
+  Check(p.Deliver() == 1 && p.m_processInfo->stored.m_SubtitleStream == 0 && !p.shown &&
+            !p.m_processInfo->visible && p.m_subtitlesForNow,
+        "a track seen for now opens and is not the choice of the user");
+  p.SetSubtitle(1);
+  Check(p.Deliver() == 1 && p.m_processInfo->stored.m_SubtitleStream == 1 && p.shown &&
+            p.m_processInfo->visible && !p.m_subtitlesForNow,
+        "a track chosen while they are seen for now stays on");
+  p.shown = p.m_processInfo->visible = false;
+  p.SetSubtitle(0);
+  Check(p.Deliver() == 0 && !p.shown && !p.m_processInfo->visible,
+        "a track chosen while they are hidden does not bring them");
+}
+
 void MixedLists()
 {
   constexpr auto audio = StreamType::AUDIO;
@@ -361,6 +398,7 @@ int main()
   DvdSelection();
   QueuedChoice();
   SourceChanges();
+  ForNow();
   MixedLists();
   std::printf("STREAMINDEX %s (%d failed)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;

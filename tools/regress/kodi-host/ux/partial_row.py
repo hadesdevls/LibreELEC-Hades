@@ -44,7 +44,7 @@ struct List
 {
   std::vector<CGUIControl*> m_children; Scroller m_scroller; CRect m_childRegion;
   float m_posX = 0, m_posY = 0, m_itemGap = 0, length; int m_focusedPosition = 0;
-  ORIENTATION m_orientation = VERTICAL; bool m_fadePartial = true;
+  ORIENTATION m_orientation = VERTICAL; bool m_fadePartial = true, m_wholeOnly = false;
   using iControls = std::vector<CGUIControl*>::iterator;
   float GetAlignOffset() const { return 0; }
   float Size() const { return length; }
@@ -97,6 +97,12 @@ int main()
   // sideways
   list.m_fadePartial = true; list.m_orientation = HORIZONTAL; shown();
   is(rows[10].alpha == 0 && rows[9].alpha == 1, "the same sideways");
+  // badges: a frame shows any cut
+  is(PartialRowAlpha(532, 76, 0, 608, true) == 1 && PartialRowAlpha(533, 76, 0, 608, true) == 0 && PartialRowAlpha(0, 76, 1, 608, true) == 0, "all of it, or nothing");
+  is(PartialRowAlpha(0, 900, 0, 608, true) == 1, "but one that is longer than its place");
+  list.length = 645; shown(); is(rows[10].alpha == 1, "cut a little, it is seen where fading is asked for");
+  list.m_wholeOnly = true; shown(); is(rows[10].alpha == 0 && rows[9].alpha == 1, "and not where all of it is");
+  list.length = 650; shown(); is(rows[10].alpha == 1, "until it fits");
   std::printf("Partial row failures: %d/%d\n", bad, checks);
   return bad != 0;
 }
@@ -127,9 +133,11 @@ def main():
         ('fades the row with the focus', body, ' && !control->HasFocus()', ''),
         ('fades every list', body, 'm_fadePartial && ', ''),
         ('leaves its fading on the graphics', body, '.RemoveTransform();', ''),
-        ('looks at the beginning of the list', body, 'm_scroller.GetValue(), Size())', '0.0f, Size())'),
+        ('looks at the beginning of the list', body, 'm_scroller.GetValue(), Size(),', '0.0f, Size(),'),
         ('a cut text is seen', header, 'GONE = 0.66f', 'GONE = 0.30f'),
         ('a whole text is not', header, 'SEEN = 0.80f', 'SEEN = 1.0f'),
+        ('a badge cut a little', header, 'part > 0.999f', 'part > 0.9f'),
+        ('nobody asks for all of it', body, 'm_wholeOnly)', 'false)'),
         ('hides what is taller than the list', header, ' || size > length', ''),
     ]
     with tempfile.TemporaryDirectory() as t:

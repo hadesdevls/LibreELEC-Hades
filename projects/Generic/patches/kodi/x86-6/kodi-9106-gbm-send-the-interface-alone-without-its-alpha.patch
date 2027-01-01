@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:00:49 +0000
+Subject: [PATCH] GBM: send the interface alone without its alpha
+
+With no video under it, the transparent parts of the interface showed
+the background of the display engine, which may be the green half of the
+screen seen on some older AMD processors (kel-mo, Kodi pull request
+31353). The interface alone now goes out as an opaque view of the same
+buffer. It gets its alpha back in the same commit in which a picture
+comes under it. The fault was not reproduced here.
+---
+ xbmc/windowing/gbm/drm/CMakeLists.txt   |   3 +-
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp    |  44 ++++++++-
+ xbmc/windowing/gbm/drm/DRMAtomic.h      |   6 ++
+ xbmc/windowing/gbm/drm/DRMFramebuffer.h |   8 ++
+ xbmc/windowing/gbm/drm/DRMUtils.cpp     |  46 +++++++--
+ xbmc/windowing/gbm/drm/DRMUtils.h       |   6 +-
+ xbmc/windowing/gbm/drm/OpaqueGui.h      | 121 ++++++++++++++++++++++++
+ 7 files changed, 221 insertions(+), 13 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/drm/OpaqueGui.h
+
+diff --git a/xbmc/windowing/gbm/drm/CMakeLists.txt b/xbmc/windowing/gbm/drm/CMakeLists.txt
+index fa6c42e3de495293a901201ceb99870a4fda3e74..3cbc9d1406cc8ac7b341b260e9e87ba4ff7e1c03 100644
+--- a/xbmc/windowing/gbm/drm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/drm/CMakeLists.txt
+@@ -28,7 +28,8 @@ set(HEADERS BootOption.h
+             FallbackFrame.h
+             HdrPacketAsk.h
+             LinkStatus.h
+-            OffScreenModeSetting.h)
++            OffScreenModeSetting.h
++            OpaqueGui.h)
+ 
+ if(ENABLE_DVBRIDGE)
+   list(APPEND SOURCES OutputHandover.cpp)
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index 069dbc5e3d94574f94e6222d997fe63c4cded869..78da26837a464f1ac3e7245842fa2c6553de7449 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -1713,6 +1713,17 @@ bool CDRMAtomic::FlipPageAlone(struct gbm_bo* bo)
+   return true;
+ }
+ 
++bool CDRMAtomic::PictureUnderGui(bool videoLayer) const
++{
++  // (the picture of the video before this one stays until the next one replaces it: RetireVideoLayer())
++  if (videoLayer || !m_retiredVideoLayer.expired())
++    return true;
++  if (!m_gui_plane || !m_video_plane)
++    return false;
++  const auto asked = RequestValue(m_video_plane, "FB_ID");
++  return (asked ? *asked : m_video_plane->GetPropertyValue("FB_ID").value_or(0)) != 0;
++}
++
+ void CDRMAtomic::FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async)
+ {
+   struct drm_fb* drm_fb = nullptr;
+@@ -1750,8 +1761,39 @@ void CDRMAtomic::FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, boo
+     CLog::LogF(LOGDEBUG, "Execute modeset at next commit");
+   }
+ 
+-  const bool accepted = DrmAtomicCommit(!drm_fb ? 0 : drm_fb->fb_id, flags, rendered, videoLayer);
++  // Hades: alpha is for a picture under the interface: alone, it goes out without it (COpaqueGui)
++  const bool under = PictureUnderGui(videoLayer);
++  CDRMPlane* outputPlane = m_gui_plane ? m_gui_plane : m_video_plane;
++  uint32_t fb = drm_fb ? drm_fb->fb_id : 0;
++  bool opaque = false;
++  if (drm_fb && outputPlane &&
++      m_opaqueGui.Use(under, outputPlane->GetPlaneId(), drm_fb->format))
++  {
++    if (const uint32_t view = OpaqueGuiFb(bo, *drm_fb, *outputPlane))
++    {
++      fb = view;
++      opaque = true;
++    }
++  }
++  // (... and a picture that comes under a frame that went out without it, with no new one drawn, is
++  // not hidden behind that frame)
++  if (!rendered && under && m_gui_plane)
++  {
++    const auto shown = m_gui_plane->GetPropertyValue("FB_ID");
++    if (const uint32_t alpha = m_opaqueGui.WithAlpha(shown.value_or(0)))
++      AddProperty(m_gui_plane, "FB_ID", alpha);
++  }
++
++  const bool accepted = DrmAtomicCommit(fb, flags, rendered, videoLayer);
+   m_bufferTaken = !rendered || accepted;
++  if (opaque)
++  {
++    if (m_opaqueGui.Result(!m_lastCommitRefused))
++      CLog::LogF(LOGWARNING, "the driver refused the first frame of the interface without alpha: "
++                             "the frames go out with it");
++    if (accepted)
++      m_opaqueGui.Shows(fb, drm_fb->alpha);
++  }
+   if (modeset)
+     SettleModeset(accepted, now);
+ }
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index ab0c629fc5ecb6067656ab416dda0bcd4c7fbd3e..394ce4427be81a2d1108d7ab9cbec8e942d266ac 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -13,6 +13,7 @@
+ #include "DRMModesetRetry.h"
+ #include "DRMUtils.h"
+ #include "DVFrameTest.h"
++#include "OpaqueGui.h"
+ #include "utils/log.h"
+ #include "utils/DVBridgeDiagnosticState.h"
+ #include "windowing/gbm/RefreshGrid.h"
+@@ -367,6 +368,11 @@ private:
+   int m_refreshFence{-1};
+   bool m_bufferTaken = true; //!< Hades: see LastBufferTaken()
+   std::weak_ptr<RetiredVideoLayer> m_retiredVideoLayer;
++
++  //! \brief Hades: a picture is on the video plane under the interface, or goes there with the
++  //! next commit
++  bool PictureUnderGui(bool videoLayer) const;
++  COpaqueGui m_opaqueGui; //!< Hades: the interface alone goes out without its alpha
+   std::optional<int> m_hdr10PlusTestError; //!< Hades: see TakeHDR10PlusTestError()
+   //! Hades: a request that changes the colour tag of the output to BT.2020 (Colorspace
+   //! BT2020_RGB), refused: kodi.log says so, and whether the same request with the tag that the
+diff --git a/xbmc/windowing/gbm/drm/DRMFramebuffer.h b/xbmc/windowing/gbm/drm/DRMFramebuffer.h
+index d0377de4f223921d5ae5ec3de12f452d4e05438e..577977906a13faf8a6755fa0606016dd71fbd047 100644
+--- a/xbmc/windowing/gbm/drm/DRMFramebuffer.h
++++ b/xbmc/windowing/gbm/drm/DRMFramebuffer.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <memory>
+ #include <optional>
+ 
+ #include <gbm.h>
+@@ -32,6 +33,13 @@ struct drm_fb
+   uint32_t format;
+   uint32_t opaque_fb_id = 0;
+ 
++  //! Hades: the plane last asked whether it takes the view without alpha (CDRMUtils::OpaqueGuiFb()),
++  //! and its answer
++  uint32_t opaquePlane = 0;
++  bool opaqueFits = false;
++  //! Hades: fb_id, as long as this framebuffer is there (COpaqueGui)
++  std::shared_ptr<const uint32_t> alpha;
++
+   /*!
+    * \brief Hades: what a framebuffer is made of where it is not the memory of its buffer of GBM:
+    *        a dumb buffer of the driver (COwnScanout, Memory::DUMB; issue #33). NVIDIA's GBM
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+index 805cf0013d5ae67deefea6f48da6eaafa9821c3c..2a6c28b1a20e44258d2c7d0d24b6022e90e760d3 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "DRMKeepOutputs.h"
+ #include "FbModifiers.h"
++#include "OpaqueGui.h"
+ #include "ServiceBroker.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/SpecialProtocol.h"
+@@ -606,14 +607,14 @@ drm_fb* CDRMUtils::DrmFbGetFromBo(struct gbm_bo* bo)
+   return fb;
+ }
+ 
+-uint32_t CDRMUtils::DrmOpaqueFbGetFromBo(struct gbm_bo* bo)
++uint32_t CDRMUtils::DrmOpaqueFbGetFromBo(struct gbm_bo* bo, uint32_t format)
+ {
+   auto* fb = DrmFbGetFromBo(bo);
+   if (!fb)
+     return 0;
+-  if (fb->format == DRM_FORMAT_XRGB8888)
++  if (fb->format == format)
+     return fb->fb_id;
+-  if (fb->format != DRM_FORMAT_ARGB8888)
++  if (COpaqueGui::WithoutAlpha(fb->format) != format)
+     return 0;
+   if (fb->opaque_fb_id)
+     return fb->opaque_fb_id;
+@@ -629,12 +630,11 @@ uint32_t CDRMUtils::DrmOpaqueFbGetFromBo(struct gbm_bo* bo)
+     handles[0] = own->handle;
+     strides[0] = own->pitch;
+     modifiers[0] = own->modifier;
+-    if (drmModeAddFB2WithModifiers(m_fd, own->width, own->height, DRM_FORMAT_XRGB8888, handles,
+-                                   strides, offsets, modifiers, &fb->opaque_fb_id,
+-                                   DRM_MODE_FB_MODIFIERS) != 0)
++    if (drmModeAddFB2WithModifiers(m_fd, own->width, own->height, format, handles, strides, offsets,
++                                   modifiers, &fb->opaque_fb_id, DRM_MODE_FB_MODIFIERS) != 0)
+     {
+       fb->opaque_fb_id = 0;
+-      CLog::LogF(LOGERROR, "Cannot create opaque transport framebuffer of a dumb buffer: {}",
++      CLog::LogF(LOGERROR, "Cannot create an opaque framebuffer of a dumb buffer: {}",
+                  strerror(errno));
+     }
+     return fb->opaque_fb_id;
+@@ -660,18 +660,44 @@ uint32_t CDRMUtils::DrmOpaqueFbGetFromBo(struct gbm_bo* bo)
+   // second try (DRM_FB_MODIFIERS::Fit(); found by YBLOD on amdgpu)
+   const uint32_t flags = DRM_FB_MODIFIERS::Fit(modifiers);
+   const int result = drmModeAddFB2WithModifiers(
+-      m_fd, gbm_bo_get_width(bo), gbm_bo_get_height(bo), DRM_FORMAT_XRGB8888,
++      m_fd, gbm_bo_get_width(bo), gbm_bo_get_height(bo), format,
+       handles, strides, offsets, modifiers, &fb->opaque_fb_id, flags);
+   if (result != 0)
+   {
+     fb->opaque_fb_id = 0;
+-    CLog::LogF(LOGERROR, "Cannot create opaque transport framebuffer: {} (format {:#x}, modifier "
+-               "{:#x}, flags {:#x})",
++    CLog::LogF(LOGERROR, "Cannot create an opaque framebuffer: {} (format {:#x}, modifier {:#x}, "
++               "flags {:#x})",
+                strerror(errno), gbm_bo_get_format(bo), modifiers[0], flags);
+   }
+   return fb->opaque_fb_id;
+ }
+ 
++uint32_t CDRMUtils::OpaqueGuiFb(struct gbm_bo* bo, drm_fb& fb, CDRMPlane& plane)
++{
++  const uint32_t format = COpaqueGui::WithoutAlpha(fb.format);
++  // (a frame packed for 3D goes out in the framebuffer that the driver was asked about:
++  // TestFramePacked())
++  if (format == DRM_FORMAT_INVALID || fb.own || FramePackedByOffsets())
++    return 0;
++  if (fb.opaquePlane != plane.GetPlaneId())
++  {
++    fb.opaquePlane = plane.GetPlaneId();
++    uint64_t modifier = DRM_FORMAT_MOD_INVALID;
++#if defined(HAS_GBM_MODIFIERS)
++    modifier = gbm_bo_get_modifier(bo);
++#endif
++    fb.opaqueFits = plane.Check(gbm_bo_get_width(bo), gbm_bo_get_height(bo), format, modifier,
++                                nullptr, PLANE_TYPE_ANY);
++  }
++  if (!fb.opaqueFits)
++    return 0;
++  const uint32_t view = DrmOpaqueFbGetFromBo(bo, format);
++  fb.opaqueFits = view != 0; // (a view that cannot be made is not asked for with every frame)
++  if (view && !fb.alpha)
++    fb.alpha = std::make_shared<const uint32_t>(fb.fb_id);
++  return view;
++}
++
+ bool CDRMUtils::FindPreferredMode()
+ {
+   if (m_mode)
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
+index ffdb572afff1b0155f75deaab1d12a3a008bfc75..ad94da0dc2f039bd887b3fb329faff53401ca1f3 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -389,7 +389,11 @@ protected:
+   //! does not have it is not the one that is used
+   bool OpenDrm(bool needConnector, bool atomic = false);
+   drm_fb* DrmFbGetFromBo(struct gbm_bo* bo);
+-  uint32_t DrmOpaqueFbGetFromBo(struct gbm_bo* bo);
++  //! \param format the format of the view: the one of the buffer without its alpha
++  uint32_t DrmOpaqueFbGetFromBo(struct gbm_bo* bo, uint32_t format = DRM_FORMAT_XRGB8888);
++  //! \brief Hades: the view without alpha of a frame of the interface, for a plane that takes it
++  //! (COpaqueGui); 0: the frame goes out as it is
++  uint32_t OpaqueGuiFb(struct gbm_bo* bo, drm_fb& fb, CDRMPlane& plane);
+   //! \brief The lines that the selected mode scans out: its own or, frame packed, those of
+   //! both eyes and of the gap between them (STEREO::ScanoutHeight())
+   uint32_t ScanoutHeight() const;
+diff --git a/xbmc/windowing/gbm/drm/OpaqueGui.h b/xbmc/windowing/gbm/drm/OpaqueGui.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c3b6ba298e76cc1c0e21c14dad11ea331df0aca
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/OpaqueGui.h
+@@ -0,0 +1,121 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <memory>
++
++#include <drm_fourcc.h>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++/*!
++ * \brief Hades: the interface with no video picture under it goes out without its alpha.
++ *
++ *        Its buffer has alpha for the video plane that goes under it. With nothing there, what is
++ *        transparent shows the background of the CRTC, which may be the green half of the screen
++ *        seen on AMD's DCN 1.0 (Kodi PR 31353, kel-mo). The same buffer in the same colour order and
++ *        depth without alpha has no background to show. This holds when that view is used, and what
++ *        is needed to give the alpha back to a frame that is on the screen already. Pure: a test
++ *        builds it on the host.
++ */
++class COpaqueGui
++{
++public:
++  //! The format of the same colour order and depth without alpha; DRM_FORMAT_INVALID: none is used
++  static constexpr uint32_t WithoutAlpha(uint32_t format)
++  {
++    switch (format)
++    {
++      case DRM_FORMAT_ARGB8888:
++        return DRM_FORMAT_XRGB8888;
++      case DRM_FORMAT_ARGB2101010:
++        return DRM_FORMAT_XRGB2101010;
++      case DRM_FORMAT_ABGR2101010:
++        return DRM_FORMAT_XBGR2101010;
++      default:
++        return DRM_FORMAT_INVALID;
++    }
++  }
++
++  /*!
++   * \brief Whether a drawn frame goes out without alpha
++   * \param pictureUnder a video picture is, or will be with this commit, under the interface
++   */
++  bool Use(bool pictureUnder, uint32_t plane, uint32_t format)
++  {
++    if (pictureUnder)
++      return false;
++    if (plane != m_plane || format != m_format)
++    {
++      m_plane = plane;
++      m_format = format;
++      m_state = State::UNTRIED;
++    }
++    return m_state != State::REFUSED;
++  }
++
++  /*!
++   * \brief What the driver did with a frame that went out without alpha
++   * \return true where it is given up: a driver that lists the format for the plane and refuses the
++   *         first frame in it gets the frames with alpha, as before. One that took it once is not
++   *         blamed on it later.
++   */
++  bool Result(bool taken)
++  {
++    if (taken)
++      m_state = State::TAKEN;
++    else if (m_state == State::UNTRIED)
++    {
++      m_state = State::REFUSED;
++      return true;
++    }
++    return false;
++  }
++
++  //! The plane shows this view (framebuffer) of a buffer whose framebuffer with alpha is another one
++  void Shows(uint32_t view, const std::shared_ptr<const uint32_t>& alpha)
++  {
++    m_view = view;
++    m_alpha = alpha;
++  }
++
++  /*!
++   * \brief The framebuffer with alpha of the frame that the plane shows, for a picture that comes
++   *        under it while the interface is not drawn again (0: nothing to change). Not one whose
++   *        buffer is gone, nor where the plane shows anything else since.
++   */
++  uint32_t WithAlpha(uint64_t shown) const
++  {
++    const auto alpha = m_alpha.lock();
++    return alpha && m_view && shown == m_view ? *alpha : 0;
++  }
++
++private:
++  enum class State
++  {
++    UNTRIED,
++    TAKEN,
++    REFUSED,
++  };
++  State m_state{State::UNTRIED};
++  uint32_t m_plane{0};
++  uint32_t m_format{DRM_FORMAT_INVALID};
++  uint32_t m_view{0};
++  std::weak_ptr<const uint32_t> m_alpha;
++};
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI

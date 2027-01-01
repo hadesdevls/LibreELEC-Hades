@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:30:49 +0000
+Subject: [PATCH] Video: a rounded shape of the file does not draw the picture
+ again
+
+A film of 3840x2080 that says 1.85:1 was scaled to 2076 lines, four less
+than it has, which blurred its fine detail. When the shape that a file
+says is within one part in 200 of that of its pixels, they are taken as
+square, and the picture goes out pixel by pixel.
+---
+ .../VideoRenderers/BaseRenderer.cpp           | 10 +++++
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |  1 +
+ .../VideoPlayer/VideoRenderers/SquarePixels.h | 40 +++++++++++++++++++
+ 3 files changed, 51 insertions(+)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/SquarePixels.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+index cb50965c1021afbbb3149158646460abb9ae83ec..08c583eb8c08d8a6ef5a44d837919dad0ec35525 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -9,6 +9,7 @@
+ #include "BaseRenderer.h"
+ 
+ #include "ServiceBroker.h"
++#include "SquarePixels.h"
+ #include "StereoPictureDepth.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
+ #include "guilib/GUIComponent.h"
+@@ -297,7 +298,12 @@ void CBaseRenderer::CalculateFrameAspectRatio(unsigned int desired_width, unsign
+   // (ContainerCrop.h) is the file's own: none of the corrections below for the sizes of DVD and
+   // VCD pictures, made for the whole picture
+   if (m_crop.Any())
++  {
++    const float shownWidth = static_cast<float>(static_cast<int>(m_sourceWidth) - m_crop.left - m_crop.right);
++    const float shownHeight = static_cast<float>(static_cast<int>(m_sourceHeight) - m_crop.top - m_crop.bottom);
++    m_sourceFrameRatio = KODI::SQUARE_PIXELS::Shape(m_sourceFrameRatio, shownWidth, shownHeight);
+     return;
++  }
+ 
+   // Check whether mplayer has decided that the size of the video file should be changed
+   // This indicates either a scaling has taken place (which we didn't ask for) or it has
+@@ -309,6 +315,10 @@ void CBaseRenderer::CalculateFrameAspectRatio(unsigned int desired_width, unsign
+   // mplayer is scaling in one or both directions.  We must alter our Source Pixel Ratio
+   float imageFrameRatio = (float)m_sourceWidth / m_sourceHeight;
+ 
++  // Hades: a rounded ratio of the file ("1.85" for 3840x2080) does not draw the whole picture again with some lines less
++  m_sourceFrameRatio = KODI::SQUARE_PIXELS::Shape(m_sourceFrameRatio, static_cast<float>(m_sourceWidth),
++                                                  static_cast<float>(m_sourceHeight));
++
+   // OK, most sources will be correct now, except those that are intended
+   // to be displayed on non-square pixel based output devices (ie PAL or NTSC TVs)
+   // This includes VCD, SVCD, and DVD (and possibly others that we are not doing yet)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index f69dc690ff4c5f7fff940c8435158c8ebf9dd82c..b8770fa4f7490478634d44a559402a469c16bafe 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -38,6 +38,7 @@ set(HEADERS ActiveAreaZoom.h
+             RenderInfo.h
+             RenderManager.h
+             DebugRenderer.h
++            SquarePixels.h
+             StereoDepth.h
+             StereoDepthCapture.h
+             StereoDepthMeter.h)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SquarePixels.h b/xbmc/cores/VideoPlayer/VideoRenderers/SquarePixels.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..abaae3396976f1e49be09af1c7ac1908211275cf
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SquarePixels.h
+@@ -0,0 +1,40 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file
++ * \brief Hades: a shape that a file gives as a rounded number, and the pixels that it really has
++ *
++ * Many files of 3840x2080 say that they are 1.85:1, and their pixels make 1.846:1. The display size that comes of the
++ * number has 2076 lines, so the whole picture was drawn again with 4 lines less: every line a mix of two, in other parts
++ * for each one, for a difference that nobody can see. Where what the file says is this near to the shape of its pixels,
++ * the pixels are square and the picture is shown as it is: one to one where it has the width or the height of the screen,
++ * and at the same size in both directions where it is made larger.
++ */
++
++namespace KODI::SQUARE_PIXELS
++{
++/*!
++ * One part in 200. A ratio of two decimals is at most one part in 266 away from what it is the rounding of (1.33), and
++ * 2.39 for a picture of 3840x1600 one in 240. Pixels that are really of another shape are much farther away: the nearest
++ * in use are those of DVD (one part in 11), and 1920x1088 shown as 16:9 (one in 135) keeps what it says.
++ */
++inline constexpr float TOLERANCE = 0.005f;
++
++//! \return the shape (width / height) to show a picture of width x height pixels in, for which the file says shape
++constexpr float Shape(float shape, float width, float height)
++{
++  if (!(shape > 0.0f) || !(width > 0.0f) || !(height > 0.0f))
++    return shape;
++  const float pixels = width / height;
++  const float off = shape / pixels - 1.0f;
++  return off < TOLERANCE && off > -TOLERANCE ? pixels : shape;
++}
++} // namespace KODI::SQUARE_PIXELS
