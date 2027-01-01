@@ -13,7 +13,8 @@
 #   hls       ffmpeg-9972 (the HLS demuxer loads one variant of a master playlist with load_all_variants=0, the one
 #             that max_bandwidth selects): tools/hls_variants.sh with FFmpeg built with AddressSanitizer, with all the
 #             patches, and without ffmpeg-9972, where it must fail (HLS_FAILS_WITHOUT checks)
-#   playback  ffmpeg-9930 (an enhancement track of Dolby Vision in an 'hvc1'/'hev1' sample entry of MP4 grouped) and
+#   playback  H.264 pictures after a gradual recovery in a transport stream,
+#             ffmpeg-9930 (an enhancement track of Dolby Vision in an 'hvc1'/'hev1' sample entry of MP4 grouped) and
 #             ffmpeg-9931 (an HEVC picture whose parameter sets came in a PES without a time takes the time of the PES
 #             of its first slice), each against FFmpeg without it: what changes, and that nothing else does; and
 #             Kodi's join of two tracks (DVLayerMerge.cpp) with the module of the layer on the 'hvc1'/'hev1' files.
@@ -24,14 +25,28 @@
 #   slkeep    ffmpeg-9977 (the hardware decoder kept when the SPS of the base layer comes again changed only in its
 #             scaling lists): FFmpeg with VA-API, with and without the patch, on a VA-API driver that decodes nothing
 #             and writes what each picture is given (tools/fakeva.c, tools/slkeep.c), and the mutants of the patch
+#   vp9again  ffmpeg-9954 (a VP9 frame that is shown again takes the HDR10+ metadata of the packet that shows it):
+#             tools/vp9_again.c with FFmpeg built with AddressSanitizer, with 1 and 4 threads, with all the patches and
+#             without ffmpeg-9954, where the pictures that have their own must fail
 #   httpcred  ffmpeg-9994 (the Authorization and Cookie fields of the custom headers only to the origin they were
 #             given for, as libcurl does, and what the HLS and DASH demuxers open under it): tools/httpcred.py,
 #             with servers of its own on the loopback of a network namespace without network, on FFmpeg built
 #             with AddressSanitizer, with all the patches and without ffmpeg-9994 (where the scenarios that
 #             leave the origin must fail); the requests that get the credentials, byte for byte against those
 #             without it; and the mutants of the patches
+#   stillpic  ffmpeg-9963 (the option still_pictures of the MPEG-TS demuxer, for the discs of music: a picture that no
+#             other follows is given half a second after its time, not when the next one begins or at the end):
+#             tools/still_pictures.c, on transport streams that it makes, with FFmpeg built with AddressSanitizer; and
+#             the mutants of the patch
+#   mkvlang   ffmpeg-9964 (LanguageBCP47, the language of a track of Matroska with its region or its script, read and
+#             written, and the extended language tag of MP4, read): tools/mkv_language.c, on files that it makes, with FFmpeg built with AddressSanitizer; and the
+#             mutants of the patches
+#   mkvseek   ffmpeg-9965 (a jump in a Matroska file without cues looks for the place by its time): tools/mkv_seek.c, on
+#             eleven kinds of film that it makes in memory (with a CRC-32 in each cluster, live, cut short, with heads of
+#             clusters inside the pictures, with two video tracks, of sound alone, damaged...): the picture that each jump
+#             gives, how much it reads and how often it moves; and the mutants of the patch
 # usage: run-ffmpeg.sh all | verdict [<log>] | <stage>...       stages: inputs build fate hls playback mvcmkv slkeep
-#                                                                       httpcred
+#                                                                       vp9again httpcred stillpic mkvlang mkvseek
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -46,7 +61,7 @@ P=$RG_W/playback
 # the FATE tests of each group: name : the patches whose files they exercise : ERE of the test names
 FGROUPS="ac3:9945+9946:^fate-(ac3|eac3)-
 imf:9934:^fate-imf
-matroska:9932-01+9940+9950+9953:^fate-(lavf-mkv|matroska|mkv)
+matroska:9932-01+9940+9950+9953+9964+9965:^fate-(lavf-mkv|matroska|mkv|seek-lavf-mk[av])
 flv:9932-02:^fate-(lavf-flv|flv)
 ogg:9932-03+04+05:^fate-(lavf-ogg|ogg)
 cbs-lcevc:9932-06+07+08:^fate-(cbs-(av1|h264|hevc|h265|h266|vvc|mpeg2|lcevc)-|lcevc)
@@ -68,11 +83,33 @@ stage_inputs() {
 
 # the builds: FFmpeg for FATE, and FFmpeg for the host as the bridge's (RG_FF_BRIDGE) without ffmpeg-9930 and 9931
 # ("before"), without 9931 ("after") and with all ("after2": rg_ff_bridge itself)
+dovi_l11() {
+  local K S=$F/src B=$F/build mode
+  K=$(rg_kodi) || return 1
+  for mode in READER WRITER; do
+    gcc -std=c17 -g -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+      -D_ISOC11_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -D_POSIX_C_SOURCE=200112 -D_XOPEN_SOURCE=600 \
+      -DHAVE_AV_CONFIG_H -D"TEST_$mode" -I"$K/tools/dvbridge" -I"$B" -I"$S" \
+      "$HERE/tools/dovi_l11.c" "$B/libavcodec/libavcodec.a" "$B/libavutil/libavutil.a" \
+      -pthread -lm -latomic -L"$REGRESS_LE_BUILD/toolchain/lib" -Wl,-rpath,"$REGRESS_LE_BUILD/toolchain/lib" -lz -o "$RG_W/l11-$mode" || return 1
+    "$RG_W/l11-$mode" || return 1
+  done
+  echo 'L11 PASSED'
+}
+
 stage_build() {
   local L=$RG_W/logs n v
   rg_log "$L/build-fate.log" ff_fate "$F" "$FS"
   v=$(rg_pass "$L/build-fate.log" '^FF: (built for FATE|.*already built)' '^FF: (PATCH FAILED|CONFIGURE FAILED|BUILD FAILED|sha256|no )')
   rg_item build-fate "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^FFSRC' "$L/build-fate.log" | cut -c7-)"
+  rg_log "$L/dovi-l11.log" dovi_l11
+  v=$(rg_pass "$L/dovi-l11.log" '^L11 PASSED$' '^FAIL|^Traceback')
+  if ! grep -qx 'L11 read and wire: 32768 cases, 0 errors' "$L/dovi-l11.log" ||
+     ! grep -qx 'L11 write: 4096 cases, 0 errors' "$L/dovi-l11.log"; then
+    v="FAILED incomplete L11 checks"
+  fi
+  rg_item dovi-l11 "$(rg_say "$v")" "level 11 fields, raw HDMI bytes and writer at all eight bit positions: $(rg_rest "$v")"
   n=$(find "$F/src" -newer "$F/src.mark" 2> /dev/null | wc -l)
   if [ ! -f "$F/src.mark" ]; then rg_item source-untouched FAILED "no mark of the start of the build"
   elif [ "$n" = 0 ]; then rg_item source-untouched PASSED "nothing in the source is newer than the start of the build (built out of its tree)"
@@ -355,6 +392,23 @@ clock() {
 # the 'hvc1'/'hev1' files, with FFmpeg with ffmpeg-9930 ("after") and without it ("before"): fel_tracks_test of the group
 # fel, quick. With the patch the 'hvc1' file gives the same pictures, pairs and RPUs as the 'dvh1' file it was made of
 # (the same bytes but four), and the 'hev1' file the same as the 'dvhe' one; without it the 'hvc1' file is not joined.
+# Each clip is played twice, by picture order and by timestamp. Compare
+# the sampled pictures as well as the table of presentation times.
+merge_pictures() {
+  local dir=$1 n ref=$1/dvh1-before.pics count
+  [ -s "$ref" ] && [ -s "$dir/dump-dvh1-before.tsv" ] || return 1
+  count=$(wc -l < "$dir/dump-dvh1-before.tsv") || return 1
+  [ "$count" -gt 0 ] || return 1
+  awk -v n="$count" '
+    NF != 8 || $1 != (NR <= n ? "order" : "times") || $3 != (NR - 1) % n + 1 { bad=1 }
+    END { exit (bad || NR != 2 * n) }
+  ' "$ref" || return 1
+  for n in hvc1-after dvh1-after hev1-after dvhe-after; do
+    cmp -s "$ref" "$dir/$n.pics" || return 1
+  done
+  echo "ok: all five picture records agree ($count pictures by order and by timestamp)"
+}
+
 merge() {
   local K O=$P/merge L=$P/merge-logs fail=0 n SAN VA T=$RG_REGRESS/fel/tests
   K=$(rg_kodi) || { echo "FAIL: no Kodi tree"; return 1; }
@@ -367,9 +421,10 @@ merge() {
     mkdir -p "$Ob"
     g++ -std=c++20 $SAN -Wall -Wextra -I"$PF/include" -I"$J" -I"$T" -c "$T/merge_shim.cpp" -o "$Ob/shim.o" &&
       g++ -std=c++20 $SAN -Wall -Wextra -I"$PF/include" -I"$J" -I"$DV" -c "$J/DVLayerMerge.cpp" -o "$Ob/merge.o" &&
+      g++ -std=c++20 $SAN -Wall -Wextra -I"$PF/include" -I"$K/xbmc/cores/VideoPlayer/DVDCodecs/Video" -I"$T" -c "$T/pairing_shim.cpp" -o "$Ob/pair.o" &&
       gcc -std=gnu11 $SAN -Wall -Wextra -I"$PF/include" -I"$DV" -c "$DV/dvbridge_probe.c" -o "$Ob/probe.o" &&
       gcc -std=gnu11 $SAN -Wall -Wextra -Wno-unused-function -I"$PF/include" -I"$DV" -I"$T" -I"$VA" -c "$T/fel_tracks_test.c" -o "$Ob/t.o" &&
-      g++ $SAN -o "$O/tracks-$1" "$Ob/t.o" "$Ob/shim.o" "$Ob/merge.o" "$Ob/probe.o" -L"$PF/lib" -lavformat -lavcodec -lavutil -lm -latomic -pthread
+      g++ $SAN -o "$O/tracks-$1" "$Ob/t.o" "$Ob/shim.o" "$Ob/merge.o" "$Ob/pair.o" "$Ob/probe.o" -L"$PF/lib" -lavformat -lavcodec -lavutil -lm -latomic -pthread
   }
   bld after "$V/after/prefix" > "$O/build-after.log" 2>&1 < /dev/null || { echo "FAIL: build with ffmpeg-9930: $(grep -m1 error "$O/build-after.log")"; return 1; }
   bld before "$V/before/prefix" > "$O/build-before.log" 2>&1 < /dev/null || { echo "FAIL: build without ffmpeg-9930: $(grep -m1 error "$O/build-before.log")"; return 1; }
@@ -386,6 +441,7 @@ merge() {
   for n in hvc1-after dvh1-after hev1-after dvhe-after hvc1-before dvh1-before; do
     [ "$(rg_san "$L/$n.log")" = 0 ] || { echo "FAIL: $n: sanitizer reports"; fail=1; }
   done
+  merge_pictures "$L" || { echo "FAIL: picture records differ or are incomplete"; fail=1; }
   [ -s "$L/dump-dvh1-after.tsv" ] && cmp -s "$L/dump-hvc1-after.tsv" "$L/dump-dvh1-after.tsv" && echo "ok: hvc1 (with ffmpeg-9930) gives what dvh1 gives: $(wc -l < "$L/dump-hvc1-after.tsv") lines" || { echo "FAIL: hvc1 differs from dvh1"; fail=1; }
   [ -s "$L/dump-dvhe-after.tsv" ] && cmp -s "$L/dump-hev1-after.tsv" "$L/dump-dvhe-after.tsv" && echo "ok: hev1 (with ffmpeg-9930) gives what dvhe gives: $(wc -l < "$L/dump-hev1-after.tsv") lines" || { echo "FAIL: hev1 differs from dvhe"; fail=1; }
   [ -s "$L/dump-dvh1-after.tsv" ] && cmp -s "$L/dump-dvh1-after.tsv" "$L/dump-dvh1-before.tsv" && echo "ok: dvh1: the same with and without ffmpeg-9930" || { echo "FAIL: dvh1 differs with ffmpeg-9930"; fail=1; }
@@ -443,6 +499,37 @@ stage_hls() {
   rg_rm "$RG_W/hls-run" "$RG_W/hls-run-before"
 }
 
+h264_start() {
+  local K
+  K=$(rg_kodi) || { echo "FAIL: no Kodi tree"; return 1; }
+  python3 -IBu "$HERE/tools/h264_start.py" "$K" "$V/after/prefix" "$P/h264-start"
+}
+
+# Each stream must recover the expected number of pictures in both
+# thread configurations. A duplicate result cannot replace a missing one.
+h264_results() {
+  awk '
+    BEGIN {
+      frames["idr"]=24; frames["no-recovery"]=0
+      frames["two"]=22; frames["four"]=20; frames["later"]=14
+      frames["unmarked"]=23; frames["immediate"]=24
+      frames["fast-intra"]=419; frames["fast-refresh"]=410; frames["fast-no-recovery"]=0
+      for (name in frames)
+        for (n=1; n<=4; n+=3)
+          wanted["ok: " name " " n " threads, " frames[name] " pictures"]=1
+    }
+    /^ok:/ {
+      if (complete || !($0 in wanted)) bad=1
+      delete wanted[$0]
+    }
+    /^H264 START PASSED$/ { complete++ }
+    END {
+      for (key in wanted) bad=1
+      exit (bad || complete!=1)
+    }
+  ' "$1"
+}
+
 stage_playback() {
   local v
   rg_fresh "$P"
@@ -461,6 +548,12 @@ stage_playback() {
     v=$(rg_pass "$RG_W/logs/merge.log" '^ALL PASSED$' '^FAIL')
     rg_item merge-hvc1 "$(rg_say "$v")" "ffmpeg-9930 and DVLayerMerge.cpp: $(grep -c '^ok:' "$RG_W/logs/merge.log") ok; $(rg_rest "$v")"
   else rg_item merge-hvc1 FAILED "no 'hvc1' sample made (mov-dv-group), or no FFmpeg with and without ffmpeg-9930"; fi
+  rg_log "$RG_W/logs/h264-start.log" h264_start
+  v=$(rg_pass "$RG_W/logs/h264-start.log" '^H264 START PASSED$' '^FAIL|^Traceback')
+  if [[ $v == "PASSED "* ]] && ! h264_results "$RG_W/logs/h264-start.log"; then
+    v="FAILED missing, duplicate or unexpected H.264 transport result"
+  fi
+  rg_item h264-start "$(rg_say "$v")" "H.264 recovery in MPEG-TS, first picture and pixels: $(rg_rest "$v")"
 }
 
 # ------------------------------------------------------------------------------------------------- MVC in Matroska
@@ -733,6 +826,33 @@ stage_slkeep() {
   done < <(printf '%s\n' "$SL_MUTANTS")
 }
 
+# ffmpeg-9954: a VP9 frame that is shown again (tools/vp9_again.c), with it and without it
+VP9_FF="--disable-everything --disable-programs --enable-decoder=vp9 --enable-parser=vp9 --enable-demuxer=matroska
+  --enable-bsf=vp9_superframe_split --enable-protocol=file --extra-cflags=-fsanitize=address,undefined
+  --extra-ldflags=-fsanitize=address,undefined"
+stage_vp9again() {
+  local D=$RG_W/vp9again L=$RG_W/logs n v t
+  mkdir -p "$D"
+  # shellcheck disable=SC2086
+  rg_log "$L/build-vp9again-after.log" ff_variant "$D/after" - $VP9_FF
+  # shellcheck disable=SC2086
+  rg_log "$L/build-vp9again-before.log" ff_variant "$D/before" '^ffmpeg-9954-' $VP9_FF
+  for n in after before; do
+    if ! gcc -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$D/$n/prefix/include" "$HERE/tools/vp9_again.c" \
+      -L"$D/$n/prefix/lib" -lavformat -lavcodec -lavutil -lm -lpthread -o "$D/$n/t" > "$L/vp9again-$n.build.log" 2>&1; then
+      rg_item "vp9again.$n" FAILED "not built: $(grep -a -h -m1 -E 'FF: .*FAILED|error' "$L/build-vp9again-$n.log" "$L/vp9again-$n.build.log" | cut -c1-160)"
+      continue
+    fi
+    for t in 1 4; do
+      rg_log "$L/vp9again-$n-$t.log" "$D/$n/t" "$FS/mkv/hdr10_plus_vp9_sample.webm" $t
+      if [ $n = after ]; then v=$(rg_pass "$L/vp9again-$n-$t.log" '^VP9-AGAIN PASSED: 76 checks, 0 failed$' '^FAIL')
+      else v=$(rg_fails "$L/vp9again-$n-$t.log" 19 '^FAIL' '^FAIL: that of its time'); fi
+      rg_item "vp9again.$n.$t" "$(rg_say "$v")" "ffmpeg-9954, $t threads: $(rg_rest "$v")"
+    done
+  done
+  rg_rm "$D"
+}
+
 # ffmpeg-9994 (the Authorization and Cookie fields of the custom headers only to the origin they were given for, and
 # what the HLS and DASH demuxers open under it): tools/httpcred.py in a network namespace of its own (unshare -rn:
 # servers on its loopback, no other network) with FFmpeg built with AddressSanitizer, with all the patches and without
@@ -854,4 +974,133 @@ stage_httpcred() {
   rg_rm "$HC/after/src" "$HC/after/pristine"
 }
 
-rg_main "inputs build fate hls playback mvcmkv slkeep httpcred" "$@"
+# A patch with a test in C of its own (tools/) and its mutants, each built in the tree of the build with every patch. What
+# each of these stages gives to sp_stage: its folder (SP), what its FFmpeg is configured with (SP_FF), the source of the test
+# (SP_TEST), what the test calls itself in its last line (SP_SAYS), how many checks it does (SP_CHECKS), the patch
+# (SP_PATCH) and the mutants (SP_MUTANTS): name : failed checks (measured) : what it breaks
+#
+# ffmpeg-9963: a picture that stays
+STILLPIC_FF="--disable-everything --disable-programs --enable-encoder=mpeg2video --enable-decoder=mpeg2video,h264
+  --enable-parser=mpegvideo,h264 --enable-demuxer=mpegts --enable-bsf=extract_extradata --enable-protocol=file"
+STILLPIC_MUTANTS="never:116:no picture given before the next one
+at-once:30:a picture taken as whole as soon as its time comes
+before:1136:a picture given before its time
+any-clock:30:the clock of another programme
+wrap:6:a clock that wraps
+parser-keeps:104:the picture left in the parser
+empty-packet:2:a packet without anything given to the player
+not-said:12:a picture that was given to the parser whole, and not said
+always:15:the option on where nobody asked for it"
+# ffmpeg-9964: the language of the tracks of Matroska and MP4, with its region or its script
+MKVLANG_FF="--disable-everything --disable-programs --enable-demuxer=matroska,mov --enable-muxer=matroska,webm"
+MKVLANG_MUTANTS="not-read:38:the element not read, as before the patch
+language-wins:8:Language kept where the tag says another language
+always-the-code:3:the code of the tag where Language has the same language written otherwise
+default-kept:2:English said of a language without a code
+und-said:2:a tag that says no language exported
+any-text:16:a text that is no tag taken for one
+not-written:12:the element not written
+stale-written:3:the tag written where the language was changed to another one
+in-webm:2:the element written in WebM
+und-written:2:Language not taken from the tag where only the tag is there
+as-simpletag:12:the tag written among the tags of the track too
+mp4-not-read:14:the box of MP4 not read, as before the patch
+mp4-header-wins:3:the language of the media header kept where the tag says another one
+mp4-always-the-code:1:the code of the tag where the media header has the same language written otherwise
+mp4-bibliographic:2:a code of the bibliography, as those of Matroska are
+mp4-und-said:2:a tag that says no language exported in MP4"
+# ffmpeg-9965: a jump in a Matroska file without cues
+MKVSEEK_FF="--disable-everything --disable-programs --enable-demuxer=matroska"
+MKVSEEK_MUTANTS="not-used:22:the file read from the last key frame known on, as before the patch
+no-crc:4:a cluster with a CRC-32 not known as one
+short-sizes:8:only sizes of up to 4 bytes read
+once-back:135:the key frame not looked for farther back
+from-the-last:3:looked for from the key frame known, not from the one before it
+same-cluster:2:a key frame in the first cluster read taken as it is
+reads-on:14:read on after the time
+any-after:176:any key frame after the time that is known taken for the first one
+reads-again:2:the file read again after it was found
+only-halves:10:looked for only by halves
+no-halves:2:never by halves
+no-start:8:nothing done where no key frame is known yet
+no-resync:10:what is damaged taken for the end
+with-cues:4:done in the files that have cues too
+lost-as-found:138:what could not be read taken for what is not there, and looked for on and on"
+# sp_ff: that FFmpeg in $SP/src, with its libraries in $SP/prefix
+sp_ff() {
+  local rc
+  rg_ff_source "$SP" - "${SP##*/} $SP_FF"
+  rc=$?
+  if [ $rc = 2 ] && [ ! -d "$SP/src" ]; then
+    rg_rm "$SP/built"
+    rg_ff_source "$SP" - "${SP##*/} $SP_FF"
+    rc=$?
+  fi
+  [ $rc = 2 ] && { echo "FF: $SP already built from the same archive, patches and options"; return 0; }
+  [ $rc = 0 ] || return 1
+  # shellcheck disable=SC2086
+  ( cd "$SP/src" && nice -n 19 ./configure --prefix="$SP/prefix" --disable-doc --disable-x86asm --enable-static \
+      --disable-shared --disable-autodetect $SP_FF --extra-cflags=-fsanitize=address,undefined \
+      --extra-ldflags=-fsanitize=address,undefined > "$SP/configure.log" 2>&1 < /dev/null &&
+    nice -n 19 make -j"$RG_JOBS" > "$SP/make.log" 2>&1 < /dev/null && make install > "$SP/install.log" 2>&1 < /dev/null ) \
+    || { tail -n 30 "$SP/configure.log" "$SP/make.log" 2> /dev/null; echo "FF: BUILD FAILED $SP"; return 1; }
+  : > "$SP/built"
+  echo "FF: built in $SP"
+}
+# sp_test <binary>: the test with the libraries of $SP/prefix as they are now
+sp_test() {
+  gcc -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$SP/prefix/include" \
+    "$HERE/tools/$SP_TEST" -L"$SP/prefix/lib" -lavformat -lavcodec -lavutil -lm -lpthread -o "$1"
+}
+# sp_mutant <name>: the test with the edit of mutants/<stage>-<name>.py; the file it edits is put back after it
+sp_mutant() {
+  local spec=$HERE/mutants/${SP##*/}-$1.py f rc
+  f=$($RG_PY -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["FILE"])' "$spec") || { echo "FF: no FILE in $spec"; return 1; }
+  cp "$SP/src/$f" "$SP/pristine.c" || return 1
+  if rg_edit "$SP/src/$f" "$spec"; then
+    ( cd "$SP/src" && nice -n 19 make -j"$RG_JOBS" install > "$SP/make-$1.log" 2>&1 < /dev/null ) &&
+      sp_test "$SP/t-$1" || echo "FF: BUILD FAILED $1"
+  else echo "FF: EDIT NOT APPLIED $spec"; fi
+  cp "$SP/pristine.c" "$SP/src/$f"
+  [ -x "$SP/t-$1" ]
+}
+sp_stage() {
+  local L=$RG_W/logs s=${SP##*/} m n what v
+  rg_log "$L/build-$s.log" sp_ff
+  if ! rg_log "$L/build-$s-test.log" sp_test "$SP/t"; then
+    rg_item "$s" FAILED "not built: $(grep -a -h -m1 -E 'FF: .*FAILED|error' "$L/build-$s.log" "$L/build-$s-test.log" | cut -c1-160)"
+    return 1
+  fi
+  rg_log "$L/$s.log" "$SP/t"
+  v=$(rg_pass "$L/$s.log" "^$SP_SAYS PASSED: $SP_CHECKS checks, 0 failed\$" '^FAIL')
+  rg_item "$s" "$(rg_say "$v")" "$SP_PATCH: $(rg_rest "$v")"
+  while IFS=: read -r m n what; do
+    rg_log "$L/build-$s-mutant-$m.log" sp_mutant "$m"
+    if [ -x "$SP/t-$m" ]; then
+      rg_log "$L/$s-mutant-$m.log" "$SP/t-$m"
+      v=$(rg_fails "$L/$s-mutant-$m.log" "$n" '^FAIL')
+      grep -q "^$SP_SAYS FAILED: $SP_CHECKS checks" "$L/$s-mutant-$m.log" || v="FAILED it did not finish"
+      rg_item "$s.mutant-$m" "$(rg_say "$v")" "$what: $(rg_rest "$v")"
+    else
+      rg_item "$s.mutant-$m" FAILED "the mutant does not build or its edit is no longer in the patch: $(grep -a -m1 -E '^FF: |EDIT NOT' "$L/build-$s-mutant-$m.log")"
+    fi
+  done < <(printf '%s\n' "$SP_MUTANTS")
+  rg_rm "$SP"
+}
+stage_stillpic() {
+  local SP=$RG_W/stillpic SP_FF=$STILLPIC_FF SP_TEST=still_pictures.c SP_SAYS=STILL-PICTURES SP_CHECKS=4262 \
+    SP_PATCH=ffmpeg-9963 SP_MUTANTS=$STILLPIC_MUTANTS
+  sp_stage
+}
+stage_mkvlang() {
+  local SP=$RG_W/mkvlang SP_FF=$MKVLANG_FF SP_TEST=mkv_language.c SP_SAYS=MKV-LANGUAGE SP_CHECKS=184 \
+    SP_PATCH=ffmpeg-9964 SP_MUTANTS=$MKVLANG_MUTANTS
+  sp_stage
+}
+stage_mkvseek() {
+  local SP=$RG_W/mkvseek SP_FF=$MKVSEEK_FF SP_TEST=mkv_seek.c SP_SAYS=MKV-SEEK SP_CHECKS=7254 \
+    SP_PATCH=ffmpeg-9965 SP_MUTANTS=$MKVSEEK_MUTANTS
+  sp_stage
+}
+
+rg_main "inputs build fate hls playback mvcmkv slkeep vp9again httpcred stillpic mkvlang mkvseek" "$@"

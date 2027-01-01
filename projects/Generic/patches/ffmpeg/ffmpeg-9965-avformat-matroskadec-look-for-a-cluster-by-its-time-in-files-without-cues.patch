@@ -1,0 +1,278 @@
+From c411401844e35b181a719fe665766ca5df185903 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:39:04 +0000
+Subject: [PATCH] avformat/matroskadec: look for a cluster by its time in files
+ without cues
+
+A jump in an MKV file without an index (a recording, a file cut short, one
+written to a pipe) read it from the last key frame known on, which for a film
+is most of it: a jump to the end of one of 1.5 GB read 1.5 GB, over the
+network minutes.
+
+A cluster says its time right at its beginning. The place is looked for
+between the key frames that are known, first where it would be if the bytes
+went with the time and every third time at the half, so that it always ends.
+Then only what is around it is read, from two seconds before the time on, and
+from farther back if the key frame is not there. The same film reads about
+13 MB for a jump, and gives the same pictures.
+
+Another video track (the enhancement layer of a Dolby Vision file with two
+tracks, the second view of a 3D one) can have the key frame of the same
+picture in an earlier cluster, so the cluster before that of the key frame is
+read too. What cannot be read is told apart from what is not there: a jump
+does not look for it on and on.
+
+Files with cues go the way of before, and read the same bytes.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ libavformat/matroskadec.c | 207 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 204 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 2788c3c6dd03a4ebab913a7b2842c19395982b96..2406b2ef4ee5abd454478357d50f52ab48ca8cd1 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -4878,6 +4878,197 @@ static int matroska_read_packet(AVFormatContext *s, AVPacket *pkt)
+     return 0;
+ }
+ 
++/* The most bytes read to find where a cluster begins: more than any muxer puts in one */
++#define CLUSTER_SEARCH_MAX (64 << 20)
++/* Reading on is no slower than another jump over so many bytes */
++#define CLUSTER_SEARCH_NEAR (1 << 20)
++
++/** The size of an element at p, or its unknown size: how long it is written, 0 if there is none */
++static int matroska_size_at(const uint8_t *p, const uint8_t *end, uint64_t *size)
++{
++    const int length = p < end && *p ? 8 - av_log2(*p) : 0;
++
++    if (!length || length > end - p)
++        return 0;
++    *size = *p & ((1 << (8 - length)) - 1);
++    for (int i = 1; i < length; i++)
++        *size = *size << 8 | p[i];
++    return length;
++}
++
++/**
++ * Find the first cluster that begins in [pos, end).
++ *
++ * The ID alone can also be in the data of a block. A cluster has its timestamp
++ * right after its size, with nothing before it but a CRC-32.
++ *
++ * @param time the timestamp of the cluster, in the unit of the segment
++ * @return     where it begins, or a negative value: AVERROR_EOF if there is none
++ */
++static int64_t matroska_find_cluster(MatroskaDemuxContext *matroska, int64_t pos,
++                                     int64_t end, uint64_t *time)
++{
++    AVIOContext *pb    = matroska->ctx->pb;
++    const int64_t last = FFMIN(end, pos + CLUSTER_SEARCH_MAX);
++    uint32_t id = 0;
++
++    if (avio_seek(pb, pos, SEEK_SET) < 0)
++        return AVERROR(EIO);
++    while (pos < last) {
++        /* its size, a CRC-32 and a timestamp, each size written in up to 8 bytes */
++        uint8_t head[8 + 1 + 8 + 4 + 1 + 8 + 8];
++        const uint8_t *p = head, *head_end;
++        uint64_t size;
++        int ret;
++
++        id = id << 8 | avio_r8(pb);
++        if (avio_feof(pb))
++            return pb->error ? pb->error : AVERROR_EOF;
++        pos++;
++        if (id != MATROSKA_ID_CLUSTER)
++            continue;
++
++        ret = avio_read(pb, head, sizeof(head));
++        if (ret < 0)
++            return AVERROR_EOF;
++        head_end = head + ret;
++        ret = matroska_size_at(p, head_end, &size);
++        p += ret;
++        if (ret && head_end - p > 13 && *p == EBML_ID_CRC32) {
++            ret = matroska_size_at(p + 1, head_end, &size);
++            p  += ret && size == 4 ? 1 + ret + 4 : 0;
++        }
++        if (ret && p < head_end && *p == MATROSKA_ID_CLUSTERTIMECODE) {
++            ret = matroska_size_at(p + 1, head_end, &size);
++            p  += 1 + ret;
++            if (ret && size <= 8 && size <= head_end - p) {
++                *time = 0;
++                while (size--)
++                    *time = *time << 8 | *p++;
++                return pos - 4;
++            }
++        }
++        if (avio_seek(pb, pos, SEEK_SET) < 0)
++            return AVERROR(EIO);
++        id = 0;
++    }
++    return last == end ? AVERROR_EOF : AVERROR_INVALIDDATA;
++}
++
++/**
++ * Put in the index of st, whose file has no cues, the key frames around a
++ * timestamp. The file is not read from the last one known on, which for a film
++ * is most of it: the cluster is looked for by its time, between the key frames
++ * that are known, and only what is around it is read.
++ *
++ * @return 1 if the index now has the key frame of st before the timestamp (and
++ *         without AVSEEK_FLAG_BACKWARD the one after it), if the file has it
++ */
++static int matroska_index_around(MatroskaDemuxContext *matroska, AVStream *st,
++                                 int64_t timestamp, int flags)
++{
++    FFStream *const sti = ffstream(st);
++    AVIOContext *pb     = matroska->ctx->pb;
++    const int64_t size  = pb->seekable & AVIO_SEEKABLE_NORMAL ? avio_size(pb) : 0;
++    MatroskaTrack *track = NULL;
++    int64_t before, before_time, after, after_time = INT64_MAX;
++    int64_t read_to = INT64_MAX, read_to_time = INT64_MAX;
++    /* The key frame can be some seconds before: farther back each time */
++    int64_t back = av_rescale_q(2, (AVRational){ 1, 1 }, st->time_base);
++    int64_t aim  = timestamp - back;
++    const int64_t near = 2 * back;
++    int i;
++
++    for (i = 0; i < matroska->tracks.nb_elem; i++)
++        if (((MatroskaTrack *)matroska->tracks.elem)[i].stream == st)
++            track = (MatroskaTrack *)matroska->tracks.elem + i;
++    i = av_index_search_timestamp(st, timestamp, AVSEEK_FLAG_BACKWARD);
++    if (!track || i < 0 || size <= 0)
++        return 0;
++
++    /* From the one before it: another video track can have its key frame for the
++     * same picture in an earlier cluster, which may not have been read */
++    before      = sti->index_entries[FFMAX(i - 1, 0)].pos;
++    before_time = sti->index_entries[FFMAX(i - 1, 0)].timestamp;
++    after       = size;
++    if (i + 1 < sti->nb_index_entries) {
++        after      = sti->index_entries[i + 1].pos;
++        after_time = sti->index_entries[i + 1].timestamp;
++    } else if (matroska->duration > 0 &&
++               matroska->duration / track->time_scale < INT64_MAX / 2)
++        after_time = matroska->duration / track->time_scale;
++
++    while (1) {
++        int64_t from = before, from_time = before_time;
++        int64_t to   = FFMIN(after, read_to), to_time = FFMIN(after_time, read_to_time);
++
++        for (int step = 0; from_time < aim && to - from > CLUSTER_SEARCH_NEAR; step++) {
++            int64_t pos = from + (to - from) / 2, found, found_time;
++            uint64_t time;
++
++            /* Where it is if the bytes go with the time, which for a film is
++             * near; the half every third time, so that it always ends */
++            if (step % 3 != 2 && to_time > aim && to_time != INT64_MAX) {
++                pos = from + (to - from) * ((double)(aim - from_time) / (to_time - from_time));
++                pos = FFMAX(pos - CLUSTER_SEARCH_NEAR, from + 1);
++            }
++            found = matroska_find_cluster(matroska, pos, to, &time);
++            if (found < 0 && found != AVERROR_EOF)
++                return 0;
++            found_time = found < 0 ? INT64_MAX : (int64_t)FFMIN(time / track->time_scale, INT64_MAX / 2);
++            if (found_time > aim) {
++                to = pos;
++                if (found >= 0)
++                    to_time = found_time;
++            } else {
++                from      = found;
++                from_time = found_time;
++                /* What is left is read faster than looked for */
++                if (aim - found_time <= near)
++                    break;
++            }
++        }
++
++        matroska_reset_status(matroska, 0, from);
++        matroska->done = 0;
++        while (1) {
++            const MatroskaCluster *cluster = &matroska->current_cluster;
++
++            matroska_clear_queue(matroska);
++            if (matroska_parse_cluster(matroska) < 0 && !matroska->done)
++                matroska_resync(matroska, matroska->resync_pos);
++            if (matroska->done)
++                break;
++            if (matroska->num_levels < 2)
++                continue;
++            if (cluster->pos >= read_to)
++                break;
++            if (flags & AVSEEK_FLAG_BACKWARD) {
++                if (cluster->timecode / track->time_scale > timestamp)
++                    break;
++            } else {
++                i = av_index_search_timestamp(st, timestamp, 0);
++                if (i >= 0 && sti->index_entries[i].pos <= cluster->pos)
++                    break;
++            }
++        }
++        matroska_clear_queue(matroska);
++        if (matroska->done && pb->error)
++            return 0;
++
++        i = av_index_search_timestamp(st, timestamp, AVSEEK_FLAG_BACKWARD);
++        if (from == before || (i >= 0 && sti->index_entries[i].pos > from))
++            return 1;
++        read_to      = from;
++        read_to_time = from_time;
++        /* It is where the reading began: the cluster before it, for the other track */
++        if (i >= 0 && sti->index_entries[i].pos == from)
++            aim = from_time - 1;
++        else
++            aim = timestamp - (back *= 4);
++    }
++}
++
+ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+                               int64_t timestamp, int flags)
+ {
+@@ -4886,7 +5077,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+     AVStream *st = s->streams[stream_index];
+     FFStream *const sti = ffstream(st);
+     int64_t pos;
+-    int i, index;
++    int i, index, no_cues, known = 0;
+ 
+     /* Parse the CUES now since we need the index data to seek. */
+     if (matroska->cues_parsing_deferred > 0) {
+@@ -4894,12 +5085,22 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+         matroska_parse_cues(matroska);
+     }
+ 
++    /* A file without cues: cut short, recorded, or written to a pipe */
++    no_cues = matroska->index.nb_elem < 2 && !(s->flags & AVFMT_FLAG_IGNIDX);
++    while (no_cues && !sti->nb_index_entries) {
++        matroska_clear_queue(matroska);
++        if (matroska_parse_cluster(matroska) < 0)
++            break;
++    }
++
+     if (!sti->nb_index_entries)
+         goto err;
+     timestamp = FFMAX(timestamp, sti->index_entries[0].timestamp);
++    if (no_cues)
++        known = matroska_index_around(matroska, st, timestamp, flags);
+ 
+     if ((index = av_index_search_timestamp(st, timestamp, flags)) < 0 ||
+-         index == sti->nb_index_entries - 1) {
++         (index == sti->nb_index_entries - 1 && !known)) {
+         matroska_reset_status(matroska, 0, sti->index_entries[sti->nb_index_entries - 1].pos);
+         while ((index = av_index_search_timestamp(st, timestamp, flags)) < 0 ||
+                index == sti->nb_index_entries - 1) {
+@@ -4910,7 +5111,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+     }
+ 
+     matroska_clear_queue(matroska);
+-    if (index < 0 || (matroska->cues_parsing_deferred < 0 &&
++    if (index < 0 || (matroska->cues_parsing_deferred < 0 && !known &&
+                       index == sti->nb_index_entries - 1))
+         goto err;
+ 
+-- 
+2.53.0
+

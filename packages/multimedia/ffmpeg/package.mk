@@ -275,7 +275,7 @@ post_makeinstall_target() {
   rm -rf ${INSTALL}/usr/share/ffmpeg/examples
 }
 
-# Hades: FFmpeg for the build host, for the clips of "Check this setup" (packages/mediacenter/hades-check):
+# Hades: FFmpeg for the build host, for the clips of "Check picture and sound" (packages/mediacenter/hades-check):
 # the ffmpeg and ffprobe programs with only the parts that the clips and their checks use, static, without
 # network, C code only, for the baseline of the host's architecture (without -march=native) and without
 # contraction of floating-point expressions, so that what they make does not depend on the CPU of the
