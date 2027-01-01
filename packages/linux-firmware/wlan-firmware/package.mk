@@ -22,4 +22,14 @@ makeinstall_target() {
   local brcm=${INSTALL}/$(get_kernel_overlay_dir)/lib/firmware/brcm/brcmfmac43455-sdio
   rm ${brcm}.MINIX-Z83-4.txt ${brcm}.MINIX-Z83-4.bin ${brcm}.bin
   mv ${brcm}.txt ${brcm}.MINIX-Z83-4.txt
+
+  # The Generic image already gets these two files from kernel-firmware.
+  # Keep the board data and Wake-on-WLAN image from this package.
+  if [ "${PROJECT}" = "Generic" ] && [ "${TARGET_ARCH}" = "x86_64" ]; then
+    local root="${INSTALL}/$(get_kernel_overlay_dir)/lib/firmware"
+    rm "${root}/rtlwifi/rtl8192dufw.bin"
+    if grep -q '^CONFIG_BRCMFMAC_SDIO=y' "$(kernel_config_path)"; then
+      rm "${root}/brcm/brcmfmac43340-sdio.bin"
+    fi
+  fi
 }
