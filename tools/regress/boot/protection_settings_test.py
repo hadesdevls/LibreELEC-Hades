@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# Hades (3.0): the page "Protection of this computer" of the LibreELEC settings add-on (LibreELEC-settings-9922, 9924 and
+# Hades (3.0): the page "Protection status" of the LibreELEC settings add-on (LibreELEC-settings-9922, 9924 and
 # 9925): its strings in every language that has those of the seal; what the init keeps on the boot partition, read as
 # the init reads it (hades-verity: the two copies, a damaged one, one of a release before 3.0, and with Secure Boot only
 # what is signed); a line for each protection, from what the kernel and the init left; what LibreELEC Hades keeps in the

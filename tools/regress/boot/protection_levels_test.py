@@ -40,13 +40,13 @@ def finish():
 
 
 # ---- the strings
-IDS = (*range(34623, 34631), *range(34639, 34647), 34657, 34659, 34663, 34665, 34666, 34667, 34670, 34671, 34675, 34686, 34687, 34689, 34690, 34691)
+IDS = (*range(34623, 34631), *range(34639, 34647), 34657, 34659, 34663, 34665, 34666, 34667, 34670, 34671, 34675, 34686, 34687, 34689, 34690, 34691, 35242, 35243)
 # (the ones that only the screen of the start says: in the languages that its font can draw)
-SCREEN = (34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681)
+SCREEN = (34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681, 35241, 35244)
 KEEP = {34629: ('LibreELEC',), 34630: ('LibreELEC', 'Samba', 'SSH'), 34671: ('your-storage',), 34686: ('LibreELEC Hades',),
         34687: ('LibreELEC Hades',), 34689: ('LibreELEC Hades', 'Secure Boot'), 34634: ('LibreELEC Hades',),
         34672: ('LibreELEC Hades',), 34677: ('LibreELEC Hades', 'Secure Boot'), 34678: ('Secure Boot',),
-        34679: ('LibreELEC Hades', 'Secure Boot'), 34681: ('Secure Boot',)}
+        34679: ('LibreELEC Hades', 'Secure Boot'), 34681: ('Secure Boot',), 35241: ('→',), 35244: ('LibreELEC > ',), 35243: ('LibreELEC Hades',)}
 
 
 def po_entries(path):
@@ -213,7 +213,7 @@ for line in ('protect: done', 'protect: not allowed (', 'protect: failed (', 'pr
 check(all(f'/dev/.hades_{n}' in init and d[k] == f'/dev/.hades_{n}' for n, k in (('autorun', 'AUTORUN_NEW'), ('clean', 'CLEAN'))) and
       'hades-autorun' in init and d['AUTORUN_SEEN'] == '/flash/hades-autorun' and d['AUTORUN'] == '/usr/lib/libreelec/hades-autorun',
       'contract: what is new, a clean start, and the list of what was seen')
-check('.hades-starts' in init and d['STARTS'] == '/storage/.hades-starts' and 'hades-copies' in init and
+check('.hades-starts' in init and d['STARTS'] == '/storage/.hades-starts' and '>/dev/.hades_trial' in init and d['TRIAL'] == '/dev/.hades_trial' and 'hades-copies' in init and
       defaults.updates['HADES_COPIES'] == '/flash/hades-copies', 'contract: the count of starts, and the sums of the copies')
 
 # (in a start with nothing of the person's, what the settings ask of the next one goes to the storage of the drive)
@@ -223,10 +223,13 @@ clean = types.ModuleType('defaults_clean')
 exec(compile(open(os.path.join(LIB, 'defaults.py'), encoding='utf-8').read(), 'defaults.py', 'exec'), clean.__dict__)
 os.path.exists = real
 moved = {'SEAL_REQUESTS', 'AUTORUN_ROOT', 'STARTS', 'CRYPT_REQUEST', 'XBMC_RESET_FILE', 'LIBREELEC_RESET_FILE', 'BACKUP_DESTINATION', 'RESTORE_DIR'}
-moved_too = {'LOCAL_UPDATE_DIR', 'HADES_STATE', 'HADES_MANUAL', 'HADES_APPROVAL', 'HADES_TRUST', 'HADES_RESTORE_DIR', 'HADES_DRIVE'}
+moved_too = {'LOCAL_UPDATE_DIR', 'HADES_STATE', 'HADES_MANUAL', 'HADES_APPROVAL', 'HADES_TRUST', 'HADES_RESTORE_DIR', 'HADES_DRIVE', 'HADES_KEPT'}
 for mine, theirs, want in ((clean.system, d, moved), (clean.updates, defaults.updates, moved_too)):
     differ = {k for k in theirs if mine[k] != theirs[k]}
-    check(differ == want and all(mine[k] == '/storage/your-storage' + theirs[k].removeprefix('/storage') for k in want),
+    # (one that is a list of places: those of the storage move, those of the boot partition do not)
+    where = lambda v: tuple(map(where, v)) if isinstance(v, tuple) else (
+        v if not v.startswith('/storage') else '/storage/your-storage' + v.removeprefix('/storage'))
+    check(differ == want and all(mine[k] == where(theirs[k]) for k in want),
           f'clean: what the next start reads is on the drive, and nothing else changes ({sorted(differ ^ want)})')
 
 work = tempfile.mkdtemp(prefix='protection-levels-')
@@ -249,6 +252,7 @@ try:
     s.AUTORUN, s.AUTORUN_NEW = os.path.join(prog, 'run'), os.path.join(dev, 'hades_autorun')
     s.AUTORUN_SEEN, s.AUTORUN_ROOT = os.path.join(flash, 'hades-autorun'), storage
     s.CLEAN, s.STARTS = os.path.join(dev, 'hades_clean'), os.path.join(storage, '.hades-starts')
+    s.TRIAL = os.path.join(dev, 'hades_trial')
     s.INTERNAL_DISKS = os.path.join(work, 'internal-disks')
     u.HADES_COPIES, u.HADES_DRIVE = os.path.join(flash, 'hades-copies'), work
     R = s.SEAL_REQUESTS
@@ -276,9 +280,9 @@ try:
     def keep(path, text):
         subprocess.run([VERITY, 'put', *os.path.split(path)], input=text.encode(), check=True)
 
-    def start(level='parts', seal='on', notices='on', ask='off', dma='off'):
+    def start(level='parts', seal='on', notices='on', ask='off', dma='off', entry='on'):
         '''what the init said of this start, and nothing asked for yet'''
-        put(s.PROTECTION, f'level={level} seal={seal} notices={notices} ask={ask}\n')
+        put(s.PROTECTION, f'level={level} seal={seal} notices={notices} ask={ask} entry={entry}\n')
         put(s.SEAL_STATE, ('sealed' if seal == 'on' else 'unsealed') + '\nsecureboot=no\n')
         put(s.SEAL_START, 'sealed\n' if seal == 'on' else 'not sealed: chosen in the settings for every start\n')
         program(s.INTERNAL_DISKS, f'[ "$*" = "option dma" ] || exit 9\necho {dma}\n' if dma else 'exit 14\n')
@@ -296,10 +300,10 @@ try:
 
     # ---- one choice for all of it
     ON = 'level=none seal=off notices=off ask=off'
-    PARTS = 'protect_notices', 'protect_ask', 'protect_dma'
+    PARTS = 'protect_notices', 'protect_ask', 'protect_dma', 'protect_entry'
     start()
     check(st['protect_level']['name'] == f'{text(34623)}: {text(34625)}' and not any('hidden' in st[n] for n in PARTS) and
-          [st[n]['value'] for n in ('seal_never', *PARTS)] == ['0', '1', '0', '0'], 'levels: as it comes, said in its name, and each part below')
+          [st[n]['value'] for n in ('seal_never', *PARTS)] == ['0', '1', '0', '0', '1'], 'levels: as it comes, said in its name, and each part below')
     orders = [v['order'] for v in st.values()]
     check(len(set(orders)) == len(orders) and sorted(st, key=lambda n: st[n]['order'])[:2] == ['protection', 'protect_level'],
           'levels: the second of the page, and each has a place of its own')
@@ -309,9 +313,9 @@ try:
     got = did(s.choose_protection, answers=[0])
     check(len(got) == 1 and not os.path.exists(R), 'levels: the one that there is: nothing asked for')
     got = did(s.choose_protection, answers=[1])
-    check(req('protect') == 'seal=on notices=on ask=on dma=on\n' and [c[0] for c in got] == ['select', 'notification'],
+    check(req('protect') == 'seal=on notices=on ask=on entry=on dma=on\n' and [c[0] for c in got] == ['select', 'notification'],
           f'levels: everything on: asked for, with no word of a yes at the computer ({req("protect")!r})')
-    check(st['protect_level']['name'].endswith(text(34627)) and [st[n]['value'] for n in PARTS] == ['1', '1', '1'],
+    check(st['protect_level']['name'].endswith(text(34627)) and [st[n]['value'] for n in PARTS] == ['1', '1', '1', '1'],
           'levels: ... shown as it will be')
     got = did(s.choose_protection, answers=[0])
     check(req('protect') is None and got[1:] == [('notify', text(31634))], f'levels: back to what there is: taken back ({got})')
@@ -320,19 +324,20 @@ try:
           'levels: everything off: what it means, with no preselected; no: nothing')
     got = did(s.choose_protection, answers=[2, True])
     check(req('protect') == 'none\n' and got[2:] == [('ok', text(31625))] and st['seal_never']['value'] == '1' and
-          [st[n]['value'] for n in PARTS] == ['0', '0', '0'], f'levels: ... yes: one request, and the yes at the computer is said ({got[2:]})')
-    start('none', 'off', 'off', 'off')
+          [st[n]['value'] for n in PARTS] == ['0', '0', '0', '0'], f'levels: ... yes: one request, and the yes at the computer is said ({got[2:]})')
+    start('none', 'off', 'off', 'off', entry='off')
     check(st['protect_level']['name'].endswith(text(34629)) and s.protection_lines()[-1] == f'{text(34623)}: {text(34629)}' and
           s.seal_never() and u.hades_any(), 'levels: every protection off is said as it is, also in the page and for updates by hand')
     got = did(s.choose_protection, answers=[0])
-    check(req('protect') == 'seal=on notices=on ask=off dma=off\n' and got[1][0] == 'notification', 'levels: ... and all back, each part named')
-    start('none', 'off', 'off', 'off', dma='on')
+    check(req('protect') == 'seal=on notices=on ask=off entry=on dma=off\n' and got[1][0] == 'notification', 'levels: ... and all back, each part named')
+    start('none', 'off', 'off', 'off', dma='on', entry='off')
     did(s.choose_protection, answers=[2, True])
     check(req('protect') == 'none\n', 'levels: every protection off, and the memory option still on: asked for again')
-    check(P.request_for(P.in_force(s.PROTECTION, False), {'seal': False}) == 'seal=off notices=off ask=off dma=off',
+    check(P.request_for(P.in_force(s.PROTECTION, False), {'seal': False}) == 'seal=off notices=off ask=off entry=off dma=off',
           'levels: each part off is not every protection off: from there it is a request too')
     start(notices='off')
-    check(st['protect_level']['name'] == 34623 and s.protection_lines()[-3:] == [f'{text(34639)}: k1223', f'{text(34641)}: k1223', f'{text(34643)}: k1223'],
+    check(st['protect_level']['name'] == 34623 and s.protection_lines()[-4:] == [
+              f'{text(34639)}: k1223', f'{text(34641)}: k1223', f'{text(35242)}: k305', f'{text(34643)}: k1223'],
           'levels: parts that are none of the three: each said by itself')
     drop(s.PROTECTION)
     s.load_seal()
@@ -349,30 +354,44 @@ try:
 
     start()
     got, value = switch('protect_notices', '0')
-    check(req('protect') == 'seal=on notices=off ask=off dma=off\n' and got == [('ok', text(31625))] and value == '0', f'parts: the notices off: a yes at the computer ({got})')
+    check(req('protect') == 'seal=on notices=off ask=off entry=on dma=off\n' and got == [('ok', text(31625))] and value == '0', f'parts: the notices off: a yes at the computer ({got})')
     got, value = switch('protect_ask', '1')
-    check(req('protect') == 'seal=on notices=off ask=on dma=off\n' and got == [('ok', text(31625))],
+    check(req('protect') == 'seal=on notices=off ask=on entry=on dma=off\n' and got == [('ok', text(31625))],
           'parts: ... and the question on: both in one request, which still lowers one')
     got, value = switch('protect_notices', '1')
-    check(req('protect') == 'seal=on notices=on ask=on dma=off\n' and got[0][0] == 'notification', 'parts: ... the notices as they were: nothing lowers')
+    check(req('protect') == 'seal=on notices=on ask=on entry=on dma=off\n' and got[0][0] == 'notification', 'parts: ... the notices as they were: nothing lowers')
     got, value = switch('protect_ask', '0')
     check(req('protect') is None and got == [('notify', text(31634))], 'parts: ... and nothing is left to ask for')
     got, value = switch('protect_dma', '1')
-    check(req('protect') == 'seal=on notices=on ask=off dma=on\n' and st['protect_dma']['value'] == '1', 'parts: the memory protection')
+    check(req('protect') == 'seal=on notices=on ask=off entry=on dma=on\n' and st['protect_dma']['value'] == '1', 'parts: the memory protection')
     got, value = switch('seal_never', '1', False)
     check(value == '0' and req('protect').startswith('seal=on') and [c[0] for c in got] == ['textviewer', 'yesno'], 'parts: the seal off, no: nothing changes')
     got, value = switch('seal_never', '1', True)
-    check(req('protect') == 'seal=off notices=on ask=off dma=on\n' and req('unseal') is None and st['seal_never']['value'] == '1',
+    check(req('protect') == 'seal=off notices=on ask=off entry=on dma=on\n' and req('unseal') is None and st['seal_never']['value'] == '1',
           'parts: ... yes: one request for all, and none of the old ones')
     put(os.path.join(R, 'unseal'), 'always\n')
     drop(os.path.join(R, 'protect'))
     check(s.protect_state()['seal'] is False, 'parts: what an earlier page asked for counts')
     switch('protect_ask', '1')
-    check(req('unseal') is None and req('protect') == 'seal=off notices=on ask=on dma=off\n', 'parts: ... and goes into the one request')
+    check(req('unseal') is None and req('protect') == 'seal=off notices=on ask=on entry=on dma=off\n', 'parts: ... and goes into the one request')
     start(dma='')
-    check(st['protect_dma'].get('hidden') == 'true', 'parts: no boot menu that can say it: the memory protection is not shown')
+    check(st['protect_dma'].get('hidden') == st['protect_entry'].get('hidden') == 'true',
+          'parts: no boot menu that can say it: neither the memory protection nor the question of that entry is shown')
     switch('protect_ask', '1')
-    check(req('protect') == 'seal=on notices=on ask=on\n', 'parts: ... nor asked for')
+    check(req('protect') == 'seal=on notices=on ask=on entry=on\n', 'parts: ... nor asked for')
+    # (3.1) the entry that shows the internal disks, chosen by hand
+    start()
+    got, value = switch('protect_entry', '0')
+    check(req('protect') == 'seal=on notices=on ask=off entry=off dma=off\n' and got == [('ok', text(31625))] and st['protect_level']['name'] == 34623,
+          f'parts: that entry no longer asks: a yes at the computer ({got})')
+    start(entry='off')
+    check(st['protect_entry']['value'] == '0' and st['protect_level']['name'] == 34623 and f'{text(35242)}: k1223' in s.protection_lines(),
+          'parts: ... ticked in its own question: shown so')
+    got, value = switch('protect_entry', '1')
+    check(req('protect') == 'seal=on notices=on ask=off entry=on dma=off\n' and got[0][0] == 'notification', 'parts: ... turned on again: nothing to allow')
+    start(entry='off')
+    got = did(s.choose_protection, answers=[0])
+    check(req('protect') == 'seal=on notices=on ask=off entry=on dma=off\n', 'parts: ... and so does "Default"')
     start()
     os.mkdir(R, 0o755)
     os.rename(R, R + '.d')
@@ -418,6 +437,14 @@ try:
         got = did(s.autorun_menu)
         return got[0][1] if got and got[0][0] == 'select' else got
 
+    # (what the image itself puts in every storage, which a computer without the system has not: as the program says it)
+    whole, ours = P.listed, [{'key': k, 'kind': kind, 'name': k, 'told': False, 'on': True, 'switch': kind == 'rule', 'image': True, 'day': '', 'new': False}
+                             for k, kind in (('.config/modprobe.d/disable-spdif-for-hd-audio.conf', 'rule'), ('.cache/shadow', 'key'))]
+    P.listed = lambda *a, **k: [dict(t) for t in ours]
+    check(did(s.autorun_menu) == [('ok', 'k66011')], 'autorun: with nothing of the person\'s, it says so, in the words of Kodi')
+    P.listed = lambda *a, **k: [dict(t) for t in ours + [dict(ours[1], image=False)]]
+    check(things() == ['.cache/shadow | '], 'autorun: ... and a password of the person\'s own is listed')
+    P.listed = whole
     database('service.lamp')
     check(things() == ['Lamp (B) (service.lamp) | k24000', '.config/autostart.sh | ', '.config/system.d/lamp.service | '],
           f'autorun: without a list, all of it, with nothing taken for new ({things()})')
@@ -555,7 +582,7 @@ try:
     s.autorun_on = None
     s.look_autorun()
     check(req('autorun') is None and not did(s.look_autorun) and RPC == [], 'look: with the notices and the question off: nothing is looked at')
-    start('none', 'off', 'off', 'off')
+    start('none', 'off', 'off', 'off', entry='off')
     s.look_autorun()
     check(req('autorun') is None and RPC == [], 'look: with every protection off: nothing is looked at')
     # ---- the check of the system file, which is not one of the parts
@@ -592,7 +619,32 @@ try:
     put(s.STARTS, '2\n')
     Kodi.aborts = 1
     did(s.tell_clean)
-    check(open(s.STARTS).read() == '2\n', 'clean: ... nor where Kodi ends before')
+    # (3.1: a start where the interface was there and somebody turned the computer off soon is not one that failed)
+    check(open(s.STARTS).read() == '1\n', 'clean: ... where Kodi is closed in good order before, this start is not counted')
+    got = []
+    for n in '3', '1', 'new', '0', 'x':
+        put(s.STARTS, n + '\n')
+        Kodi.aborts = 1
+        did(s.tell_clean)
+        got.append(open(s.STARTS).read().strip())
+    check(got == ['2', '0', 'new', '0', 'x'], f'clean: ... whatever the count was ({got})')
+    put(s.TRIAL, '3.0\n')
+    put(s.STARTS, '1\n')
+    Kodi.aborts = 1
+    did(s.tell_clean)
+    check(open(s.STARTS).read() == 'new\n', 'clean: ... and a new version is still to show that it lives')
+    put(s.STARTS, '2\n')
+    Kodi.aborts = 1
+    did(s.tell_clean)
+    check(open(s.STARTS).read() == '1\n', 'clean: ... however many starts it took')
+    drop(s.TRIAL)
+    drop(s.STARTS)
+    os.symlink(os.path.join(work, 'elsewhere'), s.STARTS)
+    put(os.path.join(work, 'elsewhere'), '2\n')
+    Kodi.aborts = 1
+    did(s.tell_clean)
+    check(open(os.path.join(work, 'elsewhere')).read() == '2\n', 'clean: ... nor is anything taken back through a link')
+    drop(os.path.join(work, 'elsewhere'))
     drop(s.STARTS)
     os.symlink(os.path.join(work, 'elsewhere'), s.STARTS)
     Kodi.aborts = 0
@@ -613,12 +665,12 @@ try:
     threads = []
     service.threading = types.SimpleNamespace(Thread=lambda target, **k: types.SimpleNamespace(start=lambda: threads.append(target)))
     asked = []
-    service.propose_skin = service.propose_passthrough = service.propose_clock_zone = lambda: asked.append(1)
+    service.propose_skin = service.propose_sleep = service.propose_passthrough = service.propose_clock_zone = lambda: asked.append(1)
     service.proposals()
     check(not asked, 'clean: nothing else is proposed in such a start')
     drop(s.CLEAN)
     service.proposals()
-    check(len(asked) == 3, 'clean: ... and in a start as always, it is')
+    check(len(asked) == 4, 'clean: ... and in a start as always, it is')
     for bad in 'x\nen_gb\n', '':
         put(s.CLEAN, bad)
         check(not s.is_clean(), f'clean: {bad!r} is none')
@@ -663,12 +715,14 @@ finally:
 # ---- the mutations: each must fail a check
 SYSTEM, UPDATES, PROTECT = 'modules/system.py', 'modules/updates.py', 'hades_protect.py'
 MUTANTS = [
-    ('P1', PROTECT, "'ask': False, 'dma': False}", "'ask': True, 'dma': False}"),
+    ('P1', PROTECT, "'ask': False, 'entry': True, 'dma': False}", "'ask': True, 'entry': True, 'dma': False}"),
+    ('P9', PROTECT, "'ask': False, 'entry': True,", "'ask': False, 'entry': False,"),
+    ('S27', SYSTEM, "or part == 'entry' and state['dma'] is None:", "or False:"),
     ('P2', PROTECT, "        return '' if state['level'] == 'none' and state['dma'] is not True else 'none'\n", "        return '' if state['level'] == 'none' else 'none'\n"),
     ('P3', PROTECT, "    if state['level'] != 'none' and all(", "    if all("),
     ('P4', PROTECT, "or any(state[p] and after[p] is False for p in PARTS)", "or False"),
     ('P5', PROTECT, "    if how not in ('told', 'allowed', 'refused') or not isinstance(things, list):\n        return None\n", ""),
-    ('P6', PROTECT, "        if os.path.islink(path):\n            return\n", ""),
+    ('P6', PROTECT, "        if os.path.islink(path):\n            return\n        try:\n", "        try:\n"),
     ('P7', PROTECT, "                if f.read(16) == '0\\n':\n                    return\n", "                f.read(16)\n"),
     ('P8', PROTECT, " if why in ('asked', 'file', 'offered') else None", " if why else None"),
     ('S1', SYSTEM, "        if want is None and not xbmcDialog.yesno(oe._(34629), oe._(34630), defaultbutton=xbmcgui.DLG_YESNO_NO_BTN):\n            return\n", ""),
@@ -688,13 +742,19 @@ MUTANTS = [
     ('S10', SYSTEM, "            if things and how in ('told', 'refused'):\n", "            if things:\n"),
     ('S11', SYSTEM, "                oe.write_setting('hades', 'password', 'told')\n", ""),
     ('S12', SYSTEM, "        if state is None or not (state['notices'] or state['ask']) or self.seal_pending('autorun'):\n", "        if state is None or self.seal_pending('autorun'):\n"),
-    ('S13', SYSTEM, "            if not oe.xbmcm.waitForAbort(30):\n                hades_protect.interface_up(self.STARTS)\n", "            oe.xbmcm.waitForAbort(30)\n            hades_protect.interface_up(self.STARTS)\n"),
+    ('S13', SYSTEM, "            if not oe.xbmcm.waitForAbort(30):\n                hades_protect.interface_up(self.STARTS)\n            else:", "            oe.xbmcm.waitForAbort(30)\n            hades_protect.interface_up(self.STARTS)\n            if False:"),
+    ('S25', SYSTEM, "                hades_protect.interface_left(self.STARTS, bool(self.TRIAL) and os.path.exists(self.TRIAL))\n", "                pass\n"),
+    ('S26', SYSTEM, "bool(self.TRIAL) and os.path.exists(self.TRIAL)", "False"),
+    ('P20', 'hades_protect.py', "        before = {'1': 'new' if trial else '0', '2': '1', '3': '2'}.get(n)\n", "        before = 'new' if trial else '0'\n"),
+    ('P21', 'hades_protect.py', "        if before is None:\n            return\n", ""),
     ('S14', SYSTEM, "        if self.is_clean():\n            # (what there is", "        if False:\n            # (what there is"),
     ('S15', SYSTEM, "        if hades_protect.in_force(self.PROTECTION) is None or self.is_clean():\n", "        if hades_protect.in_force(self.PROTECTION) is None:\n"),
     ('S16', SYSTEM, "        ('protect: not allowed', 34675),\n", ""),
     ('S17', SYSTEM, "        if wanted and not xbmcDialog.yesno(title, oe._(34667), defaultbutton=xbmcgui.DLG_YESNO_NO_BTN):\n", "        if wanted and not xbmcDialog.yesno(title, oe._(34667)):\n"),
     ('S20', SYSTEM, "            if hades_protect.everything_off(self.PROTECTION):\n                return\n            state = self.system_file()\n", "            state = self.system_file()\n"),
     ('S18', SYSTEM, "or hades_protect.everything_off(self.PROTECTION)\n", "\n"),
+    ('S28', SYSTEM, "xbmcDialog.ok(title, word(66011))", "xbmcDialog.ok(title, oe._(31622))"),
+    ('S29', SYSTEM, " if not t['image']]", "]"),
     ('U1', UPDATES, "oe._(34686 if same else 34687)", "oe._(34686)"),
     ('U2', UPDATES, "        if hades_update.secure_boot():\n            dialog.textviewer(title, oe._(34689))\n", "        if hades_update.secure_boot():\n            dialog.textviewer(title, oe._(34689))\n            return\n"),
     ('U3', UPDATES, "oe._(32380) + self.hades_copy_said(saved[chosen][0])", "oe._(32380)"),

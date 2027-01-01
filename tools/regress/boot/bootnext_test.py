@@ -258,6 +258,11 @@ CASES = [
          pending=1, exact=True),
     Case("the restart of the menu, Windows chosen", "again --keep-chosen", ["bootnext=none", "kept=0000"], pending=0),
     Case("the restart of the menu, this system chosen", "again --keep-chosen", ["bootnext=none"], pending=3, exact=True),
+    Case("the shutdown, nothing chosen", "again --shut-down", ["bootnext=0003"], after=3),
+    Case("the shutdown, this system first", "again --shut-down", ["bootnext=none"], order=[3, 0], exact=True),
+    Case("the shutdown, another system chosen", "again --shut-down", ["bootnext=none", "kept=0001"], pending=1, exact=True),
+    Case("the shutdown, no entry of this start", "again --shut-down", ["error=no-current-entry"], 1, current=None),
+    Case("the shutdown, read-only", "again --shut-down", ["error=not-written"], 1, mount="ro"),
     Case("an update takes the place of a choice", "again", ["bootnext=0003"], pending=1, after=3),
     Case("no entry of this start", "again", ["error=no-current-entry"], 1, current=None),
     Case("back, read-only", "again", ["error=not-written"], 1, mount="ro"),
@@ -267,6 +272,10 @@ CASES = [
          menu=True, marked=True),
     Case("the menu is on, another system chosen: not past it", "again --keep-chosen", ["bootnext=none", "kept=0001"], pending=1,
          menu=True, mark="old"),
+    Case("the menu is on: the start after a shutdown shows it", "again --shut-down", ["bootnext=0003"], after=3, menu=True,
+         mark="old"),
+    Case("the menu is on, this system first: shown too", "again --shut-down", ["bootnext=none"], order=[3, 0], exact=True,
+         menu=True, mark="old"),
     Case("the menu is on, Windows chosen", "windows", ["bootnext=0000"], after=0, menu=True, mark="old"),
     Case("the menu is on, another system asked for", "other 0001 " + STEAM_SUM, ["bootnext=0001"], after=1, menu=True, mark="old"),
     Case("the menu is on, the firmware does not take it: no file is left", "again", ["error=not-written"], 1, mount="ro", menu=True),
@@ -274,7 +283,7 @@ CASES = [
     Case("the menu is on, a link in the place of the file", "again", ["bootnext=0003"], after=3, menu=True, mark="link", marked=True),
     Case("the menu is off: a file of before goes", "again", ["bootnext=0003"], after=3, mark="old"),
     Case("no such command", "steam", ["usage: hades-bootnext status [--save] | windows | other NNNN SUM | "
-                                      "allow NNNN SUM | again [--keep-chosen]"], 1, exact=True),
+                                      "allow NNNN SUM | again [--keep-chosen | --shut-down]"], 1, exact=True),
 ]
 
 # (each must make the cases named fail, and no other)
@@ -334,9 +343,9 @@ MUTATIONS = [
      {"asked for", "asked for in place of an earlier request", "asked for, a link in the place of the request"}),
     ("B24", "a request where none is needed", 'if [ "$STATE_OF" != ask ]; then', "if false; then",
      {"asked for, allowed already", "asked for, not sealed", "asked for, the storage in memory"}),
-    ("B26", "a restart of this system stops at the menu", '    come_back\n    echo "bootnext=$CURRENT"\n', '    echo "bootnext=$CURRENT"\n',
+    ("B26", "a restart of this system stops at the menu", '    come_back $past\n    echo "bootnext=$CURRENT"\n', '    echo "bootnext=$CURRENT"\n',
      {"the menu is on: back to this system, past it", "the menu is on, a link in the place of the file",
-      "the menu is off: a file of before goes"}),
+      "the menu is off: a file of before goes", "the menu is on: the start after a shutdown shows it"}),
     ("B27", "a chosen system is passed by", '      come_back no\n      echo "bootnext=none"', '      come_back\n      echo "bootnext=none"',
      {"the menu is on, another system chosen: not past it"}),
     ("B28", "Windows chosen, and the mark stays", '    come_back no\n    echo "bootnext=$WIN"\n', '    echo "bootnext=$WIN"\n',
@@ -345,6 +354,10 @@ MUTATIONS = [
     ("B30", "the mark is written through a link", '  rm -f "$BACK" 2>/dev/null\n', "", None),
     ("B25", "the firmware updater of a Linux is offered", "|*'\\fwup'*)", ")",
      {"the firmware updater of a Linux, listed", "the firmware updater of a Linux, asked for"}),
+    ("B31", "the start after a shutdown passes the menu by", '    [ "$2" != "--shut-down" ] || past=no\n', "",
+     {"the menu is on: the start after a shutdown shows it", "the menu is on, this system first: shown too"}),
+    ("B32", "a choice made is not kept at a shutdown", '|| [ "$2" = "--shut-down" ]; }', "|| false; }",
+     {"the shutdown, another system chosen"}),
 ]
 
 

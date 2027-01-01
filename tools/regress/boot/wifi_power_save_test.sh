@@ -56,6 +56,81 @@ iwd_sees() {
 OFF_IWD='loaded T/run/hades/iwd/main.conf;mt7921e PowerSaveDisable=1;iwlwifi PowerSaveDisable=1;rtw89_8852be PowerSaveDisable=1;'
 ON_IWD='loaded none;mt7921e PowerSaveDisable=0;iwlwifi PowerSaveDisable=0;rtw89_8852be PowerSaveDisable=0;'
 
+# Run only the text filters against synthetic iw replies and a private
+# directory tree. No calls to Bluetooth, Wi-Fi or the real collector.
+radio_suite() {
+  local t=$T/radio out same other missing
+  mkdir -p "$t/class/net/wired"
+  out=$t/bluetooth.txt
+  sed -n '/^wifi_domain() {$/,/^}$/p; /^wireless() {$/,/^}$/p; /^radio_snapshot() {$/,/^}$/p' "$COLLECT" > "$t/filters"
+  check "14 the snapshot calls the radio check and Bluetooth keeps the Wi-Fi section" \
+    "$(grep -Fxc '  radio_snapshot /sys/class /storage/.cache/hades-wifi-power-save "$S/bluetooth.txt"' "$COLLECT")|$(grep -Fxc '  wireless "$1" "$2" full' "$COLLECT")" "1|1"
+  cat >> "$t/filters" <<'END_RADIO'
+lim() {
+  echo "$*" >> calls
+  case "$*" in
+    "iw reg get") cat domains ;;
+    "iw dev adapterA info") cat first ;;
+    "iw dev adapterB info") cat second ;;
+    "iw dev "*' link') printf 'Connected to 00:11:22:33:44:55\n\tSSID: Private freq: 1111\n\tfreq: 5180\n\tsignal: -52 dBm\n\trx bitrate: 864.6 MBit/s\n' ;;
+    "iw dev "*' get power_save') echo 'Power save: off' ;;
+    "iw dev "*' scan dump') printf 'BSS 00:11:22:33:44:55 -- associated\n\tSSID: Private channel width\n\tHE capabilities:\n\t\t\tHE160/5GHz\n' ;;
+    *) echo "unexpected query" ;;
+  esac
+}
+bluetooth() { echo "Bluetooth called"; wireless "$1" "$2" full; }
+if [ "$1" = label ]; then wifi_domain "$2"; exit; fi
+radio_snapshot class choice bluetooth.txt
+END_RADIO
+  radio_check() { (cd "$t" && PATH="$T/bb" sh filters "$@"); }
+  echo off > "$t/choice"
+  printf 'global\ncountry 00: DFS-UNSET\nphy#2\ncountry 00: DFS-UNSET\nphy#17 (self-managed)\ncountry XY: DFS-ETSI\n' > "$t/domains"
+  printf 'Interface adapterA\n\twiphy 17\n\tssid Private\n\tchannel 36 (5180 MHz), width: 160 MHz\n' > "$t/first"
+  printf '\twiphy 2\n' > "$t/second"
+  radio_check snapshot
+  check "15 wired only, no report or calls" "$([ ! -e "$out" ] && [ ! -e "$t/calls" ] && echo none)" none
+  mkdir -p "$t/class/net/adapterA/wireless" "$t/class/net/adapterB/wireless"
+  radio_check snapshot
+  same='radio-specific, compared with global: country code same, DFS label same'
+  other='self-managed, compared with global: country code different, DFS label different'
+  missing='unknown'
+  check "16 two radios without Bluetooth, matched by index in reverse order" \
+    "$(sed -n 's/^    radio regulatory domain: //p' "$out")" "$other
+$same"
+  check "17 Wi-Fi only, no Bluetooth or identifiers, one dump and one info per adapter" \
+    "$(grep -Ec 'Bluetooth|adapter[AB]|00:11|Private|1111|XY|ETSI|country 00|phy#|wiphy|unexpected' "$out")|$(grep -cx 'iw reg get' "$t/calls")|$(grep -c ' info$' "$t/calls")|$(wc -l < "$t/calls")" "0|1|2|9"
+  check "18 Wi-Fi only, keep the channel, rate, power and capabilities" \
+    "$(grep -c 'width: 160 MHz' "$out")|$(grep -c 'rx bitrate: 864.6 MBit/s' "$out")|$(grep -c 'Power save: off' "$out")|$(grep -c 'HE160/5GHz' "$out")" "1|2|2|2"
+  check "18a explicit off is distinct from the default" \
+    "$(grep -Fc 'Power save: off (Wireless Power Saving: off)' "$out")" 2
+  printf ' \to n \r\nPrivate\n' > "$t/choice"
+  radio_check snapshot
+  check "18b Wi-Fi only, normalize the choice without changing the reported state" \
+    "$(grep -Fc 'Power save: off (Wireless Power Saving: on)' "$out")|$(grep -c 'Private' "$out")" "2|0"
+  mkdir "$t/class/bluetooth"
+  : > "$t/first"
+  printf '\twiphy 9\n' > "$t/second"
+  radio_check snapshot
+  check "19 no index or no matching radio stays unknown, global line kept" \
+    "$(grep -cx 'Bluetooth called' "$out")|$(grep -cx '    radio regulatory domain: unknown' "$out")|$(grep '^wireless regulatory domain:' "$out")" \
+    "1|2|wireless regulatory domain: country 00: DFS-UNSET"
+  check "19a Bluetooth present, same choice and adapter state" \
+    "$(grep -Fc 'Power save: off (Wireless Power Saving: on)' "$out")|$(grep -c 'Private' "$out")" "2|0"
+  printf 'Private\r\non\n' > "$t/choice"
+  radio_check snapshot
+  check "19b no unknown choice in the report and no choice from the next line" \
+    "$(grep -Fc 'Wireless Power Saving: no choice, off)' "$out")|$(grep -c 'Private' "$out")" "2|0"
+  check "20 a radio alone cannot supply the global label" \
+    "$(printf 'phy#0 (self-managed)\ncountry XY: DFS-FCC\n' | radio_check label global)|$(printf 'phy#0 (self-managed)\ncountry XY: DFS-FCC\n' | radio_check label phy#0)" \
+    "|self-managed, global comparison unavailable"
+  check "21 missing, incomplete and ambiguous replies" \
+    "$(radio_check label phy#0 < /dev/null)|$(printf 'phy#0\ncountry XY: malformed\n' | radio_check label phy#0)|$(printf 'phy#0\ncountry XY: DFS-FCC\nphy#0\ncountry 00: DFS-UNSET\n' | radio_check label phy#0)" \
+    "$missing|$missing|$missing"
+  check "22 DFS and country labels vary independently" \
+    "$(printf 'global\ncountry XY: DFS-FCC\nphy#0\ncountry XY: DFS-ETSI\n' | radio_check label phy#0)" \
+    "radio-specific, compared with global: country code same, DFS label different"
+}
+
 suite() {
   rm -rf "$T/run"
   run conf none
@@ -122,6 +197,7 @@ suite() {
 }
 
 suite
+radio_suite
 echo "wifi-power-save: $ok checks passed, $bad failed"
 total=$bad
 

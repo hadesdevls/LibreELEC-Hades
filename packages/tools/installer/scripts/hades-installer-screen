@@ -66,7 +66,7 @@ QUIET = 0.4                 # (seconds; a key that is held repeats some 30 times
 PARTITIONS = 4              # as many as a card names; those after them are counted
 NAME = 28                   # letters of the name of one
 SYSTEMS = 30                # letters of the names of systems in a title; more of them are said under it
-DOT = '  \u00b7  '
+APART = '    '
 WIDE = 58                   # letters of a line of a card, more or less
 # whole numbers of these are written with a comma before their decimals nearly everywhere
 POINT = ('en_', 'es_mx', 'zh_', 'ja_', 'ko_', 'th_', 'he_', 'hi_', 'ta_', 'te_', 'ml_', 'my_', 'si_', 'am_', 'ms_', 'fil_', 'sw_')
@@ -148,15 +148,15 @@ class Disks:
 
     def name(self, d):
         # (the kernel names the maker of every SATA disk "ATA")
-        return clean(d['model']).removeprefix('ATA ') + (DOT + self.t.size(d['size']) if d['size'] else '')
+        return ' '.join(clean(d['model']).removeprefix('ATA ').split()) + (APART + self.t.size(d['size']) if d['size'] else '')
 
     def which(self, d, path=False):
         t = self.t
         link = {'usb': 35016, 'inside': 35015, 'card': 35017}.get(d['link'])
         serial = t(35013, clean(d['serial'])) if clean(d['serial']) else t(35014)
         rest = ([t(link)] if link else []) + ([d['path']] if path else [])
-        # (a line that is broken is broken between two of them, which leaves no dot at its end)
-        return [DOT.join([serial] + rest)] if len(serial + DOT.join(rest)) < WIDE or not rest else [serial, DOT.join(rest)]
+        # (a line that is broken is broken between two of them, which leaves none of it at its end)
+        return [APART.join([serial] + rest)] if len(serial + APART.join(rest)) < WIDE or not rest else [serial, APART.join(rest)]
 
     def holds(self, d):
         '''what is on it, in a line'''
@@ -172,7 +172,7 @@ class Disks:
             names = [clean(p[2]) for p in d['parts'] if clean(p[2])]
             names = ', '.join(names[:3]) if names else ''
             said = t(35021, names) if n == 1 and names else t(35022, n, names) if names else t(35025) if n == 1 else t(35026, n)
-        return said + (DOT + t(35024) if d['dark'] else '')
+        return said + (APART + t(35024) if d['dark'] else '')
 
     def title(self, path):
         '''the first question of all, which says what would be lost'''
@@ -458,10 +458,15 @@ def text_again():
         mark(False)
 
 
+# what the console writes in place of a letter that it lacks and a reader does not miss: the capital without its accent and
+# the plain quotation marks. One of them is no reason to ask in another language
+PLAIN = str.maketrans('ÀÁÂÈÊËÌÍÎÏÒÓÔÙÚÛ‘’“”„', 'AAAEEEIIIIOOOUUU\'\'"""')
+
+
 def writable(text):
     '''whether the letters of the console write it'''
     try:
-        text.encode('cp437')
+        text.translate(PLAIN).encode('cp437')
         return True
     except UnicodeEncodeError:
         return False
@@ -479,7 +484,7 @@ def console(lines):
 
 def wrap(text, width=73):
     out, line = [], ''
-    for w in text.replace(DOT, ' - ').split():
+    for w in text.replace(APART, ' - ').split():
         if line and len(line) + 1 + len(w) > width:
             out.append(line)
             line = w
@@ -509,6 +514,11 @@ def drawn(q, screen, keys):
             return None
 
 
+def whiptail(args):
+    '''its command, in the letters of the console'''
+    return ['whiptail', *(x.translate(PLAIN) for x in args)]
+
+
 def window(q, heading):
     '''the same question in a window of whiptail, in a language that the console can write. A row of it is one line: what
     a row has no room for is above the rows, with the number of the row, so that nothing of a disk is cut'''
@@ -522,7 +532,7 @@ def window(q, heading):
         text = wrap(q.title, wide - 8) + [''] + text
     rows, above = [], []
     for i, r in enumerate(q.all, 1):
-        title, lines = r.title.replace(DOT, ' - '), [x.replace(DOT, ', ') for x in r.lines]
+        title, lines = r.title.replace(APART, ' - '), [x.replace(APART, ', ') for x in r.lines]
         if len(': '.join([title, ', '.join(lines)])) > wide - 11:
             title, n = f'{i}. {title}', 0
             while len(': '.join([title, ', '.join(lines[:n + 1])])) <= wide - 11:
@@ -534,9 +544,9 @@ def window(q, heading):
     listed = min(len(q.all), 8, max(2, high - 8 - len(text)))
     high = min(len(text) + listed + 8, high)
     while True:
-        run = subprocess.run(['whiptail', '--backtitle', heading, '--title', heading if len(q.title) > 70 else q.title, '--nocancel',
-                              '--notags', '--default-item', q.all[q.at].answer, '--menu', '\n' + '\n'.join(text).replace('\\', '/') + '\n',
-                              str(high), str(wide), str(listed)] + rows, stderr=subprocess.PIPE, check=False)
+        run = subprocess.run(whiptail(['--backtitle', heading, '--title', heading if len(q.title) > 70 else q.title, '--nocancel',
+                                       '--notags', '--default-item', q.all[q.at].answer, '--menu', '\n' + '\n'.join(text).replace('\\', '/') + '\n',
+                                       str(high), str(wide), str(listed)] + rows), stderr=subprocess.PIPE, check=False)
         said = run.stderr.decode('utf-8', 'replace')
         if run.returncode == 0:
             return next((r for r in q.all if r.answer == said), None)
@@ -567,7 +577,7 @@ def ask(path, out):
                 screen.end('next')
     if got is None:
         text_again()
-    if got is None and t.lang != 'en_gb' and writable(''.join(said).replace(DOT, '')):
+    if got is None and t.lang != 'en_gb' and writable(''.join(said).replace(APART, '')):
         got = window(q, 'LibreELEC Hades')
     if got is None:
         return NOBODY
@@ -642,7 +652,7 @@ def progress(path, steps_path, heading, text):
     steps = Steps(steps_path)
     screen = hades_screen.Screen(t.lang) if hades_screen.can() else None
     gauge, last, said = None, None, ''.join(x[1] for x in head) + ''.join(n for _, n in names)
-    own = t.lang != 'en_gb' and writable(said.replace(DOT, ''))
+    own = t.lang != 'en_gb' and writable(said.replace(APART, ''))
 
     def pids():
         with open(os.path.join(TMP, PIDS), 'w', encoding='ascii') as f:
@@ -692,7 +702,7 @@ class Gauge:
 
     def __init__(self, heading, text):
         try:
-            self.run = subprocess.Popen(['whiptail', '--backtitle', heading, '--gauge', text, '7', '73', '0'], stdin=subprocess.PIPE)
+            self.run = subprocess.Popen(whiptail(['--backtitle', heading, '--gauge', text, '7', '73', '0']), stdin=subprocess.PIPE)
             os.set_blocking(self.run.stdin.fileno(), False)
         except (OSError, ValueError):
             self.run = None
@@ -700,7 +710,7 @@ class Gauge:
     def tell(self, percent, text):
         if self.run:
             try:
-                os.write(self.run.stdin.fileno(), f'XXX\n{percent}\n{text}\nXXX\n'.encode())
+                os.write(self.run.stdin.fileno(), f'XXX\n{percent}\n{text.translate(PLAIN)}\nXXX\n'.encode())
             except OSError:
                 self.close()
 

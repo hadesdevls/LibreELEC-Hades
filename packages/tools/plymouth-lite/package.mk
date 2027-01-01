@@ -12,6 +12,18 @@ PKG_DEPENDS_TARGET="toolchain libpng"
 PKG_DEPENDS_INIT="toolchain gcc:init libpng"
 PKG_LONGDESC="Boot splash screen based on Fedora's Plymouth code"
 
+# Track only the files that win the project's splash lookup. A change
+# of directory also changes the file names in the build stamp.
+configure_package() {
+  local FOUND_PATH
+  if find_file_path "splash/splash-*.png"; then
+    PKG_NEED_UNPACK+=" ${FOUND_PATH}"
+  fi
+  if find_file_path splash/splash.conf; then
+    PKG_NEED_UNPACK+=" ${FOUND_PATH}"
+  fi
+}
+
 pre_configure_init() {
   # plymouth-lite dont support to build in subdirs
   cd ${PKG_BUILD}

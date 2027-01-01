@@ -12,7 +12,7 @@
 # (installer-bootmenus takes older menus and gives them the words of today), so the older forms stay under test.
 # Also:
 #   notice       kodi-failed-notice (packages/mediacenter/kodi/scripts) as kodi.service runs it, with the busybox of
-#                the image (failed_notice_test.sh); a script that does nothing must fail 16 of its checks
+#                the image (failed_notice_test.sh); a script that does nothing must fail 21 of its checks
 #   themeupdate  the theme of the boot menu in an update in place (update.sh, theme_update) through the busybox of
 #                the initramfs, the menus of today and the theme of REGRESS_LE_OLD (default v1.0) as the one updated
 #                from (theme_update_test.sh), and with Secure Boot (sb_update) GRUB first, shim and MokManager only
@@ -43,12 +43,13 @@
 #                joined on every screen of the theme; a corner a row off and a line a column short must fail
 #   scripts      what boot-picture, kodi-display-notice and kodi-failed-notice ask hades-picture to draw, with a
 #                hades-picture of the test and the busybox of the image (picture_scripts_test.sh); scripts that do
-#                nothing must fail 29 of its 41 checks
+#                nothing must fail 35 of its 49 checks
 #   pictureask   (3.0) a display that had not said what it is when the pictures of the start were drawn: the service of
 #                hades-picture itself, with a graphics device, a console and a clock of the test (picture_ask_test.c):
 #                it is asked again while Kodi has not started, at longer and longer intervals and not for ever, it gets
 #                its own mode once it answers, alone, and its picture is round before and after; displays that are fine
-#                are not touched, and where a mode is refused nothing changes; each of its 16 mutations must fail a check
+#                are not touched, and where a mode is refused nothing changes; release waits for a direct write to fb0
+#                even with no display held; each of its 17 mutations must fail a check
 #   netwait      the wait of "Wait for network before starting Kodi": network-wait (packages/sysutils/wait-time-sync)
 #                and what clock-measure keeps for it (clock-trusted), with the busybox of the image and fakes of
 #                wait-time-sync, connmand-wait-online and logger (network_wait_test.sh); each of its 7 mutations (a
@@ -87,11 +88,16 @@
 #                devices (on and off, by IDs, serial number or port; a wired Xbox controller of xpad), Bluetooth (a
 #                stand-in for busctl: WakeAllowed of each paired input device, the adapters, the hook before a sleep)
 #                and what sleep.sh then says of each device (wake_test.sh, with the busybox of the image); each of its
-#                25 mutations must fail a check
+#                25 mutations must fail a check. And whether the PC comes back from its sleeps (sleep-return.sh of the same
+#                package): the mark of each one, the start that finds it with what the kernel says of the reset, the sleep
+#                without the driver of USB4 of a PC that hung with it, the choice of the person, another PC with the same
+#                drive (sleep_return_test.sh); each of its 13 mutations must fail a check
 #   wakesettings the setting "Wake from sleep" of the LibreELEC settings add-on and its list of devices
 #                (LibreELEC-settings-9093 and 9094, system.py and its strings, with stand-ins for Kodi:
 #                wake_settings_test.py) on the add-on of the recipe (archive checked against PKG_SHA256, every patch
-#                with -F0), and the same with 9094 reversed, and with 9093 reversed, each of which must fail
+#                with -F0), and the same with 9094 reversed, and with 9093 reversed, each of which must fail. And what the
+#                add-on says and offers of a sleep that the PC did not come back from (LibreELEC-settings-9997, with
+#                sleep-return.sh itself: sleep_settings_test.py), and with one of its rules changed, 9 times
 #   logfilter    the filter of the diagnostics for a log in a file, in parts at once (redact.sh file, which the share
 #                Logfiles uses): the same bytes as from standard input, nothing of what it takes out left, no part
 #                left behind, a part that fails (log_filter_test.sh, with the busybox of the image); each of its 5
@@ -128,7 +134,7 @@
 #                (hades_clock.py of LibreELEC-settings-9441, with stand-ins for Kodi: clock_zone_notice_test.py) on the
 #                add-on of the recipe, and the same with 9441 reversed, which must fail
 #   twolooks     (3.0) the two looks, Estuary and Hades, that the settings add-on shows side by side once (hades_skin.py
-#                of LibreELEC-settings-9926, with stand-ins for Kodi: two_looks_test.py), without 9926 and with copies
+#                of LibreELEC-settings-9926 and 9964, with stand-ins for Kodi: two_looks_test.py), without each and with copies
 #                that ask it wrong
 #   firstsetup   (3.0) what was answered in the installer (language, time zone, name, Wi-Fi, file sharing), put in place
 #                before the wizard of the first start, which asks the rest (hades_setup.py of LibreELEC-settings-9945, with
@@ -159,10 +165,14 @@
 #                page; the first page has every language that the add-on has and the image can write, and its texts come whole,
 #                in English the ones that a language does not have. Without 9973, and with 32 copies that do it wrong, it must
 #                fail
-#   checkfromskin (3.0) "Check this setup" asked for from the settings of the skin of Hades (LibreELEC-settings-9979,
+#   checkfromskin (3.0) "Check picture and sound" asked for from the settings of the skin of Hades (LibreELEC-settings-9979,
 #                check_from_skin_test.py): what the add-on asks of its service, the window instead of it where that is locked or
 #                there is nothing to check with, one check at a time, and the window back only after a check started in it.
 #                Without 9979, and with 7 copies that do it wrong, it must fail
+#   findsettings (3.1) the settings of the add-on in the search of Kodi (LibreELEC-settings-9999, find_settings_test.py):
+#                the pages and the lines that this PC has are told, once, and never what they are set to nor what is hidden;
+#                the line that is chosen goes to the service and to the window, open or not, and to what brings it where it
+#                is not there. Without 9999, and with 13 copies that do it wrong, it must fail
 #   wakeonlan    (3.0) turning the computer on over the network: wake-on-lan of packages/network/ethtool/scripts, which
 #                the rule of udev runs for each wired adapter, with the busybox of the image and a stand-in for ethtool:
 #                on for every one without a choice, as the rule had it before, and off only for the adapter of the
@@ -311,7 +321,7 @@
 #                signed again only with a yes at the computer, into the memory, and the restart into it; without the
 #                yes the new system stays; the journal of an older init; without Secure Boot as before;
 #                hades-flash-clear run before the seal only with Secure Boot, on the boot partition mounted once and
-#                read-only, once for its files as they are; each of its 25 mutations must fail a check
+#                read-only, once for its files as they are; each of its 26 mutations must fail a check
 #   sbclosed     (3.0) whether the kernel of another build says that it stays closed with Secure Boot (hades-sb-sign
 #                closed, sb_closed_test.py), on kernels made here and on the one of the build folder; each of its 5
 #                mutations must fail a check
@@ -355,19 +365,19 @@
 #                picture that the selected entry has of its own (grub-9029), and what the menu of the systems needs to
 #                end (grub-9030 to grub-9033): who chose an entry, the seconds of the clock, a write that is on the disk
 #                before the restart, and a boot entry found by its contents; each of its 24 mutations must fail
-#   protectionsettings (3.0) the page "Protection of this computer" of the LibreELEC settings add-on (its patches 9922,
+#   protectionsettings (3.0) the page "Protection status" of the LibreELEC settings add-on (its patches 9922,
 #                9924 and 9925, with stand-ins for Kodi: protection_settings_test.py, with the hades-verity of the tree,
 #                and the words of the init and of hades-sb-renew): its texts in every language; what the init keeps on
 #                the boot partition read as the init reads it; a line for each thing that protects a start, and what is
 #                kept in the computer outside the drive; the scripts of the boot partition asked about again; a system
 #                file read damaged said once; a Secure Boot key removed with a code; each of its 22 mutations must fail a
 #                check, and the same without 9922 and what came after it
-#   protectionlevels (3.0) one choice for all of the protection ("As it comes", "Everything on", "Everything off, as in
+#   protectionlevels (3.0) one choice for all of the protection ("Default", "Maximum", "Everything off, as in
 #                LibreELEC") and each part of it, what starts by itself, a clean start, the copies of the settings and
 #                another build with Secure Boot, in the settings add-on (its patches 9913 and 9927 to 9929, with stand-ins
 #                for Kodi: protection_levels_test.py, with the hades-verity and the hades-autorun of the tree): the texts
 #                in every language; what is asked of the next start for each choice, and what is said of it; one of the
-#                things that start turned off and on without deleting it; what is new told once; each of its 34 mutations
+#                things that start turned off and on without deleting it; what is new told once; each of its 47 mutations
 #                must fail a check, and the same without 9929, without 9928 and without 9927
 #   systemstart  (3.0) what a start does with a system that it can check and with one that it cannot, with the scripts of
 #                the boot partition and with what was decided at the computer (system_start_test.py): the init of the
@@ -381,11 +391,21 @@
 #                nothing; what is new is told once, or waits for a yes where a person chose so, and nothing is deleted;
 #                with every protection off nothing checks, asks or tells; a clean start, by the settings, by a file on the
 #                boot partition and after three starts without the interface; another build on a drive prepared for Secure
-#                Boot, with it off and on; each of its 30 mutations of the init must fail a check
+#                Boot, with it off and on; each of its 31 mutations of the init must fail a check
 #   systemcut    (3.0) the power cut at every step of an update between releases that check their system, and from and
 #                to 2.0.1, with Secure Boot and without it, in the same lab (system_cut_test.py): after each cut a
 #                release starts by itself, with KERNEL and SYSTEM of one release and nothing left behind; each of its 3
 #                mutations must fail. It takes about an hour with REGRESS_JOBS=6
+#   trial        (3.1) a new version on trial after an update, in the same lab (trial_test.py): one that never shows its
+#                interface goes back by itself to the version before, once, with everything of the person's as it was; one
+#                that lives stays, with or without the copy of the one before; what is not counted; going back by hand;
+#                with Secure Boot, a withdrawn version and a build of somebody; a kernel that never gets to its init; and
+#                the power cut at every step of the update, of going back and after it; each of its 17 mutations must fail
+#   trialgrub    (3.1) the starts that GRUB counts of a new version whose kernel never gets to its init, with the
+#                firmware of QEMU (it needs KVM and OVMF), the GRUB and the kernel of the build folder, the menus of today,
+#                the theme of the tree and what the init writes (trial_grub_test.py): three starts of the new version, each
+#                one on the disk before its kernel runs; the fourth of the version before, with the words of its own start
+#                and hades_before; a count that cannot be read; no trial; each of its 5 mutations must be caught
 #   raiddisks    (3.0) the disks of a motherboard of AMD in RAID mode, outside the kernel (raid_disks_test.py, with the
 #                busybox of the image, a /sys of files and stand-ins for Kodi): what internal-disk-choice and the settings
 #                (LibreELEC-settings-9941, in every language) say of the ones that the kernel leaves alone, no write
@@ -429,7 +449,8 @@
 #                device of the storage stays as it is, and those of a person are opened and closed as ever; also with the
 #                storage half encrypted, and not encrypted. REGRESS_CRYPT_KERNELS: kernels, with colons, without that patch or
 #                with a defect in it, each of which must fail. With an image older than cryptsetup, REGRESS_CRYPT_FROM has it
-#                and the .ko of dm-crypt
+#                and the .ko of dm-crypt. REGRESS_CRYPT_REFERENCE: a different complete reference image. Check
+#                both images and live access to ordinary test data on every start.
 #   cryptsettings  (3.0) the encryption of the storage in the settings add-on (its patches 9956 and 9957, with stand-ins for
 #                Kodi: crypt_settings_test.py): what it shows in each state, what it says and asks before it asks anything of
 #                the next start, the recovery key, which is in no file and in no log, and the words that hades-crypt and the
@@ -444,13 +465,13 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              screens installerscreens scripts pictureask netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport outputstart wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan
+#                                                              servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin findsettings wakeonlan
 #                                                              internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
 #                                                              fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed
 #                                                              powercut bootnext bootallow systemsmenu systemssettings grubpatches
-#                                                              protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks
+#                                                              protectionsettings protectionlevels systemstart ownstart systemcut trial trialgrub owncut raiddisks
 #                                                              installerdisk versionfile growstorage cryptstart cryptcut cryptseal
 #                                                              cryptsettings cryptplaces
 set -uo pipefail
@@ -534,7 +555,7 @@ stage_olderlook() { medium older-look "$MN/menus-older-look" 1; }
 stage_oldertext() { medium older-text "$MN/menus-older-text" 0; }
 
 stage_notice() {
-  local bb L v S=$RG_W/le-notice/packages/mediacenter/kodi/scripts/kodi-failed-notice
+  local bb L v m x S=$RG_W/le-notice/packages/mediacenter/kodi/scripts/kodi-failed-notice
   bb=$(busybox_of_image)
   rg_le_tree "$RG_W/le-notice" packages/mediacenter/kodi/scripts/kodi-failed-notice packages/sysutils/busybox/scripts/functions
   if [ -z "$bb" ] || [ ! -f "$S" ]; then
@@ -548,8 +569,32 @@ stage_notice() {
   : > "$RG_W/empty-notice"
   L=$RG_W/logs/failed-notice-empty.log
   rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$RG_W/empty-notice" "$RG_W/le-notice/packages/sysutils/busybox/scripts/functions"
-  v=$(rg_fails "$L" 16 "^FAIL ")
+  v=$(rg_fails "$L" 21 "^FAIL ")
   rg_item failed-notice.empty "$(rg_say "$v")" "$(rg_rest "$v")"
+  # (3.1) the count of the starts of a version on trial (trial_script_test.sh), and each of its rules changed
+  S=projects/Generic/filesystem/usr/lib/libreelec/hades-trial
+  rg_le_tree "$RG_W/le-notice" $S
+  S=$RG_W/le-notice/$S
+  L=$RG_W/logs/trial-script.log
+  rg_log "$L" bash "$HERE/trial_script_test.sh" "$bb" "$S"
+  v=$(rg_pass "$L" '^hades-trial: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+  rg_item trial-script "$(rg_say "$v")" "$(rg_rest "$v")"
+  while IFS='|' read -r m x; do
+    sed -e "$x" "$S" > "$S.mut"
+    cmp -s "$S" "$S.mut" && { rg_item trial-script.mut.$m FAILED "its text is no longer there"; continue; }
+    L=$RG_W/logs/trial-script-$m.log
+    rg_log "$L" bash "$HERE/trial_script_test.sh" "$bb" "$S.mut"
+    v=$(rg_fails "$L" - '^FAIL ')
+    rg_item trial-script.mut.$m "$(rg_say "$v")" "$(rg_rest "$v")"
+  done <<'MUT'
+counted-once|s/^    case "${n}" in 1 . 2) n=$((n + 1)) ;; 3) ;; \*) exit 1 ;; esac$/    :/
+any-version|s/^    \[ -f ${TRIAL} \] || exit 1$/    :/
+no-display|s/^    if ! connected; then$/    if false; then/
+twice|s/^  : >${ABSENT}$/  :/
+lived|s/then n=new; else n=0; fi ;;$/then n=0; else n=0; fi ;;/
+link|s/ \&\& \[ ! -L ${STARTS} \]//
+other-system|/hades-bootnext again/d
+MUT
 }
 
 stage_themeupdate() {
@@ -639,7 +684,13 @@ stage_picture() {
   sr=$B/toolchain/x86_64-libreelec-linux-gnu/sysroot
   ld=$sr/usr/lib/ld-linux-x86-64.so.2
   ply=$(ls -d "$B"/build/plymouth-lite-* 2> /dev/null | sort | tail -n 1)
-  rg_le_tree "$T" packages/sysutils/hades-picture/src distributions/LibreELEC/splash packages/tools/grub/theme/hades
+  rg_le_tree "$T" packages/sysutils/hades-picture/src distributions/LibreELEC/splash packages/tools/grub/theme/hades \
+    config/functions packages/tools/plymouth-lite/package.mk packages/sysutils/hades-picture/package.mk
+  rg_fresh "$RG_W/splash-inputs"
+  L=$RG_W/logs/splash-inputs.log
+  rg_log "$L" bash "$HERE/splash_inputs_test.sh" "$T" "$RG_W/splash-inputs"
+  v=$(rg_pass "$L" '^SPLASH INPUTS PASSED$' '^FAIL: ')
+  rg_item splash-inputs "$(rg_say "$v")" "$(rg_rest "$v")"
   S=$T/packages/sysutils/hades-picture/src
   if [ ! -x "$cc" ] || [ ! -x "$ld" ] || ! grep -q ply_image_fit "$ply/ply-image.c" 2> /dev/null || [ ! -f "$S/picture.c" ]; then
     rg_item picture FAILED "no toolchain, no plymouth-lite with plymouth-lite-9000 in $B, or no hades-picture at $REGRESS_LE_REF"
@@ -713,6 +764,7 @@ stage_installerscreens() {
 
 # (3.0) the mutations of hades-picture.c: a name, its text (once in the file) and what is put in its place
 PICTURE_ASK_MUTANTS="noask@	asks = 1;@	asks = 0;
+directfb@r = flock(fb, LOCK_EX);@r = 0;
 forever@if (!left || ask_at > ask_until) {@if (!left) {
 often@ask_step > took * 10 ? ask_step : took * 10@ask_step
 released@!(p[0].revents & POLLIN) && held_count() && !released &&@!(p[0].revents & POLLIN) && held_count() &&
@@ -795,7 +847,7 @@ stage_scripts() {
   : > "$E/bp"; : > "$E/dn"; : > "$E/fn"
   L=$RG_W/logs/picture-scripts-empty.log
   rg_log "$L" bash "$HERE/picture_scripts_test.sh" "$bb" "$E/bp" "$E/dn" "$E/fn" "$T/$F" "$T/$D"
-  v=$(rg_fails "$L" 29 '^FAIL ')
+  v=$(rg_fails "$L" 43 '^FAIL ')
   rg_item picture-scripts.empty "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 
@@ -928,6 +980,15 @@ stage_wake() {
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item wake.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item wake.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
   done
+  # (3.1) whether the PC comes back from its sleeps
+  L=$RG_W/logs/sleep-return.log
+  rg_log "$L" bash "$HERE/sleep_return_test.sh" "$bb" "$T/$W/scripts/sleep-return.sh"
+  v=$(rg_pass "$L" '^SLEEP RETURN PASSED: [0-9]* checks$' '^  FAIL ')
+  rg_item sleep-return "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(seq -f 'M%g' 1 13); do
+    if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item sleep-return.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
+    else rg_item sleep-return.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
+  done
 }
 
 # the filter of the diagnostics for a log in a file, in parts at once (redact.sh file)
@@ -1013,12 +1074,12 @@ addon_without() {
 # The add-on enables ConnMan on every page. Only Network and Connections
 # should consume their signals, including the network step of the wizard.
 check_connman_pages() {
-  local S=$1 L v check
+  local S=$1 L v check n f e
   L=$RG_W/logs/connman-pages.log
   rg_log "$L" timeout 30 python3 -IB "$HERE/connman_pages_test.py" "$S/src"
-  v=$(rg_pass "$L" '^Ran 34 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
+  v=$(rg_pass "$L" '^Ran 38 tests in ' '^(FAIL|ERROR)|skipped=|unexpected success|expected failure')
   if [ "$(grep -c '^== exit ' "$L")" != 1 ] || [ "$(rg_last "$L")" != OK ] ||
-     [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 34 ] || [ "$(grep -c '^Ran ' "$L")" != 1 ]; then
+     [ "$(grep -c '^test_.* (.*) \.\.\. ok$' "$L")" != 38 ] || [ "$(grep -c '^Ran ' "$L")" != 1 ]; then
     v="FAILED incomplete ConnMan page checks"
   fi
   for check in close_and_shutdown fast_unchanged_list focus_after_switch hidden_change keep_focus keep_selection \
@@ -1028,12 +1089,33 @@ check_connman_pages() {
                network_control_overlap network_signal_during_query service_and_property_selection \
                service_query_updates system_during_network_insert window_replaced wizard \
                ipv4_address_and_method ipv4_method_only ipv4_page_change ipv4_during_insert ipv4_interleaved_changes \
+               state_in_words state_shown row_keeps_focus windows_say_what_they_ask \
                adapter_connected_and_removed adapter_during_query adapter_other_pages; do
     if ! grep -q "^test_$check (.*) \.\.\. ok$" "$L"; then
       v="FAILED missing ConnMan check $check"
     fi
   done
   rg_item connman-pages "$(rg_say "$v")" "$(rg_rest "$v")"
+  # a row that keeps what it said when its state changes, one that says ConnMan's word, a window that shows it, a menu that
+  # takes the focus from the line that was open, and a pad for a number that does not say which
+  local m
+  for m in "kept|state_in_words|lib/modules/connman.py|s/^        if name in self.SAID:$/        if False:/" \
+           "raw|state_in_words|lib/modules/connman.py|s/'ready': 15207, //" \
+           "window|state_shown|skins/Default/1080i/service-LibreELEC-Settings-wizard.xml|s/Property(StateSaid)/Property(State)/" \
+           "jump|row_keeps_focus|lib/oeWindows.py|s/ and self.getControl(focusId).getSelectedPosition() != self.lastMenu:/:/" \
+           "nameless|windows_say_what_they_ask|lib/oeWindows.py|s/numeric(0, title, strValue)/numeric(0, 'LibreELEC.tv', strValue)/"; do
+    IFS='|' read -r n check f e <<< "$m"
+    rg_fresh "$S/mutant"; cp -a "$S/src/." "$S/mutant/"; sed -i "$e" "$S/mutant/resources/$f"
+    L=$RG_W/logs/connman-pages.$n.log
+    rg_log "$L" timeout 30 python3 -IB "$HERE/connman_pages_test.py" "$S/mutant"
+    if cmp -s "$S/src/resources/$f" "$S/mutant/resources/$f"; then
+      rg_item connman-pages.$n FAILED "the error does not apply"
+    elif [ "$(rg_last "$L")" = 'FAILED (failures=1)' ] && grep -q "^FAIL: test_$check " "$L"; then
+      rg_item connman-pages.$n PASSED "caught by $check"
+    else
+      rg_item connman-pages.$n FAILED "unexpected result: $(rg_last "$L")"
+    fi
+  done
   if addon_without "$S/src" 9905 "$S/without"; then
     L=$RG_W/logs/connman-pages.without-9905.log
     rg_log "$L" timeout 30 python3 -IB "$HERE/connman_pages_test.py" "$S/without" \
@@ -1268,6 +1350,32 @@ stage_wakesettings() {
     [ "$(rg_exit $L)" != 0 ] && rg_item wake-settings.without-$n PASSED "it fails without $n: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
       rg_item wake-settings.without-$n FAILED "it passes without $n"
   done
+  # (3.1) what is said and offered of a sleep that the PC did not come back from; and with one rule changed
+  rg_le_tree $S/le packages/sysutils/hades-wake
+  local RET=$S/le/packages/sysutils/hades-wake/scripts/sleep-return.sh file prog
+  L=$RG_W/logs/sleep-settings.log
+  rg_log "$L" python3 -I "$HERE/sleep_settings_test.py" $S/src $RET
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item sleep-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  while IFS='|' read -r n file prog; do
+    rg_fresh $S/without; cp -a $S/src/. $S/without/
+    sed -i -e "$prog" $S/without/resources/lib/$file
+    if cmp -s $S/without/resources/lib/$file $S/src/resources/lib/$file; then rg_item sleep-settings.$n FAILED "its text is no longer there"; continue; fi
+    L=$RG_W/logs/sleep-settings.$n.log
+    rg_log "$L" python3 -I "$HERE/sleep_settings_test.py" $S/without $RET
+    if [ "$(rg_exit $L)" = 1 ] && grep -a -q '^FAIL: ' $L; then rg_item sleep-settings.$n PASSED "caught: $(grep -a -m1 '^FAIL: ' $L | cut -c7-120)"
+    else rg_item sleep-settings.$n FAILED "not caught: $(rg_last $L)"; fi
+  done <<'MUT'
+resting|hades_sleep.py|s/^        if not hades_clock.resting():$/        if False:/
+once|hades_sleep.py|s/^        if helper('told') is None:$/        if False:/
+closed|hades_sleep.py|s/defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is not True:$/defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is None:/
+value|hades_sleep.py|s/^POWER_OFF = 1$/POWER_OFF = 0/
+asked|hades_sleep.py|s/^        if shutdown_state() != SUSPEND:$/        if False:/
+taken|hades_sleep.py|s/^        if shutdown_state() != POWER_OFF:$/        if False:/
+shown|hades_sleep.py|s/^    return 'auto' if known.get('controller', 'none') != 'none' or .*$/    return 'auto'/
+words|hades_sleep.py|s/^    if choice == 'auto' and known.get('usb4') == 'without':$/    if False:/
+focus|modules/system.py|s/for _, text in hades_sleep.CHOICES\], preselect=words.index(now))$/for _, text in hades_sleep.CHOICES], preselect=0)/
+MUT
   rg_rm $S/without
 }
 
@@ -1344,6 +1452,12 @@ stage_twolooks() {
     [ "$(rg_exit $L)" != 0 ] && rg_item two-looks.without-9926 PASSED "it fails without 9926: $(rg_last $L | cut -c1-120)" ||
       rg_item two-looks.without-9926 FAILED "it passes without 9926"
   else rg_item two-looks.without-9926 FAILED "it does not reverse"; fi
+  if addon_without $S/src 9964 $S/without; then
+    L=$RG_W/logs/two-looks.without-9964.log
+    rg_log "$L" python3 -I "$HERE/two_looks_test.py" $S/without
+    grep -a -q '^FAIL: 9: the colour' $L && rg_item two-looks.without-9964 PASSED "it fails without 9964: $(rg_last $L | cut -c1-120)" ||
+      rg_item two-looks.without-9964 FAILED "it passes without 9964"
+  else rg_item two-looks.without-9964 FAILED "it does not reverse"; fi
   while IFS='|' read -r n f old new; do
     rg_fresh $S/mut; cp -a $S/src/. $S/mut/
     if ! $RG_PY - "$S/mut/$f" "$old" "$new" <<'EOF'
@@ -1366,6 +1480,10 @@ over-another-look|resources/lib/hades_skin.py|if xbmc.getSkinDir() != ESTUARY:|i
 hades-first|resources/skins/Default/1080i/service-LibreELEC-Settings-skin.xml|<defaultcontrol always="true">101<|<defaultcontrol always="true">102<
 hades-whatever-is-pressed|resources/lib/hades_skin.py|if chosen == HADES:|if chosen != ESTUARY:
 after-the-others|service.py|    propose_skin()|    pass
+colour-over-the-question|resources/lib/hades_skin.py|if rested and rests:|if here:
+colour-before-it-is-kept|resources/lib/hades_skin.py|if rested and rests:|if rests:
+colour-of-estuary|resources/lib/hades_skin.py|if before and not here:|if before and here is None:
+colour-over-a-video|resources/lib/hades_skin.py|if monitor.waitForAbort(1) or xbmc.Player().isPlaying():|if monitor.waitForAbort(1):
 EOF
   rg_rm $S/mut $S/without
 }
@@ -1590,7 +1708,9 @@ networks-without-bar~$X-mainWindow.xml~<pagecontrol>1098</pagecontrol>~<pagecont
 previous-out-of-reach~resources/lib/oeWindows.py~# Hades: left of Next is Previous, which no key reached on a page with two choices~self.buttons[2] = self.buttons[4]
 up-to-a-hidden-button~resources/lib/oeWindows.py~self.getControl(self.buttons[1]['id']).controlUp(self.getControl(self.radiobuttons[1]['id']))~self.getControl(self.buttons[1]['id']).controlUp(self.getControl(self.buttons[3]['id']))
 steps-without-the-display~resources/lib/oeWindows.py~'display': 33890, ~
-every-step-lit-but-this~resources/lib/oeWindows.py~if module == now else name~if module != now else name
+next-step-lit~resources/lib/oeWindows.py~{steps[at][1]}[/COLOR]~{steps[-1][1]}[/COLOR]
+mark-one-late~resources/lib/oeWindows.py~'now' if n == at~'now' if n == at + 1
+mark-left-after-a-failure~resources/lib/oeWindows.py~self.setProperty(f'step.{n}', '')~pass
 steps-after-a-failure~resources/lib/oeWindows.py~if now is None and oe.BOOT_STATUS == "SAFE":~if now is None and oe.BOOT_STATUS == "SAVE":
 name-of-the-system-cut~resources/lib/oeWindows.py~.replace('LibreELEC', 'LibreELEC Hades')~
 letter-of-the-skin~$X-wizard.xml~<font>HadesStep</font>~<font>font45</font>
@@ -1626,11 +1746,36 @@ always-the-window~default.py~sys.argv[1:] == ['check']~sys.argv[1:] == ['checks'
 always-the-check~default.py~if sys.argv[1:] == ['check'] else~if True else
 past-the-code~service.py~if oe.PIN.isEnabled() or system is None~if system is None
 with-nothing-to-check-with~service.py~ or not system.can_check():~:
-over-the-window~service.py~        if getattr(oe, 'winOeMain', None) is not None:~        if False:
+over-the-window~service.py~        if self.hades_window() is not None:~        if False:
 two-at-a-time~resources/lib/modules/system.py~if not self.CHECKING.acquire(blocking=False):~if self.CHECKING.locked() and False:
 window-after-it~service.py~system.run_check(back=False)~system.run_check()
 EOF
   rg_rm "$T"
+}
+
+# (3.1) the settings of this add-on in the search of Kodi (find_settings_test.py)
+stage_findsettings() {
+  addon_part findsettings find_settings_test.py 9999 <<'EOF'
+what-is-hidden~resources/lib/hades_find.py~                    if 'hidden' in setting:~                    if False:
+the-hidden-group~resources/lib/hades_find.py~                if 'hidden' in group:~                if False:
+what-is-off~resources/lib/hades_find.py~if module is None or not module.ENABLED:~if module is None:
+pages-first~resources/lib/hades_find.py~    return found + pages~    return pages + found
+its-state-in-its-name~resources/lib/hades_find.py~setting.get('menuname', setting['name'])~setting['name']
+as-it-is-written~resources/lib/hades_find.py~quote(str(part), safe='')~str(part)
+told-each-time~resources/lib/hades_find.py~    if now != told:~    if True:
+too-soon~resources/lib/hades_find.py~            return True~            return False
+not-what-brings-it~resources/lib/hades_find.py~, {'entry': parent}~
+always-the-window~default.py~    MESSAGE = f'hades-open {sys.argv[2]}'~    pass
+over-the-window~service.py~        if window is None or not window.visible:~        if True:
+in-the-wizard~service.py~        elif where is not None and hasattr(window, 'wanted'):~        elif where is not None:
+to-nowhere~service.py~        elif where is not None and hasattr(window, 'wanted'):~        elif hasattr(window, 'wanted'):
+closed-by-kodi~service.py~        if (window is None or not window.visible or~        if (True or
+not-the-wizard~service.py~, 'service-LibreELEC-Settings-wizard.xml')~,)
+what-opened-it-goes-on~service.py~        window.close()~        pass
+before-that-has-ended~service.py~        for i in range(50):~        for i in range(0):
+for-ever~service.py~        for i in range(50):~        for i in range(500):
+it-listens-no-more~service.py~threading.Thread(target=self.hades_open, args=(message.partition(' ')[2],), daemon=True).start()~self.hades_open(message.partition(' ')[2])
+EOF
 }
 
 # (3.0) the explanation of the row that is chosen in the settings add-on (settings_help_test.py, with stand-ins for Kodi),
@@ -1891,7 +2036,7 @@ stage_confirm() {
   rg_log "$L" python3 -I "$HERE/confirm_test.py" "$T/$C" $S/src "$T/$I" $S/work
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item confirm "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 P22 P23 P24 P25 P26 P27 P28 P29 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
+  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 P22 P23 P24 P25 P26 P27 P28 P29 K1 K2 K3 K4 K5 K6 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item confirm.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item confirm.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
@@ -1941,7 +2086,7 @@ stage_sealinit() {
     $S/menus/menus-older-text
   v=$(rg_pass "$L" '^seal-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sealinit "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 84); do
+  for m in $(seq 1 89); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sealinit.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sealinit.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done
@@ -2138,7 +2283,7 @@ stage_sbroll() {
   rg_log "$L" bash "$HERE/sb_roll_test.sh" "$bb" "$T/$I" "$T/$S" "$pe" "$RG_W/sb-roll"
   v=$(rg_pass "$L" '^sb-roll: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sb-roll "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 25); do
+  for m in $(seq 1 26); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sb-roll.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sb-roll.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done
@@ -2196,7 +2341,7 @@ stage_bootnext() {
   rg_log "$L" python3 -I "$HERE/bootnext_test.py" "$bb" "$T/$S" "$RG_W/bootnext"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item bootnext "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq 1 30); do
+  for m in $(seq 1 32); do
     if grep -a -q "^ok: mutation B$m caught" "$L"; then rg_item bootnext.mut.B$m PASSED "$(grep -a -m1 "^ok: mutation B$m caught" "$L" | cut -c5-150)"
     else rg_item bootnext.mut.B$m FAILED "$(grep -a -m1 "mutation B$m " "$L" || echo 'no line of it')"; fi
   done
@@ -2247,7 +2392,7 @@ stage_systemsmenu() {
   rg_log "$L" $RG_PY "$HERE/systems_menu_test.py" "$T/$S" "$T/$D" "$T/$I" "$bb" "$MN/today" "$T/$TH" "$P" "$RG_W/systems-menu" "$C"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item systems-menu "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in $(seq -f S%g 1 29) U1 U2; do
+  for m in $(seq -f S%g 1 31) U1 U2; do
     if grep -a -q "^ok: mutation $m caught" "$L"; then rg_item systems-menu.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m caught" "$L" | cut -c5-150)"
     else rg_item systems-menu.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
@@ -2294,7 +2439,7 @@ stage_grubpatches() {
   rg_rm "$T"
 }
 
-# (3.0) the page "Protection of this computer" in the settings, and the removal of a key (protection_settings_test.py)
+# (3.0) the page "Protection status" in the settings, and the removal of a key (protection_settings_test.py)
 stage_protectionsettings() {
   local L v m S=$RG_W/protectionsettings T=$RG_W/le-protectionsettings I=packages/sysutils/busybox/scripts/init
   local P=packages/sysutils/hades-secureboot/scripts/hades-sb-renew
@@ -2353,7 +2498,7 @@ stage_protectionlevels() {
   rg_rm $S "$T"
 }
 
-# (3.0) the two kernels for User-Mode Linux that systemstart, ownstart, systemcut and owncut run the init in, of the archive of the
+# (3.0) the two kernels for User-Mode Linux that systemstart, ownstart, systemcut, trial and owncut run the init in, of the archive of the
 # kernel of Generic (uml_kernels.sh); made once for the three stages: their folder, or, with status 1, why not
 uml_of_recipe() {
   local ver sha name tb U=$RG_W/uml
@@ -2438,6 +2583,46 @@ stage_systemcut() {
     else rg_item system-cut.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
   done
   rg_rm "$RG_W/system-cut" "$T" "$O"
+}
+
+# (3.1) a new version on trial, and the one before that comes back
+stage_trial() {
+  local L v m U T=$RG_W/le-trial
+  rg_le_tree "$T" $LAB_TREE
+  if [ ! -d "${REGRESS_LE_BUILD:-}/image/system/usr" ] || ! U=$(uml_of_recipe "$T"); then
+    rg_item trial FAILED "${U:-no system tree of an image in REGRESS_LE_BUILD}"; return 1
+  fi
+  L=$RG_W/logs/trial.log
+  rg_log "$L" python3 -I -B "$HERE/trial_test.py" "$T" "$REGRESS_LE_BUILD" "$U" "$RG_W/trial"
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
+  rg_item trial "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok ' $L) of 15 scenes)"
+  for m in $(sed -n "s/^    ('\(T[0-9]*\)', .*/\1/p" "$HERE/trial_test.py"); do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item trial.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item trial.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/trial" "$T"
+}
+
+# (3.1) the starts of a new version that GRUB counts, where its kernel never gets to its init
+stage_trialgrub() {
+  local L v m bb T=$RG_W/le-trialgrub
+  rg_le_tree "$T" scripts/mkimage packages/sysutils/busybox/scripts packages/tools/grub/theme
+  bb=$(ls "$REGRESS_LE_BUILD"/initramfs/usr/bin/busybox 2> /dev/null)
+  if [ -z "$bb" ] || [ ! -w /dev/kvm ] || [ ! -f /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
+    rg_item trial-grub FAILED "no busybox of the initramfs in REGRESS_LE_BUILD, no KVM or no OVMF on this computer"; return 1
+  fi
+  if ! ( LT=$T; menus_of_mkimage "$RG_W/trial-grub-menus" ) > "$RG_W/logs/trial-grub-menus.log" 2>&1; then
+    rg_item trial-grub FAILED "$(tail -n 1 "$RG_W/logs/trial-grub-menus.log")"; return 1
+  fi
+  L=$RG_W/logs/trial-grub.log
+  rg_log "$L" python3 -I -B "$HERE/trial_grub_test.py" "$T" "$REGRESS_LE_BUILD" "$RG_W/trial-grub-menus/EFI_BOOT_grub.cfg" "$bb" "$RG_W/trial-grub"
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks$' '^FAIL ')
+  rg_item trial-grub "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(sed -n "s/^        ('\(G[0-9]*\)', .*/\1/p" "$HERE/trial_grub_test.py"); do
+    if grep -a -q "^mutation $m caught" "$L"; then rg_item trial-grub.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+    else rg_item trial-grub.mut.$m FAILED "$(grep -a -m1 "^MUTATION $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/trial-grub" "$RG_W/trial-grub-menus" "$T"
 }
 
 # (3.0) the disks of a motherboard in RAID mode, outside the kernel (raid_disks_test.py)
@@ -2582,6 +2767,8 @@ stage_cryptstart() {
 # (3.0) an encrypted storage in a sealed start, on the kernel of an image (crypt_seal_test.py)
 stage_cryptseal() {
   local L v k image=${REGRESS_LE_IMAGE:-} n=0 from
+  local reference=${REGRESS_CRYPT_REFERENCE:-} ref_log=$RG_W/logs/crypt-seal-reference.log
+  local -a controls=()
   [ -n "$image" ] || image=$(ls -t "${REGRESS_LE_BUILD:-}"/../target/*.system 2> /dev/null | head -n 1)
   image=${image%.system}
   if [ ! -f "$image.kernel" ] || [ ! -f "$image.system" ] || [ ! -w /dev/kvm ]; then
@@ -2589,15 +2776,38 @@ stage_cryptseal() {
   fi
   from=$(echo "${REGRESS_CRYPT_FROM:-}" | tr : ' ')
   L=$RG_W/logs/crypt-seal.log
-  rg_log "$L" python3 -I "$HERE/crypt_seal_test.py" "$image.kernel" "$image.system" "$RG_W/crypt-seal" $from
+  if [ -n "$reference" ]; then
+    reference=${reference%.system}
+    if [ ! -f "$reference.kernel" ] || [ ! -f "$reference.system" ]; then
+      rg_item crypt-seal.reference FAILED "missing reference image"; return 1
+    fi
+    controls=(--controls "$L.access")
+  fi
+  rg_log "$L" python3 -I -B "$HERE/crypt_seal_test.py" "${controls[@]}" "$image.kernel" "$image.system" "$RG_W/crypt-seal" $from
   v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL: ')
   rg_item crypt-seal "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' "$L") ok)"
-  [ -n "${REGRESS_CRYPT_KERNELS:-}" ] || rg_item crypt-seal.without NOT-RUN "no kernel without linux-9989 (REGRESS_CRYPT_KERNELS)"
+  if [ -n "$reference" ]; then
+    # Use the reference kernel with its own filesystem and modules. Check
+    # access on both images without ever counting a setup error as evidence.
+    rg_log "$ref_log" python3 -I -B "$HERE/crypt_seal_test.py" --controls "$ref_log.access" \
+      "$reference.kernel" "$reference.system" "$RG_W/crypt-seal-reference"
+    if v=$(python3 -I -B "$HERE/boot_control_check.py" --paired "$L" "$image" "$ref_log" "$reference" 2>&1); then
+      rg_item crypt-seal.reference PASSED "$v"
+    else
+      rg_item crypt-seal.reference FAILED "invalid reference: ${v:0:150}"
+    fi
+    rg_rm "$RG_W/crypt-seal-reference"
+  elif [ -z "${REGRESS_CRYPT_KERNELS:-}" ]; then
+    rg_item crypt-seal.without NOT-RUN "no reference image or control kernel"
+  fi
   for k in $(echo "${REGRESS_CRYPT_KERNELS:-}" | tr : ' '); do
     n=$((n + 1)) L=$RG_W/logs/crypt-seal-$n.log
     rg_log "$L" python3 -I "$HERE/crypt_seal_test.py" "$k" "$image.system" "$RG_W/crypt-seal" $from
-    if grep -a -q '^FAILED: [1-9]' "$L"; then rg_item crypt-seal.${k##*/} PASSED "$(grep -a -m1 '^FAIL: ' "$L" | cut -c1-150)"
-    else rg_item crypt-seal.${k##*/} FAILED "nothing failed with this kernel"; fi
+    if v=$(python3 -I "$HERE/boot_control_check.py" "$RG_W/logs/crypt-seal.log" "$L" 2>&1); then
+      rg_item crypt-seal.${k##*/} PASSED "$v"
+    else
+      rg_item crypt-seal.${k##*/} FAILED "invalid control: ${v:0:150}"
+    fi
   done
   rg_rm "$RG_W/crypt-seal"
 }
@@ -2669,4 +2879,4 @@ stage_cryptplaces() {
   rg_rm "$T"
 }
 
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts pictureask netwait notreturned codecs afternvidia nvidiasleep sleepreport outputstart wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts pictureask netwait notreturned codecs afternvidia nvidiasleep sleepreport outputstart wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin findsettings wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut trial trialgrub owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"

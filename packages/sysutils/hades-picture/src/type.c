@@ -33,6 +33,12 @@
 #define ASCENT 1.07f
 #define DESCENT 0.375f
 
+/* The arrow of a key within a text is drawn here, as the keys of the screens have it and as strong as the letters beside
+ * it: the typeface of the words has none, and the one of another is small and has more room at one side. */
+#define ARROW 0x2192
+#define ARROW_DRAWN 0xffffffffu /* in the place of the number of a glyph */
+#define ARROW_WIDE 0.94f
+
 struct face {
 	void *map;
 	size_t size;
@@ -209,18 +215,13 @@ static uint32_t mix(uint32_t under, uint32_t rgb, float a)
 	return out;
 }
 
-static void draw_glyph(struct canvas *c, struct type *t, hb_font_t *font, uint32_t id, float x, float y, float scale,
-		       uint32_t rgb, float a)
+/* the outline that is in t */
+static void fill(struct canvas *c, struct type *t, uint32_t rgb, float a)
 {
-	struct pen p = { .t = t, .scale = scale };
 	float l = 1e9f, r = -1e9f, top = 1e9f, bottom = -1e9f, *area;
 	int left, up, w, h, i, j;
 	size_t k;
 
-	t->points = 0;
-	p.ox = x;
-	p.oy = y;
-	hb_font_draw_glyph(font, id, t->draw, &p);
 	if (!t->points)
 		return;
 	for (k = 0; k < t->points; k += 2) {
@@ -255,6 +256,41 @@ static void draw_glyph(struct canvas *c, struct type *t, hb_font_t *font, uint32
 		}
 	}
 	free(area);
+}
+
+static void draw_glyph(struct canvas *c, struct type *t, hb_font_t *font, uint32_t id, float x, float y, float scale,
+		       uint32_t rgb, float a)
+{
+	struct pen p = { .t = t, .scale = scale, .ox = x, .oy = y };
+
+	t->points = 0;
+	hb_font_draw_glyph(font, id, t->draw, &p);
+	fill(c, t, rgb, a);
+}
+
+static void stroke(struct pen *p, float ax, float ay, float bx, float by, float thick)
+{
+	float far = hypotf(bx - ax, by - ay), nx = (ay - by) / far * thick / 2, ny = (bx - ax) / far * thick / 2;
+
+	p->x = ax + nx, p->y = ay + ny;
+	add_line(p, bx + nx, by + ny);
+	add_line(p, bx - nx, by - ny);
+	add_line(p, ax - nx, ay - ny);
+	add_line(p, ax + nx, ay + ny);
+}
+
+static void draw_arrow(struct canvas *c, struct type *t, enum weight weight, float x, float y, float px, uint32_t rgb, float a)
+{
+	struct pen p = { .t = t, .scale = px, .ox = x, .oy = y };
+	float thick = weight == LIGHT ? 0.05f : weight == REGULAR ? 0.075f : 0.095f, tip = 0.80f, up = 0.25f, head = 0.23f;
+	/* (the two halves of the head go on for half their thickness, so that their corner is whole) */
+	float on = thick / 2 * 0.7071f;
+
+	t->points = 0;
+	stroke(&p, 0.10f, up, tip, up, thick);
+	stroke(&p, tip - head, up + head, tip + on, up - on, thick);
+	stroke(&p, tip - head, up - head, tip + on, up + on, thick);
+	fill(c, t, rgb, a);
 }
 
 /* ---------------------------------------------------------------- the typefaces */
@@ -493,8 +529,10 @@ static void look_at(struct type *t, struct letters *s, bool rtl)
 			s->script[i] = script;
 		else
 			script = s->script[i];
-		/* (a mark is written by the typeface of its letter, and so is a space) */
+		/* (a mark is written by the typeface of its letter, and so is a space; the arrow, by none) */
 		s->face[i] = i ? s->face[i - 1] : 0;
+		if (s->c[i] == ARROW)
+			continue;
 		if (i && (mark || s->c[i] == ' ') && (s->c[i] == ' ' || has(t, s->face[i], s->c[i])))
 			continue;
 		for (k = 0; k < t->n && !has(t, k, s->c[i]); k++)
@@ -529,12 +567,13 @@ static float shape(struct type *t, struct letters *s, int from, int to, float px
 	info = hb_buffer_get_glyph_infos(t->buffer, &n);
 	pos = hb_buffer_get_glyph_positions(t->buffer, &n);
 	for (i = 0; i < n; i++) {
-		float adv = pos[i].x_advance * scale + (pos[i].x_advance ? tracking * px : 0);
+		bool arrow = s->c[info[i].cluster] == ARROW;
+		float adv = (arrow ? ARROW_WIDE * px : pos[i].x_advance * scale) + (pos[i].x_advance ? tracking * px : 0);
 
 		if (out) {
 			struct glyph *g = &out->g[out->ng++];
 
-			g->id = info[i].codepoint;
+			g->id = arrow ? ARROW_DRAWN : info[i].codepoint;
 			g->face = s->face[from];
 			g->x = pen + pos[i].x_offset * scale;
 			g->y = -pos[i].y_offset * scale;
@@ -735,7 +774,10 @@ void type_draw(struct canvas *c, struct type *t, const struct block *b, float x,
 			const struct glyph *g = &b->g[k];
 			struct face *f = &t->f[g->face];
 
-			draw_glyph(c, t, f->font[b->weight], g->id, left + g->x, base + g->y, b->px / f->upem, rgb, a);
+			if (g->id == ARROW_DRAWN)
+				draw_arrow(c, t, b->weight, left + g->x, base, b->px, rgb, a);
+			else
+				draw_glyph(c, t, f->font[b->weight], g->id, left + g->x, base + g->y, b->px / f->upem, rgb, a);
 		}
 	}
 }

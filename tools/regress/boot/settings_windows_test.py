@@ -7,7 +7,7 @@
 # is there, of its kind; the arrows reach everything that can be chosen and lead back from it (the pages of the wizard with
 # its real class and stand-ins for Kodi); the letters are ones that Kodi makes for any skin, as the Hades skin has them; the
 # pictures are in the recipe or in Kodi itself; no colour goes by a name, which another skin may not have, and none is
-# LibreELEC's blue; and the line of the steps names each page there is, with the one that is shown. And the first page of the
+# LibreELEC's blue; and there is a mark for each step, with the names of this one and the next. And the first page of the
 # wizard has the languages in itself: every one that the add-on has and the image can write, by its own name; choosing one
 # turns the page into it, and a text that it does not have is said in English.
 # usage: settings_windows_test.py <the add-on: its folder with resources/> <LibreELEC tree: the recipe and the skin> <Kodi tree>
@@ -352,6 +352,12 @@ line = ['Language'] + [f'#{STEPS.get(m)}' for m in ('connman', 'system', 'netacc
 tour = (('the language', {1201, 1500}), ('the networks', {1200, 1500, 1501}), ('two choices', {1401, 1402, 1500, 1501}),
         ('two switches', {1406, 1407, 1500, 1501}), ('one switch', {1406, 1500, 1501}), ('one choice', {1401, 1500, 1501}),
         ('the end', {1500, 1501}))
+
+
+def marks():
+    return [w.properties.get(f'step.{n + 1}', '') for n in range(len(line))]
+
+
 for n, (what, want) in enumerate(tour):
     if n:
         # (the language there is leads on, as Next)
@@ -360,15 +366,16 @@ for n, (what, want) in enumerate(tour):
         check('[COLOR FFF7F6F2]root[/COLOR]' in w.kept[1400].text or n == 1, f'the wizard, {what}: a word to type is white in any skin')
     page(what, want)
     steps = w.properties.get('steps', '')
-    check(LIT.sub(r'\1', steps).split(' · ') == line and LIT.findall(steps) == [line[n]], f'the wizard, {what}: the line of the steps, with this one lit ({steps})')
+    check(LIT.sub(r'\1', steps).split('    ') == line[n:n + 2] and LIT.findall(steps) == [line[n]], f'the wizard, {what}: its name lit, and that of the next ({steps})')
+    check(marks() == ['done'] * n + ['now'] + ['next'] * (len(line) - n - 1), f'the wizard, {what}: a mark for each step, with this one lit {marks()}')
 w.onClick(1501)
-check(LIT.findall(w.properties['steps']) == [line[-2]] and LIT.sub(r'\1', w.properties['steps']).split(' · ') == line,
-      f'the wizard, back from the end: the page before it, of the same steps ({w.properties["steps"]})')
+check(LIT.findall(w.properties['steps']) == [line[-2]] and marks() == ['done'] * (len(line) - 2) + ['now', 'next'],
+      f'the wizard, back from the end: the page before it, of the same steps ({w.properties["steps"]}, {marks()})')
 page('back from the end', {1401, 1500, 1501})
 oe.BOOT_STATUS = 'SAFE'
 w.onInit()
 check(1201 not in shown() and state['focus'] == 1500, 'the wizard after Kodi failed: no languages, but Next')
-check(w.properties['steps'] == '' and w.kept[1399].text == '[COLOR FFFF8A7A]#32393[/COLOR]', 'the wizard after Kodi failed: said at the top, without steps')
+check(w.properties['steps'] == '' and marks() == [''] * len(line) and w.kept[1399].text == '[COLOR FFFF8A7A]#32393[/COLOR]', 'the wizard after Kodi failed: said at the top, without steps')
 have = {f[:-3] for f in os.listdir(os.path.join(LIB, 'modules')) if f.endswith('.py') and 'def do_wizard(' in read(LIB, 'modules', f)}
 check(set(STEPS) == have, f'every page of the wizard has its name in that line {sorted(set(STEPS) ^ have)}')
 

@@ -123,8 +123,8 @@ DISKS = {
     FILMS: {'model': 'ST2000DM008-2FR102', 'serial': 'ZFL3K9QX', 'size': 2000398934016, 'dark': 0, 'systems': [], 'link': 'inside',
             'parts': [[1, 2000 * GB, 'Films']], 'refused': None, 'state': 'full', 'why': [35138, '11 GB']},
 }
-EMPTY, WESTERN, SEAGATE, SAMSUNG, CRUCIAL = ('KIOXIA-EXCERIA SATA SSD  ·  480 GB', 'WDC WD10EZEX-08WN4A0  ·  1 TB', 'ST2000DM008-2FR102  ·  2 TB',
-                                             'Samsung SSD 980 PRO 2TB  ·  2 TB', 'Crucial CT1000MX500SSD1  ·  1 TB')
+EMPTY, WESTERN, SEAGATE, SAMSUNG, CRUCIAL = ('KIOXIA-EXCERIA SATA SSD    480 GB', 'WDC WD10EZEX-08WN4A0    1 TB', 'ST2000DM008-2FR102    2 TB',
+                                             'Samsung SSD 980 PRO 2TB    2 TB', 'Crucial CT1000MX500SSD1    1 TB')
 
 
 def shown_of(path, t):
@@ -766,7 +766,7 @@ def ways(case):
 def lists(case, names=None, **k):
     '''the lists of disks, each in its three forms: drawn, in a window in the language of the person, and in one in English.
     names: only these of them'''
-    HGST = 'HGST HUH721212AL4200  ·  12 TB'
+    HGST = 'HGST HUH721212AL4200    12 TB'
     TITLES = {USB: EMPTY, LOCKED: WESTERN, FILMS: SEAGATE, NVME: SAMSUNG, SATA: CRUCIAL, BIG: HGST}
     back = 'back'
     left = {**DISKS, USB: {**DISKS[USB], 'dark': 1}}
@@ -822,7 +822,7 @@ def lists(case, names=None, **k):
                 check(case, f'{how}: their order', seen == (want[:len(seen)] if marked == back else want[:len(seen) - 1] + want[-1:]) and len(seen) > min(3, len(want) - 1) and
                       (['more', 'down'] in s.lines) == (len(seen) < len(want)) and ['more', 'up'] not in s.lines, (want, s.text()))
                 check(case, f'{how}: which one is chosen', s.chosen == (t[35010] if marked == back else TITLES[marked]), s.chosen)
-                check(case, f'{how}: the systems are said as a warning, and nothing else is', {x: y.split('  ·  ')[0] for x, y in s.warned().items()} ==
+                check(case, f'{how}: the systems are said as a warning, and nothing else is', {x: y.split('    ')[0] for x, y in s.warned().items()} ==
                       {TITLES[x]: (t[35019] if len(disks[x]['parts']) > 1 else t[35020]).replace('{0}', ', '.join(disks[x]['systems'])).replace('{1}', str(len(disks[x]['parts'])))
                        for x in systems if TITLES[x] in seen}, s.warned())
                 check(case, f'{how}: what is not known is said', all(t[35023] in dict((r, x) for r, _, x in got)[y if y in unknown else TITLES[y]]
@@ -893,7 +893,7 @@ def lists(case, names=None, **k):
         w = World(f'{case}-left-over', case, offered=(USB,), disks=left, **k).start()
         try:
             s = go(case, 'what is left on a disk without partitions', w, [35000, 35011, 35038, 35000], 35001, EMPTY, 35010)
-            check(case, '... is said in the list and in the question', all(w.t[35018] + '  ·  ' + w.t[35024] in x.text() for x in s[1:3]), s[1].text())
+            check(case, '... is said in the list and in the question', all(w.t[35018] + '    ' + w.t[35024] in x.text() for x in s[1:3]), s[1].text())
         except (AssertionError, IndexError, AttributeError) as e:
             check(case, 'what is left on a disk without partitions', False, f'{type(e).__name__}: {e}')
         finally:
@@ -994,7 +994,9 @@ def windows(case, **k):
 
     # the language of the person, which the console can write
     w, out = run('spanish', 'es_es', False, 'well', [(0, '1'), (0, NVME), (0, 'yes'), (0, 'yes'), (0, 'restart')])
-    t = SPANISH
+    # (the console has no accented capital U: it is written without the accent, and not in English for that)
+    check(case, 'a title of these has a letter that the console lacks', '\u00da' in SPANISH[35046])
+    t = {n: x.replace('\u00da', 'U') for n, x in SPANISH.items()}
     check(case, 'the windows are in the language of the person', [x.title for x in out if '--menu' in x.args] == [t[35000], t[35011], t[35037].replace('{0}', 'Windows'), t[35046], t[35058]] and
           w.ran()[-1] == 'reboot', [x.title for x in out])
     q = out[3].args if len(out) > 3 else []
@@ -1012,7 +1014,7 @@ def windows(case, **k):
         for n, (d, more) in enumerate(((USB, t[35018]), (LOCKED, t[35023]), (FILMS, None), (NVME, t[35019].replace('{0}', 'Windows').replace('{1}', '4')),
                                        (SATA, t[35019].replace('{0}', 'Ubuntu').replace('{1}', '2'))), 1):
             has = ' '.join([rows[d]] + [' '.join(x.split('\n')) for x in re.split(r'\n(?=\d+\. )', text) if x.startswith(f'{n}. ')])
-            check(case, f'... all of the disk {n} is in the list, on {name}', all(x.replace('  ·  ', ', ') in has for x in [*shown_of(d, t), *([more] if more else [])]) and
+            check(case, f'... all of the disk {n} is in the list, on {name}', all(x.replace('    ', ', ') in has for x in [*shown_of(d, t), *([more] if more else [])]) and
                   (rows[d].startswith(f'{n}. ') or f'\n{n}. ' not in text), (rows[d], text))
         check(case, f'... and there is room for all of it, on {name}', high <= lines - 1 and wide <= cols - 3 and text.count('\n') + 1 + listed + 6 <= high and
               max(map(len, rows.values())) <= wide - 11 and max(map(len, text.split('\n'))) <= wide - 8, (high, wide, listed, rows, text))
@@ -1023,6 +1025,14 @@ def windows(case, **k):
           out[4].title == 'Confirmation before installing', [x.title for x in out])
     w, out = run('spanish-esc', 'es_es', False, 'well', [(255, ''), (0, '1'), (255, ''), (0, '7')])
     check(case, '... Esc on the first one asks again, and goes back from the next', [x.title for x in out] == [t[35000], t[35000], t[35011], t[35000]], [x.title for x in out])
+    # (every text of the installer, in the languages that lack no more than a capital with its accent, or have quotation marks)
+    plain = {'__name__': 'plain'}
+    exec(re.search(r'^PLAIN = .*?\n(?=def text_again|def console)', k.get('screen', SCREEN), re.S | re.M).group(0), plain)
+    for lang in ('af_za', 'de_de', 'es_ar', 'es_es', 'es_mx', 'eu_es', 'fi_fi', 'fr_ca', 'fr_fr', 'it_it', 'sq_al', 'sv_se'):
+        with open(os.path.join(KIT, 'texts', lang), encoding='utf-8') as f:
+            own = [x.rstrip('\n').partition(' ')[2] for x in f if x.startswith(('350', '351', '34720 '))]
+        lost = [x for x in own if not plain['writable'](x)]
+        check(case, f'the console writes the installer in {lang}', len(own) > 100 and not lost, lost[:3])
     # (Russian letters for all of it, and a Dutch that lacks one text)
     kit = os.path.join(WORK, f'{case}-kit'.replace(' ', '-'))
     os.makedirs(kit + '/texts', exist_ok=True)
@@ -1310,6 +1320,8 @@ MUTANTS = {
                                        '  hades_q option yes warn 35050\n  hades_q option no left 35048\n  hades_q optionline 35049\n')),
     'any-answer': (windows, 'screen', ("        if run.returncode == 0:\n            return next((r for r in q.all if r.answer == said), None)\n",
                                        "        if run.returncode == 0:\n            return next((r for r in q.all if r.answer == said), q.all[-1])\n")),
+    'capital': (windows, 'screen', ("        text.translate(PLAIN).encode('cp437')\n", "        text.encode('cp437')\n")),
+    'letter-lost': (windows, 'screen', ("*(x.translate(PLAIN) for x in args)", "*args")),
     'cut': (windows, 'screen', ("            above += wrap(f'{i}. ' + ', '.join(lines[n:]), wide - 8)\n", "")),
     'sign': (whole, 'installer', ('  hades_q option yes warn 35050\n', '  hades_q option yes check 35050\n')),
     'order': (partial(lists, names=('every kind of disk', 'beside another system')), 'installer', ('  HADES_ORDER=$(echo $empty $data $system)\n', '  HADES_ORDER=$(echo "$@")\n')),

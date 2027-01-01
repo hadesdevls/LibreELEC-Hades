@@ -121,40 +121,42 @@ TEXTS = {
     34811: 'Type the recovery key that you wrote down. The encryption starts only then: until it is right, nothing changes.',
     34812: 'The storage is encrypted',
     34813: 'Type its recovery key to open it on this computer.',
-    34814: 'This computer opened it by itself before. Something that its TPM looks at has changed since (an update of its '
-           'firmware or of its lists, another Secure Boot key, another board), so the recovery key is asked for once.',
+    34814: 'This computer used to open it automatically. Something that its TPM checks has changed since (an update of '
+           'its firmware or of its lists, another Secure Boot key, another board), so the recovery key is asked for '
+           'once.',
     34815: 'Type the PIN of the storage.',
     34816: 'Type the digits, or choose each one with up and down and go on with right. OK at the end.',
-    34817: 'That group is not as you wrote it down. Type it again.',
+    34817: 'That group is not correct. Type it again.',
     34818: 'That is not the recovery key of this storage.',
     34819: 'That is not the PIN.',
     34820: 'Back or Esc: start without your settings and files. Nothing is lost, and the next start asks again.',
     34821: 'If nobody types anything in %d seconds, the computer turns off.',
     34822: 'If nobody types anything in %d seconds, nothing changes.',
     34823: 'Encrypting the storage',
-    34824: 'Taking the encryption off the storage',
-    34825: 'If the power goes, or you turn the computer off, it goes on from there.',
+    34824: 'Removing the encryption from the storage',
+    34825: 'If the power is cut, or you turn the computer off, it continues from there.',
     34826: 'OK or Enter: use LibreELEC Hades now. The rest is done in the next starts.',
     34827: 'Making room',
     34828: 'Converting',
     34829: 'Cleaning up',
-    34830: 'Take the encryption off? From then on, whoever has the drive can read what is in the storage.',
-    34831: 'Open it by itself on this computer from now on?',
+    34830: 'Remove the encryption? From then on, whoever has the drive can read what is in the storage.',
+    34831: 'Open it automatically on this computer from now on?',
     34841: 'Open it on this computer with a PIN from now on?',
     34832: 'OK or Enter: yes. Back or Esc: no, it asks at every start.',
     34833: 'Choose a PIN of 10 digits or more, which nobody can guess.',
     34834: 'Type the PIN again.',
     34835: 'They are not the same. Choose the PIN again.',
     34836: 'New recovery key',
-    34837: 'Type the new recovery key that you wrote down. The one of before opens the storage until then, and no longer after.',
+    34837: 'Type the new recovery key that you wrote down. The previous one opens the storage until then, and stops '
+           'working after that.',
     34838: 'It asks for the recovery key because the encryption was cut short before this computer could keep it.',
     34839: 'That PIN is one of the first that anybody tries. Choose another.',
-    34840: 'The next try is in %d seconds.',
+    34840: 'You can try again in %d seconds.',
     34842: 'The storage could not be opened',
     34844: 'Nothing in it was changed or deleted. This start goes on without your settings and files, and the next one tries '
            'again. What happened is in the diagnostics.',
-    34843: 'OK or Enter: go on.',
-    34847: 'OK or Enter: yes, take it off. Back or Esc: no, it stays encrypted.',
+    34843: 'OK or Enter: continue.',
+    34847: 'OK or Enter: yes, remove it. Back or Esc: no, it stays encrypted.',
 }
 
 
@@ -353,6 +355,34 @@ def flash_put(path, data):
         os.fsync(folder)
     finally:
         os.close(folder)
+
+
+def flash_record(data):
+    """Commit the name and size on FAT before writing the temporary record.
+
+    A repair after a power cut can turn an unnamed allocation into a
+    recovered file. Such files belong to the user. A sweep of free space
+    cannot clean them. Allocate only zeros until the directory and the
+    file are durable. Keep that same name and allocation until flash_drop.
+    An incomplete record is optional. Recovery can still ask the user.
+    """
+    with open(RECORD, 'x+b') as f:
+        f.write(bytes(len(data)))
+        f.flush()
+        os.fsync(f.fileno())
+        folder = os.open(FLASH, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+        f.seek(0)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        f.seek(0)
+        if f.read() != data:
+            raise Failed('the temporary record could not be read back from the boot partition')
 
 
 def flash_drop(*paths):
@@ -1834,7 +1864,7 @@ def done(s, r):
             # new one of that leaves free, and open the storage on this computer without the PIN that was chosen)
             try:
                 with flash_open():
-                    flash_put(RECORD, record.encode())
+                    flash_record(record.encode())
             except (Failed, OSError) as e:
                 log(f'after a cut the recovery key would be asked for again: {e}')
         s.encrypt()

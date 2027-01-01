@@ -141,7 +141,7 @@ system.CHECK_CLIPS = clips
 del oe.dictModules['system']
 check(of_the_service() == ['window'], 'the add-on not ready yet: the window, as ever')
 oe.dictModules['system'] = system
-oe.winOeMain = object()
+oe.winOeMain = types.SimpleNamespace(visible=False)
 check(of_the_service() == [], 'the window open already: nothing on top of it')
 oe.winOeMain = None
 

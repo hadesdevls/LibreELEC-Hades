@@ -273,6 +273,11 @@ int scene_read(struct studio *s, const char *text, const char *display, struct s
 		} else if (!strcmp(f[0], "typed") && card && n > 1) {
 			card->typed = atoi(f[1]);
 			card->right = n > 2 ? atoi(f[2]) : card->typed;
+		} else if (!strcmp(f[0], "tick") && card && n > 2) {
+			card->ticked = !strcmp(f[1], "on");
+			field_text(s, out, f + 2, n - 2, card->tick, sizeof(card->tick));
+		} else if (!strcmp(f[0], "ticknote") && card && n > 1) {
+			field_text(s, out, f + 1, n - 1, card->note, sizeof(card->note));
 		} else if (f[0][0]) {
 			snprintf(err, errlen, "not a line of a scene: %.60s", f[0]);
 			free(all);
@@ -373,6 +378,8 @@ static float side(const struct desk *d, float x, float w, float within, float at
 #define PAD 34.0f
 #define ICON 52.0f
 #define KEY 54.0f
+#define BOX 36.0f /* the box that is ticked, and the room at its side */
+#define BOXED (BOX + 16)
 #define BAR 22.0f
 #define LEGEND 24.0f
 #define MORE 30.0f
@@ -499,11 +506,12 @@ static float above(const struct scene_card *k, int i)
 static float card_draw(struct desk *d, const struct scene_card *k, float x, float y, float w, bool hug, bool draw)
 {
 	float code = 264, lead = k->code ? code + 30 : k->icon[0] ? ICON + 28 : 0, tw = w - 2 * PAD - lead, h = 0, th[S_LINES + 1];
+	float says = 0, means = 0; /* how high the words of the box are, and those of what it means */
 	uint32_t strong = k->on ? C_ON_FOCUS : C_TEXT, soft = k->on ? C_ON_SOFT : C_SOFT, warning = k->on ? C_ON_WARNING : C_WARNING;
 	float tx, all, most = 0, is, *said;
 	int i, per = (int)((tw + 12) / (KEY + 12));
 
-	hug = hug && !k->code && !k->nkeys && !k->bars;
+	hug = hug && !k->code && !k->nkeys && !k->bars && !k->tick[0];
 	said = hug ? &is : NULL;
 
 	if (k->more) {
@@ -533,6 +541,11 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 	}
 	if (k->nkeys)
 		h += 18 + ceilf((float)k->nkeys / per) * (KEY + 12) - 12;
+	if (k->tick[0]) {
+		says = words(d, k->tick, 26, REGULAR, 1.30f, 0, 0, tw - BOXED, 3, AT_START, 0, false);
+		means = k->note[0] ? 6 + words(d, k->note, 23, REGULAR, 1.30f, 0, 0, tw - BOXED, 5, AT_START, 0, false) : 0;
+		h += 22 + fmaxf(BOX, says) + means;
+	}
 	if (k->bars)
 		h += 16 + bar_draw(d, k, 0, 0, tw, 0, false);
 	all = fmaxf(h, k->code ? code : ICON) + 2 * (k->code ? 26 : PAD - 6);
@@ -586,6 +599,20 @@ static float card_draw(struct desk *d, const struct scene_card *k, float x, floa
 			paint_icon(d->c, name, (kx + 11) * d->k, (ky + 11) * d->k, (KEY - 22) * d->k, typed || k->on ? C_ON_FOCUS : C_TEXT, 1);
 		else
 			words(d, "OK", 24, MEDIUM, 1, kx, ky + (KEY - 24) / 2, KEY, 1, AT_CENTER, typed || k->on ? C_ON_FOCUS : C_TEXT, true);
+	}
+	if (k->tick[0]) {
+		float high = fmaxf(BOX, says), bx = side(d, 0, BOX, tw, tx);
+
+		y += k->nkeys ? ceilf((float)k->nkeys / per) * (KEY + 12) - 12 + 22 : 4;
+		paint_plate(d->c, bx * d->k, (y + (high - BOX) / 2) * d->k, BOX * d->k, BOX * d->k, 11 * d->k,
+			    k->ticked ? C_WARM : k->on ? 0xdedcd5 : 0x24262d, 1, 0, 0);
+		if (k->ticked)
+			paint_icon(d->c, "tick", (bx + 5) * d->k, (y + (high - BOX) / 2 + 5) * d->k, (BOX - 10) * d->k, C_ON_FOCUS, 1);
+		words(d, k->tick, 26, REGULAR, 1.30f, side(d, BOXED, tw - BOXED, tw, tx), y + (high - says) / 2, tw - BOXED, 3, AT_START,
+		      k->ticked ? strong : soft, true);
+		if (k->note[0])
+			words(d, k->note, 23, REGULAR, 1.30f, side(d, BOXED, tw - BOXED, tw, tx), y + high + 6, tw - BOXED, 5, AT_START,
+			      k->ticked ? warning : soft, true);
 	}
 	return all;
 }

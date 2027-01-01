@@ -94,13 +94,13 @@ cp "$VERITY" "$W/bin/hades-verity" || exit 1
 R=$W/root
 FN=$W/functions.sh
 FNS="hades_confirm_flash hades_with_efivars hades_decision hades_flash_open hades_decision_keep hades_decision_lines
-  hades_decision_drop hades_protection hades_protection_set hades_protection_keep hades_off hades_unsealed_always hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_films_partition hades_films_is hades_partuuid hades_disk_of_part hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
+  hades_decision_drop hades_protection hades_protection_set hades_protection_keep hades_off hades_entry_allowed hades_unsealed_always hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_films_partition hades_films_is hades_partuuid hades_disk_of_part hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
 
 # the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
 extract() {
   local fn
   {
-    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_EFIVARS|HADES_UNSEALED_TEXT|HADES_UNSEALED_IS|HADES_UNSEALED_OLD|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT|HADES_PROTECTION_READ|HADES_PROTECTION_OLD|HADES_FILMS_NAME|HADES_BOOT_SYS|HADES_LEVEL|HADES_NOTICES|HADES_ASK)=' "$1"
+    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_EFIVARS|HADES_UNSEALED_TEXT|HADES_UNSEALED_IS|HADES_UNSEALED_OLD|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT|HADES_PROTECTION_READ|HADES_PROTECTION_OLD|HADES_FILMS_NAME|HADES_BOOT_SYS|HADES_LEVEL|HADES_NOTICES|HADES_ENTRY|HADES_ASK)=' "$1"
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
@@ -148,8 +148,10 @@ hades_system() {
   esac
   return \$(cat \$R/system-rc 2>/dev/null || echo 0)
 }
+hades_protection_say() { echo said >> \$R/orders; }
 hades_confirm() {
   echo "\$*" >> \$R/asked
+  HADES_CONFIRM_KEEP=\$(cat \$R/confirm-keep 2>/dev/null)
   return \$(cat \$R/confirm-rc 2>/dev/null || echo 1)
 }
 hades_drive_setup() { HADES_DRIVE_SB=\$(cat \$R/secureboot 2>/dev/null || echo no); }
@@ -453,6 +455,30 @@ checks() { # the checks, on the init $1
   check "off 7 with Secure Boot, one that is not signed: not in force, kept to be asked about" "parts yes no seal=1 off=1 old=level none" "$(prot)"
   setup; echo yes > "$R/secureboot"; choose 'notices off' 'ask on'
   check "off 8 ... what raises the protection is, what lowers it waits" "parts yes yes seal=1 off=1 old=notices off ask on" "$(prot)"
+  # the entry that shows the internal disks, chosen by hand
+  entry() { # twice in one start: what each says, and what is in force after; what was asked; what is kept
+    start 'hades_entry_allowed; r=$?; hades_entry_allowed; echo "entry=$r $? $HADES_ENTRY"'
+    echo "$(out entry=) $(asked) kept=$("$VERITY" get "$R/flash" hades-protection 2>/dev/null | tr '\n' ' ')"
+  }
+  y='internal   yes'
+  setup; echo 0 > "$R/confirm-rc"
+  check "entry 1 a yes: this time, and the next one asks again" "entry=0 0 yes $y|$y kept=" "$(entry)"
+  echo yes > "$R/confirm-keep"
+  check "entry 2 ... with the box ticked: kept, and not asked again" "entry=0 0 no $y kept=entry off " "$(entry)"
+  check "entry 2 ... what the settings read is said again" said "$(cat "$R/orders")"
+  check "entry 3 the next start: nothing asked, and said so" "entry=0 0 no none kept=entry off " "$(entry)"
+  check "entry 3 ... in the kernel log" "not asked: internal; as chosen at the computer (hades-protection)" "$(tail -n 1 "$R/kmsg")"
+  setup; echo 1 > "$R/confirm-rc"
+  check "entry 4 a no" "entry=1 1 yes $y|$y kept=" "$(entry)"
+  setup; choose 'ask on'; echo 0 > "$R/confirm-rc"; echo yes > "$R/confirm-keep"
+  check "entry 5 what else was chosen stays" "entry=0 0 no $y kept=ask on entry off " "$(entry)"
+  setup; echo 0 > "$R/confirm-rc"; echo yes > "$R/confirm-keep"; : > "$R/mount-fails"
+  echo "/dev/sda1 $R/flash vfat ro,noatime 0 0" > "$R/proc/mounts"
+  check "entry 6 the boot partition cannot be written: allowed, and asked again" "entry=0 0 yes $y|$y kept=" "$(entry)"
+  setup; choose 'level none'
+  check "entry 7 every protection off: nothing asked" "entry=0 0 no none kept=level none " "$(entry)"
+  setup; echo yes > "$R/secureboot"; choose 'ask on' 'entry off'; echo 0 > "$R/confirm-rc"
+  check "entry 8 with Secure Boot, one that is not signed: asked" "entry=0 0 yes $y|$y kept=ask on entry off " "$(entry)"
   # every question that the init has, asked by its own hades_confirm; the program of the questions says no
   for fn in hades_confirm hades_confirm_wrong hades_confirm_count hades_confirm_lang; do
     awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$init"
@@ -814,6 +840,11 @@ M73|s/^  \[ "\$HADES_LEVEL" = none \]$/  false/
 M74|s/^  if hades_off \&\& \[ "\$1" != clean \]; then$/  if false; then/
 M75|/^hades_protection() {$/,/^}$/s/^  \[ \$rc != 4 \] || \[ "\$HADES_DRIVE_SB" != yes \] || rc=3$/  :/
 M76|s/^      hades_protection_set "\$(echo "\$t" | grep -x 'ask on')"$/      hades_protection_set "$t"/
+M85|s/^  if echo "\$1" | grep -qx 'entry off'; then HADES_ENTRY=no; fi$/  :/
+M86|s/^  \[ "\$HADES_CONFIRM_KEEP" = yes \] || return 0$/  :/
+M87|s/^    \[ "\$HADES_ENTRY" != no \] || t="\${t:+\$t$/    [ "$HADES_ENTRY" = no ] || t="${t:+$t/
+M88|s/^    HADES_LEVEL=none HADES_NOTICES=no HADES_ENTRY=no$/    HADES_LEVEL=none HADES_NOTICES=no/
+M89|/^hades_entry_allowed() {$/,/^}$/s/^    HADES_ENTRY=yes$/    :/
 M77|/^hades_protection() {$/,/^}$/s/^      HADES_ASK=yes$/      :/
 M78|s/^  if hades_off \&\& \[ "\$1" != clean \]; then$/  if hades_off; then/
 M79|/^hades_unsealed_always() {$/,/^}$/s/^      HADES_UNSEALED_IS=yes$/      :/

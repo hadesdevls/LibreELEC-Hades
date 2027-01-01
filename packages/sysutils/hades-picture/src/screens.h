@@ -30,6 +30,7 @@
  *                                 them, and what it is, under the bar
  *   more <up|down>                in the place of a card: there are more of them above, or below
  *   code                          the card shows the code of the help (help.qr) in the place of its icon
+ *   tick <on|off> <text>         a box under the keys, ticked or not, with its words; ticknote <text>: what it means
  *   keys <U|D|L|R|ok ...>         the card shows these keys; typed <n> [<m>]: how many keys were pressed already, and
  *                                 how many of them, from the first, are these (all of them, when it is not said)
  *   on <display>                  what comes after it is the scene of that display alone (card0-HDMI-A-1), in place of the
@@ -80,6 +81,8 @@ struct scene_card {
 	int lines;
 	char keys[S_KEYS]; /* U D L R, k for ok */
 	int nkeys, typed, right; /* the keys pressed, and how many of them, from the first, are the ones shown */
+	char tick[S_TEXT], note[S_TEXT]; /* what the box under the keys says, and what it means */
+	bool ticked;
 	struct { char kind; float share; char text[120]; } bar[S_BARS]; /* kind: k f o (kept, free, ours) */
 	int bars;
 	char more; /* u d: no card, but the sign that there are more above, or below */

@@ -160,7 +160,8 @@ echo "wlan0: power saving $c"; echo "set $c 1"
 reset(); c.load_values()
 check('hidden' not in setting() and setting()['value'] == '0', '2 no choice: shown, off')
 os.makedirs(os.path.dirname(CHOICE), exist_ok=True)
-for text, want in (('on\r\n', '1'), (' on \n', '1'), ('ON\n', '0'), ('\non\n', '0'), ('off\n', '0')):
+for text, want in (('on\r\n', '1'), (' on \n', '1'), ('ON\n', '0'), ('\non\n', '0'), ('off\n', '0'),
+                   ('o\rn\n', '1'), ('on\roff\n', '0'), ('on\noff\n', '1'), ('\ron', '1')):
     open(CHOICE, 'w', newline='').write(text)
     c.load_values()
     check(setting()['value'] == want, f'3 the choice {text!r}: {"on" if want == "1" else "off"}')

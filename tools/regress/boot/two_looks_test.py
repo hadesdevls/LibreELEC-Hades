@@ -4,7 +4,8 @@
 # Hades (3.0): the two looks, Estuary and Hades, that the LibreELEC settings add-on shows side by side once
 # (hades_skin.py, LibreELEC-settings-9926), with stand-ins for Kodi (xbmc, xbmcgui), for oe and for log: asked once, only
 # while Kodi rests on its home screen with Estuary, and after the wizard without waiting for the remote to rest; Estuary
-# stays with anything but the card of Hades; a video that begins takes it away and it is asked again another day. Also
+# stays with anything but the card of Hades; a video that begins takes it away and it is asked again another day; (3.1)
+# with Hades in place and kept, its window to choose the colour opens, once and over nothing else (9964). Also
 # its window (Estuary selected, each picture there) and its strings in every language of the add-on.
 # usage: two_looks_test.py <the add-on: its folder with resources/> [<folder with the pictures of the recipe>]
 import json
@@ -110,6 +111,8 @@ class Monitor:
         state['waited'] = state.get('waited', 0) + 1
         for what in state.pop('then', {}).items():
             state.update([what])
+        if state.get('seconds'):  # (what there is on the screen, second by second)
+            state.update(state['seconds'].pop(0))
         return state['abort']
 
 
@@ -125,6 +128,7 @@ xbmc.getGlobalIdleTime = lambda: state['idle']
 xbmc.getCondVisibility = lambda c: {'System.ScreenSaverActive': state['screensaver'],
                                     'System.AddonIsEnabled(skin.hades)': state['hades']}[c]
 xbmc.executeJSONRPC = lambda text: calls.append(json.loads(text)) or '{}'
+xbmc.executebuiltin = lambda text, wait=False: calls.append(text)
 xbmcgui = types.ModuleType('xbmcgui')
 xbmcgui.WindowXMLDialog = WindowXMLDialog
 xbmcgui.getCurrentWindowId = lambda: state['window']
@@ -225,5 +229,23 @@ check('threading.Thread(target=first_start).start()' in svc and
 check(re.search(r'def proposals\(\):\n(?:    #.*\n)*    if is_clean\(\):\n        return\n    put_language\(\)\n    propose_skin\(\)\n', svc) is not None and
       re.search(r'def propose_skin\(\):\n(?:    #.*\n)*    try:\n        import hades_skin\n        hades_skin\.propose\(\)\n'
                 r'    except Exception', svc) is not None, '8: the first of the questions of each minute')
+# 9. (3.1) the colour of Hades: with the look in place, and kept
+ASK, KEEP, KEPT = 'ActivateWindow(1125)', {'skin': 'skin.hades', 'dialog': 10100}, {'dialog': 9999}
+for what, seconds, asked, waits in (
+        ('it takes a while, and is kept', [{}, {}, KEEP, {}, {}, KEPT, {}], True, 7),
+        ('the question comes a second after the look', [{'skin': 'skin.hades'}, {'dialog': 10100}, {}, KEPT, {}], True, 5),
+        ('Estuary came back', [KEEP, {}, {'skin': 'skin.estuary', **KEPT}, {}], False, 3),
+        ('a video began', [KEEP, {'playing': True, **KEPT}, {}], False, 2),
+        ('Kodi stops', [KEEP, {'abort': True, **KEPT}, {}], False, 2),
+        ('somebody went elsewhere, and is back', [KEEP, {'window': 10025, **KEPT}, {}, {'window': 10000}, {}], True, 5),
+        ('the look never came', [], False, 60)):
+    fresh(answer=102, seconds=[dict(s) for s in seconds])
+    r = hs.propose()
+    check(r == 'skin.hades' and calls.count(ASK) == asked and state.get('waited') == waits and
+          (not asked or calls.index(ASK) > calls.index(SET)), f"9: the colour: {what}: {'asked' if asked else 'not asked'} ({state.get('waited')})")
+for answer in (None, 101):
+    fresh(answer=answer, seconds=[{'skin': 'skin.hades'}])
+    hs.propose()
+    check(ASK not in calls and 'waited' not in state, '9: the colour: not with Estuary')
 print('ALL PASSED' if not fails else f'FAILED ({fails})')
 sys.exit(1 if fails else 0)

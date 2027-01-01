@@ -17,6 +17,15 @@ PKG_DEPENDS_UNPACK="harfbuzz kodi LibreELEC-settings"
 PKG_LONGDESC="The picture of the start of LibreELEC Hades on every display at its own size and in its middle, drawn again once the graphics driver has its frame buffer (the one of the firmware is gone then), and the screens before the interface: an update and how far it is, the first start of a drive, the questions at the computer, the notices of the start of Kodi. Where displays of different sizes are on, each gets a picture of its own size through DRM, in the mode it has (an atomic commit that may not change a mode), and the program lets go of the displays before Kodi starts, its pictures staying until Kodi shows its own; else the picture goes into the console's frame buffer, as ply-image draws it."
 PKG_TOOLCHAIN="manual"
 
+# Track only the files that win the project's splash lookup. A change
+# of directory also changes the file names in the build stamp.
+configure_package() {
+  local FOUND_PATH
+  if find_file_path "splash/splash-*.png"; then
+    PKG_NEED_UNPACK+=" ${FOUND_PATH}"
+  fi
+}
+
 # Where the code that a screen shows for a phone leads: the guide of those screens (docs/screens.md)
 HADES_HELP_ADDRESS="https://github.com/hadesdevls/LibreELEC-Hades/blob/main/docs/screens.md"
 

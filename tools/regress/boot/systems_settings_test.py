@@ -43,7 +43,7 @@ def po_entries(path):
     return out
 
 
-QUESTION, IDS = range(34700, 34703), range(34703, 34715)
+QUESTION, IDS = range(34700, 34703), (*range(34703, 34715), 35202)
 mutant = os.environ.get('SYSTEMS_SETTINGS_MUTANT') == '1'
 folders = {re.search(r'resource\.language\.([^/]+)/', p).group(1): p
            for p in glob.glob(os.path.join(ADDON, 'resources', 'language', '*', 'strings.po')) if not mutant or '.en_gb/' in p}
@@ -63,7 +63,7 @@ if not mutant:
             elif lang != 'en_gb' and any(e[0][0].count(x) != e[0][1].count(x) for x in ('%s', '%', '[CR]')):
                 wrong.append(f'{lang} {n}: %s, [CR]')
     check(langs >= 72 and screen >= 20 and not wrong,
-          f'the strings, once each, translated with the same %s: 34703 to 34714 in {langs} languages, 34700 to 34702 in the '
+          f'the strings, once each, translated with the same %s: 34703 to 34714 and 35202 in {langs} languages, 34700 to 34702 in the '
           f'{screen} of the screen of the init ({", ".join(wrong[:4])})')
 
 
@@ -111,7 +111,7 @@ d = defaults.system
 check(d.get('SYSTEMS_START') == '/dev/.hades_systems' and d.get('NEXT_START') == '/run/hades-bootnext' and
       '>/dev/.hades_systems\n' in init and all(f'echo "{x}=' in init for x in ('menu', 'text')),
       'the add-on reads what the init says of the menu, and hades-bootnext of the firmware')
-check(r's/^on default=\(hades\|windows\|[0-9a-f]\{64\}\) systems=[0-9a-z,]*$/' in init and
+check(r's/^on default=\(hades\|ask\|windows\|[0-9a-f]\{64\}\) systems=[0-9a-z,]*$/' in init and
       'local f=$HADES_REQ/systems' in init and 'local f=$HADES_REQ/menutext' in init and '[ "$line" = off ]' in init,
       'the init takes the requests "systems" and "menutext"')
 RESULTS = ('systems on: done', 'systems on: not allowed', 'systems on: failed', 'systems off: done', 'systems off: failed',
@@ -222,7 +222,7 @@ try:
     calls = do(lambda: s.set_systems_menu(Item('1')))
     check(req() == f'on default={STEAM} systems={STEAM},windows,{FEDORA}\n' and
           calls == [('ok', ASKED), ('textviewer', english[34710])], 'SteamOS starts first today: it is the one by itself; how to put this one first')
-    put(s.PROTECTION, 'level=none seal=off notices=off ask=off\n')
+    put(s.PROTECTION, 'level=none seal=off notices=off ask=off entry=off\n')
     start()
     calls = do(lambda: s.set_systems_menu(Item('1')))
     check(req() and calls == [('notify', NEXT)], f'with every protection off, nobody is asked ({calls})')
@@ -235,12 +235,25 @@ try:
 
     # ---- which one, and which ones
     calls = do(s.choose_systems_default)
-    check(calls == [('select', ['Windows', 'SteamOS', 'LibreELEC Hades'], 1)] and req() is None, 'if nobody chooses: closed, nothing changes')
+    check(calls == [('select', ['Windows', 'SteamOS', 'LibreELEC Hades', english[35202]], 1)] and req() is None, 'if nobody chooses: closed, nothing changes')
     calls = do(s.choose_systems_default, 2)
     check(req() == f'on default=hades systems=windows,{STEAM}\n' and calls[1:] == [('notify', NEXT)] and
           st['systems_default']['name'].endswith(': LibreELEC Hades'), 'LibreELEC Hades: from the next start, nobody is asked')
     calls = do(s.choose_systems_default, 1)
     check(req() is None and calls[1:] == [('notify', BACK)], 'the one of now again: no request is left')
+    calls = do(s.choose_systems_default, 3)
+    check(req() == f'on default=ask systems=windows,{STEAM}\n' and calls[1:] == [('notify', NEXT)] and
+          st['systems_default']['name'] == f'{english[34705]}: {english[35202]}', 'wait until someone chooses a system')
+    check(do(s.choose_systems_default) == [('select', ['Windows', 'SteamOS', 'LibreELEC Hades', english[35202]], 3)]
+          and req() == f'on default=ask systems=windows,{STEAM}\n', 'cancel keeps the manual choice')
+    do(s.choose_systems_shown, [0])
+    check(req() == 'on default=ask systems=windows\n', 'manual choice survives a change in the systems shown')
+    do(s.choose_systems_shown, [0, 1])
+    calls = do(s.choose_systems_default, 1)
+    check(req() is None and calls[1:] == [('notify', BACK)], 'switch back to the timed choice')
+    start(ON.replace(f'default={STEAM}', 'default=ask'), allowed=BOTH)
+    check(do(s.choose_systems_default, 3)[0][-1] == 3 and req() is None, 'the saved choice after a restart')
+    start(ON, allowed=BOTH)
     calls = do(s.choose_systems_default, 7)
     check(req() is None and len(calls) == 1, 'an answer that is not in the list chooses nothing')
     calls = do(s.choose_systems_shown)
@@ -314,7 +327,7 @@ MUTANTS = [
      "        except (OSError, TypeError):\n            lines = []\n        said = {key"),
     ('Y11', 'that it did not start is not told', "'systems (back|clock|away): (.+)$'", "'systems (clock|away): (.+)$'"),
     ('Y12', 'a no at the computer is told as a failure', "        ('systems on: not allowed', 34711),\n", ''),
-    ('Y13', 'a system of before by itself, which is not in the menu', "default if default in chosen else 'hades', chosen", 'default, chosen'),
+    ('Y13', 'a system of before by itself, which is not in the menu', "default if default == 'ask' or default in chosen else 'hades', chosen", 'default, chosen'),
 ]
 if not mutant and not fails:
     src = open(os.path.join(LIB, 'modules', 'system.py'), encoding='utf-8').read()

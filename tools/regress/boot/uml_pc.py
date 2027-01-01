@@ -14,6 +14,7 @@ is run on the disk. It returns what happened:
   cut <n>             the power went at the command n (lab_init.sh)
   no kernel           the firmware finds nothing that it can start
 What was asked is in .asked. No disk of this computer is mounted and nothing here needs root."""
+import ast
 import base64
 import hashlib
 import io
@@ -100,6 +101,9 @@ class Lab:
         self.tree, self.build, self.uml, self.work = (os.path.abspath(p) for p in (tree, build, uml, work))
         self.system = os.path.join(self.build, 'image/system')
         self.signer = os.path.join(self.tree, 'packages/sysutils/hades-secureboot/scripts/hades-sb-sign')
+        # what the screen says, by its number, as hades-confirm has it in English: a computer here has no other catalogue
+        self.texts = ast.literal_eval(re.search(r'^TEXTS = ({\n.*?^})', get(os.path.join(
+            self.tree, 'projects/Generic/filesystem/usr/lib/libreelec/hades-confirm')).decode(), re.M | re.S)[1])
         self.toolchain = os.path.join(self.build, 'toolchain')
         shutil.rmtree(self.work, ignore_errors=True)
         os.makedirs(self.work)
@@ -465,13 +469,15 @@ class Pc:
         return (r.name if r else None), by_system.get(sha(s or b''))
 
     def start(self, press='', cut=0, how='before', words='', timeout=180, steps=False, secureboot=None, efi='good', ask=3, extra=(), who='pc',
-              types=(), record=None, hold=None):
+              types=(), record=None, hold=None, kernel='KERNEL'):
         """types: what a person types, [(an expression of what the console shows, the keys of lab_press.c)], each time that it
         is shown (or a list of them, one for each time, and the last one from then on), with press='typist'. hold: what is called with
-        the words of each command that changes the disks (LAB_HOLD in self.conf) while the computer waits before it. record: a file for all that is written to the two disks, in order (lab_record.c)"""
+        the words of each command that changes the disks (LAB_HOLD in self.conf) while the computer waits before it. kernel: the file that
+        GRUB started, where it is another one. record: a file for all that is written to the two disks, in order (lab_record.c)"""
         self.asked, self.state, self.log = [], '', ''
         sb = self.sb if secureboot is None else secureboot
-        kernel = self.read('KERNEL')
+        started = kernel
+        kernel = self.read(kernel)
         release = self.releases.get(self.lab.hash(kernel)) if kernel else None
         if not release or sb and not self.lab.signed_by(kernel, who):
             return 'no kernel'
@@ -481,7 +487,7 @@ class Pc:
         c.add('lab.conf', 0o100644, (f'LAB_SB={"yes" if sb else "no"}\nLAB_PRESS={press}\nLAB_ASK={ask}\n' +
               (f'LAB_CUT={cut}\nLAB_CUT_HOW={how}\n' if cut else '') + ('LAB_STEPS=yes\n' if steps else '') + self.conf).encode())
         own = self.lab.kernel_line
-        c.add('lab.cmdline', 0o100644, f'{own[1] + " " if own else ""}BOOT_IMAGE=/KERNEL {self.line} {words}'.strip().encode() + b'\n')
+        c.add('lab.cmdline', 0o100644, f'{own[1] + " " if own else ""}BOOT_IMAGE=/{started} {self.line} {words}'.strip().encode() + b'\n')
         if sb and efi:
             c.add('lab-efivars', 0o040755)
             for n, data in efivars(self.lab, efi):

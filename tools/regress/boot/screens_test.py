@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 TREE, KIT, WORK, PROGRAM = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 SIZES = ((1920, 1080), (1024, 768), (1280, 720), (3440, 1440))
 # the texts that are of the screens alone (the rest are of the questions, in the settings too)
-OWN = [*range(34715, 34800), *range(35000, 35150)]
+OWN = [*range(34715, 34800), *range(35000, 35150), *range(35202, 35211)]
 INSTALLER = range(35000, 35150)  # (those of the installer: installer_screens_test.py draws its screens)
 MENU = [34779, *range(34780, 34792), *range(34796, 34800)]  # (those of the boot menus, in their pictures: src/menu.c)
 passed = failed = 0
@@ -247,6 +247,15 @@ SCREENS = {
     'menus': ['layout\tring', 'title\t34773', 'line\t34723', 'spin'],
     'radeon': ['layout\tcard', 'card\ttv\tplain', 'cardtitle\t34848', 'cardline\t34849'],
 }
+# (3.1: a new version on trial that did not show its interface, and the one before that comes back)
+SCREENS.update({
+    'trial-ask': ['layout\tside', 'title\t35203', 'line\t35204\t13.0.0-rc2\t12.0.1', 'card\tagain\ton', 'cardtitle\t35205',
+                  'cardline\t35206'] + HELP + ['count\t60'],
+    'trial-look': ['layout\tring', 'title\t35207', 'line\t34717', 'spin'],
+    'trial-back': ['layout\tring', 'title\t35203', 'line\t34717', 'spin'],
+    'trial-failed': ['layout\tside', 'title\t34757', 'line\t35209', 'card\tagain\ton', 'cardtitle\t35208', 'cardline\t35210',
+                     'card\treport\tplain', 'cardtitle\t34761', 'cardline\t34762'] + HELP + [VERSION],
+})
 for n in range(34031, 34040):
     SCREENS['not-%d' % n] = ['layout\tring', 'title\t34722', 'line\t%d\t123' % n, 'count\t30']
 ASKED = {'once': [], 'always': [], 'menu': [], 'any': [], 'approved': [NEW], 'older': ['LibreELEC (Hades 2.0.1): devel-20261217'],
@@ -268,6 +277,10 @@ for what, number in numbers().items():
                               ['line\t%d' % n for n in facts.get(what, ())] +
                               ['card\tenter\ton', 'cardline\t31667\t60', KEYS, 'typed\t3',
                                'card\tinfo\tplain', 'cardline\t%d' % (31778 if what == 'installer' else 31668), 'count\t60'])
+for name, fact in (('hades', 34702), ('manual', 35202)):
+    SCREENS['ask-systems-' + name] = ['line\t%d' % fact if row == 'line\t34701' else row for row in SCREENS['ask-systems']]
+for state in 'off', 'on':
+    SCREENS['ask-keep-' + state] = [*SCREENS['ask-internal'][:-3], 'tick\t%s\t35241' % state, 'ticknote\t35244', *SCREENS['ask-internal'][-3:]]
 SCREENS['ask-again'] = ['layout\tside', 'title\t34775', 'line\t31661', 'card\tenter\ton', 'cardline\t31669\t2',
                         'cardline\t31667\t60', KEYS, 'card\tinfo\tplain', 'cardline\t31668', 'count\t60']
 SCREENS['ask-locked'] = ['layout\tside', 'title\t34775', 'line\t31661', 'card\tbutton\ton', 'cardline\t31671',
@@ -467,13 +480,15 @@ def main():
                                                'packages/sysutils/hades-diag/scripts/output-check.sh')]
     asked = {int(n) for p in scripts for n in re.findall(r'screen_say "\$\{told\}" (\d+)', open(p, encoding='utf-8').read())}
     check('the console has what the scripts write on it, in English and the three Spanish',
-          len(asked) == 13 and all(asked <= set(told.get(x, {})) for x in ('en_gb', 'es_es', 'es_ar', 'es_mx')),
+          len(asked) == 16 and all(asked <= set(told.get(x, {})) for x in ('en_gb', 'es_es', 'es_ar', 'es_mx')),
           f'{sorted(asked)}, {sorted(told)}')
-    whole = {x for x in languages if asked <= set(texts(KIT, x)) and
-             not any(c.encode('cp437', 'ignore') == b'' for n in asked for c in texts(KIT, x)[n])}
+    # (a capital that the console lacks goes without its accent, and any quotation mark is a plain one)
+    said = {x: {n: t.translate(str.maketrans('ÀÁÂÈÊËÌÍÎÏÒÓÔÙÚÛ‘’“”„', 'AAAEEEIIIIOOOUUU\'\'"""')) for n, t in texts(KIT, x).items()} for x in languages}
+    whole = {x for x in languages if asked <= set(said[x]) and not any(c.encode('cp437', 'ignore') == b'' for n in asked for c in said[x][n])}
     check('the console writes a language that has it all and whose letters it has, and no other', set(told) == whole,
           f'{sorted(set(told) ^ whole)}')
-    check('and says in it what the screens say', all(t == texts(KIT, x)[n] for x in told for n, t in told[x].items()), '')
+    check('also German, which lacks only its quotation marks', 'de_de' in told, f'{sorted(told)}')
+    check('and says in it what the screens say', all(t == said[x][n] for x in told for n, t in told[x].items()), '')
 
     # -- the texts
     where = named()
@@ -481,7 +496,7 @@ def main():
     check('every text that the start names is there', where and not missing, '%d named; missing: %s' % (len(where), missing or 'none'))
     unused = sorted(n for n in english if n in OWN and n not in where)
     check('every text of the screens is used', not unused, ' '.join(map(str, unused)) or 'all of them')
-    shown = {int(n) for s in SCREENS.values() for line in s for n in re.findall(r'\t(3[14]\d{3})(?!\d)', line)}
+    shown = {int(n) for s in SCREENS.values() for line in s for n in re.findall(r'\t(3[145]\d{3})(?!\d)', line)}
     crypt = {int(n) for n in re.findall(r'(?m)^    (348\d\d): ', read(CRYPT))} if os.path.exists(os.path.join(TREE, CRYPT)) else set()
     check('the texts of the encryption of the storage are there, and each one is on a screen of this test', crypt and crypt <= set(english) and crypt <= shown,
           f'{len(crypt)}; {sorted(crypt - set(english) or crypt - shown)}')
@@ -565,6 +580,15 @@ def main():
     if ok:
         left, right, _ = near('cards', plate, (0.75, 1))
         check('and two of them are wider, as there is room (spoiled)', 0 < left < near('card-' + ltr, plate, (0.75, 1))[0] - 50, f'{left} and {right}')
+    got = draw(KIT, [('arrow-' + lang, ['layout\tcard', 'card\t-\tplain', 'cardtitle\t=→'], lang, 1920, 1080, 0, True) for lang in (ltr, rtl)])
+    check('a card with an arrow alone is drawn', not isinstance(got, str), str(got)[:300])
+    for lang in (ltr, rtl) if not isinstance(got, str) else ():
+        with Image.open(os.path.join(WORK, f'arrow-{lang}.ppm')) as p:
+            grey = p.convert('L').crop((0, 840, 1920, 1080)).point(lambda v: 255 * (v > 200))
+            left, top, right, bottom = grey.getbbox() or (0, 0, 0, 0)
+            above = grey.crop((left, top, right, top + (bottom - top) // 3)).getbbox() or (0, 0, 0, 0)
+        check(f'{lang}: the arrow of a key points to the right in every language, and is as large as the letters',
+              right - left > 20 and 12 < bottom - top < 40 and above[0] > (right - left) * 0.5, f'{(left, top, right, bottom)}, {above}')
     codes = {'chosen': '12[5]···', 'later': '125[5]··', 'next': '12_···', 'none': '125···'}
     got = draw(KIT, [(f'digits-{name}-{lang}', ['layout\tring', 'title\t34812', 'card\t-\ton', 'carddigits\t=' + code], lang, 1920, 1080, 0, True)
                      for lang in (ltr, rtl) for name, code in codes.items()])

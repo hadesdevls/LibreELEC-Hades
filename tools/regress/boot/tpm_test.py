@@ -406,6 +406,11 @@ def case_neighbours(tool):
                 u.unload()
             for _ in range(n):
                 u.cmd(0x17B, b'', P('>H', 16))
+            # Four short control boots often take exactly the same
+            # number of milliseconds. Let one clock tick past 256 ms
+            # so the reference boots can reveal both timer bytes.
+            if n == 4:
+                time.sleep(0.32)
             u.stop()
             with open(c.d + '/copy/tpm2-00.permall', 'rb') as f:
                 files.append(f.read())

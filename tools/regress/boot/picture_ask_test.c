@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <dirent.h>
 #include <sys/mman.h>
@@ -409,6 +410,14 @@ static int *flag(const char *path)
 	return strstr(path, "picture.kodi") ? &kodi : strstr(path, "picture.held") ? &held : strstr(path, "picture.busy") ? &busy : NULL;
 }
 
+/* A direct fb0 write can be in progress even with no display held by the service. */
+static int waited_for_fb;
+static int t_flock(int fd, int op)
+{
+	waited_for_fb = kodi && fd >= 0 && op == LOCK_EX;
+	return 0;
+}
+
 static int t_open(const char *path, int flags, ...)
 {
 	(void)flags;
@@ -416,6 +425,8 @@ static int t_open(const char *path, int flags, ...)
 		*flag(path) = 1;
 		return -1;
 	}
+	if (!strcmp(path, "/run/hades-picture.boot-fb"))
+		return dup(card);
 	if (!strcmp(path, "/dev/dri/card0"))
 		return dup(card);
 	if (!strcmp(path, "/dev/fb0")) {
@@ -470,6 +481,7 @@ static int t_ioctl(int fd, unsigned long rq, void *arg)
 #define poll(p, n, o) t_poll(p, n, o)
 #define accept4 t_accept
 #define signalfd(a, b, c) t_signalfd(a, b, c)
+#define flock t_flock
 #define open t_open
 #define access t_access
 #define unlink t_unlink
@@ -524,6 +536,7 @@ int main(void)
 {
 	int i, close_ones = 0;
 	char pid[24];
+	char *cmd[] = { "hades-picture", "release", NULL };
 
 	/* (as systemd hands the socket over) */
 	snprintf(pid, sizeof(pid), "%d", getpid());
@@ -532,6 +545,9 @@ int main(void)
 	card = memfd_create("card", 0);
 	if (ftruncate(card, 4LL << 30))
 		return 2;
+
+	name = "release with a direct write to fb0";
+	check(!client(2, cmd) && waited_for_fb, "release did not set the Kodi flag and then wait for the write");
 
 #define CASE(...) memset(&t, 0, sizeof(t)); t.displays = 2; t.type = DRM_MODE_CONNECTOR_HDMIA; t.takes = 40; t.answers = NEVER; __VA_ARGS__
 	/* a display that answers after 2.5 s. ("release" at the end: nothing is put back, and what is shown stays) */

@@ -6,14 +6,14 @@
 # picture of the start once the graphics driver has its frame buffer), kodi-display-notice and kodi-failed-notice
 # (packages/mediacenter/kodi/scripts, the notices of Kodi's start). A hades-picture of the test answers as it is told
 # and writes down how it was called; the paths of the scripts (/sys, /run, /dev/tty1, /dev/fb0, /flash, /proc/uptime,
-# /etc/os-release) are moved into a folder, the wait for a frame buffer is 0.3 s instead of 30 s, and the busybox of a
-# system runs them.
+# /proc/cmdline, /proc/self/mountinfo, /etc/os-release) are moved into a folder. The wait for a frame buffer is 0.3 s instead of 30 s.
+# The system busybox runs them.
 #
 # Usage: picture_scripts_test.sh <busybox> <boot-picture> <kodi-display-notice> <kodi-failed-notice> <functions> <switch.sh>
 # (functions: packages/sysutils/busybox/scripts, which makes the lines of a screen; switch.sh: packages/sysutils/hades-diag/
 # scripts, the switch of the diagnostics.) What the screens say is asked of what they are drawn from, the lines that the
 # scripts hand to hades-picture; screens_test.py draws them.
-# With scripts that do nothing, 29 of its 41 checks fail. Exit 0 when every check passes, 1 when one fails, 2 when the test
+# With scripts that do nothing, 35 of its 49 checks fail. Exit 0 when every check passes, 1 when one fails, 2 when the test
 # could not run.
 set -u
 BBI=${1:-}; BP=${2:-}; DN=${3:-}; FN=${4:-}; FU=${5:-}; SW=${6:-}
@@ -46,6 +46,16 @@ case "\$1" in
   fb) a=\$(cat $T/answer-fb 2>/dev/null || echo "ok fb0") ;;
   *) a="ok nothing is held" ;;
 esac
+# The service has dropped its busy flag before it answers. Kodi can start here.
+if [ "\$1" = show ] && [ "\$RELEASE_AFTER_NONE" = 1 ]; then
+  if [ -e $T/run/hades-picture.kodi ]; then a="no Kodi was started"
+  elif [ "\$a" = "none no display is on" ]; then : > $T/run/hades-picture.kodi
+  fi
+fi
+# A second open of the same file cannot take the lock during a direct write.
+if [ "\$1" = fb ] && [ "\$PROBE_FB" = 1 ]; then
+  if flock -n 8 8>$T/run/hades-picture.boot-fb; then echo free; else echo held; fi >> $T/run/during-fb
+fi
 echo "\$a"
 case "\$a" in ok*) exit 0 ;; none*) exit 3 ;; *) exit 1 ;; esac
 EOF
@@ -64,22 +74,43 @@ rm -f "$T/bb/systemctl"
 printf '#!/usr/bin/env sh\necho "systemctl $*" >> %s\n' "$T/calls" > "$T/bb/systemctl"
 chmod +x "$T/bb/hades-picture" "$T/bb/which-display" "$T/bb/mount" "$T/bb/systemctl"
 place() {
-  sed -e "s#/sys/#$T/sys/#g" -e "s#/run/#$T/run/#g" -e "s#/dev/tty1#$T/tty1#g" -e "s#cat /dev/zero >/dev/fb0#echo zeroed >$T/fb0#" \
+  sed -e "s#/sysroot/#$T/init-#g" -e "s#/proc/self/mountinfo#$T/mountinfo#g" \
+      -e "s#/sys/#$T/sys/#g" -e "s#/run/#$T/run/#g" -e "s#/dev/tty1#$T/tty1#g" -e "s#cat /dev/zero >/dev/fb0#echo zeroed >$T/fb0#" \
       -e "s#/flash/#$T/flash/#g" -e "s#^FLASH=/flash\$#FLASH=$T/flash#" -e "s#^RUNDIR=/run\$#RUNDIR=$T/run#" -e "s#/proc/uptime#$T/uptime#" \
       -e "s#/usr/lib/libreelec/functions#$T/functions.sh#" -e "s#/usr/share/hades-picture#$T/kit#" -e "s#/usr/lib/kodi/kodi-which-display#$PWD/bb/which-display#" \
       -e "s#/usr/lib/hades-diag/switch.sh#$T/switch.sh#" -e "s#/usr/lib/hades-diag/#$T/diag/#" -e "s#/proc/mounts#$T/mounts#" \
       -e "s#/storage/#$T/storage/#g" -e "s#/dev/\.#$T/dev/.#g" -e 's#^PATH=/usr/bin:/usr/sbin$#PATH=$PATH#' \
-      -e "s#/etc/os-release#$T/etc/os-release#" -e "s#-ge 300 \]#-ge 3 ]#" "$1" > "$2"
+      -e "s#/proc/cmdline#$T/cmdline#g" -e "s#/etc/os-release#$T/etc/os-release#" -e "s#-ge 300 \]#-ge 3 ]#" "$1" > "$2"
 }
 # what the console writes in each language that has it all (make-kit.py); Czech is one that its font cannot write
 mkdir -p "$T/kit/console"; echo "https://example.org/help" > "$T/kit/help.address"
 for l in en_gb es_mx; do for n in 34755 34756 34757 34758 34759 34760 34761 34762 34807 34808 34809; do echo "$n $l says $n"; done > "$T/kit/console/$l"; done
 place "$BP" "$T/bp.sh"; place "$DN" "$T/dn.sh"; place "$FN" "$T/fn.sh"
-place "$FU" "$T/functions.sh"; place "$SW" "$T/switch.sh"
+place "$FU" "$T/functions.sh"; place "$SW" "$T/switch-body.sh"
+# The boot partition is a regular directory here. Sync its files and the directory itself.
+# The -f flag would flush the entire file system hosting the test.
+cat > "$T/switch.sh" <<'EOF'
+sync() {
+  if [ "$#" = 2 ] && [ "$1" = -f ] && [ "$2" = ./flash ]; then shift; fi
+  [ "$#" = 1 ] || return 1
+  case "$1" in
+    ./flash|./flash/DIAG-ON.TXT|./flash/DIAG-OFF.TXT) ./bb/sync "$1" ;;
+    *) return 1 ;;
+  esac
+}
+EOF
+cat "$T/switch-body.sh" >> "$T/switch.sh"
+# No block devices back this fixture. A host mount must never count as a missing drive.
+: > "$T/mountinfo"
+if grep -Eq '/proc/self/mountinfo|/sysroot[./]' "$T/fn.sh" "$T/functions.sh"; then
+  echo "picture-scripts: mount or language paths still point outside the fixture" >&2
+  exit 2
+fi
 ok=0; bad=0
 check() { if [ "$2" = "$3" ]; then ok=$((ok + 1)); echo "ok   $1"; else bad=$((bad + 1)); echo "FAIL $1"; echo "     got:  $2"; echo "     want: $3"; fi; }
 # a system: <connected displays> [<name of fb0>]
 system() {
+  : > "$T/cmdline"
   rm -rf "$T/sys" "$T/run" "$T/calls" "$T/scene" "$T/tty1" "$T/fb0" "$T/answer-"* "$T/flash/"* "$T/storage" "$T/dev"
   mkdir -p "$T/dev"; echo "x $T/flash vfat ro,noatime 0 0" > "$T/mounts"
   mkdir -p "$T/sys/class/graphics/fb0" "$T/sys/class/vtconsole/vtcon0" "$T/run" "$T/sys/bus/pci/devices"
@@ -106,15 +137,28 @@ fstop() { at "$1"; ARG=stop run fn SERVICE_RESULT="$2" EXIT_CODE=exited EXIT_STA
 fstart() { at "$1"; ARG=start run fn; }
 
 # --- boot-picture
+check_fb_lock() {
+  local held free
+  held=$(cat "$T/run/during-fb" 2>/dev/null)
+  free=$("$T/bb/flock" -n 8 8>"$T/run/hades-picture.boot-fb" && echo free)
+  check "boot: $1 holds the lock only while drawing" "$held/$free" "held/free"
+}
 system 1; : > "$T/run/hades-picture.kodi"; ARG= run bp
 check "boot: Kodi was started: nothing is asked for" "$(calls)" ""
 system 1; ARG= run bp
 check "boot: the picture of the start, by its role and the splash screens of the system" "$(calls)" "show fit boot /usr/share/splash/splash|"
-system 1; echo "none no display is on" > "$T/answer-show"; ARG= run bp
+for count in 1 2; do
+  system "$count"; echo "none no display is on" > "$T/answer-show"; ARG= run bp RELEASE_AFTER_NONE=1
+  check "boot: Kodi started after the service found no display on ($count connected): no direct write" \
+    "$([ -e "$T/run/hades-picture.kodi" ] && echo released)/$(grep -c '^fb ' "$T/calls" 2>/dev/null)" "released/0"
+done
+system 1; echo "none no display is on" > "$T/answer-show"; ARG= run bp PROBE_FB=1
+check_fb_lock "the picture in fb0"
 check "boot: no display on, one connected: into the frame buffer" "$(calls)" "show fit boot /usr/share/splash/splash|fb fit /usr/share/splash/splash|"
 system 2; printf 'none no display is on
 ok kms
-' > "$T/answer-show"; ARG= run bp
+' > "$T/answer-show"; ARG= run bp PROBE_FB=1
+check_fb_lock "lighting the displays black"
 check "boot: no display on, two connected: lit black, then each its own" "$(calls)" "show fit boot /usr/share/splash/splash|fb black|show fit boot /usr/share/splash/splash|"
 system 2; echo "no a driver refused" > "$T/answer-show"; ARG= run bp
 check "boot: not shown on each display: into the frame buffer, as the init draws it" "$(calls)" "show fit boot /usr/share/splash/splash|fb fit /usr/share/splash/splash|"
@@ -125,6 +169,15 @@ system 1; : > "$T/flash/oemsplash.png"; ARG= run bp
 check "boot: a picture of the user is stretched, as the init does" "$(calls)" "show stretch boot $T/flash/oemsplash|"
 system 1 "EFI VGA"; ARG= run bp
 check "boot: no frame buffer of a graphics driver: nothing drawn, said" "$(calls)/$(grep -c 'is not the frame buffer of a graphics driver' "$T/out")" "/1"
+system 1; echo "quiet nosplash boot=LABEL=TEST" > "$T/cmdline"; ARG= run bp
+check "boot: nosplash also skips the second drawing" "$?/$(calls)" "0/"
+system 2; echo "quiet nosplash" > "$T/cmdline"; : > "$T/flash/oemsplash.png"
+echo "none no display is on" > "$T/answer-show"; ARG= run bp
+check "boot: nosplash leaves both displays alone, even with a custom image" "$?/$(calls)" "0/"
+system 1 "EFI VGA"; echo nosplash > "$T/cmdline"; : > "$T/out"; ARG= run bp
+check "boot: nosplash skips the wait for a driver" "$?/$(calls)/$(grep -c 'nosplash: nothing drawn' "$T/out")" "0//1"
+system 1; echo "nonosplash nosplash-extra name=nosplash nosplash=1" > "$T/cmdline"; ARG= run bp
+check "boot: only a separate nosplash flag counts" "$?/$(calls)" "0/show fit boot /usr/share/splash/splash|"
 
 # --- kodi-display-notice
 system 1; ARG= run dn
@@ -141,6 +194,33 @@ system 2; language es_es; printf 'card0-HDMI-A-2\t\n' > "$T/answer-which"; ARG= 
 check "notice: it has no name: the others say that LibreELEC Hades shows on one" "$(scene | cut -d'|' -f3-6)" "splash /usr/share/splash/splash fit|card tv plain|cardtitle 34753|cardline 34755"
 system 2; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; ARG= run dn
 check "notice: the same in English, and in nothing else, where none was chosen" "$(scene)" "layout card|lang en_gb|splash /usr/share/splash/splash fit|card tv plain|cardtitle 34753|cardline 34754 LG TV SSCR2|on card0-HDMI-A-2|layout card|splash /usr/share/splash/splash fit|card tv on|cardtitle 34752|"
+# (with the second display of Kodi on: $1, and its output)
+second() {
+  mkdir -p "$T/storage/.kodi/userdata"
+  printf '<settings version="2">\n    <setting id="videoscreen.hadessecondscreen"%s>%s</setting>\n    <setting id="videoscreen.hadessecondoutput">%s</setting>\n</settings>\n' "${3:-}" "$1" "$2" > "$T/storage/.kodi/userdata/guisettings.xml"
+}
+says="layout card|splash /usr/share/splash/splash fit|card tv on|cardtitle 34752|"
+off="layout card|lang en_gb|splash /usr/share/splash/splash fit|card tv plain|cardtitle 34753|cardline 34754 LG TV SSCR2|"
+for mode in 1 2; do
+  system 2; second $mode ""; ARG= run dn
+  check "notice: the second display on ($mode): both say that it shows there" "$(calls)/$(scene)" "show scene kodi|/layout card|lang en_gb|$says"
+done
+system 2; second 1 HDMI-A-1; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; ARG= run dn
+check "notice: the same where it is known which is the first" "$(scene)" "layout card|lang en_gb|$says"
+system 2; second 0 "" ' default="true"'; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; ARG= run dn
+check "notice: the second display off: the other one turns off" "$(scene)" "${off}on card0-HDMI-A-2|$says"
+system 3; second 1 ""; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"
+echo 90 > "$T/sys/class/drm/card0-HDMI-A-1/connector_id"; echo 110 > "$T/sys/class/drm/card0-HDMI-A-2/connector_id"; echo 9 > "$T/sys/class/drm/card0-HDMI-A-3/connector_id"; ARG= run dn
+check "notice: of three, the second one is the first of the others as the kernel has them, and the third turns off" "$(scene)" "${off}on card0-HDMI-A-2|${says}on card0-HDMI-A-3|$says"
+system 3; second 1 HDMI-A-1; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; echo 9 > "$T/sys/class/drm/card0-HDMI-A-3/connector_id"; ARG= run dn
+check "notice: ... or the one that was chosen" "$(scene)" "${off}on card0-HDMI-A-2|${says}on card0-HDMI-A-1|$says"
+system 2; second 1 HDMI-A-7; mkdir -p "$T/sys/class/drm/card1-DP-1"; echo connected > "$T/sys/class/drm/card1-DP-1/status"
+printf 'card1-DP-1\tLG TV SSCR2\n' > "$T/answer-which"; ARG= run dn
+check "notice: none of another graphics card" "$(scene)" "${off}on card1-DP-1|$says"
+system 3; second 1 ""; ARG= run dn
+check "notice: three, and not sure which two: nothing that could be false" "$(calls)/$(grep -c 'not sure which two of 3 displays' "$T/out")" "/1"
+system 2; second 1 ""; echo "no a driver refused" > "$T/answer-show"; echo "no no fb0" > "$T/answer-fb"; ARG= run dn
+check "notice: as text, none that says that one of them turns off" "$(sed 's/\x1b\[[?0-9]*[A-Za-z]//g' "$T/tty1" | tr -d '\n ')" ""
 system 2; printf 'card0-HDMI-A-2\tLG TV SSCR2\n' > "$T/answer-which"; echo "no a driver refused" > "$T/answer-show"; ARG= run dn
 check "notice: one picture for all of them: the card that names none, also where the display is known" "$(calls)/$(scene)" "show scene kodi|fb scene|/$rule"
 system 2; echo "ok fb 2 display(s) of 1920x1080" > "$T/answer-show"; ARG= run dn

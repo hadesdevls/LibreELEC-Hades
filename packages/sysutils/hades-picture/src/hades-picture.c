@@ -67,6 +67,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <dirent.h>
 #include <sys/mman.h>
@@ -94,6 +95,7 @@
 #define HELD_FLAG "/run/hades-picture.held"
 #define KODI_FLAG "/run/hades-picture.kodi"
 #define BUSY_FLAG "/run/hades-picture.busy" /* a picture is being drawn: dispatch() */
+#define BOOT_FB_LOCK "/run/hades-picture.boot-fb" /* direct fb0 writes by boot-picture */
 #define INIT_FILE "/run/hades-picture.init"
 #define INIT_WAIT_MS 120000
 #define MAX_CARDS 8
@@ -1537,9 +1539,23 @@ static int client(int argc, char **argv)
 		return 1;
 
 	if (!strcmp(argv[1], "release")) {
+		int fb;
+
 		/* (also where nothing is held: the picture of the start is not drawn once Kodi was started). Where the service
 		 * holds pictures, or is drawing one (BUSY_FLAG, dispatch()), it is asked, and answers once it has let go */
 		touch(KODI_FLAG);
+		/* The fallback of boot-picture writes fb0 directly, even when the service is unavailable.
+		 * It checks KODI_FLAG after locking this file. No file yet means no write to wait for. */
+		fb = open(BOOT_FB_LOCK, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+		if (fb >= 0) {
+			int r;
+			do {
+				r = flock(fb, LOCK_EX);
+			} while (r && errno == EINTR);
+			if (r)
+				fprintf(stderr, "hades-picture: could not wait for the boot picture: %s\n", strerror(errno));
+			close(fb);
+		}
 		if (access(HELD_FLAG, F_OK) && access(BUSY_FLAG, F_OK)) {
 			puts("ok nothing is held: the displays are the console's");
 			return 0;

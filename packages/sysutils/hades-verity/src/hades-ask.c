@@ -545,7 +545,7 @@ int main(int argc, char **argv)
 						n = 0;
 						changed = true;
 						fprintf(console, "\n\nThat was not the code. %s\n",
-							--tries ? "Here is a new one." : "No attempt is left with the arrows.");
+							--tries ? "Here is a new one." : "There are no attempts left with the arrows.");
 						draw(once);
 						do
 							draw(ever);

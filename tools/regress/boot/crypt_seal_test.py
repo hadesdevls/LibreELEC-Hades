@@ -16,6 +16,7 @@ it is without encryption. In each of them, with the kernel's own secret of the d
      opened, changed and closed as without the seal
   5  the next start proves the drive before anything is opened, and finds the same files
 The last line: ALL PASSED, or FAILED: <n>. One virtual machine at a time."""
+import hashlib
 import importlib.util
 import os
 import shutil
@@ -47,7 +48,7 @@ busybox tar -x -f /tools.tar -C /sysroot/run
 busybox cp /guest.py /sysroot/run/
 M=/usr/lib/kernel-overlays/base/lib/modules/$(busybox uname -r)
 busybox chroot /sysroot /usr/bin/env -i PATH=/run/usr/bin:/run/usr/sbin:/usr/bin:/usr/sbin LD_LIBRARY_PATH=/run/usr/lib LC_ALL=C DM_DISABLE_UDEV=1 \
-  /usr/bin/python3 -IS /run/guest.py $KIND $START $M
+  /usr/bin/python3 -IS /run/guest.py $KIND $START $M $CONTROLS
 echo "TEST end"
 echo o >/proc/sysrq-trigger
 busybox sleep 60
@@ -235,7 +236,7 @@ with open('/sys/kernel/security/lockdown', 'w') as f:
 LINE = 'flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=/sysroot/storage slot=/sysroot' + KEY + ' drive=/sysroot' + DRIVE
 LINE = LINE.replace('/sysroot', '')
 # (what is of the person: a USB drive with an encryption of its own, and another device)
-for _ in range(100):
+for _ in range(300):
     if os.path.exists('/dev/sda'):
         break
     time.sleep(0.2)
@@ -272,6 +273,28 @@ if KIND != 'plain':
     ok('3 its table, its name and its state are as they were', sh('dmsetup', 'table', NAME)[1] == table and
        'State:             ACTIVE' in sh('dmsetup', 'info', NAME)[1], sh('dmsetup', 'info', NAME)[1])
 
+# Check the denial detector on an ordinary file and on the separate
+# virtual USB volume. An unexpected error (even ENOENT) must not count
+# as access. Opening the volume never writes to it.
+if sys.argv[4:] == ['paired']:
+    def witness(label, path, flags):
+        opened = False
+
+        def probe():
+            nonlocal opened
+            fd = os.open(path, flags)
+            opened = True
+            return fd
+
+        denied = refused(probe)
+        if opened and not denied:
+            say('control', label)
+        else:
+            ok('invalid access control ' + label, False)
+
+    witness('read allowed', '/storage/.kodi/0', os.O_RDONLY)
+    witness('write open allowed', '/dev/mapper/person', os.O_WRONLY)
+
 with open('/storage/.kodi/new', 'wb') as f:
     f.write(b'written after the seal' * 5000)
     os.fsync(f.fileno())
@@ -307,7 +330,8 @@ say('whole')
 
 
 class Lab:
-    def __init__(self, kernel, system, work, folders):
+    def __init__(self, kernel, system, work, folders, paired=False):
+        self.paired = paired
         self.kernel, self.system, self.work = kernel, system, work
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work)
@@ -351,8 +375,10 @@ class Lab:
         return said
 
     def once(self, kind, n):
+        init = INIT.replace('$KIND', kind).replace('$START', str(n))
+        init = init.replace(' $CONTROLS', ' paired' if self.paired else '')
         with open(self.path('extra.cpio'), 'wb') as f, open(self.path('tools.tar'), 'rb') as t:
-            f.write(grow.cpio({'init': (0o100755, INIT.replace('$KIND', kind).replace('$START', str(n)).encode()),
+            f.write(grow.cpio({'init': (0o100755, init.encode()),
                                'guest.py': (0o100644, GUEST.encode()), 'tools.tar': (0o100644, t.read())}))
         serial = self.path(f'serial-{kind}-{n}')
         self.machine(serial, 'qemu-system-x86_64', '-enable-kvm', '-machine', 'q35', '-cpu', 'host', '-m', '2G', '-smp', '2',
@@ -381,8 +407,19 @@ class Lab:
                     p.kill()
 
 
-def main(kernel, system, work, *folders):
-    lab = Lab(kernel, system, work, folders)
+def image_id(kernel, system):
+    parts = []
+    for path in kernel, system:
+        with open(path, 'rb') as f:
+            parts.append(hashlib.file_digest(f, 'sha256').hexdigest())
+    return ' '.join(parts)
+
+
+def main(kernel, system, work, *folders, controls=None):
+    if controls:
+        before = image_id(kernel, system)
+        witnesses = []
+    lab = Lab(kernel, system, work, folders, controls is not None)
     for kind in KINDS:
         lab.disk()
         files = set()
@@ -391,6 +428,8 @@ def main(kernel, system, work, *folders):
                 word, _, rest = line.partition(' ')
                 if word in ('ok', 'bad'):
                     check(f'{kind}, start {n}: {rest}', word == 'ok')
+                elif controls and word == 'control':
+                    witnesses.append(f'{kind}, start {n}: {rest}')
                 elif word == 'files':
                     files.add(rest)
                 elif word == 'storage':
@@ -399,9 +438,21 @@ def main(kernel, system, work, *folders):
                     check(f'{kind}, start {n}: the device of the storage is there at the end {rest}', kind == 'plain' or 'hades-storage' in rest)
         check(f'{kind}: 5 the files are the same all along', len(files) == 1)
     shutil.rmtree(work)
+    if controls:
+        expected = [f'{kind}, start {n}: {probe}' for kind in KINDS for n in (1, 2)
+                    for probe in ('read allowed', 'write open allowed')]
+        if grow.failed or expected != witnesses or before != image_id(kernel, system):
+            check('invalid control run', False)
+        else:
+            with open(controls, 'x', encoding='ascii') as proof:
+                print(before, *witnesses, sep='\n', file=proof)
     print('ALL PASSED' if not grow.failed else f'FAILED: {grow.failed}')
     return 1 if grow.failed else 0
 
 
 if __name__ == '__main__':
-    sys.exit(main(*(os.path.abspath(x) for x in sys.argv[1:])))
+    args = sys.argv[1:]
+    controls = None
+    if args[:1] == ['--controls']:
+        controls, args = os.path.abspath(args[1]), args[2:]
+    sys.exit(main(*(os.path.abspath(x) for x in args), controls=controls))

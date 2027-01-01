@@ -30,6 +30,7 @@ gives what it kept in the same computer, and nothing in another one or once it w
              a token whose key is gone; the first block of the ext4 half written, which its mount does not take; one that
              is to grow; and a header without any key, for which nothing is asked
 Then each mutation (MUTANTS) must fail a check of its group. The last line: ALL PASSED, or N FAILED."""
+import ast
 import copy
 import hashlib
 import json
@@ -40,6 +41,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import types
 
@@ -51,6 +53,9 @@ from system_start_test import I, decision  # noqa: E402
 
 P = 'hades-crypt'
 PROGRAM = 'packages/sysutils/hades-crypt/scripts/hades-crypt'
+# what the screen says, as the program has it: {number: text}
+SAYS = ast.literal_eval(re.search(r'^TEXTS = ({\n.*?^})', get(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../..', PROGRAM)).decode(),
+                                  re.S | re.M).group(1))
 LATE = 'PYTHONUTF8=1 /usr/bin/python3 -I /lab-late.py\n'
 LOOK = r'''import hashlib, os, shutil, subprocess
 def text(path):
@@ -359,7 +364,7 @@ def typed(g):
     # (a group that is not right, whose digits go away; a whole key, but another one; and Back)
     got = h.start((EMPTY_KEY, ['000012', g.w.other + 'E', 'B']))
     g.check('a group with a wrong digit, another key, and Back', ('A', PLAIN, ['crypt: not typed'], ''), (got, h.state(), h.results(), h.said('FLASH')))
-    g.check('... each one said', (True, True), tuple(w in h.pc.log for w in ('That group is not as you wrote it down', 'That is not the recovery key')))
+    g.check('... each one said', (True, True), tuple(SAYS[n] in h.pc.log for n in (34817, 34818)))
     h.ask('encrypt', g.w.key, door='ask')
     g.check('nobody there: it goes on without encrypting', ('A', PLAIN, ['crypt: not typed'], ''),
             (h.start(), h.state(), h.results(), h.said('FLASH')))
@@ -391,7 +396,7 @@ def tpm(g):
     g.check('... the second one asks', ('A', opened('recovery'), [0, 1]), (h.start((EMPTY_KEY, key), (YES, 'B')), h.state(), h.pc.typed))
     h.tpm, h.board = 'first-after-a-firmware-update', 'one'
     g.check('the TPM of the first one no longer gives it: asked for once, with why, and kept again with a yes', ('A', opened('recovery'), [0, 1], True),
-            (h.start((EMPTY_KEY, key), (YES, 'E')), h.state(), h.pc.typed, 'opened it by itself before' in h.pc.log))
+            (h.start((EMPTY_KEY, key), (YES, 'E')), h.state(), h.pc.typed, SAYS[34814].split('.')[0] in h.pc.log))
     g.check('... and the next start asks nothing', ('A', opened('tpm'), []), (h.start((EMPTY_KEY, key)), h.state(), h.pc.typed))
     g.check('nothing of the key is in the log', True, h.keeps_quiet(g.w.key))
 
@@ -402,12 +407,12 @@ def pin(g):
     got = h.start((EMPTY_KEY, key), (EMPTY_PIN, ['1234567890E', good + 'E', good[:-1] + '5E', good + 'E', good + 'E']))
     g.check('a PIN: a common one is refused, two that differ too, then taken', ('A', ['crypt: encrypted pin'], True, [0, 1, 1, 1, 1, 1]),
             (got, h.results(), h.whole(), h.pc.typed))
-    g.check('... each one said', (True, True), tuple(w in h.pc.log for w in ('one of the first that anybody tries', 'They are not the same')))
+    g.check('... each one said', (True, True), tuple(SAYS[n] in h.pc.log for n in (34839, 34835)))
     g.check('nothing of the PIN or of the key is in the log', True, h.logs('a PIN opens the storage from now on') and h.keeps_quiet(good, g.w.key))
     g.check('what the TPM kept of the recovery key meanwhile is nowhere in the boot partition', False,
             g.w.m.recovery_bytes(g.w.key).hex().encode() in get(h.pc.flash))
     g.check('the next start asks for the PIN, a wrong one is said, and it opens', ('A', opened('pin'), [0, 0], True, ('pin', 0, '')),
-            (h.start((EMPTY_PIN, ['9999999999E', good + 'E'])), h.state(), h.pc.typed, 'That is not the PIN' in h.pc.log, h.about()))
+            (h.start((EMPTY_PIN, ['9999999999E', good + 'E'])), h.state(), h.pc.typed, SAYS[34819] in h.pc.log, h.about()))
     h.tpm = ''
     g.check('without that TPM the PIN is not even asked for: the recovery key is', ('A', opened('recovery'), [1]),
             (h.start((EMPTY_PIN, good + 'E'), (EMPTY_KEY, key)), h.state(), h.pc.typed))
@@ -454,7 +459,7 @@ def pin(g):
     other.pc.gone()
     got = h.start((EMPTY_PIN, '7777777777E'), (EMPTY_KEY, key), timeout=600)
     g.check('five wrong ones: the recovery key is asked for, and nothing is lost', ('A', opened('recovery'), 6), (got, h.state(), len(h.pc.typed)))
-    g.check('... each one after a longer wait', ['2', '5', '15', '30'], re.findall(r'The next try is in (\d+) seconds', h.pc.log))
+    g.check('... each one after a longer wait', ['2', '5', '15', '30'], re.findall(SAYS[34840].replace('%d', r'(\d+)'), h.pc.log))
 
 
 def forged(g):
@@ -469,7 +474,7 @@ def forged(g):
     g.check('... and what the cut left in the free space of the boot partition is gone', False, left())
     h.start(then=g.w.request('decrypt'))
     g.check('the encryption is not taken off without a yes: Back', ('A', opened('tpm'), ['crypt: not typed'], [0], True),
-            (h.start((YES, 'B')), h.state(), h.results(), h.pc.typed, 'Take the encryption off?' in h.pc.log))
+            (h.start((YES, 'B')), h.state(), h.results(), h.pc.typed, SAYS[34830].split('?')[0] in h.pc.log))
     h.says('do decrypt\nstep room\n')
     g.check('nor where the boot partition says that it was begun, with nobody there', ('A', opened('tpm'), ['crypt: not typed'] * 2, ('tpm', 0, '')),
             (h.start(), h.state(), h.results(), h.about()))
@@ -497,7 +502,7 @@ def recovery(g):
     h.tpm, h.board = '', 'three'
     got = h.start((EMPTY_KEY, [key, new]))
     g.check('the one of before no longer opens it, and the new one does', ('A', opened('recovery'), [0, 0], True),
-            (got, h.state(), h.pc.typed, 'That is not the recovery key' in h.pc.log))
+            (got, h.state(), h.pc.typed, SAYS[34818] in h.pc.log))
     header = h.pc.read('hades-crypt.header')
     g.check('nor is it in the copy of the header', True, header == get(h.pc.disk)[:4 << 20])
 
@@ -507,8 +512,9 @@ def pause(g):
     h.ask('encrypt', g.w.key, door='ask')
     got = h.start((EMPTY_KEY, key), ('Converting +[0-9]+ %', 'E'))
     state = h.pc.read('hades-crypt').decode()
+    # (OK is typed each time that the percentage is shown, which can be twice before the conversion has stopped)
     g.check('stopped at the computer: the storage is used half converted', ('A', opened('recovery'), True, [0, 1], ('ask', 0, 'encrypt')),
-            (got, h.state()[:2] + (h.whole_data(),), 'step convert' in state, h.pc.typed, h.about()))
+            (got, h.state()[:2] + (h.whole_data(),), 'step convert' in state, sorted(set(h.pc.typed)), h.about()))
 
     # (a conversion of before, or of the other way round, that somebody wrote into the header: the proof that it was begun by who
     # has a key is not there, and the first version of it had none)
@@ -629,7 +635,53 @@ class Cut(Exception):
     pass
 
 
+def record_file(g):
+    """Watch the actual sync points of a harmless file, regardless of where random power cuts fall."""
+    marker = b'file allocation test ' * 109
+    blank = bytes(len(marker))
+
+    class Interrupted(Exception):
+        pass
+
+    for stop in (1, 2, 3, None):
+        with tempfile.TemporaryDirectory(dir=g.w.lab.work) as folder:
+            m = program(g.w.text)
+            m.FLASH, m.RECORD = folder, os.path.join(folder, 'record')
+            m.os = types.SimpleNamespace(**vars(os))
+            recovered = os.path.join(folder, 'FSCK0000.REC')
+            put(recovered, b'other file')
+            events, inodes = [], set()
+
+            def keep(fd):
+                os.fsync(fd)
+                directory = os.path.samestat(os.fstat(fd), os.stat(folder))
+                named = os.path.isfile(m.RECORD)
+                if named:
+                    inodes.add(os.stat(m.RECORD).st_ino)
+                value = get(m.RECORD) if named else None
+                events.append(('folder' if directory else 'file', 'empty' if value == blank else
+                               'written' if value == marker else 'unexpected',
+                               named and (directory or os.path.samestat(os.fstat(fd), os.stat(m.RECORD)))))
+                if len(events) == stop:
+                    raise Interrupted
+
+            m.os.fsync = keep
+            stopped = False
+            try:
+                m.flash_record(marker)
+            except Interrupted:
+                stopped = True
+            expected = [('file', 'empty', True), ('folder', 'empty', True), ('file', 'written', True)]
+            g.check(f'file and directory durable before temporary data, stop {stop}', (expected[:stop], 1, stop is not None),
+                    (events, len(inodes), stopped))
+            m.os = os
+            m.flash_drop(m.RECORD)
+            g.check(f'the same name cleaned up, recovered files untouched, stop {stop}', (['FSCK0000.REC'], b'other file'),
+                    (os.listdir(folder), get(recovered)))
+
+
 def parts(g):
+    record_file(g)
     m, path = program(g.w.text), g.w.lab.path('parts-' + hashlib.md5(g.w.text.encode()).hexdigest()[:8])
     # (the last step of the way back: the block 0 of the ext4, which is in the last one of the partition, to its place. A drive
     # writes a block of 4096 by sectors of 512, and the power can go with any of them written)

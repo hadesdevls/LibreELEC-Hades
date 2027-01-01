@@ -39,6 +39,13 @@ console_shown() {
   return 1
 }
 
+# Honor the same standalone option as the init before polling or drawing.
+# With nosplash the init leaves no scene to restore (screen_can).
+if grep -qsE '(^|[[:space:]])nosplash([[:space:]]|$)' /proc/cmdline; then
+  say "nosplash: nothing drawn"
+  exit 0
+fi
+
 # wait for the frame buffer of a graphics driver, at most 30 s
 waited=0
 while :; do
@@ -58,13 +65,27 @@ while :; do
 done
 fb="$(cat /sys/class/graphics/fb0/name 2>/dev/null)"
 
+# A direct write to fb0 does not go through the service. Check for Kodi under the same lock that
+# "release" takes after setting its flag. Either this skips the write or release waits for it to end.
+# Never hold this lock while asking the service for a picture or waiting for a display.
+boot_fb() (
+  umask 077
+  exec 9>/run/hades-picture.boot-fb
+  flock 9 || { echo "no could not lock the boot picture"; exit 1; }
+  if [ -e ${KODI} ]; then
+    echo "no Kodi was started: the picture of the start is not drawn again"
+    exit 1
+  fi
+  hades-picture fb "$@"
+)
+
 # $1: show, asked of the service (which does not draw once Kodi was started), or fb, into the frame buffer
 draw() {
   if [ -s ${SCENE} ]; then
-    if [ "$1" = show ]; then hades-picture show scene boot <${SCENE}; else hades-picture fb scene <${SCENE}; fi && return 0
+    if [ "$1" = show ]; then hades-picture show scene boot <${SCENE}; else boot_fb scene <${SCENE}; fi && return 0
     # (without what is laid over it, sooner than nothing)
   fi
-  if [ "$1" = show ]; then hades-picture show ${mode} boot ${picture}; else hades-picture fb ${mode} ${picture}; fi
+  if [ "$1" = show ]; then hades-picture show ${mode} boot ${picture}; else boot_fb ${mode} ${picture}; fi
 }
 
 if [ ! -e ${SCENE} ] && console_shown; then
@@ -94,7 +115,7 @@ if [ ${r} = 3 ]; then
   # no display is on yet (the driver lights them when its frame buffer is first shown): one display shows the
   # frame buffer at its full size; several are lit black first, and each then gets its own picture
   if [ ${connected} -ge 2 ]; then
-    hades-picture fb black >/dev/null
+    boot_fb black >/dev/null
     said="$(draw show)"
     r=$?
   else

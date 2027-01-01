@@ -354,6 +354,23 @@ def everything(script, quiet=False):
     ok(grub(base, f, tail, **T) == ['theme.cfg', 'timeout=05 default=Run'], 'without the file of the menu: the start menu that there always was')
     os.rename(f'{f}/away', f'{f}/EFI/BOOT/hades-systems')
     G = {'theme': 'x/theme.txt', 'gfxterm_mode': '1280x800', 'timeout': '05'}
+    ask = flash('manual')
+    run(script, ask, *('ask' if x == '0001' else x for x in ON), *WINDOWS)
+    path = f'{ask}/EFI/BOOT/hades-systems/menu.cfg'
+    manual = open(path, encoding='ascii').read() if os.path.exists(path) else ''
+    if not quiet and manual:
+        script_check(path, 'the menu without a countdown')
+    wait = ['timeout=none default=hades']
+    ok(grub(manual, ask, tail, **G) == wait and grub(manual, ask, tail, timeout='01') == wait,
+       'wait for a choice, with pictures or as text')
+    ok(grub(manual, ask, tail, **G, ENTRIES='') == ['timeout=05 default=hades'],
+       'nothing else to start: no indefinite wait')
+    ok(grub(manual, ask, 'entry1', **G, chosen_by='person') == ['bootnext 0001', 'reboot'],
+       'a person can still choose SteamOS without a countdown')
+    ok([grub(manual, ask, tail, **G, BACK=b) for b in ('y', 'y', '')] ==
+       [['timeout=0 default=hades'], wait, wait], 'a requested return skips the manual menu only once')
+    ok(grub(manual, ask, tail, **G, BACK='y', READONLY='y') == wait,
+       'never skip an unrecorded return in the manual menu')
     end = 'say "timeout=$timeout default=$default theme=${theme-none} icondir=${icondir-none}"'
     drawn = 'theme=(hd1,gpt1)/EFI/BOOT/hades/1280x800/systems.txt icondir=(hd1,gpt1)/EFI/BOOT/hades-systems/1280x800'
     ok(grub(text, f, end, **G) == ['timeout=05 default=boot0001 ' + drawn], 'the menu of the systems: the wait of grub.cfg, the chosen default, its theme and its pictures')
@@ -633,6 +650,8 @@ MUTATIONS = (
     ('a clean start that was asked for goes to the other system', "'\\tif [ -e \"/${hades_file}\" ]; then',", "'\\tif [ -e \"/x${hades_file}\" ]; then',"),
     ('what is said of each in English, whatever was chosen', "[PICTURE, 'menu', lang, ", "[PICTURE, 'menu', 'en_gb', "),
     ('a language that is not whole is used', '-f "${prefix}/hades-lang/ready" ]', '-n "${prefix}" ]'),
+    ('a manual choice still times out', "if args['default'] == 'ask':", "if False:"),
+    ('waiting with no second system', 'if [ "${hades_there}" = "yes" ]; then', 'if [ -n "yes" ]; then'),
 )
 
 

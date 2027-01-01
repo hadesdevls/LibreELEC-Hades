@@ -3,7 +3,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # Host test of the check of the output for Dolby Vision at the start (output-check.sh of packages/sysutils/hades-diag/scripts,
-# which hades-output-check.service runs before Kodi): on a Radeon RX 400 or RX 500 the start checks by itself, once a
+# which hades-output-check.service runs before Kodi): on a Radeon RX 400, RX 500 or Vega the start checks by itself, once a
 # notice said what the screen is going to do, and only where the check says that it is due; nobody else sees anything. What
 # a person chose for the option of the boot menus counts, also from before 3.0 and where the menus lost it; not while Kodi
 # has its safe picture; the picture of the start comes back after it. The paths of the script are moved into a folder; the

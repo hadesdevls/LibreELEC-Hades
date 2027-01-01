@@ -6,6 +6,7 @@
 # No real D-Bus, Kodi, network, disks or settings.
 import asyncio
 import copy
+import re
 import runpy
 import sys
 import threading
@@ -26,14 +27,17 @@ class Row:
     def setProperty(self, name, value):
         self.props[name.lower()] = value
 
+    def getLabel(self):
+        return self.label
+
 
 oe = NS(listObject={'netlist': 1200, 'list': 1100}, XBMC_USER_HOME='', _=str)
 bus = NS(Listener=object, Agent=object, PATH_TECH_WIFI='/net/connman/technology/wifi',
          PATH_TECH_ETHERNET='/net/connman/technology/ethernet')
 sys.modules.update(
     oe=oe, dbus_connman=bus, modules=NS(Module=object), dbussy=NS(DBusError=RuntimeError),
-    log=NS(DEBUG=0, INFO=1, log=lambda *a: None, log_function=lambda: lambda f: f),
-    xbmc=NS(executebuiltin=lambda *_: None), xbmcgui=NS(WindowXMLDialog=object, Dialog=object, ListItem=Row),
+    log=NS(DEBUG=0, INFO=1, ERROR=4, log=lambda *a: None, log_function=lambda: lambda f: f),
+    xbmc=NS(executebuiltin=lambda *_: None, getLocalizedString=lambda n: 'kodi %d' % n), xbmcgui=NS(WindowXMLDialog=object, Dialog=object, ListItem=Row),
     xbmcaddon=NS(Addon=lambda **kw: NS(getAddonInfo=str)), defaults=NS(wizard={'order': ['connman', 'services']}),
     regdomain=NS(), ui_tools=NS())
 lib = Path(sys.argv.pop(1)) / 'resources/lib'
@@ -116,6 +120,35 @@ class ConnectionPages(unittest.TestCase):
         self.rows.reset.assert_not_called()
         self.rows.addItem.assert_not_called()
         self.window.setFocusId.assert_not_called()
+
+    def test_row_keeps_focus(self):
+        # (the key that opened a window comes after it, when Kodi has the focus on the menu for a moment)
+        oe.CANCEL = (9, 10, 92, 216, 247, 257, 275, 61467, 61448)
+        self.show(0)
+        self.window.setFocusId.reset_mock()
+        self.window.onAction(NS(getId=lambda: 7))
+        self.assertEqual(self.window.setFocusId.call_args_list, [], 'the focus was kept on the menu')
+        self.menu.getSelectedPosition.return_value = 1
+        self.window.onAction(NS(getId=lambda: 4))
+        self.window.setFocusId.assert_called_once_with(1000)
+
+    def test_windows_say_what_they_ask(self):
+        asked = []
+        no = lambda said='': lambda kind, title, *a: asked.append(title) or said
+        sys.modules['xbmc'].Keyboard = lambda text, title='', *a: asked.append(title) or NS(doModal=lambda: None, isConfirmed=lambda: False)
+        kept, sys.modules['xbmcgui'].Dialog = sys.modules['xbmcgui'].Dialog, lambda: NS(numeric=no(), browse=no())
+        self.addCleanup(setattr, sys.modules['xbmcgui'], 'Dialog', kept)
+        self.show(0)
+        lines = self.window.getControl(1100)
+        for kind in ('text', 'num', 'ip', 'file', 'folder'):
+            line = lines.getSelectedItem.return_value = Row('Its label')
+            line.setProperty('typ', kind)
+            line.setProperty('menuname', 'Timeserver')
+            self.window.onClick(1100)
+        self.assertEqual(asked, ['Timeserver'] * 5)
+        line.setProperty('menuname', '')
+        self.window.onClick(1100)
+        self.assertEqual(asked[5:], ['Its label'])
 
     def adapter(self):
         asyncio.run(self.listener.on_technologies_changed())
@@ -542,6 +575,39 @@ class ConnectionPages(unittest.TestCase):
         self.assertEqual(row.getProperty('Strength'), '72')
         self.assertEqual(row.getProperty('State'), 'ready')
         self.assertEqual(bus.manager_get_services.call_count, 2)
+
+    def test_state_in_words(self):
+        # What ConnMan calls a state is the same in every language: a row says it with the words of the interface.
+        said = {'online': 'kodi 15207', 'ready': 'kodi 15207', 'association': '35245', 'configuration': '35245',
+                'failure': '35246', 'idle': '', 'disconnect': '', 'something new': 'something new'}
+        how = {'dhcp': 'kodi 148', 'manual': 'kodi 413', 'auto': 'kodi 36588', 'fixed': 'kodi 147', 'off': 'kodi 351'}
+        self.show(3)
+        for state, words in said.items():
+            for method, way in how.items():
+                listed = services()
+                listed[0][1].update({'State': state, 'IPv4': {'Method': method}})
+                bus.manager_get_services.return_value = listed
+                self.network.menu_connections(None, force=True)
+                row = self.network.listItems[service]
+                self.assertEqual((row.getProperty('State'), row.getProperty('StateSaid')), (state, words))
+                self.assertEqual((row.getProperty('Method'), row.getProperty('MethodSaid')), (method, way))
+        for state, words in said.items():
+            self.prop('State', state)
+            self.assertEqual((row.getProperty('State'), row.getProperty('StateSaid')), (state, words))
+        for method, way in how.items():
+            self.prop('IPv4', {'Method': method})
+            self.assertEqual((row.getProperty('Method'), row.getProperty('MethodSaid')), (method, way))
+
+    def test_state_shown(self):
+        # The windows show those words, and never ConnMan's own; facts are parted by spaces.
+        shown = 0
+        for path in (lib.parent / 'skins/Default/1080i').glob('*.xml'):
+            text = path.read_text(encoding='utf-8')
+            self.assertNotIn('\u00b7', text, path.name)
+            for words in re.findall(r'<(?:label|info)>(.*?)</(?:label|info)>', text):
+                self.assertNotRegex(words, r'Property\((State|Method)\)', path.name)
+                shown += 'Property(StateSaid)' in words or 'Property(MethodSaid)' in words
+        self.assertEqual(shown, 27)
 
     def test_ipv4_method_only(self):
         self.show(3)

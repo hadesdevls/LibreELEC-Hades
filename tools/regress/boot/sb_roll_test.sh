@@ -89,7 +89,7 @@ EOF
 extract() {
   local fn
   {
-    grep -E '^(HADES_FLASH_JOURNAL|HADES_FLASH_OLD|HADES_ROLL_DIR|HADES_ROLL_RECOVER|HADES_ROLL_KERNEL|HADES_FLASH_CLEAR_MARK)=' "$1"
+    grep -E '^(HADES_FLASH_JOURNAL|HADES_FLASH_OLD|HADES_ROLL_DIR|HADES_ROLL_RECOVER|HADES_ROLL_YES|HADES_ROLL_KERNEL|HADES_FLASH_CLEAR_MARK)=' "$1"
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" || index($0, f "() { # ") == 1 {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
@@ -517,8 +517,8 @@ while IFS='|' read -r m prog; do
 done << 'MUT'
 M1|s|^    copy_k=\$(hades_roll_strip "\$k" "\$HADES_FLASH_OLD/KERNEL")$|    copy_k=$old_k; cp "$k" "$HADES_FLASH_OLD/KERNEL"|
 M2|s/^    if \[ -n "\$h" \] \&\& \[ "\$h" = "\$c" \]; then$/    if true; then/
-M3|s/^    if hades_confirm older "\$2"; then$/    if true; then/
-M4|s/^    if hades_confirm older "\$2"; then$/    if hades_confirm older ""; then/
+M3|s/^    if \[ "\$HADES_ROLL_YES" = yes \] || hades_confirm older "\$2"; then$/    if true; then/
+M4|s/^    if \[ "\$HADES_ROLL_YES" = yes \] || hades_confirm older "\$2"; then$/    if hades_confirm older ""; then/
 M5|s/^        \[ -n "\$h1" \] \&\& \[ "\$h1" = "\$h2" \] \&\& rc=0$/        rc=0/
 M6|s|^HADES_ROLL_DIR=/tmp/hades-roll$|HADES_ROLL_DIR=/storage/.update/.tmp/hades-roll|
 M7|s/^  if \[ "\$(hades_md5_of "\$HADES_FLASH_OLD\/KERNEL")" != "\$1" \]; then$/  if false; then/
@@ -540,6 +540,7 @@ M22|/^hades_roll_system() {$/,/^}$/s/^       hades_system_check "\$HADES_FLASH_O
 M23|/^hades_roll_system() {$/,/^}$/s/^  if \[ "\$HADES_DRIVE_SB" = yes \] \&\& ! hades_unsealed_always; then$/  if [ "$HADES_DRIVE_SB" = yes ]; then/
 M24|s/^  if ! hades_system_umount; then$/  if ! { hades_system_umount || true; }; then/
 M25|/^hades_roll_system() {$/,/^}$/s/^  if \[ -z "\$good" \] \&\& .*$/  if false; then/
+M26|s/^HADES_ROLL_YES=""$/HADES_ROLL_YES=yes/
 MUT
 echo "sb-roll: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]
