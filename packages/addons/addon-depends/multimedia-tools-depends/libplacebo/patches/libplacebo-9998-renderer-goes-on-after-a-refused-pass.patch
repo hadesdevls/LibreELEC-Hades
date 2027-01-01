@@ -1,0 +1,152 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:10:00 +0000
+Subject: [PATCH] renderer: go on after a pass that the GPU refuses
+
+An image whose pass failed was left with the texture from before the pass
+and with a new shader. The next use of it asserts that it has only one of
+the two, also in a release build, so a driver that refused the shader of
+the deinterlacer ended the program, where the renderer means to turn the
+deinterlacer off and go on.
+
+It now has the texture where there is one, and an empty shader where there
+is not. The same after a texture that could not be made. A plane that has
+neither is not sampled, and the frame fails.
+
+The shaders of a frame that fails also go back to the dispatcher: those of
+the planes, and the one between the two passes of a separable scaler. They
+were lost, with some 5 kB for each frame.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the file changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/renderer.c b/src/renderer.c
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -604,6 +604,19 @@
+     return rr->fbos[n].elem[best_idx];
+ }
+ 
++// Leave an img whose pass failed with the texture from before that pass, or
++// with an empty shader if there is none. It never has both.
++static pl_tex img_failed(struct pass_state *pass, struct img *img)
++{
++    img->tex = img->err_tex;
++    if (!img->tex)
++        img->sh = pl_dispatch_begin(pass->rr->dp);
++    img->err_msg = NULL;
++    img->err_enum = PL_RENDER_ERR_NONE;
++    img->err_tex = NULL;
++    return img->tex;
++}
++
+ // Forcibly convert an img to `tex`, dispatching where necessary
+ static pl_tex _img_tex(struct pass_state *pass, struct img *img, pl_debug_tag tag)
+ {
+@@ -621,7 +634,7 @@
+         memset(pass->fbofmt, 0, sizeof(pass->fbofmt));
+         pl_dispatch_abort(rr->dp, &img->sh);
+         rr->errors |= PL_RENDER_ERR_FBO;
+-        return img->err_tex;
++        return img_failed(pass, img);
+     }
+ 
+     pl_assert(img->sh);
+@@ -630,21 +643,15 @@
+         .target = tex,
+     ));
+ 
+-    const char *err_msg = img->err_msg;
+-    enum pl_render_error err_enum = img->err_enum;
+-    pl_tex err_tex = img->err_tex;
+-    img->err_msg = NULL;
+-    img->err_enum = PL_RENDER_ERR_NONE;
+-    img->err_tex = NULL;
+-
+     if (!ok) {
+-        PL_ERR(rr, "%s", PL_DEF(err_msg, "Failed dispatching intermediate pass!"));
+-        rr->errors |= err_enum;
+-        img->sh = pl_dispatch_begin(rr->dp);
+-        img->tex = err_tex;
+-        return img->tex;
++        PL_ERR(rr, "%s", PL_DEF(img->err_msg, "Failed dispatching intermediate pass!"));
++        rr->errors |= img->err_enum;
++        return img_failed(pass, img);
+     }
+ 
++    img->err_msg = NULL;
++    img->err_enum = PL_RENDER_ERR_NONE;
++    img->err_tex = NULL;
+     img->tex = tex;
+     return img->tex;
+ }
+@@ -994,6 +1001,7 @@
+         };
+ 
+         src2.tex = img_tex(pass, &img);
++        pl_dispatch_abort(rr->dp, &img.sh);
+         src2.scale = 1.0;
+         ok = src2.tex && pl_shader_sample_ortho2(sh, &src2, &fparams);
+     } else {
+@@ -1592,6 +1600,8 @@
+         .components = img->comps,
+         .scale = pl_color_repr_normalize(&repr),
+     };
++    if (!src.tex)
++        return false;
+ 
+     // Divide the deband grain scale by the effective current colorspace nominal
+     // peak, to make sure the output intensity of the grain is as independent
+@@ -3550,6 +3560,14 @@
+     return rect;
+ }
+ 
++// Give up on the planes: what they still have to dispatch goes back
++static bool abort_planes(struct pass_state *pass, struct plane_state planes[4])
++{
++    for (int i = 0; i < pass->image.num_planes; i++)
++        pl_dispatch_abort(pass->rr->dp, &planes[i].img.sh);
++    return false;
++}
++
+ // This scales and merges all of the source images, and initializes pass->img.
+ static bool pass_read_image(struct pass_state *pass)
+ {
+@@ -3729,7 +3747,7 @@
+             PL_ERR(rr, "Failed dispatching plane merging shader, disabling FBOs!");
+             memset(pass->fbofmt, 0, sizeof(pass->fbofmt));
+             rr->errors |= PL_RENDER_ERR_FBO;
+-            return false;
++            return abort_planes(pass, planes);
+         }
+     }
+ 
+@@ -3918,7 +3936,7 @@
+             if (!st->img.sh && !st->img.tex) {
+                 PL_ERR(rr, "Dolby Vision: composing the luma failed");
+                 pl_dispatch_abort(rr->dp, &sh);
+-                return false;
++                return abort_planes(pass, planes);
+             }
+         }
+         if (read && st->img.sh) {
+@@ -3931,6 +3949,10 @@
+             // Image rects are already equal, no indirect scaling needed
+         } else {
+             src.tex = img_tex(pass, &st->img);
++            if (!src.tex) {
++                pl_dispatch_abort(rr->dp, &sh);
++                return abort_planes(pass, planes);
++            }
+             st->img.tex = NULL;
+             st->img.sh = pl_dispatch_begin_ex(rr->dp, true);
+             pass->exact_identity = fixed_size;
+@@ -3949,7 +3971,7 @@
+         if (!sub) {
+             if (!img_tex(pass, &st->img)) {
+                 pl_dispatch_abort(rr->dp, &sh);
+-                return false;
++                return abort_planes(pass, planes);
+             }
+ 
+             sub = sh_subpass(sh, img_sh(pass, &st->img));

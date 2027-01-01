@@ -3,8 +3,8 @@
 # Copyright (C) 2019-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="fontconfig"
-PKG_VERSION="2.18.4"
-PKG_SHA256="95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794bee3"
+PKG_VERSION="2.19.0"
+PKG_SHA256="726aa8ef573c08ae3a721ed537dea45070bd23f531b369a5b65034f4e3553227"
 PKG_LICENSE="HPND-sell-variant"
 PKG_SITE="https://www.freedesktop.org/wiki/Software/fontconfig/"
 PKG_URL="https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/${PKG_VERSION}/${PKG_NAME}-${PKG_VERSION}.tar.xz"
@@ -17,6 +17,10 @@ PKG_MESON_OPTS_TARGET="-Dxml-backend=expat \
                        -Dadditional-fonts-dirs=no \
                        -Dcache-build=disabled \
                        -Ddoc=disabled \
+                       -Dfreetype=enabled \
+                       -Dfontations=disabled \
+                       -Dtest-hooks=disabled \
+                       -Dtests-external-fonts=disabled \
                        -Dtests=disabled \
                        -Dtools=disabled"
 

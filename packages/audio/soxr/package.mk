@@ -3,8 +3,8 @@
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="soxr"
-PKG_VERSION="88eeb1a20a1854b47af268e972b2a8122110a924"
-PKG_SHA256="4a5ee859e7a5f8e3b0d7b6ff7570759934a2c8ef075cc9400d3b177dc1fd9083"
+PKG_VERSION="5542abc2ed04ee1fb3f5cf757f3d20402b166268"
+PKG_SHA256="0198507e151182c31ecffd912daf55dbb9df0008577c957ec2ad9c4cb100e871"
 PKG_LICENSE="LGPL-2.1-or-later"
 PKG_SITE="https://github.com/dofuuz/soxr"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"

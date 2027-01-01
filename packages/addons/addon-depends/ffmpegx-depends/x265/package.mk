@@ -20,7 +20,7 @@ pre_configure_target() {
   ${CMAKE} -G "Unix Makefiles" ./source
 }
 
-# Hades: x265 for the build host, for the clips of "Check this setup" (packages/mediacenter/hades-check).
+# Hades: x265 for the build host, for the clips of "Check picture and sound" (packages/mediacenter/hades-check).
 # Only the command line program, of 8 bits with the 10-bit library linked in (as x265's own
 # build/linux/multilib.sh makes it), static. So that what it encodes depends on its source and not on the
 # build host: C code only (no assembly), for the baseline of the host's architecture (without
