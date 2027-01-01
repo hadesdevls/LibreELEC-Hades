@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 //
-// The section Sound: what happens to the sound of this film, lips and voices, the equalizer, the speakers (speakers.js) and
-// the correction of the room (room.js).
+// The section Sound: what happens to the sound of this film and what is heard of it (heard.js), lips and voices, the equalizer,
+// the speakers (speakers.js), the correction of the room (room.js) and the headphones (ears.js).
 // The equalizer is that of Kodi and its file: a band that is moved here writes the file again, and Kodi draws its curve.
 import {el, set, fill, button, sheet, shut, say, hide} from './dom.js';
 import {state, pull, order, send} from './link.js';
@@ -10,8 +10,10 @@ import {page, part, row, slider, pills, note, cap, num, clamp, last, pickFile, s
 import {response, hz, db, SPAN} from './curve.js';
 import {speakers, speaker} from './speakers.js';
 import {room} from './room.js';
+import {heard} from './heard.js';
+import {headphones} from './ears.js';
 import {plays, volume} from './now.js';
-import {audio, audioNow, about, tongue, delay} from './tracks.js';
+import {audio, audioNow, calledNow, delay, again} from './tracks.js';
 import {only} from './settings.js';
 import {putSetting} from './setting.js';
 import {t} from './text.js';
@@ -176,26 +178,32 @@ export async function bringFilters(file, name) {
 
 export default function sound(shell) {
   const what = el('p', {class: 'lead'}), loud = volume(), track = row({icon: 'speaker', name: t('track.audio'), run: () => audio(shell)});
-  const tracks = el('div', {class: 'group'}, track.node);
+  const tracks = el('div', {class: 'group'}, track.node, again());
   const late = delay('audio'), lips = part(t('lips.match'), late.node, cap(t('lips.now'))), rest = el('div'), bands = equalizer();
-  const spots = speakers(), walls = room(shell);
+  const spots = speakers(shell), walls = room(shell), ears = heard({adjust: n => spots.choose(n)}), hears = part(t('heard'), ears.node);
+  const heads = headphones(shell);
   const more = only('system.audio', {'audiooutput.hadescentrelevel': [t('voices'), t('voices.why')],
     'audiooutput.hadesdrc': [t('night'), t('night.why')],
     'audiooutput.stereoupmix': [t('upmix'), t('upmix.why')]});
-  const works = el('div', {class: 'wide2 t'}, el('div', {}, bands.node, walls.node), el('div', {}, spots.node, el('section', {}, more.node),
+  const works = el('div', {class: 'wide2 t'}, el('div', {}, bands.node, walls.node), el('div', {}, spots.node, heads.node,
+    el('section', {}, more.node),
     el('section', {class: 'group'}, row({icon: 'tune', name: t('sound.all'), help: t('sound.all.why'),
       run: () => shell.open('settings', 'system.audio')}).node)));
   const node = page(t('sound'), el('div', {class: 'two t as'}, el('section', {}, what, loud.node, tracks), lips),
+    hears,
     rest,
     works);
   return {node, update() {
     const asis = !!state.sound?.asis, now = audioNow();
     set(what, {text: !plays() ? t('sound.none') : asis ? t('sound.asis') : t('sound.here')});
     loud.update();
-    hide(tracks, !now);
+    hide(tracks, !plays());
+    hide(track.node, !now);
     if (now)
-      track.set({value: tongue(now), help: about(now)});
+      track.set(calledNow(now, 'track.audio'));
     hide(lips, !plays());
+    hide(hears, !plays());
+    ears.update();
     late.update();
     fill(rest, asis, () => asis && note(t('sound.rests'), ' ', button({name: t('sound.decode'), class: 'link', run: () => sheet(t('sound.decode'), [
       el('p', {text: t('sound.decode.why')}), button({name: t('sound.decode.yes'), class: 'btn on wide', run: () => {
@@ -208,6 +216,7 @@ export default function sound(shell) {
     bands.update();
     walls.update();
     spots.update(asis);
+    heads.update();
     more.update();
   }};
 }

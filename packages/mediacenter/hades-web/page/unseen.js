@@ -7,7 +7,7 @@
 import {el, set, fill, button, icon, say, hide} from './dom.js';
 import {state, keyed, level, order, pull} from './link.js';
 import {page, part, row, cap, ago, every, list, sure} from './kit.js';
-import {FORMATS} from './now.js';
+import {outputLabel} from './now.js';
 import {t, mode as written} from './text.js';
 
 const answers = {level: () => t('no.level'), question: () => t('ask.tv'), busy: () => t('no.busy'), nothing: () => t('unseen.not'),
@@ -32,10 +32,12 @@ function facts(f) {
     out.push([false, t('unseen.bad'), t('unseen.bad.why')]);
   if (f.sleeps)
     out.push([false, t('unseen.sleeps'), t('unseen.sleeps.why')]);
-  else if (used && f.mode)
-    out.push([true, t('unseen.sends', {what: [written(f.mode), FORMATS[f.signal], f.depth && t('tv.bits', {bits: f.depth})]
-      .filter(Boolean).join(', ')}), [f.since !== undefined && t('unseen.made', {when: since(f.since)}), f.saver && t('unseen.saver')]
-      .filter(Boolean).join(' ')]);
+  else if (used && f.mode) {
+    const {label, depth} = outputLabel(f);
+    const what = [written(f.mode), label, depth].filter(Boolean).join(', ');
+    out.push([true, t('unseen.sends', {what}), [f.since !== undefined && t('unseen.made', {when: since(f.since)}),
+      f.saver && t('unseen.saver')].filter(Boolean).join(' ')]);
+  }
   return out;
 }
 

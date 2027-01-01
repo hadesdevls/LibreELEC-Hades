@@ -14,6 +14,8 @@ export const languages = () => list;
 
 /** Whether this is a computer and not something in the hand: a few texts have another way to call it (key.pc) */
 export const computer = () => matchMedia('(hover: hover) and (pointer: fine)').matches;
+/** Whether it is an iPhone or an iPad (only what they browse with has it) */
+export const apple = 'standalone' in navigator;
 /** The text of a key, with what goes in its {marks} */
 export const t = (key, more = {}) => (computer() && texts[`${key}.pc`] || (texts[key] ?? key)).replace(/\{(\w+)\}/g,
   (all, mark) => more[mark] ?? all);

@@ -3,8 +3,9 @@
 //
 // Moments: several settings changed at once with a name (day, night, dark room), when somebody says so or at an hour.
 // And the buttons of one's own on Now: up to six, of a closed list, that this phone remembers.
+import {MOST_OWN} from './about.js';
 import {el, set, fill, button, icon, sheet, shut, say, hide} from './dom.js';
-import {state, level, pull, order, send} from './link.js';
+import {state, level, pull, order, send, hurry} from './link.js';
 import {row, toggle, pills, note, cap, sure, kept, keep, num} from './kit.js';
 import {control, words} from './setting.js';
 import {settingsList} from './settings.js';
@@ -118,7 +119,7 @@ export function moments() {
       el('small', {text: [one.at && t('moment.hour', {hour: one.at}), one.profile, ...one.told.map(s => {
         const v = one.values.find(v => v[0] === s.id)?.[1];
         return `${s.n}: ${words({...s, v: Array.isArray(s.v) ? String(v).split(s.sep) : String(v)})}`;
-      })].filter(Boolean).join(' · '), dir: 'auto'}))),
+      })].filter(Boolean).join(', '), dir: 'auto'}))),
     el('div', {class: 'acts in'}, button({name: t('moment.use'), icon: 'play', class: 'btn on', run: () => play(one.id, one.name)}),
       button({name: t('moment.edit'), 'aria-label': t('moment.change', {name: one.name}), icon: 'tune', class: 'btn',
         run: () => edit(one, moments)})))));
@@ -130,7 +131,8 @@ export function moments() {
 
 // ------------------------------------------------------------------------------------------- the buttons of one's own
 
-const MOST = 6;
+// Only the video override belongs to this button. Clearing it restores the folder or the rules.
+const withoutProfile = () => state.pic?.by === 'hand' && state.pic.profile === -1;
 /** What a button may do: [id, icon, name, the permission, what it does] */
 const offers = shell => [
   ['sleep', 'timer', t('sleep'), 2, () => sleep()],
@@ -145,43 +147,33 @@ const offers = shell => [
   ['on90', 'on10', t('own.on90'), 2, () => act('seekby', 90)],
   ['dark', 'moon', t('dark'), 2, () => shell.dark()],
   ['suspend', 'power', t('power.suspend'), 2, () => sure(t('power.suspend'), t('power.stops'), t('power.suspend'), () => act('rest', 1))],
-  ['original', 'picture', t('own.plain'), 3, () => order('profile', state.pic?.profile === -2 ? -1 : -2), () => state.pic?.profile === -2],
+  ['original', 'picture', t('own.plain'), 3, () => order('profile', withoutProfile() ? -1 : -2), withoutProfile],
   ...(state.moments?.all || []).map(m => [`moment-${m.id}`, 'star', m.name, 3, () => play(m.id, m.name), () => state.moments.last === m.id]),
 ].filter(o => level() >= o[3]);
 
-function chooseOwn(shell, done) {
+/** Which ones: from the settings of this phone. They are seen on Now, beside the stop */
+export function chooseOwn(shell) {
   let mine = kept('own', []);
   const says = el('p', {class: 'cap', role: 'status'});
   const rows = offers(shell).map(([id, drawn, name]) => {
     const one = toggle({name, icon: drawn, run: on => {
-      if (on && mine.length >= MOST)
-        return set(says, {text: t('own.most', {n: num(MOST)})});
+      if (on && mine.length >= MOST_OWN)
+        return set(says, {text: t('own.most', {n: num(MOST_OWN)})});
       mine = on ? [...mine, id] : mine.filter(m => m !== id);
       keep('own', mine);
       one.set({on});
-      done();
+      hurry();
     }});
     one.set({on: mine.includes(id)});
     return one.node;
   });
-  sheet(t('own'), [el('p', {class: 'soft', text: t('own.what', {n: num(MOST)})}), el('div', {class: 'group'}, ...rows), says,
+  sheet(t('own'), [el('p', {class: 'soft', text: t('own.what', {n: num(MOST_OWN)})}), el('div', {class: 'group'}, ...rows), says,
     level() >= 3 && button({name: t('moments'), class: 'link', run: moments})]);
 }
 
+/** Those chosen, in the order that they were: [id, icon, name, what it does, how it is (or nothing)] */
 export function own(shell) {
-  const node = el('div', {class: 'own'});
-  let shown = [];
-  const update = () => {
-    const mine = kept('own', []), some = offers(shell).filter(o => mine.includes(o[0])).sort((a, b) => mine.indexOf(a[0]) - mine.indexOf(b[0]));
-    fill(node, some.map(o => o.slice(0, 3)), () => {
-      shown = some.map(([id, drawn, name, , run]) => ({id, node: button({name, icon: drawn, class: 'btn', run})}));
-      return [...shown.map(s => s.node), button({name: some.length ? t('own.change') : t('own.add'), icon: some.length ? 'tune' : 'plus',
-        bare: some.length > 0,
-        class: some.length ? 'round' : 'link', run: () => chooseOwn(shell, update)})];
-    });
-    for (const [id, , , , , is] of some)
-      if (is)
-        set(shown.find(s => s.id === id).node, {'aria-pressed': String(!!is())});
-  };
-  return {node, update};
+  const mine = kept('own', []);
+  return offers(shell).filter(o => mine.includes(o[0])).sort((a, b) => mine.indexOf(a[0]) - mine.indexOf(b[0]))
+    .map(([id, drawn, name, , run, is]) => [id, drawn, name, run, is]);
 }

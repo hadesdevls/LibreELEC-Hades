@@ -105,7 +105,8 @@ export function bend(have, eyes, told, ratio) {
       return null;
     const light = place.nitsX(x), f = !wholeNow() && mine && !empty() ? through(mine) : null;
     // (as if the film had another light: it says so in the drawing)
-    return {x, text: wholeNow() ? both(light, shows(light) ?? -1) : `${both(light, -1)} → ${some(f ? nits(f(pq(light))) : light)} nits`};
+    const text = wholeNow() ? both(light, shows(light) ?? -1) : `${both(light, -1)} → ${some(f ? nits(f(pq(light))) : light)} nits`;
+    return {x, bounds: place.b, text};
   });
   const dots = all => {
     const p = mine?.p || [];

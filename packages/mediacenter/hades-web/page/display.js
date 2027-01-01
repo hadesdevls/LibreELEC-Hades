@@ -10,7 +10,7 @@ import {seg, slider, part, row, note, cap, num, signed, radios, radio, sure} fro
 import {help} from './setting.js';
 import {halves} from './halves.js';
 import {because} from './why.js';
-import {act} from './act.js';
+import {act, toChapter} from './act.js';
 import {words as ofMeter} from './plugged.js';
 import {t} from './text.js';
 
@@ -27,28 +27,40 @@ export const failed = came => {
 };
 
 export function display(shell, node, have) {
-  let kind = null, chosen = false, grey = 0, asked = 0, files = null, filesOf = null;
+  let kind = null, chosen = false, grey = 0, asked = 0, files = null, filesOf = null, request = 0;
   const put = async (name, value) => failed(await order('handput', [name, value]));
   const why = because(shell, () => null), says = {fine: el('div'), greys: el('div'), colours: el('div')};
 
   // ---- the values, each one with its way back
   const knob = name => {
-    let one = null, told = null;
+    // A pending input can outlive a signal change. Each range keeps its own value and retry queue.
+    const ranges = new Map();
+    let active = null;
     const place = el('div', {class: 'set', 'data-id': name});
-    const unit = v => name === 'temperature' ? `${num(v)} K` : signed(v, told.dec) + (['gamma', 'tint'].includes(name) ? '' : ' %');
     const back = button({name: t('hand.back'), icon: 'undo', class: 'link', run: () => put(`${kind}.${name}`, '')});
     return {name, node: place, set(words, values) {
-      told = words.find(w => w.k === name);
+      const told = words.find(w => w.k === name);
       if (!told)
         return;
-      if (!one) {
-        one = slider({name: told.n, min: told.lo, max: told.hi, step: told.st, words: unit, zero: told.c,
-          run: v => put(`${kind}.${name}`, String(+v.toFixed(told.dec)))});
+      if (!ranges.has(kind)) {
+        const target = `${kind}.${name}`;
+        const unit = v => name === 'temperature' ? `${num(v)} K` : signed(v, told.dec) + (['gamma', 'tint'].includes(name) ? '' : ' %');
+        ranges.set(kind, slider({name: told.n, min: told.lo, max: told.hi, step: told.st, words: unit, zero: told.c,
+          run: v => put(target, String(+v.toFixed(told.dec)))}));
+      }
+      const one = ranges.get(kind);
+      one.set({value: values[name]});
+      if (!active) {
         // (what it does, once: the green and the blue do the same as the red)
         const anew = !words.slice(0, words.indexOf(told)).some(before => before.h === told.h);
         place.append(one.node, ...anew ? [help(told.h)] : [], el('div', {class: 'from pairs'}, back));
+      } else if (active !== one) {
+        const focused = document.activeElement === active.input;
+        active.node.replaceWith(one.node);
+        if (focused)
+          one.input.focus({preventScroll: true});
       }
-      one.set({value: values[name]});
+      active = one;
       set(place, {'data-changed': values[name] !== told.c ? 'yes' : null});
       hide(back.parentNode, values[name] === told.c);
     }};
@@ -78,7 +90,7 @@ export function display(shell, node, have) {
     if (!grey || asked < 0 || state.pic?.pattern !== which || i < 0)
       return;
     asked = -1;
-    act('seekto', Math.ceil(marks[i][0]) + 1);
+    toChapter(marks[i], true);
   };
   const guided = () => {
     // (it was ended at the TV, or here from the test pictures; or it never came)
@@ -98,13 +110,16 @@ export function display(shell, node, have) {
   // ---- the greys of a meter, from a file
   const greys = el('div');
   const tellGreys = now => {
-    const {greys: f = '', else: away} = now[kind], fit = (files || []).filter(one => one.curve && !one.points && !one.bad);
-    const gone = f && !away && !fit.some(one => one.f === f);
-    fill(greys, [kind, f, away, fit.map(one => one.f)], () => [radios(t('greys'), [
-      radio({name: t('greys.none'), help: t('greys.none.why'), on: !f, run: () => put(`greys.${kind}`, '')}),
-      (away || gone) && radio({name: f, help: t(gone ? 'lut.now.unreadable' : 'lut.else', {name: f}), on: true, run: () => {}}),
+    const range = kind, {greys: f = '', else: away} = now[range];
+    const pending = filesOf !== state.lut?.n || !files;
+    const fit = (pending ? [] : files).filter(one => one.curve && !one.points && !one.bad);
+    const missing = f && !away && !fit.some(one => one.f === f);
+    fill(greys, [range, f, away, pending, fit.map(one => [one.f, one.curve])], () => [radios(t('greys'), [
+      radio({name: t('greys.none'), help: t('greys.none.why'), on: !f, run: () => put(`greys.${range}`, '')}),
+      (away || missing) && radio({name: f, help: pending && missing ? '' : t(missing ? 'lut.now.unreadable' : 'lut.else', {name: f}),
+        on: true, run: () => {}}),
       ...fit.map(one => radio({name: one.f, help: t('lut.curve', {n: num(one.curve)}), on: !away && one.f === f,
-        run: () => put(`greys.${kind}`, one.f)}))].filter(Boolean)), cap(t('greys.why')),
+        run: () => put(`greys.${range}`, one.f)}))].filter(Boolean)), cap(t('greys.why')),
     el('div', {class: 'group'}, row({icon: 'plus', name: t('greys.add'), help: t('greys.add.why'), run: () => shell.calibration()}).node)]);
   };
 
@@ -133,8 +148,10 @@ export function display(shell, node, have) {
     grey = 0;
     update();
   }), of = el('p', {class: 'cap', dir: 'auto'}), other = el('div'), sides = halves();
-  const back = button({name: t('hand.all.back'), icon: 'undo', class: 'btn wide', run: () =>
-    sure(t('hand.all.back'), t(kind === 'sdr' ? 'hand.all.sdr' : 'hand.all.hdr'), t('hand.back'), () => put(kind, ''))});
+  const back = button({name: t('hand.all.back'), icon: 'undo', class: 'btn wide', run: () => {
+    const target = kind; // Confirm exactly the adjustment named in the question, even if playback changes.
+    sure(t('hand.all.back'), t(target === 'sdr' ? 'hand.all.sdr' : 'hand.all.hdr'), t('hand.back'), () => put(target, ''));
+  }});
   // (what it does by itself is what the rest of this is for by hand)
   const meter = row({icon: 'meter', name: t('meter'), help: t('meter.short'), run: () => shell.meter()});
   const measured = el('div', {class: 'group'}, meter.node);
@@ -177,13 +194,21 @@ export function display(shell, node, have) {
     for (const of of Object.keys(says))
       fill(says[of], [state.lut?.hand?.[of]], () => why(of, []));
     if (filesOf !== state.lut?.n) {
+      const ticket = ++request;
       filesOf = state.lut?.n;
+      files = null;
       const came = await pull('calibration');
-      if (came?.files) {
-        files = came.files;
-        tellGreys(now);
-      } else
+      // A new file list and a different choice of greys may both have arrived while this was on its way.
+      if (ticket !== request)
+        return;
+      if (!came?.files || filesOf !== state.lut?.n) {
         filesOf = null;
+        return;
+      }
+      files = came.files;
+      const current = have.now();
+      if (current)
+        tellGreys(current);
     }
   };
   return update;

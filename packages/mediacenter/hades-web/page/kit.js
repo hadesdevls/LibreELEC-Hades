@@ -3,8 +3,10 @@
 //
 // The controls that the sections share. Each one is {node, set(...)}: what it shows is given to it with set(), and it
 // touches only what changes. What it does is given to it with run.
+import {INK as inks} from './theme.js';
 import {el, set, fill, hide, button, icon, sheet, shut, say, buzz, draw, runs, snug, snugly} from './dom.js';
 import {state, inTouch, hurry} from './link.js';
+import {inside, keep as give} from './app.js';
 import {locale, t} from './text.js';
 
 export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -303,6 +305,8 @@ export async function readFile(file, most, take, large = () => say(t('file.large
 }
 /** Something that this phone keeps, as any other download */
 export function keepFile(name, parts, type) {
+  if (inside)
+    return give(name, parts, type);
   const url = URL.createObjectURL(new Blob(parts, {type}));
   const link = el('a', {href: url, download: name, hidden: true});
   document.body.append(link);
@@ -351,7 +355,7 @@ export function every(ms, node, run) {
   look();
 }
 
-export const INK = {paper: '#F7F6F2', ash: '#9CA1AB', light: '#FFDEB3', grid: '#ffffff14', quiet: '#ffffff70'};
+export const INK = inks;
 /**
  * A drawing as large as its place: ratio: its height for its width, or 0 to fill what holds it; draw(ctx, width, height).
  * grows: that height is the least, and it takes what is left where page.css lets it.
@@ -411,7 +415,7 @@ export const rounded = (x, left, top, wide, high, corners) =>
   x.roundRect ? x.roundRect(left, top, wide, high, corners) : x.rect(left, top, wide, high);
 /**
  * What there is under the mouse, or under a finger that rests on a drawing or goes along it, in words, with a line there.
- * read(x, y): null, nothing; or {text, x: where the line goes up, or y: where it goes across}
+ * read(x, y) returns null or the text, plot bounds and either x (vertical) or y (horizontal).
  */
 export function reads(graph, read) {
   const tip = el('span', {class: 'tip num'}), line = el('i', {class: 'tip-line'});
@@ -423,8 +427,11 @@ export function reads(graph, read) {
     if (!now)
       return;
     set(tip, {text: now.text});
-    set(line, {class: now.y === undefined ? 'tip-line' : 'tip-line across'});
-    line.style.transform = now.y === undefined ? `translateX(${now.x}px)` : `translateY(${now.y}px)`;
+    // Reuse the drawing's bounds, even after zooming or resizing. Keep the guide off both axes.
+    const {bounds: b, x, y} = now, vertical = y === undefined;
+    line.style.width = vertical ? '1px' : `${Math.max(0, b.r - b.l)}px`;
+    line.style.height = vertical ? `${Math.max(0, b.b - b.t)}px` : '1px';
+    line.style.transform = vertical ? `translate(${x - .5}px, ${b.t}px)` : `translate(${b.l}px, ${y - .5}px)`;
   };
   const move = e => {
     clearTimeout(bye);

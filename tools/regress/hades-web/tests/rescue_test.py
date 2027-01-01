@@ -134,6 +134,10 @@ for level, p in phones.items():
     for code in range(1, 256):
         if code in (0xF0, 0xF1, 65, 66, 67):
             continue
+        # (54 is of what is told, and here too: with nothing, all of it)
+        if code == 54:
+            check(p.order(54, '') == 'done' and not system.took(), 'list: with level %d, what is told' % level)
+            continue
         try:
             said = p.order(code, 1 if code in P.NUMBERS else 'x' if code in P.TEXTS else ('a.b', 'x') if code in P.NAMED else None)
         except Refused as e:

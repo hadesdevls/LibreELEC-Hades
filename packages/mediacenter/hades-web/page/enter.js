@@ -3,7 +3,8 @@
 //
 // Before the page: letting this phone in, with the number that both show, and what is said when it cannot be.
 import {el, button} from './dom.js';
-import {state, keyed, ask, enter, begin, isKnown, hurry} from './link.js';
+import {state, keyed, ask, enter, begin, isKnown, hurry, choose} from './link.js';
+import {codeIn, unpack, wayToApp} from './app.js';
 import {levelName, levelText} from './about.js';
 import {t} from './text.js';
 
@@ -20,22 +21,34 @@ function ownName() {
 
 /** The code on the TV comes after the # of the address, that a browser sends nobody; it is taken off the address at once */
 function code() {
-  const text = location.hash.slice(1);
-  if (!/^[\w-]{22}$/.test(text))
+  const found = codeIn(location.hash);
+  if (!found)
     return null;
   history.replaceState(null, '', location.pathname);
-  return Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/') + '=='), c => c.charCodeAt(0));
+  app = found.app ? found.secret : null;
+  return unpack(found.secret.replace(/-/g, '+').replace(/_/g, '/') + '==');
 }
+let app = null; // the letters of the code, where this phone may go on in the app
 
 let tried = null; // the code that this phone came with
 /** texts: when they are there. Only a phone that says how it is called needs them: the others are on their way already */
 export async function start(texts) {
+  if (!keyed && location.hash === '#reconnect') {
+    history.replaceState(null, '', location.pathname);
+    tried = null;
+    if (!isKnown())
+      await texts;
+    return enter();
+  }
   const secret = tried = code();
   if (secret || !isKnown())
     await texts;
   // (a key is for once, and its code may be read twice: the phone that is in goes on in)
   if (secret && keyed && isKnown())
     return enter(() => ask(secret, ownName()));
+  // (nothing of it is used yet: a code is for one)
+  if (secret && app)
+    return choose();
   if (secret)
     return ask(secret, ownName());
   return isKnown() ? enter() : ask(null, ownName());
@@ -66,10 +79,13 @@ export function gate() {
     number: () => [el('p', {text: t('number.same')}), el('div', {class: 'code num', dir: 'ltr', role: 'img', text: digits(state.digits),
       'aria-label': state.digits.split('').join(' ')}), el('p', {text: t('number.choose')})],
     welcome: () => box(t('in'), [`${levelName(state.me?.level)}. ${levelText(state.me?.level)}`.trim(), t('in.next')], go('in.start', begin)),
+    choose: () => box(t('closed'), [t('app.why')], el('a', {class: 'btn on', href: wayToApp(app), text: t('app.open')}),
+      go('other.here', () => ask(tried, ownName()), 'btn')),
     closed: () => box(t('closed'), [t('closed.why')], steps(), go('closed.ready', again)),
     busy: () => box(t('wait'), [t('wait.why')], go('retry', again)),
     silent: () => box(t('lost.none'), [t('lost.why')], go('retry', start)),
     no: () => box(t('no'), [t('no.why')], go('again', again)),
+    full: () => box(t('full'), [t('full.why')], go('again', again)),
     unknown: () => box(t('unknown'), [t('unknown.why')], steps(), go('closed.ready', again), go('retry', () => enter(), 'btn')),
     removed: () => box(t('removed'), [t('removed.why')], steps(), go('closed.ready', again)),
     ended: () => box(t('ended'), [t('ended.why')], steps(), go('closed.ready', again)),

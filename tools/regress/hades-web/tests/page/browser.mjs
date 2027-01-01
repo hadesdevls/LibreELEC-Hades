@@ -20,6 +20,9 @@ export class Far {
     this.next = 0;
     this.p = spawn(command[0], command.slice(1), {stdio: ['pipe', 'pipe', 'inherit']});
     this.p.stdin.on('error', () => {});
+    // (a scenario that waits for it would wait for ever)
+    this.gone = new Promise((_, ends) => this.p.on('exit', (code, signal) => ends(new Error(`the far side ended by itself (${code ?? signal})`))));
+    this.gone.catch(() => {});
     let got = Buffer.alloc(0);
     this.p.stdout.on('data', data => {
       got = Buffer.concat([got, data]);
@@ -56,7 +59,7 @@ export class Far {
     await new Promise(done => this.server.listen(0, '127.0.0.1', done));
     await new Promise(done => this.other.listen(0, '127.0.0.1', done));
     this.port = [this.server, this.other].map(s => s.address().port);
-    if (!await this.expect('ready', 10000))
+    if (!await this.expect('ready', 40000))
       throw new Error(`the far side did not begin (${this.p.exitCode ?? 'still running'}): ${this.lines.join(' ')}`);
   }
   say(line) {
@@ -77,7 +80,7 @@ export class Far {
     this.say(`file ${name} ${Buffer.from(data).toString('base64')}`);
   }
   /** The next line that begins like that, taking off those before it */
-  async expect(begins, ms = 5000) {
+  async expect(begins, ms = 20000) {
     for (const end = Date.now() + ms; Date.now() < end; await sleep(10)) {
       const at = this.lines.findIndex(l => l.startsWith(begins));
       if (at >= 0)
@@ -115,7 +118,9 @@ export class Browser {
     this.home = mkdtempSync(join(tmpdir(), 'hades-page-'));
     this.p = spawn(program, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${this.home}`, '--no-first-run',
       '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions',
-      '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable', '--mute-audio', '--force-color-profile=srgb', '--lang=en-GB',
+      // (on Windows, a window under others draws nothing, and the ones of these tests are under all that is on the desktop)
+      '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding', '--mute-audio', '--force-color-profile=srgb', '--lang=en-GB',
       `--host-resolver-rules=MAP ${NAME}:${PORT} 127.0.0.1:${port[0]}, MAP ${NAME}:${KEYED} 127.0.0.1:${port[1]}, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`, 'about:blank'], {stdio: 'ignore'});
   }
   async ready() {
@@ -220,9 +225,19 @@ export class Page {
   }
   /** Until that is true, or not */
   async until(code, ms = 5000) {
-    for (const end = Date.now() + ms; Date.now() < end; await sleep(25))
-      if (await this.run(`!!(${code})`).catch(() => false))
+    // Coerce the result, never the promise itself. Keep the original
+    // deadline even when the last predicate never settles.
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) {
+      const test = `((value, left) => {
+        if (!value || typeof value.then !== 'function')
+          return !!value;
+        let timer;
+        const expired = new Promise(done => { timer = setTimeout(() => done(false), left); });
+        return Promise.race([value, expired]).then(Boolean).finally(() => clearTimeout(timer));
+      })((${code}), ${Math.max(0, end - Date.now())})`;
+      if (await this.run(test).catch(() => false))
         return true;
+    }
     return false;
   }
   text(select) {

@@ -11,13 +11,17 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {Browser, Far, NAME, PORT, sleep} from './browser.mjs';
 import {FILM} from './kodi.mjs';
+import {app} from './page_app.mjs';
+import {looks} from './page_look.mjs';
+import {phone} from './page_phone.mjs';
 import {sections} from './page_sections.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url)), tree = join(here, '../../../../../packages/mediacenter/hades-web/page');
 const cut = process.argv.indexOf('--'), [program, folder, ...wanted] = process.argv.slice(2, cut), command = process.argv.slice(cut + 1);
+if (cut < 4 || !program || !folder || !command[0])
+  throw new Error('expected a browser and a picture folder, then -- and the command for far.py');
 // (the pictures of a mutant are not taken for those of the page)
 const pictures = wanted[0] === 'mutants' ? join(folder, 'mutants') : folder;
-mkdirSync(pictures, {recursive: true});
 const URL_ = `http://${NAME}:${PORT}/`;
 let checks = 0, failed = [], quiet = false;
 function check(good, what) {
@@ -121,8 +125,9 @@ const id = async far => {
 const OPS = Object.fromEntries([...readFileSync(join(tree, 'channel.js'), 'utf8').match(/export const OPS = \{(.*?)\n\};/s)[1]
   .matchAll(/(\w+): \[(\d+)(?:, '(\w+)')?/g)].map(([, name, code, kind]) => [code, [name, kind]]));
 // (what only asks how things are)
-const LOOKS = ['cover', 'more', 'moreof', 'settings', 'settingsfind', 'rows', 'art', 'card', 'cardart', 'live', 'profiles', 'signal', 'past', 'projector',
-  'calibration', 'equalizer', 'room', 'pc', 'phones', 'moments', 'keys', 'screen', 'hand', 'handlines', 'meter', 'meterreport'];
+const LOOKS = ['cover', 'more', 'moreof', 'settings', 'settingsfind', 'rows', 'art', 'card', 'cardart', 'live', 'profiles', 'signal', 'past', 'happened', 'projector', 'television',
+  'calibration', 'equalizer', 'room', 'heard', 'heardfilm', 'heardscreen', 'pc', 'phones', 'moments', 'keys', 'screen', 'hand', 'handlines', 'meter', 'meterreport',
+  'app', 'pagefiles', 'pagefile', 'wake', 'watch', 'logbefore', 'versions', 'copies', 'settingsout', 'what', 'scenes', 'scenepicture'];
 /** The orders that came to the player in a while, without those that only look: [['up'], ['seekby', -10], ['try', id, value]] */
 async function orders(far, ms = 350, all = false) {
   await sleep(ms);
@@ -155,6 +160,23 @@ const LAYOUT = `(() => {
         bad.push('cut: ' + e.className + ' ' + e.textContent.slice(0, 30));
       if (e.scrollWidth > e.clientWidth + 1 && e.clientWidth && s.overflow === 'visible' && s.display !== 'inline')
         bad.push('spills: ' + e.className + ' ' + e.textContent.slice(0, 30));
+    }
+    // (a word that is not long is never in two lines: what is beside it leaves it no room)
+    const words = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), range = document.createRange();
+    for (let n = words.nextNode(); n; n = words.nextNode()) {
+      if (!n.data.trim() || !n.parentElement.offsetParent || n.parentElement.closest('.sr, [hidden], .log, pre, code') || !shown(n.parentElement)) continue;
+      for (const m of n.data.matchAll(/[\\p{Script=Latin}\\p{Script=Cyrillic}\\p{Script=Greek}]{3,12}/gu)) {
+        range.setStart(n, m.index), range.setEnd(n, m.index + m[0].length);
+        if (new Set([...range.getClientRects()].map(r => Math.round(r.top))).size > 1 && getComputedStyle(n.parentElement).hyphens !== 'auto') bad.push('a word in two lines: ' + m[0]);
+      }
+    }
+    // (what is in one line is level: a button that a margin moves looks broken)
+    for (const box of document.querySelectorAll('.seg, .acts, .pills, .chips, .keys, .tiles, .trans, .sheet > .top')) {
+      const kids = [...box.children].filter(shown).map(k => [k, k.getBoundingClientRect()]).filter(([k, r]) => r.height && getComputedStyle(k).position !== 'absolute');
+      kids.slice(1).forEach(([k, r], i) => {
+        const [, was] = kids[i], beside = Math.min(r.bottom, was.bottom) - Math.max(r.top, was.top) > Math.min(r.height, was.height) / 2;
+        if (beside && (box.matches('.top') ? Math.abs(r.top - was.top) > 1.5 : Math.abs(r.top + r.bottom - was.top - was.bottom) > 3)) bad.push('not level in ' + box.className + ': ' + k.textContent.slice(0, 30));
+      });
     }
     for (const box of document.querySelectorAll('.keys, .trans, .tabs')) {
       const kids = [...box.children].filter(shown).map(k => k.getBoundingClientRect());
@@ -205,7 +227,8 @@ const LAYOUT = `(() => {
       const r = b.getBoundingClientRect(), a = b.parentElement.getBoundingClientRect();
       if (r.left < a.left - 1 || r.right > a.right + 1 || b.scrollWidth > b.clientWidth + 1) bad.push('a profile is cut: ' + b.textContent);
     }
-    for (const b of [...document.querySelectorAll('#app button')].filter(shown)) {
+    // (a name in the room is not what a finger touches: the one nearest to it is, as far as 34: roomhand)
+    for (const b of [...document.querySelectorAll('#app button')].filter(b => shown(b) && !b.closest('.hall .seats'))) {
       const r = b.getBoundingClientRect();
       if (r.width < 40 || r.height < 40) bad.push('small for a finger: ' + (b.ariaLabel || b.textContent) + ' ' + Math.round(r.width) + ' x ' + Math.round(r.height));
     }
@@ -232,6 +255,9 @@ async function longer(far) {
 }
 
 const more = sections({CODES, LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_});
+const mine = await looks({tree, pictures, check, same, enters, film, orders, does, URL_, sleep});
+const handy = phone({LAYOUT, tree, pictures, check, same, enters, film, idle, orders, does, phase, URL_, tools: more.tools});
+const inApp = app({tree, pictures, check, same, enters, film, does, press, phase, id, URL_, tools: more.tools});
 
 // ------------------------------------------------------------------------------- the scenarios
 const SCENARIOS = {
@@ -274,7 +300,7 @@ const SCENARIOS = {
     await page.shot(join(pictures, 'closed.png'));
     far.kodi('window');
     await far.expect('secret ');
-    await press(page, 'It is on the TV now');
+    await press(page, 'Continue');
     check(await phase(page, 'number'), 'in: by the address too');
     await page.shot(join(pictures, 'number.png'));
     const ask = (await far.expect('ask ')).split(' ');
@@ -303,7 +329,7 @@ const SCENARIOS = {
     film(far);
     await page.tap('[data-tab=now]');
     check(await page.until(`document.querySelector('.hero h1')?.textContent === 'First light'`), 'now: the film');
-    check(await page.text('.hero .soft') === '2025 · Chapter 4, A light far out', `now: its chapter: ${await page.text('.hero .soft')}`);
+    check(await page.text('.hero .soft') === '2025, Chapter 4, A light far out', `now: its chapter: ${await page.text('.hero .soft')}`);
     check(await page.run(`document.querySelectorAll('.track .bar > *').length`) === 6, 'now: a piece of the bar for each chapter');
     check(await page.until(`document.querySelector('img.art')?.naturalWidth === 480`), 'now: its picture');
     // the original, when the player has it: larger than what goes at once, and the small one is there until it comes
@@ -319,8 +345,12 @@ const SCENARIOS = {
     const [at, left] = await page.run(`[...document.querySelectorAll('.times span')].map(s => s.textContent)`);
     check(/^1:1(7:59|8:0[0-4])$/.test(at), `now: where it is: ${at}`);
     check(await page.until(`document.querySelector('.times span').textContent !== '${at}'`, 2500), 'now: the time goes on by itself');
-    check(/^48 min · ends at \d?\d:\d\d$/.test(left), `now: what is left: ${left}`);
-    check(await page.text('.story .say') === 'Your TV is getting Dolby Vision, as it is in the film.', `now: what the TV gets: ${await page.text('.story .say')}`);
+    check(/^48 min \(ends at \d?\d:\d\d\)$/.test(left), `now: what is left: ${left}`);
+    check(await page.text('.story h2') === 'Signal' && await page.text('.story .say') === 'Dolby Vision' &&
+      await page.text('.story .stop:nth-child(1) b') === 'Dolby Vision, FEL' &&
+      await page.text('.story .stop:nth-child(2) small') === 'What Hades sends' &&
+      await page.text('.story .stop:nth-child(2) b') === 'Dolby Vision' &&
+      await page.text('.story .stop:nth-child(3) b') === '3840 × 2160, 23.976 Hz', 'now: file badge, output format and timing');
     await page.shot(join(pictures, '390-now.png'));
     await does(far, 'now: pause', [['pauseto', 1]], () => page.tap(button('Pause')));
     await does(far, 'now: back and forward', [['seekby', -10], ['seekby', 10]], async () => {
@@ -333,20 +363,75 @@ const SCENARIOS = {
       await sleep(80);
       await page.tap(button('Next chapter'));
     });
+    // The next drag must still issue exactly one seek for its own position.
+    await does(far, 'now: a canceled drag sends nothing', [], async () => {
+      await page.touch('touchStart', [await page.at('.track', 0.55)]);
+      await page.touch('touchCancel', []);
+      check(!(await page.run(`document.querySelector('.track').classList.contains('held')`)), 'now: released after cancel');
+    });
     await does(far, 'now: a finger on the time', o => o.length === 1 && o[0][0] === 'seekto' && Math.abs(o[0][1] - 1887) < 40, async () => {
       const from = await page.at('.track', 0.62), to = await page.at('.track', 0.25);
       await page.drag([from], [to]);
     });
     check(/^3[01]:/.test(await page.text('.times span')), `now: it is there at once: ${await page.text('.times span')}`);
+    // A promise is truthy even when the new playback has not reached this page.
+    check(!await page.until('Promise.resolve(false)', 100), 'now: an unmet async condition is false');
+    check(!await page.until('new Promise(() => {})', 100), 'now: an unresolved condition times out');
+    check(await page.until('Promise.resolve(true)'), 'now: an async condition can pass');
+    // The two playbacks have identical labels, cover and chapters.
+    const restart = async playback => {
+      far.tell('now', 1, {...FILM, cover: 'a1+', playback});
+      check(await page.until(`import('/link.js').then(m => m.state.now.playback === '${playback}')`),
+        'now: observed playback ' + playback);
+    };
+    await restart('42');
+    await does(far, 'now: restarting a title cancels a drag', [], async () => {
+      await page.touch('touchStart', [await page.at('.track', 0.55)]);
+      check(await page.run(`document.querySelector('.track').classList.contains('held')`), 'now: started dragging');
+      await restart('43');
+      await page.touch('touchEnd', []);
+      check(!await page.run(`document.querySelector('.track').classList.contains('held')`), 'now: released after restart');
+    });
+    await does(far, 'now: the next press belongs to the new playback', [['jump', '43', 'chapter/1']], () =>
+      page.tap(button('Next chapter')));
+    const pickChapter = async () => {
+      await page.tap('.hero .in');
+      check(await page.until(`document.querySelectorAll('.sheet [role=radio]').length === 6`), 'now: chapter picker is open');
+      await page.run(`void (window.chosenChapter = document.querySelectorAll('.sheet [role=radio]')[1])`);
+    };
+    await does(far, 'now: no old chapter after restart', [], async () => {
+      await pickChapter();
+      await restart('44');
+      check(!await page.run(`!!document.querySelector('.sheet')`), 'now: restarting closes the chapter list');
+      await page.run('chosenChapter.click()');
+    });
+    await does(far, 'now: no old chapter after a change of times', [], async () => {
+      await pickChapter();
+      far.tell('marks', 1, MARKS.map(([at, name], i) => [i === 1 ? 995 : at, name]));
+      check(await page.until(`import('/link.js').then(m => m.state.marks[1][0] === 995)`), 'now: chapter times changed');
+      check(!await page.run(`!!document.querySelector('.sheet')`), 'now: changing times closes the chapter list');
+      await page.run('chosenChapter.click()');
+    });
+    await does(far, 'now: a fresh chapter belongs to the new playback', [['jump', '44', 'seekto/995']], async () => {
+      await pickChapter();
+      await page.run('chosenChapter.click()');
+    });
     await does(far, 'now: the volume', o => o.length > 0 && o.every(q => q[0] === 'volumeto') && Math.abs(o.at(-1)[1] - 30) < 4, async () => {
       const from = await page.at('#volume', 0.6), to = await page.at('#volume', 0.3);
       await page.drag([from], [to]);
     });
     far.tell('vol', 1, {form: 'level', muted: false, level: await page.run(`+document.querySelector('#volume').value`)}); // (it is there: it is not asked for any more)
     await sleep(300);
-    // the stop: by its name, away from the pause; and where it is beside the pause, with two touches
-    const between = await page.run(`(() => { const r = b => b.getBoundingClientRect(); return r([...document.querySelectorAll('.now button')].find(b => b.textContent === 'Stop')).top - r(document.querySelector('.trans .big')).bottom; })()`);
-    check(between >= 12, `now: the stop is not against the pause: ${between}`);
+    // the stop: a line below the pause, the first of the tiles, and seen without moving the page; and where it is beside the
+    // pause, with two touches
+    far.tell('buttons', 2, {again: false, info: false, ears: true});
+    await page.until(`document.querySelectorAll('.tiles button').length === 4`);
+    await page.run('scrollTo(0, 0)');
+    await sleep(200);
+    const lies = await page.run(`(() => { const r = b => b.getBoundingClientRect(), stop = document.querySelector('.tiles button'), big = r(document.querySelector('.trans .big'));
+      return [stop.textContent, r(stop).top - big.bottom, r(stop).left < big.left && r(stop).right < big.left, r(document.querySelector('.nav')).top - r(stop).bottom]; })()`);
+    check(lies[0] === 'Stop' && lies[1] >= 24 && lies[2], `now: the stop is not against the pause: ${lies}`);
+    check(lies[3] >= 0, `now: all of it is seen at once: ${lies}`);
     await does(far, 'now: stop', [['stop']], () => press(page, 'Stop'));
     await page.tap('[data-tab=library]');
     check(await page.until(`document.querySelector('.mini')?.checkVisibility() && document.querySelector('main.library h1')`), 'now: what plays, under the other sections');
@@ -359,10 +444,39 @@ const SCENARIOS = {
     await page.tap('[data-tab=now]');
     await page.until(`document.querySelector('.hero h1')`);
     // what it is told changes what it shows
+    await press(page, 'Show details');
+    far.tell('out', 1, {});
+    check(await page.until(`document.querySelector('.story').hidden && !document.querySelector('.story .say').textContent &&
+      !document.querySelector('.story .stop') && !document.querySelector('#facts').textContent && document.querySelector('#facts').hidden &&
+      document.querySelector('.story .link').getAttribute('aria-expanded') === 'false'`), 'now: no stale signal or open facts after playback');
+    far.tell('out', 1, OUT);
+    check(await page.until(`!document.querySelector('.story').hidden && document.querySelector('.story .say').textContent === 'Dolby Vision' &&
+      document.querySelector('.story .stop b')?.textContent === 'Dolby Vision, FEL' && document.querySelector('#facts').hidden`),
+      'now: the same playback details return after a gap, with the figures closed');
+    const nowDepth = async (out, label, value) => {
+      far.tell('out', 1, {...OUT, state: 'ready', ...out});
+      check(await page.until(`document.querySelector('.story .stop:nth-child(2) b')?.textContent === ${JSON.stringify(label)} &&
+        document.querySelector('#facts div:nth-child(2) dd')?.textContent === ${JSON.stringify(value)}`), `now: ${label}, ${value}`);
+    };
+    await nowDepth({depthkind: 'dv', transport: 'source'}, 'Dolby Vision, Standard', '8 bits that carry 12-bit Dolby Vision');
+    await nowDepth({depthkind: 'dv', transport: 'lowlatency'}, 'Dolby Vision, Low-Latency', 'YCbCr 4:2:2, 12 bits');
+    await nowDepth({depthkind: 'dv', transport: 'lowlatency', carries: 'rgb'}, 'Dolby Vision, Low-Latency', 'RGB, 8 bits');
+    for (const fields of [{state: 'changing', transport: 'source'}, {state: 'ready'}, {state: 'ready', transport: 'lowlatency', vsif: 'hdmi14b'}]) {
+      far.tell('out', 1, {...OUT, depthkind: 'dv', ...fields});
+      check(await page.until(`document.querySelector('.story .stop:nth-child(2) b')?.textContent === 'Dolby Vision' &&
+        ![...document.querySelectorAll('#facts dt')].some(k => k.textContent === 'Colour depth')`), 'now: wait for a consistent transport');
+      await nowDepth({depthkind: 'dv', transport: 'source'}, 'Dolby Vision, Standard', '8 bits that carry 12-bit Dolby Vision');
+    }
+    await nowDepth({signal: 'pq', depthkind: 'upto', depth: '10'}, 'HDR10', 'Up to 10 bits: set by the driver');
+    far.tell('out', 1, {signal: 'pq'});
+    check(await page.until(`document.querySelector('.story .say').textContent === 'HDR10' &&
+      document.querySelectorAll('.story .stop').length === 1 && document.querySelector('.story .stop small').textContent === 'What Hades sends'`),
+      'now: output alone, no invented file format or stale mode');
     far.tell('out', 1, {...OUT, signal: 'pq'});
-    check(await page.until(`document.querySelector('.story .say').textContent === 'This film is in Dolby Vision, and your TV is getting HDR10.'`),
-      'now: what the TV gets when it is something else');
-    await press(page, 'Show the figures');
+    check(await page.until(`document.querySelector('.story .say').textContent === 'Dolby Vision → HDR10' &&
+      document.querySelector('.story .say').dir === 'ltr' && document.querySelector('.story .stop:nth-child(2) b').textContent === 'HDR10'`),
+      'now: file and output can differ without evidence of conversion or screen reception');
+    await press(page, 'Show details');
     check((await page.text('#facts'))?.includes('3840 × 2160, 23.976 Hz'), 'now: the figures');
     const figures = await page.run(`import('/text.js').then(async m => { await m.choose('es_es');
       const own = ['3840x2160 @ 23.976 Hz', '1920x1080 @ 60.000 Hz', '3840x2160 @ 119.880 Hz'].map(m.mode).join('; ');
@@ -382,7 +496,7 @@ const SCENARIOS = {
     check(same(named, {'sr_rs@latin': 'sr-Latn-RS ltr 1920 × 1080, 60 Hz', 'ar_sa': 'ar-SA rtl 1920 × 1080, 60 Hz', 'fa_ir': 'fa-IR rtl 1920 × 1080, 60 Hz', 'eo': 'eo ltr 1920 × 1080, 60 Hz',
       'my_mm': 'my-MM ltr 1920 × 1080, 60 Hz', 'en_gb': 'en-GB ltr 1920 × 1080, 60 Hz'}), `now: a language, its side and its figures: ${JSON.stringify(named)}`);
     far.tell('vol', 1, {form: 'theirs', muted: false});
-    check(await page.until(`document.querySelector('.volume .small:not([hidden])')?.textContent.startsWith('The sound leaves untouched')`) &&
+    check(await page.until(`document.querySelector('.volume .small:not([hidden])')?.textContent.startsWith('The sound is sent untouched')`) &&
       await page.run(`document.querySelector('#volume').offsetParent === null`), 'now: a volume that is not the player\'s');
     far.tell('now', 1, {...FILM, s: 'pause', speed: 0, t: 60000});
     check(await page.until(`document.querySelector('.times span').textContent === '1:00' && document.querySelector('${button('Play')}')`), 'now: paused');
@@ -390,7 +504,7 @@ const SCENARIOS = {
     check(await page.text('.times span') === '1:00', 'now: paused, the time stands still');
     idle(far);
     check(await page.until(`document.querySelector('.hero h1').textContent === 'Nothing is playing'`), 'now: nothing');
-    check(await page.run(`![...document.querySelectorAll('button')].some(b => b.textContent === 'Stop' && b.checkVisibility())`), 'now: nor what to stop');
+    check(await page.run(`![...document.querySelectorAll('button')].some(b => (b.ariaLabel || b.textContent) === 'Stop' && b.checkVisibility())`), 'now: nor what to stop');
     await sleep(100);
     await page.shot(join(pictures, '390-now-nothing.png'));
     return [page];
@@ -402,7 +516,7 @@ const SCENARIOS = {
     check(await page.until(`document.querySelector('.focus b')?.textContent === 'Films'`), 'remote: what is chosen on the TV');
     check(await page.text('.focus small') === 'On the TV: Home', 'remote: and where');
     const keys = `[...document.querySelectorAll('.keys button')].filter(b => b.checkVisibility()).map(b => b.textContent + (b.disabled ? ' (off)' : '')).join()`;
-    check(await page.run(keys) === 'Back,Home,Options,Info,Keyboard,In the dark', `remote: with nothing on, no key that does nothing: ${await page.run(keys)}`);
+    check(await page.run(keys) === 'Back,Home,Options,Info,Keyboard,Gestures', `remote: with nothing on, no key that does nothing: ${await page.run(keys)}`);
     await page.shot(join(pictures, '390-remote.png'));
     await does(far, 'remote: the keys of the disc', [['up'], ['right'], ['down'], ['left'], ['ok']], async () => {
       for (const what of ['.hub .u', '.hub .r', '.hub .d', '.hub .l', '.hub .o']) {
@@ -417,8 +531,11 @@ const SCENARIOS = {
       }
       await page.tap(button('Mute'));
     });
-    // what was pressed lights up on its side; the light of the eclipse is of the mark, and does not move
-    const light = `(() => { const d = document.querySelector('.disc'); return [d.dataset.went, getComputedStyle(d.querySelector('.sun')).transform, getComputedStyle(d.querySelector('.r svg')).transform]; })()`;
+    // the ring is clean: there is nothing on it but its arrows and OK, and round it only what is of the volume
+    check(await page.run(`[...document.querySelector('.disc').children].map(e => e.localName === 'svg' ? 'svg' : e.classList[0]).join() === 'svg,hub,volk,volk,volk,vols' &&
+      ['before', 'after'].every(p => { const is = getComputedStyle(document.querySelector('.hub'), '::' + p); return is.content === 'none' || is.opacity === '0'; })`), 'remote: a clean ring, with nothing that shines on it');
+    // what was pressed lights up on its side, and stays where it is
+    const light = `(() => { const d = document.querySelector('.disc'); return [d.dataset.went, getComputedStyle(d.querySelector('.hub')).transform, getComputedStyle(d.querySelector('.r svg')).transform]; })()`;
     await page.run(`(() => { const d = document.querySelector('.disc'); window.lit = []; new MutationObserver(() => lit.push(${light})).observe(d, {attributes: true, attributeFilter: ['data-went']}); })()`);
     const still = (await page.run(light))[1];
     await does(far, 'remote: to the right', [['right']], () => page.tap('.hub .r'));
@@ -434,10 +551,30 @@ const SCENARIOS = {
       await sleep(1000);
       await page.touch('touchEnd', []);
     });
+    far.tell('focus', 2, {...HOME, activation: 45, text: 'Highlights'});
+    check(await page.until(`document.querySelector('.focus b')?.textContent === 'Highlights'`), 'remote: first window of a gesture');
+    await does(far, 'remote: hold the original activation through a new window',
+      o => o.length >= 3 && o.length <= 12 && same(o[0], ['down']) && o.slice(1).every(k => same(k, ['heldarrow', 181])),
+      async () => {
+        const at = await page.at('.hub .d', 0.5, 0.7);
+        await page.touch('touchStart', [at]);
+        await sleep(580);
+        far.tell('focus', 2, {...HOME, activation: 46, text: 'Tracks'});
+        check(await page.until(`document.querySelector('.focus b')?.textContent === 'Tracks'`), 'remote: a different window');
+        await sleep(460);
+        await page.touch('touchEnd', []);
+      });
+    await does(far, 'remote: let go and tap again', [['down']], () => page.tap('.hub .d'));
+    far.tell('focus', 2, HOME);
     await does(far, 'remote: louder and softer', [['volumeby', 2], ['volumeby', -2]], async () => {
       await page.tap('.volk.b');
       await sleep(80);
       await page.tap('.volk.a');
+    });
+    await does(far, 'remote: canceling a tap on the ring leaves the volume alone', [], async () => {
+      const r = await page.run(`document.querySelector('.disc').offsetWidth * 150 / 320`);
+      await page.touch('touchStart', [[middle[0], middle[1] - r]]);
+      await page.touch('touchCancel', []);
     });
     await does(far, 'remote: the ring turns the volume', o => o.length > 1 && o.every(q => q[0] === 'volumeto') && o.at(-1)[1] > 60 && o.at(-1)[1] < 80,
       async () => {
@@ -463,7 +600,7 @@ const SCENARIOS = {
     });
     // with something on: the pause and the stop, one at each end
     film(far);
-    check(await page.until(`${keys} === 'Back,Home,Options,Info,Pause,Keyboard,In the dark,Stop'`), `remote: with a film: ${await page.run(keys)}`);
+    check(await page.until(`${keys} === 'Back,Home,Options,Info,Pause,Keyboard,Gestures,Stop'`), `remote: with a film: ${await page.run(keys)}`);
     await does(far, 'remote: pause and stop', [['pauseto', 1], ['stop']], async () => {
       await press(page, 'Pause');
       await sleep(60);
@@ -476,15 +613,28 @@ const SCENARIOS = {
     // a window of the settings: it says why, and the way out works
     far.tell('focus', 2, {window: 'Settings', text: 'System', full: false, needs: 4, question: false});
     far.kodi('front 10004');
-    check(await page.until(`document.querySelector('.focus b').textContent.startsWith('It needs a phone that may administer')`), 'remote: in the settings');
+    check(await page.until(`document.querySelector('.focus b').textContent.startsWith('Needs an administrator phone')`), 'remote: in the settings');
     await does(far, 'remote: in the settings', [['down']], () => page.tap('.hub .d'));
     check(await page.until(`document.querySelector('#say.on')?.textContent.startsWith('The settings need')`), 'remote: why it does nothing there');
     await page.shot(join(pictures, '390-remote-settings.png'));
+    far.tell('vol', 1, {form: 'steps', tv: true});
+    const reported = `document.querySelector('.volk.c').getAttribute('aria-pressed')`;
+    check(await page.until(`${reported} === null && document.querySelector('.disc .vols').textContent === 'Set the volume on the TV or sound bar'`),
+      'remote: no mute estimate for a TV');
+    await does(far, 'remote: send one mute key over HDMI', [['mute']], () => page.tap('.volk.c'));
+    check(await page.run(`${reported} === null`), 'remote: accepting a key does not confirm mute');
+    far.tell('vol', 1, {form: 'steps', tv: true, muted: true});
+    check(await page.until(`${reported} === 'true'`), 'remote: TV reported mute');
+    far.tell('vol', 1, {form: 'steps', tv: false});
+    check(await page.until(`${reported} === null && document.querySelector('.disc .vols').textContent === 'Receiver volume'`),
+      'remote: TV status does not follow a change to an amplifier');
+    far.tell('vol', 1, {form: 'steps', tv: false, muted: false});
+    check(await page.until(`${reported} === 'false'`), 'remote: amplifier reported unmuted');
     far.tell('vol', 1, {form: 'theirs', muted: false});
-    check(await page.until(`document.querySelector('.disc .vols').textContent === 'Volume: on the TV or the sound bar'`) &&
+    check(await page.until(`document.querySelector('.disc .vols').textContent === 'Set the volume on the TV or sound bar'`) &&
       await page.run(`![...document.querySelectorAll('.volk, .disc .knob, .disc .arc')].some(e => e.checkVisibility())`), 'remote: a volume that is not the player\'s: nothing that would not turn it');
     far.tell('focus', 2, {window: 'Hades', text: '', full: false, needs: 2, question: true});
-    check(await page.until(`document.querySelector('.focus b').textContent === 'Only the remote of the TV can answer this'`), 'remote: the question of the TV');
+    check(await page.until(`document.querySelector('.focus b').textContent === 'Only the TV remote can answer this'`), 'remote: the question of the TV');
     return [page];
   },
 
@@ -520,7 +670,7 @@ const SCENARIOS = {
     check(await page.until(`!document.querySelector('.sheet')`), 'write: and it goes when the TV asks for nothing');
     await sleep(100);
     await press(page, 'Keyboard');
-    check(await page.until(`document.querySelector('#say.on')?.textContent.startsWith('The TV is not asking')`), 'write: nothing to write');
+    check(await page.until(`document.querySelector('#say.on')?.textContent.startsWith('The TV does not need any text')`), 'write: nothing to write');
     return [page];
   },
 
@@ -528,7 +678,7 @@ const SCENARIOS = {
     const page = await enters(far, await browser.page());
     film(far);
     await sleep(200);
-    await press(page, 'In the dark');
+    await press(page, 'Gestures');
     check(await page.until(`document.querySelector('.dark')`), 'dark: it opens');
     await page.shot(join(pictures, '390-dark.png'));
     const x = 195, y = 420;
@@ -546,6 +696,23 @@ const SCENARIOS = {
       await sleep(40);
       await page.touch('touchEnd', []);
     });
+    // A touchCancel ends all fingers in the browser driver. Cancel just
+    // one pointer here and finish the other in the same turn, before a tap expires.
+    const pair = (first, end) => page.run(`(() => {
+      const send = (target, type, id) => target.dispatchEvent(new PointerEvent(type, {
+        pointerType: 'touch', pointerId: id, clientX: id * 100, clientY: 420, bubbles: true
+      }));
+      for (const id of [1, 2])
+        send(document.querySelector('.dark'), 'pointerdown', id);
+      send(window, '${end}', ${first});
+      send(window, 'pointerup', ${3 - first});
+    })()`);
+    for (const first of [1, 2])
+      await does(far, 'dark: canceling either finger cancels both ' + first, [], () => pair(first, 'pointercancel'));
+    far.tell('now', 1, {...FILM, playback: '52'});
+    check(await page.until(`import('/link.js').then(m => m.state.now.playback === '52' && m.state.now.s === 'play')`),
+      'dark: playing again after the first pause');
+    await does(far, 'dark: a new pair still works', [['pauseto', 1]], () => pair(2, 'pointerup'));
     await does(far, 'dark: held', [['options']], async () => {
       await page.touch('touchStart', [[x, y]]);
       await sleep(900);
@@ -560,7 +727,14 @@ const SCENARIOS = {
     far.tell('ask', 2, null);
     check(await page.until(`document.querySelector('.dark') && !document.querySelector('.sheet')`), 'dark: and it is dark again after');
     await sleep(300);
-    await press(page, 'Leave the dark');
+    await does(far, 'dark: closing while held sends nothing', [], async () => {
+      await page.run(`document.querySelector('.dark').dispatchEvent(new PointerEvent('pointerdown', {
+        pointerType: 'touch', pointerId: 9, clientX: 195, clientY: 420, bubbles: true
+      }))`);
+      await press(page, 'Exit');
+      await sleep(800);
+      await page.run(`window.dispatchEvent(new PointerEvent('pointerup', {pointerId: 9}))`);
+    });
     check(await page.until(`!document.querySelector('.dark') && !document.getElementById('app').inert`), 'dark: out');
     return [page];
   },
@@ -596,6 +770,27 @@ const SCENARIOS = {
     far.say('porter on');
     check(await page.until(`document.querySelector('.lost[hidden]')`, 9000), 'lost: it comes back by itself');
     await does(far, 'lost: and works', [['up']], () => page.tap('.hub .u'));
+    // Just after the phone wakes there is no connection yet: a jump in a playback that has a number waits for it, once,
+    // and one meant for a playback that is over never arrives. A player that does not number them gets none.
+    const wakes = async (what, playback, after, wait) => {
+      far.tell('now', 1, {...FILM, playback});
+      check(await page.until(`import('/link.js').then(m => m.state.now.playback === ${JSON.stringify(playback)})`), `wakes: ${what}: there`);
+      far.say('porter off');
+      await sleep(600);
+      far.lines.length = 0;
+      await page.run(`void import('/link.js').then(m => { window.came = null; m.order('seekby', 10).then(c => window.came = c); m.order('seekby', 10); })`);
+      await sleep(200);
+      if (after !== playback)
+        far.tell('now', 1, {...FILM, playback: after});
+      far.say('porter on');
+      check(await page.until('window.came', 9000), `wakes: ${what}: answered`);
+      const came = await orders(far);
+      check(same(came, wait), `wakes: ${what}: ${JSON.stringify(came)}`);
+      check(await page.until(`document.querySelector('.lost[hidden]')`, 9000), `wakes: ${what}: in touch`);
+    };
+    await wakes('the same playback', '51', '51', [['jump', '51', 'seekby/20']]);
+    await wakes('another playback', '51', '52', []);
+    await wakes('no numbers', undefined, undefined, []);
     // the same phone in another window: the oldest of three gives way
     const two = await browser.page({context: page.context}), three = await browser.page({context: page.context});
     await two.go(URL_);
@@ -633,9 +828,9 @@ const SCENARIOS = {
     check(await page.until(`document.documentElement.lang === 'en-GB' && document.querySelector('.tabs [data-tab=remote]').textContent === 'Remote'`),
       'leaves: and back');
     await page.tap('.head button');
-    await press(page, 'Take this phone off the TV');
+    await press(page, 'Remove this phone from the TV');
     check(await page.run(`!!document.querySelector('.sheet')`), 'leaves: it asks first');
-    await press(page, 'Press again to take it off');
+    await press(page, 'Press again to remove it');
     check(await phase(page, 'left'), 'leaves: out');
     far.kodi('phones');
     check(!(await far.expect('phones ')).includes('|phone '), 'leaves: it is not on the list of the TV');
@@ -650,7 +845,7 @@ const SCENARIOS = {
     check(await page.run(`[...document.querySelectorAll('.tabs [data-tab]')].map(b => b.dataset.tab).join() === 'now,library' && !document.querySelector('${button('Back 10 seconds')}')`), `guest: only what a guest may: ${await page.run(`[...document.querySelectorAll('.tabs [data-tab]')].map(b => b.dataset.tab).join()`)}`);
     // (the hour comes a moment after the page: nothing is said by halves until then)
     await page.until(`document.querySelector('.note span')?.textContent.includes('ends')`);
-    check(/^You can pause, change the volume and propose a film\. This permission ends tomorrow at \d?\d:\d\d\.$/.test(await page.text('.note span')),
+    check(/^You can pause, change the volume and suggest a film\. This permission ends tomorrow at \d?\d:\d\d\.$/.test(await page.text('.note span')),
       `guest: until when: ${await page.text('.note span')}`);
     await page.shot(join(pictures, '390-guest.png'));
     await does(far, 'guest: pause', [['pauseto', 1]], () => page.tap(button('Pause')));
@@ -765,12 +960,12 @@ const SCENARIOS = {
           const far = ([x, y], [[a, b], [c, d], q]) => { const t = Math.max(0, Math.min(1, ((x - a) * (c - a) + (y - b) * (d - b)) / ((c - a) ** 2 + (d - b) ** 2 || 1))); return Math.hypot(x - a - t * (c - a), y - b - t * (d - b)) - q; };
           const [hub, , r] = round(disc.querySelector('.hub')), keys = all('.volk'), shapes = keys.map(round), arc = disc.querySelector('.arc'), knob = disc.querySelector('.halo');
           all('button').forEach(b => least('for a finger: ' + (b.ariaLabel || b.textContent), Math.min(R(b).width, R(b).height), 44));
-          shapes.forEach((s, i) => { least('from the eclipse to ' + keys[i].ariaLabel, far(hub, s) - r, 10); shapes.slice(i + 1).forEach(o => least('between two', Math.min(far(s[0], o), far(s[1], o)) - s[2], 8)); });
+          shapes.forEach((s, i) => { least('from the ring to ' + keys[i].ariaLabel, far(hub, s) - r, 10); shapes.slice(i + 1).forEach(o => least('between two', Math.min(far(s[0], o), far(s[1], o)) - s[2], 8)); });
           if (!!arc !== ${vol.form === 'level'}) bad.push('an arc where there is no level, or none where there is one');
           if (arc) {
             const m = arc.getScreenCTM(), long = arc.getTotalLength(), points = Array.from({length: 61}, (_, i) => { const p = arc.getPointAtLength(long * i / 60).matrixTransform(m); return [p.x, p.y]; });
             const [middle, , half] = round(knob);
-            least('from the eclipse to the arc', Math.min(...points.map(p => far(p, [hub, hub, r]))) - 2.5 * R(disc).width / 320, 30);
+            least('from the ring to the arc', Math.min(...points.map(p => far(p, [hub, hub, r]))) - 2.5 * R(disc).width / 320, 30);
             shapes.forEach((s, i) => { least('from the arc to ' + keys[i].ariaLabel, Math.min(...points.map(p => far(p, s))), 16); least('from what is on the arc to ' + keys[i].ariaLabel, far(middle, s) - half, 8); });
           }
           const around = [document.querySelector('.focus'), document.querySelector('.keys')].map(R), mine = [disc.querySelector('.hub'), ...arc ? [arc, knob] : [], ...all('.volk, .vols')].map(R);
@@ -778,6 +973,54 @@ const SCENARIOS = {
           if (document.documentElement.scrollHeight > innerHeight) bad.push('it does not fit: ' + (document.documentElement.scrollHeight - innerHeight));
           return [...new Set(bad)]; })()`);
         check(bad.length === 0, `disc: ${width} x ${height}, ${vol.form} ${vol.level ?? ''}: ${bad.join('; ')}`);
+      }
+    }
+    return [page];
+  },
+
+  /** What plays without a picture, and nothing at all: the ring in its place, and no word over it */
+  async bare(far, browser) {
+    await longer(far);
+    const page = await enters(far, await browser.page()), sizes = [[320, 568], [568, 320], [360, 640], [390, 844], [430, 932], [844, 390], [768, 1024], [820, 1180], [1024, 600], [1180, 820],
+      [1280, 720], [1280, 800], [1440, 900], [1920, 1200], [2560, 1440]];
+    const titles = {short: 'Up', usual: 'Cosmos Laundromat', long: 'The Extraordinarily Long Voyage of the Lighthouse Keeper and Her Three Unforgettable Dogs', nothing: null};
+    for (const [width, height] of sizes) {
+      await page.size(width, height, width < 1200, 1);
+      for (const code of ['en_gb', 'qa_zz']) {
+        await page.run(`localStorage.setItem('hades-web-language', '${code}'), localStorage.setItem('hades-web-section', 'now')`);
+        await page.go(URL_);
+        for (const [name, title] of Object.entries(titles)) {
+          idle(far);
+          if (title)
+            far.tell('now', 1, {...FILM, title, more: '2015', chapters: 0, chapter: 0, cover: undefined});
+          const what = `bare: ${width} x ${height}, ${code}, ${name}`;
+          if (!check(await page.until(`document.querySelector('main.now .hero.bare h1') && document.fonts.status === 'loaded'
+              && ${title ? `document.querySelector('.hero h1').textContent === ${JSON.stringify(title)}` : `document.querySelector('.now.empty')`}`), `${what}: it is there`))
+            continue;
+          await sleep(120);
+          const bad = await page.run(`(() => {
+            const bad = [], ring = document.querySelector('.bare .huge'), hero = document.querySelector('.hero').getBoundingClientRect(), r = ring.getBoundingClientRect(), range = document.createRange();
+            if (document.querySelector('.hero h1').getBoundingClientRect().top < hero.top - 1) bad.push('its title goes out of its place');
+            if (!ring.checkVisibility())
+              return innerHeight <= 500 ? bad : ['there is no ring'];
+            if (Math.abs(r.width - r.height) > 1 || r.width < 48) bad.push('it is ' + Math.round(r.width) + ' x ' + Math.round(r.height));
+            if (r.top < hero.top + 8 || r.bottom > hero.bottom - 8 || r.left < hero.left + 8 || r.right > hero.right - 8) bad.push('it goes out of its place');
+            const words = document.createTreeWalker(document.querySelector('#app'), NodeFilter.SHOW_TEXT);
+            for (let n = words.nextNode(); n; n = words.nextNode()) {
+              if (!n.data.trim() || !n.parentElement.checkVisibility() || n.parentElement.closest('.sr')) continue;
+              range.selectNodeContents(n);
+              for (const o of range.getClientRects()) {
+                // (from the middle of the ring to what is nearest of the line)
+                const x = Math.max(o.left, Math.min(o.right, r.left + r.width / 2)), y = Math.max(o.top, Math.min(o.bottom, r.top + r.height / 2));
+                const apart = Math.hypot(x - r.left - r.width / 2, y - r.top - r.height / 2) - r.width / 2;
+                if (apart < 6) bad.push(n.data.slice(0, 30) + ', ' + Math.round(apart) + ' from it');
+              }
+            }
+            return [...new Set(bad)]; })()`);
+          check(bad.length === 0, `${what}: ${bad.join('; ')}`);
+          if (code === 'en_gb')
+            await page.shot(join(pictures, `bare-${width}-${name}.png`));
+        }
       }
     }
     return [page];
@@ -813,22 +1056,27 @@ const SCENARIOS = {
   },
 };
 
-Object.assign(SCENARIOS, more.SCENARIOS);
+Object.assign(SCENARIOS, more.SCENARIOS, mine.SCENARIOS, handy.SCENARIOS, inApp.SCENARIOS);
 
 // ------------------------------------------------------------------------------- the other direction
 /** name: [scenario, file, text, in its place, a check that must fail] */
 const MUTANTS = {
-  'code-stays': ['in', 'enter.js', `history.replaceState(null, '', location.pathname);`, '', /the code is not left/],
+  'code-stays': ['in', 'enter.js', `history.replaceState(null, '', location.pathname);\n  app =`, `app =`, /the code is not left/],
   'kept-after-no': ['in', 'link.js', `trying = instead = ready = null;`, `trying = instead = ready = null;\n  keep({own: random(32), kodi: random(32)});`,
     /after a no nothing is kept/],
   'other-number': ['in', 'channel.js', 'commitment', 'Commitment', /./],
   'still-kept': ['lost', 'link.js', `if (bye === 'removed' || bye === 'ended' || bye === 'left')\n      keep(null);`, '', /and nothing is kept/],
+  'wake-drops': ['lost', 'link.js', `film && !numbered && (!ready`, `film && (!ready`, /wakes: the same playback/],
+  'wake-any-film': ['lost', 'link.js', `if (one.film && one.film !== currentFilm()) {`, `if (false) {`, /wakes: another playback/],
   'no-return': ['lost', 'link.js', `await pause(WAITS[tries]);`, `return;`, /it comes back by itself/],
   'no-clock': ['now', 'link.js', 'Date.now() - skew;', '0 * skew;', /the time goes on by itself/],
   'one-bar': ['now', 'now.js', `state.marks?.length > 1 ? state.marks.map`, `false ? state.marks.map`, /a piece of the bar for each chapter/],
   'title-cut': ['keyboard', 'dom.js', `Math.max(.6, .98 / wide)`, `1`, /a word of the title is in one piece/],
   'swipe-taps': ['keyboard', 'remote.js', `if (performance.now() - swiped < 350)`, `if (false)`, /a mouse over the disc/],
-  'dark-taps': ['dark', 'dark.js', `} else if (!n && !held && q.type === 'pointerup')`, `} else if (q.type === 'pointerup')`, /dark: a swipe|dark: held/],
+  'dark-taps': ['dark', 'dark.js', `} else if (!n && !held)`, `} else`, /dark: a swipe|dark: held/],
+  'dark-cancel': ['dark', 'dark.js', `if (!up)`, `if (!up && !two)`, /dark: canceling either finger/],
+  'chapter-reopen': ['now', 'playing.js', `currentFilm() === film`, `true`, /now: restarting closes the chapter list/],
+  'chapter-times': ['now', 'playing.js', `marks === state.marks`, `true`, /now: changing times closes the chapter list/],
   'password-shown': ['write', 'write.js', `type: hidden ? 'password' : 'text'`, `type: 'text'`, /a password is not shown/],
   'guest-moves': ['guest', 'now.js', `const may = () => level() >= 2 && state.now?.seek;`, `const may = () => state.now?.seek;`, /nor does it look as if it did/],
   'cover-gone-meanwhile': ['now', 'link.js', `url: better ? old.url : null`, `url: null`, /and there was one all the time/],
@@ -836,21 +1084,49 @@ const MUTANTS = {
   'wide-everywhere': ['wide', 'page.js', `(!s.wide || wide.matches)`, `true`, /a phone does not get it/],
   'one-picture': ['wide', 'link.js', `mine.tell.forEach(tell => tell());`, `[...mine.tell].slice(0, 1).forEach(tell => tell());`, /in both places at once/],
   'inline-style': ['now', 'dom.js', `const node = document.createElement(tag);`, `const node = document.createElement(tag);\n  node.setAttribute('style', 'top:0');`, /errors: /],
-  'eclipse-wide': ['disc', 'page.css', `.hub{position:absolute;inset:19.7%`, `.hub{position:absolute;inset:15%`, /from the eclipse to the arc/],
+  'ring-wide': ['disc', 'page.css', `.hub{position:absolute;inset:19.7%`, `.hub{position:absolute;inset:15%`, /from the ring to the arc/],
+  'ring-shines': ['remote', 'page.css', `.arc{stroke:`, `.hub:before{content:"";position:absolute;right:14%;top:14%;width:12px;height:12px;border-radius:50%;background:#fff}\n.arc{stroke:`, /a clean ring/],
   'arc-long': ['disc', 'remote.js', `FROM = 160, TURN = 220`, `FROM = 135, TURN = 270`, /on the arc to Volume/],
-  'sound-over': ['disc', 'page.css', `.volk.c{left:50%;bottom:-12px`, `.volk.c{left:50%;bottom:4px`, /from the eclipse to Mute/],
+  'sound-over': ['disc', 'page.css', `.volk.c{left:50%;bottom:-12px`, `.volk.c{left:50%;bottom:4px`, /from the ring to Mute/],
+  'ring-lets-go': ['remote', 'page.css', `overflow:visible;pointer-events:none}`, `overflow:visible}`, /the ring turns the volume/],
+  'word-broken': ['desk', 'page.css', `min-width:min-content;max-width:52%;`, `max-width:52%;`, /a word in two lines/],
+  'not-level': ['goback', 'page.css', `.sheet>div:not(.group,.top,.seg,.acts)`, `.sheet>div:not(.group)`, /not level in/],
   'arrow-unlit': ['remote', 'remote.js', `node.dataset.went = op;`, ``, /lights up, a moment/],
-  'mark-moves': ['remote', 'page.css', `[data-went]{--x:0;--y:0}`, `[data-went]{--x:0;--y:0}[data-went] .sun{transform:none}`, /nothing else moves/],
+  'mark-moves': ['remote', 'page.css', `[data-went]{--x:0;--y:0}`, `[data-went]{--x:0;--y:0}[data-went] .hub{transform:scale(1.02)}`, /nothing else moves/],
   'keys-off': ['remote', 'remote.js', `hide(stop, !on);`, `stop.disabled = !on;`, /no key that does nothing/],
   'twice-said': ['remote', 'remote.js', `return text && text !== window ?`, `return text ?`, /nothing is said twice/],
   'under-the-arc': ['remote', 'remote.js', ` || before > TURN + 12 && before < 348`, ``, /nothing to turn/],
   'stop-at-once': ['now', 'page.js', `if (halt.classList.toggle('sure'))`, `if (false)`, /beside the pause stops nothing/],
+  'stop-against-the-pause': ['now', 'page.css', `.onscreen{margin:20px 0 14px;`, `.onscreen{margin:-20px 0 14px;`, /the stop is not against the pause/],
+  'stop-under-the-fold': ['now', 'page.css', `.hero{position:relative;height:min(calc(100svh - 386px - var(--bot)),640px)`,
+    `.hero{position:relative;height:min(calc(100svh - 344px - var(--bot)),640px)`, /all of it is seen at once/],
   'guest-stops': ['guest', 'page.js', `const halt = level() >= 2 && button(`, `const halt = button(`, /guest: nor stops/],
   'not-round': ['sizes', 'page.css', `.trans button{flex:none;width:clamp(44px,13.4vw,58px);aspect-ratio:1;`, `.trans button{width:58px;height:58px;`, /not round: /],
+  'title-over-the-ring': ['bare', 'page.css', `.hero.bare .txt{position:relative;`, `.hero.bare .txt{position:absolute;`, /Cosmos Laundromat, -/],
   'no-wrap': ['sizes', 'page.css', `.keys button{min-height:62px;`, `.keys button{min-height:62px;min-width:140px;`, /sizes: /],
-  ...more.MUTANTS,
+  ...more.MUTANTS, ...mine.MUTANTS, ...handy.MUTANTS, ...inApp.MUTANTS,
 };
 
+// Check every requested name before making a directory or starting the browser.
+function select(wanted, scenarios, changes) {
+  const mutants = wanted[0] === 'mutants', names = mutants ? wanted.slice(1) : wanted;
+  const all = mutants ? changes : scenarios;
+  if (mutants && new Set(names).size !== names.length)
+    throw new Error('a mutant was requested more than once');
+  // These six scenarios only take pictures. Ask for them by name.
+  const chosen = names.length ? names : Object.keys(all).filter(n => mutants || !['tour', 'panels', 'unseentour', 'handtour', 'heardtour', 'looktour'].includes(n));
+  if (!chosen.length)
+    throw new Error('no tests selected');
+  for (const name of chosen) {
+    if (!Object.hasOwn(all, name))
+      throw new Error(`unknown ${mutants ? 'mutant' : 'scenario'}: ${name}`);
+    if (mutants && !Object.hasOwn(scenarios, changes[name][0]))
+      throw new Error(`unknown scenario for ${name}: ${changes[name][0]}`);
+  }
+  return chosen;
+}
+const chosen = select(wanted, SCENARIOS, MUTANTS);
+mkdirSync(pictures, {recursive: true});
 const browser = new Browser(program);
 async function run(name, change) {
   const seen = failed.length;
@@ -884,7 +1160,7 @@ async function run(name, change) {
     far.kodi('cover @FAR/cover.jpg');
     far.say('porter on');
     await sleep(300);
-    for (const page of await SCENARIOS[name](far, browser))
+    for (const page of await Promise.race([SCENARIOS[name](far, browser), far.gone]))
       check(page.errors.length === 0 || (['lost', 'handlost', 'finger', 'opening'].includes(name) && page.errors.every(e => /ERR_|status of 50\d/.test(e))), `errors: ${name}: ${page.errors.slice(0, 3).join(' | ')}`);
   } catch (error) {
     check(false, `${name}: ${error.message}`);
@@ -897,16 +1173,16 @@ await browser.ready();
 if (wanted[0] === 'mutants') {
   quiet = true;
   let bad = 0;
-  for (const [name, change] of Object.entries(MUTANTS).filter(m => wanted.length < 2 || wanted.includes(m[0]))) {
+  for (const name of chosen) {
+    const change = MUTANTS[name];
     const own = await run(change[0], change), good = own.some(f => change[4].test(f)) && !own.some(f => /the text of the mutant|the far side/.test(f));
     bad += !good;
     console.log(`${good ? 'caught' : 'FAIL: NOT CAUGHT'}: ${name}: ${own.slice(0, 2).join(' / ').slice(0, 260)}`);
   }
-  console.log(`${bad ? 'FAILED' : 'PASSED'}: ${bad} mutants not caught of ${wanted.length < 2 ? Object.keys(MUTANTS).length : wanted.length - 1}`);
+  console.log(`${bad ? 'FAILED' : 'PASSED'}: ${bad} mutants not caught of ${chosen.length}`);
   failed = Array(bad);
 } else {
-  // (tour, panels, unseentour and handtour only take pictures: they are asked for by their names)
-  for (const name of wanted.length ? wanted : Object.keys(SCENARIOS).filter(n => !['tour', 'panels', 'unseentour', 'handtour'].includes(n))) {
+  for (const name of chosen) {
     const before = checks, own = await run(name);
     console.log(`${name}: ${own.length} failed of ${checks - before} checks`);
   }

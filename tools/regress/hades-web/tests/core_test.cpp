@@ -7,13 +7,21 @@
 // of the moments; a title of what comes next that is moved; what is undone; what is kept of the settings while the safe
 // picture is on, and the names that screens give themselves; and which settings a phone may see and change, against those
 // that Kodi has.
+// ... And what an app of the phone is given (App.h): the files of the page and nothing else, the name that Hades is found
+// by, which phones are one, and the newest one.
 // Usage: core_test <WindowIDs.h> <table of settings_table.py>. Prints "FAIL: ..." for each check that fails, and "PASSED: 0 failed" at the end.
 #include "network/hadesweb/Actions.h"
+#include "network/hadesweb/Again.h"
+#include "network/hadesweb/App.h"
 #include "network/hadesweb/CalibrationFiles.h"
 #include "network/hadesweb/Channel.h"
+#include "network/hadesweb/ChapterList.h"
 #include "network/hadesweb/Displays.h"
 #include "network/hadesweb/History.h"
 #include "network/hadesweb/InputLevel.h"
+#include "network/hadesweb/LibraryPage.h"
+#include "network/hadesweb/LiveSpan.h"
+#include "network/hadesweb/LogoPlate.h"
 #include "network/hadesweb/rescue/Key.h"
 #include "network/hadesweb/Moments.h"
 #include "network/hadesweb/NextUp.h"
@@ -22,13 +30,17 @@
 #include "network/hadesweb/SoundCurve.h"
 #include "network/hadesweb/Windows.h"
 #include "settings/HadesSafeSignal.h"
+#include "video/HadesSceneLoop.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <regex>
 #include <set>
 #include <sstream>
+#include <tuple>
 
 using namespace HADESWEB;
 
@@ -157,8 +169,268 @@ static void Handshakes()
   Check(!CHandshake(KK, true, {}, p.phone, nullptr, nullptr).Write({}, m), "handshake KK without the other's key");
 }
 
+static void SearchPages()
+{
+  using P = LibraryPage;
+  Check(OnlyLooks(Op::FIND_PAGE) && May(Level::GUEST, Op::FIND_PAGE) && !May(Level::RESCUE, Op::FIND_PAGE),
+        "library: a read under the same permissions");
+  Check(OnlyLooks(Op::INSIDE) && May(Level::GUEST, Op::INSIDE) && !May(Level::RESCUE, Op::INSIDE),
+        "library: what there is in a series, for whoever sees the library");
+  for (const char* bad : {"", "1", "1.2.3.4.5", "1.2.3.4.5.6.7", "1..2.3.4.5", "-1.2.3.4.5.6",
+                          "1.2.3.4.5.6001", "1.2.3.4.5.6x", "1.2.3.4.5.2147483648"})
+    Check(!P::Read(bad), std::string("library: refuse position ") + bad);
+  Check(P::Read("0").has_value(), "library: first page");
+  for (int total : {0, 1, 40, 41, 80, 81, P::LAST})
+  {
+    std::string position = "0";
+    int received = 0;
+    for (int n = 0; !position.empty() && n <= P::LAST / P::ROW; ++n)
+    {
+      auto page = P::Read(position);
+      if (!page || page->start[P::MOVIE] != received)
+      {
+        Check(false, "library: skipped or repeated a movie");
+        break;
+      }
+      const int take = page->Take(P::MOVIE, 0);
+      Check(take > 0 && take <= 40, "library: bounded database read");
+      const int got = std::min(take, total - received);
+      received += got;
+      page->Advance(P::MOVIE, got, take);
+      page->start[P::BEST] = P::LAST;
+      for (auto source : {P::SHOW, P::EPISODE, P::PLOT, P::HOME})
+        page->Advance(source, 0, page->Take(source, got));
+      position = page->Next();
+    }
+    Check(received == total && position.empty(), "library: all movies " + std::to_string(total));
+  }
+  auto page = P::Read("6000.40.0.0.80.0");
+  Check(page && page->start[P::BEST] == P::LAST && page->start[P::MOVIE] == 40 && page->Take(P::SHOW, 70) == 10 && page->Take(P::HOME, 80) == 0,
+        "library: different positions, one limit on what reaches the phone");
+}
+
+//! The programme of a channel, in the time of the player
+static void Programmes()
+{
+  using Span = CLiveSpan::Span;
+  constexpr int64_t NINE = 1800000000, TEN = NINE + 3600, NOW = (NINE + 1200) * 1000; // twenty past nine
+  CLiveSpan live;
+  const auto is = [](const std::optional<Span>& got, int64_t from, int64_t to) { return got == Span{from, to}; };
+  // The player has had it since five past, and goes by that
+  Check(is(live.Of(NINE, TEN, NINE + 300, 900000, NOW), -300000, 3300000), "live: it began before the player had it");
+  Check(is(live.Of(NINE, TEN, NINE + 300, 300000, NOW), -300000, 3300000), "live: the same one behind the broadcast");
+  Check(is(live.Of(TEN, TEN + 1800, NINE + 300, 3300000, TEN * 1000), 3300000, 5100000), "live: the next one, from where the other ends");
+  // One that cannot go back has a time of its own, and what is seen is of now
+  Check(is(live.Of(NINE, TEN, 0, 7000000, NOW), 5800000, 9400000), "live: by the clock of the PC");
+  Check(is(live.Of(NINE, TEN, 0, 7500300, NOW + 500000), 5800000, 9400000), "live: not another one for a moment between two clocks");
+  Check(is(live.Of(NINE, TEN, 0, 7502600, NOW + 500000), 5802600, 9402600), "live: another one after a pause");
+  Check(is(live.Of(TEN, TEN + 1800, 0, 9401000, TEN * 1000), 9401000, 11201000), "live: the next one, as it is");
+  Check(is(live.Of(TEN + 1, TEN + 1800, 0, 9401000, TEN * 1000), 9402000, 11201000), "live: a guide that was put right by a second");
+  for (const auto& [begins, ends] : {std::pair<int64_t, int64_t>{0, TEN}, {TEN, TEN}, {TEN, NINE}})
+    Check(!live.Of(begins, ends, NINE, 0, NOW), "live: a guide that does not know");
+  // Without a guide there is what the player keeps, told every ten seconds
+  Check(is(CLiveSpan::Kept(0, 61234), 0, 60000) && is(CLiveSpan::Kept(0, 69999), 0, 60000) && is(CLiveSpan::Kept(1, 70000), 10000, 70000),
+        "live: what is kept, in steps");
+  Check(!CLiveSpan::Kept(0, 0) && !CLiveSpan::Kept(0, 9999) && !CLiveSpan::Kept(-1, 90000), "live: nothing is kept");
+}
+
+// The logo of a channel for a phone: on a plate, and none of it lost against it
+static void Logos()
+{
+  constexpr uint32_t NONE = 0, WHITE = 0xFFFFFFFF, BLACK = 0xFF000000, RED = 0xFFFF0000, BLUE = 0xFF0000FF, HALF = 0x80FFFFFF;
+  // (with four bytes more in each line than it has: they are of nobody)
+  struct Drawing
+  {
+    uint32_t w, h;
+    std::vector<uint32_t> dots;
+    Drawing(uint32_t wide, uint32_t high, uint32_t all) : w(wide), h(high), dots((wide + 1) * high, 0x12345678)
+    {
+      for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x)
+          At(x, y) = all;
+    }
+    uint32_t& At(uint32_t x, uint32_t y) { return dots[y * (w + 1) + x]; }
+    const uint8_t* Data() const { return reinterpret_cast<const uint8_t*>(dots.data()); }
+    uint32_t Pitch() const { return (w + 1) * 4; }
+    bool IsLogo() const { return LogoPlate::IsLogo(Data(), w, h, Pitch()); }
+    LogoPlate On(uint32_t most) const { return LogoPlate(Data(), w, h, Pitch(), most); }
+  };
+  const auto at = [](const LogoPlate& plate, uint32_t x, uint32_t y)
+  { return reinterpret_cast<const uint32_t*>(plate.pixels.data())[y * plate.width + x]; };
+  constexpr uint32_t OPAQUE = 0xFF000000;
+
+  Drawing photo(100, 100, RED);
+  Check(!photo.IsLogo(), "logo: a photograph");
+  for (uint32_t i = 0; i < 100; ++i)
+    photo.At(i, 0) = photo.At(i, 1) = photo.At(i, 2) = photo.At(i, 3) = photo.At(i, 4) = NONE;
+  Check(!photo.IsLogo(), "logo: a photograph with its corners cut");
+  photo.At(0, 5) = NONE;
+  Check(photo.IsLogo(), "logo: a drawing on nothing");
+
+  Drawing light(300, 100, NONE);
+  for (uint32_t y = 0; y < 100; ++y)
+    for (uint32_t x = 0; x < 300; ++x)
+      if (x < 100 || x >= 200)
+        light.At(x, y) = WHITE;
+  const LogoPlate dark = light.On(720);
+  Check(dark.width == 400 && dark.height == 225 && dark.pixels.size() == 400 * 225 * 4, "logo: a plate of 16:9 with room around it");
+  Check(at(dark, 0, 0) == (OPAQUE | LogoPlate::DARK) && at(dark, 200, 112) == (OPAQUE | LogoPlate::DARK), "logo: a light one, on dark");
+  Check(at(dark, 50, 62) == WHITE && at(dark, 49, 62) == (OPAQUE | LogoPlate::DARK) && at(dark, 50, 61) == (OPAQUE | LogoPlate::DARK) &&
+        at(dark, 349, 161) == WHITE && at(dark, 350, 161) == (OPAQUE | LogoPlate::DARK) && at(dark, 349, 162) == (OPAQUE | LogoPlate::DARK),
+        "logo: in the middle, as large as it is");
+  light.At(0, 0) = BLACK;
+  Check(at(light.On(720), 0, 0) == (OPAQUE | LogoPlate::DARK), "logo: a light one with something dark in it");
+  light.At(0, 0) = WHITE;
+  for (uint32_t& dot : light.dots)
+    dot = dot == WHITE ? BLACK : dot;
+  const LogoPlate bright = light.On(720);
+  Check(at(bright, 0, 0) == (OPAQUE | LogoPlate::LIGHT) && at(bright, 100, 112) == BLACK, "logo: a dark one, on light");
+  light.At(0, 0) = WHITE;
+  Check(at(light.On(720), 0, 0) == (OPAQUE | LogoPlate::LIGHT), "logo: a dark one with something light in it");
+  for (uint32_t& dot : light.dots)
+    dot = dot == BLACK ? RED : dot;
+  Check(at(light.On(720), 0, 0) == (OPAQUE | LogoPlate::DARK), "logo: one of a colour, on dark as on the TV");
+  Check(at(Drawing(300, 100, BLUE).On(720), 0, 0) == (OPAQUE | LogoPlate::LIGHT), "logo: a blue would be lost on the dark");
+
+  // One that is larger than it is asked for, or higher than wide
+  const LogoPlate small = light.On(160);
+  Check(small.width == 160 && small.height == 90 && at(small, 25, 45) == RED && at(small, 80, 45) == (OPAQUE | LogoPlate::DARK), "logo: no larger than it is asked for");
+  const LogoPlate tall = Drawing(100, 300, RED).On(720);
+  Check(tall.width == 720 && tall.height == 405 && at(tall, 360, 60) == RED && at(tall, 360, 50) == (OPAQUE | LogoPlate::DARK) && at(tall, 300, 200) == (OPAQUE | LogoPlate::DARK),
+        "logo: one that is high goes whole");
+  const LogoPlate less = Drawing(100, 300, RED).On(540);
+  Check(less.height == 303 && at(less, 270, 42) == RED && at(less, 270, 41) == (OPAQUE | LogoPlate::DARK) && at(less, 270, 259) == RED &&
+        at(less, 270, 260) == (OPAQUE | LogoPlate::DARK) && at(less, 234, 150) == RED && at(less, 233, 150) == (OPAQUE | LogoPlate::DARK),
+        "logo: one that is high goes whole, and with room above and below");
+  const LogoPlate tiny = Drawing(4, 4, RED).On(720);
+  Check(tiny.width == 16 && tiny.height == 9 && at(tiny, 6, 2) == RED && at(tiny, 9, 5) == RED && at(tiny, 5, 2) == (OPAQUE | LogoPlate::DARK) &&
+        at(tiny, 10, 5) == (OPAQUE | LogoPlate::DARK), "logo: a tiny one is not made larger");
+  Drawing last(30, 30, NONE);
+  for (uint32_t x = 1; x < 30; ++x)
+    last.At(x, 29) = BLACK;
+  Check(at(last.On(720), 0, 0) == (OPAQUE | LogoPlate::LIGHT), "logo: each line where it is");
+
+  // Its edges are neither cut nor lit: each dot as much as there is of it
+  const LogoPlate edge = Drawing(300, 100, HALF).On(720);
+  const uint32_t mixed = at(edge, 200, 112);
+  const auto near = [&mixed](int shift, int plate) { return std::abs(static_cast<int>(mixed >> shift & 255) - (255 * 128 + plate * 127) / 255) <= 1; };
+  Check(near(0, 0x25) && near(8, 0x1F) && near(16, 0x1D) && mixed >> 24 == 255, "logo: half of it is half of the plate");
+  Drawing lines(400, 100, NONE);
+  for (uint32_t y = 0; y < 100; ++y)
+    for (uint32_t x = 0; x < 400; x += 2)
+      lines.At(x, y) = WHITE;
+  const uint32_t fine = at(lines.On(200), 100, 56) & 255;
+  Check(fine > 120 && fine < 175, "logo: a thin line is not lost");
+  Check(LogoPlate(nullptr, 5, 5, 20, 720).pixels.empty() && Drawing(1, 1, RED).On(8).pixels.empty() && LogoPlate(light.Data(), 0, 5, 0, 720).pixels.empty() &&
+        Drawing(1, 1, RED).On(720).width == 16, "logo: none, and the smallest one");
+}
+
+// Same disc, same number of visible chapters, new positions and labels.
+static void LiveChapters()
+{
+  using Rows = CChapterList::Rows;
+  struct Playing
+  {
+    Rows rows;
+    uint64_t generation{42};
+    mutable unsigned reads{0};
+    uint64_t PlaybackGeneration() const { return generation; }
+    int GetChapterCount() const { return static_cast<int>(rows.size()); }
+    void GetChapterName(std::string& name, int i) const
+    {
+      ++reads;
+      name = rows.at(i - 1).first;
+    }
+    int64_t GetChapterPos(int i) const
+    {
+      ++reads;
+      return rows.at(i - 1).second;
+    }
+  } player;
+
+  CChapterList list;
+  CChapterList::Snapshot source;
+  auto update = [&](int64_t now) {
+    return list.Update(player, player.generation, "same", player.GetChapterCount(), now, source);
+  };
+  auto resolve = [&](const std::string& request) {
+    const auto order = ParseOrder(AsView("\x16\x02" "42seekto/" + request));
+    return order ? list.Resolve(*order, player, [&] { return source; }) : std::optional<Jump>{};
+  };
+  player.rows = {{"First", 0}, {"Second", 900}};
+  source = std::make_shared<const Rows>(player.rows);
+  Check(update(0) && list.Shown() == player.rows, "chapters: first playlist");
+  const std::string a = list.Token(2);
+  const auto press = resolve("900/" + a);
+  Check(press && press->op == Op::SEEK_TO && press->number == 900 && resolve("901/" + a) &&
+            !resolve("902/" + a) && !resolve("900/" + list.Token(1)),
+        "chapters: only the row and its pattern offset");
+  player.reads = 0;
+  bool rebuilt = false;
+  for (int i = 1; i <= 100; ++i)
+    rebuilt |= update(i * 200);
+  source = std::make_shared<const Rows>(player.rows);
+  Check(!rebuilt && !update(20200) && !player.reads && list.Token(2) == a, "chapters: no repeated lookups");
+
+  Rows changed = player.rows;
+  changed.back().second = 995;
+  source = std::make_shared<const Rows>(changed);
+  Check(!resolve("900/" + a), "chapters: new playlist published before the player replaces its state");
+  Check(!update(20300) && !resolve("900/" + a), "chapters: no mixed list while the cache leads the player");
+  player.rows = changed;
+  Check(!resolve("900/" + a), "chapters: decline before the phone hears of the change");
+  Check(update(20400) && list.Shown() == changed && !resolve("900/" + a), "chapters: new time at the same index");
+  const std::string b = list.Token(2);
+  Check(resolve("995/" + b) && resolve("995"), "chapters: current and earlier remotes");
+  player.rows.back().first = "Renamed";
+  source = std::make_shared<const Rows>(player.rows);
+  Check(update(20600) && list.Shown() == player.rows && !resolve("995/" + b) && resolve("995/" + list.Token(2)),
+        "chapters: new name at the same time");
+  player.rows.back() = {"Second", 900};
+  source = std::make_shared<const Rows>(player.rows);
+  Check(update(20800) && !resolve("900/" + a) && resolve("900/" + list.Token(2)),
+        "chapters: an earlier playlist returns");
+  for (const char* bad : {"900/", "900/0", "900/.2", "900/4.0", "900/4.02", "900/4.2.", "900/4.3",
+                           "900/4.999999999999999999999999"})
+    Check(!resolve(bad), std::string("chapters: refuse ") + bad);
+  player.generation = 43;
+  Check(!resolve("900/" + list.Token(2)), "chapters: do not move a new playback");
+  player.generation = 42;
+
+  source.reset();
+  update(21000);
+  Check(list.Shown() == player.rows && resolve("900/" + list.Token(2)), "chapters: play without a snapshot");
+  player.rows = changed;
+  Check(!resolve("900/" + list.Token(2)) && update(23200) && list.Shown() == changed,
+        "chapters: new time from a player without a snapshot");
+  source = std::make_shared<const Rows>(Rows{{"Wrong", 1}});
+  player.rows.back().first = "Right";
+  Check(update(23300) && list.Shown() == player.rows && resolve("995/" + list.Token(2)),
+        "chapters: the player still has its list when the cache has another count");
+  source = std::make_shared<const Rows>(Rows{{"Unrelated", 0}, {"Wrong", 1}});
+  player.generation = 77;
+  update(25500);
+  player.generation = 42;
+  update(25550);
+  Check(list.Shown() == player.rows && resolve("995/" + list.Token(2)),
+        "chapters: an old snapshot at the same count cannot replace the player's list");
+  player.rows.clear();
+  for (int i = 0; i < 70; ++i)
+    player.rows.emplace_back("Part " + std::to_string(i), i * 10);
+  source = std::make_shared<const Rows>(player.rows);
+  Check(update(25600) && list.Shown().size() == 64 && resolve("630/" + list.Token(64)) &&
+            !resolve("640/" + list.Token(65)),
+        "chapters: at most the 64 visible rows");
+  player.rows.back().second = 1200;
+  source = std::make_shared<const Rows>(player.rows);
+  Check(!update(25800), "chapters: no change to a phone when a later row moves");
+  player.rows.clear();
+  Check(update(26000) && list.Shown().empty(), "chapters: none left when playback stops");
+}
+
 static void Orders()
 {
+  LiveChapters();
   std::set<int> ops;
   for (const Rule& rule : RULES)
   {
@@ -186,6 +458,54 @@ static void Orders()
   };
   Check(number(Op::VOLUME_TO, 100) && !number(Op::VOLUME_TO, 101) && !number(Op::VOLUME_TO, -1), "orders: volume limits");
   Check(number(Op::SEEK_BY, -10)->number == -10 && !number(Op::SEEK_BY, INT32_MIN), "orders: seek limits");
+  const auto jump = [](std::string value, uint64_t playback = 42)
+  {
+    const auto order = ParseOrder(Of("\x16\x02" "42" + value));
+    return order ? JumpFor(*order, playback) : std::optional<Jump>{};
+  };
+  for (const auto& [value, op, n] : {std::tuple{"seekby/-86400", Op::SEEK_BY, -DAY},
+                                     std::tuple{"seekto/604800", Op::SEEK_TO, 7 * DAY},
+                                     std::tuple{"chapter/-1", Op::CHAPTER, -1},
+                                     std::tuple{"chapter/1", Op::CHAPTER, 1}})
+  {
+    const auto go = jump(value);
+    Check(go && go->op == op && go->number == n && !jump(value, 43), std::string("jump: only this playback, ") + value);
+  }
+  for (const char* bad : {"seekby/-86401", "seekby/86401", "seekto/604801", "seekto/-1", "chapter/0", "chapter/2",
+                          "seekby/1/", "seekto", "seekto/", "seekto/ 1", "seekto/2147483648", "stop/1", "volume/1"})
+    Check(!jump(bad), std::string("jump: refuse ") + bad);
+  const auto profile = [](const std::string& name, const std::string& text = "")
+  {
+    const auto request = ParseOrder(Of(std::string(1, static_cast<char>(Op::PROFILE_ROW)) +
+                                       static_cast<char>(name.size()) + name + text));
+    return request ? ProfileRowFor(*request, "41", 9) : std::optional<Order>{};
+  };
+  for (const auto& [name, op, index] : {std::tuple{"pick.15.41_9", Op::PROFILE, 15},
+                                        std::tuple{"pick.-1.41_9", Op::PROFILE, -1},
+                                        std::tuple{"pick.-2.41_9", Op::PROFILE, -2},
+                                        std::tuple{"move.-1.41", Op::RULE_MOVE, -1},
+                                        std::tuple{"move.16.41", Op::RULE_MOVE, 16},
+                                        std::tuple{"out.1.41", Op::RULE_OUT, 1}})
+  {
+    const auto row = profile(name);
+    Check(row && row->op == op && row->number == index && !profile(name, "extra"), std::string("profile row: ") + name);
+  }
+  const std::string full(MOST_TEXT, 'x');
+  const auto edit = profile("put.16.41", full);
+  Check(edit && edit->op == Op::PROFILE_PUT && edit->name == "16" && edit->text == full &&
+            !profile("put.16.41", full + "x") && !profile("put.0.41", "{}") && !profile("put.1.42", "{}"),
+        "profile row: edit only a saved row of this list, with the full text budget");
+  const auto create = profile("add.0.41", full);
+  Check(create && create->op == Op::PROFILE_PUT && create->name == "0" && create->text == full &&
+            !profile("add.0.41", full + "x") && !profile("add.1.41", "{}") && !profile("add.0.42", "{}") &&
+            !profile("add.0.41") && !profile("add.00.41", "{}") && !profile("add.-1.41", "{}"),
+        "profile row: append explicitly to the same list");
+  for (const char* stale : {"pick.1.42_9", "pick.1.41_8", "pick.1.41", "pick.16.41_9", "pick.-3.41_9", "move.0.41",
+                            "move.-17.41", "move.1.42", "out.1.42", "out.0.41", "out.17.41", "out.1.41_9",
+                            "out.01.41", "out..41", "out.1.41.", "out.2147483648.41", "put.1.41", "stop.1.41"})
+    Check(!profile(stale), std::string("profile row: refuse ") + stale);
+  const auto legacy = number(Op::SEEK_TO, 23);
+  Check(legacy && JumpFor(*legacy, 42) && JumpFor(*legacy, 42)->number == 23, "jump: earlier remotes");
   const auto text = [](std::string t) { return ParseOrder(Of("\x30" + t)); };
   Check(text("caf\xC3\xA9 \xF0\x9F\x8E\xAC") && text("")->text.empty(), "orders: text");
   Check(!text("a\nb") && !text("a\x7F") && !text(std::string("a\0b", 3)), "orders: text with controls");
@@ -233,7 +553,10 @@ static void Windows(const char* header)
     Check(range || listed[id] == 1, "windows: " + name + " (" + std::to_string(id) + ") is in Windows.h " +
                                         std::to_string(listed[id]) + " times: say who may use it");
   }
-  Check(PlaceOf(10099 + 12345, Owner::KODI) == Place::SETUP && PlaceOf(10205, Owner::KODI) == Place::SETUP,
+  long none = 10200; // (the first number that no window of Hades has)
+  while (std::ranges::any_of(ids, [none](const auto& one) { return one.second == none; }))
+    ++none;
+  Check(PlaceOf(10099 + 12345, Owner::KODI) == Place::SETUP && PlaceOf(none, Owner::KODI) == Place::SETUP,
         "windows: one that is not known is allowed");
   Check(PlaceOf(13000, Owner::ADDON) == Place::REMOTE && PlaceOf(13000, Owner::KODI) == Place::SETUP &&
             PlaceOf(13000, Owner::SYSTEM_ADDON) == Place::SETUP && PlaceOf(WINDOW_HOME, Owner::SYSTEM_ADDON) == Place::SETUP,
@@ -248,7 +571,8 @@ static void Windows(const char* header)
       setup{WINDOW_DIALOG_ADDON_SETTINGS}, pov{13000, Owner::ADDON}, system{13001, Owner::SYSTEM_ADDON}, files{WINDOW_FILES};
   using enum Level;
   using enum Result;
-  for (const Op op : {Op::UP, Op::DOWN, Op::LEFT, Op::RIGHT, Op::OK, Op::OPTIONS, Op::INFO})
+  for (const Op op : {Op::UP, Op::DOWN, Op::LEFT, Op::RIGHT, Op::HELD_ARROW, Op::OK, Op::OPTIONS, Op::INFO,
+                      Op::NAV_UP, Op::NAV_DOWN, Op::NAV_LEFT, Op::NAV_RIGHT, Op::NAV_OK})
   {
     const std::string o = " (" + std::to_string(static_cast<int>(op)) + ")";
     Check(may(GUEST, op, {home}) == LEVEL, "table: a guest moves about" + o);
@@ -268,7 +592,7 @@ static void Windows(const char* header)
       Check(may(ADMINISTER, op, {w, yesno}, true) == DONE, "table: an administrator" + o);
     Check(may(ADMINISTER, op, {home, ask}) == QUESTION, "table: a phone answers for another one" + o);
   }
-  for (const Op op : {Op::BACK, Op::HOME})
+  for (const Op op : {Op::BACK, Op::NAV_BACK, Op::HOME})
   {
     Check(may(GUEST, op, {home}) == LEVEL && may(REMOTE, op, {settings}) == DONE && may(REMOTE, op, {system}, true) == DONE,
           "table: the way out of a window");
@@ -283,10 +607,11 @@ static void Windows(const char* header)
   }
   for (const Op op : {Op::PLAY_PAUSE, Op::PAUSE_TO, Op::VOLUME_BY, Op::VOLUME_TO, Op::MUTE, Op::COVER})
     Check(may(GUEST, op, {settings}) == DONE && may(GUEST, op, {home, ask}) == DONE, "table: what a guest may do");
-  for (const Op op : {Op::STOP, Op::SEEK_BY, Op::SEEK_TO, Op::CHAPTER})
+  for (const Op op : {Op::STOP, Op::SEEK_BY, Op::SEEK_TO, Op::CHAPTER, Op::JUMP})
     Check(may(GUEST, op, {film}) == LEVEL && may(REMOTE, op, {film}) == DONE, "table: what a guest may not do");
   // a question that Kodi asks because of a phone is for the remote control of the TV, whoever has the phone
-  for (const Op op : {Op::OK, Op::LEFT, Op::RIGHT, Op::BACK, Op::HOME, Op::OPTIONS})
+  for (const Op op : {Op::OK, Op::LEFT, Op::RIGHT, Op::HELD_ARROW, Op::BACK, Op::HOME, Op::OPTIONS,
+                      Op::NAV_UP, Op::NAV_DOWN, Op::NAV_LEFT, Op::NAV_RIGHT, Op::NAV_OK, Op::NAV_BACK})
   {
     const std::vector<InFront> asked{home, yesno};
     Check(HADESWEB::Check(ADMINISTER, op, Front{asked, false, false, true}) == QUESTION, "table: a phone answers what only the TV may");
@@ -782,10 +1107,12 @@ static void Settings(const char* table)
       {"disc.secondaryvideo", "of the discs, whose settings are at the TV; what turns a commentary on is there too"},
       {"disc.secondaryaudiodecode", "of the discs"},
       {"pictures.hadesmotionphotos", "of the photographs"},
+      {"debug.hadessharecapture", "how a local screenshot is saved, next to its destination on the TV"},
       {"network.hadesaddonlookup", "of the network"},
       {"network.hadesminimaluseragent", "of the network"},
       {"services.hadesweb", "this very page: it is turned on and off at the TV"},
       {"services.hadeswebadd", "it lets a phone in, at the TV"},
+      {"services.hadeswebreconnect", "the TV shows the address for a returning browser"},
       {"services.hadeswebphones", "the page has the phones apart (Op::PHONES)"},
       {"videoscreen.hadesreset", "the page has it for each category (Op::SETTINGS_NORMAL)"},
       {"videoscreen.hadesdvconvertertest", "it asks what is seen on the TV"},
@@ -797,6 +1124,9 @@ static void Settings(const char* table)
       {"videoscreen.hadesprojectortest", "it says on the TV what came of it"},
       {"videoscreen.hadesprojectorcontrols", "a dialog of the TV: the page has its own"},
       {"videoscreen.hadesprojectorkinds", "what the page's own controls write"},
+      {"videoscreen.hadestv", "it looks for televisions and pairs with one: at the TV, with its remote at hand"},
+      {"videoscreen.hadestvcontrols", "a dialog of the TV: the page has its own (Op::TV)"},
+      {"videoscreen.hadestvcode", "it is written at the TV: it is a key of the television"},
       {"videoscreen.hadeslut3dsdr", "a file"},
       {"videoscreen.hadeslut3dhdr", "a file"},
       {"videoscreen.hadesgreysdr", "a file"},
@@ -807,11 +1137,14 @@ static void Settings(const char* table)
       {"videoscreen.hadesmeter", "it opens a window on the TV: the page has the same guide (Op::METER)"},
       {"videoscreen.hadesscreenadjust", "it opens a window on the TV: the page has its values"},
       {"audiooutput.hadesequalizer", "the page has the equalizer apart (Op::EQUALIZER)"},
+      {"audiooutput.hadesears", "it opens a window on the TV: the page has the heads and their files (Op::EARS_DO, Op::EARS_IN)"},
+      {"audiooutput.hadesreceiver", "it looks for the receiver on the network and asks which one on the TV: what it says is in the page"},
   };
   std::ifstream file(table);
   std::set<std::string> ids, offered, tried;
   std::map<std::string, int> categories;
   size_t hades = 0;
+  unsigned localCopies = 0;
   for (std::string category, id, type, control, level, label; file >> category >> id >> type >> control >> level >> label;)
   {
     if (category == "tried")
@@ -822,6 +1155,13 @@ static void Settings(const char* table)
     ids.insert(id);
     const About about{type, control, std::stoi(level), std::stoi(label)};
     const bool has = IsCategory(category) && IsOffered(about);
+    if (id == "debug.hadessharecapture")
+    {
+      ++localCopies;
+      Check(category == "system.logging" && type == "boolean" && control == "toggle" &&
+                about.level == 2 && about.label > 0 && !has,
+            "settings: the local screenshot switch belongs on the TV");
+    }
     if (has)
     {
       offered.insert(id);
@@ -843,6 +1183,7 @@ static void Settings(const char* table)
                 !id.starts_with("masterlock.") && !id.starts_with("debug.") && !of({"password", "username", "folder", "proxy", "address"}),
             "settings: " + id + " is not for a phone");
   }
+  Check(localCopies == 1, "settings: one local screenshot switch");
   Check(ids.size() > 300 && hades > 100, "settings: " + std::to_string(ids.size()) + " read, " + std::to_string(hades) + " of Hades");
   for (const std::string_view category : CATEGORIES)
     Check(categories[std::string(category)] > 0, "settings: nothing in " + std::string(category));
@@ -950,6 +1291,220 @@ void ByKey()
   Check(!KEY::Read(text + std::string(KEY::MOST_BYTES, 'x')) && !KEY::Read(phones.Text()) && !KEY::Read(""), "key: a file that is not one");
 }
 
+// "What did they say?": back so many seconds, with subtitles only until the film is where it was
+static void Again()
+{
+  using Do = CAgain::Do;
+  CAgain again;
+  Check(again.Begin(100000, 10000, false, 0) == 90000 && again.On() && again.Until() == 100000, "again: ten seconds back");
+  Check(again.Look(200, true, 100200, true) == Do::NOTHING, "again: the player has not gone back yet");
+  Check(again.Look(900, true, 88500, true) == Do::NOTHING && again.Look(9000, true, 96000, true) == Do::NOTHING, "again: on the way");
+  Check(again.Begin(97000, 10000, true, 9500) == 87000 && again.On() && again.Until() == 100000, "again: asked twice, until where it was first");
+  Check(again.Look(9700, true, 97200, true) == Do::NOTHING && again.Look(10200, true, 87100, true) == Do::NOTHING &&
+            again.Look(23000, true, 99900, true) == Do::NOTHING && again.Look(23200, true, 100050, true) == Do::HIDE && !again.On() &&
+            again.Look(23400, true, 100250, true) == Do::NOTHING,
+        "again: no subtitles once it is where it was, and that is said once");
+  Check(again.Begin(4000, 10000, true, 0) == 0 && !again.On() && again.Look(500, true, 100, true) == Do::NOTHING &&
+            again.Look(9000, true, 9000, true) == Do::NOTHING,
+        "again: subtitles that were on stay on");
+  again.Begin(50000, 10000, false, 0);
+  again.Look(500, true, 40100, true);
+  Check(again.Look(900, true, 40500, false) == Do::FORGET && !again.On(), "again: somebody took the subtitles off");
+  again.Begin(50000, 10000, false, 0);
+  Check(again.Look(300, true, 50100, false) == Do::NOTHING && again.Look(600, true, 40000, false) == Do::NOTHING && again.On() &&
+            again.Look(900, true, 40300, true) == Do::NOTHING && again.Look(1200, true, 40600, false) == Do::FORGET,
+        "again: the player opens the subtitles in its own time");
+  again.Begin(50000, 10000, false, 0);
+  Check(again.Look(CAgain::SEEKS, true, 45000, false) == Do::NOTHING && again.Look(CAgain::SEEKS + 1, true, 45000, false) == Do::FORGET &&
+            !again.On(),
+        "again: ... but not for ever");
+  again.Begin(50000, 10000, false, 0);
+  again.Look(500, true, 40100, true);
+  Check(again.Look(900, false, 10, true) == Do::FORGET && !again.On(), "again: another film");
+  again.Begin(50000, 10000, false, 0);
+  Check(again.Look(CAgain::SEEKS + 1, true, 60000, true) == Do::HIDE && !again.On(), "again: a film that does not go back");
+  again.Begin(50000, 10000, false, 0);
+  again.Look(500, true, 40100, true);
+  Check(again.Look(700, true, 30000, true) == Do::NOTHING && again.On() && again.Look(900, true, 300000, true) == Do::HIDE,
+        "again: somebody goes further back, and then on");
+  again.Begin(50000, 10000, false, 0);
+  again.Forget();
+  Check(!again.On() && again.Look(500, true, 60000, true) == Do::NOTHING, "again: forgotten");
+}
+
+// The scenes that somebody keeps: which part repeats, and when it is left
+static void Scenes()
+{
+  using namespace HADES_SCENES;
+  using Do = CLoop::Do;
+  Check(PartOf(60000, 600000) == Part{56000, 76000}, "scenes: from a little before, twenty seconds");
+  Check(PartOf(1000, 600000) == Part{0, 20000} && PartOf(0, 0) == Part{0, 20000}, "scenes: at the beginning");
+  Check(PartOf(595000, 600000) == Part{579000, 599000} && PartOf(900000, 600000) == Part{579000, 599000}, "scenes: at the end");
+  Check(PartOf(5000, 9000) == Part{0, 8000} && PartOf(500, 900) == Part{0, 0} && PartOf(3600000, 0) == Part{3596000, 3616000},
+        "scenes: of a short video, and of one with no length");
+  bool inside = true;
+  for (int64_t length = 0; length < 90000; length += 700)
+    for (int64_t at = 0; at < 100000; at += 900)
+    {
+      const Part part = PartOf(at, length);
+      inside &= part.from >= 0 && part.to >= part.from && part.to - part.from <= LONG && (!length || part.to <= std::max<int64_t>(0, length - 1000));
+    }
+  Check(inside, "scenes: always inside the video");
+
+  const Part part = PartOf(60000, 600000);
+  Check(IsIn(part, 60000) && IsIn(part, 54000) && IsIn(part, 76900) && !IsIn(part, 53000) && !IsIn(part, 90000),
+        "scenes: a picture of another place of the film is not of the scene");
+  CLoop loop;
+  loop.Begin(part, 0);
+  Check(loop.Opening() && loop.Look(30000, false, 0, true) == Do::NOTHING && loop.Look(31000, true, 0, true) == Do::NOTHING, "scenes: it opens");
+  Check(loop.Look(32000, true, 54000, true) == Do::NOTHING && !loop.Opening(), "scenes: it plays from the nearest place that there is");
+  Check(loop.Look(50000, true, 75900, true) == Do::NOTHING && loop.Look(50200, true, 76100, true) == Do::BACK && loop.From() == 56000,
+        "scenes: back to its beginning");
+  Check(loop.Look(50400, true, 76300, true) == Do::NOTHING && loop.Look(51000, true, 55000, true) == Do::NOTHING &&
+            loop.Look(70000, true, 76100, true) == Do::BACK,
+        "scenes: once each time, and again");
+  Check(loop.Look(70000 + CLoop::SEEKS + 1, true, 77000, true) == Do::LEAVE, "scenes: a video that does not go back is let go on");
+  const auto playing = [&part](CLoop& one)
+  {
+    one.Begin(part, 0);
+    one.Look(100, true, 60000, true);
+  };
+  playing(loop);
+  Check(loop.Look(400, true, 200000, true) == Do::LEAVE, "scenes: somebody goes to another place of the film");
+  playing(loop);
+  loop.Look(15000, true, 74900, true);
+  Check(loop.Look(27000, true, 86900, true) == Do::BACK, "scenes: the interface was held up at its end, and nobody left it");
+  playing(loop);
+  loop.Look(15000, true, 74900, true);
+  Check(loop.Look(15200, true, 84900, true) == Do::LEAVE, "scenes: ten seconds more, by hand, at its end");
+  playing(loop);
+  Check(loop.Look(400, true, 61000, false) == Do::LEAVE, "scenes: somebody plays it faster");
+  playing(loop);
+  Check(loop.Look(400, false, 61000, true) == Do::LEAVE, "scenes: another video, or none");
+  loop.Begin(part, 0);
+  Check(loop.Look(CLoop::OPENS, false, 0, true) == Do::NOTHING && loop.Look(CLoop::OPENS + 1, false, 0, true) == Do::GONE, "scenes: a link that is gone");
+  loop.Begin(part, 0);
+  Check(loop.Look(5000, true, 0, true) == Do::NOTHING && loop.Look(20000, true, 300, true) == Do::NOTHING &&
+            loop.Look(23900, true, 4200, true) == Do::NOTHING && loop.Look(24000, true, 4300, true) == Do::BACK && !loop.Opening() &&
+            loop.Look(24200, true, 4500, true) == Do::NOTHING && loop.Look(25000, true, 56100, true) == Do::NOTHING &&
+            loop.Look(26000, true, 57100, true) == Do::NOTHING,
+        "scenes: one that begins in another place is taken to its own");
+  loop.Begin(PartOf(500, 2000), 0);
+  loop.Look(100, true, 0, true);
+  Check(loop.Look(200, true, 100, true) == Do::LEAVE, "scenes: a video that is too short does not repeat");
+
+  Check(Expires("https://a.b/c?token=d") && Expires("http://a.b/c") && !Expires("plugin://plugin.video.a/?b=c") && !Expires("/storage/videos/a.mkv") &&
+            !Expires("smb://a/b.mkv") && !Expires(""),
+        "scenes: which links stop working by themselves");
+  // (one of them closes after the next one was opened, and even left)
+  COpenings openings;
+  const int first = openings.Open();
+  openings.GoOn(first);
+  const int second = openings.Open(), third = openings.Open();
+  Check(!openings.IsOnlyAScene(first) && openings.IsOnlyAScene(second) && openings.IsOnlyAScene(third) && !openings.IsOnlyAScene(0),
+        "scenes: who went on watching one goes on from there, also once another one opened");
+  openings.GoOn(third);
+  Check(!openings.IsOnlyAScene(first) && openings.IsOnlyAScene(second) && !openings.IsOnlyAScene(third), "scenes: each opening is of its own");
+  for (int i = 0; i < 100; ++i)
+    openings.GoOn(openings.Open());
+  Check(!openings.IsOnlyAScene(103) && openings.IsOnlyAScene(openings.Open()), "scenes: ... however many there were");
+
+  Scene scene;
+  scene.id = 7;
+  scene.path = "/a.mkv";
+  scene.at = 60000;
+  Check(Same(scene, "/a.mkv", 61999) && Same(scene, "/a.mkv", 58001) && !Same(scene, "/a.mkv", 62000) && !Same(scene, "/b.mkv", 60000), "scenes: a finger that presses twice");
+  Check(Next({&scene, 1}, 0) == 8 && Next({&scene, 1}, 12) == 13 && Next({}, 0) == 1, "scenes: the number of one that was taken out is of no other");
+}
+
+static void TheApp()
+{
+  const std::string sum(64, 'a'), head = "hades-page 1\n";
+  const auto line = [&sum](const std::string& name, const std::string& size = "10", const std::string& packed = "20")
+  { return sum + " " + size + " " + packed + " " + name + "\n"; };
+  const auto good = ReadPageList(head + line("index.html") + line("lang/sr_rs@latin.json", "0") + line("page.js"));
+  Check(good && good->size() == 3 && (*good)[1].name == "lang/sr_rs@latin.json" && (*good)[1].size == 0 && (*good)[2].packed == 20 &&
+            (*good)[0].sum == sum,
+        "app: the list of the files of the page");
+  const auto two = [&](const std::string& bad) { return ReadPageList(head + line("index.html") + bad); };
+  for (const std::string& name :
+       {std::string("../../../storage/.ssh"), std::string("/etc/passwd"), std::string("lang/../page.js"), std::string("lang/lang/a.json"),
+        std::string("other/a.js"), std::string(".hidden"), std::string("lang/.hidden"), std::string("Page.js"), std::string("a b.js"),
+        std::string("a\0b.js", 6), std::string("a%2e.js"), std::string("page"), std::string(), std::string("lang/"), std::string("index.html"),
+        std::string(62, 'a') + ".js", std::string("p\xC3\xA1.js")})
+    Check(!two(line(name)), "app: a file of the list with the name '" + name + "'");
+  Check(two(line(std::string(61, 'a') + ".js")).has_value(), "app: the longest name");
+  for (const std::string& bad : {line("a.js", "-1"), line("a.js", "4193281"), line("a.js", "10", "0"), line("a.js", "10", "4193281"),
+                                 line("a.js", "1x"), line("a.js", " "), line("a.js", "99999999999999999999"), sum + " 1 a.js\n", std::string("\n"),
+                                 "A" + line("a.js").substr(1), "a" + line("a.js"), line("a.js").substr(1), std::string("cut")})
+    Check(!two(bad), "app: a line of the list that is not one: " + bad);
+  Check(two(line("a.js", "4193280", "4193280")).has_value(), "app: the largest file");
+  Check(!ReadPageList("") && !ReadPageList(head) && !ReadPageList("hades-page 2\n" + line("a.js")) && !ReadPageList(line("a.js")),
+        "app: a list without its first line, or with nothing else");
+  std::string many = head;
+  for (int i = 0; i < 320; ++i)
+    many += line("f" + std::to_string(i) + ".js");
+  Check(ReadPageList(many).has_value() && !ReadPageList(many + line("more.js")), "app: how many files there may be");
+
+  // what is given is what the list says, or nothing
+  namespace fs = std::filesystem;
+  char folder[] = "/tmp/hades-app-XXXXXX";
+  Check(mkdtemp(folder) != nullptr, "app: a folder for the test");
+  const fs::path at(folder);
+  const auto put = [&at](const std::string& name, const std::string& data) { std::ofstream(at / name, std::ios::binary) << data; };
+  const auto gives = [&](const std::string& name, int64_t packed) { return ReadPacked(folder, {name, sum, 1, packed}); };
+  put("a.js.gz", "12345");
+  put("secret", "12345");
+  fs::create_symlink(at / "secret", at / "link.js.gz");
+  fs::create_directory(at / "dir.js.gz");
+  Check(mkfifo((at / "pipe.js.gz").c_str(), 0600) == 0, "app: a pipe for the test");
+  Check(gives("a.js", 5) == Of("12345"), "app: a file of the page");
+  Check(gives("a.js", 4).empty() && gives("a.js", 6).empty() && gives("none.js", 5).empty(), "app: a file that is not as the list says");
+  Check(gives("link.js", 5).empty() && gives("dir.js", 5).empty() && gives("pipe.js", 5).empty(), "app: what is not a file of the page itself");
+  Check(ReadPacked(folder, {"../" + at.filename().string() + "/a.js", sum, 1, 5}).empty(), "app: out of the folder of the page");
+  fs::remove_all(at);
+
+  // which phones are the app: what is kept
+  Apps apps = ReadApps(std::string(32, '1') + " 1.0\n" + std::string(32, '2') + " 1.2-rc1\nnot a line\n" + std::string(32, 'g') + " 1.0\n" +
+                       std::string(32, '3') + " \n" + std::string(32, '4') + " 1.0/..\n" + std::string(32, '5') + " " + std::string(17, '1'));
+  Check(apps.size() == 2 && TextOf(apps) == std::string(32, '1') + " 1.0\n" + std::string(32, '2') + " 1.2-rc1\n", "app: the phones that are one");
+  Check(ReadApps(TextOf(apps)) == apps, "app: ... as they are written");
+  std::string crowd;
+  for (int i = 10; i < 50; ++i)
+    crowd += std::to_string(i) + std::string(30, '0') + " 1.0\n";
+  Check(ReadApps(crowd).size() == CPhones::MOST, "app: no more of them than there may be phones");
+  Phone phone;
+  Unhex(std::string(32, '2'), phone.id);
+  Check(KeepOnly(apps, {phone}) && apps.size() == 1 && apps.begin()->second == "1.2-rc1" && !KeepOnly(apps, {phone}) && KeepOnly(apps, {}) &&
+            apps.empty(),
+        "app: a phone that was taken off is forgotten here too");
+  Check(IsVersion("1.0.12") && !IsVersion("") && !IsVersion("1 0") && !IsVersion("1.0\n") && !IsVersion(std::string(17, '1')) &&
+            !IsVersion("<b>") && !IsVersion("[B]"),
+        "app: what is a version");
+
+  // where it is found
+  for (const auto& [name, shown] : std::vector<std::pair<std::string, std::string>>{
+           {"Salón", "Salón"}, {"  TV  ", "TV"}, {"", "LibreELEC Hades"}, {" \n\t ", "LibreELEC Hades"}, {"a\x1b[31mb\x7f", "a[31mb"},
+           {"a\xC2\x9B" "b", "ab"}, {"\xff\xfe", "LibreELEC Hades"}, {std::string(70, 'x'), std::string(63, 'x')},
+           {std::string(62, 'x') + "é", std::string(62, 'x')}, {std::string(61, 'x') + "é", std::string(61, 'x') + "é"}})
+    Check(ServiceName(name) == shown, "app: the name that it is found by, of '" + name + "': '" + ServiceName(name) + "'");
+
+  // what turns the PC on
+  Check(IsCardAddress("0c:9d:92:0a:0b:0c"), "app: the address of a card");
+  for (const char* bad : {"", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "0C:9D:92:0A:0B:0C", "0c-9d-92-0a-0b-0c", "0c:9d:92:0a:0b", "0c:9d:92:0a:0b:0c:00",
+                          "0c:9d:92:0a:0b:0g"})
+    Check(!IsCardAddress(bad), std::string("app: no address of a card: ") + bad);
+
+  // the newest app
+  const NewestApp newest{"1.1", 12, "https://github.com/hadesdevls/hades-app/releases/latest"};
+  Check(IsNewestApp(newest, APP_PACKAGE), "app: the newest one");
+  Check(!IsNewestApp(newest, "com.example.hades") && !IsNewestApp(newest, ""), "app: one that is not ours is offered");
+  Check(!IsNewestApp({"1.1", 0, newest.page}, APP_PACKAGE) && !IsNewestApp({"1.1", 2100000001, newest.page}, APP_PACKAGE) &&
+            !IsNewestApp({"", 12, newest.page}, APP_PACKAGE) && !IsNewestApp({"1.1", 12, "http://example.org/"}, APP_PACKAGE) &&
+            !IsNewestApp({"1.1", 12, "javascript:alert(1)"}, APP_PACKAGE) && !IsNewestApp({"1.1", 12, ""}, APP_PACKAGE),
+        "app: what is not one");
+}
+
 int main(int argc, char** argv)
 {
   if (argc != 3)
@@ -957,6 +1512,9 @@ int main(int argc, char** argv)
   Keys();
   Handshakes();
   Orders();
+  SearchPages();
+  Programmes();
+  Logos();
   Windows(argv[1]);
   Lasts();
   File();
@@ -969,9 +1527,12 @@ int main(int argc, char** argv)
   Sent();
   Undo();
   UndoTogether();
+  Again();
+  Scenes();
   Curve();
   Safe();
   Addresses();
+  TheApp();
   Settings(argv[2]);
   std::printf(g_failed ? "FAILED: %d failed of %d checks\n" : "PASSED: %d failed of %d checks\n", g_failed, g_checks);
   return g_failed != 0;

@@ -17,6 +17,7 @@ export const SECTIONS = [
   {id: 'tuning', name: 'tuning', icon: 'tuning', level: 3, wide: true, load: () => import('./tuning.js')},
   {id: 'pc', name: 'pc', icon: 'pc', level: 4, aside: true, load: () => import('./pc.js')},
   {id: 'hand', name: 'hand', icon: 'tune', level: 3, quiet: true, load: () => import('./hand.js')},
+  {id: 'looks', name: 'theme', icon: 'palette', level: 3, quiet: true, load: () => import('./looks.js')},
   {id: 'settings', name: 'settings', icon: 'tune', level: 3, quiet: true, load: () => import('./settings.js')},
   {id: 'unseen', name: 'unseen', icon: 'screen', level: 2, quiet: true, load: () => import('./unseen.js')},
 ];

@@ -415,7 +415,8 @@ export function room(shell) {
   const on = el('button', {type: 'button', role: 'switch', 'aria-checked': 'false', 'aria-label': t('room.on'), class: 'only',
     on: {click: () => ask(state.room?.on ? 'off' : 'on')}}, el('span', {class: 'sw'}));
   const what = el('p', {class: 'cap', dir: 'auto'}), told = el('div'), open = button({name: '', class: 'btn', run: () => shell.room()});
-  const node = el('section', {}, el('div', {class: 'h2r'}, el('h2', {text: t('room')}), on), told, what, el('div', {class: 'acts'}, open));
+  const measure = button({name: t('measure.open'), icon: 'sound', class: 'btn', run: () => shell.measure()});
+  const node = el('section', {}, el('div', {class: 'h2r'}, el('h2', {text: t('room')}), on), told, what, el('div', {class: 'acts'}, measure, open));
   const update = used(now => fill(told, now, () => {
     const some = now?.fits ? now.speakers.filter(s => s.curve) : [];
     return some.length > 0 && response(() => some, () => 0, undefined, null, {most: 5, least: -25, name: t('room.curve')}).node;
@@ -423,6 +424,7 @@ export function room(shell) {
   return {node, update() {
     const r = state.room, has = r?.name !== undefined;
     hide(node, !r?.can);
+    hide(measure, !state.measure?.can);
     hide(on, !has);
     set(on, {'aria-checked': String(!!r?.on)});
     set(what, {text: has ? r.name : t('room.what')});

@@ -7,7 +7,7 @@ import {el, fill, button, icon, sheet, shut, say, hide, set} from './dom.js';
 import {state, order, pull, send} from './link.js';
 import {row, toggle, pills, cap, sure, pickFile, keepFile, num} from './kit.js';
 import {putSetting} from './setting.js';
-import {when} from './look.js';
+import {when, activeRule, profileButtons, chooseProfile, folderChoice} from './look.js';
 import {steps} from './settings.js';
 import {t} from './text.js';
 
@@ -23,10 +23,19 @@ const PEAKS = [[0, 1000], [1000, 0], [1000, 4000], [4000, 0]];
 const peakName = ([above, upTo]) => !above ? t('rule.peak.to', {most: num(upTo)}) : !upTo ? t('rule.peak.over', {least: num(above)})
   : t('rule.peak.from', {least: num(above), most: num(upTo)});
 
-async function put(which, p) {
-  const came = await order('profileput', [String(which), JSON.stringify(p)]);
+// An open editor keeps the revision it started with, even if the list behind it has changed.
+function rowAction(told, what, n, text = '') {
+  if (told.revision !== undefined) {
+    const action = what === 'put' && n === 0 ? 'add' : what;
+    return order('profilerow', [`${action}.${n}.${told.revision}`, text]);
+  }
+  return what === 'put' ? order('profileput', [String(n), text]) : order(what === 'move' ? 'rulemove' : 'ruleout', n);
+}
+
+async function put(told, which, p) {
+  const came = await rowAction(told, 'put', which, JSON.stringify(p));
   if (came !== 'done')
-    say(came === 'busy' ? t('save.full', {most: 16}) : came === 'level' ? t('no.level') : t('save.no'));
+    say(came === 'busy' ? t('save.full', {most: 16}) : came === 'level' ? t('no.level') : came === 'nothing' ? t('rule.stale') : t('save.no'));
   return came;
 }
 
@@ -53,7 +62,7 @@ function edit(told, i) {
     p?.dn ? 'same' : 'any');
   const like = film.w && `${film.w} × ${film.h}${film.r ? `, ${num(film.r / 1000, film.r % 1000 ? 3 : 0)}` : ''}`;
   // (its size and its rate, and apart whether it is shown in 3D: the TV writes them together)
-  const size = p?.v && p.vn.split(' · ').filter(word => !/^[23]D$/.test(word)).join(' · ');
+  const size = p?.v && p.vn.replace(/(?:^|, | \u00b7 )[23]D$/, '');
   const video = pick(t('rule.video'), [['any', t('any')], ...size ? [['same', size]] : [], ...like && like !== size
     ? [['now', t('rule.like', {video: like})]] : []],
     size ? 'same' : 'any');
@@ -82,23 +91,26 @@ function edit(told, i) {
     const v = {w: 0, h: 0, r: 0, s: 0, ...video.get() === 'now' ? {w: film.w, h: film.h} : video.get() === 'same' ? p.v : {}, e: +seen.get()};
     if (range && !range[0] && !range[1] || range?.[1] && range[1] <= range[0])
       return say(t('rule.peak.no'));
-    const came = await put(i === null ? 0 : i + 1, {n: name.value.trim() || told.formats.find(f => f[0] === format.get())[1], f: format.get(),
+    const came = await put(told, i === null ? 0 : i + 1, {n: name.value.trim() || told.formats.find(f => f[0] === format.get())[1], f: format.get(),
       ...range ? {p: range} : {}, d: display.get(), v, s: Object.fromEntries(s)});
     if (came === 'done')
       shut();
   };
-  const act = async (op, n) => {
-    if (await order(op, n) === 'done')
+  const changeRule = async (op, n) => {
+    const came = await rowAction(told, op, n);
+    if (came === 'done')
       shut();
+    else if (came === 'nothing')
+      say(t('rule.stale'));
   };
   sheet(p ? t('rule') : t('rule.new'), [el('form', {class: 'form', on: {submit: go}},
     el('label', {class: 'pick'}, el('span', {text: t('rule.name')}), name), format.node, peak.node, both, display.node, video.node, seen.node,
     from && from.node,
     p && el('h3', {text: t('rule.does')}), p && list, p && cap(t('rule.does.why')),
     el('button', {class: 'btn on wide', text: t('save')})),
-  p && el('div', {class: 'acts'}, i > 0 && button({name: t('rule.up'), icon: 'up', class: 'btn', run: () => act('rulemove', i + 1)}),
-    i < told.list.length - 1 && button({name: t('rule.down'), icon: 'down', class: 'btn', run: () => act('rulemove', -i - 1)}),
-    button({name: t('rule.out'), icon: 'x', class: 'btn', run: () => act('ruleout', i + 1)}))]);
+  p && el('div', {class: 'acts'}, i > 0 && button({name: t('rule.up'), icon: 'up', class: 'btn', run: () => changeRule('move', i + 1)}),
+    i < told.list.length - 1 && button({name: t('rule.down'), icon: 'down', class: 'btn', run: () => changeRule('move', -i - 1)}),
+    button({name: t('rule.out'), icon: 'x', class: 'btn', run: () => changeRule('out', i + 1)}))]);
 }
 
 function exporting(told) {
@@ -130,7 +142,7 @@ export function rules(shell, node, told) {
     if (await putSetting('videoscreen.hadesprofiles', String(v)) !== 'done')
       told.again();
   }});
-  const film = el('div'), here = pills(t('profile'), id => order('profile', id)),
+  const film = el('div'), here = pills(t('profile'), chooseProfile),
     add = button({name: t('rule.add'), icon: 'plus', class: 'btn wide', run: () => edit(told.now(), null)});
   add.disabled = true;
   node.append(el('div', {class: 'two t'},
@@ -141,18 +153,20 @@ export function rules(shell, node, told) {
     const p = state.pic || {}, plays = p.profile !== undefined;
     on.set({on: now.on});
     set(add, {disabled: now.list.length >= now.most});
-    fill(list, [now.list, p.profile, now.on], () => !now.list.length ? el('div', {class: 'row'}, el('span', {class: 'm soft', text: t('rules.none')}))
+    const active = activeRule(now, p);
+    fill(list, [now.revision, now.playback, now.list, active, now.on], () => !now.list.length ?
+      el('div', {class: 'row'}, el('span', {class: 'm soft', text: t('rules.none')}))
       : now.list.map((one, i) => {
-        const used = now.on && plays && p.profile === i;
+        const used = active === i;
         return el('button', {type: 'button', class: used ? 'row rule now' : 'row rule', on: {click: () => edit(now, i)}},
           el('span', {class: 'n num', text: num(i + 1)}),
           el('span', {class: 'm'}, el('b', {text: when(one), dir: 'auto'}), el('small', {text: one.n, dir: 'auto'})),
           used && el('span', {class: 'v', text: t('rule.now')}), el('span', {class: 'go'}, icon('go')));
       }));
-    fill(film, [state.now?.title, plays, now.on, p.by], () => el('p', {class: 'lead', text: !plays ? t('look.none') : !now.on ? t('look.off')
-      : p.by === 'folder' ? t('look.folder', {name: p.name}) : state.now?.title || ''}));
-    here.set([[-1, t('look.rules')], [-2, t('look.without')], ...now.list.map((one, i) => [i, one.n])], p.by === 'rule' || !plays ? -1
-      : p.profile >= 0 ? p.profile : -2);
+    fill(film, [state.now?.title, plays, now.on, p.by, p.profile, p.name], () => el('p', {class: 'lead',
+      text: !plays ? t('look.none') : !now.on ? t('look.off')
+      : p.by === 'folder' ? folderChoice(p) : state.now?.title || ''}));
+    profileButtons(here, now, p);
     hide(here.node, !plays || !now.on);
   }, update() {
     undo.update();

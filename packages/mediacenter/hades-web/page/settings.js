@@ -6,6 +6,7 @@
 import {el, set, fill, button, say, hide} from './dom.js';
 import {state, pull, order} from './link.js';
 import {page, row, cap, sure} from './kit.js';
+import {copies} from './copies.js';
 import {setting, control, putSetting, help} from './setting.js';
 import {t} from './text.js';
 
@@ -116,22 +117,28 @@ export function only(name, names) {
 
 function index(shell) {
   const list = el('div', {class: 'group'}), undo = steps();
+  const looks = el('div', {class: 'group'}, row({icon: 'palette', name: t('theme'), help: t('theme.short'), run: () => shell.open('looks')}).node);
   let of = null;
   return {node: page(t('settings'), el('p', {class: 'lead', text: t('settings.what')}),
-    button({name: t('find.setting'), icon: 'search', class: 'btn wide', run: shell.find}), list,
-    el('div', {class: 'tools'}, el('span', {class: 'small', text: t('undo.what')}), undo.node)), async update() {
+    button({name: t('find.setting'), icon: 'search', class: 'btn wide', run: shell.find}), looks, list,
+    el('div', {class: 'tools'}, el('span', {class: 'small', text: t('undo.what')}), undo.node),
+    el('div', {class: 'group'}, row({icon: 'copies', name: t('pc.copies'), help: t('pc.copies.short'), run: copies}).node)), async update() {
     undo.update();
+    hide(looks, !state.theme);
     if (of === state.set?.n)
       return;
     of = state.set?.n;
     const told = await settingsList();
     if (!told)
       return of = null;
+    // (a television has none until one is connected at the TV)
     fill(list, [told.cats, told.all.map(s => s[5])], () => told.cats.map(([name, label], i) => {
       const mine = told.all.filter(s => s[1] === i), changed = mine.filter(s => s[5]).length;
+      if (!mine.length && name === 'system.television')
+        return null;
       return row({name: label, help: changed ? t('settings.changed', {n: changed}) : t('settings.normal'), value: '',
         run: () => shell.open('settings', name)}).node;
-    }));
+    }).filter(Boolean));
   }};
 }
 

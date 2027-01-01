@@ -47,6 +47,10 @@ makeinstall_target() {
     install -m 0644 $(get_pkg_directory kodi)/brand/src/Jost-VariableFont_wght.ttf ${INSTALL}/usr/share/hades-web/jost.ttf
     # and each file packed beside it: a phone brings a third of the bytes
     find ${INSTALL}/usr/share/hades-web -type f -exec gzip -9 -n -k {} + || die "hades-web: the files of the page cannot be packed"
+    # the same files, for a client that is not a browser: Kodi gives them through its closed channel, by this list
+    "${TOOLCHAIN}/bin/python3" -I -B ${PKG_DIR}/page-list.py ${INSTALL}/usr/share/hades-web ${INSTALL}/usr/lib/hades-web/page.list || \
+      die "hades-web: the list of the files of the page cannot be made"
+    chmod 0644 ${INSTALL}/usr/lib/hades-web/page.list
 
   mkdir -p ${INSTALL}/usr/share/licenses/noble
     local p

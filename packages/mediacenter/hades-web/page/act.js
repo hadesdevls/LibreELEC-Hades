@@ -36,7 +36,8 @@ function pause() {
 }
 function mute() {
   const asked = order('mute');
-  return state.vol?.form && state.vol.form !== 'theirs' ? expect('vol', {...state.vol, muted: !state.vol.muted}, asked) : asked;
+  // Only the local mixer has a predictable toggle. Over HDMI, wait for the device's report.
+  return state.vol?.form === 'level' ? expect('vol', {...state.vol, muted: !state.vol.muted}, asked) : asked;
 }
 
 export async function act(op, arg) {
@@ -45,6 +46,15 @@ export async function act(op, arg) {
   if (word)
     say(word);
   return came;
+}
+
+// A row stays tied to the list that showed it, even while the seek waits in the queue.
+// Older players send only the second and the label. Patterns start one second into a chapter.
+export function toChapter(mark, pattern = false) {
+  const [at, , row] = mark, seconds = pattern ? Math.ceil(at) + 1 : Math.round(at);
+  if (row !== undefined && !state.now?.playback)
+    return Promise.resolve('nothing');
+  return act('seekto', row === undefined ? seconds : seconds + '/' + row);
 }
 
 // ------------------------------------------------------------------------------------------- the volume, to a place

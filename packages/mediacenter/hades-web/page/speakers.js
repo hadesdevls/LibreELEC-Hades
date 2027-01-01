@@ -6,16 +6,21 @@
 // (WebSpeakers.cpp).
 import {el, set, fill, hide, button, say, buzz} from './dom.js';
 import {state, order} from './link.js';
-import {row, slider, toggle, choose, sure, cap, num} from './kit.js';
+import {row, slider, toggle, choose, sure, cap, num, last} from './kit.js';
 import {plays} from './now.js';
 import {db} from './curve.js';
+import {roomView, spots, inOrder} from './roomview.js';
 import {t} from './text.js';
 
 const SPEAKERS = {FL: () => t('spk.fl'), FR: () => t('spk.fr'), FC: () => t('spk.fc'), LFE: () => t('spk.lfe'), SL: () => t('spk.sl'),
-  SR: () => t('spk.sr'), BL: () => t('spk.bl'), BR: () => t('spk.br'), BC: () => t('spk.bc')};
-export const speaker = name => SPEAKERS[name]?.() || name;
-const PLACES = {FL: [13, 23], FR: [87, 23], FC: [50, 16], LFE: [31, 17], SL: [11, 50], SR: [89, 50], BL: [24, 77], BR: [76, 77], BC: [50, 78]};
-const LETTERS = {FL: 'L', FR: 'R', FC: 'C', LFE: 'SUB', SL: 'SL', SR: 'SR', BL: 'BL', BR: 'BR', BC: 'BC'};
+  SR: () => t('spk.sr'), BL: () => t('spk.bl'), BR: () => t('spk.br'), BC: () => t('spk.bc'), TFL: () => t('spk.tfl'), TFR: () => t('spk.tfr'),
+  TBL: () => t('spk.tbl'), TBR: () => t('spk.tbr')};
+const ZONES = {front: () => t('heard.zone.front'), sides: () => t('heard.zone.sides'), back: () => t('heard.zone.back'),
+  above: () => t('heard.zone.above'),
+  bass: () => t('heard.zone.bass'), other: () => t('heard.zone.other')};
+export const zoneName = zone => ZONES[zone]();
+/** Its name; one that few rooms have, by the part of the room that it is in */
+export const speaker = name => SPEAKERS[name]?.() || (([{short, zone}]) => `${zoneName(zone)} (${short})`)(spots([name]));
 const GROUPS = {front: () => t('spk.front'), centre: () => t('spk.fc'), side: () => t('spk.side'), back: () => t('spk.back')};
 
 // (as on the TV, and as far as Kodi takes them: HadesSpeakers.cpp)
@@ -54,14 +59,22 @@ function further(input) {
   };
 }
 
-export function speakers() {
+export function speakers(shell) {
   let mine = null, turn = 0, metres = METRES;
   const now = () => state.speakers || {}, one = () => now().at?.find(s => s.n === mine);
   const put = async (name, value, goes = false) => done(await order('speakerto', [name, `${value} ${+goes} ${now().place || ''}`]));
   const all = async what => done(await order('speakersdo', [what, now().place || '']));
 
   // ---- where they are
-  const box = el('div', {class: 'room', dir: 'ltr'}), says = el('p', {class: 'cap', role: 'status'});
+  const says = el('p', {class: 'cap', role: 'status'}), goes = last((name, metres, more) => put(`${name.toLowerCase()}.metres`, metres, more));
+  const place = n => n && pickOne(n), box = roomView({pick: place, move: (name, metres, more) => {
+    set(howFar, {text: t('spk.m', {n: num(metres, 1)})});
+    goes(name, metres, more);
+  }, above: true, corner: false, snap: m => METRES.reduce((best, one) => Math.abs(one - m) < Math.abs(best - m) ? one : best)});
+  // (over the drawing, where the hand that is on it does not cover them: the one that is chosen, how far and how loud)
+  const who = el('h3', {dir: 'auto'}), howFar = el('span', {class: 'num'}), howLoud = el('span', {class: 'num'});
+  const isSo = el('p', {class: 'so'}, howFar, howLoud), stage = el('div', {class: 'place'}, el('div', {class: 'told'},
+    el('div', {}, who, isSo, says), box.top), box.node), scene = el('div', {class: 'roomy'}, stage);
   const hear = async i => {
     if (plays())
       return false;
@@ -100,12 +113,19 @@ export function speakers() {
   }});
 
   // ---- the one that somebody chose
+  const pickOne = n => {
+    mine = n;
+    ++turn;
+    paint();
+    hear(now().at.findIndex(s => s.n === n));
+  };
   const title = el('h3', {dir: 'auto'});
   const loud = slider({name: t('spk.level'), min: -MOST_DB, max: MOST_DB, step: .5, zero: 0, words: db,
     run: v => put(`${mine.toLowerCase()}.db`, v, louder())}), louder = further(loud.input);
   const away = slider({name: t('spk.far'), help: t('spk.far.why'), min: 0, max: METRES.length - 1, words: i => far(metres[i]),
     run: i => put(`${mine.toLowerCase()}.metres`, metres[i], farther())}), farther = further(away.input);
-  const hand = el('div', {class: 'group'}, title, loud.node, away.node);
+  const turned = toggle({name: t('measure.turn'), help: t('measure.turn.why'), run: on => put(`${mine.toLowerCase()}.turned`, +on)});
+  const hand = el('div', {class: 'group'}, title, loud.node, away.node, turned.node);
 
   // ---- the bass
   const groups = Object.entries(GROUPS).map(([id, name], i) => {
@@ -124,36 +144,47 @@ export function speakers() {
   const on = el('button', {type: 'button', role: 'switch', 'aria-checked': 'false', 'aria-label': t('spk.use'), class: 'only',
     on: {click: () => all(now().on ? 'off' : 'on')}}, el('span', {class: 'sw'}));
   const undo = button({name: t('undo'), icon: 'undo', class: 'btn', run: () => all('undo')});
+  // (how far and how loud each one is, is what the microphone of a phone tells)
+  const measured = button({name: t('measure.open'), icon: 'sound', class: 'btn', run: () => shell.measure()});
   const normal = button({name: t('spk.normal'), class: 'btn', run: () => sure(t('spk.normal'), t('spk.normal.sure'), t('spk.normal.yes'),
     () => all('normal'))});
   const lowered = cap(''), nosub = cap(t('spk.nosub')), whose = cap('');
-  const values = el('div', {}, hand, bass, nosub, lowered, el('div', {class: 'acts'}, undo, normal), whose);
+  // (how each one is, where they are not all alike)
+  const each = el('div', {class: 'group'}, el('div', {class: 'each', role: 'group', 'aria-label': t('speakers')}));
+  const values = el('div', {}, hand, each, bass, nosub, lowered, el('div', {class: 'acts'}, normal), whose);
 
-  const node = el('section', {}, el('div', {class: 'h2r'}, el('h2', {text: t('speakers')}), on), box, says, el('div', {class: 'acts'}, test), values);
+  // (what a finger moves in the room, it can take back right there)
+  const node = el('section', {}, el('div', {class: 'h2r'}, el('h2', {text: t('speakers')}), on), scene,
+    el('div', {class: 'acts'}, test, undo, measured), values);
   let rests = false;
   function paint() {
+    hide(measured, !state.measure?.can);
     const {at = [], cuts = [], speaks = -1, sub} = now(), playing = plays(), i = at.findIndex(s => s.n === mine);
-    const uneven = at.some(s => s.m !== at[0].m);
-    fill(box, at.map(s => s.n), () => [el('span', {class: 'tv'}), el('span', {class: 'me', text: t('spk.you')}), ...at.map(({n}) => {
-      const [x, y] = PLACES[n] || [50, 68];
-      const one = el('button', {type: 'button', class: 'spk', 'aria-label': speaker(n), on: {click: () => {
-        mine = n;
-        ++turn;
-        paint();
-        hear(now().at.findIndex(s => s.n === n));
-      }}}, el('span', {text: LETTERS[n] || n}), el('small'));
-      one.style.left = x + '%';
-      one.style.top = y + '%';
-      return one;
-    })]);
-    box.querySelectorAll('.spk').forEach((spot, k) => {
-      set(spot, {'aria-pressed': String(k === i), 'data-speaks': k === speaks});
-      // (how it is, where it is not as it comes; off, it rests)
-      set(spot.lastChild, {class: now().on ? null : 'rests',
-        text: [at[k].db && db(at[k].db), uneven && t('spk.m', {n: num(at[k].m, 1)})].filter(Boolean).join('\n')});
+    const all = inOrder(at.map(s => s.n)).map(n => at.find(s => s.n === n)), metre = s => t('spk.m', {n: num(s.m, 1)});
+    box.set({chosen: mine, list: all.map(s => ({n: s.n, name: speaker(s.n), metres: now().can && !rests ? s.m : 0}))});
+    hide(who, i < 0);
+    hide(isSo, i < 0 || !now().can);
+    set(says, {class: i < 0 ? 'cap' : 'cap sr'});
+    set(stage, {class: now().on ? 'place' : 'place rests'});
+    if (i >= 0) {
+      set(who, {text: speaker(mine)});
+      if (!box.held())
+        set(howFar, {text: metre(at[i])});
+      set(howLoud, {text: db(at[i].db)});
+    }
+    hide(each, !all.some(s => s.db || s.m !== at[0].m));
+    fill(each.firstChild, all.map(s => s.n), () => spots(all.map(s => s.n)).map(({n, short}) =>
+      el('button', {type: 'button', 'data-n': n, on: {click: () => place(n)}}, el('b', {text: short}),
+        el('span', {class: 'num'}), el('span', {class: 'num'}))));
+    all.forEach((s, k) => {
+      const one = each.firstChild.children[k];
+      set(one, {'aria-label': `${speaker(s.n)}, ${metre(s)}, ${db(s.db)}`, 'aria-pressed': String(s.n === mine)});
+      set(one.children[1], {text: metre(s)});
+      set(one.children[2], {text: db(s.db)});
     });
+    box.speaks(at[speaks]?.n ?? null);
     set(says, {text: playing ? t('spk.over') : speaks >= 0 && at[speaks] ? t('spk.now', {name: speaker(at[speaks].n)}) : t('spk.tap')});
-    hide(test.parentNode, playing || !at.length);
+    hide(test, playing || !at.length);
     set(test.lastChild, {text: around === turn ? t('spk.stop') : t('spk.all')});
     hide(on, !now().any);
     set(on, {'aria-checked': String(!!now().on), disabled: rests});
@@ -167,6 +198,7 @@ export function speakers() {
       if (!away.held())
         metres = METRES.includes(at[i].m) ? METRES : [...METRES, at[i].m].sort((a, b) => a - b);
       away.set({min: 0, max: metres.length - 1, value: metres.indexOf(at[i].m)});
+      turned.set({on: !!at[i].turned});
     }
     hide(bass, !sub);
     hide(nosub, sub);
@@ -178,11 +210,16 @@ export function speakers() {
     ten.set({on: now().louder});
     set(lowered, {text: now().on && now().lowered > .05 ? t('eq.lowered', {n: t('db', {n: num(now().lowered, 1)})}) : ''});
     hide(lowered, !lowered.textContent);
-    hide(undo, !now().undo);
-    hide(normal, !now().any);
+    hide(undo, !now().undo || !now().can || rests);
+    hide(test.parentNode, (playing || !at.length) && undo.hidden);
+    hide(normal.parentNode, !now().any);
     set(whose, {text: t('spk.whose', {name: now().place || ''})});
   }
-  return {node, update(asis = false) {
+  return {node, choose(n) {
+    mine = n;
+    paint();
+    node.scrollIntoView({behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start'});
+  }, update(asis = false) {
     rests = asis;
     hide(node, !state.speakers);
     paint();

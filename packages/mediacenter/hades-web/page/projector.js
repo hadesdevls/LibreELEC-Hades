@@ -6,55 +6,18 @@
 // it from the projector itself and from the manual of its maker: nothing here knows any model.
 import {el, set, fill, hide, button, sheet, shut, say, buzz} from './dom.js';
 import {order, pull} from './link.js';
-import {row, toggle, seg, slider, radios, radio, every, note, cap, num, question} from './kit.js';
+import {row, toggle, slider, every, note, cap, num, question} from './kit.js';
+import {pick, control} from './knobs.js';
 import {putSetting} from './setting.js';
 import {only} from './settings.js';
 import {follow} from './tracks.js';
 import {advanced} from './look.js';
-import {plays} from './now.js';
+import {outputLabel, plays} from './now.js';
 import {t} from './text.js';
 
 const ID = 'videoscreen.hadesprojector';
 
 const words = came => ({level: t('no.level'), busy: t('no.busy'), nothing: t('beam.none'), not: t('set.not'), late: ''})[came] ?? t('lost');
-
-/** A line that opens to choose one, in the place where it is: values [[value, name, whether it was not taken]] */
-function pick(name, put) {
-  const inside = el('div', {class: 'opens', hidden: true});
-  const line = row({name, 'aria-expanded': 'false', run: () => open(inside.hidden)});
-  const open = yes => {
-    hide(inside, !yes);
-    set(line.node, {'aria-expanded': String(yes)});
-  };
-  return {node: el('div', {class: 'opener'}, line.node, inside), set(values, now, text = values.find(v => v[0] === now)?.[1] || '') {
-    line.set({value: text});
-    fill(inside, [values, now], () => radios(name, values.map(([value, label, not]) => radio({name: label, help: not ? t('beam.refused') : '',
-      on: value === now, run: () => {
-        open(false);
-        line.node.focus();
-        put(value);
-      }}))));
-  }};
-}
-const short = values => values.length < 5 && values.reduce((n, v) => n + v[1].length + 3, 0) < 34;
-
-/** The control that fits something of the projector: {node, set(value, text)} */
-function control(item, put) {
-  if (item.least !== undefined) {
-    const one = slider({name: item.n, min: item.least, max: item.most, run: v => put(String(v))});
-    return {node: one.node, set: v => one.set({value: v})};
-  }
-  if (item.sw) {
-    const one = toggle({name: item.n, run: on => put(item.sw[+on])});
-    return {node: one.node, set: v => one.set({on: v === item.sw[1]})};
-  }
-  if (short(item.values)) {
-    const one = seg(item.n, item.values, put);
-    return {node: el('div', {class: 'named'}, el('p', {class: 'cap', text: item.n}), one.node), set: one.set};
-  }
-  const one = pick(item.n, put);
-  return {node: one.node, set: (v, text) => one.set(item.values, v, text)};
-}
 
 /** Goes on while a finger is on it, one step after the answer to the one before */
 function held(name, drawn, step) {
@@ -82,6 +45,18 @@ const size = one => one.w && one.h ? [3840, 4096].includes(one.w) && one.h === 2
 const rate = one => one.r ? `${num(one.r / 100, one.r % 100 ? 2 : 0)} Hz` : '';
 const bits = one => /^\d+$/.test(one.depth || '') ? t('tv.bits', {bits: one.depth}) : '';
 const told = one => [size(one), rate(one), one.space, bits(one), one.colorimetry, one.hdr, one.link].filter(Boolean).join(', ');
+/** An omitted reading cannot confirm a match, even when both timings look alike. */
+function sent(there, here) {
+  const {format, label, depth} = outputLabel(here);
+  const space = {rgb: 'RGB', 444: '4:4:4', 422: '4:2:2', 420: '4:2:0'}[here.space];
+  if (here.w && here.h && here.r && here.w === there.w && here.h === there.h && here.r === there.r &&
+    ['pq', 'hlg', 'sdr', 'hdr10plus'].includes(here.signal) && format === there.hdr && space && space === there.space &&
+    ['link', 'fixed', 'reported'].includes(here.depthkind) && bits(there) && here.depth === there.depth && !there.colorimetry && !there.link)
+    return t('beam.same');
+  const dimensions = here.w && here.h && (here.w !== there.w || here.h !== there.h) ? `${here.w} × ${here.h}` : size(here);
+  return [dimensions, rate(here), label, here.signal !== 'dv' && space, depth].filter(Boolean).join(', ');
+}
+
 /** What does not get there as it goes out: only what both of them say */
 function changed(there, here) {
   const out = [];
@@ -90,8 +65,8 @@ function changed(there, here) {
   if (there.r && here.r && Math.abs(there.r - here.r) > 3)
     out.push(rate(here));
   if (there.hdr && ['pq', 'hdr10plus', 'hlg', 'sdr'].includes(here.signal)) {
-    const is = /HLG/i.test(there.hdr) ? 'hlg' : /HDR10|PQ/i.test(there.hdr) ? 'pq' : 'sdr';
-    if (is !== here.signal.replace('hdr10plus', 'pq'))
+    const is = {HLG: 'hlg', HDR10: 'pq', 'HDR10+': 'pq', PQ: 'pq', SDR: 'sdr'}[there.hdr.toUpperCase()];
+    if (is ? is !== here.signal.replace('hdr10plus', 'pq') : there.hdr === 'HDR' && here.signal === 'sdr')
       out.push({pq: 'HDR10', hdr10plus: 'HDR10+', hlg: 'HLG', sdr: 'SDR'}[here.signal]);
   }
   return out;
@@ -238,9 +213,9 @@ export function projector(shell) {
     const on = now.power === 'on', of = place => now.items.filter(i => i.at === place);
     const at = (name, value) => value && el('div', {}, el('dt', {text: name}), el('dd', {text: value, dir: 'auto'}));
     const off = on && now.in.w ? changed(now.in, now.out) : [];
-    fill(facts, [now.state, now.model, now.hours, now.in, off], () => [at(t('beam.is'), now.state), at(t('beam.hours'), now.hours !== undefined
-      && t('beam.h', {n: num(now.hours)})), at(t('beam.in'), now.in.why || told(now.in)), at(t('beam.out'), on && now.in.w
-        && (off.length ? off.join(', ') : t('beam.same')))]);
+    fill(facts, [now.state, now.model, now.hours, now.in, now.out, on], () => [
+      at(t('beam.is'), now.state), at(t('beam.hours'), now.hours !== undefined && t('beam.h', {n: num(now.hours)})),
+      at(t('beam.in'), now.in.why || told(now.in)), at(t('beam.out'), on && sent(now.in, now.out))]);
     fill(differs, [off.length > 0], () => off.length > 0 && note(t('beam.differs')));
     fill(state, [now.allowed, now.problem, now.power, now.reading && !now.items.length], () => [
       !now.allowed && note(t('beam.address'), ' ', toIt()),

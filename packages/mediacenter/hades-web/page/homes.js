@@ -6,6 +6,7 @@
 import {el, fill, button, icon, sheet, say} from './dom.js';
 import {state, pull, order} from './link.js';
 import {row, toggle, note, cap, sure, copy, kept, keep, every, list as listed, some} from './kit.js';
+import {address as here, origin, visit} from './app.js';
 import {t} from './text.js';
 
 const PORT = 8420;
@@ -40,8 +41,8 @@ export function homes() {
   sheet(t('homes'), [el('p', {class: 'soft', text: t('homes.what')}), el('div', {class: 'group'},
     el('div', {class: 'row'}, icon('screen'), el('span', {class: 'm'}, el('b', {text: state.tv?.name || 'Hades', dir: 'auto'}),
       el('small', {text: t('homes.here')}))),
-    ...all.filter(h => h.at !== location.host).map(h => el('div', {class: 'row'}, el('button', {type: 'button', class: 'in', on: {click: () => {
-      location.assign(`${location.protocol}//${h.at}/`);
+    ...all.filter(h => h.at !== here()).map(h => el('div', {class: 'row'}, el('button', {type: 'button', class: 'in', on: {click: () => {
+      visit(h.at);
     }}}, icon('screen'), el('span', {class: 'm'}, el('b', {text: h.name, dir: 'auto'}), el('small', {text: h.at, dir: 'ltr'}))),
     button({name: t('remove.this', {name: h.name}), icon: 'x', bare: true, class: 'round', run: () => put(all.filter(o => o !== h))})))),
   el('form', {class: 'form', on: {submit: add}}, el('h3', {text: t('homes.new')}),
@@ -60,7 +61,7 @@ const mayName = id => MAY().find(m => m[0] === id)?.[1] || id;
 /** What a program sends: a line with the hour and a word of its own, signed with the key, that never goes itself */
 const line = (key, action) => `L="${key.id} $(date +%s) $(openssl rand -hex 8) ${action}"; ` +
   `printf "%s %s" "$L" "$(printf %s "$L" | openssl dgst -sha256 -mac HMAC -macopt hexkey:${key.secret} | sed 's/.* //')" | ` +
-  `curl -s --data-binary @- ${location.protocol}//${location.host}/a`;
+  `curl -s --data-binary @- ${origin()}/a`;
 
 /** Those whose line this page has shown already, by itself */
 const shown = new Set();

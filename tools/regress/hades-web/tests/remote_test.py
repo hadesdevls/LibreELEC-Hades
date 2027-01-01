@@ -382,28 +382,6 @@ except OSError:
 check(sent < 20 << 20, f'frames: a message that does not end: {sent >> 20} MB are taken')
 w.close()
 
-# ------------------------------------------------------------------------------- JSON that does not end
-s = connect()
-text = TEXT * 1200
-long = call('Input.SendText', text=text)
-s.sendall(long)
-check(b'input.sendtext' in rest(s, 15, until=b'}')[0] and kodi.done(of=1) == typed(text), 'long: a request of 3 MB')
-s.close()
-before = kodi.memory()
-s, sent = connect(), 0
-try:
-    s.sendall(b'{"a":"')
-    while sent < 64 << 20:
-        s.sendall(b'x' * 65536)
-        sent += 65536
-except OSError:
-    pass
-check(sent < 32 << 20, f'long: a request that does not end: {sent >> 20} MB are taken')
-send(s, b'"}' + UP)
-check(not kodi.done(0.1), 'long: what comes after it')
-s.close()
-check(kodi.p.poll() is None, 'long: it goes on')
-
 # ------------------------------------------------------------------------------- how many
 silent = [connect() for _ in range(80)]
 time.sleep(0.5)
@@ -421,7 +399,7 @@ s.close()
 for s in talk + silent:
     s.close()
 time.sleep(0.5)
-kodi.done(of=64)
+check(kodi.done(of=64) == ['tcp input.up'] * 64, 'many: one action for each of the 64 replies')
 opens('a program, once there is room', True)
 
 # ------------------------------------------------------------------------------- the web server
@@ -481,6 +459,39 @@ kodi.tell('allow https://kodi.example.com')
 page('with none, a page at the name of what is in front, let in', True, OPEN, body=UP, **FRONT, **FIREFOX, **JSON)
 page('... that reads', True, OPEN, MOVIES, Host='kodi.example.com', **FIREFOX)
 page('with none, a page of another site, with that one let in', False, OPEN, body=UP, Origin=EVIL, **FIREFOX, **JSON)
+
+# A cut after the backslash must keep the next quote and the closing brace in the title.
+for title,cut in [('Episode "}"', b'\\'), ('Season {1}', b'Season '), ('Movie ] }', b'Movie ')]:
+    request = call('Input.SendText', text=title)
+    at = request.index(cut) + len(cut)
+    with connect() as s:
+        send(s, request[:at], request[at:])
+        check(b'input.sendtext' in rest(s, until=b'}')[0] and kodi.done(of=1) == typed(title),
+              f'text intact across reads: {title}')
+
+# Run this group last. A deliberately slow negative control can finish a command
+# much later and make an unrelated delivery check see an extra button press.
+# ------------------------------------------------------------------------------- JSON that does not end
+s = connect()
+text = TEXT * 1200
+long = call('Input.SendText', text=text)
+s.sendall(long)
+check(b'input.sendtext' in rest(s, 15, until=b'}')[0] and kodi.done(of=1) == typed(text), 'long: a request of 3 MB')
+s.close()
+before = kodi.memory()
+s, sent = connect(), 0
+try:
+    s.sendall(b'{"a":"')
+    while sent < 64 << 20:
+        s.sendall(b'x' * 65536)
+        sent += 65536
+except OSError:
+    pass
+check(sent < 32 << 20, f'long: a request that does not end: {sent >> 20} MB are taken')
+send(s, b'"}' + UP)
+check(not kodi.done(0.1), 'long: what comes after it')
+s.close()
+check(kodi.p.poll() is None, 'long: it goes on')
 
 # ------------------------------------------------------------------------------- the end
 kodi.p.stdin.write('quit\n')

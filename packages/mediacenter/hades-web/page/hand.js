@@ -9,8 +9,8 @@ import {state} from './link.js';
 import {seg, part, row, note, cap, some} from './kit.js';
 import {analyser, screen, stage} from './meters.js';
 import {recent} from './light.js';
-import {profiles, hold, tries, saving, put, route, SOURCE} from './look.js';
-import {control, help} from './setting.js';
+import {profiles, hold, tries, saving, put, route, used, SOURCE} from './look.js';
+import {control, help, seeIt} from './setting.js';
 import {steps} from './settings.js';
 import {hands, bend} from './bend.js';
 import {wheel, SATURATION, HUE} from './wheel.js';
@@ -35,11 +35,11 @@ export function knobs(names) {
   return {node, set(told) {
     const all = names.map(name => told.controls.find(c => c.id === V + name)).filter(Boolean);
     fill(node, all.map(c => [c.id, c.o]), () => (made = all.map((c, i) => {
-      const one = control(c, value => put(made.find(m => m.id === c.id).now, value)), says = el('span');
+      const now = () => made.find(m => m.id === c.id).now, one = control(c, value => put(now(), value)), says = el('span');
       const back = button({name: t('hand.back'), icon: 'undo', class: 'link', run: () => put(c, String(c.d))});
       const anew = c.h && !all.slice(0, i).some(before => before.h === c.h);
       return {id: c.id, one, says, back, now: c, node: el('div', {class: 'set', 'data-id': c.id}, one.node, anew && help(c.h),
-        el('div', {class: 'from pairs'}, says, back))};
+        seeIt(c.id, c.n, () => used(now()), value => put(now(), value)), el('div', {class: 'from pairs'}, says, back))};
     })).map(m => m.node));
     for (const c of all) {
       const m = made.find(m => m.id === c.id), moved = String(c.use) !== String(c.d);

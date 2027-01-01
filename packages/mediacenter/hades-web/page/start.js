@@ -12,6 +12,13 @@ const kept = (fn, otherwise) => {
   }
 };
 
+// (the colours that there were the last time, before anything is seen: theme.js, that comes with the rest, keeps them)
+kept(() => {
+  const last = JSON.parse(localStorage.getItem('hades-web-colors'));
+  document.documentElement.dataset.scheme = last.scheme === 'light' ? 'light' : 'dark';
+  for (const [name, value] of Object.entries(last.colors))
+    document.documentElement.style.setProperty(`--${name}`, value);
+});
 // (the texts do not wait for the rest of the page: page.js asks for them again if they do not come)
 import('./text.js').then(text => text.begin()).catch(() => {});
 try {

@@ -89,10 +89,11 @@
 enum { CALL = 1, STREAM = 2, GONE = 3, LINE = 4 };
 enum { REPLY = 1, PART = 2, END = 3 };
 
-/* The whole of the page, as the folder of the image had it when this began: nothing else has a name here */
+/* The whole of the page, as the folder of the image had it when this began: nothing else has a name here. A page that
+   does not fit is not served at all: page-list.py looks at that when the image is made */
 #define MOST_FILES 320
 #define MOST_OF_A_FILE (4 * 1024 * 1024)
-#define MOST_OF_THE_PAGE (12 * 1024 * 1024)
+#define MOST_OF_THE_PAGE (24 * 1024 * 1024)
 static struct file
 {
   char path[96];
@@ -182,7 +183,7 @@ static const char* type_of(const char* name)
   static const char* const TYPES[][2] = {
       {".html", "text/html; charset=utf-8"}, {".css", "text/css; charset=utf-8"}, {".js", "text/javascript; charset=utf-8"},
       {".json", "application/json"},         {".svg", "image/svg+xml"},           {".ttf", "font/ttf"},
-      {".png", "image/png"},
+      {".png", "image/png"},                 {".glsl", "text/plain; charset=utf-8"},
   };
   const char* end = strrchr(name, '.');
   for (size_t i = 0; end && i < sizeof(TYPES) / sizeof(TYPES[0]); ++i)

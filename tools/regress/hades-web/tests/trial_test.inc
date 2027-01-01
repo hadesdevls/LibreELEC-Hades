@@ -118,6 +118,8 @@ void InKodi()
   Check(Has(CURVE) == 0, "nor the same one another time");
   T::Put({{CURVE, 5}});
   CSpecialProtocol::SetProfilePath("/somebody/");
+  Check(!T::CanKeepInProfile() && T::KeepInProfile() == T::Kept::NO && P::saved == two,
+        "nor from the page once another account is in: no change to its profiles");
   Check(!T::State().can && !T::Put({{CURVE, 1}}) && !T::Hold(true), "nor from the page once another account is in");
   CSpecialProtocol::SetProfilePath("/trial/");
   play(film, 83);
@@ -192,12 +194,65 @@ void InKodi()
   Choose({});
   P::saved = two;
 }
+
+// Different rules can share a name. The row must still contain the rule that
+// supplied the picture, both before keeping a drawing and at the actual save.
+void KeepNamesakes()
+{
+  CSpecialProtocol::SetProfilePath("/namesakes/");
+  P::Facts facts;
+  facts.kind = P::Kind::HDR10;
+  auto names = P::TwoProfiles();
+  names[1].name = names[0].name;
+  const std::vector<P::Set> values{{CM40, 1}, {CURVE, 5}};
+  const auto clean = files;
+  unsigned int video = 100;
+  const auto start = [&]()
+  {
+    T::End("test");
+    P::saved = names;
+    Open(film);
+    P::DecideFor(video++, facts);
+    return !T::CanKeepInProfile() && Has(CM40) == 4 && T::Put(values) && T::CanKeepInProfile();
+  };
+  const auto reject = [&](const std::vector<P::Profile>& changed, const std::string& reason)
+  {
+    const bool ready = start();
+    const auto pictureBefore = P::g_kept[0].decision;
+    const int told = D::told;
+    P::saved = changed;
+    const bool allowed = T::CanKeepInProfile();
+    const auto result = T::KeepInProfile();
+    Check(ready && !allowed && result == T::Kept::NO && P::saved == changed && files == clean &&
+              T::State().values == values && Has(CM40) == 1 && Has(CURVE) == 5 &&
+              P::g_kept[0].decision == pictureBefore && D::told == told,
+          "namesakes: " + reason);
+  };
+  reject({names[1], names[0]}, "moved");
+  reject({names[1]}, "deleted");
+  reject({}, "missing row");
+  auto edited = names;
+  edited[0].video.width = 3840;
+  reject(edited, "changed condition");
+  edited = names;
+  edited[0].sets[0].value = 3;
+  reject(edited, "changed setting");
+
+  P::saved = names;
+  auto expected = names;
+  expected[0].sets = values;
+  Check(T::CanKeepInProfile() && T::KeepInProfile() == T::Kept::YES && P::saved == expected &&
+            files == clean && T::State().values.empty() && !T::CanKeepInProfile() &&
+            Has(CM40) == 1 && Has(CURVE) == 5,
+        "in its profile: restoring the rule lets the same trial update only that row");
+}
 } // namespace
 
 int main()
 {
   Rules();
   InKodi();
+  KeepNamesakes();
   std::printf("%s: %d failed of %d\n", failed ? "FAILED" : "PASSED", failed, checks);
   return failed ? 1 : 0;
 }

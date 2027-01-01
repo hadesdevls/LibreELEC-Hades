@@ -316,6 +316,9 @@ b.told()
 t0 = time.monotonic()
 b.stream.close()
 check(kodi.expect('gone') is not None and time.monotonic() - t0 < 1, 'phone: one that goes away is not asked about, at once')
+# (a pulse that came while the test waited is no answer to what follows)
+while ana.told(0.05) is not None:
+    pass
 t0 = time.monotonic()
 kodi.do('remove ' + ana.id.hex())
 check(ana.told() == {'bye': 'removed'} and ana.told() is False and time.monotonic() - t0 < 1, 'phone: taken off, at once')

@@ -70,10 +70,10 @@ const LEAST = 10;
 export function snug(box, which = 'button') {
   const names = [...box.querySelectorAll(which)].map(b => b.querySelector('span:not(.i)') || b).filter(n => n.clientWidth);
   box.style.removeProperty('--snug');
-  set(box, {'data-snug': null});
+  set(box, {'data-snug': 'measured'}); // (its words whole: page.css)
   const [most, name] = names.reduce((all, n) => n.scrollWidth / n.clientWidth > all[0] ? [n.scrollWidth / n.clientWidth, n] : all, [1]);
   if (!name)
-    return;
+    return set(box, {'data-snug': null});
   const least = LEAST / parseFloat(getComputedStyle(name).fontSize), wanted = Math.floor(98 / most) / 100;
   box.style.setProperty('--snug', Math.max(least, wanted));
   set(box, {'data-snug': wanted < least ? 'least' : null});
@@ -106,6 +106,8 @@ const ICONS = {
   play: ['*M8 5.2v13.6l11-6.8z'],
   pause: ['*M7.4 5.4h3v13.2h-3zM13.6 5.4h3v13.2h-3z'],
   stop: ['*r 6.6 6.6 10.8 10.8 1.6'],
+  halves: ['r 3.4 5.4 17.2 13.2 2.6', 'M12 3v18', '*M5 7.6h5.4v8.8H5z'],
+  above: ['M3.4 16 12 11.8l8.6 4.2-8.6 4.2z', 'M12 2.8v5.4M9.2 5.6 12 8.4l2.8-2.8'],
   back10: ['M5.2 8.2A8 8 0 1 1 4 12.6', 'M4.6 4.4v4.2h4.2'],
   on10: ['M18.8 8.2A8 8 0 1 0 20 12.6', 'M19.4 4.4v4.2h-4.2'],
   prev: ['*M18 5.8v12.4L9.4 12z', 'M6.6 6v12'],
@@ -125,6 +127,7 @@ const ICONS = {
   x: ['m6.6 6.6 10.8 10.8M17.4 6.6 6.6 17.4'],
   tick: ['m5.4 12.6 4.4 4.4 8.8-10'],
   grip: ['.M9 6.8v.01M15 6.8v.01M9 12v.01M15 12v.01M9 17.2v.01M15 17.2v.01'],
+  ears: ['M4.8 14v-1.8a7.2 7.2 0 0 1 14.4 0V14', '*r 3.4 13 4.2 6.6 1.9', '*r 16.4 13 4.2 6.6 1.9'],
   speaker: ['M4 9.6v4.8h3.4L12 18.4V5.6L7.4 9.6z', 'M15.4 9a4.2 4.2 0 0 1 0 6M18 6.6a7.6 7.6 0 0 1 0 10.8'],
   silent: ['M4 9.6v4.8h3.4L12 18.4V5.6L7.4 9.6z', 'm15.6 9.6 4.8 4.8M20.4 9.6l-4.8 4.8'],
   globe: ['o 12 12 8.6', 'M3.8 12h16.4M12 3.6c5 5 5 11.8 0 16.8M12 3.6c-5 5-5 11.8 0 16.8'],
@@ -132,6 +135,7 @@ const ICONS = {
   phone: ['r 6.6 2.8 10.8 18.4 2.6', '.M12 18.1v.01'],
   laptop: ['r 5 5.2 14 9.8 2', 'M2.8 18.4h18.4'],
   screen: ['r 3.2 5 17.6 11 2.6', 'M6.4 19.4h11.2'],
+  person: ['o 12 8.2 3.7', 'M4.8 19.8a7.2 7.2 0 0 1 14.4 0'],
   library: ['r 3.2 5 17.6 11 2.6', 'M6.4 19.4h11.2'],
   picture: ['M3.6 18.4c5-.4 6-3.2 8.2-6.8s4.2-6 8.6-6', '*o 11.6 11.8 2.1'],
   sound: ['M4 9.6v4.8M8 6.6v10.8M12 3.8v16.4M16 7.6v8.8M20 10v4'],
@@ -152,6 +156,7 @@ const ICONS = {
   beam: ['r 3 9 8 7 1.8', 'M11 11l9.6-5M11 14l9.6 5'],
   bulb: ['M9.4 17.6h5.2M10.2 20.4h3.6M8.6 14.6a6 6 0 1 1 6.8 0c-.6.6-.8 1.6-.8 3H9.4c0-1.4-.2-2.4-.8-3z'],
   link: ['M9.8 14.2a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1', 'M14.2 9.8a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'],
+  palette: ['M12 3.4c3.9 4.4 6 7.5 6 10.4a6 6 0 0 1-12 0c0-2.9 2.1-6 6-10.4z', 'M9 13.8a3 3 0 0 0 3 3'],
   undo: ['M8.6 4.2 4.4 8.4l4.2 4.2', 'M4.8 8.4h9a5.4 5.4 0 0 1 0 10.8h-3'],
   redo: ['m15.4 4.2 4.2 4.2-4.2 4.2', 'M19.2 8.4h-9a5.4 5.4 0 0 0 0 10.8h3'],
   warn: ['M12 4.4 3.4 19.2h17.2z', 'M12 10v4.4', '.M12 16.9v.01'],
@@ -160,6 +165,14 @@ const ICONS = {
   full: ['M4.4 9V5.6c0-.7.5-1.2 1.2-1.2H9M15 4.4h3.4c.7 0 1.2.5 1.2 1.2V9M19.6 15v3.4c0 .7-.5 1.2-1.2 1.2H15M9 19.6H5.6c-.7 0-1.2-.5-1.2-1.2V15'],
   window: ['r 3.6 5 16.8 14 2.6', 'M3.6 9.2h16.8'],
   meter: ['r 3.2 6 17.6 11.4 2.6', 'o 12 12 2.7', 'M12 9.3V2.8M8 20.4h8'],
+  again: ['M5.4 5.2h13.2a2 2 0 0 1 2 2v7.4a2 2 0 0 1-2 2h-6.8L7.6 20v-3.4H5.4a2 2 0 0 1-2-2V7.2a2 2 0 0 1 2-2z',
+    'M10.4 8.2 8 10.4l2.4 2.2M8.4 10.4h5a2 2 0 0 1 2 2v.6'],
+  scope: ['r 3.2 4.8 17.6 14.4 2.6', 'M6.2 15.2c1.7 0 1.9-6.6 3.8-6.6s1.8 4.6 3.4 4.6 1.6-2.6 4.4-2.6'],
+  headset: ['M4.6 14.6v-2.4a7.4 7.4 0 0 1 14.8 0v2.4', '*r 3.6 13.4 4 6.2 1.7', '*r 16.4 13.4 4 6.2 1.7'],
+  mark: ['M7.2 4.2h9.6c.7 0 1.2.5 1.2 1.2v14.4l-6-4.2-6 4.2V5.4c0-.7.5-1.2 1.2-1.2z'],
+  copies: ['r 3.8 8 12.2 12.2 2.4', 'M8.2 4.6h9.4a2.6 2.6 0 0 1 2.6 2.6v9'],
+  bin: ['M5 7.2h14M9.4 7V5.2c0-.6.4-1 1-1h3.2c.6 0 1 .4 1 1V7M6.8 7.2l.8 11.4c0 .7.6 1.2 1.3 1.2h6.2c.7 0 1.3-.5 1.3-1.2l.8-11.4'],
+  eye: ['M3 12c2.4-4 5.4-6 9-6s6.6 2 9 6c-2.4 4-5.4 6-9 6s-6.6-2-9-6z', 'o 12 12 2.7'],
   wifi: ['M4 9.4a12 12 0 0 1 16 0M6.8 12.6a7.8 7.8 0 0 1 10.4 0M9.6 15.8a3.6 3.6 0 0 1 4.8 0', '.M12 18.8v.01'],
 };
 const SVG = 'http://www.w3.org/2000/svg';
@@ -266,25 +279,59 @@ addEventListener('popstate', () => {
     history.pushState({over: true}, '');
 });
 
+/** On a phone a panel goes away with the finger that takes it down by its title; what was written in it is not lost that way */
+function drags(e, panel, stays) {
+  if (e.pointerType !== 'touch' || !e.isPrimary || e.target.closest('button') || stays() || !matchMedia('(max-width:759px)').matches)
+    return;
+  const from = e.clientY, at = e.timeStamp, ways = new AbortController();
+  let far = 0;
+  const on = (type, run) => addEventListener(type, one => one.pointerId === e.pointerId && run(one), {signal: ways.signal});
+  const end = closes => {
+    ways.abort();
+    panel.style.transition = '';
+    panel.style.translate = '';
+    if (closes)
+      shut();
+  };
+  on('pointermove', one => {
+    far = Math.max(0, one.clientY - from);
+    panel.style.transition = 'none';
+    panel.style.translate = `0 ${far}px`;
+  });
+  on('pointerup', one => end(far > 110 || far > 36 && far / (one.timeStamp - at) > .6));
+  on('pointercancel', () => end(false));
+}
+
 /** A panel with a title and its way out. A touch beside it closes it: one that began there, and not over something written */
 export function sheet(title, inside, closed) {
   const head = el('h2', {text: title, id: 'sheet-title'});
   let beside = false, written = false;
+  const bar = el('div', {class: 'top', on: {pointerdown: e => drags(e, bar.parentNode, () => written)}}, head,
+    button({name: t('close'), icon: 'x', bare: true, class: 'round x', run: shut}));
   const node = el('div', {class: 'veil', on: {
     pointerdown: e => beside = e.target === node,
     input: e => written ||= !e.target.matches('[type=search], [type=range], [type=file]'),
     click: e => e.target === node && beside && !written && shut(),
   }}, el('div', {class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'sheet-title'},
-      el('div', {class: 'top'}, head, button({name: t('close'), icon: 'x', bare: true, class: 'round x', run: shut})),
-      ...inside));
+      bar, ...inside));
   over(node, closed);
   return node;
 }
 
 const notice = document.getElementById('say');
-let gone = 0;
-export function say(text) {
+let gone = 0, topic = '';
+export function dismissNotice(key) {
+  if (!key || topic !== key)
+    return;
   clearTimeout(gone);
+  topic = '';
+  notice.classList.remove('on');
+  notice.textContent = '';
+}
+
+export function say(text, key = '') {
+  clearTimeout(gone);
+  topic = key;
   notice.textContent = text;
   notice.classList.add('on');
   gone = setTimeout(() => notice.classList.remove('on'), 2500 + text.length * 45);
@@ -292,11 +339,20 @@ export function say(text) {
 
 // ------------------------------------------------------------------------------------------- the keyboard
 
+// Accepting a candidate, moving between candidates and dismissing them belong to the input method.
+const composing = new WeakMap();
+addEventListener('compositionstart', e => composing.set(e.target, true), true);
+for (const end of ['compositionend', 'blur'])
+  addEventListener(end, e => composing.delete(e.target), true);
+export const composingKey = e => e.isComposing || e.keyCode === 229 || composing.has(e.target);
+
 const shortcuts = [];
 /** keys: as KeyboardEvent.key has them, in lower case; when: whether it is for now; name: for the list of them */
 export const shortcut = one => shortcuts.push(one);
 export const shortcutsNow = () => shortcuts.filter(s => s.when());
 addEventListener('keydown', e => {
+  if (composingKey(e))
+    return;
   if (e.key === 'Escape' && top) {
     e.preventDefault();
     return shut();

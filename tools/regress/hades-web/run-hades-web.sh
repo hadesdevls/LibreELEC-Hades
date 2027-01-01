@@ -9,6 +9,8 @@
 #             for home automation, the hours of the moments, what is undone, and the settings that a phone may change
 #             (every one of Hades in system/settings/settings.xml has to be in it, or said why not:
 #             tests/core_test.cpp); and the places of Kodi where what has no window is refused (tests/guards_check.py)
+#   contract  docs/phone-protocol.md, what somebody who writes a client goes by: its tables are those of the source, and no
+#             order of 3.0 is another one now (tests/contract_check.py)
 #   json      what comes in as JSON, and what the phones are told, with Kodi's own reader and writer: how deep, how long,
 #             names that are not text (tests/json_test.cpp)
 #   trial     the values that are only tried in the film that plays, and how they are kept: Kodi's own functions, with
@@ -40,8 +42,12 @@
 #   page      the files of the page: its texts in every language, nothing that its own policy would refuse or that makes
 #             a page out of a text (tests/page/page_check.py); its library, made of its author's files
 #             (tests/page/noble_check.py); what it says of the signal, word by word as the TV does, and what it may
-#             ask for, as Kodi has it (signal_words.py, page_check.py); and it leaves in $REGRESS_WORK/hades-web/far what
-#             tests/page/page_test.mjs needs to use the page in a browser, which the bench does not have (below)
+#             ask for, as Kodi has it (signal_words.py, page_check.py)
+#   client    a client of docs/phone-protocol.md, as an app would be (tests/client.py): it finds Hades by its announcement,
+#             is let in, takes the files of the page with their SHA-256, is not taken in by who lies in the network, comes
+#             back after a silence and knows when it was taken off (tests/client_test.py)
+#   far       leaves in $REGRESS_WORK/hades-web/far what tests/page/page_test.mjs needs to use the page in a browser,
+#             which the bench does not have (below)
 #   rescue    who answers the phones while Kodi does not (xbmc/network/hadesweb/rescue), with the phones that Kodi let
 #             in: that it does what is in its list and nothing else, and the script that does it to the system, with
 #             stand-ins of the programs of the system (tests/rescue_test.py); with the sanitizers, and with its filter
@@ -52,7 +58,7 @@
 # usage: run-hades-web.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh; REGRESS_LE_BUILD: OpenSSL)
 # Nothing of it listens in a network. Writes only under $REGRESS_WORK/hades-web.
 #
-# Not a stage: the page in a browser, against the porter and Kodi's service that the stage page left built, from any
+# Not a stage: the page in a browser, against the porter and Kodi's service that the stage far left built, from any
 # machine with Node.js 22 or later and Edge, Chrome or Chromium that can start a command here:
 #   node tests/page/crypto_test.mjs <noble.js>        (its functions with the vectors of the documents,
 #   node tests/page/openssl_test.mjs <noble.js>        and against OpenSSL: noble.js is in .../hades-web/far/page)
@@ -77,7 +83,7 @@ prepare() {
   git -C "$REGRESS_KODI_GIT" archive "$REGRESS_KODI_REF" $H xbmc/guilib/WindowIDs.h system/settings/settings.xml \
     xbmc/settings/{Settings,HadesSafeSignal}.h xbmc/settings/DisplaySettings.cpp xbmc/windowing/gbm/WinSystemGbm.cpp \
     xbmc/cores/AudioEngine/Utils xbmc/platform/posix/utils/FileHandle.h xbmc/utils/ScopeGuard.h xbmc/utils/Variant.{h,cpp} \
-    xbmc/settings/Hades{Room,Speakers}.h xbmc/windowing/ScreenShape.h \
+    xbmc/settings/Hades{Room,Speakers}.h xbmc/windowing/ScreenShape.h xbmc/video/HadesSceneLoop.h \
     system/hades/HadesIncludes.xml addons/skin.estuary/language addons/resource.language.en_gb system/language-overlay \
     xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes{,Draw,Numbers,Frames,Room}.h xbmc/utils/LimitedRange.h \
     xbmc/utils/{Variant,JSONVariantParser,JSONVariantWriter}.{cpp,h} xbmc/interfaces/json-rpc xbmc/interfaces/IAnnouncer.h \
@@ -318,6 +324,7 @@ prepare_porter() {
   $RG_PY "$RG_W/porter-tree/$PORTER/noble.py" "$RG_W/noble/curves" "$RG_W/noble/ciphers" "$RG_W/noble/hashes" "$RG_W/page/noble.js" || return 1
   [ -f "$RG_W/page/lang/sr_rs@latin.json" ] || echo '{}' > "$RG_W/page/lang/sr_rs@latin.json"
   find "$RG_W/page" -type f -exec gzip -9 -n -k {} +
+  $RG_PY "$RG_W/porter-tree/$PORTER/page-list.py" "$RG_W/page" "$RG_W/page.list"
 }
 # porter_build <hades-web.c> <out> asan|plain|probe
 porter_build() {
@@ -387,6 +394,20 @@ check_porter() { # porter | confine
   rg_rm "$RG_W/porter-run" "$RG_W/porter-kodi" "$RG_W/porter-bin"
 }
 
+# what tests/page/page_test.mjs needs, for a browser somewhere else
+stage_far() {
+  local L=$RG_W/logs/page-far.log
+  prepare && prepare_porter || { rg_item far FAILED "no $PORTER, libmicrohttpd or $H"; return 1; }
+  rg_fresh "$RG_W/far"
+  if build "$K" "$RG_W/porter-kodi" phone_stand_in > "$L" 2>&1 && cp "$RG_W/porter-kodi/phone_stand_in" "$RG_W/far/" &&
+    porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/far/hades-web" plain >> "$L" 2>&1 && cp -r "$RG_W/page" "$RG_W/far/" &&
+    find "$RG_W/far/page" -name '*.gz' -delete; then # (it changes the files, and packs them itself where that is what it looks at)
+    rg_item far PASSED "built for tests/page/page_test.mjs"
+  else
+    rg_item far FAILED "$(tail -n 1 "$L" | cut -c1-200)"
+  fi
+  rg_rm "$RG_W/porter-kodi"
+}
 stage_page() {
   local L=$RG_W/logs/page.log m own
   prepare && prepare_porter || { rg_item page FAILED "no $PORTER, libmicrohttpd or $H"; return 1; }
@@ -419,19 +440,24 @@ stage_page() {
     rg_item "page.$m" $(rg_fails "$L" - '^FAIL:' "$own")
   done
   rg_rm "$RG_W/page-mutant"
-  # for a browser somewhere else
-  rg_fresh "$RG_W/far"
-  L=$RG_W/logs/page-far.log
-  if build "$K" "$RG_W/porter-kodi" phone_stand_in > "$L" 2>&1 && cp "$RG_W/porter-kodi/phone_stand_in" "$RG_W/far/" &&
-    porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/far/hades-web" plain >> "$L" 2>&1 && cp -r "$RG_W/page" "$RG_W/far/" &&
-    find "$RG_W/far/page" -name '*.gz' -delete; then # (it changes the files, and packs them itself where that is what it looks at)
-    rg_item page.far PASSED "built for tests/page/page_test.mjs"
-  else
-    rg_item page.far FAILED "$(tail -n 1 "$L" | cut -c1-200)"
-  fi
-  rg_rm "$RG_W/porter-kodi"
 }
 
+# A client of docs/phone-protocol.md, from finding Hades to being taken off
+stage_client() {
+  local L=$RG_W/logs/client.log
+  prepare && prepare_porter || { rg_item client FAILED "no $PORTER, libmicrohttpd or $H"; return 1; }
+  rg_fresh "$RG_W/client"
+  if ! build "$K" "$RG_W/porter-kodi" phone_stand_in > "$L" 2>&1 ||
+    ! porter_build "$RG_W/porter-tree/$PORTER/sources/hades-web.c" "$RG_W/client/hades-web" plain >> "$L" 2>&1; then
+    rg_item client FAILED "it does not build: $(grep -a -m1 error "$L" | cut -c1-200)"
+    return 1
+  fi
+  rg_log "$L" timeout 300 unshare -rn python3 -B "$HERE/tests/client_test.py" "$RG_W/client/hades-web" "$RG_W/porter-kodi/phone_stand_in" \
+    "$RG_W/page" "$RG_W/page.list" "$RG_W/client"
+  # shellcheck disable=SC2046
+  rg_item client $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  rg_rm "$RG_W/porter-kodi" "$RG_W/client"
+}
 stage_units() {
   local U=$RG_W/units L=$RG_W/logs/units.log
   local P=$RG_W/porter-tree/$PORTER
@@ -676,6 +702,29 @@ stage_core() {
   done
   rg_rm "$RG_W/guards-mutant"
 }
+# docs/phone-protocol.md, which is what who writes a client goes by, against the source
+contract() { $RG_PY "$HERE/tests/contract_check.py" "$1" "$RG_W/contract/$PORTER/sources/hades-web.c" "$RG_W/contract/docs/phone-protocol.md"; }
+stage_contract() {
+  local L=$RG_W/logs/contract.log m own
+  prepare && rg_fresh "$RG_W/contract" && rg_le_tree "$RG_W/contract" docs $PORTER/sources || { rg_item contract FAILED "no $H, docs or $PORTER"; return 1; }
+  rg_log "$L" contract "$K"
+  # shellcheck disable=SC2046
+  rg_item contract $(rg_pass "$L" '^PASSED: 0 failed of [1-9]')
+  for m in $($RG_PY "$HERE/mutants.py" list contract); do
+    rg_fresh "$RG_W/contract-mutant"
+    mkdir -p "$RG_W/contract-mutant/$H" && cp "$K/$H"/*.{cpp,h} "$RG_W/contract-mutant/$H/"
+    L=$RG_W/logs/contract-$m.log
+    if ! $RG_PY "$HERE/mutants.py" apply "$m" "$RG_W/contract-mutant" > "$L.build" 2>&1; then
+      rg_item "contract.$m" FAILED "the mutant cannot be made: $(tail -n 1 "$L.build" | cut -c1-200)"
+      continue
+    fi
+    rg_log "$L" contract "$RG_W/contract-mutant"
+    own=$($RG_PY "$HERE/mutants.py" own "$m")
+    # shellcheck disable=SC2046
+    rg_item "contract.$m" $(rg_fails "$L" - '^FAIL:' "$own")
+  done
+  rg_rm "$RG_W/contract-mutant"
+}
 stage_channel() { check channel; }
 stage_json() { check json; }
 stage_trial() { check trial; }
@@ -709,4 +758,4 @@ stage_wire() {
   check wire
 }
 
-rg_main "core json trial numbers sound channel fuzz remote wire readers subtitles impostor porter confine rescue key page units" "$@"
+rg_main "core contract json trial numbers sound channel fuzz remote wire readers subtitles impostor porter confine rescue key page client far units" "$@"

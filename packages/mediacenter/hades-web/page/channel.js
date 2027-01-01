@@ -10,7 +10,7 @@ const letters = text => new TextEncoder().encode(text);
 const PROLOGUE = letters('hades-web 1');
 const HELLO = 1, CODE = 2, NUMBER = 3, NAME = 4, ORDER = 5, LISTEN = 6, HELLO_BACK = 17, MEET_BACK = 18, ANSWER = 21, REFUSED = 31;
 const NONCE = 0xf0, LEAVE = 0xf1;
-const WHY = {1: 'unknown', 2: 'closed', 3: 'busy', 4: 'form', 5: 'session'};
+const WHY = {1: 'unknown', 2: 'closed', 3: 'busy', 4: 'form', 5: 'session', 6: 'full'};
 const BLOCK = 64;
 const MOST_MISSED = 32; // answers that did not come, of the last ones, and still may
 
@@ -20,9 +20,17 @@ const MOST_MISSED = 32; // answers that did not come, of the last ones, and stil
  */
 export const OPS = {
   up: [1], down: [2], left: [3], right: [4], ok: [5], back: [6], home: [7], options: [8], info: [9],
+  navup: [10], navdown: [11], navleft: [12], navright: [13], navok: [14], navback: [15],
+  heldarrow: [217, 'number'], heard: [218], voices: [219], soundagain: [226], signalagain: [236], theme: [225, 'text'],
+  heardfilm: [223, 'number'], heardscreen: [224, 'number', 'bytes'],
+  earsin: [230, 'named'], earsdo: [231, 'named'], measure: [233], measuredo: [234, 'named'], measurein: [235, 'named'],
   playpause: [16], stop: [17], seekby: [18, 'number'], seekto: [19, 'number'], chapter: [20, 'number'], pauseto: [21, 'number'],
+  jump: [22, 'named'],
   volumeby: [32, 'number'], volumeto: [33, 'number'], mute: [34],
-  text: [48, 'text'], textdone: [49, 'text'], cover: [64, undefined, 'bytes'], more: [65], upload: [66, 'piece'], moreof: [67, 'number'],
+  text: [48, 'text'], textdone: [49, 'text'],
+  // (of an app, and not of this page: docs/phone-protocol.md)
+  app: [50, 'named'], pagefiles: [51], pagefile: [52, 'number', 'bytes'], wake: [53], watch: [54, 'text'],
+  cover: [64, undefined, 'bytes'], more: [65], upload: [66, 'piece'], moreof: [67, 'number'],
   settings: [80, 'named'], settingto: [81, 'named'], settingnormal: [82, 'named'], settingsnormal: [83, 'named'],
   settingkeep: [84, 'number'], step: [85, 'number'], settingsfind: [86], safe: [87, 'number'],
   audio: [96, 'number'], subtitle: [97, 'number'], audiodelay: [98, 'number'], subtitledelay: [99, 'number'],
@@ -30,13 +38,14 @@ export const OPS = {
   rest: [104, 'number'], restart: [105, 'number'],
   rows: [112], art: [113, 'number', 'bytes'], card: [114, 'number'], play: [115, 'number'], playanew: [116, 'number'],
   next: [117, 'number'], queueout: [118, 'number'], queueplay: [119, 'number'], proposal: [120, 'number'], find: [121, 'text'],
-  findthere: [122, 'text'], cardart: [123, 'number', 'bytes'], queuemove: [215, 'text'],
+  findthere: [122, 'text'], cardart: [123, 'number', 'bytes'], findpage: [124, 'named'], inside: [125, 'number'], queuemove: [215, 'text'],
   meters: [128, 'number'], look: [129, 'number', 'bytes'], live: [216, 'number', 'bytes'],
   try: [130, 'named'], trysave: [131, 'named'], trydrop: [132],
   tryside: [133, 'number'], profile: [134, 'number'], original: [135, 'number'], pattern: [136, 'number'], profiles: [137],
   profilesout: [138, null, 'words'], profilesin: [139], rulemove: [140, 'number'], ruleout: [141, 'number'], signal: [142],
-  past: [143, 'number'], profileput: [150, 'named'],
+  past: [143, 'number'], happened: [239, 'number'], profileput: [150, 'named'], profilerow: [157, 'named'],
   projector: [168], projectorset: [169, 'named'], projectordo: [170, 'named'], projectorkind: [171, 'named'],
+  television: [220], tvset: [221, 'named'], tvdo: [222, 'text'],
   calibration: [172], calibrationadd: [173, 'named'], calibrationuse: [174, 'named'], calibrationout: [175, 'text'],
   calibrationhalf: [180, 'number'],
   equalizer: [144], equalizeron: [145, 'number'], equalizerin: [146, 'named'], equalizerundo: [147], speaker: [148, 'number'],
@@ -47,8 +56,13 @@ export const OPS = {
   moments: [176], moment: [177, 'number'], momentsave: [178, 'named'], momentout: [179, 'number'],
   keys: [184], keyadd: [185, 'text'], keyout: [186, 'named'],
   screen: [187], screenlast: [188], screenlink: [189], screenother: [190], screenseen: [191, 'number'], restartkodi: [192],
+  screensecond: [194, 'number'],
   startclean: [193, 'number'],
   meter: [200], meterdo: [201, 'named'], metergive: [202, 'named'], meterout: [203, 'text'], meterreport: [204, 'text', 'words'],
+  tvshow: [23, 'number'], tvinfo: [24], again: [25, 'number'], headphones: [26, 'number'], nextepisode: [27],
+  startin: [35, 'text'], logbefore: [36, 'number', 'words'], versions: [37, 'number'], versiongo: [38, 'text'],
+  copies: [39, 'number'], copydo: [40, 'named'], settingsout: [41, null, 'words'], settingsin: [42], settingsback: [43],
+  what: [31, 'named'], scenes: [28], scenepicture: [29, 'number', 'bytes'], scenedo: [30, 'named'],
   hand: [210], handput: [211, 'named'], handcurve: [212, 'named'], handlines: [213, 'text'], trymany: [214, 'text'],
 };
 /** The most of a file that goes in one order */

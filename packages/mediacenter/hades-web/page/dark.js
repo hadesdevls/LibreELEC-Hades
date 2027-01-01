@@ -7,7 +7,8 @@
 import {el, button, over, shut, buzz} from './dom.js';
 import {state, watch} from './link.js';
 import {act} from './act.js';
-import {press, ring, tell, louder, volumeWord, focusWords} from './remote.js';
+import {followPointer} from './now.js';
+import {press, ring, tell, louder, volumeWord, focusWords, arrowStroke, navigationButton} from './remote.js';
 import {isWhole} from './whole.js';
 import {t} from './text.js';
 
@@ -18,7 +19,7 @@ export function dark() {
   const circle = el('span', {class: 'ring'}), big = el('span', {class: 'big', role: 'status'});
   const help = el('p', {class: 'help'}, el('span', {text: t('dark.one')}), el('span', {text: t('dark.two')}));
   const hidden = [['up', 'up'], ['down', 'down'], ['left', 'left'], ['right', 'right'], ['ok', 'ok']]
-    .map(([op, name]) => button({name: t(name), run: () => press(op)}));
+    .map(([op, name]) => navigationButton(button({name: t(name), run: () => press(op)}), op === 'ok' ? undefined : op));
   hidden.push(button({name: t('keys.pause'), run: () => act('playpause')}), button({name: t('options'), run: () => act('options')}));
   const node = el('div', {class: 'dark', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('dark')},
     circle, big, help, el('div', {class: 'sr'}, ...hidden), button({name: t('dark.leave'), class: 'btn x', autofocus: true, run: shut}));
@@ -29,7 +30,7 @@ export function dark() {
     clear = setTimeout(() => big.textContent = '', 1400);
   };
   ring(circle);
-  gestures(node);
+  const cancel = gestures(node);
   const dim = setTimeout(() => help.classList.add('dim'), 6000);
   const color = document.querySelector('meta[name=theme-color]'), before = color.content;
   color.content = '#000000';
@@ -38,6 +39,8 @@ export function dark() {
   const full = already ? null : document.documentElement.requestFullscreen?.({navigationUI: 'hide'});
   full?.catch(() => {});
   over(node, () => {
+    cancel();
+    clearTimeout(clear);
     clearTimeout(dim);
     color.content = before;
     word = () => {};
@@ -62,24 +65,25 @@ watch(() => {
 function gestures(node) {
   const fingers = new Map();
   let two = null, hold = 0;
-  node.addEventListener('pointerdown', e => {
-    if (e.button || e.target.closest('button'))
-      return;
-    const from = {x: e.clientX, y: e.clientY};
-    let n = 0, held = false;
-    fingers.set(e.pointerId, from);
+  // Losing either contact cancels the whole gesture. Remove both before
+  // calling their handlers so a late release cannot turn into a tap.
+  const cancel = () => {
     clearTimeout(hold);
-    if (fingers.size === 1)
-      hold = setTimeout(() => {
-        held = true;
-        buzz(30);
-        word(t('options'));
-        act('options');
-      }, HOLD_MS);
-    else
-      two = {y: e.clientY, id: e.pointerId, steps: 0, at: performance.now()};
+    two = null;
+    const stops = [...fingers.values()];
+    fingers.clear();
+    for (const stop of stops)
+      stop();
+  };
+  node.addEventListener('pointerdown', e => {
+    if (e.button || document.hidden || e.target.closest('button'))
+      return;
+    if (two || fingers.has(e.pointerId))
+      return cancel();
+    const from = {x: e.clientX, y: e.clientY}, step = arrowStroke(e);
+    let n = 0, held = false;
     const move = q => {
-      if (q.pointerId !== e.pointerId || held)
+      if (held)
         return;
       const dx = q.clientX - from.x, dy = q.clientY - from.y, far = Math.max(Math.abs(dx), Math.abs(dy));
       if (two) {
@@ -99,28 +103,40 @@ function gestures(node) {
         return;
       n = s;
       clearTimeout(hold);
-      press(Math.abs(dx) > Math.abs(dy) ? dx > 0 ? 'right' : 'left' : dy > 0 ? 'down' : 'up');
+      step(Math.abs(dx) > Math.abs(dy) ? dx > 0 ? 'right' : 'left' : dy > 0 ? 'down' : 'up');
     };
-    const end = q => {
-      if (q.pointerId !== e.pointerId)
+    const check = followPointer(node, e, move, up => {
+      if (!fingers.delete(e.pointerId))
         return;
-      for (const [what, fn] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]])
-        removeEventListener(what, fn);
       clearTimeout(hold);
-      fingers.delete(e.pointerId);
+      if (!up)
+        return cancel();
       if (two) {
         if (fingers.size)
           return;
-        if (!two.moved && performance.now() - two.at < TAP_MS && q.type === 'pointerup') {
+        if (!two.moved && performance.now() - two.at < TAP_MS) {
           word(state.now?.s === 'play' ? t('pause') : t('play'));
           act('playpause');
         }
         two = null;
-      } else if (!n && !held && q.type === 'pointerup')
+      } else if (!n && !held)
         press('ok');
-    };
-    addEventListener('pointermove', move);
-    addEventListener('pointerup', end);
-    addEventListener('pointercancel', end);
+    });
+    fingers.set(e.pointerId, check.cancel);
+    if (!check())
+      return;
+    clearTimeout(hold);
+    if (fingers.size === 1)
+      hold = setTimeout(() => {
+        if (!check())
+          return;
+        held = true;
+        buzz(30);
+        word(t('options'));
+        act('options');
+      }, HOLD_MS);
+    else
+      two = {y: e.clientY, id: e.pointerId, steps: 0, at: performance.now()};
   });
+  return cancel;
 }

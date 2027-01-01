@@ -8,8 +8,10 @@ import {state, keyed, pull, order, clock} from './link.js';
 import {page, part, row, radio, radios, seg, note, cap, num, size, ago, every, keepFile, sure, kept, keep, list as listed, INK} from './kit.js';
 import {follow, power} from './tracks.js';
 import {levelName, levelText, tongues} from './about.js';
-import {verdict} from './signal.js';
+import {readSignal, signalKey, verdict, lastFilm} from './signal.js';
 import {homes, programs} from './homes.js';
+import {versions, copies} from './copies.js';
+import {address} from './app.js';
 import {t, locale, language, languages} from './text.js';
 
 const answers = {question: () => t('ask.tv'), level: () => t('no.level'), nothing: () => t('pc.not'), busy: () => t('no.busy')};
@@ -52,7 +54,7 @@ export function report(shell) {
       : making ? [el('p', {role: 'status', text: t('report.making')}), el('progress'), cap(t('report.goes'))]
         : one.state === 'ready' ? [el('p', {text: t('report.ready', {size: size(one.bytes), n: one.files})}), cap(t('report.out')),
           el('div', {class: 'acts'}, button({name: t('report.keep'), icon: 'save', class: 'btn on', run: () => down(one)}),
-            !keyed && button({name: t('report.read'), class: 'btn', run: log}), button({name: t('report.again'), class: 'btn', run: make})),
+            !keyed && button({name: t('report.read'), class: 'btn', run: () => log()}), button({name: t('report.again'), class: 'btn', run: make})),
               cap(t('report.nobody'))]
           : [one.state === 'failed' && note(REASONS[one.why]?.() || t('report.failed')), el('p', {text: t('report.what')}),
             button({name: t('report.make'), class: 'btn on wide', run: make}), cap(t('report.nobody')), cap(t('report.black')),
@@ -72,7 +74,8 @@ export function report(shell) {
 
 // ------------------------------------------------------------------------------------------- the log
 
-export function log() {
+/** before: that of the session before this one, that does not grow any more: what there is of a player that closed by itself */
+export function log(before = false) {
   let text = null, all = 0, mark = 1, follows = true, next = 0;
   const lines = el('pre', {class: 'log', tabindex: 0, dir: 'ltr'}), count = el('p', {class: 'cap', role: 'status'}), out = el('p', {class: 'cap'});
   const input = el('input', {type: 'search', autocomplete: 'off', placeholder: t('log.find'), 'aria-label': t('log.find')});
@@ -84,6 +87,7 @@ export function log() {
     fill(lines, [words, mark, text?.length, all], () => shown.map(l => el(/ (?:error|critical|fatal|warning) </.test(l) || !all ? 'mark' : 'span',
       {text: l + '\n'})));
     hide(lines, !shown.length);
+    hide(keeps, !text);
     if (follows)
       lines.scrollTop = lines.scrollHeight;
     const taken = TAKEN.map(([what, name]) => [(text || '').match(what)?.length || 0, name()]).filter(one => one[0]);
@@ -91,10 +95,18 @@ export function log() {
   };
   /** It, if it is not the one that there is here; a line of its own before it says which one it is */
   const ask = async () => {
+    if (before) {
+      const which = all, came = await pull('logbefore', which);
+      if (which !== all || !before || came?.text === undefined)
+        return false;
+      text = came.text;
+      paint();
+      return true;
+    }
     const which = all, from = performance.now(), came = await pull('log', mark * 2 + which);
     // (the player goes through all of it: a PC that takes long is asked less often)
     next = performance.now() + 4 * (performance.now() - from);
-    if (which !== all || came?.text === undefined)
+    if (which !== all || before || came?.text === undefined)
       return false;
     const end = came.text.indexOf('\n');
     [mark, text] = [Number(came.text.slice(0, end)), came.text.slice(end + 1)];
@@ -104,9 +116,10 @@ export function log() {
   const get = async () => {
     [text, mark] = [null, 1];
     follow(true);
+    hide(goes, before);
     paint();
     if (!await ask() && text === null)
-      set(count, {text: t('log.none')});
+      set(count, {text: before ? t('pc.log.none') : t('log.none')});
   };
   const goes = button({name: t('log.follow'), icon: 'down', class: 'btn', run: () => {
     follow(!follows);
@@ -118,20 +131,25 @@ export function log() {
     follows = on;
     set(goes, {'aria-pressed': String(on), class: on ? 'btn on' : 'btn'});
   }
+  const keeps = button({name: t('keep'), icon: 'save', class: 'btn', run: () => text
+    && keepFile(before ? 'hades-log-before.txt' : 'hades-log.txt', [text], 'text/plain')});
   lines.addEventListener('scroll', () => {
     const end = lines.scrollHeight - lines.scrollTop - lines.clientHeight < 30;
     if (end !== follows)
       follow(end);
   });
-  every(2000, lines, () => follows && text !== null && performance.now() > next && ask());
+  every(2000, lines, () => !before && follows && text !== null && performance.now() > next && ask());
   const pick = seg(t('log'), [[0, t('log.wrong')], [1, t('log.all')]], id => {
     all = id;
     get();
   }, 0);
+  const session = seg(t('pc.log.which'), [[0, t('pc.log.now')], [1, t('pc.log.before')]], id => {
+    before = !!id;
+    get();
+  }, before ? 1 : 0);
   input.addEventListener('input', paint);
-  sheet(t('log'), [pick.node, el('label', {class: 'find'}, icon('search'), input), count, lines, out,
-    el('div', {class: 'acts'}, goes, button({name: t('keep'), icon: 'save', class: 'btn', run: () => text
-      && keepFile('hades-log.txt', [text], 'text/plain')}))])
+  sheet(t('log'), [session.node, pick.node, el('label', {class: 'find'}, icon('search'), input), count, lines, out,
+    el('div', {class: 'acts'}, goes, keeps)])
     .classList.add('large');
   get();
 }
@@ -167,7 +185,7 @@ function update() {
           // (the settings of the system look for it: they may be turned off, or not there)
           setTimeout(() => inside.isConnected && UPDATES[state.pc?.update?.state] === undefined && state.pc?.update?.state !== 'newer' &&
             say(t('update.failed')), 12000);
-        }})]);
+        }}), button({name: t('pc.versions.all'), class: 'link', run: () => versions(isSafe)})]);
   });
 }
 
@@ -213,16 +231,17 @@ function phones() {
     if (!Array.isArray(all))
       return;
     last = all;
-    fill(list, all.map(p => [p.id, p.name, p.level, p.me, p.ends, Math.round(p.used / 3600)]),
+    fill(list, all.map(p => [p.id, p.name, p.level, p.me, p.ends, p.app, Math.round(p.used / 3600)]),
       () => all.map(one => row({icon: 'phone', name: one.name,
-      help: one.me ? t('phone.me') : one.used ? t('phone.used', {when: ago(one.used)}) : '', value: levelName(one.level),
+      help: [one.app && t('phone.app', {version: one.app}), one.me ? t('phone.me') : one.used && t('phone.used', {when: ago(one.used)})]
+        .filter(Boolean).join(', '), value: levelName(one.level),
         run: () => phone(one, look)}).node));
   };
   every(15000, list, look);
   const node = part('', el('div', {class: 'h2r'}, el('h2', {text: t('phones')}),
     button({name: t('phone.add'), class: 'link', run: () => sheet(t('phone.add'), [
     el('ol', {class: 'steps'}, ...['how.1', 'how.2', 'how.3'].map(k => el('li', {text: t(k)}))), cap(t('phone.add.address')),
-    el('p', {class: 'code2', dir: 'ltr', text: location.host})])})), list);
+    el('p', {class: 'code2', dir: 'ltr', text: address()})])})), list);
   return {node, last: () => last};
 }
 
@@ -273,6 +292,18 @@ function clocks(told) {
   return {there: hour(told.time * 1000, told.zone), here: hour(now, here)};
 }
 
+/** Of today, its time; of another day, that too */
+function moment(when) {
+  const at = new Date(when * 1000), today = at.toDateString() === new Date().toDateString();
+  return at.toLocaleString(locale(), {...today ? {} : {weekday: 'long', day: 'numeric', month: 'long'}, hour: 'numeric', minute: '2-digit'});
+}
+/** The player closed by itself: what it said just before, and a report with that and what the system kept of it */
+function closed(shell) {
+  sheet(t('pc.closed'), [el('p', {class: 'soft', text: t('pc.crash.why')}), el('div', {class: 'group'},
+    row({icon: 'report', name: t('report.make'), help: t('report.short'), run: () => report(shell)}).node,
+    row({icon: 'options', name: t('log'), help: t('pc.log.before.why'), run: () => log(true)}).node)]);
+}
+
 const LOW = 2e9; // free bytes under which covers, updates and downloads begin to fail
 function looks(told, shell) {
   const all = [], net = told.net || {}, clock = clocks(told);
@@ -285,7 +316,7 @@ function looks(told, shell) {
   if (told.room?.free < LOW)
     all.push({icon: 'save', name: t('pc.room', {size: size(told.room.free)}), help: t('pc.room.why')});
   if (told.crash)
-    all.push({icon: 'restart', name: t('pc.crash', {when: ago(told.crash)}), help: t('pc.crash.why'), run: () => report(shell)});
+    all.push({icon: 'restart', name: t('pc.crash', {when: moment(told.crash)}), help: t('pc.closed.why'), run: () => closed(shell)});
   if (told.cpu?.warm >= 92 || told.gpu?.warm >= 88)
     all.push({icon: 'warn', name: t('pc.hot'), help: t('pc.hot.why')});
   return all;
@@ -294,17 +325,19 @@ function looks(told, shell) {
 export default function pc(shell, arg) {
   const title = el('h1', {text: t('pc')}), lead = el('p', {class: 'lead'}), rows = el('div', {class: 'group'}), space = el('section', {hidden: true});
   const others = phones(), steps = first(shell), figures = el('dl', {class: 'facts num'});
-  let told = null, facts = null, seen = '';
+  let told = null, facts = null, last = null, seen = '', key = signalKey();
   const paint = () => {
     if (!told)
       return;
     const odd = looks(told, shell), u = state.pc?.update, sealed = told.seal?.seal, up = Math.round(told.up / 60);
-    set(title, {text: t('pc.fine')});
+    set(title, {text: t(told.crash ? 'pc' : 'pc.fine')});
     const time = up < 120 ? t('pc.up.minutes', {n: up}) : t('pc.up.hours', {n: num(up / 60)});
     set(lead, {text: `LibreELEC Hades ${told.version || ''}. ${time}`});
-    fill(rows, [odd.map(o => [o.name, o.help]), u, told.seal], () => [
+    fill(rows, [odd.map(o => [o.name, o.help]), u, told.seal, last], () => [
       ...odd.map(o => { const r = row({...o, go: !!o.run}); r.node.classList.add('odd'); return r.node; }),
+      last && row({icon: 'timer', name: t('signal.last'), help: last, run: shell.signal}).node,
       row({icon: 'save', name: t('update'), help: updateName(u), run: update}).node,
+      row({icon: 'restart', name: t('pc.copies'), help: t('pc.copies.short'), run: copies}).node,
       row({icon: 'shield', name: sealed === 'sealed' ? t('seal.is') : t('seal'), help: sealed === 'sealed' ? t('seal.is.why') : t('seal.see'),
         run: () => seal(told)}).node]);
     if (told.room) {
@@ -333,7 +366,7 @@ export default function pc(shell, arg) {
   const node = page('', title, lead, el('div', {class: 'two t'},
     el('div', {}, el('section', {}, rows), space, part(t('pc.wrong'), el('div', {class: 'group'},
       row({icon: 'report', name: t('report.make'), help: t('report.short'), run: () => report(shell)}).node,
-        row({icon: 'options', name: t('log'), help: t('log.short'), run: log}).node,
+        row({icon: 'options', name: t('log'), help: t('log.short'), run: () => log()}).node,
       row({icon: 'screen', name: t('unseen'), help: t('unseen.short'), run: () => shell.open('unseen')}).node)), part(t('pc.figures'), figures)),
     el('div', {}, others.node, steps.node, el('section', {class: 'group'},
       row({icon: 'home', name: t('homes'), help: t('homes.short'), run: homes}).node,
@@ -348,8 +381,13 @@ export default function pc(shell, arg) {
       paint();
     }
     if (!facts) {
-      facts = (await pull('signal'))?.facts || null;
-      paint();
+      const snapshot = await readSignal(node, true);
+      if (snapshot && !snapshot.pending) {
+        const film = await pull('happened', 0);
+        last = film?.now === false && lastFilm(film);
+        facts = snapshot.facts;
+        paint();
+      }
     }
   });
   if (arg === 'report')
@@ -357,8 +395,11 @@ export default function pc(shell, arg) {
   if (arg === 'phones')
     setTimeout(() => others.node.scrollIntoView({block: 'start'}), 400);
   return {node, update() {
-    const now = JSON.stringify(state.pc);
-    if (now !== seen) {
+    const now = JSON.stringify(state.pc), next = signalKey();
+    if (now !== seen || key !== next) {
+      if (key !== next)
+        facts = null;
+      key = next;
       seen = now;
       paint();
     }

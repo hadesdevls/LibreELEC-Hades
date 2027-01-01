@@ -4,6 +4,7 @@
 // The phone in touch with the player: letting it in, staying there, coming back by itself, one order after another, and
 // what is known of the TV (state). It draws nothing.
 import {Channel, PIECE, Refused, Strange, join, random} from './channel.js';
+import {inside, pack, unpack, pair, Through} from './app.js';
 
 const KIND = 'application/x-hades-box';
 const STORE = 'hades-web';
@@ -17,7 +18,8 @@ const JUMP_MS = 3000; // the clock of the phone went by more, or less, than what
 const WAITS = [0, 300, 1000, 2000, 4000];
 
 /**
- * phase: 'start'; 'closed' nobody at the TV lets a phone in now, 'busy', 'asking', 'number' (digits), 'welcome', 'no';
+ * phase: 'start'; 'choose' here or in the app; 'closed' nobody at the TV lets a phone in now, 'busy', 'asking', 'number'
+ * (digits), 'welcome', 'no';
  * 'in'; 'removed', 'ended', 'left': no longer; 'unknown', 'strange', 'other' (the page is open somewhere else).
  * The rest is what the player tells (CHadesWeb::Gather()), and lost: since when nothing is known of it.
  */
@@ -42,8 +44,6 @@ export const keyed = location.port === '8421';
 
 // ------------------------------------------------------------------------------------------- what is kept on the phone
 
-const pack = bytes => btoa(String.fromCharCode(...bytes));
-const unpack = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
 let kept = null; // {own: its key, kodi: the player's}
 let trying = null; // the same, while it asks to be let in
 try {
@@ -51,6 +51,8 @@ try {
   if (own && kodi)
     kept = {own: unpack(own), kodi: unpack(kodi)};
 } catch { /* (a browser that keeps nothing: it asks each time) */ }
+if (inside)
+  kept = {}; // (the app was let in, and has them)
 function keep(keys) {
   kept = keys;
   try {
@@ -130,6 +132,9 @@ const way = {
   },
 };
 
+/** A session of this page; inside an app, one of the app */
+const session = (by, own) => inside ? new Through(cut => line = cut) : new Channel(by, own);
+
 // ------------------------------------------------------------------------------------------- staying in touch
 
 let channel = null, turn = 0, tries = 0, wake = null, skew = 0;
@@ -193,7 +198,7 @@ async function stay(mine) {
     const since = Date.now();
     try {
       if (!first) {
-        const keys = trying || kept, next = new Channel(tries > 0 ? way : {...way, call: box => way.call(box, false, HELLO_MS)}, keys.own);
+        const keys = trying || kept, next = session(tries > 0 ? way : {...way, call: box => way.call(box, false, HELLO_MS)}, keys.own);
         await next.hello(keys.kodi);
         if (mine !== turn)
           return;
@@ -237,16 +242,21 @@ async function stay(mine) {
 let instead = null;
 /** Comes in with the key that it has; otherwise: what is done where that one is not known any more */
 export function enter(otherwise = null) {
+  // A reconnect code supplies no key. Offer the normal TV instructions without asking to pair.
+  if (!kept)
+    return change({phase: 'closed'});
   line?.abort();
   trying = ready = null;
   instead = otherwise;
-  channel = new Channel(way, kept.own);
+  channel = session(way, kept.own);
   change({phase: state.me ? 'in' : 'start'});
   return stay(++turn);
 }
 
 /** Asks to be let in; secret: from the code on the TV, or null */
 export async function ask(secret, name) {
+  if (inside)
+    return pair(); // (the app lets the phone in)
   line?.abort();
   const mine = ++turn;
   trying = instead = ready = null;
@@ -265,10 +275,16 @@ export async function ask(secret, name) {
       return;
     const why = error instanceof Refused ? error.why : error instanceof Strange ? 'strange' : 'silent';
     // (session: the TV closed its window while this went on)
-    return change({phase: {closed: 'closed', session: 'closed', busy: 'busy', strange: 'strange'}[why] || 'silent'});
+    return change({phase: {closed: 'closed', session: 'closed', busy: 'busy', full: 'full', strange: 'strange'}[why] || 'silent'});
   }
   trying = {own: next.own, kodi: next.kodi};
   return stay(mine);
+}
+/** Nothing is asked for yet: whoever has the phone says whether it goes on here or in the app */
+export function choose() {
+  ++turn;
+  cut();
+  change({phase: 'choose', me: null});
 }
 /** After the welcome */
 export const begin = () => change({phase: 'in'});
@@ -308,7 +324,37 @@ const KEY_MS = 1500; // ... and a key of the remote control: what is chosen on t
 const SURE_MS = 150; // an order that went out so long ago has arrived
 const CLEAR_MS = 300; // ... and until its answer comes, or for this long, no picture is asked for that would come before it
 const STEPS = {seekby: 86400, volumeby: 20}; // the most that the player takes at once
-const KEYS = ['up', 'down', 'left', 'right', 'ok', 'back', 'home', 'options', 'info'];
+const NAVIGATION = ['up', 'down', 'left', 'right', 'ok', 'back'];
+const KEYS = [...NAVIGATION, ...NAVIGATION.map(op => 'nav' + op), 'heldarrow', 'home', 'options', 'info'];
+
+// The number distinguishes two opens of the same title. Keep the title check for older players
+// and live programs, and keep this key distinct from library artwork IDs.
+export const currentFilm = () => state.now && state.now.s !== 'none'
+  ? JSON.stringify([state.now.playback, state.now.title, state.now.more]) : null;
+const jumps = ['seekby', 'seekto', 'chapter'];
+
+// A preference of this browser. Never change Kodi's keymaps or another remote.
+const DIRECT = 'hades-web-direct-navigation';
+export let directNavigation = false;
+try {
+  directNavigation = localStorage.getItem(DIRECT) === '1';
+} catch {} // the choice still works on this page
+export function setDirectNavigation(on) {
+  directNavigation = on;
+  try {
+    if (on)
+      localStorage.setItem(DIRECT, '1');
+    else
+      localStorage.removeItem(DIRECT);
+  } catch { /* e.g. a private tab without storage */ }
+}
+
+// A held key belongs to a single connection and navigation mode.
+export function sameRemote() {
+  const on = ready, direct = directNavigation;
+  return () => on && on === ready && direct === directNavigation && state.phase === 'in' && !state.lost;
+}
+
 /** What is only worth its last value, and what can be done twice as well as once, if nobody knows whether it was */
 const LAST = ['text', 'audiodelay', 'subtitledelay'], AGAIN = ['pauseto', 'volumeto', 'audiodelay', 'subtitledelay'];
 const PICTURES = ['art', 'cardart', 'cover'];
@@ -345,6 +391,26 @@ export function order(op, arg) {
     return Promise.resolve('lost');
   if (!ready)
     hurry();
+  // Decide at the time of the press. A queued key keeps its meaning and its short deadline.
+  if (directNavigation && NAVIGATION.includes(op))
+    op = 'nav' + op;
+  // A queued picture answer belongs to one prompt on one connection.
+  const trial = op === 'settingkeep' ? state.set?.trial : null;
+  if (op === 'profilerow' && (!ready || state.lost))
+    return Promise.resolve('lost');
+  if (op === 'settingkeep' && (!ready || state.lost || !trial || !(trial.until > clock())))
+    return Promise.resolve('late');
+  const film = jumps.includes(op) ? currentFilm() : undefined;
+  // (a player that numbers what it plays refuses a jump meant for something else: just after the phone wakes, the jump waits
+  // for the connection, as a pause does. An older one does not know, and there it is only of the session that is there)
+  const numbered = !!film && !!state.now.playback;
+  if (film === null || film && !numbered && (!ready || state.lost))
+    return Promise.resolve('nothing');
+  // Expired jumps must not occupy the three available places, or merge with the next title's first press.
+  for (const old of hand.list.filter(o => o.film && (o.on && o.on !== ready || o.film !== currentFilm()))) {
+    hand.list.splice(hand.list.indexOf(old), 1);
+    old.done('late');
+  }
   // (what waits for the same thing: of the orders with a name, the ones of that name)
   const waits = hand.list.find(o => o.op === op && (!Array.isArray(arg) || o.arg[0] === arg[0]));
   if (waits && (op.endsWith('to') || LAST.includes(op))) {
@@ -357,7 +423,8 @@ export function order(op, arg) {
   }
   if (hand.list.length >= MOST)
     return Promise.resolve('late');
-  return add(hand, {op, arg, again: AGAIN.includes(op)}, KEYS.includes(op) ? KEY_MS : HOLD_MS);
+  const on = op === 'heldarrow' || op === 'profilerow' || film && !numbered || trial ? ready : null;
+  return add(hand, {op, arg, on, film, trial, again: AGAIN.includes(op)}, KEYS.includes(op) ? KEY_MS : HOLD_MS);
 }
 /**
  * Asks for something to show: a list, a picture, what the meters say. What is asked for twice comes once. The pictures of a
@@ -447,11 +514,22 @@ async function go(line) {
     one.done('lost');
     return go(line);
   }
+  if (one.trial && (state.lost || state.phase !== 'in' || one.trial.id !== state.set?.trial?.id ||
+      one.trial.until !== state.set?.trial?.until || !(one.trial.until > clock()))) {
+    one.done('late');
+    return go(line);
+  }
+  if (one.film && one.film !== currentFilm()) {
+    one.done('late');
+    return go(line);
+  }
   line.out = one;
   line.since = Date.now();
   let came = 'lost', once = !one.again, anew = false; // (what comes may be anything that is written in JSON, null too)
   try {
-    came = await on.order(one.op, one.arg, line !== hand);
+    came = one.film && state.now.playback
+      ? await on.order('jump', [state.now.playback, one.op + '/' + one.arg], false)
+      : await on.order(one.op, one.arg, line !== hand);
   } catch (error) {
     // (refused with its session, it was not done, whatever it is)
     const refused = error instanceof Refused && error.why === 'session';
@@ -522,6 +600,14 @@ export function position() {
     return 0;
   const at = now.t + (clock() - now.at) * now.speed;
   return Math.max(0, now.d > 0 ? Math.min(at, now.d) : at);
+}
+/**
+ * What the bar of the time goes over, in the time of the player: all of what plays; or, of a channel, the programme that is
+ * seen, by the guide. Without one it is what the player keeps to go back to, and nobody knows its end.
+ */
+export function stretch() {
+  const {live, d = 0} = state.now || {};
+  return live ? {from: 0, to: 0, ...live, ends: !!live.begins} : {from: 0, to: d, ends: true};
 }
 
 let cover = {id: null, of: null, url: null, wanted: false, tell: new Set()};

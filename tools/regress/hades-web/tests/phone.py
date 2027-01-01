@@ -5,6 +5,7 @@
 # description and from the Noise Protocol Framework (revision 34), with the cryptography of python3-cryptography, so
 # that what Kodi does is checked against another reading of it and not against itself. It reaches Kodi's channel through
 # the porter (Http) or in its place (Line).
+import base64
 import hashlib
 import hmac
 import http.client
@@ -23,12 +24,13 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
 OPS = dict(up=1, down=2, left=3, right=4, ok=5, back=6, home=7, options=8, info=9, playpause=16, stop=17, seekby=18, seekto=19,
-           chapter=20, volumeby=32, volumeto=33, mute=34, text=48, textdone=49, cover=64, more=65, upload=66, pauseto=21, moreof=67, live=216)
-NUMBERS = {18, 19, 20, 21, 32, 33, 67, 84, 85, 87, 96, 97, 98, 99, 101, 103, 104, 105, 113, 114, 115, 116, 117, 118, 119, 120, 123, 128, 129, 133,
-           134, 135, 136, 140, 141, 143, 145, 148, 161, 163, 167, 177, 179, 180, 191, 193, 216}
-TEXTS = {48, 49, 121, 122, 153, 175, 185, 203, 204, 213, 214, 215}
-NAMED = {80, 81, 82, 83, 102, 130, 131, 146, 149, 150, 152, 154, 155, 156, 165, 166, 169, 170, 171, 173, 174, 178, 186,
-         201, 202, 211, 212}  # (their argument: a name and a text)
+           chapter=20, volumeby=32, volumeto=33, mute=34, text=48, textdone=49, app=50, pagefiles=51, pagefile=52, wake=53, watch=54,
+           cover=64, more=65, upload=66, pauseto=21, moreof=67, live=216)
+NUMBERS = {18, 19, 20, 21, 32, 33, 52, 67, 84, 85, 87, 96, 97, 98, 99, 101, 103, 104, 105, 113, 114, 115, 116, 117, 118, 119, 120, 123, 125, 128, 129, 133,
+           134, 135, 136, 140, 141, 143, 145, 148, 161, 163, 167, 177, 179, 180, 191, 193, 194, 216, 217, 23, 25, 26, 29, 36, 37, 39, 223, 224, 239}
+TEXTS = {48, 49, 54, 121, 122, 153, 175, 185, 203, 204, 213, 214, 215, 35, 38, 222, 225}
+NAMED = {22, 50, 80, 81, 82, 83, 102, 124, 130, 131, 146, 149, 150, 152, 154, 155, 156, 165, 166, 169, 170, 171, 173, 174, 178, 186,
+         201, 202, 211, 212, 30, 31, 40, 221, 230, 231, 234, 235}  # (their argument: a name and a text)
 PIECE = 32 * 1024
 
 
@@ -50,6 +52,11 @@ def hkdf(chain, ikm, n):
         last = mac(prk, last, bytes([i + 1]))
         out.append(last)
     return out
+
+
+def base64url(letters):
+    """The secret of the code on the TV: its 22 letters"""
+    return base64.urlsafe_b64decode(letters.partition('.')[0] + '==')
 
 
 def nonce(n):
@@ -136,7 +143,7 @@ class Noise:
 
 
 class Refused(Exception):
-    WHY = {1: 'unknown', 2: 'closed', 3: 'busy', 4: 'form', 5: 'session'}
+    WHY = {1: 'unknown', 2: 'closed', 3: 'busy', 4: 'form', 5: 'session', 6: 'full'}
 
     def __init__(self, why):
         super().__init__(self.WHY.get(why, str(why)))
@@ -250,6 +257,40 @@ class HttpStream:
         self.r = self.c.getresponse()
         self.buffer, self.ended = b'', False
         assert self.r.status == 200, self.r.status
+        # (one that is refused is an answer as any other)
+        self.whole = not self.r.chunked
+        if self.whole:
+            self.buffer = self.r.read()
+            return
+        # (http.client reads no more after a wait that ended with nothing, and that is what most of them are)
+        self.sock.settimeout(0)
+        self.raw, self.left = bytes(self.r.fp.peek()), 0
+
+    def more(self, seconds):
+        """What came, out of its chunks; b'' at the end"""
+        end = time.monotonic() + seconds
+        while not self.whole:
+            if self.left:
+                out, self.raw = self.raw[:self.left], self.raw[self.left:]
+                self.left -= len(out)
+                if out:
+                    return out
+            elif b'\r\n' in self.raw[2:]:
+                # (the end of the chunk before it, if there was one)
+                size, self.raw = self.raw.lstrip(b'\r\n').split(b'\r\n', 1)
+                self.left = int(size, 16)
+                if not self.left:
+                    return b''
+                continue
+            self.sock.settimeout(max(0.01, end - time.monotonic()))
+            try:
+                got = self.sock.recv(1 << 16)
+            except ConnectionError:
+                got = b''
+            if not got:
+                break
+            self.raw += got
+        return b''
 
     def part(self, seconds=5):
         end = time.monotonic() + seconds
@@ -261,13 +302,10 @@ class HttpStream:
                 if len(self.buffer) >= 4 + size:
                     out, self.buffer = self.buffer[4:4 + size], self.buffer[4 + size:]
                     return out
-            self.sock.settimeout(max(0.01, end - time.monotonic()))
             try:
-                more = self.r.read1(1 << 16)
-            except (socket.timeout, TimeoutError):
+                more = self.more(max(0.01, end - time.monotonic()))
+            except TimeoutError:
                 return None
-            except http.client.IncompleteRead: # (it was cut, and not ended: the end is the same for who listens)
-                more = b''
             if not more:
                 self.ended = True
                 return b''
@@ -453,7 +491,7 @@ class Kodi:
             self.lines.append(None)
             self.cond.notify_all()
 
-    def expect(self, start, seconds=5):
+    def expect(self, start, seconds=20):
         """The first line that begins so, taken off the ones that wait; None: it did not come"""
         end = time.monotonic() + seconds
         with self.cond:

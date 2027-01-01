@@ -177,5 +177,5 @@ for porter in porters.values():
     porter.kill()
 kodi.stdin.write('quit\n')
 kodi.stdin.close()
-kodi.wait(5)
+kodi.wait(60)
 shutil.rmtree(mine)

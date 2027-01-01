@@ -5,7 +5,7 @@
 // picture, of one moment and in one answer. There is one request at a time for all that is looked at, also in a window of
 // its own: the player answers as soon as it has something newer, and the next one goes out once that is drawn. So a phone, a
 // line or a PC that is slow has fewer of them, and never a late one.
-import {state, live} from './link.js';
+import {currentFilm, state, live, watch} from './link.js';
 
 const SIZES = [3, 0, 1, 2], WIDTHS = [240, 480, 960, 1440]; // of the picture, as they are asked for (LiveAsk) and how wide they are
 const REST_MS = 200; // with nobody looking
@@ -46,6 +46,24 @@ class Shared {
  */
 const eyes = new Set();
 let turn = 0, asked = 0, has = 0, waits = false, soon = 0;
+/** The same title can start again. Older players did not identify an open. */
+const opening = () => {
+  const id = currentFilm();
+  return !id || state.now.playback ? id : JSON.stringify([id, state.now.d]);
+};
+
+let film = opening();
+export const measuredFilm = () => film;
+watch(() => {
+  const next = opening();
+  if (next === film)
+    return;
+  film = next;
+  has = 0;
+  for (const eye of eyes)
+    eye.none();
+});
+
 /** How large a picture this phone, and its line, are good for: found out as they come */
 const fit = {size: 1, way: 0, count: 0, next: 0, rest: TRY_MS, since: 0};
 
@@ -108,6 +126,7 @@ async function run(mine, atOnce = false) {
     // (one that stays may be as large as it is shown)
     const still = want.still || state.now?.s === 'pause', size = still ? want.size : Math.min(want.size, fit.size);
     waits = true;
+    const opened = film;
     const from = performance.now(), came = await live(want.graphs + SIZES[want.size ? size : 0] * 32 + (want.before ? 128 : 0) +
       (want.size ? 256 : 0) + (want.limits ? 512 : 0) + has * 1024, atOnce);
     if (mine !== turn)
@@ -128,12 +147,14 @@ async function run(mine, atOnce = false) {
       continue;
     }
     const way = performance.now() - from - (told.held || 0);
-    if (told.state)
-      has = told.g;
     await frame(want.node.ownerDocument.defaultView, () => {
-      if (mine === turn)
-        for (const eye of eyes)
-          eye.take(told);
+      // An open can change while waiting for the reply, decoding its picture or waiting to paint.
+      if (mine !== turn || opened !== film || state.lost || state.phase !== 'in')
+        return;
+      if (told.state)
+        has = told.g;
+      for (const eye of eyes)
+        eye.take(told);
     });
     told.drop();
     if (told.image && !still && mine === turn)

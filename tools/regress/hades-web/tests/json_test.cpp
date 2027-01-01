@@ -7,6 +7,7 @@
 #include "changed.h"
 
 #include "network/hadesweb/Orders.h"
+#include "network/hadesweb/SettingsCopy.h"
 #include "network/hadesweb/Told.h"
 #include "utils/JSONVariantParser.h"
 #include "utils/JSONVariantWriter.h"
@@ -52,6 +53,72 @@ static bool Is(const std::string& json, const std::string& text)
 {
   const auto a = nlohmann::json::parse(json, nullptr, false), b = nlohmann::json::parse(text, nullptr, false);
   return !a.is_discarded() && !b.is_discarded() && a == b;
+}
+
+// The copy of the settings that a phone kept: it was out of the house, and it is read as if anybody had written it
+static void Copy(long rounds, uint64_t seed)
+{
+  SettingsCopy copy;
+  copy.version = "3.1";
+  copy.when = 1767052800;
+  copy.settings = {{"videoscreen.hadesdvmode", "1", false}, {"audiooutput.volumesteps", "90", true}, {"subtitles.color", "FFFFFFFF", false}};
+  copy.profiles = "{\"profiles\":[{\"name\":\"Noche, \xC3\xB1\"}]}";
+  copy.curves = "a\n\"b\"\n";
+  const std::string text = JsonOf(AsJson(copy));
+  const auto back = ReadCopy(text);
+  Check(back && back->version == copy.version && back->when == copy.when && back->settings == copy.settings && back->profiles == copy.profiles &&
+            back->curves == copy.curves,
+        "copy: read as it was written");
+  Check(!ReadCopy("") && !ReadCopy("[]") && !ReadCopy("{}") && !ReadCopy("null") && !ReadCopy(text + "x"), "copy: what is not one");
+  const auto with = [&text](const std::string& from, const std::string& to)
+  {
+    const size_t at = text.find(from);
+    Check(at != std::string::npos, "copy: the test looks for " + from);
+    std::string changed = text;
+    return changed.replace(at, from.size(), to);
+  };
+  // (as it is written: with a space after each, or with none)
+  const std::string gap = text.find("\"format\":1") == std::string::npos ? " " : "";
+  for (const auto& [from, to] : std::initializer_list<std::pair<std::string, std::string>>{
+           {"LibreELEC Hades settings", "Another program"}, {"\"format\":" + gap + "1", "\"format\":" + gap + "2"},
+           {"\"format\":" + gap + "1", "\"format\":" + gap + "\"1\""}, {"\"curves\"", "\"run\":\"reboot\",\"curves\""},
+           {"\"curves\"", "\"others\""}, {"\"when\":" + gap + "1767052800", "\"when\":" + gap + "-1"}, {"\"3.1\"", "7"},
+           {"\"3.1\"", "\"3.1\\n\""}, {"\"3.1\"", "\"" + std::string(41, '3') + "\""}, {"videoscreen.hadesdvmode", "videoscreen/hadesdvmode"},
+           {"videoscreen.hadesdvmode", "subtitles.color"}, {"videoscreen.hadesdvmode", ""}, {"\"FFFFFFFF\"", "\"FF\\u0000FF\""}, {"\"FFFFFFFF\"", "\"a\\nb\""},
+           {"\"FFFFFFFF\"", "7"}, {"\"FFFFFFFF\"", "[\"a\"]"}, {"true", "1"}, {"true", "true,true"}, {"\"FFFFFFFF\"", ""}})
+    Check(!ReadCopy(with(from, to)), "copy: " + from + " as " + to);
+  SettingsCopy many = copy;
+  many.settings.clear();
+  for (size_t i = 0; i < MOST_OF_COPY; ++i)
+    many.settings.push_back({"a.b" + std::to_string(i), "1", false});
+  Check(ReadCopy(JsonOf(AsJson(many))).has_value(), "copy: as many settings as fit");
+  many.settings.push_back({"a.c", "1", false});
+  Check(!ReadCopy(JsonOf(AsJson(many))), "copy: one more");
+  SettingsCopy large = copy;
+  large.profiles = std::string(MOST_COPY, 'x');
+  Check(!ReadCopy(JsonOf(AsJson(large))), "copy: larger than a phone may send");
+  // ... changed at random: none, or one that is whole
+  uint64_t n = seed * 2654435761u + 1;
+  const auto next = [&n](size_t most)
+  {
+    n = n * 6364136223846793005u + 1442695040888963407u;
+    return static_cast<size_t>((n >> 33) % most);
+  };
+  long read = 0;
+  for (long i = 0; i < rounds; ++i)
+  {
+    std::string changed = text;
+    for (size_t j = 0; j <= next(3); ++j)
+      changed[next(changed.size())] = static_cast<char>(next(2) ? next(256) : "\"[]{},:0-e\\"[next(11)]);
+    if (const auto one = ReadCopy(changed))
+    {
+      ++read;
+      const auto again = ReadCopy(JsonOf(AsJson(*one)));
+      if (!again || again->settings != one->settings || again->profiles != one->profiles || !IsLine(one->version))
+        Check(false, "copy: changed at random, " + changed);
+    }
+  }
+  Check(rounds < 100 || read > 0, "copy: some that were changed at random are still whole");
 }
 
 static void Random(long rounds, uint64_t seed, std::vector<std::string> good)
@@ -165,6 +232,7 @@ int main(int count, char** files)
     one["i"] = i;
     tracks.push_back(std::move(one));
   }
+  Copy(rounds / 40, seed);
   const auto cut = nlohmann::json::parse(JsonToTell(tracks), nullptr, false);
   Check(JsonToTell(tracks).size() < 48 * 1024 && cut.size() == 256 && cut[255]["i"] == 255 && cut[0]["n"] == std::string(120, 'x') + "\xE2\x80\xA6",
         "long: names of 5000 letters: " + std::to_string(JsonToTell(tracks).size()));

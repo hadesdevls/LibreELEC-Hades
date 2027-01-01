@@ -173,7 +173,11 @@ export class LastPictures {
       came.push([piece.s + told.getUint16(i, true) / 1000, ...[2, 4, 6].map(k => light(told.getUint16(i + k, true)))]);
     this.pictures = joined(this.pictures, came, GAP);
   }
-  read(seconds, film, shown) {
+  read(seconds, film, shown, hasPictures = false) {
+    // A seek can give us a reading before the first batch of pictures from that point.
+    const before = this.reads.at(-1)?.[0];
+    if (!hasPictures && (seconds < before - .001 || seconds > before + 3 * GAP))
+      this.pictures = [];
     this.reads = joined(this.reads, [[seconds, film ?? -1, shown ?? -1, -1]], 3 * GAP);
   }
   /** Whether the player knows the light of the film picture by picture; else it is that of the reads */

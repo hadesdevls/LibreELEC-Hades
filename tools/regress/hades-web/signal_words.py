@@ -82,8 +82,8 @@ def light(kodi, language, have):
             **strings(os.path.join(kodi, 'system/language-overlay/resource.language.%s/strings.po' % language))}
     texts = {key: said.get(n, '').replace('{0}', '{from}') for n, key in LIGHT.items()}
     for n, keys in NAMES.items():
-        # ("At the limit: {0} % of the picture", "{0} % loses detail", "Shadows {0} %  ·  Midtones {1} %")
-        parts = said.get(n, '').split('  ·  ')
+        # ("At the limit: {0} % of the picture", "{0} % loses detail", "Shadows {0} %    Midtones {1} %")
+        parts = said.get(n, '').split('    ')
         for i, key in enumerate(keys):
             name = re.sub(r':? ?\{\d\} %.*' if not re.match(r'(El )?\{', parts[i]) else r'(El )?\{\d\} % ', '', parts[i]) if i < len(parts) else ''
             texts[key] = name[:1].upper() + name[1:]

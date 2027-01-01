@@ -6,7 +6,7 @@
 import {el, set, fill, button, sheet, shut, say, buzz, hide} from './dom.js';
 import {state, pull, order} from './link.js';
 import {row, pills, seg, named, kept, keep} from './kit.js';
-import {control, putSetting, help} from './setting.js';
+import {control, putSetting, help, seeIt} from './setting.js';
 import {t} from './text.js';
 
 // What everybody sees first, in words of everyday; each one where it can do something (a film takes one of the ways)
@@ -22,13 +22,17 @@ export const plain = c => FIRST[short(c.id)]?.()[0] || c.n;
 
 /** The profiles as Kodi has them, asked for again when they are others; told(profiles) */
 export function profiles(node, told) {
-  let of = null, now = null;
+  let of = null, now = null, request = 0;
   return {now: () => now, async update() {
-    const p = state.pic || {}, key = JSON.stringify([p.v, p.try, p.profile, p.route, p.can, p.held, state.set?.n]);
+    const p = state.pic || {}, key = JSON.stringify([state.now?.playback, p.v, p.try, p.profile, p.by, p.name,
+      p.on, p.route, p.can, p.held, state.set?.n]);
     if (of === key)
       return;
     of = key;
+    const asked = ++request;
     const came = await pull('profiles');
+    if (asked !== request)
+      return;
     if (came?.controls) {
       now = came;
       told(came);
@@ -70,39 +74,62 @@ export function controls(which, from = false) {
       (!c.only || state.pic?.can));
     fill(node, some.map(c => [c.id, c.n, c.o]), () => (made = some.map(c => {
       const [name, why] = FIRST[short(c.id)]?.() || [c.n, c.h], one = control(c, value => put(c, value), name);
-      const says = el('p', {class: 'from'});
-      return {id: c.id, one, says, node: el('div', {class: 'set', 'data-id': c.id}, one.node, why && help(why), from && says)};
+      const says = el('p', {class: 'from'}), mine = {id: c.id, one, says, now: c};
+      mine.node = el('div', {class: 'set', 'data-id': c.id}, one.node, why && help(why),
+        seeIt(c.id, name, () => used(mine.now), value => put(c, value)), from && says);
+      return mine;
     })).map(m => m.node));
     hide(node, !some.length);
     for (const c of some) {
       const m = made.find(m => m.id === c.id);
-      m.one.set({...c, v: c.k === 'bool' ? String(!!c.use) : String(c.use)});
+      m.now = c;
+      m.one.set(used(c));
       set(m.node, {'data-from': c.from});
       set(m.says, {text: SOURCE[c.from]()});
     }
   }};
 }
+/** As control() takes it, with the value that is in use */
+export const used = c => ({...c, v: c.k === 'bool' ? String(!!c.use) : String(c.use)});
 export const isFirst = c => short(c.id) in FIRST;
+
+/** Only the player can confirm that the saved rule still describes this picture. */
+export const activeRule = (told, p) => told.on && p.profile >= 0 && p.profile === told.active &&
+  told.list[p.profile]?.n === p.name ? p.profile : null;
+
+export const folderChoice = p => t('look.folder', {name: p.profile < 0 ? t('look.without') : p.name});
+
+/** Keep all saved rows, numbering namesakes as in the player. */
+export function profileButtons(control, told, p) {
+  // Capture the list and film on the button, including when two lists have identical labels.
+  const id = i => told.revision === undefined ? i : `pick.${i}.${told.revision}_${told.playback}`;
+  const rows = told.list.map(({n}, i) => [id(i), told.list.some((o, j) => j !== i && o.n === n) ? `${i + 1}. ${n}` : n]);
+  const selected = p.by === 'rule' || p.profile === undefined ? -1 : p.profile < 0 ? -2 : activeRule(told, p);
+  control.set([[id(-1), t('look.rules')], [id(-2), t('look.without')], ...rows], selected === null ? null : id(selected));
+}
+
+export async function chooseProfile(id) {
+  const came = typeof id === 'number' ? await order('profile', id) : await order('profilerow', [id, '']);
+  if (came === 'nothing')
+    say(state.now?.s === 'none' ? t('look.none') : state.pic?.on ? t('lib.gone') : t('look.off'));
+}
 
 /** The profiles to choose from, for this film */
 export function chips(shell) {
-  const all = pills(t('profile'), async id => {
-    const came = await order('profile', id);
-    if (came === 'nothing')
-      say(state.now?.s === 'none' ? t('look.none') : t('look.off'));
-  });
+  const all = pills(t('profile'), chooseProfile);
   const word = el('p', {class: 'cap'});
   const first = button({name: t('look.make'), icon: 'plus', class: 'btn first', run: () => shell.open('picture', 'rules')});
   const node = el('div', {}, all.node, word, first);
   return {node, set(told) {
     const p = state.pic || {}, plays = p.profile !== undefined;
-    all.set([[-1, t('look.rules')], [-2, t('look.without')], ...told.list.map((one, i) => [i, one.n])],
-      p.by === 'rule' || !plays ? -1 : p.profile >= 0 ? p.profile : -2);
+    profileButtons(all, told, p);
+    const at = activeRule(told, p);
+    const reason = p.by === 'rule' && at !== null ? when(told.list[at]) : '';
     hide(all.node, !told.list.length);
     hide(first, !!told.list.length);
     set(word, {text: !told.list.length ? t('look.noprofiles') : !told.on ? t('look.off') : !plays ? t('look.none')
-      : p.by === 'folder' ? t('look.folder', {name: p.name}) : p.profile < 0 ? t('look.is.none')
-        : p.by === 'rule' ? t('look.is.rule', {name: p.name}) : t('look.is.hand', {name: p.name})});
+      : p.by === 'folder' ? folderChoice(p) : p.profile < 0 ? t('look.is.none')
+        : p.by === 'rule' ? [t('look.is.rule', {name: p.name}), reason].filter(Boolean).join('. ') : t('look.is.hand', {name: p.name})});
   }};
 }
 

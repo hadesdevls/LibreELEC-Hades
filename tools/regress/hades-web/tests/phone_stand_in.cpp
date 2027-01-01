@@ -25,6 +25,7 @@
 //   slow <order> <ms>              what comes of that order comes so long after (0: at once again)
 //   looked                         how many times it was asked what there is to tell
 //   hold | free                    orders are kept, and then carried out
+//   page <list> <folder>           the files of the page, as Kodi gives them to an app (App.h)
 //   phones                         what was saved last, and how many times
 //   off | on [<file of the phones>]    turned off, and on again
 //   later <ms> <file of the phones>    ... at its door after so long ("door": it is there now)
@@ -35,6 +36,7 @@
 // An order: its number, its argument, its text in hex, the level of the phone and what came of it; and, of one that has
 // a name or takes a file, the name and the size of the file, which is left in <socket>.file.
 // Usage: phone_stand_in <socket> [<file of the phones>]
+#include "network/hadesweb/App.h"
 #include "network/hadesweb/Live.h"
 #include "network/hadesweb/Service.h"
 #include "network/hadesweb/Windows.h"
@@ -77,6 +79,8 @@ public:
     std::vector<Bytes> files;
   };
   std::map<std::string, Gift> gifts;
+  std::vector<PageFile> page;
+  std::string pageList, pageFolder;
   std::map<int, Result> comes;
   std::map<int, int> slow;
   std::vector<std::jthread> late;
@@ -199,9 +203,43 @@ public:
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
 
+  //! What an app is told of this Hades and of the files of the page, in the words of WebApp.cpp
+  bool Page(const Order& order, Gift& gift, Result& result) const
+  {
+    std::string text;
+    if (order.op == Op::APP)
+    {
+      if (!IsVersion(order.name))
+        return result = Result::NOT_THAT, true;
+      text = "{\"orders\":[";
+      for (const Rule& rule : RULES)
+        text += (text.back() == '[' ? "[" : ",[") + std::to_string(static_cast<int>(rule.op)) + "," +
+                std::to_string(static_cast<int>(rule.level)) + "]";
+      text += "],\"page\":\"" + pageList + "\",\"protocol\":" + std::to_string(PROTOCOL) + "}";
+    }
+    else if (order.op == Op::PAGE_FILES)
+    {
+      text = "{\"files\":[";
+      for (const PageFile& one : page)
+        text += (text.back() == '[' ? "[\"" : ",[\"") + one.name + "\"," + std::to_string(one.size) + "," + std::to_string(one.packed) +
+                ",\"" + one.sum + "\"]";
+      text += "],\"page\":\"" + pageList + "\"}";
+    }
+    else if (order.op != Op::PAGE_FILE)
+      return false;
+    else if (static_cast<size_t>(order.number) >= page.size())
+      return result = Result::NOT_THAT, true;
+    gift = {CChannel::What::DATA, {order.op == Op::PAGE_FILE ? ReadPacked(pageFolder, page[static_cast<size_t>(order.number)])
+                                                             : Bytes(text.begin(), text.end())}};
+    if (gift.files.front().empty())
+      result = Result::NOTHING;
+    return true;
+  }
   /*! What "give" said for an order; and nothing, if what it has now is what who asks has already */
   bool Given(const Order& order, Gift& gift, Result& result) const
   {
+    if (!page.empty() && Page(order, gift, result))
+      return true;
     const std::string op = std::to_string(static_cast<int>(order.op));
     const bool look = order.op == Op::LOOK;
     // (the small picture: the one of now or the one before, in the size that is asked for if there is one for it)
@@ -237,6 +275,8 @@ public:
     Print("ask " + std::to_string(c.serial) + " " + number + " " + (c.scanned ? "code" : "address") + " " + c.name);
   }
   void CandidateGone() override { Print("gone"); }
+  void NoRoom() override { Print("full"); }
+  void CameIn(const Phone& phone) override { Print("came " + std::to_string(static_cast<int>(phone.level)) + " " + phone.name); }
   void Save(const std::string& phones) override
   {
     const std::lock_guard lock(mutex);
@@ -424,6 +464,22 @@ int main(int argc, char** argv)
         app.gifts[a] = std::move(gift);
       for (auto& [name, part] : parts)
         app.gifts[name] = std::move(part);
+    }
+    else if (what == "page")
+    {
+      in >> a >> b;
+      std::ifstream file(a, std::ios::binary);
+      const std::string list((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+      const auto files = ReadPageList(list);
+      Key sum{};
+      const std::lock_guard lock(app.mutex);
+      if (files && CRYPTO::Sha256({AsView(list)}, sum))
+      {
+        app.page = *files;
+        app.pageList = Hex(sum);
+        app.pageFolder = b;
+      }
+      Print("page " + std::to_string(files ? files->size() : 0));
     }
     else if (what == "seen")
     {

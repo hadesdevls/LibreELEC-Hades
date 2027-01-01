@@ -5,9 +5,11 @@
 import {el, set, fill, draw, hide, button, icon, shortcut, covered, shut, say, snugly} from './dom.js';
 import {state, keyed, level, watch, hurry, picture} from './link.js';
 import {start, gate} from './enter.js';
-import {about, tongues} from './about.js';
+import {inside, onOpen, seen} from './app.js';
+import {about, tongues, device} from './about.js';
 import {plays, plain, left} from './now.js';
 import {focusBox, disc, keys, begin} from './remote.js';
+import {buttons} from './buttons.js';
 import {SECTIONS} from './sections.js';
 import {dark} from './dark.js';
 import {write, update as writing, afterwards} from './write.js';
@@ -25,6 +27,7 @@ const app = document.getElementById('app');
 const single = () => keyed || !!state.rescue;
 const mine = () => single() ? SECTIONS.filter(s => s.id === 'unseen')
   : SECTIONS.filter(s => level() >= s.level && (!s.wide || wide.matches));
+let bare = false; // (inside an app that has ways of its own to the rest)
 let section = null, within, parts = [], built = '', worse = false, written = false;
 const what = () => (state.phase === 'in' ? ['in', level(), wide.matches, single()]
   : [state.phase, !!state.lost, state.digits, level(), state.me?.until, state.me?.soon]).join();
@@ -50,10 +53,13 @@ const shell = {
   // (with none chosen, where one chooses it)
   projector: () => state.projector?.brand ? brought(import('./projector.js')).then(m => m?.projector(shell))
     : shell.open('settings', 'system.projector'),
+  television: () => brought(import('./tv.js')).then(m => m?.television()),
   calibration: file => brought(import('./calibration.js')).then(m => m?.calibration(shell, file)),
   meter: file => brought(import('./meter.js')).then(m => m?.meter(shell, file)),
   film: () => brought(import('./library.js')).then(m => m?.film()),
   room: files => brought(import('./room.js')).then(m => m?.correction(shell, files)),
+  ears: files => brought(import('./ears.js')).then(m => m?.ears(shell, files)),
+  measure: () => brought(import('./measure.js')).then(m => m?.measure(shell)),
 };
 const brought = one => one.catch(() => say(t('part.no')));
 /** The file of a section: asked for once more when it did not come, for a wifi that was cut for a moment */
@@ -112,7 +118,7 @@ async function build() {
   const tab = s => button({name: t(s.name), icon: s.icon, 'data-tab': s.id, 'aria-current': s.id === section ? 'page' : null,
     run: () => shell.open(s.id)});
   const name = el('small', {dir: 'auto'}), more = () => about(shell);
-  const main = el('main', {class: one.id});
+  const main = el('main', {class: one.id, tabindex: -1});
   const lost = el('div', {class: 'lost', role: 'status', hidden: true}, el('span', {class: 'spin'}), el('span'));
   const film = {pic: el('span', {class: 'ph'}), title: el('b', {dir: 'auto'}), rest: el('span', {class: 'num'})};
   const pp = button({name: '', icon: 'play', bare: true, class: 'round', run: () => act('playpause')});
@@ -127,18 +133,19 @@ async function build() {
   }});
   const mini = el('div', {class: 'mini'}, film.pic,
     el('button', {type: 'button', class: 't', on: {click: () => shell.open('now')}}, film.title, film.rest), halt, pp);
-  const dock = docked && [focusBox(), disc(), keys(shell)];
-  set(app, {class: ['in', docked ? 'docked' : '', `on-${one.id}`].join(' ')});
+  const dock = docked && [focusBox(), disc(), keys(shell), buttons()];
+  set(app, {class: ['in', docked ? 'docked' : '', bare ? 'bared' : '', `on-${one.id}`].join(' ')});
   app.replaceChildren(
-    snugly(el('nav', {class: 'rail', 'aria-label': t('sections')}, el('span', {class: 'ecl'}), ...shown.map(tab),
+    snugly(el('nav', {class: 'rail', 'aria-label': t('sections')}, wide.matches && button({name: t('desk.skip'), class: 'sr skip',
+      run: () => main.focus()}), el('span', {class: 'ecl'}), ...shown.map(tab),
       level() >= 3 && !alone && button({name: t('find'), icon: 'search', class: 'end', run: shell.find}),
-        button({name: t('about'), icon: computer() ? 'laptop' : 'phone', class: 'end', run: more}))),
+        button({name: device(), icon: computer() ? 'laptop' : 'phone', class: 'end', run: more}))),
     el('div', {class: 'body'},
       el('header', {class: 'head'}, el('span', {class: 'ecl'}), el('div', {class: 'where'}, 'Hades', name),
         level() >= 3 && !alone && button({name: t('find.setting'), icon: 'search', bare: true, class: 'round sys', run: shell.find}),
         ...aside.map(s => button({name: t(s.name), icon: s.icon, bare: true, class: 'round sys', 'data-tab': s.id,
           'aria-current': s.id === section ? 'page' : null, run: () => shell.open(s.id)})),
-        button({name: t('about'), icon: computer() ? 'laptop' : 'phone', bare: true, class: 'round sys', run: more})), main),
+        button({name: device(), icon: computer() ? 'laptop' : 'phone', bare: true, class: 'round sys', run: more})), main),
     ...dock ? [el('aside', {class: 'dock', 'aria-label': t('remote')}, ...dock.map(p => p.node))] : [],
     el('div', {class: 'nav'}, mini, feet.length > 1 && snugly(el('nav', {class: 'tabs', 'aria-label': t('sections')}, ...feet.map(tab)))),
     lost);
@@ -159,6 +166,17 @@ async function build() {
       set(pp, {'aria-label': s ? t('pause') : t('play')});
     }
   }});
+  // (what plays, at the foot of the screen of a computer)
+  if (wide.matches && !alone)
+    import('./desk.js').then(m => {
+      const foot = m.deck(shell);
+      if (!main.isConnected)
+        return;
+      main.after(foot.node);
+      parts.push(foot);
+      foot.update();
+    }, () => { /* (all of it is in Now, too) */ });
+  seen(one.id);
   const shape = one.load && soon(), late = shape && setTimeout(() => main.append(shape), 150);
   const make = one.make || await load(one).then(m => m.default, () => missing);
   clearTimeout(late);
@@ -213,7 +231,17 @@ const solid = () => app.querySelector('.head')?.classList.toggle('solid', scroll
 addEventListener('scroll', solid, {passive: true});
 addEventListener('pointerdown', () => state.lost && hurry());
 addEventListener('touchstart', () => {}, {passive: true}); // (without one, Safari does not show what a finger presses)
-shortcut({keys: ['?'], when: () => !covered() && state.phase === 'in', run: () => about(shell), name: 'keys', shows: '?'});
+const uncovered = () => !covered() && state.phase === 'in';
+shortcut({keys: ['?'], when: uncovered, run: () => about(shell), name: 'keys', shows: '?'});
+shortcut({keys: ['/'], when: () => uncovered() && level() >= 3 && !single(), run: () => shell.find(), name: 'find', shows: '/'});
+// (the sections, in their order; and the keyboard goes on inside the one that is opened)
+shortcut({keys: ['1', '2', '3', '4', '5', '6', '7'], when: () => uncovered() && !single(), run: e => {
+  const one = mine().filter(s => !s.quiet)[e.key - 1];
+  if (!one)
+    return;
+  shell.open(one.id);
+  app.querySelector('main').focus({preventScroll: true});
+}, name: 'sections', shows: '1 – 7'});
 
 // (the shortcuts of the page leave alone what has Ctrl in it; this one is of every program that has a finder)
 addEventListener('keydown', e => {
@@ -230,5 +258,11 @@ start(texts);
 await texts;
 written = true;
 document.title = 'LibreELEC Hades';
+if (inside)
+  onOpen(({open, alone}) => {
+    bare = !!alone;
+    if (SECTIONS.some(s => s.id === open))
+      shell.open(open);
+  });
 changed();
 setTimeout(ahead, 4000);

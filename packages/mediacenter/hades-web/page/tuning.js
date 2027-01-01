@@ -17,6 +17,7 @@ import {category, steps} from './settings.js';
 import {knobs, SHAPE, SCENE, pointed} from './hand.js';
 import {wheel} from './wheel.js';
 import {act} from './act.js';
+import {repeating} from './scenes.js';
 import {t} from './text.js';
 
 const COLOUR = ['system.hdr', 'system.picturecalibration', 'system.display'];
@@ -45,7 +46,9 @@ export default function tuning(shell) {
   eyes.add(around, numbers, last);
   const [film, display] = [['film', 'hand.title.film'], ['screen', 'hand.title.screen']].map(([which, name]) =>
     el('div', {class: 'group'}, row({icon: 'tune', name: t(name), help: t('hand'), run: () => shell.open('hand', which)}).node));
-  const taste = [opener(t('hand.shape'), t('hand.shape.why'), shape.node), opener(t('hand.scene'), t('last'), scene.node, last.node)];
+  // (its page is called Light already)
+  const tones = ['light.shades', 'light.mids', 'light.highs'].map(one => t(one)).join(', ');
+  const taste = [opener(tones, t('hand.shape.why'), shape.node), opener(t('hand.scene'), t('last'), scene.node, last.node)];
   const others = controls((main, here) => !here, true), here = controls((main, h) => h, true), bar = saving(() => told.now());
   const side = tries(), way = el('p', {class: 'lead'}), right = el('div', {class: 'st-in'});
   const files = el('div', {class: 'group'}, row({icon: 'picture', name: t('lut.title'), help: t('lut.anywhere'),
@@ -63,14 +66,14 @@ export default function tuning(shell) {
   };
   const pick = seg(t('settings'), [['light', t('tuning.light')], ['colour', t('tuning.colour')], ['detail', t('tuning.detail')],
     ['subs', t('track.subs')]], open, 'light');
-  const go = (name, drawn, run) => button({name, icon: drawn, class: 'btn', run});
-  node.append(el('h1', {class: 'sr', text: t('tuning')}),
+  const go = (name, drawn, run) => button({name, icon: drawn, class: 'btn', run}), again = repeating();
+  node.append(el('h1', {class: 'sr', text: t('tuning')}), again.node,
     el('div', {class: 'st-top'}, some.node, el('div', {class: 'st-tools'}, undo.node, hold(true),
       go(t('projector'), 'beam', shell.projector),
       go(t('signal'), 'link', shell.signal), el('button', {type: 'button', class: 'btn', 'aria-keyshortcuts': 'Control+K', on: {click: shell.find}},
         el('span', {text: t('find.setting')}), el('kbd', {text: /Mac/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'})))),
     el('div', {class: 'st-body'},
-      el('div', {class: 'st-left'}, stage(view), said, drawn.pick, drawn.node, el('div', {class: 'acts'}, freezer(eyes),
+      el('div', {class: 'st-left'}, stage(view), said, drawn.pick, drawn.node, el('div', {class: 'acts'}, ...freezer(eyes),
         button({name: t('meter.window'), icon: 'window', bare: true, class: 'round', run: own})), numbers.node),
       el('div', {class: 'st-mid'}, el('div', {class: 'st-curve'}, el('h2', {text: t('curve.title')}), curves.node), way, why, bend.node,
         mine.graph, words, hand, bar.node,
@@ -90,6 +93,7 @@ export default function tuning(shell) {
   open('light');
   return {node, update() {
     told.update();
+    again.update();
     undo.update();
     bar.update();
     have.update();

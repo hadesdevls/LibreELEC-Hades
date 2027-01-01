@@ -8,7 +8,7 @@ import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {KEYED, NAME, sleep} from './browser.mjs';
 import {pq} from '../../../../../packages/mediacenter/hades-web/page/shape.js';
-import {CORRECTION, FILM, answers, byHand, guided, lines, measured, pixels, told} from './kodi.mjs';
+import {CORRECTION, FILM, answers, byHand, guided, lines, listened, many, measured, mixed, pixels, told} from './kodi.mjs';
 
 export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, enters, phase, film, idle, orders, does, URL_}) {
   const words = code => JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8')), T = words('en_gb');
@@ -30,6 +30,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       made.set('look.jpg', await jpeg(480, 201, 0, .012));
       made.set('before.jpg', await jpeg(480, 201, 0, 0));
       made.set('cells', measured().cells);
+      // (small, after its number: Op::HEARD_SCREEN)
+      made.set('screen.bin', Buffer.concat([Buffer.from([7, 0, 0, 0]), await jpeg(240, 135, 0, 0)]));
       await page.close();
     }
     for (const [name, data] of made)
@@ -38,8 +40,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     for (const key of Object.keys(all))
       gives(far, key, all[key]);
     const art = [0, 1, 2, 3, 4].map(i => `@FAR/art${i}.jpg`).join(' ');
-    [`give 113 picture ${art}`, `give 123 picture ${art}`, 'give 216.look data @FAR/look.jpg', 'give 216.was data @FAR/before.jpg',
-      'give 216.cells data @FAR/cells', 'seen 3'].forEach(c => far.kodi(c));
+    [`give 113 picture ${art}`, `give 123 picture ${art}`, `give 29 picture ${art}`, 'give 216.look data @FAR/look.jpg', 'give 216.was data @FAR/before.jpg',
+      'give 216.cells data @FAR/cells', 'give 224 picture @FAR/screen.bin', 'seen 3'].forEach(c => far.kodi(c));
     for (const part of tells)
       far.tell(...part);
     return all;
@@ -103,13 +105,19 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       const d = new DataTransfer(); d.items.add(new File([new Uint8Array(${bytes})], ${JSON.stringify(name)})); this.files = d.files; this.dispatchEvent(new Event('change', {bubbles: true})); }; }`);
     return press(page, what);
   };
+  /** Waits, and looks at all that was asked for meanwhile */
+  const sleepy = async (far, ms, wait, what) => {
+    far.lines.length = 0;
+    const came = await later(far, ms);
+    return check(wait(came), `${what}: ${JSON.stringify(came)}`);
+  };
   const DESK = {width: 1440, height: 900, touch: false, scale: 1};
 
   /** [name of the capture, section, what is pressed: the key of its text, its text, or a selector]; _ all of the page */
   const PANELS = [['film', 'library', '.card'], ['audio', 'now', 'track.audio'], ['subs', 'now', 'track.subs'], ['sleep', 'now', 'sleep'],
-    ['power', 'now', 'power.now'], ['own', 'now', 'own.add'], ['_meters', 'picture', 'meters'], ['_rules', 'picture', 'rules'],
+    ['power', 'now', 'power.now'], ['own', 'library', '.sys:last-child, .rail .end:last-child', 'own'], ['_meters', 'picture', 'meters'], ['_rules', 'picture', 'rules'],
     ['rule', 'picture', 'rules', 'rule.add'], ['_tests', 'picture', 'tests'], ['save', 'picture', 'look', 'save'], ['signal', 'picture', 'look', 'signal'],
-    ['moments', 'picture', 'look', 'moments'], ['projector', 'picture', 'look', 'projector'], ['room', 'sound', 'room.open'], ['_speaker', 'sound', '.spk'],
+    ['moments', 'picture', 'look', 'moments'], ['projector', 'picture', 'look', 'projector'], ['tv', 'picture', 'look', 'tv.title'], ['room', 'sound', 'room.open'], ['_speaker', 'sound', '.seat'],
     ['calibration', 'picture', 'tests', 'test.lut'], ['update', 'pc', 'update'], ['seal', 'pc', 'seal'], ['report', 'pc', 'report.make'], ['log', 'pc', 'log'],
     ['add', 'pc', 'phone.add'], ['homes', 'pc', 'homes'], ['programs', 'pc', 'programs'], ['power2', 'pc', 'power.all'], ['language', 'pc', 'language'],
     ['_settings', 'pc', 'settings'], ['_dv', 'pc', 'settings', 'Dolby Vision'], ['_subtitles', 'pc', 'settings', 'track.subs'],
@@ -119,7 +127,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
   /** What is known of a TV that shows nothing, and what it is when the player does not answer */
   const FACTS = {displays: [{out: 'DP-2', name: '', on: false, used: false, sleeps: false}, {out: 'HDMI-A-1', name: 'LG TV SSCR2', on: true, used: true, sleeps: false},
     {out: 'HDMI-A-2', name: 'EPSON PJ', on: true, used: false, sleeps: false}], since: 180, refused: 170, sleeps: false, saver: false,
-    mode: '3840x2160 @ 119.880 Hz', signal: 'dv', depth: '8', other: true, seen: Math.floor(Date.now() / 1000) - 90000, plays: false};
+    mode: '3840x2160 @ 119.880 Hz', signal: 'dv', state: 'ready', depth: '8', depthkind: 'dv', transport: 'source',
+    other: true, seen: Math.floor(Date.now() / 1000) - 90000, plays: false};
   const titled = (page, key) => page.until(`document.querySelector('main.unseen h1')?.textContent === ${JSON.stringify(T[key])}`);
   const offers = page => page.run(`[...document.querySelectorAll('main.unseen button.row b')].filter(b => b.checkVisibility()).map(b => b.textContent)`);
   /** Those and no others, in that order, once it knows what there is */
@@ -196,6 +205,167 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
   const seen = (page, key, more) => page.run(`[...document.querySelectorAll('main *')].some(e => !e.children.length && e.checkVisibility() && e.textContent.includes(${JSON.stringify(text(key, more))}))`);
 
   const SCENARIOS = {
+    // A chapter can move inside one playback. Keep the legacy path and test
+    // a new list even if it has exactly the same names and times.
+    async chapterrows(far, browser) {
+      const page = await enters(far, await browser.page());
+      film(far);
+      far.tell('now', 1, {...FILM, playback: '311', chapter: 2, chapters: 2});
+      const show = rev => far.tell('marks', 1, [[0, 'Start', rev + '.1'], [995, 'Coast', rev + '.2']]);
+      show('11');
+      await page.tap('[data-tab=now]');
+      check(await reads(page, '.hero .soft', 'Coast'), 'chapters: visible first list');
+      const open = async () => {
+        await press(page, '.hero .in');
+        check(await page.until(`document.querySelectorAll('.sheet [role=radio]').length === 2`), 'chapters: two rows');
+      };
+      await does(far, 'chapters: current row', [['jump', '311', 'seekto/995/11.2']], async () => {
+        await open();
+        await press(page, 'Coast');
+      });
+      await does(far, 'chapters: no old row', [], async () => {
+        await open();
+        await page.run(`void (window.oldRow = document.querySelectorAll('.sheet [role=radio]')[1])`);
+        show('12');
+        check(await page.until(`!document.querySelector('.sheet')`), 'chapters: a new list closes the old panel');
+        await page.run('oldRow.click()');
+      });
+      await does(far, 'chapters: new row', [['jump', '311', 'seekto/995/12.2']], async () => {
+        await open();
+        await press(page, 'Coast');
+      });
+      await does(far, 'chapters: one second into a pattern', [['jump', '311', 'seekto/996/12.2']], () =>
+        page.run(`Promise.all([import('/link.js'), import('/act.js')]).then(([l, a]) => a.toChapter(l.state.marks[1], true))`));
+      far.tell('marks', 1, [[0, 'Start'], [995, 'Harbor']]);
+      check(await reads(page, '.hero .soft', 'Harbor'), 'chapters: earlier player');
+      await does(far, 'chapters: no row token', [['jump', '311', 'seekto/995']], async () => {
+        await open();
+        await press(page, 'Harbor');
+      });
+      return [page];
+    },
+
+    /** A finger on the bar of the time: the chapter that it is over, and the beginning of one where it stops beside it */
+    async undertip(far, browser) {
+      const page = await enters(far, await browser.page()), long = 'A name that nobody could read whole on a phone, however small its letters are';
+      film(far);
+      const marks = [[0, 'The harbour'], [1887, 'Fog'], [2605, ''], [5400, long], [7300, 'Morning']];
+      far.tell('now', 1, {...FILM, chapters: 5, chapter: 3, playback: '9'});
+      far.tell('marks', 1, marks);
+      await page.tap('[data-tab=now]');
+      check(await page.until(`document.querySelectorAll('.track .bar > *').length === 5`), 'tip: the chapters');
+      const [x, y] = await page.at('.track', 0), wide = await page.run(`document.querySelector('.track').clientWidth`);
+      const tip = () => page.run(`[...document.querySelectorAll('.track .tip > *')].map(e => e.checkVisibility() ? e.textContent : '')`);
+      const now = () => page.run(`+document.querySelector('.track').getAttribute('aria-valuenow')`), touch = (...p) => page.touch('touchMove', p);
+      const near = (a, b, by = 25) => Math.abs(a - b) <= by, past = (s, px) => [x + s / 7548 * wide + px, y], at = s => past(s, 0);
+      const inside = () => page.run(`(() => { const t = document.querySelector('.track .tip').getBoundingClientRect(); return t.left >= 0 && t.right <= innerWidth &&
+        t.bottom <= document.querySelector('.bead').getBoundingClientRect().top && document.querySelector('.track .tip small').scrollWidth; })()`);
+
+      // On its way it says where it is, and falls nowhere
+      await does(far, 'tip: beside a cut, without a stop', o => o.length === 1 && near(+o[0][2].split('/')[1], 1887 + 6 * 7548 / wide) && o[0][2].split('/').length === 2, async () => {
+        await page.touch('touchStart', [at(3000)]);
+        await touch(at(2700));
+        check((await tip()).join() === '45:0' + (await tip())[0].at(-1) + ',Chapter 3', `tip: a chapter that has no name: ${await tip()}`);
+        await touch(at(2300));
+        check((await tip())[1] === 'Fog' && await inside(), `tip: the time and the chapter: ${await tip()}`);
+        await page.shot(join(pictures, '390-tip.png'));
+        await touch(past(1887, 6));
+        await sleep(60);
+        await page.touch('touchEnd', []);
+      });
+      // It stops beside the cut
+      await does(far, 'tip: a stop beside a cut is that cut', [['jump', '9', 'seekto/1887']], async () => {
+        await page.touch('touchStart', [at(3000)]);
+        await touch(past(1887, 7));
+        check(!near(await now(), 1887, 3), 'tip: at first where the finger is');
+        check(await page.until(`document.querySelector('.track').getAttribute('aria-valuenow') === '1887'`, 800), `tip: and then the beginning of the chapter: ${await now()}`);
+        check((await tip())[1] === 'Fog', 'tip: with its name');
+        await touch(past(1887, 10));
+        check(await now() === 1887, 'tip: a finger is never still');
+        await page.touch('touchEnd', []);
+      });
+      // Whoever goes on wants another place, and it does not fall there again
+      await does(far, 'tip: after going on, the second that one wants', o => o.length === 1 && near(+o[0][2].split('/')[1], 1887 - 5 * 7548 / wide) && +o[0][2].split('/')[1] < 1887, async () => {
+        await page.touch('touchStart', [at(3000)]);
+        await touch(past(1887, 7));
+        await page.until(`document.querySelector('.track').getAttribute('aria-valuenow') === '1887'`, 800);
+        await touch(past(1887, -5));
+        await sleep(500);
+        check((await tip())[1] === 'The harbour', `tip: the chapter before: ${await tip()}`);
+        await page.touch('touchEnd', []);
+      });
+      await does(far, 'tip: far from a cut a stop is a place', o => o.length === 1 && near(+o[0][2].split('/')[1], 1887 + 16 * 7548 / wide), async () => {
+        await page.touch('touchStart', [past(1887, 16)]);
+        await sleep(500);
+        await page.touch('touchEnd', []);
+      });
+      // At the edges, and a long name
+      await page.touch('touchStart', [at(6900)]);
+      check((await tip())[1] === long && await inside() > 280, `tip: a long name is cut, on the screen: ${await inside()}`);
+      await page.shot(join(pictures, '390-tip-long.png'));
+      await touch(at(7540));
+      const over = name => page.until(`document.querySelector('.track .tip small').textContent === '${name}'`, 1000);
+      check(await over('Morning') && await inside(), 'tip: at the right edge');
+      await touch(at(10));
+      check(await over('The harbour') && await inside(), `tip: at the left edge: ${await tip()}, ${await inside()}`);
+      await page.touch('touchCancel', []);
+      check(await page.until(`/^1:1\\d:\\d\\d, Chapter 3$/.test(document.querySelector('.track').getAttribute('aria-valuetext'))`), 'tip: who does not see it hears it');
+      far.tell('marks', 1, []);
+      check(await page.until(`document.querySelectorAll('.track .bar > *').length === 1`), 'tip: no chapters');
+      await page.touch('touchStart', [at(1887)]);
+      check((await tip())[1] === '' && /^31:2/.test((await tip())[0]), `tip: only the time: ${await tip()}`);
+      await page.touch('touchCancel', []);
+      return [page];
+    },
+
+    /** A channel: its programme, by the guide, and not what the player keeps of it; one without a guide, and one that cannot go back */
+    async livetv(far, browser) {
+      const page = await enters(far, await browser.page());
+      film(far);
+      // It began 28 minutes ago, for an hour, and it has been on the TV for eleven, all of which can be seen again
+      const begins = Math.floor(Date.now() / 1000) - 28 * 60, has = 11 * 60000, hour = when => page.run(`import('/now.js').then(m => m.hour(${when * 1000}))`);
+      const {chapters, chapter, ...rest} = FILM, channel = {...rest, title: 'The evening news', more: 'Channel Four', playback: '7', t: has, d: 0};
+      const live = {from: has - 28 * 60000, to: has + 32 * 60000, begins}, times = () => page.run(`[...document.querySelectorAll('.times span')].map(s => s.textContent)`);
+      const bead = () => page.run(`parseFloat(document.querySelector('.bead').style.left)`), near = (a, b, by) => Math.abs(a - b) <= by;
+      far.tell('marks', 1, []);
+      far.tell('now', 1, {...channel, live});
+      await page.tap('[data-tab=now]');
+      check(await reads(page, '.hero h1', 'The evening news'), 'live: the programme');
+      const [first, left] = await times();
+      check(first === await hour(begins) && left === text('now.left', {minutes: 32, hour: await hour(begins + 3600)}), `live: when it began, and when it ends: ${first}, ${left}`);
+      check(near(await bead(), 46.7, 1), `live: how far the programme is: ${await bead()}`);
+      await page.shot(join(pictures, '390-live.png'));
+      await does(far, 'live: back in the programme', o => o.length === 1 && o[0][0] === 'jump' && near(+o[0][2].split('/')[1], 420, 40), async () => {
+        const to = await page.at('.track', 0.4);
+        await page.drag([await page.at('.track', 0.46)], [to], {before: async () =>
+          check(await page.until(`document.querySelector('.tip').textContent === ${JSON.stringify(await hour(begins + 1440))}`), 'live: the hour under the finger')});
+      });
+      await does(far, 'live: before the player had it, the first that it has', [['jump', '7', 'seekto/0']], async () =>
+        page.drag([await page.at('.track', 0.46)], [await page.at('.track', 0.1)]));
+      far.tell('now', 1, {...channel, live: {from: has, to: has + 1800000, begins: begins + 1680}});
+      check(await page.until(`document.querySelector('.times span').textContent === ${JSON.stringify(await hour(begins + 1680))}`), 'live: the next programme');
+      // Without a guide there is what the player keeps, and nobody knows when that ends
+      far.tell('now', 1, {...channel, live: {from: 0, to: has}});
+      check(await page.until(`document.querySelector('.times span').textContent.startsWith('11:0')`), 'live: no guide, what there is');
+      check((await times())[1] === '' && near(await bead(), 100, 1), `live: and no end: ${await times()}`);
+      await does(far, 'live: back in what there is', o => o.length === 1 && near(+o[0][2].split('/')[1], 330, 40), async () =>
+        page.drag([await page.at('.track', 0.9)], [await page.at('.track', 0.5)]));
+      // ... of which the player lets go of the first part, sooner or later
+      far.tell('now', 1, {...channel, t: 7200000, live: {from: 6600000, to: 7200000}});
+      await sleep(1600); // (where a finger took it is over)
+      check((await times())[0].startsWith('10:0') && near(await bead(), 100, 1), `live: the first part is gone: ${await times()}`);
+      await does(far, 'live: back in the rest', o => o.length === 1 && near(+o[0][2].split('/')[1], 6900, 30), async () =>
+        page.drag([await page.at('.track', 0.9)], [await page.at('.track', 0.5)]));
+      // One that cannot go back has no length: the guide has it, or there is no bar
+      await sleep(1600); // (where a finger took it is over)
+      far.tell('now', 1, {...channel, t: 5000000, seek: false, live: {from: 5000000 - 1800000, to: 5000000 + 1800000, begins: begins - 120}});
+      check(await page.until(`document.querySelector('.track.still')`) && near(await bead(), 50, 1), `live: one that cannot go back: ${await bead()}`);
+      check((await times())[1].match(/^3[01] min/), `live: it has an end too: ${await times()}`);
+      far.tell('now', 1, {...channel, t: 5000000, seek: false, live: {}});
+      check(await page.until(`!document.querySelector('.time').checkVisibility()`), 'live: nothing is known, nothing is shown');
+      return [page];
+    },
+
     /** A phone that nobody at the TV let in, with a key made on another computer: its own door, and what it has there */
     async keyed(far, browser) {
       const there = `http://${NAME}:${KEYED}/`, secret = randomBytes(16), url = `${there}#${secret.toString('base64url')}`;
@@ -275,7 +445,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       check(await reads(page, '.odd', T['unseen.odd']), 'unseen: Now says that a signal could not be set');
       await press(page, 'unseen');
       check(await titled(page, 'unseen') && await reads(page, '.group', 'LG TV SSCR2, on HDMI 1') && await reads(page, '.group', 'EPSON PJ, on HDMI 2') &&
-        await reads(page, '.group', '3840 × 2160, 119.88 Hz, Dolby Vision, 8 bits') && await reads(page, '.group', '3 minutes ago'), 'unseen: what the PC knows');
+        await reads(page, '.group', '3840 × 2160, 119.88 Hz, Dolby Vision, Standard, 8 bits that carry 12-bit Dolby Vision') && await reads(page, '.group', '3 minutes ago'), 'unseen: what the PC knows');
       check(await reads(page, '.cap', T['unseen.sure']), 'unseen: what it does not know');
       await offered(page, 'unseen: what can be done, the softest first', 'last', 'safe', 'link', 'other', 'kodi', 'restart', 'clean', 'report.make', 'log');
       for (const [key, op] of [['last', ['screenlast']], ['link', ['screenlink']], ['safe', ['safe', 1]]]) {
@@ -569,7 +739,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await does(far, 'hand: the line itself, taken with the mouse', o => o.length > 1 && sent(o[0])?.way === 'draw' && o.slice(1).every(q => sent(q)?.way === 'drag'), () => mouse(page, [at, to]), 700);
       [at] = await dots(page);
       check(near(at, to), `hand: its point is under the mouse: ${at} ${to}`);
-      to = [at[0] + 90, at[1] - 38];
+      to = [at[0] + 80, at[1] - 38];
       let last = null;
       await does(far, 'hand: another where it is clicked twice', o => (last = sent(o.at(-1)))?.p.length === 2 && last.p[1][0] > last.p[0][0] && last.p[1][1] > last.p[0][1], () => mouse(page, [to], 2), 700);
       check(near((await dots(page))[1], to), `hand: and it is there: ${await dots(page)} ${to}`);
@@ -695,7 +865,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       change(25, 'try');
       far.tell('pic', 3, pic({v: 5, try: {[MID]: 25}}));
       check(await page.until(`document.querySelector('[data-id="${MID}"] output')?.textContent === '+25 %'`), 'hand: with its sign, as the TV writes it');
-      await does(far, 'hand: and back to the middle', [['try', MID, '0']], () => press(page, `[data-id="${MID}"] .link`));
+      await does(far, 'hand: and back to the middle', [['try', MID, '0']], () => press(page, `[data-id="${MID}"] .link:not(.see)`));
       change(0, 'normal');
 
       // ---- why something does nothing: always said, with what can be done, and never of the PC
@@ -861,6 +1031,29 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         check(!(await later(far, 200)).some(o => o[0] === 'handput'), 'display: it is asked');
         await press(page, 'hand.back');
       });
+      // Automatic SDR/HDR changes can happen while a question is open or a slider waits for the connection.
+      const range = kind => `document.querySelector('main .seg [data-id="${kind}"][aria-pressed=true]')`;
+      const gamma = `document.querySelector('${fine('gamma')} input')`;
+      await does(far, 'display: reset the range that was asked about', [['handput', 'hdr', '']], async () => {
+        await press(page, 'hand.all.back');
+        player({kind: 'sdr', sdr: {v: {gamma: -.1}}});
+        check(await page.until(range('sdr')), 'display: automatic change during the question');
+        await press(page, 'hand.back');
+      });
+      await page.run(`${gamma}.focus()`);
+      player({kind: 'hdr'});
+      check(await page.until(`${range('hdr')} && document.activeElement === ${gamma} && Number(${gamma}.value) === 0`),
+        'display: keep the keyboard on the current range');
+      await does(far, 'display: send to the range that was moved', [['handput', 'hdr.gamma', '0.15']], async () => {
+        const other = await page.run(`(() => {
+          const input = ${gamma};
+          input.value = .15;
+          input.dispatchEvent(new Event('input', {bubbles: true}));
+          document.querySelector('main .seg [data-id="sdr"]').click();
+          return Number(${gamma}.value);
+        })()`);
+        check(other === -.1, 'display: the other range has its own value while waiting');
+      }, 700);
       await press(page, 'hand.sdr');
       check(await reads(page, 'main .note', T['hand.now.hdr']), 'display: what is on is of the other kind, and that is said');
       await does(far, 'display: the same value of SDR', o => same(o.at(-1), ['handput', 'sdr.gamma', '-0.05']), () => slide(page, `${fine('gamma')} input`, -.05), 700);
@@ -933,10 +1126,10 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await opens(page, 'hand');
       await press(page, 'hand.of.fit');
       check(await page.until(`document.querySelector('main.hand h1')?.textContent === ${JSON.stringify(T['fit.title'])}`), 'fit: it opens');
-      check(await reads(page, 'main .frame + .lines + .cap', text('fit.none', {of: '3,840 × 2,160'})) && !await seen(page, 'fit.back') && !await seen(page, 'Its place') && !await seen(page, 'Make native Dolby Vision smaller'), 'fit: none was set, and nothing is asked for that does nothing');
+      check(await reads(page, 'main .frame + .lines + .cap', text('fit.none', {of: '3,840 × 2,160'})) && !await seen(page, 'fit.back') && !await seen(page, 'Screen position') && !await seen(page, 'Shrink native Dolby Vision to fit'), 'fit: none was set, and nothing is asked for that does nothing');
       check(await page.until(`document.querySelector('main .frame .screen:not([data-empty])')`) && near(await film1(), [0, 12.8, 100, 74.4], .1), `fit: the film where the player has it: ${await film1()}`);
       const offers = await page.run(`[...document.querySelectorAll('main .pills button')].map(b => b.textContent)`);
-      check(same(offers, ['The whole picture', '1.85:1', '2.00:1', '2.20:1', '2.35:1', '2.37:1', '2.39:1', '2.40:1', '2.55:1', '2.76:1']), `fit: the shapes of the TV, as it writes them: ${offers}`);
+      check(same(offers, ['Full picture', '1.85:1', '2.00:1', '2.20:1', '2.35:1', '2.37:1', '2.39:1', '2.40:1', '2.55:1', '2.76:1']), `fit: the shapes of the TV, as it writes them: ${offers}`);
       await does(far, 'fit: a shape', [['handput', 'screen.shape', '276']], () => press(page, '2.76:1'), 500);
       check(near(await film1(), [6.7, 17.8, 86.5, 64.4], .15), `fit: the film goes there at once: ${await film1()}`);
       check(await sees({w: '3,840', h: '1,391'}), 'fit: how much of the picture that is');
@@ -948,7 +1141,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       far.tell('lut', 3, {...LUT(0), h: 8});
       await sleep(1700);
       check(near(await film1(), [0, 12.8, 100, 74.4], .1), `fit: and in the end, it is where the player says: ${await film1()}`);
-      await does(far, 'fit: its place, once it has one', [['handput', 'screen.at', '1']], () => press(page, 'At the top'), 500);
+      await does(far, 'fit: its place, once it has one', [['handput', 'screen.at', '1']], () => press(page, 'Top'), 500);
       check(near(await film1(), [6.7, 0, 86.5, 64.4], .15), `fit: at the top: ${await film1()}`);
 
       // ---- another shape, and what is none
@@ -978,9 +1171,9 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       // ---- a film that goes out as it is, a TV without a film, and back to the whole
       player({}, {hand: {screen: {s: 'stays'}}});
       check(await reads(page, 'main .note', T['fit.stays']), 'fit: a film that stays where it is, and what can be done');
-      const was = await film1(), small = `[...document.querySelectorAll('main .row[role=switch]')].find(b => b.textContent.includes('Make native Dolby Vision smaller'))`;
+      const was = await film1(), small = `[...document.querySelectorAll('main .row[role=switch]')].find(b => b.textContent.includes('Shrink native Dolby Vision to fit'))`;
       check(await page.run(`${small}?.ariaChecked === 'false' && ${small}.closest('.set')?.querySelector('.help')?.textContent.startsWith('For a film in native Dolby Vision')`), 'fit: and what makes it go in too is off, with what it does');
-      await does(far, 'fit: a film made smaller', [['handput', 'screen.smaller', '1']], () => press(page, 'Make native Dolby Vision smaller'), 500);
+      await does(far, 'fit: a film made smaller', [['handput', 'screen.smaller', '1']], () => press(page, 'Shrink native Dolby Vision to fit'), 500);
       check(await page.run(`${small}.ariaChecked === 'true'`), 'fit: and it shows at once');
       there.screen = {...there.screen, smaller: 1};
       player({}, {hand: {screen: {s: 'smaller'}}});
@@ -991,7 +1184,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       player({}, {hand: {screen: {s: 'stayssmooth'}}});
       check(await reads(page, 'main .note', T['fit.notsmooth']), 'fit: one that did not play smoothly there, back where it was');
       await sleep(1700);
-      await does(far, 'fit: and off again', [['handput', 'screen.smaller', '']], () => press(page, 'Make native Dolby Vision smaller'), 500);
+      await does(far, 'fit: and off again', [['handput', 'screen.smaller', '']], () => press(page, 'Shrink native Dolby Vision to fit'), 500);
       there.screen = {...there.screen, smaller: 0};
       player({}, {hand: {screen: {s: 'stays'}}});
       await sleep(1700);
@@ -1066,7 +1259,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await page.until(`document.querySelector('.st-left .screen:not([data-empty])')`);
       await mouse(page, [r]);
       check(await page.until(`${said}.startsWith('There, ')`), `tuning: the light of a place of the picture: ${await page.run(said)}`);
-      await press(page, 'hand.shape');
+      await press(page, 'Shadows, Midtones, Highlights');
       check(await page.until(`document.querySelector('.st-right [data-id="videoscreen.hadesmapmidtones"]')?.checkVisibility()`), 'tuning: the light, in the settings beside it');
       await press(page, 'tuning.colour');
       check(await page.until(`document.querySelector('.st-right .wheel')?.checkVisibility() && document.querySelector('.st-right [data-id="videoscreen.hadessaturation"]')`), 'tuning: and the colours');
@@ -1115,13 +1308,186 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         await page.type('salt');
         check(await reads(page, 'h2', 'Found: 4'), 'library: what it finds');
       }, 600);
-      await does(far, 'library: in the add-ons, on the TV', [['findthere', 'salt']], () => press(page, 'lib.there'));
+      far.tell('next', 1, {items: [], asks: [], pages: true});
+      const words = 'salt road', skip = '6000.160.0.0.0.6000', cursor = '6000.200.6000.6000.6000.6000';
+      const cards = Array.from({length: 41}, (_, n) => ({id: 1000 + n, t: n < 2 ? 'Twins' : 'Film ' + (n + 1)}));
+      gives(far, '124.0', {items: [], next: skip});
+      gives(far, '124.' + skip, {items: cards.slice(0, 40), next: cursor});
+      await does(far, 'library: pass a hidden page', [['findpage', '0', words], ['findpage', skip, words]], async () => {
+        await page.tap('#find-film');
+        await page.type(' road');
+        check(await page.until(`document.querySelectorAll('.shelf.wrap .card').length === 40`), 'library: same titles, different films');
+      }, 600);
+      gives(far, '124.' + cursor, {items: cards.slice(39), next: ''});
+      await does(far, 'library: the next page', [['findpage', cursor, words]], async () => {
+        await press(page, 'test.on');
+        check(await page.until(`document.querySelectorAll('.shelf.wrap .card').length === 1 && document.querySelector('.shelf.wrap b')?.textContent === 'Film 41'`),
+          'library: overlapping searches show each number once');
+      });
+      await does(far, 'library: turn back locally', [], async () => {
+        await press(page, 'test.back');
+        check(await page.until(`document.querySelectorAll('.shelf.wrap .card').length === 40`), 'library: the first page is still there');
+      });
+      check(await page.run(`document.querySelectorAll('main h3').length`) === 0, 'library: no name for a kind that is alone');
+      // what is found by its name, each kind of thing in a row, and what has the words somewhere else under them
+      gives(far, '124.0', {items: [{id: 1100, t: 'Quillfeather', y: 2020, in: true, g: 'Movies'}, {id: 1101, t: 'The quill', y: 1988, in: true, g: 'Movies'},
+        {id: 1103, t: 'The Quill Collection', dir: true, in: true, g: 'Collections'}, {id: 80, t: 'Mara Quill', dir: true, in: true, who: true, g: 'People'},
+        {id: 1102, t: 'Low tide', y: 2001, in: true}], next: ''});
+      await does(far, 'library: every kind of thing', [['findpage', '0', 'quill']], async () => {
+        await page.run(`document.querySelector('#find-film').select()`);
+        await page.type('quill');
+        check(await reads(page, 'h2', 'Found: 5') && await page.run(`[...document.querySelectorAll('main h3')].map(h => h.textContent).join()`) ===
+          `Movies,Collections,People,${T['lib.else']}`, 'library: the name of each kind');
+        check(await page.run(`[...document.querySelectorAll('main h3 + .shelf')].map(s => s.className + s.children.length).join()`) ===
+          'shelf2,shelf1,shelf1,shelf wrap1', 'library: a row for each kind, and the rest below');
+      }, 600);
+      await page.shot(join(pictures, '390-found.png'));
+      await does(far, 'library: somebody who was found', [['inside', 80]], async () => {
+        await press(page, 'Mara Quill');
+      });
+      await press(page, 'close');
+      await does(far, 'library: in the add-ons, on the TV', [['findthere', 'quill']], () => press(page, 'lib.there'));
       check(await page.until(`document.querySelector('main.remote')`), 'library: and it is chosen there with the remote');
       // who has neither a library nor anything on Home: what there is is said, and nothing is broken
       gives(far, '112', []);
       far.tell('next', 1, {items: [], asks: []});
       await section(page, 'library');
       check(await reads(page, 'main p', T['lib.empty']) && await reads(page, 'main .row', T['lib.queue.none']), 'library: with nothing in it');
+      return [page];
+    },
+
+    /** Live TV in what is looked for: the channels with what is on in them, the recordings, and the genres of the library */
+    async findtv(far, browser) {
+      const page = await enters(far, await browser.page(), 2);
+      film(far);
+      await house(far, browser);
+      far.tell('next', 1, {items: [], asks: [], pages: true});
+      const now = Math.floor(Date.now() / 1000), from = now - 900, to = now + 2700; // (a quarter of it has gone by)
+      const clock = at => page.run(`new Intl.DateTimeFormat('en-GB', {hour: 'numeric', minute: '2-digit'}).format(${at * 1000})`);
+      const news = {id: 201, t: 'Harbour One', g: 'Channels', tv: {n: '1', t: 'The harbour today', from, to}};
+      const later = {id: 202, t: 'Kestrel', g: 'Channels', tv: {n: '12', t: 'Harbour lights', from: to, to: to + 1800, next: true}};
+      const shut = {id: 203, t: 'Harbour After Dark', g: 'Channels', tv: {n: '13', t: 'Parental locked', lock: true}};
+      const bare = {id: 204, t: 'Harbour Radio', g: 'Channels', tv: {n: '101'}};
+      const tape = {id: 205, t: 'The harbour in winter', g: 'Recordings', rec: {from: 1798000000, t: 'The ice', c: 'Harbour One'}};
+      const drama = {id: 206, t: 'Drama', dir: true, in: true, g: 'Genres', as: 'Movies    23'};
+      gives(far, '124.0', {items: [news, later, shut, bare, tape, drama], next: ''});
+      gives(far, '114.201', {...news, tv: {...news.tv, plot: 'What the boats bring'}});
+      gives(far, '114.203', shut);
+      gives(far, '125.206', {items: [{id: 90, t: 'Nine bells', in: true, y: 2019}], seasons: [], people: []});
+      await section(page, 'library');
+      const card = n => `document.querySelectorAll('.found .card')[${n}]`, small = n => page.run(`${card(n)}.querySelector('small').textContent`);
+      await does(far, 'findtv: a search', [['findpage', '0', 'harbour']], async () => {
+        await page.tap('#find-film');
+        await page.type('harbour');
+        check(await page.until(`document.querySelectorAll('.found .card').length === 6`), 'findtv: what it finds');
+      }, 600);
+      check(await page.run(`[...document.querySelectorAll('.found h3')].map(h => h.textContent).join()`) === 'Channels,Recordings,Genres', 'findtv: a row for each');
+      check(await page.run(`${card(0)}.querySelector('b').innerText`) === '1 Harbour One' && await small(0) === 'The harbour today', 'findtv: the channel, its number and what is on');
+      const bar = await page.run(`(() => { const i = ${card(0)}.querySelector('u i'); return i.offsetWidth / i.parentNode.offsetWidth; })()`);
+      check(Math.abs(bar - .25) < .02, `findtv: how much of it has gone by: ${bar}`);
+      check(await small(1) === `${await clock(to)}    Harbour lights` && await page.run(`!${card(1)}.querySelector('u')`), `findtv: what comes next, with its hour: ${await small(1)}`);
+      check(await small(2) === 'Parental locked' && await page.run(`!${card(2)}.querySelector('u')`), 'findtv: of one with a code before it, nothing is told');
+      check(await small(3) === '' && await page.run(`!${card(3)}.querySelector('u')`), 'findtv: a channel without a guide');
+      check(await small(4) === `The ice    ${await page.run(`new Intl.DateTimeFormat('en-GB', {day: 'numeric', month: 'short', year: 'numeric'}).format(1798000000000)`)}    Harbour One`,
+        `findtv: a recording: ${await small(4)}`);
+      check(await small(5) === 'Movies    23', 'findtv: a genre says of what it is, and how many');
+      check(await page.run(`getComputedStyle(${card(1)}.querySelector('small')).whiteSpaceCollapse`) === 'preserve', 'findtv: the hour stands apart from the name');
+      const bad = await page.run(LAYOUT);
+      check(!bad.length, `findtv: its layout: ${bad.slice(0, 3).join('; ')}`);
+      await page.shot(join(pictures, '390-findtv.png'));
+      await does(far, 'findtv: a channel is put', [['play', 201]], async () => {
+        await press(page, '1 Harbour One');
+        check(await reads(page, '.sheet .plot', 'What the boats bring') &&
+          await reads(page, '.sheet .soft', `The harbour today, ${await clock(from)} - ${await clock(to)}`), 'findtv: what is on, and from when to when');
+        check(await page.run(`![...document.querySelectorAll('.sheet .btn')].some(b => b.textContent === ${JSON.stringify(T['lib.next'])})`),
+          'findtv: nothing comes after a channel');
+        await page.shot(join(pictures, '390-channel.png'));
+        await press(page, 'lib.play');
+      });
+      check(await page.until(`document.querySelector('main.now')`), 'findtv: and the page goes to it');
+      await section(page, 'library');
+      const again = async () => {
+        await page.tap('#find-film');
+        await page.type('harbour');
+        await page.until(`document.querySelectorAll('.found .card').length === 6`);
+      };
+      await again();
+      await does(far, 'findtv: one with a code', [['play', 203]], async () => {
+        await press(page, '13 Harbour After Dark');
+        check(await reads(page, '.sheet .soft', 'Parental locked'), 'findtv: it says that it has one');
+        await press(page, 'lib.play');
+      });
+      check(await page.until(`document.querySelector('main.remote')`), 'findtv: the code is written on the TV, with the remote');
+      await section(page, 'library');
+      await again();
+      await does(far, 'findtv: a genre is looked at here', [['inside', 206]], async () => {
+        await press(page, 'Drama');
+        check(await page.until(`document.querySelector('.within .shelf.wrap .card b')?.textContent === 'Nine bells'`), 'findtv: what there is of it');
+      });
+      return [page];
+    },
+
+    /** A series, a collection or a person, looked at here: the TV goes on with what it has until something is played */
+    async series(far, browser) {
+      const page = await enters(far, await browser.page(), 2);
+      film(far);
+      await house(far, browser);
+      const boat = {id: 50, t: 'Harbour lights', dir: true, in: true, art: true, y: 2024};
+      const tide = {id: 61, t: 'The tide', show: 'Harbour lights', ep: '1x02', art: true, at: 600, of: 2400};
+      const gone = {id: 71, t: 'Gone by noon', show: 'Harbour lights', ep: '2x01', art: true};
+      const film90 = {id: 90, t: 'Nine bells', in: true, y: 2019};
+      gives(far, '112', [{n: 'Series', items: [boat]}]);
+      gives(far, '125.50', {next: tide, seasons: [{id: 70, t: 'Season 1', left: 1, on: true}, {id: 69, t: 'Season 2', left: 1}],
+        items: [{id: 60, t: 'The first light', show: 'Harbour lights', ep: '1x01', art: true, seen: true}, tide],
+        people: [{id: 80, t: 'Mara Quill', dir: true, in: true, who: true, as: 'Ines'}]});
+      gives(far, '125.69', {items: [gone], seasons: [], people: []});
+      gives(far, '125.80', {items: [film90, boat], seasons: [], people: []});
+      gives(far, '125.90', {items: [], seasons: [], people: [{id: 80, t: 'Mara Quill', dir: true, in: true, who: true}]});
+      await section(page, 'library');
+      const there = what => `[...document.querySelectorAll('.within .group .row b')].map(b => b.textContent).join() === ${JSON.stringify(what)}`;
+      await does(far, 'library: a series, without the TV', [['inside', 50]], async () => {
+        await press(page, 'Harbour lights');
+        check(await page.until(there('1x01 The first light,1x02 The tide')), 'library: the episodes of the season to go on with');
+      });
+      check(await page.run(`document.querySelector('.within .pills [aria-pressed=true]').textContent`) === 'Season 1' &&
+        await page.run(`document.querySelectorAll('.within .row .sr').length`) === 1, 'library: which season, and what was watched');
+      const bad = await page.run(LAYOUT);
+      check(!bad.length, `library: a series, its layout: ${bad.slice(0, 3).join('; ')}`);
+      await page.shot(join(pictures, '390-series.png'));
+      await does(far, 'library: another season', [['inside', 69]], async () => {
+        await press(page, 'Season 2');
+        check(await page.until(there('2x01 Gone by noon')), 'library: its episodes');
+      });
+      await does(far, 'library: who is in it', [['inside', 80]], async () => {
+        await press(page, 'Mara Quill');
+        check(await page.until(`document.querySelectorAll('.within .shelf.wrap .card').length === 2`), 'library: all there is of somebody');
+      });
+      await does(far, 'library: a film of it, and back twice', [['inside', 90], ['inside', 80], ['inside', 50]], async () => {
+        // (what is not looked at any more is not asked for: each one is seen before the next)
+        await press(page, 'Nine bells');
+        check(await page.until(`document.querySelectorAll('.within .shelf .card.who').length === 1`), 'library: who is in the film');
+        await press(page, 'lib.back', {name: 'Mara Quill'});
+        check(await page.until(`document.querySelectorAll('.within .shelf.wrap .card').length === 2`), 'library: back to somebody');
+        await press(page, 'lib.back', {name: 'Harbour lights'});
+        check(await page.until(there('1x01 The first light,1x02 The tide')), 'library: back to the series');
+      });
+      await does(far, 'library: the one to go on with', [['play', 61]], () => press(page, 'lib.one.go', {name: '1x02'}));
+      check(await page.until(`document.querySelector('main.now')`), 'library: and the page goes to it');
+      await section(page, 'library');
+      await does(far, 'library: its page on the TV', [['inside', 50], ['play', 50]], async () => {
+        await press(page, 'Harbour lights');
+        await press(page, 'lib.open');
+      });
+      check(await page.until(`document.querySelector('main.remote')`), 'library: and the remote to go on there');
+      // a player from before does not say what there is in one: it is opened on the TV, as always
+      gives(far, '112', [{n: 'Series', items: [{...boat, in: undefined}]}]);
+      await section(page, 'now');
+      await section(page, 'library');
+      await does(far, 'library: a player from before', [['play', 50]], async () => {
+        await press(page, 'Harbour lights');
+        check(await page.run(`!document.querySelector('.within').children.length`), 'library: nothing more is asked of it');
+        await press(page, 'lib.open');
+      });
       return [page];
     },
 
@@ -1305,11 +1671,26 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       film(far);
       await house(far, browser);
       await section(page, 'now');
-      check(await reads(page, '.row', 'Dolby TrueHD Atmos · 7.1 · original'), 'film: its sound track, said once');
+      check(await reads(page, '.row', 'Dolby TrueHD Atmos, 7.1, original'), 'film: its sound track, said once');
+      // tracks that do not say their language: by their own name, by their number, or by what the only one is
+      const tracks = told(0).find(one => one[0] === 'tracks')[2], mute = {l: 'Undetermined', g: 'und', n: '', c: 'PCM', ch: 6, f: []};
+      const row = async (audio, a) => {
+        far.tell('tracks', 2, {...tracks, audio, a});
+        await sleep(150);
+        return page.run(`[...document.querySelectorAll('.row')].find(o => o.innerText.startsWith('${T['track.audio']}')).innerText.split('\\n').join('|')`);
+      };
+      const both = [mute, {...mute, l: '', g: '', n: 'Commentary', c: 'AC3', ch: 2}], rows = [];
+      for (const [list, a] of [[both, 0], [both, 1], [[mute], 0]])
+        rows.push((await row(list, a)).split('|').slice(1).map(o => o.trim()).filter(Boolean).sort().join('; '));
+      check(JSON.stringify(rows) === JSON.stringify([['PCM, 5.1', `${T['track.audio']} 1`].sort().join('; '), 'AC3, 2.0; Commentary', 'PCM, 5.1']),
+        `film: no track is called unknown: ${JSON.stringify(rows)}`);
+      far.tell('tracks', 2, tracks);
       await does(far, 'film: another sound track', [['audio', 1]], async () => {
         await press(page, 'track.audio');
         await press(page, 'Spanish');
       });
+      await does(far, 'film: its sound again, for a receiver that is silent', [['soundagain']], () => press(page, 'sound.again'));
+      check(await says(page, 'sound.again.now'), 'film: ... it says so');
       await page.key('Escape');
       await does(far, 'film: subtitles, and later', [['subtitle', 1], ['subtitledelay', 100], ['subtitledelay', 200], ['subtitle', -1]], async () => {
         await press(page, 'track.subs');
@@ -1361,15 +1742,29 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         await press(page, 'power.off');
       });
       // the buttons of one's own
-      await press(page, 'own.add');
+      await press(page, '.head .sys:last-child');
+      await press(page, 'own');
+      check(await page.until(`document.querySelector('main.now')`), 'film: they are chosen over where they are');
       await press(page, 'own.back30');
       await press(page, 'Night');
+      await press(page, 'own.plain');
       await page.key('Escape');
       await does(far, 'film: buttons of one\'s own', [['seekby', -30], ['moment', 1]], async () => {
         await press(page, 'own.back30');
         await sleep(100);
         await press(page, 'Night');
       });
+      const plain = async (by, profile, pressed) => {
+        far.tell('pic', 3, pic({by, profile, name: '', try: {}}));
+        check(await reads(page, `.tiles button[aria-pressed="${pressed}"]`, T['own.plain']),
+          `film: without a profile, ${by}, ${pressed}`);
+      };
+      await plain('rule', -1, false);
+      await does(far, 'film: override the rules for this film', [['profile', -2]], () => press(page, 'own.plain'));
+      await plain('hand', -1, true);
+      await does(far, 'film: clear just this override', [['profile', -1]], () => press(page, 'own.plain'));
+      await plain('folder', -1, false);
+      far.tell('pic', 3, pic());
       // a file dropped on the page
       const drop = (name, body) => page.run(`(() => { const d = new DataTransfer();
         d.items.add(new File([${JSON.stringify(body)}], ${JSON.stringify(name)}));
@@ -1401,6 +1796,16 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await section(page, 'picture');
       check(await page.until(`document.querySelector('.screen:not([data-empty])') && document.querySelector('.cut').hidden`), 'picture: it is seen, and there is no other to compare');
       check(lives(await later(far, 700)).every(o => !o.before), 'picture: the other is not even asked for');
+      const reason = 'Dolby Vision, 1000 nits or less';
+      check(await reads(page, 'main .cap', reason), 'picture: the matching conditions below the profile buttons');
+      far.tell('pic', 3, pic({try: {}, by: 'hand'}));
+      check(await reads(page, 'main .cap', text('look.is.hand', {name: 'Dark room'})), 'picture: manual even with the same row');
+      far.tell('pic', 3, pic({try: {}, by: 'folder', profile: -1, name: ''}));
+      check(await reads(page, 'main .cap', text('look.folder', {name: T['look.without']})), 'picture: the folder specifies no profile');
+      far.tell('pic', 3, pic({try: {}}));
+      check(await reads(page, 'main .cap', reason), 'picture: the rule applies again');
+      await does(far, 'picture: the signal again, for a screen that stays black', [['signalagain']], () => press(page, 'signal.again'));
+      check(await says(page, 'done'), 'picture: ... it says so');
       // while it rests: what the film had last, dim, or its cover, with why and the pause that shows it; and nothing to make large
       const box = `(() => { const s = document.querySelector('.screen'), shown = e => !!e?.checkVisibility({visibilityProperty: true}); return [s.dataset.still || '', shown(s.querySelector('canvas')), shown(s.querySelector('.still')),
         s.querySelector('.why p').textContent, [...s.querySelectorAll('.why button')].filter(shown).map(b => b.textContent).join(), shown(document.querySelector('.stage .large'))]; })()`;
@@ -1474,6 +1879,88 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         await chooses('rule.peak', '0,1000');
         await press(page, 'save');
       });
+      // The buttons and an open editor must keep the revision they showed. Even a
+      // background refresh with the very same labels must give new buttons a new revision.
+      const offer = async revision => {
+        gives(far, '137', {...all[137], revision, playback: '9'});
+        await far.sure();
+        far.tell('pic', 3, pic({v: Number(revision)}));
+        check(await page.until(`document.querySelector('main .pills [data-id="pick.1.${revision}_9"]')`), 'picture: the list shown has its revision');
+      };
+      check(await page.until(`!document.querySelector('.sheet')`), 'picture: the new rule closes when saved');
+      far.tell('now', 1, {...FILM, playback: '9'});
+      await offer('41');
+      await does(far, 'picture: pick from the displayed list', [['profilerow', 'pick.1.41_9', '']], () => touch(page, '.pills [data-id="pick.1.41_9"]'));
+      far.kodi('comes 157 nothing');
+      await far.sure();
+      await does(far, 'picture: keep the revision of an open editor', [['profilerow', 'move.2.41', '']], async () => {
+        await touch(page, '.rule:not(.now)');
+        check(await page.until(`document.querySelector('.sheet')`), 'picture: the rule editor is open');
+        await offer('42');
+        await press(page, 'rule.up');
+        check(await says(page, 'rule.stale') && await page.run(`!!document.querySelector('.sheet input')`),
+          'picture: a rejected move keeps the old editor open');
+      });
+      far.kodi('comes 157 done');
+      await far.sure();
+      await page.key('Escape');
+      check(await page.until(`!document.querySelector('.sheet')`), 'picture: the outdated editor closed');
+      await does(far, 'picture: move from the refreshed list', [['profilerow', 'move.2.42', '']], async () => {
+        await touch(page, '.rule:not(.now)');
+        await press(page, 'rule.up');
+        check(await page.until(`!document.querySelector('.sheet')`), 'picture: the player accepted the move');
+      });
+      await does(far, 'picture: edit from the refreshed list', o => o.length === 1 && o[0][0] === 'profilerow' && o[0][1] === 'put.2.42' &&
+        JSON.parse(o[0][2]).n === all[137].list[1].n, async () => {
+        await touch(page, '.rule:not(.now)');
+        await press(page, 'save');
+        check(await page.until(`!document.querySelector('.sheet')`), 'picture: the player accepted the edit');
+      });
+      await does(far, 'picture: remove from the refreshed list', [['profilerow', 'out.2.42', '']], async () => {
+        await touch(page, '.rule:not(.now)');
+        await press(page, 'rule.out');
+        check(await page.until(`!document.querySelector('.sheet')`), 'picture: the player accepted the removal');
+      });
+      // A new rule can start from another one. Keep its original list too, and the
+      // text a person has typed if the player reports that the list changed.
+      const added = (orders, revision) => orders.length === 1 && orders[0][0] === 'profilerow' &&
+        orders[0][1] === 'add.0.' + revision && JSON.parse(orders[0][2]).n === 'After dusk';
+      const newRule = async () => {
+        await press(page, 'rule.add');
+        check(await page.until(`!!document.querySelector('.sheet input')`), 'picture: a new rule can be named');
+        await wrote(page, '.sheet input', 'After dusk');
+      };
+      far.kodi('comes 157 nothing');
+      await far.sure();
+      await does(far, 'picture: refuse a new rule for the previous list', o => added(o, '42'), async () => {
+        await newRule();
+        await offer('43');
+        await press(page, 'save');
+        check(await says(page, 'rule.stale') && await page.run(`document.querySelector('.sheet input')?.value === 'After dusk'`),
+          'picture: a changed list is explained with the draft still open');
+      });
+      far.kodi('comes 157 done');
+      await far.sure();
+      await page.key('Escape');
+      check(await page.until(`!document.querySelector('.sheet')`), 'picture: only the person closes the rejected draft');
+      await does(far, 'picture: new rule for the current list', o => added(o, '43'), async () => {
+        await newRule();
+        await press(page, 'save');
+        check(await page.until(`!document.querySelector('.sheet')`), 'picture: the player accepted the new rule');
+      });
+      // Only the playback number changes. With the same rules and title the
+      // buttons need a new playback number and an editor needs the new film.
+      gives(far, '137', {...all[137], revision: '43', playback: '10', film: {...all[137].film, w: 1280, h: 720}});
+      await far.sure();
+      far.tell('now', 1, {...FILM, playback: '10'});
+      check(await page.until(`!!document.querySelector('main .pills [data-id="pick.1.43_10"]')`),
+        'picture: a new playback alone asks for the controls again');
+      await does(far, 'picture: profile for this playback', [['profilerow', 'pick.1.43_10', '']], () => touch(page, '.pills [data-id="pick.1.43_10"]'));
+      await touch(page, '.rule:not(.now)');
+      check(await page.until(`document.querySelector('.sheet [aria-label="${T['rule.video']}"] option[value="now"]')?.text.includes('1280')`),
+        'picture: the editor offers the size of this film');
+      await page.key('Escape');
+      check(await page.until(`!document.querySelector('.sheet')`), 'picture: the editor closed');
       await press(page, 'tests');
       await does(far, 'picture: a test picture', [['pattern', 2]], () => press(page, 'HDR10'));
       far.tell('pic', 3, pic({v: 3, pattern: 2}));
@@ -1508,6 +1995,46 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     },
 
     /** What is measured, on a phone: what each figure says, where it is at its limit, one picture held, and what is not known */
+    // The same title and position can belong to two different opens.
+    async scopeopens(far, browser) {
+      const page = await enters(far, await browser.page(), 4);
+      film(far);
+      const all = await house(far, browser), scene = all[216];
+      const start = playback => far.tell('now', 1, {...FILM, playback});
+      const measure = (id, sec, peak, batch) => {
+        const cell = Math.round(pq(peak) * 65534);
+        const last = batch ? {s: sec, f: Buffer.from(new Uint16Array([0, cell, cell, cell]).buffer).toString('base64')} : undefined;
+        gives(far, '216', {...scene, sec, last, in: {...scene.in, peak}, out: {...scene.out, peak}});
+        far.kodi(`seen ${id}`);
+      };
+      const recent = `document.querySelector('.recent canvas')?.ariaLabel`;
+      const read = async (value, batch, name) => {
+        const pair = [T['light.film'], T['light.shown'], ...batch ? [T['last.counted']] : []];
+        const words = [T.last, ...pair.map(label => label + ': ' + value + ' nits')].join('. ');
+        check(await page.until(`${recent} === ${JSON.stringify(words)}`, 5500),
+          `recent: ${name}: ${await page.run(recent)}`);
+      };
+      start('401');
+      await section(page, 'picture');
+      await press(page, 'meters');
+      check(await page.until(`document.querySelector('.recent canvas')?.checkVisibility()`, 5000), 'recent: graph is ready');
+      await page.run(`document.querySelector('.recent').scrollIntoView({block: 'center'})`);
+      measure(74, 50, 3700, true);
+      await read(new Intl.NumberFormat('en-GB').format(3700), true, 'first open');
+      measure(75, 50, 4, false);
+      start('402');
+      await read('4', false, 'same title opened again');
+      measure(76, 51, 320, true);
+      await read('320', true, 'following picture');
+      measure(77, 20, 8, false);
+      await read('8', false, 'backward seek');
+      measure(78, 21, 640, true);
+      await read('640', true, 'resumed picture');
+      measure(79, 86, 5, false);
+      await read('5', false, 'forward seek');
+      return [page];
+    },
+
     async analyser(far, browser) {
       const page = await enters(far, await browser.page(), 4), bright = measured().told, night = measured(5).told;
       let n = 20;
@@ -1534,7 +2061,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await section(page, 'picture');
       await press(page, 'meters');
       goes({});
-      check(await is(figure(0), '981 \u2192 788 nits') && await is(figure(1), '71 \u2192 71 nits'), `analyser: in the film, and on the screen: ${await page.run(figure(0))}, ${await page.run(figure(1))}`);
+      check(await is(figure(0), '981 \u2192 788 nits') && await is(figure(1), '71 \u2192 71 nits'), `analyser: in the film and at the output: ${await page.run(figure(0))}, ${await page.run(figure(1))}`);
       check(await is(lead, text('light.down.above', {from: '420 nits'})), `analyser: what became of the light: ${await page.run(lead)}`);
       // (from 6 to 18 nits this scene has nothing: no line says where that goes)
       const inkOf = (from, to) => page.run(`import('/shape.js').then(({pq}) => { const c = document.querySelector('.view.light canvas:not([hidden])'), r = devicePixelRatio, w = c.width / r, h = c.height / r;
@@ -1579,6 +2106,13 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       check(await is(parts, `${T['light.shades']} 62 % ${T['light.mids']} 31 % ${T['light.highs']} 7 %`), `analyser: the parts of the light: ${await page.run(parts)}`);
       goes({});
       await press(page, 'meter.more');
+      const cost = `[...document.querySelectorAll('.stats dt')].find(d => d.textContent === ${JSON.stringify(T['stat.cost'])})?.nextElementSibling.innerText.replace(/\\s+/g, ' ').trim()`;
+      goes({gpu: -1});
+      check(await is(cost, T['track.unknown']), 'analyser: a missing GPU timer has no time');
+      goes({gpu: 0});
+      check(await is(cost, '0.00 ms'), 'analyser: zero on the GPU clock is still a reading');
+      goes({});
+      check(await is(cost, '0.11 ms'), 'analyser: the GPU timer has a reading again');
       await page.run(`document.querySelector('.stats .at[data-id=low]').click()`);
       check(await is(says2, T['limit.low']), 'analyser: and what is black');
       one = [await inked(64, 16), await inked(8, 48)];
@@ -1598,16 +2132,19 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await page.run(`document.querySelector('.stats .at[data-id=high]').click()`);
       goes({tvmaps: true, in: undefined, histin: undefined, curve: undefined});
       check(await is(lead, T['light.tv']) && await is(figure(0), '788 nits') && await is(says2, T['limit.tv']) && await page.run(`document.querySelectorAll('.stats dd').length === 2 && !document.querySelector('.limits').checkVisibility()`),
-        `analyser: of a TV that fits the film itself, nothing is made up: ${await page.run(lead)} ${await page.run(says2)}`);
+        `analyser: of a display that maps the film, nothing is made up: ${await page.run(lead)} ${await page.run(says2)}`);
+      const visibleKeys = `[...document.querySelectorAll('.view.light .key span')].filter(e => e.checkVisibility()).map(e => e.innerText.trim()).join('|')`;
+      check(await is(visibleKeys, T['light.film']), 'analyser: one measured series, one key');
       // as it is: SDR has no nits of its own, and one side is not measured
       far.tell('pic', 3, pic({v: 20, try: {}, profile: -1, name: '', route: 'asis'}));
       goes({in: undefined, histin: undefined, curve: undefined, limit: 0, top: undefined, out: {...bright.out, t: 'SDR', c: 'BT.709', scale: [0, 1, 100, 2.4], peak: 96, avg: 31, p99: 90}});
       check(await is(lead, T['light.same']) && await is(figure(0), '96 %') && await is(figure(1), '31 %'), `analyser: SDR that goes out as it comes: ${await page.run(lead)} ${await page.run(figure(0))}`);
-      // HDR10 as it comes, with more light than the TV reaches: what it does with it is its own; and with no more than it, nothing
+      check(await is(visibleKeys, T['light.film'] + '|' + T['light.shown']), 'analyser: the output key returns for a direct picture');
+      // HDR10 passed through. Warn only above the margin over the advertised peak.
       goes({in: undefined, histin: undefined, curve: undefined, limit: 800, out: {...bright.out, peak: 1000}});
-      check(await is(lead, text('light.beyond', {from: '800 nits'})), `analyser: HDR10 as it comes, over what the TV reaches: ${await page.run(lead)}`);
+      check(await is(lead, text('light.beyond', {from: '800 nits'})), `analyser: HDR10 as it comes, above the HDR warning threshold: ${await page.run(lead)}`);
       goes({in: undefined, histin: undefined, curve: undefined, limit: 800, out: {...bright.out, peak: 820}});
-      check(await is(lead, T['light.same']), `analyser: HDR10 as it comes, within what the TV reaches: ${await page.run(lead)}`);
+      check(await is(lead, T['light.same']), `analyser: HDR10 as it comes, below the HDR warning threshold: ${await page.run(lead)}`);
       goes({in: undefined, histin: undefined, curve: undefined, limit: 0, top: undefined, out: {...bright.out, t: 'SDR', c: 'BT.709', scale: [0, 1, 100, 2.4], peak: 96, avg: 31, p99: 90}});
       // and where Hades does work on it, but its film could not be measured: said so
       far.tell('pic', 3, pic({v: 21, try: {}}));
@@ -1697,30 +2234,66 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await press(page, 'meter.go');
       await page.run('scrollTo(0, 0)');
       check(await page.until(`(${figure(0)}) !== ${JSON.stringify(was2)}`), 'analyser: and it goes on');
+      // ... and compared with what comes: the picture in two halves, its figures beside those of now, and the edge of its light
+      far.kodi('engine 0');
+      const blue = view => page.run(`(() => { const c = document.querySelector('.view.${view} canvas:not([hidden])'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0;
+        for (let i = 0; i < d.length; i += 4) n += d[i + 3] > 150 && d[i + 2] > 180 && d[i + 2] > d[i] * 1.5 && d[i + 2] > d[i + 1] * 1.25; return n; })()`);
+      const than = `[...document.querySelectorAll('.stats .than')].filter(e => e.checkVisibility()).map(e => e.textContent).join('|')`;
+      goes({});
+      check(await is(figure(0), '981 \u2192 788 nits') && !await page.run(than), 'analyser: nothing to compare with');
+      await press(page, 'meter.freeze');
+      check(await page.until(`[...document.querySelectorAll('button')].some(b => b.checkVisibility() && b.textContent.trim() === ${JSON.stringify(T['meter.compare'])})`), 'analyser: held, it can be compared');
+      await press(page, 'meter.compare');
+      goes({}, night);
+      check(await page.until(`(${figure(0)}).startsWith('4.9 \u2192 4.9 nits')`) && await page.until(`/^\\d+:\\d\\d:\\d\\d  .*788 nits/.test(${than})`), `analyser: what it was, beside what it is: ${await page.run(than)}`);
+      check(await page.until(`!document.querySelector('.cut').hidden && /^\\d+:\\d\\d:\\d\\d$/.test(document.querySelector('.screen .tag.a').textContent)`), 'analyser: and the picture, one half of each');
+      one = [await blue('light')];
+      await page.shot(join(pictures, '390-compare-light.png'), {whole: true});
+      for (const view of ['wave', 'chart']) {
+        await press(page, `meter.${view}`);
+        await later(far, 700);
+        one.push(await blue(view));
+        await page.shot(join(pictures, `390-compare-${view}.png`), {whole: true});
+        await press(page, 'meter.compare.end');
+        one[one.length - 1] -= await blue(view);
+        if (view === 'wave') {
+          await press(page, 'meter.freeze');
+          await press(page, 'meter.compare');
+        }
+      }
+      check(one.every(n => n > 150), `analyser: the light, the wave and the colours that it had, over those of now: ${one}`);
+      await press(page, 'meter.freeze');
+      await press(page, 'meter.compare');
+      await press(page, 'meter.light');
+      await press(page, 'meter.compare.end');
+      check(await page.until(`!(${than}) && document.querySelector('.cut').hidden`) && await blue('light') === 0, 'analyser: and it is alone again');
       return [page];
     },
     /** On a phone the page is no app over http: an icon, told as what it is, and the screen without the bars of the browser */
     async wholescreen(far, browser) {
+      // (the window has another switch before it, with a line under its name)
+      const SW = '.veil [role=switch]:not(:has(small))', one = `document.querySelector('${SW}')`;
       const page = await enters(far, await browser.page(), 4), about = async () => {
         await press(page, '.sys:last-child, .rail .end:last-child');
-        await page.until(`document.querySelector('.veil [role=switch]')`);
+        await page.until(one);
       };
       film(far);
-      const full = () => page.run('!!document.fullscreenElement'), on = () => page.run(`document.querySelector('.veil [role=switch]').ariaChecked`);
+      const full = () => page.run('!!document.fullscreenElement'), on = () => page.run(`${one}.ariaChecked`);
       check(!await page.run('isSecureContext'), 'whole: a page as a phone gets it');
       await about();
       check(await reads(page, '.veil b', T.icon) && await reads(page, '.veil b', T['screen.whole']), 'whole: what there is');
       check(!await page.run(`document.querySelector('.veil').innerText.includes(${JSON.stringify(T.install)})`), 'whole: nothing about installing');
       await page.shot(join(pictures, '390-whole-about.png'));
+      check((await page.run(`${one}.innerText`)).trim() === T['screen.whole'], 'whole: its switch');
       check(await on() === 'false' && !await full(), 'whole: only for who asks');
-      await page.click('.veil [role=switch]');
+      await page.click(SW);
       check(await page.until('document.fullscreenElement === document.documentElement'), 'whole: at once');
       check(await on() === 'true', 'whole: and said');
       await page.run(`history.back()`);
       await page.until(`!document.querySelector('.veil')`);
       // (in the dark it was so already: it stays so after it)
       await press(page, 'Remote');
-      await press(page, 'In the dark');
+      await press(page, 'Gestures');
       await page.until(`document.querySelector('.dark')`);
       await page.run(`document.querySelector('.dark .x').click()`);
       await page.until(`!document.querySelector('.dark')`);
@@ -1738,7 +2311,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await page.go(url);
       await page.until(`document.querySelector('.sys:last-child, .rail .end:last-child')`);
       await page.run(`[...document.querySelectorAll('nav button, nav a, .rail button')].find(b => b.innerText.includes('Remote'))?.click()`);
-      await touch(page, 'In the dark');
+      await touch(page, 'Gestures');
       await page.until(`document.querySelector('.dark') && document.fullscreenElement`);
       await page.run(`document.querySelector('.dark .x').click()`);
       await page.until(`!document.querySelector('.dark')`);
@@ -1747,13 +2320,13 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await about();
       await page.run('document.exitFullscreen()');
       await page.until('!document.fullscreenElement');
-      await page.until(`document.querySelector('.veil [role=switch]')`);
+      await page.until(one);
       check(await on() === 'true', 'whole: still wanted');
       await page.click('.veil .sheet h2');
       await sleep(300);
       check(!await full(), 'whole: who left it is left alone');
-      await page.click('.veil [role=switch]');
-      check(await page.until(`document.querySelector('.veil [role=switch]').ariaChecked === 'false'`) && !await full(), 'whole: and no more');
+      await page.click(SW);
+      check(await page.until(`${one}.ariaChecked === 'false'`) && !await full(), 'whole: and no more');
       return [page];
     },
     /** How large the picture is asked for, and the window of its own, on a computer */
@@ -1789,19 +2362,19 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       // (as large as it asks to be: a browser with no screen gives it less, where the figures do not fit)
       await other?.ask('Emulation.setDeviceMetricsOverride', {width: 1180, height: 720, deviceScaleFactor: 1, mobile: false});
       check(!!other && await other.until(`document.querySelectorAll('.apart .stats dd').length >= 3 && document.querySelector('.apart .screen:not([data-empty])')`), 'desk: a window of its own, with the picture and its figures');
-      check(same(await other.run(`[...document.querySelectorAll('.seg button')].map(b => b.textContent)`), ['light', 'wave', 'chart', 'film', 'all'].map(k => T[`meter.${k}`])), 'desk: with every view');
+      check(same(await other.run(`[...document.querySelectorAll('.seg button')].map(b => b.textContent)`), ['meter.light', 'meter.wave', 'meter.chart', 'meter.film', 'sound', 'meter.all'].map(k => T[k])), 'desk: with every view');
       // every view fits in the window that it opens, in a larger one and on a tablet beside it; and nobody has to look for what is under its foot
       for (const [width, height] of [[1180, 720], [1920, 1040], [760, 1000]]) {
         await other.size(width, height, false, 1);
-        for (const id of ['light', 'wave', 'chart', 'film', 'all']) {
+        for (const id of ['light', 'wave', 'chart', 'film', 'sound', 'all']) {
           await other.run(`document.querySelector('.seg [data-id=${id}]').click()`);
           await sleep(700);
           const bad = await other.run(`(() => { const bad = [], g = [...document.querySelectorAll('.view canvas')].filter(c => c.checkVisibility()), root = document.documentElement;
             if (root.scrollHeight > innerHeight + 1 || root.scrollWidth > innerWidth + 1) bad.push('larger than its window');
             if (g.length < ${id === 'all' ? 4 : 1}) bad.push(g.length + ' drawings');
-            for (const c of g) { const r = c.getBoundingClientRect(); if (r.height < ${id === 'all' ? 80 : 240} || r.bottom > innerHeight) bad.push(c.ariaLabel.slice(0, 20) + ': ' + Math.round(r.top) + ' to ' + Math.round(r.bottom)); } return bad; })()`);
+            for (const c of g) { const r = c.getBoundingClientRect(); if (r.height < (c.closest('.loud') ? 100 : ${id === 'all' ? 80 : 240}) || r.bottom > innerHeight) bad.push(c.ariaLabel.slice(0, 20) + ': ' + Math.round(r.top) + ' to ' + Math.round(r.bottom)); } return bad; })()`);
           check(!bad.length, `desk: its own window of ${width} x ${height}, ${id}: ${bad}`);
-          if (['light', 'all'].includes(id))
+          if (['light', 'sound', 'all'].includes(id))
             await other.shot(join(pictures, `${width}-apart-${id}.png`));
         }
       }
@@ -1818,6 +2391,22 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     /** What light.js and the drawings count with: against what is known of it */
     async analysernumbers(far, browser) {
       const page = await enters(far, await browser.page(), 3);
+      // A display's advertised peak and the editor target are different references.
+      const labels = await page.run(`(async () => {
+        const {hdrReference, curveWords} = await import('/meters.js');
+        const frame = {state: 'on', out: {t: 'PQ', peak: 0}, limit: 800};
+        const say = more => {
+          const one = {...frame, ...more};
+          return [hdrReference(one), curveWords(one)];
+        };
+        return [say({}), say({direct: true}), say({curve: [[0, 0], [1, 1]]}), say({tvmaps: true}),
+          say({out: {t: 'HLG', peak: 3}}), say({out: {t: 'SDR', peak: 96}}), say({out: {t: 'PQ'}}),
+          say({state: 'wait'}), say({limit: 0}), say({curve: [[1, 1]]})];
+      })()`);
+      const missing = T['curve.missing'];
+      check(JSON.stringify(labels) === JSON.stringify([[800, missing], [800, T['curve.same']], [800, T['curve.scene']],
+        [0, T['curve.tv']], [0, missing], [0, missing], [0, ''], [0, ''], [0, missing], [800, missing]]),
+        `numbers: use an advertised HDR peak only with a measured PQ output, and identify missing curves: ${JSON.stringify(labels)}`);
       const run = what => page.run(`(async () => { const m = await import('/measured.js'), s = await import('/shape.js'); return (${what})(m, s); })()`);
       const close = (a, b, by = 1e-3) => a.length === b.length && a.every((v, i) => Math.abs(v - b[i]) <= by * Math.max(1, Math.abs(b[i])));
       const lights = await run(`m => { const pq = m.lights({t: 'PQ', scale: [64 / 1023, 940 / 1023, 0, 0]}), hlg = m.lights({t: 'HLG', scale: [0, 1, 0, 0]}), sdr = m.lights({t: 'SDR', scale: [0, 1, 100, 2.4]});
@@ -1864,12 +2453,59 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       film(far);
       const all = await house(far, browser);
       await section(page, 'picture');
+      far.tell('now', 1, {...FILM, playback: '6'});
+      gives(far, '142', {...all[142], playback: '6'});
+      await far.sure();
       await press(page, 'signal');
-      check(await reads(page, '.note', 'Dolby Vision, as your TV expects it') && await page.run(`document.querySelectorAll('.three dd').length > 15`), 'signal: link by link');
+      check(await reads(page, '.note', 'Dolby Vision output') && await page.run(`document.querySelectorAll('.three dd').length > 15`), 'signal: link by link');
+      // The same file starts again. Discard its previous output before waiting for a complete sample.
+      far.tell('now', 1, {...FILM, playback: '7'});
+      check(await reads(page, '.signal', T['screen.wait']) && !await page.run(`!!document.querySelector('.signal .note')`),
+        'signal: reopening the same title clears the old output');
+      // Keep answering with the previous playback. Each poll starts after the last one finished painting.
+      far.kodi('phones');
+      check(!!await far.expect('phones '), 'signal: the server has seen the playback change');
+      check(!!await far.expect('order 142 '), 'signal: request a sample after the change');
+      check(!!await far.expect('order 142 '), 'signal: the earlier answer has been processed');
+      check(!await page.run(`!!document.querySelector('.signal .note')`) && await reads(page, '.signal', T['screen.wait']),
+        'signal: a late reply cannot restore the previous video');
+      gives(far, '142', {plays: true, pending: true, playback: '7', facts: {'tv.audio': 'PCM 5.1'}});
+      check(await reads(page, '.three dd', 'PCM 5.1', 6000) &&
+        await page.run(`document.querySelectorAll('.signal .three section').length === 1 && !document.querySelector('.signal .note')`),
+        'signal: display capabilities can appear before the new video sample');
+      gives(far, '142', {...all[142], playback: '7', facts: {...all[142].facts, 'dv.transport': 'lowlatency'}});
+      check(await reads(page, '.signal .three dd', 'Dolby Vision, Low-Latency', 5000) &&
+        await reads(page, '.signal .three dd', 'YCbCr 4:2:2, 12 bits'), 'signal: the new playback owns both format and depth');
+      gives(far, '142', {...all[142], playback: '7', facts: {...all[142].facts, 'dv.transport': 'lowlatency', 'dv.signal': 'rgb'}});
+      check(await reads(page, '.signal .three dd', 'RGB, 8 bits', 5000), 'signal: Low-Latency through a converter is plain RGB');
+      // what has happened since it began: the reason of what is done now is said there only where no line of it says it
+      const past = {'now.what': 'Dolby Vision, simplified processing', 'now.why': 'The menu is over it.', 'now.since': '0:12:30', 'video.area': '3840x1608 (2.39:1)', 'video.areafrom': 'film'};
+      const those = {now: true, title: 'Dune', ago: 0, played: 800, lost: 2, lines: [[750, 'step', 1, 'It is drawn in a simpler way', 'A picture took 45 ms.'], [700, 'shape', 190, 'The picture changes to 1.90:1', ''],
+        [3, 'lost', 2, 'Pictures lost: 2', '']]};
+      const lines = `[...document.querySelectorAll('.happened .row')].map(r => [...r.querySelectorAll('.num, b, small')].map(x => x.textContent).join('|')).join(';')`;
+      gives(far, '142', {...all[142], playback: '7', facts: {...all[142].facts, ...past}});
+      gives(far, '239', those);
+      check(await reads(page, '.happened', 'A picture took 45 ms.', 5000), 'signal: what has happened, with its reason');
+      check(await page.run(lines) === `${T.now}|${past['now.what']};12:30|It is drawn in a simpler way|A picture took 45 ms.;11:40|The picture changes to 1.90:1;0:03|Pictures lost: 2`,
+        `signal: ... what is done now first, and its reason once: ${await page.run(lines)}`);
+      check(await page.run(`(() => { const ink = t => getComputedStyle([...document.querySelectorAll('.happened b')].find(b => b.textContent.startsWith(t))).color;
+        return ink('The picture') !== ink('Pictures') && ink('Pictures') === ink('It is'); })()`), 'signal: ... and what the film does with its own picture is of another colour');
+      check(await reads(page, '.three dd', '3840 × 1608 (2.39:1)'), 'signal: the shape of the film without its black bars');
+      gives(far, '142', {...all[142], playback: '7', facts: {...all[142].facts, ...past, 'video.area': '', 'video.areafrom': 'wait'}});
+      check(await page.until(`[...document.querySelectorAll('.three dt')].find(d => d.textContent === ${JSON.stringify(T['signal.area'])})?.nextSibling.textContent === ${JSON.stringify(T['past.unseen'])}`, 5000),
+        'signal: ... and that it is not known yet');
+      await page.shot(join(pictures, 'signal-happened.png'), {whole: true});
+      gives(far, '142', {...all[142], playback: '7', facts: {...all[142].facts, ...past, 'now.code': 'guistep'}});
+      check(await reads(page, '.happened', past['now.why'], 5000), 'signal: ... and what is only for a moment, by itself');
+      // a film to which a lot happened: a few, and all of it where that is asked for
+      gives(far, '239', {...those, lines: Array.from({length: 30}, (_, i) => [3000 - i * 60, 'lost', 30 - i, `Pictures lost: ${30 - i}`, ''])});
+      check(await page.until(`document.querySelectorAll('.happened .row').length === 9`, 5000), 'signal: a long list begins with the last ones');
+      await press(page, `${T['meter.more']} (22)`);
+      check(await page.until(`document.querySelectorAll('.happened .row').length === 31 && document.querySelector('.happened').innerText.includes('Pictures lost: 1')`), 'signal: ... and all of it is there');
       const facts = {...all[142].facts, 'sum.head': 'hdr10', 'sum.code': 'dv_not_native', 'fix.setting': 'videoscreen.hadesdvnative', 'fix.name': 'Native Dolby Vision output'};
       // why it is not Dolby Vision: the screen does not take it, or this output cannot send it (they are not the same)
       for (const [why, whose, not] of [['nodv', 'signal.screen', 'signal.output'], ['frl', 'signal.output', 'signal.screen'], ['settings', 'signal.setting', 'signal.screen']]) {
-        gives(far, '142', {...all[142], facts: {...facts, 'dv.reason': why}});
+        gives(far, '142', {...all[142], playback: '7', facts: {...facts, 'dv.reason': why}});
         check(await reads(page, '.note .small', T[whose], 5000) && !await page.run(`document.querySelector('.sheet').innerText.includes(${JSON.stringify(T[not])})`),
           `signal: ${why} is ${whose}`);
       }
@@ -1889,6 +2525,11 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       const all = await house(far, browser);
       await section(page, 'sound');
       check(await reads(page, '.lead', T['sound.here']), 'sound: what happens to it');
+      await does(far, 'sound: again, for a receiver that is silent', [['soundagain']], () => press(page, 'sound.again'));
+      await press(page, 'track.audio');
+      check(await page.run(`[...document.querySelectorAll('.row')].filter(r => r.checkVisibility() && r.innerText.includes(${JSON.stringify(T['sound.again'])})).length`) === 1,
+        'sound: ... and its tracks do not offer it a second time');
+      await page.key('Escape');
       await does(far, 'sound: lips, five thousandths at a time', [['audiodelay', 5], ['audiodelay', 10], ['audiodelay', 0]], async () => {
         for (const what of ['lips.more', 'lips.more', 'delay.zero']) {
           await press(page, what);
@@ -1900,7 +2541,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       gives(far, '146', {lowered: 2, changes: true, speakers: curve});
       const kept = o => o.filter(q => q[0] === 'equalizerin' && q[1] === 'put');
       await does(far, 'sound: a band under a finger', o => kept(o).length === 1 && o.some(q => q[1] === 'look'), async () => {
-        const box = await page.run(`(() => { const c = [...document.querySelectorAll('.graph canvas')][0]; c.scrollIntoView({block: 'center'}); const r = c.getBoundingClientRect();
+        const box = await page.run(`(() => { const c = document.querySelector('.graph:not(.heard *) canvas'); c.scrollIntoView({block: 'center'}); const r = c.getBoundingClientRect();
           return [r.left, r.top, r.width, r.height]; })()`), [x, y, w, h] = box;
         // the band of 2100 Hz, that goes up 2 dB: up some more
         const at = [x + Math.log(2100 / 20) / Math.log(1000) * w, y + h / 2 - 2 / 15 * (h / 2 - 10)];
@@ -1912,7 +2553,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         await sleep(100);
         await press(page, 'eq.undo');
       });
-      const rests = what => page.run(`!!document.querySelector('${what}').closest('.rests')`), curve0 = '.graph canvas';
+      const rests = what => page.run(`!!document.querySelector('${what}').closest('.rests')`), curve0 = '.graph:not(.heard *) canvas'; // (what is heard has one of its own)
       check(!await rests(curve0), 'sound: on, its curve is seen whole');
       // an output has one of its own: said by its name, and given up only after a question
       const mine = all[144], other = more => {
@@ -1939,21 +2580,40 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       check(await page.until(`!document.querySelector('${curve0}').closest('.rests')`) && await reads(page, 'h2', T.equalizer), 'sound: the only one there is');
       far.tell('sound', 3, {...told(0).find(p => p[0] === 'sound')[2], v: 2, asis: true});
       check(await reads(page, '.lead', T['sound.asis']) && await page.until(`document.querySelectorAll('main [inert]').length === 4`), 'sound: what rests while it goes untouched: the equalizer, the room, the speakers and the rest');
-      check(await page.run(`!document.querySelector('.spk').closest('[inert]')`), 'sound: but not the test of the speakers');
+      check(await page.run(`!document.querySelector('.seat').closest('[inert]')`), 'sound: but not the test of the speakers');
       return [page];
     },
 
     /** Each speaker: a sound in it, how loud, how far and its bass; each change says of which output it is */
     async speakers(far, browser) {
-      const page = await enters(far, await browser.page(), 3), spot = n => `.spk[aria-label="${T[`spk.${n}`]}"]`, at = 'LG TV SSCR2';
+      const page = await enters(far, await browser.page(), 3), spot = n => `.seat[aria-label="${T[`spk.${n}`]}"]`, at = 'LG TV SSCR2';
       const is = more => far.tell('speakers', 3, {...told(0).find(p => p[0] === 'speakers')[2], ...more});
       film(far);
       await house(far, browser);
       await section(page, 'sound');
       check(await reads(page, '.cap', T['spk.over']), 'speakers: over a film they are not heard one by one');
-      check(await page.run(`document.querySelector('${spot('fc')} small').textContent`) === '+1.5 dB\n2.9 m', 'speakers: how each one is, where it is not as it comes');
+      const list = n => page.run(`[...document.querySelector('.each [data-n=${n}]').children].map(e => e.textContent).join('|')`), told1 = () => page.run(`document.querySelector('.told').innerText.replace(/\\s+/g, ' ').trim()`);
+      check(await list('FC') === 'C|2.9 m|+1.5 dB' && await page.run(`[...document.querySelectorAll('.place .seat')].every(e => /^[A-Z]+$/.test(e.textContent))`), 'speakers: how each one is, in a list; and in the room, its name and no more');
+      // (a page that is light has the room as dark as it is, and light letters over it)
+      const lightest = what => page.run(`(() => { const all = [...document.querySelectorAll('${what}')].map(e => getComputedStyle(e).color.match(/\\d+/g).slice(0, 3).map(Number));
+        return [Math.min(...all.flat()), Math.max(...all.flat())]; })()`), letters = '.place .told h3, .place .so span, .place .seat:not([aria-pressed=true])';
+      await page.run(`localStorage.setItem('hades-web-scheme', '"light"')`);
+      await page.go(URL_);
+      await phase(page, 'in');
+      await section(page, 'sound');
+      await page.until(`document.querySelectorAll('.place .seat').length > 3`);
+      await press(page, spot('sl'));
+      await reads(page, '.told h3', T['spk.sl']);
+      const [over, beside] = [await lightest(letters), await lightest('.each [aria-pressed=false] b')];
+      check(over[0] > 130 && beside[1] < 130, `speakers: light letters over the room in a page that is light too: ${over}; ${beside}`);
+      await page.run(`localStorage.setItem('hades-web-scheme', '"dark"')`);
+      await page.go(URL_);
+      await phase(page, 'in');
+      await section(page, 'sound');
+      await page.until(`document.querySelectorAll('.place .seat').length > 3`);
       await does(far, 'speakers: but one is chosen', [], () => press(page, spot('sl')));
-      check(await reads(page, 'h3', T['spk.sl']), 'speakers: its values');
+      check(await reads(page, '.group h3', T['spk.sl']) && await told1() === `${T['spk.sl']} 1.9 m 0.0 dB ${T['spk.over']}`, `speakers: its values: ${await told1()}`);
+      check(await page.run(`(() => { const r = document.querySelector('.told .cap').getBoundingClientRect(); return r.width <= 1; })()`), 'speakers: ... in the place of what to do');
       idle(far);
       await sleep(200);
       await does(far, 'speakers: one of them, heard', [['speaker', 2]], () => press(page, spot('fc')));
@@ -1970,7 +2630,23 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         () => move(T['spk.level'], 2, 3.5, 4));
       await does(far, 'speakers: and the next finger, another', [['speakerto', 'fc.db', `-6 0 ${at}`]], () => move(T['spk.level'], -6));
       await does(far, 'speakers: how far', [['speakerto', 'fc.metres', `3 0 ${at}`]], () => move(T['spk.far'], 27));
+      await does(far, 'speakers: its wires the other way round', [['speakerto', 'fc.turned', `1 0 ${at}`]], () => press(page, 'measure.turn'));
       check(await reads(page, '.sl output', '3.0 m, 9.8 ft, 8.7 ms'), 'speakers: as each one measures it');
+      // where it is, taken there with a finger over the room: one change, and the way back beside it
+      const mine = `[...document.querySelectorAll('.hall')].at(-1)`;
+      await page.run(`${mine}.scrollIntoView({block: 'center'})`);
+      check(await page.until(`${mine}.matches('[data-as=room][data-from=above]')`, 8000), 'speakers: where they are, from above');
+      await sleep(2300);
+      const grip = await page.run(`(() => { const r = ${mine}.querySelector('.grip').getBoundingClientRect(), h = ${mine}.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2, h.height]; })()`);
+      far.lines.length = 0;
+      await page.run(`(() => { const of = document.querySelector('.so .num'); window.went = []; const look = new MutationObserver(() => ${mine}.matches('[data-moves]') && went.at(-1) !== of.textContent && went.push(of.textContent)); look.observe(of, {childList: true, characterData: true, subtree: true}); })()`);
+      await page.drag([[grip[0], grip[1]]], [[grip[0], grip[1] + grip[2] * .1]], {steps: 8, ms: 60});
+      const dragged = (await later(far, 300)).filter(o => o[0] === 'speakerto'), metres = dragged.map(o => parseFloat(o[2]));
+      check(dragged.length > 1 && dragged.every((o, i) => o[1] === 'fc.metres' && o[2].split(' ')[1] === (i ? '1' : '0')) && metres.every((m, i) => m < (i ? metres[i - 1] : 2.9)),
+        `speakers: taken nearer with a finger, one change: ${JSON.stringify(dragged)}`);
+      check(same(await page.run('went'), metres.map(m => `${m.toFixed(1)} m`)), `speakers: ... and over the room, as far as it goes: ${await page.run('went')}`);
+      check(await page.run(`(() => { const u = [...document.querySelectorAll('main button')].find(b => b.checkVisibility() && b.innerText === ${JSON.stringify(T.undo)}).getBoundingClientRect(), h = ${mine}.getBoundingClientRect(); return u.top - h.bottom < 130; })()`),
+        'speakers: and undone right there');
       // (what the player says is what is seen, also between two of the steps)
       is({at: told(0).find(p => p[0] === 'speakers')[2].at.map(s => s.n === 'FC' ? {...s, db: 1.5, m: 6.3} : s)});
       await sleep(1700);
@@ -1993,9 +2669,9 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await does(far, 'speakers: undone', [['speakersdo', 'undo', at]], () => press(page, 'undo'));
       await does(far, 'speakers: off', [['speakersdo', 'off', at]], () => press(page, 'spk.use'));
       is({on: false});
-      check(await page.until(`document.querySelector('${spot('fc')} small').matches('.rests')`), 'speakers: off, how each one is rests');
+      check(await page.until(`document.querySelector('.place').matches('.rests')`), 'speakers: off, how each one is rests');
       is({});
-      check(await page.until(`!document.querySelector('.spk .rests')`), 'speakers: on, it does not');
+      check(await page.until(`!document.querySelector('.place').matches('.rests')`), 'speakers: on, it does not');
       await does(far, 'speakers: back to normal, not with one press', [], () => press(page, 'spk.normal'));
       await does(far, 'speakers: and with the second', [['speakersdo', 'normal', at]], () => press(page, 'spk.normal.yes'));
       await does(far, 'speakers: one after another, by themselves, until somebody stops them', [['speaker', 0], ['speaker', 1], ['speaker', -1]], async () => {
@@ -2014,6 +2690,876 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       return [page];
     },
 
+    /** The room of the speakers: its numbers are those of the TV (room.txt: sound_room.cpp holds the TV to the same), and so is what draws it */
+    async roomnumbers(far, browser) {
+      const page = await enters(far, await browser.page(), 3, 'Start');
+      const lines = readFileSync(join(import.meta.dirname, 'room.txt'), 'utf8').trim().split('\n').map(l => l.split(' =').map(part => part.trim().split(' ')))
+        .map(([[name, ...from], to]) => ({name, from: from.map(Number), to: to.map(Number)}));
+      const wrong = await page.run(`(async lines => {
+        const r = await import('/room3d.js'), v = await import('/roomview.js'), bad = [];
+        const mesh = r.box(), sum = (a, by) => a.reduce((s, x, i) => s + x * (i % by + 1) / by, 0), pairs = (a, n) => Array.from({length: a.length / n}, (_, i) => a.slice(i * n, i * n + n));
+        const all = lines.filter(l => l.name.startsWith('speaker:')).map((l, i) => r.speaker({x: l.from[0], y: l.from[1], kind: l.name.slice(8)}, i));
+        const is = {box: [[mesh.vertices.length, mesh.index.length, sum(mesh.vertices, 97), sum(mesh.index, 89)]],
+          speaker: all.map(s => [...s.at, ...r.lightAt(s), ...r.looks(s)]), solid: r.solids(all), thing: r.things(all), spot: []};
+        const sets = [[], [], [], []], order = [];
+        for (const l of lines.filter(l => l.name.startsWith('spot:')))
+          sets[l.name[5] - 1].push(l.name.split(':'));
+        for (const [i, one] of sets.entries())
+          v.spots(one.map(l => l[2])).forEach((s, k) => is.spot.push([s.n, s.short, s.kind, s.zone].join() === one[k].slice(2).join() ? [s.x, s.y] : [NaN, NaN]));
+        // (the names, where they go; and once more a little farther round, from where they were)
+        const written = (names, first, yaw, pitch, w, h, turn) => {
+          const speakers = names.map((s, i) => r.speaker(s, i)), go = (yaw, before, then) => r.written({speakers, view: r.camera(yaw, pitch, w / h), pitch, size: [w, h], sizes: names.map(s => [s.short.length * 7 + 2, 11]), first, before, then});
+          return go(yaw + turn, turn ? go(yaw, []) : [], turn ? go(yaw + 2 * turn, []) : []);
+        };
+        const at = {};
+        for (const l of lines) {
+          const kind = l.name.split(':')[0], i = at[kind] = (at[kind] ?? -1) + 1, view = (kind === 'camera' || kind === 'wall') && r.camera(...l.from);
+          const past = kind === 'columns' && pairs(l.from, 3).map(([at, a, b]) => ({at, level: [a, b]}));
+          const names = kind === 'written' && v.spots(l.name.slice(8).split(','));
+          const walls = kind === 'wall' && r.walls(view.eye), first = kind === 'wall' && lines.filter(o => o.name === 'wall').findIndex(o => o.from.join() === l.from.join());
+          const got = kind === 'camera' ? [...view.eye, ...view.see, ...view.seen([.62, -.8, 0]), ...view.seen([.62, -.8, .86])]
+            : kind === 'wall' ? walls[i - first].filter((_, k) => k < 8 || k > 10)
+            : kind === 'written' ? written(names, ...l.from).flatMap(one => one ? [one.id, ...one.at] : [-1, 0, 0])
+            : kind === 'columns' ? [...r.columns(past, 1.52, [1, -1, 0], new Uint8Array(l.to.length))]
+            : kind === 'worn' ? r.worn('#' + l.from.map(v => v.toString(16).padStart(2, '0')).join('')) : kind === 'from' ? r.fromWhere(all, l.from) : kind === 'glow' ? r.glowOf(l.from, 6, 3).flat() : is[kind][i];
+          if (!got || got.length !== l.to.length || got.some((x, k) => !(Math.abs(x - l.to[k]) <= 2e-4 * Math.max(1, Math.abs(l.to[k])))))
+            bad.push(l.name + ' ' + i + ': ' + [...got || []].slice(0, 6).map(x => +x.toFixed(4)));
+        }
+        if (v.inOrder(sets[0].map(l => l[2]).reverse()).join() !== sets[0].map(l => l[2]).join())
+          bad.push('the order that somebody reads them in');
+        return bad;
+      })(${JSON.stringify(lines)})`);
+      check(lines.length > 150 && !wrong.length, `room: its numbers are those of the TV: ${lines.length} lines, ${wrong.length} wrong: ${wrong.slice(0, 4).join('; ')}`);
+      return [page];
+    },
+
+    /** What was measured, said of all the film, and in a file of the phone: all that goes in it is seen before */
+    async measuredfile(far, browser) {
+      const page = await enters(far, await browser.page(), 4), scene = measured().told, spoken = view => `(() => { const p = document.querySelector('.view.${view} > .lead'); return p.hidden ? '' : p.textContent; })()`;
+      const name = FILM.title, keep = `[...document.querySelectorAll('button.row')].find(b => b.textContent.includes(${JSON.stringify(T['meter.keep'])}))`;
+      let n = 200;
+      const goes = past => {
+        gives(far, '216', {...scene, past});
+        far.kodi(`seen ${++n}`);
+      };
+      const is = (what, words) => page.until(`(${what}) === ${JSON.stringify(words)}`, 5000);
+      film(far);
+      const all = await house(far, browser);
+      gives(far, '143', {p: [[60, 400.4, 20, 1500, 30, 10, 2, 40], [61, 380, 19.5, 900, 25, 14, 0, 0], [65, 300, 10, -1, -1]], d: 6900});
+      gives(far, '223', {from: 0, d: 6900, l: [...Array(60).fill(null), -23.4, -20, null, null, null, -30.1], p: [...Array(60).fill(null), -1.2, .3, null, null, null, -9],
+        b: [...Array(60).fill(0), 0, 24, 0, 0, 0, 0], c: [...Array(60).fill(0), 0, 7, 0, 0, 0, 0], peak: .3, deep: 24, cut: 7});
+      await section(page, 'picture');
+      await press(page, 'meters');
+      await press(page, 'meter.chart');
+      for (const [past, words] of [[[12.4, .3, 0], text('chart.past709', {n: '12'})], [[23.6, 3.2, 0], text('chart.past', {n: '24', more: '3'})], [[.6, .1, 0], T['chart.fits']], [undefined, '']]) {
+        goes(past);
+        check(await is(spoken('chart'), words), `measured: of its colours: ${past}: ${await page.run(spoken('chart'))}`);
+      }
+      await press(page, 'meter.film');
+      check(await page.run(spoken('film')) === '', 'measured: of its brightest, nothing where nothing is known');
+      goes([12.4, .3, 4.2]);
+      check(await is(spoken('film'), text('past.bright', {n: '4'})), `measured: of its brightest: ${await page.run(spoken('film'))}`);
+      goes([12.4, .3, .6]);
+      check(await is(spoken('film'), ''), 'measured: ... and nothing where there is as good as none');
+      goes([12.4, 1.8, 40]);
+      await is(spoken('film'), text('past.bright', {n: '40'}));
+      // the file
+      await page.run(`window.kept = []; window.blobs = []; URL.createObjectURL = b => (blobs.push(b), 'blob:none'); HTMLAnchorElement.prototype.click = function() { kept.push(this.download); }`);
+      await page.run(`${keep}.click()`);
+      const inside1 = `[...document.querySelectorAll('.sheet dl > div')].map(d => [...d.children].map(e => e.textContent).join(' ')).join('|')`;
+      const known = [`${T['stat.peak']} 1,500 nits`, `${T['stat.avg']} 28 nits`, `${text('heard.whole', {time: '1:10:10'})} -23.2 LUFS`, `${T['heard.range']} 14 LU`, `${T['heard.deep']} 24 Hz`,
+        `${T['heard.peak']} 0.3 dB`, `${T['heard.cut']} 7`].join('|');
+      check(await is(inside1, known), `measured: what goes in is seen before: ${await page.run(inside1)}`);
+      check(await page.run(`document.querySelector('.sheet input').value`) === name && await page.run(`[...document.querySelectorAll('.sheet p.cap')].map(p => p.textContent).join('|')`) ===
+        `${text('chart.past', {n: '12', more: '2'})}|${text('past.bright', {n: '40'})}`, 'measured: ... the title of the film too, and what is said of all of it');
+      check(same(await page.run(LAYOUT), []), `measured: what goes in the file, as it lies: ${await page.run(LAYOUT)}`);
+      await page.shot(join(pictures, '390-measured.png'));
+      check(same(await page.run('kept'), []), 'measured: nothing is kept before it is asked for');
+      await does(far, 'measured: nothing is asked of the player for it', [], () => press(page, 'keep'));
+      const light = side => ['stat.peak', 'stat.avg'].map(what => `${T[side]}: ${T[what]} (nits)`), file = [name, `${T['stat.peak']} (nits),1500`, `${T['stat.avg']} (nits),27.5`,
+        `${text('heard.whole', {time: '1:10:10'})} (LUFS),-23.2`, `${T['heard.range']} (LU),14.3`, `${T['heard.deep']} (Hz),24`, `${T['heard.peak']} (dB),0.3`, `${T['heard.cut']},7`,
+        `"${text('chart.past', {n: '12', more: '2'})}"`, `"${text('past.bright', {n: '40'})}"`.replace(/^"([^,"]*)"$/, '$1'), '',
+        ['h:mm:ss', ...light('light.film'), ...light('light.shown'), '> BT.709 (%)', '> P3 (%)', '"> 1000 nits (%)"'.replaceAll('"', ''), `${T['heard.film']} (LUFS)`, `${T['heard.peak']} (dB)`, `${T['heard.deep']} (Hz)`, T['heard.cut']].join(','),
+        '0:01:00,1500,30,400.4,20,10,2,40,-23.4,-1.2,,', '0:01:01,900,25,380,19.5,14,0,0,-20,0.3,24,7', '0:01:05,,,300,10,,,,-30.1,-9,,', ''].join('\r\n');
+      const wrote = await page.run(`blobs[0]?.arrayBuffer().then(b => new TextDecoder('utf-8', {ignoreBOM: true}).decode(b))`);
+      check(same(await page.run('kept'), [`${name}.csv`]) && wrote === `\ufeff${file}`, `measured: the file, with nothing in it that was not seen: ${JSON.stringify(wrote)}`);
+      check(!/https?:|\b\d+\.\d+\.\d+\.\d+\b|token/i.test(wrote), 'measured: ... and no address');
+      // without its title
+      await page.run(`${keep}.click()`);
+      await page.until(`document.querySelector('.sheet input')`);
+      await page.run(`document.querySelector('.sheet input').value = ''`);
+      await press(page, 'keep');
+      check((await page.run('kept'))[1] === 'LibreELEC Hades.csv' && !(await page.run('blobs[1].text()')).includes(name), 'measured: without the title, where it is taken out');
+      // as a spreadsheet of each language reads it, and with a title that somebody made for one
+      const write = lang => page.run(`import('/text.js').then(async t => { await t.choose('${lang}'); const r = await import('/report.js'), is = r.written('=HYPERLINK("x")', [], [['a', 1234.56], ['b;c', -0.5]]); await t.choose('en_gb'); return is; })`);
+      const [english, spanish] = [await write('en_gb'), await write('es_es')], title = `\ufeff"'=HYPERLINK(""x"")"\r\n\r\n`;
+      check(english === `${title}a,1234.6\r\nb;c,-0.5\r\n`, `measured: a title is a text and never a formula: ${JSON.stringify(english)}`);
+      check(spanish === `${title}a;1234,6\r\n"b;c";-0,5\r\n`, `measured: where a decimal has a comma, a semicolon parts them: ${JSON.stringify(spanish)}`);
+      check(same(await page.run(`import('/report.js').then(r => ['../a/b', ' . ', 'x'.repeat(300)].map(t => r.fileName(t)))`), ['a b.csv', 'LibreELEC Hades.csv', `${'x'.repeat(100)}.csv`]), 'measured: a name that every phone takes');
+      idle(far);
+      check(await page.until(`![...document.querySelectorAll('button.row')].some(b => b.checkVisibility() && b.textContent.includes(${JSON.stringify(T['meter.keep'])}))`), 'measured: with nothing on there is nothing to keep');
+      return [page];
+    },
+
+    /** What is heard: each speaker where it is, whether the voices are understood, and the voices louder; and only while it is looked at */
+    async heard(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      film(far);
+      await house(far, browser);
+      await section(page, 'sound');
+      const asks = async (ms, of = 'heard') => (await later(far, ms)).filter(o => o[0] === of).length;
+      const words = `document.querySelector('.heard').innerText`, says1 = what => page.until(`${words}.includes(${JSON.stringify(what)})`, 4000);
+      const goes = n => page.run(`+getComputedStyle(document.querySelector('.bars li[data-n=${n}]')).getPropertyValue('--l')`);
+      check(await reads(page, 'h2', T.heard) && await reads(page, '.heard .lead', T['heard.covered']), 'heard: what happens with the voices');
+      check(await reads(page, '.heard .way', `${T['heard.to']}`.replace('{name}', '7.1.4')), 'heard: and what goes out');
+      const names = `[...document.querySelectorAll('.heard .seat')].map(e => e.textContent + (e.matches('.up') ? '^' : '')).join(' ')`;
+      check(await page.run(names) === 'L C R SUB SL SR BL BR TFL^ TFR^ TBL^ TBR^', `heard: the twelve speakers, four of them above: ${await page.run(names)}`);
+      const highest = await page.run(`[...document.querySelectorAll('.bars .db')].map(e => e.textContent).join(' ')`);
+      check(highest === '-5 -11 -6 -9 -14 -13 -19 -18 -22 -21 – –', `heard: and the highest that each one had: ${highest}`);
+      check(Math.abs(await goes('FL') - .717) < .002 && await goes('TBL') === 0, 'heard: and how loud each one is');
+      for (const what of ['-19 LUFS', '-23.2 LUFS', '1:10:10', '14 LU', '-0.4 dB', '24 Hz', T['heard.output'], text('heard.quiet', {names: `${T['spk.tbl']}, ${T['spk.tbr']}`})])
+        check((await page.run(words)).includes(what), `heard: ${what}`);
+      check(!(await page.run(words)).includes(text('heard.lowered', {n: '0'})), 'heard: nothing is lowered, and nothing is said of it');
+      check(!(await page.run(words)).includes(T['heard.cut']), 'heard: nor of samples cut, with none');
+      gives(far, '218', listened({}, {time: 5010, cut: 1234}));
+      check(await says1(`${T['heard.cut']}\n1,234`), 'heard: how many samples were cut');
+      // (one of before 3.1 says neither: the highest is then that of the speakers a moment ago)
+      gives(far, '218', listened({}, {time: 5020, peak: undefined, deep: undefined, cut: undefined}));
+      check(await says1('-5.0 dB') && !(await page.run(words)).includes(T['heard.deep']) && !(await page.run(words)).includes(T['heard.cut']), 'heard: of a player that does not say them, neither the bass nor the cut ones');
+      // the voices
+      const louder = n => text('heard.louder', {n}), SOUND = '.wide2 .seg button:nth-child(5)';
+      check(await page.run(`[...document.querySelectorAll('.heard .acts button.on')].map(b => b.innerText).join()`) === louder('+1'), 'heard: covered, making them louder is what is offered');
+      await does(far, 'heard: the voices louder', [['voices']], () => click(page, louder('+1')));
+      gives(far, '218', listened({FC: -17}, {told: 'level', time: 5100, voices: 6, next: 0, lowered: 1.6}));
+      check(await says1(T['heard.level']) && await says1(T['heard.asbefore']) && await says1(text('heard.lowered', {n: '2'})), 'heard: with them as loud as they go, what comes after is as they were');
+      check(!await page.run(`!!document.querySelector('.heard .acts button.on')`), 'heard: not covered, it is only there');
+      far.kodi('comes 219 nothing');
+      await click(page, 'heard.asbefore');
+      check(await says(page, 'sound.else'), 'heard: the sound goes to another output by now, and it says so');
+      far.kodi('comes 219 done');
+      // up at once, and down as an eye can follow
+      gives(far, '218', listened({FL: -3}, {time: 6000}));
+      check(await page.until(`+getComputedStyle(document.querySelector('.bars li[data-n=FL]')).getPropertyValue('--l') > .94`, 3000), 'heard: a loud moment is seen at once');
+      gives(far, '218', listened({FL: -60}, {time: 6200}));
+      check(await page.until(`Math.abs(getComputedStyle(document.querySelector('.bars li[data-n=FL]')).getPropertyValue('--l') - .8) < .002`, 3000), 'heard: and goes down little by little');
+      check(await page.run(`import('/heard.js').then(({across, falls, rows, loudest}) => across(0) === 1 && across(-30) === .5 && across(-90) === 0 && across(null) === 0 &&
+        falls(-10, -5, .1) === -5 && falls(-10, -90, .1) === -14.5 && falls(-10, -90, 2) === -90 && falls(-10, -90, -1) === -90 && falls(-10, null, 0) === -200)`), 'heard: its numbers');
+      // what the track has beside what goes out of it, and the setting that is why
+      gives(far, '218', mixed(0, {time: 6400}));
+      check(await reads(page, '.heard .way', `${text('heard.in', {name: '7.1.4'})} → ${text('heard.to', {name: '5.1'})}. Mixed for your speakers`), 'heard: what came in and what goes out');
+      check(await page.until(`(() => { const row = n => document.querySelector('.bars li[data-n=' + n + ']'), at = (n, name) => +getComputedStyle(row(n)).getPropertyValue(name);
+        return document.querySelectorAll('.bars li').length === 12 && row('TFL').matches('[data-both]') && at('TFL', '--in') > .4 && at('TFL', '--l') === 0 && at('FL', '--in') < at('FL', '--l'); })()`),
+        'heard: of each speaker, the track and what is heard of it');
+      check(await page.run(names) === 'L C R SUB SL SR', 'heard: in the room, those that sound');
+      await click(page, text('heard.fix.heights', {goes: '5.1'}));
+      check(await reads(page, '.sheet h2', 'Allow passthrough'), 'heard: the setting that is why, right there');
+      await does(far, 'heard: changed there', [['settingto', 'audiooutput.passthrough', 'true']], () => page.tap('.sheet [role=switch]'));
+      await page.key('Escape');
+      // a track that goes on as it is: nothing here changes how it sounds
+      gives(far, '218', listened({}, {from: 'track', time: 7000, voices: undefined, next: undefined}));
+      check(await says1(T['heard.track']) && await says1(T['heard.raise']) && !await page.run(`[...document.querySelectorAll('.heard .acts button')].some(b => b.checkVisibility())`),
+        'heard: passed through, it says where to change it, and offers nothing');
+      // what the receiver of the user says of it, where one is asked
+      const theirs = `[...document.querySelectorAll('.heard .theirs > div')].filter(e => e.checkVisibility()).map(e => e.innerText.replace(/\\s+/g, ' ')).join(' | ')`;
+      check(await page.run(theirs) === '', 'heard: with no receiver to ask, nothing is said of one');
+      const its = (told, more = {}) => gives(far, '218', listened({}, {from: 'track', time: 7000, voices: undefined, next: undefined,
+        receiver: {told, gets: '', sent: 'Dolby Atmos (Dolby TrueHD)', object: 'Dolby Atmos', mode: '', layout: '', speakers: 0, ...more}}));
+      const row = (n, value) => `${T[n]} ${value}`, ATMOS = 'Dolby Atmos (Dolby TrueHD)';
+      for (const [told, more, wants] of [
+        ['same', {gets: ATMOS, mode: 'Dolby Atmos', layout: '5.1.4'}, [row('rx.gets', text('rx.same', {name: ATMOS})), row('rx.plays', 'Dolby Atmos, 5.1.4')]],
+        ['noobjects', {gets: 'Dolby TrueHD', mode: 'Dolby Surround', speakers: 10}, [row('rx.gets', text('rx.noobjects', {name: 'Dolby TrueHD', other: 'Dolby Atmos'})),
+          row('rx.plays', `Dolby Surround, ${text('rx.speakers', {n: '10'})}`)]],
+        ['another', {gets: 'Dolby Digital'}, [row('rx.gets', text('rx.another', {name: 'Dolby Digital', other: ATMOS}))]],
+        ['says', {gets: 'PCM', layout: '2.0'}, [row('rx.gets', 'PCM'), row('rx.plays', '2.0')]],
+        ...['asking', 'nosignal', 'standby', 'unreachable', 'notit', 'notsaid'].map(told => [told, {}, [row('rx.gets', T[`rx.${told}`])]])]) {
+        its(told, more);
+        check(await page.until(`${theirs} === ${JSON.stringify(wants.join(' | '))}`, 4000), `heard: the receiver, ${told}: ${await page.run(theirs)}`);
+      }
+      // nothing that can be measured: why, what to do, and the speakers that it plays on, as nobody knows how loud
+      gives(far, '218', {from: '', why: 'unread', format: 'DTS-HD MA', told: 'nothing', plays: ['FL', 'FR', 'LFE'], objects: ['TFL'], declared: ['TBL']});
+      check(await says1(text('heard.unread', {name: 'DTS-HD MA'})) && await says1(T['heard.unread.do']), 'heard: what cannot be read says so, and what to do');
+      check(await page.run(`[...document.querySelectorAll('.heard .seat')].map(e => e.dataset.n + (e.dataset.known || '')).join(' ')`) === 'FL1 FR1 LFE1 TFL1 TBL2' &&
+        await page.run(`document.querySelectorAll('.bars li').length`) === 0, 'heard: ... with the speakers that it has, and no level of any');
+      for (const [why, ...wants] of [['paused', 'heard.paused', 'heard.paused.do'], ['waiting', 'heard.waiting'], ['none', 'heard.none'],
+        ['unplayed', 'heard.unplayed', 'heard.unplayed.do']]) {
+        gives(far, '218', {from: '', why, told: 'nothing'});
+        check(await says1(T[wants[0]]) && (!wants[1] || await says1(T[wants[1]])) && !await page.run(`document.querySelector('.heard .hall').checkVisibility()`), `heard: ${why}: it says why, and there is no empty room`);
+      }
+      gives(far, '218', listened());
+      check(await page.until(`document.querySelector('.heard .hall').checkVisibility()`, 3000), 'heard: and it comes back with the sound');
+      // twenty-four of them: by their part of the room, and the one that is chosen, open
+      gives(far, '218', many());
+      const parts = `[...document.querySelectorAll('.bars .who')].map(e => e.textContent).join(' ')`, by = z => T[`heard.zone.${z}`];
+      check(await page.until(`${parts} === ${JSON.stringify(['front', 'bass', 'sides', 'back', 'above'].map(by).join(' '))}`, 4000), `heard: twenty-four, by their part of the room: ${await page.run(parts)}`);
+      check(await page.run(`[...document.querySelectorAll('.bars button')].every(b => b.getBoundingClientRect().height >= 44 && parseFloat(getComputedStyle(b).fontSize) >= 14)`), 'heard: ... with nothing small');
+      await page.tap('.bars li:nth-child(2) button');
+      check(await page.until(`${parts} === ${JSON.stringify([by('front'), 'SUB', 'SUB2', ...['sides', 'back', 'above'].map(by)].join(' '))}`, 3000) &&
+        await reads(page, '.heard .one h3', T['spk.lfe']), `heard: ... and one of them open, with its first one chosen: ${await page.run(parts)}`);
+      gives(far, '218', listened());
+      await page.until(`document.querySelectorAll('.bars li').length === 12`);
+      // the one that is chosen
+      await page.tap('.bars li[data-n=TBR] button');
+      check(await reads(page, '.heard .one h3', T['spk.tbr']) && await reads(page, '.heard .one .cap', T['heard.silent.all']), 'heard: the one that is chosen, by its name, and that it was silent all along');
+      await page.tap('.bars li[data-n=SL] button');
+      check(await reads(page, '.heard .one h3', T['spk.sl']) && await page.run(`document.querySelector('.heard .one').innerText.includes('1.9 m')`), 'heard: with how far it is, where that is set');
+      await click(page, 'heard.adjust');
+      check(await page.until(`[...document.querySelectorAll('.hall')].at(-1).querySelector('.seat[data-n=SL]').matches('[aria-pressed=true]')`, 3000), 'heard: and the way to set how it sounds');
+      far.lines.length = 0;
+      // how loud the film has been
+      const film1 = `document.querySelector('.heard .loud')`;
+      await page.run(`${film1}.scrollIntoView({block: 'center'})`);
+      check(await asks(2600, 'heardfilm') >= 1 && await page.run(`${film1}.checkVisibility()`) && await page.run(`${film1}.querySelector('h3').textContent`) === T['heard.film'], 'heard: how loud the film has been');
+      check(await page.run(`import('/heard.js').then(({loudest, loudness}) => { const l = Array(900).fill(-30); l[100] = -8; l[101] = -9; l[500] = -12; l[880] = -20;
+        return loudest(l).map(m => m.at ?? m).slice().sort((a, b) => a - b).join() === '100,500,880'; })`), 'heard: with its loudest moments, apart from each other');
+      // only while somebody looks
+      check(await asks(1500) >= 5, 'heard: it is asked for as it goes');
+      await page.run(`(() => { const more = document.createElement('div'); more.className = 'tall'; more.style.height = '5000px'; document.querySelector('main').append(more); scrollTo(0, 5000); })()`);
+      await later(far, 500);
+      check(await asks(1200) === 0, 'heard: out of sight, it is not');
+      await section(page, 'picture');
+      await later(far, 500);
+      check(await asks(1200) === 0, 'heard: nor in another section');
+      // in the analyser: one more way to look, that stops with the others
+      await click(page, 'meters');
+      await click(page, SOUND);
+      check(await reads(page, '.view.sound .lead', T['heard.covered']) && await asks(1000) >= 3, 'heard: in the analyser, as one more of its views');
+      await click(page, 'meter.freeze');
+      gives(far, '218', listened({FL: -40}, {told: 'clear', time: 9000}));
+      await later(far, 500);
+      check(await asks(1000) === 0 && await page.run(`document.querySelector('.view.sound .lead').textContent`) === T['heard.covered'], 'heard: held, it stays as it was');
+      // two readings: the one that it stopped at, and what comes
+      await click(page, 'meter.compare');
+      check(await reads(page, '.view.sound .lead', T['heard.clear']), 'heard: compared, what comes goes on');
+      check(await page.until(`(() => { const row = document.querySelector('.view.sound .bars li[data-n=FL]'); return row.matches('[data-than]') && Math.abs(getComputedStyle(row).getPropertyValue('--o') - .717) < .01; })()`, 3000) &&
+        await page.run(`document.querySelector('.view.sound .than').textContent`) !== '', 'heard: ... beside what it was');
+      await click(page, 'meter.compare.end');
+      check(await page.until(`!document.querySelector('.view.sound [data-than]')`, 3000), 'heard: and not any more');
+      idle(far);
+      await section(page, 'sound');
+      check(await page.until(`![...document.querySelectorAll('h2')].some(h => h.checkVisibility() && h.textContent === ${JSON.stringify(T.heard)})`), 'heard: with nothing on, there is nothing of it');
+      return [page];
+    },
+
+    /** The room of the speakers as somebody has it in the hand: turned, from above, chosen, and at rest where nobody looks */
+    async roomhand(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      // (each picture of the room ends in this one, once: how many there are is what it costs)
+      await page.ask('Page.addScriptToEvaluateOnNewDocument', {source: `window.drawn = 0; { const p = WebGL2RenderingContext.prototype, was = p.uniformMatrix4fv;
+        p.uniformMatrix4fv = function (...a) { ++window.drawn; return was.apply(this, a); };
+        const place = p.getUniformLocation, tells = p.uniform3fv, of = new Set();
+        p.getUniformLocation = function (one, name) { const at = place.call(this, one, name); if (name === 'uWorn' && at) of.add(at); return at; };
+        p.uniform3fv = function (at, v) { if (of.has(at)) window.worn = [...v]; return tells.call(this, at, v); }; }`});
+      film(far);
+      await house(far, browser);
+      await page.go(URL_);
+      await phase(page, 'in');
+      await section(page, 'sound');
+      const hall = '.heard .hall', pictures = async ms => { const was = await page.run('drawn'); await sleep(ms); return await page.run('drawn') - was; };
+      check(await page.until(`document.querySelector('${hall}').dataset.as === 'room'`, 8000), 'room: it is drawn in three dimensions');
+      let time = 5000;
+      const plays = setInterval(() => gives(far, '218', listened({FL: -20 + 10 * Math.sin(time / 300)}, {time: time += 100})), 100);
+      await sleep(2500);
+      const each = await pictures(2000) / 2;
+      check(each > 12 && each <= 32, `room: it moves with the sound, thirty times a second at most: ${each}`);
+      const lies = `(() => { const box = document.querySelector('${hall}').getBoundingClientRect();
+        return [...document.querySelectorAll('${hall} .seat')].map(e => { const r = e.getBoundingClientRect(); return {n: e.dataset.n, x: r.x + r.width / 2 - box.x, y: r.y + r.height / 2 - box.y, w: r.width, h: r.height, out: e.matches('[data-out]')}; })
+          .concat({n: 'hall', x: box.width / 2, y: box.height / 2, w: box.width, h: box.height}); })()`;
+      const apart1 = all => { const box = all.at(-1); return all.slice(0, -1).every((a, i) => !a.out && a.x - a.w / 2 >= 0 && a.x + a.w / 2 <= box.w && a.y - a.h / 2 >= 0 && a.y + a.h / 2 <= box.h &&
+        all.slice(i + 1, -1).every(b => Math.abs(a.x - b.x) >= (a.w + b.w) / 2 + 2 || Math.abs(a.y - b.y) >= (a.h + b.h) / 2 + 2)); };
+      let at = await page.run(lies);
+      check(at.length === 13 && apart1(at), 'room: every name is read, and none over another');
+      // from above
+      const sees = async () => Object.fromEntries((await page.run(lies)).map(s => [s.n, s]));
+      await page.tap(`${hall} .top`);
+      await sleep(1000);
+      at = await sees();
+      check(at.FL.x < at.FC.x && at.FC.x < at.FR.x && at.FC.y < at.SL.y && at.SL.y < at.BL.y && Math.abs(at.FL.y - at.FR.y) < 26 && apart1(Object.values(at)), 'room: from above, in front, at the sides and behind');
+      const says1 = name => page.run(`document.querySelector('${hall} .turns').getAttribute('${name}')`);
+      check(await says1('aria-valuetext') === text('heard.turn.top', {n: '0'}) && await page.run(`document.querySelector('${hall} .top').matches('[aria-pressed=true]')`), 'room: and it says so');
+      // one of them, with a finger where it is
+      const box = await page.run(`(() => { const r = document.querySelector('${hall}').getBoundingClientRect(); return [r.x, r.y]; })()`);
+      await page.touch('touchStart', [[box[0] + at.SR.x + 8, box[1] + at.SR.y + 6]]);
+      await page.touch('touchEnd', []);
+      check(await reads(page, '.heard .one h3', T['spk.sr']) && await page.run(`document.querySelector('${hall} .seat[data-n=SR]').matches('[aria-pressed=true]')`), 'room: the one under the finger is chosen');
+      await page.tap(`${hall} .top`);
+      await sleep(900);
+      // turned: with a finger, and with a keyboard
+      const [x, y] = [box[0] + at.hall.w / 2, box[1] + at.hall.h * .9], before = +await says1('aria-valuenow');
+      await page.drag([[x, y]], [[x - 120, y]]);
+      const turned = +await says1('aria-valuenow');
+      check(turned - before > 30 && turned - before < 90, `room: it turns with a finger: ${before} to ${turned}`);
+      await sleep(300);
+      check(apart1(await page.run(lies)), 'room: and its names with it, none over another');
+      await page.run(`document.querySelector('${hall} .turns').focus()`);
+      await page.key('ArrowRight');
+      check(+await says1('aria-valuenow') === turned + 15, 'room: and with the arrows');
+      await page.key('Home');
+      check(+await says1('aria-valuenow') === before && await says1('aria-valuetext') === text('heard.turn.at', {n: `${before}`}), 'room: and back');
+      // the film on its screen
+      check((await later(far, 1500)).filter(o => o[0] === 'heardscreen').length >= 2, 'room: its screen has the film');
+      // (a PC with no time for more pictures: the last one is not what plays, and that of a film that is paused is)
+      const lit = `document.querySelector('${hall}').dataset.screen === 'on'`, another = n => {
+        far.file(`screen${n}.bin`, Buffer.concat([Buffer.from([n, 0, 0, 0]), made.get('screen.bin').subarray(4)]));
+        far.kodi(`give 224 picture @FAR/screen${n}.bin`);
+      };
+      check(await page.until(`!(${lit})`, 5000), 'room: with no more of the film, its screen goes out');
+      another(8);
+      check(await page.until(lit, 3000), 'room: and it is lit again with the next one');
+      far.tell('now', 1, {...FILM, s: 'pause', speed: 0});
+      await sleep(4500);
+      check(await page.run(lit), 'room: that of a film that is paused stays');
+      far.tell('now', 1, FILM);
+      check(await page.until(`!(${lit})`, 6000), 'room: ... until it goes on');
+      // at rest where there is nothing to see
+      clearInterval(plays);
+      gives(far, '218', listened(Object.fromEntries(['FL', 'FC', 'FR', 'LFE', 'SL', 'SR', 'BL', 'BR', 'TFL', 'TFR'].map(n => [n, -120])), {time: time + 100}));
+      far.kodi('comes 224 nothing');
+      await sleep(3500);
+      check(await pictures(1500) === 0, 'room: silent and still, nothing is drawn');
+      const wears = of => `window.worn?.every((v, i) => Math.abs(v - ${JSON.stringify(of)}[i]) < 1e-4)`, blue = await page.run(`import('/room3d.js').then(r => r.worn('#C8DCFF'))`);
+      check(await page.run(wears([1, 1, 1])) && blue[2] > 2, 'room: its light is that of Hades');
+      await page.run(`import('/theme.js').then(it => it.INK.light = '#C8DCFF')`);
+      check(await page.until(wears(blue), 3000), 'room: and that of the look, when it changes');
+      check(await pictures(1500) === 0, 'room: ... once');
+      await page.run(`import('/theme.js').then(it => it.INK.light = '#FFDEB3')`);
+      await page.run(`(() => { const more = document.createElement('div'); more.style.height = '5000px'; document.querySelector('main').append(more); scrollTo(0, 5000); })()`);
+      check(await page.until(`!document.querySelector('${hall} canvas')`, 7000), 'room: out of sight, it lets go of the GPU');
+      await page.run('scrollTo(0, 0)');
+      check(await page.until(`!!document.querySelector('${hall} canvas')`, 5000), 'room: and comes back');
+      // less movement, or a browser that cannot: from above, drawn flat, and once each time that something changes
+      await page.ask('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-motion', value: 'reduce'}]});
+      check(await page.until(`document.querySelector('${hall}').dataset.as === 'plan'`, 3000), 'room: with less movement asked for, a plan');
+      const gpu = await page.run('drawn');
+      time += 5000;
+      for (let i = 0; i < 6; ++i) {
+        gives(far, '218', listened({}, {time: time += 100}));
+        await sleep(100);
+      }
+      check(await page.run(`document.querySelector('${hall}').dataset.as === 'plan' && document.querySelectorAll('${hall} canvas').length === 1 && drawn === ${gpu}`), 'room: ... and it stays one while it sounds');
+      at = await sees();
+      check(at.FL.x < at.FC.x && at.FC.x < at.FR.x && at.FC.y < at.SL.y && Math.abs(at.SL.y - at.SR.y) < 26 && at.BL.y > at.SL.y + 30 && at.TBL.y > at.TFL.y + 30, 'room: the plan, in front, at the sides and behind');
+      check(apart1(Object.values(at)), 'room: ... every name read, none over another, nor out of it');
+      check(await page.run(`+getComputedStyle(document.querySelector('${hall} .seat[data-n=FL]')).getPropertyValue('--l') > .6`), 'room: ... with how loud each one is');
+      const other = await browser.page();
+      await other.ask('Page.addScriptToEvaluateOnNewDocument', {source: `{ const was = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (kind, ...a) { return kind === 'webgl2' ? null : was.call(this, kind, ...a); }; }`});
+      await enters(far, other, 3);
+      await section(other, 'sound');
+      await other.until(`document.querySelectorAll('${hall} .seat').length === 12`);
+      await sleep(1500);
+      check(await other.run(`document.querySelector('${hall}').dataset.as === 'plan' && !document.querySelector('${hall} .top').checkVisibility()`), 'room: with no WebGL 2, the plan');
+      // less movement, asked for while it was being made in three dimensions: that one is not kept
+      await page.run(`{ const p = WebGL2RenderingContext.prototype, was = p.getProgramParameter; [window.asked1, window.held1] = [0, true];
+        p.getProgramParameter = function (one, what) { return what === 0x91B1 && ++asked1 && held1 ? false : was.call(this, one, what); }; }`);
+      await page.ask('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-motion', value: 'no-preference'}]});
+      check(await page.until('asked1 > 0', 5000), 'room: with movement again, it is made in three dimensions');
+      await page.ask('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-motion', value: 'reduce'}]});
+      await sleep(300);
+      await page.run('held1 = false');
+      await sleep(1500);
+      check(await page.run(`document.querySelector('${hall}').dataset.as === 'plan'`), 'room: ... and a plan, if less is asked for meanwhile');
+      return [page, other];
+    },
+
+    /** Nothing of the room is over something else: what is written, measured as it is drawn, against all that stands there */
+    async roomclear(far, browser) {
+      const page = await enters(far, await browser.page(), 3, 'Start');
+      await page.size(1640, 2100, false, 1);
+      await page.run(`(async () => {
+        const {roomView} = await import('/roomview.js'), {solids, RIM, LISTENER} = await import('/room3d.js');
+        const rows = document.createElement('div');
+        rows.id = 'rooms';
+        rows.style.cssText = 'position:fixed;inset:0;background:#08080a;z-index:99;display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px';
+        document.body.append(rows);
+        // (as wide as it is on a phone of 320, 360, 390 and 430, on one that lies, on one of 700 and in the page of a computer)
+        const views = {};
+        for (const wide of [288, 328, 358, 398, 394, 668, 760])
+          for (const name of ['turned', 'above']) {
+            const one = views[name + wide] = roomView(name === 'above' ? {above: true, corner: false, move: () => {}} : {corner: true});
+            one.node.style.cssText = 'max-width:none;margin:0;flex:none;width:' + wide + 'px;aspect-ratio:' + (name === 'above' ? 1.16 : 1.28);
+            one.node.classList.add(name + wide);
+            rows.append(one.node);
+          }
+        window.names1 = Object.keys(views);
+        // (the corners of a box, turned and put in its place; each of them, where it is in the picture)
+        const body = (view, size, [x, y, z, , hx, hy, hz, , yaw, down]) => {
+          const all = [];
+          for (const a of [-hx, hx]) for (const b of [-hy, hy]) for (const c of [-hz, hz]) {
+            const deep = Math.cos(down) * b - Math.sin(down) * c, up = Math.sin(down) * b + Math.cos(down) * c;
+            const p = view.seen([x + Math.cos(yaw) * a - Math.sin(yaw) * deep, y + Math.sin(yaw) * a + Math.cos(yaw) * deep, z + up]);
+            all.push([p[0] * size[0], p[1] * size[1]]);
+          }
+          return all;
+        };
+        const boxed = r => [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]];
+        // (how far apart two sets of corners are: along each of the ways that there are between two of the corners of one)
+        const apart = (a, b) => {
+          let best = -1e9;
+          for (const set of [a, b])
+            for (const [i, p] of set.entries())
+              for (const q of set.slice(i + 1)) {
+                const long = Math.hypot(q[0] - p[0], q[1] - p[1]);
+                if (long < .5)
+                  continue;
+                const on = [(q[1] - p[1]) / long, (p[0] - q[0]) / long], of = set => set.map(c => c[0] * on[0] + c[1] * on[1]), [m, n] = [of(a), of(b)];
+                best = Math.max(best, Math.min(...m) - Math.max(...n), Math.min(...n) - Math.max(...m));
+              }
+          return best;
+        };
+        const KIND = {4: 'speaker', 5: 'speaker', 6: 'speaker', 3: 'sofa'};
+        window.clear1 = (name, names) => {
+          const one = views[name], node = one.node, home = node.getBoundingClientRect(), {speakers, view, size} = one.seen(), bad = [];
+          const all = solids(speakers).filter(b => b[7] !== 8), cloth = all.filter(b => KIND[b[7]] === 'sofa');
+          // (the feet of the sofa are of it: they are whole under what is of cloth)
+          const under = b => cloth.some(c => [0, 1].every(k => Math.abs(b[k] - c[k]) + b[4 + k] <= c[4 + k]));
+          const bodies = all.map(b => ({what: KIND[b[7]] || (under(b) ? 'sofa' : 'other'), n: KIND[b[7]] === 'speaker' ? speakers[b[10]].n : 'thing ' + b[7], at: body(view, size, b), z: b[2]}));
+          const range = document.createRange(), texts = [...node.querySelectorAll('.seat')].filter(e => !e.matches('[data-out]') && +getComputedStyle(e).opacity > 0).map(e => {
+            range.selectNodeContents(e);
+            const r = range.getBoundingClientRect(), high = parseFloat(getComputedStyle(e).fontSize) * .7, y = (r.top + r.bottom) / 2 - home.top;
+            return {n: e.textContent, r: [r.left - home.left, y - high / 2, r.right - home.left, y + high / 2]};
+          });
+          const over = [...node.querySelectorAll('.top, .grip i')].filter(e => e.checkVisibility()).map(e => { const r = e.getBoundingClientRect(); return {n: e.className || 'mark', at: boxed([r.left - home.left, r.top - home.top, r.right - home.left, r.bottom - home.top])}; });
+          if (names && texts.length !== names)
+            bad.push('names: ' + texts.length + ' of ' + names);
+          for (const [i, a] of texts.entries()) {
+            if (a.r[0] < 2 || a.r[1] < 2 || a.r[2] > size[0] - 2 || a.r[3] > size[1] - 2)
+              bad.push(a.n + ' out of the picture');
+            for (const b of texts.slice(i + 1))
+              if (apart(boxed(a.r), boxed(b.r)) < 2)
+                bad.push(a.n + ' on ' + b.n);
+            for (const b of [...bodies, ...over])
+              if (apart(boxed(a.r), b.at) < 1)
+                bad.push(a.n + ' on ' + b.n);
+          }
+          // (what leads from a name to its speaker is over no other name)
+          for (const e of node.querySelectorAll('.lines i:not([hidden])')) {
+            const [x, y, turn, from, long] = ['--x', '--y', '--turn', '--from', '--long'].map(p => parseFloat(e.style.getPropertyValue(p)) || 0);
+            for (let at = from; at < from + long; at += 2)
+              for (const b of texts)
+                if (x + Math.cos(turn) * at > b.r[0] && x + Math.cos(turn) * at < b.r[2] && y + Math.sin(turn) * at > b.r[1] && y + Math.sin(turn) * at < b.r[3])
+                  bad.push('a line on ' + b.n);
+          }
+          for (const a of over)
+            for (const b of bodies)
+              if (a.n === 'mark' && apart(a.at, b.at) < 0)
+                bad.push('a mark on ' + b.n);
+          // from above: no speaker over another, nor over the sofa; and the round of whoever listens, clear of all that stands on the floor
+          if (name.startsWith('above')) {
+            const own = bodies.filter(b => b.what === 'speaker'), sofa = bodies.filter(b => b.what === 'sofa');
+            for (const [i, a] of own.entries()) {
+              for (const b of own.slice(i + 1))
+                if (apart(a.at, b.at) < 0)
+                  bad.push(a.n + ' over ' + b.n);
+              for (const b of sofa)
+                if (apart(a.at, b.at) < 0)
+                  bad.push(a.n + ' over the sofa');
+            }
+            const rim = Array.from({length: 48}, (_, k) => view.seen([LISTENER[0] + RIM * Math.sin(k * Math.PI / 24), LISTENER[1] + RIM * Math.cos(k * Math.PI / 24), 0])).map(p => [p[0] * size[0], p[1] * size[1]]);
+            for (const b of bodies)
+              if (b.z < .5 && b.what !== 'sofa' && apart(rim, b.at) < 0)
+                bad.push(b.n + ' on the rim');
+          }
+          return bad;
+        };
+        window.ready1 = names => Object.values(views).every(one => one.seen().view && one.seen().speakers.length === names && one.node.querySelectorAll('.seat').length === names);
+        window.sets1 = (names, chosen, metres) => Object.values(views).forEach(one => one.set({chosen, list: names.map((n, i) => ({n, name: n, metres: metres[i]}))}));
+      })()`);
+      const SETS = {'2.0': 'FL FR', '5.1': 'FL FR FC LFE SL SR', '7.1': 'FL FR FC LFE BL BR SL SR', '5.1.4': 'FL FR FC LFE SL SR TFL TFR TBL TBR', '7.1.4': 'FL FR FC LFE BL BR SL SR TFL TFR TBL TBR',
+        '9.1.6': 'FL FR FC LFE BL BR SL SR WL WR TFL TFR TSL TSR TBL TBR'};
+      const bad = [], still = async names => { // (each view, once its names are where they stay)
+        for (let turn = 0, was = '', same1 = 0; turn < 50; ++turn) {
+          await sleep(150);
+          const is = await page.run(`[...document.querySelectorAll('#rooms .seat')].map(e => e.style.cssText + e.matches('[data-out]')).join()`);
+          same1 = is === was && await page.run(`ready1(${names})`) ? same1 + 1 : 0;
+          if (same1 > 1)
+            return;
+          was = is;
+        }
+      };
+      let looked = 0;
+      const sees = async (what, names) => {
+        const all = await page.run(`names1.map(name => [name, clear1(name, ${names})])`);
+        for (const [name, wrong] of all)
+          for (const one of wrong)
+            bad.push(`${what} ${name}: ${one}`);
+        looked += all.length;
+      };
+      const far1 = (n, i) => [2.9, 3.1, 2.4, 3.4, 2.6, 2.4, 1.9, 2.2, 2.7, 2.8, 2.5, 2.6, 2.1, 2.1, 2.4, 2.5][i % 16];
+      for (const plan of [false, true]) {
+        await page.ask('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-motion', value: plan ? 'reduce' : 'no-preference'}]});
+        await page.until(`document.querySelectorAll('#rooms [data-as=${plan ? 'plan' : 'room'}]').length === names1.length || !document.querySelector('#rooms .seat')`, 9000);
+        for (const [set, all] of Object.entries(SETS)) {
+          const names = all.split(' ');
+          for (const [chosen, metres] of [[null, names.map(() => 0)], [names.at(-1), names.map(far1)], [names[1], names.map((n, i) => 1.2 + i * 1.7 % 2.3)]]) {
+            await page.run(`sets1(${JSON.stringify(names)}, ${JSON.stringify(chosen)}, ${JSON.stringify(metres)})`);
+            await still(names.length);
+            await sees(`${plan ? 'flat ' : ''}${set} ${chosen}`, names.length);
+          }
+          if (set === '9.1.6')
+            await page.shot(join(pictures, `roomclear${plan ? '-flat' : ''}.png`));
+        }
+      }
+      check(looked === 504 && !bad.length, `room: nothing over anything, in ${looked} rooms: ${bad.length} wrong: ${bad.slice(0, 8).join('; ')}`);
+      // and while a finger takes one of them all the way in, and out again beyond the rest
+      bad.length = 0;
+      await page.ask('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-motion', value: 'no-preference'}]});
+      const names = SETS['7.1.4'].split(' '), read = new Set();
+      for (const n of ['FR', 'TBL']) {
+        await page.run(`sets1(${JSON.stringify(names)}, '${n}', ${JSON.stringify(names.map(far1))})`);
+        await page.until(`document.querySelectorAll('#rooms [data-as=room]').length === names1.length`, 9000);
+        await still(names.length);
+        const [x, y, to] = await page.run(`(() => { const g = document.querySelector('.above358 .grip').getBoundingClientRect(), h = document.querySelector('.above358').getBoundingClientRect(); return [g.x + g.width / 2, g.y + g.height / 2, [h.x + h.width / 2, h.y + h.height * .56]]; })()`);
+        await page.touch('touchStart', [[x, y]]);
+        for (let k = 1; k <= 24; ++k) {
+          const part = k <= 12 ? k / 12 : 2 - k / 9;
+          await page.touch('touchMove', [[x + (to[0] - x) * part, y + (to[1] - y) * part]]);
+          await sleep(90);
+          read.add(await page.run(`document.querySelector('.above358 .grip').style.cssText`));
+          bad.push(...await page.run(`clear1('above358', 0)`));
+        }
+        await page.touch('touchEnd', []);
+      }
+      check(read.size > 12 && !bad.length, `room: ... nor while a finger moves one: ${read.size} places, ${bad.length} wrong: ${bad.slice(0, 8).join('; ')}`);
+      return [page];
+    },
+
+    /** The same, to look at it: as it is, mixed for fewer speakers, twenty-four of them with one chosen, and what there is where nothing is measured */
+    async heardtour(far, browser) {
+      const pages = [];
+      // (as it plays: a reading each tenth of a second)
+      let now = listened(), time = 5000;
+      const plays = setInterval(() => gives(far, '218', now.from ? {...now, time: time += 100} : now), 100);
+      for (const [l, code] of [[0, 'en_gb'], [1, 'es_es']]) {
+        const page = await enters(far, await browser.page(), 4, 'Start'), words = JSON.parse(readFileSync(join(tree, 'lang', `${code}.json`), 'utf8'));
+        const shot = async (name, wait = 2600) => {
+          await sleep(wait);
+          const bad = await page.run(LAYOUT);
+          check(!bad.length, `${name} ${code}: heard: ${bad.slice(0, 3)}`);
+          await page.shot(join(pictures, `${name}-${code}.png`), {whole: true});
+        };
+        film(far, l);
+        await page.run(`localStorage.setItem('hades-web-language', '${code}')`);
+        await house(far, browser, l);
+        for (const [width, height, touch] of [[390, 844, true], [820, 1180, true], [1440, 900, false]]) {
+          await page.size(width, height, touch, touch ? 2 : 1);
+          // (with the longest that a receiver has to say)
+          now = listened({}, {receiver: {told: 'noobjects', gets: 'Dolby TrueHD', sent: 'Dolby Atmos (Dolby TrueHD)', object: 'Dolby Atmos', mode: 'Dolby Audio-DSurr', layout: '7.1.4', speakers: 0}});
+          await page.go(URL_);
+          await phase(page, 'in');
+          await section(page, 'sound');
+          await shot(`${width}-heard`);
+          if (width === 820)
+            continue;
+          now = mixed(l);
+          await sleep(400);
+          await page.tap('.heard .bars li:nth-child(5) button');
+          await shot(`${width}-heard-mixed`, 900);
+          now = many();
+          await shot(`${width}-heard-many`, 900);
+          now = {from: '', why: 'unread', format: 'DTS-HD MA', told: 'nothing', plays: ['FL', 'FC', 'FR', 'LFE', 'SL', 'SR', 'BL', 'BR'], objects: ['TFL', 'TFR'], declared: ['TBL', 'TBR']};
+          await shot(`${width}-heard-unread`, 900);
+          now = listened();
+          await section(page, 'picture');
+          await click(page, 'meters', words);
+          for (const [name, button] of [['sound', '.wide2 .seg button:nth-child(5)'], ['all', 'meter.all']]) {
+            await click(page, button, words);
+            await shot(`${width}-heard-${name}`, 1500);
+          }
+        }
+        pages.push(page);
+      }
+      clearInterval(plays);
+      return pages;
+    },
+
+    /** The head of the headphones: the sound that goes around, the ones that there are, and the measurements of a phone */
+    async ears(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      idle(far);
+      await house(far, browser);
+      const is = {can: true, on: true, now: '0', ours: 4, heads: [], film: false, at: -1}, tells = more => far.tell('ears', 3, Object.assign(is, more));
+      tells({});
+      await section(page, 'sound');
+      await press(page, 'ears');
+      await does(far, 'ears: it listens', [['earsdo', 'listen', '']], () => press(page, 'ears.listen'));
+      tells({at: 0});
+      const dot = async () => page.run(`(() => { const s = document.querySelector('.ears i').style; return ['--x', '--y', '--up'].map(n => (+s.getPropertyValue(n)).toFixed(2).replace(/^-(0\\.00)$/, '$1')).join(); })()`);
+      check(await reads(page, '.ears + .lead', T['ears.front']) && await dot() === '0.00,-1.00,0.00', `ears: the sound begins in front: ${await dot()}`);
+      tells({at: 1.75});
+      check(await reads(page, '.ears + .lead', T['ears.right']) && await dot() === '1.00,0.00,0.00', `ears: goes to the right: ${await dot()}`);
+      await page.shot(join(pictures, '390-ears.png'), {whole: true});
+      tells({at: 7.25});
+      check(await reads(page, '.ears + .lead', T['ears.above']) && await dot() === '0.00,0.00,1.00', `ears: and over the head: ${await dot()}`);
+      const list = () => page.run(`[...document.querySelectorAll('.sheet [role=radio]')].filter(b => b.checkVisibility()).map(b => b.querySelector('b').textContent).join()`);
+      const first = [T['ears.own'], ...[1, 2, 3, 4].map(n => text('ears.head', {n}))].join();
+      check(await list() === first, `ears: the first one, and those of real people: ${await list()}`);
+      await does(far, 'ears: another head', [['earsdo', 'use', 'hades-3']], () => press(page, 'ears.head', {n: 3}));
+      // (the first one in another size, from before: whoever has it goes on having it)
+      tells({now: '1'});
+      check(await reads(page, '[role=radio][aria-checked=true]', T['ears.own.small']), 'ears: the smaller one, for who has it');
+      check(await list() === first.replace(',', `,${T['ears.own.small']},`), `ears: and no other size: ${await list()}`);
+      tells({now: 'hades-3'});
+      check(await reads(page, '[role=radio][aria-checked=true]', text('ears.head', {n: 3})) && await list() === first, 'ears: one of real people is lit');
+      const bytes = async () => (await later(far, 1500)).filter(o => o[0] !== 'upload' && o[0].startsWith('ears'));
+      await chooses(page, 'ears.add', 'My ears.sofa', 4096);
+      const went = await bytes();
+      check(same(went, [['earsin', 'head', 'My ears.sofa', '4096 bytes']]), `ears: a file of this phone goes as it is: ${JSON.stringify(went)}`);
+      tells({now: '0123456789abcdef', heads: [{id: '0123456789abcdef', name: 'My ears', about: 'Lab', up: false}]});
+      check(await reads(page, '[role=radio][aria-checked=true]', 'My ears') && await reads(page, '[role=radio]', T['ears.flat']), 'ears: it is there, with what it lacks');
+      await does(far, 'ears: removed, not with one press', [], () => press(page, 'ears.out'));
+      await does(far, 'ears: and with the second', [['earsdo', 'out', '0123456789abcdef']], () => press(page, 'ears.out.yes'));
+      tells({film: true, at: -1});
+      check(await reads(page, '.sheet .note', T['ears.film']), 'ears: over a film, it is the film that is heard');
+      const bad = await page.run(LAYOUT);
+      check(!bad.length, `ears: nothing is out of its place: ${bad.join('; ')}`);
+      // (the way of the sound is that of the player: AEHead.cpp)
+      const way = await page.run(`import('/ears.js').then(m => [0, .25, 6.25, 6.5, 7.25, 8, 8.3].map(at => m.where(at)).map(w => w && w.word).join())`);
+      check(way === 'front,front,front,front,above,behind,', `ears: where it is at each moment: ${way}`);
+      return [page];
+    },
+    /** The head of somebody, found with questions: the same as on the TV, and only the player knows what comes next */
+    async earsfind(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      idle(far);
+      await house(far, browser);
+      const is = {can: true, on: true, now: '2', ours: 4, heads: [], film: false, at: -1}, tells = more => far.tell('ears', 3, Object.assign(is, more));
+      const at = async (...sizes) => {
+        for (const [width, height, name] of sizes) {
+          await page.size(width, height, width < 700);
+          // (the seats of the drawing of the speakers, which is behind, are no part of this)
+          const bad = (await page.run(LAYOUT)).filter(b => !b.startsWith('spills: seat '));
+          check(!bad.length, `earsfind: ${name}: nothing is out of its place: ${bad.join('; ')}`);
+          await page.shot(join(pictures, `${width}-${name}.png`), {whole: true});
+        }
+        await page.size(390, 844, true);
+      };
+      const lit = () => page.run(`[...document.querySelectorAll('.duel button')].map(b => b.ariaChecked).join()`);
+      const cards = () => page.run(`[...document.querySelectorAll('.duel button')].map(b => b.innerText.trim().replace(/\\s+/g, ' ')).join('|')`);
+      const dot = () => page.run(`(() => { const r = document.querySelector('.ears'), s = r.querySelector('i').style;
+        return r.classList.contains('on') && ['--x', '--y', '--up'].map(n => (+s.getPropertyValue(n)).toFixed(2).replace(/^-(0\\.00)$/, '$1')).join(); })()`);
+      tells({});
+      await section(page, 'sound');
+      await press(page, 'ears');
+      await does(far, 'earsfind: it begins', [['earsdo', 'find', '']], () => press(page, 'ears.find'));
+      tells({guide: {question: 1, of: 4, hears: 0, side: 0, up: 40}});
+      check(await reads(page, '.sheet .cap', text('ears.find.step', {n: 1, of: 4})) && await reads(page, '.sheet .lead', T['ears.find.ask']), 'earsfind: which question it is');
+      check(await reads(page, '.ears + .lead', T['ears.high']) && await dot() === '0.00,-0.77,0.64', `earsfind: where it should be heard: ${await dot()}`);
+      check(await cards() === '1|2' && await lit() === 'true,false', `earsfind: two heads without a name: ${await cards()}, ${await lit()}`);
+      check(!await page.run(`[...document.querySelectorAll('.sheet button')].some(b => b.checkVisibility() && ${
+        JSON.stringify([T['ears.listen'], T['ears.add'], T['ears.find']])}.includes(b.innerText.trim()))`), 'earsfind: and nothing else to press');
+      await at([390, 844, 'ears-find'], [320, 568, 'ears-find'], [1280, 800, 'ears-find']);
+      await does(far, 'earsfind: a card is heard', [['earsdo', 'hear', '1']], () => press(page, '.duel button:last-child'));
+      tells({guide: {question: 1, of: 4, hears: 1, side: 210, up: 0}});
+      check(await reads(page, '.ears + .lead', T['ears.behind']) && await dot() === '-0.50,0.87,0.00' && await lit() === 'false,true',
+        `earsfind: the other one, and the sound goes on: ${await dot()}, ${await lit()}`);
+      await does(far, 'earsfind: the one that is heard', [['earsdo', 'say', '1']], () => press(page, 'ears.find.best'));
+      tells({guide: {question: 2, of: 4, hears: 0, side: 30, up: 0}});
+      await does(far, 'earsfind: no difference', [['earsdo', 'say', '2']], () => press(page, 'ears.find.none'));
+      await does(far, 'earsfind: the one before', [['earsdo', 'back', '']], () => press(page, 'back'));
+      tells({guide: {question: 1, of: 4, hears: 0, side: 30, up: 0}});
+      await reads(page, '.sheet .cap', text('ears.find.step', {n: 1, of: 4}));
+      await does(far, 'earsfind: and from the first one, out', [['earsdo', 'back', '']], () => press(page, 'cancel'));
+      // the end: the one that was found beside the one that there was, with the sound that goes around
+      tells({at: 1.75, guide: {question: 0, of: 4, hears: 0, found: 'hades-2', had: '2', none: false}});
+      check(await reads(page, '.sheet .lead', text('ears.find.end', {name: text('ears.head', {n: 2})})), 'earsfind: it says which one, and why');
+      const two = [`${text('ears.head', {n: 2})} ${T['ears.find.found']}`, `${T['ears.own.large']} ${T['ears.find.had']}`].join('|');
+      check(await cards() === two, `earsfind: beside the one that there was: ${await cards()}`);
+      check(await reads(page, '.ears + .lead', T['ears.right']) && await dot() === '1.00,0.00,0.00', `earsfind: the light goes on: ${await dot()}`);
+      await at([390, 844, 'ears-found'], [1280, 800, 'ears-found']);
+      await does(far, 'earsfind: it stays', [['earsdo', 'say', '0']], () => press(page, 'ears.find.keep', {name: text('ears.head', {n: 2})}));
+      tells({guide: {...is.guide, hears: 1}});
+      await does(far, 'earsfind: or the one before', [['earsdo', 'say', '1']], () => press(page, 'ears.find.keep', {name: T['ears.own.large']}));
+      // no difference in any: nothing says that another one is better
+      tells({guide: {question: 0, of: 4, hears: 1, found: 'hades-1', had: '2', none: true}});
+      check(await reads(page, '.sheet .lead', T['ears.find.any']) && await lit() === 'false,true', `earsfind: nobody hears a difference: ${await lit()}`);
+      check(await cards() === [`${text('ears.head', {n: 1})}`, `${T['ears.own.large']} ${T['ears.find.had']}`].join('|'), `earsfind: and nothing comes from the answers: ${await cards()}`);
+      // the one that was found is the one that there was: once (and nothing sounds: a phone took the sound of the TV)
+      tells({at: -1, guide: {question: 0, of: 4, hears: 0, found: 'hades-1', had: 'hades-1', none: false}});
+      check(await reads(page, '.sheet .lead', text('ears.find.end', {name: text('ears.head', {n: 1})})) && await cards() === `${text('ears.head', {n: 1})} ${T['ears.find.had']}`,
+        `earsfind: there it was: ${await cards()}`);
+      await does(far, 'earsfind: closing it leaves it', [['earsdo', 'stop', '']], () => page.key('Escape'));
+      tells({guide: undefined});
+      return [page];
+    },
+    /** The room measured with a microphone: that of the TV, or the recorder of the phone */
+    async measure(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      idle(far);
+      await house(far, browser);
+      const all = ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR'];
+      const is = {can: true, v: 1, phase: 'ready', job: 'place', step: 'quiet', n: '', i: 0, of: 0, again: '', part: 0, places: 0, want: 3, why: '', found: false,
+        with: true, waits: false, used: false, speakers: all, microphones: [], microphone: '', file: '', aim: 'cinema', own: []};
+      const tells = more => far.tell('measure', 3, Object.assign(is, more, {v: is.v + 1}));
+      const without = o => o.filter(q => !(q[0] === 'measuredo' && ['here', 'leave'].includes(q[1])) && q[0] !== 'upload' && q[0] !== 'measure');
+      const asks = (what, wait, doing, ms = 500) => does(far, what, o => same(without(o), wait), doing, ms);
+      tells({});
+      await section(page, 'sound');
+      await does(far, 'measure: whoever opens it says so', o => same(o.filter(q => q[0] === 'measuredo')[0], ['measuredo', 'here', '']), () => press(page, 'measure.open'));
+      check(await reads(page, '.sheet .note', T['measure.none']), 'measure: with no microphone it says what to plug in');
+      check(!await page.run(PRESS('measure.start', T['measure.start'], '')), 'measure: and there is nothing to start');
+      // what a hand holds comes first, with all of the way in sight: the texts and the buttons, from above to below
+      const ORDER = `[...document.querySelectorAll('.sheet .firsts :is(h3, li, .note, button)')].filter(e => e.checkVisibility()).map(e => e.innerText.split('\\n').filter(Boolean)[0])`;
+      const STEPS = ['one', 'two', 'three', 'four'].map(k => T[`measure.phone.${k}`]);
+      const way = await page.run(ORDER);
+      check(same(way, [T['measure.phone'], ...STEPS, T['measure.phone.play'], T['measure.none']]), `measure: in the hand, this phone comes first, with its steps: ${way}`);
+      await sleepy(far, 4000, o => o.filter(q => q[0] === 'measuredo' && q[1] === 'here').length >= 2, 'measure: while it is open it goes on saying so');
+
+      // with one
+      tells({microphones: ['UMIK-1', 'Webcam'], microphone: 'UMIK-1'});
+      await page.until(PRESS('measure.start', T['measure.start'], ''), 4000);
+      const two = await page.run(ORDER);
+      check(two[0] === T['measure.phone'] && two[6] === 'UMIK-1' && two.includes(T['measure.start']), `measure: and then the one of the PC, open: ${two}`);
+      check(await page.run(`document.querySelectorAll('.sheet .firsts .btn.on').length`) === 1, 'measure: one button leads, and not two');
+      await page.shot(join(pictures, '390-measure.png'), {whole: true});
+      await asks('measure: six places', [['measuredo', 'places', '6']], () => page.run(`[...document.querySelectorAll('.sheet .pills button')].find(b => b.textContent === '6').click()`));
+      await asks('measure: the curve of the microphone', [['measurein', 'curve', '7012345_90deg.txt', '900 bytes']], () => chooses(page, 'measure.file', '7012345_90deg.txt', 900), 1200);
+      check(await says(page, 'measure.file.in'), 'measure: and it says that it is in use');
+      tells({file: '7012345_90deg.txt'});
+      await asks('measure: and it can go: without a name and without anything', [['measurein', 'curve', '']], () => press(page, 'measure.file.out'), 1200);
+      tells({file: ''});
+      await asks('measure: it begins', [['measuredo', 'measure', '']], () => press(page, 'measure.start'));
+      tells({phase: 'playing'});
+      check(await reads(page, '.sheet .lead', T['measure.quiet']), 'measure: it asks for silence');
+      tells({step: 'speaker', n: 'FR', i: 1, of: 6, part: .4});
+      check(await reads(page, '.sheet .lead', `${T['spk.fr']}, 2 of 6`), 'measure: which one plays');
+      check(await page.run(`[...document.querySelectorAll('.around :is(.marks .on,[data-speaks])')].map(e => e.dataset.n || 'mark').join()`) === 'mark,FR', 'measure: and where it is');
+      check(await page.run(`document.querySelector('.sheet progress').value`) === .4, 'measure: and how much is left');
+      const inside = await page.until(`(() => { const all = [...document.querySelectorAll('.around .seat:not([data-out])')].map(e => e.getBoundingClientRect()), box = document.querySelector('.around').getBoundingClientRect();
+        return all.length === 6 && all.every((a, i) => a.left >= box.left && a.right <= box.right && a.top >= box.top && a.bottom <= box.bottom &&
+          all.every((b, j) => i === j || a.right < b.left || b.right < a.left || a.bottom < b.top || b.bottom < a.top)); })()`, 4000);
+      check(inside, 'measure: all the speakers are in the room, and none over another');
+      await page.shot(join(pictures, '390-measure-plays.png'), {whole: true});
+      tells({again: 'knock'});
+      check(await reads(page, '.sheet .lead', T['measure.why.noise']), 'measure: why it plays one again');
+      await asks('measure: it stops', [['measuredo', 'stop', '']], () => press(page, 'measure.stop'));
+
+      // place by place
+      tells({phase: 'placed', places: 1, again: '', n: ''});
+      check(await reads(page, '.sheet .lead', text('measure.next', {i: '2', of: '3'})), 'measure: where to put it next');
+      check(await page.run(`[...document.querySelectorAll('.around .marks i')].map(e => e.className).join('|')`) === 'done|on|', 'measure: and the mark is lit');
+      await page.shot(join(pictures, '390-measure-place.png'), {whole: true});
+      await asks('measure: the next one', [['measuredo', 'measure', '']], () => press(page, 'measure.start'));
+      await asks('measure: or the last one again', [['measuredo', 'again', '']], () => press(page, 'measure.last'));
+      await asks('measure: or no more', [['measuredo', 'finish', '']], () => press(page, 'measure.finish'));
+      tells({why: 'changed'});
+      check(await reads(page, '.sheet .note', T['measure.why.changed']), 'measure: what went wrong, in words');
+      tells({why: 'memory'});
+      check(await reads(page, '.sheet .note', T['measure.why.memory']), 'measure: and it is not another thing that went wrong');
+
+      // what came of it
+      const x = Array.from({length: 121}, (_, i) => i / 12), curve = (k, f) => x.map(v => +f(v, k).toFixed(2)), rows = last => x.slice(0, 41).map((v, i) =>
+        Array.from({length: 50}, (_, j) => Math.round(Math.max(-60, -j * .2 / (.1 + last * Math.exp(-(((i - 14) / 3) ** 2))) * 3))));
+      const came = {speakers: all.map((n, k) => ({n, m: 3.1 - k * .27, db: k * -.5, turned: n === 'LFE', cut: n === 'LFE' ? undefined : 80, before: curve(k, v => 7 * Math.exp(-(((v - 1.2) / .25) ** 2)) + 2 * Math.sin(3 * v + k)),
+        after: curve(k, v => 3 - v * .5 + .4 * Math.sin(3 * v + k)), wanted: curve(k, v => 3 - v * .5)})), missed: [{n: 'SR', why: 'notheard'}],
+      bass: {hz: x.slice(0, 41).map(v => +(20 * 2 ** v).toFixed(1)), db: rows(.9), last: x.slice(0, 41).map((v, i) => i === 14 ? .5 : .1)}, less: {hz: [], db: rows(.2), last: x.slice(0, 41).map((v, i) => i === 14 ? .21 : .1)},
+      knob: -4, lowered: 5.5, phone: false, levels: true, good: false, checked: false};
+      // (a subwoofer is not heard over some 500 Hz)
+      const deep = came.speakers[all.indexOf('LFE')];
+      for (const line of ['before', 'after', 'wanted'])
+        deep[line] = deep[line].map((v, i) => i > 56 ? null : v);
+      gives(far, '233', came);
+      tells({phase: 'result', found: true, why: '', places: 3});
+      check(await page.until(`document.querySelectorAll('.does canvas').length === 3`, 4000), 'measure: its curves, and its bass before and after');
+      check(await reads(page, '.does .cap', '3.10 m') && await reads(page, '.does .note', T['measure.why.notheard']) && await reads(page, '.does .note', text('measure.knob', {n: '-4 dB'})), 'measure: what came of it');
+      await press(page, 'spk.lfe');
+      check(await reads(page, '.does .cap', T['measure.turned']), 'measure: speaker by speaker');
+      // (how much of the warm line there is in a column of the drawing)
+      const warm = across => page.run(`(() => { const c = document.querySelector('.does canvas'), d = c.getContext('2d').getImageData(Math.round(c.width * ${across}), 0, 1, c.height).data;
+        let n = 0; for (let i = 0; i < d.length; i += 4) n += d[i + 3] > 200 && d[i] > 220 && d[i + 2] > 150 && d[i + 2] < 200; return n; })()`);
+      check(await warm(.2) > 0 && await warm(.8) === 0, `measure: its curves end where it was not heard: ${await warm(.2)}, ${await warm(.8)}`);
+      await press(page, 'measure.bass');
+      await page.shot(join(pictures, '390-measure-result.png'), {whole: true});
+      const bad = await page.run(LAYOUT);
+      check(!bad.length, `measure: nothing is out of its place: ${bad.join('; ')}`);
+      await asks('measure: by ear', [['measuredo', 'with', '']], () => press(page, 'measure.compare'));
+      tells({phase: 'playing', job: 'compare', with: true});
+      await asks('measure: and without it', [['measuredo', 'without', '']], () => press(page, 'measure.with'));
+      await asks('measure: the noise stops', [['measuredo', 'stop', '']], () => press(page, 'measure.hush'));
+      tells({phase: 'result', job: 'place'});
+      await asks('measure: once more with the microphone', [['measuredo', 'check', '']], () => press(page, 'measure.check'));
+      gives(far, '233', {...came, checked: true, wrong: {n: 'FL', db: 8, hz: 63}});
+      tells({});
+      check(await reads(page, '.does .note', text('measure.wrong', {name: T['spk.fl'], db: '8 dB', hz: '63 Hz'})), 'measure: what is heard is not what was worked out, and it says so');
+      gives(far, '233', {...came, checked: true});
+      tells({});
+      check(await reads(page, '.does .note', T['measure.right']), 'measure: or it is');
+      await press(page, 'measure.aim');
+      await asks('measure: another sound', [['measuredo', 'aim', 'flat']], () => press(page, 'measure.aim.flat'));
+      await asks('measure: a curve of one\'s own', [['measuredo', 'own', '20 6 40 6 90 4 250 0 1500 0 10000 -1.8 20000 -3']], () => press(page, 'measure.aim.own'));
+      tells({aim: 'own', own: [20, 6, 40, 6, 90, 4, 250, 0, 1500, 0, 10000, -1.8, 20000, -3]});
+      await asks('measure: moved with a finger', [['measuredo', 'own', '20 6 40 6 90 -2 250 0 1500 0 10000 -1.8 20000 -3']], async () => {
+        await page.until(`[...document.querySelectorAll('.sheet input[type=range]')].filter(e => e.checkVisibility()).length === 3`);
+        await page.run(`(() => { const i = [...document.querySelectorAll('.sheet input[type=range]')].filter(e => e.checkVisibility())[1]; i.value = -2; i.dispatchEvent(new Event('input', {bubbles: true})); i.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+      }, 1200);
+      await asks('measure: it is used', [['measuredo', 'use', '']], () => press(page, 'measure.use'));
+      tells({used: true});
+      check(await reads(page, '.sheet .note', T['measure.used']), 'measure: and it says so');
+      await asks('measure: and undone', [['measuredo', 'undo', '']], () => press(page, 'undo'));
+
+      // with the recorder of the phone
+      await asks('measure: from the start', [['measuredo', 'forget', '']], () => press(page, 'measure.anew'));
+      tells({phase: 'ready', found: false, used: false, microphones: [], microphone: '', places: 0});
+      await page.shot(join(pictures, '390-measure-phone.png'), {whole: true});
+      await asks('measure: the phone asks for the sounds', [['measuredo', 'phone', '']], () => press(page, 'measure.phone.play'));
+      tells({phase: 'playing', job: 'phone', step: 'speaker', n: ''});
+      check(await reads(page, '.sheet .lead', T['measure.phone.now']), 'measure: when to record');
+      const waits = () => page.run(PRESS('measure.phone.give', T['measure.phone.give'], ''));
+      tells({phase: 'ready', job: 'phone'});
+      check(await reads(page, '.phoned h3', T['measure.phone']) && !await waits(), 'measure: stopped before its end, there is no recording to ask for');
+      tells({phase: 'playing', job: 'phone', step: 'speaker', n: 'FL'});
+      tells({phase: 'ready', job: 'phone', waits: true});
+      check(await reads(page, '.sheet .lead', T['measure.phone.after']) && await waits(), 'measure: when it has ended, it asks for the recording');
+      await page.shot(join(pictures, '390-measure-give.png'), {whole: true});
+      await asks('measure: or all of it once more', [['measuredo', 'forget', '']], () => press(page, 'measure.anew'));
+      // a recording of half a second at 44.1 kHz, as a WAV file
+      await page.run(`{ const was = HTMLInputElement.prototype.click; HTMLInputElement.prototype.click = function () { HTMLInputElement.prototype.click = was;
+        const n = 22050, v = new DataView(new ArrayBuffer(44 + 2 * n)), text = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+        text(0, 'RIFF'); v.setUint32(4, 36 + 2 * n, true); text(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 44100, true);
+        v.setUint32(28, 88200, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); text(36, 'data'); v.setUint32(40, 2 * n, true);
+        for (let i = 0; i < n; ++i) v.setInt16(44 + 2 * i, 12000 * Math.sin(i / 7), true);
+        const d = new DataTransfer(); d.items.add(new File([v], 'Recording 1.wav')); this.files = d.files; this.dispatchEvent(new Event('change', {bubbles: true})); }; }`);
+      await asks('measure: what it recorded goes as numbers', [['measurein', 'recorded', '48000', '48000 bytes']], () => press(page, 'measure.phone.give'), 2500);
+      await page.run(`{ const was = HTMLInputElement.prototype.click; HTMLInputElement.prototype.click = function () { HTMLInputElement.prototype.click = was;
+        const d = new DataTransfer(); d.items.add(new File(['no'], 'a.m4a')); this.files = d.files; this.dispatchEvent(new Event('change', {bubbles: true})); }; }`);
+      await press(page, 'measure.phone.give');
+      check(await says(page, 'measure.phone.not') && await waits(), 'measure: one that it cannot open is told, and it asks for another');
+      tells({why: 'notthere'});
+      check(await reads(page, '.sheet .note', T['measure.why.notthere']) && await waits(), 'measure: and so it does with one of something else');
+      await does(far, 'measure: when it closes it says so', o => o.some(q => q[1] === 'leave'), () => page.run(`document.querySelector('.veil:last-of-type [aria-label=${JSON.stringify(T.close)}]').click()`), 700);
+
+      // four minutes at 8 kHz, of which only the last second sounds
+      const long = await page.run(`(async () => { const {heard} = await import('/measure.js'), n = 240 * 8000, v = new DataView(new ArrayBuffer(44 + 2 * n));
+        const text = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+        text(0, 'RIFF'); v.setUint32(4, 36 + 2 * n, true); text(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 8000, true);
+        v.setUint32(28, 16000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); text(36, 'data'); v.setUint32(40, 2 * n, true);
+        for (let i = n - 8000; i < n; ++i) v.setInt16(44 + 2 * i, 12000 * Math.sin(i / 7), true);
+        const s = await heard(new File([v], 'long.wav')), x = new Int16Array(s.bytes.buffer); return [s.bytes.length / 2 / s.rate, Math.max(...x.slice(-24000))]; })()`);
+      check(long[0] === 180 && long[1] > 11000, `measure: of a recording that began long before, its last three minutes: ${long}`);
+
+      // an iPhone, that comes back to a page that has begun again while it recorded
+      const phone = await browser.page();
+      await phone.ask('Page.addScriptToEvaluateOnNewDocument', {source: 'Object.defineProperty(Navigator.prototype, "standalone", {get: () => false})'});
+      await enters(far, phone, 3);
+      await section(phone, 'sound');
+      tells({waits: false, why: ''});
+      await press(phone, 'measure.open');
+      check(await reads(phone, '.phoned li:last-child', T['measure.phone.ios']) && !await phone.run(`document.querySelector('.sheet').innerText.includes(${JSON.stringify(STEPS[3])})`),
+        'measure: on an iPhone, how it gets the recording out of its recorder');
+      await phone.shot(join(pictures, '390-measure-iphone.png'), {whole: true});
+      tells({waits: true});
+      check(await reads(phone, '.sheet .cap', T['measure.phone.ios']) && await phone.run(PRESS('measure.phone.give', T['measure.phone.give'], '')), 'measure: and it still asks for the recording');
+      await phone.shot(join(pictures, '390-measure-iphone-give.png'), {whole: true});
+
+      // at a computer, its own microphone comes first
+      const desk = await enters(far, await browser.page(DESK), 3);
+      await section(desk, 'sound');
+      tells({waits: false, microphones: ['UMIK-1'], microphone: 'UMIK-1'});
+      await press(desk, 'measure.open');
+      await desk.until(PRESS('measure.start', T['measure.start'], ''), 4000);
+      const there = await desk.run(ORDER);
+      check(there[0] === T['measure.microphone'] && there.at(-1) === T['measure.phone'], `measure: at a computer, the microphone of the PC and then the phone: ${there}`);
+      return [page, phone, desk];
+    },
     /** The correction of the room: what is in use, what comes from here, and what is wrong with it, before it is sent and after */
     async room(far, browser) {
       const page = await enters(far, await browser.page(), 3), place = 'LG TV SSCR2';
@@ -2021,9 +3567,9 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await house(far, browser);
       const is = more => far.tell('room', 3, {...told(0).find(p => p[0] === 'room')[2], ...more});
       await section(page, 'sound');
-      check(await reads(page, 'section p', CORRECTION.name) && await page.until(`document.querySelectorAll('main .graph canvas').length === 2`), 'room: the one in use, drawn');
+      check(await reads(page, 'section p', CORRECTION.name) && await page.until(`document.querySelectorAll('main .graph:not(.heard *) canvas').length === 2`), 'room: the one in use, drawn');
       await does(far, 'room: off', [['roomdo', 'off', place]], () => press(page, 'room.on'));
-      const rests = `!!document.querySelectorAll('main .graph canvas')[1].closest('.rests')`;
+      const rests = `!!document.querySelectorAll('main .graph:not(.heard *) canvas')[1].closest('.rests')`;
       check(!await page.run(rests), 'room: until the player says so, it is on');
       is({on: false});
       check(await page.until(rests), 'room: off, its curve rests');
@@ -2150,6 +3696,21 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await section(page, 'pc');
       check(await page.until(`document.querySelector('main h1').textContent === '${T['pc.fine']}'`) && await reads(page, '.odd', T['pc.wifi.weak']), 'pc: it is fine, and what is worth a look');
       check(await reads(page, '.h2r .num', '3 of 6'), 'pc: what it knows of the first steps');
+      // what happened in the last film, once it is over; while one plays it is told with its signal
+      check(!await page.run(`document.querySelector('main.pc').innerText.includes(${JSON.stringify(T['signal.last'])})`), 'pc: a film that plays is not the last one');
+      far.tell('now', 1, {plays: false});
+      gives(far, '142', {plays: false, facts: {}});
+      gives(far, '239', {now: false, title: 'Dune', ago: 7200, played: 9000, lost: 3, lines: [[4350, 'shape', 190, 'The picture changes to 1.90:1', ''], [600, 'lost', 3, 'Pictures lost: 3', 'The menu was over it.']]});
+      check(await reads(page, 'main.pc .row', 'Dune, 2 hours ago', 12000), 'pc: the last film, and when it was');
+      await press(page, 'signal.last');
+      check(await reads(page, '.happened', '1:12:30', 6000) && await reads(page, '.happened h3', T['signal.last']) && await reads(page, '.happened small', 'The menu was over it.') &&
+        await reads(page, '.happened .cap', 'Dune, 2 hours ago'), 'pc: ... with all that happened to it');
+      await page.shot(join(pictures, 'last-film.png'), {whole: true});
+      gives(far, '239', {now: false, title: 'Dune', ago: 7260, played: 9000, lost: 0, lines: []});
+      check(await reads(page, '.happened', T['f.sum.ok'], 6000), 'pc: ... or that nothing did');
+      await page.key('Escape');
+      await house(far, browser);
+      film(far);
       await does(far, 'pc: a report', [['report']], async () => {
         await press(page, 'report.make');
         await press(page, '.sheet .btn.on');
@@ -2166,7 +3727,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await press(page, 'log');
       check(await page.until(`document.querySelectorAll('.log mark').length === 4`), 'pc: the log');
       await page.run(`(() => { const i = document.querySelector('.sheet input'); i.value = 'repository'; i.dispatchEvent(new Event('input')); })()`);
-      check(await page.until(`document.querySelectorAll('.log mark').length === 1`) && await reads(page, '.sheet .cap', 'Taken out before it left the PC: addresses: 1'), 'pc: a word in it, and what was taken out');
+      check(await page.until(`document.querySelectorAll('.log mark').length === 1`) && await reads(page, '.sheet .cap', 'Removed before it left the PC: addresses: 1'), 'pc: a word in it, and what was taken out');
       await page.key('Escape');
       far.kodi('comes 165 question');
       await far.sure();
@@ -2191,11 +3752,30 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await press(page, 'unseen');
       check(await page.until(`document.querySelector('main.unseen h1')?.textContent === '${T.unseen}'`), 'pc: a TV that shows nothing');
       await section(page, 'pc');
-      await does(far, 'pc: Windows, only this once', [['restart', 2]], async () => {
+      await does(far, 'pc: Windows, only this once', [['startin', 'Windows']], async () => {
         await press(page, 'power.all');
+        await press(page, 'pc.into');
         await press(page, 'power.windows');
         await press(page, 'power.windows');
       });
+      // another display of the PC: what it does not show now, and off where it shows something
+      const can = {suspend: true, off: true, restart: true, windows: true}, name = 'Projector (HDMI-A-2)';
+      for (const [shows, ...there] of [[0, 'second.on', 'second.menus'], [1, 'second.menus', 'second.off'], [2, 'second.on', 'second.off']]) {
+        far.tell('can', 2, {...can, second: {name, shows}});
+        await sleep(200);
+        await press(page, 'power.all');
+        await sleep(100);
+        const rows = await page.run(`[...document.querySelectorAll('.sheet .row b')].map(b => b.textContent).filter(s => s.includes('HDMI-A-2'))`);
+        check(JSON.stringify(rows) === JSON.stringify(there.map(key => text(key, {name}))), `pc: another display that shows ${shows}: ${rows}`);
+        await page.key('Escape');
+      }
+      far.tell('can', 2, {...can, second: {name, shows: 0}});
+      await sleep(200);
+      await does(far, 'pc: the menus on another display', [['screensecond', 2]], async () => {
+        await press(page, 'power.all');
+        await press(page, 'second.menus', {name});
+      });
+      far.tell('can', 2, can);
       // what a new version changes: the address that its signed manifest gives, and only one that a page may offer
       await press(page, 'update');
       const link = `(() => { const a = document.querySelector('.sheet a'); return a && [a.textContent, a.href, a.rel, a.target]; })()`, NEWS = 'https://example.org/v3.0.1';
@@ -2249,7 +3829,11 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       const all = await house(far, browser);
       await section(page, 'pc');
       await press(page, 'settings');
-      check(await page.until(`document.querySelectorAll('main .row').length === 9`), 'settings: the parts that Kodi tells');
+      const parts = (n, first) => page.until(`(r => r.length === ${n} && r[0].textContent.startsWith(${JSON.stringify(first)}) && r.at(-1).textContent.startsWith(${
+        JSON.stringify(T['pc.copies'])}))([...document.querySelectorAll('main .row')].filter(r => r.checkVisibility()))`);
+      check(await parts(10, ''), 'settings: the parts that Kodi tells, and under them the copy of all');
+      far.tell('theme', 1, {style: Array(10).fill(0), code: ''});
+      check(await parts(11, T.theme), 'settings: and over them the look, once the TV tells its own');
       await press(page, 'Dolby Vision');
       check(await page.until(`document.querySelectorAll('.set').length === 7 && document.querySelector('main h1').textContent === 'Dolby Vision'`), 'settings: those of one');
       const ID = 'videoscreen.hadesdvhdr10peak', one = () => page.run(`document.querySelector('[data-id="${ID}"]').dataset.changed`);
@@ -2284,14 +3868,86 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await far.sure();
       const until = 14000;
       await does(far, 'settings: one that may leave the screen black', [['settingto', 'videoscreen.hadesdvnative', 'false']], () => press(page, 'Native Dolby Vision output'));
+      // Put the hint immediately before the question even on a slow test host.
+      await page.run(`import('/dom.js').then(m => m.say('TV', 'set.tv.now'))`);
+      check(await page.run(`document.querySelector('#say.on')?.textContent === 'TV'`), 'settings: TV hint before question');
+      const began = performance.now();
       far.kodi(`tell set 3 {"n":3,"trial":{"id":"videoscreen.hadesdvnative","n":"Native Dolby Vision output","until":@IN${until}}}`);
-      check(await page.until(`document.querySelector('.trial')`) && await page.run(`document.querySelector('.trial .num').textContent`) >= '12', 'settings: does it look right?');
+      // Compare with the player's deadline, allowing the next tick if the phone is between two readings.
+      const seconds = async before => {
+        for (const end = Date.now() + 5000; Date.now() < end; await sleep(50)) {
+          const n = await page.run(`(async () => {
+            const {state, clock} = await import('/link.js'), {locale} = await import('/text.js');
+            const left = Math.ceil((state.set?.trial?.until - clock()) / 1000);
+            const shown = document.querySelector('.trial .num')?.textContent;
+            return left > 0 && shown === left.toLocaleString(locale()) ? left : 0;
+          })()`);
+          if (n > 0 && n < before)
+            return n;
+        }
+        return 0;
+      };
+      const first = await seconds(until / 1000 + 1);
+      // Time spent waiting for the page to be drawn counts against the same deadline.
+      const least = Math.max(1, Math.min(12, Math.ceil((until - (performance.now() - began)) / 1000)));
+      check(first >= least, 'settings: does it look right?');
+      check(await page.run(`!document.querySelector('#say.on') && !document.getElementById('say').textContent`),
+        'settings: the phone can answer without the TV hint');
       await page.shot(join(pictures, '390-trial.png'));
       await sleep(1200);
-      check(+await page.run(`document.querySelector('.trial .num').textContent`) <= 13, 'settings: the seconds that are left');
+      check(first > 0 && await seconds(first) > 0, 'settings: the seconds that are left');
+      // A second prompt can arrive before a change of state without a prompt.
+      check(await page.run(`!document.querySelector('.trial .choices')`), 'settings: no guessed values');
+      await page.run(`document.querySelector('.trial').dataset.previousQuestion = '1'`);
+      far.kodi('tell set 3 {"n":3,"trial":{"id":"videoscreen.hadesdvnative","n":"Native Dolby Vision output","previous":"Off","proposed":"On","until":@IN15000}}');
+      check(await page.until(`document.querySelector('.trial:not([data-previous-question])') &&
+        document.querySelectorAll('.trial').length === 1`), 'settings: another try at the same setting');
+      check(await page.run(`[...document.querySelectorAll('.trial dd')].map(d => d.textContent).join('/') === 'Off/On'`),
+        'settings: both values in order');
+      await page.still();
+      check(await page.run(`(() => {
+        const box = document.querySelector('.trial');
+        const reachable = card => {
+          const buttons = card.querySelectorAll('button'), bounds = card.getBoundingClientRect();
+          return card.scrollWidth <= card.clientWidth && buttons.length === 2 && [...buttons].every(b => {
+            const r = b.getBoundingClientRect();
+            return r.width >= 44 && r.height >= 44 && r.top >= Math.max(0, bounds.top) &&
+              r.bottom <= Math.min(document.defaultView.innerHeight, bounds.bottom) && [r.top + 3, r.top + r.height / 2, r.bottom - 3]
+                .every(y => b.contains(document.elementFromPoint(r.left + r.width / 2, y)));
+          });
+        };
+        if (!reachable(box))
+          return false;
+        // Constrain only a copy so the real deadline and focus do not move.
+        const short = box.cloneNode(true);
+        Object.assign(short.style, {maxHeight: '200px', animation: 'none'});
+        short.querySelector('small').textContent = 'Display resolution and refresh rate '.repeat(4);
+        document.body.append(short);
+        try {
+          const text = short.querySelector('.question'), first = short.querySelector('button');
+          if (!text || text.scrollHeight <= text.clientHeight || !reachable(short))
+            return false;
+          const top = first.getBoundingClientRect().top;
+          text.scrollTop = text.scrollHeight;
+          const end = text.querySelector('.choices').getBoundingClientRect().bottom;
+          return text.scrollTop > 0 && end <= text.getBoundingClientRect().bottom + 1 &&
+            first.getBoundingClientRect().top === top && reachable(short);
+        } finally {
+          short.remove();
+        }
+      })()`), 'settings: picture choices in reach');
+      await page.shot(join(pictures, '390-trial-values.png'));
       await does(far, 'settings: yes', [['settingkeep', 1]], () => press(page, 'trial.keep'));
       far.tell('set', 3, {n: 4});
       check(await page.until(`!document.querySelector('.trial')`), 'settings: and it goes');
+      // An error that replaced the hint belongs to a different action.
+      await page.run(`import('/dom.js').then(m => {m.say('TV', 'set.tv.now'); m.say('Unrelated error');})`);
+      far.kodi('tell set 3 {"n":4,"trial":{"id":"safe","until":@IN14000}}');
+      check(await page.until(`document.querySelector('.trial[data-id="safe"]')`) &&
+        await page.run(`document.querySelector('#say.on')?.textContent === 'Unrelated error'`),
+        'settings: keep an unrelated error');
+      far.tell('set', 3, {n: 4});
+      check(await page.until(`!document.querySelector('.trial')`), 'settings: test question is gone');
       // found as somebody would say it
       await press(page, 'find.setting');
       await page.type('shadows');
@@ -2344,7 +4000,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
 
       // the profiles: as many as there may be, with names as long as they may be. All are read whole, and the one in use is seen
       const names40 = Array.from({length: 16}, (_, i) => `${['Films at night, with the corridor lit', 'Dark room', 'Schwarzweißfilmwiedergabeeinstellungen'][i % 3]} ${i}`.slice(0, 40));
-      await house(far, browser, 0, tells => (tells[137].list = names40.map(n => ({...tells[137].list[0], n})), tells));
+      await house(far, browser, 0, tells => (tells[137].active = 15, tells[137].list = names40.map(n => ({...tells[137].list[0], n})), tells));
       far.tell('pic', 3, pic({v: 5, profile: 15, by: 'hand', name: names40[15]}));
       for (const [width, height] of [[1180, 720], [1280, 800], [1920, 1080]]) {
         await page.size(width, height, false, 1);
@@ -2802,15 +4458,27 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         await sleep(120);
         return page.run(`(() => { const t = [...document.querySelectorAll('${where} .tips')].find(t => t.checkVisibility()); return t ? t.querySelector('.tip').textContent : null; })()`);
       };
-      // the curve: from 48 to its width less 16, the scale of the eye from 0.05 to 1000 nits
-      const curve = '.look .graph:not(.bend)', wide = (await place(curve))[2], at = (nits, least = .05, most = 1000) => 48 + (pq(nits) - pq(least)) / (pq(most) - pq(least)) * (wide - 64);
+      const guide = async (where, before, after, across = false) => {
+        const box = await page.run(`(() => {
+          const mark = [...document.querySelectorAll('${where} .tip-line')].find(el => el.checkVisibility());
+          if (!mark) return null;
+          const c = mark.closest('.graph').querySelector('canvas').getBoundingClientRect(), r = mark.getBoundingClientRect();
+          return ${across} ? [r.left - c.left, c.right - r.right, r.height, r.width] : [r.top - c.top, c.bottom - r.bottom, r.width, r.height];
+        })()`);
+        check(box && Math.abs(box[0] - before) <= 1 && Math.abs(box[1] - after) <= 1 && box[2] === 1 && box[3] > 1,
+          `closer: guide stays inside the plot for ${where}: ${box}`);
+      };
+      // the curve: from 48 to its width less 22, the scale of the eye from 0.05 to 1000 nits
+      const curve = '.look .graph:not(.bend)', wide = (await place(curve))[2], at = (nits, least = .05, most = 1000) => 48 + (pq(nits) - pq(least)) / (pq(most) - pq(least)) * (wide - 70);
       const one = await over(curve, at(100)), high = await over(curve, at(700));
-      check(/^In the film: (99|100|101) · On your screen: (99|100|101) nits$/.test(one), `closer: the light under the mouse: ${one}`);
-      check(/^In the film: (69\d|70\d) · On your screen: [4-7]\d\d nits$/.test(high), `closer: and what became of it: ${high}`);
+      check(/^In the film: (99|100|101), Video output: (99|100|101) nits$/.test(one), `closer: the light under the mouse: ${one}`);
+      check(/^In the film: (69\d|70\d), Video output: [4-7]\d\d nits$/.test(high), `closer: and what became of it: ${high}`);
+      await guide(curve, 16, 44);
       check(await over(curve, 10) === null, 'closer: beside the drawing there is nothing to say');
       await page.click(`${curve} .near`);
       const dark = await over(curve, at(1, .005, 10));
-      check(/^In the film: (0\.9\d*|1(\.0\d*)?) · On your screen: (0\.9\d*|1(\.0\d*)?) nits$/.test(dark), `closer: by the black, one nit is where it is: ${dark}`);
+      check(/^In the film: (0\.9\d*|1(\.0\d*)?), Video output: (0\.9\d*|1(\.0\d*)?) nits$/.test(dark), `closer: by the black, one nit is where it is: ${dark}`);
+      await guide(curve, 16, 44);
       await page.shot(join(pictures, '1440-closer.png'));
       await page.click(`${curve} .near`);
       await page.ask('Input.dispatchMouseEvent', {type: 'mouseMoved', x: 5, y: 5});
@@ -2820,12 +4488,29 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         await sleep(300);
         const said = await over(`.view.${view}`, .5);
         check(said && /\d/.test(said), `closer: ${view}: ${said}`);
+        if (view === 'light')
+          await guide('.view.light', 8, 30);
+        else
+          await guide('.view.wave', 60, 12, true);
       }
       await press(page, 'meter.film');
       await page.until(`document.querySelector('.past-says')?.textContent`, 5000);
       await over('.view.film', .3);
-      check(await page.until(`/^2\\d:\\d\\d · .*nits/.test(document.querySelector('.past-says')?.textContent)`, 3000), `closer: a moment of the film: ${await page.text('.past-says')}`);
+      check(await page.until(`/^2\\d:\\d\\d, .*nits/.test(document.querySelector('.past-says')?.textContent)`, 3000), `closer: a moment of the film: ${await page.text('.past-says')}`);
+      // ... what the film declares behind it, also where nobody has seen it yet; and in its place what happened, each in its colour
+      const inks = () => page.run(`(() => { const c = document.querySelector('.view.film canvas'), d = c.getContext('2d').getImageData(Math.floor(c.width * .7), 0, Math.floor(c.width * .28), c.height).data;
+        const whole = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, count = (from, k) => { let n = 0; for (let i = 0; i < from.length; i += 4) n += from[i] === k[0] && from[i + 1] === k[1] && from[i + 2] === k[2]; return n; };
+        return [count(d, [45, 50, 61]), count(d, [67, 74, 90]), count(whole, [127, 166, 238])]; })()`);
+      check((await inks()).every(n => n > 20), `closer: the light that the film declares, and where it changes shape: ${await inks()}`);
+      const broad = await page.run(`document.querySelector('.view.film canvas').clientWidth`), moment = s => (60 + (broad - 72) * s / 7548) / broad;
+      await over('.view.film', moment(2400));
+      check(await reads(page, '.past-says', 'Pictures lost: 2', 3000), `closer: what happened at that moment: ${await page.text('.past-says')}`);
+      await over('.view.film', moment(3000));
+      check(await reads(page, '.past-says', 'The picture changes to 1.90:1', 3000), `closer: ... and that the film did it: ${await page.text('.past-says')}`);
+      check(await reads(page, '.cap', T['past.said']) && await reads(page, '.cap', T['past.shapes']), 'closer: what each thing in it is');
       await page.shot(join(pictures, '1440-past.png'));
+      gives(far, '239', {now: true, title: 'Dune', ago: 0, played: 4680, lost: 0, lines: []});
+      check(await page.until(`!document.querySelector('.cap:not([hidden])')?.closest('main')?.innerText.includes(${JSON.stringify(T['past.shapes'])})`, 9000), 'closer: and nothing is said of marks that are not there');
       // each kind of HDR, and which one goes out
       gives(far, '142', {...all[142], formats: [['dv.std', true, ''], ['dv.ll', true, 'std'], ['hdr10plus', false, ''], ['hdr10', true, ''], ['hlg', true, '']]});
       await press(page, 'look');
@@ -2872,10 +4557,19 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
           await section(page, id, '*');
           if (sub)
             await press(page, sub);
+          // (the rooms of the speakers that are in sight start once, when their shading is ready; the others leave the GPU, four
+          // seconds after they went out of sight: one can begin in sight, before what goes over it has come)
+          if (id === 'sound') {
+            const RIGHT = `[...document.querySelectorAll('.hall')].every(h => { const r = h.getBoundingClientRect();
+              return (h.dataset.as === 'room') === (h.checkVisibility() && r.bottom > -60 && r.top < innerHeight + 60); })`;
+            await page.until(RIGHT, 20000);
+            await sleep(4500);
+            check(await page.until(RIGHT, 20000), `quiet: ${size.width || 390}, the rooms that are in sight, and no other`);
+          }
           await sleep(2500);
           const touched = await page.run(`new Promise(done => {
             const all = new Map(), look = new MutationObserver(some => some.forEach(m => {
-              const what = m.type + ' ' + (m.attributeName || '') + ' ' + (m.target.className || m.target.nodeName || m.target.data);
+              const what = m.type + ' ' + (m.attributeName || '') + ' ' + (m.target.className || m.target.nodeName || m.target.data) + (m.attributeName === 'data-as' ? ' ' + m.target.dataset.as + ' at ' + Math.round(m.target.getBoundingClientRect().top) : '');
               // (of a film in pause, the hour at which it ends goes on: it is said once a minute)
               if (m.type !== 'childList' || !/ends at/.test(m.target.textContent))
                 all.set(what, (all.get(what) || 0) + 1);
@@ -2917,8 +4611,15 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       gives(far, '170', goes());
       await section(page, 'picture');
       await press(page, 'projector');
-      check(await reads(page, '.facts dd', '1,284 h') && await reads(page, '.facts dd', '4K, 23.98 Hz, 4:2:2, 12 bits, BT.2020, HDR10') && await reads(page, '.facts dd', T['beam.same']),
-        'projector: how it is, and what it receives');
+      check(await reads(page, '.facts dd', '1,284 h') && await reads(page, '.facts dd', '4K, 23.98 Hz, 4:2:2, 12 bits, BT.2020, HDR10') &&
+        await reads(page, '.facts dd', '4K, 23.98 Hz, HDR10, 12 bits'), 'projector: both readings when only the projector names the colors');
+      change({in: {...beam.in, colorimetry: ''}, out: {...beam.out, depthkind: 'link', space: '422'}});
+      check(await reads(page, '.facts dd', T['beam.same'], 5000), 'projector: all reported fields match');
+      change({out: {...beam.out, signal: 'dv', state: 'ready', depthkind: 'dv', transport: 'lowlatency', depth: '8'}});
+      check(await reads(page, '.facts dd', 'Dolby Vision, Low-Latency, YCbCr 4:2:2, 12 bits', 5000),
+        'projector: a timing match alone does not confirm Dolby Vision');
+      change({});
+      check(await reads(page, '.facts dd', '4K, 23.98 Hz, HDR10, 12 bits', 5000), 'projector: output changes without an input update');
       check(await page.run(`[...document.querySelectorAll('.cards h3')].filter(h => h.checkVisibility()).length`) === 5, 'projector: its cards');
       check(!await page.run(`document.querySelector('.cards').innerText.includes('Low latency')`), 'projector: what is for few is not in sight');
       const by3d = `[...document.querySelectorAll('[data-id="videoscreen.hadesprojectorstereo"]')].some(e => e.checkVisibility())`;
@@ -2932,8 +4633,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       });
       // (what is asked for is in sight at once, and goes back if the projector does not take it, which is said)
       check(await page.run(`document.querySelector('.cards .seg [aria-pressed=true]').textContent`) === 'High', 'projector: what is asked for is in sight');
-      change({last: {n: 1, ok: false, text: 'The projector did not take it.', item: 'light'}});
-      check(await page.until(`document.querySelector('#say.on')?.textContent === 'The projector did not take it.'`) &&
+      change({last: {n: 1, ok: false, text: 'The projector did not accept the change.', item: 'light'}});
+      check(await page.until(`document.querySelector('#say.on')?.textContent === 'The projector did not accept the change.'`) &&
         await page.until(`document.querySelector('.cards .seg [aria-pressed=true]').textContent === 'Mid'`), 'projector: and what it does not take is said, and is not there');
       await does(far, 'projector: a picture mode', [['projectorset', 'mode', '03']], async () => {
         await press(page, 'Picture mode');
@@ -3008,6 +4709,76 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await later(far, 200); // (what was asked for until then)
       check(!await page.run(`[...document.querySelectorAll('main .row')].some(r => r.checkVisibility() && r.textContent.startsWith(${JSON.stringify(T.projector)}))`), 'projector: with none it is not in Picture');
       check((await later(far, 1500)).every(o => o[0] !== 'projector'), 'projector: closed, nothing is asked of it');
+      return [page];
+    },
+
+    /** The television's own controls: what it has, what is on trial and stays or goes back, what it does not take, and its power */
+    async television(far, browser) {
+      const page = await enters(far, await browser.page(), 3);
+      film(far);
+      const all = await house(far, browser), tv = all[220];
+      let n = 0;
+      const change = more => gives(far, '220', {...tv, ...more}), next = () => ({n: ++n}), has = (id, v, t) => tv.items.map(i => i.id === id ? {...i, v, ...t && {t}} : i);
+      const cards = () => page.run(`[...document.querySelectorAll('.cards h3')].filter(h => h.checkVisibility()).map(h => h.textContent).join()`);
+      const line = name => `[...document.querySelectorAll('.cards .sl')].find(s => s.innerText.startsWith('${name}')).querySelector('input')`;
+      gives(far, '221', {n: 1});
+      gives(far, '222', {n: 2});
+      await section(page, 'picture');
+      await press(page, 'tv.title');
+      check(await reads(page, '.facts dd', 'LG OLED65C5') && await reads(page, '.facts dd', 'HDMI 2') && await page.until(`document.querySelectorAll('.cards .set').length === 10`),
+        'television: what it is, what it shows, and what goes with each kind of film');
+      check(await cards() === [T['tv.picture'], T.volume, T['tv.kinds'], T['tv.power']].join(), `television: its cards: ${await cards()}`);
+      check(!await page.run(`[...document.querySelectorAll('.note')].some(e => e.checkVisibility())`), 'television: nothing on trial, and nothing wrong');
+      // what is changed is on trial, and the player says how long
+      await does(far, 'television: its light', [['tvset', 'backlight', '60']], () => page.run(`(() => { const i = ${line('Panel brightness')}; i.value = 60; i.dispatchEvent(new Event('input', {bubbles: true})); })()`));
+      check(await page.run(`${line('Panel brightness')}.value`) === '60', 'television: what is asked for is in sight before it answers');
+      change({items: has('backlight', 60), trial: {left: 12, of: [['backlight', 'Dolby Vision']]}, last: {n: 1, text: ''}});
+      check(await reads(page, '.note', text('tv.trial', {n: 12}), 5000), 'television: it says when it goes back');
+      change({items: has('backlight', 60), trial: {left: 7, of: [['backlight', 'Dolby Vision']]}, last: {n: 1, text: ''}});
+      check(await reads(page, '.note', text('tv.trial', {n: 7}), 5000), 'television: and the seconds are those of the player');
+      await does(far, 'television: it stays', [['tvdo', 'keep']], () => press(page, 'tv.keep'));
+      await does(far, 'television: or with each film', [['tvdo', 'films']], () => press(page, 'tv.films'));
+      await does(far, 'television: or goes back', [['tvdo', 'back']], () => press(page, 'tv.back'));
+      change({last: {n: 2, text: ''}});
+      check(await page.until(`${line('Panel brightness')}.value === '100' && ![...document.querySelectorAll('.note')].some(e => e.checkVisibility())`, 5000), 'television: and then it is as it was');
+      // what it does not take is said, and is not there
+      gives(far, '221', {n: 3});
+      await does(far, 'television: a picture mode', [['tvset', 'mode', 'game']], async () => {
+        await press(page, tv.items[0].n);
+        await page.run(`[...document.querySelectorAll('.cards [role=radio]')].find(r => r.innerText.trim() === 'Game').click()`);
+      });
+      check(await reads(page, '.cards .row .v', 'Game'), 'television: the mode that is asked for is in sight');
+      change({last: {n: 3, text: 'The television did not take it.'}});
+      check(await page.until(`document.querySelector('#say.on')?.textContent === 'The television did not take it.'`, 5000) && await reads(page, '.cards .row .v', 'Cinema'),
+        'television: and what it does not take is said, and is not there');
+      gives(far, '221', {n: 4});
+      await does(far, 'television: without sound', [['tvset', 'mute', 'on']], () => press(page, tv.items.at(-1).n));
+      change({last: {n: 4, text: ''}});
+      await does(far, 'television: with the films and with the PC', [['settingto', 'videoscreen.hadestvpoweron', 'true']], () => press(page, 'tv.with.on'));
+      await does(far, 'television: turned off, asked twice', [['tvdo', 'off']], async () => {
+        await touch(page, 'tv.off');
+        check((await later(far, 200)).every(o => o[0] !== 'tvdo'), 'television: off, not with one press');
+        await press(page, 'tv.off');
+      });
+      // it shows something else, its picture needs its code, it is off, it does not answer, and none
+      change({ours: false, here: true, state: 'Showing something else now', items: tv.items.slice(-2)});
+      check(await page.until(`![...document.querySelectorAll('.cards h3')].some(h => h.checkVisibility() && h.textContent === ${JSON.stringify(T['tv.picture'])})`, 5000),
+        'television: with something else on it, its picture is left alone');
+      await does(far, 'television: back to the PC', [['tvdo', 'here']], () => press(page, 'tv.here'));
+      change({code: true, items: tv.items.slice(-2), facts: [['Panel brightness', '100']]});
+      check(await reads(page, '.note', T['tv.code'], 5000) && await reads(page, '.facts dt', 'Panel brightness'), 'television: what it says and cannot be changed, and why');
+      change({state: 'Off', off: false, on: true, ours: false, items: []});
+      check(await page.until(`[...document.querySelectorAll('.cards h3')].filter(h => h.checkVisibility()).length === 2`, 5000), 'television: off, only what it can do');
+      await does(far, 'television: and on again', [['tvdo', 'on']], () => press(page, 'tv.on'));
+      change({state: 'Not responding', problem: true, off: false, on: true, ours: false, items: []});
+      check(await reads(page, '.note', 'Not responding', 5000), 'television: one that says nothing');
+      far.kodi('comes 220 nothing');
+      check(await reads(page, '.note', T['tv.none'], 5000), 'television: and none');
+      await page.key('Escape');
+      far.tell('television', 3, {});
+      await later(far, 200);
+      check(!await page.run(`[...document.querySelectorAll('main .row')].some(r => r.checkVisibility() && r.textContent.startsWith(${JSON.stringify(T['tv.title'])}))`), 'television: with none it is not in Picture');
+      check((await later(far, 1500)).every(o => o[0] !== 'television'), 'television: closed, nothing is asked of it');
       return [page];
     },
 
@@ -3162,7 +4933,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       check(!await page.run(`!!document.querySelector('.veil')`), 'meter: and nothing opens by itself where the TV only says so');
       await press(page, 'meter');
       check(await shows('offer', name), 'meter: the same first screen as the TV');
-      await does(far, 'meter: what there was before, with nothing on the TV', [['meterdo', '0.undo.0', '']], () => press(page, 'Put back what there was'));
+      await does(far, 'meter: what there was before, with nothing on the TV', [['meterdo', '0.undo.0', '']], () => press(page, 'Restore previous (SDR)'));
       check(await says(page, 'meter.undone'), 'meter: and it says that it is so');
       await does(far, 'meter: it begins from here', [['meterdo', '0.next.0', '']], () => press(page, 'Start'));
       // each screen of the TV is here, and what is pressed goes with the number of that screen
@@ -3171,7 +4942,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await does(far, 'meter: no', [['meterdo', `${sheet.film.n}.back.0`, '']], () => press(page, 'No'));
       on(4, 'codes');
       check(await shows('codes') && await page.until(`document.querySelector('.meter a.far')?.getAttribute('href') === ${JSON.stringify(all[200].codes.from)}`), 'meter: where the file of the codes is, for a PC with no internet');
-      check(await page.run(`(a => a.target === '_blank' && /noreferrer/.test(a.rel))(document.querySelector('.meter a.far'))`) && !page.network?.length, 'meter: a link that somebody presses, and nothing else');
+      check(await page.run(`(a => a.target === '_blank' && a.relList.contains('noreferrer') && a.relList.contains('noopener'))(document.querySelector('.meter a.far'))`),
+        'meter: a link that somebody presses');
       await page.shot(join(pictures, '390-meter-codes-en_gb.png'));
       await does(far, 'meter: that file, whole', o => same(o.at(-1), ['metergive', 'codes', '', '3000000 bytes']) && o.slice(0, -1).every(q => q[0] === 'upload'), async () => {
         await chooses(page, 'meter.codes.give', 'argyll.tar.xz', 3000000);
@@ -3204,11 +4976,17 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await chooses(page, 'meter.file', 'photo.ccss', 3000);
       check(await says(page, 'meter.file.not'), 'meter: what is no correction is not taken, and it says so');
       on(9, 'signal');
-      check(await shows('signal', undefined) !== undefined && await page.run(`[...document.querySelectorAll('.meter .row')].find(r => r.textContent.startsWith('HDR')).disabled`), 'meter: what cannot be now is seen, with why, and is not pressed');
+      // This sheet has no introductory paragraph. Its explanation is attached to the unavailable choice.
+      const hdr = sheet.signal.choices.find(c => c.d === 'pick.1');
+      check(hdr?.can === false && !!hdr.h && await title('signal') && await page.until(`[...document.querySelectorAll('.meter button.row')].some(r => {
+        const why = r.querySelector('small');
+        return r.checkVisibility() && r.disabled && r.querySelector('b')?.textContent === ${JSON.stringify(hdr.n)} &&
+          why?.checkVisibility() && why.textContent === ${JSON.stringify(hdr.h)};
+      })`, 3000), 'meter: what cannot be now is seen, with why, and is not pressed');
       on(10, 'amount');
       await does(far, 'meter: an advanced value goes to its next one', [['meterdo', `${sheet.amount.n}.colours.240`, '']], async () => {
         await title('amount');
-        await press(page, 'Colours that are measured');
+        await press(page, 'Number of colours');
       });
       on(11, 'measuring');
       check(await page.until(`document.querySelector('.meter progress')?.value === 36`), 'meter: how much of it is done');
@@ -3217,7 +4995,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       on(12, 'result');
       check(await title('result') && await reads(page, '.meter .row', '16.8 → 0.6') && await reads(page, '.meter .row', '142 → 129 cd/m²'), 'meter: before and after, in numbers');
       await page.shot(join(pictures, '390-meter-result-en_gb.png'), {whole: true});
-      await does(far, 'meter: half and half on the TV', [['meterdo', `${sheet.result.n}.compare.0`, '']], () => press(page, 'See it, half and half'));
+      await does(far, 'meter: half and half on the TV', [['meterdo', `${sheet.result.n}.compare.0`, '']], () => press(page, 'Compare half and half'));
       on(13, 'kept');
       await title('kept');
       gives(far, '204', 'LibreELEC Hades: a report\n');
@@ -3252,6 +5030,9 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       await does(far, 'meter: a correction let go here', o => same(o.at(-1), ['metergive', 'correction', 'My TV.ccmx', '4 bytes']), () => drop('My TV.ccmx', 'CCMX'), 900);
       check(await title('offer'), 'meter: and its panel opens');
       await does(far, 'meter: one that is too large is not even sent', [], () => drop('huge.ccss', 'CCSS', 300000), 600);
+      // Network.requestWillBeSent includes failed requests. Keep watching after the link disappears.
+      check(page.files.some(f => f.startsWith(URL_)) && page.files.every(f => !/^https?:/i.test(f) || f.startsWith(URL_)),
+        'meter: the page only uses the player to show the guide');
       return [page];
     },
     /** ... as it is seen: on a phone and on a computer, in the two languages */
@@ -3322,6 +5103,35 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
 
   // [the scenario, the file, what is there once, what is put, what has to fail]
   const MUTANTS = {
+  // Live TV in the search
+  'findtv-bar-of-the-next': ['findtv', 'library.js', `tv?.to > tv?.from && !tv.next ?`, `tv?.to > tv?.from ?`, /what comes next, with its hour/],
+  'findtv-bar-from-the-end': ['findtv', 'library.js', `(Date.now() / 1000 - tv.from)`, `(tv.to - Date.now() / 1000)`, /how much of it has gone by/],
+  'findtv-no-hour': ['findtv', 'library.js', `[tv.next && hour(tv.from * 1000), tv.t]`, `[tv.t]`, /what comes next, with its hour/],
+  'findtv-no-number': ['findtv', 'library.js', `...one.tv?.n ? [`, `...false ? [`, /the channel, its number/],
+  'findtv-no-code': ['findtv', 'library.js', `=== 'done' && !what.dir && !what.tv?.lock`, `=== 'done' && !what.dir`, /the code is written on the TV/],
+  'findtv-after-a-channel': ['findtv', 'library.js', `!one.dir && !one.tv && (guest`, `!one.dir && (guest`, /nothing comes after a channel/],
+  'findtv-no-hours': ['findtv', 'library.js', `[tv.t, tv.to && `, `[tv.t, false && `, /from when to when/],
+  'findtv-no-plot': ['findtv', 'library.js', `told.plot || tv?.plot || ''`, `told.plot || ''`, /from when to when/],
+  'findtv-any-genre': ['findtv', 'library.js', `if (one.who || one.as)`, `if (one.who)`, /a genre says of what it is/],
+  'findtv-no-day': ['findtv', 'library.js', `[rec.t, day(rec.from), rec.c]`, `[rec.t, rec.c]`, /a recording/],
+  'findtv-close-together': ['findtv', 'page.css', `.card.tv small{white-space:pre;`, `.card.tv small{white-space:nowrap;`, /stands apart/],
+    'tip-one-before': ['undertip', 'now.js', `m[0] * 1000 <= ms);`, `m[0] * 1000 < ms - 60000);`, /tip: (with its name|the chapter|at the)/],
+    'tip-no-number': ['undertip', 'now.js', `|| t('chapter.n', {n: n + 1}) : '';`, `: '';`, /tip: a chapter that has no name/],
+    'tip-off-the-screen': ['undertip', 'now.js', `clamp(part * wide, half, wide - half)`, `part * wide`, /tip: (a long name|at the)/],
+    'tip-at-once': ['undertip', 'now.js', `RESTS_MS = 250`, `RESTS_MS = 0`, /tip: (beside a cut, without a stop|at first)/],
+    'tip-never': ['undertip', 'now.js', `NEAR_PX = 12`, `NEAR_PX = -1`, /tip: a stop beside a cut is that cut/],
+    'tip-from-afar': ['undertip', 'now.js', `NEAR_PX = 12`, `NEAR_PX = 40`, /tip: far from a cut/],
+    'tip-lets-go': ['undertip', 'now.js', `LEAVES_PX = 8`, `LEAVES_PX = -1`, /tip: (a finger is never still|a stop beside)/],
+    'tip-holds': ['undertip', 'now.js', `LEAVES_PX = 8`, `LEAVES_PX = 60`, /tip: after going on/],
+    'tip-falls-again': ['undertip', 'now.js', ` || near[0] === been)`, `)`, /tip: after going on/],
+    'live-has-an-end': ['livetv', 'link.js', `ends: !!live.begins`, `ends: true`, /live: and no end/],
+    'live-as-a-film': ['livetv', 'link.js', `return live ? {`, `return false ? {`, /live: when it began/],
+    'live-from-the-start': ['livetv', 'now.js', `hms(Math.max(0, ms - from))`, `hms(ms)`, /live: the first part is gone/],
+    'live-from-nothing': ['livetv', 'now.js', `const ms = Math.max(0, where);`, `const ms = where;`, /live: before the player had it/],
+    'live-in-minutes': ['livetv', 'now.js', `return begins ? hour(begins * 1000 + ms - from) : hms(`, `return hms(`, /live: the hour under the finger/],
+    'chapter-no-row': ['chapterrows', 'act.js', `row === undefined ? seconds : seconds + '/' + row`, `seconds`, /chapters: current row/],
+    'chapter-no-offset': ['chapterrows', 'act.js', `pattern ? Math.ceil(at) + 1`, `pattern ? Math.ceil(at)`, /chapters: one second into a pattern/],
+    'chapter-old-pair': ['chapterrows', 'act.js', `row === undefined ? seconds : seconds + '/' + row`, `seconds + '/' + row`, /chapters: no row token/],
     'bar-at-the-bottom': ['lying', 'page.css', `inset-block:0;inset-inline:0 auto;width:var(--nav);`, `inset-inline:0;`, /the sections are not at the side|something is over it/],
     'under-the-camera': ['lying', 'page.css', `padding-inline-start:calc(var(--side) + 5px);background`, `background`, /clear of the camera/],
     'top-stays': ['lying', 'page.css', `.head{position:absolute;inset-inline-start:var(--nav)`, `.head{inset-inline-start:var(--nav)`, /what is at the top goes with it/],
@@ -3352,6 +5162,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'next-unsaid': ['proposes', 'library.js', `busy: t(op === 'next' ? 'lib.enough' : 'no.busy')`, `busy: ''`, /proposes: too many/],
     'one-press-off': ['film', 'tracks.js', `const ask = (name, text, yes, op, n) => () => sure(name, text, yes, async () => {`,
       `const ask = (name, text, yes, op, n) => () => (async f => f())(async () => {`, /not with one press/],
+    'second-only-the-same': ['pc', 'tracks.js', `run: both(shows)`, `run: both(Math.min(shows, 1))`, /the menus on another display/],
+    'track-unknown': ['film', 'tracks.js', `one.g && one.g !== 'und' && one.l`, `one.l`, /no track is called unknown/],
     'windows-for-all': ['film', 'tracks.js', `admin && can.windows`, `can.windows`, /what only an administrator may/],
     'lips-by-tenths': ['sound', 'tracks.js', `by = which === 'audio' ? 5 : 100`, `by = 100`, /lips, five thousandths/],
     'original-stays': ['picture', 'look.js', `node.classList.remove('held');\n    order('original', 0);`, `node.classList.remove('held');`,
@@ -3368,21 +5180,42 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       `    ((a, b, c, f) => f())(0, 0, 0, `, /there is a button: phone\.out\.yes/],
     'line-always': ['pc', 'homes.js', `const text = one.secret && line(one, one.may[0]);`, `const text = line(one, one.may[0]);`, /pc: a key that was made before/],
     'any-house': ['pc', 'homes.js', `return near ?`, `return host ?`, /(evil\.example\.org|8\.8\.8\.8) is not one of the house/],
+    'happened-as-a-fault': ['signal', 'signal.js', `kind === 'shape' ? 'row shape' : 'row'`, `'row'`, /of another colour/],
+    'happened-all-at-once': ['signal', 'signal.js', `const FEW = 8;`, `const FEW = 99;`, /begins with the last ones/],
+    'happened-now-is-last': ['pc', 'pc.js', `film?.now === false && lastFilm(film)`, `film && lastFilm(film)`, /is not the last one/],
+    'past-not-declared': ['closer', 'meters.js', `if (light?.peak && here())`, `if (false)`, /the light that the film declares/],
+    'past-marks-unsaid': ['closer', 'meters.js', `hover !== null && marks.find(`, `null && marks.find(`, /what happened at that moment/],
+    'signal-old-playback': ['signal', 'signal.js', ` || (answer.playback !== undefined && answer.playback !== (state.now?.playback || ''))`,
+      ``, /signal: a late reply cannot restore/],
+    'rule-stale-move': ['picture', 'rules.js', `const came = await rowAction(told, op, n);`,
+      `await rowAction(told, op, n); const came = 'done';`, /picture: a rejected move keeps/],
     'whose-fault': ['signal', 'signal.js', `whose: whose(reason || (c === 'hdr10plus_not_sent' ? arg : ''))`, `whose: whose(reason && 'nodv')`, /signal: (frl|settings) is/],
     'comes-unsaid': ['settings', 'setting.js', `const changed = !same(told.v, told.d);`, `const changed = false;`, /one that is not as it comes/],
+    'trial-stale-hint': ['settings', 'trial.js', `dismissNotice('set.tv.now');`, ``, /without the TV hint/],
+    'trial-lost-error': ['settings', 'dom.js', `!key || topic !== key`, `!key`, /keep an unrelated error/],
+    'trial-old-question': ['settings', 'trial.js', ` && node.dataset.until === String(trial.until)`, ``, /another try at the same setting/],
+    'trial-same-value': ['settings', 'trial.js', `item('from.try', proposed)`, `item('from.try', previous)`, /both values in order/],
     'trial-by-page': ['settings', 'trial.js', `state.set?.trial || mine).until`, `state.set?.trial || mine).until + 60000`, /the seconds that are left/],
+    'trial-frozen': ['settings', 'trial.js', `text: s.toLocaleString(locale())`, `text: (9).toLocaleString(locale())`, /the seconds that are left/],
+    'meter-no-help': ['meter', 'meter.js', `name: c.n, help: c.h, value: c.v`, `name: c.n, help: c.can ? c.h : '', value: c.v`, /what cannot be now is seen/],
     'trial-stays': ['settings', 'trial.js', `node?.remove();\n    return node = null;`, `return node;`, /settings: and it goes$/],
     'keys-lost': ['tuning', 'page.js', `e.key.toLowerCase() === 'k'`, `e.key.toLowerCase() === 'q'`, /tuning: Ctrl and K/],
     'painted-again': ['quiet', 'dom.js', `if (node.textContent !== value)`, `if (true)`, /quiet: /],
-    'asks-for-nothing': ['quiet', 'meters.js', `if (state.now?.s === 'none') {\n      length = 0;`, `if (false) {\n      length = 0;`, /nothing on: asked for/],
+    'asks-for-nothing': ['quiet', 'meters.js', `if (!mine || !graph.node.clientWidth)`, `if (!graph.node.clientWidth)`, /nothing on: asked for/],
     'lens-unasked': ['projector', 'projector.js', `on && plays()`, `on && false`, /the lens, not with one press/],
     'lens-goes-on': ['projector', 'projector.js', `node.addEventListener(end, () => on = false);`, `node.addEventListener(end, () => {});`, /none once it is let go/],
     'beam-off-at-once': ['projector', 'projector.js', `now.power === 'on'\n    ? question(`, `now.power === 'never'\n    ? question(`, /off, not with one press/],
     'beam-refused-stays': ['projector', 'projector.js', `[came.last.item]`, `[]`, /is said, and is not there/],
     'beam-changed-unsaid': ['projector', 'projector.js', `out.push(rate(here));`, ``, /what gets there is not what goes out/],
     'beam-3d-to-all': ['projector', 'projector.js', `!advanced.on() || !others.some(i => i.id === 'stereo')`, `!advanced.on()`, /has no such order/],
+    'tv-off-at-once': ['television', 'tv.js', `() => question(askOff, t('tv.off.sure'), t('tv.off'), () => press('off'))`, `() => press('off')`, /off, not with one press/],
+    'tv-seconds-lost': ['television', 'tv.js', `{n: now.trial.left}`, `{n: 12}`, /the seconds are those of the player/],
+    'tv-refused-unsaid': ['television', 'tv.js', `if (mine.n === now.last.n && now.last.text)`, `if (false)`, /is said, and is not there/],
+    'tv-asked-unseen': ['television', 'tv.js', `const mine = asked.get(i.id)?.value;`, `const mine = undefined;`, /the mode that is asked for is in sight/],
+    'tv-none-in-picture': ['television', 'picture.js', `hide(tv.node, !state.television?.name);`, ``, /with none it is not in Picture/],
+    'tv-asked-for-ever': ['television', 'tv.js', `every(400, cards, async`, `every(400, document.body, async`, /closed, nothing is asked of it/],
     'rule-3d-unsent': ['picture', 'rules.js', `e: +seen.get()}`, `e: p?.v?.e || 0}`, /a line for what is shown in 3D/],
-    'rule-3d-in-size': ['picture', 'rules.js', `.filter(word => !/^[23]D$/.test(word))`, ``, /its size, and apart/],
+    'rule-3d-in-size': ['picture', 'rules.js', `[23]D$/, ''`, `[23]D$/, '$&'`, /its size, and apart/],
     'beam-all-in-sight': ['projector', 'projector.js', `advanced.on() ? others : []`, `others`, /what is for few/],
     'lut-half-stays': ['calibration', 'halves.js', `if (!half?.isConnected ||`, `if (!half ||`, /closed, nothing is asked of it/],
     'lut-half-once': ['calibration', 'halves.js', `beat = setTimeout(pulse, 3000);`, ``, /for as long as it is asked for/],
@@ -3395,7 +5228,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'lut-clips-unsaid': ['calibration', 'calibration.js', `> 1.0005)`, `> 9)`, /goes over white says so/],
     'off-eq-as-on': ['sound', 'sound.js', `{class: told?.on ? null : 'rests'}`, `{class: null}`, /off, its curve rests/],
     'off-room-as-on': ['room', 'room.js', `{class: r?.on ? null : 'rests'}`, `{class: null}`, /off, its curve rests/],
-    'off-speakers-as-on': ['speakers', 'speakers.js', `class: now().on ? null : 'rests'`, `class: null`, /off, how each one is rests/],
+    'off-speakers-as-on': ['speakers', 'speakers.js', `now().on ? 'place' : 'place rests'`, `'place'`, /off, how each one is rests/],
     'speaker-each-step': ['speakers', 'speakers.js', `    since = now;\n    return same;`, `    since = now;\n    return false;`, /a level under a finger is one change/],
     'speaker-all-one': ['speakers', 'speakers.js', `    since = -Infinity;\n    held = true;`, `    held = true;`, /and the next finger, another/],
     'speaker-of-no-place': ['speakers', 'speakers.js', '`${value} ${+goes} ${now().place || \'\'}`', '`${value} ${+goes} `', /how far/],
@@ -3406,6 +5239,49 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'speaker-goes-on': ['speakers', 'speakers.js', `my === turn && node.isConnected`, `node.isConnected`, /until somebody stops them/],
     'room-large-sent': ['room', 'room.js', `const MOST = 64 << 20`, `const MOST = 128 << 20`, /and how large it may be/],
     'room-long-sent': ['room', 'room.js', `points > SECONDS * one.rate ? {why: 'long'} : `, ``, /what cannot be is not sent|each one says why/],
+    'heard-unseen': ['heard', 'heard.js', `if (still() || !plays() || !inSight(node))`, `if (still() || !plays())`, /out of sight, it is not/],
+    'heard-not-held': ['heard', 'heard.js', `if (still() || !plays() || !inSight(node))`, `if (!plays() || !inSight(node))`, /held, it stays/],
+    'heard-falls-at-once': ['heard', 'heard.js', `passed > 0 && passed < 1 ?`, `false ?`, /goes down little by little/],
+    'heard-other-side': ['roomhand', 'roomview.js', `Math.sign(x) * .95 : x,`, `Math.sign(x) * .95 : -x,`, /the plan, in front, at the sides and behind/],
+    'heard-both-one': ['heard', 'heard.js', `two && !is.headphones ? top(brought, of) : NONE`, `NONE`, /the track and what is heard of it/],
+    'heard-why-unsaid': ['heard', 'heard.js', `set(todo, {text: what});`, `set(todo, {text: ''});`, /what cannot be read says so, and what to do/],
+    'heard-all-small': ['heard', 'heard.js', `const MOST_BARS = 12;`, `const MOST_BARS = 99;`, /twenty-four, by their part of the room/],
+    'light-than-unseen': ['analyser', 'light.js', `? sides(next.than) : null;`, `? null : null;`, /the light, the wave and the colours that it had/],
+    'compared-in-part': ['analyser', 'meters.js', `whole: () => frozen && !still && now?.state === 'on',`, `whole: () => frozen && now?.state === 'on',`, /the light, the wave and the colours that it had/],
+    'heard-two-as-one': ['heard', 'views.js', `other: eyes.other`, `other: () => null`, /beside what it was/],
+    'room-other-number': ['roomnumbers', 'room3d.js', `1.074 : 0.93)`, `1.074 : 0.94)`, /its numbers are those of the TV/],
+    'room-other-place': ['roomnumbers', 'roomview.js', `TFL: [-.46, -.22,`, `TFL: [-.46, -.2,`, /its numbers are those of the TV/],
+    'room-too-often': ['roomhand', 'roomview.js', `if (now < due - 4)`, `if (false)`, /thirty times a second at most/],
+    'room-never-rests': ['roomhand', 'roomview.js', `if (heard || goes || dirty || screenMoves || now - shown < 400) {`, `if (true) {`, /silent and still, nothing is drawn/],
+    'room-keeps-its-light': ['roomhand', 'roomview.js', `if (light1 !== INK.light)`, `if (false)`, /that of the look, when it changes/],
+    'room-screen-of-long-ago': ['roomhand', 'roomview.js', `PATIENCE_MS = 3000`, `PATIENCE_MS = 1e9`, /its screen goes out/],
+    'room-keeps-the-gpu': ['roomhand', 'roomview.js', `} else if (room && now - seen > REST_MS)`, `} else if (false)`, /lets go of the GPU/],
+    'room-moves-anyhow': ['roomhand', 'roomview.js', `broken || calm.matches`, `broken`, /it stays one while it sounds/],
+    'room-names-over': ['roomclear', 'room3d.js', `=> order.filter(j => j !== i && got[j] &&`, `=> order.filter(j => j !== i && got[j] && false &&`, /nothing over anything/],
+    'room-names-on-speakers': ['roomclear', 'room3d.js', `      if (near < AIR)\n        continue;\n`, ``, /nothing over anything/],
+    'room-names-on-things': ['roomclear', 'room3d.js', `      if (things.some(one => between(one, at, sizes[i], AIR) < AIR))\n        continue;\n`, ``, /nothing over anything/],
+    'room-line-over-a-name': ['roomclear', 'room3d.js', `const crosses = (i, a, j, b) => a.id >= WAYS && `, `const crosses = (i, a, j, b) => false && `, /nothing over anything/],
+    'room-card-bright': ['speakers', 'page.css', `.hub,.hall,.place){color:var(--paper)`, `.hub,.hall){color:var(--paper)`, /over the room in a page that is light too/],
+    'room-names-gone': ['roomclear', 'roomview.js', `if (goes || moved1 || turning || !names.done)`, `if (goes || moved1 || !names.done)`, /nothing over anything/],
+    'room-speakers-over': ['roomclear', 'roomview.js', `? aside(all) : null`, `? null : null`, /nothing over anything/],
+    'room-marks-over': ['roomclear', 'roomview.js', `const out = Math.max(...own) + HAND`, `const out = HAND`, /nothing over anything/],
+    'room-on-the-sofa': ['roomclear', 'room3d.js', `Math.max(Math.min(...by), 0.3)`, `0.3`, /nothing over anything|while a finger moves one/],
+    'room-name-wanders': ['roomnumbers', 'room3d.js', `        cost -= 1.6;\n`, `        cost -= 0;\n`, /its numbers are those of the TV/],
+    'room-name-late': ['roomnumbers', 'room3d.js', `        cost -= 2.4;\n`, `        cost -= 0;\n`, /its numbers are those of the TV/],
+    'room-name-on-the-ring': ['roomnumbers', 'room3d.js', `AIR = 3, RING = 24;`, `AIR = 3, RING = 0;`, /its numbers are those of the TV/],
+    'room-other-finger': ['roomhand', 'roomview.js', `choose(under(from))`, `choose(null)`, /the one under the finger is chosen/],
+    'speaker-drag-many': ['speakers', 'roomview.js', `drag.goes = true;`, `drag.goes = false;`, /taken nearer with a finger, one change/],
+    'measured-p3-always': ['measuredfile', 'light.js', `cinema < 1 ?`, `cinema < 0 ?`, /measured: of its colours: 12.4/],
+    'measured-bright-always': ['measuredfile', 'light.js', `now.past?.[2] >= 1 ?`, `now.past?.[2] >= 0 ?`, /as good as none/],
+    'measured-formula': ['measuredfile', 'report.js', `/^[=+\\-@\\t\\r]/.test(v)`, `false`, /never a formula/],
+    'measured-title-anyhow': ['measuredfile', 'report.js', `[written(name, about, rows)]`, `[written(plain(state.now?.title), about, rows)]`, /where it is taken out/],
+    'measured-unseen': ['measuredfile', 'report.js', `...about.filter(one => one.words).map(one => el(`, `...[].map(one => el(`, /and what is said of all of it/],
+    'measured-second-off': ['measuredfile', 'report.js', `[s - sound.from]`, `[s - sound.from + 1]`, /with nothing in it that was not seen/],
+    'heard-peak-of-now': ['heard', 'heard.js', `is.peak ?? Math.max(`, `Math.max(`, /heard: -0.4 dB/],
+    'heard-cut-always': ['heard', 'heard.js', `is.cut > 0 &&`, `is.cut >= 0 &&`, /nor of samples cut/],
+    'heard-offered-anyhow': ['heard', 'heard.js', `const can = typeof is.voices === 'number';`, `const can = true;`, /and offers nothing/],
+    'heard-unsaid': ['heard', 'heard.js', `done(await order('voices'));`, `await order('voices');`, /another output by now/],
+    'heard-room-of-nothing': ['heard', 'heard.js', `class: names.length ? 'heard' : 'heard bare'`, `class: 'heard'`, /no empty room/],
     'room-half-sent': ['room', 'room.js', `    if (missing.length)\n      return {missing};\n`, ``, /nothing goes while something is missing/],
     'room-two-of-one': ['room', 'room.js', `disabled: taken(n)`, `disabled: false`, /a speaker has one/],
     'room-other-speakers': ['room', 'room.js', `SL: 0x200`, `SL: 0x800`, /the text that it wrote/],
@@ -3415,6 +5291,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'room-out-at-once': ['room', 'room.js', `question(sure, t('room.out.sure'), t('room.out.yes'), () => ask('out'))`, `ask('out')`, /removed, not with one press/],
     'meter-any-screen': ['meter', 'meter.js', '`${now.n}.${one.d}`', '`0.${one.d}`', /meter: no|meter: one of them/],
     'meter-late-shouts': ['meter', 'meter.js', `lost: 'lost'};`, `lost: 'lost', nothing: 'no.level'};`, /comes late is no error/],
+    'one-kind-named': ['library', 'library.js', `kinds.size > 1 && el('h3'`, `el('h3'`, /no name for a kind that is alone/],
+    'kinds-mixed': ['library', 'library.js', `kinds.set(one.g, [...kinds.get(one.g)`, `kinds.set('', [...kinds.get('')`, /the name of each kind/],
     'meter-closes-tv': ['meter', 'meter.js', `if (!state.meter?.sheet && one.d === 'back.0')`, `if (false)`, /closed on the page alone/],
     'meter-opens-always': ['meter', 'plugged.js', `now && !open && !covered()`, `now && !covered()`, /does not come back by itself/],
     'meter-out-at-once': ['meter', 'meter.js', `question(ask, t('lut.out.sure'), t('lut.out'), async () => {`, `(async run => run())(async () => {`, /not with one press/],
@@ -3467,7 +5345,9 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'fit-place-always': ['fit', 'fit.js', `hide(where, !v.shape);`, ``, /nothing is asked for that does nothing/],
     'fit-in-the-middle': ['fit', 'fit.js', `at === 1 ? 0 : at === 2 ? out : out / 2`, `out / 2`, /what the TV does/],
     'fit-menus-wide': ['fit', 'fit.js', `put4(menus, inside);`, `put4(menus, part);`, /keep their proportions/],
-    'display-at-once': ['display', 'display.js', `sure(t('hand.all.back'), t(kind === 'sdr' ? 'hand.all.sdr' : 'hand.all.hdr'), t('hand.back'), () => put(kind, ''))`, `put(kind, '')`, /it is asked/],
+    'display-at-once': ['display', 'display.js', `sure(t('hand.all.back'), t(target === 'sdr' ? 'hand.all.sdr' : 'hand.all.hdr'), t('hand.back'), () => put(target, ''))`, `put(target, '')`, /it is asked/],
+    'display-reset-other': ['display', 'display.js', `() => put(target, '')`, `() => put(kind, '')`, /reset the range that was asked about/],
+    'display-write-other': ['display', 'display.js', `run: v => put(target, String(+v.toFixed(told.dec)))`, `run: v => put(kind + '.' + name, String(+v.toFixed(told.dec)))`, /send to the range that was moved/],
     'grey-again': ['display', 'display.js', `asked = -1;`, ``, /does not go there again/],
     'grey-all-colours': ['display', 'display.js', `hide(high, grey === 2);`, ``, /with those of the dark/],
     'greys-any-file': ['display', 'display.js', `one.curve && !one.points && !one.bad`, `!one.bad`, /only a curve/],
@@ -3479,9 +5359,36 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'numbers-dark': ['handnumbers', 'shape.js', `Math.min(5, peak / 20)`, `peak / 20`, /does not take is not sent/],
     'numbers-white': ['handnumbers', 'shape.js', `most <= knee ? most`, `true ? most`, /the light of a place/],
     'numbers-comma': ['handnumbers', 'shape.js', `.replace(/,$/, '').replace(',', '.')`, `.replace(/,$/, '')`, /however it is written/],
-    'measured-one-side': ['analyser', 'meters.js', `film?.[id] >= 0 && !now.tvmaps ?`, `film?.[id] >= 1e9 ?`, /in the film, and on the screen/],
-    'measured-tv-made-up': ['analyser', 'light.js', `if (now.tvmaps)\n    return t('light.tv');`, ``, /a TV that fits the film itself/],
+    'measured-one-side': ['analyser', 'meters.js', `film?.[id] >= 0 && !now.tvmaps ?`, `film?.[id] >= 1e9 ?`, /in the film and at the output/],
+    'measured-tv-made-up': ['analyser', 'light.js', `if (now.tvmaps)\n    return t('light.tv');`, ``, /a display that maps the film/],
     'measured-all-asked': ['analyser', 'live.js', `return !!win && at.width > 0 && at.bottom > -60 && at.top < win.innerHeight + 60;`, `return !!win;`, /only what is in sight/],
+    // (the head of the headphones, and the room with a microphone)
+    'ears-name-lost': ['ears', 'ears.js', `['head', file.name.normalize('NFC')]`, `['head', '']`, /a file of this phone goes as it is/],
+    'ears-other-side': ['ears', 'ears.js', `side < 180 ? 'right' : 'left'`, `side < 180 ? 'left' : 'right'`, /goes to the right/],
+    'ears-ours-lost': ['ears', 'ears.js', `length: e.ours || 0`, `length: 0`, /those of real people/],
+    'ears-size-lost': ['ears', 'ears.js', `!i || e.now === String(i)`, `!i`, /for who has it/],
+    'ears-size-stays': ['ears', 'ears.js', `!i || e.now === String(i)`, `true`, /those of real people/],
+    'earsfind-light-lost': ['earsfind', 'ears.js', `spot(guide.side, guide.up)`, `where(at)`, /where it should be heard/],
+    'earsfind-wrong-one': ['earsfind', 'ears.js', `tell('say', state.ears.guide.hears)`, `tell('say', 0)`, /the one that is heard/],
+    'earsfind-all-shown': ['earsfind', 'ears.js', `hide(one, !!e.guide)`, `hide(one, false)`, /nothing else to press/],
+    'earsfind-same-twice': ['earsfind', 'ears.js', `same ? [had] : [[`, `[[`, /there it was/],
+    'earsfind-made-up': ['earsfind', 'ears.js', `!g.none && t('ears.find.found')`, `t('ears.find.found')`, /nothing comes from the answers/],
+    'earsfind-goes-on': ['earsfind', 'ears.js', `state.ears?.at >= 0 || state.ears?.guide`, `state.ears?.at >= 0`, /closing it leaves it/],
+    'ears-flat-unsaid': ['ears', 'ears.js', `!h.up && t('ears.flat')`, `''`, /with what it lacks/],
+    'measure-never-drawn': ['measure', 'measure.js', `told = came;\n          paint();`, `told = came;`, /its curves, and its bass/],
+    'measure-none-is-zero': ['measure', 'measure.js', `if (v !== null)`, `if (i < (curve?.length ?? 0))`, /end where it was not heard/],
+    'measure-file-stays': ['measure', 'measure.js', `await order('measurein', ['curve', ''])`, `await send('measurein', new Uint8Array(), ['curve', ''])`, /without a name and without anything/],
+    'measure-nobody-here': ['measure', 'measure.js', `setInterval(() => order('measuredo', ['here', '']), HERE_MS)`, `0`, /goes on saying so/],
+    'measure-wrong-unsaid': ['measure', 'measure.js', `says,\n  told.wrong && note(`, `says,\n  false && note(`, /is not what was worked out/],
+    'measure-any-rate': ['measure', 'measure.js', `['recorded', String(sound.rate)]`, `['recorded', '44100']`, /goes as numbers/],
+    'measure-long-from-its-start': ['measure', 'measure.js', `.subarray(-LONGEST * RATE)`, `.subarray(0, LONGEST * RATE)`, /its last three minutes/],
+    'measure-phone-last': ['measure', 'measure.js', `hand ? [phone, none, wired]`, `hand ? [none, wired, phone]`, /in the hand, this phone comes first/],
+    'measure-phone-folded': ['measure', 'measure.js', `const hand = !computer()`, `const hand = false`, /in the hand, this phone comes first/],
+    'measure-hand-at-a-desk': ['measure', 'measure.js', `const hand = !computer()`, `const hand = true`, /at a computer, the microphone of the PC/],
+    'measure-iphone-as-any': ['measure', 'measure.js', `apple ? t('measure.phone.ios')`, `false ? t('measure.phone.ios')`, /on an iPhone, how it gets/],
+    'measure-asks-too-soon': ['measure', 'measure.js', `(m.waits || sending`, `(m.job === 'phone' || sending`, /stopped before its end/],
+    'measure-forgets-the-phone': ['measure', 'measure.js', `(m.waits || sending`, `(sending`, /asks for the recording/],
+    'measure-own-point': ['measure', 'measure.js', `[90, bass]`, `[100, bass]`, /a curve of one's own/],
     // (what a finger asks for, on a line that is cut, slow or just back)
     'only-when-there': ['finger', 'link.js', `    return Promise.resolve('lost');\n  if (!ready)\n    hurry();`, `    return Promise.resolve('lost');\n  if (!ready)\n    return Promise.resolve('lost');`, /the first touch after coming back/],
     'long-after': ['finger', 'link.js', `const HOLD_MS = 4000;`, `const HOLD_MS = 40000;`, /cut for six seconds|nothing of before arrives/],
@@ -3493,7 +5400,11 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'volume-fights': ['finger', 'act.js', `step && Math.sign(step) !== goal.way`, `false`, /another hand on the volume ends it/],
     'clock-that-sleeps': ['finger', 'link.js', `Date.now() - skew;\n\n`, `performance.timeOrigin + performance.now() - skew;\n\n`, /after it slept/],
     // (a film that opens, the library, and Back)
-    'opens-to-nothing': ['opening', 'library.js', `opens(title(one), pictures.get(\`art\${one.id}\`));\n      shell`, `shell`, /what was chosen, and that it is opening/],
+    'opens-to-nothing': ['opening', 'library.js', `opens(title(what), pictures.get(\`art\${what.id}\`));\n      shell`, `shell`, /what was chosen, and that it is opening/],
+    'series-on-the-tv': ['series', 'library.js', `if (one.in)\n    inside(`, `if (false)\n    inside(`, /the episodes of the season to go on with/],
+    'season-stays': ['series', 'library.js', `return paint(came.items);`, `return;`, /another season|its episodes/],
+    'no-way-back': ['series', 'library.js', `[...way, one]`, `[one]`, /there is a button: lib.back|a film of it, and back twice/],
+    'plays-the-series': ['series', 'library.js', `put('play', first)`, `put('play')`, /the one to go on with/],
     'rows-anew': ['opening', 'library.js', `const one = shelves.get(key) ||`, `const one =`, /the rows stay where a finger left them/],
     'cut-is-none': ['opening', 'library.js', `if (!Array.isArray(came)) {`, `if (false) {`, /a search that was cut/],
     'back-out': ['opening', 'dom.js', `if (top && !history.state?.over)`, `if (false)`, /Back closes it, and the page stays/],
@@ -3507,6 +5418,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'same-size': ['flows', 'live.js', `    change(-1);`, `    fit.count = 0;`, /flows: one with 60 ms/],
     'asks-by-clock': ['flows', 'live.js', `    told.drop();\n    if (told.image`, `    told.drop();\n    await wait(400);\n    if (told.image`, /as many as the player has/],
     // (what is read on the graphs, the kinds of HDR, and the log)
+    'guide-over-axis': ['closer', 'kit.js', 'Math.max(0, b.b - b.t)', 'Math.max(0, b.b - b.t + 28)', /guide stays inside the plot/],
+    'guide-over-level': ['closer', 'kit.js', 'Math.max(0, b.r - b.l)', 'Math.max(0, b.r - b.l + 12)', /guide stays inside the plot/],
     'light-of-x': ['closer', 'meters.js', `const light = place.nitsX(x);`, `const light = x;`, /the light under the mouse/],
     'near-the-same': ['closer', 'meters.js', `const least = black ? NEAR.least : .05`, `const least = .05`, /by the black, one nit/],
     'format-any': ['closer', 'signal.js', `std: 'formats.std'`, `std: 'formats.off'`, /what the screen takes/],
@@ -3529,16 +5442,22 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'numbers-below-as-some': ['analysernumbers', 'measured.js', `if (below > 0 && few(ways.slice(below)))`, `if (false)`, /what became of the light/],
     'light-line-of-nothing': ['analyser', 'light.js', `v ? goes(places, i / LINES) : null`, `goes(places, i / LINES)`, /and for no other/],
     'light-one-alone': ['analyser', 'light.js', `now.curve?.length && now.curve`, `now.curve?.length > 1 && now.curve`, /one light alone has its line/],
-    'rests-hole': ['picture', 'meters.js', `last === film() ? 'last' : url ? 'cover' : null`, `null`, /at rest, what there was last/],
+    'signal-for-sound': ['picture', 'tracks.js', `order('signalagain')`, `order('soundagain')`, /the signal again, for a screen/],
+    'rests-hole': ['picture', 'meters.js', `same ? 'last' : url ? 'cover' : null`, `null`, /at rest, what there was last/],
     'rests-mute': ['picture', 'meters.js', `hide(halt, !goes || reason !== 'screen.stop');`, `hide(halt, true);`, /at rest, what there was last/],
-    'other-film': ['picture', 'meters.js', `last === film() ? 'last' : url`, `last ? 'last' : url`, /of another film, its cover/],
+    'other-film': ['picture', 'meters.js', `same ? 'last' : url`, `last ? 'last' : url`, /of another film, its cover/],
+    'recent-same-title': ['scopeopens', 'live.js', 'const id = currentFilm();', 'const id = state.now?.title;', /recent: same title opened again/],
+    'recent-before-seek': ['scopeopens', 'measured.js', 'if (!hasPictures && (seconds < before', 'if (false && (seconds < before', /recent: backward seek/],
     'last-rests-too': ['analyser', 'light.js', `const rests = (next.state === 'stop' || next.late) && next.last;`, `const rests = false;`, /with those of before/],
     'last-old-left': ['analyser', 'light.js', `const rests = (next.state === 'stop' || next.late) && next.last;`, `const rests = next.state === 'stop';`, /nothing old is left/],
     'last-one-unseen': ['analyser', 'light.js', `if (run.length > 1)`, `if (true)`, /one that was read alone/],
     'light-parts-turned': ['analyser', 'light.js', `t(NAMES[i])`, `t(NAMES[2 - i])`, /the parts of the light/],
-    'light-beyond-any': ['analyser', 'light.js', `now.out.peak > 1.05 * now.limit`, `true`, /within what the TV reaches/],
-    'light-beyond-unsaid': ['analyser', 'light.js', `if (is?.what === 'same' && now.limit > 0`, `if (false`, /over what the TV reaches/],
+    'light-beyond-any': ['analyser', 'light.js', `now.out.peak > 1.05 * now.limit`, `true`, /below the HDR warning threshold/],
+    'light-beyond-unsaid': ['analyser', 'light.js', `if (is?.what === 'same' && hdrReference(now)`, `if (false`, /above the HDR warning threshold/],
     'light-only-unsaid': ['analyser', 'light.js', `if (!now.in && !isAsItIs(now))\n    return t('light.only');`, ``, /one side alone, and it is said/],
+    'reference-tv': ['analysernumbers', 'meters.js', `!now.tvmaps && now.out?.t === 'PQ'`, `now.out?.t === 'PQ'`, /use an advertised HDR peak only/],
+    'curve-assumed': ['analysernumbers', 'meters.js', `now.direct ? t('curve.same') : t('curve.missing')`, `t('curve.same')`, /identify missing curves/],
+    'output-key-on-film': ['analyser', 'light.js', `hide(names.children[1], !shown);`, `hide(names.children[1], false);`, /one measured series, one key/],
     'numbers-reach': ['analysernumbers', 'measured.js', `clock - this.#since > REST_MS`, `true`, /the scale goes up at once/],
     'numbers-dim-as-any': ['analysernumbers', 'measured.js', `i ? most <= n : most < DIM`, `most <= n`, /the scale of each scene/],
     'numbers-no-dim': ['analysernumbers', 'measured.js', `const LEVELS = [10, 100,`, `const LEVELS = [100, 100,`, /the scale of each scene/],
@@ -3549,5 +5468,7 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'notes-any': ['pc', 'pc.js', `new URL(link).protocol === 'https:'`, `true`, /what changes in a version, from (http|javascript):/],
     'missing-unsaid': ['missing', 'start.js', `if (say) {`, `if (false) {`, /twice, and it says what it is/],
   };
-  return {SCENARIOS, MUTANTS, house, section};
+  // (what the scenarios of page_phone.mjs use of these)
+  const tools = {T, text, house, section, gives, press, click, reads, says, slide, chooses, later};
+  return {SCENARIOS, MUTANTS, house, section, tools};
 }

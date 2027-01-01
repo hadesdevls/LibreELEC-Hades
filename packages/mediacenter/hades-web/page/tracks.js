@@ -6,31 +6,44 @@
 import {el, set, fill, button, sheet, shut, say, hide} from './dom.js';
 import {state, watch, level, order, expect, send, clock} from './link.js';
 import {why} from './act.js';
-import {radio, radios, row, stepper, sure, cap, num, signed, pickFile} from './kit.js';
+import {radio, radios, row, stepper, sure, cap, num, signed, pickFile, list as listed} from './kit.js';
 import {hour, plays} from './now.js';
 import {t, locale} from './text.js';
 
-/** The language of a track in the language of this page, or as the player calls it */
-export function tongue(one) {
+/** The language of a track in the language of this page, or as the player calls it; nothing where the track says none */
+function tongue(one) {
   let name = '';
   try {
     if (one.g && one.g !== 'und')
       name = new Intl.DisplayNames([locale()], {type: 'language', fallback: 'none'}).of(one.g) || '';
   } catch { /* (not one that a browser knows) */ }
-  name ||= one.l || t('track.unknown');
-  return name[0].toLocaleUpperCase(locale()) + name.slice(1);
+  name ||= one.g && one.g !== 'und' && one.l || '';
+  return name && name[0].toLocaleUpperCase(locale()) + name.slice(1);
 }
 const FLAGS = () => ({forced: t('track.forced'), deaf: t('track.deaf'), blind: t('track.blind'), original: t('track.original')});
 const CHANNELS = {1: '1.0', 2: '2.0', 6: '5.1', 7: '6.1', 8: '7.1'};
 /** What it is, without saying twice what its own name says already: "TrueHD Atmos", 7.1, "Commentary", for the deaf */
-export function about(one) {
+function about(one) {
   const kind = one.c?.replace('ATMOS', 'Atmos'), wide = one.ch && (CHANNELS[one.ch] || num(one.ch));
   const has = (where, what) => what && what.toLowerCase().split(/[\s/]+/).every(word => (where || '').toLowerCase().includes(word));
   const said = what => has(one.n, what) || (what === wide && has(kind, what));
   return [...said(kind) ? [one.n, !said(wide) && wide] : [kind, !said(wide) && wide, one.n], ...(one.f || []).map(f => FLAGS()[f]), one.ext
     && t('track.file')]
-    .filter(Boolean).join(' · ');
+    .filter(Boolean).join(', ');
 }
+
+/** What a track is called, and what else there is to say of it: by its language; by its own name where it says none; and
+ *  without either by its number among all of them, or by what it is if it is the only one */
+export function called(one, all, kind) {
+  const spoken = tongue(one), name = spoken || one.n, help = about(spoken ? one : {...one, n: ''});
+  return name ? {name, help} : all.length > 1 ? {name: `${t(kind)} ${num(all.indexOf(one) + 1)}`, help}
+    : {name: help || t('track.unknown'), help: ''};
+}
+/** The same, for a row that has its own name: called() is its value */
+export const calledNow = (one, kind) => {
+  const {name, help} = called(one, state.tracks[kind === 'track.audio' ? 'audio' : 'subs'], kind);
+  return {value: name, help};
+};
 
 export const audioNow = () => state.tracks?.audio?.[state.tracks.a];
 export const subtitleNow = () => state.tracks?.s >= 0 ? state.tracks.subs?.[state.tracks.s] : null;
@@ -63,12 +76,19 @@ const track = (op, name, n) => () => expect('tracks', {...state.tracks, [name]: 
 /** Which one is marked, where they are: to make them again would take the focus from who uses the keyboard, or hears the page */
 const marked = (list, n) => list.forEach((one, i) => set(one, {'aria-checked': String(i === n)}));
 
+/** For a receiver that stays silent: its sound closed and opened again, while the film waits */
+export const again = () => row({icon: 'restart', name: t('sound.again'), help: t('sound.again.why'), go: false, run: async () =>
+  say(await order('soundagain') === 'done' ? t('sound.again.now') : t('no.busy'))}).node;
+/** For a screen that stays black, or shows what it should not: the signal goes off and on again */
+export const signalAgain = () => row({icon: 'restart', name: t('signal.again'), help: t('signal.again.why'), go: false, run: async () =>
+  say(await order('signalagain') === 'done' ? t('done') : t('no.busy'))}).node;
+
 export function audio(shell) {
   let list = [];
   live(t('track.audio'), () => [state.tracks?.audio], () => {
     const {audio: all = [], a} = state.tracks || {};
-    list = all.map((one, i) => radio({name: tongue(one), help: about(one), on: i === a, run: track('audio', 'a', i)}));
-    return [radios(t('track.audio'), list),
+    list = all.map((one, i) => radio({...called(one, all, 'track.audio'), on: i === a, run: track('audio', 'a', i)}));
+    return [radios(t('track.audio'), list), shell?.section() !== 'sound' && el('div', {class: 'group'}, again()),
       level() >= 3 && shell && button({name: t('sound.more'), class: 'link', run: () => {
         shut();
         shell.open('sound');
@@ -120,7 +140,7 @@ export function subtitles(shell) {
   live(t('track.subs'), () => [state.tracks?.subs, level()], () => {
     const {subs: all = [], s = -1} = state.tracks || {};
     list = [radio({name: t('subs.off'), on: s < 0, run: track('subtitle', 's', -1)}),
-      ...all.map((one, i) => radio({name: tongue(one), help: about(one), on: i === s, run: track('subtitle', 's', i)}))];
+      ...all.map((one, i) => radio({...called(one, all, 'track.subs'), on: i === s, run: track('subtitle', 's', i)}))];
     return [radios(t('track.subs'), list),
     el('div', {class: 'acts'}, button({name: t('subs.search'), icon: 'search', class: 'btn', run: () => search(shell)}),
       level() >= 3 && button({name: t('subs.own'), icon: 'send', class: 'btn', run: () => pickFile('.srt,.ass,.ssa,.vtt', 2 << 20, addSubtitle)}),
@@ -150,7 +170,7 @@ function search(shell) {
       : found.length ? t('subs.found', {n: found.length}) : t('subs.nothing')}),
     el('div', {class: 'group', hidden: !found.length}, ...found.map((one, i) => row({name: one.n || one.l, value: '', go: false,
       icon: fresh.taking === i ? 'timer' : 'subs',
-      help: [one.l, one.by, one.sync && t('subs.sync'), one.deaf && t('track.deaf')].filter(Boolean).join(' · '), run: async () => {
+      help: [one.l, one.by, one.sync && t('subs.sync'), one.deaf && t('track.deaf')].filter(Boolean).join(', '), run: async () => {
         const comes = taken(s.n, i), came = await order('subtitletake', i);
         if (came !== 'done')
           return comes.stop(), came === 'nothing' ? say(t('subs.not')) : said(came);
@@ -217,18 +237,42 @@ export function sleep() {
   ].filter(Boolean))]);
 }
 
+/** Another system of the PC, for this once. One that nobody has allowed yet at the PC is asked about at the TV (WebCopies.cpp) */
+const into = ([name, allowed]) => {
+  const says = name === 'Windows' ? t('power.windows') : t('pc.into.one', {name}), go = async () => {
+    const came = await order('startin', name);
+    if (came === 'question')
+      shut();
+    say(t({done: 'power.done', question: 'ask.tv', level: 'no.level', busy: 'no.busy'}[came] || 'power.no'));
+  };
+  return row({icon: name === 'Windows' ? 'window' : 'pc', name: says, help: allowed ? t('power.windows.why') : t('pc.into.first'),
+    run: allowed ? () => sure(says, t('power.stops'), says, go) : go}).node;
+};
+
 export function power() {
   const can = state.can || {}, admin = level() >= 4;
   const ask = (name, text, yes, op, n) => () => sure(name, text, yes, async () => {
     const came = await order(op, n);
     say(came === 'done' ? t('power.done') : came === 'level' ? t('no.level') : t('power.no'));
   });
-  sheet(t('power'), [el('div', {class: 'group'},
+  const two = can.second, both = shows => async () => {
+    const came = await order('screensecond', shows);
+    if (came === 'done')
+      shut();
+    else
+      say(came === 'level' ? t('no.level') : t('power.no'));
+  };
+  // (what the other display does not show now, and off where it shows something)
+  const showing = [['second.on', 'second.why', 1], ['second.menus', 'second.menus.why', 2], ['second.off', '', 0]];
+  sheet(t('power'), [two && level() >= 3 && el('div', {class: 'group'}, ...showing.filter(s => s[2] !== two.shows).map(([name, why, shows]) =>
+    row({icon: 'screen', name: t(name, {name: two.name}), help: why && t(why), run: both(shows)}).node)), el('div', {class: 'group'},
     can.suspend && row({icon: 'moon', name: t('power.suspend'), help: t('power.suspend.why'),
       run: ask(t('power.suspend'), t('power.stops'), t('power.suspend'), 'rest', 1)}).node,
     can.off && row({icon: 'power', name: t('power.off'), run: ask(t('power.off'), t('power.stops'), t('power.off'), 'rest', 2)}).node,
     admin && can.restart && row({icon: 'restart', name: t('power.restart'),
       run: ask(t('power.restart'), t('power.stops'), t('power.restart'), 'restart', 1)}).node,
-    admin && can.windows && row({icon: 'window', name: t('power.windows'), help: t('power.windows.why'),
-      run: ask(t('power.windows'), t('power.stops'), t('power.windows'), 'restart', 2)}).node), cap(t('power.on'))]);
+    admin && can.into?.length === 1 && into(can.into[0]),
+    admin && can.into?.length > 1 && row({icon: 'window', name: t('pc.into'), help: listed(can.into.map(one => one[0])), run: () =>
+      sheet(t('pc.into'), [el('div', {class: 'group'}, ...can.into.map(into)), cap(t('pc.into.why'))])}).node),
+  cap(t('power.on'))]);
 }
