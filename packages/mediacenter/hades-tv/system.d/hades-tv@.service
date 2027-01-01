@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# What talks to a television of the home (sources/hades-tv.c): one for each connection to hades-tv.socket. It ends with it.
+#
+# What a device of the network says is what whoever made it, or whoever is in its place, wanted to say. What can be reached
+# from here if one takes the program over: the files of the image (read only), the player's connection, which takes a few
+# words from it, and the home network, which that device is in already. Not the Internet nor what only this PC reaches of
+# itself (127.0.0.0/8): IPAddressAllow= has neither. Not the player's files (/storage), where the keys of the televisions
+# are, other processes, or any device either. LibreELEC builds systemd without seccomp, so SystemCallFilter= and
+# RestrictAddressFamilies= would do nothing: the program applies a filter of its own before it reads the first byte of the
+# network. From then on it cannot open a file nor start a program.
+
+[Unit]
+Description=The television of the home
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/hades-tv/hades-tv
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+User=hadestv
+Group=hadestv
+UMask=0077
+# (it keeps nothing: there is nothing to end well)
+KillSignal=SIGKILL
+TimeoutStopSec=5s
+
+# no privileges, no other users
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SecureBits=noroot-locked
+PrivateUsers=yes
+RemoveIPC=yes
+KeyringMode=private
+
+# no other processes and no devices; and of the network, the home (home() of hades-near) and the two questions to all,
+# SSDP's and that of mDNS
+PrivatePIDs=yes
+IPAddressDeny=any
+IPAddressAllow=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 239.255.255.250/32 224.0.0.251/32
+DevicePolicy=closed
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectHostname=yes
+
+# files: the image read only, nothing of the player's, and nowhere to write
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/storage:ro /flash:ro /var:ro /run:ro /media:ro /tmp:ro
+InaccessiblePaths=-/sys/firmware -/dev/shm -/dev/mqueue
+NoExecPaths=/
+ExecPaths=/usr
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+
+# it takes nothing from the video
+MemoryMax=32M
+MemorySwapMax=0
+# (one is the program: systemd needs the others to start it with processes of its own, PrivatePIDs=)
+TasksMax=4
+LimitNOFILE=32
+LimitCORE=0
+OOMScoreAdjust=800
+Nice=5
+CPUQuota=25%
+# (it stays while a film whose picture it changed plays; without anybody to talk to, it ends by itself)
+RuntimeMaxSec=24h
