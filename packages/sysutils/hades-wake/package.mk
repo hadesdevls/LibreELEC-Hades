@@ -2,7 +2,7 @@
 # Copyright (C) 2026-present Hades
 
 PKG_NAME="hades-wake"
-PKG_VERSION="2"
+PKG_VERSION="3"
 PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE=""
 PKG_URL=""
@@ -13,5 +13,12 @@ PKG_TOOLCHAIN="manual"
 makeinstall_target() {
   mkdir -p ${INSTALL}/usr/lib/hades-wake
   cp ${PKG_DIR}/scripts/wake.sh ${INSTALL}/usr/lib/hades-wake
-  chmod 0755 ${INSTALL}/usr/lib/hades-wake/wake.sh
+  # whether the PC comes back from its sleeps, and the sleep without the driver of USB4 where it did not (sleep.d,
+  # system.d)
+  cp ${PKG_DIR}/scripts/sleep-return.sh ${INSTALL}/usr/lib/hades-wake
+  chmod 0755 ${INSTALL}/usr/lib/hades-wake/*.sh
+}
+
+post_install() {
+  enable_service hades-sleep-return.service
 }

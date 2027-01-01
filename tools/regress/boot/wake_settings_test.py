@@ -59,7 +59,7 @@ for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
           f'{lang}: the same placeholders as the English')
     check(len(entries[34106][0][1] % 99) <= 64, f'{lang}: the notification fits the 64 characters that oe.notify shows')
 check(english and len(english[34106] % 99) <= 64, 'en_gb: the notification fits the 64 characters that oe.notify shows')
-check(english and 'flirc' in english.get(34102, '') and 'Devices that may wake it' in english.get(34102, '') and
+check(english and 'flirc' in english.get(34102, '') and 'Devices that can wake this PC' in english.get(34102, '') and
       'Bluetooth devices and Wake-on-LAN are not changed' not in english.get(34102, ''),
       'en_gb: the help names the kinds, and the list of devices; Bluetooth is no longer said to be left alone')
 check(english and all(w in english.get(34110, '') for w in ('adapter', 'firmware', 'ErP', 'serial number', 'address')),
@@ -231,7 +231,7 @@ try:
     check(d.get('WAKE_DEVICES') == f'{defaults.CONFIG_CACHE}/hades-wake-devices', 'defaults: WAKE_DEVICES in CONFIG_CACHE')
     sd = g.get('settings', {}).get('wake_devices', {})
     check(sd.get('action') == 'set_wake_devices' and sd.get('type') == 'button' and sd.get('name') == 34109 and
-          sd.get('InfoText') == 34110, 'System > Sleep > Devices that may wake it: a button')
+          sd.get('InfoText') == 34110, 'System > Sleep > Devices that can wake this PC: a button')
     s.WAKE_DEVICES = devfile
     open(listing, 'w').write(
         'usb|20a0:0006|enabled|remote|USB 5-2.4.1 20a0:0006 flirc|an IR receiver known by its ID (flirc)|-\n'

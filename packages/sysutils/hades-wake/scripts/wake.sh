@@ -12,7 +12,7 @@
 # Mice and game controllers are never armed by this on their own; nor is anything else, which keeps what the kernel,
 # LibreELEC or a rule of the user set.
 #
-# Device by device (System > Sleep > "Devices that may wake it"), in /storage/.cache/hades-wake-devices, one line each:
+# Device by device (System > Sleep > "Devices that can wake this PC"), in /storage/.cache/hades-wake-devices, one line each:
 #   on|off usb <vendor>:<product> [serial=<serial>|port=<port>]   a USB device (the serial number or the port only
 #                                                                 where another input device has the same IDs)
 #   on|off bt <address>                                           a paired Bluetooth input device
@@ -501,7 +501,7 @@ bt_keep_before() {
       [ "$(bt_adapter_before "${p}")" = enabled ] || continue
       { [ -r "${DEVICES_FILE}" ] && awk 1 "${DEVICES_FILE}"; printf 'on bt %s\n' "${ADDR}"; } > "${DEVICES_FILE}.new" 2>/dev/null &&
         mv -f "${DEVICES_FILE}.new" "${DEVICES_FILE}" || { rm -f "${DEVICES_FILE}.new"; say "$(bt_name): could not be kept in the list of devices"; continue; }
-      say "$(bt_name): may still wake the PC, as before this version of Hades (paired before it; ${WHY}; its adapter armed by the firmware or Linux): kept in the list of devices as your choice (System > Sleep > Devices that may wake it)"
+      say "$(bt_name): may still wake the PC, as before this version of Hades (paired before it; ${WHY}; its adapter armed by the firmware or Linux): kept in the list of devices as your choice (System > Sleep > Devices that can wake this PC)"
     done
   fi
   sed -i '1s/^pending$/done/' "${BT_BEFORE}" 2>/dev/null
