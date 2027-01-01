@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:04:08 +0000
+Subject: [PATCH] avcodec/dovi: read and write the packed level 11 flags
+
+Use the low four bits for the white point and bit 4 for reference
+mode. For example, 0x12 describes white point 2 in reference mode.
+Taking the first five bits in transmission order instead reports
+white point 1 and clears reference mode.
+
+Keep reserved bits out of both fields. The separate record of the
+original bytes used for HDMI stays intact.
+---
+ libavcodec/dovi_rpudec.c | 14 ++++++++------
+ libavcodec/dovi_rpuenc.c |  8 +++-----
+ 2 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/libavcodec/dovi_rpudec.c b/libavcodec/dovi_rpudec.c
+index 789596d0324d7b74a1e464729e993a482b25c36a..ddac31fc9bad2e963c4258f6b944865d4f5953c9 100644
+--- a/libavcodec/dovi_rpudec.c
++++ b/libavcodec/dovi_rpudec.c
+@@ -256,14 +256,16 @@ static int parse_ext_v2(DOVIContext *s, GetBitContext *gb, AVDOVIDmData *dm,
+         dm->l10.target_display_primaries.prim.b = get_cie_xy(gb);
+         dm->l10.target_display_primaries.wp = get_cie_xy(gb);
+         break;
+-    case 11:
++    case 11: {
++        unsigned flags;
++
+         dm->l11.content_type = get_bits(gb, 8);
+-        dm->l11.whitepoint = get_bits(gb, 4);
+-        dm->l11.reference_mode_flag = get_bits1(gb);
+-        skip_bits(gb, 3); /* reserved */
+-        skip_bits(gb, 8); /* reserved */
+-        skip_bits(gb, 8); /* reserved */
++        flags = get_bits(gb, 8);
++        dm->l11.whitepoint = flags & 0x0f;
++        dm->l11.reference_mode_flag = (flags >> 4) & 1;
++        skip_bits(gb, 16); /* reserved */
+         break;
++    }
+     case 254:
+         dm->l254.dm_mode = get_bits(gb, 8);
+         dm->l254.dm_version_index = get_bits(gb, 8);
+diff --git a/libavcodec/dovi_rpuenc.c b/libavcodec/dovi_rpuenc.c
+index 219283eca7a79d4bbe503596483189b88c6895e9..29f5406a143362bf2f29127bcc3113a14744b8d8 100644
+--- a/libavcodec/dovi_rpuenc.c
++++ b/libavcodec/dovi_rpuenc.c
+@@ -622,11 +622,9 @@ static void generate_ext_v2(PutBitContext *pb, const AVDOVIDmData *dm)
+         break;
+     case 11:
+         put_bits(pb, 8, dm->l11.content_type);
+-        put_bits(pb, 4, dm->l11.whitepoint);
+-        put_bits(pb, 1, dm->l11.reference_mode_flag);
+-        put_bits(pb, 3, 0); /* reserved */
+-        put_bits(pb, 8, 0); /* reserved */
+-        put_bits(pb, 8, 0); /* reserved */
++        put_bits(pb, 8, ((dm->l11.reference_mode_flag & 1) << 4) |
++                        (dm->l11.whitepoint & 0x0f));
++        put_bits(pb, 16, 0); /* reserved */
+         break;
+     case 254:
+         put_bits(pb, 8, dm->l254.dm_mode);

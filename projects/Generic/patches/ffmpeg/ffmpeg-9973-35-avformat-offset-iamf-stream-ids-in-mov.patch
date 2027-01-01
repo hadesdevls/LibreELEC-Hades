@@ -1,0 +1,38 @@
+From c2a7d85c9593e3f4cb476615529eec8726be254c Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Fri, 25 Dec 2026 11:24:38 +0000
+Subject: [PATCH] avformat/mov: apply an IAMF stream ID offset of one
+
+When the highest non-IAMF track ID and lowest IAMF substream ID are
+both 1, the offset calculation gives 1 but the loop skips the update.
+The IAMF reader then routes audio packets to the video stream. This can
+also happen after ignoring an unsupported element with substream ID 0.
+
+Keep IDs unchanged in the absence of a non-IAMF track and apply the
+calculated offset even when it is one. Check packet distribution on a
+video-first MP4 with a single IAMF substream.
+
+Assisted-by: Fairy
+(cherry picked from commit 5f22b7dc4d260254f9745374dbda8a9af58987cc)
+---
+ libavformat/mov.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 4aeb80a5ca7d24e1d41da4496f56e92cd1c24154..f719b3accc9121b38166ce1d7af572ba668b8230 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -12349,11 +12349,11 @@ static void fix_stream_ids(AVFormatContext *s)
+         }
+     }
+ 
+-    if (highest_id < lowest_iamf_id)
++    if (!highest_id || highest_id < lowest_iamf_id)
+         return;
+ 
+     highest_id += !lowest_iamf_id;
+-    for (int i = 0; highest_id > 1 && i < s->nb_stream_groups; i++) {
++    for (int i = 0; i < s->nb_stream_groups; i++) {
+         AVStreamGroup *stg = s->stream_groups[i];
+         if (stg->type != AV_STREAM_GROUP_PARAMS_IAMF_AUDIO_ELEMENT)
+             continue;

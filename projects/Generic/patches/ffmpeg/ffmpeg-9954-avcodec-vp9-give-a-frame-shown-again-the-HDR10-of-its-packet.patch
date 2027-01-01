@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:28:04 +0000
+Subject: [PATCH] avcodec/vp9: give a frame shown again the HDR10+ of its
+ packet
+
+show_existing_frame outputs a reference with the side data of the packet
+that coded it. In a file with HDR10+ metadata, one block addition for each
+packet, a hidden frame that is shown some time later came out with the
+metadata of the earlier picture, for one picture, which the display can
+show as a flash where the scene has changed in between.
+
+Replace them with those of the packet that shows it. Without any there,
+the frame keeps those that it has.
+---
+ libavcodec/vp9.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/libavcodec/vp9.c b/libavcodec/vp9.c
+index 3a52b84..1458729 100644
+--- a/libavcodec/vp9.c
++++ b/libavcodec/vp9.c
+@@ -1605,6 +1605,27 @@ static void vp9_warn_unsupported_webm_alpha(AVCodecContext *avctx,
+                 "libvpx-vp9 decoder to decode it.\n");
+ }
+ 
++/* The packet that shows a frame again describes that picture at that time. The
++ * frame has the metadata of the packet that coded it, often a hidden one of
++ * another scene. */
++static int show_existing_metadata(AVFrame *frame, const AVPacket *pkt)
++{
++    size_t size;
++    const uint8_t *data = av_packet_get_side_data(pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS,
++                                                  &size);
++    AVFrameSideData *sd;
++
++    if (!data)
++        return 0;
++
++    av_frame_remove_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
++    sd = av_frame_new_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS, size);
++    if (!sd)
++        return AVERROR(ENOMEM);
++    memcpy(sd->data, data, size);
++    return 0;
++}
++
+ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                             int *got_frame, AVPacket *pkt)
+ {
+@@ -1652,6 +1673,8 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+ 
+         if ((ret = av_frame_ref(frame, s->s.refs[ref].f)) < 0)
+             return ret;
++        if ((ret = show_existing_metadata(frame, pkt)) < 0)
++            return ret;
+         frame->pts     = pkt->pts;
+         frame->pkt_dts = pkt->dts;
+         if (pkt->flags & AV_PKT_FLAG_DISCARD)

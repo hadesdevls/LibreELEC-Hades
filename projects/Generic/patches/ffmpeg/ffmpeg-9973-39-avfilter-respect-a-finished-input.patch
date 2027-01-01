@@ -1,0 +1,32 @@
+From 1ed998ca7f757dbd09a108949481fbd77504b94e Mon Sep 17 00:00:00 2001
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Sun, 27 Dec 2026 11:16:41 +0100
+Subject: [PATCH] avfilter/avfilter: do not request frames on a finished sink
+ input
+
+filter_activate_default() requests a frame on behalf of sinks without an
+activate callback, such as nullsink. avfilter_graph_request_oldest() can
+acknowledge the EOF of the input link while the sink is still marked as
+ready. The sink then requests a frame on the finished link, which fails
+an assertion in ff_inlink_request_frame() with --assert-level=1.
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+(cherry picked from commit f4f642e7008f5b74f8d5004606b64a2c90be39f5)
+---
+ libavfilter/avfilter.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/libavfilter/avfilter.c b/libavfilter/avfilter.c
+index a13cea2287c8a1069d1117d3aeda077371e4191c..f0ba381253066036c465b4259880cf3b16f56e89 100644
+--- a/libavfilter/avfilter.c
++++ b/libavfilter/avfilter.c
+@@ -1302,7 +1302,8 @@ static int filter_activate_default(AVFilterContext *filter)
+         if (li->frame_wanted_out)
+             return request_frame_to_filter(filter->outputs[i]);
+     }
+-    if (!filter->nb_outputs) {
++    if (!filter->nb_outputs &&
++        !ff_link_internal(filter->inputs[0])->status_out) {
+         ff_inlink_request_frame(filter->inputs[0]);
+         return 0;
+     }

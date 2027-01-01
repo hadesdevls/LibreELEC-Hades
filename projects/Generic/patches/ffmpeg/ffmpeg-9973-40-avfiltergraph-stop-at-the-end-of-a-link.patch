@@ -1,0 +1,36 @@
+From 08fe2071998dc8ea181888b49a03b40ae0c003f6 Mon Sep 17 00:00:00 2001
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Sun, 27 Dec 2026 11:16:41 +0100
+Subject: [PATCH] avfilter/avfiltergraph: stop waiting for a frame when the
+ sink link ends
+
+avfilter_graph_request_oldest() runs the graph until the oldest sink link
+gets a frame, but does not notice that the link ends instead. It goes on
+until no filter is ready any more and returns AVERROR(EAGAIN), as if the
+graph needed input. With "color=d=1:r=5,split[a][b];[a]nullsink;[b]null",
+which has no inputs, ffmpeg then aborts on the assertion in
+choose_input().
+
+Check the status of the link when no frames are queued on it. For EOF,
+return 0: the next call acknowledges it and goes on with the other sink
+links. Return other errors.
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+(cherry picked from commit 834f644e4410e366f1796ff8e04fe408037f22ca)
+---
+ libavfilter/avfiltergraph.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/libavfilter/avfiltergraph.c b/libavfilter/avfiltergraph.c
+index 13c9930295f573498178d5f7dd45331d7e41c8a4..d580ae178e6a9d82cd29ef3748f5483bb6d4e7e1 100644
+--- a/libavfilter/avfiltergraph.c
++++ b/libavfilter/avfiltergraph.c
+@@ -1624,6 +1624,8 @@ int avfilter_graph_request_oldest(AVFilterGraph *graph)
+     av_assert1(oldesti->age_index >= 0);
+     frame_count = oldesti->l.frame_count_out;
+     while (frame_count == oldesti->l.frame_count_out) {
++        if (oldesti->status_in && !ff_framequeue_queued_frames(&oldesti->fifo))
++            return oldesti->status_in == AVERROR_EOF ? 0 : oldesti->status_in;
+         r = ff_filter_graph_run_once(graph);
+         if (r == FFERROR_BUFFERSRC_EMPTY)
+             r = 0;

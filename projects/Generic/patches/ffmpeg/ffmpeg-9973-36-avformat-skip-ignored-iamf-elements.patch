@@ -1,0 +1,244 @@
+From 97bfcd7fe358ea076d7a52b2dcd623df140bcfb6 Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Fri, 25 Dec 2026 11:24:38 +0000
+Subject: [PATCH] avformat/iamf: skip presentations and frames of ignored
+ elements
+
+Remember the element and substream IDs in the common part of an
+unsupported Audio Element OBU. Ignore the whole Mix Presentation if it
+references such an element, as recommended by IAMF sections 3.6 and 3.7.
+Keep reporting references to undeclared elements as invalid.
+
+A supported element in the same presentation may have already registered
+mix gain parameters. Drop only definitions appended by that presentation
+before freeing their owner, following luoye-cpu's approach in 8838c7d37250.
+
+Also consume ignored substream frames without exposing packets. Use the
+existing MOV discard path and ask the raw demuxer to retry. The FATE
+case uses a reserved element type so that it continues to exercise this
+fallback when object support is added.
+
+Fixes: #27161
+
+Assisted-by: Fairy
+(cherry picked from commit e5a274dbf78cd6cb907d4a5868e1a35ab45c2a0e)
+---
+ libavformat/iamf.c        |  3 ++
+ libavformat/iamf.h        |  9 +++++
+ libavformat/iamf_parse.c  | 74 +++++++++++++++++++++++++++------------
+ libavformat/iamf_reader.c | 13 +++++++
+ libavformat/iamfdec.c     |  2 +-
+ 5 files changed, 78 insertions(+), 23 deletions(-)
+
+diff --git a/libavformat/iamf.c b/libavformat/iamf.c
+index 325b499be89b36633cf1b1ff0a2a84823c167448..1ddce4055fc3f60d54bdacb717ef005d88cbb9b5 100644
+--- a/libavformat/iamf.c
++++ b/libavformat/iamf.c
+@@ -195,4 +195,7 @@ void ff_iamf_uninit_context(IAMFContext *c)
+         av_free(c->param_definitions[i]);
+     av_freep(&c->param_definitions);
+     c->nb_param_definitions = 0;
++
++    av_freep(&c->ignored_substreams);
++    c->nb_ignored_substreams = 0;
+ }
+diff --git a/libavformat/iamf.h b/libavformat/iamf.h
+index ad874c1fa8cc52f489dcd473a40be128a8ed9991..fb711be1ebd1f0716670d1be7779924bc7ea6039 100644
+--- a/libavformat/iamf.h
++++ b/libavformat/iamf.h
+@@ -125,6 +125,11 @@ typedef struct IAMFParamDefinition {
+     size_t param_size;
+ } IAMFParamDefinition;
+ 
++typedef struct IAMFIgnoredSubStream {
++    unsigned int audio_element_id;
++    unsigned int audio_substream_id;
++} IAMFIgnoredSubStream;
++
+ typedef struct IAMFContext {
+     IAMFCodecConfig **codec_configs;
+     int nb_codec_configs;
+@@ -134,6 +139,10 @@ typedef struct IAMFContext {
+     int nb_mix_presentations;
+     IAMFParamDefinition **param_definitions;
+     int nb_param_definitions;
++
++    // Demux only: IDs from Audio Elements we cannot decode.
++    IAMFIgnoredSubStream *ignored_substreams;
++    int nb_ignored_substreams;
+ } IAMFContext;
+ 
+ enum IAMF_Anchor_Element {
+diff --git a/libavformat/iamf_parse.c b/libavformat/iamf_parse.c
+index 94540ab8bd81978e78e685523e66911ba51295ea..bda51cfb5866c7a088641a137b752f031d898c69 100644
+--- a/libavformat/iamf_parse.c
++++ b/libavformat/iamf_parse.c
+@@ -787,27 +787,48 @@ static int audio_element_obu(void *s, IAMFContext *c, AVIOContext *pb, int len)
+         }
+ 
+     audio_element_type = avio_r8(pbc) >> 5;
+-    if (audio_element_type > AV_IAMF_AUDIO_ELEMENT_TYPE_SCENE) {
+-        av_log(s, AV_LOG_DEBUG, "Unknown audio_element_type referenced in an audio element. Ignoring\n");
+-        ret = 0;
+-        goto fail;
+-    }
+-
+     codec_config_id = ffio_read_leb(pbc);
+ 
+-    codec_config = ff_iamf_get_codec_config(c, codec_config_id);
+-    if (!codec_config) {
+-        av_log(s, AV_LOG_ERROR, "Non existent codec config id %d referenced in an audio element\n", codec_config_id);
++    nb_substreams = ffio_read_leb(pbc);
++    /* Each substream consumes at least one byte (its leb128 id) from the
++     * remaining OBU buffer, so a count larger than that cannot be valid and
++     * would only serve to force an oversized allocation. */
++    if (nb_substreams > len - avio_tell(pbc) || !nb_substreams) {
+         ret = AVERROR_INVALIDDATA;
+         goto fail;
+     }
+ 
+-    if (codec_config->codec_id == AV_CODEC_ID_NONE) {
+-        av_log(s, AV_LOG_DEBUG, "Unknown codec id referenced in an audio element. Ignoring\n");
++    codec_config = ff_iamf_get_codec_config(c, codec_config_id);
++    if (audio_element_type > AV_IAMF_AUDIO_ELEMENT_TYPE_SCENE ||
++        (codec_config && codec_config->codec_id == AV_CODEC_ID_NONE)) {
++        /* Keep the IDs from the common header so we can also ignore the
++         * dependent Mix Presentations and Audio Frames (IAMF 3.6, 3.7). */
++        av_log(s, AV_LOG_DEBUG, "Ignoring unsupported Audio Element %u\n", audio_element_id);
++        for (int i = 0; i < nb_substreams; i++) {
++            IAMFIgnoredSubStream *substream = av_dynarray2_add((void **)&c->ignored_substreams,
++                                                              &c->nb_ignored_substreams,
++                                                              sizeof(*substream), NULL);
++            if (!substream) {
++                ret = AVERROR(ENOMEM);
++                goto fail;
++            }
++            substream->audio_element_id = audio_element_id;
++            substream->audio_substream_id = ffio_read_leb(pbc);
++            if (pbc->eof_reached) {
++                ret = AVERROR_INVALIDDATA;
++                goto fail;
++            }
++        }
+         ret = 0;
+         goto fail;
+     }
+ 
++    if (!codec_config) {
++        av_log(s, AV_LOG_ERROR, "Non existent codec config id %d referenced in an audio element\n", codec_config_id);
++        ret = AVERROR_INVALIDDATA;
++        goto fail;
++    }
++
+     tmp = av_realloc_array(c->audio_elements, c->nb_audio_elements + 1, sizeof(*c->audio_elements));
+     if (!tmp) {
+         ret = AVERROR(ENOMEM);
+@@ -821,14 +842,6 @@ static int audio_element_obu(void *s, IAMFContext *c, AVIOContext *pb, int len)
+         goto fail;
+     }
+ 
+-    nb_substreams = ffio_read_leb(pbc);
+-    /* Each substream consumes at least one byte (its leb128 id) from the
+-     * remaining OBU buffer, so a count larger than that cannot be valid and
+-     * would only serve to force an oversized allocation. */
+-    if (nb_substreams > len - avio_tell(pbc) || !nb_substreams) {
+-        ret = AVERROR_INVALIDDATA;
+-        goto fail;
+-    }
+     audio_element->codec_config_id = codec_config_id;
+     audio_element->audio_element_id = audio_element_id;
+     audio_element->substreams = av_calloc(nb_substreams, sizeof(*audio_element->substreams));
+@@ -976,6 +989,7 @@ static int mix_presentation_obu(void *s, IAMFContext *c, AVIOContext *pb, int le
+     AVIOContext *pbc;
+     uint8_t *buf;
+     unsigned nb_submixes, mix_presentation_id;
++    const int initial_nb_params = c->nb_param_definitions;
+     int ret;
+ 
+     buf = av_malloc(len);
+@@ -1088,6 +1102,10 @@ static int mix_presentation_obu(void *s, IAMFContext *c, AVIOContext *pb, int le
+             }
+ 
+             submix_element->audio_element_id = ffio_read_leb(pbc);
++            if (pbc->eof_reached) {
++                ret = AVERROR_INVALIDDATA;
++                goto fail;
++            }
+ 
+             for (int k = 0; k < c->nb_audio_elements; k++)
+                 if (c->audio_elements[k]->audio_element_id == submix_element->audio_element_id) {
+@@ -1096,6 +1114,14 @@ static int mix_presentation_obu(void *s, IAMFContext *c, AVIOContext *pb, int le
+                 }
+ 
+             if (!audio_element) {
++                for (int k = 0; k < c->nb_ignored_substreams; k++) {
++                    if (c->ignored_substreams[k].audio_element_id == submix_element->audio_element_id) {
++                        av_log(s, AV_LOG_DEBUG, "Ignoring Mix Presentation %u referencing unsupported Audio Element %u\n",
++                               mix_presentation_id, submix_element->audio_element_id);
++                        ret = 0;
++                        goto fail;
++                    }
++                }
+                 av_log(s, AV_LOG_ERROR, "Invalid Audio Element with id %u referenced by Mix Parameters %u\n",
+                        submix_element->audio_element_id, mix_presentation_id);
+                 ret = AVERROR_INVALIDDATA;
+@@ -1205,11 +1231,15 @@ static int mix_presentation_obu(void *s, IAMFContext *c, AVIOContext *pb, int le
+     if (len)
+         av_log(s, AV_LOG_WARNING, "Underread in mix_presentation_obu. %d bytes left at the end\n", len);
+ 
+-    ret = 0;
++    av_free(buf);
++    return 0;
+ fail:
++    /* The definitions registered by this OBU refer to parameters owned
++     * by the discarded presentation. Leave any reused definitions alone. */
++    while (c->nb_param_definitions > initial_nb_params)
++        av_freep(&c->param_definitions[--c->nb_param_definitions]);
++    ff_iamf_free_mix_presentation(&mix_presentation);
+     av_free(buf);
+-    if (ret < 0)
+-        ff_iamf_free_mix_presentation(&mix_presentation);
+     return ret;
+ }
+ 
+diff --git a/libavformat/iamf_reader.c b/libavformat/iamf_reader.c
+index 790ee89a055c150323c437d996f08849783f4083..1467350ee585a3cfc75ae1506c444041f260f057 100644
+--- a/libavformat/iamf_reader.c
++++ b/libavformat/iamf_reader.c
+@@ -55,10 +55,23 @@ static int audio_frame_obu(AVFormatContext *s, const IAMFDemuxContext *c,
+         int64_t pos = avio_tell(pb);
+         explicit_audio_substream_id = ffio_read_leb(pb);
+         len -= avio_tell(pb) - pos;
++        if (len < 0 || pb->eof_reached)
++            return AVERROR_INVALIDDATA;
+         audio_substream_id = explicit_audio_substream_id;
+     } else
+         audio_substream_id = type - IAMF_OBU_IA_AUDIO_FRAME_ID0;
+ 
++    /* Test the bitstream ID before any container stream ID offset. */
++    for (int i = 0; i < c->iamf.nb_ignored_substreams; i++) {
++        if (c->iamf.ignored_substreams[i].audio_substream_id == audio_substream_id) {
++            int64_t offset = avio_skip(pb, len);
++            if (offset < 0)
++                return offset == AVERROR_EOF ? AVERROR_INVALIDDATA : offset;
++            pkt->flags |= AV_PKT_FLAG_DISCARD;
++            return 0;
++        }
++    }
++
+     st = find_stream_by_id(s, audio_substream_id, stream_id_offset);
+     if (!st)
+         return AVERROR_INVALIDDATA;
+diff --git a/libavformat/iamfdec.c b/libavformat/iamfdec.c
+index 66870094f6c434f3ac09010fea01248d41e69153..1ee6744f2a2a8541bde29679e25e451a11467a55 100644
+--- a/libavformat/iamfdec.c
++++ b/libavformat/iamfdec.c
+@@ -169,7 +169,7 @@ static int iamf_read_packet(AVFormatContext *s, AVPacket *pkt)
+     if (ret < 0)
+         return ret;
+ 
+-    return 0;
++    return pkt->flags & AV_PKT_FLAG_DISCARD ? FFERROR_REDO : 0;
+ }
+ 
+ static int iamf_read_close(AVFormatContext *s)
