@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:19:38 +0000
+Subject: [PATCH] av1: give the surface shown with film grain a picture index
+
+With film grain the decoder writes two pictures: the clean one, which is
+the reference, to the render target, and the one with its grain to the
+surface that is shown. That one needs a picture index, and only
+vaBeginPicture() handed them out, to render targets. A surface that had
+not been one yet had none, so the picture was decoded in place and what
+was shown was never written: with FFmpeg, the first pictures of a stream.
+
+Hand out the index where it is needed. If there is none to give, the
+surface is marked as one without its picture.
+---
+ src/av1.c       | 11 ++++++++---
+ src/vabackend.c | 15 +++++++++++++++
+ src/vabackend.h |  3 +++
+ 3 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/av1.c b/src/av1.c
+index b802ef7..2f4e26f 100644
+--- a/src/av1.c
++++ b/src/av1.c
+@@ -364,14 +364,19 @@ static void copyAV1PicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *pi
+         // pass CurrPicIdx=-1 (decode failure) or make the grained output alias
+         // the reference frame. In those cases decode normally into the render
+         // target instead.
+-        if (display != NULL && display != ctx->renderTarget && display->pictureIdx >= 0) {
++        // Only nvBeginPicture() hands out indexes, and it sees the render target: a
++        // display surface that was never one of those has none, so it gets it here.
++        // Without that, the first pictures of a stream never reached what is shown.
++        const bool distinct = display != NULL && display != ctx->renderTarget;
++        if (distinct && nvAcquirePictureIdx(ctx, display)) {
+             ctx->displayTarget = display;
+             picParams->CurrPicIdx = display->pictureIdx;
+             pps->decodePicIdx = ctx->renderTarget->pictureIdx;
+         } else if (display == NULL) {
+             LOG("AV1 film grain requested without a valid display surface: %u", buf->current_display_picture);
+-        } else if (display->pictureIdx < 0) {
+-            LOG("AV1 film grain display surface %u has no picture index yet, decoding in place", buf->current_display_picture);
++        } else if (distinct) {
++            LOG("No picture index for the AV1 film grain display surface %u, decoding in place", buf->current_display_picture);
++            nvSetSurfacePictureMissing(display);
+         }
+     }
+ 
+diff --git a/src/vabackend.c b/src/vabackend.c
+index 6d22e76..256816c 100644
+--- a/src/vabackend.c
++++ b/src/vabackend.c
+@@ -780,6 +780,17 @@ static bool acquirePictureIdxLocked(NVDriver *drv, NVContext *nvCtx, NVSurface *
+     return true;
+ }
+ 
++bool nvAcquirePictureIdx(NVContext *nvCtx, NVSurface *surface) {
++    NVDriver *drv = nvCtx->drv;
++    pthread_mutex_lock(&drv->objectCreationMutex);
++    const bool acquired = surface->pictureIdx >= 0 || acquirePictureIdxLocked(drv, nvCtx, surface);
++    if (acquired) {
++        touchPictureIdx(drv, surface);
++    }
++    pthread_mutex_unlock(&drv->objectCreationMutex);
++    return acquired;
++}
++
+ static void waitSurfaceResolved(NVSurface *surface);
+ 
+ static cudaVideoCodec vaToCuCodec(VAProfile profile) {
+@@ -1760,6 +1771,10 @@ static void setSurfacePictureMissing(NVSurface *surface, bool missing) {
+     pthread_mutex_unlock(&surface->mutex);
+ }
+ 
++void nvSetSurfacePictureMissing(NVSurface *surface) {
++    setSurfacePictureMissing(surface, true);
++}
++
+ static bool isSurfacePictureMissing(NVSurface *surface) {
+     pthread_mutex_lock(&surface->mutex);
+     bool missing = surface->pictureMissing;
+diff --git a/src/vabackend.h b/src/vabackend.h
+index 127ab4b..763e65f 100644
+--- a/src/vabackend.h
++++ b/src/vabackend.h
+@@ -350,6 +350,9 @@ typedef struct _NVCodec NVCodec;
+ NVSurface *nvGetSurface(NVDriver *drv, VASurfaceID id);
+ NVBuffer *nvGetBuffer(NVDriver *drv, VABufferID id);
+ void nvSetSurfaceResolving(NVSurface *surface, bool resolving);
++void nvSetSurfacePictureMissing(NVSurface *surface);
++// Makes sure the surface has a picture index of the decoder of nvCtx.
++bool nvAcquirePictureIdx(NVContext *nvCtx, NVSurface *surface);
+ 
+ typedef struct
+ {

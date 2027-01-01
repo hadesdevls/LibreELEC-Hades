@@ -1,0 +1,561 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:19:38 +0000
+Subject: [PATCH] decode with the surfaces the stream needs on a small card
+
+A decoder is created with as many surfaces as the client has, which counts
+the ones it keeps to show and holds each picture twice. In 2160p and
+10 bits each takes 24 MiB: a client with 20 has 480 MiB of them in the
+decoder alone, a quarter of a 2 GB card, before anything else is there.
+
+On a card with less than 3.5 GiB, begin with what the levels of HEVC and
+H.264 leave room for at their largest picture, six, or with what AV1 keeps,
+and four more in flight. The stream says how many it holds with its first
+picture, and the decoder is made again if they are more, never with more
+than the client asked for. NVD_DECODE_SURFACES=all or fit decides it on any
+card.
+
+With fewer indexes than surfaces, one is taken from the surface that used
+it longest ago. If its picture is still on its way to the image, wait for
+it: the next one in line can be a reference, and taking it would spoil the
+pictures to come. The wait has an end, and a surface that never gets its
+picture is not waited for twice.
+---
+ README.md        |   1 +
+ src/export-buf.c |   3 +-
+ src/h264.c       |   4 +
+ src/hevc.c       |   4 +
+ src/vabackend.c  | 280 +++++++++++++++++++++++++++++++++++++++--------
+ src/vabackend.h  |   8 +-
+ 6 files changed, 251 insertions(+), 49 deletions(-)
+
+diff --git a/README.md b/README.md
+index c2ced51..f61428e 100644
+--- a/README.md
++++ b/README.md
+@@ -126,6 +126,7 @@ Environment variables used to control the behavior of this library.
+ | `NVD_BACKEND` | Controls which backend this library uses. Either `egl`, or `direct` (default). See [direct backend](#direct-backend) for more details. |
+ | `NVD_MAX_DETACHED_BACKING_IMAGE_BYTES` | Target upper bound (in bytes) on the size of the detached backing-image cache used by the direct backend to recycle decode surfaces across stream switches. Lower this on low-VRAM GPUs to reduce memory usage at the cost of more re-allocation when streams change. Set to `0` to reclaim every eligible detached image. Default: scales with the GPU — total VRAM / 64 (~1.6%), clamped to 64 MiB–512 MiB; falls back to `134217728` (128 MiB) if the VRAM size cannot be queried. |
+ | `NVD_MAX_DETACHED_BACKING_IMAGES` | Target upper bound on the number of cached detached backing images. Set to `0` to reclaim every eligible detached image. Default: `16`. |
++| `NVD_DECODE_SURFACES` | How many surfaces the decoder itself is given, on top of the ones of the client. `all` for as many as the client creates, `fit` for what the stream needs and a few in flight (never more than `all`). By default `fit` on a GPU with less than 3.5 GiB of memory, `all` on any other. |
+ | `NVD_SINGLE_BUFFER` | Set to `1` to make all planes share one DRM modifier, avoiding Chromium's modifier CHECK on small YUV surfaces (see [#474](https://github.com/elFarto/nvidia-vaapi-driver/issues/474)). Keep this setting local to the browser: per-plane importers such as mpv and GStreamer can misinterpret the shared-buffer layout. |
+ 
+ ## Firefox
+diff --git a/src/export-buf.c b/src/export-buf.c
+index efd9ba0..fcad8fc 100644
+--- a/src/export-buf.c
++++ b/src/export-buf.c
+@@ -534,7 +534,8 @@ static bool copyFrameToSurface(NVDriver *drv, CUdeviceptr ptr, NVSurface *surfac
+     pthread_mutex_lock(&surface->mutex);
+     surface->pictureMissing = false;
+     surface->resolving = 0;
+-    pthread_cond_signal(&surface->cond);
++    //more than one can be waiting: the client, and who needs the picture index
++    pthread_cond_broadcast(&surface->cond);
+     pthread_mutex_unlock(&surface->mutex);
+ 
+     return true;
+diff --git a/src/h264.c b/src/h264.c
+index 64d1df8..d17d61c 100644
+--- a/src/h264.c
++++ b/src/h264.c
+@@ -24,6 +24,7 @@ static void copyH264PicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *p
+ 
+     picParams->CodecSpecific.h264.direct_8x8_inference_flag = buf->seq_fields.bits.direct_8x8_inference_flag;
+     picParams->CodecSpecific.h264.num_ref_frames = buf->num_ref_frames;
++    ctx->dpbSize = buf->num_ref_frames + 1;
+     picParams->CodecSpecific.h264.residual_colour_transform_flag = buf->seq_fields.bits.residual_colour_transform_flag;
+     picParams->CodecSpecific.h264.bit_depth_luma_minus8 = buf->bit_depth_luma_minus8;
+ 
+@@ -52,6 +53,9 @@ static void copyH264PicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *p
+     for (int i = 0; i < 16; i++) {
+         if (!(buf->ReferenceFrames[i].flags & VA_PICTURE_H264_INVALID)) {
+             picParams->CodecSpecific.h264.dpb[i].PicIdx = pictureIdxFromSurfaceId(ctx->drv, buf->ReferenceFrames[i].picture_id);
++            if (picParams->CodecSpecific.h264.dpb[i].PicIdx >= 0) {
++                ctx->pictureHasReferences = true;
++            }
+             picParams->CodecSpecific.h264.dpb[i].FrameIdx = buf->ReferenceFrames[i].frame_idx;
+             picParams->CodecSpecific.h264.dpb[i].FieldOrderCnt[0] = buf->ReferenceFrames[i].TopFieldOrderCnt;
+             picParams->CodecSpecific.h264.dpb[i].FieldOrderCnt[1] = buf->ReferenceFrames[i].BottomFieldOrderCnt;
+diff --git a/src/hevc.c b/src/hevc.c
+index bac0a37..d9ef3b5 100644
+--- a/src/hevc.c
++++ b/src/hevc.c
+@@ -199,6 +199,7 @@ static void copyHEVCPicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *p
+ //    ppc->diff_cu_chroma_qp_offset_depth = buf->pic_fields.bits.tiles_enabled_flag;
+ //    ppc->chroma_qp_offset_list_len_minus1 = buf->pic_fields.bits.tiles_enabled_flag;
+ 
++    ctx->dpbSize = buf->sps_max_dec_pic_buffering_minus1 + 1;
+     ppc->NumBitsForShortTermRPSInSlice = buf->st_rps_bits;
+     ppc->NumDeltaPocsOfRefRpsIdx = 0; //only used for a slice header RPS with inter RPS prediction, set from the slice header
+     ppc->NumPocTotalCurr = 0; // computed after reference picture loop
+@@ -223,6 +224,9 @@ static void copyHEVCPicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *p
+     VAPictureHEVC *pic = &buf->CurrPic;
+     for (int i = 0; i < 16; i++) {
+         ppc->RefPicIdx[i]      = pictureIdxFromSurfaceId(ctx->drv, pic[i].picture_id);
++        if (i != 0 && ppc->RefPicIdx[i] >= 0) { //the first one is the picture itself
++            ctx->pictureHasReferences = true;
++        }
+         ppc->PicOrderCntVal[i] = pic[i].pic_order_cnt;
+         ppc->IsLongTerm[i]     = i != 0 && (pic[i].flags & VA_PICTURE_HEVC_LONG_TERM_REFERENCE) != 0;
+ 
+diff --git a/src/vabackend.c b/src/vabackend.c
+index 256816c..9f75b60 100644
+--- a/src/vabackend.c
++++ b/src/vabackend.c
+@@ -373,18 +373,13 @@ static uint64_t parseEnvU64(const char *name, uint64_t fallback) {
+     return parsed;
+ }
+ 
+-// Default byte ceiling for the detached backing-image cache, derived from the
+-// GPU's total VRAM: totalVram/64 clamped to [64 MiB, 512 MiB]. Computed once at
+-// init (deterministic per machine) -- deliberately NOT from *free* VRAM, which
+-// is a device-wide value shared with every other process and would make the
+-// cache size race with whatever else the GPU is running. ffnvcodec's loader
+-// doesn't expose cuDeviceTotalMem, so resolve it from the already-loaded
+-// libcuda; if anything fails, fall back to the fixed default.
+-static uint64_t defaultMaxDetachedBackingImageBytes(int cudaGpuId) {
++// The GPU's total VRAM, or 0 if it cannot be known. ffnvcodec's loader doesn't
++// expose cuDeviceTotalMem, so resolve it from the already-loaded libcuda.
++static uint64_t deviceTotalMemory(int cudaGpuId) {
+     typedef CUresult CUDAAPI tcuDeviceTotalMem_l(size_t *bytes, CUdevice dev);
+ 
+     if (cu == NULL || cu->cuDeviceGet == NULL) {
+-        return DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES;
++        return 0;
+     }
+ 
+     // libcuda is already loaded by cuda_load_functions; RTLD_NOLOAD just takes
+@@ -394,30 +389,96 @@ static uint64_t defaultMaxDetachedBackingImageBytes(int cudaGpuId) {
+         libcuda = dlopen("libcuda.so.1", RTLD_NOW);
+     }
+     if (libcuda == NULL) {
+-        return DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES;
++        return 0;
+     }
+ 
+-    uint64_t ret = DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES;
+     tcuDeviceTotalMem_l *deviceTotalMem = (tcuDeviceTotalMem_l *) dlsym(libcuda, "cuDeviceTotalMem_v2");
+     CUdevice dev = 0;
+     size_t totalVram = 0;
+-    if (deviceTotalMem != NULL &&
+-        cu->cuDeviceGet(&dev, cudaGpuId >= 0 ? cudaGpuId : 0) == CUDA_SUCCESS &&
+-        deviceTotalMem(&totalVram, dev) == CUDA_SUCCESS && totalVram > 0) {
+-        ret = totalVram / 64;
+-        if (ret < MIN_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES) {
+-            ret = MIN_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES;
+-        } else if (ret > MAX_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES) {
+-            ret = MAX_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES;
+-        }
+-        LOG("Detached backing-image cache ceiling: %llu bytes (total VRAM %zu bytes)",
+-            (unsigned long long) ret, totalVram);
++    if (deviceTotalMem == NULL ||
++        cu->cuDeviceGet(&dev, cudaGpuId >= 0 ? cudaGpuId : 0) != CUDA_SUCCESS ||
++        deviceTotalMem(&totalVram, dev) != CUDA_SUCCESS) {
++        totalVram = 0;
+     }
+ 
+     dlclose(libcuda);
++    return totalVram;
++}
++
++// Default byte ceiling for the detached backing-image cache, derived from the
++// GPU's total VRAM: totalVram/64 clamped to [64 MiB, 512 MiB]. Computed once at
++// init (deterministic per machine) -- deliberately NOT from *free* VRAM, which
++// is a device-wide value shared with every other process and would make the
++// cache size race with whatever else the GPU is running. If the total is not
++// known, fall back to the fixed default.
++static uint64_t defaultMaxDetachedBackingImageBytes(uint64_t totalVram) {
++    if (totalVram == 0) {
++        return DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES;
++    }
++
++    uint64_t ret = totalVram / 64;
++    if (ret < MIN_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES) {
++        ret = MIN_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES;
++    } else if (ret > MAX_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES) {
++        ret = MAX_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES;
++    }
++    LOG("Detached backing-image cache ceiling: %llu bytes (total VRAM %llu bytes)",
++        (unsigned long long) ret, (unsigned long long) totalVram);
+     return ret;
+ }
+ 
++// A client creates surfaces for the pictures it decodes and for the ones it keeps
++// to show, and has them all counted for the decoder, which holds pictures of its
++// own besides: in 2160p and 10 bits, 24 MiB each. The decoder only needs the ones
++// of the stream and a few that are still on their way to a surface of the client.
++// On a card with little memory the difference decides whether the film starts at
++// all; on any other nothing is taken away from how it always was.
++#define SMALL_VRAM_BYTES (3584ULL * 1024 * 1024)
++// Pictures that can be decoded ahead of the copy to their surface.
++#define DECODE_SURFACES_IN_FLIGHT 4
++// How long a picture index in use is waited for. A copy takes some milliseconds.
++#define PICTURE_IDX_WAIT_MS 1000
++
++static bool defaultFitDecodeSurfaces(uint64_t totalVram) {
++    const char *value = getenv("NVD_DECODE_SURFACES");
++    if (value != NULL && strcmp(value, "all") == 0) {
++        return false;
++    }
++    if (value != NULL && strcmp(value, "fit") == 0) {
++        return true;
++    }
++    if (value != NULL && value[0] != '\0') {
++        LOG("Ignoring invalid NVD_DECODE_SURFACES=%s", value);
++    }
++    return totalVram > 0 && totalVram < SMALL_VRAM_BYTES;
++}
++
++// The surfaces to create a decoder with before its stream has said anything. HEVC
++// and H.264 get the six pictures that their levels leave room for at the largest
++// size each allows; a stream that holds more says so in its first picture, and
++// fitDecoderToStream() gives them. AV1 keeps eight references, and has the picture
++// being decoded and the same one with its film grain. The codecs that keep two or
++// three pictures are not worth a rule.
++static int initialSurfaceCount(const NVDriver *drv, cudaVideoCodec codec, int requested) {
++    int pictures;
++    if (!drv->fitDecodeSurfaces) {
++        return requested;
++    }
++    switch (codec) {
++        case cudaVideoCodec_HEVC:
++        case cudaVideoCodec_H264:
++            pictures = 6;
++            break;
++        case cudaVideoCodec_AV1:
++            pictures = 10;
++            break;
++        default:
++            return requested;
++    }
++    pictures += DECODE_SURFACES_IN_FLIGHT;
++    return pictures < requested ? pictures : requested;
++}
++
+ bool checkCudaErrors(CUresult err, const char *file, const char *function, const int line) {
+     if (CUDA_SUCCESS != err) {
+         const char *errStr = NULL;
+@@ -744,6 +805,59 @@ static bool isSurfaceResolving(NVSurface *surface) {
+     return resolving;
+ }
+ 
++static bool surfaceAcquireVideoProcRead(NVSurface *surface);
++static void surfaceReleaseVideoProcRead(NVSurface *surface);
++
++// The surface that has held its picture index longest without being decoded into or
++// referenced, or NULL while there is a free index. Requires drv->objectCreationMutex.
++static NVSurface *oldestPictureIdxHolder(const NVContext *nvCtx) {
++    NVSurface *oldest = NULL;
++    for (int i = 0; i < nvCtx->surfaceCount; i++) {
++        NVSurface *holder = nvCtx->pictureIdxOwners[i];
++        if (holder == NULL) {
++            return NULL;
++        }
++        if (oldest == NULL || holder->pictureIdxLastUsed < oldest->pictureIdxLastUsed) {
++            oldest = holder;
++        }
++    }
++    return oldest;
++}
++
++// Requires drv->objectCreationMutex, which is let go of meanwhile. The index that
++// is due to be handed out again can still have its picture on the way to its
++// surface. Every other one was used later, so it can be a reference of the stream:
++// taking it would spoil the pictures to come. Wait for the copy instead. If it
++// does not end, the surface is not waited for again until it is decoded into, and
++// one is picked among the others, as if there were no better choice.
++static void waitOldestPictureIdxLocked(NVDriver *drv, NVContext *nvCtx) {
++    NVSurface *holder = oldestPictureIdxHolder(nvCtx);
++    if (holder == NULL || !isSurfaceResolving(holder) || !surfaceAcquireVideoProcRead(holder)) {
++        return;
++    }
++    pthread_mutex_unlock(&drv->objectCreationMutex);
++
++    struct timespec until;
++    clock_gettime(CLOCK_REALTIME, &until);
++    until.tv_nsec += PICTURE_IDX_WAIT_MS % 1000 * 1000000L;
++    until.tv_sec += PICTURE_IDX_WAIT_MS / 1000 + until.tv_nsec / 1000000000L;
++    until.tv_nsec %= 1000000000L;
++    pthread_mutex_lock(&holder->mutex);
++    int waited = 0;
++    while (holder->resolving && waited == 0) {
++        waited = pthread_cond_timedwait(&holder->cond, &holder->mutex, &until);
++    }
++    const bool stuck = holder->resolving != 0;
++    pthread_mutex_unlock(&holder->mutex);
++
++    pthread_mutex_lock(&drv->objectCreationMutex);
++    if (stuck) {
++        LOG("The picture of surface %p does not arrive, its index %d is left alone", holder, holder->pictureIdx);
++        __atomic_store_n(&holder->pictureIdxLastUsed, UINT64_MAX, __ATOMIC_RELAXED);
++    }
++    surfaceReleaseVideoProcRead(holder);
++}
++
+ // Requires drv->objectCreationMutex. Gives the surface a picture index on nvCtx:
+ // a free one if there is one, otherwise the one held longest without being
+ // decoded into or referenced. VA-API doesn't say which surfaces a client still
+@@ -751,6 +865,7 @@ static bool isSurfaceResolving(NVSurface *surface) {
+ // referenced again. A surface whose resolve is still pending keeps its index,
+ // since the resolve thread maps the frame through it.
+ static bool acquirePictureIdxLocked(NVDriver *drv, NVContext *nvCtx, NVSurface *surface) {
++    waitOldestPictureIdxLocked(drv, nvCtx);
+     int idx = -1;
+     NVSurface *victim = NULL;
+     for (int i = 0; i < nvCtx->surfaceCount; i++) {
+@@ -843,6 +958,8 @@ static void* resolveSurfaces(void *param) {
+     for (;;) {
+         //wait for frame on queue
+         pthread_mutex_lock(&ctx->resolveMutex);
++        ctx->resolverBusy = false;
++        pthread_cond_broadcast(&ctx->resolveCondition);
+         while (ctx->surfaceQueueReadIdx == ctx->surfaceQueueWriteIdx && !ctx->exiting) {
+             pthread_cond_wait(&ctx->resolveCondition, &ctx->resolveMutex);
+         }
+@@ -857,6 +974,7 @@ static void* resolveSurfaces(void *param) {
+         if (ctx->surfaceQueueReadIdx >= ctx->surfaceQueueCapacity) {
+             ctx->surfaceQueueReadIdx = 0;
+         }
++        ctx->resolverBusy = true;
+         pthread_mutex_unlock(&ctx->resolveMutex);
+ 
+         CUdeviceptr deviceMemory = (CUdeviceptr) NULL;
+@@ -893,6 +1011,7 @@ out:
+     // This can happen when the context is destroyed while surfaces are still
+     // in the resolve queue, then those surfaces are destroyed afterward.
+     pthread_mutex_lock(&ctx->resolveMutex);
++    ctx->resolverBusy = false;
+     while (ctx->surfaceQueueReadIdx != ctx->surfaceQueueWriteIdx) {
+         NVSurface *surface = ctx->surfaceQueue[ctx->surfaceQueueReadIdx++];
+         if (ctx->surfaceQueueReadIdx >= ctx->surfaceQueueCapacity) {
+@@ -2136,6 +2255,12 @@ static VAStatus nvCreateContext(
+         surfaceCount = 32;
+     }
+ 
++    const int surfaceLimit = surfaceCount;
++    surfaceCount = initialSurfaceCount(drv, cfg->cudaCodec, surfaceLimit);
++    if (surfaceCount != surfaceLimit) {
++        LOG("Creating the decoder with %d of the %d surfaces", surfaceCount, surfaceLimit);
++    }
++
+     int display_area_width = picture_width;
+     int display_area_height = picture_height;
+ 
+@@ -2168,7 +2293,8 @@ static VAStatus nvCreateContext(
+         //we only ever map one frame at a time, so we can set this to 1
+         //it isn't particually efficient to do this, but it is simple
+         .ulNumOutputSurfaces = 1,
+-        //just allocate as many surfaces as have been created since we can never have as much information as the decode to guess correctly
++        //as many surfaces as have been created, since we can never have as much information as the decoder to guess
++        //correctly; on a small card, the ones it can begin with (fitDecoderToStream() raises them when the stream says)
+         .ulNumDecodeSurfaces = surfaceCount,
+         //.vidLock             = drv->vidLock
+     };
+@@ -2199,6 +2325,7 @@ static VAStatus nvCreateContext(
+     nvCtx->decoderChromaFormat = cfg->chromaFormat;
+     nvCtx->decoderBitDepth = cfg->bitDepth;
+     nvCtx->surfaceCount = surfaceCount;
++    nvCtx->surfaceLimit = surfaceLimit;
+     nvCtx->firstKeyframeValid = false;
+     
+     pthread_mutexattr_t attrib;
+@@ -2281,24 +2408,15 @@ static VAStatus nvDestroyContext(
+     return VA_STATUS_SUCCESS;
+ }
+ 
+-static VAStatus recreateDecoderForSurface(NVContext *nvCtx, NVSurface *surface) {
+-    if (nvCtx->decoderSurfaceFormat == surface->format &&
+-        nvCtx->decoderChromaFormat == surface->chromaFormat &&
+-        nvCtx->decoderBitDepth == surface->bitDepth) {
+-        return VA_STATUS_SUCCESS;
+-    }
+-
+-    if (nvCtx->pictureIdxAssigned) {
+-        LOG("Decoder/surface format mismatch after decode start: decoder format=%d chroma=%d bitDepth=%d, surface format=%d chroma=%d bitDepth=%d",
+-            nvCtx->decoderSurfaceFormat, nvCtx->decoderChromaFormat, nvCtx->decoderBitDepth,
+-            surface->format, surface->chromaFormat, surface->bitDepth);
+-        return VA_STATUS_ERROR_OPERATION_FAILED;
+-    }
+-
++// Creates the decoder again, for other surfaces or with another number of them. The
++// one there was goes first: on a small card there may be no room for both. Without
++// a new one the context is left without a decoder.
++static VAStatus replaceDecoder(NVContext *nvCtx, cudaVideoSurfaceFormat format, cudaVideoChromaFormat chromaFormat,
++                               int bitDepth, int surfaceCount) {
+     int display_area_width = nvCtx->width;
+     int display_area_height = nvCtx->height;
+ 
+-    switch(surface->chromaFormat) {
++    switch(chromaFormat) {
+         case cudaVideoChromaFormat_422:
+             display_area_width = ROUND_UP(display_area_width, 2);
+             break;
+@@ -2321,12 +2439,12 @@ static VAStatus recreateDecoderForSurface(NVContext *nvCtx, NVSurface *surface)
+         .ulIntraDecodeOnly   = 0,
+         .display_area.right  = display_area_width,
+         .display_area.bottom = display_area_height,
+-        .ChromaFormat        = surface->chromaFormat,
+-        .OutputFormat        = surface->format,
+-        .bitDepthMinus8      = surface->bitDepth - 8,
++        .ChromaFormat        = chromaFormat,
++        .OutputFormat        = format,
++        .bitDepthMinus8      = bitDepth - 8,
+         .DeinterlaceMode     = cudaVideoDeinterlaceMode_Weave,
+         .ulNumOutputSurfaces = 1,
+-        .ulNumDecodeSurfaces = nvCtx->surfaceCount,
++        .ulNumDecodeSurfaces = surfaceCount,
+     };
+     vdci.ulWidth = vdci.ulMaxWidth = vdci.ulTargetWidth = nvCtx->width;
+     vdci.ulHeight = vdci.ulMaxHeight = vdci.ulTargetHeight = nvCtx->height;
+@@ -2342,14 +2460,15 @@ static VAStatus recreateDecoderForSurface(NVContext *nvCtx, NVSurface *surface)
+     CUresult result = cv->cuvidCreateDecoder(&decoder, &vdci);
+     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
+     if (result != CUDA_SUCCESS) {
+-        LOG("cuvidCreateDecoder failed while matching first surface: %d", result);
++        LOG("cuvidCreateDecoder failed with %d surfaces of format %d: %d", surfaceCount, format, result);
+         return VA_STATUS_ERROR_ALLOCATION_FAILED;
+     }
+ 
+     nvCtx->decoder = decoder;
+-    nvCtx->decoderSurfaceFormat = surface->format;
+-    nvCtx->decoderChromaFormat = surface->chromaFormat;
+-    nvCtx->decoderBitDepth = surface->bitDepth;
++    nvCtx->surfaceCount = surfaceCount;
++    nvCtx->decoderSurfaceFormat = format;
++    nvCtx->decoderChromaFormat = chromaFormat;
++    nvCtx->decoderBitDepth = bitDepth;
+     //a new decoder starts out with the context-sized display area
+     nvCtx->appliedDisplayWidth = 0;
+     nvCtx->appliedDisplayHeight = 0;
+@@ -2358,6 +2477,64 @@ static VAStatus recreateDecoderForSurface(NVContext *nvCtx, NVSurface *surface)
+     return VA_STATUS_SUCCESS;
+ }
+ 
++static VAStatus recreateDecoderForSurface(NVContext *nvCtx, NVSurface *surface) {
++    if (nvCtx->decoderSurfaceFormat == surface->format &&
++        nvCtx->decoderChromaFormat == surface->chromaFormat &&
++        nvCtx->decoderBitDepth == surface->bitDepth) {
++        return VA_STATUS_SUCCESS;
++    }
++
++    if (nvCtx->pictureIdxAssigned) {
++        LOG("Decoder/surface format mismatch after decode start: decoder format=%d chroma=%d bitDepth=%d, surface format=%d chroma=%d bitDepth=%d",
++            nvCtx->decoderSurfaceFormat, nvCtx->decoderChromaFormat, nvCtx->decoderBitDepth,
++            surface->format, surface->chromaFormat, surface->bitDepth);
++        return VA_STATUS_ERROR_OPERATION_FAILED;
++    }
++
++    return replaceDecoder(nvCtx, surface->format, surface->chromaFormat, surface->bitDepth, nvCtx->surfaceCount);
++}
++
++// Waits until the resolve thread has nothing of the decoder: every picture handed
++// to it is in its surface and none is mapped.
++static void waitResolverIdle(NVContext *nvCtx) {
++    pthread_mutex_lock(&nvCtx->resolveMutex);
++    while (nvCtx->resolverBusy || (nvCtx->surfaceQueueReadIdx != nvCtx->surfaceQueueWriteIdx && !nvCtx->resolveThreadFailed)) {
++        pthread_cond_wait(&nvCtx->resolveCondition, &nvCtx->resolveMutex);
++    }
++    pthread_mutex_unlock(&nvCtx->resolveMutex);
++}
++
++// The stream says with each picture how many it may hold. If the decoder was made
++// with fewer than those and the ones in flight, it is made again with more, up to
++// what the client asked for. That loses the pictures it holds, so it is done where
++// none of them is needed: at a picture that refers to no other, which is where a
++// stream can change this. The pictures already decoded are in their surfaces by then.
++static VAStatus fitDecoderToStream(NVContext *nvCtx) {
++    if (nvCtx->surfaceCount >= nvCtx->surfaceLimit || nvCtx->dpbSize == 0) {
++        return VA_STATUS_SUCCESS;
++    }
++    int wanted = (int) nvCtx->dpbSize + DECODE_SURFACES_IN_FLIGHT;
++    if (wanted > nvCtx->surfaceLimit) {
++        wanted = nvCtx->surfaceLimit;
++    }
++    if (wanted <= nvCtx->surfaceCount || nvCtx->pictureHasReferences) {
++        return VA_STATUS_SUCCESS;
++    }
++
++    const int before = nvCtx->surfaceCount;
++    LOG("The stream holds up to %u pictures: the decoder goes from %d to %d surfaces", nvCtx->dpbSize, before, wanted);
++    waitResolverIdle(nvCtx);
++    VAStatus status = replaceDecoder(nvCtx, nvCtx->decoderSurfaceFormat, nvCtx->decoderChromaFormat,
++                                     nvCtx->decoderBitDepth, wanted);
++    if (status != VA_STATUS_SUCCESS && before > (int) nvCtx->dpbSize) {
++        //no room for them: with the ones there were, fewer pictures are decoded ahead, and it is not tried again
++        status = replaceDecoder(nvCtx, nvCtx->decoderSurfaceFormat, nvCtx->decoderChromaFormat,
++                                nvCtx->decoderBitDepth, before);
++        nvCtx->surfaceLimit = before;
++    }
++    return status;
++}
++
+ static VAStatus nvCreateBuffer(
+         VADriverContextP ctx,
+         VAContextID context,		/* in */
+@@ -3360,6 +3537,8 @@ static VAStatus nvBeginPicture(
+     setSurfaceResolving(surface, true);
+ 
+     memset(&nvCtx->pPicParams, 0, sizeof(CUVIDPICPARAMS));
++    nvCtx->dpbSize = 0;
++    nvCtx->pictureHasReferences = false;
+     nvCtx->renderTarget = surface;
+     nvCtx->displayTarget = surface;
+     nvCtx->renderTarget->progressiveFrame = true; //assume we're producing progressive frame unless the codec says otherwise
+@@ -3597,6 +3776,11 @@ static VAStatus nvEndPicture(
+     if (CHECK_CUDA_RESULT(cu->cuCtxPushCurrent(drv->cudaContext))) {
+         return abandonPicture(drv, nvCtx, VA_STATUS_ERROR_OPERATION_FAILED);
+     }
++    VAStatus fitted = fitDecoderToStream(nvCtx);
++    if (fitted != VA_STATUS_SUCCESS) {
++        CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
++        return abandonPicture(drv, nvCtx, fitted);
++    }
+     if (nvCtx->decoderHasDecoded && nvDisplayAreaNeedsUpdate(nvCtx)) {
+         //frames already queued were decoded for the old size and are cropped
+         //when they are mapped, so let them finish before changing the display area
+@@ -4689,8 +4873,10 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
+     drv->cudaGpuId = gpu;
+     //make sure that we want the default GPU, and that a DRM fd that we care about is passed in
+     drv->drmFd = drmFd;
++    const uint64_t totalVram = deviceTotalMemory(drv->cudaGpuId);
++    drv->fitDecodeSurfaces = defaultFitDecodeSurfaces(totalVram);
+     drv->maxDetachedBackingImageBytes =
+-        parseEnvU64("NVD_MAX_DETACHED_BACKING_IMAGE_BYTES", defaultMaxDetachedBackingImageBytes(drv->cudaGpuId));
++        parseEnvU64("NVD_MAX_DETACHED_BACKING_IMAGE_BYTES", defaultMaxDetachedBackingImageBytes(totalVram));
+     drv->maxDetachedBackingImages =
+         (uint32_t) parseEnvU64("NVD_MAX_DETACHED_BACKING_IMAGES", DEFAULT_MAX_DETACHED_BACKING_IMAGES);
+ 
+diff --git a/src/vabackend.h b/src/vabackend.h
+index 763e65f..e03e7c1 100644
+--- a/src/vabackend.h
++++ b/src/vabackend.h
+@@ -227,6 +227,7 @@ typedef struct _NVDriver
+     atomic_uint_fast64_t    stats[NV_STAT_COUNT];
+     uint64_t                maxDetachedBackingImageBytes;
+     uint32_t                maxDetachedBackingImages;
++    bool                    fitDecodeSurfaces; // see NVD_DECODE_SURFACES
+     uint64_t                detachedBackingImageSerial;
+ } NVDriver;
+ 
+@@ -277,6 +278,7 @@ typedef struct _NVContext
+     pthread_t           resolveThread;
+     bool                resolveThreadStarted;
+     bool                resolveThreadFailed; // protected by resolveMutex
++    bool                resolverBusy; // protected by resolveMutex; a frame of the decoder is mapped, or about to be
+     pthread_mutex_t     resolveMutex;
+     pthread_cond_t      resolveCondition;
+     pthread_cond_t      videoProcCondition; // protected by drv->objectCreationMutex
+@@ -291,7 +293,11 @@ typedef struct _NVContext
+     size_t              surfaceQueueWriteIdx;
+     volatile bool       exiting;
+     pthread_mutex_t     surfaceCreationMutex;
+-    int                 surfaceCount;
++    int                 surfaceCount; // surfaces of the decoder, and picture indexes there are
++    int                 surfaceLimit; // what the client asked for: surfaceCount never passes it
++    // Set by the codec from the parameters of the current picture, where it knows them.
++    uint32_t            dpbSize; // pictures the stream may hold at once, the current one included
++    bool                pictureHasReferences;
+     bool                firstKeyframeValid;
+ } NVContext;
+ 

@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:19:38 +0000
+Subject: [PATCH] direct: say when a picture did not reach its surface
+
+A copy from the decoder to a surface can fail: no memory for the image, an
+error of CUDA in one of the planes, a frame that cannot be mapped. The
+direct backend logged an error of the copy and went on as if the picture
+were there; the EGL one returned without waking up whoever waited for it.
+And a picture given up in vaEndPicture() before it was queued left its
+surface waiting for good.
+
+The surface now remembers that its picture is missing, from the moment it
+is begun until a copy ends well. vaSyncSurface() returns
+VA_STATUS_ERROR_DECODING_ERROR for it, and vaGetImage() too, so a client
+can keep the picture before instead of showing what the image held: an
+older one, or nothing. Every way out ends the wait.
+
+exportCudaPtr() no longer ends the wait where it fails: the resolve thread
+does it, once, for both backends. By a second time the client can have
+begun another picture in the surface, and that one would be let go of.
+---
+ src/direct/direct-export-buf.c | 24 +++++------
+ src/export-buf.c               |  1 +
+ src/vabackend.c                | 79 +++++++++++++++++++++++++++-------
+ src/vabackend.h                |  6 +++
+ 4 files changed, 81 insertions(+), 29 deletions(-)
+
+diff --git a/src/direct/direct-export-buf.c b/src/direct/direct-export-buf.c
+index 7d68e3c..7017cba 100644
+--- a/src/direct/direct-export-buf.c
++++ b/src/direct/direct-export-buf.c
+@@ -1059,6 +1059,7 @@ static void direct_destroyAllBackingImage(NVDriver *drv) {
+ static bool copyFrameToSurface(NVDriver *drv, CUdeviceptr ptr, NVSurface *surface, uint32_t pitch) {
+     const NVFormatInfo *fmtInfo = &formatsInfo[surface->backingImage->format];
+     uint32_t y = 0;
++    bool copied = true;
+ 
+     // For the host-mapped external surface fallback we stage each plane through
+     // a host buffer. Plane 0 (luma) is always the largest, so allocate one
+@@ -1116,18 +1117,22 @@ static bool copyFrameToSurface(NVDriver *drv, CUdeviceptr ptr, NVSurface *surfac
+             .Height = height,
+             .WidthInBytes = widthInBytes
+         };
+-        if (i == fmtInfo->numPlanes - 1) {
+-            CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&cpy));
+-        } else {
+-            CHECK_CUDA_RESULT(drv->cu->cuMemcpy2DAsync(&cpy, 0));
+-        }
++        CUresult result = i == fmtInfo->numPlanes - 1 ? drv->cu->cuMemcpy2D(&cpy) :
++                                                        drv->cu->cuMemcpy2DAsync(&cpy, 0);
++        copied = !CHECK_CUDA_RESULT(result) && copied;
+         y += height;
+     }
+ 
+     free(stagingPlane);
+ 
++    //a picture that lacks a plane is not one: the caller lets go of who waits for it
++    if (!copied) {
++        return false;
++    }
++
+     //notify anyone waiting for us to be resolved
+     pthread_mutex_lock(&surface->mutex);
++    surface->pictureMissing = false;
+     surface->resolving = 0;
+     pthread_cond_broadcast(&surface->cond);
+     pthread_mutex_unlock(&surface->mutex);
+@@ -1187,16 +1192,8 @@ static BackingImage *resolveSyncImage(BackingImage *img) {
+     return img;
+ }
+ 
+-static void finishSurfaceResolve(NVSurface *surface) {
+-    pthread_mutex_lock(&surface->mutex);
+-    surface->resolving = 0;
+-    pthread_cond_broadcast(&surface->cond);
+-    pthread_mutex_unlock(&surface->mutex);
+-}
+-
+ static bool direct_exportCudaPtr(NVDriver *drv, CUdeviceptr ptr, NVSurface *surface, uint32_t pitch) {
+     if (!direct_realiseSurface(drv, surface)) {
+-        finishSurfaceResolve(surface);
+         return false;
+     }
+ 
+@@ -1221,7 +1218,6 @@ static bool direct_exportCudaPtr(NVDriver *drv, CUdeviceptr ptr, NVSurface *surf
+             pthread_mutex_unlock(&syncImg->mutex);
+         }
+         if (!copied) {
+-            finishSurfaceResolve(surface);
+             return false;
+         }
+     } else {
+diff --git a/src/export-buf.c b/src/export-buf.c
+index fbe0ba1..efd9ba0 100644
+--- a/src/export-buf.c
++++ b/src/export-buf.c
+@@ -532,6 +532,7 @@ static bool copyFrameToSurface(NVDriver *drv, CUdeviceptr ptr, NVSurface *surfac
+ 
+     //notify anyone waiting for us to be resolved
+     pthread_mutex_lock(&surface->mutex);
++    surface->pictureMissing = false;
+     surface->resolving = 0;
+     pthread_cond_signal(&surface->cond);
+     pthread_mutex_unlock(&surface->mutex);
+diff --git a/src/vabackend.c b/src/vabackend.c
+index b709d2d..6d22e76 100644
+--- a/src/vabackend.c
++++ b/src/vabackend.c
+@@ -520,6 +520,7 @@ static Object getObjectByPtr(NVDriver *drv, ObjectType type, void *ptr) {
+     return ret;
+ }
+ static void setSurfaceResolving(NVSurface *surface, bool resolving);
++static void setSurfacePictureMissing(NVSurface *surface, bool missing);
+ 
+ // Requires drv->objectCreationMutex to be held by the caller.
+ //
+@@ -866,7 +867,10 @@ static void* resolveSurfaces(void *param) {
+ 
+         //update cuarray
+         nvStatsIncrement(drv, NV_STAT_RESOLVE_FRAMES);
+-        drv->backend->exportCudaPtr(drv, deviceMemory, surface, pitch);
++        if (!drv->backend->exportCudaPtr(drv, deviceMemory, surface, pitch)) {
++            LOG("Picture %d was not copied to its surface %p", surface->pictureIdx, surface);
++            setSurfaceResolving(surface, false);
++        }
+         //LOG("Surface %d exported", surface->pictureIdx);
+         //unmap frame
+ 
+@@ -1747,6 +1751,22 @@ void nvSetSurfaceResolving(NVSurface *surface, bool resolving) {
+     setSurfaceResolving(surface, resolving);
+ }
+ 
++// A surface that is about to be decoded into has no picture until the backend has
++// copied one into its image, which is what clears this. Everything that ends the
++// wait for a surface without a copy then leaves it set, and vaSyncSurface() says so.
++static void setSurfacePictureMissing(NVSurface *surface, bool missing) {
++    pthread_mutex_lock(&surface->mutex);
++    surface->pictureMissing = missing;
++    pthread_mutex_unlock(&surface->mutex);
++}
++
++static bool isSurfacePictureMissing(NVSurface *surface) {
++    pthread_mutex_lock(&surface->mutex);
++    bool missing = surface->pictureMissing;
++    pthread_mutex_unlock(&surface->mutex);
++    return missing;
++}
++
+ static void waitSurfaceResolved(NVSurface *surface) {
+     if (surface == NULL) {
+         return;
+@@ -3189,6 +3209,7 @@ static bool copySurfaceBackingImage(NVDriver *drv, NVSurface *src, NVSurface *ds
+     }
+ 
+     const NVFormatInfo *fmtInfo = &formatsInfo[srcImg->format];
++    bool copied = true;
+ 
+     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+         const NVFormatPlane *p = &fmtInfo->plane[i];
+@@ -3201,13 +3222,14 @@ static bool copySurfaceBackingImage(NVDriver *drv, NVSurface *src, NVSurface *ds
+             .Height = (uint32_t) srcRegion.height >> p->ss.y
+         };
+ 
+-        if (i == fmtInfo->numPlanes - 1) {
+-            CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&cpy));
+-        } else {
+-            CHECK_CUDA_RESULT(drv->cu->cuMemcpy2DAsync(&cpy, 0));
+-        }
++        CUresult result = i == fmtInfo->numPlanes - 1 ? drv->cu->cuMemcpy2D(&cpy) :
++                                                        drv->cu->cuMemcpy2DAsync(&cpy, 0);
++        copied = !CHECK_CUDA_RESULT(result) && copied;
++    }
++    if (CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL)) || !copied) {
++        setSurfaceResolving(dst, false);
++        return false;
+     }
+-    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), (setSurfaceResolving(dst, false), false));
+ 
+ done:
+     pthread_mutex_lock(&dst->mutex);
+@@ -3215,6 +3237,7 @@ done:
+     dst->topFieldFirst = src->topFieldFirst;
+     dst->secondField = src->secondField;
+     dst->decodeFailed = src->decodeFailed;
++    dst->pictureMissing = isSurfacePictureMissing(src);
+     nvSurfaceCopyColorMetadata(dst, src);
+     pthread_mutex_unlock(&dst->mutex);
+ 
+@@ -3318,6 +3341,7 @@ static VAStatus nvBeginPicture(
+     touchPictureIdx(drv, surface);
+     surface->contextId = context;
+     pthread_mutex_unlock(&drv->objectCreationMutex);
++    setSurfacePictureMissing(surface, true);
+     setSurfaceResolving(surface, true);
+ 
+     memset(&nvCtx->pPicParams, 0, sizeof(CUVIDPICPARAMS));
+@@ -3382,7 +3406,9 @@ static VAStatus nvRenderPicture(
+             }
+             pthread_mutex_unlock(&drv->objectCreationMutex);
+             // copySurfaceBackingImage always clears the render target's resolving
+-            // flag, on both success and every failure path.
++            // flag, on both success and every failure path. Only its success says
++            // whether the picture is there.
++            setSurfacePictureMissing(renderTarget, true);
+             const bool copied = copySurfaceBackingImage(drv, src, renderTarget, pipeline);
+             surfaceReleaseVideoProcRead(src);
+             if (!copied) {
+@@ -3496,6 +3522,18 @@ static void nvApplyRequestedDisplayArea(NVContext *nvCtx) {
+     nvCtx->appliedDisplayHeight = nvCtx->requestedDisplayHeight;
+ }
+ 
++// The picture of nvBeginPicture() ends before it could be queued for the resolve
++// thread. Nothing is going to be copied into its surface any more, so whoever waits
++// for it has to be let go; pictureMissing, still set, says what became of it.
++static VAStatus abandonPicture(NVDriver *drv, NVContext *nvCtx, VAStatus status) {
++    if (nvCtx->codec != NULL && nvCtx->codec->abortPicture != NULL) {
++        nvCtx->codec->abortPicture(nvCtx);
++    }
++    setSurfaceResolving(nvCtx->renderTarget, false);
++    endDecodeCall(drv, nvCtx);
++    return status;
++}
++
+ static VAStatus nvEndPicture(
+         VADriverContextP ctx,
+         VAContextID context
+@@ -3529,6 +3567,8 @@ static VAStatus nvEndPicture(
+     if (nvCtx->codec != NULL && nvCtx->codec->prepareDecode != NULL) {
+         VAStatus status = nvCtx->codec->prepareDecode(nvCtx);
+         if (status != VA_STATUS_SUCCESS) {
++            //the codec has released its own output already
++            setSurfaceResolving(nvCtx->renderTarget, false);
+             endDecodeCall(drv, nvCtx);
+             return status;
+         }
+@@ -3540,9 +3580,7 @@ static VAStatus nvEndPicture(
+     nvCtx->sliceOffsets.size = 0;
+ 
+     if (CHECK_CUDA_RESULT(cu->cuCtxPushCurrent(drv->cudaContext))) {
+-        if (nvCtx->codec != NULL && nvCtx->codec->abortPicture != NULL) nvCtx->codec->abortPicture(nvCtx);
+-        endDecodeCall(drv, nvCtx);
+-        return VA_STATUS_ERROR_OPERATION_FAILED;
++        return abandonPicture(drv, nvCtx, VA_STATUS_ERROR_OPERATION_FAILED);
+     }
+     if (nvCtx->decoderHasDecoded && nvDisplayAreaNeedsUpdate(nvCtx)) {
+         //frames already queued were decoded for the old size and are cropped
+@@ -3560,9 +3598,7 @@ static VAStatus nvEndPicture(
+         nvCtx->decoderHasDecoded = true;
+     }
+     if (CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL))) {
+-        if (nvCtx->codec != NULL && nvCtx->codec->abortPicture != NULL) nvCtx->codec->abortPicture(nvCtx);
+-        endDecodeCall(drv, nvCtx);
+-        return VA_STATUS_ERROR_OPERATION_FAILED;
++        return abandonPicture(drv, nvCtx, VA_STATUS_ERROR_OPERATION_FAILED);
+     }
+     nvStatsIncrement(drv, NV_STAT_DECODE_PICTURES);
+ 
+@@ -3582,7 +3618,11 @@ static VAStatus nvEndPicture(
+         return status;
+     }
+     if (surface != nvCtx->renderTarget) {
++        setSurfacePictureMissing(surface, true);
+         setSurfaceResolving(surface, true);
++        //the render target is a reference for the decoder and is not copied: no
++        //picture was to go into its image, so none is missing from it
++        setSurfacePictureMissing(nvCtx->renderTarget, false);
+         setSurfaceResolving(nvCtx->renderTarget, false);
+     }
+ 
+@@ -3660,6 +3700,12 @@ static VAStatus nvSyncSurface(
+ 
+     //LOG("Surface %d resolved (%p)", surface->pictureIdx, surface);
+ 
++    //the wait is over, but not because the picture arrived: what the image holds is
++    //an older one, or nothing, and must not pass for it
++    if (isSurfacePictureMissing(surface)) {
++        return VA_STATUS_ERROR_DECODING_ERROR;
++    }
++
+     return VA_STATUS_SUCCESS;
+ }
+ 
+@@ -3886,7 +3932,10 @@ static VAStatus nvGetImage(
+     }
+ 
+     //wait for the surface to be decoded
+-    nvSyncSurface(ctx, surface);
++    VAStatus synced = nvSyncSurface(ctx, surface);
++    if (synced != VA_STATUS_SUCCESS) {
++        return synced;
++    }
+ 
+     //A failed resolve may leave a surface without an image. Report the decode
+     //failure instead of dereferencing a null backing image in the copy below.
+diff --git a/src/vabackend.h b/src/vabackend.h
+index 0393031..127ab4b 100644
+--- a/src/vabackend.h
++++ b/src/vabackend.h
+@@ -90,6 +90,10 @@ typedef struct
+     pthread_mutex_t         mutex;
+     pthread_cond_t          cond;
+     bool                    decodeFailed;
++    // Protected by mutex. The last picture that was to go into this surface did
++    // not get there (or has not yet, while the surface is resolving): the image
++    // still holds an older picture, or nothing.
++    bool                    pictureMissing;
+ } NVSurface;
+ 
+ typedef enum
+@@ -160,6 +164,8 @@ typedef struct {
+     const char *name;
+     bool (*initExporter)(struct _NVDriver *drv);
+     void (*releaseExporter)(struct _NVDriver *drv);
++    // Copies the picture to the surface and ends the wait for it. Where it returns
++    // false the picture is not there and the wait goes on: the caller has to end it.
+     bool (*exportCudaPtr)(struct _NVDriver *drv, CUdeviceptr ptr, NVSurface *surface, uint32_t pitch);
+     void (*detachBackingImageFromSurface)(struct _NVDriver *drv, NVSurface *surface);
+     bool (*realiseSurface)(struct _NVDriver *drv, NVSurface *surface);
