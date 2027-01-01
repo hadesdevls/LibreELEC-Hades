@@ -85,9 +85,12 @@ rg_main() {
         [ "${PIPESTATUS[0]}" = 0 ] && echo "REGRESS-STAGE $s END" >> "$LOG"
         if ! v=$($RG_PY "$RG_LIB/regress_verdict.py" "$LOG" "$s"); then
           printf '%s\n' "$v"
-          exit 1
+          # (a first look, REGRESS_REFERENCES, goes through every stage that it was given)
+          [ "${REGRESS_REFERENCES:-}" = 1 ] || exit 1
+          left=1
         fi
-      done ;;
+      done
+      [ "${left:-0}" = 0 ] || exit 1 ;;
   esac
 }
 
