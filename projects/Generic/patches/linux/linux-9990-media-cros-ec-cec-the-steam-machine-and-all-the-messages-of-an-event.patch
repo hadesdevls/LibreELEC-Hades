@@ -1,0 +1,130 @@
+From 8ca1d30e59748246962b21d6f385a116504f15d6 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:32:12 +0000
+Subject: [PATCH] media: cros-ec-cec: the Steam Machine, and all the
+ messages of an event
+
+Two things that the HDMI-CEC of the Steam Machine needs, as SteamOS has them
+in its own kernel:
+
+- The PC in the table: "Valve", "Fremont", with its card in 0000:03:00.0. The
+  driver of the card, amdgpu, gives its HDMI output no port name, so none is
+  asked for here either: a notifier with a name and one without it are never
+  the same one, whichever of the two drivers comes first. A PC with no list of
+  connectors has one port.
+
+- Its embedded controller sends one event for the messages that came before
+  the event was read. Only the first one was taken, and the next event gave an
+  old one: the keys of the remote of a TV arrived late, one behind, and some
+  answers after the TV had given up. All of them are read, 16 at most, until
+  the controller has no more.
+
+The PCs that were in the table keep their connectors.
+
+Valve's kernel has both (NaKyle, "cec: cros-ec: update dmi match table to
+support newer bios releases" and "cec: cros_ec buffers messages, read all");
+this is other code.
+
+Not tried on the machine.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ .../media/cec/platform/cros-ec/cros-ec-cec.c  | 47 ++++++++++++++-----
+ 1 file changed, 36 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/media/cec/platform/cros-ec/cros-ec-cec.c b/drivers/media/cec/platform/cros-ec/cros-ec-cec.c
+index aa517950c014b69b6ff3b7b22ed30a5b748477e3..063cc185d130cf19a0dcbf3f2cdb37b08bae1bd4 100644
+--- a/drivers/media/cec/platform/cros-ec/cros-ec-cec.c
++++ b/drivers/media/cec/platform/cros-ec/cros-ec-cec.c
+@@ -19,6 +19,9 @@
+ #include <media/cec.h>
+ #include <media/cec-notifier.h>
+ 
++/* The most messages that are taken from the EC for one event */
++#define CEC_MSGS_PER_EVENT	16
++
+ #define DRV_NAME	"cros-ec-cec"
+ 
+ /**
+@@ -101,17 +104,29 @@ static void cros_ec_cec_read_message(struct cros_ec_cec_port *port)
+ 		.port = port->port_num,
+ 	};
+ 	struct ec_response_cec_read response;
+-	int ret;
++	int i, ret;
+ 
+-	ret = cros_ec_cmd(cros_ec, 0, EC_CMD_CEC_READ_MSG, &params,
+-			  sizeof(params), &response, sizeof(response));
+-	if (ret < 0) {
+-		dev_err(cros_ec->dev,
+-			"error reading CEC message on EC: %d\n", ret);
+-		return;
+-	}
++	/*
++	 * One event can stand for several messages: the EC keeps those that
++	 * came before the event was read, and sends no other event for them.
++	 * It has no more to give when the command fails, or gives an empty one.
++	 */
++	for (i = 0; i < CEC_MSGS_PER_EVENT; i++) {
++		ret = cros_ec_cmd(cros_ec, 0, EC_CMD_CEC_READ_MSG, &params,
++				  sizeof(params), &response, sizeof(response));
++		if (ret < 0) {
++			if (!i)
++				dev_err(cros_ec->dev,
++					"error reading CEC message on EC: %d\n",
++					ret);
++			return;
++		}
++		if (i && !response.msg_len)
++			return;
+ 
+-	cros_ec_cec_received_message(port, response.msg, response.msg_len);
++		cros_ec_cec_received_message(port, response.msg,
++					     response.msg_len);
++	}
+ }
+ 
+ static void handle_cec_event(struct cros_ec_cec *cros_ec_cec)
+@@ -339,6 +354,8 @@ static const struct cec_dmi_match cec_dmi_match_table[] = {
+ 	{ "Google", "Moxoe", "0000:00:02.0", port_b_conns },
+ 	/* Google Dirkson */
+ 	{ "Google", "Dirkson", "0000:00:02.0", port_ab_conns },
++	/* Valve Steam Machine: amdgpu gives its one HDMI output no port name */
++	{ "Valve", "Fremont", "0000:03:00.0", NULL },
+ };
+ 
+ static struct device *cros_ec_cec_find_hdmi_dev(struct device *dev,
+@@ -450,6 +467,7 @@ static int cros_ec_cec_init_port(struct device *dev,
+ 				 const char * const *conns)
+ {
+ 	struct cros_ec_cec_port *port;
++	const char *conn = NULL;
+ 	int ret;
+ 
+ 	port = devm_kzalloc_obj(dev, *port);
+@@ -465,13 +483,20 @@ static int cros_ec_cec_init_port(struct device *dev,
+ 	if (IS_ERR(port->adap))
+ 		return PTR_ERR(port->adap);
+ 
+-	if (!conns[port_num]) {
++	/*
++	 * With no list of connectors, the first port is that of the only HDMI
++	 * connector of the device, whichever of the two drivers comes first:
++	 * a name here would not find a notifier that was made without one.
++	 */
++	if (conns)
++		conn = conns[port_num];
++	if (conns ? !conn : port_num) {
+ 		dev_err(dev, "no conn for port %d\n", port_num);
+ 		ret = -ENODEV;
+ 		goto out_probe_adapter;
+ 	}
+ 
+-	port->notify = cec_notifier_cec_adap_register(hdmi_dev, conns[port_num],
++	port->notify = cec_notifier_cec_adap_register(hdmi_dev, conn,
+ 						      port->adap);
+ 	if (!port->notify) {
+ 		ret = -ENOMEM;
+-- 
+2.53.0
+

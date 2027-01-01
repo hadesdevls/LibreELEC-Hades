@@ -1,0 +1,342 @@
+From e939212db54b4bb25d98d307a9d3a77f015cb78b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:32:12 +0000
+Subject: [PATCH] leds: rgb: the light bar of the Steam Machine
+
+The bar on the front of the Steam Machine pulses from the power button on,
+until an operating system says something else to its embedded controller. This
+driver gives it as one LED of several colors, "valve:rgb:status", with the
+name that it has in SteamOS: 0 is off, 1 to 255 how bright it is, steady, in
+the color that the PC starts with (the owner's, or blue).
+
+Nothing is written until somebody asks for it, and never the registers that
+the controller keeps for the next start: another system finds the light as it
+left it. give_back, in the directory of the device, gives the bar back to
+what it was doing, which is also done when the module goes. After a sleep,
+where the controller draws again, it is shown as it was asked for.
+
+The module is only loaded on that PC ("Valve", "Fremont").
+
+The map of the registers is that of leds-valve.c, the driver of SteamOS, by
+Robert Beckett and Florian Zitzelsberger, Copyright (C) 2025 Valve
+Corporation; this driver is smaller and written again.
+
+Not tried on the machine.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ drivers/leds/rgb/Kconfig              |  10 +
+ drivers/leds/rgb/Makefile             |   1 +
+ drivers/leds/rgb/leds-steam-machine.c | 272 ++++++++++++++++++++++++++
+ 3 files changed, 283 insertions(+)
+ create mode 100644 drivers/leds/rgb/leds-steam-machine.c
+
+diff --git a/drivers/leds/rgb/Kconfig b/drivers/leds/rgb/Kconfig
+index 6e9ab5f60714b2355257a585d01e5f436539b0a8..f623c370717f3885f8f22dbba2acf9e0d6b40a26 100644
+--- a/drivers/leds/rgb/Kconfig
++++ b/drivers/leds/rgb/Kconfig
+@@ -124,4 +124,14 @@ config LEDS_MT6370_RGB
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called "leds-mt6370-rgb".
+ 
++config LEDS_STEAM_MACHINE
++	tristate "Light bar of the Steam Machine"
++	depends on X86 && DMI && HAS_IOPORT
++	help
++	  This option enables support for the light bar on the front of the
++	  Steam Machine, as one LED: how bright it is, its color, and off.
++
++	  This driver can also be built as a module. If so, the module
++	  will be called "leds-steam-machine".
++
+ endif # LEDS_CLASS_MULTICOLOR
+diff --git a/drivers/leds/rgb/Makefile b/drivers/leds/rgb/Makefile
+index cc0f2df6628692f5cec6909952189092d76544fb..2b39b5a3f33091bfd30d4c1706b008f89cad00a1 100644
+--- a/drivers/leds/rgb/Makefile
++++ b/drivers/leds/rgb/Makefile
+@@ -10,3 +10,4 @@ obj-$(CONFIG_LEDS_PWM_MULTICOLOR)	+= leds-pwm-multicolor.o
+ obj-$(CONFIG_LEDS_QCOM_LPG)		+= leds-qcom-lpg.o
+ obj-$(CONFIG_LEDS_S2M_RGB)		+= leds-s2m-rgb.o
+ obj-$(CONFIG_LEDS_MT6370_RGB)		+= leds-mt6370-rgb.o
++obj-$(CONFIG_LEDS_STEAM_MACHINE)	+= leds-steam-machine.o
+diff --git a/drivers/leds/rgb/leds-steam-machine.c b/drivers/leds/rgb/leds-steam-machine.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a6a20fdb36d966185dafef641f51993e28dbc95
+--- /dev/null
++++ b/drivers/leds/rgb/leds-steam-machine.c
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * The light bar on the front of the Steam Machine
++ *
++ * Its embedded controller draws it by itself: a pulse from the power button on, until an operating
++ * system says something else. This driver gives the whole bar as one LED, "valve:rgb:status":
++ *
++ *   brightness       0 turns the bar off; 1 to 255, how bright it is, in linear light
++ *   multi_intensity  its color, red, green and blue; at first the one of the start of the PC
++ *
++ * and, in the directory of the device (leds-steam-machine), give_back: anything written there makes
++ * the bar go back to what it was doing when the driver first changed it.
++ *
++ * Nothing is written until somebody writes one of them, and nothing is kept by the controller for
++ * the next start: the registers that its firmware saves are only read.
++ *
++ * The map of the registers is that of leds-valve.c, the driver of SteamOS, by Robert Beckett and
++ * Florian Zitzelsberger:
++ * Copyright (C) 2025 Valve Corporation
++ * Copyright (C) 2026 LibreELEC Hades
++ */
++
++#include <linux/dmi.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/led-class-multicolor.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++
++#define DRV_NAME	"leds-steam-machine"
++
++#define BAR_BASE	0xde8
++#define BAR_PORTS	0x93		/* 0xde8 to 0xe7a */
++#define BAR_LEDS	17
++
++#define REG_FIRMWARE	0xde8		/* bit 0: the color of the start is the owner's */
++#define REG_START_COLOR	0xde9		/* ... this one, red, green, blue; else it is blue */
++#define REG_ENABLE	0xdef		/* 0: the bar is off */
++#define REG_COLOR	0xe39		/* red, green, blue of each LED */
++#define REG_EFFECT	0xe6c
++#define   EFFECT_STEADY	3
++#define REG_CONTROL	0xe78
++#define   CONTROL_SCALE	0x01		/* REG_SCALE is the brightness of the whole bar */
++#define REG_SCALE	0xe79
++
++struct bar_state {
++	u8 enable, effect, control, scale;
++	u8 color[BAR_LEDS * 3];
++};
++
++struct light_bar {
++	struct led_classdev_mc mc;
++	struct mc_subled rgb[3];
++	struct mutex lock;		/* what follows, and the registers */
++	bool ours;			/* it has been changed: found is what it was doing */
++	u8 wanted;			/* ... and this is the brightness that it was given */
++	struct bar_state found;
++};
++
++static struct platform_device *bar_device;
++
++static void bar_read(struct bar_state *state)
++{
++	int i;
++
++	state->enable = inb(REG_ENABLE);
++	state->effect = inb(REG_EFFECT);
++	state->control = inb(REG_CONTROL);
++	state->scale = inb(REG_SCALE);
++	for (i = 0; i < ARRAY_SIZE(state->color); i++)
++		state->color[i] = inb(REG_COLOR + i);
++}
++
++/* An effect that moves writes over the colors: they go after it. The bar is turned on last */
++static void bar_write(const struct bar_state *state)
++{
++	int i;
++
++	if (!state->enable)
++		outb(0, REG_ENABLE);
++	outb(state->effect, REG_EFFECT);
++	for (i = 0; i < ARRAY_SIZE(state->color); i++)
++		outb(state->color[i], REG_COLOR + i);
++	outb(state->scale, REG_SCALE);
++	outb(state->control, REG_CONTROL);
++	if (state->enable)
++		outb(state->enable, REG_ENABLE);
++}
++
++static void bar_show(struct light_bar *bar, unsigned int brightness)
++{
++	struct bar_state state;
++	int i;
++
++	if (!bar->ours) {
++		bar_read(&bar->found);
++		bar->ours = true;
++	}
++	bar->wanted = brightness;
++	if (!brightness) {
++		outb(0, REG_ENABLE);
++		return;
++	}
++	state.enable = 1;
++	state.effect = EFFECT_STEADY;
++	/* (bit 1 is the light of the power button: as it is) */
++	state.control = inb(REG_CONTROL) | CONTROL_SCALE;
++	state.scale = brightness;
++	for (i = 0; i < ARRAY_SIZE(state.color); i++)
++		state.color[i] = min(bar->rgb[i % 3].intensity, 255u);
++	bar_write(&state);
++}
++
++static int bar_set(struct led_classdev *led, enum led_brightness brightness)
++{
++	struct light_bar *bar = container_of(lcdev_to_mccdev(led), struct light_bar, mc);
++
++	guard(mutex)(&bar->lock);
++	bar_show(bar, brightness);
++	return 0;
++}
++
++static enum led_brightness bar_get(struct led_classdev *led)
++{
++	struct light_bar *bar = container_of(lcdev_to_mccdev(led), struct light_bar, mc);
++
++	guard(mutex)(&bar->lock);
++	return inb(REG_ENABLE) ? inb(REG_SCALE) : LED_OFF;
++}
++
++static ssize_t give_back_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct light_bar *bar = dev_get_drvdata(dev);
++
++	/* (a brightness that waits its turn would come after it) */
++	flush_work(&bar->mc.led_cdev.set_brightness_work);
++	guard(mutex)(&bar->lock);
++	if (bar->ours) {
++		bar_write(&bar->found);
++		bar->ours = false;
++	}
++	return count;
++}
++static DEVICE_ATTR_WO(give_back);
++
++static struct attribute *bar_attrs[] = {
++	&dev_attr_give_back.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(bar);
++
++/* The controller goes back to its own drawing while the PC sleeps */
++static int bar_resume(struct device *dev)
++{
++	struct light_bar *bar = dev_get_drvdata(dev);
++
++	guard(mutex)(&bar->lock);
++	if (bar->ours)
++		bar_show(bar, bar->wanted);
++	return 0;
++}
++static DEFINE_SIMPLE_DEV_PM_OPS(bar_pm, NULL, bar_resume);
++
++static int bar_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct light_bar *bar;
++	int i, ret;
++
++	if (!devm_request_region(dev, BAR_BASE, BAR_PORTS, DRV_NAME))
++		return -EBUSY;
++	/* (nobody answers there) */
++	if (inb(REG_ENABLE) == 0xff && inb(REG_EFFECT) == 0xff && inb(REG_CONTROL) == 0xff)
++		return -ENODEV;
++
++	bar = devm_kzalloc(dev, sizeof(*bar), GFP_KERNEL);
++	if (!bar)
++		return -ENOMEM;
++	ret = devm_mutex_init(dev, &bar->lock);
++	if (ret)
++		return ret;
++	platform_set_drvdata(pdev, bar);
++
++	for (i = 0; i < ARRAY_SIZE(bar->rgb); i++) {
++		bar->rgb[i].color_index = LED_COLOR_ID_RED + i;
++		bar->rgb[i].channel = i;
++		bar->rgb[i].intensity = i == ARRAY_SIZE(bar->rgb) - 1 ? 255 : 0;
++	}
++	if (inb(REG_FIRMWARE) & BIT(0)) {
++		u8 own[3];
++
++		for (i = 0; i < ARRAY_SIZE(own); i++)
++			own[i] = inb(REG_START_COLOR + i);
++		/* (a bar that starts dark still has a color for when it is turned on) */
++		if (own[0] || own[1] || own[2])
++			for (i = 0; i < ARRAY_SIZE(own); i++)
++				bar->rgb[i].intensity = own[i];
++	}
++
++	bar->mc.num_colors = ARRAY_SIZE(bar->rgb);
++	bar->mc.subled_info = bar->rgb;
++	bar->mc.led_cdev.name = "valve:rgb:status";
++	bar->mc.led_cdev.max_brightness = 255;
++	bar->mc.led_cdev.brightness_set_blocking = bar_set;
++	bar->mc.led_cdev.brightness_get = bar_get;
++	bar->mc.led_cdev.flags = LED_RETAIN_AT_SHUTDOWN;
++	return led_classdev_multicolor_register(dev, &bar->mc);
++}
++
++/* Left as it was found. The LED class writes nothing as it goes: LED_RETAIN_AT_SHUTDOWN */
++static void bar_remove(struct platform_device *pdev)
++{
++	struct light_bar *bar = platform_get_drvdata(pdev);
++
++	led_classdev_multicolor_unregister(&bar->mc);
++	if (bar->ours)
++		bar_write(&bar->found);
++}
++
++static struct platform_driver bar_driver = {
++	.probe = bar_probe,
++	.remove = bar_remove,
++	.driver = {
++		.name = DRV_NAME,
++		.dev_groups = bar_groups,
++		.pm = pm_sleep_ptr(&bar_pm),
++	},
++};
++
++static const struct dmi_system_id bar_machines[] = {
++	{
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Valve"),
++			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "Fremont"),
++		},
++	},
++	{ }
++};
++MODULE_DEVICE_TABLE(dmi, bar_machines);
++
++static int __init bar_init(void)
++{
++	int ret;
++
++	if (!dmi_check_system(bar_machines))
++		return -ENODEV;
++	ret = platform_driver_register(&bar_driver);
++	if (ret)
++		return ret;
++	bar_device = platform_device_register_simple(DRV_NAME, PLATFORM_DEVID_NONE, NULL, 0);
++	if (IS_ERR(bar_device)) {
++		platform_driver_unregister(&bar_driver);
++		return PTR_ERR(bar_device);
++	}
++	return 0;
++}
++module_init(bar_init);
++
++static void __exit bar_exit(void)
++{
++	platform_device_unregister(bar_device);
++	platform_driver_unregister(&bar_driver);
++}
++module_exit(bar_exit);
++
++MODULE_AUTHOR("Hades <15710513+hadesdevls@users.noreply.github.com>");
++MODULE_DESCRIPTION("The light bar of the Steam Machine");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+
