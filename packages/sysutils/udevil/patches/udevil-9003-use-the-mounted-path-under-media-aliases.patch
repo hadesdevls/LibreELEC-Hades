@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:49:50 +0000
+Subject: [PATCH] udevil: resolve media aliases before checking mount points
+
+The first configured media directory is /media. On LibreELEC this
+is a link to /var/media. Linux reports the resolved mount point in
+mountinfo, so even two sequential mounts of equally named drives
+could cover each other after the first process released its lock.
+
+Check the resolved directory while holding the claim. Keep the
+leaf symlink check, the ownership rules and the original path
+passed to the mount program. Refuse a path we cannot resolve.
+---
+ src/udevil.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/udevil.c b/src/udevil.c
+index db8b1ac36d0156f8d8951d3a751a029876ed2251..3f46bebc4f3463306db6fd34568a23ebde52b7f7 100644
+--- a/src/udevil.c
++++ b/src/udevil.c
+@@ -2325,6 +2325,7 @@ static gboolean valid_mount_path( const char* path, char** errmsg )
+ {
+     const char* msg = NULL;
+     struct stat statbuf;
++    char resolved[PATH_MAX];
+ 
+     if ( !path )
+     {
+@@ -2336,7 +2337,12 @@ static gboolean valid_mount_path( const char* path, char** errmsg )
+     if ( !g_file_test( path, G_FILE_TEST_IS_DIR )
+                             || g_file_test( path, G_FILE_TEST_IS_SYMLINK ) )
+         msg = _("udevil: denied 20: mount path '%s' is not a directory\n");
+-    else if ( path_is_mounted_block( path, NULL ) )
++    // mountinfo names the real directory even when the media directory
++    // is an alias. Keep checking the leaf itself above and keep the
++    // caller's spelling for the mount, permissions and messages.
++    else if ( !realpath( path, resolved ) )
++        msg = _("udevil: denied 22: cannot stat '%s': %s\n");
++    else if ( path_is_mounted_block( resolved, NULL ) )
+         msg = _("udevil: denied 21: mount path '%s' is already mounted\n");
+     else if ( geteuid() != 0 )
+     {
