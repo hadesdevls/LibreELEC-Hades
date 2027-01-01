@@ -3,9 +3,9 @@
 # Copyright (C) 2018-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="openssh"
-PKG_VERSION="10.7p1"
+PKG_VERSION="10.7p2"
 PKG_SHA256="16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460"
-PKG_LICENSE="BSD-2-Clause AND ISC"
+PKG_LICENSE="BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND Apache-2.0"
 PKG_SITE="https://www.openssh.com/"
 PKG_URL="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/${PKG_NAME}-${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain openssl zlib"
@@ -63,6 +63,25 @@ post_makeinstall_target() {
   mkdir -p ${INSTALL}/usr/lib/libreelec
     cp ${PKG_DIR}/scripts/sshd-default-password ${INSTALL}/usr/lib/libreelec
     sed -e "s|@ROOT_PASSWORD@|${ROOT_PASSWORD}|g" -i ${INSTALL}/usr/lib/libreelec/sshd-default-password
+
+  # The OpenSSH license file predates the bundled libcrux notices.
+  local notices="${INSTALL}/usr/share/licenses/${PKG_NAME}"
+  mkdir -p "${notices}"
+  cp "${PKG_BUILD}/LICENCE" "${ROOT}/licenses/Apache-2.0.txt" "${notices}/"
+  awk '
+    /^\/\*/ { block = ""; collecting = 1 }
+    collecting { block = block $0 ORS }
+    collecting && /\*\// {
+      collecting = 0
+      if (block ~ /Copyright/ && !seen[block]++) {
+        print block
+        count++
+      }
+    }
+    END { if (count != 6) exit 1 }
+  ' "${PKG_BUILD}"/{libcrux_internal.h,libcrux-mlkem-mldsa.c,ssh-mldsa-ecdsa.c,ssh-mldsa-eddsa.c,ed25519.c} \
+    > "${notices}/bundled-notices.txt" || return 1
+  grep -Fq 'MIT License' "${notices}/bundled-notices.txt" || return 1
 
   debug_strip ${INSTALL}/usr
 }
