@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:52:06 +0000
+Subject: [PATCH] drm/i915: Keep static HDR metadata across fastsets and audio
+
+A change in a vendor packet can also run the static HDR update.
+Disabling and re-enabling an unchanged DRM packet risks interrupting
+the signal. Check its enable bit, header, checksum and payload before
+writing. Leave the hardware ECC byte and the padding out of the test.
+
+Check again when enabling audio on native HDMI. If the requested
+packet is missing or different, use the existing writer once and
+report a persistent readback mismatch. Keep the old handling for
+disabled packets, DisplayPort, LSPCON and the optional GMP slot.
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c  | 12 +++-
+ drivers/gpu/drm/i915/display/intel_hdmi.c | 68 ++++++++++++++++++++++-
+ drivers/gpu/drm/i915/display/intel_hdmi.h |  2 +
+ 3 files changed, 78 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index f7f8b6b401e95b4cc53dfaa56b48a27af35092f6..f55efe95fbf2354cd613e43c2160d5eb0c09d6d8 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -3779,6 +3779,16 @@ static void intel_ddi_update_pipe_dp(struct intel_atomic_state *state,
+ 	drm_connector_update_privacy_screen(conn_state);
+ }
+ 
++static void intel_ddi_audio_enable(struct intel_encoder *encoder,
++				   const struct intel_crtc_state *crtc_state,
++				   const struct drm_connector_state *conn_state)
++{
++	intel_audio_codec_enable(encoder, crtc_state, conn_state);
++
++	if (crtc_state->has_audio && intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI))
++		intel_hdmi_sync_drm_infoframe(encoder, crtc_state);
++}
++
+ static void intel_ddi_update_pipe_hdmi(struct intel_encoder *encoder,
+ 				       const struct intel_crtc_state *crtc_state,
+ 				       const struct drm_connector_state *conn_state)
+@@ -5737,7 +5747,7 @@ void intel_ddi_init(struct intel_display *display,
+ 	encoder->post_pll_disable = intel_ddi_post_pll_disable;
+ 	encoder->post_disable = intel_ddi_post_disable;
+ 	encoder->update_pipe = intel_ddi_update_pipe;
+-	encoder->audio_enable = intel_audio_codec_enable;
++	encoder->audio_enable = intel_ddi_audio_enable;
+ 	encoder->audio_disable = intel_audio_codec_disable;
+ 	encoder->get_hw_state = intel_ddi_get_hw_state;
+ 	encoder->sync_state = intel_ddi_sync_state;
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index 8648c112d829c772b084241b0127ccbe58fd81a2..286c4827b837618a49803bdd704236ceaa59b6b8 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -1894,8 +1894,7 @@ static void intel_hdmi_vendor_dip_off(struct intel_encoder *encoder,
+ 
+ /*
+  * Hades: HDR10PLUS_VSIF changes the vendor DIP with a fastset (intel_hdr10plus.h): written again
+- * where it sends HDR10+, or did. Before intel_hdmi_fastset_infoframes(), which reads the control
+- * register of the DIPs once.
++ * where it sends HDR10+, or did. Update it before checking the static metadata slot.
+  */
+ void intel_hdmi_fastset_hdr10plus(struct intel_encoder *encoder,
+ 				  const struct intel_crtc_state *crtc_state)
+@@ -1912,6 +1911,65 @@ void intel_hdmi_fastset_hdr10plus(struct intel_encoder *encoder,
+ 		intel_hdmi_vendor_dip_off(encoder, crtc_state);
+ }
+ 
++/*
++ * A fastset may only be changing the vendor packet. Check the static
++ * metadata in the transcoder, not the last packet we asked it to send.
++ * Byte 3 belongs to the hardware. Neither it nor the last padding byte
++ * is part of the HDMI packet. PB0 at byte 4 is the checksum.
++ */
++static bool intel_hdmi_drm_matches(struct intel_encoder *encoder,
++				   const struct intel_crtc_state *crtc_state,
++				   const u8 *expected)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	intel_reg_t ctl = HSW_TVIDEO_DIP_CTL(display, crtc_state->cpu_transcoder);
++	u32 words[DIV_ROUND_UP(HDMI_INFOFRAME_SIZE(DRM) + 1, 4)];
++	const u8 *bytes = (const u8 *)words;
++
++	if (!(intel_de_read(display, ctl) & VIDEO_DIP_ENABLE_DRM_GLK))
++		return false;
++
++	hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_DRM,
++			   words, sizeof(words));
++
++	return !memcmp(bytes, expected, 3) &&
++	       !memcmp(bytes + 4, expected + 3, HDMI_INFOFRAME_SIZE(DRM) - 3);
++}
++
++/*
++ * Return true when the native HDMI DRM slot was handled here. Keep
++ * the existing paths for SDR, converters and the optional GMP slot.
++ */
++bool intel_hdmi_sync_drm_infoframe(struct intel_encoder *encoder,
++				   const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	const union hdmi_infoframe *frame = &crtc_state->infoframes.drm;
++	u8 expected[HDMI_INFOFRAME_SIZE(DRM)];
++
++	if (!intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI) ||
++	    !crtc_state->has_infoframe ||
++	    intel_hdmi_drm_dip(display) != INTEL_HDMI_DRM_DIP_DRM ||
++	    enc_to_dig_port(encoder)->write_infoframe != hsw_write_infoframe ||
++	    !(crtc_state->infoframes.enable &
++	      intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_DRM)) ||
++	    frame->any.type != HDMI_INFOFRAME_TYPE_DRM ||
++	    hdmi_infoframe_pack_only(frame, expected, sizeof(expected)) != sizeof(expected))
++		return false;
++
++	if (intel_hdmi_drm_matches(encoder, crtc_state, expected))
++		return true;
++
++	/* The writer disables its own slot before programming the payload. */
++	intel_hdmi_write_drm_infoframe(encoder, crtc_state);
++	if (!intel_hdmi_drm_matches(encoder, crtc_state, expected))
++		drm_warn_ratelimited(display->drm,
++				     "%s: HDR metadata register readback differs after write\n",
++				     encoder->base.name);
++
++	return true;
++}
++
+ void intel_hdmi_fastset_infoframes(struct intel_encoder *encoder,
+ 				   const struct intel_crtc_state *crtc_state,
+ 				   const struct drm_connector_state *conn_state)
+@@ -1919,12 +1977,16 @@ void intel_hdmi_fastset_infoframes(struct intel_encoder *encoder,
+ 	struct intel_display *display = to_intel_display(encoder);
+ 	intel_reg_t reg = HSW_TVIDEO_DIP_CTL(display,
+ 					    crtc_state->cpu_transcoder);
+-	u32 val = intel_de_read(display, reg);
++	u32 val;
+ 	/* Hades: the DIP of the DRM InfoFrame (intel_hdmi_gmp_hdr.h) */
+ 	const bool gmp = intel_hdmi_drm_in_gmp(crtc_state);
+ 	const unsigned int type = gmp ? HDMI_PACKET_TYPE_GAMUT_METADATA : HDMI_INFOFRAME_TYPE_DRM;
+ 	const u32 slot = gmp ? VIDEO_DIP_ENABLE_GMP_HSW : VIDEO_DIP_ENABLE_DRM_GLK;
+ 
++	if (intel_hdmi_sync_drm_infoframe(encoder, crtc_state))
++		return;
++
++	val = intel_de_read(display, reg);
+ 	if ((crtc_state->infoframes.enable &
+ 		intel_hdmi_infoframe_enable(type)) == 0 &&
+ 			(val & slot) == 0)
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.h b/drivers/gpu/drm/i915/display/intel_hdmi.h
+index 5b643f809c89397f97c461f63e71d8fb796b342e..6f36f193cdbcd7b3dfa0fad0273a51d7ab8fa599 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.h
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.h
+@@ -42,6 +42,8 @@ u32 intel_hdmi_infoframes_enabled(struct intel_encoder *encoder,
+ u32 intel_hdmi_infoframe_enable(unsigned int type);
+ void intel_hdmi_read_gcp_infoframe(struct intel_encoder *encoder,
+ 				   struct intel_crtc_state *crtc_state);
++bool intel_hdmi_sync_drm_infoframe(struct intel_encoder *encoder,
++				   const struct intel_crtc_state *crtc_state);
+ void intel_hdmi_fastset_infoframes(struct intel_encoder *encoder,
+ 				   const struct intel_crtc_state *crtc_state,
+ 				   const struct drm_connector_state *conn_state);

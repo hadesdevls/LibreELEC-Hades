@@ -1,0 +1,616 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:00:00 +0000
+Subject: [PATCH] drm/i915/hdmi: the HDR metadata in another slot, as a choice
+
+Some Sony TVs (A95L, Bravia 8 II) go back and forth between SDR and HDR
+during HDR10 for as long as sound goes out over the same HDMI port, and
+stay in HDR with the sound elsewhere: on Alder Lake, on Arrow Lake and
+on Lunar Lake (issue #98). The registers hold the DRM InfoFrame all that
+time, and the vendor InfoFrame of Dolby Vision does reach those TVs with
+the same sound. What leaves the port has not been measured, so neither
+the cause nor a cure is known.
+
+The hardware has other slots that carry any packet. Add the parameter
+hdmi_hdr_slot (i915 and xe, display version 10 and later), so that the
+owner of such a TV can try them: 1 the gamut metadata one, which nothing
+uses over HDMI, 2 the one of the SPD InfoFrame, 3 the vendor one where
+nothing else needs it (HDR10+, 3D, or the HDMI VIC of a display that does
+not take the CTA one). By default it is 0 and what goes out is the same
+as before.
+
+The slot is chosen in the atomic check, is kept for as long as the mode
+and HDR are, and is found again by the readout from what the slots hold.
+Display version 9 keeps its own parameter (hdmi_hdr_gmp).
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c           |   1 +
+ drivers/gpu/drm/i915/display/intel_display_types.h |   2 +
+ drivers/gpu/drm/i915/display/intel_dp.c            |   5 +-
+ drivers/gpu/drm/i915/display/intel_hdmi.c          | 225 +++++++++++++++++----
+ drivers/gpu/drm/i915/display/intel_hdmi.h          |   1 +
+ drivers/gpu/drm/i915/display/intel_hdmi_gmp_hdr.h  |  76 ++++++-
+ 6 files changed, 258 insertions(+), 52 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index a94de1ba8a0958357bd888fedd1649e4bdccf4b0..bbf4f27c465bb28d3637f1be0632d37062e7990b 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -4359,6 +4359,7 @@ static void intel_ddi_get_config(struct intel_encoder *encoder,
+ 	intel_ddi_compute_min_voltage_level(pipe_config);
+ 
+ 	intel_hdmi_read_gcp_infoframe(encoder, pipe_config);
++	intel_hdmi_read_drm_dip(encoder, pipe_config); /* Hades */
+ 
+ 	intel_read_infoframe(encoder, pipe_config,
+ 			     HDMI_INFOFRAME_TYPE_AVI,
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index dc3e88eeca9c904a2b697badda6f025d005d1f0c..41369c15760fdb90c7b1e510265fe19ecefab3e9 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -1327,6 +1327,8 @@ struct intel_crtc_state {
+ 	 * (intel_hdmi_vsif_fastset_vendor()).
+ 	 */
+ 	bool hdmi_vsif_decided;
++	/* Hades: the DIP of the DRM InfoFrame of HDMI (enum intel_hdmi_drm_dip, intel_hdmi_gmp_hdr.h) */
++	u8 hdmi_drm_dip;
+ 	bool hdmi_vsif_dropped;
+ 
+ 	/* Controls for the clock computation, to override various stages. */
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 334b173666d0ca55dbfaa85b2024d03d4322d0df..d4d998e2d88f888f283bfe8acb0c27fbdfa2872a 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -6322,9 +6322,8 @@ static void intel_read_dp_hdr_metadata_infoframe_sdp(struct intel_encoder *encod
+ 		return;
+ 
+ 	/*
+-	 * Hades: the gamut metadata DIP of an HDMI port of display version 9 carries the DRM
+-	 * InfoFrame of HDMI there (intel_hdmi_gmp_hdr.h), which intel_hdmi_read_drm_infoframe()
+-	 * reads: no DisplayPort SDP
++	 * Hades: the gamut metadata DIP of an HDMI port can carry the DRM InfoFrame of HDMI
++	 * (intel_hdmi_gmp_hdr.h), which intel_hdmi_read_drm_infoframe() reads: no DisplayPort SDP
+ 	 */
+ 	if (intel_hdmi_drm_in_gmp(crtc_state))
+ 		return;
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index 2fa9b55e9820add88fc2719aa991487e6e6de806..8eca72e28afc0791581690ab59396f16d6ccd411 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -748,9 +748,31 @@ static enum intel_hdmi_drm_dip intel_hdmi_drm_dip(struct intel_display *display)
+ bool intel_hdmi_drm_in_gmp(const struct intel_crtc_state *crtc_state)
+ {
+ 	return intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI) &&
+-	       intel_hdmi_drm_dip(to_intel_display(crtc_state)) == INTEL_HDMI_DRM_DIP_GMP;
++	       crtc_state->hdmi_drm_dip == INTEL_HDMI_DRM_DIP_GMP;
+ }
+ 
++/*
++ * Hades: the DRM InfoFrame of this configuration took the DIP of the InfoFrame @type (the SPD or the
++ * vendor one), which is then not sent
++ */
++static bool intel_hdmi_drm_took_dip(const struct intel_crtc_state *crtc_state, unsigned int type)
++{
++	return type != HDMI_INFOFRAME_TYPE_DRM &&
++	       intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI) &&
++	       intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip) == type;
++}
++
++/*
++ * Hades: which slot the HDR metadata of HDMI goes out in (intel_hdmi_gmp_hdr.h), for a display that
++ * loses them in their own while sound goes out over the same port
++ */
++static int hdmi_hdr_slot;
++module_param(hdmi_hdr_slot, int, 0644);
++MODULE_PARM_DESC(hdmi_hdr_slot,
++	"HDMI, display version 10 and later: the slot of the HDR metadata (0: their own [default], "
++	"1: the gamut metadata one, 2: the one of the source's name, 3: the vendor one where it is "
++	"free, else 1; applies from the next mode or start of HDR)");
++
+ u32 intel_hdmi_infoframes_enabled(struct intel_encoder *encoder,
+ 				  const struct intel_crtc_state *crtc_state)
+ {
+@@ -899,11 +921,14 @@ static void intel_hdmi_log_infoframe(struct intel_encoder *encoder,
+ 			 encoder->base.name, hades_if_pipe(crtc_state),
+ 			 packed[6], packed[5], packed[4], n, bytes,
+ 			 st->suppressed ? " (changes not said since the last line: see next)" : "");
+-	else if (type == HDMI_INFOFRAME_TYPE_DRM && intel_hdmi_drm_in_gmp(crtc_state))
++	else if (type == HDMI_INFOFRAME_TYPE_DRM &&
++		 crtc_state->hdmi_drm_dip != INTEL_HDMI_DRM_DIP_DRM)
+ 		drm_info(display->drm,
+-			 "Hades: %s pipe %c: %s InfoFrame in the gamut metadata slot (i915.hdmi_hdr_gmp), %d bytes: %s\n",
++			 "Hades: %s pipe %c: %s InfoFrame in the %s slot (%s.%s), %d bytes: %s\n",
+ 			 encoder->base.name, hades_if_pipe(crtc_state),
+-			 hades_infoframe_name(type), n, bytes);
++			 hades_infoframe_name(type),
++			 intel_hdmi_drm_dip_name(crtc_state->hdmi_drm_dip), KBUILD_MODNAME,
++			 DISPLAY_VER(display) >= 10 ? "hdmi_hdr_slot" : "hdmi_hdr_gmp", n, bytes);
+ 	else
+ 		drm_info(display->drm, "Hades: %s pipe %c: %s InfoFrame, %d bytes: %s\n",
+ 			 encoder->base.name, hades_if_pipe(crtc_state),
+@@ -926,6 +951,12 @@ static void intel_write_infoframe(struct intel_encoder *encoder,
+ 	u8 buffer[VIDEO_DIP_DATA_SIZE];
+ 	ssize_t len;
+ 
++	/* Hades: the DIP has the HDR metadata, which intel_hdmi_write_drm_infoframe() writes */
++	if (intel_hdmi_drm_took_dip(crtc_state, type)) {
++		intel_hdmi_log_infoframe(encoder, crtc_state, type, NULL, 0, true);
++		return;
++	}
++
+ 	if ((crtc_state->infoframes.enable &
+ 	     intel_hdmi_infoframe_enable(type)) == 0) {
+ 		/* Hades: said when a slot that had a packet goes off */
+@@ -951,20 +982,20 @@ static void intel_write_infoframe(struct intel_encoder *encoder,
+ }
+ 
+ /*
+- * Hades: the DRM InfoFrame in the gamut metadata DIP (intel_hdmi_gmp_hdr.h), packed as
++ * Hades: the DRM InfoFrame in a DIP that is not its own (intel_hdmi_gmp_hdr.h), packed as
+  * intel_write_infoframe() packs it, then read back: the DIP has to hold what was written
+  */
+-static void intel_hdmi_write_gmp_drm_infoframe(struct intel_encoder *encoder,
+-					       const struct intel_crtc_state *crtc_state)
++static void intel_hdmi_write_drm_infoframe_elsewhere(struct intel_encoder *encoder,
++						     const struct intel_crtc_state *crtc_state)
+ {
+ 	struct intel_digital_port *dig_port = enc_to_dig_port(encoder);
++	const unsigned int type = intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip);
+ 	const union hdmi_infoframe *frame = &crtc_state->infoframes.drm;
+ 	u8 buffer[VIDEO_DIP_DATA_SIZE] = {};
+ 	u8 back[VIDEO_DIP_DATA_SIZE];
+ 	ssize_t len;
+ 
+-	if ((crtc_state->infoframes.enable &
+-	     intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)) == 0) {
++	if ((crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(type)) == 0) {
+ 		intel_hdmi_log_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_DRM,
+ 					 NULL, 0, true);
+ 		return;
+@@ -976,24 +1007,23 @@ static void intel_hdmi_write_gmp_drm_infoframe(struct intel_encoder *encoder,
+ 		return;
+ 
+ 	intel_hdmi_log_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_DRM, buffer, len, false);
+-	dig_port->write_infoframe(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA,
+-				  buffer, len);
++	dig_port->write_infoframe(encoder, crtc_state, type, buffer, len);
+ 
+ 	/* (byte 3 is no part of the packet: i915 reads past it, intel_read_infoframe()) */
+-	dig_port->read_infoframe(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA,
+-				 back, sizeof(back));
++	dig_port->read_infoframe(encoder, crtc_state, type, back, sizeof(back));
+ 	if (memcmp(back, buffer, 3) || memcmp(back + 4, buffer + 4, len - 4))
+ 		drm_err(encoder->base.dev,
+-			"Hades: %s: the gamut metadata DIP does not hold the DRM InfoFrame written to it (read back: %*ph)\n",
+-			encoder->base.name, (int)len, back);
++			"Hades: %s: the %s DIP does not hold the DRM InfoFrame written to it (read back: %*ph)\n",
++			encoder->base.name, intel_hdmi_drm_dip_name(crtc_state->hdmi_drm_dip),
++			(int)len, back);
+ }
+ 
+ /* Hades: the DRM InfoFrame, in the DIP that the configuration puts it in */
+ static void intel_hdmi_write_drm_infoframe(struct intel_encoder *encoder,
+ 					   const struct intel_crtc_state *crtc_state)
+ {
+-	if (intel_hdmi_drm_in_gmp(crtc_state))
+-		intel_hdmi_write_gmp_drm_infoframe(encoder, crtc_state);
++	if (intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip) != HDMI_INFOFRAME_TYPE_DRM)
++		intel_hdmi_write_drm_infoframe_elsewhere(encoder, crtc_state);
+ 	else
+ 		intel_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_DRM,
+ 				      &crtc_state->infoframes.drm);
+@@ -1059,7 +1089,8 @@ void intel_read_infoframe(struct intel_encoder *encoder,
+ 	int ret;
+ 
+ 	if ((crtc_state->infoframes.enable &
+-	     intel_hdmi_infoframe_enable(type)) == 0)
++	     intel_hdmi_infoframe_enable(type)) == 0 ||
++	    intel_hdmi_drm_took_dip(crtc_state, type)) /* Hades: the HDR metadata are there */
+ 		return;
+ 
+ 	dig_port->read_infoframe(encoder, crtc_state,
+@@ -1083,8 +1114,8 @@ void intel_read_infoframe(struct intel_encoder *encoder,
+ }
+ 
+ /*
+- * Hades: the readout of the DRM InfoFrame; from the gamut metadata DIP where the configuration
+- * puts it there (intel_hdmi_gmp_hdr.h), and only if that DIP holds a DRM InfoFrame
++ * Hades: the readout of the DRM InfoFrame; from the DIP that the configuration puts it in
++ * (intel_hdmi_gmp_hdr.h), and only if that DIP holds a DRM InfoFrame
+  */
+ void intel_hdmi_read_drm_infoframe(struct intel_encoder *encoder,
+ 				   struct intel_crtc_state *crtc_state)
+@@ -1092,24 +1123,58 @@ void intel_hdmi_read_drm_infoframe(struct intel_encoder *encoder,
+ 	struct intel_digital_port *dig_port = enc_to_dig_port(encoder);
+ 	u8 buffer[VIDEO_DIP_DATA_SIZE];
+ 
+-	if (!intel_hdmi_drm_in_gmp(crtc_state)) {
++	const unsigned int type = intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip);
++
++	if (type == HDMI_INFOFRAME_TYPE_DRM) {
+ 		intel_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_DRM,
+ 				     &crtc_state->infoframes.drm);
+ 		return;
+ 	}
+ 
+-	if ((crtc_state->infoframes.enable &
+-	     intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)) == 0)
++	if ((crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(type)) == 0)
+ 		return;
+ 
+-	dig_port->read_infoframe(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA,
+-				 buffer, sizeof(buffer));
++	dig_port->read_infoframe(encoder, crtc_state, type, buffer, sizeof(buffer));
+ 	if (intel_hdmi_drm_of_gmp_dip(&crtc_state->infoframes.drm, buffer, sizeof(buffer)))
+ 		drm_dbg_kms(encoder->base.dev,
+-			    "the gamut metadata DIP holds no DRM InfoFrame that unpacks (header %02x %02x %02x)\n",
++			    "the %s DIP holds no DRM InfoFrame that unpacks (header %02x %02x %02x)\n",
++			    intel_hdmi_drm_dip_name(crtc_state->hdmi_drm_dip),
+ 			    buffer[0], buffer[1], buffer[2]);
+ }
+ 
++/*
++ * Hades: the DIP that holds the DRM InfoFrame of the configuration on the screen, for its readout;
++ * before the SPD and the vendor InfoFrames are read, whose DIP it may be (intel_hdmi_gmp_hdr.h)
++ */
++void intel_hdmi_read_drm_dip(struct intel_encoder *encoder, struct intel_crtc_state *crtc_state)
++{
++	static const u8 others[] = {
++		INTEL_HDMI_DRM_DIP_GMP, INTEL_HDMI_DRM_DIP_SPD, INTEL_HDMI_DRM_DIP_VENDOR,
++	};
++	struct intel_digital_port *dig_port = enc_to_dig_port(encoder);
++	int i;
++
++	if (!intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI))
++		return;
++
++	crtc_state->hdmi_drm_dip = intel_hdmi_drm_dip(to_intel_display(encoder));
++	if (crtc_state->hdmi_drm_dip != INTEL_HDMI_DRM_DIP_DRM)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(others); i++) {
++		const unsigned int type = intel_hdmi_drm_dip_type(others[i]);
++		u32 header;
++
++		if ((crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(type)) == 0)
++			continue;
++		dig_port->read_infoframe(encoder, crtc_state, type, &header, sizeof(header));
++		if (intel_hdmi_dip_holds_drm((const u8 *)&header)) {
++			crtc_state->hdmi_drm_dip = others[i];
++			return;
++		}
++	}
++}
++
+ /*
+  * Hades: the HDR10+ application version that the EDID read at detect declares, -1 for none
+  * (hdr10plus_sink of struct intel_connector, which detect writes as it writes dv_sink)
+@@ -1121,8 +1186,8 @@ static int intel_hdmi_hdr10plus_receiver(const struct intel_connector *connector
+ 
+ /*
+  * Hades: the CTA VIC with which the mode of this configuration goes out in the AVI InfoFrame, in
+- * place of its HDMI VIC, for HDR10+ (intel_hdr10plus_cta_vic()); 0 where it goes out as DRM
+- * signals it.
++ * place of its HDMI VIC, for HDR10+ (intel_hdr10plus_cta_vic()) and where the vendor DIP has the HDR
++ * metadata (i915.hdmi_hdr_slot, intel_hdmi_choose_drm_dip()); 0 where it goes out as DRM signals it.
+  */
+ static u8 intel_hdmi_hdr10plus_cta_vic(const struct intel_crtc_state *crtc_state,
+ 				       const struct drm_connector_state *conn_state)
+@@ -1132,6 +1197,7 @@ static u8 intel_hdmi_hdr10plus_cta_vic(const struct intel_crtc_state *crtc_state
+ 	const struct drm_display_mode *mode = &crtc_state->hw.adjusted_mode;
+ 	struct intel_atomic_state *state = crtc_state->uapi.state ?
+ 		to_intel_atomic_state(crtc_state->uapi.state) : NULL;
++	const bool hdr = crtc_state->hdmi_drm_dip == INTEL_HDMI_DRM_DIP_VENDOR;
+ 	struct hdmi_vendor_infoframe vsi;
+ 	bool listed = false, kept = false, same_mode = false;
+ 	u8 cta_vic, hdmi_vic = 0, old_avi_vic = 0, vic;
+@@ -1160,8 +1226,8 @@ static u8 intel_hdmi_hdr10plus_cta_vic(const struct intel_crtc_state *crtc_state
+ 	}
+ 
+ 	vic = intel_hdr10plus_cta_vic(hdmi_vic, cta_vic, info->hdmi.scdc.supported, listed,
+-				      intel_hdmi_hdr10plus_receiver(to_intel_connector(connector)) >= 0,
+-				      conn_state->hdr10plus_vsif != NULL, kept);
++				      hdr || intel_hdmi_hdr10plus_receiver(to_intel_connector(connector)) >= 0,
++				      hdr || conn_state->hdr10plus_vsif, kept);
+ 	/* Hades (linux-9999): not where a fastset would have to change the AVI InfoFrame */
+ 	if (intel_hdr10plus_cta_vic_needs_modeset(vic, old_avi_vic, same_mode,
+ 						  state && state->base.allow_modeset))
+@@ -1169,6 +1235,70 @@ static u8 intel_hdmi_hdr10plus_cta_vic(const struct intel_crtc_state *crtc_state
+ 	return vic;
+ }
+ 
++/*
++ * Hades: nothing but the HDR metadata needs the vendor DIP of this configuration (@old: the one on
++ * the screen, or NULL)
++ */
++static bool intel_hdmi_vendor_dip_free(const struct intel_crtc_state *crtc_state,
++				       const struct drm_connector_state *conn_state,
++				       const struct intel_crtc_state *old)
++{
++	struct drm_connector *connector = conn_state->connector;
++	const struct drm_display_info *info = &connector->display_info;
++	const struct drm_display_mode *mode = &crtc_state->hw.adjusted_mode;
++	struct hdmi_vendor_infoframe vsi;
++	u8 cta_vic;
++	int i;
++
++	/* (HDR10+ starts and ends within a mode) */
++	if (conn_state->hdr10plus_vsif ||
++	    intel_hdmi_hdr10plus_receiver(to_intel_connector(connector)) >= 0)
++		return false;
++	if (to_intel_digital_connector_state(conn_state)->dv_lab_standard)
++		return crtc_state->dv_lab_hdr10t;
++	/* (3D says so there, and the mode after it that it ended: HDMI 2.0 Appendix F) */
++	if ((mode->flags & DRM_MODE_FLAG_3D_MASK) ||
++	    (old && old->hw.active && (old->hw.adjusted_mode.flags & DRM_MODE_FLAG_3D_MASK)))
++		return false;
++	if (drm_hdmi_vendor_infoframe_from_display_mode(&vsi, connector, mode) || !vsi.vic)
++		return true;
++
++	/* an HDMI VIC: only where the display takes the CTA VIC of the mode in its place */
++	cta_vic = drm_match_cea_mode(mode);
++	if (!cta_vic || !info->hdmi.scdc.supported || !info->vics)
++		return false;
++	for (i = 0; i < info->vics_len; i++)
++		if (info->vics[i] == cta_vic)
++			return true;
++	return false;
++}
++
++/* Hades: the DIP of the DRM InfoFrame of a new configuration (intel_hdmi_gmp_hdr.h) */
++static void intel_hdmi_choose_drm_dip(struct intel_crtc_state *crtc_state,
++				      const struct drm_connector_state *conn_state)
++{
++	struct intel_atomic_state *state = crtc_state->uapi.state ?
++		to_intel_atomic_state(crtc_state->uapi.state) : NULL;
++	enum intel_hdmi_drm_dip kept = INTEL_HDMI_DRM_DIP_NONE;
++	const struct intel_crtc_state *old = NULL;
++
++	crtc_state->hdmi_drm_dip = intel_hdmi_drm_dip(to_intel_display(crtc_state));
++	if (crtc_state->hdmi_drm_dip != INTEL_HDMI_DRM_DIP_DRM ||
++	    !crtc_state->has_infoframe || !conn_state->hdr_output_metadata)
++		return;
++
++	if (state && crtc_state->uapi.crtc)
++		old = intel_atomic_get_old_crtc_state(state, to_intel_crtc(crtc_state->uapi.crtc));
++	if (old && old->hw.active && old->infoframes.drm.any.type == HDMI_INFOFRAME_TYPE_DRM &&
++	    intel_crtc_has_type(old, INTEL_OUTPUT_HDMI) &&
++	    drm_mode_equal(&old->hw.adjusted_mode, &crtc_state->hw.adjusted_mode))
++		kept = old->hdmi_drm_dip;
++
++	crtc_state->hdmi_drm_dip =
++		intel_hdmi_drm_dip_choice(READ_ONCE(hdmi_hdr_slot), kept,
++					  intel_hdmi_vendor_dip_free(crtc_state, conn_state, old));
++}
++
+ static bool
+ intel_hdmi_compute_avi_infoframe(struct intel_encoder *encoder,
+ 				 struct intel_crtc_state *crtc_state,
+@@ -1270,7 +1400,8 @@ intel_hdmi_compute_spd_infoframe(struct intel_encoder *encoder,
+ 	struct hdmi_spd_infoframe *frame = &crtc_state->infoframes.spd.spd;
+ 	int ret;
+ 
+-	if (!crtc_state->has_infoframe)
++	/* Hades: ... nor where its DIP has the HDR metadata (intel_hdmi_gmp_hdr.h) */
++	if (!crtc_state->has_infoframe || crtc_state->hdmi_drm_dip == INTEL_HDMI_DRM_DIP_SPD)
+ 		return true;
+ 
+ 	crtc_state->infoframes.enable |=
+@@ -1476,8 +1607,12 @@ intel_hdmi_compute_hdmi_infoframe(struct intel_encoder *encoder,
+ 			return false;
+ 	}
+ 
+-	/* Hades: ... and then no vendor InfoFrame, where HDR10+ does not take the DIP */
+-	if (crtc_state->hdmi_vsif_dropped && !conn_state->hdr10plus_vsif) {
++	/*
++	 * Hades: ... and then no vendor InfoFrame, where HDR10+ does not take the DIP; nor where the
++	 * HDR metadata take it (intel_hdmi_gmp_hdr.h)
++	 */
++	if ((crtc_state->hdmi_vsif_dropped && !conn_state->hdr10plus_vsif) ||
++	    crtc_state->hdmi_drm_dip == INTEL_HDMI_DRM_DIP_VENDOR) {
+ 		memset(&crtc_state->infoframes.hdmi, 0, sizeof(crtc_state->infoframes.hdmi));
+ 		crtc_state->infoframes.enable &=
+ 			~intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_VENDOR);
+@@ -1493,8 +1628,8 @@ intel_hdmi_compute_drm_infoframe(struct intel_encoder *encoder,
+ {
+ 	struct intel_display *display = to_intel_display(encoder);
+ 	struct hdmi_drm_infoframe *frame = &crtc_state->infoframes.drm.drm;
+-	/* Hades: in its own DIP, or in the gamut metadata DIP (intel_hdmi_gmp_hdr.h) */
+-	const enum intel_hdmi_drm_dip dip = intel_hdmi_drm_dip(display);
++	/* Hades: in its own DIP, or in another one (intel_hdmi_choose_drm_dip()) */
++	const enum intel_hdmi_drm_dip dip = crtc_state->hdmi_drm_dip;
+ 	int ret;
+ 
+ 	if (dip == INTEL_HDMI_DRM_DIP_NONE)
+@@ -1923,22 +2058,23 @@ static bool intel_hdmi_drm_matches(struct intel_encoder *encoder,
+ {
+ 	struct intel_display *display = to_intel_display(encoder);
+ 	intel_reg_t ctl = HSW_TVIDEO_DIP_CTL(display, crtc_state->cpu_transcoder);
++	const unsigned int type = intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip);
+ 	u32 words[DIV_ROUND_UP(HDMI_INFOFRAME_SIZE(DRM) + 1, 4)];
+ 	const u8 *bytes = (const u8 *)words;
+ 
+-	if (!(intel_de_read(display, ctl) & VIDEO_DIP_ENABLE_DRM_GLK))
++	if (!(intel_de_read(display, ctl) & hsw_infoframe_enable(type)))
+ 		return false;
+ 
+-	hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_DRM,
+-			   words, sizeof(words));
++	hsw_read_infoframe(encoder, crtc_state, type, words, sizeof(words));
+ 
+ 	return !memcmp(bytes, expected, 3) &&
+ 	       !memcmp(bytes + 4, expected + 3, HDMI_INFOFRAME_SIZE(DRM) - 3);
+ }
+ 
+ /*
+- * Return true when the native HDMI DRM slot was handled here. Keep
+- * the existing paths for SDR, converters and the optional GMP slot.
++ * Return true when the HDR metadata of native HDMI were handled here,
++ * in whichever slot they are. Keep the existing paths for SDR,
++ * converters and the optional GMP slot of display version 9.
+  */
+ bool intel_hdmi_sync_drm_infoframe(struct intel_encoder *encoder,
+ 				   const struct intel_crtc_state *crtc_state)
+@@ -1952,7 +2088,7 @@ bool intel_hdmi_sync_drm_infoframe(struct intel_encoder *encoder,
+ 	    intel_hdmi_drm_dip(display) != INTEL_HDMI_DRM_DIP_DRM ||
+ 	    enc_to_dig_port(encoder)->write_infoframe != hsw_write_infoframe ||
+ 	    !(crtc_state->infoframes.enable &
+-	      intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_DRM)) ||
++	      intel_hdmi_infoframe_enable(intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip))) ||
+ 	    frame->any.type != HDMI_INFOFRAME_TYPE_DRM ||
+ 	    hdmi_infoframe_pack_only(frame, expected, sizeof(expected)) != sizeof(expected))
+ 		return false;
+@@ -1979,9 +2115,8 @@ void intel_hdmi_fastset_infoframes(struct intel_encoder *encoder,
+ 					    crtc_state->cpu_transcoder);
+ 	u32 val;
+ 	/* Hades: the DIP of the DRM InfoFrame (intel_hdmi_gmp_hdr.h) */
+-	const bool gmp = intel_hdmi_drm_in_gmp(crtc_state);
+-	const unsigned int type = gmp ? HDMI_PACKET_TYPE_GAMUT_METADATA : HDMI_INFOFRAME_TYPE_DRM;
+-	const u32 slot = gmp ? VIDEO_DIP_ENABLE_GMP_HSW : VIDEO_DIP_ENABLE_DRM_GLK;
++	const unsigned int type = intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip);
++	const u32 slot = hsw_infoframe_enable(type);
+ 
+ 	if (intel_hdmi_sync_drm_infoframe(encoder, crtc_state))
+ 		return;
+@@ -3657,6 +3792,8 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 	intel_hdmi_compute_gcp_infoframe(encoder, pipe_config,
+ 					 conn_state);
+ 
++	intel_hdmi_choose_drm_dip(pipe_config, conn_state); /* Hades */
++
+ 	if (!intel_hdmi_compute_avi_infoframe(encoder, pipe_config, conn_state)) {
+ 		drm_dbg_kms(display->drm, "bad AVI infoframe\n");
+ 		/* Hades: with the tunnel, the AVI InfoFrame needs the CTA VIC of the mode */
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.h b/drivers/gpu/drm/i915/display/intel_hdmi.h
+index 6f36f193cdbcd7b3dfa0fad0273a51d7ab8fa599..1788a2b9df753d43af89cd114c59d56ab3de5e3d 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.h
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.h
+@@ -51,6 +51,7 @@ void intel_hdmi_read_hdr10plus(struct intel_encoder *encoder, struct intel_crtc_
+ void intel_hdmi_read_drm_infoframe(struct intel_encoder *encoder,
+ 				   struct intel_crtc_state *crtc_state);
+ bool intel_hdmi_drm_in_gmp(const struct intel_crtc_state *crtc_state);
++void intel_hdmi_read_drm_dip(struct intel_encoder *encoder, struct intel_crtc_state *crtc_state);
+ void intel_hdmi_fastset_hdr10plus(struct intel_encoder *encoder,
+ 				  const struct intel_crtc_state *crtc_state);
+ void intel_read_infoframe(struct intel_encoder *encoder,
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi_gmp_hdr.h b/drivers/gpu/drm/i915/display/intel_hdmi_gmp_hdr.h
+index 3104b3af87e2f9ac85b13b729e127fb1d0952263..f81bf29c46f382000f6641b1b88b6b6defcdba1b 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi_gmp_hdr.h
++++ b/drivers/gpu/drm/i915/display/intel_hdmi_gmp_hdr.h
+@@ -21,6 +21,23 @@
+  * is the bit of infoframes.enable that says it is sent (that of the DIP it goes in, as over
+  * DisplayPort), the DIP that intel_hdmi.c writes and reads it in, and, on readout, the check that
+  * the DIP holds a DRM InfoFrame and not some other packet.
++ *
++ * i915.hdmi_hdr_slot (xe.hdmi_hdr_slot), display version 10 and later: some Sony TVs (A95L, Bravia
++ * 8 II) go back and forth between SDR and HDR during HDR10 for as long as sound goes out over the
++ * same HDMI port, and stay in HDR with the sound elsewhere, on Alder Lake, Arrow Lake and Lunar Lake
++ * (issue #98). The registers hold the DRM InfoFrame all that time, and the Dolby VSIF, in the vendor
++ * DIP, does reach those TVs with the same sound. What leaves the port has not been measured, so
++ * which slots do is not known either: the choice puts the InfoFrame in another one, and by default
++ * nothing changes.
++ *  1: the gamut metadata DIP, which nothing uses over HDMI. The manual of Tiger Lake (volume 12,
++ *     "Transcoder Video Data Island Packet") lists it for HDMI and says that the hardware assumes
++ *     nothing of what it holds.
++ *  2: the SPD DIP, in place of the name of the source, which is optional, while HDR goes out.
++ *  3: the vendor DIP, where nothing else needs it: not to a display that declares HDR10+, nor with
++ *     3D, and at the 4K modes with an HDMI VIC only where the display takes their CTA VIC in the AVI
++ *     InfoFrame (as for HDR10+, intel_hdr10plus.h). Elsewhere, as 1.
++ * A change of the parameter applies from the next mode or the next start of HDR: a commit that
++ * keeps both must not be made to need a modeset (intel_hdmi_drm_dip_choice()).
+  */
+ #ifndef __INTEL_HDMI_GMP_HDR_H__
+ #define __INTEL_HDMI_GMP_HDR_H__
+@@ -33,7 +50,9 @@
+ enum intel_hdmi_drm_dip {
+ 	INTEL_HDMI_DRM_DIP_NONE,	/* not sent: no HDR_OUTPUT_METADATA on the port */
+ 	INTEL_HDMI_DRM_DIP_DRM,		/* its own DIP: display version 10 and later */
+-	INTEL_HDMI_DRM_DIP_GMP,		/* the gamut metadata DIP: display version 9, by choice */
++	INTEL_HDMI_DRM_DIP_GMP,		/* the gamut metadata DIP, by choice */
++	INTEL_HDMI_DRM_DIP_SPD,		/* the SPD DIP, by choice: display version 10 and later */
++	INTEL_HDMI_DRM_DIP_VENDOR,	/* the vendor DIP, by choice: likewise */
+ };
+ 
+ /* @gmp: i915.hdmi_hdr_gmp */
+@@ -46,6 +65,30 @@ static inline enum intel_hdmi_drm_dip intel_hdmi_drm_dip_of(int display_ver, boo
+ 	return INTEL_HDMI_DRM_DIP_NONE;
+ }
+ 
++/*
++ * The DIP for the DRM InfoFrame of a configuration that sends one, on display version 10 and later.
++ * @asked: i915.hdmi_hdr_slot; what it does not know is as 0
++ * @kept: the DIP of the configuration on the screen, if that one has the same mode and sends a DRM
++ *	InfoFrame; else INTEL_HDMI_DRM_DIP_NONE
++ * @vendor_free: nothing else needs the vendor DIP
++ */
++static inline enum intel_hdmi_drm_dip
++intel_hdmi_drm_dip_choice(int asked, enum intel_hdmi_drm_dip kept, bool vendor_free)
++{
++	enum intel_hdmi_drm_dip dip = INTEL_HDMI_DRM_DIP_DRM;
++
++	if (kept != INTEL_HDMI_DRM_DIP_NONE)
++		dip = kept;
++	else if (asked == 1)
++		dip = INTEL_HDMI_DRM_DIP_GMP;
++	else if (asked == 2)
++		dip = INTEL_HDMI_DRM_DIP_SPD;
++	else if (asked == 3)
++		dip = INTEL_HDMI_DRM_DIP_VENDOR;
++
++	return dip == INTEL_HDMI_DRM_DIP_VENDOR && !vendor_free ? INTEL_HDMI_DRM_DIP_GMP : dip;
++}
++
+ /*
+  * The kernel parameter that changes what an HDMI port of display version @display_ver offers (the
+  * DIP of its DRM InfoFrame, and with it HDR_OUTPUT_METADATA), as it is written on the kernel line;
+@@ -61,8 +104,31 @@ static inline const char *intel_hdmi_boot_option(int display_ver)
+ /* the packet type whose bit of infoframes.enable, and whose DIP, carry the DRM InfoFrame */
+ static inline unsigned int intel_hdmi_drm_dip_type(enum intel_hdmi_drm_dip dip)
+ {
+-	return dip == INTEL_HDMI_DRM_DIP_GMP ? HDMI_PACKET_TYPE_GAMUT_METADATA :
+-					       HDMI_INFOFRAME_TYPE_DRM;
++	switch (dip) {
++	case INTEL_HDMI_DRM_DIP_GMP:
++		return HDMI_PACKET_TYPE_GAMUT_METADATA;
++	case INTEL_HDMI_DRM_DIP_SPD:
++		return HDMI_INFOFRAME_TYPE_SPD;
++	case INTEL_HDMI_DRM_DIP_VENDOR:
++		return HDMI_INFOFRAME_TYPE_VENDOR;
++	default:
++		return HDMI_INFOFRAME_TYPE_DRM;
++	}
++}
++
++/* ... and its name, for the kernel log */
++static inline const char *intel_hdmi_drm_dip_name(enum intel_hdmi_drm_dip dip)
++{
++	switch (dip) {
++	case INTEL_HDMI_DRM_DIP_GMP:
++		return "gamut metadata";
++	case INTEL_HDMI_DRM_DIP_SPD:
++		return "SPD";
++	case INTEL_HDMI_DRM_DIP_VENDOR:
++		return "vendor-specific";
++	default:
++		return "HDR";
++	}
+ }
+ 
+ /*
+@@ -76,7 +142,7 @@ static inline bool intel_hdmi_dip_holds_drm(const u8 *dip)
+ }
+ 
+ /*
+- * The data that the gamut metadata DIP is given for the DRM InfoFrame @frame, in @dip of @size
++ * The data that a DIP other than its own is given for the DRM InfoFrame @frame, in @dip of @size
+  * bytes: the header, the byte that i915 leaves at 3, the checksum and the payload, as
+  * intel_write_infoframe() lays out every InfoFrame. Its length (31), or a negative error.
+  */
+@@ -98,7 +164,7 @@ static inline ssize_t intel_hdmi_gmp_dip_of_drm(const union hdmi_infoframe *fram
+ }
+ 
+ /*
+- * The DRM InfoFrame that the data @dip (@size bytes) of a gamut metadata DIP holds, the other way:
++ * The DRM InfoFrame that the data @dip (@size bytes) of such a DIP holds, the other way:
+  * -EINVAL where it holds another packet. @dip is changed (the byte at 3 is overwritten).
+  */
+ static inline int intel_hdmi_drm_of_gmp_dip(union hdmi_infoframe *frame, u8 *dip, size_t size)

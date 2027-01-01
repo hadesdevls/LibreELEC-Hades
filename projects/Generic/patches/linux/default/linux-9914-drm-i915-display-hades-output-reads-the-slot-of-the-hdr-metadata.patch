@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:00:00 +0000
+Subject: [PATCH] drm/i915/display: hades_output reads the slot of the HDR metadata
+
+With hdmi_hdr_slot (issue #98) the DRM InfoFrame can go out in the slot
+of the SPD InfoFrame or in the vendor one. hades_output looked for it
+only in its own and in the gamut metadata one, so it said SDR while HDR
+went out, and Kodi told the same. With the vendor one it also packed the
+vendor InfoFrame, which does not go out then, and the kernel warned of
+an InfoFrame without a type each time that Kodi read the file.
+
+Take the EOTF from the slot that the configuration put the metadata in,
+and tell nothing of an InfoFrame that gave its slot to them. What goes
+out does not change.
+---
+ .../gpu/drm/i915/display/intel_display_debugfs.c  | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_debugfs.c b/drivers/gpu/drm/i915/display/intel_display_debugfs.c
+index f6be4ef57dfa0d5305ab13282185316fd78191d3..e376b88587f57f7a5fec70c9863639a3a50f6926 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_debugfs.c
++++ b/drivers/gpu/drm/i915/display/intel_display_debugfs.c
+@@ -43,6 +43,7 @@
+ #include "intel_fbdev.h"
+ #include "intel_hdcp.h"
+ #include "intel_hdmi.h"
++#include "intel_hdmi_gmp_hdr.h" /* Hades */
+ #include "intel_hdr10plus.h" /* Hades */
+ #include "intel_hotplug.h"
+ #include "intel_link_bw.h"
+@@ -1255,13 +1256,27 @@ static const u8 *hades_output_infoframe(
+ 					unsigned int type, const union hdmi_infoframe *frame,
+ 					u8 *buf, size_t size, ssize_t *len)
+ {
+-	if (!(crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(type)))
++	/* (nor has a slot that the HDR metadata took one of its own: intel_hdmi_gmp_hdr.h) */
++	if (!(crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(type)) ||
++	    frame->any.type != type)
+ 		return NULL;
+ 	*len = hdmi_infoframe_pack_only(frame, buf, size);
+ 	return *len > HDMI_INFOFRAME_HEADER_SIZE ? buf + HDMI_INFOFRAME_HEADER_SIZE : NULL;
+ }
+ 
+ /*
++ * Hades: the EOTF of the HDR metadata that go out, or 0: in the DIP of the gamut metadata on
++ * DisplayPort, and on HDMI in the one that the configuration puts them in (intel_hdmi_gmp_hdr.h)
++ */
++static u8 hades_output_eotf(const struct intel_crtc_state *crtc_state)
++{
++	const u32 slots = intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA) |
++			  intel_hdmi_infoframe_enable(intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip));
++
++	return crtc_state->infoframes.enable & slots ? crtc_state->infoframes.drm.drm.eotf : 0;
++}
++
++/*
+  * Hades: what the CRTC sends now (drm_dvbridge_output.h).
+  * Example usage: cat /sys/kernel/debug/dri/0/crtc-0/hades_output
+  */
+@@ -1322,11 +1337,7 @@ static int hades_output_show(struct seq_
+ 			drm_dvbridge_output_packet(&output, HDMI_INFOFRAME_TYPE_VENDOR, payload,
+ 						   len - HDMI_INFOFRAME_HEADER_SIZE);
+ 	}
+-	/* (in the DIP of the gamut metadata on DisplayPort, and on HDMI where it has no own one) */
+-	if (crtc_state->infoframes.enable &
+-	    (intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_DRM) |
+-	     intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))
+-		output.eotf = crtc_state->infoframes.drm.drm.eotf;
++	output.eotf = hades_output_eotf(crtc_state);
+ 	/* (a VSC SDP before revision 5 is for PSR and says nothing of the colour) */
+ 	if ((crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(DP_SDP_VSC)) &&
+ 	    crtc_state->infoframes.vsc.revision >= 5)
+-- 
+2.53.0
