@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:00:00 +0000
+Subject: [PATCH] drm/i915, drm/amd/display: the Standard mode of Dolby Vision
+ tried on a display that says Low-Latency only
+
+The Dolby block of some TVs depends on the settings of the input. With Quick
+Frame Transport on, an LG gives a version 2 block of Low-Latency only there,
+and one with Standard as soon as it is off. The TV is the same one, and an
+owner of a 2025 model reports that it shows Standard on such an input too. The
+rule of drm_dvbridge.h follows the block, so the drivers refuse it, and no EDID
+can say which TVs take it.
+
+DVBRIDGE_DV_UNREAD_LAB, off by default, already asks for a trial that a person
+starts, looks at and ends, on a display whose block is of an unknown version.
+With DVBRIDGE_DV_STANDARD_LAB it now also covers this one: exactly one Dolby
+block, of version 2 and 12 bytes or more, with Low-Latency and without
+Standard, and QS, which the full range RGB of the tunnel needs. The modes are
+those that the block gives Low-Latency, 2160p60 too: the link carries as many
+bits with either. User space asks only for the rates that the person saw.
+
+Without the property nothing changes, and Low-Latency on such a display never
+needs it. A converter, the HDMI 1.4b signal and HDR over the tunnel are refused
+with it, as before.
+
+amdgpu said "the trial of a display goes up to 2160p30" of every refusal of a
+50 or 60 Hz mode in a trial; it is said only where the block does not give
+2160p60.
+
+Checked on the host: the EDID rule on 200000 EDIDs made of known data blocks,
+with the same answers as before to all of them for every other mode, and the
+KUnit cases. Not tried on hardware yet.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ .../display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c |  3 +-
+ drivers/gpu/drm/tests/drm_dvbridge_test.c          | 34 ++++++++++++++++++++++
+ include/drm/drm_dvbridge.h                         | 27 ++++++++++++++---
+ 3 files changed, 59 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+index 10c61e0..49e1cdb 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+@@ -358,7 +358,8 @@ void amdgpu_dm_dvbridge_refused_stream(struct drm_connector *connector,
+ 		len += scnprintf(detail + len, sizeof(detail) - len, "%strial: %s",
+ 				 len ? "; " : "", why ? why : "the EDID changed while it was read");
+ 	} else if (unread) {
+-		if (drm_dvbridge_vic_needs_p60(vic)) {
++		/* (one of Low-Latency only has the modes of its block: no limit of the trial) */
++		if (!sink.p60 && drm_dvbridge_vic_needs_p60(vic)) {
+ 			bits |= REFUSED(EDID_2160P30);
+ 			len += scnprintf(detail + len, sizeof(detail) - len,
+ 					 "%sthe trial of a display goes up to 2160p30", len ? "; " : "");
+diff --git a/drivers/gpu/drm/tests/drm_dvbridge_test.c b/drivers/gpu/drm/tests/drm_dvbridge_test.c
+index f842dbe..534af08 100644
+--- a/drivers/gpu/drm/tests/drm_dvbridge_test.c
++++ b/drivers/gpu/drm/tests/drm_dvbridge_test.c
+@@ -367,6 +367,39 @@ static void drm_test_dvbridge_unread_edid(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s, false));
+ }
+ 
++/* Hades: a block of Low-Latency only: Standard is tried on it, with QS, at the modes of the block */
++static void drm_test_dvbridge_standard_on_low_latency(struct kunit *test)
++{
++	struct drm_dvbridge_sink s;
++	u8 e[384], v2[12];
++
++	for (u8 interface = 0; interface < 4; interface++) {
++		const bool alone = interface < 2;
++
++		memcpy(v2, dvb_vsvdb_v2, sizeof(v2));
++		v2[7] = interface;
++		dvb_read1(e, v2, sizeof(v2), dvb_vcdb_qs, sizeof(dvb_vcdb_qs), &s);
++		KUNIT_EXPECT_EQ(test, s.result, DRM_DVBRIDGE_EDID_TAKEN);
++		/* what the block says is not changed by it: without the trial, no Standard */
++		KUNIT_EXPECT_EQ(test, drm_dvbridge_sink_takes(&s, false), !alone);
++		KUNIT_EXPECT_TRUE(test, drm_dvbridge_sink_takes(&s, true));
++		KUNIT_EXPECT_EQ(test, drm_dvbridge_sink_takes_unread(&s, false), alone);
++		KUNIT_EXPECT_EQ(test, !drm_dvbridge_sink_takes_unread_why(&s, false), alone);
++		/* Low-Latency is what it says that it takes: never a trial */
++		KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s, true));
++		KUNIT_EXPECT_NOT_NULL(test, drm_dvbridge_sink_takes_unread_why(&s, true));
++		KUNIT_EXPECT_TRUE(test, s.p60);
++	}
++	/* without QS, and with a second Dolby block: no */
++	dvb_read1(e, dvb_vsvdb_v2_ll, sizeof(dvb_vsvdb_v2_ll), NULL, 0, &s);
++	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s, false));
++	KUNIT_EXPECT_NOT_NULL(test, drm_dvbridge_sink_takes_unread_why(&s, false));
++	dvb_db(e, 1, dvb_vcdb_qs, sizeof(dvb_vcdb_qs));
++	dvb_db(e, 1, dvb_vsvdb_v1_15, sizeof(dvb_vsvdb_v1_15));
++	drm_dvbridge_edid_read(e, 256, &s);
++	KUNIT_EXPECT_FALSE(test, drm_dvbridge_sink_takes_unread(&s, false));
++}
++
+ static void drm_test_dvbridge_hdmi14b_edid(struct kunit *test)
+ {
+ 	struct drm_dvbridge_sink s;
+@@ -571,6 +604,7 @@ static struct kunit_case drm_dvbridge_tests[] = {
+ 	KUNIT_CASE(drm_test_dvbridge_vic),
+ 	KUNIT_CASE(drm_test_dvbridge_edid),
+ 	KUNIT_CASE(drm_test_dvbridge_unread_edid),
++	KUNIT_CASE(drm_test_dvbridge_standard_on_low_latency),
+ 	KUNIT_CASE(drm_test_dvbridge_hdmi14b_edid),
+ 	KUNIT_CASE(drm_test_dvbridge_hdmi14b_frames),
+ 	{}
+diff --git a/include/drm/drm_dvbridge.h b/include/drm/drm_dvbridge.h
+index f754068..9f77371 100644
+--- a/include/drm/drm_dvbridge.h
++++ b/include/drm/drm_dvbridge.h
+@@ -25,6 +25,11 @@
+  *   no mode is taken from it. DVBRIDGE_DV_UNREAD_LAB with DVBRIDGE_DV_STANDARD_LAB sends such a
+  *   display the Standard tunnel as it is, up to 2160p30: a trial that a person starts, looks at and
+  *   ends. It needs that block to be the only one of an EDID read to its end, and QS.
++ * - Hades: a version 2 block with interface 0 or 1 says Low-Latency alone, and some TVs show the
++ *   Standard mode on such an input all the same (the game settings of the input change the block, not
++ *   what the TV can do). The same DVBRIDGE_DV_UNREAD_LAB with DVBRIDGE_DV_STANDARD_LAB sends such a
++ *   display the Standard tunnel, with QS, at the modes that its block gives Low-Latency: the link
++ *   carries the same bits. Low-Latency needs no trial there.
+  * - Low-Latency in YCbCr 4:2:2 at 12 bits (drm_dvbridge_ll.h): version 2 with any interface, or the
+  *   12-byte version 1 block with the low-latency field 1. No display management version is needed.
+  * - 2160p50 and 2160p60: always with version 2; with version 1, its 2160p60 bit.
+@@ -380,14 +385,24 @@ static inline const char *drm_dvbridge_sink_takes_why(const struct drm_dvbridge_
+ 	return "the EDID has no video capability data block with QS, so the full range RGB of the tunnel's AVI InfoFrame cannot be signalled (CTA-861)";
+ }
+ 
++/* Hades: the sink says that it takes Low-Latency and not Standard: version 2, interface 0 or 1 */
++static inline bool drm_dvbridge_sink_low_latency_alone(const struct drm_dvbridge_sink *sink)
++{
++	return sink->result == DRM_DVBRIDGE_EDID_TAKEN && sink->version == 2 &&
++	       sink->low_latency && !sink->standard;
++}
++
+ /*
+  * Hades: the tunnel can be tried on the sink (DVBRIDGE_DV_UNREAD_LAB): its Dolby block is of a version
+  * above 2, and it has QS for the full range RGB of the AVI InfoFrame of the Standard mode. That of
+- * Low-Latency says YCbCr in the limited range, which asks nothing more.
++ * Low-Latency says YCbCr in the limited range, which asks nothing more. Or its block says Low-Latency
++ * alone, and what is tried is Standard, with QS too.
+  */
+ static inline bool drm_dvbridge_sink_takes_unread(const struct drm_dvbridge_sink *sink,
+ 						  bool low_latency)
+ {
++	if (!low_latency && drm_dvbridge_sink_low_latency_alone(sink))
++		return sink->qs;
+ 	return sink->unread && (low_latency || sink->unread_qs);
+ }
+ 
+@@ -395,9 +410,13 @@ static inline bool drm_dvbridge_sink_takes_unread(const struct drm_dvbridge_sink
+ static inline const char *drm_dvbridge_sink_takes_unread_why(const struct drm_dvbridge_sink *sink,
+ 							     bool low_latency)
+ {
+-	if (!sink->unread)
+-		return "the EDID has no Dolby Vision block of a version above 2, or not that one alone";
+-	return low_latency || sink->unread_qs ? NULL :
++	const bool alone = !low_latency && drm_dvbridge_sink_low_latency_alone(sink);
++
++	if (!sink->unread && !alone)
++		return low_latency ?
++		       "the EDID has no Dolby Vision block of a version above 2, or not that one alone" :
++		       "the EDID has no Dolby Vision block of a version above 2 or of Low-Latency only, or not that one alone";
++	return low_latency || (alone ? sink->qs : sink->unread_qs) ? NULL :
+ 	       "the EDID has no video capability data block with QS, so the full range RGB of the tunnel's AVI InfoFrame cannot be signalled (CTA-861)";
+ }
+ 
+-- 
+2.51.0
+

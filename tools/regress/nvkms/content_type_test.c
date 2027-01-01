@@ -116,7 +116,7 @@ int main(void)
         int vsif; /* 0 none, 1 Dolby Standard, 2 Dolby Low-Latency, 3 HDMI 1.4b Dolby Vision */
         int itc, cn;
     } cases[] = {
-        /* no content type asked ("No Data", Kodi's "As LibreELEC" and its menus): NVKMS's own */
+        /* no content type asked ("No Data", Kodi's "Same as LibreELEC" and its menus): NVKMS's own */
         {"No Data, SDR/HDR", NV_HADES_CONTENT_TYPE_NONE, 0, 1, 0},
         /* ... but no data with Dolby Vision, as the tunnels of i915 and amdgpu and a licensed box say it */
         {"No Data, Dolby Vision Standard (TV-led)", NV_HADES_CONTENT_TYPE_NONE, 1, 0, 0},

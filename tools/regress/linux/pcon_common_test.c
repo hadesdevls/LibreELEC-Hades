@@ -31,10 +31,15 @@ static int checks, failed;
 #define W_BRANCH DRM_DVBRIDGE_PCON_WHERE_BRANCH
 #define W_HIDDEN DRM_DVBRIDGE_PCON_WHERE_HIDDEN
 
-// a list of one converter, for drm_dvbridge_pcon_converter_in(): the one of the kernel is empty
+#define ON_INTEL DRM_DVBRIDGE_PCON_ON_INTEL
+#define ON_AMD DRM_DVBRIDGE_PCON_ON_AMD
+#define ON_NVIDIA DRM_DVBRIDGE_PCON_ON_NVIDIA
+
+// a list of one converter, for drm_dvbridge_pcon_converter_in()
 static const struct drm_dvbridge_pcon_converter test_list[] = {
   {.oui = {0x00, 0x1c, 0xf8}, .device_id = {'1', '7', '5', 'I', 'X', 0}, .hw_rev = 0x10,
-   .sw_major_rev = 7, .sw_minor_rev = 3, .seen = "test"},
+   .sw_major_rev = 7, .sw_minor_rev = 3, .on = DRM_DVBRIDGE_PCON_ON_AMD | DRM_DVBRIDGE_PCON_ON_NVIDIA,
+   .seen = "test"},
   {.seen = NULL},
 };
 
@@ -47,10 +52,20 @@ static struct drm_dvbridge_pcon_id listed_id(void)
   return id;
 }
 
+// what the kernel's list says of a Chrontel CH7218 behind those graphics
+static bool ch7218(u8 hw_rev, u8 major, u8 minor, enum drm_dvbridge_pcon_on on)
+{
+  struct drm_dvbridge_pcon_id id = {.where = W_BRANCH, .dpcd_rev = 0x14,
+                                    .oui = {0x2b, 0x02, 0xf0},
+                                    .device_id = {'C', 'H', '7', '2', '1', '8'},
+                                    .hw_rev = hw_rev, .sw_major_rev = major, .sw_minor_rev = minor};
+  return drm_dvbridge_pcon_converter_listed(&id, on) != NULL;
+}
+
 int main(void)
 {
   // the route: (branch, downstream port of the HDMI type, HDMI sink, the driver trains FRL, the
-  // port can go to 128b/132b, the EDID takes Dolby Vision Standard)
+  // port can go to 128b/132b, the EDID takes Dolby Vision, Standard or Low-Latency)
   CHECK(drm_dvbridge_pcon_route(true, true, true, false, false, true) == W_BRANCH);
   CHECK(drm_dvbridge_pcon_route(true, true, true, false, false, false) == W_BRANCH); // no DV: the stream says it
   CHECK(drm_dvbridge_pcon_route(true, false, true, false, false, true) == W_NONE);  // a DP-to-VGA or DVI one
@@ -82,56 +97,87 @@ int main(void)
   {
     struct drm_dvbridge_pcon_id id = listed_id();
 
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id) == &test_list[0]);
-    CHECK(drm_dvbridge_pcon_converter_listed(&id) == NULL); // the kernel's list is empty
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_AMD) == &test_list[0]);
+    // ... behind the graphics that it was seen behind, and no other
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_NVIDIA) == &test_list[0]);
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_INTEL) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_listed(&id, ON_AMD) == NULL); // not on the kernel's list
     id.sw_minor_rev = 4;
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id) == NULL); // another firmware
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_AMD) == NULL); // another firmware
     id = listed_id();
     id.sw_major_rev = 8;
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_AMD) == NULL);
     id = listed_id();
     id.hw_rev = 0x11;
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_AMD) == NULL);
     id = listed_id();
     id.device_id[4] = 'Y';
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_AMD) == NULL);
     id = listed_id();
     id.oui[2] = 0xf9;
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_AMD) == NULL);
     id = listed_id();
     id.where = W_HIDDEN; // the identity of a sink, not of a converter
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_AMD) == NULL);
     id = listed_id();
     id.dpcd_rev = 0x12; // the DPCD revision is not part of it
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id) == &test_list[0]);
-    CHECK(drm_dvbridge_pcon_converter_in(test_list, NULL) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, &id, ON_AMD) == &test_list[0]);
+    CHECK(drm_dvbridge_pcon_converter_in(test_list, NULL, ON_AMD) == NULL);
   }
   {
     // a list whose entry has an OUI of zero, and a device that gives none
     static const struct drm_dvbridge_pcon_converter zero_list[] = {
-      {.seen = "zero"},
+      {.on = DRM_DVBRIDGE_PCON_ON_AMD, .seen = "zero"},
       {.seen = NULL},
     };
     struct drm_dvbridge_pcon_id id = {.where = W_BRANCH};
 
-    CHECK(drm_dvbridge_pcon_converter_in(zero_list, &id) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_in(zero_list, &id, ON_AMD) == NULL);
   }
   {
     // an OUI of all ones, as a DPCD that nobody filled in reads, names no maker either (linux-9880);
     // one that is not all ones still matches
     static const struct drm_dvbridge_pcon_converter ones_list[] = {
       {.oui = {0xff, 0xff, 0xff}, .device_id = {'1', '7', '5', 'I', 'X', 0}, .hw_rev = 0x10,
-       .sw_major_rev = 7, .sw_minor_rev = 3, .seen = "all ones"},
+       .sw_major_rev = 7, .sw_minor_rev = 3, .on = DRM_DVBRIDGE_PCON_ON_AMD, .seen = "all ones"},
       {.oui = {0xff, 0xff, 0xfe}, .device_id = {'1', '7', '5', 'I', 'X', 0}, .hw_rev = 0x10,
-       .sw_major_rev = 7, .sw_minor_rev = 3, .seen = "not all ones"},
+       .sw_major_rev = 7, .sw_minor_rev = 3, .on = DRM_DVBRIDGE_PCON_ON_AMD, .seen = "not all ones"},
       {.seen = NULL},
     };
     struct drm_dvbridge_pcon_id id = listed_id();
 
     id.oui[0] = id.oui[1] = id.oui[2] = 0xff;
-    CHECK(drm_dvbridge_pcon_converter_in(ones_list, &id) == NULL);
+    CHECK(drm_dvbridge_pcon_converter_in(ones_list, &id, ON_AMD) == NULL);
     id.oui[2] = 0xfe;
-    CHECK(drm_dvbridge_pcon_converter_in(ones_list, &id) == &ones_list[1]);
+    CHECK(drm_dvbridge_pcon_converter_in(ones_list, &id, ON_AMD) == &ones_list[1]);
+  }
+
+  // the kernel's list: two firmwares of the Chrontel CH7218, behind the graphics they were seen behind
+  CHECK(ch7218(0x44, 112, 54, ON_AMD));
+  CHECK(!ch7218(0x44, 112, 54, ON_INTEL));
+  CHECK(!ch7218(0x44, 112, 54, ON_NVIDIA));
+  CHECK(ch7218(0x44, 136, 13, ON_AMD));
+  CHECK(ch7218(0x44, 136, 13, ON_INTEL));
+  CHECK(!ch7218(0x44, 136, 13, ON_NVIDIA));
+  {
+    // ... and not those that were seen without the tunnel (112.40, 112.52), their neighbours, another
+    // hardware or another chip of the maker: they go through the test of the converter
+    static const u8 others[][3] = {{0x44, 112, 40}, {0x44, 112, 52}, {0x44, 112, 53}, {0x44, 112, 55},
+                                   {0x44, 136, 12}, {0x44, 136, 14}, {0x44, 13, 136}, {0x43, 112, 54},
+                                   {0x45, 136, 13}, {0x44, 136, 54}, {0x44, 112, 13}};
+    unsigned int i;
+    struct drm_dvbridge_pcon_id id = {.where = W_BRANCH, .oui = {0x2b, 0x02, 0xf0},
+                                      .device_id = {'C', 'H', '7', '2', '1', '9'},
+                                      .hw_rev = 0x44, .sw_major_rev = 136, .sw_minor_rev = 13};
+
+    for (i = 0; i < sizeof(others) / sizeof(others[0]); i++)
+      CHECK(!ch7218(others[i][0], others[i][1], others[i][2], ON_AMD) &&
+            !ch7218(others[i][0], others[i][1], others[i][2], ON_INTEL));
+    CHECK(drm_dvbridge_pcon_converter_listed(&id, ON_AMD) == NULL);
+    id.device_id[5] = '8';
+    CHECK(drm_dvbridge_pcon_converter_listed(&id, ON_AMD) != NULL);
+    id.where = W_HIDDEN; // what a display says of itself, whatever it says
+    CHECK(drm_dvbridge_pcon_converter_listed(&id, ON_AMD) == NULL);
   }
 
   // DVBRIDGE_DV_CONVERTER_ID: 47 bytes in the order of the header, in its second format
@@ -261,10 +307,8 @@ int main(void)
     CHECK(drm_dvbridge_pcon_refused_why(&r) && strstr(drm_dvbridge_pcon_refused_why(&r), "MST"));
     r = (struct drm_dvbridge_pcon_request){.dsc = true};
     CHECK(drm_dvbridge_pcon_refused_why(&r) && strstr(drm_dvbridge_pcon_refused_why(&r), "DSC"));
-    r = (struct drm_dvbridge_pcon_request){.low_latency = true};
-    CHECK(drm_dvbridge_pcon_refused_why(&r) && strstr(drm_dvbridge_pcon_refused_why(&r), "Low-Latency"));
     r = (struct drm_dvbridge_pcon_request){.hdmi14b = true};
-    CHECK(drm_dvbridge_pcon_refused_why(&r) != NULL);
+    CHECK(drm_dvbridge_pcon_refused_why(&r) && strstr(drm_dvbridge_pcon_refused_why(&r), "1.4b"));
     r = (struct drm_dvbridge_pcon_request){.hdr10t = true};
     CHECK(drm_dvbridge_pcon_refused_why(&r) && strstr(drm_dvbridge_pcon_refused_why(&r), "HDR"));
     r = (struct drm_dvbridge_pcon_request){.hdr10plus = true};

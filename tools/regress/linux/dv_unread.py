@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""The Dolby Vision tunnel tried on a display whose Dolby block is of a version above 2 (linux-9869), on i915 and amdgpu;
-see run-linux.sh.
+"""The Dolby Vision tunnel tried on a display whose Dolby block is of a version above 2 (linux-9869), and its Standard
+form on one whose block says Low-Latency only (linux-9909), on i915 and amdgpu; see run-linux.sh.
 
 dv_unread.py patch <source>             what the patches of the recipe in $RG_TREE change in the files below, in the order of
-                                        scripts/unpack, with -F0; and in <source>/before the same without the patch of the
-                                        trial (found by its content)
+                                        scripts/unpack, with -F0; and in <source>/before the same without the two patches of
+                                        the trials (found by their content)
 dv_unread.py check <source> [<mutant>]  dv_unread_test.c on both: the same answers as before to every EDID, and which
                                         display is tried; then the RULES on the sources of the drivers. <mutant>: one of
                                         MUTANTS made first (status 2 where its text is not there exactly once)
@@ -28,7 +28,7 @@ ATOMIC, HDMI, TYPES = I915 + 'intel_atomic.c', I915 + 'intel_hdmi.c', I915 + 'in
 CONN, REFUSED, AMD = DM + 'amdgpu_dm_connector.c', DM + 'amdgpu_dm_dvbridge_refused.c', DM + 'amdgpu_dm.c'
 MODE = 'drivers/gpu/drm/amd/amdgpu/amdgpu_display.c'
 FILES = (RULE, ATOMIC, HDMI, TYPES, CONN, REFUSED, AMD, MODE)
-MADE = 'static inline bool drm_dvbridge_sink_takes_unread('
+MADE = ('static inline bool drm_dvbridge_sink_takes_unread(', 'static inline bool drm_dvbridge_sink_low_latency_alone(')
 
 NEW, OLD = 'to_intel_digital_connector_state(conn_state)->', 'to_dm_connector_state(con_state)->'
 CHANGED = {
@@ -82,19 +82,20 @@ def rules(t):
     compute = func(t, HDMI, 'intel_hdmi_compute_config')
     rule('i915: the tunnel asks the trial\'s rule of the display only in the trial',
          '.sink_standard = hdr10t ? hdr10t_request.sink_ycbcr422 : hdmi14b ? drm_dvbridge_sink_takes_hdmi14b(sink) : '
-         'unread ? drm_dvbridge_sink_takes_unread(sink) : drm_dvbridge_sink_takes(sink, low_latency),' in compute)
+         'unread ? drm_dvbridge_sink_takes_unread(sink, low_latency) : drm_dvbridge_sink_takes(sink, low_latency),' in compute)
     rule('i915: a mode above 2160p30 asks the Dolby block, which says nothing of it in the trial',
          '.sink_2160p60 = hdr10t ? true : hdmi14b ? sink->hdmi14b_p60 : sink->p60,' in compute)
-    combined = compute.find('if (unread && (low_latency || hdmi14b || hdr10t)) { intel_hdmi_dvbridge_refused(')
-    rule('i915: Low-Latency, HDMI 1.4b and HDR over the tunnel are refused with it, before the link is checked',
+    combined = compute.find('if (unread && (hdmi14b || hdr10t)) { intel_hdmi_dvbridge_refused(')
+    rule('i915: HDMI 1.4b and HDR over the tunnel are refused with it, before the link is checked',
          0 < combined < compute.find('intel_dv_lab_validate(&link)')
          and compute[combined:].split('}', 1)[0].rstrip().endswith('return -EINVAL;'))
     rule('i915: the display alone decides with it: no InfoFrame and no other code reads it',
          len(re.findall(r'\bunread\b', compute)) == 4 and flat(t[HDMI]).count('->dv_lab_unread;') == 1
          and flat(t[HDMI]).count('sink_takes_unread(') == 1)
-    rule('i915: the kernel log says why',
-         'if ((bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_EDID)) && unread)'
-         in func(t, HDMI, 'intel_hdmi_dvbridge_tunnel_detail'))
+    detail = func(t, HDMI, 'intel_hdmi_dvbridge_tunnel_detail')
+    rule('i915: the kernel log says why, of the form that was tried',
+         'if ((bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_EDID)) && unread)' in detail
+         and 'drm_dvbridge_sink_takes_unread_why(&connector->dv_sink, low_latency)' in detail)
     # amdgpu
     rule('amdgpu: the property is made as a yes or no',
          'adev->mode_info.dvbridge_dv_unread_property = drm_property_create_bool(adev_to_drm(adev), '
@@ -125,11 +126,10 @@ def rules(t):
     fill = func(t, CONN, 'amdgpu_dm_dvbridge_fill_stream')
     rule('amdgpu: the tunnel asks the trial\'s rule of the display only in the trial',
          '} else if (hdmi14b ? low_latency || !drm_dvbridge_sink_takes_hdmi14b(&sink) : '
-         'unread ? !drm_dvbridge_sink_takes_unread(&sink) : !drm_dvbridge_sink_takes(&sink, low_latency)) '
+         'unread ? !drm_dvbridge_sink_takes_unread(&sink, low_latency) : !drm_dvbridge_sink_takes(&sink, low_latency)) '
          'return -EOPNOTSUPP;' in fill)
-    combined = fill.find('if (unread && (low_latency || hdmi14b || hdr10t || dc_is_dp_signal(stream->signal))) '
-                         'return -EINVAL;')
-    rule('amdgpu: with it, a converter, Low-Latency, HDMI 1.4b and HDR over the tunnel are refused, before any packet',
+    combined = fill.find('if (unread && (hdmi14b || hdr10t || dc_is_dp_signal(stream->signal))) return -EINVAL;')
+    rule('amdgpu: with it, a converter, HDMI 1.4b and HDR over the tunnel are refused, before any packet',
          0 < combined < fill.find('drm_hdmi_avi_infoframe_from_display_mode('))
     rule('amdgpu: a mode above 2160p30 asks the Dolby block, which says nothing of it in the trial',
          'if (!hdr10t && !(hdmi14b ? sink.hdmi14b_p60 : sink.p60) && drm_dvbridge_vic_needs_p60(vic)) return -EINVAL;'
@@ -139,8 +139,10 @@ def rules(t):
          and flat(t[CONN]).count(OLD + 'dvbridge_dv_unread') == 1)
     why = func(t, REFUSED, 'amdgpu_dm_dvbridge_refused_stream')
     rule('amdgpu: the kernel log says why, and is told that it was a trial',
-         'drm_dvbridge_sink_takes_unread_why(&sink)' in why
+         'drm_dvbridge_sink_takes_unread_why(&sink, low_latency)' in why
          and 'dm_new_conn_state->dvbridge_hdr10t, dm_new_conn_state->dvbridge_dv_unread);' in flat(t[AMD]))
+    rule('amdgpu: it names the limit of 2160p30 only for a display whose block does not give 2160p60',
+         '} else if (unread) { if (!sink.p60 && drm_dvbridge_vic_needs_p60(vic)) {' in why)
     return out
 
 
@@ -156,7 +158,26 @@ MUTANTS = (
     ('with-another-block', RULE, 'sink->unread = past.result == DRM_DVBRIDGE_EDID_TAKEN && past.unread;',
      'sink->unread = past.unread;'),
     ('qs-of-the-first-walk', RULE, 'sink->unread_qs = past.qs;', 'sink->unread_qs = sink->qs;'),
-    ('without-qs', RULE, 'return sink->unread && sink->unread_qs;', 'return sink->unread;'),
+    ('without-qs', RULE, 'return sink->unread && (low_latency || sink->unread_qs);', 'return sink->unread;'),
+    # (3.1: Standard on a display of Low-Latency only)
+    ('standard-without-qs', RULE, '\t\treturn sink->qs;\n', '\t\treturn true;\n'),
+    ('standard-never-tried', RULE, 'if (!low_latency && drm_dvbridge_sink_low_latency_alone(sink))', 'if (0)'),
+    ('low-latency-tried-there', RULE, 'if (!low_latency && drm_dvbridge_sink_low_latency_alone(sink))',
+     'if (drm_dvbridge_sink_low_latency_alone(sink))'),
+    ('standard-tried-where-it-is', RULE, 'sink->low_latency && !sink->standard;', 'sink->low_latency;'),
+    ('version-1-too', RULE, 'sink->result == DRM_DVBRIDGE_EDID_TAKEN && sink->version == 2 &&\n\t       sink->low_latency && !sink->standard;',
+     'sink->result == DRM_DVBRIDGE_EDID_TAKEN && !sink->standard;'),
+    ('standard-without-the-trial', RULE, 'return low_latency ? sink->low_latency : sink->standard && sink->qs;',
+     'return low_latency ? sink->low_latency : (sink->standard || sink->low_latency) && sink->qs;'),
+    ('standard-refused-without-a-reason', RULE, '(alone ? sink->qs : sink->unread_qs)', '(alone || sink->unread_qs)'),
+    ('standard-reason-of-another', RULE, 'if (!sink->unread && !alone)', 'if (!sink->unread)'),
+    ('amd-limit-of-the-other', REFUSED, 'if (!sink.p60 && drm_dvbridge_vic_needs_p60(vic)) {\n\t\t\tbits |= REFUSED(EDID_2160P30);\n'
+     '\t\t\tlen += scnprintf(detail + len, sizeof(detail) - len,\n\t\t\t\t\t "%sthe trial', 'if (drm_dvbridge_vic_needs_p60(vic)) {\n'
+     '\t\t\tbits |= REFUSED(EDID_2160P30);\n\t\t\tlen += scnprintf(detail + len, sizeof(detail) - len,\n\t\t\t\t\t "%sthe trial'),
+    ('low-latency-with-qs', RULE, 'return sink->unread && (low_latency || sink->unread_qs);',
+     'return sink->unread && sink->unread_qs;'),
+    ('low-latency-refused-without-a-reason', RULE, 'return low_latency || (alone ? sink->qs : sink->unread_qs) ? NULL :',
+     'return (alone ? sink->qs : sink->unread_qs) ? NULL :'),
     ('left-as-it-was', RULE, '\tsink->unread = false;\n\tsink->unread_qs = false;\n', ''),
     ('i915-on-by-default', HDMI, 'connector->dv_lab_unread_property, 0);', 'connector->dv_lab_unread_property, 1);'),
     ('i915-any-connector', ATOMIC, '''		if (val > 1 || connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)
@@ -170,10 +191,12 @@ MUTANTS = (
     ('i915-kept-by-the-console', ATOMIC, '\ts->dv_lab_unread = false;\n', ''),
     ('i915-kept-when-off', ATOMIC, '\t\tnew_conn_state->dv_lab_unread = false;\n', ''),
     ('i915-change-not-seen', ATOMIC, 'new_conn_state->dv_lab_unread != old_conn_state->dv_lab_unread', 'false'),
-    ('i915-every-display', HDMI, 'unread ? drm_dvbridge_sink_takes_unread(sink) :', 'unread ? true :'),
-    ('i915-without-asking', HDMI, 'unread ? drm_dvbridge_sink_takes_unread(sink) :\n\t\t\t\t\t drm_dvbridge_sink_takes(sink, low_latency)',
-     'drm_dvbridge_sink_takes_unread(sink) || drm_dvbridge_sink_takes(sink, low_latency)'),
-    ('i915-with-low-latency', HDMI, 'if (unread && (low_latency || hdmi14b || hdr10t))', 'if (unread && (hdmi14b || hdr10t))'),
+    ('i915-every-display', HDMI, 'unread ? drm_dvbridge_sink_takes_unread(sink, low_latency) :', 'unread ? true :'),
+    ('i915-without-asking', HDMI, 'unread ? drm_dvbridge_sink_takes_unread(sink, low_latency) :\n\t\t\t\t\t drm_dvbridge_sink_takes(sink, low_latency)',
+     'drm_dvbridge_sink_takes_unread(sink, low_latency) || drm_dvbridge_sink_takes(sink, low_latency)'),
+    ('i915-with-hdmi14b', HDMI, 'if (unread && (hdmi14b || hdr10t))', 'if (unread && hdr10t)'),
+    ('i915-low-latency-asks-qs', HDMI, 'unread ? drm_dvbridge_sink_takes_unread(sink, low_latency) :',
+     'unread ? drm_dvbridge_sink_takes_unread(sink, false) :'),
     ('amd-on-by-default', CONN, 'adev->mode_info.dvbridge_dv_unread_property, 0);', 'adev->mode_info.dvbridge_dv_unread_property, 1);'),
     ('amd-tunnel-off', CONN, '''		if (val && !amdgpu_dm_dvbridge)
 			return -EOPNOTSUPP;
@@ -182,9 +205,11 @@ MUTANTS = (
     ('amd-kept-by-the-console', CONN, '\ts->dvbridge_dv_unread = false;\n', ''),
     ('amd-kept-when-off', CONN, '\t\tdm_new_con_state->dvbridge_dv_unread = false;\n', ''),
     ('amd-change-not-seen', CONN, 'dm_new_con_state->dvbridge_dv_unread != dm_old_con_state->dvbridge_dv_unread', 'false'),
-    ('amd-every-display', CONN, 'unread ? !drm_dvbridge_sink_takes_unread(&sink) :', 'unread ? false :'),
-    ('amd-through-a-converter', CONN, 'if (unread && (low_latency || hdmi14b || hdr10t || dc_is_dp_signal(stream->signal)))',
-     'if (unread && (low_latency || hdmi14b || hdr10t))'),
+    ('amd-every-display', CONN, 'unread ? !drm_dvbridge_sink_takes_unread(&sink, low_latency) :', 'unread ? false :'),
+    ('amd-low-latency-asks-qs', CONN, 'unread ? !drm_dvbridge_sink_takes_unread(&sink, low_latency) :',
+     'unread ? !drm_dvbridge_sink_takes_unread(&sink, false) :'),
+    ('amd-through-a-converter', CONN, 'if (unread && (hdmi14b || hdr10t || dc_is_dp_signal(stream->signal)))',
+     'if (unread && (hdmi14b || hdr10t))'),
     ('amd-reason-not-told', AMD, 'dm_new_conn_state->dvbridge_dv_unread);', 'false);'),
 )
 
@@ -239,7 +264,7 @@ def check(src, mutant):
 
 
 if len(sys.argv) >= 3 and sys.argv[1] == 'patch':
-    recipe.patch(sys.argv[2], FILES, MADE, 'try the tunnel on a display of an unknown Dolby block')
+    recipe.patch(sys.argv[2], FILES, MADE, 'try the tunnel on a display')
 elif len(sys.argv) in (3, 4) and sys.argv[1] == 'check':
     check(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)
 elif len(sys.argv) == 2 and sys.argv[1] == 'mutants':

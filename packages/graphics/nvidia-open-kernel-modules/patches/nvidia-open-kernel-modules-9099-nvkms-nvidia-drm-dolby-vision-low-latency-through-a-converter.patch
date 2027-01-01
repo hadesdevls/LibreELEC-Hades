@@ -1,0 +1,362 @@
+From 173935e48b6bcbf147282e1386b884d24fe907df Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 08:47:36 +0000
+Subject: [PATCH] nvkms, nvidia-drm: Dolby Vision Low-Latency through a
+ converter
+
+Dolby Vision went through a DisplayPort to HDMI converter as Standard
+only, so a display that takes Low-Latency alone (some Sony and Xiaomi
+televisions, and others in their game mode) had none there.
+
+Its InfoFrames go out through a converter now where those of Standard do:
+the AVI one, which tells the display YCbCr 4:2:2, and the vendor one of
+Dolby with the bit of Low-Latency. The picture is the client's: RGB at 8
+bpc in full range that says what its pixels are, already mapped to the
+display, and not the bytes of YCbCr 4:2:2 that an HDMI output sends. A
+converter that is told YCbCr 4:2:2 converts what it takes, so it would
+convert those bytes a second time (drm_dvbridge_ll.h of the kernel). Every
+other rule is that of Standard: 8 bpc, full range, no DSC, VRR, 3D nor
+HDR metadata, and a converter that converts and compresses nothing.
+
+nvidia-drm looks at which of the two signals the display behind the
+converter takes, and refuses the other one with its reason.
+NV_HDMI_DV_LOW_LATENCY goes with NV_HDMI_VSIF_METADATA on the connectors
+that can have a converter, not on dual-mode ones alone. A converter that
+does not declare itself is one also where the display takes Low-Latency
+only.
+
+Unchanged: the signal of HDMI 1.4b, which goes through no converter; the
+InfoFrames of an HDMI head; Standard through a converter, byte for byte;
+and a DisplayPort display without a converter. The VSC SDP keeps saying
+RGB with Low-Latency too, as it does with Standard.
+
+Tested on the host with the code of the tree (tools/regress/nvkms,
+dp_converter.py), where each rule changed is caught. The modules build
+with the kernel of the image and no new warning. Not tried on hardware.
+---
+ kernel-open/nvidia-drm/nvidia-drm-connector.c | 53 +++++++++++--------
+ kernel-open/nvidia-drm/nvidia-drm-connector.h | 11 ++--
+ kernel-open/nvidia-drm/nvidia-drm-linux.c     |  2 +-
+ src/nvidia-modeset/include/nvkms-hades.h      | 29 ++++++----
+ src/nvidia-modeset/src/nvkms-dpy.c            |  6 +--
+ src/nvidia-modeset/src/nvkms-hw-flip.c        |  2 +-
+ src/nvidia-modeset/src/nvkms-modeset.c        |  2 +-
+ 7 files changed, 63 insertions(+), 42 deletions(-)
+
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.c b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+index 2439b48..0d353c0 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+@@ -184,12 +184,12 @@ static bool nv_drm_connector_drives_dp(const struct nv_drm_connector *nv_connect
+  * (DRM_DVBRIDGE_PCON_WHERE_NONE where the tunnel goes through nothing that is
+  * there), and with it the identity of the converter and whether it converts or
+  * compresses the picture, or does not say (unread). is_hdmi: the EDID is one of
+- * an HDMI display; dv_standard: one that takes Dolby Vision Standard. NVKMS
+- * never trains the HDMI link of a converter (frl).
++ * an HDMI display; dv: one that takes Dolby Vision, Standard or Low-Latency.
++ * NVKMS never trains the HDMI link of a converter (frl).
+  */
+ static enum drm_dvbridge_pcon_where
+ nv_drm_dv_converter_read(const struct NvKmsKapiHadesDpConverter *dpcd,
+-                         bool is_hdmi, bool dv_standard,
++                         bool is_hdmi, bool dv,
+                          struct drm_dvbridge_pcon_id *id,
+                          bool *converts, bool *unread)
+ {
+@@ -209,7 +209,7 @@ nv_drm_dv_converter_read(const struct NvKmsKapiHadesDpConverter *dpcd,
+             (dpcd->ports[0] & DP_DS_PORT_TYPE_MASK) == DP_DS_PORT_TYPE_HDMI,
+         is_hdmi, false /* frl */,
+         dpcd->caps[DP_MAIN_LINK_CHANNEL_CODING] & DP_CAP_ANSI_128B132B,
+-        dv_standard);
++        dv);
+     if (where == DRM_DVBRIDGE_PCON_WHERE_NONE) {
+         return where;
+     }
+@@ -252,6 +252,7 @@ static void nv_drm_connector_update_dv_converter(struct nv_drm_connector *nv_con
+     struct drm_dvbridge_pcon_id id = { };
+     u8 bytes[DRM_DVBRIDGE_PCON_ID_SIZE];
+     struct drm_dvbridge_sink sink;
++    bool standard = false, low_latency = false;
+     bool converts = false, unread = false;
+     const char *regs = "";
+ 
+@@ -266,14 +267,18 @@ static void nv_drm_connector_update_dv_converter(struct nv_drm_connector *nv_con
+                                      &dpcd)) {
+         drm_dvbridge_edid_read((const u8 *)nv_connector->edid,
+                                nv_connector->edid_size, &sink);
++        standard = drm_dvbridge_sink_takes(&sink, false);
++        low_latency = drm_dvbridge_sink_takes(&sink, true);
+         where = nv_drm_dv_converter_read(&dpcd, connector->display_info.is_hdmi,
+-                                         drm_dvbridge_sink_takes(&sink, false),
++                                         standard || low_latency,
+                                          &id, &converts, &unread);
+     }
+     verdict = drm_dvbridge_pcon_verdict(nv_drm_dvbridge_pcon_module_param, where,
+                                         drm_dvbridge_pcon_converter_listed(&id));
+ 
+     nv_connector->dv_converter.converts = converts;
++    nv_connector->dv_converter.standard = standard;
++    nv_connector->dv_converter.low_latency = low_latency;
+     if (verdict != nv_connector->dv_converter.verdict) {
+         drm_object_property_set_value(&connector->base,
+                                       nv_dev->nv_connector_dv_converter_property,
+@@ -339,9 +344,9 @@ static void nv_drm_connector_update_dv_converter(struct nv_drm_connector *nv_con
+ /*
+  * Hades: why Dolby Vision cannot go out of the DisplayPort output of a
+  * connector with this state, or NULL: through a converter that takes the tunnel
+- * (drm_dvbridge_pcon_refused_why()), to a display that takes HDMI InfoFrames,
+- * the signal of Standard alone and without HDR metadata. The depth, the format
+- * and the compression of the stream are NVKMS's to look at
++ * (drm_dvbridge_pcon_refused_why()), to a display that takes HDMI InfoFrames and
++ * the signal that is asked for, Standard or Low-Latency, without HDR metadata.
++ * The depth, the format and the compression of the stream are NVKMS's to look at
+  * (HadesDpTunnelAllowed()).
+  */
+ static const char *
+@@ -350,7 +355,6 @@ nv_drm_connector_dv_converter_why(const struct nv_drm_connector *nv_connector,
+ {
+     const struct drm_dvbridge_pcon_request request = {
+         .converts = nv_connector->dv_converter.converts,
+-        .low_latency = nv_state->hdmi_dv_low_latency,
+         .hdmi14b = nv_state->hdmi_dv_hdmi14b,
+         .hdr10t = nv_state->base.hdr_output_metadata != NULL,
+         .hdr10plus = nv_state->hdr10plus_vsif != NULL,
+@@ -365,6 +369,12 @@ nv_drm_connector_dv_converter_why(const struct nv_drm_connector *nv_connector,
+     if (!nv_connector->base.display_info.has_hdmi_infoframe) {
+         return "the display behind the converter takes no HDMI InfoFrames";
+     }
++    if (!(nv_state->hdmi_dv_low_latency ? nv_connector->dv_converter.low_latency :
++                                          nv_connector->dv_converter.standard)) {
++        return nv_state->hdmi_dv_low_latency ?
++            "the display behind the converter does not take Dolby Vision Low-Latency" :
++            "the display behind the converter does not take Dolby Vision Standard";
++    }
+     return drm_dvbridge_pcon_refused_why(&request);
+ }
+ #endif /* NV_DRM_HADES_DV_CONVERTER */
+@@ -2318,8 +2328,9 @@ void nv_drm_connector_add_hdr10plus(struct nv_drm_connector *nv_connector,
+ }
+ 
+ /*
+- * Hades: "max bpc" and NV_HDMI_VSIF_METADATA on a connector that is not an HDMI
+- * one, once: its TMDS output and its DisplayPort one can both ask for them
++ * Hades: "max bpc", and NV_HDMI_VSIF_METADATA with NV_HDMI_DV_LOW_LATENCY, on a
++ * connector that is not an HDMI one, once: its TMDS output and its DisplayPort
++ * one can both ask for them
+  */
+ static void nv_drm_connector_add_max_bpc(struct nv_drm_connector *nv_connector)
+ {
+@@ -2349,6 +2360,12 @@ static void nv_drm_connector_add_hdmi_vsif(struct nv_drm_connector *nv_connector
+     drm_object_attach_property(&nv_connector->base.base,
+                                nv_dev->nv_connector_hdmi_vsif_metadata_property,
+                                0);
++    /* Hades: Dolby Vision Low-Latency */
++    if (nv_dev->nv_connector_hdmi_dv_low_latency_property) {
++        drm_object_attach_property(&nv_connector->base.base,
++                                   nv_dev->nv_connector_hdmi_dv_low_latency_property,
++                                   0);
++    }
+     nv_connector->hdmi_vsif = true;
+ }
+ #endif
+@@ -2358,10 +2375,10 @@ static void nv_drm_connector_add_hdmi_vsif(struct nv_drm_connector *nv_connector
+  * Dolby Vision to a DisplayPort to HDMI converter (AD10x, T239, Blackwell):
+  * DVBRIDGE_DV_CONVERTER and DVBRIDGE_DV_CONVERTER_ID, as i915 and amdgpu have
+  * them (nv_drm_connector_update_dv_converter()), and what the tunnel needs,
+- * where a dual-mode port does not have it already: NV_HDMI_VSIF_METADATA and
+- * "max bpc", whose default leaves the depth to NVKMS as without it. Only while
+- * the device is not registered yet: properties cannot be attached to a
+- * registered connector.
++ * where a dual-mode port does not have it already: NV_HDMI_VSIF_METADATA,
++ * NV_HDMI_DV_LOW_LATENCY and "max bpc", whose default leaves the depth to NVKMS
++ * as without it. Only while the device is not registered yet: properties cannot
++ * be attached to a registered connector.
+  */
+ void nv_drm_connector_add_dv_converter(struct nv_drm_connector *nv_connector)
+ {
+@@ -2417,12 +2434,6 @@ void nv_drm_connector_add_dual_mode_tmds(struct nv_drm_connector *nv_connector)
+ #if defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT)
+     if (nv_dev->nv_connector_hdmi_vsif_metadata_property) {
+         nv_drm_connector_add_hdmi_vsif(nv_connector);
+-        /* Hades: Dolby Vision Low-Latency over the RGB 8 bpc tunnel */
+-        if (nv_dev->nv_connector_hdmi_dv_low_latency_property) {
+-            drm_object_attach_property(&nv_connector->base.base,
+-                                       nv_dev->nv_connector_hdmi_dv_low_latency_property,
+-                                       0);
+-        }
+         /* Hades: Dolby Vision for the signalling of HDMI 1.4b */
+         if (nv_dev->nv_connector_hdmi_dv_hdmi14b_property) {
+             drm_object_attach_property(&nv_connector->base.base,
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.h b/kernel-open/nvidia-drm/nvidia-drm-connector.h
+index ba82a2e..5251ff8 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.h
+@@ -120,7 +120,7 @@ struct nv_drm_connector {
+      */
+     bool dual_mode_tmds;
+ 
+-    /* Hades: NV_HDMI_VSIF_METADATA is attached */
++    /* Hades: NV_HDMI_VSIF_METADATA and NV_HDMI_DV_LOW_LATENCY are attached */
+     bool hdmi_vsif;
+ 
+ #if NV_DRM_HADES_DV_CONVERTER
+@@ -130,13 +130,16 @@ struct nv_drm_connector {
+      * Hades: Dolby Vision through the active DisplayPort to HDMI converter
+      * behind the DisplayPort output of the connector: DVBRIDGE_DV_CONVERTER and
+      * DVBRIDGE_DV_CONVERTER_ID are attached (offered); their values; whether
+-     * the converter would change the picture; and what the kernel log last
+-     * said (nv_drm_connector_update_dv_converter()). The connector owns the
+-     * reference of the blob, as the one of hdcp_topology_blob.
++     * the converter would change the picture; which signals of Dolby Vision the
++     * display takes (standard, low_latency); and what the kernel log last said
++     * (nv_drm_connector_update_dv_converter()). The connector owns the reference
++     * of the blob, as the one of hdcp_topology_blob.
+      */
+     struct {
+         bool offered;
+         bool converts;
++        bool standard;
++        bool low_latency;
+         bool warned;
+         enum drm_dvbridge_pcon_verdict verdict;
+         struct drm_property_blob *id_blob;
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-linux.c b/kernel-open/nvidia-drm/nvidia-drm-linux.c
+index 4164046..16782af 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-linux.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-linux.c
+@@ -44,7 +44,7 @@ module_param_named(fbdev, nv_drm_fbdev_module_param, bool, 0444);
+ /* Hades: Dolby Vision through an active DisplayPort to HDMI converter (nvidia-drm-connector.c) */
+ MODULE_PARM_DESC(
+     dvbridge_pcon,
+-    "Dolby Vision Standard through a DisplayPort to HDMI converter (-1 = the converters seen carrying it, and any other where the user asks for it (default), 0 = none, 1 = take every converter as verified)");
++    "Dolby Vision through a DisplayPort to HDMI converter (-1 = the converters seen carrying it, and any other where the user asks for it (default), 0 = none, 1 = take every converter as verified)");
+ module_param_named(dvbridge_pcon, nv_drm_dvbridge_pcon_module_param, int, 0444);
+ 
+ MODULE_PARM_DESC(
+diff --git a/src/nvidia-modeset/include/nvkms-hades.h b/src/nvidia-modeset/include/nvkms-hades.h
+index f6be712..bb23aee 100644
+--- a/src/nvidia-modeset/include/nvkms-hades.h
++++ b/src/nvidia-modeset/include/nvkms-hades.h
+@@ -2010,8 +2010,8 @@ static inline void nvHadesDpConverterSetWord(struct NvHadesDpConverter *pConvert
+  * was not read, in an MST topology, where the port can go to 128b/132b (a link
+  * that the tunnel was never seen over) or without slots for the packets.
+  * hdmiSink: the EDID is one of an HDMI display; dolbySink: with a Dolby Vision
+- * block. (nvidia-drm goes by the common header, which also asks for Dolby
+- * Vision Standard in that block.)
++ * block. (nvidia-drm goes by the common header, which also asks for one of the
++ * two signals, Standard or Low-Latency, in that block.)
+  */
+ #define NV_HADES_DP_CONVERTER_NONE   0
+ #define NV_HADES_DP_CONVERTER_BRANCH 1
+@@ -2051,11 +2051,18 @@ static inline NvBool nvHadesDpConverterConverts(const struct NvHadesDpConverter
+            ((pConverter->control[2] & (0x01 | 0x02 | 0x70)) != 0);
+ }
+ 
+-/* The vendor InfoFrame of Dolby Vision Standard: the only one that goes through a converter */
+-static inline NvBool nvHadesIsDolbyStandardVsif(const NvU8 *payload, NvU32 size)
++/*
++ * The vendor InfoFrames that go through a converter: the ones with the Dolby
++ * Vision signal bit, Standard (the byte tunnel) and Low-Latency. The picture of
++ * the second one is not packed there as over HDMI: the client sends it as the
++ * RGB that it is, and the converter, told YCbCr 4:2:2 by the AVI InfoFrame,
++ * converts it (drm_dvbridge_ll.h of the kernel). Not the one that says that Dolby
++ * Vision ended, nor that of the signal of HDMI 1.4b.
++ */
++static inline NvBool nvHadesIsDolbySignalVsif(const NvU8 *payload, NvU32 size)
+ {
+     return (size == 27) && nvHadesIsDolbyVsif(payload, size) &&
+-           ((payload[3] & 0x03) == 0x02);
++           ((payload[3] & 0x02) == 0x02);
+ }
+ 
+ /*
+@@ -2084,7 +2091,7 @@ static inline NvU32 nvHadesAviForConverter(const NvU8 *payload, NvU32 length,
+ /* What NVKMS asks of a head before that InfoFrame goes out through a converter */
+ enum NvHadesDpTunnelRefusal {
+     NV_HADES_DP_TUNNEL_ALLOWED = 0,
+-    NV_HADES_DP_TUNNEL_NOT_STANDARD,
++    NV_HADES_DP_TUNNEL_NOT_THE_SIGNAL,
+     NV_HADES_DP_TUNNEL_NO_CONVERTER,
+     NV_HADES_DP_TUNNEL_CONVERTS,
+     NV_HADES_DP_TUNNEL_COLOR,
+@@ -2105,8 +2112,8 @@ static inline enum NvHadesDpTunnelRefusal nvHadesDpTunnelRefusal(
+     NvBool stereo,
+     NvBool hdr)
+ {
+-    if (!nvHadesIsDolbyStandardVsif(payload, size)) {
+-        return NV_HADES_DP_TUNNEL_NOT_STANDARD;
++    if (!nvHadesIsDolbySignalVsif(payload, size)) {
++        return NV_HADES_DP_TUNNEL_NOT_THE_SIGNAL;
+     }
+     if (route == NV_HADES_DP_CONVERTER_NONE) {
+         return NV_HADES_DP_TUNNEL_NO_CONVERTER;
+@@ -2135,8 +2142,8 @@ static inline enum NvHadesDpTunnelRefusal nvHadesDpTunnelRefusal(
+ static inline const char *nvHadesDpTunnelRefusalText(enum NvHadesDpTunnelRefusal refusal)
+ {
+     switch (refusal) {
+-    case NV_HADES_DP_TUNNEL_NOT_STANDARD:
+-        return "only the InfoFrame of Dolby Vision Standard goes through a DisplayPort to HDMI converter";
++    case NV_HADES_DP_TUNNEL_NOT_THE_SIGNAL:
++        return "only the InfoFrames of Dolby Vision Standard and Low-Latency go through a DisplayPort to HDMI converter";
+     case NV_HADES_DP_TUNNEL_NO_CONVERTER:
+         return "no DisplayPort to HDMI converter that it goes through is behind this port";
+     case NV_HADES_DP_TUNNEL_CONVERTS:
+@@ -2174,7 +2181,7 @@ static inline NvU32 nvHadesDpTunnelNow(NvU32 route, const NvU8 *payload,
+     if (route == NV_HADES_DP_CONVERTER_NONE) {
+         return NV_HADES_DP_TUNNEL_OFF;
+     }
+-    if (nvHadesIsDolbyStandardVsif(payload, size)) {
++    if (nvHadesIsDolbySignalVsif(payload, size)) {
+         return NV_HADES_DP_TUNNEL_ON;
+     }
+     return ((size == 0) && (end == NV_HADES_VENDOR_END_DOLBY)) ?
+diff --git a/src/nvidia-modeset/src/nvkms-dpy.c b/src/nvidia-modeset/src/nvkms-dpy.c
+index d6e64fa..8a8ba43 100644
+--- a/src/nvidia-modeset/src/nvkms-dpy.c
++++ b/src/nvidia-modeset/src/nvkms-dpy.c
+@@ -3244,7 +3244,7 @@ static void HadesDpTunnelOff(const NVDispEvoRec *pDispEvo, const NvU32 head,
+ }
+ 
+ /*
+- * Hades: Dolby Vision Standard through a DisplayPort to HDMI converter
++ * Hades: Dolby Vision through a DisplayPort to HDMI converter
+  * (nvkms-hades.h): the AVI InfoFrame of the tunnel and the vendor one of Dolby
+  * as InfoFrame SDPs, or none of them: a write that fails turns both off. When
+  * it ends, the vendor one says so (nvHadesVendorEndPayload()) and the AVI one
+@@ -3357,8 +3357,8 @@ static void UpdateDpInfoFrames(NVDpyEvoRec *pDpyEvo,
+         &pDispEvo->headState[head].hdmiVsifMetadata;
+ 
+     UpdateDpHDRInfoFrame(pDispEvo, head,
+-                         nvHadesIsDolbyStandardVsif(pVsif->payload,
+-                                                    pVsif->payloadSize));
++                         nvHadesIsDolbySignalVsif(pVsif->payload,
++                                                  pVsif->payloadSize));
+ 
+     UpdateDpVscSdpInfoFrame(pDispEvo, head, pDpyColor, pInfoFrame);
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-hw-flip.c b/src/nvidia-modeset/src/nvkms-hw-flip.c
+index abda075..bd42cec 100644
+--- a/src/nvidia-modeset/src/nvkms-hw-flip.c
++++ b/src/nvidia-modeset/src/nvkms-hw-flip.c
+@@ -2251,7 +2251,7 @@ static NvBool HadesDolbyAdaptorAllowed(const NvU32 head,
+ }
+ 
+ /*
+- * Hades: Dolby Vision Standard on the DisplayPort output of a connector, only
++ * Hades: Dolby Vision on the DisplayPort output of a connector, only
+  * through a DisplayPort to HDMI converter and only as it can reach the display
+  * bit for bit (nvHadesDpTunnelRefusal()). A flip that changes nothing of it goes
+  * on: a display that is gone is the client's to find out, and the InfoFrames of
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index 817dbf8..2856d4f 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -647,7 +647,7 @@ static NvBool AdjustHwModeTimingsForVrr(const NVDispEvoRec *pDispEvo,
+      */
+     if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo) &&
+         pRequestHead->flip.hdmiVsifMetadata.specified &&
+-        nvHadesIsDolbyStandardVsif(
++        nvHadesIsDolbySignalVsif(
+             pRequestHead->flip.hdmiVsifMetadata.vsifMetadata.payload,
+             pRequestHead->flip.hdmiVsifMetadata.vsifMetadata.payloadSize)) {
+         return TRUE;

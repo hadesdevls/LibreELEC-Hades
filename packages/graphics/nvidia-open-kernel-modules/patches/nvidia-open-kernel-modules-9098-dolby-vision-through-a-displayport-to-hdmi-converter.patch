@@ -1,0 +1,2121 @@
+From 1879d03e0dbfd4ce8083a4de4ebff76ceb902778 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:59:12 +0000
+Subject: [PATCH] nvkms, nvidia-drm: Dolby Vision through a DisplayPort to HDMI
+ converter
+
+Dolby Vision Standard went out of the TMDS output of the GPU only: an HDMI
+connector, or a DisplayPort one with a passive adaptor. Behind an active
+DisplayPort to HDMI converter (an adaptor, a USB-C cable, the HDMI socket
+of a dock or of a board with a converter) NVKMS drives a DisplayPort
+display and sends no HDMI InfoFrames, so a client had nothing to ask. i915
+and amdgpu of LibreELEC Hades send the tunnel there: RGB at 8 bpc, bit for
+bit, and its vendor InfoFrame as a DisplayPort InfoFrame SDP, which the
+converter turns into an HDMI one, or does not: no standard says it. amdgpu
+sends the AVI InfoFrame so too; by the manuals of Intel the one of i915
+only leaves on HDMI, and the converter makes its own.
+
+NVKMS now does the same where it has slots for the two packets, on AD10x
+and on the HALs with generic shared InfoFrames (T239, Blackwell): shared
+generic slots 3 and 4, or 5 and 6, which it uses for nothing else on
+DisplayPort. The AVI InfoFrame is the one that an HDMI head would send, of
+version 2 or 3 and 13 bytes as i915 and amdgpu write it. When Dolby Vision
+ends the vendor InfoFrame says so, as on an HDMI head. Turing and Ampere
+have no room: the two generic InfoFrames of their DisplayPort outputs are
+those of RM (NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET), and the VSC SDP and
+the HDR InfoFrame take both.
+
+At each detect NVKMS reads what the DPCD of the port says of a converter:
+capabilities, downstream ports, identity and, from DPCD 1.3, the protocol
+converter control registers. It writes none of them. A mode set or a flip
+with a Dolby Vision vendor InfoFrame on a DisplayPort output is refused,
+with the reason once in the kernel log, unless a converter to HDMI is there
+that converts and compresses nothing, and the head sends RGB at 8 bpc in
+full range without DSC, VRR, 3D nor HDR metadata; the mode set that carries
+it asks for no VRR. Other vendor InfoFrames stay refused there, as before.
+
+nvidia-drm gives those connectors the properties of i915 and amdgpu, by the
+same header (drm_dvbridge_pcon.h): DVBRIDGE_DV_CONVERTER, none, unlisted,
+listed or forced, and DVBRIDGE_DV_CONVERTER_ID, the identity of the
+converter; with NV_HDMI_VSIF_METADATA and "max bpc" where they were
+missing. No converter is listed yet, so every one is "unlisted": Kodi
+leaves it alone unless its user asks for it or has tried it with the guided
+test. nvidia-drm.dvbridge_pcon is 0 for no properties at all, 1 to take
+every converter as verified, and -1 by default. Without that header in the
+kernel, nothing of this is built into nvidia-drm.
+
+Unchanged: the InfoFrames of an HDMI head, byte for byte; the packets of
+HDR10, HLG and HDR10+ on DisplayPort; a DisplayPort display without a
+converter, but for the reads of its DPCD.
+
+Tested on the host with the code of the tree (tools/regress/nvkms,
+dp_converter.py): the packets byte for byte against the common header and
+against those of an HDMI head, the validation, the reads, the verdict and
+the identity; each rule changed is caught. The modules build with the
+kernel of the image and no new warning. Not tried on hardware.
+---
+ kernel-open/common/inc/nvkms-kapi.h           |  35 ++
+ kernel-open/nvidia-drm/nvidia-drm-connector.c | 344 +++++++++++++++++-
+ kernel-open/nvidia-drm/nvidia-drm-connector.h |  43 +++
+ kernel-open/nvidia-drm/nvidia-drm-drv.c       |  32 ++
+ kernel-open/nvidia-drm/nvidia-drm-encoder.c   |  13 +
+ kernel-open/nvidia-drm/nvidia-drm-linux.c     |   6 +
+ .../nvidia-drm/nvidia-drm-os-interface.c      |   1 +
+ .../nvidia-drm/nvidia-drm-os-interface.h      |   2 +
+ kernel-open/nvidia-drm/nvidia-drm-priv.h      |   3 +
+ src/nvidia-modeset/include/dp/nvdp-device.h   |   1 +
+ src/nvidia-modeset/include/nvkms-hades.h      | 290 ++++++++++++++-
+ src/nvidia-modeset/include/nvkms-hdmi.h       |   7 +
+ src/nvidia-modeset/include/nvkms-hw-flip.h    |   3 +
+ src/nvidia-modeset/include/nvkms-types.h      |  16 +
+ src/nvidia-modeset/interface/nvkms-api.h      |  16 +
+ .../kapi/interface/nvkms-kapi.h               |  35 ++
+ src/nvidia-modeset/kapi/src/nvkms-kapi.c      |  62 ++++
+ .../src/dp/nvdp-connector-event-sink.cpp      |   5 +
+ src/nvidia-modeset/src/dp/nvdp-device.cpp     |  71 ++++
+ src/nvidia-modeset/src/nvkms-attributes.c     |  64 ++++
+ src/nvidia-modeset/src/nvkms-dpy.c            | 208 ++++++++++-
+ src/nvidia-modeset/src/nvkms-flip.c           |   1 +
+ src/nvidia-modeset/src/nvkms-hdmi.c           | 127 ++++++-
+ src/nvidia-modeset/src/nvkms-hw-flip.c        |  77 +++-
+ src/nvidia-modeset/src/nvkms-modepool.c       |  13 +-
+ src/nvidia-modeset/src/nvkms-modeset.c        |  14 +
+ 26 files changed, 1447 insertions(+), 42 deletions(-)
+
+diff --git a/kernel-open/common/inc/nvkms-kapi.h b/kernel-open/common/inc/nvkms-kapi.h
+index fc3a61b..5da2981 100644
+--- a/kernel-open/common/inc/nvkms-kapi.h
++++ b/kernel-open/common/inc/nvkms-kapi.h
+@@ -760,6 +760,27 @@ struct NvKmsKapiGpuInfo {
+     MIGDeviceId   migDevice;
+ };
+ 
++/*
++ * Hades: what NVKMS read of the DPCD of a DisplayPort port, for Dolby Vision
++ * through an active DisplayPort to HDMI converter (getDisplayDpConverter()):
++ * the receiver capabilities (DPCD 0x000-0x00E, or the extended ones), those of
++ * the downstream ports (0x080-0x08F), the identity of the branch device
++ * (0x500-0x50B) or, where there is none, of the sink (0x400-0x40B), and, where
++ * controlRead says so, the protocol converter control registers
++ * (0x3050-0x3052). packets: NVKMS can send the InfoFrame SDPs of the tunnel
++ * through the connector, whatever is behind it; read: it read that DPCD (of a
++ * display of its own, not one of an MST topology), else all of it is zero.
++ */
++struct NvKmsKapiHadesDpConverter {
++    NvU8 caps[15];
++    NvU8 ports[16];
++    NvU8 id[12];
++    NvU8 control[3];
++    NvBool controlRead;
++    NvBool packets;
++    NvBool read;
++};
++
+ /*
+  * Linux kernel options CONFIG_RANDSTRUCT_* randomize structs that are composed
+  * entirely of function pointers, but can only control struct layout for sources
+@@ -1886,6 +1907,20 @@ struct NvKmsKapiFunctionsTable {
+         NvU32 *adaptor
+     );
+ 
++    /*!
++     * Hades: what NVKMS read of the DPCD of the DisplayPort port that a display
++     * is behind, for Dolby Vision through an active DisplayPort to HDMI
++     * converter (NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0 to _5).
++     *
++     * \return NV_TRUE on success, NV_FALSE on failure.
++     */
++    NvBool (*getDisplayDpConverter)
++    (
++        struct NvKmsKapiDevice *device,
++        NvKmsKapiDisplay display,
++        struct NvKmsKapiHadesDpConverter *converter
++    );
++
+     /*!
+      * Hades: where an HDR10+ vendor InfoFrame can go out through the connector
+      * of a display (NV_KMS_DPY_ATTRIBUTE_HADES_HDR10PLUS): 0x1 HDMI, 0x2
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.c b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+index d6b86b0..2439b48 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+@@ -47,6 +47,9 @@
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_sysfs.h>
++#if NV_DRM_HADES_DV_CONVERTER
++#include <drm/display/drm_dp.h>
++#endif
+ 
+ static void nv_drm_connector_set_allm_capable(struct nv_drm_connector *nv_connector,
+                                               NvBool allmCapable);
+@@ -156,10 +159,216 @@ static void nv_drm_connector_destroy(struct drm_connector *connector)
+     }
+ 
+     drm_property_blob_put(nv_connector->hdcp_topology_blob);
++#if NV_DRM_HADES_DV_CONVERTER
++    drm_property_blob_put(nv_connector->dv_converter.id_blob);
++#endif
+ 
+     nv_drm_free(nv_connector);
+ }
+ 
++#if NV_DRM_HADES_DV_CONVERTER
++/*
++ * Hades: the connector drives its display through its DisplayPort output, not
++ * through the TMDS one of a dual-mode port
++ */
++static bool nv_drm_connector_drives_dp(const struct nv_drm_connector *nv_connector)
++{
++    return nv_connector->nv_detected_encoder != NULL &&
++           nv_connector->nv_detected_encoder->signal_format ==
++               NVKMS_CONNECTOR_SIGNAL_FORMAT_DP;
++}
++
++/*
++ * Hades: what the DPCD that NVKMS read says of a converter, by the common
++ * header (drm_dvbridge_pcon.h): the way to the HDMI display behind the port
++ * (DRM_DVBRIDGE_PCON_WHERE_NONE where the tunnel goes through nothing that is
++ * there), and with it the identity of the converter and whether it converts or
++ * compresses the picture, or does not say (unread). is_hdmi: the EDID is one of
++ * an HDMI display; dv_standard: one that takes Dolby Vision Standard. NVKMS
++ * never trains the HDMI link of a converter (frl).
++ */
++static enum drm_dvbridge_pcon_where
++nv_drm_dv_converter_read(const struct NvKmsKapiHadesDpConverter *dpcd,
++                         bool is_hdmi, bool dv_standard,
++                         struct drm_dvbridge_pcon_id *id,
++                         bool *converts, bool *unread)
++{
++    const bool branch = dpcd->caps[DP_DOWNSTREAMPORT_PRESENT] &
++                        DP_DWN_STRM_PORT_PRESENT;
++    enum drm_dvbridge_pcon_where where;
++
++    memset(id, 0, sizeof(*id));
++    *converts = *unread = false;
++    if (!dpcd->read || !dpcd->packets) {
++        return DRM_DVBRIDGE_PCON_WHERE_NONE;
++    }
++
++    where = drm_dvbridge_pcon_route(
++        branch,
++        dpcd->caps[DP_DPCD_REV] >= DP_DPCD_REV_11 &&
++            (dpcd->ports[0] & DP_DS_PORT_TYPE_MASK) == DP_DS_PORT_TYPE_HDMI,
++        is_hdmi, false /* frl */,
++        dpcd->caps[DP_MAIN_LINK_CHANNEL_CODING] & DP_CAP_ANSI_128B132B,
++        dv_standard);
++    if (where == DRM_DVBRIDGE_PCON_WHERE_NONE) {
++        return where;
++    }
++
++    id->where = where;
++    id->dpcd_rev = dpcd->caps[DP_DPCD_REV];
++    memcpy(id->oui, &dpcd->id[0], sizeof(id->oui));
++    memcpy(id->device_id, &dpcd->id[3], sizeof(id->device_id));
++    id->hw_rev = dpcd->id[9];
++    id->sw_major_rev = dpcd->id[10];
++    id->sw_minor_rev = dpcd->id[11];
++    drm_dvbridge_pcon_id_caps(id, dpcd->caps, dpcd->ports);
++
++    if (branch && id->dpcd_rev >= DP_DPCD_REV_13) {
++        *unread = !dpcd->controlRead;
++        *converts = *unread ||
++                    (dpcd->control[1] & DP_CONVERSION_TO_YCBCR420_ENABLE) ||
++                    (dpcd->control[2] & (DP_CONVERSION_TO_YCBCR422_ENABLE |
++                                         DP_PCON_ENABLE_DSC_ENCODER |
++                                         DP_CONVERSION_RGB_YCBCR_MASK));
++    }
++    return where;
++}
++
++/*
++ * Hades: DVBRIDGE_DV_CONVERTER and DVBRIDGE_DV_CONVERTER_ID of a connector, once
++ * its display was looked at (nv_drm_connector_get_modes(), with its EDID), or
++ * when it is gone or on the TMDS output (display false). The same converter
++ * keeps its blob: a detect does not give user space a new one for nothing. The
++ * kernel log says each converter, verdict and state of its registers once.
++ */
++static void nv_drm_connector_update_dv_converter(struct nv_drm_connector *nv_connector,
++                                                 bool display)
++{
++    struct drm_connector *connector = &nv_connector->base;
++    struct nv_drm_device *nv_dev = to_nv_device(connector->dev);
++    enum drm_dvbridge_pcon_where where = DRM_DVBRIDGE_PCON_WHERE_NONE;
++    enum drm_dvbridge_pcon_verdict verdict;
++    struct NvKmsKapiHadesDpConverter dpcd = { };
++    struct drm_dvbridge_pcon_id id = { };
++    u8 bytes[DRM_DVBRIDGE_PCON_ID_SIZE];
++    struct drm_dvbridge_sink sink;
++    bool converts = false, unread = false;
++    const char *regs = "";
++
++    if (!nv_connector->dv_converter.offered) {
++        return;
++    }
++
++    if (display && nv_drm_connector_drives_dp(nv_connector) &&
++        nv_connector->edid != NULL &&
++        nvKms->getDisplayDpConverter(nv_dev->pDevice,
++                                     nv_connector->nv_detected_encoder->hDisplay,
++                                     &dpcd)) {
++        drm_dvbridge_edid_read((const u8 *)nv_connector->edid,
++                               nv_connector->edid_size, &sink);
++        where = nv_drm_dv_converter_read(&dpcd, connector->display_info.is_hdmi,
++                                         drm_dvbridge_sink_takes(&sink, false),
++                                         &id, &converts, &unread);
++    }
++    verdict = drm_dvbridge_pcon_verdict(nv_drm_dvbridge_pcon_module_param, where,
++                                        drm_dvbridge_pcon_converter_listed(&id));
++
++    nv_connector->dv_converter.converts = converts;
++    if (verdict != nv_connector->dv_converter.verdict) {
++        drm_object_property_set_value(&connector->base,
++                                      nv_dev->nv_connector_dv_converter_property,
++                                      verdict);
++        nv_connector->dv_converter.verdict = verdict;
++    }
++    if (verdict == DRM_DVBRIDGE_PCON_NONE) {
++        if (nv_connector->dv_converter.id_blob != NULL) {
++            drm_property_replace_global_blob(connector->dev,
++                                             &nv_connector->dv_converter.id_blob,
++                                             0, NULL, &connector->base,
++                                             nv_dev->nv_connector_dv_converter_id_property);
++        }
++        /* (the next converter found is said again) */
++        nv_connector->dv_converter.logged = DRM_DVBRIDGE_PCON_NONE;
++        return;
++    }
++
++    drm_dvbridge_pcon_id_pack(&id, bytes);
++    if (nv_connector->dv_converter.id_blob == NULL ||
++        nv_connector->dv_converter.id_blob->length != sizeof(bytes) ||
++        memcmp(nv_connector->dv_converter.id_blob->data, bytes, sizeof(bytes)) != 0) {
++        drm_property_replace_global_blob(connector->dev,
++                                         &nv_connector->dv_converter.id_blob,
++                                         sizeof(bytes), bytes, &connector->base,
++                                         nv_dev->nv_connector_dv_converter_id_property);
++    }
++
++    if (verdict == nv_connector->dv_converter.logged &&
++        converts == nv_connector->dv_converter.logged_converts &&
++        memcmp(bytes, nv_connector->dv_converter.logged_id, sizeof(bytes)) == 0) {
++        return;
++    }
++    nv_connector->dv_converter.logged = verdict;
++    nv_connector->dv_converter.logged_converts = converts;
++    memcpy(nv_connector->dv_converter.logged_id, bytes, sizeof(bytes));
++    nv_connector->dv_converter.warned = false;
++
++    if (unread) {
++        regs = "; its protocol converter control registers could not be read: Dolby Vision is refused through it";
++    } else if (converts) {
++        regs = "; its protocol converter control registers say that it converts or compresses the picture: Dolby Vision is refused through it";
++    }
++    NV_DRM_DEV_LOG_INFO(
++        nv_dev,
++        "[CONNECTOR:%d:%s] DVBRIDGE: a DisplayPort to HDMI converter is behind this port, %s (%s OUI %*phD, id \"%*pE\", hw %d.%d, sw %d.%d, DPCD %d.%d, control %3ph; DVBRIDGE_DV_CONVERTER %s: %s)%s",
++        connector->base.id, connector->name,
++        drm_dvbridge_pcon_where_name(where),
++        where == DRM_DVBRIDGE_PCON_WHERE_BRANCH ? "branch" : "sink",
++        (int)sizeof(id.oui), id.oui,
++        (int)strnlen((const char *)id.device_id, sizeof(id.device_id)), id.device_id,
++        id.hw_rev >> 4, id.hw_rev & 0xf, id.sw_major_rev, id.sw_minor_rev,
++        id.dpcd_rev >> 4, id.dpcd_rev & 0xf, dpcd.control,
++        drm_dvbridge_pcon_verdict_name(verdict),
++        verdict == DRM_DVBRIDGE_PCON_LISTED ?
++            "this converter is on the list of those seen carrying Dolby Vision" :
++        verdict == DRM_DVBRIDGE_PCON_FORCED ?
++            "nvidia-drm.dvbridge_pcon=1 takes every converter as verified" :
++            "nobody has said yet how Dolby Vision goes through this converter: offered to user space that asks for it",
++        regs);
++}
++
++/*
++ * Hades: why Dolby Vision cannot go out of the DisplayPort output of a
++ * connector with this state, or NULL: through a converter that takes the tunnel
++ * (drm_dvbridge_pcon_refused_why()), to a display that takes HDMI InfoFrames,
++ * the signal of Standard alone and without HDR metadata. The depth, the format
++ * and the compression of the stream are NVKMS's to look at
++ * (HadesDpTunnelAllowed()).
++ */
++static const char *
++nv_drm_connector_dv_converter_why(const struct nv_drm_connector *nv_connector,
++                                  const struct nv_drm_connector_state *nv_state)
++{
++    const struct drm_dvbridge_pcon_request request = {
++        .converts = nv_connector->dv_converter.converts,
++        .low_latency = nv_state->hdmi_dv_low_latency,
++        .hdmi14b = nv_state->hdmi_dv_hdmi14b,
++        .hdr10t = nv_state->base.hdr_output_metadata != NULL,
++        .hdr10plus = nv_state->hdr10plus_vsif != NULL,
++    };
++
++    if (!nv_connector->dv_converter.offered) {
++        return "this DisplayPort output does not send the packets of Dolby Vision through a converter (nvidia-drm.dvbridge_pcon=0, or a GPU without room for them: before RTX 40)";
++    }
++    if (nv_connector->dv_converter.verdict == DRM_DVBRIDGE_PCON_NONE) {
++        return "no DisplayPort to HDMI converter that Dolby Vision goes through is behind it (DVBRIDGE_DV_CONVERTER none: a DisplayPort display, a converter of another type, or one of an MST hub)";
++    }
++    if (!nv_connector->base.display_info.has_hdmi_infoframe) {
++        return "the display behind the converter takes no HDMI InfoFrames";
++    }
++    return drm_dvbridge_pcon_refused_why(&request);
++}
++#endif /* NV_DRM_HADES_DV_CONVERTER */
++
+ static bool
+ __nv_drm_detect_encoder(struct NvKmsKapiDynamicDisplayParams *pDetectParams,
+                         struct drm_connector *connector,
+@@ -349,6 +558,18 @@ done:
+         nv_connector->frame_packing_advertised = false;
+     }
+ 
++#if NV_DRM_HADES_DV_CONVERTER
++    /*
++     * Hades: no display, or one on the TMDS output of the port: no converter
++     * either; one on the DisplayPort output is looked at with its EDID
++     * (nv_drm_connector_get_modes())
++     */
++    if (status != connector_status_connected ||
++        !nv_drm_connector_drives_dp(nv_connector)) {
++        nv_drm_connector_update_dv_converter(nv_connector, false);
++    }
++#endif
++
+     /* Hades: which output of a dual-mode connector drives its display now */
+     if (nv_connector->dual_mode_tmds) {
+         drm_object_property_set_value(
+@@ -863,6 +1084,10 @@ static int nv_drm_connector_get_modes(struct drm_connector *connector)
+     if (nv_connector->edid != NULL) {
+         nv_drm_connector_update_edid(connector, nv_connector);
+     }
++#if NV_DRM_HADES_DV_CONVERTER
++    /* Hades: and the converter that it may be behind */
++    nv_drm_connector_update_dv_converter(nv_connector, true);
++#endif
+ 
+     while (1) {
+         struct drm_display_mode *mode;
+@@ -1508,6 +1733,32 @@ __nv_drm_connector_atomic_check(struct drm_connector *connector,
+         }
+     }
+ 
++#if NV_DRM_HADES_DV_CONVERTER
++    /*
++     * Hades: Dolby Vision out of a DisplayPort output, only through a converter
++     * that takes it (above). Looked at where it starts or its mode is set: a
++     * display that is gone does not refuse the flips of a client that is still
++     * finding it out. The reason is said once until it goes through.
++     */
++    if (nv_drm_connector_state_has_dolby_vision(nv_new_connector_state) &&
++        nv_drm_connector_drives_dp(nv_connector) &&
++        (req_config->flags.hdmiVsifMetadataChanged ||
++         drm_atomic_crtc_needs_modeset(crtc_state))) {
++        const char *why = nv_drm_connector_dv_converter_why(nv_connector,
++                                                            nv_new_connector_state);
++
++        if (why != NULL) {
++            if (!nv_connector->dv_converter.warned) {
++                nv_connector->dv_converter.warned = true;
++                NV_DRM_DEV_LOG_INFO(nv_dev, "[CONNECTOR:%d:%s] Dolby Vision refused: %s",
++                                    connector->base.id, connector->name, why);
++            }
++            return -EINVAL;
++        }
++        nv_connector->dv_converter.warned = false;
++    }
++#endif
++
+     /*
+      * Override metadata for the entire head instead of allowing NVKMS to derive
+      * it from the layers' metadata.
+@@ -2066,6 +2317,83 @@ void nv_drm_connector_add_hdr10plus(struct nv_drm_connector *nv_connector,
+     nv_connector->hdr10plus = true;
+ }
+ 
++/*
++ * Hades: "max bpc" and NV_HDMI_VSIF_METADATA on a connector that is not an HDMI
++ * one, once: its TMDS output and its DisplayPort one can both ask for them
++ */
++static void nv_drm_connector_add_max_bpc(struct nv_drm_connector *nv_connector)
++{
++    struct nv_drm_device *nv_dev = to_nv_device(nv_connector->base.dev);
++
++    if (nv_connector->base.max_bpc_property != NULL) {
++        return;
++    }
++    nv_connector->base.max_bpc_property = nv_dev->nv_connector_max_bpc_property;
++    drm_object_attach_property(&nv_connector->base.base,
++                               nv_dev->nv_connector_max_bpc_property,
++                               NV_DRM_MAX_BPC_DEFAULT);
++    if (nv_connector->base.state) {
++        nv_connector->base.state->max_requested_bpc = NV_DRM_MAX_BPC_DEFAULT;
++        nv_connector->base.state->max_bpc = NV_DRM_MAX_BPC_DEFAULT;
++    }
++}
++
++#if defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT)
++static void nv_drm_connector_add_hdmi_vsif(struct nv_drm_connector *nv_connector)
++{
++    struct nv_drm_device *nv_dev = to_nv_device(nv_connector->base.dev);
++
++    if (nv_connector->hdmi_vsif) {
++        return;
++    }
++    drm_object_attach_property(&nv_connector->base.base,
++                               nv_dev->nv_connector_hdmi_vsif_metadata_property,
++                               0);
++    nv_connector->hdmi_vsif = true;
++}
++#endif
++
++/*
++ * Hades: a connector with a DisplayPort output through which NVKMS can send
++ * Dolby Vision to a DisplayPort to HDMI converter (AD10x, T239, Blackwell):
++ * DVBRIDGE_DV_CONVERTER and DVBRIDGE_DV_CONVERTER_ID, as i915 and amdgpu have
++ * them (nv_drm_connector_update_dv_converter()), and what the tunnel needs,
++ * where a dual-mode port does not have it already: NV_HDMI_VSIF_METADATA and
++ * "max bpc", whose default leaves the depth to NVKMS as without it. Only while
++ * the device is not registered yet: properties cannot be attached to a
++ * registered connector.
++ */
++void nv_drm_connector_add_dv_converter(struct nv_drm_connector *nv_connector)
++{
++#if NV_DRM_HADES_DV_CONVERTER && \
++    defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT)
++    struct drm_device *dev = nv_connector->base.dev;
++    struct nv_drm_device *nv_dev = to_nv_device(dev);
++
++    if ((nv_connector->type != NVKMS_CONNECTOR_TYPE_DP &&
++         nv_connector->type != NVKMS_CONNECTOR_TYPE_USBC) ||
++        nv_connector->internal ||
++        nv_connector->dv_converter.offered || dev->registered ||
++        nv_drm_dvbridge_pcon_module_param == 0 ||
++        nv_dev->nv_connector_dv_converter_property == NULL ||
++        nv_dev->nv_connector_dv_converter_id_property == NULL ||
++        nv_dev->nv_connector_hdmi_vsif_metadata_property == NULL ||
++        nv_dev->nv_connector_max_bpc_property == NULL) {
++        return;
++    }
++
++    nv_drm_connector_add_hdmi_vsif(nv_connector);
++    nv_drm_connector_add_max_bpc(nv_connector);
++    drm_object_attach_property(&nv_connector->base.base,
++                               nv_dev->nv_connector_dv_converter_property,
++                               DRM_DVBRIDGE_PCON_NONE);
++    drm_object_attach_property(&nv_connector->base.base,
++                               nv_dev->nv_connector_dv_converter_id_property,
++                               0);
++    nv_connector->dv_converter.offered = true;
++#endif
++}
++
+ void nv_drm_connector_add_dual_mode_tmds(struct nv_drm_connector *nv_connector)
+ {
+     struct drm_device *dev = nv_connector->base.dev;
+@@ -2088,9 +2416,7 @@ void nv_drm_connector_add_dual_mode_tmds(struct nv_drm_connector *nv_connector)
+ 
+ #if defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT)
+     if (nv_dev->nv_connector_hdmi_vsif_metadata_property) {
+-        drm_object_attach_property(&nv_connector->base.base,
+-                                   nv_dev->nv_connector_hdmi_vsif_metadata_property,
+-                                   0);
++        nv_drm_connector_add_hdmi_vsif(nv_connector);
+         /* Hades: Dolby Vision Low-Latency over the RGB 8 bpc tunnel */
+         if (nv_dev->nv_connector_hdmi_dv_low_latency_property) {
+             drm_object_attach_property(&nv_connector->base.base,
+@@ -2112,17 +2438,7 @@ void nv_drm_connector_add_dual_mode_tmds(struct nv_drm_connector *nv_connector)
+     }
+ #endif
+ 
+-    if (nv_connector->base.max_bpc_property == NULL) {
+-        nv_connector->base.max_bpc_property =
+-            nv_dev->nv_connector_max_bpc_property;
+-        drm_object_attach_property(&nv_connector->base.base,
+-                                   nv_dev->nv_connector_max_bpc_property,
+-                                   NV_DRM_MAX_BPC_DEFAULT);
+-        if (nv_connector->base.state) {
+-            nv_connector->base.state->max_requested_bpc = NV_DRM_MAX_BPC_DEFAULT;
+-            nv_connector->base.state->max_bpc = NV_DRM_MAX_BPC_DEFAULT;
+-        }
+-    }
++    nv_drm_connector_add_max_bpc(nv_connector);
+ 
+ #if NV_DRM_HADES_BROADCAST_RGB
+     /* Hades: "Broadcast RGB", as on HDMI connectors */
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.h b/kernel-open/nvidia-drm/nvidia-drm-connector.h
+index 513ebdd..ba82a2e 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.h
+@@ -50,6 +50,22 @@
+ #define NV_DRM_HADES_CONTENT_TYPE \
+     (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0))
+ 
++/*
++ * Hades: Dolby Vision through an active DisplayPort to HDMI converter, by the
++ * header that i915 and amdgpu go by in the kernel of LibreELEC Hades; another
++ * kernel has none, and no converter is offered there
++ */
++#if defined(__has_include)
++#if __has_include(<drm/drm_dvbridge.h>) && __has_include(<drm/drm_dvbridge_pcon.h>)
++#define NV_DRM_HADES_DV_CONVERTER 1
++#include <drm/drm_dvbridge.h>
++#include <drm/drm_dvbridge_pcon.h>
++#endif
++#endif
++#if !defined(NV_DRM_HADES_DV_CONVERTER)
++#define NV_DRM_HADES_DV_CONVERTER 0
++#endif
++
+ #include "nvtypes.h"
+ #include "nvkms-api-types.h"
+ 
+@@ -104,6 +120,32 @@ struct nv_drm_connector {
+      */
+     bool dual_mode_tmds;
+ 
++    /* Hades: NV_HDMI_VSIF_METADATA is attached */
++    bool hdmi_vsif;
++
++#if NV_DRM_HADES_DV_CONVERTER
++    /**
++     * @dv_converter:
++     *
++     * Hades: Dolby Vision through the active DisplayPort to HDMI converter
++     * behind the DisplayPort output of the connector: DVBRIDGE_DV_CONVERTER and
++     * DVBRIDGE_DV_CONVERTER_ID are attached (offered); their values; whether
++     * the converter would change the picture; and what the kernel log last
++     * said (nv_drm_connector_update_dv_converter()). The connector owns the
++     * reference of the blob, as the one of hdcp_topology_blob.
++     */
++    struct {
++        bool offered;
++        bool converts;
++        bool warned;
++        enum drm_dvbridge_pcon_verdict verdict;
++        struct drm_property_blob *id_blob;
++        enum drm_dvbridge_pcon_verdict logged;
++        bool logged_converts;
++        u8 logged_id[DRM_DVBRIDGE_PCON_ID_SIZE];
++    } dv_converter;
++#endif
++
+     enum NvKmsContentProtection cp;
+     bool cp_event_pending;
+ 
+@@ -199,6 +241,7 @@ static inline NvU64 nv_drm_dual_mode_adaptor_value(bool tmds, bool said,
+     return (said && (adaptor < 255)) ? adaptor : 255;
+ }
+ void nv_drm_connector_add_dual_mode_tmds(struct nv_drm_connector *nv_connector);
++void nv_drm_connector_add_dv_converter(struct nv_drm_connector *nv_connector);
+ void nv_drm_connector_add_hdmi_vrr_off(struct nv_drm_connector *nv_connector);
+ void nv_drm_connector_add_hdmi_frl_keep(struct nv_drm_connector *nv_connector);
+ void nv_drm_connector_add_hdr10plus(struct nv_drm_connector *nv_connector,
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-drv.c b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+index a1db029..b3f4ddf 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-drv.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+@@ -829,6 +829,38 @@ static int nv_drm_create_properties(struct nv_drm_device *nv_dev)
+         return -ENOMEM;
+     }
+ 
++#if NV_DRM_HADES_DV_CONVERTER
++    /*
++     * Hades: read-only, on the connectors with a DisplayPort output through
++     * which NVKMS can send the InfoFrame SDPs of Dolby Vision: the active
++     * DisplayPort to HDMI converter behind it, as i915 and amdgpu say it
++     * (drm_dvbridge_pcon.h: the verdict, and the identity that user space keeps
++     * what its user found by)
++     */
++    if (nv_drm_dvbridge_pcon_module_param != 0) {
++        static const struct drm_prop_enum_list verdicts[] = {
++            { DRM_DVBRIDGE_PCON_NONE,     "none" },
++            { DRM_DVBRIDGE_PCON_UNLISTED, "unlisted" },
++            { DRM_DVBRIDGE_PCON_LISTED,   "listed" },
++            { DRM_DVBRIDGE_PCON_FORCED,   "forced" },
++        };
++
++        nv_dev->nv_connector_dv_converter_property =
++            drm_property_create_enum(nv_dev->dev, DRM_MODE_PROP_IMMUTABLE,
++                                     "DVBRIDGE_DV_CONVERTER",
++                                     verdicts, ARRAY_SIZE(verdicts));
++        nv_dev->nv_connector_dv_converter_id_property =
++            drm_property_create(nv_dev->dev,
++                                DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
++                                "DVBRIDGE_DV_CONVERTER_ID", 0);
++        if ((nv_dev->nv_connector_dv_converter_property == NULL) ||
++            (nv_dev->nv_connector_dv_converter_id_property == NULL)) {
++            NV_DRM_LOG_ERR("Failed to create the DVBRIDGE_DV_CONVERTER properties");
++            return -ENOMEM;
++        }
++    }
++#endif
++
+     /*
+      * Hades: read-only, on every connector: the bits per component at which
+      * NVKMS drives its display, as of the last mode set committed through
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-encoder.c b/kernel-open/nvidia-drm/nvidia-drm-encoder.c
+index 22fa724..831d986 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-encoder.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-encoder.c
+@@ -253,6 +253,19 @@ nv_drm_add_encoder(struct drm_device *dev, NvKmsKapiDisplay hDisplay)
+         nv_drm_connector_add_hdmi_frl_keep(nv_encoder->nv_connector);
+     }
+ 
++    /*
++     * Hades: DVBRIDGE_DV_CONVERTER where NVKMS can send the packets of Dolby
++     * Vision through a DisplayPort to HDMI converter
++     */
++    if (connectorInfo->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP) {
++        struct NvKmsKapiHadesDpConverter converter = { };
++
++        if (nvKms->getDisplayDpConverter(nv_dev->pDevice, hDisplay, &converter) &&
++            converter.packets) {
++            nv_drm_connector_add_dv_converter(nv_encoder->nv_connector);
++        }
++    }
++
+     /* Hades: HDR10PLUS_VSIF where NVKMS can send HDR10+ through this output */
+     {
+         NvU32 routes = 0;
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-linux.c b/kernel-open/nvidia-drm/nvidia-drm-linux.c
+index aaa2fbd..4164046 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-linux.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-linux.c
+@@ -41,6 +41,12 @@ MODULE_PARM_DESC(
+ module_param_named(fbdev, nv_drm_fbdev_module_param, bool, 0444);
+ #endif
+ 
++/* Hades: Dolby Vision through an active DisplayPort to HDMI converter (nvidia-drm-connector.c) */
++MODULE_PARM_DESC(
++    dvbridge_pcon,
++    "Dolby Vision Standard through a DisplayPort to HDMI converter (-1 = the converters seen carrying it, and any other where the user asks for it (default), 0 = none, 1 = take every converter as verified)");
++module_param_named(dvbridge_pcon, nv_drm_dvbridge_pcon_module_param, int, 0444);
++
+ MODULE_PARM_DESC(
+     vblank,
+     "Enable drm vblank notification support (1 = enable, 0 = disable (default))");
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-os-interface.c b/kernel-open/nvidia-drm/nvidia-drm-os-interface.c
+index 2cd576e..ad4d0b3 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-os-interface.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-os-interface.c
+@@ -45,6 +45,7 @@
+ bool nv_drm_modeset_module_param = true;
+ bool nv_drm_fbdev_module_param = true;
+ bool nv_drm_vblank_module_param = false;
++int nv_drm_dvbridge_pcon_module_param = -1;
+ bool nv_drm_color_pipeline_module_param = true;
+ 
+ void *nv_drm_calloc(size_t nmemb, size_t size)
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-os-interface.h b/kernel-open/nvidia-drm/nvidia-drm-os-interface.h
+index 1a630ce..328f708 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-os-interface.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-os-interface.h
+@@ -64,6 +64,8 @@ extern bool nv_drm_modeset_module_param;
+ /* Set to true when the nvidia-drm driver should install a framebuffer device */
+ extern bool nv_drm_fbdev_module_param;
+ #endif
++/* Hades: -1, 0 or 1: the param of drm_dvbridge_pcon_verdict() */
++extern int nv_drm_dvbridge_pcon_module_param;
+ /* Set to true when the vblank support feature is enabled. */
+ extern bool nv_drm_vblank_module_param;
+ #if defined(NV_DRM_HAS_COLOROP)
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-priv.h b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+index 04a8760..220aedb 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-priv.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+@@ -241,6 +241,9 @@ struct nv_drm_device {
+     struct drm_property *nv_connector_dual_mode_tmds_property;
+     /* Hades: NV_DUAL_MODE_ADAPTOR (nvidia-drm-drv.c) */
+     struct drm_property *nv_connector_dual_mode_adaptor_property;
++    /* Hades: DVBRIDGE_DV_CONVERTER and DVBRIDGE_DV_CONVERTER_ID (nvidia-drm-drv.c) */
++    struct drm_property *nv_connector_dv_converter_property;
++    struct drm_property *nv_connector_dv_converter_id_property;
+     struct drm_property *nv_connector_output_bpc_property;
+     /* Hades: NV_DDC_I2C_PORT and NV_OUTPUT_LINK (nvidia-drm-drv.c) */
+     struct drm_property *nv_connector_ddc_i2c_port_property;
+diff --git a/src/nvidia-modeset/include/dp/nvdp-device.h b/src/nvidia-modeset/include/dp/nvdp-device.h
+index 1e0c37c..f09f192 100644
+--- a/src/nvidia-modeset/include/dp/nvdp-device.h
++++ b/src/nvidia-modeset/include/dp/nvdp-device.h
+@@ -37,6 +37,7 @@ unsigned int nvDPGetDisplayId2xSize(const NVDpyEvoRec *pDpyEvo);
+ NvBool nvDPGetDisplayId2x(const NVDpyEvoRec *pDpyEvo, void *buffer,
+                           unsigned int size);
+ void nvDPGetDpyGUID(NVDpyEvoPtr pDpyEvo);
++void nvHadesDPReadConverter(NVDpyEvoPtr pDpyEvo, NvBool packets);
+ void nvDPDpyFree(NVDpyEvoPtr pDpyEvo);
+ NvBool nvDPDpyIsDscPossible(const NVDpyEvoRec *pDpyEvo);
+ NvBool nvDPDpyGetDpcdRevision(const NVDpyEvoRec *pDpyEvo,
+diff --git a/src/nvidia-modeset/include/nvkms-hades.h b/src/nvidia-modeset/include/nvkms-hades.h
+index aece00b..f6be712 100644
+--- a/src/nvidia-modeset/include/nvkms-hades.h
++++ b/src/nvidia-modeset/include/nvkms-hades.h
+@@ -1345,24 +1345,40 @@ static inline void nvHadesHdr10PlusHdmiPacket(const NvU8 *payload, NvU8 *packet)
+ #define NV_HADES_HDR10PLUS_DP_SDP_SIZE  (4 + 2 + NV_HADES_HDR10PLUS_PAYLOAD_SIZE)
+ #define NV_HADES_HDR10PLUS_DP_SLOT_SIZE 36
+ 
+-static inline NvU32 nvHadesHdr10PlusDpSdp(const NvU8 *payload, NvU8 *packet)
++/*
++ * Any CTA-861 InfoFrame but the audio one as such an SDP: type (HB1), version
++ * (DB0), length and payload (from PB1 on: without the checksum). A payload of
++ * more than the 27 bytes that an HDMI InfoFrame holds is not sent: returns 0.
++ */
++static inline NvU32 nvHadesInfoFrameDpSdp(NvU8 type, NvU8 version,
++                                          const NvU8 *payload, NvU32 length,
++                                          NvU8 *packet)
+ {
+     NvU32 i;
+ 
+     for (i = 0; i < NV_HADES_HDR10PLUS_DP_SLOT_SIZE; i++) {
+         packet[i] = 0;
+     }
+-    packet[1] = NV_HADES_HDR10PLUS_DP_SDP_HB1;
++    if (length > NV_HADES_HDR10PLUS_PAYLOAD_SIZE) {
++        return 0;
++    }
++    packet[1] = type;
+     packet[2] = NV_HADES_HDR10PLUS_DP_SDP_HB2;
+     packet[3] = NV_HADES_HDR10PLUS_DP_SDP_HB3;
+-    packet[4] = 0x01;
+-    packet[5] = NV_HADES_HDR10PLUS_PAYLOAD_SIZE;
+-    for (i = 0; i < NV_HADES_HDR10PLUS_PAYLOAD_SIZE; i++) {
++    packet[4] = version;
++    packet[5] = (NvU8)length;
++    for (i = 0; i < length; i++) {
+         packet[6 + i] = payload[i];
+     }
+     return NV_HADES_HDR10PLUS_DP_SDP_SIZE;
+ }
+ 
++static inline NvU32 nvHadesHdr10PlusDpSdp(const NvU8 *payload, NvU8 *packet)
++{
++    return nvHadesInfoFrameDpSdp(NV_HADES_HDR10PLUS_DP_SDP_HB1, 0x01, payload,
++                                 NV_HADES_HDR10PLUS_PAYLOAD_SIZE, packet);
++}
++
+ /*
+  * How a shared generic slot of AD10x sends that SDP (an NVHDMIPKT_TC of
+  * nvhdmipkt.h): every frame, in the vertical blanking (LOC 0), and without the
+@@ -1901,4 +1917,268 @@ static inline NvU32 nvHadesOutputColour(NvBool rgb,
+            (signal << NV_HADES_OUTPUT_SIGNAL_SHIFT);
+ }
+ 
++/*
++ * Dolby Vision Standard through an active DisplayPort to HDMI converter: the
++ * tunnel (RGB at 8 bpc, bit for bit) as the DisplayPort stream, and its two
++ * InfoFrames, the AVI one and the vendor one of Dolby, as InfoFrame SDPs
++ * (nvHadesInfoFrameDpSdp()), which the converter turns into HDMI InfoFrames,
++ * or does not: no standard says it. amdgpu of LibreELEC Hades does the same,
++ * and i915 but for the AVI one (include/drm/drm_dvbridge_pcon.h). What a client
++ * is told of a converter, its verdict and its identity, is built by nvidia-drm
++ * with that header. NVKMS reads the DPCD, sends the packets and refuses what
++ * could not reach the display as it was sent.
++ *
++ * What NVKMS read of the converter behind a DisplayPort connector:
++ *  - caps: the receiver capabilities, DPCD 0x000-0x00E, or the extended ones
++ *    of 0x2200-0x220E where the DPCD says that they are there;
++ *  - ports: the capabilities of its downstream ports, 0x080-0x08F;
++ *  - id: the identity of the branch device (0x500-0x50B), or of the sink
++ *    (0x400-0x40B) where the DPCD declares no branch device;
++ *  - control: the protocol converter control registers of a branch device of
++ *    DPCD 1.3 or later (0x3050-0x3052).
++ * It goes to nvidia-drm as six read-only values of 64 bits
++ * (NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0 to _5), its 48 bytes in order,
++ * the first in the low bits.
++ */
++struct NvHadesDpConverter {
++    NvU8 caps[15];
++    NvU8 flags;
++    NvU8 ports[16];
++    NvU8 id[12];
++    NvU8 control[3];
++    NvU8 reserved;
++};
++
++#define NV_HADES_DP_CONVERTER_WORDS 6
++
++/* flags: what was read, and what the connector is */
++#define NV_HADES_DP_CONVERTER_READ         0x01 /* caps, ports and id */
++#define NV_HADES_DP_CONVERTER_CONTROL_READ 0x02 /* control */
++#define NV_HADES_DP_CONVERTER_SST          0x04 /* a display of its own, not one of an MST topology */
++#define NV_HADES_DP_CONVERTER_PACKETS      0x08 /* the GPU has slots free for the two SDPs */
++
++/*
++ * Whether NVKMS can send the two SDPs through a connector: a DisplayPort output
++ * (dpLib: the DisplayPort library drives it, a DisplayPort or USB-C connector)
++ * of a GPU with free slots for them: shared generic InfoFrame slots, on AD10x
++ * (sharedGenericSlots) and on the HALs with generic shared InfoFrames (T239,
++ * Blackwell). Turing and Ampere have two generic InfoFrames on DisplayPort, both
++ * of RM (NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET), and NVKMS sends the VSC SDP
++ * and the HDR one there in every frame.
++ */
++static inline NvBool nvHadesDpTunnelPackets(NvBool dpConnector, NvBool usbcConnector,
++                                            NvBool dpLib,
++                                            NvBool genericSharedInfoFrames,
++                                            NvBool sharedGenericSlots)
++{
++    return (dpConnector || usbcConnector) && dpLib &&
++           (genericSharedInfoFrames || sharedGenericSlots);
++}
++
++static inline NvU64 nvHadesDpConverterWord(const struct NvHadesDpConverter *pConverter,
++                                           NvU32 word)
++{
++    const NvU8 *bytes = (const NvU8 *)pConverter;
++    NvU64 value = 0;
++    NvU32 i;
++
++    if (word >= NV_HADES_DP_CONVERTER_WORDS) {
++        return 0;
++    }
++    for (i = 0; i < 8; i++) {
++        value |= ((NvU64)bytes[(word * 8) + i]) << (8 * i);
++    }
++    return value;
++}
++
++static inline void nvHadesDpConverterSetWord(struct NvHadesDpConverter *pConverter,
++                                             NvU32 word, NvU64 value)
++{
++    NvU8 *bytes = (NvU8 *)pConverter;
++    NvU32 i;
++
++    for (i = 0; (word < NV_HADES_DP_CONVERTER_WORDS) && (i < 8); i++) {
++        bytes[(word * 8) + i] = (NvU8)(value >> (8 * i));
++    }
++}
++
++/*
++ * The way to the HDMI display behind the port, the one of
++ * drm_dvbridge_pcon_route(): a branch device whose first downstream port is of
++ * the HDMI type, or no branch device and an HDMI display that takes Dolby
++ * Vision (a converter that answers as the display itself). None where the DPCD
++ * was not read, in an MST topology, where the port can go to 128b/132b (a link
++ * that the tunnel was never seen over) or without slots for the packets.
++ * hdmiSink: the EDID is one of an HDMI display; dolbySink: with a Dolby Vision
++ * block. (nvidia-drm goes by the common header, which also asks for Dolby
++ * Vision Standard in that block.)
++ */
++#define NV_HADES_DP_CONVERTER_NONE   0
++#define NV_HADES_DP_CONVERTER_BRANCH 1
++#define NV_HADES_DP_CONVERTER_HIDDEN 2
++
++static inline NvU32 nvHadesDpConverterRoute(const struct NvHadesDpConverter *pConverter,
++                                            NvBool hdmiSink, NvBool dolbySink)
++{
++    const NvU8 needed = NV_HADES_DP_CONVERTER_READ | NV_HADES_DP_CONVERTER_SST |
++                        NV_HADES_DP_CONVERTER_PACKETS;
++
++    if (((pConverter->flags & needed) != needed) || !hdmiSink ||
++        ((pConverter->caps[6] & 0x02) != 0)) {
++        return NV_HADES_DP_CONVERTER_NONE;
++    }
++    if ((pConverter->caps[5] & 0x01) != 0) {
++        return ((pConverter->caps[0] >= 0x11) &&
++                ((pConverter->ports[0] & 0x07) == 3)) ?
++            NV_HADES_DP_CONVERTER_BRANCH : NV_HADES_DP_CONVERTER_NONE;
++    }
++    return dolbySink ? NV_HADES_DP_CONVERTER_HIDDEN : NV_HADES_DP_CONVERTER_NONE;
++}
++
++/*
++ * Whether the protocol converter control registers of a branch device say that
++ * it converts the picture (to YCbCr 4:2:0 or 4:2:2, or from RGB to YCbCr) or
++ * compresses it with its own DSC encoder, or could not be read. NVKMS never
++ * writes them; another system or the firmware may have left them so.
++ */
++static inline NvBool nvHadesDpConverterConverts(const struct NvHadesDpConverter *pConverter)
++{
++    if (((pConverter->caps[5] & 0x01) == 0) || (pConverter->caps[0] < 0x13)) {
++        return NV_FALSE;
++    }
++    return ((pConverter->flags & NV_HADES_DP_CONVERTER_CONTROL_READ) == 0) ||
++           ((pConverter->control[1] & 0x01) != 0) ||
++           ((pConverter->control[2] & (0x01 | 0x02 | 0x70)) != 0);
++}
++
++/* The vendor InfoFrame of Dolby Vision Standard: the only one that goes through a converter */
++static inline NvBool nvHadesIsDolbyStandardVsif(const NvU8 *payload, NvU32 size)
++{
++    return (size == 27) && nvHadesIsDolbyVsif(payload, size) &&
++           ((payload[3] & 0x03) == 0x02);
++}
++
++/*
++ * The AVI InfoFrame of an HDMI head as i915 and amdgpu send it through a
++ * converter: version 2, or 3 where its VIC takes the eighth bit, and 13 bytes.
++ * The timing library makes all of them of version 4 and 15 bytes (CTA-861-H and
++ * later), with the frame rate and the RID in the last two: a display takes it,
++ * the firmware of a converter that parses InfoFrames may be older than that. An
++ * extended colorimetry that needs its 14th byte keeps it (payload: from PB1 on;
++ * EC 7 of C 3).
++ */
++static inline NvU32 nvHadesAviForConverter(const NvU8 *payload, NvU32 length,
++                                           NvU8 *pVersion)
++{
++    if (length < 13) {
++        return length;
++    }
++    if (((payload[1] & 0xC0) == 0xC0) && ((payload[2] & 0x70) == 0x70)) {
++        *pVersion = 4;
++        return (length < 14) ? length : 14;
++    }
++    *pVersion = ((payload[3] & 0x80) != 0) ? 3 : 2;
++    return 13;
++}
++
++/* What NVKMS asks of a head before that InfoFrame goes out through a converter */
++enum NvHadesDpTunnelRefusal {
++    NV_HADES_DP_TUNNEL_ALLOWED = 0,
++    NV_HADES_DP_TUNNEL_NOT_STANDARD,
++    NV_HADES_DP_TUNNEL_NO_CONVERTER,
++    NV_HADES_DP_TUNNEL_CONVERTS,
++    NV_HADES_DP_TUNNEL_COLOR,
++    NV_HADES_DP_TUNNEL_DSC,
++    NV_HADES_DP_TUNNEL_VRR,
++    NV_HADES_DP_TUNNEL_STEREO,
++    NV_HADES_DP_TUNNEL_HDR,
++};
++
++static inline enum NvHadesDpTunnelRefusal nvHadesDpTunnelRefusal(
++    const struct NvHadesDpConverter *pConverter,
++    NvU32 route, /* nvHadesDpConverterRoute() */
++    const NvU8 *payload,
++    NvU32 size,
++    NvBool rgb8Full, /* RGB at 8 bpc in full range */
++    NvBool dsc,
++    NvBool vrr,
++    NvBool stereo,
++    NvBool hdr)
++{
++    if (!nvHadesIsDolbyStandardVsif(payload, size)) {
++        return NV_HADES_DP_TUNNEL_NOT_STANDARD;
++    }
++    if (route == NV_HADES_DP_CONVERTER_NONE) {
++        return NV_HADES_DP_TUNNEL_NO_CONVERTER;
++    }
++    if (nvHadesDpConverterConverts(pConverter)) {
++        return NV_HADES_DP_TUNNEL_CONVERTS;
++    }
++    if (dsc) {
++        return NV_HADES_DP_TUNNEL_DSC;
++    }
++    if (!rgb8Full) {
++        return NV_HADES_DP_TUNNEL_COLOR;
++    }
++    if (vrr) {
++        return NV_HADES_DP_TUNNEL_VRR;
++    }
++    if (stereo) {
++        return NV_HADES_DP_TUNNEL_STEREO;
++    }
++    if (hdr) {
++        return NV_HADES_DP_TUNNEL_HDR;
++    }
++    return NV_HADES_DP_TUNNEL_ALLOWED;
++}
++
++static inline const char *nvHadesDpTunnelRefusalText(enum NvHadesDpTunnelRefusal refusal)
++{
++    switch (refusal) {
++    case NV_HADES_DP_TUNNEL_NOT_STANDARD:
++        return "only the InfoFrame of Dolby Vision Standard goes through a DisplayPort to HDMI converter";
++    case NV_HADES_DP_TUNNEL_NO_CONVERTER:
++        return "no DisplayPort to HDMI converter that it goes through is behind this port";
++    case NV_HADES_DP_TUNNEL_CONVERTS:
++        return "the converter is set to convert or compress the picture (its protocol converter control registers), or they could not be read";
++    case NV_HADES_DP_TUNNEL_COLOR:
++        return "the head does not send RGB at 8 bpc in full range";
++    case NV_HADES_DP_TUNNEL_DSC:
++        return "the stream is compressed (DSC)";
++    case NV_HADES_DP_TUNNEL_VRR:
++        return "the mode has VRR";
++    case NV_HADES_DP_TUNNEL_STEREO:
++        return "the mode is a 3D one";
++    case NV_HADES_DP_TUNNEL_HDR:
++        return "the head sends HDR metadata";
++    default:
++        return "none";
++    }
++}
++
++/*
++ * What the two slots of the tunnel carry (hadesDpTunnel of NVDevEvoRec, per
++ * display owner and head): nothing; both InfoFrames; or, when it ended, the
++ * vendor one alone with no bit set (nvHadesVendorEndPayload()), as on an HDMI
++ * head, until another vendor InfoFrame goes out or the display is gone. The AVI
++ * one goes off at once: without it the converter makes its own, as it did
++ * before.
++ */
++#define NV_HADES_DP_TUNNEL_OFF 0
++#define NV_HADES_DP_TUNNEL_ON  1
++#define NV_HADES_DP_TUNNEL_END 2
++
++static inline NvU32 nvHadesDpTunnelNow(NvU32 route, const NvU8 *payload,
++                                       NvU32 size, NvU32 end)
++{
++    if (route == NV_HADES_DP_CONVERTER_NONE) {
++        return NV_HADES_DP_TUNNEL_OFF;
++    }
++    if (nvHadesIsDolbyStandardVsif(payload, size)) {
++        return NV_HADES_DP_TUNNEL_ON;
++    }
++    return ((size == 0) && (end == NV_HADES_VENDOR_END_DOLBY)) ?
++        NV_HADES_DP_TUNNEL_END : NV_HADES_DP_TUNNEL_OFF;
++}
++
+ #endif /* __NVKMS_HADES_H__ */
+diff --git a/src/nvidia-modeset/include/nvkms-hdmi.h b/src/nvidia-modeset/include/nvkms-hdmi.h
+index f5fd092..aee3470 100644
+--- a/src/nvidia-modeset/include/nvkms-hdmi.h
++++ b/src/nvidia-modeset/include/nvkms-hdmi.h
+@@ -53,6 +53,13 @@ NvBool nvHadesHdr10PlusInOwnSlot(const NVDevEvoRec *pDevEvo,
+                                  const NVDispHeadStateEvoRec *pHeadState);
+ NvBool nvHadesHdmiVrrEmp(const NVDispHeadStateEvoRec *pHeadState);
+ NvBool nvHadesHdmiRmGeneric(const NVDevEvoRec *pDevEvo);
++NvBool nvHadesConnectorDpTunnelPackets(const NVConnectorEvoRec *pConnectorEvo);
++NvU32 nvHadesDpyConverterRoute(const NVDpyEvoRec *pDpyEvo);
++NvU32 nvHadesConstructAviSdp(NVDpyEvoRec *pDpyEvo,
++                             const NvU32 head,
++                             const NVDpyAttributeColor *pDpyColor,
++                             const NVDispHeadInfoFrameStateEvoRec *pInfoFrameState,
++                             NvU8 *packet);
+ NvBool nvHadesHdr10PlusSetSlot(const NVDispEvoRec *pDispEvo,
+                                const NvU32 head,
+                                NvU32 slot);
+diff --git a/src/nvidia-modeset/include/nvkms-hw-flip.h b/src/nvidia-modeset/include/nvkms-hw-flip.h
+index ac2011a..cd957cc 100644
+--- a/src/nvidia-modeset/include/nvkms-hw-flip.h
++++ b/src/nvidia-modeset/include/nvkms-hw-flip.h
+@@ -63,6 +63,8 @@ NvBool nvValidateFlipEvoHwState(
+     const NVHwModeTimingsEvo *pTimings,
+     const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
+     const NVConnectorEvoRec *pConnectorEvo,
++    const NVDpyAttributeColor *pDpyColor,
++    const NVDscInfoEvoRec *pDscInfo,
+     const NVFlipEvoHwState *pFlipState);
+ 
+ void
+@@ -114,6 +116,7 @@ NvBool nvAssignNVFlipEvoHwState(NVDevEvoRec *pDevEvo,
+                                 const struct NvKmsFlipCommonParams *pParams,
+                                 const NvBool allowVrr,
+                                 const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
++                                const NVDpyAttributeColor *pDpyColor,
+                                 NVFlipEvoHwState *pFlipHwState);
+ 
+ void nvIdleMainLayerChannels(
+diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
+index 3a0de54..dafd061 100644
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -43,6 +43,7 @@ extern "C" {
+ #include <ctrl/ctrl0073/ctrl0073dfp.h>
+ 
+ #include "nvkms-api.h"
++#include "nvkms-hades.h"
+ #include "nvkms-prealloc-types.h"
+ 
+ #include "nvos.h"
+@@ -1424,6 +1425,15 @@ typedef struct _NVEvoDevRec {
+     NvU8 hadesAviCtaVic[NVKMS_MAX_SUBDEVICES][NV_MAX_HEADS];
+     NvU32 hadesAviCtaClock[NVKMS_MAX_SUBDEVICES][NV_MAX_HEADS];
+ 
++    /*
++     * Hades: what the two InfoFrame SDPs of Dolby Vision through a DisplayPort
++     * to HDMI converter carry on a head (NV_HADES_DP_TUNNEL_*), and the refusal
++     * of it last logged (enum NvHadesDpTunnelRefusal), per display owner and
++     * head
++     */
++    NvU8 hadesDpTunnel[NVKMS_MAX_SUBDEVICES][NV_MAX_HEADS];
++    NvU8 hadesDpTunnelRefusalLogged[NVKMS_MAX_SUBDEVICES][NV_MAX_HEADS];
++
+     /*
+      * Hades: the kernel log said that the head sends Dolby Vision in a mode
+      * that NVKMS names by its HDMI_VIC with an AVI InfoFrame of VIC 0
+@@ -2519,6 +2529,12 @@ typedef struct _NVDpyEvoRec {
+     NvU8        hadesDualModeAdaptor;
+     NvU32       hadesDualModeAdaptorKHz;
+ 
++    /*
++     * Hades: what the DPCD of its DisplayPort port says of the converter that it
++     * may be behind (nvHadesDPReadConverter()); all zero where it was not read
++     */
++    struct NvHadesDpConverter hadesDpConverter;
++
+     NVEdidRec edid;
+     NVParsedEdidEvoRec parsedEdid;
+ 
+diff --git a/src/nvidia-modeset/interface/nvkms-api.h b/src/nvidia-modeset/interface/nvkms-api.h
+index 6c94de8..06ce392 100644
+--- a/src/nvidia-modeset/interface/nvkms-api.h
++++ b/src/nvidia-modeset/interface/nvkms-api.h
+@@ -2892,6 +2892,22 @@ enum NvKmsDpyAttribute {
+      * drives the dpy. Read-only.
+      */
+     NV_KMS_DPY_ATTRIBUTE_HADES_VRR_ACTIVE,
++
++    /*
++     * Hades: what NVKMS read of the DPCD of the DisplayPort port that the dpy
++     * is behind (struct NvHadesDpConverter of nvkms-hades.h, its 48 bytes in
++     * order, eight in each value with the first in the low bits), for Dolby
++     * Vision through an active DisplayPort to HDMI converter; its flags also say
++     * whether NVKMS can send the InfoFrame SDPs of it through the connector
++     * (NV_HADES_DP_CONVERTER_PACKETS), whatever is behind it. All zero but that
++     * where nothing was read. Read-only.
++     */
++    NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0,
++    NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_1,
++    NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_2,
++    NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_3,
++    NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_4,
++    NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_5,
+ };
+ 
+ /*
+diff --git a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+index fc3a61b..5da2981 100644
+--- a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
++++ b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+@@ -760,6 +760,27 @@ struct NvKmsKapiGpuInfo {
+     MIGDeviceId   migDevice;
+ };
+ 
++/*
++ * Hades: what NVKMS read of the DPCD of a DisplayPort port, for Dolby Vision
++ * through an active DisplayPort to HDMI converter (getDisplayDpConverter()):
++ * the receiver capabilities (DPCD 0x000-0x00E, or the extended ones), those of
++ * the downstream ports (0x080-0x08F), the identity of the branch device
++ * (0x500-0x50B) or, where there is none, of the sink (0x400-0x40B), and, where
++ * controlRead says so, the protocol converter control registers
++ * (0x3050-0x3052). packets: NVKMS can send the InfoFrame SDPs of the tunnel
++ * through the connector, whatever is behind it; read: it read that DPCD (of a
++ * display of its own, not one of an MST topology), else all of it is zero.
++ */
++struct NvKmsKapiHadesDpConverter {
++    NvU8 caps[15];
++    NvU8 ports[16];
++    NvU8 id[12];
++    NvU8 control[3];
++    NvBool controlRead;
++    NvBool packets;
++    NvBool read;
++};
++
+ /*
+  * Linux kernel options CONFIG_RANDSTRUCT_* randomize structs that are composed
+  * entirely of function pointers, but can only control struct layout for sources
+@@ -1886,6 +1907,20 @@ struct NvKmsKapiFunctionsTable {
+         NvU32 *adaptor
+     );
+ 
++    /*!
++     * Hades: what NVKMS read of the DPCD of the DisplayPort port that a display
++     * is behind, for Dolby Vision through an active DisplayPort to HDMI
++     * converter (NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0 to _5).
++     *
++     * \return NV_TRUE on success, NV_FALSE on failure.
++     */
++    NvBool (*getDisplayDpConverter)
++    (
++        struct NvKmsKapiDevice *device,
++        NvKmsKapiDisplay display,
++        struct NvKmsKapiHadesDpConverter *converter
++    );
++
+     /*!
+      * Hades: where an HDR10+ vendor InfoFrame can go out through the connector
+      * of a display (NV_KMS_DPY_ATTRIBUTE_HADES_HDR10PLUS): 0x1 HDMI, 0x2
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi.c b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+index 5ac1824..6c9f015 100644
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -1570,6 +1570,67 @@ static NvBool GetDisplayDualModeAdaptor(
+                                 adaptor);
+ }
+ 
++/*
++ * Hades: NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0 to _5, the words of struct
++ * NvHadesDpConverter (nvkms-hades.h); NV_FALSE, and all zero, where NVKMS does
++ * not say
++ */
++static NvBool GetDisplayDpConverter(
++    struct NvKmsKapiDevice *device,
++    NvKmsKapiDisplay display,
++    struct NvKmsKapiHadesDpConverter *converter)
++{
++    const NvU8 needed = NV_HADES_DP_CONVERTER_READ | NV_HADES_DP_CONVERTER_SST;
++    struct NvHadesDpConverter read = { };
++    NvU32 word;
++
++    ct_assert(sizeof(converter->caps) == sizeof(read.caps));
++    ct_assert(sizeof(converter->ports) == sizeof(read.ports));
++    ct_assert(sizeof(converter->id) == sizeof(read.id));
++    ct_assert(sizeof(converter->control) == sizeof(read.control));
++    ct_assert(NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_5 ==
++              (NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0 +
++               NV_HADES_DP_CONVERTER_WORDS - 1));
++
++    if (converter == NULL) {
++        return NV_FALSE;
++    }
++    nvkms_memset(converter, 0, sizeof(*converter));
++    if (device == NULL) {
++        return NV_FALSE;
++    }
++
++    for (word = 0; word < NV_HADES_DP_CONVERTER_WORDS; word++) {
++        struct NvKmsGetDpyAttributeParams params = { };
++
++        params.request.deviceHandle = device->hKmsDevice;
++        params.request.dispHandle   = device->hKmsDisp;
++        params.request.dpyId        = nvNvU32ToDpyId(display);
++        params.request.attribute    =
++            (enum NvKmsDpyAttribute)(NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0 + word);
++
++        if (!nvkms_ioctl_from_kapi(device->pKmsOpen,
++                                   NVKMS_IOCTL_GET_DPY_ATTRIBUTE,
++                                   &params, sizeof(params))) {
++            return NV_FALSE;
++        }
++        nvHadesDpConverterSetWord(&read, word, (NvU64)params.reply.value);
++    }
++    converter->packets = (read.flags & NV_HADES_DP_CONVERTER_PACKETS) != 0;
++    if ((read.flags & needed) != needed) {
++        return NV_TRUE;
++    }
++
++    converter->read = NV_TRUE;
++    nvkms_memcpy(converter->caps, read.caps, sizeof(converter->caps));
++    nvkms_memcpy(converter->ports, read.ports, sizeof(converter->ports));
++    nvkms_memcpy(converter->id, read.id, sizeof(converter->id));
++    nvkms_memcpy(converter->control, read.control, sizeof(converter->control));
++    converter->controlRead =
++        (read.flags & NV_HADES_DP_CONVERTER_CONTROL_READ) != 0;
++    return NV_TRUE;
++}
++
+ /*
+  * Hades: the bits per component at which NVKMS drives a display now, from
+  * NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC (NvKmsDpyAttributeColorBpcValue is
+@@ -4711,6 +4772,7 @@ NvBool nvKmsKapiGetFunctionsTableInternal
+     funcsTable->getDisplayOutputLink = GetDisplayOutputLink;
+     funcsTable->getDisplayVrrActive = GetDisplayVrrActive;
+     funcsTable->getDisplayDualModeAdaptor = GetDisplayDualModeAdaptor;
++    funcsTable->getDisplayDpConverter = GetDisplayDpConverter;
+     funcsTable->getHdr10PlusRoutes = GetHdr10PlusRoutes;
+ 
+     return NV_TRUE;
+diff --git a/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.cpp b/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.cpp
+index 21f5252..bd1c498 100644
+--- a/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.cpp
+@@ -395,6 +395,11 @@ void ConnectorEventSink::newDevice(DisplayPort::Device *device)
+     pDpLibDevice->isPlugged = TRUE;
+     pDpyEvo->dp.pDpLibDevice = pDpLibDevice;
+ 
++    // Hades: nothing is known yet of a converter that it may be behind
++    // (nvHadesDPReadConverter(), at the detect)
++    nvkms_memset(&pDpyEvo->hadesDpConverter, 0,
++                 sizeof(pDpyEvo->hadesDpConverter));
++
+     // If there's an active group that this pDpy is supposed to be a member of,
+     // insert it now.
+     nvDPAddDeviceToActiveGroup(pDpyEvo);
+diff --git a/src/nvidia-modeset/src/dp/nvdp-device.cpp b/src/nvidia-modeset/src/dp/nvdp-device.cpp
+index a417637..89042bb 100644
+--- a/src/nvidia-modeset/src/dp/nvdp-device.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-device.cpp
+@@ -161,6 +161,77 @@ void nvDPGetDpyGUID(NVDpyEvoPtr pDpyEvo)
+     }
+ }
+ 
++// Hades: size bytes of the DPCD of a device, all of them or false
++static bool HadesReadDpcd(DisplayPort::Device *device, unsigned offset,
++                          NvU8 *buffer, unsigned size)
++{
++    unsigned done = 0;
++    unsigned nakReason = 0;
++
++    return (device->getDpcdData(offset, buffer, size, &done, &nakReason) ==
++            DisplayPort::AuxBus::success) && (done == size);
++}
++
++/*
++ * Hades: what the DPCD of the port of a DisplayPort display says of a converter
++ * behind it (struct NvHadesDpConverter of nvkms-hades.h), at each detect of a
++ * display of its own (not one of an MST topology) on a GPU with slots for the
++ * packets of the tunnel (packets). Reads alone, of registers that every sink
++ * has, and of the protocol converter control registers of a branch device of
++ * DPCD 1.3 or later. A read that fails leaves what the last one of this display
++ * gave: a new display starts from nothing (DpyDisconnectEvo(), and newDevice()
++ * of the DisplayPort library).
++ */
++void nvHadesDPReadConverter(NVDpyEvoPtr pDpyEvo, NvBool packets)
++{
++    struct NvHadesDpConverter read;
++    DisplayPort::Device *device;
++    NvU8 extended[sizeof(read.caps)];
++
++    ct_assert(sizeof(struct NvHadesDpConverter) == (8 * NV_HADES_DP_CONVERTER_WORDS));
++
++    if (!nvDpyUsesDPLib(pDpyEvo) || !packets || nvDpyEvoIsDPMST(pDpyEvo) ||
++        (pDpyEvo->dp.pDpLibDevice == NULL) ||
++        !pDpyEvo->dp.pDpLibDevice->isPlugged) {
++        nvkms_memset(&pDpyEvo->hadesDpConverter, 0,
++                     sizeof(pDpyEvo->hadesDpConverter));
++        return;
++    }
++    device = pDpyEvo->dp.pDpLibDevice->device;
++
++    nvkms_memset(&read, 0, sizeof(read));
++    if (!HadesReadDpcd(device, 0x000, read.caps, sizeof(read.caps)) ||
++        (read.caps[0] == 0)) {
++        return;
++    }
++    /*
++     * the extended receiver capabilities where the DPCD says that they are
++     * there, and none of a revision below the one of 0x000, as the DisplayPort
++     * helpers of Linux take them (drm_dp_read_extended_dpcd_caps())
++     */
++    if (((read.caps[0x00E] & 0x80) != 0) &&
++        HadesReadDpcd(device, 0x2200, extended, sizeof(extended)) &&
++        (extended[0] >= read.caps[0])) {
++        nvkms_memcpy(read.caps, extended, sizeof(read.caps));
++    }
++
++    const bool branch = (read.caps[0x005] & 0x01) != 0;
++
++    if (branch && !HadesReadDpcd(device, 0x080, read.ports, sizeof(read.ports))) {
++        return;
++    }
++    if (!HadesReadDpcd(device, branch ? 0x500 : 0x400, read.id, sizeof(read.id))) {
++        return;
++    }
++    read.flags = NV_HADES_DP_CONVERTER_READ | NV_HADES_DP_CONVERTER_SST |
++                 NV_HADES_DP_CONVERTER_PACKETS;
++    if (branch && (read.caps[0x000] >= 0x13) &&
++        HadesReadDpcd(device, 0x3050, read.control, sizeof(read.control))) {
++        read.flags |= NV_HADES_DP_CONVERTER_CONTROL_READ;
++    }
++    pDpyEvo->hadesDpConverter = read;
++}
++
+ // Perform a fake lostDevice during device teardown.  This function is called by
+ // DpyFree before it deletes a pDpy.
+ void nvDPDpyFree(NVDpyEvoPtr pDpyEvo)
+diff --git a/src/nvidia-modeset/src/nvkms-attributes.c b/src/nvidia-modeset/src/nvkms-attributes.c
+index 9765ab6..8bbbfce 100644
+--- a/src/nvidia-modeset/src/nvkms-attributes.c
++++ b/src/nvidia-modeset/src/nvkms-attributes.c
+@@ -1311,6 +1311,34 @@ static NvBool GetHadesVrrActive(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue)
+     return TRUE;
+ }
+ 
++/* Hades: NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0 to _5 (nvkms-api.h) */
++static NvBool GetHadesDpConverter(const NVDpyEvoRec *pDpyEvo, NvU32 word,
++                                  NvS64 *pValue)
++{
++    struct NvHadesDpConverter converter = pDpyEvo->hadesDpConverter;
++
++    /* before any display too: what the connector can send does not change */
++    if ((pDpyEvo->pConnectorEvo != NULL) &&
++        nvHadesConnectorDpTunnelPackets(pDpyEvo->pConnectorEvo)) {
++        converter.flags |= NV_HADES_DP_CONVERTER_PACKETS;
++    }
++    *pValue = (NvS64)nvHadesDpConverterWord(&converter, word);
++    return TRUE;
++}
++
++#define HADES_DP_CONVERTER_WORD(_word)                                         \
++static NvBool GetHadesDpConverter##_word(const NVDpyEvoRec *pDpyEvo,           \
++                                         NvS64 *pValue)                        \
++{                                                                              \
++    return GetHadesDpConverter(pDpyEvo, _word, pValue);                        \
++}
++HADES_DP_CONVERTER_WORD(0)
++HADES_DP_CONVERTER_WORD(1)
++HADES_DP_CONVERTER_WORD(2)
++HADES_DP_CONVERTER_WORD(3)
++HADES_DP_CONVERTER_WORD(4)
++HADES_DP_CONVERTER_WORD(5)
++
+ static const struct {
+     NvBool (*set)(NVDpyEvoPtr pDpyEvo, NvS64 value);
+     NvBool (*get)(const NVDpyEvoRec *pDpyEvo, NvS64 *pValue);
+@@ -1535,6 +1563,42 @@ static const struct {
+         .getValidValues = NULL,
+         .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
+     },
++    [NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_0] = {
++        .set            = NULL,
++        .get            = GetHadesDpConverter0,
++        .getValidValues = NULL,
++        .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
++    },
++    [NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_1] = {
++        .set            = NULL,
++        .get            = GetHadesDpConverter1,
++        .getValidValues = NULL,
++        .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
++    },
++    [NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_2] = {
++        .set            = NULL,
++        .get            = GetHadesDpConverter2,
++        .getValidValues = NULL,
++        .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
++    },
++    [NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_3] = {
++        .set            = NULL,
++        .get            = GetHadesDpConverter3,
++        .getValidValues = NULL,
++        .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
++    },
++    [NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_4] = {
++        .set            = NULL,
++        .get            = GetHadesDpConverter4,
++        .getValidValues = NULL,
++        .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
++    },
++    [NV_KMS_DPY_ATTRIBUTE_HADES_DP_CONVERTER_5] = {
++        .set            = NULL,
++        .get            = GetHadesDpConverter5,
++        .getValidValues = NULL,
++        .type           = NV_KMS_ATTRIBUTE_TYPE_INTEGER,
++    },
+ };
+ 
+ /*!
+diff --git a/src/nvidia-modeset/src/nvkms-dpy.c b/src/nvidia-modeset/src/nvkms-dpy.c
+index 0f402b3..d6e64fa 100644
+--- a/src/nvidia-modeset/src/nvkms-dpy.c
++++ b/src/nvidia-modeset/src/nvkms-dpy.c
+@@ -122,6 +122,9 @@ static void DpyDisconnectEvo(NVDpyEvoPtr pDpyEvo, const NvBool bSendHdmiCapsToRm
+     /* Hades: another display was told nothing of Dolby Vision nor of 3D */
+     pDpyEvo->hadesVendorEnd = NV_HADES_VENDOR_END_NONE;
+     pDpyEvo->hadesVendorEnding = FALSE;
++    /* Hades: nor is it behind the same converter */
++    nvkms_memset(&pDpyEvo->hadesDpConverter, 0,
++                 sizeof(pDpyEvo->hadesDpConverter));
+ 
+     pDispEvo->connectedDisplays =
+         nvDpyIdListMinusDpyId(pDispEvo->connectedDisplays, pDpyEvo->id);
+@@ -155,6 +158,9 @@ static NvBool DpyConnectEvo(
+ 
+     DpyGetDynamicDfpProperties(pDpyEvo, pParams->request.disableACPIBrightnessHotkeys);
+     nvDPGetDpyGUID(pDpyEvo);
++    /* Hades: and what its DPCD says of a converter, where the tunnel can go through one */
++    nvHadesDPReadConverter(pDpyEvo,
++                           nvHadesConnectorDpTunnelPackets(pDpyEvo->pConnectorEvo));
+ 
+     if ((pDpyEvo->pConnectorEvo->signalFormat == NVKMS_CONNECTOR_SIGNAL_FORMAT_DSI) ||
+         nvConnectorIsDPSerializer(pDpyEvo->pConnectorEvo)) {
+@@ -2898,7 +2904,8 @@ static void ConstructHdrInfoFrameSdp(const NVDispEvoRec *pDispEvo,
+     sdp->dataSize = sizeof(NVT_HDR_INFOFRAME_PAYLOAD) + 2;
+ }
+ 
+-static void UpdateDpHDRInfoFrame(const NVDispEvoRec *pDispEvo, const NvU32 head)
++static void UpdateDpHDRInfoFrame(const NVDispEvoRec *pDispEvo, const NvU32 head,
++                                 NvBool tunnel)
+ {
+     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+     const NVDispHeadStateEvoRec *pHeadState =
+@@ -2919,6 +2926,14 @@ static void UpdateDpHDRInfoFrame(const NVDispEvoRec *pDispEvo, const NvU32 head)
+             transmitCtrl.frequency = NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_EVERY_FRAME;
+             break;
+     }
++    /*
++     * Hades: Dolby Vision through a converter (tunnel) goes out without the SDR
++     * metadata that follow HDR for two seconds (NVKMS_HDR_INFOFRAME_STATE_TRANSITIONING),
++     * as on the HDMI heads whose vendor InfoFrame takes that slot
++     */
++    if (tunnel) {
++        transmitCtrl.frequency = NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_SINGLE_FRAME;
++    }
+ 
+     pDevEvo->hal->SendDpInfoFrameSdp(pDispEvo, head, &transmitCtrl, &sdp);
+ }
+@@ -3158,15 +3173,197 @@ static void HadesUpdateDpHdr10Plus(const NVDispEvoRec *pDispEvo,
+     }
+ }
+ 
+-static void UpdateDpInfoFrames(const NVDispEvoRec *pDispEvo,
++/* Hades: the slot of one of the two InfoFrame SDPs of the tunnel through a converter */
++static NVHDMIPKT_TYPE HadesDpTunnelSlot(const NVDevEvoRec *pDevEvo, NvBool avi)
++{
++    /*
++     * NVKMS uses none of these on DisplayPort: with generic shared InfoFrames
++     * (T239, Blackwell) its SDPs are in shared generic slots 1 to 3 (HDR, VSC,
++     * Adaptive-Sync), and the one of HDR10+ in 4; on AD10x the Adaptive-Sync one
++     * is in 1 and the one of HDR10+ in 2, and those of HDR and VSC go through RM
++     */
++    if (pDevEvo->caps.supportsGenericSharedInfoFrames) {
++        return avi ? NVHDMIPKT_TYPE_SHARED_GENERIC5 :
++                     NVHDMIPKT_TYPE_SHARED_GENERIC6;
++    }
++    return avi ? NVHDMIPKT_TYPE_SHARED_GENERIC3 :
++                 NVHDMIPKT_TYPE_SHARED_GENERIC4;
++}
++
++/* Hades: write one of them, sent every frame in the vertical blanking (as HadesUpdateDpHdr10Plus()) */
++static NvBool HadesDpTunnelWrite(const NVDispEvoRec *pDispEvo,
++                                 const NvU32 head, NvBool avi,
++                                 NvU8 *packet, NvU32 packetSize)
++{
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++
++    if (packetSize == 0) {
++        return FALSE;
++    }
++    if (pDevEvo->caps.supportsGenericSharedInfoFrames) {
++        ADVANCED_INFOFRAME advancedInfoFrame = { };
++
++        advancedInfoFrame.runMode = INFOFRAME_CTRL_RUN_MODE_ALWAYS;
++        advancedInfoFrame.location = INFOFRAME_CTRL_LOC_VBLANK;
++        advancedInfoFrame.packetLen = NV_HADES_HDR10PLUS_DP_SLOT_SIZE;
++        advancedInfoFrame.pPacket = packet;
++        return NvHdmiPkt_SetupAdvancedInfoframe(pDevEvo->hdmiLib.handle,
++                                                pDispEvo->displayOwner,
++                                                head,
++                                                HadesDpTunnelSlot(pDevEvo, avi),
++                                                &advancedInfoFrame) ==
++               NVHDMIPKT_SUCCESS;
++    }
++    return NvHdmiPkt_PacketWrite(pDevEvo->hdmiLib.handle,
++                                 pDispEvo->displayOwner,
++                                 pDispEvo->headState[head].activeRmId,
++                                 head,
++                                 HadesDpTunnelSlot(pDevEvo, avi),
++                                 NV_HADES_HDR10PLUS_DP_SDP_TC,
++                                 packetSize,
++                                 packet) == NVHDMIPKT_SUCCESS;
++}
++
++/* Hades: turn off one of them */
++static void HadesDpTunnelOff(const NVDispEvoRec *pDispEvo, const NvU32 head,
++                             NvBool avi)
++{
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++
++    if (NvHdmiPkt_PacketCtrl(pDevEvo->hdmiLib.handle,
++                             pDispEvo->displayOwner,
++                             pDispEvo->headState[head].activeRmId,
++                             head,
++                             HadesDpTunnelSlot(pDevEvo, avi),
++                             NVHDMIPKT_TRANSMIT_CONTROL_DISABLE) !=
++        NVHDMIPKT_SUCCESS) {
++        nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
++                     "Hades: the %s InfoFrame SDP of head %u could not be turned off",
++                     avi ? "AVI" : "vendor", head);
++    }
++}
++
++/*
++ * Hades: Dolby Vision Standard through a DisplayPort to HDMI converter
++ * (nvkms-hades.h): the AVI InfoFrame of the tunnel and the vendor one of Dolby
++ * as InfoFrame SDPs, or none of them: a write that fails turns both off. When
++ * it ends, the vendor one says so (nvHadesVendorEndPayload()) and the AVI one
++ * goes off. The flip or mode set that carried the vendor InfoFrame was
++ * validated for it (HadesDpTunnelAllowed() of nvkms-hw-flip.c). again: write
++ * them again where nothing changed (every InfoFrame of the head is being
++ * written); a flip that changes the HDR10+ InfoFrame alone does not.
++ */
++static void HadesUpdateDpTunnel(NVDpyEvoRec *pDpyEvo,
++                                const NvU32 head,
++                                const NVDpyAttributeColor *pDpyColor,
++                                const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
++                                NvBool again)
++{
++    const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
++    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
++    const struct NvKmsHdmiVsifMetadata *pVsif =
++        &pDispEvo->headState[head].hdmiVsifMetadata;
++    NvU8 *pState = &pDevEvo->hadesDpTunnel[pDispEvo->displayOwner][head];
++    const NvU32 before = *pState;
++    const NvU32 now = nvHadesDpTunnelNow(nvHadesDpyConverterRoute(pDpyEvo),
++                                         pVsif->payload, pVsif->payloadSize,
++                                         pDpyEvo->hadesVendorEnd);
++    NvU8 avi[NV_HADES_HDR10PLUS_DP_SLOT_SIZE];
++    NvU8 vendor[NV_HADES_HDR10PLUS_DP_SLOT_SIZE];
++    NvBool ok = TRUE;
++
++    ct_assert(sizeof(pVsif->payload) >= NV_HADES_VENDOR_END_MAX_SIZE);
++
++    /* another vendor InfoFrame takes the place of the one that ends */
++    if ((now == NV_HADES_DP_TUNNEL_OFF) && (pVsif->payloadSize != 0)) {
++        pDpyEvo->hadesVendorEnd = NV_HADES_VENDOR_END_NONE;
++    }
++    if ((now == before) && ((now == NV_HADES_DP_TUNNEL_OFF) || !again)) {
++        return;
++    }
++
++    if (now == NV_HADES_DP_TUNNEL_ON) {
++        const NvU32 aviSize = nvHadesConstructAviSdp(pDpyEvo, head, pDpyColor,
++                                                     pInfoFrame, avi);
++        const NvU32 vendorSize =
++            nvHadesInfoFrameDpSdp(NV_HADES_HDR10PLUS_DP_SDP_HB1, 0x01,
++                                  pVsif->payload, pVsif->payloadSize, vendor);
++
++        ok = HadesDpTunnelWrite(pDispEvo, head, TRUE, avi, aviSize) &&
++             HadesDpTunnelWrite(pDispEvo, head, FALSE, vendor, vendorSize);
++        pDpyEvo->hadesVendorEnd = NV_HADES_VENDOR_END_DOLBY;
++        if (ok && (before != now)) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "Hades: Dolby Vision on head %u through a DisplayPort to HDMI converter: the AVI InfoFrame (VIC %u, %02x %02x %02x %02x %02x) and the vendor one (%02x %02x %02x %02x %02x) go out as InfoFrame SDPs",
++                         head, avi[6 + 3],
++                         avi[6], avi[7], avi[8], avi[9], avi[10],
++                         vendor[6], vendor[7], vendor[8], vendor[9], vendor[10]);
++        }
++    } else if (now == NV_HADES_DP_TUNNEL_END) {
++        NvU8 payload[NV_HADES_VENDOR_END_MAX_SIZE];
++        const NvU32 size = nvHadesVendorEndPayload(pDpyEvo->hadesVendorEnd, payload);
++        const NvU32 vendorSize =
++            nvHadesInfoFrameDpSdp(NV_HADES_HDR10PLUS_DP_SDP_HB1, 0x01,
++                                  payload, size, vendor);
++
++        if (before == NV_HADES_DP_TUNNEL_ON) {
++            HadesDpTunnelOff(pDispEvo, head, TRUE);
++        }
++        ok = HadesDpTunnelWrite(pDispEvo, head, FALSE, vendor, vendorSize);
++        if (ok && (before != now)) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "Hades: head %u tells the display behind the converter that Dolby Vision ended",
++                         head);
++        }
++    }
++
++    if (!ok || (now == NV_HADES_DP_TUNNEL_OFF)) {
++        if (!ok) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
++                         "Hades: the InfoFrame SDPs of Dolby Vision through a converter could not be written on head %u: none of them goes out",
++                         head);
++        }
++        HadesDpTunnelOff(pDispEvo, head, TRUE);
++        HadesDpTunnelOff(pDispEvo, head, FALSE);
++        *pState = NV_HADES_DP_TUNNEL_OFF;
++        return;
++    }
++    *pState = (NvU8)now;
++}
++
++/*
++ * Hades: the head drives a display that takes HDMI InfoFrames from NVKMS itself
++ * from here: the slots of the tunnel through a converter of the display before
++ * it are off first, since NVKMS sends HDMI InfoFrames through some of them
++ */
++static void HadesDpTunnelOver(const NVDispEvoRec *pDispEvo, const NvU32 head)
++{
++    NvU8 *pState = &pDispEvo->pDevEvo->hadesDpTunnel[pDispEvo->displayOwner][head];
++
++    if (*pState != NV_HADES_DP_TUNNEL_OFF) {
++        HadesDpTunnelOff(pDispEvo, head, TRUE);
++        HadesDpTunnelOff(pDispEvo, head, FALSE);
++        *pState = NV_HADES_DP_TUNNEL_OFF;
++    }
++}
++
++static void UpdateDpInfoFrames(NVDpyEvoRec *pDpyEvo,
+                                const NvU32 head,
+                                const NVDpyAttributeColor *pDpyColor,
+                                const NVDispHeadInfoFrameStateEvoRec *pInfoFrame)
+ {
+-    UpdateDpHDRInfoFrame(pDispEvo, head);
++    const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
++    const struct NvKmsHdmiVsifMetadata *pVsif =
++        &pDispEvo->headState[head].hdmiVsifMetadata;
++
++    UpdateDpHDRInfoFrame(pDispEvo, head,
++                         nvHadesIsDolbyStandardVsif(pVsif->payload,
++                                                    pVsif->payloadSize));
+ 
+     UpdateDpVscSdpInfoFrame(pDispEvo, head, pDpyColor, pInfoFrame);
+ 
++    HadesUpdateDpTunnel(pDpyEvo, head, pDpyColor, pInfoFrame, TRUE);
++
+     HadesUpdateDpHdr10Plus(pDispEvo, head);
+ }
+ 
+@@ -3237,6 +3434,8 @@ void nvHadesUpdateHdr10Plus(NVDpyEvoRec *pDpyEvo)
+     }
+ 
+     if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
++        HadesUpdateDpTunnel(pDpyEvo, head, &pApiHeadState->attributes.color,
++                            &pApiHeadState->infoFrame, FALSE);
+         HadesUpdateDpHdr10Plus(pDispEvo, head);
+         return;
+     }
+@@ -3276,11 +3475,12 @@ void nvUpdateInfoFrames(NVDpyEvoRec *pDpyEvo, NvBool flipSynchronized)
+     pHeadState = &pDispEvo->headState[head];
+ 
+     if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
+-        UpdateDpInfoFrames(pDispEvo,
++        UpdateDpInfoFrames(pDpyEvo,
+                            head,
+                            &pApiHeadState->attributes.color,
+                            &pApiHeadState->infoFrame);
+     } else {
++        HadesDpTunnelOver(pDispEvo, head);
+         transmitCtrl.newFlipSynchronized = flipSynchronized;
+         transmitCtrl.newFid = pApiHeadState->coreFid;
+         nvUpdateHdmiInfoFrames(pDispEvo,
+diff --git a/src/nvidia-modeset/src/nvkms-flip.c b/src/nvidia-modeset/src/nvkms-flip.c
+index 438bd15..c5400e8 100644
+--- a/src/nvidia-modeset/src/nvkms-flip.c
++++ b/src/nvidia-modeset/src/nvkms-flip.c
+@@ -665,6 +665,7 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
+                                           &pFlipHead[i].flip,
+                                           allowVrr,
+                                           &pApiHeadState->infoFrame,
++                                          &pApiHeadState->attributes.color,
+                                           &pWorkArea->sd[0].head[head].newState)) {
+                 goto done;
+             }
+diff --git a/src/nvidia-modeset/src/nvkms-hdmi.c b/src/nvidia-modeset/src/nvkms-hdmi.c
+index b033e67..0da26e7 100644
+--- a/src/nvidia-modeset/src/nvkms-hdmi.c
++++ b/src/nvidia-modeset/src/nvkms-hdmi.c
+@@ -579,22 +579,22 @@ static void HadesLogDolbyHdmiVic(const NVDispEvoRec *pDispEvo,
+                                  NvU32 ctaVic);
+ 
+ /*
+- * SendVideoInfoFrame() - Construct video infoframe using provided EDID and call
+- * ->SendHdmiInfoFrame() to send it to RM.
++ * Hades: ConstructVideoInfoFrame() - Construct the video (AVI) InfoFrame of a
++ * head using provided EDID, for SendVideoInfoFrame() and, behind a DisplayPort
++ * to HDMI converter (converter), for nvHadesConstructAviSdp(). Returns whether
++ * it was built.
+  */
+-static void SendVideoInfoFrame(const NVDispEvoRec *pDispEvo,
+-                               const NvU32 head,
+-                               const NVDpyAttributeColor *pDpyColor,
+-                               const NVDispHeadInfoFrameStateEvoRec *pInfoFrameState,
+-                               NvEvoInfoFrameTransmitControl *currentTransmitCtrl,
+-                               NvEvoInfoFrameTransmitControl *newTransmitCtrl,
+-                               NVT_EDID_INFO *pEdidInfo,
+-                               const NVEdidRec *pEdid)
++static NvBool ConstructVideoInfoFrame(const NVDispEvoRec *pDispEvo,
++                                      const NvU32 head,
++                                      const NVDpyAttributeColor *pDpyColor,
++                                      const NVDispHeadInfoFrameStateEvoRec *pInfoFrameState,
++                                      NVT_EDID_INFO *pEdidInfo,
++                                      const NVEdidRec *pEdid,
++                                      NvBool converter,
++                                      NVT_VIDEO_INFOFRAME *pVideoInfoFrame)
+ {
+-    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+     NvBool hdTimings = pInfoFrameState->hdTimings;
+     NVT_VIDEO_INFOFRAME_CTRL videoCtrl = pInfoFrameState->ctrl;
+-    NVT_VIDEO_INFOFRAME VideoInfoFrame;
+     NVT_STATUS status;
+ 
+     CalculateVideoInfoFrameColorFormat(pDpyColor, hdTimings, pEdidInfo, &videoCtrl);
+@@ -652,9 +652,12 @@ static void SendVideoInfoFrame(const NVDispEvoRec *pDispEvo,
+         const NvU32 ctaVic =
+             HadesAviCtaVic(pDispEvo, head, pInfoFrameState, pEdidInfo, pEdid, &kind);
+ 
+-        HadesKeepAviCtaVic(pDispEvo, head, ctaVic, kind);
+-        HadesLogStereoAvi(pDispEvo, head, pInfoFrameState, pEdid);
+-        HadesLogDolbyHdmiVic(pDispEvo, head, pInfoFrameState, pEdidInfo, ctaVic);
++        /* (what is kept and logged is of the InfoFrames of an HDMI head) */
++        if (!converter) {
++            HadesKeepAviCtaVic(pDispEvo, head, ctaVic, kind);
++            HadesLogStereoAvi(pDispEvo, head, pInfoFrameState, pEdid);
++            HadesLogDolbyHdmiVic(pDispEvo, head, pInfoFrameState, pEdidInfo, ctaVic);
++        }
+         if (ctaVic != 0) {
+             videoCtrl.video_format_id = ctaVic;
+             if (nvHadesCtaVicAspectNoData(ctaVic)) {
+@@ -711,10 +714,102 @@ static void SendVideoInfoFrame(const NVDispEvoRec *pDispEvo,
+ 
+     status = NvTiming_ConstructVideoInfoframe(pEdidInfo,
+                                               &videoCtrl,
+-                                              NULL, &VideoInfoFrame);
++                                              NULL, pVideoInfoFrame);
+     if (status != NVT_STATUS_SUCCESS) {
+         nvEvoLogDispDebug(pDispEvo, EVO_LOG_ERROR,
+                           "Error in constructing Video InfoFrame");
++        return FALSE;
++    }
++    return TRUE;
++}
++
++/*
++ * Hades: NVKMS can send the InfoFrame SDPs of Dolby Vision through a DisplayPort
++ * to HDMI converter through this connector (nvHadesDpTunnelPackets())
++ */
++NvBool nvHadesConnectorDpTunnelPackets(const NVConnectorEvoRec *pConnectorEvo)
++{
++    const NVDevEvoRec *pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
++
++    return nvHadesDpTunnelPackets(
++        pConnectorEvo->type == NVKMS_CONNECTOR_TYPE_DP,
++        pConnectorEvo->type == NVKMS_CONNECTOR_TYPE_USBC,
++        nvConnectorUsesDPLib(pConnectorEvo),
++        pDevEvo->caps.supportsGenericSharedInfoFrames,
++        pDevEvo->dispClass == NVC770_DISPLAY);
++}
++
++/*
++ * Hades: the way to the HDMI display behind the DisplayPort port of the dpy
++ * (nvHadesDpConverterRoute()): NV_HADES_DP_CONVERTER_NONE where Dolby Vision
++ * cannot go through what is there
++ */
++NvU32 nvHadesDpyConverterRoute(const NVDpyEvoRec *pDpyEvo)
++{
++    const NVT_EDID_INFO *pEdidInfo = &pDpyEvo->parsedEdid.info;
++
++    if (!nvDpyUsesDPLib(pDpyEvo) || !pDpyEvo->parsedEdid.valid) {
++        return NV_HADES_DP_CONVERTER_NONE;
++    }
++    return nvHadesDpConverterRoute(
++        &pDpyEvo->hadesDpConverter,
++        (GetHDMISupportCap(pDpyEvo) & CAP_HDMI_SUPPORT_MONITOR) != 0,
++        (pEdidInfo->ext861.valid.dv_static_metadata != 0) ||
++            (pEdidInfo->ext861_2.valid.dv_static_metadata != 0));
++}
++
++/*
++ * Hades: the AVI InfoFrame of Dolby Vision through a DisplayPort to HDMI
++ * converter, the one that an HDMI head would send, in the version of i915 and
++ * amdgpu (nvHadesAviForConverter()), as an InfoFrame SDP
++ * (nvHadesInfoFrameDpSdp()) in the NV_HADES_HDR10PLUS_DP_SLOT_SIZE bytes of
++ * packet. Returns the bytes to write, 0 where it could not be built.
++ */
++NvU32 nvHadesConstructAviSdp(NVDpyEvoRec *pDpyEvo,
++                             const NvU32 head,
++                             const NVDpyAttributeColor *pDpyColor,
++                             const NVDispHeadInfoFrameStateEvoRec *pInfoFrameState,
++                             NvU8 *packet)
++{
++    NVT_VIDEO_INFOFRAME videoInfoFrame;
++    const NvU8 *pPayload =
++        ((const NvU8 *)&videoInfoFrame) + sizeof(NVT_INFOFRAME_HEADER);
++    NvU8 version;
++    NvU32 length;
++
++    if (!pDpyEvo->parsedEdid.valid ||
++        !ConstructVideoInfoFrame(pDpyEvo->pDispEvo, head, pDpyColor,
++                                 pInfoFrameState, &pDpyEvo->parsedEdid.info,
++                                 &pDpyEvo->edid, TRUE /* converter */,
++                                 &videoInfoFrame)) {
++        return 0;
++    }
++    version = videoInfoFrame.version;
++    length = nvHadesAviForConverter(pPayload, videoInfoFrame.length, &version);
++    /* (the timing library has the type without the bit of an InfoFrame) */
++    return nvHadesInfoFrameDpSdp((NvU8)(0x80 | videoInfoFrame.type), version,
++                                 pPayload, length, packet);
++}
++
++/*
++ * SendVideoInfoFrame() - Construct video infoframe using provided EDID and call
++ * ->SendHdmiInfoFrame() to send it to RM.
++ */
++static void SendVideoInfoFrame(const NVDispEvoRec *pDispEvo,
++                               const NvU32 head,
++                               const NVDpyAttributeColor *pDpyColor,
++                               const NVDispHeadInfoFrameStateEvoRec *pInfoFrameState,
++                               NvEvoInfoFrameTransmitControl *currentTransmitCtrl,
++                               NvEvoInfoFrameTransmitControl *newTransmitCtrl,
++                               NVT_EDID_INFO *pEdidInfo,
++                               const NVEdidRec *pEdid)
++{
++    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
++    NVT_VIDEO_INFOFRAME VideoInfoFrame;
++
++    if (!ConstructVideoInfoFrame(pDispEvo, head, pDpyColor, pInfoFrameState,
++                                 pEdidInfo, pEdid, FALSE /* converter */,
++                                 &VideoInfoFrame)) {
+         return;
+     }
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-hw-flip.c b/src/nvidia-modeset/src/nvkms-hw-flip.c
+index bbbe932..abda075 100644
+--- a/src/nvidia-modeset/src/nvkms-hw-flip.c
++++ b/src/nvidia-modeset/src/nvkms-hw-flip.c
+@@ -2250,12 +2250,73 @@ static NvBool HadesDolbyAdaptorAllowed(const NvU32 head,
+     return !refused;
+ }
+ 
++/*
++ * Hades: Dolby Vision Standard on the DisplayPort output of a connector, only
++ * through a DisplayPort to HDMI converter and only as it can reach the display
++ * bit for bit (nvHadesDpTunnelRefusal()). A flip that changes nothing of it goes
++ * on: a display that is gone is the client's to find out, and the InfoFrames of
++ * its head go off by themselves. A refusal says why in the kernel log, once for
++ * each GPU, head and reason in a row.
++ */
++static NvBool HadesDpTunnelAllowed(const NVDevEvoRec *pDevEvo,
++                                   const NvU32 head,
++                                   const NVHwModeTimingsEvo *pTimings,
++                                   const NVFlipEvoHwState *pFlipState,
++                                   const NVConnectorEvoRec *pConnectorEvo,
++                                   const NVDpyAttributeColor *pDpyColor,
++                                   const NVDscInfoEvoRec *pDscInfo)
++{
++    const struct NvKmsHdmiVsifMetadata *pVsif = &pFlipState->hdmiVsifMetadata;
++    const NVDispEvoRec *pDispEvo = pConnectorEvo->pDispEvo;
++    const NVDpyEvoRec *pDpyEvo =
++        nvGetDpyEvoFromDispEvo(pDispEvo, pConnectorEvo->displayId);
++    const NvBool hdr = HadesFlipHdr(pDevEvo, head, pFlipState);
++    enum NvHadesDpTunnelRefusal refusal;
++
++    if (!pFlipState->dirty.hdmiVsifMetadata && !hdr) {
++        return TRUE;
++    }
++    if ((pDpyEvo == NULL) || (pTimings == NULL) || (pDpyColor == NULL) ||
++        (pDscInfo == NULL)) {
++        return FALSE;
++    }
++
++    refusal = nvHadesDpTunnelRefusal(
++        &pDpyEvo->hadesDpConverter,
++        nvHadesDpyConverterRoute(pDpyEvo),
++        pVsif->payload,
++        pVsif->payloadSize,
++        (pDpyColor->format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) &&
++            (pDpyColor->bpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8) &&
++            (pDpyColor->range == NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL) &&
++            (pTimings->yuv420Mode == NV_YUV420_MODE_NONE),
++        pDscInfo->type != NV_DSC_INFO_EVO_TYPE_DISABLED,
++        pTimings->vrr.type != NVKMS_VRR_TYPE_NONE,
++        pTimings->hdmi3D,
++        hdr);
++
++    if ((head < NV_MAX_HEADS) && (pDispEvo->displayOwner < NVKMS_MAX_SUBDEVICES)) {
++        NvU8 *pLogged = &pDispEvo->pDevEvo->
++            hadesDpTunnelRefusalLogged[pDispEvo->displayOwner][head];
++
++        if ((refusal != NV_HADES_DP_TUNNEL_ALLOWED) && (*pLogged != (NvU8)refusal)) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "Hades: Dolby Vision on head %u, a DisplayPort output, is refused: %s",
++                         head, nvHadesDpTunnelRefusalText(refusal));
++        }
++        *pLogged = (NvU8)refusal;
++    }
++    return refusal == NV_HADES_DP_TUNNEL_ALLOWED;
++}
++
+ static NvBool ValidateHdmiVsif(const NVDevEvoRec *pDevEvo,
+                                const NvU32 head,
+                                const NVHwModeTimingsEvo *pTimings,
+                                const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
+                                const NVFlipEvoHwState *pFlipState,
+-                               const NVConnectorEvoRec *pConnectorEvo)
++                               const NVConnectorEvoRec *pConnectorEvo,
++                               const NVDpyAttributeColor *pDpyColor,
++                               const NVDscInfoEvoRec *pDscInfo)
+ {
+     /* Hades: Dolby Vision through a passive adaptor that is not an HDMI one (above) */
+     if (!HadesDolbyAdaptorAllowed(head, pConnectorEvo,
+@@ -2271,6 +2332,13 @@ static NvBool ValidateHdmiVsif(const NVDevEvoRec *pDevEvo,
+     }
+ 
+     if (pFlipState->hdmiVsifMetadata.payloadSize != 0) {
++        /* Hades: Dolby Vision through a DisplayPort to HDMI converter (above) */
++        if ((pConnectorEvo != NULL) && nvConnectorUsesDPLib(pConnectorEvo) &&
++            nvHadesIsDolbyVisionVsif(pFlipState->hdmiVsifMetadata.payload,
++                                     pFlipState->hdmiVsifMetadata.payloadSize)) {
++            return HadesDpTunnelAllowed(pDevEvo, head, pTimings, pFlipState,
++                                        pConnectorEvo, pDpyColor, pDscInfo);
++        }
+         if ((pConnectorEvo == NULL) ||
+             !HdmiVsifConnector(pConnectorEvo)) {
+             return FALSE;
+@@ -2320,6 +2388,8 @@ NvBool nvValidateFlipEvoHwState(
+     const NVHwModeTimingsEvo *pTimings,
+     const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
+     const NVConnectorEvoRec *pConnectorEvo,
++    const NVDpyAttributeColor *pDpyColor,
++    const NVDscInfoEvoRec *pDscInfo,
+     const NVFlipEvoHwState *pFlipState)
+ {
+     NvU32 layer;
+@@ -2381,7 +2451,7 @@ NvBool nvValidateFlipEvoHwState(
+     }
+ 
+     if (!ValidateHdmiVsif(pDevEvo, head, pTimings, pInfoFrame, pFlipState,
+-                          pConnectorEvo)) {
++                          pConnectorEvo, pDpyColor, pDscInfo)) {
+         return FALSE;
+     }
+ 
+@@ -3657,6 +3727,7 @@ NvBool nvAssignNVFlipEvoHwState(NVDevEvoRec *pDevEvo,
+                                 const struct NvKmsFlipCommonParams *pParams,
+                                 const NvBool allowVrr,
+                                 const NVDispHeadInfoFrameStateEvoRec *pInfoFrame,
++                                const NVDpyAttributeColor *pDpyColor,
+                                 NVFlipEvoHwState *pFlipHwState)
+ {
+     const NVDispEvoRec *pDispEvo =  pDevEvo->gpus[sd].pDispEvo;
+@@ -3676,6 +3747,8 @@ NvBool nvAssignNVFlipEvoHwState(NVDevEvoRec *pDevEvo,
+     if (!nvValidateFlipEvoHwState(pDevEvo, head, &pHeadState->timings,
+                                   pInfoFrame,
+                                   pHeadState->pConnectorEvo,
++                                  pDpyColor,
++                                  &pHeadState->dscInfo,
+                                   pFlipHwState)) {
+         return FALSE;
+     }
+diff --git a/src/nvidia-modeset/src/nvkms-modepool.c b/src/nvidia-modeset/src/nvkms-modepool.c
+index 5efdeaf..b350433 100644
+--- a/src/nvidia-modeset/src/nvkms-modepool.c
++++ b/src/nvidia-modeset/src/nvkms-modepool.c
+@@ -2296,6 +2296,16 @@ static NvBool ConstructModeTimingsMetaData(
+             NvTiming_ConstructVideoInfoframeCtrl(&timing, &infoFrameCtrl);
+             ConstructVSInfoFrameCtrl(&timing, hdmi3D, &vsInfoFrameCtrl);
+             ConstructEmpInfoFrameCtrl(&timing, &empInfoFrameCtrl);
++        } else if (nvHadesDpyConverterRoute(pDpyEvo) !=
++                   NV_HADES_DP_CONVERTER_NONE) {
++            /*
++             * Hades: the AVI InfoFrame of Dolby Vision through a DisplayPort to
++             * HDMI converter (nvHadesConstructAviSdp()) names the format of the
++             * mode as the one of an HDMI head does; NVKMS sends no other of its
++             * InfoFrames there
++             */
++            NvTiming_ConstructVideoInfoframeCtrl(&timing, &infoFrameCtrl);
++            ConstructVSInfoFrameCtrl(&timing, FALSE /* hdmi3D */, &vsInfoFrameCtrl);
+         }
+ 
+         goto done;
+@@ -2329,7 +2339,8 @@ static NvBool ConstructModeTimingsMetaData(
+     if (pTiming != NULL) {
+         flags.hades48Hz = TRUE;
+ 
+-        if (nvDpyIsHdmiEvo(pDpyEvo)) {
++        if (nvDpyIsHdmiEvo(pDpyEvo) ||
++            (nvHadesDpyConverterRoute(pDpyEvo) != NV_HADES_DP_CONVERTER_NONE)) {
+             NVT_TIMING timing = *pTiming;
+ 
+             NvTiming_ConstructVideoInfoframeCtrl(&timing, &infoFrameCtrl);
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index 5bbbe2c..817dbf8 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -641,6 +641,18 @@ static NvBool AdjustHwModeTimingsForVrr(const NVDispEvoRec *pDispEvo,
+         return TRUE;
+     }
+ 
++    /*
++     * Hades: Dolby Vision through a DisplayPort to HDMI converter goes out in
++     * timings without VRR (nvHadesDpTunnelRefusal())
++     */
++    if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo) &&
++        pRequestHead->flip.hdmiVsifMetadata.specified &&
++        nvHadesIsDolbyStandardVsif(
++            pRequestHead->flip.hdmiVsifMetadata.vsifMetadata.payload,
++            pRequestHead->flip.hdmiVsifMetadata.vsifMetadata.payloadSize)) {
++        return TRUE;
++    }
++
+     const NvBool allowGsync = pRequestHead->allowGsync;
+     const NvU32 vrrOverrideMinRefreshRate = pRequestHead->vrrOverrideMinRefreshRate;
+     const enum NvKmsDpyVRRType dpyVrrType =
+@@ -2516,6 +2528,8 @@ ValidateProposedFlipHwStateOneSubDev(
+                                           &pProposedDisp->head[head].timings,
+                                           &pProposedApiHead->infoFrame,
+                                           pProposedDisp->head[head].pConnectorEvo,
++                                          &pProposedApiHead->attributes.color,
++                                          &pProposedApiHead->dscInfo,
+                                           &pProposedSd->head[head].flip)) {
+                 pReplyDisp->head[apiHead].status =
+                     NVKMS_SET_MODE_ONE_HEAD_STATUS_INVALID_FLIP;

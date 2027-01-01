@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:06:31 +0000
+Subject: [PATCH] drm/i915/dp: explain missing Dolby Vision converter routes
+
+A decoder report can include the sink's FRL rate even when the
+converter cannot train an FRL link. Report the actual reason that
+no converter route was offered for a Standard Dolby Vision sink.
+Distinguish a failed AUX read from an LSPCON with no HDR indication.
+
+Use the results of detection, without another AUX transaction, and
+log only on a change of reason or after reconnecting.
+---
+ .../drm/i915/display/intel_display_types.h    |  3 +-
+ drivers/gpu/drm/i915/display/intel_dp.c       | 41 +++++++++++++++++++
+ .../drm/i915/display/intel_dv_pcon_policy.h   | 31 ++++++++++++++
+ drivers/gpu/drm/i915/display/intel_lspcon.c   |  1 +
+ 4 files changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 196871a..f2c302e 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -556,7 +556,7 @@ struct intel_connector {
+ 	 * of the converter behind it (enum intel_dv_pcon_verdict, read only), and the value it gave
+ 	 */
+ 	struct drm_property *dv_converter_property;
+-	u8 dv_converter, dv_converter_told;
++	u8 dv_converter, dv_converter_told, dv_converter_skip;
+ 	/* Hades: what the branch device said of itself when the kernel log last told the verdict */
+ 	struct drm_dp_dpcd_ident dv_converter_told_ident;
+ 	/*
+@@ -2229,6 +2229,7 @@ enum lspcon_vendor {
+ struct intel_lspcon {
+ 	bool active;
+ 	bool hdr_supported;
++	bool hdr_read_failed;
+ 	enum drm_lspcon_mode mode;
+ 	enum lspcon_vendor vendor;
+ 	/*
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 49b07d9..1aae1ea 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3984,6 +3984,42 @@ static void intel_dp_pcon_dv_update_id(struct intel_dp *intel_dp,
+ 					 connector->dv_converter_id_property);
+ }
+ 
++static enum intel_dv_pcon_skip intel_dp_pcon_dv_skip(struct intel_dp *intel_dp)
++{
++	struct intel_digital_port *port = dp_to_dig_port(intel_dp);
++	struct intel_display *display = to_intel_display(intel_dp);
++	bool hdmi_port = (intel_dp->downstream_ports[0] & DP_DS_PORT_TYPE_MASK) ==
++			 DP_DS_PORT_TYPE_HDMI;
++
++	return intel_dv_pcon_skip_reason(display->params.dv_pcon != 0,
++					 intel_dp_has_hdmi_sink(intel_dp),
++					 intel_bios_encoder_is_lspcon(port->base.devdata),
++					 intel_lspcon_active(port), port->lspcon.hdr_read_failed,
++					 hdmi_port, intel_dp_pcon_dv_trains_frl(intel_dp));
++}
++
++static void intel_dp_pcon_dv_report_skip(struct intel_dp *intel_dp, enum intel_dv_pcon_skip why)
++{
++	static const char * const reasons[] = {
++		[INTEL_DV_SKIP_DISABLED] = "converter support disabled by the driver parameter",
++		[INTEL_DV_SKIP_SINK] = "no HDMI sink detected",
++		[INTEL_DV_SKIP_INACTIVE] = "on-board LSPCON not active",
++		[INTEL_DV_SKIP_AUX] = "could not read the LSPCON HDR status over AUX",
++		[INTEL_DV_SKIP_HDR] = "LSPCON HDR support not established",
++		[INTEL_DV_SKIP_FRL] = "converter configured for source-controlled FRL training",
++		[INTEL_DV_SKIP_PORT] = "downstream port not declared as HDMI",
++	};
++	struct intel_connector *connector = intel_dp->attached_connector;
++	struct intel_display *display = to_intel_display(intel_dp);
++
++	if (why == connector->dv_converter_skip)
++		return;
++	connector->dv_converter_skip = why;
++	if (why != INTEL_DV_SKIP_NONE)
++		drm_info(display->drm, "[CONNECTOR:%d:%s] DVBRIDGE: no converter route for Standard Dolby Vision: %s\n",
++			 connector->base.base.id, connector->base.name, reasons[why]);
++}
++
+ /*
+  * DVBRIDGE_DV_CONVERTER, what the detect that just ran found; the kernel log says it when a
+  * converter is found, and again only when it is another verdict or another converter. (Hades: with
+@@ -4011,6 +4047,11 @@ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
+ 	}
+ 	/* Hades: and who the converter is (a detect can find another one with the same verdict) */
+ 	intel_dp_pcon_dv_update_id(intel_dp, verdict);
++	if (connected && verdict == INTEL_DV_PCON_NONE &&
++	    drm_dvbridge_sink_takes(&connector->dv_sink, false))
++		intel_dp_pcon_dv_report_skip(intel_dp, intel_dp_pcon_dv_skip(intel_dp));
++	else
++		connector->dv_converter_skip = INTEL_DV_SKIP_NONE;
+ 	if (verdict == INTEL_DV_PCON_NONE ||
+ 	    (verdict == connector->dv_converter_told &&
+ 	     !memcmp(&connector->dv_converter_told_ident, id, sizeof(*id))))
+diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+index 28bb122..727550d 100644
+--- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
++++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+@@ -300,6 +300,37 @@ static inline enum intel_dv_pcon_verdict intel_dv_pcon_verdict(int param,
+ 	return param > 0 ? INTEL_DV_PCON_FORCED : INTEL_DV_PCON_UNLISTED;
+ }
+ 
++/* Explain a missing route without changing its eligibility. A sink FRL
++ * capability alone does not mean that the source trains an FRL link. */
++enum intel_dv_pcon_skip {
++	INTEL_DV_SKIP_NONE,
++	INTEL_DV_SKIP_DISABLED,
++	INTEL_DV_SKIP_SINK,
++	INTEL_DV_SKIP_INACTIVE,
++	INTEL_DV_SKIP_AUX,
++	INTEL_DV_SKIP_HDR,
++	INTEL_DV_SKIP_FRL,
++	INTEL_DV_SKIP_PORT,
++};
++
++static inline enum intel_dv_pcon_skip
++intel_dv_pcon_skip_reason(bool enabled, bool hdmi, bool lspcon, bool active,
++			  bool read_failed, bool hdmi_port, bool trains_frl)
++{
++	if (!enabled)
++		return INTEL_DV_SKIP_DISABLED;
++	if (!hdmi)
++		return INTEL_DV_SKIP_SINK;
++	if (lspcon) {
++		if (!active)
++			return INTEL_DV_SKIP_INACTIVE;
++		return read_failed ? INTEL_DV_SKIP_AUX : INTEL_DV_SKIP_HDR;
++	}
++	if (!hdmi_port)
++		return INTEL_DV_SKIP_PORT;
++	return trains_frl ? INTEL_DV_SKIP_FRL : INTEL_DV_SKIP_NONE;
++}
++
+ /* Why the verdict is what it is, for the kernel log; the strings are short sentences. */
+ static inline const char *intel_dv_pcon_verdict_why(enum intel_dv_pcon_verdict v)
+ {
+diff --git a/drivers/gpu/drm/i915/display/intel_lspcon.c b/drivers/gpu/drm/i915/display/intel_lspcon.c
+index 29dab86..24d1b53 100644
+--- a/drivers/gpu/drm/i915/display/intel_lspcon.c
++++ b/drivers/gpu/drm/i915/display/intel_lspcon.c
+@@ -142,6 +142,7 @@ bool intel_lspcon_detect_hdr_capability(struct intel_digital_port *dig_port)
+ 	int ret;
+ 
+ 	ret = drm_dp_dpcd_read_byte(&intel_dp->aux, get_hdr_status_reg(lspcon), &hdr_caps);
++	lspcon->hdr_read_failed = ret < 0;
+ 	if (ret < 0) {
+ 		drm_dbg_kms(display->drm, "HDR capability detection failed (%pe)\n",
+ 			    ERR_PTR(ret));

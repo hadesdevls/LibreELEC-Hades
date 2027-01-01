@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 LibreELEC Hades
 //
-// The trial of a display whose Dolby block is of a version above 2 (dv_unread.py): the EDID rule of
+// The trial of a display whose Dolby block is of a version above 2, and that of the Standard form on one whose block
+// says Low-Latency only (dv_unread.py): the EDID rule of
 // include/drm/drm_dvbridge.h as the patches of the recipe leave it, on EDIDs put together here from known data blocks,
 // so that what each one has is known without reading it. Built twice: with the header of the recipe (WITH_UNREAD=1) and
 // with that of the same recipe without the patch of the trial.
@@ -44,6 +45,7 @@ static const struct {
 	u8 size, version;		// version: 0xff, no Dolby block
 	bool unread, qs;
 	u8 b[32];
+	bool ll;			// Low-Latency only: version 2, interface 0 or 1
 } pool[] = {
 	{10, 4, true, false, {0xe9, DOLBY, 0x81}},
 	{12, 3, true, false, {0xeb, DOLBY, 0x60, 0x00, 0x02}},
@@ -51,7 +53,9 @@ static const struct {
 	{26, 5, true, false, {0xf9, DOLBY, 0xa3, 0x10, 0x03}},
 	{5, 0, false, false, {0xe4, DOLBY}},	// (no byte for a version)
 	{12, 2, false, false, {0xeb, DOLBY, 0x40, 0x00, 0x02}},
-	{12, 2, false, false, {0xeb, DOLBY, 0x40}},
+	{12, 2, false, false, {0xeb, DOLBY, 0x40}, true},
+	{12, 2, false, false, {0xeb, DOLBY, 0x44, 0x20, 0x25, 0x9b}, true},
+	{12, 2, false, false, {0xeb, DOLBY, 0x44, 0x20, 0x27, 0x9b}},
 	{10, 2, false, false, {0xe9, DOLBY, 0x40, 0x00, 0x02}},
 	{12, 1, false, false, {0xeb, DOLBY, 0x2a, 0x40, 0x30, 0x41}},
 	{12, 1, false, false, {0xeb, DOLBY, 0x2a, 0x40, 0x30, 0x40}},
@@ -86,12 +90,13 @@ static void sum(u8 *b)
 int main(void)
 {
 	static const u8 magic[8] = {0, 255, 255, 255, 255, 255, 255, 0};
-	unsigned int tried = 0, several = 0;
+	unsigned int tried = 0, several = 0, standard = 0;
 	u64 hash = 14695981039346656037ull;
 
 	for (unsigned int n = 0; n < 200000; n++) {
 		const unsigned int blocks = 1 + any(4);
-		const int only = any(2) ? (int)any(4) : -1;	// one Dolby block at most, or copies of it
+		static const int tries[] = {0, 1, 2, 3, 6, 7};	// (the blocks that a trial is for)
+		const int only = any(2) ? tries[any(6)] : -1;	// one Dolby block at most, or copies of it
 		struct drm_dvbridge_sink s;
 		int dolby = -1;		// the one Dolby block of the EDID, -2 two different ones
 		bool qs = false, good = true;
@@ -109,7 +114,7 @@ int main(void)
 			x[2] = 4;
 			taken = x[0] == 0x02;
 			for (unsigned int i = any(4); i; i--) {
-				int d = any(3) ? any(4) + (any(2) ? 0 : 9) : any(sizeof(pool) / sizeof(*pool));
+				int d = any(3) ? any(4) + (any(2) ? 0 : 11) : any(sizeof(pool) / sizeof(*pool));
 
 				if (only >= 0 && pool[d].version != 0xff)
 					d = only;
@@ -155,21 +160,30 @@ int main(void)
 			printf("= %u %016llx\n", n + 1, (unsigned long long)hash);
 #if WITH_UNREAD
 		const bool one = good && dolby >= 0 && pool[dolby].unread;
+		const bool ll = good && dolby >= 0 && pool[dolby].ll;
 
 		ok(s.unread == one, "a Dolby block of a version above 2 that is the only one", n);
 		ok(!one || s.unread_qs == qs, "QS anywhere in the EDID", n);
-		ok(drm_dvbridge_sink_takes_unread(&s) == (one && qs), "the display is tried", n);
-		ok(!drm_dvbridge_sink_takes_unread_why(&s) == (one && qs), "why it is not tried", n);
+		ok(drm_dvbridge_sink_takes_unread(&s, false) == ((one || ll) && qs), "the display is tried in Standard", n);
+		ok(!drm_dvbridge_sink_takes_unread_why(&s, false) == ((one || ll) && qs), "why it is not tried in Standard", n);
+		ok((one || ll) == !strstr(drm_dvbridge_sink_takes_unread_why(&s, false) ? drm_dvbridge_sink_takes_unread_why(&s, false) : "",
+					  "of a version above 2"), "the reason is of the block, or of QS", n);
+		ok(drm_dvbridge_sink_takes_unread(&s, true) == one, "the display is tried in Low-Latency", n);
+		ok(!drm_dvbridge_sink_takes_unread_why(&s, true) == one, "why it is not tried in Low-Latency", n);
 		ok(!one || (!drm_dvbridge_sink_takes(&s, false) && !drm_dvbridge_sink_takes(&s, true) &&
 			    !drm_dvbridge_sink_takes_hdmi14b(&s) && !s.p60),
 		   "such a display takes nothing without the trial, and nothing above 2160p30 in it", n);
+		ok(!ll || (!drm_dvbridge_sink_takes(&s, false) && drm_dvbridge_sink_takes(&s, true) && s.p60),
+		   "a display of Low-Latency only takes that alone without the trial, up to 2160p60", n);
 		tried += one && qs;
+		standard += ll && qs;
 		several += dolby == -2;
 #endif
 	}
 #if WITH_UNREAD
-	ok(tried > 10000 && several > 10000, "enough EDIDs of each kind", 0);
-	printf("EDIDs: 200000, %u tried, %u with several Dolby blocks\n", tried, several);
+	ok(tried > 10000 && several > 10000 && standard > 4000, "enough EDIDs of each kind", 0);
+	printf("EDIDs: 200000, %u tried, %u tried in Standard whose block says Low-Latency only, %u with several Dolby blocks\n",
+	       tried, standard, several);
 #endif
 	(void)ok;
 	printf("checks %u failed %u\n", checks, failed);

@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 07:45:00 +0000
+Subject: [PATCH] drm/dvbridge: one list of converters, with two Chrontel
+ CH7218
+
+The list of DisplayPort to HDMI converters seen carrying Dolby Vision was
+empty, twice: i915 had one and the other drivers another. It is one now, in
+drm_dvbridge_pcon.h, and each entry says which graphics it was seen behind,
+because the InfoFrames leave each of them in another way.
+
+Two firmwares of the Chrontel CH7218 go on it, both of hardware 4.4:
+
+- 112.54, in a UGREEN adapter, on AMD: ToadKing saw the test picture right
+  and movies in Dolby Vision (issue 57 of LibreELEC Hades);
+- 136.13, on AMD and Intel: zhang1yun1 saw Dolby Vision at 4K 23.976 Hz and
+  4K 60 Hz.
+
+With them Dolby Vision goes out on Automatic without the test of the
+converter. An entry takes the exact firmware, so every other one is offered
+with the test, as before. That includes two that were seen, but not with
+this signal: 112.52 with a display that takes Low-Latency only, and 112.40
+with one that has no Dolby Vision. Both show a picture that is plain RGB,
+which says nothing of whether the converter leaves the bytes of the tunnel
+alone. The parameters (i915.dv_pcon, amdgpu.dvbridge_pcon) keep their
+meaning, 0 being off for these two as well.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   |  2 +-
+ drivers/gpu/drm/i915/display/intel_dp.c       | 21 +++++---
+ .../drm/i915/display/intel_dv_pcon_policy.h   | 49 +------------------
+ include/drm/drm_dvbridge_pcon.h               | 48 ++++++++++++++----
+ 4 files changed, 57 insertions(+), 63 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index a601f0a..a0b188b 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -1329,7 +1329,7 @@ static void amdgpu_dm_update_pcon(struct amdgpu_dm_connector *aconnector)
+ 		}
+ 	}
+ 	verdict = drm_dvbridge_pcon_verdict(amdgpu_dm_dvbridge_pcon, where,
+-					    drm_dvbridge_pcon_converter_listed(&id));
++					    drm_dvbridge_pcon_converter_listed(&id, DRM_DVBRIDGE_PCON_ON_AMD));
+ 
+ 	aconnector->dvbridge_pcon_converts = converts;
+ 	if (verdict != aconnector->dvbridge_pcon) {
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index d1806f6..5b00c5d 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3831,14 +3831,23 @@ static bool intel_dp_pcon_dv_on_board(struct intel_dp *intel_dp)
+ }
+ 
+ /* Hades: the converter behind the port on the list of converters (by its branch device's DPCD) */
+-static const struct intel_dv_pcon_converter *intel_dp_pcon_dv_converter(struct intel_dp *intel_dp)
++static const struct drm_dvbridge_pcon_converter *
++intel_dp_pcon_dv_converter(struct intel_dp *intel_dp)
+ {
+-	const struct drm_dp_dpcd_ident *id = &intel_dp->desc.ident;
++	const struct drm_dp_dpcd_ident *ident = &intel_dp->desc.ident;
++	/* (an LSPCON is a branch device too, and names itself as one) */
++	struct drm_dvbridge_pcon_id id = {
++		.where = DRM_DVBRIDGE_PCON_WHERE_BRANCH,
++		.hw_rev = ident->hw_rev,
++		.sw_major_rev = ident->sw_major_rev,
++		.sw_minor_rev = ident->sw_minor_rev,
++	};
+ 
+ 	if (!drm_dp_is_branch(intel_dp->dpcd))
+ 		return NULL;
+-	return intel_dv_pcon_converter_listed(id->oui, (const u8 *)id->device_id, id->hw_rev,
+-					      id->sw_major_rev, id->sw_minor_rev);
++	memcpy(id.oui, ident->oui, sizeof(id.oui));
++	memcpy(id.device_id, ident->device_id, sizeof(id.device_id));
++	return drm_dvbridge_pcon_converter_listed(&id, DRM_DVBRIDGE_PCON_ON_INTEL);
+ }
+ 
+ static bool intel_dp_is_hdmi_2_1_sink(struct intel_dp *intel_dp);
+@@ -4031,7 +4040,7 @@ static void intel_dp_pcon_dv_report_skip(struct intel_dp *intel_dp, enum intel_d
+  * DVBRIDGE_DV_CONVERTER, what the detect that just ran found; the kernel log says it when a
+  * converter is found, and again only when it is another verdict or another converter. (Hades: with
+  * where the converter is, and what its branch device says of itself: the identity that the list of
+- * converters takes, intel_dv_pcon_policy.h.)
++ * converters takes, drm_dvbridge_pcon.h.)
+  */
+ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
+ {
+@@ -4040,7 +4049,7 @@ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
+ 	const struct drm_dp_dpcd_ident *id = &intel_dp->desc.ident;
+ 	enum intel_dv_pcon_verdict verdict =
+ 		connected ? intel_dp_pcon_dv_verdict(intel_dp) : INTEL_DV_PCON_NONE;
+-	const struct intel_dv_pcon_converter *converter;
++	const struct drm_dvbridge_pcon_converter *converter;
+ 	const struct intel_dv_pcon_board *board;
+ 	enum intel_dv_pcon_route route;
+ 	bool on_board;
+diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+index c97a12a..6d658e2 100644
+--- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
++++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+@@ -96,54 +96,9 @@ static inline const struct intel_dv_pcon_board *intel_dv_pcon_board_listed(const
+ 
+ /*
+  * Hades: the converters that are not on a board (a DisplayPort to HDMI adapter, the HDMI socket of
+- * a USB-C hub or dock) are known by what their branch device says of itself in its DPCD (0x500 to
+- * 0x50b): the IEEE OUI of its maker, its device identification string, and the revisions of its
+- * hardware and firmware. A converter on this list was seen carrying the tunnel; every field must be
+- * the same, the firmware too, since what a converter does with the InfoFrames is its firmware's.
+- * To add one: a line in the list of intel_dv_pcon_converter_listed() with where it was seen (the
+- * converter, the display, the modes), from the kernel log line of the detect ("a DisplayPort to
+- * HDMI converter is behind this port"), and the same in the Hades documents. None yet.
++ * a USB-C hub or dock) are known by what their branch device says of itself in its DPCD: the list is
++ * the one of every driver, drm_dvbridge_pcon_converter_listed() (drm_dvbridge_pcon.h).
+  */
+-struct intel_dv_pcon_converter {
+-	u8 oui[3];
+-	u8 device_id[6];
+-	u8 hw_rev, sw_major_rev, sw_minor_rev;
+-	const char *seen;
+-};
+-
+-/*
+- * The entry of a list of converters (the one above: intel_dv_pcon_converter_listed()) for what a
+- * branch device says of itself, NULL when it is not on it. A branch device that gives no maker is on
+- * no list: an OUI of zero or of all ones, as a DPCD that nobody filled in reads (many do not fill
+- * it in).
+- */
+-static inline const struct intel_dv_pcon_converter *
+-intel_dv_pcon_converter_in(const struct intel_dv_pcon_converter *list, const u8 *oui,
+-			   const u8 *device_id, u8 hw_rev, u8 sw_major_rev, u8 sw_minor_rev)
+-{
+-	if (!oui || !device_id || !(oui[0] | oui[1] | oui[2]) ||
+-	    (oui[0] & oui[1] & oui[2]) == 0xff)
+-		return NULL;
+-	for (; list->seen; list++)
+-		if (!memcmp(list->oui, oui, sizeof(list->oui)) &&
+-		    !memcmp(list->device_id, device_id, sizeof(list->device_id)) &&
+-		    list->hw_rev == hw_rev && list->sw_major_rev == sw_major_rev &&
+-		    list->sw_minor_rev == sw_minor_rev)
+-			return list;
+-	return NULL;
+-}
+-
+-static inline const struct intel_dv_pcon_converter *
+-intel_dv_pcon_converter_listed(const u8 *oui, const u8 *device_id, u8 hw_rev, u8 sw_major_rev,
+-			       u8 sw_minor_rev)
+-{
+-	static const struct intel_dv_pcon_converter intel_dv_pcon_converters[] = {
+-		{ .seen = NULL },
+-	};
+-
+-	return intel_dv_pcon_converter_in(intel_dv_pcon_converters, oui, device_id, hw_rev,
+-					  sw_major_rev, sw_minor_rev);
+-}
+ 
+ /*
+  * A port can carry the tunnel through a converter at all: the property is attached to its
+diff --git a/include/drm/drm_dvbridge_pcon.h b/include/drm/drm_dvbridge_pcon.h
+index 542e2a6..7e82480 100644
+--- a/include/drm/drm_dvbridge_pcon.h
++++ b/include/drm/drm_dvbridge_pcon.h
+@@ -6,7 +6,7 @@
+  * links that the tunnel is not taken over, and the InfoFrame SDP that carries an HDMI InfoFrame to
+  * the converter. i915 has had the policy of its own since the tunnel through a converter came
+  * (intel_dv_pcon_policy.h: the LSPCON and the boards of the VBT are its own); it takes the identity
+- * from here, and amdgpu all of it. Nothing in this header touches hardware or the kernel: the host
++ * and the list of converters from here, and amdgpu all of it. Nothing in this header touches hardware or the kernel: the host
+  * test runs it as it is.
+  *
+  * What a converter does with the bytes is not in the standard: it turns DisplayPort InfoFrame SDPs
+@@ -210,29 +210,44 @@ static inline enum drm_dvbridge_pcon_where drm_dvbridge_pcon_route(bool branch,
+ }
+ 
+ /*
+- * The converters seen carrying the tunnel, by what their DPCD says of them; every field must be
+- * the same, the firmware too. To add one: a line here with where it was seen (the converter, the
+- * display, the modes), from the kernel log line of the detect, and the same in the Hades documents.
+- * None yet. A device that gives no maker is on no list: an OUI of zero or of all ones, as a DPCD
++ * The converters seen carrying the tunnel, by what their branch device says of itself in its DPCD
++ * (0x500 to 0x50b); every field must be the same, the firmware too, since what a converter does with
++ * the InfoFrames is its firmware's. on: the graphics that it was seen behind. The bytes of the
++ * picture are the same everywhere, and the InfoFrames are not: over DisplayPort Intel's go as a
++ * gamut metadata SDP and an AVI one that never leaves, AMD's as two SDPs, and NVIDIA's in packets of
++ * their own. A device that gives no maker is on no list: an OUI of zero or of all ones, as a DPCD
+  * that nobody filled in reads (many do not fill it in).
++ *
++ * To add one: a line here with where it was seen (the converter, the display, the modes), from the
++ * kernel log line of the detect ("a DisplayPort to HDMI converter is behind this port"), and the same
++ * in the Hades documents. What counts is Dolby Vision Standard with the right colours. A converter
++ * seen with Low-Latency only (CH7218, firmware 112.52), or with HDR10+ and a display without Dolby
++ * Vision (firmware 112.40), was not seen carrying the tunnel: that picture is plain RGB.
+  */
++enum drm_dvbridge_pcon_on {
++	DRM_DVBRIDGE_PCON_ON_INTEL = 1 << 0,
++	DRM_DVBRIDGE_PCON_ON_AMD = 1 << 1,
++	DRM_DVBRIDGE_PCON_ON_NVIDIA = 1 << 2,
++};
++
+ struct drm_dvbridge_pcon_converter {
+ 	u8 oui[3];
+ 	u8 device_id[6];
+ 	u8 hw_rev, sw_major_rev, sw_minor_rev;
++	u8 on;
+ 	const char *seen;
+ };
+ 
+ static inline const struct drm_dvbridge_pcon_converter *
+ drm_dvbridge_pcon_converter_in(const struct drm_dvbridge_pcon_converter *list,
+-			       const struct drm_dvbridge_pcon_id *id)
++			       const struct drm_dvbridge_pcon_id *id, enum drm_dvbridge_pcon_on on)
+ {
+ 	if (!id || id->where != DRM_DVBRIDGE_PCON_WHERE_BRANCH ||
+ 	    !(id->oui[0] | id->oui[1] | id->oui[2]) ||
+ 	    (id->oui[0] & id->oui[1] & id->oui[2]) == 0xff)
+ 		return NULL;
+ 	for (; list->seen; list++)
+-		if (!memcmp(list->oui, id->oui, sizeof(list->oui)) &&
++		if ((list->on & on) && !memcmp(list->oui, id->oui, sizeof(list->oui)) &&
+ 		    !memcmp(list->device_id, id->device_id, sizeof(list->device_id)) &&
+ 		    list->hw_rev == id->hw_rev && list->sw_major_rev == id->sw_major_rev &&
+ 		    list->sw_minor_rev == id->sw_minor_rev)
+@@ -241,15 +256,30 @@ drm_dvbridge_pcon_converter_in(const struct drm_dvbridge_pcon_converter *list,
+ }
+ 
+ static inline const struct drm_dvbridge_pcon_converter *
+-drm_dvbridge_pcon_converter_listed(const struct drm_dvbridge_pcon_id *id)
++drm_dvbridge_pcon_converter_listed(const struct drm_dvbridge_pcon_id *id,
++				   enum drm_dvbridge_pcon_on on)
+ {
+ 	/* (inside the function: a file that includes this header for the identity alone has no
+ 	 * unused list) */
+ 	static const struct drm_dvbridge_pcon_converter list[] = {
++		{
++			.oui = { 0x2b, 0x02, 0xf0 },
++			.device_id = { 'C', 'H', '7', '2', '1', '8' },
++			.hw_rev = 0x44, .sw_major_rev = 112, .sw_minor_rev = 54,
++			.on = DRM_DVBRIDGE_PCON_ON_AMD,
++			.seen = "Chrontel CH7218 in a UGREEN DisplayPort to HDMI adapter, Ryzen 3 5400U, Sony X93L (ToadKing)",
++		},
++		{
++			.oui = { 0x2b, 0x02, 0xf0 },
++			.device_id = { 'C', 'H', '7', '2', '1', '8' },
++			.hw_rev = 0x44, .sw_major_rev = 136, .sw_minor_rev = 13,
++			.on = DRM_DVBRIDGE_PCON_ON_INTEL | DRM_DVBRIDGE_PCON_ON_AMD,
++			.seen = "Chrontel CH7218, Radeon 680M and Core i5-1240P, Xiaomi Mi TV, 4K23.976 and 4K60 (zhang1yun1)",
++		},
+ 		{ .seen = NULL },
+ 	};
+ 
+-	return drm_dvbridge_pcon_converter_in(list, id);
++	return drm_dvbridge_pcon_converter_in(list, id, on);
+ }
+ 
+ /*

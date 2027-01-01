@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""The capabilities in the identity of a DisplayPort to HDMI converter (DVBRIDGE_DV_CONVERTER_ID, linux-9887) on i915
-and amdgpu; see run-linux.sh. What drm_dvbridge_pcon_id_caps() keeps of them is pconcommon's; this is where each driver
+"""What i915 and amdgpu do by themselves with a DisplayPort to HDMI converter; see run-linux.sh. Low-Latency through it
+(linux-9912): which connectors have it, the two InfoFrames, and on amdgpu no VSC SDP with a word of its own; the list of
+converters (linux-9913), each driver with its own graphics. And the capabilities in the identity of the converter
+(DVBRIDGE_DV_CONVERTER_ID, linux-9887). What drm_dvbridge_pcon_id_caps() keeps of them is pconcommon's; this is where each driver
 gives it the bytes of the port's DPCD that its detect read: i915 the ones it keeps (intel_dp->dpcd and
 intel_dp->downstream_ports), amdgpu the ones that retrieve_link_cap() and get_active_converter_info() now keep as they
 read them, cleared first, so that nothing of an earlier detect is given for another converter.
@@ -23,7 +25,9 @@ import sys
 DP = 'drivers/gpu/drm/i915/display/intel_dp.c'
 CON = 'drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c'
 CAP = 'drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c'
-FILES = (DP, CON, CAP)
+ATOMIC = 'drivers/gpu/drm/i915/display/intel_atomic.c'
+RESOURCE = 'drivers/gpu/drm/amd/display/dc/core/dc_resource.c'
+FILES = (DP, CON, CAP, ATOMIC, RESOURCE)
 # (those that scripts/unpack takes for Generic, as dcn_packets.py)
 DIRS = ('packages/linux/patches', 'packages/linux/patches/x86', 'packages/linux/patches/default',
         'projects/Generic/patches/linux', 'projects/Generic/patches/linux/x86', 'projects/Generic/patches/linux/default')
@@ -58,6 +62,46 @@ RULES = (
       r'if \(!ds_port\.fields\.PORT_PRESENT\) \{',
       r'if \(core_link_read_dpcd\(link, DP_DOWNSTREAM_PORT_0,\s*det_caps, sizeof\(det_caps\)\) == DC_OK\) \{\s*'
       r'memcpy\(link->dpcd_caps\.raw_dfp_caps, det_caps,\s*sizeof\(link->dpcd_caps\.raw_dfp_caps\)\);')),
+    # Low-Latency on i915: a sink that takes either signal is one behind a converter, and the request needs a sink that
+    # takes the one that is asked for; the signal's InfoFrames over those of the tunnel; the property on the DisplayPort
+    # connectors that can have a converter but an LSPCON's, and set there as on an HDMI one
+    ('i915-ll-route', DP, 'intel_dp_pcon_dv_route',
+     (r'drm_dvbridge_sink_takes\(sink, false\) \|\|\s*drm_dvbridge_sink_takes\(sink, true\),',)),
+    ('i915-ll-request', DP, 'intel_dp_pcon_dv_compute_config',
+     (r'low_latency = dcs->dv_lab_low_latency;',
+      r'\.sink_standard = drm_dvbridge_sink_takes\(sink, low_latency\),',
+      r'\.converter = intel_dv_pcon_takes\(verdict\) &&\s*'
+      r'intel_dv_pcon_signalling_ok\(route, low_latency, dcs->dv_lab_hdmi14b\),',
+      r'drm_dvbridge_tunnel_avi\(avi, vic\);\s*if \(low_latency\)\s*drm_dvbridge_ll_avi\(avi\);',
+      r'drm_dvbridge_tunnel_vsif\(dv\);\s*if \(low_latency\)\s*drm_dvbridge_ll_vsif\(dv\);',
+      r'\(verdict != INTEL_DV_PCON_LISTED \|\| low_latency\) && __ratelimit')),
+    ('i915-ll-property', DP, 'intel_dp_pcon_dv_add_properties',
+     (r'if \(!intel_bios_encoder_is_lspcon\(dp_to_dig_port\(intel_dp\)->base\.devdata\)\) \{\s*'
+      r'connector->dv_lab_ll_property =', r'connector->dv_lab_ll_property, 0\);\s*\}')),
+    ('i915-ll-set', ATOMIC, 'intel_digital_connector_atomic_set_property',
+     (r'property == to_intel_connector\(connector\)->dv_lab_ll_property\) \{\s*(?:/\*[^*]*\*/\s*)?if \(val > 1\)\s*return -EINVAL;\s*'
+      r'if \(val && !display->params\.enable_dv_lab\)\s*return -EOPNOTSUPP;\s*'
+      r'intel_conn_state->dv_lab_low_latency = val;',)),
+    # ... on amdgpu: the same sink; the rest refused as before; without a VSC SDP for the colorimetry, which the MSA
+    # says: it is written again where that changes
+    ('amd-ll-route', CON, 'amdgpu_dm_update_pcon',
+     (r'drm_dvbridge_sink_takes\(&dv, false\) \|\|\s*drm_dvbridge_sink_takes\(&dv, true\)\);',)),
+    ('amd-ll-stream', CON, 'amdgpu_dm_dvbridge_fill_stream',
+     (r'if \(pcon && \(hdmi14b \|\| hdr10t \|\| amdgpu_dm_dvbridge_pcon_stream_why\(stream\)\)\)\s*'
+      r'return -EOPNOTSUPP;', r'!drm_dvbridge_sink_takes\(&sink, low_latency\)\)\s*return -EOPNOTSUPP;',
+      r'if \(low_latency\)\s*drm_dvbridge_ll_avi\(&', r'if \(low_latency\)\s*drm_dvbridge_ll_vsif\(&',
+      r'if \(pcon && low_latency\) \{\s*stream->use_vsc_sdp_for_colorimetry = false;\s*'
+      r'memset\(&stream->vsc_infopacket, 0, sizeof\(stream->vsc_infopacket\)\);\s*\}')),
+    ('amd-ll-msa', RESOURCE, 'pipe_need_reprogram',
+     (r'if \(pipe_ctx_old->stream->use_vsc_sdp_for_colorimetry !=\s*'
+      r'pipe_ctx->stream->use_vsc_sdp_for_colorimetry\)\s*return true;',)),
+    # the list: a branch device only, each driver by the graphics it drives
+    ('i915-list', DP, 'intel_dp_pcon_dv_converter',
+     (r'if \(!drm_dp_is_branch\(intel_dp->dpcd\)\)\s*return NULL;', r'memcpy\(id\.oui, ident->oui,',
+      r'memcpy\(id\.device_id, ident->device_id,',
+      r'return drm_dvbridge_pcon_converter_listed\(&id, DRM_DVBRIDGE_PCON_ON_INTEL\);')),
+    ('amd-list', CON, 'amdgpu_dm_update_pcon',
+     (r'drm_dvbridge_pcon_converter_listed\(&id, DRM_DVBRIDGE_PCON_ON_AMD\)\);',)),
 )
 
 # Each one the drivers as they must not be (one regular expression that must match exactly once in its file, and what
@@ -94,6 +138,31 @@ MUTANTS = (
      r'(\tif \(!ds_port\.fields\.PORT_PRESENT\) \{\n[\s\S]*?\n\t\}\n)', r'\2\3\1'),
     ('amdnoports', CAP,
      r'\t\t\tmemcpy\(link->dpcd_caps\.raw_dfp_caps, det_caps,\n\t+ *sizeof\(link->dpcd_caps\.raw_dfp_caps\)\);\n', ''),
+    ('i915llroute', DP, r'drm_dvbridge_sink_takes\(sink, false\) \|\|\n\t+ *drm_dvbridge_sink_takes\(sink, true\),',
+     'drm_dvbridge_sink_takes(sink, false),'),
+    ('i915llsink', DP, r'\.sink_standard = drm_dvbridge_sink_takes\(sink, low_latency\)',
+     '.sink_standard = drm_dvbridge_sink_takes(sink, false)'),
+    ('i915llanyroute', DP, r'intel_dv_pcon_signalling_ok\(route, low_latency, dcs->dv_lab_hdmi14b\),\n',
+     'true,\\n'),
+    ('i915llnoavi', DP, r'\tif \(low_latency\)\n\t\tdrm_dvbridge_ll_avi\(avi\);\n', ''),
+    ('i915llnovsif', DP, r'\tif \(low_latency\)\n\t\tdrm_dvbridge_ll_vsif\(dv\);\n', ''),
+    ('i915llsilent', DP, r'\(verdict != INTEL_DV_PCON_LISTED \|\| low_latency\)', '(verdict != INTEL_DV_PCON_LISTED)'),
+    ('i915lllspcon', DP,
+     r'if \(!intel_bios_encoder_is_lspcon\(dp_to_dig_port\(intel_dp\)->base\.devdata\)\) \{', 'if (true) {'),
+    ('i915llhdmionly', ATOMIC,
+     r'(->dv_lab_ll_property\) \{\n[^\n]*\n\t\tif \(val > 1)\)', r'\1 || connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)'),
+    ('amdllroute', CON, r'drm_dvbridge_sink_takes\(&dv, false\) \|\|\n\t+ *drm_dvbridge_sink_takes\(&dv, true\)\);',
+     'drm_dvbridge_sink_takes(&dv, false));'),
+    ('amdllsink', CON, r'!drm_dvbridge_sink_takes\(&sink, low_latency\)', '!drm_dvbridge_sink_takes(&sink, false)'),
+    ('amdll14b', CON, r'if \(pcon && \(hdmi14b \|\| hdr10t', 'if (pcon && (hdr10t'),
+    ('amdllvsc', CON, r'\t\tstream->use_vsc_sdp_for_colorimetry = false;\n\t\tmemset\(&stream->vsc_infopacket', '\t\tmemset(&stream->vsc_infopacket'),
+    ('amdllvscstandard', CON, r'\tif \(pcon && low_latency\) \{', '\tif (pcon) {'),
+    ('amdllmsa', RESOURCE,
+     r'\tif \(pipe_ctx_old->stream->use_vsc_sdp_for_colorimetry !=\n[^\n]*\n\t\treturn true;\n', ''),
+    ('i915listamd', DP, r'DRM_DVBRIDGE_PCON_ON_INTEL', 'DRM_DVBRIDGE_PCON_ON_AMD'),
+    ('i915listsink', DP,
+     r'\tif \(!drm_dp_is_branch\(intel_dp->dpcd\)\)\n\t\treturn NULL;\n\tmemcpy\(id\.oui', '\tmemcpy(id.oui'),
+    ('amdlistintel', CON, r'DRM_DVBRIDGE_PCON_ON_AMD', 'DRM_DVBRIDGE_PCON_ON_INTEL'),
 )
 
 

@@ -109,12 +109,13 @@ RULES = (
       r'intel_lspcon_ls_unblock\(dp_to_dig_port\(intel_dp\), drm_edid\);')),
     # the PCON route of an MCDP2800 refused, before anything of the tunnel is set up
     ('no-pcon-route', 'intel_dp.c', 'intel_dp_pcon_dv_compute_config',
-     (r'if \(intel_dp_pcon_dv_route\(intel_dp\) == INTEL_DV_PCON_ROUTE_LSPCON_LS\) \{',
+     (r'route = intel_dp_pcon_dv_route\(intel_dp\);', r'if \(route == INTEL_DV_PCON_ROUTE_LSPCON_LS\) \{',
       r'intel_dp_pcon_dv_refused\(connector, BIT_ULL\(DRM_DVBRIDGE_REFUSED_CONVERTER\), detail\);\s*return -EINVAL;\s*\}',
       r'ret = intel_dv_lab_validate\(&link\);')),
     ('ls-takes', 'intel_dp.c', 'intel_dp_pcon_dv_ls',
-     (r'return intel_dv_lspcon_ls_takes\(intel_dp_pcon_dv_route\(intel_dp\),\s*intel_dp_pcon_dv_verdict\(intel_dp\),\s*'
-      r'intel_lspcon_ls_fail\(dig_port\),',)),
+     (r'route = intel_dp_pcon_dv_route\(intel_dp\);\s*return intel_dv_lspcon_ls_takes\(route, '
+      r'intel_dp_pcon_dv_verdict\(intel_dp\),\s*intel_lspcon_ls_fail\(dig_port\),\s*'
+      r'intel_dv_pcon_signalling_ok\(route, dcs->dv_lab_low_latency,\s*dcs->dv_lab_hdmi14b\)\);',)),
     ('route-asks-the-chip', 'intel_dp.c', 'intel_dp_pcon_dv_route',
      (r'intel_lspcon_ls_capable\(dig_port\),\s*drm_dp_is_branch\(intel_dp->dpcd\),',)),
     # native HDMI's checks at the limits of the mode: the converter allowed only through it, never scrambled
@@ -161,7 +162,7 @@ MUTANTS = (
     ('detectdpcd', 'intel_dp.c', r'if \(intel_lspcon_ls_detect\(dig_port, connector, &status\)\)\n\t\tgoto out_vdd_off;\n', ''),
     ('pulsels', 'intel_dp.c', r'if \(!intel_dv_lspcon_native_aux_ok\(intel_lspcon_ls_dv\(dig_port\)\)\) \{', 'if (0) {'),
     ('forcels', 'intel_dp.c', r'if \(intel_lspcon_ls_dv\(dp_to_dig_port\(intel_dp\)\)\)\n\t\treturn;\n', ''),
-    ('pconmc2800', 'intel_dp.c', r'if \(intel_dp_pcon_dv_route\(intel_dp\) == INTEL_DV_PCON_ROUTE_LSPCON_LS\) \{',
+    ('pconmc2800', 'intel_dp.c', r'if \(route == INTEL_DV_PCON_ROUTE_LSPCON_LS\) \{',
      'if (0) {'),
     ('neverunblock', 'intel_dp.c', r'intel_lspcon_ls_unblock\(dp_to_dig_port\(intel_dp\), drm_edid\);', ';'),
     ('outputdp', 'intel_ddi.c',

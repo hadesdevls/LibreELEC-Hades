@@ -64,13 +64,13 @@ int main(void)
 
   // the route: (LSPCON in the VBT, it is up and says it sends HDR InfoFrames, it is up and is an
   // MCDP2800, branch device, downstream port of the HDMI type, HDMI sink, the display takes Dolby
-  // Vision Standard, i915 trains it to FRL)
+  // Vision, i915 trains it to FRL)
   CHECK(intel_dv_pcon_route_of(false, false, false, true, true, true, true, false) == R_BRANCH);
   CHECK(intel_dv_pcon_route_of(false, false, false, true, false, true, true, false) == R_NONE); // a DP-to-VGA one
   CHECK(intel_dv_pcon_route_of(false, false, false, true, true, true, true, true) == R_NONE); // i915 trains it to FRL
   CHECK(intel_dv_pcon_route_of(false, false, false, false, false, true, true, false) == R_HIDDEN); // the cable
   // a DisplayPort display whose one EDID, with the HDMI block, serves its HDMI inputs too: no
-  // converter for it without Dolby Vision Standard
+  // converter for it without Dolby Vision
   CHECK(intel_dv_pcon_route_of(false, false, false, false, false, true, false, false) == R_NONE);
   // the Dolby block is no condition of a converter that declares itself, nor of the LSPCON
   CHECK(intel_dv_pcon_route_of(false, false, false, true, true, true, false, false) == R_BRANCH);
@@ -120,33 +120,30 @@ int main(void)
   CHECK(intel_dv_pcon_takes(INTEL_DV_PCON_UNLISTED));
   CHECK(intel_dv_pcon_takes(INTEL_DV_PCON_LISTED));
   CHECK(intel_dv_pcon_takes(INTEL_DV_PCON_FORCED));
-  CHECK(intel_dv_pcon_signalling_ok(false, false));
-  CHECK(!intel_dv_pcon_signalling_ok(true, false));
-  CHECK(!intel_dv_pcon_signalling_ok(false, true));
+  // Standard goes through every route; Low-Latency through an adapter, a hub or a cable, and not
+  // through an LSPCON, whose InfoFrames and modes are its own; the HDMI 1.4b signal through none
+  {
+    static const enum intel_dv_pcon_route routes[] = {R_BRANCH, R_HIDDEN, R_LSPCON, R_LS};
+    unsigned int i;
 
-  // the list of boards, and the list of converters (empty: no LSPCON or cable on it)
+    for (i = 0; i < sizeof(routes) / sizeof(routes[0]); i++)
+    {
+      CHECK(intel_dv_pcon_signalling_ok(routes[i], false, false));
+      CHECK(!intel_dv_pcon_signalling_ok(routes[i], false, true));
+      CHECK(!intel_dv_pcon_signalling_ok(routes[i], true, true));
+    }
+  }
+  CHECK(intel_dv_pcon_signalling_ok(R_BRANCH, true, false));
+  CHECK(intel_dv_pcon_signalling_ok(R_HIDDEN, true, false));
+  CHECK(!intel_dv_pcon_signalling_ok(R_LSPCON, true, false));
+  CHECK(!intel_dv_pcon_signalling_ok(R_LS, true, false));
+  CHECK(!intel_dv_pcon_signalling_ok(R_NONE, true, false));
+
+  // the list of boards (the list of converters is the one of every driver: pcon_common_test.c)
   CHECK(intel_dv_pcon_board_listed("Intel Corporation", "CM11EBV58W") != NULL);
   CHECK(intel_dv_pcon_board_listed("Intel Corp", "CM11EBV58W") == NULL);
   CHECK(intel_dv_pcon_board_listed("Intel Corporation", "NUC8BEB") == NULL);
   CHECK(intel_dv_pcon_board_listed(NULL, "CM11EBV58W") == NULL);
-  CHECK(intel_dv_pcon_converter_listed(mc2800_oui, mc2800_id, 0x22, 1, 78) == NULL);
-  CHECK(intel_dv_pcon_converter_listed(zero_oui, mc2800_id, 0x22, 1, 78) == NULL);
-  {
-    // an OUI of all ones, as a DPCD that nobody filled in reads, names no maker either (linux-9880);
-    // one that is not all ones still matches
-    static const struct intel_dv_pcon_converter ones_list[] = {
-      {.oui = {0xff, 0xff, 0xff}, .device_id = {'M', 'C', '2', '8', '0', '0'}, .hw_rev = 0x22,
-       .sw_major_rev = 1, .sw_minor_rev = 78, .seen = "all ones"},
-      {.oui = {0xff, 0xff, 0xfe}, .device_id = {'M', 'C', '2', '8', '0', '0'}, .hw_rev = 0x22,
-       .sw_major_rev = 1, .sw_minor_rev = 78, .seen = "not all ones"},
-      {.seen = NULL},
-    };
-    static const u8 ones_oui[3] = {0xff, 0xff, 0xff};
-    static const u8 almost_oui[3] = {0xff, 0xff, 0xfe};
-
-    CHECK(intel_dv_pcon_converter_in(ones_list, ones_oui, mc2800_id, 0x22, 1, 78) == NULL);
-    CHECK(intel_dv_pcon_converter_in(ones_list, almost_oui, mc2800_id, 0x22, 1, 78) == &ones_list[1]);
-  }
 
   // the level-shifter mode of an MCDP2800 (INTEL_DV_PCON_ROUTE_LSPCON_LS). The chip, by its DPCD:
   // the OUI of MegaChips and the id "MC2800", any revision
@@ -174,9 +171,7 @@ int main(void)
                               intel_dv_pcon_route_of(true, true,
                                                      intel_dv_lspcon_is_mcdp2800(mc2800_oui, mc2800_id),
                                                      true, true, true, true, false),
-                              intel_dv_pcon_listed(R_LS, true, true,
-                                                   intel_dv_pcon_converter_listed(mc2800_oui, mc2800_id,
-                                                                                  0x22, 1, 77) != NULL)) ==
+                              intel_dv_pcon_listed(R_LS, true, true, false)) ==
         INTEL_DV_PCON_UNLISTED);
 
   // the switch to the level-shifter mode, read back: (mode register, HPD, EDID read, the same EDID)
@@ -266,6 +261,16 @@ int main(void)
   CHECK(strstr(intel_dv_pcon_where(R_HIDDEN, false), "USB-C to HDMI cable") != NULL);
   CHECK(strstr(intel_dv_pcon_where(R_BRANCH, true), "on the board") != NULL);
   CHECK(strstr(intel_dv_pcon_where(R_BRANCH, false), "plugged into the port") != NULL);
+
+  // A TV's FRL capability does not distinguish an unread LSPCON from source-controlled training.
+  CHECK(intel_dv_pcon_skip_reason(0, 1, 1, 1, 1, 1, 1) == INTEL_DV_SKIP_DISABLED);
+  CHECK(intel_dv_pcon_skip_reason(1, 0, 1, 1, 1, 1, 1) == INTEL_DV_SKIP_SINK);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 0, 1, 1, 1) == INTEL_DV_SKIP_INACTIVE);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 1, 1, 1, 1) == INTEL_DV_SKIP_AUX);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 1, 0, 1, 1) == INTEL_DV_SKIP_HDR);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 0, 0, 0, 0, 1) == INTEL_DV_SKIP_PORT);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 0, 0, 0, 1, 1) == INTEL_DV_SKIP_FRL);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 0, 0, 0, 1, 0) == INTEL_DV_SKIP_NONE);
 
   printf("pcon policy: %d checks, %d failed\n", checks, failed);
   return failed ? 1 : 0;
