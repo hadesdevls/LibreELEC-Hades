@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint16_t hda_nid_t;
@@ -34,7 +35,7 @@ enum {
 	AC_PINCAP_HBR = BIT(27), AC_DIG3_ICT = 15, AC_WCAP_STRIPE = BIT(5), PIN_OUT = BIT(6),
 	AC_VERB_GET_PIN_WIDGET_CONTROL, AC_VERB_SET_PIN_WIDGET_CONTROL,
 	AC_VERB_GET_DIGI_CONVERT_1, AC_VERB_SET_DIGI_CONVERT_3, AC_VERB_SET_STRIPE_CONTROL,
-	AC_VERB_GET_STREAM_FORMAT,
+	AC_VERB_GET_STREAM_FORMAT, AC_VERB_GET_CVT_CHAN_COUNT,
 	SILENT_STREAM_I915, SILENT_STREAM_KAE,
 	TGL = 0x80862812, ADLP = 0x8086281c,
 };
@@ -71,7 +72,8 @@ struct hdmi_spec_per_pin {
 	int dev_id, pcm_idx, prev_pcm_idx, mux_idx, num_mux_nids;
 	int lock, channels;
 	unsigned char chmap[8];
-	bool setup, non_pcm, silent_stream, chmap_set;
+	bool setup, non_pcm, silent_stream, chmap_set, output_held;
+	u8 held_ctl;
 };
 struct hdmi_spec {
 	hda_nid_t vendor_nid;
@@ -89,6 +91,7 @@ struct hdmi_spec {
 		void (*silent_stream)(void);
 		void (*prepare)(struct hda_codec *, struct hdmi_spec_per_pin *);
 		void (*before_open)(struct hda_codec *);
+		void (*before_layout)(struct hda_codec *, struct hdmi_spec_per_pin *, unsigned int);
 		int (*setup_stream)(struct hda_codec *, hda_nid_t, hda_nid_t, int, u32, int);
 	} ops;
 };
@@ -251,6 +254,8 @@ static unsigned int snd_hda_codec_read(struct hda_codec *codec, int nid, int fla
 		return hw.digital << 16;
 	if (verb == AC_VERB_GET_STREAM_FORMAT)
 		return hw.format;
+	if (verb == AC_VERB_GET_CVT_CHAN_COUNT)
+		return hw.format & AC_FMT_CHAN_MASK;
 	if (verb != AC_VERB_GET_PIN_WIDGET_CONTROL)
 		abort();
 	if (other_entry() || nid != 5)
@@ -337,7 +342,7 @@ static struct hdmi_spec_per_pin *reset(unsigned int id, unsigned int control)
 	state.pcm_used = state.num_pins = state.num_cvts = 2;
 	state.pcm_bitmap = BIT(0) | BIT(1);
 	state.pcm_in_use = BIT(0);
-	state.ops.pin_hbr_setup = hdmi_pin_hbr_setup;
+	state.ops.pin_hbr_setup = generic_pin_hbr_setup;
 	if (intel_hsw_common_init(&card, 2, NULL, 0, 4, true))
 		abort();
 	if (id == ADLP)

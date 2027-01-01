@@ -160,7 +160,7 @@ static int intel_modeset_commit_pipes(struct intel_display *display, unsigned in
 	return 0;
 }
 
-static void start(unsigned int policy, bool restored, unsigned long now)
+static void start(int policy, bool restored, unsigned long now)
 {
 	jiffies = now;
 	sink = (struct intel_connector){0};
@@ -234,20 +234,48 @@ static void receiver(void)
 		printf("policy %u: reads %u, repairs %u, additional time off %u ms\n",
 		       p, bus.reads, commits, waits);
 	}
+
+	/* What it does by itself: a later look only after system resume, the port off either way */
+	for (int restored = 0; restored < 2; restored++) {
+		start(INTEL_HDMI_RESUME_AUTO, restored, 100);
+		pulse(354, 1017, 30);
+		look(4, 0, 0);
+		assert(sink.hdmi_scdc_deferred == restored);
+		assert(commits == !restored && waits == (restored ? 0U : 300U));
+		if (restored)
+			look(1040, 0, 1);
+		assert(commits == 1 && waits == 300 && !sink.relink_off_due);
+		enable(false);
+		assert(waits == 300);
+
+		/* a display's own answer to a change of mode is shorter: at once, as ever */
+		start(INTEL_HDMI_RESUME_AUTO, restored, 100);
+		pulse(354, 600, 30);
+		look(4, 0, 0);
+		assert(commits == 1 && !waits && !sink.hdmi_scdc_deferred);
+
+		/* nor is the port kept off for a sink that keeps its half of the link */
+		start(INTEL_HDMI_RESUME_AUTO, restored, 100);
+		pulse(354, 1017, 30);
+		look(4, 1, 0);
+		assert(commits == 1 && !waits && !sink.hdmi_scdc_deferred);
+	}
+	puts("PASS: automatic, after system resume and after a change of mode");
 }
 
 static void limits(void)
 {
 	const unsigned int width[] = {400, 999, 1000, 1020, 3000, 3001};
-	const unsigned int policy[] = {0, 1, 2, 3, 4, UINT_MAX};
+	const int policy[] = {0, 1, 2, 3, 4, INTEL_HDMI_RESUME_AUTO, -2, INT_MIN, INT_MAX};
 
 	for (unsigned int j = 0; j < sizeof(policy) / sizeof(policy[0]); j++)
 		for (unsigned int k = 0; k < sizeof(width) / sizeof(width[0]); k++)
 			for (int pm = 0; pm < 2; pm++)
 				for (int bits = 0; bits <= 3; bits++) {
-					bool eligible = pm && bits == 0 && policy[j] <= 3 &&
-							width[k] >= 1000 && width[k] <= 3000;
-					bool defer = eligible && (policy[j] & 1);
+					bool automatic = policy[j] == INTEL_HDMI_RESUME_AUTO;
+					bool eligible = bits == 0 && width[k] >= 1000 && width[k] <= 3000 &&
+							(automatic || (pm && policy[j] >= 0 && policy[j] <= 3));
+					bool defer = eligible && (automatic ? pm : policy[j] & 1);
 
 					start(policy[j], pm, ULONG_MAX - 350);
 					pulse(3000, width[k], 35);
@@ -257,9 +285,9 @@ static void limits(void)
 					if (defer)
 						look(496, bits, 1);
 					assert(commits == (unsigned int)(bits != 3));
-					assert(waits == (eligible && (policy[j] & 2) ? 300U : 0U));
+					assert(waits == (eligible && (automatic || (policy[j] & 2)) ? 300U : 0U));
 				}
-	puts("288 combinations: pulse length, both TMDS bits, policy and resume");
+	puts("432 combinations: pulse length, both TMDS bits, policy and resume");
 }
 
 static void control(void)
@@ -528,7 +556,7 @@ static void changes(void)
 
 int main(void)
 {
-	assert(hdmi_resume_relink == 0 && scdc_recheck && hpd_hold_ms == 3000);
+	assert(hdmi_resume_relink == INTEL_HDMI_RESUME_AUTO && scdc_recheck && hpd_hold_ms == 3000);
 	assert(hdmi_relink_off_ms == 300 && scdc_settle_ms == 500 && hdmi_change_off_ms == -1);
 	receiver();
 	limits();

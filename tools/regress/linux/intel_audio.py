@@ -82,14 +82,16 @@ def driver(files):
                            ("intel_hsw_common_init", "spec->ops.pin_cvt_fixup = i915_pin_cvt_fixup;")):
         require(expected in functions(intel, name), f"Review changed callback wiring in {name}")
     restore = one(r"^static void (\w+_restore_pin_out)\(", intel)
+    hbr = "snd_hda_hdmi_pin_hbr_setup" if "snd_hda_hdmi_pin_hbr_setup(" in hdmi else "hdmi_pin_hbr_setup"
     return "\n\n".join([
         "static const unsigned int models[] = {" + ", ".join(i for i, _ in ids) + "};",
         re.sub(r"^#include .*$", "", files["hdmi_eld_transport.h"], flags=re.M),
         one(r"^struct hdmi_pcm \{.*?^\};", files["hdmi_local.h"]),
         functions(files["eld.c"], "snd_hdmi_eld_update_pcm_info"),
         one(r"^#define is_hbr_format\(format\) \\\n[^\n]+", hdmi),
-        functions(hdmi, """snd_hda_hdmi_pin_id_to_pin_index hinfo_to_pcm_index hinfo_to_pin_index
-                          cvt_nid_to_cvt_index hdmi_pin_hbr_setup snd_hda_hdmi_setup_stream
+        f"#define generic_pin_hbr_setup {hbr}",
+        functions(hdmi, f"""snd_hda_hdmi_pin_id_to_pin_index hinfo_to_pcm_index hinfo_to_pin_index
+                          cvt_nid_to_cvt_index {hbr} snd_hda_hdmi_setup_stream
                           hdmi_choose_cvt pin_cvt_fixup hdmi_pcm_open_no_pin hdmi_pcm_open
                           hdmi_find_pcm_slot hdmi_attach_hda_pcm hdmi_detach_hda_pcm
                           hdmi_get_pin_cvt_mux hdmi_pcm_setup_pin hdmi_pcm_reset_pin update_eld
@@ -97,7 +99,9 @@ def driver(files):
                           hdmi_pcm_close"""),
         functions(intel, "intel_dev_selected") if "static bool intel_dev_selected(" in intel else "",
         functions(intel, "intel_pin_hbr_setup") if "static int intel_pin_hbr_setup(" in intel else "",
-        functions(intel, "tgl_layout_changes") if "static bool tgl_layout_changes(" in intel else "",
+        *(functions(intel, name) for name in ("intel_pin_checked", "tgl_codec", "tgl_layout_changes",
+                                              "tgl_hold_output", "tgl_pin_hbr_setup", "tgl_let_go")
+          if re.search(rf"^static \w+ {name}\(", intel, re.M)),
         functions(intel, f"{restore} i915_pin_cvt_fixup i915_hsw_prepare i915_hsw_setup_stream "
                          "intel_hsw_common_init"),
     ]) + "\n"

@@ -42,7 +42,7 @@ CUT = (
             'hsw_pcon_dv_infoframes_enabled', 'hsw_pcon_dv_read_infoframe', '=infoframe_type_to_idx',
             'intel_hdmi_infoframe_enable', 'intel_hdmi_infoframes_enabled')),
     (DP, ('intel_dp_hdr_metadata_infoframe_sdp_pack', 'intel_write_dp_sdp', 'intel_dp_pcon_dv_sdp',
-          'intel_dp_pcon_dv_write', '?intel_dp_write_hdr10plus_sdp', '?intel_dp_write_hdr10plus_vsc', '?intel_dp_write_hdr10plus',
+          'intel_dp_pcon_dv_write', '?intel_dp_write_hdr10plus_sdp', '?intel_dp_write_hdr10plus',
           '?intel_dp_fastset_hdr10plus', 'intel_dp_set_infoframes', 'intel_dp_compute_hdr_metadata_infoframe_sdp',
           '?intel_dp_compute_hdr10plus', 'intel_dp_hdr_metadata_infoframe_sdp_unpack',
           'intel_read_dp_hdr_metadata_infoframe_sdp', 'intel_read_dp_vsc_sdp')),
@@ -51,35 +51,37 @@ CUT = (
 
 # (name, file, text, what it becomes)
 MUTANTS = (
-    ('hdr-stays', DP, 'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp, len);\n\tintel_dp_write',
-     'intel_dp_write'),
-    ('hdr-in-the-vendor-slot', DP, 'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp, len);\n\tintel_dp_write',
-     'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_VENDOR, &sdp, len);\n\tintel_dp_write'),
-    ('hdr10plus-in-the-avi-slot', DP, 'HDMI_PACKET_TYPE_GAMUT_METADATA, &sdp, sizeof(sdp));\n}\n\n/*\n * Hades: before',
-     'HDMI_INFOFRAME_TYPE_AVI, &sdp, 32);\n}\n\n/*\n * Hades: before'),
-    ('vsc-stays', DP, 'if (!intel_dp_write_hdr10plus_vsc(encoder, crtc_state))\n\t\tintel_write', 'intel_write'),
-    ('vsc-both-written', DP, 'if (!intel_dp_write_hdr10plus_vsc(encoder, crtc_state))\n\t\tintel_write',
-     'intel_dp_write_hdr10plus_vsc(encoder, crtc_state);\n\t\tintel_write'),
-    ('vsc-not-sent', DP, 'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp, VIDEO_DIP_DATA_SIZE);\n\tintel_dp_write',
-     'intel_dp_write'),
-    ('vsc-in-the-vendor-slot', DP, 'HDMI_INFOFRAME_TYPE_AVI, &sdp, VIDEO_DIP_DATA_SIZE);\n\tintel_dp_write',
-     'HDMI_INFOFRAME_TYPE_VENDOR, &sdp, VIDEO_DIP_DATA_SIZE);\n\tintel_dp_write'),
+    ('hdr10plus-in-the-gmp-slot', DP, 'hsw_write_infoframe(encoder, crtc_state, DP_SDP_VSC, &sdp, sizeof(sdp));',
+     'hsw_write_infoframe(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA, &sdp, 32);'),
+    ('hdr10plus-in-the-avi-slot', DP, 'hsw_write_infoframe(encoder, crtc_state, DP_SDP_VSC, &sdp, sizeof(sdp));',
+     'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp, 32);'),
+    ('hdr10plus-in-the-vendor-slot', DP, 'hsw_write_infoframe(encoder, crtc_state, DP_SDP_VSC, &sdp, sizeof(sdp));',
+     'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_VENDOR, &sdp, 32);'),
+    ('hdr-gives-way', DP, '\tintel_write_dp_sdp(encoder, crtc_state, HDMI_PACKET_TYPE_GAMUT_METADATA);\n\n\t/* Hades: the AVI',
+     '\tif (!intel_hdr10plus_active(crtc_state->infoframes.hdr10plus))\n\t\tintel_write_dp_sdp(encoder, crtc_state, '
+     'HDMI_PACKET_TYPE_GAMUT_METADATA);\n\n\t/* Hades: the AVI'),
+    ('vsc-stays', DP, 'if (!intel_dp_write_hdr10plus(encoder, crtc_state))\n\t\tintel_write', 'intel_write'),
+    ('vsc-both-written', DP, 'if (!intel_dp_write_hdr10plus(encoder, crtc_state))\n\t\tintel_write',
+     'intel_dp_write_hdr10plus(encoder, crtc_state);\n\t\tintel_write'),
+    ('vsc-not-kept', DP, 'hsw_write_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp, VIDEO_DIP_DATA_SIZE);\n\t\tdrm_info',
+     'drm_info'),
+    ('vsc-in-the-vendor-slot', DP, 'HDMI_INFOFRAME_TYPE_AVI, &sdp, VIDEO_DIP_DATA_SIZE);\n\t\tdrm_info',
+     'HDMI_INFOFRAME_TYPE_VENDOR, &sdp, VIDEO_DIP_DATA_SIZE);\n\t\tdrm_info'),
+    ('vsc-kept-without-one', DP, 'if (crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(DP_SDP_VSC)) {\n\t\tif (drm_WARN_ON',
+     'if (1) {\n\t\tif (drm_WARN_ON'),
     ('vsc-data-of-the-hardware', DP, 'intel_de_read(display, reg) | VSC_DIP_SW_HEA_DATA);', 'intel_de_read(display, reg));'),
     ('vsc-data-kept', DP, 'val = (val & ~VSC_SELECT_MASK) | VSC_DIP_HW_DATA_SW_HEA;', 'val |= 0;'),
-    ('vsc-from-version-11', H10, 'return display_ver < 11;', 'return true;'),
-    ('gmp-before-version-11', H10, 'return display_ver < 11;', 'return false;'),
     ('vsc-not-read-from-avi', DP, 'hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp,\n\t\t\t\t   VIDEO_DIP_DATA_SIZE);\n\t}\n\n\tret = intel_dp_vsc',
      '}\n\n\tret = intel_dp_vsc'),
-    ('without-the-vsc-one', DP, '(crtc_state->has_psr || !(crtc_state->infoframes.enable &\n\t\t\t\t      intel_hdmi_infoframe_enable(DP_SDP_VSC)))) {',
-     'crtc_state->has_psr) {'),
-    ('with-psr', DP, '(crtc_state->has_psr || !(crtc_state->infoframes.enable &', '(!(crtc_state->infoframes.enable &'),
+    ('vsc-read-without-one', DP, 'if (!(hsw_infoframes_enabled(encoder, crtc_state) & VIDEO_DIP_ENABLE_AVI_HSW)) {', 'if (0) {'),
+    ('vsc-bit-read-without-one', DP, 'crtc_state->infoframes.enable &= ~intel_hdmi_infoframe_enable(type);\n', '\n'),
+    ('refused-without-the-vsc-one', DP, '\tif (crtc_state->has_psr) {\n\t\tdrm_info_once',
+     '\tif (crtc_state->has_psr || !(crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(DP_SDP_VSC))) {\n\t\tdrm_info_once'),
+    ('with-psr', DP, '\tif (crtc_state->has_psr) {\n\t\tdrm_info_once', '\tif (0) {\n\t\tdrm_info_once'),
     ('payload-one-byte-off', DP, 'drm_hdr10plus_dp_sdp_pack(&crtc_state->infoframes.hdr10plus[4],',
      'drm_hdr10plus_dp_sdp_pack(&crtc_state->infoframes.hdr10plus[3],'),
     ('header-not-sent', DP, 'memcpy(&sdp.sdp_header, hb, sizeof(hb));', '(void)hb;'),
-    ('written-without-it', DP, 'if (intel_hdr10plus_dp_in_vsc_dip(DISPLAY_VER(display)) ||\n\t    !intel_hdr10plus_active(crtc_state->infoframes.hdr10plus))\n\t\treturn false;',
-     'if (intel_hdr10plus_dp_in_vsc_dip(DISPLAY_VER(display)))\n\t\treturn false;'),
-    ('both-written', DP, 'if (!intel_dp_write_hdr10plus(encoder, crtc_state))\n\t\tintel_write',
-     'intel_dp_write_hdr10plus(encoder, crtc_state);\n\t\tintel_write'),
+    ('written-without-it', DP, '\tif (!intel_hdr10plus_active(crtc_state->infoframes.hdr10plus))\n\t\treturn false;\n', ''),
     ('any-fastset-alone', H10, 'return same_rest && intel_hdr10plus_active(old_frame)', 'return intel_hdr10plus_active(old_frame)'),
     ('the-first-one-alone', H10, 'same_rest && intel_hdr10plus_active(old_frame) &&', 'same_rest &&'),
     ('the-last-one-alone', H10, '&& intel_hdr10plus_active(new_frame) &&\n\t       memcmp', '&&\n\t       memcmp'),
@@ -91,12 +93,12 @@ MUTANTS = (
     ('avi-bit-read-back', HDMI, 'return val & ~VIDEO_DIP_ENABLE_AVI_HSW;', 'return val;'),
     ('dolby-read-as-hdr10plus', H10, 'sdp[5] == DRM_HDR10PLUS_VSIF_SIZE &&\n\t       sdp[6] == 0x8b && sdp[7] == 0x84 && sdp[8] == 0x90;',
      'sdp[5] == DRM_HDR10PLUS_VSIF_SIZE;'),
-    ('hdr-not-read-from-avi', DP, 'hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_AVI, &sdp,\n\t\t\t\t   VIDEO_DIP_DATA_SIZE);\n\t}\n\n\tret = intel_dp_hdr',
-     '}\n\n\tret = intel_dp_hdr'),
+    ('vsc-read-as-hdr10plus', H10, 'return sdp[0] == 0x00 && sdp[1] == 0x81 && sdp[4] == 0x01 &&', 'return 1 || sdp[0] == 0x00 && sdp[1] == 0x81 && sdp[4] == 0x01 &&'),
     ('with-the-tunnel', DP, 'if (to_intel_digital_connector_state(conn_state)->dv_lab_standard) {\n\t\tdrm_info_once', 'if (0) {\n\t\tdrm_info_once'),
     ('any-version', DP, 'if (!intel_hdr10plus_version_fits(version, receiver)) {', 'if (0) {'),
     ('no-display-asked', DP, 'connector->hdr10plus_sink ? connector->hdr10plus_sink_version : -1;', '1;'),
-    ('without-hdr', DP, 'if (!(crtc_state->infoframes.enable &\n\t      intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))\n\t\treturn 0;\n\t/*', '/*'),
+    ('without-hdr', DP, 'if (!(crtc_state->infoframes.enable &\n\t      intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))\n\t\treturn 0;\n\tif (crtc',
+     'if (crtc'),
 )
 
 
@@ -108,6 +110,7 @@ def patch(src, names=FILES, made=MADE, what='send HDR10+ over DisplayPort'):
             os.makedirs(os.path.dirname(os.path.join(before, f)), exist_ok=True)
             shutil.copyfile(os.path.join(src, f), os.path.join(before, f))
     wanted, files, parts, left = set(names), 0, 0, []
+    every = (made,) if isinstance(made, str) else made      # (one patch for each: the last ones build on the first)
     for d in DIRS:
         for p in sorted(glob.glob(os.path.join(tree, d, '*.patch'))):
             text = open(p, 'rb').read().decode('utf-8', 'surrogateescape')
@@ -116,7 +119,7 @@ def patch(src, names=FILES, made=MADE, what='send HDR10+ over DisplayPort'):
                      for x in re.split(r'(?m)^(?=--- [^\n]*\n\+\+\+ )', text)[1:]
                      if re.match(r'--- [^\n]*\n\+\+\+ (\S+)', x).group(1).split('/', 1)[-1] in wanted]
             files += bool(found)
-            makes = any('\n+' + made in x for x in found)
+            makes = any('\n+' + m in x for x in found for m in every)
             if makes:
                 left.append(os.path.basename(p))
             for x in found:
@@ -128,10 +131,10 @@ def patch(src, names=FILES, made=MADE, what='send HDR10+ over DisplayPort'):
                         sys.exit('PATCH FAILED %s, %s: %s' % (os.path.basename(p), x.split('\n', 2)[1],
                                                               r.stdout.decode(errors='replace')[:300]))
                 parts += 1
-    if len(left) != 1:
+    if len(left) != len(every):
         sys.exit('PATCH FAILED: %d patches %s: %s' % (len(left), what, left))
     print('patches: %d change the %d files, %d parts applied with -F0; before: without %s'
-          % (files, len(names), parts, left[0]))
+          % (files, len(names), parts, ', '.join(left)))
 
 
 def func(src, name):

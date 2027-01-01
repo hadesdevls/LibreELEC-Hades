@@ -69,7 +69,7 @@ def extract(folder):
           "Resume must be marked at system restore only")
     check("bool resume_outputs;" in types and "bool hdmi_resumed;" in types,
           "Missing resume state")
-    check("module_param(hdmi_resume_relink, uint, 0644);" in ddi and "resume = intel_hdmi_resume_relink(READ_ONCE(hdmi_resume_relink)," in ddi,
+    check("module_param(hdmi_resume_relink, int, 0644);" in ddi and "resume = intel_hdmi_resume_relink(READ_ONCE(hdmi_resume_relink)," in ddi,
           "Unexpected resume parameter")
     detect = fn(hdmi, "intel_hdmi_detect")
     check("WRITE_ONCE(connector->hdmi_resumed, false);" in detect,
@@ -92,7 +92,7 @@ def extract(folder):
     disable = one(fn(ddi, "intel_ddi_post_disable_hdmi"),
                   r"^\t\tWRITE_ONCE\(connector->hdmi_resumed, false\);.*?output_off, true\);.*?"
                   r"^\t\tconnector->output_off_link\.vtotal = [^;]*;")
-    parts = [one(ddi, r"^static unsigned int hdmi_resume_relink;"),
+    parts = [one(ddi, r"^static int hdmi_resume_relink = [^;]*;"),
              one(ddi, r"^static unsigned int hdmi_relink_off_ms = \d+;"),
              one(ddi, r"^static int hdmi_change_off_ms = -?\d+;"),
              one(ddi, r"^static unsigned int scdc_settle_ms = \d+;"),
@@ -119,8 +119,16 @@ def extract(folder):
     return "\n\n".join(parts) + "\n"
 
 
-# The other way (issue #78): what the off time at a change of mode must not be, each caught by a scenario
+# The other way: what a receiver that resets the link soon after a modeset must not get (issue #28, resume-*), and
+# what the off time at a change of mode must not be (issue #78), each caught by a scenario
 MUTANTS = {
+    "resume-as-before": ("link.inc", "hdmi_resume_relink = INTEL_HDMI_RESUME_AUTO", "hdmi_resume_relink = 0"),
+    "resume-only": ("intel_hdmi_scdc_settle.h", "\t\t\t\t  INTEL_HDMI_RESUME_OFF;", "\t\t\t\t  0;"),
+    "resume-looks-later-each-time": ("intel_hdmi_scdc_settle.h",
+                                     "return restored ? INTEL_HDMI_RESUME_RECHECK | INTEL_HDMI_RESUME_OFF :",
+                                     "return true ? INTEL_HDMI_RESUME_RECHECK | INTEL_HDMI_RESUME_OFF :"),
+    "resume-any-drop": ("intel_hdmi_scdc_settle.h", "!answers || !reset || held_ms < 1000 ||", "!answers || !reset ||"),
+    "resume-chosen-for-all": ("intel_hdmi_scdc_settle.h", "if (!restored || policy < 0 ||", "if (policy < 0 ||"),
     "never": ("link.inc", "\tmsleep(off - since);\n", ""),
     "whole-again": ("link.inc", "\tmsleep(off - since);\n", "\tmsleep(off);\n"),
     "any-display": ("intel_hdmi_scdc_settle.h",
@@ -141,10 +149,47 @@ def build(tmp, folder, out, warnings=("-Wall", "-Wextra", "-Werror")):
                     str(HERE / "hdmi_resume_test.c"), "-o", str(out)], check=True)
 
 
+def static_metadata(tmp, folder):
+    hdmi = (folder / "intel_hdmi.c").read_text()
+    ddi = (folder / "intel_ddi.c").read_text()
+    check(ddi.count("encoder->audio_enable = intel_ddi_audio_enable;") == 1,
+          "The DDI must use the tested audio callback")
+    update = fn(ddi, "intel_ddi_update_pipe_hdmi")
+    check(update.index("intel_hdmi_fastset_hdr10plus(") <
+          update.index("intel_hdmi_fastset_infoframes("), "Set the vendor slot first")
+    source = "\n\n".join([fn(hdmi, "intel_hdmi_drm_matches"),
+                           fn(hdmi, "intel_hdmi_sync_drm_infoframe"),
+                           fn(hdmi, "intel_hdmi_fastset_infoframes"),
+                           fn(ddi, "intel_ddi_audio_enable")])
+    binary = tmp / "metadata"
+    cases = (("", ""), ("bytes + 4, expected + 3", "bytes + 3, expected + 3"),
+             ("if (intel_hdmi_drm_matches(", "if (false && intel_hdmi_drm_matches("),
+             ("crtc_state->has_audio &&", "true &&"),
+             ("hsw_read_infoframe(encoder, crtc_state, type, words", "hsw_read_infoframe(encoder, crtc_state, HDMI_INFOFRAME_TYPE_DRM, words"),
+             ("intel_de_read(display, ctl) & hsw_infoframe_enable(type)", "intel_de_read(display, ctl) & VIDEO_DIP_ENABLE_DRM_GLK"))
+    for old, new in cases:
+        if old:
+            check(source.count(old) == 1, f"Missing metadata variant {old}")
+        (tmp / "metadata.inc").write_text(source.replace(old, new) + "\n")
+        subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Werror", "-I", str(tmp),
+                        str(HERE / "hdmi_metadata_test.c"), "-o", str(binary)], check=True)
+        run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+        if not old:
+            check(run.returncode == 0 and run.stdout.strip() ==
+                  "PASS: HDMI static metadata on fastset and audio enable", run.stderr)
+            print(run.stdout.strip())
+        else:
+            check(run.returncode == -6 and "Assertion" in run.stderr and
+                  any(where in run.stderr for where in ("run:", "start_audio:", "hsw_read_infoframe:")),
+                  f"Metadata check did not reject {old}")
+    print("5 changes to static metadata handling caught")
+
+
 def main():
     with tempfile.TemporaryDirectory() as path:
         tmp = Path(path)
         folder = restore(Path(os.environ["RG_TREE"]), Path(sys.argv[1]), tmp)
+        static_metadata(tmp, folder)
         (tmp / "link.inc").write_text(extract(folder))
         binary = tmp / "hdmi"
         build(tmp, folder, binary)
@@ -157,9 +202,10 @@ def main():
             build(tmp, folder, binary, ("-w",))
             run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             path.write_text(text)
-            check(run.returncode < 0 and "Assertion" in run.stderr and "change:" in run.stdout,
-                  f"mutant {name} not caught by the changes of mode")
-        print(f"{len(MUTANTS)} mutants of the off time at a change of mode caught")
+            after = not name.startswith("resume-")  # those of a change of mode come after the rest
+            check(run.returncode < 0 and "Assertion" in run.stderr and ("change:" in run.stdout) == after,
+                  f"mutant {name} not caught where it should be")
+        print(f"{len(MUTANTS)} mutants of a link set up again and of a change of mode caught")
     print("PASS: Intel HDMI resume")
 
 
