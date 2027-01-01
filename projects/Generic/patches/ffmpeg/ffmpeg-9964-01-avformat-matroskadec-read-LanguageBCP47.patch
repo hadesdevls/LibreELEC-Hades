@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 11:10:24 +0000
+Subject: [PATCH 1/3] avformat/matroskadec: read LanguageBCP47
+
+Matroska v4 has a second element for the language of a track,
+LanguageBCP47, with a tag of RFC 5646: "es-419", "pt-BR", "zh-Hant".
+Language has an ISO 639-2 code only, so that the Spanish of Spain and the
+one of Latin America are both "spa" there. The demuxer did not know the
+other element: who plays a file that has both could not tell its tracks
+apart.
+
+The tag is exported whole under a key of its own, "language_bcp47".
+"language" keeps being an ISO 639-2 code, which is what the option to
+select streams by language (-map m:language:spa) and the other muxers
+take. Where a LanguageBCP47 is there, any Language of the track MUST be
+ignored (RFC 9559, section 12): if the two contradict each other,
+"language" is the code of the tag. It stays as the file has it if both say
+the same language, and if ISO 639-2 has no code for the one of the tag
+(Cantonese is "yue", and its Language "chi"), but not if that Language is
+the default value, English, which nobody wrote.
+
+A tag that is not one is ignored with a warning. Nothing changes in a file
+without the element.
+
+The references of the tests with mkv/hdr10tags-both.mkv have the new key:
+its track is "spa" and "es-019".
+
+The name of the key is the one of the series that Marth64 sent to
+ffmpeg-devel in November 2024, which was not merged.
+
+Ref: https://trac.ffmpeg.org/ticket/10291
+---
+ libavformat/avformat.h                        |  2 +
+ libavformat/avlanguage.c                      | 37 ++++++++++++++++
+ libavformat/avlanguage.h                      | 10 +++++
+ libavformat/matroska.h                        |  1 +
+ libavformat/matroskadec.c                     | 44 +++++++++++++++++--
+ .../ref/fate/matroska-reenc-chapter-nofilter  |  4 +-
+ .../fate/matroska-reenc-delete-audio-metadata |  5 ++-
+ tests/ref/fate/matroska-reenc-delete-metadata |  5 ++-
+ ...troska-reenc-delete-metadata-filter-output |  5 ++-
+ .../fate/matroska-reenc-delete-metadata-keep  |  5 ++-
+ ...-reenc-delete-metadata-keep-prefix-nomatch |  5 ++-
+ ...ka-reenc-delete-metadata-keep-stream-video |  5 ++-
+ ...c-delete-metadata-keep-stream-video-suffix |  5 ++-
+ ...a-reenc-delete-metadata-keep-stream-video1 |  5 ++-
+ .../matroska-reenc-delete-metadata-spec-scope |  5 ++-
+ tests/ref/fate/matroska-side-data-pref-codec  |  1 +
+ tests/ref/fate/matroska-side-data-pref-packet |  1 +
+ 17 files changed, 122 insertions(+), 23 deletions(-)
+
+diff --git a/libavformat/avformat.h b/libavformat/avformat.h
+index 664a291..532efe1 100644
+--- a/libavformat/avformat.h
++++ b/libavformat/avformat.h
+@@ -409,6 +409,8 @@ struct AVFrame;
+  language     -- main language in which the work is performed, preferably
+                  in ISO 639-2 format. Multiple languages can be specified by
+                  separating them with commas.
++ language_bcp47 -- the same as a BCP 47 language tag (es-419, zh-Hant), which
++                 can say a region, a script or a variant of the language.
+  lyrics       -- lyrics for the work.
+                  ID3v2 USLT frames: bare "lyrics" has no lang or descriptor;
+                  "lyrics-<lang>" for lang only; "lyrics-<descriptor>-<lang>"
+diff --git a/libavformat/avlanguage.c b/libavformat/avlanguage.c
+index e9dfafe..632eb8c 100644
+--- a/libavformat/avlanguage.c
++++ b/libavformat/avlanguage.c
+@@ -19,6 +19,8 @@
+  */
+ 
+ #include "avlanguage.h"
++#include "libavutil/avstring.h"
++#include "libavutil/error.h"
+ #include "libavutil/macros.h"
+ #include <stdlib.h>
+ #include <stdint.h>
+@@ -777,3 +779,38 @@ const char *ff_convert_lang_to(const char *lang, enum AVLangCodespace target_cod
+ 
+     return NULL;
+ }
++
++static int is_letter(char c)
++{
++    c = av_tolower(c);
++    return c >= 'a' && c <= 'z';
++}
++
++int ff_bcp47_to_iso639(const char *tag, const char **code)
++{
++    char language[4] = "";
++    const char *subtag = tag;
++
++    *code = NULL;
++    for (;;) {
++        int len = 0, letters = 0;
++
++        while (is_letter(subtag[len]) || av_isdigit(subtag[len]))
++            letters += is_letter(subtag[len++]);
++        if (!len || len > 8 || subtag[len] && subtag[len] != '-')
++            return AVERROR_INVALIDDATA;
++        if (subtag == tag) {
++            if (letters < len)
++                return AVERROR_INVALIDDATA;
++            /* the codes of ISO 639 are of 2 and 3 letters */
++            for (int i = 0; len <= 3 && i < len; i++)
++                language[i] = av_tolower(subtag[i]);
++        }
++        if (!subtag[len])
++            break;
++        subtag += len + 1;
++    }
++    *code = ff_convert_lang_to(language, AV_LANG_ISO639_2_BIBL);
++
++    return 0;
++}
+diff --git a/libavformat/avlanguage.h b/libavformat/avlanguage.h
+index 1901e78..07dc62e 100644
+--- a/libavformat/avlanguage.h
++++ b/libavformat/avlanguage.h
+@@ -36,4 +36,14 @@ enum AVLangCodespace {
+  */
+ const char *ff_convert_lang_to(const char *lang, enum AVLangCodespace target_codespace);
+ 
++/**
++ * Find the language of a tag in the form of RFC 5646 (BCP 47) as an ISO 639-2
++ * code, bibliographic: "es-419" is "spa".
++ *
++ * @param[out] code the code; NULL if ISO 639-2 has none for that language, as
++ *                  it is the case of Cantonese ("yue")
++ * @return 0, or AVERROR_INVALIDDATA if the text does not have that form
++ */
++int ff_bcp47_to_iso639(const char *tag, const char **code);
++
+ #endif /* AVFORMAT_AVLANGUAGE_H */
+diff --git a/libavformat/matroska.h b/libavformat/matroska.h
+index c0cb511..31e4471 100644
+--- a/libavformat/matroska.h
++++ b/libavformat/matroska.h
+@@ -94,6 +94,7 @@
+ #define MATROSKA_ID_SEEKPREROLL 0x56BB
+ #define MATROSKA_ID_TRACKNAME  0x536E
+ #define MATROSKA_ID_TRACKLANGUAGE 0x22B59C
++#define MATROSKA_ID_TRACKLANGUAGEBCP47 0x22B59D
+ #define MATROSKA_ID_TRACKFLAGENABLED 0xB9
+ #define MATROSKA_ID_TRACKFLAGDEFAULT 0x88
+ #define MATROSKA_ID_TRACKFLAGFORCED 0x55AA
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 16c6b41..2788c3c 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -60,6 +60,7 @@
+ #include "packet_internal.h"
+ 
+ #include "avformat.h"
++#include "avlanguage.h"
+ #include "avio_internal.h"
+ #include "demux.h"
+ #include "dovi_isom.h"
+@@ -270,6 +271,7 @@ typedef struct MatroskaTrack {
+     char    *codec_id;
+     EbmlBin  codec_priv;
+     char    *language;
++    char    *language_bcp47;
+     double time_scale;
+     uint64_t default_duration;
+     uint64_t flag_default;
+@@ -468,7 +470,7 @@ typedef struct MatroskaDemuxContext {
+ // incomplete type (6.7.2 in C90, 6.9.2 in C99).
+ // Removing the sizes breaks MSVC.
+ static EbmlSyntax ebml_syntax[3], matroska_segment[9], matroska_track_video_color[15], matroska_track_video[19],
+-                  matroska_track[33], matroska_track_encoding[6], matroska_track_encodings[2],
++                  matroska_track[34], matroska_track_encoding[6], matroska_track_encodings[2],
+                   matroska_track_combine_planes[2], matroska_track_operation[2], matroska_block_addition_mapping[5], matroska_tracks[2],
+                   matroska_attachments[2], matroska_chapter_entry[10], matroska_chapter[7], matroska_chapters[2],
+                   matroska_index_entry[3], matroska_index[2], matroska_tag[3], matroska_tags[2], matroska_seekhead[2],
+@@ -636,6 +638,7 @@ static EbmlSyntax matroska_track[] = {
+     { MATROSKA_ID_CODECPRIVATE,          EBML_BIN,   0, 0, offsetof(MatroskaTrack, codec_priv) },
+     { MATROSKA_ID_CODECDELAY,            EBML_UINT,  0, 0, offsetof(MatroskaTrack, codec_delay),  { .u = 0 } },
+     { MATROSKA_ID_TRACKLANGUAGE,         EBML_STR,   0, 0, offsetof(MatroskaTrack, language),     { .s = "eng" } },
++    { MATROSKA_ID_TRACKLANGUAGEBCP47,    EBML_STR,   0, 0, offsetof(MatroskaTrack, language_bcp47) },
+     { MATROSKA_ID_TRACKDEFAULTDURATION,  EBML_UINT,  0, 0, offsetof(MatroskaTrack, default_duration) },
+     { MATROSKA_ID_TRACKTIMECODESCALE,    EBML_FLOAT, 0, 0, offsetof(MatroskaTrack, time_scale),   { .f = 1.0 } },
+     { MATROSKA_ID_TRACKFLAGCOMMENTARY,   EBML_UINT,  0, 0, offsetof(MatroskaTrack, flag_comment), { .u = 0 } },
+@@ -3376,6 +3379,42 @@ static int mkv_parse_subtitle_codec(MatroskaTrack *track, AVStream *st,
+     return 0;
+ }
+ 
++/*
++ * Export the language of a track. A LanguageBCP47 has it whole; Language MUST
++ * be ignored then (RFC 9559, section 12), so that the "language" exported with
++ * it is the code of the same language.
++ */
++static void mkv_export_language(AVFormatContext *s, AVStream *st,
++                                const MatroskaTrack *track)
++{
++    const char *language = track->language;
++    const char *tag      = track->language_bcp47;
++    const char *code, *old;
++
++    if (tag && *tag) {
++        if (ff_bcp47_to_iso639(tag, &code) < 0) {
++            av_log(s, AV_LOG_WARNING, "Ignoring the LanguageBCP47 of track "
++                   "%"PRIu64", which is not a language tag.\n", track->num);
++        } else if (code) {
++            /* as Language has it (fra, fre-ca) where both say the same */
++            if (ff_bcp47_to_iso639(language, &old) < 0 || !old ||
++                strcmp(old, code))
++                language = code;
++            if (strcmp(code, "und"))
++                av_dict_set(&st->metadata, "language_bcp47", tag, 0);
++        } else {
++            /* Language can only have the code of one near to it (chi for yue).
++             * That is never English, its default value. */
++            if (!strcmp(language, "eng"))
++                language = "und";
++            av_dict_set(&st->metadata, "language_bcp47", tag, 0);
++        }
++    }
++
++    if (strcmp(language, "und"))
++        av_dict_set(&st->metadata, "language", language, 0);
++}
++
+ static int matroska_parse_tracks(AVFormatContext *s)
+ {
+     MatroskaDemuxContext *matroska = s->priv_data;
+@@ -3502,8 +3541,7 @@ static int matroska_parse_tracks(AVFormatContext *s)
+                         AV_DICT_DONT_STRDUP_VAL);
+         }
+ 
+-        if (strcmp(track->language, "und"))
+-            av_dict_set(&st->metadata, "language", track->language, 0);
++        mkv_export_language(s, st, track);
+         av_dict_set(&st->metadata, "title", track->name, 0);
+ 
+         if (track->time_scale < 0.01) {
+diff --git a/tests/ref/fate/matroska-reenc-chapter-nofilter b/tests/ref/fate/matroska-reenc-chapter-nofilter
+index c751461..e8e8604 100644
+--- a/tests/ref/fate/matroska-reenc-chapter-nofilter
++++ b/tests/ref/fate/matroska-reenc-chapter-nofilter
+@@ -1,5 +1,5 @@
+-9cb225d7afd5aec09f3b90501f74cc0f *tests/data/fate/matroska-reenc-chapter-nofilter.nut
+-28587 tests/data/fate/matroska-reenc-chapter-nofilter.nut
++24003f4e2500493ca5bf2d10020da71c *tests/data/fate/matroska-reenc-chapter-nofilter.nut
++28610 tests/data/fate/matroska-reenc-chapter-nofilter.nut
+ [CHAPTER]
+ TAG:title=Schloß
+ TAG:NUMBER_OF_FRAMES=test
+diff --git a/tests/ref/fate/matroska-reenc-delete-audio-metadata b/tests/ref/fate/matroska-reenc-delete-audio-metadata
+index 6b1cd0f..84af8dc 100644
+--- a/tests/ref/fate/matroska-reenc-delete-audio-metadata
++++ b/tests/ref/fate/matroska-reenc-delete-audio-metadata
+@@ -1,7 +1,8 @@
+-7d3bba1fefcd3b1e4c8037b372bc7a96 *tests/data/fate/matroska-reenc-delete-audio-metadata.nut
+-28564 tests/data/fate/matroska-reenc-delete-audio-metadata.nut
++77e88a72db4b6d4e2417d9d9d4c60c8b *tests/data/fate/matroska-reenc-delete-audio-metadata.nut
++28587 tests/data/fate/matroska-reenc-delete-audio-metadata.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ [SIDE_DATA]
+ [/SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-reenc-delete-metadata b/tests/ref/fate/matroska-reenc-delete-metadata
+index 7b7196d..b3549fe 100644
+--- a/tests/ref/fate/matroska-reenc-delete-metadata
++++ b/tests/ref/fate/matroska-reenc-delete-metadata
+@@ -1,7 +1,8 @@
+-7d3bba1fefcd3b1e4c8037b372bc7a96 *tests/data/fate/matroska-reenc-delete-metadata.nut
+-28564 tests/data/fate/matroska-reenc-delete-metadata.nut
++77e88a72db4b6d4e2417d9d9d4c60c8b *tests/data/fate/matroska-reenc-delete-metadata.nut
++28587 tests/data/fate/matroska-reenc-delete-metadata.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ [SIDE_DATA]
+ [/SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-reenc-delete-metadata-filter-output b/tests/ref/fate/matroska-reenc-delete-metadata-filter-output
+index 2bcb4a6..619822a 100644
+--- a/tests/ref/fate/matroska-reenc-delete-metadata-filter-output
++++ b/tests/ref/fate/matroska-reenc-delete-metadata-filter-output
+@@ -1,7 +1,8 @@
+-09fe3f3cb1d5d5c474069833bca0d97b *tests/data/fate/matroska-reenc-delete-metadata-filter-output.nut
+-28543 tests/data/fate/matroska-reenc-delete-metadata-filter-output.nut
++a780266efcafb76f3ba7534f3782109c *tests/data/fate/matroska-reenc-delete-metadata-filter-output.nut
++28566 tests/data/fate/matroska-reenc-delete-metadata-filter-output.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ [SIDE_DATA]
+ [/SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-reenc-delete-metadata-keep b/tests/ref/fate/matroska-reenc-delete-metadata-keep
+index 129b639..db89739 100644
+--- a/tests/ref/fate/matroska-reenc-delete-metadata-keep
++++ b/tests/ref/fate/matroska-reenc-delete-metadata-keep
+@@ -1,7 +1,8 @@
+-6796b46d997552df3f92fb51a4e628c9 *tests/data/fate/matroska-reenc-delete-metadata-keep.nut
+-28591 tests/data/fate/matroska-reenc-delete-metadata-keep.nut
++171b82a6998db5247843f98d8a2d0139 *tests/data/fate/matroska-reenc-delete-metadata-keep.nut
++28615 tests/data/fate/matroska-reenc-delete-metadata-keep.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ TAG:NUMBER_OF_BYTES-eng=10802
+ [SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-reenc-delete-metadata-keep-prefix-nomatch b/tests/ref/fate/matroska-reenc-delete-metadata-keep-prefix-nomatch
+index a084e13..b507f5d 100644
+--- a/tests/ref/fate/matroska-reenc-delete-metadata-keep-prefix-nomatch
++++ b/tests/ref/fate/matroska-reenc-delete-metadata-keep-prefix-nomatch
+@@ -1,7 +1,8 @@
+-7d3bba1fefcd3b1e4c8037b372bc7a96 *tests/data/fate/matroska-reenc-delete-metadata-keep-prefix-nomatch.nut
+-28564 tests/data/fate/matroska-reenc-delete-metadata-keep-prefix-nomatch.nut
++77e88a72db4b6d4e2417d9d9d4c60c8b *tests/data/fate/matroska-reenc-delete-metadata-keep-prefix-nomatch.nut
++28587 tests/data/fate/matroska-reenc-delete-metadata-keep-prefix-nomatch.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ [SIDE_DATA]
+ [/SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video b/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video
+index 95bbb34..87c83d3 100644
+--- a/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video
++++ b/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video
+@@ -1,7 +1,8 @@
+-6796b46d997552df3f92fb51a4e628c9 *tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video.nut
+-28591 tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video.nut
++171b82a6998db5247843f98d8a2d0139 *tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video.nut
++28615 tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ TAG:NUMBER_OF_BYTES-eng=10802
+ [SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video-suffix b/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video-suffix
+index a5208fe..3427edc 100644
+--- a/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video-suffix
++++ b/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video-suffix
+@@ -1,7 +1,8 @@
+-6796b46d997552df3f92fb51a4e628c9 *tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video-suffix.nut
+-28591 tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video-suffix.nut
++171b82a6998db5247843f98d8a2d0139 *tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video-suffix.nut
++28615 tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video-suffix.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ TAG:NUMBER_OF_BYTES-eng=10802
+ [SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video1 b/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video1
+index 7e4e596..f0bed66 100644
+--- a/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video1
++++ b/tests/ref/fate/matroska-reenc-delete-metadata-keep-stream-video1
+@@ -1,7 +1,8 @@
+-7d3bba1fefcd3b1e4c8037b372bc7a96 *tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video1.nut
+-28564 tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video1.nut
++77e88a72db4b6d4e2417d9d9d4c60c8b *tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video1.nut
++28587 tests/data/fate/matroska-reenc-delete-metadata-keep-stream-video1.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ [SIDE_DATA]
+ [/SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-reenc-delete-metadata-spec-scope b/tests/ref/fate/matroska-reenc-delete-metadata-spec-scope
+index d5e5d75..a0ad6ac 100644
+--- a/tests/ref/fate/matroska-reenc-delete-metadata-spec-scope
++++ b/tests/ref/fate/matroska-reenc-delete-metadata-spec-scope
+@@ -1,7 +1,8 @@
+-7d3bba1fefcd3b1e4c8037b372bc7a96 *tests/data/fate/matroska-reenc-delete-metadata-spec-scope.nut
+-28564 tests/data/fate/matroska-reenc-delete-metadata-spec-scope.nut
++77e88a72db4b6d4e2417d9d9d4c60c8b *tests/data/fate/matroska-reenc-delete-metadata-spec-scope.nut
++28587 tests/data/fate/matroska-reenc-delete-metadata-spec-scope.nut
+ [STREAM]
+ TAG:encoder=Lavc mpeg2video
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ [SIDE_DATA]
+ [/SIDE_DATA]
+diff --git a/tests/ref/fate/matroska-side-data-pref-codec b/tests/ref/fate/matroska-side-data-pref-codec
+index 2b67c01..32452a1 100644
+--- a/tests/ref/fate/matroska-side-data-pref-codec
++++ b/tests/ref/fate/matroska-side-data-pref-codec
+@@ -311,6 +311,7 @@ DISPOSITION:metadata=0
+ DISPOSITION:dependent=0
+ DISPOSITION:still_image=0
+ DISPOSITION:multilayer=0
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ TAG:BPS-eng=216040
+ TAG:DURATION-eng=00:00:00.400000000
+diff --git a/tests/ref/fate/matroska-side-data-pref-packet b/tests/ref/fate/matroska-side-data-pref-packet
+index b3b9427..4201006 100644
+--- a/tests/ref/fate/matroska-side-data-pref-packet
++++ b/tests/ref/fate/matroska-side-data-pref-packet
+@@ -311,6 +311,7 @@ DISPOSITION:metadata=0
+ DISPOSITION:dependent=0
+ DISPOSITION:still_image=0
+ DISPOSITION:multilayer=0
++TAG:language_bcp47=es-019
+ TAG:language=spa
+ TAG:BPS-eng=216040
+ TAG:DURATION-eng=00:00:00.400000000

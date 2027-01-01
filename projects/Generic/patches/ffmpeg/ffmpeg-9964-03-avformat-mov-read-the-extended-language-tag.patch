@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:23:50 +0000
+Subject: [PATCH 3/3] avformat/mov: read the extended language tag
+
+The media header of a track has its language as three letters of
+ISO 639-2, the same for the Spanish of Spain and the one of Latin America.
+A track can have an extended language tag after it, 'elng', with the tag of
+BCP 47: "es-419", "pt-BR", "zh-Hant". The demuxer passed over it.
+
+It is exported as the LanguageBCP47 of Matroska is: whole, as
+"language_bcp47". It overrides the language of the media header if the two
+are not consistent (ISO/IEC 14496-12, 8.4.6): "language" is then the code
+of the tag, one of terminology as those of the media header are. It stays as
+the file has it if both say the same language, and if ISO 639-2 has no code
+for the one of the tag.
+
+A text that is no tag is ignored with a warning. Nothing changes in a file
+without the box.
+---
+ libavformat/mov.c | 41 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index f5c080f..b96dd98 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -61,6 +61,7 @@
+ #include "libavcodec/mpegaudiodecheader.h"
+ #include "libavcodec/mlp_parse.h"
+ #include "avformat.h"
++#include "avlanguage.h"
+ #include "internal.h"
+ #include "avio_internal.h"
+ #include "demux.h"
+@@ -2062,6 +2063,45 @@ static int mov_read_mdhd(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     return 0;
+ }
+ 
++/*
++ * The language of a track as a tag of BCP 47, which can say its region or its
++ * script. It comes after the media header, and overrides the language there if
++ * the two are not consistent (ISO/IEC 14496-12, 8.4.6).
++ */
++static int mov_read_elng(MOVContext *c, AVIOContext *pb, MOVAtom atom)
++{
++    const AVDictionaryEntry *t;
++    const char *code, *old;
++    char tag[256];
++    AVStream *st;
++
++    if (c->fc->nb_streams < 1 || atom.size <= 4)
++        return 0;
++    st = c->fc->streams[c->fc->nb_streams - 1];
++
++    avio_rb32(pb); /* version and flags */
++    avio_get_str(pb, FFMIN(atom.size - 4, INT_MAX), tag, sizeof(tag));
++    if (!*tag)
++        return 0;
++    if (ff_bcp47_to_iso639(tag, &code) < 0) {
++        av_log(c->fc, AV_LOG_WARNING, "Ignoring the extended language of "
++               "stream %d, which is not a language tag.\n", st->index);
++        return 0;
++    }
++    if (code && !strcmp(code, "und"))
++        return 0;
++    av_dict_set(&st->metadata, "language_bcp47", tag, 0);
++
++    t = av_dict_get(st->metadata, "language", NULL, 0);
++    if (code && (!t || ff_bcp47_to_iso639(t->value, &old) < 0 || !old ||
++                 strcmp(old, code)))
++        /* the media header has the codes of terminology (deu, not ger) */
++        av_dict_set(&st->metadata, "language",
++                    ff_convert_lang_to(code, AV_LANG_ISO639_2_TERM), 0);
++
++    return 0;
++}
++
+ static int mov_read_mvhd(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ {
+     int i;
+@@ -10362,6 +10402,7 @@ static const MOVParseTableEntry mov_default_parse_table[] = {
+ { MKTAG('D','p','x','E'), mov_read_dpxe },
+ { MKTAG('d','r','e','f'), mov_read_dref },
+ { MKTAG('e','d','t','s'), mov_read_default },
++{ MKTAG('e','l','n','g'), mov_read_elng },
+ { MKTAG('e','l','s','t'), mov_read_elst },
+ { MKTAG('e','n','d','a'), mov_read_enda },
+ { MKTAG('f','i','e','l'), mov_read_fiel },

@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:07:29 +0000
+Subject: [PATCH] avformat/mpegts: Add an option to give a picture that stays
+
+A video PES packet has no length and ends where the next one begins, and
+the parser keeps a picture until the next one begins too. In a film that
+is one picture. But a Blu-ray of music can have a single picture for a
+whole track, and a slide show one every few seconds: the picture came out
+when the next one began, or at the end of the clip. A player had no video
+until then and, with it, no menu of the disc.
+
+All the bytes of a picture have arrived by its decoding time (ISO/IEC
+13818-1, 2.4.2). With still_pictures, half a second after that time by the
+clock of its programme, a picture that no other has followed is given: the
+PES packet is closed, and a flag of the packet, internal to libavformat,
+tells the generic code that the frame ends there, so that the parser gives
+what it holds, as at the end of the file. The packet is empty where all of
+the picture had been given before (a PES packet with a length, or a
+picture larger than max_packet_size).
+
+In a film the next picture always begins before that, and the packets are
+the same with the option and without it. It is off by default.
+---
+ libavformat/demux.c    | 12 +++++++
+ libavformat/internal.h |  7 ++++
+ libavformat/mpegts.c   | 72 +++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 90 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/demux.c b/libavformat/demux.c
+index c48628b..af86673 100644
+--- a/libavformat/demux.c
++++ b/libavformat/demux.c
+@@ -1500,6 +1500,14 @@ static int read_frame_internal(AVFormatContext *s, AVPacket *pkt)
+         st  = s->streams[pkt->stream_index];
+         sti = ffstream(st);
+ 
++        const int frame_end = pkt->flags & FF_PKT_FLAG_FRAME_END;
++        pkt->flags &= ~FF_PKT_FLAG_FRAME_END;
++        if (!pkt->size && frame_end && !(sti->need_parsing && sti->parser)) {
++            /* it only says so, and nothing waits */
++            av_packet_unref(pkt);
++            continue;
++        }
++
+         st->event_flags |= AVSTREAM_EVENT_FLAG_NEW_PACKETS;
+ 
+         int new_extradata = !!av_packet_side_data_get(pkt->side_data, pkt->side_data_elems,
+@@ -1593,6 +1601,10 @@ static int read_frame_internal(AVFormatContext *s, AVPacket *pkt)
+         } else if (st->discard < AVDISCARD_ALL) {
+             if ((ret = parse_packet(s, pkt, pkt->stream_index, 0)) < 0)
+                 return ret;
++            /* nothing of this frame comes after the packet: as at the end of
++             * the file, the parser gives what it holds (pkt is empty now) */
++            if (frame_end && (ret = parse_packet(s, pkt, st->index, 1)) < 0)
++                return ret;
+             st->codecpar->sample_rate = sti->avctx->sample_rate;
+             st->codecpar->bit_rate = sti->avctx->bit_rate;
+             ret = av_channel_layout_copy(&st->codecpar->ch_layout, &sti->avctx->ch_layout);
+diff --git a/libavformat/internal.h b/libavformat/internal.h
+index 0af9842..836c7e3 100644
+--- a/libavformat/internal.h
++++ b/libavformat/internal.h
+@@ -39,6 +39,13 @@
+ #    define hex_dump_debug(class, buf, size) do { if (0) av_hex_dump_log(class, AV_LOG_DEBUG, buf, size); } while(0)
+ #endif
+ 
++/**
++ * AVPacket.flags of a packet that a demuxer gives, for the generic code only:
++ * the frame that the packet ends is whole, and does not wait in the parser for
++ * the beginning of the next one. The packet can be empty.
++ */
++#define FF_PKT_FLAG_FRAME_END (1 << 30)
++
+ typedef struct AVCodecTag {
+     enum AVCodecID id;
+     unsigned int tag;
+diff --git a/libavformat/mpegts.c b/libavformat/mpegts.c
+index b3b13dc..f4720fd 100644
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -188,6 +188,7 @@ struct MpegTSContext {
+     int resync_size;
+     int merge_pmt_versions;
+     int max_packet_size;
++    int still_pictures;
+ 
+     int id;
+ 
+@@ -235,6 +236,8 @@ static const AVOption options[] = {
+      {.i64 = 0}, 0, 1, 0 },
+     {"max_packet_size", "maximum size of emitted packet", offsetof(MpegTSContext, max_packet_size), AV_OPT_TYPE_INT,
+      {.i64 = 204800}, TS_PAYLOAD_SIZE, INT_MAX/2, AV_OPT_FLAG_DECODING_PARAM },
++    {"still_pictures", "give a picture once its decoding time is past, when no other has begun", offsetof(MpegTSContext, still_pictures), AV_OPT_TYPE_BOOL,
++     {.i64 = 0}, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
+     { NULL },
+ };
+ 
+@@ -292,6 +295,7 @@ typedef struct PESContext {
+     int extended_stream_id;
+     uint8_t stream_id;
+     int64_t pts, dts;
++    int64_t picture_dts;   /**< decoding time of the last picture begun, until it is given (still_pictures) */
+     int64_t ts_packet_pos; /**< position of first TS packet of this PES packet */
+     uint8_t header[MAX_PES_HEADER_SIZE];
+     AVBufferRef *buffer;
+@@ -1410,6 +1414,8 @@ skip:
+                     }
+                 }
+ 
++                pes->picture_dts = pes->dts;
++
+                 /* we got the full header. We parse it and get the payload */
+                 pes->state = MPEGTS_PAYLOAD;
+                 pes->data_index = 0;
+@@ -1551,6 +1557,62 @@ skip:
+     return 0;
+ }
+ 
++/* how long after its decoding time a picture is given without the next one, 90 kHz */
++#define STILL_PICTURE_DELAY 45000
++
++/**
++ * A picture that stays (a slide, the only picture of a clip of music) is not
++ * followed by another for seconds, or at all. A video PES packet has no length
++ * and ends where the next one begins, so it, and the picture in the parser,
++ * would wait until then, and the player with them. But the bytes of a picture
++ * are all there at its decoding time (ISO/IEC 13818-1, 2.4.2), so that when the
++ * clock of the program is past it the picture is whole.
++ *
++ * @param pcr the clock of the program, 90 kHz
++ * @return < 0 on error; a picture that was given ends the reading (stop_parse)
++ */
++static int give_still_picture(MpegTSContext *ts, int64_t pcr)
++{
++    if (!ts->pkt || ts->stop_parse)
++        return 0;
++
++    for (unsigned i = 0; i < ts->stream->nb_streams; i++) {
++        AVStream   *const st  = ts->stream->streams[i];
++        PESContext *const pes = st->priv_data;
++        int64_t past;
++        int ret;
++
++        if (!pes || pes->st != st || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
++            st->discard >= AVDISCARD_ALL || pes->picture_dts == AV_NOPTS_VALUE ||
++            pes->pcr_pid >= 0 && pes->pcr_pid != ts->current_pid)
++            continue;
++        /* (both wrap at 33 bits) */
++        past = (pcr - pes->picture_dts) & 0x1ffffffffLL;
++        if (past < STILL_PICTURE_DELAY || past >= 1LL << 32)
++            continue;
++        /* a packet with a length ends where it says */
++        if (pes->PES_packet_length && pes->state != MPEGTS_SKIP)
++            continue;
++
++        pes->picture_dts = AV_NOPTS_VALUE;
++        if (pes->state == MPEGTS_PAYLOAD && pes->data_index > 0) {
++            ret = new_pes_packet(pes, ts->pkt);
++            if (ret < 0)
++                return ret;
++        } else {
++            /* all of it was given already: say that it is whole */
++            av_packet_unref(ts->pkt);
++            ts->pkt->size         = 0;
++            ts->pkt->stream_index = st->index;
++        }
++        ts->pkt->flags |= FF_PKT_FLAG_FRAME_END;
++        ts->stop_parse = 1;
++        break;
++    }
++
++    return 0;
++}
++
+ static PESContext *add_pes_stream(MpegTSContext *ts, int pid, int pcr_pid)
+ {
+     MpegTSFilter *tss;
+@@ -1567,6 +1629,7 @@ static PESContext *add_pes_stream(MpegTSContext *ts, int pid, int pcr_pid)
+     pes->state   = MPEGTS_SKIP;
+     pes->pts     = AV_NOPTS_VALUE;
+     pes->dts     = AV_NOPTS_VALUE;
++    pes->picture_dts = AV_NOPTS_VALUE;
+     tss          = mpegts_open_pes_filter(ts, pid, mpegts_push_data, pes);
+     if (!tss) {
+         av_free(pes);
+@@ -3297,8 +3360,14 @@ static int handle_packet(MpegTSContext *ts, const uint8_t *packet, int64_t pos)
+     if (has_adaptation) {
+         int64_t pcr_h;
+         int pcr_l;
+-        if (parse_pcr(&pcr_h, &pcr_l, packet) == 0)
++        if (parse_pcr(&pcr_h, &pcr_l, packet) == 0) {
+             tss->last_pcr = pcr_h * SYSTEM_CLOCK_FREQUENCY_DIVISOR + pcr_l;
++            if (ts->still_pictures) {
++                int ret = give_still_picture(ts, pcr_h);
++                if (ret < 0)
++                    return ret;
++            }
++        }
+         /* skip adaptation field */
+         p += p[0] + 1;
+     }
+@@ -3469,6 +3538,7 @@ static int handle_packets(MpegTSContext *ts, int64_t nb_packets)
+                     PESContext *pes = ts->pids[i]->u.pes_filter.opaque;
+                     av_buffer_unref(&pes->buffer);
+                     pes->data_index = 0;
++                    pes->picture_dts = AV_NOPTS_VALUE;
+                     pes->state = MPEGTS_SKIP; /* skip until pes header */
+                 } else if (ts->pids[i]->type == MPEGTS_SECTION) {
+                     ts->pids[i]->u.section_filter.last_ver = -1;

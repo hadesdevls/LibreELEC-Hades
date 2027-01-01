@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 11:07:25 +0000
+Subject: [PATCH 2/3] avformat/matroskaenc: write LanguageBCP47
+
+The demuxer exports the LanguageBCP47 of a track as "language_bcp47".
+Write it back, along with Language, so that the region or the script of
+the language is not lost when a file is remuxed; without this the tag
+ended up as a SimpleTag of the track, where nobody looks for it.
+
+Any Language is ignored where the element is there, so it is not written
+if "language" was changed to another language: the new one would have no
+effect. WebM does not have the element.
+---
+ libavformat/matroskaenc.c                    | 37 +++++++++++++++++---
+ tests/fate/matroska.mak                      |  6 ++++
+ tests/ref/fate/matroska-language-bcp47       | 28 +++++++++++++++
+ tests/ref/fate/matroska-language-bcp47-stale | 27 ++++++++++++++
+ 4 files changed, 94 insertions(+), 4 deletions(-)
+ create mode 100644 tests/ref/fate/matroska-language-bcp47
+ create mode 100644 tests/ref/fate/matroska-language-bcp47-stale
+
+diff --git a/libavformat/matroskaenc.c b/libavformat/matroskaenc.c
+index a8408da..f6fba42 100644
+--- a/libavformat/matroskaenc.c
++++ b/libavformat/matroskaenc.c
+@@ -1939,6 +1939,36 @@ static void mkv_write_default_duration(mkv_track *track, AVIOContext *pb,
+                                     !!(1000LL * duration.num % duration.den);
+ }
+ 
++/*
++ * Write the language of a track. Where a LanguageBCP47 is written, Language is
++ * ignored (RFC 9559, section 12): a tag left from the input where the language
++ * was changed to another one is not written. That can only be told where the
++ * language of the tag has a code of ISO 639-2.
++ */
++static void mkv_write_track_language(const MatroskaMuxContext *mkv,
++                                     AVIOContext *pb, const AVStream *st)
++{
++    const AVDictionaryEntry *t = av_dict_get(st->metadata, "language", NULL, 0);
++    const AVDictionaryEntry *bcp47 = av_dict_get(st->metadata, "language_bcp47",
++                                                 NULL, 0);
++    const char *language = t && t->value[0] ? t->value : "und";
++    const char *code, *old;
++
++    /* WebM does not have the element */
++    if (IS_WEBM(mkv) || !bcp47 ||
++        ff_bcp47_to_iso639(bcp47->value, &code) < 0)
++        bcp47 = NULL;
++    else if (code && !strcmp(language, "und"))
++        language = code;
++    else if (code && (ff_bcp47_to_iso639(language, &old) < 0 || !old ||
++                      strcmp(old, code)))
++        bcp47 = NULL;
++
++    put_ebml_string(pb, MATROSKA_ID_TRACKLANGUAGE, language);
++    if (bcp47)
++        put_ebml_string(pb, MATROSKA_ID_TRACKLANGUAGEBCP47, bcp47->value);
++}
++
+ static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
+                            AVStream *st, mkv_track *track, AVIOContext *pb,
+                            int is_default)
+@@ -1963,9 +1993,7 @@ static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
+ 
+     if ((tag = av_dict_get(st->metadata, "title", NULL, 0)))
+         put_ebml_string(pb, MATROSKA_ID_TRACKNAME, tag->value);
+-    tag = av_dict_get(st->metadata, "language", NULL, 0);
+-    put_ebml_string(pb, MATROSKA_ID_TRACKLANGUAGE,
+-                    tag && tag->value[0] ? tag->value : "und");
++    mkv_write_track_language(mkv, pb, st);
+ 
+     // The default value for TRACKFLAGDEFAULT is 1, so add element
+     // if we need to clear it.
+@@ -2297,7 +2325,8 @@ static int mkv_check_tag_name(const char *name, uint32_t elementid)
+            av_strcasecmp(name, "encoding_tool") &&
+            av_strcasecmp(name, "duration") &&
+            (elementid != MATROSKA_ID_TAGTARGETS_TRACKUID ||
+-            av_strcasecmp(name, "language")) &&
++            (av_strcasecmp(name, "language") &&
++             av_strcasecmp(name, "language_bcp47"))) &&
+            (elementid != MATROSKA_ID_TAGTARGETS_ATTACHUID ||
+             (av_strcasecmp(name, "filename") &&
+              av_strcasecmp(name, "mimetype")));
+diff --git a/tests/fate/matroska.mak b/tests/fate/matroska.mak
+index f165ce1..136b237 100644
+--- a/tests/fate/matroska.mak
++++ b/tests/fate/matroska.mak
+@@ -335,6 +335,12 @@ fate-matroska-reenc-delete-metadata-spec-scope: CMD = transcode matroska $(TARGE
+ FATE_MATROSKA_FFMPEG_FFPROBE-$(call TRANSCODE, MPEG2VIDEO HEVC, NUT MATROSKA, SCALE_FILTER) += fate-matroska-reenc-delete-metadata-filter-output
+ fate-matroska-reenc-delete-metadata-filter-output: CMD = transcode matroska $(TARGET_SAMPLES)/mkv/hdr10tags-both.mkv nut "-filter_complex '[0:v]scale=iw:ih[v]' -map '[v]' -c:v mpeg2video -bitexact -map_metadata:s:v 0:s:v" "-c copy -t 0.1" "-show_entries stream_tags" "" "" "" null
+ 
++# This tests writing a LanguageBCP47 (es-019) along with Language, and that it
++# is not written where the language is changed to another one
++FATE_MATROSKA_FFMPEG_FFPROBE-$(call REMUX, MATROSKA, HEVC_PARSER) += fate-matroska-language-bcp47 fate-matroska-language-bcp47-stale
++fate-matroska-language-bcp47: CMD = stream_remux matroska $(TARGET_SAMPLES)/mkv/hdr10tags-both.mkv "" matroska "-map 0:0" "" "-c copy" "-show_entries stream_tags=language,language_bcp47"
++fate-matroska-language-bcp47-stale: CMD = stream_remux matroska $(TARGET_SAMPLES)/mkv/hdr10tags-both.mkv "" matroska "-map 0:0 -metadata:s:0 language=por" "" "-c copy" "-show_entries stream_tags=language,language_bcp47"
++
+ # chapter metadata is not filtered on re-encode; NUMBER_OF_FRAMES must survive
+ FATE_MATROSKA_FFMPEG_FFPROBE-$(call TRANSCODE, MPEG2VIDEO HEVC, NUT MATROSKA, SCALE_FILTER) += fate-matroska-reenc-chapter-nofilter
+ fate-matroska-reenc-chapter-nofilter: CMD = transcode matroska $(TARGET_SAMPLES)/mkv/hdr10tags-both.mkv nut "-map 0:v:0 -vf scale=iw:ih -c:v mpeg2video -bitexact -metadata:c:0 NUMBER_OF_FRAMES=test" "-c copy -t 0.1" "-show_entries chapter_tags" "" "" "" null
+diff --git a/tests/ref/fate/matroska-language-bcp47 b/tests/ref/fate/matroska-language-bcp47
+new file mode 100644
+index 0000000..0b1ed89
+--- /dev/null
++++ b/tests/ref/fate/matroska-language-bcp47
+@@ -0,0 +1,28 @@
++0cb818569eb605db23c51a346141dd50 *tests/data/fate/matroska-language-bcp47.matroska
++12271 tests/data/fate/matroska-language-bcp47.matroska
++#extradata 0:      149, 0x740b1ec0
++#tb 0: 1/1000
++#media_type 0: video
++#codec_id 0: hevc
++#dimensions 0: 560x320
++#sar 0: 1/1
++0,        -80,          0,       40,     9779, 0x74e2c188
++0,        -40,        240,       40,      452, 0xfb33e7b2, F=0x0
++0,          0,        120,       40,      132, 0x8e7540e6, F=0x0
++0,         40,         40,       40,       77, 0xd12f2263, F=0x0
++0,         80,         80,       40,       62, 0x15481b12, F=0x0
++0,        120,        160,       40,       56, 0x0465145d, F=0x0
++0,        160,        200,       40,       53, 0xead0133b, F=0x0
++0,        200,        360,       40,       67, 0xfc061fd3, F=0x0
++0,        240,        320,       40,       70, 0x2a962043, F=0x0
++0,        280,        280,       40,       54, 0x8d331923, F=0x0
++[STREAM]
++TAG:language_bcp47=es-019
++TAG:language=spa
++[SIDE_DATA]
++[/SIDE_DATA]
++[SIDE_DATA]
++[/SIDE_DATA]
++[SIDE_DATA]
++[/SIDE_DATA]
++[/STREAM]
+diff --git a/tests/ref/fate/matroska-language-bcp47-stale b/tests/ref/fate/matroska-language-bcp47-stale
+new file mode 100644
+index 0000000..e9272fc
+--- /dev/null
++++ b/tests/ref/fate/matroska-language-bcp47-stale
+@@ -0,0 +1,27 @@
++f8cc225af798ecfe188676567d1ec095 *tests/data/fate/matroska-language-bcp47-stale.matroska
++12261 tests/data/fate/matroska-language-bcp47-stale.matroska
++#extradata 0:      149, 0x740b1ec0
++#tb 0: 1/1000
++#media_type 0: video
++#codec_id 0: hevc
++#dimensions 0: 560x320
++#sar 0: 1/1
++0,        -80,          0,       40,     9779, 0x74e2c188
++0,        -40,        240,       40,      452, 0xfb33e7b2, F=0x0
++0,          0,        120,       40,      132, 0x8e7540e6, F=0x0
++0,         40,         40,       40,       77, 0xd12f2263, F=0x0
++0,         80,         80,       40,       62, 0x15481b12, F=0x0
++0,        120,        160,       40,       56, 0x0465145d, F=0x0
++0,        160,        200,       40,       53, 0xead0133b, F=0x0
++0,        200,        360,       40,       67, 0xfc061fd3, F=0x0
++0,        240,        320,       40,       70, 0x2a962043, F=0x0
++0,        280,        280,       40,       54, 0x8d331923, F=0x0
++[STREAM]
++TAG:language=por
++[SIDE_DATA]
++[/SIDE_DATA]
++[SIDE_DATA]
++[/SIDE_DATA]
++[SIDE_DATA]
++[/SIDE_DATA]
++[/STREAM]
