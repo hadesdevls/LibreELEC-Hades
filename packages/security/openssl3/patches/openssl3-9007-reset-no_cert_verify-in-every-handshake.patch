@@ -1,0 +1,44 @@
+From 03ac1828829ae7f5cc5a382cf91856ec474dd3b0 Mon Sep 17 00:00:00 2001
+From: Areg Gasparyan <a.gasparyan91@gmail.com>
+Date: Fri, 27 Nov 2026 23:03:51 +0400
+Subject: [PATCH] Fix CVE-2026-136763: Reset no_cert_verify in every handshake
+
+tls_process_cke_gost() sets s->statem.no_cert_verify when a client has
+used the key of its certificate for the GOST key exchange, because such
+a client sends no CertificateVerify. The flag was only reset in
+ossl_statem_clear(), so it stayed set for a renegotiation on the same
+connection.
+
+In that second handshake a client could present any certificate the
+server trusts, do the key exchange with an ephemeral key and leave out
+the CertificateVerify. The server went from ClientKeyExchange straight
+to ChangeCipherSpec and accepted the certificate without proof that the
+client holds its private key.
+
+Reset the flag in tls_setup_handshake(), so that every handshake decides
+anew whether a CertificateVerify is needed.
+
+Fixes: CVE-2026-136763
+
+CLA: trivial
+Reviewed-by: Tomas Mraz <tomas@openssl.foundation>
+Reviewed-by: Igor Ustinov <igus@openssl.foundation>
+Merge-date: Tue Dec 29 15:44:06 2026
+Merged-from: https://github.com/openssl/openssl/pull/34059
+(cherry picked from commit 794383e904a8dd5bbbb946ceafd82b7e1513de8e)
+---
+ ssl/statem/statem_lib.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/ssl/statem/statem_lib.c b/ssl/statem/statem_lib.c
+index 16d1666e25a9c..98206ede62b72 100644
+--- a/ssl/statem/statem_lib.c
++++ b/ssl/statem/statem_lib.c
+@@ -150,6 +150,7 @@ int tls_setup_handshake(SSL_CONNECTION *s)
+ 
+     /* Reset any extension flags */
+     memset(s->ext.extflags, 0, sizeof(s->ext.extflags));
++    s->statem.no_cert_verify = 0;
+ 
+     if (ssl_get_min_max_version(s, &ver_min, &ver_max, NULL) != 0) {
+         SSLfatal(s, SSL_AD_PROTOCOL_VERSION, SSL_R_NO_PROTOCOLS_AVAILABLE);

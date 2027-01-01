@@ -1,0 +1,41 @@
+From ca42340135e0269af6a87f9a159734671558a001 Mon Sep 17 00:00:00 2001
+From: Norbert Pocs <norbertp@openssl.org>
+Date: Wed, 23 Dec 2026 11:48:20 +0000
+Subject: [PATCH] test_cipher_reinit(): CCM reinit now succeeds
+
+A CCM reinit with a new key or IV now starts a new message, so the
+update after it succeeds. Expect a failure only with FIPS providers
+that predate this change: before 3.5.11, 3.6, 4.0 before 4.0.5 and
+4.1 before 4.1.2.
+
+Assisted-by: Claude Code:claude-opus-5-6
+Reviewed-by: Billy Bob Brumley <bbb@iki.fi>
+Reviewed-by: Neil Horman <nhorman@openssl.org>
+Merge-date: Tue Dec 29 15:21:55 2026
+Merged-from: https://github.com/openssl/openssl/pull/34664
+---
+ test/evp_libctx_test.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/test/evp_libctx_test.c b/test/evp_libctx_test.c
+index 091a4929afdd3..4a46044f90cb0 100644
+--- a/test/evp_libctx_test.c
++++ b/test/evp_libctx_test.c
+@@ -384,9 +384,15 @@ static int test_cipher_reinit(int test_id)
+     if (!TEST_ptr(cipher = EVP_CIPHER_fetch(libctx, name, NULL)))
+         goto err;
+ 
+-    /* ccm fails on the second update on <4.2.0 - this matches OpenSSL 1_1_1 behaviour */
++    /*
++     * ccm fails on the second update with FIPS providers that do not start a
++     * new message on reinit - this matches OpenSSL 1_1_1 behaviour.
++     * Without a FIPS provider the version checks always match.
++     */
+     ccm = (EVP_CIPHER_get_mode(cipher) == EVP_CIPH_CCM_MODE
+-        && fips_provider_version_match(libctx, "<4.2.0"));
++        && !fips_provider_version_match(libctx, ">=3.5.11 <3.6.0")
++        && !fips_provider_version_match(libctx, ">=4.0.5 <4.1.0")
++        && !fips_provider_version_match(libctx, ">=4.1.2"));
+ 
+     /* siv cannot be called with NULL key as the iv is irrelevant */
+     siv = (EVP_CIPHER_get_mode(cipher) == EVP_CIPH_SIV_MODE);
