@@ -54,10 +54,31 @@
 #           nvidia-legacy-open. And the other way: 15 variants of the code, each caught by a check.
 #   probewait nvidia.ko waits for the probes of its own GPUs, not of every driver of the system (probe_wait_src.py: nv-pci.c
 #           and nv.c). Each rule the other way, the source as NVIDIA has it among them, caught.
+#   vendorend the end of Dolby Vision and of 3D said to the display (vendor_end.py, vendor_end_test.c): the InfoFrames that
+#           nvkms-hdmi.c of the tree, whole, puts in the slots of the head as it goes from one signal to another (Dolby
+#           Vision, half 3D and frame packing to SDR, HDR10, HDR10+, a 4K mode with an HDMI_VIC, ALLM and back), read by a
+#           display that does not take a silence for an end; with the slots apart, and with one for the HDR InfoFrame and
+#           the vendor one. In the open modules and in nvidia-legacy-open. And the other way: 13 variants of the code, the
+#           silence of before among them, each caught by a check.
+#   vadriver nvidia-vaapi-driver, the VA-API of NVIDIA (packages/multimedia/nvidia-vaapi-driver, its recipe and its archive,
+#           the same way), run whole over a card made here that knows which picture each of its surfaces holds
+#           (va_driver.py, va_driver_test.c, va_driver_direct.c): a picture that did not reach its surface is told and
+#           never passed for the one that was there, for each way it can fail; the grain of AV1 on the first pictures;
+#           the surfaces that a small card starts with, how they grow, and that no reference is lost nor written over.
+#           With the address and undefined behaviour sanitizers. And the other way: each rule changed, caught; and
+#           the driver without the patches, which passes an old picture for the one to show.
+#   dpconverter Dolby Vision through an active DisplayPort to HDMI converter (dp_converter.py): the two InfoFrame SDPs that
+#           NVKMS sends, byte for byte against the header that i915 and amdgpu go by (drm_dvbridge_pcon.h, made from the
+#           patches of the kernel as run-linux.sh makes it) and against those of an HDMI head, their slots, and the end
+#           said to the display (dp_converter_test.c, with nvkms-hdmi.c whole); what a mode set or a flip with it is
+#           refused for; what is read of the DPCD (dp_converter_dpcd_test.cpp); the verdict and the identity that
+#           nvidia-drm gives, and why it refuses a commit (dp_converter_drm_test.c); and where each is called. And the
+#           other way: 69 variants of the code, each caught by a check. In the open modules alone.
 # usage: run-nvkms.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype,
-# underscan, cscmatrix and outputlink nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter), and for stereocta
-# REGRESS_INPUTS. Writes only under
+# underscan, cscmatrix, outputlink and vendorend nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter;
+# vadriver only nvidia-vaapi-driver/nvidia-vaapi-driver-<version>.tar.gz), and for stereocta REGRESS_INPUTS, and for vadriver
+# REGRESS_LE_BUILD (the headers of VA-API, NVDEC, EGL and libdrm). Writes only under
 # $REGRESS_WORK/nvkms.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -280,7 +301,7 @@ stage_contenttype() {
 }
 
 # us_call <tree> <ERE of the Dolby Vision test of the head>: "CALL ok" where, in SendVideoInfoFrame() of
-# nvkms-hdmi.c, the scan information is set to underscanned from nvHadesAviUnderscanned() of that test and of
+# nvkms-hdmi.c, or in the ConstructVideoInfoFrame() that it calls before it sends anything, the scan information is set to underscanned from nvHadesAviUnderscanned() of that test and of
 # nvkms_hades_avi_underscan(), before NVKMS builds the AVI InfoFrame; and nvidia-modeset-linux.c has the parameter
 # hades_avi_underscan, false by default, and that function returns it. Else "CALL no: " and what is missing.
 us_call() {
@@ -293,9 +314,15 @@ def read(path):
     except OSError:
         return ''
 # the function, from its definition to the brace that closes it at the start of a line, with its blanks made one
-m = re.search(r'^static void SendVideoInfoFrame\(.*?^\}', read(tree + '/src/nvidia-modeset/src/nvkms-hdmi.c'),
-              re.S | re.M)
-body = ' '.join(m.group(0).split()) if m else ''
+hdmi = read(tree + '/src/nvidia-modeset/src/nvkms-hdmi.c')
+def func(kind, name):
+    m = re.search(r'^static ' + kind + ' ' + name + r'\([^;{]*\)\s*\{.*?^\}', hdmi, re.S | re.M)
+    return ' '.join(m.group(0).split()) if m else ''
+send = func('void', 'SendVideoInfoFrame')
+# (nvidia-open-kernel-modules-9098: the InfoFrame is built apart, for a head and for a converter)
+apart = func('NvBool', 'ConstructVideoInfoFrame')
+calls = send.find('if (!ConstructVideoInfoFrame(pDispEvo, head, ')
+body = apart if send and apart and 0 <= calls < send.find('->SendHdmiInfoFrame(') else send
 lin = ' '.join(read(tree + '/kernel-open/nvidia-modeset/nvidia-modeset-linux.c').split())
 build = body.find('NvTiming_ConstructVideoInfoframe(')
 call = re.search(r'if \(nvHadesAviUnderscanned\( ?' + dv + r' ?, ?nvkms_hades_avi_underscan\(\) ?\)\) ?\{ ?'
@@ -600,6 +627,9 @@ miss = []
 if not re.search(r'if \(\(flags->source != NvKmsModeSourceEdid\) && \(overrides & '
                  r'NVKMS_MODE_VALIDATION_ALLOW_NON_EDID_MODES\) == 0 && !flags->hades48Hz(?: && !isDPFailSafeMode)?\) \{', v):
     miss.append('ValidateModeTimings() does not let it through')
+# (nvidia-open-kernel-modules-9098: behind a DisplayPort to HDMI converter as on an HDMI head)
+c = c.replace('if (nvDpyIsHdmiEvo(pDpyEvo) || (nvHadesDpyConverterRoute(pDpyEvo) != NV_HADES_DP_CONVERTER_NONE)) {',
+              'if (nvDpyIsHdmiEvo(pDpyEvo)) {')
 place = c.find('pTiming = HadesEdidTimingOf48Hz(pDpyEvo, &modeTimings); if (pTiming != NULL) { flags.hades48Hz = TRUE; '
                'if (nvDpyIsHdmiEvo(pDpyEvo)) { NVT_TIMING timing = *pTiming; '
                'NvTiming_ConstructVideoInfoframeCtrl(&timing, &infoFrameCtrl); infoFrameCtrl.video_format_id = 0; } }')
@@ -730,9 +760,10 @@ stage_cscmatrix() {
   cm_one packages/graphics/nvidia-legacy-open nvidia-legacy-open cscmatrix.legacy
 }
 
-# ol_one <package> <its sources' name> <item>: output_link.py on the tree with the patches, and on its mutants
-ol_one() {
-  local P=$1 PKG=$2 it=$3 L T n names total=0 caught=0 missed=
+# py_one <package> <its sources' name> <item> <script> <what its line of totals starts with> <mutants at least>: the script
+# (check <tree> [<mutant>], mutants <tree>) on the tree with the patches, and on its mutants
+py_one() {
+  local P=$1 PKG=$2 it=$3 script=$4 lead=$5 least=$6 L T n names total=0 caught=0 missed=
   T=$NV/all-$it
   L=$RG_W/logs/tree-$it.log
   if ! rg_log "$L" nvtree "$T" '^$'; then
@@ -742,17 +773,17 @@ ol_one() {
   fi
   echo "$(grep -a '^NVTREE' "$L")"
   L=$RG_W/logs/$it.log
-  rg_log "$L" $RG_PY "$HERE/output_link.py" check "$T"
-  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] && grep -a -q '^output link of .*: [1-9][0-9]* checks, 0 failed$' "$L"; then
-    rg_item $it PASSED "$(grep -a -m1 '^output link of' "$L")"
+  rg_log "$L" $RG_PY "$HERE/$script" check "$T"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] && grep -a -q "^$lead of .*: [1-9][0-9]* checks, 0 failed\$" "$L"; then
+    rg_item $it PASSED "$(grep -a -m1 "^$lead of" "$L")"
   else
     rg_item $it FAILED "exit $(rg_exit "$L"); $(grep -a '^FAILED' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
   fi
-  names=$($RG_PY "$HERE/output_link.py" mutants "$T") || names=
+  names=$($RG_PY "$HERE/$script" mutants "$T") || names=
   for n in $names; do
     total=$((total + 1))
     L=$RG_W/logs/$it-$n.log
-    rg_log "$L" $RG_PY "$HERE/output_link.py" check "$T" "$n"
+    rg_log "$L" $RG_PY "$HERE/$script" check "$T" "$n"
     if [ "$(rg_exit "$L")" = 1 ] && [ "$(rg_san "$L")" = 0 ] && grep -a -q '^FAILED ' "$L" &&
        ! grep -a -q -E '^FAILED (not built|no verdict)' "$L"; then
       caught=$((caught + 1))
@@ -760,7 +791,7 @@ ol_one() {
       missed="$missed $n"
     fi
   done
-  if [ "$total" -ge 15 ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge "$least" ] && [ "$caught" = "$total" ]; then
     rg_item $it.mutants PASSED "$caught of $total mutants caught by a check: $(echo $names)"
   else
     rg_item $it.mutants FAILED "caught $caught of $total; not caught:${missed:- none}"
@@ -768,8 +799,12 @@ ol_one() {
   rg_rm "$T"
 }
 stage_outputlink() {
-  ol_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules outputlink
-  ol_one packages/graphics/nvidia-legacy-open nvidia-legacy-open outputlink.legacy
+  py_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules outputlink output_link.py "output link" 15
+  py_one packages/graphics/nvidia-legacy-open nvidia-legacy-open outputlink.legacy output_link.py "output link" 15
+}
+stage_vendorend() {
+  py_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules vendorend vendor_end.py "vendor end" 13
+  py_one packages/graphics/nvidia-legacy-open nvidia-legacy-open vendorend.legacy vendor_end.py "vendor end" 13
 }
 
 # (3.0) the wait for the probes, in the open modules alone (driver 580 has none)
@@ -809,4 +844,47 @@ stage_probewait() {
   rg_rm "$T"
 }
 
-rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix outputlink probewait" "$@"
+stage_vadriver() {
+  local P=packages/multimedia/nvidia-vaapi-driver PKG=nvidia-vaapi-driver T=$RG_W/vadriver x
+  rg_fresh "$T"; mkdir -p "$T/inc"
+  local s=${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include
+  for x in va ffnvcodec EGL KHR libdrm; do
+    [ -d "$s/$x" ] && ln -sT "$s/$x" "$T/inc/$x" || { rg_item vadriver NOT-RUN "no $s/$x"; return; }
+  done
+  export HADES_VA_INC=$T/inc HADES_VA_OBJ=$T/obj
+  if ! nvtree "$T/nv" '^$' > "$T/log" 2>&1; then rg_item vadriver FAILED "$(tail -n 1 "$T/log")"; return; fi
+  cat "$T/log"
+  if $RG_PY "$HERE/va_driver.py" check "$T/nv" > "$T/check.log" 2>&1; then
+    rg_item vadriver PASSED "$(tail -n 1 "$T/check.log")"
+  else
+    grep '^FAILED\|rror' "$T/check.log" | head -n 20; rg_item vadriver FAILED "$(tail -n 1 "$T/check.log")"; return
+  fi
+  if $RG_PY "$HERE/va_driver.py" mutants "$T/nv" > "$T/mutants.log" 2>&1; then
+    rg_item vadriver.mutants PASSED "$(tail -n 1 "$T/mutants.log")"
+  else
+    grep -i 'not ' "$T/mutants.log" | head -n 20; rg_item vadriver.mutants FAILED "$(tail -n 1 "$T/mutants.log")"
+  fi
+  # the driver as it is published
+  if nvtree "$T/old" . > "$T/old.log" 2>&1 && $RG_PY "$HERE/va_driver.py" before "$T/old" > "$T/before.log" 2>&1; then
+    rg_item vadriver.without PASSED "without the patches: $(head -n 2 "$T/before.log" | tr '\n' ';') $(tail -n 2 "$T/before.log" | head -n 1)"
+  else
+    rg_item vadriver.without FAILED "$(tail -n 1 "$T/old.log"): $(tail -n 3 "$T/before.log" 2> /dev/null | tr '\n' ';')"
+  fi
+  rg_rm "$T"
+}
+
+stage_dpconverter() {
+  local T=$RG_W/le-dpconverter L=$RG_W/logs/dpconverter-header.log
+  export DRM_PCON_H=$RG_W/dpconverter/drm_dvbridge_pcon.h
+  rg_fresh "${DRM_PCON_H%/*}"
+  if ! rg_le_tree "$T" packages/linux projects/Generic/patches/linux ||
+     ! rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/../linux/pcon_policy.py" header-common "$DRM_PCON_H"; then
+    rg_item dpconverter FAILED "no common header: $(rg_last "$L")"
+    rg_item dpconverter.mutants FAILED "no common header"
+    return 1
+  fi
+  rg_rm "$T"
+  py_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules dpconverter dp_converter.py "dp converter" 69
+}
+
+rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix outputlink probewait vendorend vadriver dpconverter" "$@"

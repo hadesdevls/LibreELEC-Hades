@@ -15,17 +15,21 @@
 #   intelhdmi  Check HDMI audio setup and pin encoding on a simulated codec (linux-9894, 9895 and 9903).
 #           Exercise the display driver's HPD, SCDC and
 #           port timing on a system resume, a normal mode change and an input change (linux-9902), and how long
-#           the port is off at a change of mode through an AV receiver, and at every other one (linux-9908), with 8
-#           mutants of that.
-#   converterlayout  the sound of a Tiger Lake port through a converter to HDMI (linux-9845): the steps of issues 56 and 76
+#           the port is off at a change of mode through an AV receiver, and at every other one (linux-9908), with 13
+#           mutants of the two.
+#   converterlayout  the sound of a port of Tiger Lake's display through a converter to HDMI (linux-9845): the steps of issues 56, 76 and 94
 #                 on a model of the display that stops for good when the layout changes while it sends, what is left
-#                 as it was, the display turned off and on when it stopped all the same, and 27 variants that the test catches
+#                 as it was, the pin of a port that is stopped, the display turned off and on when it stopped all the
+#                 same, and 42 variants that the test catches
 #   hdmiclock  the pixel clock and the audio clock of HDMI on amdgpu (linux-9850 to 9852): the functions of the driver
 #           that make them (hdmi_clock.py), with every patch of the recipe and without those three, on every mode of
 #           CTA-861 and HDMI at its two rates, in each encoding and depth that TMDS carries: none further from the exact
 #           clock than before, the whole rates to the unit, and DisplayPort as it was but for 90 MHz. And the other way:
 #           each mutant of hdmi_clock.py, caught by a check. `hdmi_clock.py <source> table` writes the clock of each mode
 #           before and now, and vblank_rate.py (not a stage) reads on a PC the rate that its output really has.
+#   steammachine  the HDMI-CEC (linux-9990) and the light bar (linux-9992) of the Steam Machine: both drivers and the
+#                 kernel's CEC notifier on made-up ports, DMI and controller (steam_machine.py, steam_machine_test.c), and
+#                 18 variants of them that must be caught; and the options of the kernel that build them
 #   displaycodec  the codec of the display that does not answer an Intel controller (linux-9843) and the link at the
 #           shutdown of a virtual machine (linux-9844): the functions of the patched intel.c, compiled with a model of
 #           the controller, its links and a codec that comes back after the power, the link, D3 or nothing
@@ -43,11 +47,12 @@
 #           DVBRIDGE_DV_CONVERTER_ID and the capabilities of the DPCD that they carry (linux-9887: what is kept of the
 #           downstream ports for what the receiver capabilities declare), the refusals through a converter and the
 #           InfoFrame SDP. And the other way: each mutant of MUTANTS_COMMON in pcon_policy.py, caught by a check.
-#   pconid  the capabilities of the DPCD in the identity of a converter (linux-9887) on i915 and amdgpu: the three files
-#           of the drivers that give them, unpacked from the archive of the recipe with what every patch of the recipe
+#   pconid  what i915 and amdgpu do by themselves with a converter: the capabilities of the DPCD in its identity
+#           (linux-9887), Low-Latency through it (linux-9912) and the list of converters, each with its own graphics
+#           (linux-9913): the five files of the drivers that do it, unpacked from the archive of the recipe with what every patch of the recipe
 #           changes in them (in the order of scripts/unpack, with -F0), and the rules of pcon_id_src.py on them: where
 #           each driver gives the bytes that its detect read before the identity is packed, and where amdgpu keeps them,
-#           cleared first. And the other way: each mutant of pcon_id_src.py made in them, caught by a rule.
+#           cleared first; the connectors that have Low-Latency, its two InfoFrames, and the VSC SDP and MSA of amdgpu. And the other way: each mutant of pcon_id_src.py made in them, caught by a rule.
 #   lspconls  Dolby Vision through the level-shifter mode of the LSPCON of the board, an MCDP2800, on i915 (linux-9834,
 #           9835): the five files of i915 that it changes, unpacked from the archive of the recipe with what every
 #           patch of the recipe changes in them (in the order of scripts/unpack, with -F0), and the rules of
@@ -68,12 +73,24 @@
 #           dphdr) and run over registers that are an array (dp_hdr10plus.py, dp_hdr10plus_test.c), on eight display
 #           versions. Without HDR10+: every read and write of a register, for each configuration and from each to each
 #           other, is the one of the same source without the patch that sends it (found by its content). With it: the
-#           bytes of each slot, that the vendor slot is never written, what stops for the metadata of the next scene
+#           bytes of each slot, that the HDR packet stays in the slot that DisplayPort sends, that the vendor slot is
+#           never written, what stops for the metadata of the next scene
 #           (their packet alone), the way back to HDR10 and to the tunnel, the read back that the driver's check of the
 #           state compares, and what is refused. And the other way: each mutant of dp_hdr10plus.py caught by a check.
-#   dvunread  Dolby Vision tried on a display whose Dolby block is of a version above 2, on i915 and amdgpu (linux-9869):
+#   hdmihdrslot  the slot of the HDR metadata over HDMI on i915 and xe (hdmi_hdr_slot, linux-9907): the functions that
+#           choose it, compute, write, change and read back the InfoFrames of an HDMI port, cut out of the sources of the
+#           recipe (unpacked and patched as for dphdr) and run over registers that are an array (hdmi_hdr_slot.py,
+#           hdmi_hdr_slot_test.c), on eight display versions, five displays and five modes. With the choice as it comes:
+#           every read and write of a register, for each configuration and for its changes, is the one of the same source
+#           without that patch (found by its content). With it: the metadata in the slot that was asked for and in no
+#           other, the vendor one only where HDR10+, 3D, its end and the HDMI VIC do not need it, the mode said once, the
+#           slot kept for as long as the mode and HDR are, the start and the end of HDR, the read back, and what the file
+#           hades_output tells of it (issue #98's owner reads it in the diagnostics). And the other
+#           way: each mutant of hdmi_hdr_slot.py caught by a check.
+#   dvunread  Dolby Vision tried on a display whose Dolby block is of a version above 2, on i915 and amdgpu (linux-9869),
+#           and its Standard form on one whose block says Low-Latency only (linux-9909):
 #           the EDID rule of drm_dvbridge.h on 200000 EDIDs made of known data blocks (dv_unread_test.c), with the same
-#           answers as the recipe without that patch (found by its content) for everything that is not the trial, and
+#           answers as the recipe without those patches (found by their content) for everything that is no trial, and
 #           which display is tried; and the rules of dv_unread.py on the sources of the two drivers: the property is off
 #           and only where the tunnel goes, what it is refused with, who drops it, and that nothing but the rule of the
 #           display reads it. And the other way: each mutant of dv_unread.py caught by a check.
@@ -98,17 +115,27 @@
 #           give a device that is not sealed new firmware (NVMe, SCSI, ATA);
 #           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
 #           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
-#   cscmatrix  the RGB to limited range YCbCr matrices of i915 (linux-9940, 9853) and of 12-bit output on amdgpu
-#           (linux-9854): the tables in the patched sources, decoded as each display engine holds them and set against
-#           the exact matrices of BT.709 and BT.2020 over the RGB cube (csc_matrix.py): a grey neutral at every level,
-#           black, white and grey on their codes, the worst colour within a bound; and where amdgpu takes the matrix of
-#           12 bits. And the other way: each mutant of csc_matrix.py (the tables as they were, the choice undone),
-#           caught by a rule.
+#   cscmatrix  the RGB to limited range YCbCr matrices of i915 (linux-9940, 9853) and of amdgpu (linux-9854): the
+#           tables in the patched sources, decoded as each display engine holds them and set against the exact matrices of
+#           BT.709, BT.2020 and BT.601 over the RGB cube (csc_matrix.py): a grey neutral at every level, black, white and
+#           grey on their codes (on amdgpu at 8, 10 and 12 bits, with any dither), the worst colour within a bound; and
+#           what the table of amdgpu rests on: nothing sets the denormalisation, and the framebuffer comes in with zero
+#           expansion. And the other way: each mutant of csc_matrix.py, the tables as they were among them, caught by a rule.
 #   outputline  hades_output, the line of debugfs that says what a CRTC of i915, xe or amdgpu sends now (linux-9855 to
 #           9857): the functions of both drivers that make it, run on outputs whose packets are written here byte by byte
 #           (output_line.py, output_line_test.c): SDR, HDR10, HLG, HDR10+, the Dolby Vision tunnels, over HDMI, DVI,
 #           DisplayPort and a converter; packets that are off or of another display; every lock given back; and 26
 #           variants that the test catches
+#   vendorend  the end of Dolby Vision and of 3D said to the display on amdgpu (linux-9910 of default/): what fills the
+#           vendor packet of a stream, cut out of the driver (amd_vendor_end.py, amd_vendor_end_test.c), through the commits
+#           and the flips that go from one signal to another, with a display that takes no silence for an end: the Dolby
+#           InfoFrame without its signal bit or the HDMI one without a format, until an HDMI VIC, ALLM or another signal
+#           needs the slot, never to a display that was in neither; and 16 variants that the test catches
+#   joinroc  the channel that MediaTek's MT7921, MT7922 and MT7925 keep for a join (linux-9911 of default/): the functions of
+#           both drivers (join_roc.py, join_roc_test.c) over a firmware of the test, in the order in which mac80211 calls
+#           them: without a password the station is authorized before the join is complete, with one after its handshake; a
+#           join refused, asked for twice, over its time, or with the channel in the hands of another; and 8 variants that
+#           the test catches in both
 #   raidrules  the disks of a SATA controller of AMD in RAID mode (hades_raid_rules.h, made by linux-9875 and 9876): the
 #           header, which only the patches make, built on the host with a test (raid_rules_test.c) that gives it disks: which
 #           are certainly a disk on their own (a GPT whole twice, the second copy in the last sector of the disk, nothing of
@@ -118,7 +145,7 @@
 #           such a controller still takes, none of which writes. And the other way: one mutant for each check marked
 #           "raid-check:" in the header, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, converterlayout, hdmiclock, pconid, lspconls, dphdr, dphdr10plus, dvunread, cscmatrix, outputline and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, steammachine, converterlayout, hdmiclock, pconid, lspconls, dphdr, dphdr10plus, hdmihdrslot, dvunread, cscmatrix, outputline, vendorend and dcetunnel; pconpolicy,
 # pconcommon, sealrules and raidrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -166,7 +193,7 @@ kernel_archive() {
       tar -xf "$tb" --strip-components=1 -C "$subset/source" --wildcards \
           '*/drivers/gpu/drm/amd/display/*' '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' \
           '*/sound/hda/codecs/hdmi/'{hdmi.c,intelhdmi.c,eld.c,hdmi_local.h} '*/sound/hda/controllers/intel.c' \
-          '*/drivers/gpu/drm/i915/display/intel_'{atomic,audio,ddi,dp,hdmi,lspcon,color,display_driver}.c \
+          '*/drivers/gpu/drm/i915/display/intel_'{atomic,audio,ddi,dp,hdmi,lspcon,color,display_driver,display_debugfs}.c \
           '*/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c' \
           '*/drivers/gpu/drm/i915/display/intel_display_types.h' '*/drivers/gpu/drm/drm_edid.c' \
           '*/drivers/gpu/drm/i915/display/intel_display_regs.h' '*/drivers/video/hdmi.c' &&
@@ -196,18 +223,35 @@ stage_displaycodec() {
   fi
 }
 
+stage_steammachine() {
+  local T=$RG_W/le-steammachine S=$RG_W/steammachine L=$RG_W/logs/steammachine.log tb
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux projects/Generic/linux ||
+    { rg_item steammachine FAILED "no kernel recipe"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item steammachine FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/media/cec/platform/cros-ec/cros-ec-cec.c' \
+    '*/drivers/media/cec/core/cec-notifier.c' || { rg_item steammachine FAILED "unpack $tb"; return 1; }
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/steam_machine.py" "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_last "$L")" = 'PASS: HDMI-CEC and light bar of the Steam Machine' ] &&
+     [ "$(rg_san "$L")" = 0 ] && ! grep -aq '^FAIL' "$L" && [ "$(grep -ac ': caught by [1-9]' "$L")" = 18 ]; then
+    rg_item steammachine PASSED "$(grep -a '^the drivers: ' "$L" | cut -d' ' -f3) checks of the CEC and the light bar, 18 variants caught"
+  else
+    rg_item steammachine FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
+  fi
+}
+
 stage_converterlayout() {
   local T=$RG_W/le-converterlayout S=$RG_W/converterlayout L=$RG_W/logs/converterlayout.log tb
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item converterlayout FAILED "no kernel recipe"; return 1; }
   tb=$(kernel_archive "$T") || { rg_item converterlayout FAILED "$tb"; return 1; }
   rg_fresh "$S"
   tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/sound/hda/codecs/hdmi/'{hdmi,intelhdmi}.c \
-    '*/drivers/gpu/drm/i915/display/intel_audio.c' ||
+    '*/drivers/gpu/drm/i915/display/intel_'{audio,ddi}.c ||
     { rg_item converterlayout FAILED "unpack $tb"; return 1; }
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/converter_layout.py" "$S"
   if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] &&
-     [ "$(rg_last "$L")" = 'PASS: the sound of a Tiger Lake port through a converter, 27 variants caught' ]; then
-    rg_item converterlayout PASSED "the sound of a Tiger Lake port through a converter to HDMI"
+     [ "$(rg_last "$L")" = "PASS: the sound of a port of Tiger Lake's display through a converter, 42 variants caught" ]; then
+    rg_item converterlayout PASSED "the sound of a port of Tiger Lake's display through a converter to HDMI"
   else
     rg_item converterlayout FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
   fi
@@ -246,10 +290,13 @@ stage_intelhdmi() {
   L=$RG_W/logs/intelresume.log
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/hdmi_resume.py" "$S"
   if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_last "$L")" = 'PASS: Intel HDMI resume' ] &&
-     grep -qx '288 combinations: pulse length, both TMDS bits, policy and resume' "$L" &&
+     grep -qx '432 combinations: pulse length, both TMDS bits, policy and resume' "$L" &&
      grep -qx 'PASS: retries, caps, independent links and cleanup' "$L" &&
      grep -qx 'PASS: the off time at a change of mode' "$L" &&
-     grep -qx '8 mutants of the off time at a change of mode caught' "$L" &&
+     grep -qx 'PASS: automatic, after system resume and after a change of mode' "$L" &&
+     grep -qx '13 mutants of a link set up again and of a change of mode caught' "$L" &&
+     grep -qx 'PASS: HDMI static metadata on fastset and audio enable' "$L" &&
+     grep -qx '5 changes to static metadata handling caught' "$L" &&
      [ "$(grep -c '^policy [0-3]: reads [12], repairs 1, additional time off [0-9]* ms$' "$L")" = 4 ] &&
      ! grep -aq '^FAIL' "$L"; then
     rg_item intelresume PASSED "Intel HDMI hotplug and repair after system resume"
@@ -453,7 +500,8 @@ stage_pconid() {
   set -f
   tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_dp.c' \
     '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c' \
-    '*/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c'
+    '*/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c' \
+    '*/drivers/gpu/drm/i915/display/intel_atomic.c' '*/drivers/gpu/drm/amd/display/dc/core/dc_resource.c'
   x=$?
   set +f
   [ $x = 0 ] || { rg_item pconid FAILED "unpack $tb"; return 1; }
@@ -485,7 +533,7 @@ stage_pconid() {
       echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 13 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 30 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
     rg_item pconid.mutants PASSED "$caught of $total mutants caught by a rule: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item pconid.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
@@ -635,10 +683,61 @@ stage_dphdr10plus() {
       echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 33 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 34 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
     rg_item dphdr10plus.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item dphdr10plus.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$S"
+}
+
+stage_hdmihdrslot() {
+  local T=$RG_W/le-hdmihdrslot S=$RG_W/src-hdmihdrslot L tb x n total=0 made=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item hdmihdrslot FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item hdmihdrslot FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  # (the patterns are for tar, not for the shell; the headers of Hades are made by the patches)
+  set -f
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_hdmi.c' '*/drivers/gpu/drm/i915/display/intel_ddi.c' \
+    '*/drivers/gpu/drm/i915/display/intel_display_regs.h' '*/drivers/gpu/drm/i915/display/intel_display_debugfs.c' \
+    '*/drivers/video/hdmi.c' '*/include/linux/hdmi.h'
+  x=$?
+  set +f
+  [ $x = 0 ] || { rg_item hdmihdrslot FAILED "unpack $tb"; return 1; }
+  L=$RG_W/logs/hdmihdrslot.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/hdmi_hdr_slot.py" patch "$S"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/hdmihdrslot-check.log && rg_log "$L" $RG_PY "$HERE/hdmi_hdr_slot.py" check "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] && ! grep -aq '^FAILED' "$L" &&
+     grep -aq '^as it comes: the same [1-9][0-9]* reads and writes of registers as before$' "$L" &&
+     grep -aq '^hdmi hdr slot: [1-9][0-9]* checks, 0 failed$' "$L"; then
+    rg_item hdmihdrslot PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/hdmihdrslot.log"); $(grep -a -m1 '^as it comes' "$L"); $(grep -a -m1 '^hdmi hdr slot:' "$L")"
+  else
+    rg_item hdmihdrslot FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|NOT BUILT)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant made, built, and caught by a check (status 1 with a FAILED line)
+  L=$RG_W/logs/hdmihdrslot-mutants.log
+  : > "$L"
+  local names
+  names=$(mutation_list $RG_PY "$HERE/hdmi_hdr_slot.py" mutants) || rg_fail "hdmihdrslot list"
+  local dir
+  dir=$(mktemp -d "$RG_W/tmp/hdmihdrslot.XXXXXXXX") || rg_fail "hdmihdrslot directory"
+  control_batch hdmi_hdr_slot "$dir/tests" $names || rg_fail "hdmihdrslot queue"
+  for n in $names; do
+    total=$((total + 1))
+    x=$(cat "$dir/tests/$n/exit") || rg_fail "no status for $n"
+    [ "$x" != 2 ] && made=$((made + 1))
+    if control_failed "$dir/tests/$n" "hdmi hdr slot"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$dir/tests/$n/log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
+    fi
+  done
+  if [ "$total" -ge 26 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+    rg_item hdmihdrslot.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item hdmihdrslot.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
   fi
   rg_rm "$T" "$S"
 }
@@ -687,7 +786,7 @@ stage_dvunread() {
       echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 28 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 32 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
     rg_item dvunread.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item dvunread.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
@@ -811,7 +910,8 @@ stage_dcetunnel() {
   ( cd "$D/new" && find . -type f -print0 | sort -z | xargs -0 sha256sum -- ) > "$D/after.sha256" &&
     cmp -s "$D/before.sha256" "$D/after.sha256" || rg_fail "DCE reference changed"
   sha256sum "$D/after.sha256" >> "$RG_W/logs/dcetunnel-build.log"
-  if [ "$total" -ge 115 ] && [ "$caught" = "$total" ]; then
+  # (115 until Vega and Vega M offered the tunnel by themselves: two mutations stopped changing anything, mutate.py)
+  if [ "$total" -ge 114 ] && [ "$caught" = "$total" ]; then
     rg_item dcetunnel.mutants PASSED "$caught of $total mutations caught"
   else
     rg_item dcetunnel.mutants FAILED "$caught of $total mutations caught; not caught:${missed:- none}"
@@ -877,8 +977,7 @@ stage_cscmatrix() {
   # (the patterns are for tar, not for the shell)
   set -f
   tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_color.c' \
-    '*/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c' '*/drivers/gpu/drm/amd/display/dc/hwss/hw_sequencer.h' \
-    '*/drivers/gpu/drm/amd/display/dc/hwss/dcn20/dcn20_hwseq.c'
+    '*/drivers/gpu/drm/amd/display/dc/*.c'
   x=$?
   set +f
   [ $x = 0 ] || { rg_item cscmatrix FAILED "unpack $tb"; return 1; }
@@ -906,7 +1005,7 @@ stage_cscmatrix() {
       echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$RG_W/tmp/cscmatrix.log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 9 ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 12 ] && [ "$caught" = "$total" ]; then
     rg_item cscmatrix.mutants PASSED "$caught of $total mutants caught by a rule: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item cscmatrix.mutants FAILED "caught $caught of $total; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
@@ -958,6 +1057,64 @@ stage_outputline() {
   rg_rm "$T" "$S" "$RG_W/tmp/outputline.log"
 }
 
+# The code of a driver cut out of the source of the recipe with its patches, in a test of the host: <stage> <script> <what
+# its last line starts with> <mutants at least> <files of the kernel>...
+driver_code() {
+  local stage=$1 script=$HERE/$2 word=$3 least=$4 T=$RG_W/le-$1 S=$RG_W/src-$1 L tb x n names total=0 caught=0 missed=
+  shift 4
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item "$stage" FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item "$stage" FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  # (the patterns are for tar, not for the shell)
+  set -f
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards "$@"
+  x=$?
+  set +f
+  [ $x = 0 ] || { rg_item "$stage" FAILED "unpack $tb"; return 1; }
+  L=$RG_W/logs/$stage.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$script" patch "$S"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/$stage-check.log && rg_log "$L" $RG_PY "$script" check "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] && grep -a -q "^$word: [1-9][0-9]* checks, 0 failed\$" "$L"; then
+    rg_item "$stage" PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/$stage.log"); $(grep -a -m1 "^$word:" "$L")"
+  else
+    rg_item "$stage" FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant made, built, and caught by a check (status 1 with a FAILED line, and nothing of a sanitizer)
+  names=$(mutation_list $RG_PY "$script" mutants) || rg_fail "$stage list"
+  L=$RG_W/logs/$stage-mutants.log
+  : > "$L"
+  for n in $names; do
+    total=$((total + 1))
+    $RG_PY "$script" check "$S" "$n" > "$RG_W/tmp/$stage.log" 2>&1
+    x=$?
+    if [ $x = 1 ] && [ "$(rg_san "$RG_W/tmp/$stage.log")" = 0 ] && grep -a -q '^FAILED ' "$RG_W/tmp/$stage.log" &&
+       ! grep -a -q -E '^FAILED (not built|no verdict)' "$RG_W/tmp/$stage.log"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$RG_W/tmp/$stage.log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$RG_W/tmp/$stage.log")" >> "$L"
+    fi
+  done
+  if [ "$total" -ge "$least" ] && [ "$caught" = "$total" ]; then
+    rg_item "$stage.mutants" PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item "$stage.mutants" FAILED "caught $caught of $total; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$S" "$RG_W/tmp/$stage.log"
+}
+
+stage_vendorend() {
+  # (the headers of drm_dvbridge are made by patches)
+  driver_code vendorend amd_vendor_end.py 'vendor end' 16 '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm*.c' \
+    '*/drivers/gpu/drm/amd/display/modules/info_packet/info_packet.c' '*/drivers/video/hdmi.c' '*/include/linux/hdmi.h'
+}
+
+# (3.1) the channel that MediaTek's drivers keep for a join
+stage_joinroc() {
+  driver_code joinroc join_roc.py 'join roc' 8 '*/drivers/net/wireless/mediatek/mt76/mt7921/main.c' '*/drivers/net/wireless/mediatek/mt76/mt7925/main.c'
+}
+
 
 # (3.0) the rules of the disks of a controller in RAID mode, as those of the seal
 stage_raidrules() {
@@ -999,4 +1156,4 @@ stage_raidrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi displaycodec converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus dvunread cscmatrix outputline dcetunnel sealrules raidrules" "$@"
+rg_main "dcnhdr10plus intelhdmi displaycodec steammachine converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus hdmihdrslot dvunread cscmatrix outputline vendorend joinroc dcetunnel sealrules raidrules" "$@"
