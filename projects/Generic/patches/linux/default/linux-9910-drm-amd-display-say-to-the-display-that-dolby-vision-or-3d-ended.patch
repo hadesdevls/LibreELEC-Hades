@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 02:03:20 +0000
+Subject: [PATCH] drm/amd/display: say to the display that Dolby Vision or 3D
+ ended
+
+The end of Dolby Vision was a silence: the Dolby vendor InfoFrame stopped
+coming, and the display was left to conclude the rest. Some do not. An LG
+CX stayed in Dolby Vision, with a black picture, after the video stopped
+(CroqueMr's CB1, issue 598, on another GPU). The HDMI transmitter of
+Amlogic leaves nothing to conclude: with SDR it sends the same InfoFrame
+without its signal bit to a sink with a Dolby block of version 2.
+
+3D already ended in words (an HDMI vendor InfoFrame without a video format,
+as the DRM helpers send with every 2D mode), but only in the stream that
+came next: a second change of mode, or the ALLM update of a flip, took it
+away.
+
+The stream after the Dolby Vision tunnel now has the Dolby InfoFrame with
+its signal bit off, and the one after 3D, or after the HDMI 1.4b signal of
+Dolby Vision, the HDMI one without a format. Both go on from stream to
+stream until the slot is needed: an HDMI VIC, ALLM, another tunnel or 3D.
+HDR over the tunnel, which has no vendor InfoFrame, keeps the Dolby one. A
+sink that was sent neither Dolby Vision nor 3D sees what it saw before, and
+the Dolby one goes only to the sink that was in Dolby Vision.
+
+The signal bit now tells the InfoFrame of the tunnel from the one of its
+end, also where the driver asks whether a stream is the tunnel. The kernel
+log says once that the end is being told.
+
+Not through a DisplayPort to HDMI converter, which makes the InfoFrames of
+its output by itself.
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c |   6 +
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 132 ++++++++++++++----
+ .../display/amdgpu_dm/amdgpu_dm_dvbridge.h    |   5 +
+ .../display/amdgpu_dm/amdgpu_dm_freesync.c    |   2 +
+ .../amdgpu_dm/tests/amdgpu_dm_freesync_test.c |  28 +++-
+ 5 files changed, 146 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index a6cf017..f1919a9 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -4246,8 +4246,14 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 		 */
+ 		if (amdgpu_dm_stereo_vsif_changed(dm_old_crtc_state->stream, acrtc_state->stream)) {
+ 			const struct dc_info_packet *vsp = &acrtc_state->stream->vsp_infopacket;
++			/* Hades: some sinks do not leave Dolby Vision or 3D by a silence */
++			const char *ended = amdgpu_dm_signal_ended_name(dm_old_crtc_state->stream,
++									acrtc_state->stream);
+ 
+ 			bundle->stream_update.vsp_infopacket = &acrtc_state->stream->vsp_infopacket;
++			if (ended)
++				drm_info(dev, "[CRTC:%d:%s] the display is told that %s ended\n",
++					 pcrtc->base.id, pcrtc->name, ended);
+ 			/* the only record of what the sink is told: hb2 is the payload length */
+ 			if (vsp->valid)
+ 				drm_dbg_kms(dev,
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index eabf023..763d814 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -2287,15 +2287,27 @@ static int amdgpu_dm_dvbridge_infopacket(const u8 *buf, ssize_t len,
+ 	return 0;
+ }
+ 
++/*
++ * Hades: the vendor packet of the stream is a Dolby VSIF of ours. Its signal bit tells the one of
++ * the tunnel from the one that says that Dolby Vision ended (amdgpu_dm_say_signal_ended()).
++ */
++static bool amdgpu_dm_dolby_vsif(const struct dc_stream_state *stream, bool signal)
++{
++	return stream && stream->vsp_infopacket.valid &&
++	       stream->vsp_infopacket.hb0 == HDMI_INFOFRAME_TYPE_VENDOR &&
++	       stream->vsp_infopacket.hb2 == HDMI_DOLBY_VENDOR_INFOFRAME_SIZE &&
++	       stream->vsp_infopacket.sb[1] == 0x46 &&
++	       stream->vsp_infopacket.sb[2] == 0xd0 &&
++	       stream->vsp_infopacket.sb[3] == 0x00 &&
++	       !!(stream->vsp_infopacket.sb[4] & 0x02) == signal;
++}
++
+ /* Hades: the vendor packet of the stream is the Dolby VSIF of the tunnel */
+ static bool amdgpu_dm_dvbridge_stream_dolby(const struct dc_stream_state *stream)
+ {
+ 	return stream && stream->vsp_infopacket.valid &&
+ 	       stream->vsp_infopacket.hb0 == HDMI_INFOFRAME_TYPE_VENDOR &&
+-	       ((stream->vsp_infopacket.hb2 == HDMI_DOLBY_VENDOR_INFOFRAME_SIZE &&
+-		 stream->vsp_infopacket.sb[1] == 0x46 &&
+-		 stream->vsp_infopacket.sb[2] == 0xd0 &&
+-		 stream->vsp_infopacket.sb[3] == 0x00) ||
++	       (amdgpu_dm_dolby_vsif(stream, true) ||
+ 		/* Hades: ... or its HDMI 1.4b one, of a length no HDMI vendor InfoFrame has */
+ 		(stream->vsp_infopacket.hb2 == HDMI_DOLBY_HDMI14B_INFOFRAME_SIZE &&
+ 		 stream->vsp_infopacket.sb[1] == 0x03 &&
+@@ -2459,9 +2471,11 @@ int amdgpu_dm_dvbridge_fill_stream(struct drm_connector *connector,
+ 		 * Hades: ... nor the vendor InfoFrame that create_stream_for_sink() made for the
+ 		 * mode (the HDMI VIC of 4K at 24, 25 and 30 Hz, or the 2D one after a 3D mode): the
+ 		 * AVI InfoFrame has the CTA VIC, and the slot is free, as i915 leaves it
+-		 * (intel_hdmi_compute_hdmi_infoframe())
++		 * (intel_hdmi_compute_hdmi_infoframe()). The Dolby one that says that Dolby Vision
++		 * ended stays: it names no mode.
+ 		 */
+-		memset(&stream->vsp_infopacket, 0, sizeof(stream->vsp_infopacket));
++		if (!amdgpu_dm_dolby_vsif(stream, false))
++			memset(&stream->vsp_infopacket, 0, sizeof(stream->vsp_infopacket));
+ 	}
+ 
+ 	stream->timing.vic = vic;
+@@ -3950,29 +3964,101 @@ static int amdgpu_dm_hdmi_video_format(const struct dc_stream_state *stream)
+ 	return p->sb[4] >> 5;
+ }
+ 
+-/* The vendor InfoFrame of the stream names a 3D layout, or says that there is none any more. */
++/*
++ * Hades: the vendor InfoFrame of the stream says that a signal ended: Dolby Vision, or 3D (and
++ * Dolby Vision with the HDMI 1.4b signal). amdgpu_dm_say_signal_ended() put it there.
++ */
++static bool amdgpu_dm_signal_ended(const struct dc_stream_state *stream)
++{
++	return amdgpu_dm_dolby_vsif(stream, false) ||
++	       amdgpu_dm_hdmi_video_format(stream) == AMDGPU_DM_HDMI_VIDEO_FORMAT_NONE;
++}
++
++/*
++ * The vendor InfoFrame of the stream names a 3D layout, or says that there is none any more
++ * (Hades: nor Dolby Vision).
++ */
+ static bool amdgpu_dm_stereo_vsif_present(const struct dc_stream_state *stream)
+ {
+-	int format = amdgpu_dm_hdmi_video_format(stream);
++	return amdgpu_dm_hdmi_video_format(stream) == AMDGPU_DM_HDMI_VIDEO_FORMAT_3D ||
++	       amdgpu_dm_signal_ended(stream);
++}
+ 
+-	return format == AMDGPU_DM_HDMI_VIDEO_FORMAT_3D ||
+-	       format == AMDGPU_DM_HDMI_VIDEO_FORMAT_NONE;
++/*
++ * Hades: say that Dolby Vision or 3D ended.
++ *
++ * A stream that follows one of Dolby Vision or 3D, and that has no vendor InfoFrame of its own
++ * (an HDMI VIC), says so in one: some sinks do not leave Dolby Vision or 3D when the InfoFrame
++ * just stops coming. For 3D that is why the DRM helpers send an HDMI vendor InfoFrame without a
++ * video format with every 2D mode (drm_hdmi_vendor_infoframe_from_display_mode()). For Dolby
++ * Vision, an LG CX stayed in it, black, once the video stopped (CroqueMr's CB1, issue 598, on
++ * another GPU), and the HDMI transmitter of Amlogic sends the Dolby VSIF without its signal bit
++ * with SDR to every sink with a Dolby block of version 2 (hdmitx_set_vsif_pkt()).
++ *
++ * What the old stream said goes on from stream to stream, until one has a vendor InfoFrame of its
++ * own, or ALLM takes the slot (amdgpu_dm_vendor_slot_next()). A sink that was sent neither gets
++ * none; the Dolby one, only the same sink.
++ */
++static void amdgpu_dm_say_signal_ended(struct dc_stream_state *stream,
++				       const struct dc_stream_state *old_stream)
++{
++	struct hdmi_dolby_vendor_infoframe dv;
++	u8 buf[HDMI_INFOFRAME_SIZE(DOLBY_VENDOR)];
++
++	if (!old_stream || stream->vsp_infopacket.valid)
++		return;
++	if (amdgpu_dm_dolby_vsif(old_stream, true) || amdgpu_dm_dolby_vsif(old_stream, false)) {
++		if (stream->sink != old_stream->sink)
++			return;
++		hdmi_dolby_vendor_infoframe_init(&dv);
++		if (hdmi_dolby_vendor_infoframe_pack(&dv, buf, sizeof(buf)) == sizeof(buf))
++			amdgpu_dm_dvbridge_infopacket(buf, sizeof(buf), &stream->vsp_infopacket);
++		return;
++	}
++	if (amdgpu_dm_dvbridge_stream_dolby(old_stream) || /* its HDMI 1.4b form */
++	    amdgpu_dm_hdmi_video_format(old_stream) == AMDGPU_DM_HDMI_VIDEO_FORMAT_3D ||
++	    amdgpu_dm_signal_ended(old_stream))
++		amdgpu_dm_stereo_vsif(0, &stream->vsp_infopacket);
+ }
+ 
+ /*
+  * Hades: the vendor slot of the stream holds what this driver put there for a signal of its own,
+  * which mod_build_hf_vsif_infopacket() cannot build again from the timing: the Dolby VSIF of the
+- * tunnel or its HDMI 1.4b form, the slot that HDR over the tunnel leaves free (byte_tunnel), the
+- * HDMI vendor InfoFrame of a 3D layout packed in a 2D frame, or the one without a layout that
+- * follows a 3D mode (create_stream_for_sink()). The ALLM update of Linux 7.4
++ * tunnel or its HDMI 1.4b form, the slot that HDR over the tunnel leaves free (byte_tunnel), or
++ * the HDMI vendor InfoFrame of a 3D layout packed in a 2D frame. The ALLM update of Linux 7.4
+  * (amdgpu_dm_update_freesync_state_on_stream()) leaves such a slot as it is.
+  */
+ bool amdgpu_dm_vendor_slot_is_hades(const struct dc_stream_state *stream)
+ {
+-	return amdgpu_dm_dvbridge_stream_active(stream) || amdgpu_dm_stereo_vsif_present(stream);
++	return amdgpu_dm_dvbridge_stream_active(stream) ||
++	       amdgpu_dm_hdmi_video_format(stream) == AMDGPU_DM_HDMI_VIDEO_FORMAT_3D;
+ }
+ EXPORT_IF_KUNIT(amdgpu_dm_vendor_slot_is_hades);
+ 
++/*
++ * Hades: any other slot takes what that update built, @next: ALLM, or the HDMI VIC of the timing.
++ * Where it built nothing, the InfoFrame that says that Dolby Vision or 3D ended stays
++ * (amdgpu_dm_say_signal_ended()).
++ */
++void amdgpu_dm_vendor_slot_next(const struct dc_stream_state *stream, struct dc_info_packet *next)
++{
++	if (!next->valid && amdgpu_dm_signal_ended(stream))
++		*next = stream->vsp_infopacket;
++}
++EXPORT_IF_KUNIT(amdgpu_dm_vendor_slot_next);
++
++/*
++ * Hades, for the log where amdgpu_dm_stereo_vsif_changed(): the signal whose end the new stream
++ * says, or NULL. The next streams say it with the same InfoFrame, which is no change.
++ */
++const char *amdgpu_dm_signal_ended_name(const struct dc_stream_state *old_stream,
++					const struct dc_stream_state *new_stream)
++{
++	if (!amdgpu_dm_signal_ended(new_stream))
++		return NULL;
++	return amdgpu_dm_dvbridge_stream_dolby(old_stream) ? "Dolby Vision" : "3D";
++}
++
+ /*
+  * The commit replaced the stream of a CRTC, and the vendor InfoFrame of the new stream does
+  * not say about 3D what the one of the old stream said.
+@@ -4050,6 +4136,10 @@ EXPORT_IF_KUNIT(amdgpu_dm_hdr_packet_name);
+ /* For the log: what the vendor InfoFrame of a stream says about 3D. */
+ const char *amdgpu_dm_stereo_vsif_name(const struct dc_stream_state *stream)
+ {
++	/* Hades */
++	if (amdgpu_dm_dolby_vsif(stream, false))
++		return "none, and no Dolby Vision";
++
+ 	switch (amdgpu_dm_hdmi_video_format(stream)) {
+ 	case AMDGPU_DM_HDMI_VIDEO_FORMAT_NONE:
+ 		return "explicit 2D";
+@@ -4245,17 +4335,9 @@ create_stream_for_sink(struct drm_connector *connector,
+ 		if (stereo && amdgpu_dm_stereo_vsif(stereo, &stream->vsp_infopacket))
+ 			drm_warn_once(dev, "Failed to set up the 3D vendor infoframe on connector %s\n",
+ 				      connector->name);
+-		/*
+-		 * The 2D mode that follows a 3D one says so, in a vendor InfoFrame without
+-		 * a 3D layout, unless it has one of its own (an HDMI VIC): some sinks do not
+-		 * leave 3D when the frame just stops coming, which is why the DRM helpers
+-		 * send this frame with every 2D mode
+-		 * (drm_hdmi_vendor_infoframe_from_display_mode()). Here it lasts as long as
+-		 * this stream does.
+-		 */
+-		if (!stereo && !stream->vsp_infopacket.valid &&
+-		    amdgpu_dm_hdmi_video_format(old_stream) == AMDGPU_DM_HDMI_VIDEO_FORMAT_3D)
+-			amdgpu_dm_stereo_vsif(0, &stream->vsp_infopacket);
++		/* the mode that follows a 3D one (Hades: or Dolby Vision) says so */
++		if (!stereo)
++			amdgpu_dm_say_signal_ended(stream, old_stream);
+ 	}
+ 
+ 	if (stream->signal == SIGNAL_TYPE_DISPLAY_PORT ||
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge.h
+index 1455ed0..3c21acd 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge.h
+@@ -100,6 +100,11 @@ void amdgpu_dm_dvbridge_set_up_whole(struct amdgpu_display_manager *dm,
+ /* HDMI 3D, built in the same file: the commit side sends a vendor InfoFrame that changed. */
+ /* Hades: the vendor slot of the stream holds a Dolby Vision or 3D packet of this driver */
+ bool amdgpu_dm_vendor_slot_is_hades(const struct dc_stream_state *stream);
++/* Hades: ... and what any other slot holds after that update */
++void amdgpu_dm_vendor_slot_next(const struct dc_stream_state *stream, struct dc_info_packet *next);
++/* Hades, for the log of a change: the signal (Dolby Vision, 3D) whose end the new stream says */
++const char *amdgpu_dm_signal_ended_name(const struct dc_stream_state *old_stream,
++					const struct dc_stream_state *new_stream);
+ 
+ bool amdgpu_dm_stereo_vsif_changed(const struct dc_stream_state *old_stream,
+ 				   const struct dc_stream_state *new_stream);
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
+index 916981e..c5966ef 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
+@@ -328,6 +328,8 @@ void amdgpu_dm_update_freesync_state_on_stream(
+ 		bool allm_changed;
+ 
+ 		mod_build_hf_vsif_infopacket(new_stream, &vsp_infopacket, allm, allm);
++		/* Hades: an end of Dolby Vision or 3D is said until there is something else */
++		amdgpu_dm_vendor_slot_next(new_stream, &vsp_infopacket);
+ 
+ 		allm_changed = memcmp(&new_stream->vsp_infopacket, &vsp_infopacket,
+ 				      sizeof(vsp_infopacket)) != 0;
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/tests/amdgpu_dm_freesync_test.c b/drivers/gpu/drm/amd/display/amdgpu_dm/tests/amdgpu_dm_freesync_test.c
+index 472845a..3e68737 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/tests/amdgpu_dm_freesync_test.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/tests/amdgpu_dm_freesync_test.c
+@@ -533,8 +533,9 @@ static void dm_test_update_freesync_state_packet_changed(struct kunit *test)
+ /*
+  * Hades: the ALLM update of Linux 7.4 rebuilds the vendor packet of an HDMI stream from its timing
+  * at every flip. A packet that this driver built for a signal of its own stays: the Dolby VSIF of
+- * the tunnel, its HDMI 1.4b form, the 3D layout and the 2D one after it. Another one is rebuilt
+- * as upstream does (here: from a timing without an HDMI VIC or 3D, to no packet).
++ * the tunnel, its HDMI 1.4b form and the 3D layout; and, while the timing asks for none, the one
++ * that says that Dolby Vision or 3D ended. Another one is rebuilt as upstream does (here: from a
++ * timing without an HDMI VIC or 3D, to no packet).
+  */
+ static void dm_test_hades_vendor_slot_case(struct kunit *test, bool valid, u8 hb2, u8 oui0, u8 oui1,
+ 					   u8 oui2, u8 pb4, u8 pb5, bool byte_tunnel, u8 hdmi_vic,
+@@ -610,6 +611,26 @@ static void dm_test_hades_vendor_slot_2d_after_3d(struct kunit *test)
+ 	dm_test_hades_vendor_slot_case(test, true, 5, 0x03, 0x0c, 0x00, 0x00, 0x00, false, 0, true);
+ }
+ 
++/* Hades: ... and gives the slot to a mode with an HDMI VIC */
++static void dm_test_hades_vendor_slot_2d_after_3d_hdmi_vic(struct kunit *test)
++{
++	dm_test_hades_vendor_slot_case(test, true, 5, 0x03, 0x0c, 0x00, 0x00, 0x00, false, 1, false);
++}
++
++/* Hades: the mode after Dolby Vision says that there is no Dolby Vision any more (no signal bit) */
++static void dm_test_hades_vendor_slot_after_dolby(struct kunit *test)
++{
++	dm_test_hades_vendor_slot_case(test, true, HDMI_DOLBY_VENDOR_INFOFRAME_SIZE, 0x46, 0xd0,
++				       0x00, 0x00, 0x00, false, 0, true);
++}
++
++/* Hades: ... and gives the slot to a mode with an HDMI VIC */
++static void dm_test_hades_vendor_slot_after_dolby_hdmi_vic(struct kunit *test)
++{
++	dm_test_hades_vendor_slot_case(test, true, HDMI_DOLBY_VENDOR_INFOFRAME_SIZE, 0x46, 0xd0,
++				       0x00, 0x00, 0x00, false, 1, false);
++}
++
+ /* Control: an HDMI VIC packet that the timing does not ask for is rebuilt, as upstream does */
+ static void dm_test_hades_vendor_slot_hdmi_vic_rebuilt(struct kunit *test)
+ {
+@@ -1147,6 +1168,9 @@ static struct kunit_case amdgpu_dm_freesync_tests[] = {
+ 	KUNIT_CASE(dm_test_hades_vendor_slot_byte_tunnel),
+ 	KUNIT_CASE(dm_test_hades_vendor_slot_3d),
+ 	KUNIT_CASE(dm_test_hades_vendor_slot_2d_after_3d),
++	KUNIT_CASE(dm_test_hades_vendor_slot_2d_after_3d_hdmi_vic),
++	KUNIT_CASE(dm_test_hades_vendor_slot_after_dolby),
++	KUNIT_CASE(dm_test_hades_vendor_slot_after_dolby_hdmi_vic),
+ 	KUNIT_CASE(dm_test_hades_vendor_slot_hdmi_vic_rebuilt),
+ 	KUNIT_CASE(dm_test_update_freesync_state_no_stream),
+ 	KUNIT_CASE(dm_test_update_freesync_state_invalid_timing),

@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:57:18 +0000
+Subject: [PATCH] nvkms: say to the display that Dolby Vision or 3D ended
+
+NVKMS tells a display of Dolby Vision, or of a half 3D layout, with the
+vendor InfoFrame that a client gives (NV_HDMI_VSIF_METADATA), and of
+frame packing with its own. When it ended the slot was only left empty.
+A display that does not take that silence for an end stays as it was: an
+LG CX on an RTX 5060 Ti stayed in Dolby Vision, black, once the video
+stopped, in the same 4K60 mode too (CroqueMr's CB1, issue 598, where the
+Dolby InfoFrame without its signal bit solved it). HDMI 2.0 warns of the
+same for 3D in its Appendix F, and Linux sends an HDMI vendor InfoFrame
+with no video format with every 2D mode for that reason
+(drm_hdmi_vendor_infoframe_from_display_mode()).
+
+Now the vendor InfoFrame goes on and says so (HadesSendVendorEnd()):
+ - after Dolby Vision, the same InfoFrame with no bit set, as the HDMI
+   transmitter of Amlogic sends it with SDR to every display with a Dolby
+   Vision block of version 2 (hdmitx_set_vsif_pkt());
+ - after Dolby Vision with the signalling of HDMI 1.4b, and after 3D, the
+   one of HDMI 1.4b with no video format.
+
+It goes out until another vendor InfoFrame takes its place or the display
+is disconnected, and only to a display that was sent one of those: every
+other one gets what it got. On Turing, Ampere and Ada the HDR InfoFrame
+has the same slot. There it goes out once HDR is over, and the InfoFrame
+of a mode named by its HDMI_VIC stands for it, with no SDR InfoFrame over
+it. The kernel log says it once: "tells the display that ... ended".
+
+vendor_end_test.c runs nvkms-hdmi.c, whole, on heads that go from one
+signal to another, with the slots of each HAL and a display that does not
+take a silence for an end. Built with the toolchain of LibreELEC without
+a new warning. Not tried on hardware.
+---
+ src/nvidia-modeset/include/nvkms-hades.h |  76 ++++++++++++++
+ src/nvidia-modeset/include/nvkms-types.h |   8 ++
+ src/nvidia-modeset/src/nvkms-dpy.c       |   4 +
+ src/nvidia-modeset/src/nvkms-hdmi.c      | 122 ++++++++++++++++++++++-
+ 4 files changed, 208 insertions(+), 2 deletions(-)
+
+diff --git a/src/nvidia-modeset/include/nvkms-hades.h b/src/nvidia-modeset/include/nvkms-hades.h
+index 97523fa..aece00b 100644
+--- a/src/nvidia-modeset/include/nvkms-hades.h
++++ b/src/nvidia-modeset/include/nvkms-hades.h
+@@ -986,6 +986,82 @@ static inline NvU32 nvHadesHalfLayoutVsif(const NvU8 *payload, NvU32 size)
+     }
+ }
+ 
++/*
++ * The end of Dolby Vision and of 3D, said to the display. The vendor InfoFrame
++ * that a client gives (NV_HDMI_VSIF_METADATA) tells the display of Dolby Vision
++ * or of a half 3D layout, and NVKMS's own one of 3D of frame packing; when it
++ * ended, the slot was only left empty, and a display that does not read the
++ * silence stays as it was. So the vendor InfoFrame goes on, in the form that
++ * says that there is none of it any more:
++ *  - after Dolby Vision (IEEE OUI 00-D0-46 with its signal bit, bit 1 of PB4),
++ *    the same one with no bit set, as the Amlogic HDMI transmitter sends it
++ *    with SDR and HDR10 to every display with a Dolby Vision block of version 2
++ *    (hdmitx_set_vsif_pkt() of CoreELEC linux-amlogic, "SDR case");
++ *  - after Dolby Vision with the signalling of HDMI 1.4b and after 3D, the one
++ *    of HDMI 1.4b with no video format, as Linux sends it with every 2D mode,
++ *    because "some sinks have trouble realizing that they should switch from 3D
++ *    to 2D mode if the source simply stops sending the infoframe"
++ *    (drm_hdmi_vendor_infoframe_from_display_mode(), from HDMI 2.0 Appendix F).
++ * It is one per display, from the first of those InfoFrames until another vendor
++ * InfoFrame takes its place (a client's; the ALLM one or the HDMI_VIC one of a 4K
++ * mode, HadesOwnVendorFrame()) or the display is disconnected, and it goes out
++ * only while the vendor-specific slot is free: where that slot is the one of the HDR InfoFrame
++ * too (no generic shared InfoFrames: Turing, Ampere, Ada), once that one is over.
++ * A display that was sent neither gets exactly what it got before.
++ */
++#define NV_HADES_VENDOR_END_NONE  0
++#define NV_HADES_VENDOR_END_DOLBY 1
++#define NV_HADES_VENDOR_END_HDMI  2
++
++#define NV_HADES_VENDOR_END_MAX_SIZE 27
++
++/* What says the end of a client's vendor InfoFrame, once it is over */
++static inline NvU32 nvHadesVendorEndOf(const NvU8 *payload, NvU32 size)
++{
++    if (nvHadesIsDolbyVsif(payload, size)) {
++        return ((size > 3) && ((payload[3] & 0x02) != 0)) ?
++            NV_HADES_VENDOR_END_DOLBY : NV_HADES_VENDOR_END_NONE;
++    }
++    if (nvHadesIsDolbyHdmi14bVsif(payload, size) ||
++        (nvHadesHalfLayoutVsif(payload, size) != NV_HADES_HALF_NONE)) {
++        return NV_HADES_VENDOR_END_HDMI;
++    }
++    return NV_HADES_VENDOR_END_NONE;
++}
++
++/*
++ * Whether it goes out now, with no other vendor InfoFrame on the head: hdrSlot,
++ * the HDR InfoFrame has the same slot; hdrOver, that one says nothing any more
++ * (NVKMS_HDR_INFOFRAME_STATE_DISABLED: after HDR it goes on for two seconds with
++ * SDR in it)
++ */
++static inline NvBool nvHadesVendorEndGoes(NvU32 end, NvBool hdrSlot, NvBool hdrOver)
++{
++    return (end != NV_HADES_VENDOR_END_NONE) && (!hdrSlot || hdrOver);
++}
++
++/* Its payload, from the IEEE OUI on, and the size of it */
++static inline NvU32 nvHadesVendorEndPayload(NvU32 end, NvU8 *payload)
++{
++    NvU32 i;
++
++    for (i = 0; i < NV_HADES_VENDOR_END_MAX_SIZE; i++) {
++        payload[i] = 0;
++    }
++    switch (end) {
++    case NV_HADES_VENDOR_END_DOLBY:
++        payload[0] = 0x46;
++        payload[1] = 0xD0;
++        return 27;
++    case NV_HADES_VENDOR_END_HDMI:
++        payload[0] = 0x03;
++        payload[1] = 0x0C;
++        return 4;
++    default:
++        return 0;
++    }
++}
++
+ /* the 3D structures of nvHadesEdidRead3D(), as add_3d_struct_modes() of Linux reads 3D_Structure_ALL */
+ #define NV_HADES_EDID_3D_FRAME_PACKING  (1u << 0)
+ #define NV_HADES_EDID_3D_TOP_AND_BOTTOM (1u << 6)
+diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
+index f72741a..3a0de54 100644
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -2531,6 +2531,14 @@ typedef struct _NVDpyEvoRec {
+ 
+     nvkms_timer_handle_t *hdrToSdrTransitionTimer;
+ 
++    /*
++     * Hades: what the vendor InfoFrame that the display was sent leaves to say
++     * when it ends (NV_HADES_VENDOR_END_*, nvHadesVendorEndOf()), and that it is
++     * being said now
++     */
++    NvU32 hadesVendorEnd;
++    NvBool hadesVendorEnding;
++
+     struct {
+         char *addressString;
+         NVDPLibDevicePtr pDpLibDevice; // DP Lib's notion of the device.
+diff --git a/src/nvidia-modeset/src/nvkms-dpy.c b/src/nvidia-modeset/src/nvkms-dpy.c
+index e159f64..0f402b3 100644
+--- a/src/nvidia-modeset/src/nvkms-dpy.c
++++ b/src/nvidia-modeset/src/nvkms-dpy.c
+@@ -119,6 +119,10 @@ static void DpyDisconnectEvo(NVDpyEvoPtr pDpyEvo, const NvBool bSendHdmiCapsToRm
+ {
+     NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
+ 
++    /* Hades: another display was told nothing of Dolby Vision nor of 3D */
++    pDpyEvo->hadesVendorEnd = NV_HADES_VENDOR_END_NONE;
++    pDpyEvo->hadesVendorEnding = FALSE;
++
+     pDispEvo->connectedDisplays =
+         nvDpyIdListMinusDpyId(pDispEvo->connectedDisplays, pDpyEvo->id);
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-hdmi.c b/src/nvidia-modeset/src/nvkms-hdmi.c
+index f5f0649..b033e67 100644
+--- a/src/nvidia-modeset/src/nvkms-hdmi.c
++++ b/src/nvidia-modeset/src/nvkms-hdmi.c
+@@ -860,6 +860,101 @@ SendUserDefinedVSIF(const NVDispEvoRec *pDispEvo,
+         NV_TRUE);
+ }
+ 
++/*
++ * Hades: what the vendor InfoFrame that goes out now leaves to say when it ends
++ * (nvHadesVendorEndOf()), and that it has not ended
++ */
++static void HadesVendorEndLater(NVDpyEvoRec *pDpyEvo, NvU32 end)
++{
++    pDpyEvo->hadesVendorEnd = end;
++    pDpyEvo->hadesVendorEnding = FALSE;
++}
++
++/* Hades: whether the end that is left to say may go out now (nvHadesVendorEndGoes()) */
++static NvBool HadesVendorEndNow(const NVDispEvoRec *pDispEvo,
++                                const NvU32 head,
++                                const NVDpyEvoRec *pDpyEvo)
++{
++    return nvHadesVendorEndGoes(
++        pDpyEvo->hadesVendorEnd,
++        !pDispEvo->pDevEvo->caps.supportsGenericSharedInfoFrames,
++        pDispEvo->headState[head].hdrInfoFrame.state ==
++            NVKMS_HDR_INFOFRAME_STATE_DISABLED);
++}
++
++/*
++ * Hades: the same for a vendor InfoFrame of NVKMS's own. The one of 3D has an
++ * end too. Any other (HDMI_VIC, ALLM) says itself that the one before is over,
++ * and takes its place for good in a slot of its own; where the HDR InfoFrame has
++ * the same slot, a single SDR one would go over it at once and the display would
++ * be told nothing, so it stands for the end there: the SDR one is left out
++ * (hadesVendorEnding, SendHDRInfoFrame()), and the end is still to be said after
++ * it.
++ */
++static void HadesOwnVendorFrame(const NVDispEvoRec *pDispEvo,
++                                const NvU32 head,
++                                NvBool is3D,
++                                NVDpyEvoRec *pDpyEvo)
++{
++    if (is3D) {
++        HadesVendorEndLater(pDpyEvo, NV_HADES_VENDOR_END_HDMI);
++    } else if (!pDispEvo->pDevEvo->caps.supportsGenericSharedInfoFrames) {
++        pDpyEvo->hadesVendorEnding = HadesVendorEndNow(pDispEvo, head, pDpyEvo);
++    } else {
++        HadesVendorEndLater(pDpyEvo, NV_HADES_VENDOR_END_NONE);
++    }
++}
++
++/*
++ * Hades: with no vendor InfoFrame to send, the one that says that Dolby Vision
++ * or 3D ended (nvHadesVendorEndGoes()). FALSE: there is nothing to say, or the
++ * HDR InfoFrame has the slot.
++ */
++static NvBool HadesSendVendorEnd(const NVDispEvoRec *pDispEvo,
++                                 const NvU32 head,
++                                 NvEvoInfoFrameTransmitControl *currentTransmitCtrl,
++                                 NvEvoInfoFrameTransmitControl *newTransmitCtrl,
++                                 NVDpyEvoRec *pDpyEvo)
++{
++    NVT_VENDOR_SPECIFIC_INFOFRAME vendorInfoFrame;
++    NvU8 payload[NV_HADES_VENDOR_END_MAX_SIZE];
++    const NvU32 size = nvHadesVendorEndPayload(pDpyEvo->hadesVendorEnd, payload);
++
++    if (!HadesVendorEndNow(pDispEvo, head, pDpyEvo)) {
++        pDpyEvo->hadesVendorEnding = FALSE;
++        return FALSE;
++    }
++
++    if (!pDpyEvo->hadesVendorEnding) {
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "Hades: head %u tells the display that %s ended",
++                     head,
++                     (pDpyEvo->hadesVendorEnd == NV_HADES_VENDOR_END_DOLBY) ?
++                         "Dolby Vision" : "3D, or Dolby Vision as HDMI 1.4b has it,");
++    }
++    pDpyEvo->hadesVendorEnding = TRUE;
++
++    vendorInfoFrame.Header.type = NVT_INFOFRAME_TYPE_VENDOR_SPECIFIC;
++    vendorInfoFrame.Header.version = NVT_VIDEO_INFOFRAME_VERSION_1;
++    vendorInfoFrame.Header.length = size;
++
++    ct_assert(sizeof(vendorInfoFrame.Data) >= sizeof(payload));
++
++    nvkms_memcpy(&vendorInfoFrame.Data, payload, size);
++
++    UpdateVendorSpecificInfoFrame(
++        pDispEvo,
++        head,
++        currentTransmitCtrl,
++        newTransmitCtrl,
++        NULL,
++        NULL,
++        &vendorInfoFrame.Header,
++        sizeof(vendorInfoFrame.Header) + size,
++        NV_TRUE);
++    return TRUE;
++}
++
+ /*
+  * Hades: where an HDR10+ InfoFrame can go out through this connector
+  * (nvHadesHdr10PlusRoutes()).
+@@ -1716,7 +1811,8 @@ SendVendorSpecificInfoFrame(const NVDispEvoRec *pDispEvo,
+                             NvEvoInfoFrameTransmitControl *currentTransmitCtrl,
+                             NvEvoInfoFrameTransmitControl *newTransmitCtrl,
+                             NVT_EDID_INFO *pEdidInfo,
+-                            NvBool allmActive)
++                            NvBool allmActive,
++                            NVDpyEvoRec *pDpyEvo)
+ {
+     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+     const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+@@ -1747,6 +1843,9 @@ SendVendorSpecificInfoFrame(const NVDispEvoRec *pDispEvo,
+     }
+ 
+     if ((pHeadState->hdmiVsifMetadata.payloadSize != 0) && !hdr10PlusGeneric) {
++        HadesVendorEndLater(pDpyEvo,
++            nvHadesVendorEndOf(pHeadState->hdmiVsifMetadata.payload,
++                               pHeadState->hdmiVsifMetadata.payloadSize));
+         SendUserDefinedVSIF(pDispEvo,
+                             head,
+                             currentTransmitCtrl,
+@@ -1786,6 +1885,15 @@ SendVendorSpecificInfoFrame(const NVDispEvoRec *pDispEvo,
+          !pEdidInfo->HDMI3DSupported) ||
+         (pDevEvo->hadesAviCtaVic[pDispEvo->displayOwner][head] != 0)) {
+ 
++        /* Hades: ... but for the end of Dolby Vision or of 3D, which is said */
++        if (HadesSendVendorEnd(pDispEvo,
++                               head,
++                               currentTransmitCtrl,
++                               newTransmitCtrl,
++                               pDpyEvo)) {
++            return;
++        }
++
+         UpdateVendorSpecificInfoFrame(pDispEvo,
+                                       head,
+                                       currentTransmitCtrl,
+@@ -1799,6 +1907,11 @@ SendVendorSpecificInfoFrame(const NVDispEvoRec *pDispEvo,
+     }
+ 
+ send_vsif:
++    /* Hades: the end of NVKMS's own one of 3D is said too */
++    HadesOwnVendorFrame(pDispEvo, head,
++                        vendorCtrl.HDMIFormat == NVT_HDMI_VS_BYTE4_HDMI_VID_FMT_3D,
++                        pDpyEvo);
++
+     UpdateVendorSpecificInfoFrame(pDispEvo,
+                                   head,
+                                   currentTransmitCtrl,
+@@ -1839,6 +1952,10 @@ SendHDRInfoFrame(const NVDpyEvoRec *pDpyEvo, const NvU32 head,
+         !HadesHdmiSlotsOf(pDispEvo, head, pInfoFrameState, pEdidInfo, NULL).hdr) {
+         return;
+     }
++    /* Hades: nor where the slot says that Dolby Vision or 3D ended (HadesSendVendorEnd()) */
++    if (!pDevEvo->caps.supportsGenericSharedInfoFrames && pDpyEvo->hadesVendorEnding) {
++        return;
++    }
+ 
+     hdrInfoFrame.header.type = NVT_INFOFRAME_TYPE_DYNAMIC_RANGE_MASTERING;
+     hdrInfoFrame.header.version = NVT_VIDEO_INFOFRAME_VERSION_1;
+@@ -2003,7 +2120,8 @@ void nvUpdateHdmiInfoFrames(const NVDispEvoRec *pDispEvo,
+                                 &flipState->vendorSpecificInfoframeTransmitCtrl,
+                                 newTransmitCtrl,
+                                 &pDpyEvo->parsedEdid.info,
+-                                allmActive);
++                                allmActive,
++                                pDpyEvo);
+ 
+     SendHDRInfoFrame(pDpyEvo,
+                      head,
