@@ -1,0 +1,534 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:13:26 +0000
+Subject: [PATCH] updates: the other versions and the copies, for the page of a
+ phone
+
+"Hades in your browser" could look for the newest version and install it.
+To go back, or to put a copy of the settings back, somebody had to find
+Available Versions on the TV. It can now show the versions of the signed
+list, with the copy of the settings that was kept when this system left
+each of them, and the copies that there are; make one more by hand; and,
+once somebody says yes at the TV, which is Kodi's question, install one of
+those versions, put a copy back or undo the last one that was put back.
+
+Nothing here is a second way to do it: a version is the one of the signed
+list, downloaded and proven as from Available Versions, and a copy is put
+where LibreELEC's restore takes it. What Kodi cannot know when it asks (a
+version that would update itself again, a copy that is not the one that
+was made any more) is asked on the TV, with "no" preselected. With a PIN in
+these settings, or in a start with nothing of the person's, a phone may do
+none of it.
+
+A copy made by hand has its own name, so that those of before an update are
+not removed because of it. Available Versions lists both.
+
+The restart closed the window of these settings without looking whether
+there was one. After that window had been opened and closed once, there is
+none: an update asked for from a phone was downloaded, and then the restart
+failed. It is looked at now, everywhere that these pages restart.
+---
+ resources/lib/hades_update.py    |  26 ++-
+ resources/lib/modules/updates.py | 287 +++++++++++++++++++++++++++----
+ service.py                       |  27 +++
+ 3 files changed, 305 insertions(+), 35 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index a002cfa..264f158 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -279,6 +279,10 @@ BACKUP_SKIP_FILE = re.compile(r'/storage/\.kodi/userdata/Database/Textures[0-9]*
+ BACKUP_FOLDER = TRUST_DIR + '/backups'
+ BACKUP_NAME = re.compile(r'LibreELEC-Hades-([A-Za-z0-9._-]{1,64})-([0-9]{8}T[0-9]{6}Z)-before-update\.tar\.zst')
+ BACKUP_KEEP = 2
++# (3.1) the copies that somebody asks for, beside those: with their own name, so that those before an update are neither
++# taken for them nor removed because of them
++HAND_NAME = re.compile(r'LibreELEC-Hades-([A-Za-z0-9._-]{1,64})-([0-9]{8}T[0-9]{6}Z)-by-hand\.tar\.zst')
++HAND_KEEP = 2
+ # (each entry of a tar takes a header of 512 bytes, and each file is padded to 512 bytes; some more for the end)
+ BACKUP_MARGIN = 1024 ** 2
+ # (the choice of the settings: "no" when no copy is wanted (a small storage); the init reads it)
+@@ -1897,7 +1901,25 @@ def _prune_backups(folder, newest, pattern=BACKUP_NAME, keep=BACKUP_KEEP):
+             pass
+ 
+ 
+-def backups(folder=None):
++def copy_by_hand(folder=None, version=None, dirs=BACKUP_DIRS, now=None, os_release='/etc/os-release'):
++    '''(3.1) A copy of the settings that somebody asks for, with Kodi running, as LibreELEC's own backup is made: what
++    backup() copies, in the same folder, with its own name (HAND_NAME), and only while the storage keeps RESTORE_FLOOR
++    free besides it. Then those of this kind beyond the HAND_KEEP newest are removed (no other file). Returns what
++    backup() returns.'''
++    folder = folder or BACKUP_FOLDER
++    name = _copy_name(version, now, os_release, 'update').replace('-before-update.', '-by-hand.')
++    what, detail = _keep_copy(folder, name, dirs, BACKUP_SKIP, lambda size: size + RESTORE_FLOOR, lambda: kept_data(dirs))
++    if what == MADE:
++        _prune_backups(folder, name, HAND_NAME, HAND_KEEP)
++    return what, detail
++
++
++def kept_copies(folder=None):
++    '''(3.1) The copies kept before updates and those made by hand, newest first, as backups().'''
++    return sorted(backups(folder) + backups(folder, HAND_NAME), key=lambda copy: copy[2], reverse=True)
++
++
++def backups(folder=None, pattern=BACKUP_NAME):
+     '''The copies kept before updates (backup()), newest first: (path, version in the name, time of the name).'''
+     folder = folder or BACKUP_FOLDER
+     out = []
+@@ -1906,7 +1928,7 @@ def backups(folder=None):
+     except OSError:
+         return out
+     for n in names:
+-        m = BACKUP_NAME.fullmatch(n)
++        m = pattern.fullmatch(n)
+         p = os.path.join(folder, n)
+         try:
+             if m and stat.S_ISREG(os.lstat(p).st_mode):
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 343d150..57264d8 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -3,6 +3,7 @@
+ # Copyright (C) 2013 Lutz Fiebach (lufie@openelec.tv)
+ # Copyright (C) 2018-present Team LibreELEC (https://libreelec.tv)
+ 
++import calendar
+ import hashlib
+ import json
+ import os
+@@ -1110,7 +1111,7 @@ class updates(modules.Module):
+ 
+     def hades_tell_phone(self, verdict):
+         '''What a look at the update channel (hades_check) gave, for the page of the phone. Returns it.'''
+-        why = getattr(self, 'hades_said', None)
++        why = self.hades_last_why = getattr(self, 'hades_said', None)
+         self.hades_said = None
+         version = getattr(self, 'hades_release', {}).get('version')
+         if getattr(self, 'hades_downloaded', False):
+@@ -1161,6 +1162,208 @@ class updates(modules.Module):
+         if not self.hades_download(silent=False):
+             self.hades_publish('newer', version)
+ 
++    # Hades, 3.1: the same page, to go back: the versions of the signed list of the channel, and the copies of the settings
++    # that this system keeps. It is Kodi that asks at the TV, with what each thing does, before it sends any of the
++    # orders that change something. What there is, it reads in these properties of the Home window: "state" ("looking",
++    # "making", "ready", "waiting" for the next start, "failed" and "why", "room" and how many MB are "missing", "locked"
++    # by the PIN of these settings, "clean" in a start with nothing of the person's) and "all".
++    HADES_PHONE_VERSIONS = 'hades.versions'
++    HADES_PHONE_COPIES = 'hades.copies'
++    HADES_KIND_WORD = {
++        hades_update.OFFER: 'newer',
++        hades_update.REINSTALL: 'reinstall',
++        hades_update.CURRENT: 'same',
++        hades_update.OLDER: 'older',
++    }
++
++    @staticmethod
++    def hades_tell(what, state, **more):
++        said = {'state': state} | {name: value for name, value in more.items() if value}
++        xbmcgui.Window(10000).setProperty(what, json.dumps(said))
++
++    @staticmethod
++    def hades_time(stamp):
++        '''The time in the name of a copy, in seconds.'''
++        return calendar.timegm(time.strptime(stamp, '%Y%m%dT%H%M%SZ'))
++
++    @log.log_function()
++    def hades_versions_for_phone(self):
++        '''What Available Versions shows, for a phone. Returns what there is to choose from ([(release, what it is)], the
++        bytes of the signed list and its signature, or None twice without a list), or None.'''
++        tell = self.HADES_PHONE_VERSIONS
++        if oe.PIN.isEnabled():
++            self.hades_tell(tell, 'locked')
++            return None
++        if hasattr(self, 'update_in_progress') or getattr(self, 'hades_downloaded', False):
++            self.hades_tell(tell, 'waiting')
++            return None
++        self.hades_tell(tell, 'looking')
++        self.hades_last_why = None
++        verdict = self.hades_look_for_phone()
++        here = self.hades_here()
++        listed = self.hades_list() if verdict is not None else None
++        if verdict is None:
++            # (what is kept on this drive needs no channel)
++            if here is None:
++                self.hades_tell(tell, 'failed', why=self.hades_last_why)
++                return None
++            items, data, signature = [], None, None
++        elif listed is None:
++            # (only what the manifest says: the newest one, and this one)
++            running = {'version': oe.BUILDER_VERSION or oe.VERSION}
++            newest = [(self.hades_release, verdict)] if verdict in (hades_update.OFFER, hades_update.REINSTALL) else []
++            items, data, signature = newest + [(running, hades_update.CURRENT)], None, None
++        else:
++            catalog, data, signature = listed
++            items = hades_update.choices(catalog, self.hades_channel, oe.ARCHITECTURE, self.hades_trust)
++        if here and not any(kind == hades_update.OLDER and release['serial'] == here[1] for release, kind in items):
++            items.append(({'version': here[0], 'serial': here[1]}, hades_update.OLDER))
++        out = []
++        for release, kind in items:
++            one = {'version': release['version'], 'kind': self.HADES_KIND_WORD[kind]}
++            if release.get('notes'):
++                one['notes'] = release['notes']
++            if kind == hades_update.OLDER:
++                kept = self.hades_left_with(release['version'])
++                if kept:
++                    one['copy'] = self.hades_time(kept[2])
++                if here and release['serial'] == here[1]:
++                    one['here'] = True
++            out.append(one)
++        self.hades_tell(tell, 'ready', all=out)
++        return items, data, signature
++
++    def hades_left_with(self, version):
++        '''The newest copy of the settings that was kept when this system left version (hades_update.backup_for), as
++        hades_update.backups gives it, or None.'''
++        path = hades_update.backup_for(version, self.hades_backup_folder())
++        return next((copy for copy in hades_update.backups(self.hades_backup_folder()) if copy[0] == path), None)
++
++    @log.log_function()
++    def hades_version_for_phone(self, which):
++        '''One of those versions, that a phone asked for and somebody said yes to at the TV: "3.0.1", or "3.0.1/copy" with
++        the settings that there were when this system left it. From there, all is as from Available Versions: its progress
++        and what goes wrong on the screen, and a restart at the end. What Kodi could not know when it asked, a version that
++        may update itself again or a copy that is not the one that was made, is asked here, with "no" preselected.'''
++        version, _, copy = which.partition('/')
++        found = self.hades_versions_for_phone()
++        if found is None:
++            return False
++        items, data, signature = found
++        release, kind = next(((r, kind) for r, kind in items if r['version'] == version), (None, None))
++        if kind not in (hades_update.OFFER, hades_update.OLDER) or copy not in ('', 'copy'):
++            log.log(f'Update channel: {version}, asked for from a phone, is not one that can be installed', log.WARNING)
++            return False
++        log.log(f'Update channel: {version}, asked for from a phone and allowed at the TV', log.INFO)
++        here = self.hades_here() if kind == hades_update.OLDER else None
++        if here and here[1] != release['serial']:
++            here = None
++        if data is None and here is None:
++            self.hades_install_for_phone()
++            return True
++        restore = None
++        if kind == hades_update.OLDER:
++            if (release['serial'] < hades_update.HOLD_SINCE
++                    and self.struct['update']['settings']['AutoUpdate']['value'] == 'auto'
++                    and not self.hades_sure('LibreELEC Hades', oe._(30016) % version)):
++                return False
++            if copy:
++                restore = hades_update.backup_for(version, self.hades_backup_folder())
++                if restore is None or not self.hades_same_copy(restore):
++                    return False
++        if here:
++            return self.hades_put_back(here, restore)
++        self.hades_release = release
++        self.hades_publish('getting', version)
++        if self.hades_install_listed(release, kind, data, signature, restore):
++            return True
++        # (why, the TV has said it)
++        self.hades_versions_for_phone()
++        return False
++
++    @staticmethod
++    def hades_sure(heading, text):
++        return xbmcgui.Dialog().yesno(heading, text, defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is True
++
++    def hades_same_copy(self, path):
++        '''Whether a copy is put back: one that is not the one that was made any more, only after another yes.'''
++        said = self.hades_copy_said(path)
++        return oe._(34687) not in said or self.hades_sure(oe._(32373), oe._(32380) + said)
++
++    def hades_copies_state(self):
++        '''Why there is nothing to do with the copies from a phone, or None.'''
++        system = getattr(oe, 'dictModules', {}).get('system')
++        if system is not None and system.is_clean():
++            return 'clean'
++        return 'locked' if oe.PIN.isEnabled() else None
++
++    @log.log_function()
++    def hades_copies_for_phone(self, state='ready', missing=0):
++        '''The copies of the settings that this system keeps, of before an update and made by hand, and when the one was made
++        that the last restore can be undone with.'''
++        tell, no = self.HADES_PHONE_COPIES, self.hades_copies_state()
++        if no:
++            self.hades_tell(tell, no)
++            return
++        if getattr(self, 'hades_copying', False):
++            state = 'making'
++        folder, out = self.hades_backup_folder(), []
++        for path, version, stamp in hades_update.kept_copies(folder):
++            try:
++                out.append({'name': os.path.basename(path), 'version': version, 'when': self.hades_time(stamp),
++                            'bytes': os.path.getsize(path)})
++            except (OSError, ValueError):
++                continue
++        before = hades_update.restore_copies(folder)
++        self.hades_tell(tell, state, all=out, missing=missing, undo=self.hades_time(before[0][1]) if before else 0)
++
++    @log.log_function()
++    def hades_copy_for_phone(self):
++        '''A copy of the settings now, that a phone asked for: it stays on this system, and it takes no time from a film.'''
++        if self.hades_copies_state():
++            self.hades_copies_for_phone()
++            return
++        self.hades_copying = True
++        try:
++            self.hades_copies_for_phone()
++            try:
++                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)
++            except OSError:
++                pass
++            what, detail = hades_update.copy_by_hand(self.hades_backup_folder(), oe.BUILDER_VERSION or oe.VERSION)
++        finally:
++            self.hades_copying = False
++        log.log(f'Copy of the settings, asked for from a phone: {what} {detail}',
++                log.INFO if what == hades_update.MADE else log.ERROR)
++        if what == hades_update.SKIPPED:
++            self.hades_copies_for_phone('room', missing=int(detail))
++        else:
++            self.hades_copies_for_phone('ready' if what == hades_update.MADE else 'failed')
++
++    @log.log_function()
++    def hades_copy_back_for_phone(self, name):
++        '''Puts back the copy with that name, or, without one, the settings of before the last restore (System > Backup > Undo
++        the last restore): asked for from a phone, with a yes at the TV. At the next start, after a countdown on the TV;
++        if it is stopped there, nothing is put back.'''
++        if self.hades_copies_state():
++            self.hades_copies_for_phone()
++            return False
++        folder = self.hades_backup_folder()
++        kept = [path for path, _ in hades_update.restore_copies(folder)[:1]] if name is None else [
++            path for path, _, _ in hades_update.kept_copies(folder) if os.path.basename(path) == name]
++        if not kept:
++            log.log(f'Copy of the settings: {name or "the one before the last restore"} is not there', log.WARNING)
++            self.hades_copies_for_phone()
++            return False
++        if not self.hades_same_copy(kept[0]) or not self.hades_put_restore(kept[0]):
++            return False
++        if oe.reboot_counter(10, oe._(32373)) != 1:
++            shutil.rmtree(self.HADES_RESTORE_DIR or '/storage/.restore/', ignore_errors=True)
++            log.log('Copy of the settings: stopped on the TV: nothing is put back', log.INFO)
++            return False
++        self.hades_restart()
++        return True
++
+     @log.log_function()
+     def hades_check(self, force=False, interactive=False, quiet=False):
+         '''Asks the channel; returns what it gives (hades_update.OFFER, CURRENT, REINSTALL or WITHDRAWN), or None when
+@@ -1263,6 +1466,20 @@ class updates(modules.Module):
+             self.hades_download(silent=True)
+         return verdict
+ 
++    def hades_list(self):
++        '''The signed list of releases of the channel, the bytes of it and its signature (hades_update.fetch_releases), or
++        None: none published, or one that is not taken.'''
++        if not self.hades_channel.roots:
++            return None
++        try:
++            return hades_update.fetch_releases(self.hades_channel, self.hades_trust, self.HADES_TRUST)
++        except hades_update.Missing as e:
++            log.log(f'Update channel: no list of releases in the channel ({e}): only the newest version', log.INFO)
++        except (hades_update.ChannelError, OSError) as e:
++            log.log(f'Update channel: the list of releases is not taken ({type(e).__name__}): {e}; only the newest '
++                    'version', log.ERROR)
++        return None
++
+     # Hades: what each version of the list of releases is to this system, in Available Versions
+     HADES_KIND_TEXT = {
+         hades_update.OFFER: 30005,
+@@ -1280,21 +1497,13 @@ class updates(modules.Module):
+         and the copies of the settings kept before updates, to restore. Without a list (none published, or one that is
+         not taken), the newest version of the manifest, as before.'''
+         verdict = self.hades_tell_phone(self.hades_check(force=True, interactive=True, quiet=True))
+-        here = hades_update.kept_version(self.HADES_KEPT, hades_update.trust(self.hades_channel, self.HADES_TRUST))
++        here = self.hades_here()
+         if verdict is None:
+             # (what is on this drive needs no channel; why the channel says nothing was said by now)
+             if here:
+                 self.hades_choose([(oe._(35213) % here[0], lambda: self.hades_go_back_here(here))])
+             return
+-        listed = None
+-        if self.hades_channel.roots:
+-            try:
+-                listed = hades_update.fetch_releases(self.hades_channel, self.hades_trust, self.HADES_TRUST)
+-            except hades_update.Missing as e:
+-                log.log(f'Update channel: no list of releases in the channel ({e}): only the newest version', log.INFO)
+-            except (hades_update.ChannelError, OSError) as e:
+-                log.log(f'Update channel: the list of releases is not taken ({type(e).__name__}): {e}; only the newest '
+-                        'version', log.ERROR)
++        listed = self.hades_list()
+         if listed is None:
+             if not here:
+                 self.hades_offer_newest(verdict)
+@@ -1305,7 +1514,7 @@ class updates(modules.Module):
+             return
+         catalog, data, signature = listed
+         items = hades_update.choices(catalog, self.hades_channel, oe.ARCHITECTURE, self.hades_trust)
+-        saved = hades_update.backups(self.hades_backup_folder())
++        saved = hades_update.kept_copies(self.hades_backup_folder())
+         log.log(f'Update channel: list of releases {catalog["serial"]}: '
+                 + ', '.join(f'{r["version"]} ({kind})' for r, kind in items) + f'; {len(saved)} copies of the settings',
+                 log.INFO)
+@@ -1357,6 +1566,10 @@ class updates(modules.Module):
+                 return
+         self.hades_install_listed(release, kind, data, signature, restore)
+ 
++    def hades_here(self):
++        '''(3.1) The version before that is kept on this drive (hades_update.kept_version).'''
++        return hades_update.kept_version(self.HADES_KEPT, hades_update.trust(self.hades_channel, self.HADES_TRUST))
++
+     def hades_choose(self, choices):
+         '''A list of (label, what it does)'''
+         chosen = xbmcgui.Dialog().select(oe._(32020), [label for label, _ in choices])
+@@ -1366,29 +1579,34 @@ class updates(modules.Module):
+     @log.log_function()
+     def hades_go_back_here(self, here):
+         '''(3.1) Back to the version before (version, serial) that is kept on this drive: its question, "no" preselected, and
+-        the settings kept when this system left it, as for one that is downloaded; then the init asks at the computer, and
+-        puts it back (the request "back": hades_trial). Without a yes there, the init takes the settings away too.'''
+-        version, serial = here
++        the settings kept when this system left it, as for one that is downloaded.'''
++        version = here[0]
+         if xbmcgui.Dialog().yesno('LibreELEC Hades', oe._(35214) % version,
+                                   defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is not True:
+             return
+         kept = hades_update.backup_for(version, self.hades_backup_folder())
+         restore = kept and xbmcgui.Dialog().yesno('LibreELEC Hades', oe._(30012) % (version, self.hades_when(kept)),
+                                                   defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is True
++        self.hades_put_back(here, kept if restore else None)
++
++    def hades_put_back(self, here, restore):
++        '''(3.1) At the next start the init asks at the computer, and puts back the version here (the request "back":
++        hades_trial), with the copy of the settings restore where there is one. Without a yes there, the init takes that copy
++        away too.'''
++        version, serial = here
+         system = getattr(oe, 'dictModules', {}).get('system')
+-        if restore and not self.hades_put_restore(kept):
+-            return
++        if restore and not self.hades_put_restore(restore):
++            return False
+         if system is None or not system.seal_request('back', 'before with settings' if restore else 'before'):
+             if restore:
+                 shutil.rmtree(self.HADES_RESTORE_DIR or '/storage/.restore/', ignore_errors=True)
+             xbmcgui.Dialog().ok(oe._(32013), oe._(34025))
+-            return
++            return False
+         log.log(f'Going back to {version} ({serial}), kept on this drive, as said on the screen: at the next start, with a yes '
+                 'at the computer', log.WARNING)
+         os.sync()
+-        oe.winOeMain.close()
+-        oe.xbmcm.waitForAbort(1)
+-        os_tools.execute('/usr/bin/systemctl --no-block reboot')
++        self.hades_restart()
++        return True
+ 
+     def hades_install_listed(self, release, kind, data, signature, restore):
+         '''Downloads the file of release, chosen from the list of releases (data and its signature), into the update
+@@ -1434,10 +1652,18 @@ class updates(modules.Module):
+         os.sync()
+         self.hades_downloaded = True
+         log.log(f'Update channel: {release["file"]["name"]} is in {self.LOCAL_UPDATE_DIR}, for the next start', log.INFO)
+-        oe.winOeMain.close()
++        self.hades_restart()
++        return True
++
++    @staticmethod
++    def hades_restart():
++        '''Restarts the system, with the window of the settings closed where there is one: a phone asks without it, and once
++        it has been closed oe has none.'''
++        window = getattr(oe, 'winOeMain', None)
++        if window is not None:
++            window.close()
+         oe.xbmcm.waitForAbort(1)
+         os_tools.execute('/usr/bin/systemctl --no-block reboot')
+-        return True
+ 
+     def hades_backup_folder(self):
+         return os.path.join(self.HADES_TRUST, 'backups') if self.HADES_TRUST else hades_update.BACKUP_FOLDER
+@@ -1445,7 +1671,8 @@ class updates(modules.Module):
+     @staticmethod
+     def hades_when(path):
+         '''The time in the name of a copy of the settings, as the screen shows it (UTC).'''
+-        m = hades_update.BACKUP_NAME.fullmatch(os.path.basename(path))
++        name = os.path.basename(path)
++        m = hades_update.BACKUP_NAME.fullmatch(name) or hades_update.HAND_NAME.fullmatch(name)
+         if not m:
+             return ''
+         s = m[2]
+@@ -1490,9 +1717,7 @@ class updates(modules.Module):
+         if not self.hades_put_restore(saved[chosen][0]):
+             return
+         if oe.reboot_counter(10, oe._(32373)) == 1:
+-            oe.winOeMain.close()
+-            oe.xbmcm.waitForAbort(1)
+-            os_tools.execute('/usr/bin/systemctl --no-block reboot')
++            self.hades_restart()
+ 
+     def hades_put_restore(self, path):
+         '''Puts the copy of the settings path where LibreELEC's restore takes it at the next start of the system
+@@ -1600,9 +1825,7 @@ class updates(modules.Module):
+         if self.struct['update']['settings']['UpdateNotify']['value'] == '1':
+             self.hades_notify(oe._(33191))
+         if not silent:
+-            oe.winOeMain.close()
+-            oe.xbmcm.waitForAbort(1)
+-            os_tools.execute('/usr/bin/systemctl --no-block reboot')
++            self.hades_restart()
+         return True
+ 
+     @log.log_function()
+@@ -1760,9 +1983,7 @@ class updates(modules.Module):
+                 xbmcgui.Dialog().ok('LibreELEC Hades', oe._(34310))
+                 return 'changed'
+             os.sync()
+-            oe.winOeMain.close()
+-            oe.xbmcm.waitForAbort(1)
+-            os_tools.execute('/usr/bin/systemctl --no-block reboot')
++            self.hades_restart()
+             return hades_update.APPROVED
+         if answer == 2:
+             for p in paths:
+diff --git a/service.py b/service.py
+index 47d3bbb..e42b363 100644
+--- a/service.py
++++ b/service.py
+@@ -57,6 +57,9 @@ class Service_Thread(threading.Thread):
+             # Hades: from the page that a phone controls this system with (updates.py, HADES_PHONE)
+             if message in ('hades-update-look', 'hades-update-install'):
+                 threading.Thread(target=self.hades_update, args=(message == 'hades-update-install',), daemon=True).start()
++            # (3.1) ... the other versions that there are, and the copies of the settings
++            if message.split(' ')[0] in self.HADES_BACK:
++                threading.Thread(target=self.hades_back, args=tuple(message.split(' ', 1)), daemon=True).start()
+             # Hades: from the settings of the skin (default.py)
+             if message == 'hades-check':
+                 threading.Thread(target=self.hades_check, daemon=True).start()
+@@ -93,6 +96,30 @@ class Service_Thread(threading.Thread):
+         finally:
+             self.HADES_UPDATE.release()
+ 
++    # Hades, 3.1: what the page of a phone asks for to go back (updates.py): one at a time, and not while an update is
++    # downloaded either. The list of the copies is only a look at a folder: it waits for nobody
++    HADES_BACK = {
++        'hades-versions': lambda updates: updates.hades_versions_for_phone(),
++        'hades-version': lambda updates, which: updates.hades_version_for_phone(which),
++        'hades-copies': lambda updates: updates.hades_copies_for_phone(),
++        'hades-copy-make': lambda updates: updates.hades_copy_for_phone(),
++        'hades-copy-back': lambda updates, name: updates.hades_copy_back_for_phone(name),
++        'hades-copy-undo': lambda updates: updates.hades_copy_back_for_phone(None),
++    }
++
++    @log.log_function()
++    def hades_back(self, what, *which):
++        alone = what != 'hades-copies'
++        if alone and not self.HADES_UPDATE.acquire(blocking=False):
++            return
++        try:
++            self.HADES_BACK[what](oe.dictModules['updates'], *which)
++        except Exception as e:
++            log.log(f'{what}, asked for from a phone: {type(e).__name__}: {e}', log.ERROR)
++        finally:
++            if alone:
++                self.HADES_UPDATE.release()
++
+     @log.log_function()
+     def stop(self):
+         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

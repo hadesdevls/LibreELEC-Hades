@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 18:03:26 +0000
+Subject: [PATCH] search: Kodi finds these settings, and opens them on their
+ line
+
+Kodi's search finds its own settings, and the skin of Hades those of the
+skin. To change the name of the PC, SSH or Bluetooth somebody had to know
+that they are in another window, and on which of its pages.
+
+The add-on tells Kodi, in a property of Home, the pages and the lines that
+this PC has: where each one is and the numbers of its texts, which Kodi
+has in every language. It is told as it is now, so there is no second list
+that can grow old, and what is hidden on this PC is not offered. Never
+what a setting is set to.
+
+What is chosen in the search comes back with
+RunScript(service.libreelec.settings,open,<where>): the window opens on
+its page and on its line, or goes to it if it is open. One that is only
+there with another one on goes to that other one. A code in these settings
+is asked first, as always.
+
+The window is also whole over something that plays: its background let 21 %
+of the window behind it through, whose words were seen between its own.
+---
+ default.py                                    |   3 +
+ resources/lib/hades_find.py                   | 104 ++++++++++++++++++
+ resources/lib/oe.py                           |   4 +-
+ resources/lib/oeWindows.py                    |  11 ++
+ .../service-LibreELEC-Settings-mainWindow.xml |   1 -
+ service.py                                    |  23 ++++
+ 6 files changed, 144 insertions(+), 2 deletions(-)
+ create mode 100644 resources/lib/hades_find.py
+
+diff --git a/default.py b/default.py
+index d6fca73..e06386c 100644
+--- a/default.py
++++ b/default.py
+@@ -19,6 +19,9 @@ _ = __addon__.getLocalizedString
+ # Hades: RunScript(service.libreelec.settings,check), the check of the picture and the sound by itself, from the
+ # settings of the skin
+ MESSAGE = 'hades-check' if sys.argv[1:] == ['check'] else 'openConfigurationWindow'
++# Hades (3.1): RunScript(service.libreelec.settings,open,<where>), what was chosen in the search (hades_find.py)
++if len(sys.argv) == 3 and sys.argv[1] == 'open':
++    MESSAGE = f'hades-open {sys.argv[2]}'
+ 
+ try:
+     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+diff --git a/resources/lib/hades_find.py b/resources/lib/hades_find.py
+new file mode 100644
+index 0000000..9b4def4
+--- /dev/null
++++ b/resources/lib/hades_find.py
+@@ -0,0 +1,104 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Copyright (C) 2026 Hades
++
++'''The settings of this window in the search of Kodi (Hades, 3.1).
++
++Kodi looks for what is written in its own settings, in those of the skin and in these. It reads these from a property
++of Home that is written here: where each one is and the numbers of its texts, which Kodi has in the language of the
++interface. Never what it is set to. What is hidden on this PC is not told, so that the search offers only what the
++window has. The one that is chosen there comes back as it was told (default.py, open), and go() takes to its line.
++'''
++
++import json
++from urllib.parse import quote, unquote
++
++import xbmc
++import xbmcgui
++
++import oe
++
++PROPERTY = 'Hades.LibreELEC.Settings'
++
++told = None
++
++
++def place(*parts):
++    return '/'.join(quote(str(part), safe='') for part in parts)
++
++
++def settings():
++    found, pages = [], []
++    for name in sorted(oe.dictModules):
++        module = oe.dictModules[name]
++        if module is None or not module.ENABLED:
++            continue
++        for page in module.menu.values():
++            if 'listTyp' not in page or 'menuLoader' not in page:
++                continue
++            # The page itself: "Bluetooth", "Connections". After the lines, that say more exactly where it is
++            pages.append({'at': place(name, page['menuLoader']), 'name': page['name'], 'help': page.get('InfoText', 0)})
++            if page['listTyp'] != 'list':
++                continue
++            for category, group in module.struct.items():
++                if 'hidden' in group:
++                    continue
++                for entry, setting in group['settings'].items():
++                    if 'hidden' in setting:
++                        continue
++                    found.append({
++                        'at': place(name, page['menuLoader'], category, entry),
++                        # (a name with a state in it is told without it)
++                        'name': setting.get('menuname', setting['name']),
++                        'help': setting.get('InfoText', 0),
++                        'page': page['name'],
++                        'group': group['name'],
++                        })
++    return found + pages
++
++
++def tell():
++    global told
++    now = json.dumps(settings())
++    if now != told:
++        xbmcgui.Window(10000).setProperty(PROPERTY, now)
++        told = now
++
++
++def select(rows, row):
++    # Kodi selects it a moment later, and what follows reads which one is selected
++    rows.selectItem(row)
++    for _ in range(50):
++        if rows.getSelectedPosition() == row:
++            return True
++        xbmc.sleep(20)
++    return False
++
++
++def first(rows, **properties):
++    for row in range(rows.size()):
++        item = rows.getListItem(row)
++        if all(item.getProperty(name) == value for name, value in properties.items()):
++            return row
++    return None
++
++
++def go(window, where):
++    '''To a page of the window, and to a line of it, as place() wrote it.'''
++    name, loader, category, entry = ([unquote(part) for part in where.split('/')] + ['', ''])[:4]
++    menu = window.getControl(window.guiMenList)
++    page = first(menu, modul=name, menuLoader=loader)
++    if page is None or not select(menu, page):
++        return
++    window.setFocusId(window.guiMenList)
++    window.onFocus(window.guiMenList)
++    if not entry:
++        return
++    rows = window.getControl(window.guiList)
++    group = oe.dictModules[name].struct.get(category, {}).get('settings', {})
++    # One that depends on another, which is off, is not there: the one that brings it is
++    parent = group.get(entry, {}).get('parent', {}).get('entry')
++    for properties in ({'entry': entry}, {'entry': parent}, {}):
++        row = first(rows, category=category, **properties) if None not in properties.values() else None
++        if row is not None and select(rows, row):
++            window.setFocusId(window.guiList)
++            return
+diff --git a/resources/lib/oe.py b/resources/lib/oe.py
+index 3c0ef34..b45b7e8 100644
+--- a/resources/lib/oe.py
++++ b/resources/lib/oe.py
+@@ -533,7 +533,7 @@ def openWizard(setup=None):
+ 
+ 
+ @log.log_function()
+-def openConfigurationWindow():
++def openConfigurationWindow(where=None):
+     global winOeMain, __cwd__, __oe__, dictModules, PIN
+     match = True
+ 
+@@ -568,6 +568,8 @@ def openConfigurationWindow():
+ 
+     if match == True:
+         winOeMain = oeWindows.mainWindow('service-LibreELEC-Settings-mainWindow.xml', __cwd__, 'Default', oeMain=__oe__)
++        # Hades (3.1): the line that was chosen in the search (hades_find.go())
++        winOeMain.wanted = where
+         winOeMain.doModal()
+         for strModule in dictModules:
+             dictModules[strModule].exit()
+diff --git a/resources/lib/oeWindows.py b/resources/lib/oeWindows.py
+index 0fe64f3..b8e1b5a 100644
+--- a/resources/lib/oeWindows.py
++++ b/resources/lib/oeWindows.py
+@@ -50,6 +50,7 @@ class mainWindow(xbmcgui.WindowXMLDialog):
+ 
+     def __init__(self, *args, **kwargs):
+         self.visible = False
++        self.wanted = None
+         self.activePage = None
+         self.lastMenu = -1
+         self.lastEntry = -1
+@@ -119,6 +120,10 @@ class mainWindow(xbmcgui.WindowXMLDialog):
+                         self.addMenuItem(module.menu[men]['name'], dictProperties)
+         self.setFocusId(self.guiMenList)
+         self.onFocus(self.guiMenList)
++        wanted, self.wanted = self.wanted, None
++        if wanted:
++            import hades_find
++            hades_find.go(self, wanted)
+ 
+     @log.log_function()
+     def addMenuItem(self, strName, dictProperties):
+@@ -224,6 +229,12 @@ class mainWindow(xbmcgui.WindowXMLDialog):
+             with self._menu_lock:
+                 self._pending_menu = None
+             raise
++        # Hades (3.1): what of this page is on this PC is known now, for the search
++        try:
++            import hades_find
++            hades_find.tell()
++        except Exception as e:
++            log.log(f'the settings for the search: {e!r}', log.ERROR)
+         if error is not None:
+             raise error
+ 
+diff --git a/resources/skins/Default/1080i/service-LibreELEC-Settings-mainWindow.xml b/resources/skins/Default/1080i/service-LibreELEC-Settings-mainWindow.xml
+index 1d8851f..36639d0 100644
+--- a/resources/skins/Default/1080i/service-LibreELEC-Settings-mainWindow.xml
++++ b/resources/skins/Default/1080i/service-LibreELEC-Settings-mainWindow.xml
+@@ -8,7 +8,6 @@
+             <control type="image">
+                 <depth>DepthBackground</depth>
+                 <aspectratio>scale</aspectratio>
+-                <animation effect="fade" start="100" end="79" time="0" condition="Player.HasMedia + String.IsEmpty(Window(videos).Property(PlayingBackgroundMedia))">Conditional</animation>
+                 <animation effect="fade" start="0" end="100" time="300" condition="Window.Previous(fullscreenvideo) | Window.Previous(startup)">WindowOpen</animation>
+                 <texture>ground.jpg</texture>
+                 <colordiffuse>FFFFFFFF</colordiffuse>
+diff --git a/service.py b/service.py
+index e42b363..05e0bc8 100644
+--- a/service.py
++++ b/service.py
+@@ -63,6 +63,9 @@ class Service_Thread(threading.Thread):
+             # Hades: from the settings of the skin (default.py)
+             if message == 'hades-check':
+                 threading.Thread(target=self.hades_check, daemon=True).start()
++            # Hades: from the search of Kodi (default.py)
++            if message.startswith('hades-open '):
++                threading.Thread(target=self.hades_open, args=(message.partition(' ')[2],), daemon=True).start()
+             if message == 'exit':
+                 self.stopped = True
+ 
+@@ -78,6 +81,16 @@ class Service_Thread(threading.Thread):
+         else:
+             system.run_check(back=False)
+ 
++    @log.log_function()
++    def hades_open(self, where):
++        window = getattr(oe, 'winOeMain', None)
++        if window is None or not window.visible:
++            oe.openConfigurationWindow(where)
++        elif hasattr(window, 'wanted'):
++            # (it is open, and it is not the wizard)
++            import hades_find
++            hades_find.go(window, where)
++
+     # Hades: one at a time; another one meanwhile is for the same
+     HADES_UPDATE = threading.Lock()
+ 
+@@ -145,6 +158,15 @@ def tell_clean():
+         log.log(f'a clean start: {e!r}', log.ERROR)
+ 
+ 
++def tell_settings():
++    # (Hades, 3.1: hades_find.tell(), what the search of Kodi finds of these settings)
++    try:
++        import hades_find
++        hades_find.tell()
++    except Exception as e:
++        log.log(f'the settings for the search: {e!r}', log.ERROR)
++
++
+ def installer_answers():
+     # (Hades, 3.0: hades_setup, what the person answered in the installer, put in place before the wizard; whatever goes
+     # wrong there, the wizard asks it all as always. Not in the safe mode of Kodi, which changes nothing)
+@@ -261,6 +283,7 @@ class Monitor(xbmc.Monitor):
+         dbus_utils.LOOP_THREAD.start()
+         oe.load_modules()
+         oe.start_service()
++        tell_settings()
+         service_thread = Service_Thread()
+         service_thread.start()
+         threading.Thread(target=tell_clean, daemon=True).start()

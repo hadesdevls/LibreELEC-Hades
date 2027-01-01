@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:20:00 +0000
+Subject: [PATCH] updates: the newest app for a phone, once the channel has one
+
+An app for a phone can come out when it is ready, and not with a version
+of Hades, only if the Hades that is already installed can say that it
+exists. The channel may now have hades-app.json next to its manifest,
+signed by the release keys, with the package, the version, its number and
+the page where a person gets it. It names no file and nothing of it is
+fetched or installed: Kodi offers that page to the phone, which asks
+nobody by itself.
+
+It is a file of its own because the manifest takes no field that the
+versions that are out do not know. While the channel has none, and today
+it has none, nothing on the TV or on the page speaks of an app.
+
+It is looked for right after a look at the manifest that could be made, so
+never where the looks are off, and only with "Hades in your browser" on.
+As the list of releases, it is not taken when it is older than the one
+taken before, or another one with its serial.
+---
+ resources/lib/hades_update.py    | 53 ++++++++++++++++++++++++++++++++
+ resources/lib/modules/updates.py | 29 ++++++++++++++++++-
+ 2 files changed, 81 insertions(+), 1 deletion(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 428730c..0f30e70 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -221,6 +221,17 @@ RELEASES_SIGNATURE_FORMAT = 'hades-update-releases-signature-1'
+ RELEASES_PREFIX = b'hades-update-releases-1\n'
+ RELEASES_MAX = 256 * 1024
+ RELEASES_COUNT = 200
++# The newest app for a phone ("Hades in your browser"; docs/phone-protocol.md), with the release keys. The channel has
++# none until there is one: it is what makes the page and the TV speak of an app at all
++APP_NAME = 'hades-app.json'
++APP_FORMAT = 'hades-update-app-1'
++APP_SIGNATURE_FORMAT = 'hades-update-app-signature-1'
++APP_PREFIX = b'hades-update-app-1\n'
++APP_MAX = 4096
++APP_FIELDS = frozenset(('format', 'channel', 'serial', 'issued', 'app'))
++NEWEST_FIELDS = frozenset(('package', 'version', 'code', 'page'))
++APP_PACKAGE = re.compile(r'[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,9}')
++APP_VERSION = re.compile(r'[a-z0-9][a-z0-9._-]{0,15}')
+ RELEASES_FIELDS = frozenset(('format', 'channel', 'serial', 'issued', 'releases'))
+ ENTRY_FIELDS = frozenset(('version', 'serial', 'min_serial', 'arch', 'notes', 'file', 'image'))
+ ENTRY_OPTIONAL = frozenset(('notes',))
+@@ -241,6 +252,7 @@ CHAIN_MAX = 16
+ KEPT_POLICY_NAME = 'policy.json'
+ KEPT_MANIFEST_NAME = 'manifest-serial.json'
+ KEPT_RELEASES_NAME = 'releases-serial.json'
++KEPT_APP_NAME = 'app-serial.json'
+ # (the signed list of releases and its signature, kept next to a file of a release chosen from it: keep_releases_proof)
+ RELEASES_PROOF_NAMES = ('hades-releases.json', 'hades-releases.json.sig')
+ # (what proves a file of a release: the manifest kept next to it, or the list of releases kept next to it)
+@@ -1144,6 +1156,47 @@ def fetch_releases(channel, trust, trust_dir=None, timeout=30, context=None):
+     return c, data, signature
+ 
+ 
++def fetch_app(channel, trust, trust_dir=None, timeout=30, context=None):
++    '''The newest app for a phone that the channel knows, next to its manifest (APP_NAME and its signature): the object
++    "app" of it, signed by a key of trust, of the channel, and not older than the newest taken before, nor another one
++    with its serial (kept in TRUST_DIR before it is used). It names a page for a person to open and no file: nothing of
++    it is fetched or installed here. Raises ChannelError (Missing: there is no app).'''
++    data, signature = fetch_pair(urllib.parse.urljoin(channel.url, APP_NAME), APP_MAX, timeout, context)
++    _verify_one(data, signature, trust.keys, APP_PREFIX, APP_SIGNATURE_FORMAT, APP_MAX, 'newest app')
++    try:
++        a = strict_json(data)
++        if not isinstance(a, dict) or a.get('format') != APP_FORMAT:
++            raise ValueError('not a newest app of this format')
++        fields(a, APP_FIELDS, what='the newest app')
++        if a['channel'] != channel.name:
++            raise ValueError(f'for channel {a["channel"]!r}, not {channel.name!r}')
++        if not whole(a['serial'], 1, 2 ** 53):
++            raise ValueError('serial')
++        parse_time(a['issued'])
++        app = a['app']
++        fields(app, NEWEST_FIELDS, what='the app')
++        if not isinstance(app['package'], str) or not APP_PACKAGE.fullmatch(app['package']):
++            raise ValueError('package')
++        if not isinstance(app['version'], str) or not APP_VERSION.fullmatch(app['version']):
++            raise ValueError('version')
++        if not whole(app['code'], 1, 2100000000):
++            raise ValueError('code')
++        if not https_url(app['page']) or '@' in app['page']:
++            raise ValueError('page')
++    except (ValueError, UnicodeDecodeError, OverflowError) as e:
++        raise Untrusted(f'the newest app is not a valid one: {e}') from None
++    digest = hashlib.sha256(data).hexdigest()
++    taken, taken_digest = taken_releases_list(os.path.join(_trust_folder(trust_dir), KEPT_APP_NAME), channel.name)
++    if a['serial'] < taken or (a['serial'] == taken and taken_digest != digest):
++        raise Untrusted(f'newest app {a["serial"]} is older than {taken}, taken before, or another one with its serial')
++    if a['serial'] > taken:
++        try:
++            keep_releases_list(os.path.join(_trust_dir(trust_dir), KEPT_APP_NAME), channel.name, a['serial'], digest)
++        except OSError as e:
++            raise ChannelError(f'newest app {a["serial"]} cannot be kept: {e}') from None
++    return app
++
++
+ def taken_releases_list(path, channel_name):
+     '''(serial, SHA-256) of the newest list of releases taken from the channel (keep_releases_list): (0, None) when there
+     is none, and a SHA-256 of None where the serial was kept without it (by a client of before).'''
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 7e75bad..0e443fd 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -819,7 +819,8 @@ class updates(modules.Module):
+             log.log('Update in progress (exit)', log.DEBUG)
+             return
+         if not self.UPDATE_REQUEST_URL:
+-            self.hades_tell_phone(self.hades_check(force=force))
++            if self.hades_tell_phone(self.hades_check(force=force)) is not None:
++                self.hades_look_for_app()
+             return
+         if self.struct['update']['settings']['SubmitStats']['value'] == '1':
+             systemid = oe.SYSTEMID
+@@ -1106,6 +1107,30 @@ class updates(modules.Module):
+             self.hades_publish('failed', why=why)
+         return verdict
+ 
++    # Hades: the newest app for a phone, once the channel has one, for the same page: hades.app, with "package", "version",
++    # "code" and "page". Kodi speaks of an app only while this is there
++    HADES_APP = 'hades.app'
++    # (the setting: the file that its socket needs)
++    HADES_BROWSER = '/storage/.cache/hades-web/on'
++
++    def hades_look_for_app(self):
++        '''The newest app for a phone, right after a look at the update channel that could be made, and only with "Hades in
++        your browser" on. The phone asks nobody. None in the channel is no error: there is none yet, or not any longer.'''
++        if not os.path.exists(self.HADES_BROWSER):
++            return
++        window = xbmcgui.Window(10000)
++        try:
++            app = hades_update.fetch_app(self.hades_channel, self.hades_trust, self.HADES_TRUST)
++        except hades_update.Missing:
++            log.log('Update channel: no app for a phone in the channel', log.DEBUG)
++            window.clearProperty(self.HADES_APP)
++            return
++        except (hades_update.ChannelError, OSError) as e:
++            # (what was taken before stays: it was signed too)
++            log.log(f'Update channel: the newest app for a phone is not taken ({type(e).__name__}): {e}', log.WARNING)
++            return
++        window.setProperty(self.HADES_APP, json.dumps(app))
++
+     @log.log_function()
+     def hades_look_for_phone(self):
+         '''A look at the update channel that a phone asked for: nothing of it goes to the screen. Returns what it
+@@ -1124,6 +1149,8 @@ class updates(modules.Module):
+         if verdict is None and not getattr(self, 'hades_said', None):
+             self.hades_publish('failed')
+             return None
++        if verdict is not None:
++            self.hades_look_for_app()
+         return self.hades_tell_phone(verdict)
+ 
+     @log.log_function()
+-- 
+2.53.0
+

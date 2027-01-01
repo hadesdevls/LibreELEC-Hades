@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:49:09 +0000
+Subject: [PATCH] service: open the settings again after Kodi closed their
+ window
+
+Kodi closes every dialog, without a word to what opened it, with
+Dialog.Close(all,true): the button of the skin for the full screen does,
+and so can a key, another add-on or a remote. The window of these settings
+went on counting as open: they did not open again until Kodi was started
+again, and what had opened it waited for ever.
+
+Before the window is taken for open, it is looked for on the screen. One
+that is not there any more is closed here as well, so that what opened it
+ends, and then it opens as ever. The service goes on listening meanwhile.
+---
+ service.py | 35 ++++++++++++++++++++++++++---------
+ 1 file changed, 26 insertions(+), 9 deletions(-)
+
+diff --git a/service.py b/service.py
+index 05e0bc8..dfa2d84 100644
+--- a/service.py
++++ b/service.py
+@@ -48,12 +48,8 @@ class Service_Thread(threading.Thread):
+             conn.close()
+             log.log(f'Received {message}', log.INFO)
+             if message == 'openConfigurationWindow':
+-                if not hasattr(oe, 'winOeMain'):
+-                    threading.Thread(target=oe.openConfigurationWindow).start()
+-                else:
+-                    if oe.winOeMain.visible != True:
+-                        threading.Thread(
+-                            target=oe.openConfigurationWindow).start()
++                # (Hades: not here: a window that Kodi closed is waited for, hades_window())
++                threading.Thread(target=self.hades_open).start()
+             # Hades: from the page that a phone controls this system with (updates.py, HADES_PHONE)
+             if message in ('hades-update-look', 'hades-update-install'):
+                 threading.Thread(target=self.hades_update, args=(message == 'hades-update-install',), daemon=True).start()
+@@ -73,7 +69,7 @@ class Service_Thread(threading.Thread):
+     def hades_check(self):
+         # (the check of the window of the settings, without that window: behind its code where it has one, and where
+         # there is nothing to check with, the window itself, which says what there is)
+-        if getattr(oe, 'winOeMain', None) is not None:
++        if self.hades_window() is not None:
+             return
+         system = oe.dictModules.get('system')
+         if oe.PIN.isEnabled() or system is None or not system.can_check():
+@@ -81,12 +77,33 @@ class Service_Thread(threading.Thread):
+         else:
+             system.run_check(back=False)
+ 
++    # Hades: Kodi can close this window without telling it (Dialog.Close(all,true), as the button for the full screen of
++    # the skin does): it went on counting as open, and these settings did not open again until Kodi was started again.
++    # One that is not on the screen any more is closed here as well: what opened it ends, and there is none.
++    HADES_WINDOWS = ('service-LibreELEC-Settings-mainWindow.xml', 'service-LibreELEC-Settings-wizard.xml')
++
+     @log.log_function()
+-    def hades_open(self, where):
++    def hades_window(self):
+         window = getattr(oe, 'winOeMain', None)
++        if (window is None or not window.visible or
++                any(xbmc.getCondVisibility(f'Window.IsActive({name})') for name in self.HADES_WINDOWS)):
++            return window
++        log.log('Kodi closed the window of the settings', log.INFO)
++        window.visible = False
++        window.close()
++        # (5 s at most: what opened it puts away what its pages have open)
++        for i in range(50):
++            if getattr(oe, 'winOeMain', None) is not window:
++                break
++            xbmc.sleep(100)
++        return getattr(oe, 'winOeMain', None)
++
++    @log.log_function()
++    def hades_open(self, where=None):
++        window = self.hades_window()
+         if window is None or not window.visible:
+             oe.openConfigurationWindow(where)
+-        elif hasattr(window, 'wanted'):
++        elif where is not None and hasattr(window, 'wanted'):
+             # (it is open, and it is not the wizard)
+             import hades_find
+             hades_find.go(window, where)
