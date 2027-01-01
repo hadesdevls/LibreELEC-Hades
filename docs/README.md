@@ -14,7 +14,9 @@ More detail than the [README](../README.md) gives, for those who want to know wh
 - [How updates are kept safe](updates.md): how LibreELEC Hades makes sure that what it installs is a version that its maintainer published, and what you can choose.
 - [What has been tested](tested.md): where Hades has been seen working, on my PC and in the reports of other people, each with its source.
 - [Known limits](known-limits.md): what each kind of graphics, connection and display allows, and how to get the most from it.
+- [The protocol for phones](phone-protocol.md): for whoever writes a program that controls LibreELEC Hades from a phone: how it is found, how it is let in, every order and what comes back.
 - [Building](building.md): how to build the image and the installers from this repository.
+- [The Hades skin in another Kodi](skin.md): the look of LibreELEC Hades as an add-on for Kodi 22 on any system: how to install it, what it has, what only LibreELEC Hades has, and how it is updated.
 - [For skins](skins.md): the properties that skins and add-ons can show: what a video is, what goes out to the display and the receiver, and what the display declares.
 
 The credits, with the source of each, are in [CREDITS.md](../CREDITS.md); the licenses, in [NOTICE.md](../NOTICE.md); how to report a security problem, in [SECURITY.md](../SECURITY.md).

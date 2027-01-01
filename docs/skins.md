@@ -1,6 +1,6 @@
 # For skins
 
-LibreELEC Hades publishes what a video is, what goes out to the display and the receiver, and what the display declares, as properties of the Home window, so that any skin or add-on can show them: `$INFO[Window(Home).Property(hades.sum.vbadge)]` in a skin, or `xbmc.getInfoLabel('Window(Home).Property(hades.sum.vbadge)')` in an add-on. They are the values of the player information, worked out by the same code, and are read from what LibreELEC Hades already holds: reading them asks nothing of the graphics card or the kernel.
+LibreELEC Hades publishes what a video is, what goes out to the display and the receiver, and what the display declares, as properties of the Home window, so that any skin or add-on can show them: `$INFO[Window(Home).Property(hades.sum.vbadge)]` in a skin, or `xbmc.getInfoLabel('Window(Home).Property(hades.sum.vbadge)')` in an add-on. They are the values of the player information, worked out by the same code, and are read from what LibreELEC Hades already holds: reading them asks nothing of the graphics card or the kernel, except for the shape of the film (`hades.video.area`): its pictures are measured twice a second while the player information is open or an add-on asks.
 
 ## Opening the player information
 
@@ -8,7 +8,7 @@ During video playback, press **O** to open the skin's player information. If the
 
 To open the Hades pages directly, assign `ActivateWindow(hadesplayerinfo)` to a remote button or a keyboard shortcut. A skin can supply `DialogHadesPlayerInfo.xml`. Hades supplies the dialog when that file is absent.
 
-With *Show the player information of Hades first* on (`videoscreen.hadesplayerinfofirst`, 3.0), **O** opens the Hades pages in such a skin, the second press the skin's own dialog, and the third closes it. `ActivateWindow(hadesplayerinfo,playback)` opens them on the Playback page.
+With *Show Hades player information first* on (`videoscreen.hadesplayerinfofirst`, 3.0), **O** opens the Hades pages in such a skin, the second press the skin's own dialog, and the third closes it. `ActivateWindow(hadesplayerinfo,playback)` opens them on the Playback page.
 
 In 3.0 a skin that provides the full set of pages, including the overview and Dolby Vision, can use `<window hadesplayerinfo="full">` in `DialogPlayerProcessInfo.xml`. Set `hadesplayerinfo="partial"` to keep the second press available, for example when a page depends on an optional add-on. Without this attribute Hades recognizes the original Estuary and standalone page layouts after resolving includes. A badge or a single property alone keeps the second press available.
 
@@ -25,13 +25,28 @@ While the player information is open, or while an add-on [asks for the details](
 | Property | What it holds |
 | --- | --- |
 | `hades.sum.state` | `ok`, `note` (something worth knowing) or `warn` (something is wrong) |
-| `hades.sum.head` | The heading: what goes out, against what the video is. `dv`, `hdr10plus`, `hdr10`, `hlg` and `sdr` for a video that goes out as it was made; since 3.0.1, `hdr10_adapted` for HDR10 whose light is fitted to the display, and `sdr_as_hdr10` for SDR that goes out in HDR10; `dv_hdr10`, `dv_sdr` or `hdr10plus_hdr10` for one that goes out as something else; `hdr_as_sdr` and `hdr_lost` for HDR sent as SDR, by choice or not |
+| `hades.sum.head` | The heading: what goes out, against what the video is. `dv`, `hdr10plus`, `hdr10`, `hlg` and `sdr` for a video that goes out as it was made; since 3.0.1, `hdr10_adapted` for HDR10 whose light is fitted to the display, and `sdr_as_hdr10` for SDR that goes out in HDR10; since 3.1, `sdr_as_dv` for SDR that goes out in Dolby Vision; `dv_hdr10`, `dv_sdr` or `hdr10plus_hdr10` for one that goes out as something else; `hdr_as_sdr` and `hdr_lost` for HDR sent as SDR, by choice or not |
 | `hades.sum.code` | What the sentence says, such as `ok`, `dv_not_native`, `hdr_to_sdr`, `frames_dropped`, `frames_gpu`, `rate_mismatch`, `audio_decoded` or `hdr10plus_not_sent` |
 | `hades.sum.arg` | The reason or the number that the sentence has in it, or empty |
 | `hades.sum.todo` | What to do about it, such as `tv`, `mode`, `rate`, `hdr` or `system`, or empty |
 | `hades.sum.more` | How many other things are worth saying |
 
 A code that a skin does not know can appear in a later version: show the state and a general sentence for it. The pages of LibreELEC Hades in `system/hades` have the words for every code.
+
+### What is done with the video, and why
+
+Since 3.1, for as long as a video plays, with the player information open or not. Every sentence is in the language of the interface, ready to be shown as it is. They change only when what is done changes, and never more than twice a second.
+
+| Property | What it holds |
+| --- | --- |
+| `hades.now.state` | `full` (it goes out as it was made), `other` (it goes out in another way) or `less` (its fidelity was lowered); empty while it is not known, such as the first seconds of a video |
+| `hades.now.what` | What is done: "Dolby Vision with its enhancement layer (FEL), at full quality", "Dolby Vision rebuilt, sent as HDR10" |
+| `hades.now.why` | Why, in one sentence or two; empty where there is nothing to explain, or it is not known. Leave room for it to scroll |
+| `hades.now.code` | The reason as a code: one of those of `hades.dv.reason`, or `step` (the graphics card does not keep up with the faithful drawing), `guistep` (only while something is over the video), `felgap` (the enhancement layer is missing), `upscaler` (the upscaler was turned off), `mapped` (HDR10 fitted to the display) and others. A later version can have more |
+| `hades.now.since` | The time of the video at which it began; empty where the video began so |
+| `hades.now.was` | What was done before that, in the words of `hades.now.what`; empty where the video began so |
+
+`state` speaks of what LibreELEC Hades does by itself. What the viewer changed in the picture is in `hades.pic.changed`.
 
 ### The Playback page
 
@@ -45,7 +60,8 @@ Since 3.0, while the player information is open:
 | `hades.conn.arrivingbar`, `.takesbar` | What arrives and what the film takes, as two bars of the same scale: whole numbers from 0 to 100, the larger one 100. A `progress` control takes them with `<info>Window(Home).Property(...)</info>` |
 | `hades.ev.lost` | The pictures lost since the video began, and the time played, in words |
 | `hades.ev.lostearly` | How many of them were at the start or just after a jump or a pause, in words; empty where none was |
-| `hades.ev.1.time`, `hades.ev.1.text` to `hades.ev.8.*` | The last events, the newest first |
+| `hades.ev.1.time`, `hades.ev.1.text` to `hades.ev.8.*` | The last events, the newest first. Since 3.1, `hades.ev.1.why` to `hades.ev.8.why` say why each one happened, empty where it is not known, and `hades.ev.1.kind` to `hades.ev.8.kind` are `shape` where the film itself changed the shape of its picture, which is no fault: give it another color. Those have the lines that the faults leave |
+| `hades.video.area`, `hades.video.areafrom` | Since 3.1 for every video: the film without the black bars that are in its pictures ("3840x1608 (2.39:1)"), and who says it: `film` (its metadata), `measured` (its pictures) or `wait`, where it is not known yet and `hades.video.area` is empty. Empty where nothing can say it |
 | `hades.fix.name`, `hades.fix.value` | The setting that decides what the first line says, and its value; empty where there is none to change |
 | `hades.mini.corner`, `hades.mini.gaveway` | The corner of the line over the video, and `yes` where it went away for this video |
 | `hades.share.file`, `hades.share.image` | The text of this playback that was saved, and the picture of its QR code |
@@ -101,9 +117,11 @@ Version 1 has five parts separated by `|`. Fields inside each part use `:`. Skip
 
 For example, `1|sdr:0:0:-:1920:1080:23976|64568:3:64574:0|sdr:0:47952|-` describes 1920x1080 SDR at 23.976 fps upscaled with FSRCNNX x2 (16-0-4-1), with no Hades tone curve, sent as SDR at 47.952 Hz. The source dimensions alone do not specify the scan.
 
-## Controlling the video analyzer
+<a id="controlling-the-video-analyzer"></a>
 
-The analyzer is a window of Hades, the same in every skin: a skin does not have to draw it, only to offer it. Since 3.0 a skin or a remote can also open one view directly. Play a video full screen. Its setting comes on. Where somebody turned it off (*Settings > Player > Videos*, Expert), `HadesScopes` and the button of the player information ask whether to turn it on, and open it; the others do nothing.
+## Controlling the video analyser
+
+The analyser is a window of Hades, the same in every skin: a skin does not have to draw it, only to offer it. Since 3.0 a skin or a remote can also open one view directly. Play a video full screen. Its setting comes on. Where somebody turned it off (*Settings > Player > Videos*, Expert), `HadesScopes` and the button of the player information ask whether to turn it on, and open it; the others do nothing.
 
 | Action | Result |
 | --- | --- |
@@ -116,22 +134,23 @@ The analyzer is a window of Hades, the same in every skin: a skin does not have 
 | `PlayerControl(HadesScopesColours)` | Show the colors on the CIE 1931 chart |
 | `PlayerControl(HadesScopesFilm)` | Show the light of the whole film, as far as it was seen |
 | `PlayerControl(HadesScopesAll)` | Show all of it at once |
-| `PlayerControl(HadesScopesClose)` | Close the analyzer if open |
+| `PlayerControl(HadesScopesSound)` | Show the sound: each speaker, the voices and the loudness (since 3.1) |
+| `PlayerControl(HadesScopesClose)` | Close the analyser if open |
 
-While it is open, Left and Right change the view, Up and Down the size, OK marks the limits on the picture and Back closes it. Small in a corner, it leaves Left, Right and OK to the video, and Down moves it to the next corner. The other keys keep their use. Disc menus and modal dialogs keep their normal controls.
+While it is open, Left and Right change the view, Up and Down the size, OK marks the limits on the picture (in the view of the sound, it makes the voices louder) and Back closes it. Small in a corner, it leaves Left, Right and OK to the video, and Down moves it to the next corner. The other keys keep their use. Disc menus and modal dialogs keep their normal controls.
 
-Use `Window.IsActive(hadesscopes)` for the dialog. While it is open, `Window(hadesscopes).Property(hades.scopes.view)` is `light`, `wave`, `colours`, `film` or `all`, `hades.scopes.size` is `small`, `normal` or `large`, and `hades.scopes.mode` says what the waveform shows: `luma`, `rgb` or `apart`. To offer the control, check `System.GetBool(videoplayer.hadesscopes)`, `Player.HasVideo` and `Window.IsActive(fullscreenvideo)`.
+Use `Window.IsActive(hadesscopes)` for the dialog. While it is open, `Window(hadesscopes).Property(hades.scopes.view)` is `light`, `wave`, `colours`, `film`, `all` or `sound`, `hades.scopes.size` is `small`, `normal` or `large`, and `hades.scopes.mode` says what the waveform shows: `luma`, `rgb` or `apart`. To offer the control, check `System.GetBool(videoplayer.hadesscopes)`, `Player.HasVideo` and `Window.IsActive(fullscreenvideo)`.
 
-Read `Window(hadesscopes).Property(hades.scopes.measurement)` before showing any of its figures elsewhere. The dialog clears its properties when it closes.
+Read `Window(hadesscopes).Property(hades.scopes.measurement)` before showing any of its figures elsewhere. The dialog clears its properties when it closes. The view of the sound has figures of its own, `hades.scopes.sound.*`, and `hades.scopes.say` is its sentence: what `measurement` says is of the picture.
 
 | Value | Meaning |
 | --- | --- |
 | `waiting` | The first plot for this view has yet to arrive. The previous plot can still be visible with its own title. |
 | `measured` | The displayed plot matches the requested view. |
 | `late` | The last plot is still visible while late frames hold off measurements. |
-| `separate-plane` | The video is on a separate plane that the analyzer cannot read. |
+| `separate-plane` | The video is on a separate plane that the analyser cannot read. |
 | `no-compute` | The graphics driver could not start the measurement. |
-| `stopped` | The analyzer stopped measuring to protect playback. |
+| `stopped` | The analyser stopped measuring to protect playback. |
 
 ## Subtitles above your controls
 
@@ -166,16 +185,37 @@ Since 2.0 these are published with the player information closed too: once the p
 | `hades.out.vrr` | VRR: `follows` (a video at its own rate), `repeats` (each picture shown more than once, below the display's VRR minimum), `dv` (native Dolby Vision, which changes the mode), `on`, `nomode`, `setting`, `held`, `offered`, `none` or `unknown` |
 | `hades.out.stereo` and `hades.out.stereo3d` | How a 3D output goes: `fp` (frame packing), `tab`, `sbs` or `other`, empty for 2D; and what a 3D video goes out as there |
 | `hades.video.eye` and `hades.out.eye` | Since 3.0.1. What each eye has of a 3D video, such as `3840x2160`, and what each eye gets of a 3D output, such as `1920x2160`; the second is empty in 2D |
-| `hades.out.adapt` and `hades.out.adaptpeaks` | HDR10 and HDR10+ adapted to the display: `always`, `brighter`, `notbrighter` or `no`, empty where nothing is to be said; and the peaks, such as `4000 > 800` |
-| `hades.sum.abadge` | The badge of the sound, such as `TrueHD Atmos 7.1.2`, `DTS-HD MA 5.1` or `DD+ 5.1, no Atmos` (Atmos decoded here, without its objects) |
+| `hades.out.adapt` and `hades.out.adaptpeaks` | Adapt HDR10 and HDR10+ to my display: `always`, `brighter`, `notbrighter` or `no`, empty where nothing is to be said; and the peaks, such as `4000 > 800` |
+| `hades.sum.abadge` | The badge of the sound, such as `TrueHD Atmos 7.1.2`, `DTS-HD MA 5.1`, `DD+ 5.1, no Atmos` or `DTS-HD MA 7.1, no DTS:X` (objects decoded here, without them). Since 3.1 its words are in the language of the interface; `hades.sum.abadge.en` has them in English, for the conditions of a skin |
 | `hades.audio.path` | `bitstream` (passed through), `pcm` (decoded) or `none` |
 | `hades.audio.format` | The format passed through |
 | `hades.av.state` and `hades.av.offset` | Since 3.0.1. Whether the picture leaves together with its sound: `together`, `late` or `early` (the picture, against the sound), and how far from it in ms. What the display or the receiver delays is not in it. Empty until it is measured |
 | `hades.audio.channels`, `hades.audio.rate` and `hades.audio.bits` | What goes out: the channels, the sample rate, and the bits of PCM (`float` for floating point) |
-| `hades.audio.why` | Why the sound is decoded: `syncdisplay` (Kodi's *Sync playback to display* keeps it from passing through), `passthroughoff` (passthrough is off) or `codecoff` (passthrough is off for this format) |
+| `hades.audio.why` | Why the sound is decoded: `syncdisplay` (Kodi's *Sync playback to display* keeps it from passing through), `passthroughoff` (passthrough is off), `codecoff` (passthrough is off for this format) or, since 3.1, `notdeclared` (the display or receiver declares other formats that are passed through, and not this one) |
 | `hades.audio.objects`, `hades.audio.spk` and `hades.audio.spkobj` | The plan of the speakers of the player information: what it says of the objects of the sound, and the speakers that it marks |
+| `hades.room` | Since 3.1. Whether [the room of the speakers](#the-room-of-the-speakers) can be drawn: `room` while it is, `plan` where the graphics card cannot draw it, and empty until one of the two is known |
 
 `hades.src.*`, `hades.dv.*`, `hades.out.hdrtype` (`dolbyvision`, `hdr10plus`, `hdr10`, `hlg` or `sdr`, from what the driver holds) and `hades.out.eotf` are published as before 2.0.
+
+## The room of the speakers
+
+Since 3.1. `<control type="hadesroom">` draws the speakers of what plays as they stand in a room, each one lit by the sound that it has at that moment. It needs nothing but its place:
+
+```xml
+<control type="hadesroom">
+	<left>0</left>
+	<top>0</top>
+	<width>548</width>
+	<height>442</height>
+	<font>HadesPanelSmall</font>
+	<textcolor>FFF7F6F2</textcolor>
+	<visible>!String.IsEqual(Window(Home).Property(hades.room),plan)</visible>
+</control>
+```
+
+The font and the color are those of the short name over each speaker. It takes no focus. It turns a little when it appears and then stays, and while it can be seen it is drawn up to thirty times a second, or less often if the film needs the graphics card. Hidden, it costs nothing. Its background is clear, so put it over a dark one.
+
+A graphics card that cannot draw it sets `Window(Home).Property(hades.room)` to `plan`. Offer something else there, as the `Audio` page of the player information in Estuary does with its speakers seen from above.
 
 ## What a skin can ask of the lists
 
@@ -187,31 +227,91 @@ Since 3.0. A skin that asks for none of this, as Estuary, works as it does in Ko
 
 **No ".." among the covers.** `<views hideparent="movies,tvshows">50,500</views>` leaves ".." out of the lists with that content, where it would be a card without a cover among the others. *Back* goes up as always, a list with nothing else keeps it, and the setting *Show parent folder items* still rules in the rest.
 
-**The language of a track by its name.** `System.LanguageName(ListItem.AudioLanguage)` is what the language of the interface calls the language of a code: "Inglés" and not "eng". It takes a code, a tag or another label. `VideoPlayer.AudioLanguageEx` and `VideoPlayer.SubtitlesLanguageEx` say the same of what plays. The labels without it keep the code, for the conditions of a skin.
+**A list that is longer than its row.** Since 3.1, a list can say with its property `node.row` that only its first items are for a row, as `videodb://continuewatching/` does with what was left long ago. A row of a skin shows that many, and with `browse="auto"` a last one that opens the whole list. With `sortby` it is not taken into account.
+
+**The letters of a list, with its scroll bar.** Since 3.1. With `<letters>Container.SortMethod(1)</letters>` in a control of the type `scrollbar`, a condition, the arrows on the bar go from each letter of the list to the next while the condition is true, and `Control.GetLabel(id)` of the bar is the letter of now. Past the last letter, and while it is false, it goes by pages. A control of the type `hadesletters` draws them:
+
+```xml
+<control type="hadesletters" id="601">
+	<right>50</right>
+	<width>44</width>
+	<height>760</height>
+	<orientation>vertical</orientation>
+	<pagecontrol>60</pagecontrol>
+	<texturesliderbackground border="28" colordiffuse="F215171C">hades/r28.png</texturesliderbackground>
+	<texturesliderbarfocus>hades/round.png</texturesliderbarfocus>
+	<font>font12</font>
+	<textcolor>grey</textcolor>
+	<focusedcolor>black</focusedcolor>
+	<visible>Control.HasFocus(60)</visible>
+</control>
+```
+
+`<pagecontrol>` is the id of the bar, which has to be the one of the list. The background is as long as the letters take, and the other picture goes behind the current letter, as a square. Where they do not all fit, the ones around it are drawn. A click, a finger or the wheel of a mouse go to a letter; give the control an id of its own for that. The arrows are always those of the bar.
+
+**The language of a track by its name.** `System.LanguageName(ListItem.AudioLanguage)` is what the language of the interface calls the language of a code: "Inglés" and not "eng". It takes a code, a tag or another label. `VideoPlayer.AudioLanguageEx` and `VideoPlayer.SubtitleLanguageEx` say the same of what plays. The labels without it keep the code, for the conditions of a skin.
 
 **A row with one line or with several.** In the selection dialog (`DialogSelect.xml`), each row of the list with details has the property `hades.oneline`: true where the text under its name fits in one line, so that a skin can center the two. To measure it with your own letter, give the dialog a label with the id 9 that nobody sees, with the font and the width of that line. Without it, Kodi goes by the number of letters.
 
-**A row that does not fit whole.** With `<fadepartial>true</fadepartial>` in a control of the type `grouplist`, a row of which only a part fits fades while the list moves, and is gone before the edge of the list reaches its text. The row that has the focus is always seen, and so is one that is taller than the list.
+**A row that does not fit whole.** With `<fadepartial>true</fadepartial>` in a control of the type `grouplist`, a row of which only a part fits fades while the list moves, and is gone before the edge of the list reaches its text. The row that has the focus is always seen, and so is one that is taller than the list. With `<wholeonly>true</wholeonly>` (since 3.1) nothing is seen of a control until all of it fits, for a row of badges, whose frames show any cut.
 
 ## The picture on another display
 
 Since 3.0. The built-in function `Action(switchdisplay)` moves the picture to the next display of the same graphics card. `System.CanSwitchDisplay` is true while there is one, and `System.SwitchDisplayLabel` is the text for its button, such as "Show on LG TV", empty while there is none. The power menu of Estuary has it so.
 
-Since 3.0.1. The built-in function `Action(resendsignal)` sends the signal to the display again, for one that shows no picture, or a wrong one, after a change of mode: the output goes off for half a second and on again, and a video that plays waits and goes on. It works with any graphics card.
+Since 3.0.1. The built-in function `Action(resendsignal)` sends the signal to the display again, for one that shows no picture, or a wrong one, after a change of mode: the output goes off for half a second and on again, and a video that plays waits and goes on. It works with any graphics card. Since 3.1, called again within a minute it may change the form of Dolby Vision of that video, and ask the person ([more](features.md#resend-the-signal-to-the-display)).
+
+Since 3.1. The built-in function `Action(secondscreen)` turns the second display on, with what it showed last, or off. `System.SecondScreenLabel` is the text for its button, such as "Show on LG TV too" or "Stop showing on LG TV", empty while no other display is connected. `System.SecondScreen` says what the second display shows now, with its size, its refresh rate and SDR or HDR10, and is empty while it is off. The power menus of Estuary and of the Hades look have the button.
+
+With *Menus, with only the film on the main display*, a skin has nothing to do. Its windows are drawn once, on the second display, and `VideoWindow` controls keep their place there. The main display shows no window of the skin while a video plays. `System.MenusOnSecondScreen` is true meanwhile: the copy of the video under the menus has its subtitles where the main display has them, and Estuary and Hades put them out behind their controls (`VideoFullScreen.xml`).
+
+## Turning the PC off by itself
+
+Since 3.1. The built-in function `TurnOffLater` asks when the PC turns off by itself: after the film, after its chapter or in some minutes. It is the same timer that the phone sets. `System.TurnsOff` says when that is, such as "After the film", and is empty while nobody asked for it. A minute before, Kodi says it over whatever is on the screen, and any key keeps the PC on. The power menu of the Hades look has the button.
 
 ## Restarting into another system
 
 `System.CanRebootToWindows` is true where the next start of the PC can be Windows, for this once, and the built-in function `RebootToWindows` does it. Since 3.0 there is the same for another system, such as SteamOS or another Linux: `System.CanRebootToOtherSystem` says whether there is one, `System.RebootToOtherSystemLabel` is the text for its button, with the name of the system, or "Restart into another system" where there are several, and `RebootToOtherSystem` does it, after a list where there are several. A system that nobody has allowed yet is asked about at the PC first.
 
-The rows of add-ons on Home and the search in several of them are parts of the Hades look and work only in it ([below](#folders-of-add-ons-on-home-and-the-search-in-several-add-ons)). Home of any other skin can list a folder of an add-on as in Kodi.
+The rows of Home, the page of a series and the search are parts of the Hades look and work only in it ([below](#folders-of-add-ons-on-home-and-the-search-in-several-add-ons)). Home of any other skin can list a folder of an add-on as in Kodi.
 
 ## The commentary of a disc
 
 Since 3.0. Where a Blu-ray has a picture-in-picture commentary and its setting is on, `Player.Process(disccommentary)` is which one is on: "Off", "On", or "1 of 2" where there are several. It is empty anywhere else, so it also says when to show the button. The action `disccommentary` turns the next one on, and after the last one none. `Player.Process(disccommentarystate)` is what is seen and heard of it now, such as "Window and sound".
 
+## The main menu of a disc
+
+Since 3.1. `Player.Process(disctopmenu)` is true while a disc plays whose main menu is not the one that `PlayerControl(ShowVideoMenu)` opens: a Blu-ray film with a pop-up menu of its own. The action `disctopmenu` opens the main menu and `discpopupmenu` the pop-up menu alone, so a skin can have a button for each: `<onclick>Action(DiscTopMenu)</onclick>`.
+
 ## System information in two columns
 
 Since 3.0. `SettingsSystemInfo.xml` has the lines of each page in the labels 2 to 13, with the name and the value in one text. If the skin also has the label 202, the names go to 2 to 13 and their values to 202 to 213, so that each has a column of its own. For the disks the name is the folder where each one is mounted, and the value is what is used of its size.
+
+## The film that plays, and what can be changed of it
+
+Since 3.1, `PlayerControl(hadesfilm)` opens a window over the video that says how it goes out, its sharpness, its sound and its subtitles, with the reason for each, and changes them. It works in every skin. `PlayerControl(hadesfilm,output)` opens it at that part of it; the others are `profile`, `sharpness`, `sound` and `subtitles`. Without a video that plays it does nothing.
+
+A skin can draw it itself with a window `DialogHadesFilm.xml`; without it, it is drawn by the window in `system/hades/overlays`. The list 100 has the parts, with the property `part` (one of those names), the value in `Label2` and the reason in the property `why`. The list 200 has what can be chosen in the part that is open: `on` for the one in use, and `denied` where it cannot be, with the reason in `Label2`. The buttons 300 and 301 undo the changes and show the picture as it was. The window has the properties `heading`, `part` and `partname` (empty while the parts are listed), `changing`, `changed`, `tried` and `see` (the text of the button 301).
+
+## What a file is, in words
+
+**The names of the codecs.** Since 3.1, a map of `Includes_Maps.xml` with `names="codecs"` has the name of every codec that Kodi can say, such as "TrueHD Atmos" for `truehd_atmos` or "H.265" for `hevc`: `<map name="DefaultCodecMap" names="codecs" />`. An `<entry>` in it goes before those names, and a codec that has none is written in capitals.
+
+**The age rating.** Since 3.1, `ListItem.ContentRating` is `ListItem.Mpaa` without what says nothing: "PG-13" for "Rated PG-13", "R" for "US:R". `ListItem.Mpaa` stays as the library has it.
+
+**Where the file comes from.** Since 3.1, `ListItem.VideoSource` and `VideoPlayer.VideoSource` say it: "UHD Blu-ray Remux", "Blu-ray disc", "WEB-DL" ([how it is known](features.md#where-a-file-comes-from)). They are empty where it is not clear.
+
+**The versions of a film.** Since 3.1, each item of the list of versions and of the list of extras (`DialogVideoManager.xml`, list 50) says what it is in properties: `version.source`, `.picture`, `.hdr`, `.aspect`, `.codec`, `.sound`, `.languages`, `.length` and `.size`. In a list of several versions each one has another name: `version.sound.own` where it is not the same in all of them, and `version.sound.same` where it is, so that a skin can dim the second. The size of a file on a server comes a moment later.
+
+## The logo of a title
+
+Since 3.1, `ListItem.Art(hades.logo)` is the logo of a film, a series or an episode ready to stand as its title: without the empty edges that such pictures have, and with the letters of a dark one made light. It is empty until the picture is there, and where there is none. `ListItem.Art(hades.logo.wait)` is not empty while it is about to come, so that a skin does not write the title for an instant first. They work with the art of the library and with that of add-ons, in every skin. `Player.Art(hades.logo)` and `Player.Art(hades.logo.wait)` are the same for what plays, and the pause window has it in `hades.pause.logo`.
+
+The logos of TV channels are made ready in the same way. `ListItem.Art(hades.icon)` is the icon of a channel, a program or a recording in a list, and `ListItem.Art(hades.channel)` is the logo of its channel. `Player.Art(hades.icon)` is that of the channel that plays. Where such a logo cannot be had or takes long, they give the icon as it comes.
+
+## Putting the settings of a skin back
+
+Since 3.1. `Skin.HadesReset(page)` puts the settings of one page of `SkinSettings.xml` of the Hades look back as they come, after a question that names those that change. `Skin.HadesChanged(page)` is true while there is one to put back. The pages are `general`, `pictures`, `menu`, `rows` and `player`.
 
 ## The windows of Hades in a skin
 
@@ -226,6 +326,68 @@ The windows that Hades supplies to every skin, such as the player information, u
 | `HadesHeading` | 33, bold | The main line of a card |
 
 Their rounded shapes are the pictures in `special://xbmc/system/hades/shapes`. A skin can use them too, with the border that is in the name of each one: `r37.png` with `border="37"`.
+
+## Texts that do not fit
+
+Since 3.1 a skin can say, in `Font.xml`, which font takes the place of another where a text does not fit: `<smaller>HadesMeta</smaller>` in the font `HadesAction`, for example, with the name of a font of the same set. A label, a button or a row of a list tries its own font first, then that one, then two lines of it if there is height for them, and only then is the text cut, or moves while it has the focus. A font without `<smaller>` is as in Kodi.
+
+## A button that is as wide as what it says
+
+Since 3.1 a `radiobutton` with `<hadespill>true</hadespill>` holds a picture and one or two texts, and is as wide as them. Its picture is that of the radio, at the left, and its texts are `label` and `label2`, on the same base line. The second one has a font and colors of its own, so what matters less can be smaller and softer:
+
+```xml
+<control type="radiobutton" id="70046">
+	<hadespill>true</hadespill>
+	<width max="640">auto</width>
+	<height>56</height>
+	<font>HadesMeta</font>
+	<textoffsetx>12</textoffsetx>
+	<label>$VAR[HadesLineSound]</label>
+	<font2>HadesKicker</font2>
+	<textcolor2>silver</textcolor2>
+	<focusedcolor2>on_focus_soft</focusedcolor2>
+	<label2>$VAR[HadesLineLanguage]</label2>
+	<radiowidth>28</radiowidth>
+	<radioheight>28</radioheight>
+	<radioposx>20</radioposx>
+	<radioposy>14</radioposy>
+</control>
+```
+
+`radioposx` is the room at both ends, and `textoffsetx` the room after the picture and between the texts. Without a second text there is no room for it. Where the words do not fit in `max`, the first text gives way, as in any button. A `radiobutton` without `hadespill` is drawn as Kodi draws it.
+
+## Windows on a wide screen
+
+Since 3.1 the windows of the Hades look take the whole width of a screen of 2.35:1 or 2.40:1, where its shape is [set](features.md#screen-shape-and-position) and *Menus shaped for your screen* is on. The files are the same: they are written for 1920 x 1080, and each control goes, grows or stays by where it is. What reaches from margin to margin grows, what is on the right goes with that side, what is in the middle stays there, a wall of posters gets more of them in each line. Where that is not what a control should do, its attribute `hadeswide` says it: `<control type="group" hadeswide="move">`.
+
+| `hadeswide` | What the control does |
+| --- | --- |
+| `stay` | Keeps its distance to the left |
+| `move` | Goes with the right side |
+| `middle` | Stays in the middle |
+| `grow` | Gets all the width that there is of more |
+| `share` | Of a list: as many cards in each line as before, and wider |
+| `keep` | It is not touched, nor what it has inside |
+
+A file has no need of any of this for 16:9, where nothing is changed. Other skins are made smaller, as before.
+
+## The first page, the page of a series and the search
+
+Since 3.1. These windows are of the Hades look, as those in the [next part](#folders-of-add-ons-on-home-and-the-search-in-several-add-ons), and are listed here for whoever changes it.
+
+**The first page of Home** has its rows as the sections have theirs, with the name `first`: `Hades.Home.first.N.Label`, `.Look`, `.State` and the others, and the ids 37000 + 10 × N. Those of the library have no `.AddOn`. `Hades.Home.first.Shows` is `rows`, `nothing` (there is nothing to show yet, and the page says how to begin), `off` (the profile has its videos locked) or empty, until the library answers. The lists 28210 and 28211 have one item each, the title that the page tells of: the first one for its words, that changes at once, and the second one for the picture behind, that changes when the focus rests. In *Continue watching*, an item has the properties `Continue.Why` (`resume`, `next` or `fresh`), `Continue.Text` (what the card says) and `Continue.Left`.
+
+**The page of a series, a person or a collection** is `HadesPage.xml`, and `ActivateWindow(HadesPage,videodb://tvshows/titles/3/)` opens it. `Hades.Page.Of` is `series`, `person` or `collection`, `Hades.Page.Name` its name, and `Hades.Page.State` is `loading`, `ready` or `empty`. These are its lists, filled by Kodi:
+
+| Id | What it has |
+| --- | --- |
+| 28300 | One item: the series, the person or the collection, with the properties `Page.Line` (years, seasons, genres) and `Page.Left` (how much is still to watch) |
+| 28301 | One item: what to watch now, with `Page.Play`, the text for the button |
+| 28320, 28325, 28330 | The seasons, the stretches of a long one, and the episodes |
+| 28340, 28350 | Who is in it, and more like it |
+| 28360 | What there is of a person, with `Person.Role`, or the films of a collection |
+
+Its buttons are 28311 (watch), 28313 (play all in order), 28314 (look for more), 28315 (as a list) and 28316 (information). 28317 plays the trailer of a series.
 
 ## Folders of add-ons on Home, and the search in several add-ons
 
@@ -252,18 +414,21 @@ Since 3.0. Kodi fills these only in the Hades look (`skin.hades`), and not while
 | `Hades.Home.S.Count` | How many rows the section has; empty with none |
 | `Hades.Home.S.Slots` | For how many rows the file needs a place. Read it in the condition of an `<include>`: Home is loaded again when it grows |
 | `Hades.Home.S.Label`, `.Icon`, `.Path` | Of an entry of its own: the name and the picture of the add-on, and its first folder |
-| `Hades.Home.S.N.Label`, `.AddOn`, `.Icon` | The name of the row, and the name and the picture of its add-on |
+| `Hades.Home.S.N.Label`, `.AddOn`, `.Icon` | The name of the row, and the name and the picture of its add-on. For a folder of Kodi itself, since 3.1, `.AddOn` is empty |
 | `Hades.Home.S.N.Look` | `poster`, `landscape` or `tiles`: which list it uses |
 | `Hades.Home.S.N.State` | `waiting`, `loading`, `slow`, `ready`, `failed`, `again` (the user pressed the button), `calls` (the add-on wants the user), `empty`, or `hidden` (empty, and the section has other rows) |
 | `Hades.Home.S.N.Message`, `.Action` | What to tell the user about that state, and the text of the button; empty where there is nothing |
 
 **The page where the rows are chosen** is a window of its own, `HadesRows.xml`, with a list, 28300, and two buttons, 28301 and 28302. `Hades.Rows.Page` is `rows`, `addons` or `folders`; `Hades.Rows.Title` and `.Text` are what to say at the side, `.Button` and `.Other` the texts of the buttons, and `.Waits` is not empty while the add-on is asked. An entry of the list has the property `Kind` (`row`, `addon`, `folder`, `titles`, `tiles` or `search`) and, where they apply, `Mark` (`on` or `off`), `Open` (`yes` or `no`), `Depth` (0 to 3), `State` (`waits` or `away`), `Section`, `Place` and `Moving`.
 
-**The search** is a window of its own, `HadesSearch.xml`. A button with the id 28200 has the words. Each add-on N, from 1 to 12, has a list with the id 28200 + N and a button with the id 28220 + N. The window fills the lists, two at a time, as the user gets near them.
+**The search** is a window of its own, `HadesSearch.xml`. A button with the id 28200 has the words. Each row N has a list with the id 28200 + N and a button with the id 28220 + N, and from the 19th row on 28300 + N and 28320 + N: first those of the library, the music and the settings, up to 10 since 3.1, and then those of the add-ons, up to 12. The window fills the lists of the add-ons two at a time, as the user gets near them. `ActivateWindow(HadesSearch)` opens it with the last searches.
 
 | Property | Value |
 | --- | --- |
-| `Hades.Search.Text`, `Hades.Search.Count` | The words, and how many rows there are |
+| `Hades.Search.Text`, `Hades.Search.Count` | The words, and in how many add-ons they are looked for |
+| `Hades.Search.Start` | `1` while there are no words: the page has the last searches, in `Hades.Search.Last.1` to `.8`, and where it looks, in `Hades.Search.N.In.Label` and `.In.Icon` |
+| `Hades.Search.Looking`, `Hades.Search.Nothing` | `1` while nothing is known yet, and where nothing was found |
+| `Hades.Search.N.Group` | Of a row that is of no add-on: `films`, `series`, `sets`, `people`, `episodes`, `artists`, `albums`, `songs`, `musicvideos` or `settings` |
 | `Hades.Search.N.Label`, `Hades.Search.N.Icon` | The name and the picture of row N |
 | `Hades.Search.N.State` | `waiting`, `loading`, `slow`, `ready`, `empty`, `failed`, `open` (the search opens in the add-on, as the first time) or `gone` (the add-on was removed or turned off) |
 | `Hades.Search.N.Message` | What to tell the user about that state |
@@ -279,6 +444,63 @@ Since 3.0. Kodi fills these only in the Hades look (`skin.hades`), and not while
 | `hades.badges.picturedetail` | `FEL` or `MEL`, while that layer is in the picture, or empty |
 | `hades.badges.sound` | `Dolby Atmos`, `Dolby TrueHD`, `Dolby Digital+`, `Dolby Digital`, `DTS:X`, `DTS-HD MA`, `DTS-HD`, `DTS` or `MLP`, passed through; `PCM`, decoded; or empty |
 | `hades.badges.sounddetail` | What carries the objects, such as `TrueHD`, or the channels of PCM, such as `7.1`, or empty |
+
+## The next episode over the credits
+
+Since 3.1 Hades offers the next episode over the credits of the one that plays, and to go past its introduction. The window is `DialogHadesNext.xml` of the skin; without it, the one in `system/hades/overlays`. Kodi opens and closes it, takes OK and Back for it while it is there, and keeps it closed under any other window over the video. For the pointer of a mouse or a remote, a click on the control 100, 101 or 102 of the window is OK.
+
+| Property of the window | What it holds |
+| --- | --- |
+| `hades.next.kind` | `intro` (the introduction can be skipped), `next` (the next episode) or `still` (is anybody there?) |
+| `hades.next.episode` | Its number, such as `2×06`, or empty |
+| `hades.next.title` | Its name |
+| `hades.next.picture` | Its picture, or one of its series where the pictures of episodes that are still to watch are hidden; or empty |
+| `hades.next.left` | How long until it plays by itself, such as `0:24`; empty where it does not |
+
+If your window has subtitles under it, give its highest line in [`HadesSubtitlesAbove`](#subtitles-above-your-controls), with `Window.IsVisible(hadesnext)`.
+
+## What a paused film tells
+
+Since 3.1 a skin with a window `DialogHadesPause.xml` can say more of a video that has been paused for eight seconds. Kodi opens and closes it, and Back closes it until the next pause. A skin without that file has nothing of this. `Skin.HasSetting(hades_no_pause_details)` turns it off.
+
+| Property of the window | What it holds |
+| --- | --- |
+| `hades.pause.left` | How much is left, such as `48 min left` |
+| `hades.pause.plot` | The plot, or empty where Kodi was told to hide it |
+| `hades.pause.logo` | The logo of the title, if this device has it already, or empty |
+| `hades.pause.actor.N`, `.role`, `.picture` | Who is in it, for N from 1 to 4: `hades.pause.actor.1.role` |
+| `hades.pause.rest` | Not empty after a minute and a half, to dim what stands still |
+
+## The episodes of the series that plays
+
+Since 3.1 `ActivateWindow(hadesepisodes)` shows the episodes of the series that plays, over the video, in every skin. `Window(Home).Property(hades.episodes)` is not empty while there are some to show, for the button that opens it. A skin can draw the window itself in `DialogHadesEpisodes.xml`; without it, it is the one in `system/hades/overlays`.
+
+Its list is the control 11. Each item has the number and the name of the episode as its label, its minutes as the second one, its picture in `Art(thumb)`, and `Property(hades.now)` on the one that plays. `hades.episodes.state` of the window is `loading` while the add-on or the library answers, `none` if there is nothing to show, and empty once the list is full, which is when it gets the focus.
+
+## The picture behind the music
+
+Since 3.1. `Window(visualisation).Property(Hades.Music.Ground)` is the picture to draw behind the song that plays: the one that Kodi takes by itself (`Player.Art(fanart)`), and, where the library keeps more than one of the artist (`fanart`, `fanart1`, `fanart2`…), another with each song and every two minutes. With less motion in the look of Hades it changes only with the song. It is empty when there is none. Give the image a `<fadetime>` of its own, and `background="true"`.
+
+## The queue beside the music
+
+Since 3.1. `ActivateWindow(hadesqueue)` opens a dialog of Hades (`DialogHadesQueue.xml`, id 10204) with the queue of the music, more of the same artist and what the library tells of them. A skin without that file does not have the window. `ActivateWindow(hadesqueue,artist)` opens it at a part: `queue`, `artist` or `about`. The lyrics (`DialogHadesLyrics.xml`) are the fourth, `lyrics`, and the two windows hand over to each other.
+
+`Window(visualisation).Property(Hades.Music.lyrics)`, `.queue`, `.artist` and `.about` say which parts there are for the song that plays: empty for one that has nothing. The last one is `album` or `artist`, by what it has.
+
+| Control | What it is |
+| --- | --- |
+| 50 | The list of the queue |
+| 51 | The list of the artist |
+| 54 | The text |
+| 60, 65, 66 | Their bars |
+| 53 | A button as large as the screen, behind the rest, that closes the sheet |
+| 71 to 74 | A button for each part: lyrics, queue, artist and text |
+
+In the window, `Property(Hades.Sheet.Part)` is the part that is seen and `Property(Hades.Sheet.Text)` the text. `Property(Hades.Queue.Left)` is how many songs are left after this one, and `Property(Hades.Queue.Ends)` when the last one ends, empty while the length of one is not known. A song has its length in `ListItem.Label2`, its cover in `ListItem.Art(thumb)`, its artist or its album in `ListItem.Property(Hades.Second)`, and `past`, `now` or nothing in `ListItem.Property(Hades.State)`.
+
+## The groups of channels over the picture
+
+Since 3.1. `Window(pvrosdchannels).Property(Hades.Groups)` is `true` while there is another group of channels to go to, so that a skin shows that `PreviousChannelGroup` and `NextChannelGroup` do something in `DialogPVRChannelsOSD.xml`.
 
 ## Two picture profiles compared
 
