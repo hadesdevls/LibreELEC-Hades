@@ -6,7 +6,8 @@ of NVKMS (nvidia-open-kernel-modules-9090, nvidia-legacy-open-9104; stage cscmat
 are in the patched sources, decoded as each display engine holds them and set against the matrix that BT.709, BT.2020
 and BT.601 define, in exact fractions, over the RGB cube (the worst error of a matrix is at a corner):
   i915   sign, exponent and 9 bits of mantissa, the post offsets in 1/4096; 1.0 is code 2^n
-  amdgpu S2.13 of 16 bits; 1.0 is code 2^n - 1, or 2^n where the denormalisation is left at unity
+  amdgpu S2.13 of 16 bits; 1.0 is code 2^n, as the denormalisation is left at unity, and white of a framebuffer of m
+         bits is (2^m - 1) / 2^m
   NVKMS  S5.14 in S5.16 words of 21 bits (the two lowest are dropped); 1.0 is code 2^n
 
 csc_matrix.py patch <source>              what the patches of the recipe in $RG_TREE change in the files below, in the
@@ -30,7 +31,7 @@ COL = 'drivers/gpu/drm/i915/display/intel_color.c'
 AMD = 'drivers/gpu/drm/amd/display/dc/'
 SEQ = AMD + 'core/dc_hw_sequencer.c'
 DCN = AMD + 'hwss/dcn20/dcn20_hwseq.c'
-FILES = (COL, SEQ, AMD + 'hwss/hw_sequencer.h', DCN)
+FILES = (COL, SEQ, DCN)
 KRKB = {'2020': (F(2627, 10000), F(593, 10000)), '709': (F(2126, 10000), F(722, 10000)),
         '601': (F(299, 1000), F(114, 1000))}
 CUBE = list(itertools.product((0, 1), repeat=3))
@@ -109,7 +110,7 @@ def amd_table(text, array, kind):
     return m and words(m.group(1), r'\{ %s,\s*\{(.*?)\}' % kind, 12)
 
 
-def check_linux(t, r):
+def check_linux(t, r, root):
     for name, col, white in (('ilk_csc_matrix_rgb_to_ycbcr', '709', F(1, 7)),
                              ('ilk_csc_matrix_rgb_to_ycbcr_bt2020', '2020', F(1, 7))):
         got = ilk_table(t[COL], name)
@@ -122,59 +123,39 @@ def check_linux(t, r):
     r.rule('i915-one', re.search(r'ILK_CSC_COEFF_LIMITED_RANGE\s+\(\(235 - 16\) << \(12 - 8\)\)', c) is not None and
            re.search(r'ILK_CSC_POSTOFF_LIMITED_RANGE\s+\(16 << \(12 - 8\)\)', c) is not None,
            'the limited range of i915 is 219/256 and 16/256')
-    for col, kind in (('709', 'COLOR_SPACE_YCBCR709_TYPE'), ('2020', 'COLOR_SPACE_YCBCR2020_LIMITED_TYPE')):
-        ten, new = amd_table(t[SEQ], 'output_csc_matrix', kind), amd_table(t[SEQ], 'output_csc_matrix_12bpc', kind)
-        if not ten or not new:
+    # ... 1.0 leaves as code 2^n: nothing sets the denormalisation, and the framebuffer comes in as c / 2^m
+    every = {f: t.get(f) or open(os.path.join(root, f), encoding='utf-8', errors='replace').read() for f in dc_files(root)}
+    found = [f for f, x in every.items() if re.search(r'->\s*set_denorm\s*\(', x)]
+    r.rule('amdgpu-unity', len(every) > 100 and not found, 'the denormalisation of the output is set in %s, of %d files' %
+           (', '.join(found) or 'none', len(every)))
+    found = [f for f in (AMD + 'hwss/dcn10/dcn10_hwseq.c', DCN)
+             if not re.search(r'->dpp_setup\(dpp,\s*[^,]+,\s*EXPANSION_MODE_ZERO,', dp_hdr_src.code(every.get(f, '')))]
+    r.rule('amdgpu-zero', not found, 'a framebuffer without zero expansion in %s' % (', '.join(found) or 'none'))
+    for col, kind in (('601', 'COLOR_SPACE_YCBCR601_TYPE'), ('709', 'COLOR_SPACE_YCBCR709_TYPE'),
+                      ('2020', 'COLOR_SPACE_YCBCR2020_LIMITED_TYPE')):
+        tab = amd_table(t[SEQ], 'output_csc_matrix', kind)
+        if not tab:
             r.rule('amdgpu-' + col, False, 'no table ' + kind)
             continue
-        want = exact(col, 12)
-        g = codes(new, amd, 4095)
+        g = codes(tab, amd, 4096)
         r.rule('amdgpu-%s.neutral' % col, sum(g[0][:3]) == 0 and sum(g[2][:3]) == 0,
                'the chroma rows add up to %.4f and %.4f' % (sum(g[0][:3]), sum(g[2][:3])))
-        v = (g[1][3], sum(g[1]), g[0][3], g[2][3])
-        r.rule('amdgpu-%s.codes' % col,
-               all(math.floor(x) == math.floor(x + F(1, 2)) == w for x, w in zip(v, (256, 3760, 2048, 2048))),
-               'black %.3f, white %.3f, grey %.3f and %.3f, rounded or truncated' % v)
-        for one in (4095, 4096):
-            e = []
-            for tab in (ten, new):
-                g = codes(tab, amd, one)
-                e.append([max(abs(sum((a - b) * k for a, b, k in zip(p, q, c + (1,)))) for c in CUBE)
-                          for p, q in zip(g, want)])
-            r.rule('amdgpu-%s.cube-%d' % (col, one), all(b < a / 2 for a, b in zip(*e)),
-                   'Cr, Y, Cb %.2f %.2f %.2f codes of 12 bits, with the 10-bit matrix %.2f %.2f %.2f' %
-                   (*e[1], *e[0]))
-        g, want = codes(ten, amd, 1023), exact(col, 10)
-        e = max(abs(sum((a - b) * k for a, b, k in zip(p, q, c + (1,)))) for c in CUBE for p, q in zip(g, want))
-        r.rule('amdgpu-%s.ten' % col, e < F(1, 5), 'the matrix of the other depths, at 10 bits: %.2f codes' % e)
-    for rule, f, fn, pats in (
-            ('amdgpu-depth', SEQ, 'find_color_matrix_for_depth',
-             (r'type = get_color_space_type\(color_space\);', r'if \(depth != COLOR_DEPTH_121212\)\s*return NULL;',
-              r'if \(output_csc_matrix_12bpc\[i\]\.color_space_type == type\)\s*'
-              r'return output_csc_matrix_12bpc\[i\]\.regval;', r'return NULL;')),
-            ('amdgpu-full', DCN, 'dcn20_program_output_csc',
-             (r'depth_matrix = find_color_matrix_for_depth\(colorspace,\s*'
-              r'pipe_ctx->stream->timing\.display_color_depth\);',
-              r'if \(pipe_ctx->stream->csc_color_matrix\.enable_adjustment == true\) \{',
-              r'\} else if \(depth_matrix && mpc->funcs->set_output_csc != NULL\) \{\s*'
-              r'mpc->funcs->set_output_csc\(mpc,\s*opp_id,\s*depth_matrix,\s*ocsc_mode\);\s*\} else \{',
-              r'mpc->funcs->set_ocsc_default\(')),
-            ('amdgpu-fast', SEQ, 'hwss_build_fast_sequence',
-             (r'update_flags\.bits\.out_csc\) \{\s*const uint16_t \*depth_matrix = find_color_matrix_for_depth\(\s*'
-              r'current_mpc_pipe->stream->output_color_space,\s*'
-              r'current_mpc_pipe->stream->timing\.display_color_depth\);',
-              r'if \(current_mpc_pipe->stream->csc_color_matrix\.enable_adjustment == true\) \{',
-              r'\} else if \(depth_matrix\) \{', r'set_output_csc_params\.regval = depth_matrix;',
-              r'\.func = MPC_SET_OUTPUT_CSC;', r'\} else \{', r'\.func = MPC_SET_OCSC_DEFAULT;'))):
-        body = dp_hdr_src.function(t[f], fn)
-        c, pos, why = dp_hdr_src.code(body or ''), 0, None if body else 'no function ' + fn
-        for p in pats:
-            m = None if why else re.compile(p).search(c, pos)
-            if not m:
-                why = why or 'in %s(), not found after the one before: %s' % (fn, p)
-                break
-            pos = m.end()
-        r.rule(rule, not why, why or '%s(), %d in order' % (fn, len(pats)))
+        # the formatter gets 12 bits, adds what dithers them to 8 or 10 and drops the rest
+        full = F(1023, 1024)
+        v = [math.floor(x) for x in (g[1][3], sum(g[1][:3]) * full + g[1][3], g[0][3], g[2][3])]
+        for n, w in ((12, (256, 3760, 2048, 2048)), (10, (64, 940, 512, 512)), (8, (16, 235, 128, 128))):
+            step = 1 << 12 - n
+            r.rule('amdgpu-%s.codes-%d' % (col, n), all(x // step == (x + step - 1) // step == k for x, k in zip(v, w)),
+                   'black %d, white %d, grey %d and %d of 12 bits, on the code of %d bits with any dither' % (*v, n))
+        g, want = codes(tab, amd, 1024), exact(col, 10)
+        e = max(abs(sum((a * full - b) * k for a, b, k in zip(p, q, c)) + p[3] - q[3]) for c in CUBE for p, q in zip(g, want))
+        r.rule('amdgpu-%s.cube' % col, e < F(1, 3), 'the worst colour of the cube, at 10 bits: %.2f codes' % e)
+
+
+def dc_files(root):
+    # (of AMD's display code)
+    return sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(os.path.join(root, AMD)) for f in fs
+                  if f.endswith('.c'))
 
 
 def check_nvkms(text, r):
@@ -189,7 +170,7 @@ def check_nvkms(text, r):
         r.table('nvkms-' + col, codes(t, nv, 4096), col, 12, chroma, luma, 0)
 
 
-# (name, file, text, what takes its place): the tables as they were, and the choice of the 12-bit one undone
+# (name, file, text, what takes its place): the tables as they were, and what they rest on undone
 MUTANTS = (
     ('i915-709-255', COL, '0x1e00, 0x9cb8, 0xb520,\n\t\t0x2ba8, 0x09c8, 0x37f0,\n\t\t0xbce0, 0x9ac8, 0x1e00,',
      '0x1e08, 0x9cc0, 0xb528,\n\t\t0x2ba8, 0x09d8, 0x37e8,\n\t\t0xbce8, 0x9ad8, 0x1e08,'),
@@ -197,13 +178,16 @@ MUTANTS = (
      '0x1e10, 0x9cf0, 0xb480,\n\t\t0x2e70, 0x0950, 0x3688,\n\t\t0xbfb8, 0x9a20, 0x1e10,'),
     ('i915-2020-cb', COL, '0xbfa0, 0x9a18, 0x1e00', '0xbfa8, 0x9a18, 0x1e00'),
     ('i915-swapped', COL, '0x1e00, 0x9ce0, 0xb480,', '0x1e00, 0xb480, 0x9ce0,'),
-    ('amdgpu-2020-ten', SEQ, '0x0E01, 0xF31F, 0xFEE0, 0x1002,\n\t\t  0x0731, 0x1290, 0x01A0, 0x0201,\n\t\t  '
-     '0xFC17, 0xF5E8, 0x0E01, 0x1002', '0x0E04, 0xF31D, 0xFEDF, 0x1004,\n\t\t  0x0733, 0x1294, 0x01A0, 0x0201,\n\t\t  '
-     '0xFC16, 0xF5E6, 0x0E04, 0x1004'),
-    ('amdgpu-709-truncated', SEQ, '0x0E01, 0xF348, 0xFEB7, 0x1002,', '0x0E01, 0xF348, 0xFEB7, 0x1001,'),
-    ('amdgpu-every-depth', SEQ, 'if (depth != COLOR_DEPTH_121212)', 'if (depth < COLOR_DEPTH_888)'),
-    ('amdgpu-fast-default', SEQ, '} else if (depth_matrix) {', '} else if (0) {'),
-    ('amdgpu-full-default', DCN, '} else if (depth_matrix && mpc->funcs->set_output_csc != NULL) {', '} else if (0) {'),
+    ('amdgpu-2020-before', SEQ, '0x0E04, 0xF31D, 0xFEDF, 0x1001,', '0x0E04, 0xF31D, 0xFEDF, 0x1004,'),
+    ('amdgpu-709-before', SEQ, '0xFCCA, 0xF532, 0xE04,  0x1001', '0xFCCA, 0xF532, 0xE04,  0x1004'),
+    ('amdgpu-709-low', SEQ, '0xE04,  0xF345, 0xFEB7, 0x1001,', '0xE04,  0xF345, 0xFEB7, 0x0FFF,'),
+    ('amdgpu-709-row', SEQ, '0xFCCA, 0xF532, 0xE04,', '0xFCCA, 0xF533, 0xE04,'),
+    ('amdgpu-601-row', SEQ, '0xE04,  0xF443, 0xFDB9,', '0xE04,  0xF444, 0xFDB9,'),
+    ('amdgpu-2020-white', SEQ, '0x0733, 0x1294, 0x01A0, 0x0201,', '0x0731, 0x1290, 0x01A0, 0x0201,'),
+    ('amdgpu-709-black', SEQ, '0x5D3,  0x1399, 0x1FA,  0x201,', '0x5D3,  0x1399, 0x1FA,  0x1FF,'),
+    ('amdgpu-denorm', DCN, 'void dcn20_program_output_csc(struct dc *dc,',
+     'static void depth(struct mpc *mpc) { mpc->funcs->set_denorm(mpc, 0, 2); }\nvoid dcn20_program_output_csc(struct dc *dc,'),
+    ('amdgpu-expansion', DCN, 'EXPANSION_MODE_ZERO,', 'EXPANSION_MODE_DYNAMIC,'),
 )
 NVMUTANTS = (
     ('nvkms-2020-cb', None, '0x1faf48,', '0x1faf44,'),
@@ -240,7 +224,7 @@ def main(a):
     if len(a) == 3:
         mutate(texts, NVMUTANTS if nvkms else MUTANTS, a[2])
     r = Rules()
-    check_nvkms(texts[None], r) if nvkms else check_linux(texts, r)
+    check_nvkms(texts[None], r) if nvkms else check_linux(texts, r, a[1])
     print('csc matrix: %d rules, %d failed' % (r.n, r.bad))
     return 1 if r.bad else 0
 

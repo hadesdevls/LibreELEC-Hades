@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:10:00 +0000
+Subject: [PATCH] drm/amd/display: greys neutral in limited range YCbCr
+
+The offset of chroma in the YCbCr matrices of find_color_matrix() is
+0x1004, 512/1023 of the full scale of the pipe. That is code 512 where
+1.0 leaves as code 1023. On DCN it leaves as 1024: DC has a function that
+sets the denormalisation of the output (mpc2_set_denorm() and those after
+it) and calls it nowhere, so it stays in its bypass, and DCN 1.x has none.
+That it is so shows in the bytes of a Dolby Vision tunnel, which come out
+as they went in: any other mode takes one from each of them.
+
+At unity 0x1004 is code 512.5 at 10 bits, 2050 at 12 and 128.1 at 8. The
+formatter dithers from 12 bits to the depth of the stream, so half of the
+pixels of a neutral grey left as 513 at 10 bits, one in eight as 129 at 8,
+and at 12 bits every one was 2 codes off.
+
+0x1001 is the middle of code 2048 of 12 bits. With it a grey is 512, 2048
+and 128 at each of its levels, since the gains of both chroma rows add up
+to exactly 0 (one of BT.601 and one of BT.709 were 1 off, and are put
+right). The offset of luma is right as it is: 0x201 is the
+middle of code 256. So are the gains: with the zero expansion of the
+framebuffer that DC asks for, white of 10 bits is 1023/1024 in the pipe,
+and it leaves as 940.0 and 3760.1.
+
+               grey (chroma), before -> now
+   8 bits      +0.12 -> +0.03
+  10 bits      +0.50 -> +0.12
+  12 bits      +2.00 -> +0.50 (code 2048, as the rest is dropped)
+
+This holds on every DCN, for the matrix in the pipe (DCN 1.x) and for the
+one after the blender. DCE has matrices of its own and programs its
+denormalisation: it does not come through here.
+---
+ drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c b/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c
+index 55823bc..7a35e5e 100644
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_hw_sequencer.c
+@@ -132,6 +132,11 @@ struct out_csc_color_matrix_type {
+ 	uint16_t regval[12];
+ };
+ 
++/*
++ * Hades: 1.0 leaves DCN as code 2^n of an output of n bits: nothing sets the denormalisation of the MPC
++ * output. The chroma of the limited range YCbCr types is 0x1001, the middle of code 2048 of the 12 bits
++ * that the formatter gets, for a grey that stays neutral once dithered to 8 or 10 bits, or cut to 12.
++ */
+ static const struct out_csc_color_matrix_type output_csc_matrix[] = {
+ 	{ COLOR_SPACE_RGB_TYPE,
+ 		{ 0x2000, 0,      0,      0,
+@@ -142,13 +147,13 @@ static const struct out_csc_color_matrix_type output_csc_matrix[] = {
+ 		  0,      0x1B67, 0,      0x201,
+ 		  0,      0,      0x1B67, 0x201} },
+ 	{ COLOR_SPACE_YCBCR601_TYPE,
+-		{ 0xE04,  0xF444, 0xFDB9, 0x1004,
++		{ 0xE04,  0xF443, 0xFDB9, 0x1001,
+ 		  0x831,  0x1016, 0x320,  0x201,
+-		  0xFB45, 0xF6B7, 0xE04,  0x1004} },
++		  0xFB45, 0xF6B7, 0xE04,  0x1001} },
+ 	{ COLOR_SPACE_YCBCR709_TYPE,
+-		{ 0xE04,  0xF345, 0xFEB7, 0x1004,
++		{ 0xE04,  0xF345, 0xFEB7, 0x1001,
+ 		  0x5D3,  0x1399, 0x1FA,  0x201,
+-		  0xFCCA, 0xF533, 0xE04,  0x1004} },
++		  0xFCCA, 0xF532, 0xE04,  0x1001} },
+ 	/* TODO: correct values below */
+ 	{ COLOR_SPACE_YCBCR601_LIMITED_TYPE,
+ 		{ 0xE00,  0xF447, 0xFDB9, 0x1000,
+@@ -160,9 +165,9 @@ static const struct out_csc_color_matrix_type output_csc_matrix[] = {
+ 		  0xFCCB, 0xF535, 0xE00, 0x1000} },
+ 	/* Corrected. Not included in the TODO above. */
+ 	{ COLOR_SPACE_YCBCR2020_LIMITED_TYPE,
+-		{ 0x0E04, 0xF31D, 0xFEDF, 0x1004,
++		{ 0x0E04, 0xF31D, 0xFEDF, 0x1001,
+ 		  0x0733, 0x1294, 0x01A0, 0x0201,
+-		  0xFC16, 0xF5E6, 0x0E04, 0x1004} },
++		  0xFC16, 0xF5E6, 0x0E04, 0x1001} },
+ 	/* Corrected. Not included in the TODO above. */
+ 	{ COLOR_SPACE_YCBCR2020_FULL_TYPE,
+ 		{ 0x1000, 0xF149, 0xFEB7, 0x1004,

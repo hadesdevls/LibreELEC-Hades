@@ -1267,8 +1267,9 @@ static void check_no_input(const struct layout *l)
 }
 
 /*
- * Hades (linux-9905): who offers the tunnel. DCE 11.2 (Polaris) by itself; DCE 11.22, 12.0 and 12.1 (Vega M, Vega) only
- * where a person asked; a choice, on or off, goes first on each; and the parameter reads what holds.
+ * Hades (linux-9905 and 9934): who offers the tunnel. DCE 11.2 (Polaris), 11.22, 12.0 and 12.1 (Vega M, Vega) by
+ * themselves; a choice, on or off, goes first on each; no other display core of DCE does, not even where a person asked;
+ * and the parameter reads what holds.
  */
 /*
  * linux-9906 (issue 79): the tunnel at the timing of the desktop, both ways. DC keeps the pipe then
@@ -1456,8 +1457,8 @@ static void check_offer(void)
 	static const struct {
 		enum dce_version version;
 		bool own;
-	} cores[] = { { DCE_VERSION_11_2, true }, { DCE_VERSION_11_22, false },
-		      { DCE_VERSION_12_0, false }, { DCE_VERSION_12_1, false } };
+	} cores[] = { { DCE_VERSION_11_2, true }, { DCE_VERSION_11_22, true }, { DCE_VERSION_12_0, true },
+		      { DCE_VERSION_12_1, true }, { DCE_VERSION_11_0, false } /* not reviewed */ };
 	/* what a kernel line can say, and what comes of it: 0 as the core has it, 1 on, 2 off */
 	static const struct {
 		const char *val;
@@ -1480,7 +1481,7 @@ static void check_offer(void)
 
 			ctx.dce_version = cores[i].version;
 			ret = t_dce_offer(dc, lines[j].val, &offered, &own, &reads);
-			CHECK(offered == want, "core %d, amdgpu.dvbridge_dce=%s: the tunnel is %soffered", cores[i].version, val,
+			CHECK(offered == (want && cores[i].own), "core %d, amdgpu.dvbridge_dce=%s: the tunnel is %soffered", cores[i].version, val,
 			      offered ? "" : "not ");
 			CHECK(own == cores[i].own, "core %d: by itself it is %s", cores[i].version, own ? "on" : "off");
 			CHECK(reads == (want ? 'Y' : 'N'), "core %d, amdgpu.dvbridge_dce=%s: reads %c", cores[i].version, val, reads);

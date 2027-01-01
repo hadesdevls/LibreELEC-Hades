@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:44:23 +0000
+Subject: [PATCH] drm/amd/display: offer the Dolby Vision tunnel by itself on
+ Vega
+
+DCE 11.2 (Polaris) offers the tunnel by itself since linux-9905. DCE
+11.22 (Vega M), 12.0 and 12.1 (Vega 56 and 64, Radeon VII) offered it
+only on request, because nobody had said how it goes there; and nobody
+could, as the setting stayed off and the card was never checked.
+
+Offer it there too. Nothing is trusted for being offered: the kernel
+refuses the tunnel on every one of these display cores until the check of
+the output has measured an input path exact on the card itself, with the
+display that takes it, and Dolby Vision plays converted to HDR10 until
+then, or for good where no path is exact. A person who turned it off
+keeps it off (n).
+
+Where the tunnel is not offered on one of them now, it is because it was
+turned off, and the kernel says that alone.
+---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 35 +++++++++++--------
+ 1 file changed, 20 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 763d814..e78420b 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -2141,15 +2141,15 @@ MODULE_PARM_DESC(dvbridge_dce_input,
+ 
+ /*
+  * Hades: the tunnel on DCE 11.2 and 12 (Polaris, Vega) is reviewed in the code (the comment of
+- * amdgpu_dm_dvbridge_reviewed()) and its pipe reads back as the tunnel needs it. Whether a display
+- * core offers it by itself goes by who has seen a picture with it
+- * (amdgpu_dm_dvbridge_dce_by_itself()):
++ * amdgpu_dm_dvbridge_reviewed()) and its pipe reads back as the tunnel needs it. Each of these
++ * display cores offers it by itself (amdgpu_dm_dvbridge_dce_by_itself()):
+  *
+- * - DCE 11.2 (Polaris: Radeon RX 400 and RX 500) does. Two people have watched Dolby Vision with
+- *   it, each with a card and a display of their own: an RX 550 with an LG G3, later through a Denon
+- *   receiver too (issue 20), and an RX 560 with a Vizio P65-F1;
+- * - DCE 11.22 (Vega M), 12.0 and 12.1 (Vega 56 and 64, Radeon VII) do not: nobody has said how it
+- *   goes there. Dolby Vision plays converted to HDR10, as on a display without it.
++ * - DCE 11.2 (Polaris: Radeon RX 400 and RX 500): two people have watched Dolby Vision with it, each
++ *   with a card and a display of their own: an RX 550 with an LG G3, later through a Denon receiver
++ *   too (issue 20), and an RX 560 with a Vizio P65-F1;
++ * - DCE 11.22 (Vega M), 12.0 and 12.1 (Vega 56 and 64, Radeon VII): nobody has said yet how a display
++ *   shows it. Their input path, formatter and InfoFrames are the ones of DCE 11.2 in this driver, and
++ *   what their pipe sends is measured on the card itself before anything plays, as there.
+  *
+  * What a person chooses goes before that on each of them: 1 (or y) is on and n is off. 0 is no
+  * choice: what the display core has by itself. The boot menus of LibreELEC Hades have always said 0
+@@ -2173,7 +2173,15 @@ static bool amdgpu_dm_dvbridge_dce_found;
+ 
+ static bool amdgpu_dm_dvbridge_dce_by_itself(enum dce_version version)
+ {
+-	return version == DCE_VERSION_11_2;
++	switch (version) {
++	case DCE_VERSION_11_2:
++	case DCE_VERSION_11_22:
++	case DCE_VERSION_12_0:
++	case DCE_VERSION_12_1:
++		return true;
++	default:
++		return false;
++	}
+ }
+ 
+ /* The same of a display core that this PC has, which is what the parameter reads then */
+@@ -2234,7 +2242,7 @@ static const struct kernel_param_ops amdgpu_dm_dvbridge_dce_ops = {
+ };
+ module_param_cb(dvbridge_dce, &amdgpu_dm_dvbridge_dce_ops, &amdgpu_dm_dvbridge_dce, 0444);
+ MODULE_PARM_DESC(dvbridge_dce,
+-		 "Offer the Dolby Vision tunnel on DCE 11.2 to 12.1 (1 = on, n = off, 0 = as the display core has it by itself: on for DCE 11.2, Polaris, and off for Vega M and Vega; default: 0)");
++		 "Offer the Dolby Vision tunnel on DCE 11.2 to 12.1 (1 = on, n = off, 0 = as the display core has it by itself, which is on; default: 0)");
+ 
+ /*
+  * Hades: DCE: the dynamic expansion of the formatter (FMT_DYNAMIC_EXP_CNTL) during the tunnel. DC
+@@ -6617,11 +6625,8 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 
+ 		if (!on)
+ 			drm_info_once(adev_to_drm(adev),
+-				      "DVBRIDGE: the Dolby Vision tunnel is not offered on this display core, DCE %s: %s; Dolby Vision plays converted to HDR10. amdgpu.dvbridge_dce=1 offers it\n",
+-				      amdgpu_dm_dvbridge_dce_name(version),
+-				      amdgpu_dm_dvbridge_dce == AMDGPU_DVBRIDGE_DCE_OFF ?
+-				      "it was turned off (amdgpu.dvbridge_dce)" :
+-				      "nobody has said yet how it goes on it");
++				      "DVBRIDGE: the Dolby Vision tunnel is not offered on this display core, DCE %s: it was turned off (amdgpu.dvbridge_dce); Dolby Vision plays converted to HDR10. amdgpu.dvbridge_dce=1 offers it\n",
++				      amdgpu_dm_dvbridge_dce_name(version));
+ 		/*
+ 		 * Hades: the parameter that decides it, by its name on the kernel line, in an immutable
+ 		 * property of the connector: whatever it is now, so that user space can offer to turn it on
