@@ -3,7 +3,7 @@
 # Copyright (C) 2026-present Hades
 #
 # Hades: the check of the output for Dolby Vision (hades-output-check), made once when the settings asked for it
-# (System > Check this setup, "Check the Dolby Vision output": the file request below, then Kodi started again).
+# (System > Check picture and sound, "Check the Dolby Vision output": the file request below, then Kodi started again).
 # hades-output-check.service runs this before Kodi starts, and Kodi waits for it; it is started only where there is a
 # request or the kernel has the input path of the tunnel on AMD DCE (its conditions), and without a request a start
 # that has nothing to do here costs a read of two parameters. The request goes first, so that a check that fails is not
@@ -13,8 +13,8 @@
 # of the diagnostics after result.txt). With the diagnostics on, both go into the folder of this start too
 # (output-check/, through their filter).
 #
-# On AMD DCE (Radeon RX 400 and RX 500, which have the tunnel by themselves, and Vega where "Dolby Vision on this Radeon"
-# is on) the kernel refuses the tunnel until a check chooses the input path of its pipe (amdgpu.dvbridge_dce_input).
+# On AMD DCE (Radeon RX 400, RX 500 and Vega, unless "Dolby Vision on this Radeon" was turned off) the kernel refuses
+# the tunnel until a check chooses the input path of its pipe (amdgpu.dvbridge_dce_input).
 # Without a request, the tool makes the check by itself (--boot), with a display that takes Dolby Vision and where no
 # report holds for this kernel, this card and these parameters: at the first start with one, and at the first one after
 # an update, which brings another kernel. The file by-itself keeps for which it was tried, and how often. A notice says

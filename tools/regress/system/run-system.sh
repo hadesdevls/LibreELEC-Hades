@@ -60,9 +60,20 @@
 #   dhcp      the address that connman asks for at a start (dhcp_reboot_test.sh), with the patches of the recipe: from a
 #              server that forgot the one of the last time, that kept it, that is slow, that refuses it, and that nobody
 #              hears. Without connman-9004, exactly its 2 checks must fail
+#              dhcp.wifi: whom iwd connects to by itself, as connman says it (wifi_autoconnect_test.sh); without connman-9005,
+#              exactly its 5 checks of a start must fail
+#   twointerfaces  a PC with a cable and Wi-Fi in one network, with a NAS in it (two_interfaces_test.sh): what goes to the
+#              NAS takes the cable whatever came first, and only the interface of an address says that it has it. Without
+#              connman-9006, exactly its 4 checks must fail, and without the sysctl of packages/linux, its other 2
 #   mountpoints udevil, with the patches of the recipe and the libraries of the image (mount_points_test.sh): twelve devices
 #              with the same label mounted at the same moment, each in a place of its own, and one after another in the
-#              places of before. Without udevil-9002, exactly the check of those at once must fail
+#              same places as before. Removing udevil-9002 fails simultaneous claims. Removing udevil-9003 fails
+#              sequential mounts through the media directory symlink used on the image.
+#   installerlog a start of the boot entry that installs keeps its journal on the drive it started from (keeplog_test.sh), with
+#              the switch of the diagnostics on or off, through their filter, bounded, and nothing in any other start; and
+#              seven variants that the test must catch
+#   paste     the command that uploads a log (keeplog_test.sh) over a server of the test: a link only where the server
+#              gave one, and an error, a page or no answer said to be one; and five variants that the test must catch
 #   systemd   the programs and private libraries of a single build, from Meson through install_pkg to the image,
 #              including the units that start Kodi and reset the system. No program from the image runs here.
 # What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
@@ -386,6 +397,10 @@ stage_diagfilter() {
   rg_log "$L" bash "$HERE/diag_filter_test.sh" "$SYS" "$T/$SD" "$T/$PK"
   v=$(rg_pass "$L" '^DIAGFILTER: [0-9]+ checks passed, 0 failed$' '^  FAIL ')
   rg_item diagfilter "$(rg_say "$v")" "$(rg_rest "$v")"
+  L=$RG_W/logs/diag-startup.log
+  rg_log "$L" python3 -IB "$HERE/startup_display_test.py" "$SYS" "$T/$SD/collect.sh"
+  v=$(rg_pass "$L" '^STARTUP DISPLAY PASSED$')
+  rg_item diagfilter.startup "$(rg_say "$v")" "$(rg_rest "$v")"
   before "$P" $SD $PK || { rg_item diagfilter.before FAILED "no hades-diag or pastekodi at $BEFORE"; return 1; }
   L=$RG_W/logs/diagfilter.before.log
   rg_log "$L" bash "$HERE/diag_filter_test.sh" "$SYS" "$P/$SD" "$P/$PK"
@@ -576,6 +591,48 @@ stage_dhcp() {
   rg_item dhcp "$(rg_say "$v")" "$(rg_rest "$v")"
   v=$(rg_fails "$RG_W/logs/dhcp.before.log" 2 '^FAIL: ' '^FAIL: (released|deaf): ')
   rg_item dhcp.before "$(rg_say "$v")" "$(rg_rest "$v")"
+  # with the same source: iwd is not told, at a start, to forget the network that it connects to
+  L=$RG_W/logs/wifi.log
+  rg_log "$L" bash "$HERE/wifi_autoconnect_test.sh" "$D/src" "$D/wifi" "$REGRESS_LE_BUILD" "$SYS"
+  v=$(rg_pass "$L" '^PASSED: 0 failed of 11 checks$' '^FAIL: ')
+  rg_item dhcp.wifi "$(rg_say "$v")" "$(rg_rest "$v")"
+  patch -d "$D/src" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/connman-9005-*.patch)" ||
+    { rg_item dhcp.wifi.before FAILED "connman-9005 cannot be taken out"; return 1; }
+  L=$RG_W/logs/wifi.before.log
+  rg_log "$L" bash "$HERE/wifi_autoconnect_test.sh" "$D/src" "$D/wifibefore" "$REGRESS_LE_BUILD" "$SYS"
+  v=$(rg_fails "$L" 5 '^FAIL: ' '^FAIL: (start, |turned )')
+  rg_item dhcp.wifi.before "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$D"
+}
+
+stage_twointerfaces() {
+  local D=$RG_W/twointerfaces Q=packages/network/connman C=packages/linux/sysctl.d L ver sha tb p v
+  [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item twointerfaces FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
+  ver=$(rg_pkgvar $Q PKG_VERSION); sha=$(rg_pkgvar $Q PKG_SHA256)
+  tb=$(rg_source connman "connman-$ver.tar.gz") && [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] ||
+    { rg_item twointerfaces FAILED "no connman-$ver.tar.gz with PKG_SHA256 in REGRESS_SOURCES"; return 1; }
+  rg_le_tree "$D/tree" $Q/patches $C || { rg_item twointerfaces FAILED "no patches in the recipe"; return 1; }
+  rg_fresh "$D/src"
+  tar -xf "$tb" --strip-components=1 -C "$D/src" || { rg_item twointerfaces FAILED "cannot unpack $tb"; return 1; }
+  for p in "$D/tree/$Q/patches"/*.patch; do
+    patch -d "$D/src" -p1 -F0 -s -f --no-backup-if-mismatch < "$p" ||
+      { rg_item twointerfaces FAILED "$(basename "$p") does not apply"; return 1; }
+  done
+  L=$RG_W/logs/twointerfaces.log
+  rg_log "$L" bash "$HERE/two_interfaces_test.sh" "$D/src" "$D/out" "$REGRESS_LE_BUILD" "$SYS" "$D/tree/$C/network.conf"
+  v=$(rg_pass "$L" '^PASSED: 0 failed of 11 checks$' '^FAIL ')
+  rg_item twointerfaces "$(rg_say "$v")" "$(rg_rest "$v")"
+  sed '/arp_/d' "$D/tree/$C/network.conf" > "$D/network.conf"
+  L=$RG_W/logs/twointerfaces.arp.log
+  rg_log "$L" bash "$HERE/two_interfaces_test.sh" "$D/src" "$D/arp" "$REGRESS_LE_BUILD" "$SYS" "$D/network.conf"
+  v=$(rg_fails "$L" 2 '^FAIL ' '^FAIL [34]: ')
+  rg_item twointerfaces.arp "$(rg_say "$v")" "$(rg_rest "$v")"
+  patch -d "$D/src" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/connman-9006-*.patch)" ||
+    { rg_item twointerfaces.before FAILED "connman-9006 cannot be taken out"; return 1; }
+  L=$RG_W/logs/twointerfaces.before.log
+  rg_log "$L" bash "$HERE/two_interfaces_test.sh" "$D/src" "$D/before" "$REGRESS_LE_BUILD" "$SYS" "$D/tree/$C/network.conf"
+  v=$(rg_fails "$L" 4 '^FAIL ' '^FAIL [2579]: ')
+  rg_item twointerfaces.before "$(rg_say "$v")" "$(rg_rest "$v")"
   rg_rm "$D"
 }
 
@@ -594,7 +651,7 @@ stage_mountpoints() {
   done
   L=$RG_W/logs/mountpoints.log
   rg_log "$L" bash "$HERE/mount_points_test.sh" "$D/src" "$D/out" "$REGRESS_LE_BUILD" "$SYS" "$D/tree/$Q/config/udevil.conf"
-  v=$(rg_pass "$L" '^MOUNT-POINTS: 4 checks passed, 0 failed$' '^  FAIL ')
+  v=$(rg_pass "$L" '^MOUNT-POINTS: 5 checks passed, 0 failed$' '^  FAIL ')
   rg_item mountpoints "$(rg_say "$v")" "$(rg_rest "$v")"
   patch -d "$D/src" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/udevil-9002-*.patch)" ||
     { rg_item mountpoints.before FAILED "udevil-9002 cannot be taken out"; return 1; }
@@ -602,6 +659,13 @@ stage_mountpoints() {
   rg_log "$L" bash "$HERE/mount_points_test.sh" "$D/src" "$D/before" "$REGRESS_LE_BUILD" "$SYS" "$D/tree/$Q/config/udevil.conf"
   v=$(rg_fails "$L" 1 '^  FAIL ' '^  FAIL 1 ')
   rg_item mountpoints.before "$(rg_say "$v")" "$(rg_rest "$v")"
+  patch -d "$D/src" -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/udevil-9002-*.patch)" &&
+    patch -d "$D/src" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/udevil-9003-*.patch)" ||
+    { rg_item mountpoints.alias FAILED "cannot isolate the media alias change"; return 1; }
+  L=$RG_W/logs/mountpoints.alias.log
+  rg_log "$L" bash "$HERE/mount_points_test.sh" "$D/src" "$D/alias" "$REGRESS_LE_BUILD" "$SYS" "$D/tree/$Q/config/udevil.conf"
+  v=$(rg_fails "$L" 1 '^  FAIL ' '^  FAIL 5 ')
+  rg_item mountpoints.alias "$(rg_say "$v")" "$(rg_rest "$v")"
   rg_rm "$D"
 }
 
@@ -619,4 +683,45 @@ stage_systemd() {
   [ "$(rg_say "$v")" = PASSED ]
 }
 
-rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter diagstate savedstarts autorun nfsdiscovery avahi dhcp mountpoints systemd" "$@"
+# What a person is left with when something fails (keeplog_test.sh), and with each of these made in a copy: seen
+keeplog() {  # <item> installer|paste <scripts folder, from its package> <name|sed expression|file>...
+  local item=$1 what=$2 from=$3 T=$RG_W/keeplog-$2 L=$RG_W/logs/keeplog-$2.log v m name expr f missed= n=0
+  shift 3
+  rg_le_tree "$T" "${from%/scripts}"
+  rg_fresh "$RG_W/keeplog"
+  rg_log "$L" bash "$HERE/keeplog_test.sh" "$what" "$T/$from" "$RG_W/keeplog/good" < /dev/null
+  v=$(rg_pass "$L" "^keeplog $what: [0-9]+ checks, 0 failed\$")
+  rg_item "$item" "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m; do
+    name=${m%%|*} expr=${m#*|} f=${m##*|}; expr=${expr%|*}; n=$((n + 1))
+    cp -a "$T/${from%/scripts}" "$RG_W/keeplog/$name"
+    sed -i -e "$expr" "$RG_W/keeplog/$name/$f"
+    cmp -s "$RG_W/keeplog/$name/$f" "$T/${from%/scripts}/$f" && { missed="$missed $name(not made)"; continue; }
+    bash "$HERE/keeplog_test.sh" "$what" "$RG_W/keeplog/$name/scripts" "$RG_W/keeplog/$name.w" > "$RG_W/keeplog/$name.log" 2>&1 < /dev/null
+    grep -a -q "^FAILED " "$RG_W/keeplog/$name.log" || missed="$missed $name"
+  done
+  if [ -z "$missed" ]; then rg_item "$item.mutants" PASSED "$n of $n caught"; else rg_item "$item.mutants" FAILED "not caught:$missed"; fi
+  rg_rm "$T" "$RG_W/keeplog"
+}
+
+stage_installerlog() {
+  keeplog installerlog installer packages/sysutils/hades-diag/scripts \
+    'the-switch-asked|s/&& ON=1 .. { ON=; .*/\&\& ON=1 || exit 0/|scripts/installer.sh' \
+    'the-switch-asked-by-the-service|s/^ConditionKernelCommandLine=installer$/&\nConditionPathExistsGlob=\/flash\/[Dd][Ii][Aa][Gg]-[Oo][Nn]*/|system.d/hades-diag-installer.service' \
+    'any-start|/^grep -qw installer/d|scripts/installer.sh' \
+    'as-long-as-with-the-switch|s/JMAX=\$OFF_JMAX/:/|scripts/installer.sh' \
+    'often-all-along|s/|| EVERY=\$OFF_EVERY/|| :/|scripts/installer.sh' \
+    'seldom-from-the-start|s/^OFF_LOOKS=30/OFF_LOOKS=3/|scripts/installer.sh' \
+    'the-switch-changes-nothing|s/&& ON=1 ||/\&\& ON= ||/|scripts/installer.sh'
+}
+
+stage_paste() {
+  keeplog paste paste packages/sysutils/busybox/scripts \
+    'an-error-taken|s/ --fail / /|scripts/pastebinit' \
+    'a-page-taken|/\[\[:space:\]\]/d|scripts/pastebinit' \
+    'anything-taken|s/http:..?\*|https:..?\*)/*)/|scripts/pastebinit' \
+    'it-says-nothing|s/^echo "Not uploaded.*//|scripts/pastebinit' \
+    'it-does-not-fail|s/^exit 1/exit 0/|scripts/pastebinit'
+}
+
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter diagstate savedstarts autorun nfsdiscovery avahi dhcp twointerfaces mountpoints installerlog paste systemd" "$@"

@@ -46,6 +46,7 @@ printf 'hades-update-result-1 space 412\nThe update of SECRET was not installed\
 { echo 'hades phones 1'; echo 'key SECRET0123'; echo 'phone SECRETa 2 1 2 Phone of SECRET'; echo 'phone SECRETb 2 1 2 x'
   echo 'phone SECRETc 4 1 2 SECRET tablet'; } > "$R/storage/.cache/hades-web/phones"
 echo 'action SECRETid SECRETkey 1,2 Lamp of SECRET' > "$R/storage/.cache/hades-web/keys"
+mkdir -p "$R/storage/.cache/hades-tv"; printf 'hades-tv 1\naddress 192.168.7.77\nname TV of SECRET\nkey SECRETtv\n' > "$R/storage/.cache/hades-tv/television"
 printf 'I: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name="Logitech K400"\nP: Phys=usb-1\nU: Uniq=SECRETserial\nH: Handlers=sysrq kbd event3\n\n' > "$R/proc/bus/input/devices"
 echo 'format=rgb bpc=12' > "$R/sys/kernel/debug/dri/0/crtc-1/hades_output"
 cat > "$R/storage/.kodi/userdata/guisettings.xml" <<'X'

@@ -4,8 +4,9 @@
 #
 # Hades diagnostics: a start of the boot entry "Installer" (hades-diag-installer.service). That start keeps nothing:
 # its storage is in RAM, the media centre and the rest of the diagnostics do not run, and on some PCs it is the start
-# that hangs or shows nothing. While the switch of the diagnostics is on (a file whose name starts with DIAG-ON at the
-# top of the boot partition, as hades-diag.service looks for it), what it says is kept on that partition as it goes,
+# that hangs or shows nothing, which nobody can turn the diagnostics on for beforehand. So what it says is kept on
+# the boot partition it started from as it goes, with the switch of the diagnostics (a file whose name starts with
+# DIAG-ON at the top of that partition, as hades-diag.service looks for it) on or off,
 # in the folder of the start, hades-diag/start-N/installer (folder.sh: numbered on from the start before and made
 # this start's before anything goes into it; the starts before the last 7 go, as start.sh does it): the journal of
 # this start, from its first line, in journal.txt, and the log of the installer (/tmp/installer/install.log) in
@@ -14,9 +15,10 @@
 # installer's own "Save log" takes it too), and the partition is made read-only again: what was written is on the
 # drive and its file system is clean, also when the PC hangs or is turned off by force a moment later. Bounded: 8 MiB
 # of journal and the last 1 MiB of the installer's log; nothing is written where the partition would be left with
-# 128 MiB or less (NO-ROOM.txt then says so, as for the other parts of the diagnostics). No other disk is touched or
-# mounted, and nothing on the boot partition is run. With the switch off nothing of this runs. What was done is in
-# the kernel log, on lines that start with "hades-diag:".
+# 128 MiB or less (NO-ROOM.txt then says so, as for the other parts of the diagnostics). With the switch off it is
+# 2 MiB of journal, and after the first minute a look every 15 s, so that an install from a slow drive is not kept
+# waiting. No other disk is touched or mounted, nothing on the boot partition is run and nothing is sent anywhere.
+# What was done is in the kernel log, on lines that start with "hades-diag:".
 FLASH=/flash
 RUN=/run
 PROC=/proc
@@ -26,6 +28,10 @@ LOG=/tmp/installer/install.log
 # (seconds between two looks; bytes of the journal and of the installer's log at most; KiB that stay free)
 EVERY=2
 JMAX=8388608
+# (with the switch off: that many bytes of the journal, and that many seconds from that many looks on)
+OFF_JMAX=2097152
+OFF_EVERY=15
+OFF_LOOKS=30
 IMAX=1048576
 ROOM=131072
 D=$FLASH/hades-diag
@@ -67,7 +73,7 @@ settle() {
 }
 
 grep -qw installer $PROC/cmdline || exit 0
-ls $FLASH 2>/dev/null | grep -qi '^diag-on' || exit 0
+ls $FLASH 2>/dev/null | grep -qi '^diag-on' && ON=1 || { ON=; JMAX=$OFF_JMAX; }
 [ -f $R ] || { say "the filter of the diagnostics is missing: nothing of this start of the installer is kept"; exit 0; }
 case "$(flash_mount)" in
   "vfat "*) ;;
@@ -80,7 +86,7 @@ N=$(next_start)
 H=start-$N
 # (the starts before the last 7 go, with the first write: with this one, 8 are kept)
 GONE=$(old_starts 7)
-J=0 JDONE= STOP= TERM= SL= FIRST=1 CUR= ISIG=
+J=0 JDONE= STOP= TERM= SL= FIRST=1 CUR= ISIG= LOOKS=0
 
 # One look: what is new in the journal and in the installer's log, filtered, and written
 look() {
@@ -174,6 +180,7 @@ while [ -z "$STOP" ]; do
   look
   [ -n "$t" ] && break
   [ -n "$TERM" ] && continue
+  [ -n "$ON" ] || { LOOKS=$((LOOKS + 1)); [ $LOOKS -lt $OFF_LOOKS ] || EVERY=$OFF_EVERY; }
   sleep $EVERY &
   SL=$!
   wait $SL

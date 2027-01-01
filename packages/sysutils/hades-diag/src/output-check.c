@@ -3,8 +3,8 @@
 /*
  * hades-output-check: whether the graphics card passes the bytes of the Dolby Vision transport through its
  * display pipe unchanged, measured with the card's own CRC of its output (output-check.h says how). Run only on
- * request (System > Check this setup, "Check the Dolby Vision output"), by hades-output-check.service before Kodi starts:
- * it needs the display for itself for about twenty seconds. It sets the Dolby Vision tunnel
+ * request (System > Check picture and sound, "Check the Dolby Vision output"), by hades-output-check.service before
+ * Kodi starts: it needs the display for itself for about twenty seconds. It sets the Dolby Vision tunnel
  * (DVBRIDGE_DV_STANDARD_LAB) on the HDMI output that has it, in a mode that the driver accepts for it (in its
  * Low-Latency form, DVBRIDGE_DV_LOW_LATENCY_LAB with it, where the display offers that form only: the same scanout,
  * oc_form_search()), shows
@@ -14,7 +14,7 @@
  * output not exact, it goes on for about a minute to measure the function of each component (output-check.h), whose
  * every CRC goes to a table of its own.
  *
- * On AMD DCE (Radeon RX 400 and RX 500, and Vega where amdgpu.dvbridge_dce offers the tunnel) the kernel refuses the tunnel
+ * On AMD DCE (Radeon RX 400, RX 500 and Vega) the kernel refuses the tunnel
  * until a check has chosen the graphics input path of its pipe (amdgpu.dvbridge_dce_input, linux-9281; output-check.h):
  * there the check tries each, the tunnel made again for each, and keeps the first that measures exact, or none (up to
  * about two minutes more). hades-output-check.service also makes it by itself at a start with a display that takes Dolby
@@ -2228,10 +2228,10 @@ next:
 		else if (any_amdgpu && !amdgpu_dce_on() && exists("/sys/module/amdgpu/parameters/dvbridge_dce"))
 			finish("unavailable", "no-tunnel",
 			       "the graphics card does not offer Hades' Dolby Vision output",
-			       "on the Radeon RX 400 and RX 500 it is offered unless \"Dolby Vision on this Radeon\" was "
-			       "turned off, and on Vega M, Vega and Radeon VII only with it on (Settings > System > Dolby "
-			       "Vision; amdgpu.dvbridge_dce on the kernel line); on other cards, the display or the card does "
-			       "not take it.");
+			       "on the Radeon RX 400 and RX 500, Vega M, Vega and Radeon VII it is offered unless \"Dolby "
+			       "Vision on this Radeon\" was turned off (Settings > System > Dolby Vision; "
+			       "amdgpu.dvbridge_dce on the kernel line); on other cards, the display or the card does not take "
+			       "it.");
 		else
 			finish("unavailable", "no-tunnel",
 			       "no connected output offers Hades' Dolby Vision output",

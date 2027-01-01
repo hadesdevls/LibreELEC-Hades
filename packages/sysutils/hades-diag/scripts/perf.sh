@@ -144,6 +144,34 @@ for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do cat $f 2
 P=/sys/devices/system/cpu/cpu0/cpufreq
 [ -d $P ] && echo "driver $(cat $P/scaling_driver 2>/dev/null), governor $(cat $P/scaling_governor 2>/dev/null), energy preference $(cat $P/energy_performance_preference 2>/dev/null || echo -), limits $(($(cat $P/scaling_min_freq 2>/dev/null || echo 0) / 1000))-$(($(cat $P/scaling_max_freq 2>/dev/null || echo 0) / 1000)) MHz, boost $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null | sed 's/^/no_turbo=/' || echo -), amd_pstate $(cat /sys/devices/system/cpu/amd_pstate/status 2>/dev/null || echo -)"
 
+# The global ACPI profile can combine CPU and laptop policies. Report only a
+# known Lenovo driver's own reading. A matching ACPI ID alone says nothing
+# about profile support or the number of watts the firmware allows.
+lenovo_profile() {
+  local driver=$1 provider=$2 p name value
+  shift 2
+  if [ ! -d "/sys/module/$driver" ]; then
+    for p in "$@"; do
+      [ -d "$p" ] || continue
+      echo "$driver not loaded (matching ACPI device present)"
+      return
+    done
+    return 0
+  fi
+  for p in /sys/class/platform-profile/platform-profile-[0-9]*; do
+    IFS= read -r name 2>/dev/null < "$p/name" || continue
+    [ "$name" = "$provider" ] || continue
+    IFS= read -r value 2>/dev/null < "$p/profile" || continue
+    case "$value" in
+      low-power|balanced|performance) echo "$driver reports platform profile $value"; return ;;
+    esac
+  done
+  echo "$driver loaded, no platform profile reported"
+}
+lenovo_profile thinkpad_acpi thinkpad-acpi-profile \
+  /sys/bus/acpi/devices/IBM0068:* /sys/bus/acpi/devices/LEN0068:* /sys/bus/acpi/devices/LEN0268:*
+lenovo_profile ideapad_laptop ideapad-laptop /sys/bus/acpi/devices/VPC2004:*
+
 echo "== energy in these seconds (watts)"
 awk -v el=$el 'NR == FNR { a[$1] = $2; next } ($1 in a) { d = $2 - a[$1]; if (d < 0 && $3 > 0) d += $3; printf "%7.2f W  %s\n", d / 1000000 / el, $1 }' \
   $W/energy.a $W/energy.b

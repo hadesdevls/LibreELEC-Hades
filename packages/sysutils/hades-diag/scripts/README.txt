@@ -9,6 +9,10 @@ starts with DIAG-ON counts as on.) LibreELEC Hades turns it on by itself when it
 times in a row, and off again once it runs. "Create a diagnostic report", in the same place, makes one file with what
 is in this folder and what the system is doing at that moment.
 
+The boot entry that installs LibreELEC Hades on a disk is the exception: it leaves what it did here, in the folder
+installer of its start, with DIAG-ON or without it. Such a start keeps nothing else, and when it stops or shows
+nothing it is too late to turn this on. It stays on this drive: nothing is sent anywhere.
+
 It only reads what the system is doing, with three exceptions, all of them a minute after each start and
 all for a TV that is plugged in and not seen:
   - it asks the HDMI and DisplayPort sockets that have nothing connected once more, as the media centre
@@ -106,7 +110,7 @@ WHAT IS WRITTEN HERE
       readings a second apart of its load, clocks, temperature, power and memory. Also perf.txt, as in
       1-minute and 4-minutes, for 10 seconds of the playback.
 
-      On a Radeon RX 400 or RX 500, and on Vega with "Dolby Vision on this Radeon" on, also crc.txt:
+      On a Radeon RX 400, RX 500 or Vega with "Dolby Vision on this Radeon" on, also crc.txt:
       the graphics card's own check (CRC) of what leaves it, for 12 frames. Turning that check on for half a
       second does not change the picture.
 

@@ -187,6 +187,7 @@ echo "5. names that nothing in their form tells"
 # <what must not be left, a regular expression>|<what must stay, as it is>|<the line>: the lines are the ones that Kodi,
 # sshd, the kernel, systemd, iwd and add-ons write
 cat > "$T/names.tsv" <<'C'
+SYNTHETIC-FRAME|0 and 4096 bytes, serial number: [serial-|DVBridge: plane offsets 0 and 4096 bytes, serial number: SYNTHETIC-FRAME
 nas-ana|Unable to lookup host: '[lan-name-|2026-12-23 02:00:00.000 T:1  error <general>: Unable to lookup host: 'nas-ana'
 Ana|ES: Incoming connection from [name-|2026-12-23 02:00:00.000 T:1   info <general>: ES: Incoming connection from Phone of Ana
 Ana|] from [lan-ip-|2026-12-23 02:00:00.000 T:1   info <general>: ES: Client Phone of Ana from 192.168.77.45 timed out
@@ -234,6 +235,7 @@ Ana|of type '_http._tcp'|CZeroconfBrowserAvahi::resolveCallback Failed to resolv
 C
 # (lines that look like those and say nothing of anybody: each stays as it is)
 cat > "$T/plain.txt" <<'C'
+2026-12-28 01:23:45.678 T:1   info <general>: DVBridge: imported as R16 and GR32 (modifier linear, pitches 3840 and 3840 bytes, 1 object), plane offsets 0 and 4177920 bytes
 2026-12-23 02:00:00.000 T:1  error <general>: Unable to open file: '/usr/share/kodi/media/x.png' error: 'x'
 systemd[1]: Failed to open '/etc/passwd' (denied)
 the output: lat=12.5 lon=3.25 title: "Dolby Vision", label: none

@@ -60,6 +60,96 @@ lim() {
 clean() {
   if [ -f $R ]; then sh $R; else cat >/dev/null; echo "(not copied: $R missing)"; fi
 }
+# The service that repaints the splash can finish without becoming active, and waiting for
+# the network may overlap it. Report the last service timestamps in the same monotonic time
+# base as Kodi. These describe service processes, not the first picture seen on a display.
+startup_services() {
+  { lim systemctl show --no-pager -p Id -p NRestarts -p InactiveExitTimestampMonotonic \
+      -p ExecMainStartTimestampMonotonic -p ExecMainExitTimestampMonotonic \
+      hades-boot-picture.service hades-picture.service kodi-waitonnetwork.service kodi.service
+    printf '!\n'
+  } | LC_ALL=C tr '\000' '?' | LC_ALL=C awk -F= '
+    function ms(t) {
+      if (t == 0) return "unknown"
+      return length(t) > 3 ? substr(t, 1, length(t)-3) : "0"
+    }
+    function record() {
+      if (!bad && n == 5 && !seen[id] && start > 0 && (!stop || stop >= start)) {
+        seen[id] = 1
+        printf "%s inactive_exit_ms=%s main_start_ms=%s main_exit_ms=%s restarts=%s\n",
+               id, ms(begin), ms(start), ms(stop), retries
+      }
+      n = bad = 0
+      for (k in field) delete field[k]
+    }
+    $0 == "" || $0 == "!" { record(); next }
+    NR > 48 { exit }
+    length($0) > 80 || NF != 2 || field[$1]++ { bad = 1; next }
+    {
+      n++
+      if ($1 == "Id" && $2 ~ /^(hades-boot-picture|hades-picture|kodi-waitonnetwork|kodi)\.service$/)
+        id = $2
+      else if ($2 !~ /^(0|[1-9][0-9]*)$/ || length($2) > 15) bad = 1
+      else if ($1 == "InactiveExitTimestampMonotonic") begin = $2
+      else if ($1 == "ExecMainStartTimestampMonotonic") start = $2
+      else if ($1 == "ExecMainExitTimestampMonotonic") stop = $2
+      else if ($1 == "NRestarts" && $2 <= 4294967295) retries = $2
+      else bad = 1
+    }
+  ' | clean
+}
+
+# Kodi logs only the first submission and possible recovery of its splash and GUI. They may
+# no longer be in the last 8 MiB. Read a bounded prefix of the current log. Reject a line cut
+# at the end or containing a NUL, reconstruct known records only, then apply the usual filter.
+startup_display() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 0
+  { head -c 1048576 "$1" 2>/dev/null; printf '!\n'; } | LC_ALL=C tr '\000' '?' |
+    LC_ALL=C awk '
+      function flag(b) { return b ? "true" : "false" }
+      length($0) <= 256 && / Startup display: monotonic_ms=/ {
+        if ($1 !~ /^[0-9][0-9][0-9][0-9]-(0[1-9]|1[012])-(0[1-9]|[12][0-9]|3[01])$/ ||
+            $2 !~ /^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9][0-9][0-9]$/ ||
+            !sub(/^[0-9-]+ [0-9:.]+ T:[1-9][0-9]* +info <general>: Startup display: monotonic_ms=/, "")) next
+        if ($1 !~ /^[0-9]+$/ || length($1) > 13 || $1 + 0 < last) next
+        t = $1 + 0
+        if ($2 ~ /^mode=[1-9][0-9]*x[1-9][0-9]*@[0-9]+\.[0-9][0-9][0-9]$/) {
+          if (seen) next
+          split(substr($2, 6), m, /[x@.]/)
+          if (m[1]+0 > 65535 || m[2]+0 > 65535 || m[3]+0 > 65535 || (m[3]+0 == 0 && m[4]+0 == 0)) next
+          text = sprintf("mode=%dx%d@%d.%03d setup=%s black_requested=%s", m[1], m[2], m[3], m[4],
+                         flag($3 == "setup=true"), flag($4 == "black_requested=true"))
+          phase = "mode"
+          final = 1
+        } else {
+          if ($2 != "splash" && $2 != "GUI") next
+          phase = $2 == "splash" ? "splash" : "GUI"
+          if (done[phase]) next
+          if ($3 == "non-atomic,") {
+            text = phase " non-atomic, result unknown"
+            final = 1
+          } else {
+            active = $4 == "active=true"
+            mode = $5 == "mode_committed=true"
+            taken = $6 == "buffer_taken=true"
+            refused = $7 == "request_refused=true"
+            final = active && mode && taken && !refused
+            if (!final && tried[phase]) next
+            text = phase (final ? " accepted" : " unconfirmed") " active=" flag(active) \
+                   " mode_committed=" flag(mode) " buffer_taken=" flag(taken) " request_refused=" flag(refused)
+          }
+        }
+        line = sprintf("%.0f %s", t, text)
+        if ($0 != line) next
+        print "monotonic_ms=" line
+        last = t
+        seen = tried[phase] = 1
+        done[phase] = final
+        if (done["GUI"]) exit
+      }
+    ' | clean
+}
+
 # The last $1 bytes of the file $2, from the start of a line: an address that is cut in two is no address to
 # the filter.
 last() {
@@ -205,6 +295,96 @@ modetest_all() {
 }
 
 video_opened() { grep -qs 'VideoPlayer::OpenFile' /storage/.kodi/temp/kodi.log; }
+# iw reg get reports the global domain first, then any private domains.
+# Compare the two labels for this radio. Equal labels do not prove equal
+# channel rules. Keep the radio index and its country code out of the report.
+wifi_domain() {
+  awk -v target="$1" '
+    /^(global|phy#[0-9]+( \(self-managed\))?)$/ {
+      key = $1
+      seen[key]++
+      managed[key] = (NF == 2)
+      next
+    }
+    key != "" && /^country [A-Z0-9][A-Z0-9]: DFS-(UNSET|FCC|ETSI|JP|invalid)$/ {
+      country[key] = $2
+      dfs[key] = $3
+    }
+    { key = "" }
+    END {
+      have = (seen["global"] == 1 && country["global"] != "")
+      if (target == "global") {
+        if (have) print "country", country["global"], dfs["global"]
+        exit
+      }
+      if (target == "" || seen[target] != 1 || country[target] == "") {
+        print "unknown"
+        exit
+      }
+      kind = managed[target] ? "self-managed" : "radio-specific"
+      if (!have) {
+        print kind ", global comparison unavailable"
+        exit
+      }
+      code = country[target] == country["global"] ? "same" : "different"
+      rule = dfs[target] == dfs["global"] ? "same" : "different"
+      if (dfs[target] == "DFS-invalid" || dfs["global"] == "DFS-invalid") rule = "unknown"
+      print kind ", compared with global: country code " code ", DFS label " rule
+    }'
+}
+
+# All adapters share one dump. Read each channel and radio index together.
+# A missing private domain does not establish which rules are in effect.
+wireless() {
+  local n i label reg info phy ch power number=0
+  reg=$(lim iw reg get)
+  # Read the shared preference as wifi-power-save does. Report only a
+  # recognized choice, separately from each adapter's actual state.
+  ch=$(head -n 1 "$2" 2>/dev/null | tr -d ' \t\r')
+  case "$ch" in on|off) ;; *) ch= ;; esac
+  for n in "$1"/*; do
+    [ -d "$n/wireless" ] || continue
+    number=$((number + 1))
+    i=${n##*/}
+    label="Wi-Fi adapter $number"
+    [ "$3" = full ] && label=$i
+    echo "$label: $(lim iw dev "$i" link | grep -E '^[[:space:]]*(freq:|signal:|rx bitrate:|tx bitrate:|Not connected)' | tr -s ' \t\n' ' ')"
+    info=$(lim iw dev "$i" info | grep -E '^[[:space:]]*(channel [0-9]+|wiphy [0-9]+$)')
+    echo "    $(printf '%s\n' "$info" | grep -E '^[[:space:]]*channel ' | tr -s ' \t\n' ' ')"
+    phy=$(printf '%s\n' "$info" | awk '$1 == "wiphy" { n++; id = $2 } END { if (n == 1) print "phy#" id }')
+    echo "    radio regulatory domain: $(printf '%s\n' "$reg" | wifi_domain "$phy")"
+    if [ "$3" = full ]; then
+      power=$(lim iw dev "$i" get power_save | tr -s ' \t\n' ' ')
+    else
+      power=$(lim iw dev "$i" get power_save | grep -E '^Power save: (on|off)$' | tr -s ' \t\n' ' ')
+    fi
+    echo "    $power(Wireless Power Saving: ${ch:-no choice, off})"
+    lim iw dev "$i" scan dump |
+      awk '/^BSS / { a = / -- associated/; next }
+           a && /^\t((HT|VHT|HE|EHT) |[[:space:]])/ &&
+           /^\t(HT|VHT|HE|EHT) (capabilities|operation|Operation):|channel width|center freq segment|Supported Channel Width|HE40\/HE80\/5GHz|HE160|6 GHz Operation/' |
+      tr -s ' \t' ' ' | sed 's/^ */    the access point: /'
+  done
+  if [ "$3" = full ]; then
+    echo "wireless regulatory domain: $(printf '%s\n' "$reg" | wifi_domain global)"
+  fi
+}
+
+# A Wi-Fi adapter can be present without the Bluetooth class. In that case
+# keep the same file and omit interface names and location codes.
+radio_snapshot() {
+  local d
+  if [ -d "$1/bluetooth" ]; then
+    bluetooth "$1/net" "$2" > "$3" 2>&1
+    return
+  fi
+  for d in "$1"/net/*/wireless; do
+    [ -d "$d" ] || continue
+    wireless "$1/net" "$2" brief > "$3" 2>&1
+    break
+  done
+}
+
 # Bluetooth (bluetooth.txt): what tells why a device keeps losing its connection. Only read, nothing is asked of
 # a device or paired: the kernel's lines on the controllers (the firmware each loaded, or that it kept the one
 # that the system before this start had loaded: a restart from Windows), whether a USB controller may sleep, the
@@ -229,24 +409,7 @@ bluetooth() {
   done
   echo "btusb: enable_autosuspend=$(cat /sys/module/btusb/parameters/enable_autosuspend 2>/dev/null) (Y: a USB controller may sleep while no device is connected to it)"
   echo "iwlwifi: bt_coex_active=$(cat /sys/module/iwlwifi/parameters/bt_coex_active 2>/dev/null)"
-  # (Hades, 1.2.3: and the rates of the link, and the regulatory domain that the kernel applies, which decides the
-  # channels and bands that may be used: a network share over Wi-Fi at 2.4 GHz sent less than a 3D film takes, on a
-  # laptop whose 5 and 6 GHz bands iwd could not rate)
-  for n in /sys/class/net/*; do
-    [ -d $n/wireless ] || continue
-    echo "${n##*/}: $(lim iw dev ${n##*/} link | grep -E 'freq:|signal:|rx bitrate:|tx bitrate:|Not connected' | tr -s ' \t\n' ' ')"
-    # (2.0: the channel in use and its width, whether the adapter saves power, and what the access point that it is
-    # associated with offers, HT, VHT, HE or EHT and their widths: a link of Wi-Fi 5 at 80 MHz on a network of 160 MHz,
-    # issue 51, said neither. The address and the name of the access point stay out.)
-    echo "    $(lim iw dev ${n##*/} info | grep -E '^[[:space:]]*channel ' | tr -s ' \t\n' ' ')"
-    ch=$(head -n 1 /storage/.cache/hades-wifi-power-save 2>/dev/null)
-    echo "    $(lim iw dev ${n##*/} get power_save | tr -s ' \t\n' ' ')(Wireless Power Saving: ${ch:-no choice, off})"
-    lim iw dev ${n##*/} scan dump |
-      awk '/^BSS / { a = / -- associated/; next }
-           a && /^\t(HT|VHT|HE|EHT) (capabilities|operation|Operation):|channel width|center freq segment|Supported Channel Width|HE40\/HE80\/5GHz|HE160|6 GHz Operation/' |
-      tr -s ' \t' ' ' | sed 's/^ */    the access point: /'
-  done
-  echo "wireless regulatory domain: $(lim iw reg get | grep -m 1 -E '^country' | tr -s ' \t' ' ')"
+  wireless "$1" "$2" full
   echo "== rfkill"; lim rfkill list
   echo "== the service and the settings that BlueZ runs with"
   echo "bluetooth: $(lim systemctl is-active bluetooth)"
@@ -606,13 +769,14 @@ snapshot() {
   echo "nvidia_drm modeset=$(cat /sys/module/nvidia_drm/parameters/modeset 2>&1) fbdev=$(cat /sys/module/nvidia_drm/parameters/fbdev 2>&1)"
   echo "amdgpu dvbridge=$(cat /sys/module/amdgpu/parameters/dvbridge 2>&1)"
   # Hades: a DisplayPort to HDMI converter behind a port (issue 57): the parameters that take every converter as
-  # verified, and each converter as the kernel says it when it looks at the display (i915, xe and amdgpu: where it is,
-  # its maker's OUI, its name, its hardware and firmware revisions, DVBRIDGE_DV_CONVERTER and why); the connector's
+  # verified, and each converter as the kernel says it when it looks at the display (i915, xe, amdgpu and nvidia-drm:
+  # where it is, its maker's OUI, its name, its hardware and firmware revisions, DVBRIDGE_DV_CONVERTER and why); the connector's
   # DVBRIDGE_DV_CONVERTER_ID, the same identity in 47 bytes with the capabilities that the port's DPCD declares, is in
   # modetest-connectors.txt
   echo "== DisplayPort to HDMI converters: i915.dv_pcon=$(cat /sys/module/i915/parameters/dv_pcon 2>&1)" \
     "xe.dv_pcon=$(cat /sys/module/xe/parameters/dv_pcon 2>&1)" \
-    "amdgpu.dvbridge_pcon=$(cat /sys/module/amdgpu/parameters/dvbridge_pcon 2>&1)"
+    "amdgpu.dvbridge_pcon=$(cat /sys/module/amdgpu/parameters/dvbridge_pcon 2>&1)" \
+    "nvidia-drm.dvbridge_pcon=$(cat /sys/module/nvidia_drm/parameters/dvbridge_pcon 2>&1)"
   dmesg | grep -E 'DVBRIDGE: (a DisplayPort to HDMI converter is behind this port|the tunnel goes through a DisplayPort to HDMI converter|port . sends HDMI through an LSPCON)' |
     tail -16
   # The brackets in mem_sleep show which mode a request for mem would select. The kernel logs each
@@ -632,6 +796,8 @@ snapshot() {
   # (now: whether the firmware offers deep or a low-power S0 idle, the devices armed to wake the PC and the USB input
   # devices that could wake it and are not armed)
   sh /usr/lib/hades-diag/sleep.sh state 2>&1 | sed 's/^hades-sleep: //'
+  echo "sleeps that this PC came back from and did not, and the driver of USB4 during them (hades-wake):"
+  sh /usr/lib/hades-wake/sleep-return.sh state 2>&1 | sed 's/^/    /'
   echo "ACPI devices that may wake the PC (/proc/acpi/wakeup, enabled ones; through them the devices armed above):"
   grep -w enabled /proc/acpi/wakeup 2>/dev/null | sed 's/^/    /'
   echo "NVIDIA across a sleep: $(grep -E 'PreserveVideoMemoryAllocations|UseKernelSuspendNotifiers|EnableS0ixPowerManagement|TemporaryFilePath' /proc/driver/nvidia/params 2>/dev/null | tr -s ' \n' ' '); /proc/driver/nvidia/suspend $([ -e /proc/driver/nvidia/suspend ] && echo there || echo 'not there'); hook $([ -x /usr/lib/systemd/system-sleep/hades-nvidia ] && echo there || echo 'not there'); $(cat /run/modprobe.d/hades-nvidia-sleep.conf 2>/dev/null || echo 'no option of the legacy driver')"
@@ -717,24 +883,28 @@ snapshot() {
   echo "systemd-sysinstall.socket: enabled=$(lim systemctl is-enabled systemd-sysinstall.socket) active=$(lim systemctl is-active systemd-sysinstall.socket)"
   lim systemctl list-sockets --all --no-pager | grep -iE "sysinstall|listen" | head -20
   echo "== network"; ip addr 2>&1; ip route 2>&1; netstat -tulpn 2>&1
+  echo "== Latest display and network service times (monotonic ms, not panel visibility)"
+  startup_services
+  echo "== Kodi startup display (current kodi.log, first MiB, monotonic ms, not panel visibility)"
+  startup_display /storage/.kodi/temp/kodi.log
   echo "== kodi: Dolby Vision verdicts and output handling"
   grep -hE "DVBridge|native Dolby Vision|DV FEL|DV: |\[DV\]|Display resolution ADJUST|turning off .* output|turned off .* output|outputs stay on|/dev/dri/card|Using connector|transactional test commit|DRMDisplayWatch|look [0-9]* at the outputs" \
     /storage/.kodi/temp/kodi.log 2>/dev/null | tail -80 | clean
-  echo "== output check (System > Check this setup, \"Check the Dolby Vision output\"): the last report, if one was asked for"
+  echo "== output check (System > Check picture and sound, \"Check the Dolby Vision output\"): the last report, if one was asked for"
   oc=/storage/.cache/hades-output-check/result.txt
   if [ -s $oc ]; then echo "written: $(date -u -r $oc '+%F %T') UTC"; cat $oc; else echo "none"; fi
   # Hades: the table of the function of each component of that check, where it measured it (output-check.h of
   # hades-diag; output-check.sh writes it beside result.txt and deletes it at each new check)
   fn=/storage/.cache/hades-output-check/function.txt
   if [ -s $fn ]; then echo "== output check: the function of each component (function.txt, of the check above)"; head -c 65536 $fn; echo; fi
-  # Hades: the last result of "Check this setup" (the settings write summary.txt, in English, at the end of each check;
+  # Hades: the last result of "Check picture and sound" (the settings write summary.txt, in English, at the end of each check;
   # last.json beside it holds the same results in the parts of their texts, for the settings to say them again)
-  echo "== check of this setup (System > Submit Log, \"Check this setup\"): the last result, if a check was made"
+  echo "== check of this setup (System > Submit Log, \"Check picture and sound\"): the last result, if a check was made"
   hc=/storage/.cache/hades-check/summary.txt
   if [ -s $hc ]; then echo "written: $(date -u -r $hc '+%F %T') UTC"; head -c 65536 $hc; echo; else echo "none"; fi
   # Hades: every answer of the A/B comparison of native Dolby Vision of that check (the last 50), each with the
   # name of the TV from its EDID (no serial number): the data for settings per TV
-  echo "== A/B comparisons of native Dolby Vision (Check this setup): the answers kept, with the TV of each"
+  echo "== A/B comparisons of native Dolby Vision (Check picture and sound): the answers kept, with the TV of each"
   ab=/storage/.cache/hades-check/ab-results.json
   if [ -s $ab ]; then head -c 65536 $ab; echo; else echo "none"; fi
   # Hades: the line of "Share my results" of the last check (names of hardware and results only: the settings write it)
@@ -751,6 +921,14 @@ snapshot() {
   lim journalctl -b -o short-monotonic --no-pager -t kernel -t connmand -t hades-network-wait 2>/dev/null |
     grep -E 'NIC Link is|Link is Up|state is|DHCP index|online check|ntp: adjust|hades-network-wait' | head -60 | clean
   echo "clock for the wait: $(/usr/lib/libreelec/network-wait check 2>&1)"
+  # Hades: which graphics outputs have something that takes sound, and which are on (sound-output.awk); and what Kodi
+  # saw and did with them: a receiver on an output that is off is in its list, and that output comes on when it is chosen
+  echo "== sound of the graphics outputs (as the driver sees them now, and what Kodi says of them)"
+  for c in /sys/class/drm/card*-*; do
+    [ -r $c/status ] && od -An -v -tu1 $c/edid 2>/dev/null | awk -v output=${c##*/} -v status="$(cat $c/status 2>/dev/null)" \
+      -v enabled="$(cat $c/enabled 2>/dev/null)" -f /usr/lib/hades-diag/sound-output.awk
+  done
+  grep -hE "Sound outputs: |outputs? kept on for (their|its) sound" /storage/.kodi/temp/kodi.log 2>/dev/null | tail -60 | clean
   echo "== alsa"; aplay -l 2>&1; for e in /proc/asound/card*/eld#*; do [ -r "$e" ] && { echo "--- $e"; cat "$e"; }; done
   # Hades: the state of each codec, node by node (codec-state.awk), of each playback stream, and how each open stream is
   # set up: a pin whose output is off ("Pin-ctls" without OUT) while its stream runs plays nothing (linux-9893), nor
@@ -771,7 +949,7 @@ snapshot() {
   done
   echo "== journal warnings and errors"; lim journalctl -b -p warning --no-pager | tail -300 | clean
   } > $S/results.txt 2>&1
-  [ -d /sys/class/bluetooth ] && bluetooth > $S/bluetooth.txt 2>&1
+  radio_snapshot /sys/class /storage/.cache/hades-wifi-power-save "$S/bluetooth.txt"
   interrupts > $S/interrupts.txt 2>&1
   [ -r /sys/kernel/debug/gpio ] && lim cat /sys/kernel/debug/gpio > $S/gpio.txt
   # Hades: the state of each CEC adapter of the kernel (cec-status.txt): whether it is configured, its physical and
