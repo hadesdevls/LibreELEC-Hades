@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Hades
 
 PKG_NAME="kodi-theme-Hades"
-PKG_VERSION="1.0.0"
+PKG_VERSION="1.1.0"
 PKG_LICENSE="GPL-2.0-only AND CC-BY-SA-4.0 AND Apache-2.0 AND OFL-1.1 AND GPL-2.0-or-later"
 PKG_SITE="https://github.com/hadesdevls/LibreELEC-Hades"
 PKG_URL=""

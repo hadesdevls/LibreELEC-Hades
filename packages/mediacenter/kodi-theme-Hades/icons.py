@@ -1,4 +1,5 @@
-"""icons.py <folder>: draws the line icons of the skin, white on nothing, 120 x 120 with a stroke of 6.
+"""icons.py <folder>: draws the line icons of the skin, white on nothing, 120 x 120 with a stroke of 6, and again in
+<folder>/large, 320 x 320, for where a display of 4K shows them larger than they are (LARGE_ICONS in HadesStyle.h of Kodi).
 
 The marks (mark-*.png), which are 18 to 28 pixels wide on the screen, have a heavier stroke and 64 x 64 pixels.
 
@@ -13,6 +14,8 @@ from PIL import Image, ImageDraw, ImageFont
 SIDE, UP, STROKE = 120, 8, 6
 JOST = pathlib.Path(__file__).resolve().parents[1] / "kodi/brand/src/Jost-VariableFont_wght.ttf"
 out = pathlib.Path(sys.argv[1])
+LARGE = 320
+(out / "large").mkdir(exist_ok=True)
 
 
 class Icon:
@@ -84,6 +87,8 @@ class Icon:
 
     def save(self, name, side=SIDE):
         self.save_part(name, (0, 0, SIDE, SIDE), (side, side))
+        if side == SIDE:
+            self.save_part(f"large/{name}", (0, 0, SIDE, SIDE), (LARGE, LARGE))
 
     def save_part(self, name, part, size):
         """a part of the drawing, for the controls that are not square"""
@@ -245,6 +250,7 @@ Icon().solid((106, 30), (106, 90), (66, 60)).solid((56, 30), (56, 90), (16, 60))
 Icon().line((30, 14), (90, 14), (90, 106), (60, 84), (30, 106), closed=True).save("bookmark")
 Icon().box(8, 22, 112, 98, 12).line((28, 60), (52, 60)).line((66, 60), (92, 60)).line((28, 78), (70, 78)).line((84, 78), (92, 78)).save("subtitles")
 speaker().arc(58, 60, 24, -45, 45).arc(58, 60, 44, -45, 45).save("volume")
+Icon().box(30, 8, 90, 112, 12).ring(60, 74, 18).dot(60, 34, 7).save("sound")
 speaker().line((78, 46), (106, 74)).line((106, 46), (78, 74)).save("mute")
 Icon().line((14, 26), (106, 26)).line((14, 54), (106, 54)).line((14, 82), (58, 82)).solid((78, 72), (78, 104), (104, 88), round_by=3).save("playlist")
 loop().save("repeat")
@@ -268,6 +274,8 @@ screen().line((34, 53), (84, 53)).line((68, 37), (84, 53), (68, 69)).save("outpu
 screen().line((40, 54), (54, 68), (82, 39)).save("checkup")
 screen().line((40, 40), (80, 40)).line((60, 40), (60, 68)).save("teletext")
 screen().block(62, 46, 94, 66, 5).save("commentary")
+Icon().line((12, 60), (60, 16), (108, 60)).line((26, 50), (26, 102), (94, 102), (94, 50)).line(
+    (48, 102), (48, 72), (72, 72), (72, 102)).save("discmenu")
 Icon().ring(60, 60, 46).dot(60, 60, 6).line((60, 60), (84, 36)).arc(60, 60, 28, 150, 270).save("meter")
 
 # the keyboard
@@ -322,6 +330,8 @@ for name, icon in {
     "timers-conflict": clocks(MARK).badge("!", AMBER),
 }.items():
     icon.save(f"mark-{name}", SMALL)
+    if name == "record":  # (that of the live controls is as large as a button)
+        icon.save("large/mark-record", 2 * SMALL)
 
 # how loud
 speaker().save("volume-low")
@@ -345,22 +355,25 @@ Icon(8).line((42, 70), (60, 50), (78, 70)).save_part("spin-up", (32, 0, 88, 120)
 Icon(8).line((42, 50), (60, 70), (78, 50)).save_part("spin-down", (32, 0, 88, 120), (56, 120))
 Icon().block(15, 30, 105, 90, 30).line((46, 48), (34, 60), (46, 72), fill=0).line((74, 48), (86, 60), (74, 72), fill=0) \
     .save_part("seek", (15, 30, 105, 90), (54, 36))
+# (that of a film goes under the dot of its progress, that is a window of its own: the arrows are at its sides)
+Icon(5).block(6.5, 36, 113.5, 84, 24).line((32, 50.5), (22.5, 60), (32, 69.5), fill=0).line((88, 50.5), (97.5, 60), (88, 69.5), fill=0) \
+    .save_part("seek-film", (6.5, 36, 113.5, 84), (80, 36))
 Icon().block(24, 42, 96, 71, 9).save_part("colour", (0, 30, 120, 91), (150, 76))
 
 # the calibration of the screen: the outside of a corner is the edge of the picture
-Icon().block(0, 0, 84, 12, 6).block(0, 0, 12, 84, 6).block(0, 0, 10, 10, 0).save("corner", 128)
+Icon().block(0, 0, 84, 12, 6).block(0, 0, 12, 84, 6).block(0, 0, 10, 10, 0).save("corner", 256)
 Icon(3).box(6, 6, 114, 114, 8).ring(60, 60, 42).line((60, 6), (60, 18)).line((60, 102), (60, 114)).line((6, 60), (18, 60)) \
-    .line((102, 60), (114, 60)).line((60, 54), (60, 66)).line((54, 60), (66, 60)).save("proportion", 500)
-Icon().block(0, 58.4, 120, 61.6, 1.6).save_part("line", (0, 45.8, 120, 74.2), (380, 90))
+    .line((102, 60), (114, 60)).line((60, 54), (60, 66)).line((54, 60), (66, 60)).save("proportion", 1000)
+Icon().block(0, 58.4, 120, 61.6, 1.6).save_part("line", (0, 45.8, 120, 74.2), (760, 180))
 
 # how far a wait has got: a light that goes round the edge of the eclipse
-Icon().ring(60, 60, 50).save("ring-all", 160)
+Icon().ring(60, 60, 50).save("ring-all", 200)
 for part in range(101):
     done = Icon()
     if part:
         done.arc(60, 60, 50, -90, -90 + 3.6 * part)
         done.dot(60 + 50 * math.sin(math.radians(3.6 * part)), 60 - 50 * math.cos(math.radians(3.6 * part)), 9)
-    done.save(f"ring-{part}", 160)
+    done.save(f"ring-{part}", 200)
 
 # out of five
 for stars in range(6):
@@ -387,13 +400,16 @@ for name, text, width in (("cc", "CC", 44), ("sync", "SYNC", 68)):
 
 # an episode whose picture would tell too much
 hidden = Image.new("RGB", (640, 360), (29, 31, 37))
-eye = Icon().arc(60, 77, 51, 199, 341).arc(60, 43, 51, 19, 161).dot(60, 60, 15).slash().image.resize((150, 150), Image.LANCZOS)
-hidden.paste((112, 116, 127), (245, 105), eye)
+eye = Icon().arc(60, 77, 51, 199, 341).arc(60, 43, 51, 19, 161).dot(60, 60, 15).slash().image
+hidden.paste((112, 116, 127), (245, 105), eye.resize((150, 150), Image.LANCZOS))
 hidden.save(out.parent / "OverlaySpoiler.png", optimize=True)
+hidden = Image.new("RGB", (1920, 1080), (29, 31, 37))
+hidden.paste((112, 116, 127), (735, 315), eye.resize((450, 450), Image.LANCZOS))
+hidden.save(out / "large" / "OverlaySpoiler.png", optimize=True)
 
 # in place of a picture that is not there, in the cards that fit it whole: with its margin, and in the grey of the rest
-for name in ("livetv", "radio", "record", "timer", "search"):
-    drawing = Image.open(out / f"{name}.png").getchannel("A")
-    alpha = Image.new("L", (200, 200), 0)
-    alpha.paste(drawing, (40, 40))
-    Image.merge("RGBA", [Image.new("L", (200, 200), level) for level in (198, 201, 208)] + [alpha]).save(out / f"card-{name}.png", optimize=True)
+for name in ("livetv", "radio", "record", "timer", "search", "video"):
+    drawing = Image.open(out / f"large/{name}.png").getchannel("A").resize((384, 384), Image.LANCZOS)
+    alpha = Image.new("L", (640, 640), 0)
+    alpha.paste(drawing, (128, 128))
+    Image.merge("RGBA", [Image.new("L", (640, 640), level) for level in (198, 201, 208)] + [alpha]).save(out / f"card-{name}.png", optimize=True)

@@ -16,7 +16,7 @@ BRAND = {
     "resources/hades.png": "icon256x256.png",
 }
 LAYOUT = re.compile(r"addon\.xml|(?:colors|xml)/[\w.-]+\.xml|playlists/[\w.-]+\.xsp|"
-                    r"media/(?:hades/[\w.-]+|OverlaySpoiler)\.png", re.ASCII)
+                    r"media/(?:hades/(?:large/)?[\w.-]+|OverlaySpoiler)\.png", re.ASCII)
 LOCAL = re.compile(rb'^msgctxt "#(31[0-9]{3})"\r?$', re.MULTILINE)
 
 
@@ -89,6 +89,78 @@ def descriptor(original, updated):
             raise ValueError("skin requirements or resolutions changed")
 
 
+CHOOSES = {"button", "radiobutton", "togglebutton", "colorbutton", "slider", "sliderex", "spincontrol",
+           "spincontrolex", "edit", "list", "fixedlist", "wraplist", "panel"}
+PAGES = 9000
+
+
+def settings(files):
+    """What the search of Home finds of the settings of the skin (windows/HomeSettings.h of Kodi): their
+    pages and what is chosen in each one, with the numbers of their texts. One that cannot be told stops
+    the build: it would be a setting that is not found."""
+    trees = {name: ET.fromstring(data) for name, data in files.items() if re.fullmatch(r"xml/[^/]+\.xml", name)}
+    window = trees["xml/SkinSettings.xml"]
+    includes = {node.get("name"): node for name, tree in trees.items() if tree.tag == "includes"
+                for node in tree.findall("include[@name]")}
+    variable = next(node for tree in trees.values() for node in tree.iter("variable")
+                    if node.get("name") == "SkinSettingsHelpTextVar")
+    number = lambda text: int(match[1]) if (match := re.search(r"\$LOCALIZE\[(\d+)\]", text or "")) else 0
+    helps = {int(control): number(value.text) for value in reversed(variable.findall("value"))
+             for control in re.findall(r"Control\.HasFocus\((\d+)\)", value.get("condition", ""))}
+    root = ET.Element("settings", list=str(PAGES))
+    pages, known = {}, set()
+    for position, item in enumerate(window.find(f".//control[@id='{PAGES}']/content").findall("item")):
+        if item.find("visible") is not None:
+            raise ValueError("a page of the settings of the skin that is not always there has no position")
+        pages[int(item.get("id"))] = ET.SubElement(root, "page", position=str(position),
+                                                   label=str(number(item.findtext("label"))))
+
+    def filled(text, given):
+        return re.sub(r"\$PARAM\[([^]]+)\]", lambda match: given.get(match[1], ""), text or "")
+
+    def walk(node, given, page, heading):
+        for child in node:
+            if child.tag == "include":
+                name = child.get("content") or (child.text or "").strip()
+                values = {param.get("name"): filled(param.get("value") or param.text, given)
+                          for param in child.findall("param")}
+                if name == "HadesLookHead":
+                    heading = number(values["label"])
+                elif name in includes:
+                    walk(includes[name], values, page, heading)
+            elif child.tag == "definition":
+                walk(child, given, page, heading)
+            elif child.tag == "control":
+                shown = [filled(visible.text, given) for visible in child.findall("visible")]
+                control = filled(child.get("id"), given)
+                here = re.fullmatch(rf"Container\({PAGES}\)\.HasFocus\((\d+)\)", shown[0]) if shown else None
+                if child.get("type") in CHOOSES and control and page is not None:
+                    label = number(filled(child.findtext("label"), given)) or heading
+                    if not label or control in known:
+                        raise ValueError(f"the setting {control} of the skin has no name, or is twice")
+                    known.add(control)
+                    told = ET.SubElement(page, "setting", id=control, label=str(label))
+                    if helps.get(int(control)):
+                        told.set("help", str(helps[int(control)]))
+                    if shown:
+                        told.set("visible", " + ".join(f"[{condition}]" for condition in shown))
+                else:
+                    walk(child, given, pages[int(here[1])] if here else page, heading)
+
+    walk(window.find("controls"), {}, None, 0)
+    if not all(len(page) and page.get("label") != "0" for page in pages.values()):
+        raise ValueError("a page of the settings of the skin has no name, or nothing in it")
+    # "Choose the categories", of films or of series: the one before it that has a name of its own says which
+    for page in pages.values():
+        names = [setting.get("label") for setting in page]
+        for at, name in enumerate(names):
+            own = [other for other in names[:at] if names.count(other) == 1]
+            if names.count(name) > 1 and own:
+                page[at].set("of", own[-1])
+    ET.indent(root, "\t")
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+
+
 def install(estuary, brand, target):
     if target.name != "skin.hades" or target.exists() or target.is_symlink():
         raise ValueError(f"expected a fresh skin.hades directory at {target}")
@@ -105,6 +177,7 @@ def install(estuary, brand, target):
             files[name] = catalog(data)
     files.update(changes)
     files["HADES-LICENSE.txt"] = (PACKAGE / "HADES-LICENSE.txt").read_bytes()
+    files["extras/settings.xml"] = settings(files)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         output = Path(tmp) / "skin.hades"
