@@ -136,13 +136,17 @@ must_fail() {
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
 # (and 9870 to 9873, 9907 and 9923, on the client as these leave it; 9910, 9911, 9913, 9921, 9922, 9924, 9925, 9927 to 9929,
 # 9931, 9933, 9935, 9945, 9946, 9955 to 9957, 9965 to 9968 and 9970, on the pages and the texts of 9795, 9798 and 9893; 9944, on the Spanish of 9867;
-# 9975 and 9978, on the wizard of 9945; 9979, on the messages of the service as 9931 leaves them; 9981 to 9988, the other languages, on the texts of all of them; 9989, on the service of 9931, and 9990 to 9993, on the texts)
+# 9975 and 9978, on the wizard of 9945; 9979, on the messages of the service as 9931 leaves them; 9981 to 9988, the other languages, on the texts of all of them; 9989, on the service of 9931, and 9990 to 9993, on the texts;
+# 9995 adds a manual choice to the menu in 9933 and appends its labels after the translations in 9990 to 9993;
+# 9996, the version before, on the client, the pages and the texts of all of them; 9997 and 9998, on the pages and texts of 9996;
+# 9999, the versions and the copies for a phone, on the client and the pages of 9996; 9963, the newest app for a phone, on the
+# client of 9873)
 WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873 9893 9907 9910 9911 9913 9921
-  9922 9923 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9956 9957 9965 9966 9967 9968 9970 9975 9978 9979
-  9981 9982 9983 9984 9985 9986 9987 9988 9989 9990 9991 9992 9993"
+  9922 9923 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9956 9957 9963 9965 9966 9967 9968 9970 9975 9978 9979
+  9981 9982 9983 9984 9985 9986 9987 9988 9989 9990 9991 9992 9993 9995 9996 9997 9998 9999"
 # (made on top of the pages and the texts of the patches that these tests leave out, and nothing that they look at)
-LATER="9910 9911 9913 9921 9922 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9956 9957 9965 9966 9967 9968 9970 9975 9978 9979
-  9981 9982 9983 9984 9985 9986 9987 9988 9989 9990 9991 9992 9993"
+LATER="9910 9911 9913 9921 9922 9924 9925 9927 9928 9929 9931 9933 9935 9944 9945 9946 9955 9956 9957 9963 9965 9966 9967 9968 9970 9975 9978 9979
+  9981 9982 9983 9984 9985 9986 9987 9988 9989 9990 9991 9992 9993 9995 9996 9997 9998 9999"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {
@@ -188,6 +192,54 @@ stage_ui() {
   v=$(must_fail "$RG_W/logs/ui-notes.log")
   rg_item ui.without-9965 "$(rg_say "$v")" "without LibreELEC-settings-9965 alone: $(rg_rest "$v")"
   rg_rm "$T"
+  back_mutants
+}
+
+# (3.1) what the client and the page do with the version before, each with one rule changed: <name>|<test>|<file of lib>|<sed>.
+# A check of its own must fail ("back: ", "went back: ", "kept here: ").
+back_mutants() {
+  local T=$RG_W/back m test file prog why L
+  rg_fresh "$T"
+  why=$(settings_tree "$T/addon" "$REGRESS_LE_REF") || { rg_item back FAILED "$why"; rg_rm "$T"; return 1; }
+  while IFS='|' read -r m test file prog; do
+    rg_fresh "$T/$m" && mkdir -p "$T/$m/ref" "$T/$m/tmp" && cp -a "$T/addon" "$T/$m/" && cp "$HERE/ref/1.3.2/"* "$T/$m/ref/" &&
+      cp "$HERE/$test" "$T/$m/" && sed -i -e "$prog" "$T/$m/addon/resources/lib/$file"
+    if cmp -s "$T/$m/addon/resources/lib/$file" "$T/addon/resources/lib/$file"; then
+      rg_item "back.$m" FAILED "its text is no longer there"
+      continue
+    fi
+    echo "export TMPDIR=/storage/tmp; exec /usr/bin/python3 -I -B /storage/$test /storage/addon /storage/ref" > "$T/$m/run.sh"
+    L=$RG_W/logs/back-$m.log
+    rg_log "$L" in_image "$T/$m"
+    why=$(grep -a -m 1 -E '^FAIL: (back|went back|kept here|app): ' "$L")
+    if [ -n "$why" ] && [ "$(rg_exit "$L")" = 1 ] && grep -a -q '^FAILED: [0-9]* checks$' "$L"; then
+      rg_item "back.$m" PASSED "caught: $(echo "$why" | cut -c7-110)"
+    else
+      rg_item "back.$m" FAILED "not caught: $(rg_last "$L")"
+    fi
+    rg_rm "$T/$m"
+  done <<'MUT'
+withdrawn|client_test.py|hades_update.py|s/^    return f'release {serial} has been withdrawn' if withdrawn(t, serial) else ''$/    return ''/
+note|client_test.py|hades_update.py|/^def check_back/,/^def secure_boot/s/^    if t.note:$/    if False:/
+kept-withdrawn|client_test.py|hades_update.py|s/ or int(serial\[1\]) and withdrawn(trust, int(serial\[1\])):$/:/
+kept-link|client_test.py|hades_update.py|s/^        if os.path.islink(copy) or not os.path.isfile(copy):$/        if not os.path.isfile(copy):/
+kept-words|client_test.py|hades_update.py|s/r'^VERSION (\[0-9\]\[0-9A-Za-z.-\]{0,15})\$'/r'^VERSION (.*)$'/
+app-any-key|client_test.py|hades_update.py|/^def fetch_app/,/^def taken_releases_list/s/^    _verify_one(.*$/    pass/
+app-older|client_test.py|hades_update.py|/^def fetch_app/,/^def taken_releases_list/s/a\['serial'\] < taken or/False or/
+app-other|client_test.py|hades_update.py|/^def fetch_app/,/^def taken_releases_list/s/ or (a\['serial'\] == taken and taken_digest != digest)//
+app-any-page|client_test.py|hades_update.py|/^def fetch_app/,/^def taken_releases_list/s/if not https_url(app\['page'\]) or .*:$/if False:/
+app-off|ui_test.py|modules/updates.py|s/^        if not os.path.exists(self.HADES_BROWSER):$/        if False:/
+app-stays|ui_test.py|modules/updates.py|s/^            window.clearProperty(self.HADES_APP)$/            pass/
+hold|ui_test.py|modules/updates.py|s/^                    hades_update.hold(megabytes, self.HADES_TRUST)$/                    pass/
+names|ui_test.py|modules/updates.py|s/^            left, now = (said.split(', ') + \[''\])\[:2\]$/            now, left = (said.split(', ') + [''])[:2]/
+words|ui_test.py|modules/updates.py|s/^            text = oe._(35211 if reason == hades_update.WENT_BACK\[0\] else 35212)$/            text = oe._(35211)/
+offline|ui_test.py|modules/updates.py|s/^            if here:$/            if False:/
+download|ui_test.py|modules/updates.py|s/^        if release is None or listed_here and .*$/        if release is None:/
+sure|ui_test.py|modules/updates.py|/^    def hades_go_back_here/,/^    def hades_install_listed/s/DLG_YESNO_NO_BTN/DLG_YESNO_YES_BTN/
+settings|ui_test.py|modules/updates.py|s/'before with settings' if restore else 'before'/'before'/
+left|ui_test.py|modules/updates.py|/^    def hades_go_back_here/,/^    def hades_install_listed/s/^            if restore:$/            if False:/
+MUT
+  rg_rm "$T"
 }
 
 stage_network() {
@@ -228,7 +280,7 @@ stage_restore() {
   for kind in with alone without; do
     mkdir -p "$T/$kind"
     if [ $kind != without ]; then
-      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $([ $kind = with ] || echo 9907 9929 9945 9955 9956 9975 9978 9981 9982 9983 9984 9985 9986 9987 9988 9989 9990 9992 9993)) &&
+      why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $([ $kind = with ] || echo 9907 9929 9945 9955 9956 9975 9978 9981 9982 9983 9984 9985 9986 9987 9988 9989 9990 9992 9993 9996 9997 9998 9999)) &&
         git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$SP/scripts/backup-restore" >"$T/$kind/backup-restore"
     else
       why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9612 9613 9731 9740 9790 9791 9795 9798 9867 9872 9893 9907 $LATER) &&
@@ -245,7 +297,7 @@ stage_restore() {
   rg_item restore.without "$(rg_say "$v")" \
     "without LibreELEC-settings-9612, 9613, 9731, 9740, 9790, 9791, 9795, 9798, 9867, 9872, 9893, 9907, ${LATER// /, }, backup-restore of $BEFORE: $(rg_rest "$v")"
   v=$(must_fail "$RG_W/logs/restore-alone.log")
-  rg_item restore.without-9907 "$(rg_say "$v")" "without LibreELEC-settings-9907 alone (and 9929, 9945, 9955, 9956, 9975, 9978, 9992 and 9993, made on top of it): $(rg_rest "$v")"
+  rg_item restore.without-9907 "$(rg_say "$v")" "without LibreELEC-settings-9907 alone (and 9929, 9945, 9955, 9956, 9975, 9978, 9992, 9993 and 9996 to 9999, made on top of it): $(rg_rest "$v")"
   rg_rm "$T"
 }
 

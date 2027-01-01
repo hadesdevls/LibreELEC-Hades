@@ -61,10 +61,15 @@ HAS = {'.config/autostart.sh': b'#!/usr/bin/busybox.lab sh\necho "RUNS autostart
        '.config/samba.conf': b'[global]\npreexec = /storage/lamp\n', ADDON + 'addon.xml': SERVICE % (b'service.weather.lamp', b'Lamp'),
        ADDON + 's.py': b'pass\n', '.kodi/userdata/guisettings.xml': b'<settings/>\n'}
 KEPT = 'hades-autorun', 'hades-autorun.2'
-AS_IT_COMES = 'level=parts seal=on notices=on ask=off'
+AS_IT_COMES = 'level=parts seal=on notices=on ask=off entry=on'
 NEW = '.config/system.d/night-light.service'
 # (what a start itself writes in the storage)
 OURS = re.compile(r'\./(\.hades-(secureboot|requests|starts)|\.cache/|\.update)')
+
+
+def starts(pc):
+    """What the screen says before the names of what is new and starts by itself"""
+    return pc.lab.texts[34662].replace('%s', '')
 
 
 def said(pc, word):
@@ -116,7 +121,7 @@ def asitcomes(g):
         pc = g.pc(g.w.a, sb=sb, storage=HAS)
         pc.runs('.config/autostart.sh')
         g.check(f'{how}, the first start with this release: nothing asked or said', ('started A', 'build | asked nothing', 0, 'nothing', False),
-                (pc.start(), where(pc), questions(pc), told(pc), 'it starts by itself' in pc.said))
+                (pc.start(), where(pc), questions(pc), told(pc), starts(pc) in pc.said))
         g.check(f'{how}, ... sealed, with everything as it comes', ('sealed', AS_IT_COMES), (sealed(pc), protection(pc)))
         g.check(f'{how}, ... what there was starts', ['autostart'], runs(pc))
         first = files(pc)
@@ -124,16 +129,16 @@ def asitcomes(g):
         g.check(f'{how}, ... every file of the storage as it was', want, first)
         g.check(f'{how}, ... kept in two copies', list(KEPT), kept(pc))
         g.check(f'{how}, the next one: the same', ('started A', 0, 'nothing', False, ['autostart'], first),
-                (pc.start(), questions(pc), told(pc), 'it starts by itself' in pc.said, runs(pc), files(pc)))
+                (pc.start(), questions(pc), told(pc), starts(pc) in pc.said, runs(pc), files(pc)))
 
 
 def tell(g):
     pc = owner(g)
     pc.store(NEW, UNIT % b'light')
     g.check('a new unit: said here by its name, and once to the settings', ('started A', 'told: ' + NEW, True, 0),
-            (pc.start(), told(pc), f'New or changed since the last start, and it starts by itself: {NEW}' in pc.said, questions(pc)))
+            (pc.start(), told(pc), starts(pc) + NEW in pc.said, questions(pc)))
     g.check('... and it is there', True, any(f.endswith('./' + NEW) for f in files(pc)))
-    g.check('... the next start says nothing', ('started A', 'nothing', False), (pc.start(), told(pc), 'it starts by itself' in pc.said))
+    g.check('... the next start says nothing', ('started A', 'nothing', False), (pc.start(), told(pc), starts(pc) in pc.said))
     pc.store('.config/autostart.sh', HAS['.config/autostart.sh'] + b'# more\n')
     g.check('one that changed', ('started A', 'told: .config/autostart.sh'), (pc.start(), told(pc)))
     pc.store(NEW, None)
@@ -159,7 +164,7 @@ def tell(g):
     g.check('... with a yes: in force, and no list is kept', ('started A', 'protect: done', AS_IT_COMES.replace('notices=on', 'notices=off'), []),
             (pc.start('power'), result(pc), protection(pc), kept(pc)))
     pc.store(NEW, UNIT % b'light')
-    g.check('... and nothing is said', ('started A', 'nothing', False, []), (pc.start(), told(pc), 'it starts by itself' in pc.said, kept(pc)))
+    g.check('... and nothing is said', ('started A', 'nothing', False, []), (pc.start(), told(pc), starts(pc) in pc.said, kept(pc)))
     request(pc, 'protect', 'notices=on')
     g.check('"notices on": nothing asked, and what is there counts as seen', ('started A', 'protect: done', AS_IT_COMES, 0, 'nothing', list(KEPT)),
             (pc.start(), result(pc), protection(pc), questions(pc), told(pc), kept(pc)))
@@ -216,7 +221,7 @@ def unseen(g):
 
     def start(pc):
         """The release, what the settings are told, whether the screen said it, and how many times it was looked at in vain"""
-        return pc.start(), told(pc), 'What is new and starts by itself could not be looked at' in pc.said, len([s for s in said(pc, 'SEAL') if 'what starts by itself could not be looked at' in s])
+        return pc.start(), told(pc), pc.lab.texts[34691] in pc.said, len([s for s in said(pc, 'SEAL') if 'what starts by itself could not be looked at' in s])
 
     def update(pc, release):
         pc.conf = 'LAB_UPDATE=yes\n'
@@ -239,7 +244,7 @@ def unseen(g):
     pc = g.pc(w.h, storage=HAS)
     g.check('the first look of all fails', ('started H', 'unseen: ', True, 1), start(pc))
     update(pc, w.a)
-    g.check('... then what is there at the next one counts as seen', ('started A', 'nothing', False), (pc.start(), told(pc), 'it starts by itself' in pc.said))
+    g.check('... then what is there at the next one counts as seen', ('started A', 'nothing', False), (pc.start(), told(pc), starts(pc) in pc.said))
     pc.store(NEW, UNIT % b'light')
     g.check('... and what comes after it is told', ('started A', 'told: ' + NEW), (pc.start(), told(pc)))
     pc = g.pc(w.h, storage=HAS)
@@ -255,7 +260,7 @@ def unseen(g):
 
 def off(g):
     w = g.w
-    none = 'level=none seal=off notices=off ask=off'
+    none = 'level=none seal=off notices=off ask=off entry=off'
     for sb in False, True:
         how = 'Secure Boot' if sb else 'no Secure Boot'
         pc = owner(g, sb, flash=SCRIPTS if sb else {})
@@ -279,7 +284,7 @@ def off(g):
         g.check(f'{how}, the system of another build, changed scripts, new units, no key, three starts without the interface: nothing is asked',
                 ('started B', 0, [], ' '.join(SCRIPTS), ['autostart'], 'nothing', 'not sealed'),
                 (pc.start(), questions(pc), pc.asked, ran(pc), runs(pc), told(pc), sealed(pc)))
-        g.check(f'{how}, ... nor said on the screen', [], re.findall(r'it starts by itself|cannot be checked|not allowed|Clean start', pc.said))
+        g.check(f'{how}, ... nor said on the screen', [], re.findall(re.escape(starts(pc)) + '|cannot be checked|not allowed|Clean start', pc.said))
         g.check(f'{how}, ... and nothing is turned off or kept', (0, [], before),
                 (len([f for f in files(pc) if '.off' in f]), kept(pc), sha(pc.read('SYSTEM'))))
         pc.write('SYSTEM', w.a.system)
@@ -301,12 +306,17 @@ def off(g):
     pc.conf = 'LAB_UPDATE=placed\n'
     pc.update(w.b)
     g.check('as it comes, the same update placed by hand waits for the settings', ('started A', ('A', 'A')), (pc.start(), pc.on_flash()))
+    pc = owner(g)
+    request(pc, 'protect', 'none')
+    g.check('all of it off, and then the protection back without a word of the entry with the internal disks', ('started A', none), (pc.start('power'), protection(pc)))
+    request(pc, 'protect', 'seal=on notices=on ask=off')
+    g.check('... which is asked about again', ('started A', 'protect: done', AS_IT_COMES), (pc.start(), result(pc), protection(pc)))
 
 
 def forged(g):
     none = decision('hades-protection', 'level none\n')
     names = 'hades-protection', 'hades-protection.2'
-    for person, want, asked_ in (('', AS_IT_COMES, 1), ('power', 'level=none seal=off notices=off ask=off', 1)):
+    for person, want, asked_ in (('', AS_IT_COMES, 1), ('power', 'level=none seal=off notices=off ask=off entry=off', 1)):
         pc = owner(g, True)
         for n in names:
             pc.write(n, none)
@@ -339,7 +349,7 @@ def clean(g):
         g.check(f'{how}, ... and the storage of the system is a new one', ('.kodi', 'tmpfs'),
                 (' '.join(h for h in said(pc, 'HOME')[0].split(' ') if h not in ('your-storage', '.cache', '.config')),
                  next((m.split(' ')[1] for m in said(pc, 'MOUNT') if m.startswith('/storage ')), '')))
-        g.check(f'{how}, ... which is said', True, 'Clean start: nothing of yours is running.' in pc.said)
+        g.check(f'{how}, ... which is said', True, 'Clean start: running without your add-ons and settings.' in pc.said)
         g.check(f'{how}, the next start is as always', ('started A', ['autostart'], before, [''], 'nothing'),
                 (pc.start(), runs(pc), files(pc), said(pc, 'CLEAN'), told(pc)))
     for name in 'clean-start', 'CLEAN-START.TXT':
@@ -414,7 +424,8 @@ MUTANTS = (
     ('O30', I, 'unseen', 'what nobody could look at counts as seen for who chose to be asked', '      how=damaged look=yes\n', '      :\n'),
     ('O7', I, 'ask', 'less protection without a question', '  if [ -n "$facts" ]; then\n    rm -f "$f"', '  if false; then\n    rm -f "$f"'),
     ('O8', I, 'ask', 'a request with other words is taken', '      *) bad=yes ;;\n    esac\n  done\n  if [ -z "$line" ] ||', '      *) ;;\n    esac\n  done\n  if [ -z "$line" ] ||'),
-    ('O9', I, 'off', 'with every protection off, new things are told', '    HADES_LEVEL=none HADES_NOTICES=no\n    return 0', '    HADES_LEVEL=none\n    return 0'),
+    ('O9', I, 'off', 'with every protection off, new things are told', '    HADES_LEVEL=none HADES_NOTICES=no HADES_ENTRY=no\n    return 0', '    HADES_LEVEL=none HADES_ENTRY=no\n    return 0'),
+    ('O31', I, 'off', 'the entry with the disks goes on unasked when the protection comes back', '    [ "$HADES_LEVEL" != none ] || HADES_ENTRY=yes\n', ''),
     ('O10', I, 'off', '... a clean start is offered', '&& [ ! -L "$f" ] && ! hades_off &&', '&& [ ! -L "$f" ] &&'),
     ('O11', I, 'off', '... the scripts wait for a yes', '  hades_off && return 0\n  hades_drive_setup', '  hades_drive_setup'),
     ('O12', I, 'off', '... an update placed by hand waits', '  if hades_off; then\n    hades_update_say "an update placed', '  if false; then\n    hades_update_say "an update placed'),

@@ -4,7 +4,7 @@
 """The menu of the systems of this computer: LibreELEC Hades, the other systems that a person allowed, and the start
 menu that there always was. GRUB shows it when the computer starts this disk; the one that is chosen starts.
 
-usage: hades-systems-menu on --storage <UUID> --default <hades or NNNN> [--system NNNN:<SHA-256>=<name>]...
+usage: hades-systems-menu on --storage <UUID> --default <hades, ask or NNNN> [--system NNNN:<SHA-256>=<name>]...
                              [--windows NNNN:<SHA-256>] [--lang <language of Kodi>] [--mark <word>]
        hades-systems-menu off
        hades-systems-menu forget
@@ -15,6 +15,8 @@ Nothing here changes the boot order of the computer, makes an entry in its firmw
 is there where the computer already starts this disk first. Another system is started the way a power-on starts it:
 GRUB asks the firmware for its entry for the next start (BootNext, one start only) and restarts the computer. The
 loader of another system is never started from here.
+
+"ask" waits for a choice with no countdown. It is never a firmware entry or an automatic restart target.
 
 A system is in the menu while the firmware has its entry byte for byte as it was (the SHA-256 of its variable, as
 hades-bootnext status says it), under that number or another one. Where none is there, as in another computer that this
@@ -315,7 +317,7 @@ def entries(args):
 
 def menu_file(args, rows):
     """menu.cfg"""
-    default = 'hades' if args['default'] == 'hades' else 'boot' + args['default']
+    default = 'hades' if args['default'] in ('hades', 'ask') else 'boot' + args['default']
     if default not in [r[0] for r in rows[:-1]]:
         raise Stop('default', 'the system that starts by itself is not in the menu')
     theme = 'systems' if len(rows) <= 4 else 'systems-list'
@@ -340,6 +342,10 @@ def menu_file(args, rows):
             '\tset hades_there="yes"',
             *(['\tset default="%s"' % i] if i == default else []),
             'fi']
+    # Only the systems menu waits. If all the other entries disappeared, let the ordinary menu run as before.
+    # A one-time return to Hades below can still skip the question.
+    if args['default'] == 'ask':
+        lines += ['if [ "${hades_there}" = "yes" ]; then', '\tunset timeout', 'fi']
     lines += [
         '# (LibreELEC Hades restarts into itself without asking: it leaves this file in its storage, for one start)',
         'if search --no-floppy --fs-uuid --set=hades_storage %s; then' % args['storage'],
@@ -493,7 +499,7 @@ def status():
     try:
         _, _, at, _ = look(read(MENU))
         text = read(os.path.join(FOLDER, 'menu.cfg')).decode('ascii', 'replace') if at is not None else ''
-        m = re.search(r'^# hades-systems: default=(hades|[0-9A-F]{4})$', text, re.M)
+        m = re.search(r'^# hades-systems: default=(hades|ask|[0-9A-F]{4})$', text, re.M)
         if m:
             out = ['default=' + m.group(1)]
             out += ['system=%s|%s' % x for x in re.findall(r'^# hades-system: boot([0-9A-F]{4}) (.*)$', text, re.M)]
@@ -525,7 +531,7 @@ def arguments(argv):
             d['mark'] = v
         elif a == '--lang' and re.fullmatch('[a-z_@]{2,13}', v):
             d['lang'] = v
-        elif a == '--default' and re.fullmatch('hades|[0-9A-F]{4}', v):
+        elif a == '--default' and re.fullmatch('hades|ask|[0-9A-F]{4}', v):
             d['default'] = v
         elif a == '--storage' and re.fullmatch('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', v):
             d['storage'] = v

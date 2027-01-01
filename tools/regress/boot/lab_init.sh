@@ -13,7 +13,22 @@
 #   LAB_UPDATE=yes     the update in the folder was already proven one of the update channel, and the settings copied; placed:
 #                      it was placed there by hand, and the settings copied; other: it is another build chosen in the settings
 #                      (Pc.another), the client of the update channel has nothing against it, and the settings copied
+#   LAB_TRIAL=yes      an update goes on trial as on a computer with room to spare (trial_test.py): LAB_ROOM, the KiB that the
+#                      storage has to have free for the copy of a version that lived to stay; LAB_EFI=yes, GRUB started it;
+#                      LAB_ENTER=<n>, that many times Enter was typed (what the init asks takes the first five as typed before)
 . /lab.conf
+if [ "$LAB_TRIAL" = yes ]; then
+  HADES_UPDATE_CLIENT=/usr/lib/libreelec/lab-client.py
+  HADES_TRIAL_ROOM=${LAB_ROOM:-1024}
+  HADES_TRIAL_EFI=/lab-no-efi
+  [ "$LAB_EFI" != yes ] || HADES_TRIAL_EFI=/etc
+  : >/lab.enter
+  while [ "${LAB_ENTER:-0}" -gt 0 ]; do
+    echo >>/lab.enter
+    LAB_ENTER=$((LAB_ENTER - 1))
+  done
+  exec </lab.enter
+fi
 mount -t tmpfs tmpfs /sys/kernel/security
 mkdir /sys/kernel/security/hades
 echo "secureboot=${LAB_SB:-no}" >/sys/kernel/security/hades/seal

@@ -250,6 +250,11 @@ sb_put() {
 sb_update() {
   local was grub=yes
   sb_installed || return 0
+  # (going back after an update that failed, with nothing signed here: shim stays with the GRUB that it came with)
+  if [ "$HADES_GOING_BACK" = yes ]; then
+    say "Secure Boot: GRUB, shim and MokManager are left as they are: they start this version too"
+    return 0
+  fi
   was=$(flash_is)
   if [ "$was" = ro ] && ! mount -o remount,rw "$BOOT_ROOT"; then
     say "Secure Boot: GRUB, shim and MokManager are left as they are: the boot partition could not be made writable"
@@ -733,6 +738,8 @@ once_menu() {
 }
 
 once_update() {
+  # (the start that goes back to the version before is the one that goes on: no restart follows it)
+  [ "$HADES_GOING_BACK" != yes ] || return 0
   local version
   version=$(sed -n 's/^VERSION="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$SYSTEM_ROOT/etc/os-release" 2>/dev/null | head -n 1)
   echo ""

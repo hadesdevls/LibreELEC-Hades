@@ -6,4 +6,14 @@
 
 token=$(echo "@DISTRONAME@-@OS_VERSION@" | sha256sum | cut -d ' ' -f 1)
 
-cat "$@" | curl https://paste.libreelec.tv -F 'file=@-' -H "Authorization: Bearer ${token}"
+# Hades: what the server answers is a link only when it is one: a line of its own that is an address. A server that says
+# no, that answers something else (an error, the page of a network that asks to log in) or that does not answer (20 s
+# to connect, 60 s without a byte) prints no link, and fails: whoever asked says that the log was not uploaded.
+answer=$(cat "$@" | curl https://paste.libreelec.tv -sS --fail --connect-timeout 20 --speed-limit 1 --speed-time 60 \
+  -F 'file=@-' -H "Authorization: Bearer ${token}") || { echo "Not uploaded: paste.libreelec.tv did not take it." >&2; exit 1; }
+case "${answer}" in
+  *[[:space:]]*) ;;
+  http://?*|https://?*) echo "${answer}"; exit 0 ;;
+esac
+echo "Not uploaded: paste.libreelec.tv answered something that is not a link." >&2
+exit 1

@@ -29,6 +29,7 @@
 #   9  a yes after wrong codes: the count of the boot partition and the start's own back to 0
 #  11  the count of a release before 3.0: read, and gone once the one of now says it, or at a yes
 #  10  what the program is given: 60 seconds, the name of what is asked, and the release
+#  13  (3.1) a question whose yes may be kept: only that one is given the box, and only a yes with its tick says so
 #  12  (3.0) the question drawn too, where a screen can be drawn and the system has what draws it; the text of the console
 #      alone in any other case. The language is what the functions of the screens say (functions, screen_lang)
 # Then each mutation of the init (MUTATIONS) must fail a check: "mutation Mn caught", or "MUTATION Mn not caught". The
@@ -230,6 +231,18 @@ checks() { # the checks, on the init $1 and the functions $2
   ln -s "$R/es.xml" "$R/sysroot/storage/$g"
   start 'hades_confirm once'
   check "8 settings of Kodi that are a link: not read, en_gb" "--lang en_gb" "$(arg 1 | grep -o -- '--lang [^ ]*')"
+  # 13
+  kept() { start "hades_confirm $1"'; echo "rc=$? keep=$HADES_CONFIRM_KEEP"'; echo "$(arg 1 | grep -c -- '--keep yes') $(out rc=)"; }
+  setup sysroot ro; answer 1 0 'wrong 0' keep "$ALLOWED, and not to be asked again on this drive"
+  check "13 a question that may be kept, ticked: the program is told so, and the init knows" "1 rc=0 keep=yes" "$(kept 'internal "" "" yes')"
+  check "13 a question that may not: neither" "0 rc=0 keep=" "$(kept once)"
+  setup sysroot ro; answer 1 0 'wrong 0' "$ALLOWED"
+  check "13 not ticked" "1 rc=0 keep=" "$(kept 'internal "" "" yes')"
+  setup sysroot ro; answer 1 1 'wrong 0' keep "$NOTYET"
+  check "13 a no is never kept" "1 rc=1 keep=" "$(kept 'internal "" "" yes')"
+  setup sysroot ro; answer 1 0 'wrong 0' keep "$ALLOWED"; answer 2 0 'wrong 0' "$POWERED"
+  start 'hades_confirm internal "" "" yes; hades_confirm once; echo "rc=$? keep=$HADES_CONFIRM_KEEP"'
+  check "13 the next question starts without it" "rc=0 keep=" "$(out rc=)"
   # 9
   setup sysroot ro 5; answer 1 1 'wrong 2' "$NOTYET (2 wrong codes)"; answer 2 0 'wrong 0' "$ALLOWED"
   answer 3 1 'wrong 0' "$NOTYET"

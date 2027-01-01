@@ -18,6 +18,9 @@ none, and neither does OK before the 12 arrows (arrows after them are let go). -
 question may take: what is left of the 3 of a start and of the 10 since a person last said yes here, which the init
 counts on the boot partition. Without any, only the power button counts, to the end of the wait. A key that was held
 down already must be let go and pressed again; a key held down does not repeat.
+With --keep yes, the question has a box, "do not ask again on this drive": once the 12 arrows are typed, the right arrow
+ticks it and the left one takes the tick off, and OK sends both. What it means is said below it. Only the code gives that answer, never the power button:
+a device that types without seeing the screen can tick the box, and not have its code right.
 
 The code is written to /dev/console only, and through a pipe to the program that draws the screen (--drawn): never to
 the standard output or error, which the init keeps in its log, and never to a file. The texts are those of the settings add-on in the language of Kodi (--lang), else in English.
@@ -31,7 +34,7 @@ With --drawn yes, the question is drawn too (hades_screen.py), over what the con
 cannot be drawn, that is what the person sees.
 
 usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--facts N,N...] [--lang LANG] [--tries N] [--locked WHY]
-                     [--drawn yes]
+                     [--drawn yes] [--keep yes]
        hades-confirm say N [--detail TEXT] [--lang LANG]      one text of the screen in that language, on the standard
                                                               output (for the lines that the init only says)
   WHAT    what is asked: once, always, menu, any, approved, older, installer, line, nokey, sealfail, writable, shell,
@@ -49,7 +52,7 @@ usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--facts N,N...] [--lan
   WHY     what ends them, said on the screen once there are none: start (the 3 of a start, when not given), all (the
           10 since the last yes), count (the init cannot count them on the boot partition)
 
-Standard output, for the init: "wrong K" (the wrong codes typed), then one line in words.
+Standard output, for the init: "wrong K" (the wrong codes typed), "keep" where the box was ticked, then one line in words.
 Exit status: 0 allowed; 1 not allowed in time; 2 no device here can answer (said on the standard error).
 """
 
@@ -69,6 +72,7 @@ import time
 EV_KEY = 0x01
 KEY_POWER = 116
 ARROWS = {105: '←', 103: '↑', 106: '→', 108: '↓'}  # KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN
+TICK, UNTICK = 106, 105  # KEY_RIGHT, KEY_LEFT: the box, once the code is typed
 SUBMIT = {28, 96, 352, 353}  # KEY_ENTER, KEY_KPENTER, KEY_OK, KEY_SELECT
 CLEAR = {1, 14, 158, 174}  # KEY_ESC, KEY_BACKSPACE, KEY_BACK, KEY_EXIT
 KEYS = {KEY_POWER} | set(ARROWS) | SUBMIT | CLEAR
@@ -90,7 +94,8 @@ DETAILED = {'other', 'approved', 'older', 'line', 'sealfail', 'writable', 'shell
 LONG = {'other', 'line', 'sealfail', 'writable', 'boot', 'systems', 'autorun', 'othersb'}
 # what may be said besides (--facts): the settings that are turned off, each on a line of its own (protect), what another
 # build does with Secure Boot (other, othersb), and which system starts when nobody chooses (systems)
-FACTS = {31600, 34639, 34641, 34643, 34677, 34679, 34680, 34681, 34701, 34702}
+FACTS = {31600, 34639, 34641, 34643, 34677, 34679, 34680, 34681, 34701, 34702, 35202, 35242}
+KEEP, MEANS = 35241, 35244  # the box, and what it means
 SAID = {34662: 300, 34691: 0}  # (say: how much of a name each one takes)
 # what the init does not let start at a "no": the computer turns off, and the end of the question says so
 TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
@@ -110,11 +115,11 @@ FONT_TRIES, FONT_WAIT = 100, 0.01  # the wait for fbcon to take the screen: one 
 # the texts of the screen as the settings add-on has them in English (resource.language.en_gb/strings.po, which must say
 # the same): the screen keeps them where the add-on cannot be read
 TEXTS = {
-    31660: 'LibreELEC Hades asks a person at this computer whether to allow this:',
+    31660: 'LibreELEC Hades needs someone at this computer to allow this:',
     31661: 'This start without the seal. Until the next restart, what runs on this system can change the boot '
            'partition, the disk of the system and the variables of the firmware.',
-    31662: 'Every start without the seal, until it is turned off again in the settings. What runs on this system can '
-           'then change the boot partition, the disk of the system and the variables of the firmware.',
+    31662: 'Every start without the seal, until this option is turned off again in the settings. What runs on this '
+           'system can then change the boot partition, the disk of the system and the variables of the firmware.',
     31663: 'The boot menus start the entry that shows the internal disks, read-only (Show the internal disks, in the '
            'settings).',
     31664: 'Installing the update placed in the update folder without a check ("any", chosen in the settings).',
@@ -123,9 +128,9 @@ TEXTS = {
     31666: 'Going back to an older release: %s',
     31667: 'To allow it within %d seconds, press the power button of the computer, or type this code with the arrows '
            'of a keyboard or of a remote and then press OK or Enter:',
-    31668: 'The remote of the TV does not reach this screen; a keyboard does, and so does a remote with its own USB '
-           'receiver. Back, Backspace or Esc clears what was typed. Otherwise nothing changes, and LibreELEC Hades '
-           'starts as before.',
+    31668: 'The TV remote does not reach this screen; a keyboard does, and so does a remote with its own USB receiver. '
+           'Back, Backspace or Esc clears what was typed. Otherwise nothing changes, and LibreELEC Hades starts as '
+           'before.',
     31669: 'That was not the code, so here is a new one. Attempts left: %d',
     31670: 'Too many wrong codes in this start: only the power button of the computer can allow it now.',
     31671: 'Too many wrong codes were typed since a person last allowed something here: only the power button of the '
@@ -145,8 +150,8 @@ TEXTS = {
     31775: 'A console of root before the seal, at the step %s (break= or debugging on the kernel line).',
     31776: 'A console of root before the seal, after an error at the step %s.',
     31777: 'This start shows the internal disks (read-only), as chosen at the boot menu.',
-    31778: 'The remote of the TV does not reach this screen; a keyboard does, and so does a remote with its own USB '
-           'receiver. Back, Backspace or Esc clears what was typed. Otherwise the computer turns off.',
+    31778: 'The TV remote does not reach this screen; a keyboard does, and so does a remote with its own USB receiver. '
+           'Back, Backspace or Esc clears what was typed. Otherwise the computer turns off.',
     31779: 'To allow it, press the power button of the computer within %d seconds. Otherwise the computer turns off.',
     31840: 'Restarting into another system of this computer: %s. Allowed, it starts now, and from then on LibreELEC '
            'Hades, and any program running on it, can choose it for the next start.',
@@ -156,14 +161,14 @@ TEXTS = {
     34633: 'Turning this protection off at every start, until it is turned on again in the settings:',
     34634: 'Turning every protection of LibreELEC Hades off at every start, as in LibreELEC, until it is turned on again '
            'in the settings: no seal, no questions on this screen and no notices.',
-    34639: 'Say when something new starts by itself',
-    34641: 'Ask before something new starts by itself',
+    34639: 'Notify about new startup items',
+    34641: 'Ask before allowing new startup items',
     34643: 'Keep the memory protection when the internal disks are shown',
-    34662: 'New or changed since the last start, and it starts by itself: %s',
-    34664: 'This starts by itself from now on, and is new or changed: %s. Without a yes it stays turned off, and nothing '
-           'is deleted: it can be turned on again in the settings.',
-    34672: 'The interface of LibreELEC Hades did not come up in the last %s starts. Start this one time with nothing of '
-           'yours (no add-ons, scripts or settings)? Nothing is deleted, and the start after it is as always.',
+    34662: 'Startup items that are new or changed since the last start: %s',
+    34664: 'Running these new or changed items at every start: %s. Unless you allow them, they stay off and '
+           'nothing is deleted: they can be turned on again in the settings.',
+    34672: 'LibreELEC Hades could not show its interface in the last %s starts. Start this one time without your '
+           'add-ons, scripts and settings? Nothing is deleted, and the next start is as usual.',
     34677: 'This drive can start with Secure Boot too, which is off now. The build is installed without a signature, so it '
            'starts while Secure Boot stays off. To use Secure Boot again, write the drive with the installer of LibreELEC '
            'Hades.',
@@ -172,13 +177,18 @@ TEXTS = {
            'of this computer is erased from the drive, as nothing would keep it safe there. To use Secure Boot with '
            'LibreELEC Hades again, write the drive with its installer.',
     34680: 'This build signs its own updates, so the key of this computer stays on the drive, where the build can use it.',
-    34681: 'The kernel of this build does not say that it stays closed with Secure Boot on: what runs on it may load any '
-           'code into it.',
+    34681: 'The kernel of this build does not declare that it stays locked down with Secure Boot on: what runs on it '
+           'may load any code into it.',
     34700: 'A menu each time this computer starts LibreELEC Hades, to choose between it and these systems: %s. From then '
            'on LibreELEC Hades, and any program running on it, can choose them for the next start.',
     34701: 'If nobody chooses, the first of them starts.',
     34702: 'If nobody chooses, LibreELEC Hades starts.',
-    34691: 'What is new and starts by itself could not be looked at in this start. The next start looks again.',
+    35202: 'Wait for a choice',
+    34691: 'New startup items could not be checked in this start. The next start checks again.',
+    35241: 'Do not ask again on this drive (→ after the code)',
+    35242: 'Ask when the internal disks are chosen in the boot menu',
+    35244: 'From then on, whoever chooses this entry sees the internal disks without being asked, on any PC that starts from '
+           'this drive. To be asked again: LibreELEC > System > Seal, in the settings.',
 }
 
 
@@ -270,6 +280,7 @@ class Drawn:
             card = [('card', 'enter', 'on')]
             card += [('cardline', 31669, q.left)] if q.wrong else []
             card += [('cardline', self.HOW), ('keys', ' '.join(self.NAME[a] for a in q.code)), ('typed', len(q.typed), right)]
+            card += [('tick', 'on' if q.kept else 'off', KEEP), ('ticknote', MEANS)] if q.offers else []
         else:
             card = [('card', 'button', 'on'), ('cardline', LOCKED[self.locked])]
         self.screen.show(*self.head, *card, ('card', 'info', 'plain'),
@@ -297,9 +308,11 @@ def grouped(arrows, gap='  ', group=4, between='     '):
 class Question:
     """the attempts at the code: key() for each key of a keyboard or remote that is pressed, True for the code"""
 
-    def __init__(self, tries, draw=new_code):
+    def __init__(self, tries, draw=new_code, offers=False):
         self.left = max(tries, 0)
         self.wrong = 0
+        self.offers = offers  # (the box "do not ask again")
+        self.kept = False
         self.draw = draw
         self.typed = []
         self.code = self.draw() if self.left else None
@@ -311,14 +324,18 @@ class Question:
         if code in ARROWS:
             if len(self.typed) < len(self.code):
                 self.typed.append(ARROWS[code])
+            elif self.offers and code in (TICK, UNTICK) and self.kept != (code == TICK):
+                self.kept = not self.kept
+                self.changed = True
         elif code in CLEAR:
-            self.typed = []
+            self.changed = self.changed or self.kept
+            self.typed, self.kept = [], False
         elif code in SUBMIT and len(self.typed) == len(self.code):
             if hmac.compare_digest(''.join(self.typed).encode(), ''.join(self.code).encode()):
                 return True
             self.wrong += 1
             self.left -= 1
-            self.typed = []
+            self.typed, self.kept = [], False
             self.code = self.draw() if self.left else None
             self.changed = True
         return False
@@ -343,23 +360,26 @@ class Screen:
                          if p else ''
                          for p in text.split('\n')) + '\n\n'
 
-    def rows(self, seconds):
+    def box(self, q):
+        return self.para('[%s] %s\n%s' % ('x' if q.kept else ' ', self.t(KEEP), self.t(MEANS))) if q.offers else ''
+
+    def rows(self, seconds, q):
         """the rows of the tallest screen of this question (a new code after a wrong one, or the power button only),
         with the line of what was typed"""
         t = self.t
         top = '\n' + self.para(t(31660)) + self.para(self.asked) + self.facts
-        code = self.para(t(31669, TRIES)) + self.para(t(31667, seconds)) + '\n\n' + self.para(t(self.ends[0]))
+        code = self.para(t(31669, TRIES)) + self.para(t(31667, seconds)) + '\n\n' + self.box(q) + self.para(t(self.ends[0]))
         locked = self.para(t(LOCKED[self.locked])) + self.para(t(self.ends[1], seconds))
         return top.count('\n') + max(code.count('\n'), locked.count('\n')) + 1
 
-    def show(self, q, first, left):
+    def show(self, q, left):
         t = self.t
         out = '\033[H\033[J\n' + self.para(t(31660)) + self.para(self.asked) + self.facts
         if q.code is not None:
-            if not first:
+            if q.wrong:
                 out += self.para(t(31669, q.left))
             out += self.para(t(31667, left))
-            out += '      ' + grouped(q.code) + '\n\n'
+            out += '      ' + grouped(q.code) + '\n\n' + self.box(q)
             out += self.para(t(self.ends[0]))
         else:
             out += self.para(t(LOCKED[self.locked]))
@@ -574,8 +594,7 @@ def ask(devices, screen, q, seconds, out, clock=time.monotonic, drawn=None):
     """the wait: 0 and how it was allowed, 1 none in time, 2 no device can answer; the wrong codes go to out first"""
     end = clock() + seconds
     shown = None
-    status, said = 1, 'not allowed in %d s' % seconds
-    first = True
+    status, said, kept = 1, 'not allowed in %d s' % seconds, False
     while status == 1:
         devices.refresh()
         left = end - clock()
@@ -583,8 +602,8 @@ def ask(devices, screen, q, seconds, out, clock=time.monotonic, drawn=None):
             break
         s = int(left + 0.999)
         if q.changed:
-            screen.show(q, first, s)
-            q.changed, first, shown = False, False, None
+            screen.show(q, s)
+            q.changed, shown = False, None
         if s != shown:
             shown = s
             screen.line(q, s)
@@ -606,11 +625,11 @@ def ask(devices, screen, q, seconds, out, clock=time.monotonic, drawn=None):
                     break
                 continue
             if code:
-                was = (len(q.typed), q.wrong)
+                was = (len(q.typed), q.wrong, q.kept)
                 if q.key(key):
-                    status, said = 0, 'allowed with the code, typed on %s' % os.path.basename(p)
+                    status, said, kept = 0, 'allowed with the code, typed on %s' % os.path.basename(p), q.kept
                     break
-                if (len(q.typed), q.wrong) != was:
+                if (len(q.typed), q.wrong, q.kept) != was:
                     screen.line(q, shown)
                     if drawn is not None:
                         drawn.show(q)
@@ -619,6 +638,9 @@ def ask(devices, screen, q, seconds, out, clock=time.monotonic, drawn=None):
     if drawn is not None:
         drawn.end()
     out.write('wrong %d\n' % q.wrong)
+    if kept:
+        out.write('keep\n')
+        said += ', and not to be asked again on this drive'
     if status == 1 and q.wrong:
         said += ' (%d wrong code%s)' % (q.wrong, '' if q.wrong == 1 else 's')
     out.write('hades-confirm: %s\n' % said)
@@ -627,14 +649,14 @@ def ask(devices, screen, q, seconds, out, clock=time.monotonic, drawn=None):
 
 
 def arguments(argv):
-    """{seconds, what, detail, facts, lang, tries, locked, drawn}, or None"""
+    """{seconds, what, detail, facts, lang, tries, locked, drawn, keep}, or None"""
     if not argv or not argv[0].isdigit():
         return None
     got = {'seconds': int(argv[0]), 'what': None, 'detail': '', 'facts': [], 'lang': 'en_gb', 'tries': TRIES,
-           'locked': 'start', 'drawn': ''}
+           'locked': 'start', 'drawn': '', 'keep': ''}
     rest = argv[1:]
     while rest:
-        if len(rest) < 2 or rest[0] not in ('--what', '--detail', '--facts', '--lang', '--tries', '--locked', '--drawn'):
+        if len(rest) < 2 or rest[0] not in ('--what', '--detail', '--facts', '--lang', '--tries', '--locked', '--drawn', '--keep'):
             return None
         name, value = rest[0][2:], rest[1]
         if name == 'tries':
@@ -667,14 +689,14 @@ def say(argv, out, folder=LANGUAGES):
 def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, folder=LANGUAGES, font=None, drawn=None):
     """the question that the arguments say, on the console, answered by the devices; drawn: the Screen of hades_screen.py
     to draw it on too"""
-    q = Question(args['tries'], draw)
+    q = Question(args['tries'], draw, args['keep'] == 'yes')
     if drawn is not None:
         # (before the text, which would show for a moment otherwise)
         drawn = Drawn(drawn, args['what'], args['detail'], args['locked'], args['facts'], args['seconds'])
         drawn.show(q)
     screen = Screen(console, Texts(args['lang'], folder), args['what'], args['detail'], args['locked'], args['facts'])
     font = font or Font(console)
-    font.bigger(screen.rows(args['seconds']), WIDTH)
+    font.bigger(screen.rows(args['seconds'], q), WIDTH)
     try:
         return ask(devices, screen, q, args['seconds'], out, clock, drawn)
     finally:

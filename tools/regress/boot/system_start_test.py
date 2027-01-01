@@ -113,7 +113,7 @@ def ran(pc):
 
 def questions(pc):
     """How many times hades-confirm asked, once the system was there."""
-    return len(re.findall(r'asks a person at this computer', pc.log))
+    return pc.log.count(pc.lab.texts[31660])
 
 
 def sealed(pc):
@@ -221,7 +221,7 @@ def keep(g):
         else:
             pc.write('full', b'x' * (pc.room() - 65536))
         g.check(f'always, and {what}: it starts, once, and it is said', ('started of mine 1', 'once | asked 3', True),
-                (pc.start('always'), where(pc), 'could not be kept' in pc.log))
+                (pc.start('always'), where(pc), 'could not be allowed at every start' in pc.log))
         g.check('... the system as it was', sha(w.mine[0]), sha(pc.read('SYSTEM')))
 
 

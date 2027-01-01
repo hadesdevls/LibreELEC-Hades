@@ -980,6 +980,117 @@ check('command line: anchor (exit 0, what it did on its last line)', outs[4][0] 
 check('command line: anchor that cannot write the new copy (exit 1)', outs[5][0] == 1
       and 'could not be anchored' in outs[5][1], outs[5])
 
+# ---- (3.1) the version before, that comes back by itself (without its patch, negative.py expects none of these)
+if hasattr(hu, 'check_back'):
+    def put_file(path, data):
+        with open(path, 'wb') as f:
+            f.write(data)
+
+    CB, TB = channel_dir('back20', 2000199, [b64('a')], [b64('c')]), fresh('trust-back')
+    check('back: no policy yet: the one before may come back', hu.check_back(2000099, CB, TB) == '')
+    PB = hu.accept_policy(*policy(3, 'c', 'b', floor=1030299, revoked=[2000099]), hu.read_channel(CB))
+    hu.keep_policy(PB, TB)
+    check('back: a withdrawn one does not come back by itself', hu.check_back(2000099, CB, TB) == 'release 2000099 has been withdrawn')
+    check('back: nor one below the floor', 'withdrawn' in hu.check_back(1030199, CB, TB))
+    check('back: another one does', hu.check_back(1030299, CB, TB) == '')
+    check('back: a build that no channel signed: its owner decides', hu.check_back(0, CB, TB) == '')
+    check('back: a system without a channel has nothing against it', hu.check_back(2000099, os.path.join(T, 'none'), TB) == '')
+    put_file(os.path.join(TB, 'policy.json'), b'{')
+    check('back: a policy that is not whole says so', hu.check_back(1030299, CB, TB) != '', hu.check_back(1030299, CB, TB))
+    hu.CHANNEL_DIR, hu.TRUST_DIR = CB, fresh('trust-back2')
+    hu.keep_policy(PB, hu.TRUST_DIR)
+    got = []
+    for args in (['check-back', '2000099'], ['check-back', '1030299'], ['check-back', '0'], ['check-back', 'x'], ['check-back']):
+        buf, err, real_stderr = io.StringIO(), io.StringIO(), sys.stderr
+        try:
+            sys.stdout, sys.stderr = buf, err
+            got.append(hu.main(['hu'] + args))
+        except SystemExit as e:
+            got.append(e.code)
+        finally:
+            sys.stdout, sys.stderr = real_stdout, real_stderr
+    hu.CHANNEL_DIR, hu.TRUST_DIR = real_cd, real_td
+    check('back: the command line: 1 for a withdrawn one, 0 for the others, and no other word is taken for a serial',
+          got[:3] == [1, 0, 0] and all(g not in (0, 1) for g in got[3:]), got)
+    KEEP = fresh('kept')
+    KR, KC = os.path.join(KEEP, 'record'), os.path.join(KEEP, 'SYSTEM')
+    put_file(KC, b'x')
+    tk = hu.Trust({}, 1030299, {2000099})
+    got = []
+    for text in (b'KERNEL a\nVERSION 2.0.1\nSERIAL 2000199\n', b'VERSION 2.0.1\nSERIAL 0\n', b'VERSION 2.0\nSERIAL 2000099\n', b'SERIAL 2000199\n',
+                 b'VERSION 2.0.1\n', b'VERSION $(x)\nSERIAL 2000199\n', b'\xff\xfe', b'VERSION 2.0.1\nSERIAL 2000199\n' + b'x' * 70000):
+        put_file(KR, text)
+        got.append(hu.kept_version((KR, KC), tk))
+    check('back: kept version: its two words, and nothing where one is missing, strange or withdrawn', got == [
+        ('2.0.1', 2000199), ('2.0.1', 0), None, None, None, None, None, None], got)
+    put_file(KR, b'VERSION 2.0.1\nSERIAL 2000199\n')
+    os.unlink(KC)
+    check('back: kept version: none without its copy, nor where there is no place for one',
+          (hu.kept_version((KR, KC), tk), hu.kept_version(None, tk)) == (None, None))
+    os.symlink('/etc/passwd', KC)
+    check('back: kept version: nor through a link', hu.kept_version((KR, KC), tk) is None)
+    RS = os.path.join(fresh('result-back'), 'r')
+    got = []
+    for text in (b'hades-update-result-1 went-back-failed 2000199\n2.0.1, 2.0\n', b'hades-update-result-1 went-back-asked 0\nx, 2.0\n',
+                 b'hades-update-result-1 went-back 0\n'):
+        put_file(RS, text)
+        got.append(hu.last_result(RS))
+    check('back: result: the words of the init for a version that went back', got == [
+        ('went-back-failed', 2000199, '2.0.1, 2.0'), ('went-back-asked', 0, 'x, 2.0'), None], got)
+
+# ---- (3.1) the newest app for a phone: a file of its own next to the manifest
+if hasattr(hu, 'fetch_app'):
+    PAGE = 'https://github.com/hadesdevls/an-app/releases'
+
+    def newest(serial, signer='b', prefix=b'hades-update-app-1\n', fmt='hades-update-app-signature-1', extra=None, less=None, **more):
+        a = {'format': 'hades-update-app-1', 'channel': 'stable', 'serial': serial, 'issued': '2026-12-30T00:00:00Z',
+             'app': {'package': 'io.github.hadesdevls.hades', 'version': '1.0', 'code': 3, 'page': PAGE, **more}}
+        a.update(extra or {})
+        a.pop(less, None)
+        data = json.dumps(a).encode()
+        SERVED[base + 'hades-app.json'], SERVED[base + 'hades-app.json.sig'] = data, one_sig(signer, prefix, data, fmt)
+
+    TD9 = os.path.join(T, 'app-trust')
+    for name in ('hades-app.json', 'hades-app.json.sig'):
+        SERVED.pop(base + name, None)
+    raises('app: none in the channel', hu.Missing, hu.fetch_app, ch, t, TD9)
+    newest(4)
+    got = hu.fetch_app(ch, t, TD9)
+    check('app: read', got == {'package': 'io.github.hadesdevls.hades', 'version': '1.0', 'code': 3, 'page': PAGE}, got)
+    check('app: the same again', hu.fetch_app(ch, t, TD9) == got)
+    newest(4, version='1.1')
+    raises('app: another one with the serial of the one taken', hu.Untrusted, hu.fetch_app, ch, t, TD9, contains='another one')
+    newest(3)
+    raises('app: older than the one taken', hu.Untrusted, hu.fetch_app, ch, t, TD9, contains='older')
+    newest(5, signer='a')
+    raises('app: signed by a key that is not trusted', hu.Untrusted, hu.fetch_app, ch, t, TD9)
+    newest(5, prefix=b'hades-update-releases-1\n')
+    raises('app: a signature of something else', hu.Untrusted, hu.fetch_app, ch, t, TD9)
+    newest(5, fmt='hades-update-signature-1')
+    raises('app: a signature file of something else', hu.Untrusted, hu.fetch_app, ch, t, TD9)
+    for what, more in (('a page that is not https', dict(page='http://example.invalid/')), ('a page that is a program', dict(page='javascript:1')),
+                       ('a page with a name in it', dict(page='https://a:b@example.invalid/')), ('no page', dict(page=None)), ('a version', dict(version='1.0 [B]')),
+                       ('a long version', dict(version='1' * 17)), ('no version', dict(version='')), ('a number', dict(code=0)),
+                       ('a number too large', dict(code=2100000001)), ('a number that is a text', dict(code='3')), ('true', dict(code=True)),
+                       ('a package', dict(package='hades')), ('a package with an order', dict(package='io.github;S.x=y')), ('a field more', dict(sha256='0')),
+                       ('another channel', dict(extra=dict(channel='beta'))), ('no date', dict(less='issued')), ('a field more outside', dict(extra=dict(x=1))),
+                       ('no app', dict(extra=dict(app=[]))), ('a serial', dict(extra=dict(serial=0))), ('another format', dict(extra=dict(format='hades-update-app-2')))):
+        newest(6, **more)
+        raises(f'app: {what}', hu.Untrusted, hu.fetch_app, ch, t, TD9)
+    SERVED[base + 'hades-app.json'] = b'[' * 5000
+    raises('app: larger than it may be, or nothing', hu.ChannelError, hu.fetch_app, ch, t, TD9)
+    newest(5)
+    SERVED.pop(base + 'hades-app.json.sig')
+    raises('app: without its signature', hu.Untrusted, hu.fetch_app, ch, t, TD9)
+    newest(5)
+    try:
+        got = hu.fetch_app(ch, t, TD9)['code'], json.loads(open(os.path.join(TD9, 'app-serial.json'), 'rb').read())['serial']
+    except hu.ChannelError as e:
+        got = e
+    check('app: nothing of those was kept, and a newer one is taken', got == (3, 5), got)
+    for name in ('hades-app.json', 'hades-app.json.sig'):
+        SERVED.pop(base + name, None)
+
 hu.fetch = real_fetch
 shutil.rmtree(T, ignore_errors=True)
 print('ALL PASSED' if not FAILS else f'FAILED: {len(FAILS)} checks')

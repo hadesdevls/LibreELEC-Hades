@@ -36,7 +36,7 @@ from system_cut_test import cuts_of, ends, steps_of  # noqa: E402
 from system_start_test import Group, md5, questions, sealed  # noqa: E402
 
 JOBS = int(os.environ.get('REGRESS_JOBS', '5'))
-NONE = 'level=none seal=off notices=off ask=off'
+NONE = 'level=none seal=off notices=off ask=off entry=off'
 ASK = AS_IT_COMES.replace('ask=off', 'ask=on')
 LIGHT = UNIT % b'light'
 

@@ -867,16 +867,16 @@ cases() {
   laptop DMA-FQ; stick; drive 1; sb; yes_; echo now > "$R/when"
   run "$G"
   has "returned 0" && has "how=confirmed" &&
-    has "LibreELEC Hades cannot tell that this drive is the one this computer started before: its storage /dev/sda2 does not prove it" &&
+    has "LibreELEC Hades cannot tell whether this drive is the one this computer started before: its storage /dev/sda2 does not prove it" &&
     has "  Disk: Kingston DataTraveler 3.0, serial number 60A44C413B1AF2B0, 31.1 GB (sda, USB)" &&
     has "  Boot partition: /dev/sda1 (PARTUUID 1a2b3c4d-0001-4000-8000-00000000aa01)" &&
     has "  Storage: /dev/sda2 (PARTUUID 1a2b3c4d-0002-4000-8000-00000000aa02)" &&
     has "If this is your LibreELEC Hades, allow it below. If you did not connect this drive, unplug it now. Nothing on it" &&
-    has "runs before a yes." && [ "$(grep '^asked ' "$T/out")" = "asked 3 once" ] && grep -q -x "mount -o ro,noatime /dev/sda1 /flash" "$R/calls"
+    has "runs until you allow it." && [ "$(grep '^asked ' "$T/out")" = "asked 3 once" ] && grep -q -x "mount -o ro,noatime /dev/sda1 /flash" "$R/calls"
   r2=$?
   laptop DMA-FQ; stick; drive 1; sb; echo now > "$R/when"
   run "$G"
-  has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (its storage /dev/sda2 does not prove it" &&
+  has "stopped: nobody at the computer allowed the start of a drive that it does not recognize as its own (its storage /dev/sda2 does not prove it" &&
     has "If it is your LibreELEC Hades, start again and allow it when asked; if it is not, unplug it and start again" &&
     ! has "returned" && no_flash_mount && [ "$(sleeps)" = 0.1 ]
   r3=$?
@@ -887,7 +887,7 @@ cases() {
   laptop DMA-FQ; drive 1; sb; yes_
   run 'boot=NFS=10.0.0.1:/srv; disk=NFS=10.0.0.1:/st; hades_find_disks && hades_drive_gate && mount_flash'
   has "returned 0" && has "how=asked" &&
-    has "cannot tell that this drive is the one this computer started before: its boot partition or its storage is not a partition of this computer (boot=NFS=10.0.0.1:/srv disk=NFS=10.0.0.1:/st): a start from there cannot be proven, and is asked for every time." &&
+    has "cannot tell whether this drive is the one this computer started before: its boot partition or its storage is not a partition of this computer (boot=NFS=10.0.0.1:/srv disk=NFS=10.0.0.1:/st): a start from there cannot be proven, and is asked for every time." &&
     grep -q -x "mount_part NFS=10.0.0.1:/srv /flash ro,noatime" "$R/calls"
   check "32 a start that cannot be proven" $?
 
@@ -895,7 +895,7 @@ cases() {
   echo "    as before; no list (no EFI variables): nothing asked, of a person or of the kernel but the list"
   laptop DMA-FQ; stick; drive 0; sb; echo now > "$R/when"
   run "$G"
-  has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (this computer keeps no list yet of the drives that it starts (or it was deleted). This is asked once)" &&
+  has "stopped: nobody at the computer allowed the start of a drive that it does not recognize as its own (this computer keeps no list yet of the drives that it starts (or it was deleted). This is asked once)" &&
     ! has "returned" && no_flash_mount
   r1=$?
   laptop DMA-FQ; stick; drive 0; sb; yes_; echo now > "$R/when"
@@ -939,13 +939,13 @@ cases() {
   laptop DMA-FQ; stick; drive unreadable sda2; sb; yes_; echo now > "$R/when"
   run "$G"
   has "returned 0" && has "how=confirmed" &&
-    has "LibreELEC Hades cannot tell that this drive is the one this computer started before: the list of the drives that this computer starts (its EFI variable HadesDrives) cannot be read." &&
+    has "LibreELEC Hades cannot tell whether this drive is the one this computer started before: the list of the drives that this computer starts (its EFI variable HadesDrives) cannot be read." &&
     [ "$(grep -c -x entries "$R/drive-orders")" = 3 ] &&
     grep -q -F "cannot be read, three times" "$R/said"
   r1=$?
   laptop DMA-FQ; stick; drive unreadable sda2; sb; echo now > "$R/when"
   run "$G"
-  has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (the list of the drives that this computer starts" &&
+  has "stopped: nobody at the computer allowed the start of a drive that it does not recognize as its own (the list of the drives that this computer starts" &&
     ! has "returned" && no_flash_mount
   r2=$?
   laptop DMA-FQ; stick; drive unreadable sda2; echo now > "$R/when"
@@ -973,7 +973,7 @@ cases() {
   r1=$?
   laptop DMA-FQ; stick; drive 1 sda2; sb; echo now > "$R/when"
   run "boot=UUID=2611-1611; disk=UUID=x; RUN_FSCK_DISKS=\" \$boot \$disk\"; hades_find_disks && { echo 9 > $R/sys/block/sda/diskseq; : > $R/drive-proven; } && hades_drive_gate && mount_flash"
-  has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (its storage /dev/sda2 does not prove it" &&
+  has "stopped: nobody at the computer allowed the start of a drive that it does not recognize as its own (its storage /dev/sda2 does not prove it" &&
     ! has "returned"
   r2=$?
   laptop DMA-FQ; stick; drive 1 sda2; sb; echo now > "$R/when"

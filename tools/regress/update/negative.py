@@ -74,7 +74,7 @@ def lines(path, status):
 
 def check(path):
     group, variant = path.stem.split("-")
-    totals = {"client": 176, "ui": 58, "restore": 73}
+    totals = {"client": 219, "ui": 122, "restore": 73}
     need(group in totals and path.suffix == ".log", "unknown test")
     good = lines(path.with_name(group + "-with.log"), 0)
     names = [row[4:] for row in good if row.startswith("ok: ")]
@@ -82,7 +82,8 @@ def check(path):
          and not any(row.startswith("FAIL") for row in good), "incomplete reference run")
     cause = None
     if group == "client" and variant == "alone":
-        order, missing = names, CLIENT
+        # (3.1: the version before and the newest app, whose patches are made on top of the one left out)
+        order, missing = [name for name in names if not name.startswith(("back: ", "app: "))], CLIENT
     elif group == "ui" and variant == "alone":
         order, missing = names, UNKEPT
     elif group == "ui" and variant == "notes":

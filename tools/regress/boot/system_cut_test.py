@@ -39,7 +39,7 @@ LEFT = re.compile(r'\.hades-update-journal$|(?<!journal)\.new$')
 
 
 def asked(pc):
-    return len(pc.asked) + len(re.findall(r'asks a person at this computer', pc.log))
+    return len(pc.asked) + pc.log.count(pc.lab.texts[31660])
 
 
 class World:

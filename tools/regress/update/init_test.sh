@@ -240,7 +240,7 @@ checks() { # the checks, on the init $1
   ok $([ "$(cat "$R/copies" 2> /dev/null)" = /storage/.hades-update/backups/x ]; echo $?) 'backup: the sum of the copy is kept'
   setup; echo 2 > "$R/rc"; echo 'hades_update: no copy of the settings: the storage needs 12 MB more free space for it' > "$R/answer"
   harness hades_update_backup
-  ok $(has out 'stop: not made' && has out 'needs 12 MB' && has out 'The update goes on' && has out 'returned 0'; echo $?) \
+  ok $(has out 'stop: not made' && has out 'needs 12 MB' && has out 'The update continues' && has out 'returned 0'; echo $?) \
     'backup: not made, said, and the update goes on'
   setup; rm -rf "$R/storage/.hades-update"; ln -s "$R/tmp" "$R/storage/.hades-update"; harness hades_update_backup
   ok $([ ! -f "$R/calls" ]; echo $?) 'backup: not made through a link'

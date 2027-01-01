@@ -71,7 +71,7 @@ debug_shell() {
   # person at the computer allows it (hades_shell_allowed; $1: error, at an error). Without it a break goes on, and an
   # error stops the start (error).
   if ! hades_shell_allowed "$1"; then
-    echo "### No debugging shell for boot step $BOOT_STEP: it needs a yes at the computer ###"
+    echo "### No debugging shell for boot step $BOOT_STEP: it has to be allowed at the computer ###"
     return 1
   fi
   screen_off text
@@ -108,7 +108,7 @@ error() {
 hades_stop() {
   hades_version_line >&2
   echo "*** LibreELEC Hades stops here: $1 ***" >&2
-  echo "Press Enter to turn the computer off (it turns off by itself in ten minutes)." >&2
+  echo "Press Enter to turn the computer off (it turns off automatically in ten minutes)." >&2
   { echo "hades: stopped in $BOOT_STEP: $1" >/dev/kmsg || echo "hades: stopped in $BOOT_STEP: $1" >/sysroot/dev/kmsg; } 2>/dev/null
   hades_screen_stop "$1"
   read -t 600 HADES_STOP_KEY
@@ -468,10 +468,11 @@ hades_decision_drop() {
 }
 
 # What a person chose of the protection (System > Seal, the decision hades-protection): "level none", every protection of
-# Hades off, or lines of the parts that are not as they come: "notices off" (nothing is said of what starts by itself) and
-# "ask on" (it waits for a yes at the computer). Every start without the seal is the decision hades-unsealed, as before
-# 3.0. Without the file everything is as it comes. With "level none", in force as a person allowed it here, nothing below
-# checks, asks or tells, as in LibreELEC: hades_off is what each of them looks at.
+# Hades off, or lines of the parts that are not as they come: "notices off" (nothing is said of what starts by itself),
+# "ask on" (it waits for a yes at the computer) and "entry off" (the entry that shows the internal disks, chosen by hand at
+# the boot menu, starts without asking: hades_entry_allowed). Every start without the seal is the decision hades-unsealed,
+# as before 3.0. Without the file everything is as it comes. With "level none", in force as a person allowed it here,
+# nothing below checks, asks or tells, as in LibreELEC: hades_off is what each of them looks at.
 # A file that is not signed for this computer (with Secure Boot: its key was changed) only adds, until a person says yes to
 # it again (hades_protection_renew); one that is damaged in both of its copies may have said to ask, so what is new waits
 # for a yes. HADES_ASK_NEW: "ask on" was chosen in this start.
@@ -480,6 +481,7 @@ HADES_PROTECTION_OLD=""
 HADES_LEVEL=""
 HADES_NOTICES=yes
 HADES_ASK=no
+HADES_ENTRY=yes
 HADES_ASK_NEW=""
 hades_protection() {
   local t rc
@@ -505,13 +507,14 @@ hades_protection() {
 
 # $1: the text of the decision
 hades_protection_set() {
-  HADES_LEVEL="" HADES_NOTICES=yes HADES_ASK=no
+  HADES_LEVEL="" HADES_NOTICES=yes HADES_ASK=no HADES_ENTRY=yes
   if echo "$1" | grep -qx 'level none'; then
-    HADES_LEVEL=none HADES_NOTICES=no
+    HADES_LEVEL=none HADES_NOTICES=no HADES_ENTRY=no
     return 0
   fi
   if echo "$1" | grep -qx 'notices off'; then HADES_NOTICES=no; fi
   if echo "$1" | grep -qx 'ask on'; then HADES_ASK=yes; fi
+  if echo "$1" | grep -qx 'entry off'; then HADES_ENTRY=no; fi
 }
 
 # What was chosen, kept: 1 when it could not be (the boot partition cannot be written, or not be signed)
@@ -523,6 +526,8 @@ hades_protection_keep() {
     [ "$HADES_NOTICES" = yes ] || t="notices off"
     [ "$HADES_ASK" != yes ] || t="${t:+$t
 }ask on"
+    [ "$HADES_ENTRY" != no ] || t="${t:+$t
+}entry off"
   fi
   if [ -n "$t" ]; then
     echo "$t" | hades_decision_keep hades-protection
@@ -691,17 +696,17 @@ hades_system_mount() {
       hades_system_say "the system is not checked as it is read: $HADES_SYSTEM_WHY. It starts, as every start without the seal was chosen at this computer"
     else
       [ -f "$HADES_FLASH_JOURNAL" ] && cut="
-An update was cut short, and the system of before could not be put back."
+An update was cut short, and the previous system could not be put back."
       # (Live keeps its storage in RAM, and has no key to sign with)
       [ "$LIVE" = yes ] && keep=once
       hades_ask_here "LibreELEC Hades cannot check the system on this drive ($IMAGE_SYSTEM): $HADES_SYSTEM_WHY.$cut
 If you changed it, or put another build here, you can start it. If you did not, write the drive again with the
-installer. Nothing of it runs before a yes." $keep 34765 34766
+installer. Nothing in it runs until you allow it." $keep 34765 34766
       rc=$?
       case $rc in
         0) HADES_SYSTEM_IS=once ;;
         3) HADES_SYSTEM_IS=always HADES_SYSTEM_KEEP=yes ;;
-        *) hades_stop "nobody allowed at the computer the start of a system that it cannot check ($IMAGE_SYSTEM: $HADES_SYSTEM_WHY). Start again to be asked again, or write the drive again with the installer" ;;
+        *) hades_stop "nobody at the computer allowed the start of a system that cannot be checked ($IMAGE_SYSTEM: $HADES_SYSTEM_WHY). Start again to be asked again, or write the drive again with the installer" ;;
       esac
       hades_system_say "the system cannot be checked ($HADES_SYSTEM_WHY): allowed at the computer, $HADES_SYSTEM_IS"
     fi
@@ -725,7 +730,7 @@ hades_system_keep() {
   if [ -f /flash/HADES-SB.CER ] && hades_sb_key; then
     why="the boot partition could not be written"
     if mount -o remount,rw /flash; then
-      screen_can || echo "Keeping that this system starts always..."
+      screen_can || echo "Allowing this system at every start..."
       why=$(hades-verity seal "/flash/$IMAGE_SYSTEM" "$HADES_SB_KEY" /flash/HADES-SB.CER 2>&1)
       rc=$?
       sync
@@ -741,7 +746,7 @@ hades_system_keep() {
     HADES_SYSTEM_IS=once
     echo "$HADES_SYSTEM_IS" >/dev/.hades_system
     hades_system_say "that this system starts always could not be kept (${why#hades-verity: }): the next start asks again"
-    screen_can || echo "It could not be kept that this system starts always (${why#hades-verity: }): the next start asks again."
+    screen_can || echo "This system could not be allowed at every start (${why#hades-verity: }): the next start asks again."
   fi
   return 0
 }
@@ -908,11 +913,14 @@ hades_systems_leave() {
   return 0
 }
 
+# (Hades: $1, the system whose boot files they are: the update, or the version before that came back (hades_trial_finish), which
+# has HADES_GOING_BACK for its update.sh)
 update_bootloader() {
   local result
 
   export BOOT_ROOT="/flash"
-  export SYSTEM_ROOT="/update"
+  export SYSTEM_ROOT="${1:-/update}"
+  export HADES_GOING_BACK
   # Hades: where the new GRUB signed for this computer is, for a boot partition that starts with Secure Boot
   # (hades_sb_update); empty otherwise
   export HADES_SB_DIR
@@ -1035,13 +1043,17 @@ hades_flash_replace() {
 
 # A line of the journal of hades_update_flash: the MD5 that it gives a file (KERNEL and SYSTEM of before; KERNEL-COPY,
 # the copy of KERNEL in the storage; NEW-KERNEL and NEW-SYSTEM, as the update writes them), or the release of before
-# (RELEASE, printable ASCII). The journal of an update by an init of before 2.0 has only KERNEL and SYSTEM.
+# (RELEASE, printable ASCII). The journal of an update by an init of before 2.0 has only KERNEL and SYSTEM. $2: another file
+# of such lines, the record of a trial (hades_trial_open), which has names and numbers of both versions too.
 hades_roll_journal() {
-  if [ "$1" = RELEASE ]; then
-    awk '$1 == "RELEASE" { sub(/^RELEASE /, ""); gsub(/[^ -~]/, ""); print substr($0, 1, 64); exit }' "$HADES_FLASH_JOURNAL" 2>/dev/null
-  else
-    awk -v k="$1" '$1 == k && NF == 2 && length($2) == 32 && $2 !~ /[^0-9a-f]/ { print $2; exit }' "$HADES_FLASH_JOURNAL" 2>/dev/null
-  fi
+  case "$1" in
+    RELEASE | *VERSION | *SERIAL | TRIAL)
+      awk -v k="$1" '$1 == k { sub(/^[^ ]* /, ""); gsub(/[^ -~]/, ""); print substr($0, 1, 64); exit }' "${2:-$HADES_FLASH_JOURNAL}" 2>/dev/null
+      ;;
+    *)
+      awk -v k="$1" '$1 == k && NF == 2 && length($2) == 32 && $2 !~ /[^0-9a-f]/ { print $2; exit }' "${2:-$HADES_FLASH_JOURNAL}" 2>/dev/null
+      ;;
+  esac
 }
 
 # The end of an update whose KERNEL and SYSTEM are the new ones, read back: the journal goes, the .md5 files of the
@@ -1140,9 +1152,9 @@ hades_roll_system() {
     return 1
   fi
   if [ "$HADES_DRIVE_SB" = yes ] && ! hades_unsealed_always; then
-    if ! hades_ask_here "An update was cut short. To go back to the system of before, a program of the system on this drive has
+    if ! hades_ask_here "An update was cut short. To go back to the previous system, a program of the system on this drive has
 to run, and LibreELEC Hades cannot check that system: $HADES_SYSTEM_WHY.
-Without a yes nothing of it runs, and the new system stays." once 34724 34774; then
+Unless you allow it, nothing in it runs and the new system stays." once 34724 34774; then
       hades_sb_say "going back: the system on the boot partition cannot be checked ($HADES_SYSTEM_WHY), and running it was not allowed at the computer"
       return 1
     fi
@@ -1168,7 +1180,7 @@ hades_roll_sign() { # MD5 of the copy, release of before, MD5 of the new SYSTEM
     mine=yes
   fi
   if [ -x "/sysroot$sign" ] && [ -x /sysroot/usr/bin/python3 ] && [ -f /sysroot/usr/lib/libreelec/hades-confirm ]; then
-    if hades_confirm older "$2"; then
+    if [ "$HADES_ROLL_YES" = yes ] || hades_confirm older "$2"; then
       for m in dev proc tmp storage; do
         mount --bind /$m /sysroot/$m && bound="$m $bound"
       done
@@ -1251,7 +1263,7 @@ hades_roll_forward() { # MD5 of the new KERNEL, of the new SYSTEM
 # name of its kernel was missing; 1: neither
 HADES_ROLL_KERNEL=""
 hades_update_restore() {
-  local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" old_k old_s copy_k new_k new_s rel src want ok=1 try
+  local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" old_k old_s copy_k new_k new_s rel src want ok=1 try part parts trial
   old_k=$(hades_roll_journal KERNEL)
   old_s=$(hades_roll_journal SYSTEM)
   copy_k=$(hades_roll_journal KERNEL-COPY)
@@ -1289,26 +1301,40 @@ hades_update_restore() {
       return 1
     fi
   fi
-  if [ "$(hades_md5_of "$s")" != "$old_s" ]; then
-    ok=0
-    for try in 1 2; do
-      hades_flash_write "$HADES_FLASH_OLD/SYSTEM" "$s" "$old_s" "Putting back System" && { ok=1; break; }
-    done
+  # (an update that is cut short was started by the kernel of before, which stays until SYSTEM is right. Going back from a
+  # version that failed is started by the new one: the kernel goes first there, so that a cut leaves the one that
+  # worked, and that can check the system it belongs to, to finish it)
+  trial=$(hades_roll_journal TRIAL)
+  parts="system kernel"
+  if [ -n "$trial" ]; then
+    rm -rf $HADES_TRIAL_GRUB
+    [ $(( $(df /flash | awk '/[0-9]%/{print $4}') / 1024 )) -gt $(( $(stat -t "$src" | awk '{print $2}') / 1048576 + 1 )) ] && parts="kernel system"
   fi
-  if [ $ok = 1 ] && [ "$(hades_md5_of "$k")" != "$old_k" ]; then
-    ok=0
-    for try in 1 2; do
-      if [ -n "$want" ] && hades_flash_write "$src" "$k.new" "$want" "Putting back Kernel" &&
-         hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
-        ok=1
-        HADES_ROLL_KERNEL=yes
-        break
-      fi
-      rm -f "$k.new"
-    done
-  fi
+  for part in $parts; do
+    [ $ok = 1 ] || break
+    if [ $part = system ] && [ "$(hades_md5_of "$s")" != "$old_s" ]; then
+      ok=0
+      for try in 1 2; do
+        hades_flash_write "$HADES_FLASH_OLD/SYSTEM" "$s" "$old_s" "Putting back System" && { ok=1; break; }
+      done
+    elif [ $part = kernel ] && [ "$(hades_md5_of "$k")" != "$old_k" ]; then
+      ok=0
+      for try in 1 2; do
+        if [ -n "$want" ] && hades_flash_write "$src" "$k.new" "$want" "Putting back Kernel" &&
+           hades_flash_replace "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
+          ok=1
+          HADES_ROLL_KERNEL=yes
+          break
+        fi
+        rm -f "$k.new"
+      done
+    fi
+  done
   rm -rf $HADES_ROLL_DIR
-  [ $ok = 1 ] && rm -f "$HADES_FLASH_JOURNAL"
+  if [ $ok = 1 ]; then
+    # (of a trial, the version before still has its own files to put in place: hades_trial_finish)
+    [ -n "$trial" ] && hades_flash_replace "$HADES_FLASH_JOURNAL" $HADES_TRIAL_END || rm -f "$HADES_FLASH_JOURNAL"
+  fi
   sync
   if [ "${disk%%=*}" != "FILE" ]; then
     mount -o remount,ro /flash
@@ -1322,7 +1348,7 @@ hades_update_flash() {
   local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" ksrc="$UPDATE_DIR/$UPDATE_KERNEL" ssrc="$UPDATE_DIR/$UPDATE_SYSTEM"
   local old_k old_s new_k new_s need free copy_k write_k rel
 
-  StartProgress spinner "Reading the files of before and of the update... "
+  StartProgress spinner "Reading the current files and those of the update... "
     new_k=$(hades_md5_of "$ksrc")
     new_s=$(hades_md5_of "$ssrc")
     old_k=$(hades_md5_of "$k")
@@ -1332,9 +1358,16 @@ hades_update_flash() {
     hades_update_fail other 0 "hades-update: the update was not applied: the files of the update or of the system could not be read"
     return 1
   fi
+  hades_trial_may
 
   need=$(( $(stat -t "$k" | awk '{print $2}') + $(stat -t "$s" | awk '{print $2}') + 16 * 1024 * 1024 ))
   free=$(( $(df "$UPDATE_ROOT" | awk '/[0-9]%/{print $4}') * 1024 ))
+  if [ $free -lt $need ] && [ -d $HADES_TRIAL_OLD ]; then
+    # (the copy of an older version gives way to this update)
+    hades_trial_forget
+    [ "$HADES_TRIAL_MAY" != more ] || HADES_TRIAL_MAY=""
+    free=$(( $(df "$UPDATE_ROOT" | awk '/[0-9]%/{print $4}') * 1024 ))
+  fi
   if [ $free -lt $need ]; then
     need=$(( (need - free + 1048575) / 1048576 ))
     hades_update_fail storage-room $need "hades-update: the update was not applied: the storage needs $need MB more free space for a copy of the system of before while it is written"
@@ -1357,7 +1390,7 @@ hades_update_flash() {
   rm -rf "$HADES_FLASH_OLD"
   mkdir -p "$HADES_FLASH_OLD"
   screen_step 2
-  StartProgress spinner "Keeping a copy of the system of before... "
+  StartProgress spinner "Keeping a copy of the current system... "
   if hades_sb_installed && ! hades_roll_plain "$k"; then
     copy_k=$(hades_roll_strip "$k" "$HADES_FLASH_OLD/KERNEL")
   else
@@ -1403,6 +1436,7 @@ hades_update_flash() {
         [ "$(hades_md5_of "$k")" = "$new_k" ]
     fi
     if [ $? = 0 ]; then
+      hades_trial_open
       hades_update_done
       return 0
     fi
@@ -1429,13 +1463,19 @@ hades_update_flash() {
 # The files of before go back in place, from the copy that the storage holds, before the system is mounted. The storage
 # is mounted for that, read-only, and unmounted again.
 hades_update_recover() {
-  local dev="${disk%%,*}" mounted=0 rc=1
+  local dev="${disk%%,*}" mounted=0 rc=1 trial old
   [ -f "$HADES_FLASH_JOURNAL" ] || return 0
   hades_screen_busy 34724 34725
-  hades_update_tell "hades-update: an update was cut short while it changed the boot partition"
+  trial=$(hades_roll_journal TRIAL)
+  old=$(hades_roll_journal SYSTEM)
+  if [ -n "$trial" ]; then
+    hades_update_tell "hades-trial: going back to the version before was cut short, and goes on"
+  else
+    hades_update_tell "hades-update: an update was cut short while it changed the boot partition"
+  fi
   case "$dev" in
     UUID=* | LABEL=* | /dev/*)
-      mount -o ro,noatime "$dev" /storage 2>/dev/null && mounted=1
+      mount -o ro,noatime "$dev" /storage 2>/dev/null && mounted=1 && hades_trial_copy
       ;;
   esac
   if [ $mounted = 1 ] && [ -f "$HADES_FLASH_OLD/KERNEL" ] && [ -f "$HADES_FLASH_OLD/SYSTEM" ]; then
@@ -1444,8 +1484,10 @@ hades_update_recover() {
     rc=$?
     HADES_ROLL_RECOVER=""
   fi
-  case $rc in
+  case "$rc$trial" in
+    0?* | 4?*) ;;
     0)
+      hades_trial_undone "$old"
       hades_update_say "the system of before is back in place"
       hades_update_result cut-short 0 "hades-update: an update was cut short while it changed the boot partition: the system of before is back in place"
       ;;
@@ -1454,7 +1496,7 @@ hades_update_recover() {
       hades_update_tell "hades-update: the update was cut short at its very end, and going back to the system of before was not allowed at the computer: the new system stays"
       hades_update_result cut-short 0 "hades-update: an update was cut short at its very end, and going back to the system of before was not allowed at the computer: the new system stays"
       ;;
-    5)
+    5*)
       hades_update_tell "hades-update: the update was cut short at its very end: the new system is whole, and starts now"
       ;;
     *)
@@ -1472,6 +1514,475 @@ hades_update_recover() {
   fi
   screen_off next
   return 0
+}
+
+# Hades: an update on trial. An update used to be over once KERNEL and SYSTEM were written and read back, and the copy of
+# the version before went with it: a new version that did not get to show its interface left the person with nothing to go
+# back to. Now it is over once it was seen alive, and going back is the very way that puts a cut update right:
+#   $HADES_TRIAL        on the boot partition, which nothing but this init writes once the system is sealed: the journal of the
+#                       update (hades_roll_journal) with TRIAL, the version and the serial of each of the two
+#   $HADES_TRIAL_OLD    in the storage: KERNEL and SYSTEM of before, used only with the MD5 that the record gives them
+#   $HADES_TRIAL_STARTS the count of the starts whose interface did not come up (hades_clean_start), "new" after an update; the
+#                       settings set it to 0 once the interface has been there for half a minute, and that is "alive"
+#   $HADES_TRIAL_GRUB   the kernel of before for GRUB, for a new kernel that does not even get to its init (hades_trial_grub)
+#   $HADES_TRIAL_END    going back is done, and what is left is for the version before (hades_trial_finish)
+# After three starts in a row without an interface (two, where Kodi itself kept stopping: usr/lib/libreelec/hades-trial)
+# the version before comes back by itself, unless somebody at the computer wants one more try. Once for each update: going
+# back leaves no record, so that nothing goes round in circles, and automatic updates do not take the version that failed again.
+# A version that lived leaves its copy as $HADES_TRIAL_KEPT, while the storage has room to spare: the settings, or a file or
+# an empty folder whose name begins with go-back at the top of the boot partition (from any other computer, for a screen that
+# stays black), go back to it without a download, with the yes at the computer that going back always asks for.
+# Nothing of this keeps an update from being installed, and nothing touches another system or the order of the firmware.
+HADES_TRIAL=/flash/.hades-trial
+HADES_TRIAL_END=/flash/.hades-trial-end
+HADES_TRIAL_KEPT=/flash/.hades-kept
+HADES_TRIAL_GRUB=/flash/EFI/BOOT/hades-trial
+HADES_TRIAL_STARTS=/storage/.hades-starts
+HADES_TRIAL_OLD=/storage/.hades-before
+# (the KiB that the storage has to have free for the copy of a version that lived to stay: more than an update needs)
+HADES_TRIAL_ROOM=4194304
+HADES_TRIAL_MAY="" HADES_TRIAL_SERIAL="" HADES_TRIAL_NEW_SERIAL="" HADES_TRIAL_VERSION="" HADES_TRIAL_NEW_VERSION=""
+HADES_TRIAL_BACK=no
+HADES_TRIAL_EFI=/sys/firmware/efi
+HADES_TRIAL_SETTINGS=""
+HADES_ROLL_YES=""
+
+hades_trial_say() {
+  echo "hades-trial: $1" >/dev/kmsg 2>/dev/null
+}
+
+# the release serial that the update channel signed for the system in $1; nothing where it has none
+hades_trial_serial() {
+  local f="$1/usr/share/hades/update/release-serial" n
+  [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  n=$(dd if="$f" bs=16 count=1 2>/dev/null | head -n 1)
+  case "$n" in
+    "" | *[!0-9]* | ????????*) ;;
+    *) echo "$n" ;;
+  esac
+}
+
+# the count of the starts: 0 (alive), new, 1, 2, 3; anything else, or none, is ""
+hades_trial_count() {
+  local n=""
+  [ -f $HADES_TRIAL_STARTS ] && [ ! -L $HADES_TRIAL_STARTS ] && n=$(dd if=$HADES_TRIAL_STARTS bs=8 count=1 2>/dev/null)
+  case "$n" in 0 | 1 | 2 | 3 | new) echo "$n" ;; esac
+}
+
+hades_trial_count_is() {
+  rm -rf $HADES_TRIAL_STARTS.new
+  { echo "$1" >$HADES_TRIAL_STARTS.new; } 2>/dev/null && mv -f $HADES_TRIAL_STARTS.new $HADES_TRIAL_STARTS
+}
+
+# the name of a version for a screen: "3.1", or its whole name where it is not one of LibreELEC Hades
+hades_trial_name() {
+  local n
+  n=$(hades_version_of "$1")
+  [ -n "$n" ] || n=$(awk '/^PRETTY_NAME=/ { v = substr($0, 13); gsub(/"/, "", v); gsub(/[^ -~]/, "", v); print substr(v, 1, 40); exit }' "$1/etc/os-release" 2>/dev/null)
+  echo "$n"
+}
+
+# Whether the update that hades_update_flash is about to write goes on trial, asked while both systems are mounted. new: the
+# version of today lived, and is the one to go back to; more: the version of today is on trial itself, and did not live yet,
+# so that the one to go back to stays the one before it. None: the new version knows nothing of a trial (it would never be
+# seen alive), nobody starts Kodi here, every protection is off, or the version of today did not live either
+hades_trial_may() {
+  local n
+  HADES_TRIAL_MAY=""
+  [ -x /update/usr/lib/libreelec/hades-trial ] && [ "${disk%%=*}" != FILE ] && [ "$FLASH_NETBOOT" != yes ] &&
+    [ "$STORAGE_NETBOOT" != yes ] && [ ! -L /storage/.config/system.d/kodi.service ] && [ ! -L $HADES_TRIAL_OLD ] &&
+    ! hades_off || return 0
+  n=$(hades_trial_count)
+  if [ -f $HADES_TRIAL ]; then
+    HADES_TRIAL_MAY=more
+  elif [ "$n" = 0 ] || [ "$n" = 1 ]; then
+    HADES_TRIAL_MAY=new
+  fi
+  HADES_TRIAL_SERIAL=$(hades_trial_serial /sysroot)
+  HADES_TRIAL_NEW_SERIAL=$(hades_trial_serial /update)
+  HADES_TRIAL_VERSION=$(hades_trial_name /sysroot)
+  HADES_TRIAL_NEW_VERSION=$(hades_trial_name /update)
+}
+
+# every trace of a trial, and the copy of the version before: the record first, so that a cut leaves a copy that nothing
+# names, which the next start takes away
+hades_trial_forget() {
+  if [ -e $HADES_TRIAL ] || [ -e $HADES_TRIAL_KEPT ] || [ -e $HADES_TRIAL_GRUB ]; then
+    hades_flash_open rm -rf $HADES_TRIAL_GRUB $HADES_TRIAL $HADES_TRIAL_KEPT $HADES_TRIAL.new
+  fi
+  [ ! -e $HADES_TRIAL_OLD ] && [ ! -L $HADES_TRIAL_OLD ] || rm -rf $HADES_TRIAL_OLD
+  sync
+}
+
+# The update is written and read back, and its journal is still there (hades_update_flash, the boot partition writable): the
+# trial is opened. Until the journal goes, a cut puts the version before back as always, from either place of its copy.
+# Whatever fails here leaves the update as one without a trial.
+hades_trial_open() {
+  local n
+  if [ -z "$HADES_TRIAL_MAY" ]; then
+    hades_trial_forget
+    return 0
+  fi
+  if [ $HADES_TRIAL_MAY = new ]; then
+    hades_trial_forget
+    if ! mv "$HADES_FLASH_OLD" $HADES_TRIAL_OLD; then
+      hades_trial_say "the copy of the version before could not be kept: this update has no trial"
+      hades_trial_forget
+      return 0
+    fi
+    sync
+    { grep '^hades-update-journal \|^KERNEL \|^SYSTEM \|^KERNEL-COPY \|^RELEASE ' "$HADES_FLASH_JOURNAL"
+      echo "TRIAL failed"
+      echo "VERSION $HADES_TRIAL_VERSION"
+      echo "SERIAL ${HADES_TRIAL_SERIAL:-0}"; } >$HADES_TRIAL.new
+  else
+    grep -v '^NEW-' $HADES_TRIAL >$HADES_TRIAL.new
+  fi
+  if ! { echo "NEW-VERSION $HADES_TRIAL_NEW_VERSION"; echo "NEW-SERIAL ${HADES_TRIAL_NEW_SERIAL:-0}"; } >>$HADES_TRIAL.new ||
+     [ "$(hades_roll_journal SYSTEM $HADES_TRIAL.new)" = "" ] || ! sync $HADES_TRIAL.new ||
+     ! hades_flash_replace $HADES_TRIAL.new $HADES_TRIAL || ! hades_trial_count_is new; then
+    hades_trial_say "the record of the trial could not be written: this update has none"
+    hades_trial_forget
+    return 0
+  fi
+  n=$(hades_roll_journal VERSION $HADES_TRIAL)
+  hades_trial_grub
+  hades_trial_say "this version is on trial: $n is kept until this one shows its interface"
+  return 0
+}
+
+# A new kernel that hangs, or restarts the computer, before its init runs cannot count its starts: GRUB counts them. theme.cfg,
+# which the menu reads first of all, looks for this folder (packages/tools/grub/theme): each start of GRUB adds one to
+# "starts", a block of its own that it can write without touching a menu, and the init takes the folder away as soon as it
+# runs once. At the fourth, GRUB starts the kernel of before with the words of the start of today and hades_before, and
+# that init goes back (hades_trial). Only where GRUB starts the computer (syslinux, in a BIOS, cannot write); not with
+# Secure Boot, which would need a kernel of before that is signed for this computer (hades_roll_strip says why there is none);
+# and only where the boot partition has room to spare.
+hades_trial_grub() {
+  local d=$HADES_TRIAL_GRUB words size free
+  rm -rf $d
+  [ -d $HADES_TRIAL_EFI ] && ! hades_sb_installed && [ -f /flash/EFI/BOOT/grub.cfg ] &&
+    grep -q '/hades-trial/trial\.cfg' /update/usr/share/grub/hades/theme.cfg 2>/dev/null || return 0
+  # (GRUB escapes a quote or a backslash of a kernel line, and it would be another line)
+  words=$(awk -v b="$HADES_KERNEL_LINE" '{ s = $0; gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
+    if (index(s " ", b " ") == 1) s = substr(s, length(b) + 2)
+    if (s ~ /[^ -~]|["\047\\$]/) exit
+    n = split(s, w, " "); out = ""
+    for (i = 1; i <= n; i++) if (w[i] !~ /^BOOT_IMAGE=/ && w[i] != "hades_before") out = out " \047" w[i] "\047"
+    print out }' /proc/cmdline)
+  size=$(stat -t $HADES_TRIAL_OLD/KERNEL 2>/dev/null | awk '{ print $2 }')
+  free=$(df /flash | awk '/[0-9]%/ { print $4 }')
+  [ -n "$words" ] && [ -n "$size" ] && [ $(( ${free:-0} * 1024 )) -gt $(( size + 32 * 1024 * 1024 )) ] || return 0
+  if mkdir -p $d && cp $HADES_TRIAL_OLD/KERNEL $d/KERNEL && hades_trial_env "" &&
+     [ "$(hades_md5_of $d/KERNEL)" = "$(hades_roll_journal KERNEL-COPY $HADES_TRIAL)" ] &&
+     cat >$d/trial.cfg.new <<EOT && sync $d/trial.cfg.new && mv $d/trial.cfg.new $d/trial.cfg
+# LibreELEC Hades: an update on trial, whose kernel has not got to its init yet (the init writes this, and takes it away
+# then). At the fourth start without it, the version before starts, and goes back.
+set hades_never=""
+load_env -f "\${prefix}/hades-trial/starts" hades_never
+if [ "\${hades_never}" = "xxx" ]; then
+  echo "LibreELEC Hades: the new version does not start here. Restoring the previous version..."
+  linux "\${prefix}/hades-trial/KERNEL"$words hades_before
+  boot
+else
+  set hades_never="x\${hades_never}"
+  save_env -f "\${prefix}/hades-trial/starts" hades_never
+fi
+EOT
+  then
+    sync
+    return 0
+  fi
+  rm -rf $d
+  sync
+}
+
+# the count of GRUB, in its block of 1024 bytes
+hades_trial_env() {
+  awk -v c="$1" 'BEGIN { s = "# GRUB Environment Block\n" (c == "" ? "" : "hades_never=" c "\n")
+    while (length(s) < 1024) s = s "#"
+    printf "%s", s }' >$HADES_TRIAL_GRUB/starts && sync $HADES_TRIAL_GRUB/starts
+}
+
+# The copy that goes with the journal: the one that the update made, or the one that it kept for its trial
+hades_trial_copy() {
+  if [ -n "$(hades_roll_journal TRIAL)" ] || [ ! -f "$HADES_FLASH_OLD/SYSTEM" ]; then
+    [ ! -L $HADES_TRIAL_OLD ] && [ -f $HADES_TRIAL_OLD/SYSTEM ] && HADES_FLASH_OLD=$HADES_TRIAL_OLD
+  fi
+}
+
+# A cut update whose system of before is back in place: a record that was written for that very update goes too (its copy
+# is taken away by the start of that system: hades_trial). One of an update before it stays.
+hades_trial_undone() {
+  [ -f $HADES_TRIAL ] && [ "$(hades_roll_journal SYSTEM $HADES_TRIAL)" = "$1" ] || return 0
+  hades_flash_open rm -rf $HADES_TRIAL_GRUB $HADES_TRIAL
+}
+
+# Whether somebody at the computer wants the new version once more: Enter, in a minute. $1: the version before; $2: the new one
+hades_trial_again() {
+  local n=0
+  hades_screen_ask
+  screen_new side "$(screen_lang)"
+  screen_line title 35203
+  screen_line line 35204 "$(screen_word "$2")" "$(screen_word "$1")"
+  screen_line card again on
+  screen_line cardtitle 35205
+  screen_line cardline 35206
+  hades_screen_help
+  screen_on count 60
+  echo ""
+  echo "LibreELEC Hades $2 could not show its interface in its last starts."
+  echo "LibreELEC Hades $1 will be restored in 60 seconds. Your settings, add-ons and files stay as they are."
+  echo "To try the new version once more, press Enter."
+  echo ""
+  # (what was typed before the question is no answer)
+  while [ $n -lt 5 ] && read -r -s -t 1; do
+    n=$((n + 1))
+  done
+  read -r -s -t 60
+}
+
+# Going back to the version before. $1: the record; $2: failed (it did not live), or asked (a person asked for it). Without
+# Secure Boot a version that failed is left by itself; with it, and where the version before was withdrawn by the policy of the
+# update channel, or a person asked for it, only with the yes at the computer (hades_confirm older). Does not come back once
+# the files are written: the computer starts again. 0: the start goes on as it is
+hades_trial_back() {
+  local from=$1 why=$2 rel ver new serial mine="" yes="" log=/tmp/hades-trial.log k s
+  rel=$(hades_roll_journal RELEASE $from)
+  ver=$(hades_roll_journal VERSION $from)
+  new=$(hades_roll_journal NEW-VERSION $from)
+  serial=$(hades_roll_journal SERIAL $from)
+  hades_screen_busy 35207 34717
+  echo "Checking the copy of the previous version ($ver)..."
+  if [ -L $HADES_TRIAL_OLD ] || [ -z "$(hades_roll_journal SYSTEM $from)" ] ||
+     [ "$(hades_md5_of $HADES_TRIAL_OLD/SYSTEM)" != "$(hades_roll_journal SYSTEM $from)" ] ||
+     [ "$(hades_md5_of $HADES_TRIAL_OLD/KERNEL)" != "$(hades_roll_journal KERNEL-COPY $from)" ]; then
+    hades_trial_say "the copy of the version before ($ver) is not whole: this version stays"
+    hades_trial_forget
+    [ "$why" != asked ] || hades_update_fail other 0 "Going back to $ver: its copy on this drive is not whole, and is gone. Nothing was changed."
+    return 0
+  fi
+  # (what asks, and what reads the policy: the system of this start, or, for the kernel of before that GRUB started, its own)
+  if ! mountpoint -q /sysroot; then
+    mount -o ro,loop $HADES_TRIAL_OLD/SYSTEM /sysroot && mine=yes
+  fi
+  if [ "$why" = failed ] && ! hades_sb_installed; then
+    # (a client that does not know the question, or cannot answer it, is no yes)
+    hades_in_sysroot $log /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" check-back "${serial:-0}" && yes=policy
+    hades_trial_say "$(tail -n 1 $log 2>/dev/null | sed 's/^hades_update: //')"
+    rm -f $log
+  fi
+  if [ -z "$yes" ]; then
+    if ! hades_confirm older "$rel"; then
+      hades_trial_say "going back to $ver was not allowed at the computer: ${new:-the new version} stays"
+      if [ "$why" = asked ]; then
+        # (nor are the settings of that version put in this one)
+        [ -z "$HADES_TRIAL_SETTINGS" ] || [ -L /storage/.restore ] || rm -rf /storage/.restore
+        hades_update_fail other 0 "Going back to $ver: nobody allowed it at the computer. Nothing was changed."
+      else
+        hades_trial_once_more
+      fi
+      [ -z "$mine" ] || hades_system_umount
+      return 0
+    fi
+  elif hades_trial_again "$ver" "$new"; then
+    hades_trial_say "going back to $ver: not now, $new is tried once more, as chosen at the computer"
+    hades_trial_once_more
+    hades_screen_answered
+    [ -z "$mine" ] || hades_system_umount
+    return 0
+  fi
+  # (a copy of the settings, as before any change of version that a person asks for)
+  [ "$why" != asked ] || hades_update_backup
+  hades_update_tell "hades-trial: going back to $ver${new:+ from $new} ($why)"
+  hades_screen_busy 35203 34717
+  k=$(hades_md5_of "/flash/$IMAGE_KERNEL")
+  s=$(hades_md5_of "/flash/$IMAGE_SYSTEM")
+  HADES_ROLL_YES=yes
+  HADES_FLASH_OLD=$HADES_TRIAL_OLD
+  # (the copy of before is what the journal of an update needs: from here on a cut is put right as that of any update)
+  if ! mount -o remount,rw /flash || ! { grep -v '^TRIAL \|^NEW-KERNEL \|^NEW-SYSTEM ' $from; echo "TRIAL $why"; echo "NEW-KERNEL $k"
+         echo "NEW-SYSTEM $s"; } >"$HADES_FLASH_JOURNAL.new" || ! sync "$HADES_FLASH_JOURNAL.new" ||
+     ! hades_flash_replace "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL"; then
+    rm -f "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL"
+    mount -o remount,ro /flash
+    hades_trial_say "going back to $ver: the boot partition cannot be written"
+    [ -z "$mine" ] || hades_system_umount
+    return 0
+  fi
+  rm -f $from
+  sync
+  if hades_system_umount; then
+    hades_update_restore
+    case $? in
+      0) hades_trial_say "$ver is back in place, and starts now" ;;
+      4) hades_trial_say "going back to $ver: its kernel could not be signed, and $new stays" ;;
+      *) hades_trial_say "going back to $ver: the boot partition does not keep what is written; the next start tries again" ;;
+    esac
+  fi
+  do_reboot
+}
+
+# The new version has one start more before the question comes again
+hades_trial_once_more() {
+  if [ "$HADES_TRIAL_EARLY" = yes ]; then
+    # (this is the kernel of before, that GRUB started: the computer starts again with the new one)
+    hades_flash_open hades_trial_env xx
+    do_reboot
+  fi
+  hades_trial_count_is 2
+}
+
+# The kernel of before, that GRUB started as the new one does not get to its init: it goes back before anything of the new
+# system is looked at. A storage that cannot be mounted yet (an encrypted one) is for hades_trial, once it is open.
+HADES_TRIAL_EARLY=no
+hades_trial_early() {
+  local dev="${disk%%,*}"
+  [ $HADES_TRIAL_BACK = yes ] && [ -f $HADES_TRIAL ] && [ ! -f "$HADES_FLASH_JOURNAL" ] || return 0
+  case "$dev" in UUID=* | LABEL=* | /dev/*) ;; *) return 0 ;; esac
+  mount -o noatime "$dev" /storage 2>/dev/null || return 0
+  HADES_TRIAL_EARLY=yes
+  hades_trial_back $HADES_TRIAL failed
+  # (it could not: without the folder, GRUB starts the new kernel again)
+  hades_trial_forget
+  do_reboot
+}
+
+# (the sums that an update leaves next to KERNEL and SYSTEM: the ones of the version that came back)
+HADES_GOING_BACK=""
+hades_trial_sums() {
+  local n
+  for n in KERNEL SYSTEM; do
+    echo "$(hades_roll_journal $n $HADES_TRIAL_END)  target/$n" >/flash/$n.md5
+  done
+}
+
+# Going back is done, and this is the version before: its own boot files (GRUB and its theme, the menus), as an update puts
+# them; the count of its starts as it was; and what happened, for the settings, which say it on the screen and keep automatic updates from
+# taking the other one again. The mark goes last: a cut has all of it done again.
+hades_trial_finish() {
+  local ver new serial why
+  why=$(hades_roll_journal TRIAL $HADES_TRIAL_END)
+  ver=$(hades_roll_journal VERSION $HADES_TRIAL_END)
+  new=$(hades_roll_journal NEW-VERSION $HADES_TRIAL_END)
+  serial=$(hades_roll_journal NEW-SERIAL $HADES_TRIAL_END)
+  hades_screen_busy 35203 34717
+  HADES_GOING_BACK=yes
+  update_bootloader /sysroot
+  HADES_GOING_BACK=""
+  hades_flash_open hades_trial_sums
+  hades_trial_forget
+  hades_trial_count_is 0
+  HADES_UPDATE_RESULT="hades-update-result-1 went-back${why:+-$why} ${serial:-0}"
+  HADES_UPDATE_RESULT_LINE="$new, $ver"
+  hades_update_result_keep
+  hades_flash_open rm -f $HADES_TRIAL_END
+  hades_trial_say "$ver is back${new:+, in the place of $new}"
+  screen_off next
+}
+
+# a file, or a folder with nothing in it (the busybox of the initramfs has no rmdir)
+hades_trial_empty() {
+  local g
+  for g in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ ! -e "$g" ] || return 1
+  done
+}
+
+# The step of the start, with the storage there and before an update is looked for
+hades_trial() {
+  local n f why="" from=""
+  [ "$LIVE" != yes ] && [ "$HADES_INSTALLER" != yes ] && [ -n "$disk" ] && [ "$FLASH_NETBOOT" != yes ] &&
+    [ "$STORAGE_NETBOOT" != yes ] || return 0
+  [ ! -f "$HADES_FLASH_JOURNAL" ] || return 0
+  # (a record that a power cut left half written: the update that wrote it goes from the start)
+  [ ! -e $HADES_TRIAL.new ] || hades_flash_open rm -f $HADES_TRIAL.new
+  if [ -f $HADES_TRIAL_END ]; then
+    hades_trial_finish
+  fi
+  # what a person asked for: in the settings, or with a file on the boot partition; each is used up before anything is done
+  f=/storage/.hades-requests/back
+  if [ -e $f ] || [ -L $f ]; then
+    if [ ! -L /storage/.hades-requests ] && hades_request_file $f; then
+      case "$(head -n 1 $f 2>/dev/null)" in
+        before) why=asked ;;
+        "before with settings") why=asked HADES_TRIAL_SETTINGS=yes ;;
+      esac
+    fi
+    rm -f $f
+    sync
+    [ ! -e $f ] && [ ! -L $f ] || why=""
+  fi
+  for f in /flash/[Gg][Oo]-[Bb][Aa][Cc][Kk]*; do
+    [ -e "$f" ] || continue
+    # (a folder with something in it is somebody's, and no request)
+    hades_trial_empty "$f" && hades_flash_open rm -rf "$f"
+    if [ -e "$f" ]; then hades_trial_say "${f##*/} on the boot partition could not be removed: nothing is done"; else why=asked; fi
+  done
+  for f in $HADES_TRIAL $HADES_TRIAL_KEPT; do
+    [ -f $f ] && { from=$f; break; }
+  done
+  if [ -n "$why" ]; then
+    if [ -n "$from" ]; then
+      hades_trial_back $from asked
+    else
+      hades_trial_say "going back was asked for, and no version before is kept here"
+    fi
+  fi
+  if [ -f $HADES_TRIAL ] && [ ! -f $HADES_TRIAL_OLD/SYSTEM ]; then
+    # (a reset that emptied the storage, say: there is nothing to go back to)
+    hades_trial_forget
+  fi
+  if [ ! -f $HADES_TRIAL ]; then
+    [ ! -e $HADES_TRIAL_GRUB ] || hades_flash_open rm -rf $HADES_TRIAL_GRUB
+    if [ $HADES_TRIAL_BACK = yes ]; then
+      # (the kernel of before with nothing to go back to: the one of this version starts)
+      do_reboot
+    fi
+    [ ! -f $HADES_TRIAL_KEPT ] || hades_trial_keep
+    [ -f $HADES_TRIAL_KEPT ] || [ ! -e $HADES_TRIAL_OLD ] && [ ! -L $HADES_TRIAL_OLD ] || rm -rf $HADES_TRIAL_OLD
+    return 0
+  fi
+  if [ $HADES_TRIAL_BACK = yes ]; then
+    # (as hades_trial_early, with a storage that had to be opened first)
+    HADES_TRIAL_EARLY=yes
+    hades_trial_back $HADES_TRIAL failed
+    hades_trial_forget
+    do_reboot
+  fi
+  # the kernel got to its init: from here on the starts are counted here
+  [ ! -e $HADES_TRIAL_GRUB ] || hades_flash_open rm -rf $HADES_TRIAL_GRUB
+  n=$(hades_trial_count)
+  case "$n" in
+    0)
+      hades_flash_open hades_flash_replace $HADES_TRIAL $HADES_TRIAL_KEPT
+      hades_trial_say "this version showed its interface: its trial is over"
+      hades_trial_keep
+      return 0
+      ;;
+    3) hades_trial_back $HADES_TRIAL failed ;;
+    1 | 2) ;;
+    *)
+      # (a cut right after the update was written: what was left to do of it)
+      if [ -d $UPDATE_DIR/.tmp ]; then
+        HADES_ROLL_KEPT=yes
+        update_bootloader /sysroot
+      fi
+      hades_trial_count_is new
+      ;;
+  esac
+  # (for the system: usr/lib/libreelec/hades-trial, and the notice of a Kodi that cannot start)
+  [ ! -f $HADES_TRIAL ] || hades_roll_journal VERSION $HADES_TRIAL >/dev/.hades_trial
+}
+
+# the copy of a version that lived stays only where there is room to spare, and only with its record
+hades_trial_keep() {
+  local free
+  free=$(df /storage | awk '/[0-9]%/ { print $4 }')
+  if [ "${free:-0}" -lt $HADES_TRIAL_ROOM ] || [ -L $HADES_TRIAL_OLD ] || [ ! -f $HADES_TRIAL_OLD/SYSTEM ]; then
+    hades_trial_forget
+    hades_trial_say "the version before is not kept (there is no room to spare in the storage, or its copy is gone)"
+  fi
 }
 
 load_splash() {
@@ -2480,7 +2991,7 @@ hades_drive_confirm() {
 
 hades_drive_text() {
   local p said=""
-  echo "LibreELEC Hades cannot tell that this drive is the one this computer started before: $3."
+  echo "LibreELEC Hades cannot tell whether this drive is the one this computer started before: $3."
   for p in $1 $2; do
     case " $said " in
       *" $(hades_disk_of_part "$p") "*) ;;
@@ -2493,7 +3004,7 @@ hades_drive_text() {
   [ -n "$1" ] && echo "  Boot partition: $1 (PARTUUID $(hades_partuuid "$1"))"
   [ -n "$2" ] && echo "  Storage: $2 (PARTUUID $(hades_partuuid "$2"))"
   echo "If this is your LibreELEC Hades, allow it below. If you did not connect this drive, unplug it now. Nothing on it"
-  echo "runs before a yes."
+  echo "runs until you allow it."
 }
 
 # The drive of this start, once it is chosen (boot= and disk= name its partitions by their device, hades_find_disks):
@@ -2553,7 +3064,7 @@ hades_drive_gate() {
     hades_seal_say "the drive is not proven ($why): its start was allowed at the computer"
     return 0
   fi
-  hades_stop "nobody allowed at the computer the start of a drive that this computer cannot tell is its own ($why). If it is your LibreELEC Hades, start again and allow it when asked; if it is not, unplug it and start again"
+  hades_stop "nobody at the computer allowed the start of a drive that it does not recognize as its own ($why). If it is your LibreELEC Hades, start again and allow it when asked; if it is not, unplug it and start again"
 }
 
 hades_find_disks() {
@@ -3098,7 +3609,7 @@ hades_hard_reset() {
   [ "$type" = ext4 ] && { [ -e "/sys/class/block/${part#/dev/}/partition" ] || [ "$part" = $HADES_CRYPT_DEV ]; } || return 0
   rm -f "$m"
   hades_seal_say "a hard reset was asked for in the settings: the storage $part is made again"
-  echo "Resetting to factory defaults: the storage is made again..."
+  echo "Resetting to factory defaults: creating the storage again..."
   hades_screen_busy 34730 34731
   uuid=$(blkid "$part" 2>/dev/null | sed -n 's/.* UUID="\([^"]*\)".*/\1/p')
   label=$(blkid "$part" 2>/dev/null | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
@@ -3155,7 +3666,7 @@ hades_hard_reset() {
   else
     HADES_RESET_RESULT="reset: failed ($why)"
     echo "hades: the hard reset could not be made: $why" >/dev/kmsg 2>/dev/null
-    echo "The reset to factory defaults could not be made: $why"
+    echo "The reset to factory defaults could not be completed: $why"
   fi
   return 0
 }
@@ -3538,7 +4049,7 @@ hades_update_anchor() {
 # system (the question that the settings add-on asks on the screen as soon as it sees one, or a version chosen from a
 # channel added by hand): "hades_update.py check-update", run by the Python, the client and the keys of the system that
 # runs (hades_in_sysroot). Otherwise it is left where it is, not installed, and the system starts: the settings add-on
-# asks about it. The choice "any" (Settings > LibreELEC > Updates, "Ask before installing an update placed by hand"
+# asks about it. The choice "any" (Settings > LibreELEC > Updates, "Ask before installing a manually copied update"
 # off) installs any update, as LibreELEC does. With Secure Boot, hades_sb_proof decides, and takes only a signed one. On a
 # drive that is prepared for Secure Boot, in a computer that has it off, everything is as on one that is not: nothing asks
 # for a signature there. With every protection off (hades_off), any update is installed, signed for this computer where
@@ -3658,7 +4169,7 @@ hades_update_backup() {
     StopProgress "not made"
     tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //'
     [ "$HADES_OTHER" != yes ] || return 1
-    echo "The update goes on."
+    echo "The update continues."
   fi
   hades_update_say "$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')"
   return 0
@@ -4670,7 +5181,7 @@ check_update() {
 
   # Hades: nor is a system put in its place that could not open the storage (a release before 3.0, or another build)
   if [ -n "$HADES_CRYPT_PART" ] && [ ! -f /update$HADES_CRYPT_PROG ]; then
-    echo "The storage is encrypted, and that system cannot open it. Take the encryption off first (System > Encryption of the storage)."
+    echo "The storage is encrypted, and that system cannot open it. Remove the encryption first (System > Storage encryption)."
     hades_update_result encrypted 0 "$(basename "$UPDATE_FILENAME") cannot open an encrypted storage"
     do_cleanup
     StartProgress countdown "Normal startup in 30s... " 30 "NOW"
@@ -5269,7 +5780,7 @@ hide_other_disks_again() {
 }
 
 # Hades: the internal disks that the user keeps away while the internal disks are shown (LibreELEC settings >
-# System > Internal disks > Internal disks that are shown). Which ones is in a list in /storage that
+# System > Internal disks > Visible internal disks). Which ones is in a list in /storage that
 # /usr/lib/libreelec/internal-disk-choice keeps; the same script is in this initramfs, and tells for each NVMe
 # controller and ATA disk that the kernel has whether the list keeps it away ("plan"). Only in a start whose
 # entry does not hide the internal disks ("internal" in syslinux.cfg, "Run (internal disks read-only)" in
@@ -6099,7 +6610,8 @@ hades_unsealed_renew() {
 }
 
 # What was chosen of the protection that is not signed for this computer: what lowers it asked once more, and signed with
-# a yes; without it that part goes
+# a yes; without it that part goes. "entry off" goes without a question: the next time that somebody chooses that entry it
+# asks, and there it can be ticked again
 hades_protection_renew() {
   local t=$HADES_PROTECTION_OLD
   [ -n "$t" ] || return 0
@@ -6313,6 +6825,7 @@ hades_confirm_lang() {
 # $1: what is asked; $2: what it is about; $3: more of what the person should know (hades-confirm, --facts)
 hades_confirm() {
   local rc m bound="" total tries why wrong drawn="" log=/tmp/hades-confirm.log
+  HADES_CONFIRM_KEEP=""
   # (every protection off, chosen at this computer: nothing is asked, as in LibreELEC. A start with nothing of the
   # person's is no permission: it is not offered then, hades_clean_start)
   if hades_off && [ "$1" != clean ]; then
@@ -6345,7 +6858,7 @@ hades_confirm() {
     clear
   fi
   hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 60 --what "$1" --detail "$2" --facts "$3" \
-    --lang "$(hades_confirm_lang)" --tries $tries --locked $why$drawn >$log 2>&1
+    --lang "$(hades_confirm_lang)" --tries $tries --locked $why$drawn ${4:+--keep "$4"} >$log 2>&1
   rc=$?
   for m in $bound; do
     umount /sysroot/$m 2>/dev/null
@@ -6357,6 +6870,7 @@ hades_confirm() {
     *) wrong=$tries ;;
   esac
   if [ $rc = 0 ]; then
+    [ -n "$4" ] && grep -qx keep $log && HADES_CONFIRM_KEEP=yes
     HADES_CONFIRM_START=0
     hades_confirm_count 0 || hades_seal_say "the count of wrong codes could not be set back to 0 on the boot partition"
   else
@@ -6370,6 +6884,26 @@ hades_confirm() {
   clear
   hades_screen_answered
   return $rc
+}
+
+# The entry that shows the internal disks, chosen by hand at the boot menu: allowed at the computer. Whoever types the code
+# may tick there that it is not asked again on this drive ("entry off", in hades-protection), which the settings turn back
+hades_entry_allowed() {
+  hades_protection
+  if [ "$HADES_ENTRY" = no ]; then
+    hades_seal_say "not asked: internal; as chosen at the computer (hades-protection)"
+    return 0
+  fi
+  hades_confirm internal "" "" yes || return 1
+  [ "$HADES_CONFIRM_KEEP" = yes ] || return 0
+  HADES_ENTRY=no
+  if hades_protection_keep; then
+    hades_protection_say
+  else
+    HADES_ENTRY=yes
+    hades_seal_say "that this entry is not asked about again could not be kept on the boot partition: the next start by it asks"
+  fi
+  return 0
 }
 
 hades_request_result() {
@@ -6502,7 +7036,7 @@ hades_boot_forget() {
 # the settings, with a yes here. What was chosen is kept on the boot partition (the decision hades-systems):
 #   pc SUM           the computer that it is for, by what its firmware says of itself. In another one nothing of this is
 #                    done: this drive may be one that is taken along.
-#   default WORD     what starts when nobody chooses: "hades", "windows" or the SHA-256 of a boot entry
+#   default WORD     "ask" to wait for a choice, or the default: "hades", "windows" or the SHA-256 of a boot entry
 #   system WORD      one of the systems of the menu: "windows" or the SHA-256 of its boot entry
 #   away             that the one that starts when nobody chooses is not there was told already
 # and the menu is made from that at every start, with the systems that the firmware has then: a system other than Windows
@@ -6530,9 +7064,9 @@ hades_systems_tell() {
 # chooses: where the menu is off, and where it gets a system that nobody allowed. The menu is made after it (hades_systems).
 hades_systems_on() {
   local def words w s x st name first="" names="" new="" text="" ask="$2" facts=34702 left
-  def=$(echo "$1" | sed -n 's/^on default=\(hades\|windows\|[0-9a-f]\{64\}\) systems=[0-9a-z,]*$/\1/p')
+  def=$(echo "$1" | sed -n 's/^on default=\(hades\|ask\|windows\|[0-9a-f]\{64\}\) systems=[0-9a-z,]*$/\1/p')
   words=$(echo "$1" | sed -n 's/^on default=[0-9a-z]* systems=\([0-9a-z,]*\)$/\1/p' | tr ',' ' ')
-  case " hades $words " in *" $def "*) ;; *) def="" ;; esac
+  case " hades ask $words " in *" $def "*) ;; *) def="" ;; esac
   if [ -z "$def" ] || [ -z "$words" ]; then
     hades_request_result "systems: not a request (taken as nothing)"
     return 0
@@ -6567,7 +7101,9 @@ system $w"
     fi
   done
   [ -n "$text" ] || return 0
-  if [ -n "$first" ]; then
+  if [ "$def" = ask ]; then
+    facts=35202
+  elif [ -n "$first" ]; then
     facts=34701
     names="$first${names:+, $names}"
   fi
@@ -6679,8 +7215,8 @@ hades_systems() {
   done <<LIST
 $(echo "$st" | sed -n 's/^other=//p')
 LIST
-  if [ "$def" = hades ]; then
-    start=hades
+  if [ "$def" = hades ] || [ "$def" = ask ]; then
+    start=$def
   else
     here=$(echo "$kept" | grep -x away)
     if [ -z "$start" ] && [ "$def" != windows ] && ! echo "$allowed" | grep -q "^$def "; then
@@ -6707,7 +7243,7 @@ away"
     if ! grep -qx "# hades-mark: $mark" $cfg 2>/dev/null || ! grep -q '^# hades-systems-begin' $grub 2>/dev/null ||
        [ "$(stat -t $HADES_SYSTEMS_DIR/tries 2>/dev/null | awk '{ print $2 }')" != 1024 ]; then
       if out=$(hades_flash_open hades_system /usr/bin/python3 -I $HADES_SYSTEMS_TOOL "$@" --mark "$mark" 2>&1); then
-        hades_seal_say "the menu of the systems of this computer was written (by itself: $start)"
+        hades_seal_say "the menu of the systems of this computer was written (default: $start)"
       else
         there=$(echo "$out" | sed -n 's/^error=//p' | head -n 1)
         there=${there:-$(echo "$out" | tail -n 1)}
@@ -6865,7 +7401,7 @@ hades_menu_dma() {
 # next start. The seal is written first: a cut before the rest leaves "level none" in force where it was, or more
 # protection than was asked for.
 hades_protect_request() {
-  local f=$HADES_REQ/protect line="" w seal="" notices="" ask="" dma="" facts="" now_dma bad=""
+  local f=$HADES_REQ/protect line="" w seal="" notices="" ask="" entry="" dma="" facts="" now_dma bad=""
   hades_request_file "$f" && line=$(head -n 1 "$f" 2>/dev/null)
   for w in $line; do
     case "$w" in
@@ -6873,6 +7409,7 @@ hades_protect_request() {
       seal=on | seal=off) seal=${w#*=} ;;
       notices=on | notices=off) notices=${w#*=} ;;
       ask=on | ask=off) ask=${w#*=} ;;
+      entry=on | entry=off) entry=${w#*=} ;;
       dma=on | dma=off) dma=${w#*=} ;;
       *) bad=yes ;;
     esac
@@ -6892,6 +7429,7 @@ hades_protect_request() {
     [ "$seal" = off ] && [ "$HADES_UNSEALED_IS" != yes ] && facts=31600
     [ "$notices" = off ] && [ "$HADES_NOTICES" = yes ] && facts="${facts:+$facts,}34639"
     [ "$ask" = off ] && [ "$HADES_ASK" = yes ] && facts="${facts:+$facts,}34641"
+    [ "$entry" = off ] && [ "$HADES_ENTRY" != no ] && facts="${facts:+$facts,}35242"
     [ "$dma" = off ] && [ "$now_dma" = on ] && facts="${facts:+$facts,}34643"
   fi
   if [ -n "$facts" ]; then
@@ -6903,7 +7441,7 @@ hades_protect_request() {
     fi
   fi
   if [ "$seal" = none ]; then
-    HADES_LEVEL=none HADES_NOTICES=no HADES_ASK=no
+    HADES_LEVEL=none HADES_NOTICES=no HADES_ASK=no HADES_ENTRY=no
     if hades_protection_keep; then
       HADES_PROTECTION_OLD="" HADES_UNSEALED_IS=yes HADES_UNSEALED_OLD=""
       # (it says less than the one above, which stays alone)
@@ -6922,9 +7460,12 @@ hades_protect_request() {
     esac
     # (one that is on while every protection is off is as if it were chosen now)
     [ "$ask" != on ] || [ "$HADES_ASK" = yes ] || HADES_ASK_NEW=yes
+    # (with every protection off nobody chose anything for the entry with the internal disks: it asks again)
+    [ "$HADES_LEVEL" != none ] || HADES_ENTRY=yes
     HADES_LEVEL=""
     case "$notices" in on) HADES_NOTICES=yes ;; off) HADES_NOTICES=no ;; esac
     case "$ask" in on) HADES_ASK=yes ;; off) HADES_ASK=no ;; esac
+    case "$entry" in on) HADES_ENTRY=yes ;; off) HADES_ENTRY=no ;; esac
     if hades_protection_keep; then
       HADES_PROTECTION_OLD=""
     else
@@ -6948,13 +7489,14 @@ hades_protect_request() {
 
 # What is in force of what was chosen, for the settings (/dev/.hades_protection)
 hades_protection_say() {
-  local seal=on level=parts notices=off ask=off
+  local seal=on level=parts notices=off ask=off entry=off
   hades_protection
   hades_unsealed_always && seal=off
   hades_off && level=none
   [ "$HADES_NOTICES" = yes ] && notices=on
   [ "$HADES_ASK" = yes ] && ask=on
-  echo "level=$level seal=$seal notices=$notices ask=$ask" >/dev/.hades_protection
+  [ "$HADES_ENTRY" != no ] && entry=on
+  echo "level=$level seal=$seal notices=$notices ask=$ask entry=$entry" >/dev/.hades_protection
 }
 
 # What of the storage starts by itself, and is new or changed since the last start (hades-autorun of the system that
@@ -7060,7 +7602,7 @@ hades_autorun() {
   hades_decision_keep hades-autorun <$d/list
   if [ -s $d/new ]; then
     { echo "$said"; cat $d/new; } >/dev/.hades_autorun
-    hades_seal_say "new or changed since the last start, and it starts by itself: $said; in the settings, Things that start by themselves"
+    hades_seal_say "new or changed since the last start, and it starts by itself: $said; in the settings, System > Seal > Startup items"
   fi
   rm -rf $d
 }
@@ -7076,6 +7618,18 @@ hades_autorun() {
 # before the start is changed: where that cannot be done, this start is as always, and no start after it is a clean one.
 HADES_STORE=/sysroot/storage
 HADES_CLEAN=""
+
+# a start that shows no interface on purpose, and is not counted: the console, a reset, a restore
+# (libreelec-target-generator)
+hades_start_shows_none() {
+  local f
+  case " $(cat /proc/cmdline) " in *" textmode "* | *" systemd.unit="*) return 0 ;; esac
+  for f in $HADES_STORE/.cache/reset_hard $HADES_STORE/.cache/reset_soft $HADES_STORE/.restore/*.tar $HADES_STORE/.restore/*.tar.*; do
+    [ ! -f "$f" ] || return 0
+  done
+  return 1
+}
+
 hades_clean_start() {
   local d=$HADES_REQ f n why="" lang from to
   [ "$LIVE" != yes ] || return 0
@@ -7107,6 +7661,8 @@ hades_clean_start() {
      [ ! -L $HADES_STORE/.config/system.d/kodi.service ]; then
     n=$(dd if="$f" bs=8 count=1 2>/dev/null)
     case "$n" in
+      # (new: the first start after an update: hades_trial_open)
+      new) n=1 ;;
       0 | 1 | 2) n=$((n + 1)) ;;
       3)
         # (a "no", or nobody there: not asked again until the interface has come up)
@@ -7117,7 +7673,7 @@ hades_clean_start() {
         ;;
       *) n="" ;;
     esac
-    if [ -n "$n" ]; then
+    if [ -n "$n" ] && { [ -n "$why" ] || ! hades_start_shows_none; }; then
       rm -f "$f.new"
       { echo "$n" >"$f.new"; } 2>/dev/null && mv -f "$f.new" "$f"
     fi
@@ -7159,7 +7715,7 @@ hades_clean_start() {
   hades_seal_say "a clean start ($why): nothing of the storage of the drive runs, and it is in the folder your-storage"
   if ! hades_screen_card info 34763 34764; then
     echo
-    echo "Clean start: nothing of yours is running. The next start is as always."
+    echo "Clean start: running without your add-ons and settings. The next start is as usual."
     echo
   fi
 }
@@ -7719,7 +8275,7 @@ hades_seal_prepare() {
       hades_confirm line "$HADES_LINE_WORDS" ||
         hades_stop "the kernel line of this start is in none of the boot menus, and it was not allowed at the computer"
     elif [ "$HADES_ENTRY_HIDES" = no ] && [ "$HADES_LINE_DEFAULT" != yes ]; then
-      hades_confirm internal ||
+      hades_entry_allowed ||
         hades_stop "the entry that shows the internal disks, chosen at the boot menu, was not allowed at the computer"
     fi
     # BootNext: the entry of this start, the one of Windows and those of other systems that a person allowed here, as
@@ -7934,6 +8490,12 @@ for arg in $(cat /proc/cmdline); do
     ip=*)
       KERNEL_IPCONFIG="yes"
       ;;
+    hades_before)
+      # Hades: GRUB started the kernel of the version before, as the new one never got to its init (hades_trial_grub):
+      # BOOT_IMAGE names that copy, and the kernel of the boot partition is where it always is
+      HADES_TRIAL_BACK=yes
+      IMAGE_KERNEL="@KERNEL_NAME@"
+      ;;
   esac
 done
 
@@ -7961,6 +8523,7 @@ for BOOT_STEP in \
     check_disks \
     mount_flash \
     hades_update_recover \
+    hades_trial_early \
     cleanup_flash \
     update_bootmenu \
     load_splash \
@@ -7977,6 +8540,7 @@ for BOOT_STEP in \
     hide_chosen_disks \
     hide_from_usb \
     hades_update_anchor \
+    hades_trial \
     check_update \
     hades_update_result_keep \
     hades_screen_end \

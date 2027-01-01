@@ -329,7 +329,7 @@ try:
     for name in os.listdir(marks):
         os.remove(os.path.join(marks, name))
 
-    # ---- the lists of System > Internal disks > Internal partitions that are shown
+    # ---- the lists of System > Internal disks > Visible internal partitions
     LIST = ['start shows', 'list ok', 'others hidden',
             'here shown id=yes wwn= serial=S1 part=P1 dev=sda1 size=1000000000000 type=ntfs label=Data model=M '
             'short=SER1 number=1 write=yes',

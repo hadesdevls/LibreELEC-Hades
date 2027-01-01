@@ -1,0 +1,93 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+
+# Hades: the system that runs, and the count of the starts whose interface did not come up. The init counts each start
+# before anything runs (/storage/.hades-starts, hades_clean_start), and the settings set the count to 0 once the
+# interface has been there for half a minute. After an update the count starts at "new", and /dev/.hades_trial has the
+# name of the version before, which the init puts back after three such starts in a row (hades_trial in the init of
+# busybox says how, and why). An init that updates to a system looks for this file in it: a system without it knows
+# nothing of a trial, and gets none.
+#
+#   hades-trial nodisplay   no display is connected, so that no interface can come up: this start is no failure, whatever
+#                           comes of it. Said once in a start (kodi-display-notice).
+#   hades-trial failed      Kodi stopped three times in a row (kodi-failed-notice). In a version on trial that is worth
+#                           two starts, and the computer starts again by itself (hades-trial-restart.service, once the
+#                           diagnostics of this start are saved): so a version whose Kodi always stops is gone after two
+#                           starts, with nobody there. 0: it is so; 1: this version is not on trial, or no display is
+#                           connected, and Kodi goes on being tried
+#   hades-trial restart     that restart: into this system, also where another one is first in the order of the firmware
+#                           (hades-bootnext, for one start)
+
+STARTS=/storage/.hades-starts
+TRIAL=/dev/.hades_trial
+ABSENT=/run/hades-trial.nodisplay
+DRM=/sys/class/drm
+KMSG=/dev/kmsg
+
+say() {
+  echo "hades-trial: $1"
+  { echo "hades-trial: $1" >${KMSG}; } 2>/dev/null
+}
+
+count() {
+  local n=""
+  [ -f ${STARTS} ] && [ ! -L ${STARTS} ] && read -r n <${STARTS}
+  case "${n}" in 1 | 2 | 3) echo "${n}" ;; esac
+}
+
+count_is() {
+  rm -rf ${STARTS}.new
+  { echo "$1" >${STARTS}.new; } 2>/dev/null && sync ${STARTS}.new && mv -f ${STARTS}.new ${STARTS} && sync ${STARTS%/*}
+}
+
+connected() {
+  local status word
+  for status in ${DRM}/card*-*/status; do
+    [ -r "${status}" ] && read -r word <"${status}" && [ "${word}" = connected ] && return 0
+  done
+  return 1
+}
+
+# this start is taken back from the count
+not_counted() {
+  local n
+  [ ! -f ${ABSENT} ] || return 0
+  : >${ABSENT}
+  n=$(count)
+  case "${n}" in
+    1) if [ -f ${TRIAL} ]; then n=new; else n=0; fi ;;
+    2 | 3) n=$((n - 1)) ;;
+    *) return 0 ;;
+  esac
+  count_is ${n} && say "no display is connected: this start is not counted as one whose interface did not come up"
+}
+
+case "$1" in
+  nodisplay)
+    connected || not_counted
+    ;;
+  failed)
+    [ -f ${TRIAL} ] || exit 1
+    if ! connected; then
+      not_counted
+      exit 1
+    fi
+    # (counted by the init already, and once more here)
+    n=$(count)
+    case "${n}" in 1 | 2) n=$((n + 1)) ;; 3) ;; *) exit 1 ;; esac
+    count_is ${n} || exit 1
+    say "Kodi keeps stopping in a version on trial: the computer starts again, and $(cat ${TRIAL} 2>/dev/null) is on its way back (${n} of 3)"
+    exit 0
+    ;;
+  restart)
+    /bin/sh /usr/lib/libreelec/hades-bootnext again >/dev/null 2>&1
+    systemctl --no-block reboot
+    ;;
+  *)
+    echo "usage: hades-trial nodisplay | failed | restart"
+    exit 2
+    ;;
+esac
+exit 0

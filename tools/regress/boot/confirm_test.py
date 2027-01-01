@@ -84,9 +84,9 @@ DEV = {
 }
 # (the names of settings that a question of 3.0 says, and what the settings say too, are in every language of the settings;
 # the rest, only in those of the screen)
-NAMES = [31600, 34639, 34641, 34643, 34691]
+NAMES = [31600, 34639, 34641, 34643, 34691, 35242]
 IDS = (list(range(31660, 31675)) + list(range(31770, 31780)) + [31840, 31914, 34600] + NAMES +
-       [34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681, 34700, 34701, 34702])
+       [34633, 34634, 34662, 34664, 34672, 34677, 34678, 34679, 34680, 34681, 34700, 34701, 34702, 35202, 35241, 35244])
 # (of them, those that nothing else shows: neither the settings nor the screens that are drawn)
 SCREEN_ONLY = {31660, 31674}
 # (the texts of the settings that send a person to that screen)
@@ -269,7 +269,7 @@ class Run:
     drawn"""
 
     def __init__(self, mod, names, play, tries=3, what='once', detail='', lang='en_gb', locked='start', held=None,
-                 draw=None, folder=LANGUAGES, vt=None, facts=''):
+                 draw=None, folder=LANGUAGES, vt=None, facts='', keep=''):
         self.codes = []
         real = draw or mod.new_code
 
@@ -282,7 +282,7 @@ class Run:
         dev = Devices(mod, clock, names, held or {})
         dev.play = play(self.codes)
         args = mod.arguments(['60', '--what', what, '--detail', detail, '--lang', lang, '--tries', str(tries),
-                              '--locked', locked, '--facts', facts])
+                              '--locked', locked, '--facts', facts, '--keep', keep])
         console, out, std = (VTConsole(vt) if vt else io.StringIO()), io.StringIO(), io.StringIO()
         self.console_writes = console.writes if vt else None
         kw = {'font': mod.Font(console, vt.ioctl, vt.sleep)} if vt else {}
@@ -428,17 +428,19 @@ def font_checks(mod, say):
                 detail = ('L' * 89 + '.img.gz (8589934592 bytes) SHA-256 ' + 'abcd' * 16
                           if what == 'other' else 'W' * 40 + ' (' + 'W' * 58 + ') Boot0001' if what == 'boot' else
                           'LibreELEC-Hades-2.0')
-                facts = {'protect': [31600, 34639, 34641, 34643], 'other': [34677], 'othersb': [34679, 34681],
+                facts = {'protect': [31600, 34639, 34641, 35242, 34643], 'other': [34677], 'othersb': [34679, 34681],
                          'systems': [34701]}.get(what, [])
                 if what in ('autorun', 'line', 'systems'):
                     detail = 'w ' * 150
                 s = mod.Screen(io.StringIO(), t, what, detail, locked, facts)
                 tall = 0
-                for tries, first in ((3, False), (0, True)):
+                for tries in 3, 0:
                     s.console = io.StringIO()
-                    s.show(mod.Question(tries), first, 60)
+                    q = mod.Question(tries, offers=what == 'internal')
+                    q.wrong = 1  # (one taken, of more than are left)
+                    s.show(q, 60)
                     tall = max(tall, s.console.getvalue().count('\n') + 1)
-                worst[(lang, what, locked)] = (s.rows(60), tall)
+                worst[(lang, what, locked)] = (s.rows(60, q), tall)
                 # (Secure Boot, and with it othersb, needs UEFI, and so does the menu of the systems: screens of 37 rows or more)
                 if what not in ('othersb', 'systems') and tall - 25 > 1 + s.para(t(31660)).count('\n'):
                     low.append((lang, what, locked, tall))
@@ -513,6 +515,35 @@ def checks(mod, say):
     say(mod.Texts('en_gb', LANGUAGES)(31669, 2) in flat(r.console),
         'a wrong code: the screen says so, with the attempts left')
     no_arrows(r, 'a wrong code')
+    # (3.1) the box "do not ask again"
+    box, on = '[ ] ' + tx(35241), '[x] ' + tx(35241)
+    for name, submit in (('keyboard', ENTER), ('remote', OK)):
+        r = Run(mod, [name, 'button'], play_of(idle(8), lambda c, n=name: typing(n, c[-1], None), press(name, RIGHT), idle(2),
+                                             press(name, submit)), what='internal', keep='yes')
+        say(r.status == 0 and r.out.splitlines()[:2] == ['wrong 0', 'keep'] and r.last.endswith(', and not to be asked again on this drive'),
+            f'the box: the code on {name}, the right arrow, OK: allowed, and kept: {r.out!r}')
+        say(box in flat(r.console) and on in flat(r.console) and tx(35244) in flat(r.console) and tx(31669, 'en_gb') not in flat(r.console) and 'Attempts left' not in r.console,
+            '... the box is shown, and its tick, with nothing of a wrong code')
+        no_arrows(r, 'the box')
+    for keys, how in (([], 'the code alone'), ([RIGHT, LEFT], 'ticked and taken off'), ([UP, DOWN, LEFT], 'other arrows')):
+        r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', c[-1], None),
+                                                   *(press('keyboard', k) for k in keys), press('keyboard', ENTER)), what='internal', keep='yes')
+        say(r.status == 0 and 'keep' not in r.out and 'asked again' not in r.out, f'the box, {how}: allowed this time only: {r.out!r}')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', c[-1], None), press('keyboard', RIGHT),
+                                               press('keyboard', ENTER)), what='internal')
+    say(r.status == 0 and 'keep' not in r.out and tx(35241) not in flat(r.console), 'a question that keeps nothing has no box')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', other(c[-1]), None), press('keyboard', RIGHT),
+                                               idle(2), press('button', POWER)), what='internal', keep='yes')
+    say(r.status == 0 and 'keep' not in r.out and on in flat(r.console),
+        'a device that types ticks the box, and somebody presses the power button: allowed this time only')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', other(c[-1]), None), press('keyboard', RIGHT),
+                                               press('keyboard', ENTER), idle(4), lambda c: typing('keyboard', c[-1])), what='internal', keep='yes')
+    say(r.status == 0 and r.wrong == ['1'] and 'keep' not in r.out, 'a wrong code takes the tick off')
+    r = Run(mod, ['keyboard', 'button'], play_of(idle(8), lambda c: typing('keyboard', c[-1], None), press('keyboard', RIGHT),
+                                               press('keyboard', ESC), idle(2), lambda c: typing('keyboard', c[-1])), what='internal', keep='yes')
+    say(r.status == 0 and 'keep' not in r.out and flat(r.console).count(box) == 2, '... and so does the key that clears')
+    r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8) + press('button', POWER)), what='internal', keep='yes', tries=0)
+    say(r.status == 0 and tx(35241) not in flat(r.console), 'only the power button is left: no box')
     three = [lambda c: typing('keyboard', other(c[-1])), idle(4)] * 3
     r = Run(mod, ['keyboard', 'button'], play_of(idle(8), *three, lambda c: typing('keyboard', C1), idle(4),
                                                press('button', POWER)), draw=fixed(C1, C2, C3))
@@ -605,7 +636,7 @@ def checks(mod, say):
     say(all(f'    - {tx(n)}' in lines for n in facts[:3]) and tx(34643) not in r.console,
         'the protection: each part that is turned off on a line of its own, and none that is not')
     for what, some in (('other', [34677]), ('othersb', [34679, 34681]), ('othersb', [34680]),
-                       ('systems', [34701]), ('systems', [34702])):
+                       ('systems', [34701]), ('systems', [34702]), ('systems', [35202])):
         r = Run(mod, ['button'], lambda c: iter(idle(8)), what=what, detail='A-1.0.img.gz', facts=','.join(map(str, some)))
         f = flat(r.console)
         say(all(tx(n) in f for n in some) and f.index(tx(some[0])) < f.index('press the power button'),
@@ -787,7 +818,7 @@ def strings_and_init(say):
     say(names == set(mod.WHAT), f'the init asks what the program knows, each of it: {sorted(names)}')
     say(not re.search(r'hades_confirm "[A-Za-z ]', init), 'the init asks no sentence of its own')
     say(re.search(r'hades-confirm 60 --what "\$1" --detail "\$2" --facts "\$3" \\\n\s+--lang "\$\(hades_confirm_lang\)" '
-                  r'--tries \$tries --locked \$why\$drawn >\$log 2>&1', init) is not None,
+                  r'--tries \$tries --locked \$why\$drawn \$\{4:\+--keep "\$4"\} >\$log 2>&1', init) is not None,
         'the init asks for 60 seconds, with what, the release, the language and the attempts')
     # (what the settings tell a person to do there is what the screen asks, #31667: the power button, or the code and
     # then OK or Enter, which the code needs, within the seconds of the init)
@@ -822,8 +853,8 @@ MUTANTS = {
     'P5 no end to the attempts': ('            self.left -= 1\n', '            self.left -= 0\n'),
     'P6 no power button once no attempt is left': ('                if power:\n',
                                                    '                if power and q.code is not None:\n'),
-    'P7 the code on the standard output': ("            out += '      ' + grouped(q.code) + '\\n\\n'\n",
-                                           "            out += '      ' + grouped(q.code) + '\\n\\n'\n"
+    'P7 the code on the standard output': ("            out += '      ' + grouped(q.code) + '\\n\\n' + self.box(q)\n",
+                                           "            out += '      ' + grouped(q.code) + '\\n\\n' + self.box(q)\n"
                                            "            print(''.join(q.code))\n"),
     'P8 a short code': ('CODE_LENGTH = 12\n', 'CODE_LENGTH = 6\n'),
     'P9 a fixed code': ('    return [secrets.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n',
@@ -835,7 +866,16 @@ MUTANTS = {
     'P13 the name of a release as it came': ("    return ''.join(c for c in text if c.isprintable())[:most]\n",
                                              '    return text[:most]\n'),
     'P14 the wrong codes not said to the init': ("    out.write('wrong %d\\n' % q.wrong)\n", "    out.write('wrong 0\\n')\n"),
-    'P15 the attempts of --tries not taken': ("    q = Question(args['tries'], draw)\n", '    q = Question(TRIES, draw)\n'),
+    'P15 the attempts of --tries not taken': ("    q = Question(args['tries'], draw, args['keep'] == 'yes')\n",
+                                               "    q = Question(TRIES, draw, args['keep'] == 'yes')\n"),
+    'K1 the box ticked before the code is': ('            if len(self.typed) < len(self.code):\n                self.typed.append(ARROWS[code])\n            elif self.offers',
+                                             '            if len(self.typed) < len(self.code):\n                self.typed.append(ARROWS[code])\n            if self.offers'),
+    'K2 the tick of a device kept by the power button': ("                    status, said = 0, 'allowed with the power button of the computer (%s)' % os.path.basename(p)\n",
+                                                         "                    status, said, kept = 0, 'allowed with the power button of the computer (%s)' % os.path.basename(p), q.kept\n"),
+    'K3 a wrong code leaves the tick': ('            self.typed, self.kept = [], False\n            self.code =', '            self.typed = []\n            self.code ='),
+    'K4 a box in every question': ("draw, args['keep'] == 'yes')\n", 'draw, True)\n'),
+    'K5 the box of a tick that is not drawn again': ('                self.kept = not self.kept\n                self.changed = True\n', '                self.kept = not self.kept\n'),
+    'K6 the left arrow ticks too': (' and self.kept != (code == TICK):\n', ':\n'),
     'P16 any folder of languages': ("        if lang != 'en_gb' and re.fullmatch(r'[a-z]{2,3}_[a-z]{2}', lang or ''):\n",
                                     "        if lang != 'en_gb':\n"),
     'P17 a random that is not for secrets': ('    return [secrets.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n',
