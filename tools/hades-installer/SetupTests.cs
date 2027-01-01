@@ -56,12 +56,14 @@ namespace Hades.Installer
             bool codes = true, names = true;
             for (int i = 0; i < Setup.Languages.GetLength(0); ++i)
             {
-                codes &= System.Text.RegularExpressions.Regex.IsMatch(Setup.Languages[i, 0], @"\A[a-z]{2}_[a-z]{2}\z");
+                codes &= System.Text.RegularExpressions.Regex.IsMatch(Setup.Languages[i, 0], @"\A[a-z]{2,3}(_[a-z]{2})?(@latin)?\z");
                 names &= Setup.Languages[i, 1].Length > 1;
             }
-            Check("30 languages, each with a code and its own name", Setup.Languages.GetLength(0) == 30 && codes && names);
+            Check("64 languages, each with a code and its own name", Setup.Languages.GetLength(0) == 64 && codes && names);
             var of = new[] { "en,en-US,US:en_gb", "en,sv-SE,SE:sv_se", "en,nb-NO,NO:nb_no", "en,de-DE,DE:en_gb", "en,th-TH,TH:en_gb", "es,es-ES,ES:es_es", "es,es-MX,MX:es_mx",
-                             "es,es-UY,UY:es_ar", "de,de-AT,AT:de_de", "zh_tw,zh-TW,TW:zh_tw", "pt_br,pt-BR,BR:pt_br", "ja,ja-JP,JP:ja_jp", "ko,ko-KR,KR:ko_kr", "tr,tr-TR,TR:tr_tr" };
+                             "es,es-UY,UY:es_ar", "de,de-AT,AT:de_de", "zh_tw,zh-TW,TW:zh_tw", "pt_br,pt-BR,BR:pt_br", "ja,ja-JP,JP:ja_jp", "ko,ko-KR,KR:ko_kr", "tr,tr-TR,TR:tr_tr",
+                             "fr,fr-FR,FR:fr_fr", "fr,fr-CA,CA:fr_ca", "ar,ar-EG,EG:ar_sa", "he,he-IL,IL:he_il", "fa,fa-IR,IR:fa_ir", "fa,prs-AF,AF:fa_af", "en,ar-EG,EG:en_gb",
+                             "en,sr-Latn-RS,RS:sr_rs@latin", "en,sr-Cyrl-RS,RS:sr_rs", "en,eo,US:eo", "en,mi-NZ,NZ:mi", "en,ast-ES,ES:ast_es", "en,el-GR,GR:el_gr" };
             string wrong = "";
             foreach (string s in of)
             {

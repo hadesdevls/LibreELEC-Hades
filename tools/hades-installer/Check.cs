@@ -148,7 +148,9 @@ namespace Hades.Installer
                 return;
             }
             List<DirEnt> root = SbDir.List(fat.Root);
-            bool cut = SbDir.Find(root, ".hades-update-journal") != null; // (init: HADES_FLASH_JOURNAL)
+            // (init: HADES_FLASH_JOURNAL, and HADES_TRIAL_END: it went back to the version before, and the first start of that one finishes it)
+            byte[] back = Small(fat, SbDir.Find(root, ".hades-trial-end"));
+            bool cut = back != null || SbDir.Find(root, ".hades-update-journal") != null;
             var missing = new List<string>();
             foreach (string name in new[] { "syslinux.cfg", "ldlinux.sys", "KERNEL", "SYSTEM" }) if (Chain(fat, SbDir.Find(root, name)) == null) missing.Add(name);
             List<DirEnt> boot = Folder(fat, Folder(fat, root, "EFI"), "BOOT");
@@ -165,7 +167,7 @@ namespace Hades.Installer
                        : !named ? L.T("The boot menus name the storage of another drive.")
                        : tables ? L.T("The partition table, the boot menus and everything that starts Hades are in place.")
                        : L.T("Everything that starts Hades is in place. Of the two copies of the partition table, one is not whole.");
-            LookFiles(fat, pace.Around(part), root, cut);
+            LookFiles(fat, pace.Around(part), root, cut, back == null ? null : Encoding.ASCII.GetString(back));
             pace.Sample(part, 0, system.Size);
             Speed.Text = pace.Said(stick, true);
             if (Speed.Text.Length == 0) Speed.Text = L.T("It was not read.");
@@ -211,7 +213,7 @@ namespace Hades.Installer
             return chain == null || chain.Count != need ? null : chain;
         }
 
-        static List<DirEnt> Folder(Fat16 fat, List<DirEnt> of, string name)
+        internal static List<DirEnt> Folder(Fat16 fat, List<DirEnt> of, string name)
         {
             DirEnt e = SbDir.Find(of, name);
             List<int> chain = e == null || !e.Folder ? null : fat.Chain(e.First, 64);
@@ -219,6 +221,9 @@ namespace Hades.Installer
             if (chain != null) foreach (int c in chain) all.AddRange(fat.Cluster(c));
             return SbDir.List(all.ToArray());
         }
+
+        // A small file, whole; null: there is none, or it is not whole or not small
+        internal static byte[] Small(Fat16 fat, DirEnt e) { return Chain(fat, e) == null || e.Size > 4096 ? null : Bytes(fat, e); }
 
         // A file that Chain takes, of at most the size of a kernel
         static byte[] Bytes(Fat16 fat, DirEnt e)
@@ -244,7 +249,8 @@ namespace Hades.Installer
         }
 
         // KERNEL and SYSTEM, read whole
-        void LookFiles(Fat16 fat, Stream part, List<DirEnt> root, bool cut)
+        // back: what the record of going back says, whose sums are those of KERNEL and SYSTEM until their .md5 are put right; null: there is none
+        void LookFiles(Fat16 fat, Stream part, List<DirEnt> root, bool cut, string back)
         {
             byte[] cert = null;
             DirEnt certFile = SbDir.Find(root, SbDisk.CertName);
@@ -278,7 +284,7 @@ namespace Hades.Installer
                     continue;
                 }
                 DirEnt sum = SbDir.Find(root, name + ".md5");
-                string said = Chain(fat, sum) != null && sum.Size <= 4096 ? Sum(Bytes(fat, sum)) : null, told = image == null ? null : name == "KERNEL" ? image.Kernel : image.System;
+                string said = back != null ? GoBack.Line(back, name, "[0-9a-f]{32}") : Chain(fat, sum) != null && sum.Size <= 4096 ? Sum(Bytes(fat, sum)) : null, told = image == null ? null : name == "KERNEL" ? image.Kernel : image.System;
                 same &= told == got;
                 if (said == null) own = false;
                 if (said != null && said != got && told != got) wrong.Add(name);
@@ -287,10 +293,11 @@ namespace Hades.Installer
             try { version = VersionOf(fat, root); }
             catch (Exception e) { Log.Line("check: the version: " + e.Message); }
             // (an update that was cut in between leaves its journal, and Hades finishes it or goes back by itself)
-            Files.Broken = unread.Count > 0 || (wrong.Count > 0 && !cut);
+            Files.Broken = unread.Count > 0 || wrong.Count > 0 && (!cut || back != null);
             Files.Text = unread.Count > 0
                     ? L.Sentences(L.F("The drive could not give all of {0}.", L.List(unread.ToArray())), L.T("The repair writes it again. If it happens again, use another drive."))
-                : cut ? L.T("An update was cut short: Hades finishes it, or goes back to the one before, when it starts.")
+                : back != null && wrong.Count == 0 ? L.F("Hades went back to {0}, and finishes it when it starts.", GoBack.Line(back, "VERSION", "[ -~]{1,64}") ?? L.T("the previous version"))
+                : cut && back == null ? L.T("An update was cut short: Hades finishes it, or goes back to the previous one, when it starts.")
                 : wrong.Count > 0 ? L.F("Not as it was written: {0}.", L.List(wrong.ToArray()))
                 : L.Sentences(version != null ? L.F("LibreELEC Hades {0}.", version) : L.T("The drive does not say which version it has."),
                   same ? image.Signed ? L.F("Read whole, and the same as that of {0}, which Hades signed.", image.Name) : L.F("Read whole, and the same as that of {0}.", image.Name)

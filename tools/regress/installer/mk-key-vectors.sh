@@ -7,8 +7,8 @@
 #   Codes      what the encoder of Kodi gives for the texts of qr_texts (phone_key_test.py), compiled here from its header
 #   Boot*      two small FAT16 partitions made with mkfs.fat and mcopy: one with nothing of a code, whose root folder has room for
 #              one entry more in its first sector, and one with files called hades-key.txt and hades-key.txt.txt made by hand
-#   Storage*   two small ext4 made with mke2fs: one with the name of the system (.cache/hostname), one that has not started yet
-#              and has it in what was left ready
+#   Storage*   three small ext4 made with mke2fs: one with the name of the system (.cache/hostname), one that has not started yet
+#              and has it in what was left ready, and one that keeps the version before its last update (.hades-before)
 #   Steps      what the installer for Linux of this tree writes on those partitions, step by step (steps_said of
 #              phone_key_test.py): the installer for Windows has to write the same
 # The programs of FAT come from the toolchain of the build tree of REGRESS_LE_BUILD. Nothing in it is a secret: the codes are made up.
@@ -79,7 +79,10 @@ mkdir -p "$W/a/.cache" "$W/b/.hades-setup"
 echo 'salon-tv.casa' >"$W/a/.cache/hostname"
 touch "$W/b/.please_resize_me"
 printf 'language=es_es\nname=cine\n' >"$W/b/.hades-setup/answers"
-find "$W/a" "$W/b" -exec touch -h -d @1765843200 {} +
+mkdir -p "$W/c/.hades-before"
+echo 'the kernel of before' >"$W/c/.hades-before/KERNEL"
+echo 'the system of before' >"$W/c/.hades-before/SYSTEM"
+find "$W/a" "$W/b" "$W/c" -exec touch -h -d @1765843200 {} +
 storage() {
   truncate -s 1M "$W/$1.img"
   mke2fs -F -q -t ext4 -b 1024 -N 64 -O ^orphan_file,^has_journal -m 0 -U "$2" -E "hash_seed=$2,root_owner=0:0" -d "$W/$1" "$W/$1.img" >&2
@@ -87,6 +90,7 @@ storage() {
 }
 storage a 5e1f0a3c-7d42-4b8e-9a61-2c3d4e5f6a7c
 storage b 6f2a1b4d-8e53-4c9f-ab72-3d4e5f6a7b8d
+storage c 7a3b2c5e-9f64-4d0a-bc83-4e5f6a7b8c9d
 
 packed() { gzip -9n <"$1" | base64 -w0; }
 {
@@ -104,6 +108,7 @@ packed() { gzip -9n <"$1" | base64 -w0; }
   echo "        public const string BootUsed = \"$(packed "$W/used")\";"
   echo "        public const string Storage = \"$(packed "$W/a.img")\";"
   echo "        public const string StorageFirst = \"$(packed "$W/b.img")\";"
+  echo "        public const string StorageBefore = \"$(packed "$W/c.img")\";"
   python3 "$HERE/phone_key_test.py" --steps "$W/boot" "$W/used"
   echo "    }"
   echo "}"

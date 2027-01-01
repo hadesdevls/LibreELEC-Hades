@@ -219,7 +219,7 @@ namespace Hades.Installer
             // (26 at 150 % and 39 at 100 % are the same font: which of the two was asked for first does not count)
             float scale = Ui.Scale;
             bool sizes = true;
-            foreach (string code in new[] { "en", "zh_cn", "zh_tw", "ja", "ko" })
+            foreach (string code in new[] { "en", "zh_cn", "zh_tw", "ja", "ko", "ar", "he", "fa" })
             {
                 L.Language = code;
                 Ui.Scale = 1.5f;

@@ -45,9 +45,10 @@ namespace Hades.Installer
             if (more.Length > 0) Ui.Draw(g, more, Ui.F(15f), new Rectangle(left, y + h, Words, Height - y - h), Ui.Faint, Flags);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             End(g, Ui.S(24), "pc", From, FromMore);
             End(g, Width - Ui.S(24) - Side, "tv", To, ToMore);
@@ -119,7 +120,7 @@ namespace Hades.Installer
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Go(e.Graphics, true);
+            using (Mirror.Of(e.Graphics, Width)) Go(e.Graphics, true);
         }
     }
 
@@ -211,8 +212,8 @@ namespace Hades.Installer
             {
                 which.BackColor = Ui.Surface;
                 foreach (Control c in which.Controls) c.Font = Ui.F(15f, "medium");
-                which.SetBounds(0, Ui.S(y), Width, Ui.S(48));
-                which.Width = which.Arrange(Ui.S(Whole));
+                which.Height = Ui.S(48);
+                Mirror.Put(which, 0, Ui.S(y), which.Arrange(Ui.S(Whole)), Ui.S(48));
                 y += 48 + 12;
             }
             strip.BackColor = Ui.Surface;

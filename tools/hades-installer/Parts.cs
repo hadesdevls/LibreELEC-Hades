@@ -22,6 +22,7 @@ namespace Hades.Installer
             { "install", "L 12 3.5 12 13.5;L 8 9.5 12 13.5 16 9.5;L 4 14.5 4 17.5;A 7 17.5 3 180 -90;L 7 20.5 17 20.5;A 17 17.5 3 90 -90;L 20 17.5 20 14.5" },
             { "tools", "L 4 7 13 7;L 18 7 20 7;L 4 17 6 17;L 11 17 20 17;E 15.5 7 2.5;E 8.5 17 2.5" },
             { "restart", "L 12 3.5 12 10.5;A 12 12.5 8 231 -282" },
+            { "past", "A 12 12 7.5 220 -290;L 5.8 3.8 6 7.6 9.8 7.2;L 12 8.4 12 12.2 14.6 13.6" },
             { "globe", "E 12 12 8.5;L 3.5 12 20.5 12;B 12 3.5 17 8.5 17 15.5 12 20.5;B 12 20.5 7 15.5 7 8.5 12 3.5" },
             { "usb", "R 3.5 8 12 8 2.5;L 15.5 9.7 20.5 9.7 20.5 14.3 15.5 14.3" },
             { "disk", "R 3.5 5.5 17 13 3;L 7.5 14.5 11.5 14.5;D 16.5 14.5" },
@@ -50,11 +51,16 @@ namespace Hades.Installer
             { "more", "L 12 6.5 12 17.5;L 6.5 12 17.5 12" }
         };
 
+        // Those that say a direction, or stand for lines of words: they turn round in the languages that are written from right to left
+        static readonly string[] turns = { "next", "back", "move", "ready", "file", "sound" };
+
         public static void Icon(Graphics g, string name, float x, float y, float size, Color c)
         {
             string what;
             if (name == null || !icons.TryGetValue(name, out what)) return;
-            SmoothingMode before = g.SmoothingMode;
+            GraphicsState before;
+            if (Array.IndexOf(turns, name) >= 0) before = g.Save();
+            else x = Mirror.Still(g, x, size, out before);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float k = size / 24f;
             using (var pen = new Pen(c, 1.6f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
@@ -75,13 +81,14 @@ namespace Hades.Installer
                         case "D": using (var b = new SolidBrush(c)) g.FillEllipse(b, p[0].X - 1.1f * k, p[0].Y - 1.1f * k, 2.2f * k, 2.2f * k); break;
                     }
                 }
-            g.SmoothingMode = before;
+            g.Restore(before);
         }
 
         // A drive in a box of 74 by 50 at that scale: a USB stick, or a disk with the eclipse on it
         public static void Drive(Graphics g, bool stick, float x, float y, float k)
         {
-            GraphicsState before = g.Save();
+            GraphicsState before;
+            x = Mirror.Still(g, x, 74 * k, out before);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TranslateTransform(x, y);
             g.ScaleTransform(k, k);
@@ -117,6 +124,8 @@ namespace Hades.Installer
         // The mark, small: the black disc, its ring of light and the point where the light breaks through
         public static void Mark(Graphics g, float cx, float cy, float r)
         {
+            GraphicsState before;
+            cx = Mirror.Still(g, cx, 0, out before);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float glow = r * 1.8f;
             using (var path = new GraphicsPath())
@@ -151,6 +160,7 @@ namespace Hades.Installer
                     g.FillPath(b, path);
                 }
             }
+            g.Restore(before);
         }
 
         // The ring around the control that has the keyboard, inside its bounds; what it draws then leaves it room (FocusRoom)
@@ -178,7 +188,12 @@ namespace Hades.Installer
         public static Color Under(Control c) { return c.Parent != null ? c.Parent.BackColor : Ui.Back; }
 
         // A drive as a card: what it is, what it holds, its serial number (the same in every list and question)
-        public static void Disk(Graphics g, RectangleF r, DiskInfo d, bool chosen, bool keyboard, Color under)
+        public static void Disk(Graphics g, RectangleF r, DiskInfo d, bool chosen, bool keyboard)
+        {
+            using (Mirror.Of(g, r.Width, r.X)) DiskOn(g, r, d, chosen, keyboard);
+        }
+
+        static void DiskOn(Graphics g, RectangleF r, DiskInfo d, bool chosen, bool keyboard)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Fill(g, r, Ui.Sf(20), Ui.Surface2, chosen ? Ui.Primary : Ui.Hair, chosen ? Ui.Sf(3) : Ui.Contrast ? 1 : 0);
@@ -202,7 +217,7 @@ namespace Hades.Installer
                 int tw = Ui.OneLine(g, tag, f, flags) + Ui.S(22);
                 var at = new RectangleF(r.Right - Ui.Sf(16) - tw, y + Ui.Sf(7), tw, Ui.Sf(24)); // (over the second line, which goes under it)
                 Fill(g, at, at.Height / 2, Ui.Quiet, Ui.Hair, Ui.Contrast ? 1 : 0);
-                TextRenderer.DrawText(g, tag, f, Rectangle.Round(at), Ui.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                Mirror.Text(g, tag, f, Rectangle.Round(at), Ui.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                                       TextFormatFlags.NoPadding | TextFormatFlags.PreserveGraphicsTranslateTransform);
                 w -= tw + Ui.S(10);
             }
@@ -222,14 +237,17 @@ namespace Hades.Installer
         public const TextFormatFlags Flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix;
         public const TextFormatFlags Line = TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
         public bool Cut;        // one line, which ends in "..." where it does not fit
+        public bool Fixed;      // it stays at the left of its place in every language (a unit after its number)
         public Say() { UseMnemonic = false; }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             if (Text.Length == 0) return;
             var r = new Rectangle(Padding.Left, Padding.Top, ClientSize.Width - Padding.Horizontal, ClientSize.Height - Padding.Vertical);
-            TextRenderer.DrawText(e.Graphics, Text, Ui.For(Text, Font), r, ForeColor, (Cut ? Line : Flags) | (TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.TopCenter
-                                                                                               ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left));
+            TextFormatFlags flags = (Cut ? Line : Flags) | (TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.TopCenter ? TextFormatFlags.HorizontalCenter
+                                                                                                                                              : TextFormatFlags.Left);
+            if (Fixed) TextRenderer.DrawText(e.Graphics, Text, Ui.For(Text, Font), r, ForeColor, flags);
+            else using (Mirror.Of(e.Graphics, ClientSize.Width)) Mirror.Text(e.Graphics, Text, Ui.For(Text, Font), r, ForeColor, flags);
         }
     }
 
@@ -281,9 +299,10 @@ namespace Hades.Installer
         protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(OnBlack ? Ui.Hero : Art.Under(this));
             Color quiet = OnBlack ? Ui.HeroQuiet : Ui.Quiet, over = OnBlack ? Ui.HeroQuietHover : Ui.QuietHover;
@@ -405,6 +424,17 @@ namespace Hades.Installer
                 capsule.Draw(g);
                 g.ResetTransform();
             }
+            using (Mirror.Of(g, Width)) DrawOn(g);
+        }
+
+        // The arrows of the keyboard go to the one at that side
+        protected override bool ProcessDialogKey(Keys k)
+        {
+            return base.ProcessDialogKey(!Mirror.On ? k : k == Keys.Left ? Keys.Right : k == Keys.Right ? Keys.Left : k);
+        }
+
+        void DrawOn(Graphics g)
+        {
             bool ring = Focused && ShowFocusCues;
             float room = ring ? Art.FocusRoom : 0;
             var r = new RectangleF(room, room, Width - 0.5f - 2 * room, Height - 0.5f - 2 * room);
@@ -435,7 +465,7 @@ namespace Hades.Installer
                 var s = c as Segment;
                 if (s == null) continue;
                 s.BackColor = BackColor;
-                s.SetBounds(x, Ui.S(4), need + Ui.S(8) > most ? (most - Ui.S(8)) / Controls.Count : s.Needed, Height - Ui.S(8));
+                Mirror.Put(s, x, Ui.S(4), need + Ui.S(8) > most ? (most - Ui.S(8)) / Controls.Count : s.Needed, Height - Ui.S(8));
                 x += s.Width;
             }
             return x + Ui.S(4);
@@ -480,9 +510,10 @@ namespace Hades.Installer
             return Math.Max(least, (int)Math.Ceiling((High(null, Text, Font, Room) + High(null, detail, Ui.F(15f), Room)) / Ui.Scale) + 12);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
             int left = Ui.S(6), name = High(g, Text, Font, Room), more = High(g, detail, Ui.F(15f), Room), y = (Height - name - more) / 2;
@@ -530,9 +561,10 @@ namespace Hades.Installer
             return Math.Max(least, (int)Math.Ceiling((High(null, Text, Font, room) + High(null, detail, Ui.F(14f), room)) / Ui.Scale) + 18);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
             Art.Fill(g, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), Ui.Sf(18), Ui.Surface2,
@@ -576,7 +608,7 @@ namespace Hades.Installer
                 Rectangle b = e.Bounds;
                 bool chosen = (e.State & DrawItemState.Selected) != 0;
                 Art.Disk(buffer.Graphics, new RectangleF(b.X, b.Y, b.Width - 1, Ui.Sf(Card)), d, chosen,
-                         chosen && Focused && ShowFocusCues && (e.State & DrawItemState.NoFocusRect) == 0, BackColor);
+                         chosen && Focused && ShowFocusCues && (e.State & DrawItemState.NoFocusRect) == 0);
                 buffer.Render();
             }
         }
@@ -704,9 +736,10 @@ namespace Hades.Installer
             using (var pen = new Pen(Ui.HeroHair, Ui.Sf(1.5f))) g.DrawPath(pen, p);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             int inner = Width - Ui.S(40), x = Ui.S(20), y = Height - Ui.S(Foot) - WordsHeight(g);
             // (words that reach the light of the eclipse, a long translation: it is dimmed behind them)
             int light = Ui.S((int)(DiscY + DiscRadius * 1.25f));
@@ -751,8 +784,9 @@ namespace Hades.Installer
 
         public WorkList()
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
             AccessibleRole = AccessibleRole.ProgressBar;
+            TabStop = true; // (nothing else is on that page: a screen reader stands on it, and says how the work goes)
         }
 
         public int Permille
@@ -762,12 +796,22 @@ namespace Hades.Installer
             {
                 if (permille == value) return;
                 bool whole = permille / 10 != value / 10;
+                int stage = Stage, ten = permille / 100;
                 permille = value;
                 // (the ring alone, but where the number or the stage change)
                 Invalidate(whole ? ClientRectangle : new Rectangle((Width - Ui.S(300)) / 2, 0, Ui.S(300), Ui.S(RingY + 150)));
-                if (whole) Name1();
+                if (!whole) return;
+                Name1();
+                // (the value as it goes, and the stage by its name when it is another one, or a tenth more is done)
+                AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
+                if (Stage == stage && permille / 100 == ten) return;
+                ++Told;
+                AccessibilityNotifyClients(AccessibleEvents.NameChange, -1);
             }
         }
+
+        // How many times a screen reader was told where the work is, by its name (for the tests)
+        public int Told;
 
         // What is written now, under the name of the stage
         public void Say(string text)
@@ -880,7 +924,7 @@ namespace Hades.Installer
                 }
             }
             const TextFormatFlags centre = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
-            TextRenderer.DrawText(g, Percent, Ui.F(62f, "light"), Rectangle.Round(disc), Ui.HeroText, centre);
+            Mirror.Text(g, Percent, Ui.F(62f, "light"), Rectangle.Round(disc), Ui.HeroText, centre);
 
             int now = Stage, y = Ui.S(RingY + 118 + 34), inner = Width - Ui.S(120), x = Ui.S(60);
             string title = now < Stages.Length ? Stages[now] : "";
@@ -891,7 +935,14 @@ namespace Hades.Installer
             h = Line.Length == 0 ? Ui.S(24) : TextRenderer.MeasureText(g, Line, Ui.For(Line, text), new Size(inner, int.MaxValue), Middle).Height;
             Ui.Draw(g, Line, text, new Rectangle(x, y, inner, h + 1), Ui.HeroSoft, Middle);
             y += h + Ui.S(16);
-            // the stages, as capsules: done, now, and still to come
+            using (Mirror.Of(g, Width)) y += DrawStages(g, now, y) + Ui.S(18);
+            Ui.Draw(g, Warning, Ui.F(15f), new Rectangle(x, y, inner, Height - y - Ui.S(16 + Foot)), Ui.HeroFaint, Middle);
+        }
+
+        // The stages, as capsules: done, now, and still to come. How tall they are
+        int DrawStages(Graphics g, int now, int y)
+        {
+            const TextFormatFlags centre = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
             Font f = Ui.F(16f), fnow = Ui.F(16f, "medium");
             var wide = new int[Short.Length];
             int all = 0;
@@ -912,8 +963,7 @@ namespace Hades.Installer
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 px += wide[i] + Ui.Sf(8);
             }
-            y += (int)ph + Ui.S(18);
-            Ui.Draw(g, Warning, Ui.F(15f), new Rectangle(x, y, inner, Height - y - Ui.S(16 + Foot)), Ui.HeroFaint, Middle);
+            return (int)ph;
         }
     }
 
@@ -942,7 +992,7 @@ namespace Hades.Installer
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.Clear(Art.Under(this));
-            if (disk != null) Art.Disk(e.Graphics, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), disk, false, false, Art.Under(this));
+            if (disk != null) Art.Disk(e.Graphics, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), disk, false, false);
         }
     }
 
@@ -976,9 +1026,10 @@ namespace Hades.Installer
             return w;
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
             Ui.Draw(g, Text, Ui.F(14.5f), new Rectangle(0, 0, Width, Ui.S(22)), Ui.Faint, Flags);
@@ -1038,9 +1089,10 @@ namespace Hades.Installer
             return (int)Math.Ceiling((NameHigh(null) + Ui.LinesHeight(null, text, Ui.F(15f), Room, Flags)) / Ui.Scale) + 2;
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
             Art.Icon(g, Sign, 0, Ui.Sf(2), Ui.Sf(26), Warm ? Ui.WarmText : Ui.Text);
@@ -1050,11 +1102,12 @@ namespace Hades.Installer
         }
     }
 
-    // The first of the tools, over the whole width: black, with the eclipse at its right
+    // The first of the tools, over the whole width: black, with the eclipse at its right (where its words end)
     sealed class Tile : Button
     {
         string detail = "";
         Bitmap picture;
+        bool pictureTurned;
         const int Light = 330; // (unscaled) how wide the part with the eclipse is
         const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
 
@@ -1087,23 +1140,27 @@ namespace Hades.Installer
             return Math.Max(least, (int)Math.Ceiling((Ui.LinesHeight(null, Text, Ui.F(22f, "semi"), Room, Flags) + Ui.LinesHeight(null, detail, Ui.F(16.5f), Room, Flags)) / Ui.Scale) + 42 + 4 + 40);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
             Art.Fill(g, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), Ui.Sf(28), Ui.Hero, Ui.HeroHair, Ui.Sf(1.5f));
             if (!Ui.Contrast)
             {
                 int w = Ui.S(Light);
-                if (picture == null || picture.Width != w || picture.Height != Height)
+                if (picture == null || picture.Width != w || picture.Height != Height || pictureTurned != Mirror.On)
                 {
                     if (picture != null) picture.Dispose();
-                    picture = Ui.Eclipse(w, Height, Ui.Sf(190), Height * 0.55f, Ui.Sf(62));
+                    pictureTurned = Mirror.On;
+                    picture = Ui.Eclipse(w, Height, Ui.Sf(pictureTurned ? Light - 190 : 190), Height * 0.55f, Ui.Sf(62));
                 }
                 Region before = g.Clip;
                 using (GraphicsPath p = Ui.Round(new RectangleF(Ui.Sf(2), Ui.Sf(2), Width - Ui.Sf(4) - 0.5f, Height - Ui.Sf(4) - 0.5f), Ui.Sf(26))) g.SetClip(p, CombineMode.Intersect);
-                g.DrawImageUnscaled(picture, Width - w, 0);
+                GraphicsState turned;
+                g.DrawImageUnscaled(picture, (int)Mirror.Still(g, Width - w, w, out turned), 0);
+                g.Restore(turned);
                 g.Clip = before;
             }
             if (Focused && ShowFocusCues) Art.Focus(g, Width, Height, Ui.Sf(28));
@@ -1144,16 +1201,17 @@ namespace Hades.Installer
         // How tall (unscaled) a row with an icon has to be for its words at its width
         public int Needed(int least)
         {
-            return Math.Max(least, (int)Math.Ceiling((Ui.LinesHeight(null, Text, Ui.F(17f, "medium"), Room, Lines) + Ui.LinesHeight(null, detail, Ui.F(15f), Room, Lines)) / Ui.Scale) + 24);
+            return Math.Max(least, (int)Math.Ceiling((Ui.LinesHeight(null, Text, Ui.F(17f, "medium"), Room, Lines) + (detail.Length == 0 ? 0 : Ui.LinesHeight(null, detail, Ui.F(15f), Room, Lines))) / Ui.Scale) + 24);
         }
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
             // (a row that lies on a panel is a little lighter than it)
@@ -1170,6 +1228,11 @@ namespace Hades.Installer
                 Art.Icon(g, Sign, Ui.Sf(22), mid - Ui.Sf(14), Ui.Sf(28), Enabled ? Ui.WarmText : Ui.DisabledText);
                 Ui.Draw(g, Text, Ui.F(17f, "medium"), new Rectangle(x, y, w, name + 1), Enabled ? Ui.Text : Ui.DisabledText, Lines);
                 Ui.Draw(g, detail, Ui.F(15f), new Rectangle(x, y + name, w, more + 1), Enabled ? Ui.Faint : Ui.DisabledText, Lines);
+            }
+            else if (detail.Length == 0)
+            {
+                int name = Ui.LinesHeight(g, Text, Ui.F(17f, "medium"), w, Lines);
+                Ui.Draw(g, Text, Ui.F(17f, "medium"), new Rectangle(Ui.S(20), (Height - name) / 2, w, name + 1), Enabled ? Ui.Text : Ui.DisabledText, Lines);
             }
             else
             {
@@ -1209,9 +1272,10 @@ namespace Hades.Installer
             set { if (this.value != value) { this.value = value; Invalidate(); } }
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
         {
-            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
             var r = new RectangleF(0, Height / 2f - Ui.Sf(4), Width - 1, Ui.Sf(8));
@@ -1255,6 +1319,7 @@ namespace Hades.Installer
         {
             Wide = wide;
             Inner = wide - 2 * Edge;
+            Mirror.Turn(this);
             Text = title; // (the window is called as its title says: a screen reader starts with it)
             BackColor = Ui.Surface;
             ForeColor = Ui.Text;
@@ -1268,7 +1333,7 @@ namespace Hades.Installer
             head.Text = title;
             head.Font = Ui.F(25f, "semi");
             head.ForeColor = Ui.Text;
-            head.SetBounds(Ui.S(Edge), Ui.S(22), Ui.S(Inner), 10);
+            head.SetBounds(Ui.S(Edge - 2), Ui.S(22), Ui.S(Inner + 2), 10); // (as the title of a page: ToolPage.Head)
             head.Height = Ui.TextHeight(head) + 1;
             HeadFoot = head.Bottom + Ui.S(12);
             Controls.Add(head);
@@ -1292,9 +1357,9 @@ namespace Hades.Installer
             var box = new ScrollBox();
             box.BackColor = BackColor;
             box.SetBounds(Ui.S(Edge), y, width, Math.Max(Ui.S(120), most));
-            text.SetBounds(0, 0, width - SystemInformation.VerticalScrollBarWidth - Ui.S(6), 10);
-            text.Height = Ui.TextHeight(text) + 1;
             box.Controls.Add(text);
+            text.Width = width - SystemInformation.VerticalScrollBarWidth - Ui.S(6);
+            Mirror.Put(text, 0, 0, text.Width, Ui.TextHeight(text) + 1);
             box.AccessibleName = text.Text;
             Controls.Add(box);
             return box.Bottom;
@@ -1380,18 +1445,29 @@ namespace Hades.Installer
         }
 
         // How tall (pixels) its words are at its width
-        public int Tall { get { return High(null, Title, Ui.F(17f, "medium"), Room) + High(null, Body, Ui.F(16f), Room) + (Body.Length > 0 ? Ui.S(2) : 0); } }
-
-        protected override void OnPaint(PaintEventArgs e)
+        public int Tall
         {
-            Graphics g = e.Graphics;
+            get
+            {
+                int h = High(null, Title, Ui.F(17f, "medium"), Room);
+                return Above(h) + h + 1 + (Body.Length > 0 ? High(null, Body, Ui.F(16f), Room) + Ui.S(2) : 0);
+            }
+        }
+
+        // (a title of one line is a little lower, so as to be level with its number)
+        static int Above(int h) { return h < Ui.S(30) ? Ui.S(1) : 0; }
+
+        protected override void OnPaint(PaintEventArgs e) { using (Mirror.Of(e.Graphics, Width)) DrawOn(e.Graphics); }
+
+        void DrawOn(Graphics g)
+        {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Art.Under(this));
             var dot = new RectangleF(0, 0, Ui.Sf(36), Ui.Sf(36));
             Art.Fill(g, dot, Ui.Sf(18), Ui.Quiet, Ui.Hair, Ui.Contrast ? 1.5f : 0);
-            TextRenderer.DrawText(g, Number.ToString(), Ui.F(17f, "medium"), Rectangle.Round(dot), Ui.Text,
+            Mirror.Text(g, Number.ToString(), Ui.F(17f, "medium"), Rectangle.Round(dot), Ui.Text,
                                   TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            int h = High(g, Title, Ui.F(17f, "medium"), Room), y = h < Ui.S(30) ? Ui.S(1) : 0;
+            int h = High(g, Title, Ui.F(17f, "medium"), Room), y = Above(h);
             Ui.Draw(g, Title, Ui.F(17f, "medium"), new Rectangle(Ui.S(52), y, Room, h + 1), Ui.Text, Flags);
             if (Body.Length > 0) Ui.Draw(g, Body, Ui.F(16f), new Rectangle(Ui.S(52), y + h + Ui.S(2), Room, High(g, Body, Ui.F(16f), Room) + 1), Ui.Soft, Flags);
             if (!Last) using (var pen = new Pen(Ui.Hair, Ui.Sf(1))) g.DrawLine(pen, 0, Height - Ui.Sf(1), Width, Height - Ui.Sf(1));

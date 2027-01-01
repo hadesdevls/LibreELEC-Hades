@@ -53,13 +53,16 @@ namespace Hades.Installer
                 removing = moving = false;
                 overwriting = null;
                 stopOver.Visible = false;
+                bool updated = updating;
+                updating = false;
                 if (e.Error != null)
                 {
                     Log.Line("failed: " + e.Error);
                     UpdateState();
                     Say(L.T("It was not completed."));
                     if (failed != null && failed(e.Error)) return;
-                    Note.Show(this, L.T("It was not completed."), e.Error.Message);
+                    Note.Show(this, L.T("It was not completed."),
+                              L.Paragraphs(Trouble.Said(e.Error), updated && Trouble.Of(e.Error) != Trouble.Kind.None ? L.T("Your settings and your add-ons were not touched.") : ""));
                     LoadDisks();
                     return;
                 }
@@ -70,6 +73,7 @@ namespace Hades.Installer
             worker.RunWorkerAsync();
         }
 
+        bool updating;           // what is done is the update, or the repair, of a Hades that is there
         bool moving;             // what is done is moving Hades to another disk
         bool removing;           // what is done is removing Hades: its two stages, not those of writing an image
         Overwrite overwriting;   // ... and overwriting what it held; null: that is not done
@@ -120,6 +124,15 @@ namespace Hades.Installer
         {
             var disk = list.SelectedItem as DiskInfo;
             if (disk == null || busy || reading > 0 || plan == null) return;
+            if (SecureNow == 1 && plan.SecureState == 1 && !secureBox.Checked && secureAsked == null)
+            {
+                DialogResult answer = AskSecureStart();
+                if (answer == DialogResult.Cancel) return;
+                bool read = plan.Scanned;
+                UpdateState();
+                // (the image is read through for it, once, and then this goes on by itself: GoOn)
+                if (answer == DialogResult.OK && !read) { next = Next.Install; nextDisk = disk; UpdateState(); return; }
+            }
             Place place = Where;
             bool besideMode = place == Place.Internal && beside.Checked;
             var choice = volumeBox.SelectedItem as VolumeChoice;
@@ -128,7 +141,9 @@ namespace Hades.Installer
             bool diagnose = diagnostics.Checked && chosen.SwitchOffset >= 0;
             SbJob secureJob = NewSecureJob(chosen);
             Setup answers = NewAnswers(chosen);
-            string notes = L.Paragraphs(SecureNote(false), AnswersNote(answers));
+            // (the last place where it can be said, for an image that cannot start with Secure Boot too)
+            string off = SecureNow == 1 && secureJob == null ? SecureOff : "";
+            string notes = L.Paragraphs(SecureNote(false), off, AnswersNote(answers));
             var pace = new Pace();
             if (!OriginAccepted(secureJob != null)) return;
 
@@ -252,6 +267,7 @@ namespace Hades.Installer
             var pace = new Pace();
             Log.Line("start update " + place + (take ? ", taking the partition" : "") + ": disk " + disk.Number + " " + disk.Name +
                      " <- " + image + (secureJob != null ? ", Secure Boot" + (newKey ? " with a new key" : "") : ""));
+            updating = true;
             Run(delegate(object s, DoWorkEventArgs e) { e.Result = Operations.Update(disk, chosen, place, diagnose, Report, take, secureJob, twin, pace); },
                 delegate(object result) { doneSetup = false; ShowDone(disk, place, true, result as DiagKeep, secureJob, pace); },
                 delegate(Exception error)
@@ -293,7 +309,7 @@ namespace Hades.Installer
         // A click on the box of Secure Boot: ticking it opens what it means, in plain words, and only a Yes keeps it ticked.
         void SecureClicked()
         {
-            if (busy || plan == null) return;
+            if (busy || plan == null && !Missing) return;
             if (secureBox.Checked)
             {
                 if (!AskSecure())
@@ -318,7 +334,18 @@ namespace Hades.Installer
         // For the tests: the answer to the explanation, which cannot be clicked
 #pragma warning disable 649 // (set only by the tests, which the published program does not carry: there it stays null)
         public static Func<bool> SecureAnswer;
+#if HADES_TESTS
+        public static Func<DialogResult> SecureChoice;
+#endif
 #pragma warning restore 649
+
+        // Whether Secure Boot is on in this PC now: 1, 0, or -1 where it is not known. (The PC of the tests is a made-up one.)
+        static int SecureNow { get { return Test != null ? Test.Look.SecureBoot : Pc.SecureBoot; } }
+
+        static string SecureOff
+        {
+            get { return L.T("Secure Boot is turned on in this PC: to start Hades, turn it off in the BIOS. You can turn it back on afterwards"); }
+        }
 
         bool AskSecure()
         {
@@ -327,7 +354,7 @@ namespace Hades.Installer
             Enroll.Look look;
             try { look = Test != null ? Test.Look : LookAtFirmware(); }
             finally { Cursor = Cursors.Default; }
-            using (ConfirmForm ask = AskSecureForm(look))
+            using (SecureSheet ask = AskSecureForm(look))
                 return ask.ShowDialog(this) == DialogResult.OK;
         }
 
@@ -345,49 +372,22 @@ namespace Hades.Installer
             return Enroll.Examine(new WindowsFirmware(), Pc.SecureBoot, locker);
         }
 
-        public static ConfirmForm AskSecureForm(Enroll.Look look)
+        // (made here, so that the screenshots of the tests show it as it is asked)
+        public static SecureSheet AskSecureForm(Enroll.Look look, bool asks = false) { return new SecureSheet(look, asks); }
+
+        // Before Hades goes on a drive of a PC that has Secure Boot on, where nobody said anything of it: with it, without it, or not at all
+        // (Cancel). What is answered counts for the drives that follow.
+        DialogResult AskSecureStart()
         {
-            var sb = new StringBuilder();
-            // (the points are numbered as they are shown: the ones about BitLocker and the certificate of Microsoft are there only when they apply)
-            int n = 0;
-            Func<string> next = delegate { return (++n).ToString() + ".  "; };
-            if (look != null && look.SecureBoot == 0)
-            {
-                sb.AppendLine(L.T("Secure Boot is off on this PC now, and Hades starts without this option. Tick it only if you are going to turn " +
-                                  "Secure Boot on."));
-                sb.AppendLine();
-            }
-            sb.AppendLine(next() + L.T("The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else."));
-            sb.AppendLine();
-            sb.AppendLine(next() + L.T("What it writes in the firmware of this PC when it finishes: a request of about 1 KB for the boot program of " +
-                                       "Hades (shim) to offer that key at the next start of Hades, and a short list with which Hades recognizes its " +
-                                       "drive when it starts (about 100 bytes for each drive). Nothing else: it does not change the Secure Boot lists " +
-                                       "of the PC (db, KEK, PK, dbx), the boot order or the start of Windows, and nothing of it stays running."));
-            sb.AppendLine();
-            sb.AppendLine(next() + L.T("The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type " +
-                                       "the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after " +
-                                       "that Hades starts with no questions."));
-            if (look != null && look.BitLocker == 1)
-            {
-                sb.AppendLine();
-                sb.AppendLine(next() + L.T("This PC uses BitLocker. Accepting the key does not ask for its recovery key, but changing Secure Boot in " +
-                                           "the BIOS can: have your recovery key at hand."));
-            }
-            sb.AppendLine();
-            sb.AppendLine(next() + L.T("When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a " +
-                                       "list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another " +
-                                       "Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected."));
-            if (look != null && look.ThirdPartyCa == 0)
-            {
-                sb.AppendLine();
-                sb.AppendLine(next() + L.T("The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft " +
-                                           "3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft " +
-                                           "3rd Party UEFI CA” or similar, and turn it on."));
-            }
-            sb.AppendLine();
-            sb.Append(L.T("Without this option nothing changes: Hades starts as it always did, and Secure Boot has to be off in the BIOS."));
-            return new ConfirmForm(L.T("Start with Secure Boot"), false, sb.ToString(), null,
-                                   L.T("Use Secure Boot"));
+            DialogResult answer;
+#if HADES_TESTS
+            if (SecureChoice != null) answer = SecureChoice();
+            else
+#endif
+                using (SecureSheet ask = AskSecureForm(Test != null ? Test.Look : LookAtFirmware(), true)) answer = ask.ShowDialog(this);
+            Log.Line("Secure Boot is on in this PC, and its box was not ticked: the user " + (answer == DialogResult.OK ? "starts with it" : answer == DialogResult.No ? "goes on without it" : "stops here"));
+            if (answer != DialogResult.Cancel) secureAsked = answer == DialogResult.OK;
+            return answer;
         }
 
         // "Remove LibreELEC Hades": a request of this installer to enrol its key that is still waiting in the firmware (Hades was never
@@ -449,7 +449,7 @@ namespace Hades.Installer
             if (disk == null || !disk.HasHades)
             {
                 Note.Show(this, L.T("Remove LibreELEC Hades"), L.T(
-                    "In the list, choose the internal disk that has Hades (it says so under its name: \"has LibreELEC Hades\").\r\n\r\n" +
+                    "In the list, choose the internal disk that has Hades (it has the mark “Hades”).\r\n\r\n" +
                     "Removing it deletes the Hades partitions and gives their space back to the partition that it came from. " +
                     "If the whole disk was for Hades, it is left empty and ready for Windows."));
                 return;

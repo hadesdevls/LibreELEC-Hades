@@ -11,6 +11,9 @@ namespace Hades.Installer
     {
         // Every number is in pixels of a display at 100 % and goes through Ui.S: this is run again when the window is moved to a
         // display of another scale.
+        // The display of 768 lines, the lowest that a PC comes with: it shows a page of Low at 80 %, and one of Lowest at Least, under which nothing is drawn
+        internal const int Low = 860, Lowest = 918;
+        const float Least = 0.75f;
         const int WindowWidth = 1112, WindowHeight = 688, RailWidth = 124, Edge = 22, Left0 = RailWidth + Edge,
                   Main = 610, Between = 16, Side = 318; // (the content: what is asked, and the black panel)
         internal const int Whole = Main + Between + Side;
@@ -19,7 +22,7 @@ namespace Hades.Installer
         int windowHigh = WindowHeight;
         bool made;               // the window has its texts and its image: only from then on is it worth laying it out
 
-        internal static void R(Control c, int x, int y, int w, int h) { c.SetBounds(Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(h)); }
+        internal static void R(Control c, int x, int y, int w, int h) { Mirror.Put(c, Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(h)); }
 
         // how tall a text is at that width (never less than least)
         internal static int Tall(Say text, int w, int least)
@@ -31,7 +34,7 @@ namespace Hades.Installer
         internal static int T(Say text, int x, int y, int w, int least = 0)
         {
             int tall = Tall(text, w, least);
-            text.SetBounds(Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(tall) + 1);
+            Mirror.Put(text, Ui.S(x), Ui.S(y), Ui.S(w), Ui.S(tall) + 1);
             return y + tall;
         }
 
@@ -91,7 +94,8 @@ namespace Hades.Installer
         {
             if (Ui.Contrast)
             {
-                using (var pen = new Pen(Ui.Hair)) e.Graphics.DrawLine(pen, rail.Width - 1, 0, rail.Width - 1, rail.Height);
+                int side = Mirror.On ? 0 : rail.Width - 1;
+                using (var pen = new Pen(Ui.Hair)) e.Graphics.DrawLine(pen, side, 0, side, rail.Height);
                 return;
             }
             Art.Mark(e.Graphics, rail.Width / 2f, Ui.Sf(45), Ui.Sf(24));
@@ -99,7 +103,8 @@ namespace Hades.Installer
 
         void PaintImage(object sender, PaintEventArgs e)
         {
-            Art.Icon(e.Graphics, origin != null && origin.Result == Origin.Verified ? "shield" : "note", Ui.Sf(18), (imageBox.Height - Ui.Sf(22)) / 2, Ui.Sf(22), Ui.Text);
+            using (Mirror.Of(e.Graphics, imageBox.Width))
+                Art.Icon(e.Graphics, origin != null && origin.Result == Origin.Verified ? "shield" : "note", Ui.Sf(18), (imageBox.Height - Ui.Sf(22)) / 2, Ui.Sf(22), Ui.Text);
         }
 
         // Where the words of the black panel end, over its buttons
@@ -114,7 +119,7 @@ namespace Hades.Installer
             {
                 int w = Math.Min(Ui.S(width), Ui.LabelWidth(link) + Ui.S(6));
                 if (at > Ui.S(x) && at + w > Ui.S(x + width)) { at = Ui.S(x); top += 24; }
-                if (put) link.SetBounds(at, Ui.S(top), w, Ui.S(24));
+                if (put) Mirror.Put(link, at, Ui.S(top), w, Ui.S(24));
                 at += w + Ui.S(18);
             }
             return top + 24;
@@ -131,7 +136,7 @@ namespace Hades.Installer
             bool internalPlace = Where == Place.Internal, has = disk != null && disk.HasHades;
             bool volumes = internalPlace && beside.Checked && disk != null && !has && !Missing;
 
-            int y = T(title, 0, 0, Main, 34) + 10;
+            int y = T(title, -2, 0, Main + 2, 34) + 10;
 
             // the image: its name and what is known of it, and at the right the two ways to have another. In a language whose buttons are
             // wide they give part of their sides to the name, which says the version.
@@ -145,8 +150,8 @@ namespace Hades.Installer
             }
             R(imageName, 54, 13, words, 26);
             int tall = Math.Max(72, T(imageLabel, 54, 38, words, 20) + 14);
-            imageButton.SetBounds(Ui.S(Main - 14) - another, (Ui.S(tall) - Ui.S(44)) / 2, another, Ui.S(44));
-            download.SetBounds(imageButton.Left - Ui.S(10) - get, imageButton.Top, get, Ui.S(44));
+            Mirror.Put(imageButton, Ui.S(Main - 14) - another, (Ui.S(tall) - Ui.S(44)) / 2, another, Ui.S(44));
+            Mirror.Put(download, Ui.S(Main - 14) - another - Ui.S(10) - get, imageButton.Top, get, Ui.S(44));
             R(imageBox, 0, y, Main, tall);
             imageBox.Invalidate();
             y += tall + 12;
@@ -158,7 +163,7 @@ namespace Hades.Installer
             bool beneath = Ui.LabelWidth(where) + Ui.S(12) + across > Ui.S(Main - 32);
             T(where, 18, beneath ? top + 2 : top + 11, beneath ? Main - 36 : Main - 36 - (int)Math.Ceiling(across / Ui.Scale), 26);
             if (beneath) top = (int)(where.Bottom / Ui.Scale) + 8;
-            places.SetBounds(beneath ? Ui.S(14) : Ui.S(Main - 14) - across, Ui.S(top), across, Ui.S(48));
+            Mirror.Put(places, beneath ? Ui.S(14) : Ui.S(Main - 14) - across, Ui.S(top), across, Ui.S(48));
             top += 48 + 12;
 
             // (what is under the list, from its foot)
@@ -249,7 +254,7 @@ namespace Hades.Installer
             if (!Ui.FixedScale && IsHandleCreated && Visible && WindowState == FormWindowState.Normal)
             {
                 Rectangle area = Screen.FromControl(this).WorkingArea;
-                float most = Math.Max(0.8f, (area.Height - (Height - ClientSize.Height)) / (float)windowHigh);
+                float most = Math.Max(Least, (area.Height - (Height - ClientSize.Height)) / (float)windowHigh);
                 if (Ui.Scale > most + 0.005f)
                 {
                     Ui.Scale = most;

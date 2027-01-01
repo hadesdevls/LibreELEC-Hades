@@ -51,12 +51,12 @@ namespace Hades.Installer
                                      raw,
                                      found.Damaged > 0 ? L.P(found.Damaged, "{0} file or folder could not be read.", "{0} files or folders could not be read.") : "");
             what.Tell("file", L.T("What Hades saved"), has, false);
-            hidden.Tell("shield", L.T("What it took out"),
+            hidden.Tell("shield", L.T("What was removed"),
                         L.T("The addresses of your network, the names of this PC, of your Wi-Fi and of your Bluetooth devices, serial numbers, passwords and keys, and the titles of films and songs."), false);
-            stays.Tell("tv", L.T("What stays, because it tells one PC from another"),
+            stays.Tell("tv", L.T("What is kept, because it tells one PC from another"),
                        L.T("Your add-ons, the make and model of your TV, sound, disks, graphics card and PC, the public servers that were used, and your time zone. The name of a film or of a drive may be left in some line."), false);
             where.Tell("disk", saved ? L.T("Where it is") : L.T("Where it goes"),
-                       saved ? found.Where + "\n" + L.T("Nothing was sent. No filter is perfect: look at the files before you give them to anyone.") : L.T("Into a folder that you choose, and nowhere else: nothing is sent. No filter is perfect: look at the files before you give them to anyone."), false);
+                       saved ? L.Piece(found.Where) + "\n" + L.T("Nothing was sent. No filter is perfect: look at the files before you give them to anyone.") : L.T("Into a folder that you choose, and nowhere else: nothing is sent. No filter is perfect: look at the files before you give them to anyone."), false);
             save.Visible = any && !saving;
             save.Outline = saved;
             var lines = new List<HeroLine>();

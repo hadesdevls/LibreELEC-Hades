@@ -164,6 +164,10 @@ namespace Hades.Installer
                       FirmwareBoot.MenuKey("HP", true) == "F9" && FirmwareBoot.MenuKey("Hewlett-Packard", false) == "F9" &&
                       FirmwareBoot.MenuKey("Sharp", false) == null && FirmwareBoot.MenuKey("", false) == null &&
                       FirmwareBoot.MenuKey(null, false) == null && FirmwareBoot.MenuKey("To Be Filled By O.E.M.", false) == null);
+            string[] makers = { "LENOVO", "AZW", "Micro Computer (HK) Tech Limited", "GMKtec", "Framework", "Razer", "HUAWEI", "BIOSTAR Group", "ASUSTOR Inc.", "Dynabook Inc.", "Razerblade" },
+                     keys = { "F12", "F7", "F7", "F7", "F12", "F12", "F12", "F9", null, "F12", null };
+            Check("restart into Hades: ... and for the small PCs and the other makers, as the installer for Linux says it (MENU_KEYS)",
+                  string.Join(" ", Array.ConvertAll(makers, m => FirmwareBoot.MenuKey(m, false) ?? "-")) == string.Join(" ", Array.ConvertAll(keys, k => k ?? "-")));
 
             // the texts and the window
             bool texts = true;

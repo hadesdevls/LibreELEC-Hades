@@ -139,7 +139,7 @@ namespace Hades.Installer
 
         // The typeface of the window is that of the build, Jost (look/*.ttf, which make-fonts.py makes), carried in the program and given to
         // Windows for this program alone, from memory: nothing is installed. It has the letters of the languages written in Latin and
-        // Cyrillic; Chinese, Japanese and Korean, and any text with a letter that it does not have (the name of a drive, of a file), are
+        // Cyrillic; the other languages, and any text with a letter that it does not have (the name of a drive, of a file), are
         // drawn with Segoe UI, for which Windows brings the rest.
         static readonly System.Drawing.Text.PrivateFontCollection own = new System.Drawing.Text.PrivateFontCollection();
         static Dictionary<string, FontFamily> families;
@@ -185,9 +185,9 @@ namespace Hades.Installer
             return true;
         }
 
-        static bool OwnLetters { get { return L.Language != "ja" && L.Language != "ko" && !L.Language.StartsWith("zh", StringComparison.Ordinal); } }
+        static bool OwnLetters { get { return L.Language != "ja" && L.Language != "ko" && !L.Language.StartsWith("zh", StringComparison.Ordinal) && !L.Leftward; } }
 
-        // The typeface that Windows has for the letters of the language. Segoe UI has no Chinese, Japanese or Korean ones: where Windows is in
+        // The typeface that Windows has for the letters of the language (Segoe UI has those of Arabic, Hebrew and Persian). It has no Chinese, Japanese or Korean ones: where Windows is in
         // another language, it takes each from the first font that has it, and one word is drawn in two.
         static string Windows
         {
@@ -259,7 +259,7 @@ namespace Hades.Installer
         public static void Draw(IDeviceContext g, string text, Font font, Rectangle r, Color color, TextFormatFlags flags)
         {
             font = For(text, font);
-            TextRenderer.DrawText(g, text, font, r, color, flags);
+            Mirror.Text(g, text, font, r, color, flags);
             if (Overflows != null) Fit(g, text, font, r.Size, flags, "drawn at " + r.X + "," + r.Y);
         }
 

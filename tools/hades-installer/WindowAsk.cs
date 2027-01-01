@@ -32,7 +32,7 @@ namespace Hades.Installer
         {
             string details = (to.UsedBytes > 0 ? L.F("It holds {0} of files, which will be lost.", Words.Size(to.UsedBytes)) + "\r\n" : "") +
                              L.F("Hades is copied to it from {0}, which is only read. No other disk is touched.", from.ShownName) + "\r\n" +
-                             L.T("Do not unplug either of them, nor turn the PC off, while it lasts.");
+                             L.T("Do not unplug either of them, or turn the PC off, until it finishes.");
             return new ConfirmForm(L.T("EVERYTHING on this disk will be ERASED"), true, details, L.T("ERASE"), L.T("Erase and move"),
                                    to, new DiskBar(L.T("Now: it is all erased"), DiskMap.Now(to)), new DiskBar(L.T("After"), DiskMap.Erased(to, films)));
         }
@@ -49,7 +49,7 @@ namespace Hades.Installer
 
         static string CloseOrTake
         {
-            get { return L.T("You can close whatever has it open and start again, or let the installer take it: what those programs have open on it stops working for them."); }
+            get { return L.T("You can close whatever has it open and start again, or let the installer release it: what those programs have open on it stops working for them."); }
         }
 
         // A program has the drive that Hades moves from open
@@ -58,7 +58,7 @@ namespace Hades.Installer
             string details = L.T("A program has the drive that you move from open, and could write on it while it is copied. Nothing has been written.") + "\r\n\r\n";
             if (wsl) details += WslHolds + "\r\n\r\n";
             details += CloseOrTake;
-            return new ConfirmForm(L.T("Windows is using that drive"), false, details, null, L.T("Take it and move"), from);
+            return new ConfirmForm(L.T("Windows is using that drive"), false, details, null, L.T("Release it and move"), from);
         }
 
         // smaller: how much smaller the partition of that letter will be
@@ -68,7 +68,7 @@ namespace Hades.Installer
                     letter, Words.Size(smaller)) + "\r\n\r\n" +
                 L.F("Your files on {0}: are not erased. No other disk is touched.",
                     letter) + "\r\n" +
-                L.T("Do not turn the PC off while it lasts.") +
+                L.T("Do not turn the PC off until it finishes.") +
                 (secureNote.Length > 0 ? "\r\n\r\n" + secureNote : "");
             return new ConfirmForm(L.F("Make room on {0}: and install LibreELEC Hades", letter),
                                    false, details,
@@ -91,7 +91,7 @@ namespace Hades.Installer
                 L.T("The boot partition of Hades (Windows calls it LIBREELEC) is replaced whole: if you put anything there by hand, " +
                     "copy it first. What its diagnostics saved there (the folder hades-diag) is kept: the installer copies it into the " +
                     "new partition, checks it, and says so when it is done.") + "\r\n" +
-                L.T("Do not unplug the drive or turn the PC off while it lasts.") +
+                L.T("Do not unplug the drive or turn the PC off until it finishes.") +
                 others + (secureNote.Length > 0 ? "\r\n\r\n" + secureNote : "");
             // Translators: what the person types to confirm: a word, or two, in capitals where the language has them; at most 20 characters
             string word = L.T("UPDATE");
@@ -119,12 +119,12 @@ namespace Hades.Installer
                     "holds this one. Taking the partition from WSL may leave WSL without its Windows drives until WSL is " +
                     "restarted: if you have work in progress there, finish it first, or close WSL and update again.") + "\r\n\r\n";
             details += L.T(
-                "You can close whatever has it open and update again, or let the installer take the partition from those " +
-                "programs: what they have open on it stops working for them. Only that partition is taken, the one that is " +
+                "You can close whatever has it open and update again, or let the installer release the partition: what those " +
+                "programs have open on it stops working for them. Only that partition is released, the one that is " +
                 "replaced whole.\r\n\r\n" +
                 "If you are copying something from it right now, cancel and wait for the copy to end.");
             return new ConfirmForm(L.T("Windows is using that partition"), false, details, null,
-                                   L.T("Take it and update"), disk);
+                                   L.T("Release it and update"), disk);
         }
 
         // ... and when a code for the phone was going into it (KeyJob): the partition is not replaced, only one small file goes in
@@ -133,7 +133,7 @@ namespace Hades.Installer
             string details = L.T("A program has this drive open, and Windows lets nothing be written on it meanwhile. Nothing has been written.") + "\r\n\r\n";
             if (wsl) details += WslHolds + "\r\n\r\n";
             details += CloseOrTake + "\r\n\r\n" + L.T("If you are copying something to it right now, cancel and wait for the copy to end.");
-            return new ConfirmForm(L.T("Windows is using that drive"), false, details, null, L.T("Take it and go on"), disk);
+            return new ConfirmForm(L.T("Windows is using that drive"), false, details, null, L.T("Release it and continue"), disk);
         }
 
         // What was found of an image that LibreELEC Hades did not sign, or whose signature does not hold, in one line (the

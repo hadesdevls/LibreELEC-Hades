@@ -83,7 +83,8 @@ namespace Hades.Installer
             int at = MainForm.T(name, 4, 0, width - 8, 22) + 5;
             MainForm.R(frame, 0, at, width, High);
             int right = eye != null ? 54 : 18, tall = box.PreferredHeight;
-            box.SetBounds(Ui.S(18), (Ui.S(High) - tall) / 2, Ui.S(width - 18 - right), tall);
+            Mirror.Latin(box);
+            Mirror.Put(box, Ui.S(18), (Ui.S(High) - tall) / 2, Ui.S(width - 18 - right), tall);
             // (its square, not only its circle, is inside the round end of the capsule)
             if (eye != null) MainForm.R(eye, width - 49, (High - 38) / 2, 38, 38);
             at += High + 5;
@@ -111,7 +112,7 @@ namespace Hades.Installer
             Art.Fill(g, new RectangleF(0, 0, Width - 0.5f, Height - 0.5f), Ui.Sf(High / 2), BackColor, Ui.Hair, Ui.Sf(1.5f));
             if (Arrow)
             {
-                float x = Width - Ui.Sf(28), y = Height / 2f + Ui.Sf(1), k = Ui.Sf(5);
+                float x = Mirror.On ? Ui.Sf(28) : Width - Ui.Sf(28), y = Height / 2f + Ui.Sf(1), k = Ui.Sf(5);
                 using (var pen = new Pen(Ui.Soft, Ui.Sf(1.8f)))
                     g.DrawLines(pen, new[] { new PointF(x - k, y - k / 2), new PointF(x, y + k / 2), new PointF(x + k, y - k / 2) });
             }
@@ -145,6 +146,7 @@ namespace Hades.Installer
             box.HandleCreated += delegate { Ui.DarkControl(box); };
             box.GotFocus += delegate { frame.Invalidate(); };
             box.LostFocus += delegate { frame.Invalidate(); };
+            box.EnabledChanged += delegate { name.ForeColor = box.Enabled ? Ui.Text : Ui.Faint; frame.Invalidate(); box.Invalidate(); };
             box.SelectedIndexChanged += delegate { if (Chosen != null) Chosen(); };
             frame.Click += delegate { box.Focus(); box.DroppedDown = true; };
             seen.Controls.Add(box);
@@ -168,8 +170,9 @@ namespace Hades.Installer
             Rectangle room = e.Bounds;
             if (!closed) { room.X += Ui.S(12); room.Width -= Ui.S(16); }
             string text = Convert.ToString(box.Items[e.Index]);
-            TextRenderer.DrawText(e.Graphics, text, box.Font, room, on ? Ui.PrimaryText : Ui.Text, paper,
-                                  TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            using (Mirror.Of(e.Graphics, e.Bounds.Width, e.Bounds.X))
+                Ui.Draw(e.Graphics, text, Ui.F(16.5f), room, on ? Ui.PrimaryText : box.Enabled ? Ui.Text : Ui.Faint,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
         }
 
         // How tall its name is at that width
@@ -185,7 +188,8 @@ namespace Hades.Installer
         {
             BackColor = Parent.BackColor;
             frame.BackColor = box.BackColor = Ui.Field;
-            box.ForeColor = name.ForeColor = Ui.Text;
+            box.ForeColor = Ui.Text;
+            name.ForeColor = box.Enabled ? Ui.Text : Ui.Faint;
             head = Math.Max(head, Head(width));
             box.Font = Ui.Plain(16.5f);
             int at = MainForm.T(name, 4, 0, width - 8, head) + 5;
@@ -194,8 +198,8 @@ namespace Hades.Installer
             const int edge = 3;
             int wide = Ui.S(width - Edge - Arrow), button = SystemInformation.VerticalScrollBarWidth + 2 * edge, tall = box.Height - 2 * edge;
             seen.BackColor = Ui.Field;
-            seen.SetBounds(Ui.S(Edge), (Ui.S(High) - tall) / 2, wide, tall);
-            box.SetBounds(-edge, -edge, wide + edge + button, 0, BoundsSpecified.X | BoundsSpecified.Y | BoundsSpecified.Width);
+            Mirror.Put(seen, Ui.S(Edge), (Ui.S(High) - tall) / 2, wide, tall);
+            Mirror.Put(box, -edge, -edge, wide + edge + button, 0, BoundsSpecified.X | BoundsSpecified.Y | BoundsSpecified.Width);
             int most = 0;
             foreach (object o in box.Items) most = Math.Max(most, TextRenderer.MeasureText(Convert.ToString(o), box.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width);
             most = Math.Max(box.Width, most + Ui.S(20) + button);
@@ -251,7 +255,9 @@ namespace Hades.Installer
         public Amount(string of)
         {
             unit.Text = of;
+            unit.Fixed = true;
             box.Of = this;
+            box.RightToLeft = RightToLeft.No; // (a number and its unit are written from left to right in every language)
             box.BorderStyle = BorderStyle.None;
             box.TextAlign = HorizontalAlignment.Right;
             box.MaxLength = 5;

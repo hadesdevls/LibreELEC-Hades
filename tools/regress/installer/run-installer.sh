@@ -58,10 +58,13 @@
 #            REGRESS_LE_BUILD
 #   phonekey the code for one phone that the two installers leave in a drive whose TV shows nothing (phone_key_test.py): its
 #            picture against what the encoder of Kodi gives, module by module (29 codes, versions 1 to 25); the same bytes in
-#            the same order as the installer for Windows; and with programs of others, those of the build tree of
+#            the same order as the installer for Windows, and so the note that asks for the version before; and with programs of others, those of the build tree of
 #            REGRESS_LE_BUILD: fsck.fat, every other file as it was, and hades_key_code() of the init with the busybox of the
 #            image, which finds the same letters. NOT-RUN without REGRESS_LE_BUILD. The vectors of the two installers are
 #            made by mk-key-vectors.sh
+#   leftward the window of the installer for Linux in Arabic, Hebrew and Persian (rtl_test.py): 20,000 lines made up and every text of
+#            the installer in those languages, ordered and joined as fribidi does it; letters that are not joined, and brackets that are not
+#            turned, must fail it. NOT-RUN without libfribidi.so.0
 #   raidinfo tools/hades-raid-info/hades-raid-info.py, which reads how the RAID of an AMD motherboard describes itself, on
 #            disks that are files (raid_info_test.py): it opens them to read only and reads the three areas that it says; the
 #            marks and numbers of a description come out, and no name, serial number or text of the disks; and it says which
@@ -322,7 +325,7 @@ stage_moved() {
 stage_phonekey() {
   local T=$RG_W/phonekey L=$RG_W/logs/phonekey.log v
   if [ -z "${REGRESS_LE_BUILD:-}" ]; then rg_item phonekey NOT-RUN "REGRESS_LE_BUILD is not set"; return 0; fi
-  rg_le_tree "$T/le" $SCRIPT tools/hades-installer/KeyVectors.cs packages/sysutils/busybox/scripts/init ||
+  rg_le_tree "$T/le" $SCRIPT tools/hades-installer/KeyVectors.cs tools/hades-installer/BackTests.cs packages/sysutils/busybox/scripts/init ||
     { rg_item phonekey FAILED "no installers, or no init, at $REGRESS_LE_REF"; return 1; }
   mkdir -p "$T/le/tools/regress/installer" "$T/work"
   cp "$HERE/phone_key_test.py" "$T/le/tools/regress/installer/"
@@ -332,4 +335,23 @@ stage_phonekey() {
   rg_rm "$T"
 }
 
-rg_main "texts cards host image outside same mutants moved phonekey raidinfo beside besideuml" "$@"
+stage_leftward() {
+  local T=$RG_W/leftward L=$RG_W/logs/leftward v m
+  rg_fresh "$T"
+  take "$T" || { rg_item leftward FAILED "no installer"; return 1; }
+  rg_log "$L.log" env INSTALLER="$T/inst.py" $RG_PY "$HERE/rtl_test.py"
+  if grep -a -q '^NOT-RUN' "$L.log"; then rg_item leftward NOT-RUN "$(grep -a -m1 '^NOT-RUN' "$L.log")"; return 0; fi
+  v=$(rg_pass "$L.log" '^ALL PASSED$' '^FAIL: ')
+  rg_item leftward "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$L.log") of 2"
+  for m in "joined|s/'medial' if behind and ahead/'initial' if behind and ahead/|a letter between two others joins one side alone" \
+           "turned|s/c.translate(MIRRORED) if x % 2/c.translate(MIRRORED) if x % 7 == 6/|the brackets are not turned"; do
+    sed "$(cut -d'|' -f2 <<< "$m")" "$T/inst.py" > "$T/mutant.py"
+    cmp -s "$T/inst.py" "$T/mutant.py" && { rg_item "leftward-mutant.${m%%|*}" FAILED "the mutant does not apply"; continue; }
+    rg_log "$L-${m%%|*}.log" env INSTALLER="$T/mutant.py" $RG_PY "$HERE/rtl_test.py" 2000
+    v=$(rg_fails "$L-${m%%|*}.log" 2 '^FAIL: ')
+    rg_item "leftward-mutant.${m%%|*}" "$(rg_say "$v")" "${m##*|}: $(rg_rest "$v")"
+  done
+  rg_rm "$T"
+}
+
+rg_main "texts cards host image outside same mutants moved phonekey leftward raidinfo beside besideuml" "$@"

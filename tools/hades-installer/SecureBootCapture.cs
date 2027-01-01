@@ -1,7 +1,9 @@
 // LibreELEC Hades installer for Windows: the window of Secure Boot drawn with made-up disks (--capture), with checks of what it does.
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Windows.Forms;
 
 namespace Hades.Installer
 {
@@ -50,7 +52,7 @@ namespace Hades.Installer
                 Pump(delegate { return true; }, 1);
                 // offered, and off to begin with (a drive that has no Hades); the notice says what Secure Boot has to be
                 offered = form.SecureKnown && form.SecureCanBeSet && !form.SecureTicked;
-                noticeOff = Pc.SecureBoot != 1 || form.NoticeText.Contains(L.T("Secure Boot is turned on in this PC: turn on “Start with Secure Boot” in More options, and Hades starts with it"));
+                noticeOff = form.NoticeText.Contains(L.T("Secure Boot is turned on in this PC: Hades can start with it, and you choose that before anything is written"));
                 Save(form, Path.Combine(directory, "21-secure-off.png"));
                 // the disk that has Hades with its certificate: the box starts ticked there (nothing was set yet), and off again on the other
                 form.SelectDisk(has);
@@ -72,7 +74,7 @@ namespace Hades.Installer
                 Pump(delegate { return !form.Scanning; }, 180);
                 Pump(delegate { return true; }, 1);
                 ticksWithYes = form.SecureTicked && asked == 2;
-                noticeOn = Pc.SecureBoot != 1 || form.NoticeText.Contains(L.T("Hades will start with Secure Boot: the first time, a blue screen asks you to accept its key, and this " +
+                noticeOn = form.NoticeText.Contains(L.T("Hades will start with Secure Boot: the first time, a blue screen asks you to accept its key, and this " +
                     "program tells you how"));
                 Save(form, Path.Combine(directory, "22-secure-on.png"));
                 // unticked by the user (no question for that), it stays unticked on the disk that has Hades with its certificate
@@ -106,17 +108,23 @@ namespace Hades.Installer
                 all.SecureBoot = 1; all.ThirdPartyCa = 0; all.BitLocker = 1;
                 var plain = new Enroll.Look();
                 plain.SecureBoot = 1; plain.ThirdPartyCa = 1; plain.BitLocker = 0;
-                using (ConfirmForm c = MainForm.AskSecureForm(all))
+                using (SecureSheet c = MainForm.AskSecureForm(all))
                 {
                     c.Show();
                     Save(c, Path.Combine(directory, "26-secure-explain-all.png"));
                     wording &= c.Said.Contains("BitLocker") && c.Said.Contains("3rd Party") && c.Said.Contains("MOK") && c.ActionReady;
                 }
-                using (ConfirmForm c = MainForm.AskSecureForm(plain))
+                using (SecureSheet c = MainForm.AskSecureForm(plain))
                 {
                     c.Show();
                     Save(c, Path.Combine(directory, "27-secure-explain.png"));
                     wording &= !c.Said.Contains("BitLocker") && !c.Said.Contains("3rd Party") && c.Said.Contains("4");
+                }
+                using (SecureSheet c = MainForm.AskSecureForm(plain, true))
+                {
+                    c.Show();
+                    Save(c, Path.Combine(directory, "33-secure-before-install.png"));
+                    wording &= c.Said.Contains(L.T("If the drive is for another PC")) && c.Said.Contains("MOK");
                 }
                 // the last panel: the code, the key by hand, the key that was kept, and no Secure Boot
                 var withCode = new SbJob();
@@ -151,6 +159,8 @@ namespace Hades.Installer
                     wording &= c.Said.Contains(inTpm);
                 }
                 has.KeyInTpm = false;
+                string wrong = SecureStarts(path, stick, has);
+                wording &= wrong.Length == 0;
                 bool ok = offWithout && texted && offered && noticeOff && noticeOn && staysWithNo && ticksWithYes && followsDisk && keepsUnticked && askedOnce && wording;
                 if (!ok) ++captureFailures;
                 File.WriteAllText(Path.Combine(directory, "20-secure-state.txt"),
@@ -158,8 +168,83 @@ namespace Hades.Installer
                                   "; one that can: offered and off for a drive without Hades: " + offered + "; the notice of this PC says what Secure Boot has to be: " +
                                   (noticeOff && noticeOn) + "; a No leaves it unticked: " + staysWithNo + "; a Yes ticks it and the image is read through: " + ticksWithYes +
                                   "; the Hades that has its certificate starts ticked: " + followsDisk + "; unticked by the user it stays so: " + keepsUnticked +
-                                  "; the explanation is asked once for each tick: " + askedOnce + "; the texts say what they have to: " + wording + "\r\n");
+                                  "; the explanation is asked once for each tick: " + askedOnce + "; the texts say what they have to: " + wording + (wrong.Length > 0 ? "; starting with nothing said of it: NOT" + wrong : "") + "\r\n");
             }
+        }
+
+        // A PC that has Secure Boot on, and a person who said nothing of it: before Hades goes on a drive it is asked, once, and what is answered is
+        // done; and without an image yet, the box can be ticked and waits for the one that comes. What was not as it has to be: "".
+        static string SecureStarts(string path, DiskInfo stick, DiskInfo has)
+        {
+            string wrong = "", erased = "";
+            int asked = 0;
+            var answer = DialogResult.Cancel;
+            var orders = new List<string>();
+            Action<string> before = Operations.Asked;
+            Operations.Asked = delegate(string what) { orders.Add(what); };
+            MainForm.SecureChoice = delegate { ++asked; return answer; };
+            var person = new Timer { Interval = 40 };
+            person.Tick += delegate { foreach (Form f in Forms()) { var q = f as ConfirmForm; if (q != null && q.Visible) { erased += q.Said; q.AnswerYes(); } } };
+            person.Start();
+            Action<string, bool> must = delegate(string what, bool so) { if (!so) wrong += " " + what + ";"; };
+            try
+            {
+                foreach (DialogResult one in new[] { DialogResult.Cancel, DialogResult.No, DialogResult.OK })
+                {
+                    ImageFile.Release();
+                    using (var form = new MainForm(path))
+                    {
+                        answer = one;
+                        asked = 0;
+                        erased = "";
+                        orders.Clear();
+                        form.Show();
+                        Pump(delegate { return !form.Scanning; }, 180);
+                        form.SelectDisk(stick);
+                        Pump(delegate { return form.GoReady; }, 30);
+                        form.PressGo();
+                        Pump(delegate { return orders.Count > 0; }, one == DialogResult.Cancel ? 2 : 60);
+                        Pump(delegate { return true; }, 1);
+                        string note = L.T("Secure Boot: the installer makes a key for this PC and, when it is done, shows you a 4-digit code to type on the blue screen of the first start.");
+                        must(one + ": it is asked once (" + asked + ")", asked == 1);
+                        if (one == DialogResult.Cancel) must("to stop writes nothing", orders.Count == 0 && erased.Length == 0 && !form.SecureTicked);
+                        else must(one + ": it goes on by itself, with what was answered (" + string.Join("; ", orders.ToArray()) + ")", orders.Count == 1 && form.SecureTicked == (one == DialogResult.OK) &&
+                                  erased.Contains(note) == (one == DialogResult.OK));
+                        if (one != DialogResult.No) continue;
+                        must("without it, the question of the erase says what the BIOS needs", erased.Contains(MainForm.SecureOffForTest));
+                        form.HideDone();
+                        Pump(delegate { return form.GoReady; }, 30);
+                        form.PressGo();
+                        Pump(delegate { return orders.Count > 1; }, 30);
+                        must("the next drive is not asked about again", asked == 1 && orders.Count == 2);
+                    }
+                }
+                ImageFile.Release();
+                using (var form = new MainForm(null))
+                {
+                    form.Show();
+                    Pump(delegate { return !form.Scanning; }, 60);
+                    form.SelectDisk(stick);
+                    Pump(delegate { return true; }, 1);
+                    bool could = form.SecureCanBeSet && form.SecureText == L.T("Only if this PC keeps Secure Boot turned on.");
+                    MainForm.SecureAnswer = delegate { return true; };
+                    form.ClickSecure();
+                    MainForm.SecureAnswer = null;
+                    must("with no image yet it can be ticked", could && form.SecureTicked);
+                    form.ChooseImageForTest(path);
+                    Pump(delegate { return !form.Scanning && form.ImageRead; }, 180);
+                    must("... and it stays so for the image that comes", form.SecureTicked);
+                }
+            }
+            finally
+            {
+                person.Stop();
+                person.Dispose();
+                Operations.Asked = before;
+                MainForm.SecureChoice = null;
+                ImageFile.Release();
+            }
+            return wrong;
         }
     }
 }

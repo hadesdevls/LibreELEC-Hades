@@ -229,7 +229,7 @@ namespace Hades.Installer
         {
             string m = (maker ?? "").Trim().ToLowerInvariant();
             if (m.Length == 0) return null;
-            if (m.Contains("asus")) return laptop ? "Esc" : "F8";
+            if (m.Contains("asus") && !m.Contains("asustor")) return laptop ? "Esc" : "F8";
             if (m.Contains("micro-star") || m == "msi" || m.StartsWith("msi ")) return "F11";
             if (m.Contains("gigabyte")) return "F12";
             if (m.Contains("asrock")) return "F11";
@@ -238,6 +238,11 @@ namespace Hades.Installer
             if (m.Contains("lenovo")) return "F12";
             if (m.Contains("acer")) return "F12";
             if (m.Contains("intel")) return "F10";
+            // the small PCs that people put by the TV (AZW: Beelink), and the ones whose boards say it so
+            if (m == "azw" || m.StartsWith("azw ") || m.Contains("beelink") || m.Contains("gmktec") || m.Contains("minisforum") || m.Contains("micro computer (hk)") || m.Contains("geekom") || m.Contains("shuttle"))
+                return "F7";
+            if (m.Contains("toshiba") || m.Contains("dynabook") || m.Contains("fujitsu") || m == "framework" || m.StartsWith("framework ") || m == "razer" || m.StartsWith("razer ") || m.StartsWith("huawei")) return "F12";
+            if (m.Contains("biostar")) return "F9";
             return null;
         }
 
@@ -452,10 +457,16 @@ namespace Hades.Installer
 
         // ---- the texts (made here, so that the self-test and the screenshots show them as they are said)
 
+        // (the guide and README.txt have this same list)
+        public static string CommonKeys
+        {
+            get { return L.T("Common keys: ASUS F8 (laptops Esc); MSI and ASRock F11; Gigabyte, Dell, Lenovo and Acer F12; HP F9; Intel NUC F10; many mini PCs F7. It can change from one model " +
+                             "to another: the manual of the PC says it for sure."); }
+        }
+
         static string KeyText(string key)
         {
-            string keys = L.T("Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, " +
-                              "Intel NUC F10. The manual of the PC says it for sure.");
+            string keys = CommonKeys;
             if (key == null)
                 return L.Sentences(L.T("Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive " +
                                        "with LibreELEC Hades."), keys);
@@ -487,7 +498,7 @@ namespace Hades.Installer
                         return sb.ToString();
                     }
                 case Outcome.NotUefi:
-                    return L.Paragraphs(L.T("This PC starts Windows in the old way (BIOS, not UEFI), so Windows cannot choose what it starts next."), KeyText(key));
+                    return L.Paragraphs(L.T("This PC starts Windows in legacy mode (BIOS, not UEFI), so Windows cannot choose what it starts next."), KeyText(key));
                 case Outcome.CannotRead:
                     return L.Paragraphs(why != null
                                             ? L.F("Windows did not let this program read the boot settings of the PC ({0}). Nothing was changed.", why)
@@ -971,7 +982,7 @@ namespace Hades.Installer
                 catch (Win32Exception)
                 {
                     MessageBox.Show(L.T("Restarting into LibreELEC Hades needs the administrator permission that Windows has just asked for."),
-                                    Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                    Title, MessageBoxButtons.OK, MessageBoxIcon.Information, MessageBoxDefaultButton.Button1, Mirror.Boxes);
                 }
                 return 0;
             }

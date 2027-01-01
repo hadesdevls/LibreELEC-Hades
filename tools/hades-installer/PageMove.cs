@@ -48,7 +48,7 @@ namespace Hades.Installer
         {
             base.Words();
             Title.Text = L.T("Move to another disk");
-            where.Text = list.AccessibleName = L.T("The disk it goes to");
+            where.Text = list.AccessibleName = L.T("Destination disk");
             missing.Text = L.T("Don't see your disk?");
             card.Shown = card.Shown ?? Of.ToolDrive;
             Say();
@@ -58,9 +58,9 @@ namespace Hades.Installer
         {
             string goes = Ready && found.Films > 0 ? L.T("Hades with your settings, your add-ons and their accounts, your library, and what your space for films has.")
                                                    : L.T("Hades with your settings, your add-ons and their accounts, and your library.");
-            what.Tell("move", L.T("What goes"), Ready ? L.Sentences(goes, L.F("About {0}.", Installer.Words.Size(found.Taken)),
+            what.Tell("move", L.T("What is moved"), Ready ? L.Sentences(goes, L.F("About {0}.", Installer.Words.Size(found.Taken)),
                                                                           found.Shares ? L.T("What else is on that disk stays there.") : "") : goes, false);
-            stays.Tell("shield", L.T("The drive that you move from"),
+            stays.Tell("shield", L.T("Source drive"),
                        L.Sentences(L.T("It is only read, and stays as it is, with your accounts on it."),
                                    L.T("Before you give it to somebody, remove Hades from it and choose there to overwrite everything it held.")), false);
             DiskInfo to = Chosen;
@@ -131,7 +131,7 @@ namespace Hades.Installer
         {
             string said = L.T("The disk that Windows starts from is never offered, nor any with this program or your user files on it.");
             if (found != null) foreach (KeyValuePair<DiskInfo, string> o in found.Others) said += "\r\n\r\n•  " + o.Key.Title + "\r\n    " + o.Value;
-            said += "\r\n\r\n" + L.T("To put Hades next to what a disk already has, install it there with this program and put back a copy of your settings.");
+            said += "\r\n\r\n" + L.T("To put Hades next to what a disk already has, install it there with this program and restore a copy of your settings.");
             Note.Show(FindForm(), missing.Text, said);
         }
 
@@ -171,7 +171,7 @@ namespace Hades.Installer
             if (Ready)
             {
                 int foot = all - y - 14 - 24;
-                missing.SetBounds(Ui.S(20), Ui.S(foot), Ui.LabelWidth(missing) + Ui.S(6), Ui.S(24));
+                Mirror.Put(missing, Ui.S(20), Ui.S(foot), Ui.LabelWidth(missing) + Ui.S(6), Ui.S(24));
                 // (whole rows, as in the list of the drives where Hades is put)
                 int room = foot - 8 - at, shown = Math.Max(1, Math.Min(list.Items.Count, room / DriveList.Row));
                 list.ItemHeight = Ui.S(DriveList.Row);

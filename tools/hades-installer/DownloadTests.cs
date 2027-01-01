@@ -659,6 +659,51 @@ namespace Hades.Installer
                         OriginCheck c = got == null ? null : Release.Check(got, Engine.FileHash(got, null, null), Release.PublisherKeys());
                         Check("... and the installer takes it as signed by LibreELEC Hades", c != null && c.Result == Origin.Verified && c.Catalog && c.Version == "2.0");
                     }
+                    // the program has an image already: which one it is, and that there is nothing newer
+                    string mine = Path.Combine(dir, "LibreELEC-Hades-2.0-Generic.x86_64.img.gz"), away = Path.Combine(dir, "elsewhere");
+                    Directory.CreateDirectory(away);
+                    using (var form = new DownloadForm(s.Open, Base, away) { Have = mine })
+                    {
+                        form.Show();
+                        Pump(delegate { return form.Answered; }, 60);
+                        string noted = form.Noted, go = form.GoText;
+                        form.Pick(1);
+                        Pump(delegate { return true; }, 1);
+                        bool other = form.GoText.StartsWith("Download (") && form.Noted.Contains("1.4 is not the newest release");
+                        form.Pick(0);
+                        s.Asked.Clear();
+                        form.Start();
+                        Pump(delegate { return !form.Downloading; }, 60);
+                        Check("... with the newest image there already it says so and uses it, checked, without downloading it again: " + noted + " (" + go + ")", other && go == "Use this one" &&
+                              noted.Contains("You have the image of 2.0 already") && form.ImagePath == mine && Directory.GetFiles(away).Length == 0 && !s.Asked.Exists(u => u.EndsWith(".img.gz")));
+                    }
+                    byte[] good = File.ReadAllBytes(mine), changed = (byte[])good.Clone();
+                    changed[changed.Length / 2] ^= 1;
+                    File.WriteAllBytes(mine, changed);
+                    using (var form = new DownloadForm(s.Open, Base, away) { Have = mine })
+                    {
+                        form.Show();
+                        Pump(delegate { return form.Answered; }, 60);
+                        form.Start();
+                        Pump(delegate { return form.ImagePath != null; }, 60);
+                        Check("... and where that one is not what its name says, the release is downloaded, and that one stays as it is", form.ImagePath == Path.Combine(away, Path.GetFileName(mine)) &&
+                              Sha(File.ReadAllBytes(mine), 0, changed.Length) == Sha(changed, 0, changed.Length));
+                    }
+                    File.WriteAllBytes(mine, good);
+                    Directory.Delete(away, true);
+                    Trouble.RoomForTest = 1000;
+                    using (var form = new DownloadForm(s.Open, Base, away = Path.Combine(directory, "no-room")))
+                    {
+                        Directory.CreateDirectory(away);
+                        form.Show();
+                        Pump(delegate { return form.Answered; }, 60);
+                        s.Asked.Clear();
+                        form.Start();
+                        Check("... a folder with no room for it is told before the first byte: " + form.StatusText, !form.Downloading && form.StatusText.Contains("That folder has") && s.Asked.Count == 0 &&
+                              Directory.GetFiles(away).Length == 0);
+                    }
+                    Trouble.RoomForTest = -1;
+                    Directory.Delete(away, true);
                     using (var form = new DownloadForm(s.Open, Base, dir))
                     {
                         form.Show();
@@ -1031,7 +1076,7 @@ namespace Hades.Installer
                     form.Start();
                     Pump(delegate { return Matches(form.StatusText, L.T("Downloading: {0} of {1}")); }, 30);
                     // (the picture shows a download well under way: the bytes of a gigabyte are not sent here)
-                    form.ShowProgress(Channel.Downloading, 431L << 20, 1112539136);
+                    form.ShowProgress(Channel.Downloading, 431L << 20, 1112539136, 11.6e6);
                     Pump(delegate { return true; }, 1);
                     Save(form, Path.Combine(directory, "38-download-progress.png"));
                     form.ClickCancel();

@@ -290,16 +290,7 @@ namespace Hades.Installer
             Check("move: one that never started: a new installation is what it needs",
                   (MoveRefused(delegate(SparseDisk d) { ChangeText(d, MoveStorage, MoveFilms, "xplease_resize_me", ".please_resize_me"); }) ?? "").Contains("has not started yet"));
             Check("move: an update that was cut short: started first",
-                  MoveRefused(delegate(SparseDisk d) {
-                      // (a name of the root of the FAT: its long name goes before it, as Fat.cs reads it)
-                      Fat16 fat;
-                      string why;
-                      fat = Fat16.Open(delegate(long at, int n) { return d.Get(MoveSystem + at, n); }, MoveStorage - MoveSystem, out why);
-                      byte[] root = (byte[])fat.Root.Clone(), name = LongName(".hades-update-journal", "HADES-~1   ");
-                      int e = 0;
-                      while (root[e] != 0) e += 32;
-                      name.CopyTo(root, e);
-                      d.Put(MoveSystem + fat.RootAt, root); }) == off);
+                  MoveRefused(delegate(SparseDisk d) { MoveRootName(d, ".hades-update-journal", "HADES-~1   "); }) == off);
             string repair = "Check and repair";
             Check("move: boot menus that are not those of LibreELEC Hades: checked and repaired first", (MoveRefused(delegate(SparseDisk d) {
                 ChangeText(d, MoveSystem, MoveStorage, "disk=UUID=", "disk=uuid="); }) ?? "").Contains(repair));
@@ -309,6 +300,18 @@ namespace Hades.Installer
 
             FilmsOfAnInstall();
             LuksTests();
+        }
+
+        // An empty file at the top of the system partition: its long name goes before it, as Fat.cs reads it
+        static void MoveRootName(SparseDisk d, string name, string shortName)
+        {
+            string why;
+            Fat16 fat = Fat16.Open(delegate(long at, int n) { return d.Get(MoveSystem + at, n); }, MoveStorage - MoveSystem, out why);
+            var root = (byte[])fat.Root.Clone();
+            int e = 0;
+            while (root[e] != 0) e += 32;
+            LongName(name, shortName).CopyTo(root, e);
+            d.Put(MoveSystem + fat.RootAt, root);
         }
 
         // A name of a FAT with its long one before it

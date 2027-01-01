@@ -81,23 +81,26 @@ namespace Hades.Installer
 #endif
         }
 
-        static string StageText(string stage, long done, long total)
+        // rate: bytes a second (Countdown); 0: not known
+        static string StageText(string stage, long done, long total, double rate = 0)
         {
             string a = Words.Size(done), b = Words.Size(total);
-            if (stage == Engine.Verifying) return L.F("Verifying...  {0} of {1}", a, b);
-            if (stage == Engine.Writing) return L.F("Writing...  {0} of {1}", a, b);
+            if (stage == Engine.Verifying) return Countdown.Line(L.F("Verifying...  {0} of {1}", a, b), total - done, rate);
+            if (stage == Engine.Writing) return Countdown.Line(L.F("Writing...  {0} of {1}", a, b), total - done, rate, true);
             if (stage == Engine.Reading) return L.F("Reading the image...  {0} of {1}", a, b);
             return L.F("Checking the image...  {0} of {1}", a, b);
         }
 
         internal static Engine.Progress Bar(Report report)
         {
+            // (writing and reading back go each at its own pace)
+            Countdown writing = new Countdown(), verifying = new Countdown();
             return delegate(string stage, long done, long total)
             {
                 double part = total > 0 ? (double)done / total : 0;
                 // writing is the first 60 % of the bar, reading back the rest
                 int permille = (int)(stage == Engine.Verifying ? 600 + 400 * part : 50 + 550 * part);
-                report(permille, StageText(stage, done, total));
+                report(permille, StageText(stage, done, total, (stage == Engine.Verifying ? verifying : writing).At(done)));
             };
         }
 

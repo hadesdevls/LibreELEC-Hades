@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present Hades
 '''phone_key_test.py: the code for one phone that the installer for Linux leaves in a drive (phone-code), against what others make
-and read.
+and read; and the note that asks Hades for the version before (go-back).
 
   phone_key_test.py <folder>   the tests, with an empty folder of its own:
       - the QR code of each text of qr_texts, module by module, against what the encoder of Kodi gave (Codes of KeyVectors.cs)
       - what it writes on the partitions of KeyVectors.cs, against Steps, which the self-test of the installer for Windows holds to
-        as well: the two write the same bytes in the same order
+        as well: the two write the same bytes in the same order; and so the note of go-back, against BackSteps of BackTests.cs
       - each of those partitions, once written: fsck.fat finds nothing, mcopy gives every other file as it was, and
         hades_key_code() of the init of the image, run by the busybox of the image, finds the same letters in the file; and in
         the files made by hand, what the installer finds in them. With the programs of the build tree of REGRESS_LE_BUILD; NOT-RUN
@@ -30,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.join(HERE, '..', '..')
 INSTALLER = os.environ.get('INSTALLER') or os.path.join(TOOLS, 'hades-installer-linux', 'LibreELEC-Hades-Installer.py')
 VECTORS = os.path.join(TOOLS, 'hades-installer', 'KeyVectors.cs')
+BACK_STEPS = os.path.join(TOOLS, 'hades-installer', 'BackTests.cs')
 INIT = os.path.join(TOOLS, '..', 'packages', 'sysutils', 'busybox', 'scripts', 'init')
 FIRST, SECOND = 'Lib-reELEC_Hades012345', 'zYxWvUtSrQpOnMlKjIhGfE'  # (codes made up)
 NOW = time.struct_time((2026, 12, 22, 5, 6, 7, 1, 356, 0))
@@ -85,6 +86,58 @@ def cases(m, boot, used):
     return out
 
 
+def by_hand(m, before, full=False):
+    '''A partition with what somebody made by hand to ask for the version before, as BackByHand of BackTests.cs makes it: a file with a
+    long name, an empty one and an empty folder; full: a folder with something in it, which asks for nothing.'''
+    fat, p = m.Fat16(lambda o, n: bytes(before[o:o + n]), len(before)), bytearray(before)
+    at, free = fat.root_at, [2]
+    while p[at]:
+        at += 32
+
+    def entry(name, short, first, size, folder=False):
+        nonlocal at
+        e = bytearray(m._long_name(name, short) if name else short.encode() + bytes(21))
+        e[-21], e[-6:] = 0x10 if folder else 0x20, struct.pack('<HI', first, size)
+        p[at:at + len(e)] = e
+        at += len(e)
+
+    def cluster():
+        while p[fat.fat_at + 2 * free[0]] or p[fat.fat_at + 2 * free[0] + 1]:
+            free[0] += 1
+        for copy in range(2):
+            where = fat.fat_at + copy * fat.fat_sectors * m.SECTOR + 2 * free[0]
+            p[where:where + 2] = b'\xff\xff'
+        return free[0]
+
+    if not full:
+        first = cluster()
+        where = fat.cluster_at(first)
+        p[where:where + 15] = b'go back, please'
+        entry('go-back please.txt.txt', 'GO-BAC~1TXT', first, 15)
+        entry(None, 'GO-BACK    ', 0, 0)
+    first = cluster()
+    where = fat.cluster_at(first)
+    for i, name in enumerate((b'.          ', b'..         ') + ((b'HOMEWORKTXT',) if full else ())):
+        p[where + 32 * i:where + 32 * i + 12] = name + (b' ' if i == 2 else b'\x10')
+    p[where + 26:where + 28] = struct.pack('<H', first)  # ("." is the folder itself)
+    entry(*(('Go-Back to school', 'GO-BAC~3   ') if full else ('Go-back', 'GO-BAC~2   ')), first, 0, True)
+    return bytes(p)
+
+
+def back_cases(m, boot, used):
+    '''As cases(), of the note that asks for the version before; and at the end whether it asks for it.'''
+    out = []
+    for what, before, put in (('the note goes in', boot, True), ('... next to a folder of somebody', by_hand(m, used, True), True), ('... taken off', None, False),
+                              ('those that somebody made by hand, taken off', by_hand(m, used), False)):
+        before = out[0][3] if before is None else before
+        steps = m.KeyChange.go_back(lambda o, n: bytes(before[o:o + n]), len(before), put, NOW).steps
+        after = bytearray(before)
+        for at, data in steps:
+            after[at:at + len(data)] = data
+        out.append((what, before, steps, bytes(after), put))
+    return out
+
+
 def steps_said(steps):
     '''How many steps, and the SHA-256 of them: of each, where it goes (8 bytes, the low one first) and its bytes.'''
     return f'{len(steps)} ' + hashlib.sha256(b''.join(struct.pack('<Q', at) + data for at, data in steps)).hexdigest()
@@ -119,6 +172,11 @@ def main(folder):
     all_cases = cases(m, vectors['Boot'], vectors['BootUsed'])
     now = '|'.join(steps_said(c[2]) for c in all_cases)
     check(f'fat: what it writes in each of the {len(all_cases)} cases is what the installer for Windows writes', now == said['Steps'])
+    back = back_cases(m, vectors['Boot'], vectors['BootUsed'])
+    with open(BACK_STEPS, encoding='utf-8') as f:
+        theirs = ''.join(re.findall(r'"([^"]*)"', re.search(r'const string BackSteps = ([^;]*);', f.read()).group(1)))
+    now = '|'.join(steps_said(c[2]) for c in back)
+    check(f'fat: ... and in the {len(back)} of the note that asks for the version before' + ('' if now == theirs else f': {now}'), now == theirs)
 
     build = os.environ.get('REGRESS_LE_BUILD')
     if not build:
@@ -171,6 +229,29 @@ def main(folder):
         for name in sorted(ours & set(there[0])):
             path = os.path.join(folder, f'{i}-before-files', name)
             check(f'{what}: before, what the installer finds in {name} is what the init finds', m.phone_key_in(there[0][name]) == of_init(path))
+    for i, (what, before, steps, after, put) in enumerate(back):
+        there = []
+        for name, data in (('before', before), ('after', after)):
+            path = os.path.join(folder, f'back-{i}-{name}')
+            with open(path, 'wb') as f:
+                f.write(data)
+            os.mkdir(path + '-files')
+            subprocess.run([os.path.join(tools, 'bin', 'mcopy'), '-s', '-n', '-i', path, '::/*', path + '-files/'], check=True)
+            tree = {}
+            for base, folders, names in os.walk(path + '-files'):
+                for x in names:
+                    with open(os.path.join(base, x), 'rb') as f:
+                        tree[os.path.relpath(os.path.join(base, x), path + '-files')] = f.read()
+                tree.update({os.path.relpath(os.path.join(base, x), path + '-files') + '/': None for x in folders})
+            there.append(tree)
+        r = subprocess.run([os.path.join(tools, 'sbin', 'fsck.fat'), '-n', '-v', os.path.join(folder, f'back-{i}-after')], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        check(f'go-back, {what}: fsck.fat finds nothing' + (f': {r.stdout[-400:]}' if r.returncode else ''), r.returncode == 0)
+        # (as hades_trial_asked() of the init looks for it: any file whose name starts so, or a folder with nothing in it)
+        asks = [[k for k in x if re.match('go-back', k, re.I) and '/' not in k[:-1] and (k[-1] != '/' or not any(o.startswith(k) for o in x if o != k))] for x in there]
+        kept = [{k: v for k, v in x.items() if k not in a} for x, a in zip(there, asks)]
+        check(f'go-back, {what}: the other {len(kept[0])} files are as they were, and Hades is ' + ('' if put else 'not ') + 'asked for it',
+              kept[0] == kept[1] and len(kept[0]) >= 3 and bool(asks[1]) == put and (not put or there[1].get('GO-BACK.TXT') == m.GO_BACK_TEXT))
     # what editors make of a file: the installer says that a code waits only where Hades takes it
     odd = [f'key={FIRST}', f'KEY = {FIRST} ', f'\ufeffkey={FIRST}\r\n', f'\t key\t=\t{FIRST}\t\r\n', f'#key={FIRST}\n',
            f';key={FIRST}\nkey={SECOND}\n', f'key={FIRST}x\n', f'my key={FIRST}\n', 'key=aaaaaaaaaaaaaaaaaaaaaa\n',

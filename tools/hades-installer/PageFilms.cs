@@ -41,7 +41,7 @@ namespace Hades.Installer
                              "an update neither makes it nor touches it.");
             keep.Text = L.T("Keep a space for films on the drive");
             keep.Detail = L.T("Without it, the whole drive is for Hades, as always.");
-            sizes.Words(L.T("How the drive is shared out"));
+            sizes.Words(L.T("How the drive is divided"));
             seen.Tell("film", L.T("Where you see it"), L.T("In Windows, on a Mac and in Linux it is a drive called “Films”, and you copy to it as to any other. Hades shows it " +
                                                            "with your drives."), false);
             stays.Tell("disk", L.T("The sizes stay as you choose them"), L.T("Hades keeps its add-ons, its library and its settings in its own part. To share the drive out " +
@@ -65,7 +65,7 @@ namespace Hades.Installer
             foreach (int gb in new[] { Films.FewestGB, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096 })
                 if (gb <= most) offered.Add(gb);
             if (now > 0 && !offered.Contains(now)) { offered.Add(now); offered.Sort(); }
-            if (d == null) { offered.Insert(0, 0); sizes.Box.Items.Add(L.T("What suits the drive")); }
+            if (d == null) { offered.Insert(0, 0); sizes.Box.Items.Add(L.T("Recommended for the drive")); }
             foreach (int gb in offered)
                 if (gb > 0) sizes.Box.Items.Add(d == null ? L.F("{0} GB for Hades, the rest for films", gb)
                                                           : L.F("{0} GB for Hades, {1} for films", gb, Installer.Words.Size(new Films(d.Size, gb * GiB).Size)));

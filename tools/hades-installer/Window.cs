@@ -27,7 +27,7 @@ namespace Hades.Installer
     }
 
     // What the window shows, one at a time next to the bar at the left; from Tools on, the pages of WindowTools.cs
-    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Copy, Move, Key, Setup, Films }
+    enum Page { Install, Options, Work, Done, Tools, Look, Check, Diag, Copy, Move, Key, Back, Setup, Films }
 
     sealed partial class MainForm : Form
     {
@@ -166,6 +166,7 @@ namespace Hades.Installer
         {
             if (!Ui.FixedScale) Ui.Scale = Ui.Fitted(Ui.SystemScale(), Screen.FromPoint(Cursor.Position).WorkingArea);
             Ui.Apply();
+            Mirror.Turn(this);
             hero.Prepare(Ui.S(Side), Ui.S(windowHigh - 2 * Edge));
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -283,7 +284,9 @@ namespace Hades.Installer
             installPage.Visible = now == Page.Install;
             optionsPage.Visible = now == Page.Options;
             hero.Visible = now == Page.Install || now == Page.Options;
+            bool starts = now == Page.Work && !stages.Visible;
             stages.Visible = now == Page.Work;
+            if (starts && IsHandleCreated) stages.Focus();
             donePanel.Visible = now == Page.Done;
             ShowTool(now);
             railTools.Here = tool != null && now != Page.Setup && now != Page.Films;
@@ -300,6 +303,7 @@ namespace Hades.Installer
                 if (Math.Abs(now - Ui.Scale) > 0.001f) ScaleChanged(now);
             }
             // the icon of the taskbar and of Alt+Tab, at its own size
+            if (bigIcon != null) bigIcon.Dispose(); // (Windows made the window again, in another direction)
             bigIcon = Ui.AppIcon(false);
             if (bigIcon != null) SendMessage(Handle, 0x0080, (IntPtr)1, bigIcon.Handle);
         }
@@ -320,7 +324,6 @@ namespace Hades.Installer
             railLanguage.AccessibleName = railLanguage.Text + ", " + L.T("change the language");
             doneRestart.Text = L.T("Restart into Hades");
             title.Text = L.T("Install or update Hades");
-            imageButton.Text = L.T("Choose another...");
             download.Text = L.T("Download...");
             where.Text = L.T("Where do you want it?");
             usb.Text = "USB";
@@ -336,7 +339,7 @@ namespace Hades.Installer
             volume.Words(L.T("Partition to shrink:"));
             // Translators: the second and the third are said by a screen reader of the two buttons that change that number, "-" and "+"
             size.Words(L.T("Space for Hades:"), L.T("Less space for Hades"), L.T("More space for Hades"));
-            hint.Text = L.T("This PC starts the old way (BIOS): here Hades goes on a USB drive.");
+            hint.Text = L.T("This PC starts in legacy mode (BIOS): here Hades goes on a USB drive.");
             details.Text = L.T("What this means");
             remove.Text = L.T("Remove LibreELEC Hades...");
             moreOptions.Text = optionsTitle.Text = L.T("More options");
@@ -356,7 +359,8 @@ namespace Hades.Installer
             if (busy) return; // (the button is off then: what is done to a disk says all its steps in one language)
             if (languages != null) languages.Dispose();
             languages = LanguageMenu();
-            languages.Show(railLanguage, new Point(railLanguage.Width, railLanguage.Height), ToolStripDropDownDirection.AboveRight);
+            languages.Show(railLanguage, new Point(Mirror.On ? 0 : railLanguage.Width, railLanguage.Height),
+                           Mirror.On ? ToolStripDropDownDirection.AboveLeft : ToolStripDropDownDirection.AboveRight);
         }
 
         ContextMenuStrip languages;
@@ -370,6 +374,7 @@ namespace Hades.Installer
             menu.Font = Ui.Plain(16f); // (the names are in every alphabet)
             menu.ShowImageMargin = false;
             menu.ShowCheckMargin = true;
+            menu.RightToLeft = Mirror.On ? RightToLeft.Yes : RightToLeft.No;
             for (int i = 0; i < L.Codes.Length; ++i)
             {
                 string code = L.Codes[i];
@@ -386,9 +391,15 @@ namespace Hades.Installer
         public void SwitchLanguage(string code)
         {
             if (busy || code == L.Language) return;
+            bool turned = Mirror.On;
             L.Language = code;
             ++wordings;
             SetTexts();
+            if (Mirror.On != turned)
+            {
+                Mirror.Turn(this);
+                LayoutAll();
+            }
             // why each disk that is not offered is not
             foreach (DiskInfo d in excluded)
                 d.Excluded = Disks.Classify(d, Where, plan == null ? 0 : plan.Size, keep, guarded) ?? d.Excluded;
@@ -510,6 +521,7 @@ namespace Hades.Installer
             if (busy) return false;
             using (DownloadForm form = Test != null && Test.Download != null ? Test.Download(atOnce) : new DownloadForm(atOnce))
             {
+                form.Have = imagePath;
                 if (form.ShowDialog(this) != DialogResult.OK || form.ImagePath == null) return false;
                 SetImage(form.ImagePath);
                 return true;
@@ -705,6 +717,7 @@ namespace Hades.Installer
                         d.DiagnosticsOn = Disks.DiagnosticsOn(d.Number, system);
                         d.HasCertificate = SbDisk.CertOnDisk(d.Number, system) != null;
                         d.KeyInTpm = d.HasCertificate && SbDisk.KeptByTpm(d.Number, storage);
+                        d.Version = Disks.VersionOn(d, system);
                     }
                     read.Disks.Add(d);
                 }
@@ -932,9 +945,15 @@ namespace Hades.Installer
         // The image as people know it: "LibreELEC Hades 3.0", from the name of the file of a release; any other file by its name
         static string ImageTitle(string path)
         {
-            string name = Path.GetFileName(path);
-            var m = System.Text.RegularExpressions.Regex.Match(name, @"^LibreELEC-Hades-(\d+(?:\.\d+)*(?:-rc\d+)?)-Generic\.x86_64\.img(?:\.gz)?$");
-            return m.Success ? "LibreELEC Hades " + m.Groups[1].Value : name;
+            string version = ImageVersion(path);
+            return version != null ? "LibreELEC Hades " + version : Path.GetFileName(path);
+        }
+
+        // ... and the version alone; null where the name does not say it
+        static string ImageVersion(string path)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(Path.GetFileName(path ?? ""), @"^LibreELEC-Hades-(\d+(?:\.\d+)*(?:-rc\d+)?)-Generic\.x86_64\.img(?:\.gz)?$");
+            return m.Success ? m.Groups[1].Value : null;
         }
 
         void UpdateState()
@@ -946,6 +965,7 @@ namespace Hades.Installer
             bool signedOk = origin != null && origin.Result == Origin.Verified;
             bool noMatch = origin != null && origin.Result == Origin.NoMatch && (imageState == "ok" || imageState == "unchecked");
             imageName.Text = imagePath == null ? L.T("There is no image yet") : ImageTitle(imagePath);
+            imageButton.Text = imagePath == null ? L.T("Choose...") : L.T("Choose another...");
             tips.SetToolTip(imageName, imagePath ?? "");
             if (noMatch)
             {
@@ -992,17 +1012,23 @@ namespace Hades.Installer
 
             // the box of Secure Boot: offered when the image can do it; it starts as the Hades of the chosen disk is (ticked when it has its
             // certificate), and then as the user sets it
-            bool canSecure = plan != null && plan.SecureState == 1;
+            // (an image that is still to be downloaded can: what is set here waits for it)
+            bool canSecure = Missing || plan != null && plan.SecureState == 1;
             bool wantSecure = canSecure && (secureAsked ?? diskSecure);
 
             // what the first start finds answered: the image is read through for it, to know where it takes it. The page of it asks for that
             // too, so that it can say whether the image takes it
             bool wantAnswers = Answers.Any, takesAnswers = plan == null || !plan.Scanned || plan.Answers != null;
 
+            // (a disk that cannot be used whole is told before anything is downloaded for it)
+            string keeps = disk == null || !internalPlace || besideMode || disk.Kept == null ? null
+                : disk.Kept.Length > 0
+                ? L.F("That disk cannot be used whole: it holds this program, the image or your files ({0}). Make room on it instead.", disk.Kept)
+                : L.T("That disk cannot be used whole: it holds this program, the image or your files. Make room on it instead.");
             string problem = null;
             if (busy) problem = null;
             else if (noMatch) problem = OriginText(origin);
-            else if (!usable) problem = "";
+            else if (!usable) problem = Missing && !has && keeps != null ? keeps : "";
             else if (list.Items.Count == 0)
                 problem = reading > 0 ? L.T("Looking at the drives of this PC...") : Disks.NothingToOffer(excluded, Where);
             else if (disk == null)
@@ -1017,12 +1043,7 @@ namespace Hades.Installer
                 problem = L.T("Reading the image to leave it ready...");
             else if (Answers.Any && !Answers.Fits)
                 problem = L.T("Something in “Leave it ready” is not complete: look at it in More options.");
-            else if (internalPlace && !besideMode && disk.Kept != null)
-            {
-                problem = disk.Kept.Length > 0
-                    ? L.F("That disk cannot be used whole: it holds this program, the image or your files ({0}). Make room on it instead.", disk.Kept)
-                    : L.T("That disk cannot be used whole: it holds this program, the image or your files. Make room on it instead.");
-            }
+            else if (keeps != null) problem = keeps;
             else if (besideMode && has) problem = Operations.AlreadyThere;
             // (a disk that holds what must be kept is not told to be used whole, which it cannot be)
             else if (besideMode && !plan.StorageAnywhere)
@@ -1049,7 +1070,7 @@ namespace Hades.Installer
             update.Enabled = !busy && reading == 0 && has && (Missing || usable && plan != null && plan.Scanned);
             go.Outline = has;
             go.Text = has ? L.T("Install from scratch...") : Missing ? L.T("Download and install") : besideMode ? L.T("Make room and install") : L.T("Install");
-            go.Enabled = !busy && reading == 0 && (problem == null || Missing && !has);
+            go.Enabled = !busy && reading == 0 && (problem == null || Missing && !has && keeps == null);
             // (with an image that cannot be used, what is wrong with it is said next to the image)
             if (has && usable && !busy && (problem == null || problem.Length == 0 || besideMode))
                 said = scanning || plan == null || !plan.Scanned ? L.T("Reading the image...") : "";
@@ -1073,9 +1094,9 @@ namespace Hades.Installer
                 : L.T("This image cannot: a more recent one is needed.");
             if (!busy) secureBox.Checked = wantSecure;
             secureBox.Enabled = !busy && canSecure;
-            secureBox.Detail = plan == null || plan.SecureState == 0
+            secureBox.Detail = imageState == "checking" && plan == null || plan != null && plan.SecureState == 0
                 ? L.T("Checking the image...")
-                : canSecure ? L.T("Only if this PC keeps Secure Boot turned on.")
+                : canSecure || plan == null ? L.T("Only if this PC keeps Secure Boot turned on.")
                 : L.T("This image cannot: a more recent one is needed.");
             string[] left = Answers.Said();
             ready.Detail = left.Length == 0 ? L.T("The language, the time zone, the name, the Wi-Fi and the shared folders: Hades does not ask for them on the TV")
@@ -1109,7 +1130,10 @@ namespace Hades.Installer
             else if (has)
             {
                 heroTitle = L.T("Update this Hades");
+                if (disk.Version != null) heroLines.Add(new HeroLine("disk", L.F("This drive has {0} now", disk.Version)));
                 heroLines.Add(new HeroLine("ok", L.T("Your settings and your add-ons stay as they are")));
+                if (Disks.Older(ImageVersion(imagePath), disk.Version))
+                    heroLines.Add(new HeroLine("past", L.F("The image is of {0}, an earlier version: settings that only {1} knows may be lost", ImageVersion(imagePath), disk.Version), true));
                 heroLines.Add(new HeroLine("shield", L.T("Windows and the other disks of this PC are not touched")));
             }
             else if (besideMode)
@@ -1133,13 +1157,15 @@ namespace Hades.Installer
             if (able && !blocked && !has && !besideMode && FilmsWanted)
                 heroLines.Add(noFilms != null ? new HeroLine("note", noFilms, true)
                                               : new HeroLine("film", L.F("{0} GB for Hades, {1} for films", filmsHades >> 30, Words.Size(filmsSize))));
-            if (able && !blocked && Pc.SecureBoot == 1)
+            if ((able && !blocked || Missing && !has) && SecureNow == 1)
                 heroLines.Add(wantSecure
                     ? new HeroLine("ok", L.T("Hades will start with Secure Boot: the first time, a blue screen asks you to accept its key, and this " +
                                              "program tells you how"))
-                    : new HeroLine("note", canSecure
+                    : new HeroLine("note", canSecure && has
                           ? L.T("Secure Boot is turned on in this PC: turn on “Start with Secure Boot” in More options, and Hades starts with it")
-                          : L.T("Secure Boot is turned on in this PC: to start Hades, turn it off in the BIOS. You can turn it back on afterwards"), true));
+                          : canSecure && secureAsked == null
+                          ? L.T("Secure Boot is turned on in this PC: Hades can start with it, and you choose that before anything is written")
+                          : SecureOff, true));
             Tell(busy ? status : said);
             ShowPage();
             if (tool != null) ArrangeTool();
@@ -1147,7 +1173,8 @@ namespace Hades.Installer
             // Secure Boot and what is left ready need the image read through, once (where the boot loader, the kernel and the answers are)
             if ((wantSecure || wantAnswers || page == Page.Setup) && usable && !busy && plan != null && !plan.Scanned && !scanning) Scan();
             GoOn(imageState == "checking" || scanning || reading > 0 ||
-                 usable && plan != null && !plan.Scanned && (internalPlace || has || wantSecure || wantAnswers));
+                 usable && plan != null && !plan.Scanned && (internalPlace || has || wantSecure || wantAnswers) ||
+                 plan != null && plan.SecureState == 0 && (SecureNow == 1 || secureAsked == true));
         }
 
         // Why the image cannot be used, when it cannot.
@@ -1189,6 +1216,8 @@ namespace Hades.Installer
             public string KeyLetters;  // the code that it makes, always the same one
             public Func<bool, DownloadForm> Download; // the window of the download, of a channel of the tests (null: that of the releases)
             public Action<string, bool> KeyWork; // in the place of what writes it, or takes it off (KeyJob.Do); null: nothing
+            public GoBack Back;        // what the page of going back reads of it
+            public Action<bool, bool> BackWork;  // ... in the place of GoBack.Do
         }
         public static TestData Test;
 #pragma warning restore 649

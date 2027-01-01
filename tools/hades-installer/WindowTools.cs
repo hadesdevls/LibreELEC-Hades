@@ -24,6 +24,7 @@ namespace Hades.Installer
                 case Page.Copy: return new CopyPage(this);
                 case Page.Move: return new MovePage(this);
                 case Page.Key: return new KeyPage(this);
+                case Page.Back: return new BackPage(this);
                 case Page.Setup: return new SetupPage(this);
                 case Page.Films: return new FilmsPage(this);
                 default: return new ToolsPage(this);

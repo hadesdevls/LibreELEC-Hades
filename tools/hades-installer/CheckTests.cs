@@ -23,6 +23,7 @@ namespace Hades.Installer
             public bool Journal, New, Used;  // (Used: its storage was mounted before)
             public string Version;          // the text of VERSION.TXT, {0} the MD5 of the start of its SYSTEM; null: no such file
             public string Without = "";     // a file that is not there
+            public string Trial, Kept, Back, Note; // the texts of .hades-trial, .hades-kept, .hades-trial-end and a go-back file; null: no such file
             public int State = 1;           // of the storage
             public long Blocks, Free;       // of the storage (0: as they are)
             public bool Locked;             // its storage is encrypted
@@ -46,6 +47,7 @@ namespace Hades.Installer
                 byte[] syslinux = Encoding.ASCII.GetBytes("DEFAULT linux\nLABEL linux\n KERNEL /KERNEL\n APPEND boot=LABEL=LIBREELEC disk=UUID=" + uuid + " quiet\n"),
                        grub = Encoding.ASCII.GetBytes("menuentry \"Run\" {\n linux /KERNEL disk=UUID=" + uuid + " quiet\n}\n");
                 int efi = fat.Alloc(1), boot = fat.Alloc(1);
+                Func<string, byte[]> text = delegate(string s) { return s == null ? null : Encoding.ASCII.GetBytes(s); };
                 Func<string, string, byte[], byte[]> put = delegate(string name11, string name, byte[] data)
                 {
                     if (data == null || Without == name11.Replace(" ", "")) return new byte[0];
@@ -58,6 +60,7 @@ namespace Hades.Installer
                     put("KERNEL  MD5", null, KernelSum == null ? null : Encoding.ASCII.GetBytes((KernelSum == "" ? Md5(Kernel) : KernelSum) + "  target/KERNEL\n")),
                     put("SYSTEM  MD5", null, SystemSum == null ? null : Encoding.ASCII.GetBytes((SystemSum == "" ? Md5(Files) : SystemSum) + "  target/SYSTEM\n")),
                     put("HADES-SBCER", null, Cert), put("HADES-~1   ", ".hades-update-journal", Journal ? Noise(80, 6) : null), put("FIRSTRUNTXT", null, New ? Noise(80, 6) : null),
+                    put("HADES-~2   ", ".hades-trial", text(Trial)), put("HADES-~3   ", ".hades-kept", text(Kept)), put("HADES-~4   ", ".hades-trial-end", text(Back)), put("GO-BACK TXT", null, text(Note)),
                     put("VERSION TXT", null, Version == null ? null : Encoding.ASCII.GetBytes(Version.Replace("{0}", Md5(start)))));
                 fat.PutDir(efi, DirBytes(fat.Cb, ShortEntry(".          ", 0x10, 0, 0), ShortEntry("..         ", 0x10, 0, 0), FileEntry("BOOT       ", 0, boot, 0, null, 0x10)));
                 fat.PutDir(boot, DirBytes(fat.Cb, ShortEntry(".          ", 0x10, 0, 0), ShortEntry("..         ", 0x10, 0, 0), put("BOOTX64 EFI", "bootx64.efi", Boot),

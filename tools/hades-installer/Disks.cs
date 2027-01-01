@@ -253,7 +253,7 @@ namespace Hades.Installer
                 if (!d.Removable && !(AllowVirtual && d.Virtual)) return L.F("It is not connected by USB ({0}).", d.BusName);
             }
             else if (!(d.Fixed || (AllowVirtual && d.Virtual)))
-                return d.Removable ? L.T("It is connected by USB: choose \"On a USB drive\".")
+                return d.Removable ? L.T("It is connected by USB: choose “USB”.")
                                    : L.F("It is not an internal disk of a kind that this program knows ({0}).", d.BusName);
             if (d.IsReadOnly) return L.T("It is write-protected.");
             if (d.IsOffline) return L.T("It is offline in Windows.");
@@ -667,6 +667,40 @@ namespace Hades.Installer
                 return Identity.SerialOf(boot, out serial);
             }
             catch (Exception) { return false; }
+        }
+
+        // The version that the Hades of a disk says it is, or null
+        public static string VersionOn(DiskInfo d, PartitionInfo system)
+        {
+            try
+            {
+                using (FileStream f = DriveCheck.Open(d))
+                {
+                    string why;
+                    Fat16 fat = Fat16.Open(DiagFolder.Reader(new DiskSlice(f, system.Offset, system.Size), system.Size), system.Size, out why);
+                    return fat == null ? null : DriveCheck.VersionOf(fat, SbDir.List(fat.Root));
+                }
+            }
+            catch (Exception) { return null; }
+        }
+
+        // Whether a version is older than another one, both as releases are named ("3.0.1", "1.0-rc2"); false where one of them is of another kind
+        public static bool Older(string version, string than)
+        {
+            int[] a = Numbers(version), b = Numbers(than);
+            if (a == null || b == null) return false;
+            for (int i = 0; i < a.Length; ++i)
+                if (a[i] != b[i]) return a[i] < b[i];
+            return false;
+        }
+
+        static int[] Numbers(string version)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(version ?? "", @"^(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?(?:-rc(\d{1,6}))?$");
+            if (!m.Success) return null;
+            var n = new int[5];
+            for (int i = 0; i < 5; ++i) n[i] = m.Groups[i + 1].Success ? int.Parse(m.Groups[i + 1].Value) : i < 4 ? 0 : int.MaxValue; // (a release goes after its rc)
+            return n;
         }
 
         // Whether the Hades of a disk has its diagnostics turned on: the switch on its system partition

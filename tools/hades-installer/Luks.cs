@@ -1,4 +1,4 @@
-// LibreELEC Hades installer for Windows: a storage that a person encrypted in LibreELEC Hades (System > Encryption of the storage, since 3.0;
+// LibreELEC Hades installer for Windows: a storage that a person encrypted in LibreELEC Hades (System > Storage encryption, since 3.0;
 // packages/sysutils/hades-crypt). It is a LUKS2, with the UUID that its ext4 had, by which the boot menus find it. This program never opens it:
 // it says what it is, and never takes it for one that is empty or damaged; an update leaves it as it is; moving copies it whole, closed; and
 // taking LibreELEC Hades off a disk erases its keys.

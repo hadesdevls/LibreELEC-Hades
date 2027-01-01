@@ -22,9 +22,8 @@ namespace Hades.Installer
         const int Samples = 64;
 
         readonly byte[] noise = new byte[Engine.Chunk + Steps * Step];
-        readonly Stopwatch clock = new Stopwatch();
-        readonly Queue<double[]> marks = new Queue<double[]>();     // {seconds, bytes}, one a second, of the last minute: a drive gets slower
-        double last;
+        readonly Stopwatch clock = new Stopwatch();     // (it stands still between two stretches)
+        readonly Countdown pace;
         volatile bool asked;
 
         public long Done, Total;
@@ -34,6 +33,7 @@ namespace Hades.Installer
 
         public Overwrite()
         {
+            pace = new Countdown(delegate { return clock.Elapsed.TotalSeconds; });
             using (RandomNumberGenerator random = RandomNumberGenerator.Create()) random.GetBytes(noise);
         }
 
@@ -62,9 +62,7 @@ namespace Hades.Installer
                     target.Seek(p[0], SeekOrigin.Begin);
                     target.Write(noise, From(p[0]), (int)p[1]);
                     Done += p[1];
-                    double now = clock.Elapsed.TotalSeconds;
-                    if (marks.Count == 0 || now - last >= 1) marks.Enqueue(new[] { last = now, Done });
-                    while (marks.Count > 2 && now - marks.Peek()[0] > 60) marks.Dequeue();
+                    pace.At(Done);
                     Progress(this);
                 }
                 target.Flush();
@@ -96,25 +94,12 @@ namespace Hades.Installer
         }
 
         // How far it is, for the window
-        public string Said
-        {
-            get
-            {
-                if (marks.Count < 2) return Line(Done, Total, 0);
-                double[] first = marks.Peek();
-                double seconds = clock.Elapsed.TotalSeconds - first[0];
-                return Line(Done, Total, seconds < 4 ? 0 : (Done - first[1]) / seconds);
-            }
-        }
+        public string Said { get { return Line(Done, Total, pace.At(Done)); } }
 
         // rate: bytes a second; 0: not known yet
         public static string Line(long done, long total, double rate)
         {
-            string a = Words.Size(done), b = Words.Size(total);
-            long minutes = rate <= 0 ? 0 : (long)Math.Ceiling((total - done) / rate / 60);
-            return minutes < 1 ? L.F("Overwriting...  {0} of {1}", a, b)
-                 : minutes < 60 ? L.F("Overwriting...  {0} of {1}. About {2} min left.", a, b, minutes)
-                                : L.F("Overwriting...  {0} of {1}. About {2} h {3} min left.", a, b, minutes / 60, minutes % 60);
+            return Countdown.Line(L.F("Overwriting...  {0} of {1}", Words.Size(done), Words.Size(total)), total - done, rate);
         }
 
         // What came of it, once LibreELEC Hades is off the disk

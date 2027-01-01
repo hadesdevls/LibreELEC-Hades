@@ -14,6 +14,7 @@ One Python program (Python 3.8 or newer, nothing else to install) that:
   - keeps part of a USB drive as a space for films, if you like (write --films);
   - moves LibreELEC Hades, with everything it has, to another disk (move);
   - puts a code for one phone into a drive, which says why the TV shows nothing (phone-code);
+  - asks a drive to go back to the version that it had before its last update (go-back);
   - says what you will have on this PC (this-pc), checks a drive (check), copies its settings into a file with a
     password (copy-settings) and the diagnostics that it saved (diagnostics), without writing anything to it;
   - downloads a release from GitHub, checked against its signature before it is kept;
@@ -58,7 +59,16 @@ Write a USB drive
      The program lists the drives of the PC and offers only those it may write. To confirm, you type the name of the
      drive (for example sdb). Everything on it is erased.
 
-  3. Start the PC from the drive (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker).
+  3. Restart, and as soon as the PC turns on press the key of its boot menu several times; then choose the drive, the
+     entry that says UEFI. Common keys: ASUS F8 (laptops Esc); MSI and ASRock F11; Gigabyte, Dell, Lenovo and Acer F12;
+     HP F9; Intel NUC F10; many mini PCs F7. It can change from one model to another: the manual of the PC says it for
+     sure. At the end the program tells you the one of your make of PC, and "Take the steps with you", in the window, is
+     a code for the camera of your phone: it opens the guide of the first start there. If the drive is not in that
+     menu, connect it to another USB port: some older PCs start only from a USB 2.0 one.
+
+If this PC has Secure Boot turned on, the program says so before it writes. To start LibreELEC Hades with it, choose
+"Start with Secure Boot" in the window, or add --secure-boot to the command: you accept its key once, on the first
+start, and the program tells you how. For a drive that is for another PC, go on without it.
 
 With --leave-ready the program first asks you for the language of LibreELEC Hades, the time zone, its name on your
 network, the Wi-Fi and whether it shares its folders (in the window: More options, Leave it ready). LibreELEC Hades puts
@@ -74,7 +84,7 @@ A space for films on the same drive
 
 keeps 32 GB of the USB drive or the memory card for LibreELEC Hades and what it saves; the rest is one more drive, named
 Films (exFAT), which your system, Windows, Mac and LibreELEC Hades open (in the window: More options, Space for films).
-It takes a drive of 16 GB or more, and it is for a new installation. How the drive is shared out is chosen once: to
+It takes a drive of 16 GB or more, and it is for a new installation. How the drive is divided is chosen once: to
 change it, the drive is written again from scratch. Without --films the whole drive is for LibreELEC Hades, as always.
 
 
@@ -166,6 +176,23 @@ first phone that opens it, and for 24 hours of that PC being on: do not leave it
 how to update.
 
 
+Go back to the previous version
+-------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py go-back --to <drive>
+
+is for an update that gives you trouble. When LibreELEC Hades updates itself, since version 3.1, it keeps the version that
+was there, on the same drive, for as long as there is room to spare. This says which one it is and, after a yes, leaves
+one small note in the drive. The next time that LibreELEC Hades starts with that drive it asks for a yes, and its screen
+says how to give it: the power button of that PC is enough. Only the system goes back: your settings, your add-ons, your
+accounts and your library stay, and LibreELEC Hades makes a copy of them first. "go-back --to <drive> --cancel" takes the
+note out again.
+
+If a new version cannot show anything on the TV, there is nothing to do here: LibreELEC Hades goes back by itself after
+three starts. Turn the PC off and on, and give it a couple of minutes each time. A drive that does not keep the previous
+version can get any other one with "repair" and its image, and your settings and add-ons stay.
+
+
 Get the diagnostics out of a drive
 ----------------------------------
 
@@ -176,11 +203,10 @@ only what LibreELEC Hades has already taken the names and the addresses out of. 
 nothing is sent anywhere.
 
 
-
 A drive whose storage is encrypted
 ----------------------------------
 
-LibreELEC Hades can encrypt its storage (LibreELEC settings, System, "Encryption of the storage"). This program never opens
+LibreELEC Hades can encrypt its storage (LibreELEC settings, System, "Storage encryption"). This program never opens
 one, nor asks for its key. "check" says that it is encrypted, and checks the rest. The copy of the settings is made inside
 LibreELEC Hades, and so is an update; "repair" works as always, except on a drive that starts with Secure Boot, whose key
 is in that storage. "move" copies it whole and closed, to a disk where all of its space fits: have its recovery key at hand
@@ -280,7 +306,10 @@ says it is done.
   python3 LibreELEC-Hades-Installer.py verify <file>     says what vouches for a file
   python3 LibreELEC-Hades-Installer.py list              the drives of this PC, and which can be written
 
-It speaks 15 languages and takes the one of the system, as gettext reads it (English where a text has no translation);
---language chooses one: en, es, de, fr, it, pt_br, pt_pt, nl, pl, ru, tr, zh_cn, zh_tw, ja or ko.
+It speaks 18 languages and takes the one of the system, as gettext reads it (English where a text has no translation);
+--language chooses one: en, es, de, fr, it, pt_br, pt_pt, nl, pl, ru, tr, zh_cn, zh_tw, ja, ko, ar, he or fa. In Arabic,
+Hebrew and Persian the whole window goes from right to left. In a terminal, how those three look depends on that
+terminal: where their words come out turned around, add --language en. The text screen of Linux has no letters for them,
+and there the program speaks English by itself.
 
 License: GPL-2.0-or-later.

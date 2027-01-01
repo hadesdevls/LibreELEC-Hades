@@ -1,8 +1,10 @@
 // LibreELEC Hades installer for Windows: how fast a drive is, from the reads and writes that are made anyway: it times them and changes
 // nothing of them. And, at the end, a short sample of small reads here and there, which is what menus and cover art are made of.
+// And how long something that goes on at its own pace still takes.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026-present Hades
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 
@@ -81,7 +83,7 @@ namespace Hades.Installer
             return L.Sentences(reads, films, small, stick ? L.T("On an SSD connected by USB, menus and cover art load faster than on a memory stick.") : "");
         }
 
-        static string Number(double n) { return Math.Round(n, n < 10 ? 1 : 0).ToString(n < 10 ? "0.#" : "0", L.Numbers); }
+        internal static string Number(double n) { return Math.Round(n, n < 10 ? 1 : 0).ToString(n < 10 ? "0.#" : "0", L.Numbers); }
 
         sealed class Timed : Stream
         {
@@ -119,6 +121,58 @@ namespace Hades.Installer
                 to.writeTicks += Stopwatch.GetTimestamp() - start;
                 to.written += count;
             }
+        }
+    }
+
+    // How long is left of something that is done byte after byte: by the pace of its last half a minute, since a drive gets slower as its fast
+    // cells fill and a connection comes and goes. Until there are a few seconds to judge by, nothing is said.
+    sealed class Countdown
+    {
+        const double Judge = 4, Last = 30;      // seconds: of these at least, and of these at most
+        readonly Func<double> clock;            // seconds
+        readonly Queue<double[]> marks = new Queue<double[]>();     // {second, bytes}, one a second
+        double last = -1;
+
+        public Countdown(Func<double> clock = null)
+        {
+            if (clock == null)
+            {
+                Stopwatch watch = Stopwatch.StartNew();
+                clock = delegate { return watch.Elapsed.TotalSeconds; };
+            }
+            this.clock = clock;
+        }
+
+        // So much is done now; bytes a second, 0: not known yet
+        public double At(long done)
+        {
+            double now = clock();
+            if (marks.Count > 0 && done < marks.Peek()[1]) { marks.Clear(); last = -1; } // (it started again)
+            if (last < 0 || now - last >= 1) marks.Enqueue(new[] { last = now, done });
+            while (marks.Count > 2 && now - marks.Peek()[0] > Last) marks.Dequeue();
+            double[] first = marks.Peek();
+            double seconds = now - first[0];
+            return seconds < Judge || done <= first[1] ? 0 : (done - first[1]) / seconds;
+        }
+
+        // The rest at that pace, in words, never less than it is; "" where it is not known. more: something else comes after it
+        public static string Left(long rest, double rate, bool more = false)
+        {
+            if (rate <= 0 || rest <= 0) return "";
+            double seconds = rest / rate;
+            long minutes = (long)Math.Ceiling(seconds / 60);
+            if (minutes >= 60) return L.F("About {0} h {1} min left", minutes / 60, minutes % 60);
+            if (more)
+                // Translators: of the writing of a drive; what was written is read back after it
+                return seconds < 50 ? L.T("Less than a minute left, and then it is checked") : L.F("About {0} min left, and then it is checked", minutes);
+            return seconds < 50 ? L.T("Less than a minute left") : L.F("About {0} min left", minutes);
+        }
+
+        // What is being done with how far it is, its pace and what is left, on one line
+        public static string Line(string what, long rest, double rate, bool more = false)
+        {
+            string left = Left(rest, rate, more);
+            return left.Length == 0 ? what : what + "    " + L.F("{0} MB/s", Pace.Number(rate / 1e6)) + "    " + left;
         }
     }
 }

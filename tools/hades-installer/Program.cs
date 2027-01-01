@@ -31,6 +31,9 @@ namespace Hades.Installer
             // The tests, only in LibreELEC-Hades-Installer-tests.exe (build.ps1 builds it from the same sources with
             // /define:HADES_TESTS): their data (a throw-away key, certificates and small disk images) is no part of the
             // program that is published.
+            // (the folder of what comes out, whole and as Windows writes it: the pictures and the files are looked for by their path)
+            if (args.Length >= 2 && (test.StartsWith("--capt", StringComparison.Ordinal) || test == "--selftest" || test == "--autoprueba"))
+                args[1] = Path.GetFullPath(args[1]);
             if (args.Length >= 2 && test == "--capture-restart") return SelfTest.CaptureRestart(args[1]);
             if (args.Length >= 2 && (test == "--selftest" || test == "--autoprueba"))
                 return SelfTest.Run(args[1], args.Length > 2 ? args[2] : null);
@@ -91,7 +94,7 @@ namespace Hades.Installer
                                     "they are in LibreELEC-Hades-Installer-tests.exe, which is built from the same source code " +
                                     "(build.ps1, in the folder tools/hades-installer of the project). Nothing has been done.", test),
                                 L.T("LibreELEC Hades Installer"), MessageBoxButtons.OK,
-                                MessageBoxIcon.Information);
+                                MessageBoxIcon.Information, MessageBoxDefaultButton.Button1, Mirror.Boxes);
                 return 2;
             }
 #endif
@@ -108,9 +111,9 @@ namespace Hades.Installer
                 catch (Win32Exception)
                 {
                     MessageBox.Show(L.T("Writing to a disk needs the administrator permission that Windows has just asked for. " +
-                                        "Without it, nothing can be installed."),
+                                        "Nothing was changed: open this program again and choose “Yes” there."),
                                     L.T("LibreELEC Hades Installer"), MessageBoxButtons.OK,
-                                    MessageBoxIcon.Information);
+                                    MessageBoxIcon.Information, MessageBoxDefaultButton.Button1, Mirror.Boxes);
                 }
                 return 0;
             }
@@ -118,14 +121,23 @@ namespace Hades.Installer
             WindowsFirmware.Allowed = true;
             // (and what is written to a disk is the image file that the window holds: ImageFile)
             ImageFile.Required = true;
+            // (one that is open already may be writing: two of them are fine, each with its own drive, but nobody opens the second one by mistake)
+            bool first;
+            var one = new System.Threading.Mutex(true, "LibreELEC-Hades-Installer", out first);
+            if (!first && MessageBox.Show(L.Paragraphs(L.T("This program is open already, and it may be working on a drive."),
+                                                       L.T("Do you want to open it once more, to work on another drive at the same time?")),
+                                          L.T("LibreELEC Hades Installer"), MessageBoxButtons.YesNo, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2,
+                                          Mirror.Boxes) != DialogResult.Yes)
+                return 0;
             Log.Open(here);
-            Log.Line("started; Secure Boot " + Pc.SecureBoot + ", UEFI " + Native.Uefi + "; what identifies a disk is written as a name " +
+            Log.Line("started" + (first ? "" : ", with another one open") + "; Secure Boot " + Pc.SecureBoot + ", UEFI " + Native.Uefi + "; what identifies a disk is written as a name " +
                      "of this run (kind~...)");
             // a restart into Hades from here that came back to Windows without Hades is said once, before the window
             if (!Ui.FixedScale) Ui.Scale = Ui.SystemScale();
             Ui.Apply();
             FirmwareBoot.Afterwards(null);
             Application.Run(new MainForm(MainForm.FindImage(here)));
+            GC.KeepAlive(one);
             return 0;
         }
 #if !HADES_TESTS

@@ -19,6 +19,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Hades.Installer
 {
@@ -26,13 +27,13 @@ namespace Hades.Installer
     {
         // The languages, and their names in their own language (for the choice in the window). English is the first.
         public static readonly string[] Codes = { "en", "es", "de", "fr", "it", "pt_br", "pt_pt", "nl", "pl", "ru", "tr", "zh_cn", "zh_tw",
-                                                  "ja", "ko" };
+                                                  "ja", "ko", "ar", "he", "fa" };
         public static readonly string[] Names = { "English", "Español", "Deutsch", "Français", "Italiano", "Português (Brasil)",
                                                   "Português (Portugal)", "Nederlands", "Polski", "Русский", "Türkçe", "简体中文", "繁體中文",
-                                                  "日本語", "한국어" };
+                                                  "日本語", "한국어", "العربية", "עברית", "فارسی" };
         // the culture whose numbers each language writes (a decimal comma or point)
         static readonly string[] Cultures = { "", "es-ES", "de-DE", "fr-FR", "it-IT", "pt-BR", "pt-PT", "nl-NL", "pl-PL", "ru-RU", "tr-TR",
-                                              "zh-CN", "zh-TW", "ja-JP", "ko-KR" };
+                                              "zh-CN", "zh-TW", "ja-JP", "ko-KR", "", "", "" };
 
         static string language = Of(CultureInfo.CurrentUICulture);
         static CultureInfo numbers = NumbersOf(language);
@@ -58,6 +59,7 @@ namespace Hades.Installer
         {
             string name = culture.Name.ToLowerInvariant(), two = culture.TwoLetterISOLanguageName;
             if (two == "pt") return name == "pt-br" ? "pt_br" : "pt_pt";
+            if (two == "prs") return "fa"; // (Dari, the Persian of Afghanistan)
             if (two == "zh")
                 return name.Contains("hant") || name.EndsWith("-tw") || name.EndsWith("-hk") || name.EndsWith("-mo") || name == "zh-cht"
                     ? "zh_tw" : "zh_cn";
@@ -71,6 +73,76 @@ namespace Hades.Installer
             catch (Exception) { return CultureInfo.InvariantCulture; }
         }
 
+        // ---- the languages that are written from right to left (the window in them: Mirror.cs)
+
+        public static bool Leftward { get { return language == "ar" || language == "he" || language == "fa"; } }
+
+        static bool OfThem(char c)
+        {
+            return (c >= '\u0590' && c <= '\u08FF') || (c >= '\uFB1D' && c <= '\uFDFF') || (c >= '\uFE70' && c <= '\uFEFC');
+        }
+
+        // Whether a text is read from left to right in those languages too: it has no letter of them (the name of a drive, a size), or it is a path
+        // or an address, whatever its names are
+        public static bool Latin(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return true;
+            if (text.StartsWith("\\\\", StringComparison.Ordinal) || text.StartsWith("http", StringComparison.Ordinal) ||
+                (text.Length > 2 && text[1] == ':' && text[2] == '\\' && text.IndexOf('\n') < 0)) return true;
+            foreach (char c in text) if (OfThem(c)) return false;
+            return true;
+        }
+
+        // Such a text as one piece inside another of those languages: without its marks (those of Unicode for it, which are not seen), its ends that
+        // are not letters would go to the other side of it ("C:" as ":C", "64 GB" as "GB 64"), and two of them with a comma between, in the order of
+        // English. (A mark of each direction at each end, not the pair of marks that embeds a text: DrawText of Windows takes no notice of that one.)
+        // A number alone needs none.
+        const string Before = "\u200F\u200E", After = "\u200E\u200F";
+
+        public static string Piece(string text)
+        {
+            if (!Leftward || !Latin(text)) return text;
+            // (one piece, whatever went into it: a mark inside would turn what is after it)
+            text = text.Replace("\u200E", "").Replace("\u200F", "");
+            foreach (char c in text) if ((c < '0' || c > '9') && c != '.' && c != ',') return Before + text + After;
+            return text;
+        }
+
+        // A number with its unit is one piece too, on one line. And the mark between two sentences, or two things of a list, when one ends and the
+        // other starts with a name in Latin letters ("USB. Secure Boot"), is of the language: they would be read as one name, in its order. That is
+        // of a text before what goes into it: a name has marks of its own ("UEFI: Samsung, Partition 1"), and nothing goes into a piece.
+        static readonly Regex units = new Regex("(?<![0-9A-Za-z.,\u200E])([0-9][0-9.,]*) (GB|MB/s|MB|KB|Hz)(?![0-9A-Za-z])");
+        static readonly Regex between = new Regex("(?<=[0-9A-Za-z)}])([.,:;\u060C\u061B]) (?=[0-9A-Za-z({])");
+        static readonly Regex pieces = new Regex("(\u200F\u200E.*?\u200E\u200F)", RegexOptions.Singleline);
+
+        static string Ordered(string text)
+        {
+            return Leftward ? Sizes(between.Replace(text, "$1\u200F ")) : text;
+        }
+
+        static string Sizes(string text)
+        {
+            string[] parts = pieces.Split(text); // (every other one is a piece)
+            for (int i = 0; i < parts.Length; i += 2) parts[i] = units.Replace(parts[i], Before + "$1\u00A0$2" + After);
+            return string.Concat(parts);
+        }
+
+        // A text with what goes into it: a drive letter goes with the colon that follows it
+        static string Fill(string text, object[] args)
+        {
+            if (Leftward)
+            {
+                args = (object[])args.Clone();
+                for (int i = 0; i < args.Length; ++i)
+                {
+                    if (args[i] is char) text = text.Replace("{" + i + "}:", Before + "{" + i + "}:" + After);
+                    else if (args[i] is string) args[i] = Piece((string)args[i]);
+                }
+            }
+            text = string.Format(CultureInfo.InvariantCulture, text, args);
+            return Leftward ? Sizes(text) : text;
+        }
+
         // ---- the texts
 
         public static string T(string english)
@@ -78,7 +150,7 @@ namespace Hades.Installer
             string[] forms;
             if (language == "en" || !Catalog(language).TryGetValue(Key(english), out forms) || forms.Length != 1 || forms[0].Length == 0)
                 return english;
-            return Back(english, forms[0]);
+            return Ordered(Back(english, forms[0]));
         }
 
         // A text in English and in every language of the installer, each once: the names that something named in some language may
@@ -101,7 +173,7 @@ namespace Hades.Installer
         public static string F(string english, params object[] args)
         {
             string text = T(english);
-            try { return string.Format(CultureInfo.InvariantCulture, text, args); }
+            try { return Fill(text, args); }
             catch (FormatException) { return string.Format(CultureInfo.InvariantCulture, english, args); }
         }
 
@@ -117,9 +189,9 @@ namespace Hades.Installer
             if (language != "en" && Catalog(language).TryGetValue(Key(one) + "\0" + Key(other), out forms) && forms.Length == Plurals(language))
             {
                 string form = forms[Plural(language, count)];
-                if (form.Length > 0) text = Back(one, form);
+                if (form.Length > 0) text = Ordered(Back(one, form));
             }
-            try { return string.Format(CultureInfo.InvariantCulture, text, args); }
+            try { return Fill(text, args); }
             catch (FormatException) { return string.Format(CultureInfo.InvariantCulture, english, args); }
         }
 
@@ -128,9 +200,14 @@ namespace Hades.Installer
         public static string Sentences(params string[] sentences)
         {
             var kept = new List<string>();
-            foreach (string s in sentences) if (!string.IsNullOrEmpty(s)) kept.Add(s);
+            foreach (string s in sentences)
+                if (!string.IsNullOrEmpty(s))
+                    // (one that ends with a name in Latin letters, and one that starts with another: Ordered)
+                    kept.Add(Leftward && kept.Count > 0 && between.IsMatch(Ends(kept[kept.Count - 1]) + " " + s.Substring(0, 1)) ? "\u200F" + s : s);
             return string.Join(language == "zh_cn" || language == "zh_tw" || language == "ja" ? "" : " ", kept.ToArray());
         }
+
+        static string Ends(string text) { return text.Substring(Math.Max(0, text.Length - 2)); }
 
         // Paragraphs, with an empty line between them (an empty one is left out)
         public static string Paragraphs(params string[] paragraphs)
@@ -163,7 +240,12 @@ namespace Hades.Installer
         {
             var sb = new StringBuilder();
             foreach (char c in s.Trim().Normalize(NormalizationForm.FormD))
-                if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark) sb.Append(c);
+            {
+                UnicodeCategory kind = CharUnicodeInfo.GetUnicodeCategory(c);
+                // (the yeh and the kaf of an Arabic keyboard and of a Persian one are two letters each; and a Persian word may have a joiner that is not seen)
+                if (kind != UnicodeCategory.NonSpacingMark && kind != UnicodeCategory.Format)
+                    sb.Append(c == '\u064A' || c == '\u0649' ? '\u06CC' : c == '\u0643' ? '\u06A9' : c);
+            }
             return string.Join(" ", sb.ToString().Normalize(NormalizationForm.FormC).ToUpperInvariant()
                                       .Split((char[])null, StringSplitOptions.RemoveEmptyEntries));
         }
@@ -185,6 +267,7 @@ namespace Hades.Installer
             {
                 case "zh_cn": case "zh_tw": case "ja": case "ko": return 1;
                 case "ru": case "pl": return 3;
+                case "ar": return 6;
                 default: return 2;
             }
         }
@@ -195,7 +278,8 @@ namespace Hades.Installer
             switch (code)
             {
                 case "zh_cn": case "zh_tw": case "ja": case "ko": return 0;
-                case "fr": case "pt_br": return n > 1 ? 1 : 0;
+                case "fr": case "pt_br": case "fa": return n > 1 ? 1 : 0;
+                case "ar": return n < 3 ? (int)n : n % 100 >= 3 && n % 100 <= 10 ? 3 : n % 100 >= 11 ? 4 : 5;
                 case "ru": return n % 10 == 1 && n % 100 != 11 ? 0 : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 1 : 2;
                 case "pl": return n == 1 ? 0 : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 1 : 2;
                 default: return n != 1 ? 1 : 0;

@@ -10,6 +10,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -288,7 +289,8 @@ namespace Hades.Installer
         static void Languages()
         {
             string before = L.Language;
-            int texts = L.Catalog("es").Count;
+            Dictionary<string, string[]> both = L.Catalog("es"); // (the texts of the installer for Linux too: the three below are of this one alone)
+            int texts = both.Count, ours = L.Catalog("ar").Count;
             foreach (string code in L.Codes)
             {
                 if (code == "en") continue;
@@ -308,29 +310,41 @@ namespace Hades.Installer
                     if (all) ++translated;
                 }
                 Check(code + ": its catalog is read whole (" + c.Count + " texts, " + translated + " translated), and each " +
-                      "translation has the markers of its English", c.Count == texts && texts > 500 && bad == 0);
+                      "translation has the markers of its English", bad == 0 && texts > 500 &&
+                      (code == "ar" || code == "he" || code == "fa" ? c.Count == ours && ours > 700 && translated == ours && c.Keys.All(k => both.ContainsKey(k)) : c.Count == texts));
             }
             long[] numbers = { 0, 1, 2, 4, 5, 11, 12, 14, 21, 22, 25, 101, 111, 112, 1000 };
             string[] forms = { "101111111111111", "101111111111111", "101111111111111", "001111111111111", "101111111111111",
                                "001111111111111", "101111111111111", "101111111111111", "201122222122222", "201122220120222",
-                               "101111111111111", "000000000000000", "000000000000000", "000000000000000", "000000000000000" };
+                               "101111111111111", "000000000000000", "000000000000000", "000000000000000", "000000000000000",
+                               "012334444445445", "101111111111111", "001111111111111" };
             bool plurals = true;
             for (int i = 0; i < L.Codes.Length; ++i)
             {
                 var sb = new StringBuilder();
                 foreach (long n in numbers) sb.Append(L.Plural(L.Codes[i], n));
-                plurals &= sb.ToString() == forms[i] && L.Plurals(L.Codes[i]) == (forms[i].Contains("2") ? 3 : forms[i].Contains("1") ? 2 : 1);
+                plurals &= sb.ToString() == forms[i] && L.Plurals(L.Codes[i]) == (forms[i].Contains("5") ? 6 : forms[i].Contains("2") ? 3 : forms[i].Contains("1") ? 2 : 1);
             }
             Check("the plural form that each number takes in each language (those of the Plural-Forms of the catalogs)", plurals);
             string[,] cultures = { { "en-US", "en" }, { "es-MX", "es" }, { "de-AT", "de" }, { "fr-CA", "fr" }, { "pt-BR", "pt_br" },
                                    { "pt-PT", "pt_pt" }, { "pt-AO", "pt_pt" }, { "zh-CN", "zh_cn" }, { "zh-SG", "zh_cn" },
                                    { "zh-TW", "zh_tw" }, { "zh-HK", "zh_tw" }, { "zh-Hant", "zh_tw" }, { "ja-JP", "ja" },
-                                   { "ko-KR", "ko" }, { "ar-SA", "en" }, { "sv-SE", "en" }, { "", "en" } };
+                                   { "ko-KR", "ko" }, { "ar-SA", "ar" }, { "ar-EG", "ar" }, { "he-IL", "he" }, { "fa-IR", "fa" }, { "prs-AF", "fa" },
+                                   { "sv-SE", "en" }, { "", "en" } };
             bool of = true;
             for (int i = 0; i < cultures.GetLength(0); ++i)
                 of &= L.Of(CultureInfo.GetCultureInfo(cultures[i, 0])) == cultures[i, 1];
             Check("the language of a culture of Windows: Portuguese of Brazil or of Portugal, Chinese simplified or traditional, " +
                   "English for one that the installer does not have", of && Throws(delegate { L.Language = "xx"; }));
+            const string start = "\u200F\u200E", end = "\u200E\u200F", drive = "UEFI: Samsung T7 (931 GB), Partition 1";
+            string marker = "{0}: 64.0 GB";
+            L.Language = "ar";
+            Check("in a language that is written from right to left, a name with a mark or a size inside is one piece, with nothing in it, also where it was one " +
+                  "already; a size is one too; and two names with the end of a sentence between them are two",
+                  L.F(marker, drive) == start + drive + end + ": " + start + "64.0\u00A0GB" + end && L.F(marker, L.Piece(drive)) == L.F(marker, drive) &&
+                      L.F(marker, 25).StartsWith("25:") && L.Sentences("USB.", "Secure Boot") == "USB. \u200FSecure Boot" && L.Sentences(L.T("Close"), drive) == L.T("Close") + " " + drive);
+            L.Language = "es";
+            Check("... and in the others nothing of that is done", L.F(marker, drive) == drive + ": 64.0 GB" && L.Sentences("USB.", "Secure Boot") == "USB. Secure Boot");
             // (made-up texts, put into the catalog of Spanish for this alone, and taken out again; they are not written in
             // the calls, so that texts.py does not take them for texts of the program)
             L.Language = "es";
@@ -405,10 +419,10 @@ namespace Hades.Installer
             {
                 // (the mutation tests of Secure Boot run only its part: HADES_SELFTEST_ONLY=secureboot; those of the disks and of
                 // the image that is held, and those of what vouches for an image: disks, channel; those of what is written: same; those of the window: look; those of the tools, and those of what is left ready
-                // and of the copy of the settings: tools, setup; those of moving to another disk and of the space for films: move; those of the code for one phone: key;
+                // and of the copy of the settings: tools, setup; those of moving to another disk and of the space for films: move; those of going back and of what is said when something stops: back; those of the code for one phone: key;
                 // and what is written of the image that was given: image)
                 string only = Environment.GetEnvironmentVariable("HADES_SELFTEST_ONLY");
-                if (only == "secureboot" || only == "disks" || only == "channel" || only == "same" || only == "look" || only == "tools" || only == "setup" || only == "move" || only == "key" ||
+                if (only == "secureboot" || only == "back" || only == "disks" || only == "channel" || only == "same" || only == "look" || only == "tools" || only == "setup" || only == "move" || only == "key" ||
                     (only == "image" && realImage != null))
                 {
                     if (only == "secureboot") SecureBootParts(directory, realImage);
@@ -429,6 +443,7 @@ namespace Hades.Installer
                         MovePages();
                     }
                     if (only == "key") PhoneKeys(directory);
+                    if (only == "back") { GoingBack(directory); Troubles(directory); }
                     if (only == "image") Real(directory, realImage);
                     if (only == "disks")
                     {
@@ -456,6 +471,8 @@ namespace Hades.Installer
                 MoveInTheWindow(directory);
                 MovePages();
                 PhoneKeys(directory);
+                GoingBack(directory);
+                Troubles(directory);
                 Languages();
                 FitRule(directory);
                 long[] hideAt;
@@ -2357,6 +2374,13 @@ namespace Hades.Installer
                     bmp.Save(path, ImageFormat.Png);
                 }
                 overflows[Path.GetFullPath(path)] = Ui.Overflows;
+                int tall = (int)Math.Round(what.ClientSize.Height / Ui.Scale);
+                if (what is MainForm && tall > MainForm.Lowest)
+                {
+                    ++captureFailures;
+                    File.AppendAllText(Path.Combine(Path.GetDirectoryName(path), "tall-state.txt"), "FAIL: " + Path.GetFileName(path) + ": " + tall +
+                                       " high, and a display of 768 shows " + MainForm.Lowest + " at the most\r\n");
+                }
             }
             finally { Ui.Overflows = null; }
         }
@@ -2485,8 +2509,9 @@ namespace Hades.Installer
             Check("... the person stops it at the next piece, the start of the storage goes all the same, and it is said how far it got; a " +
                   "drive that did not take it is said too", half && stopped.Result.Contains(Words.Size(9 * mib)) == false &&
                   Overwrite.Line(0, 100 * mib, 0) == L.F("Overwriting...  {0} of {1}", Words.Size(0), Words.Size(100 * mib)) &&
-                  Overwrite.Line(0, 600 * mib, mib) == L.F("Overwriting...  {0} of {1}. About {2} min left.", Words.Size(0), Words.Size(600 * mib), 10) &&
-                  Overwrite.Line(0, 6000 * mib, mib) == L.F("Overwriting...  {0} of {1}. About {2} h {3} min left.", Words.Size(0), Words.Size(6000 * mib), 1, 40));
+                  Overwrite.Line(0, 600 * mib, mib) == Countdown.Line(L.F("Overwriting...  {0} of {1}", Words.Size(0), Words.Size(600 * mib)), 600 * mib, mib) &&
+                  Overwrite.Line(0, 600 * mib, mib).EndsWith(L.F("About {0} min left", 10)) &&
+                  Overwrite.Line(0, 6000 * mib, mib).EndsWith(L.F("About {0} h {1} min left", 1, 40)));
 
             bool asks;
             using (ConfirmForm c = MainForm.AskRemove(alone, true, new List<string> { "x" }, true))
@@ -2553,13 +2578,13 @@ namespace Hades.Installer
             Directory.CreateDirectory(directory);
             captureSecureImage = MakeSbImage(directory, "sb-capture.img", false, false, false, false);
             File.WriteAllText(captureSecureImage.Path + ".sha256", Sha(captureSecureImage.Image, 0, captureSecureImage.Image.Length) + "  sb-capture.img" + (char)10);
-            // the window in each language, at the three scales that matter, light and dark. The first (100 %, light) is
+            // the window in each language, at the scales that matter, light and dark. The first (100 %, light) is
             // in the folders "en" and "es"; the others in "en-150", "en-200", "en-dark" and so on. The scale is the one
             // that is drawn: what the display has is not asked.
             Ui.FixedScale = true;
             var sets = new[] { new { Name = "", Scale = 1f, Dark = false }, new { Name = "-contrast", Scale = 1f, Dark = false }, new { Name = "-125", Scale = 1.25f, Dark = false },
                                new { Name = "-150", Scale = 1.5f, Dark = false }, new { Name = "-200", Scale = 2f, Dark = false },
-                               new { Name = "-dark", Scale = 1f, Dark = true } };
+                               new { Name = "-75", Scale = 0.75f, Dark = false }, new { Name = "-dark", Scale = 1f, Dark = true } };
             // (HADES_CAPTURE_ONLY=de,fr-125,...: only those folders, and those of English that fit.txt compares them with; to look
             // again at some languages while their layout is worked on. The captures that count are the whole ones.)
             string only = Environment.GetEnvironmentVariable("HADES_CAPTURE_ONLY");
@@ -2573,18 +2598,32 @@ namespace Hades.Installer
                 {
                     string folder = language + set.Name;
                     if (Ui.FixedContrast && language != "en") continue;
+                    if (set.Scale < 1 && language != "en" && language != "de" && language != "ru") continue; // (a low display: the longest texts)
                     if (wanted != null && !wanted.Contains(folder) &&
                         (language != "en" || !wanted.Exists(w => w.Length > 0 && w.EndsWith(set.Name, StringComparison.Ordinal) &&
                                                                  Array.IndexOf(L.Codes, w.Substring(0, w.Length - set.Name.Length)) >= 0)))
                         continue;
                     L.Language = language;
                     CaptureIn(Path.Combine(directory, folder), image);
+                    // (at 75 % only the height counts: letters so small are rounded to whole points, one to three more than their place, and what
+                    // does not fit for its length does not at 100 % either)
+                    if (set.Scale < 1)
+                        foreach (string drawn in new List<string>(overflows.Keys))
+                            if (drawn.StartsWith(Path.Combine(directory, folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) overflows.Remove(drawn);
                 }
             }
             Ui.FixedContrast = false;
             ImageFile.Release(); // a window may still hold the last image it was given
             foreach (string f in new[] { captureSecureImage.Path, captureSecureImage.Path + ".sha256" }) File.Delete(f);
             captureFailures += Fits(directory);
+            // (what a page did wrong while it was drawn is in the files of its folder: named here too, where it is looked for)
+            var wrong = new List<string>();
+            foreach (string f in Directory.GetFiles(directory, "*.txt", SearchOption.AllDirectories))
+                foreach (string line in File.ReadAllLines(f))
+                    if (Path.GetDirectoryName(f) != directory.TrimEnd('\\', '/') && line.StartsWith("FAIL", StringComparison.Ordinal))
+                        wrong.Add(f.Substring(directory.Length).TrimStart('\\', '/') + ": " + line);
+            wrong.Add(captureFailures == 0 ? "ALL PASSED" : "FAILED: " + captureFailures + ", texts and pages");
+            File.AppendAllLines(Path.Combine(directory, "fit.txt"), wrong.ToArray(), new UTF8Encoding(false));
             return captureFailures;
         }
 
@@ -2598,7 +2637,7 @@ namespace Hades.Installer
             if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "tools") { CaptureTools(directory, image); return; }
             if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "setup") { CaptureSetup(directory); return; }
             if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "move") { CaptureMove(directory); return; }
-            if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "key") { CaptureKey(directory); return; }
+            if (Environment.GetEnvironmentVariable("HADES_CAPTURE_PART") == "key") { CaptureKey(directory); CaptureBack(directory); return; }
             var data = new MainForm.TestData();
             data.Spare = 700L << 30;
             DiskInfo stick = Make(3, "USB Flash Drive 32GB", 7, 29, 'X');
@@ -2697,11 +2736,12 @@ namespace Hades.Installer
                 form.ShowOptions();
                 Save(form, Path.Combine(directory, "2b-more-options.png"));
                 form.ShowInstall();
-                // (without an image nothing can be installed anywhere and the window says only that the image is
-                // missing: all that can be looked at then is that the disk is listed and its button is off)
-                // (the status names the letter as the language brackets it: "(K:)", or "（K:）" in Chinese and Japanese)
+                // (the same with no image yet: the button downloads one, and not for a disk that cannot take it)
+                // (the status names the letter as the language brackets it: "(K:)", or "（K:）" in Chinese and Japanese; one that goes from
+                // right to left has the marks of its order around the name)
+                wholeStatus = wholeStatus.Replace("\u200e", "").Replace("\u200f", "");
                 bool named = wholeStatus.Contains("(" + ownLetter + ":)") || wholeStatus.Contains("（" + ownLetter + ":）");
-                bool ok = offered && !wholeReady && (image == null || (named && roomReady && otherWholeReady));
+                bool ok = offered && !wholeReady && named && roomReady && otherWholeReady;
                 if (!ok) ++captureFailures;
                 File.WriteAllText(Path.Combine(directory, "9-state.txt"),
                                   (ok ? "ok:   " : "FAIL: ") + (image == null ? "(no image: only what does not need one) " : "") +
@@ -2722,8 +2762,9 @@ namespace Hades.Installer
                     form.ScaleChangedForTest(other);
                     Pump(delegate { return true; }, 1);
                     bool afterScale = form.OnlyDoneShows && form.DisksLoaded == loaded;
+                    // (below, to a pixel: the height of the page and the place of the button are rounded each by itself)
                     bool laidOut = form.DoneBounds.Width == Ui.S(944) && form.CloseBounds.Size == new Size(Ui.S(340), Ui.S(48)) &&
-                                   form.CloseBounds.Left == Ui.S(20) && form.DoneBounds.Height - form.CloseBounds.Bottom == Ui.S(20);
+                                   (Mirror.On ? form.DoneBounds.Width - form.CloseBounds.Right : form.CloseBounds.Left) == Ui.S(20) && Math.Abs(form.DoneBounds.Height - form.CloseBounds.Bottom - Ui.S(20)) <= 1;
                     Save(form, Path.Combine(directory, "18-done-rescaled.png"));
                     form.ScaleChangedForTest(scale);
                     Pump(delegate { return true; }, 1);
@@ -2924,6 +2965,7 @@ namespace Hades.Installer
             CaptureSetup(directory);
             CaptureMove(directory);
             CaptureKey(directory);
+            CaptureBack(directory);
         }
     }
 }

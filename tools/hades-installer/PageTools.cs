@@ -61,7 +61,8 @@ namespace Hades.Installer
             BackColor = Ui.Back;
             Title.Font = Ui.F(27f, "semi");
             Title.ForeColor = Ui.Text;
-            if (Back.Parent == null) return MainForm.T(Title, 0, 0, width, 34);
+            // (the first letter of a large text starts a little after its place: over the text under it, it goes back so much)
+            if (Back.Parent == null) return MainForm.T(Title, -2, 0, width + 2, 34);
             MainForm.R(Back, 0, 0, 44, 44);
             return Math.Max(44, MainForm.T(Title, 58, 4, width - 58, 36));
         }
@@ -93,7 +94,7 @@ namespace Hades.Installer
         readonly Tile look = new Tile();
         readonly Box box = new Box();
         readonly DriveList list = new DriveList();
-        readonly RowButton check = new RowButton(), copy = new RowButton(), move = new RowButton(), diag = new RowButton(), remove = new RowButton(), dark = new RowButton();
+        readonly RowButton check = new RowButton(), copy = new RowButton(), move = new RowButton(), diag = new RowButton(), remove = new RowButton(), dark = new RowButton(), older = new RowButton();
         bool reading;
 
         public ToolsPage(MainForm of) : base(of, false)
@@ -112,8 +113,10 @@ namespace Hades.Installer
             remove.Click += delegate { Of.RemoveFrom(Drive); };
             dark.Sign = "phone";
             dark.Click += delegate { Of.Go(Page.Key); };
+            older.Sign = "past";
+            older.Click += delegate { Of.Go(Page.Back); };
             list.SelectedIndexChanged += delegate { State(); };
-            box.Controls.AddRange(new Control[] { which, list, none, dark, check, copy, move, diag, remove });
+            box.Controls.AddRange(new Control[] { which, list, none, older, dark, check, copy, move, diag, remove });
             Controls.AddRange(new Control[] { about, look, box });
         }
 
@@ -140,21 +143,23 @@ namespace Hades.Installer
             copy.Text = L.T("Copy the settings");
             copy.Detail = L.T("Your add-ons, your accounts and your settings, in a file of this PC with a password");
             move.Text = L.T("Move to another disk");
-            move.Detail = L.T("Hades with all that it has, to a faster disk for example");
+            move.Detail = L.T("Hades and everything on it, to a faster disk for example");
             diag.Text = L.T("Save the diagnostics here");
             diag.Detail = L.T("Copies what Hades saved into a folder of this PC, also from a disk inside it");
             remove.Text = L.T("Remove LibreELEC Hades...");
             remove.Detail = L.T("Deletes it and leaves the space to Windows");
             dark.Text = L.T("The TV shows nothing");
             dark.Detail = L.T("See why from your phone, and ask Hades for a picture that any TV shows");
+            older.Text = L.T("Go back to the previous version");
+            older.Detail = L.T("If an update gives you trouble: your settings stay");
             State();
         }
 
         void State()
         {
-            check.Enabled = copy.Enabled = move.Enabled = diag.Enabled = remove.Enabled = dark.Enabled = Drive != null;
+            check.Enabled = copy.Enabled = move.Enabled = diag.Enabled = remove.Enabled = dark.Enabled = older.Enabled = Drive != null;
             none.Text = list.Items.Count > 0 ? "" : reading ? L.T("Looking at the drives of this PC...")
-                      : L.T("Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found by itself.");
+                      : L.T("Connect the drive that has Hades, and it will appear here. If it is inside this PC, it is found automatically.");
             none.Visible = list.Items.Count == 0;
             list.Visible = list.Items.Count > 0;
         }
@@ -209,12 +214,14 @@ namespace Hades.Installer
                 MainForm.R(b, 14 + left + 16, at, right, h);
                 at += h + 10;
             }
-            // (the one for a TV that shows nothing, under the list: the window does not grow for it)
+            // (the two for when something goes wrong, under the list: the window does not grow for them, and the list has one row at the least)
             MainForm.R(dark, 14, 0, left, 10);
-            int own = dark.Needed(82);
-            int most = Math.Max(at + 4, inner + DriveList.Row * 2 + 6 + own + 10), room = Math.Max(most, high - y);
+            MainForm.R(older, 14, 0, left, 10);
+            int one = dark.Needed(82), two = older.Needed(82), own = one + 10 + two;
+            int most = Math.Max(at + 4, inner + DriveList.Row + 6 + own + 10), room = Math.Max(most, high - y);
             MainForm.R(box, 0, y, Whole, room);
-            MainForm.R(dark, 14, room - 14 - own, left, own);
+            MainForm.R(dark, 14, room - 14 - one, left, one);
+            MainForm.R(older, 14, room - 14 - own, left, two);
             // (whole rows, as in the list of the drives where Hades is put)
             int free = room - inner - own - 14 - 10, shown = Math.Min(list.Items.Count, (free + 8) / DriveList.Row);
             MainForm.R(list, 14, inner, left, list.Items.Count > shown ? free : Math.Max(1, shown) * DriveList.Row);

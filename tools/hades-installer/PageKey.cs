@@ -38,6 +38,7 @@ namespace Hades.Installer
             address.ReadOnly = address.Multiline = true;
             address.BorderStyle = BorderStyle.None;
             address.TextAlign = HorizontalAlignment.Center;
+            address.RightToLeft = RightToLeft.No;
             // (what is in the box is copied by the box, as Ctrl+C does, and only when this is pressed)
             copy.Click += delegate
             {
@@ -68,7 +69,7 @@ namespace Hades.Installer
                         L.T("It is no remote control, and it does not reach your settings, your accounts, your films or your files."), false);
             lasts.Tell("clock", L.T("How long it lasts"),
                        L.T("It is for one phone, the first that opens it, and for 24 hours of that PC being on. When the TV shows something again, Hades says which phone came in and asks whether you want to leave it."), false);
-            needs.Tell("wifi", L.T("What has to be there"),
+            needs.Tell("wifi", L.T("What you need"),
                        L.T("The phone and the PC of Hades on your home network. If Hades has never been on your Wi-Fi, connect a network cable to that PC."), false);
             code.AccessibleName = L.T("The code for your phone");
             address.AccessibleName = L.T("The address that the code has");
@@ -99,7 +100,7 @@ namespace Hades.Installer
             else if (wrong != null)
             {
                 title = L.T("It was not completed.").TrimEnd('.', '。');
-                lines.Add(new HeroLine("note", wrong.Message, true));
+                lines.Add(new HeroLine("note", Trouble.Said(wrong), true));
                 if (wrong is IOException) lines.Add(new HeroLine("usb", L.T("Your settings were not touched. Try again, or in another port.")));
             }
             else if (Older)

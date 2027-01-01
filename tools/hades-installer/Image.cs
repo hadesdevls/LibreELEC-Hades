@@ -1025,7 +1025,7 @@ namespace Hades.Installer
                 var buffer = new byte[Chunk];
                 long offset = 0;
                 int read;
-                while ((read = Fill(source, buffer, Chunk)) > 0)
+                while ((read = FillFromImage(source, buffer)) > 0)
                 {
                     if (cancelled != null && cancelled()) throw new OperationCanceledException();
                     if (read % Sector != 0 || offset + read > plan.Size)
@@ -1085,6 +1085,14 @@ namespace Hades.Installer
                 Log.Line("the space for films is not what was written");
                 targets[0].Result.ReadBack = "";
             }
+        }
+
+        // (what fails here is the disk that the image is on, not the one that is written)
+        internal static int FillFromImage(Stream source, byte[] buffer)
+        {
+            try { return Fill(source, buffer, Chunk); }
+            catch (EndOfStreamException) { throw; }
+            catch (IOException e) { throw new ImageGoneException(e); }
         }
 
         public static string ReadHash(Stream target, long length, Progress progress, Func<bool> cancelled)

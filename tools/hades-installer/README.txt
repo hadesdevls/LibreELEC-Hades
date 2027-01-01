@@ -16,10 +16,10 @@ In this folder
   If you only have the installer, its main button is "Download and install" ("Download and update" on a
   drive that has Hades): it gets the newest image from the releases of LibreELEC Hades on GitHub, checks
   it, and goes on with the drive that you chose, with the same question as always before it erases
-  anything. You can stop it at any moment. "Download..." (next to "Choose another...") gets the newest or
-  an earlier one that has not been withdrawn, and changes the folder. Both keep it in your Downloads
-  folder unless you choose another, with the signed list of the releases next to it, and only once it
-  matches that list.
+  anything. You can stop it at any moment. "Download..." (next to "Choose...") gets the newest or an
+  earlier one that has not been withdrawn, and changes the folder. Both keep it in your Downloads folder
+  unless you choose another, with the signed list of the releases next to it, and only once it matches
+  that list. An image that is there already is not downloaded again: the button is then "Use this one".
 
 What you need
   - Windows 10 or 11.
@@ -34,9 +34,9 @@ Installing
          program does not carry a paid signature.
        - "Do you want to allow this app to make changes to your device?": Yes. It is needed to write to
          the drive.
-     The installer speaks 15 languages. It opens in the one of Windows where it is one of them, and in
-     English otherwise; the name of the language, at the bottom left, changes it. It also follows Windows,
-     light or dark.
+     The installer speaks 18 languages. It opens in the one of Windows where it is one of them, and in
+     English otherwise; the name of the language, at the bottom left, changes it. In Arabic, Hebrew and
+     Persian the whole window goes from right to left. It also follows Windows, light or dark.
   2. Choose where you want it:
        - "USB" (recommended). The whole drive is erased. No disk of the PC is touched, and from
          there Hades does not even see the disks of the PC.
@@ -49,9 +49,12 @@ Installing
          it on, it explains what it means first, and updating with this installer turns it off again.
   3. The program asks you to type a word before it touches anything, writes, and reads back what it wrote
      to check it. Each drive in the list shows its model, size and serial number, and the question shows
-     what that drive holds now and what it will hold, to be sure it is the right one. At the end, the
-     window tells you how to start Hades and how fast the drive is; "Good to know" says what each entry
-     of its menu does.
+     what that drive holds now and what it will hold, to be sure it is the right one. If this PC has
+     Secure Boot turned on, it asks first whether Hades is to start with it: see "Secure Boot", below.
+     At the end, "Now, try it" has the steps one by one, with the key of the boot menu of PCs like yours,
+     and how fast the drive is. "Take the steps with you" is a code for the camera of your phone: it opens
+     the guide there, because this window goes when the PC restarts. "Good to know" says what each entry of
+     the Hades menu does.
   To leave it ready: "More options", "Leave it ready". There you choose the language of Hades, the time
   zone, its name on your network, the Wi-Fi and whether it shares its folders, and Hades does not ask for
   them on the TV: what you leave empty, it asks. You type the password of the Wi-Fi: the installer does
@@ -64,11 +67,15 @@ Installing
   shared out is chosen once: to change it, the drive is installed from scratch.
 
 Starting Hades
-  1. Restart the PC and, as soon as it turns on, press the key of the boot menu several times:
-       ASUS F8, MSI F11, Gigabyte F12, ASRock F11; laptops: F12 or Esc
-  2. Choose the USB drive (the entry that says UEFI) or the disk where you installed it.
+  1. Restart, and as soon as the PC turns on press the key of its boot menu several times. Common keys:
+       ASUS F8 (laptops Esc); MSI and ASRock F11; Gigabyte, Dell, Lenovo and Acer F12; HP F9;
+       Intel NUC F10; many mini PCs F7
+     It can change from one model to another: the manual of the PC says it for sure. The installer tells you
+     the one of your make of PC at the end.
+  2. Choose the USB drive (the entry that says UEFI) or the disk where you installed it. If the drive is
+     not in that menu, connect it to another USB port: some older PCs start only from a USB 2.0 one.
   3. The first time it prepares its space and restarts by itself, back into Hades (on a PC that starts in
-     the old way, by BIOS, choose it again in the menu).
+     legacy mode, by BIOS, choose it again in the menu).
   Hades shows its own boot menu, which starts its first entry by itself after 5 seconds (a key stops it, to
   choose another one); how long it waits is changed in the LibreELEC settings (System, Boot menu: 10, 5,
   3 or 1 second), and updating with this installer keeps it. If you turned on "Choose the system at
@@ -94,8 +101,8 @@ Starting Hades from Windows, without the key
 
 Updating to a new version
   1. Put the new image (.img.gz and its .sha256, with SHA256SUMS and SHA256SUMS.sig of its release) in
-     this folder, or pick it with "Choose another...", or get it with "Download...". With only the
-     installer in the folder, "Download and update" does this step and the ones below.
+     this folder, or pick it with "Choose...", or get it with "Download...". With only the installer in the
+     folder, "Download and update" does this step and the ones below.
   2. Open the installer and choose the drive or the disk that already has Hades (it has the mark
      "Hades"). The button "Update" appears.
   3. Updating replaces only the system. Your settings, your add-ons and whatever you have saved stay as
@@ -146,10 +153,21 @@ The tools
     One small file (hades-key.txt) goes into the drive, and Hades deletes it when it starts. The code is for
     one phone, the first that opens it, and for 24 hours of that PC being on: do not leave it where others
     see it. If nobody used it, "Remove the code" takes it off the drive.
+  - "Go back to the previous version", for a drive that has Hades: for an update that gives you trouble. When
+    Hades updates itself, since version 3.1, it keeps the version that was there, on the same drive, for as
+    long as there is room to spare. The page says which one it is, and its button leaves one small note in the
+    drive. The next time that Hades starts with this drive, it asks for a yes, and its screen says how to give
+    it: the power button of that PC is enough. Only the system goes back: your settings, your add-ons, your
+    accounts and your library stay, and Hades makes a copy of them first. "Do not go back" takes the note out
+    again.
+    If a new version cannot show anything on the TV, there is nothing to do here: Hades goes back by itself
+    after three starts. Turn the PC off and on, and give it a couple of minutes each time.
+    A drive that does not keep the previous version can get any other one: "Download..." has the earlier ones, and
+    updating with it keeps your settings and add-ons.
   - "Save the diagnostics here": see below.
   - "Remove LibreELEC Hades...": see "Removing it".
 
-  A drive whose storage you encrypted in Hades (System, "Encryption of the storage"): no tool opens it, nor asks
+  A drive whose storage you encrypted in Hades (System, "Storage encryption"): no tool opens it, nor asks
   you for its key. "Check and repair" says that it is encrypted, and checks the rest. The copy of the settings is
   made inside Hades, and so is an update when that drive starts with Secure Boot, whose key is in there. "Move to
   another disk" copies it whole and closed, to a disk where all of its space fits; have its recovery key at hand
@@ -206,7 +224,9 @@ If the TV stays dark (a laptop, or a PC with two graphics cards)
 Secure Boot (optional)
   Without this option Hades needs Secure Boot turned off in the BIOS. If your PC keeps Secure Boot on,
   as many Windows 11 PCs do, turn on "Start with Secure Boot" in "More options". The box is off unless you
-  tick it, and with it off nothing changes. What it does:
+  tick it, and with it off nothing changes. If you leave it off on a PC that has Secure Boot turned on, the
+  installer asks before it writes: "Start with Secure Boot", or "Go on without it", for a drive that is for
+  another PC. What it does:
   - The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere
     else: not in Windows, not in a file of yours. GRUB and the kernel of Hades are signed with it, and
     Hades starts through "shim", the boot program that Debian publishes and Microsoft signs.

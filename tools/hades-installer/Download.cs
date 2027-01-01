@@ -1097,6 +1097,8 @@ namespace Hades.Installer
         Channel.Answer current;   // the answer that the download reads now, dropped at once when it is stopped
         string part;              // the part of the download (dest + ".part"), removed when the window goes without the image
         public string ImagePath;  // the image, when the window ends with OK
+        public string Have;       // the image that the program has already, to say which release it is; null: none
+        readonly Countdown pace = new Countdown();
 
         public DownloadForm(bool atOnce) : this(Channel.Open, Channel.BaseUrl, null, atOnce) { }
 
@@ -1136,12 +1138,11 @@ namespace Hades.Installer
             place.Radius = 20;
             place.Outlined = Ui.Contrast;
             place.BackColor = Ui.Surface2;
-            folderLabel.SetBounds(Ui.S(16), Ui.S(11), Ui.S(Inner - 180), Ui.S(24));
+            Mirror.Put(folderLabel, Ui.S(16), Ui.S(11), Ui.S(Inner - 180), Ui.S(24));
             folderLabel.Font = Ui.F(15f);
             folderLabel.ForeColor = Ui.Faint;
-            folderPath.SetBounds(Ui.S(16), Ui.S(36), Ui.S(Inner - 180), Ui.S(24));
+            Mirror.Put(folderPath, Ui.S(16), Ui.S(36), Ui.S(Inner - 180), Ui.S(24));
             folderPath.ForeColor = Ui.Text;
-            folderButton.SetBounds(Ui.S(Inner - 14 - 134), Ui.S(14), Ui.S(134), Ui.S(44));
             folderButton.Font = Ui.F(16f, "medium");
             folderButton.Outline = true;
             folderButton.Click += delegate { ChooseFolder(); };
@@ -1168,21 +1169,30 @@ namespace Hades.Installer
             get { return offer != null && list.SelectedIndex >= 0 ? offer.Releases[list.SelectedIndex] : null; }
         }
 
+        // Where the image of a release is already: the one that the program uses, or one with its name in the folder; null: nowhere. (Before it is used
+        // it is checked, as one that comes.)
+        string Had(ReleaseEntry r)
+        {
+            if (Have != null && string.Equals(Path.GetFileName(Have), r.Image.Name, StringComparison.OrdinalIgnoreCase) && File.Exists(Have)) return Have;
+            string there = Path.Combine(folder, r.Image.Name);
+            return File.Exists(there) ? there : null;
+        }
+
         // The window as what is known now says
         void ShowState()
         {
             folderLabel.Text = L.T("Save in");
             folderButton.Text = L.T("Change...");
             int wide = Math.Max(Ui.S(120), Ui.ButtonWidth(folderButton));
-            folderButton.SetBounds(place.Width - Ui.S(14) - wide, Ui.S(14), wide, Ui.S(44));
-            folderLabel.Width = folderPath.Width = folderButton.Left - Ui.S(16 + 10);
+            Mirror.Put(folderButton, place.Width - Ui.S(14) - wide, Ui.S(14), wide, Ui.S(44));
+            folderLabel.Width = folderPath.Width = place.Width - Ui.S(14) - wide - Ui.S(16 + 10);
             folderPath.Text = Fit(folder, folderPath.Font, folderPath.Width);
             page.Text = L.T("Open the page of the releases on GitHub");
             bool ready = offer != null && offer.Releases.Count > 0;
             ReleaseEntry r = Selected;
             go.Text = downloading ? L.T("Downloading...")
                     : offer == null && work == null ? L.T("Try again")
-                    : r != null ? L.F("Download ({0})", Words.Size(r.Image.Size)) : L.T("Download");
+                    : r != null ? Had(r) != null ? L.T("Use this one") : L.F("Download ({0})", Words.Size(r.Image.Size)) : L.T("Download");
             go.Enabled = !downloading && (work == null || !work.IsBusy) && (ready ? r != null : offer == null && work == null);
             cancel.Text = downloading ? L.T("Stop") : L.T("Close");
             cancel.Enabled = !(downloading && stop);
@@ -1198,6 +1208,8 @@ namespace Hades.Installer
                 text = L.F("{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only " +
                            "the newer one knows.", r.Version, offer.Releases[0].Version);
             }
+            else if (r != null && Had(r) != null)
+                text = L.F("You have the image of {0} already, and it is the newest release. Nothing has to be downloaded.", r.Version);
             else if (ready && offer.Withdrawn > 0)
                 text = L.P(offer.Withdrawn, "{0} release of the list, withdrawn by LibreELEC Hades (for its security, most likely), is not offered.",
                            "{0} releases of the list, withdrawn by LibreELEC Hades (for its security, most likely), are not offered.");
@@ -1239,7 +1251,7 @@ namespace Hades.Installer
                             : L.T("Only half of the list of releases of LibreELEC Hades was found (the file or its signature is missing): it " +
                                   "may be being published right now. Nothing was downloaded: try again in a few minutes.")
                         : e.Error is Untrusted
-                        ? L.F("What GitHub gave is NOT signed by LibreELEC Hades, so nothing is offered: {0}", e.Error.Message)
+                        ? L.F("What GitHub sent is NOT signed by LibreELEC Hades, so nothing is offered: {0}", e.Error.Message)
                         : L.F("GitHub could not be reached. Check the connection and try again. ({0})", e.Error.Message);
                     say.ForeColor = Ui.Danger;
                     ShowState();
@@ -1249,8 +1261,8 @@ namespace Hades.Installer
                 Log.Line("download: " + offer.TrustNote + "; " + (offer.NoList ? "no list of releases" : offer.Releases.Count + " releases offered, " +
                          offer.Withdrawn + " withdrawn"));
                 if (offer.NoList)
-                    say.Text = L.T("GitHub has no list of the releases of LibreELEC Hades yet (it comes with 2.0). Download the image " +
-                                   "(.img.gz) from the page of the releases, with SHA256SUMS and SHA256SUMS.sig, and choose it.");
+                    say.Text = L.T("GitHub does not have the list of the releases of LibreELEC Hades right now. Try again in a while, or download the " +
+                                   "image (.img.gz) from the page of the releases, with SHA256SUMS and SHA256SUMS.sig, and choose it.");
                 else if (offer.Releases.Count == 0)
                     say.Text = L.T("Every release of the list has been withdrawn by LibreELEC Hades.");
                 else
@@ -1278,6 +1290,7 @@ namespace Hades.Installer
                 g.Clear(list.BackColor);
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 Rectangle b = new Rectangle(e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, Ui.S(52));
+                Mirror turned = Mirror.Of(g, b.Width, b.X);
                 Art.Fill(g, b, Ui.Sf(18), Ui.Surface2, selected ? Ui.Primary : Ui.Hair, selected ? Ui.Sf(3) : Ui.Contrast ? 1 : 0);
                 Font big = Ui.F(17f, "medium");
                 string name = "LibreELEC Hades " + r.Version;
@@ -1285,8 +1298,9 @@ namespace Hades.Installer
                                               TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsTranslateTransform;
                 int w = Ui.OneLine(g, name, big, flags);
                 Ui.Draw(g, name, big, new Rectangle(b.Left + Ui.S(18), b.Top, b.Width - Ui.S(36), b.Height), Ui.Text, flags);
-                string more = Words.Size(r.Image.Size) + (e.Index == 0 ? "  ·  " + L.T("the newest") : "");
+                string more = Words.Size(r.Image.Size) + (e.Index == 0 ? "    " + L.T("the newest") : "") + (Had(r) != null ? "    " + L.T("you have it") : "");
                 Ui.Draw(g, more, Ui.F(15f), new Rectangle(b.Left + Ui.S(18) + w + Ui.S(14), b.Top, b.Width - w - Ui.S(50), b.Height), Ui.Faint, flags);
+                if (turned != null) turned.Dispose();
                 buffer.Render();
             }
         }
@@ -1328,8 +1342,18 @@ namespace Hades.Installer
             if (offer == null) { Ask(); return; }
             ReleaseEntry r = Selected;
             if (r == null || downloading) return;
-            string dest = Path.Combine(folder, r.Image.Name);
+            string dest = Had(r) ?? Path.Combine(folder, r.Image.Name);
             ReleaseFile f = r.Image;
+            // (it is said before the first byte comes, not after the last one that fits)
+            string little = File.Exists(dest) ? "" : Trouble.TooLittle(folder, f.Size - PartLength(dest + ".part"));
+            if (little.Length > 0)
+            {
+                Log.Line("download: " + r.Version + " does not fit in " + folder + ": " + Trouble.Room(folder) + " bytes free");
+                status.ForeColor = Ui.Danger;
+                status.Text = little;
+                bar.Visible = false;
+                return;
+            }
             Channel.Offer from = offer;
             downloading = true;
             stop = false;
@@ -1389,12 +1413,20 @@ namespace Hades.Installer
                 if (e.Error != null)
                 {
                     Log.Line("download: failed: " + e.Error.Message);
+                    // (the one that the program has is not what its name says: it is not used here, and the release is downloaded)
+                    if (e.Error is ThereAlready && Have != null && string.Equals(dest, Have, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(dest, Path.Combine(folder, f.Name), StringComparison.OrdinalIgnoreCase))
+                    {
+                        Have = null;
+                        if (closeAfterStop) Close(); else Go();
+                        return;
+                    }
                     status.ForeColor = Ui.Danger;
                     status.Text = e.Error is ThereAlready || e.Error is NotPlainFile
                         ? L.F("There is a file named {0} in that folder already, and it is not that release. Move it away, or choose another folder.",
                               e.Error is NotPlainFile ? ((NotPlainFile)e.Error).Name : f.Name)
                         : e.Error is Untrusted
-                        ? L.F("What came is NOT the image of the signed list, and it was not kept: {0}", e.Error.Message)
+                        ? L.F("The download is NOT the image of the signed list, and it was not kept: {0}", e.Error.Message)
                         : e.Error is NetFailure
                         ? L.F("The download failed ({0}). Download again to go on from where it stopped.", e.Error.Message)
                         : L.F("The image could not be kept in that folder: {0}", e.Error.Message);
@@ -1414,12 +1446,21 @@ namespace Hades.Installer
             ShowState();
         }
 
-        public void ShowProgress(string stage, long done, long total)
+        // rate: the bytes per second (the screenshots give it); below nothing: what it is measured to be
+        public void ShowProgress(string stage, long done, long total, double rate = -1)
         {
             bar.Value = total > 0 ? (int)Math.Max(0, Math.Min(1000, done * 1000 / total)) : 0;
             status.Text = stage == Channel.Downloading
-                ? L.F("Downloading: {0} of {1}", Words.Size(done), Words.Size(total))
-                : L.T("Checking what came...");
+                ? Countdown.Line(L.F("Downloading: {0} of {1}", Words.Size(done), Words.Size(total)), total - done, rate < 0 ? pace.At(done) : rate)
+                : L.T("Checking the download...");
+        }
+
+        // What there is already of a file that was coming; 0: nothing
+        static long PartLength(string path)
+        {
+            try { return new FileInfo(path).Length; }
+            catch (IOException) { return 0; }
+            catch (UnauthorizedAccessException) { return 0; }
         }
 
         // A path that fits in width: its start and its end, with "..." between them
@@ -1489,6 +1530,7 @@ namespace Hades.Installer
         public string Said { get { return say.Text; } }
         public string Noted { get { return note.Visible ? note.Text : ""; } }
         public string StatusText { get { return status.Text; } }
+        public string GoText { get { return go.Text; } }
         public void Pick(int i) { list.SelectedIndex = i; }
         public void Start() { Go(); }
         public void ClickCancel() { Stop(); }

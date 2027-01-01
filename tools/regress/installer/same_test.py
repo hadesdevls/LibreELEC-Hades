@@ -13,6 +13,7 @@ disk, root or the network is put in its place, the same for the two. Compared: e
 which order, what main() gives back, every file left (each disk, each EFI variable, each file downloaded or copied, with
 its SHA-256), and the lines of the log. The number of the program's own version is written VERSION in both, and in the
 log of the program of before the folder of the person as [user], that 3.0 does not say.
+What 3.1 says otherwise is written in as_now(), and is held to letter by letter too.
 Of the help (--help, or a command that is not one) every line of before has to be there, in its order: new commands may
 be added to it.'''
 
@@ -798,6 +799,50 @@ def play(program, folder, language):
     return out
 
 
+# What 3.1 says otherwise, and nothing else: how a write ends (the line of before, and now the steps one by one), the usual keys of
+# the boot menu, and the languages that there are. (The line of before of each: a drive, a disk inside the PC, and the keys.)
+BEFORE = {
+    'en': ('Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start '
+           'makes the storage as large as the drive.',
+           'Start the PC from that disk (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the '
+           'storage as large as the disk.',
+           'Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. The '
+           'manual of the PC says it for sure.'),
+    'es': ('Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer '
+           'arranque hace el almacenamiento tan grande como la unidad.',
+           'Arranca el PC desde ese disco (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer arranque hace el '
+           'almacenamiento tan grande como el disco.',
+           'Teclas habituales: ASUS F8 (portátiles Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC '
+           'F10. El manual del PC lo dice con seguridad.'),
+    'de': ('Ziehen Sie das Laufwerk ab und starten Sie den PC davon (das Bootmenü des PCs: F8, F11, F12 oder Esc, je nach Hersteller). Beim '
+           'ersten Start wird der Speicher so groß wie das Laufwerk.',
+           'Starten Sie den PC von diesem Datenträger (das Bootmenü des PCs: F8, F11, F12 oder Esc, je nach Hersteller). Beim ersten Start wird '
+           'der Speicher so groß wie der Datenträger.',
+           'Gängige Tasten: ASUS F8 (Laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, Intel NUC F10. Das '
+           'Handbuch des PCs nennt sie verlässlich.')}
+
+
+def as_now(said, m, language):
+    '''What the program of before said, as 3.1 has to say it (m: the program of now, for its texts).'''
+    m.LANGUAGE = language
+    drive, disk, keys = BEFORE[language]
+    for line, first, choose in ((drive, 'Restart the PC with the drive plugged in', m.T('Then choose the entry of the drive that says UEFI.')),
+                                (disk, 'Restart the PC', m.F('Then choose {0}.', 'Disk inside'))):
+        key = m.F('Restart, and as soon as the PC turns on press {0} several times: it is the usual key of this make of PC. If it does nothing, try '
+                  'F7, F8, F9, F10, F11, F12 or Esc.', 'F11')
+        said = said.replace(line + '\n', f'''
+{m.T('Now, try it')}:
+  1. {m.T(first)}
+  2. {m.T('Does your other system start again?')}
+     {key} {choose}
+  3. {m.T('Hades guides you from there')}
+     {m.T('The first time, Hades prepares its space and restarts by itself; if the other system starts, choose Hades again.')}
+''')
+    said = said.replace(keys, m.T('Common keys: ASUS F8 (laptops Esc); MSI and ASRock F11; Gigabyte, Dell, Lenovo and Acer F12; HP F9; Intel NUC F10; '
+                                  'many mini PCs F7. It can change from one model to another: the manual of the PC says it for sure.'))
+    return said.replace('zh_tw, ja, ko, not', 'zh_tw, ja, ko, ar, he, fa, not').replace('zh_tw|ja|ko\n', 'zh_tw|ja|ko|ar|he|fa\n')
+
+
 def missing_lines(before, now):
     '''The first line of before that is not in now, in its order; None.'''
     at = 0
@@ -825,7 +870,9 @@ def compare(new, old, work, language):
             return [f'FAIL: the scenes did not run ({program}): {r.stderr.strip().splitlines()[-1:]}'], 1
         got.append(json.loads(r.stdout))
     before, now = got
+    m = load(new, Numbers())
     for name in SCENES:
+        before[name]['said'] = as_now(before[name]['said'], m, language)
         b, n, why = before[name], now[name], None
         if str(b['rc']).partition(':')[0].endswith(('Error', 'Exception')):
             why = f'the scene is wrong: {b["rc"]}'

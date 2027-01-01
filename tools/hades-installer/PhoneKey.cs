@@ -76,7 +76,7 @@ namespace Hades.Installer
         }
         public static KeyCannotException Full()
         {
-            return new KeyCannotException(Kind.Update, L.T("There is no room left for the code in the boot partition of this drive. An update writes that partition again."));
+            return new KeyCannotException(Kind.Update, L.T("There is no room left in the boot partition of this drive. An update writes that partition again."));
         }
         public static KeyCannotException Broken(string why)
         {
@@ -140,7 +140,8 @@ namespace Hades.Installer
             return Regex.IsMatch(name, @"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\z") ? name : null;
         }
 
-        static string Small(Ext4 fs, string folder, string file)
+        // A file of a folder of the storage; null: it is not there, or it is not a file
+        internal static Ext4Node Node(Ext4 fs, string folder, string file)
         {
             Ext4Node at = fs.Node(2);
             foreach (string name in new[] { folder, file })
@@ -150,7 +151,13 @@ namespace Hades.Installer
                 if (next == null) return null;
                 at = next;
             }
-            if (!at.File || at.Size > 4096) return null;
+            return at.File ? at : null;
+        }
+
+        static string Small(Ext4 fs, string folder, string file)
+        {
+            Ext4Node at = Node(fs, folder, file);
+            if (at == null || at.Size > 4096) return null;
             var text = new StringBuilder();
             fs.Read(at, delegate(byte[] b, int count) { text.Append(Ext4.Bytes.GetString(b, 0, count)); }, null);
             return text.ToString();
@@ -166,6 +173,7 @@ namespace Hades.Installer
         const int Sector = Fat16.Sector;
         readonly Func<long, int, byte[]> read;
         readonly Fat16 fat;
+        string name = PhoneKey.File, head = "# LibreELEC Hades: a code for one phone."; // of the file that goes in, and how it starts
         readonly byte[][] fats;
         byte[] root;
         readonly List<Patch> steps = new List<Patch>();
@@ -190,6 +198,20 @@ namespace Hades.Installer
                 if (file != null) c.Remove(file);
                 if (text != null) c.Add(text, now);
             }
+            return c.steps;
+        }
+
+        // The same change for the file that asks Hades to go back to the version before (GoBack.cs), or for taking it off
+        public static List<Patch> OfGoBack(Func<long, int, byte[]> read, long size, bool put, DateTime now)
+        {
+            string why;
+            Fat16 fat = Fat16.Open(read, size, out why);
+            if (fat == null) throw KeyCannotException.Broken(why);
+            var c = new KeyChange(read, fat) { name = GoBack.File, head = GoBack.First };
+            List<DirEnt> there = GoBack.Asked(fat);
+            c.Leftovers();
+            if (!put) foreach (DirEnt e in there) c.Remove(e);
+            else if (there.Count == 0) c.Add(GoBack.Text, now);
             return c.steps;
         }
 
@@ -241,6 +263,7 @@ namespace Hades.Installer
             if (chain == null) throw KeyCannotException.Broken("the chain of the file that is there is not whole");
             // (its letters first: nothing of them is left where the file was)
             long left = Math.Min(Math.Min(e.Size, 4096), (long)chain.Count * fat.ClusterBytes);
+            if (e.Folder) foreach (int c in chain) Step(fat.ClusterAt(c), new byte[Sector], 0); // (an empty one: so that its space is told as such, Leftovers)
             for (long at = 0; at < left; at += Sector) Step(fat.ClusterAt(chain[(int)(at / fat.ClusterBytes)]) + at % fat.ClusterBytes, new byte[Sector], 0);
             var next = (byte[])root.Clone();
             for (int i = e.LongAt >= 0 ? e.LongAt : e.Offset; i <= e.Offset; i += 32) next[i] = 0xE5;
@@ -266,9 +289,9 @@ namespace Hades.Installer
             throw KeyCannotException.Full();
         }
 
-        static bool Ours(byte[] sector)
+        bool Ours(byte[] sector)
         {
-            byte[] first = Encoding.ASCII.GetBytes("# LibreELEC Hades: a code for one phone.");
+            byte[] first = Encoding.ASCII.GetBytes(head);
             bool same = true, empty = true;
             for (int i = 0; i < Sector; ++i)
             {
@@ -280,20 +303,24 @@ namespace Hades.Installer
 
         void Add(byte[] text, DateTime now)
         {
-            int cluster = FreeCluster(), at = Slots();
-            // the entry of its long name (13 letters, which fill it) and its own
+            // the entry of its long name (13 letters, which fill it) and its own; a name of 8.3 in capitals has its own alone
+            bool whole = name.Length == 13;
+            int cluster = FreeCluster(), at = Slots(whole ? 2 : 1), mine = whole ? at + 32 : at;
             var next = (byte[])root.Clone();
             int end = End(root);
             for (int e = end; e < at; e += 32) next[e] = 0xE5; // (what is left before it is not the end any more)
-            if (at + 32 >= end && at + 64 < next.Length) next[at + 64] = 0; // (and the end goes after it)
-            byte[] own = SbDir.NewEntry(ShortName(), 0, Times(now), cluster, text.Length);
-            Buffer.BlockCopy(own, 0, next, at + 32, 32);
-            Array.Clear(next, at, 32);
-            next[at] = 0x41; // the first, and the last, entry of the name
-            next[at + 11] = 0x0F;
-            next[at + 13] = Engine.ShortSum(next, at + 32);
-            int letter = 0;
-            foreach (int i in new[] { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 }) next[at + i] = (byte)PhoneKey.File[letter++];
+            if (mine >= end && mine + 32 < next.Length) next[mine + 32] = 0; // (and the end goes after it)
+            byte[] own = SbDir.NewEntry(whole ? ShortName() : name.Substring(0, name.IndexOf('.')).PadRight(8) + name.Substring(name.IndexOf('.') + 1), 0, Times(now), cluster, text.Length);
+            Buffer.BlockCopy(own, 0, next, mine, 32);
+            if (whole)
+            {
+                Array.Clear(next, at, 32);
+                next[at] = 0x41; // the first, and the last, entry of the name
+                next[at + 11] = 0x0F;
+                next[at + 13] = Engine.ShortSum(next, at + 32);
+                int letter = 0;
+                foreach (int i in new[] { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 }) next[at + i] = (byte)name[letter++];
+            }
             Data(cluster, text);
             for (int copy = fats.Length - 1; copy >= 0; --copy) Mark(copy, new[] { cluster }, 0xFFFF);
             Root(next);
@@ -305,14 +332,14 @@ namespace Hades.Installer
             return dir.Length;
         }
 
-        // The place of two entries that follow one another: in one sector where there is one, so that the name comes in one write
-        int Slots()
+        // The place of so many entries that follow one another (one or two): in one sector where there is one, so that the name comes in one write
+        int Slots(int count)
         {
-            int end = End(root), found = -1;
-            for (int e = 0; e + 64 <= root.Length; e += 32)
+            int end = End(root), found = -1, last = 32 * (count - 1);
+            for (int e = 0; e + last + 32 <= root.Length; e += 32)
             {
-                if ((root[e] != 0xE5 && e < end) || (root[e + 32] != 0xE5 && e + 32 < end)) continue;
-                if (e / Sector == (e + 32) / Sector) return e;
+                if ((root[e] != 0xE5 && e < end) || (root[e + last] != 0xE5 && e + last < end)) continue;
+                if (e / Sector == (e + last) / Sector) return e;
                 if (found < 0) found = e;
             }
             if (found < 0) throw KeyCannotException.Full();
@@ -361,6 +388,11 @@ namespace Hades.Installer
         // Whether the partition has what was written, sector by sector, and the code (null: none) is in it as Hades will find it
         public static bool Holds(Func<long, int, byte[]> read, long size, List<Patch> steps, string letters)
         {
+            return Holds(read, size, steps, delegate(Fat16 fat) { return Has(fat, SbDir.List(fat.Root)) == letters; });
+        }
+
+        public static bool Holds(Func<long, int, byte[]> read, long size, List<Patch> steps, Func<Fat16, bool> found)
+        {
             var seen = new HashSet<long>();
             for (int i = steps.Count - 1; i >= 0; --i)
             {
@@ -370,21 +402,26 @@ namespace Hades.Installer
             }
             string why;
             Fat16 fat = Fat16.Open(read, size, out why);
-            return fat != null && Has(fat, SbDir.List(fat.Root)) == letters;
+            return fat != null && found(fat);
         }
     }
 
-    // The code put into a drive that was chosen, or taken off it, by the way in which an update reaches its boot partition (Operations.Update): the
-    // disk looked up again, held (DiskPin), and that partition locked, so that no program writes in it meanwhile.
+    // The code put into a drive that was chosen, or taken off it (and the note of GoBack.cs too), by the way in which an update reaches its boot
+    // partition (Operations.Update): the disk looked up again, held (DiskPin), and that partition locked, so that no program writes in it meanwhile.
     static class KeyJob
     {
         // letters: null: the one that is there goes away. take: the partition is taken from the programs that have it open; else
         // PartitionInUseException, and nothing was written
         public static void Do(DiskInfo disk, string letters, bool take)
         {
+            Do(disk, "phone key: " + (letters == null ? "taken off" : "put into"), take, delegate(Stream s, long size, Action flush) { return On(s, size, letters, DateTime.Now, flush); });
+        }
+
+        // on: what is written, on the partition that is open, with its size and how to flush it; how many sectors were
+        public static void Do(DiskInfo disk, string what, bool take, Func<Stream, long, Action, int> on)
+        {
             Place place = disk.Removable ? Place.Usb : Place.Internal;
-            string what = letters == null ? "taken off" : "put into";
-            Log.Line("phone key: " + what + " disk " + disk.Number + " " + disk.Name + (take ? ", taking the partition" : ""));
+            Log.Line(what + " disk " + disk.Number + " " + disk.Name + (take ? ", taking the partition" : ""));
             Keep keep = Disks.Keeping(null);
             DiskInfo now = Operations.Current(disk, place, 0, keep, false);
             using (DiskPin pin = DiskPin.Take(now, true, Operations.ChangedBefore))
@@ -395,8 +432,8 @@ namespace Hades.Installer
                     throw new InvalidOperationException(L.T("This program is on the drive of Hades itself: copy it to this PC and start it from there. Nothing was touched."));
                 using (FileStream stream = pin.OpenPartition(system.Number, system.Offset, system.Size, true, take, true))
                 {
-                    int writes = On(stream, system.Size, letters, DateTime.Now, delegate { stream.Flush(true); });
-                    Log.Line("phone key: " + what + " the boot partition, read back (" + writes + " sectors)");
+                    int writes = on(stream, system.Size, delegate { stream.Flush(true); });
+                    Log.Line(what + " the boot partition, read back (" + writes + " sectors)");
                 }
                 Disks.Refresh(now.Number);
             }
@@ -411,14 +448,19 @@ namespace Hades.Installer
             if (fat == null) throw KeyCannotException.Broken(why);
             // (a Hades that does not know the code would leave it there for good)
             if (letters != null && DriveCheck.VersionOf(fat, SbDir.List(fat.Root)) == null) throw KeyCannotException.Old();
-            List<Patch> steps = KeyChange.Of(read, size, letters, now);
+            return Put(partition, size, KeyChange.Of(read, size, letters, now), flush, delegate(Fat16 f) { return KeyChange.Has(f, SbDir.List(f.Root)) == letters; });
+        }
+
+        // Those sectors in their order, each one flushed, and read back; found: whether the partition says then what it has to
+        internal static int Put(Stream partition, long size, List<Patch> steps, Action flush, Func<Fat16, bool> found)
+        {
             foreach (Patch p in steps)
             {
                 partition.Seek(p.Offset, SeekOrigin.Begin);
                 partition.Write(p.Bytes, 0, p.Bytes.Length);
                 flush();
             }
-            if (!KeyChange.Holds(DiagFolder.Reader(partition, size), size, steps, letters))
+            if (!KeyChange.Holds(DiagFolder.Reader(partition, size), size, steps, found))
                 throw new IOException(L.T("What was read back is not what was written: the drive may be failing."));
             return steps.Count;
         }

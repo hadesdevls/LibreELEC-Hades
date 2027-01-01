@@ -212,7 +212,7 @@ namespace Hades.Installer
         Nvidia580,      // its driver 580: Maxwell, Pascal and Volta, the numbers that its list of supported cards gives to that branch
         NvidiaOlder,    // none of the two
         Amd,            // display hardware DCN: Dolby Vision, HDR10+
-        AmdDce,         // Polaris and Vega cards: Dolby Vision once Hades has checked the card, on Vega as an option (amdgpu.dvbridge_dce)
+        AmdDce,         // Polaris and Vega cards: Dolby Vision once Hades has checked the card
         Intel,          // display version 10 and later
         Intel9,         // display version 9: HDR10 over HDMI only as an option (i915.hdmi_hdr_gmp)
         IntelOlder,     // before: no Dolby Vision (intel_dv_lab_platform_supported()) and no HDR over HDMI
@@ -444,7 +444,7 @@ namespace Hades.Installer
             PictureNote = L.Sentences(notes.ToArray());
 
             Start = pc.Arm ? L.T("Hades is made for PCs with an Intel or AMD processor, and this one has another: prepare the USB drive here and start one of those PCs with it.")
-                  : !pc.Uefi ? L.T("This PC starts the old way (BIOS): here Hades goes on a USB drive.")
+                  : !pc.Uefi ? L.T("This PC starts in legacy mode (BIOS): here Hades goes on a USB drive.")
                   : pc.SecureBoot == 1 ? L.T("Ready to start from a USB drive. Secure Boot is on: turn on \"Start with Secure Boot\" in \"More options\" when you prepare it.")
                   : L.T("Ready to start from a USB drive");
             ThreeD = !edid.Read ? L.T("It depends on the TV")
@@ -484,14 +484,14 @@ namespace Hades.Installer
                     notes.Add(L.T("Through an adapter, Hades has a test in its settings that shows whether it arrives."));
             }
             else if (dolby && family == Family.AmdDce)
-                notes.Add(L.T("Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts; on a Radeon Vega, once you turn it on in the settings."));
+                notes.Add(L.T("Films in Dolby Vision are seen as they are if this Radeon sends them exactly, and in HDR10 if not. Hades checks it when it starts."));
             else if (hdr) notes.Add(L.T("Films in Dolby Vision are seen in HDR10."));
             if (hdr) Picture.Add("HDR10");
             if (edid.Hdr10Plus >= 0 && Card.Hdr10Plus(family)) Picture.Add("HDR10+");
             if (edid.Hlg && Card.Hdr(family)) Picture.Add("HLG");
             if (edid.Hdr10 && family == Family.Intel9)
-                notes.Add(Picture.Contains("Dolby Vision") ? L.T("On this Intel graphics, films in HDR10 go out as Dolby Vision, or as HDR10 if you turn it on in the settings.")
-                                                           : L.T("On this Intel graphics, HDR10 goes out once you turn it on in the settings of Hades."));
+                notes.Add(Picture.Contains("Dolby Vision") ? L.T("On this Intel graphics, films in HDR10 are sent as Dolby Vision, or as HDR10 if you turn it on in the settings.")
+                                                           : L.T("On this Intel graphics, HDR10 is sent once you turn it on in the settings of Hades."));
             else if (!hdr && Picture.Count == 0 && notes.Count == 0)
                 notes.Add(L.T("Films in HDR and Dolby Vision are seen with their colors adapted to this display."));
         }
@@ -512,8 +512,8 @@ namespace Hades.Installer
             var notes = new List<string>();
             if (Sound.Count > 0) notes.Add(L.T("They go out as they are once you allow passthrough in the audio settings of Hades."));
             // (audiooutput.hadessurroundtodolby)
-            if (edid.Channels < 6 && (edid.Ac3 || edid.Eac3)) notes.Add(L.T("The rest is decoded, and surround goes out in Dolby 5.1."));
-            else notes.Add(L.F("The rest is decoded and goes out in {0}.", edid.Channels >= 8 ? "7.1" : edid.Channels >= 6 ? "5.1" : L.T("stereo")));
+            if (edid.Channels < 6 && (edid.Ac3 || edid.Eac3)) notes.Add(L.T("The rest is decoded, and surround is sent in Dolby 5.1."));
+            else notes.Add(L.F("The rest is decoded and sent in {0}.", edid.Channels >= 8 ? "7.1" : edid.Channels >= 6 ? "5.1" : L.T("stereo")));
             notes.Add(L.T("A sound bar or a receiver counts here when it is on."));
             SoundNote = L.Sentences(notes.ToArray());
         }

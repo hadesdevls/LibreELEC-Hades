@@ -40,8 +40,10 @@ namespace Hades.Installer
                 said.Add(new HeroLine("note", L.T("The drive that you moved from is as it was, with your accounts on it: before you give it to somebody, remove Hades " +
                                                   "from it in Tools and choose there to overwrite everything it held")));
                 if (doneMoved.Known == false)
-                    said.Add(new HeroLine("shield", L.T("With Secure Boot, the first start may ask whether this drive is yours: press Enter")));
+                    said.Add(new HeroLine("shield", L.T("With Secure Boot, the first start may ask whether this drive is yours: its screen says how to answer")));
             }
+            // (what would keep it from starting on this PC is said on the page, not only where one goes to look for it)
+            if (SecureNow == 1 && doneMoved == null && !(doneSecure != null && doneSecure.Enabled)) said.Add(new HeroLine("note", SecureOff, true));
             if (doneFilms && doneMoved == null && !updated)
                 said.Add(new HeroLine("film", L.T("Your space for films is the drive “Films”: copy to it what you want to see in Hades")));
             // (what became of the folder of the diagnostics, and of the choices of the old boot menus: BootMenus)
@@ -85,7 +87,7 @@ namespace Hades.Installer
             bool secure = doneSecure != null && doneSecure.Enabled;
             StepRow one = step(place == Place.Usb ? L.T("Restart the PC with the drive plugged in") : L.T("Restart the PC"), "", false);
             int w = Math.Min(Ui.ButtonWidth(doneRestart), one.Width - Ui.S(52));
-            doneRestart.SetBounds(Ui.S(52), one.Tall + Ui.S(10), w, Ui.S(44));
+            Mirror.Put(doneRestart, Ui.S(52), one.Tall + Ui.S(10), w, Ui.S(44));
             one.Controls.Add(doneRestart);
             ends(one, Ui.S(10 + 44));
             if (secure)
@@ -100,8 +102,7 @@ namespace Hades.Installer
                           "“Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.");
                 // the secret of the drive could not be written, and this PC lists other drives: the first start asks (DriveSecret.Result)
                 if (doneSecure.Drive != null && doneSecure.Drive.WillAsk)
-                    how = L.Sentences(how, L.T("The first time Hades starts with Secure Boot, it may ask whether this drive is yours. If it is, press Enter " +
-                                               "(or the power button once)."));
+                    how = L.Sentences(how, L.T("The first time Hades starts with Secure Boot, it may ask whether this drive is yours: its screen says how to answer."));
                 StepRow key = step(kept ? L.T("Secure Boot: nothing to accept again")
                                         : coded ? L.T("Secure Boot: one step the first time")
                                                 : L.T("Secure Boot: accept the key on the first start"), how, false);
@@ -113,7 +114,7 @@ namespace Hades.Installer
                     code.ForeColor = Ui.Text;
                     code.BackColor = Ui.Surface2;
                     code.TextAlign = ContentAlignment.MiddleCenter;
-                    code.SetBounds(Ui.S(52), key.Tall + Ui.S(10), Ui.S(180), Ui.S(56));
+                    Mirror.Put(code, Ui.S(52), key.Tall + Ui.S(10), Ui.S(180), Ui.S(56));
                     code.Padding = new Padding(0, (Ui.S(56) - TextRenderer.MeasureText("0", code.Font).Height) / 2, 0, 0);
                     key.Controls.Add(code);
                 }
@@ -124,8 +125,8 @@ namespace Hades.Installer
                                                : L.F("Then choose {0}, not “Windows Boot Manager”.", name);
             ends(step(L.T("Does Windows start again?"),
                       L.Sentences(pressed != null
-                          ? L.F("Restart, and as soon as the PC turns on press {0} several times: it is the usual key of this make of PC.", pressed)
-                          : L.T("Restart, and as soon as the PC turns on press the key of its boot menu several times (F8, F9, F11, F12 or Esc, by the maker)."),
+                          ? L.F("Restart, and as soon as the PC turns on press {0} several times: it is the usual key of this make of PC. If it does nothing, try F7, F8, F9, F10, F11, F12 or Esc.", pressed)
+                          : L.T("Restart, and as soon as the PC turns on press the key of its boot menu several times (F7, F8, F9, F10, F11, F12 or Esc, depending on the maker)."),
                                   choose), updated), 0);
             if (doneMoved != null)
                 ends(step(L.T("It is your Hades, on another disk"),
@@ -143,14 +144,38 @@ namespace Hades.Installer
             more.Text = L.T("Good to know");
             more.Detail = L.T("The entries of the Hades menu, and how to go back to Windows");
             more.Click += delegate { Note.Show(this, more.Text, GoodToKnow(place)); };
+            // (this window is gone when the steps are needed: the phone has them)
+            var guide = new RowButton();
+            guide.Text = L.T("Take the steps with you");
+            guide.Detail = L.T("The guide on your phone, while the PC restarts");
+            guide.Click += delegate { using (var sheet = new GuideSheet(doneSecure != null && doneSecure.Enabled && !doneSecure.KeyKept ? doneSecure.Code : null)) sheet.ShowDialog(this); };
             donePanel.Controls.Add(steps);
+            donePanel.Controls.Add(guide);
             donePanel.Controls.Add(more);
             // (the window grows where a translation makes all of this taller: Stand)
-            int need = Math.Max(y + 4 + Between + 66, (int)Math.Ceiling(doneHero.WordsHeight(null) / Ui.Scale) + doneHero.Foot + 24);
+            int rows = 2 * (Between + 66), beside = 0, half = (W - Between) / 2;
+            int words = (int)Math.Ceiling(doneHero.WordsHeight(null) / Ui.Scale) + doneHero.Foot + 24;
+            if (y + 4 + rows + 2 * Edge > Low) // (those two side by side, with their names alone: "Close" stays in sight on a low display)
+            {
+                guide.Detail = more.Detail = "";
+                guide.Width = more.Width = Ui.S(half);
+                beside = Math.Max(guide.Needed(52), more.Needed(52));
+                rows = Between + beside;
+            }
+            int need = Math.Max(y + 4 + rows, words);
             windowHigh = Math.Max(windowHigh, need + 2 * Edge);
             int high = windowHigh - 2 * Edge;
-            R(steps, left + Between, 0, W, high - Between - 66);
-            R(more, left + Between, high - 66, W, 66);
+            R(steps, left + Between, 0, W, high - rows);
+            if (beside > 0)
+            {
+                R(guide, left + Between, high - beside, half, beside);
+                R(more, left + Between + half + Between, high - beside, half, beside);
+            }
+            else
+            {
+                R(guide, left + Between, high - rows + Between, W, 66);
+                R(more, left + Between, high - 66, W, 66);
+            }
             R(doneHero, 0, 0, left, high);
             // (a smaller eclipse where the words need its place)
             float above = high - doneHero.Foot - doneHero.WordsHeight(null) / Ui.Scale - 16;
@@ -204,14 +229,14 @@ namespace Hades.Installer
             }
             sb.AppendLine();
             sb.AppendLine(L.T("To go back to Windows, shut Hades down and turn the PC on without pressing anything."));
-            if (Pc.SecureBoot == 1 && !(doneSecure != null && doneSecure.Enabled))
+            if (SecureNow == 1 && !(doneSecure != null && doneSecure.Enabled))
                 sb.AppendLine().AppendLine(L.T("Secure Boot is turned on in this PC: Hades will not start until it is turned off in the BIOS. Turn it back on whenever you want to play something that requires it."));
             sb.AppendLine();
             if (place == Place.Usb)
                 sb.Append(L.T("If Windows says that a drive has to be formatted, press Cancel: it is the part of Hades, which Windows cannot read."));
             else
             {
-                sb.AppendLine(L.T("To remove it: open this program, choose \"internal disk\", the disk, and \"Remove LibreELEC Hades\".")).AppendLine();
+                sb.AppendLine(L.T("To remove it: open this program, choose “Tools”, the disk, and “Remove LibreELEC Hades”.")).AppendLine();
                 sb.Append(L.T("If you ever reinstall Windows, unplug this disk first, or Windows may put its own startup files on it."));
             }
             return sb.ToString();
@@ -253,5 +278,46 @@ namespace Hades.Installer
 
         // whether something waits for that page to go (HideDone does it)
         public bool DoneWaits { get { return doneSkippedDevices || doneSkippedState; } }
+    }
+
+    // The guide of the first start, as a code for the camera of a phone. The program opens nothing and asks nobody for it: the phone does.
+    sealed class GuideSheet : Sheet
+    {
+        // (the file in Spanish is the one that comes with this program)
+        public static string Address
+        {
+            get
+            {
+                return L.Language.StartsWith("es", StringComparison.Ordinal) ? "https://github.com/hadesdevls/LibreELEC-Hades/blob/main/tools/hades-installer/LEEME.txt"
+                                                                              : "https://github.com/hadesdevls/LibreELEC-Hades/blob/main/docs/install.md#the-first-start";
+            }
+        }
+
+        // code: the one of the blue screen of Secure Boot, which has to be at hand too; null: none
+        public GuideSheet(string code) : base(L.T("Take the steps with you"), 600)
+        {
+            var say = new Say();
+            say.Text = L.Paragraphs(L.T("Point the camera of your phone at this code. It opens the guide of the first start: how to choose the drive, what comes next, and what to do if the TV shows nothing."),
+                                    code == null ? "" : L.F("Take a photo of this too: the code of the blue screen is {0}.", code));
+            say.ForeColor = Ui.Soft;
+            const int side = 260;
+            int y = Put(say, HeadFoot, Ui.S(side + 32 + 40 + 20 + 48 + 24)) + Ui.S(18);
+            var paper = new Box();
+            paper.BackColor = Color.White;
+            paper.SetBounds(Ui.S((600 - side - 32) / 2), y, Ui.S(side + 32), Ui.S(side + 32));
+            var picture = new QrView();
+            picture.Code = Qr.Of(Encoding.ASCII.GetBytes(Address));
+            picture.AccessibleName = L.T("The code for your phone") + ": " + Address;
+            picture.SetBounds(Ui.S(16), Ui.S(16), Ui.S(side), Ui.S(side));
+            paper.Controls.Add(picture);
+            Controls.Add(paper);
+            y = paper.Bottom + Ui.S(20);
+            var ok = new PillButton();
+            ok.Text = L.T("OK");
+            ok.DialogResult = DialogResult.OK;
+            ClientSize = new Size(Ui.S(Wide), Buttons(ok, null, y, false));
+            AcceptButton = CancelButton = ok;
+            ActiveControl = ok;
+        }
     }
 }

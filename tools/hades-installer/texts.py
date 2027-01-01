@@ -10,10 +10,11 @@ and L.P(n, "one", "other", ...) in the .cs files next to this one (the installer
 and P(n, 'one', 'other', ...) in ../hades-installer-linux/LibreELEC-Hades-Installer.py (the installer for Linux). That
 English is the key of the translation in the catalog of each language, texts/<language>.po (gettext), the same catalogs
 for both: the installer for Windows carries them as resources (build.ps1), the one for Linux as the TEXTS at its end,
-which this program writes. A comment "Translators: ..." on the line of a call or just above it goes to the
-translators with the text; "at most N characters" and "one word" in it are also checked.
+which this program writes. A comment "Translators: ..." on the line of a call or just above it goes to the translators
+with the text; "at most N characters" and "one word" in it are also checked.
 
-  python3 texts.py check  [--linux FILE]          the sources and the catalogs: "TEXTS OK", or what is wrong
+  python3 texts.py check  [--linux FILE]          the sources, the catalogs and what the README.txt and the LEEME.txt of the
+                                                  two installers quote of them: "TEXTS OK", or what is wrong
   python3 texts.py update [--linux FILE]          the catalogs to the sources: new texts in (untranslated), texts that no
                                                   source has any more out; then the TEXTS of the installer for Linux
   python3 texts.py export FILE.jsonl [--linux FILE]
@@ -26,7 +27,9 @@ translators with the text; "at most N characters" and "one word" in it are also 
 What the checks hold, so that no translation can break a text on the screen: each translation has the markers of its
 English ({0}, {1:N1}..., the same ones, as many times) and no other brace, the line breaks and the spaces at its start and
 end of its English, the names that stay in every language (LibreELEC Hades, file names, options, addresses), and the
-number of plural forms of its language; a text that is a format in C# or in Python is a valid one there.
+number of plural forms of its language; a text that is a format in C# or in Python is a valid one there. And that no
+language is left with a text in English. README.txt and LEEME.txt go with each program: what they put between " " is a
+text that the person finds in it, letter by letter, or one of QUOTED.
 '''
 
 import ast
@@ -44,10 +47,11 @@ LINUX = os.path.join(HERE, '..', 'hades-installer-linux', 'LibreELEC-Hades-Insta
 # The languages (English is the key, and has no catalog), as in Texts.cs and the installer for Linux, with their names
 # and the Plural-Forms of gettext that their catalogs say, which Plural() in Texts.cs and plural() in the installer for
 # Linux follow (checked here against the latter for every number up to 1000).
-LANGUAGES = ('es', 'de', 'fr', 'it', 'pt_br', 'pt_pt', 'nl', 'pl', 'ru', 'tr', 'zh_cn', 'zh_tw', 'ja', 'ko')
+LANGUAGES = ('es', 'de', 'fr', 'it', 'pt_br', 'pt_pt', 'nl', 'pl', 'ru', 'tr', 'zh_cn', 'zh_tw', 'ja', 'ko', 'ar', 'he', 'fa')
 NAMES = {'es': 'Spanish', 'de': 'German', 'fr': 'French', 'it': 'Italian', 'pt_br': 'Portuguese (Brazil)',
          'pt_pt': 'Portuguese (Portugal)', 'nl': 'Dutch', 'pl': 'Polish', 'ru': 'Russian', 'tr': 'Turkish',
-         'zh_cn': 'Chinese (Simplified)', 'zh_tw': 'Chinese (Traditional)', 'ja': 'Japanese', 'ko': 'Korean'}
+         'zh_cn': 'Chinese (Simplified)', 'zh_tw': 'Chinese (Traditional)', 'ja': 'Japanese', 'ko': 'Korean',
+         'ar': 'Arabic', 'he': 'Hebrew', 'fa': 'Persian'}
 TWO = 'nplurals=2; plural=(n != 1);'
 PLURAL_FORMS = {
     'fr': 'nplurals=2; plural=(n > 1);',
@@ -55,22 +59,27 @@ PLURAL_FORMS = {
     'ru': 'nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);',
     'pl': 'nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);',
     'zh_cn': 'nplurals=1; plural=0;', 'zh_tw': 'nplurals=1; plural=0;', 'ja': 'nplurals=1; plural=0;',
-    'ko': 'nplurals=1; plural=0;'}
+    'ko': 'nplurals=1; plural=0;',
+    'ar': 'nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);',
+    'fa': 'nplurals=2; plural=(n > 1);'}
 # The forms of a plural text that export asks for, and which of them each language keeps (in the order of its catalog)
 FORMS_OF = {'ru': ('one', 'few', 'many'), 'pl': ('one', 'few', 'many'), 'zh_cn': ('other',), 'zh_tw': ('other',),
-            'ja': ('other',), 'ko': ('other',)}
+            'ja': ('other',), 'ko': ('other',), 'ar': ('zero', 'one', 'two', 'few', 'many', 'other')}
 FORM_NOTES = {
+    'zero': 'only Arabic uses this form: 0; other languages: write the same as the other form',
     'one': 'the form for the number 1 (in French and Brazilian Portuguese: for 0 and 1; in Russian: for 1, 21, 31... '
-           'but not 11; in Polish: for 1 alone)',
-    'few': 'only Russian and Polish use this form: numbers that end in 2, 3 or 4, but not 12, 13 or 14 (2, 3, 4, 22, '
-           '23...); other languages: write the same as the other form',
-    'many': 'only Russian and Polish use this form: 0, 5 to 20, 25 to 30... (and in Polish also 11, 21, 31...); other '
-            'languages: write the same as the other form',
+           'but not 11; in Polish: for 1 alone; in Persian: for 0 and 1)',
+    'two': 'only Arabic uses this form: 2; other languages: write the same as the other form',
+    'few': 'only Russian, Polish and Arabic use this form: numbers that end in 2, 3 or 4, but not 12, 13 or 14 (2, 3, 4, '
+           '22, 23...), and in Arabic those that end in 03 to 10; other languages: write the same as the other form',
+    'many': 'only Russian, Polish and Arabic use this form: 0, 5 to 20, 25 to 30... (and in Polish also 11, 21, 31...), '
+            'and in Arabic those that end in 11 to 99; other languages: write the same as the other form',
     'other': 'the form for every other number (in Chinese, Japanese and Korean: the one form for every number)'}
 
-# What stays the same in every language: names, options, files, addresses
+# What stays the same in every language: names, options, files, addresses (re.A: in Arabic, "and" is a letter written against
+# the name that follows it)
 KEPT = re.compile(r'LibreELEC Hades|LibreELEC|https?://[^\s)]*[^\s).,;:]|--[a-z][a-z-]*|\b[\w.-]+\.(?:txt|TXT|json|sig|img|gz|tar|'
-                  r'exe|py|cmd|efi|EFI|cfg|conf|log|po)\b|\b[A-Z][A-Z0-9_-]*\.[A-Z]{2,3}\b|SHA256SUMS|SHA-256')
+                  r'exe|py|cmd|efi|EFI|cfg|conf|log|po)\b|\b[A-Z][A-Z0-9_-]*\.[A-Z]{2,3}\b|SHA256SUMS|SHA-256', re.A)
 TOKEN = re.compile(r'\{\{|\}\}|\{[^{}]*\}')
 
 
@@ -637,9 +646,14 @@ def check_catalog(language, header, entries, found, problems):
             why = check_translation(e, form, english)
             if why:
                 problems.append('%s: %s: %s' % (language, why, key.split('\0')[0][:70]))
+            if language == 'fr' and re.search('\u00ab | [\u00bb:;?!]', form):  # (the mark would be alone in the next line, or in the one before)
+                problems.append('fr: a space that breaks beside \u00ab \u00bb : ; ? or !, instead of U+00A0: %s' % key.split('\0')[0][:70])
     for e in found.values():
         if e.po_key() not in entries:
             problems.append('%s: a text missing from the catalog (texts.py update adds it): %s' % (language, e.keys[0][:70]))
+    left = [e.keys[0] for e in found.values() if e.po_key() in entries and not all(entries[e.po_key()])]
+    if left:
+        problems.append('%s: %d texts with no translation, which would be in English: %s' % (language, len(left), left[0][:70]))
 
 
 # ------------------------------------------------------------------------------------------- the installer for Linux
@@ -725,6 +739,48 @@ def gettext_plural(language, n):
 
 # ------------------------------------------------------------------------------------------- the commands
 
+# What README.txt and LEEME.txt quote that is not a text of the installers: of Windows, of LibreELEC Hades itself (its boot menu, its settings), of the
+# blue screen of MokManager, commands, and the folder of the licences
+QUOTED = {
+    'README.txt': ('Windows protected your PC', 'More info', 'Run anyway', 'Do you want to allow this app to make changes to your device?',
+                   'Start and see the disks of the PC', 'Install on a disk', 'Choose the system at startup', 'Restart into Windows',
+                   'Storage encryption', 'Restore Backup', 'Copy the diagnostics to a USB drive', 'shim', 'Delete MOK', 'mokutil --delete', 'licenses',
+                   'remove --overwrite', 'phone-code --to <drive> --remove', 'go-back --to <drive> --cancel', 'remove', 'check', 'repair', 'move',
+                   'download'),
+    'LEEME.txt': ('Windows protegió su PC', 'Más información', 'Ejecutar de todas formas', '¿Quieres permitir que esta aplicación haga cambios?',
+                  'Start and see the disks of the PC', 'Install on a disk', 'Elegir el sistema al arrancar', 'Reiniciar en Windows',
+                  'Cifrado del almacenamiento', 'Restaurar copia de seguridad', 'Copiar el diagnóstico a una unidad USB', 'shim', 'Delete MOK',
+                  'mokutil --delete', 'licenses',
+                  'remove --overwrite', 'phone-code --to <unidad> --remove', 'go-back --to <unidad> --cancel', 'remove', 'check', 'repair', 'move',
+                  'download'),
+}
+
+
+def check_readmes(found, spanish, folders):
+    '''What README.txt (in English) and LEEME.txt (in Spanish) quote and the programs do not say so.'''
+    problems = []
+    texts = {'README.txt': [k for e in found.values() for k in e.keys], 'LEEME.txt': [f for forms in spanish.values() for f in forms]}
+    for folder in folders:
+        for name, said in texts.items():
+            path = os.path.join(folder, name)
+            where = os.path.basename(os.path.abspath(folder)) + '/' + name
+            try:
+                with open(path, encoding='utf-8') as f:
+                    text = f.read()
+            except OSError as e:
+                problems.append('%s: %s' % (where, e.strerror))
+                continue
+            whole, inside, titles = set(said), '\n'.join(said), {line.split(' (')[0] for line in text.split('\n')}
+            if text.count('"') % 2:
+                problems.append('%s: a " without the other one' % where)
+            for quoted in dict.fromkeys(re.findall('"([^"]*)"', ' '.join(text.split()))):
+                plain = quoted.rstrip('.')
+                # (a button without the "..." that it ends in; a text that another one names; a part of the file itself)
+                if not (whole & {quoted, plain, plain + '...'} or re.search('[“«]%s[”»]' % re.escape(plain), inside) or quoted in QUOTED[name] or quoted in titles):
+                    problems.append('%s: "%s" is not in the program' % (where, quoted))
+    return problems
+
+
 def load(linux):
     uses = scan_cs(HERE)
     src = None
@@ -759,6 +815,7 @@ def command_check(linux):
                 problems.append('%s: plurals() of the installer for Linux is not that of its catalog' % language)
             if any(plural(language, n) != gettext_plural(language, n) for n in range(1001)):
                 problems.append('%s: plural() of the installer for Linux is not the Plural-Forms of its catalog' % language)
+    problems += check_readmes(found, cats['es'][1], [HERE] + ([os.path.dirname(os.path.abspath(linux))] if linux else []))
     for p in problems:
         print('PROBLEM ' + p)
     done = {lang: sum(1 for f in cats[lang][1].values() if all(f)) for lang in LANGUAGES}
@@ -825,7 +882,7 @@ def command_export(path, linux):
                 f.write(json.dumps({'key': e.ident(), 'en': e.keys[0], 'note': note}, ensure_ascii=False) + '\n')
                 n += 1
                 continue
-            for form in ('one', 'few', 'many', 'other'):
+            for form in ('zero', 'one', 'two', 'few', 'many', 'other'):
                 f.write(json.dumps({'key': e.ident() + '.' + form, 'en': e.keys[0] if form == 'one' else e.keys[1],
                                     'note': 'Plural, %s. %s' % (FORM_NOTES[form], note)}, ensure_ascii=False) + '\n')
                 n += 1

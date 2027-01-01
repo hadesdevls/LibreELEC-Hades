@@ -74,10 +74,10 @@ namespace Hades.Installer
             netNote.Text = L.T("With a network cable, leave it empty.");
             wifiName.Words(L.T("Name of the network"), L.T("Just as your router gives it. This program does not read the networks that are saved on this PC."));
             wifiKey.Words(L.T("Password"), L.T("From 8 to 63 letters, digits and signs, without accents. Empty: the network has no password."));
-            travels.Tell("shield", L.T("Where this goes"),
+            travels.Tell("shield", L.T("Where this is saved"),
                          L.T("Only onto the drive of Hades, which uses it in its first start and then deletes it. As on any PC, the drive keeps the password of " +
                              "the Wi-Fi: whoever has it in hand could read it."), false);
-            empty.Text = L.T("Empty it all");
+            empty.Text = L.T("Clear the fields");
             ok.Text = L.T("Done");
         }
 

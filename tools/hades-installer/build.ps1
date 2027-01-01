@@ -19,11 +19,11 @@ $product = 'AssemblyInfo.cs', 'Model.cs', 'Image.cs', 'BootMenus.cs', 'Diagnosti
            'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Parts.cs', 'Signature.cs', 'Download.cs', 'Confirm.cs', 'Window.cs', 'WindowLayout.cs',
            'WindowWork.cs', 'WindowAsk.cs', 'WindowDone.cs', 'WindowTools.cs', 'PageTools.cs', 'PcLook.cs', 'PageLook.cs', 'Pace.cs', 'Check.cs', 'PageCheck.cs', 'DiagCopy.cs', 'PageDiag.cs', 'Ext4Tree.cs', 'SettingsCopy.cs', 'Setup.cs', 'Field.cs', 'PageCopy.cs',
            'PageSetup.cs', 'PageFilms.cs', 'PageMove.cs', 'Qr.cs', 'PhoneKey.cs', 'PageKey.cs', 'DiskMap.cs', 'FirmwareBoot.cs', 'Program.cs',
-           'Texts.cs', 'Ids.cs', 'DriveSecret.cs', 'Pieces.cs', 'ExFat.cs', 'Films.cs', 'Move.cs', 'MoveWork.cs', 'Overwrite.cs'
+           'Texts.cs', 'Mirror.cs', 'Ids.cs', 'DriveSecret.cs', 'Pieces.cs', 'ExFat.cs', 'Films.cs', 'Move.cs', 'MoveWork.cs', 'Overwrite.cs', 'Trouble.cs', 'SecureSheet.cs', 'GoBack.cs', 'PageBack.cs'
 $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'SecureBootVhd.cs', 'Tests.cs', 'BootTests.cs', 'VhdTest.cs',
          'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs', 'DriveVectors.cs', 'DriveTests.cs', 'SameTests.cs', 'WindowTests.cs',
          'WindowForTests.cs', 'ToolTests.cs', 'CheckTests.cs', 'SettingsVectors.cs', 'SetupTests.cs', 'MoveVectors.cs',
-         'MoveTests.cs', 'LuksTests.cs', 'KeyVectors.cs', 'KeyTests.cs'
+         'MoveTests.cs', 'LuksTests.cs', 'KeyVectors.cs', 'KeyTests.cs', 'BackTests.cs', 'TroubleTests.cs'
 # The sources are UTF-8 without a byte order mark: /codepage says so, or the accents and quotes of the texts
 # would depend on what the compiler guesses.
 # There is no /deterministic: the compiler that Windows brings is the one of C# 5 (.NET Framework 4), which does
@@ -36,7 +36,7 @@ $catalogs = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'texts') -File
 # ... and so do the typeface of the window and its picture (look, which make-fonts.py and make-eclipse.py make), as they are.
 $look = @('jost-regular.ttf', 'jost-medium.ttf', 'jost-semibold.ttf', 'jost-digits.ttf', 'eclipse.jpg' |
           ForEach-Object { "/resource:$(Join-Path (Join-Path $PSScriptRoot 'look') $_),Hades.Installer.$_" })
-if ($catalogs.Count -ne 14) { throw "texts has $($catalogs.Count) catalogs, not the 14 of the languages of the installer other than English" }
+if ($catalogs.Count -ne 17) { throw "texts has $($catalogs.Count) catalogs, not the 17 of the languages of the installer other than English" }
 # The version of the program is said twice: in the assembly (AssemblyInfo.cs, what Explorer shows) and in the identity that
 # the manifest gives Windows (app.manifest). They are one number: a release raises both.
 $assemblyVersion = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AssemblyInfo.cs')),
@@ -70,7 +70,7 @@ $wide = [System.Text.Encoding]::Unicode.GetString($bytes, 0, $bytes.Length - ($b
         [System.Text.Encoding]::Unicode.GetString($bytes, 1, ($bytes.Length - 1) - (($bytes.Length - 1) % 2))
 $words = @("PRIVATE KEY-----`nMII", 'H4sI', 'SbVectors', 'SelfTest', 'VhdTest', 'FakeFirmware', 'TestKeyPem', 'Ext4Small', 'Ext4Big', 'SignatureVectors',
            'DriveVectors', 'Ext4Drive4k', 'Ext4Drive1k', 'SettingsVectors', 'MoveVectors', 'KeyVectors')
-foreach ($file in @(@('TestVectors.cs', 9), @('DriveVectors.cs', 2), @('SettingsVectors.cs', 3), @('MoveVectors.cs', 1), @('KeyVectors.cs', 6)))
+foreach ($file in @(@('TestVectors.cs', 9), @('DriveVectors.cs', 2), @('SettingsVectors.cs', 3), @('MoveVectors.cs', 1), @('KeyVectors.cs', 7)))
 {
   $before = $words.Count
   $vectors = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $file[0]))

@@ -35,8 +35,8 @@ namespace Hades.Installer
             // (what Operations says: the stage and its own byte count)
             long total = 3000L << 20, part = permille < 600 ? (permille - 50) * total / 550 : (permille - 600) * total / 400;
             if (removal) { Say(""); return; }
-            Say(permille < 600 ? L.F("Writing...  {0} of {1}", Words.Size(part), Words.Size(total))
-                               : L.F("Verifying...  {0} of {1}", Words.Size(part), Words.Size(total)));
+            Say(Countdown.Line(permille < 600 ? L.F("Writing...  {0} of {1}", Words.Size(part), Words.Size(total))
+                                              : L.F("Verifying...  {0} of {1}", Words.Size(part), Words.Size(total)), total - part, permille < 600 ? 48e6 : 210e6, permille < 600));
         }
         public void EndWorking()
         {
@@ -56,6 +56,8 @@ namespace Hades.Installer
         // (for the tests) "Look again", or the button of the page of a tool that reads
         public void LookAgain() { tool.Shown(); }
         public Control ToolShown { get { return tool; } }
+        public WorkList WorkShown { get { return stages; } }
+        public string PanelSaid { get { return heroTitle + " | " + string.Join(" | ", heroLines.ConvertAll(l => l.Text).ToArray()); } }
         public bool ChooseInTools(DiskInfo disk) { return tool is ToolsPage && ((ToolsPage)tool).Choose(disk); }
         // (for the tests) the button with those words, in the page of the tool; false: it is not there, or not to be pressed
         public bool PressInTool(string words) { return Press(tool, words); }
@@ -128,6 +130,7 @@ namespace Hades.Installer
         public bool SecureTicked { get { return secureBox.Checked; } }
         public bool SecureCanBeSet { get { return secureBox.Enabled; } }
         public string SecureText { get { return secureBox.Detail; } }
+        public static string SecureOffForTest { get { return SecureOff; } }
         public string NoticeText { get { return hero.AccessibleName; } }
         public bool SecureKnown { get { return plan != null && plan.SecureState == 1; } }
         public void ClickSecure()

@@ -41,7 +41,7 @@ namespace Hades.Installer
         {
             base.Words();
             Title.Text = L.T("Copy the settings");
-            password.Words(L.T("A password for the copy"), L.F("{0} letters or more. Hades asks for it when you put the copy back.", SettingsCopy.PasswordLeast));
+            password.Words(L.T("A password for the copy"), L.F("{0} letters or more. Hades asks for it when you restore the copy.", SettingsCopy.PasswordLeast));
             again.Words(L.T("The same one again"), L.T("It is not kept anywhere: without it nobody opens the copy, not even you."));
             more.Text = L.T("Advanced");
             open.Text = L.T("Without a password");
@@ -62,7 +62,7 @@ namespace Hades.Installer
                                           "{0} files, {1}: the add-ons with their accounts, the settings of Hades and of Kodi, the library, the Wi-Fi.", Installer.Words.Size(found.Bytes));
             if (found != null && found.LeftOut) has = L.Sentences(has, L.T("What the Docker add-on keeps stays on the drive."));
             what.Tell("copy", L.T("What is copied"), has, false);
-            back.Tell("tv", L.T("How it is put back"), L.T("In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive."), false);
+            back.Tell("tv", L.T("How to restore it"), L.T("In Hades: the settings of LibreELEC, System, Restore Backup. Take the file there on a USB drive."), false);
             where.Tell("file", Done ? L.T("Where it is") : L.T("Where it goes"),
                        Done ? found.Where : L.T("Into a folder that you choose, and nowhere else. The films and the music are not copied."), false);
             password.Enabled = again.Enabled = !open.Checked && !saving;
@@ -226,7 +226,7 @@ namespace Hades.Installer
                 {
                     more.Font = Ui.F(15f);
                     Ui.Link(more);
-                    more.SetBounds(Ui.S(24), Ui.S(at), Ui.LabelWidth(more) + Ui.S(6), Ui.S(24));
+                    Mirror.Put(more, Ui.S(24), Ui.S(at), Ui.LabelWidth(more) + Ui.S(6), Ui.S(24));
                     at += 24 + 14;
                 }
                 else

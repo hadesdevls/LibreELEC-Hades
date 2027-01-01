@@ -82,6 +82,7 @@ namespace Hades.Installer
         public PartitionInfo Hades; // ... that one, where it was read (the storage is right after it); null: not read
         public bool DiagnosticsOn, HasCertificate; // ... which has its diagnostics on; which has its certificate of Secure Boot
         public bool KeyInTpm;        // ... whose key of Secure Boot the TPM of the computer keeps
+        public string Version;       // ... and which version it says it is (DriveCheck.VersionOf); null: it does not say
 
         public bool SameAs(DiskInfo other)
         {
@@ -143,7 +144,7 @@ namespace Hades.Installer
         // The name to show: a disk that Windows gives no name is called by its number
         public string ShownName { get { return Name.Length > 0 ? Name : L.F("Drive {0}", Number); } }
 
-        public string Title { get { return ShownName + " (" + Words.Size(Size) + ")"; } }
+        public string Title { get { return L.Piece(ShownName + " (" + Words.Size(Size) + ")"); } }
 
         public string Detail { get { return Known(true); } }
         // The same for its card, where a mark says that it has Hades (Art.Disk)

@@ -55,7 +55,7 @@ namespace Hades.Installer
             {
                 if (d.Number == from.Number || d.Size <= 0) continue;
                 string why = Refusal(d, from, plan, keep, guarded);
-                if (why == null && !d.Removable && !uefi) why = L.T("This PC starts the old way (BIOS): here Hades goes on a USB drive.");
+                if (why == null && !d.Removable && !uefi) why = L.T("This PC starts in legacy mode (BIOS): here Hades goes on a USB drive.");
                 Log.Line("move: disk " + d.Number + ": " + (why ?? "offered"));
                 if (why == null) offer.Disks.Add(d);
                 else if (!d.IsBoot && !d.IsSystem) offer.Others.Add(new KeyValuePair<DiskInfo, string>(d, why));

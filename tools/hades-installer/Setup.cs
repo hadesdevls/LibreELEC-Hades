@@ -26,16 +26,22 @@ namespace Hades.Installer
         public string Language, TimeZone, Name, WifiName, WifiKey, SharingKey;
         public bool Sharing;
 
-        // The languages that its wizard offers, and those of the installers that are not among them: the code that Hades has for each one, and its
-        // name in its own language. The installer for Linux has the same (LANGUAGES_OF_HADES).
+        // The languages that its wizard offers: the code that Hades has for each one, and its name in its own language, in the order of the names
+        // there. The installer for Linux has the same (LANGUAGES_OF_HADES).
         public static readonly string[,] Languages =
         {
-            { "bg_bg", "Български" }, { "cs_cz", "Čeština" }, { "de_de", "Deutsch" }, { "en_gb", "English" }, { "es_es", "Español (España)" },
-            { "es_ar", "Español (Argentina)" }, { "es_mx", "Español (México)" }, { "eu_es", "Euskara" }, { "fr_fr", "Français" }, { "he_il", "עברית" },
-            { "it_it", "Italiano" }, { "lv_lv", "Latviešu" }, { "lt_lt", "Lietuvių" }, { "hu_hu", "Magyar" }, { "nl_nl", "Nederlands" },
-            { "nb_no", "Norsk bokmål" }, { "pl_pl", "Polski" }, { "pt_br", "Português (Brasil)" }, { "pt_pt", "Português (Portugal)" },
-            { "ro_ro", "Română" }, { "ru_ru", "Русский" }, { "sk_sk", "Slovenčina" }, { "fi_fi", "Suomi" }, { "sv_se", "Svenska" }, { "tr_tr", "Türkçe" },
-            { "uk_ua", "Українська" }, { "ja_jp", "日本語" }, { "ko_kr", "한국어" }, { "zh_cn", "简体中文" }, { "zh_tw", "繁體中文" }
+            { "af_za", "Afrikaans" }, { "ast_es", "Asturianu" }, { "az_az", "Azərbaycanca" }, { "id_id", "Bahasa Indonesia" }, { "ms_my", "Bahasa Melayu" },
+            { "bs_ba", "Bosanski" }, { "ca_es", "Català" }, { "cs_cz", "Čeština" }, { "cy_gb", "Cymraeg" }, { "da_dk", "Dansk" }, { "de_de", "Deutsch" },
+            { "et_ee", "Eesti" }, { "en_gb", "English" }, { "es_ar", "Español (Argentina)" }, { "es_es", "Español (España)" }, { "es_mx", "Español (México)" },
+            { "eo", "Esperanto" }, { "eu_es", "Euskara" }, { "fo_fo", "Føroyskt" }, { "fr_ca", "Français (Canada)" }, { "fr_fr", "Français (France)" },
+            { "gl_es", "Galego" }, { "hr_hr", "Hrvatski" }, { "is_is", "Íslenska" }, { "it_it", "Italiano" }, { "lv_lv", "Latviešu" }, { "lt_lt", "Lietuvių" },
+            { "hu_hu", "Magyar" }, { "mt_mt", "Malti" }, { "mi", "Māori" }, { "nl_nl", "Nederlands" }, { "nb_no", "Norsk bokmål" }, { "uz_uz", "Oʻzbekcha" },
+            { "pl_pl", "Polski" }, { "pt_br", "Português (Brasil)" }, { "pt_pt", "Português (Portugal)" }, { "ro_ro", "Română" }, { "sq_al", "Shqip" },
+            { "szl", "Ślōnski" }, { "sk_sk", "Slovenčina" }, { "sl_si", "Slovenščina" }, { "sr_rs@latin", "Srpski" }, { "fi_fi", "Suomi" },
+            { "sv_se", "Svenska" }, { "vi_vn", "Tiếng Việt" }, { "tr_tr", "Türkçe" }, { "el_gr", "Ελληνικά" }, { "be_by", "Беларуская" },
+            { "bg_bg", "Български" }, { "mk_mk", "Македонски" }, { "mn_mn", "Монгол" }, { "ru_ru", "Русский" }, { "sr_rs", "Српски" }, { "tg_tj", "Тоҷикӣ" },
+            { "uk_ua", "Українська" }, { "hy_am", "Հայերեն" }, { "he_il", "עברית" }, { "ar_sa", "العربية" }, { "fa_af", "دری" }, { "fa_ir", "فارسی" },
+            { "ko_kr", "한국어" }, { "ja_jp", "日本語" }, { "zh_cn", "简体中文" }, { "zh_tw", "繁體中文" }
         };
 
         public bool Any
@@ -182,13 +188,16 @@ namespace Hades.Installer
                     return Array.IndexOf(new[] { "AR", "UY", "PY" }, country) >= 0 ? "es_ar"
                          : Array.IndexOf(new[] { "MX", "GT", "HN", "SV", "NI", "CR", "PA", "CU", "DO", "PR", "CO", "VE", "EC", "PE", "BO", "CL", "US" }, country) >= 0 ? "es_mx"
                          : "es_es";
+                case "fr": return country == "CA" ? "fr_ca" : "fr_fr";
+                case "fa": return country == "AF" ? "fa_af" : "fa_ir";
             }
             string start = (installer == "en" ? (windows ?? "").Split('-')[0].ToLowerInvariant() : installer) + "_";
             if (start == "no_") start = "nb_";
+            if (start == "sr_") return (windows ?? "").IndexOf("Cyrl", StringComparison.OrdinalIgnoreCase) >= 0 ? "sr_rs" : "sr_rs@latin";
             // (one that the installer has, chosen in English, stays English)
             if (installer == "en" && Array.Exists(L.Codes, delegate(string c) { return c != "en" && (c + "_").StartsWith(start, StringComparison.Ordinal); })) return "en_gb";
             for (int i = 0; i < Languages.GetLength(0); ++i)
-                if (Languages[i, 0].StartsWith(start, StringComparison.Ordinal)) return Languages[i, 0];
+                if ((Languages[i, 0] + "_").StartsWith(start, StringComparison.Ordinal)) return Languages[i, 0];
             return "en_gb";
         }
     }

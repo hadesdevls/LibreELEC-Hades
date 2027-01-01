@@ -262,7 +262,8 @@ namespace Hades.Installer
         const int Sector = Engine.SectorBytes;
         // where the system partition starts on a disk of its own (SYSTEM_PART_START of the image)
         const long OwnStart = 8192L * Sector;
-        const string JournalFile = ".hades-update-journal", ResizeFile = ".please_resize_me";
+        // (init: HADES_FLASH_JOURNAL; HADES_TRIAL_END and HADES_TRIAL_GRUB: a version that it went back from, or that did not get to its init yet)
+        const string JournalFile = ".hades-update-journal", BackFile = ".hades-trial-end", TrialFolder = "hades-trial", ResizeFile = ".please_resize_me";
 
         readonly Func<long, int, byte[]> read;
         readonly Ext4.Use storageUse;    // null: the storage is encrypted, and is copied whole
@@ -339,7 +340,10 @@ namespace Hades.Installer
             fat = Fat16.Open(Part(System), System.Size, out why);
             if (fat != null && !fat.SameFats) why = "the two copies of its table of files are not the same";
             if (fat == null || !fat.SameFats) throw SystemFault("the system partition: " + why);
-            if (SbDir.Find(SbDir.List(fat.Root), JournalFile) != null) throw new MoveException(TurnOff, "an update was cut short");
+            List<DirEnt> top = SbDir.List(fat.Root);
+            if (SbDir.Find(top, JournalFile) != null) throw new MoveException(TurnOff, "an update was cut short");
+            if (SbDir.Find(top, BackFile) != null || SbDir.Find(DriveCheck.Folder(fat, DriveCheck.Folder(fat, top, "EFI"), "BOOT"), TrialFolder) != null)
+                throw new MoveException(TurnOff, "an update is on trial, or it went back from one, and it has not started since");
             if (Luks.Working(fat) || encrypted && Luks.Uuid(Part(Storage)(0, Sector)) == null) throw new MoveException(Luks.LetItFinish, "the storage: it is being converted");
             if (encrypted)
                 try { Luks.WithUuid(Part(Storage), Identity.NewUuid()); }
