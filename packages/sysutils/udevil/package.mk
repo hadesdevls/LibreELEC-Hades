@@ -33,12 +33,6 @@ post_makeinstall_target() {
   mkdir -p ${INSTALL}/usr/lib/udevil
     cp ${PKG_DIR}/scripts/internal-mount ${INSTALL}/usr/lib/udevil
     chmod 0755 ${INSTALL}/usr/lib/udevil/internal-mount
-
-  if [ "${PROJECT}" = "RPi" ]; then
-    mkdir -p ${INSTALL}/usr/sbin
-    echo -e '#!/bin/sh\nexec /usr/bin/mount -t ntfs3 "$@"' >${INSTALL}/usr/sbin/mount.ntfs
-    chmod 755 ${INSTALL}/usr/sbin/mount.ntfs
-  fi
 }
 
 post_install() {

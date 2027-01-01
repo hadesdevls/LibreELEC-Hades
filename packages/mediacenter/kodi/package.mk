@@ -3,8 +3,8 @@
 # Copyright (C) 2017-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="kodi"
-PKG_VERSION="6f3170b16c97ed2c5c25a515206b203ae2ad5c79"
-PKG_SHA256="12cfbc208d6041304e9ea332faf4daba78d6e7336339674e2b71bcd4eaa47d7c"
+PKG_VERSION="a9802a5e722d62f994d4cdd8fd904a46b2673a43"
+PKG_SHA256="f6d3561440172b1ad4440a6ca439d9173c9fb96eb35fdfc7ff4fc23de66b5e9f"
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/xbmc/xbmc/archive/${PKG_VERSION}.tar.gz"
@@ -20,6 +20,10 @@ PKG_DEPENDS_CONFIG="libseccomp"
 # Hades: the program that reads a colour meter, for the calibration of the display (it runs only then); xz: to read the
 # codes that some meters ask for, of the source of ArgyllCMS as Debian publishes it
 PKG_DEPENDS_TARGET+=" hades-meter xz"
+# Hades: the program that asks an AV receiver of the home which sound it gets (it runs only while somebody looks)
+PKG_DEPENDS_TARGET+=" hades-near"
+# Hades: the program that talks to the television of the home (it runs only once one has been connected)
+PKG_DEPENDS_TARGET+=" hades-tv"
 # Hades: the fonts for the letters that the fonts of Kodi have no glyph for (media/Fonts/fallback)
 PKG_DEPENDS_TARGET+=" hades-fonts"
 # Hades: the colours of a photo with an ICC profile, such as the Display P3 of telephones
@@ -385,11 +389,22 @@ post_patch() {
   # window (the action DiscCommentary), drawn by hades/make-commentary-icon.py, the same way
   cp ${PKG_DIR}/hades/commentary.png \
      ${PKG_BUILD}/addons/skin.estuary/media/osd/fullscreen/buttons/commentary.png
+  # Hades: texture of the button of the Estuary OSD that opens the main menu of a disc whose film has a
+  # pop-up menu (the action DiscTopMenu), drawn by hades/make-discmenu-icon.py, the same way
+  cp ${PKG_DIR}/hades/discmenu.png \
+     ${PKG_BUILD}/addons/skin.estuary/media/osd/fullscreen/buttons/discmenu.png
+  # Hades: texture of the button of the Estuary OSD that shows the other episodes of the series that
+  # plays (the window hadesepisodes), drawn by hades/make-episodes-icon.py, the same way
+  cp ${PKG_DIR}/hades/episodes.png \
+     ${PKG_BUILD}/addons/skin.estuary/media/osd/fullscreen/buttons/episodes.png
   # Hades: the figure of the video calibration that is stretched until it is as wide as it is high,
   # with the mark of this build where Estuary's has the logo of Kodi, drawn by
   # hades/make-calibration-figure.py, the same way
   cp ${PKG_DIR}/hades/cal_ratio.png \
      ${PKG_BUILD}/addons/skin.estuary/media/calibrate/cal_ratio.png
+  # Hades: the picture of the Eclipse screensaver in the list of them, the same way
+  cp ${PKG_DIR}/hades/eclipse.png \
+     ${PKG_BUILD}/addons/screensaver.hades.eclipse/icon.png
 }
 
 pre_configure_target() {
@@ -451,6 +466,8 @@ post_makeinstall_target() {
   rm -rf ${INSTALL}/usr/share/kodi/media/qr/kodilove
   mkdir -p ${INSTALL}/usr/share/kodi/media/about
   cp ${PKG_DIR}/brand/about/hades.png ${INSTALL}/usr/share/kodi/media/about
+  # Hades: the record that Estuary shows while a song with no cover plays, drawn by hades/make-nocover.py
+  cp ${PKG_DIR}/hades/nocover.png ${INSTALL}/usr/share/kodi/media
 
   mkdir -p ${INSTALL}/usr/lib/kodi
   cp ${PKG_DIR}/scripts/kodi-config ${INSTALL}/usr/lib/kodi

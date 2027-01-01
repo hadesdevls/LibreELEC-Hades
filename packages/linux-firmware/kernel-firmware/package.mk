@@ -2,11 +2,11 @@
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="kernel-firmware"
-PKG_VERSION="b50f6f2c307df1b7338fae0122ba8fc37df819e7"
-PKG_SHA256="f624d3f8696e7f77a7f6f0edb20a9b1e135cc050fe88fe3cdcedbf7c1e503be6"
+PKG_VERSION="6569e83cfaab540272bc7ae4a28957a00e9f8d1a"
+PKG_SHA256="960e7bbff1538a671845629982c447d61741a815684515cb1d6565481e9756a0"
 PKG_LICENSE="LicenseRef-linux-firmware"
 PKG_SITE="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/"
-# Hades: the main branch after the release of November (20261124), until the next one: newer firmware of
+# Hades: the release of December (20261224), which LibreELEC does not have yet: newer firmware of
 # MediaTek, Qualcomm and Realtek Wi-Fi and Bluetooth, and of AMD and Intel graphics
 PKG_URL="https://gitlab.com/kernel-firmware/linux-firmware/-/archive/${PKG_VERSION}/linux-firmware-${PKG_VERSION}.tar.gz"
 PKG_NEED_UNPACK="${PROJECT_DIR}/${PROJECT}/packages/${PKG_NAME} ${PROJECT_DIR}/${PROJECT}/devices/${DEVICE}/packages/${PKG_NAME}"

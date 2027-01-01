@@ -2,9 +2,9 @@
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="minisatip"
-PKG_VERSION="2.0.232"
-PKG_SHA256="af58bc891912609a6fb32fca0dbd58fc4db8a72212c2c14d7cdbdd07ec86a165"
-PKG_REV="7"
+PKG_VERSION="2.0.246"
+PKG_SHA256="d66f3feefa9f324fd88f8fc74b747f8b172cda23e19026a6f9311f8db3f15b59"
+PKG_REV="10"
 PKG_ARCH="any"
 PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE="https://github.com/catalinii/minisatip"
