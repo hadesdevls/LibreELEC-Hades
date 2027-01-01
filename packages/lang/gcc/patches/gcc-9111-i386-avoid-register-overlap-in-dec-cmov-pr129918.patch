@@ -1,0 +1,223 @@
+From 53b656d8503fad70ce26fed1f15ac030dc37274a Mon Sep 17 00:00:00 2001
+From: liuhongt <hongtao.liu@intel.com>
+Date: Sat, 26 Dec 2026 09:32:16 -0800
+Subject: [PATCH] i386: Fix *dec_cmov<mode> decrementing a register it still
+ needs [PR129918]
+
+*dec_cmov<mode> is split after reload into a decrement of operand 0 and a
+cmov that reads operand 3.  Operand 0 was not earlyclobber, so operand 3
+could be, or use in its address, the register that is decremented first.
+The peephole2 that removes a reg-reg mov before a cmov has the same bug: it
+moves the decrement of operand 1 before the read of operand 3.
+
+Make operand 0 of *dec_cmov<mode> earlyclobber, and don't do the peephole2
+if operand 3 uses operand 1.
+
+A possible follow-up is to emit the mov before the decrement in the
+peephole2.  Operand 3 is then read first, and the peephole2 need not be
+rejected when operand 3 uses operand 1.
+
+gcc/ChangeLog:
+
+	PR target/129918
+	* config/i386/i386.md (*dec_cmov<mode>): Mark operand 0 as
+	earlyclobber.
+	(mov/dec/cmov peephole2 #2): Check that operand 3 doesn't use
+	operand 1.
+
+gcc/testsuite/ChangeLog:
+
+	PR target/129918
+	* gcc.dg/rtl/x86_64/pr129918.c: New test.
+	* gcc.dg/torture/pr129918.c: New test.
+
+(cherry picked from commit c0d4da96be7d9d643b5a33cc4e624d871294fa9a)
+---
+ gcc/config/i386/i386.md                    |  3 +-
+ gcc/testsuite/gcc.dg/rtl/x86_64/pr129918.c | 85 ++++++++++++++++++++++
+ gcc/testsuite/gcc.dg/torture/pr129918.c    | 60 +++++++++++++++
+ 3 files changed, 147 insertions(+), 1 deletion(-)
+ create mode 100644 gcc/testsuite/gcc.dg/rtl/x86_64/pr129918.c
+ create mode 100644 gcc/testsuite/gcc.dg/torture/pr129918.c
+
+diff --git a/gcc/config/i386/i386.md b/gcc/config/i386/i386.md
+index a1c08448062e..8912ff26c3a5 100644
+--- a/gcc/config/i386/i386.md
++++ b/gcc/config/i386/i386.md
+@@ -8860,7 +8860,7 @@
+ 
+ ;; Help combine use borrow flag to test for -1 after dec (add $-1).
+ (define_insn_and_split "*dec_cmov<mode>"
+-  [(set (match_operand:SWI248 0 "register_operand" "=r")
++  [(set (match_operand:SWI248 0 "register_operand" "=&r")
+ 	(if_then_else:SWI248
+ 	 (match_operator 1 "bt_comparison_operator"
+ 	  [(match_operand:SWI248 2 "register_operand" "0") (const_int 0)])
+@@ -27120,6 +27120,7 @@
+   && peep2_reg_dead_p (2, operands[1])
+   && peep2_reg_dead_p (4, operands[2])
+   && !reg_overlap_mentioned_p (operands[0], operands[3])
++  && !reg_overlap_mentioned_p (operands[1], operands[3])
+   && !reg_mentioned_p (operands[2], operands[6])"
+  [(parallel [(set (match_dup 7) (match_dup 8))
+ 	     (set (match_dup 1) (match_dup 9))])
+diff --git a/gcc/testsuite/gcc.dg/rtl/x86_64/pr129918.c b/gcc/testsuite/gcc.dg/rtl/x86_64/pr129918.c
+new file mode 100644
+index 000000000000..f526fe69b827
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/rtl/x86_64/pr129918.c
+@@ -0,0 +1,85 @@
++/* PR target/129918 */
++/* { dg-do run { target { { i?86-*-* x86_64-*-* } && lp64 } } } */
++/* { dg-options "-O2" } */
++
++/* mov r2,r3; mov r0,r1; dec r0; cmov r0,r2, where r3 is r1 (f) or is loaded
++   from an address that uses r1 (g).  The peephole2 that turns it into
++   dec r1; mov r0,r3; cmov r0,r1 must not match.  */
++
++unsigned long __RTL (startwith ("peephole2")) __attribute__ ((noipa, sysv_abi))
++f (unsigned long i)
++{
++(function "f"
++  (param "i"
++    (DECL_RTL (reg/v:DI di [ i ]))
++    (DECL_RTL_INCOMING (reg:DI di [ i ])))
++  (insn-chain
++    (block 2
++      (edge-from entry (flags "FALLTHRU"))
++      (cnote 6 [bb 2] NOTE_INSN_BASIC_BLOCK)
++      (cnote 7 NOTE_INSN_FUNCTION_BEG)
++      (cinsn 10 (set (reg:DI dx) (reg:DI di)))
++      (cinsn 11 (set (reg:DI ax) (reg:DI di)))
++      (cinsn 12 (parallel [
++	(set (reg:CC flags) (compare:CC (reg:DI ax) (const_int 1)))
++	(set (reg:DI ax) (minus:DI (reg:DI ax) (const_int 1)))]))
++      (cinsn 13 (set (reg:DI ax)
++		     (if_then_else:DI (geu (reg:CCC flags) (const_int 0))
++				      (reg:DI ax)
++				      (reg:DI dx))))
++      (cinsn 14 (use (reg/i:DI ax)))
++      (cjump_insn 15 (simple_return))
++      (edge-to exit)
++    ) ;; block 2
++    (cbarrier 16)
++  ) ;; insn-chain
++  (crtl (return_rtx (reg/i:DI ax)))
++) ;; function "f"
++}
++
++unsigned long __RTL (startwith ("peephole2")) __attribute__ ((noipa, sysv_abi))
++g (unsigned long i, unsigned long *p)
++{
++(function "g"
++  (param "i"
++    (DECL_RTL (reg/v:DI di [ i ]))
++    (DECL_RTL_INCOMING (reg:DI di [ i ])))
++  (param "p"
++    (DECL_RTL (reg/v:DI si [ p ]))
++    (DECL_RTL_INCOMING (reg:DI si [ p ])))
++  (insn-chain
++    (block 2
++      (edge-from entry (flags "FALLTHRU"))
++      (cnote 6 [bb 2] NOTE_INSN_BASIC_BLOCK)
++      (cnote 7 NOTE_INSN_FUNCTION_BEG)
++      (cinsn 10 (set (reg:DI dx)
++		     (mem:DI (plus:DI (mult:DI (reg:DI di) (const_int 8))
++				      (reg:DI si)) [0 S8 A64])))
++      (cinsn 11 (set (reg:DI ax) (reg:DI di)))
++      (cinsn 12 (parallel [
++	(set (reg:CC flags) (compare:CC (reg:DI ax) (const_int 1)))
++	(set (reg:DI ax) (minus:DI (reg:DI ax) (const_int 1)))]))
++      (cinsn 13 (set (reg:DI ax)
++		     (if_then_else:DI (geu (reg:CCC flags) (const_int 0))
++				      (reg:DI ax)
++				      (reg:DI dx))))
++      (cinsn 14 (use (reg/i:DI ax)))
++      (cjump_insn 15 (simple_return))
++      (edge-to exit)
++    ) ;; block 2
++    (cbarrier 16)
++  ) ;; insn-chain
++  (crtl (return_rtx (reg/i:DI ax)))
++) ;; function "g"
++}
++
++int
++main (void)
++{
++  unsigned long a[8] = { 10, 20 };
++  if (f (0) != 0 || f (5) != 4)
++    __builtin_abort ();
++  if (g (0, a + 1) != 20 || g (5, a + 1) != 4)
++    __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/testsuite/gcc.dg/torture/pr129918.c b/gcc/testsuite/gcc.dg/torture/pr129918.c
+new file mode 100644
+index 000000000000..a73d3aa407ce
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr129918.c
+@@ -0,0 +1,60 @@
++/* PR target/129918 */
++/* { dg-do run } */
++/* { dg-require-effective-target int32plus } */
++/* { dg-require-effective-target size20plus } */
++
++/* The index and the result can share a register.  The load must use the
++   index from before the decrement; both elements are inside the arrays.  */
++
++__UINTPTR_TYPE__ b, base;
++char c;
++unsigned int a[2] = { 10, 20 };
++unsigned short h[0x10000] = { 10 };
++
++__attribute__ ((noipa)) unsigned int
++f (void)
++{
++  __UINTPTR_TYPE__ i = b;
++  unsigned int x = *(unsigned int *) (base + i * sizeof (int));
++  c = 1;
++  unsigned int j = i;
++  if (j == 0)
++    j = x;
++  else
++    j--;
++  return j;
++}
++
++__attribute__ ((noipa)) unsigned short
++g (void)
++{
++  __UINTPTR_TYPE__ i = b;
++  unsigned short x = h[i];
++  c = 1;
++  unsigned short j = i;
++  if (j == 0)
++    j = x;
++  else
++    j--;
++  return j;
++}
++
++int
++main (void)
++{
++  /* h[0], not h[0xffff].  */
++  if (g () != 10)
++    __builtin_abort ();
++#ifdef __LP64__
++  /* The low 32 bits of the index are zero: a[1], not a[0].  */
++  b = 1UL << 32;
++  base = (__UINTPTR_TYPE__) &a[1] - b * sizeof (int);
++  if (f () != 20)
++    __builtin_abort ();
++#endif
++  b = 5;
++  base = (__UINTPTR_TYPE__) a - b * sizeof (int);
++  if (f () != 4 || g () != 4)
++    __builtin_abort ();
++  return 0;
++}
+-- 
+2.43.7
+

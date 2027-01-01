@@ -1,0 +1,129 @@
+From 5a84e574ddac629891386233abbdf59fc8d9a949 Mon Sep 17 00:00:00 2001
+From: Uros Bizjak <ubizjak@gmail.com>
+Date: Sun, 27 Dec 2026 10:57:19 +0100
+Subject: [PATCH] i386: Do not narrow volatile memory access when splitting AND
+ to zero extension [PR129974]
+
+The post-reload splitter that converts AND with 0xff, 0xffff or
+0xffffffff mask to a zero extension extends the low part of its input
+operand.  With -ffuse-ops-with-volatile-access the input operand can be
+a volatile memory location, and the splitter then narrows the access,
+so only the low part of the location is read.
+
+Load the whole volatile location to the destination register and zero
+extend the register instead.  The destination register can be without
+QImode part on 32-bit targets, mask it with AND in this case.
+
+Assisted-by: Claude Fable 5.2
+
+	PR target/129974
+
+gcc/ChangeLog:
+
+	* config/i386/i386.md (AND with mode mask -> zero extension
+	splitter): Do not narrow volatile memory operand.  Load it to
+	the destination register and zero extend the register instead.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.target/i386/pr129974-1.c: New test.
+	* gcc.target/i386/pr129974-2.c: New test.
+
+(cherry picked from commit fa77109f622a77bd22e26e02a4d7f64c26fd930a)
+---
+ gcc/config/i386/i386.md                    | 27 +++++++++++++++++++---
+ gcc/testsuite/gcc.target/i386/pr129974-1.c | 19 +++++++++++++++
+ gcc/testsuite/gcc.target/i386/pr129974-2.c | 13 +++++++++++
+ 3 files changed, 56 insertions(+), 3 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr129974-1.c
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr129974-2.c
+
+diff --git a/gcc/config/i386/i386.md b/gcc/config/i386/i386.md
+index 8912ff26c3a5..1dde492964b0 100644
+--- a/gcc/config/i386/i386.md
++++ b/gcc/config/i386/i386.md
+@@ -13252,13 +13252,34 @@
+   else
+     gcc_unreachable ();
+ 
++  /* Do not narrow the access to a volatile memory location.  Load
++     the whole location to the destination register and zero extend
++     the register instead.  */
++  if (MEM_P (operands[1]) && MEM_VOLATILE_P (operands[1]))
++    {
++      emit_move_insn (operands[0], operands[1]);
++      operands[1] = operands[0];
++    }
++
+   /* Zero extend to SImode to avoid partial register stalls.  */
+   if (<MODE_SIZE> < GET_MODE_SIZE (SImode))
+     operands[0] = gen_lowpart (SImode, operands[0]);
+ 
+-  emit_insn (gen_extend_insn
+-	     (operands[0], gen_lowpart (mode, operands[1]),
+-	      GET_MODE (operands[0]), mode, 1));
++  /* On 32-bit targets, the register loaded above can be without
++     QImode part.  Mask it with AND in this case.  */
++  if (mode == QImode
++      && REG_P (operands[1])
++      && !ANY_QI_REG_P (operands[1]))
++    {
++      gcc_assert (REGNO (operands[0]) == REGNO (operands[1]));
++      operands[1] = operands[0];
++      ix86_expand_binary_operator (AND, GET_MODE (operands[0]), operands,
++				   TARGET_APX_NDD);
++    }
++  else
++    emit_insn (gen_extend_insn
++	       (operands[0], gen_lowpart (mode, operands[1]),
++		GET_MODE (operands[0]), mode, 1));
+   DONE;
+ })
+ 
+diff --git a/gcc/testsuite/gcc.target/i386/pr129974-1.c b/gcc/testsuite/gcc.target/i386/pr129974-1.c
+new file mode 100644
+index 000000000000..03cfc7b9f152
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr129974-1.c
+@@ -0,0 +1,19 @@
++/* PR target/129974 */
++/* { dg-do compile } */
++/* { dg-options "-O2 -masm=att" } */
++
++void
++f8 (volatile unsigned *v, unsigned *d)
++{
++  *d = *v & 0xff;
++}
++
++void
++f16 (volatile unsigned *v, unsigned *d)
++{
++  *d = *v & 0xffff;
++}
++
++/* The source reads each volatile object once, in its full width.  */
++/* { dg-final { scan-assembler-times "\tmovl\t\\\(%\[a-z0-9\]+\\\), %" 2 } } */
++/* { dg-final { scan-assembler-not "\tmovz\[bw\]l\t\[^%\]" } } */
+diff --git a/gcc/testsuite/gcc.target/i386/pr129974-2.c b/gcc/testsuite/gcc.target/i386/pr129974-2.c
+new file mode 100644
+index 000000000000..0556d2ddc12f
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr129974-2.c
+@@ -0,0 +1,13 @@
++/* PR target/129974 */
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -masm=att" } */
++
++void
++f32 (volatile unsigned long long *v, unsigned long long *d)
++{
++  *d = *v & 0xffffffff;
++}
++
++/* The source reads the volatile object once, in its full width.  */
++/* { dg-final { scan-assembler-times "\tmovq\t\\\(%\[a-z0-9\]+\\\), %" 1 } } */
++/* { dg-final { scan-assembler-not "\tmovl\t\\\(" } } */
+-- 
+2.43.7
+

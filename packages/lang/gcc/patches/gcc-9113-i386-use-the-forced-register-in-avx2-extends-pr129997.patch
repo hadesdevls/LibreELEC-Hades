@@ -1,0 +1,97 @@
+From 4b3cb451115462860f2dddccd6f6359b2c61b7dc Mon Sep 17 00:00:00 2001
+From: liuhongt <hongtao.liu@intel.com>
+Date: Sun, 27 Dec 2026 21:20:16 -0800
+Subject: [PATCH] i386: Fix ICE in <insn>v4qiv4di2 expander [PR129997]
+
+The expander forces operand 1 into a register, but then passes the original
+operand to lowpart_subreg.  When that operand is a V4QImode subreg of an
+SFmode register, lowpart_subreg returns NULL and expand segfaults.
+
+Pass the forced register to lowpart_subreg, as the other extend expanders do.
+
+gcc/ChangeLog:
+
+	PR target/129997
+	* config/i386/sse.md (<insn>v4qiv4di2): Pass the forced register
+	to lowpart_subreg.
+
+gcc/testsuite/ChangeLog:
+
+	PR target/129997
+	* gcc.target/i386/pr129997.c: New test.
+
+(cherry picked from commit 2476bc30f34f3510cf9258780f10be630c209380)
+---
+ gcc/config/i386/sse.md                   |  2 +-
+ gcc/testsuite/gcc.target/i386/pr129997.c | 46 ++++++++++++++++++++++++
+ 2 files changed, 47 insertions(+), 1 deletion(-)
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr129997.c
+
+diff --git a/gcc/config/i386/sse.md b/gcc/config/i386/sse.md
+index a2afef7ac3cf..33016aed9ffe 100644
+--- a/gcc/config/i386/sse.md
++++ b/gcc/config/i386/sse.md
+@@ -25521,7 +25521,7 @@
+   if (!MEM_P (operands[1]))
+     {
+       rtx op1 = force_reg (V4QImode, operands[1]);
+-      op1 = lowpart_subreg (V16QImode, operands[1], V4QImode);
++      op1 = lowpart_subreg (V16QImode, op1, V4QImode);
+       emit_insn (gen_avx2_<code>v4qiv4di2 (operands[0], op1));
+       DONE;
+     }
+diff --git a/gcc/testsuite/gcc.target/i386/pr129997.c b/gcc/testsuite/gcc.target/i386/pr129997.c
+new file mode 100644
+index 000000000000..249daef6ef13
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr129997.c
+@@ -0,0 +1,46 @@
++/* PR target/129997 */
++/* { dg-do run } */
++/* { dg-options "-O2 -mavx2" } */
++/* { dg-require-effective-target avx2 } */
++
++#include "avx2-check.h"
++
++union u
++{
++  float f;
++  signed char s[4];
++  unsigned char u[4];
++};
++
++__attribute__ ((noipa)) void
++sext (long long *to, float x)
++{
++  union u v = { x };
++  to[0] = v.s[0];
++  to[1] = v.s[1];
++  to[2] = v.s[2];
++  to[3] = v.s[3];
++}
++
++__attribute__ ((noipa)) void
++zext (long long *to, float x)
++{
++  union u v = { x };
++  to[0] = v.u[0];
++  to[1] = v.u[1];
++  to[2] = v.u[2];
++  to[3] = v.u[3];
++}
++
++static void
++avx2_test (void)
++{
++  union u v = { .s = { 1, -2, 3, -4 } };
++  long long s[4], u[4];
++
++  sext (s, v.f);
++  zext (u, v.f);
++  for (int i = 0; i < 4; i++)
++    if (s[i] != v.s[i] || u[i] != v.u[i])
++      abort ();
++}
+-- 
+2.43.7
+

@@ -1,0 +1,93 @@
+From 9988ce4167207d0e1e4dcbef16d3ce435f4fef61 Mon Sep 17 00:00:00 2001
+From: liuhongt <hongtao.liu@intel.com>
+Date: Thu, 24 Dec 2026 17:08:15 -0800
+Subject: [PATCH] simplify-rtx: Don't canonicalize SUBREG of a vector LSHIFTRT
+ in AND [PR129845]
+
+The PR93738 canonicalization turns (and (subreg (lshiftrt X c)) mask) into
+(and (lshiftrt (subreg X) c) mask).  It only checks the precision of the
+AND mode, so it also fires for a vector shift, e.g.
+(subreg:DI (lshiftrt:V4HI X 1) 0).  The vector shift works per element,
+but the new DImode shift moves bits from one element into the next.
+
+Only do the canonicalization when the LSHIFTRT is in a scalar integer mode.
+
+gcc/ChangeLog:
+
+	PR rtl-optimization/129845
+	* simplify-rtx.cc (simplify_context::simplify_binary_operation_1)
+	<case AND>: Don't canonicalize (subreg (lshiftrt X cnt)) into
+	(lshiftrt (subreg X) cnt) if the LSHIFTRT is not in a scalar
+	integer mode.
+
+gcc/testsuite/ChangeLog:
+
+	PR rtl-optimization/129845
+	* gcc.dg/torture/pr129845.c: New test.
+
+(cherry picked from commit cf12239e7a30b8818cc1a067ac26d6396f8b20df)
+---
+ gcc/simplify-rtx.cc                     |  2 ++
+ gcc/testsuite/gcc.dg/torture/pr129845.c | 40 +++++++++++++++++++++++++
+ 2 files changed, 42 insertions(+)
+ create mode 100644 gcc/testsuite/gcc.dg/torture/pr129845.c
+
+diff --git a/gcc/simplify-rtx.cc b/gcc/simplify-rtx.cc
+index b5e093ffd2c0a..ef5e7f71e5941 100644
+--- a/gcc/simplify-rtx.cc
++++ b/gcc/simplify-rtx.cc
+@@ -4230,6 +4230,8 @@ simplify_context::simplify_binary_operation_1 (rtx_code code,
+ 		  && subreg_lowpart_p (op0)
+ 		  && !paradoxical_subreg_p (op0)
+ 		  && GET_CODE (XEXP (op0, 0)) == LSHIFTRT
++		  /* A vector shift is per element, not in MODE.  */
++		  && SCALAR_INT_MODE_P (GET_MODE (XEXP (op0, 0)))
+ 		  /* simplify_subreg asserts the object being accessed is not
+ 		     VOIDmode or BLKmode.  We may have a REG_EQUAL note which
+ 		     is not simplified and the source operand is a constant,
+diff --git a/gcc/testsuite/gcc.dg/torture/pr129845.c b/gcc/testsuite/gcc.dg/torture/pr129845.c
+new file mode 100644
+index 0000000000000..3bc3c3ed3512f
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr129845.c
+@@ -0,0 +1,40 @@
++/* PR rtl-optimization/129845 */
++/* { dg-do run } */
++
++#if __SIZEOF_SHORT__ == 2 && __SIZEOF_LONG_LONG__ == 8
++typedef unsigned short v4hi __attribute__ ((vector_size (8)));
++typedef unsigned long long ull;
++
++union U { unsigned short s[4]; ull l; };
++
++__attribute__((noipa)) ull
++foo (unsigned short *a)
++{
++  union U u;
++  for (int i = 0; i < 4; i++)
++    u.s[i] = a[i] >> 1;
++  return u.l & 0xffffffffffffffULL;
++}
++
++__attribute__((noipa)) ull
++bar (v4hi *p)
++{
++  union { v4hi v; ull l; } u;
++  u.v = *p >> 1;
++  return u.l & 0xffffffffffffffULL;
++}
++#endif
++
++int
++main ()
++{
++#if __SIZEOF_SHORT__ == 2 && __SIZEOF_LONG_LONG__ == 8
++  unsigned short a[4] = { 0, 1, 0, 0 };
++  v4hi v = { 0, 1, 0, 0 };
++  if (foo (a) != 0)
++    __builtin_abort ();
++  if (bar (&v) != 0)
++    __builtin_abort ();
++#endif
++  return 0;
++}

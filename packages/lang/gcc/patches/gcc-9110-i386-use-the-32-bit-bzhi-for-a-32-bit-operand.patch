@@ -1,0 +1,126 @@
+From a83961a52b3484f5767a96a4ba2c38740de816e4 Mon Sep 17 00:00:00 2001
+From: liuhongt <hongtao.liu@intel.com>
+Date: Thu, 24 Dec 2026 19:11:22 -0800
+Subject: [PATCH] i386: Fix memory over-read in *bmi2_bzhi_zero_extendsidi_4
+
+*bmi2_bzhi_zero_extendsidi_4 has an SImode operand 1 but prints a 64-bit
+bzhi.  With int *a, *a & (unsigned long long) ((1u << n) - 1u) then loads
+8 bytes instead of 4, which can fault at the end of a page.  Print the
+32-bit bzhi, which also clears the upper half of the destination.
+
+gcc/ChangeLog:
+
+	* config/i386/i386.md (*bmi2_bzhi_zero_extendsidi_4): Print the
+	32-bit bzhi.  Set mode to SI.
+
+gcc/testsuite/ChangeLog:
+
+	* gcc.target/i386/bmi2-bzhi-4.c: New test.
+	* gcc.target/i386/bmi2-bzhi-5.c: New test.
+
+(cherry picked from commit 9fcecad4fc4d91e0fce8a0d560341e51f47c9e6c)
+---
+ gcc/config/i386/i386.md                     |  4 +-
+ gcc/testsuite/gcc.target/i386/bmi2-bzhi-4.c | 52 +++++++++++++++++++++
+ gcc/testsuite/gcc.target/i386/bmi2-bzhi-5.c | 16 +++++++
+ 3 files changed, 70 insertions(+), 2 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.target/i386/bmi2-bzhi-4.c
+ create mode 100644 gcc/testsuite/gcc.target/i386/bmi2-bzhi-5.c
+
+diff --git a/gcc/config/i386/i386.md b/gcc/config/i386/i386.md
+index 416363ecf092f..a1c08448062e4 100644
+--- a/gcc/config/i386/i386.md
++++ b/gcc/config/i386/i386.md
+@@ -22568,10 +22568,10 @@
+ 	    (match_operand:SI 1 "nonimmediate_operand" "rm"))))
+    (clobber (reg:CC FLAGS_REG))]
+   "TARGET_64BIT && TARGET_BMI2"
+-  "bzhi\t{%q2, %q1, %q0|%q0, %q1, %q2}"
++  "bzhi\t{%k2, %1, %k0|%k0, %1, %k2}"
+   [(set_attr "type" "bitmanip")
+    (set_attr "prefix" "vex")
+-   (set_attr "mode" "DI")])
++   (set_attr "mode" "SI")])
+ 
+ (define_insn "*bmi2_bzhi_zero_extendsidi_5"
+   [(set (match_operand:DI 0 "register_operand" "=r")
+diff --git a/gcc/testsuite/gcc.target/i386/bmi2-bzhi-4.c b/gcc/testsuite/gcc.target/i386/bmi2-bzhi-4.c
+new file mode 100644
+index 0000000000000..7e0447fa4e3ca
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/bmi2-bzhi-4.c
+@@ -0,0 +1,52 @@
++/* { dg-do run { target { { ! ia32 } && { bmi2 && mmap } } } } */
++/* { dg-options "-O2 -mbmi2" } */
++
++#include <sys/mman.h>
++#ifndef MAP_ANONYMOUS
++#define MAP_ANONYMOUS MAP_ANON
++#endif
++#include "bmi2-check.h"
++
++__attribute__ ((noipa)) unsigned long long
++f1 (long long *a, unsigned long long n)
++{
++  return (*a >> 32) & (unsigned long long) ((1u << (unsigned) n) - 1u);
++}
++
++__attribute__ ((noipa)) unsigned long long
++f2 (int *a, unsigned long long n)
++{
++  return *a & (unsigned long long) ((1u << (unsigned) n) - 1u);
++}
++
++__attribute__ ((noipa)) unsigned long long
++f3 (unsigned *a, unsigned long long n)
++{
++  return *a & ~(-1u << (unsigned) n);
++}
++
++__attribute__ ((noipa)) unsigned long long
++f4 (unsigned long long a, unsigned long long n)
++{
++  return (unsigned) a & ~(-1u << (unsigned) n);
++}
++
++static void
++bmi2_test (void)
++{
++  char *p = mmap (0, 8192, PROT_READ | PROT_WRITE,
++		  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  if (p == MAP_FAILED || mprotect (p + 4096, 4096, PROT_NONE))
++    return;
++
++  /* No access past *Q.  */
++  long long *q = (long long *) (p + 4096) - 1;
++  __builtin_memset (q, -1, sizeof (*q));
++  for (int i = 0; i < 32; i++)
++    {
++      unsigned long long m = (1ull << i) - 1, n = 0xa5a5a5a500000000ull + i;
++      if (f1 (q, n) != m || f2 ((int *) q + 1, n) != m
++	  || f3 ((unsigned *) q + 1, n) != m || f4 (-1, n) != m)
++	abort ();
++    }
++}
+diff --git a/gcc/testsuite/gcc.target/i386/bmi2-bzhi-5.c b/gcc/testsuite/gcc.target/i386/bmi2-bzhi-5.c
+new file mode 100644
+index 0000000000000..be326b64d59e6
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/bmi2-bzhi-5.c
+@@ -0,0 +1,16 @@
++/* { dg-do compile { target { ! ia32 } } } */
++/* { dg-options "-O2 -mbmi2 -masm=att" } */
++/* { dg-final { scan-assembler-not "bzhi\[^\n\]*\\), %r" } } */
++/* { dg-final { scan-assembler-times {\tbzhi\t} 2 } } */
++
++unsigned long long
++f1 (long long *a, unsigned int n)
++{
++  return (*a >> 32) & (unsigned long long) ((1u << n) - 1u);
++}
++
++unsigned long long
++f2 (int *a, unsigned int n)
++{
++  return *a & (unsigned long long) ((1u << n) - 1u);
++}
