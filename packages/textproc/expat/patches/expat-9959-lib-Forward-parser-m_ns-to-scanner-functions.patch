@@ -1,0 +1,375 @@
+From 4138b0816ff8ac0c83f770e1e8fab68452e2cd74 Mon Sep 17 00:00:00 2001
+From: Sebastian Pipping <sebastian@pipping.org>
+Date: Mon, 21 Dec 2026 12:23:37 +0100
+Subject: [PATCH] lib: Forward `parser->m_ns` to scanner functions
+
+
+(cherry picked from commit 4138b0816ff8ac0c83f770e1e8fab68452e2cd74)
+---
+ lib/xmlparse.c    | 33 +++++++++++++++++----------------
+ lib/xmltok.c      | 11 ++++++-----
+ lib/xmltok.h      | 44 +++++++++++++++++++++++++-------------------
+ lib/xmltok_impl.c | 18 ++++++++++++------
+ lib/xmltok_ns.c   |  8 ++++----
+ 5 files changed, 64 insertions(+), 50 deletions(-)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index d6d444b..2f8c736 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -3881,7 +3881,7 @@ static enum XML_Error
+ externalEntityInitProcessor2(XML_Parser parser, const char *start,
+                              const char *end, const char **endPtr) {
+   const char *next = start; /* XmlContentTok doesn't always set the last arg */
+-  int tok = XmlContentTok(parser->m_encoding, start, end, &next);
++  int tok = XmlContentTok(parser->m_encoding, start, end, &next, parser->m_ns);
+   switch (tok) {
+   case XML_TOK_BOM:
+ #if XML_GE == 1
+@@ -3933,7 +3933,7 @@ externalEntityInitProcessor3(XML_Parser parser, const char *start,
+   int tok;
+   const char *next = start; /* XmlContentTok doesn't always set the last arg */
+   parser->m_eventPtr = start;
+-  tok = XmlContentTok(parser->m_encoding, start, end, &next);
++  tok = XmlContentTok(parser->m_encoding, start, end, &next, parser->m_ns);
+   /* Note: These bytes are accounted later in:
+            - processXmlDecl
+            - externalEntityContentProcessor
+@@ -4046,7 +4046,7 @@ doContent(XML_Parser parser, int startTagLevel, const ENCODING *enc,
+ 
+   for (;;) {
+     const char *next = s; /* XmlContentTok doesn't always set the last arg */
+-    int tok = XmlContentTok(enc, s, end, &next);
++    int tok = XmlContentTok(enc, s, end, &next, parser->m_ns);
+ #if XML_GE == 1
+     const char *accountAfter
+         = ((tok == XML_TOK_TRAILING_RSQB) || (tok == XML_TOK_TRAILING_CR))
+@@ -5323,7 +5323,7 @@ doCdataSection(XML_Parser parser, const ENCODING *enc, const char **startPtr,
+ 
+   for (;;) {
+     const char *next = s; /* in case of XML_TOK_NONE or XML_TOK_PARTIAL */
+-    int tok = XmlCdataSectionTok(enc, s, end, &next);
++    int tok = XmlCdataSectionTok(enc, s, end, &next, parser->m_ns);
+ #if XML_GE == 1
+     if (! accountingDiffTolerated(parser, tok, s, next, __LINE__, account)) {
+       accountingOnAbort(parser, 0, __LINE__);
+@@ -5486,7 +5486,7 @@ doIgnoreSection(XML_Parser parser, const ENCODING *enc, const char **startPtr,
+   }
+   *eventPP = s;
+   *startPtr = NULL;
+-  tok = XmlIgnoreSectionTok(enc, s, end, &next);
++  tok = XmlIgnoreSectionTok(enc, s, end, &next, parser->m_ns);
+ #  if XML_GE == 1
+   if (! accountingDiffTolerated(parser, tok, s, next, __LINE__,
+                                 XML_ACCOUNT_DIRECT)) {
+@@ -5749,7 +5749,7 @@ entityValueInitProcessor(XML_Parser parser, const char *s, const char *end,
+   parser->m_eventPtr = start;
+ 
+   for (;;) {
+-    tok = XmlPrologTok(parser->m_encoding, start, end, &next);
++    tok = XmlPrologTok(parser->m_encoding, start, end, &next, parser->m_ns);
+     /* Note: Except for XML_TOK_BOM below, these bytes are accounted later in:
+              - storeEntityValue
+              - processXmlDecl
+@@ -5830,7 +5830,7 @@ externalParEntProcessor(XML_Parser parser, const char *s, const char *end,
+   const char *next = s;
+   int tok;
+ 
+-  tok = XmlPrologTok(parser->m_encoding, s, end, &next);
++  tok = XmlPrologTok(parser->m_encoding, s, end, &next, parser->m_ns);
+   if (tok <= 0) {
+     if (! parser->m_parsingStatus.finalBuffer && tok != XML_TOK_INVALID) {
+       *nextPtr = s;
+@@ -5861,7 +5861,7 @@ externalParEntProcessor(XML_Parser parser, const char *s, const char *end,
+     }
+ 
+     s = next;
+-    tok = XmlPrologTok(parser->m_encoding, s, end, &next);
++    tok = XmlPrologTok(parser->m_encoding, s, end, &next, parser->m_ns);
+   }
+ 
+   parser->m_processor = prologProcessor;
+@@ -5879,7 +5879,7 @@ entityValueProcessor(XML_Parser parser, const char *s, const char *end,
+   int tok;
+ 
+   for (;;) {
+-    tok = XmlPrologTok(enc, start, end, &next);
++    tok = XmlPrologTok(enc, start, end, &next, parser->m_ns);
+     /* Note: These bytes are accounted later in:
+              - storeEntityValue
+     */
+@@ -5921,7 +5921,7 @@ static enum XML_Error
+ prologProcessor(XML_Parser parser, const char *s, const char *end,
+                 const char **nextPtr) {
+   const char *next = s;
+-  int tok = XmlPrologTok(parser->m_encoding, s, end, &next);
++  int tok = XmlPrologTok(parser->m_encoding, s, end, &next, parser->m_ns);
+   return doProlog(parser, parser->m_encoding, s, end, tok, next, nextPtr,
+                   (XML_Bool)! parser->m_parsingStatus.finalBuffer, XML_TRUE,
+                   XML_ACCOUNT_DIRECT);
+@@ -7073,7 +7073,7 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
+       EXPAT_FALLTHROUGH;
+     default:
+       s = next;
+-      tok = XmlPrologTok(enc, s, end, &next);
++      tok = XmlPrologTok(enc, s, end, &next, parser->m_ns);
+     }
+   }
+   /* not reached */
+@@ -7086,7 +7086,7 @@ epilogProcessor(XML_Parser parser, const char *s, const char *end,
+   parser->m_eventPtr = s;
+   for (;;) {
+     const char *next = NULL;
+-    int tok = XmlPrologTok(parser->m_encoding, s, end, &next);
++    int tok = XmlPrologTok(parser->m_encoding, s, end, &next, parser->m_ns);
+ #if XML_GE == 1
+     if (! accountingDiffTolerated(parser, tok, s, next, __LINE__,
+                                   XML_ACCOUNT_DIRECT)) {
+@@ -7680,8 +7680,8 @@ internalEntityProcessor(XML_Parser parser, const char *s, const char *end,
+     next = textStart;
+ 
+     if (entity->is_param) {
+-      int tok
+-          = XmlPrologTok(parser->m_internalEncoding, textStart, textEnd, &next);
++      int tok = XmlPrologTok(parser->m_internalEncoding, textStart, textEnd,
++                             &next, parser->m_ns);
+       result = doProlog(parser, parser->m_internalEncoding, textStart, textEnd,
+                         tok, next, &next, XML_FALSE, XML_FALSE,
+                         XML_ACCOUNT_ENTITY_EXPANSION);
+@@ -7849,7 +7849,7 @@ appendAttributeValue(XML_Parser parser, const ENCODING *enc, bool isCdata,
+   for (;;) {
+     const char *next
+         = ptr; /* XmlAttributeValueTok doesn't always set the last arg */
+-    int tok = XmlAttributeValueTok(enc, ptr, end, &next);
++    int tok = XmlAttributeValueTok(enc, ptr, end, &next, parser->m_ns);
+ #if XML_GE == 1
+     if (! accountingDiffTolerated(parser, tok, ptr, next, __LINE__, account)) {
+       accountingOnAbort(parser, 0, __LINE__);
+@@ -8064,7 +8064,8 @@ storeEntityValue(XML_Parser parser, const ENCODING *enc,
+   for (;;) {
+     next
+         = entityTextPtr; /* XmlEntityValueTok doesn't always set the last arg */
+-    int tok = XmlEntityValueTok(enc, entityTextPtr, entityTextEnd, &next);
++    int tok = XmlEntityValueTok(enc, entityTextPtr, entityTextEnd, &next,
++                                parser->m_ns);
+ 
+     if (! accountingDiffTolerated(parser, tok, entityTextPtr, next, __LINE__,
+                                   account)) {
+diff --git a/lib/xmltok.c b/lib/xmltok.c
+index 9af869b..920c93c 100644
+--- a/lib/xmltok.c
++++ b/lib/xmltok.c
+@@ -1511,7 +1511,8 @@ getEncodingIndex(const char *name) {
+ 
+ static int
+ initScan(const ENCODING *const *encodingTable, const INIT_ENCODING *enc,
+-         int state, const char *ptr, const char *end, const char **nextTokPtr) {
++         int state, const char *ptr, const char *end, const char **nextTokPtr,
++         bool withNamespaces) {
+   const ENCODING **encPtr;
+ 
+   if (ptr >= end)
+@@ -1558,7 +1559,7 @@ initScan(const ENCODING *const *encodingTable, const INIT_ENCODING *enc,
+           && state == XML_CONTENT_STATE)
+         break;
+       *encPtr = encodingTable[UTF_16LE_ENC];
+-      return XmlTok(*encPtr, state, ptr, end, nextTokPtr);
++      return XmlTok(*encPtr, state, ptr, end, nextTokPtr, withNamespaces);
+     case 0xFFFE:
+       if (INIT_ENC_INDEX(enc) == ISO_8859_1_ENC && state == XML_CONTENT_STATE)
+         break;
+@@ -1598,7 +1599,7 @@ initScan(const ENCODING *const *encodingTable, const INIT_ENCODING *enc,
+         if (state == XML_CONTENT_STATE && INIT_ENC_INDEX(enc) == UTF_16LE_ENC)
+           break;
+         *encPtr = encodingTable[UTF_16BE_ENC];
+-        return XmlTok(*encPtr, state, ptr, end, nextTokPtr);
++        return XmlTok(*encPtr, state, ptr, end, nextTokPtr, withNamespaces);
+       } else if (ptr[1] == '\0') {
+         /* We could recover here in the case:
+             - parsing an external entity
+@@ -1612,13 +1613,13 @@ initScan(const ENCODING *const *encodingTable, const INIT_ENCODING *enc,
+         if (state == XML_CONTENT_STATE)
+           break;
+         *encPtr = encodingTable[UTF_16LE_ENC];
+-        return XmlTok(*encPtr, state, ptr, end, nextTokPtr);
++        return XmlTok(*encPtr, state, ptr, end, nextTokPtr, withNamespaces);
+       }
+       break;
+     }
+   }
+   *encPtr = encodingTable[INIT_ENC_INDEX(enc)];
+-  return XmlTok(*encPtr, state, ptr, end, nextTokPtr);
++  return XmlTok(*encPtr, state, ptr, end, nextTokPtr, withNamespaces);
+ }
+ 
+ #define NS(x) x
+diff --git a/lib/xmltok.h b/lib/xmltok.h
+index 1beac2b..8adb8a4 100644
+--- a/lib/xmltok.h
++++ b/lib/xmltok.h
+@@ -39,6 +39,7 @@
+ #ifndef XmlTok_INCLUDED
+ #  define XmlTok_INCLUDED 1
+ 
++#  include <stdbool.h>
+ #  include <stdint.h> // uint64_t
+ 
+ /* The following token may be returned by XmlContentTok */
+@@ -160,7 +161,7 @@ struct encoding;
+ typedef struct encoding ENCODING;
+ 
+ typedef int (*SCANNER)(const ENCODING *, const char *, const char *,
+-                       const char **);
++                       const char **, bool);
+ 
+ enum XML_Convert_Result {
+   XML_CONVERT_COMPLETED = 0,
+@@ -219,36 +220,41 @@ struct encoding {
+    the prolog outside literals, comments and processing instructions.
+ */
+ 
+-#  define XmlTok(enc, state, ptr, end, nextTokPtr)                             \
+-    (((enc)->scanners[state])(enc, ptr, end, nextTokPtr))
++#  define XmlTok(enc, state, ptr, end, nextTokPtr, withNamespaces)             \
++    (((enc)->scanners[state])(enc, ptr, end, nextTokPtr, withNamespaces))
+ 
+-#  define XmlPrologTok(enc, ptr, end, nextTokPtr)                              \
+-    XmlTok(enc, XML_PROLOG_STATE, ptr, end, nextTokPtr)
++#  define XmlPrologTok(enc, ptr, end, nextTokPtr, withNamespaces)              \
++    XmlTok(enc, XML_PROLOG_STATE, ptr, end, nextTokPtr, withNamespaces)
+ 
+-#  define XmlContentTok(enc, ptr, end, nextTokPtr)                             \
+-    XmlTok(enc, XML_CONTENT_STATE, ptr, end, nextTokPtr)
++#  define XmlContentTok(enc, ptr, end, nextTokPtr, withNamespaces)             \
++    XmlTok(enc, XML_CONTENT_STATE, ptr, end, nextTokPtr, withNamespaces)
+ 
+-#  define XmlCdataSectionTok(enc, ptr, end, nextTokPtr)                        \
+-    XmlTok(enc, XML_CDATA_SECTION_STATE, ptr, end, nextTokPtr)
++#  define XmlCdataSectionTok(enc, ptr, end, nextTokPtr, withNamespaces)        \
++    XmlTok(enc, XML_CDATA_SECTION_STATE, ptr, end, nextTokPtr, withNamespaces)
+ 
+ #  ifdef XML_DTD
+ 
+-#    define XmlIgnoreSectionTok(enc, ptr, end, nextTokPtr)                     \
+-      XmlTok(enc, XML_IGNORE_SECTION_STATE, ptr, end, nextTokPtr)
++#    define XmlIgnoreSectionTok(enc, ptr, end, nextTokPtr, withNamespaces)     \
++      XmlTok(enc, XML_IGNORE_SECTION_STATE, ptr, end, nextTokPtr,              \
++             withNamespaces)
+ 
+ #  endif /* XML_DTD */
+ 
+ /* This is used for performing a 2nd-level tokenization on the content
+    of a literal that has already been returned by XmlTok.
+ */
+-#  define XmlLiteralTok(enc, literalType, ptr, end, nextTokPtr)                \
+-    (((enc)->literalScanners[literalType])(enc, ptr, end, nextTokPtr))
+-
+-#  define XmlAttributeValueTok(enc, ptr, end, nextTokPtr)                      \
+-    XmlLiteralTok(enc, XML_ATTRIBUTE_VALUE_LITERAL, ptr, end, nextTokPtr)
+-
+-#  define XmlEntityValueTok(enc, ptr, end, nextTokPtr)                         \
+-    XmlLiteralTok(enc, XML_ENTITY_VALUE_LITERAL, ptr, end, nextTokPtr)
++#  define XmlLiteralTok(enc, literalType, ptr, end, nextTokPtr,                \
++                        withNamespaces)                                        \
++    (((enc)->literalScanners[literalType])(enc, ptr, end, nextTokPtr,          \
++                                           withNamespaces))
++
++#  define XmlAttributeValueTok(enc, ptr, end, nextTokPtr, withNamespaces)      \
++    XmlLiteralTok(enc, XML_ATTRIBUTE_VALUE_LITERAL, ptr, end, nextTokPtr,      \
++                  withNamespaces)
++
++#  define XmlEntityValueTok(enc, ptr, end, nextTokPtr, withNamespaces)         \
++    XmlLiteralTok(enc, XML_ENTITY_VALUE_LITERAL, ptr, end, nextTokPtr,         \
++                  withNamespaces)
+ 
+ #  define XmlNameMatchesAscii(enc, ptr1, end1, ptr2)                           \
+     (((enc)->nameMatchesAscii)(enc, ptr1, end1, ptr2))
+diff --git a/lib/xmltok_impl.c b/lib/xmltok_impl.c
+index 60ae154..78aa088 100644
+--- a/lib/xmltok_impl.c
++++ b/lib/xmltok_impl.c
+@@ -353,7 +353,8 @@ PREFIX(scanCdataSection)(const ENCODING *enc, const char *ptr, const char *end,
+ 
+ static int
+ PREFIX(cdataSectionTok)(const ENCODING *enc, const char *ptr, const char *end,
+-                        const char **nextTokPtr) {
++                        const char **nextTokPtr, bool withNamespaces) {
++  UNUSED_P(withNamespaces);
+   if (ptr >= end)
+     return XML_TOK_NONE;
+   if (MINBPC(enc) > 1) {
+@@ -821,7 +822,8 @@ PREFIX(scanLt)(const ENCODING *enc, const char *ptr, const char *end,
+ 
+ static int
+ PREFIX(contentTok)(const ENCODING *enc, const char *ptr, const char *end,
+-                   const char **nextTokPtr) {
++                   const char **nextTokPtr, bool withNamespaces) {
++  UNUSED_P(withNamespaces);
+   bool partialCharacterRemoved = false;
+   if (ptr >= end)
+     return XML_TOK_NONE;
+@@ -1029,7 +1031,8 @@ PREFIX(scanLit)(int open, const ENCODING *enc, const char *ptr, const char *end,
+ 
+ static int
+ PREFIX(prologTok)(const ENCODING *enc, const char *ptr, const char *end,
+-                  const char **nextTokPtr) {
++                  const char **nextTokPtr, bool withNamespaces) {
++  UNUSED_P(withNamespaces);
+   int tok;
+   if (ptr >= end)
+     return XML_TOK_NONE;
+@@ -1273,7 +1276,8 @@ PREFIX(prologTok)(const ENCODING *enc, const char *ptr, const char *end,
+ 
+ static int
+ PREFIX(attributeValueTok)(const ENCODING *enc, const char *ptr, const char *end,
+-                          const char **nextTokPtr) {
++                          const char **nextTokPtr, bool withNamespaces) {
++  UNUSED_P(withNamespaces);
+   const char *start;
+   if (ptr >= end)
+     return XML_TOK_NONE;
+@@ -1342,7 +1346,8 @@ PREFIX(attributeValueTok)(const ENCODING *enc, const char *ptr, const char *end,
+ 
+ static int
+ PREFIX(entityValueTok)(const ENCODING *enc, const char *ptr, const char *end,
+-                       const char **nextTokPtr) {
++                       const char **nextTokPtr, bool withNamespaces) {
++  UNUSED_P(withNamespaces);
+   const char *start;
+   if (ptr >= end)
+     return XML_TOK_NONE;
+@@ -1409,7 +1414,8 @@ PREFIX(entityValueTok)(const ENCODING *enc, const char *ptr, const char *end,
+ 
+ static int
+ PREFIX(ignoreSectionTok)(const ENCODING *enc, const char *ptr, const char *end,
+-                         const char **nextTokPtr) {
++                         const char **nextTokPtr, bool withNamespaces) {
++  UNUSED_P(withNamespaces);
+   int level = 0;
+   if (MINBPC(enc) > 1) {
+     size_t n = end - ptr;
+diff --git a/lib/xmltok_ns.c b/lib/xmltok_ns.c
+index 6373641..982c348 100644
+--- a/lib/xmltok_ns.c
++++ b/lib/xmltok_ns.c
+@@ -76,16 +76,16 @@ static const ENCODING *const NS(encodings)[] = {
+ 
+ static int
+ NS(initScanProlog)(const ENCODING *enc, const char *ptr, const char *end,
+-                   const char **nextTokPtr) {
++                   const char **nextTokPtr, bool withNamespaces) {
+   return initScan(NS(encodings), (const INIT_ENCODING *)enc, XML_PROLOG_STATE,
+-                  ptr, end, nextTokPtr);
++                  ptr, end, nextTokPtr, withNamespaces);
+ }
+ 
+ static int
+ NS(initScanContent)(const ENCODING *enc, const char *ptr, const char *end,
+-                    const char **nextTokPtr) {
++                    const char **nextTokPtr, bool withNamespaces) {
+   return initScan(NS(encodings), (const INIT_ENCODING *)enc, XML_CONTENT_STATE,
+-                  ptr, end, nextTokPtr);
++                  ptr, end, nextTokPtr, withNamespaces);
+ }
+ 
+ int

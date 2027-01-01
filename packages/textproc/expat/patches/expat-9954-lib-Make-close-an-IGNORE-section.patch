@@ -1,0 +1,36 @@
+From 26d9e1f0b1ecde26427f53ec1a99837ffb2f6af6 Mon Sep 17 00:00:00 2001
+From: marco8154 <234393000+marco8154@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 08:26:04 +0000
+Subject: [PATCH] lib: Make `]]]>` close an IGNORE section
+
+When the IGNORE section tokenizer saw `]]` followed by
+anything other than `>`, it skipped both brackets.  So with
+`]]]>` the `]]>` starting at the second bracket was missed:
+odd runs of brackets before `>` did not end the section,
+even runs did.  Well-formed external DTDs like
+`<![IGNORE[ ]]]>` were rejected with a syntax error, and a
+later `]]>` (e.g. inside an entity value or a processing
+instruction) could end the section in the wrong place.
+
+Re-examine the second `]` instead, like `cdataSectionTok`
+already does.
+
+(cherry picked from commit 26d9e1f0b1ecde26427f53ec1a99837ffb2f6af6)
+---
+ lib/xmltok_impl.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/lib/xmltok_impl.c b/lib/xmltok_impl.c
+index 60448d3..60ae154 100644
+--- a/lib/xmltok_impl.c
++++ b/lib/xmltok_impl.c
+@@ -1446,6 +1446,9 @@ PREFIX(ignoreSectionTok)(const ENCODING *enc, const char *ptr, const char *end,
+             return XML_TOK_IGNORE_SECT;
+           }
+           --level;
++        } else {
++          /* The second ']' could be the start of "]]>", e.g. with "]]]>" */
++          ptr -= MINBPC(enc);
+         }
+       }
+       break;

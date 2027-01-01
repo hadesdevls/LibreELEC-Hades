@@ -1,0 +1,46 @@
+From 3aee17c3d68889d04b6ac4d7829e4cfae6b70602 Mon Sep 17 00:00:00 2001
+From: Sebastian Pipping <sebastian@pipping.org>
+Date: Mon, 7 Dec 2026 21:19:59 +0100
+Subject: [PATCH] lib: Be more robust against subparsers breaking the shared
+ DTD
+
+.. e.g. by not finishing parsing properly or reporting
+success despite subparser failure (which is forbidden use of
+public API).
+
+(cherry picked from commit 3aee17c3d68889d04b6ac4d7829e4cfae6b70602)
+---
+ lib/xmlparse.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index 93c8173..26da23e 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -3907,12 +3907,26 @@ callExternalEntityRefHandler(XML_Parser parser, const XML_Char *context,
+   assert(entity != NULL);
+   assert(parser->m_externalEntityRefHandler != NULL);
+ 
++  const bool inElDeclBackup = parser->m_dtd->in_eldecl;
++  const size_t scaffLevelBackup = parser->m_dtd->scaffLevel;
++
+   beforeHandler(parser);
+   const int status = parser->m_externalEntityRefHandler(
+       parser->m_externalEntityRefHandlerArg, context, entity->base,
+       entity->systemId, entity->publicId);
+   afterHandler(parser);
+ 
++  if (context == NULL) { // i.e. the DTD is shared across parsers
++    // Did the subparser break shared DTD state?
++    if (parser->m_dtd->in_eldecl != inElDeclBackup
++        || parser->m_dtd->scaffLevel != scaffLevelBackup) {
++      // Restore previous state
++      parser->m_dtd->in_eldecl = inElDeclBackup;
++      parser->m_dtd->scaffLevel = scaffLevelBackup;
++      return XML_STATUS_ERROR;
++    }
++  }
++
+   return status;
+ }
+ 

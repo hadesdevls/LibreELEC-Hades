@@ -1,0 +1,41 @@
+From a1326ac5ada1190d027da60ec071c53ac2d807c3 Mon Sep 17 00:00:00 2001
+From: Ryan VanderMeulen <rvandermeulen@mozilla.com>
+Date: Tue, 1 Dec 2026 22:53:55 -0500
+Subject: [PATCH] lib: Avoid Clang `-Warray-bounds` for 32-bit builds with
+ 2-byte `XML_Char`
+
+With a 32-bit `size_t` and a 2-byte `XML_Char`, no array can exceed
+`INT_MAX` elements, so the chunking loops in `callDefaultHandler` and
+`reportCharacterData` can never run, yet Clang diagnoses their
+`s += INT_MAX`. Guard both loops with a compile-time constant that is
+false exactly in that case.
+
+(cherry picked from commit a1326ac5ada1190d027da60ec071c53ac2d807c3)
+---
+ lib/xmlparse.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index 67c4cb1..ab07559 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -8198,7 +8198,8 @@ static void
+ callDefaultHandler(XML_Parser parser, const XML_Char *s, size_t len) {
+   assert(parser->m_defaultHandler != NULL);
+   beforeHandler(parser);
+-  while (parser->m_defaultHandler && len > INT_MAX) {
++  while (parser->m_defaultHandler && len > INT_MAX
++         && (SIZE_MAX / sizeof(XML_Char) > INT_MAX)) {
+     parser->m_defaultHandler(parser->m_handlerArg, s, INT_MAX);
+     s += INT_MAX;
+     len -= INT_MAX;
+@@ -8261,7 +8262,8 @@ static void
+ reportCharacterData(XML_Parser parser, const XML_Char *s, size_t len) {
+   assert(parser->m_characterDataHandler != NULL);
+   beforeHandler(parser);
+-  while (parser->m_characterDataHandler && len > INT_MAX) {
++  while (parser->m_characterDataHandler && len > INT_MAX
++         && (SIZE_MAX / sizeof(XML_Char) > INT_MAX)) {
+     parser->m_characterDataHandler(parser->m_handlerArg, s, INT_MAX);
+     s += INT_MAX;
+     len -= INT_MAX;

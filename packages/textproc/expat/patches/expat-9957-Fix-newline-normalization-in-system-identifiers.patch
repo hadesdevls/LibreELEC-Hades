@@ -1,0 +1,97 @@
+From 3352ed9c0775dfe5bbb910f145297e1a64d5185d Mon Sep 17 00:00:00 2001
+From: JulioIglesia15 <julioiglesia1506@gmail.com>
+Date: Sat, 12 Dec 2026 06:04:28 -0500
+Subject: [PATCH] Fix newline normalization in system identifiers
+
+Co-authored-by: Sebastian Pipping <sebastian@pipping.org>
+
+(cherry picked from commit 3352ed9c0775dfe5bbb910f145297e1a64d5185d)
+---
+ lib/xmlparse.c | 38 +++++++++++++++++++++++++++++++-------
+ 1 file changed, 31 insertions(+), 7 deletions(-)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index 3983933..4c29655 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -575,6 +575,7 @@ static const XML_Char *getContext(XML_Parser parser);
+ static XML_Bool setContext(XML_Parser parser, const XML_Char *context);
+ 
+ static void normalizePublicId(XML_Char *s);
++static void normalizeSystemId(XML_Char *s);
+ 
+ static DTD *dtdCreate(XML_Parser parser);
+ /* do not call if m_parentParser != NULL */
+@@ -6434,11 +6435,13 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
+ #endif /* XML_DTD */
+       dtd->hasParamEntityRefs = XML_TRUE;
+       if (parser->m_startDoctypeDeclHandler) {
+-        parser->m_doctypeSysid = poolStoreString(&parser->m_tempPool, enc,
+-                                                 s + enc->minBytesPerChar,
+-                                                 next - enc->minBytesPerChar);
+-        if (parser->m_doctypeSysid == NULL)
++        XML_Char *const systemId = poolStoreString(&parser->m_tempPool, enc,
++                                                   s + enc->minBytesPerChar,
++                                                   next - enc->minBytesPerChar);
++        if (systemId == NULL)
+           return XML_ERROR_NO_MEMORY;
++        normalizeSystemId(systemId);
++        parser->m_doctypeSysid = systemId;
+         poolFinish(&parser->m_tempPool);
+         handleDefault = XML_FALSE;
+       }
+@@ -6473,11 +6476,13 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
+       EXPAT_FALLTHROUGH;
+     case XML_ROLE_ENTITY_SYSTEM_ID:
+       if (dtd->keepProcessing && parser->m_declEntity) {
+-        parser->m_declEntity->systemId
++        XML_Char *const systemId
+             = poolStoreString(&dtd->pool, enc, s + enc->minBytesPerChar,
+                               next - enc->minBytesPerChar);
+-        if (! parser->m_declEntity->systemId)
++        if (! systemId)
+           return XML_ERROR_NO_MEMORY;
++        normalizeSystemId(systemId);
++        parser->m_declEntity->systemId = systemId;
+         parser->m_declEntity->base = parser->m_curBase;
+         poolFinish(&dtd->pool);
+         /* Don't suppress the default handler if we fell through from
+@@ -6646,11 +6651,12 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
+       break;
+     case XML_ROLE_NOTATION_SYSTEM_ID:
+       if (parser->m_declNotationName && parser->m_notationDeclHandler) {
+-        const XML_Char *systemId = poolStoreString(&parser->m_tempPool, enc,
++        XML_Char *const systemId = poolStoreString(&parser->m_tempPool, enc,
+                                                    s + enc->minBytesPerChar,
+                                                    next - enc->minBytesPerChar);
+         if (! systemId)
+           return XML_ERROR_NO_MEMORY;
++        normalizeSystemId(systemId);
+         *eventEndPP = s;
+         beforeHandler(parser);
+         parser->m_notationDeclHandler(
+@@ -8841,6 +8847,24 @@ normalizePublicId(XML_Char *publicId) {
+   *p = XML_T('\0');
+ }
+ 
++// This function normalizes all forms of newlines to Unix line feeds
++// to comply with section 2.11 End-of-Line Handling of XML 1.0 Fifth Edition.
++// The string is modified in-place.
++static void
++normalizeSystemId(XML_Char *systemId) {
++  XML_Char *dest = systemId;
++  for (XML_Char *src = systemId; *src; src++) {
++    if (*src == 0xD) {
++      *dest++ = 0xA;
++      if (src[1] == 0xA)
++        src++;
++    } else {
++      *dest++ = *src;
++    }
++  }
++  *dest = XML_T('\0');
++}
++
+ static DTD *
+ dtdCreate(XML_Parser parser) {
+   DTD *p = MALLOC(parser, sizeof(DTD));

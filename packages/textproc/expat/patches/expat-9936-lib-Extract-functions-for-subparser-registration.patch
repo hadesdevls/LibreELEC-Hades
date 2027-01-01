@@ -1,0 +1,66 @@
+From db1c5f161b0ba423940ac1fd921d7a51be1c8d3f Mon Sep 17 00:00:00 2001
+From: Sebastian Pipping <sebastian@pipping.org>
+Date: Fri, 11 Dec 2026 16:31:18 +0100
+Subject: [PATCH] lib: Extract functions for subparser registration
+
+
+(cherry picked from commit db1c5f161b0ba423940ac1fd921d7a51be1c8d3f)
+---
+ lib/xmlparse.c | 29 +++++++++++++++++++++++------
+ 1 file changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index 2bed80d..5e1990b 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -1314,6 +1314,25 @@ startParsing(XML_Parser parser) {
+   return XML_TRUE;
+ }
+ 
++static void
++registerSubParserTo(XML_Parser parentParser, XML_Parser subParser) {
++  assert(parentParser != NULL);
++  assert(subParser != NULL);
++  assert(subParser->m_parentParser == parentParser);
++  UNUSED_P(subParser);
++  parentParser->m_subParserCount++;
++}
++
++static void
++unregisterSubParserFrom(XML_Parser parentParser, XML_Parser subParser) {
++  assert(parentParser != NULL);
++  assert(subParser != NULL);
++  assert(subParser->m_parentParser == parentParser);
++  UNUSED_P(subParser);
++  assert(parentParser->m_subParserCount > 0);
++  parentParser->m_subParserCount--;
++}
++
+ XML_Parser XMLCALL
+ XML_ParserCreate_MM(const XML_Char *encodingName,
+                     const XML_Memory_Handling_Suite *memsuite,
+@@ -1474,11 +1493,10 @@ parserCreate(const XML_Char *encodingName,
+   poolInit(&parser->m_temp2Pool, parser);
+   parserInit(parser, encodingName, /*isReset=*/false);
+ 
+-  // Register as a subparser with the parent
+-  // NOTE: This needs to be done before any clean-up code that is calling
+-  //       `XML_ParserFree`.
++  // NOTE: Registering as a subparser with the parent needs to be done
++  //       before any clean-up code that is calling `XML_ParserFree`.
+   if (parentParser)
+-    parentParser->m_subParserCount++;
++    registerSubParserTo(parentParser, parser);
+ 
+   if (encodingName && ! parser->m_protocolEncodingName) {
+     if (dtd) {
+@@ -1996,8 +2014,7 @@ XML_ParserFree(XML_Parser parser) {
+ 
+   // Unregister from the parent
+   if (parser->m_parentParser) {
+-    assert(parser->m_parentParser->m_subParserCount > 0);
+-    parser->m_parentParser->m_subParserCount--;
++    unregisterSubParserFrom(parser->m_parentParser, parser);
+   }
+ 
+   FREE(parser, parser);
