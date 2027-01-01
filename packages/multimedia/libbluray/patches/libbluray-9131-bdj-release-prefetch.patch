@@ -1,0 +1,115 @@
+From 29dac86556770644a37300bca8cb1507e4d30834 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:12:23 +0000
+Subject: [PATCH 9131/9131] bdj: Close unstarted playlists before passing
+ ownership
+
+A player that prefetched without starting never reached the normal
+stop path. Opening its replacement flushed the previous item and
+chapter to the new listener, even when both players used the same
+playlist. Close that pending selection before releasing the player.
+
+Keep a failed acquisition from stopping another player. A concurrent
+source change must not reopen a released playlist.
+---
+ .../media/content/playlist/Handler.java       | 43 ++++++++++++++++---
+ 1 file changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+index eb3090db4394efc965fdc9b5a0e59dad7ebfa31d..a6a00573e4849ff56c875162a537c267dce7233f 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+@@ -111,7 +111,7 @@ public class Handler extends BDHandler {
+ 
+             baseMediaTime = 0;
+             if (state == Prefetched)
+-                doPrefetch();
++                preparePlaylist(false);
+         }
+     }
+ 
+@@ -134,8 +134,25 @@ public class Handler extends BDHandler {
+         return DURATION_UNKNOWN;
+     }
+ 
++    private enum Selection { RELEASED, HELD, WAITING_FOR_START }
++    private final Object selectionLock = new Object();
++    private Selection selection = Selection.RELEASED;
++
+     protected ControllerErrorEvent doPrefetch() {
+         synchronized (this) {
++            return preparePlaylist(true);
++        }
++    }
++
++    // Resource acquisition runs on the command queue. A source change
++    // can also ask for a new playlist from the application's own thread.
++    // It must not reopen a player that has just given up the resource.
++    private ControllerErrorEvent preparePlaylist(boolean acquired) {
++        synchronized (selectionLock) {
++            if (acquired)
++                selection = Selection.HELD;
++            else if (selection == Selection.RELEASED)
++                return null;
+             try {
+                 int stream;
+                 stream = sourceLocator.getPrimaryAudioStreamNumber();
+@@ -168,6 +185,7 @@ public class Handler extends BDHandler {
+                 if (!Libbluray.selectPlaylist(plId, piId, mark, time)) {
+                     return new ConnectionErrorEvent(this);
+                 }
++                selection = Selection.WAITING_FOR_START;
+ 
+                 /* Hades: the angle selected before (setStartAngle()) */
+                 if (startAngle > 0) {
+@@ -199,7 +217,10 @@ public class Handler extends BDHandler {
+             }
+ 
+             try {
+-                Libbluray.selectRate(rate, true);
++                synchronized (selectionLock) {
++                    Libbluray.selectRate(rate, true);
++                    selection = Selection.HELD;
++                }
+             } catch (Exception e) {
+                 return new ConnectionErrorEvent(this);
+             }
+@@ -213,7 +234,10 @@ public class Handler extends BDHandler {
+         navigation.reset();
+         Libbluray.selectRate(0.0f, false);
+         if (!eof) {
+-            Libbluray.stopPlaylist();
++            synchronized (selectionLock) {
++                Libbluray.stopPlaylist();
++                selection = Selection.HELD;
++            }
+         }
+         return super.doStop(eof);
+     }
+@@ -527,7 +551,7 @@ public class Handler extends BDHandler {
+ 
+             baseMediaTime = 0;
+             if (state == Prefetched)
+-                doPrefetch();
++                preparePlaylist(false);
+         }
+     }
+ 
+@@ -540,7 +564,16 @@ public class Handler extends BDHandler {
+     }
+ 
+     protected ControllerErrorEvent doDeallocate() {
+-        navigation.reset();
++        synchronized (selectionLock) {
++            navigation.reset();
++            // Stop only a selection that never started. The normal stop
++            // path skips it. Opening the next playlist would otherwise
++            // flush the old item and chapter to the incoming player.
++            boolean pending = selection == Selection.WAITING_FOR_START;
++            selection = Selection.RELEASED;
++            if (pending)
++                Libbluray.stopPlaylist();
++        }
+         return super.doDeallocate();
+     }
+ 

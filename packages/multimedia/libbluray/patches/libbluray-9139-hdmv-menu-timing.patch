@@ -1,0 +1,805 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 07:28:51 +0000
+Subject: [PATCH] hdmv: Open a menu page with the picture that it goes with
+
+The display sets of a menu (IG) that are in the main path were decoded,
+and their page opened, as soon as they had been read. A player reads
+seconds ahead of the picture, so a page came up over what was there
+before, by as much as its buffers hold; and a button that acts by itself
+acted that much earlier, which cut the end of what was playing.
+
+Add menu timing, off by default: what was read waits in the queue of the
+graphics processor, not decoded, and each complete display set has a
+number and the time of its composition. The player asks for the first one
+that waits, and opens it when its picture is there. What is open goes on
+until then and takes the keys. With nothing open, a key opens the page
+that waits: it is given to it when what it does is seen, never to press
+a button that was not on screen. A seek of the player opens what waits;
+a jump of the disc forgets it. The movie object goes on at the end of a
+playlist once its last page was open, or it would leave it before.
+
+bd_hdmv_menu_ended() says that a menu closed because its playlist had
+been read to the end: the player still shows the pictures before that
+end, and can keep the menu until then, or until the next round of a menu
+that is repeated draws its own.
+
+Pop-up menus, which come in a sub-path that is read whole when the
+playlist starts, do not change. The host of the BD-J titles has the four
+calls too, for the HDMV titles of a disc that has both.
+---
+ src/libbluray/bluray.c                       | 223 ++++++++++++++++++-
+ src/libbluray/bluray.h                       |  41 ++++
+ src/libbluray/decoders/graphics_controller.c | 100 +++++++++
+ src/libbluray/decoders/graphics_controller.h |  22 ++
+ src/libbluray/decoders/graphics_processor.c  |  63 +++++-
+ src/libbluray/decoders/graphics_processor.h  |  27 +++
+ src/libbluray/remote/bdr_client.c            |  34 +++
+ src/libbluray/remote/bdr_client.h            |   5 +
+ src/libbluray/remote/bdr_protocol.h          |   7 +-
+ src/libbluray/remote/bdr_server.c            |  14 ++
+ 10 files changed, 523 insertions(+), 13 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 9de1a31..f88e22d 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -213,6 +213,14 @@ struct bluray {
+     uint8_t         hdmv_suspended;
+     uint8_t         hdmv_num_invalid_pl;
+ 
++    /* HDMV menu timing (bd_hdmv_set_menu_timing()): the pages of the IG stream of the main path wait
++     * for the player to say that their picture is there */
++    uint8_t         menu_timing;
++    uint8_t         menu_end_waits;  /* the playlist was read to its end, with pages waiting */
++    uint8_t         at_playlist_end; /* the movie object goes on because the playlist was read to its end */
++    uint8_t         menu_was_open;   /* the last playlist was read to its end with its menu open */
++    uint32_t        menu_upto;       /* the last page that the player asked for */
++
+     /* BD-J */
+     BDJAVA         *bdjava;
+     BDJ_CONFIG      bdj_config;
+@@ -1394,6 +1402,7 @@ static int _run_gc(BLURAY *bd, gc_ctrl_e msg, uint32_t param)
+         if (cmds.num_nav_cmds > 0) {
+             hdmv_vm_set_object(bd->hdmv_vm, cmds.num_nav_cmds, cmds.nav_cmds);
+             bd->hdmv_suspended = !hdmv_vm_running(bd->hdmv_vm);
++            bd->at_playlist_end = 0;
+         }
+ 
+         if (cmds.status != bd->gc_status) {
+@@ -1421,6 +1430,61 @@ static int _run_gc(BLURAY *bd, gc_ctrl_e msg, uint32_t param)
+     return result;
+ }
+ 
++/*
++ * HDMV menu timing
++ */
++
++#define MAX_WAITING_PAGES 32
++
++static int _menu_page_waits(BLURAY *bd)
++{
++    return bd->menu_timing && gc_waiting_page(bd->graphics_controller, bd->menu_upto, NULL, NULL) > 0;
++}
++
++/* open the pages that wait, up to the last one that the player asked for */
++static void _open_menu_pages(BLURAY *bd)
++{
++    while (gc_next_page(bd->graphics_controller, bd->menu_upto) > 0) {
++        _run_gc(bd, GC_CTRL_INIT_MENU, 0);
++        bd->menu_was_open = 0;
++        if (!bd->hdmv_suspended) {
++            /* the page has a button that acts by itself: its commands come first. What else was asked
++             * for is opened once they have run, if they do not leave the playlist */
++            break;
++        }
++    }
++}
++
++/* the disc leaves for another place: the pages that were read after the picture that is shown are
++ * of what will not be shown */
++static void _drop_menu_pages(BLURAY *bd)
++{
++    if (bd->menu_timing) {
++        gc_drop_pages(bd->graphics_controller);
++    }
++}
++
++static void _open_all_menu_pages(BLURAY *bd)
++{
++    uint32_t seq;
++
++    if (!bd->menu_timing) {
++        return;
++    }
++    while (gc_waiting_page(bd->graphics_controller, bd->menu_upto, &seq, NULL) > 0) {
++        bd->menu_upto = seq;
++    }
++    _open_menu_pages(bd);
++}
++
++static void _read_menu_block(BLURAY *bd, uint16_t pid, uint8_t *block)
++{
++    if (gc_read_menu_ts(bd->graphics_controller, pid, block, 1) > MAX_WAITING_PAGES) {
++        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "more than %d menu pages wait for their picture\n", MAX_WAITING_PAGES);
++        _open_all_menu_pages(bd);
++    }
++}
++
+ /*
+  * disc info
+  */
+@@ -2644,6 +2708,16 @@ static int64_t _seek_internal(BLURAY *bd,
+     int64_t result;
+     int positioned;
+ 
++    /* what was read before the seek is not shown any more: a menu that was read there opens now, as
++     * without menu timing, and the rest of a page that was not read whole is not mixed with what
++     * comes next */
++    if (bd->menu_timing) {
++        _open_all_menu_pages(bd);
++        gc_drop_pages(bd->graphics_controller);
++        bd->menu_end_waits = 0;
++    }
++    bd->at_playlist_end = 0;
++
+     result = _seek_stream(bd, &bd->st0, clip, clip_pkt, &positioned);
+     if (result >= 0) {
+         uint32_t media_time;
+@@ -3131,7 +3205,9 @@ static int _bd_read(BLURAY *bd, unsigned char *buf, int len, int announce)
+                 int r = _read_block(bd, st, bd->int_buf);
+                 if (r > 0) {
+ 
+-                    if (st->ig_pid > 0) {
++                    if (st->ig_pid > 0 && bd->menu_timing) {
++                        _read_menu_block(bd, st->ig_pid, bd->int_buf);
++                    } else if (st->ig_pid > 0) {
+                         if (gc_decode_ts(bd->graphics_controller, st->ig_pid, bd->int_buf, 1, -1) > 0) {
+                             /* initialize menus */
+                             _run_gc(bd, GC_CTRL_INIT_MENU, 0);
+@@ -3462,6 +3538,13 @@ static void _close_playlist(BLURAY *bd)
+      * presentation timing) and forget the presented position */
+     _bdj_pt_reset(bd);
+ 
++    /* (read to its end, a menu can still be on screen for a while: _menu_key()) */
++    if (bd->gc_status & GC_STATUS_MENU_OPEN) {
++        bd->menu_was_open = bd->at_playlist_end;
++    }
++    bd->at_playlist_end = 0;
++    bd->menu_end_waits = 0;
++
+     if (bd->graphics_controller) {
+         gc_run(bd->graphics_controller, GC_CTRL_RESET, 0, NULL);
+     }
+@@ -4789,6 +4872,8 @@ static int _play_hdmv(BLURAY *bd, unsigned id_ref)
+ 
+ static int _play_title(BLURAY *bd, unsigned title)
+ {
++    bd->menu_was_open = 0;
++
+     if (!bd->disc_info.titles) {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "_play_title(#%d): No disc index\n", title);
+         return 0;
+@@ -5021,10 +5106,12 @@ static void _process_hdmv_vm_event(BLURAY *bd, HDMV_EVENT *hev)
+             break;
+ 
+         case HDMV_EVENT_PLAY_PI:
++            _drop_menu_pages(bd);
+             bd_seek_playitem(bd, hev->param);
+             break;
+ 
+         case HDMV_EVENT_PLAY_PM:
++            _drop_menu_pages(bd);
+             bd_seek_mark(bd, hev->param);
+             break;
+ 
+@@ -5092,6 +5179,17 @@ static int _run_hdmv(BLURAY *bd)
+     return 0;
+ }
+ 
++static void _end_of_hdmv_playlist(BLURAY *bd)
++{
++    hdmv_vm_resume(bd->hdmv_vm);
++    bd->hdmv_suspended = !hdmv_vm_running(bd->hdmv_vm);
++    bd->at_playlist_end = 1;
++    BD_DEBUG(DBG_BLURAY, "bd_read_ext(): reached end of playlist. hdmv_suspended=%d\n", bd->hdmv_suspended);
++    if (bd->hdmv_suspended && (bd->end_of_playlist & 1)) {
++        bd->end_of_playlist |= 4;
++    }
++}
++
+ static int _read_ext(BLURAY *bd, unsigned char *buf, int len, BD_EVENT *event)
+ {
+     if (_get_event(bd, event)) {
+@@ -5124,9 +5222,32 @@ static int _read_ext(BLURAY *bd, unsigned char *buf, int len, BD_EVENT *event)
+             }
+         }
+ 
++        if (bd->menu_timing) {
++            _open_menu_pages(bd);
++            if (!bd->hdmv_suspended) {
++                /* a page acted by itself: its commands run with the next read */
++                _get_event(bd, event);
++                return 0;
++            }
++        }
++
+         if (bd->gc_status & GC_STATUS_ANIMATE) {
+             _run_gc(bd, GC_CTRL_NOP, 0);
+         }
++
++        if (bd->menu_end_waits) {
++            if (_menu_page_waits(bd)) {
++                /* nothing to read, until the picture of the last pages is shown */
++                _get_event(bd, event);
++                return 0;
++            }
++            bd->menu_end_waits = 0;
++            if (!bd->st0.clip) {
++                _end_of_hdmv_playlist(bd);
++                _get_event(bd, event);
++                return 0;
++            }
++        }
+     }
+ 
+     if (len < 1) {
+@@ -5180,11 +5301,12 @@ static int _read_ext(BLURAY *bd, unsigned char *buf, int len, BD_EVENT *event)
+ 
+         // if no next clip (=end of title), resume HDMV VM
+         if (!bd->st0.clip && bd->title_type == title_hdmv) {
+-            hdmv_vm_resume(bd->hdmv_vm);
+-            bd->hdmv_suspended = !hdmv_vm_running(bd->hdmv_vm);
+-            BD_DEBUG(DBG_BLURAY, "bd_read_ext(): reached end of playlist. hdmv_suspended=%d\n", bd->hdmv_suspended);
+-            if (bd->hdmv_suspended && (bd->end_of_playlist & 1)) {
+-                bd->end_of_playlist |= 4;
++            if (_menu_page_waits(bd)) {
++                /* the movie object goes on once the pages of this playlist were open, or it would
++                 * leave it, and them, before they were seen */
++                bd->menu_end_waits = 1;
++            } else {
++                _end_of_hdmv_playlist(bd);
+             }
+         }
+     }
+@@ -5234,6 +5356,68 @@ void bd_set_scr(BLURAY *bd, int64_t pts)
+     bd_mutex_unlock(&bd->mutex);
+ }
+ 
++int bd_hdmv_set_menu_timing(BLURAY *bd, int enable)
++{
++    BDR_FORWARD(bd, bdr_hdmv_set_menu_timing(bd->remote, enable));
++    if (!bd) {
++        return -1;
++    }
++    bd_mutex_lock(&bd->mutex);
++    if (!enable) {
++        _open_all_menu_pages(bd);
++    }
++    bd->menu_timing = !!enable;
++    bd_mutex_unlock(&bd->mutex);
++    return 0;
++}
++
++int bd_hdmv_waiting_page(BLURAY *bd, uint32_t after, uint32_t *seq, int64_t *pts)
++{
++    unsigned waiting = 0;
++
++    BDR_FORWARD(bd, bdr_hdmv_waiting_page(bd->remote, after, seq, pts));
++    if (!bd) {
++        return 0;
++    }
++    bd_mutex_lock(&bd->mutex);
++    if (bd->menu_timing) {
++        waiting = gc_waiting_page(bd->graphics_controller, after, seq, pts);
++    }
++    bd_mutex_unlock(&bd->mutex);
++    return waiting > 0;
++}
++
++void bd_hdmv_open_page(BLURAY *bd, uint32_t seq)
++{
++    BDR_FORWARD_VOID(bd, bdr_hdmv_open_page(bd->remote, seq));
++    if (!bd) {
++        return;
++    }
++    bd_mutex_lock(&bd->mutex);
++    if (bd->menu_timing && (int32_t)(seq - bd->menu_upto) > 0) {
++        bd->menu_upto = seq;
++        /* (one that acts by itself waits for its commands to have run: _read_ext()) */
++        if (bd->title_type == title_hdmv && bd->hdmv_suspended) {
++            _open_menu_pages(bd);
++        }
++    }
++    bd_mutex_unlock(&bd->mutex);
++}
++
++int bd_hdmv_menu_ended(BLURAY *bd)
++{
++    int ended;
++
++    BDR_FORWARD(bd, bdr_hdmv_menu_ended(bd->remote));
++    if (!bd) {
++        return 0;
++    }
++    bd_mutex_lock(&bd->mutex);
++    ended = bd->menu_timing && bd->menu_was_open;
++    bd_mutex_unlock(&bd->mutex);
++    return ended;
++}
++
+ void bd_bdj_set_presentation_timing(BLURAY *bd, int enable)
+ {
+     BDR_FORWARD_VOID(bd, bdr_bdj_set_presentation_timing(bd->remote, enable));
+@@ -5375,6 +5559,9 @@ int bd_mouse_select(BLURAY *bd, int64_t pts, uint16_t x, uint16_t y)
+     _set_scr(bd, pts);
+ 
+     if (bd->title_type == title_hdmv) {
++        if (!(bd->gc_status & GC_STATUS_MENU_OPEN)) {
++            _open_all_menu_pages(bd);
++        }
+         result = _run_gc(bd, GC_CTRL_MOUSE_MOVE, param);
+     } else if (bd->title_type == title_bdj) {
+         result = _bdj_event(bd, BDJ_EVENT_MOUSE, param);
+@@ -5432,6 +5619,28 @@ static int _get_key_uo_index(BLURAY *bd, uint32_t key_id, bd_uo_mask_index_e *uo
+ /* HDMV: key is triggered when pressed down */
+ #define BD_KEY_TYPED(k)  (!((k) & (BD_VK_KEY_TYPED | BD_VK_KEY_RELEASED)))
+ 
++/* A key of the menu. One that comes with no menu open, while a page waits for its picture, opens the
++ * page: it is not kept for later, nor given to a menu that was not seen. It goes on to the page when
++ * what it does is seen (it moves to a button), or when the button that it presses is the one that was
++ * shown: a menu whose playlist is repeated, on screen while its next round was read already. */
++static int _menu_key(BLURAY *bd, uint32_t key)
++{
++    if (key != BD_VK_POPUP && !(bd->gc_status & GC_STATUS_MENU_OPEN) && _menu_page_waits(bd)) {
++        const int      was_open = bd->menu_was_open;
++        const uint32_t page     = bd_psr_read(bd->regs, PSR_MENU_PAGE_ID);
++        const uint32_t button   = bd_psr_read(bd->regs, PSR_SELECTED_BUTTON_ID);
++
++        _open_all_menu_pages(bd);
++        if (!bd->hdmv_suspended ||
++            (key != BD_VK_UP && key != BD_VK_DOWN && key != BD_VK_LEFT && key != BD_VK_RIGHT &&
++             (!was_open || page != bd_psr_read(bd->regs, PSR_MENU_PAGE_ID) ||
++              button != bd_psr_read(bd->regs, PSR_SELECTED_BUTTON_ID)))) {
++            return 0;
++        }
++    }
++    return _run_gc(bd, GC_CTRL_VK_KEY, key);
++}
++
+ int bd_user_input(BLURAY *bd, int64_t pts, uint32_t key)
+ {
+     BDR_FORWARD(bd, bdr_user_input(bd->remote, pts, key));
+@@ -5459,7 +5668,7 @@ int bd_user_input(BLURAY *bd, int64_t pts, uint32_t key)
+                 BD_DEBUG(DBG_BLURAY | DBG_CRIT, "bd_user_input(%" PRIu32 ") UO %d restricted\n", key, uo_mask_idx);
+                 result = 0;
+             } else {
+-                result = _run_gc(bd, GC_CTRL_VK_KEY, BD_VK_KEY(key));
++                result = _menu_key(bd, BD_VK_KEY(key));
+             }
+         } else {
+             result = 0;
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index bbb4393..29ac95c 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -1256,6 +1256,47 @@ BD_PUBLIC void     bd_bdj_release(BLURAY *bd, uint32_t seq);
+  */
+ BD_PUBLIC void     bd_bdj_release_all(BLURAY *bd);
+ 
++/*
++ * (LibreELEC Hades) HDMV menu timing
++ *
++ * The pages of a menu (IG) that are in the main path are read ahead of the picture that they go with,
++ * and a page opened as soon as it had been read, by as much as the player's buffers hold: seconds. With
++ * menu timing, a page that was read waits, and what is open stays open, until the player says that its
++ * picture is there; a button that acts by itself acts then. The movie object goes on at the end of a
++ * playlist once the last page of it was open. A key opens a page that waits, and so does a seek of the
++ * player. The menus that are not in the main path (pop-up) are not concerned, nor is BD-J.
++ */
++#define BD_HDMV_MENU_TIMING 1
++
++/**
++ *  Enable or disable HDMV menu timing (default: disabled). Disabling opens the pages that wait.
++ *
++ * @return 0, or -1 on error
++ */
++BD_PUBLIC int      bd_hdmv_set_menu_timing(BLURAY *bd, int enable);
++
++/**
++ *  The first page that waits with a number after 'after' (they are numbered from 1 as they are read)
++ *
++ * @param seq  its number
++ * @param pts  its presentation time in the clip that was read, 1/90000 s; 0, not known
++ * @return 1, or 0 when there is none
++ */
++BD_PUBLIC int      bd_hdmv_waiting_page(BLURAY *bd, uint32_t after, uint32_t *seq, int64_t *pts);
++
++/**
++ *  Open the pages that wait, up to and including seq
++ */
++BD_PUBLIC void     bd_hdmv_open_page(BLURAY *bd, uint32_t seq);
++
++/**
++ *  The menu closed because its playlist was read to its end, and no page was open since
++ *
++ *  The player still shows the pictures before that end: the menu can stay on screen for as long as they
++ *  last, or until the next page is drawn (a menu whose playlist is repeated).
++ */
++BD_PUBLIC int      bd_hdmv_menu_ended(BLURAY *bd);
++
+ /**
+  *
+  *  Set current playback rate.
+diff --git a/src/libbluray/decoders/graphics_controller.c b/src/libbluray/decoders/graphics_controller.c
+index efde8f5..2a775dc 100644
+--- a/src/libbluray/decoders/graphics_controller.c
++++ b/src/libbluray/decoders/graphics_controller.c
+@@ -115,6 +115,9 @@ struct graphics_controller_s {
+     TEXTST_RENDER  *textst_render;
+     int             next_dialog_idx;
+     int             textst_user_style;
++
++    /* the number of the last menu page that was read whole (gc_read_menu_ts()) */
++    uint32_t        last_page;
+ };
+ 
+ /*
+@@ -953,6 +956,103 @@ int gc_decode_ts(GRAPHICS_CONTROLLER *gc, uint16_t pid, uint8_t *block, unsigned
+  * TextST rendering
+  */
+ 
++/*
++ * menu pages that wait for their picture
++ */
++
++/* the numbers go round: a after b */
++static int _is_after(uint32_t a, uint32_t b)
++{
++    return (int32_t)(a - b) > 0;
++}
++
++unsigned gc_read_menu_ts(GRAPHICS_CONTROLLER *gc, uint16_t pid, uint8_t *block, unsigned num_blocks)
++{
++    unsigned before, waiting = 0;
++
++    if (!gc || !IS_HDMV_PID_IG(pid)) {
++        return 0;
++    }
++
++    bd_mutex_lock(&gc->mutex);
++
++    if (!gc->igp) {
++        gc->igp = graphics_processor_init();
++    }
++    if (gc->igp) {
++        before  = graphics_processor_waiting(gc->igp, 0, NULL);
++        waiting = graphics_processor_read_ts(gc->igp, pid, block, num_blocks);
++        if (waiting > before) {
++            gc->last_page += waiting - before;
++        }
++    }
++
++    bd_mutex_unlock(&gc->mutex);
++
++    return waiting;
++}
++
++unsigned gc_waiting_page(GRAPHICS_CONTROLLER *gc, uint32_t after, uint32_t *seq, int64_t *pts)
++{
++    unsigned waiting, idx;
++
++    if (!gc) {
++        return 0;
++    }
++
++    bd_mutex_lock(&gc->mutex);
++
++    waiting = graphics_processor_waiting(gc->igp, 0, NULL);
++    /* (the last one that waits has the number of the last one read) */
++    for (idx = 0; idx < waiting; idx++) {
++        uint32_t number = gc->last_page - (waiting - 1 - idx);
++        if (_is_after(number, after)) {
++            if (seq) {
++                *seq = number;
++            }
++            if (pts) {
++                *pts = 0;
++                graphics_processor_waiting(gc->igp, idx, pts);
++            }
++            break;
++        }
++    }
++
++    bd_mutex_unlock(&gc->mutex);
++
++    return waiting - idx;
++}
++
++int gc_next_page(GRAPHICS_CONTROLLER *gc, uint32_t upto)
++{
++    unsigned waiting;
++    int      result = 0;
++
++    if (!gc) {
++        return 0;
++    }
++
++    bd_mutex_lock(&gc->mutex);
++
++    waiting = graphics_processor_waiting(gc->igp, 0, NULL);
++    if (waiting && !_is_after(gc->last_page - (waiting - 1), upto)) {
++        result = graphics_processor_decode_next(gc->igp, &gc->igs);
++    }
++
++    bd_mutex_unlock(&gc->mutex);
++
++    return result;
++}
++
++void gc_drop_pages(GRAPHICS_CONTROLLER *gc)
++{
++    if (gc) {
++        bd_mutex_lock(&gc->mutex);
++        graphics_processor_free(&gc->igp);
++        bd_mutex_unlock(&gc->mutex);
++    }
++}
++
+ static int _textst_style_select(GRAPHICS_CONTROLLER *p, int user_style_idx)
+ {
+     p->textst_user_style = user_style_idx;
+diff --git a/src/libbluray/decoders/graphics_controller.h b/src/libbluray/decoders/graphics_controller.h
+index e356f04..e8e9759 100644
+--- a/src/libbluray/decoders/graphics_controller.h
++++ b/src/libbluray/decoders/graphics_controller.h
+@@ -118,6 +118,28 @@ BD_PRIVATE int                  gc_decode_ts(GRAPHICS_CONTROLLER *p,
+                                              uint8_t *block, unsigned num_blocks,
+                                              int64_t stc);
+ 
++/*
++ * The pages of a menu, read ahead of the picture that they go with. They wait, numbered from 1 as
++ * they are read, and what is open stays as it is, until the player says that the picture is there.
++ */
++
++/* Take in data of the IG stream of the main path. @return the number of pages that wait */
++BD_PRIVATE unsigned             gc_read_menu_ts(GRAPHICS_CONTROLLER *p,
++                                                uint16_t pid,
++                                                uint8_t *block, unsigned num_blocks);
++
++/* The first page that waits with a number after 'after': its number and its presentation time in
++ * the clip (90 kHz). @return the number of pages that wait after it, and it; 0, none */
++BD_PRIVATE unsigned             gc_waiting_page(GRAPHICS_CONTROLLER *p, uint32_t after,
++                                                uint32_t *seq, int64_t *pts);
++
++/* Decode the first page that waits, if its number is not after 'upto'. @return 1 when it is there,
++ * for GC_CTRL_INIT_MENU */
++BD_PRIVATE int                  gc_next_page(GRAPHICS_CONTROLLER *p, uint32_t upto);
++
++/* Forget the pages that wait, and what was read of the next one */
++BD_PRIVATE void                 gc_drop_pages(GRAPHICS_CONTROLLER *p);
++
+ /*
+  * run graphics controller
+  */
+diff --git a/src/libbluray/decoders/graphics_processor.c b/src/libbluray/decoders/graphics_processor.c
+index 7fd1eeb..47dd3d8 100644
+--- a/src/libbluray/decoders/graphics_processor.c
++++ b/src/libbluray/decoders/graphics_processor.c
+@@ -620,13 +620,9 @@ void graphics_processor_free(GRAPHICS_PROCESSOR **p)
+     }
+ }
+ 
+-int graphics_processor_decode_ts(GRAPHICS_PROCESSOR *p,
+-                                 PG_DISPLAY_SET **s,
+-                                 uint16_t pid, uint8_t *unit, unsigned num_units,
+-                                 int64_t stc)
++static int _queue_ts(GRAPHICS_PROCESSOR *p, uint16_t pid, uint8_t *unit, unsigned num_units)
+ {
+     unsigned ii;
+-    int result = 0;
+ 
+     if (pid != p->pid) {
+         m2ts_demux_free(&p->demux);
+@@ -645,9 +641,66 @@ int graphics_processor_decode_ts(GRAPHICS_PROCESSOR *p,
+         unit += 6144;
+     }
+ 
++    return 1;
++}
++
++int graphics_processor_decode_ts(GRAPHICS_PROCESSOR *p,
++                                 PG_DISPLAY_SET **s,
++                                 uint16_t pid, uint8_t *unit, unsigned num_units,
++                                 int64_t stc)
++{
++    int result = 0;
++
++    if (!_queue_ts(p, pid, unit, num_units)) {
++        return 0;
++    }
++
+     if (p->queue) {
+         result = graphics_processor_decode_pes(s, &p->queue, stc);
+     }
+ 
+     return result;
+ }
++
++unsigned graphics_processor_waiting(GRAPHICS_PROCESSOR *p, unsigned idx, int64_t *pts)
++{
++    PES_BUFFER *seg;
++    int64_t     composition_pts = 0;
++    unsigned    composition = 0, num = 0;
++
++    if (!p) {
++        return 0;
++    }
++
++    /* the segments up to one that is not whole yet, as they will be decoded */
++    for (seg = p->queue; seg && _join_segment_fragments(seg); seg = seg->next) {
++        if (seg->len <= 2) {
++            continue;
++        }
++        if (seg->buf[0] == PGS_IG_COMPOSITION) {
++            composition     = 1;
++            composition_pts = seg->pts;
++        } else if (seg->buf[0] == PGS_END_OF_DISPLAY && composition) {
++            composition = 0;
++            if (num == idx && pts) {
++                *pts = composition_pts;
++            }
++            num++;
++        }
++    }
++
++    return num;
++}
++
++unsigned graphics_processor_read_ts(GRAPHICS_PROCESSOR *p, uint16_t pid, uint8_t *unit, unsigned num_units)
++{
++    if (!_queue_ts(p, pid, unit, num_units)) {
++        return 0;
++    }
++    return graphics_processor_waiting(p, 0, NULL);
++}
++
++int graphics_processor_decode_next(GRAPHICS_PROCESSOR *p, PG_DISPLAY_SET **s)
++{
++    return graphics_processor_decode_pes(s, &p->queue, -1);
++}
+diff --git a/src/libbluray/decoders/graphics_processor.h b/src/libbluray/decoders/graphics_processor.h
+index 643483a..7dff52b 100644
+--- a/src/libbluray/decoders/graphics_processor.h
++++ b/src/libbluray/decoders/graphics_processor.h
+@@ -89,4 +89,31 @@ graphics_processor_decode_ts(GRAPHICS_PROCESSOR *p,
+                              uint16_t pid, uint8_t *unit, unsigned num_units,
+                              int64_t stc);
+ 
++/**
++ *  Take data in without decoding it: the display sets wait in the queue
++ *
++ * @return the number of complete interactive (IG) display sets in the queue
++ */
++BD_PRIVATE unsigned
++graphics_processor_read_ts(GRAPHICS_PROCESSOR *p,
++                           uint16_t pid, uint8_t *unit, unsigned num_units);
++
++/**
++ *  The complete interactive (IG) display sets that wait in the queue
++ *
++ * @param idx  which one, the first is 0
++ * @param pts  its presentation time, from its composition; not changed when there is no such set. Can be NULL.
++ * @return their number
++ */
++BD_PRIVATE unsigned
++graphics_processor_waiting(GRAPHICS_PROCESSOR *p, unsigned idx, int64_t *pts);
++
++/**
++ *  Decode the first display set that waits in the queue
++ *
++ * @return 1 when a display set is complete, 0 when none is
++ */
++BD_PRIVATE int
++graphics_processor_decode_next(GRAPHICS_PROCESSOR *p, PG_DISPLAY_SET **s);
++
+ #endif // _GRAPHICS_PROCESSOR_H_
+diff --git a/src/libbluray/remote/bdr_client.c b/src/libbluray/remote/bdr_client.c
+index 8003cee..7cf288e 100644
+--- a/src/libbluray/remote/bdr_client.c
++++ b/src/libbluray/remote/bdr_client.c
+@@ -2396,3 +2396,37 @@ void bdr_bdj_release_all(BDR_CLIENT *c)
+ {
+     _call0(c, BDR_OP_BDJ_RELEASE_ALL, 0, 0, 0, 0);
+ }
++
++int bdr_hdmv_set_menu_timing(BDR_CLIENT *c, int enable)
++{
++    return _call0(c, BDR_OP_HDMV_SET_MENU_TIMING, enable, 0, 0, -1) < 0 ? -1 : 0;
++}
++
++int bdr_hdmv_waiting_page(BDR_CLIENT *c, uint32_t after, uint32_t *seq, int64_t *pts)
++{
++    BDR_REPLY_MSG rep;
++    int64_t time = 0;
++    uint32_t dlen = 0;
++
++    if (_call(c, BDR_OP_HDMV_WAITING_PAGE, after, 0, 0, NULL, &rep, &time, sizeof(time), &dlen) < 0 ||
++        rep.ret < 0 || rep.ret > (int64_t)UINT32_MAX || dlen != sizeof(time)) {
++        return 0;
++    }
++    if (seq) {
++        *seq = (uint32_t)rep.ret;
++    }
++    if (pts) {
++        *pts = time;
++    }
++    return 1;
++}
++
++void bdr_hdmv_open_page(BDR_CLIENT *c, uint32_t seq)
++{
++    _call0(c, BDR_OP_HDMV_OPEN_PAGE, seq, 0, 0, 0);
++}
++
++int bdr_hdmv_menu_ended(BDR_CLIENT *c)
++{
++    return _call0(c, BDR_OP_HDMV_MENU_ENDED, 0, 0, 0, 0) > 0;
++}
+diff --git a/src/libbluray/remote/bdr_client.h b/src/libbluray/remote/bdr_client.h
+index 2566595..55f65a3 100644
+--- a/src/libbluray/remote/bdr_client.h
++++ b/src/libbluray/remote/bdr_client.h
+@@ -147,4 +147,9 @@ BD_PRIVATE uint32_t bdr_bdj_pending_seq(BDR_CLIENT *c);
+ BD_PRIVATE void     bdr_bdj_release(BDR_CLIENT *c, uint32_t seq);
+ BD_PRIVATE void     bdr_bdj_release_all(BDR_CLIENT *c);
+ 
++BD_PRIVATE int      bdr_hdmv_set_menu_timing(BDR_CLIENT *c, int enable);
++BD_PRIVATE int      bdr_hdmv_waiting_page(BDR_CLIENT *c, uint32_t after, uint32_t *seq, int64_t *pts);
++BD_PRIVATE void     bdr_hdmv_open_page(BDR_CLIENT *c, uint32_t seq);
++BD_PRIVATE int      bdr_hdmv_menu_ended(BDR_CLIENT *c);
++
+ #endif /* BDR_CLIENT_H_ */
+diff --git a/src/libbluray/remote/bdr_protocol.h b/src/libbluray/remote/bdr_protocol.h
+index 1702d60..adf4ed6 100644
+--- a/src/libbluray/remote/bdr_protocol.h
++++ b/src/libbluray/remote/bdr_protocol.h
+@@ -147,7 +147,12 @@ enum {
+     BDR_OP_BDJ_RELEASE,             /* a0 seq */
+     BDR_OP_BDJ_RELEASE_ALL,
+     BDR_OP_SET_SECONDARY_VIDEO_TIME, /* a0 time */
+-    BDR_OP_LAST = BDR_OP_SET_SECONDARY_VIDEO_TIME
++    /* the menus of the HDMV titles of a disc that has BD-J titles too */
++    BDR_OP_HDMV_SET_MENU_TIMING,    /* a0 enable */
++    BDR_OP_HDMV_WAITING_PAGE,       /* a0 after -> its number, -1 none; the data: its time (int64_t) */
++    BDR_OP_HDMV_OPEN_PAGE,          /* a0 seq */
++    BDR_OP_HDMV_MENU_ENDED,
++    BDR_OP_LAST = BDR_OP_HDMV_MENU_ENDED
+ };
+ 
+ typedef struct {
+diff --git a/src/libbluray/remote/bdr_server.c b/src/libbluray/remote/bdr_server.c
+index 665da74..23b6a7e 100644
+--- a/src/libbluray/remote/bdr_server.c
++++ b/src/libbluray/remote/bdr_server.c
+@@ -884,6 +884,20 @@ static void _do_call(BDR_SERVER *s, const SRV_MSG *msg, uint8_t *buf)
+     case BDR_OP_BDJ_RELEASE:       bd_bdj_release(bd, (uint32_t)m.a[0]); break;
+     case BDR_OP_BDJ_RELEASE_ALL:   bd_bdj_release_all(bd); break;
+ #endif
++    case BDR_OP_HDMV_SET_MENU_TIMING: ret = bd_hdmv_set_menu_timing(bd, (int)m.a[0]); break;
++    case BDR_OP_HDMV_WAITING_PAGE: {
++        uint32_t seq = 0;
++        int64_t  pts = 0;
++        ret = -1;
++        if (bd_hdmv_waiting_page(bd, (uint32_t)m.a[0], &seq, &pts)) {
++            ret  = seq;
++            dlen = sizeof(pts);
++            memcpy(buf, &pts, sizeof(pts));
++        }
++        break;
++    }
++    case BDR_OP_HDMV_OPEN_PAGE:    bd_hdmv_open_page(bd, (uint32_t)m.a[0]); break;
++    case BDR_OP_HDMV_MENU_ENDED:   ret = bd_hdmv_menu_ended(bd); break;
+     default:
+         ret = -1;
+         break;

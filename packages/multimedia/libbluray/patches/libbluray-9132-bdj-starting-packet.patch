@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 04:06:46 +0000
+Subject: [PATCH] bdj: reach marks on the first packet of a play item
+
+Opening a playlist or entering an item has not passed the marks at
+its first packet. Keep their order, including a link before the
+first chapter. Report the chapter register to the player without
+synthesizing another Java event for the same mark.
+
+Keep the selection boundary on explicit seeks so that following a
+menu link cannot trigger the same link again.
+---
+ src/libbluray/bluray.c | 62 +++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 52 insertions(+), 10 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 64aaf225bc3c09a55a7fa066cc6fe49bff4f25c8..d21e054302c9502951aafa07b7a83b97a56bc734 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -145,6 +145,8 @@ struct bluray {
+     /* mark tracking */
+     uint64_t       next_mark_pos;
+     int            next_mark;
++    int            opening_mark; /* already announced to BD-J at this play item, or -1 */
++    uint8_t        starting_item; /* scoped to the initial chapter register write */
+     BDJ_MARK_RECEIPT mark_receipt;
+     enum { marks_inactive, marks_direct, marks_active, marks_closing } mark_mode;
+ 
+@@ -186,7 +188,7 @@ struct bluray {
+     unsigned        bdj_pt_head, bdj_pt_count;
+     struct {
+         uint32_t seq;
+-        uint8_t  is_time;   /* 1 = PSR 8 write, 0 = BD-J event, 2 = read position (BDJ_PT_POSITION) */
++        uint8_t  is_time;   /* kind of item (BDJ_PT_*) */
+         uint32_t ev;
+         uint32_t param;
+         uint64_t title_time;
+@@ -383,6 +385,7 @@ static int _queue_event(BLURAY *bd, uint32_t event, uint32_t param)
+ #define BDJ_PT_EVENT    0  /* a BD-J notification */
+ #define BDJ_PT_PSR_TIME 1  /* a PSR 8 write */
+ #define BDJ_PT_POSITION 2  /* the read position: the presented media time, nothing delivered */
++#define BDJ_PT_CHAPTER_ONLY 3 /* update the chapter view without synthesizing a Java mark */
+ 
+ static int  _bdj_pt_active(BLURAY *bd);
+ static void _bdj_pt_push(BLURAY *bd, int is_time, uint32_t ev, uint32_t param, uint64_t title_time);
+@@ -2060,7 +2063,7 @@ static void _bdj_pt_deliver(BLURAY *bd, unsigned idx)
+         }
+         /* the application may read PSR 5/7 as soon as it has the event */
+         _bdj_pt_view_update(bd);
+-        if (bd->bdjava != NULL) {
++        if (bd->bdjava != NULL && bd->bdj_pt_queue[idx].is_time != BDJ_PT_CHAPTER_ONLY) {
+             bdj_process_event(bd->bdjava, bd->bdj_pt_queue[idx].ev, bd->bdj_pt_queue[idx].param);
+         }
+     }
+@@ -2103,7 +2106,7 @@ static void _bdj_pt_push(BLURAY *bd, int is_time, uint32_t ev, uint32_t param, u
+      * Only an item the player has not seen yet (bd_bdj_pending_seq()): one it
+      * has stamped must keep its number, or that stamp would release nothing
+      * and its value would wait for the next one. */
+-    if (is_time != BDJ_PT_EVENT && bd->bdj_pt_count > 0) {
++    if ((is_time == BDJ_PT_POSITION || is_time == BDJ_PT_PSR_TIME) && bd->bdj_pt_count > 0) {
+         idx = (bd->bdj_pt_head + bd->bdj_pt_count - 1) % size;
+         if ((int32_t)(bd->bdj_pt_queue[idx].seq - bd->bdj_pt_seq_seen) > 0 &&
+             (bd->bdj_pt_queue[idx].is_time == BDJ_PT_POSITION ||
+@@ -2136,7 +2139,7 @@ static void _bdj_pt_push(BLURAY *bd, int is_time, uint32_t ev, uint32_t param, u
+     if (is_time == BDJ_PT_EVENT && ev == BDJ_EVENT_PLAYITEM && !bd->bdj_pt_playitem_valid) {
+         bd->bdj_pt_playitem       = param;
+         bd->bdj_pt_playitem_valid = 1;
+-    } else if (is_time == BDJ_PT_EVENT && ev == BDJ_EVENT_CHAPTER && !bd->bdj_pt_chapter_valid && param != 0xffff) {
++    } else if (ev == BDJ_EVENT_CHAPTER && !bd->bdj_pt_chapter_valid && param != 0xffff) {
+         bd->bdj_pt_chapter          = param;
+         bd->bdj_pt_chapter_valid    = 1;
+         bd->bdj_pt_chapter_seed_seq = seq; /* this entry's seq */
+@@ -2483,10 +2486,12 @@ void bd_close(BLURAY *bd)
+  * marks of one group of pictures share one position. A seek lands on such a position: of the
+  * marks there, the ones up to the seek target are passed (index <= last_passed), and the ones
+  * after it are still ahead and are reached with the first read. MARKS_PASSED_AT_POSITION: every
+- * mark at the position is passed (a seek to a byte position, the start of a playlist).
++ * mark at the position is passed (a byte seek). At an item start the reader has not
++ * crossed any mark belonging to the new item, including one exactly at its IN time.
+  */
+ 
+ #define MARKS_PASSED_AT_POSITION INT_MAX
++#define MARKS_AT_ITEM_START      (-2) /* _last_mark_at_time() can return -1 */
+ 
+ static void _find_next_playmark(BLURAY *bd, int last_passed)
+ {
+@@ -2494,8 +2499,17 @@ static void _find_next_playmark(BLURAY *bd, int last_passed)
+ 
+     bd->next_mark = -1;
+     bd->next_mark_pos = (uint64_t)-1;
++    bd->opening_mark = -1;
+     for (ii = 0; ii < bd->title->mark_list.count; ii++) {
+-        uint64_t pos = (uint64_t)bd->title->mark_list.mark[ii].title_pkt * 192L;
++        const NAV_MARK *mark = &bd->title->mark_list.mark[ii];
++        uint64_t pos = (uint64_t)mark->title_pkt * 192;
++        if (pos == bd->s_pos && last_passed == MARKS_AT_ITEM_START) {
++            const NAV_CLIP *clip = bd->st0.clip;
++            if (!clip || mark->clip_ref < clip->ref ||
++                (mark->clip_ref == clip->ref && mark->clip_time < clip->in_time)) {
++                continue;
++            }
++        }
+         if (pos > bd->s_pos || (pos == bd->s_pos && (int)ii > last_passed)) {
+             bd->next_mark = ii;
+             bd->next_mark_pos = pos;
+@@ -2503,7 +2517,9 @@ static void _find_next_playmark(BLURAY *bd, int last_passed)
+         }
+     }
+ 
++    bd->starting_item = last_passed == MARKS_AT_ITEM_START && bd->next_mark_pos == bd->s_pos;
+     _update_chapter_psr(bd);
++    bd->starting_item = 0;
+ }
+ 
+ /* the last mark at or before a title time (45 kHz), -1 when there is none */
+@@ -2536,6 +2552,29 @@ static int _chapter_mark(const NAV_TITLE *title, unsigned chapter)
+     return MARKS_PASSED_AT_POSITION;
+ }
+ 
++/* The Java chapter handler synthesizes an entry mark. Keep the chapter register
++ * and the player's event, but send the mark only once and in playlist order.
++ * Preserve the first entry at prefetch even if another seek precedes any read.
++ * An entry after a link (or another entry) must wait for the actual read. */
++static void _bdj_chapter_changed(BLURAY *bd, uint32_t chapter)
++{
++    if (bd->starting_item && bd->bdjava && bd->title_type == title_bdj &&
++        chapter > 0 && chapter <= bd->title->chap_list.count) {
++        const int entry = _chapter_mark(bd->title, chapter - 1);
++        if (entry >= bd->next_mark && (unsigned)entry < bd->title->mark_list.count &&
++            (uint64_t)bd->title->mark_list.mark[entry].title_pkt * 192 == bd->s_pos) {
++            if (_bdj_pt_active(bd)) {
++                _bdj_pt_push(bd, BDJ_PT_CHAPTER_ONLY, BDJ_EVENT_CHAPTER, chapter, 0);
++            }
++            if (entry == bd->next_mark && _bdj_event(bd, BDJ_EVENT_MARK, entry) == 0) {
++                bd->opening_mark = entry;
++            }
++            return;
++        }
++    }
++    _bdj_event(bd, BDJ_EVENT_CHAPTER, chapter);
++}
++
+ static void _playmark_reached(BLURAY *bd)
+ {
+     while (bd->next_mark >= 0 && bd->s_pos > bd->next_mark_pos) {
+@@ -2543,7 +2582,10 @@ static void _playmark_reached(BLURAY *bd)
+         BD_DEBUG(DBG_BLURAY, "PlayMark %d reached (%" PRIu64 ")\n", bd->next_mark, bd->next_mark_pos);
+ 
+         _queue_event(bd, BD_EVENT_PLAYMARK, bd->next_mark);
+-        _bdj_event(bd, BDJ_EVENT_MARK, bd->next_mark);
++        if (bd->next_mark != bd->opening_mark) {
++            _bdj_event(bd, BDJ_EVENT_MARK, bd->next_mark);
++        }
++        bd->opening_mark = -1;
+ 
+         /* update next mark */
+         bd->next_mark++;
+@@ -2798,7 +2840,7 @@ int64_t bd_seek_playitem(BLURAY *bd, unsigned clip_ref)
+       clip_pkt = clip->start_pkt;
+       out_pkt  = clip->title_pkt;
+ 
+-      _seek_internal(bd, clip, out_pkt, clip_pkt, _last_mark_at_time(bd->title, clip->title_time));
++      _seek_internal(bd, clip, out_pkt, clip_pkt, MARKS_AT_ITEM_START);
+ 
+     } else {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "bd_seek_playitem(%u) failed\n", clip_ref);
+@@ -3493,7 +3535,7 @@ static int _open_playlist(BLURAY *bd, unsigned playlist, unsigned angle)
+     if (_open_m2ts(bd, &bd->st0)) {
+         BD_DEBUG(DBG_BLURAY, "Title %s selected\n", f_name);
+ 
+-        _find_next_playmark(bd, MARKS_PASSED_AT_POSITION);
++        _find_next_playmark(bd, MARKS_AT_ITEM_START);
+ 
+         _preload_subpaths(bd);
+ 
+@@ -4545,7 +4587,7 @@ static void _process_psr_change_event(BLURAY *bd, const BD_PSR_EVENT *ev)
+             break;
+ 
+         case PSR_CHAPTER:
+-            _bdj_event  (bd, BDJ_EVENT_CHAPTER, ev->new_val);
++            _bdj_chapter_changed(bd, ev->new_val);
+             if (ev->new_val != 0xffff) {
+                 _queue_event(bd, BD_EVENT_CHAPTER,  ev->new_val);
+             }

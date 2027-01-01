@@ -1,0 +1,130 @@
+From 2a447c1137266081724087784ce4cc99eee06a8b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:12:23 +0000
+Subject: [PATCH 9128/9128] bdj: Order title loading and the last unload
+
+A start that races with destruction must either reach the loader
+before the final unload or see a destroyed context. Serialize that
+choice and keep a late completion from reopening a dead context.
+---
+ .../bluray/ti/selection/TitleContextImpl.java | 64 +++++++++++++------
+ 1 file changed, 45 insertions(+), 19 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/org/bluray/ti/selection/TitleContextImpl.java b/src/libbluray/bdj/java/org/bluray/ti/selection/TitleContextImpl.java
+index ceecf1c00dae65f17490dab5372e1c9c44cba189..5a77bb0d9e3eb0cc6511da425122f5a4ed594001 100644
+--- a/src/libbluray/bdj/java/org/bluray/ti/selection/TitleContextImpl.java
++++ b/src/libbluray/bdj/java/org/bluray/ti/selection/TitleContextImpl.java
+@@ -93,7 +93,13 @@ public class TitleContextImpl implements TitleContext {
+         }
+ 
+         TitleStartAction action = new TitleStartAction(this, (TitleImpl)title);
+-        if (!BDJLoader.load((TitleImpl)title, restart, action))
++        boolean accepted;
++        synchronized (lifecycle) {
++            if (state == STATE_DESTROYED)
++                throw new IllegalStateException();
++            accepted = BDJLoader.load((TitleImpl)title, restart, action);
++        }
++        if (!accepted)
+             action.loaderDone(false);
+     }
+ 
+@@ -123,11 +129,7 @@ public class TitleContextImpl implements TitleContext {
+             sm.checkPermission(new ServiceContextPermission("stop", "own"));
+         }
+ 
+-        if (state == STATE_DESTROYED)
+-            throw new IllegalStateException();
+-        TitleStopAction action = new TitleStopAction(this);
+-        if (!BDJLoader.unload(action))
+-            action.loaderDone(false);
++        endTitle(false);
+     }
+ 
+     public void destroy() throws SecurityException {
+@@ -138,12 +140,26 @@ public class TitleContextImpl implements TitleContext {
+             sm.checkPermission(new ServiceContextPermission("stop", "own"));
+         }
+ 
+-        if (state != STATE_DESTROYED) {
+-            state = STATE_DESTROYED;
+-            TitleStopAction action = new TitleStopAction(this);
+-            if (!BDJLoader.unload(action))
+-                action.loaderDone(false);
++        endTitle(true);
++    }
++
++    private void endTitle(boolean destroy) {
++        TitleStopAction action = new TitleStopAction(this, destroy);
++        boolean accepted;
++        // A competing start must be queued before the final unload or refused.
++        // The owner can join the loader once destroy() returns.
++        synchronized (lifecycle) {
++            if (state == STATE_DESTROYED) {
++                if (destroy)
++                    return;
++                throw new IllegalStateException();
++            }
++            if (destroy)
++                state = STATE_DESTROYED;
++            accepted = BDJLoader.unload(action);
+         }
++        if (!accepted)
++            action.loaderDone(false);
+     }
+ 
+     public void addListener(ServiceContextListener listener) {
+@@ -172,8 +188,12 @@ public class TitleContextImpl implements TitleContext {
+ 
+         public void loaderDone(boolean succeed) {
+             if (succeed) {
+-                context.title = title;
+-                context.state = STATE_STARTED;
++                synchronized (context.lifecycle) {
++                    if (context.state == STATE_DESTROYED)
++                        return;
++                    context.title = title;
++                    context.state = STATE_STARTED;
++                }
+                 context.postEvent(new NormalContentEvent(context));
+             } else {
+                 context.postEvent(new SelectionFailedEvent(context, SelectionFailedEvent.OTHER));
+@@ -185,17 +205,22 @@ public class TitleContextImpl implements TitleContext {
+     }
+ 
+     private static class TitleStopAction implements BDJLoaderCallback {
+-        private TitleStopAction(TitleContextImpl context) {
++        private final boolean destroy;
++
++        private TitleStopAction(TitleContextImpl context, boolean destroy) {
+             this.context = context;
++            this.destroy = destroy;
+         }
+ 
+         public void loaderDone(boolean succeed) {
+             if (succeed) {
++                synchronized (context.lifecycle) {
++                    if (context.state != STATE_DESTROYED)
++                        context.state = STATE_STOPPED;
++                }
+                 context.postEvent(new PresentationTerminatedEvent(context, PresentationTerminatedEvent.USER_STOP));
+-                if (context.state == STATE_DESTROYED)
++                if (destroy)
+                     context.postEvent(new ServiceContextDestroyedEvent(context));
+-                else
+-                    context.state = STATE_STOPPED;
+             } else {
+                 context.postEvent(new SelectionFailedEvent(context, SelectionFailedEvent.OTHER));
+             }
+@@ -208,8 +233,9 @@ public class TitleContextImpl implements TitleContext {
+     private static final int STATE_STARTED = 1;
+     private static final int STATE_DESTROYED = 2;
+     private BDJListeners listeners = new BDJListeners();
+-    private TitleImpl title = null;
+-    private int state = STATE_STOPPED;
++    private final Object lifecycle = new Object();
++    private volatile TitleImpl title = null;
++    private volatile int state = STATE_STOPPED;
+ 
+     private static final Logger logger = Logger.getLogger(TitleContextImpl.class.getName());
+ }

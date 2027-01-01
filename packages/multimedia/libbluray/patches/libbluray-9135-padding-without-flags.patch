@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:57:31 +0000
+Subject: [PATCH] m2ts_filter: a packet made padding is a whole null packet
+
+A packet taken out of a clip, after a seek or past its end, got the PID of
+padding and kept the flag that says that a unit starts in it. A reader that
+finds the streams by itself, as FFmpeg does, takes that for a stream of its
+own on the PID of padding. It also kept the bits that say that it is
+scrambled or has an adaptation field, whose clock reference a reader may
+take for that of the clip.
+
+Write the header that ISO/IEC 13818-1 gives a null packet: no flag, not
+scrambled, payload only.
+
+The flag that starts a unit was found by CroqueMr (libbluray-cb1 PR 29).
+---
+ src/libbluray/decoders/m2ts_filter.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/libbluray/decoders/m2ts_filter.c b/src/libbluray/decoders/m2ts_filter.c
+index 9273f3832d3b525854256bb87341160c82d0148f..6bd84a21183a808fc11da0fac2702c5bb5a36777 100644
+--- a/src/libbluray/decoders/m2ts_filter.c
++++ b/src/libbluray/decoders/m2ts_filter.c
+@@ -313,9 +313,11 @@ static int _filter_es_pts(M2TS_FILTER *p, const uint8_t *buf, uint16_t pid)
+ 
+ static void _wipe_packet(uint8_t *p)
+ {
+-    /* set pid to 0x1fff (padding) */
++    /* a null packet (ISO/IEC 13818-1): PID 0x1fff and no flag beside it, as the start of a
++     * unit in one is read as a stream of its own; not scrambled, no adaptation field */
+     p[4 + 2] = 0xff;
+-    p[4 + 1] |= 0x1f;
++    p[4 + 1] = 0x1f;
++    p[4 + 3] = (p[4 + 3] & 0x0f) | 0x10;
+ }
+ 
+ int m2ts_filter(M2TS_FILTER *p, uint8_t *buf)

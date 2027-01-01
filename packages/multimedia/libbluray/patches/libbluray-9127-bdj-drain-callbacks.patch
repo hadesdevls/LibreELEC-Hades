@@ -1,0 +1,90 @@
+From 31afe6a0353712326260385d2a91725ce2f0761f Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:12:23 +0000
+Subject: [PATCH 9127/9127] bdj: Drain callback queues outside the listener
+ lock
+
+A listener can wait for a player command that needs to deliver an
+event. Close admission while holding the callback lock, then let
+the queued listeners finish without holding that lock. Never join
+the caller's own queue. Keep waiting on other threads if interrupted
+and restore the interrupt status on return.
+---
+ .../bdj/java/org/videolan/BDJActionQueue.java | 19 +++++++++++++++----
+ .../bdj/java/org/videolan/BDJXletContext.java | 16 ++++++++++++----
+ 2 files changed, 27 insertions(+), 8 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/org/videolan/BDJActionQueue.java b/src/libbluray/bdj/java/org/videolan/BDJActionQueue.java
+index 0e5243279a1a0c6251b0ed2722d0815214761c00..fadb64487e83c44c93aa5a5ffdf39716fca564ec 100644
+--- a/src/libbluray/bdj/java/org/videolan/BDJActionQueue.java
++++ b/src/libbluray/bdj/java/org/videolan/BDJActionQueue.java
+@@ -59,11 +59,22 @@ public class BDJActionQueue implements Runnable {
+             actions.notifyAll();
+         }
+         watchdog.shutdown();
+-        try {
+-            thread.join();
+-        } catch (InterruptedException t) {
+-            logger.error("Error joining thread: " + t);
++        // A request from this queue must return to its current action before
++        // the worker can consume the sentinel. Other callers wait for exit.
++        if (Thread.currentThread() == thread)
++            return;
++
++        boolean interrupted = false;
++        for (;;) {
++            try {
++                thread.join();
++                break;
++            } catch (InterruptedException e) {
++                interrupted = true;
++            }
+         }
++        if (interrupted)
++            Thread.currentThread().interrupt();
+     }
+ 
+     public void run() {
+diff --git a/src/libbluray/bdj/java/org/videolan/BDJXletContext.java b/src/libbluray/bdj/java/org/videolan/BDJXletContext.java
+index 0f47a87fab01c3a526ca45d3b2e9d9c8820bfb98..a050650d4e6b7c7749a860abd0384c267fb29e21 100644
+--- a/src/libbluray/bdj/java/org/videolan/BDJXletContext.java
++++ b/src/libbluray/bdj/java/org/videolan/BDJXletContext.java
+@@ -217,6 +217,7 @@ public class BDJXletContext implements javax.tv.xlet.XletContext, javax.microedi
+      */
+ 
+     private final Object cbLock = new Object();
++    private boolean callbacksClosing;
+ 
+     protected void setEventQueue(EventQueue eq) {
+         eventQueue = eq;
+@@ -226,8 +227,10 @@ public class BDJXletContext implements javax.tv.xlet.XletContext, javax.microedi
+         return eventQueue;
+     }
+ 
+-    /* must be called from synchronized (this) {} */
++    /* The caller holds cbLock. */
+     private boolean putCallbackImpl(BDJAction cb, BDJActionQueue queue) {
++        if (callbacksClosing)
++            return false;
+         if (isReleased()) {
+             logger.error("callback ignored (xlet destroyed)");
+             return false;
+@@ -499,10 +502,15 @@ public class BDJXletContext implements javax.tv.xlet.XletContext, javax.microedi
+ 
+         exitXlet();
+ 
++        // Stop accepting callbacks before draining those already queued.
++        // A listener can wait for a player command that posts another event.
++        synchronized (cbLock) {
++            callbacksClosing = true;
++        }
++        callbackQueue.shutdown();
++        userEventQueue.shutdown();
++        mediaQueue.shutdown();
+         synchronized (cbLock) {
+-            callbackQueue.shutdown();
+-            userEventQueue.shutdown();
+-            mediaQueue.shutdown();
+             if (tvTimer != null) {
+                 tvTimer.shutdown();
+             }

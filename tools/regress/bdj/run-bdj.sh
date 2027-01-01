@@ -11,12 +11,30 @@
 #           HBackgroundDevice give the configuration that matches a template
 #           best, the first on a tie, and PREFERRED and PREFERRED_NOT count (libbluray-9107). And the other way: the
 #           jar without the patch that does it (found by its content, not by its number) must fail the test.
+#           S3dTest.java, with the natives of s3d_natives.c: what a menu of a 3D disc finds, in the modules of the
+#           image's Java as the library starts it (libbluray-9140): the planes say the mode that was asked for, and
+#           what is drawn for both eyes is on the screen (s3d_test.py, with fifteen changes that it must catch).
 #   pip     PipTest.java, with the natives of pip_natives.c: what an application asks of the picture-in-picture
 #           (which streams, their switches, the size, a part of the picture, how loud) gets to the register PSR14 and
 #           to the player, each without a change of the others, and what it does with one that has a clock of its own
 #           (libbluray-9121 to -9123). And the other way: the jar without those patches (found by their content) must
 #           fail it.
+#   marks   LocatorTest.java: changing between a mark and a play item before prefetch clears the old
+#           position in both the locator and its external form. Uses only the build JDK.
+#           CallbacksTest.java: an application of the disc that ends while its callbacks run (libbluray-9138): what they
+#           have to do is done, and one that waits for what cannot come does not hold the disc (callbacks_test.py, with
+#           seven changes that it must catch). Uses only the build JDK.
 # The C side, built for the host with the sanitizers:
+#   marks   marks_test.py and marks_test.c: two returns to a playlist's first item, with entry and link marks on
+#           each starting packet. The reader and presentation queue run with a model of the Java callbacks.
+#           A player that is eight seconds ahead: a mark waits for its picture (libbluray-9142).
+#           padding_test.c: what is taken out of a clip is padding, with no flag left beside its PID (m2ts_filter.c),
+#           and the same filter with the flags left must fail it.
+#           clipname_test.c: a clip that the playlist names .fmts and that a copy of the disc holds as .m2ts opens, and
+#           no other name is taken for another (disc.c); and three variants that the test must catch.
+#           pgforced_test.c: with only the forced lines wanted (BLURAY_PLAYER_SETTING_PG_FORCED_ONLY) no subtitle that
+#           the library selects by itself is displayed whole, the language of the audio that plays goes first, and
+#           what was chosen stays (bluray.c); and four variants that the test must catch.
 #   imagecache  imagecache_test.c: the cache of an image that the application reads (BLURAY_PLAYER_SETTING_IMAGE_CACHE)
 #           and its read ahead of a clip read in order, udf_fs.c of the tree against udf_fs.c of the tree without the
 #           patch that reads ahead (found by its content), over libudfread of its recipe and an image that
@@ -27,6 +45,15 @@
 #           all of IPv4; the IPAddressDeny= of hades-bdj-net@.service are those addresses and all of IPv6; the
 #           addresses that hades-bdj-netwall sends to are one in each range, and its Internet one in none
 #           (bdlivenet_check.py); and each mutant of bdlivenet_mutants.py caught.
+#   menutiming  menutiming_test.py and menutiming_test.c: the whole library on small discs that menutiming_disc.py
+#           makes, played as a player does: with HDMV menu timing a page of a menu opens with its picture, and what
+#           its buttons do, the keys, a seek and the end of the playlist (libbluray-9139); with it and without it, the
+#           menu of each play item, in the video or in a sub-path, and the one that the disc's program chooses
+#           (libbluray-9141); and each change of its MUTANTS caught. No real disc is read.
+#   joins   joins_test.py and joins_test.c: the whole library on a disc made here, one transport stream cut in two clips:
+#           with connection condition 6 what it gives of the two is that stream, whole; with any other, after a still, in
+#           another order and after a seek, what is outside IN and OUT is left out as ever (libbluray-9143); and each
+#           change of its MUTANTS caught.
 # usage: run-bdj.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (the archives of libbluray and libudfread that their recipes name), REGRESS_LE_BUILD, with
 # openjdk built, and genisoimage.
@@ -122,7 +149,7 @@ havi_rejection() {
     grep -aFxq 'HAVI-BEST 11 checks, 9 failed' "$1"
 }
 stage_havi() {
-  local L v the n
+  local L v the on n
   L=$RG_W/logs/tree.log
   if ! rg_log "$L" jartree "$B/all" '^$'; then
     rg_item havi FAILED "no jar with the patches: $(rg_last "$L")"
@@ -137,14 +164,20 @@ stage_havi() {
   else
     rg_item havi FAILED "$(grep -a -m1 -E 'error|^FAIL' "$RG_W/logs/havi.build.log" "$L" 2> /dev/null | cut -c1-180)"
   fi
-  # the other way: the patch that scores the preferences, found by its content, left out (it has to fail 9 checks)
+  L=$RG_W/logs/s3d.log
+  rg_log "$L" timeout 600 $RG_PY "$HERE/s3d_test.py" "$B/all.build/classes" "$B/all/src/libbluray/bdj" "$B/s3d" "$K" "$JRE" "$CP"
+  v=$(rg_pass "$L" '^ALL PASSED: the menus of a 3D disc and 15 negative controls$' '^FAIL')
+  rg_item havi.3d "$(rg_say "$v")" "$(rg_rest "$v")"
+  # the other way: the patch that scores the preferences, found by its content, left out (it has to fail 9 checks),
+  # with the one of the 3D menus, which is written on it
   rg_le_tree "$RG_W/le-list" $P/patches
   the=$(grep -l -F 'a preference is a score, never a refusal' "$RG_W/le-list/$P/patches"/*.patch | head -n 1)
+  on=$(grep -l -F 'final class S3DMode' "$RG_W/le-list/$P/patches"/*.patch | xargs -r -n 1 basename | paste -sd'|')
   rg_rm "$RG_W/le-list"
   if [ -z "$the" ]; then rg_item havi.without FAILED "no patch of $P scores the HAVi preferences"; return 1; fi
   the=$(basename "$the")
   L=$RG_W/logs/tree-without.log
-  if ! rg_log "$L" jartree "$B/without" "^$(printf '%s' "$the" | sed 's/[.]/[.]/g')\$"; then
+  if ! rg_log "$L" jartree "$B/without" "^($(printf '%s' "$the${on:+|$on}" | sed 's/[.]/[.]/g'))\$"; then
     rg_item havi.without FAILED "no jar without $the: $(rg_last "$L")"; return 1
   fi
   L=$RG_W/logs/havi-without.log
@@ -340,4 +373,152 @@ stage_bdlivenet() {
   rg_rm "$BN" "$BN.build" "$BN.sources" "$BN.javac.log" "$BN.classes" "$BN.out" "$BN.mut" "$BN.unit" "$JRE"
 }
 
-rg_main "havi pip imagecache bdlivenet" "$@"
+# padding <m2ts_filter.c> <tree> <log>: padding_test against that filter
+padding() {
+  gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I "$2/src" \
+    -I "$2/src/libbluray/decoders" "$HERE/padding_test.c" "$1" -o "$2/padding" > "$3.build" 2>&1 || return 1
+  rg_log "$3" timeout 60 "$2/padding"
+  return 0
+}
+
+# clipname <disc.c> <tree> <log>: clipname_test with disc_open_stream() of that file
+clipname() {
+  sed -n '/^\/\* An AACS 2.1 clip is/,/^BD_FILE_H \*disc_open_path_dec/p' "$1" | sed '$d' > "$2/clipname.inc"
+  gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I "$2" \
+    "$HERE/clipname_test.c" -o "$2/clipname" > "$3.build" 2>&1 || return 1
+  rg_log "$3" timeout 60 "$2/clipname"
+  return 0
+}
+
+# pgforced <bluray.c> <tree> <log>: pgforced_test with what selects the streams of a play item in that file
+pgforced() {
+  sed -n '/^static void _update_stream_psr_by_lang(/,/^static void _update_playlist_psrs(/p' "$1" | sed '$d' \
+    > "$2/pgforced.inc"
+  gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I "$2" \
+    "$HERE/pgforced_test.c" -o "$2/pgforced" > "$3.build" 2>&1 || return 1
+  rg_log "$3" timeout 60 "$2/pgforced"
+  return 0
+}
+
+stage_marks() {
+  local D=$B/marks L=$RG_W/logs/marks-tree.log v
+  if ! rg_log "$L" pkgtree "$P" "$D" '^$'; then
+    rg_item marks FAILED "no patched reader: $(rg_last "$L")"
+    return 1
+  fi
+  grep -a '^PKGTREE' "$L"
+  L=$RG_W/logs/marks.log
+  rg_log "$L" timeout 180 $RG_PY "$HERE/marks_test.py" "$D/src/libbluray" "$D"
+  v=$(rg_pass "$L" '^ALL PASSED: menu, a player ahead and 10 negative controls$')
+  rg_item marks "$(rg_say "$v")" "$(rg_rest "$v")"
+  L=$RG_W/logs/locator.log
+  if [ -n "$K" ] && [ -x "$K/bin/java" ] && [ -x "$K/bin/javac" ]; then
+    rg_log "$L" timeout 165 $RG_PY "$HERE/locator_test.py" "$D/src/libbluray/bdj/java" "$D" "$K"
+    v=$(rg_pass "$L" '^ALL PASSED: 54 locator checks and 2 negative controls$')
+    rg_item locator "$(rg_say "$v")" "$(rg_rest "$v")"
+  else
+    rg_item locator FAILED "no build JDK for the playlist locator test"
+  fi
+  L=$RG_W/logs/callbacks.log
+  if [ -n "$K" ] && [ -x "$K/bin/java" ] && [ -x "$K/bin/javac" ]; then
+    rg_log "$L" timeout 400 $RG_PY "$HERE/callbacks_test.py" "$D/src/libbluray/bdj/java" "$D/callbacks" "$K" "$CP"
+    v=$(rg_pass "$L" '^ALL PASSED: the end of callbacks and 7 negative controls$')
+    rg_item callbacks "$(rg_say "$v")" "$(rg_rest "$v")"
+  else
+    rg_item callbacks FAILED "no build JDK for the test of the callbacks"
+  fi
+  L=$RG_W/logs/padding.log
+  if padding "$D/src/libbluray/decoders/m2ts_filter.c" "$D" "$L"; then
+    v=$(rg_pass "$L" '^PADDING PASSED: 593 checks, 0 failed$')
+    rg_item padding "$(rg_say "$v")" "$(rg_rest "$v")"
+  else
+    rg_item padding FAILED "not built: $(grep -a -m1 error "$L.build" | cut -c1-160)"
+  fi
+  # the other way: the flags left as they were, or the bits of scrambling and of an adaptation field
+  local what edit bad
+  while IFS='|' read -r what bad edit; do
+    L=$RG_W/logs/padding-$what.log
+    sed "$edit" "$D/src/libbluray/decoders/m2ts_filter.c" > "$D/$what.c"
+    if ! cmp -s "$D/$what.c" "$D/src/libbluray/decoders/m2ts_filter.c" && padding "$D/$what.c" "$D" "$L" &&
+      [ "$(rg_exit "$L")" = 1 ] && grep -aq "^PADDING FAILED: 593 checks, $bad failed\$" "$L"; then
+      rg_item "padding.$what" PASSED "with the $what left the test fails, as it must"
+    else
+      rg_item "padding.$what" FAILED "with the $what left: $(rg_last "$L")"
+    fi
+  done << 'EDITS'
+flags|479|s/^    p\[4 + 1\] = 0x1f;$/    p[4 + 1] = p[4 + 1] \| 0x1f;/
+bits|469|/^    p\[4 + 3\] = /d
+EDITS
+  L=$RG_W/logs/clipname.log
+  if clipname "$D/src/libbluray/disc/disc.c" "$D" "$L"; then
+    v=$(rg_pass "$L" '^CLIPNAME PASSED: 30 checks, 0 failed$')
+    rg_item clipname "$(rg_say "$v")" "$(rg_rest "$v")"
+  else
+    rg_item clipname FAILED "not built: $(grep -a -m1 error "$L.build" | cut -c1-160)"
+  fi
+  while IFS='|' read -r what bad edit; do
+    L=$RG_W/logs/clipname-$what.log
+    sed "$edit" "$D/src/libbluray/disc/disc.c" > "$D/$what.c"
+    if ! cmp -s "$D/$what.c" "$D/src/libbluray/disc/disc.c" && clipname "$D/$what.c" "$D" "$L" &&
+      [ "$(rg_exit "$L")" = 1 ] && grep -aq "^CLIPNAME FAILED: 30 checks, $bad failed\$" "$L"; then
+      rg_item "clipname.$what" PASSED "the test fails, as it must"
+    else
+      rg_item "clipname.$what" FAILED "$(rg_last "$L")"
+    fi
+  done << 'EDITS'
+only-its-name|4|s|^        fp = _open_fmts_as_m2ts(disc, file);$|        fp = 0 ? _open_fmts_as_m2ts(disc, file) : NULL;|
+any-name|4|s/ || strcmp(file + 5, ".fmts")//
+the-other-first|15|s/^    BD_FILE_H \*fp = disc_open_file(disc, "BDMV" DIR_SEP "STREAM", file);$/    BD_FILE_H *fp = _open_fmts_as_m2ts(disc, file);/
+EDITS
+  L=$RG_W/logs/pgforced.log
+  if pgforced "$D/src/libbluray/bluray.c" "$D" "$L"; then
+    v=$(rg_pass "$L" '^PGFORCED PASSED: 19 checks, 0 failed$')
+    rg_item pgforced "$(rg_say "$v")" "$(rg_rest "$v")"
+  else
+    rg_item pgforced FAILED "not built: $(grep -a -m1 error "$L.build" | cut -c1-160)"
+  fi
+  while IFS='|' read -r what bad edit; do
+    L=$RG_W/logs/pgforced-$what.log
+    sed "$edit" "$D/src/libbluray/bluray.c" > "$D/$what.c"
+    if ! cmp -s "$D/$what.c" "$D/src/libbluray/bluray.c" && pgforced "$D/$what.c" "$D" "$L" &&
+      [ "$(rg_exit "$L")" = 1 ] && grep -aq "^PGFORCED FAILED: 19 checks, $bad failed\$" "$L"; then
+      rg_item "pgforced.$what" PASSED "the test fails, as it must"
+    else
+      rg_item "pgforced.$what" FAILED "$(rg_last "$L")"
+    fi
+  done << 'EDITS'
+shown|5|s/^    _update_stream_psr_by_lang(regs, PSR_PG_AND_SUB_LANG, PSR_PG_STREAM, 0,$/    _update_stream_psr_by_lang(regs, PSR_PG_AND_SUB_LANG, PSR_PG_STREAM, 0x80000000,/
+not-by-audio|4|s/^            if (audio_lang == str_to_uint32((const char \*)streams\[ii\].lang, 3)) {$/            if (0 \&\& audio_lang == 0) {/
+unknown-too|3|s/^    if (audio_lang && audio_lang != str_to_uint32("und", 3)) {$/    if (1) {/
+always|2|s/^            if (bd->pg_forced_only) {$/            if (1) {/
+EDITS
+  rg_rm "$D"
+}
+
+stage_menutiming() {
+  local D=$B/menutiming L=$RG_W/logs/menutiming-tree.log v
+  if ! rg_log "$L" pkgtree "$P" "$D/bluray" '^$' || ! rg_log "$L" pkgtree packages/multimedia/libudfread "$D/udf" '^$'; then
+    rg_item menutiming FAILED "no patched reader: $(rg_last "$L")"
+    return 1
+  fi
+  L=$RG_W/logs/menutiming.log
+  rg_log "$L" timeout 900 $RG_PY "$HERE/menutiming_test.py" "$D/bluray" "$D/udf" "$D/work"
+  v=$(rg_pass "$L" '^ALL PASSED: menu timing and [1-9][0-9]* negative controls$' '^(FAIL|WRONG)')
+  rg_item menutiming "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$D"
+}
+
+stage_joins() {
+  local D=$B/joins L=$RG_W/logs/joins-tree.log v
+  if ! rg_log "$L" pkgtree "$P" "$D/bluray" '^$' || ! rg_log "$L" pkgtree packages/multimedia/libudfread "$D/udf" '^$'; then
+    rg_item joins FAILED "no patched reader: $(rg_last "$L")"
+    return 1
+  fi
+  L=$RG_W/logs/joins.log
+  rg_log "$L" timeout 600 $RG_PY "$HERE/joins_test.py" "$D/bluray" "$D/udf" "$D/work"
+  v=$(rg_pass "$L" '^ALL PASSED: joins and [1-9][0-9]* negative controls$' '^(FAIL|WRONG)')
+  rg_item joins "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$D"
+}
+
+rg_main "havi pip imagecache bdlivenet marks menutiming joins" "$@"

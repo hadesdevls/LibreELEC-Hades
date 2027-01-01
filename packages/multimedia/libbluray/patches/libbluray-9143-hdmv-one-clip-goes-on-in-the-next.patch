@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 11:45:51 +0000
+Subject: [PATCH] Leave out nothing where one clip goes on in the next
+
+Two play items that are joined with connection condition 6 are one
+transport stream, cut in two files. The video is multiplexed ahead of the
+sound, so the second file begins with sound that is presented before the
+cut, which the first one does not have. Each play item got a filter of its
+own, that leaves out what is presented before the IN time: that sound was
+lost, 0.3 to 0.7 seconds at each join, whatever the player did with it. It
+also lost a unit that begins in one file and ends in the other, and a
+subtitle that comes ahead of its picture in the first one, as it is
+presented after the OUT time.
+
+Where the first clip was read to its end and the next play item goes on
+with its stream, the filter of the second one now begins in the state in
+which the one before ended: what passed, passes from the first packet. And
+the OUT time of a play item that is the end of its clip cuts nothing where
+the next one goes on with the stream.
+
+A play item goes on with the stream of the one before it if it says so
+(connection condition 6), there is no still between them and its IN time is
+where the other one ends, within 50 ms. A playlist that says it of clips
+that do not follow each other is read as before, and so is every other
+connection condition, a play item reached by a seek, and one after a still.
+
+Found by 78andyp for Kodi (xbmc/xbmc issue 31564), with its cause.
+---
+ src/libbluray/bluray.c               | 71 +++++++++++++++++++++++++++-
+ src/libbluray/decoders/m2ts_filter.c | 13 +++++
+ src/libbluray/decoders/m2ts_filter.h |  6 +++
+ 3 files changed, 88 insertions(+), 2 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 0acb669..4cba529 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -874,6 +874,55 @@ static int64_t _video_preroll_from(BLURAY *bd, const NAV_CLIP *clip)
+     return (int64_t)ep_time << 1;
+ }
+ 
++/*
++ * A play item with connection condition 6 goes on with the stream of the one before it: one transport
++ * stream, cut in two files. The video is multiplexed ahead of the sound, by up to about a second: the
++ * second file begins with sound that is presented before the cut and that the first one does not
++ * have, and the cut may be in the middle of a unit. Where the second file is read after the first one,
++ * nothing is left out at the cut.
++ *
++ * Only if the clock goes on too, as it does in one stream: with up to ONE_STREAM_STEP between OUT and
++ * IN, for how each was rounded and for an OUT that is the time of the last picture, not its end. A
++ * playlist with the clips of a film in another order (made so that a copy plays wrong) says 6 too.
++ */
++#define ONE_STREAM_STEP (45000 / 20) /* 45 kHz */
++
++static int _is_near(uint32_t a, uint32_t b)
++{
++    return (a > b ? a - b : b - a) <= ONE_STREAM_STEP;
++}
++
++static int _goes_on(const NAV_CLIP *clip, const NAV_CLIP *next)
++{
++    return next->title->pl->play_item[next->ref].connection_condition == 6 &&
++           clip->still_mode == BLURAY_STILL_NONE && _is_near(clip->out_time, next->in_time);
++}
++
++/*
++ * Returns the time (90 kHz) after which nothing of the clip is presented. -1 for none: where the next
++ * play item goes on with its stream and OUT is where that ends, as its clip information says. What is
++ * after OUT there (a subtitle comes ahead of its picture) is of the next play item.
++ */
++static int64_t _filter_out_pts(const NAV_CLIP *clip)
++{
++    const NAV_CLIP *next = nav_next_clip(clip->title, clip);
++
++    if (next && clip->cl && _goes_on(clip, next)) {
++        const CLPI_SEQ_INFO *si = &clip->cl->sequence;
++        unsigned id = clip->title->pl->play_item[clip->ref].clip[clip->angle].stc_id;
++        unsigned ii;
++
++        for (ii = 0; ii < si->num_atc_seq; ii++) {
++            const CLPI_ATC_SEQ *atc = &si->atc_seq[ii];
++            if (id >= atc->offset_stc_id && id - atc->offset_stc_id < atc->num_stc_seq &&
++                _is_near(clip->out_time, atc->stc_seq[id - atc->offset_stc_id].presentation_end_time)) {
++                return -1;
++            }
++        }
++    }
++    return (int64_t)clip->out_time << 1;
++}
++
+ static int _open_m2ts(BLURAY *bd, BD_STREAM *st)
+ {
+     _close_m2ts(st);
+@@ -922,7 +971,7 @@ static int _open_m2ts(BLURAY *bd, BD_STREAM *st)
+                 }
+ 
+                 st->m2ts_filter = m2ts_filter_init((int64_t)st->clip->in_time << 1,
+-                                                   (int64_t)st->clip->out_time << 1,
++                                                   _filter_out_pts(st->clip),
+                                                    stn->num_video, stn->num_audio,
+                                                    stn->num_ig, stn->num_pg,
+                                                    _video_preroll_from(bd, st->clip));
+@@ -948,6 +997,23 @@ static int _open_m2ts(BLURAY *bd, BD_STREAM *st)
+     return 0;
+ }
+ 
++/* the clip of the next play item, once the clip of the one before it was read to its end */
++static int _open_next_m2ts(BLURAY *bd, BD_STREAM *st, const NAV_CLIP *before)
++{
++    M2TS_FILTER *filter = st->m2ts_filter;
++    int          result;
++
++    st->m2ts_filter = NULL;
++    result = _open_m2ts(bd, st);
++    if (result && filter && st->m2ts_filter && _goes_on(before, st->clip)) {
++        BD_DEBUG(DBG_BLURAY, "clip %s goes on with the stream of clip %s\n", st->clip->name, before->name);
++        m2ts_filter_go_on(st->m2ts_filter, filter);
++    }
++    m2ts_filter_close(&filter);
++
++    return result;
++}
++
+ static int _validate_unit(BLURAY *bd, BD_STREAM *st, uint8_t *buf)
+ {
+     /* Check TP_extra_header Copy_permission_indicator. If != 0, unit may be encrypted. */
+@@ -3203,6 +3269,7 @@ static int _bd_read(BLURAY *bd, unsigned char *buf, int len, int announce)
+                     }
+ 
+                     // find next clip
++                    const NAV_CLIP *before = st->clip;
+                     st->clip = nav_next_clip(bd->title, st->clip);
+                     if (st->clip == NULL) {
+                         BD_DEBUG(DBG_BLURAY | DBG_STREAM, "End of title\n");
+@@ -3210,7 +3277,7 @@ static int _bd_read(BLURAY *bd, unsigned char *buf, int len, int announce)
+                         bd->end_of_playlist |= 1;
+                         return 0;
+                     }
+-                    if (!_open_m2ts(bd, st)) {
++                    if (!_open_next_m2ts(bd, st, before)) {
+                         return -1;
+                     }
+ 
+diff --git a/src/libbluray/decoders/m2ts_filter.c b/src/libbluray/decoders/m2ts_filter.c
+index 6bd84a2..569c8a3 100644
+--- a/src/libbluray/decoders/m2ts_filter.c
++++ b/src/libbluray/decoders/m2ts_filter.c
+@@ -216,6 +216,19 @@ void m2ts_filter_seek(M2TS_FILTER *p, uint32_t pat_packets, int64_t in_pts)
+     p->out_reached = 0;
+ }
+ 
++void m2ts_filter_go_on(M2TS_FILTER *p, const M2TS_FILTER *before)
++{
++    const uint16_t *pid;
++
++    for (pid = before->pass_pid; *pid; pid++) {
++        if (_pid_in_list(p->wipe_pid, *pid)) {
++            M2TS_TRACE("Pid 0x%04x goes on from the clip before\n", *pid);
++            _remove_pid(p->wipe_pid, *pid);
++            _add_pid(p->pass_pid, *pid);
++        }
++    }
++}
++
+ /*
+  * Detect the PCR running past the OUT time.
+  *
+diff --git a/src/libbluray/decoders/m2ts_filter.h b/src/libbluray/decoders/m2ts_filter.h
+index 43e40ca..f663c07 100644
+--- a/src/libbluray/decoders/m2ts_filter.h
++++ b/src/libbluray/decoders/m2ts_filter.h
+@@ -59,5 +59,11 @@ BD_PRIVATE int m2ts_filter(M2TS_FILTER *, uint8_t *block);
+  */
+ BD_PRIVATE void  m2ts_filter_seek(M2TS_FILTER *, uint32_t pat_packets, int64_t in_pts);
+ 
++/*
++ * The clip goes on with the stream of the one before it, which was read to its end with the filter
++ * before: a PID that passed there passes from the first packet, and not from IN on.
++ */
++BD_PRIVATE void  m2ts_filter_go_on(M2TS_FILTER *, const M2TS_FILTER *before);
++
+ 
+ #endif // _M2TS_FILTER_H_

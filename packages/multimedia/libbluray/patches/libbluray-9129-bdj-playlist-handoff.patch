@@ -1,0 +1,208 @@
+From de90f3ce728a024f8e954ef00ad98e720dcbc18c Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:12:23 +0000
+Subject: [PATCH 9129/9129] bdj: Release a playlist on its own command queue
+
+Stopping a player can wait for a command that also needs the player
+lock. Reserve the handoff, drop the lock while waiting and release
+the previous player on its own queue. A late return to the caller
+must not undo a newer acquisition by the same player.
+
+Publish state changes to readers outside the command queue. Keep
+the previous event boundary while a player is being retired.
+---
+ .../org/videolan/media/content/BDHandler.java | 16 +--
+ .../videolan/media/content/PlayerManager.java | 98 +++++++++++++------
+ 2 files changed, 76 insertions(+), 38 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java b/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java
+index dc56a51123addf70289fe99d4908e650c3348c47..fdcacf98c97d100aaeecbb5f1a3679e4aa20dc4a 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java
+@@ -310,11 +310,9 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+     public void deallocate() {
+         if (isClosed) return;
+ 
+-        PlayerAction action = new PlayerAction(this, PlayerAction.ACTION_DEALLOCATE, null);
++        PlayerAction action = new PlayerAction(this, PlayerAction.ACTION_DEALLOCATE, Thread.currentThread());
+         commandQueue.put(action);
+         action.waitEnd();
+-
+-        PlayerManager.getInstance().releaseResource(this);
+     }
+ 
+     public void close() {
+@@ -620,7 +618,13 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+                 player.doStopAction();
+                 break;
+             case ACTION_DEALLOCATE:
+-                player.doDeallocateAction();
++                // Release before this queue can reacquire the same resource.
++                // The calling thread can wake up after the next command.
++                try {
++                    player.doDeallocateAction();
++                } finally {
++                    PlayerManager.getInstance().releaseResource(player, (Thread)param);
++                }
+                 break;
+             case ACTION_CLOSE:
+                 player.doCloseAction();
+@@ -708,7 +712,7 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+         public static final int ACTION_STATUS = 10;
+     }
+ 
+-    protected int state = Unrealized;
++    protected volatile int state = Unrealized;
+     protected int targetState = Unrealized;
+     protected Time stopTime = Clock.RESET;
+     protected long baseMediaTime = 0;
+@@ -717,7 +721,7 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+     protected Control[] controls = null;
+     private BDJListeners listeners = new BDJListeners();
+     private BDJXletContext ownerContext;
+-    boolean isClosed = false;
++    volatile boolean isClosed = false;
+ 
+     protected BDJActionQueue commandQueue;
+ 
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/PlayerManager.java b/src/libbluray/bdj/java/org/videolan/media/content/PlayerManager.java
+index 82907152e8ae3f170afb9c324c903d6b7723eae1..79a943eca95b7971514f0833e572aa12f774e15e 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/PlayerManager.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/PlayerManager.java
+@@ -39,11 +39,12 @@ public class PlayerManager {
+     //private BDHandler videoDripPlayer = null;
+     //private ArrayList audioPlayerList = new ArrayList(8);
+ 
+-    private Object playlistPlayerLock = new Object();
++    private final Object playlistPlayerLock = new Object();
+     //private Object videoDripPlayerLock = new Object();
+     //private Object audioPlayerLock = new Object();
+-    private Object  stoppingLock = new Object();
+-    private boolean stopping = false;
++    // The reservation survives a concurrent release from another caller.
++    private BDHandler retiringPlayer;
++    private Thread waitingForPlayer;
+ 
+     public void releaseAllPlayers(boolean unconditional) {
+         BDHandler[] players = null;
+@@ -61,17 +62,71 @@ public class PlayerManager {
+     }
+ 
+     public BDHandler getPlaylistPlayer() {
+-        synchronized (playlistPlayerLock) {
+-            return playlistPlayer;
++        return getOrAllocatePlaylistPlayer(null);
++    }
++
++    // A null request reads the stable owner. Never wait on a player's
++    // commands while holding the lock needed by that very same queue.
++    private BDHandler getOrAllocatePlaylistPlayer(BDHandler requested) {
++        BDHandler previous = null;
++        boolean ready = false;
++        boolean interrupted = false;
++        try {
++            synchronized (playlistPlayerLock) {
++                while (retiringPlayer != null) {
++                    // A pending retry must let its own queue reach stop().
++                    if (requested == retiringPlayer && waitingForPlayer != null)
++                        return null;
++                    try {
++                        playlistPlayerLock.wait();
++                    } catch (InterruptedException e) {
++                        interrupted = true;
++                    }
++                }
++                if (requested == null || requested == playlistPlayer)
++                    return playlistPlayer;
++                if (playlistPlayer == null) {
++                    playlistPlayer = requested;
++                    return requested;
++                }
++                previous = playlistPlayer;
++                retiringPlayer = previous;
++                waitingForPlayer = Thread.currentThread();
++            }
++
++            logger.info("allocateResource(): Stopping old playlist player");
++            previous.stop();
++            previous.deallocate();
++            ready = true;
++            return requested;
++        } finally {
++            if (previous != null) {
++                synchronized (playlistPlayerLock) {
++                    if (ready)
++                        playlistPlayer = requested;
++                    retiringPlayer = null;
++                    waitingForPlayer = null;
++                    playlistPlayerLock.notifyAll();
++                }
++            }
++            if (interrupted)
++                Thread.currentThread().interrupt();
+         }
+     }
+ 
+     protected void releaseResource(BDHandler player) {
++        releaseResource(player, null);
++    }
++
++    void releaseResource(BDHandler player, Thread caller) {
+         if (player instanceof org.videolan.media.content.playlist.Handler) {
+             synchronized (playlistPlayerLock) {
+-                if (player == playlistPlayer) {
++                if (player == playlistPlayer)
+                     playlistPlayer = null;
+-                }
++                // A start queued after this handoff's deallocation can wait
++                // for the new owner. Nothing else is needed from this queue.
++                if (player == retiringPlayer && caller == waitingForPlayer)
++                    waitingForPlayer = null;
+             }
+             return;
+         }
+@@ -87,23 +142,7 @@ public class PlayerManager {
+ 
+     protected boolean allocateResource(BDHandler player) {
+         if (player instanceof org.videolan.media.content.playlist.Handler) {
+-            synchronized (stoppingLock) {
+-                stopping = true;
+-            }
+-            synchronized (playlistPlayerLock) {
+-                if (playlistPlayer != null && player != playlistPlayer) {
+-
+-                    logger.info("allocateResource(): Stopping old playlist player");
+-
+-                    playlistPlayer.stop();
+-                    playlistPlayer.deallocate();
+-                }
+-                playlistPlayer = player;
+-            }
+-            synchronized (stoppingLock) {
+-                stopping = false;
+-            }
+-            return true;
++            return getOrAllocatePlaylistPlayer(player) == player;
+         }
+         if (player instanceof org.videolan.media.content.sound.Handler) {
+             return true;
+@@ -137,16 +176,11 @@ public class PlayerManager {
+      */
+ 
+     public boolean onEvent(int event, int param) {
+-        synchronized (stoppingLock) {
+-            if (stopping) {
++        synchronized (playlistPlayerLock) {
++            if (retiringPlayer != null || playlistPlayer == null)
+                 return false;
+-            }
+-            synchronized (playlistPlayerLock) {
+-                if (playlistPlayer != null)
+-                    return playlistPlayer.statusEvent(event, param);
+-            }
++            return playlistPlayer.statusEvent(event, param);
+         }
+-        return false;
+     }
+ 
+     private static final Logger logger = Logger.getLogger(PlayerManager.class.getName());

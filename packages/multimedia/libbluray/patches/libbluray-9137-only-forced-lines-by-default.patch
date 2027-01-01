@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 04:13:26 +0000
+Subject: [PATCH] BLURAY_PLAYER_SETTING_PG_FORCED_ONLY: only forced lines by
+ default
+
+Where the program of a disc does not choose its streams, the library
+selects them when a play item starts. The subtitles in the player's
+subtitle language are then displayed whole unless the audio is in that
+same language. A viewer who has the subtitles off, or wants the forced
+ones alone, had no way to say so: the application can only give another
+subtitle language, which fails where the audio does not say its own or
+where another playlist has another audio.
+
+With the new setting (LibreELEC Hades, 0x1104, off by default) what the
+library selects is not displayed: the objects marked forced show, as on a
+player whose subtitles are off. It selects the subtitles in the language
+of the audio that plays, which their forced lines are made for; where
+there are none, or that audio does not say its language, those of the
+subtitle language, and else the first ones, as before. What the disc or
+the application selects (SetStream, BD-J, bd_select_stream()) is displayed
+as they say. The setting goes to the isolated BD-J host as the others do.
+---
+ src/libbluray/bluray.c | 50 ++++++++++++++++++++++++++++++++++++++----
+ src/libbluray/bluray.h |  4 ++++
+ 2 files changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 954d3d3..9de1a31 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -226,6 +226,7 @@ struct bluray {
+     uint8_t              decode_pg;
+     uint8_t              video_preroll;  /* BLURAY_PLAYER_SETTING_VIDEO_PREROLL */
+     uint32_t             image_cache_kib; /* BLURAY_PLAYER_SETTING_IMAGE_CACHE */
++    uint8_t              pg_forced_only; /* BLURAY_PLAYER_SETTING_PG_FORCED_ONLY */
+ 
+     /* TextST */
+     uint32_t gc_wakeup_time;  /* stream timestamp of next subtitle */
+@@ -504,6 +505,32 @@ static void _update_stream_psr_by_lang(BD_REGISTERS *regs,
+                       0x80000fff);
+ }
+ 
++/*
++ * BLURAY_PLAYER_SETTING_PG_FORCED_ONLY: the subtitles of a viewer who wants no more of them than the
++ * forced lines. Those are in the subtitles made for the audio that plays; where it has none, or does not
++ * say its language, in those of the subtitle language. They are selected and not displayed: the
++ * objects marked forced show all the same.
++ */
++static void _update_pg_psr_forced_only(BD_REGISTERS *regs, const MPLS_STREAM *streams,
++                                       unsigned num_streams, uint32_t audio_lang)
++{
++    unsigned ii;
++
++    if (audio_lang && audio_lang != str_to_uint32("und", 3)) {
++        for (ii = 0; ii < num_streams; ii++) {
++            if (audio_lang == str_to_uint32((const char *)streams[ii].lang, 3)) {
++                BD_DEBUG(DBG_BLURAY, "Selected stream %d (language %s), its forced lines only\n", ii,
++                         streams[ii].lang);
++                bd_psr_write_bits(regs, PSR_PG_STREAM, ii + 1, 0x80000fff);
++                return;
++            }
++        }
++    }
++
++    _update_stream_psr_by_lang(regs, PSR_PG_AND_SUB_LANG, PSR_PG_STREAM, 0,
++                               streams, num_streams, NULL, 0);
++}
++
+ static void _update_clip_psrs(BLURAY *bd, const NAV_CLIP *clip)
+ {
+     const MPLS_STN *stn = &clip->title->pl->play_item[clip->ref].stn;
+@@ -531,10 +558,14 @@ static void _update_clip_psrs(BLURAY *bd, const NAV_CLIP *clip)
+         bd_psr_lock(bd->regs);
+         psr_val = bd_psr_read(bd->regs, PSR_PG_STREAM) & 0xfff;
+         if ((psr_val == 0) || (psr_val > stn->num_pg)) {
+-            _update_stream_psr_by_lang(bd->regs,
+-                                       PSR_PG_AND_SUB_LANG, PSR_PG_STREAM, 0x80000000,
+-                                       stn->pg, stn->num_pg,
+-                                       NULL, audio_lang);
++            if (bd->pg_forced_only) {
++                _update_pg_psr_forced_only(bd->regs, stn->pg, stn->num_pg, audio_lang);
++            } else {
++                _update_stream_psr_by_lang(bd->regs,
++                                           PSR_PG_AND_SUB_LANG, PSR_PG_STREAM, 0x80000000,
++                                           stn->pg, stn->num_pg,
++                                           NULL, audio_lang);
++            }
+         }
+         bd_psr_unlock(bd->regs);
+     }
+@@ -4159,6 +4190,17 @@ static int _set_player_setting(BLURAY *bd, uint32_t idx, uint32_t value)
+         return 1;
+     }
+ 
++    if (idx == BLURAY_PLAYER_SETTING_PG_FORCED_ONLY) {
++        /* taken by every selection from now on (_update_clip_psrs()) */
++        if (value > 1) {
++            return 0;
++        }
++        bd_mutex_lock(&bd->mutex);
++        bd->pg_forced_only = (uint8_t)value;
++        bd_mutex_unlock(&bd->mutex);
++        return 1;
++    }
++
+     if (idx == BLURAY_PLAYER_SETTING_IMAGE_CACHE) {
+         /* taken when the image is opened (bd_open_stream()) */
+         if (value > 65536) {
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index dc55c2f..bbb4393 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -787,6 +787,7 @@ typedef enum {
+     BLURAY_PLAYER_SETTING_BDJ_REMOTE           = 0x1101, /**< (LibreELEC Hades) Where BD-J titles run. bd_player_setting_bdj_remote value, before the disc is opened. Default: BLURAY_BDJ_REMOTE_AUTO. */
+     BLURAY_PLAYER_SETTING_VIDEO_PREROLL        = 0x1102, /**< (LibreELEC Hades) The primary video of a play item that is not joined seamlessly comes from the random-access picture at or before its IN time, not from IN: the application decodes the pictures before IN and presents none of them. Integer, 0 or 1, for the clips opened from then on. Default: 0. */
+     BLURAY_PLAYER_SETTING_IMAGE_CACHE          = 0x1103, /**< (LibreELEC Hades) A disc image opened with bd_open_stream() is read through read_blocks() in aligned chunks of 64 KiB, and the chunks read last are kept: this many KiB of them (0 to 65536; 0: every read as asked, the default). A stream read in order is read ahead, in reads of up to 32 chunks (2 MiB) and an eighth of the chunks kept. For an image whose reads are slow to start, as over a network. Before the disc is opened. */
++    BLURAY_PLAYER_SETTING_PG_FORCED_ONLY       = 0x1104, /**< (LibreELEC Hades) The subtitles (PG) that the player itself selects are not displayed, but for their forced lines, and are those in the language of the audio that plays, where there are. What the disc or the application selects is displayed as they say. Integer (0, 1). Default: 0. */
+ 
+     BLURAY_PLAYER_PERSISTENT_ROOT              = 0x200, /**< Root path to the BD_J persistent storage location. String. */
+     BLURAY_PLAYER_CACHE_ROOT                   = 0x201, /**< Root path to the BD_J cache storage location. String. */
+@@ -815,6 +816,9 @@ typedef enum {
+ /** (LibreELEC Hades) BLURAY_PLAYER_SETTING_IMAGE_CACHE is there */
+ #define BD_HAVE_IMAGE_CACHE 1
+ 
++/** (LibreELEC Hades) BLURAY_PLAYER_SETTING_PG_FORCED_ONLY is there */
++#define BD_HAVE_PG_FORCED_ONLY 1
++
+ /**
+  *
+  *  Update player setting

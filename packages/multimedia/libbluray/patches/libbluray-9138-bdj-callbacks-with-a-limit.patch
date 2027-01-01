@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:21:52 +0000
+Subject: [PATCH] bdj: Do not wait for ever for the callbacks of an xlet
+
+BDJXletContext.release() ends the three callback queues before the other
+threads of the xlet, and joins them with no limit. A callback that waits
+for one of those threads, or for an event that is not taken any more, was
+then never ended: the title, or the disc, stayed there until the player's
+own watchdog gave up, a minute or more later.
+
+Close the three queues first and give them two seconds, all together, to
+do what is queued, as before. What has not begun by then is given up, so
+that whoever waits for it goes on, and the workers are ended with the
+other threads of the xlet, by the interruption of stopAll().
+
+The other users of a queue keep the whole wait: theirs run no code of the
+disc.
+
+The gap was found by matthane in CoreELEC-Canary.
+---
+ .../bdj/java/org/videolan/BDJActionQueue.java | 58 ++++++++++++++++++-
+ .../bdj/java/org/videolan/BDJXletContext.java |  7 ++-
+ 2 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/org/videolan/BDJActionQueue.java b/src/libbluray/bdj/java/org/videolan/BDJActionQueue.java
+index fadb644..3074766 100644
+--- a/src/libbluray/bdj/java/org/videolan/BDJActionQueue.java
++++ b/src/libbluray/bdj/java/org/videolan/BDJActionQueue.java
+@@ -51,14 +51,70 @@ public class BDJActionQueue implements Runnable {
+         watchdog.start(name);
+     }
+ 
+-    public void shutdown() {
++    /**
++     * End the queues of an application together: what is queued is done, in a time that they share.
++     *
++     * A callback can wait for another thread of its application, which nothing ends before
++     * them, or for an event that is not taken any more. After that time what has not begun is
++     * given up, and the caller ends their threads with the others of the application.
++     *
++     * @return whether all of them are at their end
++     */
++    public static boolean shutdown(BDJActionQueue[] queues, int timeout) {
++        long end = System.nanoTime() + timeout * 1000000L;
++        boolean interrupted = false;
++        boolean done = true;
++
++        for (int i = 0; i < queues.length; i++)
++            queues[i].close();
++
++        for (int i = 0; i < queues.length; i++) {
++            Thread worker = queues[i].thread;
++            if (Thread.currentThread() == worker)
++                continue;
++            long left;
++            while (worker.isAlive() && (left = end - System.nanoTime()) > 0) {
++                try {
++                    worker.join(left / 1000000 + 1);
++                } catch (InterruptedException e) {
++                    interrupted = true;
++                }
++            }
++            if (worker.isAlive()) {
++                logger.error("Callbacks did not end in " + timeout + " ms: " + worker);
++                queues[i].abandon();
++                done = false;
++            }
++        }
++        if (interrupted)
++            Thread.currentThread().interrupt();
++        return done;
++    }
+ 
++    private void close() {
+         synchronized (actions) {
+             terminated = true;
+             actions.addLast(null);
+             actions.notifyAll();
+         }
+         watchdog.shutdown();
++    }
++
++    /* Give up what has not begun: whoever waits for it goes on, and the worker ends after the current action. */
++    private void abandon() {
++        synchronized (actions) {
++            while (!actions.isEmpty()) {
++                BDJAction action = (BDJAction)actions.removeFirst();
++                if (action != null)
++                    action.abort();
++            }
++            actions.addLast(null);
++            actions.notifyAll();
++        }
++    }
++
++    public void shutdown() {
++        close();
+         // A request from this queue must return to its current action before
+         // the worker can consume the sentinel. Other callers wait for exit.
+         if (Thread.currentThread() == thread)
+diff --git a/src/libbluray/bdj/java/org/videolan/BDJXletContext.java b/src/libbluray/bdj/java/org/videolan/BDJXletContext.java
+index a050650..960b660 100644
+--- a/src/libbluray/bdj/java/org/videolan/BDJXletContext.java
++++ b/src/libbluray/bdj/java/org/videolan/BDJXletContext.java
+@@ -218,6 +218,8 @@ public class BDJXletContext implements javax.tv.xlet.XletContext, javax.microedi
+ 
+     private final Object cbLock = new Object();
+     private boolean callbacksClosing;
++    /* What the callbacks have to end, all together, before their threads are ended, in ms. */
++    private static final int CALLBACKS_TIMEOUT = 2000;
+ 
+     protected void setEventQueue(EventQueue eq) {
+         eventQueue = eq;
+@@ -507,9 +509,8 @@ public class BDJXletContext implements javax.tv.xlet.XletContext, javax.microedi
+         synchronized (cbLock) {
+             callbacksClosing = true;
+         }
+-        callbackQueue.shutdown();
+-        userEventQueue.shutdown();
+-        mediaQueue.shutdown();
++        BDJActionQueue.shutdown(new BDJActionQueue[] { callbackQueue, userEventQueue, mediaQueue },
++                                CALLBACKS_TIMEOUT);
+         synchronized (cbLock) {
+             if (tvTimer != null) {
+                 tvTimer.shutdown();

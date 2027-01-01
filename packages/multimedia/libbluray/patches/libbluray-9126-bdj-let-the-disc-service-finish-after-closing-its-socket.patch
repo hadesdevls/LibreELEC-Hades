@@ -1,0 +1,128 @@
+From 19ecf272526984aa754361bd5841486b69f97511 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 04:46:25 +0000
+Subject: [PATCH 9126/9126] bdj: let the disc service finish after closing its
+ socket
+
+The end of the stream wakes the client before the service has joined
+its receiver. An unconditional stop can then cut short normal teardown.
+After a successful open and close request, check for exit through the
+original process descriptor within the time left on the close deadline.
+
+Keep the stop on errors, an incomplete message or an expired deadline.
+The protocol, server and permissions stay the same.
+---
+ src/libbluray/remote/bdr_client.c | 57 +++++++++++++++++++++++++++----
+ 1 file changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/src/libbluray/remote/bdr_client.c b/src/libbluray/remote/bdr_client.c
+index 5bc58cbb5953412afa37761acdde1ffcf22b061d..8003cee3762e4d444d987087eaaec0ed018c35f6 100644
+--- a/src/libbluray/remote/bdr_client.c
++++ b/src/libbluray/remote/bdr_client.c
+@@ -230,6 +230,8 @@ struct bdr_client {
+ 
+     int              dead;
+     int              closing;
++    int              opened;       /* the service accepted this disc */
++    int              close_eof;    /* receiver ended between messages during close */
+     int              error_event;  /* a BD_EVENT_ERROR to give for a host that went away */
+     uint32_t         next_id;
+     uint64_t         last_rx;     /* when the last message of the host came */
+@@ -338,6 +340,7 @@ static void _set_dead_locked(BDR_CLIENT *c, const char *why)
+ static void _fail(BDR_CLIENT *c, const char *why)
+ {
+     pthread_mutex_lock(&c->lock);
++    c->close_eof = 0;
+     _set_dead_locked(c, why);
+     pthread_mutex_unlock(&c->lock);
+     _kill_host(c);
+@@ -1142,6 +1145,7 @@ static void *_rx_thread(void *p)
+         r = bdr_recv(c->fd, &hdr, &payload, NULL);
+         if (r) {
+             pthread_mutex_lock(&c->lock);
++            c->close_eof = (r == 1 && c->closing && !c->dead);
+             _set_dead_locked(c, r > 0 ? "the host ended" : "a message the protocol does not allow");
+             pthread_mutex_unlock(&c->lock);
+             if (r < 0) {
+@@ -1821,6 +1825,7 @@ BDR_CLIENT *bdr_client_start(const BDR_START *st)
+         goto fail;
+     }
+ 
++    c->opened = 1;
+     BD_DEBUG(DBG_BDJ | DBG_CRIT, "BD-J titles of this disc run in the isolated BD-J host\n");
+     return c;
+ 
+@@ -1829,9 +1834,45 @@ BDR_CLIENT *bdr_client_start(const BDR_START *st)
+     return NULL;
+ }
+ 
++/* The server shuts down its socket before joining its receiver and
++ * releasing its buffers. EOF alone cannot establish process exit.
++ * Reuse the same pidfd and the same monotonic deadline as the close.
++ * Never hold a client or send lock across this wait. */
++static int _host_exited(int pidfd, const struct timespec *deadline)
++{
++    struct pollfd host = { pidfd, POLLIN, 0 };
++
++    if (pidfd < 0)
++        return 0;
++
++    for (;;) {
++        struct timespec now, left;
++        int result;
++
++        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
++            return 0;
++        left.tv_sec = deadline->tv_sec - now.tv_sec;
++        left.tv_nsec = deadline->tv_nsec - now.tv_nsec;
++        if (left.tv_nsec < 0) {
++            left.tv_sec--;
++            left.tv_nsec += 1000000000L;
++        }
++        if (left.tv_sec < 0 || (left.tv_sec == 0 && left.tv_nsec == 0))
++            return 0;
++
++        host.revents = 0;
++        result = ppoll(&host, 1, &left, NULL);
++        if (result < 0 && errno == EINTR)
++            continue;
++        return result == 1 && (host.revents & POLLIN) &&
++               !(host.revents & (POLLERR | POLLNVAL));
++    }
++}
++
+ void bdr_client_close(BDR_CLIENT **pc)
+ {
+     BDR_CLIENT *c = pc ? *pc : NULL;
++    int exited = 0;
+     unsigned i;
+ 
+     if (!c) {
+@@ -1845,18 +1886,20 @@ void bdr_client_close(BDR_CLIENT **pc)
+     /* a host that does not take BDR_CLOSE (SEND_TIMEOUT_MS) gets no time to close the disc */
+     if (c->fd >= 0 && c->rx_started && _send_msg(c, BDR_CLOSE, 0, NULL, 0, NULL, 0, -1) == 0) {
+         struct timespec ts;
++        int clean_eof, wait_result = 0;
+         _deadline(&ts, CLOSE_GRACE_MS);
+         pthread_mutex_lock(&c->lock);
+-        while (!c->dead) {
+-            if (pthread_cond_timedwait(&c->state_cond, &c->lock, &ts) == ETIMEDOUT) {
+-                break;
+-            }
+-        }
++        while (!c->dead && wait_result == 0)
++            wait_result = pthread_cond_timedwait(&c->state_cond, &c->lock, &ts);
++        clean_eof = wait_result == 0 && c->opened && c->close_eof;
+         pthread_mutex_unlock(&c->lock);
++        if (clean_eof)
++            exited = _host_exited(c->pidfd, &ts);
+     }
+ 
+-    /* whatever the host did, it ends here */
+-    _kill_host(c);
++    /* Keep the existing stop for a failed close, error or expired grace. */
++    if (!exited)
++        _kill_host(c);
+     if (c->fd >= 0) {
+         shutdown(c->fd, SHUT_RDWR);
+     }

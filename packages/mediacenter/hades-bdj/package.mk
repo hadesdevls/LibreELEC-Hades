@@ -20,7 +20,7 @@
 # storage of every disc (saved games, bookmarks) is one too, of 64 MiB:
 # /storage/.cache/hades-bdj/persistent.img, mounted by hades-bdj-persistent.service, which moves into
 # it the folder it was before. Both with scripts/hades-bdj-store; scripts/hades-bdj-buda is the name by
-# which the player deletes the first ("Delete what BD-Live discs keep").
+# which the player deletes the first ("Delete BD-Live data").
 
 PKG_NAME="hades-bdj"
 PKG_VERSION="1.0"

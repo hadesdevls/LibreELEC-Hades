@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:03:53 +0000
+Subject: [PATCH] bdj: The menus of a 3D disc are drawn
+
+The player of a 3D disc says that it can show the BD-J graphics of 3D,
+and what that takes was not there: DirectDrawS3D.getInstance() gave null,
+and the configurations of the graphics and background planes were not the
+ones of org.blurayx.s3d.ui, nor said the mode of the planes that was
+asked for. An application that used any of it ended there, with no menu.
+
+Give those configurations, as HVideoDevice does for the video, and draw
+what comes for the left eye in the one graphics plane that there is,
+which both eyes see. The offset of a plane is kept and not applied: the
+player has its own setting for how far from the screen a menu is.
+---
+ .../org/blurayx/s3d/ui/DirectDrawS3D.java     | 58 ++++++++++++++++-
+ .../s3d/ui/HBackgroundConfigurationS3D.java   |  7 ++-
+ .../s3d/ui/HGraphicsConfigurationS3D.java     | 12 +++-
+ .../java/org/havi/ui/HBackgroundDevice.java   | 40 +++++++++++-
+ .../org/havi/ui/HGraphicsConfiguration.java   |  2 +-
+ .../bdj/java/org/havi/ui/HGraphicsDevice.java | 32 +++++++++-
+ .../bdj/java/org/havi/ui/S3DMode.java         | 63 +++++++++++++++++++
+ 7 files changed, 202 insertions(+), 12 deletions(-)
+ create mode 100644 src/libbluray/bdj/java/org/havi/ui/S3DMode.java
+
+diff --git a/src/libbluray/bdj/java/org/blurayx/s3d/ui/DirectDrawS3D.java b/src/libbluray/bdj/java/org/blurayx/s3d/ui/DirectDrawS3D.java
+index 220e77d..fd47807 100644
+--- a/src/libbluray/bdj/java/org/blurayx/s3d/ui/DirectDrawS3D.java
++++ b/src/libbluray/bdj/java/org/blurayx/s3d/ui/DirectDrawS3D.java
+@@ -19,25 +19,79 @@
+ 
+ package org.blurayx.s3d.ui;
+ 
++import java.awt.AlphaComposite;
++import java.awt.Graphics;
++import java.awt.Graphics2D;
+ import java.awt.Image;
+ import java.awt.Rectangle;
+ 
++import org.videolan.GUIManager;
++
++/*
++ * Hades: what an application of a 3D disc draws at once in the graphics planes of both eyes. The
++ * player has one plane, which both eyes see, so the pictures of the left eye are drawn in it: a menu
++ * made this way is on the screen, flat.
++ */
+ public class DirectDrawS3D {
+ 
+     public void drawStereoscopic(Image leftImage, int leftX, int leftY,
+                                  Rectangle[] leftUpdateAreas,
+                                  Image rightImage, int rightX, int rightY,
+                                  Rectangle[] rightUpdateAreas) {
++        drawStereoscopicImages(new Image[] { leftImage }, new int[] { leftX }, new int[] { leftY },
++                               leftUpdateAreas,
++                               new Image[] { rightImage }, new int[] { rightX }, new int[] { rightY },
++                               rightUpdateAreas);
+     }
+ 
+     public void drawStereoscopicImages(Image[] leftImages, int[] leftXs, int[] leftYs,
+                                        Rectangle[] leftUpdateAreas,
+                                        Image[] rightImages, int[] rightXs, int[] rightYs,
+                                        Rectangle[] rightUpdateAreas) {
++        GUIManager plane = GUIManager.getInstance();
++        /* one frame of the menu: no refresh of the plane comes between its images */
++        synchronized (plane) {
++            Graphics g = plane.isVisible() ? plane.getGraphics() : null;
++            if (g == null)
++                return;
++            try {
++                for (int i = 0; i < leftImages.length; i++)
++                    draw((Graphics2D)g, leftImages[i], leftXs[i], leftYs[i], leftUpdateAreas);
++            } finally {
++                g.dispose();
++            }
++        }
++    }
++
++    /*
++     * An image takes the place of what is in the plane, where it has to be updated (everywhere if no
++     * area is given). No public text says whether the areas are of the plane or of the image, which is
++     * the same for a picture of the whole plane: for another one, both are updated.
++     */
++    static void draw(Graphics2D g, Image image, int x, int y, Rectangle[] areas) {
++        if (image == null)
++            return;
++        g.setComposite(AlphaComposite.Src);
++        if (areas == null || areas.length == 0) {
++            g.setClip(null);
++            g.drawImage(image, x, y, null);
++            return;
++        }
++        for (int i = 0; i < areas.length; i++) {
++            if (areas[i] == null)
++                continue;
++            g.setClip(areas[i].x, areas[i].y, areas[i].width, areas[i].height);
++            g.drawImage(image, x, y, null);
++            if (x != 0 || y != 0) {
++                g.setClip(areas[i].x + x, areas[i].y + y, areas[i].width, areas[i].height);
++                g.drawImage(image, x, y, null);
++            }
++        }
+     }
+ 
+     public static DirectDrawS3D getInstance() {
+-        org.videolan.Logger.unimplemented("DirectDrawS3D", "getInstance");
+-        return null;
++        return instance;
+     }
++
++    private static final DirectDrawS3D instance = new DirectDrawS3D();
+ }
+diff --git a/src/libbluray/bdj/java/org/blurayx/s3d/ui/HBackgroundConfigurationS3D.java b/src/libbluray/bdj/java/org/blurayx/s3d/ui/HBackgroundConfigurationS3D.java
+index 0248304..0b3e270 100644
+--- a/src/libbluray/bdj/java/org/blurayx/s3d/ui/HBackgroundConfigurationS3D.java
++++ b/src/libbluray/bdj/java/org/blurayx/s3d/ui/HBackgroundConfigurationS3D.java
+@@ -19,7 +19,9 @@
+ 
+ package org.blurayx.s3d.ui;
+ 
++import java.awt.Color;
+ import java.io.IOException;
++import org.havi.ui.HBackgroundConfigTemplate;
+ import org.havi.ui.HBackgroundImage;
+ import org.havi.ui.HConfigurationException;
+ import org.havi.ui.HPermissionDeniedException;
+@@ -27,6 +29,9 @@ import org.havi.ui.HScreenRectangle;
+ import org.havi.ui.HStillImageBackgroundConfiguration;
+ 
+ public class HBackgroundConfigurationS3D extends HStillImageBackgroundConfiguration {
++    public HBackgroundConfigurationS3D(HBackgroundConfigTemplate hbct, Color color) {
++        super(hbct, color);
++    }
+ 
+     public void displayImage(HBackgroundImage leftImage,
+                              HBackgroundImage rightImage)
+@@ -43,7 +48,7 @@ public class HBackgroundConfigurationS3D extends HStillImageBackgroundConfigurat
+                              HScreenRectangle rightUpdateArea)
+         throws IOException, HPermissionDeniedException, HConfigurationException {
+ 
++        /* Hades: there is one background, which both eyes see: the one of the left eye */
+         displayImage(leftImage, leftUpdateArea);
+-        org.videolan.Logger.unimplemented("HBackgroundConfigurationS3D", "displayImage");
+     }
+ }
+diff --git a/src/libbluray/bdj/java/org/blurayx/s3d/ui/HGraphicsConfigurationS3D.java b/src/libbluray/bdj/java/org/blurayx/s3d/ui/HGraphicsConfigurationS3D.java
+index a5adc3c..d609674 100644
+--- a/src/libbluray/bdj/java/org/blurayx/s3d/ui/HGraphicsConfigurationS3D.java
++++ b/src/libbluray/bdj/java/org/blurayx/s3d/ui/HGraphicsConfigurationS3D.java
+@@ -20,15 +20,23 @@
+ package org.blurayx.s3d.ui;
+ 
+ import org.havi.ui.HConfigurationException;
++import org.havi.ui.HGraphicsConfigTemplate;
+ import org.havi.ui.HGraphicsConfiguration;
+ import org.havi.ui.HPermissionDeniedException;
+ 
+ public class HGraphicsConfigurationS3D extends HGraphicsConfiguration {
++    public HGraphicsConfigurationS3D(HGraphicsConfigTemplate hgct) {
++        super(hgct);
++    }
++
+     public int getOffsetValue() {
+-        return 0;
++        return offset;
+     }
+ 
+     public void setOffsetValue(int offset) throws HPermissionDeniedException, HConfigurationException {
+-        org.videolan.Logger.unimplemented("HGraphicsConfigurationS3D", "setOffsetValue");
++        /* Hades: kept, and not applied: how far from the screen a menu is, the player has a setting for */
++        this.offset = offset;
+     }
++
++    private int offset = 0;
+ }
+diff --git a/src/libbluray/bdj/java/org/havi/ui/HBackgroundDevice.java b/src/libbluray/bdj/java/org/havi/ui/HBackgroundDevice.java
+index 52ffa7b..a068bc1 100644
+--- a/src/libbluray/bdj/java/org/havi/ui/HBackgroundDevice.java
++++ b/src/libbluray/bdj/java/org/havi/ui/HBackgroundDevice.java
+@@ -21,9 +21,13 @@
+ package org.havi.ui;
+ 
+ import org.blurayx.s3d.ui.HBackgroundConfigTemplateS3D;
++import org.blurayx.s3d.ui.HBackgroundConfigurationS3D;
+ import org.blurayx.uhd.ui.HBackgroundConfigurationTemplateUHD;
+ 
+ import java.awt.Color;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.Map;
+ 
+ public class HBackgroundDevice extends HScreenDevice {
+     protected HBackgroundDevice() {
+@@ -41,7 +45,9 @@ public class HBackgroundDevice extends HScreenDevice {
+                 hbct = new HBackgroundConfigTemplate();
+             }
+             HScreenConfigTemplate.initDefaultConfigTemplate(hbct, i);
+-            hbcArray[i] = new HStillImageBackgroundConfiguration(hbct, new Color(0, 0, 0, 0));
++            hbcArray[i] = is_p6 || !is_p5
++                              ? new HStillImageBackgroundConfiguration(hbct, new Color(0, 0, 0, 0))
++                              : new HBackgroundConfigurationS3D(hbct, new Color(0, 0, 0, 0));
+         }
+         hbc = hbcArray[0];
+     }
+@@ -66,22 +72,45 @@ public class HBackgroundDevice extends HScreenDevice {
+                 hbc = hbcArray[i];
+             }
+         }
+-        return hbc;
++        return getS3DConfiguration(hbc, hbct);
+     }
+ 
+     public HBackgroundConfiguration getBestConfiguration(HBackgroundConfigTemplate hbcta[]) {
+         /* Hades: the configuration that matches one of the templates best, the first on a tie */
+         int score = -1;
+         HBackgroundConfiguration hbc = null;
++        HBackgroundConfigTemplate hbct = null;
+         for (int i = 0; i < hbcArray.length; i++)
+             for (int j = 0; j < hbcta.length; j++) {
+                 int s = hbcta[j].match(hbcArray[i]);
+                 if (s > score) {
+                     score = s;
+                     hbc = hbcArray[i];
++                    hbct = hbcta[j];
+                 }
+             }
+-        return hbc;
++        return getS3DConfiguration(hbc, hbct);
++    }
++
++    /* Hades: of a 3D player, the configuration that says the mode that the template asks for, as
++       HVideoDevice.getS3DConfiguration() */
++    private HBackgroundConfiguration getS3DConfiguration(HBackgroundConfiguration hbc,
++                                                         HBackgroundConfigTemplate hbct) {
++        if (!(hbc instanceof HBackgroundConfigurationS3D) || !(hbct instanceof HBackgroundConfigTemplateS3D))
++            return hbc;
++        S3DMode mode = S3DMode.asked(hbct, HBackgroundConfigTemplateS3D.S3D, hbcArray, hbc);
++        if (mode == null)
++            return hbc;
++        synchronized (s3dConfigurations) {
++            HBackgroundConfiguration s3dHbc = (HBackgroundConfiguration)s3dConfigurations.get(mode);
++            if (s3dHbc == null) {
++                HBackgroundConfigTemplateS3D s3dHbct = new HBackgroundConfigTemplateS3D();
++                mode.describe(s3dHbct, HBackgroundConfigTemplateS3D.S3D);
++                s3dHbc = new HBackgroundConfigurationS3D(s3dHbct, new Color(0, 0, 0, 0));
++                s3dConfigurations.put(mode, s3dHbc);
++            }
++            return s3dHbc;
++        }
+     }
+ 
+     public HBackgroundConfiguration getCurrentConfiguration() {
+@@ -111,9 +140,14 @@ public class HBackgroundDevice extends HScreenDevice {
+     void resetBackground() {
+         for (int i = 0; i < hbcArray.length; i++)
+             hbcArray[i].resetBackground();
++        synchronized (s3dConfigurations) {
++            for (Iterator it = s3dConfigurations.values().iterator(); it.hasNext();)
++                ((HBackgroundConfiguration)it.next()).resetBackground();
++        }
+         hbc = hbcArray[0];
+     }
+ 
+     private HBackgroundConfiguration[] hbcArray;
++    private final Map s3dConfigurations = new HashMap();
+     private HBackgroundConfiguration hbc;
+ }
+diff --git a/src/libbluray/bdj/java/org/havi/ui/HGraphicsConfiguration.java b/src/libbluray/bdj/java/org/havi/ui/HGraphicsConfiguration.java
+index ce18d61..dfbcf17 100644
+--- a/src/libbluray/bdj/java/org/havi/ui/HGraphicsConfiguration.java
++++ b/src/libbluray/bdj/java/org/havi/ui/HGraphicsConfiguration.java
+@@ -33,7 +33,7 @@ public class HGraphicsConfiguration extends HScreenConfiguration {
+     protected HGraphicsConfiguration() {
+     }
+ 
+-    HGraphicsConfiguration(HGraphicsConfigTemplate hgct) {
++    protected HGraphicsConfiguration(HGraphicsConfigTemplate hgct) {
+         super(hgct);
+         this.hgct = hgct;
+     }
+diff --git a/src/libbluray/bdj/java/org/havi/ui/HGraphicsDevice.java b/src/libbluray/bdj/java/org/havi/ui/HGraphicsDevice.java
+index d8e4a2a..49b9ffc 100644
+--- a/src/libbluray/bdj/java/org/havi/ui/HGraphicsDevice.java
++++ b/src/libbluray/bdj/java/org/havi/ui/HGraphicsDevice.java
+@@ -21,9 +21,12 @@
+ package org.havi.ui;
+ 
+ import org.blurayx.s3d.ui.HGraphicsConfigTemplateS3D;
++import org.blurayx.s3d.ui.HGraphicsConfigurationS3D;
+ import org.blurayx.uhd.ui.HGraphicsConfigurationTemplateUHD;
+ 
+ import java.awt.Dimension;
++import java.util.HashMap;
++import java.util.Map;
+ 
+ import org.videolan.GUIManager;
+ import org.videolan.Logger;
+@@ -44,7 +47,8 @@ public class HGraphicsDevice extends HScreenDevice {
+                 hgct = new HGraphicsConfigTemplate();
+             }
+             HScreenConfigTemplate.initDefaultConfigTemplate(hgct, i);
+-            hgcArray[i] = new HGraphicsConfiguration(hgct);
++            hgcArray[i] = is_p6 || !is_p5 ? new HGraphicsConfiguration(hgct)
++                                          : new HGraphicsConfigurationS3D(hgct);
+         }
+         hgc = hgcArray[0];
+     }
+@@ -69,22 +73,43 @@ public class HGraphicsDevice extends HScreenDevice {
+                 hgc = hgcArray[i];
+             }
+         }
+-        return hgc;
++        return getS3DConfiguration(hgc, hgct);
+     }
+ 
+     public HGraphicsConfiguration getBestConfiguration(HGraphicsConfigTemplate hgcta[]) {
+         /* Hades: the configuration that matches one of the templates best, the first on a tie */
+         int score = -1;
+         HGraphicsConfiguration hgc = null;
++        HGraphicsConfigTemplate hgct = null;
+         for (int i = 0; i < hgcArray.length; i++)
+             for (int j = 0; j < hgcta.length; j++) {
+                 int s = hgcta[j].match(hgcArray[i]);
+                 if (s > score) {
+                     score = s;
+                     hgc = hgcArray[i];
++                    hgct = hgcta[j];
+                 }
+             }
+-        return hgc;
++        return getS3DConfiguration(hgc, hgct);
++    }
++
++    /* Hades: of a 3D player, the configuration that says the mode that the template asks for, as
++       HVideoDevice.getS3DConfiguration() */
++    private synchronized HGraphicsConfiguration getS3DConfiguration(HGraphicsConfiguration hgc,
++                                                                    HGraphicsConfigTemplate hgct) {
++        if (!(hgc instanceof HGraphicsConfigurationS3D) || !(hgct instanceof HGraphicsConfigTemplateS3D))
++            return hgc;
++        S3DMode mode = S3DMode.asked(hgct, HGraphicsConfigTemplateS3D.S3D, hgcArray, hgc);
++        if (mode == null)
++            return hgc;
++        HGraphicsConfiguration s3dHgc = (HGraphicsConfiguration)s3dConfigurations.get(mode);
++        if (s3dHgc == null) {
++            HGraphicsConfigTemplateS3D s3dHgct = new HGraphicsConfigTemplateS3D();
++            mode.describe(s3dHgct, HGraphicsConfigTemplateS3D.S3D);
++            s3dHgc = new HGraphicsConfigurationS3D(s3dHgct);
++            s3dConfigurations.put(mode, s3dHgc);
++        }
++        return s3dHgc;
+     }
+ 
+     public HGraphicsConfiguration getCurrentConfiguration() {
+@@ -128,6 +153,7 @@ public class HGraphicsDevice extends HScreenDevice {
+     }
+ 
+     private HGraphicsConfiguration[] hgcArray;
++    private final Map s3dConfigurations = new HashMap();
+     private HGraphicsConfiguration hgc;
+ 
+     private static final Logger logger = Logger.getLogger(HGraphicsDevice.class.getName());
+diff --git a/src/libbluray/bdj/java/org/havi/ui/S3DMode.java b/src/libbluray/bdj/java/org/havi/ui/S3DMode.java
+new file mode 100644
+index 0000000..5db11cd
+--- /dev/null
++++ b/src/libbluray/bdj/java/org/havi/ui/S3DMode.java
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of libbluray
++ * Copyright (C) 2010  William Hahne
++ * Copyright (C) 2019  Petri Hintukainen <phintuka@users.sourceforge.net>
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see
++ * <http://www.gnu.org/licenses/>.
++ */
++
++package org.havi.ui;
++
++/*
++ * Hades: a mode of the planes of a 3D player that a template asks for (the preference S3D of the
++ * templates of org.blurayx.s3d.ui), for one of the configurations of a device.
++ */
++final class S3DMode {
++    private S3DMode(int index, Object mode) {
++        this.index = index;
++        this.mode = mode;
++    }
++
++    /* what the template asks of all[index], which is best; null if it is no mode */
++    static S3DMode asked(HScreenConfigTemplate template, int s3d, HScreenConfiguration[] all,
++                         HScreenConfiguration best) {
++        Object mode = template.getPreferenceObject(s3d);
++        int priority = template.getPreferencePriority(s3d);
++        if (mode == null ||
++            (priority != HScreenConfigTemplate.REQUIRED && priority != HScreenConfigTemplate.PREFERRED))
++            return null;
++        for (int i = 0; i < all.length; i++)
++            if (all[i] == best)
++                return new S3DMode(i, mode);
++        return null;
++    }
++
++    /* the template of the configuration that says it is in the mode */
++    void describe(HScreenConfigTemplate template, int s3d) {
++        HScreenConfigTemplate.initDefaultConfigTemplate(template, index);
++        template.setPreference(s3d, mode, HScreenConfigTemplate.REQUIRED);
++    }
++
++    public boolean equals(Object other) {
++        return other instanceof S3DMode && ((S3DMode)other).index == index && ((S3DMode)other).mode.equals(mode);
++    }
++
++    public int hashCode() {
++        return mode.hashCode() * 31 + index;
++    }
++
++    private final int index;
++    private final Object mode;
++}

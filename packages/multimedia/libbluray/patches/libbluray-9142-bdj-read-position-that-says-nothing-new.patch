@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:26:03 +0000
+Subject: [PATCH] bdj: Do not hold a read position that says nothing new
+
+With presentation timing the marks, the play items and the end of a
+playlist wait in a queue until the picture gets to where they were read.
+Since 9073 each read adds its position to it, so that the media time
+follows the picture. A player stamps what each read holds, and what was
+stamped is not merged with the next one: each read took a place, and the
+queue has 256 of them. A player that reads seconds ahead filled it within
+a second or two, and then the oldest entry was delivered at once to make
+room. On a disc made for the test, with a mark every six seconds, the
+second one came after two seconds and the last two, less than three
+seconds apart. The service wrote thousands of lines about it.
+
+The time of a read position is the one of the entry point before it, the
+same for hundreds of reads. One that is equal to the last one held is
+left out now: the media time gets the same values at the same pictures,
+and what waits is a few entries for each second.
+---
+ src/libbluray/bluray.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 5cdc3ba..0acb669 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -179,6 +179,8 @@ struct bluray {
+     uint32_t        bdj_pt_seq;
+     uint32_t        bdj_pt_seq_seen;       /* newest number bd_bdj_pending_seq() gave out */
+     uint64_t        bdj_pt_presented_time; /* title time, 1/90000 s */
++    uint8_t         bdj_pt_read_valid;
++    uint64_t        bdj_pt_read_time;      /* the last time held here, delivered since or not */
+     /* PSR 5 (chapter) and 7 (playitem) as presented. The registers themselves
+      * are written at read time - the reader, the graphics controller and the
+      * player's own BD_EVENT_PLAYITEM/CHAPTER depend on that - so while
+@@ -2134,6 +2136,7 @@ static void _bdj_pt_reset(BLURAY *bd)
+ {
+     _bdj_pt_release(bd, 0, 1);
+     bd->bdj_pt_presented_valid = 0;
++    bd->bdj_pt_read_valid = 0;
+     bd->bdj_pt_playitem_valid = 0;
+     bd->bdj_pt_chapter_valid = 0;
+     _bdj_pt_view_update(bd);
+@@ -2205,6 +2208,19 @@ static void _bdj_pt_push(BLURAY *bd, int is_time, uint32_t ev, uint32_t param, u
+     unsigned idx;
+     uint32_t seq;
+ 
++    /* A read position with the time of the one before says nothing new: the
++     * index of a clip has one time for each entry point, and hundreds of reads
++     * go between two of them. Each of those reads took a place of the queue
++     * once the player had stamped the one before, and within a second or two
++     * the marks and the play items in it were delivered early, for lack of room. */
++    if (is_time == BDJ_PT_POSITION || is_time == BDJ_PT_PSR_TIME) {
++        if (is_time == BDJ_PT_POSITION && bd->bdj_pt_read_valid && bd->bdj_pt_read_time == title_time) {
++            return;
++        }
++        bd->bdj_pt_read_valid = 1;
++        bd->bdj_pt_read_time  = title_time;
++    }
++
+     /* Consecutive time updates collapse into the newest one: a PSR 8 write
+      * replaces a PSR 8 write or a read position; a read position replaces only
+      * a read position (a PSR 8 write it followed must still be delivered).

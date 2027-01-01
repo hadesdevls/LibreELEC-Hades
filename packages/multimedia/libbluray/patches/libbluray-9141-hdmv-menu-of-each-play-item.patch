@@ -1,0 +1,498 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:07:29 +0000
+Subject: [PATCH] hdmv: Take the menu of each play item, not only the first
+ one's
+
+The IG stream of a playlist was looked for once, when the movie object
+opened it, among the streams of its first play item. But each play item
+has its own table of streams. Where the menu begins in a later item, as
+after an introduction, it was never decoded: the disc showed only its
+background and refused every key. Where each item has a menu of its own,
+the first one stayed. And a menu number chosen by the disc's program
+(PSR 0) while it plays changed nothing.
+
+Look for it again with each play item that is opened and each change of
+PSR 0. The same menu goes on as it is, with its page and its selected
+button, and so does the one on screen where an item has none. Another one
+takes its place: an IG stream of the main path by its PID, or the clip of
+a sub-path, which is loaded then. With menu timing (9139) its pages wait
+for the first picture of their item: the clip of a sub-path has a clock
+of its own, so they take the IN time of the item. The pages of the menu
+before that were read whole go on waiting, and the beginning of one that
+will not end is let go.
+
+A sub-path with more than one sub play item was not supported: the one
+that goes with the play item is taken now (sync_play_item_id), also where
+the playlist starts at another item (PLAY_PL_PI, a resume). One that
+begins inside its clip could not be loaded, as more was read than there
+is after that point.
+
+A page that acts by itself is given time to run its commands without menu
+timing too: a menu can now open between two reads.
+---
+ src/libbluray/bluray.c                       | 176 +++++++++++++++----
+ src/libbluray/decoders/graphics_controller.c |  14 +-
+ src/libbluray/decoders/graphics_controller.h |  11 +-
+ src/libbluray/decoders/graphics_processor.c  |  42 ++++-
+ src/libbluray/decoders/graphics_processor.h  |  10 +-
+ 5 files changed, 211 insertions(+), 42 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index f88e22d..5cdc3ba 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -131,6 +131,9 @@ struct bluray {
+     /* streams */
+     BD_STREAM      st0;       /* main path */
+     BD_PRELOAD     st_ig;     /* preloaded IG stream sub path */
++    const NAV_CLIP *ig_clip;  /* the clip of a sub path whose menu the graphics controller has */
++    uint8_t        ig_active; /* the menus of this playlist were started (_init_ig_stream()) */
++    uint8_t        ig_check;  /* the play item or the IG stream number changed (_update_ig_stream()) */
+     BD_PRELOAD     st_textst; /* preloaded TextST sub path */
+ 
+     /* buffer for bd_read(): current aligned unit of main stream (st0) */
+@@ -927,6 +930,8 @@ static int _open_m2ts(BLURAY *bd, BD_STREAM *st)
+                 _init_pg_stream(bd);
+ 
+                 _init_textst_timer(bd);
++
++                bd->ig_check = 1;
+             }
+ 
+             return 1;
+@@ -1119,8 +1124,8 @@ static int _preload_m2ts(BLURAY *bd, BD_PRELOAD *p)
+         return 0;
+     }
+ 
+-    /* allocate buffer */
+-    p->clip_size = (size_t)st.clip_size;
++    /* allocate buffer (a sub play item after the first can begin inside its clip) */
++    p->clip_size = (size_t)(st.clip_size - st.clip_block_pos);
+     uint8_t* tmp = (uint8_t*)realloc(p->buf, p->clip_size);
+     if (!tmp) {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "_preload_m2ts(): out of memory\n");
+@@ -1149,7 +1154,7 @@ static int _preload_m2ts(BLURAY *bd, BD_PRELOAD *p)
+     /* */
+ 
+     BD_DEBUG(DBG_BLURAY, "_preload_m2ts(): loaded %" PRIu64 " bytes from %s\n",
+-          st.clip_size, st.clip->name);
++          (uint64_t)p->clip_size, st.clip->name);
+ 
+     _close_m2ts(&st);
+ 
+@@ -1460,6 +1465,11 @@ static void _open_menu_pages(BLURAY *bd)
+ static void _drop_menu_pages(BLURAY *bd)
+ {
+     if (bd->menu_timing) {
++        if (bd->ig_clip && _menu_page_waits(bd)) {
++            /* the menu of a sub path was not open yet: it is read again where the disc goes */
++            bd->ig_clip  = NULL;
++            bd->ig_check = 1;
++        }
+         gc_drop_pages(bd->graphics_controller);
+     }
+ }
+@@ -1479,7 +1489,7 @@ static void _open_all_menu_pages(BLURAY *bd)
+ 
+ static void _read_menu_block(BLURAY *bd, uint16_t pid, uint8_t *block)
+ {
+-    if (gc_read_menu_ts(bd->graphics_controller, pid, block, 1) > MAX_WAITING_PAGES) {
++    if (gc_read_menu_ts(bd->graphics_controller, pid, block, 1, -1) > MAX_WAITING_PAGES) {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "more than %d menu pages wait for their picture\n", MAX_WAITING_PAGES);
+         _open_all_menu_pages(bd);
+     }
+@@ -3075,6 +3085,8 @@ uint64_t bd_tell(BLURAY *bd)
+  * read
+  */
+ 
++static void _update_ig_stream(BLURAY *bd);
++
+ static int64_t _clip_seek_time(BLURAY *bd, uint32_t tick)
+ {
+     uint32_t clip_pkt, out_pkt;
+@@ -3205,6 +3217,7 @@ static int _bd_read(BLURAY *bd, unsigned char *buf, int len, int announce)
+                 int r = _read_block(bd, st, bd->int_buf);
+                 if (r > 0) {
+ 
++                    _update_ig_stream(bd);
+                     if (st->ig_pid > 0 && bd->menu_timing) {
+                         _read_menu_block(bd, st->ig_pid, bd->int_buf);
+                     } else if (st->ig_pid > 0) {
+@@ -3445,11 +3458,57 @@ static int _find_ig_stream(BLURAY *bd, uint16_t *pid, int *sub_path_idx, unsigne
+     return 0;
+ }
+ 
++/* the clip of a sub path that has the menu of the current play item */
++static const NAV_CLIP *_find_ig_clip(BLURAY *bd, int sub_path_idx, unsigned sub_clip_idx)
++{
++    const NAV_SUB_PATH  *path;
++    const MPLS_SUB       *sub;
++    unsigned main_clip_idx = bd->st0.clip ? bd->st0.clip->ref : 0;
++    unsigned ii, found, sync = 0;
++
++    if (sub_path_idx < 0 || (unsigned)sub_path_idx >= bd->title->sub_path_count ||
++        bd->title->sub_path[sub_path_idx].clip_list.count < 1) {
++        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "_find_ig_clip(): invalid sub-path %d\n", sub_path_idx);
++        return NULL;
++    }
++    path = &bd->title->sub_path[sub_path_idx];
++    sub  = &bd->title->pl->sub_path[sub_path_idx];
++
++    /* more than one: the first of those that go with the last play item up to this one */
++    found = sub_clip_idx < path->clip_list.count ? sub_clip_idx : 0;
++    for (ii = 0; ii < path->clip_list.count && path->clip_list.count > 1; ii++) {
++        unsigned item = sub->sub_play_item[ii].sync_play_item_id;
++        if (item <= main_clip_idx && item > sync) {
++            sync  = item;
++            found = ii;
++        }
++    }
++
++    return &path->clip_list.clip[found];
++}
++
++static int _preload_ig_clip(BLURAY *bd, const NAV_CLIP *clip)
++{
++    if (bd->st_ig.clip == clip) {
++        return 1;
++    }
++
++    _close_preload(&bd->st_ig);
++    bd->st_ig.clip = clip;
++    if (!_preload_m2ts(bd, &bd->st_ig)) {
++        _close_preload(&bd->st_ig);
++        return 0;
++    }
++
++    return 1;
++}
++
+ static int _preload_ig_subpath(BLURAY *bd)
+ {
+     int      ig_subpath = -1;
+     unsigned ig_subclip = 0;
+     uint16_t ig_pid     = 0;
++    const NAV_CLIP *clip;
+ 
+     if (!bd->graphics_controller) {
+         return 0;
+@@ -3461,28 +3520,12 @@ static int _preload_ig_subpath(BLURAY *bd)
+         return 0;
+     }
+ 
+-    if (ig_subclip >= bd->title->sub_path[ig_subpath].clip_list.count) {
+-        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "_preload_ig_subpath(): invalid subclip id\n");
++    clip = _find_ig_clip(bd, ig_subpath, ig_subclip);
++    if (!clip) {
+         return -1;
+     }
+ 
+-    if (bd->st_ig.clip == &bd->title->sub_path[ig_subpath].clip_list.clip[ig_subclip]) {
+-        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "_preload_ig_subpath(): subpath already loaded");
+-        //return 1;
+-    }
+-
+-    bd->st_ig.clip = &bd->title->sub_path[ig_subpath].clip_list.clip[ig_subclip];
+-
+-    if (bd->title->sub_path[ig_subpath].clip_list.count > 1) {
+-        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "_preload_ig_subpath(): multi-clip sub paths not supported\n");
+-    }
+-
+-    if (!_preload_m2ts(bd, &bd->st_ig)) {
+-        _close_preload(&bd->st_ig);
+-        return 0;
+-    }
+-
+-    return 1;
++    return _preload_ig_clip(bd, clip);
+ }
+ 
+ static int _preload_subpaths(BLURAY *bd)
+@@ -3502,28 +3545,85 @@ static int _init_ig_stream(BLURAY *bd)
+     int      ig_subpath = -1;
+     unsigned ig_subclip = 0;
+     uint16_t ig_pid     = 0;
++    const NAV_CLIP *clip;
+ 
+     bd->st0.ig_pid = 0;
++    bd->ig_clip    = NULL;
++    bd->ig_check   = 0;
++    bd->ig_active  = 0;
+ 
+     if (!bd->title || !bd->graphics_controller) {
+         return 0;
+     }
+ 
++    bd->ig_active = 1;
+     _find_ig_stream(bd, &ig_pid, &ig_subpath, &ig_subclip);
+ 
+-    /* decode already preloaded IG sub-path */
+-    if (bd->st_ig.clip) {
+-        gc_decode_ts(bd->graphics_controller, ig_pid, bd->st_ig.buf, SPN(bd->st_ig.clip_size) / 32, -1);
+-        return 1;
+-    }
+-
+     /* store PID of main path embedded IG stream */
+     if (ig_subpath < 0) {
+         bd->st0.ig_pid = ig_pid;
+         return 1;
+     }
+ 
+-    return 0;
++    /* decode IG sub-path, already preloaded unless the playlist starts at another play item */
++    clip = _find_ig_clip(bd, ig_subpath, ig_subclip);
++    if (!clip || !_preload_ig_clip(bd, clip)) {
++        return 0;
++    }
++    gc_decode_ts(bd->graphics_controller, ig_pid, bd->st_ig.buf, SPN(bd->st_ig.clip_size) / 32, -1);
++    bd->ig_clip = clip;
++
++    return 1;
++}
++
++/* The menu of the play item that is read from now on, or of another IG stream that the disc chose:
++ * the streams of each play item are its own. A menu that goes on stays as it is, with its page and
++ * its selected button, and so does the one on screen where the play item has none. */
++static void _update_ig_stream(BLURAY *bd)
++{
++    int      ig_subpath = -1;
++    unsigned ig_subclip = 0;
++    uint16_t ig_pid     = 0;
++    const NAV_CLIP *clip;
++
++    if (!bd->ig_check) {
++        return;
++    }
++    bd->ig_check = 0;
++
++    if (!bd->ig_active || bd->title_type != title_hdmv || !bd->title || !bd->st0.clip ||
++        !_find_ig_stream(bd, &ig_pid, &ig_subpath, &ig_subclip)) {
++        return;
++    }
++
++    if (ig_subpath < 0) {
++        if (bd->st0.ig_pid != ig_pid) {
++            BD_DEBUG(DBG_BLURAY, "the menu is now in the main path, pid 0x%04x\n", ig_pid);
++            gc_end_menu_stream(bd->graphics_controller);
++            bd->st0.ig_pid = ig_pid;
++            bd->ig_clip    = NULL;
++        }
++        return;
++    }
++
++    clip = _find_ig_clip(bd, ig_subpath, ig_subclip);
++    if (!clip || clip == bd->ig_clip || !_preload_ig_clip(bd, clip)) {
++        return;
++    }
++
++    BD_DEBUG(DBG_BLURAY, "the menu is now that of clip %s\n", clip->name);
++    gc_end_menu_stream(bd->graphics_controller);
++    bd->st0.ig_pid = 0;
++    bd->ig_clip    = clip;
++
++    if (bd->menu_timing) {
++        /* it comes with the first picture of the play item */
++        gc_read_menu_ts(bd->graphics_controller, ig_pid, bd->st_ig.buf, SPN(bd->st_ig.clip_size) / 32,
++                        (int64_t)bd->st0.clip->in_time << 1);
++    } else if (gc_decode_ts(bd->graphics_controller, ig_pid, bd->st_ig.buf,
++                            SPN(bd->st_ig.clip_size) / 32, -1) > 0) {
++        _run_gc(bd, GC_CTRL_INIT_MENU, 0);
++    }
+ }
+ 
+ /*
+@@ -3573,6 +3673,8 @@ static void _close_playlist(BLURAY *bd)
+     _close_m2ts(&bd->st0);
+     _close_preload(&bd->st_ig);
+     _close_preload(&bd->st_textst);
++    bd->ig_clip   = NULL;
++    bd->ig_active = 0;
+ 
+     nav_title_close(&bd->title);
+ 
+@@ -4724,6 +4826,8 @@ static void _process_psr_change_event(BLURAY *bd, const BD_PSR_EVENT *ev)
+ 
+         case PSR_IG_STREAM_ID:
+             _queue_event(bd, BD_EVENT_IG_STREAM, ev->new_val);
++            /* (the program of the disc runs: its menu is changed with the next read) */
++            bd->ig_check = 1;
+             break;
+ 
+         case PSR_PRIMARY_AUDIO_ID:
+@@ -5222,13 +5326,15 @@ static int _read_ext(BLURAY *bd, unsigned char *buf, int len, BD_EVENT *event)
+             }
+         }
+ 
++        _update_ig_stream(bd);
++
+         if (bd->menu_timing) {
+             _open_menu_pages(bd);
+-            if (!bd->hdmv_suspended) {
+-                /* a page acted by itself: its commands run with the next read */
+-                _get_event(bd, event);
+-                return 0;
+-            }
++        }
++        if (!bd->hdmv_suspended) {
++            /* a page acted by itself: its commands run with the next read */
++            _get_event(bd, event);
++            return 0;
+         }
+ 
+         if (bd->gc_status & GC_STATUS_ANIMATE) {
+diff --git a/src/libbluray/decoders/graphics_controller.c b/src/libbluray/decoders/graphics_controller.c
+index 2a775dc..60a68dd 100644
+--- a/src/libbluray/decoders/graphics_controller.c
++++ b/src/libbluray/decoders/graphics_controller.c
+@@ -966,7 +966,8 @@ static int _is_after(uint32_t a, uint32_t b)
+     return (int32_t)(a - b) > 0;
+ }
+ 
+-unsigned gc_read_menu_ts(GRAPHICS_CONTROLLER *gc, uint16_t pid, uint8_t *block, unsigned num_blocks)
++unsigned gc_read_menu_ts(GRAPHICS_CONTROLLER *gc, uint16_t pid, uint8_t *block, unsigned num_blocks,
++                         int64_t pts)
+ {
+     unsigned before, waiting = 0;
+ 
+@@ -981,7 +982,7 @@ unsigned gc_read_menu_ts(GRAPHICS_CONTROLLER *gc, uint16_t pid, uint8_t *block,
+     }
+     if (gc->igp) {
+         before  = graphics_processor_waiting(gc->igp, 0, NULL);
+-        waiting = graphics_processor_read_ts(gc->igp, pid, block, num_blocks);
++        waiting = graphics_processor_read_ts(gc->igp, pid, block, num_blocks, pts);
+         if (waiting > before) {
+             gc->last_page += waiting - before;
+         }
+@@ -1044,6 +1045,15 @@ int gc_next_page(GRAPHICS_CONTROLLER *gc, uint32_t upto)
+     return result;
+ }
+ 
++void gc_end_menu_stream(GRAPHICS_CONTROLLER *gc)
++{
++    if (gc) {
++        bd_mutex_lock(&gc->mutex);
++        graphics_processor_end_stream(gc->igp);
++        bd_mutex_unlock(&gc->mutex);
++    }
++}
++
+ void gc_drop_pages(GRAPHICS_CONTROLLER *gc)
+ {
+     if (gc) {
+diff --git a/src/libbluray/decoders/graphics_controller.h b/src/libbluray/decoders/graphics_controller.h
+index e8e9759..01f95af 100644
+--- a/src/libbluray/decoders/graphics_controller.h
++++ b/src/libbluray/decoders/graphics_controller.h
+@@ -123,10 +123,17 @@ BD_PRIVATE int                  gc_decode_ts(GRAPHICS_CONTROLLER *p,
+  * they are read, and what is open stays as it is, until the player says that the picture is there.
+  */
+ 
+-/* Take in data of the IG stream of the main path. @return the number of pages that wait */
++/* Take in data of an IG stream. pts: when its pages are presented, where that is not the time that
++ * they carry (the clip of a sub path has a clock of its own), or -1. @return the number of pages
++ * that wait */
+ BD_PRIVATE unsigned             gc_read_menu_ts(GRAPHICS_CONTROLLER *p,
+                                                 uint16_t pid,
+-                                                uint8_t *block, unsigned num_blocks);
++                                                uint8_t *block, unsigned num_blocks,
++                                                int64_t pts);
++
++/* What comes next is another IG stream: the pages that were read whole go on waiting, and the
++ * beginning of one that will not end is let go */
++BD_PRIVATE void                 gc_end_menu_stream(GRAPHICS_CONTROLLER *p);
+ 
+ /* The first page that waits with a number after 'after': its number and its presentation time in
+  * the clip (90 kHz). @return the number of pages that wait after it, and it; 0, none */
+diff --git a/src/libbluray/decoders/graphics_processor.c b/src/libbluray/decoders/graphics_processor.c
+index 47dd3d8..40ebf24 100644
+--- a/src/libbluray/decoders/graphics_processor.c
++++ b/src/libbluray/decoders/graphics_processor.c
+@@ -624,7 +624,7 @@ static int _queue_ts(GRAPHICS_PROCESSOR *p, uint16_t pid, uint8_t *unit, unsigne
+ {
+     unsigned ii;
+ 
+-    if (pid != p->pid) {
++    if (pid != p->pid && p->pid) {
+         m2ts_demux_free(&p->demux);
+         pes_buffer_free(&p->queue);
+     }
+@@ -692,14 +692,52 @@ unsigned graphics_processor_waiting(GRAPHICS_PROCESSOR *p, unsigned idx, int64_t
+     return num;
+ }
+ 
+-unsigned graphics_processor_read_ts(GRAPHICS_PROCESSOR *p, uint16_t pid, uint8_t *unit, unsigned num_units)
++unsigned graphics_processor_read_ts(GRAPHICS_PROCESSOR *p, uint16_t pid, uint8_t *unit, unsigned num_units,
++                                    int64_t pts)
+ {
++    PES_BUFFER *seg, *last = p->queue;
++
++    while (last && last->next) {
++        last = last->next;
++    }
+     if (!_queue_ts(p, pid, unit, num_units)) {
+         return 0;
+     }
++    if (pts >= 0) {
++        for (seg = last ? last->next : p->queue; seg; seg = seg->next) {
++            seg->pts = seg->dts = pts;
++        }
++    }
+     return graphics_processor_waiting(p, 0, NULL);
+ }
+ 
++void graphics_processor_end_stream(GRAPHICS_PROCESSOR *p)
++{
++    PES_BUFFER *seg, *last = NULL;
++    unsigned    composition = 0;
++
++    if (!p) {
++        return;
++    }
++
++    /* the end of the last display set that graphics_processor_waiting() counts */
++    for (seg = p->queue; seg && _join_segment_fragments(seg); seg = seg->next) {
++        if (seg->len <= 2) {
++            continue;
++        }
++        if (seg->buf[0] == PGS_IG_COMPOSITION) {
++            composition = 1;
++        } else if (seg->buf[0] == PGS_END_OF_DISPLAY && composition) {
++            composition = 0;
++            last        = seg;
++        }
++    }
++
++    pes_buffer_free(last ? &last->next : &p->queue);
++    m2ts_demux_free(&p->demux);
++    p->pid = 0;
++}
++
+ int graphics_processor_decode_next(GRAPHICS_PROCESSOR *p, PG_DISPLAY_SET **s)
+ {
+     return graphics_processor_decode_pes(s, &p->queue, -1);
+diff --git a/src/libbluray/decoders/graphics_processor.h b/src/libbluray/decoders/graphics_processor.h
+index 7dff52b..833fa04 100644
+--- a/src/libbluray/decoders/graphics_processor.h
++++ b/src/libbluray/decoders/graphics_processor.h
+@@ -92,11 +92,19 @@ graphics_processor_decode_ts(GRAPHICS_PROCESSOR *p,
+ /**
+  *  Take data in without decoding it: the display sets wait in the queue
+  *
++ * @param pts  their presentation time in place of the one that they carry, or -1
+  * @return the number of complete interactive (IG) display sets in the queue
+  */
+ BD_PRIVATE unsigned
+ graphics_processor_read_ts(GRAPHICS_PROCESSOR *p,
+-                           uint16_t pid, uint8_t *unit, unsigned num_units);
++                           uint16_t pid, uint8_t *unit, unsigned num_units, int64_t pts);
++
++/**
++ *  The stream ends here: what comes next is of another one. The complete interactive (IG) display
++ *  sets stay in the queue, and what was read after them is let go.
++ */
++BD_PRIVATE void
++graphics_processor_end_stream(GRAPHICS_PROCESSOR *p);
+ 
+ /**
+  *  The complete interactive (IG) display sets that wait in the queue

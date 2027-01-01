@@ -1,0 +1,989 @@
+From 5369151489c18f3f9c78986e45cc916492347339 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:12:23 +0000
+Subject: [PATCH 9130/9130] bdj: Advance from the last confirmed playlist mark
+
+Several chapter marks can share one access point. Reading only the
+presentation time after a seek can select the same mark over and
+over. Track the accepted mark within the current source and verify
+the native position before using it again.
+
+Keep an explicit selection separate from time-based playback. An
+unconfirmed move, another seek or a playlist change invalidates the
+position. Retire the native bridge only after the player callbacks
+have finished. The public disc interface stays the same.
+---
+ src/libbluray/bdj/bdj.c                       |   7 +
+ .../media/content/playlist/Handler.java       | 106 ++++++++++
+ .../content/playlist/MarkNavigation.java      | 185 ++++++++++++++++++
+ .../content/playlist/PlaybackControlImpl.java |   6 +
+ src/libbluray/bdj/native/mark_bridge.h        |  68 +++++++
+ src/libbluray/bdj/native/register_native.c    |   4 +
+ src/libbluray/bluray.c                        | 151 ++++++++++++--
+ src/libbluray/bluray_internal.h               |   9 +
+ src/libbluray/mark_receipt.h                  |  59 ++++++
+ src/libbluray/remote/bdr_server.c             |   2 +-
+ 10 files changed, 582 insertions(+), 15 deletions(-)
+ create mode 100644 src/libbluray/bdj/java/org/videolan/media/content/playlist/MarkNavigation.java
+ create mode 100644 src/libbluray/bdj/native/mark_bridge.h
+ create mode 100644 src/libbluray/mark_receipt.h
+
+diff --git a/src/libbluray/bdj/bdj.c b/src/libbluray/bdj/bdj.c
+index 21f930f695a66881a180b5fcf5b48f750671021b..f4f515f659a33d41b3d4211dec7d784e8fb59fad 100644
+--- a/src/libbluray/bdj/bdj.c
++++ b/src/libbluray/bdj/bdj.c
+@@ -29,6 +29,7 @@
+ #endif
+ 
+ #include "native/register_native.h"
++#include "bluray_internal.h"
+ 
+ #include "file/file.h"
+ #include "file/dirs.h"
+@@ -67,6 +68,7 @@ struct bdjava_s {
+ #endif
+     void   *h_libjvm;
+     JavaVM *jvm;
++    struct bluray *owner;
+ };
+ 
+ typedef jint (JNICALL * fptr_JNI_CreateJavaVM) (JavaVM **pvm, void **penv,void *args);
+@@ -1206,6 +1208,9 @@ BDJAVA* bdj_open(const char *path, struct bluray *bd,
+         return NULL;
+     }
+ 
++    /* An initialization failure closes an unpublished instance. */
++    bdjava->owner = bd;
++
+     /* detach java main thread (CreateJavaVM attachs calling thread to JVM) */
+     (*bdjava->jvm)->DetachCurrentThread(bdjava->jvm);
+ 
+@@ -1244,6 +1249,8 @@ void bdj_close(BDJAVA *bdjava)
+             (*env)->DeleteLocalRef(env, shutdown_class);
+         }
+ 
++        if (bdjava->owner)
++            bdpriv_retire_bdj(bdjava->owner, bdjava);
+         bdj_unregister_native_methods(env);
+ 
+         if (attach) {
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+index 14910d157768b0e1764a6acef5cb6603b9ce444b..eb3090db4394efc965fdc9b5a0e59dad7ebfa31d 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+@@ -103,6 +103,7 @@ public class Handler extends BDHandler {
+         /* commit changes and prefetch */
+         synchronized (this) {
+ 
++            navigation.reset();
+             sourceLocator = newLocator;
+             currentLocator = null;
+             pi = newPi;
+@@ -189,6 +190,7 @@ public class Handler extends BDHandler {
+     protected ControllerErrorEvent doStart(Time at) {
+         synchronized (this) {
+             if (at != null) {
++                navigation.reset();
+                 try {
+                     Libbluray.seekTime((long)(at.getSeconds() * FROM_SECONDS));
+                 } catch (Exception e) {
+@@ -208,6 +210,7 @@ public class Handler extends BDHandler {
+     }
+ 
+     protected ControllerErrorEvent doStop(boolean eof) {
++        navigation.reset();
+         Libbluray.selectRate(0.0f, false);
+         if (!eof) {
+             Libbluray.stopPlaylist();
+@@ -217,6 +220,7 @@ public class Handler extends BDHandler {
+ 
+     protected void doSeekTime(Time at) {
+         synchronized (this) {
++            navigation.reset();
+             if ((state == Prefetched) || (state == Started)) {
+                 try {
+                     Libbluray.seekTime((long)(at.getSeconds() * FROM_SECONDS));
+@@ -515,6 +519,7 @@ public class Handler extends BDHandler {
+                 throw new ClockStartedError();
+             }
+ 
++            navigation.reset();
+             this.pi = newPi;
+             this.sourceLocator = locator;
+             this.currentLocator = null;
+@@ -526,9 +531,109 @@ public class Handler extends BDHandler {
+         }
+     }
+ 
++    private final MarkNavigation navigation = new MarkNavigation();
++    private volatile Thread commandThread;
++
++    protected ControllerErrorEvent doRealize() {
++        commandThread = Thread.currentThread();
++        return super.doRealize();
++    }
++
++    protected ControllerErrorEvent doDeallocate() {
++        navigation.reset();
++        return super.doDeallocate();
++    }
++
++    protected ControllerErrorEvent doClose() {
++        navigation.reset();
++        commandThread = null;
++        return super.doClose();
++    }
++
++    // Before prefetch, preserve the source locator path. The same path also
++    // works with a library built before guarded seeks were available.
++    Boolean moveMark(int direction, int value) {
++        MarkAction action;
++        synchronized (this) {
++            if (state != Prefetched && state != Started)
++                return null;
++            if (pi == null || pi.getMarks() == null)
++                return Boolean.FALSE;
++            long revision = MarkNavigation.revision();
++            if (revision < 0)
++                return null;
++            if (revision == 0)
++                return Boolean.FALSE;
++            action = new MarkAction(revision, direction, value);
++            if (action.request == null)
++                return Boolean.FALSE;
++        }
++
++        if (Thread.currentThread() == commandThread) {
++            action.doAction();
++        } else {
++            // A caller may hold the player monitor around the whole call.
++            // The command thread needs it for getState and updateTime.
++            if (Thread.holdsLock(this))
++                return Boolean.FALSE;
++            commandQueue.put(action);
++            action.waitEnd();
++        }
++        return Boolean.valueOf(action.moved);
++    }
++
++    // Keep the caller's selection unless another move finishes first.
++    private final class MarkAction extends BDJAction implements MarkNavigation.Media {
++        private final MarkNavigation.Request request;
++        private final int playlist;
++        private final org.videolan.TIMark[] marks;
++        private volatile boolean moved;
++
++        MarkAction(long revision, int direction, int value) {
++            playlist = pi.getPlaylist();
++            marks = pi.getMarks();
++            request = navigation.request(revision, direction, value, this);
++        }
++
++        public int count() { return marks.length; }
++        public int kind(int index) { return marks[index].getType(); }
++        public long time(int index) { return marks[index].getStartNanoseconds(); }
++        public long now() { return getMediaNanoseconds(); }
++        public long revision() { return MarkNavigation.revision(); }
++
++        public long seek(int index, long expected) {
++            if (!navigation.current(request))
++                return 0;
++            long after = MarkNavigation.seek(playlist, index, expected);
++            if (after <= 0)
++                return 0;
++            Time actual = new Time(Libbluray.tellTime() * TO_SECONDS);
++            synchronized (Handler.this) {
++                if (!navigation.current(request) || revision() != after)
++                    return 0;
++                updateTime(actual);
++            }
++            return after;
++        }
++
++        protected void doAction() {
++            try {
++                int current = Handler.this.getState();
++                if (current == Prefetched || current == Started)
++                    moved = navigation.run(request, this);
++            } catch (Error err) {
++                // BDJAction.process only completes the wait after Exception.
++                abort();
++                throw err;
++            }
++        }
++    }
++
+     protected void seekMark(int mark) throws IllegalArgumentException {
+         if ((pi == null) || (mark < 0) || (mark >= pi.getMarkCount()))
+             throw new IllegalArgumentException();
++        if (moveMark(0, mark) != null)
++            return;
+         PlaylistPlayerAction action = new PlaylistPlayerAction(
+                 this, PlaylistPlayerAction.ACTION_SEEK_MARK, mark);
+         commandQueue.put(action);
+@@ -563,6 +668,7 @@ public class Handler extends BDHandler {
+                 }
+                 break;
+             case ACTION_SEEK_PLAYITEM:
++                player.navigation.reset();
+                 if ((player.getState() == Prefetched) || (player.getState() == Started)) {
+                     Libbluray.seekPlayItem(param);
+                     player.updateTime(new Time(Libbluray.tellTime() * TO_SECONDS));
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/MarkNavigation.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/MarkNavigation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a41129c3d8d9828db3cbeedca9fa51f47ef1f0bf
+--- /dev/null
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/MarkNavigation.java
+@@ -0,0 +1,185 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++package org.videolan.media.content.playlist;
++
++/** One instance per playlist player. Only its existing command queue moves it. */
++final class MarkNavigation {
++    private static final int ENTRY = 1;
++    private static final int LINK = 2;
++
++    private static native long revisionN();
++    private static native long seekN(int playlist, int index, long revision);
++
++    static long revision() {
++        try {
++            return revisionN();
++        } catch (UnsatisfiedLinkError unavailable) {
++            // An older native library can still use the existing mark calls.
++            return -1;
++        }
++    }
++
++    static long seek(int playlist, int index, long expected) {
++        try {
++            return seekN(playlist, index, expected);
++        } catch (UnsatisfiedLinkError unavailable) {
++            // A partial registration cannot prove that the reader moved.
++            return 0;
++        }
++    }
++
++    interface Media {
++        int count();
++        int kind(int index);
++        long time(int index);
++        long now();
++        long revision();
++        // Guard the seek under the disc mutex. Refresh the player clock from
++        // the reader, never from the mark. Return zero on failure.
++        long seek(int index, long expected);
++    }
++
++    // The command thread alone publishes completed moves. A caller can see
++    // the new native revision before the player's clock has been refreshed.
++    // Keep the identity of the published view as well as its revision.
++    private static final class Position {
++        final Object source;
++        final long first;
++        final long last;
++        final long landed;
++        final long target;
++        final int kind;
++
++        Position(Object source, long first, long last, long landed, long start, int kind) {
++            this.source = source;
++            this.first = first;
++            this.last = last;
++            this.landed = landed;
++            this.target = landed < start ? start : -1;
++            this.kind = kind;
++        }
++
++        boolean matches(Object current, long revision) {
++            return current == source && last == revision;
++        }
++
++        long from(int type, long clock) {
++            return type == kind && target > clock ? target : clock;
++        }
++    }
++
++    static final class Request {
++        private final Object source;
++        private final Position seen;
++        private final long issued;
++        private final int direction;
++        private final int value;
++        private final int selected;
++
++        private Request(Object source, Position seen, long issued, int direction, int value, int selected) {
++            this.source = source;
++            this.seen = seen;
++            this.issued = issued;
++            this.direction = direction;
++            this.value = value;
++            this.selected = selected;
++        }
++    }
++
++    private volatile Object source = new Object();
++    private volatile Position position;
++    private boolean busy;
++
++    // Replace on source selection, transport reset, stop or release. A cached
++    // playlist object can outlive its playback session.
++    void reset() {
++        source = new Object();
++    }
++
++    // Choose at the time of the call. Merely waiting for the command thread
++    // must never change this selection or turn a no-op into a seek.
++    Request request(long revision, int direction, int value, Media media) {
++        if (direction < -1 || direction > 1 ||
++                (direction == 0 ? value < 0 : value != ENTRY && value != LINK))
++            throw new IllegalArgumentException();
++        Object current = source;
++        Position seen = position;
++        long from = direction == 0 ? 0 : media.now();
++        if (seen != null && seen.matches(current, revision))
++            from = seen.from(value, from);
++        int selected = select(media, direction, value, from);
++        return selected < 0 ? null : new Request(current, seen, revision, direction, value, selected);
++    }
++
++    boolean current(Request request) {
++        return request != null && request.source == source;
++    }
++
++    // Direction zero is an explicit mark index. Other requests carry the
++    // mark type. Preserve file order, strict comparisons and equal timestamps.
++    static int select(Media media, int direction, int value, long position) {
++        int count = media.count();
++        if (direction == 0)
++            return value >= 0 && value < count ? value : -1;
++        for (int i = direction > 0 ? 0 : count - 1; i >= 0 && i < count; i += direction) {
++            if (media.kind(i) == value &&
++                    (direction > 0 ? media.time(i) > position : media.time(i) < position))
++                return i;
++        }
++        return -1;
++    }
++
++    boolean run(Request request, Media media) {
++        if (busy || !current(request))
++            return false;
++        busy = true;
++        boolean attempted = false;
++        Position confirmed = null;
++        try {
++            long before = media.revision();
++            if (before <= 0 || before == Long.MAX_VALUE)
++                return false;
++
++            Position previous = position;
++            boolean related = previous != null && previous.matches(request.source, before);
++            int index = request.selected;
++            if (request.seen == previous) {
++                if (request.issued != before)
++                    return false;
++            } else {
++                // Another command finished first. Only an uninterrupted
++                // chain of our own confirmed moves can change the origin.
++                if (!related || request.issued < previous.first || request.issued > before)
++                    return false;
++                if (request.direction != 0)
++                    index = select(media, request.direction, request.value,
++                            previous.from(request.value, previous.landed));
++            }
++            if (index < 0 || !current(request))
++                return false;
++
++            long start = media.time(index);
++            int kind = media.kind(index);
++            long origin = related ? previous.first : before;
++            if (!current(request))
++                return false;
++            attempted = true;
++            long after = media.seek(index, before);
++            if (after != before + 1 || media.revision() != after || !current(request))
++                return false;
++            long landed = media.now();
++            if (!current(request) || media.revision() != after)
++                return false;
++            confirmed = new Position(request.source, origin, after, landed, start, kind);
++            return true;
++        } finally {
++            busy = false;
++            if (attempted) {
++                // A failed seek must also invalidate requests captured while
++                // it was running, even if no earlier position was published.
++                position = confirmed != null ? confirmed : new Position(null, 0, 0, 0, 0, 0);
++            }
++        }
++    }
++}
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/PlaybackControlImpl.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/PlaybackControlImpl.java
+index ba7ae082a00d7dc5a52c45219897f535a8cfcf39..16cd6ec238d7013b0767bc155e2178c50c539a6e 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/PlaybackControlImpl.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/PlaybackControlImpl.java
+@@ -54,6 +54,9 @@ public class PlaybackControlImpl implements PlaybackControl {
+     public boolean skipToNextMark(int type) throws IllegalArgumentException {
+         if ((type != TIMark.MARK_TYPE_ENTRY) && (type != TIMark.MARK_TYPE_LINK))
+             throw new IllegalArgumentException();
++        Boolean moved = player.moveMark(1, type);
++        if (moved != null)
++            return moved.booleanValue();
+         PlaylistInfo pi = player.getPlaylistInfo();
+         if (pi == null)
+             return false;
+@@ -74,6 +77,9 @@ public class PlaybackControlImpl implements PlaybackControl {
+     public boolean skipToPreviousMark(int type) throws IllegalArgumentException {
+         if ((type != TIMark.MARK_TYPE_ENTRY) && (type != TIMark.MARK_TYPE_LINK))
+             throw new IllegalArgumentException();
++        Boolean moved = player.moveMark(-1, type);
++        if (moved != null)
++            return moved.booleanValue();
+         PlaylistInfo pi = player.getPlaylistInfo();
+         if (pi == null)
+             return false;
+diff --git a/src/libbluray/bdj/native/mark_bridge.h b/src/libbluray/bdj/native/mark_bridge.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..68dc9a53069cc6343ee9a19413b62031b93ada15
+--- /dev/null
++++ b/src/libbluray/bdj/native/mark_bridge.h
+@@ -0,0 +1,68 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef BDJ_MARK_BRIDGE_H
++#define BDJ_MARK_BRIDGE_H
++
++#include <stdint.h>
++#include <jni.h>
++
++/* The same class loader as the registered playlist helper. A Java caller
++ * supplies neither the disc pointer nor the class that owns it. */
++static struct bluray *_mark_disc(JNIEnv *env)
++{
++    jclass holder = (*env)->FindClass(env, "org/videolan/Libbluray");
++    if (!holder)
++        return NULL;
++
++    jfieldID field = (*env)->GetStaticFieldID(env, holder, "nativePointer", "J");
++    jlong pointer = field ? (*env)->GetStaticLongField(env, holder, field) : 0;
++    (*env)->DeleteLocalRef(env, holder);
++    return (struct bluray *)(intptr_t)pointer;
++}
++
++static jlong JNICALL _mark_revision(JNIEnv *env, jclass cls)
++{
++    (void)cls;
++    return bdpriv_mark_revision(_mark_disc(env));
++}
++
++static jlong JNICALL _mark_seek(JNIEnv *env, jclass cls, jint playlist, jint index, jlong revision)
++{
++    (void)cls;
++    return bdpriv_seek_mark_checked(_mark_disc(env), playlist, index, revision);
++}
++
++static int _mark_bind(JNIEnv *env, int install)
++{
++    static const JNINativeMethod methods[] = {
++        { (char *)(uintptr_t)"seekN", (char *)(uintptr_t)"(IIJ)J", (void *)(uintptr_t)_mark_seek },
++        { (char *)(uintptr_t)"revisionN", (char *)(uintptr_t)"()J", (void *)(uintptr_t)_mark_revision }
++    };
++    jclass cls = (*env)->FindClass(env, "org/videolan/media/content/playlist/MarkNavigation");
++    if (!cls) {
++        /* An older jar has no mark helper and uses the original seek API. */
++        jthrowable failure = (*env)->ExceptionOccurred(env);
++        if (!failure)
++            return 0;
++        (*env)->ExceptionClear(env);
++        jclass missing = (*env)->FindClass(env, "java/lang/NoClassDefFoundError");
++        int old = missing && (*env)->IsInstanceOf(env, failure, missing);
++        if (missing)
++            (*env)->DeleteLocalRef(env, missing);
++        (*env)->DeleteLocalRef(env, failure);
++        return old;
++    }
++    jint status = install ? (*env)->RegisterNatives(env, cls, methods,
++                              (jint)(sizeof(methods) / sizeof(methods[0])))
++                          : (*env)->UnregisterNatives(env, cls);
++    (*env)->DeleteLocalRef(env, cls);
++    if ((*env)->ExceptionCheck(env)) {
++        (*env)->ExceptionDescribe(env);
++        (*env)->ExceptionClear(env);
++        return 0;
++    }
++    return status == JNI_OK;
++}
++
++#endif
+diff --git a/src/libbluray/bdj/native/register_native.c b/src/libbluray/bdj/native/register_native.c
+index dc6ebb195a342df8785650bbce1faa6747d06d40..6f06484a0b798dead4629cc732de639b933ae951 100644
+--- a/src/libbluray/bdj/native/register_native.c
++++ b/src/libbluray/bdj/native/register_native.c
+@@ -22,6 +22,8 @@
+ #endif
+ 
+ #include "register_native.h"
++#include "bluray_internal.h"
++#include "mark_bridge.h"
+ 
+ #include "util/logging.h"
+ 
+@@ -120,11 +122,13 @@ int bdj_register_native_methods(JNIEnv *env)
+         Java_java_awt_BDGraphics_methods,
+         Java_java_awt_BDGraphics_methods_count);
+ 
++    result *= _mark_bind(env, 1);
+     return result;
+ }
+ 
+ void bdj_unregister_native_methods(JNIEnv *env)
+ {
++    _mark_bind(env, 0);
+     _unregister_methods(env, "java/awt/BDGraphicsBase");
+     _unregister_methods(env, "java/awt/BDFontMetrics");
+     _unregister_methods(env, "org/videolan/Libbluray");
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 9d85f192c6f62cbd15990421cd4fefbc63023154..64aaf225bc3c09a55a7fa066cc6fe49bff4f25c8 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -27,6 +27,7 @@
+ #include "bluray.h"
+ #include "player_settings.h"
+ #include "bluray_internal.h"
++#include "mark_receipt.h"
+ #include "keys.h"
+ #include "register.h"
+ #include "util/array.h"
+@@ -144,6 +145,8 @@ struct bluray {
+     /* mark tracking */
+     uint64_t       next_mark_pos;
+     int            next_mark;
++    BDJ_MARK_RECEIPT mark_receipt;
++    enum { marks_inactive, marks_direct, marks_active, marks_closing } mark_mode;
+ 
+     /* player state */
+     BD_REGISTERS   *regs;            /* player registers */
+@@ -256,6 +259,37 @@ struct bluray {
+ /* Stream Packet Number = byte offset / 192. Avoid 64-bit division. */
+ #define SPN(pos) (((uint32_t)((pos) >> 6)) / 3)
+ 
++/* The application thread only needs the read-side view. Writers hold the disc mutex. */
++static void _mark_changed(BLURAY *bd, int positioned)
++{
++    bd_mutex_lock(&bd->bdj_pt_view_mutex);
++    bdj_mark_changed(&bd->mark_receipt, positioned);
++    bd_mutex_unlock(&bd->bdj_pt_view_mutex);
++}
++
++/* The public testing entry point starts BD-J outside title navigation.
++ * Retain its original mark calls and invalidate pending navigation requests. */
++static void _mark_session(BLURAY *bd, int mode)
++{
++    bd_mutex_lock(&bd->mutex);
++    bd_mutex_lock(&bd->bdj_pt_view_mutex);
++    bd->mark_mode = mode;
++    bdj_mark_changed(&bd->mark_receipt, 0);
++    bd_mutex_unlock(&bd->bdj_pt_view_mutex);
++    bd_mutex_unlock(&bd->mutex);
++}
++
++int64_t bdpriv_mark_revision(BLURAY *bd)
++{
++    int64_t current;
++    if (!bd)
++        return 0;
++    bd_mutex_lock(&bd->bdj_pt_view_mutex);
++    current = bd->mark_mode == marks_active ? bd->mark_receipt.revision :
++              bd->mark_mode == marks_direct ? -1 : 0;
++    bd_mutex_unlock(&bd->bdj_pt_view_mutex);
++    return current;
++}
+ 
+ /*
+  * Library version
+@@ -1081,8 +1115,9 @@ static int _preload_m2ts(BLURAY *bd, BD_PRELOAD *p)
+ }
+ 
+ static int64_t _seek_stream(BLURAY *bd, BD_STREAM *st,
+-                            const NAV_CLIP *clip, uint32_t clip_pkt)
++                            const NAV_CLIP *clip, uint32_t clip_pkt, int *positioned)
+ {
++    *positioned = 0;
+     if (!clip)
+         return -1;
+ 
+@@ -1104,7 +1139,9 @@ static int64_t _seek_stream(BLURAY *bd, BD_STREAM *st,
+     st->clip_pos = (uint64_t)clip_pkt * 192;
+     st->clip_block_pos = (st->clip_pos / 6144) * 6144;
+ 
+-    if (file_seek(st->fp, st->clip_block_pos, SEEK_SET) < 0) {
++    const int64_t offset = file_seek(st->fp, (int64_t)st->clip_block_pos, SEEK_SET);
++    *positioned = bdj_mark_positioned(offset, st->clip_block_pos, st->clip_size);
++    if (offset < 0) {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "Unable to seek clip %s!\n", st->clip->name);
+     }
+ 
+@@ -1799,6 +1836,8 @@ int bdpriv_reg_write(BLURAY *bd, int psr, int reg, uint32_t value, uint32_t psr_
+             bd_mutex_lock(&bd->mutex);
+         }
+         int res = bd_psr_write_bits(bd->regs, reg, value, psr_value_mask);
++        if (!res && reg == PSR_TITLE_NUMBER)
++            _mark_changed(bd, 0);
+         if (psr < 102) {
+             bd_mutex_unlock(&bd->mutex);
+         }
+@@ -1924,7 +1963,7 @@ void bdpriv_bdj_bg_cb(BLURAY *bd, const unsigned *img, int w, int h,
+  * BD-J
+  */
+ 
+-static int _start_bdj(BLURAY *bd, unsigned title)
++static int _start_bdj(BLURAY *bd, unsigned title, int direct)
+ {
+     if (bd->bdjava == NULL) {
+         const char *root = disc_root(bd->disc);
+@@ -1941,13 +1980,26 @@ static int _start_bdj(BLURAY *bd, unsigned title)
+         }
+     }
+ 
++    /* Finish the previous title before exposing this one to a caller.
++     * The direct test entry, unlike title selection, has no outer lock. */
++    bd_mutex_lock(&bd->mutex);
++    if (bd->mark_mode != marks_inactive)
++        _mark_session(bd, marks_inactive);
+     _bdj_pt_reset(bd);
+-    return !bdj_process_event(bd->bdjava, BDJ_EVENT_START, title);
++    _mark_session(bd, direct ? marks_direct : marks_active);
++    bd_mutex_unlock(&bd->mutex);
++    if (bdj_process_event(bd->bdjava, BDJ_EVENT_START, title)) {
++        _mark_session(bd, marks_inactive);
++        return 0;
++    }
++    return 1;
+ }
+ 
+ static int _bdj_pt_active(BLURAY *bd)
+ {
+-    return bd->bdj_pt_enabled && !bd->bdj_pt_releasing &&
++    /* There is no next presentation after the owner drains the queue. */
++    return bd->mark_mode != marks_closing &&
++           bd->bdj_pt_enabled && !bd->bdj_pt_releasing &&
+            bd->title_type == title_bdj && bd->bdjava != NULL;
+ }
+ 
+@@ -2146,6 +2198,8 @@ static int _bdj_event(BLURAY *bd, unsigned ev, unsigned param)
+ 
+ static void _stop_bdj(BLURAY *bd)
+ {
++    if (bd->bdjava != NULL)
++        _mark_session(bd, marks_inactive);
+     _bdj_pt_reset(bd);
+     if (bd->bdjava != NULL) {
+         bdj_process_event(bd->bdjava, BDJ_EVENT_STOP, 0);
+@@ -2161,13 +2215,40 @@ static void _stop_bdj(BLURAY *bd)
+ 
+ static void _close_bdj(BLURAY *bd)
+ {
++    BDJAVA *vm;
++
++    /* The isolated service serializes stop and final close on one owner.
++     * Drain with the VM still attached. Delivery posts work to the player. */
++    bd_mutex_lock(&bd->mutex);
++    vm = bd->bdjava;
++    if (vm != NULL)
++        _mark_session(bd, marks_closing);
+     _bdj_pt_release(bd, 0, 1);
+-    if (bd->bdjava != NULL) {
+-        bdj_close(bd->bdjava);
+-        bd->bdjava = NULL;
++    bd_mutex_unlock(&bd->mutex);
++
++    /* Java can wait for a loader or player action that needs the reader.
++     * The owner keeps the disc alive until shutdown returns. */
++    if (vm != NULL) {
++        bdj_close(vm);
++        _mark_session(bd, marks_inactive);
+     }
+ }
+ 
++/* A register write can still post a status change during Java shutdown.
++ * Retire its destination under the reader lock before removing JNI methods. */
++void bdpriv_retire_bdj(BLURAY *bd, BDJAVA *vm)
++{
++    bd_mutex_lock(&bd->mutex);
++    if (bd->bdjava == vm)
++        bd->bdjava = NULL;
++    bd_mutex_unlock(&bd->mutex);
++}
++
++void bdpriv_stop_bdj_on_owner(BLURAY *bd)
++{
++    _close_bdj(bd);
++}
++
+ /*
+  * open / close
+  */
+@@ -2198,6 +2279,8 @@ BLURAY *bd_init(void)
+     bd_mutex_init(&bd->mutex);
+     bd_mutex_init(&bd->argb_buffer_mutex);
+     bd_mutex_init(&bd->bdj_pt_view_mutex);
++    bdj_mark_init(&bd->mark_receipt);
++    bd->mark_mode = marks_inactive;
+ 
+     env = getenv("LIBBLURAY_PERSISTENT_STORAGE");
+     if (env) {
+@@ -2486,8 +2569,9 @@ static int64_t _seek_internal(BLURAY *bd,
+                            int last_passed_mark)
+ {
+     int64_t result;
++    int positioned;
+ 
+-    result = _seek_stream(bd, &bd->st0, clip, clip_pkt);
++    result = _seek_stream(bd, &bd->st0, clip, clip_pkt, &positioned);
+     if (result >= 0) {
+         uint32_t media_time;
+ 
+@@ -2520,9 +2604,11 @@ static int64_t _seek_internal(BLURAY *bd,
+         }
+ 
+         BD_DEBUG(DBG_BLURAY, "Seek to %" PRIu64 "\n", bd->s_pos);
++        _mark_changed(bd, positioned);
+         return bd->s_pos;
+     }
+ 
++    _mark_changed(bd, 0);
+     return result;
+ }
+ 
+@@ -2750,6 +2836,30 @@ int64_t bd_seek_mark(BLURAY *bd, unsigned mark)
+     return bd->s_pos;
+ }
+ 
++/* Check and move in one operation. The existing seek API also returns a byte
++ * position on failure, so do not use that value as a receipt by itself. */
++int64_t bdpriv_seek_mark_checked(BLURAY *bd, int playlist, int index, int64_t expected)
++{
++    int64_t result = 0;
++    if (!bd || expected <= 0 || expected == INT64_MAX)
++        return 0;
++#ifdef HAVE_BDJ_REMOTE
++    if (bd->remote)
++        return 0;
++#endif
++    bd_mutex_lock(&bd->mutex);
++    if (bd->mark_mode == marks_active && bd->title &&
++        bdj_mark_allowed(&bd->mark_receipt, expected,
++            bd->title_type == title_bdj && bd->bdjava != NULL,
++            atoi(bd->title->name), playlist, index, bd->title->mark_list.count)) {
++        const int64_t pos = bd_seek_mark(bd, (unsigned)index);
++        if (pos >= 0)
++            result = bdj_mark_result(&bd->mark_receipt, expected);
++    }
++    bd_mutex_unlock(&bd->mutex);
++    return result;
++}
++
+ int64_t bd_seek(BLURAY *bd, uint64_t pos)
+ {
+     BDR_FORWARD(bd, bdr_seek(bd->remote, pos));
+@@ -3273,6 +3383,7 @@ static int _init_ig_stream(BLURAY *bd)
+ 
+ static void _close_playlist(BLURAY *bd)
+ {
++    _mark_changed(bd, 0);
+     /* the program left this playlist: whatever it has not been shown yet it
+      * will not be shown, so hand it over now (the behaviour without
+      * presentation timing) and forget the presented position */
+@@ -3403,6 +3514,7 @@ static int _open_playlist(BLURAY *bd, unsigned playlist, unsigned angle)
+         }
+         bd_psr_unlock(bd->regs);
+ 
++        _mark_changed(bd, 0);
+         return 1;
+     }
+     return 0;
+@@ -3438,6 +3550,10 @@ int bdpriv_seek(BLURAY *bd, int playitem, int playmark, int64_t time)
+ {
+     bd_mutex_lock(&bd->mutex);
+ 
++    if (bd->mark_mode == marks_closing) {
++        bd_mutex_unlock(&bd->mutex);
++        return 0;
++    }
+     if (playitem > 0) {
+         bd_seek_playitem(bd, playitem);
+     }
+@@ -3479,7 +3595,11 @@ int bdpriv_play_playlist_at(BLURAY *bd, int playlist, int playitem, int playmark
+ 
+     /* select + seek should be atomic (= player can't read data between select and seek to start position) */
+     bd_mutex_lock(&bd->mutex);
+-    result = _play_playlist_at(bd, playlist, playitem, playmark, time);
++    /* A negative playlist stops the current stream during Java teardown. */
++    if (bd->mark_mode == marks_closing && playlist >= 0)
++        result = 0;
++    else
++        result = _play_playlist_at(bd, playlist, playitem, playmark, time);
+     bd_mutex_unlock(&bd->mutex);
+ 
+     return result;
+@@ -3527,6 +3647,8 @@ static int _bd_select_angle(BLURAY *bd, unsigned angle, uint8_t is_uo_mask_check
+ {
+     unsigned orig_angle;
+ 
++    if (bd->mark_mode == marks_closing)
++        return 0;
+     if (bd->title == NULL) {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "Can't select angle: title not yet selected!\n");
+         return 0;
+@@ -3551,6 +3673,7 @@ static int _bd_select_angle(BLURAY *bd, unsigned angle, uint8_t is_uo_mask_check
+         return 1;
+     }
+ 
++    _mark_changed(bd, 0);
+     bd_psr_write(bd->regs, PSR_ANGLE_NUMBER, bd->title->angle + 1);
+ 
+     if (!_open_m2ts(bd, &bd->st0)) {
+@@ -4277,7 +4400,7 @@ int bd_start_bdj(BLURAY *bd, const char *start_object)
+     if (bd->disc_info.first_play_supported) {
+         t = bd->disc_info.first_play;
+         if (t && t->bdj && t->id_ref == title_num) {
+-            return _start_bdj(bd, BLURAY_TITLE_FIRST_PLAY);
++            return _start_bdj(bd, BLURAY_TITLE_FIRST_PLAY, 1);
+         }
+     }
+ 
+@@ -4286,7 +4409,7 @@ int bd_start_bdj(BLURAY *bd, const char *start_object)
+         for (ii = 0; ii <= bd->disc_info.num_titles; ii++) {
+             t = bd->disc_info.titles[ii];
+             if (t && t->bdj && t->id_ref == title_num) {
+-                return _start_bdj(bd, ii);
++                return _start_bdj(bd, ii, 1);
+             }
+         }
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "No %s.bdjo in disc index\n", start_object);
+@@ -4541,7 +4664,7 @@ static int _play_bdj(BLURAY *bd, unsigned title)
+ 
+     bd->title_type = title_bdj;
+ 
+-    result = _start_bdj(bd, title);
++    result = _start_bdj(bd, title, 0);
+     if (result <= 0) {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "Can't play BD-J title %d\n", title);
+         bd->title_type = title_undef;
+@@ -4647,7 +4770,7 @@ int bdpriv_play_title_internal(BLURAY *bd, unsigned title)
+     /* used by BD-J. Like bd_play_title() but bypasses UO mask checks. */
+     int ret;
+     bd_mutex_lock(&bd->mutex);
+-    ret = _play_title(bd, title);
++    ret = bd->mark_mode == marks_closing ? 0 : _play_title(bd, title);
+     bd_mutex_unlock(&bd->mutex);
+     return ret;
+ }
+diff --git a/src/libbluray/bluray_internal.h b/src/libbluray/bluray_internal.h
+index 68fc00f618e19ed733879cc3a931d536eefcc6d8..2a3ae423ce2c52ba3a54337e7f64193ac2a17f33 100644
+--- a/src/libbluray/bluray_internal.h
++++ b/src/libbluray/bluray_internal.h
+@@ -79,6 +79,8 @@ BD_PRIVATE void     bdpriv_select_rate(struct bluray *bd, float rate, int reason
+ 
+ /* media time for BD-J: the presented position under presentation timing */
+ BD_PRIVATE uint64_t bdpriv_bdj_tell_time(struct bluray *bd);
++BD_PRIVATE int64_t  bdpriv_mark_revision(struct bluray *bd);
++BD_PRIVATE int64_t  bdpriv_seek_mark_checked(struct bluray *bd, int playlist, int index, int64_t expected);
+ BD_PRIVATE int      bdpriv_seek(struct bluray *bd, int playitem, int playmark, int64_t time);
+ BD_PRIVATE int      bdpriv_sound_effect(struct bluray *bd, int id);
+ 
+@@ -100,6 +102,13 @@ BD_PRIVATE void  bdpriv_bdj_bg_cb(struct bluray *bd, const unsigned *img, int w,
+  * isolated BD-J host
+  */
+ 
++struct bdjava_s;
++BD_PRIVATE void  bdpriv_retire_bdj(struct bluray *bd, struct bdjava_s *vm);
++
++/* Only the serialized service loop may initiate this shutdown, without
++ * an outer reader lock. It owns the disc through the last Java callback. */
++BD_PRIVATE void  bdpriv_stop_bdj_on_owner(struct bluray *bd);
++
+ /* the 5 digits of the clip of a play item of the current playlist (name[6]); 0 if none */
+ BD_PRIVATE int   bdpriv_clip_name(struct bluray *bd, unsigned clip_ref, char *name);
+ 
+diff --git a/src/libbluray/mark_receipt.h b/src/libbluray/mark_receipt.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf593dbf1413cb51e35ff892c4cde185a2f49865
+--- /dev/null
++++ b/src/libbluray/mark_receipt.h
+@@ -0,0 +1,59 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef BDJ_MARK_RECEIPT_H
++#define BDJ_MARK_RECEIPT_H
++
++#include <stdint.h>
++
++/* Private to the disc. Publish under the presentation-view mutex. */
++typedef struct {
++    int64_t revision;
++    int positioned;
++} BDJ_MARK_RECEIPT;
++
++static inline void bdj_mark_init(BDJ_MARK_RECEIPT *receipt)
++{
++    receipt->revision = 1;
++    receipt->positioned = 0;
++}
++
++/* A discontinuity invalidates every earlier receipt, even at the same byte.
++ * Never let an exhausted counter name a previous position. */
++static inline void bdj_mark_changed(BDJ_MARK_RECEIPT *receipt, int positioned)
++{
++    if (receipt->revision > 0 && receipt->revision < INT64_MAX)
++        receipt->revision++;
++    else
++        receipt->revision = 0;
++    receipt->positioned = positioned && receipt->revision > 0;
++}
++
++/* Run the check and the seek under the disc mutex. */
++static inline int bdj_mark_allowed(const BDJ_MARK_RECEIPT *receipt, int64_t expected,
++                                   int active, int current, int requested,
++                                   int index, unsigned count)
++{
++    return active && expected > 0 && expected == receipt->revision &&
++           current >= 0 && current == requested && index >= 0 && (unsigned)index < count;
++}
++
++/* The old position and a successful seek can both return zero. Only one
++ * completed seek with a confirmed file position counts as success here. */
++static inline int64_t bdj_mark_result(const BDJ_MARK_RECEIPT *receipt, int64_t expected)
++{
++    if (expected > 0 && expected < INT64_MAX &&
++        receipt->revision == expected + 1 && receipt->positioned)
++        return receipt->revision;
++    return 0;
++}
++
++/* The file can accept a seek even at or past EOF. The reader only loads
++ * complete 6144-byte units. Check the known extent without another read. */
++static inline int bdj_mark_positioned(int64_t result, uint64_t aligned, uint64_t clip_size)
++{
++    return result >= 0 && (uint64_t)result == aligned &&
++           aligned <= clip_size && clip_size - aligned >= 6144;
++}
++
++#endif
+diff --git a/src/libbluray/remote/bdr_server.c b/src/libbluray/remote/bdr_server.c
+index 0d094fe2216c5385971986d58052243774f05389..665da74eca6c97ece07891c8572088a1861ca7e3 100644
+--- a/src/libbluray/remote/bdr_server.c
++++ b/src/libbluray/remote/bdr_server.c
+@@ -859,7 +859,7 @@ static void _do_call(BDR_SERVER *s, const SRV_MSG *msg, uint8_t *buf)
+         ret = bd_mouse_select(bd, m.a[0], (uint16_t)m.a[1], (uint16_t)m.a[2]);
+         break;
+     case BDR_OP_START_BDJ:         ret = str ? bd_start_bdj(bd, str) : 0; break;
+-    case BDR_OP_STOP_BDJ:          bd_stop_bdj(bd); break;
++    case BDR_OP_STOP_BDJ:          bdpriv_stop_bdj_on_owner(bd); break;
+     case BDR_OP_GET_TITLES:
+         ret = bd_get_titles(bd, (uint8_t)m.a[0], (uint32_t)m.a[1]);
+         break;
