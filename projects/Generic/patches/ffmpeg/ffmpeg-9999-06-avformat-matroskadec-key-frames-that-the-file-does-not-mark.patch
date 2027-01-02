@@ -1,0 +1,246 @@
+From 437dbf87be114d93ae49eca35cc1939e3f802780 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:55:59 +0000
+Subject: [PATCH] avformat/matroskadec: key frames that the file does not mark
+
+Some Matroska files mark only their first picture as a key frame. There is
+nowhere to go in them but there: a jump went back to the beginning, or read
+the whole file looking for the next one.
+
+The stream says it itself. Where a video track has no cues and no second
+marked key frame was read, the beginning of each of its pictures is looked
+at: an IDR picture or a recovery point in H.264, as its parser takes them, an
+IRAP picture in HEVC, a sequence header in MPEG-1, MPEG-2 and AV1, an entry
+point in VC-1, an intra picture in MPEG-4, and a key frame in VP8 and VP9. It
+is a few bytes, and nothing is decoded. One that was found before the file
+marked others is known again where a seek goes back to it.
+
+A file that only has cues for its other tracks is sought as one without cues.
+In a file with the cues of its video, or that marks its key frames, nothing
+is looked at, and a jump reads the same bytes as before.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ libavformat/matroskadec.c | 163 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 159 insertions(+), 4 deletions(-)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 2406b2ef4ee5abd454478357d50f52ab48ca8cd1..d67d5c5b8ecfcac931b763cf79a17bb5664fa507 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -57,6 +57,7 @@
+ #include "libavcodec/flac.h"
+ #include "libavcodec/itut35.h"
+ #include "libavcodec/mpeg4audio.h"
++#include "libavcodec/startcode.h"
+ #include "packet_internal.h"
+ 
+ #include "avformat.h"
+@@ -298,6 +299,11 @@ typedef struct MatroskaTrack {
+     /* H.264 whose CodecPrivate declares no second view: its first key frame is looked at for one
+      * (mkv_probe_mvc()) */
+     int mvc_probe;
++    /* Video: its cues, and its blocks that the file marks as key frames, up to two of each
++     * (matroska_unmarked_key()) */
++    int nb_cues;
++    int nb_marked;
++    uint64_t marked;
+ 
+     uint32_t palette[AVPALETTE_COUNT];
+     int has_palette;
+@@ -2054,11 +2060,13 @@ static void matroska_add_index_entries(MatroskaDemuxContext *matroska)
+         for (j = 0; j < pos_list->nb_elem; j++) {
+             MatroskaTrack *track = matroska_find_track_by_num(matroska,
+                                                               pos[j].track);
+-            if (track && track->stream)
++            if (track && track->stream) {
++                track->nb_cues += track->nb_cues < 2;
+                 av_add_index_entry(track->stream,
+                                    pos[j].pos + matroska->segment_start,
+                                    index[i].time / index_scale, 0, 0,
+                                    AVINDEX_KEYFRAME);
++            }
+         }
+     }
+ }
+@@ -4650,6 +4658,140 @@ fail:
+     return res;
+ }
+ 
++/**
++ * Whether decoding can start at a picture, which the stream says itself.
++ *
++ * In H.264 and HEVC each NAL unit is after its length, which the codec data say
++ * how long it is written; in the others the first thing that is there says it.
++ */
++static int matroska_starts_anew(const AVCodecParameters *par, const uint8_t *data, int size)
++{
++    const uint8_t *end = data + size;
++    const int hevc     = par->codec_id == AV_CODEC_ID_HEVC;
++    uint32_t code      = -1;
++    int length;
++
++    switch (par->codec_id) {
++    case AV_CODEC_ID_H264:
++    case AV_CODEC_ID_HEVC:
++        /* (from 00 00 01 on it is not an avcC nor an hvcC) */
++        if (par->extradata_size < (hevc ? 23 : 7) || (!par->extradata[0] && !par->extradata[1]))
++            return 0;
++        length = (par->extradata[hevc ? 21 : 4] & 3) + 1;
++        while (end - data > length + 1) {
++            uint32_t nal = 0;
++
++            for (int i = 0; i < length; i++)
++                nal = nal << 8 | *data++;
++            if (!nal || nal > end - data)
++                return 0;
++            if (hevc) {
++                const int type = data[0] >> 1 & 0x3F;
++
++                /* a slice: of an IDR, CRA or BLA picture (16 to 21), or of another */
++                if (type < 32)
++                    return type >= 16 && type <= 21;
++            } else {
++                const int type = data[0] & 0x1F;
++
++                if (type >= 1 && type <= 5)
++                    return type == 5;
++                /* a recovery point, as the parser of H.264 takes it */
++                if (type == 6)
++                    for (const uint8_t *p = data + 1, *last = data + nal; last - p > 2;) {
++                        const int sei = p[0], bytes = p[1];
++
++                        if (sei == 6)
++                            return 1;
++                        if (sei == 0xFF || bytes == 0xFF || bytes > last - p - 2)
++                            break;
++                        p += 2 + bytes;
++                    }
++            }
++            data += nal;
++        }
++        return 0;
++    case AV_CODEC_ID_MPEG1VIDEO:
++    case AV_CODEC_ID_MPEG2VIDEO:
++    case AV_CODEC_ID_MPEG4:
++    case AV_CODEC_ID_VC1:
++        while (data < end) {
++            data = avpriv_find_start_code(data, end, &code);
++            if (code >> 8 != 1)
++                return 0;
++            code &= 0xFF;
++            if (par->codec_id == AV_CODEC_ID_MPEG4) {
++                if (code == 0xB6) /* the picture: intra is 0 */
++                    return data < end && !(data[0] >> 6);
++            } else if (par->codec_id == AV_CODEC_ID_VC1) {
++                if (code == 0x0E || code == 0x0F) /* an entry point or a sequence */
++                    return 1;
++                if (code == 0x0D)
++                    return 0;
++            } else {
++                if (code == 0xB3) /* a sequence */
++                    return 1;
++                if (code == 0x00)
++                    return 0;
++            }
++        }
++        return 0;
++    case AV_CODEC_ID_VP8:
++        return size > 2 && !(data[0] & 1);
++    case AV_CODEC_ID_VP9:
++        /* frame_marker 2, the profile (3 has a bit more), show_existing_frame 0, frame_type 0 */
++        if (size < 1 || data[0] >> 6 != 2)
++            return 0;
++        return (data[0] & 0x30) == 0x30 ? !(data[0] & 0x06) : !(data[0] & 0x0C);
++    case AV_CODEC_ID_AV1:
++        /* a temporal unit that starts a coded video sequence has its header (OBU 1) before
++         * its first picture */
++        while (end - data > 1) {
++            const int type = data[0] >> 3 & 15, extension = data[0] >> 2 & 1;
++            uint64_t obu   = 0;
++            int shift      = 0;
++
++            if (type == 1)
++                return 1;
++            if ((data[0] & 0x82) != 2 || type == 3 || type == 6)
++                return 0;
++            data += 1 + extension;
++            while (data < end && shift < 56) {
++                obu   |= (uint64_t)(*data & 0x7F) << shift;
++                shift += 7;
++                if (!(*data++ & 0x80))
++                    break;
++            }
++            if (obu > end - data)
++                return 0;
++            data += obu;
++        }
++        return 0;
++    default:
++        return 0;
++    }
++}
++
++/**
++ * Whether a block that is not marked as a key frame is one: some files mark only
++ * their first picture, and with that there is nowhere to go in them but to
++ * their start. It is only looked at where the file does not say where its key
++ * frames are, neither in its cues nor in its blocks, until two are marked; and
++ * then only where a seek goes back to one that was found before.
++ */
++static int matroska_unmarked_key(const MatroskaDemuxContext *matroska, const MatroskaTrack *track,
++                                 const uint8_t *data, int size, int flags,
++                                 uint64_t timecode)
++{
++    return track->type == MATROSKA_TRACK_TYPE_VIDEO && track->nb_cues < 2 &&
++           (track->nb_marked < 2 ||
++            (matroska->skip_to_keyframe && timecode == matroska->skip_to_timecode)) &&
++           /* (cues that were not read yet say it at the first seek) */
++           matroska->cues_parsing_deferred <= 0 &&
++           !track->needs_decoding && !(flags & 0x06) &&
++           matroska_starts_anew(track->stream->codecpar, data, size);
++}
++
+ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf, uint8_t *data,
+                                 int size, int64_t pos, uint64_t cluster_time,
+                                 uint64_t block_duration, int is_keyframe,
+@@ -4703,6 +4845,14 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
+         (block_time >= 0 || cluster_time >= -block_time)) {
+         uint64_t timecode_cluster_in_track_tb = (double) cluster_time / track->time_scale;
+         timecode = timecode_cluster_in_track_tb + block_time - track->codec_delay_in_track_tb;
++        if (is_keyframe) {
++            /* (counted once, however many times it is read) */
++            if (!track->nb_marked || (track->nb_marked < 2 && timecode != track->marked)) {
++                track->marked = timecode;
++                track->nb_marked++;
++            }
++        } else if (matroska_unmarked_key(matroska, track, data, size, flags, timecode))
++            is_keyframe = AV_PKT_FLAG_KEY;
+         if (track->type == MATROSKA_TRACK_TYPE_SUBTITLE &&
+             timecode < track->end_timecode)
+             is_keyframe = 0;  /* overlapping subtitles are not key frame */
+@@ -5085,8 +5235,14 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+         matroska_parse_cues(matroska);
+     }
+ 
+-    /* A file without cues: cut short, recorded, or written to a pipe */
+-    no_cues = matroska->index.nb_elem < 2 && !(s->flags & AVFMT_FLAG_IGNIDX);
++    /* A file without cues: cut short, recorded, or written to a pipe; or with the cues of
++     * other tracks, and one of its video */
++    no_cues = matroska->index.nb_elem < 2;
++    tracks  = matroska->tracks.elem;
++    for (i = 0; i < matroska->tracks.nb_elem; i++)
++        if (tracks[i].stream == st && tracks[i].type == MATROSKA_TRACK_TYPE_VIDEO)
++            no_cues |= tracks[i].nb_cues < 2;
++    no_cues &= !(s->flags & AVFMT_FLAG_IGNIDX);
+     while (no_cues && !sti->nb_index_entries) {
+         matroska_clear_queue(matroska);
+         if (matroska_parse_cluster(matroska) < 0)
+@@ -5115,7 +5271,6 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+                       index == sti->nb_index_entries - 1))
+         goto err;
+ 
+-    tracks = matroska->tracks.elem;
+     for (i = 0; i < matroska->tracks.nb_elem; i++) {
+         tracks[i].audio.pkt_cnt        = 0;
+         tracks[i].audio.sub_packet_cnt = 0;
