@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:42:50 +0000
+Subject: [PATCH] First start: Kodi speaks the language as it is chosen
+
+The image brings the languages of Kodi since 3.1.1 (hades-languages), so
+the language that is chosen on the first page no longer waits for a
+network. Kodi takes it as that page is left, and the rest of the first
+start, its keyboard and its questions are in it. Where the installer
+asked for the language, Kodi speaks it before the first page.
+
+Kodi loads its look again for a new language and closes every window for
+that, so the wizard goes on in a new one, on the page after that of the
+languages. Going back from there and choosing another one works the same
+way. One that Kodi does not take is left as it was until now: kept, and
+put once Kodi can have it from its repository.
+
+A clean start takes the language of the person from the image too, where
+the storage of the drive does not have it.
+---
+ resources/lib/hades_language.py               | 53 +++++++++++++++----
+ resources/lib/modules/system.py               |  4 +-
+ resources/lib/oe.py                           | 22 ++++++--
+ resources/lib/oeWindows.py                    | 44 ++++++++++++---
+ .../service-LibreELEC-Settings-wizard.xml     |  5 +-
+ 5 files changed, 106 insertions(+), 22 deletions(-)
+
+diff --git a/resources/lib/hades_language.py b/resources/lib/hades_language.py
+index a6b9982..dd93a6b 100644
+--- a/resources/lib/hades_language.py
++++ b/resources/lib/hades_language.py
+@@ -1,19 +1,23 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ # Copyright (C) 2026-present LibreELEC Hades
+ 
+-'''(3.0) The language chosen in the first start, put in Kodi as soon as it can be had.
++'''The language chosen in the first start, put in Kodi.
+ 
+-The image has Kodi in English: any other language is an add-on of Kodi's repository, which a new storage has not read
+-yet when the wizard ends, and cannot read without a network. The wizard asked Kodi for it once and waited ten seconds;
+-when that was too early, Kodi stayed in English and nobody was told. So what was chosen is kept (hades/language, in the
+-settings of the add-on) until it is in place. It is tried as the wizard ends and, from then on, once a minute while Kodi
+-rests on its home screen (also with the picture dimmed), and forgotten as soon as Kodi speaks it or somebody chooses
+-another one in Kodi's own settings.
++Since 3.1.1 the image brings the languages of Kodi (the package hades-languages), and Kodi takes one into use from there
++by its name alone. So one that is chosen is put at once, without a network: speak(), as the first page of the wizard is
++left, and the rest of the first start is in it, with the keyboard and the questions of Kodi.
++
++What follows is for one that the image does not have, which is an add-on of Kodi's repository (3.0): a new storage has
++not read that yet when the wizard ends, and cannot read it without a network. So what was chosen is kept (hades/language,
++in the settings of the add-on) until it is in place. It is tried as the wizard ends and, from then on, once a minute
++while Kodi rests on its home screen (also with the picture dimmed), and forgotten as soon as Kodi speaks it or somebody
++chooses another one in Kodi's own settings.
+ 
+ Kodi asks before it installs an add-on. That was answered already in the wizard, so it is answered here, and only that
+ question: a dialog with any other title is somebody else's, and nothing is pressed in it.'''
+ 
+ import json
++import os
+ import threading
+ import time
+ 
+@@ -25,6 +29,8 @@ import log
+ import oe
+ 
+ ENGLISH = 'resource.language.en_gb'
++# where the image has its languages, each in the folder of its name (xbmc/addons/BuildLanguages.h)
++IMAGE = '/usr/share/kodi/system/language-addons'
+ # Kodi's title of "Would you like to download this add-on?" (CAddonInstaller::InstallModal), the control that has it and
+ # the one that says yes
+ TITLE, TITLE_AT, DIALOG, YES = 24076, 1, 10100, 11
+@@ -43,7 +49,8 @@ def want(addon):
+     oe.write_setting('hades', 'language', '' if addon == ENGLISH else addon or '')
+ 
+ 
+-def _in_use():
++def in_use():
++    '''The language add-on that Kodi speaks, or None when it does not say.'''
+     try:
+         asked = {'jsonrpc': '2.0', 'id': 1, 'method': 'Settings.GetSettingValue', 'params': {'setting': 'locale.language'}}
+         return json.loads(xbmc.executeJSONRPC(json.dumps(asked)))['result']['value']
+@@ -62,6 +69,32 @@ def _has(addon):
+     return xbmc.getCondVisibility(f'System.HasAddon({addon})')
+ 
+ 
++def here(addon):
++    '''Whether Kodi can speak it right now, without a network: it is installed, or the image brings it.'''
++    return addon == ENGLISH or os.path.isfile(os.path.join(IMAGE, addon, 'addon.xml')) or _has(addon)
++
++
++def speak(addon, monitor=None, seconds=30):
++    '''Has Kodi speak it now, where that takes no network, and waits until its look is there again in that language: a
++    window that is open meanwhile would be closed by it. Returns whether Kodi speaks it.'''
++    now = in_use()
++    if not addon or now is None or now == addon or not here(addon):
++        return bool(addon) and now == addon
++    monitor = monitor or xbmc.Monitor()
++    until = time.monotonic() + seconds
++    xbmc.executebuiltin(f'SetGUILanguage({addon})')
++    while in_use() != addon:
++        if time.monotonic() >= until or monitor.waitForAbort(0.1):
++            log.log(f'Kodi does not take {addon}', log.ERROR)
++            return False
++    # (Kodi loads its look again after its texts, by an order of its own. These two wait their turn: the first one for
++    # the texts, and the second one, behind that order, for the look)
++    for _ in range(2):
++        xbmc.executebuiltin('CancelAlarm(hades.language,true)', True)
++    log.log(f'first start: Kodi in {addon}', log.INFO)
++    return True
++
++
+ def _install(addon, monitor):
+     '''Has Kodi install it, and answers its question. Returns whether it is there.'''
+     asked = False
+@@ -95,7 +128,7 @@ def put(idle=hades_skin.IDLE, monitor=None):
+         return 'busy'
+     try:
+         monitor = monitor or xbmc.Monitor()
+-        now = _in_use()
++        now = in_use()
+         if now is None:
+             return 'not told'
+         if now != ENGLISH:
+@@ -103,7 +136,7 @@ def put(idle=hades_skin.IDLE, monitor=None):
+             return 'another one'
+         if not _resting(idle):
+             return 'not resting'
+-        if not _has(addon):
++        if not here(addon):
+             if xbmc.getIPAddress() in ('', '127.0.0.1', '0.0.0.0'):
+                 return 'no network'
+             if _tries >= TRIES:
+diff --git a/resources/lib/modules/system.py b/resources/lib/modules/system.py
+index ee5abe8..a60c9e7 100644
+--- a/resources/lib/modules/system.py
++++ b/resources/lib/modules/system.py
+@@ -3115,7 +3115,9 @@ MaxRetentionSec=0
+                 hades_protect.interface_left(self.STARTS, bool(self.TRIAL) and os.path.exists(self.TRIAL))
+             return
+         language = f'resource.language.{clean[1]}'
+-        if clean[1] != 'en_gb' and os.path.isdir(f'/storage/.kodi/addons/{language}'):
++        import hades_language
++        # (installed, and the init has brought it, or one of those of the image)
++        if clean[1] != 'en_gb' and (os.path.isdir(f'/storage/.kodi/addons/{language}') or hades_language.here(language)):
+             for method, params in (('Addons.SetAddonEnabled', {'addonid': language, 'enabled': True}),
+                                    ('Settings.SetSettingValue', {'setting': 'locale.language', 'value': language})):
+                 log.log(f'a clean start: {method}: ' + xbmc.executeJSONRPC(
+diff --git a/resources/lib/oe.py b/resources/lib/oe.py
+index b45b7e8..3d29815 100644
+--- a/resources/lib/oe.py
++++ b/resources/lib/oe.py
+@@ -526,9 +526,25 @@ def stop_service():
+ @log.log_function()
+ def openWizard(setup=None):
+     global winOeMain, __cwd__, __oe__
+-    winOeMain = oeWindows.wizard('service-LibreELEC-Settings-wizard.xml', __cwd__, 'Default', oeMain=__oe__)
+-    winOeMain.setup = setup
+-    winOeMain.doModal()
++    import hades_language
++    # Hades (3.1.1): where the installer asked for the language, Kodi speaks it before the first page; else, as soon as
++    # that page is left. Kodi loads its look again for it, which closes every window, so the wizard goes on in a new one
++    onward = False
++    if setup is not None and setup.language:
++        hades_language.speak(oeWindows.lang_new)
++    while True:
++        winOeMain = oeWindows.wizard('service-LibreELEC-Settings-wizard.xml', __cwd__, 'Default', oeMain=__oe__)
++        winOeMain.setup = setup
++        winOeMain.onward = onward
++        winOeMain.doModal()
++        if not winOeMain.to_speak:
++            break
++        # (one that Kodi would not take is not tried again by this wizard)
++        if not hades_language.speak(winOeMain.to_speak):
++            oeWindows.lang_refused.add(winOeMain.to_speak)
++        # (it comes in as the next page of the other one, not as another window)
++        xbmcgui.Window(10000).setProperty('hades.wizard.onward', '1')
++        onward = True
+     winOeMain = oeWindows.mainWindow('service-LibreELEC-Settings-mainWindow.xml', __cwd__, 'Default', oeMain=__oe__)  # None
+ 
+ 
+diff --git a/resources/lib/oeWindows.py b/resources/lib/oeWindows.py
+index fd278a4..edffbc6 100644
+--- a/resources/lib/oeWindows.py
++++ b/resources/lib/oeWindows.py
+@@ -24,6 +24,8 @@ __addon__ = xbmcaddon.Addon(id=__scriptid__)
+ __cwd__ = __addon__.getAddonInfo('path')
+ 
+ lang_new = ""
++# Hades (3.1.1): the languages that Kodi did not take (oe.openWizard())
++lang_refused = set()
+ strModule = ""
+ prevModule = ""
+ 
+@@ -604,10 +606,24 @@ class wizard(xbmcgui.WindowXMLDialog):
+         # Hades (3.0): what was answered in the installer (hades_setup.Setup), or None; its pages are not shown
+         self.setup = None
+         self.begun = False
++        # Hades (3.1.1): the page of the languages is the one that is shown; what Kodi is to speak before the next page,
++        # with this window closed; and this window is the one that goes on after that (oe.openWizard())
++        self.at_languages = False
++        self.to_speak = None
++        self.onward = False
+ 
+     @log.log_function()
+     def onInit(self):
+         self.visible = True
++        # Hades (3.0): the first page asks for the language: where the installer asked it, on to the next one, once (the
++        # button Back comes here all the same)
++        begun, self.begun = self.begun, True
++        on_to_the_next = not begun and (self.onward or self.setup is not None and self.setup.language)
++        if on_to_the_next:
++            # (and the first one is not seen meanwhile: what hides it is this label from here on)
++            self.getControl(1390).setLabel('1')
++            xbmcgui.Window(10000).clearProperty('hades.wizard.onward')
++            self.getControl(self.wizNoLangs).setLabel('1')
+         self.setProperty('arch', oe.ARCHITECTURE)
+         self.setProperty('distri', oe.DISTRIBUTION)
+         self.setProperty('version', oe.VERSION)
+@@ -626,15 +642,18 @@ class wizard(xbmcgui.WindowXMLDialog):
+             self.set_wizard_text(oe._(32394))
+             self.say_first_page()
+             self.setFocusId(self.buttons[1]['id'])
+-        else:
++        elif not on_to_the_next:
+             self.show_languages()
+             self.say_first_page()
+             self.setFocusId(self.guiLangList)
+-        # Hades (3.0): the first page asks for the language: where the installer asked it, on to the next one, once (the
+-        # button Back comes here all the same)
+-        begun, self.begun = self.begun, True
+-        if not begun and self.setup is not None and self.setup.language:
++            self.at_languages = True
++        if on_to_the_next:
++            self.showButton(1, 32303)
+             self.onClick(1500)
++            # (as if it had been pressed, where the page has put the focus nowhere else: what had it is not there now)
++            if self.getFocusId() in (0, self.guiLangList):
++                oe.xbmcm.waitForAbort(0.1)
++                self.setFocusId(self.buttons[1]['id'])
+ 
+     def welcome(self):
+         # Hades: the name of this system, whole: the line of every language has only its first word
+@@ -693,6 +712,19 @@ class wizard(xbmcgui.WindowXMLDialog):
+         self.say_first_page()
+         self.setFocusId(self.buttons[1]['id'])
+ 
++    def change_language(self):
++        """Hades (3.1.1): as the page of the languages is left: whether Kodi is to speak another one first, which the image
++        brings. This window is closed for it, and oe.openWizard() goes on from here."""
++        import hades_language
++        was, self.at_languages = self.at_languages, False
++        if not was or not lang_new or lang_new in lang_refused or hades_language.in_use() in (None, lang_new) \
++                or not hades_language.here(lang_new):
++            return False
++        self.to_speak = lang_new
++        self.visible = False
++        self.close()
++        return True
++
+     @log.log_function()
+     def set_wizard_text(self, text):
+         self.getControl(self.wizTextbox).setText(in_colours(text))
+@@ -852,7 +884,7 @@ class wizard(xbmcgui.WindowXMLDialog):
+                 self.onClick(1500)
+             log.log(f'{str(controlID)}: exit_function', log.DEBUG)
+ 
+-        if controlID == 1500:
++        if controlID == 1500 and not self.change_language():
+             self.getControl(1390).setLabel('1')
+             oe.xbmcm.waitForAbort(0.5)
+             self.is_last_wizard = True
+diff --git a/resources/skins/Default/1080i/service-LibreELEC-Settings-wizard.xml b/resources/skins/Default/1080i/service-LibreELEC-Settings-wizard.xml
+index 11cc97d..1e2ba6c 100644
+--- a/resources/skins/Default/1080i/service-LibreELEC-Settings-wizard.xml
++++ b/resources/skins/Default/1080i/service-LibreELEC-Settings-wizard.xml
+@@ -4,7 +4,8 @@
+     <allowoverlay>no</allowoverlay>
+     <controls>
+         <control type="group">
+-            <animation type="WindowOpen" reversible="false">
++            <!-- (Hades, 3.1.1: not where it goes on in the language that was chosen: oe.openWizard()) -->
++            <animation type="WindowOpen" reversible="false" condition="String.IsEmpty(Window(home).Property(hades.wizard.onward))">
+                 <effect type="fade" start="0" end="100" time="300" />
+             </animation>
+             <animation type="WindowClose" reversible="false">
+@@ -43,7 +44,7 @@
+             </control>
+             <!-- the page: from the middle out, as the screens of the start that ask something -->
+             <control type="group" id="1398">
+-                <visible>String.IsEmpty(Control.GetLabel(1390))</visible>
++                <visible>String.IsEmpty(Control.GetLabel(1390)) + String.IsEmpty(Window(home).Property(hades.wizard.onward))</visible>
+                 <animation type="Visible" reversible="false">
+                     <effect type="fade" start="0" end="100" time="300" />
+                 </animation>

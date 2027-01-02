@@ -26,6 +26,8 @@ PKG_DEPENDS_TARGET+=" hades-near"
 PKG_DEPENDS_TARGET+=" hades-tv"
 # Hades: the fonts for the letters that the fonts of Kodi have no glyph for (media/Fonts/fallback)
 PKG_DEPENDS_TARGET+=" hades-fonts"
+# Hades: Kodi in every language that it is translated to, for a first start without a network (system/language-addons)
+PKG_DEPENDS_TARGET+=" hades-languages"
 # Hades: the colours of a photo with an ICC profile, such as the Display P3 of telephones
 PKG_DEPENDS_TARGET+=" lcms2"
 PKG_LONGDESC="A free and open source cross-platform media player."
