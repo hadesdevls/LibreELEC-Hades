@@ -1,0 +1,992 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:18:23 +0000
+Subject: [PATCH] avcodec/mlpdec: give the objects of Dolby Atmos beside each
+ frame
+
+The fourth substream of a TrueHD track with Dolby Atmos has, with the other
+three, the 16-channel presentation: the LFE and the sound of each object by
+itself. What the access units have after their substreams says where each one
+is. This decoder gives the 8-channel presentation, which is a mix of them,
+and leaves the rest.
+
+With the new option "object_audio" a frame has the objects too, as side
+data (AVObjectAudio, in the new libavutil/object_audio.h), and the metadata
+of its access unit as it is coded. The frame itself is the same with the
+option and without it: the objects are decoded apart, with matrices of their
+own, and the code of the other three substreams does not change, nor its
+precision, nor its assembly.
+
+Nothing that is not right is given: not after a substream with a wrong
+checksum, or one that does not end where it says, until the next restart
+header. That header says what all the samples since the one before were
+like, and how many of them have agreed goes with the objects.
+
+The syntax of this substream is in no public standard. The one of its
+restart header (0x31ec) and of its matrices is as in the patch that Massimo
+Eynard sent to ffmpeg-devel on 2025-03-22 ("avcodec/mlpdec: Add decoding of
+object audio data"); that one gives the objects instead of the mix, in the
+same path. How the matrices change along an
+access unit is in US 9,826,327 B2, and what follows the substreams is as
+MediaInfoLib reads it. The twelve channels of truehd/atmos.thd of FATE are,
+bit for bit, those of that patch.
+---
+ doc/decoders.texi        |  16 ++
+ libavcodec/mlp.h         |   7 +
+ libavcodec/mlpdec.c      | 512 +++++++++++++++++++++++++++++++++++++--
+ libavutil/Makefile       |   1 +
+ libavutil/frame.h        |   6 +
+ libavutil/object_audio.h |  52 ++++
+ libavutil/side_data.c    |   1 +
+ 7 files changed, 573 insertions(+), 22 deletions(-)
+ create mode 100644 libavutil/object_audio.h
+
+diff --git a/doc/decoders.texi b/doc/decoders.texi
+index a7cc52f..251103c 100644
+--- a/doc/decoders.texi
++++ b/doc/decoders.texi
+@@ -446,6 +446,22 @@ Decodes the LPCM variant stored in DVD-Audio AOB files. Unlike DVD-Video
+ LPCM it supports sample rates up to 192 kHz and allows splitting the
+ channels into two groups with different quantization.
+ 
++@section truehd
++
++TrueHD decoder.
++
++@subsection AVOptions
++
++@table @option
++
++@item object_audio @var{boolean}
++Give the objects of a track with Dolby Atmos too, as side data
++(@code{AV_FRAME_DATA_OBJECT_AUDIO}) of each frame: the LFE and the sound of
++each object by itself, and the metadata that say where they are. The samples of
++the frame are the same with this option and without it. Disabled by default.
++
++@end table
++
+ @c man end AUDIO DECODERS
+ 
+ @chapter Subtitles Decoders
+diff --git a/libavcodec/mlp.h b/libavcodec/mlp.h
+index bec414c..9d2e6a5 100644
+--- a/libavcodec/mlp.h
++++ b/libavcodec/mlp.h
+@@ -50,6 +50,13 @@
+  */
+ #define MAX_SUBSTREAMS      4
+ 
++/** The fourth one of TrueHD has the 16-channel presentation (the objects of Dolby Atmos),
++ *  with one matrix per channel at most.
++ */
++#define OBJECT_SUBSTREAM     3
++#define MAX_OBJECT_CHANNELS 16
++#define MAX_OBJECT_MATRICES 16
++
+ /** which multiple of 48000 the maximum sample rate is */
+ #define MAX_RATEFACTOR      4
+ /** maximum sample frequency seen in files */
+diff --git a/libavcodec/mlpdec.c b/libavcodec/mlpdec.c
+index 580efc3..b7e48d1 100644
+--- a/libavcodec/mlpdec.c
++++ b/libavcodec/mlpdec.c
+@@ -33,7 +33,9 @@
+ #include "libavutil/internal.h"
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/channel_layout.h"
++#include "libavutil/mem.h"
+ #include "libavutil/mem_internal.h"
++#include "libavutil/object_audio.h"
+ #include "libavutil/thread.h"
+ #include "libavutil/opt.h"
+ #include "codec_internal.h"
+@@ -74,7 +76,7 @@ typedef struct SubStream {
+     /// The number of channels input into the rematrix stage.
+     uint8_t     max_matrix_channel;
+     /// For each channel output by the matrix, the output channel to map it to
+-    uint8_t     ch_assign[MAX_CHANNELS];
++    uint8_t     ch_assign[MAX_OBJECT_CHANNELS];
+     /// The channel layout for this substream
+     uint64_t    mask;
+     /// The matrix encoding mode for this substream
+@@ -82,7 +84,7 @@ typedef struct SubStream {
+     enum AVMatrixEncoding prev_matrix_encoding;
+ 
+     /// Channel coding parameters for channels in the substream
+-    ChannelParams channel_params[MAX_CHANNELS];
++    ChannelParams channel_params[MAX_OBJECT_CHANNELS];
+ 
+     /// The left shift applied to random noise in 0x31ea substreams.
+     uint8_t     noise_shift;
+@@ -114,7 +116,7 @@ typedef struct SubStream {
+     //@}
+ 
+     /// Left shift to apply to Huffman-decoded residuals.
+-    uint8_t     quant_step_size[MAX_CHANNELS];
++    uint8_t     quant_step_size[MAX_OBJECT_CHANNELS];
+ 
+     /// number of PCM samples in current audio block
+     uint16_t    blocksize;
+@@ -122,19 +124,58 @@ typedef struct SubStream {
+     uint16_t    blockpos;
+ 
+     /// Left shift to apply to decoded PCM values to get final 24-bit output.
+-    int8_t      output_shift[MAX_CHANNELS];
++    int8_t      output_shift[MAX_OBJECT_CHANNELS];
+ 
+     /// Running XOR of all output samples.
+     int32_t     lossless_check_data;
+ 
+ } SubStream;
+ 
++/** A matrix of the 16-channel presentation (restart sync word 0x31ec). */
++typedef struct ObjectMatrix {
++    uint8_t     out_ch;                      ///< the channel that it writes
++    uint8_t     frac_bits;                   ///< of its coefficients
++    int8_t      shift;                       ///< of its coefficients to the left, -1 to 6
++    uint8_t     lsb_bits;                    ///< LSBs of its output that are in the bitstream
++    uint8_t     noise_shift;                 ///< of the noise that it adds to the left
++    uint16_t    mask;                        ///< the channels that have a coefficient
++    uint8_t     delta_bits;                  ///< size of the deltas
++    uint8_t     delta_precision;             ///< bits of the deltas under those of the coefficients
++    int32_t     coeff[MAX_OBJECT_CHANNELS];  ///< where an access unit starts, 2.18 fixed point
++    int32_t     delta[MAX_OBJECT_CHANNELS];  ///< what they grow along an access unit, 2.18
++} ObjectMatrix;
++
++/** The 16-channel presentation: the objects of Dolby Atmos, which the 8-channel one is a mix of.
++ *  It is decoded beside that one, and what goes wrong in it does not touch that one. */
++typedef struct ObjectPresentation {
++    int         nb_channels;    ///< what the major sync says, 0 for none that can be decoded
++    int         substreams;     ///< those that it is made of, one bit for each
++    int         has_metadata;   ///< the access units may have some after their substreams
++    int         nb_checked;     ///< restart headers in a row whose lossless check was right
++    int         max_lsbs;       ///< size of the largest sample that is coded
++    int         nb_matrices;
++    ObjectMatrix matrix[MAX_OBJECT_MATRICES];
++    uint8_t     bypassed_lsbs[MAX_BLOCKSIZE][MAX_OBJECT_MATRICES];
++    /// The channels of the fourth substream, eight and eight, as the DSP functions take them
++    DECLARE_ALIGNED(32, int32_t, coded)[2][MAX_BLOCKSIZE][MAX_CHANNELS];
++    /// The channels of all its substreams, and the output
++    int32_t     samples[MAX_BLOCKSIZE][MAX_OBJECT_CHANNELS];
++} ObjectPresentation;
++
+ typedef struct MLPDecodeContext {
+     const AVClass  *class;
+     AVCodecContext *avctx;
+ 
+     AVChannelLayout downmix_layout;
+ 
++    /// Set to give the objects of Dolby Atmos beside each frame
++    int         object_audio;
++    /// Allocated only if they are asked for
++    ObjectPresentation *objects;
++
++    /// The substreams of the access unit that were read whole and passed their checks
++    int         intact_substreams;
++
+     /// Current access unit being read has a major sync.
+     int         is_major_sync_unit;
+ 
+@@ -167,7 +208,7 @@ typedef struct MLPDecodeContext {
+     SubStream   substream[MAX_SUBSTREAMS];
+ 
+     int         matrix_changed;
+-    int         filter_changed[MAX_CHANNELS][NUM_FILTERS];
++    int         filter_changed[MAX_OBJECT_CHANNELS][NUM_FILTERS];
+ 
+     int8_t      noise_buffer[MAX_BLOCKSIZE_POW2];
+     int8_t      bypassed_lsbs[MAX_BLOCKSIZE][MAX_CHANNELS];
+@@ -257,6 +298,16 @@ static inline int32_t calculate_sign_huff(MLPDecodeContext *m,
+     return sign_huff_offset;
+ }
+ 
++/** Where the samples of a channel of a substream are, MAX_CHANNELS apart. */
++
++static inline int32_t *channel_samples(MLPDecodeContext *m, unsigned int substr,
++                                       unsigned int pos, unsigned int ch)
++{
++    if (substr == OBJECT_SUBSTREAM)
++        return &m->objects->coded[ch / MAX_CHANNELS][pos][ch % MAX_CHANNELS];
++    return &m->sample_buffer[pos][ch];
++}
++
+ /** Read a sample, consisting of either, both or neither of entropy-coded MSBs
+  *  and plain LSBs. */
+ 
+@@ -266,6 +317,11 @@ static inline int read_huff_channels(MLPDecodeContext *m, GetBitContext *gbp,
+     SubStream *s = &m->substream[substr];
+     unsigned int mat, channel;
+ 
++    /* (the fourth substream has none of these matrices, and the others none of those) */
++    for (mat = 0; substr == OBJECT_SUBSTREAM && mat < m->objects->nb_matrices; mat++)
++        m->objects->bypassed_lsbs[pos + s->blockpos][mat] =
++            get_bitsz(gbp, m->objects->matrix[mat].lsb_bits);
++
+     for (mat = 0; mat < s->num_primitive_matrices; mat++)
+         if (s->lsb_bypass[mat])
+             m->bypassed_lsbs[pos + s->blockpos][mat] = get_bits1(gbp);
+@@ -290,7 +346,7 @@ static inline int read_huff_channels(MLPDecodeContext *m, GetBitContext *gbp,
+         result  += cp->sign_huff_offset;
+         result *= 1 << quant_step_size;
+ 
+-        m->sample_buffer[pos + s->blockpos][channel] = result;
++        *channel_samples(m, substr, pos + s->blockpos, channel) = result;
+     }
+ 
+     return 0;
+@@ -325,11 +381,56 @@ static av_cold int mlp_decode_init(AVCodecContext *avctx)
+         }
+     }
+ 
++    if (m->object_audio && !(m->objects = av_mallocz(sizeof(*m->objects))))
++        return AVERROR(ENOMEM);
++
+     ff_thread_once(&init_static_once, init_static);
+ 
+     return 0;
+ }
+ 
++static av_cold int mlp_decode_close(AVCodecContext *avctx)
++{
++    MLPDecodeContext *m = avctx->priv_data;
++
++    av_freep(&m->objects);
++
++    return 0;
++}
++
++/** Read what a major sync says of the 16-channel presentation. */
++
++static void read_object_presentation(MLPDecodeContext *m, const MLPHeaderInfo *mh,
++                                     const uint8_t *buf)
++{
++    ObjectPresentation *o = m->objects;
++    GetBitContext gb;
++    int length;
++
++    o->nb_channels = 0;
++    if (mh->num_substreams != 4 || !(mh->substream_info & 0x80))
++        return;
++
++    /* extra_channel_meaning(), after the 8 bytes of channel_meaning() */
++    if (mh->header_size <= 28 || !(buf[25] & 1))
++        return;
++    init_get_bits8(&gb, buf + 26, mh->header_size - 28);
++    length = (get_bits(&gb, 4) + 1) * 16;
++    if (length < 4 + 17 || length > (mh->header_size - 28) * 8)
++        return;
++    skip_bits(&gb, 5 + 6); /* dialogue level, mixing level */
++
++    o->nb_channels  = get_bits(&gb, 5) + 1;
++    /* 3, 2 and 3, 1 to 3, or all of them */
++    o->substreams   = 0xf & (0xf << (3 - mh->extended_substream_info));
++    o->has_metadata = (AV_RB16(buf + 10) >> 12) & 1;
++    if (o->nb_channels > MAX_OBJECT_CHANNELS) {
++        avpriv_request_sample(m->avctx, "16-channel presentation of %d channels",
++                              o->nb_channels);
++        o->nb_channels = 0;
++    }
++}
++
+ /** Read a major sync info header - contains high level information about
+  *  the stream - sample rate, channel arrangement etc. Most of this
+  *  information is not actually necessary for decoding, only for playback.
+@@ -337,6 +438,7 @@ static av_cold int mlp_decode_init(AVCodecContext *avctx)
+ 
+ static int read_major_sync(MLPDecodeContext *m, GetBitContext *gb)
+ {
++    const uint8_t *buf = gb->buffer;
+     MLPHeaderInfo mh;
+     int substr, ret;
+ 
+@@ -413,9 +515,13 @@ static int read_major_sync(MLPDecodeContext *m, GetBitContext *gb)
+         m->avctx->profile     = AV_PROFILE_TRUEHD_ATMOS;
+     }
+ 
+-    /* limit to decoding 3 substreams, as the 4th is used by Dolby Atmos for non-audio data */
++    /* limit to decoding 3 substreams: the 4th has the objects of Dolby Atmos, which are no
++     * sound for the speakers of any layout (see read_objects()) */
+     m->max_decoded_substream = FFMIN(m->num_substreams - 1, 2);
+ 
++    if (m->objects)
++        read_object_presentation(m, &mh, buf);
++
+     m->avctx->sample_rate    = mh.group1_samplerate;
+     m->avctx->frame_size     = mh.access_unit_size;
+ 
+@@ -532,19 +638,28 @@ static int read_restart_header(MLPDecodeContext *m, GetBitContext *gbp,
+     uint8_t lossless_check;
+     int start_count = get_bits_count(gbp);
+     int min_channel, max_channel, max_matrix_channel, noise_type;
+-    const int std_max_matrix_channel = m->avctx->codec_id == AV_CODEC_ID_MLP
++    const int objects = substr == OBJECT_SUBSTREAM;
++    const int max_channels = objects ? MAX_OBJECT_CHANNELS : MAX_CHANNELS;
++    const int std_max_matrix_channel = objects ? MAX_OBJECT_CHANNELS - 1
++                                     : m->avctx->codec_id == AV_CODEC_ID_MLP
+                                      ? MAX_MATRIX_CHANNEL_MLP
+                                      : MAX_MATRIX_CHANNEL_TRUEHD;
+ 
+     sync_word = get_bits(gbp, 13);
+ 
+-    if (sync_word != 0x31ea >> 1) {
++    /* (0x31ec: its noise is the one of 0x31eb) */
++    if (sync_word != (objects ? 0x31ec : 0x31ea) >> 1) {
+         av_log(m->avctx, AV_LOG_ERROR,
+                "restart header sync incorrect (got 0x%04x)\n", sync_word);
+         return AVERROR_INVALIDDATA;
+     }
+ 
+     noise_type = get_bits1(gbp);
++    if (objects) {
++        if (noise_type)
++            return AVERROR_INVALIDDATA;
++        noise_type = 1;
++    }
+ 
+     if (m->avctx->codec_id == AV_CODEC_ID_MLP && noise_type) {
+         av_log(m->avctx, AV_LOG_ERROR, "MLP must have 0x31ea sync word.\n");
+@@ -574,7 +689,10 @@ static int read_restart_header(MLPDecodeContext *m, GetBitContext *gbp,
+         return AVERROR_PATCHWELCOME;
+     }
+ 
+-    if (max_channel + 1 > MAX_CHANNELS || max_channel + 1 < min_channel)
++    if (max_channel + 1 > max_channels || max_channel + 1 < min_channel)
++        return AVERROR_INVALIDDATA;
++    if (objects && (max_matrix_channel + 1 != m->objects->nb_channels ||
++                    max_channel > max_matrix_channel))
+         return AVERROR_INVALIDDATA;
+ 
+     s->min_channel        = min_channel;
+@@ -595,10 +713,18 @@ static int read_restart_header(MLPDecodeContext *m, GetBitContext *gbp,
+     s->noise_shift   = get_bits(gbp,  4);
+     s->noisegen_seed = get_bits(gbp, 23);
+ 
+-    skip_bits(gbp, 19);
++    if (objects) {
++        skip_bits(gbp, 4); /* the largest output_shift */
++        m->objects->max_lsbs = get_bits(gbp, 5);
++        skip_bits(gbp, 10); /* the size of the largest output sample, twice */
++    } else
++        skip_bits(gbp, 19);
+ 
+     s->data_check_present = get_bits1(gbp);
+     lossless_check = get_bits(gbp, 8);
++    if (objects && s->lossless_check_data != 0xffffffff)
++        m->objects->nb_checked = xor_32_to_8(s->lossless_check_data) == lossless_check
++                               ? FFMIN(FFMAX(m->objects->nb_checked, 0) + 1, INT_MAX - 1) : -1;
+     if (substr == m->max_decoded_substream
+         && s->lossless_check_data != 0xffffffff) {
+         tmp = xor_32_to_8(s->lossless_check_data);
+@@ -614,7 +740,9 @@ static int read_restart_header(MLPDecodeContext *m, GetBitContext *gbp,
+ 
+     for (ch = 0; ch <= s->max_matrix_channel; ch++) {
+         int ch_assign = get_bits(gbp, 6);
+-        if (m->avctx->codec_id == AV_CODEC_ID_TRUEHD) {
++        if (objects) {
++            /* (the place of an object is not here, but in its metadata) */
++        } else if (m->avctx->codec_id == AV_CODEC_ID_TRUEHD) {
+             AVChannelLayout l;
+             enum AVChannel channel = thd_channel_layout_extract_channel(s->mask, ch_assign);
+ 
+@@ -632,8 +760,11 @@ static int read_restart_header(MLPDecodeContext *m, GetBitContext *gbp,
+ 
+     checksum = ff_mlp_restart_checksum(buf, get_bits_count(gbp) - start_count);
+ 
+-    if (checksum != get_bits(gbp, 8))
++    if (checksum != get_bits(gbp, 8)) {
+         av_log(m->avctx, AV_LOG_ERROR, "restart header checksum error\n");
++        if (objects)
++            return AVERROR_INVALIDDATA;
++    }
+ 
+     /* Set default decoding parameters. */
+     s->param_presence_flags   = 0xff;
+@@ -643,6 +774,10 @@ static int read_restart_header(MLPDecodeContext *m, GetBitContext *gbp,
+ 
+     memset(s->output_shift   , 0, sizeof(s->output_shift   ));
+     memset(s->quant_step_size, 0, sizeof(s->quant_step_size));
++    if (objects) {
++        m->objects->nb_matrices = 0;
++        memset(m->objects->matrix, 0, sizeof(m->objects->matrix));
++    }
+ 
+     for (ch = s->min_channel; ch <= s->max_channel; ch++) {
+         ChannelParams *cp = &s->channel_params[ch];
+@@ -653,9 +788,9 @@ static int read_restart_header(MLPDecodeContext *m, GetBitContext *gbp,
+ 
+         /* Default audio coding is 24-bit raw PCM. */
+         cp->huff_offset      = 0;
+-        cp->sign_huff_offset = -(1 << 23);
+         cp->codebook         = 0;
+-        cp->huff_lsbs        = 24;
++        cp->huff_lsbs        = objects ? 31 : 24;
++        cp->sign_huff_offset = -(1 << (cp->huff_lsbs - 1));
+     }
+ 
+     if (substr == m->max_decoded_substream) {
+@@ -827,6 +962,70 @@ error:
+     return AVERROR_INVALIDDATA;
+ }
+ 
++/** Read the matrices of the 16-channel presentation, which change along an access unit: where
++ *  they are at its start ("seed"), how much they change from there to the next one ("delta"),
++ *  neither or both. */
++
++static int read_object_matrices(MLPDecodeContext *m, GetBitContext *gbp)
++{
++    ObjectPresentation *o = m->objects;
++    const SubStream *s = &m->substream[OBJECT_SUBSTREAM];
++    ObjectMatrix *mat;
++
++    if (m->matrix_changed++)
++        return AVERROR_INVALIDDATA;
++
++    if (get_bits1(gbp)) {
++        if (get_bits1(gbp)) {
++            const int nb_matrices = get_bits(gbp, 4) + 1;
++
++            if (nb_matrices > MAX_OBJECT_MATRICES)
++                return AVERROR_INVALIDDATA;
++            memset(o->matrix, 0, sizeof(o->matrix));
++            o->nb_matrices = nb_matrices;
++            for (mat = o->matrix; mat < o->matrix + o->nb_matrices; mat++) {
++                mat->out_ch      = get_bits(gbp, 4);
++                mat->frac_bits   = get_bits(gbp, 4);
++                mat->shift       = get_bits(gbp, 3) - 1;
++                mat->lsb_bits    = get_bits(gbp, 2);
++                mat->noise_shift = get_bits(gbp, 4);
++                mat->mask        = get_bits(gbp, s->max_matrix_channel + 1);
++                if (mat->out_ch > s->max_matrix_channel || mat->frac_bits > 14) {
++                    o->nb_matrices = 0;
++                    return AVERROR_INVALIDDATA;
++                }
++            }
++        }
++        for (mat = o->matrix; mat < o->matrix + o->nb_matrices; mat++) {
++            const int shift = 18 + mat->shift - mat->frac_bits;
++
++            for (int ch = 0; ch <= s->max_matrix_channel; ch++)
++                mat->coeff[ch] = mat->mask >> ch & 1
++                               ? get_sbits(gbp, mat->frac_bits + 2) * (1 << shift) : 0;
++        }
++    }
++
++    if (!get_bits1(gbp)) {
++        for (mat = o->matrix; mat < o->matrix + o->nb_matrices; mat++)
++            memset(mat->delta, 0, sizeof(mat->delta));
++    } else if (get_bits1(gbp)) {
++        if (get_bits1(gbp))
++            for (mat = o->matrix; mat < o->matrix + o->nb_matrices; mat++) {
++                mat->delta_bits      = get_bits(gbp, 4) + 1;
++                mat->delta_precision = get_bits(gbp, 2);
++            }
++        for (mat = o->matrix; mat < o->matrix + o->nb_matrices; mat++) {
++            const int shift = 18 + mat->shift - mat->frac_bits - mat->delta_precision;
++
++            for (int ch = 0; ch <= s->max_matrix_channel; ch++)
++                mat->delta[ch] = mat->delta_bits > 1 && mat->mask >> ch & 1
++                               ? get_sbits(gbp, mat->delta_bits) * (1U << shift) : 0;
++        }
++    }
++
++    return 0;
++}
++
+ /** Read channel parameters. */
+ 
+ static int read_channel_params(MLPDecodeContext *m, unsigned int substr,
+@@ -874,7 +1073,8 @@ static int read_channel_params(MLPDecodeContext *m, unsigned int substr,
+     cp->codebook  = get_bits(gbp, 2);
+     cp->huff_lsbs = get_bits(gbp, 5);
+ 
+-    if (cp->codebook > 0 && cp->huff_lsbs > 24) {
++    if (cp->codebook > 0 &&
++        cp->huff_lsbs > (substr == OBJECT_SUBSTREAM ? m->objects->max_lsbs : 24)) {
+         av_log(m->avctx, AV_LOG_ERROR, "Invalid huff_lsbs.\n");
+         cp->huff_lsbs = 0;
+         return AVERROR_INVALIDDATA;
+@@ -910,7 +1110,9 @@ static int read_decoding_params(MLPDecodeContext *m, GetBitContext *gbp,
+ 
+     if (s->param_presence_flags & PARAM_MATRIX)
+         if (get_bits1(gbp))
+-            if ((ret = read_matrix_params(m, substr, gbp)) < 0)
++            if ((ret = substr == OBJECT_SUBSTREAM
++                       ? read_object_matrices(m, gbp)
++                       : read_matrix_params(m, substr, gbp)) < 0)
+                 return ret;
+ 
+     if (s->param_presence_flags & PARAM_OUTSHIFT)
+@@ -988,7 +1190,7 @@ static void filter_channel(MLPDecodeContext *m, unsigned int substr,
+     m->dsp.mlp_filter_channel(firbuf, fircoeff,
+                               fir->order, iir->order,
+                               filter_shift, mask, s->blocksize,
+-                              &m->sample_buffer[s->blockpos][channel]);
++                              channel_samples(m, substr, s->blockpos, channel));
+ 
+     memcpy(fir->state, firbuf - s->blocksize, MAX_FIR_ORDER * sizeof(int32_t));
+     memcpy(iir->state, iirbuf - s->blocksize, MAX_IIR_ORDER * sizeof(int32_t));
+@@ -1175,6 +1377,214 @@ static int output_data(MLPDecodeContext *m, unsigned int substr,
+     return 0;
+ }
+ 
++/** Keep the channels that the substreams of the mix have for the objects too, before the
++ *  matrices of that mix take their place. */
++
++static void keep_object_channels(MLPDecodeContext *m)
++{
++    ObjectPresentation *o = m->objects;
++
++    memset(o->samples, 0, sizeof(o->samples));
++    for (int substr = 0; substr < OBJECT_SUBSTREAM; substr++) {
++        const SubStream *s = &m->substream[substr];
++
++        if (!(o->substreams >> substr & 1))
++            continue;
++        for (int i = 0; i < m->access_unit_size; i++)
++            for (int ch = s->min_channel; ch <= s->max_channel; ch++)
++                o->samples[i][ch] = m->sample_buffer[i][ch];
++    }
++}
++
++/** Read the fourth substream of an access unit. Everything that is not as it should be is an
++ *  error: the sound of the frame is there without it. */
++
++static int read_object_substream(MLPDecodeContext *m, const uint8_t *buf, int size,
++                                 int checkdata_present)
++{
++    SubStream *s = &m->substream[OBJECT_SUBSTREAM];
++    ObjectPresentation *o = m->objects;
++    GetBitContext gb;
++    int ret, nb_coded;
++
++    if ((ret = init_get_bits8(&gb, buf, size)) < 0)
++        return ret;
++    m->matrix_changed = 0;
++    memset(m->filter_changed, 0, sizeof(m->filter_changed));
++
++    s->blockpos = 0;
++    do {
++        if (get_bits1(&gb)) {
++            if (get_bits1(&gb)) {
++                s->restart_seen = 0;
++                if ((ret = read_restart_header(m, &gb, buf, OBJECT_SUBSTREAM)) < 0)
++                    return ret;
++                s->restart_seen = 1;
++            }
++            if (!s->restart_seen)
++                return AVERROR_INVALIDDATA;
++            if ((ret = read_decoding_params(m, &gb, OBJECT_SUBSTREAM)) < 0)
++                return ret;
++        }
++        if (!s->restart_seen || s->data_check_present || !s->blocksize ||
++            s->blockpos + s->blocksize > m->access_unit_size)
++            return AVERROR_INVALIDDATA;
++        memset(o->bypassed_lsbs[s->blockpos], 0, s->blocksize * sizeof(o->bypassed_lsbs[0]));
++        if ((ret = read_block_data(m, &gb, OBJECT_SUBSTREAM)) < 0)
++            return ret;
++        if (get_bits_left(&gb) <= 0)
++            return AVERROR_INVALIDDATA;
++    } while (!get_bits1(&gb));
++    nb_coded = s->blockpos;
++
++    skip_bits(&gb, (-get_bits_count(&gb)) & 15);
++    if (get_bits_left(&gb) >= 32) {
++        int shorten_by;
++
++        if (get_bits(&gb, 16) != END_OF_STREAM >> 16)
++            return AVERROR_INVALIDDATA;
++        shorten_by = get_bits(&gb, 16);
++        if (shorten_by & 0x2000)
++            s->blockpos -= FFMIN(shorten_by & 0x1FFF, s->blockpos);
++        s->end_of_stream = 1;
++    }
++    if (checkdata_present) {
++        if (get_bits_left(&gb) != 16)
++            return AVERROR_INVALIDDATA;
++        if ((get_bits(&gb, 8) ^ ff_mlp_calculate_parity(buf, size - 2)) != 0xa9 ||
++             get_bits(&gb, 8) != ff_mlp_checksum8(buf, size - 2))
++            return AVERROR_INVALIDDATA;
++    }
++    if (get_bits_left(&gb))
++        return AVERROR_INVALIDDATA;
++
++    for (int i = 0; i < nb_coded; i++)
++        for (int ch = s->min_channel; ch <= s->max_channel; ch++)
++            o->samples[i][ch] = *channel_samples(m, OBJECT_SUBSTREAM, i, ch);
++
++    return 0;
++}
++
++/** Apply the matrices of the 16-channel presentation, which go from one access unit to the next
++ *  in a straight line. */
++
++static void rematrix_objects(MLPDecodeContext *m)
++{
++    SubStream *s = &m->substream[OBJECT_SUBSTREAM];
++    ObjectPresentation *o = m->objects;
++    const int step = (1 << 16) / m->access_unit_size;
++
++    fill_noise_buffer(m, OBJECT_SUBSTREAM);
++
++    for (int n = 0; n < o->nb_matrices; n++) {
++        ObjectMatrix *mat = &o->matrix[n];
++        const int32_t mask = -(1U << s->quant_step_size[mat->out_ch]);
++        unsigned index = o->nb_matrices - n;
++        const unsigned index_step = 2 * index + 1;
++
++        for (int i = 0; i < s->blockpos; i++) {
++            int32_t *samples = o->samples[i];
++            uint64_t seed = 0, delta = 0;
++
++            for (int ch = 0; ch <= s->max_matrix_channel; ch++) {
++                seed  += (int64_t)samples[ch] * mat->coeff[ch];
++                delta += (int64_t)samples[ch] * mat->delta[ch];
++            }
++            seed += (uint64_t)((int64_t)delta >> 18) * (i * step) * 4;
++            if (mat->noise_shift) {
++                index &= m->access_unit_size_pow2 - 1;
++                seed  += m->noise_buffer[index] * (1LL << (mat->noise_shift + 11));
++                index += index_step;
++            }
++            samples[mat->out_ch] = (((int64_t)seed >> 18) & mask) + o->bypassed_lsbs[i][n];
++        }
++        for (int ch = 0; ch <= s->max_matrix_channel; ch++)
++            mat->coeff[ch] += (unsigned)mat->delta[ch];
++    }
++}
++
++/** Find the metadata of the objects after the substreams of an access unit.
++ *  @return its size, 0 if there is none */
++
++static int find_object_metadata(const uint8_t **buf, int size)
++{
++    const uint8_t *p = *buf;
++    int length, check;
++
++    if (size < 4)
++        return 0;
++    check  = p[0] >> 4;
++    length = AV_RB16(p) & 0xfff;
++    if (!length || (check ^ length ^ length >> 4 ^ length >> 8) & 0xf ^ 0xf)
++        return 0;
++    length = 2 * length - 1; /* the last byte is its parity */
++    if (length > size - 3 || length < 2)
++        return 0;
++    if ((ff_mlp_calculate_parity(p + 2, length) ^ p[2 + length]) != 0xa9)
++        return 0;
++    p += 2;
++    size = AV_RB16(p) & 0xfff;
++    if (size > length - 2)
++        return 0;
++    *buf = p + 2;
++    return size;
++}
++
++/** Give a frame the objects that its access unit has. */
++
++static int read_objects(MLPDecodeContext *m, AVFrame *frame, const uint8_t *buf,
++                        int size, int checkdata_present, const uint8_t *extra, int extra_size)
++{
++    SubStream *s = &m->substream[OBJECT_SUBSTREAM];
++    ObjectPresentation *o = m->objects;
++    AVFrameSideData *sd;
++    AVObjectAudio *audio;
++    int32_t *out;
++    int ret, metadata_size;
++
++    if ((m->intact_substreams | 1 << OBJECT_SUBSTREAM) & o->substreams ^ o->substreams)
++        return AVERROR_INVALIDDATA;
++    if ((ret = read_object_substream(m, buf, size, checkdata_present)) < 0)
++        return ret;
++    if (s->blockpos != frame->nb_samples)
++        return AVERROR_INVALIDDATA;
++
++    rematrix_objects(m);
++
++    metadata_size = o->has_metadata ? find_object_metadata(&extra, extra_size) : 0;
++    sd = av_frame_new_side_data(frame, AV_FRAME_DATA_OBJECT_AUDIO,
++                                sizeof(*audio) + metadata_size +
++                                sizeof(*out) * o->nb_channels * s->blockpos);
++    if (!sd)
++        return AVERROR(ENOMEM);
++    audio = (AVObjectAudio *)sd->data;
++    audio->nb_channels     = o->nb_channels;
++    audio->nb_samples      = s->blockpos;
++    audio->nb_checked      = o->nb_checked;
++    audio->samples_offset  = sizeof(*audio);
++    audio->metadata_offset = sd->size - metadata_size;
++    audio->metadata_size   = metadata_size;
++    memcpy(sd->data + audio->metadata_offset, extra, metadata_size);
++
++    out = (int32_t *)(sd->data + audio->samples_offset);
++    for (int n = 0; n < o->nb_channels; n++) {
++        const int ch = s->ch_assign[n];
++
++        for (int i = 0; i < s->blockpos; i++) {
++            const int64_t sample = o->samples[i][ch] * (1LL << s->output_shift[ch]);
++
++            if (sample != sign_extend(sample, 24)) {
++                av_frame_remove_side_data(frame, AV_FRAME_DATA_OBJECT_AUDIO);
++                return AVERROR_INVALIDDATA;
++            }
++            s->lossless_check_data ^= (sample & 0xffffff) << (ch & 7);
++            *out++ = sample * 256;
++        }
++    }
++
++    return 0;
++}
++
+ /** Read an access unit from the stream.
+  *  @return negative on error, 0 if not enough data is present in the input stream,
+  *  otherwise the number of bytes consumed. */
+@@ -1192,9 +1602,26 @@ static int read_access_unit(AVCodecContext *avctx, AVFrame *frame,
+     unsigned int substr_header_size = 0;
+     uint8_t substream_parity_present[MAX_SUBSTREAMS];
+     uint16_t substream_data_len[MAX_SUBSTREAMS];
++    unsigned int object_start = 0, object_end = 0;
++    int objects_started = 0;
++    const uint8_t *substreams;
+     uint8_t parity_bits;
+     int ret;
+ 
++    m->intact_substreams = 0;
++    if (m->objects) {
++        /* An access unit builds on all those before it: after one that did not give its
++         * objects there are none until they start anew. */
++        SubStream *s = &m->substream[OBJECT_SUBSTREAM];
++
++        objects_started = s->restart_seen;
++        s->restart_seen = 0;
++        if (!objects_started) {
++            s->lossless_check_data = 0xffffffff;
++            m->objects->nb_checked = 0;
++        }
++    }
++
+     if (buf_size < 4)
+         return AVERROR_INVALIDDATA;
+ 
+@@ -1269,8 +1696,12 @@ static int read_access_unit(AVCodecContext *avctx, AVFrame *frame,
+             goto error;
+         }
+ 
+-        if (substr > m->max_decoded_substream)
++        object_start = object_end;
++        object_end   = end;
++        if (substr > m->max_decoded_substream) {
++            substream_parity_present[substr] = checkdata_present;
+             continue;
++        }
+ 
+         substream_parity_present[substr] = checkdata_present;
+         substream_data_len[substr] = end - substream_start;
+@@ -1286,6 +1717,7 @@ static int read_access_unit(AVCodecContext *avctx, AVFrame *frame,
+     }
+ 
+     buf += header_size + substr_header_size;
++    substreams = buf;
+ 
+     for (substr = 0; substr <= m->max_decoded_substream; substr++) {
+         SubStream *s = &m->substream[substr];
+@@ -1362,6 +1794,7 @@ static int read_access_unit(AVCodecContext *avctx, AVFrame *frame,
+             s->end_of_stream = 1;
+         }
+ 
++        m->intact_substreams |= 1 << substr;
+         if (substream_parity_present[substr]) {
+             uint8_t parity, checksum;
+ 
+@@ -1371,10 +1804,14 @@ static int read_access_unit(AVCodecContext *avctx, AVFrame *frame,
+             parity   = ff_mlp_calculate_parity(buf, substream_data_len[substr] - 2);
+             checksum = ff_mlp_checksum8       (buf, substream_data_len[substr] - 2);
+ 
+-            if ((get_bits(&gb, 8) ^ parity) != 0xa9    )
++            if ((get_bits(&gb, 8) ^ parity) != 0xa9    ) {
+                 av_log(m->avctx, AV_LOG_ERROR, "Substream %d parity check failed.\n", substr);
+-            if ( get_bits(&gb, 8)           != checksum)
++                m->intact_substreams &= ~(1 << substr);
++            }
++            if ( get_bits(&gb, 8)           != checksum) {
+                 av_log(m->avctx, AV_LOG_ERROR, "Substream %d checksum failed.\n"    , substr);
++                m->intact_substreams &= ~(1 << substr);
++            }
+         }
+ 
+         if (substream_data_len[substr] * 8 != get_bits_count(&gb))
+@@ -1388,9 +1825,29 @@ next_substr:
+         buf += substream_data_len[substr];
+     }
+ 
++    if (m->objects && m->objects->nb_channels)
++        keep_object_channels(m);
++
+     if ((ret = output_data(m, m->max_decoded_substream, frame, got_frame_ptr)) < 0)
+         return ret;
+ 
++    if (m->objects && m->objects->nb_channels) {
++        SubStream *s = &m->substream[OBJECT_SUBSTREAM];
++        const uint8_t *extra = substreams + object_end;
++
++        s->restart_seen = objects_started && !m->is_major_sync_unit;
++        ret = read_objects(m, frame, substreams + object_start, object_end - object_start,
++                           substream_parity_present[OBJECT_SUBSTREAM],
++                           extra, avpkt->data + length - extra);
++        if (ret == AVERROR(ENOMEM))
++            return ret;
++        if (ret < 0)
++            av_log(m->avctx, AV_LOG_DEBUG, "No objects in this access unit.\n");
++        if (ret < 0 || s->end_of_stream)
++            s->restart_seen = 0;
++        s->end_of_stream = 0;
++    }
++
+     for (substr = 0; substr <= m->max_decoded_substream; substr++){
+         SubStream *s = &m->substream[substr];
+ 
+@@ -1423,6 +1880,7 @@ static av_cold void mlp_decode_flush(AVCodecContext *avctx)
+         s->lossless_check_data = 0xffffffff;
+         s->prev_matrix_encoding = 0;
+     }
++    m->substream[OBJECT_SUBSTREAM].restart_seen = 0;
+ }
+ 
+ #define OFFSET(x) offsetof(MLPDecodeContext, x)
+@@ -1433,6 +1891,14 @@ static const AVOption options[] = {
+     { NULL },
+ };
+ 
++static const AVOption truehd_options[] = {
++    { "downmix", "Request a specific channel layout from the decoder", OFFSET(downmix_layout),
++        AV_OPT_TYPE_CHLAYOUT, {.str = NULL}, .flags = FLAGS },
++    { "object_audio", "Give the objects of Dolby Atmos as side data of the frames", OFFSET(object_audio),
++        AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, .flags = FLAGS },
++    { NULL },
++};
++
+ static const AVClass mlp_decoder_class = {
+     .class_name = "MLP decoder",
+     .item_name  = av_default_item_name,
+@@ -1443,7 +1909,7 @@ static const AVClass mlp_decoder_class = {
+ static const AVClass truehd_decoder_class = {
+     .class_name = "TrueHD decoder",
+     .item_name  = av_default_item_name,
+-    .option     = options,
++    .option     = truehd_options,
+     .version    = LIBAVUTIL_VERSION_INT,
+ };
+ 
+@@ -1470,9 +1936,11 @@ const FFCodec ff_truehd_decoder = {
+     .priv_data_size = sizeof(MLPDecodeContext),
+     .p.priv_class   = &truehd_decoder_class,
+     .init           = mlp_decode_init,
++    .close          = mlp_decode_close,
+     FF_CODEC_DECODE_CB(read_access_unit),
+     .flush          = mlp_decode_flush,
+     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_CHANNEL_CONF,
++    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
+     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_truehd_profiles),
+ };
+ #endif /* CONFIG_TRUEHD_DECODER */
+diff --git a/libavutil/Makefile b/libavutil/Makefile
+index 1f91fd5..ef6f801 100644
+--- a/libavutil/Makefile
++++ b/libavutil/Makefile
+@@ -70,6 +70,7 @@ HEADERS = adler32.h                                                     \
+           md5.h                                                         \
+           mem.h                                                         \
+           motion_vector.h                                               \
++          object_audio.h                                                \
+           murmur3.h                                                     \
+           opt.h                                                         \
+           parseutils.h                                                  \
+diff --git a/libavutil/frame.h b/libavutil/frame.h
+index 1fd296a..c4e57d9 100644
+--- a/libavutil/frame.h
++++ b/libavutil/frame.h
+@@ -312,6 +312,12 @@ enum AVFrameSideDataType {
+      * struct defined in libavutil/gain_map.h.
+      */
+     AV_FRAME_DATA_GAIN_MAP_PARAMS,
++
++    /**
++     * The sound of the objects that an audio frame is a mix of, and where they are. The data is
++     * the AVObjectAudio struct defined in libavutil/object_audio.h, and what comes after it.
++     */
++    AV_FRAME_DATA_OBJECT_AUDIO,
+ };
+ 
+ enum AVActiveFormatDescription {
+diff --git a/libavutil/object_audio.h b/libavutil/object_audio.h
+new file mode 100644
+index 0000000..b288eae
+--- /dev/null
++++ b/libavutil/object_audio.h
+@@ -0,0 +1,52 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVUTIL_OBJECT_AUDIO_H
++#define AVUTIL_OBJECT_AUDIO_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/**
++ * The sound of the objects that an audio frame is a mix of, one channel each. An object is not a
++ * speaker: where it is, and how loud, is in the metadata, which comes now and then and goes for
++ * the objects from a sample that it says to the next one.
++ */
++typedef struct AVObjectAudio {
++    /// The LFE, where the metadata says that there is one, and the objects, in its order
++    int nb_channels;
++    /// Of each channel, as many as the frame has
++    int nb_samples;
++    /**
++     * The stream says now and then what all the samples since the last time were like. How many
++     * times in a row that was right, 0 if it has not been said yet, -1 if it was not right the
++     * last time.
++     */
++    int nb_checked;
++    /// From the start of this struct: int32_t[nb_channels][nb_samples], full scale at 32 bits
++    size_t samples_offset;
++    /**
++     * From the start of this struct: the metadata that the frame came with, an emdf_container()
++     * (ETSI TS 102 366, H.2.2.1) without its sync word and length. metadata_size is 0 in most
++     * frames.
++     */
++    size_t metadata_offset;
++    size_t metadata_size;
++} AVObjectAudio;
++
++#endif /* AVUTIL_OBJECT_AUDIO_H */
+diff --git a/libavutil/side_data.c b/libavutil/side_data.c
+index 0d0289a..21120aa 100644
+--- a/libavutil/side_data.c
++++ b/libavutil/side_data.c
+@@ -64,6 +64,7 @@ static const AVSideDataDescriptor sd_props[] = {
+     [AV_FRAME_DATA_RAW_COLOR_PARAMS]            = { "RAW camera color parameters",                  AV_SIDE_DATA_PROP_GLOBAL | AV_SIDE_DATA_PROP_COLOR_DEPENDENT },
+     [AV_FRAME_DATA_DOWNMIX_MATRIX]              = { "Downmix Matrix",                               AV_SIDE_DATA_PROP_CHANNEL_DEPENDENT },
+     [AV_FRAME_DATA_GAIN_MAP_PARAMS]             = { "Gain map parameters",                          AV_SIDE_DATA_PROP_GLOBAL | AV_SIDE_DATA_PROP_COLOR_DEPENDENT },
++    [AV_FRAME_DATA_OBJECT_AUDIO]                = { "Objects of Dolby Atmos",                       AV_SIDE_DATA_PROP_CHANNEL_DEPENDENT },
+ };
+ 
+ const AVSideDataDescriptor *av_frame_side_data_desc(enum AVFrameSideDataType type)
+-- 
+2.53.0
+
