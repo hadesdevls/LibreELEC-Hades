@@ -143,33 +143,27 @@ static uint8_t *read_all(int fd, size_t max, size_t *n)
 
 /*
  * The settings of Kodi that count, of a guisettings.xml: Kodi writes that file at almost every use, and all of it would
- * say every time that something changed. This knows it only as Kodi writes it, one element of a setting after another; of
- * a file with anything else in it (a comment, a letter as a number, a name of its own) all of it counts, as Kodi may
- * read there what this does not see.
+ * say every time that something changed. This knows it only as Kodi writes it, one element of a setting after another from
+ * the first letter to the last one; of a file with anything else in it (a comment, a letter as a number, a name of its
+ * own), or that is not whole, all of it counts: Kodi may read there what this does not see, or take its last good copy.
  */
 static bool add_settings(const uint8_t *b, size_t n)
 {
-	static const char *const tags[] = { "</setting>", "</settings>" };
-	static const char *const ends[] = { "\">", "\" />", "\" default=\"true\">", "\" default=\"true\" />" };
+	static const char *const ends[] = { "\">", "\" default=\"true\">", "\" />", "\" default=\"true\" />" };
 	static const char *const letters[] = { "&amp;", "&lt;", "&gt;", "&quot;", "&apos;" };
 	const char *p = (const char *)b, *id, *end;
 	size_t i, k;
 
-	if (strlen(p) != n || !strchr(p, '<'))
+	if (strlen(p) != n)
 		return false;
 #define ANY(list, at)                                                                                                  \
 	for (i = 0, k = 0; i < sizeof(list) / sizeof(*list) && !k; i++)                                                \
 		k = strncmp(at, list[i], strlen(list[i])) ? 0 : strlen(list[i])
-	for (p = strpbrk(p, "<&"); p; p = strpbrk(p + 1, "<&")) {
-		if (*p == '&') {
-			ANY(letters, p);
-			if (!k)
-				return false;
-			continue;
-		}
-		ANY(tags, p);
-		if (k || (!strncmp(p, "<settings version=\"", 19) && isdigit(p[19]) && !strncmp(p + 20, "\">", 2)))
-			continue;
+#define SPACE(at) ((at) + strspn(at, " \t\r\n"))
+	p = SPACE(p);
+	if (strncmp(p, "<settings version=\"", 19) || !isdigit(p[19]) || strncmp(p + 20, "\">", 2))
+		return false;
+	for (p = SPACE(p + 22); strncmp(p, "</settings>", 11); p = SPACE(p)) {
 		if (strncmp(p, "<setting id=\"", 13))
 			return false;
 		id = p + 13;
@@ -177,7 +171,21 @@ static bool add_settings(const uint8_t *b, size_t n)
 		ANY(ends, end);
 		if (!k)
 			return false;
+		p = end + k;
+		if (p[-2] == '/')
+			continue;
+		for (p += strcspn(p, "<&"); *p == '&'; p += strcspn(p, "<&")) {
+			ANY(letters, p);
+			if (!k)
+				return false;
+			p += k;
+		}
+		if (strncmp(p, "</setting>", 10))
+			return false;
+		p += 10;
 	}
+	if (*SPACE(p + 11))
+		return false;
 	for (p = strstr((const char *)b, "<setting id=\""); p; p = strstr(p + 1, "<setting id=\"")) {
 		id = p + 13;
 		end = strchr(id, '"');

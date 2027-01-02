@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:33:58 +0000
+Subject: [PATCH] Save the file of the settings whole, and read its last good
+ copy
+
+oe_settings.xml was written over itself. A power cut in that moment left
+half of it, and the first who tried to read it left the lock of all the
+others closed: nothing of these settings went on, the wizard of the
+first start among them.
+
+It is written beside the old one and takes its place once it is on the
+disk; the old one stays as oe_settings.xml.good. Where the folder is full
+or takes no new file, it is written over itself as before, once there is
+room for it. A damaged one is kept as oe_settings.xml.damaged, its copy
+is used, and a notice says so with the words that Kodi has for its own
+files. Two threads that save at the same time no longer undo what the
+other one changed.
+---
+ resources/lib/hades_keep.py | 129 ++++++++++++++++++++++++++++++++++++
+ resources/lib/oe.py         |  80 ++++++++++++++--------
+ 2 files changed, 181 insertions(+), 28 deletions(-)
+ create mode 100644 resources/lib/hades_keep.py
+
+diff --git a/resources/lib/hades_keep.py b/resources/lib/hades_keep.py
+new file mode 100644
+index 0000000..2ce761c
+--- /dev/null
++++ b/resources/lib/hades_keep.py
+@@ -0,0 +1,129 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Copyright (C) 2027 LibreELEC Hades
++'''The file of these settings, written whole or left as it was: beside it and in its place once it is on the disk, with
++the one there was left as its copy (".good"). One that is damaged is kept (".damaged"), and its copy is used instead.
++'''
++
++import errno
++import os
++
++GOOD = '.good'
++ASIDE = ('.damaged', '.damaged-2', '.damaged-3')
++NO_ROOM = (errno.ENOSPC, errno.EDQUOT)
++
++
++def read(path):
++    '''What the file says, as bytes, or None where there is none. Raises OSError where it cannot be read.'''
++    try:
++        with open(path, 'rb') as f:
++            return f.read()
++    except FileNotFoundError:
++        return None
++
++
++def save(path, data, whole=lambda data: True):
++    '''Leaves data (bytes) in path. Raises OSError where it could not be saved: the one there was is there then.
++    whole says whether what there was is worth a copy.'''
++    path = os.path.realpath(path)
++    try:
++        before = read(path)
++    except OSError:
++        before = None  # (it is there, and cannot be read: nothing to keep)
++    if before == data:
++        return
++    part = f'{path}.new'
++    try:
++        _beside(path, part, data)
++        if before is not None and whole(before):
++            _copy(path)
++        os.replace(part, path)
++        _on_disk(os.path.dirname(path))
++    except OSError as e:
++        _remove(part)
++        # (a folder that is full or not to be written to, or a file that cannot be another: over itself, as it always was)
++        if e.errno == errno.EIO or not os.path.isfile(path):
++            raise
++        _over(path, data)
++
++
++def set_aside(path):
++    '''Keeps a damaged file under another name, the first one free of three. Returns that name.'''
++    path = os.path.realpath(path)
++    name = next((path + end for end in ASIDE if not os.path.lexists(path + end)), path + ASIDE[-1])
++    os.replace(path, name)
++    return name
++
++
++def _beside(path, part, data):
++    '''A new file with data, on the disk, with the owner and the permissions of the one that it will be.'''
++    _remove(part)
++    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
++    try:
++        if os.path.isfile(path):
++            st = os.stat(path)
++            os.fchown(fd, st.st_uid, st.st_gid)
++            os.fchmod(fd, st.st_mode & 0o7777)
++        _write(fd, data)
++        os.fsync(fd)
++    finally:
++        os.close(fd)
++
++
++def _copy(path):
++    '''The file there is stays as the copy; where the disk does not know of two names for a file, the copy there was.'''
++    part = f'{path}{GOOD}.new'
++    _remove(part)
++    try:
++        os.link(path, part)
++        os.replace(part, path + GOOD)
++    except OSError:
++        pass
++    _remove(part)  # (a rename does nothing with two names of the same file)
++
++
++def _over(path, data):
++    '''Over what the file says, once there is room for all of it.'''
++    good = path + GOOD
++    if os.path.exists(good) and os.path.samefile(path, good):
++        os.remove(good)
++    fd = os.open(path, os.O_WRONLY)
++    try:
++        size = os.fstat(fd).st_size
++        if len(data) > size:
++            try:
++                os.posix_fallocate(fd, 0, len(data))
++            except OSError as e:
++                if e.errno in NO_ROOM:
++                    os.ftruncate(fd, size)
++                    raise
++        _write(fd, data)
++        os.ftruncate(fd, len(data))
++        os.fsync(fd)
++    finally:
++        os.close(fd)
++
++
++def _write(fd, data):
++    at = 0
++    while at < len(data):
++        at += os.pwrite(fd, data[at:], at)
++
++
++def _on_disk(folder):
++    try:
++        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
++    except OSError:
++        return
++    try:
++        os.fsync(fd)
++    except OSError:
++        pass
++    finally:
++        os.close(fd)
++
++
++def _remove(path):
++    try:
++        os.remove(path)
++    except OSError:
++        pass
+diff --git a/resources/lib/oe.py b/resources/lib/oe.py
+index 2f2ec1a..1b7a1c2 100644
+--- a/resources/lib/oe.py
++++ b/resources/lib/oe.py
+@@ -14,18 +14,21 @@ import locale
+ import os
+ import re
+ import sys
++import threading
+ import time
+ import unicodedata
+ import urllib.error
+ import urllib.request
+ import urllib.parse
+ from xml.dom import minidom
++from xml.parsers.expat import ExpatError
+ 
+ import xbmc
+ import xbmcaddon
+ import xbmcgui
+ 
+ import defaults
++import hades_keep
+ import log
+ import os_tools
+ 
+@@ -41,7 +44,7 @@ xbmcDialog = xbmcgui.Dialog()
+ xbmcm = xbmc.Monitor()
+ 
+ is_service = False
+-conf_lock = False
++conf_lock = threading.RLock()
+ xbmcIsPlaying = 0
+ input_request = False
+ dictModules = {}
+@@ -622,19 +625,42 @@ def standby_devices():
+     if 'bluetooth' in dictModules:
+         dictModules['bluetooth'].standby_devices()
+ 
++# Hades (3.1.1): the file of these settings is saved whole or not at all, with the one before kept as its copy, and read from
++# that copy where it is damaged (hades_keep.py). It was written over itself: a power cut in that moment left half of it, which
++# could not be read, and the first who tried left the lock of the others closed: nothing of these settings went on, the
++# wizard of the first start among them
++def parse_config(data):
++    '''The document of what the file says, or None where that is not one of these settings.'''
++    try:
++        xml_conf = minidom.parseString(data)
++    except (ExpatError, ValueError):
++        return None
++    return xml_conf if xml_conf.documentElement.tagName == 'libreelec' else None
++
++
++def recover_config():
++    '''What there is in use instead of a file that is damaged, which is kept: its last good copy, or nothing.'''
++    good = hades_keep.read(os.path.realpath(configFile) + hades_keep.GOOD)
++    xml_conf = parse_config(good) if good else None
++    name = os.path.basename(hades_keep.set_aside(configFile))
++    log.log(f'{configFile} is damaged: {"its last good copy is in use" if xml_conf else "these settings start again"}. '
++            f'It is kept as {name}', log.ERROR)
++    if xml_conf:
++        hades_keep.save(configFile, good)
++    # (as Kodi says it of its own files, with its texts)
++    xbmcDialog.notification(xbmc.getLocalizedString(66451 if xml_conf else 66454).replace('{0}', __addon__.getAddonInfo('name')),
++                            xbmc.getLocalizedString(66452 if xml_conf else 66455), __addon__.getAddonInfo('icon'), 10000)
++    return xml_conf
++
++
+ @log.log_function()
+ def load_config():
+-    global conf_lock
+-    while conf_lock:
+-        time.sleep(0.2)
+-    conf_lock = True
+-    if os.path.exists(configFile):
+-        config_file = open(configFile, 'r')
+-        config_text = config_file.read()
+-        config_file.close()
+-    else:
+-        config_text = ''
+-    if config_text == '':
++    with conf_lock:
++        data = hades_keep.read(configFile)
++        xml_conf = parse_config(data) if data else None
++        if data is not None and xml_conf is None:
++            xml_conf = recover_config()
++    if xml_conf is None:
+         xml_conf = minidom.Document()
+         xml_main = xml_conf.createElement('libreelec')
+         xml_conf.appendChild(xml_main)
+@@ -642,22 +668,13 @@ def load_config():
+         xml_main.appendChild(xml_sub)
+         xml_sub = xml_conf.createElement('settings')
+         xml_main.appendChild(xml_sub)
+-        config_text = xml_conf.toprettyxml()
+-    else:
+-        xml_conf = minidom.parseString(config_text)
+-    conf_lock = False
+     return xml_conf
+ 
+ 
+ @log.log_function()
+ def save_config(xml_conf):
+-    global configFile, conf_lock
+-    while conf_lock:
+-        time.sleep(0.2)
+-    conf_lock = True
+-    with open(configFile, 'w') as config_file:
+-        config_file.write(xml_conf.toprettyxml())
+-    conf_lock = False
++    with conf_lock:
++        hades_keep.save(configFile, xml_conf.toprettyxml().encode('utf-8'), whole=parse_config)
+ 
+ 
+ @log.log_function()
+@@ -690,11 +707,12 @@ def read_node(node_name):
+ 
+ @log.log_function()
+ def remove_node(node_name):
+-    xml_conf = load_config()
+-    xml_node = xml_conf.getElementsByTagName(node_name)
+-    for xml_main_node in xml_node:
+-        xml_main_node.parentNode.removeChild(xml_main_node)
+-    save_config(xml_conf)
++    with conf_lock:
++        xml_conf = load_config()
++        xml_node = xml_conf.getElementsByTagName(node_name)
++        for xml_main_node in xml_node:
++            xml_main_node.parentNode.removeChild(xml_main_node)
++        save_config(xml_conf)
+ 
+ 
+ @log.log_function()
+@@ -710,8 +728,14 @@ def read_setting(module, setting, default=None):
+     return value
+ 
+ 
++# (Hades, 3.1.1: one after the other, so that none saves what another one has just changed as it was)
+ @log.log_function()
+ def write_setting(module, setting, value, main_node='settings'):
++    with conf_lock:
++        put_setting(module, setting, value, main_node)
++
++
++def put_setting(module, setting, value, main_node):
+     xml_conf = load_config()
+     xml_settings = xml_conf.getElementsByTagName(main_node)
+     if len(xml_settings) == 0:

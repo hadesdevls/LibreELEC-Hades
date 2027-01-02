@@ -82,6 +82,12 @@ LIBRARY = {
 # the command that Kodi runs when it turns the computer off, and the one that the image has there
 WAKEUP, WAKEUP_ON, WAKEUP_OURS = 'pvrpowermanagement.setwakeupcmd', 'pvrpowermanagement.enabled', '/usr/bin/setwakeup.sh'
 USERDATA = '.kodi/userdata'
+# what Kodi keeps beside its settings and its list of profiles, the last one that was good, which it takes where a file is
+# not whole
+GOOD = '.good'
+# a setting as Kodi writes it, and a whole file of them (hades-autorun-sum knows it as this too)
+SETTING = re.compile(rb'<setting id="([^"<>&\s]+)"( default="true")?(?: />|>((?:[^<&\0]|&(?:amp|lt|gt|quot|apos);)*)</setting>)')
+AS_KODI = re.compile(rb'\s*<settings version="\d">(?:\s*' + SETTING.pattern + rb')*\s*</settings>\s*')
 # the folders of an add-on that run without Kodi
 PARTS = ('system.d', 'profile.d', 'sleep.d', 'lib')
 # a line of a file that the system writes itself: NAME=value, and nothing that a shell would run or a program take for one
@@ -158,13 +164,74 @@ def content(path, most=FILE_MAX):
 
 def document(data):
     """the XML of a file of Kodi, or None: one that is not whole, or that could say here something else than in Kodi, which
-    is less strict and takes no entities of its own (an encoding cannot: expat takes none that changes the letters)"""
-    if b'<!ENTITY' in data:
+    is less strict, takes no entities of its own and ends at its first ">" what is for the program that reads it (an
+    encoding cannot: of the ones that change the letters expat takes only the ones with zeros)"""
+    if b'\0' in data or re.search(rb'<!(?!--|\[CDATA\[)|<\?(?!xml\s)', data):
         return None
     try:
         return ElementTree.fromstring(data)
     except (ElementTree.ParseError, ValueError, LookupError, RecursionError):
         return None
+
+
+def pieces(data):
+    """{setting: [its values]} of settings of Kodi that are cut or have a hole: each one that is there whole, which is what
+    Kodi still takes of them. None where it could read there more than this sees"""
+    found = {}
+
+    def one(m):
+        value = html.unescape((m[3] or b'').decode('utf-8', 'replace')).strip()
+        found.setdefault(m[1].decode('utf-8', 'replace'), []).extend([value] + [None] * bool(m[2]))
+        return b'<one>'
+
+    # (the beginning of one, up to where the file ends or has its hole)
+    rest = re.sub(rb'<setting id="[^"<>&\s]+"(?: default="true")?>[^<\0]*(?=\0|\Z|<[^<>\0]*(?:\0|\Z|<))', b'', SETTING.sub(one, data))
+    rest = re.sub(rb'<one>|</settings?>|<settings version="\d">', b'\0', rest)
+    return None if re.search(rb'<[^<>\0]*>|<!', rest) else found
+
+
+def settings_of(data):
+    """{setting: [its values that may count]} of settings of Kodi, or None where they cannot be read here"""
+    top = document(data)
+    if top is None or tag(top) != 'settings':
+        return pieces(data)
+    found = {}
+    for e in top:
+        if tag(e) == 'setting' and e.get('id'):
+            found.setdefault(e.get('id'), e)
+    for e in top:
+        # (as Kodi wrote them long ago, which it still reads)
+        for sub in e if tag(e) != 'setting' else ():
+            found.setdefault(f'{tag(e)}.{tag(sub)}', sub)
+    # (one that says that it is the default is that, whatever is written there)
+    return {k: [(e.text or '').strip()] + ([None] if (e.get('default') or '').lower() == 'true' else [])
+            for k, e in found.items()}
+
+
+def switched(data, on):
+    """settings of Kodi with the command for the computer that turns off turned on or off; None where they cannot be read"""
+    top = document(data)
+    if top is None or tag(top) != 'settings':
+        # (of what is not whole, that word and nothing else)
+        word = b'<setting id="%s">%s</setting>' % (WAKEUP_ON.encode(), b'true' if on else b'false')
+        return None if pieces(data) is None else SETTING.sub(lambda m: word if m[1] == WAKEUP_ON.encode() else m[0], data)
+    section, _, last = WAKEUP_ON.partition('.')
+    for e in [e for e in top if e.get('id') == WAKEUP_ON] + [s for e in top if tag(e) == section for s in e if tag(s) == last]:
+        e.text = 'true' if on else 'false'
+        e.attrib.pop('default', None)
+    return ElementTree.tostring(top, encoding='utf-8')
+
+
+def folders_of(data):
+    """the folders that a list of profiles names, as it says them"""
+    top = document(data)
+    if top is not None and tag(top) == 'profiles':
+        return [e.text or '' for e in top.iter() if tag(e) == 'directory']
+    # (one that is not whole, of which Kodi takes the profiles that are: whatever could be a folder there)
+    text = data.decode('utf-8', 'replace')
+    bare = re.sub(r'<!--.*?-->|<!\[CDATA\[|\]\]>', '', text, flags=re.S)
+    return [html.unescape(said) for t in (text, bare)
+            for said in re.findall(r'<\s*directory\b(?:"[^"]*"|\'[^\']*\'|[^<>"\'])*>([^<]*)', t)]
 
 
 def tag(element):
@@ -247,11 +314,12 @@ class Storage:
         """the folder of each profile: the first one, the ones in the folder where Kodi makes them, and where its list
         says that others are"""
         found = [USERDATA] + [n for n in self.names(USERDATA + '/profiles/*') if os.path.isdir(self.at(n))]
-        top = document(content(self.at(USERDATA + '/profiles.xml')) or b'')
-        for e in top.iter() if top is not None else ():
+        # (and the last good copy of that list, which Kodi takes where the list is not whole)
+        for said in [s.strip() for end in ('', GOOD)
+                     for s in folders_of(content(self.at(USERDATA + '/profiles.xml' + end)) or b'')]:
             # (each from the folder of the first one, whatever it says)
-            if tag(e) == 'directory' and (e.text or '').strip() not in ('', 'special://masterprofile/'):
-                name = os.path.normpath(USERDATA + '/' + e.text.strip())
+            if said not in ('', 'special://masterprofile/'):
+                name = os.path.normpath(USERDATA + '/' + said)
                 if name not in found and name != '.' and name.split('/')[0] != '..' and '\0' not in name:
                     found.append(name)
         return found
@@ -276,25 +344,25 @@ class Storage:
         return name
 
     def settings(self, folder):
-        """{setting: [its values that may count]} of the settings of a profile, or None where they cannot be read here"""
-        name = self.settings_file(folder)
-        data = content(self.at(name))
-        if data is None:
-            return None if os.path.lexists(self.at(name)) else {}
-        top = document(data)
-        if top is None:
+        """{setting: [its values that may count]} of the settings of a profile, or None where they cannot be read here. Of
+        a file that is not as Kodi writes it, what it has whole and what its last good copy says: Kodi takes one or the
+        other"""
+        said = [None if data is None else settings_of(data) for data in self.settings_data(self.settings_file(folder)).values()]
+        if None in said:
             return None
-        found = {}
-        for e in top:
-            if tag(e) == 'setting' and e.get('id'):
-                found.setdefault(e.get('id'), e)
-        for e in top:
-            # (as Kodi wrote them long ago, which it still reads)
-            for sub in e if tag(e) != 'setting' else ():
-                found.setdefault(f'{tag(e)}.{tag(sub)}', sub)
-        # (one that says that it is the default is that, whatever is written there)
-        return {k: [(e.text or '').strip()] + ([None] if (e.get('default') or '').lower() == 'true' else [])
-                for k, e in found.items()}
+        return {k: [v for s in said for v in s.get(k, [None])] for k in {k for s in said for k in s}}
+
+    def settings_data(self, name):
+        """{file: what it holds} of the files where Kodi may take those settings from (none: it has none)"""
+        data = content(self.at(name))
+        if data is None and not os.path.lexists(self.at(name)):
+            return {}
+        found = {name: data}
+        if data is None or not AS_KODI.fullmatch(data):
+            self.watch[name + GOOD] = 'some'
+            if os.path.lexists(self.at(name + GOOD)):
+                found[name + GOOD] = content(self.at(name + GOOD))
+        return found
 
     def find_chosen(self):
         """the add-ons that the settings choose, {add-on: points}, and the points of which every add-on counts"""
@@ -319,27 +387,29 @@ class Storage:
         image"""
         settings = self.settings(folder)
         if settings is None:
-            data = content(self.at(self.settings_file(folder))) or b''
-            return (True, data.decode('utf-8', 'replace')) if WAKEUP.encode() in data else None
-        command = settings.get(WAKEUP, [''])[0]
-        if command in ('', WAKEUP_OURS):
+            data = self.settings_data(self.settings_file(folder)).values()
+            text = html.unescape('\n'.join((d or b'').decode('utf-8', 'replace') for d in data))
+            return (True, text) if WAKEUP.rpartition('.')[2] in text else None
+        commands = [v for v in settings.get(WAKEUP, []) if v not in (None, '', WAKEUP_OURS)]
+        if not commands:
             return None
-        return 'true' in [(v or '').lower() for v in settings.get(WAKEUP_ON, [])], command
+        return 'true' in [(v or '').lower() for v in settings.get(WAKEUP_ON, [])], '\n'.join(dict.fromkeys(commands))
 
     def wakeup_switch(self, name, on):
-        """turned off, or on again, while the Kodi of that profile does not run"""
+        """turned off, or on again, while the Kodi of that profile does not run: in each of the files where Kodi may take
+        the settings from"""
         name = self.settings_file(os.path.dirname(name))
-        top = document(content(self.at(name)) or b'')
-        if top is None:
-            if on:
-                raise Failed(f'{name}: cannot be read')
-            self.renamed(name, name + OFF)
-            return
-        section, _, last = WAKEUP_ON.partition('.')
-        for e in [e for e in top if e.get('id') == WAKEUP_ON] + [s for e in top if tag(e) == section for s in e if tag(s) == last]:
-            e.text = 'true' if on else 'false'
-            e.attrib.pop('default', None)
-        self.rewritten(name, ElementTree.tostring(top, encoding='utf-8'))
+        new = {n: switched(data or b'', on) for n, data in self.settings_data(name).items()}
+        if on and None in new.values():
+            raise Failed(f'{name}: cannot be read')
+        for n, data in new.items():
+            if data is None:
+                self.renamed(n, n + OFF)
+            else:
+                self.rewritten(n, data)
+        if name in new and new[name] is None and new.get(name + GOOD) is not None:
+            # (and nothing else of them is lost)
+            self.renamed(name + GOOD, name)
 
     def default(self, name):
         """whether it is a file that the image puts there, as the image has it"""
