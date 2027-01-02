@@ -21,7 +21,7 @@ enum {
     BDJ_EVENT_PLAYITEM = 5, BDJ_EVENT_CHAPTER, BDJ_EVENT_MARK,
     BDJ_EVENT_END_OF_PLAYLIST = 9, BDJ_EVENT_SEEK,
     BD_EVENT_PLAYMARK = 17, BD_EVENT_CHAPTER,
-    title_bdj = 2, marks_closing = 3
+    title_bdj = 2, marks_inactive = 0, marks_closing = 3
 };
 
 typedef struct {
@@ -45,11 +45,12 @@ typedef struct disc {
     struct disc *bdjava, *regs;
     int title_type, interactive, mark_mode, bdj_wait_start;
     uint64_t s_pos;
-    unsigned psr, seeks, moves, callbacks;
+    unsigned psr, seeks, moves, callbacks, ended, items;
     int locator, mark[24], callback[24];
     /* state */
     /* queue */
 } BLURAY;
+typedef struct disc BDJAVA;
 
 /* constants */
 
@@ -90,12 +91,17 @@ static int bdj_process_event(BLURAY *bd, unsigned event, unsigned param)
     } else if (event == BDJ_EVENT_MARK) {
         mark = bd->locator = (int)param;
     } else {
+        bd->ended += event == BDJ_EVENT_END_OF_PLAYLIST;
+        bd->items += event == BDJ_EVENT_PLAYITEM;
         return 0;
     }
     require(bd->callbacks < 24, "callback loop");
     bd->callback[bd->callbacks++] = mark;
     return 0;
 }
+
+static void _mark_session(BLURAY *bd, int mode) { bd->mark_mode = mode; }
+static void bdj_close(BDJAVA *vm) { vm->bdjava = NULL; }
 
 /* reader */
 
@@ -267,11 +273,42 @@ static void ahead(void)
     require(b.bdj_pt_presented_time == (SECONDS - 1) * (uint64_t)SECOND, "time after a jump");
 }
 
+/* A jump, back or forward, once what comes up to the end was read and not shown:
+ * the mark and the end it passes over are not reached, and the next pass tells
+ * them with their pictures. The play item that was read stays known. */
+static void jump(void)
+{
+    enum { SECOND = 90000 };
+    NAV_TITLE title = {.clip_list = {1, {{0, 0, 32, 0, 17000}}}, .mark_list = {.count = 0}};
+    BLURAY b = {.title = &title, .regs = &b, .bdjava = &b, .title_type = title_bdj, .bdj_pt_enabled = 1};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        _bdj_pt_push(&b, BDJ_PT_POSITION, 0, 0, (10 + pass) * (uint64_t)SECOND);
+        _bdj_event(&b, BDJ_EVENT_PLAYITEM, 1);
+        _bdj_event(&b, BDJ_EVENT_MARK, 1);
+        _bdj_event(&b, BDJ_EVENT_END_OF_PLAYLIST, 7);
+        require(!b.callbacks && !b.ended, "the end before its picture");
+        if (!pass) {
+            _bdj_event(&b, BDJ_EVENT_SEEK, 0);
+            require(!b.callbacks, "a mark passed over by a jump");
+            require(!b.ended, "the end passed over by a jump");
+            require(b.items == 1 && !b.bdj_pt_count, "the play item at a jump");
+        }
+    }
+    _bdj_pt_release(&b, 0, 1);
+    require(b.callbacks == 1 && b.ended == 1, "the end at its picture");
+    /* stopped in the last seconds: the application does not take the film for seen whole */
+    _bdj_event(&b, BDJ_EVENT_MARK, 1);
+    _bdj_event(&b, BDJ_EVENT_END_OF_PLAYLIST, 7);
+    _close_bdj(&b);
+    require(b.callbacks == 1 && b.ended == 1 && !b.bdj_pt_count, "the end told by a stop");
+}
+
 int main(void)
 {
     for (unsigned mode = 0; mode < 4; ++mode)
         menu(mode);
     ahead();
-    puts("MARKS menu 2 cycles, 4 modes, a player seconds ahead");
+    jump();
+    puts("MARKS menu 2 cycles, 4 modes, a player seconds ahead, a jump near the end");
     return 0;
 }

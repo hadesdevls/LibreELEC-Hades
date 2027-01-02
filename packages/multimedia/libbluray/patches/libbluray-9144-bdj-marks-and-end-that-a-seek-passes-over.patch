@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 22:57:53 +0000
+Subject: [PATCH] bdj: Do not tell the marks and the end that a seek passes
+ over
+
+With presentation timing the marks and the end of a playlist wait for the
+picture of where they were read, and a seek handed over all that was
+held. A player reads seconds ahead: after a jump back in the last seconds
+of a film, the application heard that the film had ended, and left it for
+the menu. A mark that was read and not shown was told as if the picture
+had reached it.
+
+Both are reached by playing to them, so a seek lets go of those that it
+passes over, and the reader tells them again once it gets there. The play
+item, the chapter and the time are still handed over, in order: they are
+what the application knows of the position. The same when the disc is
+closed: stopped in the last seconds, the application no longer takes the
+film for one seen to its end.
+
+Found while reading the change of CroqueMr to libbluray
+(CroqueMr/libbluray-cb1 pull request 31), after the reports of skull-01
+and soybeenx. Written for this queue, with none of its code.
+---
+ src/libbluray/bluray.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 4cba529..7869b76 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -401,6 +401,9 @@ static int _queue_event(BLURAY *bd, uint32_t event, uint32_t param)
+ #define BDJ_PT_POSITION 2  /* the read position: the presented media time, nothing delivered */
+ #define BDJ_PT_CHAPTER_ONLY 3 /* update the chapter view without synthesizing a Java mark */
+ 
++/* _bdj_pt_release(), all: everything held, whose pictures will not be shown (a seek, the close) */
++#define BDJ_PT_ALL_UNSEEN 2
++
+ static int  _bdj_pt_active(BLURAY *bd);
+ static void _bdj_pt_push(BLURAY *bd, int is_time, uint32_t ev, uint32_t param, uint64_t title_time);
+ static void _bdj_pt_release(BLURAY *bd, uint32_t upto, int all);
+@@ -2254,6 +2257,15 @@ static void _bdj_pt_release(BLURAY *bd, uint32_t upto, int all)
+         }
+         bd->bdj_pt_head = (bd->bdj_pt_head + 1) % size;
+         bd->bdj_pt_count--;
++        /* A mark and the end of a playlist are reached by playing to them. A
++         * seek passes over what was read ahead and never shown: a mark there
++         * could branch, and the end left the film for the menu after a jump
++         * back. The reader tells each of them again when it gets there. */
++        if (all == BDJ_PT_ALL_UNSEEN && bd->bdj_pt_queue[idx].is_time == BDJ_PT_EVENT &&
++            (bd->bdj_pt_queue[idx].ev == BDJ_EVENT_MARK ||
++             bd->bdj_pt_queue[idx].ev == BDJ_EVENT_END_OF_PLAYLIST)) {
++            continue;
++        }
+         _bdj_pt_deliver(bd, idx);
+     }
+     _bdj_pt_view_update(bd);
+@@ -2375,7 +2387,7 @@ static int _bdj_event(BLURAY *bd, unsigned ev, unsigned param)
+                     return 0;
+                 /* a seek re-anchors everything: what was held is history */
+                 case BDJ_EVENT_SEEK:
+-                    _bdj_pt_release(bd, 0, 1);
++                    _bdj_pt_release(bd, 0, BDJ_PT_ALL_UNSEEN);
+                     break;
+                 default:
+                     break;
+@@ -2413,7 +2425,7 @@ static void _close_bdj(BLURAY *bd)
+     vm = bd->bdjava;
+     if (vm != NULL)
+         _mark_session(bd, marks_closing);
+-    _bdj_pt_release(bd, 0, 1);
++    _bdj_pt_release(bd, 0, BDJ_PT_ALL_UNSEEN);
+     bd_mutex_unlock(&bd->mutex);
+ 
+     /* Java can wait for a loader or player action that needs the reader.
+-- 
+2.53.0
+

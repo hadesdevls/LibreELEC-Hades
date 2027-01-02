@@ -87,6 +87,10 @@ pkgtree() {
   tar -xf "$tb" --strip-components=1 -C "$D" || { echo "BDJ: unpack $tb"; return 1; }
   for p in $(ls "$T/$Q/patches"/*.patch 2> /dev/null | sort); do
     if basename "$p" | grep -E -q -- "$skip"; then out="$out $(basename "$p")"; continue; fi
+    # (without some of them, a later one that is written on them goes too; with all of them every one has to apply)
+    if [ -n "$out" ] && ! patch -d "$D" -p1 -F0 -s --dry-run < "$p" > /dev/null 2>&1; then
+      out="$out $(basename "$p")"; continue
+    fi
     patch -d "$D" -p1 -F0 -s --no-backup-if-mismatch < "$p" || { echo "BDJ: PATCH FAILED $(basename "$p")"; return 1; }
     n=$((n + 1))
   done
@@ -409,7 +413,7 @@ stage_marks() {
   grep -a '^PKGTREE' "$L"
   L=$RG_W/logs/marks.log
   rg_log "$L" timeout 180 $RG_PY "$HERE/marks_test.py" "$D/src/libbluray" "$D"
-  v=$(rg_pass "$L" '^ALL PASSED: menu, a player ahead and 10 negative controls$')
+  v=$(rg_pass "$L" '^ALL PASSED: menu, a player ahead, a jump near the end, a stop and 14 negative controls$')
   rg_item marks "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/locator.log
   if [ -n "$K" ] && [ -x "$K/bin/java" ] && [ -x "$K/bin/javac" ]; then

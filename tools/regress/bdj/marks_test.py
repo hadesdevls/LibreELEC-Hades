@@ -38,7 +38,7 @@ def generate(source):
         'marks': section(source, '#define MARKS_PASSED_AT_POSITION', '/*\n * seeking and current position'),
         'reader': '\n\n'.join(method(source, name) for name in (
             '_update_chapter_psr', '_bdj_pt_active', '_bdj_pt_deliver', '_bdj_pt_release',
-            '_bdj_pt_next_seq', '_bdj_pt_push', '_bdj_event')),
+            '_bdj_pt_next_seq', '_bdj_pt_push', '_bdj_event', '_close_bdj')),
         'request': '\n\n'.join(method(source, name) for name in (
             'bd_seek_playitem', 'bdpriv_seek', '_play_playlist_at')),
     }
@@ -61,7 +61,7 @@ def check(label, code, expected):
     if run.stderr:
         print(run.stderr, file=sys.stderr)
     require(run.returncode == (1 if expected else 0) and not run.stderr and
-            run.stdout == ('REJECT ' + expected if expected else 'MARKS menu 2 cycles, 4 modes, a player seconds ahead') + '\n',
+            run.stdout == ('REJECT ' + expected if expected else 'MARKS menu 2 cycles, 4 modes, a player seconds ahead, a jump near the end') + '\n',
             'unexpected mark trace for ' + label)
 
 
@@ -89,9 +89,14 @@ if __name__ == '__main__':
          'time of the picture'),
         ('jumped', '        bd->bdj_pt_read_time  = title_time;', 
          '        if (is_time == BDJ_PT_POSITION) bd->bdj_pt_read_time  = title_time;', 'time after a jump'),
+        ('jumpmark', '(bd->bdj_pt_queue[idx].ev == BDJ_EVENT_MARK ||', '(', 'a mark passed over by a jump'),
+        ('jumpend', ' ||\n             bd->bdj_pt_queue[idx].ev == BDJ_EVENT_END_OF_PLAYLIST)', ')', 'the end passed over by a jump'),
+        ('lost', 'if (all == BDJ_PT_ALL_UNSEEN &&', 'if (all &&', 'opening callbacks'),
+        ('stop', 'marks_closing);\n    _bdj_pt_release(bd, 0, BDJ_PT_ALL_UNSEEN);', 'marks_closing);\n    _bdj_pt_release(bd, 0, 1);',
+         'the end told by a stop'),
     ]
     for label, old, new, reason in mutations:
         require(code.count(old) == 1, 'ambiguous mutation ' + label)
         check(label, code.replace(old, new), reason)
-    require(len(mutations) == 10, 'incomplete controls')
-    print('ALL PASSED: menu, a player ahead and 10 negative controls')
+    require(len(mutations) == 14, 'incomplete controls')
+    print('ALL PASSED: menu, a player ahead, a jump near the end, a stop and 14 negative controls')
