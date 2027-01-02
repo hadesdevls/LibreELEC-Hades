@@ -244,6 +244,7 @@ NOT_OURS = (
     ('packages/security/optee_client/', 'ARM'), ('packages/packages.mk.', 'examples of a recipe'),
     ('packages/sysutils/busybox/patches/busybox-9905-', 'its message has an example'),
     ('packages/mediacenter/kodi/brand/README.md', 'the pictures of Kodi in the tree'),
+    ('packages/mediacenter/kodi-theme-Hades/tests/', 'the tests of the theme'),
     ('packages/sysutils/busybox/scripts/update-bootloader-edid-extlinux', 'the image has the one of GRUB'),
 )
 FOREIGN = {'emulated/0/*': 'the storage of Android (texturecache.py)', 'x': 'an example in a message (Kodi)'}
@@ -1386,7 +1387,7 @@ MUTANTS = (
     ('P58', P, 'named', 'another drive is read', 'if not stat.S_ISREG(st.st_mode) or not os.path.realpath(path).startswith(here):', 'if not stat.S_ISREG(st.st_mode):'),
     ('P59', P, 'named', 'more than the list has room for is forgotten', "and not look else 'look\\n'", "and not look else ''"),
     ('P60', P, 'named', 'and goes by unsaid', '                if len(seen) > NAMED_MAX:\n', '                if False:\n'),
-    ('P61', P, 'kodi', 'the last good copy of the settings does not count', '            if os.path.lexists(self.at(name + GOOD)):\n', '            if False:\n'),
+    ('P75', P, 'kodi', 'the last good copy of the settings does not count', '            if os.path.lexists(self.at(name + GOOD)):\n', '            if False:\n'),
     ('P62', P, 'kodi', 'nor its changes', "            self.watch[name + GOOD] = 'some'\n", ''),
     ('P63', P, 'kodi', 'a command in what is not whole is told and stays', '        return None if pieces(data) is None else SETTING.sub(', '        return None if pieces(data) is None else data or SETTING.sub('),
     ('P64', P, 'kodi', 'what only Kodi could read of it is not told', "    return None if re.search(rb'<[^<>\\0]*>|<!', rest) else found\n", '    return found\n'),
@@ -1403,7 +1404,7 @@ MUTANTS = (
     ('T4', T, 'table', 'the sum does not look at a setting that chooses', 'value    addon    1  weather.addon\n', ''),
     ('T5', T, 'table', 'a file of the other profiles has no line', 'tell     setting  1  .kodi/userdata/profiles/*/playercorefactory.xml\n', ''),
     ('T6', T, 'kodi', 'the sum does not look at the settings of Kodi', 'some     setting  1  .kodi/userdata/guisettings.xml\n', 'data     -        1  .kodi/userdata/guisettings.xml\n'),
-    ('T7', T, 'kodi', 'nor at the last good copy of the list of profiles', 'look     -        2  .kodi/userdata/profiles.xml.good\n', ''),
+    ('T9', T, 'kodi', 'nor at the last good copy of the list of profiles', 'look     -        2  .kodi/userdata/profiles.xml.good\n', ''),
     ('P19', P, 'names', 'a file of the image is told', 'elif old is None and i.image:', 'elif False:'),
     ('S1', S, 'rows', 'the sum does not notice a new file', '{ "tell", HOLDS }, ', ''),
     ('S2', S, 'addons', 'nor what of an add-on runs without Kodi', '{ "names", NAME }, ', ''),

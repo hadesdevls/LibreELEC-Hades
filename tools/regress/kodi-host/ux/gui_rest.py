@@ -56,7 +56,7 @@ CHANGES = (
     (GLES, '    m_backClearWaits = true;\n    return;', '    m_backClearWaits = true;'),
     (GLES, '    m_backClearWaits = true;\n    return;', '    return;'),
     (GLES, '  if (m_guiPassFoundNothing)\n  {\n    m_backClearWaits', '  if (true)\n  {\n    m_backClearWaits'),
-    (GLES, '{\n  m_backClearWaits = false;\n  const bool isD2P', '{\n  const bool isD2P'),
+    (GLES, '  m_backClearWaits = false;\n  const bool isD2P', '  const bool isD2P'),
     (GLESH, '    if (m_backClearWaits)\n      ClearBack();\n', ''),
     (GLESH, '    if (m_backClearWaits)\n      ClearBack();\n', '    ClearBack();\n'),
 )

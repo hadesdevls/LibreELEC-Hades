@@ -7501,9 +7501,9 @@ MUTANTS = [
     m('held-sound-no-pace', 'xbmc/guilib/GUIAudioManager.cpp',
       [('it->second && m_pace.Plays(it->second.get(), std::chrono::steady_clock::now())', 'it->second')],
       {'held_sound_src': 1}),
-    m('held-sound-pace-none', 'xbmc/input/HeldActionSound.h', [('LEAST{60}', 'LEAST{0}')], {'held_sound': 3}),
+    m('held-sound-pace-none', 'xbmc/input/HeldActionSound.h', [('LEAST{60}', 'LEAST{0}')], {'held_sound': 4}),
     m('held-sound-pace-of-any', 'xbmc/input/HeldActionSound.h',
-      [('sound == m_sound && now', 'm_sound && now')], {'held_sound': 1}),
+      [('sound == m_sound && now', 'm_sound && now')], {'held_sound': 2}),
     # ---- (2.0, issue #55) a connector without HDR property: "not known" again (the rule before), what to do never
     # the Intel setting, the option not read for the sentence
     m('signal-unreadable-as-sdr', G + 'WinSystemGbmGLESContext.cpp',

@@ -3368,7 +3368,7 @@ stage_ux() {
   check_summary text-again ux/text_again 'a text is laid out again once its letters are others, and never for nothing' \
     $'Text again failures: 0/14\nChanges caught: 9/9' || return 1
   check_summary gui-rest ux/gui_rest 'what does not change is not drawn, and what does is drawn once with nothing missing in any buffer' \
-    $'Rest failures: 0/470\nChanges caught: 26/26' || return 1
+    $'Rest failures: 0/39382\nChanges caught: 33/33' || return 1
   check_summary wide-window ux/wide_window 'the windows of the skin in the shape of a 2.35:1 or 2.40:1 screen' \
     $'Wide failures: 0/67\nChanges caught: 63/63' || return 1
   check_summary text-lengths ux/text_lengths 'the texts of the skin in every language of the build, in the place of each one' \
@@ -3428,19 +3428,6 @@ stage_ux() {
   rg_log "$L" $RG_PY $H/ux/addon_logic_test.py $S/src/resources/lib/modules/bluetooth.py
   rg_item bt-addon "$(rg_say "$(rg_pass "$L" '^ALL PASSED$')")" "$(rg_rest "$(rg_pass "$L" '^ALL PASSED$')") ($(grep -c '^ok:' $L) ok)"
   mkdir -p $S/before/resources/lib/modules && cp $S/src/resources/lib/modules/bluetooth.py $S/before/resources/lib/modules/
-  $RG_PY - $S/le/$P/patches/LibreELEC-settings-9019-*.patch $S/before/9019-bluetooth.patch <<'PY'
-import sys
-text = open(sys.argv[1], encoding='utf-8').read()
-at = text.index('diff --git a/resources/lib/modules/bluetooth.py b/resources/lib/modules/bluetooth.py')
-end = text.find('\ndiff --git ', at + 1)
-open(sys.argv[2], 'w', encoding='utf-8').write(text[at:] if end < 0 else text[at:end + 1])
-PY
-  L=$RG_W/logs/bt-addon.without-9019.log
-  if patch -R -p1 -F0 -s -d $S/before < $S/before/9019-bluetooth.patch; then
-    rg_log "$L" $RG_PY $H/ux/addon_logic_test.py $S/before/resources/lib/modules/bluetooth.py
-    [ "$(rg_exit $L)" != 0 ] && rg_item bt-addon.without-9019 PASSED "it fails without 9019: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
-      rg_item bt-addon.without-9019 FAILED "it passes without 9019"
-  else rg_item bt-addon.without-9019 FAILED "the part of 9019 that changes bluetooth.py does not reverse"; fi
   # the patches of the add-on numbered after $1, the last first
   settings_after() {
     local p n
@@ -3449,6 +3436,24 @@ PY
       [ "$n" -gt "$1" ] && echo "$p"
     done
   }
+  # (what the later ones change in it goes first: 9999-20 says the title of that warning in the language of the interface)
+  $RG_PY - $S/before/9019-bluetooth.patch $(settings_after 9019) $S/le/$P/patches/LibreELEC-settings-9019-*.patch <<'PY'
+import sys
+parts = []
+for name in sys.argv[2:]:
+    text = open(name, encoding='utf-8').read()
+    at = text.find('diff --git a/resources/lib/modules/bluetooth.py b/resources/lib/modules/bluetooth.py')
+    if at >= 0:
+        end = text.find('\ndiff --git ', at + 1)
+        parts.append(text[at:] if end < 0 else text[at:end + 1])
+open(sys.argv[1], 'w', encoding='utf-8').write(''.join(parts))
+PY
+  L=$RG_W/logs/bt-addon.without-9019.log
+  if patch -R -p1 -F0 -s -d $S/before < $S/before/9019-bluetooth.patch; then
+    rg_log "$L" $RG_PY $H/ux/addon_logic_test.py $S/before/resources/lib/modules/bluetooth.py
+    [ "$(rg_exit $L)" != 0 ] && rg_item bt-addon.without-9019 PASSED "it fails without 9019: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
+      rg_item bt-addon.without-9019 FAILED "it passes without 9019"
+  else rg_item bt-addon.without-9019 FAILED "the part of 9019 that changes bluetooth.py does not reverse"; fi
   # Check picture and sound may share the detail publisher with a dialog or a periodic reader.
   local reader_cases="$RG_W/reader-cases" reader_case reader_lib reader_result reader_want
   if rg_fresh "$reader_cases" &&

@@ -29,7 +29,7 @@ class FakeLog:
 class FakeDialog:
     def notification(self, heading, msg, icon, ms): notes.append((heading, msg, icon, ms))
 fake_gui = types.SimpleNamespace(Dialog=FakeDialog, NOTIFICATION_WARNING='warning')
-fake_oe = types.SimpleNamespace(_=lambda code: {33120: '%s did not accept the key saved for it. Pair it again.'}[code])
+fake_oe = types.SimpleNamespace(_=lambda code: {32331: 'Bluetooth', 33120: '%s did not accept the key saved for it. Pair it again.'}[code])
 ns = {'dbus_bluez': FakeBluez, 'log': FakeLog, 'xbmcgui': fake_gui, 'oe': fake_oe, 'staticmethod': staticmethod}
 exec(compile(mod, 'bt', 'exec'), ns)
 b = ns['B']()
@@ -46,7 +46,7 @@ check(len(logs) == 1 and 'E3:12:34:56:78:9A (input-keyboard, usb:v0955p7214d0100
 check(not notes, 'a remote disconnection: nothing on the screen')
 b.device_disconnected(P, 'org.bluez.Reason.Authentication', 'Connection terminated due to authentication failure')
 check(len(logs) == 3 and 'did not accept the key' in logs[2][1], 'a rejected key: the reason and what it means, in the log')
-check(len(notes) == 1 and notes[0][1] == 'Remote of the lounge did not accept the key saved for it. Pair it again.' and notes[0][2] == 'warning', 'a rejected key: one warning on the screen, with the alias')
+check(len(notes) == 1 and notes[0][1] == 'Remote of the lounge did not accept the key saved for it. Pair it again.' and notes[0][0] == 'Bluetooth' and notes[0][2] == 'warning', 'a rejected key: one warning on the screen, with the alias')
 check(all('lounge' not in m and 'SHIELD' not in m for _, m in logs), 'no name in the log')
 b.device_disconnected(P, 'org.bluez.Reason.Authentication', 'x')
 check(len(notes) == 1, 'a second rejection in the session: nothing more on the screen')

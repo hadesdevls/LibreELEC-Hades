@@ -393,7 +393,7 @@ try:
                                for n in fn[0].body),
           'service.py: propose_passthrough(), inside try/except Exception')
     run = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == 'Monitor'
-           for n in c.body if isinstance(n, ast.FunctionDef) and n.name == 'run']
+           for n in c.body if isinstance(n, ast.FunctionDef) and n.name == 'serve']  # (run() ends it in order: 3.1.1)
     loop = [n for n in ast.walk(run[0]) if isinstance(n, ast.While)] if run else []
     body = ast.unparse(loop[0]) if loop else ''
     # (the thread runs proposals(), which asks one after the other, so that two questions never come up at once: the two

@@ -501,8 +501,9 @@ void TestPolicy()
         "a stream may pass through to an output in place of the headphones, and asks again when they go or come back");
   Check(has("if(!INTERNAL::ShouldReconfigure(decision)&&!headphonesBack)"),
         "headphones that come back while sound is passed through are used again");
-  Check(settings.find("if(std::exchange(m_audioOutput,output)!=output&&settings->GetBool(CSettings::"
-                      "SETTING_AUDIOOUTPUT_HADESBINAURAL))") != std::string::npos,
+  Check(settings.find("std::stringbefore=std::exchange(m_audioOutput,value);if(m_audioEngine.KeyOfOutput(before)!="
+                      "m_audioEngine.KeyOfOutput(value)&&settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL))") !=
+            std::string::npos,
         "another output turns the mode off, another name of the same one does not");
 }
 } // namespace

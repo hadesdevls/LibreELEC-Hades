@@ -222,9 +222,9 @@ void Clip()
     {
       const Clipped here = at(c * CLIP_COLUMNS / DETAIL_COLUMNS, r * CLIP_ROWS / DETAIL_ROWS);
       same = same && marks.cells[static_cast<size_t>(r * DETAIL_COLUMNS + c)] ==
-                         (here == Clipped::HIGH ? Cell::TOP : here == Clipped::LOW ? Cell::BLACK : Cell::CLEAR);
+                         (here == Clipped::HIGH ? Cell::TOP : Cell::CLEAR);
     }
-  Check(same, "limit: the same ones that the TV draws");
+  Check(same, "limit: the same ones that the TV draws, which puts no mark on black");
 }
 
 //! What is lost of the detail of the film: said of the cells that the TV draws thick, but for those that are black
