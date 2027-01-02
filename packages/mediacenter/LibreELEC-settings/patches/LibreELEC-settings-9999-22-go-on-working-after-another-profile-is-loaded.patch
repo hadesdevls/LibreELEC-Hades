@@ -1,0 +1,475 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:33:58 +0000
+Subject: [PATCH] Go on working after another profile is loaded
+
+Kodi ends its services and starts them again when the profile changes,
+all in the same process. This add-on spoke to BlueZ and ConnMan over the
+connection that libdbus shares with the whole process, which nobody may
+close. After a change of profile the agents of the first ones were still
+registered, with nobody behind them: pairing a Bluetooth device and
+asking for the password of a network failed until Kodi was started
+again, and each signal left an error of a callback in the log. With a
+call to a daemon under way, these settings did not end at all.
+
+It has connections of its own now, closed as it ends, so that what the
+daemons have of it goes too. The loop stops at once instead of looking
+once a second whether it has to. What was still waiting for a daemon is
+given up, a question on the screen is closed and its daemon told, and
+each step of the end is taken even if the one before it failed. A daemon
+that does not answer holds the end two seconds at most, where Kodi waits
+five. A call has a limit of 55 seconds, past the two of 25 that the
+library sets.
+
+There are two connections. DBussy changes what the loop waits for from
+whatever thread makes a call, which asyncio does not allow: now and then
+that fell between two steps of the loop, which then failed or went on
+without listening. The loop has one for itself, with the agents, the
+signals and what is asked through it, and only its thread touches it.
+The calls that a thread waits for itself go through the other. What the
+loop reads while it waits for an answer of the bus is no longer left
+there until something else comes.
+
+The two threads that look for updates hold on to their module: one that
+ended while it asked a slow server found it gone, and said so in the log
+as an error.
+---
+ resources/lib/dbus_bluez.py      |  15 ++--
+ resources/lib/dbus_connman.py    |  11 ++-
+ resources/lib/dbus_obex.py       |   4 +-
+ resources/lib/dbus_utils.py      | 138 ++++++++++++++++++++++++++-----
+ resources/lib/modules/updates.py |  17 ++--
+ resources/lib/oe.py              |   8 ++
+ service.py                       |  40 +++++++--
+ 7 files changed, 184 insertions(+), 49 deletions(-)
+
+diff --git a/resources/lib/dbus_bluez.py b/resources/lib/dbus_bluez.py
+index d0c89fa..2405a5b 100644
+--- a/resources/lib/dbus_bluez.py
++++ b/resources/lib/dbus_bluez.py
+@@ -23,13 +23,13 @@ class Agent(dbus_utils.Agent):
+     def __init__(self):
+         super().__init__(BUS_NAME, PATH_AGENT)
+ 
+-    def manager_register_agent(self):
+-        dbus_utils.call_method(BUS_NAME, PATH_BLUEZ, INTERFACE_AGENT_MANAGER,
+-                               'RegisterAgent', PATH_AGENT, 'KeyboardDisplay')
++    async def manager_register_agent(self):
++        await dbus_utils.call_async_method(BUS_NAME, PATH_BLUEZ, INTERFACE_AGENT_MANAGER,
++                                           'RegisterAgent', PATH_AGENT, 'KeyboardDisplay')
+ 
+-    def manager_unregister_agent(self):
+-        dbus_utils.call_method(BUS_NAME, PATH_BLUEZ, INTERFACE_AGENT_MANAGER,
+-                               'UnregisterAgent', PATH_AGENT)
++    async def manager_unregister_agent(self):
++        await dbus_utils.call_async_method(BUS_NAME, PATH_BLUEZ, INTERFACE_AGENT_MANAGER,
++                                           'UnregisterAgent', PATH_AGENT)
+ 
+     @ravel.method(
+         in_signature='os',
+@@ -112,6 +112,9 @@ class Agent(dbus_utils.Agent):
+ class Listener(object):
+ 
+     def __init__(self):
++        dbus_utils.on_loop(self.listen)
++
++    def listen(self):
+         dbus_utils.BUS.listen_objects_added(func=self._on_interfaces_added)
+         dbus_utils.BUS.listen_objects_removed(func=self._on_interfaces_removed)
+         dbus_utils.BUS.listen_propchanged(
+diff --git a/resources/lib/dbus_connman.py b/resources/lib/dbus_connman.py
+index 73915e2..1a6b458 100644
+--- a/resources/lib/dbus_connman.py
++++ b/resources/lib/dbus_connman.py
+@@ -27,12 +27,12 @@ class Agent(dbus_utils.Agent):
+     def __init__(self):
+         super().__init__(BUS_NAME, PATH_AGENT)
+ 
+-    def manager_register_agent(self):
+-        dbus_utils.call_method(
++    async def manager_register_agent(self):
++        await dbus_utils.call_async_method(
+             BUS_NAME, '/', INTERFACE_MANAGER, 'RegisterAgent', PATH_AGENT)
+ 
+-    def manager_unregister_agent(self):
+-        dbus_utils.call_method(
++    async def manager_unregister_agent(self):
++        await dbus_utils.call_async_method(
+             BUS_NAME, '/', INTERFACE_MANAGER, 'UnregisterAgent', PATH_AGENT
+         )
+ 
+@@ -95,6 +95,9 @@ class Agent(dbus_utils.Agent):
+ class Listener(object):
+ 
+     def __init__(self):
++        dbus_utils.on_loop(self.listen)
++
++    def listen(self):
+         dbus_utils.BUS.listen_signal(
+             interface=INTERFACE_MANAGER,
+             fallback=True,
+diff --git a/resources/lib/dbus_obex.py b/resources/lib/dbus_obex.py
+index 9dd0cb2..6247005 100644
+--- a/resources/lib/dbus_obex.py
++++ b/resources/lib/dbus_obex.py
+@@ -21,8 +21,8 @@ class Agent(dbus_utils.Agent):
+     def __init__(self):
+         super().__init__(BUS_NAME, PATH_AGENT)
+ 
+-    def manager_register_agent(self):
+-        dbus_utils.call_method(
++    async def manager_register_agent(self):
++        await dbus_utils.call_async_method(
+             BUS_NAME, PATH_OBEX, INTERFACE_AGENT_MANAGER, 'RegisterAgent', PATH_AGENT)
+ 
+     @ravel.method(
+diff --git a/resources/lib/dbus_utils.py b/resources/lib/dbus_utils.py
+index 8c91450..be4545c 100644
+--- a/resources/lib/dbus_utils.py
++++ b/resources/lib/dbus_utils.py
+@@ -2,6 +2,9 @@
+ # Copyright (C) 2020-present Team LibreELEC (https://libreelec.tv)
+ 
+ import asyncio
++import concurrent.futures
++import contextlib
++import socket
+ import threading
+ 
+ import dbussy
+@@ -15,6 +18,8 @@ INTERFACE_AGENT = ''
+ PATH_AGENT = ''
+ 
+ 
++# Hades (3.1.1): what an agent is registered with is the connection that the loop has, and only the thread of the loop may use
++# that one (own_bus())
+ class Agent(object):
+ 
+     def __init__(self, bus_name, path_agent):
+@@ -26,7 +31,8 @@ class Agent(object):
+ 
+     @log.log_function()
+     def watch_name(self):
+-        BUS.listen_signal(
++        on_loop(
++            BUS.listen_signal,
+             interface=dbussy.DBUS.SERVICE_DBUS,
+             fallback=True,
+             func=self.on_name_owner_changed,
+@@ -36,25 +42,35 @@ class Agent(object):
+     @ravel.signal(name='NameOwnerChanged', in_signature='sss', arg_keys=('name', 'old_owner', 'new_owner'))
+     async def on_name_owner_changed(self, name, old_owner, new_owner):
+         if name == self.bus_name and new_owner != '':
+-            self.register_agent()
++            try:
++                await self.registered()
++            except Exception as e:
++                log.log(f'{self.bus_name}: {e!r}', log.ERROR)
+ 
+     @log.log_function()
+     def register_agent(self):
++        wait_for(self.registered(), 'RegisterAgent')
++
++    async def registered(self):
+         BUS.request_name(
+             self.bus_name, flags=dbussy.DBUS.NAME_FLAG_DO_NOT_QUEUE)
+         BUS.register(
+             path=self.path_agent, interface=self, fallback=True)
+-        self.manager_register_agent()
++        await self.manager_register_agent()
+ 
++    # (as these settings end. The daemon forgets it anyway when the connection is closed, so a slow one is not waited for)
+     @log.log_function()
+     def unregister_agent(self):
+-        self.manager_unregister_agent()
++        wait_for(self.unregistered(), 'UnregisterAgent', 1)
++
++    async def unregistered(self):
++        await self.manager_unregister_agent()
+         BUS.unregister(path=self.path_agent)
+ 
+-    def manager_register_agent(self):
++    async def manager_register_agent(self):
+         pass
+ 
+-    def manager_unregister_agent(self):
++    async def manager_unregister_agent(self):
+         pass
+ 
+ 
+@@ -72,26 +88,58 @@ class LoopThread(threading.Thread):
+     def __init__(self, loop):
+         super().__init__()
+         self.loop = loop
++        self.lock = threading.Lock()
+         self.is_stopped = False
+ 
+-    @log.log_function()
+-    async def wait(self):
+-        while not self.is_stopped:
+-            await asyncio.sleep(1)
+-
+     @log.log_function()
+     def run(self):
+-        self.loop.run_until_complete(self.wait())
+-        self.loop.close()
++        try:
++            self.loop.run_forever()
++        finally:
++            self.finish()
+ 
++    # Hades (3.1.1): it ends at once, and whatever happened before (Monitor.run() in service.py)
+     @log.log_function()
+     def stop(self):
+-        self.is_stopped = True
+-        self.join()
++        hang_up()
++        if self.is_alive():
++            self.loop.call_soon_threadsafe(self.loop.stop)
++            self.join()
++        self.finish()
++
++    def submit(self, coroutine):
++        with self.lock:
++            if not self.is_stopped and self.is_alive():
++                return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
++        coroutine.close()
++        raise dbussy.DBusError(dbussy.DBUS.ERROR_DISCONNECTED, 'These settings are ending')
++
++    def finish(self):
++        with self.lock:
++            if self.is_stopped:
++                return
++            self.is_stopped = True
++        try:
++            self.loop.run_until_complete(self.cancel())
++        finally:
++            CALLS.connection.close()
++            CALLS_SOCKET.close()
++            self.loop.close()
++
++    # What a daemon still has of these settings, as their agents, goes with the connection
++    async def cancel(self):
++        end = self.loop.time() + 1
++        await asyncio.sleep(0)
++        while (tasks := asyncio.all_tasks() - {asyncio.current_task()}) and self.loop.time() < end:
++            await asyncio.sleep(0)  # (what was asked for right before begins, and ends with the rest)
++            for task in tasks:
++                task.cancel()
++            await asyncio.wait(tasks, timeout=end - self.loop.time())
++        BUS.connection.close()  # (here, where no signal can start another one before the loop ends)
+ 
+ 
+ def list_names():
+-    return BUS[dbussy.DBUS.SERVICE_DBUS]['/'].get_interface(dbussy.DBUS.INTERFACE_DBUS).ListNames()[0]
++    return CALLS[dbussy.DBUS.SERVICE_DBUS]['/'].get_interface(dbussy.DBUS.INTERFACE_DBUS).ListNames()[0]
+ 
+ 
+ def convert_from_dbussy(data):
+@@ -107,7 +155,7 @@ def convert_from_dbussy(data):
+ 
+ 
+ def call_method(bus_name, path, interface, method_name, *args, **kwargs):
+-    interface = BUS[bus_name][path].get_interface(interface)
++    interface = CALLS[bus_name][path].get_interface(interface)
+     method = getattr(interface, method_name)
+     result = method(*args, **kwargs)
+     first = next(iter(result or []), None)
+@@ -134,10 +182,35 @@ async def run_dialog(func, *args):
+         return await LOOP.run_in_executor(None, func, *args)
+ 
+ 
++# Hades (3.1.1): the library gives up each of the two messages of a call (what the object knows to do, and the call) after
++# 25 s. Where not even that is heard of, whoever called is not left waiting
++LIMIT = 55
++
++
+ def run_method(bus_name, path, interface, method_name, *args, **kwargs):
+-    future = asyncio.run_coroutine_threadsafe(call_async_method(
+-        bus_name, path, interface, method_name, *args, **kwargs), LOOP)
+-    return future.result()
++    return wait_for(call_async_method(
++        bus_name, path, interface, method_name, *args, **kwargs), method_name)
++
++
++# what the loop does for another thread
++def wait_for(coroutine, name, limit=None):
++    future = LOOP_THREAD.submit(coroutine)
++    try:
++        return future.result(limit or LIMIT)
++    except (TimeoutError, concurrent.futures.CancelledError):
++        future.cancel()
++        raise dbussy.DBusError(dbussy.DBUS.ERROR_NO_REPLY, f'Did not receive a reply to {name}') from None
++
++
++def on_loop(function, **kwargs):
++    async def run():
++        try:
++            return function(**kwargs)
++        finally:
++            # (what came while it waited for an answer of the bus has been read: nothing else tells the loop about it)
++            while BUS.connection.dispatch() == dbussy.DBUS.DISPATCH_DATA_REMAINS:
++                pass
++    return wait_for(run(), function.__name__)
+ 
+ 
+ try:
+@@ -146,6 +219,29 @@ except RuntimeError:
+     LOOP = asyncio.new_event_loop()
+ asyncio.set_event_loop(LOOP)
+ 
+-BUS = ravel.system_bus()
++
++# Hades (3.1.1): connections of its own, closed as these settings end (LoopThread.finish()). ravel.system_bus() gives the
++# one that libdbus shares with the whole process, which is Kodi, and which nobody may close. Another profile ends these
++# settings and starts them again there: the daemons went on talking to what was left of the first ones, and the new ones got
++# no signal and could register no agent, so that no Bluetooth device could be paired and no password of a network was asked
++# for until the next start.
++# They are two. DBussy tells the loop what to wait for from whatever thread makes a call, which asyncio does not allow: one
++# made right as the loop read the connection could leave it deaf. So the loop has its own, for the agents, the signals and
++# what run_method() asks for, and the calls that a thread waits for itself (call_method()) go through the other
++def own_bus():
++    connection = dbussy.Connection.bus_get(dbussy.DBUS.BUS_SYSTEM, private=True)
++    connection.set_exit_on_disconnect(False)
++    return ravel.Connection(connection, False).register_additional_standard()
++
++
++BUS = own_bus()
+ BUS.attach_asyncio(LOOP)
++CALLS = own_bus()
++CALLS_SOCKET = socket.fromfd(CALLS.connection.unix_fd, socket.AF_UNIX, socket.SOCK_STREAM)
+ LOOP_THREAD = LoopThread(LOOP)
++
++
++# whoever waits for a daemon is told that there is no answer
++def hang_up():
++    with contextlib.suppress(OSError):
++        CALLS_SOCKET.shutdown(socket.SHUT_RDWR)
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 334401f..ad3ff99 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -2194,19 +2194,21 @@ class updateThread(threading.Thread):
+ 
+     @log.log_function()
+     def run(self):
++        # Hades (3.1.1): (the modules may be gone when a look at a slow server ends: Monitor.run() in service.py)
++        updates = oe.dictModules['updates']
+         while self.stopped == False:
+             if not xbmc.Player().isPlaying():
+-                oe.dictModules['updates'].check_updates_v2()
++                updates.check_updates_v2()
+             else:
+                 # Hades: a look that a video put off is taken soon after it
+-                oe.dictModules['updates'].hades_put_off()
+-            if not hasattr(oe.dictModules['updates'], 'update_in_progress'):
++                updates.hades_put_off()
++            if not hasattr(updates, 'update_in_progress'):
+                 # Hades: sooner while the signed update channel could not be asked yet
+-                self.wait_evt.wait(oe.dictModules['updates'].hades_wait(21600))
++                self.wait_evt.wait(updates.hades_wait(21600))
+             else:
+                 # TODO this should check if update notifications are enabled too?
+                 # Hades: a version of the signed channel that waits for the next start is named
+-                if not xbmc.Player().isPlaying() and not oe.dictModules['updates'].hades_remind():
++                if not xbmc.Player().isPlaying() and not updates.hades_remind():
+                     # update available message
+                     oe.notify(oe._(32363), oe._(32364))
+                 self.wait_evt.wait(3600)
+@@ -2230,11 +2232,12 @@ class hadesPlacedThread(threading.Thread):
+         self.wait_evt.set()
+ 
+     def run(self):
++        updates = oe.dictModules['updates']
+         while not self.stopped:
+             try:
+                 # (first what the last update came to, if it was not installed: once)
+-                if not oe.dictModules['updates'].hades_tell_result():
+-                    oe.dictModules['updates'].hades_look_at_placed()
++                if not updates.hades_tell_result():
++                    updates.hades_look_at_placed()
+             except Exception as e:
+                 log.log(f'Updates placed by hand: {e!r}', log.ERROR)
+             self.wait_evt.wait(self.LOOK_EVERY)
+diff --git a/resources/lib/oe.py b/resources/lib/oe.py
+index b45b7e8..0e11c57 100644
+--- a/resources/lib/oe.py
++++ b/resources/lib/oe.py
+@@ -523,6 +523,14 @@ def stop_service():
+     log.log('## LibreELEC Addon ## STOP SERVICE DONE !', log.INFO)
+ 
+ 
++# Hades (3.1.1): Kodi has to let go of the windows of these settings as they end. What was left of them stayed in Kodi
++@log.log_function()
++def release():
++    global winOeMain, dictModules
++    winOeMain = None
++    dictModules = {}
++
++
+ @log.log_function()
+ def openWizard(setup=None):
+     global winOeMain, __cwd__, __oe__
+diff --git a/service.py b/service.py
+index f67bd05..79ecc86 100644
+--- a/service.py
++++ b/service.py
+@@ -298,14 +298,42 @@ class Monitor(xbmc.Monitor):
+         if oe.read_setting('bluetooth', 'standby'):
+             threading.Thread(target=oe.standby_devices).start()
+ 
+-    @log.log_function()
++    # Hades (3.1.1): whatever happens, it ends in order: nothing of these settings is left in Kodi, which goes on with the
++    # ones of another profile
+     def run(self):
++        self.service_thread = None
++        try:
++            self.serve()
++        finally:
++            # (Kodi waits five seconds for these settings: a call to a daemon that does not answer is not waited for)
++            no_answer = threading.Timer(2, dbus_utils.hang_up)
++            for step in (no_answer.start, self.close_windows, oe.stop_service, self.stop_listening,
++                         dbus_utils.LOOP_THREAD.stop, oe.release, no_answer.cancel):
++                try:
++                    step()
++                except Exception as e:
++                    log.log(f'the end of {step.__qualname__}: {e!r}', log.ERROR)
++
++    def close_windows(self):
++        if getattr(oe.winOeMain, 'visible', False):
++            oe.winOeMain.close()
++        # (what a device or a network asks for on the screen; the daemon that asked hears that it is gone)
++        if dbus_utils.DIALOG_LOCK.locked():
++            for name in ('yesnodialog', 'virtualkeyboard', 'numericinput'):
++                xbmc.executebuiltin(f'Dialog.Close({name},true)')
++
++    def stop_listening(self):
++        if self.service_thread is not None:
++            self.service_thread.stop()
++
++    @log.log_function()
++    def serve(self):
+         dbus_utils.LOOP_THREAD.start()
+         oe.load_modules()
+         oe.start_service()
+         tell_settings()
+-        service_thread = Service_Thread()
+-        service_thread.start()
++        self.service_thread = Service_Thread()
++        self.service_thread.start()
+         threading.Thread(target=tell_clean, daemon=True).start()
+         while not self.abortRequested():
+             if self.waitForAbort(60):
+@@ -328,12 +356,6 @@ class Monitor(xbmc.Monitor):
+             if xbmc.getGlobalIdleTime() / 60 >= timeout:
+                 log.log(f'Idle timeout reached', log.DEBUG)
+                 oe.standby_devices()
+-        if hasattr(oe, 'winOeMain') and hasattr(oe.winOeMain, 'visible'):
+-            if oe.winOeMain.visible == True:
+-                oe.winOeMain.close()
+-        oe.stop_service()
+-        service_thread.stop()
+-        dbus_utils.LOOP_THREAD.stop()
+ 
+ 
+ if __name__ == '__main__':

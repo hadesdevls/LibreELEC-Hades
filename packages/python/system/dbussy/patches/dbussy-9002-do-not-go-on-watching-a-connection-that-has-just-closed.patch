@@ -1,0 +1,31 @@
+From cee7f8c7dfcb44e50984795ce5216f250d653b19 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:57:50 +0000
+Subject: [PATCH] Do not go on watching a connection that has just closed
+
+What is read from a connection can be its end, as when the message bus
+goes. Then libdbus removes its watches, which frees them, and closes the
+file, all inside the call that handles the watch. The handler asked the
+freed watch whether it was enabled and gave it back to the event loop,
+with whatever number the file had: an error of the loop in the log, or
+a watch on a file that the process had opened since with that number.
+It looks first whether the watch is still one of the connection.
+---
+ dbussy.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dbussy.py b/dbussy.py
+index db87edb..28e4b21 100644
+--- a/dbussy.py
++++ b/dbussy.py
+@@ -1847,7 +1847,9 @@ def _loop_attach(self, loop, dispatch) :
+             # excessive CPU usage -- asyncio bug?
+             add_remove_watch(watch, False)
+             watch.handle(flags)
+-            if watch.enabled :
++            # (if the other end has closed the connection, libdbus has just
++            # let go of the Watch and closed its file)
++            if watch in watches and watch.enabled :
+                 add_remove_watch(watch, True)
+              #end if
+             if dispatch != None :

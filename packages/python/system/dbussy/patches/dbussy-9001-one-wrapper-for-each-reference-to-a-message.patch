@@ -1,0 +1,55 @@
+From e3c7ee7a0add83af8a0f3f60ebc3f703bc85c77a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:56:32 +0000
+Subject: [PATCH] Message: one wrapper for each reference
+
+Message keeps its wrappers by the address of the message, to give the
+same one back for the same message. libdbus gives the address of a
+message that is disposed of to the next one. With a loop that reads the
+signals in one thread and a call made in another, a new message was
+found to be one that the other thread was disposing of: its reference
+was dropped as a spare one, and the wrapper was left with no message.
+The next use of it is an assertion of libdbus, which aborts the whole
+process, or a read through a null pointer. For the LibreELEC settings
+that process is Kodi.
+
+A message does not need its wrapper to be found again: each one owns the
+reference that it is given, and drops that one. Four threads that do
+nothing but create messages ended within three seconds before.
+---
+ dbussy.py | 21 ++++++++-------------
+ 1 file changed, 8 insertions(+), 13 deletions(-)
+
+diff --git a/dbussy.py b/dbussy.py
+index ade6c55..db87edb 100644
+--- a/dbussy.py
++++ b/dbussy.py
+@@ -3951,20 +3951,15 @@ class Message :
+ 
+     __slots__ = ("__weakref__", "_dbobj", "_conn", "_borrowed") # to forestall typos
+ 
+-    _instances = WeakValueDictionary()
+-
+     def __new__(celf, _dbobj) :
+-        self = celf._instances.get(_dbobj)
+-        if self == None :
+-            self = super().__new__(celf)
+-            self._dbobj = _dbobj
+-            self._conn = None
+-            self._borrowed = False
+-            celf._instances[_dbobj] = self
+-        else :
+-            dbus.dbus_message_unref(self._dbobj)
+-              # lose extra reference created by caller
+-        #end if
++        # one wrapper for each reference, even to the same message: unlike a
++        # Connection, a message may be created in a thread at the address of
++        # one that another thread is disposing of. Looked up by address, that
++        # one was found, and the new message was the one disposed of.
++        self = super().__new__(celf)
++        self._dbobj = _dbobj
++        self._conn = None
++        self._borrowed = False
+         return \
+             self
+     #end __new__
