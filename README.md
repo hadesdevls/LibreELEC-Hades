@@ -129,7 +129,7 @@ The overview, by subject. **[Extras of Hades](docs/features.md) explains every f
 
 - **Dolby Atmos, TrueHD, DTS:X and DTS-HD to your receiver untouched,** and kept through a pause and a seek.
 - **Your room, heard and seen:** measured with a microphone and corrected, and drawn with each speaker lit by what it plays.
-- **Surround on headphones,** Bluetooth in aptX HD and LDAC, and an equalizer.
+- **Surround on headphones,** with the objects of Dolby Atmos in their places, Bluetooth in aptX HD and LDAC, and an equalizer.
 
 [More on sound](docs/features.md#sound)
 
@@ -250,7 +250,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 | [Building from source](docs/building.md) | How to make the image yourself |
 | [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md), [Security](SECURITY.md) | What each version brought, whose work is in it, how to help, and how to report a security problem |
 
-Hades 3.1 uses LibreELEC `master` through a50ea93c8f13 (13.0 in development), Kodi 22 (`Piers` through a9802a5e722d) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, with later fixes from its development branch, Mesa 26.3.3, libplacebo through 8c3c0579afd1 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
+Hades 3.1.1 uses LibreELEC `master` through a50ea93c8f13 (13.0 in development), Kodi 22 (`Piers` through a9802a5e722d) and Linux 7.4. It includes FFmpeg 9.1 through c04ebf51dcbb, with later fixes from its development branch, Mesa 26.3.3, libplacebo through 8c3c0579afd1 and OpenJDK 27.0.1.1 for Blu-ray Java menus. The NVIDIA driver is 620.85.02, or 580.196.11 for GeForce GTX 900 and GTX 10 cards and the TITAN V.
 
 ## Why the screen says "LibreELEC Hades"
 
@@ -270,12 +270,22 @@ LibreELEC Hades is built on LibreELEC and Kodi, and on the work of many people. 
 - **Daniel Pirch**, whose libfvad finds the speech that subtitles are matched to.
 - **Everyone who tried LibreELEC Hades and said what they saw**: their results are in [What has been tested](docs/tested.md).
 
+## Tips
+
+It's all free. If you still want to leave a tip, LibreELEC and Kodi come first, since Hades is built on them. I have a Ko-fi page too.
+
+<p align="center">
+  <a href="https://opencollective.com/libreelec/donate"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/tip-libreelec-dark.svg"><img alt="Donate to LibreELEC" src="docs/images/tip-libreelec-light.svg" height="56"></picture></a>&nbsp;
+  <a href="https://kodi.tv/contribute/donate"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/tip-kodi-dark.svg"><img alt="Donate to Kodi" src="docs/images/tip-kodi-light.svg" height="56"></picture></a>&nbsp;
+  <a href="https://ko-fi.com/hadesdevls"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/tip-hades-dark.svg"><img alt="Support LibreELEC Hades on Ko-fi" src="docs/images/tip-hades-light.svg" height="56"></picture></a>
+</p>
+
 ## Licenses and source code
 
 - LibreELEC's build system is under the GNU General Public License, version 2; each patch has the license of the program it changes. Kodi is GPL-2.0-or-later, and so is the code that this build adds to it. As LibreELEC builds it, Kodi is linked with the Samba client (GPL-3.0-or-later), FFmpeg built under version 3 of the GPL and OpenSSL (Apache-2.0), so the Kodi built here is distributed under GPL-3.0-or-later. The upscalers are LGPL-3.0-or-later (RAVU, FSRCNNX), GPL-3.0 (AiUpscale) and MIT (ArtCNN, ACNet), with their license texts beside them.
 - The NVIDIA user-space libraries and firmware, and the closed core of the kernel module of driver 580, are proprietary and come under the NVIDIA Driver License Agreement. Some firmware files for other hardware have their own licenses.
 - The complete source of a build is this repository at the commit named in `BUILD_ID` in `/etc/os-release` of the running system, plus the source archives that its recipes name. [NOTICE.md](NOTICE.md) has the license of each part, the trademarks and how to obtain the source, and LibreELEC's own README is kept as [README.LibreELEC.md](README.LibreELEC.md).
-- [hadesdevls/xbmc, branch `hades-3.1`](https://github.com/hadesdevls/xbmc/tree/hades-3.1) contains the Kodi changes, with one commit per change and the reason for it.
+- [hadesdevls/xbmc, branch `hades-3.1.1`](https://github.com/hadesdevls/xbmc/tree/hades-3.1.1) contains the Kodi changes, with one commit per change and the reason for it.
 
 There is no warranty of any kind. You use this at your own risk.
 

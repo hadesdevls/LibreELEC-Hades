@@ -4,6 +4,115 @@ The versions of LibreELEC Hades. Before 1.0 RC1 there were only private test bui
 
 Patch numbers are those of the version in whose section they appear. In 1.0 the patches of Hades were numbered again in the order in which they apply, so a number in an older section may name another patch today.
 
+## 3.1.1
+
+3.1.1 puts right what you told me about 3.1, and adds a few things. The menus in HDR10 or Dolby Vision are back after a start, a power cut no longer takes your settings, films with many languages start and jump sooner, and headphones get a room and the objects of Dolby Atmos, each from its own place.
+
+### What's new for you
+
+**Put right**
+
+- **A start with the menus in HDR10 or Dolby Vision shows them again.** With one of those settings on, 3.1 could stay on the boot logo or on a black screen while the keys and the sounds worked (issue #104). Turning *Dolby Vision for the menus* off no longer leaves the screen black until you press a key.
+- **The entries of the power menu that put the picture on another display, or on two,** could do nothing on a busy PC. They always answer now.
+- **The buttons of the player go one by one,** left and right, whatever the film has (issue #105).
+- **The clicks of the menus stop when the list does.** With a key held on a keyboard a list speeds up, and its clicks went on for almost half a second after it had stopped, with some lost on the way (issue #49). With a remote they sound as before.
+- ***Versions* on a movie that an add-on lists no longer closes Kodi,** and *Check picture and sound* opens from *Configure skin* the first time too (issue #57).
+- **One wrong time in a file no longer moves the whole film.** Some files give a picture the wrong time, often one of the first two. From there on the video could run one or more pictures ahead of the sound until the next jump, in HEVC and H.264, with or without Dolby Vision. Now the first pictures of an MP4 get their own times back, worked out from the rest of the film. Anywhere else, a picture with a wrong time goes in its place and the others keep theirs.
+- **A pause or a jump in the last seconds of a Blu-ray with Java menus takes effect at once.** Hades had already read to the end and waited there for the picture. After a jump back, or after that pause, the disc could also leave the film for its menu. Seen while reading a change of CroqueMr for the menus of discs.
+- **HDR10 without a stated peak brightness keeps one tone curve** through the film. On graphics with little time to spare it could come and go (issue #90).
+
+**Settings that survive a power cut**
+
+- **A power cut, a crash or a full drive no longer takes your settings with it.** Kodi, its add-ons and the LibreELEC settings save each file whole or not at all, and the last good copy of the important ones stays beside it: settings, profiles, sources, passwords and favorites. If a file is damaged already, Hades uses that copy, or everything in the file that can still be read, and tells you. Nothing is deleted.
+- **A power cut while Kodi creates its library no longer keeps it from starting.** It could happen at the first start, in a new profile or after an update, and every start after that waited without end. The library is made again, from the one of the version before where there is one.
+- **Wi-Fi passwords and Bluetooth pairing work after you switch to another profile,** without restarting Kodi. Switching no longer waits for the LibreELEC settings to close.
+- **Changing the language, the skin or the profile from a phone or another program** can no longer close Kodi or open another profile. It was rare.
+- A server that does not answer no longer holds the page of the updates, and a download that was cut is not taken for a whole one. Cleaning unused artwork no longer touches the artwork of the profile that you switch to.
+
+**Films with many languages and subtitles**
+
+- **They start and jump sooner.** In an MP4 whose tracks lie apart in the file, Hades read every language and every subtitle, also those that nobody plays. Now it reads the ones you use. In a virtual machine, over a simulated network, a film with 8 audio tracks and 30 subtitle tracks starts in 1.3 seconds instead of 5.1, jumps take about half the time, another audio track takes 0.6 seconds instead of 4.3, and the server sends half as much (issue #51). It is the same in HLS and DASH streams, and in AVI files that are not interleaved.
+- **Jumps land where you ask** in Matroska files that mark only their first picture as a key frame. With the sound in another file, a jump that the video cannot make no longer leaves the picture still while the sound goes on.
+
+**Dolby Vision and HDR**
+
+- **HDR10 and HLG have a lighter way of being drawn,** for graphics that fall behind, as the rebuilt pictures of Dolby Vision have had since 3.0. It starts by itself, only where it is needed, and the player information says so. Graphics that keep up draw the same as before (issue #90, a GeForce GT 1030).
+- **Dolby Vision on Intel graphics through a DisplayPort to HDMI adapter** is now also offered when the display is set to HDMI 2.1 (issue #57).
+- **What Hades converts to HDR10 now leaves at 12 bits where the cable of an Intel PC carried only 8.** That is Dolby Vision on a TV without it, SDR videos in HDR10, and HDR10 adapted to your display, at 3840x2160. Skies and shadows lose their bands: on four gradients they went from 1.7 to 1.9 codes of 10 bits to 0.02 to 0.23. *SDR videos in HDR10* works there too; until now it went back to SDR. Where the graphics do not keep up, Hades returns to the usual output and remembers it.
+- **Smoother HDR on the Intel links that stay at 8 bits,** in those videos and in the menus in HDR10: the color is dithered, so no bands are left.
+- **One black screen less at the start of an HDR video** over that way of sending it: the first video of each mode needs one change of mode and not two (issue #98).
+- ***Stop HDR from coming and going with sound (Intel)*** has a *Method 4*, which sends the notice of HDR three times in every frame (issue #98).
+- **A graphics card that has no time to smooth the bands of a video** is no longer tried again at every start (issue #103).
+
+**3D**
+
+- **Less to do for graphics built into the processor:** each eye of a 4K 3D video can be made half as wide or half as high as it is read, without first writing it whole to memory, 133 MB for each eye of each picture. Graphics that are short of time try both ways for two seconds and keep the faster one. The picture is as faithful or more. The same goes for a 4K video on a 1080p screen.
+- **Calmer where the graphics almost keep up:** the picture no longer goes back and forth between the exact one and a simplified one near the limit, and a film that was slow for a moment goes back to the exact one.
+
+**Sound**
+
+- **A room for your headphones.** With *Binaural audio for headphones* on, you can now hear the speakers in a room, soft or wide, so that the sound sits less inside your head. Voices stay clear, and the tone and the volume do not change. It is off until you choose it in *Settings > System > Audio*, in the audio settings of a video, in *Help me choose* or on your phone. It was not tried on real headphones yet: tell me how you hear it.
+- **Dolby Atmos on headphones, object by object.** With *Binaural audio for headphones* on, each sound of a track with Atmos is heard from its own place, overhead too, and moves without steps, in Dolby TrueHD and in Dolby Digital Plus. The player information says "+ objects" and the room of the video analyser shows them as lights that move. Speakers and receivers get the same as before, and *Play each object from its place* turns it off. It was tried with test tracks and not yet with a whole film.
+- **The heights of a DTS:X track, on headphones.** With *Binaural audio for headphones*, they are heard overhead. Speakers and passthrough stay as they were.
+- **Dolby Digital and Dolby Digital Plus decoded by Hades** have four fixes from FFmpeg. Channels that share their high notes no longer share the same background noise.
+- **Desktop Intel graphics of the 11th to 14th generation, through a DisplayPort to HDMI adapter:** the sound no longer has to stay silent until the end of a film when it goes from Dolby TrueHD to another track (issue #94).
+- **When an AV receiver changes the list of the sound that it takes,** Hades uses the new one at once on Intel and NVIDIA graphics too (issue #84).
+- ***Force PCM sample rates on this output*** (Expert, off), for a receiver that plays 88.2 or 176.4 kHz and does not say so. Hades plays a hiss at each missing rate and uses only the ones that you hear (issue #84).
+- **The headphone mode stays on** when you open the audio settings for the first time. On a new installation it went off by itself.
+- **The player information follows a change of the sound during a video,** its speakers, its bits and its decoder, and finds the objects of more Dolby Digital Plus tracks with Atmos.
+
+**Languages**
+
+- **Kodi in your language from the first page,** with or without a network. The 79 languages that Kodi publishes come in the image, and the first start speaks yours as soon as you choose it. Newer translations still come from Kodi's repository.
+- **The new texts of Hades are in 72 languages.** In many of them, the notice about an HDR picture that comes and goes now names its methods as the setting does.
+- **Eight more languages on the first page:** Amharic, Burmese, Hindi, Malayalam, Sinhala, Tamil, Telugu and Thai.
+- Letters at the edge of a font's texture were cut, as in the name of Tamil in the list of languages.
+
+**Controllers, laptops and LibreELEC**
+
+- **A PC that turns itself on again right after it is turned off,** once it has slept: on some PCs with an AMD processor the cause is the USB4 port. LibreELEC Hades now notices it and turns that port off during sleep. Not tried on hardware.
+- **The first press of a wireless Xbox 360 controller counts,** and a controller that goes and comes back at once works again, for example after the PC slept.
+- **The power button of many more laptops works,** on the screens that ask for somebody at the computer and to turn it off.
+- **The LibreELEC settings speak your language everywhere:** pairing a Bluetooth device, a network that does not connect and the address of a connection were partly in English. Closing the PIN or saying no to a device is no longer an error.
+
+**Around the house**
+
+- **Turn off the screen and leave the music on.** *Turn off the screen*, in the power menu and on your phone, makes the picture black while the sound goes on. Any key lights it again. With an LG or a Sony connected over the network, the panel itself goes off. It was not tried with a real TV. [More](docs/features.md#music-with-the-screen-off).
+- **Back during a video** can leave it playing, pause it or stop it, in *Settings > Player > Videos*. It keeps playing unless you change it, and whoever had *Back stops the video* on keeps that.
+- **How long things stay in Continue watching** is up to you: from a month to always, in *Settings > Media > Videos*. It was six months, and still is unless you change it. Nothing is deleted.
+
+**The Hades skin**
+
+- **Put the rows of Movies, TV shows and Videos in any order,** yours among those of the section, such as right below *Recently added movies*. In *Edit home screen* choose a row, then *Move*. Until you move one, Home stays as it is. Each profile has its own order (issue #106).
+- **Posters or wide pictures, row by row.** *Continue watching* and the rows of episodes can show the poster of the series, with the episode and how much is left, in *Edit home screen*.
+- **The category of settings that is open** is easier to see when you are in its settings, also in those of LibreELEC.
+- **You can pause and stop from Home,** with the arrows of any remote: go to the button of what is playing and then toward the card that opens beside it.
+- **The posters can say what stands out in each video:** 4K, Dolby Vision, HDR10+, HDR10, HLG, 3D, Atmos or DTS:X, in a corner. Off until you turn it on in *Configure skin > General*.
+- **With the menu on the left, search, settings and power come after the last entry,** with their names (issue #57).
+- **When you choose a screen shape of 2.35:1 or 2.40:1,** Hades asks whether the menus should use its whole width too. The settings no longer come out empty after that change.
+- **The page of a series remembers your place in each season.** Look at another season and come back, and you are on the episode where you were.
+- **Music that plays on another player of the network** has its button in the menu of Home too.
+- With the menu on the left and something playing, a strip under the menu is no longer left without darkening, and the dark disc behind a rating fills its ring.
+
+### Details
+
+- FFmpeg: the heights of the standard presentation of DTS:X (`ffmpeg-9998-45`, and `-51`, which gives them only to who asks for them), four fixes of the AC-3 and E-AC-3 decoders (`-46` to `-50`), the tracks that are not played in AVI, HLS, DASH and fragmented MP4 (`ffmpeg-9999-02` to `-05` and `-07`) the key frames that a Matroska file does not mark (`-06`) and the first pictures of an MP4 whose times were lost (`-08`).
+- The last level of *Fidelity reduction* took longer than the exact picture on some graphics. It draws one pass less now.
+- The objects of Dolby TrueHD are decoded beside the 7.1 (`ffmpeg-9998-52`), which stays the same to the bit, and they are heard only after the track's own check says that they are right. Those of Dolby Digital Plus are worked out by a decoder of Hades written from ETSI TS 103 420, and compared with the mix. Anything that Hades cannot read for certain plays the mix.
+- The video analyser says which room the headphones play in, and in the audio settings of a video *Binaural audio for headphones* says its real default.
+- The log said that Dolby Vision was asked for when HDR10 or HLG went over the tunnel at 12 bits. It says HDR10 or HLG now.
+- A little memory was lost with each picture when the graphics refused a shader.
+- From Kodi: a paused sound stream is not waited for 30 seconds (PulseAudio and PipeWire), and an external player is waited for when it is closed.
+
+### Credits
+
+- Thank you to everyone whose report or idea is in 3.1.1: wright96d (#49), NTM-3D (#51), mibofra (#57 and #105), codyrocco (#84), lepetrel69 (#90), error33-priv (#94), fireanimal (#98), Fin745 (#103), Mentor1983 and louyeh (#104) and Mclaren (#106).
+- zombie10k on AVS Forum, who found where the time of 3D went on a Radeon 890M, and zhang1yun1, whose tests of display converters are behind Dolby Vision through one on Intel graphics.
+- Massimo Eynard, whose patch for FFmpeg shows how a TrueHD track keeps its objects, and MediaInfoLib, for where it keeps their places.
+- CroqueMr, whose build had some of these first, among them the languages in the image and pausing from Home; and nissel, skawr, Becker884, phycoforce and TheGed, whose reports and ideas there led me to look at the same thing here. I wrote my own code for each of them.
+- FFmpeg: Vincent Herbst, Donald Graft, Ayoub Nabil Boubagrat, Sumit Kumar and Lukasz Michalski, for the fixes that come from them.
+- [CREDITS.md](CREDITS.md) says what came from each one.
+
 ## 3.1
 
 3.1 is about everything around the film. You can see the sound in your room and set your speakers with a microphone, hear surround on headphones, let Hades put your TV in the right mode, ask your receiver what arrives, and use two displays at once. Home has more to show, one search finds what is in your library, in the settings and in the add-ons that you choose, and the colors are yours, on the TV and on the page of your phone. The Steam Machine has the remote of your TV and its light bar. A jump lands with less waiting, and an update that does not start goes away by itself. It updates over 3.0.1 like any other version and keeps your settings and your add-ons. The first page of Home is new: *Classic home screen*, in *Configure skin*, brings the one before back.
@@ -659,7 +768,7 @@ These come from your logs, and most were checked with simulated hardware. If one
 ### Credits
 
 - Thank you to wright96d (issue #68), MrPhenix007 and dacoden (issue #69), codyrocco (issue #70), Fin745, Vertox, Spider2k18 and icic2018, who reported the freeze or helped to check the fix; to NTM-3D for the question about 3D that opened again; to SunnySnacks for Dolby Vision on the RX 550 and the sound that came late after a jump (issue #20); to frodo19 for the black bars in the video analyser and the idea of Dolby Vision for one SDR video (issue #71); to curttard for asking for SDR menus in BT.2020 and for a way to see the upscaler and the tone curve in use; to brandon for the change to SDR during a video and the numbers of the brightness settings; to ToadKing for the test picture of the converters (issue #57); to okvcos for the upscaler that turned off and the `Update` folder.
-- To TheGed for the mode that changed after the screen calibration ([CroqueMr/libreelec-CB1 issue 526](https://github.com/CroqueMr/libreelec-CB1/issues/526)), and to CroqueMr for when to keep the mode of a video ([pull request 586](https://github.com/CroqueMr/libreelec-CB1/pull/586)) and when to look for a waiting jump ([CroqueMr/xbmc pull request 187](https://github.com/CroqueMr/xbmc/pull/187)); both are written anew for Hades ([Credits and sources](CREDITS.md#ideas-written-anew)).
+- To TheGed for the mode that changed after the screen calibration ([CroqueMr/libreelec-CB1 issue 526](https://github.com/CroqueMr/libreelec-CB1/issues/526)), and to CroqueMr for when to keep the mode of a video ([pull request 586](https://github.com/CroqueMr/libreelec-CB1/pull/586)) and when to look for a waiting jump ([CroqueMr/xbmc pull request 187](https://github.com/CroqueMr/xbmc/pull/187)); both are written anew for Hades ([Credits and sources](CREDITS.md#ideas-and-findings)).
 
 ## 2.0
 
@@ -1164,7 +1273,7 @@ These come from your logs, and most were checked with simulated hardware. If one
 
 ### Credits
 
-- Thank you to okvcos for asking why HDR10+ did not become Dolby Vision on a projector (issue #36); to Khazar321 and NTM-3D for the logs of frame packing on their NVIDIA cards; to NTM-3D for the subtitles, the menus and the 2160p 3D of 1.2.2 and the waits of a network source; to Ryudoadema for the mouse pointer left behind in 3D, the speakers "not known yet" and the cut labels; to frodo19 for the crash log of a decoded DTS track; to ddogishere for the two crash reports of the player information (issue #38); to harment for the two setups of issue #24, CEC over DisplayPort and the sound with the picture on another card; to zablo for the photo of a laptop that did not start from USB (issue #35); to SunnySnacks for running the check of the Dolby Vision output again on an RX 550 (issue #20); to Kyrunner for finding that the two sets of parameters of a Dolby Vision profile 7 film differ only in their scaling lists, first reported in CroqueMr's build (libreelec-CB1 issue 338); to MrMagic and JonnyVee for the numbers of the load of the graphics on Radeon; to an owner of a JVC NZ800 on AVS Forum for trying the projector control and for the three requests behind its changes; to ht2tweak for the confirmation of 1.2.2 on a Ryzen 7 H 255 mini PC with XGIMI projectors: MV-HEVC 3D decoded by the processor and sent in frame packing; and to cinemaONE for the confirmation of 1.2.2 on a Radeon RX 7600 with a JVC projector: MV-HEVC in frame packing without the switch to 2D, and HDR10 in 3D; and for the condition that keeps his faster decoding of MV-HEVC to video of two layers (`ffmpeg-9978`).
+- Thank you to okvcos for asking why HDR10+ did not become Dolby Vision on a projector (issue #36); to Khazar321 and NTM-3D for the logs of frame packing on their NVIDIA cards; to NTM-3D for the subtitles, the menus and the 2160p 3D of 1.2.2 and the waits of a network source; to Ryudoadema for the mouse pointer left behind in 3D, the speakers "not known yet" and the cut labels; to frodo19 for the crash log of a decoded DTS track; to ddogishere for the two crash reports of the player information (issue #38); to harment for the two setups of issue #24, CEC over DisplayPort and the sound with the picture on another card; to zablo for the photo of a laptop that did not start from USB (issue #35); to SunnySnacks for running the check of the Dolby Vision output again on an RX 550 (issue #20); to Kyrunner for finding that the two sets of parameters of a Dolby Vision profile 7 film differ only in their scaling lists, first reported in CroqueMr's build (libreelec-CB1 issue 338); to MrMagic and JonnyVee for the numbers of the load of the graphics on Radeon; to JonnyVee for trying the projector control on a JVC NZ800 and for the three requests behind its changes; to ht2tweak for the confirmation of 1.2.2 on a Ryzen 7 H 255 mini PC with XGIMI projectors: MV-HEVC 3D decoded by the processor and sent in frame packing; and to cinemaONE for the confirmation of 1.2.2 on a Radeon RX 7600 with a JVC projector: MV-HEVC in frame packing without the switch to 2D, and HDR10 in 3D; and for the condition that keeps his faster decoding of MV-HEVC to video of two layers (`ffmpeg-9978`).
 
 ## 1.2.2
 
