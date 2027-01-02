@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:33:58 +0000
+Subject: [PATCH] Do not wait for a server without end
+
+A server that took the request and then said nothing held the page of
+the updates, or the thread that looks for them, for ever. The same for
+the two questions about the time zone. They end after 30 seconds without
+a word (10 for the time zone), a small file after two minutes in all, and
+any error of the network is now one line of the log.
+
+A download from a channel added by hand is the whole file or nothing:
+one that was cut counted as downloaded, one without its size failed, and
+the window of one that failed stayed on the screen. It says why now, with
+the texts that the signed channel already had.
+---
+ resources/lib/oe.py       | 89 ++++++++++++++++++++++++++-------------
+ resources/lib/timezone.py |  7 +--
+ 2 files changed, 64 insertions(+), 32 deletions(-)
+
+diff --git a/resources/lib/oe.py b/resources/lib/oe.py
+index 0e11c57..2f2ec1a 100644
+--- a/resources/lib/oe.py
++++ b/resources/lib/oe.py
+@@ -6,7 +6,9 @@
+ ################################# variables ##################################
+ 
+ import binascii
++import errno
+ import hashlib
++import http.client
+ import importlib
+ import locale
+ import os
+@@ -14,6 +16,7 @@ import re
+ import sys
+ import time
+ import unicodedata
++import urllib.error
+ import urllib.request
+ import urllib.parse
+ from xml.dom import minidom
+@@ -427,17 +430,30 @@ def load_file(filename):
+ def url_quote(var):
+     return urllib.parse.quote(var, safe="")
+ 
++# Hades (3.1.1): what a server may take to answer, and between two pieces of what it sends, in seconds; and what all of a
++# small file may take. One that took the request and said nothing held whoever asked for ever: the page of the updates, or
++# the thread that looks for them
++URL_SILENT = 30
++URL_ALL = 120
++URL_ERRORS = (OSError, http.client.HTTPException, ValueError)
++
++
+ @log.log_function()
+ def load_url(url):
+     try:
+-        request = urllib.request.Request(url)
+-        response = urllib.request.urlopen(request)
+-    except urllib.error.URLError as err:
+-        log.log(f'Error loading url: {url}\nReason: {err.reason}', log.ERROR)
+-        return None
+-    else:
+-        content = response.read()
++        content = b''
++        end = time.monotonic() + URL_ALL
++        with urllib.request.urlopen(url, timeout=URL_SILENT) as response:
++            while part := response.read1(65536):
++                content += part
++                if time.monotonic() > end or xbmcm.abortRequested():
++                    raise TimeoutError('it took too long')
++            if getattr(response, 'length', None):
++                raise ConnectionError(f'{response.length} bytes of it did not come')
+         return content.decode('utf-8').strip()
++    except URL_ERRORS as err:
++        log.log(f'Error loading url: {url}\nReason: {getattr(err, "reason", err)}', log.ERROR)
++        return None
+ 
+ 
+ @log.log_function()
+@@ -447,28 +463,43 @@ def download_file(source, destination, silent=False):
+     if not silent:
+         progress.open()
+     progress.setSource(source)
+-    with urllib.request.urlopen(urllib.parse.quote(source, safe=':/')) as response, open(destination, 'wb') as local_file:
+-        progress.setSize(int(response.getheader('Content-Length').strip()))
+-        last_percent = 0
+-        while not (progress.iscanceled() or xbmcm.abortRequested()):
+-            part = response.read(32768)
+-            progress.sample(part)
+-            if not silent:
+-                progress.update(part)
+-            else:
+-                if progress.getPercent() - last_percent > 5 or not part:
+-                    log.log(f'download file: {destination} progress: {progress.getPercent()}%% with {progress.getSpeed()} KB/s', log.INFO)
+-                    last_percent = progress.getPercent()
+-            if part:
+-                local_file.write(part)
+-            else:
+-                break
+-    progress.close()
+-
+-    if progress.iscanceled() or xbmcm.abortRequested():
+-        os.remove(destination)
+-        return None
+-    return destination
++    # Hades (3.1.1): whole or nothing, and its window goes in any case. What came of a download that was cut was taken for
++    # the whole of it, and the window of one that failed stayed
++    whole = False
++    try:
++        with urllib.request.urlopen(urllib.parse.quote(source, safe=':/'), timeout=URL_SILENT) as response, \
++                open(destination, 'wb') as local_file:
++            size = int(response.headers.get('Content-Length') or 0)
++            progress.setSize(size)
++            last_percent = 0
++            while not (progress.iscanceled() or xbmcm.abortRequested()):
++                part = response.read(32768)
++                progress.sample(part)
++                if not silent:
++                    progress.update(part)
++                else:
++                    if progress.getPercent() - last_percent > 5 or not part:
++                        log.log(f'download file: {destination} progress: {progress.getPercent()}%% with {progress.getSpeed()} KB/s', log.INFO)
++                        last_percent = progress.getPercent()
++                if part:
++                    local_file.write(part)
++                else:
++                    if size and local_file.tell() != size:
++                        raise ConnectionError(f'{local_file.tell()} bytes of {size} came')
++                    whole = True
++                    break
++    except URL_ERRORS as err:
++        log.log(f'{source} is not downloaded: {getattr(err, "reason", err)}', log.ERROR)
++        if not silent:
++            progress.close()
++            written = getattr(err, 'errno', None) in (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO, errno.EACCES)
++            refused = isinstance(err, urllib.error.HTTPError)
++            xbmcDialog.ok(_(32013), _(34025) if written else _(34022) % f'HTTP {err.code}' if refused else _(34026))
++    finally:
++        progress.close()
++        if not whole and os.path.exists(destination):
++            os.remove(destination)
++    return destination if whole else None
+ 
+ 
+ @log.log_function()
+diff --git a/resources/lib/timezone.py b/resources/lib/timezone.py
+index 5d6415a..2af6018 100644
+--- a/resources/lib/timezone.py
++++ b/resources/lib/timezone.py
+@@ -22,13 +22,14 @@ def guess_timezone():
+     '''Guess the device's timezone based on the public IP of the device.'''
+     def QueryWebServer(url):
+         '''Query a webserver for a response.'''
++        # (Hades, 3.1.1: 10 s without a word at most, as whoever chose it is waiting for the list)
+         try:
+-            response = urlopen(url)
++            with urlopen(url, timeout=10) as response:
++                return response.read(1024).decode('utf-8').strip()
+         except Exception as err:
+             log.log(f'Error querying: {url}', log.ERROR)
+             log.log(err, log.ERROR)
+-            response = None
+-        return response.read().decode('utf-8').strip() if response else None
++            return None
+ 
+     my_ip = QueryWebServer('https://icanhazip.com')
+     return QueryWebServer(f'https://ipapi.co/{my_ip}/timezone') if my_ip else None
