@@ -6,8 +6,9 @@
  * which asks once the system is there, is a program of that system.
  *
  * What answers is a device of the computer, in one of two ways, the same as in hades-confirm:
- *   - the power button of the computer: that of the ACPI firmware (its place starts with LNXPWRBN/ or PNP0C0C/, on the
- *     host bus), which no device plugged into the computer can be. The power key of a keyboard or of a remote is not it;
+ *   - the power button of the computer, on the host bus: that of the ACPI firmware (its place starts with LNXPWRBN/ or
+ *     PNP0C0C/), or one that a driver of the board makes (BUTTON_DRIVER), which is how the firmware of many laptops tells
+ *     of it. No device plugged into the computer can be it. The power key of a keyboard or of a remote is not it;
  *   - a code of 6 arrows, drawn at random for each attempt and shown only on the screen, and then OK or Enter, typed
  *     with any device that has the four arrows and OK or Enter. A device that types without seeing the screen gets an
  *     attempt right once in 4096, and has 3 attempts; after them only the power button answers.
@@ -54,6 +55,10 @@
 static const int KEY[4] = { KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN };
 static const char *const ARROW[4] = { "\xe2\x86\x90", "\xe2\x86\x91", "\xe2\x86\x92", "\xe2\x86\x93" };
 
+/* the drivers of the platform bus that make the power button: drivers/platform/x86/intel/hid.c and vbtn.c, and
+ * drivers/input/keyboard/gpio_keys.c, for which soc_button_array.c finds the pins */
+static const char *const BUTTON_DRIVER[] = { "intel-hid", "intel-vbtn", "gpio-keys" };
+
 struct device {
 	char name[32];
 	int fd; /* -1: looked at, it cannot answer (or it is gone) */
@@ -85,6 +90,27 @@ static bool read_line(const char *folder, const char *name, const char *what, ch
 	if (ok)
 		out[strcspn(out, "\n")] = 0;
 	return ok;
+}
+
+/* whether a driver of the board (the platform bus) that makes the power button made the device: the kernel says it, not
+ * the device. One that is plugged in is on the bus of its plug, and one that a program makes is on none */
+static bool button_of_board(const char *folder, const char *name)
+{
+	static const char platform[] = "/bus/platform/drivers/";
+	char path[512], link[512], *at;
+	ssize_t n;
+	size_t i;
+
+	snprintf(path, sizeof(path), "%s/%s/device/device/driver", folder, name);
+	n = readlink(path, link, sizeof(link) - 1);
+	if (n <= 0)
+		return false;
+	link[n] = 0;
+	at = strstr(link, platform);
+	for (i = 0; at && i < sizeof(BUTTON_DRIVER) / sizeof(*BUTTON_DRIVER); i++)
+		if (!strcmp(at + sizeof(platform) - 1, BUTTON_DRIVER[i]))
+			return true;
+	return false;
 }
 
 /* the keys that a device says it has: words of 64 bits in hexadecimal, the highest first */
@@ -124,7 +150,7 @@ static void look(const char *input, const char *class, struct device *d)
 	if (bus == BUS_VIRTUAL)
 		return;
 	d->power = bus == BUS_HOST && bit(keys, KEY_POWER) &&
-		   (!strncmp(place, "LNXPWRBN/", 9) || !strncmp(place, "PNP0C0C/", 8));
+		   (!strncmp(place, "LNXPWRBN/", 9) || !strncmp(place, "PNP0C0C/", 8) || button_of_board(class, d->name));
 	d->code = bit(keys, KEY_ENTER) || bit(keys, KEY_KPENTER) || bit(keys, KEY_OK) || bit(keys, KEY_SELECT);
 	for (i = 0; i < 4; i++)
 		d->code = d->code && bit(keys, KEY[i]);

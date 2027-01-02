@@ -5,9 +5,10 @@
 """Hades: the yes of a person at the computer to a change that lowers the protection of the system, asked by the init
 before the seal (hades_confirm). Nothing of the system runs while the init asks, so what answers is a device of the
 computer, and two answers count:
-- the power button of the computer: KEY_POWER of the button of the ACPI firmware (on the host bus, at a place that
-  starts with LNXPWRBN/ or PNP0C0C/), which no device plugged into the computer can be. The power key of a keyboard, of
-  a remote or of an infrared receiver of the board (which is on the host bus too) does not count;
+- the power button of the computer: KEY_POWER on the host bus, of the button of the ACPI firmware (at a place that
+  starts with LNXPWRBN/ or PNP0C0C/) or of a driver of the board that makes that button (POWER_BUTTON_DRIVERS: the
+  firmware of many laptops tells of it that way). No device plugged into the computer can be it. The power key of a
+  keyboard, of a remote or of an infrared receiver of the board (which is on the host bus too) does not count;
 - a code of 12 arrows, drawn at random for each attempt and shown only on the screen, then OK or Enter, typed with a
   keyboard or a remote: any device with the four arrows and OK or Enter (which is all that every remote has) but one
   on the virtual bus. No program of the system runs while the init asks, so none can make a device of its own here. A
@@ -79,6 +80,10 @@ KEYS = {KEY_POWER} | set(ARROWS) | SUBMIT | CLEAR
 BUS_VIRTUAL = 0x06
 BUS_HOST = 0x19
 POWER_BUTTON_PLACES = ('LNXPWRBN/', 'PNP0C0C/')  # the input0 of drivers/acpi/button.c: "<hid>/button/input0"
+# the drivers of the same button where the firmware tells of it in another way, which give no place of their own: a
+# laptop of Intel (drivers/platform/x86/intel/hid.c and vbtn.c), and a pin of the board (soc_button_array.c)
+POWER_BUTTON_DRIVERS = ('intel-hid', 'intel-vbtn', 'gpio-keys')
+INPUT = '/sys/class/input'
 KEY_MAX = 0x2ff
 EVENT = struct.Struct('llHHi')  # struct input_event of a 64-bit kernel: the time, type, code, value
 CODE_LENGTH = 12
@@ -496,12 +501,23 @@ def has(buf, n):
     return n // 8 < len(buf) and buf[n // 8] >> (n % 8) & 1
 
 
-def kind(bus, place, keys):
-    """what a device can answer, from its bus, its place (EVIOCGPHYS) and its keys: (the power button of the
-    computer, the code)"""
+def driver_of(path, folder=INPUT):
+    """the driver of the board of the computer (the platform bus) that made a device, or '': the kernel says it, not the
+    device. One that is plugged in is on the bus of its plug, and one that a program makes is on none"""
+    try:
+        bus, name = os.path.split(os.readlink(os.path.join(folder, os.path.basename(path), 'device/device/driver')))
+    except OSError:
+        return ''
+    return name if bus.endswith('/bus/platform/drivers') else ''
+
+
+def kind(bus, place, keys, driver=''):
+    """what a device can answer, from its bus, its place (EVIOCGPHYS), its keys and its driver (driver_of): (the power
+    button of the computer, the code)"""
     if bus == BUS_VIRTUAL:
         return False, False
-    power = bus == BUS_HOST and KEY_POWER in keys and place.startswith(POWER_BUTTON_PLACES)
+    power = bus == BUS_HOST and KEY_POWER in keys and (place.startswith(POWER_BUTTON_PLACES) or
+                                                       driver in POWER_BUTTON_DRIVERS)
     code = all(k in keys for k in ARROWS) and any(k in keys for k in SUBMIT)
     return power, code
 
@@ -524,7 +540,7 @@ def look(path):
             raise OSError('no keys')
         caps = bits(fd, 0x20 + EV_KEY, KEY_MAX + 1)  # EVIOCGBIT(EV_KEY)
         power, code = kind(struct.unpack('HHHH', ident)[0], place.split(b'\0')[0].decode('ascii', 'replace'),
-                           {k for k in KEYS if has(caps, k)})
+                           {k for k in KEYS if has(caps, k)}, driver_of(path))
         if not (power or code):
             raise OSError('it cannot answer')
         down = bits(fd, 0x18, KEY_MAX + 1)  # EVIOCGKEY: what is held down now
