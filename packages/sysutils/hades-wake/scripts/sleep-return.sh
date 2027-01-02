@@ -21,24 +21,47 @@
 # its connection under the files it has open), said on the screen, and as the person wants in the settings (System >
 # Sleep). Where it does not help either, the driver stays again and the settings propose to turn the PC off instead.
 #
+# A PC that turns itself on again (3.1.1). On some PCs with such a controller (a GMKtec K12 was the first one told of) a
+# sleep with its driver goes well, and yet the PC starts by itself right after it is turned off later; without that driver
+# it stays off. Nothing that is done while the PC is turned off helps: the kernel stops the driver there as it does when it
+# is taken away (nhi_pci_shutdown, drivers/thunderbolt/pci.c), so what is done is the same as above, in each sleep. No
+# firmware says why a PC was turned on, but its clock goes on meanwhile. A mark goes to the storage as the PC is turned off
+# or restarts, with the time of that clock, and the next start compares. The shortest restart of this PC is how long it
+# takes from there to the kernel with nobody at it. One that was turned off and took no longer than that (2 s more at
+# most, which nobody has time to press a button in), or up to 15 s more twice in a row, turned itself on. Somebody who
+# turned it on right away both times looks the same, so what is said on the screen is only that it was on again. It is held against the driver only where the PC slept with
+# it since its start, more often than it did without having slept, which is something else (a receiver, the network); and
+# where it turns itself on after sleeps without the driver too, the driver stays again.
+#
 # usage: sleep-return.sh pre <kind>    (systemd-sleep, before: sleep.d/hades-wake)
 #        sleep-return.sh post <kind>   (after)
-#        sleep-return.sh start         (hades-sleep-return.service: what the last sleep before this start came to)
+#        sleep-return.sh start         (hades-sleep-return.service: what the last sleep before this start came to, and
+#                                      whether the PC turned itself on)
+#        sleep-return.sh off           (the same service as it is stopped: the PC is turned off or restarts)
 #        sleep-return.sh state         (for the settings and the diagnostics: "<key> <value>" lines, nothing is written)
 #        sleep-return.sh usb4 with|without|auto   (the person chose; auto: as it is decided here)
 #        sleep-return.sh told          (the news was said on the screen)
-# HADES_SYSFS, HADES_RUN, HADES_KMSG, HADES_SLEEPS, HADES_BOOT_ID, HADES_MODPROBE and HADES_DMESG stand for /sys, /run,
-# /dev/kmsg, the folder of the storage, the kernel's name of this start, modprobe and dmesg in a test.
+# HADES_SYSFS, HADES_RUN, HADES_KMSG, HADES_SLEEPS, HADES_BOOT_ID, HADES_UPTIME, HADES_RELEASE, HADES_MODPROBE and
+# HADES_DMESG stand for /sys, /run, /dev/kmsg, the folder of the storage, the kernel's name of this start, how long ago it
+# was, the name of the build, modprobe and dmesg in a test.
 
 SYSFS="${HADES_SYSFS:-/sys}"
 RUN="${HADES_RUN:-/run}"
 KMSG="${HADES_KMSG:-/dev/kmsg}"
 DIR="${HADES_SLEEPS:-/storage/.cache/hades-sleep}"
 BOOT_ID="${HADES_BOOT_ID:-/proc/sys/kernel/random/boot_id}"
+UPTIME="${HADES_UPTIME:-/proc/uptime}"
+RELEASE="${HADES_RELEASE:-/etc/release}"
 MODPROBE="${HADES_MODPROBE:-modprobe}"
 DMESG="${HADES_DMESG:-dmesg}"
 MARK="${DIR}/asleep"
 OUT="${RUN}/hades-sleep-usb4"
+OFF="${DIR}/off"
+# how the driver was in the sleeps since this start: in one of them at least, as that is what counts
+SLEPT="${RUN}/hades-slept"
+# seconds: a PC that is turned off takes this much longer than a restart at most where nobody touched it, and where
+# somebody could have; and no restart that takes longer than this is one (another system in between, a question)
+ALONE=2 SOON=15 RESTART=90
 
 say() { echo "hades-sleep: $*" >> "${KMSG}" 2>/dev/null || echo "hades-sleep: $*" >&2; }
 one() { local l=""; IFS= read -r l 2>/dev/null < "$1"; echo "${l}"; }
@@ -51,17 +74,19 @@ pc_words() {
 pc_key() { pc_words | md5sum | cut -c1-12; }
 
 # the values of this PC (or of the one of key $1); a file that is not one of ours gives none
-FIELDS="returned lost row last usb4 by out helped news"
+# (restart: the shortest one, in seconds; on: how many times it turned itself on after a sleep, onrow in a row, plain
+# without one; why: what the driver is taken away for, a PC that hung or, with "on", one that turned itself on)
+FIELDS="returned lost row last usb4 by why out helped news restart on onrow plain"
 read_pc() {
   local k v
-  returned=0 lost=0 row=0 last="" usb4=with by="" out=0 helped="" news=""
+  returned=0 lost=0 row=0 last="" usb4=with by="" why="" out=0 helped="" news="" restart="" on="" onrow="" plain=""
   FILE="${DIR}/${1:-$(pc_key)}"
   [ -f "${FILE}" ] && [ ! -L "${FILE}" ] || return 0
   while read -r k v; do
     case "${k} ${v}" in
-      "returned "[0-9]* | "lost "[0-9]* | "row "[0-9]* | "out "[0-9]* | "last "[0-9]*)
+      "returned "[0-9]* | "lost "[0-9]* | "row "[0-9]* | "out "[0-9]* | "last "[0-9]* | "restart "[0-9]* | "on "[0-9]* | "onrow "[0-9]* | "plain "[0-9]*)
         case "${v}" in *[!0-9]* | ????????????*) ;; *) eval "${k}=${v}" ;; esac ;;
-      "usb4 with" | "usb4 without" | "by hades" | "by person" | "helped no" | "news usb4" | "news off") eval "${k}=${v}" ;;
+      "usb4 with" | "usb4 without" | "by hades" | "by person" | "why on" | "helped no" | "news usb4" | "news off" | "news on") eval "${k}=${v}" ;;
     esac
   done < "${FILE}"
 }
@@ -150,9 +175,102 @@ post() {
   returned=$((returned + 1)) row=0
   [ "${how}" != out ] || out=$((out + 1))
   write_pc
+  case "${how}:$(one "${SLEPT}")" in
+    bound:* | plugged: | plugged:[!b]* | out: | out:none | none:) echo "${how}" > "${SLEPT}" 2>/dev/null ;;
+  esac
 }
 
-start() {
+# the clock of the board, in seconds: it goes on while the PC is off, and what matters here is only how far it went
+board_clock() {
+  local t
+  t=$(one "${SYSFS}/class/rtc/rtc0/since_epoch")
+  case "${t}" in '' | *[!0-9]* | ????????????*) return 1 ;; esac
+  echo "${t}"
+}
+build() { one "${RELEASE}" | tr -cd 'A-Za-z0-9._-' | cut -c1-80; }
+
+# what systemd does with the PC, asked for two seconds at most: poweroff, reboot or something else
+leaving() {
+  local asked late
+  systemctl list-jobs --no-legend 2>/dev/null > "${RUN}/hades-leaving" &
+  asked=$!
+  (sleep 2; kill ${asked}) >/dev/null 2>&1 &
+  late=$!
+  wait ${asked}
+  kill ${late} 2>/dev/null
+  sed -n -E 's/^.* (poweroff|reboot|halt|kexec|soft-reboot)\.target .*$/\1/p' "${RUN}/hades-leaving" | head -n 1
+  rm -f "${RUN}/hades-leaving"
+}
+
+off() {
+  local kind clock
+  kind=$(leaving)
+  rm -rf "${OFF}"
+  case "${kind}" in
+    reboot) ;;
+    # (not one that is to turn itself on, for a recording)
+    poweroff) [ -z "$(one "${SYSFS}/class/rtc/rtc0/wakealarm")" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  clock=$(board_clock) || return 0
+  mkdir -p "${DIR}" 2>/dev/null && [ ! -L "${DIR}" ] || return 0
+  rm -rf "${OFF}.new"
+  echo "off-1 $(pc_key) $(one "${BOOT_ID}") ${clock} ${kind} $(one "${SLEPT}" | grep -x -E 'bound|plugged|out|none' || echo no) $(build)" > "${OFF}.new" 2>/dev/null || return 0
+  sync "${OFF}.new" && mv -f "${OFF}.new" "${OFF}"
+}
+
+# whether the PC turned itself on, as said above
+turned_on() {
+  local w key boot clock kind slept made rest now up gap late
+  [ -f "${OFF}" ] && [ ! -L "${OFF}" ] || { rm -rf "${OFF}"; return 0; }
+  read -r w key boot clock kind slept made rest < "${OFF}"
+  [ "${boot}" != "$(one "${BOOT_ID}")" ] || return 0
+  rm -f "${OFF}"
+  [ "${w}" = off-1 ] && [ "${key}" = "$(pc_key)" ] || return 0
+  case "${clock}" in '' | *[!0-9]* | ????????????*) return 0 ;; esac
+  now=$(board_clock) || return 0
+  up=$(one "${UPTIME}")
+  up=${up%%.*}
+  case "${up}" in '' | *[!0-9]* | ????????*) return 0 ;; esac
+  gap=$((now - up - clock))
+  [ "${gap}" -gt 0 ] || return 0
+  read_pc
+  if [ "${kind}" = reboot ]; then
+    # (an update restarts once more on its way)
+    if [ "${made}" = "$(build)" ] && [ "${gap}" -le "${RESTART}" ] && [ "${gap}" -lt "${restart:-999}" ]; then
+      restart=${gap}
+      write_pc
+    fi
+    return 0
+  fi
+  [ "${kind}" = poweroff ] && [ -n "${restart}" ] || return 0
+  late=$((gap - restart))
+  if [ "${late}" -gt "${SOON}" ]; then
+    [ "${slept}" = no ] || [ -z "${onrow}" ] || { onrow=""; write_pc; }
+    return 0
+  fi
+  if [ "${slept}" = no ]; then
+    plain=$((${plain:-0} + 1))
+    write_pc
+    say "the PC was on again ${gap} s after it was turned off (a restart of it takes ${restart} s), and it had not slept: a button, a receiver, a keyboard or the network may turn it on"
+    return 0
+  fi
+  on=$((${on:-0} + 1)) onrow=$((${onrow:-0} + 1))
+  say "the PC was on again ${gap} s after it was turned off (a restart of it takes ${restart} s), and it had slept before (the driver of USB4 during the sleep: ${slept}; ${onrow} in a row, ${on} in all)"
+  if [ "${late}" -le "${ALONE}" ] || [ "${onrow}" -ge 2 ]; then
+    if [ "${slept}" = bound ] && [ "${usb4}" = with ] && [ "${by}" != person ] && [ -z "${helped}" ] &&
+       [ "${on}" -gt "${plain:-0}" ]; then
+      usb4=without by=hades why=on news=on onrow=""
+      say "it sleeps without the driver of USB4 (thunderbolt) from now on: System > Sleep of the settings has it"
+    elif [ "${slept}" = out ] && [ "${by}" = hades ] && [ "${why}" = on ]; then
+      usb4=with by="" why="" helped=no onrow=""
+      say "it turned itself on without the driver of USB4 (thunderbolt) too: the driver stays from now on"
+    fi
+  fi
+  write_pc
+}
+
+asleep() {
   local w key boot at how rest stuck="" when
   [ -f "${MARK}" ] && [ ! -L "${MARK}" ] || { rm -rf "${MARK}"; return 0; }
   read -r w key boot at how rest < "${MARK}"
@@ -174,7 +292,7 @@ start() {
       usb4=without by=hades news=usb4
       say "it sleeps without the driver of USB4 (thunderbolt) from now on: System > Sleep of the settings has it"
     else
-      if [ "${how}" = out ] && [ "${by}" = hades ]; then
+      if [ "${how}" = out ] && [ "${by}" = hades ] && [ "${why}" != on ]; then
         # (it hung without the driver too: the driver was not it)
         usb4=with by="" helped=no
         say "without the driver of USB4 (thunderbolt) it did not come back either: the driver stays from now on"
@@ -198,13 +316,17 @@ state() {
 case "$1" in
   pre) pre ;;
   post) post ;;
-  start) start ;;
+  start)
+    asleep
+    turned_on
+    ;;
+  off) off ;;
   state) state ;;
   usb4)
     read_pc
     case "$2" in
-      with | without) usb4=$2 by=person ;;
-      auto) usb4=with by="" helped="" ;;
+      with | without) usb4=$2 by=person why="" ;;
+      auto) usb4=with by="" why="" helped="" on="" onrow="" plain="" ;;
       *) exit 2 ;;
     esac
     news=""
@@ -217,7 +339,7 @@ case "$1" in
     write_pc || exit 1
     ;;
   *)
-    echo "usage: sleep-return.sh pre | post | start | state | usb4 with|without|auto | told"
+    echo "usage: sleep-return.sh pre | post | start | off | state | usb4 with|without|auto | told"
     exit 2
     ;;
 esac
