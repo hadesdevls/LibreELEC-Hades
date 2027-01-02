@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 16:34:52 +0000
+Subject: [PATCH] Check picture and sound: open it before the settings were
+ ever opened
+
+"Check picture and sound" in the settings of the Hades skin did nothing
+until the LibreELEC settings had been opened and closed once since Kodi
+started. This add-on makes its window as it starts, before anybody opens
+it, and that window was taken for one on the screen: the check does not
+start over it, and it did not say so either.
+
+A window that is not on the screen no longer counts, and a check that
+comes from the skin does not wait for one to close. Where the check does
+not start, because the window is open or another check is under way, the
+log of Kodi says so.
+---
+ resources/lib/modules/system.py | 6 ++++--
+ service.py                      | 7 +++++--
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/resources/lib/modules/system.py b/resources/lib/modules/system.py
+index 700d58f..ee5abe8 100644
+--- a/resources/lib/modules/system.py
++++ b/resources/lib/modules/system.py
+@@ -2465,11 +2465,13 @@ class system(modules.Module):
+ 
+     def run_check(self, back=True):
+         if not self.CHECKING.acquire(blocking=False):
++            log.log('check: one is under way', log.INFO)
+             return
+         try:
+-            # (the window's own thread lets it go once it has closed: oe.openConfigurationWindow())
++            # (the window's own thread lets it go once it has closed: oe.openConfigurationWindow(). There is none to wait
++            # for from the settings of the skin)
+             waited = 0
+-            while getattr(oe, 'winOeMain', None) is not None and waited < 100:
++            while back and getattr(oe, 'winOeMain', None) is not None and waited < 100:
+                 if oe.xbmcm.waitForAbort(0.1):
+                     return
+                 waited += 1
+diff --git a/service.py b/service.py
+index dfa2d84..f67bd05 100644
+--- a/service.py
++++ b/service.py
+@@ -68,8 +68,11 @@ class Service_Thread(threading.Thread):
+     @log.log_function()
+     def hades_check(self):
+         # (the check of the window of the settings, without that window: behind its code where it has one, and where
+-        # there is nothing to check with, the window itself, which says what there is)
+-        if self.hades_window() is not None:
++        # there is nothing to check with, the window itself, which says what there is. One that is not on the screen is
++        # no window: this add-on makes one as it starts, and nobody has opened it yet)
++        window = self.hades_window()
++        if window is not None and window.visible:
++            log.log('check: not over the window of the settings, which is open', log.INFO)
+             return
+         system = oe.dictModules.get('system')
+         if oe.PIN.isEnabled() or system is None or not system.can_check():
