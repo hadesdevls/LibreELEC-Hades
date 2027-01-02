@@ -1,0 +1,72 @@
+From 7d5e3630c67170b2be8d70de2487e43d9b47f973 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:55:59 +0000
+Subject: [PATCH] avformat/dashdec: a file wanted again goes on from where the
+ others are
+
+In a DASH manifest whose representations are a file each (SegmentBase, as
+many on-demand ones are), a language that was discarded and is wanted again
+was opened from its beginning: it gave its packets from 0 on, which at the
+middle of a film are thousands that a player has to throw away, all of them
+downloaded.
+
+It has no segment to start at, as the others have, so it is sought to where
+the representations that are read are, or to where the last seek went if none
+was read since.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ libavformat/dashdec.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index b4c78c4ea1561550d478a625e06837915d490f92..58799b1d83ec3218474da6dcf91bf44586d6b219 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -2437,6 +2437,7 @@ static int dash_read_header(AVFormatContext *s)
+ 
+ static void recheck_discard_flags(AVFormatContext *s, struct representation **p, int n)
+ {
++    DASHContext *c = s->priv_data;
+     int i, j;
+ 
+     for (i = 0; i < n; i++) {
+@@ -2453,7 +2454,24 @@ static void recheck_discard_flags(AVFormatContext *s, struct representation **p,
+             for (j = 0; j < n; j++) {
+                 pls->cur_seq_no = FFMAX(pls->cur_seq_no, p[j]->cur_seq_no);
+             }
+-            reopen_demux_for_component(s, pls);
++            /* A representation in one file has no segment to start at: it goes
++             * on from where the others are, or from the last seek */
++            if (pls->n_fragments == 1) {
++                int64_t now = pls->cur_timestamp;
++
++                for (j = 0; j < c->n_videos; j++)
++                    if (c->videos[j]->ctx)
++                        now = FFMAX(now, c->videos[j]->cur_timestamp);
++                for (j = 0; j < c->n_audios; j++)
++                    if (c->audios[j]->ctx)
++                        now = FFMAX(now, c->audios[j]->cur_timestamp);
++                pls->eof = 0;
++                if (reopen_demux_for_component(s, pls) >= 0 && now > 0 &&
++                    av_seek_frame(pls->ctx, -1, av_rescale(now, AV_TIME_BASE, 90000),
++                                  AVSEEK_FLAG_BACKWARD) >= 0)
++                    pls->cur_timestamp = now;
++            } else
++                reopen_demux_for_component(s, pls);
+             av_log(s, AV_LOG_INFO, "Now receiving stream_index %d\n", pls->stream_index);
+         } else if (!needed && pls->ctx) {
+             close_demux_for_component(pls);
+@@ -2557,8 +2575,11 @@ static int dash_seek(AVFormatContext *s, struct representation *pls, int64_t see
+         pls->cur_timestamp = 0;
+         pls->cur_seg_offset = 0;
+         pls->eof = 0;
+-        if (dry_run)
++        if (dry_run) {
++            /* (where it starts if it is wanted: recheck_discard_flags()) */
++            pls->cur_timestamp = seek_pos_msec * 90;
+             return 0;
++        }
+         ff_read_frame_flush(pls->ctx);
+         return av_seek_frame(pls->ctx, -1, seek_pos_msec * 1000, flags);
+     }

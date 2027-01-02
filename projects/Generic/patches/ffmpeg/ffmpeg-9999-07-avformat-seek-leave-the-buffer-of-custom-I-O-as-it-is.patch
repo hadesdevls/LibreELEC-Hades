@@ -1,0 +1,37 @@
+From 71ed7019ecaefcbe4a80dbee4da75d5ff41701dc Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:55:59 +0000
+Subject: [PATCH] avformat/seek: leave the buffer of custom I/O as it is
+
+Where the tracks of an MP4 lie apart in the file, the buffer that it is read
+through was made larger, up to 16 MiB, so that one read from a network covers
+the tracks. It was done too where an application reads the input through its
+own functions, with a cache of its own: there each move to the other track
+was followed by a read of up to 16 MiB for a sample of a few KiB. A film
+whose sound lies 9 seconds from its picture asked the cache for 21 GB to play
+233 MB, and the cache asked the network for more than it needed.
+
+An application that reads the input itself gives the buffer that it wants.
+What FFmpeg reads with its own protocols is read as before.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ libavformat/seek.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libavformat/seek.c b/libavformat/seek.c
+index 82875483b5834cbb2ba6e1f676561f329c766380..136a9890cdeb94a405d92f291e5cf70400b0fb9e 100644
+--- a/libavformat/seek.c
++++ b/libavformat/seek.c
+@@ -182,6 +182,11 @@ void ff_configure_buffers_for_index(AVFormatContext *s, int64_t time_tolerance)
+ 
+     av_assert0(time_tolerance >= 0);
+ 
++    /* An application that reads the input itself knows what a read and a seek cost it, and has
++     * given the buffer that it wants */
++    if (s->flags & AVFMT_FLAG_CUSTOM_IO)
++        return;
++
+     if (!proto) {
+         av_log(s, AV_LOG_INFO,
+                "Protocol name not provided, cannot determine if input is local or "

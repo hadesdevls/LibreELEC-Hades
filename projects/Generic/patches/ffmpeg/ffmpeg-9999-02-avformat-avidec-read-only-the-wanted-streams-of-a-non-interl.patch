@@ -1,0 +1,111 @@
+From cbba837ad285f3610ed9e8760df4a920d9bbd1df Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:55:59 +0000
+Subject: [PATCH] avformat/avidec: read only the wanted streams of a
+ non-interleaved file
+
+In an AVI whose streams are each in a place of their own, the next chunk was
+chosen among all of them, also those that are discarded: for each chunk of a
+sound that nobody listens to there was a seek to it, a read, and a seek back.
+Over a network that is a new request every few milliseconds of film.
+
+A stream that is discarded goes on by the index, without its chunks being
+read, so that it stays in step with the others and is at its place when it is
+wanted again. The subtitles of a GAB2 chunk come whole in the first one and
+are read as before.
+
+An exported option, non_interleaved, says that a file is one of these, so
+that a player knows that discarding its streams saves something: in an
+interleaved file they are read with the others anyway.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ libavformat/avidec.c | 47 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/avidec.c b/libavformat/avidec.c
+index 4b48bb1a083e45b10c252eb8d1a6cd3d61ca491c..0a28174f047b88be29ab8fb58eda9a407dc71c55 100644
+--- a/libavformat/avidec.c
++++ b/libavformat/avidec.c
+@@ -95,6 +95,9 @@ typedef struct AVIContext {
+ 
+ static const AVOption options[] = {
+     { "use_odml", "use odml index", offsetof(AVIContext, use_odml), AV_OPT_TYPE_BOOL, {.i64 = 1}, -1, 1, AV_OPT_FLAG_DECODING_PARAM},
++    { "non_interleaved", "the streams are not interleaved: each is read from its own place, by the index",
++      offsetof(AVIContext, non_interleaved), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1,
++      AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
+     { NULL },
+ };
+ 
+@@ -1110,6 +1113,7 @@ end_of_header:
+ 
+     if (avi->non_interleaved) {
+         av_log(s, AV_LOG_INFO, "non-interleaved AVI\n");
++        avi->non_interleaved = 1; /* (not the flags that it came from) */
+         clean_index(s);
+     }
+ 
+@@ -1403,16 +1407,43 @@ start_sync:
+     return AVERROR_EOF;
+ }
+ 
++/**
++ * Go past the next chunk of a stream that nobody wants without reading it, so
++ * that the stream stays in step with the others and goes on from there when it
++ * is wanted again.
++ */
++static void ni_skip_chunk(AVStream *st)
++{
++    FFStream *const sti = ffstream(st);
++    AVIStream *ast = st->priv_data;
++    const AVIndexEntry *e;
++    int i;
++
++    /* what is left of a chunk, or the next one */
++    i = av_index_search_timestamp(st, ast->frame_offset,
++                                  AVSEEK_FLAG_ANY |
++                                  (ast->remaining ? AVSEEK_FLAG_BACKWARD : 0));
++    e = &sti->index_entries[i >= 0 ? i : sti->nb_index_entries - 1];
++    ast->frame_offset = FFMAX(ast->frame_offset + 1,
++                              e->timestamp + get_duration(ast, e->size));
++    ast->remaining    =
++    ast->packet_size  = 0;
++}
++
+ static int ni_prepare_read(AVFormatContext *s)
+ {
+     AVIContext *avi = s->priv_data;
+-    int best_stream_index = 0;
+-    AVStream *best_st     = NULL;
++    int best_stream_index;
++    AVStream *best_st;
+     FFStream *best_sti;
+     AVIStream *best_ast;
+-    int64_t best_ts = INT64_MAX;
++    int64_t best_ts;
+     int i;
+ 
++retry:
++    best_stream_index = 0;
++    best_st           = NULL;
++    best_ts           = INT64_MAX;
+     for (i = 0; i < s->nb_streams; i++) {
+         AVStream *st   = s->streams[i];
+         FFStream *const sti = ffstream(st);
+@@ -1442,6 +1473,16 @@ static int ni_prepare_read(AVFormatContext *s)
+     if (!best_st)
+         return AVERROR_EOF;
+ 
++    /* Each stream is in a place of its own: one that is discarded would cost a
++     * seek there and another one back for each of its chunks. (The subtitles of
++     * a GAB2 chunk come whole in the first one: without it there are none.) */
++    if (best_st->discard >= AVDISCARD_ALL &&
++        (best_st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE ||
++         best_st->codecpar->codec_tag)) {
++        ni_skip_chunk(best_st);
++        goto retry;
++    }
++
+     best_sti = ffstream(best_st);
+     best_ast = best_st->priv_data;
+     best_ts  = best_ast->frame_offset;

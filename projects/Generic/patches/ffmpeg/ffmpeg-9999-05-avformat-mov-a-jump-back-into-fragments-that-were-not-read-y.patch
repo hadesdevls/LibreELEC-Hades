@@ -1,0 +1,140 @@
+From de5fc6bff2abe04fbcf5b1f1bd52c77b0384d556 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:55:59 +0000
+Subject: [PATCH] avformat/mov: a jump back into fragments that were not read
+ yet
+
+An MP4 in fragments with an index of them (sidx, mfra) is read from several
+places as it is jumped around, and the samples of each fragment are put in
+their place among those that are known.
+
+If the fragment read next was not known and samples after it were, they were
+put right at the current sample, which moved on past them: all of that
+fragment was not given, and the film went on from where it had been played
+before, seconds or minutes later. Only a seek that went to the current sample
+makes what is inserted there come before it. Now it is known whether one did.
+
+The other streams are sought to the time of the first one. Where the known
+samples of one end long before, and its fragment of that time begins a moment
+after it, the search went back to that end, and everything in between was read
+before the first sample of the time came. With fragments in between that were
+not read, it is now the first sample of that fragment.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ libavformat/isom.h |  1 +
+ libavformat/mov.c  | 45 +++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/isom.h b/libavformat/isom.h
+index 300ff91fefed16906d2012fc01b6f4ff7b6912fa..0528943bfe16e8c7fe49da75755575b638aeac92 100644
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -219,6 +219,7 @@ typedef struct MOVStreamContext {
+     int64_t time_offset;  ///< time offset of the edit list entries
+     int64_t min_corrected_pts;  ///< minimum Composition time shown by the edits excluding empty edits.
+     int current_sample;
++    int seek_pending;     ///< the current sample is where a seek went: nothing was read there yet
+     int64_t current_index;
+     MOVIndexRange* index_ranges;
+     MOVIndexRange* current_index_range;
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index b96dd981a34f127bc5842348965202336209d544..88ad2fa6e7ed074b00cb83b59b708507b257cb42 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -6479,10 +6479,15 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         memmove(sc->tts_data + index_entry_pos + entries,
+                 sc->tts_data + index_entry_pos,
+                 sizeof(*sc->tts_data) * (sti->nb_index_entries - index_entry_pos));
+-        if (index_entry_pos <= sc->current_sample) {
++        /* What is inserted right at the current sample comes before it only if a
++         * seek went to that one; if it is just where the reading is, the new
++         * ones are the next to read. */
++        if (index_entry_pos < sc->current_sample ||
++            (index_entry_pos == sc->current_sample && sc->seek_pending)) {
+             sc->current_sample += entries;
+         }
+-        if (index_entry_pos <= sc->tts_index)
++        if (index_entry_pos < sc->tts_index ||
++            (index_entry_pos == sc->tts_index && sc->seek_pending))
+             sc->tts_index += entries;
+     }
+ 
+@@ -12987,6 +12992,7 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
+             // Clear current sample
+             mov_current_sample_set(msc, 0);
+             msc->tts_index = 0;
++            msc->seek_pending = 0;
+ 
+             // Discard current index entries
+             avsti = ffstream(avst);
+@@ -13011,6 +13017,7 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
+     sc = st->priv_data;
+     /* must be done just before reading, to avoid infinite loop on sample */
+     current_index = sc->current_index;
++    sc->seek_pending = 0;
+     mov_current_sample_inc(sc);
+ 
+     if (mov->next_root_atom) {
+@@ -13240,6 +13247,7 @@ static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp,
+     }
+ 
+     mov_current_sample_set(sc, sample);
++    sc->seek_pending = 1;
+     av_log(s, AV_LOG_TRACE, "stream %d, found sample %d\n", st->index, sc->current_sample);
+     /* adjust time to sample index */
+     if (sc->tts_data) {
+@@ -13289,6 +13297,30 @@ static int64_t mov_get_skip_samples(AVStream *st, int sample)
+     return FFMAX(st->codecpar->initial_padding - off, 0);
+ }
+ 
++/* Whether fragments that were not read yet are between a sample and the next one that is known */
++static int mov_hole_after(const MOVFragmentIndex *frag_index, const MOVStreamContext *sc,
++                          const FFStream *sti, int sample)
++{
++    const AVIndexEntry *e = sti->index_entries + sample;
++    int unread = 0;
++
++    if (sample + 1 >= sti->nb_index_entries || sample >= sc->tts_count ||
++        e[1].timestamp <= av_sat_add64(e[0].timestamp, sc->tts_data[sample].duration))
++        return 0;
++    for (int i = 0; i < frag_index->nb_items; i++) {
++        const MOVFragmentIndexItem *item = &frag_index->item[i];
++        int entry = -1;
++
++        for (int j = 0; j < item->nb_stream_info; j++)
++            if (item->stream_info[j].id == sc->id)
++                entry = item->stream_info[j].index_entry;
++        if (entry > sample)
++            return unread;
++        unread = entry < 0 && (unread || !item->headers_read);
++    }
++    return 0;
++}
++
+ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_time, int flags)
+ {
+     MOVContext *mc = s->priv_data;
+@@ -13324,6 +13356,14 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
+             mc->next_root_atom = 0;
+             timestamp = av_rescale_q(seek_timestamp, s->streams[stream_index]->time_base, st->time_base);
+             sample = mov_seek_stream(s, st, timestamp, flags);
++            /* What was read of this track can end long before: its fragments in between
++             * are not known, and the one of the time begins a sample after it. From
++             * there, and not through all that is in between. */
++            if (sample >= 0 && mov_hole_after(&mc->frag_index, sc, sti, sample)) {
++                sample = mov_seek_stream(s, st, sti->index_entries[sample + 1].timestamp +
++                                                sc->min_corrected_pts + sc->dts_shift, flags);
++                mc->next_root_atom = 0;
++            }
+             if (sample >= 0)
+                 sti->skip_samples = mov_get_skip_samples(st, sample);
+ 
+@@ -13340,6 +13380,7 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
+             st = s->streams[i];
+             sc = st->priv_data;
+             mov_current_sample_set(sc, 0);
++            sc->seek_pending = 1;
+         }
+         while (1) {
+             MOVStreamContext *sc;
