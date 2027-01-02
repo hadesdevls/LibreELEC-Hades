@@ -1,0 +1,427 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:44:42 +0000
+Subject: [PATCH] drm/i915/dp: Dolby Vision through a converter that could go
+ to FRL
+
+With a display that takes FRL, an adapter of HDMI 2.1 was refused for Dolby
+Vision ("converter configured for source-controlled FRL training"). In issue
+57 that is a CH7218 on a 9th generation Core i3: it carries Dolby Vision
+with the projector set to HDMI 2.0, not with it set to HDMI 2.1, and the
+same adapter and projector did it at HDMI 2.1 behind amdgpu.
+
+There the reason was wrong. i915 trains a converter in
+tgl_ddi_pre_enable_dp() and mtl_ddi_pre_enable_dp(), which are of display
+version 12 and later. Before it, hsw_ddi_pre_enable_dp() never does: the
+converter stays in its autonomous mode and chooses its link, as behind
+amdgpu and NVIDIA's driver. So it is refused no more there.
+
+From display version 12 on i915 does train it. What the tunnel was seen
+through is TMDS, or a converter that chooses its link, never one that the
+source trained. Every mode of the tunnel fits in TMDS (594 MHz at most), so
+i915 now puts the converter in TMDS for it, with the control of its link
+kept, reads back that it went there, and trains it to FRL again for what
+comes after, twice if it has to. The change of signal is a mode set already,
+so the link changes with the port off. If the converter does not go to TMDS,
+it is trained to FRL as it was for the menus, so that there is a picture. A
+mode over the TMDS limit of the converter or the display is refused.
+
+Nobody has seen a converter switch that way, so none that i915 trains counts
+as listed, whatever the lists say: Kodi's Automatic does not take it, only
+its guided test, which goes back by itself without an answer, and "On".
+
+The firmware 112.54 of the CH7218 is listed behind Intel too: in the report
+of that PC the test picture of Dolby Vision was answered as right, at
+3840x2160 and 23.976 Hz.
+
+The kernel log says each change of the link. The switch to TMDS and back was
+not tried on hardware.
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c      |   4 +-
+ .../drm/i915/display/intel_display_types.h    |   2 +
+ drivers/gpu/drm/i915/display/intel_dp.c       | 117 +++++++++++++++---
+ drivers/gpu/drm/i915/display/intel_dp.h       |   2 +
+ .../drm/i915/display/intel_dv_pcon_policy.h   |  49 +++++---
+ include/drm/drm_dvbridge_pcon.h               |   4 +-
+ 6 files changed, 137 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index ec19fec..0f979f4 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -2723,7 +2723,7 @@ static void mtl_ddi_pre_enable_dp(struct intel_atomic_state *state,
+ 	 */
+ 	intel_dp_sink_set_fec_ready(intel_dp, crtc_state, true);
+ 
+-	intel_dp_check_frl_training(intel_dp);
++	intel_dp_pcon_set_hdmi_link(intel_dp, crtc_state);
+ 	intel_dp_pcon_dsc_configure(intel_dp, crtc_state);
+ 
+ 	/*
+@@ -2885,7 +2885,7 @@ static void tgl_ddi_pre_enable_dp(struct intel_atomic_state *state,
+ 	 */
+ 	intel_dp_sink_set_fec_ready(intel_dp, crtc_state, true);
+ 
+-	intel_dp_check_frl_training(intel_dp);
++	intel_dp_pcon_set_hdmi_link(intel_dp, crtc_state);
+ 	intel_dp_pcon_dsc_configure(intel_dp, crtc_state);
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index b9553a0..798da30 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -1968,6 +1968,8 @@ struct intel_dp_compliance {
+ struct intel_dp_pcon_frl {
+ 	bool is_trained;
+ 	int trained_rate_gbps;
++	/* Hades: in TMDS for the Dolby Vision tunnel, and FRL again after it */
++	bool tmds_for_dv;
+ };
+ 
+ struct intel_pps {
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 5b00c5d..dd09a89 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3852,26 +3852,18 @@ intel_dp_pcon_dv_converter(struct intel_dp *intel_dp)
+ 
+ static bool intel_dp_is_hdmi_2_1_sink(struct intel_dp *intel_dp);
+ 
+-/*
+- * Hades: i915 trains the HDMI link of the converter to FRL (intel_dp_check_frl_training()): a
+- * converter that can go to FRL and takes its link from the source, with an HDMI 2.1 sink. One
+- * that can go to FRL and is not asked to stays in its autonomous mode and chooses its link by
+- * itself, as every converter does behind amdgpu, which never trains one (drm_dvbridge_pcon.h):
+- * the tunnel is offered through it as through any other converter that nobody has reported
+- * carrying it (DVBRIDGE_DV_CONVERTER "unlisted": only where user space asks for it), so that the
+- * HDMI 2.1 adapters, most of those sold today, can be tried.
+- */
++/* Hades: i915 trains the HDMI link of the converter to FRL (intel_dv_pcon_policy.h) */
+ static bool intel_dp_pcon_dv_trains_frl(struct intel_dp *intel_dp)
+ {
+-	return intel_dp->dfp.pcon_max_frl_bw &&
+-	       (intel_dp->downstream_ports[2] & DP_PCON_SOURCE_CTL_MODE) &&
+-	       intel_dp_is_hdmi_2_1_sink(intel_dp);
++	return intel_dv_pcon_trains_frl(DISPLAY_VER(to_intel_display(intel_dp)),
++					intel_dp->dfp.pcon_max_frl_bw,
++					intel_dp->downstream_ports[2] & DP_PCON_SOURCE_CTL_MODE,
++					intel_dp_is_hdmi_2_1_sink(intel_dp));
+ }
+ 
+ /*
+- * The sink is an HDMI sink behind a branch device of the HDMI type, and that device will not go
+- * to FRL (what the tunnel was seen through is TMDS): Kodi asks only where this is so. (Hades: that
+- * i915 does not train to FRL, intel_dp_pcon_dv_trains_frl().) Hades: or an
++ * The sink is an HDMI sink behind a branch device of the HDMI type: Kodi asks only where this is
++ * so. Hades: or an
+  * HDMI sink that takes Dolby Vision behind a port whose DPCD declares no branch device,
+  * or an HDMI sink behind the LSPCON of the board (intel_dv_pcon_route_of()), in its level-shifter
+  * mode where it is an MCDP2800.
+@@ -3889,8 +3881,7 @@ static enum intel_dv_pcon_route intel_dp_pcon_dv_route(struct intel_dp *intel_dp
+ 				      DP_DS_PORT_TYPE_HDMI,
+ 				      intel_dp_has_hdmi_sink(intel_dp),
+ 				      drm_dvbridge_sink_takes(sink, false) ||
+-				      drm_dvbridge_sink_takes(sink, true),
+-				      intel_dp_pcon_dv_trains_frl(intel_dp));
++				      drm_dvbridge_sink_takes(sink, true));
+ }
+ 
+ static const struct intel_dv_pcon_board *intel_dp_pcon_dv_board(void)
+@@ -3907,7 +3898,8 @@ static enum intel_dv_pcon_verdict intel_dp_pcon_dv_verdict(struct intel_dp *inte
+ 	return intel_dv_pcon_verdict(display->params.dv_pcon, route,
+ 				     intel_dv_pcon_listed(route, intel_dp_pcon_dv_on_board(intel_dp),
+ 							  !!intel_dp_pcon_dv_board(),
+-							  !!intel_dp_pcon_dv_converter(intel_dp)));
++							  !!intel_dp_pcon_dv_converter(intel_dp),
++							  intel_dp_pcon_dv_trains_frl(intel_dp)));
+ }
+ 
+ /*
+@@ -4011,7 +4003,7 @@ static enum intel_dv_pcon_skip intel_dp_pcon_dv_skip(struct intel_dp *intel_dp)
+ 					 intel_dp_has_hdmi_sink(intel_dp),
+ 					 intel_bios_encoder_is_lspcon(port->base.devdata),
+ 					 intel_lspcon_active(port), port->lspcon.hdr_read_failed,
+-					 hdmi_port, intel_dp_pcon_dv_trains_frl(intel_dp));
++					 hdmi_port);
+ }
+ 
+ static void intel_dp_pcon_dv_report_skip(struct intel_dp *intel_dp, enum intel_dv_pcon_skip why)
+@@ -4022,7 +4014,6 @@ static void intel_dp_pcon_dv_report_skip(struct intel_dp *intel_dp, enum intel_d
+ 		[INTEL_DV_SKIP_INACTIVE] = "on-board LSPCON not active",
+ 		[INTEL_DV_SKIP_AUX] = "could not read the LSPCON HDR status over AUX",
+ 		[INTEL_DV_SKIP_HDR] = "LSPCON HDR support not established",
+-		[INTEL_DV_SKIP_FRL] = "converter configured for source-controlled FRL training",
+ 		[INTEL_DV_SKIP_PORT] = "downstream port not declared as HDMI",
+ 	};
+ 	struct intel_connector *connector = intel_dp->attached_connector;
+@@ -4255,6 +4246,21 @@ static int intel_dp_pcon_dv_compute_config(struct intel_dp *intel_dp,
+ 		return ret ?: -EINVAL;
+ 	}
+ 
++	/*
++	 * Hades: the limits of a converter that i915 trains to FRL are those of FRL
++	 * (intel_dp_mode_valid_downstream()); for the tunnel it is in TMDS, and this has to fit there
++	 */
++	if (intel_dp_pcon_dv_trains_frl(intel_dp) &&
++	    intel_dp_tmds_clock_valid(intel_dp, mode->crtc_clock, 8, INTEL_OUTPUT_FORMAT_RGB,
++				      true) != MODE_OK) {
++		scnprintf(detail, sizeof(detail),
++			  "%dx%d@%d does not fit in the TMDS link of the converter and the display: %d kHz, at most %d",
++			  mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode), mode->crtc_clock,
++			  intel_dp_max_tmds_clock(intel_dp));
++		intel_dp_pcon_dv_refused(connector, BIT_ULL(DRM_DVBRIDGE_REFUSED_TMDS), detail);
++		return -EINVAL;
++	}
++
+ 	/* the AVI InfoFrame of the tunnel: the one of native HDMI (drm_dvbridge.h) */
+ 	vic = drm_dvbridge_avi_vic(drm_match_cea_mode(mode));
+ 	if (!vic) {
+@@ -5209,6 +5215,7 @@ static int intel_dp_pcon_start_frl_training(struct intel_dp *intel_dp)
+ {
+ 	struct intel_display *display = to_intel_display(intel_dp);
+ #define TIMEOUT_FRL_READY_MS 500
++#define TIMEOUT_TMDS_MS 500
+ #define TIMEOUT_HDMI_LINK_ACTIVE_MS 1000
+ 	int max_frl_bw, max_pcon_frl_bw, max_edid_frl_bw, ret;
+ 	u8 max_frl_bw_mask = 0, frl_trained_mask;
+@@ -5335,6 +5342,72 @@ void intel_dp_check_frl_training(struct intel_dp *intel_dp)
+ 	}
+ }
+ 
++/* Hades: this output is the tunnel, through a converter that i915 trains to FRL for the others */
++static bool intel_dp_pcon_dv_in_tmds(struct intel_dp *intel_dp,
++				     const struct intel_crtc_state *crtc_state)
++{
++	const struct hdmi_dolby_vendor_infoframe *dv = &crtc_state->infoframes.hdmi.vendor.dolby;
++
++	return crtc_state->infoframes.hdmi.vendor.any.oui == HDMI_DOLBY_IEEE_OUI && dv->signal &&
++	       intel_dp_pcon_dv_trains_frl(intel_dp);
++}
++
++/*
++ * Hades: the HDMI link of the converter for the output that starts, before its DisplayPort link is
++ * trained. TMDS for the tunnel (intel_dv_pcon_trains_frl()): the source keeps the control of the
++ * link, so that the converter does not go to FRL by itself. Any other output is trained to FRL, as
++ * before; after the tunnel it is tried twice, as the menus may need what TMDS does not carry.
++ *
++ * A converter that does not go to TMDS is trained to FRL for the tunnel too: that is the link that
++ * the menus had, so there is a picture, and whether it is Dolby Vision is what Kodi's test asks.
++ */
++void intel_dp_pcon_set_hdmi_link(struct intel_dp *intel_dp,
++				 const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(intel_dp);
++	struct intel_connector *connector = intel_dp->attached_connector;
++	int mode = -EIO, ret;
++
++	if (!intel_dp_pcon_dv_in_tmds(intel_dp, crtc_state)) {
++		intel_dp_check_frl_training(intel_dp);
++		if (!intel_dp->frl.tmds_for_dv)
++			return;
++		intel_dp->frl.tmds_for_dv = false;
++		if (!intel_dp_pcon_dv_trains_frl(intel_dp))
++			return;
++		intel_dp_check_frl_training(intel_dp);
++		if (intel_dp->frl.is_trained)
++			drm_info(display->drm,
++				 "[CONNECTOR:%d:%s] DVBRIDGE: the HDMI link of the converter is FRL again after Dolby Vision, %d Gbps\n",
++				 connector->base.base.id, connector->base.name,
++				 intel_dp->frl.trained_rate_gbps);
++		else
++			drm_warn(display->drm,
++				 "[CONNECTOR:%d:%s] DVBRIDGE: the HDMI link of the converter did not go back to FRL after Dolby Vision, and stays in TMDS\n",
++				 connector->base.base.id, connector->base.name);
++		return;
++	}
++
++	intel_dp->frl.is_trained = false;
++	intel_dp->frl.tmds_for_dv = true;
++	ret = intel_dp_pcon_set_tmds_mode(intel_dp);
++	if (!ret)
++		ret = poll_timeout_us(mode = drm_dp_pcon_hdmi_link_mode(&intel_dp->aux, NULL),
++				      mode == DP_PCON_HDMI_MODE_TMDS,
++				      1000, TIMEOUT_TMDS_MS * 1000, false);
++	if (!ret) {
++		drm_info(display->drm,
++			 "[CONNECTOR:%d:%s] DVBRIDGE: the HDMI link of the converter is TMDS for Dolby Vision, and was FRL\n",
++			 connector->base.base.id, connector->base.name);
++		return;
++	}
++	intel_dp_check_frl_training(intel_dp);
++	drm_warn(display->drm,
++		 "[CONNECTOR:%d:%s] DVBRIDGE: the HDMI link of the converter did not go to TMDS for Dolby Vision (%d, mode %d), and goes on as %s\n",
++		 connector->base.base.id, connector->base.name, ret, mode,
++		 intel_dp->frl.is_trained ? "FRL" : "the converter has it");
++}
++
+ static int
+ intel_dp_pcon_dsc_enc_slice_height(const struct intel_crtc_state *crtc_state)
+ {
+@@ -5398,6 +5471,10 @@ intel_dp_pcon_dsc_configure(struct intel_dp *intel_dp,
+ 	if (!intel_dp_is_hdmi_2_1_sink(intel_dp))
+ 		return;
+ 
++	/* Hades: nothing is compressed over TMDS */
++	if (intel_dp_pcon_dv_in_tmds(intel_dp, crtc_state))
++		return;
++
+ 	if (!connector)
+ 		return;
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.h b/drivers/gpu/drm/i915/display/intel_dp.h
+index 3a1c15f..22223ec 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.h
++++ b/drivers/gpu/drm/i915/display/intel_dp.h
+@@ -191,6 +191,8 @@ void intel_dp_sync_state(struct intel_encoder *encoder,
+ 			 const struct intel_crtc_state *crtc_state);
+ 
+ void intel_dp_check_frl_training(struct intel_dp *intel_dp);
++void intel_dp_pcon_set_hdmi_link(struct intel_dp *intel_dp,
++				 const struct intel_crtc_state *crtc_state);
+ void intel_dp_pcon_dsc_configure(struct intel_dp *intel_dp,
+ 				 const struct intel_crtc_state *crtc_state);
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+index 6d658e2..f7c94d1 100644
+--- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
++++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+@@ -30,8 +30,7 @@
+  */
+ enum intel_dv_pcon_verdict {
+ 	/* no converter behind this port that the tunnel takes (a display on a plain DisplayPort port, an
+-	 * HDMI sink without a converter's branch device, a converter that i915 trains to FRL), or the
+-	 * parameter dv_pcon is 0 */
++	 * HDMI sink without a converter's branch device), or the parameter dv_pcon is 0 */
+ 	INTEL_DV_PCON_NONE,
+ 	/* a converter that nobody has seen carry the Dolby vendor InfoFrame: user space that asks
+ 	 * for it gets it, and takes the risk (Kodi: "Dolby Vision through a display converter: On") */
+@@ -134,7 +133,7 @@ static inline bool intel_dv_pcon_candidate(unsigned int display_ver, bool dv_lab
+  * tunnel is refused whatever user space asks)
+  */
+ enum intel_dv_pcon_route {
+-	/* no HDMI sink, or one behind a branch device of another type or one that i915 trains to FRL */
++	/* no HDMI sink, or one behind a branch device of another type */
+ 	INTEL_DV_PCON_ROUTE_NONE,
+ 	/* a branch device of the HDMI type that its DPCD declares: a converter on the board, an
+ 	 * adapter, a USB-C hub or dock */
+@@ -175,6 +174,23 @@ static inline bool intel_dv_lspcon_is_mcdp2800(const u8 *oui, const u8 *device_i
+ 	       !memcmp(device_id, "MC2800", 6);
+ }
+ 
++/*
++ * Hades: i915 trains the HDMI link of the converter to FRL for the menus and every other picture
++ * (intel_dp_check_frl_training()): a converter that can go to FRL and takes its link from the
++ * source, with an HDMI 2.1 sink, and only from display version 12 on. Before it i915 never does
++ * (hsw_ddi_pre_enable_dp()), and the converter stays in its autonomous mode and chooses its link by
++ * itself, as every converter does behind amdgpu and NVIDIA's driver, which never train one.
++ *
++ * What the tunnel was seen through is TMDS, and a converter in its autonomous mode: not one that the
++ * source trained. So for the tunnel i915 puts such a converter in TMDS, where each of its modes fits
++ * (594 MHz at most), and trains it again for what comes after it (intel_dp_pcon_set_hdmi_link()).
++ */
++static inline bool intel_dv_pcon_trains_frl(unsigned int display_ver, int pcon_max_frl,
++					    bool source_ctl, bool sink_hdmi21)
++{
++	return display_ver >= 12 && pcon_max_frl > 0 && source_ctl && sink_hdmi21;
++}
++
+ /*
+  * The route, from what the detect read: lspcon, the VBT says the port has an LSPCON; lspcon_ready,
+  * it is up in its protocol converter mode and says that it sends HDR InfoFrames (its vendor's
+@@ -182,14 +198,12 @@ static inline bool intel_dv_lspcon_is_mcdp2800(const u8 *oui, const u8 *device_i
+  * level-shifter mode is the route, whatever it says of HDR InfoFrames, and never its protocol
+  * converter mode); branch, the DPCD declares a branch device; ds_hdmi, its first downstream
+  * port is of the HDMI type; hdmi_sink, the EDID is an HDMI sink's; dv, the EDID says the display
+- * takes Dolby Vision, Standard or Low-Latency (drm_dvbridge_sink_takes()); frl, i915 trains the converter
+- * to FRL (what the tunnel was seen through is TMDS; Hades: one that can go to FRL and is left in its
+- * autonomous mode chooses its link by itself, as every converter behind amdgpu does).
++ * takes Dolby Vision, Standard or Low-Latency (drm_dvbridge_sink_takes()).
+  */
+ static inline enum intel_dv_pcon_route intel_dv_pcon_route_of(bool lspcon, bool lspcon_ready,
+ 							      bool lspcon_ls, bool branch,
+ 							      bool ds_hdmi, bool hdmi_sink,
+-							      bool dv, bool frl)
++							      bool dv)
+ {
+ 	if (!hdmi_sink)
+ 		return INTEL_DV_PCON_ROUTE_NONE;
+@@ -205,7 +219,7 @@ static inline enum intel_dv_pcon_route intel_dv_pcon_route_of(bool lspcon, bool
+ 	 */
+ 	if (!branch)
+ 		return dv ? INTEL_DV_PCON_ROUTE_HIDDEN : INTEL_DV_PCON_ROUTE_NONE;
+-	return ds_hdmi && !frl ? INTEL_DV_PCON_ROUTE_BRANCH : INTEL_DV_PCON_ROUTE_NONE;
++	return ds_hdmi ? INTEL_DV_PCON_ROUTE_BRANCH : INTEL_DV_PCON_ROUTE_NONE;
+ }
+ 
+ /*
+@@ -214,11 +228,16 @@ static inline enum intel_dv_pcon_route intel_dv_pcon_route_of(bool lspcon, bool
+  * (on another port of the same board the converter is a plugged one); the list of converters counts
+  * on any port. Hades: a converter that does not say it is one is on no list (what the port's DPCD
+  * names is the sink, not a converter); an LSPCON is on the list of converters only (by its
+- * identity and firmware, as any branch device), not on the board's, in either of its modes.
++ * identity and firmware, as any branch device), not on the board's, in either of its modes. Nor
++ * is one that i915 trains to FRL (trains_frl, intel_dv_pcon_trains_frl()), whatever the lists say:
++ * nobody has seen one go to TMDS for the tunnel and back, so its user tries it first.
+  */
+ static inline bool intel_dv_pcon_listed(enum intel_dv_pcon_route route, bool vbt_hdmi,
+-					bool board_listed, bool converter_listed)
++					bool board_listed, bool converter_listed,
++					bool trains_frl)
+ {
++	if (trains_frl)
++		return false;
+ 	if (route == INTEL_DV_PCON_ROUTE_LSPCON || route == INTEL_DV_PCON_ROUTE_LSPCON_LS)
+ 		return converter_listed;
+ 	if (route != INTEL_DV_PCON_ROUTE_BRANCH)
+@@ -255,8 +274,7 @@ static inline enum intel_dv_pcon_verdict intel_dv_pcon_verdict(int param,
+ 	return param > 0 ? INTEL_DV_PCON_FORCED : INTEL_DV_PCON_UNLISTED;
+ }
+ 
+-/* Explain a missing route without changing its eligibility. A sink FRL
+- * capability alone does not mean that the source trains an FRL link. */
++/* Explain a missing route without changing its eligibility. */
+ enum intel_dv_pcon_skip {
+ 	INTEL_DV_SKIP_NONE,
+ 	INTEL_DV_SKIP_DISABLED,
+@@ -264,13 +282,12 @@ enum intel_dv_pcon_skip {
+ 	INTEL_DV_SKIP_INACTIVE,
+ 	INTEL_DV_SKIP_AUX,
+ 	INTEL_DV_SKIP_HDR,
+-	INTEL_DV_SKIP_FRL,
+ 	INTEL_DV_SKIP_PORT,
+ };
+ 
+ static inline enum intel_dv_pcon_skip
+ intel_dv_pcon_skip_reason(bool enabled, bool hdmi, bool lspcon, bool active,
+-			  bool read_failed, bool hdmi_port, bool trains_frl)
++			  bool read_failed, bool hdmi_port)
+ {
+ 	if (!enabled)
+ 		return INTEL_DV_SKIP_DISABLED;
+@@ -281,9 +298,7 @@ intel_dv_pcon_skip_reason(bool enabled, bool hdmi, bool lspcon, bool active,
+ 			return INTEL_DV_SKIP_INACTIVE;
+ 		return read_failed ? INTEL_DV_SKIP_AUX : INTEL_DV_SKIP_HDR;
+ 	}
+-	if (!hdmi_port)
+-		return INTEL_DV_SKIP_PORT;
+-	return trains_frl ? INTEL_DV_SKIP_FRL : INTEL_DV_SKIP_NONE;
++	return hdmi_port ? INTEL_DV_SKIP_NONE : INTEL_DV_SKIP_PORT;
+ }
+ 
+ /* Why the verdict is what it is, for the kernel log; the strings are short sentences. */
+diff --git a/include/drm/drm_dvbridge_pcon.h b/include/drm/drm_dvbridge_pcon.h
+index 7e82480..721adff 100644
+--- a/include/drm/drm_dvbridge_pcon.h
++++ b/include/drm/drm_dvbridge_pcon.h
+@@ -266,8 +266,8 @@ drm_dvbridge_pcon_converter_listed(const struct drm_dvbridge_pcon_id *id,
+ 			.oui = { 0x2b, 0x02, 0xf0 },
+ 			.device_id = { 'C', 'H', '7', '2', '1', '8' },
+ 			.hw_rev = 0x44, .sw_major_rev = 112, .sw_minor_rev = 54,
+-			.on = DRM_DVBRIDGE_PCON_ON_AMD,
+-			.seen = "Chrontel CH7218 in a UGREEN DisplayPort to HDMI adapter, Ryzen 3 5400U, Sony X93L (ToadKing)",
++			.on = DRM_DVBRIDGE_PCON_ON_INTEL | DRM_DVBRIDGE_PCON_ON_AMD,
++			.seen = "Chrontel CH7218 in UGREEN DisplayPort to HDMI adapters, Ryzen 3 5400U with a Sony X93L (ToadKing), 9th generation Core i3 with a Nexigo projector as an HDMI 2.0 one, 4K23.976 (mibofra)",
+ 		},
+ 		{
+ 			.oui = { 0x2b, 0x02, 0xf0 },
