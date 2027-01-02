@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:22:14 +0000
+Subject: [PATCH] Input: leave the power button of a laptop to the system
+
+The firmware of many laptops gives the power button on a device that has
+other keys too, volume or brightness (intel-hid, intel-vbtn, gpio-keys).
+Kodi takes every device for itself, so the system never saw the button,
+and the press opened the power menu of Kodi or did nothing.
+
+A device with the property HADES_POWER_BUTTON, which a udev rule gives to
+those, is shared with logind: the button turns the computer off as on any
+other one, and its other keys work in Kodi as before.
+---
+ xbmc/platform/linux/input/LibInputHandler.cpp | 40 ++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/platform/linux/input/LibInputHandler.cpp b/xbmc/platform/linux/input/LibInputHandler.cpp
+index 491bf80412b1dbad8399b184fa490778145cc1f7..1e17357266c34c309a321f4ec3f4710c540a9dcd 100644
+--- a/xbmc/platform/linux/input/LibInputHandler.cpp
++++ b/xbmc/platform/linux/input/LibInputHandler.cpp
+@@ -20,15 +20,40 @@
+ #include <algorithm>
+ #include <memory>
+ #include <string.h>
++#include <string_view>
+ 
+ #include <fcntl.h>
+ #include <linux/input.h>
+ #include <sys/epoll.h>
+ #include <sys/eventfd.h>
+ #include <sys/ioctl.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+-static int open_restricted(const char *path, int flags, void __attribute__((unused)) *user_data)
++namespace
++{
++// Hades: a device of the computer with its power button among other keys, as the firmware of many
++// laptops has it (70-libinput-ignore-power-button.rules marks it; one with that button alone is not
++// given to libinput at all)
++bool HasPowerButton(udev_device* device)
++{
++  const char* value =
++      device ? udev_device_get_property_value(device, "HADES_POWER_BUTTON") : nullptr;
++  const bool has = value && std::string_view(value) == "1";
++  if (device)
++    udev_device_unref(device);
++  return has;
++}
++
++bool HasPowerButton(udev* context, int fd)
++{
++  struct stat info;
++  return context && fstat(fd, &info) == 0 &&
++         HasPowerButton(udev_device_new_from_devnum(context, 'c', info.st_rdev));
++}
++} // unnamed namespace
++
++static int open_restricted(const char* path, int flags, void* user_data)
+ {
+   int fd = open(path, flags);
+ 
+@@ -38,6 +63,10 @@ static int open_restricted(const char *path, int flags, void __attribute__((unus
+     return -errno;
+   }
+ 
++  // logind turns the computer off with that button, so it has to see it
++  if (HasPowerButton(static_cast<udev*>(user_data), fd))
++    return fd;
++
+   auto ret = ioctl(fd, EVIOCGRAB, (void*)1);
+   if (ret < 0)
+   {
+@@ -84,7 +113,7 @@ CLibInputHandler::CLibInputHandler() : CThread("libinput")
+     return;
+   }
+ 
+-  m_li = libinput_udev_create_context(&m_interface, nullptr, m_udev);
++  m_li = libinput_udev_create_context(&m_interface, m_udev, m_udev);
+   if (!m_li)
+   {
+     CLog::Log(LOGERROR, "CLibInputHandler::{} - failed to get libinput context", __FUNCTION__);
+@@ -280,9 +309,16 @@ void CLibInputHandler::ProcessEvent(libinput_event *ev)
+       m_pointer->ProcessAxis(libinput_event_get_pointer_event(ev));
+       break;
+     case LIBINPUT_EVENT_KEYBOARD_KEY:
++    {
++      // what logind does with these keys, where it sees them too, is enough
++      const uint32_t key = libinput_event_keyboard_get_key(libinput_event_get_keyboard_event(ev));
++      if ((key == KEY_POWER || key == KEY_SLEEP) &&
++          HasPowerButton(libinput_device_get_udev_device(dev)))
++        break;
+       m_keyboard->ProcessKey(libinput_event_get_keyboard_event(ev));
+       m_keyboard->UpdateLeds(dev);
+       break;
++    }
+     case LIBINPUT_EVENT_TOUCH_DOWN:
+       m_touch->ProcessTouchDown(libinput_event_get_touch_event(ev));
+       break;

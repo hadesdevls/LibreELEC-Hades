@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:22:14 +0000
+Subject: [PATCH] Input: sleep with no controller, also beside an Xbox 360
+ receiver
+
+The joystick add-on hid the wireless receiver of the Xbox 360 until a pad
+of it sent an event, and Kodi had to go on scanning to see it. The add-on
+takes the pad as it is turned on now (peripheral.joystick-9002 in
+LibreELEC Hades, which this needs), and it is registered like any other
+controller, so the scanner sleeps until then here too.
+
+What looked for the receiver in /sys at each scan of the bus goes.
+---
+ xbmc/peripherals/Peripherals.cpp              |  5 ---
+ xbmc/peripherals/Peripherals.h                |  3 --
+ .../bus/virtual/PeripheralBusAddon.cpp        | 35 -------------------
+ xbmc/peripherals/events/EventScanner.cpp      | 23 ++++--------
+ xbmc/peripherals/events/EventScanner.h        |  5 ---
+ 5 files changed, 7 insertions(+), 64 deletions(-)
+
+diff --git a/xbmc/peripherals/Peripherals.cpp b/xbmc/peripherals/Peripherals.cpp
+index b04d762600f93084b6a24e9912ed376025ebacfd..2d77ae5f8f88fe6c8fbf43302760ad904b63e753 100644
+--- a/xbmc/peripherals/Peripherals.cpp
++++ b/xbmc/peripherals/Peripherals.cpp
+@@ -962,11 +962,6 @@ void CPeripherals::PowerOffDevices()
+   TestFeature(FEATURE_POWER_OFF);
+ }
+ 
+-void CPeripherals::WatchReceiver(bool present)
+-{
+-  m_eventScanner->WatchReceiver(present);
+-}
+-
+ void CPeripherals::ProcessEvents(void)
+ {
+   std::vector<PeripheralBusPtr> busses;
+diff --git a/xbmc/peripherals/Peripherals.h b/xbmc/peripherals/Peripherals.h
+index 264983e41734edcac0167936f369bd52c924ef4e..ac0a638f0e0ec03f453fabfafc08e95a0fa29b92 100644
+--- a/xbmc/peripherals/Peripherals.h
++++ b/xbmc/peripherals/Peripherals.h
+@@ -140,9 +140,6 @@ public:
+    */
+   void OnDeviceAdded(const CPeripheralBus& bus, const CPeripheral& peripheral);
+ 
+-  //! Allow a waiting controller to become visible even when no device is registered yet.
+-  void WatchReceiver(bool present);
+-
+   /*!
+    * @brief Called when a device has been deleted from a bus.
+    * @param bus The bus from which the device removed.
+diff --git a/xbmc/peripherals/bus/virtual/PeripheralBusAddon.cpp b/xbmc/peripherals/bus/virtual/PeripheralBusAddon.cpp
+index e6f923b50102cde266235b12b775aef6acbf4160..81871db54f3ba78b54c085ce882f5af2133a4385 100644
+--- a/xbmc/peripherals/bus/virtual/PeripheralBusAddon.cpp
++++ b/xbmc/peripherals/bus/virtual/PeripheralBusAddon.cpp
+@@ -21,10 +21,6 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
+-#if defined(TARGET_LINUX)
+-#include <filesystem>
+-#include <fstream>
+-#endif
+ #include <memory>
+ #include <mutex>
+ 
+@@ -124,30 +120,6 @@ bool CPeripheralBusAddon::GetAddonWithButtonMap(const CPeripheral* device,
+   return addon.get() != nullptr;
+ }
+ 
+-#if defined(TARGET_LINUX)
+-namespace
+-{
+-// The joystick add-on hides the inactive slots of these receivers until it gets
+-// an event. Look only during bus discovery, never on the input polling thread.
+-bool HasWaitingReceiver(const std::filesystem::path& inputs)
+-{
+-  std::error_code error;
+-  std::filesystem::directory_iterator it(inputs, error);
+-  for (; !error && it != std::filesystem::directory_iterator{}; it.increment(error))
+-  {
+-    if (!it->path().filename().string().starts_with("input"))
+-      continue;
+-    std::ifstream file(it->path() / "name");
+-    std::string name;
+-    if (std::getline(file, name) &&
+-        (name == "Xbox 360 Wireless Receiver" || name == "Xbox 360 Wireless Receiver (XBOX)"))
+-      return true;
+-  }
+-  return false;
+-}
+-} // namespace
+-#endif
+-
+ bool CPeripheralBusAddon::PerformDeviceScan(PeripheralScanResults& results)
+ {
+   PeripheralAddonVector addons;
+@@ -159,13 +131,6 @@ bool CPeripheralBusAddon::PerformDeviceScan(PeripheralScanResults& results)
+   for (const auto& addon : addons)
+     addon->PerformDeviceScan(results);
+ 
+-#if defined(TARGET_LINUX)
+-  const bool idle = results.m_results.empty() &&
+-                    std::ranges::any_of(addons, [](const auto& addon)
+-                                        { return addon->ID() == "peripheral.joystick"; });
+-  m_manager.WatchReceiver(idle && HasWaitingReceiver("/sys/class/input"));
+-#endif
+-
+   // Scan during bus initialization must return true or bus gets deleted
+   return true;
+ }
+diff --git a/xbmc/peripherals/events/EventScanner.cpp b/xbmc/peripherals/events/EventScanner.cpp
+index 6438f0e4ce6d9070756a7f7967a7c437eef9d067..c718fcc36aa289202473d2d832dce7add221737d 100644
+--- a/xbmc/peripherals/events/EventScanner.cpp
++++ b/xbmc/peripherals/events/EventScanner.cpp
+@@ -126,12 +126,6 @@ void CEventScanner::Wake()
+   m_scanEvent.Set();
+ }
+ 
+-void CEventScanner::WatchReceiver(bool present)
+-{
+-  if (m_receiver.exchange(present) != present)
+-    Wake();
+-}
+-
+ void CEventScanner::ReleaseLock(CEventLockHandle& handle)
+ {
+   {
+@@ -156,20 +150,17 @@ void CEventScanner::Process()
+ 
+     m_scanFinishedEvent.Set();
+ 
+-    // A hidden receiver needs a poll to reveal its first controller. With no input device
+-    // at all, sleep until registration, a poll handle or stop. A wake racing the wait
+-    // stays set until consumed.
++    // Hades: with nothing to poll (no joystick of an add-on, no CEC adapter, no poll handle), no
++    // scan until there is: a device registered (Wake()), a poll handle that asks for a scan
++    // (HandleEvents()) or Stop(). An event set meanwhile stays set (m_scanEvent resets itself only
++    // when a wait takes it), so the next wait returns at once and nothing is lost.
+     if (!m_bStop && !HasActiveHandle() && !m_callback.HasEventSources())
+     {
+-      const bool receiver = m_receiver.load();
+       if (!m_idle)
+-        CLog::Log(LOGINFO, "PERIPHERALS: No active joystick or CEC adapter, {}",
+-                  receiver ? "waiting for wireless input" : "waiting for a device");
++        CLog::Log(LOGINFO, "PERIPHERALS: No joystick or CEC adapter to poll: the event scanner "
++                           "waits until one is connected");
+       m_idle = true;
+-      if (receiver)
+-        m_scanEvent.Wait(std::chrono::milliseconds(WATCHDOG_TIMEOUT_MS));
+-      else
+-        m_scanEvent.Wait();
++      m_scanEvent.Wait();
+       nextScan = std::chrono::steady_clock::now();
+       continue;
+     }
+diff --git a/xbmc/peripherals/events/EventScanner.h b/xbmc/peripherals/events/EventScanner.h
+index 5ef31ac07c83af66dbeb097dfe220f942a34e295..f08cf92b8b35894162089d8e6c5af3301fac6723 100644
+--- a/xbmc/peripherals/events/EventScanner.h
++++ b/xbmc/peripherals/events/EventScanner.h
+@@ -15,7 +15,6 @@
+ #include "threads/Event.h"
+ #include "threads/Thread.h"
+ 
+-#include <atomic>
+ #include <chrono>
+ #include <set>
+ 
+@@ -54,9 +53,6 @@ public:
+    */
+   void Wake();
+ 
+-  //! An inactive wireless receiver only becomes visible after the first input poll.
+-  void WatchReceiver(bool present);
+-
+   // implementation of IEventPollCallback
+   void Activate(CEventPollHandle& handle) override;
+   void Deactivate(CEventPollHandle& handle) override;
+@@ -87,7 +83,6 @@ private:
+   CCriticalSection m_pollMutex; // Prevent two poll handles from polling at once
+ 
+   // Hades: the scanner waits because there is nothing to poll (only its own thread uses this)
+-  std::atomic<bool> m_receiver{false};
+   bool m_idle{false};
+ };
+ } // namespace PERIPHERALS

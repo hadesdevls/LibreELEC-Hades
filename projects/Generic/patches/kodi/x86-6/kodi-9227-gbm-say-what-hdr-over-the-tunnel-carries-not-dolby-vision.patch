@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:48:59 +0000
+Subject: [PATCH] GBM: say what HDR over the tunnel carries, not Dolby Vision
+
+kodi.log warned of every video that goes over the tunnel in 4:2:2 at 12
+bits: "asked for Dolby Vision ... Not what was asked for: HDR10 goes out".
+Native output holds the output then, and that was taken for Dolby Vision.
+The signal asked for is now the one of the HDR metadata: HDR10, HDR10+ or
+HLG.
+
+The line of the display latency names the tunnel too, and the VRR row of
+the player information no longer says that Dolby Vision changes the mode.
+---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 5121bcb9033c9a194eb37ad3b7039688fac9810c..3d4b45e51344ef6dc121f9087e66b55470da1648 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -19299,10 +19299,12 @@ std::string CWinSystemGbmGLESContext::MeasuredName(CMeasuredLatency::Way way)
+ std::string CWinSystemGbmGLESContext::MeasuredWhere(CMeasuredLatency::Way way) const
+ {
+   const auto* mode = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
+-  const char* const how =
+-      way == CMeasuredLatency::Way::WAITING ? "native Dolby Vision presented the way that waits"
+-      : way == CMeasuredLatency::Way::AHEAD ? "native Dolby Vision presented a frame ahead"
+-                                            : "the ordinary output";
++  const char* const what =
++      m_outputHandover.HeldHdr10Tunnel() ? "HDR over the tunnel" : "native Dolby Vision";
++  const std::string how =
++      way == CMeasuredLatency::Way::WAITING ? std::string(what) + " presented the way that waits"
++      : way == CMeasuredLatency::Way::AHEAD ? std::string(what) + " presented a frame ahead"
++                                            : std::string("the ordinary output");
+   if (!mode || !mode->clock || !mode->htotal || !mode->vtotal)
+     return how;
+   return StringUtils::Format(
+@@ -20883,7 +20885,9 @@ OUTPUT_SAID::Said CWinSystemGbmGLESContext::OutputSaid(bool again)
+ std::string CWinSystemGbmGLESContext::AskedSignal()
+ {
+ #ifdef HAVE_DVBRIDGE
+-  if (NativeDVOutputInUse())
++  // (HDR over the tunnel is the HDR10, HDR10+ or HLG that it carries, which its HDR metadata say)
++  if (KODI::WINDOWING::GBM::HDR10_TUNNEL::InfoNativeDolbyVision(NativeDVOutputInUse(),
++                                                                m_outputHandover.HeldHdr10Tunnel()))
+     return "dv";
+ #endif
+   const std::string signal = CHDROutputRead::Label(ReadOutputEotf());
+@@ -21377,8 +21381,11 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+         VRR::RowFacts facts;
+         facts.applied = VrrVideoApplied();
+         facts.multiple = VrrVideoMultiple();
+-        // (the Dolby Vision transport has the output: native output, or HDR10 in its tunnel)
+         facts.nativeDV = NativeDVOutputInUse();
++#ifdef HAVE_DVBRIDGE
++        // (not with HDR over the tunnel, which is no Dolby Vision: the row says what the display offers)
++        facts.nativeDV = facts.nativeDV && !m_outputHandover.HeldHdr10Tunnel();
++#endif
+         facts.enabled = crtc ? crtc->GetPropertyValue("VRR_ENABLED") : std::nullopt;
+         facts.heldOff = value(KODI::WINDOWING::GBM::CHdmiVrrOff::PROPERTY);
+         facts.heldBySetting = !KODI::WINDOWING::GBM::CHdmiVrrOff::Allowed(HdmiVrrAllowedBySetting(),

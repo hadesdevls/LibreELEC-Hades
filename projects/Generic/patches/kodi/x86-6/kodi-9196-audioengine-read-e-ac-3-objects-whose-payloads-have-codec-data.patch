@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:04:02 +0000
+Subject: [PATCH] AudioEngine: read E-AC-3 objects whose payloads have codec
+ data
+
+ETSI TS 103 420 (table 56) has the payloads of Dolby Atmos in E-AC-3 with
+the flag codecdatae set, and 8 reserved bits after it. The reader took a
+container with that flag for one that it did not know: the player
+information showed no objects, and the option that changes the dialogue
+level would not have seen that the track has Atmos metadata, which it must
+leave alone.
+
+The 8 bits are skipped now, as TS 102 366 (H.2.1) says. The comments name
+the clauses of the standard, which was not at hand when this was written.
+---
+ xbmc/cores/AudioEngine/Utils/AudioPresentation.h | 11 +++++------
+ 1 file changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AudioPresentation.h b/xbmc/cores/AudioEngine/Utils/AudioPresentation.h
+index 721a9a12df17d2e624dc17f320088389aa281825..669a87ecc4eb248391b355d1bf74b8a063515e9d 100644
+--- a/xbmc/cores/AudioEngine/Utils/AudioPresentation.h
++++ b/xbmc/cores/AudioEngine/Utils/AudioPresentation.h
+@@ -26,10 +26,9 @@
+ //   Objects: the object audio metadata (OAMD, EMDF payload 11) of ETSI TS 103 420 V1.2.1
+ //   (5.5.2 object_audio_metadata_payload, 5.5.3 program_assignment, 5.6.0.x and 5.6.1.1.4-6 for
+ //   the beds), in its EMDF container (TS 103 420, 8.2: "the last dependent substream" when there
+-//   are dependent substreams). The EMDF container is found by its syncword and read as MediaInfo
+-//   and avdvplus read it (ETSI TS 102 366 Annex H was not read here); only a container whose
+-//   payloads all fit, of version 0, ending with protection data, counts, and only OAMD of
+-//   version 0.
++//   are dependent substreams). The EMDF container is found by its syncword and read as ETSI
++//   TS 102 366 V1.4.1, H.2.1 gives it; only a container whose payloads all fit, of version 0,
++//   ending with protection data, counts, and only OAMD of version 0.
+ // - TrueHD: the 16-channel presentation of the major sync (its presence: substream_info bit 7;
+ //   16ch_channel_count; program_assignment) as MediaInfo and avdvplus read it; the layout of the
+ //   major sync up to the extra channel meaning is the one FFmpeg's encoder writes (mlpenc.c,
+@@ -177,7 +176,7 @@ public:
+     else
+       m_pos += n;
+   }
+-  //! variable_bits(n) of EMDF (as MediaInfo and avdvplus read it); at most 8 extensions
++  //! variable_bits(n) of EMDF (TS 102 366, H.2.1.2.1); at most 8 extensions
+   uint32_t Variable(unsigned int n)
+   {
+     uint32_t value = 0;
+@@ -456,7 +455,7 @@ inline std::optional<Objects> ReadEMDF(const uint8_t* data, size_t bytes, size_t
+     if (c.Flag()) // groupide
+       c.Variable(2);
+     if (c.Flag()) // codecdatae
+-      return {};
++      c.Skip(8); // (reserved; TS 103 420 table 56 has it in the payloads of the objects)
+     if (!c.Flag()) // discard_unknown_payload
+     {
+       bool aligned = false;

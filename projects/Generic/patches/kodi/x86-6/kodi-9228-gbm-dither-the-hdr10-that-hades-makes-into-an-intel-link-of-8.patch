@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:49:43 +0000
+Subject: [PATCH] GBM: dither the HDR10 that Hades makes into an Intel link of
+ 8 bits
+
+Where an Intel link carries HDR at 8 bits, the pipe drops the 2 lower bits
+of Kodi's window. Kodi's own shaders dither what they draw for it. What the
+bridge copies into the window did not: Dolby Vision converted to HDR10,
+HDR10 adapted to the display, HDR mapped to SDR. Nor did the menus in
+HDR10. They went out in bands.
+
+Both take the same dither now. The bridge keeps the picture as values until
+the copy, so it is rounded once. The interface takes it where it covers the
+picture alone; where the video shows through, the picture under it has it.
+
+On four gradients the bands go from 1.72-1.94 codes of 10 bits to 0.09-
+0.16, and those of the menus from 1.70 to 0.04. Any other output gets the
+same bytes as before.
+---
+ .../shaders/GLES/2.0/gles_gui_composite.frag  | 17 ++++++++++++
+ tools/dvbridge/dvbridge_render.c              |  3 ++-
+ .../VideoRenderers/DVBridgeGLES.cpp           | 10 +++++--
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  4 +++
+ .../rendering/gles/GuiCompositeShaderGLES.cpp |  3 +++
+ xbmc/rendering/gles/GuiCompositeShaderGLES.h  | 12 +++++++++
+ xbmc/windowing/gbm/LinkDither.h               |  4 +++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 26 ++++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  2 ++
+ 9 files changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/system/shaders/GLES/2.0/gles_gui_composite.frag b/system/shaders/GLES/2.0/gles_gui_composite.frag
+index 960fa49038dc95abfc330b082313364329ebac1a..54a29021d99ecc0aa674b7d2c2ab25f5ed5add5a 100644
+--- a/system/shaders/GLES/2.0/gles_gui_composite.frag
++++ b/system/shaders/GLES/2.0/gles_gui_composite.frag
+@@ -48,6 +48,11 @@ uniform float u_guiGamma;
+ // the knee to the white, and from the white on to z; the colour differences are kept (the same step on R', G' and
+ // B'), never above z. z <= y: none, the GUI itself (the default)
+ uniform vec3 u_expand;
++// Hades (3.1.1): HDR leaves an Intel pipe at 8 bits, which drops the 2 lower bits of the window (LinkDither.h): x, how
++// many codes of the link the window holds (1023 / 4); y and z, the size of the GUI in pixels. Where the GUI alone is seen,
++// its colour goes into those codes with a dither: the menus in HDR10, which cover the screen, went out in bands. x 0: the
++// window as it is drawn (the default)
++uniform vec3 u_link;
+ #endif
+ 
+ // BT.709 -> BT.2020 color space conversion matrix (applied in linear light)
+@@ -207,6 +212,18 @@ void main()
+   result = result * KODI_LIMITED_SCALE + KODI_LIMITED_BLACK;
+ #endif
+ 
++#if defined(KODI_GUI_EXACT)
++  // (interleaved gradient noise: J. Jimenez, "Next Generation Post Processing in Call of Duty: Advanced Warfare", 2014.
++  // The place of the pixel by v_tex: gl_FragCoord is mediump in this version of the language, too short for 3840.
++  // It stops short of 1, for black to stay black: PQ gives it 7e-7)
++  if (u_link.x > 0.0 && gui.a >= 1.0)
++  {
++    vec2 place = floor(v_tex * u_link.yz);
++    float noise = 0.999 * fract(52.9829189 * fract(dot(place, vec2(0.06711056, 0.00583715))));
++    result = floor(result * u_link.x + noise) / u_link.x;
++  }
++#endif
++
+   // The FBO holds coverage; squaring compensates for PQ/HLG blending and keeps opaque GUI opaque.
+   gl_FragColor = vec4(result, gui.a * gui.a);
+ }
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index d94c57ce5e81265a9a7bd1693b04a2e45f20e428..0dc2d08538fd395f986d0dbf890af27b5f05f154 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -4821,7 +4821,8 @@ void dvbridge_render_set_direct(struct dvbridge_renderer *r, pl_tex target)
+ /* Hades: the texture of a picture kept in that form, or NULL */
+ static pl_fmt form_format(pl_gpu gpu, float levels)
+ {
+-    if (levels == 1023.0f)
++    /* (Hades 3.1.1: or the codes of 8 bits in those of 10, dvbridge_gl_copier_levels()) */
++    if (levels == 1023.0f || levels == 1023.0f / 4.0f)
+         return hdr10_codes_format(gpu);
+     const bool half = levels == 0.0f;
+     const int bits = half ? 16 : 8;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 20ceaf85eed0d49fd2afe9a98648cbcc1d8d2df4..7081de78a759017b8ef967f41e8a94ccfac83385 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -3816,6 +3816,12 @@ void CDVBridgeGLES::LogConversion() const
+               m_convertedAtOnce, m_convertedForRepeat);
+ }
+ 
++void CDVBridgeGLES::SetLinkLevels(float levels)
++{
++  m_linkLevels = levels;
++  dvbridge_gl_copier_levels(m_copier, levels);
++}
++
+ void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits, bool form)
+ {
+   dvbridge_gl_copier_code_bits(m_copier, codeBits);
+@@ -3849,9 +3855,9 @@ void CDVBridgeGLES::SetConversionTarget(unsigned int framebuffer, bool limited,
+     return;
+   }
+   dvbridge_render_hdr10_form(m_renderer, nullptr, false);
+-  // (Hades: as values where the copy sharpens them: rounded once, after it)
++  // (Hades: as values where the copy sharpens them, or dithers them into the bits of the link: rounded once, after it)
+   const int codes =
+-      dvbridge_render_hdr10_store(m_renderer, m_sharpness > 0.0f ? 0 : levels, limited) ? 1 : 0;
++      dvbridge_render_hdr10_store(m_renderer, m_sharpness > 0.0f || m_linkLevels > 0.0f ? 0 : levels, limited) ? 1 : 0;
+   if (codes == m_convertCodes)
+     return;
+   CLog::Log(LOGINFO,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 28c312806d9d31c7e955a18a301728e27b3c4e44..e30a526a05795426537dfd2f10edbab195d02ffe 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -812,6 +812,9 @@ public:
+   //!        drawn into it at once (DVConversionWay.h): not where something reads their values or shows them moved from
+   //!        their place, nor where the bytes would not be the same (DVBRIDGE::DrawnAtOnceExact())
+   void SetConversionTarget(unsigned int framebuffer, bool limited, int codeBits, bool form = false);
++  //! Hades (3.1.1): the pictures that follow go out with fewer bits than the window has (LinkDither.h): dithered into
++  //! this many levels (dvbridge_gl_copier_levels()); 0: those of the window. Before SetConversionTarget()
++  void SetLinkLevels(float levels);
+   //! Hades: a picture given to the renderer, of that serial, whose Dolby Vision metadata refuse to be mapped or are
+   //! not there: the picture before it is shown again in its place, so it is kept (any thread)
+   static void ConversionWillRefuse(unsigned int serial) { m_convertRefused.store(serial, std::memory_order_relaxed); }
+@@ -1133,6 +1136,7 @@ private:
+   static inline std::atomic<unsigned int> m_convertRefused{0};
+   unsigned int m_convertFramebuffer = 0;
+   int m_convertWindowLevels = 0;
++  float m_linkLevels = 0.0f; //!< see SetLinkLevels()
+   bool m_convertAtOnce = false;
+   unsigned int m_convertedAtOnce = 0;
+   unsigned int m_convertedForRepeat = 0;
+diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp b/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
+index 4166a2d56d38b2ec155dbdb9ec3c51386564dc04..503562f9e95a23e935cb3261e6f3ae7dbe5ad82e 100644
+--- a/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
++++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
+@@ -92,6 +92,7 @@ void CGuiCompositeShaderGLES::OnCompiledAndLinked()
+   m_hSdrWide = glGetUniformLocation(ProgramHandle(), "u_sdrWide");
+   m_hGuiGamma = glGetUniformLocation(ProgramHandle(), "u_guiGamma");
+   m_hExpand = glGetUniformLocation(ProgramHandle(), "u_expand");
++  m_hLink = glGetUniformLocation(ProgramHandle(), "u_link");
+   glUseProgram(ProgramHandle());
+   glUniform1i(m_hSamp, 0);
+   glUniform1i(m_hLutDegamma, 1);
+@@ -115,6 +116,8 @@ bool CGuiCompositeShaderGLES::OnEnabled()
+     glUniform1f(m_hGuiGamma, m_gamma);
+   if (m_hExpand >= 0)
+     glUniform3f(m_hExpand, m_expand[0], m_expand[1], m_expand[2]);
++  if (m_hLink >= 0)
++    glUniform3f(m_hLink, m_link[0], m_link[1], m_link[2]);
+ 
+   glActiveTexture(GL_TEXTURE1);
+   glBindTexture(GL_TEXTURE_2D, m_lutDegammaTexId);
+diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.h b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
+index bd0e28163e18a48746008de2525dff936c9f9bc8..bcf45fcc94564c87d7055dca7995b868d52c2099 100644
+--- a/xbmc/rendering/gles/GuiCompositeShaderGLES.h
++++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
+@@ -59,6 +59,15 @@ public:
+   void SetExpansion(unsigned int knee, unsigned int white, unsigned int top);
+   void ClearExpansion() { SetExpansion(0, 0, 0); }
+   bool CanExpand() const { return m_hExpand >= 0; }
++  //! Hades (3.1.1): from the next Enable(), what the GUI covers alone goes into the codes of a link of 8 bits with a
++  //! dither (u_link; KODI::WINDOWING::GBM::LINK_DITHER::Quant()); 0, the default: as it is drawn. width and height:
++  //! of the GUI that is composited, in pixels
++  void SetLinkLevels(float levels, float width = 0.0f, float height = 0.0f)
++  {
++    m_link[0] = levels;
++    m_link[1] = width;
++    m_link[2] = height;
++  }
+ 
+   GLint GetPosLoc() { return m_hPos; }
+   GLint GetTexLoc() { return m_hTex; }
+@@ -107,4 +116,7 @@ private:
+   //! Hades: SetExpansion(), as PQ signals
+   GLint m_hExpand{-1};
+   float m_expand[3]{0.0f, 0.0f, 0.0f};
++  //! Hades: SetLinkLevels()
++  GLint m_hLink{-1};
++  float m_link[3]{0.0f, 0.0f, 0.0f};
+ };
+diff --git a/xbmc/windowing/gbm/LinkDither.h b/xbmc/windowing/gbm/LinkDither.h
+index 746259389a9b7abb59b33d65fa3eb7f1c60c0aa4..8cee09c57a3cdf4c9bf1b75552d7af3f3d75a145 100644
+--- a/xbmc/windowing/gbm/LinkDither.h
++++ b/xbmc/windowing/gbm/LinkDither.h
+@@ -35,6 +35,10 @@ namespace KODI::WINDOWING::GBM::LINK_DITHER
+  * of film, animation and text 0.03 to 0.25 truncated, 0.006 to 0.023 dithered. The pattern of the
+  * pipe's own dither (PIPE_MISC_DITHER_TYPE_SP) is not documented: modelled, it measured no closer.
+  *
++ * Since 3.1.1 the pictures that the bridge converts, adapts or maps, which it copies into the
++ * window itself, are dithered the same way, and so is the interface where it alone is seen
++ * (CWinSystemGbmGLESContext::LinkLevels()).
++ *
+  * Never where the output carries what was drawn bit for bit, nor where the link is not as said:
+  * native Dolby Vision (Standard or Low-Latency: its transport holds the output, or its signalling
+  * is on), HDR over the tunnel, a frame-packed mode (buffers of its own), YCbCr on the link (the
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 3d4b45e51344ef6dc121f9087e66b55470da1648..28b51d4cad2ffe87d5066f7d42d96a3a5f9c9a7d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4773,6 +4773,10 @@ void CWinSystemGbmGLESContext::CompositeGui()
+   // END GUI target projection
+ 
+   m_compositeShader->SetProjection(proj);
++#ifdef HAVE_DVBRIDGE
++  // Hades (3.1.1): dithered into the 8 bits of an Intel link, as the picture under it is
++  m_compositeShader->SetLinkLevels(!dvComposite && !m_compositeShader->IsSdrWide() ? LinkLevels() : 0.0f, w, h);
++#endif
+   m_compositeShader->Enable();
+ 
+   GLint posLoc = m_compositeShader->GetPosLoc();
+@@ -4858,6 +4862,7 @@ void CWinSystemGbmGLESContext::CompositeGui()
+ 
+   m_compositeShader->Disable();
+ #ifdef HAVE_DVBRIDGE
++  m_compositeShader->SetLinkLevels(0.0f);
+   if (dvComposite)
+   {
+     glBindFramebuffer(GL_FRAMEBUFFER, previousFramebuffer);
+@@ -6818,7 +6823,10 @@ void CWinSystemGbmGLESContext::LinkDitherDecide(bool hdrOut)
+   }
+   facts.linkFormat = linkFormat;
+   const LD::Why why = LD::Decide(facts);
+-  m_linkDither = why == LD::Why::USE;
++  // (the menus in HDR10 that are on the screen are drawn again with it, or without it)
++  if (m_linkDither.exchange(why == LD::Why::USE) != (why == LD::Why::USE) && m_guiCompositing)
++    if (auto* gui = CServiceBroker::GetGUI())
++      gui->GetWindowManager().MarkDirty();
+   // a line where it starts, and where it stops
+   const int was = std::exchange(m_linkDitherWhy, static_cast<int>(why));
+   if (was == static_cast<int>(why))
+@@ -6829,6 +6837,19 @@ void CWinSystemGbmGLESContext::LinkDitherDecide(bool hdrOut)
+     CLog::Log(LOGINFO, "HDR output: Kodi no longer dithers HDR into 8 bits: {}", LD::WhyText(why));
+ }
+ 
++float CWinSystemGbmGLESContext::LinkLevels()
++{
++  // As Kodi's shaders do for what they draw (CLinuxRendererGLES::LinkDitherTake()): the pictures that the bridge
++  // converts, adapts or maps to SDR, and the menus in HDR10, went out with the 2 lower bits of the window cut off, in
++  // bands of 8 bits
++  namespace LD = KODI::WINDOWING::GBM::LINK_DITHER;
++  const int bits = GetOutputBitDepth();
++  if (bits != LD::WINDOW_BITS)
++    return 0.0f;
++  const bool drops = GetEotf() == KODI::UTILS::Eotf::TRADITIONAL_SDR ? SdrLinkDropsTo8() : m_linkDither.load();
++  return LD::Renderer(drops, true, bits, false, 0) ? LD::Quant() : 0.0f;
++}
++
+ void CWinSystemGbmGLESContext::ResetOutputDepth()
+ {
+   // NewVideo can run on the player thread. Leave the check and its
+@@ -8007,6 +8028,7 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   const bool upscaling = m_upscaleMethod.load(std::memory_order_relaxed) != 0;
+   // Hades: kept in the form that the copy into the window needs (dvbridge_render_hdr10_store()), or made as its
+   // pixels, or drawn at once into it (DVConversionWay.h): not one whose light is measured
++  m_dvConvertBridge->SetLinkLevels(LinkLevels());
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(), GetOutputCodeBits(),
+                                          ConversionOfWindow(layer, view, shiftX, shiftY) && !DVPlusMeasures());
+   // Hades: ... and so with the sharpening, where the GPU has a timer (m_bridgeExtras)
+@@ -8408,6 +8430,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   BridgeUpscaler();
+   const bool upscaling = m_upscaleMethod.load(std::memory_order_relaxed) != 0;
+   // (Hades: at once into the window where it can be, as RenderDVConversion())
++  m_dvConvertBridge->SetLinkLevels(LinkLevels());
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(), GetOutputCodeBits(),
+                                          ConversionOfWindow(layer, view, shiftX, shiftY));
+   // Hades (3.1.1): at the level that its own step-down finds, by the rule of a reconstructed
+@@ -8867,6 +8890,7 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+                                        ? KODI::PICTURE_EXTRAS::Primaries::BT2020
+                                        : KODI::PICTURE_EXTRAS::Primaries::BT709,
+                                    true);
++  m_dvConvertBridge->SetLinkLevels(sdrAsHdr10 ? 0.0f : LinkLevels());
+   m_dvConvertBridge->SetConversionTarget(into, limited, sdrAsHdr10 ? 10 : GetOutputCodeBits());
+   if (!BridgeUpscaler())
+     return -1;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 8497757cc788edfe1342abc78b856d79b221cc36..e66bd2d6206b5676ff826a82c60cd45e176b53c1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -2159,6 +2159,8 @@ private:
+   //! each frame on the thread that presents; hdrOut: PQ or HLG leaves on the ordinary output
+   void LinkDitherDecide(bool hdrOut);
+   std::atomic<bool> m_linkDither{false};
++  //! Hades (3.1.1): ... and the levels that the bridge dithers its pictures into for it; 0: none
++  float LinkLevels();
+   //! ... and the answer last said in the log (a LINK_DITHER::Why; -1: none yet)
+   int m_linkDitherWhy = -1;
+   //! Hades: one more transport frame, black, that marks the end of the signal (video/dveos;

@@ -1,0 +1,1677 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:39:42 +0000
+Subject: [PATCH] PCM sample rates that a receiver plays and does not list, per
+ output
+
+A receiver lists the sample rates of PCM that it takes, and sometimes the
+list is short: after a start of the TV, or behind a converter, one that
+plays 88.2 and 176.4 kHz says 48 and 192 alone. Kodi believes the list
+and converts the music, although the receiver would play it as it is.
+
+Add "Force PCM sample rates on this output" (Settings > System > Audio,
+Expert, off by default), beside the one for the channels. Turning it on
+plays a soft hiss at each rate that is not in the list, one at a time,
+and asks whether it is heard. Only the rates that were heard are added,
+for that output alone and with the channels they were heard in, and the
+music at them goes out as it is from then on. Passthrough is not touched.
+
+Nothing can leave it without sound: a rate that the card does not open is
+not asked about, no answer counts as a no, and the list of the receiver
+comes back when the setting is turned off. While a rate is being tried
+the rest stays as it was, and the sound goes back to where it was at the
+end, whatever the end is. A rate that the card refuses later is tried
+once and the sound goes out as the list says. A receiver that lists them
+by then is believed, and nothing is added to what it says.
+
+The driver has to let such a rate through: on HDA it is the control
+"Playback Rate Beyond ELD" of each output (linux-9918), which only Hades
+turns on, and only while the output is open at one of those rates.
+
+Asked for by codyrocco (issue #84).
+---
+ .../resources/strings.po                      |  42 +++
+ .../resource.language.es_es/strings.po        |  28 ++
+ system/settings/settings.xml                  |  20 ++
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   1 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 132 +++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  11 +
+ .../Engines/ActiveAE/ActiveAEBeyondEld.h      |  47 ++-
+ .../Engines/ActiveAE/ActiveAESettings.cpp     |   1 +
+ xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp   | 188 +++++++----
+ .../AudioEngine/Utils/AEChannelsBeyondEld.h   |  11 +-
+ .../AudioEngine/Utils/AERatesBeyondEld.h      | 243 +++++++++++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../Utils/test/TestAERatesBeyondEld.cpp       | 200 ++++++++++++
+ xbmc/settings/CMakeLists.txt                  |   2 +
+ xbmc/settings/DisplaySettings.cpp             |   3 +
+ xbmc/settings/HadesRates.cpp                  | 294 ++++++++++++++++++
+ xbmc/settings/HadesRates.h                    |  26 ++
+ xbmc/settings/Settings.cpp                    |   4 +
+ xbmc/settings/Settings.h                      |   5 +
+ 19 files changed, 1183 insertions(+), 76 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AERatesBeyondEld.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAERatesBeyondEld.cpp
+ create mode 100644 xbmc/settings/HadesRates.cpp
+ create mode 100644 xbmc/settings/HadesRates.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 75c158ad2e450bf8fddf5e2bb89d963ee51618f1..ea2020e032c450f5c50ad8a7d122e3ba0fcf5bc9 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32283,6 +32283,48 @@ msgctxt "#66186"
+ msgid "The sound moves around you with the highlighted one. Press OK on the one you want to keep."
+ msgstr ""
+ 
++#. Hades (3.1.1): the label of audiooutput.hadesbeyondrates, and the title of its test
++#: xbmc/settings/HadesRates.cpp, system/settings/settings.xml
++msgctxt "#66187"
++msgid "Force PCM sample rates on this output"
++msgstr ""
++
++#. Hades (3.1.1): the help of audiooutput.hadesbeyondrates
++#: system/settings/settings.xml
++msgctxt "#66188"
++msgid "Off (the default): sound that Hades decodes is sent at the sample rates that the display lists, and sound at any other rate is converted to the nearest one. On: also at the rates that you have heard on this output. It is for an AV receiver that plays more than it lists, such as 88.2 and 176.4 kHz. When you turn it on, Hades plays a soft hiss at each rate that is missing and asks whether you hear it. Only the rates that you hear are used, and a question with no answer in 30 seconds counts as no. It does not apply to another output, nor to another display on this one: turn it off and on again there. Passthrough, channels and bits do not change."
++msgstr ""
++
++#. Hades (3.1.1): before the test; {0:s}: the display or receiver of the audio output
++#: xbmc/settings/HadesRates.cpp
++msgctxt "#66189"
++msgid "Hades will play a soft hiss on {0:s} at each sample rate that it does not list, and ask whether you hear it. Set a normal volume first. Each one may take a few seconds to start, and a receiver may click when the rate changes. Start?"
++msgstr ""
++
++#. Hades (3.1.1): during the test; {0:s}: 176.4 kHz; {1:s}: the channels, as 2.0 or 7.1
++#: xbmc/settings/HadesRates.cpp
++msgctxt "#66190"
++msgid "Do you hear the hiss at {0:s} ({1:s})? It goes from the left speaker to the right one and back. With no answer in 30 seconds, this rate is not used."
++msgstr ""
++
++#. Hades (3.1.1): there is nothing to test
++#: xbmc/settings/HadesRates.cpp
++msgctxt "#66191"
++msgid "There is nothing to add on this audio output: its display already lists all the sample rates up to 192 kHz, or does not say which ones it takes."
++msgstr ""
++
++#. Hades (3.1.1): at the end of the test
++#: xbmc/settings/HadesRates.cpp
++msgctxt "#66192"
++msgid "No sample rate was added. The sound stays as it was."
++msgstr ""
++
++#. Hades (3.1.1): at the end of the test; {0:s}: 88.2 kHz, 176.4 kHz
++#: xbmc/settings/HadesRates.cpp
++msgctxt "#66193"
++msgid "Sound at these sample rates now goes out as it is: {0:s}."
++msgstr ""
++
+ #. Hades: the label of videoscreen.hadessdrashdr10 (category HDR): an SDR video sent to the TV in HDR10; off by default
+ #: system/settings/settings.xml
+ msgctxt "#66230"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 2b8c71c0df4c453ff5ff9d2d8ff14f4258b226a9..2009c821319e1d236c64bface2a36645b7236b92 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -1046,6 +1046,34 @@ msgctxt "#66186"
+ msgid "The sound moves around you with the highlighted one. Press OK on the one you want to keep."
+ msgstr "El sonido gira a tu alrededor con el que está resaltado. Pulsa OK en el que quieras conservar."
+ 
++msgctxt "#66187"
++msgid "Force PCM sample rates on this output"
++msgstr "Forzar frecuencias de muestreo PCM en esta salida"
++
++msgctxt "#66188"
++msgid "Off (the default): sound that Hades decodes is sent at the sample rates that the display lists, and sound at any other rate is converted to the nearest one. On: also at the rates that you have heard on this output. It is for an AV receiver that plays more than it lists, such as 88.2 and 176.4 kHz. When you turn it on, Hades plays a soft hiss at each rate that is missing and asks whether you hear it. Only the rates that you hear are used, and a question with no answer in 30 seconds counts as no. It does not apply to another output, nor to another display on this one: turn it off and on again there. Passthrough, channels and bits do not change."
++msgstr "Desactivado (predeterminado): el sonido que Hades decodifica se envía a las frecuencias de muestreo que la pantalla declara, y el que tiene otra se convierte a la más cercana. Activado: también a las frecuencias que hayas oído en esta salida. Es para un receptor AV que reproduce más de lo que declara, como 88,2 y 176,4 kHz. Al activarlo, Hades reproduce un siseo suave a cada frecuencia que falta y pregunta si lo oyes. Solo se usan las que oigas, y una pregunta sin respuesta en 30 segundos cuenta como un no. No se aplica a otra salida ni a otra pantalla en esta: desactívalo y vuelve a activarlo allí. El passthrough, los canales y los bits no cambian."
++
++msgctxt "#66189"
++msgid "Hades will play a soft hiss on {0:s} at each sample rate that it does not list, and ask whether you hear it. Set a normal volume first. Each one may take a few seconds to start, and a receiver may click when the rate changes. Start?"
++msgstr "Hades reproducirá un siseo suave en {0:s} a cada frecuencia de muestreo que no declara, y te preguntará si lo oyes. Antes, pon un volumen normal. Cada uno puede tardar unos segundos en empezar, y un receptor puede hacer un chasquido al cambiar de frecuencia. ¿Empezamos?"
++
++msgctxt "#66190"
++msgid "Do you hear the hiss at {0:s} ({1:s})? It goes from the left speaker to the right one and back. With no answer in 30 seconds, this rate is not used."
++msgstr "¿Oyes el siseo a {0:s} ({1:s})? Va del altavoz izquierdo al derecho y vuelve. Sin respuesta en 30 segundos, esta frecuencia no se usa."
++
++msgctxt "#66191"
++msgid "There is nothing to add on this audio output: its display already lists all the sample rates up to 192 kHz, or does not say which ones it takes."
++msgstr "No hay nada que añadir en esta salida de audio: su pantalla ya declara todas las frecuencias de muestreo hasta 192 kHz, o no dice cuáles admite."
++
++msgctxt "#66192"
++msgid "No sample rate was added. The sound stays as it was."
++msgstr "No se ha añadido ninguna frecuencia de muestreo. El sonido queda como estaba."
++
++msgctxt "#66193"
++msgid "Sound at these sample rates now goes out as it is: {0:s}."
++msgstr "El sonido a estas frecuencias de muestreo sale ahora tal cual: {0:s}."
++
+ msgctxt "#66230"
+ msgid "SDR videos in HDR10 (not the most faithful)"
+ msgstr "Vídeos SDR en HDR10 (no es lo más fiel)"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 45dffedea77cce8f9c4ea5ccc2a1f857cd7212b9..9dc631a1995f7c6138f2e72e307424dd60f053b9 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -8402,6 +8402,26 @@
+           </constraints>
+           <control type="edit" format="string" />
+         </setting>
++        <!-- Hades: sample rates of PCM that the output in use plays and its display does not list, each one heard
++             first (settings/HadesRates.h, CActiveAE::RatesBeyondDisplay(); issue #84) -->
++        <setting id="audiooutput.hadesbeyondrates" type="boolean" label="66187" help="66188">
++          <level>3</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="visible" on="property" name="aesettingvisible" setting="audiooutput.audiodevice">audiooutput.channels</dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
++        <!-- Hades: the rates and the output that it is kept for (ActiveAE::INTERNAL::RatesBeyondOutput) -->
++        <setting id="audiooutput.hadesbeyondratesoutput" type="string">
++          <visible>false</visible>
++          <level>4</level>
++          <default></default>
++          <constraints>
++            <allowempty>true</allowempty>
++          </constraints>
++          <control type="edit" format="string" />
++        </setting>
+         <!-- Hades: the sound delayed by the video latency that the display declares, where it plays
+              on another output (KODI::UTILS::ChooseLipSync(), CRenderManager::LipSyncMs()) -->
+         <setting id="audiooutput.hadeslipsync" type="boolean" label="63200" help="63201">
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index e6e976ac0959a351ab1064c432ce4458817645b0..de7c5957e45fbd038f5990a46907c0aed47b6948 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -90,6 +90,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEPcmControl.h
+             Utils/AEPcmFile.h
+             Utils/AEPcmStore.h
++            Utils/AERatesBeyondEld.h
+             Utils/AEPeqControl.h
+             Utils/AEPeqDesign.h
+             Utils/AEPeqImport.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 0a84a98d369f81ffd38120d9f2cee1ee590ec61a..616ab21edad169e2ebf49685992b4c6259b728dd 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -4055,7 +4055,10 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+ 
+     // Use one LPCM profile for the resolved layout. Mono is sent as stereo.
+     const unsigned int channels = std::max(2u, format.m_channelLayout.Count());
+-    const auto pcm = settings.pcmProfiles.ForChannels(channels, settings.pcmOutput);
++    // (and the rates that the user heard there beside those that its display lists)
++    const auto pcm =
++        WithRatesBeyond(settings.pcmProfiles.ForChannels(channels, settings.pcmOutput),
++                        settings.ratesBeyond, channels);
+     // Select a divisor only within the profile already chosen for the mix.
+     // Fixed, S/PDIF, missing profiles and unrecognized sources keep their policy.
+     unsigned int divided = 0;
+@@ -6863,6 +6866,9 @@ void CActiveAE::LoadSettings()
+   m_settings.config = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG);
+   m_settings.samplerate = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE);
+   m_settings.pcmDivide = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_HADESPCMDIVIDE);
++  // Hades: a sample rate that is being tried goes out as it is (settings/HadesRates.h)
++  if (AE::PCM::CRatesBeyondEld::Tried())
++    m_settings.config = AE_CONFIG_MATCH;
+ 
+   m_settings.normalizelevels = !settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME);
+   m_settings.guisoundmode = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_GUISOUNDMODE);
+@@ -6983,6 +6989,12 @@ void CActiveAE::LoadForOutput()
+     }
+   }
+   m_settings.dolbyForDisplay = DolbyForDisplay();
++  // (a rate is tried on the output itself, and not in the headphones that are plugged in it)
++  if (AE::PCM::CRatesBeyondEld::Tried())
++  {
++    m_settings.headphoneDevice.clear();
++    m_settings.stereoupmix = false;
++  }
+ }
+ 
+ // Hades: the outputs whose sound the engine uses, for the windowing system, which keeps on the
+@@ -7387,6 +7399,22 @@ void CActiveAE::LimitChannelsToDisplay()
+   if (beyond)
+     AE::PCM::CChannelsBeyondEld::Set(
+         dev.name, AE::PCM::BeyondEldValue(AE::PCM::ChannelsOfLayout(m_settings.channels)));
++  m_settings.ratesBeyond = RatesBeyondDisplay();
++  TellRatesBeyond();
++}
++
++std::pair<std::string, KODI::UTILS::DisplayIdentity> CActiveAE::OutputAndDisplay() const
++{
++  const AESinkDevice dev = CAESinkFactory::ParseDevice(m_settings.device);
++  const std::string key = dev.driver + ':' + dev.name;
++  KODI::UTILS::DisplayIdentity now;
++  for (const auto& [listed, info] : m_sink.ListedOutputs())
++  {
++    if (listed == key && info.m_display == CAEDeviceInfo::Display::PRESENT)
++      now = info.m_displayIdentity;
++  }
++  now.output.clear();
++  return {key, now};
+ }
+ 
+ // Hades: "Multichannel PCM whatever the display declares" (audiooutput.hadesbeyondeld, System >
+@@ -7405,15 +7433,7 @@ bool CActiveAE::ChannelsBeyondDisplay()
+   if (!settings)
+     return false;
+ 
+-  const AESinkDevice dev = CAESinkFactory::ParseDevice(m_settings.device);
+-  const std::string key = dev.driver + ':' + dev.name;
+-  KODI::UTILS::DisplayIdentity now;
+-  for (const auto& [listed, info] : m_sink.ListedOutputs())
+-  {
+-    if (listed == key && info.m_display == CAEDeviceInfo::Display::PRESENT)
+-      now = info.m_displayIdentity;
+-  }
+-  now.output.clear();
++  const auto [key, now] = OutputAndDisplay();
+ 
+   const std::string text = settings->GetString(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDELDOUTPUT);
+   INTERNAL::BeyondEldWhy why = INTERNAL::BeyondEldWhy::OFF;
+@@ -7486,6 +7506,98 @@ bool CActiveAE::ChannelsBeyondDisplay()
+   return why == INTERNAL::BeyondEldWhy::APPLIES;
+ }
+ 
++// Hades: "Force PCM sample rates on this output" (audiooutput.hadesbeyondrates, System > Audio,
++// expert level, off by default; issue #84: a receiver that at times lists neither 88.2 nor
++// 176.4 kHz, and plays both). The setting is turned on by a test that plays each rate that is
++// missing and asks (settings/HadesRates.h): what was heard is kept with the audio output in use and
++// its display (audiooutput.hadesbeyondratesoutput) and applies only there. While a rate is being
++// tried, it is that one. Turned off, what is kept is forgotten.
++AE::PCM::RatesBeyond CActiveAE::RatesBeyondDisplay()
++{
++  using INTERNAL::BeyondEldWhy;
++  if (const unsigned int tried = AE::PCM::RateBit(AE::PCM::CRatesBeyondEld::Tried()))
++    return {tried, tried};
++
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings)
++    return {};
++  const std::string text =
++      settings->GetString(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATESOUTPUT);
++  if (!settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATES))
++  {
++    if (!text.empty())
++    {
++      settings->SetString(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATESOUTPUT, "");
++      settings->Save();
++    }
++    m_beyondRatesTold.clear();
++    return {};
++  }
++
++  const auto [key, now] = OutputAndDisplay();
++  const auto kept = INTERNAL::ParseRatesBeyond(text);
++  const BeyondEldWhy why =
++      kept ? INTERNAL::BeyondEldApplies(kept->output, key, now) : BeyondEldWhy::NO_OUTPUT;
++  const bool applies = why == BeyondEldWhy::APPLIES;
++  const std::string told =
++      key + '|' + std::to_string(static_cast<int>(why)) + '|' + text + '|' + now.Describe();
++  if (told != m_beyondRatesTold)
++  {
++    m_beyondRatesTold = told;
++    const auto names = [](unsigned int mask)
++    {
++      std::string list;
++      for (const unsigned int rate : AE::PCM::RATES_TO_HEAR)
++      {
++        if (mask & AE::PCM::RateBit(rate))
++          list += (list.empty() ? "" : ", ") + std::to_string(rate);
++      }
++      return list.empty() ? std::string("none") : list;
++    };
++    if (kept)
++      CLog::Log(LOGINFO,
++                "ActiveAE - \"Force PCM sample rates on this output\" {} '{}' ({}): heard on '{}' "
++                "({}), in stereo {} Hz, in more channels {} Hz",
++                applies ? "applies to" : "does not apply to", key, now.Describe(),
++                kept->output.device, kept->output.identity.Describe(),
++                names(kept->rates.ForChannels(2)), names(kept->rates.surround));
++    else
++      CLog::Log(LOGWARNING, "ActiveAE - \"Force PCM sample rates on this output\" is on, and no "
++                            "rate is kept with it: turn it off and on again to test them");
++  }
++  return applies ? kept->rates : AE::PCM::RatesBeyond{};
++}
++
++// Hades: what the sink has to know to open the output at one of those rates, and what there is to
++// try on it
++void CActiveAE::TellRatesBeyond()
++{
++  const AESinkDevice dev = CAESinkFactory::ParseDevice(m_settings.device);
++  AE::PCM::CRatesBeyondEld::Set(
++      dev.name, {m_settings.ratesBeyond, m_settings.pcmProfiles, m_settings.pcmOutput});
++  // (not while one is tried: the test knows its output by what was said before)
++  if (AE::PCM::CRatesBeyondEld::Tried())
++    return;
++
++  AE::PCM::OutputToHear toHear;
++  const AEDeviceType type = m_sink.GetDeviceType(m_settings.device);
++  if (type == AE_DEVTYPE_HDMI || type == AE_DEVTYPE_DP)
++  {
++    const auto [key, now] = OutputAndDisplay();
++    // (as its display lists them, with "Limit PCM to what the display declares" off too)
++    const auto audio = DisplayAudioOf(m_settings.device);
++    AE::PCM::PcmOutput all{audio.pcmRates, AE::PCM::PcmIn16Bits(audio.pcmBits)};
++    const unsigned int channels = AE::PCM::ChannelsOfLayout(m_settings.channels);
++    toHear.keptAs = INTERNAL::BeyondEldText({key, now});
++    toHear.name = PlaceOfOutput(key).name;
++    toHear.listedStereo = audio.pcmProfiles.ForChannels(2, all).rates;
++    toHear.listedSurround = audio.pcmProfiles.ForChannels(channels, all).rates;
++    toHear.layout = m_settings.channels;
++  }
++  AE::PCM::CRatesBeyondEld::SetToHear(toHear);
++}
++
+ // Hades: PCM goes out in 16 bits to a display that declares PCM of fewer than 24 bits
+ // (AE::PCM::PcmIn16Bits(): a TV that declares 16 and 20 bits stayed silent with the 32-bit format,
+ // in which the HDA HDMI codec sends it 20). A display that declares 20 bits gets 16, the most that
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 6d38598926cc200baf6a36cb7e8b063ac4466e0f..7376f95b1a4d0da0fb6d4dc1d7c5226c4028eb73 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -18,6 +18,7 @@
+ #include "cores/AudioEngine/Utils/AEBackCentre.h"
+ #include "cores/AudioEngine/Utils/AEFloor.h"
+ #include "cores/AudioEngine/Utils/AEPcmChain.h"
++#include "cores/AudioEngine/Utils/AERatesBeyondEld.h"
+ #include "cores/AudioEngine/Utils/AESoundMeter.h"
+ #include "guilib/DispResource.h"
+ #include "threads/SystemClock.h"
+@@ -92,6 +93,8 @@ struct AudioSettings
+   //! The aggregate limits also cover devices without individual LPCM descriptors.
+   AE::PCM::PcmOutput pcmOutput{};
+   AE::PCM::PcmProfiles pcmProfiles{};
++  //! Hades: the rates beside those of the display (CActiveAE::RatesBeyondDisplay())
++  AE::PCM::RatesBeyond ratesBeyond{};
+   int pcmDivide{0};
+   //! The PCM device of the optional headphone mode while it is the one in use, otherwise empty
+   std::string headphoneDevice;
+@@ -578,6 +581,12 @@ protected:
+   //! Hades: whether "Multichannel PCM whatever the display declares" applies to the audio output in
+   //! use (see the definition)
+   bool ChannelsBeyondDisplay();
++  //! Hades: the sample rates of PCM that the user heard on the audio output in use beside those that
++  //! its display lists, and the same told to the sink and to the test of them (see the definitions)
++  AE::PCM::RatesBeyond RatesBeyondDisplay();
++  void TellRatesBeyond();
++  //! Hades: the audio output in use, as "driver:name", and the display that it has now
++  std::pair<std::string, KODI::UTILS::DisplayIdentity> OutputAndDisplay() const;
+   void LimitBitsToDisplay(unsigned int bits, bool kept);
+   //! Hades: what the display of the passthrough device in use says of DTS, for DisplayRefuses()
+   void TakeDtsOfDisplay();
+@@ -782,6 +791,8 @@ protected:
+   std::string m_channelsLimitTold;
+   //! What ChannelsBeyondDisplay() last logged, empty while the setting is off
+   std::string m_beyondEldTold;
++  //! What RatesBeyondDisplay() last logged, empty while the setting is off
++  std::string m_beyondRatesTold;
+   //! What LimitBitsToDisplay() last logged (device and bits), empty when it did not limit anything
+   std::string m_bitsLimitTold;
+   //! What ApplySettingsToFormat() last logged of a rate of PCM that the display does not take
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h
+index 979160f63fa46216db91773cc5032b9ca7eb9aa5..527a3c12e9f507c742c0b5a09a25bab70de7bbe7 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h
+@@ -9,8 +9,10 @@
+ #pragma once
+ 
+ #include "ActiveAEFollowDisplay.h"
++#include "cores/AudioEngine/Utils/AERatesBeyondEld.h"
+ #include "utils/DisplayIdentity.h"
+ 
++#include <charconv>
+ #include <optional>
+ #include <string>
+ 
+@@ -20,7 +22,9 @@
+  * for: the audio output in use when it was turned on, and the display that output had then
+  * (audiooutput.hadesbeyondeldoutput, hidden). It is for that output alone: another output, or the
+  * same output with another display, keeps the limits of its display, so that a TV plugged in later
+- * is not sent channels it may not take.
++ * is not sent channels it may not take. "Force PCM sample rates on this output"
++ * (audiooutput.hadesbeyondrates, AERatesBeyondEld.h) is kept the same way, with the rates that
++ * were heard there (audiooutput.hadesbeyondratesoutput, hidden).
+  */
+ namespace ActiveAE::INTERNAL
+ {
+@@ -57,6 +61,47 @@ inline std::optional<BeyondEldOutput> ParseBeyondEld(const std::string& text)
+   return BeyondEldOutput{remembered->device, remembered->identity};
+ }
+ 
++//! The sample rates that the user heard on an output
++struct RatesBeyondOutput
++{
++  AE::PCM::RatesBeyond rates;
++  BeyondEldOutput output;
++};
++
++//! The text kept in the setting: the rates heard in stereo and in all the channels, as two digits
++//! of base 16 each, and the output (BeyondEldText())
++inline std::string RatesBeyondText(const AE::PCM::RatesBeyond& rates, const std::string& output)
++{
++  static constexpr char HEX[] = "0123456789abcdef";
++  std::string text;
++  for (const unsigned int mask : {rates.stereo, rates.surround})
++  {
++    text += HEX[(mask >> 4) & 0xF];
++    text += HEX[mask & 0xF];
++  }
++  return text + ' ' + output;
++}
++
++//! The rates and the output from their text; none for a text that is not of that form, or that has
++//! a rate that is never asked about
++inline std::optional<RatesBeyondOutput> ParseRatesBeyond(const std::string& text)
++{
++  if (text.size() < 6 || text[4] != ' ')
++    return std::nullopt;
++  unsigned int masks[2]{};
++  for (size_t i = 0; i < 2; ++i)
++  {
++    const char* from = text.data() + 2 * i;
++    const auto [end, error] = std::from_chars(from, from + 2, masks[i], 16);
++    if (error != std::errc{} || end != from + 2 || (masks[i] & ~AE::PCM::RatesToHear()))
++      return std::nullopt;
++  }
++  const std::optional<BeyondEldOutput> output = ParseBeyondEld(text.substr(5));
++  if (!output || !(masks[0] | masks[1]))
++    return std::nullopt;
++  return RatesBeyondOutput{{masks[0], masks[1]}, *output};
++}
++
+ //! Why the setting does or does not apply to the output in use (for the log)
+ enum class BeyondEldWhy
+ {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+index 6df059b2197c5a8feabf88a9069d2a2d4ec490ad..94e8bc0e213e55ebccb572c0a959ca2fe62bf8e6 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+@@ -86,6 +86,7 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
+              CSettings::SETTING_AUDIOOUTPUT_HADESPCMLIMIT,
+              CSettings::SETTING_AUDIOOUTPUT_HADESPCMDIVIDE,
+              CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDELD,
++             CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATES,
+              CSettings::SETTING_AUDIOOUTPUT_HADESSURROUNDTODOLBY,
+              CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL,
+              CSettings::SETTING_AUDIOOUTPUT_HADESLIGHTFORSOUND,
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index c08c299ec784bc0959513c1ed9fdc3e048c5b400..4313d7eac4b4561eccade5942943d56f3a0cdd46 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -16,6 +16,7 @@
+ #endif
+ #include "cores/AudioEngine/Utils/AECardPlace.h"
+ #include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
++#include "cores/AudioEngine/Utils/AERatesBeyondEld.h"
+ #include "cores/AudioEngine/Utils/AEELDParser.h"
+ #include "cores/AudioEngine/Utils/AEPackIEC61937.h"
+ #include "cores/AudioEngine/Utils/AEPcmChannels.h"
+@@ -128,13 +129,16 @@ void AskDisplayPcm(int cardNr, int device, CAEDeviceInfo& info, snd_config_t* co
+ }
+ 
+ /*!
+- * rief Hades: reads or writes the "Playback Channels Beyond ELD" control of a PCM device of the
+- *        HDA HDMI codec (AE::PCM::BEYOND_ELD_CONTROL, linux-9871)
++ * \brief Hades: reads or writes the "Playback Channels Beyond ELD" or "Playback Rate Beyond ELD"
++ *        control of a PCM device of the HDA HDMI codec (AE::PCM::BEYOND_ELD_CONTROL, linux-9871, and
++ *        AE::PCM::BEYOND_ELD_RATE_CONTROL, linux-9918)
++ * \param name which of the two
+  * \param write the value to write; nullptr to read it into value
+- * eturn false when the card has no such control for that device, or it could not be read or
++ * \return false when the card has no such control for that device, or it could not be read or
+  *         written
+  */
+-bool BeyondEldControl(int cardNr, int device, unsigned int& value, const unsigned int* write)
++bool BeyondEldControl(
++    const char* name, int cardNr, int device, unsigned int& value, const unsigned int* write)
+ {
+   snd_ctl_t* ctl = nullptr;
+   const std::string hw = "hw:" + std::to_string(cardNr);
+@@ -144,7 +148,7 @@ bool BeyondEldControl(int cardNr, int device, unsigned int& value, const unsigne
+   snd_ctl_elem_value_alloca(&control);
+   memset(control, 0, snd_ctl_elem_value_sizeof());
+   snd_ctl_elem_value_set_interface(control, SND_CTL_ELEM_IFACE_PCM);
+-  snd_ctl_elem_value_set_name(control, AE::PCM::BEYOND_ELD_CONTROL);
++  snd_ctl_elem_value_set_name(control, name);
+   snd_ctl_elem_value_set_device(control, device);
+   bool done;
+   if (write)
+@@ -161,6 +165,16 @@ bool BeyondEldControl(int cardNr, int device, unsigned int& value, const unsigne
+   snd_ctl_close(ctl);
+   return done;
+ }
++
++//! Hades: whether an output that is open takes a sample rate
++bool TakesRate(snd_pcm_t* pcm, unsigned int rate)
++{
++  snd_pcm_hw_params_t* params;
++  snd_pcm_hw_params_alloca(&params);
++  memset(params, 0, snd_pcm_hw_params_sizeof());
++  return snd_pcm_hw_params_any(pcm, params) >= 0 &&
++         snd_pcm_hw_params_test_rate(pcm, params, rate, 0) == 0;
++}
+ } // unnamed namespace
+ 
+ #define ALSA_OPTIONS (SND_PCM_NO_AUTO_FORMAT | SND_PCM_NO_AUTO_CHANNELS | SND_PCM_NO_AUTO_RESAMPLE)
+@@ -695,81 +709,128 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
+     return false;
+   }
+ 
+-  // Hades: "Multichannel PCM whatever the display declares" (AEChannelsBeyondEld.h): the kernel of
+-  // LibreELEC Hades reads the channels it may open an HDMI output for beyond its display when the
+-  // output is opened. Kodi writes them just before (opening the output again where the control held
+-  // another value at this first open), and 0 back once it is open; 0, the value that changes
+-  // nothing, is written back too where it held something else (Kodi stopped in between).
++  // Hades: "Multichannel PCM whatever the display declares" (AEChannelsBeyondEld.h) and "Force PCM
++  // sample rates on this output" (AERatesBeyondEld.h): the kernel of LibreELEC Hades reads the
++  // channels and the sample rate it may open an HDMI output for beyond its display when the output
++  // is opened. Kodi writes them just before (opening the output again where a control held another
++  // value at this first open), and 0 back once it is open; 0, the value that changes nothing, is
++  // written back too where one held something else (Kodi stopped in between).
+   int beyondCard = -1;
+   int beyondDevice = -1;
+-  AE::PCM::BeyondEldSteps beyond;
++  const AE::PCM::RateForOpen rate =
++      m_passthrough ? AE::PCM::RateForOpen{false, format.m_sampleRate}
++                    : AE::PCM::CRatesBeyondEld::For(m_initDevice, format.m_sampleRate,
++                                                    inconfig.channels);
++  struct Beyond
++  {
++    const char* control;
++    const char* what;
++    //! of the control; 0, nothing
++    unsigned int asked;
++    //! the output that is open does it by itself: it needs nothing (if the control held nothing)
++    bool offered;
++    AE::PCM::BeyondEldSteps steps{};
++  };
++  Beyond beyond[] = {
++      {AE::PCM::BEYOND_ELD_CONTROL, "PCM in more channels than the display declares",
++       m_passthrough ? 0
++                     : AE::PCM::BeyondEldValue(AE::PCM::CChannelsBeyondEld::Get(m_initDevice)),
++       false},
++      {AE::PCM::BEYOND_ELD_RATE_CONTROL, "PCM at a sample rate that the display does not list",
++       rate.beyond ? format.m_sampleRate : 0,
++       rate.beyond && TakesRate(m_pcm, format.m_sampleRate)}};
++  // (the controls back to 0 once the output is open, or did not open)
++  const auto beyondBack = [&]
++  {
++    for (Beyond& one : beyond)
++    {
++      if (!one.steps.writeAfter)
++        continue;
++      unsigned int unused = 0;
++      const unsigned int zero = 0;
++      if (!BeyondEldControl(one.control, beyondCard, beyondDevice, unused, &zero))
++        CLog::Log(LOGWARNING,
++                  "CAESinkALSA::Initialize - \"{}\" of card {}, device {}, could not be set back "
++                  "to 0",
++                  one.control, beyondCard, beyondDevice);
++      one.steps.writeAfter = false;
++    }
++  };
++  const auto openAgain = [&]
++  {
++    snd_pcm_close(m_pcm);
++    m_pcm = nullptr;
++    if (OpenPCMDevice(device, AESParams, inconfig.channels, &m_pcm, config.get()))
++      return true;
++    CLog::Log(LOGERROR, "CAESinkALSA::Initialize - failed to initialize device \"{}\"", device);
++    beyondBack();
++    return false;
++  };
+   {
+     snd_pcm_info_t* pcminfo;
+     snd_pcm_info_alloca(&pcminfo);
+     memset(pcminfo, 0, snd_pcm_info_sizeof());
+-    unsigned int held = 0;
+-    const unsigned int asked = m_passthrough ? 0 : AE::PCM::CChannelsBeyondEld::Get(m_initDevice);
+     if (snd_pcm_info(m_pcm, pcminfo) == 0)
+     {
+       beyondCard = snd_pcm_info_get_card(pcminfo);
+       beyondDevice = snd_pcm_info_get_device(pcminfo);
+     }
+-    const bool there = beyondCard >= 0 && beyondDevice >= 0 &&
+-                       BeyondEldControl(beyondCard, beyondDevice, held, nullptr);
+-    beyond = AE::PCM::StepsForOpen(there, held, asked);
+-    if (asked > 0 && !there)
+-      CLog::Log(LOGINFO,
+-                "CAESinkALSA::Initialize - \"{}\" has no \"{}\" control (card {}, device {}): "
+-                "the kernel opens it for no more channels than its display declares",
+-                device, AE::PCM::BEYOND_ELD_CONTROL, beyondCard, beyondDevice);
+-    if (beyond.writeBefore)
++    bool again = false;
++    for (Beyond& one : beyond)
+     {
+-      if (BeyondEldControl(beyondCard, beyondDevice, held, &beyond.before))
++      unsigned int held = 0;
++      const bool there = beyondCard >= 0 && beyondDevice >= 0 &&
++                         BeyondEldControl(one.control, beyondCard, beyondDevice, held, nullptr);
++      if (one.offered && held == 0)
++        one.asked = 0;
++      one.steps = AE::PCM::StepsToWrite(there, held, one.asked);
++      if (one.asked > 0 && !there)
++        CLog::Log(LOGINFO,
++                  "CAESinkALSA::Initialize - \"{}\" has no \"{}\" control (card {}, device {}): "
++                  "the kernel opens it for no more than its display declares",
++                  device, one.control, beyondCard, beyondDevice);
++      if (!one.steps.writeBefore)
++        continue;
++      if (BeyondEldControl(one.control, beyondCard, beyondDevice, held, &one.steps.before))
+       {
+         CLog::Log(LOGINFO,
+                   "CAESinkALSA::Initialize - \"{}\" of card {}, device {}, set to {} (it held "
+-                  "{}){}: opening \"{}\" again",
+-                  AE::PCM::BEYOND_ELD_CONTROL, beyondCard, beyondDevice, beyond.before, held,
+-                  beyond.before > 0 ? ", for PCM in more channels than the display declares"
+-                                    : ", which changes nothing",
+-                  device);
+-        snd_pcm_close(m_pcm);
+-        m_pcm = nullptr;
+-        if (!OpenPCMDevice(device, AESParams, inconfig.channels, &m_pcm, config.get()))
+-        {
+-          CLog::Log(LOGERROR, "CAESinkALSA::Initialize - failed to initialize device \"{}\"",
+-                    device);
+-          if (beyond.writeAfter)
+-          {
+-            const unsigned int zero = 0;
+-            BeyondEldControl(beyondCard, beyondDevice, held, &zero);
+-          }
+-          return false;
+-        }
++                  "{}), {}{}: opening \"{}\" again",
++                  one.control, beyondCard, beyondDevice, one.steps.before, held,
++                  one.steps.before > 0 ? "for " : "which changes nothing",
++                  one.steps.before > 0 ? one.what : "", device);
++        again = true;
+       }
+       else
+       {
+         CLog::Log(LOGWARNING,
+                   "CAESinkALSA::Initialize - \"{}\" of card {}, device {}, could not be set to {}",
+-                  AE::PCM::BEYOND_ELD_CONTROL, beyondCard, beyondDevice, beyond.before);
+-        beyond = {};
++                  one.control, beyondCard, beyondDevice, one.steps.before);
++        one.steps = {};
+       }
+     }
++    if (again && !openAgain())
++      return false;
++  }
++  // (never silence: where it does not open at the rate that was heard, the rate that its display
++  // takes, as before the user added any)
++  if (rate.beyond && !TakesRate(m_pcm, format.m_sampleRate))
++  {
++    CLog::Log(LOGWARNING,
++              "CAESinkALSA::Initialize - \"{}\" does not open at {} Hz, which the user heard on it: "
++              "{} Hz, as its display lists",
++              device, format.m_sampleRate, rate.otherwise);
++    inconfig.sampleRate = rate.otherwise;
++    // (the parameters that it is opened with say the rate)
++    if (!AESParams.empty())
++    {
++      AEAudioFormat other = format;
++      other.m_sampleRate = rate.otherwise;
++      GetAESParams(other, AESParams);
++      if (!openAgain())
++        return false;
++    }
+   }
+-  // (the control back to 0 once the output is open, or did not open)
+-  const auto beyondBack = [&]
+-  {
+-    if (!beyond.writeAfter)
+-      return;
+-    unsigned int unused = 0;
+-    const unsigned int zero = 0;
+-    if (!BeyondEldControl(beyondCard, beyondDevice, unused, &zero))
+-      CLog::Log(LOGWARNING,
+-                "CAESinkALSA::Initialize - \"{}\" of card {}, device {}, could not be set back "
+-                "to 0",
+-                AE::PCM::BEYOND_ELD_CONTROL, beyondCard, beyondDevice);
+-    beyond.writeAfter = false;
+-  };
+ 
+   /* get the actual device name that was used */
+   device = snd_pcm_name(m_pcm);
+@@ -795,11 +856,14 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
+     return false;
+   }
+   beyondBack();
+-  if (beyond.before > 0 && !m_passthrough)
+-    CLog::Log(LOGINFO,
+-              "CAESinkALSA::Initialize - \"{}\" opened for {} channels of PCM ({} asked beyond "
+-              "what its display declares)",
+-              device, outconfig.channels, beyond.before);
++  for (const Beyond& one : beyond)
++  {
++    if (one.steps.before > 0)
++      CLog::Log(LOGINFO,
++                "CAESinkALSA::Initialize - \"{}\" opened for {} channels of PCM at {} Hz ({} {}: {})",
++                device, outconfig.channels, outconfig.sampleRate, one.control, one.steps.before,
++                one.what);
++  }
+ 
+   if (selectedChmap)
+   {
+diff --git a/xbmc/cores/AudioEngine/Utils/AEChannelsBeyondEld.h b/xbmc/cores/AudioEngine/Utils/AEChannelsBeyondEld.h
+index eb5f40789348ed9f08ac8ab78907d9feae18c2e4..6ff783263e152cf2d2a87faadb611fa4c6fb8bcb 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEChannelsBeyondEld.h
++++ b/xbmc/cores/AudioEngine/Utils/AEChannelsBeyondEld.h
+@@ -54,13 +54,12 @@ struct BeyondEldSteps
+  * \brief The steps for an open of an output
+  * \param controlThere the device has the control (an HDMI PCM device of LibreELEC Hades' kernel)
+  * \param held what the control held at the first open
+- * \param asked the channels that the engine asks for this output (CChannelsBeyondEld)
++ * \param want the value that it has to hold at the open; 0, none
+  */
+-constexpr BeyondEldSteps StepsForOpen(bool controlThere, unsigned int held, unsigned int asked)
++constexpr BeyondEldSteps StepsToWrite(bool controlThere, unsigned int held, unsigned int want)
+ {
+   if (!controlThere)
+     return {};
+-  const unsigned int want = BeyondEldValue(asked);
+   BeyondEldSteps steps;
+   steps.writeBefore = held != want;
+   steps.before = want;
+@@ -68,6 +67,12 @@ constexpr BeyondEldSteps StepsForOpen(bool controlThere, unsigned int held, unsi
+   return steps;
+ }
+ 
++//! ... for the channels that the engine asks for this output (CChannelsBeyondEld)
++constexpr BeyondEldSteps StepsForOpen(bool controlThere, unsigned int held, unsigned int asked)
++{
++  return StepsToWrite(controlThere, held, BeyondEldValue(asked));
++}
++
+ //! The channels beyond its display that the engine asks for the PCM of each output, by the name the
+ //! sink opens it with; read by the sink when it opens an output (another thread)
+ class CChannelsBeyondEld
+diff --git a/xbmc/cores/AudioEngine/Utils/AERatesBeyondEld.h b/xbmc/cores/AudioEngine/Utils/AERatesBeyondEld.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c31e26430d02f6ad1f02b2edc7dc4a4844d30b96
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AERatesBeyondEld.h
+@@ -0,0 +1,243 @@
++/*
++ *  Copyright (C) 2027 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEPcmChannels.h"
++
++#include <array>
++#include <cstdint>
++#include <iterator>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++/*!
++ * Hades: "Force PCM sample rates on this output" (audiooutput.hadesbeyondrates, issue #84).
++ *
++ * An AV receiver may list fewer sample rates of PCM than it plays (#84: at times no 88.2 nor
++ * 176.4 kHz). HDMI has no answer to what is sent, so the user says which ones play: the setting
++ * plays a test sound at each rate that is missing and asks (settings/HadesRates.h). The rates that
++ * were heard, and no other, are added to those of the display, for that output with that display.
++ *
++ * As with the channels (AEChannelsBeyondEld.h) there are two limits: that of the engine
++ * (CActiveAE::ApplySettingsToFormat()) and the kernel's, whose HDA HDMI codec opens a PCM device at
++ * no rate that the ELD does not list. In LibreELEC Hades it has a control for that, per PCM device
++ * (linux-9918): "Playback Rate Beyond ELD", one rate in Hz or 0, read when the device is opened. The
++ * ALSA sink writes the rate that it is about to open the output at, where the output does not offer
++ * it by itself, and 0 back once it is open. Passthrough never asks for one.
++ */
++namespace AE::PCM
++{
++//! The name of the control of the HDA HDMI codec (interface PCM, the number of the PCM device)
++constexpr const char* BEYOND_ELD_RATE_CONTROL = "Playback Rate Beyond ELD";
++
++//! The rates that the user can be asked about. A display with sound takes 32, 44.1 and 48 kHz.
++constexpr std::array<unsigned int, 4> RATES_TO_HEAR{88200, 96000, 176400, 192000};
++
++//! The bit of a rate, in the order of SAD_RATES; 0 for a rate that is none of them
++constexpr unsigned int RateBit(unsigned int rate)
++{
++  for (size_t i = 0; i < std::size(SAD_RATES); ++i)
++  {
++    if (SAD_RATES[i] == rate)
++      return 1u << i;
++  }
++  return 0;
++}
++
++//! The bits of all of RATES_TO_HEAR
++constexpr unsigned int RatesToHear()
++{
++  unsigned int all = 0;
++  for (const unsigned int rate : RATES_TO_HEAR)
++    all |= RateBit(rate);
++  return all;
++}
++
++//! Rates of PCM, as bits in the order of SAD_RATES, by what they were heard in
++struct RatesBeyond
++{
++  unsigned int stereo{0};
++  //! in all the channels that the output plays: then also in two
++  unsigned int surround{0};
++
++  constexpr unsigned int ForChannels(unsigned int channels) const
++  {
++    return channels > 2 ? surround : stereo | surround;
++  }
++  constexpr bool operator==(const RatesBeyond&) const = default;
++};
++
++//! What goes out in some channels, with the rates that were heard in them. Without a list (0) no
++//! rate is held back, and none has to be added.
++constexpr PcmOutput WithRatesBeyond(PcmOutput output, const RatesBeyond& beyond, unsigned int channels)
++{
++  if (output.rates)
++    output.rates |= beyond.ForChannels(channels);
++  return output;
++}
++
++//! What the sink has to know of an output with rates of its own
++struct RatesOfOutput
++{
++  RatesBeyond beyond{};
++  PcmProfiles profiles{};
++  PcmOutput output{};
++};
++
++//! How the sink opens an output for PCM at a rate
++struct RateForOpen
++{
++  //! the display does not list it, and the user heard it
++  bool beyond{false};
++  //! the rate to use if the output does not open at that one: as if nothing had been added
++  unsigned int otherwise{0};
++
++  constexpr bool operator==(const RateForOpen&) const = default;
++};
++
++constexpr RateForOpen HowToOpen(const RatesOfOutput& of, unsigned int rate, unsigned int channels)
++{
++  const unsigned int bit = RateBit(rate);
++  const unsigned int listed = of.profiles.ForChannels(channels, of.output).rates;
++  if (!(of.beyond.ForChannels(channels) & bit) || (listed & bit))
++    return {false, rate};
++  return {true, PcmRateForDisplay(rate, listed)};
++}
++
++//! One question of the test: a rate, in all the channels of the output or in two
++struct RateQuestion
++{
++  unsigned int rate{0};
++  bool surround{false};
++
++  constexpr bool operator==(const RateQuestion&) const = default;
++};
++
++/*!
++ * \brief What is asked next
++ * \param listedStereo, listedSurround the rates that the display lists; 0, it lists none
++ * \param channels the most channels that PCM goes out in
++ * \param asked the questions that were answered, in order
++ * \param heard what was heard so far
++ *
++ * From the lowest rate to the highest, in all the channels first: what is heard there needs no
++ * second question for stereo. None: that was all.
++ */
++inline std::optional<RateQuestion> NextQuestion(unsigned int listedStereo,
++                                                unsigned int listedSurround,
++                                                unsigned int channels,
++                                                const std::vector<RateQuestion>& asked,
++                                                const RatesBeyond& heard)
++{
++  const auto done = [&asked](const RateQuestion& question)
++  {
++    for (const RateQuestion& one : asked)
++    {
++      if (one == question)
++        return true;
++    }
++    return false;
++  };
++  for (const unsigned int rate : RATES_TO_HEAR)
++  {
++    const unsigned int bit = RateBit(rate);
++    const RateQuestion surround{rate, true};
++    if (channels > 2 && listedSurround && !(listedSurround & bit) && !done(surround))
++      return surround;
++    const RateQuestion stereo{rate, false};
++    if (listedStereo && !(listedStereo & bit) && !(heard.ForChannels(2) & bit) && !done(stereo))
++      return stereo;
++  }
++  return std::nullopt;
++}
++
++//! The audio output in use, for the test
++struct OutputToHear
++{
++  //! what it is kept for (INTERNAL::BeyondEldText())
++  std::string keptAs;
++  //! for people
++  std::string name;
++  unsigned int listedStereo{0};
++  unsigned int listedSurround{0};
++  //! the channel setting that PCM goes out in (an AEStdChLayout)
++  int layout{0};
++};
++
++/*!
++ * What the engine, the sink and the test know of each other: the engine says what each output takes
++ * (by the name that the sink opens it with), the sink reads it when it opens one, and the test, on
++ * its own thread, has one rate tried.
++ */
++class CRatesBeyondEld
++{
++public:
++  static void Set(const std::string& device, const RatesOfOutput& rates)
++  {
++    std::unique_lock lock(Lock());
++    Outputs().clear();
++    if (!(rates.beyond == RatesBeyond{}))
++      Outputs()[device] = rates;
++  }
++  static RateForOpen For(const std::string& device, unsigned int rate, unsigned int channels)
++  {
++    std::unique_lock lock(Lock());
++    const auto it = Outputs().find(device);
++    return it != Outputs().end() ? HowToOpen(it->second, rate, channels) : RateForOpen{false, rate};
++  }
++
++  static void SetToHear(const OutputToHear& output)
++  {
++    std::unique_lock lock(Lock());
++    ToHearNow() = output;
++  }
++  static OutputToHear ToHear()
++  {
++    std::unique_lock lock(Lock());
++    return ToHearNow();
++  }
++
++  //! The rate that is being tried; 0: none. The engine takes it with its settings.
++  static void Try(unsigned int rate)
++  {
++    std::unique_lock lock(Lock());
++    Trying() = rate;
++  }
++  static unsigned int Tried()
++  {
++    std::unique_lock lock(Lock());
++    return Trying();
++  }
++
++private:
++  static std::mutex& Lock()
++  {
++    static std::mutex lock;
++    return lock;
++  }
++  static std::map<std::string, RatesOfOutput>& Outputs()
++  {
++    static std::map<std::string, RatesOfOutput> outputs;
++    return outputs;
++  }
++  static OutputToHear& ToHearNow()
++  {
++    static OutputToHear output;
++    return output;
++  }
++  static unsigned int& Trying()
++  {
++    static unsigned int rate = 0;
++    return rate;
++  }
++};
++} // namespace AE::PCM
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index 2075b2aee4f1f44a6f5e8a56ccbbcce991843331..7437688a94b3aaf7b0d30e85e0471f966bd9a893 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEPeqProcessor.cpp
+             TestAEPeqStore.cpp
+             TestAEPeqText.cpp
++            TestAERatesBeyondEld.cpp
+             TestAERoomDesign.cpp
+             TestAERoomFile.cpp
+             TestAERoomProcessor.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAERatesBeyondEld.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAERatesBeyondEld.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..771eb6901c93e280d88a66760345748747d83b99
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAERatesBeyondEld.cpp
+@@ -0,0 +1,200 @@
++/*
++ *  Copyright (C) 2027 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h"
++#include "cores/AudioEngine/Utils/AERatesBeyondEld.h"
++
++#include <set>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace AE::PCM;
++using namespace ActiveAE::INTERNAL;
++
++namespace
++{
++constexpr unsigned int R88 = 1u << 3;
++constexpr unsigned int R96 = 1u << 4;
++constexpr unsigned int R176 = 1u << 5;
++constexpr unsigned int R192 = 1u << 6;
++constexpr unsigned int BASIC = 0x07; // 32, 44.1 and 48 kHz
++constexpr unsigned int ALL = 0x7F;
++// the receiver of issue #84 with its short list: LPCM of 2 channels at 32, 44.1, 48, 96 and 192 kHz
++constexpr unsigned int SHORT_LIST = BASIC | R96 | R192;
++
++RatesOfOutput Output(unsigned int listed, const RatesBeyond& beyond)
++{
++  RatesOfOutput output;
++  output.beyond = beyond;
++  output.output.rates = listed;
++  return output;
++}
++
++// Every question, answered by what plays
++std::vector<RateQuestion> Questions(unsigned int listedStereo,
++                                    unsigned int listedSurround,
++                                    unsigned int channels,
++                                    const std::set<std::pair<unsigned int, bool>>& plays,
++                                    RatesBeyond& heard)
++{
++  std::vector<RateQuestion> asked;
++  while (const auto next = NextQuestion(listedStereo, listedSurround, channels, asked, heard))
++  {
++    asked.push_back(*next);
++    if (asked.size() > 8)
++      break;
++    if (plays.contains({next->rate, next->surround}))
++      (next->surround ? heard.surround : heard.stereo) |= RateBit(next->rate);
++  }
++  return asked;
++}
++} // namespace
++
++TEST(TestAERatesBeyondEld, TheBitsOfTheRates)
++{
++  EXPECT_EQ(R88, RateBit(88200));
++  EXPECT_EQ(R96, RateBit(96000));
++  EXPECT_EQ(R176, RateBit(176400));
++  EXPECT_EQ(R192, RateBit(192000));
++  EXPECT_EQ(1u, RateBit(32000));
++  EXPECT_EQ(0u, RateBit(352800));
++  EXPECT_EQ(0u, RateBit(0));
++  EXPECT_EQ(R88 | R96 | R176 | R192, RatesToHear());
++}
++
++TEST(TestAERatesBeyondEld, WhatWasHeardInAllTheChannelsIsAlsoOfStereo)
++{
++  constexpr RatesBeyond beyond{R88, R176};
++  EXPECT_EQ(R88 | R176, beyond.ForChannels(2));
++  EXPECT_EQ(R176, beyond.ForChannels(6));
++  EXPECT_EQ(R176, beyond.ForChannels(8));
++}
++
++TEST(TestAERatesBeyondEld, AddedToAListOnly)
++{
++  const PcmOutput listed{SHORT_LIST, true, true};
++  const PcmOutput more = WithRatesBeyond(listed, {R88, R176}, 2);
++  EXPECT_EQ(ALL, more.rates);
++  // the bits of the samples stay as they were
++  EXPECT_TRUE(more.in16Bits);
++  EXPECT_TRUE(more.fromProfile);
++  EXPECT_EQ(SHORT_LIST | R176, WithRatesBeyond(listed, {R88, R176}, 6).rates);
++  EXPECT_EQ(SHORT_LIST, WithRatesBeyond(listed, {}, 2).rates);
++  // no list: any rate goes out already, and two rates do not become the only ones
++  EXPECT_EQ(0u, WithRatesBeyond({}, {R88, R176}, 2).rates);
++}
++
++TEST(TestAERatesBeyondEld, HowTheOutputIsOpened)
++{
++  const RatesOfOutput output = Output(SHORT_LIST, {R88, R176});
++  // heard, and not listed: asked of the kernel, and the nearest one that is listed if it is refused
++  EXPECT_EQ((RateForOpen{true, 192000}), HowToOpen(output, 176400, 2));
++  EXPECT_EQ((RateForOpen{true, 96000}), HowToOpen(output, 88200, 2));
++  // heard in stereo only
++  EXPECT_EQ((RateForOpen{false, 88200}), HowToOpen(output, 88200, 6));
++  EXPECT_EQ((RateForOpen{true, 192000}), HowToOpen(output, 176400, 6));
++  // listed: as every day
++  EXPECT_EQ((RateForOpen{false, 96000}), HowToOpen(output, 96000, 2));
++  EXPECT_EQ((RateForOpen{false, 48000}), HowToOpen(output, 48000, 2));
++  // the whole list came later: nothing is asked
++  EXPECT_EQ((RateForOpen{false, 176400}), HowToOpen(Output(ALL, {R88, R176}), 176400, 2));
++  // by the list of those channels, where it has one for each
++  RatesOfOutput profiles = Output(ALL, {0, R176});
++  profiles.profiles.wide[7] = BASIC;
++  EXPECT_EQ((RateForOpen{true, 48000}), HowToOpen(profiles, 176400, 8));
++  EXPECT_EQ((RateForOpen{false, 176400}), HowToOpen(profiles, 176400, 2));
++}
++
++TEST(TestAERatesBeyondEld, WhatTheSinkReads)
++{
++  const std::string device = "hdmi:CARD=PCH,DEV=0";
++  CRatesBeyondEld::Set(device, Output(SHORT_LIST, {R88, R176}));
++  EXPECT_EQ((RateForOpen{true, 192000}), CRatesBeyondEld::For(device, 176400, 2));
++  EXPECT_EQ((RateForOpen{false, 176400}), CRatesBeyondEld::For("hdmi:CARD=PCH,DEV=1", 176400, 2));
++  // another output in use: the first one is an output as any other
++  CRatesBeyondEld::Set("hdmi:CARD=PCH,DEV=1", Output(SHORT_LIST, {R88, 0}));
++  EXPECT_EQ((RateForOpen{false, 176400}), CRatesBeyondEld::For(device, 176400, 2));
++  CRatesBeyondEld::Set(device, Output(SHORT_LIST, {}));
++  EXPECT_EQ((RateForOpen{false, 176400}), CRatesBeyondEld::For(device, 176400, 2));
++  EXPECT_EQ((RateForOpen{false, 88200}), CRatesBeyondEld::For("hdmi:CARD=PCH,DEV=1", 88200, 2));
++}
++
++TEST(TestAERatesBeyondEld, EachRateThatIsMissingOnce)
++{
++  // issue #84 with the short list: 88.2 and 176.4 kHz, in two channels
++  RatesBeyond heard;
++  EXPECT_EQ((std::vector<RateQuestion>{{88200, false}, {176400, false}}),
++            Questions(SHORT_LIST, SHORT_LIST, 2, {{88200, false}, {176400, false}}, heard));
++  EXPECT_EQ((RatesBeyond{R88 | R176, 0}), heard);
++
++  // in all the channels first, and in two only where that was not heard
++  heard = {};
++  EXPECT_EQ((std::vector<RateQuestion>{{88200, true}, {176400, true}, {176400, false}}),
++            Questions(SHORT_LIST, SHORT_LIST, 8, {{88200, true}, {176400, false}}, heard));
++  EXPECT_EQ((RatesBeyond{R176, R88}), heard);
++
++  // nothing heard: each one asked once, and it ends
++  heard = {};
++  EXPECT_EQ(8u, Questions(BASIC, BASIC, 6, {}, heard).size());
++  EXPECT_EQ(RatesBeyond{}, heard);
++
++  // stereo has the whole list, and the rest of the channels do not
++  heard = {};
++  EXPECT_EQ((std::vector<RateQuestion>{{176400, true}, {192000, true}}),
++            Questions(ALL, BASIC | R88 | R96, 8, {}, heard));
++
++  // nothing is missing, or there is no list to add to
++  EXPECT_TRUE(Questions(ALL, ALL, 8, {}, heard).empty());
++  EXPECT_TRUE(Questions(0, 0, 8, {}, heard).empty());
++}
++
++TEST(TestAERatesBeyondEld, TheTextThatIsKept)
++{
++  KODI::UTILS::DisplayIdentity identity;
++  identity.maker = 0x1E6D;
++  identity.product = 0xC0A0;
++  identity.model = "LG TV SSCR2";
++  const BeyondEldOutput kept{"ALSA:hdmi:CARD=PCH,DEV=0", identity};
++  const std::string text = RatesBeyondText({R88 | R176, R192}, BeyondEldText(kept));
++  EXPECT_EQ("2840 ", text.substr(0, 5));
++  const auto read = ParseRatesBeyond(text);
++  ASSERT_TRUE(read);
++  EXPECT_EQ((RatesBeyond{R88 | R176, R192}), read->rates);
++  EXPECT_EQ(kept.device, read->output.device);
++  EXPECT_TRUE(KODI::UTILS::SameDisplay(identity, read->output.identity));
++
++  const auto bare = ParseRatesBeyond("0820 @ALSA:hdmi:CARD=PCH,DEV=0");
++  ASSERT_TRUE(bare);
++  EXPECT_EQ((RatesBeyond{R88, R176}), bare->rates);
++
++  // not of that form, without a rate, or with one that nobody is asked about
++  for (const char* wrong : {"", "08", "0820", "0820 ", "0820 @", "0820@ALSA:dev", "0000 @ALSA:dev",
++                            "zz20 @ALSA:dev", "08-2 @ALSA:dev", " 820 @ALSA:dev", "0120 @ALSA:dev",
++                            "0880 @ALSA:dev", "@ALSA:dev"})
++    EXPECT_FALSE(ParseRatesBeyond(wrong)) << wrong;
++}
++
++TEST(TestAERatesBeyondEld, OneRateIsTriedAtATime)
++{
++  EXPECT_EQ(0u, CRatesBeyondEld::Tried());
++  CRatesBeyondEld::Try(176400);
++  EXPECT_EQ(176400u, CRatesBeyondEld::Tried());
++  CRatesBeyondEld::Try(0);
++  EXPECT_EQ(0u, CRatesBeyondEld::Tried());
++
++  CRatesBeyondEld::SetToHear({"@ALSA:dev", "Receiver", SHORT_LIST, BASIC, 2});
++  const OutputToHear output = CRatesBeyondEld::ToHear();
++  EXPECT_EQ("@ALSA:dev", output.keptAs);
++  EXPECT_EQ("Receiver", output.name);
++  EXPECT_EQ(SHORT_LIST, output.listedStereo);
++  EXPECT_EQ(BASIC, output.listedSurround);
++  EXPECT_EQ(2, output.layout);
++  CRatesBeyondEld::SetToHear({});
++}
+diff --git a/xbmc/settings/CMakeLists.txt b/xbmc/settings/CMakeLists.txt
+index cd89ee434fbb6c03841a4a92ace04e687e8270b9..e489e9da9d59c20518c2251ca80002784666ccc9 100644
+--- a/xbmc/settings/CMakeLists.txt
++++ b/xbmc/settings/CMakeLists.txt
+@@ -7,6 +7,7 @@ set(SOURCES AdvancedSettings.cpp
+             HadesEqualizer.cpp
+             HadesPcmMenu.cpp
+             HadesPcmSound.cpp
++            HadesRates.cpp
+             HadesRoom.cpp
+             HadesSpeakers.cpp
+             HadesProfilesKodi.cpp
+@@ -44,6 +45,7 @@ set(HEADERS AdvancedSettings.h
+             HadesPcmEditor.h
+             HadesPcmMenu.h
+             HadesPcmSound.h
++            HadesRates.h
+             HadesRoom.h
+             HadesSpeakers.h
+             HadesVoices.h
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 4b9c3012b8ffb776b7affd3ba04413bee7ff5402..f336d96ff888d814300af88cabcffdd542d53dec 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -602,6 +602,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "audiooutput.hadesgpuhold",
+     "audiooutput.hadesdialnorm",
+     "audiooutput.hadesbeyondeld",
++    "audiooutput.hadesbeyondrates",
+     "audiooutput.hadesdtsanyway",
+     "audiooutput.hadeslipsync",
+     // added by other changes of 1.3: skipped where this build does not have them
+@@ -704,6 +705,8 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     // the output that "multichannel PCM beyond what the display declares" is kept for (the option itself
+     // is reset above)
+     "audiooutput.hadesbeyondeldoutput",
++    // and the one, with its rates, that "PCM sample rates" is kept for
++    "audiooutput.hadesbeyondratesoutput",
+     // the displays whose user was told that DTS is decoded for them
+     "audiooutput.hadesdtstold",
+     // actions, which have no value
+diff --git a/xbmc/settings/HadesRates.cpp b/xbmc/settings/HadesRates.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..24f864bde60a3cc1a04058a61c5000a097282225
+--- /dev/null
++++ b/xbmc/settings/HadesRates.cpp
+@@ -0,0 +1,294 @@
++/*
++ *  Copyright (C) 2027 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HadesRates.h"
++
++#include "HadesPcmMenu.h"
++#include "ServiceBroker.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h"
++#include "cores/AudioEngine/Interfaces/AEStream.h"
++#include "cores/AudioEngine/Utils/AERatesBeyondEld.h"
++#include "cores/AudioEngine/Utils/AESpeakerTest.h"
++#include "cores/AudioEngine/Utils/AEUtil.h"
++#include "jobs/JobManager.h"
++#include "messaging/helpers/DialogHelper.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
++#include "threads/Thread.h"
++#include "utils/StringUtils.h"
++#include "utils/Variant.h"
++#include "utils/log.h"
++
++#include <atomic>
++#include <chrono>
++#include <optional>
++#include <string>
++#include <vector>
++
++using namespace std::chrono_literals;
++
++namespace AE::RATES
++{
++namespace
++{
++using namespace PCM;
++using SOUND::MENU::Label;
++using SOUND::MENU::Say;
++using Clock = std::chrono::steady_clock;
++using KODI::MESSAGING::HELPERS::DialogResponse;
++
++// A receiver can take some seconds to find out what it gets, and who listens to be sure
++constexpr unsigned int TO_ANSWER_MS = 30000;
++constexpr auto TO_OPEN = 8s;
++constexpr auto A_SIDE = 1s;
++// The output changes its rate a moment after something plays at another
++constexpr auto TO_CHANGE = 2s;
++
++// One test at a time, and the setting is turned on by nothing else
++std::atomic<bool> g_testing{false};
++std::atomic<bool> g_heard{false};
++
++bool Playing()
++{
++  return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying();
++}
++
++std::string Name(unsigned int rate)
++{
++  return StringUtils::Format("{:g} kHz", rate / 1000.0);
++}
++
++// The engine opens the output at this rate, for as long as it lives
++class Trial
++{
++public:
++  Trial(ActiveAE::CActiveAE& engine, unsigned int rate) : m_engine(engine) { Set(rate); }
++  ~Trial() { Set(0); }
++  Trial(const Trial&) = delete;
++  Trial& operator=(const Trial&) = delete;
++
++private:
++  void Set(unsigned int rate)
++  {
++    CRatesBeyondEld::Try(rate);
++    m_engine.OnSettingsChange();
++  }
++  ActiveAE::CActiveAE& m_engine;
++};
++
++// The test sound of the speakers, from one front speaker to the other, for as long as it lives
++class Hiss : public CThread
++{
++public:
++  enum class State
++  {
++    OPENING,
++    HEARD_AT_THE_RATE, //!< what comes out of the PC has the rate that is tried
++    ANOTHER_RATE, //!< the sound card did not open at it
++    ENDED,
++  };
++
++  Hiss(ActiveAE::CActiveAE& engine, unsigned int rate, const CAEChannelInfo& speakers)
++    : CThread("RateTest"),
++      m_engine(engine),
++      m_rate(rate),
++      m_layout(speakers)
++  {
++    Create();
++  }
++  ~Hiss() override { StopThread(); }
++
++  State Opened() const
++  {
++    const auto until = Clock::now() + TO_OPEN;
++    while (m_state == State::OPENING && Clock::now() < until)
++      std::this_thread::sleep_for(20ms);
++    return m_state;
++  }
++
++private:
++  void Process() override
++  {
++    Play();
++    m_state = State::ENDED;
++  }
++
++  void Play()
++  {
++    AEAudioFormat format;
++    format.m_dataFormat = AE_FMT_FLOAT;
++    format.m_sampleRate = m_rate;
++    format.m_channelLayout = m_layout;
++    const auto stream = m_engine.MakeStream(format);
++    if (!stream)
++      return;
++    std::vector<AEChannel> speakers;
++    for (unsigned int i = 0; i < m_layout.Count(); ++i)
++      speakers.push_back(m_layout[i]);
++    SPEAKERS::TestSound sound(speakers, m_rate, false);
++    const unsigned int frames = m_rate / 50;
++    std::vector<float> block(frames * speakers.size());
++    const auto* bytes = reinterpret_cast<const uint8_t*>(block.data());
++    const auto began = Clock::now();
++    auto taken = began;
++    std::optional<Clock::time_point> plays;
++    // (a film that begins has the output for itself)
++    while (!m_bStop && !Playing())
++    {
++      sound.Play((Clock::now() - began) / A_SIDE % 2 ? AE_CH_FR : AE_CH_FL);
++      sound.Fill(block.data(), frames);
++      for (unsigned int done = 0; done < frames && !m_bStop;)
++      {
++        const unsigned int took = stream->AddData(&bytes, done, frames - done, nullptr);
++        done += took;
++        const auto now = Clock::now();
++        if (took)
++          taken = now;
++        else if (now - taken > TO_OPEN) // (the output has gone)
++          return;
++        // (what was open before is told of until something of this plays)
++        if (m_state == State::OPENING && stream->GetDelay() > 0 && stream->GetCacheTime() > 0)
++        {
++          if (!plays)
++            plays = now;
++          AEAudioFormat sink;
++          if (m_engine.GetCurrentSinkFormat(sink) && sink.m_dataFormat != AE_FMT_RAW &&
++              sink.m_sampleRate == m_rate)
++            m_state = State::HEARD_AT_THE_RATE;
++          else if (now - *plays > TO_CHANGE)
++            m_state = State::ANOTHER_RATE;
++        }
++        if (!took || stream->GetCacheTime() > 0.15)
++          Sleep(10ms);
++      }
++    }
++  }
++
++  ActiveAE::CActiveAE& m_engine;
++  const unsigned int m_rate;
++  const CAEChannelInfo m_layout;
++  std::atomic<State> m_state{State::OPENING};
++};
++
++enum class Answer
++{
++  HEARD,
++  NOT_HEARD,
++  NOT_OPENED,
++  STOP,
++};
++
++Answer Hear(ActiveAE::CActiveAE& engine, const RateQuestion& question, const OutputToHear& output)
++{
++  const CAEChannelInfo speakers(
++      question.surround ? static_cast<AEStdChLayout>(output.layout) : AE_CH_LAYOUT_2_0);
++  const Trial trial(engine, question.rate);
++  const Hiss hiss(engine, question.rate, speakers);
++  if (hiss.Opened() != Hiss::State::HEARD_AT_THE_RATE)
++    return Playing() ? Answer::STOP : Answer::NOT_OPENED;
++  const auto answer = KODI::MESSAGING::HELPERS::ShowYesNoDialogText(
++      CVariant{Label(66187)},
++      CVariant{Label(66190, Name(question.rate),
++                     CAEUtil::GetStdChLayoutName(question.surround
++                                                     ? static_cast<AEStdChLayout>(output.layout)
++                                                     : AE_CH_LAYOUT_2_0))},
++      CVariant{}, CVariant{}, TO_ANSWER_MS);
++  if (Playing() || answer == DialogResponse::CHOICE_CANCELLED)
++    return Answer::STOP;
++  return answer == DialogResponse::CHOICE_YES ? Answer::HEARD : Answer::NOT_HEARD;
++}
++
++void Test()
++{
++  const std::string title = Label(66187);
++  auto* engine = SOUND::MENU::Engine();
++  if (!engine)
++    return;
++  if (Playing())
++    return Say(title, Label(66720));
++
++  const OutputToHear output = CRatesBeyondEld::ToHear();
++  const unsigned int channels = ChannelsOfLayout(output.layout);
++  std::vector<RateQuestion> asked;
++  RatesBeyond heard;
++  const auto next = [&]
++  { return NextQuestion(output.listedStereo, output.listedSurround, channels, asked, heard); };
++  if (output.keptAs.empty() || !next())
++    return Say(title, Label(66191));
++  if (!SOUND::MENU::Ask(title, Label(66189, output.name)))
++    return;
++
++  while (const auto question = next())
++  {
++    const Answer answer = Hear(*engine, *question, output);
++    static constexpr const char* TOLD[]{"heard", "not heard", "not opened by the sound card",
++                                        "the test was ended"};
++    CLog::Log(LOGINFO, "Rates: {} Hz in {} channels on '{}': {}", question->rate,
++              question->surround ? channels : 2, output.name, TOLD[static_cast<int>(answer)]);
++    if (answer == Answer::STOP)
++      return;
++    asked.push_back(*question);
++    if (answer == Answer::HEARD)
++      (question->surround ? heard.surround : heard.stereo) |= RateBit(question->rate);
++  }
++
++  std::vector<std::string> names;
++  for (const unsigned int rate : RATES_TO_HEAR)
++  {
++    if (heard.ForChannels(2) & RateBit(rate))
++      names.push_back(Name(rate));
++  }
++  // (the output may be another one by now)
++  if (names.empty() || CRatesBeyondEld::ToHear().keptAs != output.keptAs)
++    return Say(title, Label(66192));
++
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  g_heard = true;
++  settings->SetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATES, true);
++  g_heard = false;
++  // (after the setting: the engine forgets what is kept while that is off)
++  settings->SetString(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATESOUTPUT,
++                      ActiveAE::INTERNAL::RatesBeyondText(heard, output.keptAs));
++  settings->Save();
++  engine->OnSettingsChange();
++  Say(title, Label(66193, StringUtils::Join(names, ", ")));
++}
++} // namespace
++
++CRatesSetting& CRatesSetting::GetInstance()
++{
++  static CRatesSetting callbacks;
++  return callbacks;
++}
++
++bool CRatesSetting::OnSettingChanging(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!setting || setting->GetId() != CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATES ||
++      !std::static_pointer_cast<const CSettingBool>(setting)->GetValue() || g_heard)
++    return true;
++  // (a backup that is put back has what was heard with it)
++  if (!CServiceBroker::GetSettingsComponent()
++           ->GetSettings()
++           ->GetString(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATESOUTPUT)
++           .empty())
++    return true;
++  if (!g_testing.exchange(true))
++    CServiceBroker::GetJobManager()->Submit(
++        []
++        {
++          Test();
++          g_testing = false;
++        },
++        CJob::PRIORITY_DEDICATED);
++  return false;
++}
++} // namespace AE::RATES
+diff --git a/xbmc/settings/HadesRates.h b/xbmc/settings/HadesRates.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..446859614699cd36d36b8510b7fee05111ab9bf4
+--- /dev/null
++++ b/xbmc/settings/HadesRates.h
+@@ -0,0 +1,26 @@
++/*
++ *  Copyright (C) 2027 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "settings/lib/ISettingCallback.h"
++
++#include <memory>
++
++// "Force PCM sample rates on this output" (cores/AudioEngine/Utils/AERatesBeyondEld.h): it cannot be
++// turned on without having heard what it adds. Turning it on begins the test and leaves it off; the
++// test turns it on, with the rates that were heard, if there are any.
++namespace AE::RATES
++{
++class CRatesSetting final : public ISettingCallback
++{
++public:
++  static CRatesSetting& GetInstance();
++  bool OnSettingChanging(const std::shared_ptr<const CSetting>& setting) override;
++};
++} // namespace AE::RATES
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 3c788a915a92b87785f790f02c4584305b207bf5..5d75cc5a9c982ada4f92f6c189dda807f8c4bff5 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -41,6 +41,7 @@
+ #include "settings/HadesEars.h"
+ #include "settings/HadesPcmSound.h"
+ #include "settings/HadesProfilesKodi.h"
++#include "settings/HadesRates.h"
+ #include "settings/HadesSafeSignalKodi.h"
+ #include "settings/MediaSettings.h"
+ #include "settings/MediaSourceSettings.h"
+@@ -866,6 +867,8 @@ void CSettings::InitializeISettingCallbacks()
+   GetSettingsManager()->RegisterCallback(&AE::SOUND::CPcmSoundSettings::GetInstance(),
+                                          {AE::SOUND::SETTING});
+   GetSettingsManager()->RegisterCallback(&AE::EARS::CEarsSettings::GetInstance(), {AE::EARS::SETTING});
++  GetSettingsManager()->RegisterCallback(&AE::RATES::CRatesSetting::GetInstance(),
++                                         {CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATES});
+   // Hades: the picture profiles: their text is read before it is kept, and their editor opens
+   // (settings/HadesProfilesKodi.h)
+   GetSettingsManager()->RegisterCallback(
+@@ -924,6 +927,7 @@ void CSettings::UninitializeISettingCallbacks()
+   GetSettingsManager()->UnregisterCallback(
+       &KODI::SETTINGS::PROFILES::CProfilesSettings::GetInstance());
+   GetSettingsManager()->UnregisterCallback(&AE::SOUND::CPcmSoundSettings::GetInstance());
++  GetSettingsManager()->UnregisterCallback(&AE::RATES::CRatesSetting::GetInstance());
+   GetSettingsManager()->UnregisterCallback(&g_charsetConverter);
+   GetSettingsManager()->UnregisterCallback(&g_langInfo);
+   GetSettingsManager()->UnregisterCallback(&g_passwordManager);
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 73dffaf10d7558d1ac71a62d0c8ff4130d005fbb..b64e5bf1b0995c8e1da3b86145d12d8ca4517775 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -974,6 +974,11 @@ public:
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESRECEIVERNAME = "audiooutput.hadesreceivername";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESBEYONDELDOUTPUT =
+       "audiooutput.hadesbeyondeldoutput";
++  //! Hades: sample rates of PCM that one output plays and its display does not list, and the output
++  //! and rates it is kept for (ActiveAE::INTERNAL::RatesBeyondOutput; HadesRates.h)
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESBEYONDRATES = "audiooutput.hadesbeyondrates";
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESBEYONDRATESOUTPUT =
++      "audiooutput.hadesbeyondratesoutput";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESGPUHOLD = "audiooutput.hadesgpuhold";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESSURROUNDTODOLBY =
+       "audiooutput.hadessurroundtodolby";

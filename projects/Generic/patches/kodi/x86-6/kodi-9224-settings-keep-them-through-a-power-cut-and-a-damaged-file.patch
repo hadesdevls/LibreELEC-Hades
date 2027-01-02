@@ -1,0 +1,2292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:32:45 +0000
+Subject: [PATCH] Settings: keep them through a power cut and a damaged file
+
+Kodi empties a settings file and writes it again over itself. A power
+cut, a crash or a full disk in the middle leaves half of it, or nothing.
+The next start took a file that it could not read for no file: the
+settings began again from the defaults, the list of profiles was deleted,
+and the sources, passwords and favorites were empty until the next save
+lost them for good. The list of profiles was also saved with each profile
+that the start read, four times with three of them, each one a moment
+with half a list on the disk.
+
+The new text now goes to a file beside, which is on the disk before it
+takes the place of the old one. What a save cannot do that way (a link
+with other names, a folder that takes no new file, a network path) is
+done over the file as before, and no save that worked fails now: a full
+disk leaves the old one whole. The owner, the permissions and the links
+stay as they are. A text that is the same as the one there is not written
+at all, and the start saves the list of profiles once, if it changed.
+
+The last good version stays beside as .good (that of the passwords is
+always the same as the file, so that no password that was removed stays).
+A file that cannot be read is set aside as .damaged, three at most, and
+never deleted. Its last good copy is used instead; without one, every
+element that is still whole is taken from it; and only with none of that
+it starts again from the beginning. The log has what happened, and a
+notice at the start tells it.
+
+It is used for guisettings.xml, profiles.xml, sources.xml, passwords.xml,
+favourites.xml, mediasources.xml, upnpserver.xml, wakeonlan.xml and the
+settings of add-ons and devices (these two with no copy beside). Any other
+document that Kodi saves as XML is also whole or not saved.
+---
+ .../resources/strings.po                      |  42 ++
+ .../resource.language.es_es/strings.po        |  42 ++
+ xbmc/PasswordManager.cpp                      |  28 +-
+ xbmc/addons/Addon.cpp                         |  14 +-
+ .../ApplicationMessageHandling.cpp            |   4 +
+ xbmc/favourites/FavouritesService.cpp         |  14 +-
+ xbmc/network/WakeOnAccess.cpp                 |  12 +-
+ xbmc/network/upnp/UPnPSettings.cpp            |  20 +-
+ xbmc/peripherals/devices/Peripheral.cpp       |   7 +-
+ xbmc/platform/posix/filesystem/CMakeLists.txt |   6 +-
+ xbmc/platform/posix/filesystem/SafeFile.cpp   | 419 ++++++++++++++++++
+ xbmc/platform/posix/filesystem/SafeFile.h     |  62 +++
+ xbmc/profiles/ProfileManager.cpp              |  97 ++--
+ xbmc/settings/CMakeLists.txt                  |   2 +
+ xbmc/settings/DisplaySettings.cpp             |   4 +-
+ xbmc/settings/HadesRepaired.cpp               |  48 ++
+ xbmc/settings/HadesRepaired.h                 |  18 +
+ xbmc/settings/MediaSettings.cpp               |   5 +-
+ xbmc/settings/MediaSourceSettings.cpp         |  22 +-
+ xbmc/settings/Settings.cpp                    |  79 ++--
+ xbmc/settings/Settings.h                      |   4 +-
+ xbmc/settings/ToneMapDefault.h                |   6 +-
+ xbmc/storage/MediaManager.cpp                 |  24 +-
+ xbmc/utils/CMakeLists.txt                     |   4 +
+ xbmc/utils/KeptXml.cpp                        | 241 ++++++++++
+ xbmc/utils/KeptXml.h                          |  94 ++++
+ xbmc/utils/XBMCTinyXML.cpp                    |  17 +-
+ xbmc/utils/XBMCTinyXML2.cpp                   |  19 +-
+ xbmc/utils/XmlSalvage.cpp                     | 218 +++++++++
+ xbmc/utils/XmlSalvage.h                       |  32 ++
+ xbmc/view/ViewStateSettings.cpp               |   3 +-
+ 31 files changed, 1387 insertions(+), 220 deletions(-)
+ create mode 100644 xbmc/platform/posix/filesystem/SafeFile.cpp
+ create mode 100644 xbmc/platform/posix/filesystem/SafeFile.h
+ create mode 100644 xbmc/settings/HadesRepaired.cpp
+ create mode 100644 xbmc/settings/HadesRepaired.h
+ create mode 100644 xbmc/utils/KeptXml.cpp
+ create mode 100644 xbmc/utils/KeptXml.h
+ create mode 100644 xbmc/utils/XmlSalvage.cpp
+ create mode 100644 xbmc/utils/XmlSalvage.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 1645cef5c1c434ca9ff1504348ee9d9e753e0ddf..f26cd42da68944741e55ccb8a2348f77dc37a9d6 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -33428,6 +33428,48 @@ msgctxt "#66450"
+ msgid "Songs left"
+ msgstr ""
+ 
++#. Hades (3.1.1): the title of a notice at the start, where a file of the settings was damaged and has been repaired. {0} is what it holds: #5, #13200, #20094, #1036, #66456, or an add-on
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66451"
++msgid "{0}: damaged file repaired"
++msgstr ""
++
++#. Hades (3.1.1): below #66451
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66452"
++msgid "The last good copy is in use."
++msgstr ""
++
++#. Hades (3.1.1): below #66451, where there was no good copy
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66453"
++msgid "Everything that could still be read is in use."
++msgstr ""
++
++#. Hades (3.1.1): the title of the notice where the damaged file had nothing that could be read. {0} as in #66451
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66454"
++msgid "{0}: damaged file"
++msgstr ""
++
++#. Hades (3.1.1): below #66454
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66455"
++msgid "It could not be read, so this starts again from the beginning."
++msgstr ""
++
++#. Hades (3.1.1): what #66451 and #66454 call the passwords of the network shares that Kodi remembers
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66456"
++msgid "Saved passwords"
++msgstr ""
++
++#. Hades (3.1.1): after #66452, #66453 or #66455 in the event log; {0} is a file name
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66457"
++msgid "The damaged file is kept as {0}"
++msgstr ""
++
+ #. Hades: help of the setting "Play GUI sounds" (34120). The names in quotes are the choices of that setting (34121 and 34123)
+ #: system/settings/settings.xml
+ msgctxt "#66480"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 91a92d726542bc34fe3ab3f214f941870510b70f..6ca1af6a268c55538a1aabb1d6439e7a6f34175d 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -1853,6 +1853,48 @@ msgctxt "#66450"
+ msgid "Songs left"
+ msgstr "Canciones restantes"
+ 
++#. Hades (3.1.1): the title of a notice at the start, where a file of the settings was damaged and has been repaired. {0} is what it holds: #5, #13200, #20094, #1036, #66456, or an add-on
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66451"
++msgid "{0}: damaged file repaired"
++msgstr "{0}: se reparó un archivo dañado"
++
++#. Hades (3.1.1): below #66451
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66452"
++msgid "The last good copy is in use."
++msgstr "Se usa la última copia buena."
++
++#. Hades (3.1.1): below #66451, where there was no good copy
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66453"
++msgid "Everything that could still be read is in use."
++msgstr "Se usa todo lo que aún se podía leer."
++
++#. Hades (3.1.1): the title of the notice where the damaged file had nothing that could be read. {0} as in #66451
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66454"
++msgid "{0}: damaged file"
++msgstr "{0}: archivo dañado"
++
++#. Hades (3.1.1): below #66454
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66455"
++msgid "It could not be read, so this starts again from the beginning."
++msgstr "No se pudo leer, así que esto vuelve a empezar de cero."
++
++#. Hades (3.1.1): what #66451 and #66454 call the passwords of the network shares that Kodi remembers
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66456"
++msgid "Saved passwords"
++msgstr "Contraseñas guardadas"
++
++#. Hades (3.1.1): after #66452, #66453 or #66455 in the event log; {0} is a file name
++#: xbmc/settings/HadesRepaired.cpp
++msgctxt "#66457"
++msgid "The damaged file is kept as {0}"
++msgstr "El archivo dañado se guarda como {0}"
++
+ msgctxt "#66480"
+ msgid "Configure how interface sounds are handled, such as menu navigation and important notifications. The sounds that a Blu-ray disc has for its own menu are played with the disc, unless this is \"Never\" or the audio of the disc is sent in passthrough, which nothing can be mixed into."
+ msgstr "Elige cómo se tratan los sonidos de la interfaz, como los de moverse por los menús y los avisos importantes. Los sonidos que un disco Blu-ray trae para su propio menú suenan con el disco, salvo que aquí esté «Nunca» o que el audio del disco se envíe en paso directo, donde no se puede mezclar nada."
+diff --git a/xbmc/PasswordManager.cpp b/xbmc/PasswordManager.cpp
+index 91a74e7dbe83460e2a80729642e1018b1d39d088..da183baeb0c90cbc03ba882508df3c22211b89c3 100644
+--- a/xbmc/PasswordManager.cpp
++++ b/xbmc/PasswordManager.cpp
+@@ -13,16 +13,17 @@
+ #include "profiles/ProfileManager.h"
+ #include "profiles/dialogs/GUIDialogLockSettings.h"
+ #include "settings/SettingsComponent.h"
+-#include "utils/FileUtils.h"
++#include "utils/KeptXml.h"
+ #include "utils/StringUtils.h"
+ #include "utils/XBMCTinyXML2.h"
+ #include "utils/XMLUtils.h"
+ #include "utils/log.h"
+ 
+-#include <cstring>
+ #include <mutex>
+ #include <utility>
+ 
++namespace KEPT = KODI::UTILS::KEPT;
++
+ CPasswordManager &CPasswordManager::GetInstance()
+ {
+   static CPasswordManager sPasswordManager;
+@@ -194,24 +195,13 @@ void CPasswordManager::Load()
+ 
+   const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+ 
+-  std::string passwordsFile = profileManager->GetUserDataItem("passwords.xml");
+-  if (CFileUtils::Exists(passwordsFile))
++  // Hades: or its copy, or what it has whole (KeptXml.h)
++  CXBMCTinyXML2 doc;
++  const KEPT::State state = KEPT::Load(profileManager->GetUserDataItem("passwords.xml"), KEPT::PASSWORDS, doc);
++  if (state == KEPT::State::READ || state == KEPT::State::PARTS)
+   {
+-    CXBMCTinyXML2 doc;
+-    if (!doc.LoadFile(passwordsFile))
+-    {
+-      CLog::LogF(LOGERROR, "Unable to load: {}, Line {}\n{}", passwordsFile, doc.ErrorLineNum(),
+-                 doc.ErrorStr());
+-      return;
+-    }
+-    const auto* root = doc.RootElement();
+-    if (root == nullptr)
+-      return;
+-
+-    if (std::strcmp(root->Value(), "passwords") != 0)
+-      return;
+     // read in our passwords
+-    const auto* path = root->FirstChildElement("path");
++    const auto* path = doc.RootElement()->FirstChildElement("path");
+     while (path != nullptr)
+     {
+       std::string from, to;
+@@ -259,7 +249,7 @@ void CPasswordManager::Save() const
+ 
+   const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+ 
+-  doc.SaveFile(profileManager->GetUserDataItem("passwords.xml"));
++  KEPT::Save(profileManager->GetUserDataItem("passwords.xml"), KEPT::PASSWORDS, doc);
+ }
+ 
+ std::string CPasswordManager::GetLookupPath(const CURL &url) const
+diff --git a/xbmc/addons/Addon.cpp b/xbmc/addons/Addon.cpp
+index 84415f0b33c8bcedf68502e89c62ada5a1ac2983..81f84d106f99c391b4b4a513389b73e7c67ae8ff 100644
+--- a/xbmc/addons/Addon.cpp
++++ b/xbmc/addons/Addon.cpp
+@@ -19,6 +19,7 @@
+ #include "filesystem/SpecialProtocol.h"
+ #include "settings/Settings.h"
+ #include "settings/lib/Setting.h"
++#include "utils/KeptXml.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/XMLUtils.h"
+@@ -367,12 +368,15 @@ bool CAddon::LoadUserSettings(AddonInstanceId id /* = ADDON_SETTINGS_ID */)
+     return true;
+   }
+ 
++  // Hades: with what a damaged one has whole. Where it has nothing the add-on starts as new: it could not even save
++  // again while the file was there
++  namespace KEPT = KODI::UTILS::KEPT;
+   CXBMCTinyXML doc;
+-  if (!doc.LoadFile(data.m_userSettingsPath))
++  const KEPT::State state = KEPT::Load(data.m_userSettingsPath, KEPT::ADDON, doc, Name());
++  if (state != KEPT::State::READ && state != KEPT::State::PARTS)
+   {
+-    CLog::Log(LOGERROR, "CAddon[{}]: failed to load addon settings from {}", ID(),
+-              data.m_userSettingsPath);
+-    return false;
++    GetSettings(id)->SetLoaded();
++    return true;
+   }
+ 
+   return SettingsFromXML(doc, false, id);
+@@ -404,7 +408,7 @@ bool CAddon::SaveSettings(AddonInstanceId id /* = ADDON_SETTINGS_ID */)
+   // create the XML file
+   CXBMCTinyXML doc;
+   if (SettingsToXML(doc, id))
+-    success = doc.SaveFile(data.m_userSettingsPath);
++    success = KODI::UTILS::KEPT::Save(data.m_userSettingsPath, KODI::UTILS::KEPT::ADDON, doc);
+ 
+   data.m_hasUserSettings = true;
+ 
+diff --git a/xbmc/application/ApplicationMessageHandling.cpp b/xbmc/application/ApplicationMessageHandling.cpp
+index 50ff8c541226513c15d04e748bcef8b3f0ee2ce6..2f6109ab5f795c45ed675a1ae470bce2d797304f 100644
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -61,6 +61,7 @@
+ #include "pvr/guilib/PVRGUIActionsRecordings.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "settings/HadesRepaired.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/ContentUtils.h"
+@@ -630,6 +631,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
+ 
+         m_app.DoneInitializing();
+ 
++        // Hades: the settings that were damaged and what is in use instead, at the start or of another profile
++        KODI::SETTINGS::TellRepaired();
++
+ #if defined(TARGET_LINUX)
+         // Hades: "Ask which system to use at startup": once the menus are there, so that every controller that works
+         // in them answers. Posted: whatever waits for the start does not wait for the answer
+diff --git a/xbmc/favourites/FavouritesService.cpp b/xbmc/favourites/FavouritesService.cpp
+index 5db477d0a8b441aa44570ab98dbcd23796084f9c..caf0943bd4ee4b8da776c1724b6f52b3f34a96df 100644
+--- a/xbmc/favourites/FavouritesService.cpp
++++ b/xbmc/favourites/FavouritesService.cpp
+@@ -19,6 +19,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "utils/ContentUtils.h"
+ #include "utils/FileUtils.h"
++#include "utils/KeptXml.h"
+ #include "utils/URIUtils.h"
+ #include "utils/XBMCTinyXML2.h"
+ #include "utils/log.h"
+@@ -27,6 +28,7 @@
+ #include <mutex>
+ 
+ using namespace KODI;
++namespace KEPT = KODI::UTILS::KEPT;
+ 
+ namespace
+ {
+@@ -104,17 +106,13 @@ bool IsMediasourceOfFavItemUnlocked(const std::shared_ptr<CFileItem>& item)
+ bool LoadFromFile(const std::string& strPath, CFileItemList& items)
+ {
+   CXBMCTinyXML2 doc;
+-  if (!doc.LoadFile(strPath))
++  const KEPT::State state = KEPT::Load(strPath, KEPT::FAVOURITES, doc);
++  if (state != KEPT::State::READ && state != KEPT::State::PARTS)
+   {
+-    CLog::Log(LOGERROR, "Unable to load {} (line {})", strPath, doc.ErrorLineNum());
++    CLog::Log(LOGDEBUG, "No favourites in {}", strPath);
+     return false;
+   }
+   auto* root = doc.RootElement();
+-  if (!root || strcmp(root->Value(), "favourites"))
+-  {
+-    CLog::Log(LOGERROR, "Favourites.xml doesn't contain the <favourites> root element");
+-    return false;
+-  }
+ 
+   auto* favourite = root->FirstChildElement("favourite");
+   while (favourite)
+@@ -216,7 +214,7 @@ bool CFavouritesService::Persist() const
+   }
+ 
+   auto path = URIUtils::AddFileToFolder(m_userDataFolder, "favourites.xml");
+-  return doc.SaveFile(path);
++  return KEPT::Save(path, KEPT::FAVOURITES, doc);
+ }
+ 
+ bool CFavouritesService::Save(const CFileItemList& items)
+diff --git a/xbmc/network/WakeOnAccess.cpp b/xbmc/network/WakeOnAccess.cpp
+index ba30bb6574ca7c2bf9a07090f5107d4778fffab4..74d14cbeaa1908d698f13fa85d02455ce98e92c8 100644
+--- a/xbmc/network/WakeOnAccess.cpp
++++ b/xbmc/network/WakeOnAccess.cpp
+@@ -27,6 +27,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/Setting.h"
++#include "utils/KeptXml.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
+@@ -804,8 +805,10 @@ void CWakeOnAccess::LoadFromXML()
+ {
+   bool enabled = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_POWERMANAGEMENT_WAKEONACCESS);
+ 
++  namespace KEPT = KODI::UTILS::KEPT;
+   CXBMCTinyXML2 xmlDoc;
+-  if (!xmlDoc.LoadFile(GetSettingFile()))
++  const KEPT::State state = KEPT::Load(GetSettingFile(), KEPT::WAKE_ON_ACCESS, xmlDoc);
++  if (state != KEPT::State::READ && state != KEPT::State::PARTS)
+   {
+     if (enabled)
+       CLog::LogF(LOGINFO, "unable to load:{}", GetSettingFile());
+@@ -813,11 +816,6 @@ void CWakeOnAccess::LoadFromXML()
+   }
+ 
+   auto* rootElement = xmlDoc.RootElement();
+-  if (StringUtils::CompareNoCase(rootElement->Value(), "onaccesswakeup"))
+-  {
+-    CLog::LogF(LOGERROR, "XML file {} doesn't contain <onaccesswakeup>", GetSettingFile());
+-    return;
+-  }
+ 
+   m_entries.clear();
+ 
+@@ -962,5 +960,5 @@ void CWakeOnAccess::SaveToXML()
+     }
+   }
+ 
+-  xmlDoc.SaveFile(GetSettingFile());
++  KODI::UTILS::KEPT::Save(GetSettingFile(), KODI::UTILS::KEPT::WAKE_ON_ACCESS, xmlDoc);
+ }
+diff --git a/xbmc/network/upnp/UPnPSettings.cpp b/xbmc/network/upnp/UPnPSettings.cpp
+index 868f74e103a56907d5c2908ff9e303d2c2d04a4e..95c0faa26ddd8baf0816e667e45b6504650305d4 100644
+--- a/xbmc/network/upnp/UPnPSettings.cpp
++++ b/xbmc/network/upnp/UPnPSettings.cpp
+@@ -9,7 +9,7 @@
+ #include "UPnPSettings.h"
+ 
+ #include "ServiceBroker.h"
+-#include "utils/FileUtils.h"
++#include "utils/KeptXml.h"
+ #include "utils/StringUtils.h"
+ #include "utils/XBMCTinyXML2.h"
+ #include "utils/XMLUtils.h"
+@@ -17,6 +17,8 @@
+ 
+ #include <mutex>
+ 
++namespace KEPT = KODI::UTILS::KEPT;
++
+ #define XML_UPNP          "upnpserver"
+ #define XML_SERVER_UUID   "UUID"
+ #define XML_SERVER_PORT   "Port"
+@@ -51,22 +53,12 @@ bool CUPnPSettings::Load(const std::string &file)
+ 
+   Clear();
+ 
+-  if (!CFileUtils::Exists(file))
+-    return false;
+-
+   CXBMCTinyXML2 doc;
+-  if (!doc.LoadFile(file))
+-  {
+-    m_logger->error("error loading {}, Line {}\n{}", file, doc.ErrorLineNum(), doc.ErrorStr());
++  const KEPT::State state = KEPT::Load(file, KEPT::UPNP_SERVER, doc);
++  if (state != KEPT::State::READ && state != KEPT::State::PARTS)
+     return false;
+-  }
+ 
+   auto* rootElement = doc.RootElement();
+-  if (!rootElement || !StringUtils::EqualsNoCase(rootElement->Value(), XML_UPNP))
+-  {
+-    m_logger->error("error loading {}, no <upnpserver> node", file);
+-    return false;
+-  }
+ 
+   // load settings
+   XMLUtils::GetString(rootElement, XML_SERVER_UUID, m_serverUUID);
+@@ -95,7 +87,7 @@ bool CUPnPSettings::Save(const std::string &file) const
+   XMLUtils::SetInt(rootNode, XML_RENDERER_PORT, m_rendererPort);
+ 
+   // save the file
+-  return doc.SaveFile(file);
++  return KEPT::Save(file, KEPT::UPNP_SERVER, doc);
+ }
+ 
+ void CUPnPSettings::Clear()
+diff --git a/xbmc/peripherals/devices/Peripheral.cpp b/xbmc/peripherals/devices/Peripheral.cpp
+index f053db7db7ad806e73cf29e8735a16f6e8001f1e..464390a0e2beddc10b9b8c2f5ab81eb6bcee6acf 100644
+--- a/xbmc/peripherals/devices/Peripheral.cpp
++++ b/xbmc/peripherals/devices/Peripheral.cpp
+@@ -29,6 +29,7 @@
+ #include "settings/SettingAddon.h"
+ #include "settings/lib/Setting.h"
+ #include "utils/FileUtils.h"
++#include "utils/KeptXml.h"
+ #include "utils/StringUtils.h"
+ #include "utils/XBMCTinyXML2.h"
+ #include "utils/XMLUtils.h"
+@@ -701,7 +702,7 @@ void CPeripheral::PersistSettings(bool bExiting /* = false */)
+     doc.RootElement()->InsertEndChild(nodeSetting);
+   }
+ 
+-  doc.SaveFile(m_strSettingsFile);
++  KODI::UTILS::KEPT::Save(m_strSettingsFile, KODI::UTILS::KEPT::PERIPHERAL, doc);
+ 
+   if (!bExiting)
+   {
+@@ -713,8 +714,10 @@ void CPeripheral::PersistSettings(bool bExiting /* = false */)
+ 
+ void CPeripheral::LoadPersistedSettings(void)
+ {
++  namespace KEPT = KODI::UTILS::KEPT;
+   CXBMCTinyXML2 doc;
+-  if (doc.LoadFile(m_strSettingsFileLoad))
++  const KEPT::State state = KEPT::Load(m_strSettingsFileLoad, KEPT::PERIPHERAL, doc);
++  if (state == KEPT::State::READ || state == KEPT::State::PARTS)
+   {
+     const auto* setting = doc.RootElement()->FirstChildElement("setting");
+     while (setting != nullptr)
+diff --git a/xbmc/platform/posix/filesystem/CMakeLists.txt b/xbmc/platform/posix/filesystem/CMakeLists.txt
+index 0dc4646284e9038d88202a903d1b1b11d364c6d2..da8c9bbd991aadff7049031ae59f1f156c68338c 100644
+--- a/xbmc/platform/posix/filesystem/CMakeLists.txt
++++ b/xbmc/platform/posix/filesystem/CMakeLists.txt
+@@ -1,9 +1,11 @@
+ set(SOURCES PosixDirectory.cpp
+-            PosixFile.cpp)
++            PosixFile.cpp
++            SafeFile.cpp)
+ 
+ set(HEADERS DirEntry.h
+             PosixDirectory.h
+-            PosixFile.h)
++            PosixFile.h
++            SafeFile.h)
+ 
+ if(TARGET ${APP_NAME_LC}::SmbClient)
+   list(APPEND SOURCES SMBContextPool.cpp
+diff --git a/xbmc/platform/posix/filesystem/SafeFile.cpp b/xbmc/platform/posix/filesystem/SafeFile.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..88bcbfee6ee68db0c6537b10ce5b29289bfebc27
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/SafeFile.cpp
+@@ -0,0 +1,419 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "SafeFile.h"
++
++#include <array>
++#include <cerrno>
++#include <climits>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#if defined(__linux__)
++#include <sys/xattr.h>
++#endif
++
++namespace KODI::PLATFORM::POSIX::SAFEFILE
++{
++namespace
++{
++constexpr const char* GOOD = ".good";
++constexpr std::array ASIDE = {".damaged", ".damaged-2", ".damaged-3"};
++constexpr mode_t NEW_FILE = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH; // (that of CPosixFile)
++
++class CFd
++{
++public:
++  explicit CFd(int fd) : m_fd(fd) {}
++  ~CFd() { Close(); }
++  CFd(const CFd&) = delete;
++  CFd& operator=(const CFd&) = delete;
++  bool operator!() const { return m_fd < 0; }
++  operator int() const { return m_fd; } // NOLINT
++  bool Close()
++  {
++    const int fd = m_fd;
++    m_fd = -1;
++    return fd < 0 || close(fd) == 0;
++  }
++
++private:
++  int m_fd;
++};
++
++//! errno as it is now, after whatever is done until the end
++class CKeepErrno
++{
++public:
++  ~CKeepErrno() { errno = m_errno; }
++
++private:
++  int m_errno = errno;
++};
++
++//! One at a time for each file, among the threads of this program
++std::mutex& MutexOf(const std::string& path)
++{
++  static std::array<std::mutex, 16> all;
++  return all[std::hash<std::string>{}(path) % all.size()];
++}
++
++std::string FolderOf(const std::string& path)
++{
++  const size_t slash = path.rfind('/');
++  return slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
++}
++
++//! A file system that knows nothing of it has nothing to wait for
++bool OnDisk(int fd)
++{
++  return fsync(fd) == 0 || errno == EINVAL || errno == ENOTSUP || errno == ENOSYS;
++}
++
++void FolderOnDisk(const std::string& path)
++{
++  CFd folder(open(FolderOf(path).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
++  if (!!folder)
++    fsync(folder);
++}
++
++bool WriteAll(int fd, std::string_view text)
++{
++  for (off_t at = 0; at < static_cast<off_t>(text.size());)
++  {
++    const ssize_t n = pwrite(fd, text.data() + at, text.size() - at, at);
++    if (n < 0 && errno == EINTR)
++      continue;
++    if (n <= 0)
++    {
++      if (n == 0)
++        errno = ENOSPC;
++      return false;
++    }
++    at += n;
++  }
++  return true;
++}
++
++bool NoRoom(int error)
++{
++  return error == ENOSPC || error == EDQUOT;
++}
++
++//! Room for the whole of it, without changing what is there. 0 where a file system cannot say
++int Reserve(int fd, size_t size)
++{
++#if defined(__linux__)
++  int r;
++  do
++    r = size ? fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, size) : 0;
++  while (r < 0 && errno == EINTR);
++  return r == 0 || !NoRoom(errno) ? 0 : -1;
++#else
++  return 0;
++#endif
++}
++
++//! Over what a file says now. Where there is no room it is left as it was
++bool WriteOver(int fd, std::string_view text)
++{
++  return Reserve(fd, text.size()) == 0 && WriteAll(fd, text) && ftruncate(fd, text.size()) == 0 && OnDisk(fd);
++}
++
++//! Attributes of somebody (an access list, those of the user) that a new file would not have
++bool HasAttributes(int fd)
++{
++#if defined(__linux__)
++  std::array<char, 4096> names;
++  const ssize_t size = flistxattr(fd, names.data(), names.size());
++  if (size < 0)
++    return errno == ERANGE;
++  for (ssize_t at = 0; at < size; at += strlen(&names[at]) + 1)
++    if (strncmp(&names[at], "security.", 9) != 0)
++      return true;
++#endif
++  return false;
++}
++
++bool Same(const struct stat& a, const struct stat& b)
++{
++  return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
++}
++
++State ReadFd(int fd, std::string& text)
++{
++  struct stat st;
++  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
++    return State::FAILED;
++  text.resize(st.st_size + 1);
++  size_t size = 0;
++  for (;;)
++  {
++    if (size == text.size())
++      text.resize(text.size() * 2);
++    const ssize_t n = read(fd, text.data() + size, text.size() - size);
++    if (n < 0 && errno == EINTR)
++      continue;
++    if (n <= 0)
++    {
++      // (what could be read before the error is of use to whoever recovers it)
++      text.resize(size);
++      return n == 0 ? State::READ : State::FAILED;
++    }
++    size += n;
++  }
++}
++
++State ReadPath(const std::string& path, std::string& text)
++{
++  text.clear();
++  const CFd file(open(path.c_str(), O_RDONLY | O_CLOEXEC));
++  if (!file)
++    return errno == ENOENT || errno == ENOTDIR ? State::MISSING : State::FAILED;
++  return ReadFd(file, text);
++}
++
++/*!
++ * The file there was stays as the copy, with the name that the new one takes from it a moment later. Where the disk does
++ * not know of two names for a file, or this is the only one it has room for, the copy there was is left
++ */
++void KeepBefore(const std::string& path, const std::string& copy)
++{
++  const std::string next = copy + ".new";
++  unlink(next.c_str());
++  if (link(path.c_str(), next.c_str()) == 0)
++    rename(next.c_str(), copy.c_str());
++  unlink(next.c_str()); // (rename() does nothing with two names of the same file)
++}
++
++/*!
++ * A new file with the text and with what the one there was says of itself
++ * \param room with no room for a new one: a file that is not needed, whose room it takes
++ * \param wait for it to be on the disk
++ * \return the file open, or -1 with errno set and nothing left
++ */
++int WriteBeside(const std::string& next, const struct stat* before, std::string_view text, const std::string& room, bool wait)
++{
++  const auto like = [before](int fd)
++  {
++    return !before || (fchown(fd, before->st_uid, before->st_gid) == 0 && fchmod(fd, before->st_mode & 07777) == 0);
++  };
++  const auto written = [text, wait](int fd) { return WriteAll(fd, text) && (!wait || OnDisk(fd)); };
++  const auto undone = [&next](int fd)
++  {
++    CKeepErrno keep;
++    close(fd);
++    unlink(next.c_str());
++    return -1;
++  };
++
++  unlink(next.c_str());
++  int fd = open(next.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, before ? S_IRUSR | S_IWUSR : NEW_FILE);
++  if (fd >= 0)
++  {
++    if (like(fd) && written(fd))
++      return fd;
++    undone(fd);
++  }
++  if (!NoRoom(errno) || room.empty())
++    return -1;
++
++  // the blocks of the last copy: who is saved now leaves the one that it replaces
++  const int error = errno;
++  struct stat st;
++  fd = open(room.c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
++  if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || Reserve(fd, text.size()) != 0 ||
++                  !like(fd) || rename(room.c_str(), next.c_str()) != 0))
++  {
++    close(fd);
++    fd = -1;
++  }
++  if (fd < 0)
++  {
++    errno = error;
++    return -1;
++  }
++  // (cut once it is written: cutting it first would give back what has just been reserved)
++  const off_t size = text.size();
++  return WriteAll(fd, text) && (st.st_size <= size || ftruncate(fd, size) == 0) && OnDisk(fd) ? fd : undone(fd);
++}
++
++//! As it always was, for a file that cannot be another
++bool WriteInPlace(const std::string& path, bool there, std::string_view text)
++{
++  CFd file(open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, NEW_FILE));
++  if (!file)
++    return false;
++  if (WriteOver(file, text))
++    return file.Close();
++  if (!there)
++  {
++    CKeepErrno keep;
++    unlink(path.c_str());
++  }
++  return false;
++}
++
++//! Takes the place of the one there was, if there was
++bool Replace(const std::string& next, const std::string& path)
++{
++  if (rename(next.c_str(), path.c_str()) == 0)
++    return true;
++  CKeepErrno keep;
++  unlink(next.c_str());
++  return false;
++}
++
++//! How many of the names of a file are of those that are left beside it here
++nlink_t OwnNames(const std::string& path, const struct stat& file)
++{
++  nlink_t names = 1;
++  for (const char* end : {GOOD, ASIDE[0], ASIDE[1], ASIDE[2]})
++  {
++    struct stat st;
++    names += lstat((path + end).c_str(), &st) == 0 && Same(st, file) ? 1 : 0;
++  }
++  return names;
++}
++
++std::string Aside(const std::string& path, const std::string* read)
++{
++  std::string text, to;
++  for (const char* end : ASIDE)
++  {
++    to = path + end;
++    struct stat st;
++    if (lstat(to.c_str(), &st) != 0)
++      break;
++    std::string there;
++    if (read && ReadPath(to, there) == State::READ && there == *read)
++      return to; // (it was, and could not be replaced since)
++  }
++
++  const std::string next = path + ".new";
++  unlink(next.c_str());
++  struct stat st;
++  if (link(path.c_str(), next.c_str()) != 0 &&
++      !(read && stat(path.c_str(), &st) == 0 && WriteBeside(next, &st, *read, {}, true)))
++    return rename(path.c_str(), to.c_str()) == 0 ? to : "";
++  return Replace(next, to) ? to : "";
++}
++
++bool SaveNew(const std::string& path, std::string_view text, Copy copy)
++{
++  struct stat st;
++  if (lstat(path.c_str(), &st) == 0) // (a link to nothing)
++    return WriteInPlace(path, true, text);
++  // (with nothing to lose, what many at once are, as the files of a library, waits once for the disk, as it did)
++  const bool many = copy == Copy::NONE;
++  const std::string next = path + ".new";
++  CFd file(WriteBeside(next, nullptr, text, {}, !many));
++  if (!file)
++    return errno != ENOENT && errno != EIO && !NoRoom(errno) && WriteInPlace(path, false, text);
++  if (!Replace(next, path))
++    return false;
++  if (many)
++    return OnDisk(file) && file.Close();
++  FolderOnDisk(path);
++  return true;
++}
++
++bool SaveText(const std::string& path, std::string_view text, Copy copy, const Whole& whole)
++{
++  // whoever could not write on it before cannot now either
++  int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
++  if (fd < 0 && errno == EACCES)
++    fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
++  if (fd < 0)
++    return errno == ENOENT && SaveNew(path, text, copy);
++
++  const CFd there(fd);
++  struct stat before;
++  if (fstat(there, &before) != 0)
++    return false;
++  if (!S_ISREG(before.st_mode))
++    return WriteInPlace(path, true, text);
++
++  std::string old;
++  const bool asked = copy == Copy::BEFORE && whole;
++  const bool read = (asked || before.st_size == static_cast<off_t>(text.size())) && ReadFd(there, old) == State::READ;
++  if (read && old == text)
++    return true;
++  const bool keep = asked && read && whole(old);
++  if (asked && !keep && before.st_size > 0)
++    Aside(path, read ? &old : nullptr);
++  if (stat(path.c_str(), &before) != 0)
++    return errno == ENOENT && SaveNew(path, text, copy);
++  if (before.st_nlink > OwnNames(path, before) || HasAttributes(there))
++    return WriteInPlace(path, true, text);
++
++  const std::string next = path + ".new", good = path + GOOD;
++  if (!!CFd(WriteBeside(next, &before, text, copy == Copy::BEFORE ? good : "", true)))
++  {
++    if (keep)
++      KeepBefore(path, good);
++    if (Replace(next, path))
++    {
++      FolderOnDisk(path);
++      return true;
++    }
++  }
++  if (errno == EIO) // (a disk that fails does not get what there is to write on)
++    return false;
++  struct stat st;
++  if (lstat(good.c_str(), &st) == 0 && Same(st, before))
++    unlink(good.c_str());
++  return WriteInPlace(path, true, text);
++}
++} // namespace
++
++std::string Target(const std::string& path)
++{
++  std::array<char, PATH_MAX> real;
++  return realpath(path.c_str(), real.data()) ? real.data() : path;
++}
++
++std::string CopyOf(const std::string& path)
++{
++  return Target(path) + GOOD;
++}
++
++State Read(const std::string& path, std::string& text)
++{
++  return ReadPath(path, text);
++}
++
++bool Save(const std::string& path, std::string_view text, Copy copy, const Whole& whole)
++{
++  const std::string target = Target(path);
++  std::unique_lock lock(MutexOf(target));
++  if (!SaveText(target, text, copy, whole))
++    return false;
++  if (copy == Copy::SAME && !SaveText(target + GOOD, text, Copy::NONE, {}))
++    unlink((target + GOOD).c_str()); // (what has been taken out does not stay there)
++  return true;
++}
++
++std::string SetAside(const std::string& path)
++{
++  const std::string target = Target(path);
++  std::unique_lock lock(MutexOf(target));
++  std::string text;
++  const State state = ReadPath(target, text);
++  if (state == State::MISSING)
++    return {};
++  const std::string to = Aside(target, state == State::READ ? &text : nullptr);
++  FolderOnDisk(target);
++  return to;
++}
++} // namespace KODI::PLATFORM::POSIX::SAFEFILE
+diff --git a/xbmc/platform/posix/filesystem/SafeFile.h b/xbmc/platform/posix/filesystem/SafeFile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..20d26fc4e9e662b451023c3cc0be6aeb24b0c802
+--- /dev/null
++++ b/xbmc/platform/posix/filesystem/SafeFile.h
+@@ -0,0 +1,62 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <functional>
++#include <string>
++#include <string_view>
++
++/*!
++ * \brief A file of the settings of somebody on a disk of this computer: what is saved is there whole, or what there was
++ *        before is. Writing over the file itself, as it was done, left it empty or half written where the power went, the
++ *        program ended or the disk was full.
++ *
++ * The new text goes to another file beside it, reaches the disk, and only then takes the place of the one there was. It
++ * keeps its owner and its permissions, and a symbolic link stays a link: what it points to is what changes. Where that
++ * cannot be done (a folder that is not to be written, a file with another name elsewhere or mounted by itself, attributes
++ * that a new one would not have) it is written in its place, as before, once it is known that there is room for it.
++ * With no room, nothing is touched. What is there already is not written again.
++ *
++ * Only the C library: tools/regress/kodi-host/settings/safefile_test.cpp of LibreELEC Hades runs it on a disk of its own.
++ */
++namespace KODI::PLATFORM::POSIX::SAFEFILE
++{
++//! What a file is asked before it stays as the one before (Copy::BEFORE): whether it is whole
++using Whole = std::function<bool(const std::string& text)>;
++
++enum class Copy
++{
++  NONE, //!< no other file is left
++  BEFORE, //!< the last whole one before this: no more is written for it
++  SAME, //!< the same text again, for what should not stay where it has been taken out
++};
++
++enum class State
++{
++  MISSING, //!< there is none
++  READ,
++  FAILED, //!< there is one, and it cannot be read
++};
++
++//! The last good copy of a file, and the file itself where it is a link
++std::string CopyOf(const std::string& path);
++std::string Target(const std::string& path);
++
++State Read(const std::string& path, std::string& text);
++
++//! \return false with errno set where it is not saved: the file is then as it was
++bool Save(const std::string& path, std::string_view text, Copy copy = Copy::NONE, const Whole& whole = {});
++
++/*!
++ * \brief Keep a file that cannot be read beside itself: <name>.damaged, and -2 and -3 for the next ones. It stays where it
++ *        is too, until another is saved over it, unless there is no other way of keeping it.
++ * \return where it is kept, empty where it could not be
++ */
++std::string SetAside(const std::string& path);
++} // namespace KODI::PLATFORM::POSIX::SAFEFILE
+diff --git a/xbmc/profiles/ProfileManager.cpp b/xbmc/profiles/ProfileManager.cpp
+index c839d291ab94b0924c6045322e11a53537064737..4c55d636460fa72e5b8475e82200b99d08dd3cb1 100644
+--- a/xbmc/profiles/ProfileManager.cpp
++++ b/xbmc/profiles/ProfileManager.cpp
+@@ -51,6 +51,7 @@
+ #endif
+ #include "threads/SingleLock.h"
+ #include "utils/FileUtils.h"
++#include "utils/KeptXml.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/XMLUtils.h"
+@@ -80,6 +81,7 @@
+ 
+ using namespace KODI;
+ using namespace XFILE;
++namespace KEPT = KODI::UTILS::KEPT;
+ 
+ static CProfile EmptyProfile;
+ 
+@@ -171,7 +173,6 @@ void CProfileManager::OnSettingsCleared()
+ 
+ bool CProfileManager::Load()
+ {
+-  bool ret = true;
+   const std::string file = PROFILES_FILE;
+ 
+   std::unique_lock lock(m_critical);
+@@ -179,81 +180,68 @@ bool CProfileManager::Load()
+   // clear out our profiles
+   m_profiles.clear();
+ 
+-  if (CFile::Exists(file))
++  // Hades: the list is saved once, when it is whole again in memory: it was saved with each profile that was read, with
++  // the ones that were still to be read missing. One that is damaged is not deleted (KeptXml.h)
++  CXBMCTinyXML profilesDoc;
++  const KEPT::State state = KEPT::Load(file, KEPT::PROFILES, profilesDoc);
++  if (state == KEPT::State::READ || state == KEPT::State::PARTS)
+   {
+-    CXBMCTinyXML profilesDoc;
+-    if (profilesDoc.LoadFile(file))
++    const TiXmlElement* rootElement = profilesDoc.RootElement();
++    XMLUtils::GetUInt(rootElement, XML_LAST_LOADED, m_lastUsedProfile);
++    XMLUtils::GetBoolean(rootElement, XML_LOGIN_SCREEN, m_usingLoginScreen);
++    XMLUtils::GetInt(rootElement, XML_AUTO_LOGIN, m_autoLoginProfile);
++    XMLUtils::GetInt(rootElement, XML_NEXTID, m_nextProfileId);
++
++    std::string defaultDir("special://home/userdata");
++    if (!CDirectory::Exists(defaultDir))
++      defaultDir = "special://xbmc/userdata";
++
++    const TiXmlElement* pProfile = rootElement->FirstChildElement(XML_PROFILE);
++    while (pProfile)
+     {
+-      const TiXmlElement *rootElement = profilesDoc.RootElement();
+-      if (rootElement && StringUtils::EqualsNoCase(rootElement->Value(), XML_PROFILES))
+-      {
+-        XMLUtils::GetUInt(rootElement, XML_LAST_LOADED, m_lastUsedProfile);
+-        XMLUtils::GetBoolean(rootElement, XML_LOGIN_SCREEN, m_usingLoginScreen);
+-        XMLUtils::GetInt(rootElement, XML_AUTO_LOGIN, m_autoLoginProfile);
+-        XMLUtils::GetInt(rootElement, XML_NEXTID, m_nextProfileId);
+-
+-        std::string defaultDir("special://home/userdata");
+-        if (!CDirectory::Exists(defaultDir))
+-          defaultDir = "special://xbmc/userdata";
+-
+-        const TiXmlElement* pProfile = rootElement->FirstChildElement(XML_PROFILE);
+-        while (pProfile)
+-        {
+-          CProfile profile(defaultDir);
+-          profile.Load(pProfile, GetNextProfileId());
+-          AddProfile(profile);
+-
+-          pProfile = pProfile->NextSiblingElement(XML_PROFILE);
+-        }
+-      }
+-      else
+-      {
+-        CLog::Log(LOGERROR, "CProfileManager: error loading {}, no <profiles> node", file);
+-        ret = false;
+-      }
+-    }
+-    else
+-    {
+-      CLog::Log(LOGERROR, "CProfileManager: error loading {}, Line {}\n{}", file,
+-                profilesDoc.ErrorRow(), profilesDoc.ErrorDesc());
+-      ret = false;
++      CProfile profile(defaultDir);
++      profile.Load(pProfile, GetNextProfileId());
++      InsertProfile(profile);
++
++      pProfile = pProfile->NextSiblingElement(XML_PROFILE);
+     }
+   }
+-  if (!ret)
+-  {
+-    CLog::Log(LOGERROR,
+-              "Failed to load profile - might be corrupted - falling back to master profile");
+-    m_profiles.clear();
+-    CFile::Delete(file);
+ 
+-    ret = true;
++  // add the master user, which is the first one of any list
++  if (m_profiles.empty() || (state == KEPT::State::PARTS && m_profiles.front().getId() != MASTER_PROFILE_ID))
++  {
++    InsertProfile(CProfile("special://masterprofile/", "Master user", MASTER_PROFILE_ID));
++    std::ranges::rotate(m_profiles, std::prev(m_profiles.end()));
+   }
+ 
+-  if (m_profiles.empty())
+-  { // add the master user
+-    CProfile profile("special://masterprofile/", "Master user", MASTER_PROFILE_ID);
+-    AddProfile(profile);
++  // the numbers that the list had say nothing where some of it was lost: whoever it is chooses
++  if (state == KEPT::State::PARTS)
++  {
++    m_lastUsedProfile = MASTER_PROFILE_ID;
++    m_autoLoginProfile = INVALID_PROFILE_ID;
++    m_usingLoginScreen = m_profiles.size() > 1;
+   }
+ 
+   // check the validity of the previous profile index
+   if (m_lastUsedProfile >= m_profiles.size())
+     m_lastUsedProfile = MASTER_PROFILE_ID;
+ 
+-  SetCurrentProfileId(m_lastUsedProfile);
++  SetCurrentProfileId(m_lastUsedProfile, false);
+ 
+   // check the validity of the auto login profile index
+   if (m_autoLoginProfile < INVALID_PROFILE_ID ||
+       m_autoLoginProfile >= static_cast<int>(m_profiles.size()))
+     m_autoLoginProfile = INVALID_PROFILE_ID;
+   else if (m_autoLoginProfile > INVALID_PROFILE_ID)
+-    SetCurrentProfileId(m_autoLoginProfile);
++    SetCurrentProfileId(m_autoLoginProfile, false);
+ 
+   // the login screen runs as the master profile, so if we're using this, we need to ensure
+   // we switch to the master profile
+   if (m_usingLoginScreen)
+-    SetCurrentProfileId(MASTER_PROFILE_ID);
++    SetCurrentProfileId(MASTER_PROFILE_ID, false);
+ 
+-  return ret;
++  Save();
++  return true;
+ }
+ 
+ bool CProfileManager::Save() const
+@@ -277,7 +265,7 @@ bool CProfileManager::Save() const
+     profile.Save(pRoot);
+ 
+   // save the file
+-  return xmlDoc.SaveFile(file);
++  return KEPT::Save(file, KEPT::PROFILES, xmlDoc);
+ }
+ 
+ void CProfileManager::Clear()
+@@ -441,7 +429,8 @@ bool CProfileManager::LoadProfileInternal(unsigned int index)
+   if (m_currentProfile != MASTER_PROFILE_ID)
+   {
+     CXBMCTinyXML doc;
+-    if (doc.LoadFile(URIUtils::AddFileToFolder(GetUserDataFolder(), "guisettings.xml")))
++    const auto state = KEPT::Load(URIUtils::AddFileToFolder(GetUserDataFolder(), "guisettings.xml"), KEPT::SETTINGS, doc);
++    if (state == KEPT::State::READ || state == KEPT::State::PARTS)
+     {
+       settings->LoadSetting(doc.RootElement(), CSettings::SETTING_MASTERLOCK_MAXRETRIES);
+       settings->LoadSetting(doc.RootElement(), CSettings::SETTING_MASTERLOCK_STARTUPLOCK);
+diff --git a/xbmc/settings/CMakeLists.txt b/xbmc/settings/CMakeLists.txt
+index e489e9da9d59c20518c2251ca80002784666ccc9..7aceeba2fd535a856adb572ae76d25b089cce2f8 100644
+--- a/xbmc/settings/CMakeLists.txt
++++ b/xbmc/settings/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(SOURCES AdvancedSettings.cpp
+             HadesRoom.cpp
+             HadesSpeakers.cpp
+             HadesProfilesKodi.cpp
++            HadesRepaired.cpp
+             HadesVoices.cpp
+             HadesSafeSignalKodi.cpp
+             LibExportSettings.cpp
+@@ -54,6 +55,7 @@ set(HEADERS AdvancedSettings.h
+             HadesProfiles.h
+             HadesProfilesFile.h
+             HadesProfilesKodi.h
++            HadesRepaired.h
+             HadesSafeSignal.h
+             HadesSafeSignalKodi.h
+             ISubSettings.h
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 601e4b15f6208416c7fc8ae52b8bb07a6dd3d8e5..d4ca96067f44a0269d9843e3dee159c244797ace 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -142,8 +142,8 @@ bool CDisplaySettings::Load(const TiXmlNode *settings)
+   const TiXmlElement *pElement = settings->FirstChildElement("resolutions");
+   if (!pElement)
+   {
+-    CLog::Log(LOGERROR, "CDisplaySettings: settings file doesn't contain <resolutions>");
+-    return false;
++    CLog::Log(LOGWARNING, "CDisplaySettings: settings file doesn't contain <resolutions>");
++    return true; // Hades: no calibration, and nothing wrong with the rest of the file
+   }
+ 
+   const TiXmlElement *pResolution = pElement->FirstChildElement("resolution");
+diff --git a/xbmc/settings/HadesRepaired.cpp b/xbmc/settings/HadesRepaired.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..422354834bc04df6856a08df8592801c03dfa2fa
+--- /dev/null
++++ b/xbmc/settings/HadesRepaired.cpp
+@@ -0,0 +1,48 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HadesRepaired.h"
++
++#include "ServiceBroker.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "events/EventLog.h"
++#include "events/NotificationEvent.h"
++#include "profiles/ProfileManager.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/SettingsComponent.h"
++#include "utils/KeptXml.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++
++#include <memory>
++#include <string>
++
++namespace KODI::SETTINGS
++{
++void TellRepaired()
++{
++  using How = UTILS::KEPT::Repaired::How;
++  const auto text = [](int id) { return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id); };
++
++  for (const auto& one : UTILS::KEPT::TakeRepaired())
++  {
++    const bool lost = one.how == How::NOTHING;
++    const std::string what = one.name.empty() ? text(one.label) : text(one.label) + " " + one.name;
++    const std::string title = StringUtils::Format(text(lost ? 66454 : 66451), what);
++    const std::string now = text(lost ? 66455 : (one.how == How::COPY ? 66452 : 66453));
++    CGUIDialogKaiToast::QueueNotification(lost ? CGUIDialogKaiToast::Warning : CGUIDialogKaiToast::Info, title, now,
++                                          TOAST_DISPLAY_TIME * 2);
++
++    const std::string kept =
++        one.aside.empty() ? now : now + " " + StringUtils::Format(text(66457), URIUtils::GetFileName(one.aside));
++    CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetEventLog().Add(
++        std::make_shared<CNotificationEvent>(title, kept, EventLevel::Warning));
++  }
++}
++} // namespace KODI::SETTINGS
+diff --git a/xbmc/settings/HadesRepaired.h b/xbmc/settings/HadesRepaired.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..615e4f327090ed3862aab9d06be3894fcc7a2e78
+--- /dev/null
++++ b/xbmc/settings/HadesRepaired.h
+@@ -0,0 +1,18 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \brief Says on the screen, and in the event log, which files of the settings were found damaged and what is in use
++ *        instead (utils/KeptXml.h). Once for each, when there is a screen to say it on
++ */
++namespace KODI::SETTINGS
++{
++void TellRepaired();
++}
+diff --git a/xbmc/settings/MediaSettings.cpp b/xbmc/settings/MediaSettings.cpp
+index 8c6defd3686a7f7438a052d54f24b0f236dc46c0..f964d3d6c399ab584fe5e36dd2da90b3bf921c3b 100644
+--- a/xbmc/settings/MediaSettings.cpp
++++ b/xbmc/settings/MediaSettings.cpp
+@@ -165,9 +165,8 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
+   }
+   else
+   {
+-    // Hades: settings without them are no profile of an earlier version (what Kodi reads before it
+-    // makes the file of a new profile from the defaults): the settings kept for files are not
+-    // looked at for them (ToneMapDefault.h)
++    // Hades: settings without them are no profile of an earlier version (ToneMapDefault.h): the
++    // settings kept for files are not looked at for them
+     m_toneMapFilesPending = HADES_TONEMAP::FilesPending(false, 0);
+   }
+ 
+diff --git a/xbmc/settings/MediaSourceSettings.cpp b/xbmc/settings/MediaSourceSettings.cpp
+index 9749858d240b350b6bafe4a6e3033a41a86192a9..329372ec579ebfcd1bd46f04dc024dc4fc005414 100644
+--- a/xbmc/settings/MediaSourceSettings.cpp
++++ b/xbmc/settings/MediaSourceSettings.cpp
+@@ -15,7 +15,7 @@
+ #include "network/WakeOnAccess.h"
+ #include "profiles/ProfileManager.h"
+ #include "settings/SettingsComponent.h"
+-#include "utils/FileUtils.h"
++#include "utils/KeptXml.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/XBMCTinyXML2.h"
+@@ -25,6 +25,8 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++namespace KEPT = KODI::UTILS::KEPT;
++
+ namespace
+ {
+ constexpr const char* SOURCES_FILE = "sources.xml";
+@@ -78,23 +80,15 @@ bool CMediaSourceSettings::Load(const std::string& file)
+ {
+   Clear();
+ 
+-  if (!CFileUtils::Exists(file))
++  // load xml file (Hades: or its last good copy, or what it has whole: KeptXml.h)
++  CXBMCTinyXML2 xmlDoc;
++  const KEPT::State state = KEPT::Load(file, KEPT::SOURCES, xmlDoc);
++  if (state != KEPT::State::READ && state != KEPT::State::PARTS)
+     return false;
+ 
+   CLog::Log(LOGINFO, "CMediaSourceSettings: loading media sources from {}", file);
+ 
+-  // load xml file
+-  CXBMCTinyXML2 xmlDoc;
+-  if (!xmlDoc.LoadFile(file))
+-  {
+-    CLog::Log(LOGERROR, "CMediaSourceSettings: error loading {}: Line {}, {}", file,
+-              xmlDoc.ErrorLineNum(), xmlDoc.ErrorStr());
+-    return false;
+-  }
+-
+   const tinyxml2::XMLElement* rootElement = xmlDoc.RootElement();
+-  if (!rootElement || !StringUtils::EqualsNoCase(rootElement->Value(), XML_SOURCES))
+-    CLog::Log(LOGERROR, "CMediaSourceSettings: sources.xml file does not contain <sources>");
+ 
+   // parse sources
+   std::string dummy;
+@@ -132,7 +126,7 @@ bool CMediaSourceSettings::Save(const std::string& file) const
+ 
+   CWakeOnAccess::GetInstance().QueueMACDiscoveryForAllRemotes();
+ 
+-  return doc.SaveFile(file);
++  return KEPT::Save(file, KEPT::SOURCES, doc);
+ }
+ 
+ void CMediaSourceSettings::Clear()
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 3ff42875ca11b61fd532bf203434a0806db1a36d..b67dfd54d3da5a8fdcc587d88e67785897b080b1 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -53,6 +53,7 @@
+ #include "settings/SubtitlesSettings.h"
+ #include "settings/lib/SettingsManager.h"
+ #include "utils/CharsetConverter.h"
++#include "utils/KeptXml.h"
+ #include "utils/MemUtils.h"
+ #include "utils/RssManager.h"
+ #include "utils/StringUtils.h"
+@@ -314,24 +315,42 @@ bool CSettings::Load()
+ 
+ bool CSettings::Load(const std::string &file)
+ {
+-  CXBMCTinyXML xmlDoc;
++  namespace KEPT = KODI::UTILS::KEPT;
+   bool updated = false;
+-  const bool there = XFILE::CFile::Exists(file) && xmlDoc.LoadFile(file);
+-  // Hades: with the safe picture, where a phone asked for it while Kodi did not run
+-  const bool safe = there && KODI::SETTINGS::SAFE_SIGNAL::AtLoad(xmlDoc.RootElement(), file);
+-  if (!there || !Load(xmlDoc.RootElement(), updated))
++  bool safe = false;
++  const auto load = [&](TiXmlElement* root)
++  {
++    // Hades: with the safe picture, where a phone asked for it while Kodi did not run
++    safe = KODI::SETTINGS::SAFE_SIGNAL::AtLoad(root, file) || safe;
++    return Load(root, updated);
++  };
++
++  CXBMCTinyXML xmlDoc;
++  const KEPT::State state = KEPT::Load(file, KEPT::SETTINGS, xmlDoc);
++  // Hades: what comes after a part that was lost in a damaged file is read all the same
++  if (state == KEPT::State::PARTS && !xmlDoc.RootElement()->FirstChild("viewstates"))
++    xmlDoc.RootElement()->InsertEndChild(TiXmlElement("viewstates"));
++  const bool there = state == KEPT::State::READ || state == KEPT::State::PARTS;
++  bool save = true;
++  if (there && load(xmlDoc.RootElement()))
++    // if the settings had to be updated, we need to save the changes
++    save = updated || safe;
++  else
+   {
+     CLog::Log(LOGERROR, "CSettings: unable to load settings from {}, creating new default settings",
+               file);
+-    if (!Reset())
+-      return false;
+-
+-    if (!Load(file))
++    // Hades: nobody's settings are deleted: what cannot be used stays beside the new ones
++    if (there)
++      KEPT::SetAside(file, KEPT::SETTINGS);
++    Unload();
++    CXBMCTinyXML defaults;
++    if (!ToXml(defaults) || !load(defaults.RootElement()))
+       return false;
+   }
+-  // if the settings had to be updated, we need to save the changes
+-  else if (updated || safe)
+-    return Save(file);
++
++  // Hades: a disk with no room, or that is not to be written, does not keep Kodi from starting
++  if (save && !Save(file))
++    CLog::Log(LOGWARNING, "CSettings: the settings in use are not saved to {}", file);
+ 
+   return true;
+ }
+@@ -352,17 +371,16 @@ bool CSettings::Save()
+ bool CSettings::Save(const std::string& file) const
+ {
+   CXBMCTinyXML xmlDoc;
++  return ToXml(xmlDoc) && KODI::UTILS::KEPT::Save(file, KODI::UTILS::KEPT::SETTINGS, xmlDoc);
++}
++
++bool CSettings::ToXml(CXBMCTinyXML& xmlDoc) const
++{
+   if (!SaveValuesToXml(xmlDoc))
+     return false;
+ 
+   TiXmlElement* root = xmlDoc.RootElement();
+-  if (!root)
+-    return false;
+-
+-  if (!Save(root))
+-    return false;
+-
+-  return xmlDoc.SaveFile(file);
++  return root && Save(root);
+ }
+ 
+ bool CSettings::Save(TiXmlNode* root) const
+@@ -946,26 +964,3 @@ void CSettings::UninitializeISettingCallbacks()
+   GetSettingsManager()->UnregisterCallback(&g_hadesTakeOverSync);
+ #endif
+ }
+-
+-bool CSettings::Reset()
+-{
+-  const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+-
+-  const std::string settingsFile = profileManager->GetSettingsFile();
+-
+-  // try to delete the settings file
+-  if (XFILE::CFile::Exists(settingsFile, false) && !XFILE::CFile::Delete(settingsFile))
+-    CLog::Log(LOGWARNING, "Unable to delete old settings file at {}", settingsFile);
+-
+-  // unload any loaded settings
+-  Unload();
+-
+-  // try to save the default settings
+-  if (!Save())
+-  {
+-    CLog::Log(LOGWARNING, "Failed to save the default settings to {}", settingsFile);
+-    return false;
+-  }
+-
+-  return true;
+-}
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 6f6c61e2ab805b4706ddee0fd1744529f98be68d..80e2eca72c77b45ce31f5e268e7024eae9201507 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -1216,7 +1216,9 @@ private:
+   bool Load(const TiXmlNode* settings) override;
+ 
+   bool Initialize(const std::string &file);
+-  bool Reset();
++
++  //! Hades: what is saved of the settings there are
++  bool ToXml(CXBMCTinyXML& xmlDoc) const;
+ 
+   std::set<ISubSettings*> m_subSettings;
+ };
+diff --git a/xbmc/settings/ToneMapDefault.h b/xbmc/settings/ToneMapDefault.h
+index 6956e2925967fedac158aa4480e54baa2a3e0f8b..374378406d9e599deb9ae6b76b5c265d891a2cb6 100644
+--- a/xbmc/settings/ToneMapDefault.h
++++ b/xbmc/settings/ToneMapDefault.h
+@@ -57,10 +57,8 @@ constexpr int MethodLoaded(bool present, int method, int marker)
+  *        a file up to 1.0 is the default method from then on
+  * \param present the settings read have the defaults of the video settings at all. A file that
+  *        Kodi wrote always has them; settings without them are not a profile of an earlier
+- *        version: Kodi reads its sub-settings (this among them) from such settings before it makes
+- *        the file of a new profile (seen in QEMU with a profile that had no guisettings.xml: the
+- *        sub-settings say what they miss, then "unable to load settings ... creating new default
+- *        settings", CSettings::Load() -> Reset() -> Save()). Nothing is looked at for them.
++ *        version: they are the ones of a first start, a file with a few settings only, or what
++ *        could still be read of a damaged file. Nothing is looked at for them.
+  * \param filesMarker <hadestonemapfiles> of the file, 0 where there is none; 1 once it is done
+  */
+ constexpr bool FilesPending(bool present, int filesMarker)
+diff --git a/xbmc/storage/MediaManager.cpp b/xbmc/storage/MediaManager.cpp
+index 85c57128440d4ca589fed69d6fa7145fe270ec0d..8109f44dcf3bd24a9fbd98d3e825edc866f767f1 100644
+--- a/xbmc/storage/MediaManager.cpp
++++ b/xbmc/storage/MediaManager.cpp
+@@ -43,6 +43,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/FileUtils.h"
++#include "utils/KeptXml.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/XBMCTinyXML2.h"
+@@ -286,28 +287,17 @@ void CMediaManager::LoadSources()
+   LoadAddonSources();
+ 
+   // No more work to do if mediasources.xml doesn't exist
+-  if (!XFILE::CFile::Exists(MEDIA_SOURCES_XML))
+-  {
+-    CLog::Log(LOGDEBUG, "No media sources file at {}", MEDIA_SOURCES_XML);
+-    return;
+-  }
+-
+-  // load xml file...
++  // (Hades: one that is damaged is its last good copy, or what it has whole: KeptXml.h)
++  namespace KEPT = KODI::UTILS::KEPT;
+   CXBMCTinyXML2 xmlDoc;
+-  if (!xmlDoc.LoadFile(MEDIA_SOURCES_XML))
++  const KEPT::State state = KEPT::Load(MEDIA_SOURCES_XML, KEPT::NETWORK_PLACES, xmlDoc);
++  if (state != KEPT::State::READ && state != KEPT::State::PARTS)
+   {
+-    CLog::Log(LOGERROR, "Error loading {}, Line {} ({})", MEDIA_SOURCES_XML, xmlDoc.ErrorLineNum(),
+-              xmlDoc.ErrorStr());
++    CLog::Log(LOGDEBUG, "No media sources file at {}", MEDIA_SOURCES_XML);
+     return;
+   }
+ 
+   auto* pRootElement = xmlDoc.RootElement();
+-  if (!pRootElement || StringUtils::CompareNoCase(pRootElement->Value(), "mediasources") != 0)
+-  {
+-    CLog::Log(LOGERROR, "Error loading {}, missing root <mediasources> element", MEDIA_SOURCES_XML);
+-    return;
+-  }
+-
+   // load the <network> block
+   auto* pNetwork = pRootElement->FirstChildElement("network");
+   if (pNetwork)
+@@ -349,7 +339,7 @@ bool CMediaManager::SaveSources()
+       networkNode->InsertEndChild(locationNode);
+     }
+   }
+-  return doc.SaveFile(MEDIA_SOURCES_XML);
++  return KODI::UTILS::KEPT::Save(MEDIA_SOURCES_XML, KODI::UTILS::KEPT::NETWORK_PLACES, doc);
+ }
+ 
+ void CMediaManager::GetLocalDrives(std::vector<CMediaSource>& localDrives, bool includeQ)
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index af550fce0dd82af499f135384cef774a3392f2f8..cb147231f5fbd44e21ab7250ee93390472d5eee3 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -43,6 +43,7 @@ set(SOURCES ActorProtocol.cpp
+             InfoLoader.cpp
+             JSONVariantParser.cpp
+             JSONVariantWriter.cpp
++            KeptXml.cpp
+             LabelFormatter.cpp
+             LangCodeExpander.cpp
+             LanguageTag.cpp
+@@ -86,6 +87,7 @@ set(SOURCES ActorProtocol.cpp
+             Vector.cpp
+             XBMCTinyXML.cpp
+             XBMCTinyXML2.cpp
++            XmlSalvage.cpp
+             XMLUtils.cpp)
+ 
+ set(HEADERS ActorProtocol.h
+@@ -162,6 +164,7 @@ set(HEADERS ActorProtocol.h
+             IXmlDeserializable.h
+             JSONVariantParser.h
+             JSONVariantWriter.h
++            KeptXml.h
+             LabelFormatter.h
+             LangCodeExpander.h
+             LanguageTag.h
+@@ -240,6 +243,7 @@ set(HEADERS ActorProtocol.h
+             Vector.h
+             XBMCTinyXML.h
+             XBMCTinyXML2.h
++            XmlSalvage.h
+             XMLUtils.h
+             XTimeUtils.h)
+ 
+diff --git a/xbmc/utils/KeptXml.cpp b/xbmc/utils/KeptXml.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..49c0ab97c71ebf9b2dc626a771e1b57d04b745e1
+--- /dev/null
++++ b/xbmc/utils/KeptXml.cpp
+@@ -0,0 +1,241 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "KeptXml.h"
++
++#include "URL.h"
++#include "filesystem/DirectoryCache.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/XBMCTinyXML.h"
++#include "utils/XBMCTinyXML2.h"
++#include "utils/XmlSalvage.h"
++#include "utils/log.h"
++#if defined(TARGET_POSIX)
++#include "platform/posix/filesystem/SafeFile.h"
++#endif
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++#include <utility>
++
++namespace KODI::UTILS::KEPT
++{
++namespace
++{
++//! Reads a text into a document: whether it is whole and of its kind
++using Take = std::function<bool(const std::string& text)>;
++
++std::mutex g_mutex;
++std::vector<Repaired> g_repaired;
++
++std::string RootOf(const Kind& kind)
++{
++  const std::string_view start(kind.start);
++  return std::string(start.substr(1, start.find_first_of(" >") - 1));
++}
++
++bool TakeInto(CXBMCTinyXML& doc, const std::string& root, const std::string& text)
++{
++  doc.Clear();
++  doc.ClearError();
++  doc.Parse(text);
++  return !doc.Error() && doc.RootElement() && StringUtils::EqualsNoCase(doc.RootElement()->Value(), root);
++}
++
++bool TakeInto(CXBMCTinyXML2& doc, const std::string& root, const std::string& text)
++{
++  doc.Clear();
++  doc.Parse(std::string_view(text));
++  return !doc.Error() && doc.RootElement() && StringUtils::EqualsNoCase(doc.RootElement()->Value(), root);
++}
++
++std::string TextOf(const CXBMCTinyXML& doc)
++{
++  TiXmlPrinter printer;
++  doc.Accept(&printer);
++  return {printer.CStr(), printer.Size()};
++}
++
++std::string TextOf(const CXBMCTinyXML2& doc)
++{
++  tinyxml2::XMLPrinter printer;
++  doc.Accept(&printer);
++  return {printer.CStr(), static_cast<size_t>(printer.CStrSize() - 1)}; // (its zero is not of the file)
++}
++
++#if defined(TARGET_POSIX)
++namespace SAFE = KODI::PLATFORM::POSIX::SAFEFILE;
++
++//! Where it is on a disk of this computer, empty where it is not
++std::string LocalPath(const std::string& file)
++{
++  const std::string path = CSpecialProtocol::TranslatePath(URIUtils::SubstitutePath(file));
++  return path.starts_with('/') && path.find("://") == std::string::npos ? path : "";
++}
++
++bool SaveLocal(const std::string& file,
++               const std::string& path,
++               std::string_view text,
++               Copy copy,
++               const SAFE::Whole& whole)
++{
++  const auto left = copy == Copy::BEFORE ? SAFE::Copy::BEFORE
++                                         : (copy == Copy::SAME ? SAFE::Copy::SAME : SAFE::Copy::NONE);
++  if (!SAFE::Save(path, text, left, whole))
++  {
++    CLog::LogF(LOGERROR, "{} is not saved ({})", CURL::GetRedacted(file), std::strerror(errno));
++    return false;
++  }
++  g_directoryCache.AddFile(CURL(URIUtils::SubstitutePath(file)));
++  return true;
++}
++
++State Recover(const std::string& file, const std::string& path, const Kind& kind, const std::string& name,
++              const std::string& damaged, bool empty, const Take& take)
++{
++  Repaired found{Repaired::How::NOTHING, kind.label, name, empty ? "" : SAFE::SetAside(path)};
++  std::string text;
++  if (kind.copy != Copy::NONE && SAFE::Read(SAFE::CopyOf(path), text) == SAFE::State::READ && take(text))
++    found.how = Repaired::How::COPY;
++  else if (Salvaged some = SalvageXml(damaged, kind.start, kind.depth); some.parts && take(some.text))
++  {
++    found.how = Repaired::How::PARTS;
++    text = std::move(some.text);
++  }
++
++  const char* now = "nothing of it can be read";
++  if (found.how != Repaired::How::NOTHING)
++  {
++    now = found.how == Repaired::How::COPY ? "its last good copy is read" : "what it has whole is read";
++    SaveLocal(file, path, text, Copy::NONE, {});
++  }
++  else if (empty || !found.aside.empty())
++  {
++    // (so that the next start finds none, and does not say it again)
++    XFILE::CFile::Delete(file);
++  }
++  CLog::LogF(LOGERROR, "{} is {}: {}{}", CURL::GetRedacted(file), empty ? "empty" : "damaged", now,
++             found.aside.empty() ? "" : ". It is kept as " + CURL::GetRedacted(found.aside));
++
++  const State state = found.how == Repaired::How::COPY    ? State::READ
++                      : found.how == Repaired::How::PARTS ? State::PARTS
++                                                          : State::LOST;
++  if (kind.label)
++  {
++    std::unique_lock lock(g_mutex);
++    g_repaired.push_back(std::move(found));
++  }
++  return state;
++}
++#endif
++
++State LoadInto(const std::string& file, const Kind& kind, const std::string& name, const Take& take)
++{
++#if defined(TARGET_POSIX)
++  if (const std::string path = LocalPath(file); !path.empty())
++  {
++    std::string text;
++    const SAFE::State state = SAFE::Read(path, text);
++    if (state == SAFE::State::MISSING)
++      return State::MISSING;
++    const bool read = state == SAFE::State::READ;
++    return read && take(text) ? State::READ : Recover(file, path, kind, name, text, read && text.empty(), take);
++  }
++#endif
++  if (!XFILE::CFile::Exists(file))
++    return State::MISSING;
++  std::vector<uint8_t> all;
++  if (XFILE::CFile from; from.LoadFile(file, all) > 0 && take(std::string(all.begin(), all.end())))
++    return State::READ;
++  CLog::LogF(LOGERROR, "{} cannot be read", CURL::GetRedacted(file));
++  return State::LOST;
++}
++
++bool SaveAs(const std::string& file, std::string_view text, Copy copy, const Take& whole)
++{
++#if defined(TARGET_POSIX)
++  if (const std::string path = LocalPath(file); !path.empty())
++    return SaveLocal(file, path, text, copy, whole);
++#endif
++  XFILE::CFile to;
++  if (!to.OpenForWrite(file, true) || to.Write(text.data(), text.size()) != static_cast<ssize_t>(text.size()))
++    return false;
++  to.Flush();
++  return true;
++}
++
++template<class Doc>
++State LoadDoc(const std::string& file, const Kind& kind, Doc& doc, const std::string& name)
++{
++  const std::string root = RootOf(kind);
++  return LoadInto(file, kind, name, [&](const std::string& text) { return TakeInto(doc, root, text); });
++}
++
++template<class Doc>
++bool SaveDoc(const std::string& file, const Kind& kind, const Doc& doc)
++{
++  return SaveAs(file, TextOf(doc), kind.copy,
++                [root = RootOf(kind)](const std::string& text)
++                {
++                  Doc before;
++                  return TakeInto(before, root, text);
++                });
++}
++} // namespace
++
++State Load(const std::string& file, const Kind& kind, CXBMCTinyXML& doc, const std::string& name)
++{
++  return LoadDoc(file, kind, doc, name);
++}
++
++State Load(const std::string& file, const Kind& kind, CXBMCTinyXML2& doc, const std::string& name)
++{
++  return LoadDoc(file, kind, doc, name);
++}
++
++bool Save(const std::string& file, const Kind& kind, const CXBMCTinyXML& doc)
++{
++  return SaveDoc(file, kind, doc);
++}
++
++bool Save(const std::string& file, const Kind& kind, const CXBMCTinyXML2& doc)
++{
++  return SaveDoc(file, kind, doc);
++}
++
++bool SaveText(const std::string& file, std::string_view text)
++{
++  return SaveAs(file, text, Copy::NONE, {});
++}
++
++void SetAside(const std::string& file, const Kind& kind)
++{
++#if defined(TARGET_POSIX)
++  const std::string path = LocalPath(file);
++  if (path.empty())
++    return;
++  Repaired found{Repaired::How::NOTHING, kind.label, {}, SAFE::SetAside(path)};
++  CLog::LogF(LOGERROR, "{} cannot be used{}", CURL::GetRedacted(file),
++             found.aside.empty() ? "" : ". It is kept as " + CURL::GetRedacted(found.aside));
++  std::unique_lock lock(g_mutex);
++  g_repaired.push_back(std::move(found));
++#endif
++}
++
++std::vector<Repaired> TakeRepaired()
++{
++  std::unique_lock lock(g_mutex);
++  return std::exchange(g_repaired, {});
++}
++} // namespace KODI::UTILS::KEPT
+diff --git a/xbmc/utils/KeptXml.h b/xbmc/utils/KeptXml.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7526e3f7e6c5cf63650f7f6721cbe5a66f3559e7
+--- /dev/null
++++ b/xbmc/utils/KeptXml.h
+@@ -0,0 +1,94 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <functional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++class CXBMCTinyXML;
++class CXBMCTinyXML2;
++
++/*!
++ * \brief The files that hold what somebody has set, whole or not at all: how they are saved, and what is read where one is
++ *        damaged (by a version that wrote over it, by another program or by the disk).
++ *
++ * In this order: the last good copy, which stays beside the file; what the damaged one has whole; and nothing. The damaged
++ * one is kept as <name>.damaged, and what was recovered is saved in its place. One that is not there is not recovered:
++ * deleting it is how its settings are put back. On another computer (smb://, nfs://) a file is read and saved as always,
++ * and one that is damaged is left as it is.
++ */
++namespace KODI::UTILS::KEPT
++{
++enum class Copy
++{
++  NONE, //!< saved whole, with no copy beside
++  BEFORE, //!< the last good one before this stays beside
++  SAME, //!< the same one twice: who takes a password out does not find it there
++};
++
++struct Kind
++{
++  const char* start; //!< the tag that holds everything, as it is written
++  int depth; //!< see SalvageXml()
++  Copy copy;
++  int label; //!< the string that names it for whoever is told, 0 to tell nobody
++};
++
++inline constexpr Kind SETTINGS{"<settings version=\"2\">", 1, Copy::BEFORE, 5};
++inline constexpr Kind PROFILES{"<profiles>", 1, Copy::BEFORE, 13200};
++inline constexpr Kind SOURCES{"<sources>", 2, Copy::BEFORE, 20094};
++inline constexpr Kind PASSWORDS{"<passwords>", 1, Copy::SAME, 66456};
++inline constexpr Kind FAVOURITES{"<favourites>", 1, Copy::BEFORE, 1036};
++inline constexpr Kind NETWORK_PLACES{"<mediasources>", 2, Copy::BEFORE, 20094};
++inline constexpr Kind WAKE_ON_ACCESS{"<onaccesswakeup>", 1, Copy::BEFORE, 0};
++inline constexpr Kind UPNP_SERVER{"<upnpserver>", 1, Copy::BEFORE, 0};
++inline constexpr Kind ADDON{"<settings version=\"2\">", 1, Copy::NONE, 24000};
++inline constexpr Kind PERIPHERAL{"<settings>", 1, Copy::NONE, 0};
++
++enum class State
++{
++  MISSING, //!< there is none
++  READ, //!< the document has it, whole, be it the last good copy
++  PARTS, //!< the document has what was whole of it: others were lost
++  LOST, //!< there was one, and nothing of it can be read
++};
++
++//! \param name what it is of, where its kind does not say it (an add-on)
++State Load(const std::string& file, const Kind& kind, CXBMCTinyXML& doc, const std::string& name = {});
++State Load(const std::string& file, const Kind& kind, CXBMCTinyXML2& doc, const std::string& name = {});
++
++//! \return false where it is not saved: the file is then as it was
++bool Save(const std::string& file, const Kind& kind, const CXBMCTinyXML& doc);
++bool Save(const std::string& file, const Kind& kind, const CXBMCTinyXML2& doc);
++
++//! Any other file, whole or not at all: what SaveFile() of the two documents does
++bool SaveText(const std::string& file, std::string_view text);
++
++//! A file whose document cannot be used although it is whole: kept as a damaged one is
++void SetAside(const std::string& file, const Kind& kind);
++
++struct Repaired
++{
++  enum class How
++  {
++    COPY,
++    PARTS,
++    NOTHING,
++  };
++  How how;
++  int label;
++  std::string name;
++  std::string aside; //!< where the damaged one is, empty where it could not be kept
++};
++
++//! What has been found damaged and nobody has been told yet
++std::vector<Repaired> TakeRepaired();
++} // namespace KODI::UTILS::KEPT
+diff --git a/xbmc/utils/XBMCTinyXML.cpp b/xbmc/utils/XBMCTinyXML.cpp
+index 778616566b01f7840485fa9e9cf6c5601cc1bfc4..6867cd915924b9702bffdbf1e351262257b35702 100644
+--- a/xbmc/utils/XBMCTinyXML.cpp
++++ b/xbmc/utils/XBMCTinyXML.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "XBMCTinyXML.h"
+ 
++#include "KeptXml.h"
+ #include "LangInfo.h"
+ #include "RegExp.h"
+ #include "filesystem/File.h"
+@@ -105,18 +106,10 @@ bool CXBMCTinyXML::SaveFile(const char *_filename) const
+ 
+ bool CXBMCTinyXML::SaveFile(const std::string& filename) const
+ {
+-  XFILE::CFile file;
+-  if (file.OpenForWrite(filename, true))
+-  {
+-    TiXmlPrinter printer;
+-    Accept(&printer);
+-    bool suc = file.Write(printer.CStr(), printer.Size()) == static_cast<ssize_t>(printer.Size());
+-    if (suc)
+-      file.Flush();
+-
+-    return suc;
+-  }
+-  return false;
++  // Hades: whole, or as it was (KeptXml.h)
++  TiXmlPrinter printer;
++  Accept(&printer);
++  return KODI::UTILS::KEPT::SaveText(filename, {printer.CStr(), printer.Size()});
+ }
+ 
+ bool CXBMCTinyXML::Parse(const std::string& data, const std::string& dataCharset)
+diff --git a/xbmc/utils/XBMCTinyXML2.cpp b/xbmc/utils/XBMCTinyXML2.cpp
+index eed58a31a1e0cf13bdaa9415d3a55a646e9fcade..6169f0c26eeff8f8688eea3002ffdc228c1ff370 100644
+--- a/xbmc/utils/XBMCTinyXML2.cpp
++++ b/xbmc/utils/XBMCTinyXML2.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "XBMCTinyXML2.h"
+ 
++#include "KeptXml.h"
+ #include "RegExp.h"
+ #include "filesystem/File.h"
+ 
+@@ -52,19 +53,11 @@ bool CXBMCTinyXML2::LoadFile(FILE* file)
+ 
+ bool CXBMCTinyXML2::SaveFile(const std::string& filename) const
+ {
+-  XFILE::CFile file;
+-  if (file.OpenForWrite(filename, true))
+-  {
+-    tinyxml2::XMLPrinter printer;
+-    Accept(&printer);
+-    const ssize_t sizeToWrite = printer.CStrSize() - 1; // strip trailing '\0'
+-    bool suc = file.Write(printer.CStr(), sizeToWrite) == sizeToWrite;
+-    if (suc)
+-      file.Flush();
+-
+-    return suc;
+-  }
+-  return false;
++  // Hades: whole, or as it was (KeptXml.h)
++  tinyxml2::XMLPrinter printer;
++  Accept(&printer);
++  return KODI::UTILS::KEPT::SaveText(
++      filename, {printer.CStr(), static_cast<size_t>(printer.CStrSize() - 1)}); // strip trailing '\0'
+ }
+ 
+ bool CXBMCTinyXML2::Parse(std::string_view inputdata)
+diff --git a/xbmc/utils/XmlSalvage.cpp b/xbmc/utils/XmlSalvage.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a141498e5cfa8a0d954e286c43068d741377cdf9
+--- /dev/null
++++ b/xbmc/utils/XmlSalvage.cpp
+@@ -0,0 +1,218 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "XmlSalvage.h"
++
++#include <vector>
++
++namespace KODI::UTILS
++{
++namespace
++{
++constexpr size_t NONE = std::string_view::npos;
++constexpr size_t MOST_NESTED = 64;
++constexpr const char* FIRST_MARGIN = "\n    <"; // (of whatever Kodi writes)
++
++bool IsSpace(char c)
++{
++  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
++}
++
++bool IsName(char c)
++{
++  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
++         c == '.' || c == ':' || static_cast<unsigned char>(c) >= 0x80;
++}
++
++//! What no text of a file of the settings has, and a hole or what was of another file does
++bool IsNoText(char c)
++{
++  return static_cast<unsigned char>(c) < 0x20 && !IsSpace(c);
++}
++
++struct Tag
++{
++  std::string_view name;
++  size_t end = NONE; //!< after its '>'
++  bool closes = false, alone = false;
++};
++
++//! The tag that begins at \a at, with its attributes between quotes; end is NONE where it is not one
++Tag ReadTag(std::string_view text, size_t at)
++{
++  Tag tag;
++  if (at >= text.size() || text[at] != '<')
++    return tag;
++  size_t i = at + 1;
++  if (i < text.size() && text[i] == '/')
++  {
++    tag.closes = true;
++    ++i;
++  }
++  const size_t name = i;
++  while (i < text.size() && IsName(text[i]))
++    ++i;
++  if (i == name)
++    return tag;
++  tag.name = text.substr(name, i - name);
++  for (char quote = 0; i < text.size(); ++i)
++  {
++    const char c = text[i];
++    if (IsNoText(c) || c == '<')
++      return tag;
++    if (quote)
++      quote = c == quote ? 0 : quote;
++    else if (c == '"' || c == '\'')
++      quote = c;
++    else if (c == '>')
++    {
++      tag.alone = text[i - 1] == '/';
++      tag.end = i + 1;
++      return tag;
++    }
++  }
++  return tag;
++}
++
++//! Where the element that begins at \a at ends, or NONE where it is not whole
++size_t EndOf(std::string_view text, size_t at)
++{
++  std::vector<std::string_view> open;
++  do
++  {
++    if (text.substr(at, 4) == "<!--")
++    {
++      at = text.find("-->", at);
++      if (at == NONE)
++        return NONE;
++      at += 3;
++    }
++    else
++    {
++      const Tag tag = ReadTag(text, at);
++      if (tag.end == NONE)
++        return NONE;
++      if (tag.closes)
++      {
++        if (open.empty() || open.back() != tag.name)
++          return NONE;
++        open.pop_back();
++      }
++      else if (!tag.alone)
++      {
++        if (open.size() == MOST_NESTED)
++          return NONE;
++        open.push_back(tag.name);
++      }
++      at = tag.end;
++    }
++    if (open.empty())
++      return at;
++    while (at < text.size() && text[at] != '<')
++      if (IsNoText(text[at++]))
++        return NONE;
++  } while (at < text.size());
++  return NONE;
++}
++
++//! The whole parts from \a at on, into \a out. \return where the element that holds them ends, or NONE
++size_t Parts(std::string_view text,
++             size_t at,
++             std::string_view holder,
++             int depth,
++             std::string line, // (how a part begins: on a line of its own, with the margin of the first one)
++             std::string& out,
++             int& parts)
++{
++  while (at < text.size())
++  {
++    size_t next = at;
++    while (next < text.size() && IsSpace(text[next]))
++      ++next;
++    if (line.empty() && next > at && next < text.size() && text[next] == '<')
++    {
++      const size_t from = text.substr(at, next - at).rfind('\n');
++      if (from != NONE)
++        line = std::string(text.substr(at + from, next - at - from)) + "<";
++    }
++    const bool comment = text.substr(next, 4) == "<!--";
++    const Tag tag = ReadTag(text, next);
++    if (tag.end != NONE && tag.closes && tag.name == holder)
++      return tag.end;
++    const size_t end = tag.closes ? NONE : EndOf(text, next);
++    if (end != NONE)
++    {
++      out += text.substr(at, end - at);
++      parts += comment || depth > 1 ? 0 : 1;
++      if (depth > 1 && !comment)
++      {
++        std::string same;
++        if (!tag.alone)
++          Parts(text, tag.end, tag.name, depth - 1, {}, same, parts);
++      }
++      at = end;
++      continue;
++    }
++    if (depth > 1 && tag.end != NONE && !tag.closes && !tag.alone)
++    {
++      // a list that is cut: what it has whole
++      std::string inside;
++      int some = 0;
++      const size_t after = Parts(text, tag.end, tag.name, depth - 1, {}, inside, some);
++      if (some)
++      {
++        out += text.substr(at, tag.end - at);
++        out += inside;
++        out += line.empty() ? "" : line.substr(0, line.size() - 1);
++        out += "</" + std::string(tag.name) + ">";
++        parts += some;
++      }
++      if (after != NONE)
++      {
++        at = after;
++        continue;
++      }
++    }
++    // the next one that begins as the others do, after what cannot be read
++    if (line.empty())
++      return NONE;
++    at = text.find(line, next);
++  }
++  return NONE;
++}
++} // namespace
++
++Salvaged SalvageXml(std::string_view text, std::string_view start, int depth)
++{
++  const Tag root = ReadTag(start, 0);
++  const std::string open = "<" + std::string(root.name), close = "</" + std::string(root.name) + ">";
++  Salvaged all;
++  std::string out, line;
++  size_t at = text.find(open);
++  Tag tag;
++  while (at != NONE && ((tag = ReadTag(text, at)).end == NONE || tag.name != root.name))
++    at = text.find(open, at + 1);
++  if (at != NONE)
++  {
++    out = text.substr(at, tag.end - at);
++    at = tag.end;
++  }
++  else if (text.find(close) != NONE)
++  {
++    // (its beginning is what is missing)
++    out = start;
++    at = text.find(line = FIRST_MARGIN);
++  }
++  if (at == NONE || tag.alone)
++    return all;
++  Parts(text, at, root.name, depth, line, out, all.parts);
++  if (all.parts)
++    all.text = out + "\n" + close + "\n";
++  return all;
++}
++} // namespace KODI::UTILS
+diff --git a/xbmc/utils/XmlSalvage.h b/xbmc/utils/XmlSalvage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f5fc6df5cb8286510a7d87e3de79945b264a085
+--- /dev/null
++++ b/xbmc/utils/XmlSalvage.h
+@@ -0,0 +1,32 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++#include <string_view>
++
++/*!
++ * \brief What is left of a file of the settings that is cut or has a hole in it: its parts that are whole, as they are
++ *        written. Nothing is guessed: a part that is not whole is out.
++ */
++namespace KODI::UTILS
++{
++struct Salvaged
++{
++  std::string text; //!< the file again, with the whole parts only
++  int parts = 0;
++};
++
++/*!
++ * \param start the tag that begins the file, which is the one written where it is missing: <settings version="2">
++ * \param depth 1 where a part is what the root holds (<setting> in <settings>); 2 where what it holds are lists, whose
++ *        whole parts are kept although the list is cut (<source> in <video> in <sources>)
++ */
++Salvaged SalvageXml(std::string_view text, std::string_view start, int depth);
++} // namespace KODI::UTILS
+diff --git a/xbmc/view/ViewStateSettings.cpp b/xbmc/view/ViewStateSettings.cpp
+index 00971ca50639e25f7115b4fad0413e1419303dd1..2fb63c2c4b850f125bea916fb6f16196edce0733 100644
+--- a/xbmc/view/ViewStateSettings.cpp
++++ b/xbmc/view/ViewStateSettings.cpp
+@@ -79,7 +79,8 @@ bool CViewStateSettings::Load(const TiXmlNode *settings)
+   if (pElement == NULL)
+   {
+     CLog::Log(LOGWARNING, "CViewStateSettings: no <viewstates> tag found");
+-    return false;
++    // Hades: nothing wrong with the rest of the file, as the one of a first start, which has a few settings only
++    return true;
+   }
+ 
+   for (std::map<std::string, CViewState*>::iterator viewState = m_viewStates.begin(); viewState != m_viewStates.end(); ++viewState)

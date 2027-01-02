@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:04:47 +0000
+Subject: [PATCH] GUI: keep the last letter of a texture's line whole
+
+The letters of a font are packed in lines in its texture. One that
+starts left of its place is moved by that much first, and the check of
+whether it fits then took that amount off again: the last one of a line
+could reach out of the texture. Its end was not copied, and what was
+drawn there was the first letter of that line, as the texture repeats.
+
+It shows in few letters of the Latin alphabet, such as a j, and in many
+of Tamil, Burmese, Hindi and Telugu, whose marks start left of their
+place: the name of Tamil in the list of languages lost half of a stroke.
+---
+ xbmc/guilib/GUIFontTTF.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/guilib/GUIFontTTF.cpp b/xbmc/guilib/GUIFontTTF.cpp
+index 20c64873b3f6c08a61524a0158804c7c135bf4a9..b58b8d8195d59f5094d68029bb4aa4da7045f0b1 100644
+--- a/xbmc/guilib/GUIFontTTF.cpp
++++ b/xbmc/guilib/GUIFontTTF.cpp
+@@ -1583,8 +1583,10 @@ bool CGUIFontTTF::CacheCharacter(FT_UInt glyphIndex, uint32_t style, bool color,
+       m_posX += -bitGlyph->left;
+ 
+     // check we have enough room for the character.
++    // (one that starts left of its place is already moved by that much: it is not to be taken off again, or the last
++    // one of a line is cut where the texture ends and shows the first one of the line there)
+     // cast-fest is here to avoid warnings due to freeetype version differences (signedness of width).
+-    if (static_cast<int>(m_posX + bitGlyph->left + bitmap.width +
++    if (static_cast<int>(m_posX + std::max(static_cast<int>(bitGlyph->left), 0) + bitmap.width +
+                          SPACING_BETWEEN_CHARACTERS_IN_TEXTURE) > static_cast<int>(m_textureWidth))
+     { // no space - gotta drop to the next line (which means creating a new texture and copying it across)
+       m_posX = 1;

@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:24:54 +0000
+Subject: [PATCH] HDR: keep one tone curve where a brightness reading comes
+ late
+
+HDR10 that gives no peak is mapped by the light measured in the
+picture. Where a reading came late the picture went back to Kodi's own
+curve until the next measured cut, so on a graphics card with little
+time to spare the two curves came and went during the film.
+
+A late picture, or a black one, now keeps the peak of the one before
+it. A cut found among the late readings still starts its own scene, on
+the next picture. Only the start of a video and what comes after a jump
+go by Kodi's curve, until there is a reading.
+
+Reported by lepetrel69 (issue 90).
+---
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 41 ++++++-------------
+ .../HwDecRender/RendererVAAPIGLES.cpp         | 14 +++----
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 18 ++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  4 +-
+ 4 files changed, 29 insertions(+), 48 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 5aedee124e509a85824900e050530cda017e77e0..de69fed8729788f004933f45e65193ac04f06b8e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -2069,10 +2069,12 @@ constexpr bool UsablePeak(double nits)
+   return nits > 0 && nits <= 10000;
+ }
+ 
+-// No static peak: use only a measurement of this picture. A redraw reuses
+-// the same decision, even if a late result has arrived in the meantime.
+-// After losing a measurement, resume only at a measured cut or after
+-// a seek. Switching curves on each late result would cause flicker.
++// No static peak: use the one that is measured. A redraw reuses the same
++// decision, even if a late result has arrived in the meantime. A picture
++// whose reading is late, or that has no light, keeps the peak of the one
++// before: Kodi's curve for it, and this one again after it, is seen as
++// flicker (issue 90, lepetrel69). Only the start of a video and what
++// comes after a seek have no peak to keep.
+ class MeasuredFilmPeak
+ {
+ public:
+@@ -2095,37 +2097,22 @@ public:
+     return Choice::SAMPLE;
+   }
+ 
+-  bool Accept(uint64_t epoch, bool cut, bool present, float peak, float average)
++  //! Returns whether there is a peak to map it from: Peak() and Average()
++  bool Accept(uint64_t epoch, bool present, float peak, float average)
+   {
+     // Collecting a picture can consume a restart or detect a seek.
+     if (m_epoch != epoch)
+     {
+       m_epoch = epoch;
+       m_active = false;
+-      m_recovering = false;
+-      m_waitForCut = false;
+     }
+-    else if (cut && m_recovering)
+-      m_waitForCut = false;
+-    if (!present || !(peak > 0.0f && peak <= 1.0f) || !(average >= 0.0f && average <= 1.0f))
++    if (present && peak > 0.0f && peak <= 1.0f && average >= 0.0f && average <= 1.0f)
+     {
+-      m_recovering = false;
+-      if (m_active && !cut)
+-        m_waitForCut = true;
+-      m_active = false;
+-      return false;
+-    }
+-    if (m_waitForCut)
+-    {
+-      // A cut on every other frame must not defeat the hold. Require
+-      // at least one on-time reading immediately before the cut too.
+-      m_recovering = true;
+-      return false;
++      m_active = true;
++      m_max = peak;
++      m_avg = average;
+     }
+-    m_active = true;
+-    m_max = peak;
+-    m_avg = average;
+-    return true;
++    return m_active;
+   }
+ 
+   float Peak() const { return m_max; }
+@@ -2138,8 +2125,6 @@ private:
+   double m_pts{0.0};
+   bool m_seen{false};
+   bool m_active{false};
+-  bool m_waitForCut{false};
+-  bool m_recovering{false};
+   float m_max{0.0f};
+   float m_avg{0.0f};
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 25f836fa34b3923796b67980ae92d25b9c7555bb..23ecf23cade54c9e6462978c23565c0e7be3f41e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -394,21 +394,19 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+         return fallback();
+       case Choice::REUSE:
+         ++m_peakWindow.reused;
+-        plain.scene.present = true;
+-        plain.scene.max_pq = m_measuredPeak.Peak();
+-        plain.scene.avg_pq = m_measuredPeak.Average();
+         break;
+       case Choice::SAMPLE:
+-      {
+-        bool cut = false;
+-        window->SceneOf(layer, plain, &cut);
+-        if (!m_measuredPeak.Accept(window->SceneMeasurementEpoch(), cut,
++        window->SceneOf(layer, plain, true);
++        if (!m_measuredPeak.Accept(window->SceneMeasurementEpoch(),
+                                    plain.scene.present && !plain.scene.at_peak,
+                                    plain.scene.max_pq, plain.scene.avg_pq))
+           return fallback();
+         break;
+-      }
+     }
++    plain.scene.present = true;
++    plain.scene.at_peak = false;
++    plain.scene.max_pq = m_measuredPeak.Peak();
++    plain.scene.avg_pq = m_measuredPeak.Average();
+     decision(false);
+   }
+   else
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 878d1dbca325c1734964b9200a627790f6ed4df3..d5e2d391315cd871b262b97aafcf9012f5c499e5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -10054,7 +10054,7 @@ bool CWinSystemGbmGLESContext::SceneMeasurePicture(const CDVBridgeGLES::Layer& l
+ 
+ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer,
+                                         dvbridge_plain& plain,
+-                                        bool* sceneCut)
++                                        bool noPeak)
+ {
+   if (layer.layout != DVBRIDGE_P010 || !SceneMeasureReady())
+     return;
+@@ -10091,11 +10091,11 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer,
+     ++m_sceneTiming.pending; // Submitted just after the only poll of this draw.
+   m_sceneDrainEpoch.reset();
+   dvbridge_measured_l1 l1;
+-  const bool measured = sceneCut ? dvbridge_measured_take_scene(m_sceneMeasured.get(), layer.pts, &l1)
+-                                 : dvbridge_measured_take(m_sceneMeasured.get(), layer.pts, &l1);
++  const bool measured = noPeak ? dvbridge_measured_take_scene(m_sceneMeasured.get(), layer.pts, &l1)
++                               : dvbridge_measured_take(m_sceneMeasured.get(), layer.pts, &l1);
+   // A matching black picture can have no usable scene peak. In the
+   // static-peak path only a missing timestamp gives a negative own_light.
+-  const bool missing = sceneCut ? !measured : l1.own_light < 0.0f;
++  const bool missing = noPeak ? !measured : l1.own_light < 0.0f;
+   m_sceneLate += missing;
+   m_sceneTiming.missingWithWork += missing && m_sceneTiming.pending != 0;
+   if (++m_sceneFrames % 240 == 0)
+@@ -10110,12 +10110,10 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer,
+               m_sceneLate, t.missingWithWork);
+     m_sceneTiming = {};
+   }
+-  if (sceneCut)
+-    *sceneCut = measured && l1.refresh;
+-  if (sceneCut && (!measured || !l1.measured))
++  if (noPeak && !l1.measured)
+   {
+-    // take() also consumes late cuts. Do not let a previous scene's
+-    // brightness cross a missed cut, even if the next result is on time.
++    // Nothing measured yet, or a cut to black: the next light starts a scene of its own. A reading
++    // that is only late goes on with its scene below, and a cut among the late ones starts one.
+     dvbridge_scene_map_reset(&m_sceneMap);
+     m_sceneOwnLight = -1.0f;
+     m_handMeasured = 0;
+@@ -10159,7 +10157,7 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer,
+       plain.scene.present && m_sceneMap.avg > 0 ? static_cast<float>(m_sceneMap.avg) / 4095.0f : 0.0f;
+   // (held at the static peak: mapped by the static metadata themselves, byte for byte)
+   plain.scene.at_peak = plain.scene.present && m_sceneMap.at_peak;
+-  if (sceneCut && plain.scene.present && !m_sceneTold)
++  if (noPeak && plain.scene.present && !m_sceneTold)
+   {
+     m_sceneTold = true;
+     CLog::Log(LOGINFO, "DVBridge: HDR10 to SDR without a declared peak, first measured scene {:.0f} cd/m2",
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 224cc6a152005820ac8e0c24611d1b8038dfd762..0bd8f40d3d129e10291ee7d4361cdaec2637d8d5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -791,8 +791,8 @@ public:
+   bool SceneMeasurePicture(const CDVBridgeGLES::Layer& layer, bool atDraw = false);
+   uint64_t SceneMeasurementEpoch() const { return m_sceneEpoch; }
+   //! Hades: ... and, as it is presented, its scene into plain.scene (render thread): nothing where
+-  //! nothing is measured yet, and the picture is mapped by its static metadata
+-  void SceneOf(const CDVBridgeGLES::Layer& layer, dvbridge_plain& plain, bool* sceneCut = nullptr);
++  //! nothing is measured yet, and the picture is mapped by its static metadata. noPeak: these state no peak
++  void SceneOf(const CDVBridgeGLES::Layer& layer, dvbridge_plain& plain, bool noPeak = false);
+   //! Hades (3.0): the peak of an HDR10 film that the user typed (videoscreen.hadesfilmpeak), instead of the one that its
+   //! static metadata say, before SceneOf() (render thread); nothing where none is typed
+   void FilmPeakInto(unsigned int video, dvbridge_plain& plain);

@@ -1,0 +1,777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 16:49:38 +0000
+Subject: [PATCH] HDR: draw HDR10 and HLG in a lighter way where the graphics
+ fall behind
+
+HDR10 and HLG that Hades maps to an SDR display, or to one that holds
+less than the film, had one way of being drawn, at any cost: a GeForce
+GT 1030 could not keep up with 4K at 60 Hz
+(hadesdevls/LibreELEC-Hades#90). The rebuilt pictures of Dolby Vision
+have had a step-down for that since 3.0.
+
+These pictures now have one too, by the same rule: a level goes down only
+where both the GPU times and the missed refreshes say so, and back up
+where there is room to spare. What they have besides goes first, the
+upscaler and the sharpening.
+- Level 1: the textures between the passes are of half floats.
+- Level 2: the colour is worked out at the smaller of two sizes, that of
+  the picture and that of the screen, and the chroma of an enlarged one
+  is bilinear.
+
+Graphics that keep up draw level 0, the same bytes as before. "Never" in
+"Fidelity reduction" keeps level 0; a level set there by hand is for
+Dolby Vision alone. The player information says when a picture is drawn
+so, with the two times.
+
+On a software renderer, 4K took 65 ms at level 0 and 31 ms at level 2 on
+a 1080p screen, 65 and 45 ms on a 4K one. In a picture of a film the
+difference is 0.05 to 0.11 delta E ITP on average. Seen in a virtual
+machine, where it went down after 8 s; on a graphics chip, not tried.
+---
+ tools/dvbridge/dvbridge_render.c              | 167 +++++++++++++++++-
+ tools/dvbridge/dvbridge_render.h              |  18 ++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   6 +
+ xbmc/utils/EngineNow.h                        |   3 +-
+ xbmc/windowing/gbm/DVConvertStep.h            |  22 ++-
+ xbmc/windowing/gbm/DVPathChoice.h             |   7 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 160 ++++++++++++-----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   8 +-
+ 8 files changed, 334 insertions(+), 57 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 7896a4ef549d03faef698d3710045ed1bdeadf3f..c5b360180048f16294e71db37f2fa45699a14471 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -165,6 +165,8 @@ enum { REUSE_NONE, REUSE_SOURCE, REUSE_CONVERTED, REUSE_TUNNEL };
+  * (up_get_tex(): each pass a texture of its own, kept until the next picture, as libplacebo's renderer gives
+  * them); a shader that asks for more fails, and the picture is scaled without them */
+ #define UP_TEXTURES 64
++/* Hades (3.1.1): the planes of a picture (reduce_planes()) */
++#define REDUCED_PLANES 3
+ 
+ struct dvbridge_renderer {
+     /* Hades: the rectangle of the raster that something is drawn in, for a pack with DVBRIDGE_COVER_BOX,
+@@ -444,6 +446,12 @@ struct dvbridge_renderer {
+     /* Hades: the edges of the chroma cleaned (dvbridge_render_set_chroma_edges()), and the filter that does it */
+     bool chroma_edges;
+     struct pl_filter_config chroma_filter;
++    /* Hades (3.1.1): the planes of a plain picture made smaller before its colour is worked out (reduce_planes()): each
++     * one's two passes, and their filters; and a GPU that could not draw the last level of dvbridge_plain::step, which
++     * is not asked again */
++    pl_tex reduced[REDUCED_PLANES][2];
++    pl_shader_obj reduced_lut[REDUCED_PLANES][2];
++    bool least_failed;
+     /* Hades: a render that draws the picture of the render before it again, the same way (a pause
+      * with the OSD or a menu over it, a picture shown for more than one refresh with subtitles),
+      * takes what that render made instead of making it again: the same inputs give the same bytes.
+@@ -1415,6 +1423,11 @@ void dvbridge_renderer_destroy(struct dvbridge_renderer *r)
+     /* (Hades: what the upscaler's shaders drew into, and their dispatch) */
+     for (int i = 0; i < UP_TEXTURES; ++i)
+         pl_tex_destroy(r->gpu, &r->up_tex[i]);
++    for (int i = 0; i < REDUCED_PLANES; ++i)
++        for (int pass = 0; pass < 2; ++pass) {
++            pl_tex_destroy(r->gpu, &r->reduced[i][pass]);
++            pl_shader_obj_destroy(&r->reduced_lut[i][pass]);
++        }
+     pl_dispatch_destroy(&r->up_dispatch);
+     free(r->reuse_meta);
+     free(r->hdr10_held_meta[0]);
+@@ -4863,7 +4876,9 @@ static bool mapped_first(struct dvbridge_renderer *r, const struct pl_frame *ima
+                          const struct pl_render_params *params, const struct pl_hook *const small[], int num_small)
+ {
+     const int w = image->planes[0].texture->params.w, h = image->planes[0].texture->params.h;
+-    pl_fmt fmt = pl_find_fmt(r->gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
++    /* (Hades (3.1.1): or in half floats, where the picture gives that up: dvbridge_plain::step) */
++    const int depth = params->min_fbo_precision == 16 ? 16 : 32;
++    pl_fmt fmt = pl_find_fmt(r->gpu, PL_FMT_FLOAT, 4, depth, depth, PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+     if (!fmt || !pl_tex_recreate(r->gpu, &r->small, pl_tex_params(.w = w, .h = h, .format = fmt, .sampleable = true,
+                                                                   .renderable = true)))
+         return false;
+@@ -4883,7 +4898,7 @@ static bool mapped_first(struct dvbridge_renderer *r, const struct pl_frame *ima
+     middle.crop = image->crop;
+     struct pl_render_params second = base_params(r, NULL, 0);
+     second.dovi_ccm = false;
+-    second.min_fbo_precision = 32;
++    second.min_fbo_precision = depth;
+     second.sigmoid_params = NULL;
+     second.disable_linear_scaling = true;
+     const struct pl_hook as_it_is = {.stages = PL_HOOK_RGB, .input = PL_HOOK_SIG_COLOR, .priv = (void *)r->small,
+@@ -4898,6 +4913,110 @@ static bool mapped_first(struct dvbridge_renderer *r, const struct pl_frame *ima
+     return pl_render_image(r->renderer, &middle, target, &second);
+ }
+ 
++/* Hades (3.1.1): whether a picture is shown smaller than it is, and in no direction larger */
++static bool shown_smaller(struct dvbridge_view v)
++{
++    const float w = v.src_x1 - v.src_x0, h = v.src_y1 - v.src_y0;
++    return v.dst_width <= w && v.dst_height <= h && (v.dst_width < w || v.dst_height < h);
++}
++
++/* Hades (3.1.1): the time of a pass of reduce_planes(), among those of the picture (pass_info()) */
++static void reduce_info(void *priv, const struct pl_dispatch_info *d)
++{
++    struct dvbridge_renderer *r = priv;
++    if (r->passtime && d)
++        dvbridge_passtime_ring(r->passtime, d->signature, d->shader ? d->shader->description : NULL, d->samples,
++                               d->num_samples, d->num_total);
++}
++
++/* Hades (3.1.1): one pass of a plane in one direction, into a texture that holds its codes as the decoder's does (16
++ * bits), or in floats: where the GPU does not draw into those, and for codes that do not fill their 16 bits (10 bits of
++ * a picture that the processor decodes), which would lose what is between two of them */
++static bool reduce_pass(struct dvbridge_renderer *r, pl_tex *into, pl_shader_obj *lut, const struct pl_sample_src *src,
++                        const struct pl_filter_config *filter, float antiring, bool floats)
++{
++    const enum pl_fmt_caps caps = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE;
++    pl_fmt fmt = floats ? NULL : pl_find_fmt(r->gpu, PL_FMT_UNORM, src->components, 16, 16, caps);
++    if (!fmt)
++        fmt = pl_find_fmt(r->gpu, PL_FMT_FLOAT, src->components, 32, 32, caps);
++    if (!fmt || !pl_tex_recreate(r->gpu, into, pl_tex_params(.w = src->new_w, .h = src->new_h, .format = fmt,
++                                                             .sampleable = true, .renderable = true)))
++        return false;
++    pl_shader sh = pl_dispatch_begin(r->up_dispatch);
++    if (!sh)
++        return false;
++    if (!pl_shader_sample_ortho2(sh, src, pl_sample_filter_params(.filter = *filter, .antiring = antiring,
++                                                                  .no_compute = true, .lut = lut))) {
++        pl_dispatch_abort(r->up_dispatch, &sh);
++        return false;
++    }
++    return pl_dispatch_finish(r->up_dispatch, pl_dispatch_params(.shader = &sh, .target = *into));
++}
++
++/* Hades (3.1.1): each plane of a picture at the size that the picture is shown at, as it is coded, with its chroma in
++ * the place of its luma: what libplacebo then reads at its size, in the one pass that works out its colour and maps it
++ * (dvbridge_plain::step, level 2). The rows first, as libplacebo's own scaler does: what is left for the second pass is
++ * then the smallest part. false: one pass could not be drawn, and the picture is as it was. */
++static bool reduce_planes(struct dvbridge_renderer *r, struct pl_frame *image, const struct pl_render_params *params,
++                          int width, int height)
++{
++    const struct pl_filter_config *down = params->downscaler ? params->downscaler : &pl_filter_bilinear;
++    const struct pl_filter_config *place = params->plane_upscaler ? params->plane_upscaler : params->upscaler;
++    if (!place)
++        place = &pl_filter_bilinear;
++    if (width < 1 || height < 1 || image->num_planes < 1 || image->num_planes > REDUCED_PLANES ||
++        image->enhancement_layer)
++        return false;
++    if (!r->up_dispatch && !(r->up_dispatch = pl_dispatch_create(r->log, r->gpu)))
++        return false;
++    pl_dispatch_reset_frame(r->up_dispatch);
++    pl_dispatch_callback(r->up_dispatch, r, r->passtime ? reduce_info : NULL);
++    struct pl_frame small = *image;
++    const pl_tex luma = image->planes[0].texture;
++    const struct pl_bit_encoding bits = image->repr.bits;
++    const bool floats = bits.color_depth + bits.bit_shift < bits.sample_depth;
++    bool ok = true;
++    for (int i = 0; i < image->num_planes && ok; ++i) {
++        struct pl_plane *plane = &small.planes[i];
++        const pl_tex t = plane->texture;
++        if (plane->flipped || plane->components < 1 || plane->components > 2 || t->params.w > luma->params.w ||
++            t->params.h > luma->params.h) {
++            ok = false;
++            break;
++        }
++        /* (where libplacebo takes the samples of a plane from: pass_read_image(), planes of whole ratios alone) */
++        const float kx = 1.0f / roundf((float)luma->params.w / t->params.w);
++        const float ky = 1.0f / roundf((float)luma->params.h / t->params.h);
++        const pl_rect2df from = {(image->crop.x0 - plane->shift_x) * kx, (image->crop.y0 - plane->shift_y) * ky,
++                                 (image->crop.x1 - plane->shift_x) * kx, (image->crop.y1 - plane->shift_y) * ky};
++        pl_tex now = t;
++        if (from.y0 != 0.0f || from.y1 != (float)t->params.h || t->params.h != height) {
++            const struct pl_sample_src rows = {.tex = now, .components = plane->components,
++                                               .rect = {0.0f, from.y0, (float)t->params.w, from.y1},
++                                               .new_w = t->params.w, .new_h = height};
++            ok = reduce_pass(r, &r->reduced[i][0], &r->reduced_lut[i][0], &rows,
++                             from.y1 - from.y0 > height + 1e-3f ? down : place, params->antiringing_strength, floats);
++            now = r->reduced[i][0];
++        }
++        if (ok && (from.x0 != 0.0f || from.x1 != (float)t->params.w || t->params.w != width)) {
++            const struct pl_sample_src columns = {.tex = now, .components = plane->components,
++                                                  .rect = {from.x0, 0.0f, from.x1, (float)height},
++                                                  .new_w = width, .new_h = height};
++            ok = reduce_pass(r, &r->reduced[i][1], &r->reduced_lut[i][1], &columns,
++                             from.x1 - from.x0 > width + 1e-3f ? down : place, params->antiringing_strength, floats);
++            now = r->reduced[i][1];
++        }
++        plane->texture = now;
++        plane->shift_x = plane->shift_y = 0.0f;
++    }
++    pl_dispatch_callback(r->up_dispatch, NULL, NULL);
++    if (!ok)
++        return false;
++    small.crop = (pl_rect2df){0.0f, 0.0f, (float)width, (float)height};
++    *image = small;
++    return true;
++}
++
+ /* (Hades: plain, a picture that is no Dolby Vision one, of that colour: no metadata, no layer) */
+ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *source,
+                          const void *metadata, size_t bytes, double pts, double el_pts,
+@@ -5066,7 +5185,11 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         sdr_map.inverse_tone_mapping = false;
+         sdr_map.gamut_expansion = false;
+     }
+-    /* (the levels step down the reconstruction: a plain picture has none) */
++    /* (the levels step down the reconstruction: a plain picture has none)
++     * Hades (3.1.1): it has those of its own (dvbridge_plain::step) */
++    const bool has_steps = plain && plain->step > 0 && dvbridge_render_plain_levels(r, plain, view) != 0x1u;
++    const int plain_step = has_steps ? plain->step : 0;
++    const bool least = plain_step >= 2 && !r->least_failed;
+     bool ccm_composed = false;
+     struct pl_render_params params = base_params(r, &ccm_composed, plain ? 0 : r->step);
+     params.min_fbo_precision = 32;
+@@ -5083,6 +5206,8 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     if (!plain && !tunnel && r->step >= DVBRIDGE_STEP_LEVELS - 1 &&
+         (view.dst_width < view.src_x1 - view.src_x0 || view.dst_height < view.src_y1 - view.src_y0))
+         params.min_fbo_precision = 16;
++    if (plain_step >= 1)
++        params.min_fbo_precision = 16;
+     /* (a plain picture is no Dolby Vision one: libplacebo looks at this only for one) */
+     if (plain)
+         params.dovi_ccm_bl_transfer = PL_COLOR_TRC_UNKNOWN;
+@@ -5090,6 +5215,8 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+      * Vision, whose chroma ETSI GS CCM 001 says how to scale up before it is composed */
+     if (plain && r->chroma_edges)
+         params.plane_upscaler = &r->chroma_filter;
++    if (least && !shown_smaller(view))
++        params.plane_upscaler = &pl_filter_bilinear;
+     if (sdr)
+         params.color_map_params = &sdr_map;
+     /* Hades: the 3D LUT of the display (dvbridge_render_set_lut()), the last step of the colour of what is mapped to
+@@ -5333,6 +5460,31 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+                                      .hook = clamp_picture, .signature = 0x4456424844523130ULL};
+     const struct pl_hook *small_hooks[] = {trim.on ? &trim_hook : &small_hook, &small_hook};
+     bool rendered = false;
++    /* Hades (3.1.1): ... and so is a plain one that gives the most up (dvbridge_plain::step), with its signal held
++     * within [0, 1] in the first step; or each of its planes is made smaller first, where it is shown smaller. Where that
++     * cannot be done on this GPU, the usual way in the same frame, and it is not tried again */
++    const bool first_smaller = least && !r->upscale_tried && shown_smaller(view);
++    const bool first_mapped = least && !r->upscale_tried && r->hdr10_mapping.enabled &&
++                              view.dst_width > view.src_x1 - view.src_x0 && view.dst_height > view.src_y1 - view.src_y0;
++    if (!reused && (first_smaller || first_mapped)) {
++        if (first_smaller) {
++            struct pl_frame small = image;
++            rendered = reduce_planes(r, &small, &params, view.dst_width, view.dst_height) &&
++                       render_image(r, &small, &target, &params);
++        } else {
++            const struct pl_hook *held_hooks[] = {&signal_hook, &small_hook};
++            struct pl_render_params last = params;
++            last.num_hooks = 1; /* (that of the output) */
++            rendered = mapped_first(r, &image, &target, &last, held_hooks, 2) &&
++                       (peak_hook ? small_peak.called : small_range.called);
++        }
++        if (!rendered) {
++            r->least_failed = true;
++            pl_renderer_reset_errors(r->renderer, NULL);
++            dvbridge_gl_drain_errors();
++            clamped.called = to_display.called = signal.called = false;
++        }
++    }
+     if (!reused && r->enlarges && r->step >= 1) {
+         rendered = mapped_first(r, &image, &target, &params, small_hooks, trim.on ? 2 : 1) &&
+                    (peak_hook ? small_peak.called : small_range.called);
+@@ -5799,6 +5951,15 @@ unsigned int dvbridge_render_step_levels(const struct dvbridge_renderer *r, bool
+     return (r && !r->legacy_composer ? 0x9u : 0x3u) | (r && r->enlarges ? 0x2u : 0u);
+ }
+ 
++unsigned int dvbridge_render_plain_levels(const struct dvbridge_renderer *r, const struct dvbridge_plain *plain,
++                                          struct dvbridge_view view)
++{
++    if (!r || !plain || plain->sdr != DVBRIDGE_PLAIN_HDR || r->tunnel ||
++        (!r->hdr10_mapping.enabled && !shown_smaller(view)))
++        return 0x1u;
++    return r->least_failed ? 0x3u : 0x7u;
++}
++
+ bool dvbridge_render_ccm_composer(const struct dvbridge_renderer *r)
+ {
+     return r && !r->legacy_composer;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index bcd857270f689a4751684797761f46086322e784..df36f74a5ac4fd4d47fb61fdc53bae343b5beb2e 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -218,6 +218,19 @@ struct dvbridge_plain {
+      * picture. */
+ #define DVBRIDGE_RENDER_PLAIN_SDR_CONTAINER 1
+     int sdr_container;
++    /* Hades (3.1.1): what an HDR picture gives up where the GPU does not keep up with it, one of the levels of
++     * dvbridge_render_plain_levels(). 0: nothing, the picture as before, bit for bit.
++     *   1: the textures between its passes of half floats instead of floats: half the bytes of each pass;
++     *   2: also, its colour is worked out at the smaller of its two sizes, the one it has and the one it is shown at.
++     *      Shown smaller, each of its planes is made smaller first, as it is coded: the whole of a 3840x2160 picture is
++     *      then never written for a 1920x1080 display, where it was written in linear light at its full size and read
++     *      twice. Shown larger, it is mapped first and made larger then (as level 1 of Dolby Vision does). And one that
++     *      is not shown smaller has its chroma scaled up bilinearly, in the pass that reads it.
++     * The same filters as at level 0 make the planes smaller (Hermite) and place their chroma (Lanczos 3): what is
++     * given up is that two samples of very different light are averaged as they are coded (PQ or HLG), not as light, so
++     * that a thin bright line on black comes out thinner. */
++#define DVBRIDGE_RENDER_PLAIN_STEP 1
++    int step;
+ };
+ enum {
+     DVBRIDGE_PLAIN_HDR = 0,
+@@ -678,6 +691,11 @@ int dvbridge_render_step(const struct dvbridge_renderer *renderer);
+  * up bilinearly there: 0xf with the residual, 0xb without, at every level it is drawn at. Hades (3.0):
+  * and one mapped to HDR10 or SDR that is made larger, which level 1 maps first: 0xb without the residual. */
+ unsigned int dvbridge_render_step_levels(const struct dvbridge_renderer *renderer, bool residual);
++/* Hades (3.1.1): ... and the levels of dvbridge_plain::step that change anything in a plain picture drawn so, in the same
++ * form: 0x7 for an HDR one that is mapped to a display or shown smaller than it is; 0x3 where this GPU could not draw
++ * level 2; 0x1 otherwise (drawn as it is at its size or larger, SDR, HDR over the tunnel). */
++unsigned int dvbridge_render_plain_levels(const struct dvbridge_renderer *renderer, const struct dvbridge_plain *plain,
++                                          struct dvbridge_view view);
+ /* Hades: whether the renderer composes the picture as ETSI GS CCM 001 does (see
+  * dvbridge_render_use_ccm_composer()) */
+ bool dvbridge_render_ccm_composer(const struct dvbridge_renderer *renderer);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index eee9689f76360c5c79f59d27abfe16f6268f95a4..7e1398c284599f63c05811dd49a6952a7b036090 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -201,6 +201,12 @@ public:
+   {
+     return dvbridge_render_step_levels(m_renderer, residual);
+   }
++  //! Hades (3.1.1): ... and those of an HDR10 or HLG picture drawn by PreparePlain(), whose level
++  //! goes with it (dvbridge_plain::step, dvbridge_render_plain_levels())
++  unsigned int PlainLevels(const dvbridge_plain& plain, dvbridge_view view) const
++  {
++    return dvbridge_render_plain_levels(m_renderer, &plain, view);
++  }
+   //! Hades: the level of the conversion of the pixels drawn over a profile 5 picture for the
+   //! frames prepared from now on (see dvbridge_render_gui_level()): 0, as it was; 1, the same bytes
+   //! with the picture under each pixel taken from pass 3; 2, the simplified rounding, a code apart
+diff --git a/xbmc/utils/EngineNow.h b/xbmc/utils/EngineNow.h
+index 0a89a84a339193d85e25af04839398a899d91b86..0755b8c70117fe13d17f140dec1174210a02f8fb 100644
+--- a/xbmc/utils/EngineNow.h
++++ b/xbmc/utils/EngineNow.h
+@@ -118,6 +118,7 @@ struct Facts
+   double filmPeak = 0.0;
+   double displayPeak = 0.0;
+   bool layerUnread = false; //!< the graphics could not read the enhancement layer
++  bool plainOfBridge = false; //!< an HDR10 or HLG picture that the bridge draws, whose step-down it then has
+   int step = 0; //!< the fidelity step-down level of the pictures without anything over them
+   int guiStep = 0; //!< ... and of the last one, with it
+   bool stepSet = false; //!< a setting chose the level
+@@ -130,7 +131,7 @@ struct Facts
+ //! Whether the picture is drawn by the bridge, whose step-down it then has
+ inline bool OfBridge(const Facts& f)
+ {
+-  return !f.dv.empty() || f.adapted;
++  return !f.dv.empty() || f.adapted || f.plainOfBridge;
+ }
+ 
+ //! What is done with the picture, and why it is not what the file is
+diff --git a/xbmc/windowing/gbm/DVConvertStep.h b/xbmc/windowing/gbm/DVConvertStep.h
+index 90d5b0c41a516f78f8896e5b353a50b4fb7882b7..8f783c5f055f11c3ae9e1e6a8f511148c4679a04 100644
+--- a/xbmc/windowing/gbm/DVConvertStep.h
++++ b/xbmc/windowing/gbm/DVConvertStep.h
+@@ -53,6 +53,10 @@ namespace GBM
+  * found stays from one video to the next in a session (a picture format keeps its level and its measurements); a
+  * new session measures again. This class only decides; the window system draws each picture at Level(), gives the
+  * times and the flips, and logs what changes.
++ *
++ * Hades (3.1.1): an HDR10 or HLG picture that the bridge draws (CWinSystemGbmGLESContext::RenderPlainMapping()) is
++ * decided by the same rule, as one that has levels of its own (dvbridge_render_plain_levels()): "Never" keeps it at
++ * level 0 too, and a level set, which is one of Dolby Vision, leaves it to what is measured.
+  */
+ class CDVConvertStep
+ {
+@@ -67,6 +71,7 @@ public:
+     uint64_t format = 0;
+     int level = 0;
+     unsigned int ladder = 1;
++    bool own = false; //!< its levels are its own, not those of Dolby Vision
+   };
+ 
+   //! A flip later than this many refresh periods after the one before it missed a refresh
+@@ -81,8 +86,8 @@ public:
+   }
+   int Forced() const { return m_forced; }
+   bool Automatic() const { return m_automatic; }
+-  //! Whether pictures are measured: neither a level set nor the faithful picture always
+-  bool Measuring() const { return m_forced < 0 && m_automatic; }
++  //! Whether pictures are measured: neither a level set nor the faithful picture always (own: Frame::own)
++  bool Measuring(bool own = false) const { return m_forced >= 0 ? own : m_automatic; }
+ 
+   //! A new video, a seek, or the end of the conversion: the first seconds are left out, the flips begin again
+   void Restart()
+@@ -96,24 +101,25 @@ public:
+    * \brief The level that a new picture of this format is drawn at
+    * \param ladder the levels that change anything for it (dvbridge_render_step_levels())
+    * \param step what changed with it, for the log (Step::changed)
++   * \param own its levels are its own (Frame::own)
+    */
+-  int Level(uint64_t format, unsigned int ladder, Step* step = nullptr)
++  int Level(uint64_t format, unsigned int ladder, Step* step = nullptr, bool own = false)
+   {
+-    if (m_forced >= 0)
++    if (m_forced >= 0 && !own)
+       return CDVStepDown::Effective(ladder, m_forced);
+-    if (!m_automatic || format == 0)
++    if (!Measuring(own) || format == 0)
+       return 0;
+     const Step s = m_step.Draw(format, ladder);
+     if (step)
+       *step = s;
+-    return CDVStepDown::Chosen(m_forced, m_automatic, s.level);
++    return CDVStepDown::Chosen(-1, true, s.level);
+   }
+ 
+   //! The GPU time of a new picture; a window that ends with it decides (the step for the log).
+   //! hold: the clock of the GPU may still be raised (CDVStepDown::Measured())
+   Step Timed(const Frame& frame, double ms, double periodMs, bool hold = false)
+   {
+-    if (!Measuring() || !frame.valid)
++    if (!Measuring(frame.own) || !frame.valid)
+       return Step();
+     return m_step.Measured(frame.format, frame.level, ms, periodMs, Pace::WAITING, false, true,
+                            frame.ladder, hold);
+@@ -138,7 +144,7 @@ public:
+     if (frame.valid && m_lastFlipNs > 0)
+     {
+       late = static_cast<double>(flipNs - m_lastFlipNs) > LATE_PERIODS * periodMs * 1e6;
+-      if (Measuring())
++      if (Measuring(frame.own))
+         m_step.Presented(frame.format, frame.level, late, Pace::WAITING, frame.ladder);
+     }
+     m_lastFlipNs = flipNs;
+diff --git a/xbmc/windowing/gbm/DVPathChoice.h b/xbmc/windowing/gbm/DVPathChoice.h
+index 8baad87006a3f526bf920c9830920e6e43d3e9d0..1408fcf10e0225f31c9a112af5cef0f95633013f 100644
+--- a/xbmc/windowing/gbm/DVPathChoice.h
++++ b/xbmc/windowing/gbm/DVPathChoice.h
+@@ -893,6 +893,12 @@ public:
+ 
+   static bool HasMultipleViews(uint64_t load) { return (load & MULTIPLE_VIEWS) != 0; }
+ 
++  //! Hades (3.1.1): the load of an HDR10 or HLG picture of this size drawn by the bridge
++  //! (dvbridge_render_plain()): other work than a picture of Dolby Vision, with levels of its own;
++  //! not of 0
++  static uint64_t Plain(uint64_t load) { return load != 0 ? load | PLAIN : 0; }
++  static bool IsPlain(uint64_t load) { return (load & PLAIN) != 0; }
++
+   //! For the log: how many 64ths of the picture of a load are active
+   static unsigned int Active64ths(uint64_t load) { return static_cast<unsigned int>(load & 0x7f); }
+ 
+@@ -902,6 +908,7 @@ private:
+   static constexpr uint64_t RESIDUAL = UINT64_C(1) << 62;
+   static constexpr uint64_t SMALLER = UINT64_C(1) << 31;
+   static constexpr uint64_t MULTIPLE_VIEWS = UINT64_C(1) << 30;
++  static constexpr uint64_t PLAIN = UINT64_C(1) << 29;
+   uint64_t m_kind = 0;
+   uint64_t m_pixels = 0; //!< the active picture of the frame with which m_load began
+   uint64_t m_load = 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index d5e2d391315cd871b262b97aafcf9012f5c499e5..b891a483664b8772544093fe9a33c630d40b9cfd 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7245,6 +7245,7 @@ void CWinSystemGbmGLESContext::EndDVConversion()
+   m_convStep.Restart();
+   m_convStepRead = false;
+   m_convStepDrawn = {};
++  m_plainStepVideo = 0;
+   ConvTimersFree();
+   // Hades: asked again for the next picture drawn that way
+   ResetOutputDepth();
+@@ -8373,8 +8374,15 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+     ProfileMappingsReread();
+   m_dvConvertBridge->SetConversionMapping(WithFilmBlack(m_dvConvertMapping, layer.video));
+-  // Hades: sharpened as it is copied, where that is asked for (PictureSharpness()); and the colour set by hand (3.0)
+-  const bool extras = BridgeExtras(false, false, ConversionPrimaries(), true);
++  // Hades (3.1.1): the levels that the picture has of its own, for a GPU that cannot keep up with
++  // it (dvbridge_plain::step)
++  const unsigned int ladder = m_dvConvertBridge->PlainLevels(plain, view);
++  const bool levels = ladder != 1u && m_convStep.Measuring(true);
++  // Hades: sharpened as it is copied, where that is asked for (PictureSharpness()); and the colour
++  // set by hand (3.0) (3.1.1: not sharpened where its fidelity is lowered, as a reconstructed
++  // picture; and the colour, which costs next to nothing, is not taken back from a picture that has
++  // levels to go down)
++  const bool extras = BridgeExtras(false, levels && m_stereoLevel > 0, ConversionPrimaries(), !levels);
+   // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
+   const bool adapted = m_dvConvertMapping.enabled &&
+                        m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_HDR10;
+@@ -8394,6 +8402,28 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   // (Hades: at once into the window where it can be, as RenderDVConversion())
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor(), GetOutputCodeBits(),
+                                          ConversionOfWindow(layer, view, shiftX, shiftY));
++  // Hades (3.1.1): at the level that its own step-down finds, by the rule of a reconstructed
++  // picture (RenderDVConversion()): what it has besides goes first, the upscaler and the
++  // sharpening, each by its own timer, and the views of a 3D picture are of one level, and timed
++  // together
++  const bool apart = upscaling || (extras && GpuTimestampBits() > 0);
++  if (m_convUpscaled && !apart)
++    m_convStep.Restart();
++  m_convUpscaled = apart;
++  ConvTimerCollect();
++  const bool steps = !apart && ladder != 1u;
++  const uint64_t format = CDVFrameLoad::Plain(
++      m_convLoad.Take(static_cast<int>(layer.width), static_cast<int>(layer.height), -1, -1, -1, -1, false,
++                      KODI::UTILS::STEREO3D::MultipleViews(m_stereoRole)));
++  if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
++  {
++    m_stereoLevel = steps ? ConvStepLevel(format, ladder, true) : 0;
++    if (steps)
++      ConvTimerMark(true, {}, true);
++  }
++  m_plainStepVideo = layer.video ? layer.video : DVBRIDGE::VideoNumber();
++  dvbridge_plain drawn = plain;
++  drawn.step = m_stereoLevel;
+   // HDR10 adaptation and the upscaler draw the same picture. Share one timer
+   // so a slow upscaler can be turned off without turning off the mapping.
+   // (Hades: and the sharpening, which goes before the upscaler: m_bridgeExtras)
+@@ -8410,7 +8440,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   const float mappedBlack = adapted ? m_dvConvertMapping.black : 0.0f;
+   DVDarkBars(*m_dvConvertBridge, layer, nullptr, mappedBlack);
+   const bool mapped =
+-      m_dvConvertBridge->PreparePlain(layer, plain, view, m_nWidth, m_nHeight, serial);
++      m_dvConvertBridge->PreparePlain(layer, drawn, view, m_nWidth, m_nHeight, serial);
+   LutDrawn(mapped, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+   // ... or the picture before it, mapped whole, where this one could not be (none: Kodi draws it)
+   // (Hades: never the one before for a view of a 3D picture: it may be of the other eye)
+@@ -8422,6 +8452,25 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+                                         m_nHeight, UseLimitedColor(), &area, shiftX, shiftY);
+   if (adapted || upscaling || extras)
+     Hdr10AdaptTimerMark(false);
++  // Hades (3.1.1): a new picture, timed and committed with this pass, as a reconstructed one
++  if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
++    m_convDrawnNow = false;
++  m_convDrawnNow = m_convDrawnNow || (mapped && m_dvConvertBridge->ConversionDrawnNow());
++  if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
++  {
++    CDVConvertStep::Frame frame;
++    if (steps && copied && m_convDrawnNow && !m_stereoUpload.Retried(serial))
++    {
++      frame.valid = true;
++      frame.format = format;
++      frame.level = m_stereoLevel;
++      frame.ladder = ladder;
++      frame.own = true;
++    }
++    if (steps)
++      ConvTimerMark(false, frame, true);
++    m_convStepDrawn = frame;
++  }
+   // Timestamp the completed picture once for the pass, HDR10 and scaler reports.
+   const auto now = std::chrono::steady_clock::now();
+   if (adapted)
+@@ -8448,7 +8497,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   // above)
+   if (HADES_SCOPES::IsActive() && mapped && layer.stereo == 0 &&
+       m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
+-    ScopesAside(*m_dvConvertBridge, layer, nullptr, nullptr, &plain, view, m_dvConvertMapping,
++    ScopesAside(*m_dvConvertBridge, layer, nullptr, nullptr, &drawn, view, m_dvConvertMapping,
+                 m_dvConvertWithout, false, true);
+   if (!copied)
+     return -1;
+@@ -16483,6 +16532,22 @@ const char* DVStepWhat(int level, bool ccm)
+   }
+ }
+ 
++// Hades (3.1.1): what each step-down level gives up of an HDR10 or HLG picture that the bridge
++// draws (dvbridge_plain::step)
++const char* PlainStepWhat(int level)
++{
++  switch (level)
++  {
++    case 0:
++      return "nothing, the faithful picture";
++    case 1:
++      return "the textures between its passes are of half floats";
++    default:
++      return "its colour is worked out at the smaller of its size and the size it is shown at, and the chroma of a "
++             "picture not shown smaller is scaled up bilinearly";
++  }
++}
++
+ // Hades: the fidelity step-down levels of the frames of a period of the log
+ std::string DVStepText(int low, int high, bool forced)
+ {
+@@ -17600,6 +17665,12 @@ void CWinSystemGbmGLESContext::TellEngineNow(std::map<std::string, std::string>&
+       facts.step = facts.guiStep = m_stereoLevel;
+       facts.stepSet = m_convStep.Forced() >= 0;
+     }
++    else if (video != 0 && m_plainStepVideo == video && !m_plainDisabled)
++    {
++      took = &m_convStepTook;
++      facts.plainOfBridge = true;
++      facts.step = facts.guiStep = m_stereoLevel;
++    }
+     facts.chroma = m_chromaLowered;
+     facts.drawMs = took->ms;
+     facts.periodMs = took->periodMs;
+@@ -18121,7 +18192,7 @@ void CWinSystemGbmGLESContext::DVGuiStepReport(const CDVGuiStep::Step& step, uin
+   }
+ }
+ 
+-int CWinSystemGbmGLESContext::ConvStepLevel(uint64_t format, unsigned int ladder)
++int CWinSystemGbmGLESContext::ConvStepLevel(uint64_t format, unsigned int ladder, bool own)
+ {
+   // The settings of native output, read once a video (DVEngineRead(): videoscreen.hadesdvstepmode, and
+   // advancedsettings.xml's <dvstepdown> before it)
+@@ -18143,7 +18214,15 @@ int CWinSystemGbmGLESContext::ConvStepLevel(uint64_t format, unsigned int ladder
+         engine.stepForced != m_convStep.Forced() || engine.stepAutomatic != m_convStep.Automatic();
+     m_convStep.Configure(engine.stepForced, engine.stepAutomatic);
+     m_convStep.Restart();
+-    if (changed || !m_convStepTold)
++    if (own && (changed || !m_plainStepTold))
++    {
++      m_plainStepTold = true;
++      CLog::Log(LOGINFO, "DVBridge: HDR10 and HLG drawn by the bridge: {} (videoscreen.hadesdvstepmode)",
++                m_convStep.Measuring(true)
++                    ? "drawn faithfully (fidelity step-down level 0) unless the graphics are measured not to keep up"
++                    : "their fidelity is never lowered (the setting says never), even where the graphics cannot keep up");
++    }
++    if (!own && (changed || !m_convStepTold))
+     {
+       m_convStepTold = true;
+       if (engine.stepForced >= 0)
+@@ -18181,14 +18260,14 @@ int CWinSystemGbmGLESContext::ConvStepLevel(uint64_t format, unsigned int ladder
+     m_convStep.Restart();
+   }
+   CDVStepDown::Step step;
+-  const int level = m_convStep.Level(format, ladder, &step);
++  const int level = m_convStep.Level(format, ladder, &step, own);
+   ConvStepReport(step, format);
+   return level;
+ }
+ 
+-void CWinSystemGbmGLESContext::ConvTimerMark(bool begin, const CDVConvertStep::Frame& frame)
++void CWinSystemGbmGLESContext::ConvTimerMark(bool begin, const CDVConvertStep::Frame& frame, bool own)
+ {
+-  if (!m_convStep.Measuring())
++  if (!m_convStep.Measuring(own))
+     return;
+   if (!m_convTimersMade)
+   {
+@@ -18223,7 +18302,8 @@ void CWinSystemGbmGLESContext::ConvTimerMark(bool begin, const CDVConvertStep::F
+     }
+     else
+       CLog::Log(LOGINFO,
+-                "DVBridge: the pictures of Dolby Vision rebuilt for output as HDR10 or SDR are not "
++                "DVBridge: the pictures of Dolby Vision rebuilt for output as HDR10 or SDR, and those of "
++                "HDR10 and HLG drawn by the bridge, are not "
+                 "timed ({}): their fidelity is not lowered",
+                 GpuTimerAbsence());
+   }
+@@ -18313,10 +18393,15 @@ void CWinSystemGbmGLESContext::ConvStepReport(const CDVStepDown::Step& step, uin
+   if (!step.changed && step.why != Why::NOTHING_KEEPS_UP)
+     return;
+   m_convStepTook.Take(step);
++  // (Hades (3.1.1): HDR10 and HLG drawn by the bridge have levels of their own)
++  const bool plain = CDVFrameLoad::IsPlain(format);
++  const std::string whose = plain ? "HDR10 or HLG drawn by the bridge"
++                                  : "Dolby Vision rebuilt for output as HDR10 or SDR";
++  const std::string views = CDVFrameLoad::HasMultipleViews(format) ? "stereo pairs" : "pictures";
+   const std::string which =
+-      StringUtils::Format("{} {} the residual of an enhancement layer",
+-                          CDVFrameLoad::HasMultipleViews(format) ? "stereo pairs" : "pictures",
+-                          CDVFrameLoad::WithResidual(format) ? "with" : "without");
++      plain ? views
++            : StringUtils::Format("{} {} the residual of an enhancement layer", views,
++                                  CDVFrameLoad::WithResidual(format) ? "with" : "without");
+   const std::string window =
+       StringUtils::Format("{} of {} pictures took more than the {:.1f} ms that a picture can take "
+                           "of the {:.1f} ms of a refresh ({:.1f} "
+@@ -18333,55 +18418,44 @@ void CWinSystemGbmGLESContext::ConvStepReport(const CDVStepDown::Step& step, uin
+                     : StringUtils::Format(" {}: not measured", level);
+   }
+   const bool ccm = m_dvConvertBridge && m_dvConvertBridge->CCMComposer();
++  const std::string what = plain ? PlainStepWhat(step.to) : DVStepWhat(step.to, ccm);
+   switch (step.why)
+   {
+     case Why::BEHIND:
+       CLog::Log(LOGINFO,
+-                "DVBridge: Dolby Vision rebuilt for output as HDR10 or SDR does not keep up at "
+-                "fidelity step-down "
+-                "level {}: drawn at level {} from now on ({}; the enhancement layer is still "
+-                "drawn) ({}; {}; {})",
+-                step.from, step.to, DVStepWhat(step.to, ccm), which, window, known);
++                "DVBridge: {} does not keep up at fidelity step-down level {}: drawn at level {} from now on ({}{}) "
++                "({}; {}; {})",
++                whose, step.from, step.to, what, plain ? "" : "; the enhancement layer is still drawn", which, window,
++                known);
+       break;
+     case Why::NO_GAIN:
+       CLog::Log(LOGINFO,
+-                "DVBridge: Dolby Vision rebuilt for output as HDR10 or SDR does not keep up at any "
+-                "fidelity "
+-                "step-down level, and none below level {} is measured to save time: drawn at level "
+-                "{} ({}) from "
+-                "now on ({}; {}; {})",
+-                step.to, step.to, DVStepWhat(step.to, ccm), which, window, known);
++                "DVBridge: {} does not keep up at any fidelity step-down level, and none below level {} is measured to "
++                "save time: drawn at level {} ({}) from now on ({}; {}; {})",
++                whose, step.to, step.to, what, which, window, known);
+       break;
+     case Why::NOTHING_KEEPS_UP:
+       CLog::Log(LOGINFO,
+-                "DVBridge: Dolby Vision rebuilt for output as HDR10 or SDR does not keep up at any "
+-                "fidelity "
+-                "step-down level: it stays at level {}, the fastest that was measured ({}; {}; {})",
+-                step.to, which, window, known);
++                "DVBridge: {} does not keep up at any fidelity step-down level: it stays at level {}, the fastest that "
++                "was measured ({}; {}; {})",
++                whose, step.to, which, window, known);
+       break;
+     case Why::FITS:
+       CLog::Log(LOGINFO,
+-                "DVBridge: Dolby Vision rebuilt for output as HDR10 or SDR: level {} would take "
+-                "{:.1f} ms now, "
+-                "which fits the {:.1f} ms of a refresh with room to spare: drawn at level {} ({}) "
+-                "from now on, "
+-                "not {} ({}; {}; {})",
+-                step.to, step.estimateMs, step.periodMs, step.to, DVStepWhat(step.to, ccm),
+-                step.from, which, window, known);
++                "DVBridge: {}: level {} would take {:.1f} ms now, which fits the {:.1f} ms of a refresh with room to "
++                "spare: drawn at level {} ({}) from now on, not {} ({}; {}; {})",
++                whose, step.to, step.estimateMs, step.periodMs, step.to, what, step.from, which, window, known);
+       break;
+     case Why::UNTRIED:
+       CLog::Log(LOGINFO,
+-                "DVBridge: Dolby Vision rebuilt for output as HDR10 or SDR: level {} leaves room to "
+-                "spare here, and what level {} takes with frames like these is not known: drawn at "
+-                "level {} ({}) from now on ({}; {}; {})",
+-                step.from, step.to, step.to, DVStepWhat(step.to, ccm), which, window, known);
++                "DVBridge: {}: level {} leaves room to spare here, and what level {} takes with frames like these is "
++                "not known: drawn at level {} ({}) from now on ({}; {}; {})",
++                whose, step.from, step.to, step.to, what, which, window, known);
+       break;
+     case Why::LADDER:
+       CLog::Log(LOGINFO,
+-                "DVBridge: Dolby Vision rebuilt for output as HDR10 or SDR: {} have other levels "
+-                "now; drawn at "
+-                "level {} ({}), the level found for them, not {}",
+-                which, step.to, DVStepWhat(step.to, ccm), step.from);
++                "DVBridge: {}: {} have other levels now; drawn at level {} ({}), the level found for them, not {}",
++                whose, which, step.to, what, step.from);
+       break;
+     default:
+       break;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 0bd8f40d3d129e10291ee7d4361cdaec2637d8d5..dc39e11a4a15b50e0c466f5197cd957237069cfb 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1601,6 +1601,10 @@ private:
+   CDVFrameLoad m_convLoad;
+   bool m_convStepRead = false;
+   bool m_convStepTold = false;
++  bool m_plainStepTold = false; //!< (3.1.1) ... of HDR10 and HLG drawn by the bridge
++  //! Hades (3.1.1): the video whose HDR10 or HLG pictures the bridge draws now (0: none), for what
++  //! is said of the engine
++  unsigned int m_plainStepVideo = 0;
+   CDVConvertStep::Frame m_convStepDrawn;
+   //! ... and whether the picture of this pass was drawn now (any view of a 3D one), not shown again from what was
+   //! drawn before (CDVBridgeGLES::ConversionDrawnNow()): only such a picture is a new one
+@@ -1638,10 +1642,10 @@ private:
+   unsigned int m_convTimerIndex = 0;
+   bool m_convTimersMade = false;
+   //! ... the level of a new picture of this format (the settings read once a video, and what changed told)
+-  int ConvStepLevel(uint64_t format, unsigned int ladder);
++  int ConvStepLevel(uint64_t format, unsigned int ladder, bool own = false);
+   //! ... its GPU time: begun before the bridge draws it, ended after (frame: the picture it was; none: nothing
+   //! reconstructed, not measured), and the times that are back given to CDVConvertStep
+-  void ConvTimerMark(bool begin, const CDVConvertStep::Frame& frame = {});
++  void ConvTimerMark(bool begin, const CDVConvertStep::Frame& frame = {}, bool own = false);
+   void ConvTimerCollect();
+   void ConvTimersFree();
+   //! ... what changed, in kodi.log

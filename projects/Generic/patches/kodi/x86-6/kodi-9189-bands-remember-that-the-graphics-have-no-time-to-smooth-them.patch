@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:24:54 +0000
+Subject: [PATCH] Bands: remember that the graphics have no time to smooth them
+
+Only a trial that found the time was kept, so a video on graphics that
+do not have it was tried again at every start, for nothing. One no may
+come from a low clock, so it is noted, and believed when a second video
+in the same case finds the same. A yes drops the note, and choosing No
+in the setting forgets all of it, as before.
+
+Reported by Fin745 (issue 103).
+---
+ .../VideoPlayer/VideoRenderers/BandsTrial.h   | 38 ++++++++++++++-----
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 13 ++++---
+ .../VideoRenderers/LinuxRendererGLES.h        |  2 +-
+ 3 files changed, 36 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BandsTrial.h b/xbmc/cores/VideoPlayer/VideoRenderers/BandsTrial.h
+index a7d2f582b6db310eac7172ed331f6728bcde63cf..d828f8f5f675ebe198391696825aff3a43e2a27a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BandsTrial.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BandsTrial.h
+@@ -212,10 +212,12 @@ struct BandsCase
+ 
+ /*!
+  * \brief What was found with each GPU, driver and build (DVPathKey()), kept in one text: "<key>:<way>:<output>:
+- *        <source>:<hz>:<+ or ->" for each, the last one first, ENTRIES at most, a space between them
++ *        <source>:<hz>:<+, - or ?>" for each, the last one first, ENTRIES at most, a space between them
+  *
+- * A case that fits says so of any with less to do; one that does not (CMeter took the smoothing back), of any with
+- * more. What is found drops what it contradicts. Parts of the text that are not well formed are left out.
++ * A case that fits says so of any with less to do; one that does not (CMeter took the smoothing back, or two trials
++ * said so), of any with more. One trial alone that says no is only noted (?): the clock of the GPU may have been low,
++ * so the next video is tried again. What is found drops what it contradicts. Parts of the text that are not well
++ * formed are left out.
+  */
+ class CBandsMemory
+ {
+@@ -226,14 +228,15 @@ public:
+   static std::optional<bool> Get(const std::string& all, uint64_t key, const BandsCase& now)
+   {
+     for (const Entry& entry : Read(all))
+-      if (entry.key == key && (entry.fits ? entry.found.AtLeast(now) : now.AtLeast(entry.found)))
+-        return entry.fits;
++      if (entry.key == key && entry.says != '?' &&
++          (entry.says == '+' ? entry.found.AtLeast(now) : now.AtLeast(entry.found)))
++        return entry.says == '+';
+     return std::nullopt;
+   }
+ 
+   static std::string Put(const std::string& all, uint64_t key, const BandsCase& now, bool fits)
+   {
+-    std::vector<Entry> kept{{key, now, fits}};
++    std::vector<Entry> kept{{key, now, fits ? '+' : '-'}};
+     for (const Entry& entry : Read(all))
+       // (what the new one says as well, and what it says otherwise)
+       if (entry.key != key || !(fits ? now.AtLeast(entry.found) : entry.found.AtLeast(now)))
+@@ -241,6 +244,21 @@ public:
+     return Write(kept);
+   }
+ 
++  //! A trial found no time for it: believed the second time in the same case, so that no video after is tried for
++  //! nothing (issue 103, Fin745)
++  static std::string TooSlow(const std::string& all, uint64_t key, const BandsCase& now)
++  {
++    std::vector<Entry> kept{{key, now, '?'}};
++    for (const Entry& entry : Read(all))
++    {
++      if (entry.key != key || entry.found != now)
++        kept.push_back(entry);
++      else if (entry.says == '?')
++        return Put(all, key, now, false);
++    }
++    return Write(kept);
++  }
++
+   //! Without what is known with that key
+   static std::string Forget(const std::string& all, uint64_t key)
+   {
+@@ -254,7 +272,7 @@ private:
+   {
+     uint64_t key;
+     BandsCase found;
+-    bool fits;
++    char says; //!< '+': it fits; '-': it does not; '?': one trial said that it does not
+   };
+ 
+   template<typename T>
+@@ -279,11 +297,11 @@ private:
+       BandsCase& found = entry.found;
+       if (!Number(text, entry.key, 16) || !Number(text, found.way, 10) ||
+           !Number(text, found.output, 10) || !Number(text, found.source, 10) ||
+-          !Number(text, found.hz, 10) || (text != "+" && text != "-") ||
++          !Number(text, found.hz, 10) || (text != "+" && text != "-" && text != "?") ||
+           found.way < BandsCase::ONE_PASS || found.way > BandsCase::UPSCALER || found.output <= 0 ||
+           found.source <= 0 || found.hz <= 0)
+         continue;
+-      entry.fits = text == "+";
++      entry.says = text.front();
+       entries.push_back(entry);
+     }
+     return entries;
+@@ -299,7 +317,7 @@ private:
+       const auto end = std::to_chars(key, key + 16, entry.key, 16).ptr;
+       all += (n ? " " : "") + std::string(key, end) + ':' + std::to_string(entry.found.way) + ':' +
+              std::to_string(entry.found.output) + ':' + std::to_string(entry.found.source) + ':' +
+-             std::to_string(entry.found.hz) + (entry.fits ? ":+" : ":-");
++             std::to_string(entry.found.hz) + ':' + entry.says;
+     }
+     return all;
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 9d4a9042e93b832a996006f35f88ca88f300475c..8043db5fdf712302b66355beca91e0f5265fc57c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -2568,15 +2568,17 @@ KODI::PICTURE_EXTRAS::CBandsTrial::State CLinuxRendererGLES::BandsFit(bool upsca
+   return m_bandsTrial.Now();
+ }
+ 
+-void CLinuxRendererGLES::BandsRemember(bool fits) const
++void CLinuxRendererGLES::BandsRemember(bool fits, bool tried) const
+ {
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+   auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+   if (!window || !m_bandsCase)
+     return;
+   const std::string before = settings->GetString(CSettings::SETTING_VIDEOSCREEN_HADESBANDSFIT);
+-  const std::string after =
+-      KODI::PICTURE_EXTRAS::CBandsMemory::Put(before, window->GpuBuildKey(), *m_bandsCase, fits);
++  using Memory = KODI::PICTURE_EXTRAS::CBandsMemory;
++  const uint64_t key = window->GpuBuildKey();
++  const std::string after = fits || !tried ? Memory::Put(before, key, *m_bandsCase, fits)
++                                           : Memory::TooSlow(before, key, *m_bandsCase);
+   // written with the other settings when Kodi stops
+   if (after != before)
+     settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESBANDSFIT, after);
+@@ -2594,9 +2596,8 @@ void CLinuxRendererGLES::BandsTried()
+             "for a refresh of {:.1f} ms)",
+             fits ? "it has the time to smooth them" : "it has not the time to smooth them in this video",
+             m_bandsTrial.PictureMs(), whole, fps > 0 ? 1000.0 / static_cast<double>(fps) : 0.0);
+-  // (that it has not is found again with each video, for nothing: a clock that was low may have said so)
+-  if (fits)
+-    BandsRemember(true);
++  // (that it has not is believed the second time: a clock that was low may have said so)
++  BandsRemember(fits, true);
+ }
+ 
+ void CLinuxRendererGLES::BandsTry(int index)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 8d3be4afcc850ba5ed99e30e54f9e207de99001b..5a8271ff296afaa196f02c8df3076a7f82717578 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -514,7 +514,7 @@ protected:
+   //! ... the trial ended
+   void BandsTried();
+   //! ... what was found kept for the next videos
+-  void BandsRemember(bool fits) const;
++  void BandsRemember(bool fits, bool tried = false) const;
+   //! The planes that the smoothing reads; false: there are none
+   bool BandsPlanes(int index,
+                    HADES_SCOPES::InputSource& in,

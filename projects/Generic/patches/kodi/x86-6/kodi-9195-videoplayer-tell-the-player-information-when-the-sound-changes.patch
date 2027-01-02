@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:04:01 +0000
+Subject: [PATCH] VideoPlayer: tell the player information when the sound
+ changes
+
+What a stream is (its speakers, rate, bits and decoder) was told to the
+player information when it started, and not again. When its sound changed
+while it played, as with the headphone mode turned on or off, or with a
+track that goes from passed through to decoded, the player information and
+the room of the speakers went on with what there was before.
+
+It is told again with the first frame that the new output takes.
+---
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp | 15 ++++++++++-----
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h   |  1 +
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 40b326845c05f39eca55f8c8f68c7e24413fa62c..0b524c2a090a452a79396eeaea8085936902c98c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -436,6 +436,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints,
+   m_processInfo.ResetAudioCodecInfo();
+   m_outputReported = false;
+   m_streamInfoSaid = false;
++  m_streamInfoChanged = false;
+   m_streamInfoSaidAgain = false;
+ 
+   /* store our stream hints */
+@@ -1277,12 +1278,14 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+   }
+   // Hades: a stream that the player synchronised while it was still starting (GENERAL_RESYNC in
+   // SYNC_STARTING, as when its output was not there yet) never takes the step above: what it is
+-  // is told with its first frame that the output takes
+-  else if (!m_streamInfoSaid && !drop && framesOutput > 0)
++  // is told with its first frame that the output takes. And one that changes while it plays (passed
++  // through and then decoded, the heights of DTS:X, another layout) is told again
++  else if ((!m_streamInfoSaid || m_streamInfoChanged) && !drop && framesOutput > 0)
+   {
+-    CLog::Log(LOGINFO, "CVideoPlayerAudio: the stream was synchronised before its output had "
+-                       "started: what it is is told to the player information with its first "
+-                       "frame played");
++    if (!m_streamInfoSaid)
++      CLog::Log(LOGINFO, "CVideoPlayerAudio: the stream was synchronised before its output had "
++                         "started: what it is is told to the player information with its first "
++                         "frame played");
+     PublishStreamInfo(audioframe);
+   }
+ 
+@@ -1308,6 +1311,7 @@ void CVideoPlayerAudio::PublishStreamInfo(const DVDAudioFrame& audioframe)
+           : audioframe.source_bits.value_or(audioframe.bits_per_sample));
+   m_processInfo.SetAudioDecoderName(m_pAudioCodec->GetName());
+   m_streamInfoSaid = true;
++  m_streamInfoChanged = false;
+   m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
+ }
+ 
+@@ -1394,6 +1398,7 @@ void CVideoPlayerAudio::SetupOutput(const DVDAudioFrame& audioframe)
+   ReportOutput(false);
+   m_audioSink.Destroy(false);
+   m_outputWorks = false;
++  m_streamInfoChanged = m_streamInfoSaid; // (an output of another format: see PublishStreamInfo())
+ 
+   if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index 9287c666d577790241663c3ead2535d5af2317c3..aaaacd333543410492673528048290d769949841 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -190,6 +190,7 @@ protected:
+   //! open at once, which is what a change of the display's mode for a video does. It is then told
+   //! again (KeepStreamInfo()), and kodi.log says so once for the stream (m_streamInfoSaidAgain).
+   bool m_streamInfoSaid = false;
++  bool m_streamInfoChanged = false; //!< the output was made again since, for another format
+   bool m_streamInfoSaidAgain = false;
+ 
+   // Without an output the frame in hand could never go: it was offered again and again, the queue

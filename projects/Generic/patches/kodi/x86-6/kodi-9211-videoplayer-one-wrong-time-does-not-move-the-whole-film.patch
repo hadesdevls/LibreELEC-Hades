@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:16:10 +0000
+Subject: [PATCH] VideoPlayer: one wrong time does not move the whole film
+
+Where the time of a picture is not later than the one before it, FFmpeg
+stops believing the presentation times of the stream: from there to the
+next seek each picture got the decoding time of the packet it came out
+with. In a file that leaves more room between both than the order of its
+pictures needs, every picture was then one or more too soon, ahead of the
+sound, in any HEVC or H.264 video. On two real streams with one wrong
+time and one picture of room, 67 of 70 and 18 of 72 pictures had another
+time than theirs.
+
+A wrong time is now that of its picture alone: it goes after the one
+before it, and the others keep their own. A second one nearby says that
+the file has more, and a picture without a time that they are not to be
+trusted: FFmpeg's guess is taken then, as before. A stream without wrong
+times keeps them to the last microsecond.
+
+The first picture of such a file can still start a picture or two early.
+
+Seen in a file that Becker884 reported to CroqueMr (libreelec-CB1 818).
+---
+ .../DVDCodecs/Video/CMakeLists.txt            |   1 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  30 ++++-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   3 +
+ .../DVDCodecs/Video/PictureTimes.h            | 121 ++++++++++++++++++
+ 4 files changed, 153 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Video/PictureTimes.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index 4344bd68be4a393449a0d226a61aa2ed2b7ac7a1..e1b9784c82c9a8bbe5384536bc8ea5d75898496a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(HEADERS AddonVideoCodec.h
+             DVDVideoPP.h
+             DVPairingTime.h
+             DrainRestart.h
++            PictureTimes.h
+             HdrStaticMetadata.h
+             MultiviewPacker.h
+             SoftwareThreads.h
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 2b9ba23f68ea05a48047db51cd71f0dfd3a7ccaa..76b9a985779e01be8698cd4048e774cf5acf7b48 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1045,6 +1045,14 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+ 
+   m_dropCtrl.Reset(true);
+   m_eof = false;
++  // Hades: one packet with a wrong time does not put the times of the others in doubt (CPictureTimes): in the formats
++  // whose pictures come in another order than they are shown
++  m_pictureTimes.Configure(m_pCodecContext->codec_id == AV_CODEC_ID_HEVC ||
++                               m_pCodecContext->codec_id == AV_CODEC_ID_H264,
++                           hints.fpsrate > 0 && hints.fpsscale > 0
++                               ? av_rescale(AV_TIME_BASE, hints.fpsscale, hints.fpsrate)
++                               : 0);
++  m_pictureTimesLines = 0;
+   // Hades: an HEVC stream that goes on after its decoder was drained starts again at its last
+   // random-access point, without losing a picture (CDrainRestart); not a stream of still images
+   // (a packet given again is given as AddData() gives one: from FFmpeg 6 on, which has no
+@@ -2882,6 +2890,23 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetBasePicture(VideoPicture* pVid
+   }
+ 
+   // here we got a frame
++  // Hades: (CPictureTimes; every time of this picture from here on is made of this one, but for what goes by its packet)
++  const bool ownTimes = m_pictureTimes.Own();
++  m_pDecodedFrame->best_effort_timestamp =
++      m_pictureTimes.Next(m_pDecodedFrame->pts, m_pDecodedFrame->pkt_dts, m_pDecodedFrame->best_effort_timestamp);
++  if ((m_pictureTimes.Moved() || (ownTimes && !m_pictureTimes.Own())) && m_pictureTimesLines < 5)
++  {
++    ++m_pictureTimesLines;
++    if (m_pictureTimes.Moved())
++      CLog::Log(LOGINFO,
++                "CDVDVideoCodecFFmpeg: a picture of this stream has a wrong time, {:.3f} s, before the one that is shown "
++                "before it: it is shown in its place, at {:.3f} s, and the others keep their times",
++                static_cast<double>(m_pDecodedFrame->pts) / AV_TIME_BASE,
++                static_cast<double>(m_pDecodedFrame->best_effort_timestamp) / AV_TIME_BASE);
++    else
++      CLog::Log(LOGINFO, "CDVDVideoCodecFFmpeg: pictures of this stream come without a time or with a wrong one: "
++                         "FFmpeg's guess is taken for all of them");
++  }
+   int64_t framePTS = m_pDecodedFrame->best_effort_timestamp;
+ 
+   // Hades: (those left out before the target of a seek are not pictures dropped, nor is the time between two of the
+@@ -3173,6 +3198,7 @@ void CDVDVideoCodecFFmpeg::Reset()
+   m_filters = "";
+   FilterClose();
+   m_dropCtrl.Reset(false);
++  m_pictureTimes.Flush();
+   m_spareLast = AV_NOPTS_VALUE;
+   m_spareInRow = 0;
+ }
+@@ -3472,8 +3498,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   pVideoPicture->doviMetadata.Reset();
+ #ifdef HAVE_DVBRIDGE
+   // The frame's own pts is that of its packet; best_effort_timestamp can switch to the dts on
+-  // timestamp faults.
+-  pVideoPicture->doviSourcePts = m_pFrame->pts != AV_NOPTS_VALUE
++  // timestamp faults. (Hades: not while CPictureTimes gives it, which puts one that is wrong in its place.)
++  pVideoPicture->doviSourcePts = m_pFrame->pts != AV_NOPTS_VALUE && !m_pictureTimes.Own()
+                                      ? m_pFrame->pts
+                                      : m_pFrame->best_effort_timestamp;
+   const uintptr_t mark = reinterpret_cast<uintptr_t>(m_pFrame->opaque) & ~DECODE_ONLY_MARK;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index f08c8928dff68b7523273ef2eba1c981ca3d6ba5..213801c6397eae8bcd2c3fe3bc8e5f865b9b5a16 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -12,6 +12,7 @@
+ #include "DVDVideoPP.h"
+ #include "DVPairingTime.h"
+ #include "DrainRestart.h"
++#include "PictureTimes.h"
+ #include "HdrStaticMetadata.h"
+ #include "SparePicture.h"
+ #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
+@@ -87,6 +88,8 @@ protected:
+   void ResetWithin();
+   //! Hades: an HEVC stream that goes on after its decoder was drained in the middle of it
+   CDrainRestart m_drainRestart;
++  CPictureTimes m_pictureTimes; //!< Hades: where one packet has a wrong time
++  unsigned int m_pictureTimesLines{0}; //!< ... and the lines of the log about it
+   //! Hades: the pictures before the target of a seek that no other is made from are not decoded (SparePicture.h);
+   //! whether the stream allows it, the last of them, and how many in a row
+   CSparePicture m_spare;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/PictureTimes.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/PictureTimes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..18abe9032a9b3265e7abf40b03aa8c85587353a3
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/PictureTimes.h
+@@ -0,0 +1,121 @@
++/*
++ *  Copyright (C) 2027 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++extern "C"
++{
++#include <libavutil/avutil.h>
++}
++
++#include <algorithm>
++#include <cstdint>
++
++/*!
++ * \brief Hades: the times of the pictures that a decoder gives, where one packet of the stream has a wrong one
++ *
++ * A decoder gives its pictures in the order they are shown, each with the presentation time of its packet. Where that time
++ * is not later than the one of the picture before, FFmpeg (guess_correct_pts(), libavcodec/decode.c) counts a wrong
++ * presentation time, and from then on, for as long as more of them were wrong than decoding times, its
++ * best_effort_timestamp is the decoding time of the packet that the picture came out with. It was made for files whose
++ * presentation times are all wrong. Some MP4 files have one: the first reference after the first picture, written with
++ * its decoding time (as in the file of two Dolby Vision tracks of Becker884, libreelec-CB1#818). The decoding times are
++ * right for the pictures after it only where the file leaves no more room between both than the order of its pictures
++ * needs. Where it leaves more, every picture after it until the next seek was shown one or more pictures too soon, ahead
++ * of the sound. In Matroska, which has no decoding times, that picture kept its wrong time.
++ *
++ * Here a wrong time is that of its picture alone: it gets the place after the picture before it, and the others keep
++ * their own. A second one in the next pictures says that the file has more of them: FFmpeg's guess is taken then, as
++ * before, for the rest of the stream.
++ *
++ * The times are those of the packets (AV_TIME_BASE). One thread.
++ */
++class CPictureTimes
++{
++public:
++  //! A wrong time is alone when none of this many pictures before it had one
++  static constexpr unsigned int ALONE = 250;
++  //! Times that go back this far, or with the decoding times, are those of another part of the stream (the time of a
++  //! picture and the one it was decoded at are as far apart as the order of the pictures needs: 16 at the most in HEVC
++  //! and H.264, and what the file leaves besides)
++  static constexpr int64_t BACK = AV_TIME_BASE;
++
++  //! \param own false: FFmpeg's guess for every picture
++  //! \param duration of a picture as the stream says it, 0 when it does not
++  void Configure(bool own, int64_t duration)
++  {
++    m_own = own;
++    m_duration = std::max<int64_t>(duration, 0);
++    m_since = ALONE;
++    m_wrong = AV_NOPTS_VALUE;
++    Flush();
++  }
++
++  //! The decoder was flushed: the next picture follows no other (what is known of the stream stays)
++  void Flush()
++  {
++    m_last = m_lastDts = AV_NOPTS_VALUE;
++    m_step = 0;
++    m_moved = false;
++  }
++
++  /*!
++   * \brief The time of the next picture
++   * \param pts, dts, guess pts, pkt_dts and best_effort_timestamp of the frame
++   */
++  int64_t Next(int64_t pts, int64_t dts, int64_t guess)
++  {
++    m_moved = false;
++    if (!m_own)
++      return guess;
++    if (pts == AV_NOPTS_VALUE || guess == AV_NOPTS_VALUE)
++    {
++      m_own = false; // (not every picture has a time)
++      return guess;
++    }
++    const bool another = dts != AV_NOPTS_VALUE && m_lastDts != AV_NOPTS_VALUE && dts < m_lastDts;
++    m_lastDts = dts;
++    if (m_last == AV_NOPTS_VALUE || another || (pts < m_last && m_last - pts >= BACK))
++    {
++      m_step = 0;
++      return m_last = guess;
++    }
++    if (pts > m_last)
++    {
++      m_since = std::min(m_since + 1, ALONE);
++      m_step = m_step > 0 ? std::min(m_step, pts - m_last) : pts - m_last;
++      return m_last = pts;
++    }
++    const int64_t step = m_duration > 0 && m_step > 0 ? std::min(m_duration, m_step)
++                                                      : std::max(m_duration, m_step);
++    if ((m_since < ALONE && pts != m_wrong) || step <= 0)
++    {
++      m_own = false;
++      return guess;
++    }
++    m_since = 0;
++    m_wrong = pts;
++    m_moved = true;
++    return m_last += step;
++  }
++
++  //! The last picture had a wrong time, and has the one of its place
++  bool Moved() const { return m_moved; }
++  //! The times are those of the pictures, and not FFmpeg's guess
++  bool Own() const { return m_own; }
++
++private:
++  bool m_own{false};
++  bool m_moved{false};
++  int64_t m_duration{0};
++  int64_t m_step{0}; //!< the least that two pictures were apart since the flush
++  int64_t m_last{AV_NOPTS_VALUE}; //!< the time given to the picture before
++  int64_t m_lastDts{AV_NOPTS_VALUE};
++  unsigned int m_since{ALONE}; //!< pictures with a right time since the last one without
++  int64_t m_wrong{AV_NOPTS_VALUE}; //!< the time of that one: after a seek back it comes again, and is no second one
++};

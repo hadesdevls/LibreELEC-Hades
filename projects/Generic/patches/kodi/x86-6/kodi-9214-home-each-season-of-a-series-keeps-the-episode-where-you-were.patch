@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:49:12 +0000
+Subject: [PATCH] Home: each season of a series keeps the episode where you
+ were
+
+In the page of a series, a look at another season and back showed the
+episode that is to be watched again, whatever one the user was at. A
+season that is shown again is now at the episode that the user left it
+at. One that the user did not move in is at what is to be watched, and
+after a video what comes next goes before all that.
+
+It is kept by episode and not by place, along with the page: on the way to
+the page of an actor and back, and when the file of the window is read
+again.
+---
+ xbmc/windows/GUIWindowHadesPage.cpp | 54 +++++++++++++++++++----------
+ xbmc/windows/GUIWindowHadesPage.h   | 14 +++++---
+ 2 files changed, 44 insertions(+), 24 deletions(-)
+
+diff --git a/xbmc/windows/GUIWindowHadesPage.cpp b/xbmc/windows/GUIWindowHadesPage.cpp
+index 9148d84f3d6a4a4bbf6542e1e04e2c55287b7d8e..b2def5ffa12011bf479a3e9a4ae6add055832dfa 100644
+--- a/xbmc/windows/GUIWindowHadesPage.cpp
++++ b/xbmc/windows/GUIWindowHadesPage.cpp
+@@ -81,8 +81,9 @@ bool CGUIWindowHadesPage::Show(const Page& page, std::shared_ptr<CFileItem> from
+     const int focus = GetFocusedControlID();
+     if (m_before.size() == MAX_BEFORE)
+       m_before.erase(m_before.begin());
++    KeepEpisode();
+     m_before.push_back(
+-        {m_page, m_season, Selected(ID_EPISODES), focus, Selected(focus), std::move(from)});
++        {m_page, m_season, focus, Selected(focus), std::move(from), 0, std::move(m_left)});
+     Go({page});
+     return true;
+   }
+@@ -124,12 +125,11 @@ void CGUIWindowHadesPage::Go(const Place& place)
+   else
+     start(ID_WORKS, "works");
+ 
+-  m_toNext = place.episode < 0;
++  m_left = place.left;
+   // (the seasons are not there yet to point at it)
+   m_point = place.season >= 0;
+   if (m_point)
+-    ShowSeason(place.season, m_toNext);
+-  m_episode = place.episode;
++    ShowSeason(place.season);
+   m_item = place.item;
+   m_focus = place.focus;
+   if (m_focus <= 0)
+@@ -154,7 +154,7 @@ void CGUIWindowHadesPage::Clear()
+   m_page = {};
+   m_again.reset();
+   m_profile = -1;
+-  m_season = m_episode = m_item = -1;
++  m_season = m_placed = m_item = -1;
+   m_next = m_focus = m_stretches = m_typed = 0;
+   m_toNext = m_follow = m_filled = m_waits = m_point = false;
+ }
+@@ -232,11 +232,11 @@ void CGUIWindowHadesPage::OnWindowUnload()
+   if (!GetProperty("Hades.Page.Of").asString().empty())
+   {
+     place.season = m_season;
+-    if (m_filled && !m_toNext)
+-      place.episode = Selected(ID_EPISODES);
+     place.focus = m_focus ? m_focus : GetFocusedControlID();
+     place.item = m_focus ? m_item : Selected(place.focus);
+     place.next = m_next;
++    KeepEpisode();
++    place.left = m_left;
+   }
+   const int profile = m_profile;
+   Clear();
+@@ -361,8 +361,7 @@ void CGUIWindowHadesPage::UpdateSeasons()
+       return;
+     m_next = episode;
+     ShowSeason(next ? next->GetVideoInfoTag()->m_iSeason
+-                    : Item(ID_SEASONS)->GetVideoInfoTag()->m_iSeason,
+-               true);
++                    : Item(ID_SEASONS)->GetVideoInfoTag()->m_iSeason);
+     return;
+   }
+   if (episode != m_next)
+@@ -371,7 +370,8 @@ void CGUIWindowHadesPage::UpdateSeasons()
+     if (m_follow && next)
+     {
+       m_follow = false;
+-      ShowSeason(next->GetVideoInfoTag()->m_iSeason, true);
++      m_left.erase(next->GetVideoInfoTag()->m_iSeason);
++      ShowSeason(next->GetVideoInfoTag()->m_iSeason);
+       return;
+     }
+   }
+@@ -382,7 +382,7 @@ void CGUIWindowHadesPage::UpdateSeasons()
+   else if (!std::exchange(m_waits, true))
+     m_moved = Clock::now();
+   else if (Clock::now() - m_moved >= SETTLED)
+-    ShowSeason(focused->GetVideoInfoTag()->m_iSeason, true);
++    ShowSeason(focused->GetVideoInfoTag()->m_iSeason);
+ }
+ 
+ void CGUIWindowHadesPage::PointAtSeason()
+@@ -392,12 +392,22 @@ void CGUIWindowHadesPage::PointAtSeason()
+       Select(ID_SEASONS, i);
+ }
+ 
+-void CGUIWindowHadesPage::ShowSeason(int season, bool toNext)
++void CGUIWindowHadesPage::KeepEpisode()
++{
++  const int selected = Selected(ID_EPISODES);
++  if (m_toNext || selected == m_placed)
++    return;
++  if (const auto episode = Item(ID_EPISODES, selected))
++    m_left[m_season] = episode->GetVideoInfoTag()->m_iDbId;
++}
++
++void CGUIWindowHadesPage::ShowSeason(int season)
+ {
+-  m_waits = false;
+-  m_toNext = toNext;
+-  m_episode = -1;
+   const bool same = season == m_season;
++  if (!same)
++    KeepEpisode();
++  m_waits = false;
++  m_toNext = true;
+   m_season = season;
+   PointAtSeason();
+   if (same)
+@@ -428,19 +438,25 @@ void CGUIWindowHadesPage::UpdateEpisodes()
+   int count = 0;
+   int unseen = -1;
+   int next = -1;
++  int left = -1;
++  const auto kept = m_left.find(m_season);
+   const int items = Count(ID_EPISODES);
+   if (m_toNext)
+     for (; const auto item = Item(ID_EPISODES, count); ++count)
+     {
+       if (unseen < 0 && !IsSeen(*item))
+         unseen = count;
+-      if (item->GetVideoInfoTag()->m_iDbId == m_next)
++      const int id = item->GetVideoInfoTag()->m_iDbId;
++      if (id == m_next)
+         next = count;
++      if (kept != m_left.end() && id == kept->second)
++        left = count;
+     }
+   if (std::exchange(m_toNext, false))
+-    m_episode = next >= 0 ? next : std::max(unseen, 0);
+-  if (m_episode >= 0)
+-    Select(ID_EPISODES, std::exchange(m_episode, -1));
++  {
++    m_placed = left >= 0 ? left : next >= 0 ? next : std::max(unseen, 0);
++    Select(ID_EPISODES, m_placed);
++  }
+   UpdateStretches(*list, items);
+ }
+ 
+diff --git a/xbmc/windows/GUIWindowHadesPage.h b/xbmc/windows/GUIWindowHadesPage.h
+index e2ddfd9b5d5640317e9dc02277799621c3e30420..c13a8e9f9e34fd875e3d627b129a6fd5646f54c4 100644
+--- a/xbmc/windows/GUIWindowHadesPage.h
++++ b/xbmc/windows/GUIWindowHadesPage.h
+@@ -9,6 +9,7 @@
+ #include "guilib/GUIWindow.h"
+ 
+ #include <chrono>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -30,7 +31,8 @@ class CGUIBaseContainer;
+ 
+  Hades.Page.Of is series, person or collection, and Hades.Page.State loading, ready or empty.
+ 
+- From a page to another one, back returns to the one before as it was left.
++ From a page to another one, back returns to the one before as it was left. A season that is shown
++ again is at the episode that the user left it at, and until then at the one that is to be watched.
+  */
+ class CGUIWindowHadesPage : public CGUIWindow
+ {
+@@ -58,11 +60,11 @@ private:
+   {
+     KODI::HOME::Page page;
+     int season{-1};
+-    int episode{-1}; //!< its place in the season
+     int focus{0};
+     int item{-1}; //!< in the list that has the focus
+     std::shared_ptr<CFileItem> from{}; //!< the information was open over it
+     int next{0}; //!< the episode that was to be watched then
++    std::map<int, int> left{}; //!< the episode of each season
+   };
+ 
+   void Go(const Place& place);
+@@ -71,7 +73,8 @@ private:
+   void UpdateSeasons();
+   void UpdateEpisodes();
+   void UpdateStretches(CGUIBaseContainer& episodes, int count);
+-  void ShowSeason(int season, bool toNext);
++  void ShowSeason(int season);
++  void KeepEpisode();
+   void PointAtSeason();
+   void KeepFocus();
+   int FirstButton() const;
+@@ -94,8 +97,9 @@ private:
+   std::shared_ptr<CFileItem> m_from;
+   int m_season{-1}; //!< whose episodes are shown
+   int m_next{0}; //!< the episode that is to be watched now
+-  int m_episode{-1}; //!< where to go once the season is there
+-  bool m_toNext{false}; //!< or to what is to be watched, once it is known
++  std::map<int, int> m_left; //!< the episode that the user left each season at
++  int m_placed{-1}; //!< where the season was shown at: from there on it is the user who moves
++  bool m_toNext{false}; //!< go there once the episodes are there
+   bool m_point{false}; //!< at that season, once they arrive
+   bool m_follow{false}; //!< back from a video: what is next goes on
+   bool m_filled{false}; //!< the episodes of the season arrived

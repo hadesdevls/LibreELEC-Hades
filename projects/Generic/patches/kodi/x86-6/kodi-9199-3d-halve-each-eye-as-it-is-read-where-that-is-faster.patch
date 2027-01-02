@@ -1,0 +1,741 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:22:02 +0000
+Subject: [PATCH] 3D: halve each eye as it is read, where that is faster
+
+An eye of a 3D video of 3840x2160 for each, or a 4K picture on a 1080p
+screen, was decoded at its own size into a texture of 133 MB that the
+scaler then read. Graphics that share the memory of the PC spent most of
+the time of a picture there: zombie10k (AVS Forum) measured it on a Radeon
+890M with a Dolby Vision film at 48 Hz. libplacebo can now make each pixel
+of the half from the four that it is made of, with the same weights, and
+write no such texture.
+
+Which way is faster depends on the graphics, so they are asked. Under 60 %
+of a refresh nothing is tried and the picture is the same bytes as before.
+Over it, the two take turns for two seconds of film and the faster stays.
+This comes before the step-down, as it costs no fidelity.
+
+A render that fails gives up only what failed. Before, a shader that could
+not halve the picture would also have turned off the luma that is made as
+it is read.
+---
+ tools/dvbridge/dvbridge_render.c              |  68 +++-
+ tools/dvbridge/dvbridge_render.h              |  18 +
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   5 +
+ xbmc/windowing/gbm/DVConvertStep.h            |   7 +-
+ xbmc/windowing/gbm/DVHalvingChoice.h          | 341 ++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  52 ++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 +
+ 7 files changed, 483 insertions(+), 18 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/DVHalvingChoice.h
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index c5b360180048f16294e71db37f2fa45699a14471..d94c57ce5e81265a9a7bd1693b04a2e45f20e428 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -307,6 +307,10 @@ struct dvbridge_renderer {
+     /* Hades: the luma of the composer of CCM 001 is drawn in a pass of its own, not in the shader that reads it:
+      * a render with it there failed on this GPU, and one without it drew (render_image()) */
+     bool luma_apart;
++    /* Hades (3.1.1): a picture shown at half its size is halved as it is read, where the caller asks for it
++     * (dvbridge_render_set_halving()) and a render with it did not fail on this GPU; and how the last one was */
++    bool halve, halve_failed;
++    enum dvbridge_halving halving;
+     /* Hades: the luma of the last picture of the source transport is made by the pass that packs it (own_luma()):
+      * from the composer's codes (own_codes), or, scaled, from its columns */
+     enum { LUMA_DRAWN, LUMA_CODES, LUMA_ROWS } own_luma;
+@@ -1889,32 +1893,59 @@ static void time_render(struct dvbridge_renderer *r, struct pl_render_params *pa
+     }
+ }
+ 
++#if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
++/* Hades: a render that failed once more, as params say now, with the errors that it left behind it */
++static bool render_again(struct dvbridge_renderer *r, const struct pl_frame *image, const struct pl_frame *target,
++                         struct pl_render_params *params)
++{
++    pl_renderer_reset_errors(r->renderer, NULL);
++    dvbridge_gl_drain_errors();
++    time_render(r, params);
++    return pl_render_image(r->renderer, image, target, params);
++}
++#endif
++
+ /* Hades: a render whose picture is drawn on by libplacebo (converted, Low-Latency, HDR10, SDR) with the luma of the
+  * composer of CCM 001 made in the shader that reads it (pl_render_params.dovi_ccm_luma_in_reader, libplacebo-9989):
+  * the pass that wrote it, over the whole picture into 32-bit floats, and its texture are not made; the same values,
+  * so the same picture. Where a render with it fails on this GPU and one without it draws, it is not asked for again
+- * (luma_apart). */
++ * (luma_apart).
++ * Hades (3.1.1): and, where the caller asks for it, a picture shown at half its size halved as it is read
++ * (pl_render_params.halve_in_reader, libplacebo-9999): no texture of the size of the picture is written. Each of the
++ * two has its own switch and its own way back: a render that fails is drawn again without the halving first, and
++ * without the luma then, and only the one that it drew without is not asked for again. */
+ static bool render_image(struct dvbridge_renderer *r, const struct pl_frame *image, const struct pl_frame *target,
+                          struct pl_render_params *params)
+ {
++#ifdef PL_HALVE_IN_READER
++    enum pl_halved halved = PL_HALVED_NONE;
++    params->halve_in_reader = r->halve && !r->halve_failed;
++    params->halved = &halved;
++#endif
+ #if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
+     params->dovi_ccm_luma_in_reader = !r->luma_apart && params->dovi_ccm;
+ #endif
+     time_render(r, params);
+-    if (pl_render_image(r->renderer, image, target, params))
+-        return true;
++    bool ok = pl_render_image(r->renderer, image, target, params);
++#ifdef PL_HALVE_IN_READER
++    if (!ok && halved == PL_HALVED_IN_READER) {
++        params->halve_in_reader = false;
++        ok = r->halve_failed = render_again(r, image, target, params);
++    }
++#endif
+ #if defined(PL_DOVI_CCM_LUMA_READ) && PL_DOVI_CCM_LUMA_READ >= 2
+-    if (!params->dovi_ccm_luma_in_reader)
+-        return false;
+-    pl_renderer_reset_errors(r->renderer, NULL);
+-    dvbridge_gl_drain_errors();
+-    params->dovi_ccm_luma_in_reader = false;
+-    time_render(r, params);
+-    r->luma_apart = pl_render_image(r->renderer, image, target, params);
+-    return r->luma_apart;
+-#else
+-    return false;
++    if (!ok && params->dovi_ccm_luma_in_reader) {
++        params->dovi_ccm_luma_in_reader = false;
++        ok = r->luma_apart = render_again(r, image, target, params);
++    }
++#endif
++#ifdef PL_HALVE_IN_READER
++    params->halved = NULL;
++    r->halving = !ok || r->halve_failed || halved == PL_HALVED_NONE ? DVBRIDGE_HALVING_NONE
++                 : halved == PL_HALVED_IN_READER                    ? DVBRIDGE_HALVING_IN_READER
++                                                                    : DVBRIDGE_HALVING_APART;
+ #endif
++    return ok;
+ }
+ 
+ /* Hades: a pass of the bridge's own begins and ends: its time is read on a later frame, never waited
+@@ -5960,6 +5991,17 @@ unsigned int dvbridge_render_plain_levels(const struct dvbridge_renderer *r, con
+     return r->least_failed ? 0x3u : 0x7u;
+ }
+ 
++void dvbridge_render_set_halving(struct dvbridge_renderer *r, bool in_reader)
++{
++    if (r)
++        r->halve = in_reader;
++}
++
++enum dvbridge_halving dvbridge_render_halving(const struct dvbridge_renderer *r)
++{
++    return r ? r->halving : DVBRIDGE_HALVING_NONE;
++}
++
+ bool dvbridge_render_ccm_composer(const struct dvbridge_renderer *r)
+ {
+     return r && !r->legacy_composer;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index df36f74a5ac4fd4d47fb61fdc53bae343b5beb2e..d6df6f63f8ba12aeb596e83905ed0cfe47c85412 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -696,6 +696,24 @@ unsigned int dvbridge_render_step_levels(const struct dvbridge_renderer *rendere
+  * level 2; 0x1 otherwise (drawn as it is at its size or larger, SDR, HDR over the tunnel). */
+ unsigned int dvbridge_render_plain_levels(const struct dvbridge_renderer *renderer, const struct dvbridge_plain *plain,
+                                           struct dvbridge_view view);
++/* Hades (3.1.1): a picture shown at half its size along an axis, whole: an eye of a 3840x2160 3D video side by side or
++ * top and bottom, or a 3840x2160 picture for a 1920x1080 output. It is decoded at its own size into a texture of 32-bit
++ * floats (133 MB for 3840x2160) that the scaler then reads, which on a GPU that shares the memory of the PC can be most
++ * of its time (found by zombie10k on a Radeon 890M, with a 3D video of Dolby Vision at 48 Hz). in_reader: each pixel
++ * reads and decodes the four samples that it is made of itself, and no such texture is made
++ * (pl_render_params.halve_in_reader). The same filter and the same places of the chroma, with exact weights and with no
++ * rounding between them: as near to the picture worked out in double precision, or nearer (regress stage halving).
++ * Each sample is decoded twice, so a GPU with memory to spare can take longer: the caller asks for the one that it
++ * measured to be the faster (CDVHalvingChoice), and false, as before bit for bit, is what it has until then. */
++enum dvbridge_halving
++{
++    DVBRIDGE_HALVING_NONE = 0, /* the last picture was not halved, or this GPU could not draw it so */
++    DVBRIDGE_HALVING_APART,    /* it was decoded at its own size and then halved */
++    DVBRIDGE_HALVING_IN_READER /* it was halved as it was read */
++};
++#define DVBRIDGE_RENDER_HALVING 1
++void dvbridge_render_set_halving(struct dvbridge_renderer *renderer, bool in_reader);
++enum dvbridge_halving dvbridge_render_halving(const struct dvbridge_renderer *renderer);
+ /* Hades: whether the renderer composes the picture as ETSI GS CCM 001 does (see
+  * dvbridge_render_use_ccm_composer()) */
+ bool dvbridge_render_ccm_composer(const struct dvbridge_renderer *renderer);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 7e1398c284599f63c05811dd49a6952a7b036090..28c312806d9d31c7e955a18a301728e27b3c4e44 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -207,6 +207,11 @@ public:
+   {
+     return dvbridge_render_plain_levels(m_renderer, &plain, view);
+   }
++  //! Hades (3.1.1): a picture shown at half its size along an axis halved as it is read, for the
++  //! pictures prepared from now on (see dvbridge_render_set_halving()): false until it is set ...
++  void SetHalving(bool asRead) { dvbridge_render_set_halving(m_renderer, asRead); }
++  //! ... and how the last one was, if it was
++  dvbridge_halving Halving() const { return dvbridge_render_halving(m_renderer); }
+   //! Hades: the level of the conversion of the pixels drawn over a profile 5 picture for the
+   //! frames prepared from now on (see dvbridge_render_gui_level()): 0, as it was; 1, the same bytes
+   //! with the picture under each pixel taken from pass 3; 2, the simplified rounding, a code apart
+diff --git a/xbmc/windowing/gbm/DVConvertStep.h b/xbmc/windowing/gbm/DVConvertStep.h
+index ca54177e2d1da2b0809e46ce2af027222b634a3e..7254eba93e7977eb6710d3777a0657d187635c9d 100644
+--- a/xbmc/windowing/gbm/DVConvertStep.h
++++ b/xbmc/windowing/gbm/DVConvertStep.h
+@@ -125,12 +125,13 @@ public:
+   }
+ 
+   //! The GPU time of a new picture; a window that ends with it decides (the step for the log).
+-  //! hold: the clock of the GPU may still be raised (CDVStepDown::Measured())
+-  Step Timed(const Frame& frame, double ms, double periodMs, bool hold = false)
++  //! hold: the clock of the GPU may still be raised (CDVStepDown::Measured()). comparing (3.1.1): two ways of
++  //! drawing it are being compared, which come first (CDVHalvingChoice): nothing is decided by it
++  Step Timed(const Frame& frame, double ms, double periodMs, bool hold = false, bool comparing = false)
+   {
+     if (!Measuring(frame.own) || !frame.valid)
+       return Step();
+-    return m_step.Measured(frame.format, frame.level, ms, periodMs, Pace::WAITING, false, true,
++    return m_step.Measured(frame.format, frame.level, ms, periodMs, Pace::WAITING, comparing, true,
+                            frame.ladder, hold);
+   }
+ 
+diff --git a/xbmc/windowing/gbm/DVHalvingChoice.h b/xbmc/windowing/gbm/DVHalvingChoice.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d980bb93c0f14ba0196e8cfca0478a49c8b5c87
+--- /dev/null
++++ b/xbmc/windowing/gbm/DVHalvingChoice.h
+@@ -0,0 +1,341 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++/*!
++ * \brief Hades (3.1.1): how a picture that is shown at half its size along an axis is halved
++ *
++ * An eye of a 3840x2160 3D video, side by side or top and bottom, and a 3840x2160 picture on a 1920x1080
++ * output are shown at half their size. The bridge can halve them in two ways (dvbridge_render_set_halving()):
++ * apart, decoded at their own size into a texture of 133 MB that the scaler then reads, as it always did; or
++ * as they are read, each pixel decoding the four samples that it is made of, with no such texture. The second
++ * is as near to the picture or nearer (regress stage "halving"), and saves the GPU the writing and the reading
++ * of that texture, twice a refresh in 3D; but it decodes each sample twice. Which one is the faster depends on
++ * the GPU: on one that shares the memory of the PC the texture can be most of the time of the picture (found
++ * by zombie10k, AVSForum, on a Radeon 890M, with Dolby Vision in 3D at 48 Hz), and on one with memory to
++ * spare the decoding can be.
++ *
++ * So each GPU is asked. A picture is halved apart, the same bytes as before, while it takes less than BUSY of
++ * the refresh period: a GPU that draws it with room to spare has nothing to gain, and nothing is tried on it.
++ * Where it takes more, the two ways are compared: PAIRS times a block of BLOCK pictures of each, one right after
++ * the other so that both have the same scenes and the same clock of the GPU, the first pictures of each block
++ * left out. Of each block its middle time counts, and of the pairs the middle one: neither a picture that
++ * something else held up nor a clock that changes half way decides. The one whose pictures take less (less than
++ * GAIN of the other, for the one that is not in use) is used from then on.
++ * It takes two seconds of film, and comes before the step-down of the fidelity (CDVConvertStep) decides
++ * anything, which is told to wait for it (Pick::Comparing()).
++ *
++ * A comparison is made again a minute later, as something else may have held the GPU up, and until the same
++ * way has won twice in a row; after that, never again in the session for that picture format and step-down
++ * level. What is found of one level of a format is where the other levels of it begin. One that cannot end
++ * (the GPU gives few times) is given up. Each one waits twice as long as the one before.
++ *
++ * This class only decides: the window system asks it for each new picture (Next()), tells it how the picture
++ * was drawn (Drew()) and what it took (Timed()), and logs what it finds. All the views of a 3D picture are
++ * one picture here: drawn the same way, and timed together.
++ */
++class CDVHalvingChoice
++{
++public:
++  //! How a picture is asked for
++  struct Pick
++  {
++    uint64_t format = 0; //!< 0: none
++    int level = 0;
++    bool asRead = false; //!< halved as it is read
++    unsigned int trial = 0; //!< the comparison it is a part of (0: none)
++    unsigned int block = 0; //!< ... in this block of it
++    bool counts = false; //!< ... and its time counts for it
++
++    bool Comparing() const { return trial != 0; }
++  };
++
++  //! What a time decided
++  struct Verdict
++  {
++    bool decided = false; //!< a comparison ended
++    bool changed = false; //!< ... and the way is the other one from now on
++    bool asRead = false; //!< the way from now on
++    bool sure = false; //!< ... and it has won twice in a row
++    bool givenUp = false; //!< a comparison could not end (not decided)
++    double apartMs = 0;
++    double asReadMs = 0;
++  };
++
++  /*!
++   * \brief How the next new picture is to be halved
++   * \param format its format (CDVFrameLoad; 0: not known, halved apart)
++   * \param level the fidelity step-down level it is drawn at
++   * \param timed its time will come back (Timed()); else it is halved as is known, and no part of a comparison
++   *
++   * Asking again for the same picture gives the same answer: only Drew() goes on.
++   */
++  Pick Next(uint64_t format, int level, bool timed)
++  {
++    Pick pick;
++    if (format == 0)
++      return pick;
++    Load& load = Find(format, level);
++    load.used = ++m_clock;
++    pick.format = format;
++    pick.level = level;
++    pick.asRead = load.asRead;
++    if (timed && load.trial != 0 && load.drawn < PICTURES)
++    {
++      pick.trial = load.trial;
++      pick.block = load.drawn / BLOCK;
++      pick.asRead = Other(pick.block) != load.asRead;
++      pick.counts = load.drawn % BLOCK >= SKIP;
++    }
++    return pick;
++  }
++
++  /*!
++   * \brief The picture of that pick was drawn, a new one
++   * \param halved it is one that is halved (DVBRIDGE_HALVING_APART or _IN_READER)
++   * \param asRead it was halved as it was read: not where the GPU cannot, though it was asked for
++   */
++  void Drew(const Pick& pick, bool halved, bool asRead)
++  {
++    m_halved = halved;
++    Load* const load = Lookup(pick);
++    if (!load)
++      return;
++    load->halved = halved;
++    if (pick.asRead && !asRead)
++    {
++      // not one that is halved now, or a GPU that does not compile the shader of it (the bridge does not ask
++      // it again): apart
++      load->EndTrial();
++      if (halved)
++      {
++        load->refused = true;
++        load->asRead = false;
++      }
++      return;
++    }
++    if (pick.trial != 0 && pick.trial == load->trial)
++      ++load->drawn;
++  }
++
++  /*!
++   * \brief What the picture of that pick took
++   * \param ms its GPU time
++   * \param periodMs the refresh period
++   */
++  Verdict Timed(const Pick& pick, double ms, double periodMs)
++  {
++    Verdict verdict;
++    Load* const load = Lookup(pick);
++    if (!load || load->refused || !load->halved || !(ms > 0) || !std::isfinite(ms) || !(periodMs > 0) ||
++        !std::isfinite(periodMs))
++      return verdict;
++    if (load->trial != 0)
++    {
++      // (times come back some pictures later: those of the pictures after the last one are waited for)
++      ++load->told;
++      if (pick.trial == load->trial && pick.counts)
++        load->times[pick.block].Add(ms);
++      if (load->told < PICTURES + LATE &&
++          std::any_of(load->times.begin(), load->times.end(), [](const Times& block) { return !block.Full(); }))
++        return verdict;
++      return Decide(*load);
++    }
++    if (pick.trial != 0 || pick.asRead != load->asRead)
++      return verdict;
++    ++load->since;
++    if (load->sure || load->since < load->wait)
++      return verdict;
++    // the pictures of a comparison that could begin: the middle one of the last, so that one that waited for
++    // something else says nothing
++    load->recent.Add(ms);
++    if (!load->recent.Full())
++      return verdict;
++    const bool busy = load->recent.Middle() > BUSY * periodMs;
++    load->recent = {};
++    if (busy)
++    {
++      load->trial = ++m_trials;
++      load->drawn = load->told = 0;
++      load->times = {};
++    }
++    return verdict;
++  }
++
++  //! Whether the last picture was one that is halved: its time is wanted, also where no other is
++  bool Halved() const { return m_halved; }
++
++  //! A new video, a seek, or other pictures in between: a comparison under way is of both sides of it, and
++  //! begins again. What was found stays
++  void Restart()
++  {
++    m_halved = false;
++    for (Load& load : m_loads)
++      load.EndTrial();
++  }
++
++private:
++  static constexpr unsigned int PAIRS = 3; //!< blocks of pictures of each way in a comparison
++  static constexpr unsigned int BLOCK = 8; //!< ... pictures in a row drawn one way
++  //! ... the first of them left out: the change is in them (a shader compiled, a clock that follows)
++  static constexpr unsigned int SKIP = 2;
++  static constexpr unsigned int PICTURES = 2 * PAIRS * BLOCK;
++  static constexpr unsigned int LATE = 8; //!< times waited for after the last picture of a comparison
++  static constexpr double BUSY = 0.6; //!< as CDVPathChoice::BUSY
++  static constexpr double GAIN = 0.95; //!< as CDVPathChoice::GAIN
++  static constexpr unsigned int FIRST = 6; //!< the first pictures of a format, which also carry the start
++  static constexpr unsigned int AGAIN = 1440; //!< pictures to the next comparison (a minute of film) ...
++  static constexpr unsigned int MOST_AGAIN = 64 * AGAIN; //!< ... doubled each time, up to this
++  static constexpr size_t LOADS = 8; //!< formats and levels known at a time
++
++  //! Some times, and the middle one of them
++  struct Times
++  {
++    std::array<double, BLOCK - SKIP> ms{};
++    size_t count = 0;
++
++    void Add(double value)
++    {
++      if (count < ms.size())
++        ms[count++] = value;
++    }
++    bool Full() const { return count == ms.size(); }
++    bool Enough() const { return count >= ms.size() / 2; }
++    double Middle() const
++    {
++      auto sorted = ms;
++      std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count));
++      return count == 0 ? 0.0 : (sorted[(count - 1) / 2] + sorted[count / 2]) / 2;
++    }
++  };
++
++  //! Whether a block of a comparison is of the way that is not in use: that one and the other, the other and
++  //! that one, and so on
++  static constexpr bool Other(unsigned int block) { return block % 4 == 0 || block % 4 == 3; }
++
++  struct Load
++  {
++    uint64_t format = 0; //!< 0: none
++    int level = 0;
++    uint64_t used = 0; //!< m_clock of its last picture
++    bool halved = false; //!< its last picture was one that is halved
++    bool refused = false; //!< the GPU could not halve it as it is read
++    bool asRead = false; //!< the way in use
++    bool sure = false; //!< ... which won twice in a row
++    unsigned int wins = 0; //!< ... comparisons in a row that it won
++    unsigned int since = 0; //!< pictures timed since the last comparison
++    unsigned int wait = FIRST; //!< ... to the next one
++    Times recent; //!< the last pictures before a comparison
++    unsigned int trial = 0; //!< the comparison under way (0: none)
++    unsigned int drawn = 0; //!< ... its pictures drawn
++    unsigned int told = 0; //!< ... the times that came back since it began
++    std::array<Times, 2 * PAIRS> times{}; //!< ... and those of each block
++
++    void EndTrial()
++    {
++      recent = {};
++      trial = drawn = told = 0;
++      times = {};
++    }
++  };
++
++  Load* Lookup(const Pick& pick)
++  {
++    for (Load& load : m_loads)
++    {
++      if (pick.format != 0 && load.format == pick.format && load.level == pick.level)
++        return &load;
++    }
++    return nullptr;
++  }
++
++  //! That format and level, or a place for it: one of the others' longest ago. It begins with the way that was
++  //! found for another level of the format
++  Load& Find(uint64_t format, int level)
++  {
++    Load* place = m_loads.data();
++    const Load* other = nullptr;
++    for (Load& load : m_loads)
++    {
++      if (load.format == format && load.level == level)
++        return load;
++      if (load.format == format && load.wins > 0 && (!other || load.used > other->used))
++        other = &load;
++      if (load.used < place->used)
++        place = &load;
++    }
++    Load load;
++    load.format = format;
++    load.level = level;
++    load.asRead = other && other->asRead;
++    *place = load;
++    return *place;
++  }
++
++  //! A comparison ended, or what there is of it
++  static Verdict Decide(Load& load)
++  {
++    Verdict verdict;
++    const auto blocks = load.times;
++    load.EndTrial();
++    load.since = 0;
++    load.wait = load.wait < AGAIN ? AGAIN : std::min(2 * load.wait, MOST_AGAIN);
++    Times used, other, part; // (of each pair, and what the other way is of the one in use)
++    for (unsigned int block = 0; block < blocks.size(); block += 2)
++    {
++      if (!blocks[block].Enough() || !blocks[block + 1].Enough())
++        continue;
++      const unsigned int first = Other(block) ? block : block + 1; // the other way's of the two
++      other.Add(blocks[first].Middle());
++      used.Add(blocks[first ^ 1u].Middle());
++      part.Add(blocks[first].Middle() / blocks[first ^ 1u].Middle());
++    }
++    verdict.asRead = load.asRead;
++    if (part.count < PAIRS - 1)
++    {
++      verdict.givenUp = true;
++      return verdict;
++    }
++    verdict.decided = true;
++    verdict.apartMs = (load.asRead ? other : used).Middle();
++    verdict.asReadMs = (load.asRead ? used : other).Middle();
++    verdict.changed = part.Middle() < GAIN;
++    if (verdict.changed)
++    {
++      load.asRead = !load.asRead;
++      load.wins = 0;
++    }
++    load.sure = ++load.wins >= 2;
++    verdict.asRead = load.asRead;
++    verdict.sure = load.sure;
++    return verdict;
++  }
++
++  std::array<Load, LOADS> m_loads{};
++  uint64_t m_clock = 0;
++  unsigned int m_trials = 0;
++  bool m_halved = false;
++};
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 8f467c88df9de1a5c39f4eb8341be693c7c40ff9..f033557fc164867bd38061bb76284a83ac15f9e5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7243,6 +7243,7 @@ void CWinSystemGbmGLESContext::EndDVConversion()
+   // Hades: the fidelity step-down of the conversion: what was found stays, the windows and the flips begin again
+   // with the next video, and the settings are read again; its timers given back
+   m_convStep.Ended();
++  m_halving.Restart();
+   m_convStepRead = false;
+   m_convStepDrawn = {};
+   m_plainStepVideo = 0;
+@@ -8011,7 +8012,10 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // Hades: ... and so with the sharpening, where the GPU has a timer (m_bridgeExtras)
+   const bool apart = upscaling || (sharpened && GpuTimestampBits() > 0);
+   if (m_convUpscaled && !apart)
++  {
+     m_convStep.Restart();
++    m_halving.Restart();
++  }
+   m_convUpscaled = apart;
+   if (apart && KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+     Hdr10AdaptTimerCollect();
+@@ -8033,6 +8037,7 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+     stepLevel = 0;
+   m_stereoLevel = stepLevel;
+   m_dvConvertBridge->SetStepLevel(stepLevel);
++  HalvingAsk(KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole), format, stepLevel, !apart);
+   // Hades: the 3D LUT of the display for what the picture goes out as (DisplayLut.h): mapped to SDR, the LUT for SDR;
+   // mapped to the display as HDR10, the LUT for HDR; HDR10 not mapped (the display maps it), none
+   m_dvConvertBridge->SetLuts(LutFor(ConversionLutOutput(), ConversionSdrGamut(), layer.video), LutHalf());
+@@ -8052,6 +8057,7 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   DVDarkBars(*m_dvConvertBridge, layer, &metadata, mappedBlack);
+   const bool reconstructed = m_dvConvertBridge->PrepareConversion(
+       layer, enhancement, metadata, view, m_nWidth, m_nHeight, serial, layerNotDecoded, epoch);
++  const dvbridge_halving halving = m_dvConvertBridge->Halving();
+   LutDrawn(reconstructed, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+   // Hades: the upscaler's shaders did not draw this picture as they should (the bridge drew it without
+   // them, and draws the rest without them)
+@@ -8128,6 +8134,8 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+       frame.valid = false;
+     if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
+     {
++      if (frame.valid)
++        HalvingDrew(halving);
+       if (apart)
+       {
+         Hdr10AdaptTimerMark(false);
+@@ -8408,7 +8416,10 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   // together
+   const bool apart = upscaling || (extras && GpuTimestampBits() > 0);
+   if (m_convUpscaled && !apart)
++  {
+     m_convStep.Restart();
++    m_halving.Restart();
++  }
+   m_convUpscaled = apart;
+   ConvTimerCollect();
+   const bool steps = !apart && ladder != 1u;
+@@ -8418,9 +8429,12 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
+   {
+     m_stereoLevel = steps ? ConvStepLevel(format, ladder, true) : 0;
++    HalvingAsk(true, format, m_stereoLevel, steps);
+     if (steps)
+       ConvTimerMark(true, {}, true);
+   }
++  else
++    HalvingAsk(false, format, m_stereoLevel, steps);
+   m_plainStepVideo = layer.video ? layer.video : DVBRIDGE::VideoNumber();
+   dvbridge_plain drawn = plain;
+   drawn.step = m_stereoLevel;
+@@ -8441,6 +8455,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   DVDarkBars(*m_dvConvertBridge, layer, nullptr, mappedBlack);
+   const bool mapped =
+       m_dvConvertBridge->PreparePlain(layer, drawn, view, m_nWidth, m_nHeight, serial);
++  const dvbridge_halving halving = m_dvConvertBridge->Halving();
+   LutDrawn(mapped, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+   // ... or the picture before it, mapped whole, where this one could not be (none: Kodi draws it)
+   // (Hades: never the one before for a view of a 3D picture: it may be of the other eye)
+@@ -8461,6 +8476,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+     CDVConvertStep::Frame frame;
+     if (steps && copied && m_convDrawnNow && !m_stereoUpload.Retried(serial))
+     {
++      HalvingDrew(halving);
+       frame.valid = true;
+       frame.format = format;
+       frame.level = m_stereoLevel;
+@@ -18270,6 +18286,7 @@ int CWinSystemGbmGLESContext::ConvStepLevel(uint64_t format, unsigned int ladder
+   {
+     m_convSeeksSeen = seeks;
+     m_convStep.Restart();
++    m_halving.Restart();
+   }
+   CDVStepDown::Step step;
+   const int level = m_convStep.Level(format, ladder, &step, own);
+@@ -18277,9 +18294,37 @@ int CWinSystemGbmGLESContext::ConvStepLevel(uint64_t format, unsigned int ladder
+   return level;
+ }
+ 
++void CWinSystemGbmGLESContext::HalvingAsk(bool begin, uint64_t format, int level, bool timed)
++{
++  if (begin)
++    m_halvingPick = m_halving.Next(format, level, timed);
++  m_dvConvertBridge->SetHalving(m_halvingPick.asRead);
++}
++
++void CWinSystemGbmGLESContext::HalvingDrew(dvbridge_halving how)
++{
++  m_halving.Drew(m_halvingPick, how != DVBRIDGE_HALVING_NONE, how == DVBRIDGE_HALVING_IN_READER);
++}
++
++void CWinSystemGbmGLESContext::HalvingReport(const CDVHalvingChoice::Verdict& verdict,
++                                             const CDVHalvingChoice::Pick& pick,
++                                             double periodMs)
++{
++  if (!verdict.decided)
++    return;
++  CLog::Log(LOGINFO,
++            "DVBridge: {} shown at half their size (fidelity step-down level {}): {:.1f} ms of GPU time halved as "
++            "they are read and {:.1f} ms through a texture of their own size, of the {:.1f} ms of a refresh: {} from "
++            "now on{}",
++            CDVFrameLoad::HasMultipleViews(pick.format) ? "stereo pairs" : "pictures", pick.level, verdict.asReadMs,
++            verdict.apartMs, periodMs, verdict.asRead ? "halved as they are read" : "through that texture",
++            verdict.sure ? " (the same as the last time: not measured again)" : "");
++}
++
+ void CWinSystemGbmGLESContext::ConvTimerMark(bool begin, const CDVConvertStep::Frame& frame, bool own)
+ {
+-  if (!m_convStep.Measuring(own))
++  // (Hades (3.1.1): also where the fidelity is not to be lowered, for the two ways of halving a picture)
++  if (!m_convStep.Measuring(own) && !m_halving.Halved())
+     return;
+   if (!m_convTimersMade)
+   {
+@@ -18338,6 +18383,7 @@ void CWinSystemGbmGLESContext::ConvTimerMark(bool begin, const CDVConvertStep::F
+     m_glQueryCounterEXT(timer.end, GL_TIMESTAMP_EXT);
+     timer.pending = true;
+     timer.frame = frame;
++    timer.halving = m_halvingPick;
+     m_convTimerIndex = (m_convTimerIndex + 1) % m_convTimers.size();
+   }
+ }
+@@ -18377,8 +18423,10 @@ void CWinSystemGbmGLESContext::ConvTimerCollect()
+       continue;
+     const double ms = static_cast<double>(finish - start) / 1e6;
+     HADES_SCOPES::FrameTimed(ms, HADES_SCOPES::FilmFrame::DIRECT, false);
++    HalvingReport(m_halving.Timed(timer.halving, ms, periodMs), timer.halving, periodMs);
+     // (Hades: a higher clock of the GPU first, where it may help: GPUPOWER::CClockRaise)
+-    const auto step = m_convStep.Timed(timer.frame, ms, periodMs, m_gpuPower && m_gpuPower->MayHelp());
++    const auto step = m_convStep.Timed(timer.frame, ms, periodMs, m_gpuPower && m_gpuPower->MayHelp(),
++                                       timer.halving.Comparing());
+     GpuPowerPace(step);
+     ConvStepReport(step, timer.frame.format);
+   }
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index dc39e11a4a15b50e0c466f5197cd957237069cfb..42f7141050d8057c72c0eedf7bfc8ff298b4d17b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -44,6 +44,7 @@
+ #include "DisplayLutLoader.h"
+ #include "PictureByHandKodi.h"
+ #include "DVConvertStep.h"
++#include "DVHalvingChoice.h"
+ #include "DVEngineSettings.h"
+ #include "DVGuiLevel.h"
+ #include "DVGuiReuse.h"
+@@ -1637,6 +1638,7 @@ private:
+     bool begun = false, pending = false;
+     bool invalid = false;
+     CDVConvertStep::Frame frame;
++    CDVHalvingChoice::Pick halving;
+   };
+   std::array<ConvTimer, 4> m_convTimers{};
+   unsigned int m_convTimerIndex = 0;
+@@ -1648,6 +1650,14 @@ private:
+   void ConvTimerMark(bool begin, const CDVConvertStep::Frame& frame = {}, bool own = false);
+   void ConvTimerCollect();
+   void ConvTimersFree();
++  //! Hades (3.1.1): how the pictures that are shown at half their size are halved, by what each way is measured
++  //! to take on this GPU, and the one drawn now (every view of a 3D picture alike); render thread
++  CDVHalvingChoice m_halving;
++  CDVHalvingChoice::Pick m_halvingPick;
++  //! ... a picture is drawn from now on (begin: its first view; timed: with ConvTimerMark()), and it was (its last one)
++  void HalvingAsk(bool begin, uint64_t format, int level, bool timed);
++  void HalvingDrew(dvbridge_halving how);
++  void HalvingReport(const CDVHalvingChoice::Verdict& verdict, const CDVHalvingChoice::Pick& pick, double periodMs);
+   //! ... what changed, in kodi.log
+   void ConvStepReport(const CDVStepDown::Step& step, uint64_t format);
+   //! the mapping to the display of the renderer configured last (TakeDVConversionMapping()),

@@ -1,0 +1,1250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:58:49 +0000
+Subject: [PATCH] Turn off the screen while the sound goes on
+
+DPMS stops the sound of HDMI with the picture, so music at night had a
+lit television. The action "screenoff", in the power menu, on the phone
+and for any button, draws black over everything with the display awake.
+The words of how to come back are there for 4 seconds, and then nothing
+is drawn.
+
+Any key, the mouse or a phone lights it again, and that first press does
+nothing else. Meanwhile neither a screensaver nor the sleep of the
+display comes while something sounds. The end of the music does not light
+it, and then the display sleeps at its hour.
+
+A television on the network that has an order for its panel alone, LG and
+Sony, is given it, and its panel comes back with the picture. What it had
+is written down first, as with its picture modes. Whoever lights the
+panel with the remote of the television gets the picture too.
+
+The phone has an order of its own for it, DARK (106). Those of 3.0 and
+3.1 are as they were.
+---
+ .../resources/strings.po                      |  12 ++
+ addons/skin.estuary/xml/DialogButtonMenu.xml  |   5 +
+ .../resource.language.es_es/strings.po        |   8 +
+ xbmc/application/Application.cpp              |  17 +-
+ xbmc/application/ApplicationPowerHandling.cpp |  56 ++++++-
+ xbmc/application/ApplicationPowerHandling.h   |  18 +++
+ xbmc/guilib/GUIWindowManager.cpp              |  38 +++--
+ xbmc/guilib/GUIWindowManager.h                |   5 +-
+ xbmc/guilib/WindowIDs.h                       |   2 +
+ xbmc/input/InputManager.cpp                   |  10 ++
+ xbmc/input/actions/ActionIDs.h                |   4 +
+ xbmc/input/actions/ActionTranslator.cpp       |   2 +
+ xbmc/input/joysticks/JoystickMonitor.cpp      |   2 +-
+ xbmc/interfaces/json-rpc/InputOperations.cpp  |   3 +-
+ xbmc/network/TvControl.cpp                    | 150 +++++++++++++++++-
+ xbmc/network/TvControl.h                      |   8 +
+ xbmc/network/TvPlan.h                         |  42 ++++-
+ xbmc/network/hadesweb/Actions.h               |   1 +
+ xbmc/network/hadesweb/HadesWeb.cpp            |   2 +-
+ xbmc/network/hadesweb/Orders.h                |   2 +
+ xbmc/network/hadesweb/WebFilm.cpp             |  10 ++
+ xbmc/network/hadesweb/WebTv.cpp               |   3 +-
+ xbmc/network/hadesweb/Windows.h               |   1 +
+ xbmc/windows/CMakeLists.txt                   |   2 +
+ xbmc/windows/GUIWindowHadesDark.cpp           | 149 +++++++++++++++++
+ xbmc/windows/GUIWindowHadesDark.h             |  42 +++++
+ 26 files changed, 563 insertions(+), 31 deletions(-)
+ create mode 100644 xbmc/windows/GUIWindowHadesDark.cpp
+ create mode 100644 xbmc/windows/GUIWindowHadesDark.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 6b82eb49222bea7ee5ecb2b7e769f34cde4fc9ca..1645cef5c1c434ca9ff1504348ee9d9e753e0ddf 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -33584,6 +33584,18 @@ msgctxt "#66505"
+ msgid "Now with wide pictures"
+ msgstr ""
+ 
++#. Hades (3.1.1): an entry of the power menu, on the TV and on the phone: the picture goes black and the sound goes on, until any key
++#: addons/skin.estuary/xml/DialogButtonMenu.xml
++msgctxt "#66506"
++msgid "Turn off the screen"
++msgstr ""
++
++#. Hades (3.1.1): words on a black screen for a moment, after #66506; what turns on is the screen
++#: xbmc/windows/GUIWindowHadesDark.cpp
++msgctxt "#66507"
++msgid "Any key turns the screen back on"
++msgstr ""
++
+ #. Hades: Setting (Player > Videos): the bands of 8-bit SDR videos: No or Automatic
+ #: system/settings/settings.xml
+ msgctxt "#66520"
+diff --git a/addons/skin.estuary/xml/DialogButtonMenu.xml b/addons/skin.estuary/xml/DialogButtonMenu.xml
+index dc4b1f6b223e1856165775f8b81e1b12c1b8ed31..f57b6a3e7fefebb8d4c9e75f78ee8626bac95c1e 100644
+--- a/addons/skin.estuary/xml/DialogButtonMenu.xml
++++ b/addons/skin.estuary/xml/DialogButtonMenu.xml
+@@ -50,6 +50,11 @@
+ 						<onclick>Hibernate()</onclick>
+ 						<visible>System.CanHibernate</visible>
+ 					</item>
++					<item>
++						<label>$LOCALIZE[66506]</label>
++						<onclick>Dialog.Close(shutdownmenu)</onclick>
++						<onclick>Action(screenoff)</onclick>
++					</item>
+ 					<item>
+ 						<label>$ADDON[skin.estuary 54304]</label>
+ 						<onclick>Reset()</onclick>
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 9c8c63b58749f82456f74b20dabe89ba839fd976..91a92d726542bc34fe3ab3f214f941870510b70f 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -1957,6 +1957,14 @@ msgctxt "#66505"
+ msgid "Now with wide pictures"
+ msgstr "Ahora con imágenes apaisadas"
+ 
++msgctxt "#66506"
++msgid "Turn off the screen"
++msgstr "Apagar la pantalla"
++
++msgctxt "#66507"
++msgid "Any key turns the screen back on"
++msgstr "Cualquier tecla vuelve a encender la pantalla"
++
+ msgctxt "#66520"
+ msgid "Reduce banding in 8-bit SDR videos"
+ msgstr "Reducir las bandas de los vídeos SDR de 8 bits"
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 1c86cda4d42d00485e49152427964ded405c91cf..c89c8ab99a47a0c36eebe5300a12ab81b72e5324 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1161,6 +1161,14 @@ bool CApplication::OnAction(const CAction &action)
+     return true;
+   }
+ 
++  // Hades: the picture off, black, with what sounds going on. Before any window has it: the power menu,
++  // that it is in, is still closing, and until then a dialog keeps what comes
++  if (action.GetID() == ACTION_SCREEN_OFF)
++  {
++    GetComponent<CApplicationPowerHandling>()->TurnPictureOff();
++    return true;
++  }
++
+   if (action.IsMouse())
+     CServiceBroker::GetInputManager().SetMouseActive(true);
+ 
+@@ -2965,7 +2973,8 @@ void CApplication::PlaybackCleanup()
+       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION)
+   {
+     CServiceBroker::GetSettingsComponent()->GetSettings()->Save();  // save vis settings
+-    appPower->WakeUpScreenSaverAndDPMS();
++    if (!appPower->IsDark()) // (Hades: the end of the music does not light the room)
++      appPower->WakeUpScreenSaverAndDPMS();
+     CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
+   }
+ 
+@@ -2977,7 +2986,8 @@ void CApplication::PlaybackCleanup()
+   {
+     // yes, disable vis
+     CServiceBroker::GetSettingsComponent()->GetSettings()->Save();    // save vis settings
+-    appPower->WakeUpScreenSaverAndDPMS();
++    if (!appPower->IsDark())
++      appPower->WakeUpScreenSaverAndDPMS();
+     CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
+   }
+ 
+@@ -3246,7 +3256,8 @@ void CApplication::Process()
+   {
+     const auto appPlayer = GetComponent<CApplicationPlayer>();
+     const auto appPower = GetComponent<CApplicationPowerHandling>();
+-    const bool screenOff = appPower && (appPower->IsDPMSActive() || appPower->IsInScreenSaver());
++    const bool screenOff = appPower && (appPower->IsDPMSActive() || appPower->IsInScreenSaver() ||
++                                        appPower->IsDark());
+     windowManager.PreloadForVideo(
+         CWindowPreload::Idle(windowManager.Initialized(), appPlayer && appPlayer->IsPlaying(),
+                              windowManager.HasModalDialog(true), screenOff,
+diff --git a/xbmc/application/ApplicationPowerHandling.cpp b/xbmc/application/ApplicationPowerHandling.cpp
+index 367180ac901a9510ab561f30e6ef3bd824b9f6d5..189b3d535e84441958be72fcd9006944a3120c6e 100644
+--- a/xbmc/application/ApplicationPowerHandling.cpp
++++ b/xbmc/application/ApplicationPowerHandling.cpp
+@@ -20,12 +20,14 @@
+ #include "guilib/GUIMessage.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/HadesEclipse.h"
++#include "input/InputManager.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "interfaces/generic/ScriptInvocationManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "music/MusicLibraryQueue.h"
++#include "network/TvControl.h"
+ #include "powermanagement/DPMSSupport.h"
+ #include "powermanagement/PowerTypes.h"
+ #include "profiles/ProfileManager.h"
+@@ -39,6 +41,11 @@
+ #include "video/VideoLibraryQueue.h"
+ #include "windowing/WinSystem.h"
+ 
++namespace
++{
++constexpr std::chrono::milliseconds DARK_AT_LEAST{300};
++} // namespace
++
+ void CApplicationPowerHandling::ResetScreenSaver()
+ {
+   // reset our timers
+@@ -113,15 +120,52 @@ bool CApplicationPowerHandling::ToggleDPMS(bool manual)
+   return false;
+ }
+ 
++void CApplicationPowerHandling::TurnPictureOff()
++{
++  if (m_dark || m_dpmsIsActive)
++    return;
++  m_darkSince = std::chrono::steady_clock::now();
++  m_dark = true;
++  // (its pointer would stay for a moment over a video)
++  CServiceBroker::GetInputManager().SetMouseActive(false);
++  CLog::Log(LOGINFO, "The picture is off, as it was asked; the display stays awake");
++  TV::PictureIsDark(true);
++}
++
++std::chrono::steady_clock::duration CApplicationPowerHandling::DarkFor() const
++{
++  return m_dark ? PictureSince() : std::chrono::steady_clock::duration::zero();
++}
++
++std::chrono::steady_clock::duration CApplicationPowerHandling::PictureSince() const
++{
++  return std::chrono::steady_clock::now() - m_darkSince.load();
++}
++
+ bool CApplicationPowerHandling::WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPressed /* = false */)
+ {
++  // Hades: the picture that the user turned off. Not by what comes with the order itself: the event
++  // server wakes the screen after each action that it is given.
++  bool lit = false;
++  if (m_dark)
++  {
++    if (DarkFor() < DARK_AT_LEAST)
++      return true;
++    m_darkSince = std::chrono::steady_clock::now();
++    m_dark = false;
++    lit = true;
++    ResetScreenSaverTimer();
++    CLog::Log(LOGINFO, "The picture is on again");
++    TV::PictureIsDark(false);
++  }
++
+   bool result = false;
+ 
+   // First reset DPMS, if active
+   if (m_dpmsIsActive)
+   {
+     if (m_dpmsIsManual)
+-      return false;
++      return lit;
+     //! @todo if screensaver lock is specified but screensaver is not active
+     //! (DPMS came first), activate screensaver now.
+     ToggleDPMS(false);
+@@ -140,7 +184,7 @@ bool CApplicationPowerHandling::WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPresse
+                                                        "OnScreensaverDeactivated", data);
+   }
+ 
+-  return result;
++  return result || lit;
+ }
+ 
+ bool CApplicationPowerHandling::WakeUpScreenSaver(bool bPowerOffKeyPressed /* = false */)
+@@ -252,7 +296,7 @@ void CApplicationPowerHandling::CheckScreenSaverAndDPMS()
+   bool maybeScreensaver = true;
+   if (m_dpmsIsActive)
+     maybeScreensaver = false;
+-  else if (m_screensaverActive)
++  else if (m_screensaverActive || m_dark)
+     maybeScreensaver = false;
+   else if (CServiceBroker::GetSettingsComponent()
+                ->GetSettings()
+@@ -303,6 +347,10 @@ void CApplicationPowerHandling::CheckScreenSaverAndDPMS()
+     haveIdleActivity = true;
+   }
+ 
++  // Hades: the display that sleeps would take the sound with it. Once nothing sounds it may.
++  if (m_dark && appPlayer && appPlayer->IsPlaying() && !appPlayer->IsPaused())
++    haveIdleActivity = true;
++
+   // Handle OS screen saver state
+   if (haveIdleActivity && CServiceBroker::GetWinSystem()->GetOSScreenSaver())
+   {
+@@ -326,7 +374,7 @@ void CApplicationPowerHandling::CheckScreenSaverAndDPMS()
+     maybeScreensaver = false;
+   }
+ 
+-  if (m_screensaverActive && haveIdleActivity)
++  if (m_screensaverActive && haveIdleActivity && !m_dark)
+   {
+     WakeUpScreenSaverAndDPMS();
+     return;
+diff --git a/xbmc/application/ApplicationPowerHandling.h b/xbmc/application/ApplicationPowerHandling.h
+index 36d8cc3077d20dfe7b7c757a0e94b864756ad38e..44caea4c00f79352a692e7809a0d1aec15b9e53a 100644
+--- a/xbmc/application/ApplicationPowerHandling.h
++++ b/xbmc/application/ApplicationPowerHandling.h
+@@ -16,6 +16,8 @@
+ #include "utils/Stopwatch.h"
+ #include "windowing/OSScreenSaver.h"
+ 
++#include <atomic>
++#include <chrono>
+ #include <string>
+ 
+ namespace ADDON
+@@ -60,6 +62,19 @@ public:
+   bool IsDPMSActive() const { return m_dpmsIsActive; }
+   bool ToggleDPMS(bool manual);
+ 
++  /*!
++   * \brief Hades: the picture turned off by the user, black, with the display awake: the sound that
++   * goes to it over HDMI goes on (CGUIWindowHadesDark). Any key, the mouse or a phone brings it back,
++   * as they do from a screensaver, and no screensaver nor the display that sleeps comes meanwhile
++   * while something sounds. Nobody is told of a screensaver: a display could be sent to sleep by it.
++   */
++  void TurnPictureOff();
++  bool IsDark() const { return m_dark; }
++  //! \brief Hades: for how long it has been off
++  std::chrono::steady_clock::duration DarkFor() const;
++  //! \brief Hades: for how long it has been as it is, off or on
++  std::chrono::steady_clock::duration PictureSince() const;
++
+   // Wakes up from the screensaver and / or DPMS. Returns true if woken up.
+   bool WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPressed = false);
+ 
+@@ -98,6 +113,9 @@ protected:
+   bool m_dpmsIsActive = false;
+   bool m_dpmsIsManual = false;
+ 
++  std::atomic_bool m_dark{false};
++  std::atomic<std::chrono::steady_clock::time_point> m_darkSince{}; //!< the last time it was turned off or on
++
+   bool m_bInhibitIdleShutdown = false;
+   CStopWatch m_navigationTimer;
+   CStopWatch m_shutdownTimer;
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 502829303ce2e4998faa859537cc1d1e7fc7b088..44e95294d034ccd99678d74cad51508f26efc710 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -71,6 +71,7 @@
+ #include "windows/GUIDialogHadesViews.h"
+ #include "windows/GUIWindowDebugInfo.h"
+ #include "windows/GUIWindowFileManager.h"
++#include "windows/GUIWindowHadesDark.h"
+ #include "windows/GUIWindowHadesRows.h"
+ #include "windows/GUIWindowHadesSaver.h"
+ #include "windows/GUIWindowSkinSettings.h"
+@@ -86,6 +87,7 @@
+ #include "windows/GUIWindowSystemInfo.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <cmath>
+ #include <mutex>
+@@ -319,6 +321,7 @@ void CGUIWindowManager::CreateWindows()
+   Add(new CGUIWindowAddonBrowser);
+   Add(new CGUIWindowScreensaverDim);
+   Add(new CGUIWindowHadesSaver);
++  Add(new CGUIWindowHadesDark); // (after the other ones: it is drawn over them)
+   Add(new CGUIWindowDebugInfo);
+   Add(new CGUIWindowPointer);
+   Add(new CGUIDialogYesNo);
+@@ -602,6 +605,7 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_SYSTEM_INFORMATION);
+     DestroyWindow(WINDOW_SCREENSAVER);
+     DestroyWindow(WINDOW_HADES_SAVER);
++    DestroyWindow(WINDOW_HADES_DARK);
+     DestroyWindow(WINDOW_DIALOG_VIDEO_OSD);
+     DestroyWindow(WINDOW_SLIDESHOW);
+     DestroyWindow(WINDOW_ADDON_BROWSER);
+@@ -1632,7 +1636,8 @@ public:
+       ratio = shape.ratio;
+       return shape.Any();
+     };
+-    if (window == WINDOW_FULLSCREEN_VIDEO || !readShape() || gfx.IsCalibrating())
++    // (Hades: what turns the picture off turns off all of it)
++    if (window == WINDOW_FULLSCREEN_VIDEO || window == WINDOW_HADES_DARK || !readShape() || gfx.IsCalibrating())
+       return;
+     const RESOLUTION_INFO info = gfx.GetResInfo();
+     const bool picture = window == WINDOW_SLIDESHOW || window == WINDOW_VISUALISATION || window == WINDOW_FULLSCREEN_GAME;
+@@ -1686,15 +1691,19 @@ void DrawWindow(CGUIWindow* window)
+ 
+ void CGUIWindowManager::RenderPass() const
+ {
+-  // Hades: under its screensaver, that is black, there is nothing to draw
+-  if (auto* saver = GetWindow<CGUIWindowHadesSaver>(WINDOW_HADES_SAVER);
+-      saver && saver->Covers())
++  // Hades: under its screensaver, that is black, and under the picture that is off, there is nothing
++  // to draw
++  const auto alone = [this](auto* window)
+   {
+-    CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderOrder(
+-        RENDER_ORDER_ALL_BACK_TO_FRONT);
+-    saver->DoRender();
++    if (!window || !window->Covers())
++      return false;
++    CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderOrder(RENDER_ORDER_ALL_BACK_TO_FRONT);
++    window->DoRender();
++    return true;
++  };
++  if (alone(GetWindow<CGUIWindowHadesDark>(WINDOW_HADES_DARK)) ||
++      alone(GetWindow<CGUIWindowHadesSaver>(WINDOW_HADES_SAVER)))
+     return;
+-  }
+   if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiFrontToBackRendering)
+     RenderPassDual();
+   else
+@@ -1787,8 +1796,12 @@ void CGUIWindowManager::RenderEx() const
+ 
+ bool CGUIWindowManager::FilmDimmed() const
+ {
+-  const CGUIWindow* dim = GetWindow(WINDOW_SCREENSAVER_DIM);
+-  return dim && dim->IsDialogRunning();
++  return std::ranges::any_of(std::array{WINDOW_SCREENSAVER_DIM, WINDOW_HADES_DARK},
++                             [this](int id)
++                             {
++                               const CGUIWindow* window = GetWindow(id);
++                               return window && window->IsDialogRunning();
++                             });
+ }
+ 
+ void CGUIWindowManager::RenderFilm() const
+@@ -1801,8 +1814,9 @@ void CGUIWindowManager::RenderFilm() const
+   gfx.SetRenderOrder(RENDER_ORDER_ALL_BACK_TO_FRONT);
+   CGUIWindowFullScreen::DrawFilm();
+   // (a film that is paused burns in as any other picture does)
+-  if (FilmDimmed())
+-    GetWindow(WINDOW_SCREENSAVER_DIM)->DoRender();
++  for (const int id : {WINDOW_SCREENSAVER_DIM, WINDOW_HADES_DARK})
++    if (CGUIWindow* window = GetWindow(id); window && window->IsDialogRunning())
++      window->DoRender();
+   gfx.SetRenderOrder(order);
+   KODI::GUILIB::CFilmAlone::Drawn();
+ }
+diff --git a/xbmc/guilib/GUIWindowManager.h b/xbmc/guilib/GUIWindowManager.h
+index 448274fd6cca9b743a0caf278d2628e4c0251122..29eea767f5151f86c0c7cf26e54858da50c99715 100644
+--- a/xbmc/guilib/GUIWindowManager.h
++++ b/xbmc/guilib/GUIWindowManager.h
+@@ -138,12 +138,13 @@ public:
+ 
+   /*!
+    * \brief Hades: the film alone, whatever window is open, for the display that has it while a second one has the
+-   *        menus (KODI::GUILIB::CFilmAlone), in place of Render(). Only a screensaver that dims the picture is over it
++   *        menus (KODI::GUILIB::CFilmAlone), in place of Render(). Only a screensaver that dims the
++   *        picture is over it, or the black of one that the user turned off
+    */
+   void RenderFilm() const;
+   //! Hades: ... and the windows and dialogs, all of them, for the second one, where the film is only a place
+   void RenderMenus();
+-  //! Hades: ... that screensaver is over the film now
++  //! Hades: ... either of them is over the film now
+   bool FilmDimmed() const;
+ 
+   void RenderEx() const;
+diff --git a/xbmc/guilib/WindowIDs.h b/xbmc/guilib/WindowIDs.h
+index 34d1a297e860e8db01c77fe615d23a715bd73408..67e2783ad3fec18825fb13601feb735f7f154975 100644
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -49,6 +49,8 @@
+ #define WINDOW_SCREENSAVER_DIM               97
+ //! Hades: its own screensaver (CGUIWindowHadesSaver)
+ #define WINDOW_HADES_SAVER                   94
++//! Hades: the picture that the user turned off (CGUIWindowHadesDark)
++#define WINDOW_HADES_DARK                    93
+ #define WINDOW_DEBUG_INFO                    98
+ #define WINDOW_DIALOG_POINTER             10099
+ #define WINDOW_DIALOG_YES_NO              10100
+diff --git a/xbmc/input/InputManager.cpp b/xbmc/input/InputManager.cpp
+index a774a4d34fc69344507477833ee748fa9b690474..54c52013031eea4ada64fb860486af798ed07b1f 100644
+--- a/xbmc/input/InputManager.cpp
++++ b/xbmc/input/InputManager.cpp
+@@ -54,6 +54,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <math.h>
+ #include <mutex>
+ 
+@@ -149,6 +150,9 @@ bool CInputManager::ProcessMouse(int windowId)
+   // Reset the screensaver and idle timers
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto appPower = components.GetComponent<CApplicationPowerHandling>();
++  // Hades: the hand that leaves the mouse after it turned the picture off does not turn it on
++  if (appPower->IsDark() && mousekey == KEY_MOUSE_MOVE && appPower->DarkFor() < std::chrono::seconds(2))
++    return true;
+   appPower->ResetSystemIdleTimer();
+   appPower->ResetScreenSaver();
+ 
+@@ -662,6 +666,12 @@ bool CInputManager::HandleKey(const CKey& key, uint64_t activation)
+   appPower->ResetSystemIdleTimer();
+   bool processKey = AlwaysProcess(action);
+ 
++  // Hades: nor the key that turned it off, for as long as it is held; and the one that turned it on
++  // does nothing more until it is let go (how long it is held is counted by others, and in whole ms)
++  if (!processKey && key.GetHeld() > 0 &&
++      std::chrono::milliseconds(key.GetHeld() + 200) >= appPower->PictureSince())
++    return true;
++
+   if (StringUtils::StartsWithNoCase(action.GetName(), "CECToggleState") ||
+       StringUtils::StartsWithNoCase(action.GetName(), "CECStandby"))
+   {
+diff --git a/xbmc/input/actions/ActionIDs.h b/xbmc/input/actions/ActionIDs.h
+index f95d44159e807b21b6aa522b0b98f67f520c252d..a173d5beee2e2b14d48d4375037b63ca20e4b85d 100644
+--- a/xbmc/input/actions/ActionIDs.h
++++ b/xbmc/input/actions/ActionIDs.h
+@@ -515,6 +515,10 @@ constexpr const int ACTION_DISC_POPUP_MENU = 292;
+ //! silent: the film waits about a second, with its picture on
+ constexpr const int ACTION_RESTART_SOUND = 291;
+ 
++//! Hades: the picture off, with the sound going on, until any key brings it back. Unlike ToggleDPMS
++//! the display stays awake, as the sound that goes to it over HDMI stops when it sleeps
++constexpr const int ACTION_SCREEN_OFF = 290;
++
+ // Voice actions
+ constexpr const int ACTION_VOICE_RECOGNIZE = 300;
+ 
+diff --git a/xbmc/input/actions/ActionTranslator.cpp b/xbmc/input/actions/ActionTranslator.cpp
+index 1b94cb4e3e48cddd5e5b390d16d985d1be88f9f2..e246ca6ef3fc7925c7b6ed457f67ff06e3b3eeef 100644
+--- a/xbmc/input/actions/ActionTranslator.cpp
++++ b/xbmc/input/actions/ActionTranslator.cpp
+@@ -227,6 +227,8 @@ constexpr auto ActionMappings = make_map<ActionName, ActionID>({
+     // Hades: ... and its signal sent again
+     {"resendsignal", ACTION_RESEND_SIGNAL},
+     {"restartsound", ACTION_RESTART_SOUND},
++    // Hades: ... and off, while the music goes on
++    {"screenoff", ACTION_SCREEN_OFF},
+     // Hades: ... and shown on a second one at once
+     {"secondscreen", ACTION_SECOND_SCREEN},
+     {"disccommentary", ACTION_DISC_COMMENTARY},
+diff --git a/xbmc/input/joysticks/JoystickMonitor.cpp b/xbmc/input/joysticks/JoystickMonitor.cpp
+index 4732a481afadf101fc85083770f8bab4b188eea7..95e82b9d3f9e83280627f36e7e97a30db6340b59 100644
+--- a/xbmc/input/joysticks/JoystickMonitor.cpp
++++ b/xbmc/input/joysticks/JoystickMonitor.cpp
+@@ -31,7 +31,7 @@ bool CJoystickMonitor::AcceptsInput(const FeatureName& feature) const
+   // Only accept input when screen saver is active
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+-  return appPower->IsInScreenSaver();
++  return appPower->IsInScreenSaver() || appPower->IsDark();
+ }
+ 
+ bool CJoystickMonitor::OnButtonPress(const FeatureName& feature, bool bPressed)
+diff --git a/xbmc/interfaces/json-rpc/InputOperations.cpp b/xbmc/interfaces/json-rpc/InputOperations.cpp
+index 0b0c0b3bc1c870835f81622e0e60028838242742..117c92224a80e127596afc97910f571fc2ce4e21 100644
+--- a/xbmc/interfaces/json-rpc/InputOperations.cpp
++++ b/xbmc/interfaces/json-rpc/InputOperations.cpp
+@@ -88,7 +88,8 @@ JSONRPC_STATUS CInputOperations::ExecuteAction(const std::string &method, ITrans
+   if (!ACTION::CActionTranslator::TranslateString(parameterObject["action"].asString(), action))
+     return InvalidParams;
+ 
+-  return SendAction(action);
++  // (Hades: what turns the picture off does not turn it on where it is off already)
++  return SendAction(action, action != ACTION_SCREEN_OFF);
+ }
+ 
+ JSONRPC_STATUS CInputOperations::ButtonEvent(const std::string& method,
+diff --git a/xbmc/network/TvControl.cpp b/xbmc/network/TvControl.cpp
+index d38ba9a18c1b0ede5b9fd3859c2293a901f47ef3..6726d6fa89f8b0a832f661dc712492c8ca760761 100644
+--- a/xbmc/network/TvControl.cpp
++++ b/xbmc/network/TvControl.cpp
+@@ -63,6 +63,10 @@ constexpr double VOLUME_NOT_SECONDS = 30.0;
+ constexpr int HUSH = 1000;
+ constexpr int MOST_VOLUME_STEPS = 10;
+ constexpr size_t MOST_ASKED = 8;
++//! Its panel goes after the words that say how to come back (CGUIWindowHadesDark), and it is asked now and then whether
++//! somebody has lit it with its own remote
++constexpr double PANEL_AFTER_SECONDS = 4.5;
++constexpr double PANEL_EVERY_SECONDS = 3.0;
+ 
+ std::mutex g_lock;
+ CTvControl* g_control = nullptr;
+@@ -153,6 +157,20 @@ void TellSettings(const std::string& brand)
+   settings->Save();
+ }
+ 
++//! The picture of Kodi is on again, as with a key. (on the application thread)
++void LightTheScreen()
++{
++  static KODI::MESSAGING::ThreadMessageCallback light{
++      [](void*)
++      {
++        CServiceBroker::GetAppComponents()
++            .GetComponent<CApplicationPowerHandling>()
++            ->WakeUpScreenSaverAndDPMS();
++      },
++      nullptr};
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, static_cast<void*>(&light));
++}
++
+ //! It answered, and it will not do it: it is not asked again for the same
+ bool IsNo(std::string_view wrong)
+ {
+@@ -294,7 +312,9 @@ void CTvControl::Process()
+   {
+     m_link.Resume();
+     m_link.EndBy(HELPERLINK::CLines::Clock::now() + 1500ms);
+-    GiveAtTheEnd();
++    GivePanel();
++    if (m_link.IsOpen())
++      GiveAtTheEnd();
+   }
+   m_link.Close();
+ }
+@@ -304,7 +324,8 @@ int CTvControl::WaitMs() const
+   if (m_kept.brand.empty() && !m_hasNext)
+     return -1;
+   const double now = Now();
+-  if (m_link.IsOpen() || m_owes || now - m_lookedAt < LOOKED_SECONDS || now < m_startUntil)
++  if (m_link.IsOpen() || m_owes || now - m_lookedAt < LOOKED_SECONDS || now < m_startUntil ||
++      (m_darkAt != 0.0 && m_darkAt != m_panelDone))
+     return 250;
+   return ReadConfig().Any() ? 500 : -1;
+ }
+@@ -337,6 +358,8 @@ void CTvControl::Tick()
+     m_startAt = 0.0;
+   }
+ 
++  Panel(config);
++
+   // ---- what goes out to it, and whether it is that of a film
+   if (m_ended.exchange(false))
+   {
+@@ -408,6 +431,7 @@ void CTvControl::TakeUp(std::optional<Kept> kept)
+   // (the one of before is given back what it can be)
+   if (!m_kept.brand.empty() && m_owes && Allowed() && Reach(true))
+   {
++    GivePanel();
+     GiveTrials();
+     GiveAtTheEnd();
+   }
+@@ -417,6 +441,7 @@ void CTvControl::TakeUp(std::optional<Kept> kept)
+   {
+     // (it was only connected again: it still has what was changed in it)
+     kept->changes = m_kept.changes;
++    kept->panel = m_kept.panel;
+     kept->mine = m_kept.mine;
+     if (kept->code.empty())
+       kept->code = m_kept.code;
+@@ -904,6 +929,106 @@ void CTvControl::Volume()
+   m_volumeAgainAt = Now() + VOLUME_NOT_SECONDS;
+ }
+ 
++// ----------------------------------------------------------------------------------------------------- its panel
++
++/*!
++ * \brief The picture of Kodi was turned off, black and with the sound on. A black picture still has
++ *        the light of most panels behind it, so the panel goes dark too where its maker has an order
++ *        that leaves the sound
++ */
++void CTvControl::Panel(const Config& config)
++{
++  const double since = m_darkAt;
++  const bool dark = since != 0.0;
++  if (m_kept.panel.empty())
++  {
++    if (!dark || since == m_panelDone || Now() - since < PANEL_AFTER_SECONDS)
++      return;
++    if (!Allowed() || OtherDisplay())
++      m_panelDone = since;
++    else if (Reach() && Refresh())
++      ;
++    else
++      return;
++  }
++  else
++  {
++    // (the light is not waited for: how it was is known, from some seconds ago at most)
++    const bool open = m_link.IsOpen();
++    if (!Reach())
++      return;
++    if (dark && open && (Now() - m_readAt < PANEL_EVERY_SECONDS || !Refresh()))
++      return;
++  }
++  switch (NextOfPanel(m_tv, OwnInput(config), dark, m_kept.panel))
++  {
++    case PanelStep::NOTHING:
++      break;
++    case PanelStep::LEAVE:
++      m_panelDone = since;
++      break;
++    case PanelStep::OFF:
++    {
++      m_panelDone = since;
++      const std::string had = m_tv.Value(PANEL);
++      if (!Keep([&had](Kept& kept) { kept.panel = had; }))
++      {
++        Keep([](Kept& kept) { kept.panel.clear(); });
++        break;
++      }
++      const std::string wrong = m_link.Put(PANEL, PANEL_OFF, m_tv);
++      CLog::Log(LOGINFO, "Television: {}: the picture is off: its panel too: {}", m_kept.brand,
++                wrong.empty() ? "done" : wrong);
++      if (wrong.empty())
++        Seen();
++      // (one that says yes and goes dark later is given its light all the same)
++      else if (IsNo(wrong) && wrong != "ignored")
++        Keep([](Kept& kept) { kept.panel.clear(); });
++      else if (!IsNo(wrong))
++        Lost(wrong);
++      break;
++    }
++    case PanelStep::LIGHT:
++      GivePanel();
++      break;
++    case PanelStep::USER:
++      CLog::Log(LOGINFO, "Television: {}: somebody has lit its panel: the picture is on",
++                m_kept.brand);
++      LightTheScreen();
++      [[fallthrough]];
++    case PanelStep::FORGET:
++      Keep([](Kept& kept) { kept.panel.clear(); });
++      break;
++  }
++}
++
++//! Its light is given back, in a connection that is open
++void CTvControl::GivePanel()
++{
++  if (m_kept.panel.empty() || !m_link.IsOpen())
++    return;
++  const std::string wrong = m_link.Put(PANEL, m_kept.panel, m_tv);
++  CLog::Log(LOGINFO, "Television: {}: its panel is lit: {}", m_kept.brand,
++            wrong.empty() ? "done" : wrong);
++  if (!wrong.empty() && !IsNo(wrong))
++  {
++    Lost(wrong);
++    return;
++  }
++  Keep([](Kept& kept) { kept.panel.clear(); });
++  if (wrong.empty())
++    Seen();
++}
++
++void CTvControl::Dark(bool dark)
++{
++  m_darkAt = dark ? Now() : 0.0;
++  // (its light is not for later, whenever it was to be tried again)
++  if (!dark && m_owes)
++    m_probe = true;
++  m_wake.Set();
++}
++
+ // ----------------------------------------------------------------------------------------------------- with the PC
+ 
+ void CTvControl::Start(const Config& config)
+@@ -982,17 +1107,27 @@ void CTvControl::Leaves(int message)
+   m_link.EndBy(HELPERLINK::CLines::Clock::now() + LEAVE);
+   if (!OtherDisplay() && Allowed() && !m_kept.brand.empty() && Reach(true) && Refresh())
+   {
++    // (a panel that is dark is not lit for a moment, at night, to be turned off: it comes back with its light)
++    const bool goes = config.powerOff && TurnsOff(m_tv, OwnInput(config), m_kept.mine, m_idle);
++    if (!goes)
++      GivePanel();
+     if (m_owes)
+       GiveAtTheEnd();
+     if (config.powerOff && m_link.IsOpen())
+     {
+-      const bool goes = TurnsOff(m_tv, OwnInput(config), m_kept.mine, m_idle);
+       const std::string wrong = goes ? m_link.Do("off", m_tv) : "";
+       CLog::Log(LOGINFO, "Television: {}: the PC goes: {}{}{}", m_kept.brand,
+                 goes ? "turned off" : "it shows something else, or is off: left as it is",
+                 wrong.empty() ? "" : ": ", wrong);
+       if (goes && wrong.empty())
+-        Keep([](Kept& kept) { kept.mine = false; });
++        Keep(
++            [](Kept& kept)
++            {
++              kept.mine = false;
++              kept.panel.clear();
++            });
++      else
++        GivePanel();
+     }
+   }
+   m_link.Close();
+@@ -1262,6 +1397,13 @@ void PcWoke()
+     g_control->Woke();
+ }
+ 
++void PictureIsDark(bool dark)
++{
++  std::lock_guard lock(g_lock);
++  if (g_control)
++    g_control->Dark(dark);
++}
++
+ void FilmBegins()
+ {
+   std::lock_guard lock(g_lock);
+diff --git a/xbmc/network/TvControl.h b/xbmc/network/TvControl.h
+index be1a814c2fa186afc178c060410f8dcee2e4fe62..527c60dde71d7cc9342dc8778b5d5aabf74e223b 100644
+--- a/xbmc/network/TvControl.h
++++ b/xbmc/network/TvControl.h
+@@ -16,6 +16,7 @@
+  *    kind has settled on the screen, and given back when it ends (TvPlan.h). What is changed is written down first, so that
+  *    it is given back too after Kodi or the network went down.
+  *  - Its power with that of the PC, its input, and its volume with the volume keys, where the user wants them.
++ *  - Its panel, dark while the picture is turned off for the sound to go on, where its maker has an order for it.
+  *  - By hand, from the settings and from the page of a phone. What is changed in its picture is a trial: it goes back after
+  *    TRIAL_SECONDS unless somebody says that it stays.
+  *
+@@ -129,6 +130,7 @@ public:
+   unsigned int Request(const Ask& ask);
+   bool HoldPower(int message);
+   void Woke();
++  void Dark(bool dark);
+   void FilmBegins() { m_closing = false; }
+   void FilmEnds();
+   bool VolumeKey(int steps);
+@@ -182,6 +184,8 @@ private:
+   void Start(const Config& config);
+   void Leaves(int message);
+   void Volume();
++  void Panel(const Config& config);
++  void GivePanel();
+ 
+   template<class Change_>
+   bool Keep(const Change_& change); //!< changes what is kept, and writes it
+@@ -203,6 +207,7 @@ private:
+   std::atomic<bool> m_closing{false};
+   std::atomic<bool> m_ended{false};
+   std::atomic<bool> m_woke{false};
++  std::atomic<double> m_darkAt{0.0}; //!< since when the picture of Kodi is off; 0: it is on
+   std::atomic<int> m_volume{0}; //!< steps, or HUSH
+   //! Its volume cannot be changed now: the keys are for that of Hades, and it is looked at again now and then
+   std::atomic<bool> m_volumeOut{false};
+@@ -244,6 +249,7 @@ private:
+       m_refused; //!< what it did not take: until the settings change
+   Menus m_menus;
+   Changes m_given; //!< as the last film ended
++  double m_panelDone = 0.0; //!< the m_darkAt that there is nothing more to do for
+   double m_trialUntil = 0.0;
+   double m_startUntil = -1e9;
+   double m_startAt = 0.0;
+@@ -268,6 +274,8 @@ unsigned int Request(const Ask& ask);
+  */
+ bool HoldPower(int message);
+ void PcWoke();
++//! The picture of Kodi is turned off by the user, or is on again (CApplicationPowerHandling)
++void PictureIsDark(bool dark);
+ //! A film is opened, or ends with no other after it (CApplicationPlayer)
+ void FilmBegins();
+ void FilmEnds();
+diff --git a/xbmc/network/TvPlan.h b/xbmc/network/TvPlan.h
+index c53373077f36eb05b92f2aec5a86e435a6af6d6b..5833087846a796ab2c2a39babcaf17eafedd6508 100644
+--- a/xbmc/network/TvPlan.h
++++ b/xbmc/network/TvPlan.h
+@@ -47,11 +47,14 @@ enum class Power
+ 
+ inline constexpr std::array<std::string_view, 6> NUMBERS{"volume", "backlight", "contrast",
+                                                          "black",  "colour",    "sharpness"};
+-inline constexpr std::array<std::string_view, 4> WORDS{"mute", "mode", "peak", "tonemap"};
++inline constexpr std::array<std::string_view, 5> WORDS{"mute", "mode", "peak", "tonemap", "panel"};
+ inline constexpr std::array<std::string_view, 6> ACTS{"off",    "on",      "input",
+                                                       "louder", "quieter", "hush"};
+ inline constexpr std::string_view BRIGHTNESS = "backlight";
+ inline constexpr std::string_view MODE = "mode";
++//! Its panel alone: "off", with the sound on, and any other word is a way to be lit
++inline constexpr std::string_view PANEL = "panel";
++inline constexpr std::string_view PANEL_OFF = "off";
+ inline constexpr int NO_HDMI =
+     9; //!< State::input: it shows something that is none of its HDMI inputs
+ 
+@@ -422,6 +425,37 @@ inline std::string ModeName(std::string_view mode)
+   return std::string(at == MODE_TITLES.end() ? mode : at->name);
+ }
+ 
++//! What to do with the panel, when the picture of Kodi is turned off and on again (CApplicationPowerHandling)
++enum class PanelStep
++{
++  NOTHING, //!< not now
++  LEAVE, //!< not in this one, or not while the picture is off: it is not asked again until the next time
++  OFF, //!< it goes dark; how it is now is written down first
++  LIGHT, //!< it gets back what it had
++  FORGET, //!< somebody did already, or it is off: there is nothing to be given back
++  USER, //!< ... while the picture of Kodi is still off: whoever lit the panel wants to see something
++};
++/*!
++ * \param dark the picture of Kodi is off, and has been for long enough
++ * \param had what the panel had, if it was Hades that turned it off; "": it was not
++ */
++inline PanelStep NextOfPanel(const State& tv, int input, bool dark, std::string_view had)
++{
++  const auto& panel = tv.WordOf(PANEL);
++  if (!had.empty())
++  {
++    if (tv.power == Power::STANDBY || !panel)
++      return PanelStep::FORGET;
++    if (panel->now != PANEL_OFF)
++      return dark ? PanelStep::USER : PanelStep::FORGET;
++    return dark ? PanelStep::NOTHING : PanelStep::LIGHT;
++  }
++  if (!dark)
++    return PanelStep::NOTHING;
++  return IsOurs(tv, input) && panel && panel->may && panel->now != PANEL_OFF ? PanelStep::OFF
++                                                                              : PanelStep::LEAVE;
++}
++
+ /* ------------------------------------------------------------------------------------------------- what is kept of it */
+ 
+ //! The television of this home, and what there is to know to talk to it. It has a key: it is never written anywhere else
+@@ -443,13 +477,14 @@ struct Kept
+   std::string boot; //!< the start of the system that it was turned on with
+   Changes changes; //!< to be given back
+   Changes trials; //!< that somebody is trying, to be given back unless they say otherwise
++  std::string panel; //!< Hades has turned its panel off, and this is what it had; "": it has not
+   bool operator==(const Kept&) const = default;
+ };
+ 
+ //! There is something to give back
+ inline bool Owes(const Kept& kept)
+ {
+-  return !kept.changes.empty() || !kept.trials.empty();
++  return !kept.changes.empty() || !kept.trials.empty() || !kept.panel.empty();
+ }
+ 
+ inline constexpr size_t MOST_CHANGES = 32;
+@@ -540,6 +575,7 @@ inline std::string Write(const Kept& kept)
+     line("mine", "yes");
+   line("boot", kept.boot);
+   line("display", kept.display);
++  line("panel", kept.panel);
+   for (const auto& [name, all] :
+        {std::pair{"change", &kept.changes}, std::pair{"trial", &kept.trials}})
+     for (const Change& c : *all)
+@@ -646,6 +682,8 @@ inline std::optional<Kept> Read(std::string_view text)
+         kept.boot = value;
+       else if (name == "display")
+         kept.display = value;
++      else if (name == "panel" && IsName(line))
++        kept.panel = value;
+       else
+         return {};
+     }
+diff --git a/xbmc/network/hadesweb/Actions.h b/xbmc/network/hadesweb/Actions.h
+index 7402c74c669a0dc9177122ad383f12979dc3241c..106c0610e2cc391aeb4238624f707accb75a0183 100644
+--- a/xbmc/network/hadesweb/Actions.h
++++ b/xbmc/network/hadesweb/Actions.h
+@@ -54,6 +54,7 @@ inline constexpr std::array ACTIONS{
+     Action{"home", Op::HOME},                  Action{"mute", Op::MUTE},
+     Action{"louder", Op::VOLUME_BY, 5},        Action{"softer", Op::VOLUME_BY, -5},
+     Action{"suspend", Op::REST, 1},            Action{"off", Op::REST, 2},
++    Action{"screen-off", Op::DARK, 1},         Action{"screen-on", Op::DARK, 0},
+ };
+ inline constexpr std::string_view MOMENT_ACTION = "moment-";
+ 
+diff --git a/xbmc/network/hadesweb/HadesWeb.cpp b/xbmc/network/hadesweb/HadesWeb.cpp
+index 934dc59af04ca21b246cfded94ccab95a34740e8..acabb89b74252d56021f83dd5a75f2fa39070c98 100644
+--- a/xbmc/network/hadesweb/HadesWeb.cpp
++++ b/xbmc/network/hadesweb/HadesWeb.cpp
+@@ -860,7 +860,7 @@ void CHadesWeb::Perform(uint64_t ticket, Level level, const Order& order)
+   }
+   const auto in = [op = static_cast<int>(order.op)](Op first, Op last)
+   { return op >= static_cast<int>(first) && op <= static_cast<int>(last); };
+-  if (in(Op::AUDIO_TRACK, Op::RESTART))
++  if (in(Op::AUDIO_TRACK, Op::DARK))
+     return PARTS::Film(order, answer);
+   if (in(Op::ROWS, Op::INSIDE) || order.op == Op::QUEUE_MOVE)
+     return PARTS::Library(order, answer);
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index b904da8c2aa8d5919367294ffd53d9f67c177edf..0564c7fa01d00da7643310bbf4a7f169b766b1f8 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -112,6 +112,7 @@ enum class Op : uint8_t
+   SLEEP = 103, //!< in minutes; 0 not any longer; -1 when the chapter ends; -2 when the film ends
+   REST = 104, //!< 1 suspend, 2 power off
+   RESTART = 105, //!< 1 the same, 2 Windows
++  DARK = 106, //!< the picture alone: 1 turns it off, with the sound going on, and 0 on again
+ 
+   // what there is to watch, by the numbers that Kodi gives to what it told
+   ROWS = 112,
+@@ -386,6 +387,7 @@ inline constexpr std::array RULES{
+     Rule{Op::SLEEP, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, -2, 600},
+     Rule{Op::REST, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 1, 2},
+     Rule{Op::RESTART, Level::ADMINISTER, Arg::NUMBER, Needs::NOTHING, 1, 2},
++    Rule{Op::DARK, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 1},
+ 
+     Rule{Op::ROWS, Level::GUEST, Arg::NONE, Needs::NOTHING},
+     Rule{Op::ART, Level::GUEST, Arg::NUMBER, Needs::NOTHING, 1, INT32_MAX},
+diff --git a/xbmc/network/hadesweb/WebFilm.cpp b/xbmc/network/hadesweb/WebFilm.cpp
+index b3fdec77194c14c4f24e5456061d4e25feaf6e57..3a2ebd3c6a0235bf8ee2a4053476ef6bf28a8de5 100644
+--- a/xbmc/network/hadesweb/WebFilm.cpp
++++ b/xbmc/network/hadesweb/WebFilm.cpp
+@@ -347,6 +347,15 @@ void Film(const Order& order, const CAnswer& answer)
+       answer(Result::DONE);
+       CLog::Log(LOGINFO, "Hades in the browser: restarted from a phone");
+       return messenger->PostMsg(TMSG_RESTART);
++    case Op::DARK:
++    {
++      const auto screen = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
++      if (order.number == 1)
++        screen->TurnPictureOff();
++      else
++        screen->WakeUpScreenSaverAndDPMS();
++      return answer(Result::DONE);
++    }
+     default:
+       return;
+   }
+@@ -402,6 +411,7 @@ void TellFilm(const Tell& tell)
+   can["suspend"] = power.CanSuspend();
+   can["off"] = power.CanPowerdown();
+   can["restart"] = power.CanReboot();
++  can["dark"] = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>()->IsDark();
+   can["windows"] = KODI::PLATFORM::LINUX::HADESBOOT::CanRebootToWindows();
+   can["into"] = SystemsToStart();
+   // (a second screen at once: which one, and what it shows: 1 the same picture, 2 the menus, 0 nothing)
+diff --git a/xbmc/network/hadesweb/WebTv.cpp b/xbmc/network/hadesweb/WebTv.cpp
+index 1a64a885767f0fedacb3e6c19a677f86a14a27ac..1842ec1487c71e9eb82f4af3027fc7b1b76a65a2 100644
+--- a/xbmc/network/hadesweb/WebTv.cpp
++++ b/xbmc/network/hadesweb/WebTv.cpp
+@@ -45,7 +45,8 @@ bool Takes(const State& tv, std::string_view name, const std::string& value)
+     return number->may && ReadNumber(value, asked) && asked >= number->low && asked <= number->high;
+   }
+   const auto& word = tv.WordOf(name);
+-  if (!word || !word->may)
++  // (its panel goes with the picture of Kodi: Op::DARK)
++  if (!word || !word->may || name == PANEL)
+     return false;
+   return name == WORDS[0] ? value == "on" || value == "off"
+                           : std::ranges::find(word->choices, value) != word->choices.end();
+diff --git a/xbmc/network/hadesweb/Windows.h b/xbmc/network/hadesweb/Windows.h
+index 239887cdd7edddac5a79b84fc913910cf117bdef..d6f711e6e9095be8495ce53cdb3564ee45a73818 100644
+--- a/xbmc/network/hadesweb/Windows.h
++++ b/xbmc/network/hadesweb/Windows.h
+@@ -217,6 +217,7 @@ inline constexpr std::array WINDOWS{
+     Window{WINDOW_SCREENSAVER, Place::PASSIVE},
+     Window{WINDOW_SCREENSAVER_DIM, Place::PASSIVE},
+     Window{WINDOW_HADES_SAVER, Place::PASSIVE},
++    Window{WINDOW_HADES_DARK, Place::PASSIVE},
+     Window{WINDOW_DEBUG_INFO, Place::PASSIVE},
+     Window{WINDOW_SPLASH, Place::PASSIVE},
+     Window{WINDOW_START, Place::PASSIVE},
+diff --git a/xbmc/windows/CMakeLists.txt b/xbmc/windows/CMakeLists.txt
+index 66fd93b4736e17a69fda3444d0a8e22c910d574a..bf65eae822c6297d380c095b0bebd6086bfe64a3 100644
+--- a/xbmc/windows/CMakeLists.txt
++++ b/xbmc/windows/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES GUIDialogHadesViews.cpp
+             GUIWindowDebugInfo.cpp
+             GUIWindowFileManager.cpp
+             GUIWindowHadesRows.cpp
++            GUIWindowHadesDark.cpp
+             GUIWindowHadesSaver.cpp
+             GUIWindowSkinSettings.cpp
+             GUIWindowHadesSearch.cpp
+@@ -33,6 +34,7 @@ set(HEADERS GUIDialogHadesViews.h
+             GUIWindowDebugInfo.h
+             GUIWindowFileManager.h
+             GUIWindowHadesRows.h
++            GUIWindowHadesDark.h
+             GUIWindowHadesSaver.h
+             GUIWindowSkinSettings.h
+             GUIWindowHadesSearch.h
+diff --git a/xbmc/windows/GUIWindowHadesDark.cpp b/xbmc/windows/GUIWindowHadesDark.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..364a028f119907751d34f968549471cb688ecfeb
+--- /dev/null
++++ b/xbmc/windows/GUIWindowHadesDark.cpp
+@@ -0,0 +1,149 @@
++/*
++ *  Copyright (C) 2027 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "GUIWindowHadesDark.h"
++
++#include "ServiceBroker.h"
++#include "addons/Skin.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "application/ApplicationPowerHandling.h"
++#include "guilib/GUIFont.h"
++#include "guilib/GUIFontManager.h"
++#include "guilib/GUITextLayout.h"
++#include "guilib/GUITexture.h"
++#include "guilib/WindowIDs.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "utils/ColorUtils.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#include <utility>
++
++using namespace std::chrono_literals;
++
++namespace
++{
++constexpr int FADE_IN = 500;
++constexpr int FADE_OUT = 250;
++constexpr unsigned int WORDS_COLOR = 0xB0;
++
++/*!
++ \brief How much of the words is seen at a time, of 255: there once the picture is black, for as long
++ as it takes to read them, and gone for good.
++ */
++constexpr int WordsAt(std::chrono::milliseconds since)
++{
++  constexpr auto START = 400ms;
++  constexpr auto RISE = 300ms;
++  constexpr auto STAY = 2400ms;
++  constexpr auto FALL = 800ms;
++  if (since <= START || since >= START + RISE + STAY + FALL)
++    return 0;
++  if (since < START + RISE)
++    return static_cast<int>(255 * (since - START) / RISE);
++  if (since <= START + RISE + STAY)
++    return 255;
++  return static_cast<int>(255 * (START + RISE + STAY + FALL - since) / FALL);
++}
++static_assert(WordsAt(0ms) == 0 && WordsAt(700ms) == 255 && WordsAt(3100ms) == 255 &&
++              WordsAt(3900ms) == 0 && WordsAt(24h) == 0);
++} // namespace
++
++CGUIWindowHadesDark::CGUIWindowHadesDark()
++  : CGUIDialog(WINDOW_HADES_DARK, "", DialogModalityType::MODELESS)
++{
++  RESOLUTION_INFO res;
++  ADDON::CSkinInfo::TranslateResolution("1080i", res);
++  SetCoordsRes(res);
++  m_needsScaling = true;
++  m_animations.push_back(CAnimation::CreateFader(0, 100, 0, FADE_IN, ANIM_TYPE_WINDOW_OPEN));
++  m_animations.push_back(CAnimation::CreateFader(100, 0, 0, FADE_OUT, ANIM_TYPE_WINDOW_CLOSE));
++  m_renderOrder = RENDER_ORDER_WINDOW_SCREENSAVER;
++}
++
++CGUIWindowHadesDark::~CGUIWindowHadesDark() = default;
++
++void CGUIWindowHadesDark::UpdateVisibility()
++{
++  const auto power = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
++  const bool wanted = power->IsDark();
++  if (wanted == m_shown)
++    return;
++  m_shown = wanted;
++  if (wanted)
++    Open();
++  else
++    Close();
++}
++
++void CGUIWindowHadesDark::OnInitWindow()
++{
++  CGUIDialog::OnInitWindow();
++  m_words = 0;
++  m_layout.reset();
++}
++
++bool CGUIWindowHadesDark::Covers()
++{
++  // (a video goes on under it, as its player needs its frames to be taken)
++  return IsDialogRunning() && !IsAnimating(ANIM_TYPE_WINDOW_OPEN) &&
++         !IsAnimating(ANIM_TYPE_WINDOW_CLOSE) &&
++         !CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlayingVideo();
++}
++
++void CGUIWindowHadesDark::Process(unsigned int currentTime, CDirtyRegionList& dirtyregions)
++{
++  const auto power = CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
++  const int words =
++      m_shown ? WordsAt(std::chrono::duration_cast<std::chrono::milliseconds>(power->DarkFor())) : 0;
++  const bool moves = IsAnimating(ANIM_TYPE_WINDOW_OPEN) || IsAnimating(ANIM_TYPE_WINDOW_CLOSE);
++  // (once more after the last step, which is what stays)
++  if (std::exchange(m_moved, moves) || moves || std::exchange(m_words, words) != words)
++    MarkDirtyRegion();
++  m_words = words;
++  CGUIDialog::Process(currentTime, dirtyregions);
++  const auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
++  m_renderRegion.SetRect(0, 0, static_cast<float>(context.GetWidth()),
++                         static_cast<float>(context.GetHeight()));
++}
++
++void CGUIWindowHadesDark::Render()
++{
++  auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const RENDER_ORDER order = context.GetRenderOrder();
++  if (order == RENDER_ORDER_FRONT_TO_BACK)
++    return;
++  if (order == RENDER_ORDER_BACK_TO_FRONT)
++    context.SetRenderOrder(RENDER_ORDER_ALL_BACK_TO_FRONT);
++
++  CGUITexture::DrawQuad(CRect(0, 0, static_cast<float>(context.GetWidth()),
++                              static_cast<float>(context.GetHeight())),
++                        context.MergeAlpha(0xFF000000));
++
++  if (m_words)
++  {
++    if (!m_layout)
++    {
++      for (const char* name : {"HadesHeading", "font13"})
++        if (CGUIFont* font = g_fontManager.GetFont(name))
++        {
++          m_layout = std::make_unique<CGUITextLayout>(font, true);
++          m_layout->Update(
++              CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(66507), 1500);
++          break;
++        }
++    }
++    if (m_layout)
++      m_layout->Render(m_coordsRes.iWidth / 2.0f, m_coordsRes.iHeight / 2.0f, 0,
++                       static_cast<KODI::UTILS::COLOR::Color>(WORDS_COLOR * m_words / 255) << 24 |
++                           0xFFFFFF,
++                       0, XBFONT_CENTER_X | XBFONT_CENTER_Y, 1500);
++  }
++
++  CGUIDialog::Render();
++  context.SetRenderOrder(order);
++}
+diff --git a/xbmc/windows/GUIWindowHadesDark.h b/xbmc/windows/GUIWindowHadesDark.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..96fc481721dd25001195d2cc3f4ecddd08b302b1
+--- /dev/null
++++ b/xbmc/windows/GUIWindowHadesDark.h
+@@ -0,0 +1,42 @@
++/*
++ *  Copyright (C) 2027 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "guilib/GUIDialog.h"
++
++#include <chrono>
++#include <memory>
++
++class CGUITextLayout;
++
++/*!
++ \brief The picture that the user turned off (ACTION_SCREEN_OFF): all of it black, over everything,
++ while the display stays awake. A display that sleeps (ToggleDPMS) takes the sound that goes to it
++ over HDMI with it; this does not, and on an OLED panel black is a pixel that is off. At first it
++ says for a moment how the picture comes back, and after that nothing moves or is lit.
++ */
++class CGUIWindowHadesDark : public CGUIDialog
++{
++public:
++  CGUIWindowHadesDark();
++  ~CGUIWindowHadesDark() override;
++
++  void Process(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
++  void Render() override;
++
++  //! \brief There is nothing to draw under it
++  bool Covers();
++
++protected:
++  void UpdateVisibility() override;
++  void OnInitWindow() override;
++
++private:
++  bool m_shown{false};
++  bool m_moved{false};
++  int m_words{0}; //!< how much of the words is seen, of 255
++  std::unique_ptr<CGUITextLayout> m_layout;
++};

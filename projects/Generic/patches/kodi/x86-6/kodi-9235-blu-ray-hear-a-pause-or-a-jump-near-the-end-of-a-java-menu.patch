@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 23:01:09 +0000
+Subject: [PATCH] Blu-ray: hear a pause or a jump near the end of a Java-menu
+ film
+
+The end of a playlist is told to the program of the disc when its picture
+is shown, seconds after it was read. Until then the thread of the player
+waited inside the read of the disc, and it is the thread that pauses,
+jumps, changes tracks and opens another file: all of that waited too. And
+a pause there told the program that the film had ended, which left it for
+the menu.
+
+The read now ends with nothing for now when something was asked for, or
+in a pause while something waits for its picture, and the demuxer is asked
+again. What is held for the program stays held until its picture. The
+reads that open the demuxer are not made again, so they wait as before.
+
+With "bdj: Do not tell the marks and the end that a seek passes over" of
+libbluray, which keeps a jump back from ending the film.
+---
+ .../DVDInputStreams/DVDInputStreamBluray.cpp        |  9 +++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp              | 13 +++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.h                |  7 +++++++
+ 3 files changed, 29 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 34731ef53ceff11ee32a6e3ffee72d1f6cf2eacd..42209b3e2bb0cca0aaae48f74f9b1e4539ac85d4 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -45,6 +45,7 @@
+ #include "video/VideoInfoTag.h"
+ 
+ #include <algorithm>
++#include <cerrno>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdlib>
+@@ -1491,6 +1492,14 @@ int CDVDInputStreamBluray::ReadDisc(uint8_t* buf, int buf_size)
+       if (result == 0 &&
+           (event == BD_EVENT_NONE || event == BD_EVENT_END_OF_TITLE || event == BD_EVENT_IDLE))
+       {
++        // this thread is also the one that pauses, seeks and opens another file, and it cannot in
++        // here: the read ends with nothing for now, and the demuxer is asked again. What is held
++        // for the application stays held: told that its playlist had ended, it left the film
++        if (m_player->OnDiscNavResult(nullptr, BD_EVENT_IDLE) != 0)
++        {
++          m_bdjWaitSince = {};
++          return -EAGAIN;
++        }
+         WaitForBdjPresentation();
+         WaitForMenuPages();
+         // the first of them tells the application that its playlist ended; until it goes on, which
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 520e58c3bca4fda1fcaf30a9bd6df8bf08196ad5..eea6c381ec47709ee5e613b329fb30c80c1d5482 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6779,6 +6779,14 @@ void CVideoPlayer::ReleaseBdjPresented(bool waitingInRead)
+ #endif
+ }
+ 
++bool CVideoPlayer::IsDiscReadInTheWay() const
++{
++  // (the reads that open the demuxer are not made again)
++  return m_packetReadSince != 0 &&
++         (!m_messenger.IsEmpty() ||
++          (m_playSpeed == DVD_PLAYSPEED_PAUSE && !m_bdjStamps.empty()));
++}
++
+ void CVideoPlayer::ReleaseAllBdjPresented()
+ {
+   m_bdjStamps.clear();
+@@ -8981,6 +8989,11 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+         CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnMenu");
+       }
+       break;
++    case BD_EVENT_IDLE:
++      // Hades: the input stream waits inside a read for the program of the disc
++      if (IsDiscReadInTheWay())
++        return NAVRESULT_HOLD;
++      break;
+     case BD_EVENT_BDJ_PRESENTATION_STAMP:
+     {
+       if (!pData)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 83352e1af635c0311b7592bd6bccbd21387dcf72..390cbbf4a9662b08d59fe55bac51ca19b1f174b5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -769,6 +769,13 @@ protected:
+    *        buffers, the picture does not move, so everything is released (as without it)
+    */
+   void ReleaseBdjPresented(bool waitingInRead);
++  /*!
++   * \brief Hades: the input stream is inside a read that waits for the program of the disc (the end
++   *        of a playlist): whether that read is to end with nothing, and be made again. It keeps the
++   *        thread of the player, and with it what was asked for meanwhile; and in a pause nothing that
++   *        waits for its picture is due.
++   */
++  bool IsDiscReadInTheWay() const;
+   //! Hades: a flush, a seek or a new stream: everything held goes to the application now
+   void ReleaseAllBdjPresented();
+ 

@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:04:02 +0000
+Subject: [PATCH] AudioEngine: the heights of DTS:X for the headphone mode
+
+A DTS:X track in its standard presentation is a 7.1 with its four height
+channels mixed in, 3 dB lower, and the same four apart. FFmpeg can take
+them out of the 7.1 and give the twelve channels, and the headphone mode
+has a place overhead for each.
+
+The decoder asks for them only while the sound goes to those headphones
+(IAE::PlaysHeights()), and is opened again when that changes during a
+video. For speakers the track decodes to the 7.1 of the disc, as before:
+to mix the heights back into it here would not give the same. Nothing
+changes for what is passed through.
+
+The badge of the sound says then the speakers that it has, "DTS-HD MA
+7.1.4", and not "no DTS:X".
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  8 +++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  1 +
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |  5 ++++
+ .../DVDCodecs/Audio/DVDAudioCodec.h           |  6 ++++
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp   | 29 +++++++++++++++++++
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.h     |  2 ++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   | 10 ++++---
+ xbmc/utils/HadesPlayerInfo.h                  |  9 ++++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  3 +-
+ 9 files changed, 66 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 93df2690fe5285ae8d8dd6771b4e481cf5503094..0a84a98d369f81ffd38120d9f2cee1ee590ec61a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -7934,6 +7934,14 @@ void CActiveAE::OnSettingsChange()
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::RECONFIGURE);
+ }
+ 
++bool CActiveAE::PlaysHeights() const
++{
++  // (Hades: the setting as it is now, and for the headphones only, as in SupportsRaw())
++  return CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++             CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL) &&
++         !m_headphonesAway;
++}
++
+ bool CActiveAE::SupportsRaw(AEAudioFormat &format)
+ {
+   // Hades: the settings as they are now, not as the engine last loaded them (m_settings, written
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index ee2a4324a7d63ba182abde33e50dec2ba70f0c0c..6d38598926cc200baf6a36cb7e8b063ac4466e0f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -451,6 +451,7 @@ public:
+   std::pair<std::string, std::vector<uint8_t>> PassthroughDisplay() const override;
+   bool HasStereoAudioChannelCount() override;
+   bool IsBinauralActive() const override { return m_binauralActive; }
++  bool PlaysHeights() const override;
+   bool HasHDAudioChannelCount() override;
+   bool SupportsQualityLevel(enum AEQuality level) override;
+   bool IsSettingVisible(const std::string &settingId) override;
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index dd4e77edf274bdfc60eac0e8bd2a593b2b28f340..cf6946fdd49a99db1e2c890dfa87b2954daafc51 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -389,6 +389,11 @@ private:
+ public:
+   //! True while a stream is actually using the binaural renderer.
+   virtual bool IsBinauralActive() const { return false; }
++
++  //! Hades: whether the sound that is decoded now is heard with its speakers overhead apart (the
++  //! headphones of the headphone mode). No output of the engine has such speakers: for one, a decoder
++  //! that can choose gives the mix of the disc, which has them in it.
++  virtual bool PlaysHeights() const { return false; }
+ };
+ 
+ class IAEStreamDeleter
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+index 4540bcf23d79ed8429df35a7008fbe7f6297bb9a..84c3a75d770f5219c426d0ed0e96d642ceda92ce 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+@@ -145,6 +145,12 @@ public:
+    */
+   virtual bool UpdateDecoderSettings() { return false; }
+ 
++  /*!
++   * \brief Hades: whether this decoder would be opened in another way now, for the stream that it
++   * has: the heights of DTS:X, apart for the headphones or in the sound of the speakers.
++   */
++  virtual bool OpensOtherwise() const { return false; }
++
+ protected:
+   CProcessInfo &m_processInfo;
+ };
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+index d1b61bf2117d60e5285c1f4dbcf55f54403d0626..c1c3d0130fc85f66fa23a2c390f451eeecb6948d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+@@ -12,6 +12,7 @@
+ #include "AudioPcmSource.h"
+ #include "DVDCodecs/DVDCodecs.h"
+ #include "ServiceBroker.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/FFmpeg.h"
+ #include "settings/AdvancedSettings.h"
+@@ -27,6 +28,16 @@ extern "C" {
+ #include <libavutil/opt.h>
+ }
+ 
++namespace
++{
++//! Hades: whether the speakers overhead of a track are heard apart (IAE::PlaysHeights())
++bool HeightsAreHeard()
++{
++  const IAE* engine = CServiceBroker::GetActiveAE();
++  return engine && engine->PlaysHeights();
++}
++} // namespace
++
+ CDVDAudioCodecFFmpeg::CDVDAudioCodecFFmpeg(CProcessInfo &processInfo) : CDVDAudioCodec(processInfo)
+ {
+   m_pCodecContext = NULL;
+@@ -143,6 +154,17 @@ bool CDVDAudioCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+               percent, CSettings::SETTING_AUDIOOUTPUT_HADESDRC);
+   }
+ 
++  // Hades: DTS:X is a 7.1 that has its four heights mixed in, 3 dB lower, and the same heights apart.
++  // FFmpeg, asked for them, takes them out of the 7.1 and gives both (ffmpeg-9998-45 and -51). That is
++  // for the headphones, which have a place for each. Speakers play the 7.1 as the disc has it: to mix
++  // the heights back into it here would not give the same.
++  if (hints.codec == AV_CODEC_ID_DTS)
++  {
++    m_heights = HeightsAreHeard();
++    if (m_heights)
++      av_opt_set(m_pCodecContext, "downmix", "7.1.4", AV_OPT_SEARCH_CHILDREN);
++  }
++
+   if (avcodec_open2(m_pCodecContext, pCodec, NULL) < 0)
+   {
+     CLog::Log(LOGDEBUG,"CDVDAudioCodecFFmpeg::Open() Unable to open codec");
+@@ -203,6 +225,13 @@ bool CDVDAudioCodecFFmpeg::UpdateDecoderSettings()
+   return true;
+ }
+ 
++bool CDVDAudioCodecFFmpeg::OpensOtherwise() const
++{
++  // (the profile is known once a frame is decoded; a track without heights is the same either way)
++  return m_pCodecContext && m_pCodecContext->profile == AV_PROFILE_DTS_HD_MA_X &&
++         m_heights != HeightsAreHeard();
++}
++
+ void CDVDAudioCodecFFmpeg::Dispose()
+ {
+   av_frame_free(&m_pFrame);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.h
+index b4ed44d448bbe2c78f143afb37381ec5003d87d2..995b12310aea3420233ea9416d71a8b0414c7ac1 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.h
+@@ -39,6 +39,7 @@ public:
+   enum AVAudioServiceType GetAudioServiceType() override;
+   int GetProfile() override;
+   bool UpdateDecoderSettings() override;
++  bool OpensOtherwise() const override;
+ 
+ protected:
+   int GetBitRate() override;
+@@ -53,6 +54,7 @@ protected:
+   std::string m_codecName;
+   uint64_t m_hint_layout{0};
+   bool m_normalizeMix{true};
++  bool m_heights{false}; //!< Hades: DTS:X was asked for with its heights apart
+   CAudioFrameChannels m_frameChannels; //!< Hades: the channels of each frame
+   std::string m_frameChannelsSaid;
+   bool m_frameRefusedSaid{false};
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 0b524c2a090a452a79396eeaea8085936902c98c..80fe46e1633c42027f78687d2ccd19f7cb6853f4 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -1585,10 +1585,12 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded(LIVEAUDIO::SETTINGS::CodecCheck chec
+       info, m_processInfo, allowpassthrough, m_processInfo.AllowDTSHDDecode(), streamType);
+ 
+   // passthrough state has not changed (Hades: for a setting, nor which passthrough: the whole of
+-  // DTS-HD or its core; for a setting of the decoder, a decoder is wanted again in any case)
+-  if (!codec || !LIVEAUDIO::SETTINGS::Replace(check, codec->NeedPassthrough(),
+-                                              m_pAudioCodec->NeedPassthrough(), codec->GetName(),
+-                                              m_pAudioCodec->GetName()))
++  // DTS-HD or its core; for a setting of the decoder, a decoder is wanted again in any case; and for
++  // DTS:X, whether its heights are heard apart)
++  if (!codec || (!LIVEAUDIO::SETTINGS::Replace(check, codec->NeedPassthrough(),
++                                               m_pAudioCodec->NeedPassthrough(), codec->GetName(),
++                                               m_pAudioCodec->GetName()) &&
++                 !m_pAudioCodec->OpensOtherwise()))
+     return false;
+ 
+   m_pAudioCodec = std::move(codec);
+diff --git a/xbmc/utils/HadesPlayerInfo.h b/xbmc/utils/HadesPlayerInfo.h
+index 7d3173f28d699ca50b89f1b7646a73fcb857b190..ac3b74483239668d85be865ff7d43e2e10a46713 100644
+--- a/xbmc/utils/HadesPlayerInfo.h
++++ b/xbmc/utils/HadesPlayerInfo.h
+@@ -821,20 +821,23 @@ struct SoundWords
+  * \param said the layout that the stream says it has ("3.0", StreamUtils::GetLayout()); empty where only the
+  *        number of its channels is known, whose usual layout is said
+  * \param words what is not a name; in English where they are not given
++ * \param heights the four heights of DTS:X are decoded too, for the headphones (IAE::PlaysHeights())
+  *
+  * Dolby Atmos is a bed or core of channels and objects that the receiver renders to its speakers,
+  * its heights included: passed through, the badge says so ("DD+ Atmos 5.1 + objects": E-AC-3 with
+  * Atmos names no bed, and its 5.1 are the channels of its core). Decoded here, FFmpeg decodes the
+  * core alone, without the objects, and the badge says that too ("DD+ 5.1, no Atmos"), so that a
+  * receiver of heights that shows none is explained. DTS:X is the same over DTS-HD Master Audio
+- * ("DTS-HD MA 7.1, no DTS:X").
++ * ("DTS-HD MA 7.1, no DTS:X"); with its heights, the badge says the speakers that it has then ("DTS-HD
++ * MA 7.1.4").
+  */
+ inline std::string AudioBadge(const std::string& codec,
+                               const std::string& bed,
+                               int channels,
+                               bool decoded = false,
+                               const std::string& said = {},
+-                              const SoundWords& words = {})
++                              const SoundWords& words = {},
++                              bool heights = false)
+ {
+   const std::string ofChannels = said.empty() ? ChannelsName(channels) : said;
+   const auto with = [](const std::string& name, const std::string& layout)
+@@ -850,6 +853,8 @@ inline std::string AudioBadge(const std::string& codec,
+   {
+     const std::string core = atmos ? name.substr(0, name.find(" Atmos"))
+                                    : CODEC_NAMES::Name("dtshd_ma");
++    if (dtsx && heights)
++      return with(core, ofChannels + ".4");
+     std::string text = words.without;
+     for (const auto& [mark, value] :
+          {std::pair<std::string, std::string>{"{0}", with(core, ofChannels)},
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 501393291dfeffefbb5488bd9fc5df3d1523373d..2ab3a8559b794db8a30e9d6171fc955aa22130da 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -21902,7 +21902,8 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo(bool summary,
+       return AudioBadge(audio.codecName,
+                         sound.presentation.objects ? sound.presentation.bedName : "",
+                         audio.channels, info["hades.audio.path"] == "pcm",
+-                        LayoutSaid(audio.channels, audio.channelLayout), words);
++                        LayoutSaid(audio.channels, audio.channelLayout), words,
++                        sound.channels.find("TFL") != std::string::npos);
+     };
+     if (sound.ready)
+     {

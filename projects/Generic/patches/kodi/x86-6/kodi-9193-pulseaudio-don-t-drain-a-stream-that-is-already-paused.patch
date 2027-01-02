@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: carloalbertogiordano
+ <18504206+carloalbertogiordano@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:07:54 +0100
+Subject: [PATCH] [AudioEngine] PulseAudio: Don't drain a stream that is
+ already paused
+
+PipeWire's PulseAudio server never answers a drain request for a corked
+stream, so it only ended with libpulse's timeout of 30 seconds. The
+engine gives up on the sink after 5, and playback stays silent. It
+happens when the sink is reopened before anything was played, such as
+when the audio track is changed and the sample rate differs from that
+of the idle sink.
+
+(cherry picked from commit 877ab1e51129afde1c789ae2f22457d681618b4e)
+(cherry picked from commit 4aab2b9b7b839c1969256889582be12c86a1c84c)
+---
+ xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
+index 4fdcd3ae7509590dafd699a9ad6379bbdb141359..e857350981337983834034109f9a02f4a6962e95 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkPULSE.cpp
+@@ -1209,13 +1209,15 @@ unsigned int CAESinkPULSE::AddPackets(uint8_t** data, unsigned int frames, unsig
+ 
+ void CAESinkPULSE::Drain()
+ {
+-  if (!m_IsAllocated)
++  // A paused stream has nothing to drain, and PipeWire's PulseAudio server never answers such a
++  // request, which would block the sink for 30 seconds
++  if (!m_IsAllocated || m_IsStreamPaused)
+     return;
+ 
+   pa_threaded_mainloop_lock(m_MainLoop);
+   WaitForOperation(pa_stream_drain(m_Stream, NULL, NULL), m_MainLoop, "Drain");
+-  WaitForOperation(pa_stream_cork(m_Stream, 1, NULL, NULL), m_MainLoop, "Pause");
+-  m_IsStreamPaused = true;
++  if (WaitForOperation(pa_stream_cork(m_Stream, 1, NULL, NULL), m_MainLoop, "Pause"))
++    m_IsStreamPaused = true;
+   pa_threaded_mainloop_unlock(m_MainLoop);
+ }
+ 

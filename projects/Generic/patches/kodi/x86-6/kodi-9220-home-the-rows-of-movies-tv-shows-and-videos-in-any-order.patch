@@ -1,0 +1,965 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:15:51 +0000
+Subject: [PATCH] Home: the rows of Movies, TV Shows and Videos in any order
+
+The rows that an add-on, a folder or a playlist has in one of these
+sections were always after those that the section has by itself. Now all
+of them can go anywhere in their section, also those that come with it.
+
+Home.xml of the skin has a mark before each row. Kodi reads the order of
+the profile, a setting of the skin, and puts the rows of the file in it
+when it loads the window, so nothing is done while Home is in use. With
+no order kept nothing is touched, and Home is the same as before.
+
+The page of Edit home screen lists those rows too, moves them, takes one
+of Movies or TV Shows off Home and offers it again, with its place.
+
+Asked for in issue 106 of LibreELEC Hades.
+---
+ xbmc/guilib/GUIWindow.h             |   2 +-
+ xbmc/guilib/HadesStyle.h            |  10 +-
+ xbmc/windows/CMakeLists.txt         |   1 +
+ xbmc/windows/GUIWindowHadesRows.cpp |  81 ++++++++++++-
+ xbmc/windows/GUIWindowHadesRows.h   |   3 +-
+ xbmc/windows/GUIWindowHome.cpp      |  10 +-
+ xbmc/windows/GUIWindowHome.h        |   2 +
+ xbmc/windows/HomeOrder.h            |  68 +++++++++++
+ xbmc/windows/HomeRows.h             | 174 ++++++++++++++++++++++++++++
+ xbmc/windows/HomeShelves.cpp        |  57 ++++++++-
+ xbmc/windows/HomeShelves.h          |   9 ++
+ xbmc/windows/HomeSources.cpp        | 125 +++++++++++++++++---
+ xbmc/windows/HomeSources.h          |  23 +++-
+ 13 files changed, 532 insertions(+), 33 deletions(-)
+ create mode 100644 xbmc/windows/HomeOrder.h
+
+diff --git a/xbmc/guilib/GUIWindow.h b/xbmc/guilib/GUIWindow.h
+index 273cf5221da884787249ab98c41036e943b0cd3c..941587d1ea9a0b2e5ba2ff039bdf50ced94ec2a1 100644
+--- a/xbmc/guilib/GUIWindow.h
++++ b/xbmc/guilib/GUIWindow.h
+@@ -285,7 +285,7 @@ protected:
+   /*!
+    \brief Check if window needs a (re)load. The window need to be (re)loaded when window is not loaded or include conditions values were changed
+    */
+-  bool NeedLoad() const;
++  virtual bool NeedLoad() const;
+ 
+   //! \brief Hades: whether it takes the shape of the screen: a window of the skin, but for those
+   //! with a picture that has a place of its own
+diff --git a/xbmc/guilib/HadesStyle.h b/xbmc/guilib/HadesStyle.h
+index 23e4bd33222298f8a61a7eeefab2eacb4aade6ad..44bd021854975dc648d6dc681ffb3fae6c87c205 100644
+--- a/xbmc/guilib/HadesStyle.h
++++ b/xbmc/guilib/HadesStyle.h
+@@ -366,7 +366,7 @@ inline Piece PieceOf(
+  * with 320 pixels. icons.py, shapes.py and large.py make them. In the order of their names
+  */
+ inline constexpr float ICON_SIDE = 120; //!< in pixels
+-inline constexpr std::array<std::string_view, 120> LARGE_ICONS{
++inline constexpr std::array<std::string_view, 121> LARGE_ICONS{
+     "activity", "add", "addon-broken", "addon-file", "addon-file-held", "addon-official",
+     "addon-official-held", "addon-old", "addon-orphan", "addon-repository", "addon-repository-held",
+     "addons", "arrow", "back", "bell", "bolt", "bookmark", "calendar", "checkup", "collection",
+@@ -378,10 +378,10 @@ inline constexpr std::array<std::string_view, 120> LARGE_ICONS{
+     "notice-warning", "off", "output", "palette", "pause", "person", "phone", "pictures", "play",
+     "playlist", "power", "previous", "profiles", "radio", "rain", "ranking", "record", "remote",
+     "remove", "repeat", "repeat-off", "repeat-one", "restart", "resume", "rewind", "scopes",
+-    "search", "selected", "services", "settings", "shuffle", "shuffle-off", "sound", "stereo",
+-    "stop", "studio", "subtitles", "sunrise", "sunset", "surface", "tag", "teletext", "terminal",
+-    "timer", "tune", "tvshows", "unwatched", "update", "usb", "versions", "video", "volume",
+-    "volume-low", "volume-middle", "watched", "watched-resume", "weather", "wind"};
++    "search", "seen", "selected", "services", "settings", "shuffle", "shuffle-off", "sound",
++    "stereo", "stop", "studio", "subtitles", "sunrise", "sunset", "surface", "tag", "teletext",
++    "terminal", "timer", "tune", "tvshows", "unwatched", "update", "usb", "versions", "video",
++    "volume", "volume-low", "volume-middle", "watched", "watched-resume", "weather", "wind"};
+ //! Those of Estuary, which Kodi names by itself for what has no picture
+ inline constexpr float DEFAULT_SIDE = 256;
+ inline constexpr std::array<std::string_view, 35> LARGE_DEFAULTS{
+diff --git a/xbmc/windows/CMakeLists.txt b/xbmc/windows/CMakeLists.txt
+index bf65eae822c6297d380c095b0bebd6086bfe64a3..92e306155924de58826026083d1ee6b86eb9a516 100644
+--- a/xbmc/windows/CMakeLists.txt
++++ b/xbmc/windows/CMakeLists.txt
+@@ -61,6 +61,7 @@ set(HEADERS GUIDialogHadesViews.h
+             HomeNext.h
+             HomeNotes.h
+             HomePins.h
++            HomeOrder.h
+             HomeRows.h
+             HomeShelves.h
+             HomeSources.h
+diff --git a/xbmc/windows/GUIWindowHadesRows.cpp b/xbmc/windows/GUIWindowHadesRows.cpp
+index ffc652fb4a7b1f676c3ee7a3d781cf8c44d8a4a9..5bc50ee31495387e9cee08d129812dfd9859f2c3 100644
+--- a/xbmc/windows/GUIWindowHadesRows.cpp
++++ b/xbmc/windows/GUIWindowHadesRows.cpp
+@@ -67,9 +67,19 @@ std::string ContentName(Content content)
+   return {};
+ }
+ 
++// One that a section has by itself is there where Home has it now.
++bool IsListed(const Placed& row)
++{
++  const auto* known = row.IsBuiltIn() ? FindBuiltInRow(row.library) : nullptr;
++  return !known || IsShown(*known) == Shown::YES;
++}
++
+ bool HasRows(const Config& config)
+ {
+-  return config.pins.Count() || (!ClassicHome() && ReadFirstRows(config).Count());
++  // The videos always have some, which alone are not what somebody comes here for.
++  return config.pins.Count() || (!ClassicHome() && ReadFirstRows(config).Count()) ||
++         std::ranges::any_of(BUILT_IN_ROWS, [](const BuiltInRow& row)
++                             { return !SettingOf(row).empty() && IsShown(row) == Shown::YES; });
+ }
+ 
+ std::string Title()
+@@ -209,6 +219,7 @@ void CGUIWindowHadesRows::FillRows()
+ {
+   SetTexts("rows", Title(), Text(m_moving ? 65972 : 65973), Text(65956), Text(65957));
+   m_rows = Arrange(m_config);
++  std::erase_if(m_rows, std::not_fn(IsListed));
+   CFileItemList items;
+   size_t selected = 0;
+   std::string section;
+@@ -266,6 +277,9 @@ void CGUIWindowHadesRows::FillAddons()
+     if (films)
+       m_offers.emplace_back(GENRE_ROW);
+   }
++  for (const auto& row : BUILT_IN_ROWS)
++    if (IsShown(row) == Shown::TAKEN_AWAY)
++      m_offers.push_back(row.Id());
+   // The add-ons, the sources of videos of Kodi, and the favourites that are a folder and are not on
+   // Home.
+   m_addons = FolderSources();
+@@ -290,13 +304,19 @@ void CGUIWindowHadesRows::FillAddons()
+                                    : 65960),
+            "", "");
+   CFileItemList items;
++  std::string offered;
+   for (const auto& id : m_offers)
+   {
+     auto item = std::make_shared<CFileItem>(id == GENRE_ROW ? Text(67616) : LibraryRowName(id));
+     item->SetProperty("Kind", "library");
+     item->SetProperty("Row", id);
+-    if (items.IsEmpty())
+-      item->SetProperty("Section", Text(14022));
++    const auto* row = FindBuiltInRow(id);
++    const auto place = !row                                         ? Text(14022)
++                       : row->section == SectionOf(Where::MOVIES) ? PlaceName(Where::MOVIES, {})
++                                                                  : PlaceName(Where::TVSHOWS, {});
++    if (place != offered)
++      item->SetProperty("Section", place);
++    offered = place;
+     items.Add(std::move(item));
+   }
+   std::optional<Source::Kind> section;
+@@ -781,6 +801,24 @@ void CGUIWindowHadesRows::Move(bool down)
+       Fill();
+     return;
+   }
++  if (const auto section = SectionOf(it->where); !section.empty())
++  {
++    // The order of those that a section has by itself and of the user's among them. Where that is the
++    // usual one, those of the user are in the order that they have without it.
++    auto rows = ReadSectionRows(config, it->where);
++    const auto name = [&config, &section](const Placed& row)
++    {
++      return row.IsBuiltIn() ? row.library.substr(section.size() + 1) : NameOf(config, row);
++    };
++    if (!rows.Swap(rows.Find(name(*it)), rows.Find(name(other))))
++      return;
++    if (!it->IsBuiltIn() && !other.IsBuiltIn())
++      config.pins.Swap(it->pin, other.pin);
++    config.sections = rows.Save(config.sections, KeysOf(config, it->where));
++    if (Save(std::move(config)))
++      Fill();
++    return;
++  }
+   const auto entry = [](const Placed& row)
+   {
+     return row.where == Where::OWN && row.source ? std::string(PluginId(row.source->url))
+@@ -821,7 +859,10 @@ void CGUIWindowHadesRows::PressRow(size_t index)
+   m_key = NameOf(m_config, row);
+   if (!row.library.empty())
+   {
+-    PressLibraryRow(row);
++    if (row.IsBuiltIn())
++      PressBuiltInRow(row);
++    else
++      PressLibraryRow(row);
+     return;
+   }
+ 
+@@ -948,6 +989,29 @@ void CGUIWindowHadesRows::ChooseDays(const std::string& row)
+   settings->Save();
+ }
+ 
++void CGUIWindowHadesRows::PressBuiltInRow(const Placed& row)
++{
++  const auto setting = SettingOf(*FindBuiltInRow(row.library));
++  std::vector<std::string> labels{Text(116)};
++  if (!setting.empty())
++    labels.push_back(Text(1210));
++  const int choice = KODI::HOME::Select(m_profile, row.name, labels);
++  if (choice < 0 || m_profile != ActiveProfile())
++    return;
++  if (choice == 0)
++    m_moving = true;
++  else
++  {
++    // It keeps its place for when it is wanted again. The next one takes the focus.
++    const auto it = std::ranges::find(m_rows, row.library, &Placed::library);
++    if (it != m_rows.end() && m_rows.size() > 1)
++      m_key = NameOf(m_config, it + 1 != m_rows.end() ? *(it + 1) : *(it - 1));
++    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++    skin->SetBool(skin->TranslateBool(setting), true);
++  }
++  Fill();
++}
++
+ void CGUIWindowHadesRows::PressLibraryRow(const Placed& row)
+ {
+   enum class Edit
+@@ -1021,6 +1085,15 @@ void CGUIWindowHadesRows::PressLibraryRow(const Placed& row)
+ 
+ void CGUIWindowHadesRows::PressOffer(const std::string& id)
+ {
++  if (const auto* row = FindBuiltInRow(id))
++  {
++    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++    skin->SetBool(skin->TranslateBool(SettingOf(*row)), false);
++    m_key = id;
++    m_page = Page::ROWS;
++    Fill();
++    return;
++  }
+   auto config = m_config;
+   auto rows = ReadFirstRows(config);
+   std::string chosen = id;
+diff --git a/xbmc/windows/GUIWindowHadesRows.h b/xbmc/windows/GUIWindowHadesRows.h
+index 02329ca90e581c42dbcc5e77d291c6c2b0ffb210..564041618a28ab1b317a249990cb959c3faeb583 100644
+--- a/xbmc/windows/GUIWindowHadesRows.h
++++ b/xbmc/windows/GUIWindowHadesRows.h
+@@ -27,7 +27,7 @@ class CFileItem;
+  .Other have the words. An entry of the list has the properties
+ 
+  - Kind: row, addon, folder, titles, tiles or search, and library for a row that is of no add-on
+- - Row: which one of the library it is, see LIBRARY_ROWS
++ - Row: which one of the library it is, see LIBRARY_ROWS and BUILT_IN_ROWS
+  - Section: the place in Home, on the first row of each
+  - Mark: "on" or "off" where it can be ticked
+  - Open: "yes" or "no" where it has others below
+@@ -116,6 +116,7 @@ private:
+   void PressAddon(size_t index);
+   void PressOffer(const std::string& id);
+   void PressLibraryRow(const KODI::HOME::Placed& row);
++  void PressBuiltInRow(const KODI::HOME::Placed& row);
+   //! \brief How a row is shown now. None where its pictures have no shape to choose.
+   std::optional<KODI::HOME::Look> LookOf(const KODI::HOME::Placed& row) const;
+   void ChangeShape(const KODI::HOME::Placed& row);
+diff --git a/xbmc/windows/GUIWindowHome.cpp b/xbmc/windows/GUIWindowHome.cpp
+index 4ebb6eb4757028ff05d7b110da496885dd7604c0..fdcf8f6bffb236de1658c60afd680bcf704e95bd 100644
+--- a/xbmc/windows/GUIWindowHome.cpp
++++ b/xbmc/windows/GUIWindowHome.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "GUIWindowHome.h"
+ 
++#include "HomeOrder.h"
++
+ #include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
+ #include "addons/Skin.h"
+@@ -164,6 +166,9 @@ std::unique_ptr<TiXmlElement> CGUIWindowHome::Prepare(
+     const std::unique_ptr<TiXmlElement>& rootElement)
+ {
+   auto prepared = CGUIWindow::Prepare(rootElement);
++  const auto& order = m_shelves.TakeOrder();
++  if (prepared && !order.empty())
++    KODI::HOME::OrderRows(*prepared, order);
+   m_scopeSide = 0;
+   m_scopeAvailable = prepared && prepared->FirstChildElement("hadesscopehome");
+   m_scopeRequested = m_scopeAvailable && ScopeEnabled();
+@@ -177,7 +182,10 @@ std::unique_ptr<TiXmlElement> CGUIWindowHome::Prepare(
+   if (m_coordsRes.iWidth != 1920 || m_coordsRes.iHeight != 1080 || !ExpandHome(*prepared, side))
+   {
+     m_scopeRequested = m_scopeAvailable = false;
+-    return CGUIWindow::Prepare(rootElement);
++    prepared = CGUIWindow::Prepare(rootElement);
++    if (!order.empty())
++      KODI::HOME::OrderRows(*prepared, order);
++    return prepared;
+   }
+   m_scopeSide = side;
+   return prepared;
+diff --git a/xbmc/windows/GUIWindowHome.h b/xbmc/windows/GUIWindowHome.h
+index 9458ccbe8c60f6e91f2f29e01c1467a53a5d073f..9d0ec4bd708960754d0374305f8365e6215aa150 100644
+--- a/xbmc/windows/GUIWindowHome.h
++++ b/xbmc/windows/GUIWindowHome.h
+@@ -76,6 +76,8 @@ private:
+   };
+ 
+   std::unique_ptr<TiXmlElement> Prepare(const std::unique_ptr<TiXmlElement>& rootElement) override;
++  //! \brief Also where the user gave its rows another order since it was loaded.
++  bool NeedLoad() const override { return CGUIWindow::NeedLoad() || m_shelves.NeedsOrder(); }
+   bool ScopeEnabled() const;
+   void ScopeChoice();
+   void ScopeOffer();
+diff --git a/xbmc/windows/HomeOrder.h b/xbmc/windows/HomeOrder.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0781d56dfdd9aad09022b4172d40a229976e8777
+--- /dev/null
++++ b/xbmc/windows/HomeOrder.h
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include "HomeRows.h"
++#include "utils/XBMCTinyXML.h"
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace KODI::HOME
++{
++/*!
++ \brief Give the rows of Home.xml another order, with its includes resolved.
++
++ A row is what comes after its mark, <hadesrow>section.name</hadesrow>, up to the next one or to the end
++ of its list. The name of one that the user put there is the number of its place. The lists of the
++ sections that have no order here stay as they are, and a row that the order does not know goes last.
++ */
++inline void OrderRows(TiXmlElement& parent, const Order& order)
++{
++  std::vector<std::string> marks;
++  const std::vector<std::string>* wanted = nullptr;
++  std::map<std::string, std::vector<std::unique_ptr<TiXmlNode>>> rows;
++  for (TiXmlNode* child = parent.FirstChild(); child;)
++  {
++    TiXmlNode* next = child->NextSibling();
++    auto* element = child->ToElement();
++    if (element && element->ValueStr() == "hadesrow" && element->GetText())
++    {
++      const std::string mark = element->GetText();
++      const auto dot = mark.find('.');
++      if (marks.empty())
++      {
++        const auto section = order.find(mark.substr(0, dot));
++        if (section == order.end())
++          return;
++        wanted = &section->second;
++      }
++      marks.push_back(mark.substr(dot + 1));
++    }
++    if (!marks.empty())
++    {
++      rows[marks.back()].emplace_back(child->Clone());
++      parent.RemoveChild(child);
++    }
++    else if (element)
++      OrderRows(*element, order);
++    child = next;
++  }
++  if (!wanted)
++    return;
++  const auto put = [&parent, &rows](const std::string& name)
++  {
++    for (auto& node : rows[name])
++      parent.LinkEndChild(node.release());
++    rows[name].clear();
++  };
++  std::ranges::for_each(*wanted, put);
++  std::ranges::for_each(marks, put);
++}
++} // namespace KODI::HOME
+diff --git a/xbmc/windows/HomeRows.h b/xbmc/windows/HomeRows.h
+index 2a5e6cf3dc4da9b1d8aab45a89a70d4865acd30b..b82296c2a1931c512cf3b41f6b296943bd5fb5a0 100644
+--- a/xbmc/windows/HomeRows.h
++++ b/xbmc/windows/HomeRows.h
+@@ -11,6 +11,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstddef>
++#include <functional>
++#include <map>
+ #include <string>
+ #include <string_view>
+ #include <utility>
+@@ -237,4 +239,176 @@ private:
+ 
+   std::vector<Row> m_rows;
+ };
++
++/*!
++ \brief A row that a section of Home has by itself.
++
++ Home.xml has a mark with the section and this name before each, see OrderRows(), and a setting that
++ takes it away: home_no_<section>_<name>_widget. Those of the videos are always there.
++ */
++struct BuiltInRow
++{
++  std::string_view section;
++  std::string_view name;
++  int label;
++
++  std::string Id() const { return std::string(section) + "." + std::string(name); }
++};
++
++//! \brief All of them, as they come from the top.
++inline constexpr std::array BUILT_IN_ROWS{BuiltInRow{"movies", "categories", 31148},
++                                     BuiltInRow{"movies", "inprogress", 31010},
++                                     BuiltInRow{"movies", "recentlyadded", 20386},
++                                     BuiltInRow{"movies", "unwatched", 31007},
++                                     BuiltInRow{"movies", "random", 31006},
++                                     BuiltInRow{"movies", "genres", 135},
++                                     BuiltInRow{"movies", "sets", 31075},
++                                     BuiltInRow{"tvshows", "categories", 31148},
++                                     BuiltInRow{"tvshows", "inprogress", 626},
++                                     BuiltInRow{"tvshows", "recentlyaddedepisodes", 20387},
++                                     BuiltInRow{"tvshows", "unwatched", 31122},
++                                     BuiltInRow{"tvshows", "genres", 135},
++                                     BuiltInRow{"tvshows", "studios", 20388},
++                                     BuiltInRow{"videos", "categories", 31148},
++                                     BuiltInRow{"videos", "sources", 20094},
++                                     BuiltInRow{"videos", "playlists", 136}};
++
++//! \brief The one with that section and name, as Id() has them.
++inline const BuiltInRow* FindBuiltInRow(std::string_view id)
++{
++  const auto it = std::ranges::find_if(BUILT_IN_ROWS, [id](const BuiltInRow& row) { return row.Id() == id; });
++  return it == BUILT_IN_ROWS.end() ? nullptr : &*it;
++}
++
++/*!
++ \brief The rows of a section of Home, in their order: its own ones, by their names, and those that the
++ user put there, by their keys.
++
++ The setting of the skin has the sections whose order the user changed: "v1:movies=categories,<key>,
++ genres;tvshows=...". Of the others it says nothing, and there the own rows come first, as in the skin.
++ What the setting does not know yet goes where it would be without it: an own row after the one before
++ it, and one of the user after the last of those.
++ */
++class SectionRows
++{
++public:
++  static SectionRows Read(std::string_view setting,
++                          std::string_view section,
++                          const std::vector<std::string>& keys)
++  {
++    SectionRows rows(section);
++    auto tokens = Part(setting, section);
++    while (!tokens.empty())
++    {
++      const auto token = Cut(tokens, ',');
++      if (rows.Find(token) == rows.Count() &&
++          (rows.IsBuiltIn(token) || std::ranges::find(keys, token) != keys.end()))
++        rows.m_rows.emplace_back(token);
++    }
++    size_t at = 0;
++    for (const auto& row : BUILT_IN_ROWS)
++      if (row.section == section)
++        at = rows.PutAt(at, row.name) + 1;
++    at = rows.Count();
++    for (size_t i = 0; i < rows.Count(); ++i)
++      if (!rows.IsBuiltIn(rows[i]))
++        at = i + 1;
++    for (const auto& key : keys)
++      if (rows.PutAt(at, key) == at)
++        ++at;
++    return rows;
++  }
++
++  /*!
++   \brief Put this order in a setting.
++   \param keys the rows of the user there, in the order that they have without the setting
++   \return the setting, without this section where the order is the one that it has without it
++   */
++  std::string Save(std::string_view setting, const std::vector<std::string>& keys) const
++  {
++    std::string saved;
++    for (const auto& row : BUILT_IN_ROWS)
++    {
++      if (saved.find(Start(row.section)) != std::string::npos)
++        continue;
++      std::string part(Part(setting, row.section));
++      if (row.section == m_section)
++      {
++        part.clear();
++        if (m_rows != Read({}, m_section, keys).m_rows)
++          for (const auto& id : m_rows)
++            part += (part.empty() ? "" : ",") + id;
++      }
++      if (!part.empty())
++        saved += (saved.empty() ? std::string(START) : ";") + Start(row.section) + part;
++    }
++    return saved;
++  }
++
++  size_t Count() const { return m_rows.size(); }
++  const std::string& operator[](size_t index) const { return m_rows.at(index); }
++  size_t Find(std::string_view id) const
++  {
++    return static_cast<size_t>(std::ranges::find(m_rows, id) - m_rows.begin());
++  }
++  bool IsBuiltIn(std::string_view id) const
++  {
++    return std::ranges::any_of(BUILT_IN_ROWS, [this, id](const BuiltInRow& row)
++                               { return row.section == m_section && row.name == id; });
++  }
++  bool Swap(size_t a, size_t b)
++  {
++    if (a >= Count() || b >= Count() || a == b)
++      return false;
++    std::swap(m_rows[a], m_rows[b]);
++    return true;
++  }
++
++private:
++  static constexpr std::string_view START = "v1:";
++  static constexpr size_t MAX_SETTING = 8192;
++
++  explicit SectionRows(std::string_view section) : m_section(section) {}
++
++  static std::string Start(std::string_view section) { return std::string(section) + "="; }
++
++  //! \brief Take what there is up to a separator, and the separator.
++  static std::string_view Cut(std::string_view& text, char separator)
++  {
++    const auto end = std::min(text.find(separator), text.size());
++    const auto token = text.substr(0, end);
++    text.remove_prefix(std::min(end + 1, text.size()));
++    return token;
++  }
++
++  static std::string_view Part(std::string_view setting, std::string_view section)
++  {
++    if (!setting.starts_with(START) || setting.size() > MAX_SETTING)
++      return {};
++    setting.remove_prefix(START.size());
++    const auto start = Start(section);
++    while (!setting.empty())
++      if (const auto part = Cut(setting, ';'); part.starts_with(start))
++        return part.substr(start.size());
++    return {};
++  }
++
++  //! \return where it is, which is \p at where it was not there
++  size_t PutAt(size_t at, std::string_view id)
++  {
++    if (const auto found = Find(id); found < Count())
++      return found;
++    m_rows.emplace(m_rows.begin() + static_cast<std::ptrdiff_t>(at), id);
++    return at;
++  }
++
++  std::string m_section;
++  std::vector<std::string> m_rows;
++};
++
++/*!
++ \brief The rows of the sections of Home whose order is not that of Home.xml, by the names of their marks
++ without the section.
++ */
++using Order = std::map<std::string, std::vector<std::string>, std::less<>>;
+ } // namespace KODI::HOME
+diff --git a/xbmc/windows/HomeShelves.cpp b/xbmc/windows/HomeShelves.cpp
+index 8e7e938cbb82d3e582d8c8ce07edb875a91dc1ad..8da97f7c42f34aa551b3815503057343ad8efdd0 100644
+--- a/xbmc/windows/HomeShelves.cpp
++++ b/xbmc/windows/HomeShelves.cpp
+@@ -730,6 +730,8 @@ void Shelves::Clear()
+   m_resting.clear();
+   m_away.reset();
+   m_needsPlaces = false;
++  m_order.clear();
++  m_tops.clear();
+   m_next.reset();
+   m_hero.reset();
+   m_scene.reset();
+@@ -847,8 +849,9 @@ void Shelves::Load(int profile)
+   m_profile = profile;
+   // Without rows here there is nothing else to look at, and Home opens as if this did not exist.
+   const auto pins = ReadPins(profile);
+-  const auto config =
+-      pins && (pins->HasRows() || !ClassicHome()) ? ReadConfig(profile) : std::nullopt;
++  const auto config = pins && (pins->HasRows() || !ClassicHome() || HasSectionRows(profile))
++                          ? ReadConfig(profile)
++                          : std::nullopt;
+   m_first = config && !ClassicHome();
+   if (!config)
+   {
+@@ -867,8 +870,20 @@ void Shelves::Load(int profile)
+   std::set<std::string, std::less<>> labels;
+   std::set<std::string, std::less<>> away;
+   const auto shapes = Shapes::Read(config->shapes);
++  Order order;
++  std::map<std::string, std::string, std::less<>> tops;
+   for (auto& placed : Arrange(*config))
+   {
++    if (const auto section = SectionOf(placed.where); !section.empty())
++    {
++      const auto* row = placed.IsBuiltIn() ? FindBuiltInRow(placed.library) : nullptr;
++      if (row)
++        order[section].emplace_back(row->name);
++      else if (placed.slot)
++        order[section].push_back(std::to_string(placed.slot));
++      if (row ? IsShown(*row) == Shown::YES : placed.slot > 0)
++        tops.try_emplace(section, NameOf(*config, placed));
++    }
+     if (!placed.away.empty() && (!OnFirstPage(placed.where) || placed.where == Where::ROW))
+       away.insert(placed.away);
+     if (placed.section.empty() || (!placed.source && placed.library.empty()))
+@@ -960,11 +975,47 @@ void Shelves::Load(int profile)
+     Set("Hades.Home." + section + ".Slots", std::to_string(places));
+   }
+   std::erase_if(m_places, [&rows](const auto& place) { return !rows.contains(place.first); });
++  m_tops = std::move(tops);
++  SetOrder(std::move(order));
+   ReadCopies(config->pins);
+   SetStates();
+   RefreshMenu(selection, profile);
+ }
+ 
++void Shelves::SetOrder(Order order)
++{
++  for (auto& [section, rows] : order)
++  {
++    // A place to spare is where the next row of the user goes: after the last one.
++    const auto count = static_cast<size_t>(std::ranges::count_if(
++        rows, [&section](const auto& row) { return !FindBuiltInRow(section + "." + row); }));
++    const auto places = m_places.find(section);
++    auto at = std::ranges::find(rows, std::to_string(count));
++    at = at == rows.end() ? at : at + 1;
++    for (size_t place = count + 1; places != m_places.end() && place <= places->second; ++place)
++      at = rows.insert(at, std::to_string(place)) + 1;
++
++    // The first row of a section is the one under its title, and the categories have none of theirs
++    // there.
++    const auto top = m_tops.find(section);
++    Set("Hades.Home." + section + ".Headed",
++        top == m_tops.end() || top->second == section + ".categories" ? "" : "1");
++  }
++  std::erase_if(order,
++                [](const auto& entry)
++                {
++                  // The order of the skin file
++                  std::vector<std::string> usual;
++                  for (const auto& row : BUILT_IN_ROWS)
++                    if (row.section == entry.first)
++                      usual.emplace_back(row.name);
++                  for (size_t place = 1; usual.size() < entry.second.size(); ++place)
++                    usual.push_back(std::to_string(place));
++                  return entry.second == usual;
++                });
++  m_order = std::move(order);
++}
++
+ void Shelves::ReadCopies(const Pins& pins)
+ {
+   std::set<std::string, std::less<>> keys;
+@@ -1386,6 +1437,8 @@ std::string Shelves::FocusedKey() const
+   if (!shelf)
+   { // The menu: the first row of what is open
+     const auto section = OpenSection();
++    if (const auto top = m_tops.find(section); top != m_tops.end())
++      return top->second;
+     const auto first = std::ranges::find_if(m_shelves, [&section](const auto& row)
+                                             { return row->section == section && row->slot == 1; });
+     if (first == m_shelves.end())
+diff --git a/xbmc/windows/HomeShelves.h b/xbmc/windows/HomeShelves.h
+index faf4de390e6645759dafcf8ac848e18334cb1e79..5774b783a99181c31a328aa3783531e4a7d0f2ae 100644
+--- a/xbmc/windows/HomeShelves.h
++++ b/xbmc/windows/HomeShelves.h
+@@ -8,6 +8,7 @@
+ #include "HomeCatalogue.h"
+ #include "HomeContinue.h"
+ #include "HomeMenu.h"
++#include "HomeRows.h"
+ #include "HomeSources.h"
+ 
+ #include <atomic>
+@@ -192,6 +193,10 @@ public:
+   bool NeedsPlaces() const { return m_needsPlaces; }
+   //! \brief The skin file was loaded, or was good as it was.
+   void Loaded() { m_needsPlaces = false; }
++  //! \brief The order that the rows must have now, for the skin file that is being loaded.
++  const Order& TakeOrder() { return m_loadedOrder = m_order; }
++  //! \brief The skin file was loaded with the rows in another order.
++  bool NeedsOrder() const { return m_order != m_loadedOrder; }
+   //! \brief The lists are going away. What they show stays, for the next ones.
+   void Unload();
+   void Leave(int nextWindow);
+@@ -262,6 +267,7 @@ private:
+ 
+   void Clear();
+   void RefreshMenu(const MenuSelection& before, int profile);
++  void SetOrder(Order order);
+   void ReadCopies(const Pins& pins);
+   void TakeCopies();
+   void TakeAnswer(Shelf& shelf);
+@@ -287,6 +293,9 @@ private:
+   std::vector<std::unique_ptr<Shelf>> m_shelves;
+   std::map<std::string, size_t, std::less<>> m_places; //!< by section, that the skin file has
+   bool m_needsPlaces{false};
++  Order m_order;
++  Order m_loadedOrder;
++  std::map<std::string, std::string, std::less<>> m_tops; //!< the first row of some sections, see NameOf()
+   std::set<std::string, std::less<>> m_properties;
+   std::shared_ptr<Copies> m_copies;
+   std::string m_keys; //!< whose copies were looked for
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index cac851cb7d590321b8b5faf9d83f390b7d5227a6..ee2cd4be1714548016984b05278e5d292fd711d8 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -102,6 +102,20 @@ int ShapesSetting(ADDON::CSkinInfo& skin, int profile)
+   return skin.TranslateString("hades.home.shapes." + std::to_string(profile));
+ }
+ 
++// The setting of the skin that takes the entry of a section out of the main menu, or nothing
++const char* NoEntry(Where where)
++{
++  return where == Where::MOVIES    ? "HomeMenuNoMovieButton"
++         : where == Where::TVSHOWS ? "HomeMenuNoTVShowButton"
++         : where == Where::VIDEOS  ? "HomeMenuNoVideosButton"
++                                   : nullptr;
++}
++
++int SectionsSetting(ADDON::CSkinInfo& skin, int profile)
++{
++  return skin.TranslateString("hades.home.rows." + std::to_string(profile));
++}
++
+ int OrderSetting(ADDON::CSkinInfo& skin, int profile)
+ {
+   return skin.TranslateString("hades.home.order." + std::to_string(profile));
+@@ -558,7 +572,8 @@ std::optional<Config> ReadConfig(int profile)
+   // Without folders there is no file to look for.
+   return Config{*pins, pins->Count() ? ReadNotes() : Notes{},
+                 skin->GetString(FirstSetting(*skin, profile)),
+-                skin->GetString(ShapesSetting(*skin, profile))};
++                skin->GetString(ShapesSetting(*skin, profile)),
++                skin->GetString(SectionsSetting(*skin, profile))};
+ }
+ 
+ bool WriteConfig(int profile, const Config& before, Config after)
+@@ -566,7 +581,7 @@ bool WriteConfig(int profile, const Config& before, Config after)
+   const auto current = ReadConfig(profile);
+   if (!current || current->pins.Save() != before.pins.Save() ||
+       current->notes.Save() != before.notes.Save() || current->first != before.first ||
+-      current->shapes != before.shapes)
++      current->shapes != before.shapes || current->sections != before.sections)
+     return false; // The settings changed while a dialog was open.
+ 
+   after.notes.Keep([&after](const std::string& url)
+@@ -587,6 +602,11 @@ bool WriteConfig(int profile, const Config& before, Config after)
+     auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+     skin->SetString(FirstSetting(*skin, profile), after.first);
+   }
++  if (after.sections != before.sections)
++  {
++    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++    skin->SetString(SectionsSetting(*skin, profile), after.sections);
++  }
+   auto shapes = Shapes::Read(after.shapes);
+   shapes.Keep([&after](const std::string& key) { return after.pins.Find(key) < after.pins.Count(); });
+   if (const auto text = shapes.Save(); text != before.shapes)
+@@ -609,17 +629,68 @@ std::string NameOf(const Config& config, const Placed& placed)
+   return placed.library.empty() ? config.pins[placed.pin].key : placed.library;
+ }
+ 
+-FirstRows ReadFirstRows(const Config& config)
++std::vector<std::string> KeysOf(const Config& config, Where where)
+ {
+   std::vector<std::string> keys;
+   for (size_t i = 0; i < config.pins.Count(); ++i)
+-    if (config.pins[i].where == Where::ROW)
++    if (config.pins[i].where == where)
+       keys.push_back(config.pins[i].key);
+-  return FirstRows::Read(config.first, keys);
++  return keys;
++}
++
++FirstRows ReadFirstRows(const Config& config)
++{
++  return FirstRows::Read(config.first, KeysOf(config, Where::ROW));
++}
++
++std::string SectionOf(Where where)
++{
++  return where == Where::MOVIES    ? "movies"
++         : where == Where::TVSHOWS ? "tvshows"
++         : where == Where::VIDEOS  ? "videos"
++                                   : "";
++}
++
++bool HasSectionRows(int profile)
++{
++  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++  return !skin->GetString(SectionsSetting(*skin, profile)).empty();
++}
++
++SectionRows ReadSectionRows(const Config& config, Where where)
++{
++  return SectionRows::Read(config.sections, SectionOf(where), KeysOf(config, where));
++}
++
++std::string SettingOf(const BuiltInRow& row)
++{
++  return row.section == SectionOf(Where::VIDEOS)
++             ? std::string{}
++             : "home_no_" + std::string(row.section) + "_" + std::string(row.name) + "_widget";
++}
++
++Shown IsShown(const BuiltInRow& row)
++{
++  const auto where = row.section == SectionOf(Where::MOVIES)    ? Where::MOVIES
++                     : row.section == SectionOf(Where::TVSHOWS) ? Where::TVSHOWS
++                                                                : Where::VIDEOS;
++  auto* gui = CServiceBroker::GetGUI();
++  const auto skin = gui->GetSkinInfo();
++  if (skin->GetBool(skin->TranslateBool(NoEntry(where))))
++    return Shown::NOTHING;
++  auto& library = gui->GetInfoManager().GetInfoProviders().GetLibraryInfoProvider();
++  if (where != Where::VIDEOS &&
++      !library.GetLibraryBool(where == Where::MOVIES ? LIBRARY_HAS_MOVIES : LIBRARY_HAS_TVSHOWS))
++    return Shown::NOTHING;
++  const auto setting = SettingOf(row);
++  return !setting.empty() && skin->GetBool(skin->TranslateBool(setting)) ? Shown::TAKEN_AWAY
++                                                                         : Shown::YES;
+ }
+ 
+ std::string LibraryRowName(std::string_view id)
+ {
++  if (const auto* row = FindBuiltInRow(id))
++    return Text(row->label);
+   if (id.starts_with(GENRE_ROW))
+     return PlainText(CURL::Decode(std::string(id.substr(GENRE_ROW.size()))));
+   const auto* row = FindLibraryRow(id);
+@@ -890,20 +961,17 @@ std::vector<Placed> Arrange(const Config& config)
+         placed.section = "own" + std::to_string(at + 1);
+     }
+     else if (placed.source)
+-      placed.section = pin.where == Where::MOVIES    ? "movies"
+-                       : pin.where == Where::TVSHOWS ? "tvshows"
+-                       : pin.where == Where::VIDEOS  ? "videos"
+-                                                     : "";
++      placed.section = SectionOf(pin.where);
+     all.push_back(std::move(placed));
+   }
+ 
+-  const auto order = [](const Placed& placed)
++  const auto place = [](Where where)
+   {
+     constexpr std::string_view PLACES = "rmtvoq"; // with the first page of Home as one
+-    const char where = placed.where == Where::SHORTCUT ? 'r' : static_cast<char>(placed.where);
+-    return std::pair(PLACES.find(where), placed.section);
++    return PLACES.find(where == Where::SHORTCUT ? 'r' : static_cast<char>(where));
+   };
+-  std::ranges::stable_sort(all, {}, order);
++  std::ranges::stable_sort(all, {}, [&place](const Placed& placed)
++                           { return std::pair(place(placed.where), placed.section); });
+   if (!ClassicHome())
+   {
+     // The first page has its own order, with rows that are of no add-on among them.
+@@ -930,6 +998,30 @@ std::vector<Placed> Arrange(const Config& config)
+     all.insert(all.begin(),
+                std::make_move_iterator(first.begin()), std::make_move_iterator(first.end()));
+   }
++  // The sections have rows by themselves, and an order with those of the user among them.
++  for (const auto where : {Where::MOVIES, Where::TVSHOWS, Where::VIDEOS})
++  {
++    const auto start = std::ranges::find_if(all, [&place, where](const Placed& placed)
++                                            { return place(placed.where) >= place(where); });
++    const auto end = std::find_if(start, all.end(),
++                                  [where](const Placed& placed) { return placed.where != where; });
++    std::vector<Placed> mine(std::make_move_iterator(start), std::make_move_iterator(end));
++    const auto rows = ReadSectionRows(config, where);
++    std::vector<Placed> ordered;
++    for (size_t i = 0; i < rows.Count(); ++i)
++    {
++      if (rows.IsBuiltIn(rows[i]))
++      {
++        const auto id = SectionOf(where) + "." + rows[i];
++        ordered.push_back({config.pins.Count(), where, {}, 0, LibraryRowName(id), {}, {}, {}, id});
++        continue;
++      }
++      ordered.push_back(std::move(*std::ranges::find_if(
++          mine, [&](const Placed& placed) { return config.pins[placed.pin].key == rows[i]; })));
++    }
++    all.insert(all.erase(start, end), std::make_move_iterator(ordered.begin()),
++               std::make_move_iterator(ordered.end()));
++  }
+   std::map<std::string, size_t> counts;
+   for (auto& placed : all)
+     if (!placed.section.empty() && (placed.slot = ++counts[placed.section]) >
+@@ -993,10 +1085,7 @@ std::string PlaceName(Where where, const std::string& addon)
+ 
+ void ShowSection(Where where)
+ {
+-  const char* hidden = where == Where::MOVIES    ? "HomeMenuNoMovieButton"
+-                       : where == Where::TVSHOWS ? "HomeMenuNoTVShowButton"
+-                       : where == Where::VIDEOS  ? "HomeMenuNoVideosButton"
+-                                                 : nullptr;
++  const char* hidden = NoEntry(where);
+   if (!hidden)
+     return;
+   auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+@@ -1671,7 +1760,7 @@ void CGUIWindowHome::FrameMove()
+     RefreshFolders();
+   m_shelves.Update();
+   const bool reflow = ReflowHome();
+-  if (m_shelves.NeedsPlaces() || reflow)
++  if (m_shelves.NeedsPlaces() || m_shelves.NeedsOrder() || reflow)
+   {
+     // Rebuild once for a changed display or for rows that need more places.
+     // Use the same stable source and item keys as a return from playback.
+diff --git a/xbmc/windows/HomeSources.h b/xbmc/windows/HomeSources.h
+index 9a7ca9e2477217bffdbadabba7697a5e388239e6..1231b48dff23aaa7df70630fdc292f1e6d96fe76 100644
+--- a/xbmc/windows/HomeSources.h
++++ b/xbmc/windows/HomeSources.h
+@@ -59,6 +59,7 @@ struct Config
+   Notes notes;
+   std::string first; //!< the rows of its first page and their order, see FirstRows
+   std::string shapes; //!< the shape of the pictures of some rows, see Shapes
++  std::string sections; //!< the order of the rows of the sections, see SectionRows
+ };
+ 
+ //! \brief Whether the first page of Home is the one of before 3.1, that shows one folder of an
+@@ -105,12 +106,32 @@ struct Placed
+   std::string addon;
+   std::optional<Source> source; //!< none while its add-on is not there, and then it has no slot
+   std::string away; //!< the id of the add-on that is not there
+-  std::string library; //!< the name of a row that is of no add-on, see LIBRARY_ROWS
++  std::string library; //!< the name of a row that is of no add-on, see LIBRARY_ROWS and BUILT_IN_ROWS
++
++  //! \brief Whether it is one that a section has by itself. It is in no section here: the skin has it.
++  bool IsBuiltIn() const { return where != Where::ROW && !library.empty(); }
+ };
+ //! \brief What names it among the others: its key, or that name.
+ std::string NameOf(const Config& config, const Placed& placed);
+ //! \brief The rows of the first page of Home, in their order.
+ FirstRows ReadFirstRows(const Config& config);
++//! \brief Where the rows of a section go, and what it is called in the skin. Empty for the others.
++std::string SectionOf(Where where);
++//! \brief The rows of a section, in their order, and the keys of those of the user.
++SectionRows ReadSectionRows(const Config& config, Where where);
++std::vector<std::string> KeysOf(const Config& config, Where where);
++//! \brief Whether the user changed the order of a section.
++bool HasSectionRows(int profile);
++//! \brief Whether Home has such a row now, and where it does not, whether it is for the user's will.
++enum class Shown
++{
++  YES,
++  TAKEN_AWAY,
++  NOTHING //!< the library has none of that, or the section is not in the main menu
++};
++Shown IsShown(const BuiltInRow& row);
++//! \brief The setting of the skin that takes it away. Empty for one that is always there.
++std::string SettingOf(const BuiltInRow& row);
+ //! \brief The name for the user of a row that is of no add-on.
+ std::string LibraryRowName(std::string_view id);
+ //! \brief What such a row lists, or nothing where it is made of something else.

@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:22:01 +0000
+Subject: [PATCH] Dolby Vision: a calmer step-down where the graphics almost
+ keep up
+
+The fidelity went back up after a single window of frames that fitted, on
+an estimate that one change of level had left behind. Near the limit a film
+went up and down time after time: a 3D one on a Radeon 890M did so for the
+seconds in which the clock was higher (zombie10k, AVS Forum). A second of
+something else at the wrong moment could do the opposite, and leave a film
+at the lower level until its end.
+
+It goes up now after five windows that fit, and more as the wait between
+two tries grows. How two levels compare is measured a second time, once,
+so that what was seen in a bad moment is not believed for good. That it
+was measured twice is kept with the levels for the next session. In two
+hours of film on a load that almost fits, the simulated ups go from 8 to
+1, and after a hiccup of some seconds no film of 24 stays low, where 3 to
+5 did.
+
+Where Dolby Vision is rebuilt as HDR10 or SDR, and for HDR10 and HLG, the
+waits also begin again with the next video, as in native output.
+---
+ xbmc/windowing/gbm/DVConvertStep.h            |  11 +-
+ xbmc/windowing/gbm/DVGuiStep.h                |  33 +++--
+ xbmc/windowing/gbm/DVStepDown.h               | 136 ++++++++++++++----
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  26 ++--
+ 4 files changed, 160 insertions(+), 46 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/DVConvertStep.h b/xbmc/windowing/gbm/DVConvertStep.h
+index 8f783c5f055f11c3ae9e1e6a8f511148c4679a04..ca54177e2d1da2b0809e46ce2af027222b634a3e 100644
+--- a/xbmc/windowing/gbm/DVConvertStep.h
++++ b/xbmc/windowing/gbm/DVConvertStep.h
+@@ -89,7 +89,7 @@ public:
+   //! Whether pictures are measured: neither a level set nor the faithful picture always (own: Frame::own)
+   bool Measuring(bool own = false) const { return m_forced >= 0 ? own : m_automatic; }
+ 
+-  //! A new video, a seek, or the end of the conversion: the first seconds are left out, the flips begin again
++  //! A seek, or pictures that were not measured until now: the first seconds are left out, the flips begin again
+   void Restart()
+   {
+     m_step.Seeked();
+@@ -97,6 +97,15 @@ public:
+     m_lastFlipNs = 0;
+   }
+ 
++  //! Hades (3.1.1): the end of the conversion, or a new video: also the waits before a level goes back up begin
++  //! again (CDVStepDown::Restart()). (They went on from one video to the next, so a film whose scenes had taken
++  //! them to an hour left the ones after it with that hour.)
++  void Ended()
++  {
++    Restart();
++    m_step.Restart();
++  }
++
+   /*!
+    * \brief The level that a new picture of this format is drawn at
+    * \param ladder the levels that change anything for it (dvbridge_render_step_levels())
+diff --git a/xbmc/windowing/gbm/DVGuiStep.h b/xbmc/windowing/gbm/DVGuiStep.h
+index 842644cdd849e355b4ab6375b9e53f8f52e0b564..a1a77c26cd38156d5c60e9362ebbae71e957e0f1 100644
+--- a/xbmc/windowing/gbm/DVGuiStep.h
++++ b/xbmc/windowing/gbm/DVGuiStep.h
+@@ -63,7 +63,8 @@ namespace GBM
+  * windows next to each other) fits with RELEASE_AHEAD or RELEASE_WAITING of the period, and only
+  * RELEASE_WAIT measured frames after the format last went down; where the level it went up to does
+  * not keep up for as long as it had waited, it goes down again, and the wait doubles, until the next
+- * video. Nothing goes up on a guess.
++ * video. (3.1.1) As many windows have to fit as for CDVStepDown, and how two levels compare is
++ * measured a second time, once, as there (CDVStepDown::Return).
+  *
+  * What is found stays from one video to the next (Restart()), not from one session to the next:
+  * the frames without GUI elements of a format that needs a level are drawn at it from the first
+@@ -260,6 +261,7 @@ private:
+     //! [n]: what the level above n in the ladder took for what level n took, in two windows next
+     //! to each other (0: not known)
+     std::array<double, LEVELS> ratio{};
++    std::array<bool, LEVELS> sure{}; //!< [n]: ... and that was measured a second time (as CDVStepDown)
+     int cameFrom = -1; //!< the level of before its last change, until a window at the new one ...
+     double leftMs = 0; //!< ... and what it took (0: its frames were not of the same work)
+     bool alike = false; //!< the frames of its last window were of the same work
+@@ -267,6 +269,7 @@ private:
+     unsigned int skip = SKIP;
+     unsigned int behind = 0; //!< windows in a row that were behind, at its level
+     unsigned int held = 0; //!< Hades: ... of those, the ones that it was held for
++    CDVStepDown::Return back; //!< the windows at its level that kept up
+     //! no level keeps up, at the pace of then: it is at the fastest
+     bool exhausted = false;
+     Pace exhaustedPace = Pace::PENDING;
+@@ -280,6 +283,7 @@ private:
+     {
+       window = Window();
+       behind = 0;
++      back = CDVStepDown::Return();
+     }
+   };
+ 
+@@ -468,12 +472,14 @@ private:
+     step.behind = behind;
+     if (behind)
+     {
++      f.back = CDVStepDown::Return();
+       // what was found when no level kept up may have been of other scenes (as CDVStepDown)
+       if (f.exhausted && f.sinceDown >= f.retryWait)
+       {
+         f.exhausted = false;
+         f.retryWait = std::min(2 * f.retryWait, RELEASE_MAX_WAIT);
+         f.ratio.fill(0);
++        f.sure.fill(false);
+         f.ms.fill(0);
+         f.ms[at] = average;
+       }
+@@ -493,9 +499,11 @@ private:
+       f.held = 0;
+       f.behind = 0;
+       // a level it went up to that does not keep up after all: it waits longer before it goes up
+-      // again
++      // again, and how the level below compares with it is measured a second time now
+       if (f.upToKeep)
+       {
++        if (const int below = CDVStepDown::Below(f.ladder, f.level); below >= 0)
++          f.sure[static_cast<size_t>(below)] = true;
+         f.upToKeep = false;
+         f.releaseWait = std::min(2 * f.releaseWait, RELEASE_MAX_WAIT);
+       }
+@@ -529,21 +537,20 @@ private:
+       f.releaseWait = RELEASE_WAIT;
+     }
+     const int above = Up(f, f.level);
+-    if (above < 0 || f.sinceDown < f.releaseWait)
++    if (above < 0)
+       return step;
+     // up: what the level above would take now, by what it took for what this one took; where that
+     // is not known, once this one leaves that room itself (as CDVStepDown)
+     const double estimate = Now(f)[static_cast<size_t>(above)];
+-    const bool untried = !(estimate > 0);
+-    if ((untried ? average : estimate) <= Release(w.pace) * f.periodMs)
+-    {
+-      step.estimateMs = estimate;
+-      f.exhausted = false;
+-      f.upToKeep = true;
+-      f.sinceUp = 0;
+-      return Change(f, above, untried ? Why::UNTRIED : Why::FITS, step);
+-    }
+-    return step;
++    f.back.Take(average, estimate, Release(w.pace) * f.periodMs, step.budgetMs);
++    const Why why = f.back.Up(f.sinceDown, f.releaseWait, f.sure[at]);
++    if (why == Why::NONE)
++      return step;
++    step.estimateMs = estimate;
++    f.exhausted = false;
++    f.upToKeep = true;
++    f.sinceUp = 0;
++    return Change(f, above, why, step);
+   }
+ 
+   std::array<Format, FORMATS> m_formats{};
+diff --git a/xbmc/windowing/gbm/DVStepDown.h b/xbmc/windowing/gbm/DVStepDown.h
+index b510f8411ae7df5ba5af216af29025749ed815bd..b7d71c369989cf2109b137cea46c16ffce9a7f41 100644
+--- a/xbmc/windowing/gbm/DVStepDown.h
++++ b/xbmc/windowing/gbm/DVStepDown.h
+@@ -96,14 +96,25 @@ namespace GBM
+  * now times what the level above took for what this one took, measured in two windows next to each
+  * other (at a change between them): so the format goes back up when the refresh period is longer
+  * than when it went down, or when the GPU has become faster since (it was held up at the start of
+- * the video). Nothing is tried on a guess or after a while: on a GPU whose frames have not become
+- * faster nothing goes up, and the frames do not stutter now and then for a trial. A format goes up
+- * only RELEASE_WAIT measured frames after it last went down; when the level it went up to does not
+- * keep up after all, it goes down again with that measurement, and the wait doubles. Hades: it
+- * stays doubled until the next video. (It began again at a minute once the level above had kept up
+- * for one window, so in a film whose light and heavy scenes take turns the format went up into
+- * every heavy scene.) A format of less work is a format of its own, at level 0 until it is found
+- * not to keep up.
++ * the video). On a GPU whose frames have not become faster the frames do not stutter now and then
++ * for a trial. A format goes up only RELEASE_WAIT measured frames after it last went down; when the
++ * level it went up to does not keep up after all, it goes down again with that measurement, and the
++ * wait doubles. Hades: it stays doubled until the next video. (It began again at a minute once the
++ * level above had kept up for one window, so in a film whose light and heavy scenes take turns the
++ * format went up into every heavy scene.) A format of less work is a format of its own, at level 0
++ * until it is found not to keep up.
++ *
++ * Hades (3.1.1): one window that fits is not enough to go up (Return). An integrated GPU that is not
++ * pressed changes its clock, and the pictures of some seconds take half of what those around them do:
++ * a Radeon 890M whose 3D video did not fit went up into it again and again (zombie10k, AVSForum). It
++ * takes RELEASE_RUN windows that fit (ten seconds of film), none of the ones between them over the
++ * mark, and twice as many each time that the wait doubles, as the next heavy scene is then expected
++ * that much later. And how two levels compare, which is measured as a format goes down, is not
++ * believed for good from that once: something else may have held the GPU up for just the seconds that
++ * took it down, and the level above would then seem too slow for the rest of the film, and of the
++ * films after it. Where the level in use leaves room to spare itself, the level above is measured a
++ * second time, once, after twice the wait. Where it does not keep up then either, that is what it
++ * takes, and nothing is tried again on a guess, in later sessions of the same build either.
+  *
+  * Hades: the clock of the GPU before the fidelity. Where a higher clock may still make the frames
+  * keep up (GPUPOWER::CClockRaise, amdgpu alone), Measured() is told to hold: a format that would go
+@@ -150,6 +161,9 @@ public:
+     //! Hades (3.0): the level in use, found by another driver or build, fits with room to spare, and
+     //! the level above has not been measured with these: a level up, to measure it
+     UNTRIED,
++    //! Hades (3.1.1): the level in use fits with room to spare, and how the level above compares was
++    //! measured only as the format went down: a level up, to measure it a second time
++    AGAIN,
+     //! the levels that change anything are others: the level found for that ladder (the faithful
+     //! picture where none was)
+     LADDER,
+@@ -206,6 +220,58 @@ public:
+     unsigned int m_count = 0;
+   };
+ 
++  /*!
++   * \brief Hades (3.1.1): the windows of a format that keeps up since it last changed, and whether they
++   *        say that it can go back up (see above)
++   */
++  class Return
++  {
++  public:
++    /*!
++     * \brief A window that kept up
++     * \param level what its level took
++     * \param above what the level above would take now (0: not known)
++     * \param room what a level above may take for the format to go up to it
++     * \param mark what a frame may take for the format to keep up
++     */
++    void Take(double level, double above, double room, double mark)
++    {
++      m_untried = !(above > 0);
++      Count(m_fits, m_untried ? level : above, room, mark);
++      Count(m_spare, level, room, mark);
++    }
++
++    /*!
++     * \brief Why the level above is taken now (FITS, UNTRIED or AGAIN), or NONE
++     * \param sinceDown the measured frames since the format last went down
++     * \param wait those that it has to wait
++     * \param sure the two levels were compared a second time
++     */
++    Why Up(unsigned int sinceDown, unsigned int wait, bool sure) const
++    {
++      const unsigned int run = std::min(RELEASE_RUN * (wait / RELEASE_WAIT), RELEASE_MAX_RUN);
++      if (sinceDown >= wait && m_fits >= run)
++        return m_untried ? Why::UNTRIED : Why::FITS;
++      if (!sure && sinceDown >= 2 * wait && m_spare >= run)
++        return Why::AGAIN;
++      return Why::NONE;
++    }
++
++  private:
++    //! (what is between the two marks says neither that it fits nor that it does not)
++    static void Count(unsigned int& run, double ms, double room, double mark)
++    {
++      if (ms <= room)
++        ++run;
++      else if (ms > mark)
++        run = 0;
++    }
++
++    unsigned int m_fits = 0; //!< windows in which the level above would have fitted
++    unsigned int m_spare = 0; //!< ... in which the level in use left that room itself
++    bool m_untried = false;
++  };
++
+   //! A ladder as the renderer gives it (bit n: level n draws another picture than the level of the
+   //! ladder above it), with the faithful picture in it and no level that does not exist
+   static unsigned int Ladder(unsigned int ladder) { return (ladder | 1u) & ((1u << LEVELS) - 1u); }
+@@ -457,7 +523,9 @@ public:
+    * the last drawn first: "|<format>,<ladder>,<level>,<way>,<ms>,<ms>,<ms>,<ms>" each, what each
+    * level takes in hundredths of a millisecond (0: not known): the level in use as it was last
+    * measured, the others by what they took for what the level next to them in the ladder took,
+-   * where that was measured (so Recall() has those ratios again). Empty when there are none.
++   * where that was measured (so Recall() has those ratios again). Hades (3.1.1): <way> is 1 for
++   * frames drawn directly, and 1 << n more where level n was compared with the one above it a second
++   * time. Empty when there are none.
+    */
+   std::string Known() const
+   {
+@@ -482,8 +550,11 @@ public:
+     {
+       const Format& f = *order[n];
+       const std::array<double, LEVELS> now = Now(f);
+-      std::snprintf(part, sizeof(part), "|%llx,%u,%d,%d,%u,%u,%u,%u",
+-                    static_cast<unsigned long long>(f.id), f.ladder, f.level, f.way ? 1 : 0,
++      unsigned int way = f.way ? 1 : 0;
++      for (int level = 1; level < LEVELS; ++level)
++        way |= f.sure[static_cast<size_t>(level)] ? 1u << level : 0u;
++      std::snprintf(part, sizeof(part), "|%llx,%u,%d,%u,%u,%u,%u,%u",
++                    static_cast<unsigned long long>(f.id), f.ladder, f.level, way,
+                     Hundredths(now[0]), Hundredths(now[1]), Hundredths(now[2]), Hundredths(now[3]));
+       text += part;
+     }
+@@ -517,7 +588,7 @@ public:
+           !Number(text, at, 10, (1u << LEVELS) - 1u, ladder) || (ladder & 1u) == 0 ||
+           !Skip(text, at, ',') || !Number(text, at, 10, LEVELS - 1, level) ||
+           !In(static_cast<unsigned int>(ladder), static_cast<int>(level)) || !Skip(text, at, ',') ||
+-          !Number(text, at, 10, 1, way))
++          !Number(text, at, 10, (1u << LEVELS) - 1u, way) || (way & ~(ladder | 1u)) != 0)
+         return false;
+       for (size_t n = 0; n < LEVELS; ++n)
+       {
+@@ -538,9 +609,12 @@ public:
+       f.ladder = static_cast<unsigned int>(ladder);
+       f.level = static_cast<int>(level);
+       f.wayKnown = true;
+-      f.way = way != 0;
++      f.way = (way & 1u) != 0;
+       for (size_t n = 0; n < LEVELS; ++n)
++      {
+         f.ms[n] = static_cast<double>(ms[n]) / 100.0;
++        f.sure[n] = !elsewhere && n > 0 && ((way >> n) & 1u) != 0;
++      }
+       for (int n = 1; n < LEVELS; ++n)
+       {
+         const int above = Above(f.ladder, n);
+@@ -614,6 +688,12 @@ private:
+   //! each time it goes down again in a video, up to about an hour of film
+   static constexpr unsigned int RELEASE_WAIT = 1440;
+   static constexpr unsigned int RELEASE_MAX_WAIT = 64 * RELEASE_WAIT;
++  //! Hades (3.1.1): the windows that have to fit before a format goes up, for that first wait, and the
++  //! most of them (80 s of film). Chosen with the loads of step_loads_test.cpp: with three the 890M
++  //! above still went up twice in a film, and ten in a row, which zombie10k used, take longer to
++  //! come back near the mark and are no better anywhere else.
++  static constexpr unsigned int RELEASE_RUN = 5;
++  static constexpr unsigned int RELEASE_MAX_RUN = 8 * RELEASE_RUN;
+   //! Hades: the most that a level is taken to take for the next one of the ladder. More than that is
+   //! a scene that changed between the two windows that compared them, and as a format goes up by
+   //! that measurement alone, it would stay down for good. Where it is true, the level above is
+@@ -650,6 +730,9 @@ private:
+     //! [n]: what the level above n in the ladder took for what level n took, in two windows next
+     //! to each other (0: not known)
+     std::array<double, LEVELS> ratio{};
++    //! Hades (3.1.1): [n]: ... and that was measured again after the format had first gone down: the
++    //! level above n was gone back up to, and did not keep up
++    std::array<bool, LEVELS> sure{};
+     int cameFrom = -1; //!< the level of before its last change, until a window at the new one ...
+     double leftMs = 0; //!< ... and what it took (0: its frames were not of the same work)
+     bool alike = false; //!< the frames of its last window were of the same work
+@@ -659,6 +742,7 @@ private:
+     unsigned int skip = CHANGE_SKIP; //!< its next measured frames that are left out
+     unsigned int behind = 0; //!< windows in a row that were behind, at its level
+     unsigned int held = 0; //!< Hades: ... of those, the ones that it was held for
++    Return back; //!< Hades (3.1.1): the windows at its level that kept up
+     //! no level keeps up, at the refresh period and pace of then: it is at the fastest
+     bool exhausted = false;
+     double exhaustedPeriodMs = 0;
+@@ -673,6 +757,7 @@ private:
+     {
+       window = Window();
+       behind = 0;
++      back = Return();
+     }
+ 
+     bool Explored() const
+@@ -876,12 +961,14 @@ private:
+     step.behind = behind;
+     if (behind)
+     {
++      f.back = Return();
+       // Hades: what was found when no level kept up may have been of other scenes
+       if (f.exhausted && f.sinceDown >= f.retryWait)
+       {
+         f.exhausted = false;
+         f.retryWait = std::min(2 * f.retryWait, RELEASE_MAX_WAIT);
+         f.ratio.fill(0);
++        f.sure.fill(false);
+         f.ms.fill(0);
+         f.ms[at] = average;
+       }
+@@ -903,9 +990,11 @@ private:
+       f.held = 0;
+       f.behind = 0;
+       // A level it went up to that does not keep up after all: it waits longer before it goes up
+-      // again
++      // again, and how the level below compares with it is measured a second time now
+       if (f.wentUp)
+       {
++        if (const int below = Below(f.ladder, f.level); below >= 0)
++          f.sure[static_cast<size_t>(below)] = true;
+         f.wentUp = false;
+         f.releaseWait = std::min(2 * f.releaseWait, RELEASE_MAX_WAIT);
+       }
+@@ -933,22 +1022,21 @@ private:
+     if (!known)
+       return step;
+     const int above = Above(f.ladder, f.level);
+-    if (above < 0 || f.sinceDown < f.releaseWait)
++    if (above < 0)
+       return step;
+     // Up: what the level above would take now, by what it took for what this one took. Hades (3.0):
+     // where that was never measured here (the level is another build's: Recall()), it is measured
+     // once this level itself leaves that room; if it does not keep up, the format comes back down
+     // with what the two take here
+     const double estimate = Now(f)[static_cast<size_t>(above)];
+-    const bool untried = !(estimate > 0);
+-    if ((untried ? average : estimate) <= Release(w.pace) * w.periodMs)
+-    {
+-      step.estimateMs = estimate;
+-      f.exhausted = false;
+-      f.wentUp = true;
+-      return Change(f, above, untried ? Why::UNTRIED : Why::FITS, step);
+-    }
+-    return step;
++    f.back.Take(average, estimate, Release(w.pace) * w.periodMs, step.budgetMs);
++    const Why why = f.back.Up(f.sinceDown, f.releaseWait, f.sure[at]);
++    if (why == Why::NONE)
++      return step;
++    step.estimateMs = estimate;
++    f.exhausted = false;
++    f.wentUp = true;
++    return Change(f, above, why, step);
+   }
+ 
+   static unsigned int Hundredths(double ms)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 2ab3a8559b794db8a30e9d6171fc955aa22130da..8f467c88df9de1a5c39f4eb8341be693c7c40ff9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7242,7 +7242,7 @@ void CWinSystemGbmGLESContext::EndDVConversion()
+ {
+   // Hades: the fidelity step-down of the conversion: what was found stays, the windows and the flips begin again
+   // with the next video, and the settings are read again; its timers given back
+-  m_convStep.Restart();
++  m_convStep.Ended();
+   m_convStepRead = false;
+   m_convStepDrawn = {};
+   m_plainStepVideo = 0;
+@@ -16536,6 +16536,13 @@ const char* DVStepWhat(int level, bool ccm)
+   }
+ }
+ 
++// Hades (3.1.1): what is not known of the level above, where the one in use leaves room to spare
++const char* StepNotKnown(CDVStepDown::Why why)
++{
++  return why == CDVStepDown::Why::AGAIN ? "was measured only once, as it went down"
++                                        : "is not known";
++}
++
+ // Hades (3.1.1): what each step-down level gives up of an HDR10 or HLG picture that the bridge
+ // draws (dvbridge_plain::step)
+ const char* PlainStepWhat(int level)
+@@ -18185,11 +18192,12 @@ void CWinSystemGbmGLESContext::DVGuiStepReport(const CDVGuiStep::Step& step, uin
+                 step.from, which, window, known);
+       break;
+     case Why::UNTRIED:
++    case Why::AGAIN:
+       CLog::Log(LOGINFO,
+                 "DVBridge: frames with GUI elements over the picture: level {} leaves room to spare "
+-                "here, and what level {} takes with frames like these is not known: they are drawn "
++                "here, and what level {} takes with frames like these {}: they are drawn "
+                 "at level {} ({}) from now on ({}; {}; {})",
+-                step.from, step.to, step.to, DVStepWhat(step.to, ccm), which, window, known);
++                step.from, step.to, StepNotKnown(step.why), step.to, DVStepWhat(step.to, ccm), which, window, known);
+       break;
+     default:
+       break;
+@@ -18451,10 +18459,11 @@ void CWinSystemGbmGLESContext::ConvStepReport(const CDVStepDown::Step& step, uin
+                 whose, step.to, step.estimateMs, step.periodMs, step.to, what, step.from, which, window, known);
+       break;
+     case Why::UNTRIED:
++    case Why::AGAIN:
+       CLog::Log(LOGINFO,
+-                "DVBridge: {}: level {} leaves room to spare here, and what level {} takes with frames like these is "
+-                "not known: drawn at level {} ({}) from now on ({}; {}; {})",
+-                whose, step.from, step.to, step.to, what, which, window, known);
++                "DVBridge: {}: level {} leaves room to spare here, and what level {} takes with frames like these {}: "
++                "drawn at level {} ({}) from now on ({}; {}; {})",
++                whose, step.from, step.to, StepNotKnown(step.why), step.to, what, which, window, known);
+       break;
+     case Why::LADDER:
+       CLog::Log(LOGINFO,
+@@ -18542,10 +18551,11 @@ void CWinSystemGbmGLESContext::DVStepReport(const CDVStepDown::Step& step,
+                                 step.to, step.estimateMs, step.periodMs, window);
+       break;
+     case Why::UNTRIED:
++    case Why::AGAIN:
+       why =
+           StringUtils::Format("level {} leaves room to spare here, and what level {} takes with "
+-                              "frames like these is not known ({})",
+-                              step.from, step.to, window);
++                              "frames like these {} ({})",
++                              step.from, step.to, StepNotKnown(step.why), window);
+       break;
+     default:
+       why = "the levels that change anything for these frames are others now (another "

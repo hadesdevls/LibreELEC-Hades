@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:31:52 +0000
+Subject: [PATCH] TextureCache: end the cleaning when another profile is loaded
+
+The cleaning of the images that nothing uses looks at the database of a
+profile, and then clears what it found one image at a time. If another
+profile was loaded meanwhile it went on: in the database and the folder
+of the new one, which has images of the same name as both see the same
+films. They were fetched again the next time. It also set the timer of
+the new profile, whose first cleaning came some hours later and not in a
+minute.
+
+Each cleaning now belongs to the use in which it started. It ends after
+the image that it is at, and who loads the profile waits for that one at
+most. The cleaning asked for in the settings ends the same way, as a
+profile can be loaded from a phone while it runs, and so does one that is
+under way when Kodi stops.
+---
+ xbmc/TextureCache.cpp | 44 ++++++++++++++++++++++++++++++++++---------
+ xbmc/TextureCache.h   | 14 ++++++++++++--
+ 2 files changed, 47 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/TextureCache.cpp b/xbmc/TextureCache.cpp
+index 72c34cde71169dafdfede2415902e79addd016f5..774e7c2ed563484442b46103ea469ca7ad821b86 100644
+--- a/xbmc/TextureCache.cpp
++++ b/xbmc/TextureCache.cpp
+@@ -78,7 +78,13 @@ void CTextureCache::Initialize()
+ 
+ void CTextureCache::Deinitialize()
+ {
+-  m_cleanTimer.Stop(true);
++  {
++    // a cleaning under way ends after the image that it is at, and is not waited for: nor does it
++    // set the timer again, nor does the timer start another one that would be taken for a new one
++    std::unique_lock lock(m_cleanSection);
++    m_cleanTimer.Stop(true);
++    ++m_use;
++  }
+   m_cachingQueue.CancelJobs();
+   CancelJobs();
+ 
+@@ -456,12 +462,15 @@ bool CTextureCache::CleanAllUnusedImages()
+     progress->ShowProgressBar(true);
+   }
+ 
++  const unsigned int use = m_use;
++
+   // Shared with the job rather than stack: cancellation can report the queue
+   // idle while the job is still running, so nothing the job writes may live
+   // on this stack.
+   auto success = std::make_shared<std::atomic<bool>>(false);
+   CJobQueue queue;
+-  queue.Submit([this, progress, success]() { *success = CleanAllUnusedImagesJob(progress); });
++  queue.Submit([this, progress, success, use]()
++               { *success = CleanAllUnusedImagesJob(progress, use); });
+ 
+   // Wait for the job itself rather than the dialog, which can close or be
+   // absent while the clean is still running, pumping the GUI so it stays
+@@ -479,7 +488,7 @@ bool CTextureCache::CleanAllUnusedImages()
+   return success->load();
+ }
+ 
+-bool CTextureCache::CleanAllUnusedImagesJob(CGUIDialogProgress* progress)
++bool CTextureCache::CleanAllUnusedImagesJob(CGUIDialogProgress* progress, unsigned int use)
+ {
+   auto cleaner = IMAGE_FILES::CImageCacheCleaner::Create();
+   if (!cleaner)
+@@ -494,7 +503,8 @@ bool CTextureCache::CleanAllUnusedImagesJob(CGUIDialogProgress* progress)
+   unsigned int current = 0;
+   for (const auto& image : result.imagesToClean)
+   {
+-    ClearCachedImage(image);
++    if (!ClearUnusedImage(image, use))
++      return false;
+     if (progress)
+     {
+       if (progress->IsCanceled())
+@@ -522,20 +532,33 @@ void CTextureCache::CleanTimer()
+   }
+ 
+   Submit(
+-      [this]()
++      [this, use = m_use.load()]()
+       {
+         std::chrono::milliseconds next = 1h;
+         if (!m_cleaningInProgress.test_and_set())
+         {
+-          next = ScanOldestCache();
++          next = ScanOldestCache(use);
+           m_cleaningInProgress.clear();
+         }
++        // (the timer is of the next profile once it is loaded)
++        std::unique_lock lock(m_cleanSection);
++        if (use != m_use)
++          return;
+         m_cleanTimer.Stop(true);
+         m_cleanTimer.Start(next);
+       });
+ }
+ 
+-std::chrono::milliseconds CTextureCache::ScanOldestCache()
++bool CTextureCache::ClearUnusedImage(const std::string& image, unsigned int use)
++{
++  std::unique_lock lock(m_cleanSection);
++  if (use != m_use || !CServiceBroker::GetJobManager()->IsRunning())
++    return false;
++  ClearCachedImage(image);
++  return true;
++}
++
++std::chrono::milliseconds CTextureCache::ScanOldestCache(unsigned int use)
+ {
+   auto cleaner = IMAGE_FILES::CImageCacheCleaner::Create();
+   if (!cleaner)
+@@ -549,8 +572,11 @@ std::chrono::milliseconds CTextureCache::ScanOldestCache()
+   const auto usedSince = cleaner->GetUsedImages(result.imagesToClean);
+   for (const auto& image : result.imagesToClean)
+   {
+-    if (std::ranges::find(usedSince, image) == usedSince.cend())
+-      ClearCachedImage(image);
++    if (std::ranges::find(usedSince, image) == usedSince.cend() && !ClearUnusedImage(image, use))
++    {
++      CLog::LogF(LOGDEBUG, "ended: another profile is loaded, or Kodi stops");
++      return std::chrono::hours(1);
++    }
+   }
+ 
+   // update in the next 6 - 48 hours depending on number of items processed
+diff --git a/xbmc/TextureCache.h b/xbmc/TextureCache.h
+index 2456fb1e2d1a9d72b7290768ed958697d4835493..e675ec142b79da782f69066326c7623591cb3ee5 100644
+--- a/xbmc/TextureCache.h
++++ b/xbmc/TextureCache.h
+@@ -280,10 +280,20 @@ private:
+   void OnCachingComplete(bool success, CTextureCacheJob *job);
+ 
+   void CleanTimer();
+-  std::chrono::milliseconds ScanOldestCache();
+-  bool CleanAllUnusedImagesJob(CGUIDialogProgress* progress);
++
++  /*!
++   * \brief Hades: clear an image that nothing uses, while the profile is still the one whose images were looked at
++   * \param use m_use as it was before that
++   * \return false: the cleaning ends here, as another profile is loaded (its image of the same name may be in use, in its
++   * own database and folder) or Kodi stops, and waits for it
++   */
++  bool ClearUnusedImage(const std::string& image, unsigned int use);
++  std::chrono::milliseconds ScanOldestCache(unsigned int use);
++  bool CleanAllUnusedImagesJob(CGUIDialogProgress* progress, unsigned int use);
+ 
+   std::atomic_flag m_cleaningInProgress;
++  CCriticalSection m_cleanSection; //!< held for one image, and for the end of a use
++  std::atomic<unsigned int> m_use{0}; //!< one more each time that it is deinitialized
+   CTimer m_cleanTimer;
+   CCriticalSection m_databaseSection;
+   CTextureDatabase m_database;

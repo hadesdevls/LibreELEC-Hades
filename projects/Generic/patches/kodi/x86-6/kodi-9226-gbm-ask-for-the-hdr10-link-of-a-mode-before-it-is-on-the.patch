@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:48:31 +0000
+Subject: [PATCH] GBM: ask for the HDR10 link of a mode before it is on the
+ output
+
+The first HDR10 or HLG video of each mode that goes over the tunnel in
+4:2:2 at 12 bits changed the mode twice. The driver was asked what the
+ordinary output would send only once the mode was on the output: the video
+started the ordinary way and went over the tunnel 0.4 seconds later, with
+the screen black and the sound opened a second time. One mode was
+remembered, so films at 24, 50 and 60 Hz did it again and again.
+
+The question (a TEST_ONLY commit) now takes the mode that comes with it,
+and the signals of the transport at rest where native output still holds
+the output. The answer is kept for each mode. A driver that does not take
+the question is asked when the mode is there, as before.
+---
+ xbmc/windowing/gbm/HDR10TunnelLink.h          | 87 +++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 58 +++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 15 ++--
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          | 21 ++++-
+ xbmc/windowing/gbm/drm/DRMAtomic.h            |  4 +-
+ 5 files changed, 151 insertions(+), 34 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/HDR10TunnelLink.h
+
+diff --git a/xbmc/windowing/gbm/HDR10TunnelLink.h b/xbmc/windowing/gbm/HDR10TunnelLink.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3e66dae652fa977257ce42ef008ecfdbffea185
+--- /dev/null
++++ b/xbmc/windowing/gbm/HDR10TunnelLink.h
+@@ -0,0 +1,87 @@
++/*
++ *  Copyright (C) 2027 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "HDR10Tunnel.h"
++#include "drm/TransportSpecs.h"
++
++#include <array>
++#include <cstddef>
++#include <optional>
++#include <vector>
++
++namespace KODI::WINDOWING::GBM::HDR10_TUNNEL
++{
++
++/*!
++ * \brief Hades: what the ordinary output sends of HDR10 in each mode, as the driver answered
++ *
++ * The answer decides between the tunnel and the ordinary output, and it is wanted before the first
++ * picture of a video is shown: with the mode of that video selected and not on the output yet, as the
++ * change of mode goes out with that picture in one commit. The question (a TEST_ONLY commit) takes the
++ * mode that comes with it, and the signals of the transport at rest (AT_REST) where native output
++ * still holds the output. It used to wait for the mode: the first video of every mode went out the
++ * ordinary way and over the tunnel a moment later, two changes of mode (issue 98).
++ *
++ * An answer is kept for each mode, so that films at 24, 50 and 60 Hz one after another do not ask again.
++ * What the driver did not answer is kept apart: one asked before the mode was there (settled: false)
++ * is asked once more when it is.
++ */
++template<class Key>
++class CLinkMemory
++{
++public:
++  static constexpr std::size_t MODES = 32;
++
++  //! \param settled the mode is on the output and nothing native holds that
++  //! \return the link, UNKNOWN for a question not answered; nothing: the driver is to be asked now
++  std::optional<Link> Find(const Key& key, bool settled) const
++  {
++    for (const auto& entry : m_entries)
++      if (entry.key == key)
++        return entry.link != Link::UNKNOWN || entry.settled || !settled ? std::optional(entry.link)
++                                                                        : std::nullopt;
++    return std::nullopt;
++  }
++
++  void Remember(const Key& key, Link link, bool settled)
++  {
++    for (auto& entry : m_entries)
++    {
++      if (!(entry.key == key))
++        continue;
++      entry.link = link;
++      entry.settled = settled;
++      return;
++    }
++    if (m_entries.size() >= MODES)
++      m_entries.erase(m_entries.begin());
++    m_entries.push_back({key, link, settled});
++  }
++
++private:
++  struct Entry
++  {
++    Key key;
++    Link link;
++    bool settled;
++  };
++  std::vector<Entry> m_entries;
++};
++
++//! The signals of the transport that are off on the ordinary output (TransportSpecs(), the kernel's
++//! backends), for a question about it while native output has them on
++constexpr std::array AT_REST{OUTPUT_STATE::TRANSPORT::KERNEL_DV,
++                             OUTPUT_STATE::TRANSPORT::KERNEL_LOW_LATENCY,
++                             OUTPUT_STATE::TRANSPORT::KERNEL_HDMI14B,
++                             OUTPUT_STATE::TRANSPORT::KERNEL_UNREAD,
++                             OUTPUT_STATE::TRANSPORT::KERNEL_HDR_TUNNEL,
++                             OUTPUT_STATE::TRANSPORT::KERNEL_AVI_BT2020};
++
++} // namespace KODI::WINDOWING::GBM::HDR10_TUNNEL
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index f033557fc164867bd38061bb76284a83ac15f9e5..5121bcb9033c9a194eb37ad3b7039688fac9810c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -11022,11 +11022,10 @@ bool CWinSystemGbmGLESContext::Hdr10TunnelOwnsOutput() const
+   return m_outputHandover.HeldHdr10Tunnel();
+ }
+ 
+-// Hades: what the ordinary output sends of HDR10 in a mode, asked once for each mode with a
+-// TEST_ONLY commit of
+-// what a video of HDR10 would set (as ProbeHdr10DepthAhead() does for its depth): the answer of the
+-// driver
+-// (DVBRIDGE_LINK_FORMAT) as the link that HDR10Tunnel.h knows, or "not known" (a "no": fail closed)
++// Hades: what the ordinary output sends of HDR10 in a mode, asked once for each mode with a TEST_ONLY
++// commit of what a video of HDR10 would set (as ProbeHdr10DepthAhead() does for its depth), the mode
++// with it where that is still to come: the answer of the driver (DVBRIDGE_LINK_FORMAT) as the link that
++// HDR10Tunnel.h knows, or "not known" (a "no": fail closed)
+ namespace
+ {
+ // Hades: a mode, for what is remembered of the tunnel in it
+@@ -11095,21 +11094,22 @@ int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink(const drmModeModeInfo& mod
+   // (Hades: with the depth that HDR goes out at, as the menus may hold the link at 8 bits (Intel over
+   // HDMI): the driver said RGB at 8 bits for a mode that carries HDR in 10 or 12)
+   const auto maxBpc = HdrMaxBpc();
+-  const auto key = std::pair(HdrDepthKey(mode.clock, mode.hdisplay, mode.vdisplay, mode.htotal,
+-                                         mode.vtotal, mode.flags),
+-                             maxBpc);
+-  std::unique_lock lock(m_hdr10TunnelLock);
+-  if (m_hdr10TunnelLinkKey == key)
+-    return m_hdr10TunnelLink;
+   const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+   auto* connector = drm ? drm->GetConnector() : nullptr;
++  const auto shorter = drm ? drm->ShorterMode() : std::nullopt;
++  const Hdr10TunnelLinkKey key(HdrDepthKey(mode.clock, mode.hdisplay, mode.vdisplay, mode.htotal,
++                                           mode.vtotal, mode.flags),
++                               maxBpc, shorter.has_value());
++  // (Hades 3.1.1: the mode is on the output, and native output does not hold that: asked as things are)
++  const bool held = m_outputHandover.HoldsOutput();
++  const bool settled = drm && drm->SelectedModeOnOutput() && !held;
++  std::unique_lock lock(m_hdr10TunnelLock);
++  if (const auto known = m_hdr10TunnelLinks.Find(key, settled))
++    return static_cast<int>(*known);
+   const char* const guard = "DVBRIDGE_HDR10_DEEP_COLOR";
+-  // (the mode must be the one on the output, and the output must not be one that native output has
+-  // captured: the answer is that of the ordinary configuration. Not asked then: the verdict stays
+-  // "not
+-  // known" and is asked again with the next picture.)
+-  if (!connector || !drm->SelectedModeOnOutput() || m_outputHandover.HoldsOutput() ||
+-      !connector->SupportsProperty(guard) ||
++  // (while native output holds the output, the depth is the transport's: with none of Kodi's to ask
++  // with, the verdict stays "not known" and is asked again with the next picture)
++  if (!connector || (held && !maxBpc) || !connector->SupportsProperty(guard) ||
+       !connector->SupportsProperty(DVBRIDGE::LINK::PROPERTY) ||
+       !connector->SupportsProperty("HDR_OUTPUT_METADATA") ||
+       !connector->SupportsProperty("Colorspace"))
+@@ -11137,7 +11137,7 @@ int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink(const drmModeModeInfo& mod
+                                               ? mode.clock * 1000.0 /
+                                                     (static_cast<double>(mode.htotal) * mode.vtotal)
+                                               : 0.0);
+-  int answer = static_cast<int>(T::Link::UNKNOWN);
++  auto answer = T::Link::UNKNOWN;
+   if (blob.IsValid() && colorspace)
+   {
+     std::vector<std::pair<const char*, uint64_t>> properties{
+@@ -11149,7 +11149,15 @@ int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink(const drmModeModeInfo& mod
+     if (connector->SupportsProperty(DVBRIDGE::LINK::HDR_YCBCR420))
+       if (const auto value = connector->GetPropertyEnumValue(DVBRIDGE::LINK::HDR_YCBCR420, "deep"))
+         properties.emplace_back(DVBRIDGE::LINK::HDR_YCBCR420, *value);
+-    const auto test = drm->TestConnectorProperties(properties);
++    // Hades (3.1.1): ... the ordinary output, also while native output has it, and in the mode that
++    // comes, before the commit that carries it (CLinkMemory): the first video of a mode goes out the
++    // way it stays, in one change of mode
++    if (held)
++      for (const char* const signal : T::AT_REST)
++        if (connector->SupportsProperty(signal))
++          properties.emplace_back(signal, 0);
++    const drmModeModeInfo* const coming = settled ? nullptr : shorter ? &*shorter : &mode;
++    const auto test = drm->TestConnectorProperties(properties, coming);
+     DVBRIDGE::LINK::Format link;
+     if (test != CDRMAtomic::PropertyTest::UNSUPPORTED)
+       if (const auto value = connector->ReadPropertyValue(DVBRIDGE::LINK::PROPERTY);
+@@ -11160,20 +11168,20 @@ int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink(const drmModeModeInfo& mod
+         test == CDRMAtomic::PropertyTest::REFUSED ? drm->ReadRefused() : std::vector<std::string>{};
+     const bool shallow = DVBRIDGE::REFUSED::Has(refused, DVBRIDGE::REFUSED::HDR10_DEPTH);
+     if (link.Known() && (test == CDRMAtomic::PropertyTest::ACCEPTED || shallow))
+-      answer = static_cast<int>(T::LinkOf(link.format, link.bpc));
++      answer = T::LinkOf(link.format, link.bpc);
+     CLog::Log(
+         LOGINFO,
+         "HDR over the tunnel: HDR10 in {} would go out as {}{}, as the driver answers a TEST_ONLY "
+-        "commit of it",
++        "commit of it{}",
+         where,
+         link.Known()
+             ? DVBRIDGE::LINK::DisplayName(link.format) + " at " + std::to_string(link.bpc) + " bits"
+             : std::string("a format that the driver does not say"),
+-        answer == static_cast<int>(T::Link::UNKNOWN) ? " (not known to the rule: no tunnel)" : "");
++        answer == T::Link::UNKNOWN ? " (not known to the rule: no tunnel)" : "",
++        settled ? "" : " before it is on the output");
+   }
+-  m_hdr10TunnelLinkKey = key;
+-  m_hdr10TunnelLink = answer;
+-  return answer;
++  m_hdr10TunnelLinks.Remember(key, answer, settled);
++  return static_cast<int>(answer);
+ }
+ 
+ bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 42f7141050d8057c72c0eedf7bfc8ff298b4d17b..8497757cc788edfe1342abc78b856d79b221cc36 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -12,6 +12,7 @@
+ #include "FlipStallRecovery.h"
+ #include "GuiRest.h" // (Hades)
+ #include "HDR10TunnelGuard.h"
++#include "HDR10TunnelLink.h"
+ #include "HotplugRelink.h"
+ #include "SecondScreenPlan.h" // (Hades)
+ #include "StereoRowInterleave.h" // (Hades)
+@@ -36,6 +37,7 @@
+ #include <optional>
+ #include <set>
+ #include <string>
++#include <tuple>
+ #include <utility>
+ #include <vector>
+ #ifdef HAVE_DVBRIDGE
+@@ -2168,8 +2170,7 @@ private:
+   COutputHandover m_outputHandover;
+   std::atomic<bool> m_dvRendererNative{false};
+   //! Hades: HDR over the tunnel (Hdr10TunnelWanted()): what the ordinary output sends in a mode,
+-  //! asked
+-  //! once (TEST_ONLY) for each mode, and the verdict told last
++  //! asked once (TEST_ONLY) for each mode, and the verdict told last
+   std::mutex m_hdr10TunnelLock;
+   //! Hades: the guard of the tunnel (HDR10TunnelGuard.h): what its frames cost, the modes where
+   //! they did not keep
+@@ -2186,11 +2187,11 @@ private:
+   bool m_hdr10TunnelSlowTold = false;
+   bool m_hdr10TunnelNoTimerTold = false;
+   void Hdr10TunnelGuardFrame(double gpuMs, bool missed);
+-  //! ... what the ordinary output sends of HDR10, and what it was asked for: the display, the mode, the
+-  //! settings that change the answer, and "max bpc"
+-  std::optional<std::pair<KODI::WINDOWING::WholeMultipleDepthKey, std::optional<uint64_t>>>
+-      m_hdr10TunnelLinkKey;
+-  int m_hdr10TunnelLink = 0;
++  //! ... what the ordinary output sends of HDR10, for each mode, with what it was asked for: the display,
++  //! the mode, the settings that change the answer, "max bpc", and the lines of the mode made shorter
++  using Hdr10TunnelLinkKey =
++      std::tuple<KODI::WINDOWING::WholeMultipleDepthKey, std::optional<uint64_t>, bool>;
++  KODI::WINDOWING::GBM::HDR10_TUNNEL::CLinkMemory<Hdr10TunnelLinkKey> m_hdr10TunnelLinks;
+   uint64_t m_hdr10TunnelToldKey = 0;
+   int m_hdr10TunnelToldWhy = -1;
+   int Hdr10TunnelOrdinaryLink(const drmModeModeInfo& mode);
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index e841b51df83705a0f1520f75c9f8e9cd2b99a667..37a27ad82418be41356127c9a87897a2fff3242f 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -95,7 +95,7 @@ CDRMAtomic::PropertyTest CDRMAtomic::TestConnectorProperty(const char* name, uin
+ }
+ 
+ CDRMAtomic::PropertyTest CDRMAtomic::TestConnectorProperties(
+-    const std::vector<std::pair<const char*, uint64_t>>& properties)
++    const std::vector<std::pair<const char*, uint64_t>>& properties, const drmModeModeInfo* mode)
+ {
+   if (!m_connector || properties.empty())
+     return PropertyTest::UNSUPPORTED;
+@@ -105,6 +105,25 @@ CDRMAtomic::PropertyTest CDRMAtomic::TestConnectorProperties(
+     if (!m_connector->SupportsProperty(name) || !request.AddProperty(m_connector, name, value))
+       return PropertyTest::UNSUPPORTED;
+   }
++  // (the blob of the mode lives until the driver has answered)
++  CDRMPropertyBlob modeBlob;
++  if (mode)
++  {
++    modeBlob = CDRMPropertyBlob(m_fd, mode, sizeof(*mode));
++    if (!m_crtc || !modeBlob.IsValid() ||
++        !request.AddProperty(m_connector, "CRTC_ID", m_crtc->GetCrtcId()) ||
++        !request.AddProperty(m_crtc, "MODE_ID", modeBlob.Get()) ||
++        !request.AddProperty(m_crtc, "ACTIVE", 1))
++      return PropertyTest::UNSUPPORTED;
++    // The picture that is there, over all of the mode, as the commit of the mode places its own: a
++    // plane that went past a smaller mode, or did not fill a larger one, could be refused for that
++    CDRMPlane* const plane = m_gui_plane ? m_gui_plane : m_video_plane;
++    if (plane && plane->GetPropertyValue("FB_ID").value_or(0) != 0 &&
++        (!request.AddProperty(plane, "CRTC_X", 0) || !request.AddProperty(plane, "CRTC_Y", 0) ||
++         !request.AddProperty(plane, "CRTC_W", mode->hdisplay) ||
++         !request.AddProperty(plane, "CRTC_H", mode->vdisplay)))
++      return PropertyTest::UNSUPPORTED;
++  }
+   return Ask(request.Get(), DRM_MODE_ATOMIC_ALLOW_MODESET) == 0
+              ? PropertyTest::ACCEPTED
+              : PropertyTest::REFUSED;
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index b177b8fa1d14e583ad6b41dd204eec72d2bed7dc..45fa2e4209eb23c1af066f8b0e33501c2a08b821 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -226,8 +226,10 @@ public:
+    */
+   PropertyTest TestConnectorProperty(const char* name, uint64_t value);
+   //! Hades: the same, for several properties of the connector in one TEST_ONLY commit
++  //! \param mode with this mode on the output, its picture over all of it, and not the one that is there
+   PropertyTest TestConnectorProperties(
+-      const std::vector<std::pair<const char*, uint64_t>>& properties);
++      const std::vector<std::pair<const char*, uint64_t>>& properties,
++      const drmModeModeInfo* mode = nullptr);
+   //! Hades: values of a connector that go back as Kodi ends (OutputGivenBack.h), in one request of
+   //! its own and with it done when this returns. \return 0, or the errno of the driver
+   int GiveBack(CDRMConnector& connector, const std::map<std::string, uint64_t, std::less<>>& values);

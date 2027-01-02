@@ -1,0 +1,1019 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:51:36 +0000
+Subject: [PATCH] Read only the tracks that are played where the others cost
+
+Kodi asks the demuxer of a file to leave out the tracks that are not
+played, but the one of FFmpeg did not listen, and gave them all. In an
+MP4 whose tracks lie apart each sample of a track is a move to another
+place of the file and back: a film with five languages and 30 subtitle
+tracks took 1,137 moves and up to five times its own size from the
+server, began after 7 s and stood still for 5 s after a seek.
+
+CDVDDemuxFFmpeg::EnableStream() now sets the discard of the stream.
+UnusedTracks.h says where that is worth it, from the index of the file:
+in MP4 and MOV, for a track whose samples lie more than 1 MiB from what
+is read anyway; in an AVI file that is not interleaved; and in HLS and
+DASH always, as each track is a download of its own. Where the tracks lie
+together, and in Matroska and transport streams, all is read as before.
+A file on a disk is treated as one on the network: a disk moves as well.
+What belongs to a track that is played goes on being read with it: the
+enhancement layer of Dolby Vision, the tracks that share its packets, and
+the chapters. The seeks go by the picture, never by a track left out.
+
+A sound file beside the video is read only while something of it is
+played, and goes on from where the video is when it is chosen again.
+
+The memory that makes a change of subtitles instant knows which tracks
+were read and since when: for one that was not, the lines are read again
+from the file, which takes about 10 ms. Forced pictures are shown while
+the subtitles are hidden, so their track goes on being read.
+
+Measured with the demuxer and the cache on a simulated network, before
+and now: the film above, 13 MB/s, starts in 7.0 and 2.8 s, seeks in 5 to
+6 and 3.1 s, and stopped once or twice and no longer. Another sound takes
+0.24 s and 1 ms. An interleaved film reads the same.
+---
+ .../VideoPlayer/DVDDemuxers/CMakeLists.txt    |   3 +-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  44 ++-
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |  11 +
+ .../DVDDemuxers/DemuxMultiSource.cpp          |  62 +++-
+ .../DVDDemuxers/DemuxMultiSource.h            |  12 +
+ .../VideoPlayer/DVDDemuxers/DemuxReadOrder.h  |  28 ++
+ .../VideoPlayer/DVDDemuxers/UnusedTracks.h    | 269 ++++++++++++++++++
+ .../InputStreamMultiSource.cpp                |   5 +-
+ .../DVDInputStreams/InputStreamMultiStreams.h |   4 +
+ xbmc/cores/VideoPlayer/SubtitleSeekMemory.h   |  70 ++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  83 ++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   7 +
+ 12 files changed, 566 insertions(+), 32 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/UnusedTracks.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+index 5d72837656d02c384e06f2b2b45a4fa25b5d706c..247034270b3f9276545c9968f60a05114854cc2f 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+@@ -47,7 +47,8 @@ set(HEADERS BlurayAnalysis.h
+             Mpeg2SoftTelecine.h
+             DVDDemuxUtils.h
+             DVDDemuxVobsub.h
+-            DVDFactoryDemuxer.h)
++            DVDFactoryDemuxer.h
++            UnusedTracks.h)
+ 
+ if(TARGET ${APP_NAME_LC}::Bluray)
+   list(APPEND HEADERS DVDDemuxBluray3D.h)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 600ee3d14e963f24a7127c2a7afe1528a1b02b80..2b4189f13465b7876271b003182940eeffa95fde 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -987,6 +987,8 @@ void CDVDDemuxFFmpeg::Dispose()
+   m_pkt.result = -1;
+   av_packet_unref(&m_pkt.pkt);
+   ClearPrefetched();
++  m_discard = AVDISCARD_NONE;
++  m_unusedTracks.Reset(nullptr, m_discard);
+   m_discSoftTelecineGeneration = 0xFFFFFFFFu;
+   m_discStream = {};
+ #ifdef HAVE_DVBRIDGE
+@@ -1106,7 +1108,7 @@ void CDVDDemuxFFmpeg::SetSpeed(int iSpeed)
+   else if (m_speed < DVD_PLAYSPEED_PAUSE)
+     discard = AVDISCARD_NONKEY;
+ 
+-
++  m_discard = discard;
+   for(unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+   {
+     if (m_pFormatContext->streams[i])
+@@ -1117,6 +1119,32 @@ void CDVDDemuxFFmpeg::SetSpeed(int iSpeed)
+   }
+ }
+ 
++bool CDVDDemuxFFmpeg::EnableStream(int iStreamId, bool enable)
++{
++  std::unique_lock lock(m_critSection);
++  if (!m_pFormatContext || !GetStream(iStreamId))
++    return false;
++
++  bool done = true;
++  const bool wasOff = m_unusedTracks.IsOff(iStreamId);
++  if (enable)
++    m_unusedTracks.Play(m_pFormatContext, iStreamId, m_discard);
++  else
++    done = m_unusedTracks.LetGo(m_pFormatContext, iStreamId);
++
++#ifdef HAVE_DVBRIDGE
++  // the enhancement layer of Dolby Vision in a track of its own is read with its base, and only
++  // with it
++  if (iStreamId == m_dvBaseIndex && m_dvEnhancementIndex >= 0)
++    m_pFormatContext->streams[m_dvEnhancementIndex]->discard =
++        m_unusedTracks.IsOff(iStreamId) ? AVDISCARD_ALL : m_discard;
++#endif
++  if (wasOff != m_unusedTracks.IsOff(iStreamId))
++    CLog::LogF(LOGDEBUG, "stream {} {} ({} not read)", iStreamId,
++               wasOff ? "is read again" : "is not played: it is not read", m_unusedTracks.Off());
++  return done;
++}
++
+ AVDictionary* CDVDDemuxFFmpeg::GetFFMpegOptionsFromInput()
+ {
+   const std::shared_ptr<CDVDInputStreamFFmpeg> input =
+@@ -2843,14 +2871,18 @@ void CDVDDemuxFFmpeg::PrefetchForFieldCadence(CDemuxStreamVideo& video,
+ 
+ int CDVDDemuxFFmpeg::ReadFrame(AVPacket* packet)
+ {
+-  // Hades: the packets that were read ahead (PrefetchForSoftTelecine()) come first, as read
+-  if (!m_prefetched.empty())
++  // Hades: the packets that were read ahead (PrefetchForSoftTelecine()) come first, as read; not
++  // those of a track that is not read any more
++  while (!m_prefetched.empty())
+   {
+     AVPacket* ahead = m_prefetched.front();
+     m_prefetched.pop_front();
+-    av_packet_move_ref(packet, ahead);
++    const bool unused = m_unusedTracks.IsOff(ahead->stream_index);
++    if (!unused)
++      av_packet_move_ref(packet, ahead);
+     av_packet_free(&ahead);
+-    return 0;
++    if (!unused)
++      return 0;
+   }
+ 
+ #ifdef HAVE_DVBRIDGE
+@@ -4369,6 +4401,8 @@ void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
+       stream->changes = it->second + 1;
+   };
+ 
++  // (Hades: AddStream() leaves out a track that is not read; the player says again what it plays)
++  m_unusedTracks.Reset(m_pFormatContext, m_discard);
+   DisposeStreams();
+ 
+   // add the ffmpeg streams to our own stream map
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 03184cbe661c411ac411c8fb7d5165cdd97bf2cf..9adbd244b2438e2a034b4beb2ead02a832fbc45c 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -15,6 +15,7 @@
+ #include "DVLayerMerge.h"
+ #endif
+ #include "MatroskaEditions.h"
++#include "UnusedTracks.h"
+ #include "cores/VideoPlayer/TimelineScan.h"
+ #include "cores/VideoPlayer/MultiviewChoice.h"
+ #include "cores/VideoPlayer/PlayFromPicture.h"
+@@ -173,6 +174,12 @@ public:
+   //! File chapters may end before the next mark. Input stream chapters have their own timeline.
+   std::optional<std::chrono::milliseconds> GetFileChapterEnd(int chapterIdx) const;
+   std::string GetStreamCodecName(int iStreamId) override;
++  using CDVDDemux::EnableStream;
++  using CDVDDemux::OpenStream;
++  //! Hades: a track that is not played is not read, where reading it costs something
++  //! (UnusedTracks.h)
++  bool EnableStream(int iStreamId, bool enable) override;
++  void OpenStream(int iStreamId) override { EnableStream(iStreamId, true); }
+ 
+   bool IsStreaming() const override;
+   bool ReportsKeyFrames() const override { return true; }
+@@ -385,6 +392,10 @@ protected:
+   //! Hades: packets read ahead at Open() to tell soft telecine in the MPEG-2 video of a file
+   //! (PrefetchForSoftTelecine()); ReadFrame() gives them first, as if they had not been read
+   std::deque<AVPacket*> m_prefetched;
++  //! Hades: the tracks that are let go (EnableStream()), and what is left out of the others:
++  //! nothing, or what the speed of playback does not show (SetSpeed())
++  KODI::UNUSEDTRACKS::CTracks m_unusedTracks;
++  AVDiscard m_discard{AVDISCARD_NONE};
+   void PrefetchForSoftTelecine();
+   //! Hades: a HEVC stream whose VUI has frame_field_info_present_flag is progressive where the
+   //! picture timing of its first access units says so (PROGRESSIVE_VIDEO::CPictureTimingProof),
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
+index 60464edd4ea3882ee455fb8a30f1d3c3db4f5117..124b1beb28d2c0c342007b76f3b3396cb216547d 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
+@@ -16,6 +16,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <utility>
+ 
+ CDemuxMultiSource::CDemuxMultiSource() = default;
+ 
+@@ -33,6 +34,8 @@ void CDemuxMultiSource::Abort()
+ void CDemuxMultiSource::Dispose()
+ {
+   m_readOrder.Clear();
++  m_notPlayed.clear();
++  m_comeBack.clear();
+ 
+   m_demuxerMap.clear();
+   m_DemuxerToInputStreamMap.clear();
+@@ -46,7 +49,27 @@ bool CDemuxMultiSource::EnableStream(int64_t demuxerId, int id, bool enable)
+   if (iter != m_demuxerMap.end())
+   {
+     DemuxPtr demuxer = iter->second;
+-    return demuxer->EnableStream(demuxerId, id, enable);
++    const bool done = demuxer->EnableStream(demuxerId, id, enable);
++
++    // Hades: an audio file beside the video is read only while something of it is played
++    const bool wasUnused = IsUnused(demuxer);
++    if (enable)
++      m_notPlayed.erase({demuxerId, id});
++    else
++      m_notPlayed.insert({demuxerId, id});
++    const bool unused = IsUnused(demuxer);
++    if (unused && !wasUnused)
++    {
++      m_readOrder.Remove(demuxer);
++      std::erase(m_comeBack, demuxer);
++      m_pInput->m_unusedInputs.insert(m_DemuxerToInputStreamMap[demuxer]);
++    }
++    else if (!unused && wasUnused)
++    {
++      m_comeBack.push_back(demuxer);
++      m_pInput->m_unusedInputs.erase(m_DemuxerToInputStreamMap[demuxer]);
++    }
++    return done || (unused && !enable);
+   }
+   return false;
+ }
+@@ -62,6 +85,36 @@ DemuxPtr CDemuxMultiSource::VideoDemuxer() const
+   return {};
+ }
+ 
++bool CDemuxMultiSource::IsUnused(const DemuxPtr& demuxer) const
++{
++  if (demuxer == VideoDemuxer())
++    return false;
++  const std::vector<CDemuxStream*> streams = demuxer->GetStreams();
++  const int64_t id = demuxer->GetDemuxerId();
++  return !streams.empty() &&
++         std::ranges::all_of(streams, [&](const CDemuxStream* stream)
++                             { return m_notPlayed.contains({id, stream->uniqueId}); });
++}
++
++void CDemuxMultiSource::TakeBackUsed()
++{
++  // (a seek that came first has moved them already)
++  const std::vector<DemuxPtr> back = std::exchange(m_comeBack, {});
++  const double now = m_readOrder.TimeOf(VideoDemuxer());
++  for (const DemuxPtr& demuxer : back)
++  {
++    if (m_readOrder.Has(demuxer))
++      continue;
++    double start = DVD_NOPTS_VALUE;
++    // (one that can't be sought in goes on from where it was left)
++    if (now != DVD_NOPTS_VALUE &&
++        !demuxer->SeekTime(static_cast<double>(std::max<int64_t>(DVD_TIME_TO_MSEC(now), 0)), true,
++                           &start))
++      start = DVD_NOPTS_VALUE;
++    m_readOrder.Add(demuxer, start);
++  }
++}
++
+ void CDemuxMultiSource::Flush()
+ {
+   for (auto& iter : m_demuxerMap)
+@@ -172,6 +225,9 @@ bool CDemuxMultiSource::Reset()
+ 
+ DemuxPacket* CDemuxMultiSource::Read()
+ {
++  if (!m_comeBack.empty())
++    TakeBackUsed();
++
+   // Hades: the demuxer furthest behind, and the next one where it has no packet (DemuxReadOrder.h)
+   return m_readOrder.Read([](const DemuxPtr& demuxer) { return demuxer->Read(); },
+                           [this](const DemuxPtr& demuxer)
+@@ -220,11 +276,13 @@ bool CDemuxMultiSource::SeekTime(double time, bool backwards, double* startpts)
+     *startpts = start;
+ 
+   m_readOrder.Clear();
++  m_comeBack.clear();
+   if (sought)
+     m_readOrder.Add(video, start);
+   for (const auto& [id, demuxer] : m_demuxerMap)
+   {
+-    if (demuxer == video)
++    // (a file nothing of which is played stays where it is: TakeBackUsed())
++    if (demuxer == video || IsUnused(demuxer))
+       continue;
+     start = DVD_NOPTS_VALUE;
+     if (demuxer->SeekTime(time, backwards, &start))
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
+index 10b02b7df5a29a0e9dcd695daa745dd57ff8c7f8..fc36eb644c800105c94d9e0a8b60eab840176c63 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
+@@ -12,7 +12,9 @@
+ #include "DVDInputStreams/InputStreamMultiSource.h"
+ #include "DemuxReadOrder.h"
+ 
++#include <cstdint>
+ #include <map>
++#include <set>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -31,6 +33,7 @@ public:
+   // implementation of CDVDDemux
+   void Abort() override;
+   bool EnableStream(int64_t demuxerId, int id, bool enable) override;
++  void OpenStream(int64_t demuxerId, int id) override { EnableStream(demuxerId, id, true); }
+   void Flush() override;
+   int GetNrOfStreams() const override;
+   CDemuxStream* GetStream(int64_t demuxerId, int iStreamId) const override;
+@@ -50,10 +53,19 @@ private:
+   void SetMissingStreamDetails(const DemuxPtr& demuxer);
+   //! Hades: the demuxer of the video, whose input is the first one
+   DemuxPtr VideoDemuxer() const;
++  //! Hades: whether nothing of a demuxer is played, as EnableStream() was told; never so of the
++  //! video's
++  bool IsUnused(const DemuxPtr& demuxer) const;
++  //! Hades: a file something of which is played again goes on from where the video is
++  void TakeBackUsed();
+ 
+   std::shared_ptr<InputStreamMultiStreams> m_pInput = NULL;
+   std::map<DemuxPtr, InputStreamPtr> m_DemuxerToInputStreamMap;
+   // Hades: the order in which the demuxers are read (DemuxReadOrder.h)
+   KODI::VIDEOPLAYER::CDemuxReadOrder<DemuxPtr> m_readOrder;
+   std::map<int64_t, DemuxPtr> m_demuxerMap;
++  //! Hades: the streams that are not played, by their demuxer and their id
++  std::set<std::pair<int64_t, int>> m_notPlayed;
++  //! Hades: the files that are played again and have not been sought to the time of the video yet
++  std::vector<DemuxPtr> m_comeBack;
+ };
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h
+index fb730ced19980d98a525f0dae3c85abc694c0d6e..8562a3c210ff2b90d3feb94da3885f69ffe95b6c 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h
+@@ -57,6 +57,34 @@ public:
+     m_entries.push_back({demuxer, at, at, ++m_turns, 0});
+   }
+ 
++  //! A demuxer that is not read for now: nobody plays anything of it
++  void Remove(const Demuxer& demuxer)
++  {
++    std::erase_if(m_entries, [&](const SEntry& entry) { return entry.demuxer == demuxer; });
++  }
++
++  bool Has(const Demuxer& demuxer) const
++  {
++    for (const SEntry& entry : m_entries)
++    {
++      if (entry.demuxer == demuxer)
++        return true;
++    }
++    return false;
++  }
++
++  //! The time of the last packet a demuxer gave, or that it was added with; DVD_NOPTS_VALUE: not
++  //! known
++  double TimeOf(const Demuxer& demuxer) const
++  {
++    for (const SEntry& entry : m_entries)
++    {
++      if (entry.demuxer == demuxer && entry.last != NOT_KNOWN)
++        return entry.last;
++    }
++    return DVD_NOPTS_VALUE;
++  }
++
+   /*!
+    * \brief Read the demuxers in this order until one gives a packet, each at most once
+    * \param read reads a demuxer: its packet (dts, pts and iSize, as DemuxPacket), or nullptr
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/UnusedTracks.h b/xbmc/cores/VideoPlayer/DVDDemuxers/UnusedTracks.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..26d66659914a6b6716d57a802c5fa0987d4d68a4
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/UnusedTracks.h
+@@ -0,0 +1,269 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++extern "C" {
++#include <libavformat/avformat.h>
++#include <libavutil/opt.h>
++}
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <optional>
++#include <set>
++
++/*!
++ * \brief Hades: the tracks of a file that nobody plays are not read
++ * (CDVDDemuxFFmpeg::EnableStream())
++ *
++ * FFmpeg gives the packets of every track, so a film with thirty subtitle tracks and eight dubs was
++ * read whole for the three that play. Where the tracks lie together in the file that costs nothing:
++ * what is between two pictures is read anyway. Where they do not, each track that nobody wants is a
++ * move to another place of the file and back, for each of its samples: on a network, a cache that
++ * holds forty places by turns and reads the same bytes again and again (#51), and on a disk that
++ * turns, a head that never stays.
++ *
++ * So a track is let go (AVDISCARD_ALL: libavformat neither reads nor moves for it) where it costs
++ * something:
++ *  - in HLS and DASH, always: each rendition is a list of its own, downloaded whole beside the
++ *    others;
++ *  - in MP4 and MOV, where the samples of the track lie apart from those of the tracks that play:
++ *    FFmpeg's demuxer takes, of the samples within a second of each other, the one that comes first
++ *    in the file, so that a track costs a move where its sample of a moment is outside what the
++ *    others read in the second before and the second after;
++ *  - in AVI, where FFmpeg's demuxer found it not to be interleaved and reads each track where it is
++ *    (ffmpeg-9999-02).
++ * Anywhere else (Matroska, transport streams, a well interleaved MP4) the track goes on being read,
++ * as always, and a change of subtitles takes what was read already (CSubtitleTrackMemory).
++ *
++ * A track let go keeps its place: the demuxers of MP4 and AVI go past its samples in step with the
++ * others without reading them, those of HLS and DASH look for the segment of the moment, and every
++ * seek moves all of them. Chosen, it goes on from the moment of the others.
++ */
++namespace KODI::UNUSEDTRACKS
++{
++//! nearer than this to what is read, a sample costs no move worth the name: the buffers of FFmpeg
++//! and of the cache read through it
++inline constexpr int64_t APART = 1 << 20;
++//! of each track, so many samples are looked at, all along the file
++inline constexpr int SAMPLES = 64;
++//! the demuxer of MP4 takes the samples within this time of each other in the order of the file
++inline constexpr double TURN_SECONDS = 1.0;
++
++enum class Cost
++{
++  NONE, //!< the track lies with those that play
++  MOVES, //!< reading it takes moves that the others do not need
++  UNKNOWN, //!< the index says nothing of it (a fragmented file, before the fragment that has it)
++};
++
++inline bool IsFormat(const AVFormatContext* context, const char* name)
++{
++  const char* names = context && context->iformat ? context->iformat->name : nullptr;
++  if (!names)
++    return false;
++  const size_t length = std::strlen(name);
++  for (const char* at = names; (at = std::strstr(at, name)); at += length)
++  {
++    if ((at == names || at[-1] == ',') && (at[length] == '\0' || at[length] == ','))
++      return true;
++  }
++  return false;
++}
++
++//! How far a byte of the file is from what a track that plays has to read around a moment; nothing
++//! where that track has nothing then
++inline std::optional<int64_t> Distance(AVStream* playing, int64_t position, double seconds)
++{
++  const int count = avformat_index_get_entries_count(playing);
++  const double base = av_q2d(playing->time_base);
++  if (count <= 0 || base <= 0.0)
++    return {};
++
++  const auto time = [&](int i)
++  { return static_cast<double>(avformat_index_get_entry(playing, i)->timestamp) * base; };
++  // the first sample that does not come before a time
++  const auto from = [&](double least)
++  {
++    int low = 0;
++    int high = count;
++    while (low < high)
++    {
++      const int middle = low + (high - low) / 2;
++      if (time(middle) < least)
++        low = middle + 1;
++      else
++        high = middle;
++    }
++    return low;
++  };
++  const int begin = from(seconds - TURN_SECONDS);
++  const int end = from(seconds + TURN_SECONDS);
++  if (begin >= end)
++    return {};
++  int64_t first = std::numeric_limits<int64_t>::max();
++  int64_t last = -1;
++  // (sound has up to 1200 samples a second)
++  const int step = std::max(1, (end - begin) / 32);
++  for (int i = begin; i < end; i = i + step < end || i == end - 1 ? i + step : end - 1)
++  {
++    const AVIndexEntry* entry = avformat_index_get_entry(playing, i);
++    first = std::min(first, entry->pos);
++    last = std::max(last, entry->pos + entry->size);
++  }
++  return position < first ? first - position : std::max<int64_t>(0, position - last);
++}
++
++//! What reading a track of an MP4 costs beside those that play, by the index of the file
++inline Cost CostInIndex(const AVFormatContext* context, int track, const std::set<int>& playing)
++{
++  AVStream* stream = context->streams[track];
++  const int count = avformat_index_get_entries_count(stream);
++  const int looks = std::min(count, SAMPLES);
++  int compared = 0;
++  int apart = 0;
++  for (int i = 0; i < looks; ++i)
++  {
++    const int at =
++        looks > 1 ? static_cast<int>(static_cast<int64_t>(i) * (count - 1) / (looks - 1)) : 0;
++    const AVIndexEntry* entry = avformat_index_get_entry(stream, at);
++    const double seconds = static_cast<double>(entry->timestamp) * av_q2d(stream->time_base);
++    int64_t nearest = std::numeric_limits<int64_t>::max();
++    for (const int other : playing)
++    {
++      if (other != track)
++        nearest = std::min(
++            nearest, Distance(context->streams[other], entry->pos, seconds).value_or(nearest));
++    }
++    if (nearest == std::numeric_limits<int64_t>::max())
++      continue;
++    ++compared;
++    apart += nearest >= APART;
++  }
++  if (compared == 0)
++    return Cost::UNKNOWN;
++  // (a track written in one piece is near the others for a while, somewhere)
++  return apart * 4 >= compared ? Cost::MOVES : Cost::NONE;
++}
++
++/*!
++ * \brief Which tracks of a file are let go: what the player asked for, and what became of it
++ */
++class CTracks
++{
++public:
++  //! All the tracks are read again, at the level given (the streams of the file are made again)
++  void Reset(AVFormatContext* context, AVDiscard level)
++  {
++    for (const int track : m_off)
++    {
++      if (context && track < static_cast<int>(context->nb_streams))
++        context->streams[track]->discard = level;
++    }
++    m_off.clear();
++    m_playing.clear();
++  }
++
++  //! A track is played: it is read, from the moment of the others
++  void Play(AVFormatContext* context, int track, AVDiscard level)
++  {
++    if (!Valid(context, track))
++      return;
++    m_playing.insert(track);
++    if (m_off.erase(track) > 0)
++      context->streams[track]->discard = level;
++  }
++
++  /*!
++   * \brief A track is not played (any more)
++   * \return whether it is let go; false where it goes on being read, as it costs nothing
++   */
++  bool LetGo(AVFormatContext* context, int track)
++  {
++    if (!Valid(context, track))
++      return false;
++    m_playing.erase(track);
++    if (m_off.count(track) > 0)
++      return true;
++    if (context->streams[track]->discard >= AVDISCARD_ALL || !OthersAreRead(context, track) ||
++        !CostsSomething(context, track))
++      return false;
++    m_off.insert(track);
++    context->streams[track]->discard = AVDISCARD_ALL;
++    return true;
++  }
++
++  bool IsOff(int track) const { return m_off.count(track) > 0; }
++  size_t Off() const { return m_off.size(); }
++
++private:
++  static bool Valid(const AVFormatContext* context, int track)
++  {
++    return context && track >= 0 && track < static_cast<int>(context->nb_streams);
++  }
++
++  //! (with no track left, a read would go through the whole file without giving anything)
++  static bool OthersAreRead(const AVFormatContext* context, int track)
++  {
++    for (int i = 0; i < static_cast<int>(context->nb_streams); ++i)
++    {
++      const AVStream* stream = context->streams[i];
++      if (i != track && stream->discard < AVDISCARD_ALL &&
++          (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
++           stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO))
++        return true;
++    }
++    return false;
++  }
++
++  bool CostsSomething(AVFormatContext* context, int track) const
++  {
++    if (IsFormat(context, "hls") || IsFormat(context, "dash"))
++      return true;
++    if (IsFormat(context, "avi"))
++    {
++      int64_t apart = 0;
++      return av_opt_get_int(context, "non_interleaved", AV_OPT_SEARCH_CHILDREN, &apart) >= 0 &&
++             apart > 0;
++    }
++    if (!IsFormat(context, "mov"))
++      return false;
++
++    std::set<int> playing = m_playing;
++    playing.erase(track);
++    // (nobody said what plays: a picture is taken from the video, or a song played)
++    if (playing.empty())
++    {
++      for (const AVMediaType type : {AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO})
++      {
++        for (int i = 0; i < static_cast<int>(context->nb_streams) && playing.empty(); ++i)
++        {
++          const AVStream* stream = context->streams[i];
++          if (i != track && stream->codecpar->codec_type == type && stream->discard < AVDISCARD_ALL)
++            playing.insert(i);
++        }
++      }
++    }
++    Cost cost = CostInIndex(context, track, playing);
++    // what the index does not say of this track, it says of its neighbors: a file is written in one
++    // way
++    for (int i = 0; cost == Cost::UNKNOWN && i < static_cast<int>(context->nb_streams); ++i)
++    {
++      if (i != track && CostInIndex(context, i, {*playing.begin()}) == Cost::MOVES)
++        cost = Cost::MOVES;
++    }
++    return cost == Cost::MOVES;
++  }
++
++  std::set<int> m_playing;
++  std::set<int> m_off;
++};
++} // namespace KODI::UNUSEDTRACKS
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamMultiSource.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamMultiSource.cpp
+index 8a19304c3fa66b1e00a19a837327bb1c17d15d99..2af914e44d3b8328abfefc2dc4e595686f04c6f7 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamMultiSource.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamMultiSource.cpp
+@@ -37,6 +37,7 @@ void CInputStreamMultiSource::Abort()
+ void CInputStreamMultiSource::Close()
+ {
+   m_InputStreams.clear();
++  m_unusedInputs.clear();
+   CDVDInputStream::Close();
+ }
+ 
+@@ -73,7 +74,7 @@ bool CInputStreamMultiSource::IsEOF()
+ 
+   for (const auto& iter : m_InputStreams)
+   {
+-    if (!(iter->IsEOF()))
++    if (!m_unusedInputs.contains(iter) && !iter->IsEOF())
+       return false;
+   }
+ 
+@@ -90,6 +91,8 @@ CDVDInputStream::ENextStream CInputStreamMultiSource::NextStream()
+   CDVDInputStream::ENextStream next;
+   for (const auto& iter : m_InputStreams)
+   {
++    if (m_unusedInputs.contains(iter))
++      continue;
+     next = iter->NextStream();
+     if (next != NEXTSTREAM_NONE)
+       return next;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamMultiStreams.h b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamMultiStreams.h
+index 6ee1bdb54ee21bc2db6380a84cc972c195e6d0ec..f88bb4d03f016560ebfbe9dcab4be8694a7e6ed8 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamMultiStreams.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamMultiStreams.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDInputStream.h"
+ 
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -28,4 +29,7 @@ public:
+ 
+ protected:
+   std::vector<InputStreamPtr> m_InputStreams;    // input streams for current playing file
++  //! Hades: those nothing of which is played: they are not read, so their end is not waited for
++  //! (CDemuxMultiSource::EnableStream())
++  std::set<InputStreamPtr> m_unusedInputs;
+ };
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSeekMemory.h b/xbmc/cores/VideoPlayer/SubtitleSeekMemory.h
+index c19bc6d07d11e2317653815a294c9d52f26f333f..2afa871e88f7615f9b769345040f9c2ad1ac85b4 100644
+--- a/xbmc/cores/VideoPlayer/SubtitleSeekMemory.h
++++ b/xbmc/cores/VideoPlayer/SubtitleSeekMemory.h
+@@ -232,6 +232,9 @@ private:
+  *  - a text stream: its lines that end after now, if the memory began at least TEXT_LEAD before
+  *    now (a line that began earlier and is still on screen would be missing).
+  * Every packet of the stream after those, up to the last one read, follows in order.
++ *
++ * A stream that the demuxer does not read while it is not played (UnusedTracks.h) is not in the
++ * memory: SetRead() says so, and when it is read again the memory of it begins there.
+  */
+ class CSubtitleTrackMemory
+ {
+@@ -286,13 +289,58 @@ public:
+     m_streams.clear();
+     m_bytes = 0;
+     m_since = DVD_NOPTS_VALUE;
++    // (what is read goes on being read, and is all known from there on)
++    std::erase_if(m_readFrom, [](const auto& entry) { return entry.second.read; });
++  }
++
++  //! Another demuxer: it reads all its streams from where it begins
++  void ResetAll()
++  {
++    Reset();
++    m_readFrom.clear();
++  }
++
++  //! The demuxer made its streams again: it reads all of them from here on
++  void AllRead()
++  {
++    for (auto& [stream, entry] : m_readFrom)
++    {
++      if (!entry.read)
++        entry = {true, DVD_NOPTS_VALUE};
++    }
++  }
++
++  //! The demuxer stops reading a stream, or reads it again from the next packet on
++  void SetRead(int64_t demuxerId, int streamId, bool read)
++  {
++    const std::pair<int64_t, int> key{demuxerId, streamId};
++    const auto at = m_readFrom.find(key);
++    if (read)
++    {
++      if (at != m_readFrom.end() && !at->second.read)
++        at->second = {true, DVD_NOPTS_VALUE};
++      return;
++    }
++    m_readFrom[key] = {false, DVD_NOPTS_VALUE};
++    if (const auto it = m_streams.find(key); it != m_streams.end())
++    {
++      m_bytes -= it->second.bytes;
++      m_streams.erase(it);
++    }
+   }
+ 
+   //! A packet of any stream was read: the memory begins at the first one after Reset()
+   void NoteRead(double dts)
+   {
+-    if (m_since == DVD_NOPTS_VALUE && dts != DVD_NOPTS_VALUE)
++    if (dts == DVD_NOPTS_VALUE)
++      return;
++    if (m_since == DVD_NOPTS_VALUE)
+       m_since = dts;
++    for (auto& [stream, entry] : m_readFrom)
++    {
++      if (entry.read && entry.since == DVD_NOPTS_VALUE)
++        entry.since = dts;
++    }
+   }
+ 
+   /*!
+@@ -315,6 +363,9 @@ public:
+     if (start == DVD_NOPTS_VALUE || !data || size == 0 ||
+         size + PACKET_OVERHEAD > MAX_BYTES_PER_STREAM)
+       return false;
++    if (const auto at = m_readFrom.find({demuxerId, streamId});
++        at != m_readFrom.end() && !at->second.read)
++      return false;
+ 
+     Stream& s = m_streams[{demuxerId, streamId}];
+     s.kind = kind;
+@@ -386,6 +437,15 @@ public:
+     const Stream* s = it != m_streams.end() ? &it->second : nullptr;
+     // (DVD_NOPTS_VALUE is a large positive number: compared only when it is not that)
+     double covered = m_since;
++    if (const auto at = m_readFrom.find({demuxerId, streamId}); at != m_readFrom.end())
++    {
++      if (!at->second.read || at->second.since == DVD_NOPTS_VALUE)
++      {
++        why = "it was not being read, as nobody played it";
++        return false;
++      }
++      covered = std::max(covered, at->second.since);
++    }
+     if (s && s->evictedUntil != DVD_NOPTS_VALUE)
+       covered = std::max(covered, s->evictedUntil);
+ 
+@@ -483,7 +543,15 @@ private:
+       EvictFront(s);
+   }
+ 
++  //! of a stream that was not read for a while: whether it is now, and since which packet
++  struct ReadFrom
++  {
++    bool read{false};
++    double since{DVD_NOPTS_VALUE};
++  };
++
+   std::map<std::pair<int64_t, int>, Stream> m_streams;
++  std::map<std::pair<int64_t, int>, ReadFrom> m_readFrom;
+   size_t m_bytes{0};
+   size_t m_peakBytes{0};
+   double m_since{DVD_NOPTS_VALUE};
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index a79780cfede289398c4b3db1fb8da1918a0c65eb..520e58c3bca4fda1fcaf30a9bd6df8bf08196ad5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1560,7 +1560,7 @@ bool CVideoPlayer::OpenDemuxStream()
+ {
+   CloseDemuxer();
+   // Hades: (CSubtitleTrackMemory) a new demuxer reads from its start
+-  m_subtitleTracks.Reset();
++  m_subtitleTracks.ResetAll();
+ 
+   CLog::Log(LOGINFO, "Creating Demuxer");
+   m_bdjStillWait = false;
+@@ -2006,7 +2006,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+   {
+     // SetEnableStream only if not visible, when visible OpenStream already implied that stream is enabled
+     if (valid && !visible)
+-      SetEnableStream(m_CurrentSubtitle, false);
++      LeaveHiddenSubtitle();
+ 
+     SetSubtitleVisibleInternal(visible);
+   }
+@@ -2051,21 +2051,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+     CloseStream(m_CurrentAudioID3, false);
+ 
+   // disable demux streams
+-  if (NETWORK::IsRemote(m_item) && m_pDemuxer)
+-  {
+-    for (auto &stream : m_SelectionStreams.m_Streams)
+-    {
+-      if (STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_DEMUX)
+-      {
+-        if (stream.id != m_CurrentVideo.id && stream.id != m_CurrentAudio.id &&
+-            stream.id != m_CurrentSubtitle.id && stream.id != m_CurrentTeletext.id &&
+-            stream.id != m_CurrentRadioRDS.id && stream.id != m_CurrentAudioID3.id)
+-        {
+-          m_pDemuxer->EnableStream(stream.demuxerId, stream.id, false);
+-        }
+-      }
+-    }
+-  }
++  StopReadingUnusedStreams();
+ 
+   if (noBlurayMenu)
+   {
+@@ -2075,6 +2061,39 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
+   }
+ }
+ 
++bool CVideoPlayer::PlaysFileStreams() const
++{
++  return m_pInputStream && (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_FILE) ||
++                            m_pInputStream->IsStreamType(DVDSTREAM_TYPE_MULTIFILES) ||
++                            m_pInputStream->IsStreamType(DVDSTREAM_TYPE_FFMPEG));
++}
++
++void CVideoPlayer::StopReadingUnusedStreams()
++{
++  // (Kodi asked it of what comes from a network only. A disk moves for each track that lies apart
++  // from the others too, and where the tracks lie together nothing changes: UnusedTracks.h)
++  if (!m_pDemuxer || (!PlaysFileStreams() && !NETWORK::IsRemote(m_item)))
++    return;
++
++  for (const CDemuxStream* stream : m_pDemuxer->GetStreams())
++  {
++    bool played = false;
++    for (const CCurrentStream* current :
++         {&m_CurrentVideo, &m_CurrentAudio, &m_CurrentSubtitle, &m_CurrentTeletext,
++          &m_CurrentRadioRDS, &m_CurrentAudioID3})
++      played = played || (STREAM_SOURCE_MASK(current->source) == STREAM_SOURCE_DEMUX &&
++                          current->demuxerId == stream->demuxerId &&
++                          current->id == stream->uniqueId);
++    // (what is no video, sound nor subtitles was never asked of an add-on's demuxer)
++    if (played || (!PlaysFileStreams() &&
++                   !m_SelectionStreams.Contains(stream->type, STREAM_SOURCE_DEMUX,
++                                                stream->demuxerId, stream->uniqueId)))
++      continue;
++    if (m_pDemuxer->EnableStream(stream->demuxerId, stream->uniqueId, false))
++      m_subtitleTracks.SetRead(stream->demuxerId, stream->uniqueId, false);
++  }
++}
++
+ void CVideoPlayer::ReadSubtitleFileWhileFull(const std::function<bool()>& queuesFull)
+ {
+   // as long as the queues stay full and no message waits (a seek, a stop, another stream)
+@@ -2167,6 +2186,7 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
+       m_SelectionStreams.Update(m_pInputStream, m_pDemuxer.get());
+       m_pDemuxer->GetPrograms(m_programs);
+       UpdateContent();
++      m_subtitleTracks.AllRead(); // (Hades: a demuxer that makes its streams again reads all)
+       OpenDefaultStreams(false);
+ 
+       // OpenDefaultStreams() returns early while DVD/BD navigation controls stream
+@@ -2196,6 +2216,9 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
+         m_SelectionStreams.Clear(StreamType::NONE, STREAM_SOURCE_DEMUX);
+         m_SelectionStreams.Update(m_pInputStream, m_pDemuxer.get());
+         UpdateContent();
++        // Hades: a stream that appears later is not played until somebody chooses it
++        if (PlaysFileStreams())
++          StopReadingUnusedStreams();
+       }
+     }
+     return true;
+@@ -5416,7 +5439,7 @@ void CVideoPlayer::OnExit()
+               "CVideoPlayer: the subtitle packets kept for a switch of stream took at most {} KiB "
+               "(of {} KiB allowed)",
+               m_subtitleTracks.PeakBytes() / 1024, CSubtitleTrackMemory::MAX_BYTES / 1024);
+-  m_subtitleTracks.Reset();
++  m_subtitleTracks.ResetAll();
+   m_subtitleTracks.ResetPeak();
+ 
+   // set event to inform openfile something went wrong in case openfile is still waiting for this event
+@@ -6184,7 +6207,7 @@ void CVideoPlayer::HandleMessages()
+ 
+       // SetEnableStream only if not visible, when visible OpenStream already implied that stream is enabled
+       if (!isVisible)
+-        SetEnableStream(m_CurrentSubtitle, false);
++        LeaveHiddenSubtitle();
+ 
+       // Hades: (for now, the program of a disc does not know, nor what is kept of where it was)
+       if (forNow)
+@@ -7229,10 +7252,25 @@ void CVideoPlayer::SetEnableStream(CCurrentStream& current, bool isEnabled)
+     // Only a demuxer that really supports it stops delivering a disabled stream. Others
+     // (e.g. ffmpeg) ignore the request and keep delivering, so there is nothing to reopen later.
+     if (m_pDemuxer->EnableStream(current.demuxerId, current.id, isEnabled))
++    {
+       current.demuxDisabled = !isEnabled;
++      m_subtitleTracks.SetRead(current.demuxerId, current.id, isEnabled);
++    }
+   }
+ }
+ 
++void CVideoPlayer::LeaveHiddenSubtitle()
++{
++  // Hades: the pictures marked as forced are shown also while the subtitles are hidden: their
++  // stream goes on being read (ReadForcedInAudioLanguage()). And so does the one chosen where
++  // showing it again would take a seek of the whole playback (RereadSubtitleData() is for a file)
++  if (m_pInputStream && (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_FILE)
++                             ? StreamUtils::IsCodecSupportForcedOverlay(m_CurrentSubtitle.hint.codec)
++                             : PlaysFileStreams()))
++    return;
++  SetEnableStream(m_CurrentSubtitle, false);
++}
++
+ void CVideoPlayer::SetSubtitleVisibleInternal(bool bVisible)
+ {
+   m_subtitlesForNow = false; // (Hades: it is decided)
+@@ -7554,6 +7592,7 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+       return false;
+ 
+     m_pDemuxer->OpenStream(demuxerId, iStream);
++    m_subtitleTracks.SetRead(demuxerId, iStream, true); // (Hades: it is read from here on)
+ 
+     stream = m_pDemuxer->GetStream(demuxerId, iStream);
+     if (!stream || stream->disabled)
+@@ -8455,7 +8494,7 @@ void CVideoPlayer::AdaptForcedSubtitles()
+     }
+     // SetEnableStream only if not visible, when visible OpenStream already implied that stream is enabled
+     if (!isVisible)
+-      SetEnableStream(m_CurrentSubtitle, false);
++      LeaveHiddenSubtitle();
+ 
+     SetSubtitleVisibleInternal(isVisible);
+   }
+@@ -8509,12 +8548,12 @@ bool CVideoPlayer::ReadForcedInAudioLanguage(const SelectionStream& chosen)
+   }
+ 
+   // (on a Blu-ray, the disc is told, so that its choice is this one); hidden, it is left in the
+-  // demuxer as Kodi leaves a hidden stream (SetEnableStream())
++  // demuxer as a hidden stream is (LeaveHiddenSubtitle())
+   if (!read.IsCurrent(m_CurrentSubtitle))
+   {
+     TellDiscStreamChoice(StreamType::SUBTITLE, read.demuxerId, read.id, read.source, false);
+     ReopenSubtitleStream(read);
+-    SetEnableStream(m_CurrentSubtitle, false);
++    LeaveHiddenSubtitle();
+   }
+   else
+     UpdateContentState();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index ec75fdf3d10600595675fec37b9da973bde958f5..83352e1af635c0311b7592bd6bccbd21387dcf72 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -552,6 +552,13 @@ protected:
+    * \param isEnabled Set to true to enable the stream, otherwise false
+    */
+   void SetEnableStream(CCurrentStream& current, bool isEnabled);
++  //! Hades: the subtitle stream chosen, once it is hidden: not read, unless hiding it is not the
++  //! end of it
++  void LeaveHiddenSubtitle();
++  //! Hades: the streams of a file, or of a playlist that FFmpeg reads
++  bool PlaysFileStreams() const;
++  //! Hades: the streams that nobody plays are not read, where the demuxer can do without them
++  void StopReadingUnusedStreams();
+ 
+   void SetSubtitleVisibleInternal(bool bVisible);
+   //! \param forNow Hades: the stream is opened again, and it is no choice of anybody

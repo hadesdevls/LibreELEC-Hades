@@ -1,0 +1,1279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:50:10 +0000
+Subject: [PATCH] GBM: send the HDR10 that Hades makes over the tunnel, at 12
+ bits
+
+HDR over the tunnel (YCbCr 4:2:2 at 12 bits inside RGB at 8 bits) carried
+HDR10 and HLG videos only. What Kodi converts to HDR10 went out as RGB at
+8 bits where the link gives no more: Dolby Vision for a display without it,
+HDR10 adapted to the display, and HDR that Kodi's shaders draw (interlaced,
+zoomed). An SDR video sent in HDR10 went back to SDR there.
+
+Kodi's window is now a picture of 16 bits a component for them: the black
+bars, the picture, the subtitles and the menus are drawn into it as into
+the window, and the packer of the tunnel sends each frame, with the HDR
+metadata of the conversion. On four gradients the mean error of a pixel
+goes from 1.01-1.41 codes of 10 bits to 0.07-0.12, and the bands from
+1.72-1.94 to 0.02-0.23.
+
+It is used with the setting and the checks of the tunnel, at 3840x2160 in
+2D, where the ordinary output would send RGB at 8 bits. The time of each
+frame is measured: where it does not fit, the video goes back to the
+ordinary output, which is kept for that kind of work in that mode.
+Anything that fails goes back to it too. Other outputs draw the same bytes
+as before.
+
+CroqueMr's CB1 sent converted Dolby Vision in 4:2:2 before.
+---
+ .../VideoRenderers/DVBridgeGLES.cpp           |  85 ++++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  17 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  80 ++++-
+ .../VideoRenderers/LinuxRendererGLES.h        |  17 +
+ xbmc/windowing/gbm/HDR10Tunnel.h              |   5 +-
+ xbmc/windowing/gbm/HDR10TunnelWindow.h        | 135 +++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 332 +++++++++++++++---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  58 ++-
+ 8 files changed, 667 insertions(+), 62 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/HDR10TunnelWindow.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 7081de78a759017b8ef967f41e8a94ccfac83385..c7a6919e8f4ed65cbe2ebf5f72404165ed873642 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -58,6 +58,10 @@ extern "C"
+ #include <GLES3/gl3.h>
+ #include <limits>
+ 
++#ifndef GL_RGBA16_EXT
++#define GL_RGBA16_EXT 0x805B
++#endif
++
+ // (every extension block of an RPU has its place in a PresentedDetail)
+ static_assert(AV_DOVI_MAX_EXT_BLOCKS <= CDVBridgeGLES::PresentedDetail::MAX_BLOCKS);
+ static_assert(AV_DOVI_MAX_EXT_BLOCKS <= CDVBridgeGLES::LevelDetail::MAX);
+@@ -386,6 +390,7 @@ CDVBridgeGLES::~CDVBridgeGLES()
+   dvbridge_verifier_destroy(m_verifier);
+   dvbridge_dmabuf_cache_destroy(m_layerCache);
+   glDeleteFramebuffers(1, &m_framebuffer);
++  SetWindow(false);
+   dvbridge_gl_packer_destroy(m_packer);
+   dvbridge_gl_copier_destroy(m_copier);
+   dvbridge_gl_eos_destroy(m_eos);
+@@ -2168,6 +2173,13 @@ bool CDVBridgeGLES::Pack(unsigned int framebuffer,
+   m_packed = false;
+   if (!m_prepared)
+     return Fail("pack-without-prepared-frame");
++  // Hades (3.1.1): the window of HDR10 over the tunnel: its rows are those of a window already, the last one the top
++  // of the screen, and what is over its picture was drawn into it
++  if (m_windowPrepared)
++  {
++    m_packed = dvbridge_gl_pack_no_metadata(m_packer, m_windowTexture, framebuffer, width, height, !flipY);
++    return m_packed || Fail("transport-packing-window");
++  }
+   if (m_direct)
+     return m_packed = framebuffer == 0 && width == 3840 && height == 2160 && flipY;
+   const bool packerGui = dvbridge_render_gui_in_place(m_renderer);
+@@ -2599,6 +2611,73 @@ void CDVBridgeGLES::PassTimesLost()
+     dvbridge_render_pass_times_lost(m_renderer);
+ }
+ 
++bool CDVBridgeGLES::SetWindow(bool on)
++{
++  if (!on)
++  {
++    glDeleteFramebuffers(1, &m_windowFramebuffer);
++    glDeleteTextures(1, &m_windowTexture);
++    m_windowFramebuffer = m_windowTexture = 0;
++    m_windowPrepared = false;
++    return true;
++  }
++  if (m_windowFramebuffer)
++    return true;
++  if (!m_packer || m_raster1080)
++    return Fail("tunnel-window-packer");
++  const CKeptGLState kept;
++  TakeStaleGLErrors("the window of HDR10 over the tunnel is made");
++  GLint texture = 0, draw = 0, read = 0;
++  GLfloat clear[4];
++  glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
++  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
++  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
++  glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
++  // (16 bits in fixed point, which hold each code of 12 bits apart up to white: a half float has 11 near it)
++  glGenTextures(1, &m_windowTexture);
++  glBindTexture(GL_TEXTURE_2D, m_windowTexture);
++  glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16_EXT, 3840, 2160);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++  glGenFramebuffers(1, &m_windowFramebuffer);
++  glBindFramebuffer(GL_FRAMEBUFFER, m_windowFramebuffer);
++  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_windowTexture, 0);
++  GLint red = 0;
++  const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++  if (complete)
++  {
++    glGetIntegerv(GL_RED_BITS, &red);
++    glDisable(GL_SCISSOR_TEST);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glClearColor(0, 0, 0, 1);
++    glClear(GL_COLOR_BUFFER_BIT);
++    glClearColor(clear[0], clear[1], clear[2], clear[3]);
++  }
++  const bool made = complete && red == 16 && glGetError() == GL_NO_ERROR;
++  glBindTexture(GL_TEXTURE_2D, texture);
++  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
++  glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
++  if (!made)
++  {
++    TakeStaleGLErrors("the window of HDR10 over the tunnel could not be made");
++    SetWindow(false);
++    return Fail("tunnel-window-framebuffer");
++  }
++  return true;
++}
++
++bool CDVBridgeGLES::PrepareWindow()
++{
++  m_prepared = m_packed = false;
++  m_direct = false;
++  m_pendingInfo = 0;
++  m_pendingDetail = {};
++  m_windowPrepared = m_prepared = m_windowFramebuffer != 0;
++  return m_prepared || Fail("tunnel-window-missing");
++}
++
+ unsigned int CDVBridgeGLES::GetPQFramebuffer()
+ {
+   const auto texture = GetPQTexture();
+@@ -4055,7 +4134,9 @@ bool CDVBridgeGLES::ConversionOutput(const VideoPicture& picture,
+ 
+ bool CDVBridgeGLES::Presented(bool success)
+ {
+-  const bool committed = success && m_prepared && m_packed && dvbridge_render_commit(m_renderer);
++  // (Hades 3.1.1: the window of HDR10 over the tunnel is not a picture of the renderer, which has nothing to keep)
++  const bool committed = success && m_prepared && m_packed &&
++                         (m_windowPrepared || dvbridge_render_commit(m_renderer));
+   if (committed)
+     KeepCm40Decision();
+   CDVPlaybackInfo::presented.store(committed ? m_pendingInfo : 0);
+@@ -4085,6 +4166,6 @@ bool CDVBridgeGLES::Presented(bool success)
+     dvbridge_renderer_recover(m_renderer);
+   }
+   m_prepared = m_packed = false;
+-  m_direct = false;
++  m_direct = m_windowPrepared = false;
+   return committed;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index e30a526a05795426537dfd2f10edbab195d02ffe..2608b8469e99e80aa5f59e362808d6bd095c459b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -548,6 +548,19 @@ public:
+                      dvbridge_view view,
+                      unsigned int tunnelSerial,
+                      bool atOnce);
++  /*!
++   * \brief Hades (3.1.1): the window of HDR10 over the tunnel (HDR10TunnelWindow.h)
++   *
++   * A picture of 3840x2160 at 16 bits for each colour that stands for the window while the output carries an HDR10
++   * that Hades makes: everything is drawn into it as it is into the window, and Pack() sends it as YCbCr 4:2:2 at 12
++   * bits with no metadata. on: it is made and its content is black; false where the GPU cannot, and nothing is
++   * changed. off: it is deleted.
++   */
++  bool SetWindow(bool on);
++  //! ... its framebuffer, 0 without it
++  unsigned int WindowFramebuffer() const { return m_windowFramebuffer; }
++  //! ... a frame was drawn into it: Pack() packs it and Presented() counts it
++  bool PrepareWindow();
+   //! Hades: the version of Dolby Vision display management that the display reads (from its
+   //! Dolby VSVDB; 0 not known): with 2 or 3 the frames carry the content mapping v2.9 part of their
+   //! metadata only. Logged when that starts or stops.
+@@ -1036,6 +1049,10 @@ private:
+   //! Hades (3.0): pictures that could not be packed as they were drawn, and whether one that was is in the log
+   unsigned int m_tunnelAtOnceFailed = 0;
+   bool m_tunnelAtOnceSaid = false;
++  //! Hades (3.1.1): see SetWindow(); the frame that is prepared is the window's
++  unsigned int m_windowTexture = 0;
++  unsigned int m_windowFramebuffer = 0;
++  bool m_windowPrepared = false;
+   //! Hades: see SetLowLatency()
+   bool m_lowLatencyOn = false;
+   bool m_lowLatencyRgb = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 8043db5fdf712302b66355beca91e0f5265fc57c..d47a1dac201a50d8426ff87d9d474634654e626e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -358,6 +358,18 @@ void CLinuxRendererGLES::DiscardConvertedPicture()
+ }
+ #endif
+ 
++#ifdef HAVE_DVBRIDGE
++void CLinuxRendererGLES::TunnelWindowDrop(KODI::WINDOWING::GBM::CWinSystemGbmGLESContext* window)
++{
++  m_tunnelAsks = false;
++  if (!m_tunnelWindow.exchange(false) || !window)
++    return;
++  window->AskHdr10Tunnel(false, nullptr, {});
++  window->SetDVBridgeRendererNative(false);
++  m_fullRange = m_sdrInMenus || m_fullRangeOrdinary;
++}
++#endif
++
+ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsigned int orientation)
+ {
+   // Hades: the rate, for the upscaler of videos above 30 frames per second (UpscaleMethod())
+@@ -583,6 +595,28 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   m_upscaleAsked = upscaleAsked;
+   m_upscaleMethodAsked = UpscaleMethod(picture);
+   const VideoPicture& output = convert || plain || sdrAsHdr10 ? hdr10 : picture;
++  // Hades (3.1.1): what goes out as HDR10 or HLG and is not drawn natively, over the tunnel, where the ordinary
++  // output would carry it at 8 bits: drawn into a window of 16 bits (HDR10TunnelWindow.h). Asked before the output
++  // transition, as it needs the 8-bit transport format.
++  m_tunnelWindow = false;
++  m_tunnelAsks = false;
++  if (dvWindow)
++  {
++    using Drawn = KODI::WINDOWING::GBM::HDR10_TUNNEL::Drawn;
++    const bool native = WantsDVBridge(picture);
++    m_tunnelAsks = !native && !m_sdrInMenus && !sdr && (!plain || adapt);
++    m_tunnelWork.drawn = convert      ? Drawn::DOLBY_VISION
++                         : plain      ? Drawn::MAPPED
++                         : sdrAsHdr10 ? Drawn::SDR
++                                      : Drawn::SHADERS;
++    m_tunnelWork.upscaled = upscaleAsked || ((plain || convert) && WantsMappedUpscale(picture));
++    m_tunnelWork.large = KODI::WINDOWING::GBM::HDR10_TUNNEL::IsLarge(picture.iWidth, picture.iHeight);
++    if (m_tunnelAsks)
++      m_tunnelOutput.SetParams(output);
++    m_tunnelWindow = dvWindow->AskHdr10Tunnel(m_hdr10Tunnel, m_tunnelAsks ? &output : nullptr, m_tunnelWork);
++    if (m_tunnelWindow)
++      dvWindow->SetDVBridgeRendererNative(true);
++  }
+ #else
+   const VideoPicture& output = picture;
+ #endif
+@@ -604,18 +638,35 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+       if (!CServiceBroker::GetWinSystem()->SetVideoOutput(&picture))
+         CLog::Log(LOGWARNING, "LinuxRendererGLES::Configure: SetVideoOutput failed");
+     }
++    else if (m_tunnelWindow)
++    {
++      dvWindow->DisableHdr10Tunnel("the output mode for HDR over the tunnel could not be set");
++      TunnelWindowDrop(dvWindow);
++      if (!CServiceBroker::GetWinSystem()->SetVideoOutput(&output))
++        CLog::Log(LOGWARNING, "LinuxRendererGLES::Configure: SetVideoOutput failed");
++    }
+ #endif
+   }
+ 
+   CServiceBroker::GetWinSystem()->SetColorimetry(&output);
+ 
+ #ifdef HAVE_DVBRIDGE
++  // Hades (3.1.1): the window over the tunnel taken, with the colorimetry of its output queued. Fail closed: the
++  // ordinary output, set up again for the same picture, where it is not
++  if (m_tunnelWindow && !dvWindow->TunnelWindowBegin(output.color_transfer))
++  {
++    TunnelWindowDrop(dvWindow);
++    if (!CServiceBroker::GetWinSystem()->SetVideoOutput(&output))
++      CLog::Log(LOGWARNING, "LinuxRendererGLES::Configure: SetVideoOutput failed");
++    CServiceBroker::GetWinSystem()->SetColorimetry(&output);
++  }
+   // Hades: ... taken, or not (the menus ended: the ordinary output, as before); in full range, as the GUI is
+   // drawn under the composite, which encodes the range of the output (IsGuiComposite())
+   m_sdrInMenus = m_sdrInMenus && dvWindow && dvWindow->DVMenusCarrySdr();
+   if (dvWindow)
+     dvWindow->OfferSdrAction(picture, m_sdrInMenus);
+-  m_fullRange = m_sdrInMenus || m_fullRangeOrdinary;
++  // (Hades 3.1.1: and so is everything in the window over the tunnel, which is packed in the range of the output)
++  m_fullRange = m_sdrInMenus || m_tunnelWindow || m_fullRangeOrdinary;
+   m_dvConvert = false;
+   m_dvConvertSdr = false;
+   m_dvRequested = WantsDVBridge(picture);
+@@ -697,6 +748,16 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+ 
+   m_passthroughHDR = CServiceBroker::GetWinSystem()->SetHDR(&output);
+ #ifdef HAVE_DVBRIDGE
++  // Hades (3.1.1): the tunnel carries nothing without HDR signalling (the kernel requires it): the ordinary output
++  if (m_tunnelWindow && !m_passthroughHDR)
++  {
++    dvWindow->DisableHdr10Tunnel("the output took no HDR signalling for the picture");
++    TunnelWindowDrop(dvWindow);
++    if (!CServiceBroker::GetWinSystem()->SetVideoOutput(&output))
++      CLog::Log(LOGWARNING, "LinuxRendererGLES::Configure: SetVideoOutput failed");
++    CServiceBroker::GetWinSystem()->SetColorimetry(&output);
++    m_passthroughHDR = CServiceBroker::GetWinSystem()->SetHDR(&output);
++  }
+   // Hades: ... an SDR picture in HDR10: only with the display told so and the GUI composited into PQ, exactly (the
+   // conversion of the picture is that of the GUI). Fail closed: anything else sends it in SDR, as without the setting
+   if (sdrAsHdr10 && !(m_passthroughHDR &&
+@@ -705,6 +766,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   {
+     dvWindow->SdrAsHdr10Failed("the output did not take HDR10 for it, or this GPU does not convert it exactly");
+     sdrAsHdr10 = false;
++    TunnelWindowDrop(dvWindow);
+     CServiceBroker::GetWinSystem()->SetGuiCompositing(0);
+     if (!CServiceBroker::GetWinSystem()->SetVideoOutput(&picture))
+       CLog::Log(LOGWARNING, "LinuxRendererGLES::Configure: SetVideoOutput failed");
+@@ -732,6 +794,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+     else
+       DVBRIDGE::ConversionHdr10Refused("the output did not take HDR10");
+     convert = false;
++    TunnelWindowDrop(dvWindow);
+     if (!CServiceBroker::GetWinSystem()->SetVideoOutput(&picture))
+       CLog::Log(LOGWARNING, "LinuxRendererGLES::Configure: SetVideoOutput failed");
+     CServiceBroker::GetWinSystem()->SetColorimetry(&picture);
+@@ -746,6 +809,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+                                        : "the output took HDR signalling for a picture mapped to SDR");
+     adapt = false;
+     plain = false;
++    TunnelWindowDrop(dvWindow);
+     if (!CServiceBroker::GetWinSystem()->SetVideoOutput(&picture))
+       CLog::Log(LOGWARNING, "LinuxRendererGLES::Configure: SetVideoOutput failed");
+     CServiceBroker::GetWinSystem()->SetColorimetry(&picture);
+@@ -1285,7 +1349,13 @@ bool CLinuxRendererGLES::DVBridgeConfigChanged(const VideoPicture& picture) cons
+            // (Hades: and when it is no longer to go out in HDR10, or is now that the menus in Dolby Vision do not
+            // carry it: videoscreen.hadessdrashdr10, decided once a video but for a failure)
+            (window && !m_sdrInMenus &&
+-            window->SdrAsHdr10Wanted(picture, m_upscaleConfigFps.load(std::memory_order_relaxed))) != m_sdrAsHdr10;
++            window->SdrAsHdr10Wanted(picture, m_upscaleConfigFps.load(std::memory_order_relaxed))) != m_sdrAsHdr10 ||
++           // (Hades 3.1.1: and when what goes out as HDR10 is to go over the tunnel now, or no more: the setting,
++           // the mode, a graphics card that does not keep up, a failure; HDR10TunnelWindow.h)
++           (m_tunnelAsks && window &&
++            (const_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(window)->Hdr10TunnelWanted(
++                 m_tunnelOutput, &m_tunnelWork) != m_tunnelWindow ||
++             (m_tunnelWindow && !window->TunnelWindowOn())));
+   // Hades: and when the first picture comes for which the user chose another output for the
+   // video (VideoPicture::doviNoNative: the video stream was opened again for it)
+   // Hades: HDR over the tunnel ends when the verdict of its rule is no (a failure, the setting, the
+@@ -4087,7 +4157,7 @@ void CLinuxRendererGLES::UnInit()
+     window->SetDVBridgeViewKeepsOrdinary(false);
+     window->SetDVBridgeSplitKeepsOrdinary(false);
+   }
+-  if (m_dvRequested)
++  if (m_dvRequested || m_tunnelWindow)
+   {
+     auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+         CServiceBroker::GetWinSystem());
+@@ -4096,14 +4166,18 @@ void CLinuxRendererGLES::UnInit()
+       // The window system retries the restoration once no renderer draws natively.
+       CLog::Log(LOGERROR, "DVBridge: cannot restore output during renderer teardown");
+       window->SetDVBridgeRendererNative(false);
++      window->AskHdr10Tunnel(false, nullptr, {});
+       return;
+     }
+     m_dvRequested = false;
+   }
++  m_tunnelWindow = false;
++  m_tunnelAsks = false;
+   if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+           CServiceBroker::GetWinSystem()))
+   {
+     window->SetDVBridgeRendererNative(false);
++    window->AskHdr10Tunnel(false, nullptr, {}); // (Hades 3.1.1)
+     window->EndDVConversion();
+   }
+   m_dvConvert = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 5a8271ff296afaa196f02c8df3076a7f82717578..63bf0b99d40e11e730743113ccbb34eecaf990c3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -49,6 +49,7 @@ extern "C" {
+ #include "UpscalerChoice.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "utils/DVBridgeDiagnosticState.h"
++#include "windowing/gbm/HDR10TunnelWindow.h"
+ 
+ struct dvbridge_geometry;
+ struct dvbridge_gl_plane;
+@@ -88,6 +89,13 @@ enum RenderQuality
+ 
+ class CEvent;
+ 
++#ifdef HAVE_DVBRIDGE
++namespace KODI::WINDOWING::GBM
++{
++class CWinSystemGbmGLESContext;
++}
++#endif
++
+ class CLinuxRendererGLES : public CBaseRenderer
+ {
+ public:
+@@ -266,6 +274,15 @@ protected:
+   //! transport),
+   //! not Dolby Vision: the pictures are drawn as they are (RenderHdr10Tunnel()), with no metadata
+   std::atomic<bool> m_hdr10Tunnel{false};
++  //! Hades (3.1.1): ... and the window that the pictures which go out as HDR10 are drawn into, where the tunnel
++  //! carries it (HDR10TunnelWindow.h): whether it is used, and the output and the work that it was asked for with
++  //! (m_tunnelAsks: there is such an output, and no failure took its window away)
++  std::atomic<bool> m_tunnelWindow{false};
++  bool m_tunnelAsks = false;
++  VideoPicture m_tunnelOutput;
++  KODI::WINDOWING::GBM::HDR10_TUNNEL::Work m_tunnelWork;
++  //! the window is given up in this configuration, before the output that follows is set up
++  void TunnelWindowDrop(KODI::WINDOWING::GBM::CWinSystemGbmGLESContext* window);
+   //! Hades: draw an HDR picture as it is into the tunnel: 1 drawn, -1 not
+   virtual int RenderHdr10Tunnel(int idx) { return -1; }
+   //! Hades: the last picture asked for native Dolby Vision output and the output takes it,
+diff --git a/xbmc/windowing/gbm/HDR10Tunnel.h b/xbmc/windowing/gbm/HDR10Tunnel.h
+index b5bc69d1f1104eea1889f2536c96dcf4ae248cae..e3962bcbbf972042772c3ac0ba9f99ead64e7f24 100644
+--- a/xbmc/windowing/gbm/HDR10Tunnel.h
++++ b/xbmc/windowing/gbm/HDR10Tunnel.h
+@@ -93,6 +93,9 @@ struct Input
+   //! progressive and 2D (as for the other pictures that it draws, DVBRIDGE::PlainMappingEligible())
+   bool pictureTaken = true;
+   bool nativeDolbyVision = false; //!< native Dolby Vision output has the output (the other tunnel)
++  //! Hades (3.1.1): Kodi draws the picture, into a window that is packed (HDR10TunnelWindow.h), which costs a pass
++  //! more: where the ordinary output carries 10 bits as YCbCr 4:2:0, only with everyMode
++  bool window = false;
+   int width = 0;
+   int height = 0;
+   double refresh = 0.0;
+@@ -194,7 +197,7 @@ constexpr Why Decide(const Input& in)
+   if (in.eightBitsChosen && !in.everyMode && in.ordinary == Link::RGB8 &&
+       !IsUhd2160p50Or60(in.width, in.height, in.refresh))
+     return Why::CHOICE;
+-  if (in.ordinary != Link::RGB8 && in.ordinary != Link::YCBCR420 &&
++  if (in.ordinary != Link::RGB8 && !(in.ordinary == Link::YCBCR420 && (!in.window || in.everyMode)) &&
+       !(in.everyMode && in.ordinary == Link::RGB_DEEP))
+     return Why::ORDINARY;
+   return Why::USE;
+diff --git a/xbmc/windowing/gbm/HDR10TunnelWindow.h b/xbmc/windowing/gbm/HDR10TunnelWindow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..edc72e340b54663948c1fbb4896295803f1e01a9
+--- /dev/null
++++ b/xbmc/windowing/gbm/HDR10TunnelWindow.h
+@@ -0,0 +1,135 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++/*!
++ * \file
++ * \brief Hades: the HDR10 that Hades makes, over the tunnel at 12 bits
++ *
++ * HDR10Tunnel.h carries the HDR10 or HLG picture of a video as it is, which the bridge of Dolby Vision
++ * draws and packs in place of Kodi's renderer. Everything else that goes out as HDR10 is drawn into
++ * Kodi's window: Dolby Vision converted for a display without it, an SDR video shown in HDR10, HDR10
++ * adapted to the display, and an HDR10 picture that Kodi's shaders draw (zoomed, decoded by the
++ * processor, in another matrix). On a link that carries RGB at 8 bits those conversions, made in
++ * floating point, were brought down to the 256 codes of 8 bits with a dither (LinkDither.h), and an
++ * SDR video was not shown in HDR10 at all.
++ *
++ * Here the window is a picture of 16 bits per colour of its own (CDVBridgeGLES::SetWindow()). Kodi
++ * draws into it as it does into the window: the black bars, the picture, its bitmap subtitles and the
++ * interface over it, and captures read it the same way. Each frame is then packed as YCbCr 4:2:2 at 12
++ * bits, full range to limited, and goes out as the frames of the tunnel do. The metadata are those of
++ * the conversion. Nothing of this runs where the ordinary output carries 10 bits, as RGB or as YCbCr
++ * 4:2:0, unless the user asks for 12 in every mode (HDR10_TUNNEL::Decide()).
++ *
++ * It costs one more pass over the screen. Where a graphics card does not keep up with it
++ * (CHdr10TunnelGuard), the video goes back to the ordinary output, and that is kept for this kind of
++ * work in this mode, between sessions too: the next video does not try again. CroqueMr's CB1 sends
++ * Dolby Vision converted to HDR10 in 4:2:2 first; the idea is theirs.
++ */
++namespace KODI::WINDOWING::GBM::HDR10_TUNNEL
++{
++
++//! What draws the picture that goes into the window
++enum class Drawn
++{
++  SHADERS, //!< Kodi's renderer, or the bridge with an upscaler: the picture as it is
++  DOLBY_VISION, //!< Dolby Vision converted to HDR10 or HDR10+
++  MAPPED, //!< HDR10 or HDR10+ adapted to the display
++  SDR, //!< SDR shown in HDR10
++};
++
++constexpr const char* NameOf(Drawn drawn)
++{
++  switch (drawn)
++  {
++    case Drawn::DOLBY_VISION:
++      return "Dolby Vision converted to HDR10";
++    case Drawn::MAPPED:
++      return "HDR10 adapted to the display";
++    case Drawn::SDR:
++      return "SDR shown in HDR10";
++    default:
++      return "HDR drawn by Kodi";
++  }
++}
++
++//! The work of a window for the graphics card: what it took is kept for each kind of it, as a converted
++//! film in 4K takes several times what an SDR one of 1080p does
++struct Work
++{
++  Drawn drawn = Drawn::SHADERS;
++  bool upscaled = false; //!< with one of the upscalers
++  bool large = false; //!< the picture is larger than 1920x1088
++
++  //! 1 to 16, one for each
++  constexpr unsigned int Code() const
++  {
++    return 1 + static_cast<unsigned int>(drawn) * 4 + (upscaled ? 2 : 0) + (large ? 1 : 0);
++  }
++  //! ... spread over 64 bits, to tell it from the others in a key
++  constexpr uint64_t Mixed() const { return 0x9E3779B97F4A7C15ull * Code(); }
++  constexpr bool operator==(const Work&) const = default;
++};
++
++constexpr bool IsLarge(int width, int height)
++{
++  return width > 1920 || height > 1088;
++}
++
++/*!
++ * \brief The name under which a slow window is kept between sessions: that of the mode for this
++ *        graphics card, driver and build (CLatencyMemory::Name()), its key mixed with the work
++ * \return empty for a name that is not one
++ */
++inline std::string SlowName(const std::string& mode, const Work& work)
++{
++  constexpr std::size_t DIGITS = 16;
++  if (mode.size() <= DIGITS || mode[DIGITS] != '/' ||
++      mode.find_first_not_of("0123456789abcdefABCDEF") != DIGITS)
++    return {};
++  const uint64_t key = std::strtoull(mode.substr(0, DIGITS).c_str(), nullptr, 16) ^ work.Mixed();
++  char digits[DIGITS + 1];
++  std::snprintf(digits, sizeof(digits), "%016llx", static_cast<unsigned long long>(key));
++  return digits + mode.substr(DIGITS);
++}
++
++//! What the window needs besides what the tunnel does (HDR10_TUNNEL::Decide())
++struct WindowFacts
++{
++  bool off = false; //!< it could not be made on this graphics card (until Kodi is started again)
++  bool gles3 = false;
++  bool norm16 = false; //!< pictures of 16 bits in fixed point (GL_EXT_texture_norm16)
++  bool ownBuffers = false; //!< the frames go out through buffers of Kodi's own (COwnScanout)
++  int width = 0; //!< of Kodi's window ...
++  int height = 0;
++  int modeWidth = 0; //!< ... and of the mode
++  int modeHeight = 0;
++};
++
++//! The transport has one size: a window of another one goes out as before
++constexpr bool WindowFits(const WindowFacts& f)
++{
++  return !f.off && f.gles3 && f.norm16 && !f.ownBuffers && f.width == 3840 && f.height == 2160 &&
++         f.modeWidth == 3840 && f.modeHeight == 2160;
++}
++
++//! A picture that the window carries: PQ or HLG in BT.2020, in 2D. How it was coded is not asked, as it
++//! is drawn by then.
++constexpr bool WindowTakes(bool pq, bool hlg, bool bt2020, bool stereo)
++{
++  return pq != hlg && bt2020 && !stereo;
++}
++
++} // namespace KODI::WINDOWING::GBM::HDR10_TUNNEL
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 28b51d4cad2ffe87d5066f7d42d96a3a5f9c9a7d..9960c105e193f7f81b3d7c6af3d9456d013d4d54 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1015,6 +1015,9 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   if (m_outputHandover.HoldsOutput())
+   {
+     m_videoLagPendingNs = 0; // (Hades: the ordinary output has no commit whose flip is to come)
++    // Hades (3.1.1): a frame drawn into the window of HDR10 over the tunnel (HDR10TunnelWindow.h)
++    if (m_tunnelWindow && rendered)
++      TunnelWindowFrame();
+     const bool attempted = m_dvFrame && m_dvBridge;
+     const auto presentStart = std::chrono::steady_clock::now();
+     bool presented = false;
+@@ -1314,6 +1317,9 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     const bool shownDirect = m_dvBridge && m_dvBridge->Direct();
+     if (m_dvBridge)
+       m_dvBridge->Presented(presented);
++    // (Hades 3.1.1: what comes next is drawn into the window again)
++    if (m_tunnelWindow)
++      glBindFramebuffer(GL_FRAMEBUFFER, KODI::RENDERING::OutputFramebuffer());
+     // Hades: what the next frames can keep on the screen instead of drawing it again
+     m_dvShown = presented ? m_dvPrepared : DVPicture{};
+     if (presentedAhead)
+@@ -4072,7 +4078,7 @@ KODI::UTILS::SDRWIDE::Facts CWinSystemGbmGLESContext::SdrWideFacts(bool mapped,
+   f.displayP3 = DisplayDeclaresP3Rgb();
+   f.driverP3 = ConnectorOffersP3Rgb();
+ #ifdef HAVE_DVBRIDGE
+-  f.nativeDV = m_outputHandover.HoldsOutput() || m_dvMenus;
++  f.nativeDV = BridgeDraws() || m_dvMenus;
+ #endif
+   // (Hades: a 3D output that puts both eyes into one picture: anaglyph, interlaced, checkerboard. The eyes of a 3D
+   // output split side by side or one above the other, and 2D of a 3D video, are drawn into BT.2020 or DCI-P3 as a
+@@ -4371,7 +4377,7 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   }
+   DVGuiReuseTell();
+   // Hades: the HDR composite (not native output) is told in a line of its own
+-  if (!m_outputHandover.HoldsOutput())
++  if (!BridgeDraws())
+   {
+     m_dvGuiReuse.HdrFrame(m_guiReusing);
+     const auto now = std::chrono::steady_clock::now();
+@@ -4461,7 +4467,7 @@ bool CWinSystemGbmGLESContext::GuiPassUncomposited() const
+ {
+ #ifdef HAVE_DVBRIDGE
+   // (Hades: native output draws the picture into a frame of its own, not into the window's buffer)
+-  if (m_outputHandover.HoldsOutput())
++  if (BridgeDraws())
+     return false;
+ #endif
+   return m_guiPassUncomposited;
+@@ -4540,6 +4546,11 @@ void CWinSystemGbmGLESContext::EndGuiComposite()
+ 
+ void CWinSystemGbmGLESContext::ClearBack()
+ {
++#ifdef HAVE_DVBRIDGE
++  // Hades (3.1.1): the time of a frame of the window over the tunnel starts here (TunnelWindowFrame())
++  if (m_tunnelWindow)
++    DVGpuTimerMark(true);
++#endif
+   m_backClearWaits = false;
+   const bool isD2P = m_DRM && m_DRM->GetVideoPlane() != nullptr && m_DRM->GetGuiPlane() != nullptr;
+   // Clear the backbuffer before video renders. In the FBO compositing path,
+@@ -4582,7 +4593,7 @@ void CWinSystemGbmGLESContext::CompositeGui()
+       return;
+     }
+ #ifdef HAVE_DVBRIDGE
+-    m_dvGuiReuse.FoundNothing(m_outputHandover.HoldsOutput());
++    m_dvGuiReuse.FoundNothing(BridgeDraws());
+ #endif
+   }
+ 
+@@ -4609,7 +4620,7 @@ void CWinSystemGbmGLESContext::CompositeGui()
+ #ifdef HAVE_DVBRIDGE
+       // Hades (3.1): a screenshot of an SDR video in Dolby Vision with nothing over it: its picture is made now, as it
+       // is read before the frame goes out (GetCaptureFramebuffer()), and not then (PresentDVMenus())
+-      if (m_dvMenus && !m_dvFrame && m_outputHandover.HoldsOutput() && FrameCaptured())
++      if (m_dvMenus && !m_dvFrame && BridgeDraws() && FrameCaptured())
+         DVMenusPrepare();
+ #endif
+       return;
+@@ -4633,7 +4644,7 @@ void CWinSystemGbmGLESContext::CompositeGui()
+   GLint previousFramebuffer = 0;
+   GLint previousViewport[4]{};
+   GLboolean previousScissor = GL_FALSE;
+-  const bool dvComposite = m_outputHandover.HoldsOutput();
++  const bool dvComposite = BridgeDraws();
+   if (dvComposite)
+   {
+     // Hades: a frame of the menus in Dolby Vision: the black picture that the GUI is drawn into
+@@ -8589,8 +8600,9 @@ void CWinSystemGbmGLESContext::VideoProcessing(
+     processing.mapping = id;
+     return EstuaryWord(id, text);
+   };
+-  const bool tunnel = m_outputHandover.HeldHdr10Tunnel();
+-  const bool native = m_dvSignalling && !tunnel && !m_dvMenus;
++  // (Hades 3.1.1: what is drawn into the window over the tunnel is processed as for the window)
++  const bool tunnel = m_outputHandover.HeldHdr10Tunnel() && !m_tunnelWindow;
++  const bool native = m_dvSignalling && !m_tunnelWindow && !tunnel && !m_dvMenus;
+   const auto* picture = !native && !tunnel && m_conversionCopied && m_dvConvertBridge
+                             ? m_dvConvertBridge->DrawnPictureInfo()
+                             : nullptr;
+@@ -10851,7 +10863,8 @@ int CWinSystemGbmGLESContext::VideoOutputBitDepth(const VideoPicture* picture) c
+   // A picture that the renderer does not draw natively (system-memory frames, zoom, a mode that
+   // cannot carry the transport) keeps the ordinary output depth.
+   // (Hades: nor an SDR picture that the menus in Dolby Vision carry, asked by its renderer: SdrInDVMenus())
+-  return (m_dvRendererNative && DVBridgeRequested(picture)) ||
++  // (Hades 3.1.1: a window over the tunnel is packed into 8 bits too)
++  return (m_dvRendererNative && DVBridgeRequested(picture)) || (picture && m_tunnelWindowAsked) ||
+                  (picture && m_dvMenusSdrAsked && SdrInDVMenus(*picture))
+              ? 8
+              : CWinSystemGbmEGLContext::VideoOutputBitDepth(picture);
+@@ -11089,27 +11102,37 @@ void CWinSystemGbmGLESContext::Hdr10TunnelGuardFrame(double gpuMs, bool missed)
+     return;
+   m_hdr10TunnelSlowTold = true;
+   const drmModeModeInfo* mode = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
+-  if (mode)
++  if (mode && m_tunnelWindow)
++    TunnelWindowTooSlow(*mode);
++  else if (mode)
+   {
+     std::unique_lock lock(m_hdr10TunnelLock);
+     m_hdr10TunnelSlow.insert(Hdr10TunnelModeKey(*mode));
+   }
+   const auto& n = m_hdr10TunnelGuard.Last();
++  const std::string what =
++      m_tunnelWindow ? StringUtils::Format("HDR over the tunnel, drawn into a window of 16 bits ({}{})",
++                                           KODI::WINDOWING::GBM::HDR10_TUNNEL::NameOf(m_tunnelWindowWork.drawn),
++                                           m_tunnelWindowWork.upscaled ? ", with an upscaler" : "")
++                     : "HDR over the tunnel";
+   CLog::Log(LOGWARNING,
+-            "DVBridge: HDR over the tunnel does not keep up with this display in {}x{} @ {:.3f} "
++            "DVBridge: {} does not keep up with this display in {}x{} @ {:.3f} "
+             "Hz: in the last "
+             "{} frames the GPU took {:.1f} ms on average and {:.1f} ms at most for a refresh of "
+             "{:.1f} ms, and {} "
+             "of them took more than {:.0f} % of it (or were not shown); the video goes back to the "
+             "ordinary "
+-            "output, and the tunnel is not tried again in this mode in this session",
+-            mode ? mode->hdisplay : 0, mode ? mode->vdisplay : 0,
++            "output, and {}",
++            what, mode ? mode->hdisplay : 0, mode ? mode->vdisplay : 0,
+             mode && mode->htotal && mode->vtotal
+                 ? mode->clock * 1000.0 / (static_cast<double>(mode->htotal) * mode->vtotal)
+                 : 0.0,
+             KODI::WINDOWING::GBM::HDR10_TUNNEL::CHdr10TunnelGuard::WINDOW, n.avgMs, n.maxMs,
+             n.periodMs, n.late,
+-            100.0 * KODI::WINDOWING::GBM::HDR10_TUNNEL::CHdr10TunnelGuard::BUDGET);
++            100.0 * KODI::WINDOWING::GBM::HDR10_TUNNEL::CHdr10TunnelGuard::BUDGET,
++            m_tunnelWindow ? "pictures made this way do not go over it in this mode until the graphics "
++                             "driver or the version changes"
++                           : "the tunnel is not tried again in this mode in this session");
+ }
+ 
+ int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink(const drmModeModeInfo& mode)
+@@ -11208,7 +11231,8 @@ int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink(const drmModeModeInfo& mod
+   return static_cast<int>(answer);
+ }
+ 
+-bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture)
++bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture,
++                                                 const KODI::WINDOWING::GBM::HDR10_TUNNEL::Work* window)
+ {
+   namespace T = KODI::WINDOWING::GBM::HDR10_TUNNEL;
+   // (asked for every picture that configures: an SDR picture, and one of Dolby Vision, which goes
+@@ -11216,11 +11240,30 @@ bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture)
+   // ways, are no business of this, and cost nothing here)
+   if ((picture.color_transfer != AVCOL_TRC_SMPTE2084 &&
+        picture.color_transfer != AVCOL_TRC_ARIB_STD_B67) ||
+-      picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
++      (!window && picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION))
+     return false;
+   // (Hades: nor one that goes out as SDR by the user's choice, HdrAsSdr(): it has no HDR to carry)
+   if (HdrAsSdr(picture))
+     return false;
++  // (Hades 3.1.1: nor one adapted to the display, which does not go as it is: it is drawn into a window)
++  if (!window && Hdr10AdaptWanted(picture))
++    return false;
++  const drmModeModeInfo* const selected = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
++  // Hades (3.1.1): ... and what is drawn into a window needs one that the transport takes
++  if (window)
++  {
++    T::WindowFacts facts;
++    facts.off = m_tunnelWindowOff;
++    facts.gles3 = m_renderableType == EGL_OPENGL_ES3_BIT;
++    facts.norm16 = IsExtSupported("GL_EXT_texture_norm16");
++    facts.ownBuffers = OwnScanoutOn();
++    facts.width = m_nWidth;
++    facts.height = m_nHeight;
++    facts.modeWidth = selected ? selected->hdisplay : 0;
++    facts.modeHeight = selected ? selected->vdisplay : 0;
++    if (!T::WindowFits(facts))
++      return false;
++  }
+   const auto settings = SettingsNow();
+   T::Input in;
+   in.setting = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESHDR10TUNNEL, true);
+@@ -11229,20 +11272,20 @@ bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture)
+   in.everyMode = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESHDR10TUNNELALL, false);
+   in.disabled = Hdr10TunnelDisabled();
+   // (the modes where the frames of the tunnel did not keep up: not again in this session)
+-  if (m_DRM && m_DRM->GetSelectedMode())
++  // (Hades 3.1.1: a window costs what is drawn into it: its own, for each work)
++  if (selected)
+   {
+     std::unique_lock lock(m_hdr10TunnelLock);
+-    in.tooSlow = m_hdr10TunnelSlow.count(Hdr10TunnelModeKey(*m_DRM->GetSelectedMode())) != 0;
++    const uint64_t key = Hdr10TunnelModeKey(*selected);
++    // ... and, where the pictures alone did not keep up, no window does
++    in.tooSlow = m_hdr10TunnelSlow.count(key) != 0 || (window && m_tunnelWindowSlow.count(key ^ window->Mixed()) != 0);
+   }
+-  // (a choice of the user's for this output is theirs: the colour format, RGB at 8 bits for HDR,
+-  // the HDR10
+-  // picture adapted to the display; the tunnel carries the picture as it is)
++  // (a choice of the user's for this output is theirs: the colour format, RGB at 8 bits for HDR)
+   in.formatChosen =
+       (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESCOLORFORMAT) &&
+        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESCOLORFORMAT) != 0) ||
+       (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESHDR420) &&
+-       settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDR420) == 1) ||
+-      (picture.hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION && Hdr10AdaptWanted(picture));
++       settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDR420) == 1);
+   in.eightBitsChosen = settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESMAXBPC) &&
+                        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESMAXBPC) == 8;
+   const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+@@ -11260,17 +11303,20 @@ bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture)
+   const bool pq = picture.color_transfer == AVCOL_TRC_SMPTE2084;
+   const bool hlg = picture.color_transfer == AVCOL_TRC_ARIB_STD_B67;
+   DisplayTunnelFacts(hlg, in.displayYcbcr422, in.displayHdr);
+-  const bool dolbyVision = picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
++  const bool dolbyVision = !window && picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
+   in.hdrPicture = T::IsHdrPicture(pq, hlg, dolbyVision);
+   in.pictureTaken =
+-      T::PictureTaken(pq, hlg, picture.color_primaries == AVCOL_PRI_BT2020,
+-                      picture.color_space == AVCOL_SPC_BT2020_NCL,
+-                      (picture.iFlags & DVP_FLAG_INTERLACED) != 0, !picture.stereoMode.empty());
++      window ? T::WindowTakes(pq, hlg, picture.color_primaries == AVCOL_PRI_BT2020,
++                              KODI::UTILS::STEREO3D::IsStereo(picture.stereoMode))
++             : T::PictureTaken(pq, hlg, picture.color_primaries == AVCOL_PRI_BT2020,
++                               picture.color_space == AVCOL_SPC_BT2020_NCL,
++                               (picture.iFlags & DVP_FLAG_INTERLACED) != 0, !picture.stereoMode.empty());
+   // Hades: and never while the window is split between the eyes, as a 3D picture
+   // (KODI::UTILS::STEREO3D::NativeOutputTakes())
+   if (!KODI::UTILS::STEREO3D::NativeOutputTakes(GetGfxContext().GetStereoMode()))
+     in.pictureTaken = false;
+-  in.nativeDolbyVision = PictureEligible(&picture, false);
++  in.nativeDolbyVision = !window && PictureEligible(&picture, false);
++  in.window = window != nullptr;
+   if (mode)
+   {
+     in.width = mode->hdisplay;
+@@ -11294,13 +11340,25 @@ bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture)
+   const uint64_t key = mode ? (static_cast<uint64_t>(mode->hdisplay) << 40) ^
+                                   (static_cast<uint64_t>(mode->vdisplay) << 20) ^ mode->clock
+                             : 0;
++  // (Hades 3.1.1: the ordinary output where the same video asks for both ways: each has its line)
++  const uint64_t told = window ? key ^ window->Mixed() : key;
++  const size_t way = window ? 1 : 0;
+   {
+     std::unique_lock lock(m_hdr10TunnelLock);
+-    if (m_hdr10TunnelToldWhy != static_cast<int>(why) || m_hdr10TunnelToldKey != key)
++    if (m_hdr10TunnelToldWhy[way] != static_cast<int>(why) || m_hdr10TunnelToldKey[way] != told)
+     {
+-      m_hdr10TunnelToldWhy = static_cast<int>(why);
+-      m_hdr10TunnelToldKey = key;
+-      if (why == T::Why::USE)
++      m_hdr10TunnelToldWhy[way] = static_cast<int>(why);
++      m_hdr10TunnelToldKey[way] = told;
++      if (why == T::Why::USE && window)
++        CLog::Log(
++            LOGINFO,
++            "HDR over the tunnel: used for this video ({}) in {}x{} @ {:.3f} Hz: it is drawn into a window of 16 "
++            "bits for each colour and packed as YCbCr 4:2:2 at 12 bits, where the ordinary output would send {}",
++            T::NameOf(window->drawn), in.width, in.height, in.refresh,
++            in.ordinary == T::Link::RGB8       ? "RGB at 8 bits"
++            : in.ordinary == T::Link::YCBCR420 ? "YCbCr 4:2:0"
++                                               : "RGB at 10 bits or more (HDR at 12 bits in every mode)");
++      else if (why == T::Why::USE)
+         CLog::Log(
+             LOGINFO,
+             "HDR over the tunnel: used for this {} video in {}x{} @ {:.3f} Hz: the display takes "
+@@ -11321,13 +11379,140 @@ bool CWinSystemGbmGLESContext::Hdr10TunnelWanted(const VideoPicture& picture)
+       else if (why != T::Why::SETTING)
+         CLog::Log(
+             LOGINFO,
+-            "HDR over the tunnel: not used for this video ({}): the ordinary output as before",
++            "HDR over the tunnel: not used for this video{} ({}): the ordinary output as before",
++            window ? StringUtils::Format(", drawn into a window: {}", T::NameOf(window->drawn)) : std::string(),
+             T::Code(why));
+     }
+   }
+   return why == T::Why::USE;
+ }
+ 
++std::string CWinSystemGbmGLESContext::TunnelWindowSlowName(const KODI::WINDOWING::GBM::HDR10_TUNNEL::Work& work)
++{
++  return KODI::WINDOWING::GBM::HDR10_TUNNEL::SlowName(MeasuredName(CMeasuredLatency::Way::ORDINARY), work);
++}
++
++bool CWinSystemGbmGLESContext::AskHdr10Tunnel(bool direct,
++                                              const VideoPicture* output,
++                                              const KODI::WINDOWING::GBM::HDR10_TUNNEL::Work& work)
++{
++  m_tunnelWindowAsked = false;
++  if (output && !direct && !m_tunnelWindowOff)
++  {
++    // (a window whose time cannot be measured could not be taken back where it is slow)
++    if (GpuTimestampBits() <= 0)
++      m_tunnelWindowOff = true;
++    // what earlier sessions found, before anything is committed: this graphics card, driver and build, in this
++    // mode, with this work
++    else if (const auto* mode = m_DRM ? m_DRM->GetSelectedMode() : nullptr)
++    {
++      int kept = 0;
++      if (const std::string name = TunnelWindowSlowName(work);
++          !name.empty() && CLatencyMemory::Get(AheadMemory(), name, kept) && kept == 1)
++      {
++        std::unique_lock lock(m_hdr10TunnelLock);
++        m_tunnelWindowSlow.insert(Hdr10TunnelModeKey(*mode) ^ work.Mixed());
++      }
++    }
++    m_tunnelWindowAsked = Hdr10TunnelWanted(*output, &work);
++    m_tunnelWindowWork = work;
++  }
++  m_hdr10TunnelAsked = direct || m_tunnelWindowAsked;
++  return m_tunnelWindowAsked;
++}
++
++void CWinSystemGbmGLESContext::TunnelWindowTooSlow(const drmModeModeInfo& mode)
++{
++  {
++    std::unique_lock lock(m_hdr10TunnelLock);
++    m_tunnelWindowSlow.insert(Hdr10TunnelModeKey(mode) ^ m_tunnelWindowWork.Mixed());
++  }
++  // (an SDR video goes back to SDR at once where the link carries HDR at 8 bits: SdrAsHdr10Wanted())
++  if (m_sdrAsHdr10 && Hdr10TunnelOrdinaryLink(mode) == static_cast<int>(KODI::WINDOWING::GBM::HDR10_TUNNEL::Link::RGB8))
++    SdrAsHdr10KeepLink8();
++  // (kept with the modes that need frames ahead: written with the other settings when Kodi stops)
++  const std::string name = TunnelWindowSlowName(m_tunnelWindowWork);
++  const auto settings = SettingsNow();
++  if (name.empty() || !settings || !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVAHEADKEPT))
++    return;
++  m_dvAheadMemory = CLatencyMemory::Put(AheadMemory(), name, 1);
++  settings->SetString(CSettings::SETTING_VIDEOSCREEN_HADESDVAHEADKEPT, m_dvAheadMemory);
++}
++
++bool CWinSystemGbmGLESContext::TunnelWindowBegin(int transfer)
++{
++  TunnelWindowLetGo();
++  if (!m_tunnelWindowAsked)
++    return false;
++  const char* rejected = nullptr;
++  if (!BeginDVBridge(true, transfer))
++    rejected = "the output for HDR over the tunnel was rejected";
++  else if (!m_dvBridge->SetWindow(true))
++  {
++    // (the graphics card does not make it: pictures that the bridge draws itself still go over the tunnel)
++    m_tunnelWindowOff = true;
++    CLog::Log(LOGWARNING, "DVBridge: HDR over the tunnel: the window of 16 bits could not be made on this graphics "
++                          "card: what Kodi converts to HDR10 goes out through the ordinary output");
++  }
++  if (rejected)
++    DisableHdr10Tunnel(rejected, DVBeginRejectedCode());
++  if (rejected || m_tunnelWindowOff)
++  {
++    m_tunnelWindowAsked = m_hdr10TunnelAsked = false;
++    return false;
++  }
++  m_tunnelWindow = true;
++  KODI::RENDERING::SetOutputFramebuffer(m_dvBridge->WindowFramebuffer());
++  glBindFramebuffer(GL_FRAMEBUFFER, KODI::RENDERING::OutputFramebuffer());
++  m_tunnelPacket.reset();
++  m_tunnelLight.reset();
++  // what these frames take is measured from the start, and the flips of the ordinary output are over
++  m_hdr10TunnelGuard.Reset();
++  m_hdr10TunnelSlowTold = false;
++  m_convStepDrawn = {};
++  if (m_convStep.WantsFlips())
++    m_convStep.Flipped(0, DVRefreshPeriodMs());
++  // (nothing is dithered into 8 bits any more)
++  LinkDitherDecide(true);
++  // (all of the interface is drawn into the new window)
++  if (auto* gui = CServiceBroker::GetGUI())
++    gui->GetWindowManager().MarkDirty();
++  return true;
++}
++
++void CWinSystemGbmGLESContext::TunnelWindowLetGo()
++{
++  if (!m_tunnelWindow.exchange(false))
++    return;
++  KODI::RENDERING::SetOutputFramebuffer(0);
++  glBindFramebuffer(GL_FRAMEBUFFER, 0);
++  if (m_dvBridge)
++    m_dvBridge->SetWindow(false);
++  m_dvFrame = false;
++  if (auto* gui = CServiceBroker::GetGUI())
++    gui->GetWindowManager().MarkDirty();
++}
++
++void CWinSystemGbmGLESContext::TunnelWindowFrame()
++{
++  m_dvFrame = m_dvBridge && m_dvBridge->PrepareWindow();
++  // As RenderHdr10Tunnel() leaves them: nothing of it is kept on the screen in place of a new frame, and its
++  // picture is not known here (a frame of the interface alone counts as one too)
++  m_tunnelSerial = 0;
++  m_dvPrepared = {};
++  m_dvFramePts = DVD_NOPTS_VALUE;
++  m_dvStepFrame = {};
++  m_dvGpuTimerFrame = -1;
++  m_dvDrawnOver = false;
++  // Its conversion steps down by the time of the GPU alone. A refresh that it misses here is the window's: that
++  // goes first (Hdr10TunnelGuardFrame())
++  m_convStepDrawn = {};
++  // The time of the whole frame, from its black (ClearBack()) until it is packed; only of new pictures
++  m_dvFilmFrame.reset();
++  DVGpuTimerCollect();
++  DVGpuTimerTag(false, false, false, false, false, 0, m_lagFrameNs > 0, false, 0, false, 0, false, false, false);
++}
++
+ void CWinSystemGbmGLESContext::SetHDRFrame(const KODI::WINDOWING::HDRFrame& frame)
+ {
+   if (m_outputHandover.HeldHdr10Tunnel())
+@@ -11603,9 +11788,9 @@ KODI::SETTINGS::PROFILES::COMPARE::Route CWinSystemGbmGLESContext::PictureProfil
+   using KODI::SETTINGS::PROFILES::COMPARE::Route;
+   if (m_playSummary.GetState() != KODI::UTILS::PLAYBACK_SUMMARY::State::READY)
+     return Route::UNKNOWN;
+-  if (m_outputHandover.HeldHdr10Tunnel())
++  if (m_outputHandover.HeldHdr10Tunnel() && !m_tunnelWindow)
+     return Route::HDR_TUNNEL;
+-  if (m_dvSignalling && !m_dvMenus)
++  if (m_dvSignalling && !m_tunnelWindow && !m_dvMenus)
+     return m_outputHandover.HeldLowLatency() ? Route::DV_LOW_LATENCY : Route::DV_STANDARD;
+   // (the bridge that draws into the window ends with its renderer: without it, Kodi draws the pictures)
+   if (!m_dvConvertBridge)
+@@ -11897,6 +12082,7 @@ void CWinSystemGbmGLESContext::HoldGpuClock(bool video)
+ 
+ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+ {
++  TunnelWindowLetGo();
+   HoldGpuClock(picture != nullptr);
+   SdrMenusEnd();
+   CLog::Log(LOGDEBUG, "DVBridge: output transition picture={} dv_requested={} state_captured={}",
+@@ -11926,6 +12112,24 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+   // Hades: ... and nothing that the conversion of its pictures made stays engaged for the menus
+   // (PresentRender()); a video that begins takes that back
+   m_dvConvertRelease = !picture;
++  // Hades (3.1.1): HDR over the tunnel goes on with the next output of it, the video's pictures as they are or a
++  // window (HDR10TunnelWindow.h): a renderer configured again (an upscaler, the zoom, a curve), or the next video.
++  // Nothing is restored, and the TV keeps its picture
++  if (picture && m_hdr10TunnelAsked && m_outputHandover.HeldHdr10Tunnel() && !m_dvStartWaits &&
++      VideoOutputKeepsSurface(picture))
++  {
++    m_dvEndDeferred = false;
++    m_dvHandOver = false;
++    // (the GUI is composed for this picture: PQ, or HLG)
++    if (!m_guiCompositing || !m_compositeShader || m_compositeSdrWide ||
++        m_compositeShader->IsPQ() != (picture->color_transfer == AVCOL_TRC_SMPTE2084))
++    {
++      m_compositeShader.reset();
++      SetGuiCompositing(picture->color_transfer);
++    }
++    CLog::Log(LOGDEBUG, "DVBridge: HDR over the tunnel goes on with the output that is set up now");
++    return CWinSystemGbmEGLContext::SetVideoOutput(picture);
++  }
+   // Hades: the menus in Dolby Vision (CDVMenus): a video whose renderer draws natively, in the surface of the
+   // menus, in the signal that they go out in (Standard, Low-Latency, the HDMI 1.4b signalling), takes the output
+   // over from them: nothing is restored, and the TV keeps its picture mode
+@@ -13408,6 +13612,7 @@ void CWinSystemGbmGLESContext::SetDVBridgeSubtitles(const std::optional<std::arr
+ 
+ bool CWinSystemGbmGLESContext::EndDVBridgeAfterVideo()
+ {
++  TunnelWindowLetGo();
+   // Hades: the output goes back to the menus in Dolby Vision, where they go on (CDVMenus::AfterVideo())
+   if (m_outputHandover.HoldsOutput() && DVMenusAfterVideo())
+     return true;
+@@ -14127,7 +14332,7 @@ CDVGuiReuse::Facts CWinSystemGbmGLESContext::GuiReuseFacts() const
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto advanced = component ? component->GetAdvancedSettings() : nullptr;
+   f.setting = !advanced || advanced->m_videoDVGuiReuse;
+-  f.native = m_outputHandover.HoldsOutput();
++  f.native = BridgeDraws();
+   f.compositing = m_guiCompositing && m_compositeShader != nullptr;
+   f.fboReady = m_guiFbo.IsValid() && m_guiFboWidth == m_nWidth && m_guiFboHeight == m_nHeight;
+   f.menus = m_dvMenus || DVMenusSetting();
+@@ -14160,7 +14365,7 @@ void CWinSystemGbmGLESContext::DVGuiReuseTell()
+ {
+   // once a frame, where the GUI is composited: what is told is a change of the reason
+   const std::string text =
+-      m_dvGuiReuse.Declined(CDVGuiReuse::Check(GuiReuseFacts()), m_outputHandover.HoldsOutput());
++      m_dvGuiReuse.Declined(CDVGuiReuse::Check(GuiReuseFacts()), BridgeDraws());
+   if (!text.empty())
+     CLog::Log(LOGINFO, "{}", text);
+ }
+@@ -16090,10 +16295,32 @@ bool CWinSystemGbmGLESContext::SdrAsHdr10Wanted(const VideoPicture& picture, flo
+   if (choice.mode == CSdrAsHdr10::OFF || choice.why != CSdrAsHdr10::Why::NONE || choice.failed)
+     return false;
+   // (not at a rate whose mode the link carried with 8 bits undithered: SdrAsHdr10Update())
++  {
++    std::unique_lock lock(m_sdrAsHdr10Lock);
++    if (m_sdrAsHdr10Link8Hotplugs != DVMenusHotplugs() ||
++        std::find(m_sdrAsHdr10Link8.begin(), m_sdrAsHdr10Link8.end(),
++                  static_cast<int>(std::lround(fps * 1000.0f))) == m_sdrAsHdr10Link8.end())
++      return true;
++  }
++  // Hades (3.1.1): ... but over the tunnel, at 12 bits (HDR10TunnelWindow.h: what it is is asked, not its light)
++  VideoPicture output;
++  output.SetParams(picture);
++  Hdr10PictureOf(output, {}, picture.iWidth, picture.iHeight);
++  const KODI::WINDOWING::GBM::HDR10_TUNNEL::Work work{
++      KODI::WINDOWING::GBM::HDR10_TUNNEL::Drawn::SDR, false,
++      KODI::WINDOWING::GBM::HDR10_TUNNEL::IsLarge(picture.iWidth, picture.iHeight)};
++  return Hdr10TunnelWanted(output, &work);
++}
++
++void CWinSystemGbmGLESContext::SdrAsHdr10KeepLink8()
++{
+   std::unique_lock lock(m_sdrAsHdr10Lock);
+-  return m_sdrAsHdr10Link8Hotplugs != DVMenusHotplugs() ||
+-         std::find(m_sdrAsHdr10Link8.begin(), m_sdrAsHdr10Link8.end(),
+-                   static_cast<int>(std::lround(fps * 1000.0f))) == m_sdrAsHdr10Link8.end();
++  if (const unsigned int hotplugs = DVMenusHotplugs(); m_sdrAsHdr10Link8Hotplugs != hotplugs)
++  {
++    m_sdrAsHdr10Link8.clear();
++    m_sdrAsHdr10Link8Hotplugs = hotplugs;
++  }
++  m_sdrAsHdr10Link8.push_back(static_cast<int>(std::lround(m_sdrAsHdr10Fps * 1000.0f)));
+ }
+ 
+ bool CWinSystemGbmGLESContext::SdrAsHdr10Range(const SdrAsHdr10Choice& choice,
+@@ -16179,15 +16406,7 @@ void CWinSystemGbmGLESContext::SdrAsHdr10Update()
+   if (m_linkDither)
+   {
+     if (!m_sdrAsHdr10FailedTold)
+-    {
+-      std::unique_lock lock(m_sdrAsHdr10Lock);
+-      if (const unsigned int hotplugs = DVMenusHotplugs(); m_sdrAsHdr10Link8Hotplugs != hotplugs)
+-      {
+-        m_sdrAsHdr10Link8.clear();
+-        m_sdrAsHdr10Link8Hotplugs = hotplugs;
+-      }
+-      m_sdrAsHdr10Link8.push_back(static_cast<int>(std::lround(m_sdrAsHdr10Fps * 1000.0f)));
+-    }
++      SdrAsHdr10KeepLink8();
+     SdrAsHdr10Failed("in this mode the link carries HDR at 8 bits, where its gradients would show bands that they do "
+                      "not have in SDR");
+     return;
+@@ -16427,6 +16646,7 @@ void CWinSystemGbmGLESContext::PresentDVEndOfStream()
+ 
+ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+ {
++  TunnelWindowLetGo();
+   // Hades: whatever ends native output ends the menus in Dolby Vision (for a video, unless that hands it
+   // over: m_dvMenusVideo, for the player information)
+   if (std::exchange(m_dvMenus, false))
+@@ -16984,7 +17204,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   const bool native =
+       KODI::WINDOWING::GBM::HDR10_TUNNEL::InfoNativeDolbyVision(m_dvSignalling, tunnel);
+   // A recent copy can already be obsolete after a seek, a fallback or a new movie.
+-  const bool converted = !native && !tunnel && m_dvConvertBridge &&
++  // (Hades 3.1.1: drawn into the window over the tunnel too)
++  const bool converted = !native && (!tunnel || m_tunnelWindow) && m_dvConvertBridge &&
+                          m_dvConvertShown != std::chrono::steady_clock::time_point{} &&
+                          now - m_dvConvertShown < std::chrono::seconds(1) &&
+                          m_dvConvertBridge->CopiedDVPicture();
+@@ -17185,7 +17406,14 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+       std::unique_lock lock(m_outLinkLock);
+       link = m_outLink;
+     }
+-    if (link.Known() && (depth == DVDepth::DEEP || depth == DVDepth::EIGHT))
++    // (Hades 3.1.1: the tunnel carries it: that is what the display takes)
++    if (tunnel)
++    {
++      info["hades.dv.depth"] = std::to_string(KODI::WINDOWING::GBM::HDR10_TUNNEL::LINK_DEPTH);
++      info["hades.dv.depthformat"] =
++          DVBRIDGE::LINK::DisplayName(KODI::WINDOWING::GBM::HDR10_TUNNEL::LINK_FORMAT);
++    }
++    else if (link.Known() && (depth == DVDepth::DEEP || depth == DVDepth::EIGHT))
+     {
+       info["hades.dv.depth"] = std::to_string(link.bpc);
+       info["hades.dv.depthformat"] = DVBRIDGE::LINK::DisplayName(link.format);
+@@ -17196,7 +17424,7 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+       info["hades.dv.depth"] = std::to_string(nvidiaBpc);
+     else
+       info["hades.dv.depth"] = depth == DVDepth::DEEP ? "10" : depth == DVDepth::EIGHT ? "8" : "";
+-    if (depth == DVDepth::EIGHT)
++    if (depth == DVDepth::EIGHT && !tunnel)
+       info["hades.dv.depthwhy"] = HDRShallowWhy();
+   }
+   // Hades: a picture converted to HDR10 or SDR has the light of its scene too
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index e66bd2d6206b5676ff826a82c60cd45e176b53c1..fe16883312519f79abffabf35bf3a48a16365a1e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -13,6 +13,7 @@
+ #include "GuiRest.h" // (Hades)
+ #include "HDR10TunnelGuard.h"
+ #include "HDR10TunnelLink.h"
++#include "HDR10TunnelWindow.h"
+ #include "HotplugRelink.h"
+ #include "SecondScreenPlan.h" // (Hades)
+ #include "StereoRowInterleave.h" // (Hades)
+@@ -198,6 +199,21 @@ public:
+   // GUI compositing for HDR
+   bool SetGuiCompositing(int colorTransfer) override;
+   int GetOutputCodeBits() const override;
++#ifdef HAVE_DVBRIDGE
++  // (Hades 3.1.1: the window of HDR10 over the tunnel (HDR10TunnelWindow.h) has 16 bits, full range, and stays
++  // from frame to frame: nothing of the surface that the frame is packed into is kept)
++  int GetOutputBitDepth() const override
++  {
++    return m_tunnelWindow ? 16 : CWinSystemGbmEGLContext::GetOutputBitDepth();
++  }
++  bool UseLimitedColor() override { return !m_tunnelWindow && CWinSystemGbmEGLContext::UseLimitedColor(); }
++  int GetBufferAge() override { return m_tunnelWindow ? 0 : CWinSystemGbmEGLContext::GetBufferAge(); }
++  void SetDirtyRegions(const CDirtyRegionList& dirtyRegions) override
++  {
++    if (!m_tunnelWindow)
++      CWinSystemGbmEGLContext::SetDirtyRegions(dirtyRegions);
++  }
++#endif
+   bool BeginGuiComposite(bool guiWillRender) override;
+   void EndGuiComposite() override;
+   void CompositeGui() override;
+@@ -323,8 +339,22 @@ public:
+   //! driver, the display, the picture, the mode and what the ordinary output would send. Any
+   //! thread; the
+   //! verdict is told in the log when it changes.
+-  bool Hdr10TunnelWanted(const VideoPicture& picture);
++  //! \param window (Hades 3.1.1) the picture is that of the output of a video drawn into the window
++  //!               (HDR10TunnelWindow.h), with this work; else the bridge draws the picture itself
++  bool Hdr10TunnelWanted(const VideoPicture& picture,
++                         const KODI::WINDOWING::GBM::HDR10_TUNNEL::Work* window = nullptr);
+   bool Hdr10TunnelOwnsOutput() const override;
++  //! Hades (3.1.1): what the renderer that is configured sends over the tunnel, if anything, before its
++  //! SetVideoOutput(), which keeps a tunnel that is there for it: its pictures as they are (direct), or a window
++  //! that it draws into, with this output and this work (output: nullptr for none). Render thread.
++  //! \return whether the window is asked for (never with direct)
++  bool AskHdr10Tunnel(bool direct,
++                      const VideoPicture* output,
++                      const KODI::WINDOWING::GBM::HDR10_TUNNEL::Work& work);
++  //! ... and, after its SetColorimetry(), the window taken: from here until TunnelWindowLetGo() everything is drawn
++  //! into it. false: nothing is changed but the output that SetVideoOutput() set, and it is not asked for again
++  bool TunnelWindowBegin(int transfer);
++  bool TunnelWindowOn() const { return m_tunnelWindow; }
+   //! Hades (2.0): HDR is dithered by Kodi into the 8 bits that an Intel link carries of it
+   //! (LinkDither.h), as decided with the last frame; the renderer asks it with each picture
+   bool LinkDitherTo8() const { return m_linkDither; }
+@@ -353,7 +383,8 @@ public:
+   //! (not while the restoration waits for the change of mode after a video: no frame is there)
+   bool HasCaptureFramebuffer() const override
+   {
+-    return m_outputHandover.HoldsOutput() && !m_dvEndDeferred && !m_dvHandOver && !m_dvStartWaits;
++    // (Hades 3.1.1: nor of a window over the tunnel, whose picture is read as the window's)
++    return BridgeDraws() && !m_dvEndDeferred && !m_dvHandOver && !m_dvStartWaits;
+   }
+   unsigned int GetCaptureFramebuffer(int& width, int& height) override;
+   //! Hades (3.0.1): where the video analyser reads the picture of this frame of native Dolby Vision, or of HDR over the
+@@ -2194,9 +2225,27 @@ private:
+   using Hdr10TunnelLinkKey =
+       std::tuple<KODI::WINDOWING::WholeMultipleDepthKey, std::optional<uint64_t>, bool>;
+   KODI::WINDOWING::GBM::HDR10_TUNNEL::CLinkMemory<Hdr10TunnelLinkKey> m_hdr10TunnelLinks;
+-  uint64_t m_hdr10TunnelToldKey = 0;
+-  int m_hdr10TunnelToldWhy = -1;
++  //! (told of the pictures that the bridge draws, and of the window)
++  std::array<uint64_t, 2> m_hdr10TunnelToldKey{};
++  std::array<int, 2> m_hdr10TunnelToldWhy{-1, -1};
+   int Hdr10TunnelOrdinaryLink(const drmModeModeInfo& mode);
++  //! Hades (3.1.1): the window of HDR10 over the tunnel (HDR10TunnelWindow.h): it is there, the next
++  //! SetVideoOutput() is for it or for the tunnel at all, and the work that it was asked for
++  std::atomic<bool> m_tunnelWindow{false};
++  bool m_tunnelWindowAsked = false;
++  bool m_hdr10TunnelAsked = false;
++  KODI::WINDOWING::GBM::HDR10_TUNNEL::Work m_tunnelWindowWork;
++  //! ... it could not be made on this graphics card, and the modes and works where it did not keep up
++  //! (m_hdr10TunnelLock)
++  std::atomic<bool> m_tunnelWindowOff{false};
++  std::set<uint64_t> m_tunnelWindowSlow;
++  //! The bridge draws the picture that goes out: native output, and not a window over the tunnel
++  bool BridgeDraws() const { return m_outputHandover.HoldsOutput() && !m_tunnelWindow; }
++  void TunnelWindowLetGo();
++  //! ... a frame was drawn into the window: what PresentRender() packs and counts
++  void TunnelWindowFrame();
++  std::string TunnelWindowSlowName(const KODI::WINDOWING::GBM::HDR10_TUNNEL::Work& work);
++  void TunnelWindowTooSlow(const drmModeModeInfo& mode);
+   std::atomic<bool> m_dvViewKeepsOrdinary{false};
+   std::atomic<bool> m_dvSplitKeepsOrdinary{false}; //!< SetDVBridgeSplitKeepsOrdinary()
+   std::chrono::steady_clock::time_point m_dvRestoreRetry; //!< last retry of a failed restore
+@@ -2341,6 +2390,7 @@ private:
+   //! ... the rates of the videos that the link carried with 8 bits undithered, and the hot-plug events then
+   std::vector<int> m_sdrAsHdr10Link8;
+   unsigned int m_sdrAsHdr10Link8Hotplugs = 0;
++  void SdrAsHdr10KeepLink8();
+   bool m_sdrAsHdr10 = false;
+   SdrAsHdr10Choice m_sdrAsHdr10Taken;
+   std::unique_ptr<VideoPicture> m_sdrAsHdr10Source;

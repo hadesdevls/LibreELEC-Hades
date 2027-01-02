@@ -1,0 +1,3261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:37:39 +0000
+Subject: [PATCH] Headphones: a room around the listener, soft or wide
+
+The surround of the headphones played its speakers in the open air, and
+what comes from nowhere but a speaker is easily heard inside the head.
+"Room for headphones" puts them in a room: a soft one, as a living room
+with a carpet and curtains, or a wide one, as a small screening room.
+
+AEListeningRoom.cpp works it out from the size of the room, its walls and
+the head in use. The first reflections are those of a room with the walls
+where they would be, each through the measurements of the head for its
+direction. The end is noise that dies away sooner in the treble, with as
+much in common between the ears as a sound that comes from everywhere.
+In each third of an octave a speaker gives up what its room gives back,
+so neither the tone nor the level changes: 1.2 dB at the most in a third
+of one speaker, 0.2 dB with all of them. The center gets 3 dB less of the
+room than the rest, and the clarity of speech (C50) is 21 dB in the soft
+room and 14 dB in the wide one. The LFE is not in it.
+
+It is worked out in blocks shorter than the time until its first
+reflection, so nothing is late, and before the limiter of the peaks. Its
+filters are made by a thread of their own, and it comes in, changes and
+goes little by little. A seek leaves nothing of it, the end of a track is
+heard whole, and the next song of an album begins without waiting for it
+(CActiveAE::BeginInTheRoom()). Without a room, which is the default, the
+samples are those of before.
+
+It is chosen in the settings, in the window of the listening profile, in
+the audio settings of a video, as the last question of "Help me choose",
+and in the page of a phone. The playback information and the analyzer say
+which one there is. The analyzer never said it, nor any other change of
+the sound, while the playback information was closed: now it says the
+room.
+
+In the audio settings of a video a setting of Hades took the value that
+it was opened with for its default, and its help said so. The two of the
+headphones have their own now.
+---
+ .../resources/strings.po                      |   48 +
+ system/hades/overlays/DialogHadesEars.xml     |   99 +-
+ .../resource.language.es_es/strings.po        |   32 +
+ system/settings/settings.xml                  |   16 +
+ xbmc/cores/AudioEngine/CMakeLists.txt         |    2 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |   36 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |    4 +
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |   36 +
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |   16 +
+ .../Engines/ActiveAE/ActiveAESettings.cpp     |    4 +
+ .../Engines/ActiveAE/ActiveAEStream.h         |    2 +
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |    2 +
+ xbmc/cores/AudioEngine/Utils/AEBinaural.h     |   75 +-
+ xbmc/cores/AudioEngine/Utils/AEHead.cpp       |   72 +-
+ xbmc/cores/AudioEngine/Utils/AEHead.h         |    6 +-
+ .../AudioEngine/Utils/AEListeningRoom.cpp     | 1258 +++++++++++++++++
+ .../cores/AudioEngine/Utils/AEListeningRoom.h |  252 ++++
+ xbmc/dialogs/GUIDialogHadesEars.cpp           |   37 +-
+ xbmc/dialogs/GUIDialogHadesEars.h             |    6 +-
+ xbmc/dialogs/GUIDialogHadesScopesSound.cpp    |   17 +-
+ xbmc/network/hadesweb/Orders.h                |    3 +-
+ xbmc/network/hadesweb/WebEars.cpp             |   22 +-
+ xbmc/settings/DisplaySettings.cpp             |    1 +
+ xbmc/settings/HadesEars.cpp                   |  207 ++-
+ xbmc/settings/HadesEars.h                     |   29 +-
+ xbmc/settings/Settings.cpp                    |    4 +-
+ xbmc/settings/Settings.h                      |    2 +
+ xbmc/settings/SoundChanges.h                  |    3 +
+ xbmc/video/dialogs/GUIDialogAudioSettings.cpp |   20 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |    3 +
+ 30 files changed, 2243 insertions(+), 71 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEListeningRoom.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEListeningRoom.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index f26cd42da68944741e55ccb8a2348f77dc37a9d6..e8ac1bf2ab0ae13287fb7f52f0ab25cd4a58b537 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -33770,6 +33770,54 @@ msgctxt "#66541"
+ msgid "How much the fine detail is strengthened after the picture is enlarged. 0 is the picture as the video has it."
+ msgstr ""
+ 
++#. Hades: Setting under "Binaural audio for headphones" #67448: a room around the listener, whose sound is added to that of each speaker. Also the audio settings of a video
++#: system/settings/settings.xml
++msgctxt "#66542"
++msgid "Room for headphones"
++msgstr ""
++
++#. Hades: Help of #66542, with the names of #66544 and #66545. Also under the row #66546 of the window "Listening profile" #67812
++#: system/settings/settings.xml
++msgctxt "#66543"
++msgid "Hear the speakers in a room, and less inside your head. Soft is a small one, made for listening. Wide is a large one, like a private cinema. Voices stay clear."
++msgstr ""
++
++#. Hades: Value of #66542: a small room, heard a little
++#: system/settings/settings.xml
++msgctxt "#66544"
++msgid "Soft"
++msgstr ""
++
++#. Hades: Value of #66542: a large room, heard more
++#: system/settings/settings.xml
++msgctxt "#66545"
++msgid "Wide"
++msgstr ""
++
++#. Hades: Row of the window "Listening profile" #67812: the room around the listener. {0:s} is #66544, #66545 or #66548. Press it for the next one. Also a line of the analyzer, under where the sound goes
++#: xbmc/dialogs/GUIDialogHadesEars.cpp
++msgctxt "#66546"
++msgid "Room: {0:s}"
++msgstr ""
++
++#. Hades: Last question of "Help me choose" #66171, after the profile. Under it are three cards: #66548, #66544 and #66545
++#: xbmc/dialogs/GUIDialogHadesEars.cpp
++msgctxt "#66547"
++msgid "Now, the room around you. With which one does the sound seem most natural and furthest from your head?"
++msgstr ""
++
++#. Hades: Value of #66542: no room. It says so of the room, where a language needs to know
++#: system/settings/settings.xml
++msgctxt "#66548"
++msgid "Off"
++msgstr ""
++
++#. Hades: Player information (key O), the analyzer and the page of a phone: one of the things that change the sound, as #67412. {0:s} is #66544 or #66545
++#: xbmc/settings/SoundChanges.h
++msgctxt "#66549"
++msgid "headphone room: {0:s}"
++msgstr ""
++
+ #. Hades: a filter for each speaker that makes up for what the room does to its sound. Name of the part of the menu #66700
+ #: xbmc/settings/HadesRoom.cpp
+ msgctxt "#66560"
+diff --git a/system/hades/overlays/DialogHadesEars.xml b/system/hades/overlays/DialogHadesEars.xml
+index ec6756a01fc6e2668b81f95ce19f7236c8af56d2..86244c9bd72e48510f05769de32247603edd73ad 100644
+--- a/system/hades/overlays/DialogHadesEars.xml
++++ b/system/hades/overlays/DialogHadesEars.xml
+@@ -6,7 +6,8 @@
+   from above, and the sound that goes around.
+   While it asks which head is the one of somebody, the property guide is question, and end after the last one: step, ask and
+   hint are the texts, the list 60 has the two heads (Label; Label2 at the end; on: the one that is heard, which is the one
+-  that has the focus), and the button 61 says that there is no difference.
++  that has the focus), and the button 61 says that there is no difference. Then guide is rooms: the list 60 has the three
++  rooms (Label; Label2: that of now), to hear them in the same way.
+   Written for Hades: Copyright (C) 2026 Hades. SPDX-License-Identifier: GPL-2.0-or-later
+ -->
+ <window>
+@@ -210,7 +211,7 @@
+ 					<aligny>top</aligny>
+ 					<autoscroll delay="5000" time="3000" repeat="8000">true</autoscroll>
+ 					<wholelines>true</wholelines>
+-					<visible>!String.IsEqual(Window.Property(guide),end)</visible>
++					<visible>String.IsEqual(Window.Property(guide),question)</visible>
+ 				</control>
+ 				<control type="textbox">
+ 					<top>48</top>
+@@ -222,11 +223,11 @@
+ 					<aligny>top</aligny>
+ 					<autoscroll delay="5000" time="3000" repeat="8000">true</autoscroll>
+ 					<wholelines>true</wholelines>
+-					<visible>String.IsEqual(Window.Property(guide),end)</visible>
++					<visible>!String.IsEqual(Window.Property(guide),question)</visible>
+ 				</control>
+ 				<!-- (at the end there is more to read, and no third answer) -->
+ 				<control type="list" id="60">
+-					<animation effect="slide" end="0,98" time="0" condition="String.IsEqual(Window.Property(guide),end)">Conditional</animation>
++					<animation effect="slide" end="0,98" time="0" condition="!String.IsEqual(Window.Property(guide),question)">Conditional</animation>
+ 					<top>244</top>
+ 					<width>576</width>
+ 					<height>220</height>
+@@ -237,6 +238,96 @@
+ 					<ondown condition="!String.IsEqual(Window.Property(guide),question)">noop</ondown>
+ 					<onleft>noop</onleft>
+ 					<onright>noop</onright>
++					<itemlayout width="192" height="220" condition="String.IsEqual(Window.Property(guide),rooms)">
++						<control type="image">
++							<width>176</width>
++							<height>220</height>
++							<texture border="37" colordiffuse="1FFFFFFF">special://xbmc/system/hades/shapes/r37.png</texture>
++						</control>
++						<control type="label">
++							<left>12</left>
++							<top>38</top>
++							<width>152</width>
++							<height>56</height>
++							<label>$INFO[ListItem.Label]</label>
++							<font>font13</font>
++							<textcolor>FFF7F6F2</textcolor>
++							<align>center</align>
++							<aligny>center</aligny>
++						</control>
++						<control type="textbox">
++							<left>12</left>
++							<top>96</top>
++							<width>152</width>
++							<height>72</height>
++							<label>$INFO[ListItem.Label2]</label>
++							<font>font12</font>
++							<textcolor>FFB4B8C2</textcolor>
++							<align>center</align>
++							<aligny>top</aligny>
++						</control>
++						<control type="image">
++							<left>58</left>
++							<top>186</top>
++							<width>60</width>
++							<height>8</height>
++							<texture border="4" colordiffuse="FFFFDEB3">special://xbmc/system/hades/shapes/bar.png</texture>
++							<visible>String.IsEqual(ListItem.Property(on),true)</visible>
++						</control>
++					</itemlayout>
++					<focusedlayout width="192" height="220" condition="String.IsEqual(Window.Property(guide),rooms)">
++						<control type="image">
++							<width>176</width>
++							<height>220</height>
++							<texture border="37" colordiffuse="1FFFFFFF">special://xbmc/system/hades/shapes/r37.png</texture>
++							<visible>!Control.HasFocus(60)</visible>
++						</control>
++						<control type="image">
++							<width>176</width>
++							<height>220</height>
++							<texture border="37" colordiffuse="FFF7F6F2">special://xbmc/system/hades/shapes/r37.png</texture>
++							<visible>Control.HasFocus(60)</visible>
++						</control>
++						<control type="label">
++							<left>12</left>
++							<top>38</top>
++							<width>152</width>
++							<height>56</height>
++							<label>$INFO[ListItem.Label]</label>
++							<font>font13</font>
++							<textcolor>FF0B0B0D</textcolor>
++							<align>center</align>
++							<aligny>center</aligny>
++							<scroll>true</scroll>
++						</control>
++						<control type="textbox">
++							<left>12</left>
++							<top>96</top>
++							<width>152</width>
++							<height>72</height>
++							<label>$INFO[ListItem.Label2]</label>
++							<font>font12</font>
++							<textcolor>FF3A3D45</textcolor>
++							<align>center</align>
++							<aligny>top</aligny>
++						</control>
++						<control type="image">
++							<left>58</left>
++							<top>186</top>
++							<width>60</width>
++							<height>8</height>
++							<texture border="4" colordiffuse="FFFFDEB3">special://xbmc/system/hades/shapes/bar.png</texture>
++							<visible>String.IsEqual(ListItem.Property(on),true) + !Control.HasFocus(60)</visible>
++						</control>
++						<control type="image">
++							<left>58</left>
++							<top>186</top>
++							<width>60</width>
++							<height>8</height>
++							<texture border="4" colordiffuse="FFB26A00">special://xbmc/system/hades/shapes/bar.png</texture>
++							<visible>String.IsEqual(ListItem.Property(on),true) + Control.HasFocus(60)</visible>
++						</control>
++					</focusedlayout>
+ 					<itemlayout width="288" height="220">
+ 						<control type="image">
+ 							<width>272</width>
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 6ca1af6a268c55538a1aabb1d6439e7a6f34175d..35ad2606eaa9739e23a965dff65be625181f2c5f 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -2095,6 +2095,38 @@ msgctxt "#66541"
+ msgid "How much the fine detail is strengthened after the picture is enlarged. 0 is the picture as the video has it."
+ msgstr "Cuánto se refuerza el detalle fino después de ampliar la imagen. 0 es la imagen tal como viene en el vídeo."
+ 
++msgctxt "#66542"
++msgid "Room for headphones"
++msgstr "Sala para los auriculares"
++
++msgctxt "#66543"
++msgid "Hear the speakers in a room, and less inside your head. Soft is a small one, made for listening. Wide is a large one, like a private cinema. Voices stay clear."
++msgstr "Oyes los altavoces en una sala, y menos dentro de la cabeza. Suave es pequeña, hecha para escuchar. Amplia es grande, como un cine privado. Las voces siguen claras."
++
++msgctxt "#66544"
++msgid "Soft"
++msgstr "Suave"
++
++msgctxt "#66545"
++msgid "Wide"
++msgstr "Amplia"
++
++msgctxt "#66546"
++msgid "Room: {0:s}"
++msgstr "Sala: {0:s}"
++
++msgctxt "#66547"
++msgid "Now, the room around you. With which one does the sound seem most natural and furthest from your head?"
++msgstr "Ahora, la sala que te rodea. ¿Con cuál te parece el sonido más natural y más lejos de tu cabeza?"
++
++msgctxt "#66548"
++msgid "Off"
++msgstr "Apagada"
++
++msgctxt "#66549"
++msgid "headphone room: {0:s}"
++msgstr "sala de los auriculares: {0:s}"
++
+ msgctxt "#66560"
+ msgid "Room correction"
+ msgstr "Corrección de sala"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 2b5f47c410ae8dd0d035662e5315d810bc43f44b..65f857b720b3f5479238a9438c6439eb1a6c85a6 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -8509,6 +8509,22 @@
+           </dependencies>
+           <control type="button" format="action" />
+         </setting>
++        <setting id="audiooutput.hadesheadphoneroom" type="integer" parent="audiooutput.hadesbinaural" label="66542" help="66543">
++          <requirement>HAVE_GBM</requirement>
++          <level>2</level>
++          <default>0</default>
++          <dependencies>
++            <dependency type="enable" setting="audiooutput.hadesbinaural">true</dependency>
++          </dependencies>
++          <constraints>
++            <options>
++              <option label="66548">0</option>
++              <option label="66544">1</option>
++              <option label="66545">2</option>
++            </options>
++          </constraints>
++          <control type="list" format="string" />
++        </setting>
+         <setting id="audiooutput.hadesequalizer" type="action" label="66700" help="66701">
+           <requirement>HAVE_GBM</requirement>
+           <level>2</level>
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index de7c5957e45fbd038f5990a46907c0aed47b6948..e3de437743c2ed306f8ae3a93f170057b6df4875 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -17,6 +17,7 @@ set(SOURCES AEResampleFactory.cpp
+             Utils/AEHeadGuide.cpp
+             Utils/AEHeadStore.cpp
+             Utils/AELimiter.cpp
++            Utils/AEListeningRoom.cpp
+             Utils/AEPackIEC61937.cpp
+             Utils/AEPcmChain.cpp
+             Utils/AEPcmFile.cpp
+@@ -83,6 +84,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEHeadNoise.h
+             Utils/AEHeadStore.h
+             Utils/AELimiter.h
++            Utils/AEListeningRoom.h
+             Utils/AEMicrophone.h
+             Utils/AEPackIEC61937.h
+             Utils/AEPcmChannels.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 616ab21edad169e2ebf49685992b4c6259b728dd..9a7495b1eca4726532fd1f7e62f52c8102ddd425 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3858,6 +3858,40 @@ void CActiveAE::UpdateBinauralStatus()
+   });
+   if (m_binauralActive != active)
+     m_binauralActive = active;
++  int room = 0;
++  for (const auto* stream : m_streams)
++    if (stream->m_started && stream->m_processingBuffers)
++      room = std::max(room, stream->m_processingBuffers->BinauralRoom());
++  if (m_binauralRoom != room)
++    m_binauralRoom = room;
++}
++
++// The song that follows without a gap does not wait for the room of the one before to be quiet:
++// it begins under it, where the last sound was. In the headphones its first sound is late by as
++// much as that last one was.
++void CActiveAE::BeginInTheRoom(CActiveAEStream* stream)
++{
++  using After = CSampleBuffer::After;
++  const auto& queue = stream->m_processingBuffers->m_outputSamples;
++  if (queue.empty() || queue.front()->after == After::NOTHING)
++    return;
++  std::unique_lock lock(stream->m_streamLock);
++  auto* const next = static_cast<CActiveAEStream*>(stream->m_streamSlave);
++  if (!next || !next->m_processingBuffers ||
++      (queue.front()->after == After::LATE && !next->m_processingBuffers->ForHeadphones()))
++    return;
++  // (the output is opened again for one in another format: after all of this one)
++  if (m_settings.config == AE_CONFIG_MATCH && !(next->m_format == stream->m_format))
++    return;
++  next->m_paused = false;
++  stream->m_streamSlave = nullptr;
++  lock.unlock();
++  // Its first packet goes into the same mix
++  for (int step = 0; step < 8 && next->m_processingBuffers->m_outputSamples.empty() &&
++                     next->m_processingBuffers->ProcessBuffers();
++       ++step)
++  {
++  }
+ }
+ 
+ void CActiveAE::ChangeResamplers()
+@@ -4397,6 +4431,7 @@ bool CActiveAE::LimitPauseFade(CActiveAEStream* stream)
+   tail->centerMixLevel = current->centerMixLevel;
+   tail->surroundMixLevel = current->surroundMixLevel;
+   tail->mediaSpeed = current->mediaSpeed;
++  tail->after = current->after;
+   tail->timestamp = current->timestamp;
+   if (tail->timestamp)
+     *tail->timestamp += static_cast<double>(frames - current->pkt_start_offset) * 1000.0 /
+@@ -4457,6 +4492,7 @@ bool CActiveAE::RunStages()
+     }
+     else
+     {
++      BeginInTheRoom(*it);
+       if ((*it)->m_processingBuffers->IsDrained() &&
+           (*it)->m_processingSamples.empty())
+       {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 7376f95b1a4d0da0fb6d4dc1d7c5226c4028eb73..7829c16cf60211b89dd56c004850c80b9cfae171 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -454,6 +454,7 @@ public:
+   std::pair<std::string, std::vector<uint8_t>> PassthroughDisplay() const override;
+   bool HasStereoAudioChannelCount() override;
+   bool IsBinauralActive() const override { return m_binauralActive; }
++  int BinauralRoom() const override { return m_binauralRoom; }
+   bool PlaysHeights() const override;
+   bool HasHDAudioChannelCount() override;
+   bool SupportsQualityLevel(enum AEQuality level) override;
+@@ -725,6 +726,8 @@ protected:
+   bool IsOpenedFor(const std::string& device) const;
+   bool HeadphonesChanged();
+   void UpdateBinauralStatus();
++  //! Hades: what is left of a stream is what the room of the headphones gives back of it
++  void BeginInTheRoom(CActiveAEStream* stream);
+   void ConfigureLowLatency();
+ 
+   bool RunStages();
+@@ -767,6 +770,7 @@ protected:
+   int m_state;
+   std::atomic<bool> m_noSink{false}; //!< m_state for other threads, see HasNoSink()
+   std::atomic<bool> m_binauralActive{false};
++  std::atomic<int> m_binauralRoom{0}; //!< Hades: AE::EARS::Room
+   std::string m_headphonesRefused; //!< the output of the headphone mode that did not open
+   bool m_headphonesLooked{false}; //!< within one Configure() (HeadphonesChanged())
+   std::atomic<bool> m_headphonesAway{false}; //!< for the players (SupportsRaw())
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 00dcc8396a5b9cf83fd782592b93621f873427f9..01b5ff8b91f0bc5ffca80ccc402058f2650e6a81 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -119,6 +119,7 @@ void CActiveAEBufferPool::ReturnBuffer(CSampleBuffer *buffer)
+   buffer->pkt->nb_samples = 0;
+   buffer->pkt->pause_burst_ms = 0;
+   buffer->mixTail = false;
++  buffer->after = CSampleBuffer::After::NOTHING;
+   m_freeSamples.push_back(buffer);
+ }
+ 
+@@ -264,6 +265,24 @@ bool CActiveAEBufferPoolResample::DrainingBinaural() const
+   return Binaural() && m_drain && (m_binaural->Tail() || m_procSample || !m_empty);
+ }
+ 
++int CActiveAEBufferPoolResample::BinauralRoom() const
++{
++  return Binaural() ? static_cast<int>(m_binaural->Room()) : 0;
++}
++
++// Another room was chosen, or that of another head is ready. Until then the one that there is
++// stays: it is made by a thread of its own (AE::EARS::RoomInUse).
++void CActiveAEBufferPoolResample::FollowRoom()
++{
++  auto& inUse = AE::EARS::RoomInUse::Get();
++  const uint64_t version = inUse.Version();
++  if (m_room == version)
++    return;
++  std::shared_ptr<const AE::EARS::RoomFilters> room;
++  if (!inUse.For(m_binaural->Head(), room) || m_binaural->ChangeRoom(std::move(room)))
++    m_room = version;
++}
++
+ void CActiveAEBufferPoolResample::JoinSeam(int frames)
+ {
+   const auto& packet = *m_procSample->pkt;
+@@ -328,6 +347,8 @@ void CActiveAEBufferPoolResample::ChangeResampler()
+       m_head = inUse.Version();
+       m_binaural = std::make_unique<CBinaural>(bed, m_format.m_sampleRate, m_format.m_frames,
+                                                inUse.For(m_format.m_sampleRate));
++      m_room.reset();
++      FollowRoom();
+     }
+     // The level chosen for the LFE of a downmix. Off, which is Kodi's default,
+     // leaves it out there. A virtual subwoofer plays it as one in a room does.
+@@ -390,10 +411,16 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+   {
+     // Another head was chosen (CBinaural::Change(): false while it still goes to the last one)
+     if (m_binaural)
++    {
+       if (auto& inUse = AE::EARS::InUse::Get(); inUse.Version() != m_head)
+         if (const auto head = inUse.Version();
+             m_binaural->Change(inUse.For(m_format.m_sampleRate)))
++        {
+           m_head = head;
++          m_room.reset();
++        }
++      FollowRoom();
++    }
+ 
+     int free_samples;
+     if (m_procSample)
+@@ -456,6 +483,15 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+         if (m_changeResampler)
+           free_samples = std::min(
+               free_samples, static_cast<int>(std::lround(m_binaural->Delay())) - m_handed);
++        else if (m_binaural->Room() != AE::EARS::Room::NONE)
++        {
++          const int late = static_cast<int>(std::lround(m_binaural->Delay())) -
++                           static_cast<int>(m_binaural->Drained());
++          m_procSample->after =
++              late > 0 ? CSampleBuffer::After::LATE : CSampleBuffer::After::ROOM;
++          if (late > 0)
++            free_samples = std::min(free_samples, late);
++        }
+         out_samples = static_cast<int>(
+             m_binaural->Drain(m_planes, m_procSample->pkt->planes == 2, free_samples));
+         if (m_changeResampler)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 4edea7f4aa4562e4f798ea5c4903f8a1ecccd394..3e3afcd6e8ec257b3482f80c9a2c527113c37b0a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -73,6 +73,16 @@ public:
+   int pkt_start_offset = 0;
+   int refCount = 0;
+   bool mixTail{false}; //!< Unmixed PCM suffix at the head of a stream queue.
++  //! Hades: what the headphones still play after the last sound of a stream, where their
++  //! speakers stand in a room (CBinaural::Drain()): what that sound is late by, and then what
++  //! the room gives back. What follows begins with it (CActiveAE::BeginInTheRoom()).
++  enum class After : uint8_t
++  {
++    NOTHING,
++    LATE,
++    ROOM
++  };
++  After after{After::NOTHING};
+   double centerMixLevel;
+   double surroundMixLevel; //!< Hades: of the surround channels in a downmix
+   // Media time the samples cover per output time, the speed they were produced at
+@@ -127,6 +137,10 @@ public:
+   void SetBinaural(bool enabled);
+   bool Binaural() const;
+   bool DrainingBinaural() const;
++  //! Hades: it is for the headphones, whether it has played or not
++  bool ForHeadphones() const { return m_binaural && !m_resamplerFailed; }
++  //! Hades: the room that they play it in (AE::EARS::Room)
++  int BinauralRoom() const;
+   //! Hades: the resampler did not open (Init() failed): nothing goes through this pool, neither
+   //! resampled nor as it is, until it is made anew (CActiveAE::ResamplerFailed())
+   bool ResamplerFailed() const { return m_resamplerFailed; }
+@@ -158,6 +172,8 @@ protected:
+   bool m_headphones{false};
+   std::unique_ptr<CBinaural> m_binaural;
+   uint64_t m_head{0}; //!< Hades: AE::EARS::InUse::Version() of what m_binaural plays with
++  std::optional<uint64_t> m_room; //!< Hades: ... and AE::EARS::RoomInUse::Version() of its room
++  void FollowRoom();
+   //! Hades: where the filter of the headphones begins or ends in the middle of a film, the sound
+   //! goes on from the last frame of before, without a step
+   void JoinSeam(int frames);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+index 94e8bc0e213e55ebccb572c0a959ca2fe62bf8e6..ee4b3d48e6b77e990d2b711aef31d5a12d2f7b06 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+@@ -16,6 +16,7 @@
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEHead.h"
++#include "cores/AudioEngine/Utils/AEListeningRoom.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+@@ -207,7 +208,10 @@ void CActiveAESettings::OnSettingChanged(const std::shared_ptr<const CSetting>&
+   // Hades: the filters of the headphones are made here, and not by the thread of the sound
+   if (setting && setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL &&
+       std::static_pointer_cast<const CSettingBool>(setting)->GetValue())
++  {
+     AE::EARS::InUse::Get().Prepare();
++    AE::EARS::RoomInUse::Get().Prepare();
++  }
+ 
+   // Hades: the windowing system decides again which outputs stay on for the sound
+   // (KEEP_OUTPUTS::OutputsForSound()), also where the outputs in use stay the same
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 2e8764f427dd644c15feb760b8e530a1126ca3cb..12434b646456216aecb2f52640d4df7d8ca223ef 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -198,6 +198,8 @@ public:
+   void ForceResampler(bool force);
+   void SetBinaural(bool enabled) { m_resampleBuffers->SetBinaural(enabled); }
+   bool Binaural() const { return m_resampleBuffers->Binaural(); }
++  bool ForHeadphones() const { return m_resampleBuffers->ForHeadphones(); } //!< Hades
++  int BinauralRoom() const { return m_resampleBuffers->BinauralRoom(); } //!< Hades
+   bool HasWork();
+   std::unique_ptr<CActiveAEBufferPool> GetResampleBuffers();
+   std::unique_ptr<CActiveAEBufferPool> GetAtempoBuffers();
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index cf6946fdd49a99db1e2c890dfa87b2954daafc51..caab2cf5174b26ca3af774cb5745bcc1fdbf3ebc 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -389,6 +389,8 @@ private:
+ public:
+   //! True while a stream is actually using the binaural renderer.
+   virtual bool IsBinauralActive() const { return false; }
++  //! Hades: the room that the headphones play it in (AE::EARS::Room), 0 for none
++  virtual int BinauralRoom() const { return 0; }
+ 
+   //! Hades: whether the sound that is decoded now is heard with its speakers overhead apart (the
+   //! headphones of the headphone mode). No output of the engine has such speakers: for one, a decoder
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBinaural.h b/xbmc/cores/AudioEngine/Utils/AEBinaural.h
+index ea473606f4383b442a22be04f4915fb5e393213d..f4fab984288e8bd441365ed0e35ad873faa571ce 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBinaural.h
++++ b/xbmc/cores/AudioEngine/Utils/AEBinaural.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "AEHead.h"
++#include "AEListeningRoom.h"
+ #include "AETruePeak.h"
+ 
+ extern "C"
+@@ -24,6 +25,7 @@ extern "C"
+ #include <cstring>
+ #include <memory>
+ #include <numbers>
++#include <span>
+ #include <utility>
+ #include <vector>
+ 
+@@ -150,6 +152,7 @@ public:
+             unsigned int period,
+             std::shared_ptr<const AE::EARS::Filters> filters)
+     : m_channels(std::popcount(bed)),
++      m_rate(rate),
+       m_period(period),
+       m_fades(rate / 20),
+       m_holdFrames(rate / 40),
+@@ -193,10 +196,41 @@ public:
+     return true;
+   }
+ 
++  //! The head that it plays with, or that it goes over to
++  const std::shared_ptr<const AE::EARS::Filters>& Head() const
++  {
++    return m_next ? m_next : m_filters;
++  }
++
++  // The room that the speakers stand in (EARS::RoomInUse), another one, or none, which is as if
++  // there was no such thing. False: it is still going over to the last one.
++  bool ChangeRoom(std::shared_ptr<const AE::EARS::RoomFilters> room)
++  {
++    if (!m_room)
++    {
++      if (!room)
++        return true;
++      auto places = m_places;
++      places[LFE] = RoomSound::NOWHERE;
++      m_room = std::make_unique<RoomSound>(std::span(places).first(m_channels), m_rate);
++    }
++    const bool changed = m_room->Change(std::move(room), !m_started);
++    if (m_room->Gone())
++      m_room.reset();
++    return changed;
++  }
++  AE::EARS::Room Room() const { return m_room ? m_room->Now() : AE::EARS::Room::NONE; }
++
+   uint8_t** Input() { return m_planes.data(); }
+   double Delay() const { return m_filters->delay + static_cast<double>(m_wait); }
+   // (the low-pass of the LFE is emptied at the last sample of its ringing)
+-  size_t Tail() const { return std::max(m_tail, m_ringing > 1 ? m_ringing - 2 + Taps() : 0); }
++  size_t Tail() const
++  {
++    return std::max({m_tail, m_ringing > 1 ? m_ringing - 2 + Taps() : 0,
++                     m_room ? m_room->Left() : 0});
++  }
++  //! What Drain() gave since the last sound
++  size_t Drained() const { return m_drained; }
+   bool Started() const { return m_started; }
+   //! What the LFE is played at beside the other speakers (1: as they are)
+   void SetLfe(double level) { m_lfe = level; }
+@@ -208,6 +242,9 @@ public:
+     m_tail = 0;
+     m_gain = 1.0;
+     m_hold = 0;
++    m_drained = 0;
++    if (m_room)
++      m_room->Reset();
+     m_bass = {};
+     m_low = {};
+     m_ringing = 0;
+@@ -220,6 +257,9 @@ public:
+   void Render(uint8_t* const* dst, bool planar, size_t frames)
+   {
+     size_t end = m_tail;
++    m_drained = 0;
++    if (m_room)
++      InTheRoom(frames, end);
+     for (size_t c = 0; c < m_channels; ++c)
+       Speaker(c, reinterpret_cast<const float*>(m_planes[c]), frames, end);
+     m_started = true;
+@@ -232,6 +272,17 @@ public:
+   {
+     const size_t frames = std::min({Tail(), capacity, m_period});
+     size_t end = m_tail;
++    if (m_room)
++    {
++      // (what the speakers give in a room ends some samples after the last one)
++      for (size_t c = 0; c < m_channels; ++c)
++        std::fill_n(Plane(c), frames, 0.0f);
++      InTheRoom(frames, end);
++      for (size_t c = 0; c < m_channels; ++c)
++        if (c != LFE)
++          Speaker(c, Plane(c), frames, end);
++    }
++    m_drained += frames;
+     Speaker(LFE, nullptr, frames, end);
+     m_tail = std::max(end, frames) - frames;
+     Emit(dst, planar, frames);
+@@ -248,6 +299,23 @@ private:
+   static constexpr size_t BEFORE = Filters::BEFORE;
+   static constexpr size_t BLOCK = Filters::BLOCK;
+ 
++  // The speakers are played as they are in the room, and it adds what it gives back of them: not
++  // the LFE, which a room this small would only make uneven. The same level as Speaker().
++  using RoomSound = AE::EARS::CRoomSound;
++  static_assert(RoomSound::AHEAD >= REACH, "the limiter looks ahead");
++  void InTheRoom(size_t frames, size_t& end)
++  {
++    std::array<float*, MOST> planes{};
++    for (size_t c = 0; c < m_channels; ++c)
++      planes[c] = Plane(c);
++    m_room->Play(planes.data(), frames, m_mix.data(), 0.5);
++    if (m_room->Left() > 0)
++      end = std::max(end, frames + RoomSound::AHEAD);
++    if (m_room->Gone())
++      m_room.reset();
++  }
++  float* Plane(size_t c) { return reinterpret_cast<float*>(m_planes[c]); }
++
+   size_t Taps() const { return std::max(m_filters->taps, m_next ? m_next->taps : 0); }
+   void MakeMix()
+   {
+@@ -394,7 +462,7 @@ private:
+     const double c = std::cos(w), s = std::sin(w) / std::numbers::sqrt2;
+     const double b = (1.0 - c) / (2.0 * (1.0 + s));
+     m_lowPass = {b, 2.0 * b, b, -2.0 * c / (1.0 + s), (1.0 - s) / (1.0 + s)};
+-    m_wait = static_cast<size_t>(std::lround(0.0040 * rate));
++    m_wait = AE::EARS::SpeakersWait(rate);
+     m_rings = rate / 20;
+   }
+ 
+@@ -421,6 +489,7 @@ private:
+   static constexpr size_t LFE = 3;
+ 
+   const size_t m_channels;
++  const unsigned int m_rate;
+   const size_t m_period;
+   const size_t m_fades; //!< how long Change() takes, in frames
+   const unsigned int m_holdFrames;
+@@ -430,6 +499,8 @@ private:
+   size_t m_faded{0};
+   std::array<size_t, MOST> m_places{}; //!< of each channel, in EARS::DIRECTIONS
+   size_t m_tail{0};
++  size_t m_drained{0};
++  std::unique_ptr<RoomSound> m_room; //!< nothing: no room, and nothing of this is done
+   double m_gain{1.0};
+   double m_lfe{LFE_IN_A_ROOM};
+   size_t m_wait{0}; //!< of the speakers for the LFE
+diff --git a/xbmc/cores/AudioEngine/Utils/AEHead.cpp b/xbmc/cores/AudioEngine/Utils/AEHead.cpp
+index ed283fe75fd02632f424eb3a6785e7c11c65035d..2923a7d7e740744f9e9790076732708debfce531 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEHead.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEHead.cpp
+@@ -9,6 +9,7 @@
+ #include "AEHead.h"
+ 
+ #include "AEHeadNoise.h"
++#include "AEListeningRoom.h"
+ #include "HadesHrir.h"
+ 
+ #include <algorithm>
+@@ -351,6 +352,48 @@ constexpr std::array<Direction, 32> WALK{{
+     {0, 0},    {0, 20},   {0, 40},  {0, 60},  {0, 90},  {180, 60}, {180, 40}, {180, 0},
+ }};
+ constexpr double STEP = 0.25; //!< seconds from one to the next
++
++//! What both ears hear of a sound in one place, from `first` on, and from the beginning on again
++//! after the end: it goes around again and again
++void Hear(const std::vector<double>& sound,
++          const double* filter,
++          size_t taps,
++          size_t first,
++          std::vector<double>& mix)
++{
++  const size_t frames = mix.size() / 2;
++  for (size_t at = 0; at < sound.size(); ++at)
++    for (size_t tap = 0; tap < taps; ++tap)
++    {
++      const size_t then = first + at + tap;
++      const size_t to = then < frames ? then : then - frames;
++      mix[2 * to] += sound[at] * filter[2 * tap];
++      mix[2 * to + 1] += sound[at] * filter[2 * tap + 1];
++    }
++}
++
++//! ... in a room: what the speaker gives in it, and what it gives back
++void HearInRoom(const std::vector<double>& sound,
++                const Filters& head,
++                const std::shared_ptr<const RoomFilters>& room,
++                size_t place,
++                size_t first,
++                std::vector<double>& mix)
++{
++  const size_t places[] = {place};
++  CRoomSound plays(places, head.sampleRate);
++  (void)plays.Change(room, true);
++  std::vector<float> plane(sound.begin(), sound.end());
++  plane.resize(sound.size() + head.sampleRate / 2);
++  std::vector<double> back(2 * (plane.size() + CRoomSound::AHEAD));
++  float* planes[] = {plane.data()};
++  plays.Play(planes, plane.size(), back.data(), 1.0);
++  Hear({plane.begin(), plane.end()}, &head.from[place][Filters::BEFORE], head.taps, first, mix);
++  // (the speakers of a film wait for their subwoofer, and there is none here)
++  const size_t wait = SpeakersWait(head.sampleRate);
++  for (size_t i = 2 * wait; i < back.size(); ++i)
++    mix[(2 * (first - wait) + mix.size() + i) % mix.size()] += back[i];
++}
+ } // namespace
+ 
+ std::optional<Direction> WalkAt(double seconds)
+@@ -362,7 +405,9 @@ std::optional<Direction> WalkAt(double seconds)
+   return WALK[static_cast<size_t>(std::lround(std::clamp(step, 0.0, WALK.size() - 1.0)))];
+ }
+ 
+-Walk MakeWalk(const Choice& choice, unsigned int rate)
++Walk MakeWalk(const Choice& choice,
++              unsigned int rate,
++              const std::shared_ptr<const RoomFilters>& room)
+ {
+   const auto filters = Make(choice, rate);
+   const size_t step = static_cast<size_t>(std::lround(STEP * rate));
+@@ -374,9 +419,11 @@ Walk MakeWalk(const Choice& choice, unsigned int rate)
+   // Each place has its own noise, which rises and falls with that of its neighbours: the sum
+   // is as loud everywhere, and no two of the same sound comb each other on the way.
+   CNoise noise(rate, 20260101);
++  std::vector<double> sound(2 * step);
++  std::vector<double> inRoom(room ? mix.size() : 0);
+   for (size_t place = 0; place < WALK.size(); ++place)
+   {
+-    const auto& filter = filters->from[Where(WALK[place].azimuth, WALK[place].elevation)];
++    const size_t from = Where(WALK[place].azimuth, WALK[place].elevation);
+     if (place > 0)
+       noise.Settle();
+     walk.steps.push_back({WALK[place], step * place + step});
+@@ -384,23 +431,28 @@ Walk MakeWalk(const Choice& choice, unsigned int rate)
+     {
+       const double level =
+           std::sin(std::numbers::pi * (static_cast<double>(at) + 0.5) / (2.0 * step));
+-      const double in = noise.Next() * level;
+-      for (size_t tap = 0; tap < filters->taps; ++tap)
+-      {
+-        mix[2 * (step * place + at + tap)] += in * filter[Filters::BEFORE + 2 * tap];
+-        mix[2 * (step * place + at + tap) + 1] += in * filter[Filters::BEFORE + 2 * tap + 1];
+-      }
++      sound[at] = noise.Next() * level;
+     }
++    Hear(sound, &filters->from[from][Filters::BEFORE], filters->taps, step * place, mix);
++    if (room)
++      HearInRoom(sound, *filters, room, from, step * place, inRoom);
+   }
+ 
+   WithBass(mix, rate);
+   double highest = 1e-9;
+   for (const double value : mix)
+     highest = std::max(highest, std::abs(value));
+-  // At -12 dB at the most, and the same from every head: a quiet one is not a better one.
++  // At -12 dB at the most, and the same from every head: a quiet one is not a better one. (nor a
++  // room that is louder: it changes what is heard, and not by how much)
++  if (room)
++  {
++    mix = std::move(inRoom);
++    WithBass(mix, rate);
++  }
+   walk.samples.resize(mix.size());
+   for (size_t i = 0; i < mix.size(); ++i)
+-    walk.samples[i] = static_cast<int16_t>(std::lround(mix[i] / highest * 0.25 * 32767.0));
++    walk.samples[i] = static_cast<int16_t>(
++        std::lround(std::clamp(mix[i] / highest * 0.25, -1.0, 1.0) * 32767.0));
+   return walk;
+ }
+ } // namespace AE::EARS
+diff --git a/xbmc/cores/AudioEngine/Utils/AEHead.h b/xbmc/cores/AudioEngine/Utils/AEHead.h
+index a2f5071515cade28f995cbb3d9ed0b550fa92f4a..3f8e817fbbb014e4a247c9c51ef0148f91bdbf40 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEHead.h
++++ b/xbmc/cores/AudioEngine/Utils/AEHead.h
+@@ -155,7 +155,11 @@ struct Walk
+   std::vector<int16_t> samples; //!< left and right in turns
+   std::vector<Step> steps;
+ };
+-[[nodiscard]] Walk MakeWalk(const Choice& choice, unsigned int rate);
++struct RoomFilters;
++//! \param room that of this head, for the same rate (AEListeningRoom.h); nothing: as it is
++[[nodiscard]] Walk MakeWalk(const Choice& choice,
++                            unsigned int rate,
++                            const std::shared_ptr<const RoomFilters>& room = {});
+ //! Where that sound is after so many seconds, or nothing
+ [[nodiscard]] std::optional<Direction> WalkAt(double seconds);
+ } // namespace AE::EARS
+diff --git a/xbmc/cores/AudioEngine/Utils/AEListeningRoom.cpp b/xbmc/cores/AudioEngine/Utils/AEListeningRoom.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f55a589aeef1252a29e7b9b299ab8c266f6cabc
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEListeningRoom.cpp
+@@ -0,0 +1,1258 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AEListeningRoom.h"
++
++#include <algorithm>
++#include <cmath>
++#include <complex>
++#include <cstring>
++#include <numbers>
++#include <random>
++
++namespace AE::EARS
++{
++namespace
++{
++using Complex = std::complex<double>;
++using Vector = std::array<double, 3>; // to the right, ahead, up
++
++constexpr double PI = std::numbers::pi;
++constexpr double SOUND = 343.0; // metres in a second
++
++// What a room is made of: where the walls are, and how soon they are quiet. The times are those
++// that ITU-R BS.1116 gives a listening room of that size: 0.25 s and the cube root of its volume
++// in hundreds of cubic metres.
++struct Plan
++{
++  Vector size; // width, length, height
++  double time; // until 60 dB less, in the middle of the band
++  double away; // from the speakers to the listener
++  Vector listener; // from the middle of the floor: nobody sits right in the middle
++  double less; // what the room gives back under what a speaker gives, in dB
++  double lessCenter; // ... and under the dialog
++};
++constexpr Plan PLANS[]{
++    {{5.2, 6.4, 2.8}, 0.24, 2.1, {0.3, -0.3, 1.2}, 4.0, 7.0},
++    {{7.5, 10.0, 4.0}, 0.36, 2.8, {0.5, -0.5, 1.2}, 1.0, 4.0},
++};
++constexpr const Plan& PlanOf(Room room)
++{
++  return PLANS[room == Room::WIDE ? 1 : 0];
++}
++
++constexpr double SCATTERED = 0.4; // what a wall does not send back as a mirror does
++constexpr double CEILING = 0.5; // it absorbs more than the walls. The floor has a carpet
++constexpr double DULL_HZ = 9000.0; // what each wall takes from the treble
++constexpr double FROM_HZ = 200.0; // the bass is left alone: short rooms only make it uneven
++constexpr double TREBLE_HZ = 5000.0; // above it a room gives half as much back
++constexpr double TREBLE = 0.25; // (of the power)
++
++// The smallest power of two that has all of what is heard of a room, at the rates that are played
++constexpr size_t Length(unsigned int rate)
++{
++  size_t length = 1;
++  while (length < rate * size_t{33} / 100)
++    length *= 2;
++  return length;
++}
++
++// What makes the room of a speaker its own is in what comes first
++constexpr double OWN = 0.085;
++constexpr size_t EarlyBlocks(unsigned int rate, size_t block)
++{
++  return (static_cast<size_t>(OWN * rate) + block - 1) / block;
++}
++constexpr size_t LateBlocks(const Plan& plan, unsigned int rate, size_t block)
++{
++  const auto lasts = static_cast<size_t>((plan.time + 0.012) * rate);
++  const size_t first = block + CRoomSound::AHEAD;
++  return (std::min(lasts, Length(rate)) - first + block - 1) / block - EarlyBlocks(rate, block);
++}
++
++Vector Towards(double azimuth, double elevation)
++{
++  const double a = azimuth * PI / 180.0;
++  const double e = elevation * PI / 180.0;
++  return {std::sin(a) * std::cos(e), std::cos(a) * std::cos(e), std::sin(e)};
++}
++
++double Dot(const Vector& a, const Vector& b)
++{
++  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++}
++
++// FFmpeg's transform, with room for its vectors
++class Turn
++{
++public:
++  explicit Turn(size_t size)
++    : m_size(size),
++      m_in(static_cast<Complex*>(av_calloc(size, sizeof(Complex)))),
++      m_out(static_cast<Complex*>(av_calloc(size, sizeof(Complex))))
++  {
++    const double one = 1;
++    for (const bool back : {false, true})
++    {
++      AVTXContext* context = nullptr;
++      if (av_tx_init(&context, &m_run[back], AV_TX_DOUBLE_FFT, back, static_cast<int>(size), &one,
++                     0) >= 0)
++        m_context[back].reset(context);
++    }
++  }
++  explicit operator bool() const { return m_in && m_out && m_context[0] && m_context[1]; }
++  size_t Size() const { return m_size; }
++  Complex* In() { return m_in.get(); }
++  Complex* Out() { return m_out.get(); }
++  void Run(bool back)
++  {
++    m_run[back](m_context[back].get(), m_out.get(), m_in.get(), sizeof(Complex));
++    if (back)
++      for (size_t i = 0; i < m_size; ++i)
++        m_out.get()[i] /= static_cast<double>(m_size);
++  }
++
++private:
++  struct Free
++  {
++    void operator()(Complex* p) const { av_free(p); }
++    void operator()(AVTXContext* p) const { av_tx_uninit(&p); }
++  };
++  size_t m_size;
++  std::unique_ptr<Complex[], Free> m_in;
++  std::unique_ptr<Complex[], Free> m_out;
++  std::array<std::unique_ptr<AVTXContext, Free>, 2> m_context;
++  std::array<av_tx_fn, 2> m_run{};
++};
++
++using Spectrum = std::vector<Complex>;
++using Ears = std::array<Spectrum, 2>;
++
++// Two sounds in one transform: that of the left ear and that of the right
++Ears Forward(Turn& turn, const double* sound, size_t frames)
++{
++  Complex* const in = turn.In();
++  const size_t size = turn.Size();
++  for (size_t i = 0; i < size; ++i)
++    in[i] = i < frames ? Complex{sound[2 * i], sound[2 * i + 1]} : Complex{};
++  turn.Run(false);
++  const Complex* const out = turn.Out();
++  Ears ears{Spectrum(size / 2 + 1), Spectrum(size / 2 + 1)};
++  for (size_t i = 0; i <= size / 2; ++i)
++  {
++    const Complex a = out[i];
++    const Complex b = std::conj(out[(size - i) % size]);
++    ears[0][i] = 0.5 * (a + b);
++    ears[1][i] = Complex{0, -0.5} * (a - b);
++  }
++  return ears;
++}
++
++// ... and back: both of them in turns, in Out()
++template<typename Left, typename Right>
++void Back(Turn& turn, const Left& left, const Right& right)
++{
++  Complex* const in = turn.In();
++  const size_t size = turn.Size();
++  for (size_t i = 0; i <= size / 2; ++i)
++  {
++    Complex l = left(i);
++    Complex r = right(i);
++    if (i == 0 || i == size / 2)
++      l = l.real(), r = r.real();
++    in[i] = l + Complex{0, 1} * r;
++    if (i != 0 && i != size / 2)
++      in[size - i] = std::conj(l) + Complex{0, 1} * std::conj(r);
++  }
++  turn.Run(true);
++}
++
++struct Image
++{
++  double late; // seconds after the speaker
++  double gain;
++  size_t from; // in DIRECTIONS
++  int walls;
++};
++
++// A speaker in each of the walls that it is seen in, up to the third time. Those that come
++// before ROOM_LATER are of a wall behind a speaker, which a listening room is treated at.
++std::vector<Image> Images(const Plan& plan, Direction speaker)
++{
++  const double volume = plan.size[0] * plan.size[1] * plan.size[2];
++  const double surface = 2 * (plan.size[0] * plan.size[1] + plan.size[0] * plan.size[2] +
++                              plan.size[1] * plan.size[2]);
++  const double between = 4 * volume / surface / SOUND;
++  const double wall = std::pow(10.0, -3 * between / plan.time) * std::sqrt(1 - SCATTERED);
++  const Vector at = Towards(speaker.azimuth, speaker.elevation);
++  const Vector listener{plan.listener[0], plan.listener[1], plan.listener[2] - plan.size[2] / 2};
++  Vector source;
++  for (size_t i = 0; i < 3; ++i)
++  {
++    const double most = plan.size[i] / 2 - 0.15;
++    source[i] = std::clamp(listener[i] + plan.away * at[i], -most, most);
++  }
++  std::vector<Image> images;
++  for (int x = -3; x <= 3; ++x)
++    for (int y = -3; y <= 3; ++y)
++      for (int z = 0; z <= 1; ++z)
++      {
++        const int walls = std::abs(x) + std::abs(y) + z;
++        if (walls == 0 || walls > 3)
++          continue;
++        const std::array<int, 3> times{x, y, z};
++        Vector way;
++        for (size_t i = 0; i < 3; ++i)
++          way[i] = times[i] * plan.size[i] + (times[i] % 2 ? -source[i] : source[i]) - listener[i];
++        const double far = std::sqrt(Dot(way, way));
++        const double late = (far - plan.away) / SOUND;
++        if (late < ROOM_LATER)
++          continue;
++        size_t nearest = 0;
++        double most = -2;
++        for (size_t i = 0; i < DIRECTIONS.size(); ++i)
++          if (const double alike =
++                  Dot(way, Towards(DIRECTIONS[i].azimuth, DIRECTIONS[i].elevation)) / far;
++              alike > most)
++          {
++            most = alike;
++            nearest = i;
++          }
++        images.push_back({late, plan.away / far * std::pow(wall, walls) * (z ? CEILING : 1.0),
++                          nearest, walls});
++      }
++  return images;
++}
++
++// What part of everything around each direction stands for. From below it is as from above.
++std::array<double, DIRECTIONS.size()> Weights()
++{
++  std::array<double, DIRECTIONS.size()> weights{};
++  double all = 0;
++  for (double elevation = -87.5; elevation < 90; elevation += 5)
++    for (double azimuth = -180; azimuth < 180; azimuth += 5)
++    {
++      const Vector way = Towards(azimuth, std::abs(elevation));
++      size_t nearest = 0;
++      double most = -2;
++      for (size_t i = 0; i < DIRECTIONS.size(); ++i)
++        if (const double alike =
++                Dot(way, Towards(DIRECTIONS[i].azimuth, DIRECTIONS[i].elevation));
++            alike > most)
++        {
++          most = alike;
++          nearest = i;
++        }
++      const double part = std::cos(elevation * PI / 180.0);
++      weights[nearest] += part;
++      all += part;
++    }
++  for (double& weight : weights)
++    weight /= all;
++  return weights;
++}
++
++// The sound that comes from everywhere at once, as that head hears it: how much of it there is
++// in each ear, and how much of it is the same in both.
++struct Field
++{
++  static constexpr size_t SIZE = 1024;
++  std::vector<double> left;
++  std::vector<double> right;
++  Spectrum both;
++};
++
++Field FieldOf(const Filters& head)
++{
++  constexpr size_t BINS = Field::SIZE / 2 + 1;
++  Field field{std::vector<double>(BINS), std::vector<double>(BINS), Spectrum(BINS)};
++  const auto weights = Weights();
++  Turn turn(Field::SIZE);
++  if (!turn)
++    return {};
++  for (size_t place = 0; place < DIRECTIONS.size(); ++place)
++  {
++    const Ears ears = Forward(turn, head.from[place].data() + Filters::BEFORE, head.taps);
++    for (size_t i = 0; i < BINS; ++i)
++    {
++      field.left[i] += weights[place] * std::norm(ears[0][i]);
++      field.right[i] += weights[place] * std::norm(ears[1][i]);
++      field.both[i] += weights[place] * ears[0][i] * std::conj(ears[1][i]);
++    }
++  }
++  // Above 1.5 kHz the two ears have nothing in common there, as all the directions of a head
++  // that was measured at 440 of them say. These few ones would leave some of it.
++  for (size_t i = 0; i < BINS; ++i)
++  {
++    const double f = static_cast<double>(i) * head.sampleRate / Field::SIZE;
++    field.both[i] /= 1 + std::pow(f / 1500.0, 8);
++  }
++  return field;
++}
++
++// Parts of the band that die away each at its pace, and add up to all of it.
++constexpr std::array<double, 6> EDGES{350, 900, 2200, 4500, 8000, 12500};
++constexpr size_t BANDS = EDGES.size() + 1;
++
++double Share(size_t band, double f)
++{
++  const auto above = [f](size_t edge)
++  {
++    const double x = std::log2(std::max(f, 1.0) / EDGES[edge]) / 0.8 + 0.5;
++    return 0.5 - 0.5 * std::cos(PI * std::clamp(x, 0.0, 1.0));
++  };
++  return (band == 0 ? 1.0 : above(band - 1)) - (band == EDGES.size() ? 0.0 : above(band));
++}
++
++// The time of a band. The air and the walls take the treble sooner.
++double Lasts(const Plan& plan, size_t band)
++{
++  const double low = band == 0 ? 200.0 : EDGES[band - 1];
++  const double high = band == EDGES.size() ? 18000.0 : EDGES[band];
++  const double x = std::log2(std::sqrt(low * high) / 1000.0); // octaves over 1 kHz
++  double times = 1 + 0.15 * std::clamp((-1 - x) / 1.3, 0.0, 1.0);
++  constexpr std::array<double, 4> TIMES{1.0, 0.97, 0.85, 0.62}; // at 2, 4, 8 and 16 kHz
++  if (x >= 1)
++  {
++    const double at = std::min(x - 1, 2.999);
++    const auto i = static_cast<size_t>(at);
++    times = TIMES[i] + (at - static_cast<double>(i)) * (TIMES[i + 1] - TIMES[i]);
++  }
++  return plan.time * times;
++}
++
++// What a speaker gives to a room that gives `room` of its power back: less of all but the bass,
++// and a little more of the treble, of which the room gives less. Two Butterworth sections whose
++// slopes meet: exactly as much as what is missing.
++RoomFilters::Shelves EvenFor(double room, unsigned int rate)
++{
++  RoomFilters::Shelves shelves{};
++  {
++    const double k = std::tan(PI * FROM_HZ / rate);
++    const double g = std::pow(1 + room, 0.25);
++    const double a = g * g + std::numbers::sqrt2 * g * k + k * k;
++    shelves[0] = {(1 + std::numbers::sqrt2 * k + k * k) / a, 2 * (k * k - 1) / a,
++                  (1 - std::numbers::sqrt2 * k + k * k) / a, 2 * (k * k - g * g) / a,
++                  (g * g - std::numbers::sqrt2 * g * k + k * k) / a};
++  }
++  {
++    const double k = std::tan(PI * TREBLE_HZ / rate);
++    const double q = std::sqrt((1 + TREBLE * room) / (1 + room));
++    const double a = q + k;
++    shelves[1] = {(1 + k) / a, (k - 1) / a, 0, (k - q) / a, 0};
++  }
++  return shelves;
++}
++
++// How much of the power of a speaker is missing with them, for each part that is left: what the
++// room gives back. Under 90 Hz it is next to nothing, and it is left out: it would only add to
++// the speaker at one note and take from it at the next one.
++double Missing(const RoomFilters::Shelves& shelves, double turns, unsigned int rate)
++{
++  const Complex z = std::polar(1.0, -2 * PI * turns);
++  double left = 1;
++  for (const auto& s : shelves)
++    left *= std::norm((s[0] + z * (s[1] + z * s[2])) / (1.0 + z * (s[3] + z * s[4])));
++  const double bass = std::max(1 / (1 + std::pow(90.0 / (turns * rate), 8)), 0.03);
++  return std::max((1 / left - 1) * bass, 1e-9);
++}
++
++// Averages of a third of an octave, every twelfth of one
++class Thirds
++{
++public:
++  Thirds(size_t size, unsigned int rate) : m_size(size)
++  {
++    for (double f = 20; f < rate / 2.3; f *= std::exp2(1 / 12.0))
++      m_at.push_back(f * static_cast<double>(size) / rate);
++  }
++  size_t Count() const { return m_at.size(); }
++  double Turns(size_t i) const { return m_at[i] / static_cast<double>(m_size); }
++  template<typename Value>
++  std::vector<double> Of(const Value& value)
++  {
++    m_sums.resize(m_size / 2 + 2);
++    for (size_t i = 0; i <= m_size / 2; ++i)
++      m_sums[i + 1] = m_sums[i] + value(i);
++    std::vector<double> thirds;
++    for (const double at : m_at)
++    {
++      const auto first = std::min(static_cast<size_t>(at * std::exp2(-1 / 6.0)), m_size / 2);
++      const auto last =
++          std::clamp(static_cast<size_t>(at * std::exp2(1 / 6.0)) + 1, first + 1, m_size / 2 + 1);
++      thirds.push_back((m_sums[last] - m_sums[first]) / static_cast<double>(last - first));
++    }
++    return thirds;
++  }
++  // What they say of each bin: straight lines from one to the next, as they are heard
++  std::vector<double> Spread(const std::vector<double>& levels) const
++  {
++    std::vector<double> all(m_size / 2 + 1);
++    size_t i = 0;
++    for (size_t bin = 0; bin < all.size(); ++bin)
++    {
++      const double at = std::clamp(static_cast<double>(bin), m_at.front(), m_at.back());
++      while (i + 2 < m_at.size() && m_at[i + 1] < at)
++        ++i;
++      const double x = std::log(at / m_at[i]) / std::log(m_at[i + 1] / m_at[i]);
++      all[bin] = std::exp(std::log(levels[i]) * (1 - x) + std::log(levels[i + 1]) * x);
++    }
++    return all;
++  }
++
++private:
++  size_t m_size;
++  std::vector<double> m_at; // in bins
++  std::vector<double> m_sums;
++};
++
++// The filter that has these levels and puts all of its energy as early as it can
++Spectrum Earliest(Turn& turn, const std::vector<double>& levels)
++{
++  const size_t size = turn.Size();
++  Complex* const in = turn.In();
++  for (size_t i = 0; i < size; ++i)
++    in[i] = std::log(std::max(levels[i <= size / 2 ? i : size - i], 1e-6));
++  turn.Run(true);
++  const Complex* const out = turn.Out();
++  for (size_t i = 0; i < size; ++i)
++    in[i] = i == 0 || i == size / 2 ? out[i] : i < size / 2 ? 2.0 * out[i] : Complex{};
++  turn.Run(false);
++  Spectrum filter(size / 2 + 1);
++  for (size_t i = 0; i < filter.size(); ++i)
++    filter[i] = std::exp(out[i]);
++  return filter;
++}
++
++// Where a speaker of a film may be: those of CBinaural::PlaceOf()
++constexpr std::array<Direction, 22> SPEAKERS{{
++    {0, 0},   {30, 0},  {-30, 0}, {110, 0}, {-110, 0}, {150, 0},  {-150, 0}, {90, 0},
++    {-90, 0}, {60, 0},  {-60, 0}, {15, 0},  {-15, 0},  {45, 40},  {-45, 40}, {90, 40},
++    {-90, 40}, {135, 40}, {-135, 40}, {0, 40}, {180, 40}, {0, 90},
++}};
++
++// Makes the response of a room to each speaker.
++class Maker
++{
++public:
++  Maker(const Filters& head, Room room)
++    : m_head(head),
++      m_plan(PlanOf(room)),
++      m_rate(head.sampleRate),
++      m_field(FieldOf(head)),
++      m_turn(Length(head.sampleRate)),
++      m_double(2 * Length(head.sampleRate)),
++      m_thirds(2 * Length(head.sampleRate), head.sampleRate)
++  {
++    const size_t block = RoomBlock(m_rate);
++    const size_t first = block + CRoomSound::AHEAD;
++    m_own = first + block * EarlyBlocks(m_rate, block);
++    m_frames = m_own + block * LateBlocks(m_plan, m_rate, block);
++    if (!*this)
++      return;
++    for (size_t side = 0; side < m_late.size(); ++side)
++      m_late[side] = MakeLate(side);
++  }
++  explicit operator bool() const { return !m_field.both.empty() && m_turn && m_double; }
++
++  RoomFilters::Shelves Even(size_t place) const
++  {
++    return EvenFor(std::pow(10.0, -(place == 0 ? m_plan.lessCenter : m_plan.less) / 10), m_rate);
++  }
++
++  // All of them left and right in turns. Of a side: nothing until the speakers have no more of
++  // their own
++  const std::vector<double>& After(size_t side) const { return m_late[side]; }
++
++  // ... and what one of them has of its own, until then
++  std::vector<double> Own(size_t place)
++  {
++    const auto images = Images(m_plan, DIRECTIONS[place]);
++    std::vector<double> response = Mirrors(images, place);
++    Everywhere(response, place, First(images));
++    std::fill(response.begin() + 2 * m_own, response.end(), 0.0);
++
++    // In each third of an octave, as loud as what the speaker leaves for it, together with the
++    // speaker and with what comes after: where they are alike for a moment, they are more than
++    // each of them.
++    std::vector<double> there = Direct(place);
++    const auto alone = Levels(Forward(m_double, there.data(), there.size() / 2));
++    there.resize(2 * m_frames);
++    for (size_t i = 0; i < 2 * m_frames; ++i)
++      there[i] += ShareOf(place) * m_late[SideOf(place)][i];
++    const Ears before = Forward(m_double, there.data(), m_frames);
++    const auto with = Levels(before);
++    const Ears room = Forward(m_double, response.data(), m_turn.Size());
++    const auto here = Levels(room);
++    const auto even = Even(place);
++    std::vector<double> want(m_thirds.Count());
++    std::vector<double> levels(m_thirds.Count());
++    for (size_t i = 0; i < want.size(); ++i)
++    {
++      const double missing = Missing(even, m_thirds.Turns(i), m_rate) * alone[i];
++      want[i] = std::max(alone[i] + missing - with[i], 0.1 * missing);
++      levels[i] = std::sqrt(want[i] / here[i]);
++    }
++    Spectrum filter;
++    for (int again = 0; again < 3; ++again)
++    {
++      filter = Earliest(m_double, m_thirds.Spread(levels));
++      const auto both = m_thirds.Of(
++          [&](size_t i)
++          {
++            return (before[0][i] * std::conj(room[0][i] * filter[i]) +
++                    before[1][i] * std::conj(room[1][i] * filter[i]))
++                .real();
++          });
++      const auto now = m_thirds.Of(
++          [&](size_t i)
++          { return (std::norm(room[0][i]) + std::norm(room[1][i])) * std::norm(filter[i]); });
++      for (size_t i = 0; i < want.size(); ++i)
++      {
++        const double more =
++            (-both[i] + std::sqrt(both[i] * both[i] + now[i] * want[i])) / now[i];
++        levels[i] *= std::clamp(more, 0.5, 2.0);
++      }
++    }
++    return Through(room, levels, SpeakersWait(m_rate), m_own);
++  }
++
++private:
++  std::vector<double> Direct(size_t place) const
++  {
++    std::vector<double> direct(2 * (SpeakersWait(m_rate) + m_head.taps));
++    std::copy_n(m_head.from[place].data() + Filters::BEFORE, 2 * m_head.taps,
++                direct.data() + 2 * SpeakersWait(m_rate));
++    return direct;
++  }
++
++  static double First(const std::vector<Image>& images)
++  {
++    return std::ranges::min_element(images, {}, &Image::late)->late;
++  }
++
++  std::vector<double> Levels(const Ears& ears)
++  {
++    return m_thirds.Of([&](size_t i) { return std::norm(ears[0][i]) + std::norm(ears[1][i]); });
++  }
++
++  // What of a sound is between two frames, once each third of an octave is that much louder
++  std::vector<double> Through(const Ears& ears,
++                              const std::vector<double>& levels,
++                              size_t from,
++                              size_t to)
++  {
++    const Spectrum filter = Earliest(m_double, m_thirds.Spread(levels));
++    Back(
++        m_double, [&](size_t i) { return ears[0][i] * filter[i]; },
++        [&](size_t i) { return ears[1][i] * filter[i]; });
++    std::vector<double> sound(2 * m_frames);
++    for (size_t i = from; i < std::min(to, m_double.Size()); ++i)
++    {
++      sound[2 * i] = m_double.Out()[i].real();
++      sound[2 * i + 1] = m_double.Out()[i].imag();
++    }
++    return sound;
++  }
++
++  // The end of the room for a side: as loud in each third of an octave as its speakers, one
++  // with another, leave for it. (The mirrors have a quarter of the power.)
++  std::vector<double> MakeLate(size_t side)
++  {
++    std::vector<double> want(m_thirds.Count());
++    double speakers = 0;
++    double first = 0;
++    for (const auto& speaker : SPEAKERS)
++    {
++      const size_t place = Where(speaker.azimuth, speaker.elevation);
++      if (SideOf(place) != side || ShareOf(place) != 1.0)
++        continue;
++      const auto direct = Direct(place);
++      const auto levels = Levels(Forward(m_double, direct.data(), direct.size() / 2));
++      const auto even = Even(place);
++      for (size_t i = 0; i < want.size(); ++i)
++        want[i] += 0.75 * Missing(even, m_thirds.Turns(i), m_rate) * levels[i];
++      first += First(Images(m_plan, speaker));
++      ++speakers;
++    }
++    std::vector<double> response(2 * m_turn.Size());
++    Everywhere(response, DIRECTIONS.size() + side, first / speakers);
++    // (from its last frames on nobody hears it: without an edge there)
++    const auto fade = 0.02 * m_rate;
++    for (size_t i = 0; i < response.size(); ++i)
++    {
++      const double left = static_cast<double>(m_frames) - static_cast<double>(i / 2);
++      response[i] *= 0.5 - 0.5 * std::cos(PI * std::clamp(left / fade, 0.0, 1.0));
++    }
++    const Ears room = Forward(m_double, response.data(), m_turn.Size());
++    std::vector<double> levels = Levels(room);
++    for (size_t i = 0; i < want.size(); ++i)
++      levels[i] = std::sqrt(want[i] / speakers / levels[i]);
++    return Through(room, levels, m_own, m_frames);
++  }
++
++  // The first ones, each from the side that it comes from
++  std::vector<double> Mirrors(const std::vector<Image>& images, size_t place) const
++  {
++    const size_t length = m_turn.Size();
++    const double dull = std::exp(-2 * PI * DULL_HZ / m_rate);
++    std::vector<double> sound(2 * length);
++    for (int walls = 3; walls > 0; --walls)
++    {
++      for (const auto& image : images)
++      {
++        const size_t at =
++            SpeakersWait(m_rate) + static_cast<size_t>(std::lround(image.late * m_rate));
++        if (image.walls != walls || at + m_head.taps > length)
++          continue;
++        const double* const from = m_head.from[image.from].data() + Filters::BEFORE;
++        for (size_t i = 0; i < 2 * m_head.taps; ++i)
++          sound[2 * at + i] += image.gain * from[i];
++      }
++      std::array<double, 2> state{};
++      for (size_t i = 0; i < sound.size(); ++i)
++        sound[i] = state[i % 2] = (1 - dull) * sound[i] + dull * state[i % 2];
++    }
++    // What comes from the middle stays there
++    if (const int azimuth = DIRECTIONS[place].azimuth; azimuth == 0 || azimuth == 180)
++    {
++      std::array<double, 2> energy{};
++      for (size_t i = 0; i < sound.size(); ++i)
++        energy[i % 2] += sound[i] * sound[i];
++      if (energy[0] > 0 && energy[1] > 0)
++        for (size_t i = 0; i < sound.size(); ++i)
++          sound[i] *= std::sqrt(0.5 * (energy[0] + energy[1]) / energy[i % 2]);
++    }
++    return sound;
++  }
++
++  // And what has met so many walls that it comes from everywhere: noise, which has no notes of
++  // its own, with as much in common between the ears as such a sound has. It begins with the
++  // first mirror, and the more walls there were, the more of it there is.
++  void Everywhere(std::vector<double>& response, size_t which, double first)
++  {
++    const size_t length = m_turn.Size();
++    const size_t bins = length / 2 + 1;
++    const double volume = m_plan.size[0] * m_plan.size[1] * m_plan.size[2];
++    const double surface =
++        2 * (m_plan.size[0] * m_plan.size[1] + m_plan.size[0] * m_plan.size[2] +
++             m_plan.size[1] * m_plan.size[2]);
++    const double between = 4 * volume / surface / SOUND;
++    // The mirrors that there are at a time, and what is left of each: with the speaker at 1
++    const double power = 4 * PI * SOUND * m_plan.away * m_plan.away / volume / m_rate *
++                         std::pow(10.0, -6 * m_plan.away / SOUND / m_plan.time) *
++                         static_cast<double>(length);
++
++    // (each speaker and each side its own, and the same one each time)
++    std::mt19937_64 numbers(0x4861646573 + which);
++    const auto even = [&numbers] { return static_cast<double>((numbers() >> 11) + 1) * 0x1p-53; };
++    const auto one = [&even]
++    { return std::polar(std::sqrt(-std::log(even())), 2 * PI * even()); };
++    Ears noise{Spectrum(bins), Spectrum(bins)};
++    for (size_t i = 0; i < bins; ++i)
++    {
++      const double at = static_cast<double>(i) * Field::SIZE / static_cast<double>(length);
++      const auto low = std::min(static_cast<size_t>(at), m_field.left.size() - 2);
++      const double x = at - static_cast<double>(low);
++      const double left = m_field.left[low] * (1 - x) + m_field.left[low + 1] * x;
++      const double right = m_field.right[low] * (1 - x) + m_field.right[low + 1] * x;
++      const Complex both = m_field.both[low] * (1 - x) + m_field.both[low + 1] * x;
++      const Complex a = one();
++      const Complex b = one();
++      noise[0][i] = std::sqrt(left) * a;
++      if (left > 0)
++        noise[1][i] = std::conj(both) / std::sqrt(left) * a +
++                      std::sqrt(std::max(right - std::norm(both) / left, 0.0)) * b;
++    }
++    const size_t begins =
++        SpeakersWait(m_rate) + static_cast<size_t>(std::lround(m_head.delay + first * m_rate));
++    for (size_t band = 0; band < BANDS; ++band)
++    {
++      const double lasts = Lasts(m_plan, band);
++      std::vector<double> share(bins);
++      for (size_t i = 0; i < bins; ++i)
++        share[i] = Share(band, static_cast<double>(i) * m_rate / static_cast<double>(length));
++      Back(
++          m_turn, [&](size_t i) { return noise[0][i] * share[i]; },
++          [&](size_t i) { return noise[1][i] * share[i]; });
++      const double level = std::sqrt(power * m_plan.time / lasts);
++      for (size_t i = begins; i < length; ++i)
++      {
++        const double since = static_cast<double>(i - begins) / m_rate;
++        const double gain = level * std::pow(10.0, -3 * (first + since) / lasts) *
++                            std::sqrt(1 - std::pow(1 - SCATTERED, since / between));
++        response[2 * i] += gain * m_turn.Out()[i].real();
++        response[2 * i + 1] += gain * m_turn.Out()[i].imag();
++      }
++    }
++  }
++
++  const Filters& m_head;
++  const Plan& m_plan;
++  const unsigned int m_rate;
++  Field m_field;
++  Turn m_turn;
++  Turn m_double;
++  Thirds m_thirds;
++  size_t m_own{0}; // frames until a speaker has nothing of its own
++  size_t m_frames{0}; // ... and until the end
++  std::array<std::vector<double>, 3> m_late;
++};
++
++typedef float Group
++    __attribute__((vector_size(RoomFilters::GROUP * sizeof(float)), aligned(16), may_alias));
++
++// One spectrum of a speaker through the filters of both ears
++void Add(float* left,
++         float* right,
++         const float* sound,
++         const float* toLeft,
++         const float* toRight,
++         size_t groups)
++{
++  for (size_t i = 0; i < 2 * groups; i += 2)
++  {
++    const Group re = reinterpret_cast<const Group*>(sound)[i];
++    const Group im = reinterpret_cast<const Group*>(sound)[i + 1];
++    const auto add = [&](float* sum, const float* filter)
++    {
++      const Group& a = reinterpret_cast<const Group*>(filter)[i];
++      const Group& b = reinterpret_cast<const Group*>(filter)[i + 1];
++      reinterpret_cast<Group*>(sum)[i] += re * a - im * b;
++      reinterpret_cast<Group*>(sum)[i + 1] += re * b + im * a;
++    };
++    add(left, toLeft);
++    add(right, toRight);
++  }
++}
++
++// The transform of a block gives real and imaginary parts in turns
++void ToGroups(float* spectrum, const float* bins, size_t block)
++{
++  for (size_t i = 0; i <= block; ++i)
++  {
++    float* const group = spectrum + i / RoomFilters::GROUP * 2 * RoomFilters::GROUP;
++    group[i % RoomFilters::GROUP] = bins[2 * i];
++    group[i % RoomFilters::GROUP + RoomFilters::GROUP] = bins[2 * i + 1];
++  }
++}
++void FromGroups(float* bins, const float* spectrum, size_t block)
++{
++  for (size_t i = 0; i <= block; ++i)
++  {
++    const float* const group = spectrum + i / RoomFilters::GROUP * 2 * RoomFilters::GROUP;
++    bins[2 * i] = group[i % RoomFilters::GROUP];
++    bins[2 * i + 1] = group[i % RoomFilters::GROUP + RoomFilters::GROUP];
++  }
++}
++
++// (80 dB under the speaker in all of a block: what is under that is not worked out)
++constexpr double UNHEARD = 1e-8;
++} // namespace
++
++size_t RoomBlock(unsigned int rate)
++{
++  const size_t first = SpeakersWait(rate) + static_cast<size_t>(ROOM_LATER * rate);
++  size_t block = 1;
++  while (2 * block + CRoomSound::AHEAD <= first)
++    block *= 2;
++  return block;
++}
++
++RoomResponse MakeRoomResponse(const Filters& head, Room room, size_t place)
++{
++  Maker maker(head, room);
++  if (room == Room::NONE || !maker)
++    return {};
++  const size_t wait = SpeakersWait(head.sampleRate);
++  RoomResponse response;
++  response.room = maker.Own(place);
++  for (size_t i = 0; i < response.room.size(); ++i)
++    response.room[i] += ShareOf(place) * maker.After(SideOf(place))[i];
++  response.direct.resize(response.room.size());
++  std::copy_n(head.from[place].data() + Filters::BEFORE, 2 * head.taps,
++              response.direct.data() + 2 * wait);
++  // (what the speaker gives with the room is through these, and so is what the room gets)
++  for (const auto& s : maker.Even(place))
++    for (auto* sound : {&response.direct, &response.room})
++      for (size_t ear = 0; ear < 2; ++ear)
++      {
++        std::array<double, 2> state{};
++        for (size_t i = ear; i < sound->size(); i += 2)
++        {
++          const double in = (*sound)[i];
++          const double out = s[0] * in + state[0];
++          state = {s[1] * in - s[3] * out + state[1], s[2] * in - s[4] * out};
++          (*sound)[i] = out;
++        }
++      }
++  return response;
++}
++
++std::shared_ptr<const RoomFilters> MakeRoom(const Filters& head, Room room)
++{
++  const unsigned int rate = head.sampleRate;
++  if (room == Room::NONE || rate < 32000 || rate > 192000)
++    return {};
++  Maker maker(head, room);
++  auto made = std::make_shared<RoomFilters>();
++  made->room = room;
++  made->sampleRate = rate;
++  const size_t block = made->block = RoomBlock(rate);
++  made->early = EarlyBlocks(rate, block);
++  made->late = LateBlocks(PlanOf(room), rate, block);
++  made->groups.resize(made->early + made->late);
++
++  AVTXContext* context = nullptr;
++  av_tx_fn run{};
++  const float scale = 1.f / static_cast<float>(2 * block);
++  if (!maker || av_tx_init(&context, &run, AV_TX_FLOAT_RDFT, 0, static_cast<int>(2 * block), &scale,
++                           0) < 0)
++    return {};
++  const std::unique_ptr<AVTXContext, void (*)(AVTXContext*)> forward(
++      context, [](AVTXContext* p) { av_tx_uninit(&p); });
++  const auto time = RoomFilters::Allocate(2 * block);
++  const auto bins = RoomFilters::Allocate(2 * block + 2);
++  if (!time || !bins)
++    return {};
++
++  // Some blocks of a response, for the next ones of the sound: half of each transform is zeros.
++  // `loud`: the energy of what it is heard with.
++  const auto keep = [&](RoomFilters::Floats& to, const std::vector<double>& response, size_t from,
++                        size_t parts, double loud)
++  {
++    const size_t spectrum = RoomFilters::Spectrum(block);
++    to = RoomFilters::Allocate(2 * parts * spectrum);
++    if (!to)
++      return false;
++    for (size_t part = 0; part < parts; ++part)
++      for (size_t ear = 0; ear < 2; ++ear)
++      {
++        const double* const first = &response[2 * (block * (from + part + 1) + CRoomSound::AHEAD)];
++        for (size_t i = 0; i < block; ++i)
++          time[i] = static_cast<float>(first[2 * i + ear]);
++        std::fill_n(time.get() + block, block, 0.f);
++        run(forward.get(), bins.get(), time.get(), sizeof(float));
++        ToGroups(to.get() + (ear * parts + part) * spectrum, bins.get(), block);
++        double above = 0;
++        size_t heard = block + 1;
++        for (; heard > 0; --heard)
++        {
++          // (each bin stands for two, and the energy of a transform is over its frames)
++          const double re = static_cast<double>(bins[2 * heard - 2]);
++          const double im = static_cast<double>(bins[2 * heard - 1]);
++          above += (re * re + im * im) * static_cast<double>(4 * block);
++          if (above > UNHEARD * loud)
++            break;
++        }
++        auto& groups = made->groups[from + part];
++        groups = std::max(groups, (heard + RoomFilters::GROUP - 1) / RoomFilters::GROUP);
++      }
++    return true;
++  };
++  double least = 1e9;
++  for (size_t place = 0; place < DIRECTIONS.size(); ++place)
++  {
++    double loud = 0;
++    for (const double sample : head.from[place])
++      loud += sample * sample;
++    least = std::min(least, loud);
++    made->even[place] = maker.Even(place);
++    if (!keep(made->from[place], maker.Own(place), 0, made->early, loud))
++      return {};
++  }
++  for (size_t side = 0; side < made->after.size(); ++side)
++    if (!keep(made->after[side], maker.After(side), made->early, made->late, least))
++      return {};
++  return made;
++}
++
++RoomInUse& RoomInUse::Get()
++{
++  static RoomInUse inUse;
++  return inUse;
++}
++
++RoomInUse::~RoomInUse()
++{
++  {
++    std::lock_guard lock(m_lock);
++    m_end = true;
++  }
++  m_asked.notify_all();
++  if (m_worker.joinable())
++    m_worker.join();
++}
++
++void RoomInUse::Use(Room room)
++{
++  if (m_room.exchange(room) == room)
++    return;
++  ++m_version;
++}
++
++void RoomInUse::Prepare()
++{
++  if (m_room == Room::NONE)
++    return;
++  std::shared_ptr<const RoomFilters> ready;
++  for (const unsigned int rate : {48000u, 44100u})
++    (void)For(InUse::Get().For(rate), ready);
++}
++
++const RoomInUse::Made* RoomInUse::Find(const std::shared_ptr<const Filters>& head, Room room)
++{
++  const auto made = std::ranges::find_if(
++      m_made, [&](const Made& one) { return one.head == head && one.room == room; });
++  if (made == m_made.end())
++    return nullptr;
++  std::rotate(made, made + 1, m_made.end());
++  return &m_made.back();
++}
++
++void RoomInUse::Keep(Made made)
++{
++  if (m_made.size() == KEPT)
++    m_made.erase(m_made.begin());
++  m_made.push_back(std::move(made));
++}
++
++bool RoomInUse::For(const std::shared_ptr<const Filters>& head,
++                    std::shared_ptr<const RoomFilters>& filters)
++{
++  const Room room = m_room;
++  if (room == Room::NONE)
++  {
++    filters.reset();
++    return true;
++  }
++  {
++    std::lock_guard lock(m_lock);
++    if (const Made* const made = Find(head, room))
++    {
++      filters = made->filters;
++      return true;
++    }
++    if (const std::pair one{head, room}; std::ranges::find(m_wanted, one) == m_wanted.end())
++      m_wanted.push_back(one);
++    if (!m_worker.joinable())
++      m_worker = std::thread(&RoomInUse::Work, this);
++  }
++  m_asked.notify_one();
++  return false;
++}
++
++std::shared_ptr<const RoomFilters> RoomInUse::Make(const std::shared_ptr<const Filters>& head,
++                                                   Room room)
++{
++  {
++    std::lock_guard lock(m_lock);
++    if (const Made* const made = Find(head, room))
++      return made->filters;
++  }
++  auto filters = MakeRoom(*head, room);
++  std::lock_guard lock(m_lock);
++  if (const Made* const made = Find(head, room))
++    return made->filters;
++  Keep({head, room, filters});
++  return filters;
++}
++
++void RoomInUse::Work()
++{
++  std::unique_lock lock(m_lock);
++  while (true)
++  {
++    m_asked.wait(lock, [this] { return m_end || !m_wanted.empty(); });
++    if (m_end)
++      return;
++    // The last one that was asked for is the one that somebody waits for
++    const auto [head, room] = m_wanted.back();
++    m_wanted.pop_back();
++    lock.unlock();
++    (void)Make(head, room);
++    ++m_version;
++    lock.lock();
++  }
++}
++
++CRoomSound::CRoomSound(std::span<const size_t> places, unsigned int rate)
++  : m_block(RoomBlock(rate)),
++    m_early(EarlyBlocks(rate, RoomBlock(rate))),
++    m_late(LateBlocks(PlanOf(Room::WIDE), rate, RoomBlock(rate))),
++    m_places(places.begin(), places.end()),
++    m_heard(places.size()),
++    m_state(places.size()),
++    m_nextState(places.size())
++{
++  static_assert(LateBlocks(PLANS[1], 32000, 256) < 64 && EarlyBlocks(32000, 256) < 64,
++                "a bit for each block");
++  const size_t size = 2 * m_block;
++  const size_t spectrum = RoomFilters::Spectrum(m_block);
++  const float one = 1;
++  AVTXContext* context = nullptr;
++  if (av_tx_init(&context, &m_forwardRun, AV_TX_FLOAT_RDFT, 0, static_cast<int>(size), &one, 0) < 0)
++    return;
++  m_forward.reset(context);
++  context = nullptr;
++  if (av_tx_init(&context, &m_inverseRun, AV_TX_FLOAT_RDFT, 1, static_cast<int>(size), &one, 0) < 0)
++    return;
++  m_inverse.reset(context);
++  m_input = RoomFilters::Allocate(size * m_places.size());
++  m_earlySound = RoomFilters::Allocate(m_places.size() * m_early * spectrum);
++  m_lateSound = RoomFilters::Allocate(SIDES * m_late * spectrum);
++  m_bins = RoomFilters::Allocate(size + 2);
++  m_time = RoomFilters::Allocate(size);
++  m_sum = RoomFilters::Allocate(2 * spectrum);
++  m_ready = RoomFilters::Allocate(2 * m_block);
++  m_works = m_input && m_earlySound && m_lateSound && m_bins && m_time && m_sum && m_ready;
++}
++
++bool CRoomSound::Change(std::shared_ptr<const RoomFilters> filters, bool atOnce)
++{
++  if (!m_works || (filters && (filters->block != m_block || filters->early != m_early ||
++                               filters->late > m_late)))
++    filters.reset();
++  if (atOnce)
++  {
++    m_filters = std::move(filters);
++    m_next.reset();
++    m_fading = m_begins = false;
++    return true;
++  }
++  if (m_fading)
++    return false;
++  if (filters == m_filters)
++    return true;
++  m_next = std::move(filters);
++  std::ranges::fill(m_nextState, State{});
++  m_faded = 0;
++  m_fading = m_begins = true;
++  return true;
++}
++
++void CRoomSound::Reset()
++{
++  if (m_fading)
++    m_filters = std::exchange(m_next, nullptr);
++  m_fading = m_begins = false;
++  std::ranges::fill(m_state, State{});
++  std::ranges::fill(m_heard, 0);
++  m_lateHeard = {};
++  m_at = 0;
++  m_silent = SIZE_MAX;
++  if (!m_works)
++    return;
++  std::fill_n(m_input.get(), 2 * m_block * m_places.size(), 0.f);
++  std::fill_n(m_ready.get(), 2 * m_block, 0.f);
++}
++
++size_t CRoomSound::Left() const
++{
++  // (a sample is heard from the block after its own on, for as many blocks as the room has)
++  const auto blocks = [](const auto& filters)
++  { return filters ? filters->early + filters->late : 0; };
++  const size_t parts = std::max(blocks(m_filters), blocks(m_next));
++  const size_t lasts = parts == 0 ? 0 : AHEAD + m_block * (parts + 1) - 1;
++  return m_silent >= lasts ? 0 : lasts - m_silent;
++}
++
++void CRoomSound::Even(size_t plane, float* samples, size_t frames)
++{
++  const auto through = [&](const RoomFilters& filters, State& state, const auto& give)
++  {
++    const auto [a, b] = filters.even[m_places[plane]];
++    auto [x, y] = state;
++    for (size_t i = 0; i < frames; ++i)
++    {
++      const double in = static_cast<double>(samples[i]);
++      const double one = a[0] * in + x[0];
++      x = {a[1] * in - a[3] * one + x[1], a[2] * in - a[4] * one};
++      const double two = b[0] * one + y[0];
++      y = {b[1] * one - b[3] * two, 0};
++      give(i, two);
++    }
++    // (silence ends in zeros, not in numbers too small to be fast)
++    for (auto* section : {&x, &y})
++      for (double& value : *section)
++        if (std::abs(value) < 1e-12)
++          value = 0;
++    state = {x, y};
++  };
++  for (size_t i = 0; i < frames; ++i)
++    if (!std::isfinite(samples[i]))
++      samples[i] = 0;
++  if (!m_fading || m_begins)
++  {
++    if (m_filters)
++      through(*m_filters, m_state[plane],
++              [&](size_t i, double out) { samples[i] = static_cast<float>(out); });
++    return;
++  }
++  std::array<std::vector<double>, 2>& both = m_both;
++  for (const bool next : {false, true})
++  {
++    both[next].assign(samples, samples + frames);
++    if (const auto& filters = next ? m_next : m_filters)
++      through(*filters, (next ? m_nextState : m_state)[plane],
++              [&](size_t i, double out) { both[next][i] = out; });
++  }
++  for (size_t i = 0; i < frames; ++i)
++  {
++    const double x = Faded(m_at + i);
++    samples[i] = static_cast<float>(both[0][i] * (1 - x) + both[1][i] * x);
++  }
++}
++
++void CRoomSound::Play(float* const* planes, size_t frames, double* mix, double level)
++{
++  if (!m_works)
++    return;
++  for (size_t done = 0; done < frames;)
++  {
++    const size_t now = std::min(frames - done, m_block - m_at);
++    size_t last = now; // (where the last sound of these frames is: after it there is silence)
++    for (size_t plane = 0; plane < m_places.size(); ++plane)
++    {
++      if (m_places[plane] == NOWHERE)
++        continue;
++      float* const samples = planes[plane] + done;
++      Even(plane, samples, now);
++      float* const input = m_input.get() + (2 * plane + 1) * m_block + m_at;
++      // (a room that was not there fills little by little: what began at once in it would be
++      // heard to begin, each time that it comes back)
++      const bool opens = m_fading && !m_filters;
++      for (size_t i = 0; i < now; ++i)
++      {
++        float sample = samples[i];
++        if (opens)
++          sample =
++              m_begins ? 0.f : static_cast<float>(static_cast<double>(sample) * Faded(m_at + i));
++        // 200 dB under full scale: not a sound, and too small for the vectors to be fast
++        const bool sound = std::abs(sample) > 1e-10f;
++        input[i] = sound ? sample : 0.f;
++        if (sound)
++          last = std::min(last, now - 1 - i);
++      }
++    }
++    m_silent = last < now ? last : m_silent > SIZE_MAX - now ? SIZE_MAX : m_silent + now;
++    const float* const ready = m_ready.get() + 2 * m_at;
++    double* const to = mix + 2 * (done + AHEAD);
++    for (size_t i = 0; i < 2 * now; ++i)
++      to[i] += level * static_cast<double>(ready[i]);
++    m_at += now;
++    done += now;
++    if (m_at == m_block)
++    {
++      m_at = 0;
++      Block();
++    }
++  }
++}
++
++// What one room says of the blocks that there are
++void CRoomSound::Sum(const RoomFilters& filters)
++{
++  const size_t spectrum = RoomFilters::Spectrum(m_block);
++  float* const left = m_sum.get();
++  float* const right = left + spectrum;
++  std::fill_n(left, 2 * spectrum, 0.f);
++  const auto add = [&](const float* sound, const RoomFilters::Floats& filter, size_t part,
++                       size_t parts, size_t groups)
++  {
++    Add(left, right, sound, filter.get() + part * spectrum,
++        filter.get() + (parts + part) * spectrum, groups);
++  };
++  for (size_t plane = 0; plane < m_places.size(); ++plane)
++    if (m_places[plane] != NOWHERE && filters.from[m_places[plane]])
++      for (size_t part = 0; part < m_early; ++part)
++        if ((m_heard[plane] >> part & 1) != 0)
++          add(Early(plane, (m_newest + m_early - part) % m_early), filters.from[m_places[plane]],
++              part, m_early, filters.groups[part]);
++  for (size_t side = 0; side < SIDES; ++side)
++    for (size_t part = 0; part < filters.late; ++part)
++      if ((m_lateHeard[side] >> part & 1) != 0)
++        add(Late(side, (m_lateNewest + m_late - part) % m_late), filters.after[side], part,
++            filters.late, filters.groups[m_early + part]);
++}
++
++// A block is complete: what the room gives while the next one comes in
++void CRoomSound::Block()
++{
++  const size_t spectrum = RoomFilters::Spectrum(m_block);
++  m_newest = (m_newest + 1) % m_early;
++  m_lateNewest = (m_lateNewest + 1) % m_late;
++  for (size_t side = 0; side < SIDES; ++side)
++  {
++    m_lateHeard[side] <<= 1;
++    std::fill_n(Late(side, m_lateNewest), spectrum, 0.f);
++  }
++  bool any = false;
++  for (size_t plane = 0; plane < m_places.size(); ++plane)
++  {
++    const size_t place = m_places[plane];
++    if (place == NOWHERE)
++      continue;
++    // The oldest block of a speaker goes to those of its side, and the new one takes its place
++    float* const sound = Early(plane, m_newest);
++    if ((m_heard[plane] >> (m_early - 1) & 1) != 0)
++    {
++      const size_t side = SideOf(place);
++      m_lateHeard[side] |= 1;
++      float* const late = Late(side, m_lateNewest);
++      const auto share = static_cast<float>(ShareOf(place));
++      for (size_t i = 0; i < spectrum; ++i)
++        late[i] += share * sound[i];
++    }
++    float* const input = m_input.get() + 2 * plane * m_block;
++    const bool heard =
++        std::any_of(input, input + 2 * m_block, [](float sample) { return sample != 0.f; });
++    m_heard[plane] = m_heard[plane] << 1 | (heard ? 1 : 0);
++    any |= m_heard[plane] != 0;
++    if (!heard)
++      continue;
++    m_forwardRun(m_forward.get(), m_bins.get(), input, sizeof(float));
++    ToGroups(sound, m_bins.get(), m_block);
++    std::copy_n(input + m_block, m_block, input);
++  }
++  any |= std::ranges::any_of(m_lateHeard, [](uint64_t blocks) { return blocks != 0; });
++
++  const auto out = [this](const std::shared_ptr<const RoomFilters>& filters, auto add)
++  {
++    if (!filters)
++      return;
++    Sum(*filters);
++    for (size_t ear = 0; ear < 2; ++ear)
++    {
++      FromGroups(m_bins.get(), m_sum.get() + ear * RoomFilters::Spectrum(m_block), m_block);
++      m_inverseRun(m_inverse.get(), m_time.get(), m_bins.get(), 2 * sizeof(float));
++      for (size_t i = 0; i < m_block; ++i)
++        add(m_ready[2 * i + ear], m_time[m_block + i], i);
++    }
++  };
++  std::fill_n(m_ready.get(), 2 * m_block, 0.f);
++  if (m_begins)
++    m_begins = false;
++  else if (m_fading && ++m_faded == FADE)
++  {
++    m_filters = std::exchange(m_next, nullptr);
++    m_state.swap(m_nextState);
++    m_fading = false;
++  }
++  if (!any)
++    return;
++  if (!m_fading || !m_filters)
++  {
++    out(m_fading ? m_next : m_filters, [](float& to, float sample, size_t) { to = sample; });
++    return;
++  }
++  const auto part = [this](size_t i) { return static_cast<float>(Faded(i)); };
++  out(m_filters, [&](float& to, float sample, size_t i) { to += sample * (1 - part(i)); });
++  out(m_next, [&](float& to, float sample, size_t i) { to += sample * part(i); });
++}
++} // namespace AE::EARS
+diff --git a/xbmc/cores/AudioEngine/Utils/AEListeningRoom.h b/xbmc/cores/AudioEngine/Utils/AEListeningRoom.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3057cb6d5bef0e2853029c5b84c63106ab0188f5
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEListeningRoom.h
+@@ -0,0 +1,252 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEHead.h"
++
++#include <array>
++#include <atomic>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <span>
++#include <thread>
++#include <utility>
++#include <vector>
++
++extern "C"
++{
++#include <libavutil/mem.h>
++#include <libavutil/tx.h>
++}
++
++// The room that the speakers of the headphones stand in. Without one they play in the open
++// air, and what comes from nowhere but the speaker is easily heard inside the head.
++namespace AE::EARS
++{
++// As the setting keeps them
++enum class Room
++{
++  NONE = 0,
++  SOFT = 1, //!< a small one, made for listening
++  WIDE = 2, //!< a large one, as that of a private cinema
++};
++[[nodiscard]] constexpr Room RoomOf(int value)
++{
++  return value == 1 ? Room::SOFT : value == 2 ? Room::WIDE : Room::NONE;
++}
++
++// What one of them does to the sound of each speaker, for one head and one sample rate.
++struct RoomFilters
++{
++  struct Free
++  {
++    void operator()(float* p) const { av_free(p); }
++  };
++  using Floats = std::unique_ptr<float[], Free>;
++  //! Zeros, where a transform and vectors want them
++  [[nodiscard]] static Floats Allocate(size_t count)
++  {
++    return Floats(static_cast<float*>(av_calloc(count, sizeof(float))));
++  }
++  // Two sections after another: b0 b1 b2 a1 a2
++  using Shelves = std::array<std::array<double, 5>, 2>;
++  static constexpr size_t GROUP = 8; //!< so many real parts, and then their imaginary parts
++
++  static constexpr size_t Spectrum(size_t block) { return 2 * GROUP * (block / GROUP + 1); }
++
++  Room room{Room::NONE};
++  unsigned int sampleRate{0};
++  size_t block{0}; //!< frames that go through it together
++  size_t early{0}; //!< blocks in which each speaker has its own...
++  size_t late{0}; //!< ... and those after them, in which all those of a side have the same one
++  std::vector<size_t> groups; //!< of the spectrum of each block: above them nothing is heard
++  // What a speaker gives to the room, which the room gives back: with both of them it is as
++  // loud, and sounds the same, as without the room.
++  std::array<Shelves, DIRECTIONS.size()> even{};
++  //! For each direction that a speaker can be at, both ears, each in `early` spectra
++  std::array<Floats, DIRECTIONS.size()> from;
++  //! For each side (SideOf()), both ears, each in `late` spectra
++  std::array<Floats, 3> after;
++};
++
++// Which of the three ends of the room a speaker has: the middle, the left or the right
++[[nodiscard]] constexpr size_t SideOf(size_t place)
++{
++  const int azimuth = DIRECTIONS[place].azimuth;
++  return azimuth == 0 || azimuth == 180 ? 0 : azimuth < 0 ? 1 : 2;
++}
++// ... and how loud, where 1 is that of the sides, and of the dialog in the middle
++[[nodiscard]] constexpr double ShareOf(size_t place)
++{
++  return SideOf(place) == 0 && place != 0 ? 1.4125375446227544 : 1.0;
++}
++
++// The sound of the room gets to the ears this much after that of the speaker at least, in
++// seconds: until then there is the speaker alone.
++inline constexpr double ROOM_LATER = 0.008;
++//! What everything that CBinaural plays waits for its subwoofer
++[[nodiscard]] constexpr size_t SpeakersWait(unsigned int rate)
++{
++  return (rate * size_t{4} + 500) / 1000;
++}
++//! How long a block may be for the room to add no delay: the longest that ends before that
++[[nodiscard]] size_t RoomBlock(unsigned int rate);
++
++// As responses, to measure them: what the speaker gives with the room, and what the room
++// gives back. Left and right in turns, from the moment that the sample goes in.
++struct RoomResponse
++{
++  std::vector<double> direct;
++  std::vector<double> room;
++};
++
++// For all of DIRECTIONS. Tenths of a second of work: never for the audio thread. Nothing for no
++// room, or if it could not be made.
++[[nodiscard]] std::shared_ptr<const RoomFilters> MakeRoom(const Filters& head, Room room);
++[[nodiscard]] RoomResponse MakeRoomResponse(const Filters& head, Room room, size_t place);
++
++// The one of the whole process. Another thread makes it, for the head that plays, and it
++// comes in when it is ready.
++class RoomInUse
++{
++public:
++  static RoomInUse& Get();
++  ~RoomInUse();
++
++  //! From any thread. Nothing that plays stops for it
++  void Use(Room room);
++  [[nodiscard]] Room Now() const noexcept { return m_room; }
++  //! Before headphones play for the first time
++  void Prepare();
++  //! Another number each time that what For() gives may have changed
++  [[nodiscard]] uint64_t Version() const noexcept { return m_version; }
++  // For the audio thread: that of this head. False: not ready yet, and the one that plays (or
++  // none) stays until Version() says something else.
++  [[nodiscard]] bool For(const std::shared_ptr<const Filters>& head,
++                         std::shared_ptr<const RoomFilters>& filters);
++  //! For a thread that can wait for it
++  [[nodiscard]] std::shared_ptr<const RoomFilters> Make(const std::shared_ptr<const Filters>& head,
++                                                        Room room);
++
++private:
++  struct Made
++  {
++    std::shared_ptr<const Filters> head;
++    Room room;
++    std::shared_ptr<const RoomFilters> filters; //!< nothing: it could not be made
++  };
++  static constexpr size_t KEPT = 4;
++
++  void Work();
++  const Made* Find(const std::shared_ptr<const Filters>& head, Room room);
++  void Keep(Made made);
++
++  mutable std::mutex m_lock;
++  std::condition_variable m_asked;
++  std::atomic<Room> m_room{Room::NONE};
++  std::atomic<uint64_t> m_version{0};
++  std::vector<Made> m_made; //!< the last one used, last
++  std::vector<std::pair<std::shared_ptr<const Filters>, Room>> m_wanted;
++  bool m_end{false};
++  std::thread m_worker;
++};
++
++// The room of one stream, as it plays: the last third of a second of each of its speakers.
++class CRoomSound
++{
++public:
++  static constexpr size_t NOWHERE = DIRECTIONS.size(); //!< of one that is not in the room
++  //! The mix gets what the room gives this many frames before it has to go out
++  static constexpr size_t AHEAD = 8;
++
++  //! `places`: of each plane, in DIRECTIONS
++  CRoomSound(std::span<const size_t> places, unsigned int rate);
++
++  // Another room, another head, or none: from one to the other in 50 ms, and what was already
++  // sounding goes on. False: it is still going over to the last one.
++  bool Change(std::shared_ptr<const RoomFilters> filters, bool atOnce);
++  //! There was no room before, there is none now and nothing of one is left
++  [[nodiscard]] bool Gone() const { return !m_filters && !m_fading; }
++  //! The one that is heard, or that it goes over to
++  [[nodiscard]] Room Now() const
++  {
++    const auto& filters = m_fading ? m_next : m_filters;
++    return filters ? filters->room : Room::NONE;
++  }
++  //! Nothing came before the next frame
++  void Reset();
++  // The next frames of every plane. They become what the speakers give in the room, and what
++  // the room gives back (of the frames before them) is added to the mix, left and right in
++  // turns, AHEAD frames later.
++  void Play(float* const* planes, size_t frames, double* mix, double level);
++  //! Frames until nothing of it is heard, where nothing else comes in
++  [[nodiscard]] size_t Left() const;
++
++private:
++  struct Free
++  {
++    void operator()(AVTXContext* p) const { av_tx_uninit(&p); }
++  };
++  using Floats = RoomFilters::Floats;
++  using State = std::array<std::array<double, 2>, 2>;
++  static constexpr size_t FADE = 5; //!< blocks
++  static constexpr size_t SIDES = 3;
++
++  //! How much of the next one there is at a frame of this block
++  double Faded(size_t frame) const
++  {
++    return static_cast<double>(m_faded * m_block + frame) / static_cast<double>(FADE * m_block);
++  }
++  void Even(size_t plane, float* samples, size_t frames);
++  void Block();
++  void Sum(const RoomFilters& filters);
++  float* Early(size_t plane, size_t part) const
++  {
++    return m_earlySound.get() + (plane * m_early + part) * RoomFilters::Spectrum(m_block);
++  }
++  float* Late(size_t side, size_t part) const
++  {
++    return m_lateSound.get() + (side * m_late + part) * RoomFilters::Spectrum(m_block);
++  }
++
++  const size_t m_block;
++  const size_t m_early; //!< blocks of each speaker
++  const size_t m_late; //!< and of each side after them: those of the longest room
++  std::vector<size_t> m_places;
++  std::shared_ptr<const RoomFilters> m_filters;
++  std::shared_ptr<const RoomFilters> m_next;
++  size_t m_faded{0}; //!< blocks
++  bool m_fading{false}; //!< from one to the other...
++  bool m_begins{false}; //!< ... from the next block on
++  bool m_works{false};
++  std::unique_ptr<AVTXContext, Free> m_forward;
++  std::unique_ptr<AVTXContext, Free> m_inverse;
++  av_tx_fn m_forwardRun{};
++  av_tx_fn m_inverseRun{};
++  Floats m_input; //!< of each plane, the block before and the one that is coming in
++  Floats m_earlySound; //!< the spectra of the blocks that came in
++  Floats m_lateSound; //!< ... and of those before them, of all the speakers of each side
++  Floats m_bins;
++  Floats m_time;
++  Floats m_sum; //!< of both ears
++  Floats m_ready; //!< what goes out while a block comes in, both ears in turns
++  std::vector<uint64_t> m_heard; //!< of each plane, a bit for each of those blocks with sound
++  std::array<uint64_t, 3> m_lateHeard{};
++  std::vector<State> m_state;
++  std::vector<State> m_nextState;
++  std::array<std::vector<double>, 2> m_both; //!< the same samples in both of them, as they fade
++  size_t m_newest{0};
++  size_t m_lateNewest{0};
++  size_t m_at{0}; //!< frames of this block that came in
++  size_t m_silent{SIZE_MAX}; //!< frames since the last one with sound
++};
++} // namespace AE::EARS
+diff --git a/xbmc/dialogs/GUIDialogHadesEars.cpp b/xbmc/dialogs/GUIDialogHadesEars.cpp
+index f1ec495254564b86d68acb78e791dfb13b909206..ec5596c6b74d23b0426c4196c4f8da2c9fe1879b 100644
+--- a/xbmc/dialogs/GUIDialogHadesEars.cpp
++++ b/xbmc/dialogs/GUIDialogHadesEars.cpp
+@@ -176,6 +176,8 @@ void CGUIDialogHadesEars::Show()
+                     [on] { on ? CListening::Get().Stop() : CListening::Get().Start(); }});
+     rows.push_back({Label(66171), Label(66172), false, [] { CFinding::Get().Start(); }});
+   }
++  rows.push_back({Label(66546, NameOf(RoomInUse::Get().Now())), Label(66543), false,
++                  [this] { NextRoom(); }, true});
+   for (const Chosen& one : OfHades(m_now))
+     rows.push_back(
+         {NameOf(m_heads, one), AboutOurs(one), m_now == one, [this, one] { Choose(one); }});
+@@ -214,6 +216,7 @@ void CGUIDialogHadesEars::Show()
+       return rows[row].is;
+     return !first && before >= 0 && static_cast<size_t>(before) < m_rows.size() &&
+            (rows[row].label == m_rows[static_cast<size_t>(before)].label ||
++            (rows[row].room && m_rows[static_cast<size_t>(before)].room) ||
+             (before == 0 && row == 0));
+   };
+   int focus = 0;
+@@ -241,7 +244,7 @@ bool CGUIDialogHadesEars::ShowFinding()
+ {
+   auto now = CFinding::Get().Now();
+   if (now && m_finding && now->question == m_finding->question && now->way == m_finding->way &&
+-      now->heads == m_finding->heads)
++      now->heads == m_finding->heads && now->rooms == m_finding->rooms)
+   {
+     // The card that has the focus is the one that is heard. (a phone may go to the other one)
+     CGUIMessage selected(GUI_MSG_ITEM_SELECTED, GetID(), CARDS);
+@@ -276,6 +279,22 @@ bool CGUIDialogHadesEars::ShowFinding()
+     Show();
+     return true;
+   }
++  if (now->rooms)
++  {
++    for (const Room room : ROOMS)
++    {
++      const auto card = std::make_shared<CFileItem>(NameOf(room));
++      card->SetLabel2(room == now->had ? Label(66185) : "");
++      card->SetProperty("on", CVariant{static_cast<size_t>(room) == now->hears});
++      m_cards.Add(card);
++    }
++    SetProperty("guide", CVariant{"rooms"});
++    SetProperty("step", CVariant{Label(66171)});
++    SetProperty("ask", CVariant{Label(66547)});
++    SetProperty("hint", CVariant{Label(66186)});
++    BindCards(now->hears);
++    return true;
++  }
+   const bool ends = now->question == 0;
+   const bool same = ends && now->heads[0] == now->heads[1];
+   for (size_t i = 0; i < (same ? 1 : 2); ++i)
+@@ -295,10 +314,15 @@ bool CGUIDialogHadesEars::ShowFinding()
+                               : now->noDifference ? Label(66183)
+                                                   : Label(66182, NameOf({}, now->heads[0]))});
+   SetProperty("hint", CVariant{Label(ends ? 66186 : 66177)});
+-  CGUIMessage bind(GUI_MSG_LABEL_BIND, GetID(), CARDS, static_cast<int>(now->hears), 0, &m_cards);
++  BindCards(now->hears);
++  return true;
++}
++
++void CGUIDialogHadesEars::BindCards(size_t hears)
++{
++  CGUIMessage bind(GUI_MSG_LABEL_BIND, GetID(), CARDS, static_cast<int>(hears), 0, &m_cards);
+   OnMessage(bind);
+   SET_CONTROL_FOCUS(CARDS, 0);
+-  return true;
+ }
+ 
+ void CGUIDialogHadesEars::Answer(int card)
+@@ -327,6 +351,13 @@ void CGUIDialogHadesEars::Choose(const Chosen& chosen)
+   CListening::Get().Start();
+ }
+ 
++void CGUIDialogHadesEars::NextRoom()
++{
++  const auto now = static_cast<size_t>(RoomInUse::Get().Now());
++  ChooseRoom(ROOMS[(now + 1) % ROOMS.size()]);
++  CListening::Get().Start();
++}
++
+ void CGUIDialogHadesEars::Add()
+ {
+   const std::string title = Label(67817);
+diff --git a/xbmc/dialogs/GUIDialogHadesEars.h b/xbmc/dialogs/GUIDialogHadesEars.h
+index a9e3f0406e14b157ab072056499e25fc9cfbbf73..303172f5073ca969c959d53e60750fa8a3ae1163 100644
+--- a/xbmc/dialogs/GUIDialogHadesEars.h
++++ b/xbmc/dialogs/GUIDialogHadesEars.h
+@@ -24,7 +24,8 @@
+  *
+  * A sound goes around the listener and the drawing says where it is: the head to choose is the one that it is heard
+  * there with. Over a film, it is the film that goes over to the one that is chosen. Whoever does not want to go through
+- * all of them is asked instead ("Help me choose"): two at a time, and moving from one card to the other is hearing it.
++ * all of them is asked instead ("Help me choose"): two at a time, and moving from one card to the other is hearing it. The
++ * room around the listener is chosen here too, in a row and as the last question.
+  */
+ class CGUIDialogHadesEars : public CGUIDialogHadesOverlay
+ {
+@@ -51,12 +52,15 @@ private:
+     std::string note; //!< what is said of it while it has the focus
+     bool is{false}; //!< the one in use
+     std::function<void()> act;
++    bool room{false}; //!< that of the room, whose name changes with it
+   };
+ 
+   void Show(); //!< the rows, where any of them is another
+   bool ShowFinding(); //!< the question and its cards. False: nothing is asked
++  void BindCards(size_t hears);
+   void Answer(int card);
+   void Choose(const AE::EARS::Chosen& chosen);
++  void NextRoom();
+   void Add();
+   void Remove(const AE::EARS::Kept& head);
+   CRect Region();
+diff --git a/xbmc/dialogs/GUIDialogHadesScopesSound.cpp b/xbmc/dialogs/GUIDialogHadesScopesSound.cpp
+index 75573986fd860ee5a59186a2cefdb4b0fa907050..c6e93cab82e7000a971bb27ba4fc4a7a3b76c9eb 100644
+--- a/xbmc/dialogs/GUIDialogHadesScopesSound.cpp
++++ b/xbmc/dialogs/GUIDialogHadesScopesSound.cpp
+@@ -15,6 +15,7 @@
+ #include "ServiceBroker.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/VideoPlayer/HadesSoundPlan.h"
+ #include "dialogs/HadesPanelActions.h"
+ #include "guilib/GUIComponent.h"
+@@ -28,6 +29,7 @@
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+ #include "network/Receiver.h"
++#include "settings/HadesEars.h"
+ #include "settings/HadesPcmMenu.h"
+ #include "settings/HadesVoices.h"
+ #include "utils/HadesPlayerInfo.h"
+@@ -105,6 +107,19 @@ std::string Said(const char* what)
+   return home ? home->GetProperty(what).asString() : std::string();
+ }
+ 
++//! What changes the sound on its way. The playback information says all of it while it is open, and
++//! without it the room of the headphones is still said: it is what they play.
++std::string ChangedOnTheWay(bool headphones)
++{
++  if (std::string said = Said("hades.audio.changed"); !said.empty() || !headphones)
++    return said;
++  const IAE* engine = CServiceBroker::GetActiveAE();
++  const auto room = AE::EARS::RoomOf(engine ? engine->BinauralRoom() : 0);
++  return room == AE::EARS::Room::NONE
++             ? std::string()
++             : StringUtils::Format(Text(66546), AE::EARS::NameOf(room));
++}
++
+ //! How many channels the track that plays says to have
+ int ChannelsNow()
+ {
+@@ -465,7 +480,7 @@ void CGUIDialogHadesScopes::SoundWords()
+                                     ? StringUtils::Format(Text(67578), LayoutOf(m_sound.speakers))
+                                     : "");
+   Set("hades.scopes.sound.both", both ? "yes" : "");
+-  Set("hades.scopes.sound.changed", both ? Said("hades.audio.changed") : "");
++  Set("hades.scopes.sound.changed", both ? ChangedOnTheWay(m_sound.headphones) : "");
+   const std::string lowered =
+       m_sound.loweredDb >= 0.5f
+           ? StringUtils::Format(Text(67489), Number(static_cast<double>(m_sound.loweredDb)))
+diff --git a/xbmc/network/hadesweb/Orders.h b/xbmc/network/hadesweb/Orders.h
+index 0564c7fa01d00da7643310bbf4a7f169b766b1f8..ca1a96e6431ef9a3595ffab4027a92e3b1c087f5 100644
+--- a/xbmc/network/hadesweb/Orders.h
++++ b/xbmc/network/hadesweb/Orders.h
+@@ -249,7 +249,8 @@ enum class Op : uint8_t
+   // the headphones: the head that they play with (WebEars.cpp)
+   EARS_IN = 230, //!< "head", and the name of the file with its measurements (SOFA); it takes what was uploaded
+   EARS_DO = 231, //!< "use" one of its own (0, 1, 2 or hades-1...) or one of the user (its id), "out" one of these, "listen",
+-                 //!< "stop"; and the questions that find one: "find" begins, "hear" 0 or 1, "say" 0, 1 or 2, "back"
++                 //!< "stop", "room" 0 (none), 1 (soft) or 2 (wide); and the questions that find one: "find" begins, "hear"
++                 //!< 0 or 1, "say" 0, 1 or 2, "back". The last one asks for the room: there both are its number
+ 
+   // the room measured with a microphone (WebMeasure.cpp)
+   MEASURE = 233, //!< what came of it
+diff --git a/xbmc/network/hadesweb/WebEars.cpp b/xbmc/network/hadesweb/WebEars.cpp
+index 6fec98ef226742fffef3e50545fed62d18cd89b9..2ec527120b2bbba64724f2af4cf9fd4c487a3e5b 100644
+--- a/xbmc/network/hadesweb/WebEars.cpp
++++ b/xbmc/network/hadesweb/WebEars.cpp
+@@ -126,9 +126,10 @@ Result Find(const Order& order)
+   if (order.name == "find")
+     return finding.Start() ? Result::DONE : Result::NOTHING;
+   const size_t which = order.text.size() == 1 ? static_cast<size_t>(order.text[0] - '0') : 9;
+-  if (order.name != "back" && which > (order.name == "hear" ? 1u : 2u))
++  const auto now = finding.Now();
++  if (order.name != "back" && which > (order.name == "hear" && !(now && now->rooms) ? 1u : 2u))
+     return Result::NOT_THAT;
+-  if (!finding.Now())
++  if (!now)
+     return Result::NOTHING;
+   if (order.name == "hear")
+     finding.Hear(which);
+@@ -159,6 +160,15 @@ Result Do(const Order& order)
+     CListening::Get().Stop();
+     return Result::DONE;
+   }
++  if (order.name == "room")
++  {
++    if (order.text.size() != 1 || order.text[0] < '0' ||
++        order.text[0] >= static_cast<char>('0' + ROOMS.size()))
++      return Result::NOT_THAT;
++    CFinding::Get().Leave();
++    ChooseRoom(ROOMS[static_cast<size_t>(order.text[0] - '0')]);
++    return Result::DONE;
++  }
+   if (order.name != "use" && order.name != "out")
+     return Result::NOT_THAT;
+   if (order.name == "use" && order.text.size() == 1 && order.text[0] >= '0' &&
+@@ -203,6 +213,7 @@ void TellEars(const Tell& tell)
+   {
+     out["now"] = IdIn(now->now);
+     out["ours"] = OURS;
++    out["room"] = static_cast<int>(RoomInUse::Get().Now());
+     CVariant heads(CVariant::VariantTypeArray);
+     for (const Kept& head : now->heads)
+     {
+@@ -222,7 +233,12 @@ void TellEars(const Tell& tell)
+     guide["question"] = finding->question;
+     guide["of"] = CHeadGuide::MOST;
+     guide["hears"] = finding->hears;
+-    if (finding->question == 0)
++    if (finding->rooms)
++    {
++      guide["rooms"] = true;
++      guide["had"] = static_cast<int>(finding->had);
++    }
++    else if (finding->question == 0)
+     {
+       guide["found"] = IdIn(finding->heads[0]);
+       guide["had"] = IdIn(finding->heads[1]);
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index d4ca96067f44a0269d9843e3dee159c244797ace..cd89ec4184cb767d0bd29fcf5ff3c48bfc2133ba 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -598,6 +598,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "audiooutput.hadescentrelevel",
+     "audiooutput.hadesdownmixlevels",
+     "audiooutput.hadesbinaural",
++    "audiooutput.hadesheadphoneroom",
+     "audiooutput.hadessurroundtodolby",
+     "audiooutput.hadespconaudio",
+     "audiooutput.hadeslivepassthrough",
+diff --git a/xbmc/settings/HadesEars.cpp b/xbmc/settings/HadesEars.cpp
+index 93dc30fb4cc083d690677fb63e6e9d88cac30b18..ef9033c880e8417cbc9153d23986d9f82721b05b 100644
+--- a/xbmc/settings/HadesEars.cpp
++++ b/xbmc/settings/HadesEars.cpp
+@@ -104,6 +104,16 @@ std::string FolderOfProfile()
+     folder.pop_back();
+   return folder;
+ }
++
++// What plays takes it, and it is made before anything does where the headphones are on
++void UseRoom()
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  RoomInUse::Get().Use(
++      RoomOf(settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM)));
++  if (settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL))
++    RoomInUse::Get().Prepare();
++}
+ } // namespace
+ 
+ std::string Folder()
+@@ -126,13 +136,23 @@ std::optional<Shown> Look()
+ }
+ 
+ void Choose(const Chosen& chosen)
++{
++  // (whoever chooses one by hand, here or in a phone, needs no more questions)
++  if (!Folder().empty())
++    CFinding::Get().Leave();
++  Keep(chosen);
++}
++
++void Keep(const Chosen& chosen)
+ {
+   const auto folder = Folder();
+   if (folder.empty())
+     return;
+-  // (whoever chooses one by hand, here or in a phone, needs no more questions)
+-  CFinding::Get().Leave();
+   InUse::Get().Use(CHeadStore(folder).Open(chosen));
++  // (its room is another one too)
++  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++          CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL))
++    RoomInUse::Get().Prepare();
+   CWriting::Get().Want(folder, chosen);
+   CServiceBroker::GetJobManager()->Submit([] { CWriting::Get().Write(); }, CJob::PRIORITY_NORMAL);
+ }
+@@ -172,6 +192,17 @@ std::string NameNow()
+              : NameOf({}, {now.head ? IdOf(now.head->number) : std::string(), now.size});
+ }
+ 
++void ChooseRoom(Room room)
++{
++  CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(
++      CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM, static_cast<int>(room));
++}
++
++std::string NameOf(Room room)
++{
++  return Label(room == Room::SOFT ? 66544 : room == Room::WIDE ? 66545 : 66548);
++}
++
+ Brought BringFile(const std::string& file, const std::string& folder)
+ {
+   XFILE::CFile input;
+@@ -273,21 +304,34 @@ bool Remove(const std::string& id)
+ 
+ // ---- the sound that is listened to
+ 
++//! A head, and the room around it
++struct Heard
++{
++  Choice head;
++  Room room{Room::NONE};
++  bool operator==(const Heard&) const = default;
++};
++
+ class CListening::Voice : public CThread
+ {
+ public:
+   explicit Voice(int rounds) : CThread("EarsWalk"), m_rounds(rounds) { Create(); }
+-  Voice(const std::array<Choice, 2>& two, std::optional<Way> way)
++  Voice(std::vector<Heard> several, std::optional<Way> way, size_t first)
+     : CThread("EarsWalk"),
+       m_rounds(0),
+-      m_two(two),
+-      m_way(way)
++      m_several(std::move(several)),
++      m_way(way),
++      m_which(first)
+   {
+     Create();
+   }
+   ~Voice() override { StopThread(); }
+ 
+-  void Pick(size_t which) { m_which = which; }
++  void Pick(size_t which)
++  {
++    if (which < m_several.size())
++      m_which = which;
++  }
+   std::optional<Direction> Where() const
+   {
+     const double at = m_at;
+@@ -317,11 +361,13 @@ private:
+     const auto stream = engine ? engine->MakeStream(format) : nullptr;
+     if (!stream)
+       return;
+-    // (which one it is: of the two that are compared, or the number of the one in use)
+-    auto version = m_two ? m_which.load() : InUse::Get().Version();
+-    std::shared_ptr<const Walk> now = Sound(version);
+-    // (the other one is ready, so that it takes the place of this one at once)
+-    std::shared_ptr<const Walk> other = m_two ? Sound(1 - version) : nullptr;
++    Heard is = Wanted();
++    std::shared_ptr<const Walk> now = Sound(is, m_way);
++    // (the others are ready, so that they take the place of this one at once. What is made meanwhile
++    // takes longer than the output can wait: this one goes on until then)
++    std::vector<std::pair<Heard, std::shared_ptr<Making>>> all;
++    for (const Heard& one : m_several)
++      all.emplace_back(one, one == is ? std::make_shared<Making>(now) : Begin(one, m_way));
+     std::shared_ptr<const Walk> last;
+     unsigned int fading = 0; // Frames until the last one is gone.
+     const size_t frames = now->samples.size() / 2;
+@@ -333,13 +379,21 @@ private:
+     // (a film that begins has the headphones for itself)
+     while (!m_bStop && !SomethingPlays() && (m_rounds == 0 || rounds < m_rounds))
+     {
+-      if (const auto chosen = m_two ? m_which.load() : InUse::Get().Version();
+-          chosen != version && fading == 0)
++      if (const Heard wanted = Wanted(); fading == 0 && !(wanted == is))
+       {
+-        version = chosen;
+-        last = std::exchange(now, m_two ? other : Sound(chosen));
+-        other = last;
+-        fading = FADE;
++        auto one = std::ranges::find(all, wanted, &std::pair<Heard, std::shared_ptr<Making>>::first);
++        if (one == all.end())
++        {
++          // (of those in use only the last one is of any use)
++          all.clear();
++          one = all.emplace(all.end(), wanted, Begin(wanted, m_way));
++        }
++        if (auto ready = one->second->Ready())
++        {
++          is = wanted;
++          last = std::exchange(now, std::move(ready));
++          fading = FADE;
++        }
+       }
+       for (unsigned int n = 0; n < BLOCK; ++n)
+       {
+@@ -386,18 +440,61 @@ private:
+     (void)stream->AddData(&bytes, 0, BLOCK, nullptr);
+   }
+ 
+-  std::shared_ptr<const Walk> Sound(uint64_t which) const
++  //! One that somebody else makes
++  class Making
++  {
++  public:
++    explicit Making(std::shared_ptr<const Walk> made = {}) : m_made(std::move(made)) {}
++    std::shared_ptr<const Walk> Ready()
++    {
++      std::lock_guard lock(m_lock);
++      return m_made;
++    }
++    void Made(std::shared_ptr<const Walk> made)
++    {
++      std::lock_guard lock(m_lock);
++      m_made = std::move(made);
++    }
++
++  private:
++    std::mutex m_lock;
++    std::shared_ptr<const Walk> m_made;
++  };
++
++  //! That which is asked for now: one of those that are compared, or the one in use
++  Heard Wanted() const
++  {
++    return m_several.empty() ? Heard{InUse::Get().Now(), RoomInUse::Get().Now()}
++                             : m_several[m_which];
++  }
++  static std::shared_ptr<const Walk> Sound(const Heard& one, std::optional<Way> way)
+   {
+-    const Choice choice = m_two ? (*m_two)[which] : InUse::Get().Now();
+-    return std::make_shared<const Walk>(m_way ? MakeLoop(choice, *m_way, RATE)
+-                                              : MakeWalk(choice, RATE));
++    if (way)
++      return std::make_shared<const Walk>(MakeLoop(one.head, *way, RATE));
++    const auto room =
++        one.room == Room::NONE ? nullptr : MakeRoom(*Make(one.head, RATE), one.room);
++    return std::make_shared<const Walk>(MakeWalk(one.head, RATE, room));
++  }
++  static std::shared_ptr<Making> Begin(const Heard& one, std::optional<Way> way)
++  {
++    const auto making = std::make_shared<Making>();
++    CServiceBroker::GetJobManager()->Submit(
++        [one, way, wanted = std::weak_ptr(making)]
++        {
++          // (whoever wanted it may have left meanwhile)
++          if (!wanted.expired())
++            if (auto made = Sound(one, way); const auto to = wanted.lock())
++              to->Made(std::move(made));
++        },
++        CJob::PRIORITY_NORMAL);
++    return making;
+   }
+ 
+   static constexpr unsigned int FADE = RATE / 20;
+   const int m_rounds;
+-  const std::optional<std::array<Choice, 2>> m_two; //!< to compare; none: the one in use
++  const std::vector<Heard> m_several; //!< to compare; none: the one in use
+   const std::optional<Way> m_way; //!< none: the sound that goes around
+-  std::atomic<uint64_t> m_which{0}; //!< of the two
++  std::atomic<size_t> m_which{0}; //!< of those
+   std::atomic<double> m_at{-1.0}; //!< seconds of the walk
+   std::atomic<bool> m_ended{false};
+ };
+@@ -424,13 +521,27 @@ void CListening::Compare(const std::array<Chosen, 2>& heads, std::optional<Way>
+   if (folder.empty() || SomethingPlays())
+     return;
+   const CHeadStore store(folder);
+-  m_voice = std::make_unique<Voice>(std::array{store.Open(heads[0]), store.Open(heads[1])}, way);
++  m_voice = std::make_unique<Voice>(
++      std::vector<Heard>{{store.Open(heads[0])}, {store.Open(heads[1])}}, way, 0);
++}
++
++void CListening::CompareRooms(const Chosen& head, Room first)
++{
++  Stop();
++  const auto folder = Folder();
++  if (folder.empty() || SomethingPlays())
++    return;
++  const Choice choice = CHeadStore(folder).Open(head);
++  std::vector<Heard> all;
++  for (const Room room : ROOMS)
++    all.push_back({choice, room});
++  m_voice = std::make_unique<Voice>(std::move(all), std::nullopt, static_cast<size_t>(first));
+ }
+ 
+ void CListening::Pick(size_t which)
+ {
+   if (m_voice)
+-    m_voice->Pick(std::min<size_t>(which, 1));
++    m_voice->Pick(which);
+ }
+ 
+ void CListening::Stop()
+@@ -490,6 +601,8 @@ bool CFinding::Start()
+   if (folder.empty() || CListening::SomethingPlays())
+     return false;
+   m_folder = folder;
++  const auto shown = Look();
++  m_had = shown ? shown->now : Chosen{};
+   m_guide.emplace();
+   Play();
+   return true;
+@@ -514,8 +627,7 @@ void CFinding::Play()
+     CListening::Get().Compare(m_seen.heads, m_seen.way);
+     return;
+   }
+-  const auto shown = Look();
+-  m_seen.heads = {Chosen{IdOf(m_guide->Found()), 1.0}, shown ? shown->now : Chosen{}};
++  m_seen.heads = {Chosen{IdOf(m_guide->Found()), 1.0}, m_had};
+   m_seen.noDifference = m_guide->NoDifference();
+   // (who hears no difference has no reason to change)
+   m_seen.hears = m_seen.noDifference && !(m_seen.heads[0] == m_seen.heads[1]) ? 1 : 0;
+@@ -523,9 +635,19 @@ void CFinding::Play()
+   CListening::Get().Pick(m_seen.hears);
+ }
+ 
++void CFinding::PlayRooms(const Chosen& head)
++{
++  m_seen = {};
++  m_seen.rooms = true;
++  m_seen.heads = {head, head};
++  m_seen.had = RoomInUse::Get().Now();
++  m_seen.hears = static_cast<size_t>(m_seen.had);
++  CListening::Get().CompareRooms(head, m_seen.had);
++}
++
+ void CFinding::Hear(size_t which)
+ {
+-  if (!m_guide || which > 1 || which == m_seen.hears)
++  if (!m_guide || which >= (m_seen.rooms ? ROOMS.size() : 2) || which == m_seen.hears)
+     return;
+   m_seen.hears = which;
+   CListening::Get().Pick(which);
+@@ -541,19 +663,26 @@ void CFinding::Say(Answer answer)
+     Play();
+     return;
+   }
+-  const Chosen found = m_seen.heads[0];
+-  const bool other = !(found == m_seen.heads[1]);
+-  Leave();
+-  if (answer == Answer::FIRST && other)
++  if (m_seen.rooms)
+   {
+-    CLog::Log(LOGINFO, "Headphones: with {}, found by asking", found.id);
+-    Choose(found);
++    Leave();
++    ChooseRoom(ROOMS[static_cast<size_t>(answer)]);
++    return;
++  }
++  // (who came back from the rooms may have taken the other one before)
++  const Chosen kept = m_seen.heads[answer == Answer::FIRST ? 0 : 1];
++  if (const auto shown = Look(); shown && !(shown->now == kept))
++  {
++    if (answer == Answer::FIRST)
++      CLog::Log(LOGINFO, "Headphones: with {}, found by asking", kept.id);
++    Keep(kept);
+   }
++  PlayRooms(kept);
+ }
+ 
+ void CFinding::Back()
+ {
+-  if (m_guide && m_guide->Back())
++  if (m_guide && (m_seen.rooms || m_guide->Back()))
+     Play();
+   else
+     Leave();
+@@ -578,6 +707,7 @@ void EnterProfile()
+   if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+           CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL))
+     InUse::Get().Prepare();
++  UseRoom();
+ #endif
+ }
+ 
+@@ -586,6 +716,7 @@ void LeaveProfile()
+   CFinding::Get().Leave();
+   CListening::Get().Stop();
+   InUse::Get().Use({});
++  RoomInUse::Get().Use(Room::NONE);
+ }
+ 
+ CEarsSettings& CEarsSettings::GetInstance()
+@@ -594,6 +725,12 @@ CEarsSettings& CEarsSettings::GetInstance()
+   return callbacks;
+ }
+ 
++void CEarsSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
++{
++  if (setting && setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM)
++    UseRoom();
++}
++
+ void CEarsSettings::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
+ {
+   if (setting && setting->GetId() == SETTING)
+diff --git a/xbmc/settings/HadesEars.h b/xbmc/settings/HadesEars.h
+index 46c3c91668b8b8d7c1c87f859c2490c077f61623..a10f0c3b3fd7cc9a547bf458e066c661a541aebb 100644
+--- a/xbmc/settings/HadesEars.h
++++ b/xbmc/settings/HadesEars.h
+@@ -10,6 +10,7 @@
+ 
+ #include "cores/AudioEngine/Utils/AEHeadGuide.h"
+ #include "cores/AudioEngine/Utils/AEHeadStore.h"
++#include "cores/AudioEngine/Utils/AEListeningRoom.h"
+ #include "cores/AudioEngine/Utils/AESofa.h"
+ #include "settings/lib/ISettingCallback.h"
+ 
+@@ -41,12 +42,20 @@ struct Shown
+ [[nodiscard]] std::optional<Shown> Look();
+ //! Those that Hades has and `now`, where it is another of its own: in the order that they are shown
+ [[nodiscard]] std::vector<Chosen> OfHades(const Chosen& now);
+-//! What plays goes over to it at once, and it is kept
++//! What plays goes over to it at once, and it is kept. Whoever chooses by hand is not asked any more
+ void Choose(const Chosen& chosen);
++//! ... and the questions go on
++void Keep(const Chosen& chosen);
+ //! "Standard, smaller head", "Head 2", or the name of one of the user
+ [[nodiscard]] std::string NameOf(const std::vector<Kept>& heads, const Chosen& chosen);
+ [[nodiscard]] std::string NameNow();
+ 
++//! The room around the listener, in the order that they are shown
++inline constexpr std::array<Room, 3> ROOMS{Room::NONE, Room::SOFT, Room::WIDE};
++//! It is a setting: what plays goes over to it as soon as it is ready
++void ChooseRoom(Room room);
++[[nodiscard]] std::string NameOf(Room room);
++
+ //! Why there is no head: of the file, or here
+ enum class NotKept
+ {
+@@ -83,7 +92,9 @@ public:
+   //! Two heads instead of the one in use, one at a time and in the same place of the same sound:
+   //! that of a question, or without one the sound that goes around
+   void Compare(const std::array<Chosen, 2>& heads, std::optional<Way> way);
+-  //! ... to go from one of them to the other: 0 or 1
++  //! The same head in each of ROOMS, from this one on
++  void CompareRooms(const Chosen& head, Room first);
++  //! ... to go from one of them to another, as they were given
+   void Pick(size_t which);
+   void Stop();
+   [[nodiscard]] bool On() const;
+@@ -105,8 +116,8 @@ private:
+ };
+ 
+ /*!
+- * \brief "Help me choose": a few questions about two heads each, until one is left (AEHeadGuide.h). The TV and the page show
+- *        the same conversation, and nothing changes before the end of it
++ * \brief "Help me choose": a few questions about two heads each, until one is left (AEHeadGuide.h), and then which room is
++ *        around it. The TV and the page show the same conversation, and nothing changes before the head is found
+  */
+ class CFinding
+ {
+@@ -117,10 +128,12 @@ public:
+   {
+     size_t question{0}; //!< from 1. 0: they have ended
+     Way way{};
+-    size_t hears{0}; //!< which of the two sounds: 0 or 1
++    size_t hears{0}; //!< which of the two sounds: 0 or 1, or of ROOMS
+     //! At the end: the one that was found, and the one that this user has. Before: the two that are asked about
+     std::array<Chosen, 2> heads;
+     bool noDifference{false}; //!< at the end: none was heard
++    bool rooms{false}; //!< the head is chosen (the first one), and it asks for the room
++    Room had{Room::NONE}; //!< ... and the one that there is
+     bool operator==(const Seen&) const = default;
+   };
+   //! Nothing: it is not going on. A film that begins, or another user, ends it
+@@ -130,16 +143,19 @@ public:
+   bool Start();
+   void Leave();
+   void Hear(size_t which);
+-  //! At the end, FIRST is the one that was found, and it is kept. Anything else leaves all as it was
++  //! At the end, FIRST is the one that was found, and it is kept. Anything else leaves all as it was. Then it is one of
++  //! ROOMS, by its number
+   void Say(Answer answer);
+   //! To the question before, or out of it
+   void Back();
+ 
+ private:
+   void Play();
++  void PlayRooms(const Chosen& head);
+ 
+   std::optional<CHeadGuide> m_guide;
+   std::string m_folder; //!< of who is asked
++  Chosen m_had; //!< the head that there was when it began
+   Seen m_seen;
+ };
+ 
+@@ -151,6 +167,7 @@ class CEarsSettings final : public ISettingCallback
+ {
+ public:
+   static CEarsSettings& GetInstance();
++  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+   void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;
+ };
+ } // namespace AE::EARS
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index b67dfd54d3da5a8fdcc587d88e67785897b080b1..71f417d544cadc1c0bc3991eff14f7efe976ceb7 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -890,7 +890,9 @@ void CSettings::InitializeISettingCallbacks()
+        CSettings::SETTING_VIDEOSCREEN_HADESHDR10PLUSDP});
+   GetSettingsManager()->RegisterCallback(&AE::SOUND::CPcmSoundSettings::GetInstance(),
+                                          {AE::SOUND::SETTING});
+-  GetSettingsManager()->RegisterCallback(&AE::EARS::CEarsSettings::GetInstance(), {AE::EARS::SETTING});
++  GetSettingsManager()->RegisterCallback(
++      &AE::EARS::CEarsSettings::GetInstance(),
++      {AE::EARS::SETTING, CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM});
+   GetSettingsManager()->RegisterCallback(&AE::RATES::CRatesSetting::GetInstance(),
+                                          {CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDRATES});
+   // Hades: the picture profiles: their text is read before it is kept, and their editor opens
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 80e2eca72c77b45ce31f5e268e7024eae9201507..cfe471bf22125d91d0b44a73bc689b5c5fd5e9be 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -969,6 +969,8 @@ public:
+   // another output (KODI::UTILS::ChooseLipSync())
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESLIPSYNC = "audiooutput.hadeslipsync";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESBINAURAL = "audiooutput.hadesbinaural";
++  //! Hades: the room that the speakers of the headphones stand in (AE::EARS::Room)
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM = "audiooutput.hadesheadphoneroom";
+   //! Hades: an AV receiver or a soundbar that is asked which sound it gets (network/Receiver.h)
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESRECEIVER = "audiooutput.hadesreceiver";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESRECEIVERBRAND = "audiooutput.hadesreceiverbrand";
+diff --git a/xbmc/settings/SoundChanges.h b/xbmc/settings/SoundChanges.h
+index 8692c75a70dc766e8b0237322b678b0233533ff5..500158706fbcf918106f0ef9099be34780477149 100644
+--- a/xbmc/settings/SoundChanges.h
++++ b/xbmc/settings/SoundChanges.h
+@@ -42,6 +42,7 @@ struct Now
+   int speakers = 0;
+   bool centreSpeaker = false;
+   bool headphones = false; //!< each channel keeps its own place around the head: no centre is folded into others
++  int headphoneRoom = 0; //!< the one around their speakers: 1 soft, 2 wide
+   bool lfeSpeaker = false;
+   bool trackCentre = false; //!< the track says the level of its centre in a downmix
+ 
+@@ -98,6 +99,8 @@ inline std::vector<std::string> Changes(const Now& now, const Words& word)
+ 
+   if (now.decoded)
+   {
++    if (now.headphones && now.headphoneRoom > 0)
++      say(66549, word(now.headphoneRoom == 1 ? 66544 : 66545, ""));
+     if (now.equalizer)
+       say(67411);
+     if (now.room)
+diff --git a/xbmc/video/dialogs/GUIDialogAudioSettings.cpp b/xbmc/video/dialogs/GUIDialogAudioSettings.cpp
+index 682f583bc994275012b8a275d0b374d6bb758df3..4b5e2522d7039f353f82ede922d95cecda9257ba 100644
+--- a/xbmc/video/dialogs/GUIDialogAudioSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogAudioSettings.cpp
+@@ -84,6 +84,9 @@ void CGUIDialogAudioSettings::FrameMove()
+     GetSettingsManager()->SetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL,
+                                   CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                                       CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL));
++    GetSettingsManager()->SetInt(CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM,
++                                 CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++                                     CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM));
+ #endif
+   }
+ 
+@@ -167,6 +170,9 @@ void CGUIDialogAudioSettings::OnSettingChanged(const std::shared_ptr<const CSett
+   else if (settingId == CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL)
+     CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
+         settingId, std::static_pointer_cast<const CSettingBool>(setting)->GetValue());
++  else if (settingId == CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM)
++    CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(
++        settingId, std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
+ }
+ 
+ void CGUIDialogAudioSettings::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
+@@ -341,16 +347,24 @@ void CGUIDialogAudioSettings::InitializeSettings()
+   }
+ 
+ #if defined(TARGET_LINUX)
+-  // Hades: from the loudspeakers to the headphones and back, and the head that they play with, without leaving the film
++  // Hades: from the loudspeakers to the headphones and back, the head that they play with and the room around it, without
++  // leaving the film
++  // (made with their default, which is what the help of one that is not at it names)
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+   AddToggle(groupAudio, CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL, 67448, SettingLevel::Basic,
+-            CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+-                CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL));
++            false)
++      ->SetValue(settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL));
+   CSettingDependency headphones(SettingDependencyType::Enable, GetSettingsManager());
+   headphones.And()->Add(std::make_shared<CSettingDependencyCondition>(
+       CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL, "true", SettingDependencyOperator::Equals,
+       false, GetSettingsManager()));
+   AddButton(groupAudio, AE::EARS::SETTING, 67812, SettingLevel::Basic)
+       ->SetDependencies({headphones});
++  const TranslatableIntegerSettingOptions rooms{{66548, 0}, {66544, 1}, {66545, 2}};
++  const auto room = AddList(groupAudio, CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM, 66542,
++                            SettingLevel::Basic, 0, rooms, 66542);
++  room->SetValue(settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM));
++  room->SetDependencies({headphones});
+   AddButton(groupAudio, AE::SOUND::SETTING, 66700, SettingLevel::Basic);
+ #endif
+   // Hades: for a receiver that stays silent, as the button for a display without a picture in the video settings
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 9960c105e193f7f81b3d7c6af3d9456d013d4d54..f18d613aeea037b8685ea3e92080e1d118e1d3c8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -225,6 +225,7 @@ struct PlayingSound
+   uint64_t ticket{0};
+   bool syncToDisplay{false};
+   bool binaural{false};
++  int binauralRoom{0}; //!< (AE::EARS::Room)
+   bool missing{false};
+   bool ready{false};
+   AEAudioFormat sink;
+@@ -267,6 +268,7 @@ PlayingSound ReadPlayingSound(const CApplicationPlayer& player)
+     sound.binaural = sound.ready && sound.sink.m_channelLayout.Count() == 2 &&
+                      sound.sink.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_NULL &&
+                      ae->IsBinauralActive();
++    sound.binauralRoom = sound.binaural ? ae->BinauralRoom() : 0;
+   }
+ 
+   // A decoder may have reported its format before the output started. Music can
+@@ -311,6 +313,7 @@ std::string SoundChangedLine(const PlayingSound& sound, const CApplicationPlayer
+   now.speakers = static_cast<int>(sound.sink.m_channelLayout.Count());
+   now.centreSpeaker = sound.sink.m_channelLayout.HasChannel(AE_CH_FC);
+   now.headphones = sound.binaural;
++  now.headphoneRoom = sound.binauralRoom;
+   now.lfeSpeaker = sound.sink.m_channelLayout.HasChannel(AE_CH_LFE);
+   if (player.HasVideo())
+   {

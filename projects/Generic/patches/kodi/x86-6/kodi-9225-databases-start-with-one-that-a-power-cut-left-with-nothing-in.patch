@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:05:32 +0000
+Subject: [PATCH] Databases: start with one that a power cut left with nothing
+ in it
+
+SQLite makes the file of a new database before there is anything in it.
+If the power goes then, or the disk is full, a file of no bytes stays.
+The next start took it for a database and asked it for its version. The
+error ended the job that gets the databases ready, and the application
+waited for that job for ever: no picture, no servers, and the same at
+every start after that. It happens at the first start, in the first use
+of a profile, and after an update that brings a new version of a library.
+
+One with no table now counts as not being there, as a MySQL one already
+did. It is made again, and after an update from the one of the version
+before, which is still whole.
+
+Any other error there is now the "unable to initialize" that the start
+already knows, which is said and ends, with the file left as it is. What
+SQLite gives for a file that it could not open is closed too.
+---
+ xbmc/DatabaseManager.cpp          | 24 +++++++++++++++++++++++-
+ xbmc/dbwrappers/Database.cpp      |  5 +++++
+ xbmc/dbwrappers/Database.h        |  4 ++++
+ xbmc/dbwrappers/dataset.h         |  5 +++++
+ xbmc/dbwrappers/sqlitedataset.cpp | 23 +++++++++++++++++++++++
+ xbmc/dbwrappers/sqlitedataset.h   |  1 +
+ 6 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/DatabaseManager.cpp b/xbmc/DatabaseManager.cpp
+index 20a97ce922f961374766d57e0a41fabe8ce3abbc..0c1918e0dd01a6a7ba4b2330bf5145b0d8659d9d 100644
+--- a/xbmc/DatabaseManager.cpp
++++ b/xbmc/DatabaseManager.cpp
+@@ -130,7 +130,22 @@ bool CDatabaseManager::UpdateDatabase(CDatabase& db, DatabaseSettings* settings)
+ {
+   const std::string name = db.GetBaseDBName();
+   UpdateStatus(name, DBStatus::UPDATING);
+-  const bool rc = Update(db, settings ? *settings : DatabaseSettings());
++  // Anything thrown from here would end the job that gets the databases ready at the start, and the
++  // application would wait for that job for ever.
++  bool rc = false;
++  try
++  {
++    rc = Update(db, settings ? *settings : DatabaseSettings());
++  }
++  catch (const std::exception& e)
++  {
++    CLog::LogF(LOGERROR, "Unable to use the database {}: {}", name, e.what());
++  }
++  catch (...)
++  {
++    CLog::LogF(LOGERROR, "Unable to use the database {}", name);
++  }
++  m_connecting = false;
+   if (rc)
+     UpdateStatus(name, DBStatus::READY);
+   else
+@@ -161,6 +176,13 @@ bool CDatabaseManager::Update(CDatabase &db, const DatabaseSettings &settings)
+     {
+       return false; // unable to connect
+     }
++    else if (connectionState == CDatabase::ConnectionState::STATE_CONNECTED && db.IsEmpty())
++    {
++      // The power went while this one was being created, or there was no room for it. It is the
++      // same as not having it: the one of the version before, where there is one, is still whole.
++      CLog::Log(LOGWARNING, "The database {} has nothing in it: it is made again", dbName);
++      db.Close();
++    }
+     else if (connectionState == CDatabase::ConnectionState::STATE_CONNECTED)
+     {
+       // Database exists, take a copy for our current version (if needed) and reopen that one
+diff --git a/xbmc/dbwrappers/Database.cpp b/xbmc/dbwrappers/Database.cpp
+index 33f3e2115ad13d1bf81774385d962ca422292bc0..f7076c3576cb7e54fd0d40210fe59026d9e6c903 100644
+--- a/xbmc/dbwrappers/Database.cpp
++++ b/xbmc/dbwrappers/Database.cpp
+@@ -579,6 +579,11 @@ void CDatabase::InitSettings(DatabaseSettings& dbSettings)
+     dbSettings.name = GetBaseDBName();
+ }
+ 
++bool CDatabase::IsEmpty() const
++{
++  return m_pDB && m_pDB->empty();
++}
++
+ void CDatabase::CopyDB(const std::string& latestDb)
+ {
+   m_pDB->copy(latestDb.c_str());
+diff --git a/xbmc/dbwrappers/Database.h b/xbmc/dbwrappers/Database.h
+index 0810f6be8aa416a99d52e5277925beba77c764f1..9cbdc519e3c68c5a6dda636904f491e47ceee389 100644
+--- a/xbmc/dbwrappers/Database.h
++++ b/xbmc/dbwrappers/Database.h
+@@ -120,6 +120,10 @@ public:
+   virtual bool CommitTransaction();
+   void RollbackTransaction();
+   bool InTransaction() const;
++  /*! \brief Whether the open database holds no table, which is what a power cut or a full disk
++   leaves of one that was being created: its file is there, and nothing in it.
++   */
++  bool IsEmpty() const;
+   void CopyDB(const std::string& latestDb);
+   void DropAnalytics();
+ 
+diff --git a/xbmc/dbwrappers/dataset.h b/xbmc/dbwrappers/dataset.h
+index 48cb242349f21871c094930284937607b2daaf2d..0a3dac18683755071f0e7eda66f6c14de89ef98c 100644
+--- a/xbmc/dbwrappers/dataset.h
++++ b/xbmc/dbwrappers/dataset.h
+@@ -150,6 +150,11 @@ public:
+ 
+   virtual bool exists() { return false; }
+ 
++  /*! \brief Whether the database was read and holds no table at all, as one whose creation was cut off.
++   \return false also where that could not be read
++   */
++  virtual bool empty() { return false; }
++
+   /* virtual methods for transaction */
+ 
+   virtual void start_transaction() {}
+diff --git a/xbmc/dbwrappers/sqlitedataset.cpp b/xbmc/dbwrappers/sqlitedataset.cpp
+index 6fe4ac3a3e72355dafcaccbc48388d3c4f8856f9..df36f724426efa3a9bd7095ec771d8da94d76f39 100644
+--- a/xbmc/dbwrappers/sqlitedataset.cpp
++++ b/xbmc/dbwrappers/sqlitedataset.cpp
+@@ -348,6 +348,9 @@ int SqliteDatabase::connect(bool create)
+       }
+       else
+       {
++        // (SQLite gives a connection to be closed where it opens nothing too)
++        sqlite3_close(conn);
++        conn = nullptr;
+         return DB_CONNECTION_DATABASE_NOT_FOUND; // database file does not exist
+       }
+     }
+@@ -378,6 +381,12 @@ int SqliteDatabase::connect(bool create)
+   catch (const DbErrors&)
+   {
+   }
++  catch (const std::runtime_error&)
++  {
++    sqlite3_close(conn);
++    conn = nullptr;
++    throw;
++  }
+ 
+   sqlite3_close(conn);
+ 
+@@ -403,6 +412,20 @@ bool SqliteDatabase::exists()
+   return bRet;
+ }
+ 
++bool SqliteDatabase::empty()
++{
++  if (!active)
++    return false;
++
++  sqlite3_stmt* stmt{nullptr};
++  bool isEmpty{false};
++  if (sqlite3_prepare_v2(getHandle(), "SELECT COUNT(*) FROM sqlite_master", -1, &stmt, nullptr) ==
++      SQLITE_OK)
++    isEmpty = sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int64(stmt, 0) == 0;
++  sqlite3_finalize(stmt);
++  return isEmpty;
++}
++
+ void SqliteDatabase::disconnect()
+ {
+   if (!active)
+diff --git a/xbmc/dbwrappers/sqlitedataset.h b/xbmc/dbwrappers/sqlitedataset.h
+index 25044dc9120f8265c7d918254ef3251bc9501785..c0169cea9092b7a20d005430570354470cfd6221 100644
+--- a/xbmc/dbwrappers/sqlitedataset.h
++++ b/xbmc/dbwrappers/sqlitedataset.h
+@@ -65,6 +65,7 @@ public:
+   int drop() override;
+   /* check if database exists (ie has tables/views defined) */
+   bool exists() override;
++  bool empty() override;
+ 
+   /* \brief copy database */
+   int copy(const char* backup_name) override;

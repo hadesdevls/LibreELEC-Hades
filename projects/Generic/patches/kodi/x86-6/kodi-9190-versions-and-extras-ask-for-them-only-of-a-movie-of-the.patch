@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 16:46:40 +0000
+Subject: [PATCH] Versions and extras: ask for them only of a movie of the
+ library
+
+Kodi ended where "Versions" was chosen on the information of a movie that
+an add-on lists: such a movie is not in the library, so the list of its
+versions is empty, nothing is selected in it, and the buttons of the
+window asked that missing item for its id. Reported in
+hadesdevls/LibreELEC-Hades#57, from a crash log.
+
+The versions and the extras are now asked for only of a video of the
+library, and elsewhere a notification says that they are not available,
+for the skins that offer them there. Estuary no longer does. The window
+of the versions also keeps an item selected in every case, as it does
+when it is refreshed.
+---
+ addons/skin.estuary/xml/DialogVideoInfo.xml   |  4 ++--
+ xbmc/video/dialogs/GUIDialogVideoManager.cpp  | 22 +++++++++++++++++++
+ xbmc/video/dialogs/GUIDialogVideoManager.h    | 12 ++++++++++
+ .../dialogs/GUIDialogVideoManagerExtras.cpp   |  3 +++
+ .../dialogs/GUIDialogVideoManagerVersions.cpp |  3 +++
+ 5 files changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/DialogVideoInfo.xml b/addons/skin.estuary/xml/DialogVideoInfo.xml
+index b5f426d002755eeff930510496f82750aeda7dae..410a304701af216d9961cfcc3db7bb836ab31635 100644
+--- a/addons/skin.estuary/xml/DialogVideoInfo.xml
++++ b/addons/skin.estuary/xml/DialogVideoInfo.xml
+@@ -714,13 +714,13 @@
+ 							<label>$LOCALIZE[40000]</label>
+ 							<icon>icons/infodialogs/versions.png</icon>
+ 							<onclick>SendClick(14)</onclick>
+-							<visible>String.IsEqual(ListItem.DBType,movie)</visible>
++							<visible>String.IsEqual(ListItem.DBType,movie) + !String.IsEmpty(ListItem.DBID)</visible>
+ 						</item>
+ 						<item>
+ 							<label>$LOCALIZE[40211]</label>
+ 							<icon>icons/infodialogs/extras.png</icon>
+ 							<onclick>SendClick(15)</onclick>
+-							<visible>String.IsEqual(ListItem.DBType,movie)</visible>
++							<visible>String.IsEqual(ListItem.DBType,movie) + !String.IsEmpty(ListItem.DBID)</visible>
+ 						</item>
+ 						<item>
+ 							<label>$LOCALIZE[20457]</label>
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManager.cpp b/xbmc/video/dialogs/GUIDialogVideoManager.cpp
+index d6b2ab7f06ecf20ad3675bb2bd440c25d93e72af..e2a34859c0e76d766e47438f102feaf31c319cae 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManager.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManager.cpp
+@@ -15,6 +15,7 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
++#include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogOK.h"
+ #include "dialogs/GUIDialogSelect.h"
+ #include "dialogs/GUIDialogYesNo.h"
+@@ -313,6 +314,20 @@ void CGUIDialogVideoManager::TellFacts()
+       CJob::PRIORITY_NORMAL);
+ }
+ 
++bool CGUIDialogVideoManager::IsManageable(const std::shared_ptr<CFileItem>& item, int heading)
++{
++  if (item && item->HasVideoInfoTag() && item->GetVideoInfoTag()->m_iDbId > 0)
++    return true;
++
++  CLog::LogF(LOGINFO, "{} asked for a video that is not in the library",
++             CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(heading));
++  CGUIDialogKaiToast::QueueNotification(
++      CGUIDialogKaiToast::Info,
++      CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(heading),
++      CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10005)); // "Not available"
++  return false;
++}
++
+ void CGUIDialogVideoManager::SetVideoAsset(const std::shared_ptr<CFileItem>& item)
+ {
+   if (!item || !item->HasVideoInfoTag() || item->GetVideoInfoTag()->m_type != MediaTypeMovie)
+@@ -477,7 +492,14 @@ void CGUIDialogVideoManager::SetSelectedVideoAsset(const std::shared_ptr<CFileIt
+   if (it != m_videoAssetsList->cend())
+     m_selectedVideoAsset = (*it);
+   else
++  {
+     CLog::LogF(LOGERROR, "Item to select not found in asset list!");
++    // Hades: there is always one selected, as in RefreshSelectedVideoAsset(): the first, or the
++    // empty item where the list is empty (a movie that is not in the library). The buttons ask it
++    // for its id.
++    m_selectedVideoAsset = m_videoAssetsList->IsEmpty() ? std::make_shared<CFileItem>()
++                                                        : m_videoAssetsList->Get(0);
++  }
+ 
+   UpdateControls();
+ }
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManager.h b/xbmc/video/dialogs/GUIDialogVideoManager.h
+index 010ec903751ae32c9044c16c731aefb9c3202710..ad13fdfc531017df798084051e9df6492f3b3f36 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManager.h
++++ b/xbmc/video/dialogs/GUIDialogVideoManager.h
+@@ -34,6 +34,18 @@ public:
+                               const std::string& defaultName);
+ 
+ protected:
++  /*!
++   * \brief Hades: whether the item is a video of the library, the only ones with versions and extras.
++   *
++   * The information of a movie opens for one of an add-on or of a folder as well, and a skin may offer
++   * them there. Where the item is none of the library, the user is told that they are not available.
++   *
++   * \param[in] item the video whose versions or extras were asked for
++   * \param[in] heading the string id of what was asked for
++   * \return true if there is something to manage, false otherwise
++   */
++  static bool IsManageable(const std::shared_ptr<CFileItem>& item, int heading);
++
+   enum class ReplaceExistingFile : bool
+   {
+     NO,
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp b/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
+index c4dfe238f65aab4fe0206b20149ba64399b9317e..9c6fd89d7c64a58466f2d215b6d9b68b2e74aa45 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManagerExtras.cpp
+@@ -316,6 +316,9 @@ bool CGUIDialogVideoManagerExtras::AddVideoExtra()
+ 
+ bool CGUIDialogVideoManagerExtras::ManageVideoExtras(const std::shared_ptr<CFileItem>& item)
+ {
++  if (!IsManageable(item, 40211)) // Hades
++    return false;
++
+   CGUIDialogVideoManagerExtras* dialog{
+       CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogVideoManagerExtras>(
+           WINDOW_DIALOG_MANAGE_VIDEO_EXTRAS)};
+diff --git a/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp b/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
+index 954a40c5984912f05ae11f3d5a2ac29715e2eaa1..95f0117465c827b9a49d819b21fd9d97262be422 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoManagerVersions.cpp
+@@ -475,6 +475,9 @@ void CGUIDialogVideoManagerVersions::RemovePartNumberFromTitle(int dbId,
+ 
+ bool CGUIDialogVideoManagerVersions::ManageVideoVersions(const std::shared_ptr<CFileItem>& item)
+ {
++  if (!IsManageable(item, 40210)) // Hades
++    return false;
++
+   CGUIDialogVideoManagerVersions* dialog{
+       CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogVideoManagerVersions>(
+           WINDOW_DIALOG_MANAGE_VIDEO_VERSIONS)};

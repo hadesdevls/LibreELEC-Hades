@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:49:17 +0000
+Subject: [PATCH] Headphones: on when their output only gets its name
+
+On a new installation the audio output is "Default", and the first time
+that the audio settings are opened their list puts the name of that same
+output in its place. That was taken for another output, where the
+headphone mode goes off, as it may be a set of speakers: whoever had
+turned it on from the page of a phone, or with a video on, found it off.
+
+What is compared now is the output that each of the two values stands
+for (CActiveAE::KeyOfOutput()). Another one turns it off as before.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h     |  6 ++++--
+ .../Engines/ActiveAE/ActiveAESettings.cpp       | 17 +++++------------
+ .../Engines/ActiveAE/ActiveAESettings.h         |  2 +-
+ 3 files changed, 10 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 7829c16cf60211b89dd56c004850c80b9cfae171..e3473f976039d582ceb00123fcb6265e0664bcac 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -440,6 +440,9 @@ public:
+   //! Hades: the output of the display that Kodi uses (INTERNAL::OutputOfTheDisplay()), for the
+   //! list of the settings; empty when there is none
+   std::string OutputOfTheDisplay(bool passthrough);
++  //! Hades: the output of a device setting without its name ("ALSA:hdmi:CARD=NVidia,DEV=0"): for
++  //! "Default", the one that is opened for it now. Empty when there is none. Any thread
++  std::string KeyOfOutput(const std::string& device) const;
+   //! Hades: the display of each sound output that has one now, by its ELD. Any thread
+   std::vector<KODI::UTILS::DisplayIdentity> DisplaysWithSound() const;
+   //! Hades: ... and the sound outputs ("driver:name") that have a display of that model now
+@@ -632,9 +635,8 @@ protected:
+   void ConfigureEqualizer();
+   //! Hades: the output whose own filters are for its PCM, which passthrough can leave for another
+   AE::PEQ::Place EqualizerPlace() const;
+-  //! Hades: the output with this key ("ALSA:hdmi:CARD=NVidia,DEV=0"), and the one of a setting
++  //! Hades: the output with this key (KeyOfOutput())
+   AE::PEQ::Place PlaceOfOutput(const std::string& key) const;
+-  std::string KeyOfOutput(const std::string& device) const;
+   //! Hades: a program without a channel for the subwoofer gets one, for the bass of small speakers
+   void AddSubwoofer(CAEChannelInfo& layout, const AudioSettings& settings);
+   void SayEqualizer();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+index ee4b3d48e6b77e990d2b711aef31d5a12d2f7b06..aaf08e6919371e6a0ad133b292cd8ee603c6ad2f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+@@ -12,7 +12,6 @@
+ #include "ActiveAEFollowDisplay.h"
+ 
+ #include "ServiceBroker.h"
+-#include "cores/AudioEngine/AESinkFactory.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEHead.h"
+@@ -40,13 +39,6 @@ CActiveAESettings* CActiveAESettings::m_instance = nullptr;
+ 
+ namespace
+ {
+-//! Hades: the output of a device setting, without the name that is shown
+-std::string OutputOf(const std::string& setting)
+-{
+-  const auto device = AE::CAESinkFactory::ParseDevice(setting);
+-  return device.driver + ':' + device.name;
+-}
+-
+ const char* DeviceIdOf(bool passthrough)
+ {
+   return passthrough ? CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE
+@@ -60,7 +52,7 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
+ 
+   std::unique_lock lock(m_cs);
+   m_instance = this;
+-  m_audioOutput = OutputOf(settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE));
++  m_audioOutput = settings->GetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE);
+ 
+   settings->GetSettingsManager()->RegisterCallback(
+       this, {CSettings::SETTING_AUDIOOUTPUT_CONFIG,
+@@ -191,11 +183,12 @@ void CActiveAESettings::OnSettingChanged(const std::shared_ptr<const CSetting>&
+     }
+     // A new PCM output may be a set of loudspeakers. Opt in again there.
+     // Leave the user's channel, upmix and passthrough choices untouched.
+-    // The same output under another name (a second one like it was connected) is not a new one.
++    // The same output under another name (a second one like it was connected) is not a new one,
++    // nor is the output that "Default" stands for, which the list of the settings puts in its place.
+     if (setting->GetId() == CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE)
+     {
+-      const std::string output = OutputOf(value);
+-      if (std::exchange(m_audioOutput, output) != output &&
++      const std::string before = std::exchange(m_audioOutput, value);
++      if (m_audioEngine.KeyOfOutput(before) != m_audioEngine.KeyOfOutput(value) &&
+           settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL))
+         settings->SetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBINAURAL, false);
+     }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
+index 1181fd9c722b4e7743a820872cf7f4476076371a..2e46695a5b831136444232695e6d193d7d1f0ae7 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.h
+@@ -89,7 +89,7 @@ protected:
+ 
+   CActiveAE &m_audioEngine;
+   CCriticalSection m_cs;
+-  std::string m_audioOutput; //!< Hades: that of the audio output setting, to tell a new one from a new name
++  std::string m_audioOutput; //!< Hades: the audio output setting, to tell a new output from a new name
+   static CActiveAESettings* m_instance;
+ };
+ };

@@ -1,0 +1,915 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:32:45 +0000
+Subject: [PATCH] JSON-RPC: change settings and profiles on the application's
+ thread
+
+Settings.SetSettingValue changed the setting in the thread of whoever
+asked, a connection or a script. With the language or the skin that
+emptied and loaded again texts and windows that the application was
+drawing with, and with the profiles it read a list that the application
+may change or empty: a pointer to a profile that is gone, or none at all.
+With the address and thread sanitizers that is a use after free, a null
+profile and some thirty races.
+
+What changes a setting or reads the skin now runs on the application's
+thread, and who asked waits for it. The exception is a connection that
+changes the settings of the servers, as before: that may stop the server
+whose thread asks, and the application would wait for it. A script
+that is told to stop, or a server that closes, gives up instead of
+waiting for ever.
+
+The profiles are copied under their lock for who reads them from another
+thread. To load one is asked for by its id and not by its place in the
+list, which changes when another is deleted, and the code of a profile
+counts only if it is still the same one.
+---
+ xbmc/GUIPassword.cpp                          |  18 +-
+ .../ApplicationMessageHandling.cpp            |   9 +-
+ xbmc/interfaces/builtins/ProfileBuiltins.cpp  |  22 +-
+ xbmc/interfaces/json-rpc/CMakeLists.txt       |   2 +
+ xbmc/interfaces/json-rpc/OnApplication.cpp    |  62 +++++
+ xbmc/interfaces/json-rpc/OnApplication.h      |  31 +++
+ .../json-rpc/ProfilesOperations.cpp           |  59 +++--
+ .../json-rpc/SettingsOperations.cpp           | 237 ++++++++++++------
+ xbmc/profiles/ProfileManager.cpp              |  44 +++-
+ xbmc/profiles/ProfileManager.h                |  19 ++
+ .../dialogs/GUIDialogProfileSettings.cpp      |  29 +--
+ .../windows/GUIWindowSettingsProfile.cpp      |   3 +-
+ xbmc/windows/GUIWindowLoginScreen.cpp         |   7 +-
+ 13 files changed, 398 insertions(+), 144 deletions(-)
+ create mode 100644 xbmc/interfaces/json-rpc/OnApplication.cpp
+ create mode 100644 xbmc/interfaces/json-rpc/OnApplication.h
+
+diff --git a/xbmc/GUIPassword.cpp b/xbmc/GUIPassword.cpp
+index 62e486898315c7eb936cc4cba6a27243fe7a09c5..4916884fd5661e7ecaa7999cc92b35ab33ff5bff 100644
+--- a/xbmc/GUIPassword.cpp
++++ b/xbmc/GUIPassword.cpp
+@@ -37,6 +37,7 @@
+ #include "view/ViewStateSettings.h"
+ 
+ #include <utility>
++#include <vector>
+ 
+ using namespace KODI::MESSAGING;
+ 
+@@ -236,16 +237,17 @@ bool CGUIPassword::IsProfileLockUnlocked(int iProfile, bool& bCanceled, bool pro
+     return IsMasterLockUnlocked(prompt,bCanceled);
+   else
+   {
+-    const CProfile *profile = profileManager->GetProfile(iProfileToCheck);
+-    if (!profile)
++    // (Hades: a copy, as JSON-RPC and the scripts ask from threads of their own)
++    const std::vector<CProfile> profiles = profileManager->CopyProfiles();
++    if (iProfileToCheck < 0 || iProfileToCheck >= static_cast<int>(profiles.size()))
+       return false;
++    const CProfile& profile = profiles[iProfileToCheck];
++    const bool masterLocked = profiles[MASTER_PROFILE_ID].getLockMode() != LockMode::EVERYONE;
+ 
+     if (!prompt)
+-      return (profile->getLockMode() == LockMode::EVERYONE);
++      return profile.getLockMode() == LockMode::EVERYONE;
+ 
+-    if (profile->getDate().empty() &&
+-        (profileManager->GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
+-         profile->getLockMode() == LockMode::EVERYONE))
++    if (profile.getDate().empty() && (!masterLocked || profile.getLockMode() == LockMode::EVERYONE))
+     {
+       // user hasn't set a password and this is the first time they've used this account
+       // so prompt for password/settings
+@@ -254,9 +256,9 @@ bool CGUIPassword::IsProfileLockUnlocked(int iProfile, bool& bCanceled, bool pro
+     }
+     else
+     {
+-      if (profileManager->GetMasterProfile().getLockMode() != LockMode::EVERYONE)
++      if (masterLocked)
+         // prompt user for profile lock code
+-        return CheckLock(profile->getLockMode(),profile->getLockCode(),20095,bCanceled);
++        return CheckLock(profile.getLockMode(), profile.getLockCode(), 20095, bCanceled);
+     }
+   }
+ 
+diff --git a/xbmc/application/ApplicationMessageHandling.cpp b/xbmc/application/ApplicationMessageHandling.cpp
+index 3ff61872c6e463270aa4de256bc57df2bf82bc14..50ff8c541226513c15d04e748bcef8b3f0ee2ce6 100644
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -520,12 +520,13 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
+ 
+     case TMSG_LOADPROFILE:
+     {
+-      const int profile = pMsg->param1;
++      // (Hades: by its id, as another one may have been deleted since it was chosen)
++      const auto profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
++      const int profile = profileManager->GetProfileIndexById(pMsg->param1);
+       if (profile > INVALID_PROFILE_ID)
+-      {
+-        const auto profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+         profileManager->LoadProfile(static_cast<unsigned int>(profile));
+-      }
++      else
++        CLog::LogF(LOGERROR, "there is no profile with the id {} any longer", pMsg->param1);
+     }
+ 
+     break;
+diff --git a/xbmc/interfaces/builtins/ProfileBuiltins.cpp b/xbmc/interfaces/builtins/ProfileBuiltins.cpp
+index 798b0182cc1bd904f1320c23baefccbd5e477aef..c76fd8e304812e80e3ca2e41ec0d07e739a44a59 100644
+--- a/xbmc/interfaces/builtins/ProfileBuiltins.cpp
++++ b/xbmc/interfaces/builtins/ProfileBuiltins.cpp
+@@ -23,6 +23,10 @@
+ #include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+ 
++#include <algorithm>
++#include <string>
++#include <vector>
++
+ /*! \brief Load a profile.
+  *  \param params The parameters.
+  *  \details params[0] = The profile name.
+@@ -32,14 +36,22 @@ static int LoadProfile(const std::vector<std::string>& params)
+ {
+   const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+ 
+-  int index = profileManager->GetProfileIndex(params[0]);
++  // (Hades: a copy of the list, as a script runs this in a thread of its own)
++  const std::vector<CProfile> profiles = profileManager->CopyProfiles();
++  const auto profile = std::ranges::find_if(
++      profiles, [&params](const CProfile& one) { return StringUtils::EqualsNoCase(one.getName(), params[0]); });
++  if (profile == profiles.end())
++    return 0;
++
+   bool prompt = (params.size() == 2 && StringUtils::EqualsNoCase(params[1], "prompt"));
+   bool bCanceled;
+-  if (index > INVALID_PROFILE_ID &&
+-      (profileManager->GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
+-       g_passwordManager.IsProfileLockUnlocked(index, bCanceled, prompt)))
++  const int index = static_cast<int>(profile - profiles.begin());
++  // (what was asked is of the profile with that index, so it has to be the same one after)
++  if ((profiles.front().getLockMode() == LockMode::EVERYONE ||
++       g_passwordManager.IsProfileLockUnlocked(index, bCanceled, prompt)) &&
++      profileManager->GetProfileIndexById(profile->getId()) == index)
+   {
+-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_LOADPROFILE, index);
++    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_LOADPROFILE, profile->getId());
+   }
+ 
+   return 0;
+diff --git a/xbmc/interfaces/json-rpc/CMakeLists.txt b/xbmc/interfaces/json-rpc/CMakeLists.txt
+index 5b3b5cd233650adfd7eb5c0725e1280b51cadb6d..2dc9438dd8a4fb996d4fe1cebbab8f3ffa0858e0 100644
+--- a/xbmc/interfaces/json-rpc/CMakeLists.txt
++++ b/xbmc/interfaces/json-rpc/CMakeLists.txt
+@@ -10,6 +10,7 @@ set(SOURCES AddonsExecuteAddon.cpp
+             InputOperations.cpp
+             JSONRPC.cpp
+             JSONServiceDescription.cpp
++            OnApplication.cpp
+             JSONUtils.cpp
+             PlayerOperations.cpp
+             PlaylistOperations.cpp
+@@ -38,6 +39,7 @@ set(HEADERS AddonsExecuteAddon.h
+             JSONRPC.h
+             JSONRPCUtils.h
+             JSONServiceDescription.h
++            OnApplication.h
+             JSONUtils.h
+             PlayerOperations.h
+             PlaylistOperations.h
+diff --git a/xbmc/interfaces/json-rpc/OnApplication.cpp b/xbmc/interfaces/json-rpc/OnApplication.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..08edcdc17971dca652cf2894380d1b8ae64e7dad
+--- /dev/null
++++ b/xbmc/interfaces/json-rpc/OnApplication.cpp
+@@ -0,0 +1,62 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "OnApplication.h"
++
++#include "ServiceBroker.h"
++#include "messaging/ApplicationMessenger.h"
++#include "threads/Event.h"
++#include "threads/Thread.h"
++
++#include <atomic>
++#include <memory>
++#include <utility>
++
++using namespace KODI::MESSAGING;
++
++namespace JSONRPC
++{
++namespace
++{
++struct Work
++{
++  ThreadMessageCallback message;
++  std::function<void()> work;
++  std::atomic<bool> done{false};
++};
++} // namespace
++
++Did OnApplication(std::function<void()> work)
++{
++  const auto messenger = CServiceBroker::GetAppMessenger();
++  if (!messenger)
++    return Did::NOBODY;
++
++  auto asked = std::make_shared<Work>();
++  asked->work = std::move(work);
++  asked->message.userptr = asked.get();
++  asked->message.callback = [](void* data)
++  {
++    auto* its = static_cast<Work*>(data);
++    its->work();
++    its->done = true;
++  };
++
++  // (a script that is told to stop may still change what it has to, as the application takes its work while it waits for
++  // it; not once its thread is waited for)
++  CEvent nobody(true);
++  CThread* const thread = CThread::GetCurrentThread();
++  CEvent& waited = thread ? thread->GetStopWaitEvent() : nobody;
++  messenger->SendMsgAbortable(TMSG_CALLBACK, -1, -1, std::shared_ptr<void>(asked, &asked->message), waited);
++  if (asked->done)
++    return Did::DONE;
++
++  CEvent* const server = CApplicationMessenger::CStopScope::Current();
++  return waited.Signaled() || (server && server->Signaled()) ? Did::GIVEN_UP : Did::NOBODY;
++}
++} // namespace JSONRPC
+diff --git a/xbmc/interfaces/json-rpc/OnApplication.h b/xbmc/interfaces/json-rpc/OnApplication.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1622ded2dc077a5cbbe71767f4c2c23fb323635c
+--- /dev/null
++++ b/xbmc/interfaces/json-rpc/OnApplication.h
+@@ -0,0 +1,31 @@
++/*
++ *  Copyright (C) 2027 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <functional>
++
++namespace JSONRPC
++{
++enum class Did
++{
++  DONE,
++  GIVEN_UP, //!< nobody knows if it is done: the server of the request stops, or somebody waits for this thread to end
++  NOBODY, //!< the application takes no more work: it is stopping
++};
++
++/*!
++ * \brief Hades: does something in the application thread, as if it had been done on the screen, and waits for it
++ *
++ * For what changes something that the interface reads without a lock, as it only changes there. In the application thread
++ * itself it is done at once. As with any message that is waited for, whoever calls it holds no lock.
++ *
++ * \param work what it uses has to be its own, as it may still be under way where the wait is given up
++ */
++Did OnApplication(std::function<void()> work);
++} // namespace JSONRPC
+diff --git a/xbmc/interfaces/json-rpc/ProfilesOperations.cpp b/xbmc/interfaces/json-rpc/ProfilesOperations.cpp
+index c26fed2a1ebc66462a2d4ab01c35283c93e1a819..b960679551874e78c5d6d019f33bd799db5439a3 100644
+--- a/xbmc/interfaces/json-rpc/ProfilesOperations.cpp
++++ b/xbmc/interfaces/json-rpc/ProfilesOperations.cpp
+@@ -16,22 +16,37 @@
+ #include "profiles/ProfileManager.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/Digest.h"
++#include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ 
++#include <algorithm>
++#include <string>
++#include <vector>
++
+ using namespace JSONRPC;
+ using KODI::UTILITY::CDigest;
+ 
++namespace
++{
++std::vector<CProfile>::const_iterator Named(const std::vector<CProfile>& profiles, const std::string& name)
++{
++  return std::ranges::find_if(
++      profiles, [&name](const CProfile& profile) { return StringUtils::EqualsNoCase(profile.getName(), name); });
++}
++} // namespace
++
+ JSONRPC_STATUS CProfilesOperations::GetProfiles(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+ {
+-  const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
++  // (Hades: as they are now, as the application thread may change them meanwhile)
++  const std::vector<CProfile> profiles =
++      CServiceBroker::GetSettingsComponent()->GetProfileManager()->CopyProfiles();
+ 
+   CFileItemList listItems;
+ 
+-  for (unsigned int i = 0; i < profileManager->GetNumberOfProfiles(); ++i)
++  for (const CProfile& profile : profiles)
+   {
+-    const CProfile *profile = profileManager->GetProfile(i);
+-    CFileItemPtr item(new CFileItem(profile->getName()));
+-    item->SetArt("thumb", profile->getThumb());
++    CFileItemPtr item(new CFileItem(profile.getName()));
++    item->SetArt("thumb", profile.getThumb());
+     listItems.Add(item);
+   }
+ 
+@@ -45,14 +60,9 @@ JSONRPC_STATUS CProfilesOperations::GetProfiles(const std::string &method, ITran
+       for (CVariant::iterator_array profileiter = result["profiles"].begin_array(); profileiter != result["profiles"].end_array(); ++profileiter)
+       {
+         std::string profilename = (*profileiter)["label"].asString();
+-        int index = profileManager->GetProfileIndex(profilename);
+-        const CProfile *profile = profileManager->GetProfile(index);
+-        LockMode locktype = LockMode::UNKNOWN;
+-        if (index == 0)
+-          locktype = profileManager->GetMasterProfile().getLockMode();
+-        else
+-          locktype = profile->getLockMode();
+-        (*profileiter)["lockmode"] = static_cast<int>(locktype);
++        const auto profile = Named(profiles, profilename);
++        (*profileiter)["lockmode"] =
++            static_cast<int>(profile == profiles.end() ? LockMode::UNKNOWN : profile->getLockMode());
+       }
+       break;
+     }
+@@ -62,9 +72,11 @@ JSONRPC_STATUS CProfilesOperations::GetProfiles(const std::string &method, ITran
+ 
+ JSONRPC_STATUS CProfilesOperations::GetCurrentProfile(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+ {
+-  const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
++  unsigned int current = 0;
++  const std::vector<CProfile> profiles =
++      CServiceBroker::GetSettingsComponent()->GetProfileManager()->CopyProfiles(&current);
+ 
+-  const CProfile& currentProfile = profileManager->GetCurrentProfile();
++  const CProfile currentProfile = current < profiles.size() ? profiles[current] : CProfile();
+   CVariant profileVariant = CVariant(CVariant::VariantTypeObject);
+   profileVariant["label"] = currentProfile.getName();
+   for (CVariant::const_iterator_array propertyiter = parameterObject["properties"].begin_array(); propertyiter != parameterObject["properties"].end_array(); ++propertyiter)
+@@ -88,15 +100,11 @@ JSONRPC_STATUS CProfilesOperations::LoadProfile(const std::string &method, ITran
+   const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+ 
+   std::string profilename = parameterObject["profile"].asString();
+-  int index = profileManager->GetProfileIndex(profilename);
+-
+-  if (index <= INVALID_PROFILE_ID)
+-    return InvalidParams;
+-
+-  // get the profile
+-  const CProfile *profile = profileManager->GetProfile(index);
+-  if (profile == NULL)
++  const std::vector<CProfile> profiles = profileManager->CopyProfiles();
++  const auto profile = Named(profiles, profilename);
++  if (profile == profiles.end())
+     return InvalidParams;
++  const int index = static_cast<int>(profile - profiles.begin());
+ 
+   bool bPrompt = parameterObject["prompt"].asBoolean();
+   bool bCanceled = false;
+@@ -127,9 +135,10 @@ JSONRPC_STATUS CProfilesOperations::LoadProfile(const std::string &method, ITran
+       bLoadProfile = true;
+   }
+ 
+-  if (bLoadProfile)
++  // (Hades: what was asked on the screen is of the profile with that index, so it has to be the same one still)
++  if (bLoadProfile && profileManager->GetProfileIndexById(profile->getId()) == index)
+   {
+-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_LOADPROFILE, index);
++    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_LOADPROFILE, profile->getId());
+     return ACK;
+   }
+   return InvalidParams;
+diff --git a/xbmc/interfaces/json-rpc/SettingsOperations.cpp b/xbmc/interfaces/json-rpc/SettingsOperations.cpp
+index 2e47e14a16921a2ea54159229f52e1f7dce26adf..79fb78ab2d94bede5207507230c28fb3cba6fe74 100644
+--- a/xbmc/interfaces/json-rpc/SettingsOperations.cpp
++++ b/xbmc/interfaces/json-rpc/SettingsOperations.cpp
+@@ -8,10 +8,12 @@
+ 
+ #include "SettingsOperations.h"
+ 
++#include "OnApplication.h"
+ #include "ServiceBroker.h"
+ #include "addons/Addon.h"
+ #include "addons/Skin.h"
+ #include "addons/addoninfo/AddonInfo.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/SettingAddon.h"
+@@ -28,8 +30,143 @@
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ 
++#include <atomic>
++#include <functional>
++#include <memory>
++#include <utility>
++
+ using namespace JSONRPC;
+ 
++namespace
++{
++/*!
++ * Hades: a setting changes in the application thread, as on the screen. What a change does there (another language, another
++ * skin) takes away texts and objects that the interface reads at the same time without a lock. Not those of the servers
++ * where one of them asks for it: the change may stop that server, which waits for its requests to end (CNetworkServices
++ * knows it by the thread).
++ * \return false: it was not done
++ */
++bool Change(const std::string& id, const std::function<bool()>& change, CVariant* result)
++{
++  const auto said = std::make_shared<std::atomic<bool>>(false);
++  const auto put = [change, said] { *said = change(); };
++  const bool ofServer = KODI::MESSAGING::CApplicationMessenger::CStopScope::Current() && id.starts_with("services.");
++  const Did did = ofServer ? Did::NOBODY : OnApplication(put);
++  if (did == Did::GIVEN_UP)
++    return false;
++  if (did == Did::NOBODY)
++    put();
++  if (result)
++    *result = said->load();
++  return true;
++}
++
++//! Hades: the skin and its settings are of the application thread too
++JSONRPC_STATUS WithSkin(JSONRPC_STATUS (*work)(const CVariant& parameterObject, CVariant& result),
++                        const CVariant& parameterObject,
++                        CVariant& result)
++{
++  struct Said
++  {
++    JSONRPC_STATUS status{FailedToExecute};
++    CVariant result;
++  };
++  const auto said = std::make_shared<Said>();
++  const auto ask = [work, parameterObject, said] { said->status = work(parameterObject, said->result); };
++  const Did did = OnApplication(ask);
++  if (did == Did::GIVEN_UP)
++    return FailedToExecute;
++  if (did == Did::NOBODY)
++    ask();
++  result = said->result;
++  return said->status;
++}
++
++JSONRPC_STATUS SkinSettings(const CVariant& parameterObject, CVariant& result)
++{
++  const std::set<ADDON::CSkinSettingPtr> settings = CSkinSettings::GetInstance().GetSettings();
++  CVariant varSettings(CVariant::VariantTypeArray);
++
++  for (const auto& setting : settings)
++  {
++    CVariant varSetting(CVariant::VariantTypeObject);
++    varSetting["id"] = setting->name;
++
++    if (setting->GetType() == "bool")
++    {
++      varSetting["value"] = std::static_pointer_cast<ADDON::CSkinSettingBool>(setting)->value;
++      varSetting["type"] = "boolean";
++    }
++    else if (setting->GetType() == "string")
++    {
++      varSetting["value"] = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value;
++      varSetting["type"] = setting->GetType();
++    }
++    else
++      continue;
++
++    varSettings.push_back(varSetting);
++  }
++
++  result["skin"] = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
++      CSettings::SETTING_LOOKANDFEEL_SKIN);
++  result["settings"] = varSettings;
++  return OK;
++}
++
++JSONRPC_STATUS SkinSettingValue(const CVariant& parameterObject, CVariant& result)
++{
++  const std::string settingId = parameterObject["setting"].asString();
++  ADDON::CSkinSettingPtr setting = CSkinSettings::GetInstance().GetSetting(settingId);
++
++  if (setting == nullptr)
++    return InvalidParams;
++
++  CVariant value;
++  if (setting->GetType() == "string")
++    value = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value;
++  else if (setting->GetType() == "bool")
++    value = std::static_pointer_cast<ADDON::CSkinSettingBool>(setting)->value;
++  else
++    return InvalidParams;
++
++  result["value"] = value;
++  return OK;
++}
++
++JSONRPC_STATUS PutSkinSettingValue(const CVariant& parameterObject, CVariant& result)
++{
++  const std::string settingId = parameterObject["setting"].asString();
++  ADDON::CSkinSettingPtr setting = CSkinSettings::GetInstance().GetSetting(settingId);
++
++  if (setting == nullptr)
++    return InvalidParams;
++
++  CVariant value = parameterObject["value"];
++  if (setting->GetType() == "string")
++  {
++    if (!value.isString())
++      return InvalidParams;
++
++    result = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value = value.asString();
++  }
++  else if (setting->GetType() == "bool")
++  {
++    if (!value.isBoolean())
++      return InvalidParams;
++
++    result = std::static_pointer_cast<ADDON::CSkinSettingBool>(setting)->value = value.asBoolean();
++  }
++  else
++  {
++    return InvalidParams;
++  }
++
++  return OK;
++}
++
++} // namespace
++
+ JSONRPC_STATUS CSettingsOperations::GetSections(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+ {
+   SettingLevel level = ParseSettingLevel(parameterObject["level"].asString());
+@@ -253,34 +390,39 @@ JSONRPC_STATUS CSettingsOperations::SetSettingValue(const std::string &method, I
+       !setting->IsVisible())
+     return InvalidParams;
+ 
++  std::function<bool()> change;
+   switch (setting->GetType())
+   {
+   case SettingType::Boolean:
+     if (!value.isBoolean())
+       return InvalidParams;
+ 
+-    result = std::static_pointer_cast<CSettingBool>(setting)->SetValue(value.asBoolean());
++    change = [setting, now = value.asBoolean()]
++    { return std::static_pointer_cast<CSettingBool>(setting)->SetValue(now); };
+     break;
+ 
+   case SettingType::Integer:
+     if (!value.isInteger() && !value.isUnsignedInteger())
+       return InvalidParams;
+ 
+-    result = std::static_pointer_cast<CSettingInt>(setting)->SetValue((int)value.asInteger());
++    change = [setting, now = static_cast<int>(value.asInteger())]
++    { return std::static_pointer_cast<CSettingInt>(setting)->SetValue(now); };
+     break;
+ 
+   case SettingType::Number:
+     if (!value.isDouble())
+       return InvalidParams;
+ 
+-    result = std::static_pointer_cast<CSettingNumber>(setting)->SetValue(value.asDouble());
++    change = [setting, now = value.asDouble()]
++    { return std::static_pointer_cast<CSettingNumber>(setting)->SetValue(now); };
+     break;
+ 
+   case SettingType::String:
+     if (!value.isString())
+       return InvalidParams;
+ 
+-    result = std::static_pointer_cast<CSettingString>(setting)->SetValue(value.asString());
++    change = [setting, now = value.asString()]
++    { return std::static_pointer_cast<CSettingString>(setting)->SetValue(now); };
+     break;
+ 
+   case SettingType::List:
+@@ -292,7 +434,8 @@ JSONRPC_STATUS CSettingsOperations::SetSettingValue(const std::string &method, I
+     for (CVariant::const_iterator_array itValue = value.begin_array(); itValue != value.end_array(); ++itValue)
+       values.push_back(*itValue);
+ 
+-    result = CServiceBroker::GetSettingsComponent()->GetSettings()->SetList(settingId, values);
++    change = [settingId, values]
++    { return CServiceBroker::GetSettingsComponent()->GetSettings()->SetList(settingId, values); };
+     break;
+   }
+ 
+@@ -302,7 +445,7 @@ JSONRPC_STATUS CSettingsOperations::SetSettingValue(const std::string &method, I
+     return InvalidParams;
+   }
+ 
+-  return OK;
++  return Change(settingId, std::move(change), &result) ? OK : FailedToExecute;
+ }
+ 
+ JSONRPC_STATUS CSettingsOperations::ResetSettingValue(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+@@ -321,7 +464,6 @@ JSONRPC_STATUS CSettingsOperations::ResetSettingValue(const std::string &method,
+   case SettingType::Number:
+   case SettingType::String:
+   case SettingType::List:
+-    setting->Reset();
+     break;
+ 
+   case SettingType::Unknown:
+@@ -330,7 +472,12 @@ JSONRPC_STATUS CSettingsOperations::ResetSettingValue(const std::string &method,
+     return InvalidParams;
+   }
+ 
+-  return ACK;
++  const auto reset = [setting]
++  {
++    setting->Reset();
++    return true;
++  };
++  return Change(settingId, reset, nullptr) ? ACK : FailedToExecute;
+ }
+ 
+ SettingLevel CSettingsOperations::ParseSettingLevel(const std::string &strLevel)
+@@ -833,34 +980,7 @@ JSONRPC_STATUS CSettingsOperations::GetSkinSettings(const std::string& method,
+                                                     const CVariant& parameterObject,
+                                                     CVariant& result)
+ {
+-  const std::set<ADDON::CSkinSettingPtr> settings = CSkinSettings::GetInstance().GetSettings();
+-  CVariant varSettings(CVariant::VariantTypeArray);
+-
+-  for (const auto& setting : settings)
+-  {
+-    CVariant varSetting(CVariant::VariantTypeObject);
+-    varSetting["id"] = setting->name;
+-
+-    if (setting->GetType() == "bool")
+-    {
+-      varSetting["value"] = std::static_pointer_cast<ADDON::CSkinSettingBool>(setting)->value;
+-      varSetting["type"] = "boolean";
+-    }
+-    else if (setting->GetType() == "string")
+-    {
+-      varSetting["value"] = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value;
+-      varSetting["type"] = setting->GetType();
+-    }
+-    else
+-      continue;
+-
+-    varSettings.push_back(varSetting);
+-  }
+-
+-  result["skin"] = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
+-      CSettings::SETTING_LOOKANDFEEL_SKIN);
+-  result["settings"] = varSettings;
+-  return OK;
++  return WithSkin(SkinSettings, parameterObject, result);
+ }
+ 
+ JSONRPC_STATUS CSettingsOperations::GetSkinSettingValue(const std::string& method,
+@@ -869,22 +989,7 @@ JSONRPC_STATUS CSettingsOperations::GetSkinSettingValue(const std::string& metho
+                                                         const CVariant& parameterObject,
+                                                         CVariant& result)
+ {
+-  const std::string settingId = parameterObject["setting"].asString();
+-  ADDON::CSkinSettingPtr setting = CSkinSettings::GetInstance().GetSetting(settingId);
+-
+-  if (setting == nullptr)
+-    return InvalidParams;
+-
+-  CVariant value;
+-  if (setting->GetType() == "string")
+-    value = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value;
+-  else if (setting->GetType() == "bool")
+-    value = std::static_pointer_cast<ADDON::CSkinSettingBool>(setting)->value;
+-  else
+-    return InvalidParams;
+-
+-  result["value"] = value;
+-  return OK;
++  return WithSkin(SkinSettingValue, parameterObject, result);
+ }
+ 
+ JSONRPC_STATUS CSettingsOperations::SetSkinSettingValue(const std::string& method,
+@@ -893,31 +998,5 @@ JSONRPC_STATUS CSettingsOperations::SetSkinSettingValue(const std::string& metho
+                                                         const CVariant& parameterObject,
+                                                         CVariant& result)
+ {
+-  const std::string settingId = parameterObject["setting"].asString();
+-  ADDON::CSkinSettingPtr setting = CSkinSettings::GetInstance().GetSetting(settingId);
+-
+-  if (setting == nullptr)
+-    return InvalidParams;
+-
+-  CVariant value = parameterObject["value"];
+-  if (setting->GetType() == "string")
+-  {
+-    if (!value.isString())
+-      return InvalidParams;
+-
+-    result = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value = value.asString();
+-  }
+-  else if (setting->GetType() == "bool")
+-  {
+-    if (!value.isBoolean())
+-      return InvalidParams;
+-
+-    result = std::static_pointer_cast<ADDON::CSkinSettingBool>(setting)->value = value.asBoolean();
+-  }
+-  else
+-  {
+-    return InvalidParams;
+-  }
+-
+-  return OK;
++  return WithSkin(PutSkinSettingValue, parameterObject, result);
+ }
+diff --git a/xbmc/profiles/ProfileManager.cpp b/xbmc/profiles/ProfileManager.cpp
+index 741b7c8c3519ac3d2ade17f63484a2a51dc547e9..c839d291ab94b0924c6045322e11a53537064737 100644
+--- a/xbmc/profiles/ProfileManager.cpp
++++ b/xbmc/profiles/ProfileManager.cpp
+@@ -59,6 +59,7 @@
+ #include "weather/WeatherManager.h" //! @todo Remove me
+ 
+ #include <algorithm>
++#include <iterator>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+@@ -859,17 +860,48 @@ int CProfileManager::GetProfileIndex(const std::string &name) const
+   return INVALID_PROFILE_ID;
+ }
+ 
+-void CProfileManager::AddProfile(const CProfile &profile)
++int CProfileManager::GetProfileIndexById(int id) const
++{
++  std::unique_lock lock(m_critical);
++  const auto it = std::ranges::find(m_profiles, id, &CProfile::getId);
++  return it == m_profiles.end() ? INVALID_PROFILE_ID : static_cast<int>(it - m_profiles.begin());
++}
++
++std::vector<CProfile> CProfileManager::CopyProfiles(unsigned int* current) const
++{
++  std::unique_lock lock(m_critical);
++  if (current)
++    *current = m_currentProfile;
++  return m_profiles;
++}
++
++bool CProfileManager::UpdateProfile(const CProfile& profile)
+ {
+   {
+     std::unique_lock lock(m_critical);
+-    // data integrity check - covers off migration from old profiles.xml,
+-    // incrementing of the m_nextIdProfile,and bad data coming in
+-    m_nextProfileId = std::max(m_nextProfileId, profile.getId() + 1);
+-
+-    m_profiles.push_back(profile);
++    const int index = GetProfileIndexById(profile.getId());
++    if (index == INVALID_PROFILE_ID)
++      return false;
++    m_profiles[index] = profile;
+   }
+   Save();
++  return true;
++}
++
++void CProfileManager::AddProfile(const CProfile &profile)
++{
++  InsertProfile(profile);
++  Save();
++}
++
++void CProfileManager::InsertProfile(const CProfile& profile)
++{
++  std::unique_lock lock(m_critical);
++  // data integrity check - covers off migration from old profiles.xml,
++  // incrementing of the m_nextIdProfile,and bad data coming in
++  m_nextProfileId = std::max(m_nextProfileId, profile.getId() + 1);
++
++  m_profiles.push_back(profile);
+ }
+ 
+ void CProfileManager::UpdateCurrentProfileDate()
+diff --git a/xbmc/profiles/ProfileManager.h b/xbmc/profiles/ProfileManager.h
+index 363ef57ba6d3219a9417b0d647ab8ab4db7cd4f1..c3ccc524dcd02817819788f36a5a48bb8254919e 100644
+--- a/xbmc/profiles/ProfileManager.h
++++ b/xbmc/profiles/ProfileManager.h
+@@ -96,6 +96,22 @@ public:
+     */
+   int GetProfileIndex(const std::string &name) const;
+ 
++  /*! \brief Hades: the index of the profile with that id, INVALID_PROFILE_ID where it is gone. The index of a profile
++    changes when one before it is deleted, its id never
++    */
++  int GetProfileIndexById(int id) const;
++
++  /*! \brief Hades: the profiles as they are now, for any thread: the application thread, where they change, may take away
++    what GetProfile() points to
++    \param current the index of the current one
++    */
++  std::vector<CProfile> CopyProfiles(unsigned int* current = nullptr) const;
++
++  /*! \brief Hades: that profile takes the place of the one with its id, and the list is saved
++    \return false where there is none
++    */
++  bool UpdateProfile(const CProfile& profile);
++
+   /*! \brief Retrieve the number of profiles
+     \return number of profiles
+     */
+@@ -212,6 +228,9 @@ private:
+   // Construction parameters
+   std::shared_ptr<CSettings> m_settings;
+ 
++  //! Hades: AddProfile() without saving the list
++  void InsertProfile(const CProfile& profile);
++
+   std::vector<CProfile> m_profiles;
+   bool m_usingLoginScreen = false;
+   bool LoadProfileInternal(unsigned int index);
+diff --git a/xbmc/profiles/dialogs/GUIDialogProfileSettings.cpp b/xbmc/profiles/dialogs/GUIDialogProfileSettings.cpp
+index 73fb97a838aa99e08674cdd95514c0ef75489df4..cdd37ea482ae592b7c1b295512b6d91754b401c2 100644
+--- a/xbmc/profiles/dialogs/GUIDialogProfileSettings.cpp
++++ b/xbmc/profiles/dialogs/GUIDialogProfileSettings.cpp
+@@ -33,7 +33,6 @@
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ 
+-#include <cassert>
+ #include <utility>
+ 
+ #define SETTING_PROFILE_NAME          "profile.name"
+@@ -180,19 +179,21 @@ bool CGUIDialogProfileSettings::ShowForProfile(unsigned int iProfile, bool first
+       if (!CGUIDialogYesNo::ShowAndGetInput(20067, 20103))
+         return false;*/
+ 
+-    CProfile *profile = profileManager->GetProfile(iProfile);
+-    assert(profile);
+-    profile->setName(dialog->m_name);
+-    profile->setDirectory(dialog->m_directory);
+-    profile->setThumb(dialog->m_thumb);
+-    profile->setWriteDatabases(!((dialog->m_dbMode & 1) == 1));
+-    profile->setWriteSources(!((dialog->m_sourcesMode & 1) == 1));
+-    profile->setDatabases((dialog->m_dbMode & 2) == 2);
+-    profile->setSources((dialog->m_sourcesMode & 2) == 2);
+-    profile->SetLocks(dialog->m_locks);
+-    profileManager->Save();
+-
+-    return true;
++    // (Hades: a copy, and then all of it at once: other threads read the list)
++    const CProfile* there = profileManager->GetProfile(iProfile);
++    if (!there)
++      return false;
++    CProfile profile = *there;
++    profile.setName(dialog->m_name);
++    profile.setDirectory(dialog->m_directory);
++    profile.setThumb(dialog->m_thumb);
++    profile.setWriteDatabases(!((dialog->m_dbMode & 1) == 1));
++    profile.setWriteSources(!((dialog->m_sourcesMode & 1) == 1));
++    profile.setDatabases((dialog->m_dbMode & 2) == 2);
++    profile.setSources((dialog->m_sourcesMode & 2) == 2);
++    profile.SetLocks(dialog->m_locks);
++
++    return profileManager->UpdateProfile(profile);
+   }
+ 
+   return dialog->m_needsSaving;
+diff --git a/xbmc/profiles/windows/GUIWindowSettingsProfile.cpp b/xbmc/profiles/windows/GUIWindowSettingsProfile.cpp
+index 3ffaeaafe1df4ab14aa055b9ac2384607962e604..01a8923b197122c3a04ba337108cc31d0c87122a 100644
+--- a/xbmc/profiles/windows/GUIWindowSettingsProfile.cpp
++++ b/xbmc/profiles/windows/GUIWindowSettingsProfile.cpp
+@@ -84,7 +84,8 @@ void CGUIWindowSettingsProfile::OnPopupMenu(int iItem)
+           DialogResponse::CHOICE_YES)
+         return;
+     }
+-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_LOADPROFILE, iItem);
++    if (const CProfile* profile = profileManager->GetProfile(iItem))
++      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_LOADPROFILE, profile->getId());
+     return;
+   }
+ 
+diff --git a/xbmc/windows/GUIWindowLoginScreen.cpp b/xbmc/windows/GUIWindowLoginScreen.cpp
+index d97b6b7b9456150b51d6204cdda403ed2c3af97e..164ccf6b330cb87633e630a499bdbbebb942ef60 100644
+--- a/xbmc/windows/GUIWindowLoginScreen.cpp
++++ b/xbmc/windows/GUIWindowLoginScreen.cpp
+@@ -94,8 +94,11 @@ bool CGUIWindowLoginScreen::OnMessage(CGUIMessage& message)
+ 
+           if (bOkay)
+           {
+-            if (iItem > INVALID_PROFILE_ID)
+-              CServiceBroker::GetAppMessenger()->PostMsg(TMSG_LOADPROFILE, iItem);
++            const CProfile* profile = iItem > INVALID_PROFILE_ID
++                                          ? CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetProfile(iItem)
++                                          : nullptr;
++            if (profile)
++              CServiceBroker::GetAppMessenger()->PostMsg(TMSG_LOADPROFILE, profile->getId());
+           }
+           else
+           {

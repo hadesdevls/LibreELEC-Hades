@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:51:35 +0000
+Subject: [PATCH] Seek: the sound of another file does not go on without the
+ video
+
+With a sound track in a file beside the video, a seek asked every file,
+and it was enough that one of them got there. Where the video could not
+be sought in, the sound went on from the new place over a picture that
+stood still, and the time that was given was that of the last file asked.
+
+The seek is the video's now. Its demuxer is asked first, and the time
+where it begins is the one that the player gets. Where it fails, no file
+moves and the seek is said to have failed, so the film goes on where it
+was. A seek past the end of the video ends it, as it did. A sound that
+can't be sought in is left out of it and said in the log, without what
+may be secret in its address.
+
+The other files are asked for the same side of the time as the video:
+they were always asked to go forward.
+---
+ .../DVDDemuxers/DemuxMultiSource.cpp          | 60 +++++++++++++------
+ .../DVDDemuxers/DemuxMultiSource.h            |  2 +
+ 2 files changed, 43 insertions(+), 19 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
+index f5b608b73f9f61c788b84eaaf3c477d638f778ee..60464edd4ea3882ee455fb8a30f1d3c3db4f5117 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
+@@ -51,6 +51,17 @@ bool CDemuxMultiSource::EnableStream(int64_t demuxerId, int id, bool enable)
+   return false;
+ }
+ 
++DemuxPtr CDemuxMultiSource::VideoDemuxer() const
++{
++  // Open() drops the inputs it gets no demuxer for, so the video's has one
++  for (const auto& [demuxer, input] : m_DemuxerToInputStreamMap)
++  {
++    if (input == m_pInput->m_InputStreams.front())
++      return demuxer;
++  }
++  return {};
++}
++
+ void CDemuxMultiSource::Flush()
+ {
+   for (auto& iter : m_demuxerMap)
+@@ -191,33 +202,44 @@ bool CDemuxMultiSource::SeekTime(double time, bool backwards, double* startpts)
+   // Before the start each file would go to it but report a failure, and none be read on
+   time = std::max(time, 0.0);
+ 
++  // Hades: the seek is the video's: the time it began at is the one that is given, and where it
++  // fails nothing was sought. The sound of another file went on alone over a picture that stood
++  // still, as one file that got there was enough
++  const DemuxPtr video = VideoDemuxer();
++  double start = DVD_NOPTS_VALUE;
++  const bool sought = video->SeekTime(time, backwards, &start);
++  // (past the end of the video its input is closed: the other files go to their end too, or play
++  // what they have left)
++  const bool ended = !sought && m_DemuxerToInputStreamMap[video]->IsEOF();
++  if (!sought && !ended)
++  {
++    CLog::LogF(LOGWARNING, "the video can't be sought in to {:.0f} ms: nothing moves", time);
++    return false;
++  }
++  if (startpts)
++    *startpts = start;
++
+   m_readOrder.Clear();
+-  bool ret = false;
+-  for (auto& iter : m_demuxerMap)
++  if (sought)
++    m_readOrder.Add(video, start);
++  for (const auto& [id, demuxer] : m_demuxerMap)
+   {
+-    if (iter.second->SeekTime(time, false, startpts))
+-    {
+-      m_readOrder.Add(iter.second, *startpts);
+-      CLog::Log(LOGDEBUG, "{} - starting demuxer from: {:f}", __FUNCTION__, time);
+-      ret = true;
+-    }
++    if (demuxer == video)
++      continue;
++    start = DVD_NOPTS_VALUE;
++    if (demuxer->SeekTime(time, backwards, &start))
++      m_readOrder.Add(demuxer, start);
+     else
+-    {
+-      CLog::Log(LOGDEBUG, "{} - failed to start demuxing from: {:f}", __FUNCTION__, time);
+-    }
++      CLog::Log(LOGDEBUG, "{} - failed to start demuxing {} from: {:f}", __FUNCTION__,
++                CURL::GetRedacted(demuxer->GetFileName()), time);
+   }
+-  return ret;
++  return !m_readOrder.Empty();
+ }
+ 
+ bool CDemuxMultiSource::CanSeek()
+ {
+-  // Open() drops the inputs it gets no demuxer for, so the video's has one
+-  for (const auto& [demuxer, input] : m_DemuxerToInputStreamMap)
+-  {
+-    if (input == m_pInput->m_InputStreams.front())
+-      return demuxer->CanSeek();
+-  }
+-  return false;
++  const DemuxPtr video = VideoDemuxer();
++  return video && video->CanSeek();
+ }
+ 
+ void CDemuxMultiSource::SetMissingStreamDetails(const DemuxPtr& demuxer)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
+index 7f0cd6bfe22f6e04eeddf4d4ea171790282cf4b9..10b02b7df5a29a0e9dcd695daa745dd57ff8c7f8 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
+@@ -48,6 +48,8 @@ protected:
+ private:
+   void Dispose();
+   void SetMissingStreamDetails(const DemuxPtr& demuxer);
++  //! Hades: the demuxer of the video, whose input is the first one
++  DemuxPtr VideoDemuxer() const;
+ 
+   std::shared_ptr<InputStreamMultiStreams> m_pInput = NULL;
+   std::map<DemuxPtr, InputStreamPtr> m_DemuxerToInputStreamMap;

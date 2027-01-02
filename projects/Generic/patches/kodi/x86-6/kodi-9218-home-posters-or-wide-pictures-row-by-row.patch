@@ -1,0 +1,656 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:58:49 +0000
+Subject: [PATCH] Home: posters or wide pictures, row by row
+
+The menu of a row, where the rows of Home are chosen, can ask for posters
+where there are wide pictures and the other way round, for the rows of
+the library and for those of add-ons. Each profile has its own.
+
+A poster is of the whole series. So a row of episodes, or of what goes
+on, gets a list of its own for them, with the look "worded", in which the
+skin says which episode it is and how much of it is left. Folders, which
+have names and no pictures, have nothing to choose. An add-on that says
+another kind of content tomorrow is still shown as the user asked.
+---
+ .../resources/strings.po                      | 24 +++++
+ .../resource.language.es_es/strings.po        | 16 ++++
+ xbmc/windows/GUIWindowHadesRows.cpp           | 51 ++++++++++
+ xbmc/windows/GUIWindowHadesRows.h             |  3 +
+ xbmc/windows/GUIWindowHome.h                  |  5 +
+ xbmc/windows/HomeCatalogue.h                  | 27 +++++-
+ xbmc/windows/HomeRows.h                       | 92 ++++++++++++++++---
+ xbmc/windows/HomeShelves.cpp                  | 53 ++++++++---
+ xbmc/windows/HomeShelves.h                    | 10 +-
+ xbmc/windows/HomeSources.cpp                  | 18 +++-
+ xbmc/windows/HomeSources.h                    |  1 +
+ 11 files changed, 270 insertions(+), 30 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 311a799d21cd18df13c929d1ae5b916e83967691..6b82eb49222bea7ee5ecb2b7e769f34cde4fc9ca 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -33560,6 +33560,30 @@ msgctxt "#66501"
+ msgid "How long things stay"
+ msgstr ""
+ 
++#. Hades (3.1.1): an entry of the menu of a row in the page where the rows of Home are chosen: its pictures become posters, higher than wide
++#: xbmc/windows/GUIWindowHadesRows.cpp
++msgctxt "#66502"
++msgid "Show posters"
++msgstr ""
++
++#. Hades (3.1.1): an entry of the menu of a row in the page where the rows of Home are chosen: its pictures become wide ones, and not posters
++#: xbmc/windows/GUIWindowHadesRows.cpp
++msgctxt "#66503"
++msgid "Show wide pictures"
++msgstr ""
++
++#. Hades (3.1.1): notification, under the name of a row, after #66502
++#: xbmc/windows/GUIWindowHadesRows.cpp
++msgctxt "#66504"
++msgid "Now with posters"
++msgstr ""
++
++#. Hades (3.1.1): notification, under the name of a row, after #66503
++#: xbmc/windows/GUIWindowHadesRows.cpp
++msgctxt "#66505"
++msgid "Now with wide pictures"
++msgstr ""
++
+ #. Hades: Setting (Player > Videos): the bands of 8-bit SDR videos: No or Automatic
+ #: system/settings/settings.xml
+ msgctxt "#66520"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index 7a0320e786e4c55e1aab00c621001a89e1bd060e..9c8c63b58749f82456f74b20dabe89ba839fd976 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -1941,6 +1941,22 @@ msgctxt "#66501"
+ msgid "How long things stay"
+ msgstr "Cuánto se conserva"
+ 
++msgctxt "#66502"
++msgid "Show posters"
++msgstr "Mostrar pósteres"
++
++msgctxt "#66503"
++msgid "Show wide pictures"
++msgstr "Mostrar imágenes apaisadas"
++
++msgctxt "#66504"
++msgid "Now with posters"
++msgstr "Ahora con pósteres"
++
++msgctxt "#66505"
++msgid "Now with wide pictures"
++msgstr "Ahora con imágenes apaisadas"
++
+ msgctxt "#66520"
+ msgid "Reduce banding in 8-bit SDR videos"
+ msgstr "Reducir las bandas de los vídeos SDR de 8 bits"
+diff --git a/xbmc/windows/GUIWindowHadesRows.cpp b/xbmc/windows/GUIWindowHadesRows.cpp
+index 16c70c1c5908a81c85528f35db1f882cfa61e438..ffc652fb4a7b1f676c3ee7a3d781cf8c44d8a4a9 100644
+--- a/xbmc/windows/GUIWindowHadesRows.cpp
++++ b/xbmc/windows/GUIWindowHadesRows.cpp
+@@ -828,6 +828,7 @@ void CGUIWindowHadesRows::PressRow(size_t index)
+   enum class Edit
+   {
+     MOVE,
++    SHAPE,
+     PLACE,
+     RENAME,
+     REMOVE
+@@ -841,6 +842,8 @@ void CGUIWindowHadesRows::PressRow(size_t index)
+   };
+   if (m_rows.size() > 1)
+     add(116, Edit::MOVE);
++  if (const auto look = LookOf(row))
++    add(look == Look::LANDSCAPE ? 66502 : 66503, Edit::SHAPE);
+   if (row.source)
+   {
+     if (row.source->kind != Source::Kind::ACTION)
+@@ -859,6 +862,9 @@ void CGUIWindowHadesRows::PressRow(size_t index)
+       m_moving = true;
+       Fill();
+       return;
++    case Edit::SHAPE:
++      ChangeShape(row);
++      return;
+     case Edit::PLACE:
+     {
+       const auto where = AskPlace(m_profile, m_config, row.name, row.source->url, Where::MOVIES,
+@@ -883,6 +889,42 @@ void CGUIWindowHadesRows::PressRow(size_t index)
+   Fill();
+ }
+ 
++std::optional<Look> CGUIWindowHadesRows::LookOf(const Placed& row) const
++{
++  if (row.section.empty())
++    return std::nullopt;
++  const std::string name = NameOf(m_config, row);
++  // Home knows what an add-on lists once it listed it, and until then there is nothing to say of it.
++  const auto* home = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIWindowHome>(WINDOW_HOME);
++  const auto* known = FindLibraryRow(name);
++  const auto usual = known                   ? std::make_optional(known->look)
++                     : !row.library.empty()  ? std::make_optional(Look::POSTER)
++                     : home                  ? home->UsualLook(name)
++                                             : std::nullopt;
++  if (!usual || usual == Look::TILES)
++    return std::nullopt;
++  return Shaped(*usual, Shapes::Read(m_config.shapes).Of(name));
++}
++
++void CGUIWindowHadesRows::ChangeShape(const Placed& row)
++{
++  const auto look = LookOf(row);
++  if (!look)
++    return;
++  const std::string name = NameOf(m_config, row);
++  const auto* known = FindLibraryRow(name);
++  const bool wide = look != Look::LANDSCAPE;
++  const auto shape = known && known->look == (wide ? Look::LANDSCAPE : Look::POSTER) ? Shape::USUAL
++                     : wide                                                          ? Shape::WIDE
++                                                                                     : Shape::UPRIGHT;
++  auto config = m_config;
++  auto shapes = Shapes::Read(config.shapes);
++  shapes.Set(name, shape);
++  config.shapes = shapes.Save();
++  Notify(row.name, Text(Save(std::move(config)) ? (wide ? 66505 : 66504) : 66020));
++  Fill();
++}
++
+ void CGUIWindowHadesRows::ChooseDays(const std::string& row)
+ {
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+@@ -911,6 +953,7 @@ void CGUIWindowHadesRows::PressLibraryRow(const Placed& row)
+   enum class Edit
+   {
+     MOVE,
++    SHAPE,
+     DAYS,
+     ADDONS,
+     FORGET,
+@@ -920,6 +963,11 @@ void CGUIWindowHadesRows::PressLibraryRow(const Placed& row)
+   std::vector<std::string> labels{Text(116)};
+   auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+   const int libraryOnly = skin->TranslateBool("hades_continue_library_only");
++  if (const auto look = LookOf(row))
++  {
++    edits.push_back(Edit::SHAPE);
++    labels.push_back(Text(look == Look::LANDSCAPE ? 66502 : 66503));
++  }
+   if (row.library == "continue")
+   {
+     edits.push_back(Edit::DAYS);
+@@ -946,6 +994,9 @@ void CGUIWindowHadesRows::PressLibraryRow(const Placed& row)
+     case Edit::MOVE:
+       m_moving = true;
+       break;
++    case Edit::SHAPE:
++      ChangeShape(row);
++      return;
+     case Edit::DAYS:
+       ChooseDays(Text(66495));
+       break;
+diff --git a/xbmc/windows/GUIWindowHadesRows.h b/xbmc/windows/GUIWindowHadesRows.h
+index 44aec9b747ac9945ba676d689ce10fdeef469c6a..02329ca90e581c42dbcc5e77d291c6c2b0ffb210 100644
+--- a/xbmc/windows/GUIWindowHadesRows.h
++++ b/xbmc/windows/GUIWindowHadesRows.h
+@@ -116,6 +116,9 @@ private:
+   void PressAddon(size_t index);
+   void PressOffer(const std::string& id);
+   void PressLibraryRow(const KODI::HOME::Placed& row);
++  //! \brief How a row is shown now. None where its pictures have no shape to choose.
++  std::optional<KODI::HOME::Look> LookOf(const KODI::HOME::Placed& row) const;
++  void ChangeShape(const KODI::HOME::Placed& row);
+   void ChooseDays(const std::string& row);
+   void PressFolder(size_t index);
+   void Move(bool down);
+diff --git a/xbmc/windows/GUIWindowHome.h b/xbmc/windows/GUIWindowHome.h
+index 3e234dcb5366651bfe13fe0d18dd0e352147f039..9458ccbe8c60f6e91f2f29e01c1467a53a5d073f 100644
+--- a/xbmc/windows/GUIWindowHome.h
++++ b/xbmc/windows/GUIWindowHome.h
+@@ -42,6 +42,11 @@ public:
+   void SourcesChanged();
+   //! \brief Whether the focus is in a row of an add-on, that the user can change.
+   bool IsRowFocused() const { return m_shelves.IsRowFocused(); }
++  //! \brief How a row is shown where the user says nothing of it, see Shelves::UsualLook().
++  std::optional<KODI::HOME::Look> UsualLook(std::string_view row) const
++  {
++    return m_shelves.UsualLook(row);
++  }
+   void Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+                 const std::string& sender,
+                 const std::string& message,
+diff --git a/xbmc/windows/HomeCatalogue.h b/xbmc/windows/HomeCatalogue.h
+index 3aad048fe1b6ffa2e07ce58728cbaf4c4a6812ab..cc03fef19a8d7c8a9586f438c89238eb46b23363 100644
+--- a/xbmc/windows/HomeCatalogue.h
++++ b/xbmc/windows/HomeCatalogue.h
+@@ -31,9 +31,29 @@ enum class Look : uint8_t
+ {
+   POSTER,
+   LANDSCAPE,
+-  TILES //!< a small button with the name of each folder
++  TILES, //!< a small button with the name of each folder
++  WORDED //!< the poster of a series, with the words of its episode under it. Only as the user asks for it, see Shaped()
+ };
+ 
++//! \brief How the user wants the pictures of a row. The letters are those of the setting.
++enum class Shape : char
++{
++  USUAL = 0, //!< as what it lists asks for
++  UPRIGHT = 'p',
++  WIDE = 'w'
++};
++
++//! \brief How a row is shown. Folders have no picture to choose.
++constexpr Look Shaped(Look usual, Shape shape)
++{
++  if (shape == Shape::USUAL || usual == Look::TILES)
++    return usual;
++  if (shape == Shape::WIDE)
++    return Look::LANDSCAPE;
++  // A poster is of the whole series: which episode it is, and how much of it is left, is said under it.
++  return usual == Look::LANDSCAPE ? Look::WORDED : usual;
++}
++
+ //! \brief What is looked at in an entry of a folder. It is all public: any skin can see it.
+ struct Entry
+ {
+@@ -158,6 +178,9 @@ inline Catalogue Judge(std::string_view listed, const std::vector<Entry>& entrie
+ 
+ constexpr std::string_view LookName(Look look)
+ {
+-  return look == Look::TILES ? "tiles" : look == Look::LANDSCAPE ? "landscape" : "poster";
++  return look == Look::TILES       ? "tiles"
++         : look == Look::LANDSCAPE ? "landscape"
++         : look == Look::WORDED    ? "worded"
++                                   : "poster";
+ }
+ } // namespace KODI::HOME
+diff --git a/xbmc/windows/HomeRows.h b/xbmc/windows/HomeRows.h
+index 64f3fd18d99f574e7665cb2128a9abfa213ac81f..2a5e6cf3dc4da9b1d8aab45a89a70d4865acd30b 100644
+--- a/xbmc/windows/HomeRows.h
++++ b/xbmc/windows/HomeRows.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include "HomeCatalogue.h"
++#include "HomePins.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -45,6 +46,84 @@ inline const LibraryRow* FindLibraryRow(std::string_view id)
+   return it == LIBRARY_ROWS.end() ? nullptr : &*it;
+ }
+ 
++//! \brief Whether it can be the name of a row that is of no add-on.
++inline bool IsLibraryRow(std::string_view id)
++{
++  if (FindLibraryRow(id))
++    return true;
++  return id.starts_with(GENRE_ROW) && id.size() > GENRE_ROW.size() && id.size() <= 200 &&
++         std::ranges::none_of(id, [](unsigned char c) { return c <= 0x20 || c == ',' || c >= 0x7f; });
++}
++
++/*!
++ \brief The rows whose pictures the user wants in another shape, by the names of those of the library
++ and the keys of those of the add-ons, in a setting of the skin. One that is not in it is as it comes.
++ */
++class Shapes
++{
++public:
++  static Shapes Read(std::string_view setting)
++  {
++    Shapes shapes;
++    if (!setting.starts_with(START) || setting.size() > MAX_SETTING)
++      return shapes;
++    setting.remove_prefix(START.size());
++    while (!setting.empty())
++    {
++      const auto end = std::min(setting.find(','), setting.size());
++      const auto token = setting.substr(0, end);
++      setting.remove_prefix(std::min(end + 1, setting.size()));
++      if (token.size() > 1 && (token[0] == static_cast<char>(Shape::UPRIGHT) ||
++                               token[0] == static_cast<char>(Shape::WIDE)))
++        shapes.Set(token.substr(1), static_cast<Shape>(token[0]));
++    }
++    return shapes;
++  }
++
++  std::string Save() const
++  {
++    std::string setting;
++    for (const auto& [id, shape] : m_rows)
++      setting += (setting.empty() ? std::string(START) : ",") + static_cast<char>(shape) + id;
++    return setting;
++  }
++
++  Shape Of(std::string_view id) const
++  {
++    const auto it = std::ranges::find(m_rows, id, &std::pair<std::string, Shape>::first);
++    return it == m_rows.end() ? Shape::USUAL : it->second;
++  }
++
++  void Set(std::string_view id, Shape shape)
++  {
++    if (!IsLibraryRow(id) && !IsKey(id))
++      return;
++    std::erase_if(m_rows, [id](const auto& row) { return row.first == id; });
++    if (shape != Shape::USUAL && m_rows.size() < MAX)
++      m_rows.emplace_back(id, shape);
++  }
++
++  //! \brief Forget those of the add-ons that are not on Home any more.
++  void Keep(auto wanted)
++  {
++    std::erase_if(m_rows, [&wanted](const auto& row)
++                  { return !IsLibraryRow(row.first) && !wanted(row.first); });
++  }
++
++private:
++  static constexpr std::string_view START = "v1:";
++  static constexpr size_t MAX_SETTING = 8192;
++  static constexpr size_t MAX = 80;
++
++  static bool IsKey(std::string_view id)
++  {
++    return id.size() == Pins::KEY_SIZE &&
++           id.find_first_not_of("0123456789abcdef") == std::string_view::npos;
++  }
++
++  std::vector<std::pair<std::string, Shape>> m_rows;
++};
++
+ /*!
+  \brief The rows of the first page of Home, in their order.
+ 
+@@ -79,7 +158,7 @@ public:
+         if (token.size() < 2 || (token[0] != 'l' && token[0] != 'k'))
+           continue;
+         const std::string id(token.substr(1));
+-        if (token[0] == 'l' ? IsLibrary(id) : std::ranges::find(keys, id) != keys.end())
++        if (token[0] == 'l' ? IsLibraryRow(id) : std::ranges::find(keys, id) != keys.end())
+           rows.Add({id, token[0] == 'l'});
+       }
+     }
+@@ -121,7 +200,7 @@ public:
+ 
+   bool Add(Row row)
+   {
+-    if (Count() >= MAX || Find(row.id) < Count() || (row.library && !IsLibrary(row.id)))
++    if (Count() >= MAX || Find(row.id) < Count() || (row.library && !IsLibraryRow(row.id)))
+       return false;
+     m_rows.push_back(std::move(row));
+     return true;
+@@ -156,15 +235,6 @@ private:
+   static constexpr std::string_view START = "v1:";
+   static constexpr size_t MAX_SETTING = 8192;
+ 
+-  static bool IsLibrary(std::string_view id)
+-  {
+-    if (FindLibraryRow(id))
+-      return true;
+-    return id.starts_with(GENRE_ROW) && id.size() > GENRE_ROW.size() && id.size() <= 200 &&
+-           std::ranges::none_of(id,
+-                                [](unsigned char c) { return c <= 0x20 || c == ',' || c >= 0x7f; });
+-  }
+-
+   std::vector<Row> m_rows;
+ };
+ } // namespace KODI::HOME
+diff --git a/xbmc/windows/HomeShelves.cpp b/xbmc/windows/HomeShelves.cpp
+index 1525c212baa73e009cba8db8d14b04fb6998f3d9..8e7e938cbb82d3e582d8c8ce07edb875a91dc1ad 100644
+--- a/xbmc/windows/HomeShelves.cpp
++++ b/xbmc/windows/HomeShelves.cpp
+@@ -9,6 +9,7 @@
+ #include "FileItem.h"
+ #include "FileItemList.h"
+ #include "HomeNext.h"
++#include "HomeRows.h"
+ #include "ServiceBroker.h"
+ #include "TextureCache.h"
+ #include "TextureCacheJob.h"
+@@ -111,16 +112,29 @@ int Id(std::string_view section, size_t slot, int part)
+          part;
+ }
+ 
++// The list of posters with words is that of posters, and this.
++constexpr int WORDS = 100000;
++
+ int Part(Look look)
+ {
+-  return look == Look::POSTER ? 1 : look == Look::LANDSCAPE ? 2 : 3;
++  return look == Look::POSTER      ? 1
++         : look == Look::LANDSCAPE ? 2
++         : look == Look::WORDED    ? WORDS + 1
++                                   : 3;
+ }
+ constexpr int PART_BUTTON = 4;
++constexpr std::array PARTS{1, WORDS + 1, 2, 3, PART_BUTTON};
++
++// A control of a row by its place alone, whether it has words or not
++constexpr int Plain(int control)
++{
++  return control > WORDS ? control - WORDS : control;
++}
+ 
+ // Whether a control of the skin is of a row, also where there is no row for it any more.
+ bool IsOfRow(int control)
+ {
+-  const int number = control - Id(SECTIONS.front().name, 0, 0);
++  const int number = Plain(control) - Id(SECTIONS.front().name, 0, 0);
+   const int slot = number % 1000 / 10;
+   const int part = number % 10;
+   return number > 0 && number < static_cast<int>(SECTIONS.size()) * 1000 && slot > 0 &&
+@@ -767,7 +781,7 @@ int Shelves::MenuIndex(const MenuSelection& before, int profile, int& focus) con
+   if (index >= 0 && !before.row.empty() && IsOfRow(focus))
+   {
+     // Even the same control can now belong to a different add-on.
+-    const int part = focus % 10;
++    const int part = Plain(focus) % 10;
+     focus = ID_MENU;
+     for (const auto& shelf : m_shelves)
+       if (shelf->source.key == before.row && shelf->section.starts_with("own") &&
+@@ -852,6 +866,7 @@ void Shelves::Load(int profile)
+   std::map<std::string, size_t, std::less<>> rows;
+   std::set<std::string, std::less<>> labels;
+   std::set<std::string, std::less<>> away;
++  const auto shapes = Shapes::Read(config->shapes);
+   for (auto& placed : Arrange(*config))
+   {
+     if (!placed.away.empty() && (!OnFirstPage(placed.where) || placed.where == Where::ROW))
+@@ -867,8 +882,10 @@ void Shelves::Load(int profile)
+                                                   : shelf->library == placed.library);
+         });
+     auto shelf = known == before.end() ? std::make_unique<Shelf>() : std::move(*known);
+-    if (shelf->section != placed.section || shelf->slot != placed.slot)
++    const auto shape = shapes.Of(NameOf(*config, placed));
++    if (shelf->section != placed.section || shelf->slot != placed.slot || shelf->shape != shape)
+     {
++      shelf->shape = shape;
+       Hide(*shelf);
+       shelf->state.clear();
+     }
+@@ -1039,7 +1056,7 @@ std::string Shelves::OpenSection() const
+ Shelves::Shelf* Shelves::Find(int control) const
+ {
+   const auto it = std::ranges::find_if(m_shelves,
+-                                       [control](const auto& shelf)
++                                       [control = Plain(control)](const auto& shelf)
+                                        {
+                                          const int first = Id(shelf->section, shelf->slot, 0);
+                                          return control > first && control <= first + PART_BUTTON;
+@@ -1051,7 +1068,7 @@ Shelves::Shelf* Shelves::Find(int control) const
+ // changes there.
+ void Shelves::ShowLibrary(Shelf& shelf)
+ {
+-  const int id = Id(shelf.section, shelf.slot, Part(shelf.titles.look));
++  const int id = Id(shelf.section, shelf.slot, Part(shelf.Shown()));
+   auto* list = List(id);
+   if (!list)
+     return;
+@@ -1109,7 +1126,7 @@ void Shelves::Show(Shelf& shelf)
+     Hide(shelf);
+     return;
+   }
+-  const int id = Id(shelf.section, shelf.slot, Part(shelf.titles.look));
++  const int id = Id(shelf.section, shelf.slot, Part(shelf.Shown()));
+   if (shelf.list && shelf.list != id)
+     Hide(shelf);
+   auto* list = List(id);
+@@ -1314,10 +1331,10 @@ void Shelves::SetStates()
+   for (const auto& shelf : m_shelves)
+   {
+     const std::string state = StateOf(*shelf);
+-    if (state == shelf->state && shelf->titles.look == shelf->look)
++    if (state == shelf->state && shelf->Shown() == shelf->look)
+       continue;
+     shelf->state = state;
+-    shelf->look = shelf->titles.look;
++    shelf->look = shelf->Shown();
+     const std::string name = "Hades.Home." + shelf->section + "." + std::to_string(shelf->slot) + ".";
+     int message = 0;
+     int action = 0;
+@@ -1338,7 +1355,7 @@ void Shelves::SetStates()
+       message = 66011;
+       action = 66015;
+     }
+-    Set(name + "Look", std::string(LookName(shelf->titles.look)));
++    Set(name + "Look", std::string(LookName(shelf->look)));
+     Set(name + "State", state);
+     Set(name + "Message", message ? Text(message) : "");
+     Set(name + "Action", action ? Text(action) : "");
+@@ -1383,6 +1400,16 @@ bool Shelves::IsMenuOfRows() const
+   return m_window.GetFocusedControlID() == ID_MENU && !OpenSection().empty();
+ }
+ 
++std::optional<Look> Shelves::UsualLook(std::string_view id) const
++{
++  const auto it = std::ranges::find_if(
++      m_shelves, [id](const auto& shelf)
++      { return (shelf->library.empty() ? shelf->source.key : shelf->library) == id; });
++  if (it == m_shelves.end() || ((*it)->library.empty() && (*it)->titles.items.empty()))
++    return std::nullopt;
++  return (*it)->titles.look;
++}
++
+ bool Shelves::IsRowFocused() const
+ {
+   return Find(m_window.GetFocusedControlID()) != nullptr;
+@@ -1395,7 +1422,7 @@ bool Shelves::KeepFocus(int control)
+     return false;
+   if (!m_focus)
+     m_focusFrames = FOCUS_FRAMES;
+-  m_focus = control;
++  m_focus = Plain(control);
+   return true;
+ }
+ 
+@@ -1420,8 +1447,8 @@ void Shelves::Focus()
+   int next = 0;
+   for (const auto* shelf : near)
+   {
+-    for (int part = 1; part <= PART_BUTTON && !next; ++part)
+-      if (m_window.GetFirstFocusableControl(Id(shelf->section, shelf->slot, part)))
++    for (const int part : PARTS)
++      if (!next && m_window.GetFirstFocusableControl(Id(shelf->section, shelf->slot, part)))
+         next = Id(shelf->section, shelf->slot, part);
+     if (next || m_focusFrames > 1)
+       break; // the others only when there is nothing in this one
+diff --git a/xbmc/windows/HomeShelves.h b/xbmc/windows/HomeShelves.h
+index 04930879dcd596cc9effa827fb9cb3fcc2fc0069..faf4de390e6645759dafcf8ac848e18334cb1e79 100644
+--- a/xbmc/windows/HomeShelves.h
++++ b/xbmc/windows/HomeShelves.h
+@@ -172,8 +172,8 @@ void StartLibrary(CGUIBaseContainer& list, int window,
+  for its rows, that it includes only for as many as Hades.Home.S.Slots says: who uses no row has
+  none of this. For each place N it has a list for each Look, and a button. Their ids are 3, the
+  number of the section, N in two figures, and 1 for posters, 2 for landscape, 3 for tiles, 4 for the
+- button. The properties Hades.Home.S.N.Label, .AddOn, .Icon, .Look, .State, .Message and .Action say
+- what to show.
++ button; that of posters with words is the one of posters with another 1 before it. The properties
++ Hades.Home.S.N.Label, .AddOn, .Icon, .Look, .State, .Message and .Action say what to show.
+ 
+  The rows of the section that is open are filled, those near the focus, a few at a time and never
+  two of one add-on at once. What they showed the last time is there first, and is all there is on
+@@ -211,6 +211,9 @@ public:
+   bool IsMenuOfRows() const;
+   //! \brief Whether the focus is in a row that the user can change.
+   bool IsRowFocused() const;
++  //! \brief How a row, by its name or its key, is shown where the user says nothing of it. None
++  //! while nothing of it is known.
++  std::optional<Look> UsualLook(std::string_view id) const;
+   //! \brief Remember categories by identity across changes to their visibility or order.
+   MenuSelection RememberMenu(int profile) const;
+   //! \brief Translate the saved position and, for an add-on, the control that had focus.
+@@ -246,6 +249,9 @@ private:
+     std::string front; //!< and this was its first card
+     std::string state; //!< as the skin has it
+     Look look{Look::POSTER};
++    Shape shape{Shape::USUAL}; //!< as the user wants its pictures
++
++    Look Shown() const { return Shaped(titles.look, shape); }
+   };
+ 
+   struct Copies
+diff --git a/xbmc/windows/HomeSources.cpp b/xbmc/windows/HomeSources.cpp
+index 99d0e4761a6c680988f66831fff42ab24d049f62..cac851cb7d590321b8b5faf9d83f390b7d5227a6 100644
+--- a/xbmc/windows/HomeSources.cpp
++++ b/xbmc/windows/HomeSources.cpp
+@@ -97,6 +97,11 @@ int FirstSetting(ADDON::CSkinInfo& skin, int profile)
+   return skin.TranslateString("hades.home.first." + std::to_string(profile));
+ }
+ 
++int ShapesSetting(ADDON::CSkinInfo& skin, int profile)
++{
++  return skin.TranslateString("hades.home.shapes." + std::to_string(profile));
++}
++
+ int OrderSetting(ADDON::CSkinInfo& skin, int profile)
+ {
+   return skin.TranslateString("hades.home.order." + std::to_string(profile));
+@@ -552,14 +557,16 @@ std::optional<Config> ReadConfig(int profile)
+   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+   // Without folders there is no file to look for.
+   return Config{*pins, pins->Count() ? ReadNotes() : Notes{},
+-                skin->GetString(FirstSetting(*skin, profile))};
++                skin->GetString(FirstSetting(*skin, profile)),
++                skin->GetString(ShapesSetting(*skin, profile))};
+ }
+ 
+ bool WriteConfig(int profile, const Config& before, Config after)
+ {
+   const auto current = ReadConfig(profile);
+   if (!current || current->pins.Save() != before.pins.Save() ||
+-      current->notes.Save() != before.notes.Save() || current->first != before.first)
++      current->notes.Save() != before.notes.Save() || current->first != before.first ||
++      current->shapes != before.shapes)
+     return false; // The settings changed while a dialog was open.
+ 
+   after.notes.Keep([&after](const std::string& url)
+@@ -580,6 +587,13 @@ bool WriteConfig(int profile, const Config& before, Config after)
+     auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+     skin->SetString(FirstSetting(*skin, profile), after.first);
+   }
++  auto shapes = Shapes::Read(after.shapes);
++  shapes.Keep([&after](const std::string& key) { return after.pins.Find(key) < after.pins.Count(); });
++  if (const auto text = shapes.Save(); text != before.shapes)
++  {
++    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++    skin->SetString(ShapesSetting(*skin, profile), text);
++  }
+   return true;
+ }
+ 
+diff --git a/xbmc/windows/HomeSources.h b/xbmc/windows/HomeSources.h
+index 7db2fe15fa1579c105a1bdb2089bf76c823143f2..9a7ca9e2477217bffdbadabba7697a5e388239e6 100644
+--- a/xbmc/windows/HomeSources.h
++++ b/xbmc/windows/HomeSources.h
+@@ -58,6 +58,7 @@ struct Config
+   Pins pins;
+   Notes notes;
+   std::string first; //!< the rows of its first page and their order, see FirstRows
++  std::string shapes; //!< the shape of the pictures of some rows, see Shapes
+ };
+ 
+ //! \brief Whether the first page of Home is the one of before 3.1, that shows one folder of an

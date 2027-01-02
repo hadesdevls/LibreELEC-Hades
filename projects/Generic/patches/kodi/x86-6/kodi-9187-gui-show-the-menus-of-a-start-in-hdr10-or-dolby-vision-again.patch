@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:24:54 +0000
+Subject: [PATCH] GUI: show the menus of a start in HDR10 or Dolby Vision again
+
+A start of 3.1 with HDR10 or Dolby Vision for the menus on stayed on
+the boot logo, or black, while the keys and the sounds worked. The
+change that keeps the interface over a video (issue 99) asked for a
+dirty region with a size before it drew, and the solver used by default
+gives the area of the video, which has no size until the menus have
+shown one.
+
+What a pass draws is now one decision in one place: nothing, the whole
+window or its regions. The whole window needs no size.
+
+Reported by Mentor1983 (issue 104) and by louyeh in the forum.
+---
+ xbmc/guilib/DirtyRegionAging.h   | 30 ++++++++++++++++++++++++
+ xbmc/guilib/GUIWindowManager.cpp | 40 +++++++++++++-------------------
+ 2 files changed, 46 insertions(+), 24 deletions(-)
+
+diff --git a/xbmc/guilib/DirtyRegionAging.h b/xbmc/guilib/DirtyRegionAging.h
+index 3073e6b3ae1726470b1639204a241af76595b3fc..c52ca53aaff0fda32e65e396283e4aa1cf2ff906 100644
+--- a/xbmc/guilib/DirtyRegionAging.h
++++ b/xbmc/guilib/DirtyRegionAging.h
+@@ -49,4 +49,34 @@ constexpr bool NeedsFrame(bool fresh, bool shown)
+   return fresh || !shown;
+ }
+ 
++//! \brief What a call of Render() draws (PassOf())
++enum class Pass
++{
++  NOTHING,
++  WHOLE, //!< all of the windows, once
++  REGIONS, //!< what is in each region, one after the other
++};
++
++/*!
++ * \brief What a frame draws
++ *
++ * Who has to know that something is drawn (WinSystem::GuiPassDraws(): the interface goes into a buffer of its own, and from
++ * there to the screen) asks here, as the drawing does. It asked for a region with a size instead. The one that says "draw it
++ * all" (CFillViewportOnChangeRegionSolver) is the place where the menus showed the last video, which has no size until they
++ * have shown one: the interface was drawn and never went out. The menus in HDR10 stayed on the start picture and those in
++ * Dolby Vision black, from the start of Kodi, on any graphics (issue 104, Mentor1983 and louyeh).
++ * \param always everything is drawn in every frame: asked for, or nobody knows what the buffer has
++ * \param wholeOnChange a change of one part draws all of them: regions only says whether there is one
++ * \param changed there is a region
++ * \param sized ... and one of them has a size
++ */
++constexpr Pass PassOf(bool always, bool wholeOnChange, bool changed, bool sized)
++{
++  if (always)
++    return Pass::WHOLE;
++  if (wholeOnChange)
++    return changed ? Pass::WHOLE : Pass::NOTHING;
++  return sized ? Pass::REGIONS : Pass::NOTHING;
++}
++
+ } // namespace KODI::GUILIB::DIRTY_REGION_AGING
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 0936e524ed277510936217b0198e6b48a240f8c7..10bca4d7b3882fa9edf2c25610c95f3d7fcb2a87 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -1866,12 +1866,19 @@ bool CGUIWindowManager::Render()
+   // Hades: where the GUI is drawn into a buffer of its own to go over the video, that buffer is emptied now that
+   // something is drawn, and then all of the GUI is; with nothing to draw it keeps the GUI that it has
+   // (WinSystem::GuiPassDraws())
+-  const bool draws =
+-      visualizeDirtyRegions || bufferAge == 0 || !part.IsEmpty() ||
+-      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions ==
+-          DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS ||
+-      std::ranges::any_of(dirtyRegions, [](const CDirtyRegion& region) { return !region.IsEmpty(); });
+-  const bool emptied = draws && CServiceBroker::GetWinSystem()->GuiPassDraws();
++  // (the same answer for both: PassOf())
++  // If we visualize the regions we will always render the entire viewport
++  // If the buffer age is zero, the current content is undefined and has to be rendered
++  using KODI::GUILIB::DIRTY_REGION_AGING::Pass;
++  const int algorithm =
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions;
++  const Pass pass = KODI::GUILIB::DIRTY_REGION_AGING::PassOf(
++      visualizeDirtyRegions || bufferAge == 0 || algorithm == DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS,
++      bufferAge > MAX_BUFFER_AGE || algorithm == DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE,
++      !dirtyRegions.empty(),
++      std::ranges::any_of(dirtyRegions, [](const CDirtyRegion& region) { return !region.IsEmpty(); }));
++  const bool emptied =
++      (pass != Pass::NOTHING || !part.IsEmpty()) && CServiceBroker::GetWinSystem()->GuiPassDraws();
+   // Hades: the GUI goes over the video from where it was drawn the last time, and one part of it changed
+   if (!part.IsEmpty())
+   {
+@@ -1880,28 +1887,13 @@ bool CGUIWindowManager::Render()
+     CServiceBroker::GetWinSystem()->GetGfxContext().ResetScissors();
+     hasRendered = true;
+   }
+-  // If we visualize the regions we will always render the entire viewport
+-  // If the buffer age is zero, the current content is undefined and has to be rendered
+-  // (Hades: and so it is where it was emptied)
+-  else if (visualizeDirtyRegions || bufferAge == 0 || emptied ||
+-      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions ==
+-          DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS)
++  // (Hades: all of it too where it was emptied)
++  else if (pass == Pass::WHOLE || emptied)
+   {
+     RenderPass();
+     hasRendered = true;
+   }
+-  else if (bufferAge > MAX_BUFFER_AGE ||
+-           CServiceBroker::GetSettingsComponent()
+-                   ->GetAdvancedSettings()
+-                   ->m_guiAlgorithmDirtyRegions == DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE)
+-  {
+-    if (!dirtyRegions.empty())
+-    {
+-      RenderPass();
+-      hasRendered = true;
+-    }
+-  }
+-  else
++  else if (pass == Pass::REGIONS)
+   {
+     for (const auto& i : dirtyRegions)
+     {

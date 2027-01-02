@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:56:20 +0000
+Subject: [PATCH] Home: ask for the menus when a wide screen shape is chosen
+
+The shape of the screen is chosen in the system settings, and the menus
+that use all of its width in those of the skin, where nobody would look
+for them. When 2.35:1 or 2.40:1 is chosen with the Hades skin, a question
+offers them. The answer that is marked is No, and Yes widens the window
+that is open at once. The switch of the skin now says where the shape is
+chosen.
+
+Nothing is asked for a shape that was there already, for one that has no
+wide menus, or with menus that are wide.
+---
+ .../resources/strings.po                      | 10 +++++++
+ .../resource.language.es_es/strings.po        |  8 +++++
+ xbmc/guilib/WideScreen.cpp                    | 14 +++++++--
+ xbmc/guilib/WideScreen.h                      |  4 +++
+ xbmc/windows/GUIWindowHome.cpp                | 30 +++++++++++++++++++
+ xbmc/windows/GUIWindowHome.h                  |  2 ++
+ 6 files changed, 66 insertions(+), 2 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 4b5419b37dff5ac5b01d2f14af51610353c4c6a7..67317ef0373b174cb91a2a6e70593924d3b68736 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -32343,6 +32343,16 @@ msgctxt "#66201"
+ msgid "In a corner, with HDR10, 3D and DTS:X too. Titles from add-ons show nothing there: their format is only known once they play."
+ msgstr ""
+ 
++#. Hades (3.1.1): a question, when a wide shape of the screen is chosen in the settings; its heading is #67694
++msgctxt "#66202"
++msgid "Should the menus use the whole width of this screen too?"
++msgstr ""
++
++#. Hades (3.1.1): help of "Menus shaped for your screen" (#67694), in the settings of the skin; two lines at most
++msgctxt "#66203"
++msgid "Uses the whole width of the screen shape that is chosen in Settings > System > Picture calibration."
++msgstr ""
++
+ #. Hades: the label of videoscreen.hadessdrashdr10 (category HDR): an SDR video sent to the TV in HDR10; off by default
+ #: system/settings/settings.xml
+ msgctxt "#66230"
+diff --git a/system/language-overlay/resource.language.es_es/strings.po b/system/language-overlay/resource.language.es_es/strings.po
+index d2f106800a3e3bd4e9c0c148509f29d7749104c0..242d1b90db9c135c7dae861e41a420a4e87c59af 100644
+--- a/system/language-overlay/resource.language.es_es/strings.po
++++ b/system/language-overlay/resource.language.es_es/strings.po
+@@ -1086,6 +1086,14 @@ msgctxt "#66201"
+ msgid "In a corner, with HDR10, 3D and DTS:X too. Titles from add-ons show nothing there: their format is only known once they play."
+ msgstr "En una esquina, también HDR10, 3D y DTS:X. Los títulos de complementos no muestran nada: su formato solo se sabe al reproducirlos."
+ 
++msgctxt "#66202"
++msgid "Should the menus use the whole width of this screen too?"
++msgstr "¿Quieres que los menús también usen todo el ancho de esta pantalla?"
++
++msgctxt "#66203"
++msgid "Uses the whole width of the screen shape that is chosen in Settings > System > Picture calibration."
++msgstr "Usa todo el ancho de la forma de pantalla elegida en Ajustes > Sistema > Calibración de imagen."
++
+ msgctxt "#66230"
+ msgid "SDR videos in HDR10 (not the most faithful)"
+ msgstr "Vídeos SDR en HDR10 (no es lo más fiel)"
+diff --git a/xbmc/guilib/WideScreen.cpp b/xbmc/guilib/WideScreen.cpp
+index 2a9e4663ef4d9c90ac516b23e24fb43c6c484aa7..ac2b0ba4986be8ca268f988c9aaa508764be9a38 100644
+--- a/xbmc/guilib/WideScreen.cpp
++++ b/xbmc/guilib/WideScreen.cpp
+@@ -22,6 +22,11 @@
+ 
+ namespace KODI::GUILIB
+ {
++int ShapeOfScreen()
++{
++  return CServiceBroker::GetWinSystem()->GetGfxContext().GetScreenShape().ratio;
++}
++
+ int SideOfScreen(std::string* label)
+ {
+   auto& graphics = CServiceBroker::GetWinSystem()->GetGfxContext();
+@@ -58,11 +63,16 @@ int SideOfScreen(std::string* label)
+   return std::min(350, static_cast<int>(side + 0.0001f));
+ }
+ 
++bool CanFillScreen()
++{
++  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++  return skin && skin->ID() == "skin.hades";
++}
++
+ bool FillsScreen()
+ {
+   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+-  return skin && skin->ID() == "skin.hades" &&
+-         skin->GetBool(skin->TranslateBool("hades_scope_home"));
++  return CanFillScreen() && skin->GetBool(skin->TranslateBool("hades_scope_home"));
+ }
+ 
+ int WideNow()
+diff --git a/xbmc/guilib/WideScreen.h b/xbmc/guilib/WideScreen.h
+index 4ca4b09cb74cf80eb7cdf1e5fd6c25bb429eec72..fa1dbdfaeeaf3b9c18b463ef6ebc458e7ef4d398 100644
+--- a/xbmc/guilib/WideScreen.h
++++ b/xbmc/guilib/WideScreen.h
+@@ -16,10 +16,14 @@
+  */
+ namespace KODI::GUILIB
+ {
++//! \brief The shape of the screen that is chosen in the settings (235 is 2.35:1), 0 for that of the frame
++int ShapeOfScreen();
+ //! \brief How wide each of the sides is, in units of 1920 for the width of the menus. 0 where the
+ //! screen has another shape, or its sides are not to be used now.
+ //! \param label the shape, where there is one
+ int SideOfScreen(std::string* label = nullptr);
++//! \brief Whether the skin in use is the one whose menus can have the shape of the screen
++bool CanFillScreen();
+ //! \brief Whether the user wants the menus in the shape of the screen. Only of the skin of Hades,
+ //! which is made for it.
+ bool FillsScreen();
+diff --git a/xbmc/windows/GUIWindowHome.cpp b/xbmc/windows/GUIWindowHome.cpp
+index 897d9cc6562ab26c344cbe3dd75301cf44ba5ec2..4ebb6eb4757028ff05d7b110da496885dd7604c0 100644
+--- a/xbmc/windows/GUIWindowHome.cpp
++++ b/xbmc/windows/GUIWindowHome.cpp
+@@ -21,6 +21,7 @@
+ #include "input/actions/ActionIDs.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "jobs/JobManager.h"
++#include "messaging/helpers/DialogHelper.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -166,6 +167,7 @@ std::unique_ptr<TiXmlElement> CGUIWindowHome::Prepare(
+   m_scopeSide = 0;
+   m_scopeAvailable = prepared && prepared->FirstChildElement("hadesscopehome");
+   m_scopeRequested = m_scopeAvailable && ScopeEnabled();
++  m_shapeSeen = ShapeOfScreen(); // (one that is there already is not chosen now)
+   if (!m_scopeRequested)
+     return prepared;
+ 
+@@ -193,6 +195,33 @@ void CGUIWindowHome::ScopeChoice()
+   SetProperty("Hades.Home.Scope", label);
+ }
+ 
++void CGUIWindowHome::ScopeOffer()
++{
++  // The shape of the screen is chosen in the settings of Kodi, and the menus that use all of it in
++  // those of the skin, where nobody would look for them: asked when a shape is chosen.
++  const int shape = ShapeOfScreen();
++  if (std::exchange(m_shapeSeen, shape) == shape || !CanFillScreen() || ScopeEnabled() ||
++      CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() != WINDOW_SETTINGS_SYSTEM ||
++      SideOfScreen() == 0)
++    return;
++  // (not here: this is told to all the windows, one after another)
++  CServiceBroker::GetJobManager()->Submit(
++      []
++      {
++        using namespace KODI::MESSAGING::HELPERS;
++        if (ShowYesNoDialogText(CVariant{67694}, CVariant{66202}) != DialogResponse::CHOICE_YES)
++          return;
++        auto* gui = CServiceBroker::GetGUI();
++        const auto skin = gui->GetSkinInfo();
++        if (!skin)
++          return;
++        skin->SetBool(skin->TranslateBool("hades_scope_home"), true);
++        // (what is open takes its new shape now, and not when it is opened again)
++        gui->GetWindowManager().SendThreadMessage(
++            CGUIMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_WINDOW_RESIZE));
++      });
++}
++
+ bool CGUIWindowHome::ScopeNeedsLoad() const
+ {
+   if (!m_windowLoaded || !m_scopeAvailable)
+@@ -427,6 +456,7 @@ bool CGUIWindowHome::OnMessage(CGUIMessage& message)
+       m_checkScope = m_scopeRequested;
+       if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_SKIN_SETTINGS)
+         ScopeChoice();
++      ScopeOffer();
+     }
+     if (message.GetParam1() == GUI_MSG_UPDATE_SOURCES)
+     {
+diff --git a/xbmc/windows/GUIWindowHome.h b/xbmc/windows/GUIWindowHome.h
+index 937a4da1c44c5e60d56fd1ae23f98af8bc7d5c18..3e234dcb5366651bfe13fe0d18dd0e352147f039 100644
+--- a/xbmc/windows/GUIWindowHome.h
++++ b/xbmc/windows/GUIWindowHome.h
+@@ -73,12 +73,14 @@ private:
+   std::unique_ptr<TiXmlElement> Prepare(const std::unique_ptr<TiXmlElement>& rootElement) override;
+   bool ScopeEnabled() const;
+   void ScopeChoice();
++  void ScopeOffer();
+   bool ScopeNeedsLoad() const;
+   bool ReflowHome();
+   int m_scopeSide{0};
+   bool m_scopeAvailable{false};
+   bool m_scopeRequested{false};
+   bool m_checkScope{false};
++  int m_shapeSeen{0}; //!< the shape of the screen that was chosen, as last seen here
+ 
+   void OnWindowUnload() override
+   {

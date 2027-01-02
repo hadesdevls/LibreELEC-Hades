@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 1 Jan 2027 17:50:20 +0000
+Subject: [PATCH] [ExternalPlayer] Wait for its thread when it is closed
+
+The thread of an external player could go on after CloseFile(), into a
+player that had been destroyed. CloseFile() now waits for it, except
+while the program runs, which Kodi cannot end: that one is waited for
+when the player is destroyed. A stop while the program is launched is
+either seen before it starts or finds it running. Waking the screen
+saver no longer waits for the application thread, which may be waiting
+for this one.
+
+Backport of Kodi pull request 31619 (commit aabadd0 of Piers), onto the
+wait that OpenFile() already had here.
+---
+ xbmc/cores/ExternalPlayer/ExternalPlayer.cpp | 85 ++++++++++++++++----
+ xbmc/cores/ExternalPlayer/ExternalPlayer.h   |  5 ++
+ 2 files changed, 76 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+index a6757553873c18da2c0d89f3a6cb955c20f23aeb..a660f89701361122131d1b4d37a59bd5322feedd 100644
+--- a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
++++ b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+@@ -21,6 +21,7 @@
+ #include "filesystem/MusicDatabaseFile.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "threads/SingleLock.h"
+ #include "threads/SystemClock.h"
+ #include "utils/RegExp.h"
+@@ -30,7 +31,11 @@
+ #include "utils/XMLUtils.h"
+ #include "utils/log.h"
+ #include "video/Bookmark.h"
++#include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
++
++#include <mutex>
++#include <optional>
+ #if defined(TARGET_WINDOWS)
+   #include "utils/CharsetConverter.h"
+   #include <Windows.h>
+@@ -47,6 +52,7 @@
+ // Default time after which the item's playcount is incremented
+ #define DEFAULT_PLAYCOUNT_MIN_TIME 10
+ 
++using namespace KODI::MESSAGING;
+ using namespace XFILE;
+ using namespace std::chrono_literals;
+ 
+@@ -81,6 +87,7 @@ CExternalPlayer::CExternalPlayer(IPlayerCallback& callback)
+ CExternalPlayer::~CExternalPlayer()
+ {
+   CloseFile();
++  WaitForThread();
+ }
+ 
+ bool CExternalPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+@@ -127,18 +134,51 @@ bool CExternalPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &opti
+ 
+ bool CExternalPlayer::CloseFile(bool reopen)
+ {
+-  m_bAbortRequest = true;
++  bool runsOn;
++  {
++    std::unique_lock lock(m_processLock);
++    m_bAbortRequest = true;
++    runsOn = m_runsUntilClosed;
++
++#if defined(TARGET_WINDOWS_DESKTOP)
++    if (m_processInfo.hProcess)
++      TerminateProcess(m_processInfo.hProcess, 1);
++#endif
++  }
++
++  // It is everyone's dialog, and only this player's while that is playing
++  if (m_bIsPlaying && m_dialog && m_dialog->IsActive())
++    m_dialog->Close();
++
++  // The player can be destroyed after this, which its thread mustn't be left to do. One that runs
++  // on is only waited for then.
++  if (!runsOn)
++    WaitForThread();
++
++  CServiceBroker::GetDataCacheCore().ResetForPlayer(this);
++  return true;
++}
+ 
+-  if (m_dialog && m_dialog->IsActive()) m_dialog->Close();
++void CExternalPlayer::WaitForThread()
++{
++  // Process() needs the graphics lock, which a slideshow holds as it closes the player
++  std::optional<CSingleExit> exitLock;
++  if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem(); winSystem)
++    exitLock.emplace(winSystem->GetGfxContext());
+ 
+ #if defined(TARGET_WINDOWS_DESKTOP)
+-  if (m_bIsPlaying && m_processInfo.hProcess)
++  // Process() shows the window again, which waits for the window's thread to answer, and that is
++  // most likely this one
++  GetStopWaitEvent().Set(); // As StopThread() does, for a dialog that Process() opened
++  while (IsRunning() && !IsCurrentThread())
+   {
+-    TerminateProcess(m_processInfo.hProcess, 1);
++    MSG msg;
++    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
++    Join(10ms);
+   }
+ #endif
+-  CServiceBroker::GetDataCacheCore().ResetForPlayer(this);
+-  return true;
++
++  StopThread();
+ }
+ 
+ bool CExternalPlayer::IsPlaying() const
+@@ -409,11 +449,18 @@ void CExternalPlayer::Process()
+               __FUNCTION__);
+   }
+ 
+-  // We don't want to come back to an active screensaver
+-  auto& components = CServiceBroker::GetAppComponents();
+-  const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+-  appPower->ResetScreenSaver();
+-  appPower->WakeUpScreenSaverAndDPMS();
++  // We don't want to come back to an active screensaver. Waking it here would wait for the
++  // application thread, which may be waiting for this one.
++  static ThreadMessageCallback wakeUp{
++      [](void*)
++      {
++        const auto appPower =
++            CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
++        appPower->ResetScreenSaver();
++        appPower->WakeUpScreenSaverAndDPMS();
++      },
++      nullptr};
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &wakeUp);
+ 
+   if (!ret || (m_playOneStackItem && g_application.CurrentFileItem().IsStack()))
+     m_callback.OnPlayBackStoppedOf(m_openId);
+@@ -481,11 +528,21 @@ bool CExternalPlayer::ExecuteAppLinux(const char* strSwitches)
+ {
+   CLog::Log(LOGINFO, "{}: {}", __FUNCTION__, strSwitches);
+ 
+-  // (stopped while it was being launched)
+-  if (m_bAbortRequest)
+-    return false;
++  {
++    // (stopped while it was being launched)
++    std::unique_lock lock(m_processLock);
++    if (m_bAbortRequest)
++      return false;
++    m_runsUntilClosed = true;
++  }
+ 
+   int ret = system(strSwitches);
++
++  {
++    std::unique_lock lock(m_processLock);
++    m_runsUntilClosed = false;
++  }
++
+   if (ret != 0)
+   {
+     CLog::Log(LOGINFO, "{}: Failure: {}", __FUNCTION__, ret);
+diff --git a/xbmc/cores/ExternalPlayer/ExternalPlayer.h b/xbmc/cores/ExternalPlayer/ExternalPlayer.h
+index 43bd9645c7c55259c5ed735f2e0dc27aea87127f..c59aeca804a7a75980bf8a488f7c8645a54eaa4b 100644
+--- a/xbmc/cores/ExternalPlayer/ExternalPlayer.h
++++ b/xbmc/cores/ExternalPlayer/ExternalPlayer.h
+@@ -10,6 +10,7 @@
+ 
+ #include "FileItem.h"
+ #include "cores/IPlayer.h"
++#include "threads/CriticalSection.h"
+ #include "threads/Thread.h"
+ 
+ #include <atomic>
+@@ -62,6 +63,10 @@ private:
+   void GetCustomRegexpReplacers(TiXmlElement *pRootElement, std::vector<std::string>& settings);
+   void Process() override;
+ 
++  void WaitForThread();
++
++  CCriticalSection m_processLock; //!< for the player's process, and a stop while it is launched
++  bool m_runsUntilClosed{false}; //!< The player runs and Kodi can't end it
+   std::atomic<bool> m_bAbortRequest;
+   bool m_bIsPlaying;
+   std::chrono::time_point<std::chrono::steady_clock> m_playbackStartTime;

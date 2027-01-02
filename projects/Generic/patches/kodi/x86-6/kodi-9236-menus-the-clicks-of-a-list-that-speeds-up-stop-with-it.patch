@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 00:31:29 +0000
+Subject: [PATCH] Menus: the clicks of a list that speeds up stop with it
+
+Under a key held on a keyboard a list speeds up to a step every 33 ms,
+or one in every frame if it is long. The output plays each click in a
+period of 50 ms, so they were asked for faster than they can be heard:
+on a simulated HDMI output, 22 of 90 were lost and the last came out
+459 ms after the list had stopped (issue #49).
+
+The same sound now waits 60 ms before it plays again. In that test each
+click is heard, 62 to 75 ms apart, and the last ends 60 ms after the
+list. The steps of a remote, one every 125 ms, sound as before.
+---
+ xbmc/guilib/GUIAudioManager.cpp |  3 ++-
+ xbmc/guilib/GUIAudioManager.h   |  2 ++
+ xbmc/input/HeldActionSound.h    | 28 ++++++++++++++++++++++++++++
+ 3 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/guilib/GUIAudioManager.cpp b/xbmc/guilib/GUIAudioManager.cpp
+index e5f9b34dad5a168d0d283e349ded83d425e23688..b52acacc6b54e007f3201d17e297e136126f7c54 100644
+--- a/xbmc/guilib/GUIAudioManager.cpp
++++ b/xbmc/guilib/GUIAudioManager.cpp
+@@ -120,7 +120,8 @@ void CGUIAudioManager::PlayActionSound(const CAction& action)
+   if (it == m_actionSoundMap.end())
+     return;
+ 
+-  if (it->second)
++  // Hades: not faster than the output can play it
++  if (it->second && m_pace.Plays(it->second.get(), std::chrono::steady_clock::now()))
+   {
+     int vol = m_settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_GUISOUNDVOLUME);
+     it->second->SetVolume(0.01f * vol);
+diff --git a/xbmc/guilib/GUIAudioManager.h b/xbmc/guilib/GUIAudioManager.h
+index 893cbdcf2d7be6084df43494d61aedf920e523f4..6939b259e075c5c92d2bd9a529216880895efddc 100644
+--- a/xbmc/guilib/GUIAudioManager.h
++++ b/xbmc/guilib/GUIAudioManager.h
+@@ -10,6 +10,7 @@
+ 
+ #include "GUIComponent.h"
+ #include "cores/AudioEngine/Interfaces/AESound.h"
++#include "input/HeldActionSound.h"
+ #include "settings/lib/ISettingCallback.h"
+ #include "threads/CriticalSection.h"
+ 
+@@ -79,6 +80,7 @@ private:
+ 
+   std::string          m_strMediaDir;
+   bool                m_bEnabled;
++  KODI::INPUT::SoundPace m_pace; // (Hades)
+ 
+   CCriticalSection    m_cs;
+ 
+diff --git a/xbmc/input/HeldActionSound.h b/xbmc/input/HeldActionSound.h
+index df335940a936f345997d5bc6ae95d71bf0f72a6a..e4b0bd55fc6f18ba279c9b969ebf0123945b9374 100644
+--- a/xbmc/input/HeldActionSound.h
++++ b/xbmc/input/HeldActionSound.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstdint>
+ #include <string>
+@@ -173,5 +174,32 @@ private:
+   bool m_drawn{false};
+ };
+ 
++/*!
++ * \brief Hades: the least time from a sound of the menus to the same one again
++ *
++ * The audio engine plays each of them in whole periods, of 50 ms over HDMI. Under a key held on a
++ * keyboard a list speeds up to a step every 33 ms, or one in every frame if it is long. Its clicks
++ * were asked for faster than they can be heard: some were lost, and the rest queued and went on for
++ * almost half a second after the list had stopped (issue #49).
++ */
++class SoundPace
++{
++public:
++  static constexpr std::chrono::milliseconds LEAST{60};
++
++  bool Plays(const void* sound, std::chrono::steady_clock::time_point now)
++  {
++    if (sound == m_sound && now - m_played < LEAST)
++      return false;
++    m_sound = sound;
++    m_played = now;
++    return true;
++  }
++
++private:
++  const void* m_sound{nullptr};
++  std::chrono::steady_clock::time_point m_played;
++};
++
+ } // namespace INPUT
+ } // namespace KODI
