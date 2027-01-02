@@ -153,27 +153,27 @@ void Present()
         "reuse-peak-and-average-on-redraw");
   a.w.m_sceneMeasure->available = false;
   a.Next();
-  Check(a.Fallback() && !a.w.drawn.scene.present, "missing-clears-prior-output");
+  // (issue 90: Kodi's curve for one picture in eight, and this one again after each, was seen as flicker)
+  Check(a.Mapped(4095) && a.w.drawn.scene.avg_pq == old && a.w.m_sceneOwnLight < 0,
+        "late-keeps-the-peak-of-before");
   bool stable = true;
   for (int i = 0; i < 24; ++i)
   {
     a.Next();
     if (!(i & 1)) a.Offer(3500);
-    stable &= a.Fallback();
+    stable &= a.Mapped(4095);
   }
   Check(stable && a.w.m_sceneLate == 14, "no-switch-on-alternate-late-results");
   a.Next();
-  a.Offer(3500);
-  Check(a.Fallback(), "first-stable-measurement-after-late-result");
-  a.Next();
   a.Offer(2600, 0.4f);
-  Check(a.Mapped(2600), "resume-on-measured-cut");
+  Check(a.Mapped(2600), "a-measured-cut-starts-its-scene");
+  const unsigned asks = a.w.asked;
   ++a.b.doviSerial;
-  Check(a.Fallback(), "new-serial-at-same-time-requires-sample");
+  Check(a.Mapped(2600) && a.w.asked == asks + 1, "new-serial-at-same-time-requires-sample");
   a.Next();
   const unsigned late = a.w.m_sceneLate;
   a.w.Offer(a.b.scenePts, 4095, 0.2f, false);
-  Check(a.Fallback() && a.w.m_sceneOwnLight < 0 && a.w.m_sceneLate == late + 1,
+  Check(a.Mapped(2600) && a.w.m_sceneOwnLight < 0 && a.w.m_sceneLate == late + 1,
         "old-epoch-never-reused");
   a.w.restart = true;
   a.Next();
@@ -200,7 +200,8 @@ void Present()
   a.Next();
   a.Offer(2750);
   Check(a.Mapped(2750), "no-old-highlights-after-backward-seek");
-  ++a.w.m_sceneEpoch;
+  a.w.restart = true;
+  ++a.b.doviSerial;
   Check(a.Fallback(), "same-pts-new-epoch");
 }
 // The first picture after a seek has no earlier reading to go on with: without its own it was shown
@@ -236,8 +237,12 @@ void FirstAfterASeek()
 void OtherPaths()
 {
   Player a;
+  a.Offer(3000);
+  const bool told = a.Mapped(3000) && a.w.m_handMeasured == a.b.doviVideo;
+  a.Next();
+  a.w.asked = 0;
   a.b.sceneMeasured = false;
-  Check(a.Fallback() && !a.w.asked, "not-queued");
+  Check(told && a.Fallback() && !a.w.asked && !a.w.m_handMeasured, "not-queued");
   a.b.sceneMeasured = true;
   a.b.m_srcFullRange = true;
   Check(a.Fallback() && !a.w.asked, "full-range-at-render");
@@ -281,8 +286,8 @@ void FlashAndRedraw()
   Check(a.Mapped(4095), "highlight-before-black");
   a.Next();
   a.Offer(0, 0);
-  Check(a.Fallback() && a.w.m_handMeasured == 0 && a.w.m_sceneOwnLight < 0,
-        "empty-scene-without-lookahead-never-borrows-white");
+  Check(a.Mapped(4095) && a.w.m_handMeasured == 0 && a.w.m_sceneOwnLight < 0,
+        "black-stays-on-the-curve-and-reports-no-light");
   a.Next();
   a.Offer(2200, 0.03f);
   Check(a.Mapped(2200), "first-dark-picture-after-black");
@@ -295,34 +300,29 @@ void FlashAndRedraw()
   }
   Check(stable, "keep-new-scene-peak-after-black");
   a.Next();
-  Check(a.Fallback(), "missing-result-after-highlight");
-  stable = true;
-  for (int i = 0; i < 24; ++i)
-  {
-    a.Next();
-    if (!(i & 1)) a.Offer(i % 4 == 0 ? 3500 : 2200, i % 4 == 0 ? 0.4f : 0.03f);
-    stable &= a.Fallback() && a.w.m_handMeasured == 0 && a.w.m_sceneOwnLight < 0;
-  }
-  Check(stable, "alternate-late-results-at-cuts-keep-fallback");
-  // The cut detector compares with twelve previous changes. Stabilize the
-  // grid first so the next two jumps qualify as cuts instead of motion.
-  stable = true;
-  for (int i = 0; i < 12; ++i)
-  {
-    a.Next();
-    a.Offer(2200, 0.03f);
-    stable &= a.Fallback();
-  }
+  Check(a.Mapped(2200), "missing-result-within-a-scene");
+  // A cut whose reading comes late: that picture goes by the scene before, and the next one by its own,
+  // also where it is darker.
   a.Next();
-  Check(a.Fallback() && stable, "stabilizing-without-a-cut-keeps-fallback");
-  a.Next();
+  Check(a.Mapped(2200), "the-picture-of-a-late-cut");
   a.Offer(3500, 0.4f);
-  Check(a.Fallback() && a.w.m_handMeasured == 0 && a.w.m_sceneOwnLight < 0,
-        "one-cut-alone-does-not-resume-or-report-measured");
+  a.w.SceneCollectMeasurements();
   a.Next();
+  Check(a.Mapped(3500) && a.w.m_sceneOwnLight < 0, "a-late-cut-starts-its-scene-on-the-next-picture");
+  stable = true;
+  for (int i = 0; i < 14; ++i)
+  {
+    a.Next();
+    a.Offer(3500, 0.4f);
+    stable &= a.Mapped(3500);
+  }
+  a.Next();
+  stable &= a.Mapped(3500);
   a.Offer(2400, 0.05f);
-  Check(a.Mapped(2400) && a.w.m_handMeasured == a.b.doviVideo,
-        "second-consecutive-measurement-at-cut-resumes");
+  a.w.SceneCollectMeasurements();
+  a.Next();
+  a.Offer(2390, 0.05f);
+  Check(stable && a.Mapped(2400) && a.w.m_handMeasured == a.b.doviVideo, "a-late-cut-to-a-darker-scene");
   a.Next();
   a.w.result = -1;
   a.Offer(3500, 0.4f);
@@ -333,6 +333,28 @@ void FlashAndRedraw()
   const unsigned asked = a.w.asked;
   a.Offer(2100, 0.1f);
   Check(a.Mapped(3500) && a.w.asked == asked, "redraw-retries-same-accepted-sample");
+}
+// Kodi's curve only until there is a first reading (issue 90): never again in the video after it.
+void OneCurve()
+{
+  for (const int every : {2, 3, 8, 30})
+  {
+    Player a;
+    bool started = false;
+    int back = 0;
+    for (int i = 0; i < 600; ++i)
+    {
+      a.Next();
+      // (one reading in every few comes late or never, scenes of 40 pictures, black between some)
+      const unsigned code = i / 40 % 5 == 4 ? 0 : 1500 + 500 * (i / 40 % 5);
+      if (i % every)
+        a.Offer(code, code ? 0.05f + 0.1f * (i / 40 % 5) : 0.0f);
+      const bool mapped = a.render.RenderPlainMapping(0) == 1;
+      back += started && !mapped;
+      started |= mapped;
+    }
+    Check(started && !back, "one-curve-from-the-first-reading");
+  }
 }
 void DifferentConsumers()
 {
@@ -386,25 +408,25 @@ void Counts()
             draws.decisions == 2 && draws.reused == 1 && !draws.returned,
         "reused-peak-counted-only-on-renderer");
   a.Next();
-  Check(a.Fallback() && a.Fallback() && a.w.m_sceneFrames == 2 && a.w.m_sceneLate == 1 &&
-            draws.decisions == 4 && draws.reused == 2 && draws.returned == 2,
-        "reused-fallback-counted-only-on-renderer");
+  Check(a.Mapped(3000) && a.Mapped(3000) && a.w.m_sceneFrames == 2 && a.w.m_sceneLate == 1 &&
+            draws.decisions == 4 && draws.reused == 2 && !draws.returned,
+        "a-late-picture-is-not-returned-to-kodi");
   bool unchanged = true;
   for (int i = 0; i < 236; ++i)
-    unchanged &= a.Fallback();
+    unchanged &= a.Mapped(3000);
   Check(unchanged && !draws.decisions && !draws.reused && !draws.returned && a.w.asked == 2 &&
             samples.reduced == 1, "decision-window-does-not-reset-queue");
   a.Next();
   a.Offer(0, 0);
-  Check(a.Fallback() && samples.reduced == 2 && a.w.m_sceneLate == 1,
+  Check(a.Mapped(3000) && samples.reduced == 2 && a.w.m_sceneLate == 1,
         "measured-black-not-late");
   for (int i = 0; i < 237; ++i)
   {
     a.Next();
-    unchanged &= a.Fallback();
+    unchanged &= a.Mapped(3000);
   }
   Check(unchanged && a.w.m_sceneFrames == 240 && !a.w.m_sceneLate && !samples.reduced &&
-            draws.decisions == 238 && draws.returned == 238,
+            draws.decisions == 238 && !draws.returned,
         "sample-window-does-not-reset-decisions");
   ++a.b.doviVideo;
   a.Next();
@@ -422,7 +444,7 @@ void Invalid()
   for (auto x : {0.0f, -0.1f, NAN, INFINITY, 1.01f})
   {
     valid &= peak.Begin(1, 8, ++i, 40) == C::SAMPLE;
-    valid &= !peak.Accept(1, false, true, x, 0);
+    valid &= !peak.Accept(1, true, x, 0);
     valid &= peak.Begin(1, 8, i, 40) == C::FALLBACK;
   }
   Check(valid, "reject-invalid-maximum");
@@ -430,12 +452,12 @@ void Invalid()
   for (auto x : {-0.1f, NAN, INFINITY, 1.01f})
   {
     valid &= peak.Begin(1, 8, ++i, 40) == C::SAMPLE;
-    valid &= !peak.Accept(1, false, true, 1, x);
+    valid &= !peak.Accept(1, true, 1, x);
   }
   Check(valid, "reject-invalid-average");
-  Check(peak.Begin(1, 8, ++i, 40) == C::SAMPLE && peak.Accept(1, false, true, 1, 0) &&
+  Check(peak.Begin(1, 8, ++i, 40) == C::SAMPLE && peak.Accept(1, true, 1, 0) &&
         peak.Begin(1, 8, i, 40) == C::REUSE && peak.Begin(1, 8, i, 41) == C::SAMPLE &&
-        peak.Accept(1, false, true, 1, 0) && peak.Begin(1, 9, i, 41) == C::SAMPLE,
+        peak.Accept(1, true, 1, 0) && peak.Begin(1, 9, i, 41) == C::SAMPLE,
         "nonzero-peak-zero-average-redraw-new-pts-new-video");
 }
 }
@@ -446,6 +468,7 @@ int main()
   FirstAfterASeek();
   OtherPaths();
   FlashAndRedraw();
+  OneCurve();
   DifferentConsumers();
   Counts();
   Invalid();

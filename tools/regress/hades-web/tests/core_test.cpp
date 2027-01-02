@@ -457,6 +457,8 @@ static void Orders()
                             static_cast<uint8_t>(u >> 16), static_cast<uint8_t>(u >> 24)});
   };
   Check(number(Op::VOLUME_TO, 100) && !number(Op::VOLUME_TO, 101) && !number(Op::VOLUME_TO, -1), "orders: volume limits");
+  Check(number(Op::REST, 1) && number(Op::REST, 2) && !number(Op::REST, 0) && !number(Op::REST, 3) && number(Op::DARK, 0) &&
+            number(Op::DARK, 1) && !number(Op::DARK, 2) && !number(Op::DARK, -1), "orders: what is turned off");
   Check(number(Op::SEEK_BY, -10)->number == -10 && !number(Op::SEEK_BY, INT32_MIN), "orders: seek limits");
   const auto jump = [](std::string value, uint64_t playback = 42)
   {
@@ -844,6 +846,10 @@ static void Lines()
   Check(FindAction("off")->op == Op::REST && FindAction("off")->number == 2 && FindAction("moment-12")->op == Op::MOMENT &&
             FindAction("moment-12")->number == 12,
         "line: actions");
+  // (the screen alone is not the PC)
+  Check(FindAction("screen-off")->op == Op::DARK && FindAction("screen-off")->number == 1 &&
+            FindAction("screen-on")->op == Op::DARK && FindAction("screen-on")->number == 0,
+        "line: the screen, off and on");
   for (const char* bad : {"", "of", "OFF", "moment-", "moment-0", "moment-01", "moment--1", "moment-1x", "moment-99999999999"})
     Check(!FindAction(bad), std::string("line: an action that is not one: ") + bad);
   for (const Action& action : ACTIONS)
@@ -1101,6 +1107,7 @@ static void Settings(const char* table)
   // Those of Hades that the TV shows and the page has not, and why. One that is neither here nor in the page fails.
   const std::map<std::string, std::string> NOT_HERE{
       {"videoplayer.hadesupscaleranimefolder", "a folder: files are not for a phone"},
+      {"videolibrary.hadescontinue", "of the library, whose settings are at the TV: it is in the menu of its row of Home too"},
       {"bluray.hadesbdlive", "it lets a disc reach the Internet: of the network"},
       {"bluray.hadesbdliveclear", "it opens a question on the TV"},
       {"bluray.hadessimulate3d", "of the menus of a disc"},

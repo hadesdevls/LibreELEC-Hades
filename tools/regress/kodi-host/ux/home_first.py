@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-FILES = ('windows/HomeNext.h', 'windows/HomeRows.h', 'windows/HomeCatalogue.h', 'utils/FoldText.h', 'utils/FoldText.cpp')
+FILES = ('windows/HomeNext.h', 'windows/HomeRows.h', 'windows/HomePins.h', 'windows/HomeCatalogue.h', 'utils/FoldText.h', 'utils/FoldText.cpp')
 # What it takes of Kodi: from and to UTF-8
 CONVERTER = '''#pragma once
 #include <codecvt>

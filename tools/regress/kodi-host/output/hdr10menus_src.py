@@ -202,6 +202,15 @@ need(before(end, '  m_hdr10Menus = false;\n', '  SetGuiCompositing(0);\n') and
      before(end, '  SetGuiCompositing(0);\n', '  CWinSystemGbm::SetHDR(nullptr);\n') and
      '  CWinSystemGbm::SetColorimetry(nullptr);\n' in end,
      'their end: the composite, the HDR signalling and the colorimetry of the interface')
+# (their start and their end, and the end of Dolby Vision: a screen that shows nothing yet needs a frame of the
+# interface also where nothing in it changes)
+ASKS = '  if (auto* gui = CServiceBroker::GetGUI())\n    gui->GetWindowManager().MarkDirty();\n'
+need(ASKS in beg and before(end, '  CWinSystemGbm::SetColorimetry(nullptr);\n', ASKS),
+     'the whole interface is asked for as they start and as they end')
+dvend = body(c, 'bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)')
+need(before(dvend, '  SetGuiCompositing(0);\n', ASKS) and
+     '  if (!EndDVBridge())\n' in body(c, 'void CWinSystemGbmGLESContext::DVMenusEnd(const char* why, bool failed)'),
+     'the whole interface is asked for where Dolby Vision ends, for the menus too')
 
 shdr = body(c, 'bool CWinSystemGbmGLESContext::SetHDR(const VideoPicture* videoPicture)')
 need('    if (std::exchange(m_hdr10MenusBackPending, false))\n' in shdr and

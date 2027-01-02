@@ -175,7 +175,7 @@ struct CWinSystemGbmGLESContext final : Win
   const FilmByHand& FilmNow(unsigned) { byHand.peak = BY_HAND::peak; return byHand; }
   void FilmBlackSeen(unsigned, double, float, bool) {}
   void FilmPeakInto(unsigned video, dvbridge_plain& plain);
-  void SceneOf(const CDVBridgeGLES::Layer&, dvbridge_plain&, bool* = nullptr);
+  void SceneOf(const CDVBridgeGLES::Layer&, dvbridge_plain&, bool = false);
   void SceneCollectMeasurements();
   bool SceneMeasureReady()
   {

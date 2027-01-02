@@ -734,7 +734,8 @@ int main()
             Count(dmx, "          if (m_blurayItemInput)\n            SetBlurayTitleShift(pPacket, stream);") == 1 &&
             Count(dmx, "        m_blurayItemInput = bluray.get();") == 1,
         "the demuxer sets the shift of every packet of a Blu-ray (DVDDemuxFFmpeg.cpp)");
-  check(Count(dmx, "m_blurayItemInput->GetPlayItemTime(readPos->second)") == 1,
+  check(Count(dmx, "  const uint64_t readPos = BlurayPacketPos(*m_blurayItemInput);\n\n"
+                   "  const auto item = m_blurayItemInput->GetPlayItemTime(readPos);\n") == 1,
         "from the play item of the packet's bytes");
   check(Count(Body(bd, "void CDVDInputStreamBluray::NavPlayItem("), "m_playItemTimes.Begin(m_readPos,") == 1 &&
             Count(Body(bd, "void CDVDInputStreamBluray::NavRestart()"), "m_playItemTimes.Restart(m_readPos,") == 2 &&

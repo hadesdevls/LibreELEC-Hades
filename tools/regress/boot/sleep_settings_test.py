@@ -16,7 +16,7 @@ import types
 
 ADDON, SCRIPT = sys.argv[1:3]
 LIB = os.path.join(ADDON, 'resources', 'lib')
-IDS = range(35215, 35225)
+IDS = [*range(35215, 35225), 35290, 35291]
 fails = 0
 
 
@@ -83,7 +83,7 @@ xbmc = types.SimpleNamespace(getLocalizedString=lambda n: f'k{n}', executebuilti
 xbmcgui = types.SimpleNamespace(Dialog=Dialog, Window=object, DialogProgress=object, DialogProgressBG=object,
                                 DLG_YESNO_YES_BTN=11, DLG_YESNO_NO_BTN=10, ListItem=object,
                                 getCurrentWindowId=lambda: KODI['window'], getCurrentWindowDialogId=lambda: KODI['dialog'])
-oe = types.SimpleNamespace(_=lambda n: f's{n}' + (' %s' if n in (35220, 35221, 35222) else ''), notify=lambda *a, **k: None,
+oe = types.SimpleNamespace(_=lambda n: f's{n}' + (' %s' if n in (35220, 35221, 35222, 35290) else ''), notify=lambda *a, **k: None,
                            read_setting=lambda *a: 'done', write_setting=lambda *a: None, xbmcm=None, winOeMain=None, dictModules={})
 for name, mod in (('xbmc', xbmc), ('xbmcgui', xbmcgui), ('log', log), ('oe', oe), ('hostname', types.SimpleNamespace()),
                   ('timezone', types.SimpleNamespace()), ('os_tools', types.SimpleNamespace(execute=lambda *a, **k: None))):
@@ -109,10 +109,13 @@ try:
     helper = os.path.join(work, 'sleep-return.sh')
     # (the script itself, with the folders of the test, as nothing of the environment of Kodi gets to it)
     write(helper, f'export HADES_SYSFS={work}/sys HADES_RUN={work} HADES_KMSG={work}/kmsg HADES_SLEEPS={work}/sleeps '
-                  f'HADES_BOOT_ID={work}/boot HADES_DMESG="cat {work}/dmesg" HADES_MODPROBE=true\n'
+                  f'HADES_BOOT_ID={work}/boot HADES_DMESG="cat {work}/dmesg" HADES_MODPROBE=true HADES_UPTIME={work}/uptime '
+                  f'HADES_RELEASE={work}/release\nsystemctl() {{ cat {work}/jobs; }}\nusleep() {{ sleep 0.05; }}\n'
                   f'[ ! -e {work}/broken ] || exit 1\n. {os.path.abspath(SCRIPT)}\n')
     hades_sleep.HELPER = helper
     write(f'{work}/dmesg', '')
+    write(f'{work}/uptime', '7.31 20.02\n')
+    write(f'{work}/release', 'x\n')
     button = 'x86/amd: Previous system reset reason [0x00000002]: power button was pressed for 4 seconds\n'
 
     def pc(controller=True):
@@ -162,6 +165,31 @@ try:
           f'then what was changed, and where: {Dialog.shown}')
     check(said() == 'nothing to say' and not Dialog.shown, 'said once')
     check(shown() == 's35215 (s35219)', 'the setting says that Automatic has it off during sleep')
+
+    # ---- (3.1.1) the one that turned on again right after it was turned off, once it had slept
+    def leaves(how, after):
+        write(f'{work}/boot', 'two\n')
+        write(f'{work}/jobs', f'  7 {how}.target  start  waiting\n')
+        clock = f'{work}/sys/class/rtc/rtc0/since_epoch'
+        write(clock, '1800000000\n')
+        hades_sleep.helper('off')
+        write(f'{work}/boot', 'three\n')
+        write(clock, f'{1800000000 + after + 7}\n')
+        hades_sleep.helper('start')
+
+    keeps = shutil.copytree(f'{work}/sleeps', f'{work}/kept')
+    pc()
+    leaves('reboot', 20)
+    write(f'{work}/boot', 'two\n')
+    hades_sleep.helper('pre', 'suspend')
+    hades_sleep.helper('post', 'suspend')
+    leaves('poweroff', 21)
+    check(said() == 'told, on' and Dialog.shown == [('ok', 's34100', 's35290 s32002 > s34100')] and said() == 'nothing to say',
+          f'one that turned on again right after it was turned off: what was changed, and where, once: {Dialog.shown}')
+    known = hades_sleep.state()
+    check(shown() == 's35215 (s35219)' and (known['on'], known['plain']) == (1, 0), f'and the setting says so ({known})')
+    shutil.rmtree(f'{work}/sleeps')
+    os.rename(keeps, f'{work}/sleeps')
 
     # ---- it was not
     hang()

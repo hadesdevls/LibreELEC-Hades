@@ -132,6 +132,13 @@ std::string Label(uint32_t id) { return std::to_string(id); }
 bool UserNow() { return g_user; }
 void TellNotSaved(const std::string&) { ++g_not_saved; }
 } // namespace AE::SOUND::MENU
+void CSettings::SetInt(const std::string& id, int value)
+{
+  if (id != SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM || value == room)
+    return;
+  room = value;
+  CEarsSettings::GetInstance().OnSettingChanged(std::make_shared<CSetting>(id));
+}
 namespace HADESWEB
 {
 std::string CleanName(std::string_view name, size_t) { return std::string(name); }
@@ -191,6 +198,15 @@ void Over(const std::string& what, const std::string& file, size_t inUse)
   Check(!Told().isMember("guide") && !CListening::Get().On(), what + ": the questions are over, and it is quiet");
   Check(File() == file && InUseNow() == inUse, what + ": and nothing has changed");
 }
+//! The head is chosen, and the last question is the room: that of now, and what is answered
+void Rooms(const std::string& what, int had, const std::string& answer)
+{
+  const auto guide = Told()["guide"];
+  Check(guide["rooms"].asBoolean() && guide["question"].asUnsignedInteger() == 0 && guide["had"].asInteger(9) == had &&
+            guide["hears"].asInteger(9) == had && !guide.isMember("found") && CListening::Get().On(),
+        what + ": then it asks for the room, from the one of now");
+  Check(Asks("say", answer) == Result::DONE, what + ": and it is answered");
+}
 } // namespace
 
 int main()
@@ -199,6 +215,8 @@ int main()
   std::filesystem::create_directories(g_folder / "other");
   CSpecialProtocol::profile = g_folder.string() + "/";
   auto& plays = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->plays;
+  auto& jobs = *CServiceBroker::GetJobManager();
+  auto& room = CServiceBroker::GetSettingsComponent()->GetSettings()->room;
 
   // ---- nobody, or a film
   g_user = false;
@@ -227,9 +245,15 @@ int main()
   Check(File().empty() && InUseNow() == 0, "and nothing has changed yet");
   Check(WaitsFor(48000) && Is(MakeWalk(Of(found), 48000), 24000) && Told()["at"].asDouble() > 0, "it goes around with the one that was found");
   Check(Asks("hear", "1") == Result::DONE && WaitsFor(14400) && Is(MakeWalk({}, 48000), 4800), "and with the one in use");
+  // (each room is some seconds of work here: none is made until it is heard, below)
+  jobs.Hold();
   Check(Asks("say", "1") == Result::DONE, "that one is kept");
+  Check(File().empty() && InUseNow() == 0, "the one that there was: nothing has changed");
+  Rooms("the one that there was", 0, "0");
   Over("the one that there was", {}, 0);
   Check(Asks("find") == Result::DONE && Answers(some, false) == found && Asks("say", "0") == Result::DONE, "the other time, the one that was found");
+  Check(InUseNow() == found, "it is the one in use from then on");
+  Rooms("the one that was found", 0, "0");
   Over("the one that was found", File(), found);
   Check(File().find(IdOf(found)) != std::string::npos && Told()["now"].asString() == IdOf(found), "it is written, and the page has it");
   const std::string kept = File();
@@ -242,6 +266,7 @@ int main()
         "there is no reason to change: what sounds is the one that there was");
   Check(WaitsFor(48000) && Is(MakeWalk(Of(found), 48000), 24000), "and it is that one");
   Check(Asks("say", "2") == Result::DONE, "it ends");
+  Rooms("no difference", 0, "0");
   Over("no difference", kept, found);
 
   // ---- back, and out of it in every way
@@ -271,6 +296,58 @@ int main()
   Check(Asks("use", IdOf(OURS)) == Result::DONE && !Told().isMember("guide") && !CListening::Get().On() && InUseNow() == OURS,
         "and one that is chosen by hand, that is there at once");
 
+  // ---- the room: each one is heard in the place where the last one was, and until it is ready that one goes on
+  Asks("use", IdOf(found));
+  Check(Asks("find") == Result::DONE && Answers(some, false) == found && WaitsFor(4800), "once more, for its room");
+  const size_t before = jobs.Waiting();
+  Check(Asks("say", "0") == Result::DONE && WaitsFor(4800) && Told()["guide"]["rooms"].asBoolean() && Asks("hear", "3") == Result::NOT_THAT && Asks("hear", "2") == Result::DONE &&
+            Told()["guide"]["hears"].asInteger(9) == 2,
+        "the third one is asked for");
+  const auto dry = MakeWalk(Of(found), 48000);
+  Check(WaitsFor(48000) && Is(dry, 24000) && jobs.Waiting() == before + 2, "while it is made, what was heard goes on as it was");
+  jobs.LetGo();
+  const auto roomed = [&](Room which) { return MakeWalk(Of(found), 48000, MakeRoom(*Make(Of(found), 48000), which)); };
+  const auto soft = roomed(Room::SOFT), wide = roomed(Room::WIDE);
+  Check(WaitsFor(9600 + 4800) && Is(wide, 4800), "and then it is heard, where the other one was");
+  Check(Asks("hear", "1") == Result::DONE && WaitsFor(9600 + 4800) && Is(soft, 4800), "and the second one at once");
+  Check(Asks("hear", "0") == Result::DONE && WaitsFor(9600 + 4800) && Is(dry, 4800), "and none");
+  Check(room == 0 && RoomInUse::Get().Now() == Room::NONE, "nothing has changed yet");
+  Check(Asks("back") == Result::DONE && !Told()["guide"].isMember("rooms") && Told()["guide"]["found"].asString() == IdOf(found) &&
+            Told()["guide"]["had"].asString() == IdOf(found),
+        "back to the head");
+  jobs.Hold();
+  Asks("say", "0");
+  Rooms("the soft one", 0, "1");
+  Over("the soft one", kept, found);
+  Check(room == 1 && RoomInUse::Get().Now() == Room::SOFT && Told()["room"].asInteger(9) == 1, "it is the setting, and what plays has it");
+  Asks("find");
+  Answers(some, false);
+  Asks("say", "0");
+  Check(Told()["guide"]["had"].asInteger(9) == 1, "the next time that is the one of now");
+  Asks("back");
+  Asks("stop");
+  Check(room == 1, "and out of it leaves it");
+  // from the head that there was to the one that is found, back, and the one that there was after all
+  Asks("use", IdOf(OURS));
+  Asks("find");
+  Answers(some, false);
+  Asks("say", "0");
+  Check(InUseNow() == found && Asks("back") == Result::DONE && Told()["guide"]["had"].asString() == IdOf(OURS), "the one that there was is still there");
+  Asks("say", "1");
+  Check(InUseNow() == OURS && Told()["now"].asString() == IdOf(OURS), "and it comes back");
+  Asks("stop");
+  // by hand
+  Check(Asks("room", "3") == Result::NOT_THAT && Asks("room", "") == Result::NOT_THAT && Asks("room", "10") == Result::NOT_THAT && room == 1,
+        "there is no other room");
+  Check(Asks("room", "2") == Result::DONE && room == 2 && RoomInUse::Get().Now() == Room::WIDE, "the wide one, by hand");
+  Check(NameOf(Room::NONE) == "66548" && NameOf(Room::SOFT) == "66544" && NameOf(Room::WIDE) == "66545", "each by its name");
+  LeaveProfile();
+  Check(RoomInUse::Get().Now() == Room::NONE, "who signs out takes the room");
+  EnterProfile();
+  Check(RoomInUse::Get().Now() == Room::WIDE, "who signs in has it");
+  ChooseRoom(Room::NONE);
+  jobs.LetGo();
+
   // ---- by hand, and what was chosen before there were others
   Check(Asks("use", IdOf(OURS + 1)) == Result::NOTHING && Asks("use", "hades-0") == Result::NOTHING && Asks("out", IdOf(1)) == Result::NOTHING &&
             InUseNow() == OURS,
@@ -283,9 +360,11 @@ int main()
   Check(OfHades({}).size() == OURS + 1 && OfHades({IdOf(2), 1.0}).size() == OURS + 1, "and nobody else");
   Asks("find");
   const size_t other = Answers({Answer::FIRST, Answer::FIRST, Answer::FIRST, Answer::FIRST}, false);
+  jobs.Hold();
   Check(Told()["guide"]["had"].asString() == "2" && Asks("say", "0") == Result::DONE && InUseNow() == other && InUse::Get().Now().size == 1.0,
         "with one of them, the one that is found takes its place as it was measured");
   LeaveProfile();
+  jobs.LetGo();
   Check(InUseNow() == 0, "who signs out leaves none");
   EnterProfile();
   Check(InUseNow() == other && NameNow() == "66178:" + std::to_string(other), "who signs in again has it, by its name");

@@ -427,6 +427,47 @@ void TestPhones()
   Check(gone(0) && !g_service, "closed, there is nothing of it again");
 }
 
+// the objects that the headphones play from where they are: each time that they were seen, when it is heard
+void TestObjects()
+{
+  const auto seen = [](float x, float level) { return AE::OBJECTS::Seen{x, 0.5f, 0, 0, level}; };
+  g_engine.binaural = true;
+  Seen(std::array{seen(0, -20)}, 0);
+  Open();
+  Check(Take().objects.all.empty(), "with the window closed nobody keeps them");
+  const double start = Now();
+  Seen(std::array{seen(0.1f, -20), seen(0.9f, -30)}, 0.15);
+  Seen(std::array{seen(0.2f, -21), seen(0.8f, -31)}, 0.20);
+  Check(Take().objects.all.empty(), "what is not heard yet is not seen");
+  Shown shown = Wait(1, [](const Shown& is) { return !is.objects.all.empty(); });
+  Check(Now() - start >= 0.15 && shown.objects.all.size() == 2 && shown.objects.all[0].x == 0.1f && shown.objects.all[1].level == -30,
+        "both, when they are heard");
+  shown = Wait(1, [](const Shown& is) { return is.objects.all.size() == 2 && is.objects.all[0].x == 0.2f; });
+  Check(Now() - start >= 0.20 && shown.objectsBefore.all.size() == 2 && shown.objectsBefore.all[0].x == 0.1f, "and where they were before");
+  Seen({}, 0.1);
+  shown = Wait(1, [](const Shown& is) { return is.objects.all.empty(); });
+  Check(Now() - start >= 0.3 && shown.objects.all.empty(), "the mix is heard again: there are none");
+  Seen(std::array{seen(0.5f, -20)}, 0);
+  Take();
+  Seen(std::array{seen(0.6f, -20)}, 0.2);
+  Flush();
+  std::this_thread::sleep_for(300ms);
+  shown = Take();
+  Check(shown.objects.all.size() == 1 && shown.objects.all[0].x == 0.5f, "what was to be heard after a seek is not");
+  std::this_thread::sleep_for(300ms);
+  shown = Take();
+  Check(shown.objects.all.size() == 1 && shown.objects.all[0].level == SILENT_DB, "in a pause they are where they were, and silent");
+  g_engine.binaural = false;
+  Check(Take().objects.all.empty(), "without the headphones there are none");
+  g_engine.binaural = true;
+  Seen(std::array{seen(0.5f, -20)}, 0);
+  Check(Take().objects.all.size() == 1, "one more");
+  ++HADES_SCOPES::g_video;
+  Check(Take().objects.all.empty(), "nothing of the video before is seen in this one");
+  Close();
+  g_engine.binaural = false;
+}
+
 // what the stream asks to be compressed is in the track: it is measured as it was recorded
 void TestCompression()
 {
@@ -454,6 +495,7 @@ int main()
   TestSoFar();
   TestWhy();
   TestPhones();
+  TestObjects();
   TestCompression();
   std::printf("SOUND COPY %s: %d checks, %d failed\n", failed ? "FAILED" : "PASSED", checks, failed);
   return failed ? 1 : 0;

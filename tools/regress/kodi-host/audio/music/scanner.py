@@ -28,6 +28,9 @@ def build(tree, work):
     if 'RetryLater' in header:
         names.append('RetryLater')
         members.append(one(r'^  void RetryLater\([^;]*;', header, 'RetryLater'))
+    if 'IsStopping' in header:
+        names.append('IsStopping')
+        members += [one(r'^  bool IsStopping\(\);', header, 'IsStopping'), one(r'^  bool m_unanswered[^;]*;', header, 'm_unanswered')]
     members.append(one(r'(?:^  enum class DirectoryState\n  \{.*?^  \};\n)?^  [^\n]* m_seenPaths;', header, 'm_seenPaths'))
     methods = [one(r'^[^\n]*\bCMusicInfoScanner::' + n + r'\(.*?^}', source, n) for n in names]
     loop = one(r'^      bool commit = true;\n.*?(?=^      if \(commit\))', source, 'the loop over the folders')

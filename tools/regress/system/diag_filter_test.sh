@@ -262,10 +262,15 @@ cat > "$T/profiles.xml" <<'C'
         <directory pathversion="1">profiles/Ana Zubiria/</directory>
     </profile>
     <profile>
-        <name>Juan &amp; Ana</name>
-    </profile>
-    <profile>
         <name>Ana</name>
+    </profile>
+</profiles>
+C
+# (and the last good copy of it, where one of them still is)
+cat > "$T/profiles.xml.good" <<'C'
+<profiles>
+    <profile>
+        <name>Juan &amp; Ana</name>
     </profile>
 </profiles>
 C

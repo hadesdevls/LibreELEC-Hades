@@ -788,6 +788,7 @@ print(r'''
   void dvbridge_render_set_headroom(dvbridge_renderer*, bool on) { drawHeadroom=on; }
   int m_copier=0;
   void dvbridge_gl_copier_code_bits(int, int) {}
+  float m_linkLevels=0.0f;
   // (kept as values or codes here: no form of the window)
   DVBRIDGE::CConversionWay& m_convertWay=texture.m_convertWay;
   bool& m_convertAtOnce=texture.m_convertAtOnce;

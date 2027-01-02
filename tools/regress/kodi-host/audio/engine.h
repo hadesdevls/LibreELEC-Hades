@@ -111,6 +111,7 @@ struct Device
   std::atomic<bool> onlyListed{false}; // it opens under its own name alone, not under any
   std::atomic<bool> alsoListed{false}; // "phones" is in the list too
   bool hdmi = false;
+  std::atomic<unsigned> refusesRate{0}; // it opens at 48 kHz instead
   bool acceptPcm16 = false; // otherwise, the simulated device always converts PCM to float
   // it gives back the device with parameters added, as ALSA gives back the name of what it opened
   // ("hdmi:CARD=HDMI,DEV=1,AES0=0x06,AES1=0x82,AES2=0x00,AES3=0x09" for "hdmi:CARD=HDMI,DEV=1")
@@ -207,6 +208,8 @@ public:
       format.m_dataFormat = AE_FMT_S16NE;
     else
       format.m_dataFormat = AE_FMT_FLOAT;
+    if (!m_raw && format.m_sampleRate == d.refusesRate)
+      format.m_sampleRate = 48000;
     format.m_frames = format.m_sampleRate * d.periodMs / 1000;
     format.m_frameSize = format.m_channelLayout.Count() * (CAEUtil::DataFormatToBits(format.m_dataFormat) >> 3);
     m_format = format;

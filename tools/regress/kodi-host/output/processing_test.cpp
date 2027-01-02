@@ -38,6 +38,7 @@ struct Bridge {
 };
 struct CWinSystemGbmGLESContext {
   struct Output { bool tunnel{}; bool HeldHdr10Tunnel() const { return tunnel; } } m_outputHandover;
+  bool m_tunnelWindow{};
   bool m_dvSignalling{},m_dvMenus{},m_conversionCopied{},m_upscaleRequested{},m_upscaleSmall{},failed{};
   bool m_dvLowLatencyMappingSet{},m_curveFromPlayer{};
   Bridge* m_dvConvertBridge{};
@@ -408,6 +409,8 @@ int main() {
   b.data.hdr10PlusCurve=true; verify(64568,64577);
   b.data.hdr10PlusFits=true; verify(64568,64576);
   w.m_outputHandover.tunnel=true; verify(64570,64575);
+  // (3.1.1: what is drawn into the window over the tunnel is the picture of the window's bridge, adapted as it says)
+  w.m_tunnelWindow=true; verify(64568,64576);
   puts("ok: guard, discarded conversion, Kodi fallback, TV-led, LLDV, scene override, HDR tunnel");
   w={}; verify(64566,64574);
   sdr();

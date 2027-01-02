@@ -129,7 +129,7 @@ need(ordered(rf, 'if (at == chosenAt || chosen.source == STREAM_SOURCE_NONE)\n  
      'the stand-in: the stream chosen kept only where another is read in its place')
 need(ordered(rf, 'if (!read.IsCurrent(m_CurrentSubtitle))\n  {',
              'TellDiscStreamChoice(StreamType::SUBTITLE, read.demuxerId, read.id, read.source, false);',
-             'ReopenSubtitleStream(read);', 'SetEnableStream(m_CurrentSubtitle, false);', '  else\n    UpdateContentState();',
+             'ReopenSubtitleStream(read);', 'LeaveHiddenSubtitle();', '  else\n    UpdateContentState();',
              'return true;'),
      'the stand-in: the disc told (hidden), opened, left hidden in the demuxer; the report updated otherwise')
 

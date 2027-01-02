@@ -493,6 +493,10 @@ rg_ff_source() {
   tar --no-same-owner -xf "$tb" --strip-components=1 -C "$D/src" || { echo "FF: unpack $tb"; return 1; }
   for p in $(rg_ff_patches "$T"); do
     if basename "$p" | grep -E -q -- "$skip"; then out="$out $(basename "$p")"; continue; fi
+    # (without some of them, a later one that is written on them goes too; with all of them every one has to apply)
+    if [ -n "$out" ] && ! patch -d "$D/src" -p1 -F0 -s --dry-run < "$p" > /dev/null 2>&1; then
+      out="$out $(basename "$p")"; continue
+    fi
     patch -d "$D/src" -p1 -F0 -s --no-backup-if-mismatch < "$p" || { echo "FF: PATCH FAILED $(basename "$p")"; return 1; }
     n=$((n + 1))
   done

@@ -100,5 +100,17 @@ for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
     msgid, msgstr = e.get('64563', ('', ''))
     ok = msgid == core.get('64563', ('x',))[0] and (msgstr == '' if lang == 'en_gb' else msgstr.count('%s') == 1)
     check(ok, f'Estuary {lang}: 64563 {msgstr!r}')
+
+# (3.1.1) the two settings of the headphones that are also in the audio settings of a video: there a setting is made with a
+# value, which is what the dialog takes for its default. They are made with the real one, and then get their value
+xml = read('system/settings/settings.xml')
+made = ' '.join(body(read('xbmc/video/dialogs/GUIDialogAudioSettings.cpp'), 'void CGUIDialogAudioSettings::InitializeSettings()').split())
+for what, call, get, known in (('hadesbinaural', r'AddToggle\(groupAudio, CSettings::(\w+), 67448, SettingLevel::Basic, (\w+)\) ?->', 'GetBool', 'false'),
+                               ('hadesheadphoneroom', r'room = AddList\(groupAudio, CSettings::(\w+), 66542, SettingLevel::Basic, (\w+), rooms, 66542\); room->',
+                                'GetInt', '0')):
+    default = re.search(rf'<setting id="audiooutput\.{what}".*?<default>(\w+)</default>', xml, re.S)
+    row = re.search(call + rf'SetValue\(settings->{get}\(CSettings::(\w+)\)\);', made)
+    check(default and row and default.group(1) == row.group(2) == known and row.group(1) == row.group(3) == 'SETTING_AUDIOOUTPUT_' + what.upper(),
+          f'in the audio settings of a video, {what} has its own default and its value')
 print('SETTINGS-DEFAULT-SRC PASSED' if not fails else f'SETTINGS-DEFAULT-SRC FAILED ({fails})')
 sys.exit(1 if fails else 0)

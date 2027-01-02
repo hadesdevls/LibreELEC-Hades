@@ -19,7 +19,7 @@ from types import SimpleNamespace as NS
 
 ADDON, CONFIG = sys.argv[1:3]
 LIB = os.path.join(ADDON, 'resources', 'lib')
-IDS = range(35225, 35241)
+IDS = [*range(35225, 35241), 35291]
 fails = 0
 
 
@@ -180,6 +180,8 @@ try:
     none = cards()
     check(shown(look(none, returned=12)[0]) == [says(35232, '12')], 'every sleep ended well')
     check(shown(look(none, returned=3, lost=1)[0]) == [says(35233, '1', '4')], 'one did not, long ago')
+    check(shown(look(none, returned=3, on=2, plain=1)[0]) == [says(35232, '3'), '', says(35291, '3')],
+          '(3.1.1) the PC was on again right after it was turned off, after a sleep or without one')
     check(shown(look(none, returned=3, lost=2, row=1)[0]) == [says(35233, '2', '5'), says(35235, 'k5 > k13000 > k14095 > k13008')],
           'the last one did not: what can be done')
     check(shown(look(none, returned=9, lost=1, out=8, usb4='without')[0]) == [says(35233, '1', '10'), says(35234, '8')],
@@ -188,7 +190,7 @@ try:
     shown(look(cards(('amdgpu', 4)), [], [STOP], returned=2, lost=1, out=1, usb4='without', by='hades', controller='bound')[0], False)
     check(card.results[0]['facts'] == 'how it runs: underruns=no Intel card; decoder stops=1 (vcn_unified_0), video block=4, '
           'alternative=off; sleeps returned=2, lost=1, in a row=0, USB4 controller=bound, driver during sleep=without by hades, '
-          'sleeps without it=1', f'the summary: {card.results[0]["facts"]}')
+          'sleeps without it=1; on again right after it was turned off=0 after a sleep, 0 without one', f'the summary: {card.results[0]["facts"]}')
     check(card.entries()[-1][0] == 35225, 'a card of the list, the last one')
     # ---- the last video
     Window.said['hades.last.events'] = (

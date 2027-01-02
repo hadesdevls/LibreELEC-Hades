@@ -91,7 +91,8 @@
 #                25 mutations must fail a check. And whether the PC comes back from its sleeps (sleep-return.sh of the same
 #                package): the mark of each one, the start that finds it with what the kernel says of the reset, the sleep
 #                without the driver of USB4 of a PC that hung with it, the choice of the person, another PC with the same
-#                drive (sleep_return_test.sh); each of its 13 mutations must fail a check
+#                drive (sleep_return_test.sh); and (3.1.1) whether it turned itself on again after it was turned off: each of its 33
+#                mutations must fail a check
 #   wakesettings the setting "Wake from sleep" of the LibreELEC settings add-on and its list of devices
 #                (LibreELEC-settings-9093 and 9094, system.py and its strings, with stand-ins for Kodi:
 #                wake_settings_test.py) on the add-on of the recipe (archive checked against PKG_SHA256, every patch
@@ -168,11 +169,24 @@
 #   checkfromskin (3.0) "Check picture and sound" asked for from the settings of the skin of Hades (LibreELEC-settings-9979,
 #                check_from_skin_test.py): what the add-on asks of its service, the window instead of it where that is locked or
 #                there is nothing to check with, one check at a time, and the window back only after a check started in it.
-#                Without 9979, and with 7 copies that do it wrong, it must fail
+#                Without 9979, and with 9 copies that do it wrong, it must fail
 #   findsettings (3.1) the settings of the add-on in the search of Kodi (LibreELEC-settings-9999, find_settings_test.py):
 #                the pages and the lines that this PC has are told, once, and never what they are set to nor what is hidden;
 #                the line that is chosen goes to the service and to the window, open or not, and to what brings it where it
 #                is not there. Without 9999, and with 13 copies that do it wrong, it must fail
+#   ownbus       (3.1.1) the settings add-on when Kodi changes of profile (LibreELEC-settings-9999-22, own_bus_test.py): two
+#                interpreters of Python, one after the other in one process as in Kodi, with its service and its agents over the
+#                real DBussy, libdbus and a bus of its own: the daemons reach the ones of both, and each ends at once, with
+#                calls that are never answered, a daemon that hangs and a question on the screen. Only the thread of the loop
+#                touches its connection. Without 9999-22, and with 16 copies that do it wrong, it must fail
+#   dbussy       (3.1.1) what Hades changes in the library that speaks to the daemons (dbussy-9001 and 9002, dbussy_test.py):
+#                messages made in several threads at once, and a bus that goes. Without either of them it must fail
+#   slowserver   (3.1.1) the same add-on with servers that do not answer or stop in the middle (LibreELEC-settings-9999-23,
+#                slow_server_test.py): it never waits without end, a download is whole or is not, and its window goes. Without
+#                9999-23, and with 11 copies that do it wrong, it must fail
+#   settingsfile (3.1.1) the file of its settings (LibreELEC-settings-9999-24, settings_file_test.py): saved whole or not at
+#                all, whatever step it is stopped at or fails, and read from its copy where it is damaged. Without 9999-24, and
+#                with 13 copies that do it wrong, it must fail
 #   wakeonlan    (3.0) turning the computer on over the network: wake-on-lan of packages/network/ethtool/scripts, which
 #                the rule of udev runs for each wired adapter, with the busybox of the image and a stand-in for ethtool:
 #                on for every one without a choice, as the rule had it before, and off only for the adapter of the
@@ -227,6 +241,16 @@
 #                another key split over free blocks, the end and the body of an old key alone, an old slot in blocks
 #                that a file holds unwritten, all written over; the slot, files and other text not changed, the file
 #                system whole; each of its 10 mutations must fail a check
+#   settingstexts  (3.1.1) what the settings add-on says (settings_texts_test.py): no text that reaches the screen is
+#                written in its code, the questions of a Bluetooth pairing and the address of a connection are in the
+#                words of the interface, and a question or a PIN pad that is left is not an error; without the patch of
+#                it, and with each of 7 errors, it must fail
+#   powerbutton  (3.1.1) what is the power button of the computer for hades-confirm and hades-ask, which must say the same
+#                (power_button_test.py: hades-ask whole, on devices that are pipes and a /sys/class/input of files, and
+#                look() of hades-confirm): that of the ACPI firmware and that of a driver of the board (intel-hid,
+#                intel-vbtn, gpio-keys), and never what is plugged in or a program makes, whatever it says it is; those
+#                drivers built into the kernel, and the same in the rule of udev that leaves the button to logind; each
+#                of its 9 mutations must fail a check
 #   confirm      (2.0) the yes of a person at the computer that the init asks for before the seal: hades-confirm
 #                (projects/Generic/filesystem/usr/lib/libreelec: the power button of the computer, or a code of 12
 #                arrows drawn for each attempt and shown only on the screen, 3 attempts, in the kernel's TER16x32
@@ -465,7 +489,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              screens installerscreens scripts pictureask netwait notreturned codecs afternvidia nvidiasleep
 #                                                              sleepreport outputstart wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin findsettings wakeonlan
+#                                                              servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin findsettings ownbus dbussy slowserver settingsfile wakeonlan
 #                                                              internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
@@ -985,7 +1009,7 @@ stage_wake() {
   rg_log "$L" bash "$HERE/sleep_return_test.sh" "$bb" "$T/$W/scripts/sleep-return.sh"
   v=$(rg_pass "$L" '^SLEEP RETURN PASSED: [0-9]* checks$' '^  FAIL ')
   rg_item sleep-return "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq -f 'M%g' 1 13); do
+  for m in $(seq -f 'M%g' 1 33); do
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item sleep-return.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item sleep-return.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
   done
@@ -1060,13 +1084,14 @@ addon_of_recipe() {
       { rg_item $2 FAILED "patch $(basename $p) does not apply with -F0"; return 1; }
   done
 }
-# a copy of the add-on $1 with the patches from number $2 on reversed (the last first) into $3
+# a copy of the add-on $1 with the patches from number $2 on reversed (the last first) into $3; a number is 9979, or
+# 9999-22 among those that go on after it
 addon_without() {
   local P=packages/mediacenter/LibreELEC-settings p n
   rg_fresh $3; cp -a $1/. $3/
   for p in $(ls $1.le/$P/patches/LibreELEC-settings-[0-9]*-*.patch | sort -r); do
-    n=$(basename "$p" | sed -E 's/^LibreELEC-settings-([0-9]+)-.*/\1/')
-    [ "$n" -ge "$2" ] || continue
+    n=$(basename "$p" | sed -E 's/^LibreELEC-settings-([0-9]+(-[0-9]{2})?)-.*/\1/')
+    [[ ! $n < $2 ]] || continue
     patch -R -p1 -F0 -s --no-backup-if-mismatch -d $3 < "$p" || return 1
   done
 }
@@ -1367,6 +1392,7 @@ stage_wakesettings() {
     else rg_item sleep-settings.$n FAILED "not caught: $(rg_last $L)"; fi
   done <<'MUT'
 resting|hades_sleep.py|s/^        if not hades_clock.resting():$/        if False:/
+again|hades_sleep.py|s/35220 if news == 'usb4' else 35290/35220/
 once|hades_sleep.py|s/^        if helper('told') is None:$/        if False:/
 closed|hades_sleep.py|s/defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is not True:$/defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is None:/
 value|hades_sleep.py|s/^POWER_OFF = 1$/POWER_OFF = 0/
@@ -1566,6 +1592,15 @@ forgotten-too-early~resources/lib/hades_language.py~                    return '
 only-after-the-wizard~service.py~    put_language()~    pass
 after-the-looks~service.py~    put_language(first=True)~    pass
 the-wizard-does-not-say~resources/lib/oeWindows.py~hades_language.want(lang_new)~pass
+not-that-of-the-image~resources/lib/hades_language.py~ or os.path.isfile(os.path.join(IMAGE, addon, 'addon.xml'))~
+any-folder~resources/lib/hades_language.py~os.path.isfile(os.path.join(IMAGE, addon, 'addon.xml'))~os.path.isdir(os.path.join(IMAGE, addon))
+loaded-again-for-nothing~resources/lib/hades_language.py~    if not addon or now is None or now == addon or not here(addon):~    if not addon or now is None or not here(addon):
+before-its-look-is-there~resources/lib/hades_language.py~        xbmc.executebuiltin('CancelAlarm(hades.language,true)', True)~        pass
+waits-for-ever~resources/lib/hades_language.py~        if time.monotonic() >= until or monitor.waitForAbort(0.1):~        if time.monotonic() >= until + 60 or monitor.waitForAbort(0.1):
+not-before-the-first-page~resources/lib/oe.py~    if setup is not None and setup.language:~    if False:
+one-window-only~resources/lib/oe.py~        if not winOeMain.to_speak:~        if True:
+begins-again~resources/lib/oe.py~        onward = True~        pass
+refused-and-not-known~resources/lib/oe.py~            oeWindows.lang_refused.add(winOeMain.to_speak)~            pass
 over-the-networks~$X-wizard.xml~<visible>Integer.IsEqual(Container(1200).NumItems,0)</visible>~
 EOF
 }
@@ -1697,7 +1732,7 @@ stage_wakeonlan() {
 stage_settingswindows() {
   local K T=$RG_W/le-settingswindows X=resources/skins/Default/1080i/service-LibreELEC-Settings
   K=$(rg_kodi) || { rg_item settingswindows FAILED "no tree of Kodi"; return 1; }
-  rg_le_tree "$T" packages/mediacenter/LibreELEC-settings packages/mediacenter/kodi-theme-Hades/overlay
+  rg_le_tree "$T" packages/mediacenter/LibreELEC-settings packages/mediacenter/kodi-theme-Hades/overlay packages/mediacenter/hades-fonts
   addon_part settingswindows settings_windows_test.py 9973 "$T" "$K" <<EOF
 explanation-renumbered~$X-mainWindow.xml~type="textbox" id="1400"~type="textbox" id="1410"
 title-of-another-kind~$X-wizard.xml~<control type="textbox" id="1399">~<control type="label" id="1399">
@@ -1723,7 +1758,14 @@ colour-by-its-name~resources/lib/oeWindows.py~'blue': 'FFF7F6F2'~'blue': 'white'
 blue-of-the-texts-forgotten~resources/lib/oeWindows.py~'blue': 'FFF7F6F2', ~
 explanation-as-it-comes~resources/lib/oeWindows.py~in_colours(oe._(setting['InfoText']))~oe._(setting['InfoText'])
 language-left-out~resources/lib/oeWindows.py~('gl_es', 'Galego'), ~
-language-in-boxes~resources/lib/oeWindows.py~('tr_tr', 'Türkçe')~('th_th', 'ไทย'), ('tr_tr', 'Türkçe')
+language-in-boxes~resources/lib/oeWindows.py~('ta_in', 'தமிழ்')~('ta_in', 'தமிழ் ქ')
+language-of-the-first-page-only~resources/lib/oeWindows.py~        if controlID == 1500 and not self.change_language():~        if controlID == 1500:
+language-that-is-not-here~resources/lib/oeWindows.py~                or not hades_language.here(lang_new):~                or False:
+language-asked-for-ever~resources/lib/oeWindows.py~ or lang_new in lang_refused or ~ or 
+languages-shown-twice~resources/lib/oeWindows.py~not begun and (self.onward or self.setup~not begun and (self.setup
+dark-for-good~resources/lib/oeWindows.py~            xbmcgui.Window(10000).clearProperty('hades.wizard.onward')~            pass
+remote-nowhere~resources/lib/oeWindows.py~            if self.getFocusId() in (0, self.guiLangList):~            if False:
+fades-in-again~$X-wizard.xml~ condition="String.IsEmpty(Window(home).Property(hades.wizard.onward))"~
 none-marked~resources/lib/oeWindows.py~'1' if code == now else ''~''
 mark-of-the-one-before~resources/lib/oeWindows.py~'1' if item.getProperty('code') == code else ''~item.getProperty('chosen')
 language-at-the-edge~resources/lib/oeWindows.py~rows.selectItem(min(at + 2, len(codes) - 1))~pass
@@ -1746,7 +1788,9 @@ always-the-window~default.py~sys.argv[1:] == ['check']~sys.argv[1:] == ['checks'
 always-the-check~default.py~if sys.argv[1:] == ['check'] else~if True else
 past-the-code~service.py~if oe.PIN.isEnabled() or system is None~if system is None
 with-nothing-to-check-with~service.py~ or not system.can_check():~:
-over-the-window~service.py~        if self.hades_window() is not None:~        if False:
+over-the-window~service.py~        if window is not None and window.visible:~        if False:
+not-before-it-was-opened~service.py~        if window is not None and window.visible:~        if window is not None:
+waits-for-none~resources/lib/modules/system.py~while back and getattr~while getattr
 two-at-a-time~resources/lib/modules/system.py~if not self.CHECKING.acquire(blocking=False):~if self.CHECKING.locked() and False:
 window-after-it~service.py~system.run_check(back=False)~system.run_check()
 EOF
@@ -1775,6 +1819,96 @@ what-opened-it-goes-on~service.py~        window.close()~        pass
 before-that-has-ended~service.py~        for i in range(50):~        for i in range(0):
 for-ever~service.py~        for i in range(50):~        for i in range(500):
 it-listens-no-more~service.py~threading.Thread(target=self.hades_open, args=(message.partition(' ')[2],), daemon=True).start()~self.hades_open(message.partition(' ')[2])
+EOF
+}
+
+# DBussy as the image has it, or without one of its patches: dbussy_of_tree <name> <folder> [<number>]
+dbussy_of_tree() {
+  local P=packages/python/system/dbussy ver tb p
+  ver=$(rg_pkgvar $P PKG_VERSION); tb=$(rg_source dbussy "dbussy-$ver.tar.gz")
+  if [ -z "$tb" ] || [ "$(sha256sum < "$tb" | cut -c1-64)" != "$(rg_pkgvar $P PKG_SHA256)" ]; then
+    rg_item $1 FAILED "no dbussy-$ver.tar.gz with PKG_SHA256 in REGRESS_SOURCES"; return 1
+  fi
+  command -v dbus-daemon > /dev/null || { rg_item $1 FAILED "no dbus-daemon in this system"; return 1; }
+  rg_fresh $2; rg_fresh $2.le; tar -xzf "$tb" --strip-components=1 -C $2; rg_le_tree $2.le $P/patches
+  for p in $(ls $2.le/$P/patches/*.patch | sort); do
+    case $p in */dbussy-${3:-none}-*) continue ;; esac
+    patch -d $2 -p1 -F0 -s --no-backup-if-mismatch < "$p" || { rg_item $1 FAILED "it does not apply: ${p##*/}"; return 1; }
+  done
+}
+
+# (3.1.1) the settings add-on and a change of profile (own_bus_test.py)
+stage_ownbus() {
+  local D=$RG_W/ownbus.dbussy
+  dbussy_of_tree ownbus $D || return 1
+  addon_part ownbus own_bus_test.py 9999-22 "$RG_W/ownbus.work" "$D" <<'EOF'
+that-of-the-process~resources/lib/dbus_utils.py~private=True~private=False
+one-for-everything~resources/lib/dbus_utils.py~CALLS = own_bus()~CALLS = BUS
+from-any-thread~resources/lib/dbus_utils.py~    return wait_for(run(), function.__name__)~    return function(**kwargs)
+what-was-read-stays~resources/lib/dbus_utils.py~while BUS.connection.dispatch() == dbussy.DBUS.DISPATCH_DATA_REMAINS:~while False:
+once-only~resources/lib/dbus_utils.py~                await self.registered()~                pass
+it-stays-open~resources/lib/dbus_utils.py~        BUS.connection.close()~        pass
+ends-with-the-bus~resources/lib/dbus_utils.py~connection.set_exit_on_disconnect(False)~connection.set_exit_on_disconnect(True)
+calls-go-on~resources/lib/dbus_utils.py~                task.cancel()~                pass
+a-page-goes-on~resources/lib/dbus_utils.py~        hang_up()~        pass
+a-page-holds-the-end~service.py~(no_answer.start, self.close_windows~(self.close_windows
+a-daemon-holds-the-end~resources/lib/dbus_utils.py~'UnregisterAgent', 1)~'UnregisterAgent')
+for-ever~resources/lib/dbus_utils.py~future.result(limit or LIMIT)~future.result()
+after-the-end~resources/lib/dbus_utils.py~if not self.is_stopped and self.is_alive():~if True:
+the-question-stays~service.py~        if dbus_utils.DIALOG_LOCK.locked():~        if False:
+one-that-fails-ends-it~service.py~                    log.log(f'the end of {step.__qualname__}: {e!r}', log.ERROR)~                    raise
+windows-stay~service.py~dbus_utils.LOOP_THREAD.stop, oe.release, no_answer~dbus_utils.LOOP_THREAD.stop, no_answer
+EOF
+  rg_rm $D $D.le "$RG_W/ownbus.work"
+}
+
+# (3.1.1) what Hades changes in DBussy (dbussy_test.py)
+stage_dbussy() {
+  local D=$RG_W/dbussy.lib L v n
+  for n in "" 9001 9002; do
+    dbussy_of_tree dbussy $D $n || return 1
+    L=$RG_W/logs/dbussy${n:+.without-$n}.log
+    rg_log "$L" timeout 60 python3 -I "$HERE/dbussy_test.py" $D "$RG_W/dbussy.work" 4
+    if [ -z "$n" ]; then v=$(rg_pass "$L" '^ALL PASSED$'); rg_item dbussy "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+    elif [ "$(rg_exit $L)" = 0 ]; then rg_item dbussy.without-$n FAILED "it passes without $n"
+    else rg_item dbussy.without-$n PASSED "it fails without $n: $(grep -a -m1 '^FAIL\|assertion' "$L" | cut -c1-140)"; fi
+  done
+  rg_rm $D $D.le "$RG_W/dbussy.work"
+}
+
+# (3.1.1) the settings add-on and a server that does not answer (slow_server_test.py)
+stage_slowserver() {
+  addon_part slowserver slow_server_test.py 9999-23 "$RG_W/slowserver/work" <<'EOF'
+for-ever~resources/lib/oe.py~urllib.request.urlopen(url, timeout=URL_SILENT)~urllib.request.urlopen(url)
+now-and-then~resources/lib/oe.py~if time.monotonic() > end or xbmcm.abortRequested():~if xbmcm.abortRequested():
+half-of-it~resources/lib/oe.py~            if getattr(response, 'length', None):~            if False:
+only-some-errors~resources/lib/oe.py~URL_ERRORS = (OSError, http.client.HTTPException, ValueError)~URL_ERRORS = (OSError,)
+download-for-ever~resources/lib/oe.py~safe=':/'), timeout=URL_SILENT)~safe=':/'))
+half-a-download~resources/lib/oe.py~if size and local_file.tell() != size:~if False:
+it-stays-there~resources/lib/oe.py~        if not whole and os.path.exists(destination):~        if False:
+refused~resources/lib/oe.py~refused = isinstance(err, urllib.error.HTTPError)~refused = False
+time-zone-for-ever~resources/lib/timezone.py~urlopen(url, timeout=10)~urlopen(url)
+asks-after-the-end~resources/lib/modules/updates.py~                updates.check_updates_v2()~                oe.dictModules['updates'].check_updates_v2(); oe.dictModules['updates']
+looks-after-the-end~resources/lib/modules/updates.py~                    updates.hades_look_at_placed()~                    oe.dictModules['updates'].hades_look_at_placed()
+EOF
+}
+
+# (3.1.1) the file of the settings add-on (settings_file_test.py)
+stage_settingsfile() {
+  addon_part settingsfile settings_file_test.py 9999-24 "$RG_W/settingsfile/work" <<'EOF'
+over-itself~resources/lib/hades_keep.py~        os.replace(part, path)~        raise OSError(1, 'over itself')
+not-on-the-disk~resources/lib/hades_keep.py~        _beside(path, part, data)~        kept, os.fsync = os.fsync, int; _beside(path, part, data); os.fsync = kept
+no-copy~resources/lib/hades_keep.py~        if before is not None and whole(before):~        if False:
+over-the-copy-too~resources/lib/hades_keep.py~        if before is not None and whole(before):~        if before is not None:
+a-disk-that-fails~resources/lib/hades_keep.py~        if e.errno == errno.EIO or not os.path.isfile(path):~        if not os.path.isfile(path):
+its-copy-is-itself~resources/lib/hades_keep.py~    if os.path.exists(good) and os.path.samefile(path, good):~    if False:
+a-full-disk~resources/lib/hades_keep.py~                if e.errno in NO_ROOM:~                if False:
+other-permissions~resources/lib/hades_keep.py~            os.fchmod(fd, st.st_mode & 0o7777)~            pass
+damaged-deleted~resources/lib/oe.py~    name = os.path.basename(hades_keep.set_aside(configFile))~    name = 'none'; os.remove(configFile)
+without-its-copy~resources/lib/oe.py~    xml_conf = parse_config(good) if good else None~    xml_conf = None
+of-something-else~resources/lib/oe.py~    return xml_conf if xml_conf.documentElement.tagName == 'libreelec' else None~    return xml_conf
+all-at-once~resources/lib/oe.py~conf_lock = threading.RLock()~conf_lock = __import__('contextlib').nullcontext()
+not-said~resources/lib/oe.py~    xbmcDialog.notification(xbmc.getLocalizedString(66451~    str(xbmc.getLocalizedString(66451
 EOF
 }
 
@@ -2832,6 +2966,55 @@ stage_cryptcut() {
   rg_rm "$RG_W/crypt-cut" "$T"
 }
 
+# (3.1.1) what the settings add-on says: translated, and a window that is left is not an error
+stage_settingstexts() {
+  local L v m n f e S=$RG_W/settingstexts P
+  rg_fresh $S/src
+  addon_of_recipe $S/src settings-texts || return 1
+  L=$RG_W/logs/settings-texts.log
+  rg_log "$L" timeout 60 python3 -I -B "$HERE/settings_texts_test.py" $S/src
+  v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL')
+  rg_item settings-texts "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  P=$(ls $S/src.le/packages/mediacenter/LibreELEC-settings/patches/*-say-everything-in-the-language-of-the-interface.patch)
+  for m in "without-it||" \
+           "refused|modules/bluetooth.py|s/^        self.parent.refused = True$/        pass/" \
+           "six-digits|modules/bluetooth.py|s/(self.device_name(device), '%06u' % passkey)/(self.device_name(device), passkey)/" \
+           "first-left|modules/system.py|s/^        if not newpin:$/        if False:/" \
+           "second-left|modules/system.py|s/^           if not newpinConfirm:$/           if False:/" \
+           "own-word|oeWindows.py|/setProperty('word', items2/d" \
+           "raw-word|oeWindows.py|s/^                        if 'said' in setting:$/                        if False:/" \
+           "in-the-code|modules/connman.py|s/ui_tools.notification(oe._(35246), oe._(32101))/ui_tools.notification('Network Error', oe._(32101))/"; do
+    IFS='|' read -r n f e <<< "$m"
+    rg_fresh $S/mutant; cp -a $S/src/. $S/mutant/
+    if [ "$n" = without-it ]; then patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/mutant < "$P"
+    else sed -i "$e" "$S/mutant/resources/lib/$f"; fi
+    if diff -rq $S/src/resources $S/mutant/resources > /dev/null; then
+      rg_item settings-texts.$n FAILED "the error does not apply"; continue
+    fi
+    L=$RG_W/logs/settings-texts.$n.log
+    rg_log "$L" timeout 60 python3 -I -B "$HERE/settings_texts_test.py" $S/mutant
+    v=$(rg_fails "$L" - '^FAIL: ')
+    rg_item settings-texts.$n "$(rg_say "$v")" "$(rg_rest "$v")"
+  done
+  rg_rm $S
+}
+
+# (3.1.1) what is the power button of the computer for the two programs that ask for a person at it
+stage_powerbutton() {
+  local L v m T=$RG_W/le-powerbutton C=projects/Generic/filesystem/usr/lib/libreelec/hades-confirm
+  rg_le_tree "$T" $C $HADES_VERITY packages/mediacenter/kodi/config projects/Generic/linux
+  [ -f "$T/$C" ] || { rg_item power-button FAILED "no hades-confirm at $REGRESS_LE_REF"; return 1; }
+  L=$RG_W/logs/power-button.log
+  rg_log "$L" python3 -I -B "$HERE/power_button_test.py" "$T" "$RG_W/power-button" gcc
+  v=$(rg_pass "$L" '^ALL PASSED$' '^FAIL')
+  rg_item power-button "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in $(sed -n "s/^    '\(B[0-9]*\)': (.*/\1/p" "$HERE/power_button_test.py"); do
+    if grep -a -q "^ok: mutation $m caught" "$L"; then rg_item power-button.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-155)"
+    else rg_item power-button.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/power-button" "$T"
+}
+
 # (3.0) the encryption of the storage in the settings add-on (9956 and 9957)
 stage_cryptsettings() {
   local L v m T=$RG_W/le-cryptsettings S=$RG_W/cryptsettings I=packages/sysutils/busybox/scripts/init C=packages/sysutils/hades-crypt/scripts/hades-crypt
@@ -2879,4 +3062,4 @@ stage_cryptplaces() {
   rg_rm "$T"
 }
 
-rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts pictureask netwait notreturned codecs afternvidia nvidiasleep sleepreport outputstart wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin findsettings wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut trial trialgrub owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"
+rg_parts_main wake flash "menus today olderlook oldertext notice themeupdate installer picture screens installerscreens termfont scripts pictureask netwait notreturned codecs afternvidia nvidiasleep sleepreport outputstart wake wakesettings logfilter netaccess servicessettings flash clockzone twolooks firstsetup firstlanguage settingscopy wifips settingshelp settingswindows checkfromskin findsettings ownbus dbussy slowserver settingsfile wakeonlan firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies settingstexts powerbutton confirm sealinit bootfonts factoryreset fsresize sbrenew tpmkey sbkeysettings flashclear sbroll sbclosed powercut bootnext bootallow systemsmenu systemssettings grubpatches protectionsettings protectionlevels systemstart ownstart systemcut trial trialgrub owncut raiddisks installerdisk versionfile growstorage cryptstart cryptcut cryptplaces cryptsettings cryptseal" "$@"

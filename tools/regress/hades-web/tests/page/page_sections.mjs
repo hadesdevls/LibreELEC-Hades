@@ -1741,6 +1741,19 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         check((await later(far, 200)).every(o => o[0] !== 'rest'), 'film: not with one press');
         await press(page, 'power.off');
       });
+      // the screen alone goes off at once: nothing ends with it, and the same place turns it on
+      const pc = {suspend: true, off: true, restart: true};
+      for (const [dark, there, other, n] of [[false, 'power.dark', 'power.light', 1], [true, 'power.light', 'power.dark', 0]]) {
+        far.tell('can', 2, {...pc, dark});
+        await sleep(200);
+        await does(far, `film: the screen alone, ${dark ? 'on' : 'off'}`, [['dark', n]], async () => {
+          await press(page, 'power.now');
+          check(await page.run(`!document.querySelector('.sheet').innerText.includes(${JSON.stringify(T[other])})`), 'film: one of the two');
+          await press(page, there);
+        });
+        check(await page.until(`!document.querySelector('.sheet')`), 'film: and the sheet goes');
+      }
+      far.tell('can', 2, pc);
       // the buttons of one's own
       await press(page, '.head .sys:last-child');
       await press(page, 'own');
@@ -3281,6 +3294,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       tells({});
       await section(page, 'sound');
       await press(page, 'ears');
+      // (until it is open, what begins with that word is the button that opens it)
+      check(await page.until(`document.querySelector('.sheet .ears')`), 'ears: it opens');
       await does(far, 'ears: it listens', [['earsdo', 'listen', '']], () => press(page, 'ears.listen'));
       tells({at: 0});
       const dot = async () => page.run(`(() => { const s = document.querySelector('.ears i').style; return ['--x', '--y', '--up'].map(n => (+s.getPropertyValue(n)).toFixed(2).replace(/^-(0\\.00)$/, '$1')).join(); })()`);
@@ -3308,6 +3323,16 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       check(await reads(page, '[role=radio][aria-checked=true]', 'My ears') && await reads(page, '[role=radio]', T['ears.flat']), 'ears: it is there, with what it lacks');
       await does(far, 'ears: removed, not with one press', [], () => press(page, 'ears.out'));
       await does(far, 'ears: and with the second', [['earsdo', 'out', '0123456789abcdef']], () => press(page, 'ears.out.yes'));
+      // the room around the listener, where the player has one
+      const rooms = [T['ears.room.off'], T['ears.room.soft'], T['ears.room.wide']];
+      tells({room: 0});
+      check(await reads(page, '[role=radio]', rooms[2]) && (await list()).endsWith(rooms.join()), `ears: its rooms: ${await list()}`);
+      await does(far, 'ears: the wide one', [['earsdo', 'room', '2']], () => press(page, 'ears.room.wide'));
+      tells({room: 2});
+      check(await reads(page, '[role=radiogroup]:last-child [aria-checked=true]', rooms[2]), 'ears: and it is lit');
+      tells({room: undefined});
+      await page.until(`![...document.querySelectorAll('.sheet [aria-checked=true] b')].some(b => b.textContent === ${JSON.stringify(rooms[2])})`);
+      check(!(await list()).includes(rooms[1]), 'ears: no room where the player says nothing of it');
       tells({film: true, at: -1});
       check(await reads(page, '.sheet .note', T['ears.film']), 'ears: over a film, it is the film that is heard');
       const bad = await page.run(LAYOUT);
@@ -3327,6 +3352,8 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
         for (const [width, height, name] of sizes) {
           await page.size(width, height, width < 700);
           // (the seats of the drawing of the speakers, which is behind, are no part of this)
+          // (and they take their place in the new size a moment later)
+          await page.until(`[...document.querySelectorAll('.hall .seat')].every(e => e.getBoundingClientRect().right <= innerWidth + 1)`);
           const bad = (await page.run(LAYOUT)).filter(b => !b.startsWith('spills: seat '));
           check(!bad.length, `earsfind: ${name}: nothing is out of its place: ${bad.join('; ')}`);
           await page.shot(join(pictures, `${width}-${name}.png`), {whole: true});
@@ -3377,6 +3404,17 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
       tells({at: -1, guide: {question: 0, of: 4, hears: 0, found: 'hades-1', had: 'hades-1', none: false}});
       check(await reads(page, '.sheet .lead', text('ears.find.end', {name: text('ears.head', {n: 1})})) && await cards() === `${text('ears.head', {n: 1})} ${T['ears.find.had']}`,
         `earsfind: there it was: ${await cards()}`);
+      // and then the room, in the same way
+      tells({at: 1.75, guide: {question: 0, of: 4, hears: 0, rooms: true, had: 0}});
+      check(await reads(page, '.sheet .lead', T['ears.find.room']), 'earsfind: the last question is the room');
+      check(await cards() === [`${T['ears.room.off']} ${T['ears.find.had']}`, T['ears.room.soft'], T['ears.room.wide']].join('|') && await lit() === 'true,false,false',
+        `earsfind: three of them, from the one of now: ${await cards()}, ${await lit()}`);
+      await at([390, 844, 'ears-rooms'], [320, 568, 'ears-rooms'], [1280, 800, 'ears-rooms']);
+      await does(far, 'earsfind: a room is heard', [['earsdo', 'hear', '2']], () => press(page, '.duel button:last-child'));
+      tells({guide: {...is.guide, hears: 2}});
+      check(await reads(page, '.duel [aria-checked=true]', T['ears.room.wide']) && await page.run(`new Set([...document.querySelectorAll('.duel button')].map(b => b.offsetTop)).size`) === 1,
+        'earsfind: it is lit, and the three are in a row');
+      await does(far, 'earsfind: and stays', [['earsdo', 'say', '2']], () => press(page, 'ears.find.best'));
       await does(far, 'earsfind: closing it leaves it', [['earsdo', 'stop', '']], () => page.key('Escape'));
       tells({guide: undefined});
       return [page];
@@ -5374,6 +5412,11 @@ export function sections({CODES, LAYOUT, longer, tree, pictures, check, same, en
     'earsfind-same-twice': ['earsfind', 'ears.js', `same ? [had] : [[`, `[[`, /there it was/],
     'earsfind-made-up': ['earsfind', 'ears.js', `!g.none && t('ears.find.found')`, `t('ears.find.found')`, /nothing comes from the answers/],
     'earsfind-goes-on': ['earsfind', 'ears.js', `state.ears?.at >= 0 || state.ears?.guide`, `state.ears?.at >= 0`, /closing it leaves it/],
+    'ears-room-of-nobody': ['ears', 'ears.js', `() => e.room !== undefined && [`, `() => [`, /no room where the player says nothing/],
+    'ears-room-not-lit': ['ears', 'ears.js', `on: e.room === i,`, `on: !i,`, /and it is lit/],
+    'earsfind-rooms-as-heads': ['earsfind', 'ears.js', `g.rooms ? ROOMS.map(`, `false ? ROOMS.map(`, /three of them/],
+    'earsfind-rooms-in-two-rows': ['earsfind', 'ears.js', `'duel three'`, `'duel'`, /the three are in a row/],
+    'earsfind-room-not-asked': ['earsfind', 'ears.js', `g.rooms ? t('ears.find.room') : `, '', /the last question is the room/],
     'ears-flat-unsaid': ['ears', 'ears.js', `!h.up && t('ears.flat')`, `''`, /with what it lacks/],
     'measure-never-drawn': ['measure', 'measure.js', `told = came;\n          paint();`, `told = came;`, /its curves, and its bass/],
     'measure-none-is-zero': ['measure', 'measure.js', `if (v !== null)`, `if (i < (curve?.length ?? 0))`, /end where it was not heard/],

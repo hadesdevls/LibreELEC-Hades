@@ -6,6 +6,7 @@
 # (<out>/o: the objects and their logs), with the stubs beside this file and the logging stub of audio/stubs
 #   jobmanager, jobmanager-tsan      Kodi's own xbmc/utils/test/TestJobManager.cpp, with googletest
 #   largetexture, largetexture-tsan  largetexture_test.cpp: xbmc/GUILargeTextureManager.cpp over the job manager
+#   cleaner, cleaner-tsan            cleaner_test.cpp: the cleaning of xbmc/TextureCache.cpp (cleaner_gen.py) over it
 # The job manager and the threads of the tree (CThread, CEvent, the recursive mutex) are built as they are, with the
 # address and undefined, or the thread sanitizer. Needs GT (googletest, its sources), GTO (its objects, gtest() of
 # run-kodi-host.sh) and FMT (fmt's headers).
@@ -72,5 +73,16 @@ case $t in
       { echo "error: largetexture_test.cpp"; cat "$D/o/test.log"; exit 1; }
     # shellcheck disable=SC2086
     g++ $san -pthread $objs "$D/o/glt.o" "$D/o/test.o" -o "$D/t" ;;
+  cleaner|cleaner-tsan)
+    python3 -I "$J/cleaner_gen.py" "$K" "$D/cleaner.inc" || exit 1
+    for s in jobs/JobQueue.cpp threads/Timer.cpp; do
+      "${cc[@]}" g++ $CF $debug -w $I -c "$X/$s" -o "$D/o/$(basename "$s" .cpp).o" > "$D/o/$(basename "$s" .cpp).log" 2>&1 ||
+        { echo "error: $s"; cat "$D/o/$(basename "$s" .cpp).log"; exit 1; }
+    done
+    "${cc[@]}" g++ $CF $debug -Wall -Wextra -Wshadow -Werror -I"$D" -I"$STB" -I"$AUDIOSTUBS" -isystem "$X" -isystem "$X/platform/linux" \
+      -isystem "$X/platform/posix" -isystem "$FMT" -c "$J/cleaner_test.cpp" -o "$D/o/test.o" > "$D/o/test.log" 2>&1 ||
+      { echo "error: cleaner_test.cpp"; cat "$D/o/test.log"; exit 1; }
+    # shellcheck disable=SC2086
+    g++ $san -pthread $objs "$D/o/JobQueue.o" "$D/o/Timer.o" "$D/o/test.o" -o "$D/t" ;;
   *) echo "error: no test $t"; exit 1 ;;
 esac

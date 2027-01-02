@@ -53,6 +53,10 @@ struct Window
   CGuiRest rest;
   bool other{false}; //!< something else of the output waits, or a video has it
   int drawn{0};
+  bool composed{false}; //!< the interface is drawn into a buffer of its own, and goes from there into the window's
+  bool told{false}; //!< GuiPassDraws() in this frame: without it, what the buffer of its own has does not go out
+  bool emptied{false};
+  CRect part; //!< only what is in it is drawn (the room of the speakers)
 
   void Start(int count)
   {
@@ -65,10 +69,18 @@ struct Window
   }
   int GetBufferAge() const { return !ages ? 2 : sent[back] ? frame + 1 - sent[back] : 0; }
   bool GuiRests() const { return rest.Rests() && !other; }
+  CRect GetGuiPart() const { return part; }
+  void SetDirtyRegions(const CDirtyRegionList&) {}
+  bool GuiPassDraws()
+  {
+    told = true;
+    emptied = composed && part.IsEmpty();
+    return emptied;
+  }
 };
 static Window* g_window;
 
-// --- the head of CGUIWindowManager::Render(), as it is in the source
+// --- CGUIWindowManager::Render(), as it is in the source, but for what the windows draw
 struct Settings
 {
   int m_guiAlgorithmDirtyRegions{DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE};
@@ -78,6 +90,11 @@ struct Settings
 static Settings g_settings;
 static RenderStereoView g_view = RenderStereoView::OFF;
 constexpr int MAX_BUFFER_AGE = 10;
+CRect g_lastVideo; //!< the place where the menus showed the last video: it has no size until they have shown one
+int TheAlgorithm()
+{
+  return g_settings.m_guiAlgorithmDirtyRegions;
+}
 
 struct Manager
 {
@@ -91,30 +108,23 @@ struct Manager
     for (int eye = 0; eye < 2; eye++)
       for (int n = from; n < to; n++)
         if (g_view == RenderStereoView::OFF || (g_view == RenderStereoView::RIGHT) == (eye == 1))
-          buffer[eye][n] = now()[eye][n];
+          buffer[eye][n] = now()[eye][n], g_window->drawn += eye == 0;
+  }
+
+  int m_from{0}, m_to{PLACES};
+  void SetScissors(const CRect& r) { m_from = static_cast<int>(r.x1), m_to = static_cast<int>(r.x2); }
+  void ResetScissors() { m_from = 0, m_to = PLACES; }
+  void RenderPass()
+  {
+    Check(!g_window->emptied || (m_from == 0 && m_to == PLACES), "all of the interface is drawn into a buffer that was emptied");
+    Draw(g_window->queue[g_window->back], m_from, m_to);
   }
 
   bool Render()
   {
 #include "render.inc"
-    const CDirtyRegionList regions = m_tracker.GetDirtyRegions(bufferAge + 1);
-    auto& buffer = g_window->queue[g_window->back];
-    bool rendered = false;
-    const bool all = bufferAge == 0 || bufferAge > MAX_BUFFER_AGE ||
-                     g_settings.m_guiAlgorithmDirtyRegions == DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS;
-    if (all || (g_settings.m_guiAlgorithmDirtyRegions == DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE && !regions.empty()))
-    {
-      Draw(buffer, 0, PLACES);
-      rendered = true;
-    }
-    else
-      for (const auto& r : regions)
-      {
-        Draw(buffer, static_cast<int>(r.x1), static_cast<int>(r.x2));
-        rendered = true;
-      }
-    m_presentedFrame |= rendered;
-    return rendered;
+    m_presentedFrame |= hasRendered;
+    return hasRendered;
   }
 };
 
@@ -147,15 +157,21 @@ struct Play
     for (; count; count--)
     {
       bool rendered = false;
+      window.told = window.emptied = false;
       for (const auto view : stereo ? std::vector{RenderStereoView::LEFT, RenderStereoView::RIGHT}
                                     : std::vector{RenderStereoView::OFF})
       {
         g_view = view;
         rendered |= manager.Render();
       }
+      if (rendered != window.told)
+        Check(false, rendered ? "what is drawn is told to who sends it" : "nothing is told where nothing is drawn");
       if (!rendered)
         continue;
       ++sent;
+      // (a frame that goes out without what was drawn for it: the buffer has what it had)
+      if (window.composed && !window.told)
+        window.queue[window.back][0].fill(-2), window.queue[window.back][1].fill(-2);
       window.rest.Frame(plain, taken);
       if (taken)
       {
@@ -171,6 +187,8 @@ struct Play
 
 static void Regions()
 {
+  for (const bool composed : {false, true})
+  for (const bool video : {false, true}) // (the menus have shown one)
   for (const int algorithm : {DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE, DIRTYREGION_SOLVER_COST_REDUCTION})
     for (const bool ages : {true, false})
       for (int buffers = 1; buffers <= 5; buffers++)
@@ -179,12 +197,16 @@ static void Regions()
           if (!ages && (buffers > 3 || algorithm != DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE))
             continue; // (a driver that does not tell: as Kodi has it, two and one more)
           g_settings.m_guiAlgorithmDirtyRegions = algorithm;
-          const std::string name = std::string(algorithm == DIRTYREGION_SOLVER_COST_REDUCTION ? "parts, " : "all, ") +
+          g_lastVideo = video ? CRect(1, 0, 3, 1) : CRect();
+          const std::string name = std::string(composed ? "HDR, " : "") + (video ? "after a video, " : "") +
+                                   (algorithm == DIRTYREGION_SOLVER_COST_REDUCTION ? "parts, " : "all, ") +
                                    std::to_string(buffers) + " buffers" + (ages ? "" : " of a fixed age") + (stereo ? ", 3D" : "");
           Play p(buffers);
           p.window.ages = ages;
+          p.window.composed = composed;
           p.stereo = stereo;
           p.Frames(5);
+          Check(p.Shown(), name + ": the first frames are on the screen");
           // the first changes come while it is not known yet that nothing else goes on: drawn as before
           for (int n = 0; n < 12; n++)
           {
@@ -203,6 +225,11 @@ static void Regions()
           }
           Check(one, name + ": each change, one frame");
           Check(right, name + ": ... and the display has all of the changes, in whichever buffer they were drawn");
+          p.window.drawn = 0;
+          p.Change(3, 4);
+          p.Frames(1);
+          Check(algorithm == DIRTYREGION_SOLVER_COST_REDUCTION && !composed ? p.window.drawn < PLACES : p.window.drawn >= PLACES,
+                name + ": a change of one part draws that part, or all where that was asked for or its buffer was emptied");
           // things that move
           right = true;
           for (int n = 0; n < 60; n++)
@@ -226,6 +253,7 @@ static void Regions()
           p.window.other = true;
           p.Change(5, 6);
           Check(p.Frames(60) > (ages ? buffers : 1) && p.Shown(), name + ": with a video on the output, as before");
+          Check(p.Frames(60) == 0, name + ": ... and nothing once each buffer has it");
           p.window.other = false;
           p.Change(6, 7);
           Check(p.Frames(60) == 1 && p.Shown(), name + ": ... and one again after it");
@@ -247,6 +275,18 @@ static void Regions()
   }
   p.manager.m_tracker.MarkDirtyRegion(CDirtyRegion(3, 3, 3, 3));
   Check(p.Frames(20) == 0, "an empty region draws nothing");
+  // one part of it, in the buffer of its own
+  p.window.composed = true;
+  p.window.part = CRect(2, 0, 4, 1);
+  p.Change(2, 4);
+  Check(p.Frames(1) == 1 && p.window.told && !p.window.emptied, "one part that moves: it is told, and nothing is emptied");
+  p.window.other = true;
+  p.Frames(20);
+  Check(p.Frames(1) == 1 && p.window.told && !p.window.emptied, "... and so is one with no region of its own");
+  p.window.other = false;
+  p.window.part = CRect();
+  p.window.composed = false;
+  p.Frames(20);
   // the two ways of the advanced settings that draw always
   g_settings.m_guiAlgorithmDirtyRegions = DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS;
   Check(p.Frames(20) == 20, "\"always\" in advancedsettings.xml still draws every frame");
@@ -372,10 +412,9 @@ struct Output
   {
     void EndRender() {}
   } m_guiFbo;
-  struct
-  {
-    bool HoldsOutput() const { return false; }
-  } m_outputHandover;
+  bool BridgeDraws() const { return false; }
+  bool m_tunnelWindow{false};
+  void DVGpuTimerMark(bool) {}
   struct
   {
     void FoundNothing(bool) {}

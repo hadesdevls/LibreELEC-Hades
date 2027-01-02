@@ -42,10 +42,12 @@ check('the action has its name', '{"switchdisplay", ACTION_SWITCH_DISPLAY},' in
 ids = re.findall(r'^constexpr const int (\w+) = (\d+);', read('xbmc/input/actions/ActionIDs.h'), re.M)
 own = dict(ids).get('ACTION_SWITCH_DISPLAY')
 check('... and a number of its own', own and [n for _, n in ids].count(own) == 1)
-check('the application does it, whatever window is open', re.search(
-    r'if \(action\.GetID\(\) == ACTION_SWITCH_DISPLAY\)\s*\{\s*'
-    r'CServiceBroker::GetWinSystem\(\)->SwitchDisplay\(\);\s*return true;',
-    body(read('xbmc/application/Application.cpp'), 'bool CApplication::OnAction(const CAction &action)')))
+does = body(read('xbmc/application/Application.cpp'), 'bool CApplication::OnAction(const CAction &action)')
+found = re.search(r'if \(action\.GetID\(\) == ACTION_SWITCH_DISPLAY\)\s*\{\s*'
+                  r'CServiceBroker::GetWinSystem\(\)->SwitchDisplay\(\);\s*return true;', does)
+check('the application does it, whatever window is open', found)
+check('... and before the windows, one of which is the power menu that is still closing',
+      found and found.start() < does.find('if (CServiceBroker::GetGUI()->GetWindowManager().OnAction(action))'))
 gles = read(G + 'WinSystemGbmGLESContext.cpp')
 present = body(gles, 'void CWinSystemGbmGLESContext::PresentRender(')
 check('its steps go on with each frame', '\n  TickDisplaySwitch();' in present)

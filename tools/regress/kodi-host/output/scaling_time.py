@@ -22,6 +22,10 @@ def emit(s): print(s.replace("std::chrono::steady_clock::now()", "t"))
 emit(r'''
 #include "xbmc/windowing/gbm/GPUClockRaise.h"
 #include "xbmc/windowing/gbm/GpuDisjoint.h"
+#include "xbmc/windowing/gbm/DVConvertStep.h"
+#include "xbmc/windowing/gbm/DVHalvingChoice.h"
+#include "xbmc/windowing/gbm/DVPathChoice.h"
+#include "xbmc/utils/Stereo3DVideo.h"
 #include "xbmc/cores/VideoPlayer/VideoRenderers/DVConversionWay.h"
 #include "xbmc/cores/VideoPlayer/VideoRenderers/PictureExtras.h"
 #include "xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
@@ -41,7 +45,9 @@ constexpr int DVBRIDGE_UPSCALE_OFF=0, DVBRIDGE_HDR10_TARGET_HDR10=1;
 struct VideoPicture { int iWidth=1920, iHeight=1080, color_transfer=1; };
 struct CLog { template<typename... T> static void Log(T&&...) {} };
 struct StringUtils { template<typename... T> static std::string Format(T&&...) {return {};} };
+enum dvbridge_halving {DVBRIDGE_HALVING_NONE,DVBRIDGE_HALVING_APART,DVBRIDGE_HALVING_IN_READER};
 const char* dvbridge_upscale_name(int m){return m?"selected":nullptr;}
+namespace DVBRIDGE { unsigned VideoNumber(){return 1;} }
 struct CSpecialProtocol { static std::string TranslatePath(const char*){return {};} };
 struct CKeptGLState { CKeptGLState(){} };
 struct Driver {
@@ -97,11 +103,41 @@ struct Window {
   }
   void BridgeUpscaler(){}
   // the form of the picture is told to the bridge between the two (3.0: conversion_way_test.cpp, atonce_test.c)
-  struct Bridge {void SetConversionTarget(int,bool,int,bool){}} m_bridge,*m_dvConvertBridge=&m_bridge;
-  int layer=0,view=0,shiftX=0,shiftY=0;
+  struct Bridge {bool fresh=true;void SetLinkLevels(float){} void SetConversionTarget(int,bool,int,bool){} bool ConversionDrawnNow()const{return fresh;}
+    bool halved=false,asRead=false; void SetHalving(bool on){asRead=on;}
+    dvbridge_halving Halving()const{return !halved?DVBRIDGE_HALVING_NONE:asRead?DVBRIDGE_HALVING_IN_READER:DVBRIDGE_HALVING_APART;}}
+    m_bridge,*m_dvConvertBridge=&m_bridge;
+  struct Layer {unsigned width=3840,height=2160,video=7;} layer;
+  int view=0,shiftX=0,shiftY=0;
+  // (3.1.1) the levels of the picture's own fidelity: the image's own rule (CDVConvertStep), with the GPU times of this clock
+  struct dvbridge_plain {int step=0;} plain;
+  CDVConvertStep m_convStep; CDVFrameLoad m_convLoad; CDVConvertStep::Frame m_convStepDrawn;
+  CDVHalvingChoice m_halving; CDVHalvingChoice::Pick m_halvingPick;
+  KODI::UTILS::STEREO3D::Role m_stereoRole=KODI::UTILS::STEREO3D::Role::NONE;
+  struct {bool retried=false;bool Retried(unsigned)const{return retried;}} m_stereoUpload;
+  bool m_convUpscaled=false,m_convDrawnNow=false,timers=true;
+  int m_stereoLevel=0,lowest=0,convOpen=0; unsigned m_plainStepVideo=0,ladder=0x7,convMarks=0;
+  double took=0; int64_t flip=0;
+  int GpuTimestampBits()const{return timers?64:0;}
+  void ConvTimerCollect(){}
+  int ConvStepLevel(uint64_t format,unsigned l,bool own){return m_convStep.Level(format,l,nullptr,own);}
+  void ConvTimerMark(bool begin,const CDVConvertStep::Frame& frame,bool own){
+    if(!own||convOpen!=(begin?0:1))std::abort();
+    convOpen=begin;++convMarks;
+    if(!begin&&frame.valid){
+      m_halving.Timed(m_halvingPick,took,period);
+      m_convStep.Timed(frame,took,period,false,m_halvingPick.Comparing());
+    }
+  }
+  // (the picture of draw() on the screen: late where it took longer than four fifths of its refresh, one in eight)
+  void Shown(){
+    lowest=std::max(lowest,m_stereoLevel);m_convStep.Committed(m_convStepDrawn);
+    flip+=static_cast<int64_t>((took>0.8*period&&convMarks%16==0?2:1)*period*1e6);m_convStep.Flipped(flip,period);
+  }
   bool UseLimitedColor(){return false;}
   int GetOutputCodeBits(){return 10;}
-  bool ConversionOfWindow(int,int,int,int){return true;}
+  float LinkLevels(){return 0;}
+  bool ConversionOfWindow(const Layer&,int,int,int){return true;}
   // what the pictures have besides (KODI::PICTURE_EXTRAS::CMeter, the image's own): sharpened where it is asked for and was
   // not taken back
   KODI::PICTURE_EXTRAS::CMeter m_bridgeExtras;
@@ -157,6 +193,8 @@ struct Window {
 ''')
 emit(between(h,"  struct Hdr10AdaptStats\n","  void Hdr10AdaptTimerMark("))
 emit("Hdr10AdaptStats m_upscaleStats{};")
+emit(method(f,"HalvingAsk"))
+emit(method(f,"HalvingDrew"))
 emit(method(f,"TakeUpscaler"))
 emit(method(f,'BridgeExtrasNew'))
 emit(method(f,'Hdr10AdaptStatsLog'))
@@ -175,7 +213,8 @@ plain=method(f,'RenderPlainMapping')
 emit("void draw(double ms,bool adaptedPicture, bool prepared=true, bool copied=true){")
 emit("const bool mapped=prepared; m_dvConvertMapping.enabled=adaptedPicture; const unsigned serial=0; const bool extras=Sharpened();")
 emit(between(plain,'  const bool adapted =','  // Hades: the 3D LUT'))
-emit("tick+=static_cast<GLuint64>(ms*1e6+0.5);")
+emit("tick+=static_cast<GLuint64>(ms*1e6+0.5);took=ms;(void)drawn;")
+emit("const dvbridge_halving halving=m_dvConvertBridge->Halving();")
 final=plain[plain.index(';',plain.index('  const bool copied ='))+1:plain.index("  // Hades: the upscaler's shaders failed")]
 assert 'Hdr10AdaptTimerMark(false);' in final and 'UpscaleStatsLog(false' in final and 'Hdr10AdaptStatsLog(false' in final
 
@@ -413,6 +452,48 @@ int main(){
     check(ok&&!d.reused(8),"on redraws same paused picture");
     d.m_convertSerial=9;d.fail=true;ok=d.SetUpscaler(2,why);
     check(!ok&&!d.reused(9),"failed shader change discards previous result");
+  }
+  // (3.1.1) the fidelity of an HDR10 or HLG picture, lowered where it does not keep up, after what it has besides: a
+  // picture at 60 Hz, 14.5 ms of 16.7; the upscaler or the sharpening, 8 ms more; and its levels 1 and 2
+  {
+    auto film=[](Window& w,int n,double scale=1){
+      const double cost[]={14.5,13.7,6.4};
+      bool first=true;
+      for(int i=0;i<n;++i){
+        const bool scaler=w.m_upscaleMethod!=0;
+        const bool sharp=w.sharpen&&!w.m_bridgeExtras.Out(KODI::PICTURE_EXTRAS::Extra::SHARPNESS);
+        w.advance();w.draw(scale*(cost[std::min(w.m_stereoLevel,2)]+(scaler||sharp?8:0)),false);w.Shown();
+        first=first&&!((scaler||sharp)&&w.m_stereoLevel);
+        w.t+=16667us;
+      }
+      return first;
+    };
+    auto automatic=[](Window& w,bool on=true){w.period=1000.0/60;w.m_convStep.Configure(-1,on);w.m_convStep.Restart();};
+    Window slow;automatic(slow);film(slow,1800);
+    check(slow.m_stereoLevel==2&&!slow.convOpen,"a picture of HDR10 that does not keep up is drawn at its level 2");
+    Window fast;automatic(fast);film(fast,1800,0.3);
+    check(fast.lowest==0&&fast.convMarks==3600,"... one that keeps up is timed, and stays at level 0");
+    Window scaler;automatic(scaler);scaler.select(3);const bool order=film(scaler,2400);
+    check(order&&scaler.warnings==1&&scaler.m_stereoLevel==2,"the upscaler goes before its fidelity");
+    Window sharp;automatic(sharp);sharp.sharpen=true;const bool sharpFirst=film(sharp,2400);
+    check(sharpFirst&&sharp.taken==1&&sharp.m_stereoLevel==2,"... and so does the sharpening");
+    Window as;automatic(as);as.ladder=1;film(as,1800);
+    check(!as.lowest&&!as.convMarks,"a picture without levels is not timed for them");
+    Window again;automatic(again);again.m_bridge.fresh=false;film(again,1800);
+    check(!again.lowest,"a picture shown again says nothing of what one takes");
+    Window eye;automatic(eye);eye.m_stereoUpload.retried=true;film(eye,1800);
+    check(!eye.lowest,"... nor one whose eyes went to the GPU twice");
+    Window never;automatic(never,false);film(never,1800);
+    check(!never.lowest,"never lowered where the setting says so");
+    // shown at half its size: 14.5 ms through a texture of its own size, and 9 halved as it is read
+    auto half=[](Window& w,int n){
+      for(int i=0;i<n;++i){w.advance();w.draw(w.m_bridge.asRead?9:14.5,false);w.Shown();w.t+=16667us;}
+    };
+    Window read;automatic(read);read.m_bridge.halved=true;half(read,1800);
+    check(read.m_bridge.asRead&&!read.lowest,"a picture halved as it is read where that is the faster, before its fidelity");
+    Window other;automatic(other);other.m_bridge.halved=true;other.select(3);half(other,20);
+    check(!other.m_bridge.asRead&&!other.m_halving.Next(other.m_halvingPick.format,0,true).Comparing(),
+          "... and not asked while the upscaler draws it");
   }
   std::cout<<"checks="<<total<<" failures="<<failures<<"\n";
   return failures!=0;

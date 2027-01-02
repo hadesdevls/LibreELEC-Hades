@@ -436,6 +436,34 @@ void TestHeard()
   Check(from(-20, -90)[0] < -0.4f && from(-90, -20)[0] > 0.4f && std::abs(from(-20, -20)[0]) < 1e-3f && from(-20, -20)[1] > 0.5f,
         "it comes from where it is loud");
 
+  // the objects of a track (the walls of its room are 0 and 1): one that is where a speaker is, in its place
+  const std::array<std::tuple<const char*, float, float, float>, 15> AT{
+      {{"FL", 0, 0, 0}, {"FR", 1, 0, 0}, {"FC", 0.5f, 0, 0}, {"WL", 0, 0.16129f, 0}, {"WR", 1, 0.16129f, 0}, {"SL", 0, 0.5f, 0}, {"SR", 1, 0.5f, 0},
+       {"BL", 0, 1, 0}, {"BR", 1, 1, 0}, {"TFL", 0, 0, 1}, {"TFR", 1, 0, 1}, {"TSL", 0, 0.5f, 1}, {"TSR", 1, 0.5f, 1}, {"TBL", 0, 1, 1}, {"TBR", 1, 1, 1}}};
+  for (const auto& [speaker, x, y, z] : AT)
+  {
+    const Vec3 at = Stand(*SpotOf(PlaceOf(speaker)->speaker, NINE_ONE_SIX)).at, is = WhereOf(x, y, z);
+    // (the three of the front stand lower than the ears, where the sound of a track is)
+    Check(std::hypot(at[0] - is[0], at[1] - is[1]) < 0.01f && std::abs((speaker[0] == 'F' ? 0.46f : at[2]) - is[2]) < 0.01f,
+          "an object where the speaker " + std::string(speaker) + " is: " + std::to_string(is[0]) + " " + std::to_string(is[1]) +
+              " " + std::to_string(is[2]) + ", and it is at " + std::to_string(at[0]) + " " + std::to_string(at[1]) + " " + std::to_string(at[2]));
+  }
+  float step = 0;
+  bool inside = true;
+  for (int i = 0; i <= 62; ++i)
+    for (int j = 0; j <= 62; ++j)
+      for (int k = -15; k <= 15; ++k)
+      {
+        const float x = static_cast<float>(i) / 62, y = static_cast<float>(j) / 62, z = static_cast<float>(k) / 15;
+        const Vec3 at = WhereOf(x, y, z);
+        inside = inside && std::abs(at[0]) < HALF[0] && std::abs(at[1]) < HALF[1] && at[2] > 0.04f && at[2] < TALL;
+        for (const Vec3& next : {WhereOf(x + 1.0f / 62, y, z), WhereOf(x, y + 1.0f / 62, z)})
+          step = std::max(step, std::hypot(at[0] - next[0], at[1] - next[1], at[2] - next[2]));
+      }
+  Check(inside, "an object is never through a wall of the room");
+  Check(step < 0.06f, "... nor does it jump: " + std::to_string(step));
+  Check(WhereOf(0.5f, 0.5f, -1)[2] < 0.1f && WhereOf(0.5f, 0.5f, 0)[2] > 0.4f, "what is under the ears is near the floor");
+
   std::vector<uint8_t> film(30 * 6 * 3);
   for (size_t i = 0; i < film.size(); i += 3)
     film[i + ((i / 3) % 30 < 10 ? 0 : (i / 3) % 30 < 20 ? 1 : 2)] = 255;

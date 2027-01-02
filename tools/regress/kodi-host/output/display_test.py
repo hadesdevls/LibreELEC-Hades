@@ -49,6 +49,8 @@ MUTATIONS = [
      "*(direct ? &r->direct_info : &r->picture_info[into])", "r->picture_info[into]", "p->upscaler==5"),
     ("drawn at once and still a view", "processing_cache", "cache_write.inc",
      "r->direct_drawn = direct != NULL;", "r->direct_drawn = direct || r->direct_drawn;", "p==&r.picture_info[1]"),
+    ("window over the tunnel", "processing", "processing_method.inc",
+     "m_outputHandover.HeldHdr10Tunnel() && !m_tunnelWindow;", "m_outputHandover.HeldHdr10Tunnel();", "expected 64568 / 64576"),
     ("unused scaler", "processing", "processing_method.inc",
      "if (!small)", "if (true)", "expected 64569 /"),
     ("absent reader", "processing", "picture_call.inc",

@@ -515,7 +515,7 @@ ASIDES = (
     ('int CWinSystemGbmGLESContext::RenderPlainMapping(',
      r'  if \(HADES_SCOPES::IsActive\(\) && mapped && layer\.stereo == 0 &&\n'
      r'      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE\)\n'
-     r'    ScopesAside\(\*m_dvConvertBridge, layer, nullptr, nullptr, &plain, view, m_dvConvertMapping,\n'
+     r'    ScopesAside\(\*m_dvConvertBridge, layer, nullptr, nullptr, &drawn, view, m_dvConvertMapping,\n'
      r'                m_dvConvertWithout, false, true\);\n'),
 )
 for fn, rx in ASIDES:
@@ -826,6 +826,10 @@ need('const bool first = s.back == 1;' in SVC and 'if (!forSize && !first) s.cad
 need(0 < SVC.find('if (who & AWAY) s.engine->WantSmall();') < SVC.find('tick.ready = s.engine->Ready();'),
      'the small picture has its program before a pass is made for somebody afar')
 need('constexpr unsigned AWAY = AFAR | ROOM | SCENE;' in SERVICE, '... a phone, the room of the speakers and a scene')
+need('both ? ChangedOnTheWay(m_sound.headphones) : ""' in SOUND and
+     'if (std::string said = Said("hades.audio.changed"); !said.empty() || !headphones) return said;' in ' '.join(SOUND.split()) and
+     'AE::EARS::RoomOf(engine ? engine->BinauralRoom() : 0)' in SOUND,
+     'the room of the headphones is said without the playback information, which writes the other changes only while it is open')
 
 print('SCOPES-SRC ' + ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))
 sys.exit(1 if fails else 0)

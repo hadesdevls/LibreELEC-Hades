@@ -22,6 +22,12 @@ struct Stats : CEngineStats
   double Own() const { return m_sinkOwnPending; }
   double Primes() const { return m_sinkPrimes; }
   auto Started() const { return m_sinkStartedAt; }
+  // whether the figures of an output that nobody has opened yet are none
+  bool Blank() const
+  {
+    return m_sinkCacheTotal == 0.0f && m_sinkLatency == 0.0f && m_bufferedSamples == 0 &&
+           m_sinkSampleRate == 0;
+  }
 };
 
 // An early failure and a real short write are deliberately different cases. In the former, even
@@ -521,5 +527,17 @@ TEST_F(BeforeSample, CompensationPause)
   // (it went out whole on the new device, and counts)
   ASSERT_NO_FATAL_FAILURE(FillHeld(1));
   Done(1);
+}
+
+// The figures of the output start at none, and not at what the memory held before them: the tests above passed or
+// failed by it, in the order that they ran in.
+TEST_F(BeforeSample, CountsStartAtZero)
+{
+  std::vector<std::max_align_t> memory(sizeof(Stats) / sizeof(std::max_align_t) + 1);
+  std::memset(memory.data(), 0x3E, memory.size() * sizeof(std::max_align_t));
+  void* volatile place = memory.data();
+  auto* stats = new (place) Stats;
+  EXPECT_TRUE(stats->Blank());
+  stats->~Stats();
 }
 } // namespace

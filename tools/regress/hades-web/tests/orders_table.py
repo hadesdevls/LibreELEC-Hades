@@ -38,6 +38,7 @@ ORDERS = {
     'SUBTITLE_SEARCH': (100, REMOTE, 'NONE', 'NOTHING', 'one at a time'), 'SUBTITLE_TAKE': (101, REMOTE, 'NUMBER', 'NOTHING', 'one of those found'),
     'SUBTITLE_ADD': (102, PICTURE, 'NAMED', 'NOTHING', 'a file of 2 MB'), 'SLEEP': (103, REMOTE, 'NUMBER', 'NOTHING', ''),
     'REST': (104, REMOTE, 'NUMBER', 'NOTHING', ''), 'RESTART': (105, ADMINISTER, 'NUMBER', 'NOTHING', ''),
+    'DARK': (106, REMOTE, 'NUMBER', 'NOTHING', ''),
     # what there is to watch: only by the numbers of what was told
     'ROWS': (112, GUEST, 'NONE', 'NOTHING', 'nothing while the videos are locked'), 'ART': (113, GUEST, 'NUMBER', 'NOTHING', 'the same'),
     'CARD': (114, GUEST, 'NUMBER', 'NOTHING', 'the same'), 'CARD_ART': (123, GUEST, 'NUMBER', 'NOTHING', 'the same'),

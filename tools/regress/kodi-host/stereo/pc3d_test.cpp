@@ -151,6 +151,13 @@ void Atmos()
         AudioBadge("eac3_ddp_atmos", "", 6, true));
   check(AudioBadge("truehd_atmos", "7.1.2", 8, true) == "TrueHD 7.1, no Atmos", "TrueHD Atmos decoded here",
         AudioBadge("truehd_atmos", "7.1.2", 8, true));
+  // (3.1.1) ... and its objects, which headphones play from where they are
+  check(AudioBadge("truehd_atmos", "7.1.2", 8, true, "", {}, false, true) == "TrueHD 7.1 + objects" &&
+            AudioBadge("eac3_ddp_atmos", "", 6, true, "", {}, false, true) == "DD+ 5.1 + objects",
+        "Atmos decoded here, with its objects", AudioBadge("truehd_atmos", "7.1.2", 8, true, "", {}, false, true));
+  check(AudioBadge("dtshd_ma_x", "", 8, true, "", {}, false, true) == "DTS-HD MA 7.1, no DTS:X" &&
+            AudioBadge("truehd", "", 8, true, "", {}, false, true) == "Dolby TrueHD 7.1",
+        "no other track says so");
   check(AudioBadge("eac3", "", 6) == "Dolby Digital+ 5.1" && AudioBadge("eac3", "", 6, true) == "Dolby Digital+ 5.1" &&
             AudioBadge("dtshd_ma", "", 8) == "DTS-HD MA 7.1",
         "no Atmos: as before, passed through or decoded");
@@ -162,7 +169,8 @@ void Atmos()
                      "      return AudioBadge(audio.codecName,\n"
                      "                        sound.presentation.objects ? sound.presentation.bedName : \"\",\n"
                      "                        audio.channels, info[\"hades.audio.path\"] == \"pcm\",\n"
-                     "                        LayoutSaid(audio.channels, audio.channelLayout), words);\n"
+                     "                        LayoutSaid(audio.channels, audio.channelLayout), words,\n"
+                     "                        sound.channels.find(\"TFL\") != std::string::npos, sound.presentation.heard);\n"
                      "    };\n"
                      "    if (sound.ready)\n"
                      "    {\n"

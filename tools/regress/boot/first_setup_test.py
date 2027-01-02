@@ -247,12 +247,16 @@ class Base:
     def setFocusId(self, n):
         pass
 
+    def getFocusId(self):
+        return 1500
+
     def close(self):
         calls.append(('end',))
 
 
 env = window.__dict__
-env.update({'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Base, ListItem=lambda label: Control(0)), 'xbmc': xbmc, 'json': json, 'oe': oe, 'log': sys.modules['log'], 'defaults': defaults,
+home = types.SimpleNamespace(clearProperty=lambda name: None)
+env.update({'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Base, ListItem=lambda label: Control(0), Window=lambda n: home), 'lang_refused': set(), 'xbmc': xbmc, 'json': json, 'oe': oe, 'log': sys.modules['log'], 'defaults': defaults,
             'xbmcDialog': None, 'lang_new': '', 'strModule': '', 'prevModule': ''})
 # (and the colours of its texts)
 exec(compile(ast.Module([n for n in tree.body if getattr(n, 'name', '') in ('wizard', 'in_colours') or
@@ -457,7 +461,7 @@ class Keyboard:
 
 
 env = {'dbus_connman': types.SimpleNamespace(Agent=BaseAgent), 'oe': oe, 'xbmc': types.SimpleNamespace(Keyboard=Keyboard),
-       'ui_tools': types.SimpleNamespace(notification=lambda t: calls.append(('note', t))), 'log': sys.modules['log']}
+       'ui_tools': types.SimpleNamespace(notification=lambda t, heading=None: calls.append(('note', t))), 'log': sys.modules['log']}
 exec(compile(ast.Module([n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Agent'], []), 'connman.py', 'exec'), env)
 fresh()
 agent = env['Agent']()
@@ -480,7 +484,7 @@ check(ask('/casa') == 'aborted', '5: a network answered as open that asks for a 
 agent.answer, calls[:] = None, []
 check(ask('/casa') == {'Passphrase': 'typed'}, '5: once it is over, as always')
 agent.report_error('/casa', 'invalid-key')
-check(('note', 'invalid-key') in calls, '5: ... and so is an error')
+check(('note', oe._(35254)) in calls, '5: ... and so is an error')
 
 # ---- 6. the wizard without answers, and its button Back
 fresh()

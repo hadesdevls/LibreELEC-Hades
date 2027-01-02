@@ -52,7 +52,8 @@ check(english.get(32996) == 'some rules not loaded' and
       all(w in english.get(32997, '') for w in ('could not load all the rules', 'rules of a home network',
                                                 'stricter filter', 'still filters', 'system log', 'starts the firewall again')),
       'en_gb: the name says some rules were not loaded; the help says what is used instead, the log, and how to start it again')
-bad = [lang for lang, e in sorted(langs.items()) if lang != 'en_gb' and not all(
+# (US English has only what it spells in another way)
+bad = [lang for lang, e in sorted(langs.items()) if lang not in ('en_gb', 'en_us') and not all(
     len(e.get(n, [])) == 1 and e[n][0][0] == english.get(n) and e[n][0][1] and '%' not in e[n][0][1] for n in IDS)]
 check(len(langs) >= 72 and not bad, f'{len(langs)} languages: both strings once, the English msgid, translated (not so: {bad[:8]})')
 for lang in ('es_es', 'es_ar', 'es_mx'):

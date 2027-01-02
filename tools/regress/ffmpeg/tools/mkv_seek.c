@@ -17,7 +17,13 @@
  * there; "traps", with the ID of a cluster in its pictures, and heads of clusters of other times that are not one;
  * "rare", a key frame a minute; "layers", two video tracks; "sound", no video; "short", two clusters; "cues", a file
  * that has them, where nothing is to be looked for; "lost", which cannot be read from its middle on.
- * Prints "FAIL: ..." lines, then "MKV-SEEK PASSED|FAILED: <n> checks, <n> failed".
+ *
+ * With MKV_KEYS (mkv_keys.c), films that only mark their first picture as a key frame instead (ffmpeg-9999-06), where the
+ * stream itself says which the others are: "unmarked", one of each codec, without cues or with those of the sound; "one",
+ * with no other key frame than that one; and two that do mark them, with cues or without, and have pictures that the
+ * stream calls a place to start at and the file does not: "marked", where what the file says goes on counting. (Without
+ * cues, where the first jump goes one of the others can be found before a second mark is; it is as good to start at, and
+ * nearer.)
  */
 #include <libavformat/avformat.h>
 #include <libavutil/bswap.h>
@@ -27,10 +33,42 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { CRC = 1, LIVE = 2, CUT = 4, TRAPS = 8, LAYERS = 16, SOUND = 32, CUES = 64, LOST = 128 };
+enum { CRC = 1, LIVE = 2, CUT = 4, TRAPS = 8, LAYERS = 16, SOUND = 32, CUES = 64, LOST = 128, UNMARKED = 256,
+	SOUND_CUES = 512, ONE = 1024, MORE = 2048 };
+/* how the first bytes of a picture that can be started at are, and of one that cannot, and what the head of the file
+ * says of its codec; in H.264 and HEVC the length of the last NAL unit is written over its first bytes */
+static const struct Codec {
+	const char *name, *id, *extra, *key, *other;
+	uint8_t extra_size, key_size, other_size, nal_size;
+} codecs[] = {
+	{ "ProRes", "V_PRORES", NULL, NULL, NULL, 0, 0, 0, 0 },
+	/* (an access unit delimiter before each) */
+	{ "H.264, IDR", "V_MPEG4/ISO/AVC", "\1\x64\0\x28\xFF\xE0\0", "\0\0\0\2\x09\x10" "\0\0\0\0\x65\x88",
+	  "\0\0\0\2\x09\x30" "\0\0\0\0\x41\x9A", 7, 12, 12, 4 },
+	{ "H.264, recovery points", "V_MPEG4/ISO/AVC", "\1\x64\0\x28\xFF\xE0\0",
+	  "\0\0\0\x0A\6\0\1\x80\1\1\x04\6\1\xC4" "\0\0\0\0\x41\x9A",
+	  "\0\0\0\x0A\6\0\1\x80\1\1\x04\5\1\xC4" "\0\0\0\0\x41\x9A", 7, 20, 20, 4 },
+	{ "H.264, lengths of 2 bytes", "V_MPEG4/ISO/AVC", "\1\x64\0\x28\xFD\xE0\0", "\0\0\x65\x88", "\0\0\x41\x9A", 7, 4, 4, 2 },
+	/* (a CRA picture after its parameter sets, and a picture of each of the other sublayers) */
+	{ "HEVC", "V_MPEGH/ISO/HEVC",
+	  "\1\2\x20\0\0\0\x90\0\0\0\0\0\x99\xF0\0\xFC\xFD\xFA\xFA\0\0\x0F\0",
+	  "\0\0\0\3\x40\1\x0C" "\0\0\0\0\x2A\1", "\0\0\0\3\x46\1\x50" "\0\0\0\0\x02\1", 23, 13, 13, 4 },
+	{ "MPEG-2", "V_MPEG2", NULL, "\0\0\1\xB3\x78\4\x38", "\0\0\1\0\0\x57", 0, 7, 6, 0 },
+	{ "VC-1", "V_MS/VFW/FOURCC",
+	  "\x28\0\0\0\x80\7\0\0\x38\4\0\0\1\0\x18\0WVC1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+	  "\0\0\1\x0E\x48\0\0\1\x0D\0", "\0\0\1\x0D\0", 40, 10, 5, 0 },
+	{ "MPEG-4", "V_MPEG4/ISO/ASP", NULL, "\0\0\1\xB6\x10\x60", "\0\0\1\xB6\x50\x60", 0, 6, 6, 0 },
+	{ "VP8", "V_VP8", NULL, "\x10\2\0\x9D", "\x11\2\0\x9D", 0, 4, 4, 0 },
+	{ "VP9", "V_VP9", NULL, "\x82\x49\x83", "\x86\0\x40", 0, 3, 3, 0 },
+	{ "VP9 of profile 2", "V_VP9", NULL, "\x92\x49\x83", "\x96\0\x40", 0, 3, 3, 0 },
+	{ "VP9 of profile 3", "V_VP9", NULL, "\xB1\x24\xC1", "\xB2\0\x40", 0, 3, 3, 0 },
+	/* (a temporal delimiter; a sequence header, or a metadata OBU; a frame) */
+	{ "AV1", "V_AV1", NULL, "\x12\0\x0A\3\0\0\0\x32\1\0", "\x12\0\x2A\3\0\0\0\x32\1\0", 0, 10, 10, 0 },
+};
+static const struct Codec *codec = codecs;
 
 static int checks, failed;
-static char scene[96];
+static char scene[192];
 static void check(int ok, const char *what, long long got, long long want)
 {
 	++checks;
@@ -125,7 +163,8 @@ static uint8_t noise[1 << 19];
 static int64_t keys[20000];
 static int nb_keys;
 
-static void picture(Bytes *o, int track, int at, int key, int length, int group, int trap)
+/* marked: what the file says of it; key: what the stream says */
+static void picture(Bytes *o, int track, int at, int marked, int key, int length, int group, int trap)
 {
 	static Bytes data, block;
 	const int from = any(0, (int)sizeof(noise) - 1 - length);
@@ -133,7 +172,14 @@ static void picture(Bytes *o, int track, int at, int key, int length, int group,
 	data.n = block.n = 0;
 	number(&data, 0x80 | track, 1);
 	number(&data, at, 2);
-	number(&data, key && !group ? 0x80 : 0, 1);
+	number(&data, marked && !group ? 0x80 : 0, 1);
+	if (track == 1 && codec->key) {
+		const int n = key ? codec->key_size : codec->other_size;
+
+		put(&data, key ? codec->key : codec->other, n);
+		for (int i = 0; i < codec->nal_size; i++)
+			data.b[data.n - 3 - i] = (uint64_t)(length + 2) >> 8 * i;
+	}
 	put(&data, noise + from, length / 2);
 	if (trap) {
 		static const uint8_t alone[12] = { 0x1F, 0x43, 0xB6, 0x75 };
@@ -152,7 +198,7 @@ static void picture(Bytes *o, int track, int at, int key, int length, int group,
 		return;
 	}
 	element(&block, 0xA1, data.b, data.n);
-	if (!key)
+	if (!marked)
 		element(&block, 0xFB, "\xD8", 1);
 	with(o, 0xA0, &block);
 }
@@ -165,8 +211,11 @@ static void track(Bytes *o, int number_, int video)
 	uint(&t, 0x73C5, number_);
 	uint(&t, 0x83, video ? 1 : 2);
 	if (video) {
-		element(&t, 0x86, "V_PRORES", 8);
-		element(&t, 0x63A2, "apch", 4);
+		element(&t, 0x86, codec->id, strlen(codec->id));
+		if (codec->extra)
+			element(&t, 0x63A2, codec->extra, codec->extra_size);
+		else if (!codec->key)
+			element(&t, 0x63A2, "apch", 4);
 		uint(&in, 0xB0, 1920);
 		uint(&in, 0xBA, 1080);
 		with(&t, 0xE0, &in);
@@ -237,12 +286,15 @@ static Bytes make(int kind, int seconds, int gop)
 	for (int t = 0; t < seconds * 1000; t += 100) {
 		static Bytes blocks;
 		const int key = !(kind & SOUND) && t / 100 >= next;
+		/* (MORE: the stream can be started at every third picture, and the file does not say so) */
+		const int marked = key && (!(kind & (UNMARKED | ONE)) || !t);
+		const int starts = (key && !(kind & ONE)) || !t || ((kind & MORE) && nb_keys > 1 && !(t % 300));
 		const int length = (12 + t / 40000 % 5 * 10) * any(200, 800) * (kind & LAYERS ? 6 : 1);
 
 		if (!t)
 			blocks.n = 0;
 		if (key && (kind & LAYERS) && t)
-			picture(&blocks, 3, (int)(t - began), 1, length / 4, 0, 0);
+			picture(&blocks, 3, (int)(t - began), 1, 1, length / 4, 0, 0);
 		if (t && ((kind & LAYERS) ? key || t - began >= 2000 : t - began >= 2000)) {
 			if (t - began >= 1000 && t <= seconds * 667) {
 				cut = all.n + blocks.n / 2;
@@ -253,8 +305,9 @@ static Bytes make(int kind, int seconds, int gop)
 		}
 		if (key) {
 			next = t / 100 + (gop ? gop : any(10, 90));
-			keys[nb_keys++] = t;
-			if (kind & CUES) {
+			if (!(kind & ONE) || !t)
+				keys[nb_keys++] = t;
+			if (kind & CUES && (!(kind & SOUND_CUES) || !t)) {
 				uint(&in, 0xF7, 1);
 				uint(&in, 0xF1, head + all.n);
 				uint(&seek, 0xB3, t);
@@ -263,12 +316,19 @@ static Bytes make(int kind, int seconds, int gop)
 			}
 		}
 		if (!(kind & SOUND))
-			picture(&blocks, 1, (int)(t - began), key, length, !!(kind & CRC),
+			picture(&blocks, 1, (int)(t - began), marked, starts, length, !!(kind & CRC),
 				(kind & TRAPS) && !(t % 300) ? any(1, 3) : 0);
 		if ((kind & LAYERS) && !(key && t))
-			picture(&blocks, 3, (int)(t - began), key, length / 4, 0, 0);
+			picture(&blocks, 3, (int)(t - began), key, key, length / 4, 0, 0);
 		if (t % 200 == 100 || (kind & SOUND)) {
-			picture(&blocks, 2, (int)(t - began), 1, 3840, 0, 0);
+			picture(&blocks, 2, (int)(t - began), 1, 1, 3840, 0, 0);
+			if (kind & SOUND_CUES) {
+				uint(&in, 0xF7, 2);
+				uint(&in, 0xF1, head + all.n);
+				uint(&seek, 0xB3, t);
+				with(&seek, 0xB7, &in);
+				with(&cues, 0xBB, &seek);
+			}
 			if (kind & SOUND)
 				keys[nb_keys++] = t;
 		}
@@ -371,8 +431,13 @@ static void jumps(const char *name, int kind, int seconds, int gop, double most,
 	AVPacket *p = av_packet_alloc();
 	int64_t at = 0, end, most_read = 0;
 	const int video = 0;
-	int second = -1, most_moves = 0;
+	int second = -1, most_moves = 0, others = 0;
+	char label[64];
 
+	if (codec->key) {
+		snprintf(label, sizeof(label), "%s, %s", name, codec->name);
+		name = label;
+	}
 	snprintf(scene, sizeof(scene), "%s%s", name, read_first ? ", some of it read before" : "");
 	file.f = make(kind, seconds, gop);
 	file.at = 0;
@@ -400,7 +465,7 @@ static void jumps(const char *name, int kind, int seconds, int gop, double most,
 		const int64_t before = file.read;
 		const int moved = file.moves, refused = file.refused, key = any(0, nb_keys - 1), backward = i % 4 != 3;
 		int64_t want = -1, got = -1, got2 = -1, next = -1;
-		int ret, n = 0;
+		int ret, n = 0, other;
 
 		switch (i % 8) {
 		case 0: at = end * 4 / 5; break;
@@ -444,7 +509,10 @@ static void jumps(const char *name, int kind, int seconds, int gop, double most,
 			check(file.refused - refused <= 6, "the reads that fail in a jump", file.refused - refused, 6);
 			continue;
 		}
-		check(got == want, "the picture", got, want);
+		other = (kind & MORE) && !(kind & CUES) && !(got % 300) &&
+			(backward ? got > want && got <= at : got >= at && got < want);
+		others += other;
+		check(got == want || other, "the picture", got, want);
 		if (want < end)
 			check(next >= got - 100 && next <= got + 200, "what follows it", next, got);
 		if (second >= 0)
@@ -454,6 +522,8 @@ static void jumps(const char *name, int kind, int seconds, int gop, double most,
 	if (!(kind & LOST)) {
 		check(most_read <= most * 1e6, "the most bytes that a jump reads", most_read, (long long)(most * 1e6));
 		check(most_moves <= moves, "the most moves of a jump", most_moves, moves);
+		if (kind & MORE)
+			check(others <= 5, "the jumps to what the file does not mark", others, 5);
 	}
 	printf("%s: %.1f MB; a jump reads at most %.1f MB and moves %d times\n", name, file.f.n / 1e6, most_read / 1e6, most_moves);
 	av_packet_free(&p);
@@ -469,6 +539,21 @@ int main(void)
 	seed = 1;
 	for (size_t i = 0; i < sizeof(noise); i++)
 		noise[i] = any(0, 255);
+#ifdef MKV_KEYS
+	for (size_t i = 1; i < FF_ARRAY_ELEMS(codecs); i++) {
+		codec = codecs + i;
+		jumps("unmarked", UNMARKED, 150, 0, 7, 8, i % 2);
+	}
+	codec = codecs + 1;
+	jumps("unmarked, with the cues of the sound", UNMARKED | CUES | SOUND_CUES, 300, 0, 7, 8, 0);
+	jumps("unmarked, in groups", UNMARKED | CRC, 300, 0, 7, 8, 1);
+	jumps("unmarked, live", UNMARKED | LIVE, 300, 0, 7, 8, 0);
+	/* (up to the time, as there is nowhere else to start; no more than twice what there is) */
+	jumps("one", ONE, 100, 0, 30, 12, 0);
+	codec = codecs + 2;
+	jumps("marked, with cues", MORE | CUES, 300, 0, 1.5, 3, 0);
+	jumps("marked", MORE, 300, 0, 7, 8, 1);
+#else
 	for (int first = 0; first < 2; first++) {
 		jumps("film", 0, 600, 0, 7, 8, first);
 		jumps("crc", CRC, 600, 0, 7, 8, first);
@@ -483,6 +568,7 @@ int main(void)
 		jumps("cues", CUES, 600, 0, 1.5, 3, first);
 		jumps("lost", LOST, 600, 0, 0, 0, first);
 	}
+#endif
 	printf("MKV-SEEK %s: %d checks, %d failed\n", failed ? "FAILED" : "PASSED", checks, failed);
 	return !!failed;
 }

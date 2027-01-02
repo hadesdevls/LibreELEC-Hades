@@ -35,6 +35,7 @@ OTHERWISE = [(re.compile(windows), set(numbers.split()), why) for windows, numbe
     (r'My.*|AddonBrowser.*', '5000 42000 43000', 'what a collection, an artist or an album holds, beside the list: only shown'),
     (r'Dialog(Select|Keyboard|GameControllers).*|FileBrowser.*', '4 7 10 312 451 10811 10813 108321 1083903 1083904 1083905 1083907',
      'given the focus by Kodi: DialogGameDefines.h, GUIDialogKeyboardGeneric.cpp, GUIControllerDefines.h, GUIDialogFileBrowser.cpp'),
+    (r'Home.*', '819', 'all of the card of what plays, for the pointer: it gives the focus to the keys of the card'),
     (r'DialogSlider.*', '13 14', 'less and more, for the pointer: they press the arrows'),
     (r'DialogPictureInfo.*', '5588 5589', 'the picture before and the one after, for the pointer: the arrows do it'),
     (r'DialogHadesEpisodes.*', '11', 'given the focus by GUIDialogHadesEpisodes.cpp when the episodes are there'),

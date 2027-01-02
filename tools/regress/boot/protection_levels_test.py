@@ -174,8 +174,9 @@ def text(n):
 
 log = types.SimpleNamespace(INFO=1, WARNING=2, ERROR=3, DEBUG=0, log=lambda m, l=1: LOG.append((l, m)),
                             log_function=lambda *a, **k: (lambda f: f))
-xbmc = types.SimpleNamespace(getLocalizedString=lambda n: f'k{n}', executebuiltin=lambda s: None, Monitor=object, executeJSONRPC=rpc)
-xbmcgui = types.SimpleNamespace(Dialog=Dialog, Window=object, DialogProgress=Corner, DialogProgressBG=Corner,
+xbmc = types.SimpleNamespace(getLocalizedString=lambda n: f'k{n}', executebuiltin=lambda s: None, Monitor=object, executeJSONRPC=rpc,
+                             getCondVisibility=lambda c: False)
+xbmcgui = types.SimpleNamespace(Dialog=Dialog, Window=object, WindowXMLDialog=object, DialogProgress=Corner, DialogProgressBG=Corner,
                                 DLG_YESNO_YES_BTN=11, DLG_YESNO_NO_BTN=10, ListItem=Item)
 oe = types.SimpleNamespace(_=text, notify=lambda t, m, icon='icon': NOTIFY.append(m), dictModules={},
                            read_setting=lambda module, name, default=None: SETTINGS.get((module, name), default),
@@ -659,6 +660,20 @@ try:
     path = f'{text(32002)} > {text(31600)} > {text(34645)}'
     check(got == [('corner', text(34670)), ('ok', text(34671) % (path, f'{text(32002)} > {text(32371)} > {text(32373)}')), ('corner closed',)] and
           not os.path.exists(s.STARTS) and RPC == [], f'clean: said, what can be done from it, and kept said until Kodi ends ({got})')
+    # (3.1.1: the language of the person, which the image brings or the init brought from the storage of the drive)
+    import hades_language
+    hades_language.IMAGE = os.path.join(work, 'languages')
+    put(os.path.join(hades_language.IMAGE, 'resource.language.de_de', 'addon.xml'), 'x')
+    spoken = []
+    for lang in 'de_de', 'fr_fr':
+        put(s.CLEAN, f'offered\n{lang}\n')
+        Kodi.aborts = 2
+        did(s.tell_clean)
+        spoken.append(list(RPC))
+    check(spoken == [[('Addons.SetAddonEnabled', {'addonid': 'resource.language.de_de', 'enabled': True}),
+                      ('Settings.SetSettingValue', {'setting': 'locale.language', 'value': 'resource.language.de_de'})], []],
+          f'clean: in the language of the person, where the image brings it; one that is nowhere is not asked of Kodi ({spoken})')
+    put(s.CLEAN, 'offered\nen_gb\n')
     got = did(s.do_backup)
     check(got == [('ok', text(34670))], 'clean: no backup of a storage that is not the person\'s')
     Kodi.aborts = 0
@@ -761,6 +776,7 @@ MUTANTS = [
     ('H1', 'hades_update.py', "            return 'secureboot=no' not in f.read().split()\n", "            return True\n"),
     ('H2', 'hades_update.py', "            return 'secureboot=no' not in f.read().split()\n    except (OSError, UnicodeDecodeError):\n        return True\n",
      "            return 'secureboot=no' not in f.read().split()\n    except (OSError, UnicodeDecodeError):\n        return False\n"),
+    ('S44', SYSTEM, " or hades_language.here(language)):", "):"),
     ('D1', 'defaults.py', "    'SEAL_REQUESTS': f'{DRIVE}/.hades-requests',\n", "    'SEAL_REQUESTS': '/storage/.hades-requests',\n"),
     ('V1', '../../service.py', "    if is_clean():\n        return\n    put_language()\n", "    put_language()\n"),
 ]

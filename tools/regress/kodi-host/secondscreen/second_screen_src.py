@@ -60,6 +60,11 @@ check('what it is turned on again as is kept, and not shown', last is not None a
       [last.findtext(p) for p in ('default', './/minimum', './/maximum')] == ['1', '1', '2'])
 
 check('the action has its name', '{"secondscreen", ACTION_SECOND_SCREEN},' in read('xbmc/input/actions/ActionTranslator.cpp'))
+does = body(read('xbmc/application/Application.cpp'), 'bool CApplication::OnAction(const CAction &action)')
+found = re.search(r'if \(action\.GetID\(\) == ACTION_SECOND_SCREEN\)\s*\{\s*'
+                  r'CServiceBroker::GetWinSystem\(\)->ToggleSecondScreen\(\);\s*return true;', does)
+check('the application does it before the windows, one of which is the power menu that is still closing',
+      found and found.start() < does.find('if (CServiceBroker::GetGUI()->GetWindowManager().OnAction(action))'))
 ids = re.findall(r'^constexpr const int (\w+) = (\d+);', read('xbmc/input/actions/ActionIDs.h'), re.M)
 own = dict(ids).get('ACTION_SECOND_SCREEN')
 check('... and a number of its own', own and [n for _, n in ids].count(own) == 1)

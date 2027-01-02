@@ -5,6 +5,7 @@
 #include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
 #include "cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h"
 #include "cores/VideoPlayer/DVDMessageQueue.h"
+#include "cores/VideoPlayer/SoundInSteps.h"
 #include "DVDStreamInfo.h"
 #include "utils/log.h"
 
@@ -378,7 +379,10 @@ struct AudioRead
   struct Process
   {
     bool IsTempoAllowed(float speed) const { return speed == 1.0f || speed == 1.1f; }
+    bool IsFrameAdvance() const { return frameAdvance; }
+    bool frameAdvance{false};
   } m_processInfo;
+  CSoundInSteps m_steps;
   CDVDMessageQueue& m_messageQueue;
   CDVDAudioCodec* m_pAudioCodec;
   CDVDStreamInfo m_streaminfo;

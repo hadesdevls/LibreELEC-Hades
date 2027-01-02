@@ -409,7 +409,26 @@ void TestMemory()
         "forgotten for one, kept for the other");
   all = Memory::Put(Memory::Put(all, gpu, hd60, true), gpu, hd60, true);
   Check(all.find("fedcba9876543210") == all.rfind("fedcba9876543210"), "said once: " + all);
-  for (const char* text : {"", " ", "x", "7:1:2:3:4", "7:1:2:3:4:", "7:1:2:3:4:*", "7:9:2:3:4:+", "7:1:0:3:4:+", "7:1:2:3:-4:+", "7:1:2:3:4:+x",
+  // (issue 103: a trial that says no, which may have met a low clock)
+  const std::string before = Memory::Put(Memory::Put("", gpu, hd24, true), other, hd60, true);
+  std::string slow = Memory::TooSlow(before, gpu, hd60);
+  Check(slow == "fedcba9876543210:1:8294400:2073600:60:? " + before && !Memory::Get(slow, gpu, hd60) &&
+            Memory::Get(slow, gpu, hd24) == true && Memory::Get(slow, other, hd60) == true,
+        "one no is only noted: " + slow);
+  const std::string wider = Memory::TooSlow(slow, gpu, {BandsCase::TWO_PASSES, UHD, UHD, 60});
+  Check(!Memory::Get(wider, gpu, {BandsCase::TWO_PASSES, UHD, UHD, 60}) && !Memory::Get(wider, gpu, hd60) &&
+            !Memory::Get(Memory::TooSlow(slow, 9, hd60), 9, hd60),
+        "... and not believed with that of another case or GPU");
+  Check(Memory::Get(Memory::Put(slow, gpu, hd60, true), gpu, hd60) == true &&
+            Memory::Put(slow, gpu, hd60, true).find('?') == std::string::npos,
+        "... and dropped by a yes");
+  slow = Memory::TooSlow(slow, gpu, hd60);
+  Check(Memory::Get(slow, gpu, hd60) == false && Memory::Get(slow, gpu, hd24) == true && slow.find('?') == std::string::npos,
+        "the second no in the same case is believed: " + slow);
+  Check(!Memory::Get(Memory::Forget(Memory::TooSlow(before, gpu, hd60), gpu), gpu, hd60) &&
+            Memory::Forget(Memory::TooSlow(before, gpu, hd60), gpu).find('?') == std::string::npos,
+        "a doubt is forgotten too");
+  for (const char* text : {"", " ", "x", "7:1:2:3:4", "7:1:2:3:4:", "7:1:2:3:4:*", "7:1:2:3:4:??", "7:9:2:3:4:+", "7:1:0:3:4:+", "7:1:2:3:-4:+", "7:1:2:3:4:+x",
                            "7:1:2:3:99999999999:+", ":::::", "7 :1:2:3:4:+", "fffffffffffffffff:1:2:3:4:+"})
     Check(!Memory::Get(text, 7, {1, 1, 1, 1}) && Memory::Forget(text, 8).empty(), std::string("not well formed: '") + text + "'");
   Check(Memory::Get("x 7:1:2:3:4:+ :", 7, {1, 2, 3, 4}) == true, "... and what is beside it still counts");

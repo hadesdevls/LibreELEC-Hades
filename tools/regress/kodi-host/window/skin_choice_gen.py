@@ -144,6 +144,7 @@ bool LangContext::SetLanguage(const string&, bool reloadServices)
                           'void CProfileManager::PrepareLoadProfile(',
                           'const CProfile& CProfileManager::GetCurrentProfile() const',
                           'CProfile* CProfileManager::GetProfile(unsigned int index)\n',
+                          'int CProfileManager::GetProfileIndexById(',
                           'std::string CProfileManager::GetDatabaseFolder() const',
                           'bool CProfileManager::DeleteProfile(',
                           'bool CProfileManager::LoadProfile(',
@@ -160,8 +161,8 @@ bool LangContext::SetLanguage(const string&, bool reloadServices)
         print(msg[start:end] + '  }\n}', file=out)
         start = messages.index('    case TMSG_LOADPROFILE:')
         end = messages.index('    case TMSG_EVENT:', start)
-        print("void deliverProfile(int requested)\n{\n"
-              "  ThreadMessage msg{TMSG_LOADPROFILE, requested, nullptr};\n"
+        print("void deliverProfile(int id)\n{\n"
+              "  ThreadMessage msg{TMSG_LOADPROFILE, id, nullptr};\n"
               "  ThreadMessage* pMsg = &msg;\n"
               "  switch (pMsg->dwMessage)\n  {\n" + messages[start:end] + "  }\n}", file=out)
         print('#undef g_application', file=out)

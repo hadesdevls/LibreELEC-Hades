@@ -6,9 +6,10 @@
 // the hold to add up to the next step, takes them all: with a key held, a click many times a second while nothing
 // moved. Now a repeat clicks only when it was taken and changed what one sees: the window on top, the control with
 // the focus or another control's value. A list change waits for its rendered position. Prints PASSED or
-// FAILED (n) last.
+// FAILED (n) last. (3.1.1) And no faster than the output can play it.
 #include "input/HeldActionSound.h"
 
+#include <chrono>
 #include <cstdio>
 #include <string>
 
@@ -127,6 +128,36 @@ int main()
   sound.Draw({2, 2}, 200, 0);
   expect(!sound.Presented(15), "invalid size");
 
+  // (3.1.1) the steps of a list that speeds up under a held key come faster than the output plays their clicks. Here
+  // three seconds of them, at the 33 ms of an ordinary list and at the 17 of a long one, and at the 125 of a remote
+  using std::chrono::microseconds;
+  const auto clicks = [](int step) {
+    KODI::INPUT::SoundPace pace;
+    const int click = 0;
+    const std::chrono::steady_clock::time_point start{std::chrono::hours(1)};
+    std::chrono::steady_clock::time_point last{};
+    int played = 0;
+    bool room = true;
+    for (int at = 0; at < 3000000; at += step)
+    {
+      const auto now = start + microseconds(at);
+      if (!pace.Plays(&click, now))
+        continue;
+      room &= !played || now - last >= std::chrono::milliseconds(50);
+      last = now;
+      ++played;
+    }
+    return room ? played : -1;
+  };
+  expect(clicks(33334) == 45, "a click every other step of a list that speeds up, and room for each in the output");
+  expect(clicks(16667) == 45, "one every four steps of a long list");
+  expect(clicks(125000) == 24, "every click of a remote");
+  KODI::INPUT::SoundPace pace;
+  const std::chrono::steady_clock::time_point now{std::chrono::hours(1)};
+  expect(pace.Plays(&a, now), "the first sound");
+  expect(pace.Plays(&b, now), "another sound right after it");
+  expect(!pace.Plays(&b, now + microseconds(59999)), "the same one too soon");
+  expect(pace.Plays(&b, now + microseconds(60000)), "and in time");
 
   std::printf(failed ? "FAILED (%d)\n" : "PASSED\n", failed);
   return failed ? 1 : 0;

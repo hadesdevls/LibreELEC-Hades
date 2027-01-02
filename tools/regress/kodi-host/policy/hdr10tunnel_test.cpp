@@ -398,7 +398,7 @@ static void Tree()
   const std::string asked =
       Between(ctx, "int CWinSystemGbmGLESContext::Hdr10TunnelOrdinaryLink(", "\n}\n");
   Check(asked.find("  const auto maxBpc = HdrMaxBpc();\n") != std::string::npos &&
-            asked.find("                             maxBpc);\n") != std::string::npos &&
+            asked.find("                               maxBpc, shorter.has_value());\n") != std::string::npos &&
             asked.find("    if (maxBpc)\n      properties.emplace_back(\"max bpc\", *maxBpc);\n") !=
                 std::string::npos,
         "Hdr10TunnelOrdinaryLink(): asked, and remembered, with the depth of HDR");

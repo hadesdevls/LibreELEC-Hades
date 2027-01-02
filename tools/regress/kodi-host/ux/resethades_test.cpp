@@ -282,7 +282,7 @@ int main()
                          "videoscreen.hadesprojectorlens", "services.hadesweb"})
     check(isAsked(id), std::string(id) + " is asked for apart");
   for (const char* id : {"videoscreen.hadessharpness", "videoscreen.hadeslut3d", "videoscreen.hadesdvnative",
-                         "audiooutput.hadesbinaural", "videoscreen.hadescurve"})
+                         "audiooutput.hadesbinaural", "audiooutput.hadesheadphoneroom", "videoscreen.hadescurve"})
     check(!isAsked(id), std::string(id) + " goes with the picture and the sound");
 
   // everything changed: what each answer does

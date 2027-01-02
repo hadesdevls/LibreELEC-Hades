@@ -138,6 +138,7 @@ struct Screen
   unsigned m_guiGen{1};
   int m_guiFboWidth{0}, m_guiFboHeight{HIGH};
   Handover m_outputHandover;
+  bool BridgeDraws() const { return m_outputHandover.HoldsOutput(); }
   KODI::WINDOWING::GBM::CDVGuiReuse m_dvGuiReuse;
   bool composited{false}; //!< the FBO went over the picture in this frame
   bool m_dvFrame{false}, waits{false}; //!< a frame of the menus in Dolby Vision has its picture; a screenshot waits
@@ -233,7 +234,7 @@ struct CGUIWindowFullScreen
 };
 constexpr int MAX_BUFFER_AGE = 3, DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS = 0, DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE = 3;
 using RENDER_ORDER = int;
-constexpr int RENDER_ORDER_ALL_BACK_TO_FRONT = 0, WINDOW_SCREENSAVER_DIM = 0;
+constexpr int RENDER_ORDER_ALL_BACK_TO_FRONT = 0, WINDOW_SCREENSAVER_DIM = 0, WINDOW_HADES_DARK = 1;
 } // namespace
 namespace KODI::GUILIB
 {

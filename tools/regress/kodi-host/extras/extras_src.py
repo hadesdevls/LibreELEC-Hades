@@ -115,8 +115,10 @@ need(drawn.count('BandsTry(index);') == 2 and
      drawn.rfind('ChromaTimerMark(false);') < drawn.rfind('BandsTry(index);') < drawn.rfind('AfterRenderHook(index);'),
      '... after the picture, whose time is not its own, and before its planes are given back')
 need('m_bandsTrial.Now() == PE::CBandsTrial::State::FITS)\n      BandsRemember(false);' in take and
-     'if (fits)\n    BandsRemember(true);' in body(r, 'void CLinuxRendererGLES::BandsTried('),
-     '... kept that it fits, and that it was taken back')
+     'BandsRemember(fits, true);' in body(r, 'void CLinuxRendererGLES::BandsTried(') and
+     re.search(r'after = fits \|\| !tried \? Memory::Put\(before, key, \*m_bandsCase, fits\)\s+: Memory::TooSlow\(before, key, '
+               r'\*m_bandsCase\);', body(r, 'void CLinuxRendererGLES::BandsRemember(')) is not None,
+     '... kept what a trial found, either way (issue 103), and that it was taken back')
 need(re.search(r'if \(facts\.setting == 0 && [^{]*GetInt\(CSettings::SETTING_VIDEOSCREEN_HADESDEBAND\) == 0\)\s+\{[^}]*Forget\(', take)
      is not None, '... and forgotten when it is turned off')
 need('m_bandsCase.reset();' in body(r, 'bool CLinuxRendererGLES::Configure('), '... looked up again with each video')
@@ -143,8 +145,10 @@ need('info.stretched = ours && stretch != 1.0;' in take, '... and the stretch on
 
 # ---- (3.0) the colour that the user gave the film: the last to go, and never the display's own adjustment
 plainmap = body(w, 'int CWinSystemGbmGLESContext::RenderPlainMapping(')
-need('BridgeExtras(false, false, ConversionPrimaries(), true);' in plainmap and
-     'if (adapted || upscaling || extras)' in plainmap, 'the colour is not timed where HDR10 is mapped')
+need('BridgeExtras(false, levels && m_stereoLevel > 0, ConversionPrimaries(), !levels);' in plainmap and
+     'const bool levels = ladder != 1u && m_convStep.Measuring(true);' in plainmap and
+     'if (adapted || upscaling || extras)' in plainmap,
+     'the colour is not timed where HDR10 is mapped (3.1.1: but where the picture has a fidelity of its own to lower)')
 need(re.search(r'BT709,\s+true\);', body(w, 'int CWinSystemGbmGLESContext::RenderUpscaled(')) is not None,
      'the colour is not timed where the upscaler draws')
 need('colour && HandColour() && !m_bridgeExtras.Out(Extra::COLOUR)' in give and
@@ -185,7 +189,7 @@ def texts(path):
 
 
 english = texts('addons/resource.language.en_gb/resources/strings.po')
-mine = [n for n in english if 66520 <= n <= 66559]
+mine = [n for n in english if 66520 <= n <= 66541]  # (those after them are of the headphones)
 need(mine == list(range(66520, 66542)), 'the texts are numbers 66520 to 66541')
 for lang in ('es_es', 'es_ar', 'es_mx'):
     t = texts('system/language-overlay/resource.language.%s/strings.po' % lang)

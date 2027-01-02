@@ -117,7 +117,7 @@ need('      {"videoscreen.hadeshdr420", ANY_HDR, 1, 54437, "8-bit RGB"},\n' in p
      'only 8-bit RGB is a choice that changes the picture of an HDR video (value 2 carries more bits, as the default)')
 need('settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDR420) == 1 ? "setting"' in c,
      'HDR at 8 bits is "setting" for 8-bit RGB only')
-need('       settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDR420) == 1) ||\n' in c,
+need('       settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDR420) == 1);\n' in c,
      'only 8-bit RGB steps the HDR10 tunnel aside')
 
 print('DP420-SRC %s' % ('FAILED (%d)' % len(fails) if fails else 'PASSED'))

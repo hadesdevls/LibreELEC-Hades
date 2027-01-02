@@ -128,6 +128,7 @@ struct CDVBridgeGLES {
 struct Screen {
   Signal m_outputHandover;
   bool m_dvSignalling = false;
+  bool m_tunnelWindow = false;
   bool m_conversionCopied = false;
   std::optional<int> m_dvPlusCopied;
   Setting m_dvConvertMapping;

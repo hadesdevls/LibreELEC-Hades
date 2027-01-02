@@ -69,6 +69,23 @@ s = re.search(r'IsType\(CDVDMsg::PLAYER_SETSPEED\)\).*?if \(m_processInfo\.IsTem
 check('SETSPEED pauses the stream where the tempo is not allowed', s is not None,
       'the stream is no longer paused for a speed without sound: the rule above would leave frames out')
 
+# What the stream is, for the player information: told again once its output is made again for another format (passed
+# through and then decoded, the heights of DTS:X for the headphones), with the first frame that it takes
+made = re.search(r'void CVideoPlayerAudio::SetupOutput\(const DVDAudioFrame& audioframe\)\s*\{(.*?)\n\}', src, re.S)
+told = re.search(r'else if \(\(!m_streamInfoSaid \|\| m_streamInfoChanged\) && !drop && framesOutput > 0\)\s*\{.*?'
+                 r'PublishStreamInfo\(audioframe\);', src, re.S)
+done = re.search(r'void CVideoPlayerAudio::PublishStreamInfo\(const DVDAudioFrame& audioframe\)\s*\{(.*?)\n\}', src, re.S)
+check('a stream that changes while it plays is told again', bool(
+      made and 'm_streamInfoChanged = m_streamInfoSaid;' in made.group(1) and told and
+      done and 'm_streamInfoChanged = false;' in done.group(1)),
+      'the player information goes on with the layout and the decoder of before')
+
+# (3.1.1) the end of a track: a decoder that keeps samples of it is asked for them, and no other one is
+e = re.search(r'IsType\(CDVDMsg::GENERAL_EOF\)\)\s*\{(.*?)\n    \}', src, re.S)
+check('the end of a track takes what its decoder keeps', bool(e and re.search(
+      r'else if \(m_pAudioCodec && m_pAudioCodec->HasRest\(\)\)\s*\{\s*m_pAudioCodec->EndOfStream\(\);\s*'
+      r'onlyPrioMsgs = true;', e.group(1))), 'the last 12 ms of a track whose objects are played are lost')
+
 # the close for another stream, in the audio thread of the player
 c = re.search(r'void CVideoPlayerAudio::CloseStream\(bool bWaitForBuffers\)\s*\{\s*Close\(bWaitForBuffers, true\);\s*\}',
               src)

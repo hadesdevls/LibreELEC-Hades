@@ -11,6 +11,8 @@
 #     two entries without one are one, and the second is lost), no twin, and as its msgid the English text of this
 #     tree, byte for byte. An entry made from another English text is never shown (LocalizeStrings.cpp leaves it
 #     out): here it fails, so that it is translated again rather than carried along unused.
+#   - a langinfo.xml there, for a language that Kodi publishes without one, is of that language, and says its country, its
+#     dates and its times as CLangInfo reads them. It may be alone, for a language that has no texts of this build;
 #   - the sample rate list still accepts the stored values and every core overlay has the new rate, help, PGS label and menu resolution,
 #     plus both bitmap placement lists, their help and the picture profile conditions.
 # And what each language of the interface calls the others (system/language-names, the same file): the folder installed
@@ -318,6 +320,30 @@ def rate_options(k, core):
           'integer downsampling depends on variable rate and display limits')
 
 
+def langinfo_errors(text, lang):
+    '''What is wrong in how a language writes its dates, times and temperatures (CLangInfo::Load, xbmc/LangInfo.cpp)'''
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        return ['no XML (%s)' % e]
+    if root.tag != 'language' or root.get('locale') != lang.split('.')[2].split('_')[0]:
+        return ['the language of %s, not of %s' % (root.get('locale'), lang)]
+    out, regions = [], root.findall('regions/region')
+    if not regions:
+        out.append('no region')
+    for region in regions:
+        name, time = region.get('name'), region.find('time')
+        if not name or not re.fullmatch('[A-Z]{2}', region.get('locale') or ''):
+            out.append('a region without its name or its country')
+        for tag, of in (('dateshort', 'DMY'), ('datelong', 'DMY'), ('tempunit', None), ('speedunit', None)):
+            said = region.findtext(tag) or ''
+            if not said or of and not set(of) <= set(said):
+                out.append('%s: %s is %r' % (name, tag, said))
+        if time is None or not re.match('[Hh]{1,2}:mm:ss', time.text or '') or ('h' in time.text) != bool(time.get('symbolAM')):
+            out.append('%s: its time' % name)
+    return out
+
+
 NAMES = 'system/language-names'
 # Unicode has no more than two names in Silesian; US English reads them where en_gb does
 WITHOUT_NAMES = {'resource.language.szl', AMERICAN}
@@ -334,7 +360,7 @@ def language_names(k, common, header, languages):
     check(os.path.isfile(os.path.join(folder, 'README.txt')) and
           'UNICODE LICENSE V3' in open(os.path.join(folder, 'LICENSE.txt'), encoding='utf-8').read(),
           'the names of the languages without what they are and their licence')
-    want = {l + '.txt' for l in languages if os.path.isdir(os.path.join(k, FOLDER, l))} - {l + '.txt' for l in WITHOUT_NAMES}
+    want = {l + '.txt' for l in languages if os.path.isfile(os.path.join(k, FOLDER, l, 'strings.po'))} - {l + '.txt' for l in WITHOUT_NAMES}
     have = {f for f in os.listdir(folder)} - {'README.txt', 'LICENSE.txt'}
     check(want == have, 'names of the languages: %s' % sorted(want ^ have))
     for name in sorted(have):
@@ -402,9 +428,14 @@ def main():
             continue
         check(LANG.match(lang) is not None and lang != 'resource.language.en_gb',
               '%s: not the id of a language add-on other than English' % lang)
-        check(os.path.isfile(os.path.join(path, 'strings.po')), lang + ': missing core translations')
+        # (3.1.1: a language that this build has no texts of may be here only for how its dates are written)
+        check(os.path.isfile(os.path.join(path, 'strings.po')) or os.listdir(path) == ['langinfo.xml'], lang + ': missing core translations')
         for name in sorted(os.listdir(path)):
             rel = '%s/%s/%s' % (FOLDER, lang, name)
+            if name == 'langinfo.xml':
+                for error in langinfo_errors(open(os.path.join(path, name), encoding='utf-8').read(), lang):
+                    check(False, '%s: %s' % (rel, error))
+                continue
             if not name.endswith('.po'):
                 check(False, rel + ': not a .po file')
                 continue

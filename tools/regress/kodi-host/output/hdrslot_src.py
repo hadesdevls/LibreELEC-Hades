@@ -3,7 +3,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # hdrslot_src.py <Kodi tree> <LibreELEC tree>: "Stop HDR from coming and going with sound (Intel)"
-# (videoscreen.hadeshdrslot, HdrSlot.h) in the source, what hdrslot_test.cpp cannot run: a setting of four values, 0 by
+# (videoscreen.hadeshdrslot, HdrSlot.h) in the source, what hdrslot_test.cpp cannot run: a setting of five values, 0 by
 # default, shown where the driver has the choice and the display takes HDR, kept for each display and reset with the
 # settings of Hades; the window system marks it to be looked at and goes on to note it for the display; PresentRender()
 # looks at it, writes the parameter from Decide(), waits only before it sets the output again, and sets it again only for
@@ -58,7 +58,7 @@ need(re.search(r'<dependency type="visible">\s*<and>\s*<condition on="property" 
                r'<condition on="property" name="ishdrdisplay"/>\s*</and>\s*</dependency>', s) is not None,
      'shown where the driver has the choice and the display takes HDR')
 need(re.findall(r'<option label="(\d+)">(\d)</option>', s) ==
-     [('571', '0'), ('67567', '1'), ('67568', '2'), ('67569', '3')], 'its four values, in order')
+     [('571', '0'), ('67567', '1'), ('67568', '2'), ('67569', '3'), ('66194', '4')], 'its five values, in order')
 need('<condition>HAVE_GBM</condition>' in s and '<condition>HAS_GLES</condition>' in s, 'GBM with GLES only')
 hs = read(G + 'HdrSlot.h')
 need('inline constexpr const char* SETTING = "' + ID + '";' in hs, 'HdrSlot.h names it')
@@ -117,9 +117,11 @@ def msg(num):
 
 
 helps = msg(67566)
-need(msg(67565).endswith('(Intel)') and [msg(n) for n in (67567, 67568, 67569)] == ['Method 1', 'Method 2', 'Method 3'],
+need(msg(67565).endswith('(Intel)') and [msg(n) for n in (67567, 67568, 67569, 66194)] ==
+     ['Method 1', 'Method 2', 'Method 3', 'Method 4'],
      'the label says that it is of Intel, and the methods have a number')
-need(all(w in helps for w in ('keeps switching between SDR and HDR', 'the picture is the same', 'Try method 1',
+need(all(w in helps for w in ('keeps switching between SDR and HDR', 'the picture is the same', '(method 4)',
+                              'Try the methods one by one',
                               'goes black for a moment', 'It is saved for each display', 'The first option changes nothing')),
      'the help says for what, that the picture is the same, how to try, what is seen and how to go back')
 
@@ -130,9 +132,10 @@ kernel = ''.join(open(p, encoding='utf-8', errors='replace').read() for p in sor
 added = '\n'.join(line[1:] for line in kernel.split('\n') if line.startswith('+') and not line.startswith('+++'))
 need('module_param(hdmi_hdr_slot, int, 0644);' in added, 'the driver has the parameter, which root can write')
 need(re.findall(r'asked == (\d)\)\n\t\tdip = INTEL_HDMI_DRM_DIP_(\w+);', added) ==
-     [('1', 'GMP'), ('2', 'SPD'), ('3', 'VENDOR')] and
-     [re.search(r'case %d:\n      return "([^"]*)"' % n, hs).group(1) for n in (1, 2, 3)] ==
-     ['that of the gamut metadata', 'that of the name of the source', "that of the vendor's packet, where it is free"],
+     [('1', 'GMP'), ('2', 'SPD'), ('3', 'VENDOR'), ('4', 'REPEATED')] and
+     [re.search(r'case %d:\n      return "([^"]*)"' % n, hs).group(1) for n in (1, 2, 3, 4)] ==
+     ['that of the gamut metadata', 'that of the name of the source', "that of the vendor's packet, where it is free",
+      'their own, and again those of the gamut metadata and of the name of the source'],
      'the slots of the driver are those that the log names')
 
 print('HDRSLOT-SRC ' + ('FAILED (%d)' % len(fails) if fails else 'PASSED'))

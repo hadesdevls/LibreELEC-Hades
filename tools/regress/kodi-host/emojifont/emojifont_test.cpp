@@ -11,6 +11,7 @@
 // - a family, a flag, a skin tone, a key or a flag made of tags is one picture; U+FE0F asks for a picture, U+FE0E for a
 //   letter;
 // - a joiner or a variation selector that is not shown takes no room;
+// - a glyph is whole in the texture wherever its line ends, also one that starts left of its place;
 // - a symbol that no other font has comes from UnicodeSymbols.ttf in the colour of the text, without the emoji's file.
 // no-emoji: the same tree without the files of the emoji and of the symbols: letters as always, and nothing breaks.
 // dump: for each line of <texts> (UTF-8), a digest of what is drawn: where, with which colour and with which pixels, not
@@ -162,6 +163,19 @@ public:
   size_t TextureHeight() const { return m_texture ? m_texture->GetHeight() : 0; }
   size_t TextureWidth() const { return m_textureWidth; }
   size_t Glyphs() const { return m_char.size(); }
+#if WITH_EMOJI
+  // the glyphs that reach out of the texture, and those that start left of their place
+  std::pair<size_t, size_t> Outside() const
+  {
+    std::pair<size_t, size_t> n;
+    for (const Character& c : m_char)
+    {
+      n.first += c.m_right > static_cast<float>(m_textureWidth) || c.m_bottom > static_cast<float>(m_textureHeight);
+      n.second += c.m_offsetX < 0;
+    }
+    return n;
+  }
+#endif
   size_t Tables() const
   {
 #if WITH_EMOJI
@@ -231,6 +245,29 @@ private:
   mutable std::vector<SVertex> m_last;
   mutable int m_buffers{0};
 };
+
+#if WITH_EMOJI
+// every glyph is whole in the texture, wherever the line ends: also one that starts left of its place (a j, a mark of Tamil)
+void Inside(const char* fontFile)
+{
+  size_t outside = 0;
+  size_t left = 0;
+  for (int size = 12; size <= 72; ++size)
+  {
+    CTestFont font;
+    font.Load(fontFile, static_cast<float>(size));
+    vecText text;
+    for (const char32_t last : {0x17F, 0x36F, 0x52F})
+      for (char32_t letter = last == 0x17F ? 0x21 : last == 0x36F ? 0x300 : 0x400; letter <= last; ++letter)
+        text.push_back(letter);
+    font.Show(text);
+    outside += font.Outside().first;
+    left += font.Outside().second;
+  }
+  Check("there are glyphs that start left of their place", left > 1000, std::to_string(left));
+  Check("every glyph is whole in the texture", outside == 0, std::to_string(outside) + " are cut by its edge");
+}
+#endif
 
 bool Opened(const char* name)
 {
@@ -478,7 +515,10 @@ int main(int argc, char** argv)
   else if (mode == "no-emoji")
     NoEmoji(argv[2]);
   else
+  {
     Emoji(argv[2]);
+    Inside(argv[2]);
+  }
 #endif
   if (g_checks)
   {

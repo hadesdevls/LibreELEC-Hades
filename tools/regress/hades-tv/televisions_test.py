@@ -151,7 +151,7 @@ def lg():
     # ---- webOS 26: the picture only with the code of IP Control
     tv = T.Lg(TV, FOLDER)
     asks, out, (its, key), p = pair('lg')
-    check(asks == ['ask press'] and its == pin and key in tv.keys and out[-1] == 'ok', 'lg asks its owner once', (asks, out))
+    check(asks == ['ask press'] and its == pin and key[:2] == 's:' and key[2:] in tv.keys and out[-1] == 'ok', 'lg asks its owner once', (asks, out))
     p, s = opened('lg', pin, key)
     check(s.how == 'ok' and s.rest == {'power': 'on', 'input': '2', 'kind': 'sdr', 'way': 'wanted', 'can': 'off,input,louder,quieter'}, 'lg says how it is', s)
     check(s.numbers['volume'] == (12, 0, 100, 'may') and s.numbers['backlight'] == (50, 0, 100, 'says') and s.numbers['sharpness'] == (0, 0, 50, 'says') and
@@ -168,6 +168,25 @@ def lg():
     check(s.rest['input'] == '3' and tv.input == 3, 'another input', s)
     tv.input = 0
     check(p.ask('read').rest['input'] == '9', 'an app of its own')
+    tv.input = 2
+    # ---- its screen alone, with the rest of it awake
+    tv.told = []
+    s = p.ask('set panel off')
+    check(s.words['panel'] == ('off', 'on,off', 'may') and s.rest['power'] == 'on' and s.numbers['volume'][0] == 20 and tv.power and tv.told == [('screen', False)], 'its screen is off, and its sound on', (s, tv.told))
+    check(p.ask('read').words['panel'][0] == 'off', 'and it says so')
+    check(p.ask('give panel on off -').lines == ['ok'] and not tv.dark and p.ask('give panel on off -').how == 'ok' and len(tv.told) == 2, 'and it is lit again, once', tv.told)
+    tv.power, tv.dark = True, False
+    tv.deaf.add('screen')
+    check(p.ask('set panel off').how == 'error ignored' and p.took < 4, 'a screen that says yes and stays on', p.took)
+    tv.deaf.clear()
+    tv.power = True
+    p.ends('lg')
+    # (a key of before, for which its owner said yes to less: it opens, and nobody is asked again)
+    tv.keys.add('old')
+    tv.given['old'] = tv.given[key[2:]] - {'CONTROL_TV_SCREEN'}
+    p, s = opened('lg', pin, 'old')
+    check(s.how == 'ok' and s.words['panel'] == ('on', 'on,off', 'may'), 'a key of before opens it', s)
+    check(p.ask('set panel off').how == 'error cannot' and not tv.dark and p.ask('read').words['panel'][2] == 'says', 'and it is known that its screen stays on')
     p.ends('lg')
     for wrong, way in (('WRONG123', 'wrong'), ('AB12CD34', 'good')):
         p, s = opened('lg', pin, key, wrong)
@@ -205,7 +224,8 @@ def lg():
             check(p.ask('set backlight 41').numbers['backlight'][0] == 41, 'IP Control hung up, and it is called again')
             tv.servers[0].hang_up()
             check(p.ask('read').numbers['backlight'][0] == 41, 'it hung up, and it is called again')
-            # (and both in the same moment: the program finds the question and the end together)
+            # (and both in the same moment: the program finds the question and the end together, once it waits for either)
+            time.sleep(0.1)
             os.kill(p.process.pid, signal.SIGSTOP)
             p.say('read')
             tv.servers[0].hang_up()
@@ -239,10 +259,12 @@ def lg():
     tv.close()
     # ---- an older one, that takes it all from an app, with its sound in another box
     tv = T.Lg(TV, FOLDER, writes=True, code='', sound='external_arc')
+    tv.tells = False
     key = pair('lg')[2][1]
     p, s = opened('lg', pin, key)
     check(s.rest['way'] == 'free' and s.numbers['backlight'] == (50, 0, 100, 'may') and s.numbers['volume'] == (12, 0, 100, 'says') and 'expert1' in s.modes['sdr'] and
           s.words['peak'] == ('high', 'off,low,medium,high', 'may'), 'an older lg', s)
+    check(s.rest['power'] == 'on' and 'panel' not in s.words and p.ask('set panel off').how == 'error cannot' and not tv.dark, 'one that does not say whether its screen is off is not left without it', s)
     check(tv.told == [('app', 'backlight', 50)] and tv.values['filmMaker']['backlight'] == 50, 'it is only told what it said', tv.told)
     check(p.ask('set mode expert2').words['mode'][0] == 'expert2' and p.ask('set peak low').words['peak'][0] == 'low', 'its mode and its peak')
     check(p.ask('set peak hardly').how == 'error cannot', 'a word that is none of its own')
@@ -300,6 +322,12 @@ def sony():
     check(p.ask('set backlight 40').how == 'ok' and p.ask('give backlight 30 40 cinemaPro').lines == ['ok'] and p.ask('give mode custom cinemaPro -').lines == ['ok'] and tv.mode == 'custom' and tv.values['cinemaPro']['brightness'] == '30',
           'what is given back', tv.values['cinemaPro'])
     check(p.ask('set mode dolbyVision').how == 'error cannot', 'a mode that it did not say')
+    check(s.words['panel'] == ('on-low', 'on,on-low,on-high,off', 'may'), 'its panel, with the saving of its owner', s)
+    check(p.ask('set panel off').words['panel'][0] == 'off' and tv.saving == 'pictureOff' and tv.power, 'its panel alone')
+    check(p.ask('give panel on-low off -').lines == ['ok'] and tv.saving == 'low' and p.ask('set panel dark').how == 'error cannot', 'and it has the saving of before', tv.saving)
+    tv.saving = None
+    check('panel' not in p.ask('read').words, 'one without it')
+    tv.saving = 'off'
     check(p.ask('set volume 30').numbers['volume'][0] == 30 and p.ask('do quieter').numbers['volume'][0] == 29 and p.ask('set mute on').words['mute'][0] == 'on', 'its sound')
     check(p.ask('set input 1').rest['input'] == '1' and tv.told[-1] == ('setPlayContent', {'uri': 'extInput:hdmi?port=1'}), 'its input', tv.told[-1:])
     tv.input = 0
@@ -373,7 +401,7 @@ def ready(brand):
 
 ERRORS = {'error ' + w for w in 'unreachable silent other changed key refused late cannot ignored code nocode'.split()}
 LINE = re.compile(r'power (on|standby|unknown)|input [0-49]|kind (sdr|hdr|dv|-)|way (free|wanted|good|wrong|closed)|'
-                  r'number (volume|backlight|contrast|black|colour|sharpness) -?\d+ -?\d+ \d+ (may|says)|word (mute|mode|peak|tonemap) [\w-]{1,39} [\w,-]+ (may|says)|'
+                  r'number (volume|backlight|contrast|black|colour|sharpness) -?\d+ -?\d+ \d+ (may|says)|word (mute|mode|peak|tonemap|panel) [\w-]{1,39} [\w,-]+ (may|says)|'
                   r'modes (sdr|hdr|dv) [\w,-]+|can [a-z,]+|ok')
 
 

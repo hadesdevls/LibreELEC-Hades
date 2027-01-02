@@ -30,6 +30,7 @@ def between(src, start, end):
 
 
 print(r'''
+#include "HDR10TunnelWindow.h"
 #include "SdrAsHdr10.h"
 #include "WholeBuffer.h"
 #include <EGL/egl.h>
@@ -226,6 +227,13 @@ struct CWinSystemGbmGLESContext : CWinSystemGbm
   unsigned DVMenusHotplugs() const { return hotplugs; }
   int GuiWhiteForOutput() const { return white; }
   bool DVMenusSdrPicture(const VideoPicture& p) const { return p.sdr; }
+  // (3.1.1) the tunnel takes the picture that it would be made into: only the work is asked
+  bool tunnel = false;
+  bool Hdr10TunnelWanted(const VideoPicture& p, const KODI::WINDOWING::GBM::HDR10_TUNNEL::Work* work)
+  {
+    return tunnel && work && work->drawn == KODI::WINDOWING::GBM::HDR10_TUNNEL::Drawn::SDR && !work->upscaled &&
+           work->large == (p.iWidth > 1920);
+  }
   void NoteSourceColour(const VideoPicture*) {}
   CFrameBufferObject m_dvMenusSdrFbo;
   int m_dvMenusSdrFboWidth = 0, m_dvMenusSdrFboHeight = 0;
@@ -247,6 +255,7 @@ for name in ('CWinSystemGbmGLESContext::SdrAsHdr10Choice CWinSystemGbmGLESContex
              'bool CWinSystemGbmGLESContext::SdrAsHdr10Wanted(', 'bool CWinSystemGbmGLESContext::SdrAsHdr10Range(',
              'void CWinSystemGbmGLESContext::SdrAsHdr10Picture(', 'bool CWinSystemGbmGLESContext::SdrAsHdr10Begin(',
              'void CWinSystemGbmGLESContext::SdrAsHdr10Failed(', 'void CWinSystemGbmGLESContext::SdrAsHdr10Update(',
+             'void CWinSystemGbmGLESContext::SdrAsHdr10KeepLink8(',
              'bool CWinSystemGbmGLESContext::BeginSdrAsHdr10Video(',
              'void CWinSystemGbmGLESContext::EndSdrAsHdr10Video(', 'bool CWinSystemGbmGLESContext::BindSdrVideoFbo(',
              'void CWinSystemGbmGLESContext::DrawSdrVideoInto('):
@@ -572,6 +581,13 @@ static void Decisions()
     p.video = 2;
     check(!w.SdrAsHdr10Wanted(p, 59.94f), "... and the next video at that rate");
     check(w.SdrAsHdr10Wanted(p, 23.976f), "... but not one at another rate");
+    w.tunnel = true;
+    check(w.SdrAsHdr10Wanted(p, 59.94f), "... nor where it goes over the tunnel at 12 bits");
+    p.iWidth = 3840;
+    check(w.SdrAsHdr10Wanted(p, 59.94f), "... a 4K one too, asked as such");
+    p.iWidth = 1920;
+    w.tunnel = false;
+    check(!w.SdrAsHdr10Wanted(p, 59.94f), "... and no more once the tunnel does not take it");
     ++w.hotplugs;
     check(w.SdrAsHdr10Wanted(p, 59.94f), "... until the display changes");
   }

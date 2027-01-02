@@ -74,6 +74,10 @@
 #              seven variants that the test must catch
 #   paste     the command that uploads a log (keeplog_test.sh) over a server of the test: a link only where the server
 #              gave one, and an error, a page or no answer said to be one; and five variants that the test must catch
+#   joystick  the controllers that appear late (joystick_test.sh), in the joystick add-on with the patches of the recipe over a
+#              kernel and a udev of the test: a wireless Xbox 360 pad turned on with its receiver already connected, and a
+#              pad that goes and comes back between two scans. Without peripheral.joystick-9003, and then without 9002,
+#              exactly their checks must fail; and a pad taken for a new one in every scan fails its own
 #   systemd   the programs and private libraries of a single build, from Meson through install_pkg to the image,
 #              including the units that start Kodi and reset the system. No program from the image runs here.
 # What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
@@ -724,4 +728,39 @@ stage_paste() {
     'it-does-not-fail|s/^exit 1/exit 0/|scripts/pastebinit'
 }
 
-rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter diagstate savedstarts autorun nfsdiscovery avahi dhcp twointerfaces mountpoints installerlog paste systemd" "$@"
+stage_joystick() {
+  local D=$RG_W/joystick Q=packages/mediacenter/kodi-binary-addons/peripheral.joystick L ver sha tb p v n
+  [ -n "${REGRESS_LE_BUILD:-}" ] || { rg_item joystick FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
+  ver=$(rg_pkgvar $Q PKG_VERSION); sha=$(rg_pkgvar $Q PKG_SHA256)
+  tb=$(rg_source peripheral.joystick "peripheral.joystick-$ver.tar.gz") && [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] ||
+    { rg_item joystick FAILED "no peripheral.joystick-$ver.tar.gz with PKG_SHA256 in REGRESS_SOURCES"; return 1; }
+  rg_le_tree "$D/tree" $Q/patches || { rg_item joystick FAILED "no patches in the recipe"; return 1; }
+  rg_fresh "$D/src"
+  tar -xf "$tb" --strip-components=1 -C "$D/src" || { rg_item joystick FAILED "cannot unpack $tb"; return 1; }
+  for p in "$D/tree/$Q/patches"/*.patch; do
+    patch -d "$D/src" -p1 -F0 -s -f --no-backup-if-mismatch < "$p" ||
+      { rg_item joystick FAILED "$(basename "$p") does not apply"; return 1; }
+  done
+  L=$RG_W/logs/joystick.log
+  rg_log "$L" bash "$HERE/joystick_test.sh" "$D/src" "$D/out" "$REGRESS_LE_BUILD"
+  v=$(rg_pass "$L" '^JOYSTICK: 15 checks, 0 failed$' '^FAIL: ')
+  rg_item joystick "$(rg_say "$v")" "$(rg_rest "$v")"
+  cp -a "$D/src" "$D/srcnew"
+  sed -i 's/^  return m_deviceNumber == rhsUdev->m_deviceNumber/  return false \&\& m_deviceNumber == rhsUdev->m_deviceNumber/' "$D/srcnew/src/api/udev/JoystickUdev.cpp"
+  L=$RG_W/logs/joystick.new.log
+  rg_log "$L" bash "$HERE/joystick_test.sh" "$D/srcnew" "$D/new" "$REGRESS_LE_BUILD"
+  v=$(rg_fails "$L" 1 '^FAIL: ' '^FAIL: a pad that stays ')
+  rg_item joystick.new "$(rg_say "$v")" "$(rg_rest "$v")"
+  for n in 9003 9002; do
+    patch -d "$D/src" -R -p1 -F0 -s -f --no-backup-if-mismatch < "$(echo "$D/tree/$Q/patches"/peripheral.joystick-$n-*.patch)" ||
+      { rg_item joystick.without-$n FAILED "peripheral.joystick-$n cannot be taken out"; return 1; }
+    L=$RG_W/logs/joystick.without-$n.log
+    rg_log "$L" bash "$HERE/joystick_test.sh" "$D/src" "$D/without-$n" "$REGRESS_LE_BUILD"
+    if [ $n = 9003 ]; then v=$(rg_fails "$L" 2 '^FAIL: ' '^FAIL: (it works, in the place|two pads of a kind)')
+    else v=$(rg_fails "$L" 6 '^FAIL: ' '^FAIL: (it works, in the place|two pads of a kind|Xbox 360 Wireless Receiver( \(XBOX\))?: (found|its first))'); fi
+    rg_item joystick.without-$n "$(rg_say "$v")" "$(rg_rest "$v")"
+  done
+  rg_rm "$D"
+}
+
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter diagstate savedstarts autorun nfsdiscovery avahi dhcp twointerfaces mountpoints installerlog paste joystick systemd" "$@"

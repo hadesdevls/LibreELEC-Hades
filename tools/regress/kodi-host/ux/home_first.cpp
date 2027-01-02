@@ -19,8 +19,8 @@ using KODI::UTILS::Matches;
 
 namespace
 {
-int checked[4]{};
-int failed[4]{};
+int checked[5]{};
+int failed[5]{};
 int part = 0;
 
 void Check(bool value, int line)
@@ -160,17 +160,61 @@ void Next()
   CHECK(InOrder({}, 5).empty());
 
   // What was left long ago, counted from the last thing that was watched
+  constexpr int HALF_A_YEAR = 183;
   const std::string now = "2026-12-30 21:00:00";
-  CHECK(InTheRow({}, now) == 0 && InTheRow({"2024-01-01 10:00:00"}, now) == 1);
-  CHECK(InTheRow({"2026-12-30 10:00:00", "2026-12-01 10:00:00", "2026-06-30 23:59:59", "2026-06-29 10:00:00", "2025-01-01 10:00:00"}, now) == 3);
-  CHECK(InTheRow({"2024-03-10 10:00:00", "2024-02-28 10:00:00", "2023-09-09 10:00:00", "2023-09-08 10:00:00"}, now) == 3);
+  CHECK(InTheRow({}, now, HALF_A_YEAR) == 0 && InTheRow({"2024-01-01 10:00:00"}, now, HALF_A_YEAR) == 1);
+  CHECK(InTheRow({"2026-12-30 10:00:00", "2026-12-01 10:00:00", "2026-06-30 23:59:59", "2026-06-29 10:00:00", "2025-01-01 10:00:00"}, now, HALF_A_YEAR) == 3);
+  CHECK(InTheRow({"2024-03-10 10:00:00", "2024-02-28 10:00:00", "2023-09-09 10:00:00", "2023-09-08 10:00:00"}, now, HALF_A_YEAR) == 3);
+  // and for how long is for the user to say: a month, three, a year and for ever
+  const std::vector<std::string> left{"2026-12-30 10:00:00", "2026-11-29 10:00:00", "2026-11-28 10:00:00", "2026-09-29 10:00:00",
+                                      "2026-09-28 10:00:00", "2025-12-29 10:00:00", "2025-12-28 10:00:00", "1999-01-01 10:00:00"};
+  CHECK(InTheRow(left, now, 31) == 2 && InTheRow(left, now, 92) == 4 && InTheRow(left, now, 366) == 6 && InTheRow(left, now, 0) == 8);
   // A clock that was wrong hides nothing, and neither does what has no date.
-  CHECK(InTheRow({"2031-01-01 10:00:00", "2026-12-30 10:00:00", "2026-11-01 10:00:00", "2020-01-01 10:00:00"}, now) == 3);
-  CHECK(InTheRow({"2031-01-01 10:00:00", "2030-01-01 10:00:00"}, now) == 2);
-  CHECK(InTheRow({"2026-12-30 10:00:00", "", ""}, now) == 3 && InTheRow({"", ""}, now) == 2);
-  CHECK(InTheRow({"2026-12-30 10:00:00", "not a date", "2026-13-40 10:00:00"}, now) == 3);
+  CHECK(InTheRow({"2031-01-01 10:00:00", "2026-12-30 10:00:00", "2026-11-01 10:00:00", "2020-01-01 10:00:00"}, now, HALF_A_YEAR) == 3);
+  CHECK(InTheRow({"2031-01-01 10:00:00", "2030-01-01 10:00:00"}, now, HALF_A_YEAR) == 2);
+  CHECK(InTheRow({"2026-12-30 10:00:00", "", ""}, now, HALF_A_YEAR) == 3 && InTheRow({"", ""}, now, HALF_A_YEAR) == 2);
+  CHECK(InTheRow({"2026-12-30 10:00:00", "not a date", "2026-13-40 10:00:00"}, now, HALF_A_YEAR) == 3);
   CHECK(DayOf("1970-01-02 00:00:00") == 1 && DayOf("2024-03-01") == *DayOf("2024-02-28") + 2 && !DayOf("2023-02-29") &&
         !DayOf("2026-1-01 10:00") && !DayOf("2026-12"));
+}
+
+void Pictures()
+{
+  part = 4;
+  // What the user wants of a row, and what it is shown as
+  CHECK(Shaped(Look::POSTER, Shape::USUAL) == Look::POSTER && Shaped(Look::LANDSCAPE, Shape::USUAL) == Look::LANDSCAPE);
+  CHECK(Shaped(Look::POSTER, Shape::WIDE) == Look::LANDSCAPE && Shaped(Look::LANDSCAPE, Shape::WIDE) == Look::LANDSCAPE);
+  CHECK(Shaped(Look::POSTER, Shape::UPRIGHT) == Look::POSTER && Shaped(Look::LANDSCAPE, Shape::UPRIGHT) == Look::WORDED);
+  for (const auto shape : {Shape::USUAL, Shape::UPRIGHT, Shape::WIDE})
+    CHECK(Shaped(Look::TILES, shape) == Look::TILES);
+  CHECK(LookName(Look::WORDED) == "worded" && LookName(Look::POSTER) == "poster" && LookName(Look::LANDSCAPE) == "landscape" &&
+        LookName(Look::TILES) == "tiles");
+
+  const std::string a(64, 'a'), b(64, 'b');
+  Shapes shapes;
+  CHECK(shapes.Save().empty() && Shapes::Read("").Save().empty() && shapes.Of("continue") == Shape::USUAL);
+  shapes.Set("continue", Shape::UPRIGHT);
+  shapes.Set(a, Shape::WIDE);
+  shapes.Set("genre:Drama", Shape::WIDE);
+  CHECK(shapes.Save() == "v1:pcontinue,w" + a + ",wgenre:Drama" && Shapes::Read(shapes.Save()).Save() == shapes.Save());
+  CHECK(shapes.Of("continue") == Shape::UPRIGHT && shapes.Of(a) == Shape::WIDE && shapes.Of(b) == Shape::USUAL);
+  shapes.Set("continue", Shape::WIDE);
+  CHECK(shapes.Save() == "v1:w" + a + ",wgenre:Drama,wcontinue");
+  shapes.Set("continue", Shape::USUAL);
+  CHECK(shapes.Of("continue") == Shape::USUAL && shapes.Save() == "v1:w" + a + ",wgenre:Drama");
+  // Those of add-ons go with their row, and those of the library are there when they are back
+  shapes.Set(b, Shape::UPRIGHT);
+  shapes.Keep([&b](const std::string& key) { return key == b; });
+  CHECK(shapes.Save() == "v1:wgenre:Drama,p" + b);
+  // What was written by hand, or by another version
+  CHECK(Shapes::Read("v2:pcontinue").Save().empty() && Shapes::Read("pcontinue").Save().empty());
+  CHECK(Shapes::Read("v1:,p,xcontinue,pnothing,pcontinue,p" + std::string(64, 'g') + ",p" + std::string(63, 'a') + ",lfilms,wfilms,").Save() ==
+        "v1:pcontinue,wfilms");
+  CHECK(Shapes::Read("v1:" + std::string(9000, 'p')).Save().empty());
+  shapes = {};
+  for (int i = 0; i < 200; ++i)
+    shapes.Set("genre:" + std::to_string(i), Shape::WIDE);
+  CHECK(shapes.Of("genre:79") == Shape::WIDE && shapes.Of("genre:80") == Shape::USUAL && Shapes::Read(shapes.Save()).Save() == shapes.Save());
 }
 
 std::string Names(const FirstRows& rows)
@@ -262,7 +306,9 @@ int main()
   Next();
   Rows();
   Names();
-  std::printf("Home first page failures: next %d/%d rows %d/%d names %d/%d matches %d/%d\n", failed[0], checked[0],
-              failed[1], checked[1], failed[2], checked[2], failed[3], checked[3]);
-  return failed[0] || failed[1] || failed[2] || failed[3];
+  Pictures();
+  std::printf("Home first page failures: next %d/%d rows %d/%d names %d/%d matches %d/%d pictures %d/%d\n", failed[0], checked[0],
+              failed[1], checked[1], failed[2], checked[2], failed[3], checked[3], failed[4],
+              checked[4]);
+  return failed[0] || failed[1] || failed[2] || failed[3] || failed[4];
 }

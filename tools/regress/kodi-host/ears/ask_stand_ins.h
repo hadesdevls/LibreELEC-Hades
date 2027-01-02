@@ -63,13 +63,54 @@ public:
 class CJobManager
 {
 public:
-  void Submit(const std::function<void()>& job, CJob::PRIORITY) { job(); }
+  //! Those of the main thread at once; those of the sound, when they are let go
+  void Submit(const std::function<void()>& job, CJob::PRIORITY)
+  {
+    {
+      std::lock_guard lock(m_lock);
+      if (held && std::this_thread::get_id() != m_main)
+        return m_jobs.push_back(job);
+    }
+    job();
+  }
+  void Hold()
+  {
+    std::lock_guard lock(m_lock);
+    held = true;
+  }
+  void LetGo()
+  {
+    std::vector<std::function<void()>> all;
+    {
+      std::lock_guard lock(m_lock);
+      held = false;
+      all.swap(m_jobs);
+    }
+    for (const auto& job : all)
+      job();
+  }
+  size_t Waiting()
+  {
+    std::lock_guard lock(m_lock);
+    return m_jobs.size();
+  }
+
+private:
+  const std::thread::id m_main{std::this_thread::get_id()};
+  std::mutex m_lock;
+  std::vector<std::function<void()>> m_jobs;
+  bool held{false};
 };
 class CSettings
 {
 public:
   static constexpr auto SETTING_AUDIOOUTPUT_HADESBINAURAL = "audiooutput.hadesbinaural";
-  bool GetBool(const std::string&) const { return true; }
+  static constexpr auto SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM = "audiooutput.hadesheadphoneroom";
+  bool GetBool(const std::string&) const { return headphones; }
+  int GetInt(const std::string& id) const { return id == SETTING_AUDIOOUTPUT_HADESHEADPHONEROOM ? room : -1; }
+  void SetInt(const std::string& id, int value); // (and who listens to it is told: ask_test.cpp)
+  bool headphones{false}; //!< (on, a room is made before anybody asks for it: some seconds here)
+  int room{0};
 };
 class CSettingsComponent
 {
@@ -80,7 +121,11 @@ public:
 class CSetting
 {
 public:
-  std::string GetId() const { return {}; }
+  explicit CSetting(std::string id = {}) : m_id(std::move(id)) {}
+  const std::string& GetId() const { return m_id; }
+
+private:
+  std::string m_id;
 };
 class CServiceBroker
 {

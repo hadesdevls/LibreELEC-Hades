@@ -446,11 +446,25 @@ void Mixed()
     At(10 + i);
     Stop(Film(alpha + "n" + std::to_string(i), "Number " + std::to_string(i)), 600);
   }
-  check("mixed: all that is kept is in the list", List().size() == 40 && List()[0].path == alpha + "n44");
-  check("mixed: and so many kept", Written::all.back()["videos"].size() == 40);
+  check("mixed: all that is kept is in the list", List().size() == 47 && List()[0].path == alpha + "n44");
+  check("mixed: and so many kept", Written::all.back()["videos"].size() == 47);
+  // Addresses as long as they can be do not fit all: the oldest ones go, and never what was just watched.
+  Written::each = 1024 * 1024 / 30;
+  At(60);
+  Stop(Film(alpha + "last", "The last"), 600);
+  check("mixed: what fits of them", Written::all.back()["videos"].size() == 27 && List()[0].path == alpha + "last");
+  Written::each = 0;
+  for (int i = 0; i < 90; ++i)
+  {
+    CDateTime::now = std::format("2026-12-30 11:{:02}:{:02}", i / 60, i % 60);
+    Stop(Film(alpha + "m" + std::to_string(i), "Further " + std::to_string(i)), 600);
+  }
+  check("mixed: and no more of them than the list has", Written::all.back()["videos"].size() == MAX_CONTINUE);
+  CDateTime::now = "2026-12-30 12:00:00";
+  Stop(Film(alpha + "last", "The last"), 600);
   for (size_t i = 0; i < MAX_CONTINUE; ++i)
     CVideoDatabase::going.push_back(Left("/storage/film" + std::to_string(i), "2026-12-29 10:00:00"));
-  check("mixed: but not without an end", List().size() == MAX_CONTINUE && List()[0].path == alpha + "n44");
+  check("mixed: but not without an end", List().size() == MAX_CONTINUE && List()[0].path == alpha + "last");
 }
 
 // What was left long ago stays in the list, and a row says no more than how many of it are of now.
@@ -474,6 +488,17 @@ void LongAgo()
   check("long ago: in the list, after those of the row", row() == std::pair(size_t{2}, 1) && Row() == "one resume | old resume");
   TakeOut(List()[0]);
   check("long ago: and back where the others are gone", row() == std::pair(size_t{1}, -1));
+  // As long as the user says. Nothing is forgotten: with another answer it is there again.
+  CVideoDatabase::going = {Left("/storage/now", "2026-12-30 09:00:00"), Left("/storage/autumn", "2026-10-15 21:00:00"), Left("/storage/old", "2025-02-01 21:00:00")};
+  int& days = state.profile.settings.days->now;
+  days = 31;
+  check("long ago: a month", row() == std::pair(size_t{3}, 1));
+  days = 92;
+  check("long ago: three", row() == std::pair(size_t{3}, 2));
+  days = 0;
+  check("long ago: for ever", row() == std::pair(size_t{3}, -1));
+  days = 183;
+  check("long ago: half a year, as always", row() == std::pair(size_t{3}, 2));
 }
 
 void Folders()

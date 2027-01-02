@@ -257,6 +257,9 @@ class Lg(Television):
         self.writes, self.code, self.answers, self.sound = writes, code, answers, sound
         self.keys = set()
         self.deaf = set()   # settings that it says yes to and does not change
+        self.given = {}     # what each key was given for
+        self.dark = False   # its screen alone
+        self.tells = True   # how its power is: an older one does not know that question
         self.mode = {'sdr': 'filmMaker', 'hdr': 'hdrCinema', 'dv': 'dolbyHdrCinema'}
         self.values = {m: {'backlight': 100 if k != 'sdr' else 50, 'contrast': 100 if k != 'sdr' else 85, 'brightness': 50, 'color': 50, 'sharpness': 0,
                            'peakBrightness': 'high', 'hdrDynamicToneMapping': 'on' if k == 'hdr' else 'off'} for k, all in self.MODES.items() for m in all}
@@ -290,6 +293,7 @@ class Lg(Television):
         return first & 15, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
 
     def talk(self, one):
+        may = []
         line, fields, _ = head_of(one)
         accept = base64.b64encode(hashlib.sha1((fields['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
         self.send(one, ('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n' % accept).encode())
@@ -306,8 +310,9 @@ class Lg(Television):
             self.asked.append(m.get('uri') or m['type'])
             if m['type'] == 'register':
                 known = self.register(one, m)
+                may = m['payload']['manifest']['permissions']
             elif m['type'] == 'request' and known:
-                self.request(one, m)
+                self.request(one, m, may)
             else:
                 self.text(one, {'type': 'error', 'id': m.get('id'), 'error': '401 not registered', 'payload': {}})
 
@@ -316,7 +321,9 @@ class Lg(Television):
         if 'signatures' in p.get('manifest', {}) or 'signed' in p.get('manifest', {}):
             self.text(one, {'type': 'error', 'id': m['id'], 'error': '403 Pairing rejected: blacklisted certificate detected', 'payload': {}})
             return False
-        if p.get('client-key') in self.keys:
+        # (one that asks for more than its owner said yes to is asked about again)
+        asks = set(p['manifest']['permissions'])
+        if p.get('client-key') in self.keys and asks <= self.given.get(p['client-key'], asks):
             self.text(one, {'type': 'registered', 'id': m['id'], 'payload': {'client-key': p['client-key']}})
             return True
         self.text(one, {'type': 'response', 'id': m['id'], 'payload': {'pairingType': 'PROMPT', 'returnValue': True}})
@@ -329,15 +336,26 @@ class Lg(Television):
             return False
         key = '%032x' % (0xabc0 + len(self.keys))
         self.keys.add(key)
+        self.given[key] = asks
         self.text(one, {'type': 'registered', 'id': m['id'], 'payload': {'client-key': key}})
         return True
 
-    def request(self, one, m):
+    def request(self, one, m, may):
         uri, p = m['uri'][len('ssap://'):], m.get('payload', {})
         out = {'returnValue': True}
         wrong = None
-        if uri == 'com.webos.service.tvpower/power/getPowerState':
-            out['state'] = 'Active' if self.power else 'Active Standby'
+        if uri == 'com.webos.service.tvpower/power/getPowerState' and self.tells:
+            out['state'] = 'Active Standby' if not self.power else 'Screen Off' if self.dark else 'Active'
+        elif uri in ('com.webos.service.tvpower/power/turnOffScreen', 'com.webos.service.tvpower/power/turnOnScreen'):
+            off = uri.endswith('OffScreen')
+            if 'CONTROL_TV_SCREEN' not in may:
+                wrong = '401 insufficient permissions'
+            else:
+                self.told.append(('screen', not off))
+                if off and p.get('standbyMode') != 'active':
+                    self.power = False
+                elif 'screen' not in self.deaf:
+                    self.dark = off
         elif uri == 'com.webos.applicationManager/getForegroundAppInfo':
             out['appId'] = 'com.webos.app.hdmi%d' % self.input if self.input else 'netflix'
         elif uri == 'audio/getVolume':
@@ -492,7 +510,7 @@ class Sony(Television):
     def __init__(self, address, folder=None, n=0, key='48213765'):
         super().__init__(address, folder, n)
         self.key = key
-        self.mode = 'custom'
+        self.mode, self.saving = 'custom', 'low'
         self.values = {m: {'brightness': 30, 'contrast': 90, 'color': 50, 'sharpness': 50, 'xtendedDynamicRange': 'low'} for m in self.MODES}
         self.listen(80, self.talk)
 
@@ -512,6 +530,8 @@ class Sony(Television):
             return answer([{'status': 'active' if self.power else 'standby'}])
         if (service, method) == ('system', 'getSystemInformation'):
             return answer([{'product': 'TV', 'model': 'K-65XR80', 'serial': '1234567'}])
+        if (service, method) == ('system', 'getPowerSavingMode'):
+            return answer([{'mode': self.saving}] if self.saving else None, None if self.saving else 12)
         if (service, method) == ('avContent', 'getPlayingContentInfo'):
             return answer([{'source': 'extInput:hdmi', 'title': 'HDMI %d' % self.input, 'uri': 'extInput:hdmi?port=%d' % self.input}]) if self.input else answer(wrong=7)
         if (service, method) == ('audio', 'getVolumeInformation'):
@@ -526,6 +546,8 @@ class Sony(Television):
         self.told.append((method, p))
         if method == 'setPowerStatus':
             self.power = p['status']
+        elif method == 'setPowerSavingMode':
+            self.saving = p['mode']
         elif method == 'setPlayContent':
             self.input = int(p['uri'][-1])
         elif method == 'setAudioVolume':

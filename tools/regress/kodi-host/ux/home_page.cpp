@@ -925,6 +925,110 @@ void Seasons()
   TestClock::at += std::chrono::milliseconds(260);
   Settle();
   check("season: another one, at its first that was not seen", Chosen(28330) == "episode12");
+
+  // Each season is shown again at the episode that the user left it at.
+  const auto to = [](int season)
+  {
+    Move(28320, season);
+    Frame();
+    TestClock::at += std::chrono::milliseconds(260);
+    Settle();
+  };
+  Start();
+  OpenPage(SERIES);
+  Settle();
+  Move(28330, 30);
+  to(0);
+  check("left: another season, at its own", Chosen(28330) == "episode11");
+  Move(28330, 2);
+  to(1);
+  check("left: the one before, where the user was", Chosen(28330) == "episode231" && On(28325).selected == 1);
+  to(0);
+  check("left: and the other one", Chosen(28330) == "episode13");
+  to(1);
+  to(0);
+  check("left: seen without moving, still there", Chosen(28330) == "episode13");
+  to(1);
+  Move(28320, 0);
+  Frame();
+  TestClock::at += std::chrono::milliseconds(260);
+  Frame();
+  check("left: its episodes are not there yet", On(28330).waits);
+  Move(28320, 1);
+  Frame();
+  TestClock::at += std::chrono::milliseconds(260);
+  Settle();
+  to(0);
+  check("left: gone on before they came, still there", Chosen(28330) == "episode13");
+  Move(28330, 0);
+  to(1);
+  to(0);
+  check("left: moved back to its first", Chosen(28330) == "episode11");
+  to(2);
+  check("left: the specials, at their own", Chosen(28330) == "episode100");
+
+  // It comes along to somebody's page and back, and it is of this series alone.
+  to(0);
+  OpenPage(ANA);
+  Settle();
+  page.OnBack(0);
+  Settle();
+  check("left: back from somebody, the season that is shown", Chosen(28320) == "season1" && Chosen(28330) == "episode11");
+  to(1);
+  check("left: back from somebody, the others", Chosen(28330) == "episode231");
+  to(0);
+  check("left: back from somebody, that one once more", Chosen(28330) == "episode11");
+  page.OnBack(0);
+  OpenPage(SERIES);
+  Settle();
+  check("left: opened again, at the one to watch", Chosen(28330) == "episode201");
+  to(0);
+  to(1);
+  check("left: and nothing of before", Chosen(28330) == "episode201");
+
+  // An episode that is gone is not looked for, and one that nobody went to is no place to stay at.
+  Move(28330, 30);
+  to(0);
+  std::erase_if(CVideoDatabase::episodes, [](const auto& video) { return video.id == 231; });
+  to(1);
+  check("left: at one that is gone", Chosen(28330) == "episode201");
+  to(0);
+  of(201).plays = 1;
+  On(28301).waits = true;
+  Settle();
+  to(1);
+  check("left: where nobody moved, what is to be watched by now", Chosen(28330) == "episode202");
+
+  // What was just watched goes before all that.
+  Start();
+  OpenPage(SERIES);
+  Settle();
+  Move(28330, 30);
+  to(0);
+  page.active = false;
+  of(201).plays = 1;
+  of(201).when = "2026-12-30";
+  CGUIMessage init(GUI_MSG_WINDOW_INIT, 0, page.id);
+  page.OnMessage(init);
+  On(28301).waits = true;
+  Settle();
+  check("left: after a video, at the next one", Chosen(28320) == "season2" && Chosen(28330) == "episode202");
+  to(0);
+  to(1);
+  check("left: and it stays so", Chosen(28330) == "episode202");
+
+  // The file of the window is read again.
+  Move(28330, 30);
+  to(0);
+  Move(28330, 1);
+  page.reads = true;
+  page.OnMessage(init);
+  Settle();
+  check("left: read again, the season that is shown", Chosen(28320) == "season1" && Chosen(28330) == "episode12");
+  to(1);
+  check("left: read again, the others", Chosen(28330) == "episode231");
+  to(0);
+  check("left: read again, that one once more", Chosen(28330) == "episode12");
 }
 
 void Playing()
@@ -1128,6 +1232,12 @@ void Shapes()
   page.active = false;
   again();
   check("shape: back from nothing, where one was", Chosen(28330) == "episode231");
+  Move(28330, 1);
+  page.active = false;
+  of(202).plays = 1;
+  of(202).when = "2026-12-31";
+  again();
+  check("shape: back from one that the user went to, at the next one", Chosen(28330) == "episode203");
 
   page.active = false;
   Did();

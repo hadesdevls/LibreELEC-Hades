@@ -229,6 +229,21 @@ struct CXBMCTinyXML
     return true;
   }
 };
+// How a file is kept whole has its own test (settings/kept_test.cpp): here it is read and saved.
+namespace KODI::UTILS::KEPT
+{
+enum class State { MISSING, READ, PARTS, LOST };
+enum Kind { SETTINGS, ADDON };
+State Load(const string& file, Kind, CXBMCTinyXML& doc, const string& = {})
+{
+  return doc.LoadFile(file) ? State::READ : State::MISSING;
+}
+bool Save(const string& file, Kind, CXBMCTinyXML& doc)
+{
+  return doc.SaveFile(file);
+}
+} // namespace KODI::UTILS::KEPT
+namespace KEPT = KODI::UTILS::KEPT;
 struct CFileItem
 {
   string path;
@@ -309,6 +324,7 @@ struct CAddon : enable_shared_from_this<CAddon>
   shared_ptr<Info> m_addonInfo{make_shared<Info>()};
   explicit CAddon(string id) : name(move(id)) {}
   string ID() const { return name; }
+  string Name() const { return name; }
   string Path() const { return name; }
   string Profile() const { return "special://profile/addon_data/" + name + "/"; }
   bool InitSettings(unsigned);
@@ -531,6 +547,7 @@ struct CProfileManager
   string GetDatabaseFolder() const;
   const CProfile& GetCurrentProfile() const;
   CProfile* GetProfile(unsigned index);
+  int GetProfileIndexById(int id) const;
   size_t GetNumberOfProfiles() const { return m_profiles.size(); }
   bool DeleteProfile(unsigned);
   bool Save() { ++readyWrites; return profileWriteOk; }
@@ -1516,6 +1533,7 @@ void checkPendingDocuments()
 
 // (whose key it is, network/hadesweb/InputLevel.h: input_test.cpp has that)
 namespace HADESWEB { struct CInputLevel { static void Taken() {} }; }
+namespace KODI::SETTINGS { void TellRepaired() {} }
 #include "skin_profile.inc"
 
 void checkProfileSession()
@@ -2170,10 +2188,10 @@ void checkProfileMessages()
   account->m_profiles.push_back({33, "2"});
   duringClose = [&]
   {
-    deliverProfile(2);
+    deliverProfile(33);
     account->LoadMasterProfileForLogin();
   };
-  deliverProfile(1);
+  deliverProfile(17);
   drain();
   check("a nested load message cannot stop services or select a different account",
         started == 1 && loaded == 1 && serviceStops == 1 && profile == 1 && ready == 1);

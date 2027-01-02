@@ -8,7 +8,7 @@
 
 namespace
 {
-Checks kinds, copies, asking, answers, away, focus, chooser, places, first, chosen, own;
+Checks kinds, copies, asking, answers, away, focus, chooser, places, first, chosen, shape, own, sections;
 
 using KODI::HOME::Content;
 using KODI::HOME::Entry;
@@ -72,6 +72,9 @@ void Reply(const std::string& url) { CDirectoryProvider::Reply(url, RequestOf(ur
 
 // Home with the skin around its rows: the places are those that there were when its file was loaded, and
 // what a state shows or hides is there on the next frame.
+// The list of posters that have the words of an episode under them
+int Worded(const std::string& section, int slot) { return 100000 + Id(section, slot, 1); }
+
 struct Rows : Home
 {
   int loaded{};
@@ -79,6 +82,7 @@ struct Rows : Home
   Rows()
   {
     CDirectoryProvider::held = true;
+    state.gui.skin->flags["HomeMenuNoVideosButton"] = true;
     Section("movies");
   }
   void Section(const std::string& id)
@@ -112,6 +116,8 @@ struct Rows : Home
         if (loaded != inits)
           for (int part = 1; part < 4; ++part)
             places.insert(Id(section, slot, part));
+        if (loaded != inits)
+          places.insert(Worded(section, slot));
         if (!state.empty() && state != "ready" && state != "hidden")
           visible.insert(Id(section, slot, 4));
         else
@@ -1218,6 +1224,7 @@ void Held()
   h.Row(recent, "Recent", Where::MOVIES);
   h.Row(popular, "Popular", Where::MOVIES);
   h.Row(films, "Films", Where::TVSHOWS);
+  h.Row(best, "Mix / Best", Where::OWN);
   h.Open();
   const auto hold = [&](const char* section, int control)
   {
@@ -1240,6 +1247,7 @@ void Held()
   chooser("held on Movies: the page, on its first row", hold("movies", 9000) && stands() == "Recent");
   chooser("held on TV shows: on that of TV shows", hold("tvshows", 9000) && stands() == "Films");
   chooser("held on Videos, without rows: the page all the same", hold("video", 9000));
+  chooser("held on an entry of its own, after the others: on its first row", hold("own1", 9000) && stands() == "Best");
   chooser("nothing on an entry that has none", !hold("music", 9000) && trace.opened.empty());
   chooser("nor on a card, which has its own menu", !hold("movies", Id("movies", 1, 1)) && trace.opened.empty());
   g_passwordManager.allowEdit = false;
@@ -1512,6 +1520,12 @@ void Places()
   p.Key(ACTION_MOVE_UP);
   p.Key(ACTION_NAV_BACK);
   places("left there", p.Get("Text") == "65973" && p.Line("Recent").Get("Moving").empty() && p.Lines()[2] == "Recent");
+  // One of the search is beside the first of Movies, and neither has an order of a section to stay in.
+  const auto between = Saved();
+  p.Press("Fire", {{"116"}});
+  p.Key(ACTION_MOVE_DOWN);
+  places("nor from the search into Movies", p.Lines()[1] == "Fire" && p.Focused() == "Fire" && Saved() == between);
+  p.Key(ACTION_NAV_BACK);
   p.Select("Fire");
   p.Click(ID_LINES, {{"116"}});
   p.Key(ACTION_MOVE_UP);
@@ -1521,11 +1535,12 @@ void Places()
   // Another place, a name, and off
   p.Press("Popular", {{"65971"}, {"3"}});
   places("in another place", dialog.entries == Strings{"20343", "3", "65964, Alpha", "10000 / 66007", "10000 / 66008"} &&
-         p.Line("Popular").Get("Section") == "3" && p.Focused() == "Popular");
+         p.Line("31148").Get("Section") == "3" && p.Lines()[6] == "136" && p.Lines()[7] == "Popular" &&
+         p.Line("Popular").Get("Section").empty());
   p.Press("Popular", {{"118"}}, {{"The best"}});
   places("another name", p.Focused() == "The best" && CGUIKeyboardFactory::shown == 1);
   p.Press("Recent", {{"1210"}});
-  places("the next one takes its place", p.Lines() == Strings{"Fire", "Find", "New", "The best", "10005"} && p.Focused() == "New");
+  places("the next one takes its place", p.Lines() == Strings{"Fire", "Find", "New", "31148", "20094", "136", "The best", "10005"} && p.Focused() == "New");
   p.Press("10005", {{"1210"}});
   places("the last one: the one before", dialog.entries == Strings{"116", "1210"} && p.Focused() == "The best");
   p.Select("The best");
@@ -1607,6 +1622,8 @@ struct FirstPage : Rows
     }
   }
   std::string Shows() { return Prop("first.Shows"); }
+  // The order that the file of the skin was loaded with
+  static const KODI::HOME::Order& Loaded() { return taken; }
   // The names of the rows that are seen, from the top
   std::string Seen()
   {
@@ -1961,6 +1978,8 @@ void FirstRowsChosen()
   FirstPage h;
   Chooser p(h);
   windows.library = {LIBRARY_HAS_MOVIES, LIBRARY_HAS_TVSHOWS};
+  // (without the rows that the sections have by themselves: SectionsChosen())
+  state.gui.skin->flags["HomeMenuNoMovieButton"] = state.gui.skin->flags["HomeMenuNoTVShowButton"] = true;
   CVideoDatabase::genres = {"Science Fiction", "Drama"};
   h.Has("films", {"Ember"});
   h.Row(recent, "Alpha / Recent", Where::ROW);
@@ -1991,14 +2010,14 @@ void FirstRowsChosen()
   p.Key(ACTION_SELECT_ITEM);
 
   p.Press(newFilms, {{"1210"}});
-  chosen("off", dialog.entries == Strings{"116", "1210"} && p.Lines()[0] == continues && p.Focused() == continues &&
+  chosen("off", dialog.entries == Strings{"116", "66503", "1210"} && p.Lines()[0] == continues && p.Focused() == continues &&
          h.Order().find("lfilms") == std::string::npos);
   p.Press(continues, {{"67618"}});
-  chosen("only with the library", dialog.entries == Strings{"116", "67618", "1210"} &&
+  chosen("only with the library", dialog.entries == Strings{"116", "66502", "66501", "67618", "1210"} &&
          state.gui.skin->flags["hades_continue_library_only"] && KODI::HOME::going.renewed == 1);
   KODI::HOME::going.known = true;
   p.Press(continues, {{"67620"}});
-  chosen("what is known of add-ons is forgotten", dialog.entries == Strings{"116", "67619", "67620", "1210"} &&
+  chosen("what is known of add-ons is forgotten", dialog.entries == Strings{"116", "66502", "66501", "67619", "67620", "1210"} &&
          KODI::HOME::going.forgotten == 1);
   p.Press(continues, {{"67619"}});
   chosen("and is there again", !state.gui.skin->flags["hades_continue_library_only"]);
@@ -2046,6 +2065,124 @@ void FirstRowsChosen()
   p.Open("add");
   p.Press(continues);
   chosen("no more than fit", trace.notices.back() == continues + ": 65969" && h.Order() == all);
+  p.OnDeinitWindow(WINDOW_HOME);
+}
+
+// How long something stays in "Continue watching", from the menu of its row
+void DaysOfRow()
+{
+  FirstPage h;
+  Chooser p(h);
+  windows.library = {LIBRARY_HAS_MOVIES};
+  h.Has("continue", {"Meridian"}, "resume");
+  h.Open("hades");
+  jobs.Run();
+  h.Frame();
+  p.Open();
+  h.Leave(WINDOW_HADES_ROWS);
+  auto& settings = state.profile.settings;
+  p.Press(continues, {{"66501"}, {"66500"}});
+  chosen("how long: with the one of now", dialog.heading == "66495" && dialog.entries == Strings{"66497", "66498", "66499", "66500", "20422"} &&
+        dialog.focused == 2);
+  chosen("a year", settings.days->now == 366 && settings.saved == 366);
+  p.Press(continues, {{"66501"}, {""}});
+  chosen("left as it was", settings.days->now == 366 && dialog.focused == 3);
+  p.OnDeinitWindow(WINDOW_HOME);
+}
+
+// The pictures of a row, upright or wide, as the user wants them
+void ShapesOfRows()
+{
+  const std::string pictures = "hades.home.shapes.7";
+  FirstPage h;
+  Chooser p(h);
+  const auto saved = [&]() -> std::string& { return state.gui.skin->values[pictures]; };
+  const auto home = [&]
+  {
+    p.OnDeinitWindow(WINDOW_HOME);
+    h.Back();
+    for (int i = 0; i < 6; ++i)
+    {
+      jobs.Run();
+      h.Frame();
+    }
+  };
+  const auto edit = [&]
+  {
+    p.Open();
+    h.Leave(WINDOW_HADES_ROWS);
+  };
+  windows.library = {LIBRARY_HAS_MOVIES, LIBRARY_HAS_TVSHOWS};
+  h.Has("continue", {"Meridian", "Tides 2x05"}, "resume");
+  h.Has("films", {"Ember"});
+  h.Row(recent, "Alpha / Recent", Where::MOVIES);
+  h.Row(genres, "Alpha / Genres", Where::MOVIES);
+  h.Row(series, "Alpha / Series", Where::ROW);
+  addons.pages[recent] = Films(recent, 3);
+  addons.pages[genres] = Folders(genres, {"Drama", "War"});
+  addons.pages[series] = Films(series, 2);
+  for (auto& item : addons.pages[series].items)
+    item.GetVideoInfoTag()->m_type = "episode";
+  h.Open("hades");
+  jobs.Run();
+  h.Frame();
+  Reply(series);
+  h.Frame();
+  shape("as they come", h.Prop("first.1.Look") == "landscape" && h.Prop("first.2.Look") == "landscape" && h.Prop("first.3.Look") == "poster" &&
+        saved().empty());
+  const int words = Worded("first", 1), wide = Id("first", 1, 2);
+  h.Focus(wide);
+  h.lists[wide].selected = 1;
+  h.Frame();
+  edit();
+  p.Press(continues, {{"66502"}});
+  shape("posters, for what goes on", saved() == "v1:pcontinue" && trace.notices.back() == continues + ": 66504");
+  home();
+  shape("with the words of the episode, in their list", h.Prop("first.1.Look") == "worded" && h.Cards(words).size() == 2 &&
+        h.lists[wide].items.empty());
+  shape("the focus goes along", h.focused == words && h.IsRowFocused());
+  h.lists[words].selected = 1;
+  h.Frame();
+  shape("it is a row as the others", h.Hero() == "Tides 2x05");
+  h.Trip();
+  h.Frame();
+  h.Frame();
+  shape("and the way back is to it", h.focused == words && h.lists[words].selected == 1);
+  edit();
+  p.Press(continues, {{"66503"}});
+  shape("wide again is as it came: nothing is kept of it", saved().empty() && trace.notices.back() == continues + ": 66505");
+  home();
+  shape("and wide it is", h.Prop("first.1.Look") == "landscape" && h.Cards(wide).size() == 2 && h.lists[words].items.empty() && h.focused == wide);
+
+  edit();
+  p.Press(newFilms, {{"66503"}});
+  shape("films, wide", saved() == "v1:wfilms");
+  p.Press("Series", {{"66502"}});
+  shape("episodes of an add-on, as posters", saved() == "v1:wfilms,p" + Key(series));
+  p.Press("Recent", {{""}});
+  shape("not one that was never seen: nobody knows what it lists", dialog.entries == Strings{"116", "65971", "118", "1210"});
+  home();
+  shape("each one its own", h.Prop("first.3.Look") == "landscape" && h.Prop("first.2.Look") == "worded" && h.Cards(Worded("first", 2)).size() == 3);
+  h.Open("movies");
+  jobs.Run();
+  h.Frame();
+  Reply(recent);
+  h.Frame();
+  Reply(genres);
+  h.Frame();
+  edit();
+  p.Press("Recent", {{"66503"}});
+  shape("once it was", saved() == "v1:wfilms,p" + Key(series) + ",w" + Key(recent) && dialog.entries == Strings{"116", "66503", "65971", "118", "1210"});
+  p.Press("Genres", {{""}});
+  shape("names of folders have no pictures", dialog.entries == Strings{"116", "65971", "118", "1210"});
+  p.Press("Series", {{"66503"}});
+  shape("wide, of what an add-on lists, is kept: tomorrow it may list something else", saved() == "v1:wfilms,w" + Key(recent) + ",w" + Key(series));
+  p.Press("Recent", {{"1210"}});
+  shape("a row that goes takes its own", saved() == "v1:wfilms,w" + Key(series));
+  p.Press(newFilms, {{"1210"}});
+  shape("one of the library is there when it is back", saved() == "v1:wfilms,w" + Key(series));
+  p.Press("Series", {{"66502", [&] { saved() = "v1:plast"; }}});
+  shape("not over the change of somebody else", saved() == "v1:plast" && trace.notices.back() == "Series: 66020");
   p.OnDeinitWindow(WINDOW_HOME);
 }
 
@@ -2131,6 +2268,300 @@ void OwnTree()
   own("it is not offered twice", p.Lines() == Strings{"Alpha", "Mix", "Videos", "Alpha / Find", "Alpha / Fire"});
   p.OnDeinitWindow(WINDOW_HOME);
 }
+
+std::string& SectionSetting() { return state.gui.skin->values["hades.home.rows.7"]; }
+
+// The setting with the order of the sections by itself
+void SectionOrder()
+{
+  using KODI::HOME::SectionRows;
+  const std::string a = Key(recent), b = Key(popular);
+  const auto all = [](const SectionRows& rows)
+  {
+    Strings names;
+    for (size_t i = 0; i < rows.Count(); ++i)
+      names.push_back(rows[i]);
+    return names;
+  };
+  const Strings usual{"categories", "inprogress", "recentlyadded", "unwatched", "random", "genres", "sets"};
+  const auto with = [&usual](size_t at, const Strings& more)
+  {
+    auto rows = usual;
+    rows.insert(rows.begin() + at, more.begin(), more.end());
+    return rows;
+  };
+  sections("without a setting, as they come", all(SectionRows::Read({}, "movies", {a, b})) == with(7, {a, b}));
+  sections("of the videos", all(SectionRows::Read({}, "videos", {a})) == Strings{"categories", "sources", "playlists", a});
+  sections("as it comes it is not written", SectionRows::Read({}, "movies", {a, b}).Save({}, {a, b}).empty());
+  auto rows = SectionRows::Read({}, "movies", {a, b});
+  sections("one among them", rows.Swap(6, 7) && rows.Swap(6, 5) && all(rows) ==
+           Strings{"categories", "inprogress", "recentlyadded", "unwatched", "random", a, "genres", "sets", b});
+  const auto saved = rows.Save({}, {a, b});
+  sections("as it is written", saved == "v1:movies=categories,inprogress,recentlyadded,unwatched,random," + a + ",genres,sets," + b);
+  sections("and read", all(SectionRows::Read(saved, "movies", {a, b})) == all(rows));
+  sections("the others stay as they come", all(SectionRows::Read(saved, "tvshows", {b})) ==
+           Strings{"categories", "inprogress", "recentlyaddedepisodes", "unwatched", "genres", "studios", b});
+  auto shown = SectionRows::Read(saved, "tvshows", {});
+  shown.Swap(0, 1);
+  const auto both = shown.Save(saved, {});
+  sections("two sections", both == saved + ";tvshows=inprogress,categories,recentlyaddedepisodes,unwatched,genres,studios" &&
+           all(SectionRows::Read(both, "movies", {a, b})) == all(rows) && all(SectionRows::Read(both, "tvshows", {})) == all(shown));
+  shown.Swap(0, 1);
+  sections("back as it came, and gone", shown.Save(both, {}) == saved);
+  sections("the order of the setting and not that of the keys", all(SectionRows::Read(saved, "movies", {b, a})) == all(rows));
+  const auto fewer = SectionRows::Read(saved, "movies", {b});
+  sections("one of the user that is gone", all(fewer) == with(7, {b}) && fewer.Save(saved, {b}).empty());
+  const std::string c = Key(series);
+  sections("a new one after the last of the user", all(SectionRows::Read("v1:movies=categories," + a + ",inprogress,recentlyadded,unwatched,random,genres,sets",
+           "movies", {a, c})) == with(1, {a, c}));
+  sections("one of the section that the setting does not know goes after the one before it",
+           all(SectionRows::Read("v1:movies=sets," + a + ",inprogress,categories,genres", "movies", {a})) ==
+           Strings{"sets", a, "inprogress", "recentlyadded", "unwatched", "random", "categories", "genres"});
+  sections("what is twice, and what is nothing", all(SectionRows::Read("v1:movies=inprogress,inprogress,studios,,x y,categories," + b + ",,", "movies", {a})) ==
+           Strings{"inprogress", "recentlyadded", "unwatched", "random", "genres", "sets", "categories", a});
+  for (const auto& broken : {std::string("v2:movies=sets,categories"), std::string("movies=sets,categories"), std::string("v1:"), std::string("v1:;;movies"),
+                             "v1:movies=sets,categories," + std::string(9000, 'x')})
+    sections("a setting that says nothing", all(SectionRows::Read(broken, "movies", {a})) == with(7, {a}));
+  sections("a name that starts the same", all(SectionRows::Read("v1:xmovies=sets;movies=sets,categories", "movies", {})).front() == "sets" &&
+           all(SectionRows::Read("v1:xmovies=sets", "movies", {})) == usual);
+  auto still = SectionRows::Read({}, "movies", {});
+  sections("nothing to swap", !still.Swap(0, 0) && !still.Swap(0, 7) && !still.Swap(7, 0) && all(still) == usual);
+}
+
+// The page where it is chosen
+void SectionsChosen()
+{
+  FirstPage h;
+  Chooser p(h);
+  auto& flags = state.gui.skin->flags;
+  flags["HomeMenuNoVideosButton"] = false;
+  windows.library = {LIBRARY_HAS_MOVIES};
+  h.Row(recent, "Alpha / Recent", Where::MOVIES);
+  h.Row(popular, "Alpha / Popular", Where::MOVIES);
+  h.Row(series, "Alpha / New", Where::TVSHOWS);
+  h.Open("movies");
+  p.Open();
+  const Strings first{continues, newFilms, newEpisodes, shortcuts};
+  const Strings movies{"31148", "31010", "20386", "31007", "31006", "135", "31075"};
+  const auto is = [&](const Strings& section)
+  {
+    const auto shown = p.Lines();
+    return shown.size() == first.size() + section.size() + 4 &&
+           std::equal(section.begin(), section.end(), shown.begin() + static_cast<long>(first.size()));
+  };
+  auto with = movies;
+  with.insert(with.end(), {"Recent", "Popular"});
+  sections("the rows of a section, and then the user's", is(with));
+  const auto line = [&](const std::string& row) -> const CFileItem&
+  {
+    for (const auto& item : p.lists[ID_LINES].items)
+      if (item->Get("Row") == row)
+        return *item;
+    STOP();
+  };
+  sections("how they are told", line("movies.categories").Get("Kind") == "library" && line("movies.categories").Get("Section") == "342" &&
+           line("movies.sets").Get("Section").empty() && line("movies.sets").label2 == "14022" && p.Line("Recent").Get("Section").empty() &&
+           p.Line("New").Get("Section") == "20343" && line("videos.categories").Get("Section") == "3");
+  sections("none of a library that has nothing", std::ranges::none_of(p.lists[ID_LINES].items, [](const auto& item)
+                                                                       { return item->Get("Row").starts_with("tvshows."); }));
+  sections("it is not written for having been looked at", SectionSetting().empty());
+
+  // Up, past those of the section
+  const auto pins = Saved();
+  p.Press("Recent", {{"116"}});
+  for (int i = 0; i < 4; ++i)
+    p.Key(ACTION_MOVE_UP);
+  sections("the user's under the new ones", is({"31148", "31010", "20386", "Recent", "31007", "31006", "135", "31075", "Popular"}) &&
+           p.Focused() == "Recent" && p.Line("Recent").Get("Moving") == "yes");
+  const auto order = "v1:movies=categories,inprogress,recentlyadded," + Key(recent) + ",unwatched,random,genres,sets," + Key(popular);
+  sections("as it is kept", SectionSetting() == order && Saved() == pins);
+  for (int i = 0; i < 4; ++i)
+    p.Key(ACTION_MOVE_UP);
+  sections("to the top, and no further", is({"Recent", "31148", "31010", "20386", "31007", "31006", "135", "31075", "Popular"}) && p.Focused() == "Recent");
+  for (int i = 0; i < 3; ++i)
+    p.Key(ACTION_MOVE_DOWN);
+  p.Key(ACTION_SELECT_ITEM);
+  sections("and back", SectionSetting() == order);
+
+  // One of the section
+  p.Press("31075", {{"116"}});
+  p.Key(ACTION_MOVE_UP);
+  sections("one of the section", dialog.entries == Strings{"116", "1210"} &&
+           is({"31148", "31010", "20386", "Recent", "31007", "31006", "31075", "135", "Popular"}));
+  p.Key(ACTION_MOVE_DOWN);
+  p.Key(ACTION_MOVE_DOWN);
+  p.Key(ACTION_MOVE_DOWN);
+  const auto last = SectionSetting();
+  sections("not into another section", p.Lines()[first.size() + 8] == "31075" && p.Lines()[first.size() + 9] == "New");
+  p.Key(ACTION_MOVE_DOWN);
+  sections("nothing is written then", SectionSetting() == last);
+  p.Key(ACTION_MOVE_UP);
+  p.Key(ACTION_NAV_BACK);
+  sections("the order of before", SectionSetting() == order);
+
+  // Away with one, which keeps its place
+  p.Press("31007", {{"1210"}});
+  sections("off Home", flags["home_no_movies_unwatched_widget"] && is({"31148", "31010", "20386", "Recent", "31006", "135", "31075", "Popular"}) &&
+           p.Focused() == "31006" && SectionSetting() == order);
+  p.Press("Recent", {{"116"}});
+  p.Key(ACTION_MOVE_DOWN);
+  p.Key(ACTION_SELECT_ITEM);
+  sections("past one that is not there", is({"31148", "31010", "20386", "31006", "Recent", "135", "31075", "Popular"}));
+  p.Press("Recent", {{"116"}});
+  p.Key(ACTION_MOVE_UP);
+  p.Key(ACTION_SELECT_ITEM);
+  p.Click(28301);
+  const auto offers = p.Lines();
+  sections("and offered again, after those of the first page", p.Get("Page") == "addons" && p.Get("Text") == "67617" &&
+           line("movies.unwatched").Get("Section") == "342" && line("movies.unwatched").Get("Kind") == "library" &&
+           std::ranges::count(offers, "31007") == 1 && std::ranges::count(offers, "31006") == 0);
+  p.Press("31007");
+  sections("where it was", p.Get("Page") == "rows" && !flags["home_no_movies_unwatched_widget"] && p.Focused() == "31007" &&
+           is({"31148", "31010", "20386", "Recent", "31007", "31006", "135", "31075", "Popular"}) && SectionSetting() == order);
+
+  // Two of the user, one past the other
+  p.Press("Popular", {{"116"}});
+  for (int i = 0; i < 5; ++i)
+    p.Key(ACTION_MOVE_UP);
+  sections("one of the user past another", is({"31148", "31010", "20386", "Popular", "Recent", "31007", "31006", "135", "31075"}) &&
+           Saved().find(Key(popular)) < Saved().find(Key(recent)));
+  p.Key(ACTION_SELECT_ITEM);
+  p.Press("Popular", {{"1210"}});
+  sections("one of the user is gone", is({"31148", "31010", "20386", "Recent", "31007", "31006", "135", "31075"}) && p.Focused() == "Recent");
+  p.Press("Recent", {{"65971"}, {"20343"}});
+  sections("in another section, after the last one of the user", p.Lines().size() == first.size() + 7 + 5 && p.Focused() == "Recent" &&
+           p.Lines()[first.size() + 7] == "New" && p.Lines()[first.size() + 8] == "Recent");
+
+  // Those of the videos are always there.
+  p.lists[ID_LINES].selected = static_cast<int>(p.Lines().size()) - 1;
+  p.Click(ID_LINES, {{"116"}});
+  p.Key(ACTION_MOVE_UP);
+  sections("one of the videos", dialog.entries == Strings{"116"} && SectionSetting().ends_with("videos=categories,playlists,sources"));
+  p.Key(ACTION_MOVE_DOWN);
+  p.Key(ACTION_SELECT_ITEM);
+  sections("and back", SectionSetting().find("videos") == std::string::npos);
+  p.OnDeinitWindow(WINDOW_HOME);
+
+  // Nobody else's change is lost: with the menu open it is read again before the row moves, and with the
+  // row moving nothing is written over it.
+  p.Open();
+  p.Press("31148", {{"116", [] { SectionSetting() = "v1:movies=sets,categories"; }}});
+  p.Key(ACTION_MOVE_UP);
+  sections("from the order of somebody else", SectionSetting() ==
+           "v1:movies=categories,sets,inprogress,recentlyadded,unwatched,random,genres");
+  SectionSetting() = "v1:movies=genres,categories";
+  p.Key(ACTION_MOVE_DOWN);
+  sections("not over the change of somebody else", SectionSetting() == "v1:movies=genres,categories");
+  p.Key(ACTION_SELECT_ITEM);
+  p.OnDeinitWindow(WINDOW_HOME);
+
+  // The page of before 3.1 has sections too.
+  SectionSetting().clear();
+  flags["hades_classic_home"] = true;
+  Saved().clear();
+  p.Open();
+  sections("without any of the user", p.Get("Page") == "rows" && p.Lines() == Strings{"31148", "31010", "20386", "31007", "31006", "135", "31075",
+                                                                                     "31148", "20094", "136"});
+  p.OnDeinitWindow(WINDOW_HOME);
+  flags["HomeMenuNoMovieButton"] = true;
+  p.Open();
+  sections("none of a section that is not in the menu", p.Get("Page") == "addons" &&
+           std::ranges::none_of(p.lists[ID_LINES].items, [](const auto& item) { return item->Get("Kind") == "library"; }));
+  p.OnDeinitWindow(WINDOW_HOME);
+  flags["HomeMenuNoMovieButton"] = false;
+  windows.library.clear();
+  p.Open();
+  sections("without a library there is nothing to put in order", p.Get("Page") == "addons");
+  p.OnDeinitWindow(WINDOW_HOME);
+}
+
+// And Home with it
+void SectionsOnHome()
+{
+  FirstPage h;
+  Chooser p(h);
+  auto& flags = state.gui.skin->flags;
+  windows.library = {LIBRARY_HAS_MOVIES, LIBRARY_HAS_TVSHOWS};
+  h.Row(recent, "Alpha / Recent", Where::MOVIES);
+  h.Row(popular, "Alpha / Popular", Where::MOVIES);
+  h.Open("movies");
+  sections("as it comes the file is not touched", h.Loaded().empty() && h.loads == 1 && h.Prop("movies.Headed").empty());
+  h.Trip();
+  sections("nor read again", h.loads == 1);
+
+  const auto change = [&](const std::string& setting)
+  {
+    h.Leave(WINDOW_HADES_ROWS);
+    SectionSetting() = setting;
+    h.Back();
+    h.Frame();
+    h.Frame(500ms);
+  };
+  change("v1:movies=categories," + Key(popular) + ",inprogress," + Key(recent) + ",recentlyadded,unwatched,random,genres,sets");
+  // (two places to spare, which go after the last one of the user)
+  sections("the file is read again, in that order", h.loads == 2 && h.Loaded() == KODI::HOME::Order{{"movies",
+           {"categories", "1", "inprogress", "2", "3", "4", "recentlyadded", "unwatched", "random", "genres", "sets"}}});
+  sections("and each row in its place", h.Prop("movies.1.Label") == "Popular" && h.Prop("movies.2.Label") == "Recent" && h.Prop("movies.Headed").empty());
+  h.Trip();
+  sections("once", h.loads == 2);
+
+  // Two of the user change places: the file is as good as it was.
+  change("v1:movies=categories," + Key(recent) + ",inprogress," + Key(popular) + ",recentlyadded,unwatched,random,genres,sets");
+  sections("another in the same place", h.loads == 2 && h.Prop("movies.1.Label") == "Recent" && h.Prop("movies.2.Label") == "Popular");
+
+  // The categories have a title where they are not the first.
+  change("v1:movies=" + Key(recent) + ",categories,inprogress," + Key(popular) + ",recentlyadded,unwatched,random,genres,sets");
+  sections("something before the categories", h.loads == 3 && h.Prop("movies.Headed") == "1" && h.Prop("tvshows.Headed").empty());
+  const auto starts = [&]
+  {
+    h.focused = 9000;
+    p.Open();
+    const auto& at = *p.lists[ID_LINES].items[p.lists[ID_LINES].selected];
+    auto name = at.Get("Row") + "/" + at.label;
+    p.OnDeinitWindow(WINDOW_HOME);
+    windows.active = WINDOW_HOME;
+    return name;
+  };
+  sections("the page opens at the first row of what the menu is at", starts() == "/Recent");
+  change("v1:movies=inprogress,categories,recentlyadded,unwatched,random,genres,sets");
+  sections("another of the section", h.Prop("movies.Headed") == "1" && starts() == "movies.inprogress/31010");
+  flags["home_no_movies_inprogress_widget"] = true;
+  h.Trip(WINDOW_SKIN_SETTINGS);
+  sections("one that is not there is before nothing", h.Prop("movies.Headed").empty() && starts() == "movies.categories/31148");
+  flags["home_no_movies_inprogress_widget"] = false;
+
+  // One less, on Home itself
+  change("v1:movies=categories," + Key(popular) + ",inprogress," + Key(recent) + ",recentlyadded,unwatched,random,genres,sets");
+  const int loads = h.loads;
+  h.Edit([](Config& config) { config.pins.Remove(config.pins.Find(Key(popular))); return true; });
+  h.Frame();
+  h.Frame(500ms);
+  sections("one less, and the other stays where it was", h.loads == loads + 1 && h.Prop("movies.1.Label") == "Recent" &&
+           h.Loaded().at("movies") == Strings{"categories", "inprogress", "1", "2", "3", "4", "recentlyadded", "unwatched", "random", "genres", "sets"});
+
+  change({});
+  sections("as it came", h.Loaded().empty() && h.Prop("movies.Headed").empty());
+
+  // Also for somebody with no row of an add-on, and with the page of before 3.1
+  Saved().clear();
+  flags["hades_classic_home"] = true;
+  change("v1:tvshows=studios,categories,inprogress,recentlyaddedepisodes,unwatched,genres");
+  sections("without any of the user", h.Loaded() == KODI::HOME::Order{{"tvshows",
+           {"studios", "categories", "inprogress", "recentlyaddedepisodes", "unwatched", "genres"}}} && h.Prop("tvshows.Headed") == "1");
+  change({});
+  sections("and back", h.Loaded().empty() && h.Prop("tvshows.Headed").empty());
+  flags["hades_classic_home"] = false;
+
+  // Another profile, whose order is its own
+  change("v1:movies=sets,categories,inprogress,recentlyadded,unwatched,random,genres");
+  sections("one profile", !h.Loaded().empty());
+  h.Leave(WINDOW_SETTINGS_MENU);
+  state.profile.id = 19;
+  h.Back();
+  h.Frame();
+  sections("and another", h.Loaded().empty() && h.Prop("movies.Headed").empty());
+  state.profile.id = 7;
+}
 } // namespace
 
 int main()
@@ -2149,13 +2580,18 @@ int main()
   Groups();
   First();
   FirstRowsChosen();
+  DaysOfRow();
+  ShapesOfRows();
   OwnRows();
   OwnTree();
+  SectionOrder();
+  SectionsChosen();
+  SectionsOnHome();
   int failed = 0;
   std::printf("Home row failures:");
   for (const auto& [name, checks] : std::initializer_list<std::pair<const char*, const Checks&>>{
            {"kinds", kinds}, {"copies", copies}, {"asking", asking}, {"answers", answers}, {"away", away},
-           {"focus", focus}, {"chooser", chooser}, {"places", places}, {"first", first}, {"chosen", chosen}, {"own", own}})
+           {"focus", focus}, {"chooser", chooser}, {"places", places}, {"first", first}, {"chosen", chosen}, {"shape", shape}, {"own", own}, {"sections", sections}})
   {
     std::printf(" %s %d/%d", name, checks.failed, checks.total);
     failed += checks.failed;

@@ -90,6 +90,7 @@ struct CWinSystemGbmGLESContext
   std::atomic<bool> m_dvProfileChanged{false}, m_profileMappingsChanged{false};
   std::atomic<unsigned> m_handChanges{0};
   static void HandTell(const char*, const dvbridge_hdr10_mapping&) {}
+  bool m_tunnelWindow = false;
   bool m_dvSignalling = false, m_dvMenus = false, m_conversionCopied = false, m_dvConvertMappingPlain = false;
   std::unique_ptr<Bridge> m_dvConvertBridge;
   dvbridge_hdr10_mapping m_dvConvertMapping{}, m_dvLowLatencyMapping{};
@@ -225,6 +226,9 @@ int main()
   Check(route() == Route::AS_IT_IS, "a picture rebuilt and sent as mastered");
   out.m_dvConvertBridge->info.mapped = true;
   Check(route() == Route::DV_AS_HDR10, "Dolby Vision mapped to an HDR10 display");
+  out.m_dvSignalling = out.m_outputHandover.tunnel = out.m_tunnelWindow = true;
+  Check(route() == Route::DV_AS_HDR10, "... and so where it goes over the tunnel (3.1.1)");
+  out.m_dvSignalling = out.m_outputHandover.tunnel = out.m_tunnelWindow = false;
   out.m_dvConvertMappingPlain = true;
   Check(route() == Route::HDR10_ADAPTED, "HDR10 adapted to it");
   out.m_dvConvertMapping.target = DVBRIDGE_HDR10_TARGET_SDR;

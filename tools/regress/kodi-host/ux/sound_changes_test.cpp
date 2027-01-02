@@ -104,6 +104,14 @@ int main()
   is(Of(now), "67415=+3 dB | 67416", "the centre in a downmix");
   now.headphones = true;
   is(Of(now), "", "the centre in its place, on headphones");
+  now.headphoneRoom = 1;
+  is(Of(now), "66549=66544", "the soft room around them");
+  now.headphoneRoom = 2;
+  is(Of(now), "66549=66545", "the wide one");
+  now.headphones = false;
+  now.centreLevel = 0.0;
+  now.useTrackCentre = true;
+  is(Of(now), "", "none of it without headphones");
 
   // the LFE, the compression, stereo on every speaker
   now = Folded();

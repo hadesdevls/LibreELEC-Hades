@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 """gui_rest.py <Kodi source>: with nothing changing in the interface nothing is drawn, sent or cleared, and a change is
-drawn once.
+drawn once; and where the interface goes out from a buffer of its own, whatever is drawn is told to who sends it.
 
-The regions (guilib/DirtyRegionTracker.*), the head of CGUIWindowManager::Render(), the wait of a title that is longer than
+The regions (guilib/DirtyRegionTracker.*), CGUIWindowManager::Render() but for what is drawn, the wait of a title that is longer than
 its place (guilib/GUIFont.*) and the clearing of the window's buffer (windowing/gbm/WinSystemGbmGLESContext.*), as they are
 in the source. Each of the changes listed below must make the same checks fail."""
 from concurrent.futures import ThreadPoolExecutor
@@ -18,12 +18,21 @@ import tempfile
 
 AGING, TRACKER, REST = 'guilib/DirtyRegionAging.h', 'guilib/DirtyRegionTracker.cpp', 'windowing/gbm/GuiRest.h'
 TRACKERH = 'guilib/DirtyRegionTracker.h'
+SOLVERS = 'guilib/DirtyRegionSolvers.cpp'
 MANAGER, FONT, FONTH = 'guilib/GUIWindowManager.cpp', 'guilib/GUIFont.cpp', 'guilib/GUIFont.h'
 GLES, GLESH = 'windowing/gbm/WinSystemGbmGLESContext.cpp', 'windowing/gbm/WinSystemGbmGLESContext.h'
 CHANGES = (
     (AGING, 'return fresh || !shown;', 'return true;'),
     (AGING, 'return fresh || !shown;', 'return fresh;'),
     (AGING, 'return fresh || !shown;', 'return !shown;'),
+    # (issue 104: the menus in HDR10 and in Dolby Vision were drawn and never went out until a video had been in them)
+    (AGING, 'return changed ? Pass::WHOLE : Pass::NOTHING;', 'return sized ? Pass::WHOLE : Pass::NOTHING;'),
+    (AGING, 'return changed ? Pass::WHOLE : Pass::NOTHING;', 'return Pass::WHOLE;'),
+    (AGING, 'return sized ? Pass::REGIONS : Pass::NOTHING;', 'return changed ? Pass::WHOLE : Pass::NOTHING;'),
+    (AGING, '  if (always)\n    return Pass::WHOLE;\n', ''),
+    (MANAGER, '(pass != Pass::NOTHING || !part.IsEmpty()) && CService', '(pass == Pass::REGIONS || !part.IsEmpty()) && CService'),
+    (MANAGER, '(pass != Pass::NOTHING || !part.IsEmpty()) && CService', 'pass != Pass::NOTHING && CService'),
+    (MANAGER, 'else if (pass == Pass::WHOLE || emptied)', 'else if (pass == Pass::WHOLE)'),
     (TRACKER, '  m_fresh = true; // (Hades: TakeFresh())\n', ''),
     (TRACKER, '  if (region.IsEmpty())\n    return;\n', ''),
     (TRACKERH, 'return std::exchange(m_fresh, false);', 'return m_fresh;'),
@@ -68,16 +77,17 @@ def between(text, first, last):
 
 
 def run(tree, change=None):
-    texts = {name: (tree / 'xbmc' / name).read_text() for name in (AGING, TRACKER, TRACKERH, REST, MANAGER, FONT, FONTH, GLES, GLESH)}
+    texts = {name: (tree / 'xbmc' / name).read_text() for name in (AGING, TRACKER, TRACKERH, SOLVERS, REST, MANAGER, FONT, FONTH, GLES, GLESH)}
     if change:
         name, old, new = change
         if texts[name].count(old) != 1:
             raise ValueError(f'{name}: expected once: {old!r}')
         texts[name] = texts[name].replace(old, new)
     head = between(cut(texts[MANAGER], 'CGUIWindowManager::Render'), '  int bufferAge = ',
-                   '  // one frame more than needed')
+                   '  if (visualizeDirtyRegions)\n  {\n    CServiceBroker')
     services = 'CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->'
     for old, new in (('CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView()', 'g_view'), (services, 'g_settings.'),
+                     ('CServiceBroker::GetWinSystem()->GetGfxContext()', '(*this)'),
                      ('CServiceBroker::GetWinSystem()', 'g_window')):
         if old not in head:
             raise ValueError(f'Render(): no {old}')
@@ -105,13 +115,25 @@ def run(tree, change=None):
                      'guilib/IDirtyRegionSolver.h'):
             (work / name).parent.mkdir(parents=True, exist_ok=True)
             (work / name).write_text(texts.get(name) or (tree / 'xbmc' / name).read_text())
-        # (how a region becomes what is drawn, guilib/DirtyRegionSolvers.cpp, is left out: each region is its own)
+        # (how the regions become what is drawn: for a change of one part that draws all of them, as it is in the source,
+        # with the place of the last video in the menus; for the others each region is its own)
         tracker = work / TRACKER
         text = re.sub(r'^#include "(?:ServiceBroker|settings/.*|utils/log)\.h"\n', '', tracker.read_text(), flags=re.M)
-        tracker.write_text(text.replace(cut(text, 'CDirtyRegionTracker::SelectAlgorithm'), """void CDirtyRegionTracker::SelectAlgorithm()
+        tracker.write_text(text.replace(cut(text, 'CDirtyRegionTracker::SelectAlgorithm'), """#include "guilib/IDirtyRegionSolver.h"
+extern CRect g_lastVideo;
+extern int TheAlgorithm();
+void CDirtyRegionTracker::SelectAlgorithm()
 {
-  m_solver = new CUnionDirtyRegionSolver();
+  delete m_solver;
+  m_solver = nullptr;
+  if (TheAlgorithm() == DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE)
+    m_solver = new CFillViewportOnChangeRegionSolver();
+  else
+    m_solver = new CUnionDirtyRegionSolver();
 }
+
+""" + cut(texts[SOLVERS], 'CFillViewportOnChangeRegionSolver::Solve').replace(
+            'CServiceBroker::GetWinSystem()->GetGfxContext().GetViewWindow()', 'g_lastVideo') + """
 
 void CUnionDirtyRegionSolver::Solve(const CDirtyRegionList& input, CDirtyRegionList& output)
 {

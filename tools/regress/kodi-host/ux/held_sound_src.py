@@ -98,5 +98,8 @@ render = body((tree / 'application/Application.cpp').read_text(), 'void CApplica
 need(ordered(render, 'ForEachView(', 'GetGfxContext().Flip(', 'if (guiWillRender && hasRendered)',
              'GetInputManager().OnGuiPresented();') and render.count('OnGuiPresented()') == 1,
      'one decision per rendered GUI frame after presentation')
+need(ordered(body((tree / 'guilib/GUIAudioManager.cpp').read_text(), 'void CGUIAudioManager::PlayActionSound('),
+             'if (it->second && m_pace.Plays(it->second.get(), std::chrono::steady_clock::now()))', 'it->second->Play();'),
+     'the sound of an action no faster than the output plays it')
 print('HELD-SOUND-SRC ' + ('FAILED (%d)' % len(fails) if fails else 'PASSED'))
 sys.exit(1 if fails else 0)

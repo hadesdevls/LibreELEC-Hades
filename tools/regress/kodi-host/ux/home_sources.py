@@ -11,11 +11,11 @@ import tempfile
 
 
 def callbacks(source, screen):
-    methods = re.findall(r'^bool FillsScreen\(\).*?^}$', screen, re.M | re.S)
-    if len(methods) != 1:
-        raise ValueError('Expected one definition of FillsScreen')
+    methods = re.findall(r'^bool (?:CanFill|Fills)Screen\(\).*?^}$', screen, re.M | re.S)
+    if len(methods) != 2:
+        raise ValueError('Expected one definition of each, CanFillScreen and FillsScreen')
     for name in ('AllocResources', 'OnInitWindow', 'OnDeinitWindow', 'OnAction', 'OnMessage',
-                 'ScopeEnabled', 'ScopeChoice', 'ScopeNeedsLoad', 'ReflowHome'):
+                 'ScopeEnabled', 'ScopeChoice', 'ScopeOffer', 'ScopeNeedsLoad', 'ReflowHome'):
         matches = re.findall(r'^(?:bool|void) CGUIWindowHome::' + name + r'\(.*?^}$',
                              source, re.M | re.S)
         if len(matches) != 1:

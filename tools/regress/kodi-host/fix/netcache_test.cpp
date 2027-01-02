@@ -59,6 +59,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 // --------------------------------------------------------------------------------------- what the tree's code names
@@ -179,8 +180,21 @@ constexpr double START_AHEAD = 3.0; // seconds ahead of every track to start, an
 constexpr int64_t AVIO_BUFFER = 64 * KIB;
 constexpr int64_t AVIO_SHORT_SEEK = 32 * KIB;
 
+#ifdef NETCACHE_DEMUXER
+// the head of the file, as a demuxer reads it, where the other bytes are made up
+std::vector<uint8_t> g_head;
+int64_t g_headAt = 0;
+// the bytes that the source gave more than once, by blocks of 64 KiB
+std::unordered_set<int64_t> g_given;
+int64_t g_again = 0;
+#endif
+
 uint8_t ByteAt(int64_t pos)
 {
+#ifdef NETCACHE_DEMUXER
+  if (pos >= g_headAt && pos < g_headAt + static_cast<int64_t>(g_head.size()))
+    return g_head[static_cast<size_t>(pos - g_headAt)];
+#endif
   const uint64_t x = static_cast<uint64_t>(pos) * 0x9E3779B97F4A7C15ull;
   return static_cast<uint8_t>((x >> 56) ^ (x >> 29));
 }
@@ -268,6 +282,11 @@ public:
     const size_t read = m_ops.size();
     m_ops.push_back({now, 'R', pos, n, false});
     m_bytes += n;
+#ifdef NETCACHE_DEMUXER
+    for (int64_t block = pos / (64 * KIB); block * 64 * KIB < pos + n; ++block)
+      if (!g_given.insert(block).second)
+        g_again += 64 * KIB;
+#endif
     m_lastOp = until;
     lock.unlock();
     if (!SleepUntil(until))
@@ -524,12 +543,13 @@ struct Layout
 
   // The sample duration does not identify the stream. A 48 Hz picture
   // lasts less than a 32 ms audio packet. Keep both heads independent.
-  std::array<double, 2> QueueTimes(const std::vector<double>& ends, double clock, double limit) const
+  std::array<double, 2> QueueTimes(const std::vector<double>& ends, double clock, double limit,
+                                   const std::function<bool(size_t)>& counts = {}) const
   {
     std::array<double, 2> queue{limit, limit};
     for (size_t k = 0; k < kinds.size(); ++k)
     {
-      if (kinds[k] == TrackKind::SUBTITLE)
+      if (kinds[k] == TrackKind::SUBTITLE || (counts && !counts(k)))
         continue;
       double& level = queue[kinds[k] == TrackKind::VIDEO ? 0 : 1];
       level = std::min(level, ends[k] - clock);
@@ -586,6 +606,23 @@ Layout MakeLayout(const std::vector<TrackSpec>& specs, double duration, bool moo
   return l;
 }
 
+#ifdef NETCACHE_DEMUXER
+// what reads the file for the player in place of its model of FFmpeg's demuxer
+class Demuxer
+{
+public:
+  virtual ~Demuxer() = default;
+  virtual bool Open() = 0;
+  // the next sample of the file, by its track and its place in it; false at the end
+  virtual bool Next(size_t& track, size_t& index, std::string& wrong) = 0;
+  virtual bool Seek(double seconds) = 0;
+  // another track is played in place of one (Step::SWITCH), as CVideoPlayer does; whether a seek follows
+  virtual bool Switch(size_t from, size_t to) = 0;
+  virtual bool Plays(size_t track) const = 0;
+  virtual bool IsEnd() const = 0;
+};
+#endif
+
 // ------------------------------------------------------------------------------------------------------- the player
 struct Step
 {
@@ -601,6 +638,7 @@ struct Step
     HOME, // the demuxer goes back to its first sample (after its header)
     READAHEAD, // the demuxer reads `value` seconds ahead, the clock stopped
     QUIET, // nothing until the source is silent for 300 ms (the cache filled what it would)
+    SWITCH, // (a real demuxer) track `size` is played in place of track `pos`
   } kind;
   double value = 0;
   int64_t pos = 0;
@@ -653,6 +691,16 @@ public:
     m_file.IoControl(IOControl::READ_ABORT, &m_aborted);
     opened = Now();
     m_waitFrom = opened;
+#ifdef NETCACHE_DEMUXER
+    if (demuxer)
+    {
+      if (!demuxer->Open())
+        Fail("the demuxer did not open the file");
+      uint32_t rate = static_cast<uint32_t>(m_l.rate * 1.1);
+      m_file.IoControl(IOControl::CACHE_SETRATE, &rate);
+      return;
+    }
+#endif
     // the header: at the start; or at the end, after the first block (an MP4 whose moov follows its samples)
     if (m_l.header == 0)
       ReadAt(0, m_l.headerSize);
@@ -705,17 +753,76 @@ public:
       case Step::QUIET:
         Quiet();
         break;
+      case Step::SWITCH:
+#ifdef NETCACHE_DEMUXER
+        SwitchTo(static_cast<size_t>(s.pos), static_cast<size_t>(s.size));
+#endif
+        break;
     }
   }
 
   double Clock(double now) const { return m_playing ? m_clockAt + (now - m_playSince) : m_clockAt; }
 
+#ifdef NETCACHE_DEMUXER
+  Demuxer* demuxer = nullptr;
+  std::vector<double> switches; // from the choice of a track to its first sample that is shown
+
 private:
+  size_t m_switched = SIZE_MAX;
+  double m_switchedAt = 0;
+  void SwitchTo(size_t from, size_t to)
+  {
+    m_switched = to;
+    m_switchedAt = Now();
+    const double at = Clock(m_switchedAt);
+    if (demuxer->Switch(from, to))
+    {
+      m_clockAt = at;
+      SeekTo(at);
+      return;
+    }
+    // (the subtitles read again: the pictures and the sound go on from what they hold, and what was read already
+    // passes at once)
+    if (!demuxer->Seek(at))
+      Fail("the demuxer did not seek");
+    const double until = MinDemuxed();
+    while (ok && m_switched != SIZE_MAX && m_again < until && Now() < m_deadline && DemuxReal())
+    {
+    }
+    m_again = 0;
+  }
+  double m_again = 0; // ... up to where it is read again
+  bool DemuxReal()
+  {
+    size_t k = 0, i = 0;
+    std::string wrong;
+    if (!demuxer->Next(k, i, wrong))
+    {
+      if (!wrong.empty())
+        Fail(wrong);
+      return false;
+    }
+    const Sample& s = m_l.tracks[k][i];
+    m_demuxed[k] = std::max(m_demuxed[k], s.dts + s.dur);
+    m_again = s.dts;
+    m_next[k] = std::max(m_next[k], i + 1);
+    if (k == m_switched && s.dts + s.dur > Clock(Now()))
+    {
+      switches.push_back(Now() - m_switchedAt);
+      m_switched = SIZE_MAX;
+    }
+    return true;
+  }
+  bool Counts(size_t track) const { return !demuxer || demuxer->Plays(track); }
+#else
+private:
+  bool Counts(size_t) const { return true; }
+#endif
   double MinDemuxed() const
   {
     double low = std::numeric_limits<double>::infinity();
     for (size_t k = 0; k < m_l.tracks.size(); ++k)
-      if (m_l.kinds[k] != TrackKind::SUBTITLE) // (Kodi waits for no subtitles)
+      if (m_l.kinds[k] != TrackKind::SUBTITLE && Counts(k)) // (Kodi waits for no subtitles)
         low = std::min(low, m_next[k] < m_l.tracks[k].size() ? m_demuxed[k] : std::numeric_limits<double>::infinity());
     return low;
   }
@@ -727,7 +834,7 @@ private:
   {
     SCacheStatus status;
     m_file.IoControl(IOControl::CACHE_STATUS, &status);
-    const auto queue = m_l.QueueTimes(m_demuxed, m_clockAt, m_queue);
+    const auto queue = m_l.QueueTimes(m_demuxed, m_clockAt, m_queue, [this](size_t k) { return Counts(k); });
     // (its first pass after a jump comes before the first read there: what the cache held ahead of the place that was
     // left counts then, as in Kodi)
     if (status.currate > 0 && static_cast<double>(status.forward) / status.currate +
@@ -795,6 +902,10 @@ private:
   // time
   int Pick() const
   {
+#ifdef NETCACHE_DEMUXER
+    if (demuxer)
+      return demuxer->IsEnd() ? -1 : 0;
+#endif
     int best = -1;
     for (size_t k = 0; k < m_l.tracks.size(); ++k)
     {
@@ -814,6 +925,10 @@ private:
   }
   bool DemuxOne()
   {
+#ifdef NETCACHE_DEMUXER
+    if (demuxer)
+      return DemuxReal();
+#endif
     const int k = Pick();
     if (k < 0)
       return false;
@@ -909,6 +1024,10 @@ private:
       m_next[k] = i;
       m_demuxed[k] = t;
     }
+#ifdef NETCACHE_DEMUXER
+    if (demuxer && !demuxer->Seek(t))
+      Fail("the demuxer did not seek");
+#endif
     m_clockAt = t;
     m_playing = false;
     m_paused = false;
@@ -1289,9 +1408,21 @@ uint32_t FillSeeks(const Status& status)
   return 0;
 }
 
+#ifdef NETCACHE_DEMUXER
+// the head of the file of a layout, its samples placed after it, and the demuxer that reads it
+void PlaceHead(Layout& layout);
+std::unique_ptr<Demuxer> MakeDemuxer(const Scenario& sc, const Layout& layout, CFileCache& file);
+void Report(Demuxer& demuxer, const Player& player);
+#endif
+
 int RunScenario(const Scenario& sc)
 {
+#ifdef NETCACHE_DEMUXER
+  Layout layout = MakeLayout(sc.tracks, sc.duration, sc.moovAtEnd);
+  PlaceHead(layout);
+#else
   const Layout layout = MakeLayout(sc.tracks, sc.duration, sc.moovAtEnd);
+#endif
   CSettings::MemorySize() = sc.memory;
   CSettings::ReadFactor() = 0;
   CSettings::ChunkSize() = 128 * 1024;
@@ -1311,6 +1442,10 @@ int RunScenario(const Scenario& sc)
     return 1;
   }
   Player player(*cache, source, layout, begin + sc.limit, sc.ffBuffer, sc.jumps);
+#ifdef NETCACHE_DEMUXER
+  const std::unique_ptr<Demuxer> demuxer = MakeDemuxer(sc, layout, *cache);
+  player.demuxer = demuxer.get();
+#endif
   player.Open();
   for (const Step& step : sc.steps)
   {
@@ -1322,6 +1457,9 @@ int RunScenario(const Scenario& sc)
   SCacheStatus status;
   cache->IoControl(IOControl::CACHE_STATUS, &status);
   cache->Close();
+#ifdef NETCACHE_DEMUXER
+  Report(*demuxer, player);
+#endif
   const NetSource::Numbers n = source.Count();
   std::printf("RESULT wall=%.3f start=%.3f played=%.3f stalls=%d stalled=%.3f seekwaits=%zu seekwait=%.3f "
               "requests=%lld link=%lld thrown=%lld bytes=%lld seeks=%lld cachereads=%lld cacheseeks=%lld "
@@ -1405,6 +1543,7 @@ int RunScenario(const Scenario& sc)
 }
 } // namespace
 
+#ifndef NETCACHE_DEMUXER
 int main(int argc, char** argv)
 {
   CLogStub::Start(); // (the clock of the log: the lines say when, from the start of the scenario)
@@ -1424,3 +1563,4 @@ int main(int argc, char** argv)
   std::printf("no scenario %s\n", argv[1]);
   return 2;
 }
+#endif

@@ -75,6 +75,16 @@ check(messages.count('TV::HoldPower(') == 3, 'and only then: to restart is not t
 wake = body(read('xbmc/powermanagement/PowerManager.cpp'), 'void CPowerManager::OnWake(')
 check(0 <= wake.find('WaitForNet()') < wake.find('TV::PcWoke();'), 'it is turned on once the network is back')
 
+# ---- its panel, with the picture of Kodi
+power = read('xbmc/application/ApplicationPowerHandling.cpp')
+off, on = body(power, 'void CApplicationPowerHandling::TurnPictureOff()'), body(power, 'bool CApplicationPowerHandling::WakeUpScreenSaverAndDPMS(')
+check(off.count('TV::PictureIsDark(true);') == 1 and on.count('TV::PictureIsDark(false);') == 1 and power.count('TV::PictureIsDark(') == 2, 'its panel goes dark and is lit with the picture')
+control = read('xbmc/network/TvControl.cpp')
+panel = body(control, 'void CTvControl::Panel(')
+check(0 < panel.find('kept.panel = had;') < panel.find('m_link.Put(PANEL, PANEL_OFF, m_tv)'), 'what its panel had is written down before it goes dark')
+for where in ('void CTvControl::Process()', 'void CTvControl::TakeUp(', 'void CTvControl::Leaves('):
+    check('GivePanel();' in body(control, where), 'its panel is lit as %s ends' % where.split('::')[1])
+
 # ---- the volume
 app = read('xbmc/application/Application.cpp')
 check('if (action.GetID() != ACTION_VOLUME_SET && TV::VolumeKey(action.GetID() == ACTION_VOLUME_UP ? 1 : -1))\n      return true;' in app and

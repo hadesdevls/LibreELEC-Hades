@@ -86,7 +86,8 @@ Dolby Digital = Dolby Digital
 SomeCodec = SomeCodec
 some_New_codec = SOME NEW CODEC'''.splitlines())
 
-# A sound with nothing between its codec and its layout: codec, bed, channels, decoded here, what it says
+# A sound with nothing between its codec and its layout: codec, bed, channels, decoded here (2: with the heights of
+# DTS:X), what it says
 BADGES = '''\
 truehd_atmos||8|0||TrueHD Atmos 7.1 + objects
 truehd_atmos|7.1.2|8|0||TrueHD Atmos 7.1.2 + objects
@@ -94,6 +95,7 @@ truehd_atmos||8|1||TrueHD 7.1, no Atmos
 eac3_ddp_atmos||6|1||DD+ 5.1, no Atmos
 dtshd_ma_x||8|0||DTS:X 7.1
 dtshd_ma_x||8|1||DTS-HD MA 7.1, no DTS:X
+dtshd_ma_x||8|2|7.1|DTS-HD MA 7.1.4
 dtshd_ma_x_imax||8|0||DTS:X IMAX 7.1
 dtshd_ma_x_imax||6|1||DTS-HD MA 5.1, no DTS:X
 dtshd_ma||8|1||DTS-HD MA 7.1
@@ -170,7 +172,7 @@ int main(int, char** v)
     if (what == "names")
       std::cout << KODI::UTILS::CODEC_NAMES::Name(f[0]) << '|' << KODI::UTILS::PLAYERINFO::AudioBadge(f[0], "", 0) << '\n';
     else if (what == "badges")
-      std::cout << KODI::UTILS::PLAYERINFO::AudioBadge(f[0], f[1], std::stoi(f[2]), f[3] == "1", f[4]) << '\n';
+      std::cout << KODI::UTILS::PLAYERINFO::AudioBadge(f[0], f[1], std::stoi(f[2]), f[3] != "0", f[4], {}, f[3] == "2") << '\n';
   }
   if (what == "words")
     std::cout << KODI::UTILS::PLAYERINFO::AudioBadge("truehd_atmos", "", 8, true, "", {"{0}, sin {1}", "objetos"}) << '|'
@@ -287,6 +289,7 @@ CHANGES = [
     (INFO, '|| codec == "dtshd_ma_x_imax"', ''),
     (INFO, 'const std::string name = CODEC_NAMES::Name(codec);', 'const std::string name = codec;'),
     (INFO, 'badge + " + " + words.objects', 'badge + " + objects"'),
+    (INFO, '    if (dtsx && heights)\n      return with(core, ofChannels + ".4");\n', ''),
     (DEMUX, '  if (name == "aac")\n    name = AacOf(codecName);\n', ''),
     (DEMUX, 'GetLayout(iChannels, iChannelLayout)', 'GetLayout(iChannels)'),
     (DEMUX, 'name.empty() ? avcodec_get_name(codec) : name', 'name'),

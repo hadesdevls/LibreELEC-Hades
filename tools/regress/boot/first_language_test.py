@@ -6,11 +6,15 @@
 # of the wizard when the repository answers, later when it does not or there is no network, only while Kodi rests and is
 # still in English, and nothing pressed in a question that is another one. Also what the page of the network says while it
 # has none, in every language of the add-on.
+# (3.1.1): a language that the image brings, put at once and without a network as the page of the languages is left, and
+# the windows of the wizard before and after it (oe.openWizard()).
 # usage: first_language_test.py <the add-on: its folder with resources/>
+import ast
 import json
 import os
 import re
 import sys
+import tempfile
 import types
 import xml.etree.ElementTree as ET
 
@@ -35,6 +39,8 @@ class Kodi:
         self.window, self.dialog, self.title, self.playing, self.idle, self.dimmed = 10000, 9999, '', False, 100, False
         self.address, self.read_at, self.reading, self.offers, self.deaf, self.installing = '192.168.1.5', None, 5.0, {ET_EE}, 0, None
         self.takes = 6.0
+        # (what the image brings, and how long Kodi takes to speak another one)
+        self.image, self.loads, self.loading = set(), 0.0, None
         self.__dict__.update(state)
 
     def pass_time(self, seconds):
@@ -42,6 +48,8 @@ class Kodi:
         if self.installing and self.now >= self.installing[1]:
             self.has.add(self.installing[0])
             self.installing = None
+        if self.loading and self.now >= self.loading[1]:
+            self.language, self.loading = self.loading[0], None
         return False
 
     def builtin(self, text):
@@ -60,8 +68,9 @@ class Kodi:
                 self.installing = (self.asked, self.now + self.takes)
             else:
                 self.calls.append('SOMEBODY ELSE ANSWERED')
-        elif name == 'SetGUILanguage' and what in self.has:
-            self.language = what
+        elif name == 'SetGUILanguage' and what in self.has | self.image:
+            self.loading = what, self.now + self.loads
+            self.pass_time(0)
 
     def condition(self, text):
         name, what = re.fullmatch(r'([\w.]+)(?:\((.*)\))?', text).groups()
@@ -112,11 +121,20 @@ except ImportError as e:
     print(f'FAILED ({fails})')
     sys.exit(1)
 hades_language.time = types.SimpleNamespace(monotonic=lambda: kodi.now)
+WORK = tempfile.TemporaryDirectory()
+check(hades_language.IMAGE == '/usr/share/kodi/system/language-addons', 'it looks for the languages of the image where the image has them')
+hades_language.IMAGE = WORK.name
 
 
 def start(wanted=ET_EE, **state):
     global kodi
     kodi = Kodi(**state)
+    for there in os.listdir(WORK.name):
+        os.remove(os.path.join(WORK.name, there, 'addon.xml'))
+        os.rmdir(os.path.join(WORK.name, there))
+    for there in kodi.image:
+        os.mkdir(os.path.join(WORK.name, there))
+        open(os.path.join(WORK.name, there, 'addon.xml'), 'w').close()
     hades_language._tries = 0
     hades_language.want(wanted)
     return kodi
@@ -146,6 +164,68 @@ k = start('')
 check(hades_language.after_wizard() == 'nothing to put' and not k.calls, 'no language chosen: nothing to do')
 k = start(has={EN, ET_EE})
 check(hades_language.after_wizard() == ET_EE and k.calls == [f'SetGUILanguage({ET_EE})'], 'one that is installed is put without asking for it')
+
+# ---- (3.1.1) one that the image brings: at once, without a network
+k = start(address='127.0.0.1', image={ET_EE})
+check(hades_language.after_wizard() == ET_EE and k.calls == [f'SetGUILanguage({ET_EE})'] and k.now < 5 and not kept(),
+      'one of the image, without a network: nothing is installed nor asked for, and nobody waits')
+k = start(address='127.0.0.1', image={ET_EE}, loads=0.4)
+done, waits = hades_language.speak(ET_EE), [c for c in k.calls if c.startswith('CancelAlarm(')]
+check(done is True and k.language == ET_EE and k.now < 1 and k.calls == [f'SetGUILanguage({ET_EE})'] + waits and len(waits) == 2,
+      f'as the page of the languages is left: Kodi speaks it, and its look has been loaded again before anything is opened ({k.now:.1f} s, {k.calls})')
+k = start(address='127.0.0.1', image={ET_EE}, language=ET_EE)
+check(hades_language.speak(ET_EE) is True and not k.calls, 'Kodi speaks it already: nothing is loaded again')
+k = start(has={EN, ET_EE}, language='resource.language.fr_fr')
+check(hades_language.speak(EN) is True and k.language == EN, 'English again, from another one: every image has it')
+k = start(address='127.0.0.1')
+check(hades_language.speak(ET_EE) is False and not k.calls and k.now == 0, 'one that is not here: nobody waits for it')
+check(hades_language.speak('') is False and not k.calls, 'none was chosen: none is put')
+k = start(image={ET_EE}, language=None)
+check(hades_language.speak(ET_EE) is False and not k.calls, 'Kodi does not say which one it has: it is left')
+k = start(image={ET_EE}, loads=1e9)
+check(hades_language.speak(ET_EE) is False and 29 < k.now < 35, f'Kodi does not take it: the first start goes on after {k.now:.0f} s')
+k = start(image={ET_EE})
+os.remove(os.path.join(WORK.name, ET_EE, 'addon.xml'))
+check(not hades_language.here(ET_EE), 'a folder without an add-on in it is no language')
+open(os.path.join(WORK.name, ET_EE, 'addon.xml'), 'w').close()
+
+# ... and the windows around it, as oe.py opens them
+opener = [n for n in ast.parse(open(os.path.join(LIB, 'oe.py'), encoding='utf-8').read()).body if getattr(n, 'name', '') == 'openWizard']
+check(len(opener) == 1, 'oe.py opens the wizard')
+opener[0].decorator_list = []
+
+
+def opened(speaks, setup=None, takes=True, chosen=ET_EE):
+    """what happens, in its order, when the windows of the wizard leave each of these to speak"""
+    did, left = [], list(speaks)
+
+    class Wizard:
+        def __init__(self, *a, **k):
+            self.to_speak = None
+
+        def doModal(self):
+            did.append(('window', self.onward, self.setup is setup))
+            self.to_speak = left.pop(0) if left else None
+
+    windows = types.SimpleNamespace(wizard=Wizard, mainWindow=lambda *a, **k: did.append('settings'), lang_new=chosen, lang_refused=set())
+    home = types.SimpleNamespace(setProperty=lambda name, value: did.append((name, value)))
+    env = {'oeWindows': windows, '__cwd__': ADDON, '__oe__': None, 'xbmcgui': types.SimpleNamespace(Window=lambda n: home if n == 10000 else None)}
+    was, hades_language.speak = hades_language.speak, lambda addon: did.append(('speaks', addon)) or takes
+    exec(compile(ast.Module(opener, []), 'oe.py', 'exec'), env)
+    env['openWizard'](setup)
+    hades_language.speak = was
+    return did, windows.lang_refused
+
+
+NEXT = ('hades.wizard.onward', '1')
+check(opened([]) == ([('window', False, True), 'settings'], set()), 'no other language: one window, as always')
+check(opened([ET_EE]) == ([('window', False, True), ('speaks', ET_EE), NEXT, ('window', True, True), 'settings'], set()),
+      'another one: Kodi speaks it between two windows, and the second one goes on where the first one was')
+check(opened([ET_EE, EN])[0].count(('window', True, True)) == 2, 'and once more, where somebody goes back and chooses another')
+check(opened([ET_EE], takes=False)[1] == {ET_EE}, 'one that Kodi does not take is known, so that the wizard does not try it for ever')
+asked = types.SimpleNamespace(language=True)
+check(opened([], asked)[0] == [('speaks', ET_EE), ('window', False, True), 'settings'], 'asked by the installer: Kodi speaks it before the first window')
+check(opened([], types.SimpleNamespace(language=False))[0] == [('window', False, True), 'settings'], 'the installer did not ask it: the first page does')
 
 # ---- later: what service.py calls once a minute
 k = start(address='127.0.0.1')

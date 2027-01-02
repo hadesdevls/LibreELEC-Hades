@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""back_stops.py <Kodi source>: Back over a video on the whole screen, where it is asked to stop it.
+"""back_stops.py <Kodi source>: Back over a video on the whole screen, where it is asked to pause it or to stop it.
 
 What it does in everything that can be on the screen, and that nothing changes without the setting; which keys are Back, as
-the keymaps of Kodi send them; and that what is open over the video is asked first. Each of the changes listed below must be
-seen."""
+the keymaps of Kodi send them; that what is open over the video is asked first; when a video that it paused goes on again;
+and that the choice of 3.1 is kept. Each of the changes listed below must be seen."""
 
 from pathlib import Path
 import re
@@ -23,18 +23,25 @@ int bad, total;
 void Is(const char* what, bool ok) { ++total; if (!ok) ++bad, std::fprintf(stderr, "Back stops: %s\n", what); }
 int main()
 {
-  for (int bits = 0; bits < 64; ++bits)
+  for (int bits = 0; bits < 192; ++bits)
     for (const auto since : {std::chrono::steady_clock::duration(1s), std::chrono::steady_clock::duration::max()})
     {
-      const Now now{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0, (bits & 32) != 0, since};
+      const Now now{static_cast<Wish>(bits >> 6), (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0, (bits & 32) != 0, since};
       const Does does = What(now);
-      const bool asks = now.asked && !now.live && !now.alone;
-      Is("it does something that nobody asked for", (does == Does::AS_ALWAYS) == !asks);
+      const bool asks = now.wish != Wish::GOES_ON && !now.live && !now.alone;
+      const bool menu = now.menu && now.film && since > 3s;
+      Is("it does something that nobody asked for", asks || does == Does::AS_ALWAYS);
+      Is("what is paused, or cannot be, does not get to the menus", !asks || now.time || menu || now.wish == Wish::STOPS || (does == (now.waits ? Does::AS_ALWAYS : Does::PAUSE)));
+      Is("stopping is not stopping", !asks || now.time || menu || now.wish == Wish::PAUSES || does == Does::STOP);
       Is("the film stops with a time half typed", !asks || (does == Does::FORGET_TIME) == now.time);
-      Is("a menu over the film is not closed first, or for ever", !asks || now.time || (does == Does::CLOSE_MENU) == (now.menu && now.film && since > 3s));
+      Is("a menu over the film is not closed first, or for ever", !asks || now.time || (does == Does::CLOSE_MENU) == menu);
     }
-  Is("a film goes on behind the menus", What({.asked = true}) == Does::STOP);
-  Is("the main menu of a disc goes on behind them", What({.asked = true, .menu = true}) == Does::STOP);
+  Is("a film goes on behind the menus", What({.wish = Wish::STOPS}) == Does::STOP && What({.wish = Wish::PAUSES}) == Does::PAUSE);
+  Is("the main menu of a disc goes on behind them", What({.wish = Wish::STOPS, .menu = true}) == Does::STOP && What({.wish = Wish::PAUSES, .menu = true}) == Does::PAUSE);
+  // What the setting of 3.1 says is what the new one begins with, and a build of then finds its own
+  Is("the choice of 3.1 is another", FromOld(true) == 2 && FromOld(false) == 0 && ToOld(2) && ToOld(1) && !ToOld(0) && ToOld(FromOld(true)) && !ToOld(FromOld(false)));
+  Is("the one that was left paused does not go on", GoesOn(90min, 90min) && GoesOn(90min, 90min + 400ms) && GoesOn(90min, 90min - 400ms));
+  Is("one that somebody paused elsewhere goes on", !GoesOn(90min, 90min + 1s) && !GoesOn(90min, 90min - 1s) && !GoesOn(90min, 0ms));
   Is("Back is not Back", IsBack(ACTION_NAV_BACK, 0) && IsBack(ACTION_PREVIOUS_MENU, 0));
   Is("another key is Back", !IsBack(ACTION_SELECT_ITEM, KEY_VKEY | XBMCVK_ESCAPE) && !IsBack(ACTION_STOP, 0));
   // (the mouse, a remote control over the network, and the keys of the whole screen have no key of these)
@@ -46,7 +53,17 @@ int main()
 }
 '''
 CHANGES = {
-    'it stops without the setting': (RULE, '!now.asked || ', ''),
+    'it stops without the setting': (RULE, 'now.wish == Wish::GOES_ON || ', ''),
+    'it always pauses': (RULE, '  if (now.wish == Wish::STOPS)\n    return Does::STOP;\n', ''),
+    'it always stops': (RULE, 'return now.waits ? Does::AS_ALWAYS : Does::PAUSE;', 'return Does::STOP;'),
+    'it is paused twice, or what cannot wait is asked to': (RULE, 'now.waits ? Does::AS_ALWAYS : Does::PAUSE', 'Does::PAUSE'),
+    'who had it stop has it go on': (RULE, 'stops ? Wish::STOPS : Wish::GOES_ON', 'stops ? Wish::PAUSES : Wish::GOES_ON'),
+    'a build of then goes on with it': (RULE, 'wish != static_cast<int>(Wish::GOES_ON)', 'wish == static_cast<int>(Wish::STOPS)'),
+    'it goes on where somebody else left it': (RULE, 'now - left < std::chrono::seconds(1) && ', ''),
+    'it never goes on': (WINDOW, '      GoOn();\n', ''),
+    'another video goes on': (WINDOW, ' && paused == g_application.CurrentFileItem().GetPath()', ''),
+    'it goes on again each time': (WINDOW, 'std::exchange(m_paused, {})', 'm_paused'),
+    'the menus without their sounds': (WINDOW, '      CServiceBroker::GetGUI()->GetAudioManager().Enable(true);\n', ''),
     'a channel stops': (RULE, 'now.live || ', ''),
     'a film on a display of its own stops': (RULE, ' || now.alone', ''),
     'the time that is typed is lost with the film': (RULE, '  if (now.time)\n', '  if (false)\n'),
@@ -56,7 +73,7 @@ CHANGES = {
     'Tab is Back': (RULE, '  return action == ACTION_SHOW_GUI &&\n         (', '  return action == ACTION_SHOW_GUI ||\n         ('),
     'Escape is not': (RULE, 'XBMCVK_ESCAPE', 'XBMCVK_TAB'),
     'the card of the next episode is not asked first': (WINDOW, '  if (Back(action))\n    return true;\n', ''),
-    'the setting is not looked at': (WINDOW, '.asked = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(\n           CSettings::SETTING_VIDEOPLAYER_HADESBACKSTOPS)', '.asked = true'),
+    'the setting is not looked at': (WINDOW, 'CSettings::SETTING_VIDEOPLAYER_HADESBACK)', 'CSettings::SETTING_VIDEOPLAYER_HADESBACKSTOPS)'),
     'it only leaves': (WINDOW, 'CAction(ACTION_STOP)', 'CAction(ACTION_SHOW_GUI)'),
 }
 
@@ -85,7 +102,9 @@ def failures(tree, edit=None):
                                             'CGUIDialogHadesPause::OnPlayerAction(action)', '  if (Back(action))\n    return true;\n',
                                             '  switch (action.GetID())\n')]
     if -1 in first or first != sorted(first) or any(word not in window for word in (
-            'CSettings::SETTING_VIDEOPLAYER_HADESBACKSTOPS', '.live = g_application.CurrentFileItem().IsLiveTV()', '.menu = player->IsInMenu()',
+            'CSettings::SETTING_VIDEOPLAYER_HADESBACK)', '.waits = player->IsPaused() || !player->CanPause()', '      GoOn();\n',
+            'std::exchange(m_paused, {})', 'player->IsPaused() && paused == g_application.CurrentFileItem().GetPath() &&\n      VIDEO::BACK::GoesOn(',
+            '      player->SetPlaySpeed(0);\n      CServiceBroker::GetGUI()->GetAudioManager().Enable(true);\n', '.live = g_application.CurrentFileItem().IsLiveTV()', '.menu = player->IsInMenu()',
             '.film = CServiceBroker::GetDataCacheCore().GetDiscTopMenu()', 'return g_application.OnAction(CAction(ACTION_STOP));',
             'return player->OnAction(CAction(ACTION_DISC_POPUP_MENU));')):
         if not edit:

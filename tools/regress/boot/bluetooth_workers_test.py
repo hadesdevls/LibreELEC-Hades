@@ -137,7 +137,7 @@ class Workers(unittest.TestCase):
         first = self.bt.pinkey_timer
         self.assertEqual(first.runtime, 60)
         self.assertEqual(self.window.device, 'one')
-        self.window.set_label1.assert_called_once_with('Passkey: 000001')
+        self.window.set_label1.assert_called_once_with('000001')
         self.agent.display_passkey('one', 1, 1)
         gui.pinkeyWindow.assert_called_once()
         self.listener.on_interfaces_added('other', {})
@@ -148,7 +148,7 @@ class Workers(unittest.TestCase):
         self.assertFalse(first.is_alive())
         second = self.bt.pinkey_timer
         self.assertEqual(second.runtime, 30)
-        other.set_label1.assert_called_once_with('PIN code: sample')
+        other.set_label1.assert_called_once_with('sample')
         self.bt.close_pinkey_window(first)
         self.listener.on_interfaces_added('one', {})
         other.close.assert_not_called()

@@ -319,7 +319,8 @@ check(in_probe == [1, 1] and len(given) == len(read_) + 2,
 for name, probe_text in texts.items():
     probe = code(probe_text)
     uses = len(re.findall(r"\bproperties\b", probe))
-    tested = len(re.findall(r"\bTestConnectorProperties\(properties\)", probe))
+    # (3.1.1: that of the tunnel takes the mode that comes with it)
+    tested = len(re.findall(r"\bTestConnectorProperties\(properties(?:, coming)?\)", probe))
     known = len(re.findall(r"\bproperties\{", probe)) + len(re.findall(r"\bproperties\.emplace_back\(", probe)) + tested
     check(uses == known and tested == 1,
           "S3b ... the list of %s() goes to TestConnectorProperties() once and nowhere else (%d uses, %d known)" % (name, uses, known))

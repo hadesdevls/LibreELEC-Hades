@@ -164,7 +164,7 @@ struct Folder
 };
 struct World
 {
-  bool online{true}, cached{};
+  bool online{true}, cached{}, gaveUp{};
   std::map<std::string, Folder> share;
   std::set<std::string> untagged, noMedia;
   std::map<std::string, std::function<void()>> events;
@@ -178,6 +178,11 @@ struct World
   bool Has(const std::string& p) const { return online && share.contains(p); }
 } world;
 
+// (XFILE: the wait for a server that does not answer, and whether it ended without one)
+struct CWaitForServer
+{
+  static bool GaveUp() { return world.gaveUp; }
+};
 struct CDirectory
 {
   static bool Exists(const std::string& p, bool = true)
@@ -416,6 +421,12 @@ void Drop()
 {
   world.online = false;
 }
+//! the server of the share does not answer, and the wait for it ended
+void GiveUp()
+{
+  world.online = false;
+  world.gaveUp = true;
+}
 
 //! songs of a folder and the sum of their play counts; -1 without the folder
 std::pair<int, int> Has(const std::string& path)
@@ -473,6 +484,9 @@ void CutShort()
       {"share lost at the last file", {"", false, 0, {{"read " + OTHER, Drop}}}},
       {"share lost when listed", {"", false, 0, {{"list root/", Drop}}}},
       {"the same with cleaning", {"", true, 0, {{"list root/", Drop}}}},
+      {"no answer at the first file", {"", false, 0, {{"read " + DISC, GiveUp}}}},
+      {"no answer at the last file", {"", false, 0, {{"read " + OTHER, GiveUp}}}},
+      {"no answer when listed, cleaning", {"", true, 0, {{"list root/", GiveUp}}}},
   };
   for (const auto& [name, scan] : stops)
   {
@@ -481,11 +495,16 @@ void CutShort()
     Run(scan);
     Check(Has("root/") == ALL, "the library keeps its songs and play counts");
     world.online = true;
+    world.gaveUp = false;
     Run({});
     Check(Has("root/") == ALL && world.reads.size() == 2, "the next scan reads the folder");
     Run({});
     Check(Has("root/") == ALL && world.reads.empty(), "once");
   }
+  current = "no answer";
+  OneFolder();
+  Run({"", false, 0, {{"read " + DISC, GiveUp}}});
+  Check(world.reads.size() == 1, "nothing more is asked of the server");
   current = "stopped between two albums";
   OneFolder();
   Run({"", false, 0, {{"album " + DISC, Stop}}});
@@ -549,6 +568,10 @@ void Cleaning()
   Deleted();
   Run({"", true, 0, {{"list root/", Drop}}});
   Check(Has(CHILD) == ONE && Has(SUB) == TWO, "nothing is taken for deleted");
+  current = "no answer after its first folder";
+  Deleted();
+  Run({"", true, 0, {{"list root/", GiveUp}}});
+  Check(Has(CHILD) == ONE && Has(SUB) == TWO, "nothing is taken for deleted");
   current = "share lost while a folder is looked for";
   Deleted();
   Run({"", true, 0, {{"exists " + CHILD, Drop}}});
@@ -588,6 +611,8 @@ void FirstScan()
            {"the same with cleaning", false, true, true, {}, "root/"},
            {"first scan of a folder that cannot be listed", true, false, false, {}, "root/"},
            {"first scan that loses the share", true, false, true, {{"read " + OTHER, Drop}}, "root/"},
+           {"first scan that gives up on its server", true, false, true, {{"read " + DISC, GiveUp}}, "root/"},
+           {"the same at its last file", true, false, true, {{"read " + OTHER, GiveUp}}, "root/"},
            {"folder of no source, offline", false, false, true, {}, "unknown/"}})
   {
     current = first.name;
@@ -597,6 +622,7 @@ void FirstScan()
     stored.clear();
     Run({first.path, first.clean, 0, first.events});
     world.online = world.share["root/"].listable = true;
+    world.gaveUp = false;
     Run({});
     if (first.path == std::string("root/"))
       Check(Has("root/").first == 4, "the next update of the library finds it");

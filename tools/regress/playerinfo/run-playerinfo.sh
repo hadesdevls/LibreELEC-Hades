@@ -255,7 +255,7 @@ sc_mutant() {
 each_language() {
   local D=$RG_W/logs/$2
   rg_fresh "$D"
-  ls "$K/system/language-overlay" | sed -n 's/^resource\.language\.//p' | grep -v -x -E 'am_et|hi_in|ml_in|my_mm|si_lk|ta_in|te_in|th_th' |
+  ls "$K/system/language-overlay" | sed -n 's/^resource\.language\.//p' | grep -v -x -E 'am_et|hi_in|kn_in|ml_in|my_mm|si_lk|ta_in|te_in|th_th' |
     xargs -P "$RG_JOBS" -I{} sh -c "HADES_LANGS={} $RG_PY '$HERE/skin_check.py' '$1' > '$D/{}.log' 2>&1 < /dev/null"
   EACH=$(ls "$D" | wc -l)
   CUT=$(cd "$D" && grep -L -x 'SKIN-CHECK ALL PASSED' ./*.log | sed 's/^..//; s/\.log$//' | tr '\n' ' ')

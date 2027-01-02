@@ -97,7 +97,7 @@ need('m_bound = m_window && m_window->BeginSdrAsHdr10Video();' in target and
      re.search(r'~CSdrAsHdr10Target\(\)\s*\{\s*if \(m_bound\)\s*m_window->EndSdrAsHdr10Video\(\);', target) is not None,
      '... and is converted as it ends')
 need(re.search(r'\(window && !m_sdrInMenus &&\s*window->SdrAsHdr10Wanted\(picture, m_upscaleConfigFps\.load\('
-               r'std::memory_order_relaxed\)\)\) != m_sdrAsHdr10;', body(r, 'bool CLinuxRendererGLES::DVBridgeConfigChanged('))
+               r'std::memory_order_relaxed\)\)\) != m_sdrAsHdr10 \|\|', body(r, 'bool CLinuxRendererGLES::DVBridgeConfigChanged('))
      is not None, 'configured again when the answer changes')
 need('m_renderOrientation != 0 || m_sdrAsHdr10)' in r, 'no capture of the renderer\'s own')
 take = body(r, 'void CLinuxRendererGLES::Lut3dTake()')
@@ -150,7 +150,8 @@ need('matter of taste' in text and 'not the most faithful' in text and 'Off by d
 need(all("'%s'" % 'SDR videos in HDR10' in en.get(i, ('',))[0] for i in (63961, 63963)),
      'the start and the amount of brighter than mastered name it')
 over = os.path.join(K, 'system/language-overlay')
-langs = sorted(d for d in os.listdir(over) if os.path.isdir(os.path.join(over, d))) if os.path.isdir(over) else []
+# (a folder with its langinfo.xml alone is of a language that has no texts here)
+langs = sorted(d for d in os.listdir(over) if os.path.isfile(os.path.join(over, d, 'strings.po'))) if os.path.isdir(over) else []
 bad = []
 for d in langs:
     s = strings('system/language-overlay/%s/strings.po' % d)

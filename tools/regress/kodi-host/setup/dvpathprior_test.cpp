@@ -55,6 +55,7 @@ struct Film
   int last = -1; // ... and of its last one
   int late = 0; // frames that did not fit in their refresh
   int ups = 0; // changes to a level above
+  int up = -1; // ... and the picture that it first went up after
 };
 
 static Film Play(CDVStepDown& steps, const double (&ms)[CDVStepDown::LEVELS], double k)
@@ -75,7 +76,8 @@ static Film Play(CDVStepDown& steps, const double (&ms)[CDVStepDown::LEVELS], do
     const bool late = took > 0.8 * PERIOD;
     film.late += late;
     const auto step = steps.Measured(FORMAT, level, took, PERIOD, PACE, false, true, LADDER);
-    film.ups += step.changed && step.to < step.from;
+    if (step.changed && step.to < step.from && ++film.ups == 1)
+      film.up = n;
     steps.Presented(FORMAT, level, late, PACE, LADDER);
   }
   film.last = steps.Draw(FORMAT, LADDER).level;
@@ -85,7 +87,7 @@ static Film Play(CDVStepDown& steps, const double (&ms)[CDVStepDown::LEVELS], do
 static std::string Say(const Film& f)
 {
   return "from level " + std::to_string(f.first) + " to " + std::to_string(f.last) + ", " + std::to_string(f.late) +
-         " late, up " + std::to_string(f.ups) + " times";
+         " late, up " + std::to_string(f.ups) + " times, the first at picture " + std::to_string(f.up);
 }
 
 static void Levels()
@@ -109,13 +111,17 @@ static void Levels()
     Check(steps.Recall(known, true), "the levels of another build are taken: '" + known + "'");
     const Film film = Play(steps, NOW, 3.0);
     Check(film.first == 3 && film.last == 0 && film.late == 0, "back to the faithful picture: " + Say(film));
+    // (3.1.1: what the levels took with the shaders of before would hold it at level 3 until they are measured again, a
+    // minute later)
+    Check(film.up >= 0 && film.up < 24 * 15, "... and on its way in the first seconds: " + Say(film));
     // ... also in a later session of this build, when no film of that format was played in the first one
     CDVStepDown first;
     first.Recall(known, true);
     CDVStepDown second;
     Check(second.Recall(first.Known()), "kept by this build before it is played: '" + first.Known() + "'");
     const Film later = Play(second, NOW, 3.0);
-    Check(later.first == 3 && later.last == 0 && later.late == 0, "back in a later session: " + Say(later));
+    Check(later.first == 3 && later.last == 0 && later.late == 0 && later.up < 24 * 15,
+          "back in a later session: " + Say(later));
     // what this build found itself is taken with its times, as before
     CDVStepDown own;
     Check(own.Recall(known) && own.Known() == known, "of this build, the times too: '" + own.Known() + "'");

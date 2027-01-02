@@ -200,6 +200,50 @@ struct CGUIButtonControl
   void ProcessText(unsigned int currentTime);
 };
 #include "button.inc"
+constexpr int RENDER_ORDER_FRONT_TO_BACK = 1;
+struct CServiceBroker
+{
+  CServiceBroker* operator->() { return this; }
+  static CServiceBroker GetWinSystem() { return {}; }
+  CServiceBroker& GetGfxContext() { return *this; }
+  int GetRenderOrder() const { return 0; }
+};
+struct Name // ... of a setting, which its value is beside
+{
+  CGUILabel label;
+  float width;
+  float GetWidth() const { return width; }
+  float GetHeight() const { return 76; }
+  float GetXPosition() const { return 0; }
+  float GetYPosition() const { return 0; }
+  void SetMaxWidth(float) {}
+  void Render() {}
+};
+struct CGUISpinControl
+{
+  CGUILabel m_label;
+  explicit CGUISpinControl(CGUILabel label) : m_label(label)
+  {
+    m_label.GetLabelInfo().offsetX = 15;
+    m_label.GetLabelInfo().align = XBFONT_RIGHT | XBFONT_CENTER_Y;
+  }
+  virtual ~CGUISpinControl() = default;
+  bool HasFocus() const { return true; }
+  float GetSpinWidth() const { return 20; }
+  CGUILabel::COLOR GetTextColor() const { return CGUILabel::COLOR_TEXT; }
+  bool Say(const std::string& text);
+  void Draw() { RenderText(0, 0, m_label.GetTextWidth() + 2 * m_label.GetLabelInfo().offsetX, 76); }
+  virtual float GetTextRoom() const;
+  virtual void RenderText(float posX, float posY, float width, float height);
+};
+struct CGUISpinControlEx : CGUISpinControl
+{
+  Name m_buttonControl;
+  CGUISpinControlEx(CGUILabel name, CGUILabel value, float width) : CGUISpinControl(value), m_buttonControl{name, width} {}
+  float GetTextRoom() const override;
+  void RenderText(float posX, float posY, float width, float height) override;
+};
+#include "spin.inc"
 struct Picture
 {
   float width;
@@ -586,6 +630,30 @@ void Row()
   check("one in the middle", text.GetTextStart() == 225);
 }
 
+// The value of a setting: each one is drawn in a place as wide as itself
+void Spin()
+{
+  const auto value = [](auto& spin, int letters)
+  {
+    spin.Say(Letters(letters));
+    spin.Draw();
+  };
+  CGUISpinControlEx spin(Make(0, 76), Make(0, 76), 640);
+  value(spin, 5);
+  check("a short value", Look(spin.m_label) == "24x1" && spin.m_label.GetRenderRect().x2 == 570);
+  value(spin, 6); // 72, or 60 as the one before with smaller letters
+  check("a longer one after it is as large", Look(spin.m_label) == "24x1" && spin.m_label.GetRenderRect().x2 == 570 &&
+                                               std::abs(spin.m_label.GetRenderRect().Width() - 72) < 0.1f);
+  value(spin, 24); // 288 of 270
+  check("one that is longer than its half takes smaller letters", Look(spin.m_label) == "20x1" && spin.m_label.GetRenderRect().x2 == 570);
+  value(spin, 5);
+  check("and the next one its own again", Look(spin.m_label) == "24x1");
+  CGUISpinControl alone(Make(0, 76));
+  value(alone, 5);
+  value(alone, 40);
+  check("and one without a name has all the room that it wants", Look(alone.m_label) == "24x1");
+}
+
 void Pill()
 {
   const auto lay = [](CGUIButtonControl& button, int first, int second)
@@ -654,6 +722,7 @@ int main()
   Others();
   Room();
   Pill();
+  Spin();
   Large();
   Row();
   std::printf("Label failures: %d/%d\n", failures, checks);

@@ -37,5 +37,12 @@ public:
       c = std::tolower(c);
   }
   static std::string& Trim(std::string& s) { return s; }
+  static std::string Join(const std::vector<std::string>& all, const std::string& between)
+  {
+    std::string text;
+    for (const auto& one : all)
+      text += (text.empty() ? "" : between) + one;
+    return text;
+  }
   template<typename... Args> static std::string FormatV(Args&&...) { return {}; }
 };

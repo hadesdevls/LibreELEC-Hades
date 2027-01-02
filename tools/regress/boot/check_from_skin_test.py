@@ -12,6 +12,7 @@ import os
 import runpy
 import sys
 import threading
+import time
 import types
 import xml.etree.ElementTree as ET
 
@@ -78,6 +79,7 @@ happened = []
 
 class Monitor:
     def waitForAbort(self, t=0):
+        time.sleep(t)
         return False
 
     def abortRequested(self):
@@ -88,7 +90,9 @@ log = types.SimpleNamespace(INFO=1, WARNING=2, ERROR=3, DEBUG=0, log=lambda m, l
                             log_function=lambda *a, **k: (lambda f: f))
 oe = types.SimpleNamespace(xbmcm=Monitor(), openConfigurationWindow=lambda: happened.append('window'),
                            PIN=types.SimpleNamespace(isEnabled=lambda: False), dictModules={})
-for name, module in (('xbmc', types.SimpleNamespace(Monitor=Monitor)), ('syspath', types.ModuleType('syspath')),
+on_screen = []
+for name, module in (('xbmc', types.SimpleNamespace(Monitor=Monitor, sleep=lambda ms: None,
+                                                    getCondVisibility=lambda c: bool(on_screen))), ('syspath', types.ModuleType('syspath')),
                      ('dbus_utils', types.ModuleType('dbus_utils')), ('log', log), ('oe', oe)):
     sys.modules[name] = module
 
@@ -141,8 +145,19 @@ system.CHECK_CLIPS = clips
 del oe.dictModules['system']
 check(of_the_service() == ['window'], 'the add-on not ready yet: the window, as ever')
 oe.dictModules['system'] = system
+# (oe.py makes the window as the add-on starts, and nobody has opened it: until 3.1.1 it was taken for an open one)
+made = ast.parse(open(os.path.join(ADDON, 'resources/lib/oe.py'), encoding='utf-8').read())
+check(any(isinstance(n, ast.Assign) and n.targets[0].id == 'winOeMain' for n in made.body
+          if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)), 'the add-on starts with a window made')
 oe.winOeMain = types.SimpleNamespace(visible=False)
+asked_at = time.monotonic()
+check(of_the_service() == ['check'], 'a window that nobody has opened yet: the check')
+check(time.monotonic() - asked_at < 0.5, '... at once')
+oe.winOeMain, on_screen[:] = types.SimpleNamespace(visible=True), [1]
 check(of_the_service() == [], 'the window open already: nothing on top of it')
+on_screen.clear()
+oe.winOeMain.close = lambda: setattr(oe, 'winOeMain', None)
+check(of_the_service() == ['check'], 'one that Kodi closed without a word: the check')
 oe.winOeMain = None
 
 # one at a time, whoever asks

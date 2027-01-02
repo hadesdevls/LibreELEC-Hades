@@ -80,6 +80,8 @@ PLAIN = {
     'CALIBRATION_OUT': 'deletes one of the files', 'MOMENTS': 'the moments that were saved', 'MOMENT': 'puts one', 'MOMENT_OUT': 'deletes one',
     'KEY_OUT': 'takes a key away', 'SCENES': 'the scenes that are kept', 'SCENE_PICTURE': 'the picture of one',
 }
+#: And those that came after 3.1
+SINCE = {'DARK': '3.1.1'}
 LEVELS = {'GUEST': 'guest', 'REMOTE': 'remote', 'PICTURE': 'picture', 'ADMINISTER': 'administer'}
 
 
@@ -111,7 +113,7 @@ for name, n in sorted(numbers.items(), key=lambda x: x[1]):
         show += ', %d to %s' % (least, 'the largest' if most == 2**31 - 1 else most) if least > -2**31 + 1 else ', any'
     if takes:
         show += ', with a file (up to %s)' % size(takes)
-    rows.append('| %d | `%s` | %s | %s | %s | %s |' % (n, name, LEVELS[level], show, '3.0' if n in OF_30 else '3.1', words[name]))
+    rows.append('| %d | `%s` | %s | %s | %s | %s |' % (n, name, LEVELS[level], show, '3.0' if n in OF_30 else SINCE.get(name, '3.1'), words[name]))
 check(OF_30.keys() <= set(numbers.values()), 'orders: some of 3.0 are gone: %s' % sorted(OF_30.keys() - set(numbers.values())))
 made = {'orders': ['| Number | Name | Permission | Argument | Since | What it does |', '| --- | --- | --- | --- | --- | --- |', *rows]}
 
@@ -120,7 +122,7 @@ PARTS = {
     'ask': 'a text that the TV asks for: `id`, `kind` (`text`, `password`, `number`, `code`), `head`, and what there is in it unless it is hidden; `null` with none. '
            'Its permission is that of the window that asks',
     'back': 'the versions and the copies: how what was asked is going', 'brought': 'what became of the settings that a phone brought',
-    'buttons': 'the buttons for the TV: which there are now, and which are on', 'can': 'what the PC can do: suspend, turn off, restart, and in which systems',
+    'buttons': 'the buttons for the TV: which there are now, and which are on', 'can': 'what the PC can do: suspend, turn off, restart, and in which systems; and whether its picture is off (since 3.1.1)',
     'ears': 'the head of the headphones, and what goes on with it',
     'focus': 'what has the focus on the TV: `window`, `text`, whether it is a film (`full`) or a question, and `needs`: the permission for OK there',
     'lut': 'the calibration of the display', 'marks': 'the chapters: `[ms, name, token]` each one', 'measure': 'the room measured with a microphone',

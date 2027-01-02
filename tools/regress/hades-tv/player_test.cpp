@@ -152,6 +152,7 @@ Kept One()
   kept.boot = "b-1";
   kept.changes = {{2, Kind::DOLBY_VISION, "mode", "", "dolbyHdrStandard", "dolbyHdrCinema"}, {2, Kind::DOLBY_VISION, "backlight", "dolbyHdrCinema", "80", "100"}};
   kept.trials = {{2, Kind::SDR, "black", "cinema", "-3", "0"}};
+  kept.panel = "on-low";
   return kept;
 }
 
@@ -405,7 +406,7 @@ void File(int times)
   least.pin = least.key = "-";
   Check(Read(Write(least)) == least, "and one with next to nothing", Write(least));
   for (const char* bad : {"", "hades-tv 1\n", "hades-tv 2\nbrand lg\naddress a\npin a\nkey a\n", "brand lg\naddress a\npin a\nkey a\n", "hades-tv 1\nbrand lg\naddress a\npin a\n", "hades-tv 1\nbrand lg\naddress a\npin a\nkey a",
-                          "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\nwhat x\n", "hades-tv 1\nbrand lg\naddress a\npin a\nkey a b\n", "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\ninput 7\n",
+                          "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\nwhat x\n", "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\npanel on!\n", "hades-tv 1\nbrand lg\naddress a\npin a\nkey a b\n", "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\ninput 7\n",
                           "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\nchange 2 dv mode - a\n", "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\nchange 2 dv energy - a b\n",
                           "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\nchange 2 xx mode - a b\n", "hades-tv 1\nbrand lg\naddress a\npin a\nkey a\nchange 2 dv mode - a b c\n"})
     Check(!Read(bad), std::string("no half of a television: ") + bad);
@@ -753,6 +754,29 @@ void Evenings(int times)
   Check(times < 100 || (owed > times && moved > times), "there was something to give back", std::to_string(owed));
 }
 
+//! Its panel, with the picture of Kodi off and on again
+void Panels()
+{
+  State tv = Some().Says();
+  const auto next = [&tv](bool dark, std::string_view had, int input = 2) { return NextOfPanel(tv, input, dark, had); };
+  Check(next(true, "") == PanelStep::LEAVE, "one without an order for it is left");
+  tv.words[4] = Word{true, "on-low", {"on", "on-low", "on-high", "off"}};
+  Check(next(true, "") == PanelStep::OFF && next(false, "") == PanelStep::NOTHING, "its panel goes with the picture, and only then");
+  Check(next(true, "", 3) == PanelStep::LEAVE, "not while it shows something else");
+  tv.words[4]->may = false;
+  Check(next(true, "") == PanelStep::LEAVE, "nor one that does not let it");
+  Check(next(true, "on-low") == PanelStep::USER && next(false, "on-low") == PanelStep::FORGET, "whoever lights it with its remote wants to see, and it is not lit twice");
+  tv.words[4] = Word{true, "off", {"on", "on-low", "on-high", "off"}};
+  Check(next(true, "") == PanelStep::LEAVE, "one that is dark already is nobody's to light");
+  Check(next(true, "on-low") == PanelStep::NOTHING && next(false, "on-low") == PanelStep::LIGHT && next(false, "on-low", 3) == PanelStep::LIGHT, "it stays dark, and is lit with the picture, whatever it shows");
+  tv.power = Power::STANDBY;
+  Check(next(true, "on-low") == PanelStep::FORGET && next(false, "on-low") == PanelStep::FORGET, "one that is off comes back with its light");
+  Kept kept;
+  Check(!Owes(kept), "nothing is owed");
+  kept.panel = "on";
+  Check(Owes(kept), "a panel that is dark is owed its light");
+}
+
 void Rest()
 {
   for (const auto& [address, input] : {std::pair{0x1000, 1}, {0x2100, 2}, {0x2200, 2}, {0x4000, 4}, {0x5000, 0}, {0x0000, 0}, {0xFFFF, 0}})
@@ -890,6 +914,7 @@ int main(int argc, char** argv)
   File(times * 10);
   Films();
   Evenings(times * 4);
+  Panels();
   Rest();
   for (const char* name : {"/tv.sock", "/other", "/a/file"})
     unlink((g_folder + name).c_str());

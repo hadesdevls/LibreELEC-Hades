@@ -600,6 +600,18 @@ struct Rules
 };
 
 using VECADDONS = std::vector<AddonPtr>;
+// (the languages of the build are in buildlang/buildlang_test.cpp: here it brings none)
+namespace BUILD_LANGUAGES
+{
+inline std::string InUse()
+{
+  return {};
+}
+inline std::set<std::string, std::less<>> AddTo(const auto&, const std::string&)
+{
+  return {};
+}
+} // namespace BUILD_LANGUAGES
 class CAddonMgr
 {
 public:

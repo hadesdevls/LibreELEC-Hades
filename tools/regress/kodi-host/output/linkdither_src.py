@@ -57,8 +57,10 @@ need('    const bool hdrOut = (eotf == KODI::UTILS::Eotf::PQ || eotf == KODI::UT
      'HDR out: PQ or HLG, the transport not holding the output, no Dolby Vision signalling')
 need(0 <= output.find('const bool hdrOut =') < output.find('ProbeOutputDepth();') < output.find('if (!hdrOut)') and
      re.search(r'\n    if \(!hdrOut\)\n      DeepRgbFollow\(false, "no HDR goes out"\);\n(    //[^\n]*\n)*'
-               r'    LinkDitherDecide\(hdrOut\);\n\Z', output) is not None and c.count('LinkDitherDecide(') == 2,
-     'decided with each frame, after the depth question, from that HDR out (and nowhere else)')
+               r'    LinkDitherDecide\(hdrOut\);\n\Z', output) is not None and c.count('LinkDitherDecide(') == 3 and
+     '  LinkDitherDecide(true);\n' in body(c, 'bool CWinSystemGbmGLESContext::TunnelWindowBegin('),
+     'decided with each frame, after the depth question, from that HDR out, and where the window over the tunnel begins '
+     '(and nowhere else)')
 need(branch is not None and 'RecordStartupFrame(drm, drm && drm->LastCommitRefused());' in branch.group(2) and
      'LinkDitherDecide' not in branch.group(2), 'without DVBridge the startup probe needs no dither decision')
 d = body(c, 'void CWinSystemGbmGLESContext::LinkDitherDecide(bool hdrOut)')
@@ -75,13 +77,19 @@ need('    std::unique_lock lock(m_outLinkLock);\n'
      '    linkFormat = m_outLink.format;\n'
      '    facts.linkBpc = m_outLink.bpc;\n' in d and '  facts.linkFormat = linkFormat;\n' in d,
      'the facts: the link as the kernel last described it (DVBRIDGE_LINK_FORMAT), under its lock')
-need('  const LD::Why why = LD::Decide(facts);\n  m_linkDither = why == LD::Why::USE;\n' in d,
-     'what it says is Decide() of those facts')
+need('  const LD::Why why = LD::Decide(facts);\n' in d and
+     '  if (m_linkDither.exchange(why == LD::Why::USE) != (why == LD::Why::USE) && m_guiCompositing)\n' in d and
+     '      gui->GetWindowManager().MarkDirty();\n' in d,
+     'what it says is Decide() of those facts, and the interface is drawn again where that changes')
 # (3.0: an SDR video sent in HDR10 ends where the link carries HDR at 8 bits: the only other reader)
 sdr = body(c, 'void CWinSystemGbmGLESContext::SdrAsHdr10Update()')
-need(len(re.findall(r'\bm_linkDither\s*=[^=]', c)) == 1 and sdr.count('m_linkDither') == 1 and
-     '\n  if (m_linkDither)\n' in sdr and 'm_linkDither' not in c.replace(d, '').replace(sdr, ''),
-     'nothing else in the window system sets it, and only an SDR video in HDR10 reads it')
+levels = body(c, 'float CWinSystemGbmGLESContext::LinkLevels()')
+need(not re.search(r'\bm_linkDither\s*=[^=]', c) and c.count('m_linkDither.exchange(') == 1 and sdr.count('m_linkDither') == 1 and
+     '\n  if (m_linkDither)\n' in sdr and
+     '  const bool drops = GetEotf() == KODI::UTILS::Eotf::TRADITIONAL_SDR ? SdrLinkDropsTo8() : m_linkDither.load();\n' in levels and
+     'm_linkDither' not in c.replace(d, '').replace(sdr, '').replace(levels, ''),
+     'nothing else in the window system sets it; an SDR video in HDR10 reads it, and what the bridge and the menus in HDR10 '
+     'are dithered into (LinkLevels())')
 reset = body(c, 'void CWinSystemGbmGLESContext::ResetOutputDepth()')
 need('  m_outLink = {};\n' in reset, 'a change of output forgets the link (then nothing is dithered until it is asked)')
 

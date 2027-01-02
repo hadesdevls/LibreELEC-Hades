@@ -495,7 +495,9 @@ static void Caller()
         "BeginGuiComposite(): a GUI pass that runs is uncomposited from the start, until the FBO is bound and "
         "cleared at its end (a GUI pass left out is none)");
   check(Has(NoSpace(Body(gles, "bool CWinSystemGbmGLESContext::GuiPassUncomposited() const")),
-            "if(m_outputHandover.HoldsOutput())returnfalse;#endifreturnm_guiPassUncomposited;"),
+            "if(BridgeDraws())returnfalse;#endifreturnm_guiPassUncomposited;") &&
+            Has(NoSpace(Read(tree + "/xbmc/windowing/gbm/WinSystemGbmGLESContext.h")),
+                "boolBridgeDraws()const{returnm_outputHandover.HoldsOutput()&&!m_tunnelWindow;}"),
         "GuiPassUncomposited(): never while native output holds the output (its picture is drawn into a frame of "
         "its own)");
   check(Has(NoSpace(Body(Read(tree + "/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp"),

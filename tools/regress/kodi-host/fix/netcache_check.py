@@ -559,12 +559,12 @@ def own_failures(mutant, faults):
         return False
     if mutant == 'reads-never-grow':
         return {('jumps-smb-four', 'requests'), ('jumps-smb-four-ff', 'requests')} <= limits
-    words = 'jumps-smb-words-ff'
-    if mutant == 'cache-turns-free-move-not-taken':
-        return (any(n in ('jumps-smb-four', 'jumps-smb-blocks') and k in ('stalls', 'seekwait')
-                    for n, k in limits) or (words, 'seekwait') in limits)
-    if mutant == 'cache-turns-worth-whatever-the-network':
-        return (words, 'stalls') in limits and all(n in (words, 'tracks-smb-return') for n, _ in limits)
+    # (3.1.1) Of the cache as it is since 3.1. What each of these two breaks is the same: the film stands still while a
+    # subtitle far from the picture is read. It always shows in the three close jumps of jumps-smb-words-ff (3 to 10
+    # stops, measured; none in the cache as it is). Which of the other films stops as well, or takes longer over a
+    # jump, changes from run to run.
+    if mutant in ('cache-turns-free-move-not-taken', 'cache-turns-worth-whatever-the-network'):
+        return ('jumps-smb-words-ff', 'stalls') in limits
     return False
 
 

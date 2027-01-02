@@ -412,7 +412,7 @@ SAMPLES = {
     "hades.sum.more": "14",  # H: the notes but the first
     "hades.sum.vbadge": ["Dolby Vision" + D + "P8.4", "Dolby Vision" + D + "FEL"],  # H VideoBadge()
     "hades.sum.abadge": ["Dolby Digital+ 7.1.4", "Dolby TrueHD 7.1.4", "TrueHD Atmos 7.1.4 + objects",
-                         "TrueHD 7.1, no Atmos", "DTS-HD MA 7.1, no DTS:X", "DTS:X IMAX 7.1"],  # H AudioBadge()
+                         "TrueHD 7.1, no Atmos", "TrueHD 7.1 + objects", "DTS-HD MA 7.1, no DTS:X", "DTS:X IMAX 7.1"],  # H AudioBadge()
     # Kodi's own labels (P, unless said)
     "Player.CacheLevel": "100",
     "Player.Process(videodecoder)": ["ff-mpeg2video-vaapi", "hevc-drm_prime", "ff-hevc"],
@@ -750,6 +750,10 @@ CORE = load_po(ROOT / "addons/resource.language.en_gb/resources/strings.po") or 
 # (the strings of Hades in Kodi's core in the other languages, which go over the language add-ons)
 OVERLAY = {l: load_po(ROOT / ("system/language-overlay/resource.language.%s/strings.po" % l)) or {} for l in {*LANGS, "en_gb"}}
 SKINPO = {l: load_po(SKIN / ("language/resource.language.%s/strings.po" % l)) or {} for l in {*LANGS, "en_gb"}}
+# US English has only the texts that it spells in another way, and Kodi shows the English ones where it has none
+if "en_us" in SKINPO:
+    SKINPO["en_us"] = {**{n: (msgid, msgid) for n, (msgid, _) in SKINPO["en_gb"].items()},
+                       **{n: own for n, own in SKINPO["en_us"].items() if own[1]}}
 print("strings: core %d, the skin's %s" % (len(CORE), ", ".join("%s %d" % (l, len(SKINPO[l])) for l in LANGS)))
 used_strings = set()
 

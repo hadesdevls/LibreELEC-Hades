@@ -213,7 +213,12 @@ int main()
             Has(area, "    m_sourceRect.x2 = static_cast<float>(static_cast<int>(m_sourceWidth) - m_crop.right);\n"
                       "    m_sourceRect.y2 = static_cast<float>(static_cast<int>(m_sourceHeight) - m_crop.bottom);"),
         "the renderer draws the part as its source rectangle, in 2D");
-  check(Has(Body(base, "void CBaseRenderer::CalculateFrameAspectRatio("), "  if (m_crop.Any())\n    return;"),
+  check(Has(Body(base, "void CBaseRenderer::CalculateFrameAspectRatio("),
+            "  if (m_crop.Any())\n  {\n"
+            "    const float shownWidth = static_cast<float>(static_cast<int>(m_sourceWidth) - m_crop.left - m_crop.right);\n"
+            "    const float shownHeight = static_cast<float>(static_cast<int>(m_sourceHeight) - m_crop.top - m_crop.bottom);\n"
+            "    m_sourceFrameRatio = KODI::SQUARE_PIXELS::Shape(m_sourceFrameRatio, shownWidth, shownHeight);\n"
+            "    return;\n  }\n"),
         "the renderer keeps the display size of the file (no correction of DVD sizes)");
   check(Has(Body(base, "bool CBaseRenderer::ZoomToActiveArea("),
             "  else if (m_cropShown.Any())\n    off = ACTIVEAREA::OFF_CROPPED;"),

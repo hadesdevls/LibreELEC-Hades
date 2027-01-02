@@ -116,7 +116,7 @@ struct Dolby
   unsigned int numblkscod = 3;
   bool compr = false;
   bool typeA = false; // joint object coding
-  bool oamd = false; // object audio metadata
+  int oamd = 0; // object audio metadata: 1, nothing said of its payload; 2, all that TS 103 420 table 56 says
 };
 
 Bytes Noise(size_t bytes, uint32_t seed)
@@ -236,12 +236,24 @@ Unit MakeEAC3(const Dolby& c)
     // an EMDF container at an odd bit, with object audio metadata of 16 objects and an LFE bed
     w.pos = 60 * 8 + 3;
     w.Put(16, 0x5838);
-    w.Put(16, 8);
+    const size_t length = c.oamd == 2 ? 10 : 8;
+    w.Put(16, static_cast<unsigned int>(length));
     const size_t start = w.pos;
     w.Put(5, 0); // version, key_id
     w.Put(5, 11); // payload: OAMD
-    w.Put(4, 0); // no offset, duration, group or codec data
-    w.Put(1, 1); // discard_unknown_payload
+    if (c.oamd == 2)
+    {
+      w.Put(2, 0); // no offset or duration
+      w.Put(4, 8); // group 0
+      w.Put(9, 0x1A5); // codec data, whatever it is
+      w.Put(2, 1); // not to be discarded, of this frame
+      w.Put(9, 0); // no duplicate, priority 0, no processing
+    }
+    else
+    {
+      w.Put(4, 0); // no offset, duration, group or codec data
+      w.Put(1, 1); // discard_unknown_payload
+    }
     w.Put(9, 2 << 1); // 2 bytes
     w.Put(2, 0); // its version
     w.Put(5, 15); // 16 objects
@@ -249,7 +261,7 @@ Unit MakeEAC3(const Dolby& c)
     w.Put(7, 0);
     w.Put(5, 0); // the last payload
     w.Put(2, 1); // protection
-    w.Put(static_cast<unsigned int>(start + 64 - w.pos), 0);
+    w.Put(static_cast<unsigned int>(start + length * 8 - w.pos), 0);
   }
   Allow(u, (c.bytes - 2) * 8 - 1, 17); // crcrsv and crc2
   SealEAC3(u.d);
@@ -412,15 +424,23 @@ void DolbyFrames()
              " substream: left as it came");
   }
   // ---- Dolby Atmos: told by the flag or by the metadata, in either substream; then the rest of the stream is left
-  for (int form = 0; form < 4; ++form)
+  for (int form = 0; form < 6; ++form)
   {
     Dolby c, d = dependent;
     ((form & 1) ? d : c).typeA = form < 2;
-    ((form & 1) ? d : c).oamd = form >= 2;
+    ((form & 1) ? d : c).oamd = form / 2;
     const Unit plain = Join(MakeEAC3({}), MakeEAC3(dependent));
     const Unit objects = Join(MakeEAC3(c), MakeEAC3(d));
-    const std::string name = std::string("E-AC-3 with objects told by ") + (form < 2 ? "the flag" : "the metadata") +
+    const std::string name = std::string("E-AC-3 with objects told by ") + (form < 2   ? "the flag"
+                                                                            : form < 4 ? "the metadata"
+                                                                                       : "the metadata, with codec data,") +
                              " of its " + ((form & 1) ? "dependent" : "independent") + " substream: ";
+    PRESENTATION::CReader reader;
+    reader.Reset(PRESENTATION::Codec::EAC3);
+    reader.Feed(objects.d.data(), objects.d.size());
+    Need(form < 2 ? !reader.Get().objects
+                  : reader.Get().objects == PRESENTATION::Objects{{0, 1, 0}, 15},
+         name + "the player information says 15 objects and an LFE");
     DIALNORM::CStream stream;
     Bytes frame = plain.d;
     stream.Apply(frame.data(), frame.size());

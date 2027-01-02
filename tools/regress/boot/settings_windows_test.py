@@ -227,6 +227,9 @@ class Window:
     def setFocusId(self, number):
         state['focus'] = number
 
+    def getFocusId(self):
+        return state['focus']
+
     def close(self):
         state['closed'] = True
 
@@ -242,7 +245,11 @@ oe = types.SimpleNamespace(XBMC_USER_HOME='/none', ARCHITECTURE='', DISTRIBUTION
                            xbmcm=types.SimpleNamespace(waitForAbort=lambda s: False),
                            _=lambda n: {32300: 'Welcome to LibreELEC', 32310: 'Language:'}.get(n, f'#{n}'))
 state['kodi'] = 'resource.language.en_gb'
-env = {'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Window, ListItem=Row), 'xbmc': kodi, 'json': json, 'oe': oe, 'log': quiet, 'xbmcDialog': None, 'lang_new': '',
+# (3.1.1: the home window of Kodi, which has the sign between two windows of the wizard, and the languages that are here)
+home = types.SimpleNamespace(clearProperty=lambda name: state['said'].append(name))
+state['here'], state['said'] = set(), []
+sys.modules['hades_language'] = types.SimpleNamespace(in_use=lambda: state['kodi'] or None, here=lambda addon: addon in state['here'])
+env = {'xbmcgui': types.SimpleNamespace(WindowXMLDialog=Window, ListItem=Row, Window=lambda n: home if n == 10000 else None), 'lang_refused': set(), 'xbmc': kodi, 'json': json, 'oe': oe, 'log': quiet, 'xbmcDialog': None, 'lang_new': '',
        'strModule': '', 'prevModule': '', 'defaults': types.SimpleNamespace(wizard={'order': ['connman', 'system', 'netaccess', 'services']})}
 exec(compile(ast.Module([n for n in source.body if getattr(n, 'name', '') in ('wizard', 'in_colours') or
                          isinstance(n, ast.Assign) and n.targets[0].id == 'COLOURS'], []), 'oeWindows.py', 'exec'), env)
@@ -307,13 +314,17 @@ w.onInit()
 check(w.kept[1399].text == 'Welcome to LibreELEC Hades' and w.kept[32300].label == '',
       f'the wizard has the name of this system whole, once ({w.kept[1399].text}, {w.kept[32300].label})')
 
-# its languages: all those of the add-on that the image can write, each one marked when it is the one there is
+# its languages: all those of the add-on, each one marked when it is the one there is, and the image has the letters of each
 folders = {d[len('resource.language.'):] for d in os.listdir(os.path.join(ADDON, 'resources', 'language'))}
-UNWRITTEN = {'am_et', 'hi_in', 'ml_in', 'my_mm', 'si_lk', 'ta_in', 'te_in', 'th_th'}
 AGAIN = {'en_au', 'en_nz', 'en_us', 'prs'}  # (English, and Dari, which is fa_af)
 offered = dict(w.LANGUAGES)
-check(set(offered) == folders - UNWRITTEN - AGAIN and UNWRITTEN | AGAIN <= folders and len(w.LANGUAGES) == len(offered) == len(set(offered.values())),
-      f'the {len(offered)} languages that can be chosen are the ones there are {sorted(set(offered) ^ (folders - UNWRITTEN - AGAIN))}')
+check(set(offered) == folders - AGAIN and AGAIN <= folders and len(w.LANGUAGES) == len(offered) == len(set(offered.values())),
+      f'the {len(offered)} languages that can be chosen are the ones there are {sorted(set(offered) ^ (folders - AGAIN))}')
+# (the fonts of Kodi, and the scripts that hades-fonts brings beside them)
+SCRIPTS = {'LATIN', 'MODIFIER', 'GREEK', 'CYRILLIC', 'ARMENIAN', 'HEBREW', 'ARABIC', 'HANGUL', 'CJK', 'HIRAGANA', 'KATAKANA'}
+SCRIPTS |= {s.upper() for s in re.findall(r'noto-sans-(\w+)', re.search(r'PKG_DEPENDS_UNPACK="([^"]*)"', read(os.path.dirname(RECIPE), 'hades-fonts', 'package.mk'))[1])}
+boxes = {name for name in offered.values() for c in name if c.isalpha() and unicodedata.name(c).split()[0] not in SCRIPTS}
+check(not boxes, f'each one by letters that the image has {sorted(boxes)}')
 plain = lambda name: ''.join(c for c in unicodedata.normalize('NFD', name) if not unicodedata.combining(c)).casefold().replace('ø', 'o').replace('\u02bb', '')
 check([plain(n) for n in offered.values()] == sorted(plain(n) for n in offered.values()), 'by their names, in their order')
 
@@ -372,6 +383,61 @@ w.onClick(1501)
 check(LIT.findall(w.properties['steps']) == [line[-2]] and marks() == ['done'] * (len(line) - 2) + ['now', 'next'],
       f'the wizard, back from the end: the page before it, of the same steps ({w.properties["steps"]}, {marks()})')
 page('back from the end', {1401, 1500, 1501})
+
+# (3.1.1) another language that is here: this window ends before the next page, and the one after it begins there
+NEW = 'resource.language.es_ar'
+
+
+def chooses(code, **now):
+    """a wizard just opened, where that language is chosen and the page is left"""
+    state.update({'kodi': 'resource.language.en_gb', 'here': {NEW}, 'said': [], 'closed': False, **now})
+    settings.clear()
+    env['lang_new'] = ''
+    oe.winOeMain = n = env['wizard']('x', ADDON, 'Default', oeMain=oe)
+    n.onInit()
+    n.kept[1201].at = list(offered).index(code)
+    n.onClick(1201)
+    if not n.wizards:  # (the one there is leads on by itself)
+        n.onClick(1500)
+    return n
+
+
+n = chooses('es_ar')
+check(n.to_speak == NEW and state['closed'] and not n.visible and not n.getControl(1390).label and n.wizards == [],
+      f'another language: its window ends with what Kodi is to speak, on the page of the languages ({n.to_speak}, {n.wizards})')
+state.update(kodi=NEW, closed=False, focus=0, said=[])
+oe.winOeMain = n = env['wizard']('x', ADDON, 'Default', oeMain=oe)
+n.onward = True
+n.onInit()
+check(n.to_speak is None and not state['closed'] and n.getControl(1392).label == '1' and len(n.wizards) == 1,
+      f'the window after it is on the page of the networks ({n.wizards})')
+check(state['said'] == ['hades.wizard.onward'] and state['focus'] in (1200, 1500), f'it takes back the sign that kept it dark, and the remote is somewhere ({state["said"]}, {state["focus"]})')
+w = n
+page('the networks, in the language that was chosen', {1200, 1500, 1501})
+n.onClick(1501)
+check(1201 in shown() and marked() == ['es_ar'], 'Back from there: the languages, all the same')
+n.kept[1201].at = list(offered).index('en_gb')
+state['here'] = {NEW, 'resource.language.en_gb'}
+n.onClick(1201)
+n.onClick(1500)
+check(n.to_speak == 'resource.language.en_gb' and state['closed'], f'and another one from there is spoken too ({n.to_speak})')
+for what, code, now in (('the one that Kodi has', 'en_gb', {}), ('one that is not here', 'es_ar', {'here': set()}), ('one while Kodi does not say what it has', 'es_ar', {'kodi': ''})):
+    n = chooses(code, **now)
+    check(n.to_speak is None and not state['closed'] and len(n.wizards) == 1, f'{what}: the wizard goes on in the same window')
+env['lang_refused'].add(NEW)
+n = chooses('es_ar')
+check(n.to_speak is None and len(n.wizards) == 1, 'nor is one that Kodi did not take asked for again')
+env['lang_refused'].clear()
+sign = "xbmcgui.Window(10000).setProperty('hades.wizard.onward', '1')"
+dark = [v for c in windows['wizard'].iter('control') for v in c.findall('visible') if v.text and 'hades.wizard.onward' in v.text]
+fades = [a.get('condition') for a in windows['wizard'].iter('animation') if a.get('type') == 'WindowOpen' or a.text == 'WindowOpen']
+check(read(LIB, 'oe.py').count(sign) == 1 and len(dark) == 1 and fades == ['String.IsEmpty(Window(home).Property(hades.wizard.onward))'],
+      f'between the two, the page is dark and the window does not fade in again ({len(dark)}, {fades})')
+w = oe.winOeMain = env['wizard']('x', ADDON, 'Default', oeMain=oe)
+state.update(kodi='resource.language.en_gb', here=set())
+settings.clear()
+env['lang_new'] = ''
+w.onInit()
 oe.BOOT_STATUS = 'SAFE'
 w.onInit()
 check(1201 not in shown() and state['focus'] == 1500, 'the wizard after Kodi failed: no languages, but Next')

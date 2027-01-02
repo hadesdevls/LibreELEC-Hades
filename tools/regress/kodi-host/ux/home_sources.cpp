@@ -642,6 +642,59 @@ void ResizeHome()
               trace.opened.empty() && !trace.writes);
   }
   {
+    // Who chooses a wide shape in the settings is asked whether the menus use all of it.
+    using namespace KODI::MESSAGING::HELPERS;
+    const auto shape = [](Home& h, int chosen, bool now = true)
+    {
+      windows.shape = chosen;
+      windows.side = !now ? 0 : chosen == 235 ? 310 : chosen == 240 ? 336 : 0;
+      h.Notify(GUI_MSG_WINDOW_RESIZE);
+      if (!asked.empty()) // not while all the windows are told
+        STOP();
+      jobs.Run();
+      // what it asked, and whether the menus are wide and the windows were told
+      auto& wide = state.gui.skin->flags["hades_scope_home"];
+      if (std::exchange(windows.told, {}) != (wide ? std::vector<int>{GUI_MSG_WINDOW_RESIZE} : std::vector<int>{}))
+        STOP();
+      return std::pair(std::exchange(asked, {}), std::exchange(wide, false));
+    };
+    const auto nothing = std::pair(Strings{}, false);
+    const Strings question{"67694 66202"};
+    Home h;
+    windows.shape = 235;
+    h.Init(WINDOW_INVALID, WINDOW_INVALID);
+    const bool home = shape(h, 240) == nothing; // from a phone
+    h.Leave(WINDOW_SKIN_SETTINGS);
+    const bool elsewhere = shape(h, 220) == nothing && shape(h, 240) == nothing;
+    h.Back();
+    h.Leave(WINDOW_SETTINGS_SYSTEM);
+    answer = DialogResponse::CHOICE_NO;
+    const bool no = shape(h, 235) == std::pair(question, false);
+    // another size, and while the display is calibrated
+    const bool again = shape(h, 235) == nothing && shape(h, 235, false) == nothing && shape(h, 235) == nothing;
+    const bool none = shape(h, 0) == nothing && shape(h, 185) == nothing;
+    answer = DialogResponse::CHOICE_YES;
+    const bool yes = shape(h, 240) == std::pair(question, true);
+    state.gui.skin->flags["hades_scope_home"] = true;
+    windows.side = 310;
+    windows.shape = 235;
+    h.Notify(GUI_MSG_WINDOW_RESIZE);
+    jobs.Run();
+    const bool done = asked.empty() && windows.told.empty();
+    state.gui.skin->flags["hades_scope_home"] = false;
+    state.gui.skin->id = "skin.estuary"; // (whose menus have one shape)
+    const bool other = shape(h, 235) == nothing && shape(h, 240) == nothing;
+    state.gui.skin->id = "skin.hades";
+    Home there; // its shape was there at the start
+    windows.shape = 235;
+    there.Init(WINDOW_INVALID, WINDOW_INVALID);
+    there.Leave(WINDOW_SETTINGS_SYSTEM);
+    const bool start = shape(there, 235) == nothing;
+    windows.side = windows.shape = 0;
+    focus("ask for the menus when a wide shape is chosen",
+          home && elsewhere && no && again && none && yes && done && other && start);
+  }
+  {
     Home h;
     state.gui.skin->flags["hades_scope_home"] = true;
     h.Init(WINDOW_INVALID, WINDOW_INVALID);

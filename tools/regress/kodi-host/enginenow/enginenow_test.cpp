@@ -199,6 +199,22 @@ static void Lowered()
   f.adapted = f.chroma = false;
   f.step = 2; // (of the film before)
   Says(f, State::FULL, "hdr10", "", "nor the bridge one of its own");
+  // (3.1.1) HDR10 and HLG drawn by the bridge have a step-down of their own
+  f.plainOfBridge = true;
+  f.guiStep = 2;
+  f.drawMs = 14.5;
+  f.periodMs = 16.7;
+  Says(f, State::LESS, "hdr10", "step", "HDR10 drawn by the bridge, two levels down");
+  Check(Decide(f).cause.drawMs == 14.5 && Decide(f).cause.periodMs == 16.7, "... with the two times");
+  f.step = f.guiStep = 0;
+  Says(f, State::FULL, "hdr10", "", "... and as it is at level 0");
+  f.output = "sdr";
+  f.hdrNotSent = "display";
+  f.step = f.guiStep = 1;
+  Says(f, State::LESS, "hdrlost", "step", "... mapped to SDR, a level down: what it goes out as is still said");
+  Check(Decide(f).cause.other == "display", "... with why");
+  f = Film("hdr10", "hdr10");
+  f.step = 2; // (again of the film before)
   f.upscalerOff = true;
   Says(f, State::LESS, "hdr10", "upscaler", "an upscaler that was turned off");
 

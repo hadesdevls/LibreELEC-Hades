@@ -42,7 +42,7 @@ static Act Wanted(std::optional<int> parameter, int setting, bool hdrOut)
 {
   if (!parameter.has_value())
     return Act::NOTHING; // the driver in use has no such parameter
-  if (setting < 0 || setting > 3)
+  if (setting < 0 || setting > 4)
     return Act::NOTHING; // no value of the setting
   if (parameter.value() == setting)
     return Act::NOTHING; // as it is
@@ -56,9 +56,9 @@ int main(int argc, char** argv)
   for (const char* other : {"", "amdgpu", "nvidia-drm", "i915x", "radeon", "../i915"})
     CHECK(Parameter(other).empty(), "%s has no such parameter", other);
 
-  for (int i = 0; i <= 3; i++)
+  for (int i = 0; i <= 4; i++)
     CHECK(ValueOf(std::to_string(i)) == std::optional<int>(i), "%d is a slot", i);
-  for (const char* other : {"", "4", "-1", "Y", "N", "00", "1\n", " 1", "10"})
+  for (const char* other : {"", "5", "-1", "Y", "N", "00", "1\n", " 1", "10"})
     CHECK(!ValueOf(other).has_value(), "\"%s\" is no slot", other);
 
   for (int writable = 0; writable < 2; writable++)
@@ -73,8 +73,8 @@ int main(int argc, char** argv)
   int setAgain = 0;
   int always = 0;
   for (const std::optional<int> parameter : {std::optional<int>{}, std::optional<int>{0}, std::optional<int>{1},
-                                             std::optional<int>{2}, std::optional<int>{3}})
-    for (int setting = -1; setting <= 4; setting++)
+                                             std::optional<int>{2}, std::optional<int>{3}, std::optional<int>{4}})
+    for (int setting = -1; setting <= 5; setting++)
       for (int hdr = 0; hdr < 2; hdr++)
       {
         const Act got = Decide(parameter, setting, hdr);
@@ -85,14 +85,14 @@ int main(int argc, char** argv)
         // the other way: a rule that sets the output again whatever goes out
         always += (got == Act::NOTHING ? Act::NOTHING : Act::WRITE_AND_SET_AGAIN) != want;
       }
-  CHECK(setAgain == 12, "the output is set again in 12 cases (%d)", setAgain);
-  CHECK(always == 12, "a rule that sets it again whatever goes out differs in 12 cases (%d)", always);
+  CHECK(setAgain == 20, "the output is set again in 20 cases (%d)", setAgain);
+  CHECK(always == 20, "a rule that sets it again whatever goes out differs in 20 cases (%d)", always);
 
   // each slot has a name of its own in the log
   std::set<std::string> names;
-  for (int i = 0; i <= 3; i++)
+  for (int i = 0; i <= 4; i++)
     names.insert(Name(i));
-  CHECK(names.size() == 4, "four names (%zu)", names.size());
+  CHECK(names.size() == 5, "five names (%zu)", names.size());
 
   // the parameter, in a file
   const std::string file = std::string(argc > 1 ? argv[1] : ".") + "/hdmi_hdr_slot";
@@ -103,7 +103,7 @@ int main(int argc, char** argv)
     out << "0\n";
   }
   CHECK(Read(file) == std::optional<int>(0), "0 as the kernel prints it, with its end of line");
-  for (int i = 3; i >= 0; i--)
+  for (int i = 4; i >= 0; i--)
     CHECK(Write(file, i) && Read(file) == std::optional<int>(i), "%d written and read", i);
   {
     std::ofstream out(file);

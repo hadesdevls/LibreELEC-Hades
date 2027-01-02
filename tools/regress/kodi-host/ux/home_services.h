@@ -483,8 +483,46 @@ struct CFavouritesService
   }
 };
 
+// The one setting of Kodi that Home reads, with the values that it is offered with.
+struct CSetting
+{
+  virtual ~CSetting() = default;
+};
+struct CSettingInt : CSetting
+{
+  struct Option
+  {
+    int label, value;
+  };
+  int now{183};
+  int GetValue() const { return now; }
+  std::vector<Option> options{{66497, 31}, {66498, 92}, {66499, 183}, {66500, 366}, {20422, 0}};
+  const std::vector<Option>& GetTranslatableOptions() const { return options; }
+};
+struct CSettings
+{
+  static constexpr const char* SETTING_VIDEOLIBRARY_HADESCONTINUE = "videolibrary.hadescontinue";
+  std::shared_ptr<CSettingInt> days{std::make_shared<CSettingInt>()};
+  int saved{};
+  std::shared_ptr<CSetting> GetSetting(const std::string& id)
+  {
+    if (id != SETTING_VIDEOLIBRARY_HADESCONTINUE)
+      STOP();
+    return days;
+  }
+  int GetInt(const std::string& id) { return std::static_pointer_cast<CSettingInt>(GetSetting(id))->now; }
+  bool SetInt(const std::string& id, int value)
+  {
+    std::static_pointer_cast<CSettingInt>(GetSetting(id))->now = value;
+    return true;
+  }
+  void Save() { saved = days->now; }
+};
+
 struct Profile
 {
+  CSettings settings;
+  CSettings* GetSettings() { return &settings; }
   int id{7};
   bool video{}, addons{}, files{};
   bool videoLocked() const { return video; }
@@ -593,6 +631,7 @@ struct Windows
   int previous{WINDOW_INVALID}, next{WINDOW_INVALID};
   bool modal{};
   int side{}, dirty{}, geometryReads{};
+  int shape{}; //!< chosen in the settings; side is what it leaves now
   void MarkDirty() { ++dirty; }
   bool HasModalDialog(bool) const { return modal; }
   auto& GetInfoProviders() { return *this; }
@@ -632,6 +671,8 @@ struct Windows
   }
   std::vector<int> posted; //!< the controls whose press waits for its turn
   template<class Message> void SendThreadMessage(const Message& message, int) { posted.push_back(message.sender); }
+  template<class Message> void SendThreadMessage(const Message& message) { told.push_back(message.GetParam1()); }
+  std::vector<int> told; // to all the windows
 };
 struct CGUIComponent
 {
@@ -906,13 +947,14 @@ struct URIUtils
 struct Written
 {
   inline static std::vector<CVariant> all;
+  inline static size_t each{}; // how long the text of each video is
   static std::string Add(const CVariant& value)
   {
     const auto it = std::ranges::find(all, value);
     const auto at = it - all.begin();
     if (it == all.end())
       all.push_back(value);
-    return "json " + std::to_string(at);
+    return "json " + std::to_string(at) + std::string(each ? each * value["videos"].size() : 0, ' ');
   }
 };
 struct CJSONVariantWriter
@@ -1278,6 +1320,7 @@ struct CGUIBaseContainer : CGUIControl
 struct CGUIListContainer : CGUIBaseContainer {};
 constexpr int ID_LINES = 28300; //!< the list of the page of the rows
 // No rendering here. Simulate the current screen and the resolved Home setting.
+inline int ShapeOfScreen() { return state.gui.windows.shape; }
 inline int SideOfScreen(std::string* label = nullptr)
 {
   ++state.gui.windows.geometryReads;
@@ -1304,11 +1347,17 @@ struct CGUIWindow
     OnWindowUnload();
     m_windowLoaded = false;
   }
+  virtual bool NeedLoad() const { return !m_windowLoaded; }
+  int loads{}; //!< how many times the file was read
   // The file of the window, read again when a condition of its includes changed.
   virtual void AllocResources(bool forceLoad = false)
   {
-    if (forceLoad)
+    if (forceLoad || (m_windowLoaded && NeedLoad()))
       FreeResources(true);
+    if (m_windowLoaded)
+      return;
+    ++loads;
+    Prepare({});
     m_windowLoaded = true;
   }
   CGUIWindow() { row.id = 28113; unseen.shown = false; }
@@ -1404,11 +1453,7 @@ struct CGUIWindow
     if (msg.message == GUI_MSG_WINDOW_INIT)
     {
       ++inits;
-      if (!m_windowLoaded)
-      {
-        Prepare({});
-        m_windowLoaded = true;
-      }
+      AllocResources();
       OnInitWindow();
       return true;
     }
@@ -1555,6 +1600,18 @@ bool OpenPhone()
   return here.phone;
 }
 } // namespace KODI::HOME
+// A question of yes or no, which is answered by the check
+namespace KODI::MESSAGING::HELPERS
+{
+enum class DialogResponse { CHOICE_CANCELLED, CHOICE_YES, CHOICE_NO };
+inline DialogResponse answer{DialogResponse::CHOICE_NO};
+inline Strings asked;
+inline DialogResponse ShowYesNoDialogText(const CVariant& heading, const CVariant& text)
+{
+  asked.push_back(heading.asString() + " " + text.asString());
+  return answer;
+}
+} // namespace KODI::MESSAGING::HELPERS
 #include "HomeShelves.cpp"
 #include "HomeSources.cpp"
 #include "HomeEditor.cpp"
@@ -1562,11 +1619,16 @@ bool OpenPhone()
 #include "GUIWindowHadesRows.cpp"
 #include "callbacks.inc"
 
+// The order of the rows that the file of the skin was loaded with
+inline KODI::HOME::Order taken;
+
 std::unique_ptr<TiXmlElement> CGUIWindowHome::Prepare(const std::unique_ptr<TiXmlElement>&)
 {
+  taken = m_shelves.TakeOrder();
   m_scopeAvailable = true;
   m_scopeRequested = ScopeEnabled();
   m_scopeSide = m_scopeRequested ? SideOfScreen() : 0;
+  m_shapeSeen = ShapeOfScreen();
   return {};
 }
 

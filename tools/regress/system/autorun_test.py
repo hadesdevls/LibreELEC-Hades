@@ -718,7 +718,86 @@ def kodi(p):
         s.put(gui_, b'<settings><pvrpowermanagement><enabled>true</enabled><setwakeupcmd>/storage/z</setwakeupcmd></pvrpowermanagement></settings>')
         check(s.start() == [('changed', gui_)] and s.refuse() == 0 and p.mod.Storage(s.root).wakeup(folder) == (False, '/storage/z'), 'kodi: ... as Kodi wrote it long ago too')
         s.put(gui_, settings(on, (p.mod.WAKEUP, '/storage/v.sh'))[:-20])
-        check(s.start() == [('new', gui_)] and s.refuse() == 0 and gui_ not in s.files() and gui_ + '.off' in s.files(), 'kodi: ... and in a file that is not whole')
+        got = s.start()
+        check(got == [('new', gui_)] and s.refuse() == 0 and s.files().get(gui_) == settings((on[0], 'false'), (p.mod.WAKEUP, '/storage/v.sh'))[:-20],
+              f'kodi: ... and in a file that is not whole: that word, and nothing else of it ({got})')
+        check(s.turn('on', gui_) == 0 and s.files().get(gui_) == settings(on, (p.mod.WAKEUP, '/storage/v.sh'))[:-20], 'kodi: ... on again')
+    # the last good copy of the settings, which Kodi takes where they are not whole
+    default = settings(('lookandfeel.skin', 'skin.estuary', True), (p.mod.WAKEUP_ON, 'false', True), (p.mod.WAKEUP, p.mod.WAKEUP_OURS, True))
+    for folder in '.kodi/userdata', '.kodi/userdata/profiles/Ann', 'elsewhere/ann':
+        gui_ = folder + '/guisettings.xml'
+        good_ = gui_ + p.mod.GOOD
+
+        def store(data):
+            s = Store(p)
+            if folder[0] == 'e':
+                s.put('.kodi/userdata/profiles.xml', b'<profiles><profile><name>Ann</name><directory>../../elsewhere/ann/</directory></profile></profiles>')
+            s.kodi(folder, weather_x=True, weather_z=True)
+            s.addon('weather.x', 'xbmc.python.weather')
+            s.addon('weather.z', 'xbmc.python.weather')
+            s.put(gui_, default)
+            s.put(good_, data)
+            s.start('first')
+            return s
+        bad_one = settings(('weather.addon', 'weather.x'), (p.mod.WAKEUP_ON, 'true'), (p.mod.WAKEUP, '/storage/w.sh'))
+        for how, data in (('without its last letters', default.rstrip()[:-11]), ('cut in the middle of a word', default[:-40]), ('with zeros', default[:60] + bytes(40) + default[100:]),
+                          ('with zeros from the middle of a value', default.replace(b'estuary</setting>\n    <s', bytes(25))), ('cut in the middle of a value', default[:default.index(b'.estuary')]),
+                          ('of zeros', bytes(len(default))), ('empty', b''),
+                          ('with something after its end', default + b'<settings version="2">')):
+            s = store(bad_one)
+            check(not s.listed(), f'kodi: {folder}: a copy of the settings with a command, and the settings are whole: nobody takes it')
+            s.put(gui_, data)
+            got = s.start()
+            check(set(got or ()) == {('new', gui_), ('new', 'addon:weather.x')}, f'kodi: ... and once they are {how}: told ({got})')
+            check(s.refuse() == 0 and p.mod.Storage(s.root).wakeup(folder) == (False, '/storage/w.sh') and p.mod.settings_of(s.files().get(good_) or b'')['general.x'] == ['1'],
+                  'kodi: ... off without a yes, with the rest of both')
+            s = store(default)
+            s.put(gui_, data)
+            got = s.start()
+            check(got == [] and not s.listed(), f'kodi: ... the same with a copy that has nothing of its own: nothing to tell ({got})')
+            s.put(good_, bad_one)
+            got = s.start()
+            check(set(got or ()) == {('new', gui_), ('new', 'addon:weather.x')}, f'kodi: ... which counts when it changes ({got})')
+        s = store(default)
+        s.put(good_, settings(('lookandfeel.skin', 'skin.estuary', True), ('weather.addon', 'weather.z')))
+        check(s.start() == (None if folder[0] == '.' else []), 'kodi: the copy changes, and the settings are whole: the start does not look')
+        s.put(gui_, settings(('weather.addon', 'weather.x'))[:-20])
+        got = s.start()
+        check(set(got or ()) == {('new', 'addon:weather.x'), ('new', 'addon:weather.z')}, f'kodi: settings that are cut: what they have whole counts, and the copy too ({got})')
+        # (where more could be read than what this sees: the whole file away, and the copy in its place)
+        for data in default[:-40] + b'<a>', default.replace(b'settings', b'things'):
+            s = store(bad_one)
+            s.put(gui_, data)
+            got = s.start()
+            check(set(got or ()) == {('new', gui_), ('new', 'addon:weather.x'), ('new', 'addon:weather.z')}, f'kodi: settings that only Kodi could read: all that they could choose ({got})')
+            check(s.refuse() == 0 and gui_ + '.off' in s.files() and good_ not in s.files() and p.mod.settings_of(s.files().get(gui_) or b'')['general.x'] == ['1'] and
+                  p.mod.Storage(s.root).wakeup(folder) == (False, '/storage/w.sh'), 'kodi: ... off without a yes: the last good copy in their place')
+    s = store(default)
+    s.put(gui_, settings(('lookandfeel.skin', 'skin.estuary', True), (p.mod.WAKEUP_ON, 'true'), (p.mod.WAKEUP, '/storage/w<setting id="a">b</setting>'))[:-20])
+    got = s.start()
+    check(('new', gui_) in (got or []), f'kodi: a command with a setting inside it, in settings that are cut: told ({got})')
+    for how, said in ('a letter of its name as a number', b'pvrpowermanagement&#46;setwakeupc&#x6d;d'), ('a space', b' pvrpowermanagement.setwakeupcmd '):
+        s = store(default)
+        s.drop(good_)  # (which has that name too)
+        s.put(gui_, b'<settings version="2"><setting id="pvrpowermanagement.enabled">true</setting><setting id="%s">/storage/w</setting></settings> & ' % said)
+        got = s.start()
+        check(('new', gui_) in (got or []), f'kodi: a command with {how}, in settings that are less strict than XML: told ({got})')
+    # and the one of its list of profiles
+    there = b'<profiles>\n    <profile>\n        <name>Ann</name>\n        <directory pathversion="1">../../elsewhere/ann/</directory>\n    </profile>\n</profiles>\n'
+    for how, name, data in (('the last good copy of the list', '.kodi/userdata/profiles.xml' + p.mod.GOOD, there),
+                            ('a list that is cut', '.kodi/userdata/profiles.xml', there[:-12]),
+                            ('a list that is cut, in CDATA', '.kodi/userdata/profiles.xml', there[:-12].replace(b'../../', b'<![CDATA[../..]]>/')),
+                            ('a list that is cut, with a comment', '.kodi/userdata/profiles.xml', there[:-12].replace(b'ann/<', b'ann/<!-- a -->b<')),
+                            ('a list that is cut, with a letter as a number', '.kodi/userdata/profiles.xml', there[:-12].replace(b'../../', b'..&#47;../')),
+                            ('a list that is cut, with more in its tag', '.kodi/userdata/profiles.xml', there[:-12].replace(b'pathversion="1"', b'a=">"')),
+                            ('a list with a type of its own', '.kodi/userdata/profiles.xml', b'<!DOCTYPE a [<!-- > ' + there + b' -->]><profiles/>'),
+                            ('a list of another name', '.kodi/userdata/profiles.xml', there.replace(b'profiles>', b'Profiles>'))):
+        s = Store(p)
+        s.put('elsewhere/ann/guisettings.xml', settings((p.mod.WAKEUP_ON, 'true'), (p.mod.WAKEUP, '/storage/w.sh')))
+        s.start()
+        s.put(name, data)
+        got = s.start()
+        check(got == [('new', 'elsewhere/ann/guisettings.xml')], f'kodi: a profile of {how}: looked at ({got})')
     # an add-on that is on in one profile only, and one turned off while another profile is open
     s = Store(p)
     s.kodi(service_x=False)
@@ -1262,7 +1341,7 @@ MUTANTS = (
     ('P21', P, 'hostile', 'a pipe in the place of the database', "if os.path.lexists(name) and not stat.S_ISREG(", "if False and not stat.S_ISREG("),
     ('P22', P, 'hostile', 'a query without an end', '        con.set_progress_handler(lambda: time.monotonic() > end, 10000)\n', ''),
     ('P23', P, 'hostile', 'a database that this Kodi does not read', ' and int(m[1]) <= ADDONS_DB]', ']'),
-    ('P24', P, 'hostile', 'its own entities hide a service', "    if b'<!ENTITY' in data:\n        return None\n", ''),
+    ('P24', P, 'hostile', 'its own entities hide a service', r"""re.search(rb'<!(?!--|\[CDATA\[)|""", r"""re.search(rb'"""),
     ('P25', P, 'hostile', 'and so do its entities', '[(html.unescape(p), None)', '[(p, None)'),
     ('P26', P, 'hostile', 'and a namespace', "    return element.tag.rpartition('}')[2]\n", '    return element.tag\n'),
     ('P27', P, 'hostile', 'a command that is in a comment is told', "        if top is None:\n            return data\n        # (without", '        return data\n        # (without'),
@@ -1287,11 +1366,11 @@ MUTANTS = (
     ('P38', P, 'kodi', 'what nothing uses is told', '                if needs and needs[1] not in', '                if False and needs[1] not in'),
     ('P39', P, 'kodi', 'only the first profile counts', '        for folder in self.profiles:\n            settings = self.settings(folder)\n', '        for folder in self.profiles[:1]:\n            settings = self.settings(folder)\n'),
     ('P40', P, 'kodi', 'settings that cannot be read choose nothing', '{point for _, point, _ in CHOOSE.values()} |', 'set() |'),
-    ('P41', P, 'kodi', 'nor the ones of long ago', "            for sub in e if tag(e) != 'setting' else ():", '            for sub in ():'),
+    ('P41', P, 'kodi', 'nor the ones of long ago', "        for sub in e if tag(e) != 'setting' else ():", '        for sub in ():'),
     ('P42', P, 'kodi', 'an add-on stays on in the other profiles', '        paths = self.addons_dbs(running)\n', '        paths = [] if running else self.addons_dbs(running)\n'),
     ('P43', P, 'kodi', 'one that is on in another profile is not told', '        for path in self.addons_dbs():\n', '        for path in self.addons_dbs()[:1]:\n'),
     ('P44', P, 'kodi', 'the command of the wakeup is not told', '            if command and (on or off):\n', '            if False:\n'),
-    ('P45', P, 'kodi', 'and stays on', "            e.text = 'true' if on else 'false'\n", "            e.text = 'true'\n"),
+    ('P45', P, 'kodi', 'and stays on', "        e.text = 'true' if on else 'false'\n", "        e.text = 'true'\n"),
     ('P46', P, 'kodi', 'what a key runs is not told', "        found = [(e.text or '').strip() for e in top.iter() if KEY", "        found = [(e.text or '').strip() for e in () if KEY"),
     ('P47', P, 'kodi', 'a profile in a folder of its own is not looked at', '                self.look = True\n', '                pass\n'),
     ('P48', P, 'kodi', 'the skin that Kodi shows can be chosen', "'switch': i.switch and not (live and i.skin and i.on)", "'switch': i.switch"),
@@ -1307,9 +1386,24 @@ MUTANTS = (
     ('P58', P, 'named', 'another drive is read', 'if not stat.S_ISREG(st.st_mode) or not os.path.realpath(path).startswith(here):', 'if not stat.S_ISREG(st.st_mode):'),
     ('P59', P, 'named', 'more than the list has room for is forgotten', "and not look else 'look\\n'", "and not look else ''"),
     ('P60', P, 'named', 'and goes by unsaid', '                if len(seen) > NAMED_MAX:\n', '                if False:\n'),
+    ('P61', P, 'kodi', 'the last good copy of the settings does not count', '            if os.path.lexists(self.at(name + GOOD)):\n', '            if False:\n'),
+    ('P62', P, 'kodi', 'nor its changes', "            self.watch[name + GOOD] = 'some'\n", ''),
+    ('P63', P, 'kodi', 'a command in what is not whole is told and stays', '        return None if pieces(data) is None else SETTING.sub(', '        return None if pieces(data) is None else data or SETTING.sub('),
+    ('P64', P, 'kodi', 'what only Kodi could read of it is not told', "    return None if re.search(rb'<[^<>\\0]*>|<!', rest) else found\n", '    return found\n'),
+    ('P73', P, 'kodi', 'what is cut in a value chooses everything', r"""(?=\0|\Z|<[^<>\0]*(?:\0|\Z|<))', b'',""", r"""(?=x\Ax)', b'',"""),
+    ('P74', P, 'kodi', 'a command with more in it is taken for one that is cut', r"""(?=\0|\Z|<[^<>\0]*(?:\0|\Z|<))', b'',""", r"""', b'',"""),
+    ('P65', P, 'kodi', 'a file that is cut chooses everything', '        return pieces(data)\n    found = {}\n', '        return None\n    found = {}\n'),
+    ('P66', P, 'kodi', 'and without a yes all of the settings are lost', '            self.renamed(name + GOOD, name)\n', '            pass\n'),
+    ('P67', P, 'kodi', 'a list of profiles that is cut has none', '            for said in re.findall(', '            for said in () and re.findall('),
+    ('P68', P, 'kodi', 'nor what is in CDATA there', 'for t in (text, bare)', 'for t in (text,)'),
+    ('P69', P, 'kodi', 'nor what has something after it', 'for t in (text, bare)', 'for t in (bare,)'),
+    ('P70', P, 'kodi', 'the last good copy of the list does not count', "for end in ('', GOOD)", "for end in ('',)"),
+    ('P71', P, 'kodi', 'a type of its own hides what Kodi reads', "    if b'\\0' in data or re.search(rb'<!(?!--|\\[CDATA\\[)|<\\?(?!xml\\s)', data):\n", "    if b'<!ENTITY' in data:\n"),
+    ('P72', P, 'kodi', 'a name with a letter as a number hides the command', "            text = html.unescape('\\n'.join(", "            text = str('\\n'.join("),
     ('T4', T, 'table', 'the sum does not look at a setting that chooses', 'value    addon    1  weather.addon\n', ''),
     ('T5', T, 'table', 'a file of the other profiles has no line', 'tell     setting  1  .kodi/userdata/profiles/*/playercorefactory.xml\n', ''),
     ('T6', T, 'kodi', 'the sum does not look at the settings of Kodi', 'some     setting  1  .kodi/userdata/guisettings.xml\n', 'data     -        1  .kodi/userdata/guisettings.xml\n'),
+    ('T7', T, 'kodi', 'nor at the last good copy of the list of profiles', 'look     -        2  .kodi/userdata/profiles.xml.good\n', ''),
     ('P19', P, 'names', 'a file of the image is told', 'elif old is None and i.image:', 'elif False:'),
     ('S1', S, 'rows', 'the sum does not notice a new file', '{ "tell", HOLDS }, ', ''),
     ('S2', S, 'addons', 'nor what of an add-on runs without Kodi', '{ "names", NAME }, ', ''),
@@ -1320,6 +1414,8 @@ MUTANTS = (
     ('S7', S, 'hostile', 'without its table it says that nothing changed', '\tif (!n)\n\t\treturn 1;\n', ''),
     ('S8', S, 'rows', 'every use of Kodi has the start look', 'how != SOME || st.st_size > FILE_MAX || !add_settings(b, n)', 'true'),
     ('S9', S, 'kodi', 'settings written in another way are not noticed', '\t\tif (strncmp(p, "<setting id=\\"", 13))\n\t\t\treturn false;\n', '\t\tif (strncmp(p, "<setting id=\\"", 13))\n\t\t\tcontinue;\n'),
+    ('S13', S, 'kodi', 'nor settings without their end', '\tfor (p = SPACE(p + 22); strncmp(p, "</settings>", 11); p = SPACE(p)) {\n', '\tfor (p = SPACE(p + 22); strncmp(p, "</settings>", 11); p = SPACE(p)) {\n\t\tif (!*p)\n\t\t\tbreak;\n'),
+    ('S14', S, 'kodi', 'nor what comes after it', '\tif (*SPACE(p + 11))\n\t\treturn false;\n', ''),
     ('S10', S, 'named', 'nor what can run now', '!!(st.st_mode & 0111), ', '0, '),
     ('S11', S, 'named', 'the list says to look, and it does not', '\t\tif (!strcmp(line, "look"))\n\t\t\treturn 3;\n', ''),
     ('S12', S, 'hostile', 'after thousands of files their changes are not noticed', 'all > ALL_MAX) {\n\t\tadd_times(&st);\n', 'all > ALL_MAX) {\n'),

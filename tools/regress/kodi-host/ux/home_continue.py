@@ -55,7 +55,9 @@ CHANGES = {
     'a row does not know what is old': [('row < whens.size())\n', 'row > whens.size())\n')],
     'what is old is gone from the list': [('    whens.push_back(candidates[index].when);\n  }\n',
                                           '    whens.push_back(candidates[index].when);\n  }\n'
-                                          '  items.resize(InTheRow(whens, Now()));\n')],
+                                          '  items.resize(InTheRow(whens, Now(), 183));\n')],
+    'the days are always those of before': [('InTheRow(whens, Now(), days)', 'InTheRow(whens, Now(), days + 183 - days)')],
+    'notes that do not fit are not written': [('    notes.videos.resize(notes.videos.size() * 3 / 4);\n', '    return;\n')],
     'a list without an end': [('InOrder(candidates, MAX_CONTINUE)', 'InOrder(candidates, 1000)')],
     'forgetting leaves them there': [('  notes.videos.clear();\n', '')],
 }

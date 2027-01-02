@@ -39,7 +39,7 @@ sys.modules.update(
     log=NS(DEBUG=0, INFO=1, ERROR=4, log=lambda *a: None, log_function=lambda: lambda f: f),
     xbmc=NS(executebuiltin=lambda *_: None, getLocalizedString=lambda n: 'kodi %d' % n), xbmcgui=NS(WindowXMLDialog=object, Dialog=object, ListItem=Row),
     xbmcaddon=NS(Addon=lambda **kw: NS(getAddonInfo=str)), defaults=NS(wizard={'order': ['connman', 'services']}),
-    regdomain=NS(), ui_tools=NS())
+    regdomain=NS(), ui_tools=NS(), hades_language=NS(here=lambda *_: False, speak=lambda *_: False))
 lib = Path(sys.argv.pop(1)) / 'resources/lib'
 windows = runpy.run_path(str(lib / 'oeWindows.py'))
 sys.modules['oeWindows'] = NS(**windows)

@@ -71,7 +71,7 @@ LEFT, UP, RIGHT, DOWN = 105, 103, 106, 108
 ARROW_KEY = {'←': LEFT, '↑': UP, '→': RIGHT, '↓': DOWN}
 POWER, ENTER, KPENTER, OK, SELECT, ESC, BACKSPACE, BACK, EXIT = 116, 28, 96, 352, 353, 1, 14, 158, 174
 ARROWS = set(ARROW_KEY.values())
-# (bus, place, keys) of the devices of the tests
+# (bus, place, keys) of the devices of the tests (what else is the power button, and what is not: power_button_test.py)
 DEV = {
     'button': (0x19, 'LNXPWRBN/button/input0', {POWER}),
     'button2': (0x19, 'PNP0C0C/button/input0', {POWER}),
@@ -841,11 +841,10 @@ def say(ok, what):
 
 # the mutations of the program: each must fail a check
 MUTANTS = {
-    'P1 the power key of any device': ('    power = bus == BUS_HOST and KEY_POWER in keys and '
-                                       'place.startswith(POWER_BUTTON_PLACES)\n', '    power = KEY_POWER in keys\n'),
-    'P2 any power key on the host bus': ('    power = bus == BUS_HOST and KEY_POWER in keys and '
-                                         'place.startswith(POWER_BUTTON_PLACES)\n',
-                                         '    power = bus == BUS_HOST and KEY_POWER in keys\n'),
+    'P1 the power key of any device': ('    power = bus == BUS_HOST and KEY_POWER in keys and (',
+                                       '    power = KEY_POWER in keys or ('),
+    'P2 any power key on the host bus': ('    power = bus == BUS_HOST and KEY_POWER in keys and (',
+                                         '    power = bus == BUS_HOST and KEY_POWER in keys or ('),
     'P3 any 12 arrows': ("            if hmac.compare_digest(''.join(self.typed).encode(), ''.join(self.code).encode()):\n",
                          '            if True:\n'),
     'P4 OK before the 12th arrow takes an attempt': ('        elif code in SUBMIT and len(self.typed) == len(self.code):\n',

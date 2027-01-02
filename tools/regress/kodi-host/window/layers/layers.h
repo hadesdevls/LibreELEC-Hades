@@ -128,11 +128,15 @@ int main()
     w.m_dvSignalling = true;
     w.m_outputHandover.tunnel = true;
     expect(key("tunnel"), w.Publish(), clear);
+    // (3.1.1) drawn into the window over the tunnel: converted, as into the window of the ordinary output
+    w.m_tunnelWindow = true;
+    expect(key("tunnel-window"), w.Publish(), mode + "/FELGAP/FEL");
+    w.m_tunnelWindow = false;
     w.m_outputHandover.tunnel = false;
     w.Output(false, true, true, false, false);
     expect(key("native-wins"), w.Publish(), "native/MELSKIP/MEL");
   }
-  if (ok + errors != 67)
+  if (ok + errors != 69)
     return 2;
   std::cout << "PICTURE LAYERS " << (errors ? "FAILED" : "PASSED")
             << " (" << errors << " failed)\n";

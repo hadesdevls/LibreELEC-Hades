@@ -24,6 +24,10 @@ MUTANTS = {
     # name: (test, file, text, in its place, failed checks)
     'addons': ('core', H + 'Windows.h', 'Window{WINDOW_ADDON_BROWSER, Place::SETUP}', 'Window{WINDOW_ADDON_BROWSER, Place::REMOTE}',
                '^FAIL: table: a remote control sets up window 10040'),
+    'dark-of-more': ('core', H + 'Orders.h', 'Rule{Op::DARK, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 1}',
+                     'Rule{Op::DARK, Level::REMOTE, Arg::NUMBER, Needs::NOTHING, 0, 2}', '^FAIL: orders: what is turned off'),
+    'screen-is-the-pc': ('core', H + 'Actions.h', 'Action{"screen-off", Op::DARK, 1}', 'Action{"screen-off", Op::REST, 2}',
+                         '^FAIL: line: the screen, off and on'),
     'unknown-window': ('core', H + 'Windows.h', '    return Place::REMOTE;\n  return Place::SETUP;',
                        '    return Place::REMOTE;\n  return Place::REMOTE;', '^FAIL: windows: '),
     'missing-window': ('core', H + 'Windows.h', '    Window{WINDOW_DIALOG_ADDON_INFO, Place::SETUP},\n', '',

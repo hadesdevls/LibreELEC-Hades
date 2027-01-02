@@ -397,7 +397,7 @@ panel = sorted(i for i in used if 66100 <= i < 66200)
 panel_bad = [f'{lang} #{i}' for lang in sorted(languages) for i in panel
              if (lambda en, tr: not en or not tr or en[0] != tr[0] or not tr[1].strip())(
                  entry(core, i), entry((overlay / lang / 'strings.po').read_text(encoding='utf-8'), i))]
-check(len(panel) == 8 and not panel_bad,
+check(len(panel) == 11 and not panel_bad,
       f'the line over the video and the pages of Hades first: {len(panel)} strings, in every language {panel_bad[:8]}')
 unmapped = [i for i in hades if i not in mapped and not (overlay_ok and i in (audio | bitmap | others))]
 check(not unmapped, f'every Hades setting string is mapped to Estuary or checked in the core overlay '

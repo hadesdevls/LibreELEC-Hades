@@ -4,8 +4,8 @@
 """label_fit.py <Kodi source>: the large letters where they fit, a smaller font or two lines for a text that is too long.
 
 guilib/GUILabel.* and what a button does with its texts, of the source, with fonts of the test, which labels may, of
-CGUIControlFactory, how far the name of a row goes on, CGUILabelControl::Reach(), and the button that is as wide as its
-picture and its texts, of CGUIRadioButtonControl. Each of the changes listed
+CGUIControlFactory, how far the name of a row goes on, CGUILabelControl::Reach(), the button that is as wide as its
+picture and its texts, of CGUIRadioButtonControl, and the value of a setting that gets longer, of CGUISpinControlEx. Each of the changes listed
 below must make the same checks fail."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +19,7 @@ import tempfile
 LABEL, HEAD, BUTTON = 'guilib/GUILabel.cpp', 'guilib/GUILabel.h', 'guilib/GUIButtonControl.cpp'
 FACTORY, CONTROL, BOX = 'guilib/GUIControlFactory.cpp', 'guilib/GUILabelControl.cpp', 'guilib/GUITextBox.cpp'
 RADIO = 'guilib/GUIRadioButtonControl.cpp'
+SPIN, SPIN_EX = 'guilib/GUISpinControl.cpp', 'guilib/GUISpinControlEx.cpp'
 CHANGES = (
     (LABEL, 'm_label.fits && m_label.font && ', 'm_label.font && '),
     (LABEL, ' && m_overflowType == OVER_FLOW_TRUNCATE\n', '\n'),
@@ -101,13 +102,17 @@ CHANGES = (
     (RADIO, '  SetMinWidth(minWidth);\n', ''),
     (RADIO, '  if (m_pill) // (both', '  if (false) // (both'),
     (RADIO, 'second.empty() ? strLabel : strLabel + " " + second', 'strLabel + " " + second'),
+    (SPIN, '  changed |= m_label.SetRoom(GetTextRoom());\n', ''),
+    (SPIN, 'return std::numeric_limits<float>::max();', 'return 450.0f;'),
+    (SPIN_EX, '(m_buttonControl.GetWidth() - GetSpinWidth() * 2) * 0.5f -', '(m_buttonControl.GetWidth() - GetSpinWidth() * 2) -'),
+    (SPIN_EX, '* 0.5f -\n         2 * m_label.GetLabelInfo().offsetX;', '* 0.5f;'),
 )
 
 
 def run(tree, change=None):
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
-        for name in (LABEL, HEAD, BUTTON, FACTORY, CONTROL, BOX, RADIO):
+        for name in (LABEL, HEAD, BUTTON, FACTORY, CONTROL, BOX, RADIO, SPIN, SPIN_EX):
             text = (tree / 'xbmc' / name).read_text()
             if change and change[0] == name:
                 if text.count(change[1]) != 1:
@@ -127,6 +132,18 @@ def run(tree, change=None):
                 if any(len(one) != 1 for one in parts):
                     raise ValueError(f'{name}: not what this test builds')
                 (work / 'radio.inc').write_text('\n'.join(one[0] for one in parts))
+                continue
+            if name in (SPIN, SPIN_EX):
+                of = Path(name).stem
+                parts = [re.findall(rf'^[\w ]+ C{of}::{one}\(.*?^}}$', text, re.S | re.M) for one in ('GetTextRoom', 'RenderText')]
+                if any(len(one) != 1 for one in parts):
+                    raise ValueError(f'{name}: not what this test builds')
+                with open(work / 'spin.inc', 'a') as out:
+                    out.write('\n'.join(one[0] for one in parts) + '\n')
+                    if name == SPIN:
+                        # (what it does with its text in Process(), which is otherwise about its arrows)
+                        says, = re.findall(r'^(?:  changed \|= m_label\.SetRoom\(GetTextRoom\(\)\);\n)?  changed \|= m_label\.SetText\(text\);$', text, re.M)
+                        out.write('bool CGUISpinControl::Say(const std::string& text)\n{\n  bool changed = false;\n' + says + '\n  return changed;\n}\n')
                 continue
             if name == FACTORY:
                 text, = re.findall(r'^  labelInfo\.fits = .*?\n(?:  XMLUtils::GetBoolean\(pControlNode, "fits", .*\n)?', text, re.M)

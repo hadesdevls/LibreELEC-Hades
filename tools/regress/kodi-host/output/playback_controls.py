@@ -143,7 +143,9 @@ struct CWinSystemGbmGLESContext: Base
   bool asHdr10=false;
   float fps=0;
   bool SdrAsHdr10Wanted(const VideoPicture&,float f){fps=f; return asHdr10;}
-  bool Hdr10TunnelWanted(const VideoPicture&)const{return false;}
+  bool tunnel=false, tunnelOn=true;
+  bool Hdr10TunnelWanted(const VideoPicture&,const int* window=nullptr)const{return window&&*window==7&&tunnel;}
+  bool TunnelWindowOn()const{return tunnelOn;}
   bool SupportsNativeDVOutput()const{return false;}
   bool DVOtherForm()const{return false;}
 };
@@ -158,7 +160,9 @@ struct Renderer
   bool m_dvRequested=false, m_dvConvert=false, m_dvConvertSdr=false, m_dvConvertDescribed=false;
   bool m_plainMap=false, m_plainAdapt=false, m_dvLibplaceboKnee=false;
   bool m_upscaleAsked=false, m_upscaleMappedAsked=false, m_hdr10Tunnel=false, m_sdrInMenus=false, m_dvOtherForm=false;
-  bool m_sdrAsHdr10=false;
+  bool m_sdrAsHdr10=false, m_tunnelWindow=false, m_tunnelAsks=false;
+  VideoPicture m_tunnelOutput;
+  int m_tunnelWork=7;
   std::atomic<float> m_upscaleConfigFps{23.976f};
   unsigned m_dvOutputRestores=0;
   int m_upscaleMethodAsked=0;
@@ -290,6 +294,21 @@ print(r'''
       assert(r.DVBridgeConfigChanged({})==(ready && !carried));
     }
   ctx.carried=ctx.ready=false;
+  // (3.1.1) what is made into HDR10 and is to go over the tunnel now, or no more, and a window that is gone; never
+  // where nothing of it was asked for
+  for(bool asks:{false,true})
+    for(bool from:{false,true})
+      for(bool to:{false,true})
+        for(bool on:{false,true})
+        {
+          Renderer r;
+          r.m_tunnelAsks=asks;
+          r.m_tunnelWindow=from;
+          ctx.tunnel=to;
+          ctx.tunnelOn=on;
+          assert(r.DVBridgeConfigChanged({})==(asks && (from!=to || (from && !on))));
+        }
+  ctx.tunnel=false;
   std::cout<<"PLAYBACK CONTROLS PASSED\n";
 }
 ''')

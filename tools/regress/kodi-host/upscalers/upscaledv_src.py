@@ -102,7 +102,7 @@ need(re.search(r'if \(upscaling && m_dvConvertBridge->UpscalerUncomposed\(\)\)\n
 need(re.search(r'if \(upscaling && m_convStep\.Measuring\(\)\)\n\s*stepLevel = 0;', rc) is not None and
      'const bool apart = upscaling || (sharpened && GpuTimestampBits() > 0);' in rc and
      'm_convStepDrawn = apart ? CDVConvertStep::Frame() : frame;' in rc and
-     'if (m_convUpscaled && !apart)\n    m_convStep.Restart();\n  m_convUpscaled = apart;' in rc,
+     'if (m_convUpscaled && !apart)\n  {\n    m_convStep.Restart();\n    m_halving.Restart();\n  }\n  m_convUpscaled = apart;' in rc,
      'the step-down neither lowers the fidelity nor counts the pictures while it draws, and begins again after it')
 need(rc.count('Hdr10AdaptTimerMark(false);') == 2 and rc.count('UpscaleStatsLog(false);') == 2 and
      'Hdr10AdaptTimerCollect();' in rc and

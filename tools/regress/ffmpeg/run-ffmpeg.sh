@@ -4,12 +4,12 @@
 #
 # run-ffmpeg.sh: the FFmpeg patches of the image that change what FFmpeg reads, checked on the host with FFmpeg of the
 # recipe (lib-ffmpeg.sh):
-#   fate      FATE, the test suite of FFmpeg, on what the patches change: ac3/eac3 (ffmpeg-9945, 9946), IMF (9934),
+#   fate      FATE, the test suite of FFmpeg, on what the patches change: ac3/eac3 (ffmpeg-9945, 9946, 9998-46 to 50), IMF (9934),
 #             Matroska (9932-01, 9940, 9950, 9953), FLV (9932-02), Ogg (9932-03 to 05), the coded bitstreams and LCEVC
 #             (9932-06 to 08), CDXL (9933-01), G2M (9933-02), Sun raster (9933-03, 06), PCX (9933-04), HuffYUV
 #             (9933-05), FLAC (9995). A missing sample or a stale or mismatched report fails the group.
-#             The two references of ffmpeg-9946 must give the new output (and the old _v2 ones a
-#             difference), and the reference of the IMF unit test of before ffmpeg-9934 must fail.
+#             The references of ffmpeg-9946 and ffmpeg-9998-50 must give the new output (and the old
+#             ones a difference), and the reference of the IMF unit test of before ffmpeg-9934 must fail.
 #   hls       ffmpeg-9972 (the HLS demuxer loads one variant of a master playlist with load_all_variants=0, the one
 #             that max_bandwidth selects): tools/hls_variants.sh with FFmpeg built with AddressSanitizer, with all the
 #             patches, and without ffmpeg-9972, where it must fail (HLS_FAILS_WITHOUT checks)
@@ -45,8 +45,25 @@
 #             eleven kinds of film that it makes in memory (with a CRC-32 in each cluster, live, cut short, with heads of
 #             clusters inside the pictures, with two video tracks, of sound alone, damaged...): the picture that each jump
 #             gives, how much it reads and how often it moves; and the mutants of the patch
+#   dtsx      ffmpeg-9998-45 and -51 (the heights of the standard presentation of DTS:X): tools/dtsx.c, on streams written by
+#             tools/dtsx_make.py, which knows each sample that has to come out: the twelve channels, and the bed as it
+#             was before for who does not ask for them, as Kodi for speakers; and the mutants of the patches. No stream of a
+#             disc is used.
+#   truehdobj ffmpeg-9998-52 (the objects of TrueHD with Dolby Atmos beside each frame): tools/truehd_objects.c, on streams
+#             written by tools/truehd_objects.py, which knows each sample that has to come out (objects that stand still and
+#             that move, seeks, tracks one after the other and cut short, damage in each byte of some access units), and on the
+#             sample of FATE; the mix is the same with them and without them; and the mutants of the patch
+#   mkvkeys   ffmpeg-9999-06 (the key frames that a Matroska file does not mark): the same test on films of which only the
+#             first picture is marked, of each codec (tools/mkv_keys.c), and the mutants of the patch
+#   tracksapart  ffmpeg-9999-02 to 05 and 07 (the tracks that nobody plays not read where they lie apart, and played again
+#             at once where the film is: AVI, HLS, DASH and MP4 in fragments; and the buffer of an application as it is):
+#             tools/tracks_apart.c, on files that it makes in memory; and the mutants of the patches
+#   mp4first  ffmpeg-9999-08 (the first one or two pictures of an MP4 that have lost their composition offset): each film of
+#             tools/mp4_first.c, made in memory, comes out of the demuxer as the same one that has them; those where the
+#             others do not say where the two go come out as they were written; and the mutants of the patch
 # usage: run-ffmpeg.sh all | verdict [<log>] | <stage>...       stages: inputs build fate hls playback mvcmkv slkeep
-#                                                                       vp9again httpcred stillpic mkvlang mkvseek
+#                                                                       vp9again httpcred stillpic mkvlang mkvseek dtsx
+#                                                                       truehdobj mkvkeys tracksapart mp4first
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -59,9 +76,9 @@ F=$RG_W/fate
 V=$RG_W/ff
 P=$RG_W/playback
 # the FATE tests of each group: name : the patches whose files they exercise : ERE of the test names
-FGROUPS="ac3:9945+9946:^fate-(ac3|eac3)-
+FGROUPS="ac3:9945+9946+9998-46..50:^fate-(ac3|eac3)-
 imf:9934:^fate-imf
-matroska:9932-01+9940+9950+9953+9964+9965:^fate-(lavf-mkv|matroska|mkv|seek-lavf-mk[av])
+matroska:9932-01+9940+9950+9953+9964+9965+9999-06:^fate-(lavf-mkv|matroska|mkv|seek-lavf-mk[av])
 flv:9932-02:^fate-(lavf-flv|flv)
 ogg:9932-03+04+05:^fate-(lavf-ogg|ogg)
 cbs-lcevc:9932-06+07+08:^fate-(cbs-(av1|h264|hevc|h265|h266|vvc|mpeg2|lcevc)-|lcevc)
@@ -226,28 +243,31 @@ stage_fate() {
       rg_item "$g" PASSED "$pass of $tot passed ($p)"
     fi
   done < <(printf '%s\n' "$FGROUPS")
-  # ffmpeg-9946: the new references (_v3, which the tree's ac3.mak names) pass; with the old ones (_v2) the same tests
-  # differ in their output (FATE's MAXDIFF), so the references tell the two apart
+  # ffmpeg-9946 and 9998-46 to 50: the new references (_v3 and _hades, which the tree's ac3.mak names) pass; with the old
+  # ones the same tests differ in their output (FATE's MAXDIFF), so the references tell the two apart
   local nr x
   nr=""
-  for t in fate-ac3-2.0 fate-ac3-4.0 fate-ac3-fixed-2.0; do nr="$nr ${t#fate-}:$(awk -v t="$t" '$1 == t {print $2}' "$W/results.txt")"; done
+  for t in fate-ac3-2.0 fate-ac3-4.0 fate-ac3-fixed-2.0 fate-eac3-1 fate-eac3-2 fate-eac3-3; do nr="$nr ${t#fate-}:$(awk -v t="$t" '$1 == t {print $2}' "$W/results.txt")"; done
   case "$nr" in *FAIL*|*NO*|*:\ *) v=FAILED ;; *) v=PASSED ;; esac
-  [ "$(echo "$nr" | grep -o ':PASS' | wc -l)" = 3 ] || v=FAILED
-  rg_item ac3-new-refs $v "$nr (with the _v3 references that the tree's tests/fate/ac3.mak names)"
+  [ "$(echo "$nr" | grep -o ':PASS' | wc -l)" = 6 ] || v=FAILED
+  rg_item ac3-new-refs $v "$nr (with the references that the tree's tests/fate/ac3.mak names)"
   old() {
     local x
-    for x in "fate-ac3-2.0 monsters_inc_2.0_192_small_v2.pcm" "fate-ac3-4.0 millers_crossing_4.0_v2.pcm" "fate-ac3-fixed-2.0 monsters_inc_2.0_192_small_v2.pcm"; do
+    for x in "fate-ac3-2.0 ac3/monsters_inc_2.0_192_small_v2.pcm" "fate-ac3-4.0 ac3/millers_crossing_4.0_v2.pcm" \
+      "fate-ac3-fixed-2.0 ac3/monsters_inc_2.0_192_small_v2.pcm" "fate-ac3-2.0 ac3/monsters_inc_2.0_192_small_v3.pcm" \
+      "fate-eac3-1 eac3/csi_miami_5.1_256_spx_small_v2.pcm" "fate-eac3-2 eac3/csi_miami_stereo_128_spx_small_v2.pcm" \
+      "fate-eac3-3 eac3/matrix2_commentary1_stereo_192_small_v2.pcm"; do
       set -- $x
-      [ -s "$FS/ac3/$2" ] || { echo "$1: the old reference $2 is not there"; continue; }
-      make -C "$B" "$1" REF="$FS/ac3/$2" < /dev/null > "$W/old-$1.log" 2>&1
+      [ -s "$FS/$2" ] || { echo "$1: the old reference $2 is not there"; continue; }
+      make -C "$B" "$1" REF="$FS/$2" < /dev/null > "$W/old-$1.log" 2>&1
       echo "$1 with the old $2: make exit $?; $(grep -m1 '^MAXDIFF' "$W/old-$1.log")"
     done
   }
   rg_log "$RG_W/logs/ac3-old-refs.log" old
   # (each with the fuzz that FATE gives it: ac3.mak of FFmpeg 9.1 gives fate-ac3-2.0 FUZZ = 2)
   x=$(grep -c -E ': make exit [1-9]; MAXDIFF: \|[1-9][0-9]* - 0\| >= [1-9][0-9]*$' "$RG_W/logs/ac3-old-refs.log")
-  if [ "$x" = 3 ]; then rg_item ac3-old-refs-fail PASSED "the three differ from the _v2 references: $(grep -o -E '^fate-[^ ]+|MAXDIFF: \|[0-9]+' "$RG_W/logs/ac3-old-refs.log" | paste -sd' ' -)"
-  else rg_item ac3-old-refs-fail FAILED "$x of 3 differ from the _v2 references by their output: $(grep -E 'make exit|not there' "$RG_W/logs/ac3-old-refs.log" | tr '\n' ';' | cut -c1-200)"; fi
+  if [ "$x" = 7 ]; then rg_item ac3-old-refs-fail PASSED "all seven differ from the old references: $(grep -o -E '^fate-[^ ]+|MAXDIFF: \|[0-9]+' "$RG_W/logs/ac3-old-refs.log" | paste -sd' ' -)"
+  else rg_item ac3-old-refs-fail FAILED "$x of 7 differ from the old references by their output: $(grep -E 'make exit|not there' "$RG_W/logs/ac3-old-refs.log" | tr '\n' ';' | cut -c1-200)"; fi
   # ffmpeg-9934: the reference of the IMF unit test before it (its hunk of tests/ref/fate/imf reversed on a copy) fails,
   # on the lines the patch adds
   local P9934 T=$W/imf-old
@@ -1026,9 +1046,93 @@ no-start:8:nothing done where no key frame is known yet
 no-resync:10:what is damaged taken for the end
 with-cues:4:done in the files that have cues too
 lost-as-found:138:what could not be read taken for what is not there, and looked for on and on"
-# sp_ff: that FFmpeg in $SP/src, with its libraries in $SP/prefix
+# ffmpeg-9998-45 and -51: the heights of DTS:X
+DTSX_FF="--disable-everything --disable-programs --enable-decoder=dca --enable-parser=dca --enable-demuxer=dts
+  --enable-protocol=file"
+DTSX_MUTANTS="fold-kept:12:the heights left in the bed too
+pairs-swapped:12:the front heights given as the rear ones
+bed-not-asked:10:the heights given to who asks for nothing
+resolution:4:heights of fewer bits than the bed taken as if they had as many
+not-kept:1:the speakers come and go with the extension
+damaged-as-good:2:a damaged extension played as it is"
+# ffmpeg-9998-52: the objects of TrueHD
+TRUEHDOBJ_FF="--disable-everything --disable-programs --enable-decoder=truehd --enable-parser=mlp"
+TRUEHDOBJ_MUTANTS="flag-of-objects:2:any bit of the decimal 80 taken for the one that says that there are objects, as in the first patch
+still:21:the matrices start each access unit where the one before started
+whole-first:22:what a matrix grows by is not cut to a whole number before it is scaled
+shortened:8:the matrices of a shortened access unit go as fast as it is short
+deltas-kept:20:a matrix that stops goes on
+one-lsb:23:one bit of the LSBs that are apart, as in the other substreams
+noise:23:the noise as loud as where the coefficients have four bits less
+past-eight:20:the check of the ninth channel and those after it not as the one of the first ones
+any-check:3:a check that does not agree counted as one that does
+mixed:1:the channels taken after the matrices of the mix
+substreams:10:every substream taken for a part of the objects
+others-damaged:12:the objects given beside a damaged substream that they are made of
+own-damaged:6:the objects given when their own substream is damaged
+goes-on:7:the objects go on after an access unit that did not have them
+counted-on:13:how many times they agreed kept after an access unit without them
+past-24:1:a sample of more than 24 bits cut to them
+metadata-damaged:3:damaged metadata given
+always-metadata:1:what follows the substreams taken for metadata where the track does not say so
+order:23:the objects in the order of the matrices
+steps:22:the last bits of the channels with a larger step left in"
+# ffmpeg-9999-06: a Matroska file that marks only its first picture as a key frame
+MKVKEYS_MUTANTS="any-av1:132:any OBU of AV1 taken for a sequence header
+any-h264:200:any picture of H.264
+any-hevc:132:any picture of HEVC
+any-mpeg2:132:any picture of MPEG-2
+any-mpeg4:132:any picture of MPEG-4
+any-sei:134:any message of H.264 taken for a recovery point
+any-vc1:132:any picture of VC-1
+any-vp8:132:any picture of VP8
+counted-again:200:the first key frame counted each time it is read
+cues-too:66:looked for too in a file with cues
+first-message:156:only the first message looked at
+found-forgotten:3:one that was found before the file marked others not known again where a seek goes back to it
+four-bytes:156:each length taken as one of 4 bytes
+marked-too:1:looked for too in a file that marks them
+no-recovery-point:156:a recovery point of H.264 not taken for a place to start at
+not-looked-at:200:the pictures not looked at, as before the patch
+only-idr:156:only the IDR pictures of HEVC
+sound-cues-enough:1:the cues of the sound taken for those of the picture
+vp9-one-profile:132:profile 3 of VP9 read as the others"
+# ffmpeg-9999-02 to 05 and 07: what is not played is not read
+TRACKSAPART_FF="--disable-everything --disable-programs --enable-libxml2 --enable-demuxer=avi,srt,hls,dash,mpegts,mov,webvtt
+  --enable-muxer=mpegts,mp4,mov --enable-parser=mpegvideo,mpegaudio --enable-encoder=mpeg2video,mp2
+  --enable-decoder=mpeg2video,mp2,webvtt --enable-protocol=file"
+TRACKSAPART_MUTANTS="avi-ahead:1:a stream that nobody wants ahead of the others
+avi-loses-words:1:the subtitles of a GAB2 chunk left behind with the rest
+avi-not-said:1:the option with the flags that it came from, and not 1
+avi-reads-all:7:the chunks of a stream that nobody wants read, as before the patch
+buffer-taken:1:the buffer of an application made larger, as before the patch
+dash-from-the-start:3:a file that is wanted again read from its start, as before the patch
+dash-seek-forgotten:1:a seek made without it forgotten
+dash-where-it-was:2:what the others have read since not looked at
+hls-as-before:3:nothing forgotten of the segment where the playlist was left, as before the patch
+mov-any-gap:1:a gap between two fragments that were read taken for one between
+mov-from-far-back:1:the other streams sought to the last known sample before the time, as before the patch
+mov-passed-over:11:what is inserted at the current sample passed over, as before the patch
+mov-seek-lost:1:the sample that a seek went to not kept when others are inserted before it"
+# ffmpeg-9999-08: an MP4 whose first one or two pictures have lost their composition offset
+MP4FIRST_FF="--disable-everything --disable-programs --enable-demuxer=mov"
+MP4FIRST_MUTANTS="not-done:780:the offsets left as they are, as before the patch
+exact-times:118:times that are rounded not known
+past-the-group:2:looked at past the first group of pictures
+longest:121:two places taken for one where some pictures last longer
+any-place:1:a place farther than any decoder keeps a picture
+second-place:4:the last of several free places taken
+not-seen-is-none:1:no free place taken for known where too few are seen
+always-before:360:both put before the others
+one-before:62:the first one put where the second one goes
+past-the-end:60:places that later pictures have taken for free
+by-a-tick:23:a picture that is in its place moved by the rounding
+not-the-edit:26:the time of the edit list not used
+edit-not-shifted:36:the edit list compared without the shift of the decoding times"
+# sp_ff: that FFmpeg in $SP/src, with its libraries in $SP/prefix (DASH: with the libxml2 of the toolchain)
 sp_ff() {
-  local rc
+  local rc inc="" lib="" tl=$REGRESS_LE_BUILD/toolchain
+  case $SP_FF in *libxml2*) inc=" -I$tl/include" lib=" -L$tl/lib -Wl,-rpath,$tl/lib" ;; esac
   rg_ff_source "$SP" - "${SP##*/} $SP_FF"
   rc=$?
   if [ $rc = 2 ] && [ ! -d "$SP/src" ]; then
@@ -1039,9 +1143,10 @@ sp_ff() {
   [ $rc = 2 ] && { echo "FF: $SP already built from the same archive, patches and options"; return 0; }
   [ $rc = 0 ] || return 1
   # shellcheck disable=SC2086
-  ( cd "$SP/src" && nice -n 19 ./configure --prefix="$SP/prefix" --disable-doc --disable-x86asm --enable-static \
-      --disable-shared --disable-autodetect $SP_FF --extra-cflags=-fsanitize=address,undefined \
-      --extra-ldflags=-fsanitize=address,undefined > "$SP/configure.log" 2>&1 < /dev/null &&
+  ( cd "$SP/src" && PKG_CONFIG_PATH=$tl/lib/pkgconfig \
+      nice -n 19 ./configure --prefix="$SP/prefix" --disable-doc --disable-x86asm --enable-static \
+      --disable-shared --disable-autodetect $SP_FF --extra-cflags="-fsanitize=address,undefined$inc" \
+      --extra-ldflags="-fsanitize=address,undefined$lib" > "$SP/configure.log" 2>&1 < /dev/null &&
     nice -n 19 make -j"$RG_JOBS" > "$SP/make.log" 2>&1 < /dev/null && make install > "$SP/install.log" 2>&1 < /dev/null ) \
     || { tail -n 30 "$SP/configure.log" "$SP/make.log" 2> /dev/null; echo "FF: BUILD FAILED $SP"; return 1; }
   : > "$SP/built"
@@ -1049,8 +1154,10 @@ sp_ff() {
 }
 # sp_test <binary>: the test with the libraries of $SP/prefix as they are now
 sp_test() {
+  local xml=() tl=$REGRESS_LE_BUILD/toolchain/lib
+  case $SP_FF in *libxml2*) xml=(-L"$tl" "-Wl,-rpath,$tl" -lxml2) ;; esac
   gcc -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$SP/prefix/include" \
-    "$HERE/tools/$SP_TEST" -L"$SP/prefix/lib" -lavformat -lavcodec -lavutil -lm -lpthread -o "$1"
+    "$HERE/tools/$SP_TEST" -L"$SP/prefix/lib" -lavformat -lavcodec -lavutil "${xml[@]}" -lm -lpthread -o "$1"
 }
 # sp_mutant <name>: the test with the edit of mutants/<stage>-<name>.py; the file it edits is put back after it
 sp_mutant() {
@@ -1102,5 +1209,62 @@ stage_mkvseek() {
     SP_PATCH=ffmpeg-9965 SP_MUTANTS=$MKVSEEK_MUTANTS
   sp_stage
 }
+# the streams, and two of them one after the other
+dtsx_streams() {
+  local D=$1 k b
+  rg_fresh "$D"
+  for k in "x 24" "x 20" "x 16" "plain 24" "badtable 24" "cut 24" "imax 24"; do
+    b=${k#* } k=${k% *}
+    $RG_PY "$HERE/tools/dtsx_make.py" "$D/$k$b.dts" "$D/$k$b.bed" "$D/$k$b.twelve" 1 "$k" "$b" || return 1
+  done
+  cat "$D/plain24.dts" "$D/x24.dts" > "$D/plain24-x24.dts" && cat "$D/x24.dts" "$D/plain24.dts" > "$D/x24-plain24.dts" &&
+    echo "DTSX: $(ls "$D"/*.dts | wc -l) streams"
+}
+stage_dtsx() {
+  local SP=$RG_W/dtsx SP_FF=$DTSX_FF SP_TEST=dtsx.c SP_SAYS=DTSX SP_CHECKS=60 \
+    SP_PATCH=ffmpeg-9998-45+51 SP_MUTANTS=$DTSX_MUTANTS
+  if ! rg_log "$RG_W/logs/dtsx-streams.log" dtsx_streams "$RG_W/dtsx-in"; then
+    rg_item dtsx FAILED "no streams (logs/dtsx-streams.log)"
+    return 1
+  fi
+  export DTSX_DIR=$RG_W/dtsx-in
+  sp_stage
+  rg_rm "$RG_W/dtsx-in"
+}
 
-rg_main "inputs build fate hls playback mvcmkv slkeep vp9again httpcred stillpic mkvlang mkvseek" "$@"
+stage_truehdobj() {
+  local SP=$RG_W/truehdobj SP_FF=$TRUEHDOBJ_FF SP_TEST=truehd_objects.c SP_SAYS=TRUEHD-OBJECTS SP_CHECKS=130 \
+    SP_PATCH=ffmpeg-9998-52 SP_MUTANTS=$TRUEHDOBJ_MUTANTS
+  # (its streams are packed with the tables of the decoder)
+  if ! rg_log "$RG_W/logs/build-truehdobj.log" sp_ff || ! rg_fresh "$RG_W/truehdobj-in" ||
+    ! rg_log "$RG_W/logs/truehdobj-streams.log" $RG_PY "$HERE/tools/truehd_objects.py" \
+      "$SP/src/libavcodec/mlpdec.c" "$RG_W/truehdobj-in"; then
+    rg_item truehdobj FAILED "no streams (logs/build-truehdobj.log, logs/truehdobj-streams.log)"
+    return 1
+  fi
+  if ! ATMOS=$(rg_input 020c9b9e67f80de105663af191740f8b60f550107c9f765b632f4cd5efb1c6ab); then
+    rg_item truehdobj FAILED "no fate-suite/truehd/atmos.thd in the inputs"
+    return 1
+  fi
+  export ATMOS TRUEHD_DIR=$RG_W/truehdobj-in
+  sp_stage
+  rg_rm "$RG_W/truehdobj-in"
+}
+
+stage_mkvkeys() {
+  local SP=$RG_W/mkvkeys SP_FF=$MKVSEEK_FF SP_TEST=mkv_keys.c SP_SAYS=MKV-SEEK SP_CHECKS=5505 \
+    SP_PATCH=ffmpeg-9999-06 SP_MUTANTS=$MKVKEYS_MUTANTS
+  sp_stage
+}
+stage_mp4first() {
+  local SP=$RG_W/mp4first SP_FF=$MP4FIRST_FF SP_TEST=mp4_first.c SP_SAYS=MP4-FIRST SP_CHECKS=726969 \
+    SP_PATCH=ffmpeg-9999-08 SP_MUTANTS=$MP4FIRST_MUTANTS
+  sp_stage
+}
+stage_tracksapart() {
+  local SP=$RG_W/tracksapart SP_FF=$TRACKSAPART_FF SP_TEST=tracks_apart.c SP_SAYS=TRACKS-APART SP_CHECKS=178 \
+    SP_PATCH="ffmpeg-9999-02 to 05 and 07" SP_MUTANTS=$TRACKSAPART_MUTANTS
+  sp_stage
+}
+
+rg_main "inputs build fate hls playback mvcmkv slkeep vp9again httpcred stillpic mkvlang mkvseek dtsx truehdobj mkvkeys tracksapart mp4first" "$@"

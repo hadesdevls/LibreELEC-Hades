@@ -15,7 +15,9 @@
 //     and a flip that is not known tells nothing of the next one;
 //   - a picture drawn again (no new picture in the commit) is not counted;
 //   - "Never" keeps level 0 whatever is measured; a level set is drawn as the picture's ladder takes it;
-//   - a restart (a new video, a seek) leaves the first two seconds out.
+//   - a restart (a new video, a seek) leaves the first two seconds out;
+//   - (3.1.1) an HDR10 or HLG picture that the bridge draws has levels of its own: another load than a picture of Dolby
+//     Vision of its size, its own level kept for it, "Never" for it too, and a level set is not for it.
 // Prints "ok:"/"FAIL:" lines and "CONVSTEP-TEST PASSED", or "CONVSTEP-TEST FAILED: <n> failed".
 #include "DVConvertStep.h"
 #include "DVPathChoice.h"
@@ -112,9 +114,15 @@ int main()
     // ms), and level 0 would not fit again (36 ms by what level 1 takes: more than 70 % of the period)
     const auto gpu = [](int, int level) { return level == 0 ? 36.0 : 25.0; };
     const auto late = [](int i, int level) { return level == 0 && i % 10 == 0; };
-    const Run a = Play(s, 3000, FEL, gpu, late, known, clock);
-    check(a.lowest == 1 && a.last == 1 && !a.offLadder,
+    const Run a = Play(s, 2800, FEL, gpu, late, known, clock);
+    check(a.lowest == 1 && a.last == 1 && a.changes == 1 && !a.offLadder,
           "the GPU time and the missed refreshes both say so: down to level 1, and kept there (it keeps up)");
+    // (3.1.1) level 1 leaves room to spare, so the two are measured a second time, once, after twice the wait
+    const Run again = Play(s, 3000, FEL, gpu, late, known, clock);
+    check(again.lowest == 1 && again.last == 1 && again.changes == 2 && !again.offLadder,
+          "after two minutes, level 0 once more, and back at level 1: it still does not keep up");
+    const Run kept = Play(s, 60000, FEL, gpu, late, known, clock);
+    check(kept.lowest == 1 && kept.last == 1 && kept.changes == 0, "... and never again in the 40 minutes that follow");
     // a ladder without levels 1 and 2 (no residual drawn): from 0 straight to 3
     CDVConvertStep t;
     t.Configure(-1, true);
@@ -242,6 +250,60 @@ int main()
     check(play(true, 624, 48.0) > 0 && step.LevelOf(pair) == 3, "the 48 Hz pair needed level 3");
     check(play(false, 1200, 23.976) == 0, "the next 2D film starts and stays at full quality");
     check(play(true, 96, 48.0) == 96, "the pair keeps its own level on return");
+  }
+  // --- (3.1.1) HDR10 and HLG drawn by the bridge, at 60 Hz: 13.65 ms of the 16.7 ms of a refresh, as a GT 1030 took
+  {
+    using KODI::WINDOWING::GBM::CDVFrameLoad;
+    CDVFrameLoad load;
+    const uint64_t dv = load.Take(3840, 2160, -1, -1, -1, -1, false, false);
+    const uint64_t own = CDVFrameLoad::Plain(dv);
+    check(own != dv && CDVFrameLoad::IsPlain(own) && !CDVFrameLoad::IsPlain(dv) && CDVFrameLoad::Plain(0) == 0 &&
+              CDVFrameLoad::Active64ths(own) == 64 && !CDVFrameLoad::WithResidual(own) &&
+              CDVFrameLoad::HasMultipleViews(CDVFrameLoad::Plain(load.Take(3840, 2160, -1, -1, -1, -1, false, true))),
+          "an HDR10 picture is another load than one of Dolby Vision of its size, and says the rest as it does");
+    constexpr double P = 1000.0 / 60;
+    constexpr unsigned int LADDER = 0x7;
+    double cost[] = {13.65, 12.9, 6.4};
+    int64_t flip = 1;
+    const auto play = [&](CDVConvertStep& s, uint64_t format, bool isOwn, unsigned int ladder, int frames, double scale)
+    {
+      int level = 0;
+      for (int i = 0; i < frames; ++i)
+      {
+        level = s.Level(format, ladder, nullptr, isOwn);
+        CDVConvertStep::Frame f{true, format, level, ladder};
+        f.own = isOwn;
+        const double ms = scale * cost[level > 2 ? 2 : level];
+        s.Timed(f, ms, P);
+        s.Committed(f);
+        flip += static_cast<int64_t>((ms > 0.8 * P && i % 8 == 0 ? 2.0 : 1.0) * P * 1e6);
+        s.Flipped(flip, P);
+      }
+      return level;
+    };
+    CDVConvertStep s;
+    s.Configure(-1, true);
+    s.Restart();
+    check(s.Measuring(true) && play(s, own, true, LADDER, 1800, 1.0) == 1, "HDR10 that does not keep up: its level 1, which does");
+    cost[0] = 14.5;
+    cost[1] = 13.7;
+    check(play(s, own, true, LADDER, 1800, 1.0) == 2, "... and its level 2 where that one does not either");
+    check(s.Level(dv, 0xf) == 0 && s.LevelOf(own) == 2, "... and Dolby Vision of its size begins at its level 0");
+    CDVConvertStep fast;
+    fast.Configure(-1, true);
+    fast.Restart();
+    check(play(fast, own, true, LADDER, 1800, 0.2) == 0, "HDR10 that keeps up stays at level 0");
+    CDVConvertStep off;
+    off.Configure(-1, false);
+    off.Restart();
+    check(!off.Measuring(true) && play(off, own, true, LADDER, 1800, 1.0) == 0, "Never: HDR10 at level 0 too");
+    CDVConvertStep set;
+    set.Configure(3, false);
+    set.Restart();
+    check(set.Level(dv, 0xf) == 3 && set.Measuring(true) && !set.Measuring() && set.Level(own, LADDER, nullptr, true) == 0 &&
+              play(set, own, true, LADDER, 1800, 0.2) == 0,
+          "a level set is one of Dolby Vision: HDR10 that keeps up stays at level 0");
+    check(play(set, own, true, LADDER, 1800, 1.0) == 2, "... and goes down where it does not");
   }
   if (failures == 0)
     std::printf("CONVSTEP-TEST PASSED\n");

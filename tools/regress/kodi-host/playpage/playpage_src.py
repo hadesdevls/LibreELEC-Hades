@@ -205,8 +205,9 @@ for text in [WATCH, ACTIONS, GBM, read('system/settings/settings.xml'), read('xb
         glob.glob(os.path.join(K, 'addons/skin.estuary/xml/*.xml')) + glob.glob(os.path.join(K, 'system/hades/*.xml')) +
         glob.glob(os.path.join(K, 'system/hades/overlays/*.xml'))]:
     used |= set(re.findall(r'\b(661\d\d)\b', text))
-# (the PC that turns off by itself has some of them, over what plays and in the power menu)
-used |= set(re.findall(r'\b(661\d\d)\b', read('xbmc/powermanagement/SleepTimer.cpp') + read('xbmc/dialogs/GUIDialogHadesFilm.cpp')))
+# (the PC that turns off by itself has some of them, over what plays and in the power menu; the sample rates of an output others)
+used |= set(re.findall(r'\b(661\d\d)\b', read('xbmc/powermanagement/SleepTimer.cpp') + read('xbmc/dialogs/GUIDialogHadesFilm.cpp') +
+                       read('xbmc/settings/HadesRates.cpp')))
 need(used == set(english) and len(used) > 50, '%d texts, each one used%s' % (
     len(english), ''.join(' ' + n for n in sorted(used ^ set(english)))))
 bad = []

@@ -9,7 +9,8 @@
 Source: https://doi.org/10.14279/depositonce-8487 (HRIRs.zip), CC BY 4.0.
 Instead of the archive, a folder with the files that were chosen will do: they are checked too, and nothing of them runs.
 The code of Kodi that reads the file of a user makes them, so TREE is a tree of Kodi with the patches of Hades. The compiler
-is that of $CXX, or g++. Where the zlib of the system has no headers, $ZLIB is a folder with include/ and lib/libz.a.
+is that of $CXX, or g++. Where the zlib of the system has no headers, $ZLIB is a folder with include/ and lib/libz.a,
+and $FFMPEG one with those of libavutil and lib/libavutil.a.
 
 With --study, FOLDER gets the heads of everybody, and heads_choose.py says which ones to choose and what to ask: HEADS and
 QUESTIONS are what it said.
@@ -89,11 +90,11 @@ def tool(kodi, folder):
     """heads_bank.cpp with the reader of that tree"""
     where = kodi / "xbmc/cores/AudioEngine/Utils"
     out = folder / "heads_bank"
-    zlib = os.environ.get("ZLIB")
+    zlib, ffmpeg = os.environ.get("ZLIB"), os.environ.get("FFMPEG")
     subprocess.run([os.environ.get("CXX", "g++"), "-std=c++20", "-O2", "-ffp-contract=off", "-DTARGET_LINUX", "-DTARGET_POSIX",
-                    "-I", kodi / "xbmc", *(["-isystem", f"{zlib}/include"] if zlib else []), HERE / "heads_bank.cpp",
-                    where / "AEHdf.cpp", where / "AESofa.cpp", where / "AEHead.cpp", "-o", out,
-                    f"{zlib}/lib/libz.a" if zlib else "-lz"], check=True, stdout=sys.stderr)
+                    "-I", kodi / "xbmc", *(part for lib in (zlib, ffmpeg) if lib for part in ("-isystem", f"{lib}/include")), HERE / "heads_bank.cpp",
+                    where / "AEHdf.cpp", where / "AESofa.cpp", where / "AEHead.cpp", where / "AEListeningRoom.cpp", "-o", out,
+                    f"{zlib}/lib/libz.a" if zlib else "-lz", f"{ffmpeg}/lib/libavutil.a" if ffmpeg else "-lavutil", "-lpthread"], check=True, stdout=sys.stderr)
     return out
 
 

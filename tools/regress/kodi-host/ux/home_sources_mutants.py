@@ -40,6 +40,15 @@ PROVIDER = 'guilib/listproviders/DirectoryProvider.cpp'
 BUILTINS = 'interfaces/builtins/GUIBuiltins.cpp'
 
 HOME = (
+    ('the question for a shape that was there', HOME_ACTIONS, 'std::exchange(m_shapeSeen, shape) == shape || ', ''),
+    ('the question for a shape that has no wide menus', HOME_ACTIONS, ' ||\n      SideOfScreen() == 0)', ')'),
+    ('the question for menus that are wide', HOME_ACTIONS, '!CanFillScreen() || ScopeEnabled() ||', '!CanFillScreen() ||'),
+    ('the question in another skin', HOME_ACTIONS, '!CanFillScreen() || ', ''),
+    ('the question in any window', HOME_ACTIONS,
+     '      CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() != WINDOW_SETTINGS_SYSTEM ||\n', ''),
+    ('wide menus for a no', HOME_ACTIONS, '!= DialogResponse::CHOICE_YES', '== DialogResponse::CHOICE_CANCELLED'),
+    ('wide menus once the window is opened again', HOME_ACTIONS,
+     '            CGUIMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_WINDOW_RESIZE)', '            CGUIMessage(GUI_MSG_NOTIFY_ALL, 0, 0, 0)'),
     ('words for any script of the add-on', TEXT, 'if (other->m_scriptId == scriptId)', 'if (other->m_scriptId)'),
     ('words for the script of another add-on', TEXT, 'if (other->m_addonId != addonId)\n                         continue;',
      ';'),
@@ -262,7 +271,7 @@ RISE = (
     ('a copy in the folder of another profile', SHELVES, '{ WriteCopy(folder, url, titles); }',
      '{ WriteCopy(CopiesFolder(), url, titles); }'),
     # When an add-on is asked
-    ('files read where there are no rows', SHELVES, 'pins && (pins->HasRows() || !ClassicHome()) ?', 'pins ?'),
+    ('files read where there are no rows', SHELVES, 'pins && (pins->HasRows() || !ClassicHome() || HasSectionRows(profile))', 'pins'),
     ('an add-on asked by passing over a section', SHELVES, 'now - m_opened < SETTLE', 'false'),
     ('rows loaded while a film plays', SHELVES, 'now - m_opened < SETTLE || Playing() ||', 'now - m_opened < SETTLE ||'),
     ('more add-ons at a time', SHELVES, 'MAX_LOADING = 2', 'MAX_LOADING = 12'),
@@ -366,9 +375,18 @@ FIRST = (
     ('a year is old from today', NEXT, 'const auto newest = last == whens.end() ? std::nullopt : DayOf(*last);',
      'const auto newest = DayOf(now);'),
     ('the last one of a clock that was wrong', NEXT, 'return when <= now; });', 'return !when.empty(); });'),
-    ('a week is long ago', NEXT, 'constexpr int OLD_DAYS = 183;', 'constexpr int OLD_DAYS = 7;'),
-    ('nothing is long ago', NEXT, 'constexpr int OLD_DAYS = 183;', 'constexpr int OLD_DAYS = 100000;'),
-    ('half a year to the day is old', NEXT, '*newest - *day > OLD_DAYS', '*newest - *day >= OLD_DAYS'),
+    ('a week is long ago', NEXT, '*newest - *day > days', '*newest - *day > 7'),
+    ('nothing is long ago', NEXT, '*newest - *day > days', '*newest - *day > 100000'),
+    ('half a year to the day is old', NEXT, '*newest - *day > days', '*newest - *day >= days'),
+    ('for ever is not for ever', NEXT, '  if (days <= 0)\n    return whens.size();\n', ''),
+    ('a poster of an episode without its words', CATALOGUE, 'return usual == Look::LANDSCAPE ? Look::WORDED : usual;', 'return Look::POSTER;'),
+    ('the words of an episode under a film', CATALOGUE, 'return usual == Look::LANDSCAPE ? Look::WORDED : usual;', 'return Look::WORDED;'),
+    ('pictures for the names of folders', CATALOGUE, 'if (shape == Shape::USUAL || usual == Look::TILES)', 'if (shape == Shape::USUAL)'),
+    ('the pictures of a row that there cannot be', FIRST_ROWS, '    if (!IsLibraryRow(id) && !IsKey(id))\n      return;\n', ''),
+    ('pictures with two shapes', FIRST_ROWS, '    std::erase_if(m_rows, [id](const auto& row) { return row.first == id; });\n', ''),
+    ('the shape that it has anyway, kept', FIRST_ROWS, 'if (shape != Shape::USUAL && ', 'if ('),
+    ('shapes without an end', FIRST_ROWS, 'if (shape != Shape::USUAL && m_rows.size() < MAX)', 'if (shape != Shape::USUAL)'),
+    ('the shape of a row of the library goes with it', FIRST_ROWS, 'return !IsLibraryRow(row.first) && !wanted(row.first);', 'return !wanted(row.first);'),
     ('one without a date is old', NEXT, 'return day && *newest', 'return !day || *newest'),
     ('the next one is of another series', NEXT, 'if (list[i].plays && !list[i].other && ', 'if (list[i].plays && '),
     ('and so by its place', NEXT, 'next == list.end() || next->other ?', 'next == list.end() ?'),
@@ -386,6 +404,45 @@ FIRST = (
     ('words inside a word', FOLD, "if (at == 0 || name[at - 1] == L' ' || name[at] >= 0x0E00)", 'if (true)'),
     ('a title in Japanese only by its beginning', FOLD, ' || name[at] >= 0x0E00)', ')'),
     ('one word of two', FOLD, '      return Match::NONE;\n    rest', '      break;\n    rest'),
+)
+
+SECTIONS = (
+    ('a setting of another version', FIRST_ROWS, 'if (!setting.starts_with(START) || setting.size() > MAX_SETTING)\n      return {};\n    setting.remove_prefix(START.size());\n    const auto start',
+     'if (setting.size() < 4)\n      return {};\n    setting.remove_prefix(START.size());\n    const auto start'),
+    ('a row of the user anywhere', FIRST_ROWS, '(rows.IsBuiltIn(token) || std::ranges::find(keys, token) != keys.end())', 'true'),
+    ('a row of a section twice', FIRST_ROWS, 'if (rows.Find(token) == rows.Count() &&', 'if ('),
+    ('the rows of a section that it does not know at the top', FIRST_ROWS, 'at = rows.PutAt(at, row.name) + 1;', 'at = rows.PutAt(at, row.name);'),
+    ('a new row of the user before the last', FIRST_ROWS, '      if (!rows.IsBuiltIn(rows[i]))\n        at = i + 1;\n', ''),
+    ('two new ones the other way round', FIRST_ROWS, '      if (rows.PutAt(at, key) == at)\n        ++at;\n', '      rows.PutAt(at, key);\n'),
+    ('the usual order is written', FIRST_ROWS, 'if (m_rows != Read({}, m_section, keys).m_rows)', 'if (true)'),
+    ('the order of the others is lost', FIRST_ROWS, 'std::string part(Part(setting, row.section));', 'std::string part;'),
+    ('a section that ends the same', FIRST_ROWS, 'part.starts_with(start))\n        return part.substr(start.size());', 'part.find(start) != std::string_view::npos)\n        return part.substr(part.find(start) + start.size());'),
+    ('the order of the sections over the one of somebody else', SOURCES, ' || current->sections != before.sections)', ')'),
+    ('the order of the sections is not kept', SOURCES, '  if (after.sections != before.sections)\n', '  if (false)\n'),
+    ('rows of a library that has nothing', SOURCES, '  if (where != Where::VIDEOS &&\n', '  if (false &&\n'),
+    ('rows of a section that is not in the menu', SOURCES, '  if (skin->GetBool(skin->TranslateBool(NoEntry(where))))\n    return Shown::NOTHING;\n', ''),
+    ('a row that was taken away', SOURCES, 'return !setting.empty() && skin->GetBool(skin->TranslateBool(setting)) ? Shown::TAKEN_AWAY', 'return false ? Shown::TAKEN_AWAY'),
+    ('the rows of the videos can be taken away', SOURCES, '  return row.section == SectionOf(Where::VIDEOS)\n             ? std::string{}', '  return false\n             ? std::string{}'),
+    ('the order of the sections only with rows of the user', SHELVES, '!ClassicHome() || HasSectionRows(profile))', '!ClassicHome())'),
+    ('a place to spare at the end', SHELVES, '    at = at == rows.end() ? at : at + 1;\n', '    at = rows.end();\n'),
+    ('no place to spare in the order', SHELVES, 'for (size_t place = count + 1; places != m_places.end() && place <= places->second; ++place)', 'for (size_t place = count + 1; false; ++place)'),
+    ('a title over the categories that are first', SHELVES, 'top == m_tops.end() || top->second == section + ".categories" ? "" : "1"', '"1"'),
+    ('no title over the others', SHELVES, 'top == m_tops.end() || top->second == section + ".categories" ? "" : "1"', '""'),
+    ('a row that is not there is the first', SHELVES, 'if (row ? IsShown(*row) == Shown::YES : placed.slot > 0)', 'if (row || placed.slot > 0)'),
+    ('the file is read again for the usual order', SHELVES, 'return entry.second == usual;', 'return false;'),
+    ('the order of another profile', SHELVES, '  m_order.clear();\n  m_tops.clear();\n', ''),
+    ('the page opens at its top', SHELVES, '      return top->second;\n', '      return {};\n'),
+    ('the file is not read again', HOME_WINDOW, 'CGUIWindow::NeedLoad() || m_shelves.NeedsOrder()', 'CGUIWindow::NeedLoad()'),
+    ('an order that changes on Home waits', SOURCES, 'if (m_shelves.NeedsPlaces() || m_shelves.NeedsOrder() || reflow)', 'if (m_shelves.NeedsPlaces() || reflow)'),
+    ('rows that are not on Home are listed', CHOOSER, '  std::erase_if(m_rows, std::not_fn(IsListed));\n', ''),
+    ('a row that was taken away is not offered', CHOOSER, 'if (IsShown(row) == Shown::TAKEN_AWAY)', 'if (false)'),
+    ('a row that is there is offered', CHOOSER, 'if (IsShown(row) == Shown::TAKEN_AWAY)', 'if (IsShown(row) != Shown::NOTHING)'),
+    ('the rows that are offered without their section', CHOOSER, '    if (place != offered)\n', '    if (items.IsEmpty())\n'),
+    ('two of the user change places only there', CHOOSER, '    if (!it->IsBuiltIn() && !other.IsBuiltIn())\n      config.pins.Swap(it->pin, other.pin);\n', ''),
+    ('a row of the videos with a key to take it away', CHOOSER, '  if (!setting.empty())\n    labels.push_back(Text(1210));\n', '  labels.push_back(Text(1210));\n'),
+    ('the focus goes to the top', CHOOSER, '      m_key = NameOf(m_config, it + 1 != m_rows.end() ? *(it + 1) : *(it - 1));\n', '      m_key.clear();\n'),
+    ('only with rows of the user', CHOOSER, '{ return !SettingOf(row).empty() && IsShown(row) == Shown::YES; }', '{ return false && IsShown(row) == Shown::YES; }'),
+    ('the videos alone are reason enough', CHOOSER, '{ return !SettingOf(row).empty() && IsShown(row) == Shown::YES; }', '{ return IsShown(row) == Shown::YES; }'),
 )
 
 PAGE_ROWS = (
@@ -437,12 +494,26 @@ PAGE_ROWS = (
      'LibraryRowPath(shelf.library), MAX_TITLES, shelf.library != CONTINUE);'),
     ('the rows of the library on the page of before', SOURCES, 'return !skin || skin->GetBool(skin->TranslateBool("hades_classic_home"));', 'return false;'),
     ('the order of the first page by that of the add-ons', CHOOSER, 'if (it->where == Where::ROW && !ClassicHome())', 'if (false)'),
+    ('the shape of a row that Home never saw', CHOOSER, 'home                  ? home->UsualLook(name)', 'home                  ? std::make_optional(Look::POSTER)'),
+    ('a choice that is the usual one is kept', CHOOSER, '(wide ? Look::LANDSCAPE : Look::POSTER) ? Shape::USUAL', '(wide ? Look::LANDSCAPE : Look::POSTER) && false ? Shape::USUAL'),
+    ('the other shape than what is said', CHOOSER, 'add(look == Look::LANDSCAPE ? 66502 : 66503, Edit::SHAPE);', 'add(look == Look::LANDSCAPE ? 66503 : 66502, Edit::SHAPE);'),
+    ('the days are not written', CHOOSER, '  settings->Save();\n', ''),
+    ('the days of now are not shown', CHOOSER, 'if (options[i].value == setting->GetValue())', 'if (false)'),
+    ('a shape that is left behind', SOURCES, '  shapes.Keep([&after](const std::string& key) { return after.pins.Find(key) < after.pins.Count(); });\n', ''),
+    ('the shape over that of somebody else', SOURCES, ' ||\n      current->shapes != before.shapes ||', ' ||'),
+    ('the shape is not written', SOURCES, 'if (const auto text = shapes.Save(); text != before.shapes)', 'if (const auto text = shapes.Save(); false)'),
+    ('a shape that waits for the next visit', SHELVES, ' || shelf->shape != shape)\n', ')\n'),
+    ('titles in the list of before', SHELVES, '  const int id = Id(shelf.section, shelf.slot, Part(shelf.Shown()));\n  if (shelf.list && shelf.list != id)', '  const int id = Id(shelf.section, shelf.slot, Part(shelf.titles.look));\n  if (shelf.list && shelf.list != id)'),
+    ('the same for one of the library', SHELVES, '  const int id = Id(shelf.section, shelf.slot, Part(shelf.Shown()));\n  auto* list = List(id);', '  const int id = Id(shelf.section, shelf.slot, Part(shelf.titles.look));\n  auto* list = List(id);'),
+    ('no way back to a list with words', SHELVES, 'constexpr std::array PARTS{1, WORDS + 1, 2, 3, PART_BUTTON};', 'constexpr std::array PARTS{1, 2, 3, PART_BUTTON};'),
+    ('a list with words is of no row', SHELVES, '[control = Plain(control)](const auto& shelf)', '[control](const auto& shelf)'),
+    ('what nobody listed yet, said to be posters', SHELVES, ' || ((*it)->library.empty() && (*it)->titles.items.empty()))', ')'),
     ('a row offered twice', CHOOSER, 'if (rows.Find(row.id) == rows.Count() &&\n', 'if (\n'),
     ('rows of films without films', CHOOSER, '(row.id == "episodes" ? series : films)', 'true'),
     ('one row more than fit', CHOOSER, 'if (rows.Count() >= MAX_FIRST)', 'if (false)'),
     ('the wrong add-on under those of the library', CHOOSER, '  index -= m_offers.size();\n', ''),
     ('what goes on at the end', CHOOSER, 'id == "continue" ? !rows.AddFirst({chosen, true}) : !rows', '!rows'),
-    ('over the change of somebody else on the first page', SOURCES, ' || current->first != before.first)', ')'),
+    ('over the change of somebody else on the first page', SOURCES, ' || current->first != before.first ||\n', ' ||\n'),
 )
 
 ROW = (
@@ -525,7 +596,7 @@ if __name__ == '__main__':
     tree = Path(sys.argv[1]).resolve() / 'xbmc'
     plan = ([(tree, home_pins, 'windows', mutant) for mutant in ORDER] +
             [(tree, home_sources, 'windows', mutant) for mutant in HOME + BACK + WORDS] +
-            [(tree, home_rows, 'windows', mutant) for mutant in RISE + PAGE_ROWS + AGAIN] +
+            [(tree, home_rows, 'windows', mutant) for mutant in RISE + SECTIONS + PAGE_ROWS + AGAIN] +
             [(tree, home_first, 'windows', mutant) for mutant in FIRST] +
             [(tree, home_video_row, '', mutant) for mutant in ROW])
     # A change of code that is not there any more is told now, and not when its turn comes.

@@ -27,6 +27,8 @@ static enum AVPixelFormat get_format(AVCodecContext *avctx, const enum AVPixelFo
 {
     enum AVPixelFormat chosen = AV_PIX_FMT_NONE;
     (void)avctx;
+    // (called by a thread of the decoder: its line and one of a picture are each written whole)
+    flockfile(stdout);
     printf("FORMAT %d offered", ++n_format);
     for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
         printf(" %s", av_get_pix_fmt_name(*p));
@@ -39,6 +41,7 @@ static enum AVPixelFormat get_format(AVCodecContext *avctx, const enum AVPixelFo
             chosen = *p;
     }
     printf(" -> %s\n", av_get_pix_fmt_name(chosen));
+    funlockfile(stdout);
     return chosen;
 }
 
@@ -164,6 +167,7 @@ int main(int argc, char **argv)
             return 1;
         }
         while ((ret = avcodec_receive_frame(avctx, frame)) >= 0) {
+            flockfile(stdout);
             printf("FRAME %d pts %lld %s %dx%d", n_frames++, (long long)frame->pts,
                    av_get_pix_fmt_name(frame->format), frame->width, frame->height);
             if (frame->format != AV_PIX_FMT_VAAPI) {
@@ -185,6 +189,7 @@ int main(int argc, char **argv)
                     printf("%02x", sum[i]);
             }
             printf("\n");
+            funlockfile(stdout);
             av_frame_unref(frame);
         }
         if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
