@@ -92,6 +92,7 @@ struct hdmi_spec {
 		void (*prepare)(struct hda_codec *, struct hdmi_spec_per_pin *);
 		void (*before_open)(struct hda_codec *);
 		void (*before_layout)(struct hda_codec *, struct hdmi_spec_per_pin *, unsigned int);
+		void (*look)(struct hda_codec *, struct hdmi_spec_per_pin *);
 		int (*setup_stream)(struct hda_codec *, hda_nid_t, hda_nid_t, int, u32, int);
 	} ops;
 };
@@ -154,6 +155,8 @@ static struct {
 #define pin_idx_to_pcm_jack(...) NULL
 #define snd_jack_report(...) ((void)0)
 #define schedule_delayed_work(...) ((void)hw.waits++)
+#define cancel_delayed_work(...) ((void)0)
+#define __snd_hda_codec_cleanup_stream(...) ((void)0)
 #define codec_has_acomp(c) true
 #define snd_hdac_sync_audio_rate(c, nid, dev, hz) ((void)(hw.sync_rate = (hz)))
 #define pin_id_to_pin_index snd_hda_hdmi_pin_id_to_pin_index
@@ -168,6 +171,7 @@ static struct {
 static inline int no_converter(void) { return -ENODEV; }
 static const bool __attribute__((unused)) converter_layout_hold = true;
 static void __attribute__((unused)) tgl_before_open(struct hda_codec *codec) { }
+static void __attribute__((unused)) tgl_look(struct hda_codec *codec, struct hdmi_spec_per_pin *p) { }
 
 static void snd_hda_hdmi_setup_audio_infoframe(struct hda_codec *codec,
 					       struct hdmi_spec_per_pin *p, bool non_pcm)
@@ -504,6 +508,41 @@ static void test_open(void)
 	      !snd_hda_hdmi_generic_pcm_prepare(records[1].stream, &card, 4, 0x11, &stream) &&
 	      hw.no_pin == 2 && !hw.reads && !hw.writes && hw.format == 0x11);
 	close_pcm();
+}
+
+/* One rate beside those of the ELD (linux-9918), with the channels beyond it or without */
+static void test_rate_beyond(void)
+{
+	const unsigned int known[] = {32000, 44100, 48000, 88200, 96000, 176400, 192000};
+	const u32 bits[] = {SNDRV_PCM_RATE_32000, SNDRV_PCM_RATE_44100, SNDRV_PCM_RATE_48000, SNDRV_PCM_RATE_88200,
+			    SNDRV_PCM_RATE_96000, SNDRV_PCM_RATE_176400, SNDRV_PCM_RATE_192000};
+	/* what every display with sound takes, and its list here */
+	const u32 basic = bits[0] | bits[1] | bits[2];
+	const u32 all = bits[0] | bits[1] | bits[2] | bits[3] | bits[4] | bits[5] | bits[6];
+
+	for (size_t i = 0; i < ARRAY_SIZE(known); ++i)
+		for (int mode = 0; mode < 3; ++mode) {
+			u32 has = mode == 1 ? all & ~bits[i] : all;
+
+			reset(TGL, PIN_OUT);
+			state.cvts[1].rates = has;
+			state.slots[1].channels_beyond_eld = mode == 2 ? 8 : 0;
+			set_rate_beyond(&state.slots[1], known[i]);
+			check(mode == 1 ? "rate-of-the-converter" : "rate-beyond", !open_pcm() &&
+			      runtime.hw.rates == ((basic | (RATE_BEYOND ? bits[i] : 0)) & has) &&
+			      runtime.hw.channels_max == (mode == 2 ? 8 : 2) && records[1].stream->maxbps == 24);
+			close_pcm();
+			set_rate_beyond(&state.slots[1], 0);
+			check("rate-beyond-over", !open_pcm() && runtime.hw.rates == (basic & has));
+			close_pcm();
+		}
+	for (unsigned int hz = 0; hz <= 384000; hz += 50) {
+		bool is = false;
+
+		for (size_t i = 0; i < ARRAY_SIZE(known); ++i)
+			is |= known[i] == hz;
+		check("rate-known", RATE_BEYOND == 0 || (rates_beyond(0, hz, ~0U) != 0) == is);
+	}
 }
 
 static void test_caps(void)
@@ -845,6 +884,7 @@ int main(void)
 	test_single_entry(ADLP);
 	test_open();
 	test_caps();
+	test_rate_beyond();
 	test_playback(TGL, false);
 	test_playback(TGL, true);
 	test_playback(ADLP, false);

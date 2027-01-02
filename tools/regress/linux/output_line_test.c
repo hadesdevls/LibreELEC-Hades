@@ -88,6 +88,7 @@ static void seq_puts(struct seq_file *m, const char *text)
 #define HDMI_INFOFRAME_HEADER_SIZE 4
 #define HDMI_INFOFRAME_TYPE_VENDOR 0x81
 #define HDMI_INFOFRAME_TYPE_AVI 0x82
+#define HDMI_INFOFRAME_TYPE_SPD 0x83
 #define HDMI_INFOFRAME_TYPE_DRM 0x87
 #define HDMI_PACKET_TYPE_GAMUT_METADATA 0x0a
 #define DP_SDP_VSC 0x07
@@ -105,10 +106,19 @@ union hdmi_infoframe {
 		int size;
 	} raw;
 	struct {
+		u8 type;	// (the first byte)
+	} any;
+	struct {
 		struct {
 			int eotf;
 		} drm;
 	} drm;
+};
+
+// (as intel_hdmi_gmp_hdr.h has it)
+enum intel_hdmi_drm_dip {
+	INTEL_HDMI_DRM_DIP_NONE, INTEL_HDMI_DRM_DIP_DRM, INTEL_HDMI_DRM_DIP_GMP, INTEL_HDMI_DRM_DIP_SPD,
+	INTEL_HDMI_DRM_DIP_VENDOR, INTEL_HDMI_DRM_DIP_REPEATED
 };
 
 struct intel_crtc_state {
@@ -118,6 +128,7 @@ struct intel_crtc_state {
 	enum intel_output_format output_format;
 	int pipe_bpp;
 	bool limited_color_range;
+	enum intel_hdmi_drm_dip hdmi_drm_dip;
 	struct {
 		u32 enable;
 		union hdmi_infoframe avi, hdmi;
@@ -149,6 +160,7 @@ static u32 intel_hdmi_infoframe_enable(unsigned int type)
 	       type == HDMI_INFOFRAME_TYPE_DRM		 ? 4 :
 	       type == HDMI_PACKET_TYPE_GAMUT_METADATA ? 8 :
 	       type == DP_SDP_VSC			 ? 16 :
+	       type == HDMI_INFOFRAME_TYPE_SPD		 ? 32 :
 							 0;
 }
 
@@ -321,7 +333,9 @@ static void frame(union hdmi_infoframe *f, u8 type, const u8 *payload, int size)
 	f->raw.size = size + 4;
 }
 
-static const char *of_i915(const struct output *o, bool gamut_dip, int vsc_revision, int *ret)
+// dip: which of HDMI has the HDR metadata, or the one of the gamut metadata as over DisplayPort
+enum { OVER_DISPLAYPORT = -1, OWN = INTEL_HDMI_DRM_DIP_DRM };
+static const char *of_i915(const struct output *o, int dip, int vsc_revision, int *ret)
 {
 	static struct seq_file m;
 	struct intel_crtc_state s = {.hw.active = true};
@@ -351,7 +365,13 @@ static const char *of_i915(const struct output *o, bool gamut_dip, int vsc_revis
 		memcpy(s.infoframes.hdr10plus + 4, plus, sizeof(plus));
 	}
 	if (o->eotf >= 0) {
-		s.infoframes.enable |= gamut_dip ? 8 : 4;
+		static const u32 slots[] = {0, 4, 8, 32, 2, 4 | 8 | 32};
+
+		s.hdmi_drm_dip = dip == OVER_DISPLAYPORT ? INTEL_HDMI_DRM_DIP_NONE : dip;
+		s.infoframes.enable |= dip == OVER_DISPLAYPORT ? 8 : slots[dip];
+		// (there is no vendor InfoFrame where the HDR metadata took its slot: what its place holds is not one)
+		if (dip == INTEL_HDMI_DRM_DIP_VENDOR)
+			frame(&s.infoframes.hdmi, 0x87, (const u8[27])DOLBY, 27);
 		s.infoframes.drm.drm.eotf = o->eotf;
 	}
 	if (o->vsc >= 0) {
@@ -457,10 +477,15 @@ int main(void)
 	int ret;
 
 	for (i = 0; i < COUNT(outputs); i++) {
-		same("i915", outputs[i].name, of_i915(&outputs[i], false, 5, &ret), ret, outputs[i].line);
+		same("i915", outputs[i].name, of_i915(&outputs[i], OWN, 5, &ret), ret, outputs[i].line);
 		same("amdgpu", outputs[i].name, of_amd(&outputs[i], false, 5, &ret), ret, outputs[i].line);
-		if (outputs[i].eotf >= 0)
-			same("i915, in the DIP of the gamut metadata", outputs[i].name, of_i915(&outputs[i], true, 7, &ret), ret, outputs[i].line);
+		if (outputs[i].eotf < 0)
+			continue;
+		same("i915, in the DIP of the gamut metadata", outputs[i].name, of_i915(&outputs[i], OVER_DISPLAYPORT, 7, &ret), ret, outputs[i].line);
+		// the slots of i915.hdmi_hdr_slot
+		for (int dip = INTEL_HDMI_DRM_DIP_GMP; dip <= INTEL_HDMI_DRM_DIP_REPEATED; dip++)
+			if (dip != INTEL_HDMI_DRM_DIP_VENDOR || (!outputs[i].vendor_size && !outputs[i].plus))
+				same("i915, in another slot of HDMI", outputs[i].name, of_i915(&outputs[i], dip, 5, &ret), ret, outputs[i].line);
 	}
 	for (i = 0; i < COUNT(amd_only); i++)
 		same("amdgpu", amd_only[i].name, of_amd(&amd_only[i], false, 5, &ret), ret, amd_only[i].line);
@@ -471,7 +496,7 @@ int main(void)
 		struct output psr = outputs[16];
 		const char *want = "format=rgb bpc=10 colorimetry=default range=full signal=pq avi=none\n";
 
-		same("i915", "a VSC SDP for PSR", of_i915(&psr, false, 2, &ret), ret, want);
+		same("i915", "a VSC SDP for PSR", of_i915(&psr, OWN, 2, &ret), ret, want);
 		same("amdgpu", "a VSC SDP for PSR", of_amd(&psr, false, 2, &ret), ret, want);
 	}
 	// every depth
@@ -483,7 +508,7 @@ int main(void)
 			continue;
 		o.bpc = i;
 		snprintf(want, sizeof(want), "format=rgb bpc=%u colorimetry", i);
-		ok(!strncmp(of_i915(&o, false, 5, &ret), want, strlen(want)), "i915: the depth", "another", want);
+		ok(!strncmp(of_i915(&o, OWN, 5, &ret), want, strlen(want)), "i915: the depth", "another", want);
 		ok(!strncmp(of_amd(&o, false, 5, &ret), want, strlen(want)), "amdgpu: the depth", "another", want);
 	}
 	// an output that is off, and one without a pipe

@@ -154,7 +154,7 @@ int main(void)
 
   // the kernel's list: two firmwares of the Chrontel CH7218, behind the graphics they were seen behind
   CHECK(ch7218(0x44, 112, 54, ON_AMD));
-  CHECK(!ch7218(0x44, 112, 54, ON_INTEL));
+  CHECK(ch7218(0x44, 112, 54, ON_INTEL)); // issue 57
   CHECK(!ch7218(0x44, 112, 54, ON_NVIDIA));
   CHECK(ch7218(0x44, 136, 13, ON_AMD));
   CHECK(ch7218(0x44, 136, 13, ON_INTEL));

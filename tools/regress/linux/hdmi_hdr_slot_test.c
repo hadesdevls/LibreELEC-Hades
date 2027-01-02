@@ -202,6 +202,9 @@ static u32 regs[0x1000];
 static bool tracing;
 static u32 off_seen; /* the enable bits that a write turned off since the last start */
 static int writes;
+/* the fewest DIPs that had the HDR metadata at a time, of those of hdmi_hdr_slot 4, since the last start */
+static int fewest;
+#define REPEATED (VIDEO_DIP_ENABLE_DRM_GLK | VIDEO_DIP_ENABLE_GMP_HSW | VIDEO_DIP_ENABLE_SPD_HSW)
 
 static u32 intel_de_read(struct intel_display *d, intel_reg_t r)
 {
@@ -220,6 +223,8 @@ static void intel_de_write(struct intel_display *d, intel_reg_t r, u32 v)
 	if (r.reg == _HSW_VIDEO_DIP_CTL_A)
 		off_seen |= regs[(r.reg - 0x60000) / 4] & ~v;
 	regs[(r.reg - 0x60000) / 4] = v;
+	if (r.reg == _HSW_VIDEO_DIP_CTL_A && __builtin_popcount(v & REPEATED) < fewest)
+		fewest = __builtin_popcount(v & REPEATED);
 	if (tracing)
 		printf("= w %05x %08x\n", r.reg, v);
 }
@@ -397,16 +402,21 @@ static bool holds(int i, u8 scene)
 	       b[4 + 3] == ((1000 + scene) & 0xff) && b[4 + 4] == (1000 + scene) >> 8;
 }
 
-/* the one slot that has the HDR metadata; -1: none; -2: two */
+/* the one slot that has the HDR metadata; 4: its own, the gamut metadata and the SPD one; -1: none; -2: others */
 static int where(u8 scene)
 {
-	int i, at = -1;
+	int i, at = -1, all = 0;
 
 	for (i = 0; i < 4; i++)
-		if (holds(i, scene))
+		if (holds(i, scene)) {
 			at = at == -1 ? i : -2;
-	return at;
+			all |= 1 << i;
+		}
+	return all == 7 ? 4 : at;
 }
+
+static bool in(int w, int i) { return w == i || (w == 4 && i < 3); }
+static u32 bits(int w) { return w == 4 ? REPEATED : SLOTS[w < 0 ? 0 : w].bit; }
 
 /* what hades_output tells of it: the EOTF, and each InfoFrame that goes out in a slot of its own */
 static void told(const struct intel_crtc_state *s, bool hdr, const char *name)
@@ -434,7 +444,7 @@ static int avi_vic(void) { return slot(_HSW_VIDEO_DIP_AVI_DATA_A)[4 + 4]; }
 static int wanted(int asked, int d, int mode, int what, bool after_3d)
 {
 	if (asked != 3)
-		return asked >= 0 && asked < 3 ? asked : 0;
+		return asked >= 0 && asked < 5 ? asked : 0;
 	if (d == SINK_PLUS)
 		return 1; /* HDR10+ may start at any moment */
 	if (what == HDR_TUNNEL)
@@ -455,7 +465,7 @@ static void chosen(void)
 
 	for (v = 1; v < ARRAY_SIZE(VERSIONS); v++)
 		for (d = 0; d < SINKS_N; d++)
-			for (asked = -1; asked <= 4; asked++)
+			for (asked = -1; asked <= 5; asked++)
 				for (mode = 0; mode < MODES_N; mode++)
 					for (what = 0; what < WHAT_N; what++) {
 						struct intel_crtc_state s, next, third, off;
@@ -491,9 +501,9 @@ static void chosen(void)
 						w = where(5);
 						CHECK(w == want, "asked %d, display %d, mode %d, %d, version %d: in %d, not %d", asked, d, mode, what, dev.ver, w, want);
 						for (i = 0; i < 4; i++)
-							if (i != w && i != 2 && i != 3)
+							if (!in(w, i) && i != 2 && i != 3)
 								CHECK(!(CTL & SLOTS[i].bit), "the %s slot is on as well", SLOTS[i].name);
-						CHECK(is(2, 0x83) == (w != 2), "the name of the source: %d", w);
+						CHECK(is(2, 0x83) == !in(w, 2), "the name of the source: %d", w);
 						/* the mode is said once and only once: by its CTA VIC or by its HDMI VIC */
 						if (mode == M_24 && what != HDR_TUNNEL && d != SINK_NO_VSI) {
 							const bool vendor = is(3, 0x81) && what != PLUS && slot(SLOTS[3].data)[4 + 4] == 0x20 &&
@@ -507,23 +517,28 @@ static void chosen(void)
 
 						/* new metadata within the mode, whatever the parameter says by then: the same
 						 * slot, and nothing else of the output touched */
-						for (i = 0; i < 4; i++) {
+						for (i = 0; i < 5; i++) {
 							hdmi_hdr_slot = i;
 							CHECK(compute(&next, &s, mode, what, 6) && next.hdmi_drm_dip == s.hdmi_drm_dip &&
 							      same_but_hdr(&s, &next), "asked %d then %d: another slot within the mode", asked, i);
 						}
 						off_seen = 0;
+						fewest = 3;
 						intel_ddi_update_pipe_hdmi(&enc, &next, NULL);
-						CHECK(where(6) == w && !(off_seen & ~(SLOTS[w < 0 ? 0 : w].bit | (what == PLUS ? VIDEO_DIP_ENABLE_VS_HSW : 0))),
+						CHECK(w != 4 || fewest == 2, "new metadata: %d of the three at a time", fewest);
+						CHECK(where(6) == w && !(off_seen & ~(bits(w) | (what == PLUS ? VIDEO_DIP_ENABLE_VS_HSW : 0))),
 						      "new metadata: in %d, not %d, turned off %x", where(6), w, off_seen);
 						readback(&next, "new metadata");
 						/* the same ones again: nothing is written (HDR10+ apart) */
 						writes = 0;
 						intel_hdmi_fastset_infoframes(&enc, &next, NULL);
 						CHECK(!writes, "the same metadata written again (%d)", writes);
-						/* and put back where the sound's start lost them */
-						CTL &= ~SLOTS[w < 0 ? 0 : w].bit;
-						CHECK(intel_hdmi_sync_drm_infoframe(&enc, &next) && where(6) == w, "not put back");
+						/* and put back where the sound's start lost them, in any of theirs */
+						for (i = 0; i < 4; i++)
+							if (in(w, i)) {
+								CTL &= ~SLOTS[i].bit;
+								CHECK(intel_hdmi_sync_drm_infoframe(&enc, &next) && where(6) == w, "not put back in the %s slot", SLOTS[i].name);
+							}
 
 						/* the next mode, or the output off and on: the choice of now */
 						hdmi_hdr_slot = 1;
@@ -578,7 +593,7 @@ static void chosen(void)
 	}
 
 	/* display version 9 has its own choice */
-	for (asked = 0; asked < 4; asked++) {
+	for (asked = 0; asked < 5; asked++) {
 		struct intel_crtc_state s;
 
 		for (i = 0; i < 2; i++) {
@@ -594,7 +609,7 @@ static void chosen(void)
 		}
 	}
 	/* each slot its name */
-	for (i = 0; i < 4; i++)
+	for (i = 0; i < 5; i++)
 		for (asked = 0; asked < i; asked++)
 			CHECK(strcmp(intel_hdmi_drm_dip_name(INTEL_HDMI_DRM_DIP_DRM + i), intel_hdmi_drm_dip_name(INTEL_HDMI_DRM_DIP_DRM + asked)), "two slots of a name");
 }

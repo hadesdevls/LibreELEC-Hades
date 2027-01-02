@@ -66,7 +66,7 @@ RULES = (
     # takes the one that is asked for; the signal's InfoFrames over those of the tunnel; the property on the DisplayPort
     # connectors that can have a converter but an LSPCON's, and set there as on an HDMI one
     ('i915-ll-route', DP, 'intel_dp_pcon_dv_route',
-     (r'drm_dvbridge_sink_takes\(sink, false\) \|\|\s*drm_dvbridge_sink_takes\(sink, true\),',)),
+     (r'drm_dvbridge_sink_takes\(sink, false\) \|\|\s*drm_dvbridge_sink_takes\(sink, true\)\);',)),
     ('i915-ll-request', DP, 'intel_dp_pcon_dv_compute_config',
      (r'low_latency = dcs->dv_lab_low_latency;',
       r'\.sink_standard = drm_dvbridge_sink_takes\(sink, low_latency\),',
@@ -138,8 +138,8 @@ MUTANTS = (
      r'(\tif \(!ds_port\.fields\.PORT_PRESENT\) \{\n[\s\S]*?\n\t\}\n)', r'\2\3\1'),
     ('amdnoports', CAP,
      r'\t\t\tmemcpy\(link->dpcd_caps\.raw_dfp_caps, det_caps,\n\t+ *sizeof\(link->dpcd_caps\.raw_dfp_caps\)\);\n', ''),
-    ('i915llroute', DP, r'drm_dvbridge_sink_takes\(sink, false\) \|\|\n\t+ *drm_dvbridge_sink_takes\(sink, true\),',
-     'drm_dvbridge_sink_takes(sink, false),'),
+    ('i915llroute', DP, r'drm_dvbridge_sink_takes\(sink, false\) \|\|\n\t+ *drm_dvbridge_sink_takes\(sink, true\)\);',
+     'drm_dvbridge_sink_takes(sink, false));'),
     ('i915llsink', DP, r'\.sink_standard = drm_dvbridge_sink_takes\(sink, low_latency\)',
      '.sink_standard = drm_dvbridge_sink_takes(sink, false)'),
     ('i915llanyroute', DP, r'intel_dv_pcon_signalling_ok\(route, low_latency, dcs->dv_lab_hdmi14b\),\n',

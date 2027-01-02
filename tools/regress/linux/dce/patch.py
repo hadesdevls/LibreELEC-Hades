@@ -6,9 +6,9 @@
 patch.py <source> [without]   what the patches of the recipe in $RG_TREE change in drivers/gpu/drm/amd and in
                               include/linux/hdmi.h, in the order of scripts/unpack, with -F0; with "without", all of
                               them but the patch that adds amdgpu.dvbridge_dce_input (linux-9281, found by its content,
-                              not by its number) and the one that changes lines next to its own (linux-9907, of amdgpu_dm
-                              alone, which that tree does not build): the tree before it, whose ordinary pipes the test
-                              compares with those of the tree with it
+                              not by its number), and nothing of amdgpu_dm, which that tree does not build and where later
+                              patches change lines next to those of linux-9281: the tree before it, whose ordinary pipes
+                              the test compares with those of the tree with it
 """
 import glob
 import os
@@ -20,7 +20,8 @@ ZONE = re.compile(r'(drivers/gpu/drm/amd/(display|include)/|include/linux/hdmi\.
 # (those that scripts/unpack takes for Generic: the recipe's, PATCH_ARCH, its PKG_PATCH_DIRS, "default", and the project's)
 DIRS = ('packages/linux/patches', 'packages/linux/patches/x86', 'packages/linux/patches/default',
         'projects/Generic/patches/linux', 'projects/Generic/patches/linux/x86', 'projects/Generic/patches/linux/default')
-INPUT_PATH = re.compile(r'^\+module_param_cb\(dvbridge_dce_input,|^\+const char \*amdgpu_dm_dvbridge_readback_bad\(', re.M)
+INPUT_PATH = re.compile(r'^\+module_param_cb\(dvbridge_dce_input,', re.M)
+NOT_BUILT = 'drivers/gpu/drm/amd/display/amdgpu_dm/'
 
 
 def patch(src, without):
@@ -41,6 +42,8 @@ def patch(src, without):
             if without and INPUT_PATH.search(text):
                 left.append(os.path.basename(p))
                 continue
+            if without:
+                found = [x for x in found if not x.split('\n', 1)[0].split(' b/', 1)[-1].startswith(NOT_BUILT)]
             for x in found:
                 name = x.split('\n', 1)[0].split(' b/', 1)[-1]
                 r = subprocess.run(['patch', '-d', src, '-p1', '-F0', '-s', '--no-backup-if-mismatch'],
@@ -54,8 +57,8 @@ def patch(src, without):
           % (applied, files, parts))
     if without:
         print('left out: %d patch%s, %s' % (len(left), '' if len(left) == 1 else 'es', ', '.join(left) or 'none'))
-        if len(left) != 2:
-            sys.exit('not one patch adds amdgpu.dvbridge_dce_input and another amdgpu_dm_dvbridge_readback_bad()')
+        if len(left) != 1:
+            sys.exit('not one patch adds amdgpu.dvbridge_dce_input')
     if not parts:
         sys.exit('no patch changes drivers/gpu/drm/amd')
 

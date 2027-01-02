@@ -16,6 +16,8 @@ typedef int intel_reg_t;
 /* (the slot of the configuration, in which every case is run: its own, and the gamut metadata one) */
 #define hsw_infoframe_enable(t) ((t) == HDMI_INFOFRAME_TYPE_DRM ? VIDEO_DIP_ENABLE_DRM_GLK : VIDEO_DIP_ENABLE_GMP_HSW)
 #define intel_hdmi_drm_dip_type(dip) ((dip) == 1 ? HDMI_PACKET_TYPE_GAMUT_METADATA : HDMI_INFOFRAME_TYPE_DRM)
+/* (one slot at a time; in several at once: hdmi_hdr_slot_test.c) */
+#define for_each_intel_hdmi_drm_dip(t, dip) for ((t) = intel_hdmi_drm_dip_type(dip); (t); (t) = 0)
 #define HDMI_INFOFRAME_SIZE(type) 30
 #define INTEL_HDMI_DRM_DIP_DRM 2
 #define INTEL_OUTPUT_HDMI 3

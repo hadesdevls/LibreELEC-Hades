@@ -17,7 +17,9 @@
 #           port timing on a system resume, a normal mode change and an input change (linux-9902), and how long
 #           the port is off at a change of mode through an AV receiver, and at every other one (linux-9908), with 13
 #           mutants of the two.
-#   converterlayout  the sound of a port of Tiger Lake's display through a converter to HDMI (linux-9845): the steps of issues 56, 76 and 94
+#   converterlayout  the sound of a port of Tiger Lake's display through a converter to HDMI (linux-9845, linux-9915): the steps of issues 56, 76 and 94
+#   pconlink         the HDMI link of a converter that i915 trains to FRL, in TMDS for Dolby Vision and back (linux-9916): issue 57, on a model of the converter
+#   eldrefresh       another list of a display's sound after a hotplug, given to the audio driver without a mode set on i915 (linux-9917): issue 84
 #                 on a model of the display that stops for good when the layout changes while it sends, what is left
 #                 as it was, the pin of a port that is stopped, the display turned off and on when it stopped all the
 #                 same, and 42 variants that the test catches
@@ -77,16 +79,16 @@
 #           never written, what stops for the metadata of the next scene
 #           (their packet alone), the way back to HDR10 and to the tunnel, the read back that the driver's check of the
 #           state compares, and what is refused. And the other way: each mutant of dp_hdr10plus.py caught by a check.
-#   hdmihdrslot  the slot of the HDR metadata over HDMI on i915 and xe (hdmi_hdr_slot, linux-9907): the functions that
+#   hdmihdrslot  the slot of the HDR metadata over HDMI on i915 and xe (hdmi_hdr_slot, linux-9907, 9919): the functions that
 #           choose it, compute, write, change and read back the InfoFrames of an HDMI port, cut out of the sources of the
 #           recipe (unpacked and patched as for dphdr) and run over registers that are an array (hdmi_hdr_slot.py,
 #           hdmi_hdr_slot_test.c), on eight display versions, five displays and five modes. With the choice as it comes:
 #           every read and write of a register, for each configuration and for its changes, is the one of the same source
-#           without that patch (found by its content). With it: the metadata in the slot that was asked for and in no
-#           other, the vendor one only where HDR10+, 3D, its end and the HDMI VIC do not need it, the mode said once, the
-#           slot kept for as long as the mode and HDR are, the start and the end of HDR, the read back, and what the file
-#           hades_output tells of it (issue #98's owner reads it in the diagnostics). And the other
-#           way: each mutant of hdmi_hdr_slot.py caught by a check.
+#           without those patches (found by their content). With them: the metadata in the slot that was asked for and in no
+#           other (or in three of them at once, and in two at every moment of a change), the vendor one only where HDR10+,
+#           3D, its end and the HDMI VIC do not need it, the mode said once, the slot kept for as long as the mode and HDR
+#           are, the start and the end of HDR, the read back, and what the file hades_output tells of it (issue #98's owner
+#           reads it in the diagnostics). And the other way: each mutant of hdmi_hdr_slot.py caught by a check.
 #   dvunread  Dolby Vision tried on a display whose Dolby block is of a version above 2, on i915 and amdgpu (linux-9869),
 #           and its Standard form on one whose block says Low-Latency only (linux-9909):
 #           the EDID rule of drm_dvbridge.h on 200000 EDIDs made of known data blocks (dv_unread_test.c), with the same
@@ -145,7 +147,7 @@
 #           such a controller still takes, none of which writes. And the other way: one mutant for each check marked
 #           "raid-check:" in the header, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, steammachine, converterlayout, hdmiclock, pconid, lspconls, dphdr, dphdr10plus, hdmihdrslot, dvunread, cscmatrix, outputline, vendorend and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, intelhdmi, displaycodec, steammachine, converterlayout, pconlink, eldrefresh, hdmiclock, pconid, lspconls, dphdr, dphdr10plus, hdmihdrslot, dvunread, cscmatrix, outputline, vendorend and dcetunnel; pconpolicy,
 # pconcommon, sealrules and raidrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -240,6 +242,39 @@ stage_steammachine() {
   fi
 }
 
+stage_pconlink() {
+  local T=$RG_W/le-pconlink S=$RG_W/pconlink L=$RG_W/logs/pconlink.log tb
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item pconlink FAILED "no kernel recipe"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item pconlink FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_'{dp,ddi}.c \
+    '*/drivers/gpu/drm/i915/display/intel_display_types.h' '*/drivers/gpu/drm/display/drm_dp_helper.c' \
+    '*/include/drm/display/drm_dp.h' || { rg_item pconlink FAILED "unpack $tb"; return 1; }
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/pcon_link.py" "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] &&
+     [ "$(rg_last "$L")" = "PASS: the HDMI link of a converter around Dolby Vision on i915, 11 variants caught" ]; then
+    rg_item pconlink PASSED "$(grep -a -m1 '^Patched kernel:' "$L" | cut -d' ' -f4) checks of the HDMI link of a converter around Dolby Vision on i915, 11 variants caught"
+  else
+    rg_item pconlink FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
+  fi
+}
+
+stage_eldrefresh() {
+  local T=$RG_W/le-eldrefresh S=$RG_W/eldrefresh L=$RG_W/logs/eldrefresh.log tb
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item eldrefresh FAILED "no kernel recipe"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item eldrefresh FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_'{ddi,display}.c ||
+    { rg_item eldrefresh FAILED "unpack $tb"; return 1; }
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/eld_refresh.py" "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] &&
+     [ "$(rg_last "$L")" = "PASS: another list of a display's sound without a mode set on i915, 9 variants caught" ]; then
+    rg_item eldrefresh PASSED "$(grep -a -m1 '^Patched kernel:' "$L" | cut -d' ' -f4) checks of another list of a display's sound without a mode set on i915, 9 variants caught"
+  else
+    rg_item eldrefresh FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
+  fi
+}
+
 stage_converterlayout() {
   local T=$RG_W/le-converterlayout S=$RG_W/converterlayout L=$RG_W/logs/converterlayout.log tb
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item converterlayout FAILED "no kernel recipe"; return 1; }
@@ -250,7 +285,7 @@ stage_converterlayout() {
     { rg_item converterlayout FAILED "unpack $tb"; return 1; }
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/converter_layout.py" "$S"
   if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] &&
-     [ "$(rg_last "$L")" = "PASS: the sound of a port of Tiger Lake's display through a converter, 42 variants caught" ]; then
+     [ "$(rg_last "$L")" = "PASS: the sound of a port of Tiger Lake's display through a converter, 60 variants caught" ]; then
     rg_item converterlayout PASSED "the sound of a port of Tiger Lake's display through a converter to HDMI"
   else
     rg_item converterlayout FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
@@ -280,7 +315,7 @@ stage_intelhdmi() {
          n++
        }
        END {
-         if (n != 21 || !seen["Current driver"] || !seen["Before the fixes"] ||
+         if (n != 25 || !seen["Current driver"] || !seen["Before the fixes"] ||
              !seen["Before checking pin encoding"]) exit 1
        }' "$L"; then
     rg_item intelhdmi PASSED "Intel HDMI audio, hotplug and stream setup"
@@ -734,7 +769,7 @@ stage_hdmihdrslot() {
       echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 26 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 30 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
     rg_item hdmihdrslot.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item hdmihdrslot.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
@@ -1049,7 +1084,7 @@ stage_outputline() {
       echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$RG_W/tmp/outputline.log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 26 ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 28 ] && [ "$caught" = "$total" ]; then
     rg_item outputline.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item outputline.mutants FAILED "caught $caught of $total; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
@@ -1156,4 +1191,4 @@ stage_raidrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus intelhdmi displaycodec steammachine converterlayout hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus hdmihdrslot dvunread cscmatrix outputline vendorend joinroc dcetunnel sealrules raidrules" "$@"
+rg_main "dcnhdr10plus intelhdmi displaycodec steammachine converterlayout pconlink eldrefresh hdmiclock pconpolicy pconcommon pconid lspconls dphdr dphdr10plus hdmihdrslot dvunread cscmatrix outputline vendorend joinroc dcetunnel sealrules raidrules" "$@"

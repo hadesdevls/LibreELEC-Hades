@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""The slot of the HDR metadata over HDMI on i915 and xe (hdmi_hdr_slot, linux-9907): the functions that choose, write,
+"""The slot of the HDR metadata over HDMI on i915 and xe (hdmi_hdr_slot, linux-9907 and 9919): the functions that choose, write,
 change and read back the InfoFrames of an HDMI port, cut out of the sources of the recipe and run over simulated
 registers; see run-linux.sh.
 
 hdmi_hdr_slot.py patch <source>              what the patches of the recipe in $RG_TREE change in the files below; and in
-                                             <source>/before the same without the patch that adds the choice
+                                             <source>/before the same without the patches that add the choice
 hdmi_hdr_slot.py check <source> [<mutant>]   hdmi_hdr_slot_test.c on both: with the choice as it comes, every read and
                                              write of a register is the one of before; with it, what each slot holds, what
                                              a commit keeps, the read back, and what hades_output tells. <mutant>: one of MUTANTS made first (status
@@ -25,7 +25,7 @@ from dp_hdr10plus import DDI, H10, HDMI, HDMIH, DRMH, HERE, I915, REGS, VIDEO, f
 SLOT, VSIF = I915 + 'intel_hdmi_gmp_hdr.h', I915 + 'intel_hdmi_vsif.h'
 TOLD = I915 + 'intel_display_debugfs.c'
 FILES = (HDMI, DDI, TOLD, SLOT, VSIF, H10, REGS, VIDEO, HDMIH, DRMH)
-MADE = 'module_param(hdmi_hdr_slot, int, 0644);'
+MADE = ('module_param(hdmi_hdr_slot, int, 0644);', '\tINTEL_HDMI_DRM_DIP_REPEATED,')
 CUT = ('hsw_infoframe_enable', 'hsw_dip_data_reg', 'hsw_dip_data_size', 'hsw_write_infoframe', 'hsw_read_infoframe',
        'hsw_infoframes_enabled', '=infoframe_type_to_idx', 'intel_hdmi_infoframe_enable', 'intel_hdmi_infoframes_enabled',
        'intel_hdmi_drm_dip', 'intel_hdmi_drm_in_gmp', '?intel_hdmi_drm_took_dip', 'intel_write_infoframe',
@@ -35,7 +35,7 @@ CUT = ('hsw_infoframe_enable', 'hsw_dip_data_reg', 'hsw_dip_data_size', 'hsw_wri
        'intel_hdmi_hdr10plus_receiver', 'intel_hdmi_hdr10plus_cta_vic', '?intel_hdmi_vendor_dip_free',
        '?intel_hdmi_choose_drm_dip', 'intel_hdmi_compute_avi_infoframe', 'intel_hdmi_compute_spd_infoframe',
        'intel_hdmi_empty_vsif', 'intel_hdmi_compute_hdmi_infoframe', 'intel_hdmi_compute_drm_infoframe',
-       'intel_hdmi_vendor_dip_off', 'intel_hdmi_fastset_hdr10plus', 'intel_hdmi_drm_matches',
+       'intel_hdmi_vendor_dip_off', 'intel_hdmi_fastset_hdr10plus', '?intel_hdmi_drm_dip_matches', 'intel_hdmi_drm_matches',
        'intel_hdmi_sync_drm_infoframe', 'intel_hdmi_fastset_infoframes', 'hsw_set_infoframes')
 
 FREE = 'static bool intel_hdmi_vendor_dip_free('
@@ -50,7 +50,7 @@ MUTANTS = (
      '    intel_crtc_has_type(old, INTEL_OUTPUT_HDMI))'),
     ('kept-of-sdr', HDMI, 'old->hw.active && old->infoframes.drm.any.type == HDMI_INFOFRAME_TYPE_DRM &&', 'old->hw.active &&'),
     ('kept-of-an-output-that-was-off', HDMI, 'if (old && old->hw.active && old->infoframes.drm', 'if (old && old->infoframes.drm'),
-    ('spd-sent-as-well', HDMI, 'if (!crtc_state->has_infoframe || crtc_state->hdmi_drm_dip == INTEL_HDMI_DRM_DIP_SPD)', 'if (!crtc_state->has_infoframe)'),
+    ('spd-sent-as-well', HDMI, 'if (!crtc_state->has_infoframe ||\n\t    intel_hdmi_drm_dip_has(crtc_state->hdmi_drm_dip, HDMI_INFOFRAME_TYPE_SPD))', 'if (!crtc_state->has_infoframe)'),
     ('chosen-in-sdr', HDMI, '!crtc_state->has_infoframe || !conn_state->hdr_output_metadata)\n\t\treturn;\n\n\tif (state', '!crtc_state->has_infoframe)\n\t\treturn;\n\n\tif (state'),
     ('vendor-kept-as-well', HDMI, ' ||\n\t    crtc_state->hdmi_drm_dip == INTEL_HDMI_DRM_DIP_VENDOR) {', ') {'),
     ('no-vic-at-all', HDMI, 'const bool hdr = crtc_state->hdmi_drm_dip == INTEL_HDMI_DRM_DIP_VENDOR;', 'const bool hdr = false;'),
@@ -67,6 +67,11 @@ MUTANTS = (
     ('hole-filled', SLOT, 'memmove(&dip[0], &dip[1], 3);', ''),
     ('told-from-its-own-slot-alone', TOLD, 'intel_hdmi_infoframe_enable(intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip));', 'intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_DRM);'),
     ('an-infoframe-that-goes-out-not-told', TOLD, 'frame->any.type != type)', 'frame->any.type == type)'),
+    ('repeated-as-its-own', SLOT, 'asked == 4)\n\t\tdip = INTEL_HDMI_DRM_DIP_REPEATED', 'asked == 4)\n\t\tdip = INTEL_HDMI_DRM_DIP_DRM'),
+    ('repeated-once', SLOT, 'return type == HDMI_PACKET_TYPE_GAMUT_METADATA ? HDMI_INFOFRAME_TYPE_SPD : 0;', 'return 0;'),
+    ('repeated-found-as-one', HDMI, 'INTEL_HDMI_DRM_DIP_REPEATED : others[i];', 'others[i] : others[i];'),
+    ('repeated-with-one-lost', HDMI, 'if (!intel_hdmi_drm_dip_matches(encoder, crtc_state, type, expected))\n\t\t\treturn false;',
+     'return intel_hdmi_drm_dip_matches(encoder, crtc_state, type, expected);'),
     ('one-that-gave-its-slot-told', TOLD, ' ||\n\t    frame->any.type != type)', ')'),
 )
 

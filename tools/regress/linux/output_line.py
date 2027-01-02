@@ -24,7 +24,8 @@ import dp_hdr10plus as recipe  # noqa: E402
 LINE = 'include/drm/drm_dvbridge_output.h'
 I915 = 'drivers/gpu/drm/i915/display/intel_display_debugfs.c'
 AMD = 'drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_debugfs.c'
-FILES = (LINE, I915, AMD)
+SLOT = 'drivers/gpu/drm/i915/display/intel_hdmi_gmp_hdr.h'
+FILES = (LINE, I915, AMD, SLOT)
 MADE = 'static inline int drm_dvbridge_output_line('
 
 
@@ -68,13 +69,17 @@ MUTANTS = (
 		return drm_dvbridge_output_format_name(DRM_DVBRIDGE_OUTPUT_YCBCR422);'''),
     ('range-of-rgb-for-ycbcr', LINE, '\tif (avi[0] >> 5) {\n', '\tif (0) {\n'),
     ('p3-without-its-byte', LINE, '\tif (size < 14)\n\t\treturn "additional";\n', ''),
-    ('i915-packets-that-are-off', I915, '''	if (!(crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(type)))
+    ('i915-packets-that-are-off', I915, '''	if (!(crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(type)) ||
+	    frame->any.type != type)
 		return NULL;
 	*len''', '''	*len'''),
+    ('i915-hdr-metadata-as-the-vendor-packet', I915, ' ||\n\t    frame->any.type != type)', ')'),
     ('i915-vendor-under-hdr10plus', I915, 'if (intel_hdr10plus_active(crtc_state->infoframes.hdr10plus)) {\n\t\tdrm_dvbridge_output_packet',
      'if (0) {\n\t\tdrm_dvbridge_output_packet'),
-    ('i915-hdr-of-its-own-dip-alone', I915, '''	    (intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_DRM) |
-	     intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA)))''', '''	    intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_DRM))'''),
+    ('i915-hdr-of-its-own-dip-alone', I915, '''	const u32 slots = intel_hdmi_infoframe_enable(HDMI_PACKET_TYPE_GAMUT_METADATA) |
+			  intel_hdmi_infoframe_enable(intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip));''',
+     '''	const u32 slots = intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_DRM);'''),
+    ('i915-hdr-not-of-the-slot-chosen', I915, 'intel_hdmi_drm_dip_type(crtc_state->hdmi_drm_dip)', 'HDMI_INFOFRAME_TYPE_DRM'),
     ('i915-ycbcr-in-full-range', I915, 'format != DRM_DVBRIDGE_OUTPUT_RGB ||\n', 'false ||\n'),
     ('i915-vsc-for-psr', I915, ' &&\n\t    crtc_state->infoframes.vsc.revision >= 5)', ')'),
     ('i915-bits-of-the-pixel', I915, 'crtc_state->pipe_bpp / 3,\n\t\t\t\t format', 'crtc_state->pipe_bpp,\n\t\t\t\t format'),
@@ -99,9 +104,11 @@ MUTANTS = (
 def run(texts, tmp):
     """(checks, failed) of the test on these sources; not built: one that failed"""
     open(os.path.join(tmp, 'drm_dvbridge_output.h'), 'w', encoding='utf-8').write(texts[LINE])
-    for f, name, functions in (('i915.inc', I915, ('hades_output_infoframe', 'hades_output_show')),
+    for f, name, functions in (('i915.inc', I915, ('hades_output_infoframe', 'hades_output_eotf', 'hades_output_show')),
                                ('amd.inc', AMD, ('hades_output_packet', 'hades_output_show'))):
-        open(os.path.join(tmp, f), 'w', encoding='utf-8').write('\n'.join(recipe.func(texts[name], x) for x in functions))
+        # (i915: and which slot of HDMI has the HDR metadata, of a header of its own)
+        slot = recipe.func(texts[SLOT], 'intel_hdmi_drm_dip_type') + '\n' if name == I915 else ''
+        open(os.path.join(tmp, f), 'w', encoding='utf-8').write(slot + '\n'.join(recipe.func(texts[name], x) for x in functions))
     r = subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                         '-I', tmp, '-o', os.path.join(tmp, 't'), os.path.join(HERE, 'output_line_test.c')],
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

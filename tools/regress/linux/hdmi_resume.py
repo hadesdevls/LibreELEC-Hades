@@ -157,7 +157,8 @@ def static_metadata(tmp, folder):
     update = fn(ddi, "intel_ddi_update_pipe_hdmi")
     check(update.index("intel_hdmi_fastset_hdr10plus(") <
           update.index("intel_hdmi_fastset_infoframes("), "Set the vendor slot first")
-    source = "\n\n".join([fn(hdmi, "intel_hdmi_drm_matches"),
+    source = "\n\n".join([fn(hdmi, "intel_hdmi_drm_dip_matches"),
+                           fn(hdmi, "intel_hdmi_drm_matches"),
                            fn(hdmi, "intel_hdmi_sync_drm_infoframe"),
                            fn(hdmi, "intel_hdmi_fastset_infoframes"),
                            fn(ddi, "intel_ddi_audio_enable")])

@@ -64,33 +64,44 @@ int main(void)
 
   // the route: (LSPCON in the VBT, it is up and says it sends HDR InfoFrames, it is up and is an
   // MCDP2800, branch device, downstream port of the HDMI type, HDMI sink, the display takes Dolby
-  // Vision, i915 trains it to FRL)
-  CHECK(intel_dv_pcon_route_of(false, false, false, true, true, true, true, false) == R_BRANCH);
-  CHECK(intel_dv_pcon_route_of(false, false, false, true, false, true, true, false) == R_NONE); // a DP-to-VGA one
-  CHECK(intel_dv_pcon_route_of(false, false, false, true, true, true, true, true) == R_NONE); // i915 trains it to FRL
-  CHECK(intel_dv_pcon_route_of(false, false, false, false, false, true, true, false) == R_HIDDEN); // the cable
+  // Vision)
+  CHECK(intel_dv_pcon_route_of(false, false, false, true, true, true, true) == R_BRANCH);
+  CHECK(intel_dv_pcon_route_of(false, false, false, true, false, true, true) == R_NONE); // a DP-to-VGA one
+  CHECK(intel_dv_pcon_route_of(false, false, false, false, false, true, true) == R_HIDDEN); // the cable
   // a DisplayPort display whose one EDID, with the HDMI block, serves its HDMI inputs too: no
   // converter for it without Dolby Vision
-  CHECK(intel_dv_pcon_route_of(false, false, false, false, false, true, false, false) == R_NONE);
+  CHECK(intel_dv_pcon_route_of(false, false, false, false, false, true, false) == R_NONE);
   // the Dolby block is no condition of a converter that declares itself, nor of the LSPCON
-  CHECK(intel_dv_pcon_route_of(false, false, false, true, true, true, false, false) == R_BRANCH);
-  CHECK(intel_dv_pcon_route_of(true, true, false, true, true, true, false, false) == R_LSPCON);
-  CHECK(intel_dv_pcon_route_of(false, false, false, false, false, false, true, false) == R_NONE); // a DP display
-  CHECK(intel_dv_pcon_route_of(false, false, false, true, true, false, true, false) == R_NONE); // a DVI sink
-  CHECK(intel_dv_pcon_route_of(true, true, false, true, true, true, true, false) == R_LSPCON);
-  CHECK(intel_dv_pcon_route_of(true, true, false, false, false, true, true, false) == R_LSPCON);
-  CHECK(intel_dv_pcon_route_of(true, false, false, true, true, true, true, false) == R_NONE); // no HDR from it
-  CHECK(intel_dv_pcon_route_of(true, true, false, true, true, false, true, false) == R_NONE); // no HDMI sink
+  CHECK(intel_dv_pcon_route_of(false, false, false, true, true, true, false) == R_BRANCH);
+  CHECK(intel_dv_pcon_route_of(true, true, false, true, true, true, false) == R_LSPCON);
+  CHECK(intel_dv_pcon_route_of(false, false, false, false, false, false, true) == R_NONE); // a DP display
+  CHECK(intel_dv_pcon_route_of(false, false, false, true, true, false, true) == R_NONE); // a DVI sink
+  CHECK(intel_dv_pcon_route_of(true, true, false, true, true, true, true) == R_LSPCON);
+  CHECK(intel_dv_pcon_route_of(true, true, false, false, false, true, true) == R_LSPCON);
+  CHECK(intel_dv_pcon_route_of(true, false, false, true, true, true, true) == R_NONE); // no HDR from it
+  CHECK(intel_dv_pcon_route_of(true, true, false, true, true, false, true) == R_NONE); // no HDMI sink
 
-  // the lists: (route, the VBT says HDMI, the board listed, the converter listed)
-  CHECK(intel_dv_pcon_listed(R_BRANCH, true, true, false));
-  CHECK(!intel_dv_pcon_listed(R_BRANCH, false, true, false)); // the board's list: its HDMI port only
-  CHECK(intel_dv_pcon_listed(R_BRANCH, false, false, true));
-  CHECK(!intel_dv_pcon_listed(R_BRANCH, true, false, false));
-  CHECK(!intel_dv_pcon_listed(R_HIDDEN, true, true, true)); // no list names it
-  CHECK(!intel_dv_pcon_listed(R_NONE, true, true, true));
-  CHECK(intel_dv_pcon_listed(R_LSPCON, false, false, true)); // by its identity and firmware
-  CHECK(!intel_dv_pcon_listed(R_LSPCON, true, true, false)); // not by the board's list
+  // the lists: (route, the VBT says HDMI, the board listed, the converter listed, i915 trains it to FRL)
+  CHECK(intel_dv_pcon_listed(R_BRANCH, true, true, false, false));
+  CHECK(!intel_dv_pcon_listed(R_BRANCH, false, true, false, false)); // the board's list: its HDMI port only
+  CHECK(intel_dv_pcon_listed(R_BRANCH, false, false, true, false));
+  CHECK(!intel_dv_pcon_listed(R_BRANCH, true, false, false, false));
+  CHECK(!intel_dv_pcon_listed(R_HIDDEN, true, true, true, false)); // no list names it
+  CHECK(!intel_dv_pcon_listed(R_NONE, true, true, true, false));
+  CHECK(intel_dv_pcon_listed(R_LSPCON, false, false, true, false)); // by its identity and firmware
+  CHECK(!intel_dv_pcon_listed(R_LSPCON, true, true, false, false)); // not by the board's list
+  // one that i915 trains to FRL: nobody has seen it switch to TMDS and back, whatever the lists say
+  CHECK(!intel_dv_pcon_listed(R_BRANCH, true, true, true, true));
+  CHECK(intel_dv_pcon_verdict(-1, R_BRANCH, intel_dv_pcon_listed(R_BRANCH, true, true, true, true)) ==
+        INTEL_DV_PCON_UNLISTED);
+  // who trains it: (display version, FRL of the converter, its link from the source, HDMI 2.1 display)
+  CHECK(!intel_dv_pcon_trains_frl(9, 40, true, true)); // issue 57: a 9th generation Core i3
+  CHECK(!intel_dv_pcon_trains_frl(11, 40, true, true));
+  CHECK(intel_dv_pcon_trains_frl(12, 40, true, true));
+  CHECK(intel_dv_pcon_trains_frl(20, 24, true, true));
+  CHECK(!intel_dv_pcon_trains_frl(12, 0, true, true)); // an HDMI 2.0 converter
+  CHECK(!intel_dv_pcon_trains_frl(12, 40, false, true)); // one that chooses its link by itself
+  CHECK(!intel_dv_pcon_trains_frl(12, 40, true, false)); // an HDMI 2.0 display
 
   // the verdict: (dv_pcon, route, listed)
   CHECK(intel_dv_pcon_verdict(-1, R_NONE, true) == INTEL_DV_PCON_NONE);
@@ -105,14 +116,14 @@ int main(void)
   CHECK(intel_dv_pcon_verdict(-1, R_LSPCON, false) == INTEL_DV_PCON_UNLISTED);
   CHECK(intel_dv_pcon_verdict(-1, R_LSPCON, true) == INTEL_DV_PCON_LISTED);
   // ... as the driver asks them, from what the detect read
-  CHECK(intel_dv_pcon_verdict(-1, R_HIDDEN, intel_dv_pcon_listed(R_HIDDEN, true, true, true)) ==
+  CHECK(intel_dv_pcon_verdict(-1, R_HIDDEN, intel_dv_pcon_listed(R_HIDDEN, true, true, true, false)) ==
         INTEL_DV_PCON_UNLISTED);
-  CHECK(intel_dv_pcon_verdict(-1, intel_dv_pcon_route_of(true, true, false, true, true, true, true, false),
-                              intel_dv_pcon_listed(R_LSPCON, true, true, false)) ==
+  CHECK(intel_dv_pcon_verdict(-1, intel_dv_pcon_route_of(true, true, false, true, true, true, true),
+                              intel_dv_pcon_listed(R_LSPCON, true, true, false, false)) ==
         INTEL_DV_PCON_UNLISTED); // the reporter's NUC8, through its LSPCON
-  CHECK(intel_dv_pcon_verdict(-1, intel_dv_pcon_route_of(false, false, false, false, false, true, true, false),
+  CHECK(intel_dv_pcon_verdict(-1, intel_dv_pcon_route_of(false, false, false, false, false, true, true),
                               false) == INTEL_DV_PCON_UNLISTED); // ... and through the cable
-  CHECK(intel_dv_pcon_verdict(-1, intel_dv_pcon_route_of(true, false, false, true, true, true, true, false),
+  CHECK(intel_dv_pcon_verdict(-1, intel_dv_pcon_route_of(true, false, false, true, true, true, true),
                               false) == INTEL_DV_PCON_NONE); // an LSPCON without HDR
 
   // what user space is offered of a verdict, and the signalling
@@ -155,14 +166,14 @@ int main(void)
   CHECK(!intel_dv_lspcon_is_mcdp2800(NULL, mc2800_id));
   // its route is the level-shifter mode, whatever it says of HDR InfoFrames and never its PCON
   // mode; an HDMI sink only; not where the VBT names no LSPCON (a plugged converter of the chip)
-  CHECK(intel_dv_pcon_route_of(true, true, true, true, true, true, true, false) == R_LS);
-  CHECK(intel_dv_pcon_route_of(true, false, true, true, true, true, true, false) == R_LS);
-  CHECK(intel_dv_pcon_route_of(true, true, true, false, false, true, false, false) == R_LS);
-  CHECK(intel_dv_pcon_route_of(true, true, true, true, true, false, true, false) == R_NONE);
-  CHECK(intel_dv_pcon_route_of(false, false, true, true, true, true, true, false) == R_BRANCH);
+  CHECK(intel_dv_pcon_route_of(true, true, true, true, true, true, true) == R_LS);
+  CHECK(intel_dv_pcon_route_of(true, false, true, true, true, true, true) == R_LS);
+  CHECK(intel_dv_pcon_route_of(true, true, true, false, false, true, false) == R_LS);
+  CHECK(intel_dv_pcon_route_of(true, true, true, true, true, false, true) == R_NONE);
+  CHECK(intel_dv_pcon_route_of(false, false, true, true, true, true, true) == R_BRANCH);
   // the lists and the verdict, as for the PCON route: unlisted, so only where user space asks
-  CHECK(intel_dv_pcon_listed(R_LS, false, false, true));
-  CHECK(!intel_dv_pcon_listed(R_LS, true, true, false));
+  CHECK(intel_dv_pcon_listed(R_LS, false, false, true, false));
+  CHECK(!intel_dv_pcon_listed(R_LS, true, true, false, false));
   CHECK(intel_dv_pcon_verdict(-1, R_LS, false) == INTEL_DV_PCON_UNLISTED);
   CHECK(intel_dv_pcon_verdict(0, R_LS, false) == INTEL_DV_PCON_NONE);
   CHECK(intel_dv_pcon_verdict(1, R_LS, false) == INTEL_DV_PCON_FORCED);
@@ -170,8 +181,8 @@ int main(void)
   CHECK(intel_dv_pcon_verdict(-1,
                               intel_dv_pcon_route_of(true, true,
                                                      intel_dv_lspcon_is_mcdp2800(mc2800_oui, mc2800_id),
-                                                     true, true, true, true, false),
-                              intel_dv_pcon_listed(R_LS, true, true, false)) ==
+                                                     true, true, true, true),
+                              intel_dv_pcon_listed(R_LS, true, true, false, false)) ==
         INTEL_DV_PCON_UNLISTED);
 
   // the switch to the level-shifter mode, read back: (mode register, HPD, EDID read, the same EDID)
@@ -262,15 +273,14 @@ int main(void)
   CHECK(strstr(intel_dv_pcon_where(R_BRANCH, true), "on the board") != NULL);
   CHECK(strstr(intel_dv_pcon_where(R_BRANCH, false), "plugged into the port") != NULL);
 
-  // A TV's FRL capability does not distinguish an unread LSPCON from source-controlled training.
-  CHECK(intel_dv_pcon_skip_reason(0, 1, 1, 1, 1, 1, 1) == INTEL_DV_SKIP_DISABLED);
-  CHECK(intel_dv_pcon_skip_reason(1, 0, 1, 1, 1, 1, 1) == INTEL_DV_SKIP_SINK);
-  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 0, 1, 1, 1) == INTEL_DV_SKIP_INACTIVE);
-  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 1, 1, 1, 1) == INTEL_DV_SKIP_AUX);
-  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 1, 0, 1, 1) == INTEL_DV_SKIP_HDR);
-  CHECK(intel_dv_pcon_skip_reason(1, 1, 0, 0, 0, 0, 1) == INTEL_DV_SKIP_PORT);
-  CHECK(intel_dv_pcon_skip_reason(1, 1, 0, 0, 0, 1, 1) == INTEL_DV_SKIP_FRL);
-  CHECK(intel_dv_pcon_skip_reason(1, 1, 0, 0, 0, 1, 0) == INTEL_DV_SKIP_NONE);
+  // why there is no route
+  CHECK(intel_dv_pcon_skip_reason(0, 1, 1, 1, 1, 1) == INTEL_DV_SKIP_DISABLED);
+  CHECK(intel_dv_pcon_skip_reason(1, 0, 1, 1, 1, 1) == INTEL_DV_SKIP_SINK);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 0, 1, 1) == INTEL_DV_SKIP_INACTIVE);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 1, 1, 1) == INTEL_DV_SKIP_AUX);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 1, 1, 0, 1) == INTEL_DV_SKIP_HDR);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 0, 0, 0, 0) == INTEL_DV_SKIP_PORT);
+  CHECK(intel_dv_pcon_skip_reason(1, 1, 0, 0, 0, 1) == INTEL_DV_SKIP_NONE);
 
   printf("pcon policy: %d checks, %d failed\n", checks, failed);
   return failed ? 1 : 0;

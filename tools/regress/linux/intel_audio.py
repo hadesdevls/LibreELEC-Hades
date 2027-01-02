@@ -99,8 +99,8 @@ def driver(files):
                           hdmi_pcm_close"""),
         functions(intel, "intel_dev_selected") if "static bool intel_dev_selected(" in intel else "",
         functions(intel, "intel_pin_hbr_setup") if "static int intel_pin_hbr_setup(" in intel else "",
-        *(functions(intel, name) for name in ("intel_pin_checked", "tgl_codec", "tgl_layout_changes",
-                                              "tgl_hold_output", "tgl_pin_hbr_setup", "tgl_let_go")
+        *(functions(intel, name) for name in ("intel_pin_checked", "tgl_codec", "tgl_kin",
+                                              "tgl_layout_changes", "tgl_hold_output", "tgl_pin_hbr_setup", "tgl_let_go")
           if re.search(rf"^static \w+ {name}\(", intel, re.M)),
         functions(intel, f"{restore} i915_pin_cvt_fixup i915_hsw_prepare i915_hsw_setup_stream "
                          "intel_hsw_common_init"),
@@ -110,7 +110,12 @@ def driver(files):
 def run(work, name, code, expected=()):
     pcm = one(r"^struct hdmi_pcm \{.*?^\};", code)
     field = "(p)->prepare_failed" if "bool prepare_failed;" in pcm else "false"
-    (work / "pcm.inc").write_text(f"{pcm}\n#define pcm_failed(p) {field}\n")
+    beyond = "unsigned int rate_beyond_eld;" in pcm
+    (work / "pcm.inc").write_text(f"{pcm}\n#define pcm_failed(p) {field}\n" + (
+        "#define RATE_BEYOND 1\n#define set_rate_beyond(p, hz) ((p)->rate_beyond_eld = (hz))\n"
+        "#define rates_beyond hdmi_eld_rates_beyond\n" if beyond else
+        "#define RATE_BEYOND 0\n#define set_rate_beyond(p, hz) ((void)(p), (void)(hz))\n"
+        "#define rates_beyond(rates, hz, cvt) (0U)\n"))
     (work / "driver.inc").write_text(code.replace(pcm, ""))
     exe = work / "intel-audio-test"
     subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -151,6 +156,14 @@ def main():
         checks = run(work, "Current driver", code)
         require(checks == before == intermediate and checks >= 17595, "Incomplete comparison")
         for why, old, new, expected in [
+            ("Forget the rate beyond the ELD", "return eld_rates | (rate & cvt_rates);", "return eld_rates | (rate & 0);",
+             ["rate-beyond", "rate-known"]),
+            ("Offer a rate that the converter has not", "return eld_rates | (rate & cvt_rates);",
+             "return eld_rates | rate;", ["rate-of-the-converter"]),
+            ("Take the rate beyond for all of them", "return eld_rates | (rate & cvt_rates);", "return rate | cvt_rates;",
+             ["rate-beyond", "rate-of-the-converter"]),
+            ("Mistake a rate for another", "rate = SNDRV_PCM_RATE_176400;\n\t\tbreak;\n\tcase 192000:",
+             "rate = SNDRV_PCM_RATE_192000;\n\t\tbreak;\n\tcase 192000:", ["rate-beyond", "rate-of-the-converter"]),
             ("Select EPT on DG1", "codec->core.vendor_id == 0x80862812 ||",
              "codec->core.vendor_id == 0x80862814 || codec->core.vendor_id == 0x80862812 ||",
              ["other-ept"]),
