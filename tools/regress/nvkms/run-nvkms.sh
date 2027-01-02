@@ -54,6 +54,9 @@
 #           nvidia-legacy-open. And the other way: 15 variants of the code, each caught by a check.
 #   probewait nvidia.ko waits for the probes of its own GPUs, not of every driver of the system (probe_wait_src.py: nv-pci.c
 #           and nv.c). Each rule the other way, the source as NVIDIA has it among them, caught.
+#   audioeld  another list of a display's sound given to RM without a mode set (audio_eld.py, audio_eld_test.c):
+#           nvHdmiDpUpdateAudioEld() of the tree, on a head whose display gives another EDID. Each mutant of
+#           audio_eld.py must fail. In the open modules and in nvidia-legacy-open.
 #   vendorend the end of Dolby Vision and of 3D said to the display (vendor_end.py, vendor_end_test.c): the InfoFrames that
 #           nvkms-hdmi.c of the tree, whole, puts in the slots of the head as it goes from one signal to another (Dolby
 #           Vision, half 3D and frame packing to SDR, HDR10, HDR10+, a 4K mode with an HDMI_VIC, ALLM and back), read by a
@@ -76,7 +79,7 @@
 #           other way: 69 variants of the code, each caught by a check. In the open modules alone.
 # usage: run-nvkms.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (nvidia-open-kernel-modules/nvidia-open-kernel-modules-<version>.tar.gz, and for contenttype,
-# underscan, cscmatrix, outputlink and vendorend nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter;
+# underscan, cscmatrix, outputlink, audioeld and vendorend nvidia-legacy-open/nvidia-legacy-open-<version>.tar.gz; colorformat only the latter;
 # vadriver only nvidia-vaapi-driver/nvidia-vaapi-driver-<version>.tar.gz), and for stereocta REGRESS_INPUTS, and for vadriver
 # REGRESS_LE_BUILD (the headers of VA-API, NVDEC, EGL and libdrm). Writes only under
 # $REGRESS_WORK/nvkms.
@@ -807,6 +810,11 @@ stage_vendorend() {
   py_one packages/graphics/nvidia-legacy-open nvidia-legacy-open vendorend.legacy vendor_end.py "vendor end" 13
 }
 
+stage_audioeld() {
+  py_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules audioeld audio_eld.py "audio eld" 8
+  py_one packages/graphics/nvidia-legacy-open nvidia-legacy-open audioeld.legacy audio_eld.py "audio eld" 8
+}
+
 # (3.0) the wait for the probes, in the open modules alone (driver 580 has none)
 stage_probewait() {
   local L T n names total=0 caught=0 missed=
@@ -887,4 +895,4 @@ stage_dpconverter() {
   py_one packages/graphics/nvidia-open-kernel-modules nvidia-open-kernel-modules dpconverter dp_converter.py "dp converter" 69
 }
 
-rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix outputlink probewait vendorend vadriver dpconverter" "$@"
+rg_main "vrrrm frlkeep contenttype stereocta colorformat underscan mode48hz cscmatrix outputlink probewait vendorend audioeld vadriver dpconverter" "$@"

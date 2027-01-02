@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:56:43 +0000
+Subject: [PATCH] nvkms: another list of the display's sound, without a mode
+ set
+
+What the display says of its sound (the ELD) goes to RM, and with it to the
+audio driver, in a mode set alone. A receiver can give another list with a
+hotplug and the same modes: one that goes from the sound of the TV, stereo
+without 88.2 and 176.4 kHz, to its own, eight channels at every rate, or
+back (issue 84, on Intel graphics). nvidia-drm offers the new EDID, no
+client has a reason for a mode set, and the audio driver keeps the old list
+until the next video with another refresh rate.
+
+So where NVKMS reads another EDID of a display that a head drives, the audio
+state of the head is made again from it, by the function that a mode set
+uses. If its ELD is another one, RM is told as in a mode set: first that
+there is none, then the new one. The sound and the picture that the head
+sends are not touched. An EDID without formats waits for the next mode set,
+as before, for the display may be waking up, and so does a display behind a
+DisplayPort hub.
+
+The kernel log says it. Not tried on hardware.
+---
+ src/nvidia-modeset/include/nvkms-hdmi.h |  2 +
+ src/nvidia-modeset/src/nvkms-dpy.c      |  3 ++
+ src/nvidia-modeset/src/nvkms-hdmi.c     | 65 +++++++++++++++++++++++++
+ 3 files changed, 70 insertions(+)
+
+diff --git a/src/nvidia-modeset/include/nvkms-hdmi.h b/src/nvidia-modeset/include/nvkms-hdmi.h
+index aee3470..48cd52e 100644
+--- a/src/nvidia-modeset/include/nvkms-hdmi.h
++++ b/src/nvidia-modeset/include/nvkms-hdmi.h
+@@ -83,6 +83,8 @@ void nvHdmiDpEnableDisableAudio(const NVDispEvoRec *pDispEvo,
+ 
+ void nvRemoveUnusedHdmiDpAudioDevice(const NVDispEvoRec *pDispEvo);
+ 
++void nvHdmiDpUpdateAudioEld(NVDpyEvoRec *pDpyEvo);
++
+ void nvHdmiSetVRR(const NVDispEvoPtr pDispEvo,
+                   NvU32 head,
+                   NvBool enable,
+diff --git a/src/nvidia-modeset/src/nvkms-dpy.c b/src/nvidia-modeset/src/nvkms-dpy.c
+index 8a8ba43..9c84b5c 100644
+--- a/src/nvidia-modeset/src/nvkms-dpy.c
++++ b/src/nvidia-modeset/src/nvkms-dpy.c
+@@ -777,6 +777,9 @@ static void ReadAndApplyEdidEvo(
+          */
+         ApplyNewEdid(pDpyEvo, &edid, pParsedEdid, TRUE /* bSendHdmiCapsToRm */,
+                      &infoString);
++
++        /* Hades: ... and what it says of its sound, where a head drives it */
++        nvHdmiDpUpdateAudioEld(pDpyEvo);
+     } else {
+         nvFree(edid.buffer);
+ 
+diff --git a/src/nvidia-modeset/src/nvkms-hdmi.c b/src/nvidia-modeset/src/nvkms-hdmi.c
+index 0da26e7..23c8975 100644
+--- a/src/nvidia-modeset/src/nvkms-hdmi.c
++++ b/src/nvidia-modeset/src/nvkms-hdmi.c
+@@ -3013,6 +3013,71 @@ void nvRemoveUnusedHdmiDpAudioDevice(const NVDispEvoRec *pDispEvo)
+     }
+ }
+ 
++/*
++ * Hades: the EDID of a display that is being driven changed. RM, and with it the audio driver, has
++ * what the display says of its sound (the ELD) from the mode set. A receiver can give another list
++ * with a hotplug alone, with the same modes, and no mode set follows. So where the list of the head
++ * is another one now, it is given to RM as a mode set gives it: first none, then the new one. The
++ * picture and the sound that the head sends are left as they are.
++ *
++ * An EDID without sound waits for the next mode set, as before: the display may be waking up. So
++ * does a display behind a DP MST hub, where one connector has several.
++ */
++void nvHdmiDpUpdateAudioEld(NVDpyEvoRec *pDpyEvo)
++{
++    NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
++    NvU32 head;
++
++    if (!pDpyEvo->parsedEdid.valid || nvDpyEvoIsDPMST(pDpyEvo)) {
++        return;
++    }
++
++    for (head = 0; head < pDispEvo->pDevEvo->numHeads; head++) {
++        NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
++        NVDispHeadAudioStateEvoRec audio;
++        NvU32 deviceEntry;
++
++        if (pHeadState->pConnectorEvo != pDpyEvo->pConnectorEvo ||
++            !pHeadState->audio.supported || !pHeadState->audio.enabled) {
++            continue;
++        }
++
++        nvHdmiDpConstructHeadAudioState(pHeadState->activeRmId, pDpyEvo, &audio);
++
++        /* (the ELD's byte 5: how many formats it has) */
++        if (!audio.enabled || (audio.eld.buffer[5] >> 4) == 0 ||
++            audio.isAudioOverHdmi != pHeadState->audio.isAudioOverHdmi ||
++            (audio.maxFreqSupported == pHeadState->audio.maxFreqSupported &&
++             audio.eld.size == pHeadState->audio.eld.size &&
++             nvkms_memcmp(audio.eld.buffer, pHeadState->audio.eld.buffer,
++                          sizeof(audio.eld.buffer)) == 0)) {
++            continue;
++        }
++
++        pHeadState->audio = audio;
++        deviceEntry = GetAudioDeviceEntry(pDispEvo, head);
++
++        RmSetELDAudioCaps(pDispEvo,
++                          pHeadState->pConnectorEvo,
++                          pHeadState->activeRmId,
++                          deviceEntry,
++                          0 /* maxFreqSupported */,
++                          NULL /* pEld */,
++                          NV_ELD_PRE_MODESET);
++        RmSetELDAudioCaps(pDispEvo,
++                          pHeadState->pConnectorEvo,
++                          pHeadState->activeRmId,
++                          deviceEntry,
++                          pHeadState->audio.maxFreqSupported,
++                          &pHeadState->audio.eld,
++                          NV_ELD_POST_MODESET);
++
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "Hades: head %d: %s gives another list of its sound: the audio driver has it now",
++                     head, pDpyEvo->name);
++    }
++}
++
+ /*
+  * Find the name of the given audio format, as described in the
+  * CEA-861 specification's description of byte 1 in the Audio

@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:56:43 +0000
+Subject: [PATCH] drm/i915/ddi: another list of the display's sound, without a
+ mode set
+
+What the display says of its sound (the ELD) goes to the audio driver with a
+mode set. A receiver can give another list with a hotplug alone: in issue 84
+a Marantz gives the PC either the sound of the TV, stereo without 88.2 and
+176.4 kHz, or its own, eight channels at every rate, and goes from one to
+the other. Where a link of DisplayPort is still trained, or one of HDMI
+needs no scrambling, nothing makes a mode set after the hotplug, so the
+audio driver kept the old list, and with it every limit that ALSA puts on
+the output, until the next video with another refresh rate.
+
+So after a hotplug the ELD that the output would have now is compared with
+the one that it has. If it is another, the output is computed again with
+mode_changed in a commit that may not make a mode set: a fastset, in which
+i915 already turns the sound off and on for another ELD. The audio driver
+gets it, and tells it to user space. If anything else of the output would
+change, the commit is refused and the list waits for the next mode set, as
+before. An ELD without formats waits too: the display may be waking up.
+
+It reads and compares after each hotplug of a connected display with sound,
+and does nothing else with the same list. The kernel log says it when the
+list changed.
+
+Not tried on hardware.
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c | 85 ++++++++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index 0f979f4..9001d41 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -31,12 +31,14 @@
+ 
+ #include <drm/display/drm_dp_helper.h>
+ #include <drm/display/drm_scdc_helper.h>
++#include <drm/drm_eld.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_privacy_screen_consumer.h>
+ #include <drm/intel/step.h>
+ 
+ #include "icl_dsi.h"
+ #include "intel_alpm.h"
++#include "intel_atomic.h"
+ #include "intel_audio.h"
+ #include "intel_audio_regs.h"
+ #include "intel_backlight.h"
+@@ -5426,6 +5428,85 @@ static void intel_ddi_link_check(struct intel_encoder *encoder)
+ 	intel_dp_link_check(encoder);
+ }
+ 
++/*
++ * Hades: the audio driver has what the display says of its sound (the ELD) from the last mode set.
++ * A receiver can give another list with a hotplug alone: one that goes from the formats of the TV
++ * to its own, or back. Where its link stays as it was no mode set follows, and the sound went on
++ * with the old list until the next one.
++ *
++ * So the output is computed again, and only the sound changes: the state is refused where
++ * anything else would need a mode set (allow_modeset), and the picture is never let go. An ELD
++ * that says no sound waits for the next mode set, as before: the display may be waking up.
++ */
++static int intel_ddi_refresh_eld(struct intel_encoder *encoder,
++				 struct intel_connector *connector,
++				 struct drm_modeset_acquire_ctx *ctx)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_crtc_state *crtc_state, *now;
++	struct drm_atomic_commit *state;
++	struct intel_crtc *crtc;
++	bool other;
++	int ret;
++
++	if (connector->base.status != connector_status_connected || connector->hpd_held)
++		return 0;
++
++	ret = drm_modeset_lock(&display->drm->mode_config.connection_mutex, ctx);
++	if (ret)
++		return ret;
++
++	crtc = to_intel_crtc(connector->base.state->crtc);
++	if (!crtc)
++		return 0;
++
++	ret = drm_modeset_lock(&crtc->base.mutex, ctx);
++	if (ret)
++		return ret;
++
++	crtc_state = to_intel_crtc_state(crtc->base.state);
++	if (!crtc_state->hw.active || !crtc_state->has_audio)
++		return 0;
++
++	now = kmemdup(crtc_state, sizeof(*crtc_state), GFP_KERNEL);
++	if (!now)
++		return 0;
++	other = intel_audio_compute_config(encoder, now, connector->base.state) &&
++		drm_eld_sad_count(now->eld) &&
++		memcmp(now->eld, crtc_state->eld, sizeof(now->eld));
++	kfree(now);
++	if (!other)
++		return 0;
++
++	state = drm_atomic_commit_alloc(display->drm);
++	if (!state)
++		return 0;
++	state->acquire_ctx = ctx;
++	state->allow_modeset = false;
++	to_intel_atomic_state(state)->internal = true;
++
++	crtc_state = intel_atomic_get_crtc_state(state, crtc);
++	if (IS_ERR(crtc_state)) {
++		ret = PTR_ERR(crtc_state);
++	} else {
++		crtc_state->uapi.mode_changed = true;
++		ret = drm_atomic_commit(state);
++	}
++	drm_atomic_commit_put(state);
++	if (ret == -EDEADLK)
++		return ret;
++
++	if (ret)
++		drm_info(display->drm,
++			 "[CONNECTOR:%d:%s] Hades: the display gives another list of its sound, which waits for the next mode set (%d)\n",
++			 connector->base.base.id, connector->base.name, ret);
++	else
++		drm_info(display->drm,
++			 "[CONNECTOR:%d:%s] Hades: the display gives another list of its sound: the audio driver has it now\n",
++			 connector->base.base.id, connector->base.name);
++	return 0;
++}
++
+ static enum intel_hotplug_state
+ intel_ddi_hotplug(struct intel_encoder *encoder,
+ 		  struct intel_connector *connector)
+@@ -5468,6 +5549,10 @@ intel_ddi_hotplug(struct intel_encoder *encoder,
+ 		} else {
+ 			intel_dp_check_link_state(intel_dp);
+ 		}
++
++		/* Hades: ... and its sound, where its link had no mode set for it */
++		intel_modeset_lock_ctx_retry(&ctx, NULL, 0, ret)
++			ret = intel_ddi_refresh_eld(encoder, connector, &ctx);
+ 	}
+ 
+ 	/*
