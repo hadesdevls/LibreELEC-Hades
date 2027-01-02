@@ -1,0 +1,227 @@
+From 1080634658b22f3886447674ed2658f620fe31db Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:22:51 +0000
+Subject: [PATCH] udev: take a wireless Xbox 360 pad at once, with its
+ first press
+
+The scan hid "Xbox 360 Wireless Receiver" and "Xbox 360 Wireless
+Receiver (XBOX)" until they sent an event, because the kernel used to
+make an input device for each of the four places of the receiver, with or
+without a pad. That event only made the pad known: what was pressed first
+never reached Kodi, and Kodi had to go on asking for the events of a pad
+that it did not know of.
+
+The kernel makes the device now when a pad says that it is there, and
+takes it away when the pad goes (xpad_presence_work() in
+drivers/input/joystick/xpad.c). A device with that name is a pad that is
+on, as those of a receiver with another name already were, so nothing is
+hidden.
+---
+ CMakeLists.txt              |  1 -
+ src/api/Joystick.cpp        | 22 ----------------------
+ src/api/Joystick.h          |  8 --------
+ src/api/JoystickManager.cpp |  9 ---------
+ src/api/JoystickUtils.cpp   | 31 -------------------------------
+ src/api/JoystickUtils.h     | 24 ------------------------
+ 6 files changed, 95 deletions(-)
+ delete mode 100644 src/api/JoystickUtils.cpp
+ delete mode 100644 src/api/JoystickUtils.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e343328..501ce4a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -31,7 +31,6 @@ set(JOYSTICK_SOURCES src/addon.cpp
+                      src/api/JoystickInterfaceCallback.cpp
+                      src/api/JoystickManager.cpp
+                      src/api/JoystickTranslator.cpp
+-                     src/api/JoystickUtils.cpp
+                      src/api/PeripheralScanner.cpp
+                      src/buttonmapper/ButtonMapper.cpp
+                      src/buttonmapper/ButtonMapTranslator.cpp
+diff --git a/src/api/Joystick.cpp b/src/api/Joystick.cpp
+index 3f1aa96..76b15ff 100644
+--- a/src/api/Joystick.cpp
++++ b/src/api/Joystick.cpp
+@@ -7,9 +7,7 @@
+  */
+ 
+ #include "Joystick.h"
+-#include "JoystickManager.h"
+ #include "JoystickTranslator.h"
+-#include "JoystickUtils.h"
+ #include "log/Log.h"
+ #include "settings/Settings.h"
+ #include "utils/CommonMacros.h"
+@@ -111,20 +109,6 @@ bool CJoystick::SendEvent(const kodi::addon::PeripheralEvent& event)
+   return bHandled;
+ }
+ 
+-void CJoystick::Activate()
+-{
+-  if (!IsActive())
+-  {
+-    m_isActive = true;
+-
+-    if (CJoystickUtils::IsGhostJoystick(*this))
+-    {
+-      CJoystickManager::Get().SetChanged(true);
+-      CJoystickManager::Get().TriggerScan();
+-    }
+-  }
+-}
+-
+ void CJoystick::GetButtonEvents(std::vector<kodi::addon::PeripheralEvent>& events)
+ {
+   const std::vector<JOYSTICK_STATE_BUTTON>& buttons = m_stateBuffer.buttons;
+@@ -166,24 +150,18 @@ void CJoystick::GetAxisEvents(std::vector<kodi::addon::PeripheralEvent>& events)
+ 
+ void CJoystick::SetButtonValue(unsigned int buttonIndex, JOYSTICK_STATE_BUTTON buttonValue)
+ {
+-  Activate();
+-
+   if (buttonIndex < m_stateBuffer.buttons.size())
+     m_stateBuffer.buttons[buttonIndex] = buttonValue;
+ }
+ 
+ void CJoystick::SetHatValue(unsigned int hatIndex, JOYSTICK_STATE_HAT hatValue)
+ {
+-  Activate();
+-
+   if (hatIndex < m_stateBuffer.hats.size())
+     m_stateBuffer.hats[hatIndex] = hatValue;
+ }
+ 
+ void CJoystick::SetAxisValue(unsigned int axisIndex, JOYSTICK_STATE_AXIS axisValue)
+ {
+-  Activate();
+-
+   axisValue = CONSTRAIN(-1.0f, axisValue, 1.0f);
+ 
+   if (axisIndex < m_stateBuffer.axes.size())
+diff --git a/src/api/Joystick.h b/src/api/Joystick.h
+index fd8a2c8..aa129fd 100644
+--- a/src/api/Joystick.h
++++ b/src/api/Joystick.h
+@@ -34,11 +34,6 @@ namespace JOYSTICK
+      */
+     void SetName(const std::string& strName);
+ 
+-    /*!
+-     * Check if this joystick has received any input
+-     */
+-    bool IsActive(void) const { return m_isActive; }
+-
+     /*!
+      * Initialize the joystick object. Joystick will be initialized before the
+      * first call to GetEvents().
+@@ -94,8 +89,6 @@ namespace JOYSTICK
+     void SetAxisValue(unsigned int axisIndex, long value, long maxAxisAmount);
+ 
+   private:
+-    void Activate();
+-
+     void GetButtonEvents(std::vector<kodi::addon::PeripheralEvent>& events);
+     void GetHatEvents(std::vector<kodi::addon::PeripheralEvent>& events);
+     void GetAxisEvents(std::vector<kodi::addon::PeripheralEvent>& events);
+@@ -115,6 +108,5 @@ namespace JOYSTICK
+ 
+     JoystickState                     m_state;
+     JoystickState                     m_stateBuffer;
+-    bool m_isActive = false;
+   };
+ }
+diff --git a/src/api/JoystickManager.cpp b/src/api/JoystickManager.cpp
+index 2820037..2e34b01 100644
+--- a/src/api/JoystickManager.cpp
++++ b/src/api/JoystickManager.cpp
+@@ -10,7 +10,6 @@
+ #include "IJoystickInterface.h"
+ #include "Joystick.h"
+ #include "JoystickTranslator.h"
+-#include "JoystickUtils.h"
+ 
+ #if defined(HAVE_DIRECT_INPUT)
+   #include "directinput/JoystickInterfaceDirectInput.h"
+@@ -327,14 +326,6 @@ bool CJoystickManager::PerformJoystickScan(JoystickVector& joysticks)
+ 
+   joysticks = m_joysticks;
+ 
+-  // Work around bug on linux: Don't return disconnected Xbox 360 controllers
+-  joysticks.erase(std::remove_if(joysticks.begin(), joysticks.end(),
+-    [](const JoystickPtr& joystick)
+-    {
+-      return CJoystickUtils::IsGhostJoystick(*joystick) &&
+-             !joystick->IsActive();
+-    }), joysticks.end());
+-
+   return true;
+ }
+ 
+diff --git a/src/api/JoystickUtils.cpp b/src/api/JoystickUtils.cpp
+deleted file mode 100644
+index 4abeef5..0000000
+--- a/src/api/JoystickUtils.cpp
++++ /dev/null
+@@ -1,31 +0,0 @@
+-/*
+- *  Copyright (C) 2015-2021 Garrett Brown
+- *  Copyright (C) 2015-2021 Team Kodi
+- *
+- *  SPDX-License-Identifier: GPL-2.0-or-later
+- *  See LICENSE.md for more information.
+- */
+-
+-#include "JoystickUtils.h"
+-#include "Joystick.h"
+-#include "JoystickTranslator.h"
+-#include "JoystickTypes.h"
+-
+-using namespace JOYSTICK;
+-
+-bool CJoystickUtils::IsGhostJoystick(const CJoystick& joystick)
+-{
+-  // Ghost joysticks observed on linux and udev
+-  if (joystick.Provider() == JoystickTranslator::GetInterfaceProvider(EJoystickInterface::LINUX) ||
+-      joystick.Provider() == JoystickTranslator::GetInterfaceProvider(EJoystickInterface::UDEV))
+-  {
+-    // Wireless receiver names
+-    if (joystick.Name() == "Xbox 360 Wireless Receiver" ||
+-        joystick.Name() == "Xbox 360 Wireless Receiver (XBOX)")
+-    {
+-      return true;
+-    }
+-  }
+-
+-  return false;
+-}
+diff --git a/src/api/JoystickUtils.h b/src/api/JoystickUtils.h
+deleted file mode 100644
+index 2136f0c..0000000
+--- a/src/api/JoystickUtils.h
++++ /dev/null
+@@ -1,24 +0,0 @@
+-/*
+- *  Copyright (C) 2015-2021 Garrett Brown
+- *  Copyright (C) 2015-2021 Team Kodi
+- *
+- *  SPDX-License-Identifier: GPL-2.0-or-later
+- *  See LICENSE.md for more information.
+- */
+-
+-#pragma once
+-
+-namespace JOYSTICK
+-{
+-  class CJoystick;
+-
+-  class CJoystickUtils
+-  {
+-  public:
+-    /*!
+-     * \brief Check if joystick belongs to a wireless receiver that always
+-     *        reports a joystick attached, even though none is present
+-     */
+-    static bool IsGhostJoystick(const CJoystick& joystick);
+-  };
+-}
