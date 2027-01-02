@@ -146,6 +146,7 @@ const offers = shell => [
   ['back30', 'back10', t('own.back30'), 2, () => act('seekby', -30)],
   ['on90', 'on10', t('own.on90'), 2, () => act('seekby', 90)],
   ['dark', 'moon', t('dark'), 2, () => shell.dark()],
+  ['screenoff', 'screen', t('power.dark'), 2, () => act('dark', state.can?.dark ? 0 : 1), () => !!state.can?.dark],
   ['suspend', 'power', t('power.suspend'), 2, () => sure(t('power.suspend'), t('power.stops'), t('power.suspend'), () => act('rest', 1))],
   ['original', 'picture', t('own.plain'), 3, () => order('profile', withoutProfile() ? -1 : -2), withoutProfile],
   ...(state.moments?.all || []).map(m => [`moment-${m.id}`, 'star', m.name, 3, () => play(m.id, m.name), () => state.moments.last === m.id]),

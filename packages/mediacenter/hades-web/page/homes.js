@@ -55,6 +55,7 @@ export function homes() {
 
 const MAY = () => [['play', t('may.play')], ['pause', t('may.pause')], ['toggle', t('may.toggle')], ['stop', t('may.stop')], ['home', t('may.home')],
   ['mute', t('may.mute')], ['louder', t('may.louder')], ['softer', t('may.softer')], ['suspend', t('may.suspend')], ['off', t('may.off')],
+  ['screen-off', t('may.screenoff')], ['screen-on', t('may.screenon')],
   ...(state.moments?.all || []).map(m => [`moment-${m.id}`, t('may.moment', {name: m.name})])];
 const mayName = id => MAY().find(m => m[0] === id)?.[1] || id;
 

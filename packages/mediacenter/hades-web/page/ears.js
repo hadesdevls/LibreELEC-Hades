@@ -16,6 +16,9 @@ const MOST = 64 << 20; // bytes of a file (Orders.h: MOST_UPLOAD)
 const SETTING = 'audiooutput.hadesbinaural';
 const OWN = [() => t('ears.own'), () => t('ears.own.small'), () => t('ears.own.large')];
 const ABOUT = [() => t('ears.first.why'), () => t('ears.small.why'), () => t('ears.large.why')];
+/** The room around who listens (AE::EARS::ROOMS) */
+const ROOMS = [() => t('ears.room.off'), () => t('ears.room.soft'), () => t('ears.room.wide')];
+const ROOM_WHY = [() => t('ears.room.off.why'), () => t('ears.room.soft.why'), () => t('ears.room.wide.why')];
 const WHY = {other: () => t('ears.why.other'), unknown: () => t('ears.why.unknown'), large: () => t('ears.why.large'),
   nohead: () => t('ears.why.nohead'), few: () => t('ears.why.few'), wrong: () => t('ears.why.wrong'), full: () => t('ears.why.full'),
   write: () => t('save.no')};
@@ -61,7 +64,7 @@ function around() {
 }
 
 /** The questions that end with the head of whoever answers them (HadesEars.h: CFinding): the same sound with two of them,
- *  and at the end the one that was found beside the one that there was. To touch a card is to hear it */
+ *  and at the end the one that was found beside the one that there was. Then, the room around it. To touch a card is to hear it */
 function finding() {
   const tell = async (name, text = '') => done(await order('earsdo', [name, String(text)]));
   const step = el('p', {class: 'cap', role: 'status'}), ask = el('p', {class: 'lead'}), cards = el('div');
@@ -70,23 +73,25 @@ function finding() {
   const back = button({name: '', icon: 'undo', class: 'btn', run: () => tell('back')});
   const node = el('div', {hidden: true}, step, ask, cards, best, el('div', {class: 'acts'}, none, back));
   return {node, update() {
-    const g = state.ears?.guide, ends = g && !g.question, same = ends && g.found === g.had;
+    const g = state.ears?.guide, ends = g && !g.question, same = ends && !g.rooms && g.found === g.had;
     hide(node, !g);
     if (!g)
       return;
     set(step, {text: ends ? '' : t('ears.find.step', {n: num(g.question), of: num(g.of)})});
     hide(step, ends);
-    set(ask, {text: !ends ? t('ears.find.ask') : g.none ? t('ears.find.any') : t('ears.find.end', {name: named(g.found)})});
-    fill(cards, ends && [g.found, g.had, g.none], () => {
+    set(ask, {text: !ends ? t('ears.find.ask') : g.rooms ? t('ears.find.room') : g.none ? t('ears.find.any')
+      : t('ears.find.end', {name: named(g.found)})});
+    fill(cards, ends && [g.found, g.had, g.none, g.rooms], () => {
       const had = [named(g.had), t('ears.find.had')];
-      const all = !ends ? [[num(1)], [num(2)]] : same ? [had] : [[named(g.found), !g.none && t('ears.find.found')], had];
+      const all = !ends ? [[num(1)], [num(2)]] : g.rooms ? ROOMS.map((name, i) => [name(), i === g.had && t('ears.find.had')])
+        : same ? [had] : [[named(g.found), !g.none && t('ears.find.found')], had];
       const two = radios(t('ears'), all.map(([name, help], i) => el('button', {type: 'button', role: 'radio',
         on: {click: () => tell('hear', i)}}, el('b', {text: name, dir: 'auto'}), help && el('small', {text: help}))));
-      two.className = 'duel';
+      two.className = g.rooms ? 'duel three' : 'duel';
       return two;
     });
     cards.querySelectorAll('button').forEach((one, i) => set(one, {'aria-checked': String(i === g.hears)}));
-    set(best.lastChild, {text: ends ? t('ears.find.keep', {name: named(g.hears ? g.had : g.found)}) : t('ears.find.best')});
+    set(best.lastChild, {text: !ends || g.rooms ? t('ears.find.best') : t('ears.find.keep', {name: named(g.hears ? g.had : g.found)})});
     hide(none, ends);
     set(back.lastChild, {text: t(g.question === 1 ? 'cancel' : 'back')});
   }};
@@ -121,7 +126,8 @@ export async function bring([file], paint = () => {}) {
 
 /** The panel. \param files those that somebody let go on the page */
 export function ears(shell, files) {
-  const drawn = around(), asks = finding(), film = el('div'), all = el('div'), coming = el('div', {role: 'status'}), sure = el('div');
+  const drawn = around(), asks = finding(), film = el('div'), all = el('div'), room = el('div');
+  const coming = el('div', {role: 'status'}), sure = el('div');
   const listen = button({name: t('ears.listen'), icon: 'speaker', class: 'btn on wide', run: async () =>
     done(await order('earsdo', [state.ears?.at >= 0 ? 'stop' : 'listen', '']))});
   const find = button({name: t('ears.find'), icon: 'ears', class: 'btn wide', run: async () => done(await order('earsdo', ['find', '']))});
@@ -147,6 +153,9 @@ export function ears(shell, files) {
       ...ours.map((id, i) => radio({name: named(id), help: t(i ? 'ears.head.why' : 'ears.head.first'), on: e.now === id, run: () => use(id)})),
       ...(e.heads || []).map(h => radio({name: h.name, help: [h.about, !h.up && t('ears.flat')].filter(Boolean).join('. '), on: e.now === h.id,
         run: () => use(h.id)}))]));
+    fill(room, e.room, () => e.room !== undefined && [el('h2', {text: t('ears.room')}), cap(t('ears.room.why')), radios(t('ears.room'),
+      ROOMS.map((name, i) => radio({name: name(), help: ROOM_WHY[i](), on: e.room === i,
+        run: async () => done(await order('earsdo', ['room', String(i)]))})))]);
     hide(out, !e.heads?.some(h => h.id === e.now));
     fill(coming, sending?.name, () => sending && el('div', {class: 'came'}, el('b', {text: t('lut.sending', {name: sending.name}), dir: 'auto'}),
       el('progress', {max: 1})));
@@ -159,7 +168,7 @@ export function ears(shell, files) {
     set(add, {disabled: !!sending});
   }
   const finds = el('div', {}, find, cap(t('ears.find.why')));
-  const rest = [el('p', {class: 'soft', text: t('ears.what')}), all, coming, el('div', {class: 'acts'}, add, out), sure,
+  const rest = [el('p', {class: 'soft', text: t('ears.what')}), all, coming, el('div', {class: 'acts'}, add, out), sure, room,
     el('div', {}, opener(t('ears.sofa'), '', cap(t('ears.sofa.why')), cap(t('ears.from'))))];
   const node = sheet(t('ears'), [rest[0], film, drawn.node, asks.node, listen, finds, ...rest.slice(1)], () => {
     if (state.ears?.at >= 0 || state.ears?.guide)

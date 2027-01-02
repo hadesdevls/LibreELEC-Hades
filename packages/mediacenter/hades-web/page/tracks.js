@@ -266,6 +266,14 @@ export function power() {
   const showing = [['second.on', 'second.why', 1], ['second.menus', 'second.menus.why', 2], ['second.off', '', 0]];
   sheet(t('power'), [two && level() >= 3 && el('div', {class: 'group'}, ...showing.filter(s => s[2] !== two.shows).map(([name, why, shows]) =>
     row({icon: 'screen', name: t(name, {name: two.name}), help: why && t(why), run: both(shows)}).node)), el('div', {class: 'group'},
+    row({icon: 'screen', name: t(can.dark ? 'power.light' : 'power.dark'), help: t(can.dark ? 'power.light.why' : 'power.dark.why'),
+      run: async () => {
+        const came = await order('dark', can.dark ? 0 : 1);
+        if (came === 'done')
+          shut();
+        else
+          say(came === 'level' ? t('no.level') : t('power.no'));
+      }}).node,
     can.suspend && row({icon: 'moon', name: t('power.suspend'), help: t('power.suspend.why'),
       run: ask(t('power.suspend'), t('power.stops'), t('power.suspend'), 'rest', 1)}).node,
     can.off && row({icon: 'power', name: t('power.off'), run: ask(t('power.off'), t('power.stops'), t('power.off'), 'rest', 2)}).node,

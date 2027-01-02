@@ -35,7 +35,7 @@ export const OPS = {
   settingkeep: [84, 'number'], step: [85, 'number'], settingsfind: [86], safe: [87, 'number'],
   audio: [96, 'number'], subtitle: [97, 'number'], audiodelay: [98, 'number'], subtitledelay: [99, 'number'],
   subtitlesearch: [100], subtitletake: [101, 'number'], subtitleadd: [102, 'named'], sleep: [103, 'number'],
-  rest: [104, 'number'], restart: [105, 'number'],
+  rest: [104, 'number'], restart: [105, 'number'], dark: [106, 'number'],
   rows: [112], art: [113, 'number', 'bytes'], card: [114, 'number'], play: [115, 'number'], playanew: [116, 'number'],
   next: [117, 'number'], queueout: [118, 'number'], queueplay: [119, 'number'], proposal: [120, 'number'], find: [121, 'text'],
   findthere: [122, 'text'], cardart: [123, 'number', 'bytes'], findpage: [124, 'named'], inside: [125, 'number'], queuemove: [215, 'text'],
