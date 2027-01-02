@@ -233,6 +233,7 @@ The orders of 3.0 have not changed: neither their number, nor their permission, 
 | 103 | `SLEEP` | remote | number, -2 to 600 | 3.0 | in minutes; 0 not any longer; -1 when the chapter ends; -2 when the film ends |
 | 104 | `REST` | remote | number, 1 to 2 | 3.0 | 1 suspend, 2 power off |
 | 105 | `RESTART` | administer | number, 1 to 2 | 3.0 | 1 the same, 2 Windows |
+| 106 | `DARK` | remote | number, 0 to 1 | 3.1.1 | the picture alone: 1 turns it off, with the sound going on, and 0 on again |
 | 112 | `ROWS` | guest | none | 3.0 | what there is to watch: the rows of the first screen |
 | 113 | `ART` | guest | number, 1 to the largest | 3.0 | the picture of one |
 | 114 | `CARD` | guest | number, 0 to the largest | 3.0 | all of one; 0: what plays |
@@ -332,7 +333,7 @@ The orders of 3.0 have not changed: neither their number, nor their permission, 
 | 225 | `THEME` | picture | text | 3.1 | "accent=25 62", "ground=dusk", "code=400-02A-89S"...: what Skin.HadesLook() takes, seen at once |
 | 226 | `SOUND_AGAIN` | remote | none | 3.1 | the sound output closed and opened again: for a receiver that stays silent |
 | 230 | `EARS_IN` | picture | name + text, with a file (up to 64 MB) | 3.1 | "head", and the name of the file with its measurements (SOFA); it takes what was uploaded |
-| 231 | `EARS_DO` | picture | name + text | 3.1 | "use" one of its own (0, 1, 2 or hades-1...) or one of the user (its id), "out" one of these, "listen", "stop"; and the questions that find one: "find" begins, "hear" 0 or 1, "say" 0, 1 or 2, "back" |
+| 231 | `EARS_DO` | picture | name + text | 3.1 | "use" one of its own (0, 1, 2 or hades-1...) or one of the user (its id), "out" one of these, "listen", "stop", "room" 0 (none), 1 (soft) or 2 (wide); and the questions that find one: "find" begins, "hear" 0 or 1, "say" 0, 1 or 2, "back". The last one asks for the room: there both are its number |
 | 233 | `MEASURE` | picture | none | 3.1 | what came of it |
 | 234 | `MEASURE_DO` | picture | name + text | 3.1 | "measure", "stop", "use"..., and what goes with it |
 | 235 | `MEASURE_IN` | picture | name + text, with a file (up to 64 MB) | 3.1 | "curve": that of the microphone, and its name; "recorded": what a phone heard, and its rate. It takes what was uploaded |
@@ -368,7 +369,7 @@ Some keys are not parts: `me` is the phone itself (`level`, `name`, and `until` 
 | `back` | administer | 3.1 | the versions and the copies: how what was asked is going |
 | `brought` | picture | 3.1 | what became of the settings that a phone brought |
 | `buttons` | remote | 3.1 | the buttons for the TV: which there are now, and which are on |
-| `can` | remote | 3.0 | what the PC can do: suspend, turn off, restart, and in which systems |
+| `can` | remote | 3.0 | what the PC can do: suspend, turn off, restart, and in which systems; and whether its picture is off (since 3.1.1) |
 | `ears` | picture | 3.1 | the head of the headphones, and what goes on with it |
 | `focus` | remote | 3.0 | what has the focus on the TV: `window`, `text`, whether it is a film (`full`) or a question, and `needs`: the permission for OK there |
 | `lut` | picture | 3.0 | the calibration of the display |

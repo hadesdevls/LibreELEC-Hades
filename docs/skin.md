@@ -20,8 +20,10 @@ It needs Kodi 22 ("Piers"). An earlier Kodi says that a dependency is missing an
 - **Colours.** *Settings > Interface > Skin > Configure skin* has five themes (Hades, Lunar, Solar, Eclipse OLED and Aurora), twelve tones and fifteen backgrounds. The screen takes each one while you pass over it, so you choose by looking.
 - **Home.** The first page has what you left half way, your series in progress, the films and episodes that came last, your favourites, what is still to watch and a handful of titles to discover. Each row appears when it has something, and you can hide it. With a library that is empty, the page says where to begin.
 - **Your folders on Home.** Open a folder of a video or music add-on, of your library or of your files, go left to the menu and choose *Show on Home*. The folder becomes a row of the first page, with what it has at each moment. There is room for four, and the same menu takes them away.
-- **The menu of Home** can be at the top, at the bottom or at the side.
+- **The menu of Home** can be at the top, at the bottom or at the side. At the side, search, settings and power follow the last entry.
+- **Pause and stop from Home.** While something plays, the menu has a button that goes back to it. Go to that button and a card opens beside it: press the arrow toward the card to pause, go on or stop. It needs no more keys than the arrows and OK.
 - **Large posters, and less movement.** The walls of posters can have larger ones. Movement can be soft, with fades alone, or none at all, for whoever is bothered by it or for a slow box.
+- **4K, Dolby Vision and Atmos on the posters.** If you want it, *General* has a switch that says in a corner of each poster what stands out in the video. An ordinary video shows nothing, and neither does a title from an add-on that is not in your library: its format is not known until it plays.
 - **What is playing.** Under the title, three buttons say what you see and hear, and each opens its own: the picture its settings, the sound its tracks and subtitles, and the frames the technical details. Press `O` during a video or a song for a panel with the picture, the sound and the system, with the figures that Kodi gives.
 - **Wide screens.** On a 21:9 screen or a projector, the pictures and the rows of cards go on to the edge, and the menus, the texts and the lists stay in the middle.
 

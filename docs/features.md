@@ -105,7 +105,7 @@ Since 3.1, two of them also speak of the film so far, and not only of this momen
 
 *Sound* (since 3.1) is about what you hear. It shows a room with your speakers in it: each one stands where it is and lights the floor and the walls with what it plays, the ones in the ceiling hang above, and the screen of the room gives the light of the film. Turn the room with the arrows, or look at it from above. Choose a speaker to read its full name, its level, its highest peak and how long it has been silent. One sentence says whether the voices stand out from the rest, are about as loud as it, or are covered by the music and the effects.
 
-Beside the room are the level of each speaker, with the highest it had; how loud the film is heard now and on average (in LUFS, as EBU R 128 measures it); how far it is from its quiet parts to its loud ones; and how loud each second of the film has been, with its loudest moments marked. Under them is what the film has had so far: how deep its bass goes ("Bass down to 24 Hz"), its highest peak and, only if there are any, how many samples were clipped, which is distortion that is already in the track. With more than twelve channels, up to 24, the levels are grouped by the part of the room, and a group opens when you reach it. If the track has channels that do not go out as they are, because Hades mixes them for the speakers that you have or plays them on headphones, you see both: what came in and what goes out, and the setting that is why. OK makes the voices louder, 1 dB with each press and up to 6 dB, and then leaves them as they were: it is the level of the center speaker, which stays, and which you can also change in [Speakers](settings.md#speakers).
+Beside the room are the level of each speaker, with the highest it had; how loud the film is heard now and on average (in LUFS, as EBU R 128 measures it); how far it is from its quiet parts to its loud ones; and how loud each second of the film has been, with its loudest moments marked. Under them is what the film has had so far: how deep its bass goes ("Bass down to 24 Hz"), its highest peak and, only if there are any, how many samples were clipped, which is distortion that is already in the track. With more than twelve channels, up to 24, the levels are grouped by the part of the room, and a group opens when you reach it. If the track has channels that do not go out as they are, because Hades mixes them for the speakers that you have or plays them on headphones, you see both: what came in and what goes out, and the setting that is why. While your headphones play the objects of a Dolby Atmos track (since 3.1.1), the room shows them instead of the speakers: each one is a light in the air, larger and brighter the louder it is, with a thread down to its place on the floor. OK makes the voices louder, 1 dB with each press and up to 6 dB, and then leaves them as they were: it is the level of the center speaker, which stays, and which you can also change in [Speakers](settings.md#speakers).
 
 It only shows what Hades can know. Where the sound goes untouched to your receiver, Hades measures the track itself, tells you to raise the center speaker on the receiver, and shows with an outline the speakers that only the receiver can hear, such as the ones that play the objects of Atmos. Where nothing can be measured, it says why and what you can do.
 
@@ -142,7 +142,7 @@ The black bars above and below a film never count. For an SDR video the figures 
 
 **Performance and stability** (since 3.1). In the same place, a page that says what has been noted since the PC started: pictures that were not ready in time (Intel), a video decoder that had to be started again (AMD), and how many times the PC came back from sleep. Each one with what you can do about it, and nothing to worry about where all is well. Under it is what happened in the last video you watched, for when something looked odd and the film is over.
 
-**A PC that does not wake** (since 3.1). If a PC did not come back from a sleep, Kodi says so at the next start and offers the way out. On a PC whose AMD processor has a USB4 port, that port is what often keeps it from waking: it is turned off during sleep from then on, by itself, and is on again as soon as the PC wakes (*System > Sleep > USB4 port during sleep*).
+**A PC that does not wake** (since 3.1). If a PC did not come back from a sleep, Kodi says so at the next start and offers the way out. On a PC whose AMD processor has a USB4 port, that port is what often keeps it from waking: it is turned off during sleep from then on, by itself, and is on again as soon as the PC wakes (*System > Sleep > USB4 port during sleep*). Since 3.1.1 the same is done for a PC that turns itself on again right after it is turned off, once it has slept.
 
 **Projectors and video processors.** Before the first picture, the check asks how long each one stays on the screen: about 15 seconds, the length of its clip, or 45 seconds from when it comes up, for a projector or a video processor that takes several seconds to show a new picture mode. The longer time plays the same clip again from its start, so the picture mode and the HDR signal do not change and the check reads and says the same. The answer of the last check has the focus the next time.
 
@@ -272,7 +272,7 @@ The film goes on meanwhile, and the window stays open: you see and hear each cha
 
 ### Your TV over the network
 
-**What it does.** Since 3.1. Hades connects to your television over the home network and does what you would do with its remote: the picture mode and the panel brightness that you want for SDR, for HDR and for Dolby Vision are put when a film of that kind starts, and given back when it ends. It can also turn the television on and off with the PC, change it to the input of the PC, and take the volume keys. All of it is off until you choose it.
+**What it does.** Since 3.1. Hades connects to your television over the home network and does what you would do with its remote: the picture mode and the panel brightness that you want for SDR, for HDR and for Dolby Vision are put when a film of that kind starts, and given back when it ends. It can also turn the television on and off with the PC, change it to the input of the PC, and take the volume keys. All of it is off until you choose it. Since 3.1.1, an LG or a Sony also turns off its panel when you [turn off the screen](#music-with-the-screen-off) from Hades.
 
 **You would want it** if you go to the menu of the TV for films in the dark and again for the news in the morning. Or if your graphics card has no HDMI-CEC, as NVIDIA's, and you turn the TV on and off by hand.
 
@@ -435,9 +435,9 @@ The rate is the one Kodi first gives the video renderer. When Kodi detects inter
 
 ### HDR in 4:2:2 at 12 bits on Intel and AMD
 
-**What it does.** At 3840x2160 and 50 or 60 Hz, Intel graphics and some AMD graphics (such as those of the Ryzen 7000 series) sent HDR in YCbCr 4:2:0, which halves the color detail of the menus and subtitles drawn over the video. Hades now sends HDR10, HLG and HDR10+ there as YCbCr 4:2:2 at 12 bits, inside the same signal that carries Dolby Vision, where the TV takes 4:2:2. The video arrives exactly as decoded, and the text over it keeps its color edges. The same goes for films at 24 Hz where the graphics or the display carry less than HDMI 2.0 (Intel HD and UHD 600 graphics, among others), which sent HDR in RGB at only 8 bits.
+**What it does.** At 3840x2160 and 50 or 60 Hz, Intel graphics and some AMD graphics (such as those of the Ryzen 7000 series) sent HDR in YCbCr 4:2:0, which halves the color detail of the menus and subtitles drawn over the video. Hades now sends HDR10, HLG and HDR10+ there as YCbCr 4:2:2 at 12 bits, inside the same signal that carries Dolby Vision, where the TV takes 4:2:2. The video arrives exactly as decoded, and the text over it keeps its color edges. The same goes for films at 24 Hz where the graphics or the display carry less than HDMI 2.0 (Intel HD and UHD 600 graphics, among others), which sent HDR in RGB at only 8 bits. Since 3.1.1, where the cable carries only 8 bits, the HDR10 that Hades makes goes the same way: Dolby Vision on a TV without it, and *SDR videos in HDR10*.
 
-**You would notice** sharper color at the edges of subtitles and menus over an HDR video at 50 or 60 Hz, smoother skies and shadows in films on those Intel graphics, and one more change of picture mode of the TV as such a video starts.
+**You would notice** sharper color at the edges of subtitles and menus over an HDR video at 50 or 60 Hz, and smoother skies and shadows in films on those Intel graphics.
 
 **Where.** *Settings > System > HDR > HDR in 4:2:2 at 12 bits over HDMI 2.0*, Advanced, on by default, shown only where the driver offers it. If the graphics cannot keep up, Hades goes back to the ordinary output by itself.
 
@@ -453,7 +453,7 @@ The rate is the one Kodi first gives the video renderer. When Kodi detects inter
 
 **What it does.** The HDMI socket of many mini PCs and NUCs is behind a converter that Linux treats as a DisplayPort output, and so is the HDMI socket of a USB-C hub or adapter, which is how a Chromebook reaches a TV. Most converters do not carry Dolby Vision. Hades uses one only where it was seen working, unless you tell it to try. The converter is found by asking the port itself, so a hub or adapter is offered too, and the kernel log names the converter.
 
-Since 2.0, AMD graphics (Radeon RX 5000 and newer, and Ryzen processors with Vega graphics and newer) send Dolby Vision through a DisplayPort to HDMI adapter, a USB-C hub or dock, or the converter of a mini PC, with the picture untouched; a converter that changes or compresses the picture is not used. On Intel graphics, an adapter that can do HDMI 2.1 is no longer ruled out for that alone. Since 3.1, NVIDIA GeForce RTX 40 and RTX 50 cards can do it too; nobody has tried it yet, so there it waits for your Yes in the test, or for *On*. Two versions of the Chrontel CH7218, a converter inside many adapters, are used by themselves since 3.1: firmware 112.54 on AMD graphics, and 136.13 on AMD and Intel graphics. Any other one waits for your Yes.
+Since 2.0, AMD graphics (Radeon RX 5000 and newer, and Ryzen processors with Vega graphics and newer) send Dolby Vision through a DisplayPort to HDMI adapter, a USB-C hub or dock, or the converter of a mini PC, with the picture untouched; a converter that changes or compresses the picture is not used. On Intel graphics, an adapter that can do HDMI 2.1 is no longer ruled out for that alone, and since 3.1.1 not with an HDMI 2.1 display either: on processors up to the 10th generation the adapter chooses its own link, as on AMD, and on newer ones Hades puts it in the HDMI 2.0 link for Dolby Vision, which has room for it up to 4K60, and back in HDMI 2.1 after it. Since 3.1, NVIDIA GeForce RTX 40 and RTX 50 cards can do it too; nobody has tried it yet, so there it waits for your Yes in the test, or for *On*. Two versions of the Chrontel CH7218, a converter inside many adapters, are used by themselves since 3.1: firmware 112.54 on AMD graphics, and 136.13 on AMD and Intel graphics. Any other one waits for your Yes.
 
 Since 3.1 a TV input that takes Dolby Vision only as Low-Latency has it through a converter too: Hades maps the picture to the TV, as over HDMI, and sends it as RGB with 8 bits for each color. Turn on *Dolby Vision for TVs in game mode (Low-Latency)* first, then try it with the same test, which plays the form that your TV takes. Each form has an answer of its own. The HDMI 1.4b signaling does not go through a converter, and the player information says so.
 
@@ -597,7 +597,7 @@ It changes only together with a change of the display mode that happens anyway (
 
 ### Integrated graphics
 
-**What it does.** Where the graphics need most of the time of a frame to prepare a Dolby Vision picture (typically integrated graphics with 4K Blu-ray video), the next frame is prepared while the last one waits, and the picture under menus and subtitles is redrawn only where they are. If even that is not enough, an automatic step-down rebuilds the picture slightly less precisely, only as far as the video needs to play smoothly; so does Dolby Vision shown as HDR10 or SDR on a display without Dolby Vision, whose enhancement layer is still drawn. Graphics that keep up always show the exact picture.
+**What it does.** Where the graphics need most of the time of a frame to prepare a Dolby Vision picture (typically integrated graphics with 4K Blu-ray video), the next frame is prepared while the last one waits, and the picture under menus and subtitles is redrawn only where they are. If even that is not enough, an automatic step-down rebuilds the picture slightly less precisely, only as far as the video needs to play smoothly; so does Dolby Vision shown as HDR10 or SDR on a display without Dolby Vision, whose enhancement layer is still drawn. Graphics that keep up always show the exact picture. Since 3.1.1 that step-down is calmer: a film that almost fits no longer goes up and down, and one that was slow for a moment does not stay simplified for the rest of the evening.
 
 **The clock of an AMD graphics chip first** (since 3.0). Some AMD graphics, above all those inside a processor, stay at a low clock while a demanding video plays. When Hades measures that pictures are lost and that the clock is low, it raises the clock for that video, keeps it only if that helped, and leaves everything as it was at the end. Only what a higher clock does not mend is stepped down. *Settings > Player > Videos > Raise the graphics clock when a video falls behind*, Advanced, on.
 
@@ -638,11 +638,17 @@ It changes only together with a change of the display mode that happens anyway (
 
 ### Surround on headphones
 
-**What it does.** Plays 5.1 and 7.1 tracks, and those with some of their speakers (3.0 to 7.0), on headphones as if each speaker stood in its place around you, instead of mixing them down to stereo. A track that is decoded with speakers overhead (5.1.2 to 9.1.6) has them overhead. It uses measurements of what reaches each ear of a dummy head from each direction ([credits](../CREDITS.md)), and keeps the bass of every channel. It works on the output in use, a TV with headphones plugged in included. It places the channels of the track, not the objects of Atmos or DTS:X.
+**What it does.** Plays 5.1 and 7.1 tracks, and those with some of their speakers (3.0 to 7.0), on headphones as if each speaker stood in its place around you, instead of mixing them down to stereo. A track that is decoded with speakers overhead (5.1.2 to 9.1.6) has them overhead. It uses measurements of what reaches each ear of a dummy head from each direction ([credits](../CREDITS.md)), and keeps the bass of every channel. It works on the output in use, a TV with headphones plugged in included.
+
+**The objects of Dolby Atmos** (since 3.1.1). A film in Dolby Atmos has each of the sounds that move on its own, with the place where it is at each moment. On headphones, Hades plays each one from there: a helicopter goes around over your head instead of jumping from speaker to speaker. It does it for Dolby TrueHD, as on discs, and for Dolby Digital Plus, as in streaming. The player information then says "TrueHD 7.1 + objects", and the room of [the analyser](#the-video-analyser) shows each object moving through the air. If there is anything in the objects of a track that Hades cannot read for certain, you hear its 5.1 or 7.1 mix. *Settings > System > Audio > Play each object from its place* turns it off. The player of the music library plays the mix.
+
+**Heights.** Since 3.1.1, the four height channels of a DTS:X track in its standard form are heard overhead. Without this setting they are in the speakers below them, as the disc mixes them.
 
 **Listening profile.** A sound goes around you and over your head, and you choose the profile with which you hear it where it is: the standard one, one of four measured on real people, or your own measurements in a SOFA file. *Help me choose* does it for you with four questions at the most, on the TV or on the phone. [How it works](settings.md#listening-profile).
 
-**Where.** *Settings > System > Audio > Binaural audio for headphones*, Advanced, off; also in the audio settings of a video, where it does not stop the film. *Listening profile* is below it. While you listen on the headphones nothing is passed through. If they are off or unplugged, the TV or receiver that plays instead sounds as if this were off, with passthrough and all its channels. Choosing another output turns it off.
+**Room for headphones** (since 3.1.1). Headphones have no room, and without one the sound tends to stay inside your head. This puts the speakers in one: a soft room, like a living room with a carpet and curtains, or a wide one, like a small screening room. You hear a few reflections, each from its own side, and a short end that comes from everywhere. Voices stay clear, and the tone and the volume of the film do not change. *Help me choose* asks about it at the end, with the three of them one after another. Off unless you choose one. [How it works](how-it-works.md#a-room-for-the-headphones).
+
+**Where.** *Settings > System > Audio > Binaural audio for headphones*, Advanced, off; also in the audio settings of a video, where it does not stop the film. *Listening profile* and *Room for headphones* are below it. While you listen on the headphones nothing is passed through. If they are off or unplugged, the TV or receiver that plays instead sounds as if this were off, with passthrough and all its channels. Choosing another output turns it off.
 
 ### Equalizer, room correction and speakers
 
@@ -678,6 +684,8 @@ The button of the queue in the player opens the sheet too. *Current playlist*, i
 **Which song a music video is.** In the Hades look, since 3.1, a music video of your library says its title, its artist, its album and its year at the bottom left, for eight seconds as it begins and for eight more before it ends. It has no bar and no buttons, it keeps above the subtitles and inside the picture on a scope screen, and it gives way to any other window.
 
 **Music at 352.8 kHz.** Under *Settings > System > Audio* at the Expert level, *Downsampling from 352.8 kHz* lets you prefer 176.4 or 88.2 kHz for DSD64, high-rate PCM or both. It is off by default. On a compatible HDMI or DisplayPort connection you can use it for music and keep passthrough available for movies.
+
+**Sample rates that your receiver does not list.** Some AV receivers play 88.2 or 176.4 kHz and do not tell the PC, so that music goes out converted to another rate. *Force PCM sample rates on this output* (since 3.1.1, same place, Expert, off by default) plays a soft hiss at each rate that is missing and asks whether you hear it. The ones that you hear are used from then on, on that output with that receiver, and everything else stays as it was.
 
 ### Bluetooth sound in aptX, aptX HD and LDAC
 
@@ -777,7 +785,7 @@ The menus of a 3D Blu-ray written in Java are shown flat, at the depth that you 
 
 **What it does.** Plays the 3D videos of an iPhone or a Vision Pro (spatial video) and 3D films made for the Vision Pro, in MP4, MOV or Matroska, in 3D, as a 3D Blu-ray plays. NVIDIA graphics with driver 620 (Turing and later) decode both views on the card; other graphics on the processor. Where the processor cannot keep up, AMD and Intel graphics decode the first view and the processor only the second, with exactly the same pictures (Hades compares the first ones, and a few now and then, bit for bit); only where that cannot keep up either does the video go on in 2D, and the player information says why. *MV-HEVC 3D: decode the first view on the graphics card* (Expert) can use the graphics card for every MV-HEVC video, or never. A spatial video keeps its intended depth, so far things sit behind the screen as on the Vision Pro. A Dolby Vision 3D film (profile 20) plays in 3D, with its colors right: each view rebuilt as HDR10 or mapped to SDR. *3D video output* (Expert) lets you choose HDR, SDR in BT.2020 or SDR in BT.709 for 3D video, to try what your 3D TV or projector takes.
 
-**A 3D video that asks for more than the PC has** (since 3.0). A film with 4K for each eye at 48 pictures a second is the hardest that there is. Hades measures which part does not keep up (the decoder, the copies or the drawing) and mends that one. It leaves both eyes on the screen while the decoder keeps up. Where the graphics do not come to draw every pair of pictures, one of every two or three is shown, always at the same distance, instead of losing them at random, which shows as a stutter. The player information says which part is slow.
+**A 3D video that asks for more than the PC has** (since 3.0). A film with 4K for each eye at 48 pictures a second is the hardest that there is. Hades measures which part does not keep up (the decoder, the copies or the drawing) and mends that one. It leaves both eyes on the screen while the decoder keeps up. Where the graphics do not come to draw every pair of pictures, one of every two or three is shown, always at the same distance, instead of losing them at random, which shows as a stutter. The player information says which part is slow. Since 3.1.1, graphics that are short of time also try a second way of making each eye half as wide or half as high, just as faithful, which writes much less to memory, and keep the faster one. zombie10k, on AVS Forum, found where that time was going.
 
 **The same film in 2D.** A Dolby Vision 3D film shown in 2D goes out as HDR10, rebuilt with its Dolby Vision, or as HLG where it is made over HLG. *Settings > System > Dolby Vision > Dolby Vision for 3D films shown in 2D* (Expert, off, since 3.0) sends it as native Dolby Vision, after a test pattern that you see on that display.
 
@@ -903,6 +911,8 @@ A film stored as interlaced video (3:2 pulldown on NTSC discs, a PAL film marked
 
 For streaming add-ons: a Blu-ray image plays as a disc even when the address of the add-on does not end in `.iso`; a server that allows one connection per file no longer stalls each seek (61 s before, under 2 s measured); an address whose token ran out is asked again of the add-on; disc images on the internet open faster; and a change of subtitle track shows at once, from what was read.
 
+Since 3.1.1, the languages and subtitles that you are not using are left unread where reading them costs: in MP4 films whose tracks lie far apart in the file, in HLS and DASH streams, and in some AVI files. Those films start and jump sooner from a network folder, and a server that is not fast no longer makes them stop to read. Another language or other subtitles are there as soon as you choose them.
+
 ### The settings of a film, by the film
 
 **What it does.** Kodi keeps what you choose for a video (its audio and subtitle tracks, the delays, the zoom, the picture settings) by its file. For a film or an episode that an add-on plays, Hades also keeps it by its IMDb, TMDb or TVDb id (with the season and number of an episode), so it comes back when the same film plays from another source. Each setting is taken where it still fits: the tracks are found again by what they are (the language and its variety, forced, for the hearing impaired, commentary, name, codec, channels), never by their number, and only where the new file has them; subtitles that you turned off stay off; the zoom for a picture of the same shape; the picture settings for a video of the same format; the volume for the same cut; and the audio and subtitle delays only for the same release, the same length to the second and the same video. The Dolby Vision output chosen for it is taken again too. Two films are never mixed: what was kept under ids that disagree with those of the film is left out. A short notification says what was restored, and `kodi.log` says what was taken and why (lines `Film settings:`).
@@ -950,13 +960,15 @@ The first start shows the two side by side, a picture of each, and asks once. A 
 
 **What it does.** Since 3.1 the Hades look has more to choose from, each with its own switch, and all of them start as it was before:
 
-- **The menu** at the bottom instead of the top, or as a list on the left that folds away while you browse. Both together work too.
+- **The menu** at the bottom instead of the top, or as a list on the left that folds away while you browse. Both together work too. In the list on the left, search, settings and power come after the last entry, with their names: keep pressing down, or press up from the first entry.
+- **Pause and stop from Home,** since 3.1.1, with the arrows of any remote. While something plays, the menu has a button that goes back to it. Go to that button and a card opens beside it, with the cover, the title and the time. Press the arrow toward the card: down with the menu at the top, up with it at the bottom, right with it on the left. There you can pause, go on, or stop. A film stopped there keeps its place, as if you had stopped it while you watched. A live channel that cannot be paused only has Stop.
 - **The plot** can be left out of Home, so that it tells you nothing in advance, or be wide, for the longer ones.
 - **The clock** can be left out of Home and the library. The player keeps its times.
 - **The artwork** behind Home and the library can be dimmed, and the preview of the *Fanart* view made small, with room for the plot under it.
 - **Folders of your own** as entries of the menu: up to four in each profile, from any video source that Kodi can add, such as a disk, a share, WebDAV or FTP. Home opens the folder when you select it, and never by itself. Taking the entry away leaves the source as it was.
 - **On a wide screen,** such as one of 2.35:1 whose shape you [set in Hades](#screen-shape-and-position), the menus can use the width of it instead of being made smaller: Home, the library, the settings, the windows over a film. More posters fit in each line. It is *Menus shaped for your screen*.
 - **The logo of a film or series** is its title where the library or the add-on has one. *Show the logo of a film or series as its title* can be turned off, and the title is written.
+- **4K, Dolby Vision and Atmos on the posters,** since 3.1.1: in a corner of each one, what stands out in the video, as Kodi knows it from the file. An ordinary video shows nothing, and neither does a title from an add-on that is not in your library, because its format is not known until it plays.
 - **Two more colors,** *Lunar* (cool blue) and *Solar* (warm amber).
 
 **Where.** *Settings > Interface > Skin > Configure skin*: *General* for the menu, the plot, the clock, the logos and the shape; *Artwork* for the pictures; *Main menu items* for *Video folders on Home* and the order of the entries. The colors are in *Settings > Interface > Skin > Colors*.
@@ -971,12 +983,14 @@ The first start shows the two side by side, a picture of each, and asks once. A 
 
 **What it does.** Since 3.1 the first page of the Hades look has the title in focus large at the top, with its logo, its rating, how long it is and what it carries (4K, Dolby Vision, Atmos), and below it rows of titles that you choose and put in order. The first ones are there from the start:
 
-- **Continue watching.** What you left half way, with how much is left, and the next episode of each series that you began. It has the films and series of your library and also **what you play from your add-ons**, in one row, the last thing you watched first. When you finish an episode of an add-on, Hades looks for the next one in the folder where you were, in the background. OK goes on with it. The menu of a card takes it out of the row, or goes to its series. What you left more than half a year before the last thing you watched is not in the row but behind its last card, *More...*, where it goes on from the same place: nothing is forgotten.
+- **Continue watching.** What you left half way, with how much is left, and the next episode of each series that you began. It has the films and series of your library and also **what you play from your add-ons**, in one row, the last thing you watched first. When you finish an episode of an add-on, Hades looks for the next one in the folder where you were, in the background. OK goes on with it. The menu of a card takes it out of the row, or goes to its series. What you left more than half a year before the last thing you watched is not in the row but behind its last card, *More...*, where it goes on from the same place: nothing is forgotten. Since 3.1.1 you choose how long that is, from a month to always ([the setting](settings.md#media--videos)).
 - **Your shortcuts,** the lists of your add-ons that you chose, and what arrived lately in your library.
 
 You can add films in Dolby Vision, with Dolby Atmos, still to watch, of less than two hours, of one genre, or a few at random. With nothing in the library the page is about your add-ons, and with nothing at all it says in a sentence how to begin.
 
 What you play from add-ons is noted in a file of your Kodi profile, on this device only: its title, its pictures and where it was. Nothing is sent anywhere and no add-on is asked to show the row. *Exclude add-ons* stops noting it, and *Clear add-on history* deletes the file.
+
+**Posters or wide pictures.** Since 3.1.1, *Continue watching* and the rows of episodes can have posters in the place of their wide pictures: the poster of the series and not a picture of the episode, for whoever does not want to see more of it than that. The number of the episode is on the poster, and the name and how much is left are below it. Any other row of titles, also one of an add-on, can go from posters to wide pictures. Choose the row in *Edit home screen* and then *Show posters* or *Show wide pictures*. Each row has its own, in each profile.
 
 **If you prefer the page of before,** with one film to resume and one row of recent titles, *Classic home screen* brings it back. The rows that you chose are kept.
 
@@ -987,6 +1001,8 @@ What you play from add-ons is noted in a file of your Kodi profile, on this devi
 **What it does.** Puts the lists of your video add-ons on the home screen of the Hades look: the latest, the most popular, your own list, the genres. They are rows inside *Movies*, *TV shows* and *Videos*, like those of the library: the poster or the picture of each title, its year and rating, what you have seen and where you stopped, and *See all* at the end. Genres are small tiles, and each one opens its films or its series. An add-on can also have an entry of its own in the main menu, or a row or a shortcut on the first page of Home.
 
 You choose them on one page. It shows the lists as the add-on has them, you tick the ones you want, several at once, and Hades puts each one in its section. Where an add-on does not say whether a list has films or series, it asks. There you can also change their order, their names and their places, and take them off. Up to 12 in each section, and 48 in each Kodi profile.
+
+**Among the rows of the section** (since 3.1.1). Your rows can go anywhere among those that *Movies*, *TV shows* and *Videos* have by themselves, such as right below *Recently added movies*, and those can change places too. In *Edit home screen* choose a row, then *Move*, and press up or down. *Remove* takes one of *Movies* or *TV shows* off Home, and *Add rows* has it again, with its place. Until you move one, yours come after the others, as before. Each profile has its own order.
 
 Nothing is there until you add it, and no add-on runs when you turn the PC on. A row asks its add-on when you open its section, at most two add-ons at a time and never while a video plays. What it had the last time is there at once, also without a network, and is renewed while you look. If an add-on is slow or does not answer, its row says so, with a button to try again. If it wants something from you, such as to sign in, its row says that too: nothing of the add-on opens over Home. A locked profile does not show the rows.
 
@@ -1012,7 +1028,7 @@ The first search in an add-on opens in it, because that is how Hades learns wher
 
 ### A series, a person, a collection, each on one page
 
-**What it does.** Since 3.1, in the Hades look, a series of your library opens on a page of its own. A button goes on where you left it, *Continue with 2×05*; below are its seasons and the episodes of the one you choose, with their pictures, what you have seen and where you stopped; then who is in it, and more like it. A long season is cut in stretches, so that episode 140 is a few presses away.
+**What it does.** Since 3.1, in the Hades look, a series of your library opens on a page of its own. A button goes on where you left it, *Continue with 2×05*; below are its seasons and the episodes of the one you choose, with their pictures, what you have seen and where you stopped; then who is in it, and more like it. A long season is cut in stretches, so that episode 140 is a few presses away. Go to another season and come back, and you are on the episode where you were.
 
 A person, from the cast of a film or a series, its director or its writer, opens a page with everything of theirs that you have, and who they play in each. A collection of films has its films in order, a button to start or go on with it, and *Play all in order*.
 
@@ -1083,6 +1099,16 @@ The menu of a title (*C* on a keyboard, a long press of OK on many remotes) now 
 **What it does.** *Eclipse*, since 3.1: on a screen that is truly black, a faint eclipse drifts slowly with the time inside the moon. The light at its edge goes round once an hour, with the minutes, and it takes the colors of the Hades look you chose. Nothing stays in one place: a point of the screen is lit for about a minute at most, and all of its light is less than a thousandth of that of a white screen. It works with any skin.
 
 **Where.** *Settings > Interface > Screensaver > Screensaver mode*. The one of a new installation is still *Dim*, Kodi's.
+
+### Music with the screen off
+
+**What it does.** Since 3.1.1, *Turn off the screen* in the power menu makes the picture black and leaves the sound on. For four seconds it says how to come back, and then nothing moves and nothing is lit: on an OLED screen every pixel is off. Any key, the mouse or a phone lights it again, and that first press does nothing else. While something plays, no screensaver comes and the display is not put to sleep, because most displays and receivers stop the sound with it. When the music ends or you pause it, the display sleeps at its hour as always.
+
+With a television that [Hades is connected to](#your-tv-over-the-network), an LG (webOS) or a Sony also turns off its panel, and the light behind it, with their own order for it; the sound goes on. It lights again with the picture, and if you light it with the remote of the television, the picture comes back too. For Samsung, Google TV and Roku no public order for the panel alone was found, so there the picture is black and nothing more. An LG that you connected with 3.1 may have to be connected once more to allow it.
+
+With a video, its sound goes on and its picture is hidden; the film is where it should be when you come back. To stop it, pause it first.
+
+**Where.** The power menu, on the TV and in [Hades in your browser](#hades-in-your-browser). For a button of a remote, map the action `screenoff`. What it does not change is the television: some turn themselves off after hours without a key of their own remote, or show a screensaver of theirs over a black picture ([known limits](known-limits.md#your-tv-over-the-network)).
 
 ### Show the picture on another display
 
@@ -1203,7 +1229,7 @@ A version, a copy that is put back and the settings that a phone brings wait for
 
 *Phones with access* lists them, changes what each may do and removes them. A phone that is not used for three months has to ask again. There is room for 16 phones: when every place is taken, the next one is told so, on its screen and on the TV, and you choose which to take away.
 
-**For home automation.** A program of your home can have a key of its own, which does only what you tick when you make it, pausing the film for example, and learns nothing of what plays. The TV asks before the key is made. The page shows it once, to the phone that made it.
+**For home automation.** A program of your home can have a key of its own, which does only what you tick when you make it, such as pausing the film or (since 3.1.1) turning the screen off and on, and learns nothing of what plays. The TV asks before the key is made. The page shows it once, to the phone that made it.
 
 **On the Home screen of the phone.** *This phone* says where the menu of your browser has it, and it gets an icon of its own. On an iPhone it opens as an app, without the bar of the browser; an iPhone keeps what an app knows apart from Safari, so the TV has to let it in once more. The browsers of other phones install only pages that come over https, which a page of your own home does not: there the icon opens the page in the browser, and *This phone > Full screen* takes the bars away. The browser asks for a touch each time, so that is when it happens, and if you leave the whole screen it stays so until you open the page again. On a computer, *This phone > Install Hades* says where the browser has it.
 
@@ -1212,6 +1238,12 @@ A version, a copy that is put back and the settings that a phone brings wait for
 **The code.** It is open source, under GPL-2.0-or-later: the page and the program that gives it, [in this repository](../packages/mediacenter/hades-web), and the part inside the player, in `xbmc/network/hadesweb` of [the Kodi of this build](https://github.com/hadesdevls/xbmc). The three libraries that encrypt the connection, noble-curves, noble-ciphers and noble-hashes, are under the MIT license. It is made for this build and needs its player: as it is, it does not work with another Kodi. Whoever wants to write another client has [the protocol](phone-protocol.md) and a small one in Python to begin with.
 
 ## The system
+
+### Your language from the first page
+
+**What it does.** Since 3.1.1 the languages of Kodi come in the image: 79 besides English. You choose yours on the first page of the first start, and the rest of it, its keyboard, the menus and the settings speak it at once, without a network. Until 3.1 only English was there, and the others were downloaded once there was a network. The same goes for the language that you left ready in the installer, for a clean start, and for a language that you choose later in *Settings > Interface > Regional*.
+
+**Newer translations.** Kodi still updates your language from its repository when there is a newer one. [More about them](languages.md).
 
 ### Safe defaults
 
@@ -1246,6 +1278,12 @@ Hades is made for a PC that also holds your other disks and your Windows. The in
 **What it does.** Since 3.0 the system can start once with nothing of yours, for when something misbehaves: from the settings, from another computer with an empty folder named `clean-start` on the partition `LIBREELEC`, or offered at the computer when Kodi did not come up three times in a row. From there you can turn something off or put back a copy of your settings. Nothing is deleted, and the start after it is as always.
 
 **Where.** *Settings > LibreELEC > System > Seal > Clean start (once only)*. More in [Security and defaults](security-and-defaults.md#a-clean-start).
+
+### Your settings after a power cut
+
+**What it does.** Since 3.1.1 a power cut, a full drive or a crash while something is being saved no longer costs you your settings. Each file is written whole beside the one in use and takes its place in one step. That goes for the settings, the profiles, the sources, the passwords, the favorites, the settings of each add-on and those of LibreELEC. If one of them comes out damaged anyway, from a failing USB drive for example, its last good copy is used. Where there is no copy, everything that can still be read is used, and the rest is as on a new installation. A notice says which file it was, and the damaged one is kept beside it, with `.damaged` at the end of its name. A power cut while Kodi creates a library no longer leaves it unable to start.
+
+**Where.** Nothing to set. More in [How it works](how-it-works.md#the-files-that-keep-your-settings).
 
 ### A new Secure Boot key
 

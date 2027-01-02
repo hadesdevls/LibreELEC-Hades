@@ -265,6 +265,10 @@ Since 3.1. The built-in function `Action(secondscreen)` turns the second display
 
 With *Menus, with only the film on the main display*, a skin has nothing to do. Its windows are drawn once, on the second display, and `VideoWindow` controls keep their place there. The main display shows no window of the skin while a video plays. `System.MenusOnSecondScreen` is true meanwhile: the copy of the video under the menus has its subtitles where the main display has them, and Estuary and Hades put them out behind their controls (`VideoFullScreen.xml`).
 
+## The screen off, with the sound on
+
+Since 3.1.1. The built-in function `Action(screenoff)` makes the picture black, over everything and with the display awake, until any key. It is drawn by Kodi and not by the skin, so there is nothing to add but a button: the power menus of Estuary and of the Hades look have one, *Turn off the screen*. The same action can be put on a button of a remote, in a keymap: `<red>screenoff</red>`.
+
 ## Turning the PC off by itself
 
 Since 3.1. The built-in function `TurnOffLater` asks when the PC turns off by itself: after the film, after its chapter or in some minutes. It is the same timer that the phone sets. `System.TurnsOff` says when that is, such as "After the film", and is empty while nobody asked for it. A minute before, Kodi says it over whatever is on the screen, and any key keeps the PC on. The power menu of the Hades look has the button.
@@ -375,7 +379,7 @@ A file has no need of any of this for 16:9, where nothing is changed. Other skin
 
 Since 3.1. These windows are of the Hades look, as those in the [next part](#folders-of-add-ons-on-home-and-the-search-in-several-add-ons), and are listed here for whoever changes it.
 
-**The first page of Home** has its rows as the sections have theirs, with the name `first`: `Hades.Home.first.N.Label`, `.Look`, `.State` and the others, and the ids 37000 + 10 × N. Those of the library have no `.AddOn`. `Hades.Home.first.Shows` is `rows`, `nothing` (there is nothing to show yet, and the page says how to begin), `off` (the profile has its videos locked) or empty, until the library answers. The lists 28210 and 28211 have one item each, the title that the page tells of: the first one for its words, that changes at once, and the second one for the picture behind, that changes when the focus rests. In *Continue watching*, an item has the properties `Continue.Why` (`resume`, `next` or `fresh`), `Continue.Text` (what the card says) and `Continue.Left`.
+**The first page of Home** has its rows as the sections have theirs, with the name `first`: `Hades.Home.first.N.Label`, `.Look`, `.State` and the others, and the ids 37000 + 10 × N. Those of the library have no `.AddOn`. `Hades.Home.first.Shows` is `rows`, `nothing` (there is nothing to show yet, and the page says how to begin), `off` (the profile has its videos locked) or empty, until the library answers. The lists 28210 and 28211 have one item each, the title that the page tells of: the first one for its words, that changes at once, and the second one for the picture behind, that changes when the focus rests. Since 3.1.1 `.Look` can also be `worded`: a list of posters with two lines of words below, in a list of its own with the id 100000 higher than that of the posters of the row (137011 for 37011), which *Continue watching* and the rows of episodes have after *Show posters*. In *Continue watching*, an item has the properties `Continue.Why` (`resume`, `next` or `fresh`), `Continue.Text` (what the card says) and `Continue.Left`.
 
 **The page of a series, a person or a collection** is `HadesPage.xml`, and `ActivateWindow(HadesPage,videodb://tvshows/titles/3/)` opens it. `Hades.Page.Of` is `series`, `person` or `collection`, `Hades.Page.Name` its name, and `Hades.Page.State` is `loading`, `ready` or `empty`. These are its lists, filled by Kodi:
 

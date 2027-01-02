@@ -10,6 +10,7 @@ More detail than the [README](../README.md) gives, for those who want to know wh
 - [Help with what the screen says](screens.md): the screens before the interface, and what to do at each.
 - [Diagnostics and logs](diagnostics.md): the diagnostic report made with one button, the diagnostic switch, the check of the Dolby Vision output, how to get the diagnostics and the log off the PC, what the filter takes out, and the lines of `kodi.log` that tell most.
 - [Bluetooth](bluetooth.md): why a Bluetooth device disconnected, a device used in Windows and in LibreELEC Hades on one PC, Intel controllers after a restart from Windows, USB power saving, and the codecs of Bluetooth sound.
+- [The languages of Kodi in the image](languages.md): which ones are there, where they come from, what happens with a newer one, and how they are updated in each release.
 - [Security and defaults](security-and-defaults.md): the seal, what LibreELEC Hades does with the disks of your PC, the network and logins, updates and privacy, and the other defaults that differ from LibreELEC.
 - [How updates are kept safe](updates.md): how LibreELEC Hades makes sure that what it installs is a version that its maintainer published, and what you can choose.
 - [What has been tested](tested.md): where Hades has been seen working, on my PC and in the reports of other people, each with its source.
