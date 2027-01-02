@@ -155,6 +155,10 @@ class Edits:
         for node in names:
             self.text(node.find("left"), "12", "6")
             self.text(node.find("width"), "172", "184")
+        # the buttons under the menu at the side: Kodi alone counts from the edge of the button to its text, with its picture
+        _, tool = self.named("include", "HadesSideTool")
+        tool.remove(tool.find("hadespill"))
+        tool.find("textoffsetx").text = str(sum(int(tool.findtext(tag)) for tag in ("radioposx", "radiowidth", "textoffsetx")))
         _, item = self.one("Home.xml", "property", lambda node: node.text == "$NUMBER[28100]", name="menu_id")
         item.text = "$NUMBER[28200]"
         for section, times, files in (("movies", "31104", "ActivateWindow(videos,files,return)"),
@@ -284,22 +288,24 @@ class Edits:
             root, node = self.named("include", name)
             root.remove(node)
         self.drop("VideoOSD.xml", 1, "include", lambda node: node.text == "HadesOwnIcon70057")
-        self.drop("VideoOSD.xml", 1, "onleft", lambda node: node.text == "70057")
+        # (left from the middle goes to the last button that is seen at the left: without that icon, on from the one before it)
+        _, left = self.one("VideoOSD.xml", "control", type="grouplist", id="201")
+        _, back = self.one("VideoOSD.xml", "onleft", lambda node: node.text == "70157")
+        back.text = left.findall("control")[-1].get("id")
         _, click = self.named("include", "HadesOwnClick70056")
         self.text(click.find("onclick"), "Dialog.Close(VideoOSD)", "ActivateWindow(osdvideosettings)")
         _, name = self.named("variable", "HadesFilmNameVar")
         name[:] = [ET.fromstring("<value>$LOCALIZE[13395]</value>")]
         self.pills(where)
-        times = 0
+        gone = {"Control.HasFocus(70057) | Control.HasFocus(70157)": 0, "Control.HasFocus(70062)": 0}
         for root in self.files.values():  # their names and what they say
             for variable in root.findall("variable"):
                 for value in list(variable):
-                    if value.get("condition") in (
-                            "Control.HasFocus(70057)", "Control.HasFocus(70062)"):
+                    if value.get("condition") in gone:
                         variable.remove(value)
-                        times += 1
-        if not times:
-            raise ValueError("nothing says the names of what the player has no more")
+                        gone[value.get("condition")] += 1
+        if not all(gone.values()):
+            raise ValueError(f"nothing says the names of what the player has no more: {gone}")
         self.one_dot()
 
     def pills(self, where):
@@ -416,6 +422,9 @@ class Edits:
         self.drop("DialogVideoInfo.xml", 1, "control", type="button", id="16")  # who wrote it: only Kodi in Hades looks for it
         self.drop("DialogVideoInfo.xml", 1, "include", lambda node: any(
             (one.get("value") or one.text) == "SendClick(16)" for one in node.findall("param")))
+        # only Kodi in Hades turns the picture off by itself and leaves the sound on
+        self.drop("DialogButtonMenu.xml", 1, "item", lambda node: any(
+            one.text == "Action(screenoff)" for one in node.findall("onclick")))
         # how a system starts again is a word of Kodi, and that Kodi starts again needs a system that starts it
         self.text(self.one("DialogButtonMenu.xml", "label", lambda node: node.text == "$ADDON[skin.estuary 54304]")[1],
                   "$ADDON[skin.estuary 54304]", "$LOCALIZE[13013]")

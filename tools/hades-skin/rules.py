@@ -118,7 +118,7 @@ ORDERS = [(re.compile(text + r"\Z", re.I), to) for text, to in (
 )]
 
 # Of the control factory of Hades: none is read by any other
-TAGS = {"wholeonly", "fadepartial", "focusattop", "hadesscopehome", "smaller", "reaches", "resetonload", "letters"}
+TAGS = {"wholeonly", "fadepartial", "focusattop", "hadesscopehome", "hadesrow", "smaller", "reaches", "resetonload", "letters"}
 ATTRIBUTES = {"hadeswide", "hadespointer", "hadesband", "hadesplayerinfo", "skipparent", "hideparent"}
 
 # Windows that only Kodi in Hades opens
