@@ -1,0 +1,144 @@
+From 05209fe1441915eb806ed143dfb3c16019394960 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:44:15 +0000
+Subject: [PATCH] avformat/mov: put back the first pictures whose offsets were
+ lost
+
+Some programs that write an MP4 again leave the first one or two pictures
+with a composition offset of 0 in a track whose pictures are not stored in
+the order that they are shown in. Both are then shown too early, at times
+that other pictures can have too. Where the file keeps its edit list, both
+lie before its start and are discarded.
+
+The other pictures say where the two go. The pictures of a group are shown
+as far apart as they are decoded, so that there is one for each place: the
+first one is right before all the others, and the second one is in the only
+place that none of them has. An edit list that begins at the first picture
+gives its time without any rounding.
+
+Nothing is changed in a file whose first picture has an offset, or where
+the others do not give one answer. Files in fragments are read as before.
+
+Signed-off-by: Hades <15710513+hadesdevls@users.noreply.github.com>
+---
+ libavformat/mov.c | 93 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 93 insertions(+)
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 88ad2fa6e7ed074b00cb83b59b708507b257cb42..be883a9a469dd29dcb50f5252d5300c123d0a9cc 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -4479,6 +4479,7 @@ static int add_tts_entry(MOVTimeToSample **tts_data, unsigned int *tts_count, un
+ }
+ 
+ #define MAX_REORDER_DELAY 16
++#define MAX_FIRST_SAMPLES 128 ///< looked at by mov_fix_first_offsets()
+ static void mov_estimate_video_delay(MOVContext *c, AVStream* st)
+ {
+     MOVStreamContext *msc = st->priv_data;
+@@ -5054,6 +5055,96 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
+     return 0;
+ }
+ 
++/**
++ * Some programs that write an MP4 again leave the first one or two pictures with a composition offset
++ * of 0 in a track whose pictures are not stored in the order that they are shown in. Both are then
++ * shown too early, and where the edit list begins at the first picture they are discarded.
++ *
++ * The times of the other pictures say where they go: the pictures of a group are shown as far apart as
++ * they are decoded, so that there is one for each place. The first one is right before all the others,
++ * and the second one is in the place that none of them has. Nothing is changed where that does not give
++ * one answer.
++ */
++static void mov_fix_first_offsets(MOVContext *mov, AVStream *st)
++{
++    MOVStreamContext *sc = st->priv_data;
++    const FFStream *const sti = ffstream(st);
++    const AVIndexEntry *const e = sti->index_entries;
++    const int nb = sti->nb_index_entries;
++    uint8_t taken[MAX_FIRST_SAMPLES] = { 0 };
++    int64_t dts[MAX_FIRST_SAMPLES] = { 0 };
++    int64_t shift, end, near = INT64_MAX, first = INT64_MAX, offset[2] = { 0 };
++    int lost, count, from, before, hole = -1, least = INT_MAX, places = 0, place[2];
++
++    // mov_merge_tts_data() has made one entry for each sample
++    if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || !sc->ctts_count ||
++        nb < 4 || sc->tts_count != nb || sc->tts_data[0].offset)
++        return;
++    lost = sc->tts_data[1].offset ? 1 : 2;
++
++    // The first group of pictures. Times are rounded to the time scale, to one side or to the other.
++    for (count = 1; count < FFMIN(nb, MAX_FIRST_SAMPLES); count++) {
++        dts[count] = e[count].timestamp - e[0].timestamp;
++        if (e[count].flags & AVINDEX_KEYFRAME || dts[count] <= dts[count - 1])
++            break;
++        near = FFMIN(near, (dts[count] - dts[count - 1]) / 4);
++    }
++    for (int i = lost; i < count; i++)
++        first = FFMIN(first, dts[i] + sc->tts_data[i].offset);
++    for (int i = lost; i < nb; i++)
++        least = FFMIN(least, sc->tts_data[i].offset);
++    end = dts[count - 1] + least; // all that is shown until then is among them
++    if (first > end)
++        return;
++
++    // Place i of the others is at dts[from + i] + shift
++    for (from = count - 1; from > 0 && dts[from] > first + near; from--);
++    shift = first - dts[from];
++    for (int i = lost; i < count; i++) {
++        const int64_t pts = dts[i] + sc->tts_data[i].offset;
++        int at = from;
++        while (at < count && FFABS(dts[at] + shift - pts) > near)
++            at++;
++        if (at < count)
++            taken[at] = 1;
++    }
++    for (int i = from; i < count && dts[i] + shift <= end; i++, places++) {
++        if (taken[i])
++            continue;
++        if (hole >= 0 || lost == 1 || places > MAX_REORDER_DELAY)
++            return;
++        hole = i;
++    }
++    // Both are before the others where there is no such place, if it would have been seen
++    if (lost == 2 && hole < 0 && places <= MAX_REORDER_DELAY)
++        return;
++    before   = lost == 2 && hole < 0 ? 2 : 1;
++    place[0] = from - before;
++    place[1] = hole < 0 ? from - 1 : hole;
++    if (place[0] < 0)
++        return;
++
++    for (int i = 0; i < lost; i++) {
++        offset[i] = dts[place[i]] + shift - dts[i];
++        if (FFABS(offset[i]) <= near)
++            offset[i] = 0; // it is there already
++        if (offset[i] != (int)offset[i])
++            return;
++    }
++    if (!offset[0] && !offset[1])
++        return;
++    // An edit list that begins at the first picture has its time as it was
++    for (int i = 0; i < sc->elst_count; i++) {
++        const int64_t start = av_sat_sub64(sc->elst_data[i].time, e[0].timestamp + sc->dts_shift);
++        if (sc->elst_data[i].time > 0 && FFABS(av_sat_sub64(start, offset[0])) <= near)
++            offset[0] = start;
++    }
++    for (int i = 0; i < lost; i++)
++        sc->tts_data[i].offset = offset[i];
++    av_log(mov->fc, AV_LOG_WARNING, "stream %d: the first %d composition offsets are missing, "
++           "taken from the other samples\n", st->index, lost);
++}
++
+ static void mov_build_index(MOVContext *mov, AVStream *st)
+ {
+     MOVStreamContext *sc = st->priv_data;
+@@ -5354,6 +5445,8 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
+             return;
+     }
+ 
++    mov_fix_first_offsets(mov, st);
++
+     if (!mov->ignore_editlist && mov->advanced_editlist) {
+         // Fix index according to edit lists.
+         mov_fix_index(mov, st);
