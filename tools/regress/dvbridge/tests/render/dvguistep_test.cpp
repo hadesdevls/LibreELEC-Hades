@@ -162,22 +162,27 @@ static void Scenes(const char* of)
     // the scene changes just as a level is measured, at every place of the two windows that compare two levels: the
     // levels are not taken for ones that save nothing, and a level for one that does not fit again only where the
     // change comes with that of the level, a few frames more or less (it was at 109 places of the 192)
-    unsigned int stuckBehind = 0, stuckDown = 0;
+    unsigned int stuckBehind = 0, stuckDown = 0, notAtOnce = 0;
     for (unsigned int at = 0; at < 4 * W; ++at)
     {
       Steps d;
       Feed(d, FEL, settle, VEGA, VEGA_LATE, Pace::AHEAD);
       Feed(d, FEL, at, VEGA, VEGA_LATE, Pace::AHEAD); // on the way down
-      stuckDown += Feed(d, FEL, 85 * W, light, NONE, Pace::AHEAD).level != 0;
+      notAtOnce += Feed(d, FEL, 45 * W, light, NONE, Pace::AHEAD).level != 0;
+      stuckDown += Feed(d, FEL, 40 * W, light, NONE, Pace::AHEAD).level != 0;
       Steps e;
       Feed(e, FEL, settle + 8 * W, VEGA, VEGA_LATE, Pace::AHEAD);
       Feed(e, FEL, 31 * W, VEGA, NONE, Pace::AHEAD);
       Feed(e, FEL, at, light, NONE, Pace::AHEAD); // on the way back up
       stuckBehind += Feed(e, FEL, 150 * W, VEGA, VEGA_LATE, Pace::AHEAD).level != 2;
     }
-    std::printf("a scene that changes at any of %u places: %u stay down, %u stay behind\n", 4 * W, stuckDown,
-                stuckBehind);
-    Check(stuckDown <= 36, "a lighter scene that begins on the way down: back up in it");
+    std::printf("a scene that changes at any of %u places: %u stay down (%u until the levels are measured again), %u "
+                "stay behind\n",
+                4 * W, stuckDown, notAtOnce, stuckBehind);
+    // (3.1.1: wherever it begins; where that measured the two levels in scenes of both kinds, once they are measured
+    // again, and that is in at most 36 of the 192, as many as stayed down before)
+    Check(stuckDown == 0, "a lighter scene that begins on the way down: back up in it");
+    Check(notAtOnce <= 36, "... and in most places without measuring the levels again");
     Check(stuckBehind == 0, "a heavier one that begins on the way up: down again in it");
   }
 }
@@ -238,9 +243,15 @@ int main()
     Check(d.Level(OTHER, 0, SOURCE_FEL, FILM) == 0 && d.Level(FEL, 0, SOURCE_FEL, SIXTY) == 0 &&
               d.Level(FEL, 1, SOURCE_FEL, FILM) == 1 && d.Level(FEL, 0, CONVERTED_FEL, FILM) == 0,
           "and only for that format, base, ladder and refresh period");
-    // and stays: no flapping in twenty minutes of film
+    // and stays: no flapping in twenty minutes of film. Level 1 is measured a second time in them, once (3.1.1), as
+    // level 2 leaves room to spare; in the twenty that follow, and in the next video, nothing is tried
     const Run s = Feed(d, FEL, 600 * W, VEGA, VEGA_LATE, Pace::AHEAD);
-    Check(s.downs == 0 && s.ups == 0 && s.level == 2, "it keeps up at level 2: it stays there");
+    Check(s.downs == 1 && s.ups == 1 && s.lowest == 1 && s.level == 2 && s.firstUp > 50 * W,
+          "it keeps up at level 2: it stays there, and level 1 is measured a second time");
+    const Run t = Feed(d, FEL, 600 * W, VEGA, VEGA_LATE, Pace::AHEAD);
+    d.Restart();
+    const Run u = Feed(d, FEL, 600 * W, VEGA, VEGA_LATE, Pace::AHEAD);
+    Check(t.downs + t.ups + u.downs + u.ups == 0 && u.level == 2, "... and not a third");
   }
   {
     // behind but not beyond (38 of 41.7 ms: over 85 %, late): two windows in a row
@@ -356,9 +367,16 @@ int main()
     Check(r.ups == 0, "not up before its wait (a minute of film)");
     r = Feed(d, FEL, 10 * W, faster, NONE, Pace::AHEAD);
     Check(r.ups == 1 && r.level == 1, "up one level once the level above would fit with room to spare");
-    // at level 1 (29.3 ms) level 0 would take 29.3 x 50 / 44 = 33.3 ms: over 31.3, it stays
-    r = Feed(d, FEL, 60 * W, faster, NONE, Pace::AHEAD);
+    // at level 1 (29.3 ms) level 0 would take 29.3 x 50 / 44 = 33.3 ms: over 31.3, it stays ...
+    r = Feed(d, FEL, 20 * W, faster, NONE, Pace::AHEAD);
     Check(r.ups == 0 && r.downs == 0 && r.level == 1, "level 0 would not fit with room to spare: it stays at 1");
+    // ... until it is measured a second time (3.1.1): it does keep up, though with no room to spare, and is kept; where
+    // it does not, it is left again, for good
+    CDVGuiStep e = d;
+    r = Feed(d, FEL, 200 * W, faster, NONE, Pace::AHEAD);
+    Check(r.ups == 1 && r.downs == 0 && r.level == 0, "... and at 0 once that is seen to keep up");
+    r = Feed(e, FEL, 600 * W, {36.5, 29.3, 20.0, 20.0}, {3, 0, 0, 0}, Pace::AHEAD);
+    Check(r.ups == 1 && r.downs == 1 && r.level == 1, "... or at 1, where it does not");
   }
   {
     // up to a level that does not keep up after all: down again, and the wait doubles

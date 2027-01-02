@@ -1,0 +1,841 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 01 Jan 2027 18:05:30 +0000
+Subject: [PATCH] renderer: halve an image as it is read, where that is asked for
+
+An image shown at half its size along an axis (an eye of a 3840x2160 3D
+video, or a 3840x2160 picture on a 1920x1080 display) was decoded at its own
+size into a texture that the scaler reads, and with the precision that
+Hades asks for that is 133 MB written and read again for each eye. On a GPU
+that shares the memory of the PC it was most of the time of the picture:
+zombie10k (AVSForum) found it on a Radeon 890M, where a Dolby Vision 3D
+video at 48 Hz took 16.7 to 17.4 ms of the 20.8 that it has.
+
+With pl_render_params.halve_in_reader each pixel of the half reads, decodes
+and adds the four samples that it is made of itself. The decoding is the one
+of every other image, as a function that is called four times; the chroma of
+the four comes from one set of reads, with the weights that the upscaler of
+the planes has at each place; and the light of Dolby Vision is taken as it
+is decoded, not to ST 2084 and back (pl_color_decode_args.linear).
+
+It is also nearer to the picture. The weights of the scaler come from a
+table of half floats and its reads are between two texels; here they are
+exact.
+Against the same picture in double precision, the furthest sample of an eye
+is at 0.015 of a 10-bit code, where it was at 35 (side by side) and at 85
+(top and bottom), next to hard edges in the dark.
+
+Each sample is decoded twice, so it is not faster on every GPU, and nothing
+uses it unless the caller asks. pl_render_params.halved says whether an
+image is one that it is for.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the files changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/include/libplacebo/renderer.h b/src/include/libplacebo/renderer.h
+--- a/src/include/libplacebo/renderer.h
++++ b/src/include/libplacebo/renderer.h
+@@ -162,6 +162,16 @@ struct pl_render_info {
+ // (2: and PL_DOVI_CCM_LAYER_TEXELS)
+ #define PL_DOVI_CCM_LUMA_READ 2
+ 
++// Hades: `pl_render_params.halve_in_reader` and `halved` exist
++#define PL_HALVE_IN_READER 1
++
++// Hades: how an image was scaled down to half its size (`pl_render_params.halved`)
++enum pl_halved {
++    PL_HALVED_NONE = 0,  // it is not one that `halve_in_reader` is for
++    PL_HALVED_APART,     // it is, and it was read at its own size and then scaled
++    PL_HALVED_IN_READER, // it is, and it was as it was read
++};
++
+ // Hades: what the composer of ETSI GS CCM 001 makes the luma of an image from
+ // (`pl_render_params.dovi_ccm_luma`), for a caller that makes it in the pass
+ // that reads it instead of having it drawn. The sample at the texel p of the
+@@ -535,6 +545,30 @@ struct pl_render_params {
+     // caller may draw again without this. Hades extension.
+     bool dovi_ccm_luma_in_reader;
+ 
++    // An image shown at half its size along an axis (an eye of a picture side by
++    // side or top and bottom, or a 3840x2160 one on a 1920x1080 display) is
++    // otherwise decoded at its own size into a texture, of 32-bit floats with
++    // `min_fbo_precision`, that the scaler reads. With this, where
++    // `downscaler` takes four samples along that axis, each pixel of the half
++    // reads, decodes and brings to linear light the four of them itself, and
++    // adds them with the exact weights of that filter. Each has the chroma that
++    // the upscaler of the planes gives at its place. No texture of the size of
++    // the image is written or read, and each sample is decoded twice, once for
++    // each of the two pixels that take it: which of the two ways is the faster
++    // depends on the GPU. Where both axes are scaled down the other one comes
++    // from a texture of half the size (with exact weights too where it is also
++    // half, by the scaler otherwise). Anywhere else (a
++    // crop, another ratio, planes that are not 4:2:0, a hook, debanding or film
++    // grain before the scaler, rows left out), as without this. If that shader
++    // fails on a GPU the render fails, and the caller may draw again without
++    // this. Hades extension.
++    bool halve_in_reader;
++
++    // Optional. Set by pl_render_image() to how the image was halved: whether
++    // `halve_in_reader` is of any effect for it, and whether it was drawn so.
++    // Hades extension.
++    enum pl_halved *halved;
++
+     // Compose a Dolby Vision image (PL_COLOR_SYSTEM_DOLBYVISION, with the
+     // integer composing metadata `pl_dovi_metadata.ccm`) as the composer of
+     // ETSI GS CCM 001 V1.1.1, clause 5.4, does, with its arithmetic: the luma
+diff --git a/src/include/libplacebo/shaders/colorspace.h b/src/include/libplacebo/shaders/colorspace.h
+--- a/src/include/libplacebo/shaders/colorspace.h
++++ b/src/include/libplacebo/shaders/colorspace.h
+@@ -68,6 +68,12 @@ struct pl_color_decode_args {
+     // add, and the ycc_to_rgb offsets are subtracted as the RPU gives them.
+     // Hades extension.
+     bool dovi_composed;
++
++    // Optional. The caller takes the RGB in linear light too, as
++    // `pl_shader_linearize` gives it: set to whether it was left so, which a
++    // system that is decoded in linear light is (PL_COLOR_SYSTEM_DOLBYVISION),
++    // where that saves the transfer function and its inverse. Hades extension.
++    bool *linear;
+ };
+ 
+ #define pl_color_decode_args(...) (&(struct pl_color_decode_args) { __VA_ARGS__ })
+diff --git a/src/renderer.c b/src/renderer.c
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -3584,12 +3584,548 @@ static bool abort_planes(struct pass_state *pass, struct plane_state planes[4])
+     return false;
+ }
+ 
++// Hades: an image that is halved as it is read
++// (`pl_render_params.halve_in_reader`). The downscaler takes four samples of
++// the image along the axis for each pixel of the half. They are made here in
++// the shader that adds them: each read from the planes at its place, decoded
++// and brought to linear light by a function that is called four times, in
++// place of a texture of the whole image that holds them.
++#define HALVING_TAPS 4
++#define HALVING_SPAN 16
++
++struct halving {
++    int axis;         // the one that is halved here: 0, the columns; 1, the rows
++    bool both;        // ... and then the rows too, from a texture
++    int in[2];        // the size of the image
++    int out[2];       // ... and of what is made of it
++    float weights[HALVING_TAPS]; // of the samples 2 n - 1 to 2 n + 2, for pixel n
++
++    // The chroma of sample `i` of the four, along the axis: the texels
++    // n + chroma_first + k of its planes with the weights chroma[i][k]. Across
++    // the axis they are scaled up first, in a pass of their own, or by the
++    // filter of the GPU where the upscaler is a bilinear one.
++    bool bilinear;
++    int chroma_first, chroma_num;
++    float chroma[HALVING_TAPS][HALVING_SPAN];
++    float chroma_shift[2];
++    pl_tex chroma_tex[4]; // by plane, those of the chroma as they are read
++
++    // The globals that the function of a sample takes: which of the four it
++    // is, the pixel, and the chroma of each
++    ident_t tap, at, uv;
++};
++
++// Whether an image can be: shown whole at exactly half its size along one axis,
++// and not larger than it is along the other, from planes as they come (4:2:0),
++// by a downscaler that takes four samples there, in linear light and with
++// nothing that wants the image at its own size.
++static bool halving_plan(struct pass_state *pass, const struct plane_state planes[4],
++                         struct halving *hv)
++{
++    const struct pl_render_params *params = pass->params;
++    const struct pl_frame *image = &pass->image;
++    const pl_fmt fbofmt = pass->fbofmt[4];
++    *hv = (struct halving) {0};
++    if (!fbofmt || fbofmt->type != PL_FMT_FLOAT || fbofmt->component_depth[0] < 16 ||
++        params->disable_linear_scaling || params->skip_anti_aliasing ||
++        image->lut || image->icc || image->enhancement_layer)
++        return false;
++
++    // (a hook of the decoded colors may be applied to each sample)
++    const uint64_t whole_image = PL_HOOK_NATIVE | PL_HOOK_CHROMA_SCALED | PL_HOOK_LINEAR |
++                                 PL_HOOK_SIGMOID | PL_HOOK_PRE_KERNEL | PL_HOOK_POST_KERNEL;
++    for (int i = 0; i < params->num_hooks; i++) {
++        const struct pl_hook *hook = params->hooks[i];
++        if ((hook->stages & whole_image) ||
++            ((hook->stages & PL_HOOK_RGB) && hook->input != PL_HOOK_SIG_COLOR))
++            return false;
++    }
++
++    const struct plane_state *luma = NULL, *chroma = NULL;
++    for (int i = 0; i < image->num_planes; i++) {
++        const struct plane_state *st = &planes[i];
++        if (!st->type)
++            continue;
++        const pl_tex tex = st->img.tex;
++        if (st->plane.flipped || st->plane.address_mode ||
++            (tex && (tex->sampler_type != PL_SAMPLER_NORMAL ||
++                     tex->params.format->type == PL_FMT_UINT ||
++                     tex->params.format->type == PL_FMT_SINT)))
++            return false;
++        if (st->type == PLANE_LUMA && !luma && tex && st->plane.components == 1) {
++            luma = st;
++        } else if (st->type == PLANE_CHROMA) {
++            // (two planes of chroma may have been merged, by a shader)
++            if (chroma && (st->img.w != chroma->img.w || st->img.h != chroma->img.h ||
++                           st->plane.shift_x != chroma->plane.shift_x ||
++                           st->plane.shift_y != chroma->plane.shift_y))
++                return false;
++            chroma = chroma ? chroma : st;
++        } else {
++            return false;
++        }
++    }
++    if (!luma || !chroma || luma->plane.shift_x || luma->plane.shift_y)
++        return false;
++
++    const int w = luma->img.w, h = luma->img.h;
++    const int cw = chroma->img.w, ch = chroma->img.h;
++    const pl_rect2df whole = { .x1 = w, .y1 = h };
++    if (!pl_rect2d_eq(image->crop, whole) || 2 * cw != w || 2 * ch != h ||
++        rows_left_out(pass, h) || rows_left_out(pass, ch))
++        return false;
++
++#ifdef PL_HAVE_DOVI
++    // (the samples of an enhancement layer are a texel of its texture each, and
++    // not the sum of eight)
++    const struct ccm_read *read = pass->ccm_read;
++    if (read && read->x.el_ratio == 2 && !read->x.fmt4h)
++        return false;
++#endif
++
++    const int dw = abs(pl_rect_w(pass->dst_rect)), dh = abs(pl_rect_h(pass->dst_rect));
++    if (2 * dw == w && dh > 0 && dh <= h) {
++        hv->axis = 0;
++    } else if (2 * dh == h && dw > 0 && dw <= w) {
++        hv->axis = 1;
++    } else {
++        return false;
++    }
++    hv->both = hv->axis == 0 && 2 * dh == h;
++    hv->in[0] = w;
++    hv->in[1] = h;
++    hv->out[0] = hv->axis ? w : w / 2;
++    hv->out[1] = hv->axis ? h / 2 : h;
++
++    // The weights of the downscaler at the middle of two samples, as
++    // compute_row() gives them to the rows of its texture, and exactly
++    const struct pl_sample_src main_src = { .new_w = dw, .new_h = dh, .rect = whole };
++    const struct sampler_info down = sample_src_info(pass, &main_src, SAMPLER_MAIN);
++    if (down.type != SAMPLER_COMPLEX || down.config->polar)
++        return false;
++    struct pl_filter_config cfg = *down.config;
++    cfg.blur = 2.0f * PL_DEF(cfg.blur, 1.0f);
++    if (2 * (int) ceilf(pl_filter_radius_bound(&cfg)) != HALVING_TAPS)
++        return false;
++    double w4[HALVING_TAPS], sum = 0.0;
++    for (int i = 0; i < HALVING_TAPS; i++)
++        sum += w4[i] = pl_filter_sample(&cfg, i - 1.5);
++    if (!(sum > 0.0))
++        return false;
++    for (int i = 0; i < HALVING_TAPS; i++)
++        hv->weights[i] = w4[i] / sum;
++
++    // The upscaler of the chroma, as the planes are read at the size of the image
++    const float shift[2] = { chroma->plane.shift_x, chroma->plane.shift_y };
++    const struct pl_sample_src chroma_src = {
++        .tex   = chroma->img.tex,
++        .new_w = w,
++        .new_h = h,
++        .rect  = {
++            .x0 = -shift[0] / 2, .x1 = (w - shift[0]) / 2,
++            .y0 = -shift[1] / 2, .y1 = (h - shift[1]) / 2,
++        },
++    };
++    const struct sampler_info up = sample_src_info(pass, &chroma_src, SAMPLER_PLANE);
++    if (up.type == SAMPLER_DIRECT) {
++        if (!chroma->img.tex || !(chroma->img.tex->params.format->caps & PL_FMT_CAP_LINEAR))
++            return false;
++        cfg = pl_filter_bilinear;
++        hv->bilinear = true;
++    } else if (up.type == SAMPLER_COMPLEX && !up.config->polar &&
++               !PL_DEF(up.config->antiring, params->antiringing_strength)) {
++        cfg = *up.config;
++    } else {
++        return false;
++    }
++    memcpy(hv->chroma_shift, shift, sizeof(shift));
++    cfg.blur = PL_DEF(cfg.blur, 1.0f);
++    const float bound = pl_filter_radius_bound(&cfg);
++    if (!(bound > 0.0f) || bound > HALVING_SPAN / 4)
++        return false;
++
++    // Sample 2 n - 1 + i is at the texel n + at of the chroma
++    const int taps = 2 * (int) ceilf(bound);
++    double at[HALVING_TAPS];
++    for (int i = 0; i < HALVING_TAPS; i++)
++        at[i] = (i - 1) / 2.0 + 0.25 - shift[hv->axis] / 2.0 - 0.5;
++    const int lo = floor(at[0]) - (taps / 2 - 1);
++    double table[HALVING_TAPS][HALVING_SPAN] = {0};
++    int first = HALVING_SPAN, last = -1;
++    for (int i = 0; i < HALVING_TAPS; i++) {
++        const double base = floor(at[i]), off = at[i] - base;
++        double total = 0.0;
++        for (int n = 0; n < taps; n++) {
++            const int k = (int) base - (taps / 2 - 1) + n - lo;
++            if (k < 0 || k >= HALVING_SPAN)
++                return false;
++            total += table[i][k] = pl_filter_sample(&cfg, n - (taps / 2 - 1) - off);
++        }
++        if (!(total > 0.0))
++            return false;
++        // (a texel at a zero of the filter is not read)
++        for (int k = 0; k < HALVING_SPAN; k++) {
++            table[i][k] /= total;
++            if (fabs(table[i][k]) < 1e-9) {
++                table[i][k] = 0.0;
++                continue;
++            }
++            first = PL_MIN(first, k);
++            last = PL_MAX(last, k);
++        }
++    }
++    hv->chroma_first = first + lo;
++    hv->chroma_num = last - first + 1;
++    for (int i = 0; i < HALVING_TAPS; i++) {
++        for (int k = first; k <= last; k++)
++            hv->chroma[i][k - first] = table[i][k];
++    }
++    return true;
++}
++
++// A plane of the chroma scaled up across the axis, by the sampler of the planes
++static pl_tex halving_across(struct pass_state *pass, const struct halving *hv,
++                             const struct plane_state *st, int plane)
++{
++    pl_renderer rr = pass->rr;
++    const pl_tex tex = st->img.tex;
++    struct pl_sample_src src = {
++        .tex        = tex,
++        .components = st->plane.components,
++        .new_w      = tex->params.w,
++        .new_h      = tex->params.h,
++        .rect       = { .x1 = tex->params.w, .y1 = tex->params.h },
++    };
++    if (hv->axis) {
++        src.new_w = hv->in[0];
++        src.rect.x0 = -hv->chroma_shift[0] / 2;
++        src.rect.x1 = (hv->in[0] - hv->chroma_shift[0]) / 2;
++    } else {
++        src.new_h = hv->in[1];
++        src.rect.y0 = -hv->chroma_shift[1] / 2;
++        src.rect.y1 = (hv->in[1] - hv->chroma_shift[1]) / 2;
++    }
++
++    struct img img = {
++        .sh    = pl_dispatch_begin(rr->dp),
++        .w     = src.new_w,
++        .h     = src.new_h,
++        .comps = src.components,
++    };
++    dispatch_sampler(pass, img.sh, &rr->samplers_src[plane], SAMPLER_PLANE, NULL, &src);
++    const pl_tex out = img_tex(pass, &img);
++    pl_dispatch_abort(rr->dp, &img.sh);
++    return out;
++}
++
++// The chroma as halving_sum() reads it. Before the image is decoded: the
++// upscaler of composed planes is that of pass->plane_upscaler until then
++static bool halving_chroma(struct pass_state *pass, struct plane_state planes[4],
++                           struct halving *hv)
++{
++    for (int i = 0; i < pass->image.num_planes; i++) {
++        if (planes[i].type != PLANE_CHROMA)
++            continue;
++        if (!img_tex(pass, &planes[i].img))
++            return false;
++        hv->chroma_tex[i] = hv->bilinear ? planes[i].img.tex
++                                         : halving_across(pass, hv, &planes[i], i);
++        if (!hv->chroma_tex[i])
++            return false;
++    }
++    return true;
++}
++
++// The function of a sample: its luma, read or composed at its place, and the
++// chroma that halving_sum() made for it
++static pl_shader halving_sample(struct pass_state *pass, struct plane_state planes[4],
++                                struct halving *hv)
++{
++    pl_shader sh = pl_dispatch_begin_ex(pass->rr->dp, true);
++    if (!sh_require(sh, PL_SHADER_SIG_NONE, hv->out[0], hv->out[1]))
++        goto error;
++
++    sh_describe(sh, "a sample of the image, as it is halved");
++    hv->tap = sh_fresh(sh, "halving_tap");
++    hv->at = sh_fresh(sh, "halving_at");
++    hv->uv = sh_fresh(sh, "halving_uv");
++    GLSLH("int "$"; ivec2 "$"; vec4 "$"[%d]; \n", hv->tap, hv->at, hv->uv, HALVING_TAPS);
++    const char along = hv->axis ? 'y' : 'x';
++    GLSL("vec4 color = "$"["$"];                     \n"
++         "{                                          \n"
++         "ivec2 p = "$";                             \n"
++         "p.%c = clamp(2 * p.%c - 1 + "$", 0, %d);   \n",
++         hv->uv, hv->tap, hv->at, along, along, hv->tap, hv->in[hv->axis] - 1);
++
++    for (int i = 0; i < pass->image.num_planes; i++) {
++        struct plane_state *st = &planes[i];
++        if (st->type != PLANE_LUMA)
++            continue;
++        struct pl_color_repr repr = st->img.repr;
++        const float scale = pl_color_repr_normalize(&repr);
++#ifdef PL_HAVE_DOVI
++        if (pass->ccm_read && i == 0) {
++            struct ccm_binds binds = {0};
++            ccm_luma_sample(sh, &pass->ccm_read->x, &binds, pass->ccm_read->elv);
++            if (scale != 1.0f)
++                GLSL("color.x *= "$"; \n", SH_FLOAT(scale));
++            continue;
++        }
++#endif
++        ident_t tex = sh_bind(sh, st->img.tex, PL_TEX_ADDRESS_CLAMP, PL_TEX_SAMPLE_NEAREST,
++                              "halving_luma", NULL, NULL, NULL);
++        if (!tex)
++            goto error;
++        GLSL("color.x = "$" * texelFetch("$", p, 0)[%d]; \n",
++             SH_FLOAT(scale), tex, st->fmt->sample_order[0]);
++    }
++    GLSL("} \n");
++    return sh;
++
++error:
++    pl_dispatch_abort(pass->rr->dp, &sh);
++    return NULL;
++}
++
++// The rows of an image whose columns were halved as they were read, halved too:
++// from a texture of half the image, with the same exact weights
++static bool halving_rows(struct pass_state *pass, const struct halving *hv)
++{
++    struct img *img = &pass->img;
++    const pl_tex tex = img_tex(pass, img);
++    if (!tex)
++        return false;
++
++    pl_shader sh = pl_dispatch_begin_ex(pass->rr->dp, true);
++    ident_t pos = NULL_IDENT, id = NULL_IDENT;
++    if (sh_require(sh, PL_SHADER_SIG_NONE, img->w, img->h / 2)) {
++        sh_describe(sh, "halved rows");
++        id = sh_bind(sh, tex, PL_TEX_ADDRESS_CLAMP, PL_TEX_SAMPLE_NEAREST,
++                     "halved", NULL, &pos, NULL);
++    }
++    if (!id) {
++        pl_dispatch_abort(pass->rr->dp, &sh);
++        return false;
++    }
++
++    GLSL("vec4 color = vec4(0.0, 0.0, 0.0, 1.0);   \n"
++         "{                                        \n"
++         "ivec2 p = ivec2("$" * vec2(%d.0, %d.0)); \n"
++         "PRECISE vec3 sum = vec3(0.0);            \n",
++         pos, img->w, img->h / 2);
++    for (int t = 0; t < HALVING_TAPS; t++)
++        GLSL("sum += "$" * texelFetch("$", ivec2(p.x, clamp(2 * p.y + %d, 0, %d)), 0).rgb; \n",
++             SH_FLOAT(hv->weights[t]), id, t - 1, img->h - 1);
++    GLSL("color.rgb = sum; \n"
++         "}                \n");
++
++    img->tex = NULL;
++    img->sh = sh;
++    img->h /= 2;
++    img->rect.y1 = img->h;
++    return true;
++}
++
++// The shader that makes the half: the chroma of the four samples, and their sum
++static bool halving_sum(struct pass_state *pass, struct plane_state planes[4],
++                        struct halving *hv)
++{
++    pl_renderer rr = pass->rr;
++    struct img *img = &pass->img;
++    pl_shader_linearize(img_sh(pass, img), &img->color);
++    img->color.transfer = PL_COLOR_TRC_LINEAR;
++
++    pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
++    const int along = hv->axis, across = !along;
++    const char *const type = hv->axis ? "halved rows, as they are read"
++                                      : "halved columns, as they are read";
++    ident_t sample = NULL_IDENT, pos = NULL_IDENT;
++    if (!sh_require(sh, PL_SHADER_SIG_NONE, hv->out[0], hv->out[1]) ||
++        !(sample = sh_subpass(sh, img->sh)))
++        goto error;
++
++    sh_describe(sh, type);
++    for (int i = 0; i < pass->image.num_planes; i++) {
++        const struct plane_state *st = &planes[i];
++        const pl_tex tex = hv->chroma_tex[i];
++        if (!tex)
++            continue;
++        const bool begun = pos;
++        ident_t id = sh_bind(sh, tex, PL_TEX_ADDRESS_CLAMP,
++                             hv->bilinear ? PL_TEX_SAMPLE_LINEAR : PL_TEX_SAMPLE_NEAREST,
++                             "halving_chroma", NULL, begun ? NULL : &pos, NULL);
++        if (!id)
++            goto error;
++        if (!begun) {
++            // (`n` the pixel along the axis, `m` across it)
++            GLSL("vec4 color = vec4(0.0, 0.0, 0.0, 1.0);    \n"
++                 "{                                         \n"
++                 ""$" = ivec2("$" * vec2(%d.0, %d.0));      \n"
++                 "int n = "$".%c, m = "$".%c;               \n",
++                 hv->at, pos, hv->out[0], hv->out[1],
++                 hv->at, "xy"[along], hv->at, "xy"[across]);
++            for (int t = 0; t < HALVING_TAPS; t++)
++                GLSL(""$"[%d] = vec4(0.0, 0.0, 0.0, 1.0); \n", hv->uv, t);
++        }
++
++        // the components of this plane, in the order of their channels
++        struct pl_color_repr repr = st->img.repr;
++        const float scale = pl_color_repr_normalize(&repr);
++        char from[3] = {0}, into[3] = {0};
++        int comps = 0;
++        for (int c = 0; c < st->plane.components && comps < 2; c++) {
++            const int channel = st->plane.component_mapping[c];
++            if (channel != PL_CHANNEL_CB && channel != PL_CHANNEL_CR)
++                continue;
++            from[comps] = "xyzw"[st->fmt->sample_order[c]];
++            into[comps++] = "xyz"[channel];
++        }
++        if (!comps)
++            continue;
++        const char *const vec = comps == 2 ? "vec2" : "float";
++        GLSL("{                \n"
++             "%s t;            \n", vec);
++        for (int k = 0; k < hv->chroma_num; k++) {
++            const int off = hv->chroma_first + k;
++            const int size[2] = { tex->params.w, tex->params.h };
++            if (hv->bilinear) {
++                // (the filter of the GPU across the axis, at the texel along it)
++                const double one = 1.0 / size[across];
++                const double start = (0.5 - hv->chroma_shift[across]) / 2.0;
++                GLSL("t = textureLod("$", vec2((float(n) + "$") * "$", float(m) * "$" + "$")%s, 0.0).%s; \n",
++                     id, SH_FLOAT(off + 0.5), SH_FLOAT(1.0 / size[along]), SH_FLOAT(0.5 * one),
++                     SH_FLOAT(start * one), along ? ".yx" : "", from);
++            } else {
++                GLSL("t = texelFetch("$", ivec2(clamp(n + %d, 0, %d), m)%s, 0).%s; \n",
++                     id, off, size[along] - 1, along ? ".yx" : "", from);
++            }
++            for (int s = 0; s < HALVING_TAPS; s++) {
++                if (hv->chroma[s][k])
++                    GLSL(""$"[%d].%s += "$" * t; \n", hv->uv, s, into,
++                         SH_FLOAT(scale * hv->chroma[s][k]));
++            }
++        }
++        GLSL("} \n");
++    }
++
++    // The samples past the edges are those at them
++    GLSL("if (n == 0)                     \n"
++         "    "$"[0] = "$"[1];            \n"
++         "if (n == %d)                    \n"
++         "    "$"[%d] = "$"[%d];          \n"
++         "PRECISE vec3 sum = vec3(0.0);   \n",
++         hv->uv, hv->uv, hv->out[along] - 1,
++         hv->uv, HALVING_TAPS - 1, hv->uv, HALVING_TAPS - 2);
++    for (int t = 0; t < HALVING_TAPS; t++) {
++        GLSL(""$" = %d;                 \n"
++             "sum += "$" * "$"().rgb;   \n",
++             hv->tap, t, SH_FLOAT(hv->weights[t]), sample);
++    }
++    GLSL("color.rgb = sum; \n"
++         "}                \n");
++
++    pl_dispatch_abort(rr->dp, &img->sh);
++    img->sh = sh;
++    img->w = hv->out[0];
++    img->h = hv->out[1];
++    img->rect = (pl_rect2df) { .x1 = img->w, .y1 = img->h };
++    return !hv->both || halving_rows(pass, hv);
++
++error:
++    pl_dispatch_abort(rr->dp, &sh);
++    return false;
++}
++
++// The color of the image as read: from its planes' signal to RGB. Hades: of its
++// own, for the image that is halved as it is read. `linear`: it may be left in
++// linear light, which its transfer then says.
++static void pass_decode_image(struct pass_state *pass, bool dovi_composed, bool linear)
++{
++    const struct pl_render_params *params = pass->params;
++    struct pl_frame *image = &pass->image;
++    pl_renderer rr = pass->rr;
++
++    pass_hook(pass, &pass->img, PL_HOOK_NATIVE);
++
++    // Apply LUT logic and colorspace conversion
++    enum pl_lut_type lut_type = guess_frame_lut_type(image, false);
++    pl_shader sh = img_sh(pass, &pass->img);
++    bool needs_conversion = true, in_light = false;
++
++    if (lut_type == PL_LUT_NATIVE || lut_type == PL_LUT_CONVERSION) {
++        // Fix bit depth normalization before applying LUT
++        float scale = pl_color_repr_normalize(&pass->img.repr);
++        GLSL("color *= vec4("$"); \n", SH_FLOAT(scale));
++        pl_shader_custom_lut(sh, image->lut, &rr->lut_state[LUT_IMAGE]);
++
++        if (lut_type == PL_LUT_CONVERSION) {
++            pass->img.repr.sys = PL_COLOR_SYSTEM_RGB;
++            pass->img.repr.levels = PL_COLOR_LEVELS_FULL;
++            needs_conversion = false;
++        }
++    }
++
++    if (needs_conversion) {
++        if (pass->img.repr.sys == PL_COLOR_SYSTEM_XYZ) {
++            // XYZ is decoded in linear light, into the frame's tagged primaries
++            pl_shader_linearize(sh, &pass->img.color);
++            pass->img.color.transfer = PL_COLOR_TRC_LINEAR;
++        }
++
++        pl_shader el_sh = NULL;
++#ifdef PL_HAVE_DOVI
++        bool compose_el = image->enhancement_layer &&
++                          pass->img.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
++                          pass->img.repr.dovi &&
++                          pass->img.repr.dovi->nlq_active;
++        if (compose_el) {
++            el_sh = sample_el(pass, image->enhancement_layer);
++            if (!el_sh) {
++                PL_ERR(rr, "Failed sampling enhancement layer; "
++                           "falling back to base-layer-only rendering");
++                rr->errors |= PL_RENDER_ERR_SAMPLING;
++            }
++        }
++#endif
++        pl_shader_decode_color_ex(sh, pl_color_decode_args(
++            .repr              = &pass->img.repr,
++            .primaries         = pass->img.color.primaries,
++            .color_adjustment  = params->color_adjustment,
++            .enhancement_layer = el_sh,
++            .dovi_composed     = dovi_composed,
++            .linear            = linear ? &in_light : NULL,
++        ));
++        if (in_light)
++            pass->img.color.transfer = PL_COLOR_TRC_LINEAR;
++        pl_dispatch_abort(rr->dp, &el_sh);
++    }
++
++    if (lut_type == PL_LUT_NORMALIZED)
++        pl_shader_custom_lut(sh, image->lut, &rr->lut_state[LUT_IMAGE]);
++
++    // A main PL_LUT_CONVERSION LUT overrides ICC profiles
++    bool main_lut_override = params->lut && params->lut_type == PL_LUT_CONVERSION;
++    if (image->icc && !main_lut_override) {
++        pl_shader_set_alpha(sh, &pass->img.repr, PL_ALPHA_INDEPENDENT);
++        pl_icc_decode(sh, image->icc, &rr->icc_state[ICC_IMAGE], &pass->img.color);
++    }
++
++    // Pre-multiply alpha channel before the rest of the pipeline, to avoid
++    // bleeding colors from transparent regions into non-transparent regions
++    pl_shader_set_alpha(sh, &pass->img.repr, PL_ALPHA_PREMULTIPLIED);
++
++    pass->plane_upscaler = NULL;
++    pass_hook(pass, &pass->img, PL_HOOK_RGB);
++}
++
+ // This scales and merges all of the source images, and initializes pass->img.
+ static bool pass_read_image(struct pass_state *pass)
+ {
+     const struct pl_render_params *params = pass->params;
+     struct pl_frame *image = &pass->image;
+     pl_renderer rr = pass->rr;
++    if (params->halved)
++        *params->halved = PL_HALVED_NONE;
+ 
+     // Hades: a Dolby Vision image composed as ETSI GS CCM 001 does: its planes
+     // are the composed ones from here on
+@@ -3857,6 +4393,34 @@ static bool pass_read_image(struct pass_state *pass)
+         }
+     }
+ 
++    // Hades: an image that is halved as it is read
++    struct halving hv;
++    if (halving_plan(pass, planes, &hv)) {
++        if (params->halved)
++            *params->halved = params->halve_in_reader ? PL_HALVED_IN_READER : PL_HALVED_APART;
++        if (params->halve_in_reader) {
++            struct pl_color_repr repr = ref->img.repr;
++            pl_color_repr_normalize(&repr);
++            if (!halving_chroma(pass, planes, &hv))
++                return abort_planes(pass, planes);
++            // (the planes have no shaders of their own to give back any more)
++            pass->img = (struct img) {
++                .sh     = halving_sample(pass, planes, &hv),
++                .w      = hv.out[0],
++                .h      = hv.out[1],
++                .repr   = repr,
++                .color  = image->color,
++                .comps  = repr.alpha == PL_ALPHA_NONE ? 3 : 4,
++                .rect   = { .x1 = hv.out[0], .y1 = hv.out[1] },
++                .unique = true,
++            };
++            if (!pass->img.sh)
++                return false;
++            pass_decode_image(pass, dovi_composed, true);
++            return halving_sum(pass, planes, &hv);
++        }
++    }
++
+     pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
+     sh_require(sh, PL_SHADER_SIG_NONE, 0, 0);
+ 
+@@ -4030,75 +4594,7 @@ static bool pass_read_image(struct pass_state *pass)
+     // Update the reference rect to our adjusted image coordinates
+     pass->ref_rect = pass->img.rect;
+ 
+-    pass_hook(pass, &pass->img, PL_HOOK_NATIVE);
+-
+-    // Apply LUT logic and colorspace conversion
+-    enum pl_lut_type lut_type = guess_frame_lut_type(image, false);
+-    sh = img_sh(pass, &pass->img);
+-    bool needs_conversion = true;
+-
+-    if (lut_type == PL_LUT_NATIVE || lut_type == PL_LUT_CONVERSION) {
+-        // Fix bit depth normalization before applying LUT
+-        float scale = pl_color_repr_normalize(&pass->img.repr);
+-        GLSL("color *= vec4("$"); \n", SH_FLOAT(scale));
+-        pl_shader_custom_lut(sh, image->lut, &rr->lut_state[LUT_IMAGE]);
+-
+-        if (lut_type == PL_LUT_CONVERSION) {
+-            pass->img.repr.sys = PL_COLOR_SYSTEM_RGB;
+-            pass->img.repr.levels = PL_COLOR_LEVELS_FULL;
+-            needs_conversion = false;
+-        }
+-    }
+-
+-    if (needs_conversion) {
+-        if (pass->img.repr.sys == PL_COLOR_SYSTEM_XYZ) {
+-            // XYZ is decoded in linear light, into the frame's tagged primaries
+-            pl_shader_linearize(sh, &pass->img.color);
+-            pass->img.color.transfer = PL_COLOR_TRC_LINEAR;
+-        }
+-
+-        pl_shader el_sh = NULL;
+-#ifdef PL_HAVE_DOVI
+-        bool compose_el = image->enhancement_layer &&
+-                          pass->img.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
+-                          pass->img.repr.dovi &&
+-                          pass->img.repr.dovi->nlq_active;
+-        if (compose_el) {
+-            el_sh = sample_el(pass, image->enhancement_layer);
+-            if (!el_sh) {
+-                PL_ERR(rr, "Failed sampling enhancement layer; "
+-                           "falling back to base-layer-only rendering");
+-                rr->errors |= PL_RENDER_ERR_SAMPLING;
+-            }
+-        }
+-#endif
+-        pl_shader_decode_color_ex(sh, pl_color_decode_args(
+-            .repr              = &pass->img.repr,
+-            .primaries         = pass->img.color.primaries,
+-            .color_adjustment  = params->color_adjustment,
+-            .enhancement_layer = el_sh,
+-            .dovi_composed     = dovi_composed,
+-        ));
+-        pl_dispatch_abort(rr->dp, &el_sh);
+-    }
+-
+-    if (lut_type == PL_LUT_NORMALIZED)
+-        pl_shader_custom_lut(sh, image->lut, &rr->lut_state[LUT_IMAGE]);
+-
+-    // A main PL_LUT_CONVERSION LUT overrides ICC profiles
+-    bool main_lut_override = params->lut && params->lut_type == PL_LUT_CONVERSION;
+-    if (image->icc && !main_lut_override) {
+-        pl_shader_set_alpha(sh, &pass->img.repr, PL_ALPHA_INDEPENDENT);
+-        pl_icc_decode(sh, image->icc, &rr->icc_state[ICC_IMAGE], &pass->img.color);
+-    }
+-
+-    // Pre-multiply alpha channel before the rest of the pipeline, to avoid
+-    // bleeding colors from transparent regions into non-transparent regions
+-    pl_shader_set_alpha(sh, &pass->img.repr, PL_ALPHA_PREMULTIPLIED);
+-
+-    pass->plane_upscaler = NULL;
+-    pass_hook(pass, &pass->img, PL_HOOK_RGB);
+-    sh = NULL;
++    pass_decode_image(pass, dovi_composed, false);
+     return true;
+ }
+ 
+@@ -5952,6 +6448,7 @@ static struct params_info render_params_info(const struct pl_render_params *para
+     CLEAR(params.dynamic_constants);
+     CLEAR(params.info_callback);
+     CLEAR(params.info_priv);
++    CLEAR(params.halved);
+ 
+     pl_hash_merge(&info.hash, pl_var_hash(params));
+     return info;
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -614,6 +614,12 @@ void pl_shader_decode_color_ex(pl_shader sh,
+         sh_dovi_compose_nlq(sh, repr->dovi, el);
+     }
+ 
++    // Hades: (an adjustment of the gamma takes the signal)
++    const bool linear = args->linear && repr->sys == PL_COLOR_SYSTEM_DOLBYVISION &&
++                        (!params || params->gamma == 1);
++    if (args->linear)
++        *args->linear = linear;
++
+     enum pl_color_system orig_sys = repr->sys;
+     pl_transform3x3 tr = pl_color_repr_decode_ex(repr, pl_color_repr_decode_params(
+         .adjustment = params,
+@@ -751,8 +757,10 @@ void pl_shader_decode_color_ex(pl_shader sh,
+                 dovi_prim = n;
+         }
+         if (dovi_prim == 0) {
+-            GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n");
+-            break;
++            if (!linear) {
++                GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n");
++                break;
++            }
+         } else if (dovi_prim > 0) {
+             for (int i = 0; i < 3; i++) {
+                 for (int j = 0; j < 3; j++)
+@@ -762,11 +770,6 @@ void pl_shader_decode_color_ex(pl_shader sh,
+             pl_matrix3x3_mul(&dovi_lms2rgb, &repr->dovi->linear);
+         }
+ 
+-        ident_t mat = sh_var(sh, (struct pl_shader_var) {
+-            .var = pl_var_mat3("lms2rgb"),
+-            .data = PL_TRANSPOSE_3X3(dovi_lms2rgb.m),
+-        });
+-
+         // PQ EOTF, of the signal clamped to its domain, [0, 1] (SMPTE ST
+         // 2084), as upstream clamps it.
+         //
+@@ -796,11 +799,22 @@ void pl_shader_decode_color_ex(pl_shader sh,
+              "                / (vec3(%f) + vec3(%f) * dovi_q), vec3(%f)); \n"
+              "} \n",
+              1.0 / PQ_M2, 1.0 - PQ_C1, PQ_C2 - PQ_C3, PQ_C3, 1.0 / PQ_M1);
++        if (dovi_prim != 0) {
++            ident_t mat = sh_var(sh, (struct pl_shader_var) {
++                .var = pl_var_mat3("lms2rgb"),
++                .data = PL_TRANSPOSE_3X3(dovi_lms2rgb.m),
++            });
++            GLSL("// LMS matrix                   \n"
++                 "color.rgb = "$" * color.rgb;    \n", mat);
++        }
++        if (linear) {
++            // (what pl_shader_linearize() makes of the signal of that light)
++            GLSL("color.rgb = max(color.rgb, 0.0) * "$"; \n",
++                 SH_FLOAT(10000.0 / PL_COLOR_SDR_WHITE));
++            break;
++        }
+         ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
+-#pragma GLSL                                                                    \
+-        /* LMS matrix */                                                        \
+-        color.rgb = $mat * color.rgb;                                           \
+-        color.rgb = $pq_eotf_inv(color.rgb);
++#pragma GLSL color.rgb = $pq_eotf_inv(color.rgb);
+         break;
+ #else
+         SH_FAIL(sh, "libplacebo was compiled without support for dolbyvision reshaping");

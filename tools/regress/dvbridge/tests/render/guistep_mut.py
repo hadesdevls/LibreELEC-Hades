@@ -21,7 +21,11 @@ MUTS = {
     # no settling at the start of a video
     'M5-no-settle': ('static constexpr double SETTLE_MS = 2000;', 'static constexpr double SETTLE_MS = 0;'),
     # no wait before going up
-    'M6-no-wait': ('if (above < 0 || f.sinceDown < f.releaseWait)', 'if (above < 0)'),
+    'M6-no-wait': ('f.back.Up(f.sinceDown, f.releaseWait, f.sure[at])', 'f.back.Up(1u << 30, 1440, f.sure[at])'),
+    # how two levels compare believed from once (3.1.1)
+    'M22-measured-once': ('f.back.Up(f.sinceDown, f.releaseWait, f.sure[at])', 'f.back.Up(f.sinceDown, f.releaseWait, true)'),
+    # ... or measured again and again
+    'M23-never-sure': ('          f.sure[static_cast<size_t>(below)] = true;', '          f.sure[static_cast<size_t>(below)] = false;'),
     # the wait does not double
     'M7-no-double': ('f.releaseWait = std::min(2 * f.releaseWait, RELEASE_MAX_WAIT);', 'f.releaseWait = RELEASE_WAIT;'),
     # unknown: level 0 instead of the base

@@ -1,0 +1,80 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 01 Jan 2027 18:05:30 +0000
+Subject: [PATCH] renderer: compose the luma where a bilinear chroma is read
+
+The luma of a composed Dolby Vision picture is made in the shader that
+reads it, and not in a pass of its own, only where a filter with a kernel
+scaled up its chroma. The step-down level that reads the chroma with the
+bilinear filter of the GPU, meant to be the lightest, therefore drew a pass
+more, over the whole picture into 32-bit floats: a Radeon 890M took longer
+with it than with the faithful picture (measured by zombie10k, AVSForum).
+
+What kept them apart was the size of that shader, which a filter with a
+kernel fixes and a bilinear one leaves open. The luma fixes it now. Only
+where the scaler samples the picture as it is drawn is it still drawn apart,
+since a shader of a fixed size would need a texture there.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the files changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/include/libplacebo/renderer.h b/src/include/libplacebo/renderer.h
+--- a/src/include/libplacebo/renderer.h
++++ b/src/include/libplacebo/renderer.h
+@@ -526,12 +526,13 @@ struct pl_render_params {
+     // With `dovi_ccm`, where the composed planes are drawn on by this renderer:
+     // the luma is composed in the shader that reads it, where that reads each
+     // sample at its place (an image that is not cropped, whose chroma a filter
+-    // with a kernel scales up, and that no hook, debanding or caller's texture
+-    // takes the luma plane of), instead of in a pass of its own into a texture
+-    // of 32-bit floats: the same values, a pass over the whole picture and its
+-    // texture less. Anywhere else, as without this. That shader reads up to
+-    // two textures more; if it fails on a GPU the render fails, and the caller
+-    // may draw again without this. Hades extension.
++    // with a kernel scales up, or a bilinear one where the scaler does not
++    // sample the image as it is drawn, and that no hook, debanding or caller's
++    // texture takes the luma plane of), instead of in a pass of its own into a
++    // texture of 32-bit floats: the same values, a pass over the whole picture
++    // and its texture less. Anywhere else, as without this. That shader reads
++    // up to two textures more; if it fails on a GPU the render fails, and the
++    // caller may draw again without this. Hades extension.
+     bool dovi_ccm_luma_in_reader;
+ 
+     // Compose a Dolby Vision image (PL_COLOR_SYSTEM_DOLBYVISION, with the
+diff --git a/src/renderer.c b/src/renderer.c
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -2448,7 +2448,21 @@ static bool ccm_luma_readable(struct pass_state *pass, const struct ccm_ctx *x)
+         },
+     };
+     const struct sampler_info info = sample_src_info(pass, &src, SAMPLER_PLANE);
+-    return info.type == SAMPLER_COMPLEX;
++    if (info.type == SAMPLER_COMPLEX)
++        return true;
++
++    // A chroma that the GPU's filter scales up leaves the size of that shader
++    // open. The luma fixes it, which costs nothing but where the main scaler
++    // samples the image as it is drawn: it would need a texture of it.
++    if (info.type != SAMPLER_DIRECT)
++        return false;
++    const struct pl_sample_src main_src = {
++        .new_w = abs(pl_rect_w(pass->dst_rect)),
++        .new_h = abs(pl_rect_h(pass->dst_rect)),
++        .rect  = image->crop,
++    };
++    const struct sampler_info scaler = sample_src_info(pass, &main_src, SAMPLER_MAIN);
++    return scaler.dir == SAMPLER_NOOP || scaler.type != SAMPLER_DIRECT;
+ }
+ 
+ // The shader that makes it, for the reader of the plane at `src`
+@@ -3878,6 +3892,10 @@ static bool pass_read_image(struct pass_state *pass)
+     // shader, and so of the shader that reads the planes: only then may a plane
+     // that needs no scaling be read texel by texel (dispatch_sampler())
+     bool fixed_size = false;
++#ifdef PL_HAVE_DOVI
++    // (the luma composed there fixes it: ccm_luma_readable())
++    fixed_size = pass->ccm_read;
++#endif
+     for (int i = 0; i < image->num_planes; i++) {
+         const struct plane_state *st = &planes[i];
+         if (!st->type)

@@ -36,8 +36,9 @@
 # at the picture of a frame that goes out natively, composed or drawn aside (stage preview), how many passes draw a
 # frame of Dolby Vision, and that those left out change no byte (stage passes), a picture for output as HDR10 or SDR
 # drawn at once into the window (stage atonce), the mapping to a display against the same mapping in double precision
-# (stage tonelight), Dolby Vision at 1920x1080 for an output that has no 3840x2160 (stage raster1080), and a GPU that
-# refuses a pass of the renderer (stage refused).
+# (stage tonelight), Dolby Vision at 1920x1080 for an output that has no 3840x2160 (stage raster1080), a GPU that
+# refuses a pass of the renderer (stage refused), and a picture shown at half its size, halved as it is read, against the
+# same picture in double precision (stage halving).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -60,7 +61,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui sent p84gpu lut3d lutsdr hand meter stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits darkbars llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llrgb llhdr10plus trims p5cover guifold guisource blacklift headroom brighter dtm scopeaside preview passes atonce plainchroma tonelight raster1080 inshape refused"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui sent p84gpu lut3d lutsdr hand meter stereo3d stereo3drepeat hlg8 reuse tunnelpack llnits darkbars llcurve dvdefaults l1min sdrshadows l1order scenebright cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llrgb llhdr10plus trims p5cover guifold guisource blacklift headroom brighter dtm scopeaside preview passes atonce plainchroma plainstep tonelight raster1080 inshape refused halving"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -628,8 +629,8 @@ stage_gui() {
       echo "MUTATIONS: $caught of $total caught"
     else echo "$names"; fi; } > "$L" 2>&1
   rg_rm "$O/mut"
-  if grep -q '^ALL PASSED: 6121978 of 6121978 checks' "$L" && grep -q '^MUTATIONS: 21 of 21 caught' "$L"; then
-    rg_item gui-step PASSED "6121978 of 6121978 checks, those of scenes that change also for the frames without GUI elements; mutants 21 of 21 caught"
+  if grep -q '^ALL PASSED: 6215919 of 6215919 checks' "$L" && grep -q '^MUTATIONS: 23 of 23 caught' "$L"; then
+    rg_item gui-step PASSED "6215919 of 6215919 checks, those of scenes that change also for the frames without GUI elements; mutants 23 of 23 caught"
   else
     rg_item gui-step FAILED "$(grep -E '^(ALL PASSED|FAIL|MUTANTS|MUTATIONS|M[0-9]+-.*NOT CAUGHT)' "$L" | head -n 4 | tr '\n' ' ' | cut -c1-200)"
   fi
@@ -3590,6 +3591,51 @@ lp-codes;HDR10, upright edges
 M
 }
 
+# The two steps down of an HDR10 or HLG picture that the bridge draws, for a GPU that cannot keep up with it
+# (plainstep_test.c, 3.1.1, dvbridge_plain::step): which there are for each way that a picture is shown; level 0 the same
+# bytes after the others; each of them another picture, close to it (a film within a Delta E ITP of 0.15 on average; the
+# chart, all edges, 0.15 and 0.8), with no strange sample, and its luma and its chroma in their place. Four mutants must
+# each fail their check: the chroma out of its place, no step at all, steps told for SDR, and the planes made smaller by
+# leaving samples out.
+stage_plainstep() {
+  local K L F O v m want n f args
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/plainstep; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/plainstep_test.c" "$O/t" ||
+    { rg_item plainstep FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  while IFS=';' read -r n f args; do
+    turn; rg_log "$O/$n.log" gpu nice -n 19 timeout 1200 "$O/t" "$IN/$f" $args &
+  done <<'I'
+film;hdr10bl-96.yuv;pq 1000 0 0.15 0.15
+chart-pq;chart-pq.yuv;pq 1000 1000 0.15 0.8
+chart-hlg;chart-hlg.yuv;hlg 0 0 0.15 0.8
+I
+  wait
+  for n in film chart-pq chart-hlg; do
+    v=$(rg_pass "$O/$n.log" '^PASSED: 0 failed$')
+    rg_item "plainstep-$n" "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/$n.log") checks"
+  done
+  rg_rm "$O/t"
+  while IFS=';' read -r m want; do
+    mutant "plainstep-$m" "$TS/mut-plainstep-$m.py" dvbridge_render.c &&
+      rg_bridge "$RG_W/mut/plainstep-$m" "$L" "$F" "$TS/plainstep_test.c" "$O/$m" ||
+      { rg_item "plainstep-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; }
+    rg_log "$O/$m.log" gpu nice -n 19 timeout 1200 "$O/$m" "$IN/hdr10bl-96.yuv" pq 1000 0 0.15 0.15
+    if grep -a -q "^FAIL: .*$want" "$O/$m.log"; then
+      rg_item "plainstep-mutant-$m" PASSED "caught by \"$want\": $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
+    else
+      rg_item "plainstep-mutant-$m" FAILED "NOT CAUGHT by \"$want\": $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
+    fi
+    rg_rm "$O/$m" "$RG_W/mut/plainstep-$m"
+  done <<'M'
+place;the chroma of level 2 in its place
+none;each level another picture
+sdr;as it is: level 0 alone
+coarse;level 2, Delta E ITP
+M
+}
+
 # A picture for output as HDR10 or SDR made as the pixels of the window, kept and put there or drawn there at once,
 # against the bytes of a picture kept as values and copied (atonce_test.c, 3.0), with no number in what a texture or a
 # buffer leaves unwritten (rg_unwritten). Mutants: the threshold of the dither, the range, the order of the rows, what is
@@ -3673,8 +3719,9 @@ M
 }
 
 # A GPU that refuses the passes of libplacebo's renderer (refused_pass_test.c, libplacebo-9998): it says so and goes on,
-# with nothing kept of the frame. Three mutants must each fail: an image left with a texture and a shader, the shaders of
-# the planes never given back, and the picture between the two passes of a scaler never given back.
+# with nothing kept of the frame. Five mutants must each fail: an image left with a texture and a shader, the shaders of
+# the planes never given back, the picture between the two passes of a scaler never given back, and (libplacebo-9999) the
+# chroma of a picture halved as it is read and the shader of the error diffusion never given back.
 stage_refused() {
   local L O v m want text
   L=$(lp) || rg_fail "libplacebo"
@@ -3682,8 +3729,8 @@ stage_refused() {
   refused() { gcc -std=gnu11 -O1 -Wall -Wextra -I"$1/include" "$TS/refused_pass_test.c" "$1/lib/libplacebo.a" -lstdc++ -lm -lpthread -ldl -o "$2" > "$2.build.log" 2>&1; }
   refused "$L" "$O/t" || { rg_item refused FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
   timeout 300 "$O/t" > "$O/refused.log" 2> /dev/null
-  if grep -q '^PASSED: 0 failed$' "$O/refused.log" && [ "$(grep -c '^ok: ' "$O/refused.log")" = 4 ]; then
-    rg_item refused PASSED "a picture as it is, deinterlaced, debanded and with film grain: 1100 frames of each refused, and it goes on"
+  if grep -q '^PASSED: 0 failed$' "$O/refused.log" && [ "$(grep -c '^ok: ' "$O/refused.log")" = 7 ]; then
+    rg_item refused PASSED "a picture as it is, deinterlaced, debanded, with film grain, halved as it is read (two chromas) and with error diffusion: 1100 frames of each refused, and it goes on"
   else rg_item refused FAILED "$(grep '^FAIL' "$O/refused.log" | tr '\n' ' ' | cut -c1-300)"; fi
   while IFS=';' read -r m want text; do
     if ! { v=$(lpvar "refused-$m" "$TS/lp-mut-refused-$m.py") && refused "$v" "$O/$m"; }; then
@@ -3697,7 +3744,72 @@ stage_refused() {
 both;deinterlaced;an image left with a texture and a shader
 planes;as-it-is debanded grain;the shaders of the planes never given back
 between;deinterlaced;the picture between the two passes of a scaler never given back
+halved;halved;the chroma of a picture that is halved as it is read never given back
+diffused;diffused;the shader of the error diffusion never given back
 M
+}
+
+# A picture shown at half its size (an eye of a 3D video, a 3840x2160 one at 1920x1080), halved as it is read
+# (dvbridge_render_set_halving(), libplacebo-9999) and as before, each against the same picture worked out in double
+# precision from the exact composed planes of ccm_ref.c (halving_test.c): with the residual and without, at the first and
+# the last step-down level, and an HDR10 one. Four mutants of the shader must fail; then a GPU that refuses that shader
+# and one that refuses the luma composed as it is read, where only what failed is given up, and two mutants of that.
+stage_halving() {
+  local K L F O v m text want
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  [ -f "$DATA/p51/meta.bin" ] || { rg_item halving FAILED "no pictures (stage data)"; return 1; }
+  O=$RG_W/halving; rg_fresh "$O"
+  gcc -O2 -Wall -o "$O/ccm_ref" "$SRC/ccm_ref.c" && "$O/ccm_ref" "$DATA/p51" "$O/with" > "$O/ref.log" 2>&1 &&
+    "$O/ccm_ref" -n "$DATA/p51" "$O/without" >> "$O/ref.log" 2>&1 || { rg_item halving FAILED "no reference: $(rg_last "$O/ref.log")"; return 1; }
+  halving_bridge() { EXTRA_CF="-O2 -fopenmp" LDEXTRA=-fopenmp rg_bridge "$1" "$2" "$F" "$TS/halving_test.c" "$3" "$SRC"; }
+  # halving_run <binary> <log> <env...>
+  halving_run() {
+    local b=$1 l=$2; shift 2
+    rg_log "$l" gpu OMP_NUM_THREADS="$RG_JOBS" "$@" nice -n 19 timeout 1200 "$b" "$DATA/p51" "$O/with" "$O/without"
+  }
+  halving_bridge "$K" "$L" "$O/t" || { rg_item halving FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  halving_run "$O/t" "$O/halving.log" HALVING_TIMES=3
+  v=$(rg_pass "$O/halving.log" '^PASSED: 0 failed$')
+  rg_item halving "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/halving.log") checks; the furthest sample of level 0 and HDR10 $(sed -n 's/^ok: .*\(level 0\|HDR10\): .*as read, mean [0-9.]* most \([0-9.]*\) .*/\2/p' "$O/halving.log" | sort -g | tail -n 1) of a 10-bit code from double precision as it is read, $(sed -n 's/^ok: .*\(level 0\|HDR10\): .*own size, mean [0-9.]* most \([0-9.]*\) .*/\2/p' "$O/halving.log" | sort -g | tail -n 1) at its own size"
+  while IFS=';' read -r m text; do
+    if ! { v=$(lpvar "halving-$m" "$TS/lp-mut-halving-$m.py") && halving_bridge "$K" "$v" "$O/$m"; }; then
+      rg_item "halving-mutant-$m" FAILED "the mutant no longer applies or does not build"; continue; fi
+    halving_run "$O/$m" "$O/$m.log" HALVING_QUICK=1
+    if grep -a -q '^FAIL: .*, level 0: in codes' "$O/$m.log"; then
+      rg_item "halving-mutant-$m" PASSED "$text: caught, $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
+    else rg_item "halving-mutant-$m" FAILED "$text: NOT CAUGHT: $(rg_last "$O/$m.log")"; fi
+    rg_rm "$O/$m" "$RG_W/lp-halving-$m"
+  done <<'M'
+weights;the four samples of a pixel weighed a tenth of one aside
+siting;the chroma at the top left read as if it were in the middle
+edge;the first column or row of the picture not read
+rows;the rows of a picture halved both ways taken one higher
+M
+  while IFS=';' read -r m want text; do
+    if ! { v=$(lpvar "halving-$m" "$TS/lp-mut-halving-$m.py") && halving_bridge "$K" "$v" "$O/$m"; }; then
+      rg_item "halving-$m" FAILED "the edit no longer applies or does not build"; continue; fi
+    halving_run "$O/$m" "$O/$m.log" HALVING_FAILS="$want"
+    v=$(rg_pass "$O/$m.log" '^PASSED: 0 failed$')
+    rg_item "halving-$m" "$(rg_say "$v")" "$text: $(grep -a -c '^ok:' "$O/$m.log") checks; $(rg_rest "$v")"
+    rg_rm "$O/$m"
+  done <<'M'
+fails;halving;a GPU that refuses the shader that halves the picture: drawn at its own size, its luma still as it is read
+luma-fails;luma;a GPU that refuses the luma composed as it is read: still halved as it is read, from a luma drawn apart
+M
+  while IFS=';' read -r m text; do
+    if mutant "halving-$m" "$TS/mut-halving-$m.py" dvbridge_render.c &&
+       halving_bridge "$RG_W/mut/halving-$m" "$RG_W/lp-halving-fails/prefix" "$O/$m"; then
+      halving_run "$O/$m" "$O/$m.log" HALVING_FAILS=halving HALVING_QUICK=1
+      if grep -a -q '^FAIL: .*passes and' "$O/$m.log"; then
+        rg_item "halving-mutant-$m" PASSED "$text: caught, $(grep -a -c '^FAIL:' "$O/$m.log") checks fail"
+      else rg_item "halving-mutant-$m" FAILED "$text: NOT CAUGHT: $(rg_last "$O/$m.log")"; fi
+    else rg_item "halving-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/halving-$m"
+  done <<'M'
+asked;a shader that failed asked for again at every picture
+both;the luma composed as it is read given up with it
+M
+  rg_rm "$O" "$RG_W/lp-halving-fails" "$RG_W/lp-halving-luma-fails"
 }
 
 rg_main "$STAGES" "$@"

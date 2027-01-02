@@ -1,0 +1,65 @@
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 01 Jan 2027 18:05:30 +0000
+Subject: [PATCH] renderer: give back the shaders of a pass that is left
+
+A shader that was begun and is not run has to go back to the dispatcher.
+Four passes left without doing so: the sampling of an enhancement layer
+whose shader is refused before anything is written in it, the two halves
+of the blur when a texture cannot be bound, and the error diffusion when
+the pass before it fails. Each lost a shader with every frame.
+
+zombie10k (AVSForum) pointed out one of this kind in a change of his own,
+and these were found looking for others.
+
+License: LGPL-2.1-or-later, that of libplacebo and of the file changed,
+whose notices stay as they are.
+---
+
+diff --git a/src/renderer.c b/src/renderer.c
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -1851,8 +1851,10 @@ static pl_shader sample_el(struct pass_state *pass, const struct pl_frame *el)
+ {
+     pl_renderer rr = pass->rr;
+     pl_shader sh = pl_dispatch_begin_ex(rr->dp, true);
+-    if (!sh_require(sh, PL_SHADER_SIG_NONE, 0, 0))
++    if (!sh_require(sh, PL_SHADER_SIG_NONE, 0, 0)) {
++        pl_dispatch_abort(rr->dp, &sh);
+         return NULL;
++    }
+ 
+     // The EL is upscaled and aligned to the BL plane, accounting for two
+     // independent sitings:
+@@ -4467,6 +4469,8 @@ static bool pass_error_diffusion(struct pass_state *pass, pl_shader *sh,
+         ));
+     }
+ 
++    // (not run where the pass before it failed)
++    pl_dispatch_abort(rr->dp, &dsh);
+     *sh = pl_dispatch_begin(rr->dp);
+     pl_shader_sample_direct(*sh, pl_sample_src(
+         .tex = ok ? edpars.output_tex : edpars.input_tex,
+@@ -4524,8 +4528,10 @@ static pl_tex pass_blur(struct pass_state *pass, pl_tex src_tex, int comps,
+ 
+         tex = sh_bind(sh, prev, PL_TEX_ADDRESS_MIRROR, PL_TEX_SAMPLE_LINEAR,
+                       "prev", NULL, &pos, NULL);
+-        if (!tex)
++        if (!tex) {
++            pl_dispatch_abort(rr->dp, &sh);
+             goto error;
++        }
+ 
+ 
+     #pragma GLSL /* pass_blur */                                                \
+@@ -4562,8 +4568,10 @@ static pl_tex pass_blur(struct pass_state *pass, pl_tex src_tex, int comps,
+ 
+         tex = sh_bind(sh, prev, PL_TEX_ADDRESS_MIRROR, PL_TEX_SAMPLE_LINEAR,
+                       "prev", NULL, &pos, NULL);
+-        if (!tex)
++        if (!tex) {
++            pl_dispatch_abort(rr->dp, &sh);
+             goto error;
++        }
+ 
+     #pragma GLSL /* pass_blur */                                                \
+         vec4 color;                                                             \
