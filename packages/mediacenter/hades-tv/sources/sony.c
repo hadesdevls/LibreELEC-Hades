@@ -75,6 +75,12 @@ static bool list_of(struct json candidate, const char* now, char* out, size_t si
   return there;
 }
 
+/* Its panel is part of its energy saving: dark, or lit with one of its savings, which is what it goes back to */
+static const struct
+{
+  const char *word, *mode;
+} PANELS[] = {{"on", "off"}, {"on-low", "low"}, {"on-high", "high"}, {"off", "pictureOff"}};
+
 static void picture(struct state* s, struct json a)
 {
   char path[24], name[MOST_WORD], now[MOST_WORD];
@@ -174,6 +180,16 @@ static const char* sony_read(struct tv* tv, long long until)
     strcpy(s->words[MUTE].now, json_is(mute, "true") ? "on" : "off");
     s->words[MUTE].choices = "on,off";
   }
+  wrong = ask(tv, "system", "getPowerSavingMode", "", &a, until);
+  if (wrong && strcmp(wrong, "cannot") != 0)
+    return wrong;
+  for (size_t i = 0; i < sizeof PANELS / sizeof *PANELS && !wrong; ++i)
+    if (json_is(json_at(a, "0/mode"), PANELS[i].mode))
+    {
+      s->words[PANEL].has = s->words[PANEL].may = true;
+      s->words[PANEL].choices = "on,on-low,on-high,off";
+      strcpy(s->words[PANEL].now, PANELS[i].word);
+    }
   /* (older ones have no way to it) */
   wrong = ask(tv, "video", "getPictureQualitySettings", "{\"target\":\"\"}", &a, until);
   if (wrong)
@@ -214,7 +230,14 @@ static const char* sony_number(struct tv* tv, enum number which, int value, long
 
 static const char* sony_word(struct tv* tv, enum word which, const char* value, long long until)
 {
+  char text[48];
   struct json a;
+  for (size_t i = 0; i < sizeof PANELS / sizeof *PANELS && which == PANEL; ++i)
+    if (strcmp(PANELS[i].word, value) == 0)
+    {
+      snprintf(text, sizeof text, "{\"mode\":\"%s\"}", PANELS[i].mode);
+      return ask(tv, "system", "setPowerSavingMode", text, &a, until);
+    }
   if (which == MUTE)
     return ask(tv, "audio", "setAudioMute", strcmp(value, "on") == 0 ? "{\"status\":true}" : "{\"status\":false}", &a, until);
   /* (what it said that it takes, just now, and nothing else: hades-tv.c) */

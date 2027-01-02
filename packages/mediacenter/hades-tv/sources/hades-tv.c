@@ -9,8 +9,8 @@
  * ends with it. It keeps nothing: the keys that a television gives are the player's, which says them each time.
  *
  * All that a television can be told is in enum number, enum word and enum act of tv.h, and each value has to be one that
- * the television said that it takes. There is no way through here to its service menus, its calibration, its energy
- * saving, its channels or its apps.
+ * the television said that it takes. There is no way through here to its service menus, its calibration, its channels or
+ * its apps, nor to its energy saving, but for the panel that goes dark while the sound goes on.
  *
  * With the player, in lines of text:
  *   (first)                              hades-tv 1
@@ -36,7 +36,7 @@
  *   kind sdr|hdr|dv|-                    (what it says that it shows)
  *   way free|wanted|good|wrong|closed    (LG: lg.c)
  *   number NAME NOW LOW HIGH may|says    (volume backlight contrast black colour sharpness)
- *   word NAME NOW A,B,C|- may|says       (mute mode peak tonemap)
+ *   word NAME NOW A,B,C|- may|says       (mute mode peak tonemap panel)
  *   modes sdr|hdr|dv A,B,C
  *   can off,input,...
  * "error WORD" in place of ok: brand, address (it is none of a home network), unreachable, silent (it connected and said
@@ -185,7 +185,7 @@ static bool shut_in(void)
 
 static const struct brand_tv* const BRANDS_TV[] = {&LG, &SAMSUNG, &SONY, &GOOGLE, &ROKU};
 static const char* const NUMBERS_SAID[NUMBERS] = {"volume", "backlight", "contrast", "black", "colour", "sharpness"};
-static const char* const WORDS_SAID[WORDS] = {"mute", "mode", "peak", "tonemap"};
+static const char* const WORDS_SAID[WORDS] = {"mute", "mode", "peak", "tonemap", "panel"};
 static const char* const ACTS_SAID[ACTS] = {"off", "on", "input", "louder", "quieter", "hush"};
 static const char* const KINDS_SAID[KINDS] = {"sdr", "hdr", "dv"};
 

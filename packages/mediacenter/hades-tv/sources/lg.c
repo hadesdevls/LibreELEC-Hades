@@ -13,6 +13,7 @@
  * webOS 26 too, and it does not say them. So with both, what is told by one is read by the other.
  *
  * Nothing here opens a service menu, touches a calibration or the energy saving, or looks for a way around a permission.
+ * The screen alone is turned off as by the television's own menu: it goes on with the sound.
  */
 #include "tv.h"
 
@@ -23,17 +24,22 @@
 #define PORT 3001
 #define PORT_CODE 9761
 #define MS_TO_SETTLE 2500 /* what it takes, at most, to say that a value is another */
+/* Before a key that was given for the permission of its screen too. One of before is shown with what it was given for, as
+   the television may ask its owner again for more */
+#define WITH_SCREEN "s:"
 
 static struct wire g_other = {.fd = -1}; /* IP Control */
 static unsigned int g_id;
 static bool g_writes; /* it takes the values of the picture by the first way */
 static const char* g_way; /* how it is with the second one, for the player: state.way */
+static bool g_screen = true; /* it has not said that it cannot turn its screen off */
 
 /* ------------------------------------------------------------------------------------------------------------- SSAP */
 
-static const char MANIFEST[] = "\"manifest\":{\"manifestVersion\":1,\"permissions\":[\"LAUNCH\",\"CONTROL_AUDIO\",\"CONTROL_POWER\","
-                               "\"CONTROL_INPUT_TV\",\"READ_INPUT_DEVICE_LIST\",\"READ_POWER_STATE\",\"READ_RUNNING_APPS\","
-                               "\"READ_SETTINGS\",\"WRITE_SETTINGS\"]}";
+#define MANIFEST \
+  "\"manifest\":{\"manifestVersion\":1,\"permissions\":[\"LAUNCH\",\"CONTROL_AUDIO\",\"CONTROL_POWER\"," \
+  "\"CONTROL_INPUT_TV\",\"READ_INPUT_DEVICE_LIST\",\"READ_POWER_STATE\",\"READ_RUNNING_APPS\"," \
+  "\"READ_SETTINGS\",\"WRITE_SETTINGS\"%s]}"
 
 /* The next message with that name: its kind is "type" */
 static const char* message(struct wire* w, const char* id, struct json* all, long long until)
@@ -66,15 +72,18 @@ static const char* ask(struct tv* tv, const char* uri, const char* payload, stru
 /* key: "" to have it ask its owner, which takes as long as that */
 static const char* enter(struct tv* tv, const char* pin, bool asks, long long until)
 {
-  char text[MOST_KEY + 640], word[MOST_WORD];
+  char text[MOST_KEY + 700], manifest[sizeof MANIFEST + 32], word[MOST_WORD];
   struct json all;
+  const bool marked = strncmp(tv->key, WITH_SCREEN, strlen(WITH_SCREEN)) == 0;
+  const char* const known = tv->key + (marked ? strlen(WITH_SCREEN) : 0);
+  snprintf(manifest, sizeof manifest, MANIFEST, asks || marked ? ",\"CONTROL_TV_SCREEN\"" : "");
   const char* wrong = wire_open(&tv->wire, tv->address, PORT, SECURE, pin, NULL, until);
   if (wrong)
     return wrong;
   if (!ws_open(&tv->wire, until))
     return "other";
   int n = snprintf(text, sizeof text, "{\"type\":\"register\",\"id\":\"register\",\"payload\":{\"forcePairing\":false,\"pairingType\":\"PROMPT\",%s%s%s%s}}",
-                   asks ? "" : "\"client-key\":\"", asks ? "" : tv->key, asks ? "" : "\",", MANIFEST);
+                   asks ? "" : "\"client-key\":\"", asks ? "" : known, asks ? "" : "\",", manifest);
   if (!ws_say(&tv->wire, text, (size_t)n, until))
     return "silent";
   for (;;)
@@ -87,8 +96,8 @@ static const char* enter(struct tv* tv, const char* pin, bool asks, long long un
       char key[MOST_KEY + 1];
       if (!json_text(json_at(all, "payload/client-key"), key, sizeof key))
         return "other";
-      if (asks)
-        strcpy(tv->key, key);
+      if (asks && (size_t)snprintf(tv->key, sizeof tv->key, WITH_SCREEN "%s", key) >= sizeof tv->key)
+        return "other";
       return NULL;
     }
     /* (it takes the key for that of nobody, and would ask on the screen: that is for when somebody expects it) */
@@ -224,11 +233,21 @@ static const struct
     [BLACK] = {"brightness", "PICTURE_BRIGHTNESS", 100},   [COLOUR] = {"color", "PICTURE_COLOUR", 100},
     [SHARPNESS] = {"sharpness", "PICTURE_SHARPNESS", 50},
 };
+#define SCREEN_OFF "Screen Off"
+
 static const struct
 {
   const char* name;
   const char* choices;
 } CHOICES[WORDS] = {[MODE] = {"pictureMode", NULL}, [PEAK] = {"peakBrightness", "off,low,medium,high"}, [TONEMAP] = {"hdrDynamicToneMapping", "on,off,HGIG"}};
+
+/* What it says of its power: "Active", "Screen Off", "Active Standby"... "cannot": an older one does not say it */
+static const char* power_of(struct tv* tv, char* word, size_t size, long long until)
+{
+  struct json a;
+  const char* wrong = ask(tv, "com.webos.service.tvpower/power/getPowerState", "{}", &a, until);
+  return wrong ? wrong : json_text(json_at(a, "state"), word, size) ? NULL : "cannot";
+}
 
 static const char* settings(struct tv* tv, const char* keys, struct json* of, long long until)
 {
@@ -259,18 +278,23 @@ static const char* lg_read(struct tv* tv, long long until)
   struct state* s = &tv->state;
   struct json a;
   char word[MOST_NAME];
-  const char* wrong = ask(tv, "com.webos.service.tvpower/power/getPowerState", "{}", &a, until);
+  const char* wrong = power_of(tv, word, sizeof word, until);
   if (wrong && strcmp(wrong, "cannot") != 0)
     return wrong;
   /* (one that is off may still answer for a while; an older one does not say it, and answers because it is on) */
-  const bool off = !wrong && json_text(json_at(a, "state"), word, sizeof word) && strncasecmp(word, "Active Standby", 14) == 0;
-  const bool sleeps = !wrong && json_text(json_at(a, "state"), word, sizeof word) && strcasecmp(word, "Suspend") == 0;
+  const bool off = !wrong && (strncasecmp(word, "Active Standby", 14) == 0 || strcasecmp(word, "Suspend") == 0);
+  const bool dark = !wrong && strcasecmp(word, SCREEN_OFF) == 0;
   memset(s, 0, sizeof *s);
   s->kind = NO_KIND;
   s->way = g_way;
-  s->power = off || sleeps ? POWER_STANDBY : POWER_ON;
+  s->power = off ? POWER_STANDBY : POWER_ON;
   if (s->power != POWER_ON)
     return NULL;
+  /* (where it says whether its screen is off, so that it is never left off) */
+  s->words[PANEL].has = !wrong;
+  s->words[PANEL].may = !wrong && g_screen;
+  s->words[PANEL].choices = "on,off";
+  strcpy(s->words[PANEL].now, dark ? "off" : "on");
   s->can[OFF] = s->can[INPUT] = s->can[LOUDER] = s->can[QUIETER] = true;
 
   if (!ask(tv, "com.webos.applicationManager/getForegroundAppInfo", "{}", &a, until) && json_text(json_at(a, "appId"), word, sizeof word))
@@ -314,7 +338,7 @@ static const char* lg_read(struct tv* tv, long long until)
       s->numbers[i].now = now;
       s->numbers[i].high = PICTURE[i].high;
     }
-    for (int i = PEAK; i < WORDS; ++i)
+    for (int i = PEAK; i <= TONEMAP; ++i)
       if (json_text(json_at(a, CHOICES[i].name), word, MOST_WORD) && one_of(CHOICES[i].choices, word))
       {
         s->words[i].has = true;
@@ -427,10 +451,33 @@ static const char* lg_number(struct tv* tv, enum number which, int value, long l
   return put(tv, PICTURE[which].name, text, true, other, until);
 }
 
+/* "active": the rest of it stays awake, and its sound with it */
+static const char* screen(struct tv* tv, bool on, long long until)
+{
+  const long long own = clock_ms() + MS_TO_SETTLE;
+  char word[MOST_NAME];
+  struct json a;
+  const char* wrong = ask(tv, on ? "com.webos.service.tvpower/power/turnOnScreen" : "com.webos.service.tvpower/power/turnOffScreen",
+                          "{\"standbyMode\":\"active\"}", &a, until);
+  if (wrong && strcmp(wrong, "cannot") == 0 && !on)
+    g_screen = false;
+  while (!wrong)
+  {
+    if ((wrong = power_of(tv, word, sizeof word, until)) != NULL || (strcasecmp(word, SCREEN_OFF) != 0) == on)
+      break;
+    if (clock_ms() + 150 > (own < until ? own : until))
+      return "ignored";
+    wait_ms(150);
+  }
+  return wrong;
+}
+
 static const char* lg_word(struct tv* tv, enum word which, const char* value, long long until)
 {
   char other[64] = "";
   struct json a;
+  if (which == PANEL)
+    return screen(tv, strcmp(value, "on") == 0, until);
   if (which == MUTE)
     return ask(tv, "audio/setMute", strcmp(value, "on") == 0 ? "{\"mute\":true}" : "{\"mute\":false}", &a, until);
   if (which == MODE && written(value))

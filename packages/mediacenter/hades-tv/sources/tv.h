@@ -57,7 +57,7 @@ void random_bytes(void* out, size_t size);
 
 /* What can be asked of a television, by the names that the player has for it. Nothing else can */
 enum number { VOLUME, BACKLIGHT, CONTRAST, BLACK, COLOUR, SHARPNESS, NUMBERS };
-enum word { MUTE, MODE, PEAK, TONEMAP, WORDS };
+enum word { MUTE, MODE, PEAK, TONEMAP, PANEL /* its light alone: off, with the sound on, and back as it was */, WORDS };
 enum kind { NO_KIND = -1, SDR, HDR, DV, KINDS };
 enum act { OFF, ON, INPUT, LOUDER, QUIETER, HUSH /* mute the other way round */, ACTS };
 enum power { POWER_UNKNOWN, POWER_ON, POWER_STANDBY };
