@@ -15,6 +15,8 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_format  # noqa: E402
+import check_home_player  # noqa: E402
 import check_look  # noqa: E402
 import check_pieces  # noqa: E402
 import check_television  # noqa: E402
@@ -116,7 +118,7 @@ def check_stream_navigation(xml, parts, choices):
     hint = parts.find("./variable[@name='HadesTrackHint']")
     combined = [v for v in hint.findall("value") if "Control.HasFocus(70046)" in v.get("condition", "")]
     check(combined and combined[0].get("condition") ==
-          "Control.HasFocus(70046) + VideoPlayer.HasSubtitles + !Integer.IsGreater(VideoPlayer.AudioStreamCount,0)" and
+          "[Control.HasFocus(70046) | Control.HasFocus(70146)] + VideoPlayer.HasSubtitles + !Integer.IsGreater(VideoPlayer.AudioStreamCount,0)" and
           combined[0].text == "$LOCALIZE[287] $VAR[HadesOvSubtitlesVar]", "subtitle hint without audio")
 
 
@@ -152,11 +154,14 @@ def exercise_chapter_heading(skin):
 
 
 OWN_BUTTONS = ("70056", "70046", "70049", "70057")
+# (as an icon, each has another number: see check_player_keys)
+AS_ICON = {number: str(int(number) + 100) for number in OWN_BUTTONS}
 LINE = "$EXP[HadesFilmLine]"
 
 
 def with_own_buttons(osd, parts, icons):
-    """The controls of the player as they are seen: those of Hades in the line under the title, or as icons among the others."""
+    """The controls of the player as they are seen: those of Hades in the line under the title, or as icons among the others
+    (None: both, as Kodi loads them)."""
     osd = copy.deepcopy(osd)
     includes = {i.get("name"): i for i in parts.findall("./include")}
     def pill(use):
@@ -180,7 +185,7 @@ def with_own_buttons(osd, parts, icons):
             elif child.tag == "include" and (name.startswith("HadesOwn") or name == "HadesFilmLine"):
                 node.remove(child)
                 check(child.get("condition") is None, f"{name}: always loaded")
-                if name.startswith("HadesOwnClick") or (name == "HadesFilmLine") != icons:
+                if name.startswith("HadesOwnClick") or icons is None or (name == "HadesFilmLine") != icons:
                     for more, part in enumerate(includes[name]):
                         node.insert(at + more, copy.deepcopy(part))
                         expand(node[at + more])
@@ -209,13 +214,13 @@ def check_own_buttons(xml, parts=None, source=None, head=None):
     # each one is a pill, as wide as what it holds: its picture, which is that of the icon, what it says, and what matters less
     check([(b.findtext("label"), b.findtext("label2") or None) for b in buttons] ==
           [("$VAR[HadesLinePicture]", "$VAR[HadesLineDetail]"), ("$VAR[HadesLineSound]", "$VAR[HadesLineLanguage]"),
-           ("$VAR[HadesLineRate]", None), (names["Control.HasFocus(70057)"], None)], "what the line says")
+           ("$VAR[HadesLineRate]", None), (names["Control.HasFocus(70057) | Control.HasFocus(70157)"], None)], "what the line says")
     check(all(b.findtext("hadespill") == "true" and b.findtext("width") == "auto" and b.find("width").get("max") for b in buttons) and
           all(b.findtext(t) for b in buttons for t in ("texturefocus", "texturenofocus")), "each one is a pill")
     for button in buttons:
         number = button.get("id")
-        icon = icons.find(f".//control[@id='{number}']")
-        told = names[f"Control.HasFocus({number})"]
+        icon = icons.find(f".//control[@id='{AS_ICON[number]}']")
+        told = names[f"Control.HasFocus({number}) | Control.HasFocus({AS_ICON[number]})"]
         check(icon.find("include/param[@name='label']").get("value") == told, f"the name of {number}")
         drawing = icon.find("include/param[@name='texture']").get("value")
         check({button.findtext(f"textureradio{at}") for at in ("onfocus", "offfocus", "onnofocus", "offnofocus")} == {drawing},
@@ -274,8 +279,82 @@ def check_own_buttons(xml, parts=None, source=None, head=None):
         check(foot >= 1080, f"the ground of the controls ends at {foot}")
 
 
+# what the buttons of the player ask to be there, and what answers it in check_player_keys
+KEYS = {"Player.HasSceneMarkers": "never", "Player.ChapterCount": "chapters", "Integer.IsGreater(VideoPlayer.PlaylistLength,1)": "never",
+        "Player.SeekEnabled": "seek", "VideoPlayer.Content(livetv)": "live", "Player.PauseEnabled": "pause",
+        "Control.HasFocus(602)": "never", "VideoPlayer.HasEPG": "live", "PVR.IsTimeShift": "never",
+        "PVR.CanRecordPlayingChannel": "live", "Integer.IsGreater(VideoPlayer.AudioStreamCount,1)": "sound",
+        "VideoPlayer.HasSubtitles": "subtitles", "VideoPlayer.HasMenu": "menu", "Player.Process(disctopmenu)": "menu",
+        "!String.IsEmpty(Player.Process(disccommentary))": "never", "String.IsEmpty(Player.Process(disccommentary))": "always",
+        "!String.IsEmpty(Window(Home).Property(hades.episodes))": "chapters", "VideoPlayer.IsStereoscopic": "never",
+        "VideoPlayer.HasTeletext": "live", LINE: "line"}
+
+
+def check_player_keys(xml, parts=None, source=None):
+    """Left and right go along the buttons of the player that are seen, each once, whatever is hidden between them, and
+    never up to the line under the title. As CGUIWindow::OnMove() goes: by the numbers, on from a control that is hidden in
+    the same direction, and to the first one with that number that can have the focus."""
+    parts = parts or ET.parse(xml / "Includes_HadesPlayback.xml")
+    osd = with_own_buttons(source or ET.parse(xml / "VideoOSD.xml"), parts, None)
+    above = {child: parent for parent in osd.iter() for child in parent}
+    controls = [c for c in osd.iter("control") if c.get("id")]
+    rows = [osd.find(f".//control[@id='{n}']") for n in ("201", "203", "202")]
+    for known in itertools.product((False, True), repeat=8):
+        facts = dict(zip(("chapters", "sound", "subtitles", "menu", "seek", "live", "pause", "line"), known))
+        if facts["live"] and facts["menu"]:
+            continue
+        facts |= {"never": False, "always": True}
+        now = {name: facts[key] for name, key in KEYS.items()}
+
+        def seen(node):
+            while node is not None:
+                # (both parts go away together for the windows over the film, which is not what is asked here)
+                if not all(holds(v.text, now) for v in node.findall("visible") if "SliderDialog" not in v.text):
+                    return False
+                node = above.get(node)
+            return True
+
+        def going(node, way):
+            """Where a control sends the focus: a row gives its buttons the one before and the one after."""
+            row = above[node]
+            if row.get("type") == "grouplist":
+                among = row.findall("control")
+                at = among.index(node) + (1 if way == "onright" else -1)
+                if 0 <= at < len(among):
+                    return among[at].get("id")
+                node = row
+            return next((t.text for t in node.findall(way) if t.get("condition") is None or holds(t.get("condition"), now)), None)
+
+        def move(number, way):
+            before, node = [], next(c for c in controls if c.get("id") == number and seen(c))
+            while True:
+                before.append(number)
+                number = going(node, way)
+                check(number is not None and number not in before, f"{way} from {before[0]} goes nowhere: {facts}")
+                same = [c for c in controls if c.get("id") == number]
+                check(same, f"{way} from {before[0]}: no control {number}")
+                node = next((c for c in same if seen(c)), None)
+                if node is not None:
+                    return number
+                node = same[0]
+
+        visible = [b.get("id") for row in rows for b in row.findall("control") if seen(b)]
+        # (the button that plays is inside a group, which is the one in the row)
+        for way, wanted in (("onright", visible[1:] + visible[:1]), ("onleft", visible[-1:] + visible[:-1])):
+            for button, after in zip(visible, wanted):
+                check(move("602" if button == "698" else button, way) == after, f"{way} from {button} is {after}: {facts}")
+
+
 def exercise_own_buttons(xml):
     check_own_buttons(xml)
+    check_player_keys(xml)
+    # (the numbers that the icons had, which were those of the line: issue #105)
+    same = ET.parse(xml / "Includes_HadesPlayback.xml")
+    same.find("./include[@name='HadesOwnIcon70049']/control").set("id", "70049")
+    rejected(lambda: check_player_keys(xml, parts=same))
+    closed = ET.parse(xml / "VideoOSD.xml")
+    closed.find(".//control[@id='203']/onleft").text = "70057"
+    rejected(lambda: check_player_keys(xml, source=closed))
     loaded = {"parts": "Includes_HadesPlayback.xml", "source": "VideoOSD.xml", "head": "Custom_1109_TopBarOverlay.xml"}
     def broken(which, change):
         tree = ET.parse(xml / loaded[which])
@@ -318,6 +397,8 @@ def check_player(skin, icons):
         "./include[@name='SettingsDialogStreamSelectionContent']")
 
     def widget(tree, number):
+        # (the icons of Hades have numbers of their own: issue #105)
+        number += 100 if icons and str(number) in OWN_BUTTONS else 0
         hits = tree.findall(f".//control[@id='{number}']")
         check(len(hits) == 1, f"one playback control {number}")
         return hits[0]
@@ -1315,8 +1396,8 @@ def home_bar(home, parts, lower, lateral=False, wide=False):
     # The direction chooses the layout before its position is resolved.
     # The plot width is independent of both.
     for setting, enabled, off, on in (
-            ("hades_side_menu", lateral, {"HadesAcrossMenu", "HadesAcrossPaging"},
-             {"HadesSideMenu", "HadesSidePanel", "HadesSideReturn", "HadesMenuInset"}),
+            ("hades_side_menu", lateral, {"HadesAcrossMenu", "HadesAcrossPaging", "HadesAcrossTools", "HadesAcrossTool"},
+             {"HadesSideMenu", "HadesSidePanel", "HadesSideReturn", "HadesMenuInset", "HadesSideTools", "HadesSideTool"}),
             ("hades_wide_plot", wide, {"HadesPlotWidth", "HadesPlotHeading"},
              {"HadesWidePlotWidth", "HadesWidePlotHeading"})):
         for parent in home.iter():
@@ -1331,6 +1412,13 @@ def home_bar(home, parts, lower, lateral=False, wide=False):
 
     flag = "Skin.HasSetting(hades_lower_menu)"
     versions = {"HadesUpper": "!" + flag, "HadesLower": flag}
+    # the way from the menu and its tools to what the chosen entry shows, the same for the three that have it
+    way = parts.find("./include[@name='HadesSideContent']")
+    for parent in home.iter():
+        for i, ref in reversed(list(enumerate(parent))):
+            if ref.tag == "include" and ref.text == "HadesSideContent":
+                check(not ref.attrib and way is not None, "the way to the content")
+                parent[i:i + 1] = copy.deepcopy(list(way))
     layout = {node.get("name"): node for node in parts.findall("./include[@name]")
               if node.get("name").startswith(tuple(versions))}
     for tree in (home, parts):
@@ -1340,11 +1428,80 @@ def home_bar(home, parts, lower, lateral=False, wide=False):
                     continue
                 name = ref.text
                 side = next(key for key in versions if name.startswith(key))
-                check(ref.attrib == {"condition": versions[side]} and name in layout,
+                # (one that is in another of its own side has been chosen with it)
+                within = not ref.attrib and (parent.get("name") or "").startswith(side)
+                check((within or ref.attrib == {"condition": versions[side]}) and name in layout,
                       f"resolve Home layout {name}")
-                selected = (side == "HadesLower") == lower
+                selected = within or (side == "HadesLower") == lower
                 parent[i:i + 1] = copy.deepcopy(list(layout[name])) if selected else []
     return home, parts
+
+
+OPEN = "$EXP[HadesMenuOpen]"
+TOOLS = ("803", "805", "801", "802", "804")  # the player, its remote, the search, the settings and the power button
+
+
+def check_home_tools(home, parts, lower, lateral):
+    """The buttons beside the menu. One that goes down has them after its last entry, in its own column and in the drawer that
+    stays open for them, so the arrow that goes through the entries gets to them, and out of them again, in both directions"""
+    def control(cid):
+        return home.find(f".//control[@id='{cid}']")
+
+    def read(owner, *tags):
+        return [[e.text for e in owner.findall(tag)] for tag in tags]
+
+    menu, tools = control(9000), control(700)
+    buttons = tools.findall("control")
+    check(tuple(b.get("id") for b in buttons) == TOOLS and {b.get("type") for b in buttons} == {"radiobutton"} and
+          all(len(b.findall("onclick")) == 1 and b.findtext("label") and b.findtext("textureradioonfocus") for b in buttons),
+          "the five buttons, with their names and pictures")
+    spoken = [b.findtext("label") for b in buttons]
+    check(spoken == [f"$LOCALIZE[{number}]" for number in (31000, 31000, 137, 21417, 33060)], f"names {spoken}")
+    opened = parts.find("./expression[@name='HadesMenuOpen']")
+    check(opened is not None and opened.text ==
+          "Control.HasFocus(9000) | ControlGroup(700).HasFocus | ControlGroup(809).HasFocus", "when the drawer is open")
+    if not lateral:
+        check(read(tools, "orientation", "top", "right", "width", "height", "itemgap") ==
+              [["horizontal"], ["30"], ["221"], ["306"], ["76"], ["2"]] and not tools.findall("animation") and
+              all(read(tools, way) == [["9000"]] for way in ("onleft", "onright", "onup", "ondown")) and
+              all(read(b, "width", "height", "textcolor", "focusedcolor") ==
+                  [["74"], ["74"], ["00FFFFFF"], ["00FFFFFF"]] for b in buttons), "beside the entries, only their pictures")
+        return
+    check(read(tools, "orientation", "align", "left", "top", "width", "height", "itemgap") ==
+          [["vertical"], ["bottom"], ["28"], ["-239" if lower else "754"], ["324"], ["256"], ["0"]] and
+          all(read(b, "width", "height", "font", "textoffsetx", "textcolor", "focusedcolor") ==
+              [["324"], ["64"], ["HadesMenu"], ["18"], ["silver"], ["on_focus"]] and
+              read(b, "hadespill", "radioposx", "radiowidth") == [["true"], ["26"], ["34"]] for b in buttons),
+          "in the column of the entries, with their names")
+    # the two that are only there while something plays are never there together, so there is room for the four
+    shown = [b.findtext("visible") for b in buttons]
+    check(shown[2:] == [None] * 3 and "Player.HasMedia" in shown[0] and "Player.IsRemote" in shown[1], "what is always there")
+    # no entry, arrow or button over another: entries, "there are more", buttons, and the end of the panel
+    first, end = int(menu.findtext("top")), int(menu.findtext("top")) + int(menu.findtext("height"))
+    panel = [g for g in home.iter("control") if g.get("type") == "group" and g.findtext("visible") == OPEN]
+    check(len(panel) == 1, "one drawer")
+    floor = int(panel[0].findtext("top"))
+    marks = {h.findtext("visible"): floor + int(h.findtext("top")) for h in panel[0].findall("control[@type='image']")
+             if h.findtext("visible")}
+    above, below = marks["Container(9000).HasPrevious"], marks["Container(9000).HasNext"]
+    start = int(tools.findtext("top"))
+    empty = 6  # what the picture of an arrow, 28 high, has with nothing in it over and under the arrow
+    check(above + 28 - empty <= first and end <= below + empty and below + 28 - empty <= start and
+          start + int(tools.findtext("height")) <= floor + 1010,
+          f"room for each {above, first, end, below, start}")
+    check(read(tools, "onup", "ondown", "onleft") ==
+          [["SetFocus(9000,999,absolute)"], ["SetFocus(9000,0,absolute)"], ["9000"]] and
+          [(e.get("condition"), e.text) for e in tools.findall("onright")] ==
+          [(e.get("condition"), e.text) for e in menu.findall("onright")] and len(tools.findall("onright")) == 5,
+          "up to the last entry, down to the first one and right to what it shows")
+    check(read(menu, "onup") == [["804"]] and [(e.get("condition"), e.text) for e in menu.findall("ondown")] ==
+          [("Player.HasMedia + [!Player.IsRemote | Player.HasAudio]", "803"),
+           ("Player.HasMedia + Player.IsRemote + !Player.HasAudio", "805"), ("!Player.HasMedia", "801")] and
+          shown[:2] == ["Player.HasMedia + [!Player.IsRemote | Player.HasAudio]", "Player.HasMedia + Player.IsRemote + !Player.HasAudio"],
+          "down from the last entry to the first button there is, and up from the first entry to the last button")
+    slide = {"effect": "slide", "time": "0", "end": "-400,0", "condition": f"![{OPEN}]"}
+    check(all([(a.text, a.attrib) for a in one.findall("animation")] == [("Conditional", slide)] for one in (menu, tools)),
+          "the closed menu and its buttons, and where they are pressed, fully off screen")
 
 
 def check_home_bar(home, parts, lower, lateral=False, wide=False):
@@ -1361,13 +1518,13 @@ def check_home_bar(home, parts, lower, lateral=False, wide=False):
     menu = control(9000)
     bounds(menu, "orientation", "vertical" if lateral else "horizontal")
     bounds(menu, "left", 28 if lateral else 380)
-    bounds(menu, "top", (-760 if lower else 148) if lateral else 18)
-    bounds(menu, "height", 760 if lateral else 96)
+    bounds(menu, "top", (-873 if lower else 120) if lateral else 18)
+    bounds(menu, "height", 612 if lateral else 96)
     bounds(menu, "width", 324 if lateral else 980)
     check(len(menu.findall("content")) == 1 and not menu.findall("visible"), "one focusable list")
     for row in ("itemlayout", "focusedlayout"):
         layout = menu.findall(row)
-        expected = (324, 76) if lateral else (196, 96)
+        expected = (324, 68) if lateral else (196, 96)
         check(len(layout) == 1 and layout[0].attrib ==
               dict(zip(("width", "height"), map(str, expected))), row)
     plots = [c for c in home.iter("control") if ".ListItem.Plot]" in c.findtext("label", "")]
@@ -1382,26 +1539,28 @@ def check_home_bar(home, parts, lower, lateral=False, wide=False):
         bounds(heading, "font", "HadesPanelHead" if wide else "HadesTab")
     toggles = header.findall("control[@id='8999']")
     panel = [g for g in header.findall("control[@type='group']")
-             if g.findtext("visible") == "Control.HasFocus(9000)"]
+             if g.findtext("visible") == OPEN]
     check(len(toggles) == len(panel) == int(lateral), "no drawer in the horizontal menu")
     for cid in (2000, 28100):
-        inset = [a for a in control(cid).findall("animation") if a.get("condition") == "Control.HasFocus(9000)"]
+        inset = [a for a in control(cid).findall("animation") if a.get("condition") == OPEN]
         check(len(inset) == int(lateral) and all(a.text == "Conditional" and
-              a.attrib == {"effect": "slide", "time": "0", "end": "320,0", "condition": "Control.HasFocus(9000)"}
+              a.attrib == {"effect": "slide", "time": "0", "end": "320,0", "condition": OPEN}
               for a in inset), "keep the original inset outside the menu")
     if lateral:
         bounds(panel[0], "top", -908 if lower else 0)
         bounds(panel[0], "width", 380)
-        bounds(panel[0], "height", 1030)
-        bounds(menu, "onup", "9000")
-        bounds(menu, "ondown", "9000")
+        bounds(panel[0], "height", 1080)
+        # all of the height of the screen, in one flat colour: what plays is bright in whatever it leaves out
+        sheet = panel[0].findall("control[@type='image']")[0]
+        check(int(header.findtext("top")) + int(panel[0].findtext("top")) == 0 and not panel[0].findall("left") and
+              [[e.text for e in sheet.findall(tag)] for tag in ("left", "top", "width", "height", "visible")] ==
+              [[], [], ["380"], ["1080"], []] and [(e.text, e.attrib) for e in sheet.findall("texture")] ==
+              [("colors/white.png", {"colordiffuse": "primary_background"})], "a drawer from edge to edge")
         bounds(menu, "onleft", "700")
-        slide = menu.findall("animation")
-        check(len(slide) == 1 and slide[0].text == "Conditional" and slide[0].attrib ==
-              {"effect": "slide", "time": "0", "end": "-400,0", "condition": "!Control.HasFocus(9000)"},
-              "move closed menu and hit area fully off screen")
-        for tag, value in (("visible", "!Control.HasFocus(9000)"), ("onclick", "SetFocus(9000)"),
-                           ("onleft", 9000), ("onright", 700), ("onup", 9000), ("ondown", 9000),
+        check([(e.get("condition"), e.text) for e in control(8999).findall("onright")] ==
+              [(e.get("condition"), e.text) for e in menu.findall("onright")], "from the closed menu to what it shows")
+        for tag, value in (("visible", f"![{OPEN}]"), ("onclick", "SetFocus(9000)"),
+                           ("onleft", 9000), ("onup", 9000), ("ondown", 9000),
                            ("onback", 9000), ("left", 380), ("top", 34), ("width", 410), ("height", 64)):
             bounds(control(8999), tag, value)
     else:
@@ -1410,13 +1569,12 @@ def check_home_bar(home, parts, lower, lateral=False, wide=False):
     hints = [c for c in paging.findall("control[@type='image']")
              if c.findtext("visible", "").startswith("Container(9000).Has")]
     check(len(hints) == 2, "one hint for each direction")
-    for marker, axis, offset in (("HasPrevious", "top" if lateral else "left", 113 if lateral else 356),
-                                 ("HasNext", "top" if lateral else "left", 912 if lateral else 1360)):
+    for marker, axis, offset in (("HasPrevious", "top" if lateral else "left", (11 if lower else 96) if lateral else 356),
+                                 ("HasNext", "top" if lateral else "left", (641 if lower else 726) if lateral else 1360)):
         hint = [h for h in hints if h.findtext("visible") == "Container(9000)." + marker]
         check(len(hint) == 1, marker)
         bounds(hint[0], axis, offset)
-    for direction in ("onleft", "onright", "onup", "ondown"):
-        bounds(control(700), direction, 9000)
+    check_home_tools(home, parts, lower, lateral)
     indicator = [c for c in header.findall("control[@type='grouplist']") if not c.get("id")]
     check(len(indicator) == 2, "profile and indicators")
     bounds(indicator[0], "top", -908 if lower else 107)
@@ -1463,17 +1621,44 @@ def exercise_home_bar(home, xml):
                 resolved, sections = home_bar(home, parts, lower, lateral, wide)
                 check_home_bar(resolved, sections, lower, lateral, wide)
                 check_home_sections(resolved, info, settings, lower, lateral)
-    for name, tag, value in (("SideMenu", "onright[3]", "700"), ("SideMenu", "onup", "700"),
-                             ("SideMenu", "height", "748"), ("SideMenu", "onleft", "9000"),
+    faults = (("SideContent", "onright[3]", "700"), ("SideMenu", "onup", "9000"), ("SideMenu", "ondown[3]", "9000"),
+                             ("SideMenu", "ondown[1]", "801"), ("SideTools", "onup", "9000"), ("SideTools", "ondown", "9000"),
+                             ("SideTools", "height", "320"), ("SideTools", "left", "1400"), ("SideTool", "textcolor", "00FFFFFF"),
+                             ("SideTool", "width", "74"), ("LowerToolsTop", "top", "754"), ("LowerMoreBelow", "top", "726"),
+                             ("SideMenu", "height", "760"), ("SideMenu", "onleft", "9000"),
                              ("SideReturn", "control/onclick", "SetFocus(700)"),
                              ("LowerListTop", "top", "148"), ("LowerPanelTop", "top", "0"),
-                             ("WidePlotWidth", "width", "1024"), ("WidePlotHeading", "font", "HadesTab")):
+                             ("WidePlotWidth", "width", "1024"), ("WidePlotHeading", "font", "HadesTab"))
+    for name, tag, value in faults:
         cut = copy.deepcopy(parts)
         cut.find(f"./include[@name='Hades{name}']/{tag}").text = value
         view, groups = home_bar(home, cut, True, True, True)
         rejected(lambda: (check_home_bar(view, groups, True, True, True),
                           check_home_sections(view, info, settings, True, True)))
-    print("OK eight combinations of menu direction, position and plot width, nine negative controls")
+    # a drawer that does not get to the edges of the screen, in both places of the menu
+    short = (("control/height", "1030"), ("control/control[1]/height", "1030"), ("control/control[1]/texture", "hades/r28.png"))
+    for lower in (True, False):
+        for tag, value in short:
+            cut = copy.deepcopy(parts)
+            cut.find(f"./include[@name='HadesSidePanel']/{tag}").text = value
+            view, groups = home_bar(home, cut, lower, True, False)
+            rejected(lambda: check_home_bar(view, groups, lower, True, False))
+        cut = copy.deepcopy(parts)
+        cut.find(f"./include[@name='Hades{'Lower' if lower else 'Upper'}PanelTop']/top").text = "-858" if lower else "50"
+        view, groups = home_bar(home, cut, lower, True, False)
+        rejected(lambda: check_home_bar(view, groups, lower, True, False))
+    # a drawer that closes when the focus gets to its buttons, and one of them that left the menu
+    cut = copy.deepcopy(parts)
+    cut.find("./expression[@name='HadesMenuOpen']").text = "Control.HasFocus(9000)"
+    view, groups = home_bar(home, cut, False, True, False)
+    rejected(lambda: check_home_bar(view, groups, False, True, False))
+    cut = copy.deepcopy(home)
+    tools = cut.find(".//control[@id='700']")
+    tools.remove(tools.find("control[@id='802']"))
+    for lateral in (True, False):
+        view, groups = home_bar(cut, parts, False, lateral, False)
+        rejected(lambda: check_home_bar(view, groups, False, lateral, False))
+    print(f"OK eight combinations of menu direction, position and plot width, {len(faults) + 2 * (len(short) + 1) + 3} negative controls")
     for name, tag, value in (("UpperMenuTools", "onup", "9000"), ("LowerMenuOrigin", "top", "0"),
                              ("LowerRail", "bottom", "0"), ("LowerScrollBounds", "bottom", "80"),
                              ("LowerMenuContent", "onup[3]", "28104"),
@@ -1543,7 +1728,7 @@ def check_home_sections(home, includes, settings, lower=False, lateral=False):
           [f"$NUMBER[{target}]" for target in targets] and all(item.findall("onclick") for item in entries),
           "the original menu order, actions and widget targets")
     content, tools = ("onup", "ondown") if lower else ("ondown", "onup")
-    routes = ("onleft",) if lateral else ("onleft", "onright", tools)
+    routes = ("onleft",) if lateral else ("onleft", "onright", tools)  # down and up at the side: check_home_tools
     if lateral:
         content = "onright"
     # The page of before, and the one with the rows of the user, which has something to focus only when it shows it
@@ -2254,6 +2439,8 @@ def exercise(tmp, estuary, system, before):
     check_video_details(skin)
     print("OK media details entry and return with a missing or updated codec")
     check_pieces.exercise_pieces(skin)
+    check_format.exercise_format(skin)
+    check_home_player.exercise_home_player(skin)
     check_television.exercise_television(skin)
     check_failures(tmp, estuary, skin)
     check(hashes(estuary) == original, "Estuary changed")

@@ -293,6 +293,7 @@ watched().save("watched")
 resume().save("resume")
 again().save("watched-resume")
 Icon().dot(60, 60, 9).save("unwatched")
+Icon().arc(60, 77, 51, 199, 341).arc(60, 43, 51, 19, 161).dot(60, 60, 13).save("seen")
 
 # an add-on, in the lists: how it is, and where it comes from (a padlock: it stays at its version)
 Icon().ring(60, 60, 46).line((28, 28), (92, 92)).save("off")

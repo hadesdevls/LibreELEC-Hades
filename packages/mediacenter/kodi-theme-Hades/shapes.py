@@ -20,6 +20,7 @@ mask-continue.png      the same for a film in progress, whose left goes into its
 over.png               the ground above the rows, once they move under the menu
 fade.png               the darkness at the foot of the controls of the player
 cardfade.png           the darkness below the year and the name on a card: both are read on a white picture
+corner-*.png           the shade under the format of a film in the corner of its card, one for each kind of mask
 guide-veil.png         the darkness on the picture behind the guide: the left side and all below the words
 plot-veil.png          extra shade under the wide plot as the backdrop veil fades
 pause-veil.png         the shade under what is said of a paused video: the left half of the picture, and nothing of the other
@@ -144,6 +145,11 @@ save("vinyl-label.png", cover(160 - far) * cover(far - 15) * (0.80 + 0.20 * cove
 
 down = np.linspace(0, 1, 256)[:, None]
 save("cardfade.png", np.repeat(0.86 * np.clip((down - 0.25) / 0.60, 0, 1) ** 1.2, 8, 1), (0, 0, 0))
+for name, width, height, deep in (("wide", 190, 107, 0.80), ("poster", 130, 195, 0.58), ("square", 130, 130, 0.80), ("photo", 190, 127, 0.72),
+                                  ("banner", 426, 78, 1.15)):
+    y, x = np.mgrid[0:height, 0:width] + 0.5
+    low, far = np.clip((y / height / deep - 0.15) / 0.85, 0, 1), x / width
+    save(f"corner-{name}.png", 0.72 * (1 - low * low * (3 - 2 * low)) * (1 - 0.35 * far * far * (3 - 2 * far)), (0, 0, 0))
 save("fade.png", np.repeat(0.78 * np.clip((down - 0.42) / 0.58, 0, 1) ** 1.35, 8, 1), (0, 0, 0))
 y = np.arange(230)[:, None] + 0.5
 save("over.png", np.repeat(1 - np.clip((y - 150) / 80, 0, 1) ** 0.8, 8, 1))
